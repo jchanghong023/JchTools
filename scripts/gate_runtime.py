@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import cast, final
 
 from scripts.gate_summary import binding_loop_problem
+from scripts.nextest_junit import filter_failures, report_paths, write_tool_config
 
 STATUS_OK = "PASS"
 STATUS_FAILED = "FAIL"
@@ -39,6 +40,7 @@ class Result:
     elapsed: float = 0.0
     returncode: int | None = None
     aggregate: dict[str, object] | None = None
+    junit: Path | None = None
 
 
 _COUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
@@ -139,21 +141,49 @@ class GateRun:
             parent = self.root.resolve().parent
         self._temporary = tempfile.TemporaryDirectory(prefix="jchtools-gate-", dir=parent)
 
+    def _nextest_invocation(self, stage: Stage, label: str) -> tuple[list[str], Path | None, Path | None]:
+        if not ("nextest" in stage.argv and "run" in stage.argv):
+            return stage.argv, None, None
+        config = write_tool_config(self.log_dir, label)
+        raw, final = report_paths(self.log_dir, label)
+        return [*stage.argv, "--tool-config-file", f"gate:{config}"], raw, final
+
+    @staticmethod
+    def _finish_junit(raw: Path | None, final: Path | None, stage_name: str) -> tuple[Path | None, str | None]:
+        if raw is None or final is None:
+            return None, None
+        issue: str | None = None
+        if raw.is_file():
+            try:
+                _ = filter_failures(raw, final, report_name=stage_name)
+            except (OSError, ValueError) as error:
+                issue = f"JUnit 报告写入失败：{error}"
+                final = None
+        else:
+            issue = "nextest 未生成 JUnit 报告"
+            final = None
+        try:
+            raw.unlink(missing_ok=True)
+        except OSError as error:
+            issue = f"原始 JUnit 清理失败：{error}"
+        return final, issue
+
     def run(self, stages: list[Stage]) -> list[Result]:
         results: list[Result] = []
         for stage in stages:
             self._sequence += 1
-            log = self.log_dir / f"{self._sequence:03d}-{stage.name}.log"
+            label = f"{self._sequence:03d}-{stage.name}"
+            log = self.log_dir / f"{label}.log"
+            argv, raw_junit, final_junit = self._nextest_invocation(stage, label)
             started = time.monotonic()
+            junit_issue: str | None = None
             try:
                 self.log_dir.mkdir(parents=True, exist_ok=True)
                 env = os.environ | (stage.env or {})
                 if self._temporary is not None:
                     env.update(TEMP=self._temporary.name, TMP=self._temporary.name)
                 with log.open("xb") as sink:
-                    _ = subprocess.run(
-                        stage.argv, cwd=self.root, stdout=sink, stderr=subprocess.STDOUT, env=env, check=True
-                    )
+                    _ = subprocess.run(argv, cwd=self.root, stdout=sink, stderr=subprocess.STDOUT, env=env, check=True)
             except subprocess.CalledProcessError as error:
                 result = Result(
                     stage.name,
@@ -164,19 +194,25 @@ class GateRun:
                     error.returncode,
                 )
             except OSError as error:
-                result = Result(
-                    stage.name, STATUS_FAILED, str(error), log if log.exists() else None, time.monotonic() - started
-                )
+                elapsed = time.monotonic() - started
+                result = Result(stage.name, STATUS_FAILED, str(error), log if log.exists() else None, elapsed)
             else:
                 result = Result(stage.name, STATUS_OK, "exit=0", log, time.monotonic() - started, 0)
                 if problem := binding_loop_problem(log):
                     result.status = STATUS_FAILED
                     result.detail = problem
+            finally:
+                final_junit, junit_issue = self._finish_junit(raw_junit, final_junit, stage.name)
             result.aggregate = _native_aggregate(stage, result.log)
             if result.aggregate is not None and result.status != STATUS_OK:
                 result.aggregate["stage_incomplete"] = True
+            result.junit = final_junit
             self.results.append(result)
             results.append(result)
+            if junit_issue is not None:
+                issue = Result(f"junit-{stage.name}", STATUS_FAILED, junit_issue)
+                self.results.append(issue)
+                results.append(issue)
         return results
 
     def _cleanup_temporary(self) -> None:
@@ -240,7 +276,7 @@ class GateRun:
             total["available"] = False
         return total
 
-    def _record_timings(self) -> None:
+    def _record_timings(self) -> dict[str, object] | None:
         # 阶段耗时是汇总数据；媒体阶段名含用例名，改为序号避免泄露成功用例身份。
         timings: list[dict[str, object]] = []
         nextest_total: dict[str, object] | None = None
@@ -272,6 +308,7 @@ class GateRun:
                 _ = output.write("\n")
         except OSError as error:
             self.results.append(Result("stage-timings", STATUS_FAILED, f"无法记录阶段耗时：{error}"))
+            return None
         else:
             print(f"阶段耗时：{self.log_dir / 'stage-timings.json'}")
             for timing in timings:
@@ -280,16 +317,74 @@ class GateRun:
                     print(f"  aggregate={json.dumps(timing['aggregate'], ensure_ascii=False)}")
             if nextest_total is not None:
                 print(f"nextest total: {json.dumps(nextest_total, ensure_ascii=False)}")
+            return nextest_total
+
+    def _write_summary(
+        self,
+        *,
+        status: str,
+        snapshot: list[str],
+        notes: list[str],
+        nextest_total: dict[str, object] | None,
+    ) -> Path | None:
+        stages = [
+            {
+                "name": result.name,
+                "status": result.status,
+                "detail": result.detail,
+                "elapsed_seconds": result.elapsed,
+                "exit_code": result.returncode,
+                "aggregate": result.aggregate,
+                "junit": str(result.junit) if result.junit is not None else None,
+            }
+            for result in self.results
+        ]
+        summary = {
+            "level": self.level,
+            "status": status,
+            "total_seconds": time.monotonic() - self._started,
+            "stages": stages,
+            "nextest_total": nextest_total,
+            "snapshot": snapshot,
+            "notes": notes,
+            "junit_reports": [
+                str(result.junit) for result in self.results if result.junit is not None and result.junit.is_file()
+            ],
+        }
+        path = self.log_dir / "gate-summary.json"
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8") as output:
+                json.dump(summary, output, ensure_ascii=False, indent=2)
+                _ = output.write("\n")
+        except OSError as error:
+            self.results.append(Result("gate-summary", STATUS_FAILED, f"无法写入门汇总：{error}"))
+            return None
+        return path
 
     def finish(self, *, snapshot: list[str] | None = None, notes: list[str] | None = None) -> int:
         self._cleanup_temporary()
         private_logs = self._cleanup_success_logs()
-        self._record_timings()
+        nextest_total = self._record_timings()
+        preliminary = [
+            result for result in self.results if result.status != "NOT_RUN_SEPARATE_USER_INSTRUCTION_REQUIRED"
+        ]
+        preliminary_success = bool(preliminary) and all(result.status == STATUS_OK for result in preliminary)
+        summary_path = self._write_summary(
+            status="PASS" if preliminary_success else "FAIL",
+            snapshot=snapshot or [],
+            notes=notes or [],
+            nextest_total=nextest_total,
+        )
         executed = [result for result in self.results if result.status != "NOT_RUN_SEPARATE_USER_INSTRUCTION_REQUIRED"]
         excluded = len(self.results) - len(executed)
         if excluded:
             print(f"NOT_RUN_SEPARATE_USER_INSTRUCTION_REQUIRED count={excluded}")
         success = bool(executed) and all(result.status == STATUS_OK for result in executed)
+        if summary_path is not None:
+            print(f"门汇总：{summary_path}")
+        else:
+            print("门汇总写入失败。")
         if not success:
             for line in snapshot or []:
                 print(line)
