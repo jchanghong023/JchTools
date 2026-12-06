@@ -37,7 +37,8 @@
 
 CLI 实际执行自动写入独立 `.tmp/test-reports/<run-id>/junit.xml` 与 `run.json`；
 逐 S 阶段实测，数据集阶段计入夹具复制与清理，运行墙钟包含共享收尾。
-`--list-stages` / 帮助及直接调用阶段函数不创建报告；失败仍按原顺序立即停止。
+`--list-stages` / 帮助及直接调用阶段函数不创建报告；普通阶段失败记录后继续后续阶段并影响退出码，
+用户中断或 SystemExit 立即停止。
 依赖：pip install pywinauto（需要可交互桌面会话）。
 """
 
@@ -500,6 +501,7 @@ class _GuiTiming:
         self.completed: set[str] = set()
         self.report: TimingReport | None = None
         self.report_failed: bool = False
+        self.failed: bool = False
         try:
             self.report = TimingReport(
                 "gui_smoke",
@@ -536,20 +538,25 @@ class _GuiTiming:
             print(f"测试报告写入失败：{error}", file=sys.stderr)
             self.report_failed = True
 
+    def _record_failure(self, stage: str, started: float, error: BaseException) -> None:
+        self.completed.add(stage)
+        self.failed = True
+        self.record(
+            stage,
+            time.perf_counter() - started,
+            "failure" if isinstance(error, AssertionError) else "error",
+            f"{type(error).__name__}: {error}",
+        )
+
     def run_case(self, stage: str, invoke: Callable[[], None]) -> None:
         started = time.perf_counter()
         try:
             invoke()
-        except BaseException as error:
-            duration = time.perf_counter() - started
-            self.completed.add(stage)
-            self.record(
-                stage,
-                duration,
-                "failure" if isinstance(error, AssertionError) else "error",
-                f"{type(error).__name__}: {error}",
-            )
+        except (KeyboardInterrupt, SystemExit) as error:
+            self._record_failure(stage, started, error)
             raise
+        except Exception as error:  # noqa: BLE001  # 普通阶段失败记录后继续后续阶段。
+            self._record_failure(stage, started, error)
         else:
             duration = time.perf_counter() - started
             self.completed.add(stage)
@@ -559,7 +566,7 @@ class _GuiTiming:
         for stage in self.stages:
             if stage not in self.completed:
                 self.record(stage, None, "skipped", "前一阶段失败或运行中断，本阶段未执行")
-        exit_code = exit_code or int(self.report_failed)
+        exit_code = exit_code or int(self.failed) or int(self.report_failed)
         if self.report is not None:
             try:
                 exit_code = self.report.finish(
@@ -578,7 +585,7 @@ class _GuiTiming:
 
 
 def _run_cli_stages(exe: Path, data: Path, stages: list[str]) -> int:
-    """按原调度顺序执行，报告只包裹既有阶段边界."""
+    """按原调度顺序执行全部所选阶段；普通失败记录后继续，报告只包裹阶段边界."""
     stage_runners = {
         "S5": s5_markdown_basic_chain,
         "S6": s6_bundled_readiness_and_active_source,
