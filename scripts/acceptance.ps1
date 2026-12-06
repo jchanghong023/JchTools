@@ -23,6 +23,7 @@
                   被测物，如实呈现）、其他=失败。-MarkdownArgs 透传驱动器参数）
   未执行的阶段在汇总里显式打印 NOT RUN；不得把 NOT RUN 报告成通过。
   所有日志及默认隔离状态/资产写在每次独占的 .tmp\acceptance-<标识>\ 下；
+  nextest 逐用例 JUnit 写在 junit\，统一汇总写在 acceptance-summary.json；
   不复用或删除先前验收目录，任何已执行阶段失败即以非零码终止。
 
 .EXAMPLE
@@ -185,8 +186,17 @@ function Invoke-Logged {
 
 function Invoke-TestLogged {
     param([string]$Name,[string]$File,[string[]]$Arguments = @(),[hashtable]$Environment)
+    $testArguments = @($Arguments)
+    if ($testArguments -contains 'nextest' -and $testArguments -contains 'run') {
+        # 每次 nextest 调用独占一份 tool config；仓库配置不含 junit 段，tool config 只补报告路径。
+        $config = (& $python (Join-Path $PSScriptRoot 'nextest_junit.py') --destination $script:LogDir --name $Name | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) {throw "无法创建 $Name 的 nextest JUnit 配置"}
+        $testArguments += @('--tool-config-file', ('gate:' + $config))
+    }
+    $bound = @{Name = $Name; File = $File; Arguments = $testArguments}
+    if ($Environment) {$bound['Environment'] = $Environment}
     try {
-        return Invoke-Logged @PSBoundParameters
+        return Invoke-Logged @bound
     } catch {
         $message = $_.Exception.Message
         $script:TestFailures.Add($message)
@@ -464,4 +474,17 @@ if ($WithMarkdownAcceptance) {
 Write-Host ''
 Write-Host '==== 验收汇总 ===='
 $script:Results | ForEach-Object {Write-Host $_}
+$summary = [ordered]@{
+    status = if ($script:TestFailures.Count -gt 0) { 'FAIL' } else { 'PASS' }
+    results = @($script:Results)
+    test_failures = @($script:TestFailures)
+    junit_reports = @(if (Test-Path -LiteralPath (Join-Path $script:LogDir 'junit') -PathType Container) {
+        Get-ChildItem -LiteralPath (Join-Path $script:LogDir 'junit') -Filter '*.xml' -File |
+            ForEach-Object { $_.FullName }
+    })
+    log_dir = $script:LogDir
+}
+$summaryPath = Join-Path $script:LogDir 'acceptance-summary.json'
+$summary | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $summaryPath -Encoding UTF8
+Write-Host "验收汇总文件：$summaryPath"
 if ($script:TestFailures.Count -gt 0) {throw "测试组失败：$($script:TestFailures -join '; ')"}
