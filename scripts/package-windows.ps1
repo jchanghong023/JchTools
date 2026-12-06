@@ -308,8 +308,16 @@ if (-not (Test-Path -LiteralPath 'Cargo.lock')) {Invoke-Cargo (@('generate-lockf
 if (-not $SkipTests) {
     Start-PackageStep 'tests'
     $testFailures = [Collections.Generic.List[string]]::new()
-    function Invoke-PackageTest([string[]]$Arguments) {
-        try {Invoke-Cargo $Arguments}
+    function Add-PackageNextestJUnit([string]$Name, [string[]]$Arguments) {
+        if (-not ($Arguments -contains 'nextest' -and $Arguments -contains 'run')) {return $Arguments}
+        $destination = Split-Path -Parent $script:packageTiming.path
+        $config = (& python (Join-Path $root 'scripts\nextest_junit.py') --destination $destination --name $Name | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) {throw "无法创建 $Name 的 nextest JUnit 配置"}
+        return @($Arguments) + @('--tool-config-file', ('gate:' + $config))
+    }
+    function Invoke-PackageTest([string[]]$Arguments, [string]$JUnitName = 'package-nextest') {
+        $runArguments = Add-PackageNextestJUnit -Name $JUnitName -Arguments $Arguments
+        try {Invoke-Cargo $runArguments}
         catch {
             $message = $_.Exception.Message
             $testFailures.Add($message)
@@ -322,16 +330,27 @@ if (-not $SkipTests) {
         '--no-fail-fast','--color','never','--no-tests','fail','--status-level','fail',
         '--failure-output','immediate','--show-progress','none',
         '--test-threads',([Math]::Max(1, [Math]::Min(28, [Environment]::ProcessorCount))).ToString())
-    Invoke-PackageTest ($nextest + @('--locked','--all-targets','--features','test-hooks') + $extra)
+    Invoke-PackageTest ($nextest + @('--locked','--all-targets','--features','test-hooks') + $extra) -JUnitName 'package-nextest'
     Invoke-PackageTest (@('test','--locked','--doc','--features','test-hooks','--no-fail-fast') + $extra + @('--','--quiet'))
     Write-Host 'NOT RUN desktop-tests (gui_flow requires separate explicit desktop acceptance authorization)'
     $previous = $env:JCHTOOLS_TEST_7ZIP
     try {
         $env:JCHTOOLS_TEST_7ZIP = $archiveEngine
-        Invoke-PackageTest ($nextest + @('--locked','--test','archive','--features','test-hooks','--run-ignored','only') + $extra)
+        Invoke-PackageTest ($nextest + @('--locked','--test','archive','--features','test-hooks','--run-ignored','only') + $extra) -JUnitName 'package-archive-engine'
         # 仅执行显式真实引擎用例，不扩展到其他 ignored 测试。
-        Invoke-PackageTest ($nextest + @('--locked','-p','jchtools-recursive-extract','--lib','--features','test-hooks','--run-ignored','only') + $extra)
+        Invoke-PackageTest ($nextest + @('--locked','-p','jchtools-recursive-extract','--lib','--features','test-hooks','--run-ignored','only') + $extra) -JUnitName 'package-recursive-extract-engine'
     } finally {$env:JCHTOOLS_TEST_7ZIP = $previous}
+    $junitDir = Join-Path (Split-Path -Parent $script:packageTiming.path) 'junit'
+    $testSummary = [ordered]@{
+        status = if ($testFailures.Count -gt 0) { 'FAIL' } else { 'PASS' }
+        test_failures = @($testFailures)
+        junit_reports = @(if (Test-Path -LiteralPath $junitDir -PathType Container) {
+            Get-ChildItem -LiteralPath $junitDir -Filter '*.xml' -File | ForEach-Object { $_.FullName }
+        })
+    }
+    $testSummaryPath = Join-Path (Split-Path -Parent $script:packageTiming.path) 'package-tests-summary.json'
+    $testSummary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $testSummaryPath -Encoding UTF8
+    Write-Host "Package test report: $testSummaryPath"
     if ($testFailures.Count -gt 0) {throw "Package tests failed: $($testFailures -join '; ')"}
 }
 # Build the screenshot OCR worker separately. It is shipped beside the main executable
