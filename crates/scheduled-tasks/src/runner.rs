@@ -1,0 +1,570 @@
+use crate::{
+    storage::{self, Start},
+    Task,
+};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const LOG_LIMIT: usize = 1_000_000;
+
+#[derive(Default)]
+struct Tail {
+    chunks: VecDeque<(bool, Vec<u8>, usize)>,
+    spare: Vec<Vec<u8>>,
+    len: usize,
+    truncated: bool,
+    version: u64,
+}
+
+impl Tail {
+    fn append(&mut self, stderr: bool, data: &[u8]) {
+        if let Some((_, bytes, _)) = self
+            .chunks
+            .back_mut()
+            .filter(|(channel, bytes, _)| *channel == stderr && bytes.len() + data.len() <= 8192)
+        {
+            bytes.extend_from_slice(data);
+        } else {
+            let mut chunk = self.spare.pop().unwrap_or_default();
+            chunk.clear();
+            chunk.extend_from_slice(data);
+            self.chunks.push_back((stderr, chunk, 0));
+        }
+        self.len += data.len();
+        self.version = self.version.wrapping_add(1);
+        while self.len > LOG_LIMIT {
+            let excess = self.len - LOG_LIMIT;
+            if let Some((_, first, offset)) = self.chunks.front_mut() {
+                let available = first.len() - *offset;
+                if available <= excess {
+                    self.len -= available;
+                    if let Some((_, chunk, _)) = self.chunks.pop_front() {
+                        if self.spare.len() < 2 {
+                            self.spare.push(chunk);
+                        }
+                    }
+                } else {
+                    *offset += excess;
+                    self.len -= excess;
+                }
+                self.truncated = true;
+            }
+        }
+    }
+
+    fn snapshot(&self, stdout: &mut Vec<u8>, stderr: &mut Vec<u8>) {
+        stdout.clear();
+        stderr.clear();
+        for (is_stderr, bytes, offset) in &self.chunks {
+            if *is_stderr {
+                stderr.extend_from_slice(&bytes[*offset..]);
+            } else {
+                stdout.extend_from_slice(&bytes[*offset..]);
+            }
+        }
+    }
+}
+
+fn capture<R: Read + Send + 'static>(
+    mut reader: R,
+    stderr: bool,
+    run_id: i64,
+    tail: Arc<Mutex<Tail>>,
+    failed: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let mut output = tail
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    output.append(stderr, &buffer[..count]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    tracing::warn!(
+                        event = "scheduled_capture_failed",
+                        run_id,
+                        category = "io",
+                        stream = if stderr { "stderr" } else { "stdout" },
+                        "读取任务输出失败"
+                    );
+                    failed.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    })
+}
+
+struct Output {
+    tail: Arc<Mutex<Tail>>,
+    failed: Arc<AtomicBool>,
+}
+
+struct History {
+    start: Start,
+    writer: Option<storage::LogWriter>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    saved_version: Option<u64>,
+    last_flush: Instant,
+}
+
+impl History {
+    fn new(start: Start) -> Self {
+        tracing::info!(
+            event = "scheduled_run_started",
+            task_id = start.task.id,
+            run_id = start.run_id,
+            category = "start",
+            elapsed_ms = storage::now().saturating_sub(start.started),
+            "定时任务开始执行"
+        );
+        let writer = storage::LogWriter::new(start.run_id).ok();
+        if writer.is_none() {
+            tracing::warn!(
+                event = "scheduled_log_open_failed",
+                task_id = start.task.id,
+                run_id = start.run_id,
+                category = "storage",
+                "创建任务日志失败"
+            );
+        }
+        Self {
+            start,
+            writer,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            saved_version: None,
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn flush(&mut self, output: &Output) {
+        self.last_flush = Instant::now();
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        let (version, truncated) = {
+            let tail = output
+                .tail
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.saved_version == Some(tail.version) {
+                return;
+            }
+            tail.snapshot(&mut self.stdout, &mut self.stderr);
+            (tail.version, tail.truncated)
+        };
+        if writer.write(&self.stdout, &self.stderr, truncated).is_ok() {
+            self.saved_version = Some(version);
+        } else {
+            tracing::warn!(
+                event = "scheduled_log_write_failed",
+                run_id = self.start.run_id,
+                category = "storage",
+                "保存任务日志失败"
+            );
+            output.failed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) struct Completion {
+    task_id: i64,
+    run_id: i64,
+    started: i64,
+    ended: i64,
+    outcome: &'static str,
+    code: Option<i32>,
+}
+
+impl Completion {
+    pub(crate) fn save(&self) {
+        let category = match self.outcome {
+            "成功" => "success",
+            "超时" => "timeout",
+            "已停止" => "stopped",
+            _ => "failure",
+        };
+        tracing::info!(
+            event = "scheduled_run_finished",
+            task_id = self.task_id,
+            run_id = self.run_id,
+            category,
+            elapsed_ms = self.ended.saturating_sub(self.started),
+            "定时任务执行结束"
+        );
+        // 执行已回收，单独完成持久化，避免等待数据库时阻塞其他执行。
+        for _ in 0..20 {
+            if storage::finish(
+                self.task_id,
+                self.run_id,
+                self.started,
+                self.ended,
+                self.outcome,
+                self.code,
+            )
+            .is_ok()
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        tracing::error!(
+            event = "scheduled_run_finish_failed",
+            task_id = self.task_id,
+            run_id = self.run_id,
+            category = "database",
+            elapsed_ms = self.ended.saturating_sub(self.started),
+            "定时任务执行结果保存失败"
+        );
+    }
+}
+
+pub(crate) fn execute(start: Start, shutdown: &AtomicBool) {
+    let mut execution = match Execution::scheduled(start) {
+        Ok(execution) => execution,
+        Err(completed) => return completed.save(),
+    };
+    loop {
+        if let Some(outcome) = execution.poll(shutdown.load(Ordering::Relaxed)) {
+            if let (_, Some(completed)) = execution.finish(outcome) {
+                completed.save();
+            }
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(crate) struct Execution {
+    child: Child,
+    #[cfg(windows)]
+    job: jchtools_file_core::process::ProcessTreeJob,
+    output: Output,
+    readers: [thread::JoinHandle<()>; 2],
+    history: Option<History>,
+    exit: Option<ExitStatus>,
+    began: Instant,
+    demand_limit: Duration,
+    #[cfg(windows)]
+    pub(crate) started: i64,
+    stop_error_logged: bool,
+}
+
+impl Execution {
+    pub(crate) fn scheduled(start: Start) -> Result<Self, Completion> {
+        match Self::launch(
+            &start.task,
+            start.prepare_directory,
+            start.run_id,
+            start.started,
+        ) {
+            Ok(mut execution) => {
+                execution.link(start);
+                Ok(execution)
+            }
+            Err(()) => Err(Completion {
+                task_id: start.task.id,
+                run_id: start.run_id,
+                started: start.started,
+                ended: storage::now(),
+                outcome: "失败",
+                code: None,
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn on_demand() -> Option<Self> {
+        let task = storage::refresh_task().ok()?;
+        let mut execution = Self::launch(&task, true, 0, storage::now()).ok()?;
+        execution.demand_limit = storage::refresh_command_limit();
+        Some(execution)
+    }
+
+    pub(crate) fn link(&mut self, start: Start) {
+        let mut history = History::new(start);
+        history.flush(&self.output);
+        self.history = Some(history);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn task_id(&self) -> Option<i64> {
+        self.history.as_ref().map(|history| history.start.task.id)
+    }
+
+    fn launch(task: &Task, prepare_directory: bool, run_id: i64, started: i64) -> Result<Self, ()> {
+        let began = Instant::now();
+        #[cfg(not(windows))]
+        let _ = started;
+        let fail = |category| {
+            tracing::error!(
+                event = "scheduled_run_launch_failed",
+                task_id = task.id,
+                run_id,
+                category,
+                "定时任务启动失败"
+            );
+        };
+        let mut command = command(task, prepare_directory)
+            .inspect_err(|category| fail(*category))
+            .map_err(|_| ())?;
+        #[cfg(windows)]
+        let spawned = jchtools_file_core::process::spawn_suspended(&mut command);
+        #[cfg(not(windows))]
+        let spawned = command.spawn();
+        let mut child = spawned.map_err(|_| fail("spawn"))?;
+        #[cfg(windows)]
+        let job = jchtools_file_core::process::attach_job_or_reap(&mut child, false)
+            .map_err(|_| fail("job"))?;
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            fail("output_pipe");
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(());
+        };
+        let tail = Arc::new(Mutex::new(Tail::default()));
+        let failed = Arc::new(AtomicBool::new(false));
+        let readers = [
+            capture(
+                stdout,
+                false,
+                run_id,
+                Arc::clone(&tail),
+                Arc::clone(&failed),
+            ),
+            capture(stderr, true, run_id, Arc::clone(&tail), Arc::clone(&failed)),
+        ];
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+            output: Output { tail, failed },
+            readers,
+            history: None,
+            exit: None,
+            began,
+            demand_limit: crate::REFRESH_LIMIT,
+            #[cfg(windows)]
+            started,
+            stop_error_logged: false,
+        })
+    }
+
+    /// 仅查询内核状态，不读写数据库，可在推进计划的事务中判定归属。
+    pub(crate) fn active(&mut self) -> std::io::Result<bool> {
+        if self.exit.is_none() {
+            self.exit = self.child.try_wait()?;
+        }
+        #[cfg(windows)]
+        let remaining = self.job.active_processes()? != 0;
+        #[cfg(not(windows))]
+        let remaining = false;
+        Ok(remaining || self.exit.is_none())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn demand_active(&mut self) -> bool {
+        self.began.elapsed() < self.demand_limit && self.active().unwrap_or(false)
+    }
+
+    // Some("") 表示命令自然结束；其他值是需要终止进程树的结果。
+    pub(crate) fn poll(&mut self, cancel: bool) -> Option<&'static str> {
+        match self.active() {
+            Ok(false) => return Some(""),
+            Err(_) => {
+                tracing::error!(
+                    event = "scheduled_run_wait_failed",
+                    run_id = self.history.as_ref().map_or(0, |h| h.start.run_id),
+                    category = "process",
+                    "查询任务进程组失败"
+                );
+                return Some("失败");
+            }
+            Ok(true) => {}
+        }
+        if cancel {
+            return Some("已停止");
+        }
+        let Some(history) = self.history.as_mut() else {
+            return (self.began.elapsed() >= self.demand_limit).then_some("超时");
+        };
+        if history.last_flush.elapsed() >= Duration::from_millis(250) {
+            history.flush(&self.output);
+        }
+        match storage::stop_requested(history.start.task.id, history.start.run_id) {
+            Ok(true) => return Some("已停止"),
+            Ok(false) => self.stop_error_logged = false,
+            Err(_) if !self.stop_error_logged => {
+                tracing::warn!(
+                    event = "scheduled_stop_query_failed",
+                    run_id = history.start.run_id,
+                    category = "database",
+                    "读取停止请求失败"
+                );
+                self.stop_error_logged = true;
+            }
+            Err(_) => {}
+        }
+        history
+            .start
+            .task
+            .timeout_seconds
+            .filter(|seconds| self.began.elapsed() >= Duration::from_secs(*seconds))
+            .map(|_| "超时")
+    }
+
+    pub(crate) fn finish(mut self, outcome: &'static str) -> (bool, Option<Completion>) {
+        if !outcome.is_empty() {
+            #[cfg(windows)]
+            if self.job.terminate().is_ok() {
+                while self.job.active_processes().is_ok_and(|count| count != 0) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            } else {
+                // 终止调用失败时仍由关闭 Job 终止整个进程树。
+                drop(self.job);
+            }
+            #[cfg(not(windows))]
+            let _ = self.child.kill();
+            if self.exit.is_none() {
+                self.exit = self.child.wait().ok();
+            }
+        }
+        let ended = storage::now();
+        for reader in self.readers {
+            if reader.join().is_err() {
+                self.output.failed.store(true, Ordering::Relaxed);
+            }
+        }
+        let result = if !outcome.is_empty() {
+            outcome
+        } else if !self.exit.is_some_and(|value| value.success()) {
+            "失败"
+        } else {
+            "成功"
+        };
+        let completion = self.history.map(|mut history| {
+            // 捕获线程已完成，落盘包括命令退出前的尾部。
+            history.flush(&self.output);
+            Completion {
+                task_id: history.start.task.id,
+                run_id: history.start.run_id,
+                started: history.start.started,
+                ended,
+                outcome: if result == "成功"
+                    && (history.writer.is_none() || self.output.failed.load(Ordering::Relaxed))
+                {
+                    "失败"
+                } else {
+                    result
+                },
+                code: self.exit.and_then(|value| value.code()),
+            }
+        });
+        (result == "成功", completion)
+    }
+}
+
+#[cfg(windows)]
+fn system_cmd() -> Result<std::path::PathBuf, &'static str> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buffer = [0_u16; 260];
+    // SAFETY: 缓冲区可写，长度以 UTF-16 代码单元计。
+    let len = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buffer.as_mut_ptr(), 260)
+    } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err("system_directory");
+    }
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])).join("cmd.exe"))
+}
+
+fn command(task: &Task, prepare_directory: bool) -> Result<Command, &'static str> {
+    let is_cmd = task.shell.eq_ignore_ascii_case("cmd.exe");
+    let script = task.command.as_str();
+    let fixed = script.trim().eq_ignore_ascii_case(storage::REFRESH_COMMAND);
+    #[cfg(feature = "test-hooks")]
+    let (script, fixture) = if fixed && storage::isolated_root().is_some() {
+        // 只更换命令入口；保留当前任务配置、进程组、时间、日志及退出语义。
+        let fixture = storage::refresh_fixture().ok_or("isolated_refresh_disabled")?;
+        let replacement = if is_cmd {
+            "\"%JCHTOOLS_TEST_SCHEDULED_REFRESH_FIXTURE%\" --exact refresh_fixture_entry --nocapture"
+        } else {
+            "& $env:JCHTOOLS_TEST_SCHEDULED_REFRESH_FIXTURE --exact refresh_fixture_entry --nocapture; exit $LASTEXITCODE"
+        };
+        (replacement, Some(fixture))
+    } else {
+        (script, None)
+    };
+    let safe_lookup = fixed && prepare_directory && task.environment.is_empty();
+    #[cfg(windows)]
+    let mut command = if is_cmd && safe_lookup {
+        Command::new(system_cmd()?)
+    } else {
+        Command::new(&task.shell)
+    };
+    #[cfg(not(windows))]
+    let mut command = Command::new(&task.shell);
+    if is_cmd {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.args(["/D", "/S", "/C"]);
+            // cmd 采用自身的引号规则，保留用户的完整命令。
+            command.raw_arg(format!("\"{script}\""));
+        }
+        #[cfg(not(windows))]
+        command.args(["/D", "/S", "/C", script]);
+    } else {
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {script}"
+        );
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ]);
+    }
+    if prepare_directory {
+        std::fs::create_dir_all(&task.working_directory).map_err(|_| "directory")?;
+        // 避免从可写的临时工作目录解析同名程序。
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
+    if safe_lookup {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let trusted =
+            std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+                .map_err(|_| "search_path")?;
+        command.env("PATH", trusted);
+    }
+    if !task.working_directory.is_empty() {
+        command.current_dir(&task.working_directory);
+    }
+    command
+        .envs(&task.environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(feature = "test-hooks")]
+    if let Some(fixture) = fixture {
+        // 用户编辑的 ST-02 环境不能覆盖隔离命令的入口。
+        command.env("JCHTOOLS_TEST_SCHEDULED_REFRESH_FIXTURE", fixture);
+    }
+    Ok(command)
+}

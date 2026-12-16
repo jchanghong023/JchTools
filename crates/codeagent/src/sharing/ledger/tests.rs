@@ -1,0 +1,402 @@
+use std::{sync::Barrier, thread};
+
+use super::*;
+
+pub(super) const JAN: i32 = 20_260_131;
+pub(super) const FEB: i32 = 20_260_201;
+pub(super) const A: Uuid = Uuid::from_u128(0xabcd_ef01_1000_0000_0000_0000_0000_0001);
+pub(super) const B: Uuid = Uuid::from_u128(0xabcd_ef01_2000_0000_0000_0000_0000_0002);
+pub(super) const EMPLOYEE: &str = "00000001";
+
+fn amount(input: u64, output: u64, total: u64) -> Totals {
+    Totals {
+        input,
+        output,
+        total,
+    }
+}
+
+fn sum(rows: &[UsageRow]) -> Totals {
+    rows.iter().fold(Totals::default(), |sum, row| {
+        let t = row.tokens;
+        amount(
+            sum.input + t.input,
+            sum.output + t.output,
+            sum.total + t.total,
+        )
+    })
+}
+
+fn reconcile(snapshot: &Snapshot) {
+    for range in &snapshot.ranges {
+        assert_eq!(sum(&range.employees), sum(&range.nodes));
+    }
+}
+
+#[test]
+fn cs11_cs12_cs13_cs15_restart_reconciles_and_late_usage_uses_original_date_and_node() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    ledger.register(B, "192.0.2.11", "demo001").unwrap();
+    let before = ledger.snapshot(JAN).unwrap();
+    assert_eq!(before.ranges[0].nodes.len(), 2);
+    assert!(before.ranges[0].employees.is_empty());
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    ledger.begin(a, A, EMPLOYEE, JAN).unwrap();
+    ledger.begin(b, B, EMPLOYEE, FEB).unwrap();
+    let b_usage = amount(56, 20, 80);
+    ledger.settle(b, B, b_usage).unwrap();
+    ledger
+        .finish(
+            b,
+            B,
+            Sample {
+                success: true,
+                ..Sample::default()
+            },
+        )
+        .unwrap();
+    drop(ledger);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    let recovered = ledger.snapshot(FEB).unwrap();
+    reconcile(&recovered);
+    assert_eq!(before.since, recovered.since);
+    assert_eq!(recovered.ranges[2].nodes[0].login, "demo001");
+    assert!(recovered.incomplete);
+    assert_eq!(recovered.ranges.each_ref().map(|r| r.missing), [0, 0, 1]);
+    assert_eq!(sum(&recovered.ranges[2].employees), b_usage);
+
+    ledger.register(A, "192.0.2.11", "").unwrap();
+    ledger.register(B, "192.0.2.10", "demo002").unwrap();
+    let a_usage = amount(6, 14, 20);
+    assert!(ledger.settle(a, B, a_usage).is_err());
+    assert!(ledger.settle(Uuid::nil(), A, a_usage).is_err());
+    ledger.settle(a, A, a_usage).unwrap();
+    ledger.settle(a, A, b_usage).unwrap();
+    let january = ledger.snapshot(JAN).unwrap();
+    assert_eq!(sum(&january.ranges[0].employees), a_usage);
+    assert_eq!(sum(&january.ranges[1].employees), a_usage);
+    let february = ledger.snapshot(FEB).unwrap();
+    reconcile(&february);
+    assert!(!february.incomplete);
+    assert_eq!(february.ranges[0].employees[0].tokens, b_usage);
+    assert_eq!(february.ranges[1].employees[0].tokens, b_usage);
+    let all = &february.ranges[2];
+    assert_eq!(all.employees.len(), 1);
+    assert_eq!(all.employees[0].id, EMPLOYEE);
+    assert_eq!(all.employees[0].tokens, amount(62, 34, 100));
+    assert_eq!(all.nodes[0].id, "abcdef012");
+    assert_eq!(all.nodes[0].ip, "192.0.2.10");
+    assert_eq!(all.nodes[0].login, "demo002");
+    assert_eq!(all.nodes[0].tokens, b_usage);
+    assert_eq!(all.nodes[1].id, "abcdef011");
+    assert_eq!(all.nodes[1].ip, "192.0.2.11");
+    assert_eq!(all.nodes[1].tokens, a_usage);
+
+    ledger.register(B, "192.0.2.11", "").unwrap();
+    let shared_ip = ledger.snapshot(FEB).unwrap();
+    let nodes = &shared_ip.ranges[2].nodes;
+    assert_eq!(nodes[0].ip, nodes[1].ip);
+    assert_ne!(nodes[0].id, nodes[1].id);
+    assert_eq!(nodes[0].tokens, b_usage);
+    assert_eq!(nodes[1].tokens, a_usage);
+}
+
+#[test]
+fn cs11_cs12_cs13_concurrent_settlement_and_duplicate_frames_reconcile() {
+    const CLIENTS: u128 = 6;
+    const REQUESTS: u128 = 8;
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let ids = [EMPLOYEE, "000002", "00000002"];
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    ledger.register(B, "192.0.2.10", "").unwrap();
+    let duplicate = Uuid::from_u128(1);
+    let tokens = amount(11, 8, 19);
+    ledger.begin(duplicate, A, EMPLOYEE, FEB).unwrap();
+    let halfway = Barrier::new(usize::try_from(CLIENTS + 1).unwrap());
+    thread::scope(|scope| {
+        for client in 0..CLIENTS {
+            let ledger = &ledger;
+            let halfway = &halfway;
+            scope.spawn(move || {
+                let employee = ids[usize::try_from(client % 3).unwrap()];
+                let node = if client % 2 == 0 { A } else { B };
+                let run = |window: std::ops::Range<u128>| -> Result<(), String> {
+                    for index in window {
+                        let attempt = Uuid::from_u128(100 + client * REQUESTS + index);
+                        ledger.begin(attempt, node, employee, FEB)?;
+                        ledger.settle(attempt, node, tokens)?;
+                    }
+                    Ok(())
+                };
+                let first = ledger
+                    .settle(duplicate, A, tokens)
+                    .and_then(|()| run(0..REQUESTS / 2));
+                halfway.wait();
+                halfway.wait();
+                first.unwrap();
+                run(REQUESTS / 2..REQUESTS).unwrap();
+            });
+        }
+        halfway.wait();
+        let progress = ledger.snapshot(FEB);
+        // 先放行工作线程，断言失败时也不能使 scoped join 等待屏障。
+        halfway.wait();
+        let progress = progress.unwrap();
+        reconcile(&progress);
+        assert_eq!(sum(&progress.ranges[2].employees), amount(275, 200, 475));
+    });
+    let final_snapshot = ledger.snapshot(FEB).unwrap();
+    reconcile(&final_snapshot);
+    let all = &final_snapshot.ranges[2];
+    assert_eq!(all.employees.len(), 3);
+    assert_eq!(all.employees[0].id, EMPLOYEE);
+    assert_eq!(all.employees[0].tokens.total, 17 * 19);
+    assert_eq!(all.employees[1].id, "00000002");
+    assert_eq!(all.employees[2].id, "000002");
+    assert_eq!(all.nodes[0].tokens.total, 25 * 19);
+    assert_eq!(all.nodes[1].tokens.total, 24 * 19);
+}
+
+#[test]
+fn cs12_cs13_settlement_failure_keeps_both_views_and_deduplication_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    let attempt = Uuid::from_u128(1);
+    ledger.begin(attempt, A, EMPLOYEE, JAN).unwrap();
+    ledger.finish(attempt, A, Sample::default()).unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_settlement AFTER UPDATE OF total ON attempts
+         BEGIN SELECT RAISE(ABORT, '测试账本结算失败'); END;",
+    )
+    .unwrap();
+    let tokens = amount(13, 7, 20);
+    assert!(ledger.settle(attempt, A, tokens).is_err());
+    let failed = ledger.snapshot(JAN).unwrap();
+    reconcile(&failed);
+    assert!(failed.incomplete);
+    assert_eq!(failed.ranges[2].missing, 1);
+    assert!(failed.ranges[2].employees.is_empty());
+    assert_eq!(failed.ranges[2].nodes[0].tokens, Totals::default());
+
+    db.execute_batch("DROP TRIGGER fail_settlement").unwrap();
+    ledger.settle(attempt, A, tokens).unwrap();
+    ledger.settle(attempt, A, tokens).unwrap();
+    drop(ledger);
+    let ledger = Ledger::open(root.path()).unwrap();
+    let recovered = ledger.snapshot(JAN).unwrap();
+    reconcile(&recovered);
+    assert!(!recovered.incomplete);
+    assert_eq!(recovered.ranges[2].employees[0].tokens, tokens);
+    assert_eq!(recovered.ranges[2].nodes[0].tokens, tokens);
+}
+
+#[test]
+fn cs11_cs12_cs19_usage_keeps_account_history_after_allowlist_spelling_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute("INSERT INTO allowed_accounts VALUES ('Dev_001')", [])
+        .unwrap();
+
+    let january = amount(2, 3, 5);
+    let february = amount(7, 11, 18);
+    let first = Uuid::from_u128(1);
+    ledger.begin(first, A, "Dev_001", JAN).unwrap();
+    ledger.settle(first, A, january).unwrap();
+
+    db.execute("UPDATE allowed_accounts SET account = 'DEV_001'", [])
+        .unwrap();
+    let second = Uuid::from_u128(2);
+    ledger.begin(second, A, "DEV_001", FEB).unwrap();
+    ledger.settle(second, A, february).unwrap();
+
+    db.execute("UPDATE allowed_accounts SET account = 'dev_001'", [])
+        .unwrap();
+    let old_period = ledger.snapshot(JAN).unwrap();
+    for range in &old_period.ranges[..2] {
+        assert_eq!(range.employees.len(), 1);
+        assert_eq!(range.employees[0].id, "dev_001");
+        assert_eq!(range.employees[0].tokens, january);
+    }
+    let updated = ledger.snapshot(FEB).unwrap();
+    reconcile(&updated);
+    for (range, tokens) in updated
+        .ranges
+        .iter()
+        .zip([february, february, amount(9, 14, 23)])
+    {
+        assert_eq!(range.employees.len(), 1);
+        assert_eq!(range.employees[0].id, "dev_001");
+        assert_eq!(range.employees[0].tokens, tokens);
+    }
+
+    db.execute("DELETE FROM allowed_accounts", []).unwrap();
+    let removed = ledger.snapshot(FEB).unwrap();
+    reconcile(&removed);
+    let all = &removed.ranges[2].employees;
+    assert_eq!(all.len(), 1);
+    assert!(matches!(all[0].id.as_str(), "Dev_001" | "DEV_001"));
+    assert_eq!(all[0].tokens, amount(9, 14, 23));
+}
+
+#[test]
+fn cs12_cs13_cs15_cs17_upgrades_dpapi_history_and_preserves_late_settlement() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    let [settled_a, settled_b, missing, in_flight, local_missing] =
+        legacy_fixture::seed_legacy(&db);
+    // 解密失败不得留下半成品；修复旧库后仍可重试整次迁移。
+    assert!(Ledger::open(root.path()).is_err());
+    legacy_fixture::repair_legacy_employee(&db);
+    drop(db);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    let january = ledger.snapshot(JAN).unwrap();
+    reconcile(&january);
+    assert_eq!(january.since, "2026-01-01T00:00:00+08:00");
+    assert!(january.incomplete);
+    assert_eq!(january.ranges.each_ref().map(|r| r.missing), [1, 1, 2]);
+    let day = &january.ranges[0];
+    assert_eq!(day.employees[0].id, "000001");
+    assert_eq!(day.employees[0].tokens, amount(32, 10, 45));
+    assert_eq!(day.employees[1].id, EMPLOYEE);
+    assert_eq!(day.employees[1].tokens, amount(30, 10, 43));
+    assert_eq!(day.nodes[0].ip, "192.0.2.10");
+    assert_eq!(day.nodes[0].tokens, amount(32, 10, 45));
+    assert_eq!(day.nodes[1].ip, "192.0.2.11");
+    assert_eq!(day.nodes[1].tokens, amount(30, 10, 43));
+    assert_eq!(ledger.today(JAN).unwrap(), (60, true));
+    let metrics = ledger.metrics(JAN).unwrap();
+    let a = &metrics[&A][0];
+    let b = &metrics[&B][0];
+    assert_eq!(
+        (&*a.success, &*a.first, &*a.speed),
+        ("100.0%", "200 ms", "10.0 Token/s")
+    );
+    assert_eq!((&*b.success, &*b.first, &*b.speed), ("0.0%", "125 ms", "—"));
+
+    let late = amount(6, 14, 22);
+    let duplicate = amount(90, 90, 180);
+    ledger.settle(settled_a, A, duplicate).unwrap();
+    ledger.settle(settled_b, B, duplicate).unwrap();
+    ledger.settle(missing, A, late).unwrap();
+    ledger.settle(missing, A, duplicate).unwrap();
+    ledger.settle(in_flight, B, late).unwrap();
+    ledger.local(local_missing, FEB, Some(late)).unwrap();
+    let new_attempt = Uuid::from_u128(9);
+    ledger.begin(new_attempt, A, EMPLOYEE, FEB).unwrap();
+    ledger.settle(new_attempt, A, amount(2, 3, 5)).unwrap();
+    drop(ledger);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    let february = ledger.snapshot(FEB).unwrap();
+    reconcile(&february);
+    assert!(!february.incomplete);
+    assert_eq!(february.ranges.each_ref().map(|r| r.missing), [0, 0, 0]);
+    assert_eq!(sum(&february.ranges[0].employees), amount(8, 17, 27));
+    assert_eq!(sum(&february.ranges[1].employees), amount(8, 17, 27));
+    assert_eq!(february.ranges[2].employees[0].id, EMPLOYEE);
+    assert_eq!(february.ranges[2].employees[0].tokens, amount(38, 27, 70));
+    assert_eq!(february.ranges[2].employees[1].id, "000001");
+    assert_eq!(february.ranges[2].employees[1].tokens, amount(38, 24, 67));
+    assert_eq!(february.ranges[2].nodes[0].tokens, amount(40, 27, 72));
+    assert_eq!(february.ranges[2].nodes[1].tokens, amount(36, 24, 65));
+    assert_eq!(ledger.metrics(FEB).unwrap()[&B][0].success, "—");
+    let january = ledger.snapshot(JAN).unwrap();
+    assert_eq!(sum(&january.ranges[0].employees), amount(68, 34, 110));
+    assert_eq!(ledger.metrics(JAN).unwrap()[&A][0].speed, "16.0 Token/s");
+    assert_eq!(ledger.today(JAN).unwrap(), (82, false));
+    assert_eq!(ledger.today(FEB).unwrap(), (0, false));
+}
+
+#[test]
+fn cs16_metrics_weight_samples_across_days_and_exclude_unusable_samples() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    ledger.register(B, "192.0.2.11", "").unwrap();
+    let old = JAN - 1;
+    let samples = [
+        (old, true, false, Some(300), 2_000, Some(30)),
+        (old, false, false, None, 300, Some(400)),
+        (JAN, true, false, Some(100), 1_000, Some(90)),
+        (JAN, true, false, Some(200), 0, Some(20)),
+        (JAN, true, false, Some(400), 500, None),
+        (JAN, true, true, Some(9_999), 1_000, Some(999)),
+    ];
+    for (index, (day, success, cancelled, first_ms, generation_ms, output)) in
+        samples.into_iter().enumerate()
+    {
+        let attempt = Uuid::from_u128(u128::try_from(index + 1).unwrap());
+        ledger.begin(attempt, A, EMPLOYEE, day).unwrap();
+        let sample = Sample {
+            success,
+            cancelled,
+            first_ms,
+            generation_ms,
+        };
+        if index == 0 {
+            ledger.settle(attempt, A, amount(0, 30, 30)).unwrap();
+        }
+        ledger.finish(attempt, A, sample).unwrap();
+        if let Some(output) = output {
+            ledger
+                .settle(attempt, A, amount(0, output, output))
+                .unwrap();
+        }
+        ledger.finish(attempt, A, sample).unwrap();
+    }
+    drop(ledger);
+    let ledger = Ledger::open(root.path()).unwrap();
+    let metrics = ledger.metrics(JAN).unwrap();
+    let [day, month, all] = &metrics[&A];
+    assert_eq!(
+        (&*day.success, &*day.first, &*day.speed),
+        ("100.0%", "233 ms", "90.0 Token/s")
+    );
+    for range in [month, all] {
+        assert_eq!(
+            (&*range.success, &*range.first, &*range.speed),
+            ("80.0%", "250 ms", "40.0 Token/s")
+        );
+    }
+    let no_samples = ledger.metrics(FEB).unwrap();
+    for range in [&no_samples[&A][0], &no_samples[&A][1], &no_samples[&B][2]] {
+        assert_eq!(
+            (&*range.success, &*range.first, &*range.speed),
+            ("—", "—", "—")
+        );
+    }
+}
+
+#[test]
+fn cs17_local_usage_persists_and_late_report_never_moves_days() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    ledger.local(a, JAN, None).unwrap();
+    ledger.local(b, JAN, Some(amount(28, 30, 60))).unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (60, true));
+    drop(ledger);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (60, true));
+    assert_eq!(ledger.today(FEB).unwrap(), (0, false));
+    ledger.local(a, FEB, Some(amount(20, 30, 55))).unwrap();
+    ledger.local(a, FEB, Some(amount(20, 30, 99))).unwrap();
+    ledger.local(b, JAN, None).unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (115, false));
+    assert_eq!(ledger.today(FEB).unwrap(), (0, false));
+    let snapshot = ledger.snapshot(JAN).unwrap();
+    assert!(snapshot.ranges[2].employees.is_empty());
+    assert!(snapshot.ranges[2].nodes.is_empty());
+}

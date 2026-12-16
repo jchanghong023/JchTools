@@ -1,0 +1,855 @@
+import { ScrollView } from "std-widgets.slint";
+import { ComboBox, ListView, TextEdit, Spinner, AboutSlint, Palette } from "std-widgets.slint";
+
+import { Design } from "./theme.slint";
+import { OrganizerPage } from "./pages/organizer.slint";
+import { ExtractPage } from "./pages/extract.slint";
+import { MdPage } from "./pages/md.slint";
+import { GitPage } from "./pages/git.slint";
+import { CodeAgentPage } from "./pages/codeagent.slint";
+import { CodeAgentSharing } from "./pages/codeagent-sharing.slint";
+export { CodeAgentSharing, SharingUsageRow, SharingNodeRow } from "./pages/codeagent-sharing.slint";
+import { AboutPage } from "./pages/about.slint";
+import { Meeting, MeetingPage } from "./pages/meeting.slint";
+export { Meeting, MeetingRoom } from "./pages/meeting.slint";
+import { SettingsPage } from "./pages/settings.slint";
+import { ConvertPage } from "./pages/convert.slint";
+import { SnapPage } from "./pages/snap.slint";
+import { ScheduledTasksPage } from "./pages/scheduled-tasks.slint";
+import { SystemPressurePage } from "./pages/system-pressure.slint";
+import { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
+export { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
+import { Label, Muted, Surface, BrandBadge, Ico, Dot, NavItem, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
+
+export component AppWindow inherits Window {
+    title: "秒启工具箱";
+    icon: @image-url("../resources/app-icon.png");
+    no-frame: true;
+    resize-border-width: 6px;
+    preferred-width: 1120px; preferred-height: 720px;
+    min-width: 960px; min-height: 620px;
+    background: Design.canvas;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+    in-out property <string> directory;
+    in-out property <int> screen: 0;
+    in-out property <int> panel: 0;
+    in-out property <int> section: 0;
+    in-out property <bool> show-advanced: false;
+    in-out property <bool> busy: false;
+    // 代理检测独立于目录整理的 busy：检测期间关窗不得被「任务仍在处理文件」误拦。
+    in-out property <bool> ready: false;
+    in-out property <bool> paused: false;
+    in-out property <bool> has-task: false;
+    // 计划勾选是否可编辑：以任务库状态为准（ready 才可编辑）。ready 属性会因勾选保存
+    // 在途短暂降下，不能直接复用它做勾选门禁（C-11：已结束任务的行不得再可点击）。
+    in-out property <bool> plan-editable: false;
+    in-out property <string> status: "请选择需要整理的目录";
+    in-out property <string> metrics: "尚未扫描";
+    in-out property <string> summary;
+    in-out property <string> log-text;
+    // U-10：只切换日志呈现面积，不复制日志或更改任务状态。
+    in-out property <bool> log-expanded: false;
+    out property <string> expanded-log-text: root.screen == 5 ? root.convert-log-text : root.log-text;
+    in-out property <string> error-text;
+    in-out property <string> notice-text;
+    in-out property <string> plan-page-label: "未生成计划";
+    in-out property <bool> plan-prev-enabled: false;
+    in-out property <bool> plan-next-enabled: false;
+    in property <string> app-version;
+    in-out property <int> theme: 0;
+    in-out property <[RuleRow]> rules;
+    in-out property <[PlanRow]> plans;
+    in-out property <[ToolRow]> tools;
+    // 当前选中的工具 id：侧栏高亮跟随它，而不是写死“screen==0 就全亮”，
+    // 以后注册第二个工具时不会互相串高亮。
+    in-out property <string> active-tool-id: "directory-organizer";
+    in-out property <int> tool-count: 1;
+    in-out property <string> tool-search;
+    in-out property <int> confirm-kind: 0;
+    in-out property <string> confirm-text;
+    in-out property <bool> acknowledge: false;
+    // X-02：解压确认框在后台清点压缩包期间置真——数量未知时不得允许确认启动。
+    in-out property <bool> confirm-pending: false;
+    in-out property <bool> system-dark: false;
+    in-out property <float> progress: -1;
+    in-out property <string> progress-note;
+    in-out property <int> plan-delete-count: 0;
+    in-out property <int> plan-move-count: 0;
+    in-out property <int> plan-git-count: 0;
+    in-out property <int> plan-empty-count: 0;
+    in-out property <int> plan-filter: 0;
+    in-out property <int> quarantined-count: 0;
+    // U-10：本次解压失败项分页列表（递归解压页「失败列表」面板）。任务结束或取消后仍可
+    // 查看，启动下一次解压任务或退出前保留；切换工具不清空（Rust 侧状态持久，此处只呈现）。
+    in-out property <[FailRow]> fail-rows;
+    in-out property <int> fail-total: 0;
+    // 尚未关联到本次解压任务的任务库时为 false：列表区如实显示尚无本次结果。
+    in-out property <bool> fail-ready: false;
+    in-out property <string> fail-page-label: "第 1 页";
+    in-out property <bool> fail-prev-enabled: false;
+    in-out property <bool> fail-next-enabled: false;
+    // MD 整理（M 分区）：合并输入/输出与拆分输入/输出，任务参数直接在功能页面提供（R-01）。
+    in-out property <int> md-subpage: 0;          // 0 合并 MD，1 拆分 MD
+    in-out property <string> md-input-dir;
+    in-out property <bool> md-recursive: false;   // M-02：不递归 / 递归
+    in-out property <string> md-output-name: "merged.md";
+    in-out property <string> md-output-dir;
+    in-out property <string> md-split-file;
+    in-out property <string> md-split-size: "1";
+    in-out property <int> md-split-unit: 0;       // 0 KB，1 MB（M-08：1024 换算）
+    private property <string> md-split-error: root.md-split-size-error(root.md-split-size, root.md-split-unit);
+    in-out property <string> md-split-dir;
+    // Git 工具（G 分区）：仓库输入与实时执行信息（G-13）。
+    in-out property <string> git-repo;
+    in-out property <string> git-branch;
+    in-out property <string> git-upstream;
+    in-out property <int> git-total: 0;
+    in-out property <int> git-done: 0;
+    in-out property <string> git-current;
+    in-out property <string> git-stage;
+    in-out property <int> git-retry: 0;
+    in-out property <int> git-retry-wait: 0;
+    in-out property <string> git-state;
+    // 转 Markdown（T 分区）：独立可选工具的输入、输出与运行状态。
+    in-out property <string> convert-input-dir;
+    in-out property <string> convert-output-dir;
+    in-out property <string> convert-runtime-dir;
+    in-out property <bool> convert-flat: false;
+    in-out property <bool> convert-pdf: true;
+    in-out property <bool> convert-office: true;
+    in-out property <bool> convert-images: true;
+    in-out property <bool> convert-media: true;
+    in-out property <bool> convert-other: true;
+    in-out property <string> convert-timeout-secs: "21600";
+    in-out property <string> convert-timeout-error;
+    in-out property <bool> convert-ready: false;
+    in-out property <bool> convert-runtime-confirmed: false;
+    in-out property <bool> convert-initializing: false;
+    in-out property <bool> convert-preparing: false;
+    in-out property <bool> convert-runtime-saving: false;
+    in-out property <string> convert-status: "尚未检查可选组件";
+    in-out property <string> convert-detail-text;
+    in-out property <bool> convert-detail-open: false;
+    in-out property <string> convert-metrics: "尚未开始";
+    in-out property <string> convert-log-text;
+    in-out property <string> convert-progress-note;
+    in-out property <float> convert-progress: -1;
+    // 截图 OCR：资产初始化与独立后台服务的状态分开呈现。
+    in-out property <bool> snap-ready: false;
+    in-out property <bool> snap-initializing: false;
+    in-out property <string> snap-asset-status: "尚未检查可选组件";
+    in-out property <string> snap-asset-detail;
+    in-out property <bool> snap-detail-open: false;
+    in-out property <string> snap-progress;
+    in-out property <bool> snap-connected: false;
+    in-out property <string> snap-service-status: "尚未连接后台服务";
+    in-out property <string> snap-model: "uninitialized";
+    in-out property <string> snap-task: "idle";
+    in-out property <string> snap-hotkey: "Ctrl+Alt+O";
+    in-out property <string> snap-hotkey-draft: "Ctrl+Alt+O";
+    in-out property <bool> snap-recording: false;
+    in-out property <string> snap-copy-hotkey: "Ctrl+Alt+C";
+    in-out property <string> snap-copy-hotkey-draft: "Ctrl+Alt+C";
+    in-out property <string> snap-max-image-kb: "1000";
+    in-out property <string> snap-max-image-kb-draft: "1000";
+    in-out property <bool> snap-copy-recording: false;
+    in-out property <bool> snap-copy-available: false;
+    in-out property <bool> snap-copy-saving: false;
+    in-out property <bool> snap-copy-confirming: false;
+    in-out property <string> snap-copy-settings-error;
+    in-out property <bool> snap-autostart: false;
+    in-out property <bool> snap-autostart-draft: false;
+    in-out property <string> snap-error;
+    in-out property <bool> snap-request-pending: false;
+    // CA-01～CA-07：只呈现去敏状态，不接收或显示凭据。
+    in-out property <string> codeagent-interval;
+    in-out property <bool> codeagent-draft-edited: false;
+    in-out property <bool> codeagent-pending: false;
+    in-out property <bool> codeagent-running: false;
+    in-out property <bool> codeagent-check-failed: false;
+    in-out property <string> codeagent-status: "打开页面后连接独立后台";
+    in-out property <string> codeagent-last-check: "尚未检查";
+    // 仅用于界面展示的格式化时间；codeagent-last-check 保留 Rust 原始值透传契约。
+    // 默认空串：未设置展示值时由页面回退到原始值（兼容只注入 raw 的测试夹具）。
+    in-out property <string> codeagent-last-check-display: "";
+    in-out property <string> codeagent-result: "等待首次检查";
+    in-out property <string> codeagent-effective-interval: "默认检查间隔：60 秒";
+    in-out property <string> codeagent-error;
+    in-out property <bool> system-pressure-running: false;
+    in-out property <bool> system-pressure-pending: false;
+    in-out property <string> system-pressure-status: "正在查询实际运行状态…";
+    in-out property <string> system-pressure-error;
+    in-out property <string> system-pressure-path;
+    callback system-pressure-start();
+    callback system-pressure-stop();
+    in-out property <[ScheduledTaskRow]> scheduled-rows;
+    in-out property <[ScheduledRunRow]> scheduled-runs;
+    in-out property <string> scheduled-selected;
+    in-out property <string> scheduled-selected-run;
+    in-out property <string> scheduled-status;
+    in-out property <string> scheduled-error;
+    in-out property <bool> scheduled-pending;
+    in-out property <bool> scheduled-editor-open;
+    in-out property <bool> scheduled-advanced;
+    in-out property <bool> scheduled-log-open;
+    in-out property <string> scheduled-name;
+    in-out property <string> scheduled-command;
+    in-out property <string> scheduled-directory;
+    in-out property <string> scheduled-interval: "1";
+    in-out property <int> scheduled-unit;
+    in-out property <int> scheduled-shell;
+    in-out property <string> scheduled-environment;
+    in-out property <string> scheduled-timeout;
+    in-out property <bool> scheduled-enabled;
+    in-out property <string> scheduled-log-text;
+    in-out property <string> exceed-status;
+    in-out property <string> exceed-log;
+    in-out property <string> exceed-selection;
+    in-out property <bool> exceed-busy;
+    callback exceed-action(string);
+    callback scheduled-new();
+    callback scheduled-edit(string);
+    callback scheduled-delete(string);
+    callback scheduled-toggle(string);
+    callback scheduled-run(string);
+    callback scheduled-stop(string);
+    callback scheduled-show-logs(string);
+    callback scheduled-select-run(string);
+    callback scheduled-save();
+    callback scheduled-browse();
+    callback scheduled-export-log();
+    callback codeagent-save-interval();
+    callback snap-initialize();
+    callback snap-cancel-initialize();
+    callback snap-connect();
+    callback snap-record-key(string, bool, bool, bool, bool);
+    callback snap-save-settings();
+    callback snap-save-copy-settings();
+    callback snap-draft-autostart(bool);
+    callback snap-retry-load();
+    callback snap-capture();
+    callback choose-directory();
+    callback root-edited();
+    callback select-tool(string);
+    callback search-tools(string);
+    callback navigation(int);
+    callback select-section(int);
+    callback select-theme(int);
+    callback toggle-advanced(bool);
+    callback rule-bool(string,bool);
+    callback rule-choice(string,int);
+    callback rule-text(string,string);
+    callback request-start();
+    callback request-apply();
+    callback confirmed(int);
+    callback pause-task();
+    callback cancel-task();
+    callback plan-toggle(string,bool);
+    callback plan-page(int);
+    callback filter-plan(string);
+    callback open-report();
+    callback request-extract-start();
+    // U-10：失败列表翻页（direction < 0 上一页，> 0 下一页）。
+    callback fail-page(int);
+    // MD 整理回调（M 分区）：目录/文件选择与任务启动。
+    callback md-select-subpage(int);
+    callback md-choose-input();
+    callback md-choose-output();
+    callback md-split-choose-file();
+    callback md-split-choose-dir();
+    callback md-merge-start();
+    callback md-split-start();
+    pure callback md-split-size-error(string, int) -> string;
+    // Git 工具回调（G 分区）：仓库选择、启动与停止（G-15）。
+    callback git-choose-repo();
+    callback git-start();
+    callback git-stop();
+    // 转 Markdown 回调（T 分区）：组件状态、目录选择与任务控制。
+    callback convert-choose-input();
+    callback convert-choose-output();
+    callback settings-action(string);
+    in-out property <bool> settings-loaded: false;
+    in-out property <bool> settings-load-failed: false;
+    in-out property <string> settings-document-status: "正在检查…";
+    in-out property <string> settings-snapshot-status: "正在检查…";
+    in-out property <string> settings-ffmpeg-status: "正在检查…";
+    in-out property <string> settings-audio-model-status: "正在检查…";
+    in-out property <string> settings-media-status: "正在检查…";
+    in-out property <string> settings-release: "";
+    in-out property <bool> settings-audio-failed: false;
+    out property <bool> settings-download-enabled: root.settings-loaded && root.convert-runtime-confirmed && !root.busy && !root.convert-initializing && !root.convert-preparing && !root.convert-runtime-saving && !root.snap-initializing && root.confirm-kind == 0;
+    in-out property <string> settings-status: "正在读取配置…";
+
+    callback convert-selection-changed();
+    callback convert-timeout-edited();
+    callback convert-start();
+    callback convert-stop();
+    callback window-drag-start(length,length);
+    callback window-drag-move(length,length);
+    property <length> caption-area: 138px;
+    property <bool> compact-rail: root.height < 680px;
+    property <length> rail-width: 216px;
+    property <length> page-padding: 24px;
+
+    // 主题：0 跟随系统，1 浅色，2 深色；自绘配色与控件配色保持一致
+    function apply-theme() {
+        Palette.color-scheme = root.theme == 1 ? ColorScheme.light : root.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
+        Design.dark = root.theme == 2 || (root.theme == 0 && root.system-dark);
+    }
+    init => { root.apply-theme(); }
+    changed theme => { root.apply-theme(); }
+    changed system-dark => { root.apply-theme(); }
+    callback scheduled-visible-changed(bool);
+    callback pressure-visible-changed(bool);
+    callback pump-state-changed();
+    private property <int> pump-sharing-tab: CodeAgentSharing.tab;
+    changed pump-sharing-tab => { root.pump-state-changed(); }
+    changed busy => { root.pump-state-changed(); }
+    changed convert-initializing => { root.pump-state-changed(); }
+    changed convert-preparing => { root.pump-state-changed(); }
+    changed convert-runtime-saving => { root.pump-state-changed(); }
+    changed snap-initializing => { root.pump-state-changed(); }
+    changed active-tool-id => { root.pump-state-changed(); }
+    changed screen => {
+        root.log-expanded = false;
+        Meeting.action("page");
+        root.scheduled-visible-changed(root.screen == 9);
+        root.pressure-visible-changed(root.screen == 10);
+        root.pump-state-changed();
+    }
+    changed panel => { root.log-expanded = false; root.pump-state-changed(); }
+
+    // 页面标题（标题栏文档位与页头共用同一映射）
+    function screen-title() -> string {
+        return root.screen == 0 ? "目录整理" : root.screen == 2 ? "递归解压"
+            : root.screen == 3 ? "MD 整理" : root.screen == 4 ? "Git 工具" : root.screen == 5 ? "转 Markdown" : root.screen == 6 ? "截图 OCR" : root.screen == 7 ? "设置" : root.screen == 8 ? "CodeAgent" : root.screen == 9 ? "定时任务" : root.screen == 10 ? "系统压力记录" : root.screen == 11 ? "会议预约" : "关于";
+    }
+    // 侧栏图标按工具 id 映射（registry 中注册的 id）
+    function tool-icon(id: string) -> int {
+        if (id == "recursive-extract") { return 2; }
+        if (id == "directory-organizer") { return 0; }
+        if (id == "md-organizer") { return 3; }
+        if (id == "markdown-converter") { return 4; }
+        if (id == "git-tools") { return 5; }
+        if (id == "snap-ocr") { return 6; }
+        if (id == "codeagent") { return 7; }
+        if (id == "scheduled-tasks") { return 14; }
+        if (id == "meeting-booking") { return 14; }
+        if (id == "system-pressure") { return 15; }
+        return 0;
+    }
+
+    // 无系统标题栏：顶部条带负责拖动与窗口按钮，其余内容与普通窗口一致
+    TouchArea {
+        x: 0; y: 0; width: parent.width; height: 46px;
+        accessible-role: button;
+        accessible-label: "窗口标题栏：拖动移动窗口，双击切换最大化";
+        accessible-action-default => { root.maximized = !root.maximized; }
+        double-clicked => { root.maximized = !root.maximized; }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { root.window-drag-start(self.mouse-x, self.mouse-y); }
+        }
+        moved => { root.window-drag-move(self.mouse-x, self.mouse-y); }
+    }
+
+    VerticalLayout {
+        spacing: 0px;
+        // ===== 标题栏（46px）：品牌 + 产品名 + 当前工具；右侧窗口按钮见文件末尾覆盖层 =====
+        Rectangle {
+            height: 46px;
+            background: Design.rail;
+            HorizontalLayout {
+                padding-left: 16px;
+                spacing: 10px;
+                cross-axis-alignment: center;
+                BrandBadge { width: 24px; height: 24px; }
+                Text { text: "秒启工具箱"; font-size: 13px; font-weight: 600; color: Design.ink; vertical-alignment: center; horizontal-stretch: 0; }
+                Rectangle { width: 1px; height: 14px; background: Design.line-strong; }
+                Text { text: root.screen-title(); font-size: 11.5px; color: Design.muted-2; vertical-alignment: center; overflow: elide; horizontal-stretch: 0; }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Design.line; }
+        }
+        HorizontalLayout {
+            spacing: 0px;
+            // 搜索固定在顶端，工具列表独立滚动，设置与关于始终可达。
+            Rectangle {
+                width: root.rail-width;
+                background: Design.rail;
+                Rectangle { x: parent.width - 1px; width: 1px; height: parent.height; background: Design.line; }
+                VerticalLayout {
+                    padding: 12px; padding-bottom: 14px; spacing: 4px;
+                    if root.tool-count > 5: Field {
+                        height: 32px; icon: 8;
+                        placeholder-text: "搜索工具";
+                        text <=> root.tool-search;
+                        enabled: root.confirm-kind == 0;
+                        edited(value) => { root.search-tools(value); }
+                    }
+                    Rectangle { height: 10px; background: transparent; }
+                    HorizontalLayout { padding-left: 10px; padding-right: 10px;
+                        Text { text: "工作台"; font-size: 12px; font-weight: 600; color: Design.muted-2; }
+                    }
+                    Rectangle { height: 4px; background: transparent; }
+                    tool-scroll := ScrollView {
+                        vertical-stretch: 1;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            width: tool-scroll.visible-width; spacing: root.compact-rail ? 2px : 4px;
+                            for tool in root.tools: NavItem {
+                                height: root.compact-rail ? 32px : 36px;
+                                text: tool.name;
+                                icon: root.tool-icon(tool.id);
+                                active: tool.id == root.active-tool-id;
+                                // 确认层打开时不改变原有导航门禁。
+                                enabled: root.confirm-kind == 0;
+                                clicked => { root.select-tool(tool.id); }
+                            }
+                            if root.tools.length == 0: VerticalLayout {
+                                padding-top: 16px; padding-left: 10px; padding-right: 10px; spacing: 4px;
+                                vertical-stretch: 0;
+                                Label { text: "未找到匹配的工具"; font-weight: 600; font-size: 12.5px; wrap: word-wrap; vertical-stretch: 0; }
+                                Muted { text: "请尝试其它关键词或清空搜索。"; color: Design.muted-2; vertical-stretch: 0; }
+                                // 额外高度只由此占位吸收，避免空态两行被均分拉开。
+                                Rectangle { vertical-stretch: 1; background: transparent; }
+                            }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Design.line; }
+                    NavItem { text: "设置"; icon: 13; active: root.screen == 7; enabled: root.confirm-kind == 0; clicked => { root.navigation(7); } }
+                    NavItem { text: "关于"; icon: 1; active: root.screen == 1; enabled: root.confirm-kind == 0; clicked => { root.navigation(1); } }
+                    Rectangle { height: 1px; background: Design.line; }
+                    HorizontalLayout {
+                        padding-top: 10px; padding-bottom: 2px; spacing: 6px;
+                        alignment: center; cross-axis-alignment: center;
+                        Ico { kind: 20; tint: Design.muted-2; width: 14px; height: 14px; }
+                        Text { text: "最快启动速度 · 最少资源占用"; font-size: 12px; color: Design.muted-2;
+                            wrap: word-wrap; vertical-alignment: center; }
+                    }
+                }
+            }
+            // ===== 内容区 =====
+            VerticalLayout {
+                padding-left: root.screen == 8 ? 0px : root.page-padding;
+                padding-right: root.screen == 8 ? 0px : root.page-padding;
+                padding-top: root.screen == 8 ? 0px : 12px; padding-bottom: root.screen == 8 ? 0px : 12px;
+                spacing: 8px;
+                // 标题与说明分层，长说明只在自己的区域省略，不挤压入口按钮。
+                if root.screen != 8: HorizontalLayout { height: 44px; spacing: 16px; cross-axis-alignment: center;
+                    VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                        Label { text: root.screen == 1 ? "关于秒启工具箱" : root.screen-title();
+                            font-size: 22px; font-weight: 700; vertical-alignment: center; }
+                        Muted { text: root.screen == 0 ? "先预览去重、归类与清理计划，确认后再执行。不解压文件。"
+                            : root.screen == 2 ? "完整解压后永久删除原包及分卷（不可恢复）。失败或未完全解开的包会保留。"
+                            : root.screen == 3 ? "合并或拆分 Markdown 文件，保留原文件。"
+                            : root.screen == 4 ? "逐文件提交并推送；冲突即停，失败无限重试（可停止）。"
+                            : root.screen == 5 ? "将文档、图片和媒体转为 Markdown，保留目录层级或平铺输出。"
+                            : root.screen == 6 ? "热键截图与识别由独立后台运行，关闭窗口不影响托盘和热键。"
+                            : root.screen == 7 ? "管理 W3 账号、共享组件与后台服务。"
+                            : root.screen == 9 ? "按分钟或小时定期执行本地命令，关闭窗口后仍会运行。"
+                            : root.screen == 11 ? "按时寻找会议室，预约成功后自动停止。关闭窗口不影响已启动的预约。"
+                            : root.screen == 10 ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
+                            : "版本信息、外观与开源许可";
+                            wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                    }
+                    if root.busy: Spinner { width: 18px; height: 18px; }
+                    if root.screen == 5: AppButton { text: "前往设置"; small: true;
+                        enabled: root.confirm-kind == 0; clicked => { root.navigation(7); } }
+                }
+                // 长错误按完整正文换行，允许横幅随内容增高，避免关键处置指引被单行省略。
+                if root.error-text != "": Rectangle {
+                    min-height: 40px; border-radius: 8px; vertical-stretch: 0;
+                    background: Design.danger-bg;
+                    border-width: 1px; border-color: Design.danger-line;
+                    HorizontalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 14px; padding-right: 10px; spacing: 12px; cross-axis-alignment: center;
+                        Rectangle { width: 4px; height: 20px; border-radius: 2px; background: Design.danger; vertical-stretch: 0; }
+                        Text { text: root.error-text; wrap: word-wrap; color: Design.danger-ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        AppButton { text: "关闭"; small: true; enabled: root.confirm-kind == 0; clicked => { root.error-text = ""; } }
+                    }
+                }
+                // 成功/中性提示与错误分开：复制完成这类消息不再用红色错误样式。
+                if root.notice-text != "": Rectangle {
+                    min-height: 40px; border-radius: 8px; vertical-stretch: 0;
+                    background: Design.info-bg;
+                    border-width: 1px; border-color: Design.info-line;
+                    HorizontalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 14px; padding-right: 10px; spacing: 12px; cross-axis-alignment: center;
+                        Rectangle { width: 4px; height: 20px; border-radius: 2px; background: Design.accent; vertical-stretch: 0; }
+                        Text { text: root.notice-text; wrap: word-wrap; color: Design.accent-ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        AppButton { text: "关闭"; small: true; enabled: root.confirm-kind == 0; clicked => { root.notice-text = ""; } }
+                    }
+                }
+                // ============ 目录整理 ============
+if root.screen == 0: OrganizerPage {
+        busy: root.busy;
+        confirm-kind: root.confirm-kind;
+        has-task: root.has-task;
+        metrics: root.metrics;
+        paused: root.paused;
+        plan-delete-count: root.plan-delete-count;
+        plan-editable: root.plan-editable;
+        plan-empty-count: root.plan-empty-count;
+        plan-git-count: root.plan-git-count;
+        plan-move-count: root.plan-move-count;
+        plan-next-enabled: root.plan-next-enabled;
+        plan-page-label: root.plan-page-label;
+        plan-prev-enabled: root.plan-prev-enabled;
+        plans: root.plans;
+        progress: root.progress;
+        progress-note: root.progress-note;
+        ready: root.ready;
+        rules: root.rules;
+        section: root.section;
+        show-advanced: root.show-advanced;
+        status: root.status;
+        summary: root.summary;
+        directory <=> root.directory;
+        log-expanded <=> root.log-expanded;
+        log-text <=> root.log-text;
+        panel <=> root.panel;
+        plan-filter <=> root.plan-filter;
+        cancel-task => root.cancel-task();
+        choose-directory => root.choose-directory();
+        filter-plan(a) => root.filter-plan(a);
+        open-report => root.open-report();
+        pause-task => root.pause-task();
+        plan-page(a) => root.plan-page(a);
+        plan-toggle(a, b) => root.plan-toggle(a, b);
+        request-apply => root.request-apply();
+        request-start => root.request-start();
+        root-edited => root.root-edited();
+        rule-bool(a, b) => root.rule-bool(a, b);
+        rule-choice(a, b) => root.rule-choice(a, b);
+        rule-text(a, b) => root.rule-text(a, b);
+        select-section(a) => root.select-section(a);
+        toggle-advanced(a) => root.toggle-advanced(a);
+    }
+                // ============ 递归解压 ============
+if root.screen == 2: ExtractPage {
+        busy: root.busy;
+        confirm-kind: root.confirm-kind;
+        fail-next-enabled: root.fail-next-enabled;
+        fail-page-label: root.fail-page-label;
+        fail-prev-enabled: root.fail-prev-enabled;
+        fail-ready: root.fail-ready;
+        fail-rows: root.fail-rows;
+        fail-total: root.fail-total;
+        metrics: root.metrics;
+        paused: root.paused;
+        progress: root.progress;
+        progress-note: root.progress-note;
+        quarantined-count: root.quarantined-count;
+        rules: root.rules;
+        screen: root.screen;
+        section: root.section;
+        show-advanced: root.show-advanced;
+        status: root.status;
+        directory <=> root.directory;
+        log-expanded <=> root.log-expanded;
+        log-text <=> root.log-text;
+        panel <=> root.panel;
+        cancel-task => root.cancel-task();
+        choose-directory => root.choose-directory();
+        fail-page(a) => root.fail-page(a);
+        pause-task => root.pause-task();
+        request-extract-start => root.request-extract-start();
+        root-edited => root.root-edited();
+        rule-bool(a, b) => root.rule-bool(a, b);
+        rule-choice(a, b) => root.rule-choice(a, b);
+        rule-text(a, b) => root.rule-text(a, b);
+        select-section(a) => root.select-section(a);
+        toggle-advanced(a) => root.toggle-advanced(a);
+    }
+                // ============ MD 整理 ============
+if root.screen == 3: MdPage {
+        busy: root.busy;
+        confirm-kind: root.confirm-kind;
+        md-split-error: root.md-split-error;
+        md-subpage: root.md-subpage;
+        metrics: root.metrics;
+        progress: root.progress;
+        status: root.status;
+        log-expanded <=> root.log-expanded;
+        log-text <=> root.log-text;
+        md-input-dir <=> root.md-input-dir;
+        md-output-dir <=> root.md-output-dir;
+        md-output-name <=> root.md-output-name;
+        md-recursive <=> root.md-recursive;
+        md-split-dir <=> root.md-split-dir;
+        md-split-file <=> root.md-split-file;
+        md-split-size <=> root.md-split-size;
+        md-split-unit <=> root.md-split-unit;
+        cancel-task => root.cancel-task();
+        md-choose-input => root.md-choose-input();
+        md-choose-output => root.md-choose-output();
+        md-merge-start => root.md-merge-start();
+        md-select-subpage(a) => root.md-select-subpage(a);
+        md-split-choose-dir => root.md-split-choose-dir();
+        md-split-choose-file => root.md-split-choose-file();
+        md-split-start => root.md-split-start();
+    }
+                // ============ Git 工具 ============
+if root.screen == 4: GitPage {
+        busy: root.busy;
+        confirm-kind: root.confirm-kind;
+        git-branch: root.git-branch;
+        git-current: root.git-current;
+        git-done: root.git-done;
+        git-retry: root.git-retry;
+        git-retry-wait: root.git-retry-wait;
+        git-stage: root.git-stage;
+        git-state: root.git-state;
+        git-total: root.git-total;
+        git-upstream: root.git-upstream;
+        progress: root.progress;
+        status: root.status;
+        git-repo <=> root.git-repo;
+        log-expanded <=> root.log-expanded;
+        log-text <=> root.log-text;
+        git-choose-repo => root.git-choose-repo();
+        git-start => root.git-start();
+        git-stop => root.git-stop();
+    }
+                if root.screen == 7: settings-scroll := SettingsPage {
+                    busy: root.busy;
+                    confirm-kind: root.confirm-kind;
+                    convert-initializing: root.convert-initializing;
+                    convert-preparing: root.convert-preparing;
+                    convert-runtime-dir: root.convert-runtime-dir;
+                    convert-runtime-saving: root.convert-runtime-saving;
+                    settings-audio-failed: root.settings-audio-failed;
+                    settings-audio-model-status: root.settings-audio-model-status;
+                    settings-document-status: root.settings-document-status;
+                    settings-download-enabled: root.settings-download-enabled;
+                    settings-ffmpeg-status: root.settings-ffmpeg-status;
+                    settings-load-failed: root.settings-load-failed;
+                    settings-loaded: root.settings-loaded;
+                    settings-media-status: root.settings-media-status;
+                    settings-release: root.settings-release;
+                    settings-snapshot-status: root.settings-snapshot-status;
+                    settings-status: root.settings-status;
+                    snap-asset-detail: root.snap-asset-detail;
+                    snap-asset-status: root.snap-asset-status;
+                    snap-autostart-draft: root.snap-autostart-draft;
+                    snap-connected: root.snap-connected;
+                    snap-error: root.snap-error;
+                    snap-initializing: root.snap-initializing;
+                    snap-progress: root.snap-progress;
+                    snap-request-pending: root.snap-request-pending;
+                    snap-service-status: root.snap-service-status;
+                    snap-task: root.snap-task;
+                    settings-action(a) => root.settings-action(a);
+                    snap-cancel-initialize => root.snap-cancel-initialize();
+                    snap-connect => root.snap-connect();
+                    snap-draft-autostart(a) => root.snap-draft-autostart(a);
+                    snap-initialize => root.snap-initialize();
+                    snap-retry-load => root.snap-retry-load();
+                    snap-save-settings => root.snap-save-settings();
+                }
+                // ============ 转 Markdown ============
+                if root.screen == 5: ConvertPage {
+                    busy: root.busy;
+                    confirm-kind: root.confirm-kind;
+                    convert-detail-text: root.convert-detail-text;
+                    convert-initializing: root.convert-initializing;
+                    convert-log-text <=> root.convert-log-text;
+                    convert-metrics: root.convert-metrics;
+                    convert-preparing: root.convert-preparing;
+                    convert-progress: root.convert-progress;
+                    convert-progress-note: root.convert-progress-note;
+                    convert-ready: root.convert-ready;
+                    convert-runtime-saving: root.convert-runtime-saving;
+                    convert-status: root.convert-status;
+                    convert-timeout-error: root.convert-timeout-error;
+                    convert-detail-open <=> root.convert-detail-open;
+                    convert-flat <=> root.convert-flat;
+                    convert-images <=> root.convert-images;
+                    convert-input-dir <=> root.convert-input-dir;
+                    convert-media <=> root.convert-media;
+                    convert-office <=> root.convert-office;
+                    convert-other <=> root.convert-other;
+                    convert-output-dir <=> root.convert-output-dir;
+                    convert-pdf <=> root.convert-pdf;
+                    convert-timeout-secs <=> root.convert-timeout-secs;
+                    log-expanded <=> root.log-expanded;
+                    convert-choose-input => root.convert-choose-input();
+                    convert-choose-output => root.convert-choose-output();
+                    convert-selection-changed => root.convert-selection-changed();
+                    convert-start => root.convert-start();
+                    convert-stop => root.convert-stop();
+                    convert-timeout-edited => root.convert-timeout-edited();
+                    settings-action(a) => root.settings-action(a);
+                }
+                // ============ 截图 OCR：仅快捷键及后台状态 ============
+                // U-05：展开诊断详情时滚动整页，避免最小窗口裁掉状态卡片底部。
+                if root.screen == 6: snap-page-scroll := SnapPage {
+                    confirm-kind: root.confirm-kind;
+                    snap-asset-detail: root.snap-asset-detail;
+                    snap-asset-status: root.snap-asset-status;
+                    snap-connected: root.snap-connected;
+                    snap-error: root.snap-error;
+                    snap-hotkey: root.snap-hotkey;
+                    snap-hotkey-draft: root.snap-hotkey-draft;
+                    snap-copy-hotkey: root.snap-copy-hotkey;
+                    snap-copy-hotkey-draft: root.snap-copy-hotkey-draft;
+                    snap-max-image-kb: root.snap-max-image-kb;
+                    snap-max-image-kb-draft <=> root.snap-max-image-kb-draft;
+                    snap-copy-available: root.snap-copy-available;
+                    snap-copy-saving: root.snap-copy-saving;
+                    snap-copy-settings-error: root.snap-copy-settings-error;
+                    snap-copy-recording <=> root.snap-copy-recording;
+                    snap-model: root.snap-model;
+                    snap-request-pending: root.snap-request-pending;
+                    snap-service-status: root.snap-service-status;
+                    snap-task: root.snap-task;
+                    snap-detail-open <=> root.snap-detail-open;
+                    snap-recording <=> root.snap-recording;
+                    navigation(a) => root.navigation(a);
+                    snap-record-key(a, b, c, d, e) => root.snap-record-key(a, b, c, d, e);
+                    snap-save-settings => root.snap-save-settings();
+                    snap-save-copy-settings => root.snap-save-copy-settings();
+                }
+                // ============ CodeAgent ============
+                if root.screen == 8: CodeAgentPage {
+                    codeagent-check-failed: root.codeagent-check-failed;
+                    codeagent-effective-interval: root.codeagent-effective-interval;
+                    codeagent-interval <=> root.codeagent-interval;
+                    codeagent-last-check: root.codeagent-last-check;
+                    codeagent-last-check-display: root.codeagent-last-check-display;
+                    codeagent-pending: root.codeagent-pending;
+                    codeagent-result: root.codeagent-result;
+                    codeagent-running: root.codeagent-running;
+                    codeagent-status: root.codeagent-status;
+                    confirm-kind: root.confirm-kind;
+                    codeagent-draft-edited <=> root.codeagent-draft-edited;
+                    codeagent-error <=> root.codeagent-error;
+                    codeagent-save-interval => root.codeagent-save-interval();
+                }
+                // ============ 定时任务 ============
+                if root.screen == 9: ScheduledTasksPage {
+                    confirm-kind: root.confirm-kind;
+                    scheduled-rows: root.scheduled-rows;
+                    scheduled-runs: root.scheduled-runs;
+                    scheduled-selected-run <=> root.scheduled-selected-run;
+                    scheduled-status: root.scheduled-status;
+                    scheduled-error: root.scheduled-error;
+                    scheduled-pending: root.scheduled-pending;
+                    scheduled-editor-open <=> root.scheduled-editor-open;
+                    scheduled-advanced <=> root.scheduled-advanced;
+                    scheduled-log-open <=> root.scheduled-log-open;
+                    scheduled-name <=> root.scheduled-name;
+                    scheduled-command <=> root.scheduled-command;
+                    scheduled-directory <=> root.scheduled-directory;
+                    scheduled-interval <=> root.scheduled-interval;
+                    scheduled-unit <=> root.scheduled-unit;
+                    scheduled-shell <=> root.scheduled-shell;
+                    scheduled-environment <=> root.scheduled-environment;
+                    scheduled-timeout <=> root.scheduled-timeout;
+                    scheduled-enabled <=> root.scheduled-enabled;
+                    scheduled-log-text: root.scheduled-log-text;
+                    exceed-status: root.exceed-status;
+                    exceed-log: root.exceed-log;
+                    exceed-selection: root.exceed-selection;
+                    exceed-busy: root.exceed-busy;
+                    exceed-action(action) => { root.exceed-action(action); }
+                    scheduled-new => root.scheduled-new();
+                    scheduled-edit(id) => root.scheduled-edit(id);
+                    scheduled-delete(id) => root.scheduled-delete(id);
+                    scheduled-toggle(id) => root.scheduled-toggle(id);
+                    scheduled-run(id) => root.scheduled-run(id);
+                    scheduled-stop(id) => root.scheduled-stop(id);
+                    scheduled-show-logs(id) => root.scheduled-show-logs(id);
+                    scheduled-select-run(id) => root.scheduled-select-run(id);
+                    scheduled-save => root.scheduled-save();
+                    scheduled-browse => root.scheduled-browse();
+                    scheduled-export-log => root.scheduled-export-log();
+                }
+                // ============ 系统压力记录 ============
+                if root.screen == 11: MeetingPage { allowed: root.confirm-kind == 0; settings => { root.navigation(7); } }
+                if root.screen == 10: SystemPressurePage {
+                    confirm-kind: root.confirm-kind;
+                    system-pressure-running: root.system-pressure-running;
+                    system-pressure-pending: root.system-pressure-pending;
+                    system-pressure-status: root.system-pressure-status;
+                    system-pressure-error: root.system-pressure-error;
+                    system-pressure-path: root.system-pressure-path;
+                    system-pressure-start => root.system-pressure-start();
+                    system-pressure-stop => root.system-pressure-stop();
+                }
+                // ============ 关于 ============
+                // 内容总高在最小窗口（960×620）下会超出可视区，包进 ScrollView 滚动查看，
+                // 不再压缩裁切；视口宽度与设置页同口径钉住。
+if root.screen == 1: AboutPage {
+        app-version: root.app-version;
+        confirm-kind: root.confirm-kind;
+        theme: root.theme;
+        select-theme(a) => root.select-theme(a);
+    }
+            }
+        }
+    }
+    // U-10：窗口内展开覆盖内容区；标题栏保留，关闭任务的确认层仍在最上方。
+    if root.log-expanded: Rectangle {
+        y: 46px; width: 100%; height: parent.height - 46px;
+        background: Design.canvas;
+        TouchArea { }
+        VerticalLayout { padding: 16px;
+            LogCard {
+                title: root.screen-title() + " · 运行日志";
+                body: root.expanded-log-text;
+                expanded: true;
+                expansion-enabled: root.confirm-kind == 0;
+                toggle-expanded => { root.log-expanded = false; }
+            }
+        }
+    }
+    Rectangle {
+        x: parent.width - root.caption-area; y: 0; width: root.caption-area; height: 46px;
+        background: transparent;
+        HorizontalLayout { spacing: 0px;
+            CaptionButton { kind: 0; enabled: root.confirm-kind == 0; activated => { root.minimized = true; } }
+            CaptionButton { kind: 1; enabled: root.confirm-kind == 0; maximized: root.maximized; activated => { root.maximized = !root.maximized; } }
+            CaptionButton { kind: 2; enabled: root.confirm-kind == 0; activated => { root.close(); } }
+        }
+    }
+    // 确认层是唯一的模态层：任务运行中收到关闭请求时（confirm-kind=3）显示在最上层。
+    if root.confirm-kind != 0: Rectangle {
+        background: Design.scrim;
+        TouchArea { }
+        // 风险提示不随详情滚动；保持 620×335 及底部操作区位置不变。
+        Surface { width: 620px; height: 335px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; pop: true;
+            background: Design.card;
+            VerticalLayout { padding-left: 24px; padding-right: 24px; padding-top: 10px; padding-bottom: 24px; spacing: 8px;
+                VerticalLayout { vertical-stretch: 1; spacing: 8px;
+                    HorizontalLayout { spacing: 12px; vertical-stretch: 0;
+                        Label { text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; font-size: 20px; font-weight: 700; vertical-alignment: center; }
+                        // 清点中及零发现都不允许执行，不把未发现的压缩包误报为待删除。
+                        if root.confirm-kind != 1 || !root.confirm-pending: Label {
+                            text: root.confirm-kind == 1 ? "完整解压后将永久删除原包及分卷"
+                                : root.confirm-kind == 2 ? "删除不经回收站，无法恢复"
+                                : root.confirm-kind == 3 ? "已完成的操作不会自动回滚"
+                                : "覆盖后无法恢复原内容";
+                            color: Design.danger-ink; font-weight: 600;
+                            horizontal-alignment: right; vertical-alignment: center;
+                        }
+                    }
+                    TextEdit { text: root.confirm-text; read-only: true; vertical-stretch: 1; }
+                }
+                // 关闭确认不处理目录文件，不需要确认勾选；解压按 X-05 只删完整成功的原包及分卷，
+                // 且 S-02 要求破坏性确认明确告知不可恢复——文案必须说清「永久删除」。
+                // 该文案同时是 gui_smoke 的固定选择器，改动必须与 scripts/gui_smoke.py 同步。
+                if root.confirm-kind == 1: Check { text: "我已确认：成功原包及分卷永久删除（不可恢复）"; checked <=> root.acknowledge; }
+                if root.confirm-kind == 2: Check { text: "我已确认目录、规则及可能的永久删除行为（不可恢复）"; checked <=> root.acknowledge; }
+                // M-07/M-11：MD 合并/拆分的输出冲突确认（不静默覆盖）
+                if root.confirm-kind == 4: Check { text: "我已确认覆盖已存在的输出文件（原内容将被替换，不可恢复）"; checked <=> root.acknowledge; }
+                HorizontalLayout { spacing: 10px;
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    AppButton { text: "返回检查"; clicked => { root.confirm-kind = 0; root.acknowledge = false; root.confirm-pending = false; } }
+                    AppButton { text: root.confirm-kind == 3 ? "停止并关闭" : "确认"; primary: true;
+                        enabled: root.confirm-kind == 3 || (root.acknowledge && !root.confirm-pending);
+                        clicked => { root.confirmed(root.confirm-kind); root.confirm-kind = 0; root.acknowledge = false; root.confirm-pending = false; } }
+                }
+            }
+        }
+    }
+}

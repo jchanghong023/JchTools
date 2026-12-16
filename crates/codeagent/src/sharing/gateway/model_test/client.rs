@@ -1,0 +1,163 @@
+//! CS-20：作为普通客户端访问固定中心，仅读取有界 SSE 事件，不保存正文。
+use super::super::{http, response, transport, Fault, IO_POLL};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::time::{Duration, Instant};
+
+const QUESTIONS: [&str; 2] = [
+    "12 个外观相同的球中恰有一个重量异常，可能偏重也可能偏轻。只能使用无砝码天平称量三次。请给球编号，给出每一步称量方案及各结果对应的下一步，用表格或分支说明如何识别异常球和轻重，并验证所有 24 种情况都能区分。",
+    "100 名囚犯和 100 个抽屉分别编号 1 至 100。每个抽屉随机放入一张不同的囚犯号码，所有排列等可能。每人单独进入，至多打开 50 个抽屉，离开时恢复原状。开始前可约定策略，之后不能交流。所有人都找到自己的号码才算成功。请给出循环查找策略，用具体排列示例说明，推导全员成功概率，并与每人独立随机选择 50 个抽屉比较。",
+];
+
+pub(super) struct Request {
+    target: (&'static str, u16),
+    header: String,
+    bodies: [String; 2],
+}
+
+#[derive(Debug)]
+pub(super) struct Sample {
+    pub first: Duration,
+    pub output: Option<u64>,
+    pub generation: Duration,
+}
+
+#[derive(Debug)]
+pub(super) enum Failure {
+    Http(u16, Option<u64>),
+    Stream(Fault),
+}
+impl From<Fault> for Failure {
+    fn from(fault: Fault) -> Self {
+        Self::Stream(fault)
+    }
+}
+
+pub(super) type Outcome = Result<Sample, Failure>;
+
+impl Request {
+    pub(super) fn new(account: &str, model: &str, target: (&'static str, u16)) -> Self {
+        let (host, port) = target;
+        Self {
+            target,
+            header: format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {account}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\n"),
+            bodies: QUESTIONS.map(|q| {
+                json!({
+                    "model": model, "messages": [{"role":"user","content":q}],
+                    "stream": true, "stream_options": {"include_usage":true}
+                }).to_string()
+            }),
+        }
+    }
+
+    pub(super) fn run(
+        &self,
+        index: usize,
+        started: Instant,
+        cancel: &dyn Fn() -> bool,
+        preview: impl FnMut(&str, &str),
+    ) -> Outcome {
+        let time = http::Time::new(started + Duration::from_secs(300), cancel, started);
+        let (host, port) = self.target;
+        let socket = transport::tcp(host, port, Duration::from_secs(2), cancel)?;
+        socket
+            .set_read_timeout(Some(IO_POLL))
+            .map_err(|_| Fault::Offline)?;
+        socket
+            .set_write_timeout(Some(IO_POLL))
+            .map_err(|_| Fault::Offline)?;
+        let mut io = http::Bounded(socket, &time);
+        let body = &self.bodies[index];
+        write!(
+            io,
+            "{}Content-Length: {}\r\n\r\n{body}",
+            self.header,
+            body.len()
+        )
+        .map_err(|e| time.io_fault(&e))?;
+        receive(BufReader::new(io), started, &time, preview)
+    }
+}
+
+pub(super) fn receive(
+    mut reader: impl BufRead,
+    started: Instant,
+    time: &http::Time<'_>,
+    mut preview: impl FnMut(&str, &str),
+) -> Outcome {
+    let storage = http::response_head(&mut reader, time)?;
+    let mut slots = [httparse::EMPTY_HEADER; 64];
+    let head = http::parse_head(&storage, &mut slots, time)?;
+    let status = head.code.ok_or(Fault::Broken)?;
+    if status != 200 {
+        let delay = http::header(head.headers, "Retry-After")
+            .ok()
+            .flatten()
+            .and_then(http::retry_after);
+        return Err(Failure::Http(status, delay));
+    }
+    let mut input = BufReader::new(http::event_body(reader, head.headers)?);
+    let mut sse = http::Sse::default();
+    let mut first = None;
+    let mut output = None;
+    let mut generation_start = None;
+    let mut generation = Duration::ZERO;
+    let mut finished = false;
+    loop {
+        let data = sse.next(&mut input, time)?;
+        let text = str::from_utf8(data).map_err(|_| Fault::Broken)?.trim();
+        if text == "[DONE]" {
+            return Ok(Sample {
+                first: first.filter(|_| finished).ok_or(Fault::Broken)?,
+                output,
+                generation,
+            });
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let mut chunk: Value = serde_json::from_str(text).map_err(|_| Fault::Broken)?;
+        if !chunk["error"].is_null() {
+            return Err(Fault::Broken.into());
+        }
+        if let Some((usage, _)) = response::usage(&chunk["usage"]) {
+            output = Some(usage.output);
+        }
+        if !response::choices(&mut chunk)? {
+            continue;
+        }
+        if finished {
+            return Err(Fault::Broken.into());
+        }
+        let choice = &chunk["choices"][0];
+        // 速度按首末输出片段的间隔计算，首正文耗时单独记录。
+        if ["content", "reasoning_content"].iter().any(|field| {
+            choice["delta"][*field]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        }) {
+            let now = started.elapsed();
+            generation = now.saturating_sub(*generation_start.get_or_insert(now));
+        }
+        if choice["delta"]["content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            && first.is_none()
+        {
+            first = Some(started.elapsed());
+        }
+        let delta = &choice["delta"];
+        let thinking = delta["reasoning_content"].as_str().unwrap_or_default();
+        let answer = delta["content"].as_str().unwrap_or_default();
+        if !thinking.is_empty() || !answer.is_empty() {
+            preview(thinking, answer);
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            if reason != "stop" {
+                return Err(Fault::Broken.into());
+            }
+            finished = true;
+        }
+        time.activity(Instant::now());
+    }
+}

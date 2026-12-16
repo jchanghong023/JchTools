@@ -1,0 +1,244 @@
+use std::io::{BufReader, Read, Write};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::{transport, Event, Fault, Sample, Totals};
+
+mod http;
+pub mod model_test;
+mod request;
+mod response;
+#[cfg(test)]
+mod tests;
+
+pub(super) use response::{stream_chunk, Aggregator};
+
+const HOST: &str = "snapengine.cida.cce.prod-szv-y.dragon.tools.huawei.com";
+const PORT: u16 = 443;
+const PATH: &str = "/api/v2/chat/completions";
+const IO_POLL: Duration = Duration::from_millis(200);
+
+pub(super) fn validate(body: &mut Value, models: &[String]) -> Result<(), Fault> {
+    request::normalize(body)?;
+    request::build(body)?;
+    let model = body["model"].as_str().ok_or(Fault::Invalid)?;
+    if models.iter().any(|item| item == model) {
+        Ok(())
+    } else {
+        Err(Fault::UnknownModel)
+    }
+}
+
+pub(super) fn probe(model: &str, token: &str, deadline: Instant) -> Result<(), Fault> {
+    let body = json!({
+        "model":model,"messages":[{"role":"user","content":"请回复 OK。"}],
+        "max_tokens":16,"thinking":{"type":"disabled"},
+    });
+    let mut text = false;
+    let (_, fault) = call(
+        &body,
+        token,
+        deadline,
+        &mut |event| {
+            if let Event::Chunk(chunk) = event {
+                text |= chunk["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty());
+            }
+            true
+        },
+        &|| false,
+    );
+    match fault {
+        Some(fault) => Err(fault),
+        None if text => Ok(()),
+        None => Err(Fault::Broken),
+    }
+}
+
+pub(super) fn call(
+    body: &Value,
+    token: &str,
+    deadline: Instant,
+    emit: &mut dyn FnMut(Event) -> bool,
+    cancel: &dyn Fn() -> bool,
+) -> (Sample, Option<Fault>) {
+    tracing::info!(
+        component = "codeagent",
+        event = "codeagent_gateway_started",
+        "开始连接上游网关"
+    );
+    let mut result = Call {
+        emit,
+        sample: Sample::default(),
+        started: Instant::now(),
+        created: None,
+    };
+    let time = http::Time::new(deadline, cancel, result.started);
+    let status = result.run(body, token, &time);
+    if status.is_ok() {
+        tracing::info!(
+            component = "codeagent",
+            event = "codeagent_gateway_completed",
+            elapsed_ms = milliseconds(result.started.elapsed()),
+            first_ms = result.sample.first_ms,
+            "网关响应完成"
+        );
+    }
+    result.sample.cancelled = status == Err(Fault::Cancelled);
+    result.sample.success = status.is_ok();
+    (result.sample, status.err())
+}
+
+struct Call<'a> {
+    emit: &'a mut dyn FnMut(Event) -> bool,
+    sample: Sample,
+    started: Instant,
+    created: Option<Value>,
+}
+
+impl Call<'_> {
+    fn log_failure(&self, stage: &'static str, fault: Fault) {
+        if fault != Fault::Cancelled {
+            tracing::warn!(
+                component = "codeagent",
+                event = "codeagent_gateway_failed",
+                stage,
+                ?fault,
+                elapsed_ms = milliseconds(self.started.elapsed()),
+                "网关调用失败"
+            );
+        }
+    }
+
+    fn run(&mut self, body: &Value, token: &str, time: &http::Time<'_>) -> Result<(), Fault> {
+        time.check()?;
+        // 拒绝控制字符，避免将无效本机凭据变成额外的 HTTP 头。
+        if token.is_empty() || token.bytes().any(|c| c.is_ascii_control()) {
+            return Err(Fault::NoCredential);
+        }
+        let payload = serde_json::to_vec(&request::build(body)?).map_err(|_| Fault::Invalid)?;
+        let remaining = time.remaining()?;
+        #[cfg(test)]
+        if let Some(mut transport) = tests::mock_transport() {
+            return self.exchange(&mut transport, token, &payload, time);
+        }
+        let socket = transport::https(HOST, PORT, remaining, &|| time.check().is_err())
+            .map_err(|fault| time.check().err().unwrap_or(fault))
+            .inspect_err(|fault| self.log_failure("connect", *fault))?;
+        socket
+            .sock
+            .set_read_timeout(Some(IO_POLL))
+            .map_err(|_| Fault::Broken)?;
+        socket
+            .sock
+            .set_write_timeout(Some(IO_POLL))
+            .map_err(|_| Fault::Broken)?;
+        self.exchange(socket, token, &payload, time)
+    }
+
+    fn exchange(
+        &mut self,
+        socket: impl Read + Write,
+        token: &str,
+        body: &[u8],
+        time: &http::Time<'_>,
+    ) -> Result<(), Fault> {
+        time.check()?;
+        self.send(Event::Started)?;
+        let mut io = http::Bounded(socket, time);
+        write!(io, "POST {PATH} HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nX-Auth-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+            .and_then(|()| io.write_all(body))
+            .and_then(|()| io.flush())
+            .map_err(|err| time.io_fault(&err))
+            .inspect_err(|fault| self.log_failure("http_send", *fault))?;
+        let input = http::response(BufReader::new(io), time)
+            .inspect_err(|fault| self.log_failure("http_response", *fault))?;
+        let mut usage = None;
+        let status = self
+            .events(BufReader::new(input), time, &mut usage)
+            .inspect_err(|fault| self.log_failure("sse", *fault));
+        if let Some((totals, usage)) = usage {
+            // 统计报告独立于回复和取消；即使失败也保留已实际收到的有效用量。
+            let sent = self.send(Event::Usage(totals));
+            if status.is_ok() {
+                sent?;
+                self.send(Event::Chunk(
+                    json!({"choices":[],"usage":usage,"created":self.created}),
+                ))?;
+            }
+        }
+        status
+    }
+
+    fn send(&mut self, event: Event) -> Result<(), Fault> {
+        if (self.emit)(event) {
+            Ok(())
+        } else {
+            Err(Fault::Cancelled)
+        }
+    }
+
+    fn events(
+        &mut self,
+        mut input: impl std::io::BufRead,
+        time: &http::Time<'_>,
+        usage: &mut Option<(Totals, Value)>,
+    ) -> Result<(), Fault> {
+        let mut sse = http::Sse::default();
+        let mut tools = response::ToolIdentities::default();
+        let mut finished = false;
+        let mut first = None;
+        loop {
+            let bytes = sse.next(&mut input, time)?;
+            let text = str::from_utf8(bytes).map_err(|_| Fault::Broken)?.trim();
+            if text == "[DONE]" {
+                return if finished && tools.complete() {
+                    Ok(())
+                } else {
+                    Err(Fault::Broken)
+                };
+            }
+            if text.is_empty() {
+                continue;
+            }
+            let mut chunk: Value = serde_json::from_str(text).map_err(|_| Fault::Broken)?;
+            if chunk.get("error").is_some_and(|error| !error.is_null()) {
+                return Err(Fault::Broken);
+            }
+            let now = Instant::now();
+            if let Some(current) = response::usage(&chunk["usage"]) {
+                *usage = Some(current);
+                time.activity(now);
+                if chunk.get("choices").is_none() {
+                    continue;
+                }
+            }
+            if !response::choices(&mut chunk)? {
+                continue;
+            }
+            if finished {
+                return Err(Fault::Broken);
+            }
+            finished = chunk["choices"][0]["finish_reason"].is_string();
+            let created = self.created.get_or_insert_with(|| {
+                chunk["created"]
+                    .as_u64()
+                    .map_or_else(|| json!(chrono::Utc::now().timestamp()), |n| json!(n))
+            });
+            chunk["created"] = created.clone();
+            time.activity(now);
+            if tools.observe(&chunk)? {
+                let first = *first.get_or_insert(now);
+                self.sample.first_ms = Some(milliseconds(first.duration_since(self.started)));
+                self.sample.generation_ms = milliseconds(now.duration_since(first));
+            }
+            self.send(Event::Chunk(chunk))?;
+        }
+    }
+}
+
+fn milliseconds(value: Duration) -> u64 {
+    u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
+}

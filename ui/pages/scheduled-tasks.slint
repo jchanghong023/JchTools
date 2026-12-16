@@ -1,0 +1,208 @@
+import { ScrollView, ComboBox, TextEdit } from "std-widgets.slint";
+import { Design } from "../theme.slint";
+import { ScheduledTaskRow, ScheduledRunRow } from "../model.slint";
+import { Label, Muted, Surface, Ico, AppButton, Check, Field } from "../widgets.slint";
+
+component TaskFieldTitle inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> error;
+    vertical-stretch: 0;
+    spacing: 12px;
+    cross-axis-alignment: center;
+    Label { text: root.title; font-weight: 600; }
+    Muted { text: root.error; color: Design.danger-ink; horizontal-stretch: 1; }
+}
+
+export component ScheduledTasksPage inherits ScrollView {
+    in property <int> confirm-kind;
+    in property <[ScheduledTaskRow]> scheduled-rows;
+    in property <[ScheduledRunRow]> scheduled-runs;
+    in-out property <string> scheduled-selected-run;
+    in property <string> scheduled-status;
+    in property <string> scheduled-error;
+    in property <bool> scheduled-pending;
+    in-out property <bool> scheduled-editor-open;
+    in-out property <bool> scheduled-advanced;
+    in-out property <bool> scheduled-log-open;
+    in-out property <string> scheduled-name;
+    in-out property <string> scheduled-command;
+    in-out property <string> scheduled-directory;
+    in-out property <string> scheduled-interval;
+    in-out property <int> scheduled-unit;
+    in-out property <int> scheduled-shell;
+    in-out property <string> scheduled-environment;
+    in-out property <string> scheduled-timeout;
+    in-out property <bool> scheduled-enabled;
+    in property <string> scheduled-log-text;
+    in property <string> exceed-status;
+    in property <string> exceed-log;
+    in property <string> exceed-selection;
+    in property <bool> exceed-busy;
+    callback exceed-action(string);
+    callback scheduled-new();
+    callback scheduled-edit(string);
+    callback scheduled-delete(string);
+    callback scheduled-toggle(string);
+    callback scheduled-run(string);
+    callback scheduled-stop(string);
+    callback scheduled-show-logs(string);
+    callback scheduled-select-run(string);
+    callback scheduled-save();
+    callback scheduled-browse();
+    callback scheduled-export-log();
+
+    private property <bool> show-exceed;
+    private property <bool> exceed-ready: !root.exceed-busy && root.confirm-kind == 0;
+    content-width: root.visible-width;
+    // 字段错误只属于当前草稿，取消编辑后不带回任务列表；服务错误始终可见。
+    private property <string> field-error:
+          root.scheduled-error == "任务名称不能为空" ? "name"
+        : root.scheduled-error == "执行命令不能为空" ? "command"
+        : (root.scheduled-error == "周期必须是正整数" || root.scheduled-error == "周期必须是范围内的正整数"
+            || root.scheduled-error == "执行周期必须为有效的正整数") ? "interval"
+        : (root.scheduled-error == "环境变量每行须为 KEY=VALUE" || root.scheduled-error == "环境变量名称不能为空、重复或包含空字符"
+            || root.scheduled-error == "环境变量名称或值无效") ? "environment"
+        : (root.scheduled-error == "超时必须是正整数" || root.scheduled-error == "超时必须是范围内的正整数"
+            || root.scheduled-error == "超时时间必须为有效的正整数秒") ? "timeout"
+        : "";
+    // 页面内容显式不参与纵向拉伸，由末尾透明占位吸收剩余高度：
+    // 空态紧贴标题、任务卡片保持自然高度，小窗口只做正常滚动。
+    VerticalLayout { width: root.visible-width; spacing: 12px; padding-right: 12px; padding-bottom: 8px;
+        HorizontalLayout { vertical-stretch: 0; spacing: 10px; cross-axis-alignment: center;
+            VerticalLayout { horizontal-stretch: 1; spacing: 4px;
+                Label { text: "任务列表"; font-size: 16px; font-weight: 600; vertical-stretch: 0; }
+                scheduled-status-label := Muted { vertical-stretch: 0; text: root.scheduled-pending ? "正在处理… " + root.scheduled-status : root.scheduled-status; }
+            }
+            AppButton { text: root.show-exceed ? "收起保活" : "Exceed 保活"; enabled: root.exceed-ready;
+                clicked => {
+                    root.show-exceed = !root.show-exceed;
+                    if root.show-exceed { root.exceed-action("refresh"); }
+                }
+            }
+            scheduled-new-button := AppButton { text: "新增任务"; primary: true; enabled: !root.scheduled-pending && root.confirm-kind == 0;
+                vertical-stretch: 0;
+                clicked => { root.scheduled-new(); } }
+        }
+        if root.scheduled-error != "" && (root.field-error == ""
+            || (root.scheduled-editor-open && !root.scheduled-advanced
+                && (root.field-error == "environment" || root.field-error == "timeout"))): scheduled-error-label := Text { vertical-stretch: 0; text: root.scheduled-error; color: Design.danger-ink; wrap: word-wrap; }
+
+        if root.show-exceed: Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 14px; spacing: 8px;
+                Label { text: "Exceed 锁屏保活试验"; font-weight: 600; }
+                Muted { wrap: word-wrap; text: "仅限获准使用。锁屏每满 1 分钟尝试左击一次，解锁清零。远程内容变化可能导致误点，投递成功也可能断线。"; }
+                Label { wrap: word-wrap; text: root.exceed-status; }
+                if root.exceed-selection != "": Muted { wrap: word-wrap; text: "待启用 · " + root.exceed-selection; }
+                HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                    AppButton { text: "5 秒后选点"; enabled: root.exceed-ready; clicked => { root.exceed-action("pick"); } }
+                    AppButton { text: "启用选点"; primary: true; enabled: root.exceed-ready && root.exceed-selection != ""; clicked => { root.exceed-action("enable"); } }
+                    AppButton { text: "停用"; enabled: root.exceed-ready; clicked => { root.exceed-action("disable"); } }
+                    AppButton { text: "刷新日志"; enabled: root.exceed-ready; clicked => { root.exceed-action("refresh"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.exceed-log != "": TextEdit { text: root.exceed-log; read-only: true; height: 110px; vertical-stretch: 0; }
+            }
+        }
+        if root.scheduled-editor-open: Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 14px; spacing: 8px;
+                Label { text: "任务配置"; font-size: 15px; font-weight: 600; vertical-stretch: 0; }
+                TaskFieldTitle { title: "任务名称"; error: root.field-error == "name" ? root.scheduled-error : ""; }
+                scheduled-name-field := Field { text <=> root.scheduled-name; placeholder-text: "输入任务名称"; enabled: !root.scheduled-pending && root.confirm-kind == 0; vertical-stretch: 0; }
+                TaskFieldTitle { title: "执行命令"; error: root.field-error == "command" ? root.scheduled-error : ""; }
+                scheduled-command-field := Field { text <=> root.scheduled-command; placeholder-text: "输入要执行的命令"; enabled: !root.scheduled-pending && root.confirm-kind == 0; vertical-stretch: 0; }
+                TaskFieldTitle { title: "工作目录"; }
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px;
+                    scheduled-directory-field := Field { text <=> root.scheduled-directory; placeholder-text: "输入完整目录路径"; enabled: !root.scheduled-pending && root.confirm-kind == 0; horizontal-stretch: 1; }
+                    scheduled-browse-button := AppButton { text: "浏览…"; enabled: !root.scheduled-pending && root.confirm-kind == 0; clicked => { root.scheduled-browse(); } }
+                }
+                TaskFieldTitle { title: "执行周期"; error: root.field-error == "interval" ? root.scheduled-error : ""; }
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                    Label { text: "每"; vertical-stretch: 0; }
+                    scheduled-interval-field := Field { text <=> root.scheduled-interval; placeholder-text: "正整数"; width: 120px; enabled: !root.scheduled-pending && root.confirm-kind == 0; }
+                    scheduled-unit-combo := ComboBox { model: ["分钟", "小时"]; current-index: root.scheduled-unit; width: 100px; enabled: !root.scheduled-pending && root.confirm-kind == 0;
+                        selected(value) => { root.scheduled-unit = self.current-index; } }
+                    Label { text: "执行一次"; horizontal-stretch: 1; vertical-stretch: 0; }
+                }
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                    scheduled-enabled-check := Check { text: "启用周期调度"; checked <=> root.scheduled-enabled; enabled: !root.scheduled-pending && root.confirm-kind == 0; vertical-stretch: 0; }
+                    Rectangle { horizontal-stretch: 1; }
+                    scheduled-advanced-button := AppButton { text: root.scheduled-advanced ? "收起高级设置" : "展开高级设置"; small: true; enabled: !root.scheduled-pending && root.confirm-kind == 0;
+                        clicked => { root.scheduled-advanced = !root.scheduled-advanced; } }
+                }
+                if root.scheduled-advanced: VerticalLayout { vertical-stretch: 0; spacing: 8px;
+                    TaskFieldTitle { title: "执行 Shell"; }
+                    HorizontalLayout { vertical-stretch: 0;
+                        scheduled-shell-combo := ComboBox { model: ["cmd.exe", "powershell.exe"]; current-index: root.scheduled-shell; width: 180px; enabled: !root.scheduled-pending && root.confirm-kind == 0;
+                            selected(value) => { root.scheduled-shell = self.current-index; } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    TaskFieldTitle { title: "任务环境变量（每行 KEY=VALUE）"; error: root.field-error == "environment" ? root.scheduled-error : ""; }
+                    scheduled-environment-input := TextEdit { text <=> root.scheduled-environment; height: 100px; vertical-stretch: 0; read-only: root.scheduled-pending; enabled: root.confirm-kind == 0; }
+                    TaskFieldTitle { title: "超时秒数（留空表示不限制）"; error: root.field-error == "timeout" ? root.scheduled-error : ""; }
+                    scheduled-timeout-field := Field { text <=> root.scheduled-timeout; placeholder-text: "留空或输入正整数"; enabled: !root.scheduled-pending && root.confirm-kind == 0; vertical-stretch: 0; }
+                }
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px;
+                    scheduled-save-button := AppButton { text: "保存任务"; primary: true; enabled: !root.scheduled-pending && root.confirm-kind == 0; clicked => { root.scheduled-save(); } }
+                    scheduled-cancel-button := AppButton { text: "取消"; enabled: !root.scheduled-pending && root.confirm-kind == 0; clicked => { root.scheduled-editor-open = false; } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+
+        if root.scheduled-rows.length == 0 && !root.scheduled-editor-open: Surface {
+            vertical-stretch: 0;
+            HorizontalLayout { padding: 24px; spacing: 14px; cross-axis-alignment: center;
+                Ico { kind: 14; tint: Design.accent-ink; width: 24px; height: 24px; vertical-stretch: 0; }
+                VerticalLayout { spacing: 6px; horizontal-stretch: 1;
+                    Label { text: "暂无任务"; font-weight: 600; font-size: 15px; vertical-stretch: 0; }
+                    Muted { text: "点击右上角「新增任务」，填写命令并设置执行周期。"; vertical-stretch: 0; }
+                }
+            }
+        }
+        for task in root.scheduled-rows: scheduled-task-card := Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 12px; spacing: 7px;
+                scheduled-task-name := Label { text: task.name; font-size: 14px; font-weight: 600; wrap: word-wrap; vertical-stretch: 0; }
+                scheduled-task-period := Muted { vertical-stretch: 0; text: "执行周期：" + task.period + "    启用状态：" + (task.enabled ? "已启用" : "已禁用"); }
+                scheduled-task-state := Muted { vertical-stretch: 0; text: "当前状态：" + task.state + "    上次结果：" + task.result; }
+                scheduled-task-next := Muted { vertical-stretch: 0; text: "下次执行：" + task.next-run; }
+                if task.running: Muted { vertical-stretch: 0; text: "任务正在运行，请先停止本次执行后再删除。"; }
+                HorizontalLayout { vertical-stretch: 0; spacing: 6px;
+                    scheduled-edit-button := AppButton { text: "编辑"; small: true; enabled: !root.scheduled-pending && root.confirm-kind == 0; clicked => { root.scheduled-edit(task.id); } }
+                    scheduled-delete-button := AppButton { text: "删除"; small: true; destructive: true; enabled: !root.scheduled-pending && !task.running && root.confirm-kind == 0; clicked => { root.scheduled-delete(task.id); } }
+                    Rectangle { width: 10px; }
+                    scheduled-toggle-button := AppButton { text: task.enabled ? "禁用" : "启用"; small: true; enabled: !root.scheduled-pending && root.confirm-kind == 0; clicked => { root.scheduled-toggle(task.id); } }
+                    scheduled-run-button := AppButton { text: "立即执行"; small: true; enabled: !root.scheduled-pending && !task.running && root.confirm-kind == 0; clicked => { root.scheduled-run(task.id); } }
+                    scheduled-stop-button := AppButton { text: "停止本次"; small: true; enabled: !root.scheduled-pending && task.running && root.confirm-kind == 0; clicked => { root.scheduled-stop(task.id); } }
+                    scheduled-logs-button := AppButton { text: "查看日志"; small: true; enabled: !root.scheduled-pending && root.confirm-kind == 0; clicked => { root.scheduled-show-logs(task.id); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+
+        if root.scheduled-log-open: Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 14px; spacing: 8px;
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                    Label { text: "执行历史与日志"; font-size: 15px; font-weight: 600; horizontal-stretch: 1; vertical-stretch: 0; }
+                    scheduled-close-logs-button := AppButton { text: "关闭日志"; small: true; enabled: root.confirm-kind == 0; clicked => { root.scheduled-log-open = false; } }
+                }
+                if root.scheduled-runs.length == 0: Muted { text: "暂无执行记录。"; vertical-stretch: 0; }
+                for run in root.scheduled-runs: HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                    scheduled-run-summary := Label { text: (run.id == root.scheduled-selected-run ? "当前 · " : "") + run.summary; wrap: word-wrap; horizontal-stretch: 1; vertical-stretch: 0; }
+                    scheduled-select-run-button := AppButton { text: "查看"; small: true; enabled: !root.scheduled-pending && root.confirm-kind == 0; clicked => { root.scheduled-select-run(run.id); } }
+                }
+                scheduled-log-body := TextEdit { text: root.scheduled-log-text; read-only: true; enabled: root.confirm-kind == 0; height: root.scheduled-runs.length == 0 ? 72px : 220px; vertical-stretch: 0; font-family: "Consolas"; }
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px;
+                    scheduled-copy-button := AppButton { text: "复制日志"; enabled: root.confirm-kind == 0 && root.scheduled-selected-run != "" && root.scheduled-log-text != "" && root.scheduled-log-text != "请选择执行记录" && root.scheduled-log-text != "正在读取日志…" && root.scheduled-log-text != "日志读取失败"; clicked => { scheduled-log-body.select-all(); scheduled-log-body.copy(); } }
+                    scheduled-export-button := AppButton { text: "导出日志"; enabled: root.confirm-kind == 0 && root.scheduled-selected-run != "" && root.scheduled-log-text != "" && root.scheduled-log-text != "请选择执行记录" && root.scheduled-log-text != "正在读取日志…" && root.scheduled-log-text != "日志读取失败" && !root.scheduled-pending; clicked => { root.scheduled-export-log(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        // 末尾透明占位：吸收多余视口高度，让全部内容靠顶排列。
+        Rectangle { vertical-stretch: 1; background: transparent; }
+    }
+}

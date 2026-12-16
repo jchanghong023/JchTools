@@ -1,0 +1,304 @@
+import { Design } from "../theme.slint";
+import { AppButton, Label, Muted, Pill, HintTip, Surface } from "../widgets.slint";
+import { CodeAgentSharing, SharingNodeRow, SharingUsageRow, StateLabel } from "./codeagent-sharing.slint";
+
+component MetricCard inherits Surface {
+    in property <string> caption;
+    in property <string> value;
+    in property <string> unit;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    preferred-width: 0px;
+    min-height: 79px;
+    VerticalLayout { padding: 14px; spacing: 4px;
+        Muted { text: root.caption; }
+        HorizontalLayout { spacing: 5px; cross-axis-alignment: end;
+            Label { text: root.value == "" ? "—" : root.value;
+                font-size: root.value.character-count > 14 ? 16px : 22px; font-weight: 700;
+                min-width: 0px; wrap: char-wrap; }
+            if root.value != "" && root.value != "—" && root.unit != "": Muted { text: root.unit; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}
+
+component ReportHeading inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> caption;
+    in property <string> at;
+    spacing: 8px; min-height: 22px;
+    cross-axis-alignment: center;
+    Label { text: root.title; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
+    Muted { text: root.caption + (root.at == "" ? "未刷新" : root.at); horizontal-alignment: right; }
+}
+
+component ReportNotice inherits Rectangle {
+    in property <string> message;
+    in property <bool> failed;
+    border-radius: 6px;
+    background: root.failed ? Design.warning-bg : Design.soft;
+    VerticalLayout { padding: 8px;
+        Muted { text: root.message; color: root.failed ? Design.warning-ink : Design.text-muted; }
+    }
+}
+
+component Period inherits Pill {
+    foreground: self.active ? Design.accent-ink : Design.text-muted;
+    height: 28px;
+}
+
+component RangeActions inherits HorizontalLayout {
+    in property <bool> nodes;
+    in property <int> confirm-kind;
+    property <bool> busy: root.nodes ? CodeAgentSharing.nodes-busy : CodeAgentSharing.usage-busy;
+    spacing: 8px;
+    cross-axis-alignment: center;
+    horizontal-stretch: 0;
+    Rectangle {
+        background: Design.inset; border-width: 1px; border-color: Design.line; border-radius: 5px;
+        HorizontalLayout { padding: 3px; spacing: 2px;
+            for caption[i] in ["今日", "本月", "累计"]: Period {
+                text: caption;
+                width: 48px;
+                active: i == (root.nodes ? CodeAgentSharing.node-range : CodeAgentSharing.range);
+                enabled: root.confirm-kind == 0;
+                clicked => {
+                    if root.nodes { CodeAgentSharing.select-node-range(i); }
+                    else { CodeAgentSharing.select-range(i); }
+                }
+            }
+        }
+    }
+    AppButton {
+        text: root.busy ? "刷新中…" : "刷新";
+        inset: 7px; height: 29px;
+        icon: 12;
+        small: true;
+        enabled: root.confirm-kind == 0 && !root.busy;
+        clicked => {
+            if root.nodes { CodeAgentSharing.refresh-nodes(); }
+            else { CodeAgentSharing.refresh-usage(); }
+        }
+    }
+}
+
+component ReportCell inherits Label {
+    in property <bool> header;
+    in property <bool> numeric;
+    in property <bool> mono;
+    font-family: root.mono && !root.header ? "Consolas" : "";
+    color: root.header ? Design.text-muted : Design.text;
+    font-weight: root.header ? 600 : 400;
+    font-size: 13px;
+    horizontal-alignment: root.numeric ? right : left;
+    min-width: 0px;
+    preferred-width: 0px;
+    wrap: char-wrap;
+}
+
+component LoginCell inherits ReportCell {
+    in property <string> login;
+    text: root.header ? "登录用户" : root.login;
+    wrap: no-wrap;
+    overflow: elide;
+    accessible-role: text;
+    accessible-label: root.text;
+    if !root.header && root.login != "—": Tooltip {
+        HintTip { width: 400px; body: "最近注册的 Windows 登录用户：" + root.login; }
+    }
+}
+
+component TableFrame inherits Rectangle {
+    border-width: 1px; border-radius: 5px; border-color: Design.line; clip: true;
+    VerticalLayout { padding: 1px; @children }
+}
+
+component NodeColumns inherits HorizontalLayout {
+    in property <SharingNodeRow> entry;
+    in property <bool> header;
+    padding-left: 10px; padding-right: 10px; spacing: 8px;
+    cross-axis-alignment: center;
+    ReportCell { text: root.header ? "节点 IP" : root.entry.ip; header: root.header; mono: true; horizontal-stretch: 1.86; }
+    LoginCell { header: root.header; login: root.entry.login; horizontal-stretch: 1.35; }
+    HorizontalLayout { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; cross-axis-alignment: center;
+        if root.header: ReportCell { text: "状态"; header: true; horizontal-stretch: 1; }
+        if !root.header: StateLabel { caption: root.entry.state; good: root.entry.ready;
+            caution: !root.entry.ready && root.entry.ratio >= 0; }
+        if !root.header: Rectangle { horizontal-stretch: 1; }
+    }
+    VerticalLayout { min-width: 0px; preferred-width: 0px; horizontal-stretch: 0.7; spacing: 3px;
+        ReportCell { text: root.header ? "并发" : root.entry.load; header: root.header; }
+        if !root.header && root.entry.ratio >= 0: Rectangle {
+            height: 4px; min-width: 0px;
+            Rectangle { x: 0px; width: 45px; border-radius: 2px; background: Design.sunken;
+                Rectangle { x: 0px; y: 0px; width: root.entry.ratio * 45px; height: 100%;
+                    border-radius: 2px; background: Design.bar; }
+            }
+        }
+    }
+    ReportCell { text: root.header ? "成功率" : root.entry.success; header: root.header; numeric: true; horizontal-stretch: 1; }
+    ReportCell { text: root.header ? "首 Token" : root.entry.first; header: root.header; numeric: true; horizontal-stretch: 1; }
+    ReportCell { text: root.header ? "生成速度" : root.entry.speed; header: root.header; numeric: true; horizontal-stretch: 1; }
+}
+
+component NodeLine inherits VerticalLayout {
+    in property <SharingNodeRow> entry;
+    in property <bool> open;
+    in property <int> confirm-kind;
+    callback toggled();
+    Rectangle {
+        min-height: 50px;
+        accessible-role: button;
+        accessible-label: root.entry.ip + " · 登录用户 " + root.entry.login + " · " + root.entry.state + (root.open ? "，收起节点详情" : "，展开节点详情");
+        accessible-enabled: root.confirm-kind == 0;
+        accessible-expanded: root.open;
+        accessible-action-default => { if root.confirm-kind == 0 { root.toggled(); } }
+        border-radius: 4px;
+        border-width: keys.has-focus ? 1.5px : 0px;
+        border-color: Design.accent-ink;
+        background: touch.pressed ? Design.press : touch.has-hover ? Design.hover : root.open ? Design.soft : transparent;
+        NodeColumns { entry: root.entry; }
+        keys := FocusScope {
+            enabled: root.confirm-kind == 0;
+            key-pressed(event) => {
+                if event.text == " " || event.text == "\n" {
+                    root.toggled(); return accept;
+                }
+                return reject;
+            }
+        }
+        touch := TouchArea { enabled: root.confirm-kind == 0; mouse-cursor: pointer; clicked => { root.toggled(); } }
+    }
+    if root.open: Rectangle {
+        background: Design.soft;
+        VerticalLayout { padding: 10px; spacing: 3px;
+            Muted { text: "节点标识：" + root.entry.id + "　·　" + root.entry.heartbeat
+                    + "　·　可接收请求：" + (root.entry.ready ? "是" : "否"); wrap: char-wrap; }
+            Muted { text: root.entry.detail; }
+            if CodeAgentSharing.summary != "": Muted { text: CodeAgentSharing.summary; wrap: char-wrap; }
+            Muted { text: "性能按所选范围（北京时间）；成功率按上游尝试统计，生成速度为估算。"; }
+        }
+    }
+    Rectangle { height: 1px; background: Design.line-soft; }
+}
+
+export component NodesPanel inherits VerticalLayout {
+    in property <int> confirm-kind;
+    property <string> opened-node;
+    in property <bool> compact;
+    spacing: root.compact ? 11px : 14px;
+    vertical-stretch: 0;
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        Label { text: "共享节点"; font-size: 16px; font-weight: 600; horizontal-stretch: 1; }
+        RangeActions { nodes: true; confirm-kind: root.confirm-kind; }
+    }
+    HorizontalLayout { spacing: 12px;
+        MetricCard { caption: "在线节点"; value: CodeAgentSharing.online; unit: "台"; }
+        MetricCard { caption: "可用节点"; value: CodeAgentSharing.available; unit: "台"; }
+        MetricCard { caption: "并发负载"; value: CodeAgentSharing.used; unit: "/ " + CodeAgentSharing.slots; }
+    }
+    Surface {
+        VerticalLayout { padding: root.compact ? 14px : 18px; spacing: root.compact ? 7px : 12px;
+            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
+            ReportHeading { title: "节点运行情况"; caption: "更新时间："; at: CodeAgentSharing.nodes-at; }
+            if CodeAgentSharing.nodes-status != "": ReportNotice { message: CodeAgentSharing.nodes-status; failed: CodeAgentSharing.nodes-failed; }
+            if CodeAgentSharing.nodes.length == 0: VerticalLayout { padding: 12px; spacing: 6px; cross-axis-alignment: center;
+                Label { font-weight: 600; text: CodeAgentSharing.nodes-failed ? "节点状态不可用"
+                    : CodeAgentSharing.nodes-busy ? "正在读取节点状态…"
+                    : CodeAgentSharing.online == "0" ? "暂无共享节点" : "尚未获取节点状态"; }
+                if !CodeAgentSharing.nodes-busy: Muted { text: CodeAgentSharing.nodes-failed
+                    ? "请检查中心连接后重试。" : CodeAgentSharing.online == "0" ? "共享节点上线后将在此列出。" : "刷新以获取中心节点状态。"; }
+                if !CodeAgentSharing.nodes-busy: AppButton { text: "重新检测"; small: true; enabled: root.confirm-kind == 0;
+                    clicked => { CodeAgentSharing.refresh-nodes(); } }
+            }
+            if CodeAgentSharing.nodes.length > 0 && CodeAgentSharing.available == "0" && CodeAgentSharing.nodes-status == "": ReportNotice { message: "暂无可用共享节点。"; }
+            if CodeAgentSharing.nodes.length > 0: TableFrame {
+                Rectangle { height: 39px; background: Design.inset;
+                    NodeColumns { header: true; }
+                }
+                for node in CodeAgentSharing.nodes: NodeLine {
+                    entry: node; confirm-kind: root.confirm-kind;
+                    open: root.opened-node == node.id;
+                    toggled => { root.opened-node = self.open ? "" : node.id; }
+                }
+            }
+        }
+    }
+}
+
+component UsageLine inherits Rectangle {
+    in property <SharingUsageRow> entry;
+    in property <bool> heading;
+    in property <bool> contribution;
+    min-height: root.heading ? 39px : 43px;
+    background: root.heading ? Design.inset : transparent;
+    border-radius: root.heading ? 4px : 0px;
+    VerticalLayout {
+        HorizontalLayout { padding-left: 10px; padding-right: 10px; padding-top: 3px; padding-bottom: 3px;
+            spacing: 8px; cross-axis-alignment: center; vertical-stretch: 1;
+            ReportCell { text: root.entry.name; header: root.heading; mono: true; horizontal-stretch: 1;
+                accessible-role: text; accessible-label: root.entry.name; accessible-description: root.entry.id;
+                if root.contribution && !root.heading: Tooltip { HintTip { width: 400px; body: "最近 IP：" + root.entry.name + " · 节点标识：" + root.entry.id; } }
+            }
+            if root.contribution: LoginCell { header: root.heading; login: root.entry.login; horizontal-stretch: 1; }
+            ReportCell { text: root.entry.input; header: root.heading; numeric: true; horizontal-stretch: 1.1; }
+            ReportCell { text: root.entry.output; header: root.heading; numeric: true; horizontal-stretch: 1.1; }
+            ReportCell { text: root.entry.total; header: root.heading; numeric: true; horizontal-stretch: 0.9;
+                font-weight: root.heading ? 600 : 700; }
+        }
+        if !root.heading: Rectangle { height: 1px; background: Design.line-soft; }
+    }
+}
+
+export component UsagePanel inherits VerticalLayout {
+    in property <int> confirm-kind;
+    property <bool> contribution: CodeAgentSharing.contribution;
+    in property <bool> compact;
+    spacing: root.compact ? 11px : 14px;
+    vertical-stretch: 0;
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        Rectangle {
+            background: Design.inset; border-width: 1px; border-color: Design.line; border-radius: 5px; horizontal-stretch: 0;
+            HorizontalLayout { padding: 3px; spacing: 2px;
+                Period { text: "按账号消耗"; width: 84px; active: !root.contribution; enabled: root.confirm-kind == 0;
+                    clicked => { CodeAgentSharing.view-usage(false); } }
+                Period { text: "按节点贡献"; width: 84px; active: root.contribution; enabled: root.confirm-kind == 0;
+                    clicked => { CodeAgentSharing.view-usage(true); } }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        RangeActions { confirm-kind: root.confirm-kind; }
+    }
+    HorizontalLayout { spacing: 12px;
+        MetricCard { caption: "总 Token"; value: CodeAgentSharing.usage-total; }
+        MetricCard { caption: "输入 Token"; value: CodeAgentSharing.usage-input; }
+        MetricCard { caption: "输出 Token"; value: CodeAgentSharing.usage-output; }
+    }
+    Surface {
+        VerticalLayout { padding: root.compact ? 14px : 18px; spacing: root.compact ? 7px : 12px;
+            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
+            ReportHeading { title: root.contribution ? "共享节点贡献明细" : "账号消耗明细";
+                caption: "统计更新时间："; at: CodeAgentSharing.usage-at; }
+            if CodeAgentSharing.usage-status != "": ReportNotice { message: CodeAgentSharing.usage-status; failed: CodeAgentSharing.usage-failed; }
+            if CodeAgentSharing.usage-info != "": ReportNotice { message: CodeAgentSharing.usage-info; failed: true; }
+            if CodeAgentSharing.usage-rows.length > 0: TableFrame {
+                UsageLine { heading: true; contribution: root.contribution; entry: {
+                    name: root.contribution ? "节点 IP" : "账号", id: "", login: "",
+                    input: "输入 Token", output: "输出 Token", total: "总 Token" }; }
+                for row in CodeAgentSharing.usage-rows: UsageLine { entry: row; contribution: root.contribution; }
+            }
+            if CodeAgentSharing.usage-rows.length == 0 && CodeAgentSharing.usage-status == "": Muted {
+                text: CodeAgentSharing.usage-busy ? "正在读取用量…"
+                    : CodeAgentSharing.usage-count == "0" ? "所选范围内暂无用量。" : "刷新以获取中心用量。";
+            }
+            if CodeAgentSharing.usage-count != "": HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+                Muted { text: "共 " + CodeAgentSharing.usage-count + " 条记录"; horizontal-stretch: 1; }
+                if CodeAgentSharing.usage-page != "": AppButton { text: "上一页"; height: 29px; inset: 9px; small: true;
+                    enabled: root.confirm-kind == 0 && CodeAgentSharing.usage-prev; clicked => { CodeAgentSharing.page-usage(-1); } }
+                if CodeAgentSharing.usage-page != "": Muted { text: CodeAgentSharing.usage-page; }
+                if CodeAgentSharing.usage-page != "": AppButton { text: "下一页"; height: 29px; inset: 9px; small: true;
+                    enabled: root.confirm-kind == 0 && CodeAgentSharing.usage-next; clicked => { CodeAgentSharing.page-usage(1); } }
+            }
+        }
+    }
+}

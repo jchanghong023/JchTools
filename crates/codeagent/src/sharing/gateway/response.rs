@@ -1,0 +1,300 @@
+use std::collections::BTreeMap;
+
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use super::{Fault, Totals};
+
+pub(super) fn usage(value: &Value) -> Option<(Totals, Value)> {
+    let input = value["prompt_tokens"].as_u64()?;
+    let output = value["completion_tokens"].as_u64()?;
+    let total = match value.get("total_tokens") {
+        None | Some(Value::Null) => input.checked_add(output)?,
+        Some(n) => n.as_u64()?,
+    };
+    let mut clean = json!({"prompt_tokens":input,"completion_tokens":output,"total_tokens":total});
+    if let Some(n) = value["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .or_else(|| value["output_tokens_details"]["reasoning_tokens"].as_u64())
+    {
+        clean["completion_tokens_details"] = json!({"reasoning_tokens":n});
+    }
+    if let Some(n) = value["prompt_tokens_details"]["cached_tokens"].as_u64() {
+        clean["prompt_tokens_details"] = json!({"cached_tokens":n});
+    }
+    Some((
+        Totals {
+            input,
+            output,
+            total,
+        },
+        clean,
+    ))
+}
+
+fn select(value: &mut Value, allowed: &[&str]) -> Result<(), Fault> {
+    value
+        .as_object_mut()
+        .ok_or(Fault::Broken)?
+        .retain(|k, _| allowed.contains(&k.as_str()));
+    Ok(())
+}
+
+fn text_field(value: &Value, name: &str) -> bool {
+    value.get(name).is_none_or(|v| v.is_null() || v.is_string())
+}
+
+pub(super) fn choices(chunk: &mut Value) -> Result<bool, Fault> {
+    select(chunk, &["choices", "created"])?;
+    if chunk.get("created").is_some_and(|v| !v.is_u64()) {
+        chunk
+            .as_object_mut()
+            .ok_or(Fault::Broken)?
+            .remove("created");
+    }
+    let choices = chunk["choices"].as_array_mut().ok_or(Fault::Broken)?;
+    for choice in &mut *choices {
+        select(choice, &["index", "delta", "finish_reason"])?;
+        if choice["index"].as_u64() != Some(0)
+            || !choice.get("finish_reason").is_none_or(|v| {
+                v.is_null()
+                    || matches!(
+                        v.as_str(),
+                        Some("stop" | "length" | "tool_calls" | "content_filter")
+                    )
+            })
+        {
+            return Err(Fault::Broken);
+        }
+        if choice["delta"].is_null() && choice["finish_reason"].is_string() {
+            choice["delta"] = json!({});
+        }
+        if choice.get("finish_reason").is_none() {
+            choice["finish_reason"] = Value::Null;
+        }
+        let delta = &mut choice["delta"];
+        select(
+            delta,
+            &[
+                "role",
+                "content",
+                "reasoning_content",
+                "refusal",
+                "tool_calls",
+            ],
+        )?;
+        if !delta
+            .get("role")
+            .is_none_or(|v| v.is_null() || v == "assistant")
+            || !["content", "reasoning_content", "refusal"]
+                .iter()
+                .all(|key| text_field(delta, key))
+        {
+            return Err(Fault::Broken);
+        }
+        if let Some(calls) = delta.get_mut("tool_calls").filter(|v| !v.is_null()) {
+            for call in calls.as_array_mut().ok_or(Fault::Broken)? {
+                clean_tool(call)?;
+            }
+        }
+    }
+    match choices.len() {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Fault::Broken),
+    }
+}
+
+fn clean_tool(call: &mut Value) -> Result<(), Fault> {
+    select(call, &["index", "id", "type", "function"])?;
+    if !call["index"].is_u64()
+        || !text_field(call, "id")
+        || !call
+            .get("type")
+            .is_none_or(|v| v.is_null() || v == "function")
+    {
+        return Err(Fault::Broken);
+    }
+    if let Some(function) = call.get_mut("function").filter(|v| !v.is_null()) {
+        select(function, &["name", "arguments"])?;
+        if !text_field(function, "name") || !text_field(function, "arguments") {
+            return Err(Fault::Broken);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct ToolIdentities(BTreeMap<u64, ToolIdentity>);
+
+#[derive(Default)]
+struct ToolIdentity {
+    id: bool,
+    name: bool,
+}
+
+impl ToolIdentities {
+    pub(super) fn observe(&mut self, chunk: &Value) -> Result<bool, Fault> {
+        let delta = &chunk["choices"][0]["delta"];
+        let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+        let mut has_tokens = nonempty(&delta["content"]) || nonempty(&delta["reasoning_content"]);
+        if let Some(tools) = delta["tool_calls"].as_array() {
+            for tool in tools {
+                let index = tool["index"].as_u64().ok_or(Fault::Broken)?;
+                let id = nonempty(&tool["id"]);
+                let name = nonempty(&tool["function"]["name"]);
+                let identity = self.0.entry(index).or_default();
+                identity.id |= id;
+                identity.name |= name;
+                has_tokens |= id || name || nonempty(&tool["function"]["arguments"]);
+            }
+        }
+        Ok(has_tokens)
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        self.0.values().all(|tool| tool.id && tool.name)
+    }
+}
+
+fn response_fields(fields: &mut Map<String, Value>, request: Uuid, model: &str, object: &str) {
+    fields.insert("id".into(), json!(format!("chatcmpl-{request}")));
+    fields.insert("model".into(), json!(model));
+    fields.insert("object".into(), json!(object));
+    fields
+        .entry("created")
+        .or_insert_with(|| json!(chrono::Utc::now().timestamp()));
+}
+
+pub(in crate::sharing) fn stream_chunk(
+    mut chunk: Value,
+    request: Uuid,
+    model: &str,
+    include_usage: bool,
+) -> Option<Value> {
+    let fields = chunk.as_object_mut()?;
+    if fields.get("choices")?.as_array()?.is_empty() {
+        if !include_usage || fields.get("usage")?.is_null() {
+            return None;
+        }
+    } else if include_usage {
+        fields.insert("usage".into(), Value::Null);
+    } else {
+        fields.remove("usage");
+    }
+    response_fields(fields, request, model, "chat.completion.chunk");
+    Some(chunk)
+}
+
+#[derive(Default)]
+pub(in crate::sharing) struct Aggregator {
+    created: Option<u64>,
+    choice: Choice,
+    usage: Option<Value>,
+}
+
+#[derive(Default)]
+struct Choice {
+    text: Option<String>,
+    reasoning: Option<String>,
+    refusal: Option<String>,
+    calls: BTreeMap<u64, Tool>,
+    finish: Option<String>,
+}
+
+#[derive(Default)]
+struct Tool {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+fn append(target: &mut Option<String>, value: &Value) {
+    if let Some(text) = value.as_str() {
+        target.get_or_insert_with(String::new).push_str(text);
+    }
+}
+
+impl Tool {
+    fn finish(self) -> Result<Value, Fault> {
+        let id = self.id.filter(|id| !id.is_empty()).ok_or(Fault::Broken)?;
+        let name = self
+            .name
+            .filter(|name| !name.is_empty())
+            .ok_or(Fault::Broken)?;
+        Ok(json!({"id":id,"type":"function","function":{"name":name,"arguments":self.arguments}}))
+    }
+}
+
+impl Choice {
+    fn push(&mut self, value: &Value) -> Result<(), Fault> {
+        if value["index"].as_u64() != Some(0) || self.finish.is_some() {
+            return Err(Fault::Broken);
+        }
+        let delta = &value["delta"];
+        append(&mut self.text, &delta["content"]);
+        append(&mut self.reasoning, &delta["reasoning_content"]);
+        append(&mut self.refusal, &delta["refusal"]);
+        if let Some(calls) = delta["tool_calls"].as_array() {
+            for call in calls {
+                let tool = self
+                    .calls
+                    .entry(call["index"].as_u64().ok_or(Fault::Broken)?)
+                    .or_default();
+                append(&mut tool.id, &call["id"]);
+                append(&mut tool.name, &call["function"]["name"]);
+                if let Some(fragment) = call["function"]["arguments"].as_str() {
+                    tool.arguments.push_str(fragment);
+                }
+            }
+        }
+        self.finish = value["finish_reason"].as_str().map(str::to_owned);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Value, Fault> {
+        let finish = self.finish.ok_or(Fault::Broken)?;
+        let mut message = json!({"role":"assistant", "content":self.text});
+        if let Some(reasoning) = self.reasoning {
+            message["reasoning_content"] = json!(reasoning);
+        }
+        if let Some(refusal) = self.refusal {
+            message["refusal"] = json!(refusal);
+        }
+        if !self.calls.is_empty() {
+            let tools = self
+                .calls
+                .into_values()
+                .map(Tool::finish)
+                .collect::<Result<Vec<_>, _>>()?;
+            message["tool_calls"] = Value::Array(tools);
+        }
+        Ok(json!({"index":0,"message":message,"finish_reason":finish}))
+    }
+}
+
+impl Aggregator {
+    pub(in crate::sharing) fn push(&mut self, chunk: &Value) -> Result<(), Fault> {
+        self.created = self.created.or_else(|| chunk["created"].as_u64());
+        if let Some((_, usage)) = usage(&chunk["usage"]) {
+            self.usage = Some(usage);
+        }
+        for choice in chunk["choices"].as_array().ok_or(Fault::Broken)? {
+            self.choice.push(choice)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::sharing) fn finish(self, request: Uuid, model: &str) -> Result<Value, Fault> {
+        let mut fields = Map::new();
+        if let Some(created) = self.created {
+            fields.insert("created".into(), json!(created));
+        }
+        response_fields(&mut fields, request, model, "chat.completion");
+        fields.insert("choices".into(), json!([self.choice.finish()?]));
+        if let Some(usage) = self.usage {
+            fields.insert("usage".into(), usage);
+        }
+        Ok(Value::Object(fields))
+    }
+}

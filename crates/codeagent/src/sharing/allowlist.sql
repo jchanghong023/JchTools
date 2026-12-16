@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS allowed_accounts (
+    account TEXT PRIMARY KEY COLLATE NOCASE
+) STRICT;

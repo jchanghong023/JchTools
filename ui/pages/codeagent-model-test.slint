@@ -1,0 +1,100 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Design } from "../theme.slint";
+import { AppButton, Field, Label, Muted, Surface } from "../widgets.slint";
+import { CodeAgentSharing as S, StateLabel } from "./codeagent-sharing.slint";
+
+component Metric inherits Rectangle {
+    in property <string> caption;
+    in property <string> value;
+    in property <brush> ink: Design.text;
+    horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+    background: Design.inset; border-radius: 6px;
+    VerticalLayout { padding-left: 12px; padding-right: 8px; alignment: center; spacing: 3px;
+        Muted { text: root.caption; }
+        Label { text: root.value; font-size: 20px; font-weight: 600; color: root.ink; overflow: elide; min-width: 0px; }
+    }
+}
+
+component StreamText inherits Rectangle {
+    in property <string> caption;
+    in property <string> body;
+    horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
+    background: Design.inset; border-radius: 6px;
+    VerticalLayout { padding: 10px; spacing: 5px;
+        Muted { text: root.caption; }
+        scroll := ScrollView {
+            content-width: self.visible-width;
+            content-height: output.height;
+            content-y: min(0px, self.visible-height - self.content-height);
+            output := Text {
+                x: 0px; y: 0px; width: max(0px, scroll.visible-width - 12px);
+                height: self.preferred-height; vertical-alignment: top;
+                text: root.body; wrap: char-wrap; color: Design.text;
+                accessible-role: text; accessible-label: root.caption;
+            }
+        }
+    }
+}
+
+export component ModelTestPanel inherits Surface {
+    in property <int> confirm-kind;
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
+            Label { text: "并行请求数"; }
+            Field { text <=> S.trial-parallel; width: 70px; placeholder-text: "1–32";
+                accessible-label: "并行请求数"; enabled: root.confirm-kind == 0 && !S.trial-active; }
+            Label { text: "账号"; }
+            Field { text <=> S.trial-account; horizontal-stretch: 1; placeholder-text: "输入白名单中的公司账号";
+                accessible-label: "测试账号"; enabled: root.confirm-kind == 0 && !S.trial-active; }
+            AppButton { text: "开始"; primary: true; icon: 10;
+                enabled: root.confirm-kind == 0 && S.ready && !S.busy && !S.trial-active;
+                clicked => { S.start-trial(); } }
+            AppButton { text: "停止"; destructive: true;
+                enabled: root.confirm-kind == 0 && S.trial-active && !S.trial-stopping;
+                clicked => { S.stop-trial(); } }
+        }
+        Muted { text: "使用模型共享中选定的模型，持续消耗共享额度。切换页签后继续运行，关闭窗口自动停止。"; }
+        if S.trial-error != "": Muted { text: S.trial-error; color: Design.danger-ink; }
+        HorizontalLayout { height: 64px; spacing: 10px;
+            Metric { caption: "请求总数"; value: S.trial-total; }
+            Metric { caption: "成功"; value: S.trial-ok; ink: Design.success; }
+            Metric { caption: "失败"; value: S.trial-failed; ink: S.trial-failed == "0" ? Design.text : Design.danger-ink; }
+            Metric { caption: "成功率"; value: S.trial-rate; }
+        }
+        Label { text: S.trial-detail; wrap: word-wrap; }
+        if S.trial-thinking != "" || S.trial-answer != "": VerticalLayout {
+            spacing: 6px; min-height: 140px; vertical-stretch: 2;
+            HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
+                Label { text: "输出预览"; font-weight: 600; }
+                Muted { text: S.trial-progress; }
+                Rectangle { horizontal-stretch: 1; }
+                Muted { text: "仅显示单条请求的最近内容"; }
+            }
+            HorizontalLayout { spacing: 10px;
+                if S.trial-thinking != "": StreamText { caption: "思考"; body: S.trial-thinking; }
+                if S.trial-answer != "": StreamText { caption: "回答"; body: S.trial-answer; }
+            }
+        }
+        Rectangle { height: 1px; background: Design.line-soft; }
+        HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
+            Label { text: "测试日志"; font-size: 15px; font-weight: 600; }
+            StateLabel { caption: S.trial-stopping ? "停止中" : S.trial-active ? "运行中" : S.trial-total == "0" ? "未开始" : "已停止";
+                good: S.trial-active && !S.trial-stopping; }
+            Rectangle { horizontal-stretch: 1; }
+            Muted { text: "最近 50 行 · 最新在前"; }
+        }
+        if S.trial-lines.length == 0 && S.trial-thinking == "" && S.trial-answer == "": Muted {
+            text: S.trial-active ? S.trial-progress : "开始后将在这里显示每条请求的结果";
+            vertical-stretch: 1; horizontal-alignment: center; vertical-alignment: center;
+        }
+        if S.trial-lines.length > 0: ListView {
+            vertical-stretch: 1;
+            for line in S.trial-lines: Rectangle {
+                height: 29px;
+                Label { text: line; font-size: 12px; vertical-alignment: center; overflow: elide;
+                    accessible-role: text; accessible-label: line; }
+            }
+        }
+    }
+}

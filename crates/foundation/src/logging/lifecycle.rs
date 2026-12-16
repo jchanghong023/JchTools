@@ -1,0 +1,414 @@
+use super::appender::{
+    open_diagnostics, summarize_record, DeferredWriter, Guard, ObservedWriter, RetentionWait,
+};
+use super::format::{header, quoted, DiagnosticEvent, DiagnosticFields};
+use super::{elapsed_ms, report_stderr, safe_error, RECORD_LIMIT};
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
+use tracing::level_filters::LevelFilter;
+use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder};
+use tracing_subscriber::fmt::{format::Writer, MakeWriter};
+
+const GUI_QUEUE_LINES: usize = 1024;
+
+pub(super) fn selected_level(value: Option<&str>) -> LevelFilter {
+    match value.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("debug") => LevelFilter::DEBUG,
+        Some(value) if value.eq_ignore_ascii_case("warning") => LevelFilter::WARN,
+        Some(value) if value.eq_ignore_ascii_case("error") => LevelFilter::ERROR,
+        _ => LevelFilter::INFO,
+    }
+}
+
+fn install_subscriber(
+    writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
+    dropped: ErrorCounter,
+    level: LevelFilter,
+    #[cfg(feature = "perf-tracing")] perf_writer: Option<NonBlocking>,
+) -> Option<()> {
+    use tracing_subscriber::{
+        filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer,
+    };
+    // 阈值不能禁用 INFO 操作 span：WARN/ERROR 仍需关联 ID。
+    // 不放宽 DEBUG/TRACE 细节阈值，不读取 RUST_LOG 或启用第三方正文。
+    let filter = filter_fn(move |metadata| {
+        (metadata.target().starts_with("jchtools")
+            || metadata.target() == "JchTools"
+            || metadata.target().starts_with("JchTools::")
+            || metadata.target().starts_with("snap_ocr_worker")
+            || metadata.target() == "jchocr"
+            || metadata.target().starts_with("jchocr::"))
+            && (*metadata.level() <= level
+                || (metadata.is_span() && *metadata.level() <= tracing::Level::INFO))
+    });
+    let layer = tracing_subscriber::fmt::layer()
+        .fmt_fields(DiagnosticFields)
+        .event_format(DiagnosticEvent {
+            dropped,
+            reported_drops: AtomicUsize::new(0),
+        })
+        .with_ansi(false)
+        .with_writer(writer)
+        .with_filter(filter);
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let result = {
+        #[cfg(feature = "perf-tracing")]
+        {
+            match perf_writer {
+                Some(writer) => subscriber.with(crate::perf::layer(writer)).try_init(),
+                None => subscriber.try_init(),
+            }
+        }
+        #[cfg(not(feature = "perf-tracing"))]
+        subscriber.try_init()
+    };
+    if result.is_err() {
+        report_stderr(format_args!(
+            "event=diagnostic_init_failed stage=subscriber error_type=SubscriberConflict"
+        ));
+        return None;
+    }
+    install_panic_hook();
+    Some(())
+}
+
+fn build_mode() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug-assertions-enabled"
+    } else {
+        "debug-assertions-disabled"
+    }
+}
+
+/// 独立服务、代理和 CLI 保留同步打开日志的生命周期。
+pub fn init(state_dir: &Path) -> Option<Guard> {
+    let started = Instant::now();
+    let (appender, removed, fallback_error) =
+        open_diagnostics(Some(state_dir), RetentionWait::Blocking)?;
+    let file_path = appender.path.clone();
+    let (writer, worker) = tracing_appender::non_blocking(ObservedWriter::new(appender));
+    let workers = vec![worker];
+    #[cfg(feature = "perf-tracing")]
+    let mut workers = workers;
+    #[cfg(feature = "perf-tracing")]
+    let perf_writer = crate::perf::appender(state_dir).map(|appender| {
+        let (writer, worker) = tracing_appender::non_blocking(appender);
+        workers.push(worker);
+        writer
+    });
+    let dropped = writer.error_counter();
+    let level = selected_level(std::env::var("JCH_LOG_LEVEL").ok().as_deref());
+    install_subscriber(
+        writer,
+        dropped.clone(),
+        level,
+        #[cfg(feature = "perf-tracing")]
+        perf_writer,
+    )?;
+    let mode = build_mode();
+    tracing::info!(component = "logging", event = "application_started", application = "JchTools", role = detect_role(), version = env!("CARGO_PKG_VERSION"), log_file = %file_path.display(), %level, mode, debug_assertions = cfg!(debug_assertions), elapsed_ms = elapsed_ms(started), "应用诊断日志已启动");
+    if let Some(error) = fallback_error {
+        tracing::warn!(component = "logging", event = "diagnostic_directory_fallback", stage = "primary", error_type = ?error.kind(), error_code = error.raw_os_error(), "主日志目录不可写，已使用用户级备用目录");
+    }
+    if removed > 0 {
+        tracing::info!(
+            component = "logging",
+            event = "diagnostic_retention_completed",
+            removed_count = removed,
+            failed_count = 0_u64,
+            "诊断日志保留期清理完成"
+        );
+    }
+    Some(Guard {
+        workers,
+        dropped,
+        started,
+    })
+}
+
+/// 窗口创建前的诊断接入句柄；即使窗口未绘制，析构也会启动并刷盘。
+pub struct GuiGuard {
+    ready: Arc<OnceLock<()>>,
+    _guard: Guard,
+}
+
+impl GuiGuard {
+    /// 放行后台写入线程；可重复调用，不等待目录定位、文件锁或写入。
+    pub fn start(&self) {
+        let _ = self.ready.set(());
+    }
+}
+
+impl Drop for GuiGuard {
+    fn drop(&mut self) {
+        self.start();
+    }
+}
+
+/// 仅接入内存队列和 panic hook。目录覆盖值或默认目录只在后台 writer 打开文件时使用。
+pub fn init_gui(override_dir: Option<PathBuf>) -> Option<GuiGuard> {
+    let started = Instant::now();
+    let level = selected_level(std::env::var("JCH_LOG_LEVEL").ok().as_deref());
+    let ready = Arc::new(OnceLock::new());
+    let directory =
+        LazyLock::new(move || override_dir.or_else(|| crate::xberg_settings::state_dir().ok()));
+    #[cfg(feature = "perf-tracing")]
+    let directory = Arc::new(directory);
+    let startup = GuiStartup::new(started, level);
+    #[cfg(feature = "perf-tracing")]
+    let perf_directory = Arc::clone(&directory);
+    let (mut writer, worker) = NonBlockingBuilder::default()
+        .buffered_lines_limit(GUI_QUEUE_LINES)
+        .finish(DeferredWriter::new(&ready, move || {
+            startup.open(directory.as_deref(), level)
+        }));
+    let workers = vec![worker];
+    #[cfg(feature = "perf-tracing")]
+    let mut workers = workers;
+    #[cfg(feature = "perf-tracing")]
+    let perf_writer = {
+        let (writer, worker) = NonBlockingBuilder::default()
+            .buffered_lines_limit(GUI_QUEUE_LINES)
+            .finish(DeferredWriter::new(&ready, move || {
+                perf_directory.as_deref().and_then(crate::perf::appender)
+            }));
+        workers.push(worker);
+        Some(writer)
+    };
+    let dropped = writer.error_counter();
+    install_subscriber(
+        BoundedRecords(writer.clone()),
+        dropped.clone(),
+        level,
+        #[cfg(feature = "perf-tracing")]
+        perf_writer,
+    )?;
+    // 即使日志阈值抑制所有启动事件，也要唤醒诊断 writer 并尝试主目录/回退。
+    let write_result = writer.write(&[]);
+    debug_assert!(matches!(write_result, Ok(0)));
+    Some(GuiGuard {
+        ready,
+        _guard: Guard {
+            workers,
+            dropped,
+            started,
+        },
+    })
+}
+
+// fmt 对每个格式化事件调用一次 write_all；超限记录在进入有界队列之前摘要。
+struct BoundedRecords(NonBlocking);
+
+impl MakeWriter<'_> for BoundedRecords {
+    type Writer = Self;
+
+    fn make_writer(&self) -> Self::Writer {
+        Self(self.0.clone())
+    }
+}
+
+impl io::Write for BoundedRecords {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() <= RECORD_LIMIT {
+            return self.0.write(bytes);
+        }
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if line.len() > RECORD_LIMIT {
+                self.0.write_all(summarize_record(line)?.as_bytes())?;
+            } else {
+                self.0.write_all(line)?;
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+struct GuiStartup {
+    // 接入时捕获事件时间与线程；在知道实际文件路径后补齐该字段。
+    started_record: String,
+}
+
+impl GuiStartup {
+    fn new(started: Instant, level: LevelFilter) -> Self {
+        let mut started_record = String::new();
+        if level >= LevelFilter::INFO {
+            let _ = header(
+                &mut Writer::new(&mut started_record),
+                tracing::Level::INFO,
+                "logging",
+                "application_started",
+            );
+            let _ = write!(
+                started_record,
+                " application=\"JchTools\" role=\"gui\" version=\"{}\" level=\"{level}\" mode=\"{}\" debug_assertions={} elapsed_ms={} message=\"应用诊断日志已启动\" log_file=",
+                env!("CARGO_PKG_VERSION"),
+                build_mode(),
+                cfg!(debug_assertions),
+                elapsed_ms(started),
+            );
+        }
+        Self { started_record }
+    }
+
+    fn open(mut self, directory: Option<&Path>, level: LevelFilter) -> Option<ObservedWriter> {
+        let (appender, removed, fallback_error) =
+            open_diagnostics(directory, RetentionWait::Bounded)?;
+        if !self.started_record.is_empty() {
+            let _ = quoted(
+                &mut Writer::new(&mut self.started_record),
+                &safe_error(&appender.path.to_string_lossy()),
+            );
+            self.started_record.push('\n');
+        }
+        if let Some(error) = fallback_error.filter(|_| level >= LevelFilter::WARN) {
+            let _ = header(
+                &mut Writer::new(&mut self.started_record),
+                tracing::Level::WARN,
+                "logging",
+                "diagnostic_directory_fallback",
+            );
+            let _ = write!(
+                self.started_record,
+                " stage=\"primary\" error_type=\"{:?}\"",
+                error.kind()
+            );
+            if let Some(code) = error.raw_os_error() {
+                let _ = write!(self.started_record, " error_code={code}");
+            }
+            self.started_record
+                .push_str(" message=\"主日志目录暂不可用，已使用用户级备用目录\"\n");
+        }
+        if removed > 0 && level >= LevelFilter::INFO {
+            let _ = header(
+                &mut Writer::new(&mut self.started_record),
+                tracing::Level::INFO,
+                "logging",
+                "diagnostic_retention_completed",
+            );
+            let _ = writeln!(
+                self.started_record,
+                " removed_count={removed} failed_count=0 message=\"诊断日志保留期清理完成\"",
+            );
+        }
+        let mut writer = ObservedWriter::new(appender);
+        let _ = writer.write_all(self.started_record.as_bytes());
+        Some(writer)
+    }
+}
+
+struct ProcessGuard {
+    guard: Option<Guard>,
+    flushing: bool,
+}
+
+static PROCESS_GUARD: Mutex<ProcessGuard> = Mutex::new(ProcessGuard {
+    guard: None,
+    flushing: false,
+});
+static PROCESS_FLUSHED: Condvar = Condvar::new();
+
+pub fn hold_for_process(guard: Guard) {
+    let mut slot = PROCESS_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let old = slot.guard.replace(guard);
+    drop(slot);
+    drop(old);
+}
+
+/// 正常/强退统一刷盘，重复调用不会重复停止事件。
+pub fn flush_before_exit() {
+    let mut slot = PROCESS_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // 并发退出不能看到空槽就 process::exit；等待期间不持有全局锁。
+    while slot.flushing {
+        slot = PROCESS_FLUSHED
+            .wait(slot)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    let Some(guard) = slot.guard.take() else {
+        return;
+    };
+    slot.flushing = true;
+    drop(slot);
+    drop(guard);
+    PROCESS_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .flushing = false;
+    PROCESS_FLUSHED.notify_all();
+}
+
+pub struct FlushOnDrop;
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        flush_before_exit();
+    }
+}
+
+fn detect_role() -> &'static str {
+    let executable = std::env::current_exe().ok();
+    role_for_process(executable.as_deref(), std::env::args_os().nth(1).as_deref())
+}
+
+pub(super) fn role_for_process(
+    executable: Option<&Path>,
+    mode: Option<&std::ffi::OsStr>,
+) -> &'static str {
+    let role = role_for_mode(mode);
+    // jchocr 也会以内部代理模式重启自身；明确的后台角色优先于程序名。
+    if role == "gui"
+        && executable
+            .and_then(Path::file_stem)
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("jchocr"))
+    {
+        "jchocr"
+    } else {
+        role
+    }
+}
+
+pub(super) fn role_for_mode(mode: Option<&std::ffi::OsStr>) -> &'static str {
+    match mode {
+        Some(flag) if flag == std::ffi::OsStr::new("--codeagent-service") => "codeagent-service",
+        Some(flag) if flag == std::ffi::OsStr::new("--xberg-broker") => "xberg-broker",
+        Some(flag)
+            if flag
+                .to_str()
+                .is_some_and(|flag| flag.starts_with("--service")) =>
+        {
+            "snap-ocr-service"
+        }
+        _ => "gui",
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload_kind = if info.payload().is::<&str>() || info.payload().is::<String>() {
+            "string"
+        } else {
+            "opaque"
+        };
+        let location = info
+            .location()
+            .map(|location| {
+                let file = location.file().rsplit(['/', '\\']).next().unwrap_or("?");
+                format!("{file}:{}:{}", location.line(), location.column())
+            })
+            .unwrap_or_default();
+        tracing::error!(component = "logging", event = "application_panicked", payload_kind, %location, "进程 panic");
+        default_hook(info);
+    }));
+}

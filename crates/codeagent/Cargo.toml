@@ -1,0 +1,38 @@
+[package]
+name = "jchtools-codeagent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98.1"
+license = "MIT"
+description = "Windows CodeAgent credential maintenance and isolated background service"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+test-hooks = ["jchtools-foundation/test-hooks", "jchtools-scheduled-tasks/test-hooks"]
+
+[target.'cfg(windows)'.dependencies]
+jchtools-foundation = { workspace = true }
+jchtools-scheduled-tasks.workspace = true
+base64.workspace = true
+roxmltree.workspace = true
+zip.workspace = true
+httparse = "1.10"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+uuid.workspace = true
+chrono = { workspace = true }
+fs2 = { workspace = true }
+rusqlite = { workspace = true, features = ["fallible_uint"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_RemoteDesktop", "Win32_System_WindowsProgramming"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

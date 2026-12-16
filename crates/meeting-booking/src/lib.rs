@@ -1,0 +1,222 @@
+//! 会议预约。网络会话仅存在于测试登录、查询或独立预约后台的工作线程。
+mod api;
+mod store;
+#[cfg(test)]
+mod tests;
+#[cfg(windows)]
+mod windows;
+mod worker;
+
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+pub use store::{account, clear_logs, configure, confirm, snapshot, start, stop};
+pub use worker::service;
+
+pub type Result<T> = std::result::Result<T, String>;
+pub(crate) fn now() -> i64 {
+    Utc::now().timestamp_millis()
+}
+fn local(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ms).unwrap_or_default() + Duration::hours(8)
+}
+pub fn tomorrow() -> NaiveDate {
+    (local(now()) + Duration::days(1)).date_naive()
+}
+pub fn time(ms: i64) -> String {
+    local(ms).format("%m/%d %H:%M:%S").to_string()
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Form {
+    pub keyword: String,
+    pub capacity: u32,
+    pub date: String,
+    pub from: String,
+    pub to: String,
+    pub topic: String,
+    pub interval: u32,
+    pub minutes: bool,
+    pub immediate: bool,
+    pub selection: Option<BTreeSet<String>>,
+}
+
+fn clock(s: &str) -> Result<NaiveTime> {
+    let (h, m) = s.trim().split_once(':').unwrap_or((s.trim(), "0"));
+    h.parse()
+        .ok()
+        .and_then(|hour| NaiveTime::from_hms_opt(hour, m.parse().ok()?, 0))
+        .ok_or_else(|| "时间请填写小时或 HH:mm".to_owned())
+}
+
+impl Form {
+    fn prepare(&mut self, at: i64) -> Result<(i64, i64)> {
+        self.keyword = self.keyword.trim().to_owned();
+        if self.keyword.is_empty() || self.capacity == 0 {
+            return Err("请填写会议地点和最少人数".into());
+        }
+        if self.interval == 0 {
+            return Err("轮询间隔须为正整数".into());
+        }
+        if self.selection.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Err("请至少选择一间会议室".into());
+        }
+        let date = NaiveDate::parse_from_str(&self.date, "%Y-%m-%d").map_err(|_| "会议日期无效")?;
+        let begin = clock(&self.from).map_err(|e| format!("开始{e}"))?;
+        let end = clock(&self.to).map_err(|e| format!("结束{e}"))?;
+        let start = date.and_time(begin).and_utc().timestamp_millis() - 28_800_000;
+        if start <= at {
+            return Err("会议开始时间已到，请重新选择".into());
+        }
+        if begin >= end {
+            return Err("结束时间须晚于当天的开始时间".into());
+        }
+        self.from = begin.format("%H:%M").to_string();
+        self.to = end.format("%H:%M").to_string();
+        if self.topic.trim().is_empty() {
+            self.topic = format!("{} {}-{} 预定", date.format("%-m/%-d"), self.from, self.to);
+        }
+        Ok((
+            start,
+            i64::from(end.num_seconds_from_midnight() - begin.num_seconds_from_midnight()) / 60,
+        ))
+    }
+    fn period(&self) -> i64 {
+        i64::from(self.interval) * if self.minutes { 60_000 } else { 1000 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub id: Value,
+    pub name: String,
+    pub capacity: u64,
+    pub advance: Option<u64>,
+    pub limit: Option<u64>,
+}
+impl Room {
+    pub fn key(&self) -> String {
+        self.id
+            .as_str()
+            .map_or_else(|| self.id.to_string(), str::to_owned)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Waiting,
+    Running,
+    Stopping,
+    Stopped,
+    Expired,
+    Failed,
+    Review,
+    Success,
+    Confirmed,
+    Rejected,
+}
+impl Phase {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running | Self::Stopping)
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub phase: Phase,
+    pub form: Form,
+    pub next: i64,
+    pub rounds: u64,
+    pub message: String,
+    pub room: String,
+    pub owner: String,
+    pub logs: std::collections::VecDeque<String>,
+    start: i64,
+    duration: i64,
+    anchor: i64,
+    last: i64,
+    pending: Option<String>,
+    launched: i64,
+    epoch: String,
+    exe: std::path::PathBuf,
+}
+impl Task {
+    fn log(&mut self, s: &str) {
+        self.logs.push_front(format!(
+            "{}  {}",
+            time(now()),
+            s.replace(['\r', '\n'], " ")
+                .chars()
+                .take(400)
+                .collect::<String>()
+        ));
+        self.logs.truncate(300);
+    }
+    fn finish(&mut self, phase: Phase, msg: &str) {
+        self.phase = phase;
+        self.next = 0;
+        self.message = msg.into();
+        self.log(msg);
+    }
+    fn schedule(&mut self, at: i64, until: i64) {
+        let earliest = at.max(self.last).max(until.saturating_sub(1));
+        let step = self.form.period();
+        self.next = self
+            .anchor
+            .saturating_add(((earliest - self.anchor).div_euclid(step) + 1).saturating_mul(step));
+        self.phase = Phase::Waiting;
+        self.message = if self.next >= self.start {
+            "等待截止，会议开始前已无轮询时刻".into()
+        } else {
+            format!("下次执行 {}", time(self.next))
+        };
+    }
+    pub fn summary(&self) -> String {
+        if self.phase == Phase::Idle {
+            return "尚未启动".into();
+        }
+        let detail = if matches!(
+            self.phase,
+            Phase::Review | Phase::Success | Phase::Confirmed | Phase::Rejected
+        ) {
+            format!(
+                " · {} · {} {}–{} · {} · {}",
+                self.room,
+                self.form.date,
+                self.form.from,
+                self.form.to,
+                self.form.topic,
+                self.owner
+            )
+        } else {
+            String::new()
+        };
+        format!("{} · 已尝试 {} 轮{detail}", self.message, self.rounds)
+    }
+}
+
+pub fn test_login(user: &str, password: &str, cancel: &dyn Fn() -> bool) -> Result<()> {
+    let (name, secret) = store::resolve(user, password)?;
+    let mut client = api::open(name, secret)?;
+    client.login(cancel).map_err(|e| e.text().into())
+}
+pub fn query(
+    keyword: &str,
+    capacity: u32,
+    epoch: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<Room>> {
+    if keyword.trim().is_empty() || capacity == 0 {
+        return Err("请输入会议地点和最少人数".into());
+    }
+    let (name, secret) = store::credentials(epoch)?;
+    let mut client = api::open(name, secret)?;
+    let invalid = || cancel() || !account().is_ok_and(|(_, version)| version == epoch);
+    client
+        .search(keyword.trim(), capacity, &invalid)
+        .map_err(|e| e.text().into())
+}

@@ -1,0 +1,642 @@
+//! CS-03/07/11：每条 HTTP 连接只受理一个请求；节点升级独占连接。
+use super::{day, gateway, token, transport, wire, Config, Fault, Runtime, Snapshot, Uuid};
+use serde_json::{json, Value};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_BODY: usize = 8 * 1024 * 1024;
+const MAX_HEAD: usize = 32 * 1024;
+// 丢弃上限覆盖常规请求和略超限的请求，不信任声明的 Content-Length。
+const REJECT_DRAIN_BYTES: usize = MAX_BODY + 32 * 1024;
+const REJECT_DRAIN_TIME: Duration = Duration::from_secs(1);
+const PROBE: Duration = Duration::from_secs(15);
+
+pub(super) fn listen(listener: TcpListener, rt: &Arc<Runtime>, stop: &Arc<AtomicBool>) {
+    let mut workers = Vec::new();
+    while !stop.load(Ordering::Acquire) {
+        workers.retain(|(thread, _): &(thread::JoinHandle<()>, TcpStream)| !thread.is_finished());
+        match listener.accept() {
+            Ok((socket, addr)) => {
+                // Windows accept 继承监听套接字的非阻塞模式，HTTP 使用有超时的阻塞读写。
+                if workers.len() >= 256 || socket.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let Ok(shutdown) = socket.try_clone() else {
+                    continue;
+                };
+                let rt = rt.clone();
+                let stop = stop.clone();
+                let _ = socket.set_nodelay(true);
+                let work = thread::Builder::new()
+                    .name("sharing-http".into())
+                    .spawn(move || {
+                        let _ = serve(socket, rt, stop, &addr.ip().to_string());
+                    });
+                if let Ok(handle) = work {
+                    workers.push((handle, shutdown));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                tracing::error!(event = "sharing_accept_failed", "中心监听中止");
+                break;
+            }
+        }
+    }
+    drop(listener);
+    stop.store(true, Ordering::Release);
+    let end = Instant::now() + Duration::from_secs(1);
+    while workers.iter().any(|(h, _)| !h.is_finished()) && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    for (_, socket) in &workers {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+    for (worker, _) in workers {
+        let _ = worker.join();
+    }
+}
+
+fn read_head(reader: &mut impl Read) -> io::Result<(Vec<u8>, usize)> {
+    let mut bytes = Vec::with_capacity(4096);
+    let mut buf = [0; 4096];
+    loop {
+        let start = bytes.len().saturating_sub(3);
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(end) = bytes[start..]
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|n| start + n + 4)
+            .filter(|n| *n <= MAX_HEAD)
+        {
+            return Ok((bytes, end));
+        }
+        if bytes.len() >= MAX_HEAD {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Option<&'a str> {
+    let mut matches = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
+    let value = matches.next()?.value;
+    if matches.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(value).ok()
+}
+fn employee<'a>(headers: &[httparse::Header<'a>]) -> Option<&'a str> {
+    let id = header(headers, "authorization")?.strip_prefix("Bearer ")?;
+    super::allowlist::valid(id).then_some(id)
+}
+fn serve(
+    mut stream: TcpStream,
+    rt: Arc<Runtime>,
+    stop: Arc<AtomicBool>,
+    ip: &str,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    stream.set_read_timeout(Some(PROBE))?;
+    stream.set_write_timeout(Some(PROBE))?;
+    let (bytes, end) = read_head(&mut stream)?;
+    let mut slots = [httparse::EMPTY_HEADER; 96];
+    let mut req = httparse::Request::new(&mut slots);
+    if !matches!(req.parse(&bytes[..end]), Ok(httparse::Status::Complete(_)))
+        || req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
+    }
+    let cfg = rt.config();
+    if stop.load(Ordering::Acquire) {
+        return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
+    }
+    match (req.method, req.path) {
+        (Some("GET"), Some("/internal/nodes")) if end == bytes.len() => {
+            wire::serve(rt, stop, stream, req.headers, ip);
+            return Ok(());
+        }
+        (Some("GET"), Some("/internal/allowlist")) => {
+            return match rt.ledger.accounts() {
+                Ok(rows) => respond(&mut stream, 200, None, &rows),
+                Err(_) => finish_rejection(&mut stream, |s| {
+                    error(s, 503, "白名单不可用", "allowlist_unavailable", None)
+                }),
+            };
+        }
+        (Some("GET"), Some("/internal/monitor")) => {
+            return respond(&mut stream, 200, None, &rt.pool.rows());
+        }
+        (Some("GET"), Some("/internal/usage")) => {
+            return match rt.ledger.snapshot(day()) {
+                Ok(snapshot) => respond(&mut stream, 200, None, &snapshot),
+                Err(_) => finish_rejection(&mut stream, |s| {
+                    error(s, 503, "统计存储不可用", "usage_unavailable", None)
+                }),
+            }
+        }
+        (Some("GET"), Some("/internal/health")) => {
+            let models: serde_json::Map<_, _> = cfg
+                .models
+                .iter()
+                .map(|m| (m.clone(), json!(rt.pool.available(m))))
+                .collect();
+            return respond(
+                &mut stream,
+                200,
+                None,
+                &json!({"status":"ok","models":models}),
+            );
+        }
+        (Some("GET"), Some("/v1/models")) | (Some("POST"), Some("/v1/chat/completions")) => {}
+        _ => {
+            return finish_rejection(&mut stream, |s| {
+                error(s, 404, "接口不存在", "not_found", None)
+            })
+        }
+    }
+    let Some(employee) = employee(req.headers) else {
+        return finish_rejection(&mut stream, |s| {
+            error(
+                s,
+                401,
+                "API Key 请填写本人公司账号（字母、数字、下划线）",
+                "invalid_api_key",
+                None,
+            )
+        });
+    };
+    let employee = match rt.ledger.allowed_account(employee) {
+        Ok(Some(account)) => account,
+        Ok(None) => {
+            return finish_rejection(&mut stream, |s| {
+                error(
+                    s,
+                    403,
+                    "账号不在白名单中，请联系中心节点管理员",
+                    "account_not_allowed",
+                    None,
+                )
+            })
+        }
+        Err(_) => {
+            return finish_rejection(&mut stream, |s| {
+                error(s, 503, "白名单不可用", "allowlist_unavailable", None)
+            })
+        }
+    };
+    if req.method == Some("GET") {
+        let data: Vec<_> = cfg
+            .models
+            .iter()
+            .map(|id| json!({"id":id,"object":"model","owned_by":"codeagent","created":0}))
+            .collect();
+        return respond(
+            &mut stream,
+            200,
+            None,
+            &json!({"object":"list","data":data}),
+        );
+    }
+    let Some(size) = header(req.headers, "content-length").and_then(|s| s.parse::<usize>().ok())
+    else {
+        return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
+    };
+    if size > MAX_BODY {
+        return finish_rejection(&mut stream, |s| {
+            error(s, 413, "请求超过 8 MiB", "request_too_large", None)
+        });
+    }
+    if bytes.len() - end > size {
+        return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
+    }
+    if header(req.headers, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        stream.flush()?;
+    }
+    let mut body = vec![0; size];
+    let prefix = bytes.len() - end;
+    body[..prefix].copy_from_slice(&bytes[end..]);
+    stream.read_exact(&mut body[prefix..])?;
+    let Ok(mut body) = serde_json::from_slice::<Value>(&body) else {
+        return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
+    };
+    if let Err(fault) = gateway::validate(&mut body, &cfg.models) {
+        return finish_rejection(&mut stream, |s| failure(s, fault));
+    }
+    chat(&mut stream, &rt, &stop, &employee, &body, deadline)
+}
+
+fn finish_rejection(
+    stream: &mut TcpStream,
+    reply: impl FnOnce(&mut TcpStream) -> io::Result<()>,
+) -> io::Result<()> {
+    reply(stream)?;
+    // Windows 在仍有入站数据时直接关闭可能用 RST 丢掉响应。先发送 FIN，
+    // 让等待读响应的客户端立即读完，再限时限量丢弃仍在上传的数据。
+    stream.shutdown(Shutdown::Write)?;
+    let deadline = Instant::now() + REJECT_DRAIN_TIME;
+    let mut remaining = REJECT_DRAIN_BYTES;
+    let mut buf = [0; 16 * 1024];
+    while remaining > 0 {
+        let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if stream
+            .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
+            .is_err()
+        {
+            break;
+        }
+        let len = remaining.min(buf.len());
+        match stream.read(&mut buf[..len]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => remaining -= n,
+        }
+    }
+    Ok(())
+}
+
+fn chat(
+    stream: &mut TcpStream,
+    rt: &Runtime,
+    stop: &AtomicBool,
+    employee: &str,
+    body: &Value,
+    deadline: Instant,
+) -> io::Result<()> {
+    let request = Uuid::new_v4();
+    let model = body["model"].as_str().unwrap_or_default();
+    let streaming = body["stream"] == true;
+    let include = body["stream_options"]["include_usage"] == true;
+    let mut aggregate = gateway::Aggregator::default();
+    let mut committed = false;
+    let mut invalid = false;
+    let peer = stream.try_clone()?;
+    peer.set_read_timeout(Some(Duration::from_millis(1)))?;
+    let last = std::cell::Cell::new(Instant::now());
+    let cancelled = || {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        if last.get().elapsed() < Duration::from_millis(100) {
+            return false;
+        }
+        last.set(Instant::now());
+        // 不支持流水线，请求读完后对端断开即取消。
+        !matches!(&peer.peek(&mut [0]),Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut))
+    };
+    let result=rt.pool.dispatch(employee,request,body,deadline,&mut |chunk|{
+        if !streaming {
+            invalid=aggregate.push(&chunk).is_err();
+            return !invalid;
+        }
+        let Some(value)=gateway::stream_chunk(chunk,request,model,include) else{return true};
+        if !committed {
+            committed=true;
+            if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").is_err(){return false;}
+        }
+        write!(stream,"data: {value}\n\n").and_then(|()|stream.flush()).is_ok()
+    },&cancelled);
+    if let Err(fault) = result {
+        if fault != Fault::Cancelled {
+            tracing::error!(
+                component = "codeagent",
+                event = "codeagent_chat_failed",
+                request_id = %request,
+                ?fault,
+                committed,
+                streaming,
+                "共享请求未完成"
+            );
+        }
+    }
+    if committed {
+        if result.is_ok() {
+            stream.write_all(b"data: [DONE]\n\n")?;
+        }
+        return Ok(());
+    }
+    if invalid {
+        return failure(stream, Fault::Broken);
+    }
+    match result {
+        Err(e) => failure(stream, e),
+        Ok(()) if streaming => failure(stream, Fault::Broken),
+        Ok(()) => match aggregate.finish(request, model) {
+            Ok(response) => respond(stream, 200, None, &response),
+            Err(e) => failure(stream, e),
+        },
+    }
+}
+fn failure(stream: &mut TcpStream, fault: Fault) -> io::Result<()> {
+    let code = match fault.status() {
+        400 => "invalid_request",
+        403 => "permission_denied",
+        404 => "model_not_found",
+        429 => "rate_limit",
+        504 => "deadline_exceeded",
+        _ => "service_unavailable",
+    };
+    error(
+        stream,
+        fault.status(),
+        fault.message(),
+        code,
+        fault.retry_after(),
+    )
+}
+fn error(
+    stream: &mut TcpStream,
+    status: u16,
+    message: &str,
+    code: &str,
+    retry: Option<u64>,
+) -> io::Result<()> {
+    let kind = if status == 429 {
+        "rate_limit_error"
+    } else if status >= 500 {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    respond(
+        stream,
+        status,
+        retry,
+        &json!({"error":{"type":kind,"message":message,"code":code}}),
+    )
+}
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    retry: Option<u64>,
+    value: &impl serde::Serialize,
+) -> io::Result<()> {
+    let body = serde_json::to_vec(value)?;
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
+        504 => "Gateway Timeout",
+        _ => "Service Unavailable",
+    };
+    write!(stream,"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n",body.len())?;
+    if let Some(wait) = retry {
+        write!(stream, "Retry-After: {wait}\r\n")?;
+    }
+    stream.write_all(b"\r\n")?;
+    stream.write_all(&body)
+}
+
+fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {
+    let deadline = Instant::now() + PROBE;
+    let (host, port) = cfg.target();
+    let mut stream = transport::tcp(host, port, PROBE, &|| false)?;
+    let read_error = |e: io::Error| transport::network_error(&e);
+    write!(
+        stream,
+        "GET /internal/{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        cfg.authority()
+    )
+    .map_err(read_error)?;
+    let (mut bytes, end) = read_head(&mut stream).map_err(read_error)?;
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut response = httparse::Response::new(&mut headers);
+    if !response
+        .parse(&bytes[..end])
+        .map_err(|_| Fault::Broken)?
+        .is_complete()
+    {
+        return Err(Fault::Broken);
+    }
+    if response.code != Some(200) {
+        return Err(Fault::Offline);
+    }
+    let size = header(response.headers, "content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n <= 32 * 1024 * 1024)
+        .ok_or(Fault::Broken)?;
+    while bytes.len() < end + size {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Fault::Timeout);
+        }
+        stream.set_read_timeout(Some(left)).map_err(read_error)?;
+        let mut buf = [0; 8192];
+        let n = stream.read(&mut buf).map_err(read_error)?;
+        if n == 0 {
+            return Err(Fault::Broken);
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    serde_json::from_slice(&bytes[end..end + size]).map_err(|_| Fault::Broken)
+}
+pub fn node_report(cfg: &Config) -> Result<(String, Vec<super::NodeRow>), String> {
+    query(cfg, "monitor").map_err(|e| format!("中心节点状态不可用：{}", e.message()))
+}
+
+pub(super) fn accounts() -> Result<Vec<String>, String> {
+    let rows: Vec<String> = query(&Config::default(), "allowlist")
+        .map_err(|_| "无法读取白名单，请检查中心连接及版本。")?;
+    if rows.iter().any(|s| !super::allowlist::valid(s)) {
+        return Err("中心返回的白名单格式无效。".into());
+    }
+    Ok(rows)
+}
+
+pub fn usage(cfg: &Config) -> Result<Snapshot, String> {
+    query(cfg, "usage").map_err(|e| format!("用量统计不可用：{}", e.message()))
+}
+pub fn test_center(cfg: &Config) -> Result<String, String> {
+    let start = Instant::now();
+    let result = query::<Value>(cfg, "health");
+    let ms = start.elapsed().as_millis();
+    let health = result.map_err(|e| format!("中心测试失败：{}（{ms} ms）", e.message()))?;
+    if health["status"] != "ok" || !health["models"].is_object() {
+        return Err(format!("中心响应无效（{ms} ms）"));
+    }
+    match health["models"][&cfg.model].as_u64() {
+        None => Err(format!("中心可达，未配置当前模型（{ms} ms）")),
+        Some(0) => Err(format!("中心可达，模型已配置，暂无可用节点（{ms} ms）")),
+        Some(n) => Ok(format!("{n} 个可用节点 · {ms} ms")),
+    }
+}
+pub fn test_local(cfg: &Config) -> Result<String, String> {
+    let start = Instant::now();
+    let _span = tracing::info_span!(
+        "codeagent_local_probe",
+        request_id = %Uuid::new_v4()
+    )
+    .entered();
+    let result = token()
+        .map_err(|_| Fault::NoCredential)
+        .and_then(|secret| gateway::probe(&cfg.model, &secret, start + PROBE));
+    let ms = start.elapsed().as_millis();
+    if let Err(fault) = result {
+        tracing::error!(
+            component = "codeagent",
+            event = "codeagent_local_probe_failed",
+            ?fault,
+            elapsed_ms = %ms,
+            "本机网关测试失败"
+        );
+    }
+    result
+        .map(|()| format!("本机 CodeAgent 可用（{ms} ms）"))
+        .map_err(|e| format!("本机测试失败：{}（{ms} ms）", e.message()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{node, scheduler, Ledger};
+    use super::{serve, Arc, AtomicBool, Config, Duration, Shutdown, TcpListener, TcpStream, Uuid};
+    use serde_json::Value;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::RwLock;
+    use std::thread;
+
+    fn connection() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        (client, server)
+    }
+
+    fn assert_error(mut client: impl Read, status: &str, code: &str) {
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            headers.split_ascii_whitespace().nth(1),
+            Some(status),
+            "{response}"
+        );
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["error"]["code"], code);
+    }
+
+    #[test]
+    fn early_rejections_deliver_json_while_body_is_in_flight() {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+        rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3"))
+            .unwrap()
+            .execute("INSERT INTO allowed_accounts VALUES ('allowed')", [])
+            .unwrap();
+        let cfg = Config::default();
+        let rt = Arc::new(super::Runtime {
+            config: RwLock::new(cfg.clone()),
+            node: Arc::new(node::Node::new(Uuid::new_v4(), ledger.clone(), cfg)),
+            pool: scheduler::Pool::new(ledger.clone()),
+            ledger,
+            stopped: AtomicBool::new(false),
+        });
+        let worker = |server, rt| {
+            thread::spawn(move || serve(server, rt, Arc::new(AtomicBool::new(false)), "127.0.0.1"))
+        };
+
+        let segment = [b'x'; 16 * 1024];
+        let oversized = 8 * 1024 * 1024 + 1;
+        let chat = "/v1/chat/completions";
+        let large = 256 * 1024;
+        let allowed = "Authorization: Bearer allowed\r\n";
+        for (path, headers, size, status, code) in [
+            (
+                chat,
+                "Transfer-Encoding: chunked\r\n",
+                large,
+                "400",
+                "invalid_request",
+            ),
+            (chat, "", large, "401", "invalid_api_key"),
+            (
+                chat,
+                "Authorization: Bearer invalid.id\r\n",
+                large,
+                "401",
+                "invalid_api_key",
+            ),
+            (
+                chat,
+                "Authorization: Bearer unlisted\r\n",
+                large,
+                "403",
+                "account_not_allowed",
+            ),
+            ("/v1/missing", allowed, large, "404", "not_found"),
+            (chat, allowed, oversized, "413", "request_too_large"),
+        ] {
+            let (mut client, server) = connection();
+            write!(
+                client,
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {size}\r\n\r\n"
+            )
+            .unwrap();
+            // 在服务端读请求头前，确保已有超过一次读取的请求体留在套接字里。
+            client.write_all(&segment).unwrap();
+            let worker = worker(server, rt.clone());
+            let mut remaining = size - segment.len();
+            while remaining > 0 {
+                let count = remaining.min(segment.len());
+                client.write_all(&segment[..count]).unwrap();
+                remaining -= count;
+            }
+            client.shutdown(Shutdown::Write).unwrap();
+            assert_error(client, status, code);
+            worker.join().unwrap().unwrap();
+        }
+
+        let (mut client, server) = connection();
+        let rejected = worker(server, rt.clone());
+        write!(
+            client,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer allowed\r\nContent-Length: {oversized}\r\nExpect: 100-continue\r\n\r\n"
+        )
+        .unwrap();
+        // 等待 100 的客户端不会上传被拒绝的请求体，也不先关闭发送端。
+        assert_error(client, "413", "request_too_large");
+        rejected.join().unwrap().unwrap();
+
+        let (client, server) = connection();
+        let accepted = worker(server, rt);
+        let mut client = BufReader::new(client);
+        client.get_mut().write_all(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer allowed\r\nContent-Length: 1\r\nExpect: 100-Continue\r\n\r\n"
+        ).unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(line, "HTTP/1.1 100 Continue\r\n");
+        line.clear();
+        client.read_line(&mut line).unwrap();
+        assert_eq!(line, "\r\n");
+        client.get_mut().write_all(b"x").unwrap();
+        assert_error(client, "400", "invalid_request");
+        accepted.join().unwrap().unwrap();
+    }
+}

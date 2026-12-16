@@ -1,0 +1,147 @@
+import { Design } from "../theme.slint";
+import { Dot, Label } from "../widgets.slint";
+
+export component StateLabel inherits Rectangle {
+    in property <string> caption;
+    in property <bool> good;
+    in property <bool> caution;
+    in property <bool> failed;
+    property <brush> tone: root.failed ? Design.danger-ink : root.good ? Design.success : root.caution ? Design.warning-ink : Design.text-muted;
+    min-height: 25px; border-radius: 5px; horizontal-stretch: 0;
+    background: root.failed ? Design.danger-bg : root.good ? Design.success.transparentize(0.90) : root.caution ? Design.warning-bg : Design.inset;
+    HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 5px; cross-axis-alignment: center;
+        Dot { tone: root.tone; width: 6px; height: 6px; }
+        Label { text: root.caption; font-size: 12px; font-weight: 600; color: root.tone; wrap: char-wrap; }
+    }
+}
+
+// CodeAgent 七个页签共享已保存的配置及后台快照，不在页面切换时重建请求。
+export struct SharingUsageRow { name: string, id: string, login: string, input: string, output: string, total: string }
+export struct SharingNodeRow {
+    id: string, ip: string, login: string, state: string, load: string, heartbeat: string, detail: string,
+    success: string, first: string, speed: string, ratio: float, ready: bool,
+}
+
+export global CodeAgentSharing {
+    in-out property <int> tab;
+    in-out property <string> trial-parallel: "1";
+    in-out property <string> trial-account;
+    in-out property <bool> trial-active;
+    in-out property <bool> trial-stopping;
+    in-out property <string> trial-error;
+    in-out property <string> trial-total: "0";
+    in-out property <string> trial-ok: "0";
+    in-out property <string> trial-failed: "0";
+    in-out property <string> trial-rate: "—";
+    in-out property <string> trial-detail: "运行时间  00:00:00     当前并发  0     平均耗时  —     取消  0";
+    in-out property <string> trial-progress;
+    in-out property <string> trial-thinking;
+    in-out property <string> trial-answer;
+    in-out property <[string]> trial-lines;
+    callback start-trial();
+    callback stop-trial();
+    in-out property <bool> accounts-busy;
+    in-out property <bool> accounts-failed;
+    in-out property <string> accounts-note;
+    in-out property <string> accounts-role;
+    in-out property <string> accounts-total;
+    in-out property <[string]> accounts;
+    in-out property <string> account-filter;
+    in-out property <string> account-draft;
+    in-out property <string> account-mode;
+    in-out property <string> account-summary;
+    in-out property <string> account-merge;
+    in-out property <string> account-replace;
+    callback filter-accounts(string);
+    callback account-action(string);
+    callback delete-account(string);
+    in-out property <string> toast;
+    changed tab => { self.toast = ""; }
+    in-out property <bool> ready;
+    in-out property <bool> busy;
+    in-out property <bool> failed;
+    in-out property <string> status;
+    in-out property <bool> limits-feedback;
+    in-out property <bool> sharing;
+    in-out property <string> base-url: "正在读取…";
+    in-out property <string> model;
+    in-out property <[string]> models;
+    in-out property <int> selected-index;
+    in-out property <int> default-index;
+    in-out property <int> edit-index: -1;
+    in-out property <string> edit-model;
+    in-out property <string> new-model;
+    in-out property <string> capacity;
+    in-out property <string> limit;
+    callback retry-load();
+    callback toggle-sharing();
+    callback save-limits();
+    callback restore-models();
+    callback edit-selected(int);
+    callback add-model();
+    callback rename-model();
+    callback remove-model(int);
+    callback set-default(int);
+    callback choose-model(int);
+
+    in-out property <string> node-status: "正在读取…";
+    in-out property <string> node-note;
+    in-out property <bool> connected;
+    in-out property <string> active: "—";
+    in-out property <string> slots-local: "—";
+    in-out property <string> today: "—";
+    in-out property <string> today-note;
+    in-out property <string> daily-limit: "—";
+    in-out property <string> remaining;
+    in-out property <bool> center-running;
+    in-out property <bool> center-test-busy;
+    in-out property <bool> local-test-busy;
+    in-out property <string> center-test;
+    in-out property <string> local-test;
+    in-out property <bool> center-test-failed;
+    in-out property <bool> local-test-failed;
+    callback test-center();
+    callback test-local();
+
+    in-out property <int> node-range;
+    in-out property <bool> nodes-busy;
+    in-out property <bool> nodes-failed;
+    in-out property <string> nodes-status;
+    in-out property <string> nodes-at;
+    in-out property <string> summary;
+    in-out property <string> online;
+    in-out property <string> available;
+    in-out property <string> used;
+    in-out property <string> slots;
+    in-out property <[SharingNodeRow]> nodes;
+    callback select-node-range(int);
+    callback refresh-nodes();
+
+    in-out property <bool> contribution;
+    in-out property <int> range;
+    in-out property <bool> usage-busy;
+    in-out property <bool> usage-failed;
+    in-out property <string> usage-status;
+    in-out property <string> usage-info;
+    in-out property <string> usage-at;
+    in-out property <string> usage-total;
+    in-out property <string> usage-input;
+    in-out property <string> usage-output;
+    in-out property <string> usage-count;
+    in-out property <[SharingUsageRow]> usage-rows;
+    in-out property <bool> usage-prev;
+    in-out property <bool> usage-next;
+    in-out property <string> usage-page;
+    callback refresh-usage();
+    callback view-usage(bool);
+    callback select-range(int);
+    callback page-usage(int);
+
+    in-out property <bool> credential-checked;
+    in-out property <bool> schedule-ready;
+    in-out property <string> poll-error;
+    in-out property <bool> auto-sync: true;
+    in-out property <string> registry-status: "—";
+    callback toggle-sync();
+    callback sync-now();
+}

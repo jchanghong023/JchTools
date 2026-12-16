@@ -1,0 +1,224 @@
+//! 仅使用离线响应、固定时间与临时数据库，不连接服务或读写用户配置。
+use super::{
+    api::{self, Booking, Client, Error, Response, Transport},
+    store, Form, Phase, Task,
+};
+use serde_json::{json, Value};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+fn response(status: u16, body: Value) -> Response {
+    Response {
+        status,
+        headers: String::new(),
+        body,
+    }
+}
+fn sample() -> Form {
+    Form {
+        keyword: "U8".into(),
+        capacity: 10,
+        date: "2030-01-02".into(),
+        from: "14:30".into(),
+        to: "16".into(),
+        interval: 5,
+        minutes: true,
+        ..Form::default()
+    }
+}
+
+#[test]
+fn mb02_form_and_mb05_clock() -> Result<(), String> {
+    let at = chrono::DateTime::parse_from_rfc3339("2030-01-01T10:32:17+08:00")
+        .map_err(|e| e.to_string())?
+        .timestamp_millis();
+    let mut t = store::create(sample(), at, "a", "guest")?;
+    assert_eq!(t.form.topic, "1/2 14:30-16:00 预定");
+    assert_eq!(t.duration, 90);
+    assert_eq!(super::time(t.next), "01/01 10:35:00");
+    let boundary = t.next;
+    t.schedule(boundary + 2000, boundary + 362000);
+    assert_eq!(super::time(t.next), "01/01 10:45:00");
+    t.last = boundary;
+    t.schedule(at, 0);
+    assert_eq!(super::time(t.next), "01/01 10:40:00");
+    t.form.interval = 7;
+    t.schedule(t.anchor + 1435 * 60000, 0);
+    assert_eq!(super::time(t.next), "01/02 00:02:00");
+    t.form.interval = 30;
+    t.form.minutes = false;
+    t.last = at;
+    t.schedule(at, 0);
+    assert_eq!(super::time(t.next), "01/01 10:32:30");
+    let mut f = sample();
+    f.selection = Some(Default::default());
+    assert!(f.prepare(at).is_err());
+    f.selection = None;
+    f.to = "14:30".into();
+    assert!(f.prepare(at).is_err());
+    Ok(())
+}
+
+#[test]
+fn mb04_missing_code_does_not_imply_success() {
+    for (http, body) in [
+        (200, json!({"error":"失效"})),
+        (200, json!({})),
+        (200, json!({"code":null})),
+        (200, json!({"code":0,"success":"false"})),
+        (202, json!({"code":0})),
+        (200, json!({"code":false})),
+        (200, json!({"code":"0","success":false})),
+        (307, json!({})),
+        (500, json!({"code":0})),
+    ] {
+        assert!(matches!(
+            api::classify(&response(http, body)),
+            Booking::Unknown
+        ));
+    }
+    for code in [json!(0), json!("0")] {
+        assert!(matches!(
+            api::classify(&response(200, json!({"code":code}))),
+            Booking::Success
+        ));
+    }
+    for code in [json!(11007), json!("11008")] {
+        assert!(matches!(
+            api::classify(&response(400, json!({"code":code}))),
+            Booking::Rejected(_)
+        ));
+    }
+}
+
+type Calls = Rc<RefCell<Vec<(String, String, Value)>>>;
+struct Mock {
+    replies: VecDeque<Response>,
+    calls: Calls,
+}
+impl Transport for Mock {
+    fn request(
+        &mut self,
+        url: &url::Url,
+        headers: &str,
+        body: Option<&[u8]>,
+    ) -> api::Reply<Response> {
+        self.calls.borrow_mut().push((
+            url.path().to_owned(),
+            headers.to_owned(),
+            body.and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or_default(),
+        ));
+        self.replies.pop_front().ok_or(Error::Protocol)
+    }
+}
+fn session(extra: Vec<Response>, calls: &Calls) -> Client {
+    let mut replies = VecDeque::from([
+        response(200, json!({"statusCode":"0"})),
+        Response {
+            status: 302,
+            headers: "Location: https://inner.welink.huawei.com/meetingroom/?code=demo".into(),
+            body: Value::Null,
+        },
+        response(200, Value::Null),
+        response(200, Value::Null),
+        Response {
+            status: 200,
+            headers: "Set-Cookie: X-XSRF-TOKEN=demo; Secure".into(),
+            body: json!({"data":"first"}),
+        },
+    ]);
+    replies.extend(extra);
+    Client::new(
+        Box::new(Mock {
+            replies,
+            calls: Rc::clone(calls),
+        }),
+        "sample".into(),
+        "dummy".into(),
+    )
+}
+
+#[test]
+fn mb03_mb06_query_refresh_and_booking() -> api::Reply<()> {
+    let calls = Calls::default();
+    let one = json!({"id":17,"displayName":"U8-A","capacity":"10","state":null,"maxBookingTime":0});
+    let mut client = session(
+        vec![
+            response(401, Value::Null),
+            response(200, json!({"token":"second"})),
+            response(200, json!({"rooms":vec![one;30],"totalSize":"31"})),
+            response(
+                200,
+                json!({"rooms":[{"id":"17","displayName":"U8-A","capacity":10,"state":"normal"}]}),
+            ),
+            response(200, json!({"code":0})),
+        ],
+        &calls,
+    );
+    let rooms = client.search("u8", 10, &|| false)?;
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0].id, "17");
+    assert_eq!(calls.borrow().len(), 9);
+    let task = store::create(sample(), 0, "e", "guest").map_err(|_| Error::Protocol)?;
+    assert!(matches!(
+        client.book(&rooms[0], &task, &|| false)?,
+        Booking::Success
+    ));
+    let sent = calls.borrow();
+    assert_eq!(sent.len(), 10);
+    assert!(sent[9].1.contains("Authorization: second\r\n"));
+    assert!(sent[9].1.contains("x-xsrf-token: demo"));
+    assert_eq!(
+        sent[9].2["roomBookings"][0],
+        json!({"roomId":"17","length":90,"startTime":task.start})
+    );
+    Ok(())
+}
+
+#[test]
+fn mb06_stop_and_redirect() {
+    let calls = Calls::default();
+    let mut client = session(vec![], &calls);
+    assert_eq!(client.login(&|| true), Err(Error::Cancelled));
+    assert!(calls.borrow().is_empty());
+    for text in [
+        "https://inner.welink.huawei.com.evil.invalid/",
+        "http://login.huawei.com/",
+        "https://login.huawei.com:8080/",
+    ] {
+        assert!(url::Url::parse(text).is_ok_and(|u| !api::allowed(&u)));
+    }
+}
+
+#[test]
+fn mb07_history_and_crash_recovery() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = dir.path().join("state.sqlite3");
+    let mut db = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+    db.execute_batch(include_str!("schema.sql"))
+        .map_err(|e| e.to_string())?;
+    store::transaction(&mut db, |_, t| {
+        *t = Task {
+            phase: Phase::Running,
+            pending: Some("first".into()),
+            room: "A".into(),
+            ..Task::default()
+        };
+        for i in 0..301 {
+            t.log(&format!("第{i}条"));
+        }
+        store::request_stop(t);
+        assert_eq!(t.phase, Phase::Stopping);
+        Ok(())
+    })?;
+    drop(db);
+    let mut db = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    store::transaction(&mut db, |_, t| {
+        assert_eq!(t.logs.len(), 300);
+        assert!(t.logs[0].ends_with("第300条"));
+        store::interrupted(t);
+        assert_eq!(t.phase, Phase::Review);
+        assert_eq!(t.room, "A");
+        Ok(())
+    })
+}

@@ -1,0 +1,43 @@
+# 秒启工具箱
+
+Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图和转换文档。
+
+**[下载最新版 · 安装包 / 便携 ZIP](https://github.com/jchanghong023/JchTools/releases)**
+
+安装版从开始菜单启动。便携版请完整解压，再运行 `JchTools.exe`。
+
+## 功能
+
+| 想做什么 | 怎么用 |
+|---|---|
+| 解压嵌套压缩包 | 用「递归解压」一次处理多层压缩包。 |
+| 清理重复文件 | 用「目录整理」先分析，确认移动和删除清单后再执行。 |
+| 截图识字 | 按 `Ctrl+Alt+O` 框选文字。命令行用 `jchocr --help`。 |
+| 复制截图 | 按 `Ctrl+Alt+C` 框选，再按 `Ctrl+V` 粘贴。PNG 默认上限 1000 KB，可在「截图 OCR」修改。 |
+| 整理文档 | 「转 Markdown」支持文档、图片和音视频；「MD 整理」可合并或拆分文件。 |
+| 提交代码 | 「Git 工具」逐文件提交并推送，遇到冲突停止。需安装 Git for Windows。 |
+
+还可以设置定时任务、预约内网会议室、记录最近 20 分钟的系统压力，或使用 [CodeAgent 凭据维护和模型共享](docs/codeagent-sharing-background.md)。
+
+## 使用前请注意
+
+- **先用副本试跑。** 解压成功后会永久删除源包和分卷。目录整理也可能永久删除文件，不进回收站，无法撤销。
+- **关窗不等于停止后台。** 定时任务首次启动默认运行 `codeagent -p hello`，随后每 30 分钟一次，可能联网并消耗额度。不需要时可在「定时任务」中禁用或删除。
+- 截图识别和文档转换可离线使用。音视频转录需另行下载组件；下载会跳过服务器证书校验，仍检查文件大小和摘要。CodeAgent 共享使用明文传输，仅在可信内网启用。
+
+升级前请保存工作，升级后从开始菜单启动。若提示文件被占用，请重启后重试，不要跳过安装失败的文件。
+
+<details>
+<summary>开发与需求文档</summary>
+
+## 从源码构建
+
+安装 Rust 1.98.1 或更新版本（Windows x64 MSVC）、Visual Studio C++ Build Tools 和 Windows SDK。运行 `cargo run --bin JchTools`。构建前可用 `scripts/fetch-7zip.ps1` 获取解压引擎。
+
+## 需求与工程入口
+
+已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md)
+
+[构建与验证](AGENTS.md) · [桌面验收](e2e.md) · [诊断日志](LOGGING.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+
+</details>

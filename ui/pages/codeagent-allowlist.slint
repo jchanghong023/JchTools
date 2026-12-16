@@ -1,0 +1,95 @@
+import { ListView } from "std-widgets.slint";
+import { Design } from "../theme.slint";
+import { AppButton, Field, Label, Muted, Surface, Pill } from "../widgets.slint";
+import { CodeAgentSharing as S } from "./codeagent-sharing.slint";
+
+component ImportChoice inherits HorizontalLayout {
+    in property <int> confirm-kind;
+    in-out property <bool> replace;
+    spacing: 8px; cross-axis-alignment: center;
+    AppButton { text: "增量导入"; small: true; primary: !root.replace; enabled: root.confirm-kind == 0 && S.ready && !S.accounts-busy;
+        clicked => { root.replace = false; } }
+    AppButton { text: "全量覆盖"; small: true; primary: root.replace; enabled: root.confirm-kind == 0 && S.ready && !S.accounts-busy;
+        clicked => { root.replace = true; } }
+    Label { text: root.replace ? S.account-replace : S.account-merge;
+        color: root.replace ? Design.danger-ink : Design.text;
+        min-width: 0px; horizontal-stretch: 1; wrap: word-wrap; }
+}
+
+export component AllowlistPanel inherits Surface {
+    in property <int> confirm-kind;
+    property <bool> usable: S.ready && !S.accounts-busy;
+    property <bool> idle: root.usable && S.account-mode == "";
+    property <bool> replace;
+    property <bool> deleting: S.account-mode == "delete";
+    property <bool> overwriting: S.account-mode == "replace";
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+            Label { text: "白名单管理"; font-weight: 600; font-size: 16px; }
+            Muted { text: S.accounts-role; horizontal-stretch: 1; }
+            AppButton { text: "刷新"; small: true; enabled: root.confirm-kind == 0 && root.idle;
+                clicked => { S.account-action("load"); } }
+            AppButton { text: "手动添加"; icon: 19; small: true; enabled: root.confirm-kind == 0 && root.idle;
+                clicked => { S.account-action("add"); } }
+            AppButton { text: "导入 Excel"; primary: true; small: true; enabled: root.confirm-kind == 0 && root.idle;
+                clicked => { root.replace = false; S.account-action("import"); } }
+        }
+        if S.account-mode == "": HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
+            Field { placeholder-text: "搜索账号"; icon: 8; text <=> S.account-filter;
+                horizontal-stretch: 1; enabled: root.confirm-kind == 0 && root.idle;
+                edited(v) => { S.filter-accounts(v); } }
+            if S.account-filter != "": AppButton { text: "清空"; enabled: root.confirm-kind == 0 && root.idle; small: true;
+                clicked => { S.account-filter = ""; S.filter-accounts(""); } }
+            Muted { text: S.accounts-total == "" ? "" : "共 " + S.accounts-total + " 个  ·  匹配 " + S.accounts.length + " 个"; }
+        }
+        if S.account-mode == "preview": VerticalLayout { spacing: 8px;
+            Label { text: S.account-summary; wrap: word-wrap; }
+            ImportChoice { confirm-kind: root.confirm-kind; replace <=> root.replace; }
+        }
+        if S.account-mode != "": HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+            if S.account-mode == "add": Field {
+                placeholder-text: "输入公司账号"; text <=> S.account-draft; horizontal-stretch: 1;
+                enabled: root.confirm-kind == 0 && root.usable; init => { self.focus(); }
+            }
+            if root.deleting || root.overwriting: Label {
+                text: root.deleting ? "确认从白名单删除 " + S.account-draft + "？" : "确认全量覆盖？" + S.account-replace;
+                color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1;
+            }
+            if S.account-mode == "preview": Muted { text: root.replace ? "移除文件中没有的账号" : "保留现有账号，自动跳过重复项"; horizontal-stretch: 1; }
+            AppButton { text: "取消"; enabled: root.confirm-kind == 0 && root.usable; small: true; clicked => { S.account-action("cancel"); } }
+            AppButton {
+                text: root.deleting ? "确认删除" : root.overwriting ? "确认覆盖" : S.account-mode == "add" ? "确认添加" : "确认导入";
+                primary: !root.deleting && !root.overwriting; destructive: root.deleting || root.overwriting;
+                enabled: root.confirm-kind == 0 && root.usable; small: true;
+                clicked => { S.account-action(S.account-mode == "preview" && root.replace ? "review" : "confirm"); }
+            }
+        }
+        if S.accounts-note != "": Muted { text: S.accounts-note; color: S.accounts-failed ? Design.danger-ink : Design.text-muted; }
+        Rectangle { height: 32px; background: Design.inset; border-radius: 4px;
+            HorizontalLayout { padding-left: 12px; padding-right: 30px; cross-axis-alignment: center;
+                Muted { text: "序号"; width: 70px; }
+                Muted { text: "账号"; horizontal-stretch: 1; }
+                Muted { text: "操作"; width: 54px; horizontal-alignment: center; }
+            }
+        }
+        if S.accounts.length == 0: Muted {
+            vertical-stretch: 1; horizontal-alignment: center; vertical-alignment: center;
+            text: S.accounts-total == "" ? "" : S.account-filter != "" ? "没有匹配的账号" : "白名单为空，暂不接受模型请求";
+        }
+        if S.accounts.length > 0: ListView {
+            vertical-stretch: 1;
+            for account[i] in S.accounts: Rectangle {
+                height: 40px;
+                Rectangle { y: parent.height - 1px; height: 1px; background: Design.line-soft; }
+                HorizontalLayout { padding-left: 12px; padding-right: 12px; cross-axis-alignment: center;
+                    Muted { text: i + 1; width: 70px; }
+                    Label { text: account; horizontal-stretch: 1; min-width: 0px; overflow: elide;
+                        accessible-role: text; accessible-label: account; }
+                    Pill { text: "删除"; foreground: Design.danger-ink; width: 54px; height: 28px;
+                        enabled: root.confirm-kind == 0 && root.idle; clicked => { S.delete-account(account); } }
+                }
+            }
+        }
+    }
+}

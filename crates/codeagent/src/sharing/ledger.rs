@@ -1,0 +1,472 @@
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use uuid::Uuid;
+
+use super::{Metric, RangeData, Sample, Snapshot, Totals, UsageRow};
+
+mod migration;
+
+#[cfg(test)]
+mod legacy_fixture;
+#[cfg(test)]
+mod tests;
+
+const SCHEMA: &str = include_str!("ledger.sql");
+
+#[derive(Debug)]
+enum StorageError {
+    Sql(rusqlite::Error),
+    LegacyEmployee,
+    Lock,
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+type Stored<T> = Result<T, StorageError>;
+
+pub(super) struct Ledger {
+    db: Mutex<Connection>,
+    since: String,
+    center_failed: AtomicBool,
+    local_failed: AtomicBool,
+}
+
+struct NodeLabel {
+    uuid: Uuid,
+    id: String,
+    ip: String,
+    login: String,
+}
+
+impl Ledger {
+    pub(super) fn open(root: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(root).map_err(|_| "无法创建共享用量目录".to_owned())?;
+        Self::initialize(root).map_err(|error| report("打开", error))
+    }
+
+    fn initialize(root: &Path) -> Stored<Self> {
+        let mut db = Connection::open(root.join("sharing-usage.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        db.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(include_str!("allowlist.sql"))?;
+        let legacy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'employees')",
+            [],
+            |row| row.get(0),
+        )?;
+        if legacy {
+            migration::upgrade(&tx)?;
+        } else {
+            tx.execute_batch(SCHEMA)?;
+        }
+        tx.execute(
+            "INSERT INTO metadata VALUES (1, ?1) ON CONFLICT(singleton) DO NOTHING",
+            [timestamp()],
+        )?;
+        let since = tx.query_row("SELECT since FROM metadata", [], |row| row.get(0))?;
+        // 上次后台异常退出，未结束的尝试没有足够信息生成性能样本。
+        tx.execute("UPDATE attempts SET completed = 1 WHERE completed = 0", [])?;
+        tx.commit()?;
+        Ok(Self {
+            db: Mutex::new(db),
+            since,
+            center_failed: AtomicBool::new(false),
+            local_failed: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn allowed_account(&self, name: &str) -> Result<Option<String>, String> {
+        let db = self.db.lock().map_err(|_| "白名单存储不可用")?;
+        super::allowlist::lookup(&db, name)
+    }
+
+    pub(super) fn accounts(&self) -> Result<Vec<String>, String> {
+        let db = self.db.lock().map_err(|_| "白名单存储不可用")?;
+        super::allowlist::list(&db)
+    }
+
+    pub(super) fn register(&self, id: Uuid, ip: &str, login: &str) -> Result<(), String> {
+        self.access(&self.center_failed, "记录节点", |db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO nodes VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET ip = excluded.ip",
+                params![bytes(&id), ip],
+            )?;
+            // 重连缺失用户名时清除旧关联，避免为另一登录会话展示过期身份。
+            if login.is_empty() {
+                tx.execute("DELETE FROM node_logins WHERE node = ?1", [bytes(&id)])?;
+            } else {
+                tx.execute(
+                    "INSERT INTO node_logins(node, login) VALUES (?1, ?2)
+                     ON CONFLICT(node) DO UPDATE SET login = excluded.login",
+                    params![bytes(&id), login],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn begin(
+        &self,
+        attempt: Uuid,
+        id: Uuid,
+        employee: &str,
+        day: i32,
+    ) -> Result<(), String> {
+        self.access(&self.center_failed, "记录尝试", |db| {
+            db.execute(
+                "INSERT INTO attempts(id, node, employee, day) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO NOTHING",
+                params![bytes(&attempt), bytes(&id), employee, day],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn settle(&self, attempt: Uuid, id: Uuid, tokens: Totals) -> Result<(), String> {
+        let known = self.access(&self.center_failed, "结算用量", |db| {
+            let changed = db.execute(
+                "UPDATE attempts SET input = ?3, output = ?4, total = ?5
+                 WHERE id = ?1 AND node = ?2 AND output IS NULL",
+                params![
+                    bytes(&attempt),
+                    bytes(&id),
+                    tokens.input,
+                    tokens.output,
+                    tokens.total
+                ],
+            )?;
+            if changed != 0 {
+                return Ok(true);
+            }
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attempts WHERE id = ?1 AND node = ?2)",
+                params![bytes(&attempt), bytes(&id)],
+                |row| row.get(0),
+            )?)
+        })?;
+        if known {
+            Ok(())
+        } else {
+            Err("用量报告不属于该节点的已知尝试".to_owned())
+        }
+    }
+
+    pub(super) fn finish(&self, attempt: Uuid, id: Uuid, sample: Sample) -> Result<(), String> {
+        self.access(&self.center_failed, "记录尝试结果", |db| {
+            let succeeded = (!sample.cancelled).then_some(sample.success);
+            let first_ms = sample.first_ms.filter(|_| !sample.cancelled);
+            let speed_ms = (succeeded == Some(true) && sample.generation_ms > 0)
+                .then_some(sample.generation_ms);
+            db.execute(
+                "UPDATE attempts SET completed = 1, succeeded = ?3, first_ms = ?4, speed_ms = ?5
+                 WHERE id = ?1 AND node = ?2 AND completed = 0",
+                params![bytes(&attempt), bytes(&id), succeeded, first_ms, speed_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn snapshot(&self, today: i32) -> Result<Snapshot, String> {
+        self.access(&self.center_failed, "读取统计", |db| {
+            let tx = db.transaction()?;
+            let at = timestamp();
+            let labels = node_labels(&tx)?;
+            let [day, month, all] = ranges(today);
+            let ranges = [
+                read_range(&tx, day, &labels)?,
+                read_range(&tx, month, &labels)?,
+                read_range(&tx, all, &labels)?,
+            ];
+            tx.commit()?;
+            Ok(Snapshot {
+                since: self.since.clone(),
+                at,
+                incomplete: self.center_failed.load(Ordering::Relaxed) || ranges[2].missing != 0,
+                ranges,
+            })
+        })
+    }
+
+    pub(super) fn metrics(&self, today: i32) -> Result<HashMap<Uuid, [Metric; 3]>, String> {
+        self.access(&self.center_failed, "读取性能", |db| {
+            let tx = db.transaction()?;
+            let mut result = HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, success, first, speed FROM nodes LEFT JOIN (
+                        SELECT node,
+                            100.0 * SUM(succeeded) / NULLIF(SUM(ended), 0) AS success,
+                            1.0 * SUM(first_ms) / NULLIF(SUM(first_count), 0) AS first,
+                            1000.0 * SUM(speed_tokens) / NULLIF(SUM(speed_ms), 0) AS speed
+                        FROM node_stats WHERE day BETWEEN ?1 AND ?2 GROUP BY node
+                     ) ON nodes.id = node",
+                )?;
+                for (index, (from, to)) in ranges(today).into_iter().enumerate() {
+                    let mut rows = stmt.query(params![from, to])?;
+                    while let Some(row) = rows.next()? {
+                        let id = node_id(row)?;
+                        let success = row.get::<_, Option<f64>>(1)?;
+                        let first = row.get::<_, Option<f64>>(2)?;
+                        let speed = row.get::<_, Option<f64>>(3)?;
+                        result
+                            .entry(id)
+                            .or_insert_with(|| std::array::from_fn(|_| empty_metric()))[index] =
+                            Metric {
+                                success: success
+                                    .map_or_else(no_sample, |value| format!("{value:.1}%")),
+                                first: first
+                                    .map_or_else(no_sample, |value| format!("{value:.0} ms")),
+                                speed: speed
+                                    .map_or_else(no_sample, |value| format!("{value:.1} Token/s")),
+                            };
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+
+    pub(super) fn local(
+        &self,
+        attempt: Uuid,
+        day: i32,
+        tokens: Option<Totals>,
+    ) -> Result<(), String> {
+        self.access(&self.local_failed, "结算本机共享用量", |db| {
+            let tx = db.transaction()?;
+            if let Some(tokens) = tokens {
+                let pending_day = tx
+                    .query_row(
+                        "UPDATE local_attempts SET total = ?2 WHERE id = ?1 AND total IS NULL RETURNING day",
+                        params![bytes(&attempt), tokens.total],
+                        |row| row.get::<_, i32>(0),
+                    )
+                    .optional()?;
+                if let Some(pending_day) = pending_day {
+                    tx.execute(
+                        "UPDATE local_day SET total = total + ?2, missing = missing - 1 WHERE day = ?1",
+                        params![pending_day, tokens.total],
+                    )?;
+                    tx.commit()?;
+                    return Ok(());
+                }
+            }
+            let changed = tx.execute(
+                "INSERT INTO local_attempts VALUES (?1, ?2, ?3) ON CONFLICT(id) DO NOTHING",
+                params![bytes(&attempt), day, tokens.map(|t| t.total)],
+            )?;
+            if changed != 0 {
+                tx.execute(
+                    "INSERT INTO local_day VALUES (?1, ?2, ?3) ON CONFLICT(day) DO UPDATE SET
+                      total = total + excluded.total, missing = missing + excluded.missing",
+                    params![day, tokens.map_or(0, |t| t.total), tokens.is_none()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn today(&self, day: i32) -> Result<(u64, bool), String> {
+        self.access(&self.local_failed, "读取本机共享用量", |db| {
+            let (total, missing) = db
+                .query_row(
+                    "SELECT total, missing FROM local_day WHERE day = ?1",
+                    [day],
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+                )
+                .optional()?
+                .unwrap_or_default();
+            Ok((
+                total,
+                missing != 0 || self.local_failed.load(Ordering::Relaxed),
+            ))
+        })
+    }
+
+    fn access<T>(
+        &self,
+        failed: &AtomicBool,
+        action: &str,
+        f: impl FnOnce(&mut Connection) -> Stored<T>,
+    ) -> Result<T, String> {
+        let mut db = self.db.lock().map_err(|_| {
+            failed.store(true, Ordering::Relaxed);
+            report(action, StorageError::Lock)
+        })?;
+        f(&mut db).map_err(|error| {
+            failed.store(true, Ordering::Relaxed);
+            report(action, error)
+        })
+    }
+}
+
+fn read_range(db: &Connection, (from, to): (i32, i32), labels: &[NodeLabel]) -> Stored<RangeData> {
+    let missing = db.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE completed = 1 AND output IS NULL AND day BETWEEN ?1 AND ?2",
+        params![from, to],
+        |row| row.get(0),
+    )?;
+    let mut employees = Vec::new();
+    // 已移出白名单的账号仍保留用量，并从历史拼写中取一个稳定的名称。
+    let mut stmt = db.prepare(
+        "SELECT COALESCE(allowed_accounts.account, usage.spelling), usage.input, usage.output, usage.total
+         FROM (
+             SELECT MIN(employee COLLATE BINARY) AS spelling,
+                    SUM(input) AS input, SUM(output) AS output, SUM(total) AS total
+             FROM employee_usage WHERE day BETWEEN ?1 AND ?2 GROUP BY employee COLLATE NOCASE
+         ) AS usage
+         LEFT JOIN allowed_accounts ON allowed_accounts.account = usage.spelling",
+    )?;
+    let mut rows = stmt.query(params![from, to])?;
+    while let Some(row) = rows.next()? {
+        employees.push(UsageRow {
+            id: row.get(0)?,
+            ip: String::new(),
+            login: String::new(),
+            tokens: totals(row, 1)?,
+        });
+    }
+    sort_usage(&mut employees);
+    let mut stmt = db.prepare(
+        "SELECT node, SUM(input), SUM(output), SUM(total) FROM node_stats
+         WHERE day BETWEEN ?1 AND ?2 AND total IS NOT NULL GROUP BY node ORDER BY node",
+    )?;
+    let mut rows = stmt.query(params![from, to])?;
+    let mut summed = rows.next()?.map(node_totals).transpose()?;
+    let mut nodes = Vec::with_capacity(labels.len());
+    for label in labels {
+        let tokens = if let Some((_, tokens)) = summed.filter(|(id, _)| *id == label.uuid) {
+            summed = rows.next()?.map(node_totals).transpose()?;
+            tokens
+        } else {
+            Totals::default()
+        };
+        nodes.push(UsageRow {
+            id: label.id.clone(),
+            ip: label.ip.clone(),
+            login: label.login.clone(),
+            tokens,
+        });
+    }
+    sort_usage(&mut nodes);
+    Ok(RangeData {
+        missing,
+        employees,
+        nodes,
+    })
+}
+
+fn node_labels(db: &Connection) -> Stored<Vec<NodeLabel>> {
+    let mut stmt = db.prepare(
+        "SELECT id, ip, COALESCE(login, '') FROM nodes
+         LEFT JOIN node_logins ON node_logins.node = nodes.id ORDER BY id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut labels = Vec::new();
+    while let Some(row) = rows.next()? {
+        let uuid = node_id(row)?;
+        labels.push(NodeLabel {
+            uuid,
+            id: uuid.simple().to_string(),
+            ip: row.get(1)?,
+            login: row.get(2)?,
+        });
+    }
+    let common = |a: &str, b: &str| a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let mut previous = 0;
+    for index in 0..labels.len() {
+        let next = labels
+            .get(index + 1)
+            .map_or(0, |next| common(&labels[index].id, &next.id));
+        labels[index].id.truncate((previous.max(next) + 1).max(8));
+        previous = next;
+    }
+    Ok(labels)
+}
+
+fn node_id(row: &rusqlite::Row<'_>) -> Stored<Uuid> {
+    let id = row.get::<_, [u8; 16]>(0)?;
+    Ok(Uuid::from_bytes(id))
+}
+
+fn node_totals(row: &rusqlite::Row<'_>) -> Stored<(Uuid, Totals)> {
+    Ok((node_id(row)?, totals(row, 1)?))
+}
+
+fn totals(row: &rusqlite::Row<'_>, offset: usize) -> Stored<Totals> {
+    Ok(Totals {
+        input: row.get(offset)?,
+        output: row.get(offset + 1)?,
+        total: row.get(offset + 2)?,
+    })
+}
+
+fn ranges(today: i32) -> [(i32, i32); 3] {
+    let month = today / 100 * 100;
+    [
+        (today, today),
+        (month + 1, month + 31),
+        (i32::MIN, i32::MAX),
+    ]
+}
+
+fn bytes(id: &Uuid) -> &[u8] {
+    id.as_bytes()
+}
+
+fn sort_usage(rows: &mut [UsageRow]) {
+    rows.sort_unstable_by(|a, b| {
+        b.tokens
+            .total
+            .cmp(&a.tokens.total)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn timestamp() -> String {
+    (Utc::now() + chrono::Duration::hours(8))
+        .format("%Y-%m-%dT%H:%M:%S+08:00")
+        .to_string()
+}
+
+fn no_sample() -> String {
+    "—".to_owned()
+}
+
+fn empty_metric() -> Metric {
+    Metric {
+        success: no_sample(),
+        first: no_sample(),
+        speed: no_sample(),
+    }
+}
+
+fn report(action: &str, error: StorageError) -> String {
+    match error {
+        StorageError::Sql(error) => {
+            tracing::warn!(action, code = ?error.sqlite_error_code(), "共享用量账本访问失败");
+        }
+        StorageError::LegacyEmployee => tracing::warn!(action, "共享用量账本旧工号解密失败"),
+        StorageError::Lock => tracing::warn!(action, "共享用量账本同步锁异常"),
+    }
+    format!("{action}失败，共享用量可能不完整")
+}

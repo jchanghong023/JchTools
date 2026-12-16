@@ -1,0 +1,931 @@
+#![allow(clippy::unwrap_used)]
+
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver};
+use std::thread;
+
+use serde_json::json;
+
+use super::*;
+use crate::sharing::Totals;
+
+const EMPLOYEE: &str = "00000001";
+const MODEL: &str = "test-model";
+const DAY: i32 = 20_261_231;
+const A: Uuid = Uuid::from_u128(1);
+const B: Uuid = Uuid::from_u128(2);
+const C: Uuid = Uuid::from_u128(3);
+
+struct TestClock {
+    start: Instant,
+    seconds: AtomicU64,
+    day: AtomicI32,
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> Instant {
+        self.start + Duration::from_secs(self.seconds.load(Relaxed))
+    }
+
+    fn day(&self) -> i32 {
+        self.day.load(Relaxed)
+    }
+}
+
+struct Fixture {
+    pool: Arc<Pool>,
+    clock: Arc<TestClock>,
+    _root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+        let clock = Arc::new(TestClock {
+            start: Instant::now(),
+            seconds: AtomicU64::new(0),
+            day: AtomicI32::new(DAY),
+        });
+        let pool = Arc::new(Pool::with_clock(
+            ledger,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ));
+        Self {
+            pool,
+            clock,
+            _root: root,
+        }
+    }
+
+    fn register(&self, advert: Advert, action: impl Run + 'static) -> Uuid {
+        let generation = Uuid::new_v4();
+        let ip = format!("192.0.2.{}", advert.id.as_u128());
+        self.pool
+            .register(generation, advert, &ip, "", Arc::new(Script(action)));
+        generation
+    }
+
+    fn dispatch(
+        &self,
+        stream: bool,
+        seconds: u64,
+        emit: &mut dyn FnMut(Value) -> bool,
+    ) -> Result<(), Fault> {
+        dispatch(&self.pool, stream, seconds, emit)
+    }
+}
+
+fn dispatch(
+    pool: &Pool,
+    stream: bool,
+    seconds: u64,
+    emit: &mut dyn FnMut(Value) -> bool,
+) -> Result<(), Fault> {
+    pool.dispatch(
+        EMPLOYEE,
+        Uuid::new_v4(),
+        &json!({"model":MODEL,"stream":stream}),
+        pool.clock.now() + Duration::from_secs(seconds),
+        emit,
+        &|| false,
+    )
+}
+
+type Emit<'a> = dyn FnMut(Event) -> bool + 'a;
+type Cancel<'a> = dyn Fn() -> bool + 'a;
+
+trait Run: Fn(Job, &mut Emit<'_>, &Cancel<'_>) -> Result<(), Fault> + Send + Sync {}
+impl<F> Run for F where F: Fn(Job, &mut Emit<'_>, &Cancel<'_>) -> Result<(), Fault> + Send + Sync {}
+
+struct Script<F>(F);
+impl<F: Run> Endpoint for Script<F> {
+    fn execute(&self, job: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>) -> Result<(), Fault> {
+        (self.0)(job, emit, cancel)
+    }
+}
+
+fn advert(id: Uuid, capacity: u32) -> Advert {
+    Advert {
+        id,
+        capacity,
+        models: vec![MODEL.to_owned()],
+        old_load: 0,
+        ready: true,
+        limited: false,
+        refreshing: false,
+    }
+}
+
+fn start(emit: &mut Emit<'_>) {
+    assert!(emit(Event::Started));
+}
+
+fn finish(emit: &mut Emit<'_>, fault: Option<Fault>) {
+    assert!(emit(Event::Finished(
+        Sample {
+            success: fault.is_none(),
+            ..Sample::default()
+        },
+        fault
+    )));
+}
+
+fn chunk(label: &str) -> Event {
+    Event::Chunk(json!({"choices":[{"index":0,"delta":{"content":label}}]}))
+}
+
+fn tokens(total: u64) -> Totals {
+    Totals {
+        input: total / 2,
+        output: total - total / 2,
+        total,
+    }
+}
+
+fn recv<T>(rx: &Receiver<T>) -> T {
+    rx.recv_timeout(Duration::from_secs(3)).unwrap()
+}
+
+fn register_at(pool: &Pool, id: Uuid, ip: &str, login: &str) -> Uuid {
+    let generation = Uuid::new_v4();
+    pool.register(
+        generation,
+        advert(id, 1),
+        ip,
+        login,
+        Arc::new(Script(|_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            finish(emit, None);
+            Ok(())
+        })),
+    );
+    generation
+}
+
+// CS-02：同一 IP 只有断开或过期后才允许接管。
+#[test]
+fn same_ip_replaces_previous_registration() {
+    for disconnected in [false, true] {
+        let f = Fixture::new();
+        let register = |id, ip: &str, login: &str| register_at(&f.pool, id, ip, login);
+        let ip = "192.0.2.1";
+        let old = register(A, ip, "old");
+        f.clock.seconds.store(RENT.as_secs() - 1, Relaxed);
+        for id in [A, B] {
+            let denied = register(id, ip, "denied");
+            assert!(!f.pool.current(id, denied));
+            assert!(f.pool.current(A, old));
+        }
+        assert_eq!(f.pool.rows().1[0].login, "old");
+        if disconnected {
+            f.pool.disconnect(A, old);
+        } else {
+            f.clock.seconds.fetch_add(1, Relaxed);
+        }
+        let new = register(B, ip, "new");
+        register(A, ip, "old");
+        let (_, rows) = f.pool.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, B.to_string());
+        assert_eq!(rows[0].login, "new");
+        assert_eq!(f.pool.available(MODEL), 1);
+        assert!(!f.pool.current(A, old));
+        assert!(!f.pool.heartbeat(old, advert(A, 1)));
+        f.pool.disconnect(A, old);
+        assert!(f.pool.current(B, new));
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+
+        let moved = register(B, "192.0.2.2", "new");
+        let other = register(C, ip, "other");
+        register(B, ip, "conflict");
+        assert!(f.pool.current(B, moved));
+        assert!(f.pool.current(C, other));
+        assert_eq!(f.pool.rows().1.len(), 2);
+        assert_eq!(f.pool.available(MODEL), 2);
+    }
+}
+
+// CS-02：同 IP 并发注册只允许一个成功，繁忙不能被视为离线。
+#[test]
+fn concurrent_registration_keeps_busy_owner() {
+    let f = Fixture::new();
+    let ip = "192.0.2.1";
+    let barrier = std::sync::Barrier::new(2);
+    let results = thread::scope(|scope| {
+        [A, B]
+            .map(|id| {
+                let (barrier, pool) = (&barrier, &f.pool);
+                scope.spawn(move || {
+                    barrier.wait();
+                    (id, register_at(pool, id, ip, "first"))
+                })
+            })
+            .map(|worker| worker.join().unwrap())
+    });
+    let mut owners = results
+        .into_iter()
+        .filter(|&(id, generation)| f.pool.current(id, generation));
+    let (id, generation) = owners.next().unwrap();
+    assert!(owners.next().is_none());
+    let _slot = f.pool.reserve(&BTreeSet::from([id]), MODEL, false).unwrap();
+    register_at(&f.pool, C, ip, "late");
+    assert!(f.pool.current(id, generation));
+    assert_eq!(f.pool.available(MODEL), 0);
+}
+
+// CS-05：100 次真实分发且重注册不增加机器权重。
+#[test]
+fn serial_rotation_shares_requests_equally() {
+    let f = Fixture::new();
+    let counts = Arc::new([const { AtomicU64::new(0) }; 3]);
+    for (i, id) in [A, B, C, A].into_iter().enumerate() {
+        let counts = Arc::clone(&counts);
+        f.register(
+            advert(id, 2),
+            move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                counts[i % 3].fetch_add(1, Relaxed);
+                start(emit);
+                finish(emit, None);
+                Ok(())
+            },
+        );
+    }
+    for _ in 0..100 {
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    }
+    assert_eq!(
+        counts.each_ref().map(|count| count.load(Relaxed)),
+        [34, 33, 33]
+    );
+}
+
+// CS-05：按窗口内分配次数衡量负载，同次数轮转时允许选择仍有请求在途的节点。
+#[test]
+fn least_loaded_node_wins_before_rotation() {
+    let f = Fixture::new();
+    let (entered_tx, entered_rx) = channel();
+    let (exit_tx, exit_rx) = channel();
+    let exit_rx = Mutex::new(exit_rx);
+    f.register(
+        advert(A, 3),
+        move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            entered_tx.send(()).unwrap();
+            recv(&exit_rx.lock().unwrap());
+            finish(emit, None);
+            Ok(())
+        },
+    );
+    drop(f.pool.reserve(&BTreeSet::from([A]), MODEL, false).unwrap());
+    let busy = Arc::clone(&f.pool);
+    let worker = thread::spawn(move || dispatch(&busy, false, 300, &mut |_| true));
+    recv(&entered_rx);
+    f.register(
+        advert(B, 3),
+        |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            assert!(emit(chunk("less loaded")));
+            finish(emit, None);
+            Ok(())
+        },
+    );
+    // A 已获分配两次，B 连续接两次后次数相同，下一次应轮到 A。
+    for _ in 0..2 {
+        let mut selected = None;
+        assert_eq!(
+            f.dispatch(false, 300, &mut |chunk| {
+                selected = Some(chunk);
+                true
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            selected.unwrap()["choices"][0]["delta"]["content"],
+            "less loaded"
+        );
+    }
+    let both = BTreeSet::from([A, B]);
+    assert_eq!(f.pool.reserve(&both, MODEL, false).unwrap().id, A);
+    exit_tx.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), Ok(()));
+}
+
+// CS-05：第 59 秒仍参与比较，第 60 秒只淘汰到期记录；重连和其他模型不干扰。
+#[test]
+fn routing_window_expires_each_assignment_after_sixty_seconds() {
+    let f = Fixture::new();
+    let register = |id| {
+        let mut node = advert(id, 2);
+        node.models.push("other".into());
+        f.register(
+            node,
+            |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| unreachable!(),
+        )
+    };
+    let a = register(A);
+    let b = register(B);
+    let pick = |ids, model: &str| f.pool.reserve(&ids, model, false).unwrap().id;
+    let both = || BTreeSet::from([A, B]);
+    assert_eq!(pick(both(), MODEL), A);
+    assert_eq!(pick(both(), "other"), A);
+    assert_eq!(pick(BTreeSet::from([A]), MODEL), A);
+    advance(&f.clock, &f.pool, a, b, 1);
+    assert_eq!(pick(both(), MODEL), B);
+    advance(&f.clock, &f.pool, a, b, 58);
+    f.pool.disconnect(A, a);
+    let a = register(A);
+    assert_eq!(pick(both(), MODEL), B);
+    assert_eq!(pick(both(), MODEL), A);
+    advance(&f.clock, &f.pool, a, b, 1);
+    // A 在第 0 秒的两次分配已过期，剩 A 一次、B 两次，优先 A。
+    assert_eq!(pick(both(), MODEL), A);
+}
+
+// CS-05：单节点配置三路时，第四路不能进入上游；这不包含绕过中心的直连。
+#[test]
+fn three_shared_slots_reject_a_fourth_until_completion() {
+    let f = Fixture::new();
+    let (entered_tx, entered_rx) = channel();
+    let (exit_tx, exit_rx) = channel();
+    let exit_rx = Mutex::new(exit_rx);
+    f.register(
+        advert(A, 3),
+        move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            entered_tx.send(()).unwrap();
+            recv(&exit_rx.lock().unwrap());
+            finish(emit, None);
+            Ok(())
+        },
+    );
+    thread::scope(|scope| {
+        let pool = &f.pool;
+        for _ in 0..3 {
+            scope.spawn(|| assert_eq!(dispatch(pool, true, 300, &mut |_| true), Ok(())));
+            recv(&entered_rx);
+        }
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+        for _ in 0..3 {
+            exit_tx.send(()).unwrap();
+        }
+    });
+    exit_tx.send(()).unwrap();
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+}
+
+// CS-02/CS-05：原子占位、忙时拒绝、换代只扣未退出旧调用且旧结束不能归还新名额。
+#[test]
+fn atomic_slots_survive_generation_replacement() {
+    let f = Fixture::new();
+    let (entered_tx, entered_rx) = channel();
+    let (exit_tx, exit_rx) = channel();
+    let exit_rx = Arc::new(Mutex::new(exit_rx));
+    let old = f.register(
+        advert(A, 2),
+        move |_: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
+            start(emit);
+            entered_tx.send(()).unwrap();
+            recv(&exit_rx.lock().unwrap());
+            assert!(cancel());
+            Err(Fault::Offline)
+        },
+    );
+    let first_pool = Arc::clone(&f.pool);
+    let first = thread::spawn(move || dispatch(&first_pool, true, 300, &mut |_| true));
+    let second_pool = Arc::clone(&f.pool);
+    let second = thread::spawn(move || dispatch(&second_pool, true, 300, &mut |_| true));
+    recv(&entered_rx);
+    recv(&entered_rx);
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    let (new_tx, new_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let done_rx = Mutex::new(done_rx);
+    let mut next = advert(A, 2);
+    next.old_load = 2;
+    f.pool.disconnect(A, old);
+    let current = f.register(
+        next.clone(),
+        move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            new_tx.send(()).unwrap();
+            recv(&done_rx.lock().unwrap());
+            finish(emit, None);
+            Ok(())
+        },
+    );
+    f.pool.disconnect(A, old);
+    assert!(!f.pool.heartbeat(old, advert(A, 2)));
+    assert_eq!(f.pool.available(MODEL), 0);
+    exit_tx.send(()).unwrap();
+    next.old_load = 1;
+    assert!(f.pool.heartbeat(current, next));
+    assert_eq!(f.pool.available(MODEL), 1);
+    let active_pool = Arc::clone(&f.pool);
+    let active = thread::spawn(move || dispatch(&active_pool, true, 300, &mut |_| true));
+    recv(&new_rx);
+    assert_eq!(f.pool.available(MODEL), 0);
+    exit_tx.send(()).unwrap();
+    assert_eq!(first.join().unwrap(), Err(Fault::Busy));
+    assert_eq!(second.join().unwrap(), Err(Fault::Busy));
+    assert_eq!(f.pool.available(MODEL), 0);
+    assert!(f.pool.heartbeat(current, advert(A, 2)));
+    assert_eq!(f.pool.rows().1[0].load, "1/2");
+    done_tx.send(()).unwrap();
+    assert_eq!(active.join().unwrap(), Ok(()));
+    assert_eq!(f.pool.rows().1[0].load, "0/2");
+}
+
+fn advance(clock: &TestClock, pool: &Pool, generation: Uuid, standby: Uuid, mut seconds: u64) {
+    while seconds != 0 {
+        let step = seconds.min(10);
+        clock.seconds.fetch_add(step, Relaxed);
+        assert!(pool.heartbeat(generation, advert(A, 2)));
+        assert!(pool.heartbeat(standby, advert(B, 2)));
+        seconds -= step;
+    }
+}
+
+fn auth_clock_case(deadline: u64) -> (Result<(), Fault>, usize, Vec<Value>) {
+    let f = Fixture::new();
+    let standby = f.register(advert(B, 2), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+        panic!("不应换机")
+    });
+    let generation = Uuid::new_v4();
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let pool = Arc::downgrade(&f.pool);
+    let clock = Arc::clone(&f.clock);
+    let observed = Arc::clone(&attempts);
+    f.pool.register(
+        generation,
+        advert(A, 2),
+        "192.0.2.1",
+        "",
+        Arc::new(Script(
+            move |job: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
+                let pool = pool.upgrade().unwrap();
+                observed.lock().unwrap().push((job.retry, job.remaining_ms));
+                start(emit);
+                if job.retry {
+                    advance(&clock, &pool, generation, standby, 20);
+                    assert!(!cancel());
+                    assert!(emit(chunk("retry")));
+                    finish(emit, None);
+                } else {
+                    advance(&clock, &pool, generation, standby, 55);
+                    assert!(emit(Event::Refreshing));
+                    assert_eq!(pool.available(MODEL), 1);
+                    assert_eq!(pool.rows().1[0].state, "刷新中");
+                    advance(&clock, &pool, generation, standby, 45);
+                    if cancel() {
+                        return Err(Fault::Cancelled);
+                    }
+                    finish(emit, Some(Fault::Auth));
+                }
+                Ok(())
+            },
+        )),
+    );
+    let mut chunks = Vec::new();
+    let result = f.dispatch(false, deadline, &mut |value| {
+        chunks.push(value);
+        true
+    });
+    let attempts = attempts.lock().unwrap();
+    if deadline > 120 {
+        assert_eq!(
+            *attempts,
+            vec![(false, deadline * 1000), (true, (deadline - 100) * 1000)]
+        );
+    }
+    (result, attempts.len(), chunks)
+}
+
+// CS-06/CS-07：首事件、刷新、原机重试独立计时，总时限优先。
+#[test]
+fn recovery_uses_independent_phase_limits_but_shared_deadline() {
+    let (result, attempts, chunks) = auth_clock_case(300);
+    assert_eq!(result, Ok(()));
+    assert_eq!(attempts, 2);
+    assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "retry");
+    let (result, attempts, chunks) = auth_clock_case(90);
+    assert_eq!(result, Err(Fault::Deadline));
+    assert_eq!(attempts, 1);
+    assert_eq!(chunks, Vec::<Value>::new());
+}
+
+// CS-06/CS-07：刷新失败直接换机；成功刷新的原机再次拒绝也只允许重试一次。
+#[test]
+fn recovery_failure_and_second_auth_fall_back() {
+    for refresh_succeeds in [false, true] {
+        let f = Fixture::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let a = Arc::clone(&calls);
+        let b = Arc::clone(&calls);
+        f.register(
+            advert(A, 2),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                a.lock().unwrap().push((A, job.retry));
+                start(emit);
+                if !job.retry {
+                    assert!(emit(Event::Refreshing));
+                }
+                finish(
+                    emit,
+                    Some(if refresh_succeeds {
+                        Fault::Auth
+                    } else {
+                        Fault::RefreshFailed
+                    }),
+                );
+                Ok(())
+            },
+        );
+        f.register(
+            advert(B, 2),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                b.lock().unwrap().push((B, job.retry));
+                start(emit);
+                finish(emit, None);
+                Ok(())
+            },
+        );
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+        let expected = if refresh_succeeds {
+            vec![(A, false), (A, true), (B, false)]
+        } else {
+            vec![(A, false), (B, false)]
+        };
+        assert_eq!(*calls.lock().unwrap(), expected);
+        let (summary, rows) = f.pool.rows();
+        assert!(summary.ends_with("换机 1｜成功 1"));
+        assert_eq!(rows[0].state, "冷却中");
+        assert_eq!(rows[0].metrics[0].success, "0.0%");
+        assert_eq!(rows[1].metrics[0].success, "100.0%");
+    }
+}
+
+// CS-07：429 保留范围；只对全部明确达限返回额度错误。
+#[test]
+fn quota_cooling_and_request_faults_have_distinct_scope() {
+    let f = Fixture::new();
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    let a = f.register(
+        advert(A, 2),
+        |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            assert!(!job.retry);
+            start(emit);
+            finish(emit, Some(Fault::Quota(Some(20))));
+            Ok(())
+        },
+    );
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(20)))
+    );
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(20)))
+    );
+    register_at(&f.pool, C, "192.0.2.1", "late");
+    assert!(f.pool.current(A, a));
+    assert_eq!(f.pool.cooldown(A), 20);
+    let mut limited = advert(B, 2);
+    limited.limited = true;
+    let b = f.register(limited, |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+        panic!("达限不分发")
+    });
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(20)))
+    );
+    let mut busy = advert(B, 2);
+    busy.old_load = 2;
+    assert!(f.pool.heartbeat(b, busy));
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    assert!(f.pool.heartbeat(a, advert(A, 2)));
+    assert_eq!(f.pool.rows().1[0].cooldown, 20);
+    f.pool.disconnect(B, b);
+    // 仍在注册表里的离线节点与额度冷却并存，不是“所有节点都耗尽额度”。
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    for fault in [
+        Fault::Rate(Some(9)),
+        Fault::Rate(None),
+        Fault::Forbidden,
+        Fault::Invalid,
+        Fault::UnknownModel,
+    ] {
+        let f = Fixture::new();
+        f.register(
+            advert(A, 2),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                assert!(!job.retry);
+                start(emit);
+                finish(emit, Some(fault));
+                Ok(())
+            },
+        );
+        f.register(advert(B, 2), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+            panic!("请求或全局错误不得换机")
+        });
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(fault));
+    }
+}
+
+// CS-07/CS-16：过期冷却仅放一个真实请求；成功后恢复整个容量，30 秒无续约剔除。
+#[test]
+fn single_probe_and_lease_expiration() {
+    let f = Fixture::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let (probe_tx, probe_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let generation = f.register(
+        advert(A, 3),
+        move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            assert!(!job.retry);
+            start(emit);
+            if observed.fetch_add(1, Relaxed) == 0 {
+                finish(emit, Some(Fault::Quota(Some(4))));
+            } else {
+                probe_tx.send(()).unwrap();
+                recv(&release_rx.lock().unwrap());
+                finish(emit, None);
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(f.pool.rows().1[0].metrics[0].success, "—");
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(4)))
+    );
+    f.clock.seconds.store(2, Relaxed);
+    assert_eq!(f.pool.rows().1[0].cooldown, 2);
+    f.clock.seconds.store(4, Relaxed);
+    let active = Arc::clone(&f.pool);
+    let worker = thread::spawn(move || dispatch(&active, true, 300, &mut |_| true));
+    recv(&probe_rx);
+    assert_eq!(f.pool.rows().1[0].state, "恢复试探中");
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    release_tx.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), Ok(()));
+    assert_eq!(calls.load(Relaxed), 2);
+    assert_eq!(f.pool.available(MODEL), 1);
+    assert_eq!(f.pool.rows().1[0].state, "就绪");
+    f.clock.seconds.store(30, Relaxed);
+    assert_eq!(f.pool.available(MODEL), 0);
+    assert!(!f.pool.heartbeat(generation, advert(A, 3)));
+    assert_eq!(f.pool.rows().1[0].reason, "心跳已过期");
+    assert_eq!(f.pool.rows().1[0].load, "—（过期）");
+}
+
+// CS-07/CS-12/CS-13：失败的非流式分片不输出，切换后迟到用量按原尝试去重。
+#[test]
+fn failed_chunks_are_discarded_but_late_tokens_are_settled() {
+    for fault in [Fault::Broken, Fault::Timeout, Fault::Offline] {
+        let f = Fixture::new();
+        let (attempt_tx, attempt_rx) = channel();
+        f.register(
+            advert(A, 2),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                assert!(!job.retry);
+                start(emit);
+                attempt_tx.send(job.attempt).unwrap();
+                assert!(emit(chunk("failed")));
+                finish(emit, Some(fault));
+                Ok(())
+            },
+        );
+        f.register(
+            advert(B, 2),
+            |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                assert!(!job.retry);
+                start(emit);
+                assert!(emit(chunk("winner")));
+                assert!(emit(Event::Usage(tokens(80))));
+                finish(emit, None);
+                Ok(())
+            },
+        );
+        let mut chunks = Vec::new();
+        assert_eq!(
+            f.dispatch(false, 300, &mut |value| {
+                chunks.push(value);
+                true
+            }),
+            Ok(())
+        );
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "winner");
+        let usage = || f.pool.ledger.snapshot(DAY).unwrap().ranges[2].clone();
+        assert_eq!(usage().missing, 1);
+        assert_eq!(usage().employees[0].tokens, tokens(80));
+        let attempt = recv(&attempt_rx);
+        assert!(f.pool.ledger.settle(attempt, B, tokens(100)).is_err());
+        f.pool.ledger.settle(attempt, A, tokens(20)).unwrap();
+        f.pool.ledger.settle(attempt, A, tokens(20)).unwrap();
+        assert_eq!(usage().missing, 0);
+        assert_eq!(usage().employees[0].tokens, tokens(100));
+        assert_eq!(
+            usage()
+                .nodes
+                .iter()
+                .map(|node| node.tokens.total)
+                .collect::<Vec<_>>(),
+            vec![80, 20]
+        );
+    }
+}
+
+// CS-07：未转发的用量块不提交响应；失败后不会临时扩大初始候选。
+#[test]
+fn hidden_usage_does_not_commit_and_late_join_does_not_expand_candidates() {
+    let f = Fixture::new();
+    let pool = Arc::downgrade(&f.pool);
+    f.register(
+        advert(A, 1),
+        move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            assert!(emit(Event::Chunk(
+                json!({"choices":[],"usage":{"total_tokens":20}})
+            )));
+            pool.upgrade().unwrap().register(
+                Uuid::new_v4(),
+                advert(B, 1),
+                "192.0.2.2",
+                "",
+                Arc::new(Script(|_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                    start(emit);
+                    assert!(emit(chunk("new node")));
+                    finish(emit, None);
+                    Ok(())
+                })),
+            );
+            finish(emit, Some(Fault::Broken));
+            Ok(())
+        },
+    );
+    assert_eq!(
+        f.dispatch(true, 300, &mut |_| panic!("用量块不应下发")),
+        Err(Fault::Busy)
+    );
+    let mut value = None;
+    assert_eq!(
+        f.dispatch(true, 300, &mut |chunk| {
+            value = Some(chunk);
+            true
+        }),
+        Ok(())
+    );
+    assert_eq!(value.unwrap()["choices"][0]["delta"]["content"], "new node");
+}
+
+// CS-07/CS-16：发送头后的断流或取消均不回放；取消传播但已取得用量不丢。
+#[test]
+fn committed_stream_never_replays_and_cancellation_excludes_sample() {
+    for client_cancelled in [false, true] {
+        let f = Fixture::new();
+        f.register(
+            advert(A, 1),
+            move |_: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
+                start(emit);
+                assert_eq!(emit(chunk("first")), !client_cancelled);
+                assert_eq!(cancel(), client_cancelled);
+                assert_eq!(emit(Event::Usage(tokens(20))), !client_cancelled);
+                let fault = if client_cancelled {
+                    Fault::Cancelled
+                } else {
+                    Fault::Broken
+                };
+                assert_eq!(
+                    emit(Event::Finished(
+                        Sample {
+                            first_ms: Some(10),
+                            ..Sample::default()
+                        },
+                        Some(fault)
+                    )),
+                    !client_cancelled
+                );
+                Ok(())
+            },
+        );
+        f.register(advert(B, 1), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+            panic!("发送头后不得回放")
+        });
+        let mut headers = false;
+        let result = f.dispatch(true, 300, &mut |_| {
+            assert!(!headers);
+            headers = true;
+            !client_cancelled
+        });
+        assert!(headers);
+        assert_eq!(
+            result,
+            Err(if client_cancelled {
+                Fault::Cancelled
+            } else {
+                Fault::Broken
+            })
+        );
+        let (summary, rows) = f.pool.rows();
+        assert!(summary.ends_with("换机 0｜成功 0"));
+        assert_eq!(rows[0].load, "0/1");
+        assert_eq!(
+            rows[0].metrics[0].success,
+            if client_cancelled { "—" } else { "0.0%" }
+        );
+        assert_eq!(
+            f.pool.ledger.snapshot(DAY).unwrap().ranges[0].employees[0].tokens,
+            tokens(20)
+        );
+    }
+}
+
+// CS-15/CS-16：两个有用样本跨日按样本和时长加权；零时长不污染速度。
+#[test]
+fn displayed_metrics_use_attempt_day_and_weighted_speed() {
+    let f = Fixture::new();
+    let next = 20_270_101;
+    let count = AtomicU64::new(0);
+    f.register(
+        advert(A, 1),
+        move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            let (first_ms, generation_ms, total, day) = match count.fetch_add(1, Relaxed) {
+                0 => (10, 1_000, 20, DAY),
+                1 => (70, 3_000, 120, next),
+                _ => (40, 0, 1_000, next),
+            };
+            assert_eq!(job.day, day);
+            start(emit);
+            assert!(emit(Event::Usage(tokens(total))));
+            assert!(emit(Event::Finished(
+                Sample {
+                    success: true,
+                    first_ms: Some(first_ms),
+                    generation_ms,
+                    ..Sample::default()
+                },
+                None
+            )));
+            Ok(())
+        },
+    );
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    f.clock.day.store(next, Relaxed);
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    let (_, rows) = f.pool.rows();
+    assert_eq!(rows[0].metrics[0].first, "55 ms");
+    assert_eq!(rows[0].metrics[1].speed, "20.0 Token/s");
+    assert_eq!(rows[0].metrics[2].first, "40 ms");
+    assert_eq!(rows[0].metrics[2].speed, "17.5 Token/s");
+}
+
+// CS-07/CS-16：握手失败发生在 Started 之前。单机冷却时不能把连接故障改报为满载。
+#[test]
+fn pre_send_failure_is_not_capacity_exhaustion() {
+    let f = Fixture::new();
+    f.register(
+        advert(A, 2),
+        |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            finish(emit, Some(Fault::Offline));
+            Ok(())
+        },
+    );
+    for _ in 0..2 {
+        let fault = f.dispatch(true, 300, &mut |_| true).unwrap_err();
+        assert_eq!(fault, Fault::Offline);
+        assert_eq!(fault.status(), 503);
+    }
+    let (summary, rows) = f.pool.rows();
+    assert!(summary.contains("请求 2｜分发 1｜上游尝试 0"));
+    assert_eq!(rows[0].reason, Fault::Offline.message());
+    assert_eq!(rows[0].cooldown, 30);
+}
+
+#[test]
+fn busy_fallback_keeps_the_previous_gateway_failure() {
+    let f = Fixture::new();
+    let cause = Fault::Gateway(crate::sharing::transport::ConnectFault::UnknownIssuer);
+    let calls = Arc::new(AtomicI32::new(0));
+    for id in [A, B] {
+        let calls = Arc::clone(&calls);
+        f.register(
+            advert(id, 1),
+            move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                let fault = if calls.fetch_add(1, Relaxed) == 0 {
+                    cause
+                } else {
+                    Fault::Busy
+                };
+                finish(emit, Some(fault));
+                Ok(())
+            },
+        );
+    }
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(cause));
+    assert_eq!(calls.load(Relaxed), 2);
+}

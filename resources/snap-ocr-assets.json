@@ -1,0 +1,147 @@
+{
+ "schema_version": 1,
+ "component": "snap-ocr-assets",
+ "note": "截图 OCR（O 分区）随包资产清单（O-05/O-06/O-09/O-21）。结果窗专用字体与 OFL 许可证直接内置于随包 snap-ocr-worker.exe，assets 记录其固定来源、大小与 SHA-256，运行时不解压、不下载或要求外部字体缓存。worker 条目在仓库中保持 pending-build 占位，由打包脚本按本次构建的 snap-ocr-worker.exe 回填真实 size_bytes 与 SHA-256 并改为 ok（XB-25）。xberg_inference 记录固定 Xberg 发布物的精确版本、归档来源、模型/字典/运行库成员摘要与 xberg-inference/<tag>/ 发布布局，供打包校验、许可 notice 与外部清单核对；识别组件由应用共享目录配置解析并检查成员存在性，当前清单运行时不下载或安装截图组件（XB-09/XB-10）；构建期增补的非内置条目仍按清单校验并补缺安装。",
+ "assets": [
+  {
+   "id": "noto-sans-mono-cjk-sc",
+   "url": "https://github.com/notofonts/noto-cjk/releases/download/Sans2.004/13_NotoSansMonoCJKsc.zip",
+   "archive_type": "zip",
+   "install_path": null,
+   "size_bytes": 27750553,
+   "sha256": "e252c39994f8a278676507600a955663c23c24a7827dc63a4300b2f7b427cd5d",
+   "members": [
+    {
+     "path": "NotoSansMonoCJKsc-Regular.otf",
+     "install_path": "fonts/NotoSansMonoCJKsc-Regular.otf",
+     "size_bytes": 16393784,
+     "sha256": "ec04cc376b34887cedbdf84074e2e226ed2761eeabdcb9173fc1dd7bfd153ef7"
+    }
+   ],
+   "license": {
+    "component": "Noto Sans Mono CJK SC Regular",
+    "license": "OFL-1.1",
+    "source": "https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004"
+   }
+  },
+  {
+   "id": "noto-cjk-ofl-license",
+   "url": "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/LICENSE",
+   "archive_type": "file",
+   "install_path": "fonts/LICENSE-noto-ofl.txt",
+   "size_bytes": 4301,
+   "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+   "members": [],
+   "license": {
+    "component": "Noto CJK OFL 1.1 license text",
+    "license": "OFL-1.1",
+    "source": "https://github.com/notofonts/noto-cjk/blob/Sans2.004/LICENSE"
+   }
+  }
+ ],
+ "workers": [
+  {
+   "id": "snap-ocr-worker",
+   "status": "pending-build",
+   "url": "https://github.com/jchanghong023/JchTools/releases/download/optional-components-v0.1.2/snap-ocr-worker.exe",
+   "archive_type": "file",
+   "install_path": "worker/v0.1.2/snap-ocr-worker.exe",
+   "size_bytes": 0,
+   "sha256": "PENDING-BUILD",
+   "members": [],
+   "license": {
+    "component": "秒启工具箱 snap-ocr-worker（截图 OCR 后台服务进程）",
+    "license": "MIT",
+    "source": "https://github.com/jchanghong023/JchTools"
+   }
+  }
+ ],
+ "xberg_inference": {
+  "tag": "v2026.10.19-234944-local.cad2c07bfe",
+  "id": "xberg-inference",
+  "url": "https://github.com/jchanghong023/xberg/releases/download/v2026.10.19-234944-local.cad2c07bfe/xberg-cli-x86_64-pc-windows-msvc.zip",
+  "archive_type": "zip",
+  "install_path": null,
+  "size_bytes": 320301199,
+  "sha256": "6abb7920a59f587b8e8595aa316c3caf59ec15206fd649261b5b3a19fd0ffd99",
+  "members": [
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/xberg.exe",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/xberg.exe",
+    "size_bytes": 101718528,
+    "sha256": "adb7fc7c3a81c7ac248195e0dcca80cf077d7c5d11416a4ca0fff0558209269a"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/models/snapshot-ocr/det.onnx",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/models/snapshot-ocr/det.onnx",
+    "size_bytes": 62119454,
+    "sha256": "92078b7355007ccfffcd4c8cd441a3afd4538904d06881b29a155e1e679907c2"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/models/snapshot-ocr/rec.onnx",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/models/snapshot-ocr/rec.onnx",
+    "size_bytes": 21148338,
+    "sha256": "3e3def686ac9a1676b59bc9749ad896263d8f68b53f352060774de359a2e23ed"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/models/snapshot-ocr/dict/dict.txt",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/models/snapshot-ocr/dict/dict.txt",
+    "size_bytes": 74947,
+    "sha256": "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/models/paddleocr-onnx-models-LICENSE.txt",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/models/paddleocr-onnx-models-LICENSE.txt",
+    "size_bytes": 11358,
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/onnxruntime.dll",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/onnxruntime.dll",
+    "size_bytes": 16720896,
+    "sha256": "4ee0ae76cbf51bde6999f36829939b2b06d340ab57867ef82b61a0b674111efa"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/MSVCP140.dll",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/MSVCP140.dll",
+    "size_bytes": 557728,
+    "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/MSVCP140_1.dll",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/MSVCP140_1.dll",
+    "size_bytes": 35952,
+    "sha256": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/VCRUNTIME140.dll",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/VCRUNTIME140.dll",
+    "size_bytes": 124544,
+    "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/VCRUNTIME140_1.dll",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/VCRUNTIME140_1.dll",
+    "size_bytes": 49792,
+    "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/LICENSE",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/LICENSE",
+    "size_bytes": 1098,
+    "sha256": "2df0cbac46062748fa0f582c5717df32d66607de4d37af1473ce785c31b60b54"
+   },
+   {
+    "path": "xberg-cli-x86_64-pc-windows-msvc/THIRD_PARTY_LICENSES.md",
+    "install_path": "xberg-inference/v2026.10.19-234944-local.cad2c07bfe/THIRD_PARTY_LICENSES.md",
+    "size_bytes": 6365,
+    "sha256": "7f9a61b4ead9e7f0551fe9a1c2ffc1fb53f001e9170416412c17cdec93a0b6bd"
+   }
+  ],
+  "license": {
+   "component": "Xberg CLI（推理组件：xberg.exe 与截图/转录模型、原生运行库）",
+   "license": "Xberg 项目许可（组件树内随附 LICENSE 与 THIRD_PARTY_LICENSES.md）",
+   "source": "https://github.com/jchanghong023/xberg/releases/download/v2026.10.19-234944-local.cad2c07bfe/xberg-cli-x86_64-pc-windows-msvc.zip"
+  }
+ }
+}
