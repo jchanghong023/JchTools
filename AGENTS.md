@@ -39,7 +39,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 | 递归解压 | 测试数据 → GUI 开始、确认、完成 → 核对 X、适用 H/S 及共用附录 |
 | 目录整理 | 测试数据 → GUI 分析、计划、确认、执行 → 核对 C、适用 H/S 及共用附录 |
 | 转 Markdown、截图及共享引擎 | 按 T、O、XB 分别核对真实引擎、模型、媒体和桌面链路 |
-| 打包、发布、引擎捆绑 | slowtest 完整打包、安装包与 ZIP 内容校验、干净目录运行；桌面和发布另授权 |
+| 打包、发布、引擎捆绑 | slowtest 完整打包、安装包 内容校验、干净目录运行；桌面和发布另授权 |
 
 手工基线在上述三个目录分别执行 `cargo nextest run --all-targets --features test-hooks --test-threads $threads` 和 `cargo test --doc --features test-hooks`，逐条记录退出码。PowerShell 设 `$threads = [Math]::Max(1, [Math]::Min(28, [Environment]::ProcessorCount))`。
 
@@ -53,7 +53,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 |---|---|
 | `fastcheck` | 静态、类型、格式和编译，不运行测试 |
 | `fulltest --authorized` | 上述检查及受影响的 Windows 非打包产品测试。全程离线；引擎、模型或缓存缺失报 FAIL / UNVERIFIED，不联网补齐 |
-| `slowtest --authorized` | 相同受影响功能覆盖只执行一次，按范围在线准备、发布构建及本地双产物校验 |
+| `slowtest --authorized` | 相同受影响功能覆盖只执行一次，按范围在线准备、发布构建及本地安装包校验 |
 
 - `fulltest`、`slowtest` 每次运行 `MUST` 获当次明确授权，直接执行内部阶段同样受限。`--authorized` 仅声明授权。真实桌面、真实模型调用、CI、远程流水线及发布分别授权。三级门不触发 CI、远程流水线、发布、ComputerUse、全局鼠标或焦点抢占测试。（无执法点 · 软法）
 - 由上游 cargo-delta 与 Cargo 依赖图选包，报告动态输入盲点。分析失败、基线不可信或工具缺失时报 FAIL / UNVERIFIED，仅继续无依赖的全局静态检查。只有原生确认全包受影响或明确授权完整验收才跑全量。
@@ -73,7 +73,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 ## 5. 打包与交付
 
 - 产品名、二进制名、图标或状态目录变化时，同步 Cargo、资源、UI、注册表、脚本、CI、README 和规格。
-- [打包](README.md#从源码构建)使用 `scripts/package-windows.ps1`，默认 Release、关闭 `perf-tracing`。`-Debug` 同时切换主程序、jchocr 和截图后台并启用已有埋点与日志，不控制 Xberg 的性能开关。安装包和 ZIP 的 `BUILD-INFO.json` 记录模式与性能开关。Debug 耗时不代表发布版。
+- [打包](README.md#从源码构建)使用 `scripts/package-windows.ps1`，默认 Release、关闭 `perf-tracing`。`-Debug` 同时切换主程序、jchocr 和截图后台并启用已有埋点与日志，不控制 Xberg 的性能开关。安装包 的 `BUILD-INFO.json` 记录模式与性能开关。Debug 耗时不代表发布版。
 - CI 只编译、打包或发布，不运行测试或质量门；成功不代表功能验收。
 
 ## 6. 验证与提交记录

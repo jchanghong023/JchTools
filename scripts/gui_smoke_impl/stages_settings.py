@@ -218,8 +218,8 @@ def s9_missing_base_requires_install_repair(exe: str) -> None:
             goto_settings(window)
             for label in config.SETTINGS_BASE_LABELS:
                 _ = convert_ui.wait_text_containing(window, f"{label}：未找到运行目录")
-            _ = convert_ui.wait_text_containing(window, "当前共享目录：未找到，请修复安装包或重新解包")
-            _ = convert_ui.wait_text_containing(window, "重新解包便携 ZIP")
+            _ = convert_ui.wait_text_containing(window, "当前共享目录：未找到，请使用安装包修复或重装")
+            _ = convert_ui.wait_text_containing(window, "组件缺失或不兼容时，请使用安装包修复或重装")
             download = driver.find_button(window, config.SETTINGS_DOWNLOAD_BUTTON)
             _ = download.wait("visible", timeout=config.TIMEOUT)
             driver.require(not download.is_enabled(), "缺失基础包时不得启用可选音频下载")
@@ -237,4 +237,4 @@ def s9_missing_base_requires_install_repair(exe: str) -> None:
             driver.require(not Path(env["JCHTOOLS_TEST_BUNDLED_XBERG_DIR"]).exists(), "检查不得悄悄创建/下载基础包")
 
         driver.run_stage("S9", exe, body, env=env)
-    print("S9 PASS：缺失基础包时转换与音频禁用，离线检查如实失败并提供安装修复/解包指引，无自动下载")
+    print("S9 PASS：缺失基础包时转换与音频禁用，离线检查如实失败并提供安装修复指引，无自动下载")

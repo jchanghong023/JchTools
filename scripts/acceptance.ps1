@@ -448,7 +448,7 @@ if ($WithMarkdownAcceptance) {
             $script:Results.Add('NOT RUN  markdown-acceptance（未执行验收条目；详见 markdown-acceptance.log）')
         } else {
             # 驱动器可能只执行部分条目；保留逐项状态，不把跳过当成全覆盖通过。
-            # 汇总行携带条目号清单：测试门按 AGENTS.md 3.4 环境受限例外（C08/C09）
+            # 汇总行携带条目号清单：测试门按 AGENTS.md 3.4 环境受限例外（C08）
             # 判定缺口时需要它们；取不到条目号时按缺口 fail-closed 处理。
             $notRunIds = @($itemResults | Where-Object { $_.ToString() -match '^\s*NOT RUN\s+[A-Z]\d+\b' } |
                 ForEach-Object { $_.ToString() -replace '^\s*NOT RUN\s+([A-Z]\d+)\b.*$', '$1' })

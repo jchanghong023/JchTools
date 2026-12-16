@@ -118,10 +118,13 @@ def _check_delivery_names() -> None:
     for rel in ("scripts/package-windows.ps1", ".github/workflows/check.yml", ".github/workflows/release.yml"):
         source = read_text(ROOT / rel)
         suffix = "${{ steps.package.outputs.suffix }}" if rel.endswith("check.yml") else "$suffix"
-        for name in (f"秒启工具箱-安装版-x64-{suffix}.exe", f"秒启工具箱-便携版-x64-{suffix}.zip"):
-            if name not in source:
-                detail = f"{rel} 没有引用交付文件 {name}"
-                raise AssertionError(detail)
+        name = f"秒启工具箱-安装版-x64-{suffix}.exe"
+        if name not in source:
+            detail = f"{rel} 没有引用交付文件 {name}"
+            raise AssertionError(detail)
+        if "秒启工具箱-便携版-" in source:
+            detail = f"{rel} 只能交付安装版"
+            raise AssertionError(detail)
 
 
 def _check_legacy_product_names(ui_rels: list[str]) -> str:
