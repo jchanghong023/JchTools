@@ -2218,7 +2218,7 @@
       "name": "startup_entries_work_before_settings_arrive",
       "ignored": false,
       "cfg": null,
-      "body": "acb1afc98cb473af"
+      "body": "a0d6dd8a7c631ed1"
     },
     {
       "file": "crates/gui/src/gui/run.rs",
@@ -3226,7 +3226,7 @@
       "name": "initial_surface_lists_defaults",
       "ignored": false,
       "cfg": null,
-      "body": "27b992031393b575"
+      "body": "3b0ac88cad0b33ad"
     },
     {
       "file": "crates/gui/src/gui/tests_tools_navigation.rs",
@@ -3338,7 +3338,7 @@
       "name": "theme_choice_keeps_plan_ready_but_rule_change_invalidates",
       "ignored": false,
       "cfg": null,
-      "body": "ff33c630c0dc0caa"
+      "body": "648cda37b04f0ce4"
     },
     {
       "file": "crates/gui/src/gui/tests_tools_navigation.rs",
@@ -5571,7 +5571,7 @@
       "name": "theme_tokens_have_distinct_light_and_dark_palettes",
       "ignored": false,
       "cfg": null,
-      "body": "57c520d3b9f9335b"
+      "body": "776b257518d978e2"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/protocol/background_isolation_tests.rs",
@@ -7195,7 +7195,7 @@
       "name": "defaults_valid_and_roundtrip",
       "ignored": false,
       "cfg": null,
-      "body": "45d2f10d5f8f0319"
+      "body": "ae0d13c389c6cbb7"
     },
     {
       "file": "tests/core/config_paths.rs",
@@ -8526,6 +8526,13 @@
       "ignored": false,
       "cfg": null,
       "body": "7726412221b4ee45"
+    },
+    {
+      "file": "tests/gui_log_panel/layout_regressions.rs",
+      "name": "appearance_follows_windows_only_when_selected",
+      "ignored": false,
+      "cfg": null,
+      "body": "741528e444ffe2fc"
     },
     {
       "file": "tests/gui_log_panel/layout_regressions.rs",
