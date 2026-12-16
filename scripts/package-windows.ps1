@@ -2,7 +2,6 @@
 [CmdletBinding()]
 param(
     [switch]$SkipTests,
-    [switch]$InstallerOnly,
     [switch]$Offline,
     [string]$DestinationRoot,
     [ValidateRange(0, 28)][int]$TestThreads = 0
@@ -32,7 +31,7 @@ function Initialize-PackageTiming([string]$RepositoryRoot) {
     $workspace = Join-Path $RepositoryRoot ('.tmp\package-windows-' + [guid]::NewGuid().ToString('N'))
     & python (Join-Path $RepositoryRoot 'scripts\make_tmp.py') workspace --destination $workspace
     if ($LASTEXITCODE -ne 0) {throw "Unable to create package timing workspace: $LASTEXITCODE"}
-    $steps = @('setup','assets','font-and-engine-validation','lockfile','tests','worker-build','manifest','main-build','staging','xberg-base','licenses','package-validation','installer','zip')
+    $steps = @('setup','assets','font-and-engine-validation','lockfile','tests','worker-build','manifest','main-build','staging','xberg-base','licenses','package-validation','installer')
     $script:packageTiming = @{
         path = (Join-Path $workspace 'timings.jsonl')
         writer = $null
@@ -143,40 +142,21 @@ function Assert-PackageAudioExclusion([string]$Directory) {
         if ($relative -match '(?i)(^|/)(ffmpeg|sense_voice_[^/]+|vad)(/|$)' -or
             $item.Name -match '(?i)^(avcodec|avformat|avutil|swresample|swscale|avfilter|avdevice)(-[0-9]+)?\.dll$' -or
             $item.Name -match '(?i)^((silero[^/]*|sensevoice[^/]*|whisper[^/]*)\.(onnx|bin|gguf)|model\.int8\.onnx|tokens\.txt|silence-1s\.wav)$') {
-            throw "默认安装包/ZIP 不得携带音频专属资产：$relative"
+            throw "默认安装包不得携带音频专属资产：$relative"
         }
     }
-}
-function New-PackageZip([string]$Directory, [string]$Destination) {
-    $nativeDirectory = ConvertTo-WindowsFileSystemPath $Directory
-    $nativeRoot = (Get-Item -LiteralPath $nativeDirectory -Force -ErrorAction Stop).FullName.TrimEnd('\','/')
-    $nativeDestination = ConvertTo-WindowsFileSystemPath $Destination
-    if (Test-Path -LiteralPath $nativeDestination) {throw "ZIP destination already exists: $Destination"}
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    # ZIP DOS 纪元从 1980-01-01 开始；仅规范化受控暂存树里的副本，
-    # 不修改 cargo registry、下载缓存或原始 in-place 运行目录。
-    $zipEpoch = [datetime]::new(1980, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
-    foreach ($item in (Get-ChildItem -LiteralPath $nativeRoot -Recurse -Force)) {
-        if ($item.LastWriteTimeUtc -lt $zipEpoch) {$item.LastWriteTime = Get-Date}
-    }
-    # .NET 直接读取 native 路径；includeBaseDirectory 保留便携包的源根目录，
-    # ZIP 内部条目由相对路径生成，不会携带 extended-length 文件系统前缀。
-    [IO.Compression.ZipFile]::CreateFromDirectory($nativeRoot, $nativeDestination, [IO.Compression.CompressionLevel]::Optimal, $true)
 }
 Initialize-PackageTiming -RepositoryRoot $root
 if ($env:OS -ne 'Windows_NT') {throw 'Use Windows 11 / Windows build CI for the Windows release.'}
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {throw 'Developer prerequisite: Rust stable MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK. End users do not need these.'}
-# Get-Command 找不到 ISCC 时返回 $null；Set-StrictMode Latest 下直接取 .Source 会抛
-# PropertyNotFoundStrict 异常，导致「缺件不阻断」的降级路径永远走不到。
-$isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-$isccPath = if ($isccCmd) { $isccCmd.Source } else { $null }
-if (-not $isccPath) {
-    $isccPath = @(
+$isccCmd = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
+$isccPath = if ($isccCmd) { $isccCmd.Source } else {
+    @(
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
-if ($InstallerOnly -and -not $isccPath) {throw "仅打包安装版需要 Inno Setup 6，请先安装并确认 ISCC.exe 可用。"}
+if (-not $isccPath) {throw '构建安装包需要 Inno Setup 6，请先安装并确认 ISCC.exe 可用。'}
 $hostInfo = & rustc -vV | Out-String
 if ($LASTEXITCODE -ne 0 -or $hostInfo -notmatch 'host: x86_64-pc-windows-msvc') {throw 'Select the x86_64-pc-windows-msvc Rust toolchain before packaging this x64 build.'}
 function Invoke-Cargo([string[]]$Arguments, [switch]$CaptureBuildMetadata) {
@@ -296,8 +276,7 @@ if ($debugBuild) {
 }
 Write-Host "构建配置：$configuration；perf-tracing：$debugBuild"
 Start-PackageStep 'font-and-engine-validation'
-# O-05/O-09: the result font is embedded in the shipped worker. Verify the exact
-# source font and its license before building either delivery form.
+# O-05/O-09: verify the exact font and license embedded in the shipped worker.
 $fontManifest = Get-Content -LiteralPath 'resources\snap-ocr-assets.json' -Raw -Encoding UTF8 | ConvertFrom-Json
 $fontMember = @($fontManifest.assets | Where-Object {$_.id -ceq 'noto-sans-mono-cjk-sc'})[0].members[0]
 $fontLicense = @($fontManifest.assets | Where-Object {$_.id -ceq 'noto-cjk-ofl-license'})[0]
@@ -368,10 +347,9 @@ if (-not $SkipTests) {
     Write-Host "Package test report: $testSummaryPath"
     if ($testFailures.Count -gt 0) {throw "Package tests failed: $($testFailures -join '; ')"}
 }
-# Build the screenshot OCR worker separately. It is shipped beside the main executable
-# in both delivery forms (XB-25); the optional-components directory below is only a
-# staging area for the build-time manifest backfill. Both Cargo invocations use the
-# workspace lock.
+# Build the screenshot OCR worker separately. It is installed beside the main executable
+# (XB-25); the optional-components directory only stages the build-time manifest backfill.
+# Both Cargo invocations use the workspace lock.
 Start-PackageStep 'worker-build'
 $workerBuildMessages = @(Invoke-Cargo -Arguments (@('build','--locked','--target','x86_64-pc-windows-msvc','--manifest-path','optional/snap-ocr-worker/Cargo.toml','--bin','snap-ocr-worker') + $buildProfile + $workerFeatures + $extra) -CaptureBuildMetadata)
 $workerArtifact = Get-CargoArtifact -Messages $workerBuildMessages -BinaryName 'snap-ocr-worker' -ManifestPath (Join-Path $root 'optional\snap-ocr-worker\Cargo.toml')
@@ -381,7 +359,8 @@ $builtWorkerBytes = (Get-Item -LiteralPath $workerExe).Length
 if ($builtWorkerBytes -le 0) {throw 'Optional OCR worker executable is empty.'}
 $builtWorkerSha = (Get-FileHash -LiteralPath $workerExe -Algorithm SHA256).Hash.ToLowerInvariant()
 Start-PackageStep 'manifest'
-$optionalStage = Join-Path $DestinationRoot 'optional-components-v0.1.2'
+$workspace = Split-Path -Parent $script:packageTiming.path
+$optionalStage = Join-Path $workspace 'optional-components-v0.1.2'
 New-Item -ItemType Directory -Path $optionalStage -Force | Out-Null
 $stagedWorker = Join-Path $optionalStage 'snap-ocr-worker.exe'
 Copy-Item -LiteralPath $workerExe -Destination $stagedWorker -Force
@@ -451,13 +430,11 @@ foreach ($artifact in @($mainArtifact, $cliArtifact)) {
 }
 Start-PackageStep 'staging'
 $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)
-$folder = Join-Path $DestinationRoot "秒启工具箱-Windows-x64-$stamp"
-# 不使用 -Force：同秒重复运行也不能复用其他轮次的暂存目录。
+$folder = Join-Path $workspace 'payload'
 New-Item -ItemType Directory -Path $folder | Out-Null
 Copy-Item -LiteralPath $mainArtifact.executable -Destination $folder
 Copy-Item -LiteralPath $cliArtifact.executable -Destination (Join-Path $folder 'jchocr.exe')
-# 引擎已内嵌进 EXE；发布目录只保留许可证、NOTICE 与上游源码（LGPL 要求），
-# 因此最终用户拿到的是单文件程序，缺引擎时运行期从 EXE 释放并校验 sha256。
+# 安装包只随附 7-Zip 的许可证、NOTICE 和上游源码；运行期从主 EXE 释放引擎并校验 SHA-256。
 $resources = Join-Path $folder 'resources'
 New-Item -ItemType Directory -Path $resources | Out-Null
 Copy-Item -LiteralPath $stagedManifest -Destination (Join-Path $resources 'snap-ocr-assets.json')
@@ -487,7 +464,7 @@ Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY_NOTICES.md','Cargo.loc
 Copy-Item -LiteralPath 'docs' -Destination $folder -Recurse
 Copy-Item -LiteralPath 'scripts\launch-software.cmd' -Destination $folder
 Start-PackageStep 'xberg-base'
-# 同一已验证基础树用于 Inno Setup 与 ZIP；仅构建辅助脚本联网，build.rs 不获取资产。
+# 仅构建辅助脚本联网准备安装包基础树，build.rs 不获取资产。
 & (Join-Path $PSScriptRoot 'prepare-xberg-runtime.ps1') -Destination (Join-Path $folder 'xberg') -Offline:$Offline
 Start-PackageStep 'licenses'
 # Collect license texts from the exact resolved dependency graph, not a guessed static list.
@@ -544,55 +521,38 @@ if ((Get-FileHash -LiteralPath (Join-Path $folder 'snap-ocr-worker.exe') -Algori
 & (Join-Path $PSScriptRoot 'prepare-xberg-runtime.ps1') -Destination (Join-Path $folder 'xberg') -ValidateOnly
 # 音频专属负载也不得散落到 Xberg 目录以外；7-Zip 内嵌与许可证校验保留。
 Assert-PackageAudioExclusion -Directory $folder
-# ===== 安装包（P-05/E-04）：Inno Setup 双形态交付的第二产物 =====
-# ISCC 不可用时如实标注 NOT RUN 并继续产出便携 ZIP（CI 负责装 Inno Setup；本地缺件不阻断）。
-# ISCC 编译前先写共同构建记录，使安装包也包含测试 NOT RUN 与未验证项。
-# 安装包内的 installer 状态只能记录编译前事实，不能预报成功；
-# 编译结束后更新便携目录中的真实结果，再生成 ZIP。
+# 安装包内的构建记录只能记录编译前的事实，不能预报成功。
 Start-PackageStep 'installer'
 $version = ($metadata.packages | Where-Object { $_.id -eq $mainArtifact.package_id }).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') {throw "无效的主程序版本：$version"}
 $displayVersion = $version -replace '\.0$', ''
 $suffix = "$displayVersion-$stamp"
-$setupSummary = 'NOT RUN (ISCC not found on this machine; CI release job builds the installer)'
-$info = @{created=(Get-Date).ToUniversalTime().ToString('o');rustc=(& rustc --version | Out-String).Trim();tests= $(if($SkipTests){'NOT RUN'}else{'non-desktop cargo tests and real-engine archive tests passed on this build machine'});desktop_tests='NOT RUN (requires separate explicit desktop acceptance authorization)';installer=$(if($isccPath){'NOT VERIFIED (this record was captured before the installer compiler completed)'}else{$setupSummary});windows_ui_manual='NOT VERIFIED BY THIS SCRIPT';multi_tb_benchmark='NOT VERIFIED BY THIS SCRIPT';source_validation='Use local Windows test evidence for functional acceptance; CI builds and packages without running tests.'}
+$info = @{created=(Get-Date).ToUniversalTime().ToString('o');rustc=(& rustc --version | Out-String).Trim();tests= $(if($SkipTests){'NOT RUN'}else{'non-desktop cargo tests and real-engine archive tests passed on this build machine'});desktop_tests='NOT RUN (requires separate explicit desktop acceptance authorization)';installer='NOT VERIFIED (this record was captured before the installer compiler completed)';windows_ui_manual='NOT VERIFIED BY THIS SCRIPT';multi_tb_benchmark='NOT VERIFIED BY THIS SCRIPT';source_validation='Use local Windows test evidence for functional acceptance; CI builds and packages without running tests.'}
 $info.version = $version
 $info.build_stamp_utc = $stamp
 $info.configuration = $configuration
 $info.perf_tracing = $debugBuild
 [IO.File]::WriteAllText((Join-Path $folder 'BUILD-INFO.json'),($info | ConvertTo-Json -Depth 5),$utf8)
-if ($isccPath) {
-    Invoke-InstallerCompiler -CompilerPath $isccPath -SourceDirectory $folder -OutputDirectory $DestinationRoot -Version $version -PackageSuffix $suffix -RepositoryRoot $root
-    $setup = Join-Path $DestinationRoot "秒启工具箱-安装版-x64-$suffix.exe"
-    $setupLocation = if ($PSBoundParameters.ContainsKey('DestinationRoot')) {$setup} else {"dist\秒启工具箱-安装版-x64-$suffix.exe"}
-    if (-not (Test-Path -LiteralPath $setup)) { throw "Installer was not produced at $setupLocation" }
-    $setupSummary = "built $setupLocation (per-user install and CLI PATH, desktop shortcut, start menu, uninstall entry)"
-    Write-Host "Created: $setup"
-} else {
-    Write-Warning "Inno Setup (ISCC.exe) not found: installer NOT RUN; portable ZIP is still produced."
-}
-$info.installer = $setupSummary
-[IO.File]::WriteAllText((Join-Path $folder 'BUILD-INFO.json'),($info | ConvertTo-Json -Depth 5),$utf8)
-if (-not $isccPath) {Stop-PackageStep -Status 'NOT_RUN' -Detail 'ISCC.exe not found; portable ZIP still produced'}
-if ($InstallerOnly) {
-    Write-Host 'Portable ZIP: NOT RUN (-InstallerOnly)'
-    Complete-PackageTiming
-    return
-}
-Start-PackageStep 'zip'
-$zip = Join-Path $DestinationRoot "秒启工具箱-便携版-x64-$suffix.zip"
-# 先完整生成本轮独占文件；失败时保留上一轮 ZIP，成功后才移到交付路径。
-$pendingZip = Join-Path $DestinationRoot ('pending-' + [guid]::NewGuid().ToString('N') + '.zip')
+$setupName = "秒启工具箱-安装版-x64-$suffix.exe"
+$setup = Join-Path $DestinationRoot $setupName
+New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
+# 编译到本轮独占目录；仅在成功且生成非空 EXE 后移入输出目录，绝不覆盖历史文件。
+$pendingDir = Join-Path $DestinationRoot ('pending-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $pendingDir | Out-Null
 try {
-    New-PackageZip -Directory $folder -Destination $pendingZip
-    Move-Item -LiteralPath $pendingZip -Destination $zip -Force
+    Invoke-InstallerCompiler -CompilerPath $isccPath -SourceDirectory $folder -OutputDirectory $pendingDir -Version $version -PackageSuffix $suffix -RepositoryRoot $root
+    $pendingSetup = Join-Path $pendingDir $setupName
+    if (-not (Test-Path -LiteralPath $pendingSetup -PathType Leaf) -or (Get-Item -LiteralPath $pendingSetup).Length -le 0) {
+        throw "本轮编译未生成有效安装包：$setupName"
+    }
+    [IO.File]::Move($pendingSetup, $setup)
 } finally {
-    if (Test-Path -LiteralPath $pendingZip) {Remove-Item -LiteralPath $pendingZip}
+    Remove-Item -LiteralPath $pendingDir -Recurse
 }
-Write-Host "Created: $zip"
+Write-Host "Created: $setup"
 if ($env:GITHUB_OUTPUT) {
     Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "suffix=$suffix" -Encoding UTF8
 }
 Write-Host "Staged optional OCR worker and pinned manifest locally: $optionalStage (NOT UPLOADED; asset release requires separate authorization)"
-Write-Host '解压此 ZIP 后可运行 JchTools.exe 或 jchocr.exe；安装包将 jchocr.exe 复制到用户已有 PATH 的 WindowsApps 目录，不修改 PATH，无需重启终端。'
+Write-Host '安装包将 jchocr.exe 复制到用户已有 PATH 的 WindowsApps 目录，不修改 PATH，无需重启终端。'
 Complete-PackageTiming

@@ -1,90 +1,47 @@
 import { ScrollView, ComboBox } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, HintTip, Surface, AppButton, Field, Tab, Ico, Dot } from "../widgets.slint";
+import { Label, Muted, HintTip, Surface, AppButton, Field, Tab, Dot, Toggle } from "../widgets.slint";
 import { CodeAgentSharing as Sharing, StateLabel } from "./codeagent-sharing.slint";
 import { ModelTestPanel } from "./codeagent-model-test.slint";
 import { AllowlistPanel } from "./codeagent-allowlist.slint";
 import { NodesPanel, UsagePanel } from "./codeagent-reports.slint";
 import { SettingsPanel } from "./codeagent-settings.slint";
 
-component Heading inherits HorizontalLayout {
-    in property <int> icon;
-    in property <string> title;
-    spacing: 10px; cross-axis-alignment: center; horizontal-stretch: 0;
-    Rectangle { width: 30px; height: 30px; border-radius: 7px; background: Design.accent-soft;
-        Ico { kind: root.icon; tint: Design.accent-ink; width: 18px; height: 18px; x: 6px; y: 6px; }
-    }
-    Label { text: root.title; font-weight: 600; font-size: 16px; }
-}
-
-component Toggle inherits Rectangle {
-    in property <int> confirm-kind;
-    in property <bool> checked;
-    in property <string> caption;
-    in property <bool> enabled;
-    in property <string> hint;
-    accessible-description: root.hint;
-    callback toggled();
-    horizontal-stretch: 0; height: 32px;
-    accessible-role: checkbox; accessible-label: root.caption;
-    accessible-checked: root.checked; accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.toggled(); } }
-    if root.hint != "": Tooltip { HintTip { width: 400px; body: root.hint; } }
-    if root.hint != "" && focus.has-focus && !touch.has-hover: HintTip { width: 400px; x: -300px; y: -46px; body: root.hint; }
-    focus := FocusScope {
-        enabled: root.confirm-kind == 0 && root.enabled;
-        key-pressed(event) => {
-            if (root.enabled && (event.text == " " || event.text == "\n")) { root.toggled(); return accept; }
-            return reject;
-        }
-    }
-    HorizontalLayout { spacing: 9px; cross-axis-alignment: center;
-        Label { text: root.caption; color: Design.text-muted; }
-        Rectangle { width: 40px; height: 22px; border-radius: 11px;
-            background: !root.enabled ? Design.disabled-bg : root.checked ? (touch.has-hover ? Design.accent-hover : Design.accent) : Design.muted-2;
-            border-width: focus.has-focus || touch.has-hover ? 1.5px : 0px; border-color: Design.accent-ink;
-            Rectangle { y: 3px; x: root.checked ? 21px : 3px; width: 16px; height: 16px;
-                border-radius: 8px; background: Design.on-accent; animate x { duration: 150ms; easing: ease-out; }
-            }
-        }
-    }
-    touch := TouchArea { enabled: root.confirm-kind == 0 && root.enabled; mouse-cursor: pointer; clicked => { root.toggled(); } }
+component SectionTitle inherits Label {
+    font-weight: 600; font-size: Design.section-size; horizontal-stretch: 1;
 }
 
 component AccessRow inherits HorizontalLayout {
     in property <int> confirm-kind;
     in property <bool> model-row;
     in property <string> value;
-    spacing: 10px; cross-axis-alignment: center;
-    Label { text: root.model-row ? "模型名称" : "Base URL"; color: Design.text-muted; width: 88px; }
-    Rectangle { horizontal-stretch: 1; min-width: 0px; height: root.model-row ? 34px : 36px;
-        background: Design.inset; border-color: Design.line; border-width: 1px; border-radius: 7px; clip: true;
-        HorizontalLayout { padding-left: 10px; padding-right: 10px;
-            copy-source := TextInput { text: root.value; read-only: true;text-cursor-width: 0px;
-                visible: !root.model-row; enabled: root.confirm-kind == 0 && Sharing.ready && !root.model-row;
-                color: Design.text; font-family: "Consolas"; font-size: 13px; min-width: 0px; vertical-alignment: center;
+    property <bool> enabled: Sharing.ready && (!root.model-row || !Sharing.busy);
+    spacing: 8px; cross-axis-alignment: center;
+    Label { text: root.model-row ? "模型名称" : "Base URL"; width: 88px; }
+    Rectangle { horizontal-stretch: 1; min-width: 0px; height: 32px;
+        background: root.model-row ? transparent : Design.inset;
+        border-color: copy-source.has-focus ? Design.accent : Design.line;
+        border-width: root.model-row ? 0px : 1px;
+        border-radius: Design.control-radius; clip: !root.model-row;
+        HorizontalLayout { padding-left: 8px; padding-right: 8px;
+            copy-source := TextInput { text: root.value; read-only: true; text-cursor-width: 0px;
+                visible: !root.model-row; enabled: root.confirm-kind == 0 && root.enabled && !root.model-row;
+                color: Design.text; font-size: Design.body-size;
+                min-width: 0px; vertical-alignment: center;
+                selection-background-color: Design.accent-soft; selection-foreground-color: Design.ink;
                 accessible-label: "Base URL";
             }
         }
-        if root.model-row: ComboBox { width: 100%; height: 100%; model: Sharing.models; current-index <=> Sharing.selected-index;
-            accessible-label: "模型名称"; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-            selected(value) => { Sharing.choose-model(self.current-index); } }
-        // 原生下拉框负责焦点、键盘和弹出列表；收起时按接入行统一显示完整模型 ID。
-        if root.model-row: HorizontalLayout {
-            padding: 2px;
-            Rectangle { background: Design.inset; border-radius: 4px;
-                HorizontalLayout { padding-left: 8px; padding-right: 11px; spacing: 8px; cross-axis-alignment: center;
-                    Label { text: Sharing.models[Sharing.selected-index]; font-family: "Consolas"; overflow: elide;
-                        min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; color: Sharing.ready ? Design.text : Design.muted-2; }
-                    Ico { kind: 9; width: 14px; height: 14px; tint: Design.ink; }
-                }
-                Tooltip { HintTip { width: 400px; body: root.value; } }
-            }
+        if root.model-row: ComboBox {
+            width: 100%; height: 100%; model: Sharing.models; current-index <=> Sharing.selected-index;
+            accessible-label: "模型名称"; accessible-description: root.value; enabled: root.confirm-kind == 0 && root.enabled;
+            selected(value) => { Sharing.choose-model(self.current-index); }
         }
+        if root.confirm-kind == 0 && root.value != "": Tooltip { HintTip { body: root.value; } }
     }
-    AppButton { icon: 16; text: "复制"; width: 71px; inset: 10px; height: 34px;
+    AppButton { icon: 16; text: "复制"; small: true; width: 76px; inset: 8px; height: 32px;
         accessible-label: root.model-row ? "复制模型" : "复制 URL";
-        enabled: root.confirm-kind == 0 && Sharing.ready && (!root.model-row || !Sharing.busy);
+        enabled: root.confirm-kind == 0 && root.enabled;
         clicked => { copy-source.select-all(); copy-source.copy(); copy-source.clear-selection(); Sharing.toast = "已复制到剪贴板"; }
     }
 }
@@ -92,17 +49,17 @@ component AccessRow inherits HorizontalLayout {
 component LocalTest inherits AppButton {
     in property <int> confirm-kind;
     text: Sharing.local-test-busy ? "测试中…" : "测试本机 CodeAgent";
-    inset: 11px; height: 34px; accessible-description: "发送一次短请求，可能消耗少量本机额度";
-    Tooltip { HintTip { width: 400px; body: root.accessible-description; } }
-    if root.keyboard-focused: HintTip { width: 400px; x: -255px; y: -46px; body: root.accessible-description; }
+    small: true; inset: 12px; height: 32px; accessible-description: "发送一次短请求，可能消耗少量本机额度";
+    if root.confirm-kind == 0: Tooltip { HintTip { body: root.accessible-description; } }
+    if root.enabled && root.keyboard-focused: HintTip { x: -255px; y: -46px; body: root.accessible-description; }
     enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy && !Sharing.local-test-busy;
     clicked => { Sharing.test-local(); }
 }
 
 component TestNote inherits Rectangle {
     background: Sharing.local-test-failed ? Design.danger-bg : Design.success.transparentize(0.90);
-    border-radius: 6px;
-    VerticalLayout { padding: 9px;
+    border-radius: Design.control-radius;
+    VerticalLayout { padding: 8px;
         Label { text: Sharing.local-test; wrap: word-wrap; color: Sharing.local-test-failed ? Design.danger-ink : Design.success; }
     }
 }
@@ -112,11 +69,11 @@ component Metric inherits VerticalLayout {
     in property <string> amount;
     in property <string> unit;
     in property <string> detail;
-    horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; spacing: 5px;
+    horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; spacing: 4px;
     Muted { text: root.caption; }
-    HorizontalLayout { spacing: 5px; cross-axis-alignment: center;
-        Label { text: root.amount; font-size: root.amount.character-count > 13 ? 14px : root.amount.character-count > 9 ? 18px : 22px;
-            font-weight: 700; wrap: char-wrap; min-width: 0px; }
+    HorizontalLayout { spacing: 4px; cross-axis-alignment: end;
+        Label { text: root.amount; font-size: root.amount.character-count > 13 ? Design.body-size : Design.title-size;
+            font-weight: 600; wrap: char-wrap; min-width: 0px; }
         if root.unit != "": Muted { text: root.unit; wrap: no-wrap; }
         Rectangle { horizontal-stretch: 1; }
     }
@@ -127,20 +84,17 @@ component SharingHome inherits VerticalLayout {
     in property <int> confirm-kind;
     in property <bool> compact;
     property <bool> healthy: !Sharing.center-test-busy && Sharing.center-test != "" && !Sharing.center-test-failed;
-    spacing: root.compact ? 11px : 14px; vertical-stretch: 0;
+    spacing: 12px; vertical-stretch: 0;
+    property <length> inset: root.compact ? 12px : 16px;
     Surface { vertical-stretch: 0;
-        VerticalLayout { padding: root.compact ? 14px : 18px; padding-bottom: root.compact ? 14px : 18px;
-            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
-            spacing: root.compact ? 8px : 12px;
-            HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
-                Heading { title: "模型接入"; icon: 17; }
+        VerticalLayout { padding: root.inset; spacing: 8px;
+            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                SectionTitle { text: "模型接入"; }
                 if Sharing.center-running: StateLabel { caption: "中心运行中"; good: true; }
-                Rectangle { horizontal-stretch: 1; }
             }
-            VerticalLayout { spacing: root.compact ? 7px : 9px;
-                AccessRow { value: Sharing.base-url; confirm-kind: root.confirm-kind; }
-                AccessRow { value: Sharing.model; model-row: true; confirm-kind: root.confirm-kind; }
-            }
+            AccessRow { value: Sharing.base-url; confirm-kind: root.confirm-kind; }
+            AccessRow { value: Sharing.model; model-row: true; confirm-kind: root.confirm-kind; }
+            Rectangle { height: 1px; background: Design.line-soft; }
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 Dot { tone: root.healthy ? Design.success : Sharing.center-test-failed ? Design.danger-ink : Design.text-muted; }
                 if root.healthy: Label { text: "服务正常"; color: Design.success; font-weight: 600; }
@@ -149,29 +103,26 @@ component SharingHome inherits VerticalLayout {
                         : root.healthy ? "· " + Sharing.center-test : Sharing.center-test;
                     color: Sharing.center-test-failed ? Design.danger-ink : Design.text-muted;
                 }
-                AppButton { text: Sharing.center-test-busy ? "检测中…" : "测试连通性"; height: 34px; inset: 11px;
+                AppButton { text: Sharing.center-test-busy ? "检测中…" : "测试连通性"; small: true; height: 32px; inset: 12px;
                     enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy && !Sharing.center-test-busy;
                     clicked => { Sharing.test-center(); } }
             }
         }
     }
     Surface { vertical-stretch: 0;
-        VerticalLayout { padding: root.compact ? 14px : 18px; padding-bottom: root.compact ? 13px : 17px;
-            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
-            spacing: root.compact ? 9px : 13px;
-            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
-                Heading { title: "本机模型共享"; icon: 18; }
+        VerticalLayout { padding: root.inset; spacing: 8px;
+            HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+                SectionTitle { text: "本机模型共享"; horizontal-stretch: 0; }
                 StateLabel { caption: Sharing.node-status; good: Sharing.connected; caution: Sharing.sharing && !Sharing.connected; }
                 Rectangle { horizontal-stretch: 1; }
                 Toggle { caption: Sharing.sharing ? "停止共享" : "开启共享"; checked: Sharing.sharing;
                     hint: Sharing.sharing ? "" : "开启后将使用本机账号额度处理他人请求。";
-                    confirm-kind: root.confirm-kind;
                     enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
                     toggled => { Sharing.toggle-sharing(); } }
                 LocalTest { confirm-kind: root.confirm-kind; }
             }
             Rectangle { height: 1px; background: Design.line-soft; }
-            HorizontalLayout { spacing: 18px; min-height: 74px;
+            HorizontalLayout { spacing: 16px; min-height: 64px;
                 Metric { caption: "当前并发"; amount: Sharing.active; unit: "/ " + Sharing.slots-local;
                     detail: Sharing.sharing ? "共享请求" : "未运行"; }
                 Rectangle { width: 1px; background: Design.line-soft; }
@@ -181,8 +132,8 @@ component SharingHome inherits VerticalLayout {
                     unit: Sharing.daily-limit == "不限额" || Sharing.daily-limit == "—" ? "" : "Token"; detail: Sharing.remaining; }
             }
             if Sharing.node-note != "": Rectangle {
-                border-radius: 6px; background: Design.warning-bg;
-                VerticalLayout { padding: 9px; Muted { text: Sharing.node-note; color: Design.warning-ink; } }
+                border-radius: Design.control-radius; background: Design.warning-bg;
+                VerticalLayout { padding: 8px; Muted { text: Sharing.node-note; color: Design.warning-ink; } }
             }
             if !Sharing.local-test-busy && Sharing.local-test != "": TestNote { }
         }
@@ -193,7 +144,7 @@ component StatusRow inherits HorizontalLayout {
     in property <string> caption;
     in property <string> value;
     in property <bool> failed;
-    spacing: 10px; cross-axis-alignment: center; min-height: 21px;
+    spacing: 8px; cross-axis-alignment: center; min-height: 24px;
     Label { text: root.caption; width: 88px; color: Design.text-muted; }
     Label { text: root.value; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px; color: root.failed ? Design.danger-ink : Design.text; }
 }
@@ -212,26 +163,28 @@ export component CodeAgentPage inherits Rectangle {
     in-out property <bool> codeagent-draft-edited;
     in-out property <string> codeagent-error;
     callback codeagent-save-interval();
-    property <bool> compact: body.visible-width <= 784px;
-    property <length> gutter: root.compact ? 20px : 24px;
+    in property <bool> compact;
+    property <length> gutter: root.compact ? 16px : 24px;
+    property <length> content-padding: root.compact ? 12px : 16px;
+    property <[string]> tab-titles: ["模型共享", "节点监控", "用量统计", "白名单", "凭据维护", "高级设置", "模型测试"];
     VerticalLayout {
         Rectangle {
-            // 保留工具箱 46px 标题栏，补偿与网页外框的 7px 高度差。
-            height: root.compact ? 87px : 93px; background: Design.card;
+            height: root.compact ? 104px : 114px; background: Design.workspace;
+            border-top-left-radius: Design.panel-radius;
             Rectangle { y: parent.height - 1px; height: 1px; background: Design.line; }
-            VerticalLayout { x: root.gutter - 24px;
-                HorizontalLayout { spacing: 14px; padding-left: 24px; cross-axis-alignment: center;
-                    Label { text: "CodeAgent"; font-size: 22px; font-weight: 700; }
-                    Muted { text: "模型共享与凭据维护"; horizontal-stretch: 1; }
+            // 页头只占已分配的宽度，响应式边距不参与窗口最小宽度计算。
+            VerticalLayout {
+                x: 0px; width: 100%;
+                VerticalLayout { height: root.compact ? 68px : 78px; spacing: 2px; padding-left: root.gutter; alignment: center;
+                    Label { text: "CodeAgent"; font-size: Design.page-title-size; font-weight: 600; }
+                    Muted { text: "模型共享与凭据维护"; font-size: Design.subtitle-size; }
                 }
-                HorizontalLayout { padding-left: 12px;
+                HorizontalLayout { padding-left: root.gutter - 12px; padding-right: root.gutter;
                     // 保持现有页签编号，显示顺序与查询路由分离。
-                    for item in [{id: 0, title: "模型共享"}, {id: 6, title: "模型测试"},
-                        {id: 1, title: "节点监控"}, {id: 2, title: "用量统计"}, {id: 3, title: "白名单"},
-                        {id: 4, title: "凭据维护"}, {id: 5, title: "高级设置"}]: Tab {
-                        text: item.title; width: 82px; height: 42px; active: Sharing.tab == item.id; accent: true;
+                    for index in [0, 6, 1, 2, 3, 4, 5]: Tab {
+                        text: root.tab-titles[index]; width: 84px; height: 36px; active: Sharing.tab == index; accent: true;
                         enabled: root.confirm-kind == 0;
-                        clicked => { if (root.confirm-kind == 0) { body.content-y = 0px; Sharing.tab = item.id; } }
+                        clicked => { body.content-y = 0px; Sharing.tab = index; }
                     }
                     Rectangle { horizontal-stretch: 1; }
                 }
@@ -239,43 +192,45 @@ export component CodeAgentPage inherits Rectangle {
         }
         body := ScrollView {
             vertical-stretch: 1; content-width: self.visible-width;
-            VerticalLayout { width: body.visible-width; spacing: 10px;
-                padding-left: root.gutter + 1px; padding-right: root.gutter + 1px;
-                padding-top: root.compact ? 14px : 18px; padding-bottom: root.compact ? 18px : 24px;
+            VerticalLayout { width: body.visible-width; spacing: 8px;
+                padding-left: root.gutter; padding-right: root.gutter;
+                padding-top: root.content-padding; padding-bottom: root.content-padding;
                 if Sharing.tab == 0: SharingHome { confirm-kind: root.confirm-kind; compact: root.compact; }
                 if Sharing.tab == 6: ModelTestPanel {
                     confirm-kind: root.confirm-kind;
                     height: max(Sharing.trial-thinking != "" || Sharing.trial-answer != "" ? 520px : 360px,
-                        body.visible-height - (root.compact ? 32px : 42px));
+                        body.visible-height - 2 * root.content-padding);
                 }
                 if Sharing.tab == 1: NodesPanel { confirm-kind: root.confirm-kind; compact: root.compact; }
                 if Sharing.tab == 2: UsagePanel { confirm-kind: root.confirm-kind; compact: root.compact; }
                 if Sharing.tab == 3: AllowlistPanel {
-                    confirm-kind: root.confirm-kind; height: max(360px, body.visible-height - (root.compact ? 32px : 42px));
+                    confirm-kind: root.confirm-kind; height: max(360px, body.visible-height - 2 * root.content-padding);
                 }
                 if Sharing.tab == 4: Surface { vertical-stretch: 0;
-                    VerticalLayout { padding: root.compact ? 14px : 18px; spacing: root.compact ? 8px : 12px;
-                        padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
-                        HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
-                            Heading { icon: 7; title: "本机凭据维护"; }
+                    VerticalLayout { padding: root.content-padding; spacing: 8px;
+                        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+                            VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                                SectionTitle { text: "本机凭据维护"; }
+                                Muted { text: "为本机 OMP 同步 Windows 注册表凭据，无需开启模型共享。"; }
+                            }
                             StateLabel { caption: !root.codeagent-running ? "未运行" : Sharing.auto-sync ? "后台运行" : "已暂停";
                                 good: root.codeagent-running && Sharing.auto-sync; }
-                            Rectangle { horizontal-stretch: 1; }
                             Toggle { caption: "自动同步凭证"; checked: Sharing.auto-sync;
-                                confirm-kind: root.confirm-kind;
                                 enabled: root.confirm-kind == 0 && !root.codeagent-pending && root.codeagent-running;
                                 toggled => { Sharing.toggle-sync(); } }
                         }
-                        Muted { min-height: 18px; text: "为本机 OMP 同步 Windows 注册表凭据，无需开启模型共享。"; }
-                        VerticalLayout { padding-top: 4px; padding-bottom: 4px; spacing: root.compact ? 7px : 10px;
+                        Rectangle { height: 1px; background: Design.line-soft; }
+                        VerticalLayout { spacing: 4px;
                             StatusRow { caption: "最近检查"; value: root.codeagent-last-check-display != "" ? root.codeagent-last-check-display : root.codeagent-last-check; }
-                            HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
+                            HorizontalLayout { spacing: 8px; cross-axis-alignment: center; min-height: 24px;
                                 Label { text: "最近结果"; width: 88px; color: Design.text-muted; }
                                 StateLabel {
                                     caption: root.codeagent-check-failed ? "检查失败" : Sharing.credential-checked ? "凭据有效" : "等待首次检查";
                                     good: Sharing.credential-checked; failed: root.codeagent-check-failed;
                                     accessible-role: text; accessible-label: self.caption; accessible-description: root.codeagent-result;
-                                    Tooltip { HintTip { width: 400px; body: root.codeagent-result; } }
+                                    if root.confirm-kind == 0 && root.codeagent-result != "": Tooltip {
+                                        HintTip { body: root.codeagent-result; }
+                                    }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
                             }
@@ -283,29 +238,35 @@ export component CodeAgentPage inherits Rectangle {
                             StatusRow { caption: "异常信息"; value: root.codeagent-check-failed ? root.codeagent-result : !root.codeagent-running ? root.codeagent-status : "—";
                                 failed: root.codeagent-check-failed; }
                             if root.codeagent-check-failed && root.codeagent-running: HorizontalLayout {
-                                padding-left: 98px;
+                                padding-left: 96px;
                                 Muted { text: "点击「立即同步凭证」可重新检查一次，不会改变自动同步设置。"; }
                             }
                         }
                         Rectangle { height: 1px; background: Design.line-soft; }
                         HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                            Label { text: "检查间隔"; color: Design.text-muted; }
-                            Field { width: 88px; text <=> root.codeagent-interval; placeholder-text: Sharing.schedule-ready ? "默认 60" : "—";
+                            VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                                Label { text: "检查间隔"; }
+                                if root.codeagent-draft-edited: Muted { text: root.codeagent-effective-interval; }
+                            }
+                            Field { width: 88px; height: 32px; text <=> root.codeagent-interval; placeholder-text: Sharing.schedule-ready ? "默认 60" : "—";
+                                accessible-label: "检查间隔";
                                 enabled: Sharing.schedule-ready && root.confirm-kind == 0 && !root.codeagent-pending;
                                 edited(value) => { root.codeagent-draft-edited = true; } }
                             Label { text: "秒"; color: Design.text-muted; }
-                            AppButton { text: "保存"; small: true; height: 29px; inset: 9px; enabled: Sharing.schedule-ready && root.confirm-kind == 0 && !root.codeagent-pending;
+                            AppButton { text: "保存"; small: true; height: 32px; inset: 12px; enabled: Sharing.schedule-ready && root.confirm-kind == 0 && !root.codeagent-pending;
                                 clicked => { root.codeagent-save-interval(); } }
+                        }
+                        Rectangle { height: 1px; background: Design.line-soft; }
+                        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                             Rectangle { horizontal-stretch: 1; }
                             LocalTest { confirm-kind: root.confirm-kind; }
-                            AppButton { text: root.codeagent-pending ? "处理中…" : "立即同步凭证"; primary: true; height: 34px; inset: 11px;
+                            AppButton { text: root.codeagent-pending ? "处理中…" : "立即同步凭证"; primary: true; small: true; height: 32px; inset: 12px;
                                 enabled: root.confirm-kind == 0 && !root.codeagent-pending && root.codeagent-running;
                                 clicked => { Sharing.sync-now(); } }
                         }
-                        if root.codeagent-draft-edited: Muted { text: root.codeagent-effective-interval; }
                         if Sharing.local-test-failed && Sharing.local-test != "": TestNote { }
                         if root.codeagent-error != "" || Sharing.poll-error != "": Rectangle {
-                            background: Design.danger-bg; border-radius: 6px;
+                            background: Design.danger-bg; border-radius: Design.control-radius;
                             HorizontalLayout { padding: 8px; spacing: 8px; cross-axis-alignment: center;
                                 Label { text: root.codeagent-error != "" ? root.codeagent-error : Sharing.poll-error;
                                     wrap: word-wrap; min-width: 0px; color: Design.danger-ink; horizontal-stretch: 1; }
@@ -316,8 +277,9 @@ export component CodeAgentPage inherits Rectangle {
                     }
                 }
                 if Sharing.tab == 5: SettingsPanel { confirm-kind: root.confirm-kind; compact: root.compact; }
-                if !Sharing.ready || (Sharing.tab == 0 && Sharing.failed): HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                    Muted { text: Sharing.status; color: Sharing.failed ? Design.danger-ink : Design.text-muted; horizontal-stretch: 1; }
+                if !Sharing.ready || (Sharing.tab == 0 && Sharing.failed): HorizontalLayout {
+                    padding-left: 12px; padding-right: 12px; spacing: 8px; cross-axis-alignment: center;
+                    Muted { text: Sharing.status; min-width: 0px; wrap: char-wrap; color: Sharing.failed ? Design.danger-ink : Design.text-muted; horizontal-stretch: 1; }
                     if !Sharing.ready && !Sharing.busy: AppButton { text: "重新读取配置"; small: true;
                         enabled: root.confirm-kind == 0; clicked => { Sharing.retry-load(); } }
                 }
@@ -325,11 +287,13 @@ export component CodeAgentPage inherits Rectangle {
             }
         }
     }
-    if Sharing.toast != "": Rectangle {
-        x: (parent.width - self.width) / 2; y: parent.height - self.height - 22px;
-        width: min(540px, message.preferred-width + 32px); height: message.preferred-height + 18px;
-        border-radius: 7px; background: Design.tip-bg;
-        message := Label { x: 16px; y: 9px; text: Sharing.toast; color: Design.tip-ink; wrap: word-wrap; width: min(508px, self.preferred-width); }
-        Timer { interval: 1800ms;triggered => { Sharing.toast = ""; } }
+    if Sharing.toast != "": Surface {
+        x: (parent.width - self.width) / 2; y: parent.height - self.height - 16px;
+        width: min(parent.width - 32px, min(540px, message.preferred-width + 32px));
+        height: message.preferred-height + 16px; pop: true;
+        HorizontalLayout { padding-left: 16px; padding-right: 16px; cross-axis-alignment: center;
+            message := Label { text: Sharing.toast; wrap: word-wrap; accessible-role: text; accessible-label: self.text; }
+        }
+        Timer { interval: 1800ms; triggered => { Sharing.toast = ""; } }
     }
 }

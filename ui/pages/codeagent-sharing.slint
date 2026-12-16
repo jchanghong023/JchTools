@@ -7,11 +7,10 @@ export component StateLabel inherits Rectangle {
     in property <bool> caution;
     in property <bool> failed;
     property <brush> tone: root.failed ? Design.danger-ink : root.good ? Design.success : root.caution ? Design.warning-ink : Design.text-muted;
-    min-height: 25px; border-radius: 5px; horizontal-stretch: 0;
-    background: root.failed ? Design.danger-bg : root.good ? Design.success.transparentize(0.90) : root.caution ? Design.warning-bg : Design.inset;
-    HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 5px; cross-axis-alignment: center;
+    min-height: 24px; min-width: 0px; horizontal-stretch: 0;
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
         Dot { tone: root.tone; width: 6px; height: 6px; }
-        Label { text: root.caption; font-size: 12px; font-weight: 600; color: root.tone; wrap: char-wrap; }
+        Label { text: root.caption; color: root.tone; wrap: word-wrap; min-width: 0px; }
     }
 }
 

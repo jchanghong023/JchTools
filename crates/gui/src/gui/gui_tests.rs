@@ -148,7 +148,7 @@ impl GuiTestApp {
         self.ui.set_ready(false);
         self.ui.set_error_text("".into());
         self.ui.set_notice_text("".into());
-        self.ui.set_theme(0);
+        self.ui.set_system_dark(false);
         self.ui.set_confirm_kind(0);
         self.ui.set_confirm_pending(false);
         self.ui.set_section(0);

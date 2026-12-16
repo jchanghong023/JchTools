@@ -22,6 +22,32 @@ fn about_shows_application_version() {
     });
 }
 
+/// P-04：系统为深色时首帧仍是浅色；切换系统明暗只影响跟随模式。
+#[test]
+fn appearance_follows_windows_only_when_selected() {
+    with_review_remediation_view(|view| {
+        view.set("screen", 1);
+        view.set("system-dark", true);
+        view.render();
+        let light = view.pixels.as_bytes().first_chunk::<3>().copied().unwrap();
+        assert!(light.iter().all(|&channel| channel > 220));
+        view.set("theme", 0);
+        view.render();
+        let dark = view.pixels.as_bytes().first_chunk::<3>().copied().unwrap();
+        assert!(dark.iter().all(|&channel| channel < 60));
+        view.set("system-dark", false);
+        view.render();
+        assert_eq!(&view.pixels.as_bytes()[..3], light);
+        view.set("theme", 2);
+        view.render();
+        assert_eq!(&view.pixels.as_bytes()[..3], dark);
+        view.set("theme", 1);
+        view.set("system-dark", true);
+        view.render();
+        assert_eq!(&view.pixels.as_bytes()[..3], light);
+    });
+}
+
 /// U-05/U-10：空失败列表的介绍贴近卡片顶部，空余空间留在介绍与分页之间。
 #[test]
 fn extract_empty_failure_list_keeps_intro_adjacent_and_pagination_visible() {

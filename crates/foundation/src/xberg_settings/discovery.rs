@@ -190,7 +190,7 @@ fn installed_directory() -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-/// 优先发现便携/安装目录内的运行时；WindowsApps CLI 再读取安装器登记的目录。
+/// 优先发现安装目录内的运行时；WindowsApps CLI 再读取安装器登记的目录。
 pub fn bundled_directory() -> Result<Option<PathBuf>, String> {
     if let BundleOverride::Isolated(isolated) =
         test_bundle_override(cfg!(any(test, feature = "test-hooks")), |key| {

@@ -6,131 +6,122 @@ import { CodeAgentSharing as Sharing } from "./codeagent-sharing.slint";
 component ModelAction inherits Pill {
     in property <bool> destructive;
     foreground: root.destructive ? Design.danger-ink : Design.accent-ink;
-    height: 30px;
 }
 
 component ModelField inherits LineEdit {
     min-width: 0px;
-    height: 36px;
-    font-family: "Consolas";
-    font-size: 13px;
+    height: 32px;
+    font-size: Design.body-size;
+    horizontal-stretch: 1;
 }
 
 export component SettingsPanel inherits VerticalLayout {
     in property <int> confirm-kind;
-    property <bool> editable: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
+    property <bool> editable: Sharing.ready && !Sharing.busy;
     property <bool> limits-feedback <=> Sharing.limits-feedback;
     in property <bool> compact;
-    spacing: root.compact ? 11px : 14px; vertical-stretch: 0;
+    property <length> inset: root.compact ? 12px : 16px;
+    spacing: 12px; vertical-stretch: 0;
 
     Surface { vertical-stretch: 0;
-        VerticalLayout { padding: root.compact ? 14px : 18px; padding-bottom: root.compact ? 14px : 18px;
-            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
-            spacing: root.compact ? 8px : 12px;
-            Label { text: "共享限制"; height: 25px; vertical-alignment: center; font-size: 16px; font-weight: 600; }
-            HorizontalLayout { spacing: 20px; min-height: root.compact ? 94px : 90px; cross-axis-alignment: start;
-                VerticalLayout { spacing: 6px; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
-                    Label { text: "最大共享并发数"; color: Design.text-muted; min-height: 20px; }
-                    HorizontalLayout {
-                        Field {
-                            width: 104px; text <=> Sharing.capacity; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                            accessible-label: "最大共享并发数";
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    Muted { min-height: 19px; text: "默认 3，可调低以预留直连并发。"; }
+        VerticalLayout { padding: root.inset; spacing: 8px;
+            Label { text: "共享限制"; font-size: Design.section-size; font-weight: 600; }
+            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                    Label { text: "最大共享并发数"; }
+                    Muted { text: "默认 3，可调低以预留直连并发。"; }
                 }
-                VerticalLayout { spacing: 6px; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
-                    Label { text: "每日共享 Token 上限"; color: Design.text-muted; min-height: 20px; }
-                    Field {
-                        text <=> Sharing.limit; placeholder-text: "留空即不限额";
-                        enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy; min-width: 0px;
-                        accessible-label: "每日共享 Token 上限";
-                    }
+                Field {
+                    width: 168px; height: 32px; text <=> Sharing.capacity; enabled: root.confirm-kind == 0 && root.editable;
+                    accessible-label: "最大共享并发数"; right-align: true;
+                }
+            }
+            Rectangle { height: 1px; background: Design.line-soft; }
+            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                    Label { text: "每日共享 Token 上限"; }
                     if Sharing.limit != "": Muted { text: "在途请求可能使当日用量超过上限。"; }
+                }
+                Field {
+                    width: 168px; height: 32px; text <=> Sharing.limit; placeholder-text: "留空即不限额";
+                    enabled: root.confirm-kind == 0 && root.editable; accessible-label: "每日共享 Token 上限";
                 }
             }
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 if root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; horizontal-stretch: 1; }
                 if !root.limits-feedback || !Sharing.failed: Rectangle { horizontal-stretch: 1; }
                 AppButton {
-                    text: "保存限制"; primary: true; height: 34px; inset: 11px; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                    clicked => { if (root.editable) { root.limits-feedback = true; Sharing.save-limits(); } }
+                    text: "保存限制"; primary: true; small: true; height: 32px; inset: 12px; enabled: root.confirm-kind == 0 && root.editable;
+                    clicked => { root.limits-feedback = true; Sharing.save-limits(); }
                 }
             }
         }
     }
 
     Surface { vertical-stretch: 0;
-        VerticalLayout { padding: root.compact ? 14px : 18px; padding-bottom: root.compact ? 13px : 17px;
-            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
-            spacing: root.compact ? 9px : 11px;
+        VerticalLayout { padding: root.inset; spacing: 8px;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                Label { text: "模型管理"; font-size: 16px; font-weight: 600; horizontal-stretch: 1; }
-                ModelAction { text: "恢复默认列表"; width: 88px; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
+                Label { text: "模型管理"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+                AppButton { text: "恢复默认列表"; small: true; height: 32px; enabled: root.confirm-kind == 0 && root.editable;
                     clicked => { root.limits-feedback = false; Sharing.restore-models(); }
-                }
-            }
-            if !root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; }
-            if Sharing.models.length > 0: Rectangle {
-                border-width: 1px; border-color: Design.line; border-radius: 7px;
-                VerticalLayout {
-                    for name[index] in Sharing.models: VerticalLayout {
-                        if index > 0: Rectangle { height: 1px; background: Design.line-soft; }
-                        HorizontalLayout { padding-left: 10px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px;
-                            spacing: 8px; cross-axis-alignment: center; min-height: 49px;
-                            if Sharing.edit-index == index: ModelField {
-                                text <=> Sharing.edit-model; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                                accessible-label: "修改模型名称";
-                                init => { if (root.editable) { self.focus(); } }
-                                accepted(_value) => { if (root.editable) { root.limits-feedback = false; Sharing.rename-model(); } }
-                            }
-                            if Sharing.edit-index == index: AppButton {
-                                text: "保存"; small: true; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                                clicked => { if (root.editable) { root.limits-feedback = false; Sharing.rename-model(); } }
-                            }
-                            if Sharing.edit-index == index: AppButton {
-                                text: "取消"; small: true; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                                clicked => { if (root.editable) { Sharing.edit-selected(-1); } }
-                            }
-                            if Sharing.edit-index != index: Label {
-                                text: name; font-family: "Consolas"; min-width: 0px;
-                                horizontal-stretch: 1; wrap: char-wrap;
-                            }
-                            if Sharing.edit-index != index && Sharing.default-index == index: Rectangle {
-                                width: 40px; height: 26px;
-                                Rectangle {
-                                    width: 40px; height: 22px; border-radius: 5px;
-                                    background: Design.accent-soft;
-                                    Label { text: "默认"; font-size: 12px; color: Design.accent-ink;
-                                        width: 100%; height: 100%; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                            }
-                            if Sharing.edit-index != index && Sharing.default-index != index: ModelAction {
-                                text: "设为默认"; width: 60px; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                                clicked => { root.limits-feedback = false; Sharing.set-default(index); }
-                            }
-                            if Sharing.edit-index != index: ModelAction {
-                                text: "修改"; width: 34px; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                                clicked => { Sharing.edit-selected(index); }
-                            }
-                            if Sharing.edit-index != index: ModelAction {
-                                text: "删除"; destructive: true; width: 34px; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy && Sharing.models.length > 1;
-                                clicked => { root.limits-feedback = false; Sharing.remove-model(index); }
-                            }
-                        }
-                    }
                 }
             }
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 ModelField {
-                    text <=> Sharing.new-model; placeholder-text: "输入模型名称"; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
+                    text <=> Sharing.new-model; placeholder-text: "输入模型名称"; enabled: root.confirm-kind == 0 && root.editable;
                     accessible-label: "新模型名称";
-                    accepted(_value) => { if (root.editable) { root.limits-feedback = false; Sharing.add-model(); } }
+                    accepted(_value) => { if (root.confirm-kind == 0 && root.editable) { root.limits-feedback = false; Sharing.add-model(); } }
                 }
                 AppButton {
-                    text: "添加"; icon: 19; inset: 8px; enabled: root.confirm-kind == 0 && Sharing.ready && !Sharing.busy;
-                    clicked => { if (root.editable) { root.limits-feedback = false; Sharing.add-model(); } }
+                    text: "添加"; icon: 19; small: true; height: 32px; inset: 8px; enabled: root.confirm-kind == 0 && root.editable;
+                    clicked => { root.limits-feedback = false; Sharing.add-model(); }
+                }
+            }
+            if !root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; }
+            if Sharing.models.length > 0: VerticalLayout {
+                Rectangle { height: 32px; background: Design.inset; border-radius: Design.control-radius;
+                    HorizontalLayout { padding-left: 8px; padding-right: 8px; cross-axis-alignment: center;
+                        Label { text: "模型名称"; color: Design.text-muted; font-weight: 600; horizontal-stretch: 1; }
+                        Label { text: "操作"; color: Design.text-muted; font-weight: 600; width: 164px; horizontal-alignment: center; }
+                    }
+                }
+                for name[index] in Sharing.models: VerticalLayout {
+                    HorizontalLayout { padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
+                        spacing: 8px; cross-axis-alignment: center; min-height: 40px;
+                        if Sharing.edit-index == index: ModelField {
+                            text <=> Sharing.edit-model; enabled: root.confirm-kind == 0 && root.editable;
+                            accessible-label: "修改模型名称";
+                            init => { if (root.confirm-kind == 0 && root.editable) { self.focus(); } }
+                            accepted(_value) => { if (root.confirm-kind == 0 && root.editable) { root.limits-feedback = false; Sharing.rename-model(); } }
+                        }
+                        if Sharing.edit-index == index: AppButton {
+                            text: "保存"; small: true; primary: true; height: 32px; enabled: root.confirm-kind == 0 && root.editable;
+                            clicked => { root.limits-feedback = false; Sharing.rename-model(); }
+                        }
+                        if Sharing.edit-index == index: AppButton {
+                            text: "取消"; small: true; height: 32px; enabled: root.confirm-kind == 0 && root.editable;
+                            clicked => { Sharing.edit-selected(-1); }
+                        }
+                        if Sharing.edit-index != index: Label {
+                            text: name; min-width: 0px; horizontal-stretch: 1; wrap: char-wrap;
+                        }
+                        if Sharing.edit-index != index && Sharing.default-index == index: Label {
+                            text: "默认"; color: Design.text-muted; width: 68px; horizontal-alignment: center;
+                        }
+                        if Sharing.edit-index != index && Sharing.default-index != index: ModelAction {
+                            text: "设为默认"; width: 68px; enabled: root.confirm-kind == 0 && root.editable;
+                            clicked => { root.limits-feedback = false; Sharing.set-default(index); }
+                        }
+                        if Sharing.edit-index != index: ModelAction {
+                            text: "修改"; width: 40px; enabled: root.confirm-kind == 0 && root.editable;
+                            clicked => { Sharing.edit-selected(index); }
+                        }
+                        if Sharing.edit-index != index: ModelAction {
+                            text: "删除"; destructive: true; width: 40px; enabled: root.confirm-kind == 0 && root.editable && Sharing.models.length > 1;
+                            clicked => { root.limits-feedback = false; Sharing.remove-model(index); }
+                        }
+                    }
+                    Rectangle { height: 1px; background: Design.line-soft; }
                 }
             }
         }

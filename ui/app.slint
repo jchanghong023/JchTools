@@ -21,6 +21,27 @@ import { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow }
 export { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 import { Label, Muted, Surface, BrandBadge, Ico, Dot, NavItem, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
 
+component MessageBar inherits Rectangle {
+    in property <bool> error;
+    in property <string> message;
+    in property <bool> enabled;
+    callback dismissed();
+    min-height: 40px;
+    vertical-stretch: 0;
+    border-radius: Design.control-radius;
+    background: root.error ? Design.danger-bg : Design.info-bg;
+    border-width: 1px;
+    border-color: root.error ? Design.danger-line : Design.info-line;
+    HorizontalLayout {
+        padding: 8px; padding-left: 12px; padding-right: 10px;
+        spacing: 12px; cross-axis-alignment: center;
+        Ico { kind: root.error ? 22 : 1; tint: root.error ? Design.danger : Design.accent; width: 18px; height: 18px; }
+        Text { text: root.message; wrap: word-wrap; color: root.error ? Design.danger-ink : Design.accent-ink;
+            horizontal-stretch: 1; vertical-alignment: center; }
+        AppButton { text: "关闭"; small: true; enabled: root.enabled; clicked => { root.dismissed(); } }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "秒启工具箱";
     icon: @image-url("../resources/app-icon.png");
@@ -30,7 +51,7 @@ export component AppWindow inherits Window {
     min-width: 960px; min-height: 620px;
     background: Design.canvas;
     default-font-family: "Microsoft YaHei UI";
-    default-font-size: 13px;
+    default-font-size: Design.body-size;
     in-out property <string> directory;
     in-out property <int> screen: 0;
     in-out property <int> panel: 0;
@@ -57,7 +78,7 @@ export component AppWindow inherits Window {
     in-out property <bool> plan-prev-enabled: false;
     in-out property <bool> plan-next-enabled: false;
     in property <string> app-version;
-    in-out property <int> theme: 0;
+    in-out property <int> theme: 1;
     in-out property <[RuleRow]> rules;
     in-out property <[PlanRow]> plans;
     in-out property <[ToolRow]> tools;
@@ -294,8 +315,8 @@ export component AppWindow inherits Window {
 
     // 主题：0 跟随系统，1 浅色，2 深色；自绘配色与控件配色保持一致
     function apply-theme() {
-        Palette.color-scheme = root.theme == 1 ? ColorScheme.light : root.theme == 2 ? ColorScheme.dark : ColorScheme.unknown;
         Design.dark = root.theme == 2 || (root.theme == 0 && root.system-dark);
+        Palette.color-scheme = Design.dark ? ColorScheme.dark : ColorScheme.light;
     }
     init => { root.apply-theme(); }
     changed theme => { root.apply-theme(); }
@@ -320,7 +341,7 @@ export component AppWindow inherits Window {
     }
     changed panel => { root.log-expanded = false; root.pump-state-changed(); }
 
-    // 页面标题（标题栏文档位与页头共用同一映射）
+    // 页头与展开日志共用标题。
     function screen-title() -> string {
         return root.screen == 0 ? "目录整理" : root.screen == 2 ? "递归解压"
             : root.screen == 3 ? "MD 整理" : root.screen == 4 ? "Git 工具" : root.screen == 5 ? "转 Markdown" : root.screen == 6 ? "截图 OCR" : root.screen == 7 ? "设置" : root.screen == 8 ? "CodeAgent" : root.screen == 9 ? "定时任务" : root.screen == 10 ? "系统压力记录" : root.screen == 11 ? "会议预约" : "关于";
@@ -335,14 +356,14 @@ export component AppWindow inherits Window {
         if (id == "snap-ocr") { return 6; }
         if (id == "codeagent") { return 7; }
         if (id == "scheduled-tasks") { return 14; }
-        if (id == "meeting-booking") { return 14; }
+        if (id == "meeting-booking") { return 21; }
         if (id == "system-pressure") { return 15; }
         return 0;
     }
 
     // 无系统标题栏：顶部条带负责拖动与窗口按钮，其余内容与普通窗口一致
     TouchArea {
-        x: 0; y: 0; width: parent.width; height: 46px;
+        x: 0; y: 0; width: 100%; height: 46px;
         accessible-role: button;
         accessible-label: "窗口标题栏：拖动移动窗口，双击切换最大化";
         accessible-action-default => { root.maximized = !root.maximized; }
@@ -353,31 +374,34 @@ export component AppWindow inherits Window {
         moved => { root.window-drag-move(self.mouse-x, self.mouse-y); }
     }
 
+    // 工作区只画左上角和内侧两条边，不改变页面布局或滚动范围。
+    Rectangle {
+        x: root.rail-width; y: title-bar.height;
+        width: title-bar.width - self.x + 1px; height: root.height - self.y + 1px;
+        background: Design.workspace;
+        border-top-left-radius: Design.panel-radius;
+        border-width: 1px; border-color: Design.workspace-edge;
+    }
     VerticalLayout {
-        // ===== 标题栏（46px）：品牌 + 产品名 + 当前工具；右侧窗口按钮见文件末尾覆盖层 =====
-        Rectangle {
+        // 标题栏与导航共用底色，当前工具由选中行和页头标识。
+        title-bar := Rectangle {
             height: 46px;
             background: Design.rail;
             HorizontalLayout {
                 padding-left: 16px;
                 spacing: 10px;
                 cross-axis-alignment: center;
-                BrandBadge {}
-                Text { text: "秒启工具箱"; font-size: 13px; font-weight: 600; color: Design.ink; vertical-alignment: center; horizontal-stretch: 0; }
-                Rectangle { width: 1px; height: 14px; background: Design.line-strong; }
-                Text { text: root.screen-title(); font-size: 11.5px; color: Design.muted-2; vertical-alignment: center; overflow: elide; horizontal-stretch: 0; }
-                Rectangle { horizontal-stretch: 1;}
+                BrandBadge { width: 20px; height: 20px; }
+                Text { text: "秒启工具箱"; font-size: Design.subtitle-size; color: Design.ink; vertical-alignment: center; }
             }
-            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Design.line; }
         }
         HorizontalLayout {
             // 搜索固定在顶端，工具列表独立滚动，设置与关于始终可达。
             Rectangle {
                 width: root.rail-width;
                 background: Design.rail;
-                Rectangle { x: parent.width - 1px; width: 1px; height: parent.height; background: Design.line; }
                 VerticalLayout {
-                    padding: 12px; padding-bottom: 14px; spacing: 4px;
+                    padding: 8px; padding-top: 12px; padding-bottom: 12px; spacing: 4px;
                     if root.tool-count > 5: Field {
                         height: 32px; icon: 8;
                         placeholder-text: "搜索工具";
@@ -385,16 +409,12 @@ export component AppWindow inherits Window {
                         enabled: root.confirm-kind == 0;
                         edited(value) => { root.search-tools(value); }
                     }
-                    Rectangle { height: 10px;}
-                    HorizontalLayout { padding-left: 10px; padding-right: 10px;
-                        Text { text: "工作台"; font-size: 12px; font-weight: 600; color: Design.muted-2; }
-                    }
-                    Rectangle { height: 4px;}
+                    Rectangle { height: 8px; }
                     tool-scroll := ScrollView {
                         vertical-stretch: 1;
                         content-width: self.visible-width;
                         VerticalLayout {
-                            width: tool-scroll.visible-width; spacing: root.compact-rail ? 2px : 4px;
+                            width: tool-scroll.visible-width; spacing: 4px;
                             for tool in root.tools: NavItem {
                                 height: root.compact-rail ? 32px : 36px;
                                 text: tool.name;
@@ -417,14 +437,6 @@ export component AppWindow inherits Window {
                     Rectangle { height: 1px; background: Design.line; }
                     NavItem { text: "设置"; icon: 13; active: root.screen == 7; enabled: root.confirm-kind == 0; clicked => { root.navigation(7); } }
                     NavItem { text: "关于"; icon: 1; active: root.screen == 1; enabled: root.confirm-kind == 0; clicked => { root.navigation(1); } }
-                    Rectangle { height: 1px; background: Design.line; }
-                    HorizontalLayout {
-                        padding-top: 10px; padding-bottom: 2px; spacing: 6px;
-                        alignment: center; cross-axis-alignment: center;
-                        Ico { kind: 20; tint: Design.muted-2; width: 14px; height: 14px; }
-                        Text { text: "最快启动速度 · 最少资源占用"; font-size: 12px; color: Design.muted-2;
-                            wrap: word-wrap; vertical-alignment: center; }
-                    }
                 }
             }
             // ===== 内容区 =====
@@ -434,18 +446,17 @@ export component AppWindow inherits Window {
                 padding-top: root.screen == 8 ? 0px : 12px; padding-bottom: root.screen == 8 ? 0px : 12px;
                 spacing: 8px;
                 // 标题与说明分层，长说明只在自己的区域省略，不挤压入口按钮。
-                if root.screen != 8: HorizontalLayout { height: 44px; spacing: 16px; cross-axis-alignment: center;
-                    VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                if root.screen != 8 && root.screen != 9: HorizontalLayout { height: 44px; spacing: 16px; cross-axis-alignment: center;
+                    VerticalLayout { spacing: 2px; horizontal-stretch: 1;
                         Label { text: root.screen == 1 ? "关于秒启工具箱" : root.screen-title();
-                            font-size: 22px; font-weight: 700; vertical-alignment: center; }
-                        Muted { text: root.screen == 0 ? "先预览去重、归类与清理计划，确认后再执行。不解压文件。"
+                            font-size: Design.page-title-size; font-weight: 600; vertical-alignment: center; }
+                        Muted { font-size: Design.subtitle-size; text: root.screen == 0 ? "先预览去重、归类与清理计划，确认后再执行。不解压文件。"
                             : root.screen == 2 ? "完整解压后永久删除原包及分卷（不可恢复）。失败或未完全解开的包会保留。"
                             : root.screen == 3 ? "合并或拆分 Markdown 文件，保留原文件。"
                             : root.screen == 4 ? "逐文件提交并推送；冲突即停，失败无限重试（可停止）。"
                             : root.screen == 5 ? "将文档、图片和媒体转为 Markdown，保留目录层级或平铺输出。"
                             : root.screen == 6 ? "热键截图与识别由独立后台运行，关闭窗口不影响托盘和热键。"
                             : root.screen == 7 ? "管理 W3 账号、共享组件与后台服务。"
-                            : root.screen == 9 ? "按分钟或小时定期执行本地命令，关闭窗口后仍会运行。"
                             : root.screen == 11 ? "按时寻找会议室，预约成功后自动停止。关闭窗口不影响已启动的预约。"
                             : root.screen == 10 ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
                             : "版本信息、外观与开源许可";
@@ -455,27 +466,13 @@ export component AppWindow inherits Window {
                     if root.screen == 5: AppButton { text: "前往设置"; small: true;
                         enabled: root.confirm-kind == 0; clicked => { root.navigation(7); } }
                 }
-                // 长错误按完整正文换行，允许横幅随内容增高，避免关键处置指引被单行省略。
-                if root.error-text != "": Rectangle {
-                    min-height: 40px; border-radius: 8px; vertical-stretch: 0;
-                    background: Design.danger-bg;
-                    border-width: 1px; border-color: Design.danger-line;
-                    HorizontalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 14px; padding-right: 10px; spacing: 12px; cross-axis-alignment: center;
-                        Rectangle { width: 4px; height: 20px; border-radius: 2px; background: Design.danger; vertical-stretch: 0; }
-                        Text { text: root.error-text; wrap: word-wrap; color: Design.danger-ink; horizontal-stretch: 1; vertical-alignment: center; }
-                        AppButton { text: "关闭"; small: true; enabled: root.confirm-kind == 0; clicked => { root.error-text = ""; } }
-                    }
+                if root.error-text != "": MessageBar {
+                    error: true; message: root.error-text; enabled: root.confirm-kind == 0;
+                    dismissed => { root.error-text = ""; }
                 }
-                // 成功/中性提示与错误分开：复制完成这类消息不再用红色错误样式。
-                if root.notice-text != "": Rectangle {
-                    min-height: 40px; border-radius: 8px; vertical-stretch: 0;
-                    background: Design.info-bg;
-                    border-width: 1px; border-color: Design.info-line;
-                    HorizontalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 14px; padding-right: 10px; spacing: 12px; cross-axis-alignment: center;
-                        Rectangle { width: 4px; height: 20px; border-radius: 2px; background: Design.accent; vertical-stretch: 0; }
-                        Text { text: root.notice-text; wrap: word-wrap; color: Design.accent-ink; horizontal-stretch: 1; vertical-alignment: center; }
-                        AppButton { text: "关闭"; small: true; enabled: root.confirm-kind == 0; clicked => { root.notice-text = ""; } }
-                    }
+                if root.notice-text != "": MessageBar {
+                    message: root.notice-text; enabled: root.confirm-kind == 0;
+                    dismissed => { root.notice-text = ""; }
                 }
                 // ============ 目录整理 ============
 if root.screen == 0: OrganizerPage {
@@ -709,6 +706,7 @@ if root.screen == 4: GitPage {
                 }
                 // ============ CodeAgent ============
                 if root.screen == 8: CodeAgentPage {
+                    compact: root.width - root.rail-width <= 784px;
                     codeagent-check-failed: root.codeagent-check-failed;
                     codeagent-effective-interval: root.codeagent-effective-interval;
                     codeagent-interval <=> root.codeagent-interval;
@@ -725,6 +723,8 @@ if root.screen == 4: GitPage {
                 }
                 // ============ 定时任务 ============
                 if root.screen == 9: ScheduledTasksPage {
+                    page-title: root.screen-title();
+                    busy: root.busy;
                     confirm-kind: root.confirm-kind;
                     scheduled-rows: root.scheduled-rows;
                     scheduled-runs: root.scheduled-runs;
@@ -763,7 +763,7 @@ if root.screen == 4: GitPage {
                     scheduled-export-log => root.scheduled-export-log();
                 }
                 // ============ 系统压力记录 ============
-                if root.screen == 11: MeetingPage { confirm-kind: root.confirm-kind; allowed: root.confirm-kind == 0; settings => { root.navigation(7); } }
+                if root.screen == 11: MeetingPage { confirm-kind: root.confirm-kind; settings => { root.navigation(7); } }
                 if root.screen == 10: SystemPressurePage {
                     confirm-kind: root.confirm-kind;
                     system-pressure-running: root.system-pressure-running;
@@ -813,24 +813,28 @@ if root.screen == 1: AboutPage {
     if root.confirm-kind != 0: Rectangle {
         background: Design.scrim;
         TouchArea { }
-        // 风险提示不随详情滚动；保持 620×335 及底部操作区位置不变。
-        Surface { width: 620px; height: 335px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; pop: true;
+        // 风险提示紧邻确认操作，不随详情滚动。停止任务不需要勾选，使用紧凑布局。
+        Surface { width: 620px; height: root.confirm-kind == 3 ? 256px : 335px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; pop: true;
             background: Design.card;
-            VerticalLayout { padding-left: 24px; padding-right: 24px; padding-top: 10px; padding-bottom: 24px; spacing: 8px;
+            Rectangle {
+                y: parent.height - self.height; height: 76px; width: 100%;
+                background: Design.canvas;
+                border-bottom-left-radius: Design.panel-radius;
+                border-bottom-right-radius: Design.panel-radius;
+                Rectangle { y: 0px; height: 1px; background: Design.line; }
+            }
+            VerticalLayout { padding-left: 24px; padding-right: 24px; padding-top: 20px; padding-bottom: 24px; spacing: 12px;
                 VerticalLayout { vertical-stretch: 1; spacing: 8px;
-                    HorizontalLayout { spacing: 12px; vertical-stretch: 0;
-                        Label { text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; font-size: 20px; font-weight: 700; vertical-alignment: center; }
-                        // 清点中及零发现都不允许执行，不把未发现的压缩包误报为待删除。
-                        if root.confirm-kind != 1 || !root.confirm-pending: Label {
-                            text: root.confirm-kind == 1 ? "完整解压后将永久删除原包及分卷"
-                                : root.confirm-kind == 2 ? "删除不经回收站，无法恢复"
-                                : root.confirm-kind == 3 ? "已完成的操作不会自动回滚"
-                                : "覆盖后无法恢复原内容";
-                            color: Design.danger-ink; font-weight: 600;
-                            horizontal-alignment: right; vertical-alignment: center;
-                        }
-                    }
+                    Label { vertical-stretch: 0; text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; font-size: Design.title-size; font-weight: 600; vertical-alignment: center; }
                     TextEdit { text: root.confirm-text; read-only: true; vertical-stretch: 1; }
+                    // 清点中及零发现都不允许执行，不把未发现的压缩包误报为待删除。
+                    if root.confirm-kind != 1 || !root.confirm-pending: Label {
+                        text: root.confirm-kind == 1 ? "完整解压后将永久删除原包及分卷"
+                            : root.confirm-kind == 2 ? "删除不经回收站，无法恢复"
+                            : root.confirm-kind == 3 ? "已完成的操作不会自动回滚"
+                            : "覆盖后无法恢复原内容";
+                        color: Design.danger-ink; font-weight: 600; vertical-stretch: 0;
+                    }
                 }
                 // 关闭确认不处理目录文件，不需要确认勾选；解压按 X-05 只删完整成功的原包及分卷，
                 // 且 S-02 要求破坏性确认明确告知不可恢复——文案必须说清「永久删除」。
@@ -839,10 +843,10 @@ if root.screen == 1: AboutPage {
                 if root.confirm-kind == 2: Check { text: "我已确认目录、规则及可能的永久删除行为（不可恢复）"; checked <=> root.acknowledge; }
                 // M-07/M-11：MD 合并/拆分的输出冲突确认（不静默覆盖）
                 if root.confirm-kind == 4: Check { text: "我已确认覆盖已存在的输出文件（原内容将被替换，不可恢复）"; checked <=> root.acknowledge; }
-                HorizontalLayout { spacing: 10px;
+                HorizontalLayout { spacing: 8px; padding-top: 8px;
                     Rectangle { horizontal-stretch: 1;}
-                    AppButton { text: "返回检查"; clicked => { root.confirm-kind = 0; root.acknowledge = false; root.confirm-pending = false; } }
-                    AppButton { text: root.confirm-kind == 3 ? "停止并关闭" : "确认"; primary: true;
+                    AppButton { text: "返回检查"; width: 96px; clicked => { root.confirm-kind = 0; root.acknowledge = false; root.confirm-pending = false; } }
+                    AppButton { text: root.confirm-kind == 3 ? "停止并关闭" : "确认"; width: 96px; inset: 12px; primary: true;
                         enabled: root.confirm-kind == 3 || (root.acknowledge && !root.confirm-pending);
                         clicked => { root.confirmed(root.confirm-kind); root.confirm-kind = 0; root.acknowledge = false; root.confirm-pending = false; } }
                 }

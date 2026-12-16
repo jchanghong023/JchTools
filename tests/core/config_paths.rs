@@ -1,9 +1,17 @@
 use super::*;
 
-// 覆盖 S-02
+// 覆盖 S-02、P-04：没有主题字段的旧配置采用浅色，已有选择原样保留。
 #[test]
 fn defaults_valid_and_roundtrip() {
     let cfg = Config::default();
+    assert_eq!(Config::from_json_text("{}").unwrap().theme, "light");
+    for mode in ["light", "dark", "system"] {
+        let old = serde_json::json!({ "theme": mode });
+        assert_eq!(
+            Config::from_json_text(&old.to_string()).unwrap().theme,
+            mode
+        );
+    }
     cfg.validate_organizer().unwrap();
     cfg.validate_extract().unwrap();
     let text = serde_json::to_string(&cfg).unwrap();

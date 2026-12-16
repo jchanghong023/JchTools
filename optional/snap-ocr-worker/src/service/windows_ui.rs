@@ -452,6 +452,7 @@ impl Service {
             window.set_autostart_enabled(enabled);
             window.set_recognizing(self.phase != ActivityPhase::Idle);
             window.set_model_loading(self.model == ModelState::Loading);
+            window.set_model_failed(self.model == ModelState::Error);
             window.set_needs_initialization(matches!(
                 self.model,
                 ModelState::Uninitialized | ModelState::Error
@@ -490,6 +491,7 @@ impl Service {
                 }
                 status.push_str("正在框选");
             }
+            window.set_status_error(self.model_error.is_some() || corrupt);
             window.set_status_message(status.into());
         }
     }

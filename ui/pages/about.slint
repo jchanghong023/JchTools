@@ -1,7 +1,7 @@
 // 关于页（U 分区）：版本、外观、许可与 AboutSlint。
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, BrandBadge, Pill } from "../widgets.slint";
-import { AboutSlint, ScrollView } from "std-widgets.slint";
+import { Label, Muted, Surface, BrandBadge } from "../widgets.slint";
+import { AboutSlint, ComboBox, ScrollView } from "std-widgets.slint";
 
 export component AboutPage inherits ScrollView {
     in property <string> app-version;
@@ -13,64 +13,79 @@ export component AboutPage inherits ScrollView {
     content-width: root.visible-width;
     VerticalLayout {
         width: min(root.visible-width, 900px);
-        spacing: 14px;
-        Surface { vertical-stretch: 0;
-            VerticalLayout { padding: 20px; spacing: 12px;
-                HorizontalLayout { spacing: 16px; cross-axis-alignment: center;
-                    BrandBadge { width: 64px; height: 64px; }
-                    VerticalLayout { spacing: 4px;
-                        HorizontalLayout { spacing: 12px; alignment: start; cross-axis-alignment: center;
-                            Label { text: "秒启工具箱"; font-size: 26px; font-weight: 700; }
-                            Muted { text: "版本 " + root.app-version; font-size: 14px; }
-                        }
-                        Label { text: "适用于 Windows 的桌面应用"; }
-                        Label {
-                            text: "本项目的目标是以最少的资源占用，实现最快的启动速度。";
-                            wrap: word-wrap;
-                        }
+        padding-right: 12px;
+        padding-bottom: 20px;
+        spacing: 12px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            vertical-stretch: 0;
+            cross-axis-alignment: center;
+            BrandBadge { width: 48px; height: 48px; }
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1;
+                Label { text: "秒启工具箱"; font-size: Design.title-size; font-weight: 600; }
+                Muted { text: "版本 " + root.app-version; }
+            }
+        }
+
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Label { text: "适用于 Windows 的桌面应用"; font-size: Design.section-size; font-weight: 600; }
+                    Label { text: "本项目的目标是以最少的资源占用，实现最快的启动速度。"; wrap: word-wrap; }
+                    Label {
+                        text: "递归解压、目录整理、MD 整理、转 Markdown、Git 工具、截图 OCR、CodeAgent、定时任务、系统压力记录、会议预约";
+                        wrap: word-wrap;
+                    }
+                    Muted {
+                        text: "本地处理不会上传文件。Git 推送、可选组件下载及 CodeAgent 在线功能会使用网络。应用自身下载优先使用 Windows 系统代理，代理连接失败后仅直连重试一次。";
                     }
                 }
+
                 Rectangle { height: 1px; background: Design.line-soft; }
-                Label {
-                    text: "递归解压、目录整理、MD 整理、转 Markdown、Git 工具、截图 OCR、CodeAgent、定时任务、系统压力记录、会议预约";
-                    wrap: word-wrap;
-                }
-                Muted {
-                    text: "本地处理不会上传文件。Git 推送、可选组件下载及 CodeAgent 在线功能会使用网络。应用自身下载优先使用 Windows 系统代理，代理连接失败后仅直连重试一次。";
-                }
-            }
-        }
-        Surface { vertical-stretch: 0;
-            HorizontalLayout { padding: 20px; spacing: 16px; cross-axis-alignment: center;
-                VerticalLayout { spacing: 6px; horizontal-stretch: 1;
-                    Label { text: "外观"; font-weight: 600; font-size: 15px; }
-                    Muted { text: "立即生效，不影响整理规则和已生成的计划。"; }
-                }
-                Rectangle {
-                    height: 40px; width: 324px; border-radius: 9px;
-                    background: Design.inset;
-                    border-width: 1px;
-                    border-color: Design.line;
-                    HorizontalLayout { padding: 4px; spacing: 2px;
-                        for item[index] in ["跟随系统", "浅色", "深色"]: Pill {
-                            text: item; active: theme == index; width: 104px; height: 32px;
-                            enabled: confirm-kind == 0;
-                            clicked => { select-theme(index); }
-                        }
+
+                HorizontalLayout {
+                    spacing: 16px;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Label { text: "外观"; font-size: Design.section-size; font-weight: 600; }
+                        Muted { text: "立即生效，不影响整理规则和已生成的计划。"; }
+                    }
+                    theme-choice := ComboBox {
+                        accessible-label: "外观";
+                        width: 156px;
+                        model: ["跟随系统", "浅色", "深色"];
+                        current-index: root.theme;
+                        enabled: root.confirm-kind == 0;
+                        selected(_) => { root.select-theme(self.current-index); }
                     }
                 }
             }
         }
-        HorizontalLayout { padding-left: 20px; spacing: 20px; vertical-stretch: 0; cross-axis-alignment: center;
-            VerticalLayout { spacing: 8px; horizontal-stretch: 1;
-                Label { text: "技术与许可"; font-size: 15px; font-weight: 600; }
+
+        HorizontalLayout {
+            padding-left: 16px;
+            spacing: 16px;
+            vertical-stretch: 0;
+            cross-axis-alignment: center;
+            VerticalLayout {
+                spacing: 4px;
+                horizontal-stretch: 1;
+                Label { text: "技术与许可"; font-size: Design.section-size; font-weight: 600; }
                 Muted { text: "Rust + Slint · 独立整理引擎 · SQLite 磁盘索引"; }
                 Muted { text: "本项目原创代码采用 MIT 许可。Slint 使用桌面 Royalty-free 许可。"; }
-                Muted { text: "随包提供完整 7-Zip、许可证及对应源码，遵循 LGPL / BSD 许可和 unRAR 限制。"; }
+                Muted { text: "随包提供完整 7-Zip、许可证及对应源码，\n遵循 LGPL / BSD 许可和 unRAR 限制。"; }
             }
             // 为原生署名组件保留徽标、版本及网址的完整空间。
-            AboutSlint { width: 320px; height: 180px; }
+            AboutSlint { width: 228px; height: 148px; }
         }
-        Rectangle { vertical-stretch: 1;}
     }
 }

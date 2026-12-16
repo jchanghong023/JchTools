@@ -492,9 +492,3 @@ def run_full_coverage(  # noqa: PLR0913 - 门级和测试环境必须独立于�
         return
     package = next(stage for stage in plan if stage.name == "package")
     _ = run.run([package])
-    if shutil.which("ISCC.exe") is None and not any(
-        (Path(os.environ.get(key, "")) / "Inno Setup 6/ISCC.exe").is_file()
-        for key in ("PROGRAMFILES", "PROGRAMFILES(X86)")
-    ):
-        detail = "ISCC 不可用；便携 ZIP 不能代替安装包验证。"
-        results.append(Result("installer-environment", "UNVERIFIED", detail))

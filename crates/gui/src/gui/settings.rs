@@ -296,7 +296,7 @@ pub(super) fn wire_settings(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Ev
             return;
         }
         if action == "download" && !ui.get_convert_runtime_confirmed() {
-            ui.set_settings_status("未找到共享运行目录，请先修复安装包或重新解包".into());
+            ui.set_settings_status("未找到共享运行目录，请使用安装包修复或重装".into());
             return;
         }
         let generation = begin_settings(&ui, &state);

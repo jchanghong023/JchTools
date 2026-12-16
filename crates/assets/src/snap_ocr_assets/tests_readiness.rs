@@ -265,7 +265,7 @@ fn worker_readiness_rejects_corrupted_bundled_worker() {
         .expect("完好的 bundled worker 必须通过就绪检查");
 }
 
-// O-09：发布 profile 开启 debug-assertions，用户可将便携包解压到任意
+// O-09：发布 profile 开启 debug-assertions，用户可将程序安装到任意
 // target/debug 目录；目录拼写不能授权执行摘要不符的随包 worker。
 #[test]
 fn review_f31_release_worker_integrity_is_not_bypassed_by_target_debug_directory() {

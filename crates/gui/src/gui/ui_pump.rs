@@ -800,7 +800,7 @@ impl UiPump {
             value["status"]
                 .as_str()
                 .unwrap_or(if active.is_empty() {
-                    "未找到共享运行目录，请使用安装包修复 / 重装，或重新解包便携 ZIP"
+                    "未找到共享运行目录，请使用安装包修复或重装"
                 } else {
                     "已找到共享运行目录；音频可选资产未下载不影响文档与截图 OCR"
                 })

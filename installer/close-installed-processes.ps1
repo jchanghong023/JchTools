@@ -101,7 +101,7 @@ function Stop-ManagedService([string]$Service) {
     } finally { $controller.Dispose() }
 }
 
-# 用户状态在安装版和便携版之间共享。仅在角色与安装镜像均匹配时发停止请求；
+# 同一用户的程序副本共享用户状态。仅在角色与安装镜像均匹配时发停止请求；
 # 同一角色如果还存在其他镜像，无法证明停止请求只会送达本安装，拒绝卸载。
 function Stop-UninstallProcesses {
     $owned = @{}
@@ -147,7 +147,7 @@ try {
     foreach ($service in @('codeagent', 'scheduled-tasks', 'system-pressure', 'meeting-booking')) {
         if (-not $services.ContainsKey($service)) { continue }
         # 只运行本次安装包的控制器，不执行可能不认识 --stop 的旧版镜像。
-        # 仅对已确认属于本次安装目标的服务发停止请求，不干扰其他便携副本。
+        # 仅对已确认属于本次安装目标的服务发停止请求，不干扰其他副本。
         Stop-ManagedService $service
     }
     # 收尾处理初次快照之后的残留客户进程；受保护服务必须已经自然退出。

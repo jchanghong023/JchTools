@@ -297,19 +297,13 @@ pub(super) fn changed(
                 Ok(()) => ui.set_error_text("".into()),
                 Err(error) => ui.set_error_text(format!("{error:#}").into()),
             }
-            // theme 是纯外观设置，不影响计划内容：不使已生成的计划失效。
-            if key != "theme" {
-                state.extract_generation += 1;
-                if ui.get_confirm_kind() == 1 {
-                    ui.set_confirm_kind(0);
-                    ui.set_confirm_pending(false);
-                }
-                refresh_scope_notice(ui, &state.config);
-                invalidate(ui, &state);
+            state.extract_generation += 1;
+            if ui.get_confirm_kind() == 1 {
+                ui.set_confirm_kind(0);
+                ui.set_confirm_pending(false);
             }
-            if key == "theme" {
-                apply_theme(ui, &state);
-            }
+            refresh_scope_notice(ui, &state.config);
+            invalidate(ui, &state);
             true
         }
         Err(error) => {

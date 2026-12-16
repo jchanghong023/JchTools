@@ -306,6 +306,11 @@ pub(super) fn run_gui(
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_initial_state");
     let isolated_test = overrides.is_some();
+    let theme_root = overrides
+        .as_ref()
+        .map_or_else(super::xberg_settings::state_dir, |options| {
+            Ok(options.state_dir.clone())
+        });
     let state = Rc::new(RefCell::new(State {
         engine_overrides: overrides,
         asset_checks: settings::AssetChecks::startup_pending(),
@@ -344,6 +349,7 @@ pub(super) fn run_gui(
         });
     }
     wire_sync(&ui, &state, &out);
+    super::theme::wire(&ui, &state, theme_root);
     wire_md_git(&ui, &state, &out);
     wire_markdown_converter(&ui, &state, &out);
     wire_snap_ocr(&ui, &state);
@@ -477,7 +483,7 @@ fn startup_entries_work_before_settings_arrive() {
             assert_eq!(ui.get_screen(), screen);
             assert_eq!(ui.get_active_tool_id(), id);
             assert_eq!(ui.get_tools().row_count(), registry::tools().len());
-            assert_eq!(ui.get_theme(), 2);
+            assert_eq!(ui.get_theme(), 1);
             assert!(app.state.borrow().snap_commands.is_none());
             assert!(!ui.get_settings_loaded());
             ui.invoke_select_tool("recursive-extract".into());

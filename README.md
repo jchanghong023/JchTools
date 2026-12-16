@@ -2,9 +2,9 @@
 
 Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图和转换文档。
 
-**[下载最新版 · 安装包 / 便携 ZIP](https://github.com/jchanghong023/JchTools/releases)**
+**[下载最新版 · Windows x64 安装包](https://github.com/jchanghong023/JchTools/releases)**
 
-安装版从开始菜单启动。便携版请完整解压，再运行 `JchTools.exe`。
+运行安装包后，从开始菜单启动秒启工具箱。无需管理员权限。
 
 ## 功能
 
@@ -32,7 +32,7 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 
 ## 从源码构建
 
-安装 Rust 1.98.1 或更新版本（Windows x64 MSVC）、Visual Studio C++ Build Tools 和 Windows SDK。运行 `cargo run --bin JchTools`。构建前可用 `scripts/fetch-7zip.ps1` 获取解压引擎。
+安装 Rust 1.98.1 或更新版本（Windows x64 MSVC）、Visual Studio C++ Build Tools 和 Windows SDK。运行 `cargo run --bin JchTools`。生成安装包还需安装 Inno Setup 6（ISCC.exe）。构建前可用 `scripts/fetch-7zip.ps1` 获取解压引擎。
 
 ## 需求与工程入口
 

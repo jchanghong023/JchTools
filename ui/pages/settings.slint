@@ -39,78 +39,170 @@ export component SettingsPage inherits ScrollView {
     callback snap-initialize();
     callback snap-retry-load();
     callback snap-save-settings();
-                    content-width: root.visible-width;
-                    VerticalLayout { width: min(root.visible-width, 980px); spacing: 12px; padding-right: 12px; padding-bottom: 12px;
-                        W3Settings { confirm-kind: root.confirm-kind; allowed: root.confirm-kind == 0; }
-                        Surface { VerticalLayout { padding: 18px; spacing: 8px;
-                            Label { text: "文档转换与文字识别"; font-size: 16px; font-weight: 600; }
-                            Label { text: "文档转换与图片 OCR：" + root.settings-document-status; wrap: word-wrap; }
-                            Label { text: "截图 OCR：" + root.settings-snapshot-status; wrap: word-wrap; }
-                            Muted { text: "两项功能共用随包提供的 Xberg 引擎，无需下载。组件缺失或不兼容时，请用安装包修复或重装，或重新解包便携 ZIP。"; }
-                            Muted { text: "当前共享目录：" + (root.convert-runtime-dir == "" ? "未找到，请修复安装包或重新解包" : root.convert-runtime-dir); }
-                            if root.settings-release != "": Muted { text: root.settings-release; }
-                        } }
-                        Surface { VerticalLayout { padding: 18px; spacing: 8px;
-                            Label { text: "音视频转写（可选）"; font-size: 16px; font-weight: 600; }
+
+    private property <bool> can-save-autostart: root.snap-connected && !root.snap-request-pending;
+
+    content-width: root.visible-width;
+    VerticalLayout {
+        width: min(root.visible-width, 980px);
+        padding-right: 12px;
+        padding-bottom: 24px;
+        spacing: 12px;
+
+        Surface {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Label { text: "文档转换与文字识别"; font-size: Design.section-size; font-weight: 600; }
+                    HorizontalLayout { spacing: 16px; cross-axis-alignment: start;
+                        Label { text: "文档转换与图片 OCR：" + root.settings-document-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                        Label { text: "截图 OCR：" + root.settings-snapshot-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                    }
+                    Muted { text: "两项功能共用随包提供的 Xberg 引擎，无需下载。组件缺失或不兼容时，请使用安装包修复或重装。"; }
+                    Muted { text: "当前共享目录：" + (root.convert-runtime-dir == "" ? "未找到，请使用安装包修复或重装" : root.convert-runtime-dir); wrap: char-wrap; }
+                    if root.settings-release != "": Muted { text: root.settings-release; }
+                }
+
+                Rectangle { height: 1px; background: Design.line-soft; }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        cross-axis-alignment: center;
+                        VerticalLayout {
+                            spacing: 4px;
+                            horizontal-stretch: 1;
+                            Label { text: "音视频转写（可选）"; font-size: Design.section-size; font-weight: 600; }
                             Label { text: "音视频转写：" + root.settings-media-status; wrap: word-wrap; }
-                            Muted { text: "FFmpeg 及配套运行库：" + root.settings-ffmpeg-status; }
-                            Muted { text: "SenseVoice / VAD 音频模型：" + root.settings-audio-model-status; }
-                            Muted { text: "仅在点击下载后补齐与当前引擎匹配的组件。不下载也能处理文档、图片和截图。下载失败或取消后可重试，已安装的有效组件会保留。"; }
-                            HorizontalLayout { spacing: 8px;
-                                AppButton { text: root.settings-audio-failed ? "重试音频资产下载" : "下载 / 补齐音频转写资产"; primary: true; enabled: root.settings-download-enabled && root.confirm-kind == 0;
-                                    clicked => { root.settings-action("download"); } }
-                                AppButton { text: "检查已安装组件"; enabled: (root.settings-loaded || root.settings-load-failed) && !root.busy && !root.convert-initializing && !root.convert-preparing && !root.convert-runtime-saving && !root.snap-initializing && root.confirm-kind == 0;
-                                    clicked => { root.settings-action("check"); } }
-                                if root.convert-initializing: AppButton { text: "取消下载"; enabled: root.confirm-kind == 0; clicked => { root.settings-action("cancel"); } }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            if root.convert-initializing || root.convert-runtime-saving: ProgressBar { progress: -1; }
-                            if root.settings-status != "": Label {
-                                text: root.settings-status; wrap: word-wrap;
-                                color: root.settings-audio-failed || root.settings-load-failed ? Design.danger-ink : Design.ink;
-                            }
-                        } }
-                        Surface { VerticalLayout { padding: 18px; spacing: 10px;
-                            Label { text: "后台与截图组件"; font-size: 16px; font-weight: 600; }
-                            Label { text: root.snap-service-status == "后台服务未连接，请查看设置页" ? "后台服务未连接，请重试后台连接。" : root.snap-service-status; wrap: word-wrap; }
-                            Label { text: root.snap-asset-status == "OCR 组件未就绪，请前往设置修复" ? "截图识别组件未就绪。请先检查组件，若文件缺失，请修复安装或重新解包。" : root.snap-asset-status;
-                                color: root.snap-asset-detail != "" ? Design.danger-ink : Design.ink; wrap: word-wrap; }
-                            if root.snap-asset-detail != "" || root.snap-error != "": snap-settings-detail := ScrollView {
-                                // 短诊断紧接恢复操作，长诊断保留完整正文并在既有上限内滚动。
-                                height: min(120px, snap-settings-detail-text.preferred-height);
-                                content-width: snap-settings-detail.visible-width;
-                                // 正文显式定位后需同步内容高度，让 Flickable 的滚动范围覆盖完整文本。
-                                content-height: snap-settings-detail-text.height;
-                                snap-settings-detail-text := Text {
-                                    x: 0px; y: 0px; width: snap-settings-detail.visible-width - 12px;
-                                    height: self.preferred-height;
-                                    text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
-                                    color: Design.text-muted; wrap: word-wrap;
-                                }
-                            }
-                            HorizontalLayout { spacing: 8px;
-                                AppButton { text: "检查 / 修复组件"; enabled: !root.snap-initializing && root.confirm-kind == 0; clicked => { root.snap-initialize(); } }
-                                AppButton { text: "重试后台连接"; enabled: !root.snap-request-pending && root.confirm-kind == 0; clicked => { root.snap-connect(); } }
-                                AppButton { text: "重试模型加载"; enabled: root.snap-connected && !root.snap-request-pending && root.snap-task == "idle" && root.confirm-kind == 0; clicked => { root.snap-retry-load(); } }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            if root.snap-initializing: ProgressBar { progress: -1; }
-                            if root.snap-initializing: Muted { text: root.snap-progress; }
-                            if root.snap-initializing: AppButton { text: "取消初始化"; enabled: root.confirm-kind == 0; clicked => { root.snap-cancel-initialize(); } }
-                            Rectangle { height: 1px; background: Design.line; }
-                            HorizontalLayout { spacing: 14px; cross-axis-alignment: center;
-                                Check { text: "登录时自动启动后台服务"; checked: root.snap-autostart-draft;
-                                    enabled: root.snap-connected && !root.snap-request-pending && root.confirm-kind == 0;
-                                    toggled => { root.snap-draft-autostart(self.checked); } }
-                                AppButton { text: "保存启动设置"; enabled: root.snap-connected && !root.snap-request-pending && root.confirm-kind == 0; clicked => { root.snap-save-settings(); } }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-                            Muted { text: "关闭主窗口后后台继续运行。需要完全退出时，请使用系统托盘的「退出后台服务」。"; }
-                        } }
-                        VerticalLayout { padding-left: 18px; padding-right: 18px; spacing: 6px;
-                            Label { text: "网络代理说明"; font-weight: 600; }
-                            Muted { text: "组件下载使用 Windows 手动代理，不支持 PAC/WPAD；代理传输失败后直连重试一次。"; }
-                            Muted { text: "Git 优先使用 Git 或环境中指定的代理或直连设置，否则使用 Windows 手动代理及例外表。代理失败时不强制直连。"; }
+                        }
+                        AppButton {
+                            text: "检查已安装组件";
+                            enabled: root.confirm-kind == 0 && (root.settings-loaded || root.settings-load-failed)
+                                && !root.busy && !root.convert-initializing && !root.convert-preparing
+                                && !root.convert-runtime-saving && !root.snap-initializing;
+                            clicked => { root.settings-action("check"); }
+                        }
+                        if root.convert-initializing: AppButton {
+                            text: "取消下载"; enabled: root.confirm-kind == 0;
+                            clicked => { root.settings-action("cancel"); }
+                        }
+                        AppButton {
+                            text: root.settings-audio-failed ? "重试音频资产下载" : "下载 / 补齐音频转写资产";
+                            primary: true;
+                            enabled: root.settings-download-enabled && root.confirm-kind == 0;
+                            clicked => { root.settings-action("download"); }
                         }
                     }
+                    VerticalLayout {
+                        spacing: 4px;
+                        HorizontalLayout { spacing: 16px; cross-axis-alignment: start;
+                            Muted { text: "FFmpeg 及配套运行库：" + root.settings-ffmpeg-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                            Muted { text: "SenseVoice / VAD 音频模型：" + root.settings-audio-model-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                        }
+                        Muted { text: "仅在点击下载后补齐与当前引擎匹配的组件。不下载也能处理文档、图片和截图。下载失败或取消后可重试，已安装的有效组件会保留。"; }
+                    }
+                    if root.convert-initializing || root.convert-runtime-saving: ProgressBar { progress: -1; }
+                    if root.settings-status != "": Label {
+                        text: root.settings-status;
+                        wrap: word-wrap;
+                        color: root.settings-audio-failed || root.settings-load-failed ? Design.danger-ink : Design.ink;
+                    }
+                }
+            }
+        }
+
+        Surface {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Label { text: "后台与截图组件"; font-size: Design.section-size; font-weight: 600; }
+                    Label {
+                        text: root.snap-service-status == "后台服务未连接，请查看设置页" ? "后台服务未连接，请重试后台连接。" : root.snap-service-status;
+                        wrap: word-wrap;
+                    }
+                    Label {
+                        text: root.snap-asset-status == "OCR 组件未就绪，请前往设置修复" ? "截图识别组件未就绪。请先检查组件，若文件缺失，请使用安装包修复或重装。" : root.snap-asset-status;
+                        color: root.snap-asset-detail != "" ? Design.danger-ink : Design.ink;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.snap-asset-detail != "" || root.snap-error != "": snap-settings-detail := ScrollView {
+                    // 短诊断按正文高度收缩，长诊断在固定上限内滚动。
+                    height: min(120px, snap-settings-detail-text.preferred-height);
+                    content-width: snap-settings-detail.visible-width;
+                    content-height: snap-settings-detail-text.height;
+                    snap-settings-detail-text := Text {
+                        x: 0px; y: 0px;
+                        width: snap-settings-detail.visible-width - 12px;
+                        height: self.preferred-height;
+                        text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
+                        color: Design.text-muted;
+                        wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    AppButton {
+                        text: "检查 / 修复组件"; enabled: !root.snap-initializing && root.confirm-kind == 0;
+                        clicked => { root.snap-initialize(); }
+                    }
+                    AppButton {
+                        text: "重试后台连接"; enabled: !root.snap-request-pending && root.confirm-kind == 0;
+                        clicked => { root.snap-connect(); }
+                    }
+                    AppButton {
+                        text: "重试模型加载";
+                        enabled: root.snap-connected && !root.snap-request-pending && root.snap-task == "idle" && root.confirm-kind == 0;
+                        clicked => { root.snap-retry-load(); }
+                    }
+                }
+                if root.snap-initializing: ProgressBar { progress: -1; }
+                if root.snap-initializing: HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Muted { text: root.snap-progress; horizontal-stretch: 1; }
+                    AppButton {
+                        text: "取消初始化"; enabled: root.confirm-kind == 0;
+                        clicked => { root.snap-cancel-initialize(); }
+                    }
+                }
+            }
+        }
+
+        Surface {
+            VerticalLayout { padding: 12px; spacing: 4px;
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                    Label { text: "后台启动"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+                    Check {
+                        text: "登录时自动启动后台服务";
+                        checked: root.snap-autostart-draft;
+                        enabled: root.confirm-kind == 0 && root.can-save-autostart;
+                        toggled => { root.snap-draft-autostart(self.checked); }
+                    }
+                    AppButton {
+                        text: "保存启动设置"; enabled: root.confirm-kind == 0 && root.can-save-autostart;
+                        clicked => { root.snap-save-settings(); }
+                    }
+                }
+                Muted { text: "关闭主窗口后后台继续运行。需要完全退出时，请使用系统托盘的「退出后台服务」。"; }
+            }
+        }
+
+        W3Settings { confirm-kind: root.confirm-kind; }
+
+        VerticalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 4px;
+            Label { text: "网络代理说明"; font-size: Design.section-size; font-weight: 600; }
+            Muted { text: "组件下载使用 Windows 手动代理，不支持 PAC/WPAD；代理传输失败后直连重试一次。"; }
+            Muted { text: "Git 优先使用 Git 或环境中指定的代理或直连设置，否则使用 Windows 手动代理及例外表。代理失败时不强制直连。"; }
+        }
+    }
 }

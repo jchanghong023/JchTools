@@ -1,6 +1,6 @@
 // Git 工具页（G 分区）：逐文件提交推送。
 import { Design } from "../theme.slint";
-import { Label, Surface, ProgressBar, HintTip, AppButton, Field, LogCard } from "../widgets.slint";
+import { Label, Muted, Surface, Dot, ProgressBar, HintTip, AppButton, Field, LogCard } from "../widgets.slint";
 
 export component GitPage inherits VerticalLayout {
     in property <bool> busy;
@@ -22,103 +22,73 @@ export component GitPage inherits VerticalLayout {
     callback git-choose-repo();
     callback git-start();
     callback git-stop();
-                spacing: 8px;
-                Surface {
-                    vertical-stretch: 0;
-                    VerticalLayout {
-                        VerticalLayout { padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 8px; vertical-stretch: 0;
-                            HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                                Label { text: "本地 Git 项目目录"; font-weight: 600; }
-                                Text { text: "当前分支需已配置上游分支（upstream）"; font-size: 12px; color: Design.text-muted; horizontal-stretch: 1; }
-                            }
-                            HorizontalLayout { spacing: 10px; cross-axis-alignment: center; vertical-stretch: 0;
-                                Field { text <=> git-repo; placeholder-text: "选择或输入 Git 项目目录，例如 D:\\code\\my-project";
-                                    icon: 5;
-                                    enabled: !busy && confirm-kind == 0; horizontal-stretch: 1; }
-                                AppButton { text: "选择目录…"; enabled: !busy && confirm-kind == 0; clicked => { git-choose-repo(); } }
-                                if !busy: AppButton { text: "开始"; primary: true; icon: 10;
-                                    enabled: git-repo != "" && confirm-kind == 0; clicked => { git-start(); } }
-                                if busy: AppButton { text: "停止"; enabled: confirm-kind == 0; clicked => { git-stop(); } }
-                            }
-                        }
-                        Rectangle {
-                            background: Design.soft;
-                            vertical-stretch: 0;
-                            VerticalLayout { padding-top: 10px; padding-bottom: 10px; padding-left: 16px; padding-right: 16px;
-                                Text { text: "每个文件单独暂存、提交和推送，推送成功后才处理下一个。提交信息固定为「update: 相对路径」。"; font-size: 12px; color: Design.text-muted; wrap: word-wrap; vertical-stretch: 0; }
-                            }
-                        }
-                    }
+
+    private property <bool> failed: root.git-state == "失败";
+    spacing: 8px;
+
+    VerticalLayout { spacing: 4px; vertical-stretch: 0;
+        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+            Label { width: 64px; text: "项目目录"; font-weight: 600; }
+            Field { text <=> root.git-repo; placeholder-text: "选择或输入本地 Git 项目目录，例如 D:\\code\\my-project";
+                icon: 5; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1; }
+            AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.git-choose-repo(); } }
+        }
+        HorizontalLayout { padding-left: 72px;
+            Muted { text: "当前分支需配置上游分支。每个文件单独提交并推送，提交信息固定为「update: 相对路径」。"; }
+        }
+    }
+
+    Surface { vertical-stretch: 0;
+        VerticalLayout { padding: 12px; spacing: 8px;
+            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                Muted { width: 68px; font-size: Design.subtitle-size; text: "分支 · 上游"; wrap: no-wrap; }
+                Label {
+                    text: (root.git-branch == "" ? "—" : root.git-branch) + "  ·  " + (root.git-upstream == "" ? "—" : root.git-upstream);
+                    overflow: elide; font-weight: 600; horizontal-stretch: 1;
                 }
-                // 实时执行信息（G-13：仓库、分支、upstream、总数、完成数、当前文件、阶段、重试、等待、总体状态）
-                Surface {
-                    vertical-stretch: 0;
-                    VerticalLayout {
-                        HorizontalLayout {vertical-stretch: 0;
-                            VerticalLayout { horizontal-stretch: 1; padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 4px;
-                                Text { text: "当前分支 · 上游分支（upstream）"; font-size: 12px; color: Design.text-muted; font-weight: 500; vertical-stretch: 0; }
-                                Label { text: (git-branch == "" ? "—" : git-branch) + "  ·  " + (git-upstream == "" ? "—" : git-upstream);
-                                    overflow: elide; font-weight: 600; font-family: "Consolas"; font-size: 14px; vertical-stretch: 0; }
-                            }
-                            Rectangle { width: 1px; background: Design.line-soft; }
-                            VerticalLayout { width: 128px; padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 4px;
-                                Text { text: "已完成 / 总数"; font-size: 12px; color: Design.text-muted; font-weight: 500; vertical-stretch: 0; }
-                                Label { text: git-done + " / " + git-total; font-weight: 700; font-family: "Consolas"; font-size: 14px; vertical-stretch: 0; }
-                            }
-                            Rectangle { width: 1px; background: Design.line-soft; }
-                            VerticalLayout { width: 128px; padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 4px;
-                                Text { text: "当前阶段"; font-size: 12px; color: Design.text-muted; font-weight: 500; vertical-stretch: 0; }
-                                Label { text: git-stage == "" ? "—" : git-stage; font-weight: 600;vertical-stretch: 0; }
-                            }
-                        }
-                        Rectangle { height: 1px; background: Design.line-soft; vertical-stretch: 0; }
-                        HorizontalLayout {vertical-stretch: 0;
-                            VerticalLayout { horizontal-stretch: 1; padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 4px;
-                                Text { text: "当前文件"; font-size: 12px; color: Design.text-muted; font-weight: 500; vertical-stretch: 0; }
-                                Label { text: git-current == "" ? "—" : git-current; overflow: elide;vertical-stretch: 0; }
-                            }
-                            Rectangle { width: 1px; background: Design.line-soft; }
-                            VerticalLayout { width: 128px; padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 4px;
-                                Text { text: "重试次数"; font-size: 12px; color: Design.text-muted; font-weight: 500; vertical-stretch: 0; }
-                                Label { text: git-retry; font-family: "Consolas"; font-size: 14px; vertical-stretch: 0; }
-                            }
-                            Rectangle { width: 1px; background: Design.line-soft; }
-                            VerticalLayout { width: 128px; padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 4px;
-                                Text { text: "下次重试等待"; font-size: 12px; color: Design.text-muted; font-weight: 500; vertical-stretch: 0; }
-                                Label { text: git-retry-wait > 0 ? (git-retry-wait + " 秒") : "—";vertical-stretch: 0; }
-                            }
-                        }
-                        Rectangle { height: 1px; background: Design.line-soft; vertical-stretch: 0; }
-                        VerticalLayout { padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 4px; vertical-stretch: 0;
-                            Text { text: "总体状态"; font-size: 12px; color: Design.text-muted; font-weight: 500; vertical-stretch: 0; }
-                            Label { text: git-state == "" ? "—" : git-state; color: git-state == "失败" ? Design.danger-ink : Design.text; overflow: elide; font-weight: 600;vertical-stretch: 0; }
-                            if busy: ProgressBar { progress: progress; vertical-stretch: 0; }
-                        }
-                    }
+                Muted { width: 88px; horizontal-alignment: left; text: "已完成 / 总数"; wrap: no-wrap; }
+                Label { width: 120px; horizontal-alignment: left; text: root.git-done + " / " + root.git-total; font-weight: 600; overflow: elide; }
+            }
+            Rectangle { height: 1px; background: Design.line-soft; }
+            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                Muted { width: 68px; font-size: Design.subtitle-size; text: "当前文件"; wrap: no-wrap; }
+                Label { text: root.git-current == "" ? "—" : root.git-current; overflow: elide; horizontal-stretch: 1; }
+                Muted { width: 88px; horizontal-alignment: left; text: "当前阶段"; wrap: no-wrap; }
+                Label { width: 120px; horizontal-alignment: left; text: root.git-stage == "" ? "—" : root.git-stage; overflow: elide; }
+            }
+            Rectangle { height: 1px; background: Design.line-soft; }
+            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
+                Muted { width: 68px; font-size: Design.subtitle-size; text: "总体状态"; wrap: no-wrap; }
+                Label { text: root.git-state == "" ? "—" : root.git-state; color: root.failed ? Design.danger-ink : Design.text;
+                    overflow: elide; font-weight: 600; horizontal-stretch: 1; }
+                Muted { width: 88px; horizontal-alignment: left; text: "重试 · 等待"; wrap: no-wrap; }
+                Label {
+                    width: 120px; horizontal-alignment: left;
+                    text: root.git-retry + " 次 · " + (root.git-retry-wait > 0 ? root.git-retry-wait + " 秒" : "—");
+                    overflow: elide;
                 }
-                // 实时日志（G-14：阶段、stdout/stderr、错误原因、push/merge 返回、retry 信息）
-                LogCard { vertical-stretch: 1; body <=> log-text;
-                    expansion-enabled: confirm-kind == 0; toggle-expanded => { log-expanded = true; } }
-                Surface { pop: true;min-height: 52px; vertical-stretch: 0;
-                    VerticalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 16px; padding-right: 16px; spacing: 6px;
-                        HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                            Rectangle {
-                                height: 20px; border-radius: 5px; vertical-stretch: 0;
-                                background: busy ? Design.accent : Design.accent-soft;
-                                HorizontalLayout { padding-left: 9px; padding-right: 9px;
-                                    Text { text: busy ? "进行中" : "状态"; font-size: 11px; font-weight: 600;
-                                        color: busy ? Design.on-accent : Design.accent-ink;
-                                        vertical-alignment: center; }
-                                }
-                            }
-                            Rectangle { horizontal-stretch: 1; vertical-stretch: 0;
-                                VerticalLayout { spacing: 1px;
-                                    Label { text: status; color: git-state == "失败" ? Design.danger-ink : Design.text; overflow: elide; font-weight: 600;vertical-stretch: 0; }
-                                }
-                                if status != "": Tooltip { HintTip { width: 400px; body: status; } }
-                            }
-                            if busy: AppButton { text: "停止任务"; enabled: confirm-kind == 0; clicked => { git-stop(); } }
-                        }
-                    }
+            }
+        }
+    }
+
+    LogCard { vertical-stretch: 1; body <=> root.log-text;
+        expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
+
+    VerticalLayout { spacing: 4px; vertical-stretch: 0;
+        Rectangle { height: 1px; background: Design.line; }
+        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+            Dot { tone: root.failed ? Design.danger : root.busy ? Design.accent : Design.muted-2; }
+            Rectangle { horizontal-stretch: 1; min-width: 0px;
+                Label {
+                    width: 100%; text: root.status; color: root.failed ? Design.danger-ink : Design.text;
+                    overflow: elide; font-weight: 600;
                 }
+                if root.status != "": Tooltip { HintTip { body: root.status; } }
+            }
+            if root.busy: AppButton { text: "停止任务"; enabled: root.confirm-kind == 0; clicked => { root.git-stop(); } }
+            if !root.busy: AppButton { text: "开始"; primary: true; icon: 10;
+                enabled: root.git-repo != "" && root.confirm-kind == 0; clicked => { root.git-start(); } }
+        }
+        if root.busy: ProgressBar { progress: root.progress; }
+    }
 }

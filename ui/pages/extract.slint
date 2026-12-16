@@ -1,7 +1,7 @@
 // 递归解压页（X 分区）：目录选择、卷宗清点与失败列表。
 import { Design } from "../theme.slint";
 import { FailRow, RuleRow } from "../model.slint";
-import { Label, Muted, Surface, Ico, Pill, Tab, ProgressBar, HintTip, AppButton, Field, LogCard, RuleRowItem } from "../widgets.slint";
+import { Label, Muted, Surface, Dot, RuleBar, Tab, ProgressBar, HintTip, AppButton, Field, LogCard, RuleRowItem } from "../widgets.slint";
 import { ListView } from "std-widgets.slint";
 
 export component ExtractPage inherits VerticalLayout {
@@ -38,168 +38,151 @@ export component ExtractPage inherits VerticalLayout {
     callback rule-text(string,string);
     callback select-section(int);
     callback toggle-advanced(bool);
-                spacing: 8px;
-                // 目录选择工具条
-                HorizontalLayout { spacing: 10px;
-                    Field { text <=> directory; placeholder-text: "选择或输入要解压的目录，例如 D:\\Downloads";
-                        icon: 2;
-                        enabled: !busy && confirm-kind == 0; horizontal-stretch: 1; edited(value) => { root-edited(); } }
-                    AppButton { text: "选择目录…"; enabled: !busy && confirm-kind == 0; clicked => { choose-directory(); } }
-                }
-                // 一段式（X-02）：只有规则、日志与失败列表三个面板，没有计划审核环节
-                Rectangle {
-                    height: 35px;
-                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Design.line; }
-                    HorizontalLayout { spacing: 2px;
-                        Tab { text: "处理规则"; active: panel == 0; width: 104px; enabled: confirm-kind == 0; clicked => { panel = 0; } }
-                        Tab { text: "进度与日志"; active: panel == 1; width: 118px; enabled: confirm-kind == 0; clicked => { panel = 1; } }
-                        Tab { text: "失败列表"; active: panel == 2; width: 104px; enabled: confirm-kind == 0; clicked => { panel = 2; } }
-                        Rectangle { horizontal-stretch: 1;}
+
+    spacing: 8px;
+
+    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        Label { width: 64px; text: "解压目录"; font-weight: 600; }
+        Field {
+            text <=> root.directory; placeholder-text: "选择或输入要解压的目录，例如 D:\\Downloads";
+            icon: 2; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1;
+            edited(value) => { root.root-edited(); }
+        }
+        AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.choose-directory(); } }
+    }
+
+    Rectangle {
+        height: 34px;
+        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Design.line; }
+        HorizontalLayout { spacing: 4px;
+            Tab { text: "处理规则"; active: root.panel == 0; width: 96px; enabled: root.confirm-kind == 0; clicked => { root.panel = 0; } }
+            Tab { text: "进度与日志"; active: root.panel == 1; width: 112px; enabled: root.confirm-kind == 0; clicked => { root.panel = 1; } }
+            Tab { text: "失败列表"; active: root.panel == 2; width: 96px; enabled: root.confirm-kind == 0; clicked => { root.panel = 2; } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    if root.panel == 0: RuleBar {
+        sections: ["解压", "安全与性能"];
+        section: root.section; expanded: root.show-advanced;
+        enabled: root.confirm-kind == 0 && !root.busy;
+        selected(index) => { root.select-section(index); }
+        toggled => { root.toggle-advanced(!root.show-advanced); }
+    }
+    if root.panel == 0 && root.rules.length == 0: Surface {
+        vertical-stretch: 0;
+        VerticalLayout { padding: 1px;
+            Rectangle {
+                height: 40px; background: Design.warning-bg;
+                border-top-left-radius: Design.panel-radius;
+                border-top-right-radius: Design.panel-radius;
+                HorizontalLayout { padding-left: 16px; spacing: 10px; cross-axis-alignment: center;
+                    Path {
+                        width: 18px; height: 18px; viewbox-width: 20; viewbox-height: 20;
+                        commands: "M8.7 3.1a1.5 1.5 0 0 1 2.6 0l7 12a1.5 1.5 0 0 1-1.3 2.3H3a1.5 1.5 0 0 1-1.3-2.3Z M10 7v5 M10 13.5V15";
+                        stroke: Design.warning-ink; stroke-width: 1.5px;
                     }
+                    Label { text: "完整解开后永久删除原包及分卷，无法恢复"; font-weight: 600; color: Design.warning-ink; }
                 }
-                // 规则分区（递归解压只有解压与安全两分区）
-                if panel == 0: HorizontalLayout { spacing: 10px;
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        height: 34px;
-                        border-radius: 9px;
-                        background: Design.inset;
-                        border-width: 1px;
-                        border-color: Design.line;
-                        HorizontalLayout { padding: 3px; spacing: 2px;
-                            for label[index] in ["解压", "安全与性能"]: Pill {
-                                text: label; active: section == index; enabled: !busy && confirm-kind == 0; horizontal-stretch: 1;
-                                height: 26px;
-                                clicked => { select-section(index); }
-                            }
-                        }
-                    }
-                    // 固定宽度：不给定宽度时布局会把按钮拉伸到与分区容器近等宽。
-                    AppButton { text: show-advanced ? "隐藏高级选项" : "显示高级选项"; small: true; icon: 9;
-                        width: 132px;
-                        enabled: !busy && confirm-kind == 0;
-                        clicked => { toggle-advanced(!show-advanced); } }
+            }
+            VerticalLayout { padding: 16px; padding-left: 44px; spacing: 8px;
+                Muted { font-size: Design.subtitle-size; text: "压缩包在原目录解开，嵌套包也会处理。已有文件一律保留。"; }
+                Muted { font-size: Design.subtitle-size; text: "遇到同名文件，只为新文件自动改名，保留原扩展名（含复合扩展名）。"; }
+                Muted { font-size: Design.subtitle-size; text: "失败、部分解开或取消时保留原包。未完全解开的包会尝试移入「解压失败」子目录，实际位置见失败列表。"; }
+                Muted { font-size: Design.subtitle-size; text: "高级选项可调整嵌套层数、条目数、展开大小与比例上限。"; }
+            }
+        }
+    }
+    if root.panel == 0 && root.rules.length == 0: Rectangle { vertical-stretch: 1; }
+    if root.panel == 0 && root.rules.length > 0: Surface {
+        vertical-stretch: 1;
+        VerticalLayout {
+            // U-05：保留 44px 规则行与整块滚动区，不在列表内再加标题。
+            ListView { vertical-stretch: 1; for entry in root.rules: RuleRowItem {
+                rule: entry; editable: root.confirm-kind == 0 && !root.busy; show-hint: root.confirm-kind == 0;
+                rule-toggled(value) => { root.rule-bool(entry.key, value); }
+                rule-chosen(value) => { root.rule-choice(entry.key, value); }
+                rule-edited(value) => { root.rule-text(entry.key, value); }
+            } }
+        }
+    }
+
+    if root.panel == 1: VerticalLayout { spacing: 8px; vertical-stretch: 1;
+        if root.quarantined-count > 0: Rectangle {
+            border-radius: Design.control-radius; background: Design.warning-bg;
+            HorizontalLayout { padding: 8px;
+                Label {
+                    text: "已将 " + root.quarantined-count + " 个原包或分卷移入「解压失败」子目录，请在「失败列表」查看原因和位置。";
+                    color: Design.warning-ink; wrap: word-wrap; horizontal-stretch: 1;
                 }
-                if panel == 0: Surface { vertical-stretch: rules.length == 0 ? 0 : 1;
-                    VerticalLayout {
-                        // 解压侧的处置已按 X-03/X-04/X-05/X-06 固定，基础层没有可调行：
-                        // 空卡片改为固定行为的简要说明，而不是一句话顶在一整张空白大卡上。
-                        if rules.length == 0: VerticalLayout {
-                            padding-top: 18px; padding-bottom: 18px; padding-left: 20px; padding-right: 20px; spacing: 10px;
-                            HorizontalLayout { spacing: 9px; cross-axis-alignment: center;
-                                Ico { kind: 7; tint: Design.accent; width: 16px; height: 16px; }
-                                Label { text: "解压规则固定 · 完整解开后永久删除原包及分卷，无法恢复"; font-weight: 600; font-size: 14px; color: Design.warning-ink; wrap: word-wrap; }
-                            }
-                            HorizontalLayout { spacing: 10px;
-                                Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Design.accent; opacity: 0.7; }
-                                Muted { text: "压缩包在原目录解开，嵌套包也会处理。已有文件一律保留。"; font-size: 13px; }
-                            }
-                            HorizontalLayout { spacing: 10px;
-                                Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Design.accent; opacity: 0.7; }
-                                Muted { text: "遇到同名文件，只为新文件自动改名，保留原扩展名（含复合扩展名）。"; font-size: 13px; }
-                            }
-                            HorizontalLayout { spacing: 10px;
-                                Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Design.accent; opacity: 0.7; }
-                                Muted { text: "失败、部分解开或取消时保留原包。未完全解开的包会尝试移入「解压失败」子目录，实际位置见失败列表。"; font-size: 13px; }
-                            }
-                            HorizontalLayout { spacing: 10px;
-                                Rectangle { width: 5px; height: 5px; border-radius: 2.5px; background: Design.accent; opacity: 0.7; }
-                                Muted { text: "点击「显示高级选项」可调整嵌套层数、条目数、展开大小与比例上限。"; font-size: 13px; }
-                            }
-                        }
-                        // 行高 44px：与目录整理同口径（U-05 的可见行数约束）。
-                        if rules.length > 0: ListView { vertical-stretch: 1; for entry in rules: RuleRowItem {
-                            rule: entry;
-                            editable: !busy && confirm-kind == 0;
-                            show-hint: confirm-kind == 0;
-                            rule-toggled(value) => { rule-bool(entry.key, value); }
-                            rule-chosen(value) => { rule-choice(entry.key, value); }
-                            rule-edited(value) => { rule-text(entry.key, value); }
-                        }}
-                    }
-                }
-                if panel == 0 && rules.length == 0: Rectangle { vertical-stretch: 1; }
-                if panel == 1: VerticalLayout { spacing: 8px;
-                    if quarantined-count > 0: Rectangle {
-                        min-height: 36px; border-radius: 8px;
-                        background: Design.warning-bg;
-                        border-width: 1px; border-color: Design.warning-line;
-                        HorizontalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 12px; padding-right: 12px; spacing: 10px; cross-axis-alignment: center;
-                            Text { text: "已将 " + quarantined-count + " 个原包或分卷移入「解压失败」子目录，请在「失败列表」查看原因和位置。";
-                                color: Design.warning-ink; wrap: word-wrap; horizontal-stretch: 1; vertical-alignment: center; font-size: 13px; }
-                        }
-                    }
-                    LogCard { vertical-stretch: 1; body <=> log-text;
-                        expansion-enabled: confirm-kind == 0; toggle-expanded => { log-expanded = true; } }
-                }
-                // U-10：本次解压失败项分页列表。每个失败包或卷集对应一项，显示原路径、
-                // 失败原因与隔离后位置；总数与翻页按钮只在对应页真实存在时启用。
-                // 运行中可查看，任务结束或取消后仍可查看；切换工具不清空。
-                if screen == 2 && panel == 2: Surface { vertical-stretch: 1;
-                    VerticalLayout { padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 8px;
-                        HorizontalLayout { vertical-stretch: 0; spacing: 12px; cross-axis-alignment: center;
-                            Label { text: "本次解压失败项（共 " + fail-total + " 项）"; font-weight: 600;}
-                            Muted { text: "每个失败包或分卷集对应一项；启动下一次解压任务或退出前保留，切换工具不清空。"; horizontal-stretch: 1; overflow: elide; color: Design.muted-2; }
-                        }
-                        if !fail-ready: Muted { text: "尚无本次解压结果；开始任务后会自动显示失败明细。"; color: Design.muted-2; vertical-stretch: 0; }
-                        if fail-ready && fail-total == 0: Muted { text: "本次任务没有失败项。"; color: Design.muted-2; vertical-stretch: 0; }
-                        if fail-total > 0: Rectangle { vertical-stretch: 1;
-                            background: Design.soft;
-                            border-radius: 8px;
-                            border-width: 1px; border-color: Design.line-soft;
-                            clip: true;
-                            VerticalLayout {
-                                ListView { vertical-stretch: 1; for item in fail-rows: Rectangle { height: 72px;
-                                    VerticalLayout { padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 4px; spacing: 2px;
-                                        Label { text: item.stage + "  ·  " + item.source; font-weight: 600;overflow: elide; }
-                                        // 固定 72px 行高内单行省略，理由同计划行（防长文本折行溢出裁切）。
-                                        Muted { text: "原因：" + item.reason; wrap: no-wrap; overflow: elide; color: Design.muted-2; }
-                                        Muted { text: item.target == "" ? "未记录隔离位置（隔离可能失败或尚未执行；整体原因见「进度与日志」）" : "隔离后位置：" + item.target; wrap: no-wrap; overflow: elide; color: Design.muted-2; }
-                                    }
-                                    Rectangle { y: parent.height - 1px; x: 12px; height: 1px; width: parent.width - 24px; background: Design.line-soft; }
-                                    if confirm-kind == 0: Tooltip { HintTip {
-                                        width: 400px;
-                                        body: item.stage + "\n原路径：" + item.source + "\n原因：" + item.reason
-                                            + (item.target == "" ? "\n未记录隔离位置" : "\n已隔离位置：" + item.target);
-                                    } }
-                                }}
-                            }
-                        }
-                        // 空态只把余下高度留给占位，标题与说明靠顶，分页仍留底部。
-                        if fail-total == 0: Rectangle { vertical-stretch: 1; }
-                        HorizontalLayout { height: 32px; spacing: 8px; cross-axis-alignment: center;
-                            AppButton { text: "上一页"; small: true; enabled: fail-prev-enabled && confirm-kind == 0; clicked => { fail-page(-1); } }
-                            Muted { text: fail-page-label; wrap: no-wrap; horizontal-alignment: center; horizontal-stretch: 1; vertical-alignment: center; }
-                            AppButton { text: "下一页"; small: true; enabled: fail-next-enabled && confirm-kind == 0; clicked => { fail-page(1); } }
+            }
+        }
+        LogCard { vertical-stretch: 1; body <=> root.log-text;
+            expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
+    }
+
+    // 任务结束或取消后仍可查阅，切换工具不清空。
+    if root.screen == 2 && root.panel == 2: Surface {
+        vertical-stretch: 1;
+        VerticalLayout { padding: 12px; spacing: 4px;
+            Label {
+                text: "本次解压失败项（共 " + root.fail-total + " 项）";
+                font-weight: 600; vertical-stretch: 0;
+            }
+            Muted {
+                text: !root.fail-ready ? "尚无本次解压结果；开始任务后会自动显示失败明细。"
+                    : root.fail-total == 0 ? "本次任务没有失败项。"
+                    : "每个失败包或分卷集对应一项；启动下一次解压任务或退出前保留，切换工具不清空。";
+                wrap: no-wrap; overflow: elide; vertical-stretch: 0;
+            }
+            if root.fail-total == 0: Rectangle { vertical-stretch: 1; }
+            if root.fail-total > 0: HorizontalLayout { height: 24px; spacing: 12px; cross-axis-alignment: center;
+                Muted { width: 88px; text: "阶段"; }
+                Muted { text: "原路径、原因与隔离位置"; horizontal-stretch: 1; }
+            }
+            if root.fail-total > 0: ListView { vertical-stretch: 1; for item in root.fail-rows: Rectangle {
+                height: 64px;
+                Rectangle { height: 1px; width: 100%; background: Design.line-soft; }
+                HorizontalLayout { padding-top: 4px; padding-bottom: 4px; spacing: 12px; cross-axis-alignment: center;
+                    Label { width: 88px; text: item.stage; font-weight: 600; overflow: elide; }
+                    VerticalLayout { horizontal-stretch: 1; alignment: center;
+                        Label { text: item.source; overflow: elide; }
+                        Muted { text: "原因：" + item.reason; wrap: no-wrap; overflow: elide; }
+                        Muted {
+                            text: item.target == "" ? "未记录隔离位置（详情见「进度与日志」）" : "隔离后位置：" + item.target;
+                            wrap: no-wrap; overflow: elide;
                         }
                     }
                 }
-                // 底部状态与主操作
-                Surface { pop: true;min-height: 58px;
-                    VerticalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 16px; padding-right: 16px; spacing: 6px;
-                        HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
-                            Rectangle {
-                                height: 20px; border-radius: 5px;
-                                background: busy ? Design.accent : Design.accent-soft;
-                                HorizontalLayout { padding-left: 9px; padding-right: 9px;
-                                    Text { text: busy ? "进行中" : "状态"; font-size: 11px; font-weight: 600;
-                                        color: busy ? Design.on-accent : Design.accent-ink;
-                                        vertical-alignment: center; }
-                                }
-                            }
-                            VerticalLayout { horizontal-stretch: 1; spacing: 1px;
-                                Label { text: status; overflow: elide; font-weight: 600;}
-                                Muted { text: metrics; wrap: no-wrap; overflow: elide;}
-                            }
-                            if busy: Text { text: progress-note;overflow: elide; color: Design.accent-ink; font-weight: 600; }
-                            // 模态（如 kind=3 停止并关闭）与解压冲突框打开期间都禁用：键盘
-                            // 不得穿透遮罩直接暂停/取消任务，必须先处理最上层对话框。
-                            if busy: AppButton { text: paused ? "继续" : "暂停"; enabled: confirm-kind == 0; clicked => { pause-task(); } }
-                            if busy: AppButton { text: "取消任务"; enabled: confirm-kind == 0; clicked => { cancel-task(); } }
-                            if !busy: AppButton { text: "开始解压"; primary: true; icon: 10; enabled: directory != "" && confirm-kind == 0;
-                                clicked => { request-extract-start(); } }
-                        }
-                        if busy: ProgressBar { progress: progress; }
-                    }
+                if root.confirm-kind == 0: Tooltip { HintTip {
+                    body: item.stage + "\n原路径：" + item.source + "\n原因：" + item.reason
+                        + (item.target == "" ? "\n未记录隔离位置" : "\n已隔离位置：" + item.target);
+                } }
+            } }
+            HorizontalLayout { height: 32px; spacing: 8px; cross-axis-alignment: center;
+                AppButton { text: "上一页"; small: true; enabled: root.fail-prev-enabled && root.confirm-kind == 0; clicked => { root.fail-page(-1); } }
+                Muted { text: root.fail-page-label; wrap: no-wrap; horizontal-alignment: center; horizontal-stretch: 1; vertical-alignment: center; }
+                AppButton { text: "下一页"; small: true; enabled: root.fail-next-enabled && root.confirm-kind == 0; clicked => { root.fail-page(1); } }
+            }
+        }
+    }
+
+    VerticalLayout { spacing: 4px; vertical-stretch: 0;
+        Rectangle { height: 1px; background: Design.line; }
+        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+            Dot { tone: root.busy ? Design.accent : Design.muted-2; }
+            VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+                Label { text: root.status; overflow: elide; font-weight: 600; }
+                Muted {
+                    text: root.busy && root.progress-note != "" ? root.progress-note + " · " + root.metrics : root.metrics;
+                    wrap: no-wrap; overflow: elide;
                 }
+            }
+            if root.busy: AppButton { text: root.paused ? "继续" : "暂停"; enabled: root.confirm-kind == 0; clicked => { root.pause-task(); } }
+            if root.busy: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
+            if !root.busy: AppButton { text: "开始解压"; primary: true; icon: 10;
+                enabled: root.directory != "" && root.confirm-kind == 0; clicked => { root.request-extract-start(); } }
+        }
+        if root.busy: ProgressBar { progress: root.progress; }
+    }
 }

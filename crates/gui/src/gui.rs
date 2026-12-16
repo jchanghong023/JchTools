@@ -55,6 +55,7 @@ mod settings;
 mod snap_ocr;
 mod system_pressure;
 mod task_flow;
+mod theme;
 mod ui_pump;
 mod ui_pump_events;
 mod ui_pump_events_extract;

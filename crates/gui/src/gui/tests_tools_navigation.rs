@@ -20,7 +20,7 @@ fn initial_surface_lists_defaults() {
     with_gui(|app| {
         let ui = &app.ui;
         assert!(!ui.get_ready(), "初始状态不得就绪");
-        assert_eq!(ui.get_theme(), 2, "默认深色主题（P-04）");
+        assert_eq!(ui.get_theme(), 1, "默认浅色主题（P-04）");
         // O-01：截图 OCR 与原有工具并列，导航至独立工具页。
         let tools = ui.get_tools();
         let snap_visible = (0..tools.row_count())
@@ -512,10 +512,27 @@ fn directory_dialog_uses_own_field_start() {
 fn theme_choice_keeps_plan_ready_but_rule_change_invalidates() {
     with_gui(|app| {
         let ui = &app.ui;
+        let dir = tempfile::tempdir().unwrap();
+        theme::wire(ui, &app.state, Ok(dir.path().to_owned()));
         ui.set_ready(true);
-        ui.invoke_select_theme(2); // 深色（「关于」页的主题选择）
-        assert_eq!(ui.get_theme(), 2);
-        assert!(ui.get_ready(), "纯外观的主题切换不得使已生成的计划失效");
+        for mode in [2, 0, 1] {
+            ui.invoke_select_theme(mode);
+            assert_eq!(ui.get_theme(), mode);
+            assert!(ui.get_ready(), "纯外观的主题切换不得使已生成的计划失效");
+            let restored = AppWindow::new().unwrap();
+            let state = Rc::new(RefCell::new(initial_state()));
+            theme::wire(&restored, &state, Ok(dir.path().to_owned()));
+            assert_eq!(restored.get_theme(), mode, "重启后应恢复已选择的主题");
+        }
+        let locked = xberg_settings::open(dir.path()).unwrap();
+        locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+        ui.invoke_select_theme(2);
+        assert_eq!(ui.get_theme(), 2, "设置库忙时仍立即切换");
+        assert!(ui.get_error_text().contains("未能保存"));
+        assert!(ui.get_ready());
+        drop(locked);
+        ui.invoke_select_theme(1);
+        assert!(ui.get_error_text().is_empty());
         ui.invoke_rule_bool("clean_temp".into(), false);
         assert!(!ui.get_ready(), "实际规则变更必须使计划失效并要求重新分析");
     })

@@ -183,88 +183,6 @@ pub fn normalize_shift_key(shift: bool, key: &str) -> String {
     key.to_owned()
 }
 
-/// 结果/进度/设置窗共用的主题颜色值。窗口自身以 Slint `Palette` 为默认来源，
-/// 此公开辅助 API 供服务接线在需要显式同步主题时使用。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThemeColors {
-    pub background: (u8, u8, u8),
-    pub surface: (u8, u8, u8),
-    pub text: (u8, u8, u8),
-    pub secondary_text: (u8, u8, u8),
-    pub accent: (u8, u8, u8),
-    pub danger: (u8, u8, u8),
-    pub border: (u8, u8, u8),
-}
-
-#[must_use]
-pub fn theme_colors(dark: bool) -> ThemeColors {
-    if dark {
-        ThemeColors {
-            background: (21, 23, 27),
-            surface: (30, 33, 39),
-            text: (238, 241, 248),
-            secondary_text: (167, 174, 187),
-            accent: (106, 162, 255),
-            // S9-02（U-06）：错误提示的红色令牌，浅/深两套都提供。
-            danger: (229, 72, 77),
-            border: (56, 61, 70),
-        }
-    } else {
-        ThemeColors {
-            background: (251, 251, 253),
-            surface: (255, 255, 255),
-            text: (28, 29, 34),
-            secondary_text: (91, 95, 107),
-            accent: (37, 99, 207),
-            danger: (220, 38, 38),
-            border: (217, 219, 227),
-        }
-    }
-}
-
-macro_rules! apply_theme_tokens {
-    ($window:expr, $dark:expr) => {{
-        let colors = theme_colors($dark);
-        let theme = SnapTheme::get($window);
-        theme.set_dark($dark);
-        theme.set_background(slint::Color::from_rgb_u8(
-            colors.background.0,
-            colors.background.1,
-            colors.background.2,
-        ));
-        theme.set_surface(slint::Color::from_rgb_u8(
-            colors.surface.0,
-            colors.surface.1,
-            colors.surface.2,
-        ));
-        theme.set_text(slint::Color::from_rgb_u8(
-            colors.text.0,
-            colors.text.1,
-            colors.text.2,
-        ));
-        theme.set_text_secondary(slint::Color::from_rgb_u8(
-            colors.secondary_text.0,
-            colors.secondary_text.1,
-            colors.secondary_text.2,
-        ));
-        theme.set_accent(slint::Color::from_rgb_u8(
-            colors.accent.0,
-            colors.accent.1,
-            colors.accent.2,
-        ));
-        theme.set_danger(slint::Color::from_rgb_u8(
-            colors.danger.0,
-            colors.danger.1,
-            colors.danger.2,
-        ));
-        theme.set_border(slint::Color::from_rgb_u8(
-            colors.border.0,
-            colors.border.1,
-            colors.border.2,
-        ));
-    }};
-}
-
 /// 读取 Windows 当前用户的应用主题；非 Windows 后端保持浅色默认。
 #[cfg(windows)]
 fn system_theme_is_dark() -> bool {
@@ -301,17 +219,17 @@ fn system_theme_is_dark() -> bool {
 
 /// 将 worker 窗口主题同步到当前用户系统主题，供服务接线使用。
 pub fn apply_system_theme(window: &ResultWindow) {
-    apply_theme_tokens!(window, system_theme_is_dark());
+    SnapTheme::get(window).invoke_apply_dark(system_theme_is_dark());
 }
 
 /// 将 worker 进度窗主题同步到当前用户系统主题，供服务接线使用。
 pub fn apply_progress_theme(window: &ProgressWindow) {
-    apply_theme_tokens!(window, system_theme_is_dark());
+    SnapTheme::get(window).invoke_apply_dark(system_theme_is_dark());
 }
 
 /// 将 worker 设置窗主题同步到当前用户系统主题，供服务接线使用。
 pub fn apply_settings_theme(window: &SettingsWindow) {
-    apply_theme_tokens!(window, system_theme_is_dark());
+    SnapTheme::get(window).invoke_apply_dark(system_theme_is_dark());
 }
 
 fn activate_result_window(

@@ -1,10 +1,10 @@
 //! `result_window` 内联测试模块（字体幂等注册、热键归一化、主题令牌与结果窗渲染回归）；自 result_window.rs 搬移并顶格化。
 
 use super::{
-    ensure_font_registered, normalize_shift_key, theme_colors, ResultWindow, ResultWindowError,
-    ResultWindowHandle, SettingsWindow,
+    ensure_font_registered, normalize_shift_key, ResultWindow, ResultWindowError,
+    ResultWindowHandle, SettingsWindow, SnapTheme,
 };
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Global};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -143,22 +143,37 @@ fn non_shifted_or_letter_keys_pass_through() {
     assert_eq!(normalize_shift_key(true, ""), "", "空串原样返回");
 }
 
-// 覆盖 P-04/O-21 回归：worker 窗口必须提供成对的浅色/深色 token，
-// 不能把深色系统下的结果窗固定成白底黑字。
+// P-04/O-21：运行中的主题同步仍可切回深色，浅色结果窗实绘中性底。
 #[test]
 fn theme_tokens_have_distinct_light_and_dark_palettes() {
-    assert_ne!(theme_colors(false), theme_colors(true));
-    assert_eq!(theme_colors(true).background, (21, 23, 27));
-    assert_eq!(theme_colors(false).background, (251, 251, 253));
-    // S9-02：danger 令牌浅/深两套都提供且互不相同（错误红色，U-06）。
-    assert_eq!(theme_colors(true).danger, (229, 72, 77));
-    assert_eq!(theme_colors(false).danger, (220, 38, 38));
-    assert_ne!(theme_colors(true).danger, theme_colors(true).accent);
-    assert_ne!(
-        theme_colors(false).danger,
-        theme_colors(false).accent,
-        "错误红不得与信息蓝相同（U-06）"
+    assert!(
+        slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
+            i_slint_backend_testing::TestingBackendOptions {
+                renderer_name: Some("software".into()),
+                ..Default::default()
+            },
+        )))
+        .is_ok(),
+        "测试后端应只初始化一次"
     );
+    let window = ResultWindow::new().unwrap_or_else(|error| panic!("结果窗创建失败：{error}"));
+    window.window().set_size(slint::PhysicalSize::new(480, 240));
+    window
+        .show()
+        .unwrap_or_else(|error| panic!("结果窗显示失败：{error}"));
+
+    for (dark, background) in [
+        (true, [0x20, 0x20, 0x20, 0xff]),
+        (false, [0xf3, 0xf3, 0xf3, 0xff]),
+        (true, [0x20, 0x20, 0x20, 0xff]),
+    ] {
+        SnapTheme::get(&window).invoke_apply_dark(dark);
+        let frame = window
+            .window()
+            .take_snapshot()
+            .unwrap_or_else(|error| panic!("结果窗渲染失败：{error}"));
+        assert_eq!(frame.as_bytes()[..4], background, "主题深色：{dark}");
+    }
 }
 
 // 覆盖 S9-02（U-06：错误用红色）：复制失败必须置 hint 错误态（danger

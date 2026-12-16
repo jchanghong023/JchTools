@@ -1,59 +1,69 @@
-// 界面主题令牌：所有 UI 源文件共享的唯一 Design 全局（浅深主题由 Design.dark 切换）。
-// 界面配色：所有颜色都是不透明色，浅色/深色主题由 Design.dark 决定（写入方见 AppWindow）。
-// 视觉体系：冷中性工作台、品牌蓝、低对比结构线；卡片与输入区通过明度区分。
+// 主窗口和截图服务各自控制明暗，共用 Windows 11 的中性底和蓝色强调。
 export global Design {
     in property <bool> dark: false;
-    // 主色：品牌蓝 #2563EB（浅色）。Slint 1.17 的 Palette 颜色成员是 out 属性，应用层无法
-    // 覆写；std 控件（ComboBox/TextEdit/Spinner）仍走 Fluent 蓝，自绘控件统一走这里的品牌蓝。
-    in property <color> accent: dark ? #326BD1 : #2563EB;
-    in property <color> accent-hover: dark ? #285BBC : #1D4ED8;
-    in property <color> on-accent: #ffffff;
-    in property <color> accent-ink: dark ? #AEC9FF : #1D4ED8;
-    in property <color> danger: dark ? #F87171 : #dc2626;
-    in property <color> danger-ink: dark ? #fca5a5 : #b91c1c;
-    in property <color> warning: dark ? #fbbf24 : #d97706;
-    in property <color> warning-ink: dark ? #fcd34d : #b45309;
-    in property <color> success: dark ? #58D6A0 : #15803d;
-    // 深色以冷灰区分工作区和面板；浅色以灰白区分，避免依赖阴影。
-    in property <color> ink: dark ? #F0F3FA : #182235;
-    in property <color> canvas: dark ? #11151D : #F4F6FA;
-    in property <color> rail: dark ? #151A24 : #EDF1F7;
-    in property <color> base: dark ? #1A202C : #ffffff;
-    in property <brush> text: ink;
-    in property <brush> text-muted: dark ? #B1BDCF : #526078;
-    in property <color> muted-2: dark ? #A0AEC3 : #596A82;
-    in property <brush> bar: accent;
-    in property <color> card: base;
-    // 内凹底色：分段控件底、进度轨等比卡片低一层。
-    in property <color> sunken: dark ? #131923 : #EDF1F7;
-    in property <color> inset: dark ? #131923 : #F5F7FB;
-    in property <color> soft: dark ? #171D28 : #F8FAFD;
-    in property <color> line: dark ? #2A3445 : #DFE5EF;
-    in property <color> line-strong: dark ? #3D4B61 : #C6D0DF;
-    in property <color> line-soft: dark ? #242D3C : #EBEFF5;
-    in property <color> hover: dark ? #232D3E : #E2E9F4;
-    in property <color> press: dark ? #2D3B52 : #D6E1F1;
-    in property <color> accent-soft: dark ? #243B60 : #E3EDFF;
-    // 提示条底色：显式给出浅深两套，保证两主题都可读。
-    in property <color> info-bg: dark ? #23304a : #eef3ff;
-    in property <color> info-line: dark ? #31456e : #c7d8fe;
-    in property <color> danger-bg: dark ? #3a2226 : #fef2f2;
-    in property <color> danger-line: dark ? #5a2c31 : #fecaca;
-    in property <color> warning-bg: dark ? #39301e : #fef3e2;
-    in property <color> warning-line: dark ? #55482a : #f8deb8;
-    // 规则说明的完整提示框：浅色主题用深色气泡、深色主题用浅色气泡，两套都保持反相差。
-    in property <color> tip-bg: dark ? #343a42 : #1f2430;
-    in property <color> tip-ink: dark ? #eef1f8 : #f6f7fb;
-    in property <color> tip-line: dark ? #ffffff45 : #ffffff30;
-    in property <color> shadow: dark ? #00000066 : #1018280d;
-    in property <color> shadow-pop: dark ? #00000080 : #10182824;
-    in property <color> scrim: dark ? #0000008c : #0f172a66;
-    // 控件细节色
-    in property <color> check-line: dark ? #65758F : #8B9BB1;
-    in property <color> disabled-bg: dark ? #293243 : #E6EBF3;
-    in property <color> close-hover: #e81123;
-    in property <color> kbd-bg: dark ? #262a31 : #f4f5f7;
-    // 分段控件（Pill）选中项的浮起底色：浅色用白卡，深色用比内凹底亮一档的中性色。
-    // 深色主题下若沿用卡片底色（比 inset 更暗），选中项看起来像被按下而不是浮起。
-    in property <color> pill-active: dark ? #343b47 : #ffffff;
+    out property <length> control-radius: 4px;
+    out property <length> panel-radius: 8px;
+    out property <length> body-size: 14px;
+    out property <length> section-size: 14px;
+    out property <length> title-size: 20px;
+    out property <length> page-title-size: 22px;
+    out property <length> subtitle-size: 13px;
+
+    out property <color> accent: dark ? #60CDFF : #0067C0;
+    out property <color> accent-hover: dark ? #59BEEE : #005FB2;
+    out property <color> accent-press: dark ? #50ADD8 : #00549E;
+    out property <color> on-accent: dark ? #1A1A1A : #FFFFFF;
+    out property <color> on-close: #FFFFFF;
+    out property <color> accent-ink: dark ? #75D4FF : #005A9E;
+    out property <color> accent-soft: dark ? #193D50 : #E5F1FB;
+    out property <color> danger: dark ? #FF99A4 : #C42B1C;
+    out property <color> danger-ink: dark ? #FFB3BC : #A4262C;
+    out property <color> warning: dark ? #FCE100 : #9D5D00;
+    out property <color> warning-ink: dark ? #FFE58A : #794900;
+    out property <color> success: dark ? #6CCB5F : #0F7B0F;
+    out property <color> ink: dark ? #FFFFFF : #1A1A1A;
+    out property <brush> text: ink;
+    out property <brush> text-muted: dark ? #D0D0D0 : #535353;
+    out property <color> muted-2: dark ? #BDBDBD : #606060;
+    out property <brush> bar: accent;
+
+    out property <color> canvas: dark ? #202020 : #F3F3F3;
+    out property <color> rail: canvas;
+    out property <color> workspace: dark ? #252525 : #F9F9F9;
+    out property <color> workspace-edge: dark ? #343434 : #E6E6E6;
+    out property <color> base: dark ? #2B2B2B : #FFFFFF;
+    out property <color> card: base;
+    out property <color> sunken: dark ? #1C1C1C : #EBEBEB;
+    out property <color> inset: dark ? #252525 : #F5F5F5;
+    out property <color> soft: dark ? #303030 : #FAFAFA;
+    out property <color> line: dark ? #414141 : #E5E5E5;
+    out property <color> line-strong: dark ? #505050 : #CECECE;
+    out property <color> line-soft: dark ? #393939 : #EEEEEE;
+    out property <color> hover: dark ? #323232 : #EBEBEB;
+    out property <color> press: dark ? #373737 : #DFDFDF;
+    out property <color> nav-selected: dark ? #383838 : #E6E6E6;
+    out property <color> control: dark ? #383838 : #FFFFFF;
+    out property <color> control-line: dark ? #494949 : #DCDCDC;
+    out property <color> control-edge: dark ? #191919 : #C6C6C6;
+    out property <color> field-edge: dark ? #999999 : #858585;
+    out property <color> control-hover: dark ? #404040 : #F6F6F6;
+    out property <color> control-press: dark ? #333333 : #EFEFEF;
+    out property <color> check-line: dark ? #A3A3A3 : #797979;
+    out property <color> disabled-bg: dark ? #343434 : #E5E5E5;
+    out property <color> close-hover: #C42B1C;
+    out property <color> kbd-bg: dark ? #383838 : #F5F5F5;
+    out property <color> pill-active: dark ? #404040 : base;
+
+    out property <color> info-bg: dark ? #17364B : #E8F3FD;
+    out property <color> info-line: dark ? #28546F : #C6E2F8;
+    out property <color> danger-bg: dark ? #442726 : #FDE7E9;
+    out property <color> danger-line: dark ? #6E3839 : #F3C9CC;
+    out property <color> warning-bg: dark ? #433519 : #FFF4CE;
+    out property <color> warning-line: dark ? #735E2D : #EADBA3;
+    out property <color> tip-bg: dark ? #323232 : #FCFCFC;
+    out property <color> tip-ink: ink;
+    out property <color> tip-line: dark ? #474747 : #DCDCDC;
+    out property <color> shadow: dark ? #00000066 : #0000000D;
+    out property <color> shadow-pop: dark ? #00000080 : #00000029;
+    out property <color> scrim: dark ? #0000008C : #00000052;
 }

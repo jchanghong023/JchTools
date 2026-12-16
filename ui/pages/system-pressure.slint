@@ -13,69 +13,68 @@ export component SystemPressurePage inherits ScrollView {
     callback system-pressure-stop();
 
     content-width: root.visible-width;
-    // 页面头部已有「系统压力记录」标题，卡片内不再重复；各区块不参与纵向拉伸，
-    // 由末尾透明占位吸收剩余高度，避免大窗口下间距被拉散。
-    VerticalLayout { width: min(root.visible-width, 900px); spacing: 12px;
-        Surface { vertical-stretch: 0;
-            VerticalLayout { padding: 20px; spacing: 12px;
-                HorizontalLayout { spacing: 10px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Dot {
-                        tone: root.system-pressure-pending ? Design.warning
-                            : root.system-pressure-error != "" ? Design.danger
-                            : root.system-pressure-running ? Design.success : Design.muted-2;
-                        vertical-stretch: 0;
+    VerticalLayout { width: min(root.visible-width, 900px); padding-right: 12px; padding-bottom: 8px; spacing: 12px;
+        HorizontalLayout { spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+            Dot {
+                tone: root.system-pressure-pending ? Design.warning
+                    : root.system-pressure-error != "" ? Design.danger
+                    : root.system-pressure-running ? Design.success : Design.muted-2;
+            }
+            system-pressure-status-label := Label {
+                text: (root.system-pressure-pending ? "正在处理… · " : "") + root.system-pressure-status;
+                wrap: word-wrap;
+                font-size: Design.section-size;
+                font-weight: 600;
+                horizontal-stretch: 1;
+            }
+            system-pressure-start-button := AppButton {
+                text: "开始记录";
+                primary: true;
+                enabled: !root.system-pressure-pending && !root.system-pressure-running && root.confirm-kind == 0;
+                clicked => { root.system-pressure-start(); }
+            }
+            system-pressure-stop-button := AppButton {
+                text: "停止记录";
+                enabled: !root.system-pressure-pending && root.system-pressure-running && root.confirm-kind == 0;
+                clicked => { root.system-pressure-stop(); }
+            }
+        }
+        if root.system-pressure-error != "": system-pressure-error-label := Label {
+            text: root.system-pressure-error;
+            color: Design.danger-ink;
+            wrap: char-wrap;
+            vertical-stretch: 0;
+        }
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout {
+                HorizontalLayout { padding: 16px; spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "输出文件"; width: 88px; font-size: Design.section-size; font-weight: 600; }
+                    VerticalLayout { horizontal-stretch: 1; spacing: 4px;
+                        system-pressure-path-label := Label { text: root.system-pressure-path; wrap: char-wrap; vertical-stretch: 0; }
+                        Muted { text: "同一个 CSV 文件循环更新，只保留最近 20 分钟的数据。不足 20 分钟也可查看已有记录，停止后文件仍保留。"; vertical-stretch: 0; }
                     }
-                    system-pressure-status-label := Label {
-                        text: (root.system-pressure-pending ? "正在处理… · " : "") + root.system-pressure-status;
+                }
+                Rectangle { height: 1px; background: Design.line-soft; }
+                HorizontalLayout { padding: 16px; spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "记录内容"; width: 88px; font-size: Design.section-size; font-weight: 600; }
+                    Label {
+                        text: "每 2 秒记录一次 CPU 使用率、物理内存使用率，以及每块物理磁盘的活动时间、读取速度和写入速度。";
                         wrap: word-wrap;
-                        font-size: 16px;
-                        font-weight: 600;
                         horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        vertical-stretch: 0;
-                    }
-                    system-pressure-start-button := AppButton {
-                        text: "开始记录";
-                        primary: true;
-                        enabled: !root.system-pressure-pending && !root.system-pressure-running && root.confirm-kind == 0;
-                        clicked => { root.system-pressure-start(); }
-                    }
-                    system-pressure-stop-button := AppButton {
-                        text: "停止记录";
-                        enabled: !root.system-pressure-pending && root.system-pressure-running && root.confirm-kind == 0;
-                        clicked => { root.system-pressure-stop(); }
                     }
                 }
-                if root.system-pressure-error != "": system-pressure-error-label := Text {
-                    text: root.system-pressure-error;
-                    color: Design.danger-ink;
-                    wrap: word-wrap;
-                    vertical-stretch: 0;
-                }
-                Muted {
-                    text: "关闭窗口后仍会继续记录。要停止记录，请重新打开秒启工具箱，点击「停止记录」。重启电脑后需手动开始。";
-                    vertical-stretch: 0;
-                }
-                Rectangle { height: 1px; background: Design.line-soft; vertical-stretch: 0; }
-                Label { text: "记录内容"; font-size: 14px; font-weight: 600; vertical-stretch: 0; }
-                Label {
-                    text: "每 2 秒记录一次 CPU 使用率、物理内存使用率，以及每块物理磁盘的活动时间、读取速度和写入速度。";
-                    wrap: word-wrap;
-                    vertical-stretch: 0;
-                }
-                Rectangle { height: 1px; background: Design.line-soft; vertical-stretch: 0; }
-                Label { text: "固定输出路径"; font-size: 14px; font-weight: 600; vertical-stretch: 0; }
-                system-pressure-path-label := Label {
-                    text: root.system-pressure-path;
-                    wrap: word-wrap;
-                    vertical-stretch: 0;
-                }
-                Muted {
-                    text: "同一个 CSV 文件循环更新，只保留最近 20 分钟的数据。不足 20 分钟也可查看已有记录，停止后文件仍保留。";
-                    vertical-stretch: 0;
+                Rectangle { height: 1px; background: Design.line-soft; }
+                HorizontalLayout { padding: 16px; spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "后台记录"; width: 88px; font-size: Design.section-size; font-weight: 600; }
+                    Label {
+                        text: "关闭窗口后仍会继续记录。要停止记录，请重新打开秒启工具箱，点击「停止记录」。重启电脑后需手动开始。";
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
                 }
             }
         }
-        Rectangle { vertical-stretch: 1;}
+        Rectangle { vertical-stretch: 1; }
     }
 }

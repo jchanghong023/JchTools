@@ -1,42 +1,44 @@
 import { Design } from "../theme.slint";
-import { AppButton, Label, Muted, Pill, HintTip, Surface } from "../widgets.slint";
+import { AppButton, Label, Muted, Pill, HintTip, Ico, Surface } from "../widgets.slint";
 import { CodeAgentSharing, SharingNodeRow, SharingUsageRow, StateLabel } from "./codeagent-sharing.slint";
 
-component MetricCard inherits Surface {
+component ReportMetric inherits VerticalLayout {
     in property <string> caption;
     in property <string> value;
     in property <string> unit;
     horizontal-stretch: 1;
     min-width: 0px;
     preferred-width: 0px;
-    min-height: 79px;
-    VerticalLayout { padding: 14px; spacing: 4px;
-        Muted { text: root.caption; }
-        HorizontalLayout { spacing: 5px; cross-axis-alignment: end;
-            Label { text: root.value == "" ? "—" : root.value;
-                font-size: root.value.character-count > 14 ? 16px : 22px; font-weight: 700;
-                min-width: 0px; wrap: char-wrap; }
-            if root.value != "" && root.value != "—" && root.unit != "": Muted { text: root.unit; }
-            Rectangle { horizontal-stretch: 1; }
-        }
+    spacing: 4px;
+    Muted { text: root.caption; }
+    HorizontalLayout { spacing: 4px; cross-axis-alignment: end;
+        Label { text: root.value == "" ? "—" : root.value;
+            font-size: root.value.character-count > 14 ? Design.body-size : Design.title-size;
+            font-weight: 600; min-width: 0px; wrap: char-wrap; }
+        if root.value != "" && root.value != "—" && root.unit != "": Muted { text: root.unit; }
+        Rectangle { horizontal-stretch: 1; }
     }
+}
+
+component MetricDivider inherits Rectangle {
+    width: 1px; background: Design.line-soft;
 }
 
 component ReportHeading inherits HorizontalLayout {
     in property <string> title;
     in property <string> caption;
     in property <string> at;
-    spacing: 8px; min-height: 22px;
+    spacing: 8px; min-height: 24px;
     cross-axis-alignment: center;
-    Label { text: root.title; font-size: 14px; font-weight: 600; horizontal-stretch: 1; }
+    Label { text: root.title; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
     Muted { text: root.caption + (root.at == "" ? "未刷新" : root.at); horizontal-alignment: right; }
 }
 
 component ReportNotice inherits Rectangle {
     in property <string> message;
     in property <bool> failed;
-    border-radius: 6px;
-    background: root.failed ? Design.warning-bg : Design.soft;
+    border-radius: Design.control-radius;
+    background: root.failed ? Design.warning-bg : Design.inset;
     VerticalLayout { padding: 8px;
         Muted { text: root.message; color: root.failed ? Design.warning-ink : Design.text-muted; }
     }
@@ -54,8 +56,8 @@ component RangeActions inherits HorizontalLayout {
     cross-axis-alignment: center;
     horizontal-stretch: 0;
     Rectangle {
-        background: Design.inset; border-width: 1px; border-color: Design.line; border-radius: 5px;
-        HorizontalLayout { padding: 3px; spacing: 2px;
+        background: Design.inset; border-radius: Design.control-radius;
+        HorizontalLayout { padding: 2px; spacing: 2px;
             for caption[i] in ["今日", "本月", "累计"]: Period {
                 text: caption;
                 width: 48px;
@@ -70,7 +72,7 @@ component RangeActions inherits HorizontalLayout {
     }
     AppButton {
         text: root.busy ? "刷新中…" : "刷新";
-        inset: 7px; height: 29px;
+        inset: 8px; height: 32px;
         icon: 12;
         small: true;
         enabled: root.confirm-kind == 0 && !root.busy;
@@ -84,8 +86,6 @@ component RangeActions inherits HorizontalLayout {
 component ReportCell inherits Label {
     in property <bool> header;
     in property <bool> numeric;
-    in property <bool> mono;
-    font-family: root.mono && !root.header ? "Consolas" : "";
     color: root.header ? Design.text-muted : Design.text;
     font-weight: root.header ? 600 : 400;
     horizontal-alignment: root.numeric ? right : left;
@@ -102,29 +102,25 @@ component LoginCell inherits ReportCell {
     accessible-role: text;
     accessible-label: root.text;
     if !root.header && root.login != "—": Tooltip {
-        HintTip { width: 400px; body: "最近注册的 Windows 登录用户：" + root.login; }
+        HintTip { body: "最近注册的 Windows 登录用户：" + root.login; }
     }
-}
-
-component TableFrame inherits Rectangle {
-    border-width: 1px; border-radius: 5px; border-color: Design.line; clip: true;
-    VerticalLayout { padding: 1px; @children }
 }
 
 component NodeColumns inherits HorizontalLayout {
     in property <SharingNodeRow> entry;
     in property <bool> header;
-    padding-left: 10px; padding-right: 10px; spacing: 8px;
+    in property <bool> expanded;
+    padding-left: 8px; padding-right: 8px; spacing: 8px;
     cross-axis-alignment: center;
-    ReportCell { text: root.header ? "节点 IP" : root.entry.ip; header: root.header; mono: true; horizontal-stretch: 1.86; }
+    ReportCell { text: root.header ? "节点 IP" : root.entry.ip; header: root.header; horizontal-stretch: 1.86; }
     LoginCell { header: root.header; login: root.entry.login; horizontal-stretch: 1.35; }
-    HorizontalLayout { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; cross-axis-alignment: center;
+    HorizontalLayout { horizontal-stretch: 1.2; min-width: 0px; preferred-width: 0px; cross-axis-alignment: center;
         if root.header: ReportCell { text: "状态"; header: true; horizontal-stretch: 1; }
         if !root.header: StateLabel { caption: root.entry.state; good: root.entry.ready;
             caution: !root.entry.ready && root.entry.ratio >= 0; }
         if !root.header: Rectangle { horizontal-stretch: 1; }
     }
-    VerticalLayout { min-width: 0px; preferred-width: 0px; horizontal-stretch: 0.7; spacing: 3px;
+    VerticalLayout { min-width: 0px; preferred-width: 0px; horizontal-stretch: 0.7; spacing: 4px;
         ReportCell { text: root.header ? "并发" : root.entry.load; header: root.header; }
         if !root.header && root.entry.ratio >= 0: Rectangle {
             height: 4px; min-width: 0px;
@@ -137,6 +133,8 @@ component NodeColumns inherits HorizontalLayout {
     ReportCell { text: root.header ? "成功率" : root.entry.success; header: root.header; numeric: true; horizontal-stretch: 1; }
     ReportCell { text: root.header ? "首 Token" : root.entry.first; header: root.header; numeric: true; horizontal-stretch: 1; }
     ReportCell { text: root.header ? "生成速度" : root.entry.speed; header: root.header; numeric: true; horizontal-stretch: 1; }
+    Ico { kind: 9; visible: !root.header;
+        tint: root.expanded ? Design.accent-ink : Design.text-muted; }
 }
 
 component NodeLine inherits VerticalLayout {
@@ -145,17 +143,17 @@ component NodeLine inherits VerticalLayout {
     in property <int> confirm-kind;
     callback toggled();
     Rectangle {
-        min-height: 50px;
+        min-height: 40px;
         accessible-role: button;
         accessible-label: root.entry.ip + " · 登录用户 " + root.entry.login + " · " + root.entry.state + (root.open ? "，收起节点详情" : "，展开节点详情");
         accessible-enabled: root.confirm-kind == 0;
         accessible-expanded: root.open;
         accessible-action-default => { if root.confirm-kind == 0 { root.toggled(); } }
-        border-radius: 4px;
+        border-radius: Design.control-radius;
         border-width: keys.has-focus ? 1.5px : 0px;
         border-color: Design.accent-ink;
-        background: touch.pressed ? Design.press : touch.has-hover ? Design.hover : root.open ? Design.soft : transparent;
-        NodeColumns { entry: root.entry; }
+        background: touch.pressed ? Design.control-press : touch.has-hover ? Design.control-hover : root.open ? Design.nav-selected : transparent;
+        NodeColumns { entry: root.entry; expanded: root.open; }
         keys := FocusScope {
             enabled: root.confirm-kind == 0;
             key-pressed(event) => {
@@ -168,8 +166,8 @@ component NodeLine inherits VerticalLayout {
         touch := TouchArea { enabled: root.confirm-kind == 0; mouse-cursor: pointer; clicked => { root.toggled(); } }
     }
     if root.open: Rectangle {
-        background: Design.soft;
-        VerticalLayout { padding: 10px; spacing: 3px;
+        background: Design.inset;
+        VerticalLayout { padding: 8px; spacing: 4px;
             Muted { text: "节点标识：" + root.entry.id + "　·　" + root.entry.heartbeat
                     + "　·　可接收请求：" + (root.entry.ready ? "是" : "否"); wrap: char-wrap; }
             Muted { text: root.entry.detail; }
@@ -184,23 +182,26 @@ export component NodesPanel inherits VerticalLayout {
     in property <int> confirm-kind;
     property <string> opened-node;
     in property <bool> compact;
-    spacing: root.compact ? 11px : 14px;
+    spacing: 8px;
     vertical-stretch: 0;
-    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-        Label { text: "共享节点"; font-size: 16px; font-weight: 600; horizontal-stretch: 1; }
-        RangeActions { nodes: true; confirm-kind: root.confirm-kind; }
-    }
-    HorizontalLayout { spacing: 12px;
-        MetricCard { caption: "在线节点"; value: CodeAgentSharing.online; unit: "台"; }
-        MetricCard { caption: "可用节点"; value: CodeAgentSharing.available; unit: "台"; }
-        MetricCard { caption: "并发负载"; value: CodeAgentSharing.used; unit: "/ " + CodeAgentSharing.slots; }
-    }
     Surface {
-        VerticalLayout { padding: root.compact ? 14px : 18px; spacing: root.compact ? 7px : 12px;
-            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
+        VerticalLayout { padding: root.compact ? 12px : 16px; spacing: 8px;
+            HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+                Label { text: "共享节点"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+                RangeActions { nodes: true; confirm-kind: root.confirm-kind; }
+            }
+            Rectangle { height: 1px; background: Design.line-soft; }
+            HorizontalLayout { spacing: 16px;
+                ReportMetric { caption: "在线节点"; value: CodeAgentSharing.online; unit: "台"; }
+                MetricDivider { }
+                ReportMetric { caption: "可用节点"; value: CodeAgentSharing.available; unit: "台"; }
+                MetricDivider { }
+                ReportMetric { caption: "并发负载"; value: CodeAgentSharing.used; unit: "/ " + CodeAgentSharing.slots; }
+            }
+            Rectangle { height: 1px; background: Design.line-soft; }
             ReportHeading { title: "节点运行情况"; caption: "更新时间："; at: CodeAgentSharing.nodes-at; }
             if CodeAgentSharing.nodes-status != "": ReportNotice { message: CodeAgentSharing.nodes-status; failed: CodeAgentSharing.nodes-failed; }
-            if CodeAgentSharing.nodes.length == 0: VerticalLayout { padding: 12px; spacing: 6px; cross-axis-alignment: center;
+            if CodeAgentSharing.nodes.length == 0: VerticalLayout { padding: 12px; spacing: 8px; cross-axis-alignment: center;
                 Label { font-weight: 600; text: CodeAgentSharing.nodes-failed ? "节点状态不可用"
                     : CodeAgentSharing.nodes-busy ? "正在读取节点状态…"
                     : CodeAgentSharing.online == "0" ? "暂无共享节点" : "尚未获取节点状态"; }
@@ -210,8 +211,8 @@ export component NodesPanel inherits VerticalLayout {
                     clicked => { CodeAgentSharing.refresh-nodes(); } }
             }
             if CodeAgentSharing.nodes.length > 0 && CodeAgentSharing.available == "0" && CodeAgentSharing.nodes-status == "": ReportNotice { message: "暂无可用共享节点。"; }
-            if CodeAgentSharing.nodes.length > 0: TableFrame {
-                Rectangle { height: 39px; background: Design.inset;
+            if CodeAgentSharing.nodes.length > 0: VerticalLayout {
+                Rectangle { height: 32px; background: Design.inset; border-radius: Design.control-radius;
                     NodeColumns { header: true; }
                 }
                 for node in CodeAgentSharing.nodes: NodeLine {
@@ -228,21 +229,21 @@ component UsageLine inherits Rectangle {
     in property <SharingUsageRow> entry;
     in property <bool> heading;
     in property <bool> contribution;
-    min-height: root.heading ? 39px : 43px;
+    min-height: root.heading ? 32px : 36px;
     background: root.heading ? Design.inset : transparent;
-    border-radius: root.heading ? 4px : 0px;
+    border-radius: root.heading ? Design.control-radius : 0px;
     VerticalLayout {
-        HorizontalLayout { padding-left: 10px; padding-right: 10px; padding-top: 3px; padding-bottom: 3px;
+        HorizontalLayout { padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
             spacing: 8px; cross-axis-alignment: center; vertical-stretch: 1;
-            ReportCell { text: root.entry.name; header: root.heading; mono: true; horizontal-stretch: 1;
+            ReportCell { text: root.entry.name; header: root.heading; horizontal-stretch: 1;
                 accessible-role: text; accessible-label: root.entry.name; accessible-description: root.entry.id;
-                if root.contribution && !root.heading: Tooltip { HintTip { width: 400px; body: "最近 IP：" + root.entry.name + " · 节点标识：" + root.entry.id; } }
+                if root.contribution && !root.heading: Tooltip { HintTip { body: "最近 IP：" + root.entry.name + " · 节点标识：" + root.entry.id; } }
             }
             if root.contribution: LoginCell { header: root.heading; login: root.entry.login; horizontal-stretch: 1; }
             ReportCell { text: root.entry.input; header: root.heading; numeric: true; horizontal-stretch: 1.1; }
             ReportCell { text: root.entry.output; header: root.heading; numeric: true; horizontal-stretch: 1.1; }
             ReportCell { text: root.entry.total; header: root.heading; numeric: true; horizontal-stretch: 0.9;
-                font-weight: root.heading ? 600 : 700; }
+                font-weight: 600; }
         }
         if !root.heading: Rectangle { height: 1px; background: Design.line-soft; }
     }
@@ -252,34 +253,37 @@ export component UsagePanel inherits VerticalLayout {
     in property <int> confirm-kind;
     property <bool> contribution: CodeAgentSharing.contribution;
     in property <bool> compact;
-    spacing: root.compact ? 11px : 14px;
+    spacing: 8px;
     vertical-stretch: 0;
-    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-        Rectangle {
-            background: Design.inset; border-width: 1px; border-color: Design.line; border-radius: 5px; horizontal-stretch: 0;
-            HorizontalLayout { padding: 3px; spacing: 2px;
-                Period { text: "按账号消耗"; width: 84px; active: !root.contribution; enabled: root.confirm-kind == 0;
-                    clicked => { CodeAgentSharing.view-usage(false); } }
-                Period { text: "按节点贡献"; width: 84px; active: root.contribution; enabled: root.confirm-kind == 0;
-                    clicked => { CodeAgentSharing.view-usage(true); } }
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        RangeActions { confirm-kind: root.confirm-kind; }
-    }
-    HorizontalLayout { spacing: 12px;
-        MetricCard { caption: "总 Token"; value: CodeAgentSharing.usage-total; }
-        MetricCard { caption: "输入 Token"; value: CodeAgentSharing.usage-input; }
-        MetricCard { caption: "输出 Token"; value: CodeAgentSharing.usage-output; }
-    }
     Surface {
-        VerticalLayout { padding: root.compact ? 14px : 18px; spacing: root.compact ? 7px : 12px;
-            padding-left: root.compact ? 16px : 19px; padding-right: root.compact ? 16px : 19px;
+        VerticalLayout { padding: root.compact ? 12px : 16px; spacing: 8px;
+            HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+                Rectangle {
+                    background: Design.inset; border-radius: Design.control-radius; horizontal-stretch: 0;
+                    HorizontalLayout { padding: 2px; spacing: 2px;
+                        Period { text: "按账号消耗"; width: 88px; active: !root.contribution; enabled: root.confirm-kind == 0;
+                            clicked => { CodeAgentSharing.view-usage(false); } }
+                        Period { text: "按节点贡献"; width: 88px; active: root.contribution; enabled: root.confirm-kind == 0;
+                            clicked => { CodeAgentSharing.view-usage(true); } }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                RangeActions { confirm-kind: root.confirm-kind; }
+            }
+            Rectangle { height: 1px; background: Design.line-soft; }
+            HorizontalLayout { spacing: 16px;
+                ReportMetric { caption: "总 Token"; value: CodeAgentSharing.usage-total; }
+                MetricDivider { }
+                ReportMetric { caption: "输入 Token"; value: CodeAgentSharing.usage-input; }
+                MetricDivider { }
+                ReportMetric { caption: "输出 Token"; value: CodeAgentSharing.usage-output; }
+            }
+            Rectangle { height: 1px; background: Design.line-soft; }
             ReportHeading { title: root.contribution ? "共享节点贡献明细" : "账号消耗明细";
                 caption: "统计更新时间："; at: CodeAgentSharing.usage-at; }
             if CodeAgentSharing.usage-status != "": ReportNotice { message: CodeAgentSharing.usage-status; failed: CodeAgentSharing.usage-failed; }
             if CodeAgentSharing.usage-info != "": ReportNotice { message: CodeAgentSharing.usage-info; failed: true; }
-            if CodeAgentSharing.usage-rows.length > 0: TableFrame {
+            if CodeAgentSharing.usage-rows.length > 0: VerticalLayout {
                 UsageLine { heading: true; contribution: root.contribution; entry: {
                     name: root.contribution ? "节点 IP" : "账号", id: "", login: "",
                     input: "输入 Token", output: "输出 Token", total: "总 Token" }; }
@@ -291,10 +295,10 @@ export component UsagePanel inherits VerticalLayout {
             }
             if CodeAgentSharing.usage-count != "": HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 Muted { text: "共 " + CodeAgentSharing.usage-count + " 条记录"; horizontal-stretch: 1; }
-                if CodeAgentSharing.usage-page != "": AppButton { text: "上一页"; height: 29px; inset: 9px; small: true;
+                if CodeAgentSharing.usage-page != "": AppButton { text: "上一页"; height: 32px; inset: 8px; small: true;
                     enabled: root.confirm-kind == 0 && CodeAgentSharing.usage-prev; clicked => { CodeAgentSharing.page-usage(-1); } }
                 if CodeAgentSharing.usage-page != "": Muted { text: CodeAgentSharing.usage-page; }
-                if CodeAgentSharing.usage-page != "": AppButton { text: "下一页"; height: 29px; inset: 9px; small: true;
+                if CodeAgentSharing.usage-page != "": AppButton { text: "下一页"; height: 32px; inset: 8px; small: true;
                     enabled: root.confirm-kind == 0 && CodeAgentSharing.usage-next; clicked => { CodeAgentSharing.page-usage(1); } }
             }
         }

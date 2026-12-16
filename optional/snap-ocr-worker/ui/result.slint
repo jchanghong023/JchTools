@@ -1,110 +1,131 @@
-// 独立截图服务的结果与设置窗口；结果正文只保存在内存和用户剪贴板。
-import { TextEdit, Button, CheckBox, Palette, ScrollView } from "std-widgets.slint";
+// 独立截图服务的进度、设置与结果窗口；结果正文只保存在内存和用户剪贴板。
+import { TextEdit, CheckBox, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { Design } from "../../../ui/theme.slint";
+import { AppButton } from "../../../ui/widgets.slint";
 
 export global SnapTheme {
-    in-out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
-    in-out property <color> background: dark ? #15171b : #fbfbfd;
-    in-out property <color> surface: dark ? #1e2127 : #ffffff;
-    in-out property <color> text: dark ? #eef1f8 : #1c1d22;
-    in-out property <color> text-secondary: dark ? #a7aebb : #5b5f6b;
-    in-out property <color> accent: dark ? #6aa2ff : #2563cf;
-    // S9-02（U-06）：错误提示红色令牌，浅/深两套。
-    in-out property <color> danger: dark ? #e5484d : #dc2626;
-    in-out property <color> border: dark ? #383d46 : #d9dbe3;
+    public function apply-dark(enabled: bool) {
+        Design.dark = enabled;
+        Palette.color-scheme = enabled ? ColorScheme.dark : ColorScheme.light;
+    }
 }
 
-export component ResultWindow inherits Window {
+component SnapWindow inherits Window {
+    init => { Design.dark = Palette.color-scheme == ColorScheme.dark; }
+    icon: @image-url("../../../resources/app-icon.png");
+    background: Design.canvas;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: Design.body-size;
+}
+
+component SnapPanel inherits Rectangle {
+    background: Design.card;
+    border-radius: Design.panel-radius;
+    border-width: 1px;
+    border-color: Design.line;
+}
+
+component SnapHeading inherits Text {
+    color: Design.text;
+    font-size: Design.title-size;
+    font-weight: 600;
+}
+
+component SnapSection inherits Text {
+    color: Design.text;
+    font-size: Design.body-size;
+    font-weight: 600;
+}
+
+component SnapNote inherits Text {
+    color: Design.text-muted;
+    font-size: 12px;
+}
+
+component SnapDivider inherits Rectangle {
+    height: 1px;
+    background: Design.line;
+}
+
+component SnapButton inherits AppButton {
+    small: true;
+    inset: 12px;
+}
+
+export component ResultWindow inherits SnapWindow {
     callback copy-all();
     callback close-requested();
     in property <string> ocr-text;
     in property <string> hint: "";
     // S9-02（U-06）：错误提示（如复制失败）置 true 走 danger 红色；信息性提示保持 accent 蓝色。
     in property <bool> hint-error: false;
-    in property <color> token-background: SnapTheme.background;
-    in property <color> token-surface: SnapTheme.surface;
-    in property <color> token-text: SnapTheme.text;
-    in property <color> token-text-secondary: SnapTheme.text-secondary;
-    in property <color> token-accent: SnapTheme.accent;
-    in property <color> token-danger: SnapTheme.danger;
-    in property <color> token-border: SnapTheme.border;
 
     title: "截图 OCR 结果 · 秒启工具箱";
-    icon: @image-url("../../../resources/app-icon.png");
-    background: root.token-background;
     forward-focus: editor;
 
     VerticalLayout {
-        padding: 0px;
-        Rectangle {
-            height: 40px;
-            background: root.token-surface;
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 8px;
-                spacing: 8px;
-                Text {
-                    text: "截图 OCR 结果";
-                    color: root.token-text;
-                    font-size: 14px;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Button { text: "复制全部"; clicked => { root.copy-all(); } }
-                Button { text: "关闭"; clicked => { root.close-requested(); } }
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            SnapHeading {
+                text: "截图 OCR 结果";
+                min-width: 0px;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
             }
+            SnapButton {
+                text: "复制全部";
+                primary: true;
+                clicked => { root.copy-all(); }
+            }
+            SnapButton { text: "关闭"; clicked => { root.close-requested(); } }
         }
 
-        FocusScope {
+        // 保留原生滚动、选区及右键菜单。
+        SnapPanel {
             vertical-stretch: 1;
-            horizontal-stretch: 1;
-            KeyBinding { keys: @keys(Control + C); activated => { editor.copy(); } }
-            KeyBinding { keys: @keys(Control + A); activated => { editor.select-all(); } }
-            editor := TextEdit {
-                width: 100%;
-                height: 100%;
-                text: root.ocr-text;
-                read-only: true;
-                wrap: TextWrap.no-wrap;
-                font-family: "Noto Sans Mono CJK SC";
-                font-size: 16px;
+            border-width: 0px;
+            FocusScope {
+                KeyBinding { keys: @keys(Control + C); activated => { editor.copy(); } }
+                KeyBinding { keys: @keys(Control + A); activated => { editor.select-all(); } }
+                editor := TextEdit {
+                    width: 100%;
+                    height: 100%;
+                    text: root.ocr-text;
+                    read-only: true;
+                    wrap: TextWrap.no-wrap;
+                    font-family: "Noto Sans Mono CJK SC";
+                    font-size: 16px;
+                }
             }
         }
 
-        Rectangle {
-            height: 26px;
-            background: root.token-surface;
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                Text {
-                    text: "Ctrl+A 全选 · Ctrl+C/右键复制所选 · 复制全部后关闭";
-                    color: root.token-text-secondary;
-                    font-size: 11px;
-                    vertical-alignment: center;
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Text {
-                    text: root.hint;
-                    color: root.hint-error ? root.token-danger : root.token-accent;
-                    font-size: 11px;
-                    vertical-alignment: center;
-                }
-            }
+        SnapDivider { }
+        if root.hint != "" : SnapNote {
+            text: root.hint;
+            color: root.hint-error ? Design.danger-ink : Design.accent-ink;
+            wrap: word-wrap;
+        }
+        SnapNote {
+            text: "Ctrl+A 全选 · Ctrl+C/右键复制所选 · 复制全部后关闭";
+            overflow: elide;
         }
     }
 }
 
-export component ProgressWindow inherits Window {
+export component ProgressWindow inherits SnapWindow {
     callback cancel-requested();
     in property <string> stage: "正在识别…";
     in-out property <bool> cancelling: false;
 
     title: "截图 OCR · 秒启工具箱";
-    icon: @image-url("../../../resources/app-icon.png");
     width: 340px;
     height: 140px;
-    background: SnapTheme.background;
     forward-focus: key-handler;
 
     key-handler := FocusScope {
@@ -116,22 +137,31 @@ export component ProgressWindow inherits Window {
             } else { reject }
         }
         VerticalLayout {
-            padding: 18px;
-            spacing: 14px;
-            Text {
-                text: root.cancelling ? "正在取消…" : root.stage;
-                color: SnapTheme.text;
-                font-size: 16px;
-            }
-            Rectangle { vertical-stretch: 1; }
-            HorizontalLayout {
-                Rectangle { horizontal-stretch: 1; }
-                Button {
-                    text: "取消";
-                    enabled: !root.cancelling;
-                    clicked => {
-                        root.cancelling = true;
-                        root.cancel-requested();
+            padding: 12px;
+            SnapPanel {
+                VerticalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 4px;
+                    SnapHeading { text: "截图 OCR"; }
+                    Text {
+                        text: root.cancelling ? "正在取消…" : root.stage;
+                        color: Design.text-muted;
+                        overflow: elide;
+                    }
+                    ProgressIndicator { indeterminate: true; height: 3px; }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: end;
+                        SnapButton {
+                            text: "取消";
+                            enabled: !root.cancelling;
+                            clicked => {
+                                root.cancelling = true;
+                                root.cancel-requested();
+                            }
+                        }
                     }
                 }
             }
@@ -139,7 +169,7 @@ export component ProgressWindow inherits Window {
     }
 }
 
-export component SettingsWindow inherits Window {
+export component SettingsWindow inherits SnapWindow {
     callback save-settings(string, bool) -> bool;
     callback retry-model();
     callback initialize-assets();
@@ -155,7 +185,9 @@ export component SettingsWindow inherits Window {
     in property <bool> autostart-enabled: false;
     in-out property <bool> autostart-draft: false;
     in property <string> model-status: "未初始化";
+    in property <bool> model-failed: false;
     in property <string> status-message: "";
+    in property <bool> status-error: false;
     in property <bool> model-loading: false;
     in property <bool> recognizing: false;
     in property <bool> needs-initialization: false;
@@ -175,26 +207,212 @@ export component SettingsWindow inherits Window {
     changed status-message => { root.status-detail-open = false; }
 
     title: "截图 OCR 设置 · 秒启工具箱";
-    icon: @image-url("../../../resources/app-icon.png");
     width: 560px;
     height: 480px;
-    background: SnapTheme.background;
+
+    hotkey-focus := FocusScope {
+        height: 0px;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (root.recording) {
+                if (event.text == Key.Escape && !event.modifiers.control
+                    && !event.modifiers.alt && !event.modifiers.shift && !event.modifiers.meta) {
+                    root.recording = false;
+                } else if (event.text != Key.Control && event.text != Key.ControlR
+                         && event.text != Key.Alt && event.text != Key.AltGr
+                         && event.text != Key.Shift && event.text != Key.ShiftR
+                         && event.text != Key.Meta && event.text != Key.MetaR) {
+                    // 带 Shift 的符号键先经 Rust 侧反向映射还原原键（O-14），
+                    // 否则 Shift+7 录成 "&" 会被热键解析拒绝。
+                    root.draft-key = root.normalize-shift-key(event.modifiers.shift,
+                        event.text == Key.Backspace ? "Backspace"
+                        : event.text == Key.Tab ? "Tab"
+                        : event.text == Key.Return ? "Return"
+                        : event.text == Key.Escape ? "Escape"
+                        : event.text == Key.Space ? "Space"
+                        : event.text == Key.PageUp ? "PageUp"
+                        : event.text == Key.PageDown ? "PageDown"
+                        : event.text == Key.End ? "End"
+                        : event.text == Key.Home ? "Home"
+                        : event.text == Key.UpArrow ? "Up"
+                        : event.text == Key.DownArrow ? "Down"
+                        : event.text == Key.LeftArrow ? "Left"
+                        : event.text == Key.RightArrow ? "Right"
+                        : event.text == Key.Insert ? "Insert"
+                        : event.text == Key.Delete ? "Delete"
+                        : event.text == Key.F1 ? "F1"
+                        : event.text == Key.F2 ? "F2"
+                        : event.text == Key.F3 ? "F3"
+                        : event.text == Key.F4 ? "F4"
+                        : event.text == Key.F5 ? "F5"
+                        : event.text == Key.F6 ? "F6"
+                        : event.text == Key.F7 ? "F7"
+                        : event.text == Key.F8 ? "F8"
+                        : event.text == Key.F9 ? "F9"
+                        : event.text == Key.F10 ? "F10"
+                        : event.text == Key.F11 ? "F11"
+                        : event.text == Key.F12 ? "F12"
+                        : event.text == Key.F13 ? "F13"
+                        : event.text == Key.F14 ? "F14"
+                        : event.text == Key.F15 ? "F15"
+                        : event.text == Key.F16 ? "F16"
+                        : event.text == Key.F17 ? "F17"
+                        : event.text == Key.F18 ? "F18"
+                        : event.text == Key.F19 ? "F19"
+                        : event.text == Key.F20 ? "F20"
+                        : event.text == Key.F21 ? "F21"
+                        : event.text == Key.F22 ? "F22"
+                        : event.text == Key.F23 ? "F23"
+                        : event.text == Key.F24 ? "F24"
+                        : event.text);
+                    root.draft-control = event.modifiers.control;
+                    root.draft-alt = event.modifiers.alt;
+                    root.draft-shift = event.modifiers.shift;
+                    root.draft-meta = event.modifiers.meta;
+                    root.recording = false;
+                }
+                accept
+            } else { reject }
+        }
+    }
 
     VerticalLayout {
-        padding: 20px;
-        spacing: 12px;
-        Text { text: "截图 OCR 设置"; font-size: 20px; font-weight: 700; color: SnapTheme.text; }
-        Text { text: "关闭主界面后，截图服务仍驻留托盘。"; color: SnapTheme.text-secondary; }
-        HorizontalLayout {
-            spacing: 12px;
-            Text { text: "当前热键：" + root.hotkey-label; vertical-alignment: center; color: SnapTheme.text; }
-            Button {
-                text: root.recording ? "请按下新热键（Esc 取消）"
-                     : root.draft-key != "" ? root.draft-label + " · 点击重录" : "录制新热键";
-                clicked => { root.recording = true; hotkey-focus.focus(); }
+        padding: 16px;
+        spacing: 8px;
+        VerticalLayout {
+            spacing: 4px;
+            SnapHeading { text: "截图 OCR 设置"; }
+            SnapNote { text: "关闭主界面后，截图服务仍驻留托盘。"; }
+        }
+
+        SnapPanel {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        SnapSection { text: "当前热键"; }
+                        SnapNote { text: root.hotkey-label; }
+                    }
+                    SnapButton {
+                        text: root.recording ? "请按下新热键（Esc 取消）"
+                             : root.draft-key != "" ? root.draft-label + " · 点击重录" : "录制新热键";
+                        clicked => { root.recording = true; hotkey-focus.focus(); }
+                    }
+                }
+                SnapDivider {}
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        SnapSection { text: "开机启动"; }
+                        SnapNote { text: "移动或删除程序前，请先关闭开机启动。"; }
+                    }
+                    CheckBox {
+                        text: "登录后自动启动截图服务";
+                        checked <=> root.autostart-draft;
+                        font-size: Design.body-size;
+                    }
+                }
+                SnapDivider {}
+                HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        SnapSection { text: "模型状态"; }
+                        SnapNote {
+                            text: root.model-status;
+                            color: root.model-failed ? Design.danger-ink : Design.text-muted;
+                            overflow: elide;
+                        }
+                    }
+                    if root.needs-initialization : SnapButton {
+                        text: "打开主界面初始化资产";
+                        clicked => { root.initialize-assets(); }
+                    }
+                    SnapButton {
+                        text: "重试加载模型";
+                        enabled: !root.model-loading;
+                        clicked => { root.retry-model(); }
+                    }
+                    if root.recognizing : SnapButton {
+                        text: "取消当前识别";
+                        clicked => { root.cancel-recognition(); }
+                    }
+                }
+                if root.status-message != "" : SnapDivider {}
+                if root.status-message != "" : HorizontalLayout {
+                    spacing: 8px;
+                    SnapNote {
+                        text: root.status-message;
+                        color: root.status-error ? Design.danger-ink : Design.accent-ink;
+                        overflow: elide;
+                        min-width: 0px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    SnapButton {
+                        text: root.status-detail-open ? "收起详情" : "查看详情";
+                        clicked => { root.status-detail-open = !root.status-detail-open; }
+                    }
+                }
+                if root.status-message != "" && root.status-detail-open : status-details := ScrollView {
+                    height: 80px;
+                    content-width: status-details.visible-width;
+                    SnapNote {
+                        x: 0px; y: 0px; width: status-details.visible-width;
+                        height: self.preferred-height;
+                        text: root.status-message;
+                        color: root.status-error ? Design.danger-ink : Design.accent-ink;
+                        wrap: word-wrap;
+                    }
+                }
             }
-            Button {
+        }
+
+        Rectangle { vertical-stretch: 1; }
+        if root.confirm-exit : SnapPanel {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 4px;
+                Text {
+                    text: root.force-exit-available ? "截图推理尚未结束；其他任务停止后可强制退出。"
+                         : root.exit-waiting ? "正在等待任务安全结束，后台退出后热键与托盘将停止。"
+                                             : "确定退出后台服务？截图与 Xberg 将停止。";
+                    color: Design.text;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    if !root.exit-waiting : SnapButton { text: "取消"; clicked => { root.confirm-exit = false; } }
+                    if root.exit-waiting : SnapButton { text: "隐藏设置"; clicked => { root.close-requested(); } }
+                    if !root.exit-waiting : SnapButton {
+                        text: "确认退出"; destructive: true;
+                        clicked => { root.exit-service(); }
+                    }
+                    if root.force-exit-available : SnapButton {
+                        text: "强制退出"; destructive: true;
+                        clicked => { root.force-exit-service(); }
+                    }
+                }
+            }
+        }
+        SnapDivider {}
+        HorizontalLayout {
+            spacing: 8px;
+            SnapButton { text: "退出后台服务"; clicked => { root.confirm-exit = true; } }
+            Rectangle { horizontal-stretch: 1; }
+            SnapButton {
                 text: "保存设置";
+                primary: true;
                 enabled: root.draft-key != "" || root.autostart-draft != root.autostart-enabled;
                 clicked => {
                     if (root.save-settings(root.draft-key != "" ? root.draft-label : root.hotkey-label,
@@ -204,153 +422,7 @@ export component SettingsWindow inherits Window {
                     }
                 }
             }
-        }
-        hotkey-focus := FocusScope {
-            height: 1px;
-            focus-on-tab-navigation: false;
-            key-pressed(event) => {
-                if (root.recording) {
-                    if (event.text == Key.Escape && !event.modifiers.control
-                        && !event.modifiers.alt && !event.modifiers.shift && !event.modifiers.meta) {
-                        root.recording = false;
-                    } else if (event.text != Key.Control && event.text != Key.ControlR
-                             && event.text != Key.Alt && event.text != Key.AltGr
-                             && event.text != Key.Shift && event.text != Key.ShiftR
-                             && event.text != Key.Meta && event.text != Key.MetaR) {
-                        // 带 Shift 的符号键先经 Rust 侧反向映射还原原键（O-14），
-                        // 否则 Shift+7 录成 "&" 会被热键解析拒绝。
-                        root.draft-key = root.normalize-shift-key(event.modifiers.shift,
-                            event.text == Key.Backspace ? "Backspace"
-                            : event.text == Key.Tab ? "Tab"
-                            : event.text == Key.Return ? "Return"
-                            : event.text == Key.Escape ? "Escape"
-                            : event.text == Key.Space ? "Space"
-                            : event.text == Key.PageUp ? "PageUp"
-                            : event.text == Key.PageDown ? "PageDown"
-                            : event.text == Key.End ? "End"
-                            : event.text == Key.Home ? "Home"
-                            : event.text == Key.UpArrow ? "Up"
-                            : event.text == Key.DownArrow ? "Down"
-                            : event.text == Key.LeftArrow ? "Left"
-                            : event.text == Key.RightArrow ? "Right"
-                            : event.text == Key.Insert ? "Insert"
-                            : event.text == Key.Delete ? "Delete"
-                            : event.text == Key.F1 ? "F1"
-                            : event.text == Key.F2 ? "F2"
-                            : event.text == Key.F3 ? "F3"
-                            : event.text == Key.F4 ? "F4"
-                            : event.text == Key.F5 ? "F5"
-                            : event.text == Key.F6 ? "F6"
-                            : event.text == Key.F7 ? "F7"
-                            : event.text == Key.F8 ? "F8"
-                            : event.text == Key.F9 ? "F9"
-                            : event.text == Key.F10 ? "F10"
-                            : event.text == Key.F11 ? "F11"
-                            : event.text == Key.F12 ? "F12"
-                            : event.text == Key.F13 ? "F13"
-                            : event.text == Key.F14 ? "F14"
-                            : event.text == Key.F15 ? "F15"
-                            : event.text == Key.F16 ? "F16"
-                            : event.text == Key.F17 ? "F17"
-                            : event.text == Key.F18 ? "F18"
-                            : event.text == Key.F19 ? "F19"
-                            : event.text == Key.F20 ? "F20"
-                            : event.text == Key.F21 ? "F21"
-                            : event.text == Key.F22 ? "F22"
-                            : event.text == Key.F23 ? "F23"
-                            : event.text == Key.F24 ? "F24"
-                            : event.text);
-                        root.draft-control = event.modifiers.control;
-                        root.draft-alt = event.modifiers.alt;
-                        root.draft-shift = event.modifiers.shift;
-                        root.draft-meta = event.modifiers.meta;
-                        root.recording = false;
-                    }
-                    accept
-                } else { reject }
-            }
-        }
-        CheckBox {
-            text: "登录后自动启动截图服务";
-            checked: root.autostart-draft;
-            toggled => { root.autostart-draft = self.checked; }
-        }
-        Text { text: "移动或删除程序前，请先关闭开机启动。"; color: SnapTheme.text-secondary; font-size: 12px; }
-        Rectangle { height: 1px; background: SnapTheme.border; }
-        Text { text: "模型状态：" + root.model-status; color: SnapTheme.text; }
-        HorizontalLayout {
-            spacing: 10px;
-            if root.needs-initialization : Button {
-                text: "打开主界面初始化资产";
-                clicked => { root.initialize-assets(); }
-            }
-            Button {
-                text: "重试加载模型";
-                enabled: !root.model-loading;
-                clicked => { root.retry-model(); }
-            }
-            if root.recognizing : Button {
-                text: "取消当前识别";
-                clicked => { root.cancel-recognition(); }
-            }
-        }
-        if root.status-message != "": VerticalLayout {
-            spacing: 4px;
-            HorizontalLayout {
-                height: 24px;
-                Text {
-                    text: root.status-message;
-                    color: SnapTheme.accent;
-                    overflow: elide;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                Button {
-                    text: root.status-detail-open ? "收起详情" : "查看详情";
-                    clicked => { root.status-detail-open = !root.status-detail-open; }
-                }
-            }
-            if root.status-detail-open : status-details := ScrollView {
-                height: 96px;
-                content-width: status-details.visible-width;
-                Text {
-                    x: 0px; y: 0px; width: status-details.visible-width;
-                    height: self.preferred-height;
-                    text: root.status-message;
-                    color: SnapTheme.accent;
-                    wrap: word-wrap;
-                    vertical-alignment: top;
-                }
-            }
-        }
-        Rectangle { vertical-stretch: 1; }
-        if root.confirm-exit : Rectangle {
-            height: root.exit-waiting ? 76px : 54px;
-            background: SnapTheme.surface;
-            VerticalLayout {
-                padding: 8px;
-                spacing: 4px;
-                Text {
-                    text: root.force-exit-available ? "截图推理尚未结束；其他任务停止后可强制退出。"
-                         : root.exit-waiting ? "正在等待任务安全结束，后台退出后热键与托盘将停止。"
-                                             : "确定退出后台服务？截图与 Xberg 将停止。";
-                    color: SnapTheme.text;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    if !root.exit-waiting : Button { text: "取消"; clicked => { root.confirm-exit = false; } }
-                    if root.exit-waiting : Button { text: "隐藏设置"; clicked => { root.close-requested(); } }
-                    if !root.exit-waiting : Button { text: "确认退出"; clicked => { root.exit-service(); } }
-                    if root.force-exit-available : Button { text: "强制退出"; clicked => { root.force-exit-service(); } }
-                }
-            }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            Button { text: "退出后台服务"; clicked => { root.confirm-exit = true; } }
-            Rectangle { horizontal-stretch: 1; }
-            Button { text: "关闭设置"; clicked => { root.close-requested(); } }
+            SnapButton { text: "关闭设置"; clicked => { root.close-requested(); } }
         }
     }
 }

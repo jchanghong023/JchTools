@@ -563,7 +563,7 @@ mod tests {
         assert!(super::discovery::discover_bundle(&command, Some(&aliases), || Ok(None)).unwrap().is_none());
     }
 
-    // XB-18/XB-20/XB-21：便携包或普通安装包缺少本包引擎时，不能悄悄采用另一安装。
+    // XB-18/XB-20/XB-21：当前安装缺少本包引擎时，不能悄悄采用另一安装。
     // 这里只构造发现所需的目录项，不执行引擎，也不读取真实用户注册表。
     #[test]
     fn review_f33_missing_local_bundle_does_not_select_registered_installation() {

@@ -197,7 +197,7 @@ fn apply_rule_text(
     }
 }
 
-/// 同步回调装配：规则表、分区/工具导航、主题与输入校验——纯属性/状态操作，
+/// 同步回调装配：规则表、分区/工具导航与输入校验——纯属性/状态操作，
 /// 不依赖事件循环，独立成函数以便无头 GUI 测试直接装配后断言。
 pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
     ui.set_app_version(jchtools_foundation::APP_VERSION.into());
@@ -361,25 +361,6 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
                         sync_rules(&ui, &state.borrow());
                     }
                 }
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        // 主题选择在「关于」页（应用级设置，不属于目录整理的处理规则）；
-        // changed() 对 theme 键会跳过计划失效并直接套用。
-        ui.on_select_theme(move |choice| {
-            if let Some(ui) = weak.upgrade() {
-                let value = match choice {
-                    1 => "light",
-                    2 => "dark",
-                    _ => {
-                        ui.set_system_dark(super::system_dark());
-                        "system"
-                    }
-                };
-                changed(&ui, &state, "theme", &value.into());
             }
         });
     }

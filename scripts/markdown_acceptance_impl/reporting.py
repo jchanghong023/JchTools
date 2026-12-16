@@ -43,7 +43,7 @@ def _fixture_summary(item: Item) -> str:
 
 
 def print_list() -> int:
-    print("转 Markdown 验收条目总表（附录 A 26 项 + GUI E2E + 双形态/环境前置）")
+    print("转 Markdown 验收条目总表（附录 A 26 项 + GUI E2E + 安装版与环境前置）")
     print("入口形态：仅 GUI（T-04 无 CLI；矩阵经 pywinauto 驱动真实公开入口，B 组引用 gui_smoke 阶段）")
     print("=" * 118)
     for item in ITEMS:

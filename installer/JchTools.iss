@@ -1,11 +1,11 @@
 ; JchTools 安装脚本（Inno Setup 6，CONTRACT P-05/E-04）
 ; 交付形态：安装到当前用户目录（免管理员/UAC）+ 桌面快捷方式（默认创建）
 ; + 开始菜单入口 + 控制面板卸载项；不要求代码签名、不公开分发。
-; 用法：ISCC.exe /DVersion=<主程序版本> /DPackageSuffix=<版本-时间戳> /DSourceDir=<发布目录> /DOutputDir=<输出目录> installer\JchTools.iss
-; SourceDir 指向 package-windows.ps1 组装好的便携目录（含 EXE 与许可证材料）。
+; 用法：ISCC.exe /DVersion=<主程序版本> /DPackageSuffix=<版本-时间戳> /DSourceDir=<安装源目录> /DOutputDir=<输出目录> installer\JchTools.iss
+; SourceDir 指向 package-windows.ps1 组装好的安装源目录（含 EXE 与许可证材料）。
 
 #ifndef SourceDir
-#error "需要 /DSourceDir=<发布目录>（package-windows.ps1 组装的便携目录）"
+#error "需要 /DSourceDir=<安装源目录>（package-windows.ps1 组装的目录）"
 #endif
 #ifndef OutputDir
 #error "需要 /DOutputDir=<输出目录>"
@@ -99,7 +99,7 @@ Name: "quicklaunchicon"; Description: "添加到快速启动栏"; GroupDescripti
 ; 升级控制器仅从本次 setup 解压到临时目录，不安装第二份 EXE。
 ; 独特名称防止 ExtractTemporaryFile 匹配到普通安装载荷中的 JchTools.exe。
 Source: "{#SourceDir}\JchTools.exe"; DestDir: "{tmp}"; DestName: "JchTools-maintenance.exe"; Flags: dontcopy
-; 同一退出脚本也供卸载器使用；放在稳定的卸载日志目录，不进入便携包。
+; 同一退出脚本也供卸载器使用，放在稳定的安装根目录。
 Source: "close-installed-processes.ps1"; DestDir: "{app}"; Flags: ignoreversion
 ; 仅复制本次交付的基础成员；不清空 xberg，不覆盖用户配置或已下载音频资产。
 Source: "{#SourceDir}\*"; DestDir: "{code:ProgramDir}"; Excludes: "{#PayloadExclude}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -410,7 +410,7 @@ var
 begin
 #ifndef ReviewRemediationRoot
   // 在本次安装写入卸载登记前取证：原 AppId、当前用户、相同安装根三者必须匹配。
-  // 便携目录或另一安装根中的同名程序不能授权清理快捷方式。
+  // 当前安装根之外的同名程序不能授权清理快捷方式。
   RetirePreviousShortcuts :=
     RegQueryStringValue(HKCU,
       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F4A2B9C-8D3E-4C71-9A5B-0E2D7C8F1A34}_is1',
@@ -522,7 +522,7 @@ begin
     WizardIsTaskSelected('desktopicon'));
   RetireShortcut(QuickLaunch + 'JchTools.lnk', QuickLaunch + '秒启工具箱.lnk', OldExe, NewExe,
     WizardIsTaskSelected('quicklaunchicon'));
-  // 仅删除空目录；其中还有便携版或用户自建入口时保留。
+  // 仅删除空目录；其中还有其他程序或用户自建入口时保留。
   RemoveDir(RemoveBackslashUnlessRoot(OldGroup));
 end;
 #endif

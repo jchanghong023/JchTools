@@ -144,7 +144,6 @@ def build(work: Path, *, release: bool) -> Path:
             "-File",
             str(ROOT / "scripts/package-windows.ps1"),
             "-SkipTests",
-            "-InstallerOnly",
             *options,
             "-DestinationRoot",
             str(work),
@@ -160,7 +159,7 @@ def build(work: Path, *, release: bool) -> Path:
         raise RuntimeError(message)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
-    return files[0].replace(dist / files[0].name)
+    return files[0].rename(dist / files[0].name)
 
 
 def publish(curl: str, work: Path, installer: Path, auth: bytes) -> None:
