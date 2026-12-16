@@ -139,7 +139,7 @@ class AssetProbe:
 
     def acquire_hint(self) -> str:
         return (
-            "默认安装版/便携版的 xberg/ 已内置文档与截图资产，无需初始化或下载。"
+            "安装版的 xberg/ 已内置文档与截图资产，无需初始化或下载。"
             "可用 --seed-state / --seed-xberg 在隔离 SQLite 中承接有效旧运行目录；"
             "设置页「检查已安装组件」仅离线检查。音视频需用户主动点击"
             "「下载 / 补齐音频转写资产」，按内置收据固定发布安装 FFmpeg、SenseVoice/VAD；"
@@ -168,7 +168,7 @@ class SynthResult:
 
 @dataclasses.dataclass
 class Item:
-    """一条验收条目：附录 A 矩阵 / GUI E2E / 双形态与环境前置."""
+    """一条验收条目：附录 A 矩阵 / GUI E2E / 安装版与环境前置."""
 
     item_id: str
     group: str

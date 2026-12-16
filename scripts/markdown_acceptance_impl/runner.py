@@ -87,12 +87,11 @@ __all__ = [
     "_gui_smoke_stages",
     "_prepare_scratch",
     "_run_c01_installed_scan",
-    "_run_c02_portable_scan",
     "_run_c03_unconfigured",
     "_run_c05_no_python",
     "_run_c06_old_dir",
     "_run_c07_old_cache",
-    "_run_c08_c09",
+    "_run_c08_installed_first_start",
     "_run_common_mp4",
     "_run_common_old_office",
     "_run_content_assert",
@@ -115,7 +114,6 @@ class Context:
 
     gui_exe: Path | None
     installed_root: Path | None
-    portable_root: Path | None
     fixtures_dir: Path
     assets: AssetProbe
     stages: tuple[str, ...] | None = None
@@ -240,7 +238,7 @@ def _run_conversion_item(  # noqa: PLR0913  # 前置与采集参数各自独立�
     tag_suffix: str = "run",
     capture: list[GuiRun] | None = None,
 ) -> Outcome:
-    """通用转换执行：前置→准备→GUI 驱动→横切断言（A 组与 C06-C09 共用）.
+    """通用转换执行：前置→准备→GUI 驱动→横切断言（A 组与 C06/C07 共用）.
 
     capture 非空时追加本次 GuiRun，供调用方核对完整 GUI 文本（批次统计/诊断）。
     """
@@ -529,26 +527,6 @@ def _run_c01_installed_scan(item: Item, ctx: Context) -> Outcome:
     )
 
 
-def _run_c02_portable_scan(item: Item, ctx: Context) -> Outcome:
-    root = ctx.portable_root
-    if root is None:
-        return Outcome(STATUS_NOT_RUN, "未提供便携目录（--portable-root；解包 package-windows.ps1 产出的便携 ZIP）")
-    if not root.is_dir():
-        return Outcome(STATUS_NOT_RUN, f"便携目录不存在：{root}")
-    if not (root / "JchTools.exe").is_file():
-        return Outcome(STATUS_FAILED, f"便携目录缺少 JchTools.exe：{root}")
-    problems = scan_distribution(root)
-    if problems:
-        return Outcome(STATUS_FAILED, f"便携版基础完整性/默认资产策略失败：{problems[:8]}", problems)
-    return Outcome(
-        STATUS_OK,
-        details=[
-            f"{item.item_id} 扫描 {root}：内置收据及全部基础成员大小/SHA-256 已核对，无音频/Python 资产",
-            "收据记录固定发布清单来源；本检查离线，不声称重新下载核验远端发布清单",
-        ],
-    )
-
-
 def _c03_delegate_stages(item_id: str, target: Path, env: dict[str, str]) -> Outcome | None:
     """S10-11：同一隔离环境委托 S1 启动与 S15（MD 整理合并/拆分，自备数据）.
 
@@ -686,16 +664,16 @@ def _run_c07_old_cache(item: Item, ctx: Context) -> Outcome:
     return _run_conversion_item(item, ctx, None, tag_suffix="nooldcache")
 
 
-def _run_c08_c09(item: Item, _ctx: Context, root: Path | None, label: str) -> Outcome:
+def _run_c08_installed_first_start(item: Item, ctx: Context) -> Outcome:
+    root = ctx.installed_root
     if root is None or not root.is_dir():
-        switch = "--installed-root" if item.item_id == "C08" else "--portable-root"
-        return Outcome(STATUS_NOT_RUN, f"未提供{label}目录（{switch}）")
+        return Outcome(STATUS_NOT_RUN, "未提供安装版目录（--installed-root）")
     exe = root / "JchTools.exe"
     if not exe.is_file():
-        return Outcome(STATUS_NOT_RUN, f"{label}目录缺少 JchTools.exe：{exe}")
+        return Outcome(STATUS_NOT_RUN, f"安装版目录缺少 JchTools.exe：{exe}")
     # 正式包须在独立 Windows 会话的干净配置中直接发现内置基础资产；
     # release 忽略测试环境变量，当前承接不能安全启动它或用 debug 冒充。
-    reason = f"{label} release 忽略测试状态/资产根环境变量；当前驱动缺少可核对的独立 Windows "
+    reason = "安装版 release 忽略测试状态/资产根环境变量；当前驱动缺少可核对的独立 Windows "
     reason += (
         "会话，禁止启动正式 EXE 或读写生产配置。须在独立 Windows 会话的干净配置中验证内置首次转换，无需设置初始化。"
     )
@@ -705,13 +683,11 @@ def _run_c08_c09(item: Item, _ctx: Context, root: Path | None, label: str) -> Ou
 def _run_env(item: Item, ctx: Context) -> Outcome:
     handlers: dict[str, Callable[[Item, Context], Outcome]] = {
         "C01": _run_c01_installed_scan,
-        "C02": _run_c02_portable_scan,
         "C03": _run_c03_unconfigured,
         "C05": _run_c05_no_python,
         "C06": _run_c06_old_dir,
         "C07": _run_c07_old_cache,
-        "C08": lambda item, ctx: _run_c08_c09(item, ctx, ctx.installed_root, "安装版"),
-        "C09": lambda item, ctx: _run_c08_c09(item, ctx, ctx.portable_root, "便携版"),
+        "C08": _run_c08_installed_first_start,
     }
     return handlers[item.item_id](item, ctx)
 

@@ -774,7 +774,7 @@ def managed_files() -> dict[Path, str]:
     """本脚本管理的夹具与其用途说明（重建与 --check 的公共清单）."""
     sweep = DIRECTORY / "matrix" / "format_sweep"
     return {
-        DIRECTORY / "test_hello_world.png": "PNG 文字样本（A16/A26/C06-C09）",
+        DIRECTORY / "test_hello_world.png": "PNG 文字样本（A16/A26/C06-C08）",
         DIRECTORY / "large_210_pages.pdf": f"{NORMAL_PAGE_COUNT} 页 PDF：常规模式回归（低于 500 阈值）",
         DIRECTORY / "large_501_pages.pdf": (
             f"{AUTO_MODE_PAGE_COUNT} 页 PDF：超过引擎 auto_fast_pages=500，断言 auto_mode 披露（A15）"

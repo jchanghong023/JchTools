@@ -2,10 +2,10 @@
 """转 Markdown 验收承接驱动器（openspec/specs/markdown-conversion/spec.md 附录 A · F26）.
 
 定位与边界（如实声明，不得虚构）：
-  本脚本只建立「承接入口」：把附录 A 的 26 项格式矩阵、界面 E2E 与双形态/环境前置
-  落成逐项可执行的验收条目。真实 Xberg 运行时、媒体模型、被测 GUI 二进制或发布包
+  本脚本只建立「承接入口」：把附录 A 的 26 项格式矩阵、界面 E2E、安装版及环境前置
+  落成逐项可执行的验收条目。真实 Xberg 运行时、媒体模型、被测 GUI 二进制或安装目录
   缺失时，对应条目一律 NOT RUN 并列出所需前置，不得报为 PASS。未提供被测 GUI、
-  隔离资产根及发布目录参数时，默认运行预期全部 NOT RUN、退出码 2。
+  隔离资产根及安装目录参数时，默认运行预期全部 NOT RUN、退出码 2。
 
 入口形态结论（依据 T-04 与 src/main.rs）：转 Markdown 只提供 GUI 入口，仓库没有
   CLI 子命令，src/markdown.rs::run 是库函数而非公开入口。因此 A 组矩阵条目的
@@ -18,7 +18,7 @@
     python scripts/markdown_acceptance.py                                # 缺资产→全 NOT RUN
     python scripts/markdown_acceptance.py --only A,A24
     python scripts/markdown_acceptance.py --gui-exe target/debug/JchTools.exe \
-        --portable-root <解包的便携目录> --installed-root <安装目录> \
+        --installed-root <安装目录> \
         --json .tmp/markdown-acceptance/report.json
 
 依赖：pywinauto / Pillow /（媒体合成另需 PATH 上的 ffmpeg），见 scripts/requirements-dev.txt。
@@ -287,12 +287,11 @@ __all__ = [
     "_resolve_gui",
     "_rewrite_content_types",
     "_run_c01_installed_scan",
-    "_run_c02_portable_scan",
     "_run_c03_unconfigured",
     "_run_c05_no_python",
     "_run_c06_old_dir",
     "_run_c07_old_cache",
-    "_run_c08_c09",
+    "_run_c08_installed_first_start",
     "_run_common_mp4",
     "_run_common_old_office",
     "_run_content_assert",
@@ -618,12 +617,11 @@ from scripts.markdown_acceptance_impl.runner import (
     _gui_smoke_stages,
     _prepare_scratch,
     _run_c01_installed_scan,
-    _run_c02_portable_scan,
     _run_c03_unconfigured,
     _run_c05_no_python,
     _run_c06_old_dir,
     _run_c07_old_cache,
-    _run_c08_c09,
+    _run_c08_installed_first_start,
     _run_common_mp4,
     _run_common_old_office,
     _run_content_assert,
@@ -742,7 +740,6 @@ def _cli_execution_context(args: _Arguments, parser: _ArgumentParser) -> tuple[C
     ctx = Context(
         Path(gui_source).resolve() if gui_source else None,
         Path(args.installed_root).resolve() if args.installed_root else None,
-        Path(args.portable_root).resolve() if args.portable_root else None,
         Path(args.fixtures).resolve() if args.fixtures else FIXTURES_DEFAULT,
         probe_assets(),
     )
@@ -903,8 +900,7 @@ def main() -> int:
         default="",
         help="被测 JchTools.exe（必须显式提供，或由 JCHTOOLS_TEST_GUI_EXE 指定）",
     )
-    _ = parser.add_argument("--portable-root", default="", help="解包的便携版目录（含 JchTools.exe）")
-    _ = parser.add_argument("--installed-root", default="", help="安装版目录（默认形态为安装器写入的位置）")
+    _ = parser.add_argument("--installed-root", default="", help="实际安装后的目录（含 JchTools.exe）")
     _ = parser.add_argument("--fixtures", default="", help="夹具目录（默认 tests/markdown_fixtures）")
     _ = parser.add_argument("--json", dest="json_report", default="", help="JSON 报告输出路径（必须位于仓库 .tmp/）")
     _ = parser.add_argument("--seed-state", default="", help=argparse.SUPPRESS)

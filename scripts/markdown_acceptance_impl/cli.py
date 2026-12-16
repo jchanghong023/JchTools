@@ -36,7 +36,6 @@ class _Arguments(argparse.Namespace):
     only: str = ""
     profile: str = "common"
     gui_exe: str = ""
-    portable_root: str = ""
     installed_root: str = ""
     fixtures: str = ""
     json_report: str = ""
@@ -53,6 +52,6 @@ def _select_items(selector: str) -> tuple[list[Item], str | None]:
     wanted_ids = {token for token in tokens if token not in wanted_groups}
     unknown = wanted_ids - known_ids
     if unknown:
-        return [], f"未知条目或分组：{sorted(unknown)}（可用：A/B/C 或条目号 A01…C09，逗号分隔）"
+        return [], f"未知条目或分组：{sorted(unknown)}（可用：A/B/C 或 --list 列出的条目号，逗号分隔）"
     selected = [item for item in ITEMS if item.group in wanted_groups or item.item_id in wanted_ids]
     return selected, None

@@ -25,7 +25,7 @@ STATUS_UNVERIFIED = "UNVERIFIED"
 STATUS_NOT_RUN = "NOT RUN"
 
 # 独立旧桌面验收的覆盖判据保持原样；这些驱动不属于三个门的鼠标隔离范围。
-ENVIRONMENT_BLOCKED_ACCEPTANCE_ITEMS: frozenset[str] = frozenset({"C08", "C09"})
+ENVIRONMENT_BLOCKED_ACCEPTANCE_ITEMS: frozenset[str] = frozenset({"C08"})
 # 从 acceptance 汇总行提取未执行条目号（acceptance.ps1 在汇总行携带条目号清单；
 # 逐项行与汇总行两种形态都按「字母+两位数字」在行内任意位置提取）。
 _NOT_RUN_ITEM_ID_PATTERN = re.compile(r"\b([A-Z]\d{2})\b")
@@ -52,7 +52,7 @@ def acceptance_coverage_gaps(text: str) -> list[str]:
     """提取 acceptance 汇总中的必要覆盖缺口；package 的 NOT RUN 不在本级范围.
 
     markdown-acceptance 的 NOT RUN 仅在可提取条目号、且条目号全部属于环境受限
-    集合（C08/C09，须独立 Windows 用户会话驱动正式包 GUI；AGENTS.md 3.4 例外）
+    集合（C08，须独立 Windows 用户会话驱动正式包 GUI；AGENTS.md 3.4 例外）
     时放行；PARTIAL 始终阻塞。提取不到条目号一律按缺口处理（fail-closed），
     放行不改变条目本身的 NOT RUN 事实，不表述为已验证。
     """

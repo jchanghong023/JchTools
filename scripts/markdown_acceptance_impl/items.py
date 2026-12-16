@@ -375,9 +375,8 @@ ITEMS: tuple[Item, ...] = (
         fixture_note="需 gui_smoke 扩展 S14（建议）",
         needs_assets="xberg",
     ),
-    # —— C 组：双形态与前置环境（附录 A 末段） ——
+    # —— C 组：安装版与前置环境（附录 A 末段） ——
     Item("C01", "C", "安装版内置基础收据/模型/DLL 完整且无可选音频/Python", "安装目录文件与 SHA-256 扫描"),
-    Item("C02", "C", "便携版内置基础收据/模型/DLL 完整且无可选音频/Python", "便携目录文件与 SHA-256 扫描"),
     Item("C03", "C", "未配置时 JchTools 及旧工具正常可用且不自动下载 Xberg", "gui_smoke S1 引用 + 干净资产根快照对比"),
     Item(
         "C05",
@@ -411,15 +410,6 @@ ITEMS: tuple[Item, ...] = (
         "C",
         "安装版首次启动实际完成转换（内置基础资产，无需音频或预先打开设置）",
         "GUI 转换链路（安装版 EXE）",
-        ("test_hello_world.png",),
-        AVAILABLE,
-        needs_assets="xberg",
-    ),
-    Item(
-        "C09",
-        "C",
-        "便携版首次启动实际完成转换（内置基础资产，无需音频或预先打开设置）",
-        "GUI 转换链路（便携版 EXE）",
         ("test_hello_world.png",),
         AVAILABLE,
         needs_assets="xberg",
