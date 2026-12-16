@@ -272,7 +272,9 @@ fn credentials(ui: &AppWindow, rev: &Arc<Revisions>, action: &str) {
                 if rev.login.load(Ordering::Relaxed) == serial {
                     let v = ui.global::<Meeting<'_>>();
                     v.set_testing(false);
-                    v.set_feedback(result.map_or_else(|e| e.into(), |()| "验证成功".into()));
+                    v.set_feedback(
+                        result.map_or_else(std::convert::Into::into, |()| "验证成功".into()),
+                    );
                 }
             });
         } else {

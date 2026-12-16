@@ -28,7 +28,7 @@ component StreamText inherits Rectangle {
             content-y: min(0px, self.visible-height - self.content-height);
             output := Text {
                 x: 0px; y: 0px; width: max(0px, scroll.visible-width - 12px);
-                height: self.preferred-height; vertical-alignment: top;
+                height: self.preferred-height;
                 text: root.body; wrap: char-wrap; color: Design.text;
                 accessible-role: text; accessible-label: root.caption;
             }

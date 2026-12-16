@@ -54,7 +54,7 @@ export component ExtractPage inherits VerticalLayout {
                         Tab { text: "处理规则"; active: panel == 0; width: 104px; enabled: confirm-kind == 0; clicked => { panel = 0; } }
                         Tab { text: "进度与日志"; active: panel == 1; width: 118px; enabled: confirm-kind == 0; clicked => { panel = 1; } }
                         Tab { text: "失败列表"; active: panel == 2; width: 104px; enabled: confirm-kind == 0; clicked => { panel = 2; } }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Rectangle { horizontal-stretch: 1;}
                     }
                 }
                 // 规则分区（递归解压只有解压与安全两分区）
@@ -81,7 +81,7 @@ export component ExtractPage inherits VerticalLayout {
                         clicked => { toggle-advanced(!show-advanced); } }
                 }
                 if panel == 0: Surface { vertical-stretch: rules.length == 0 ? 0 : 1;
-                    VerticalLayout { spacing: 0px;
+                    VerticalLayout {
                         // 解压侧的处置已按 X-03/X-04/X-05/X-06 固定，基础层没有可调行：
                         // 空卡片改为固定行为的简要说明，而不是一句话顶在一整张空白大卡上。
                         if rules.length == 0: VerticalLayout {
@@ -138,7 +138,7 @@ export component ExtractPage inherits VerticalLayout {
                 if screen == 2 && panel == 2: Surface { vertical-stretch: 1;
                     VerticalLayout { padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 8px;
                         HorizontalLayout { vertical-stretch: 0; spacing: 12px; cross-axis-alignment: center;
-                            Label { text: "本次解压失败项（共 " + fail-total + " 项）"; font-weight: 600; font-size: 13px; }
+                            Label { text: "本次解压失败项（共 " + fail-total + " 项）"; font-weight: 600;}
                             Muted { text: "每个失败包或分卷集对应一项；启动下一次解压任务或退出前保留，切换工具不清空。"; horizontal-stretch: 1; overflow: elide; color: Design.muted-2; }
                         }
                         if !fail-ready: Muted { text: "尚无本次解压结果；开始任务后会自动显示失败明细。"; color: Design.muted-2; vertical-stretch: 0; }
@@ -148,10 +148,10 @@ export component ExtractPage inherits VerticalLayout {
                             border-radius: 8px;
                             border-width: 1px; border-color: Design.line-soft;
                             clip: true;
-                            VerticalLayout { spacing: 0px;
+                            VerticalLayout {
                                 ListView { vertical-stretch: 1; for item in fail-rows: Rectangle { height: 72px;
                                     VerticalLayout { padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 4px; spacing: 2px;
-                                        Label { text: item.stage + "  ·  " + item.source; font-weight: 600; font-size: 13px; overflow: elide; }
+                                        Label { text: item.stage + "  ·  " + item.source; font-weight: 600;overflow: elide; }
                                         // 固定 72px 行高内单行省略，理由同计划行（防长文本折行溢出裁切）。
                                         Muted { text: "原因：" + item.reason; wrap: no-wrap; overflow: elide; color: Design.muted-2; }
                                         Muted { text: item.target == "" ? "未记录隔离位置（隔离可能失败或尚未执行；整体原因见「进度与日志」）" : "隔离后位置：" + item.target; wrap: no-wrap; overflow: elide; color: Design.muted-2; }
@@ -175,7 +175,7 @@ export component ExtractPage inherits VerticalLayout {
                     }
                 }
                 // 底部状态与主操作
-                Surface { pop: true; radius: 10px; min-height: 58px;
+                Surface { pop: true;min-height: 58px;
                     VerticalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 16px; padding-right: 16px; spacing: 6px;
                         HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
                             Rectangle {
@@ -188,10 +188,10 @@ export component ExtractPage inherits VerticalLayout {
                                 }
                             }
                             VerticalLayout { horizontal-stretch: 1; spacing: 1px;
-                                Label { text: status; overflow: elide; font-weight: 600; font-size: 13px; }
-                                Muted { text: metrics; wrap: no-wrap; overflow: elide; font-size: 12px; }
+                                Label { text: status; overflow: elide; font-weight: 600;}
+                                Muted { text: metrics; wrap: no-wrap; overflow: elide;}
                             }
-                            if busy: Text { text: progress-note; wrap: no-wrap; overflow: elide; color: Design.accent-ink; font-weight: 600; }
+                            if busy: Text { text: progress-note;overflow: elide; color: Design.accent-ink; font-weight: 600; }
                             // 模态（如 kind=3 停止并关闭）与解压冲突框打开期间都禁用：键盘
                             // 不得穿透遮罩直接暂停/取消任务，必须先处理最上层对话框。
                             if busy: AppButton { text: paused ? "继续" : "暂停"; enabled: confirm-kind == 0; clicked => { pause-task(); } }

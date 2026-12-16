@@ -41,7 +41,7 @@ export component SettingsPage inherits ScrollView {
     callback snap-save-settings();
                     content-width: root.visible-width;
                     VerticalLayout { width: min(root.visible-width, 980px); spacing: 12px; padding-right: 12px; padding-bottom: 12px;
-                        W3Settings { allowed: root.confirm-kind == 0; }
+                        W3Settings { confirm-kind: root.confirm-kind; allowed: root.confirm-kind == 0; }
                         Surface { VerticalLayout { padding: 18px; spacing: 8px;
                             Label { text: "文档转换与文字识别"; font-size: 16px; font-weight: 600; }
                             Label { text: "文档转换与图片 OCR：" + root.settings-document-status; wrap: word-wrap; }
@@ -84,7 +84,6 @@ export component SettingsPage inherits ScrollView {
                                 snap-settings-detail-text := Text {
                                     x: 0px; y: 0px; width: snap-settings-detail.visible-width - 12px;
                                     height: self.preferred-height;
-                                    vertical-alignment: top;
                                     text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
                                     color: Design.text-muted; wrap: word-wrap;
                                 }

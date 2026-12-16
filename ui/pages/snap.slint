@@ -39,7 +39,7 @@ export component SnapPage inherits ScrollView {
                                 Kbd { text: root.snap-hotkey; }
                                 // 行尾占位吸收剩余宽度：Kbd 与标签都不拉伸时，
                                 // 布局会把余量平摊给现有项，键帽仍会被拉成输入框宽。
-                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                Rectangle { horizontal-stretch: 1;}
                             }
                             HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
                                 Label { width: 96px; text: "新热键"; vertical-alignment: center; }
@@ -87,7 +87,7 @@ export component SnapPage inherits ScrollView {
                             Text { text: !root.snap-connected ? "初始热键（待服务确认）" : root.snap-copy-available ? "当前生效热键" : "已保存热键（未注册，不可用）"; font-size: 13px; color: Design.text-muted; horizontal-stretch: 0; }
                             Kbd { text: root.snap-copy-hotkey; }
                             Muted { text: (root.snap-connected ? "当前图片上限：" : "初始图片上限（待服务确认）：") + root.snap-max-image-kb + " KB"; }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Rectangle { horizontal-stretch: 1;}
                         }
                         HorizontalLayout { spacing: 10px; cross-axis-alignment: center;
                             Label { width: 96px; text: "新热键"; }
@@ -180,7 +180,6 @@ export component SnapPage inherits ScrollView {
                                 snap-page-detail-text := Text {
                                     x: 0px; y: 0px; width: snap-page-detail.visible-width - 12px;
                                     height: self.preferred-height;
-                                    vertical-alignment: top;
                                     text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
                                     color: Design.text-muted; wrap: word-wrap;
                                 }

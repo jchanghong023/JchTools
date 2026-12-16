@@ -316,6 +316,7 @@ fn headless_definition() -> (Rc<HeadlessState>, ComponentDefinition) {
     }
     drop(setup);
     compiler.set_style("fluent".into());
+    compiler.set_edition((1, 19));
     let result = spin_on::spin_on(
         compiler.build_from_path(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/app.slint")),
     );

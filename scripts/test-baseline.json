@@ -415,6 +415,13 @@
       "body": "914951149c88334b"
     },
     {
+      "file": "crates/codeagent/src/sharing/http.rs",
+      "name": "early_rejections_deliver_json_while_body_is_in_flight",
+      "ignored": false,
+      "cfg": null,
+      "body": "7d548f240e1e3dff"
+    },
+    {
       "file": "crates/codeagent/src/sharing/ledger/tests.rs",
       "name": "cs11_cs12_cs13_concurrent_settlement_and_duplicate_frames_reconcile",
       "ignored": false,
@@ -713,7 +720,7 @@
       "name": "cached_issuer_still_requires_a_trusted_root_and_matching_name",
       "ignored": false,
       "cfg": null,
-      "body": "672713e8f8ef020d"
+      "body": "4adb5d29bdb30e65"
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
@@ -1889,7 +1896,7 @@
       "name": "gui_quick_exit_with_busy_retention_lock_flushes_to_fallback",
       "ignored": false,
       "cfg": null,
-      "body": "0aa67a396c2a6619"
+      "body": "4f0d08e8c57e00f7"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2253,7 +2260,7 @@
       "name": "codeagent_monitor_stops_remote_queries_and_reuses_local_snapshot",
       "ignored": false,
       "cfg": null,
-      "body": "fd64edd9cf001e5e"
+      "body": "d06cd1c25e5579e8"
     },
     {
       "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
@@ -2275,6 +2282,20 @@
       "ignored": false,
       "cfg": null,
       "body": "8140422b4a00e310"
+    },
+    {
+      "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
+      "name": "model_test_local_center_shows_stream_before_completion",
+      "ignored": false,
+      "cfg": null,
+      "body": "de4f88fd51f8a452"
+    },
+    {
+      "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
+      "name": "model_test_stop_button_interrupts_backoff",
+      "ignored": false,
+      "cfg": null,
+      "body": "5e7984ff490328e5"
     },
     {
       "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
@@ -3170,7 +3191,7 @@
       "name": "codeagent_page_uses_real_callbacks_and_safe_status",
       "ignored": false,
       "cfg": null,
-      "body": "3e561c55ee77ed52"
+      "body": "1cc0b0b0edb48aef"
     },
     {
       "file": "crates/gui/src/gui/tests_tools_navigation.rs",
@@ -4237,6 +4258,48 @@
       "body": "8918cb526b1dce27"
     },
     {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb02_form_and_mb05_clock",
+      "ignored": false,
+      "cfg": null,
+      "body": "581e2eea295e067e"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb03_mb06_query_refresh_and_booking",
+      "ignored": false,
+      "cfg": null,
+      "body": "b45a773d13924753"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb04_missing_code_does_not_imply_success",
+      "ignored": false,
+      "cfg": null,
+      "body": "e5768cf777ca2aa3"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_stop_and_redirect",
+      "ignored": false,
+      "cfg": null,
+      "body": "7337eaf6ef17ddf8"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_history_and_crash_recovery",
+      "ignored": false,
+      "cfg": null,
+      "body": "94e5d3e85188f419"
+    },
+    {
+      "file": "crates/meeting-booking/src/worker.rs",
+      "name": "mb07_late_success_settles_only_original_submission",
+      "ignored": false,
+      "cfg": null,
+      "body": "d25e3846c3d87647"
+    },
+    {
       "file": "crates/recursive-extract/src/archive/tests/engine_cases.rs",
       "name": "review_f01_missing_entry_preserves_excluded_volume",
       "ignored": false,
@@ -4697,6 +4760,34 @@
       "ignored": false,
       "cfg": null,
       "body": "51ab9b9e5864b726"
+    },
+    {
+      "file": "crates/scheduled-tasks/src/exceed.rs",
+      "name": "st07_hdp_short_title",
+      "ignored": false,
+      "cfg": null,
+      "body": "fa6964d0c7a2418f"
+    },
+    {
+      "file": "crates/scheduled-tasks/src/exceed.rs",
+      "name": "st07_hourly_reset_and_no_catch_up",
+      "ignored": false,
+      "cfg": null,
+      "body": "0826836956a4576c"
+    },
+    {
+      "file": "crates/scheduled-tasks/src/exceed.rs",
+      "name": "st07_lock_only_dispatch_and_log",
+      "ignored": false,
+      "cfg": null,
+      "body": "d7d98c551e06268b"
+    },
+    {
+      "file": "crates/scheduled-tasks/src/exceed.rs",
+      "name": "st07_replace_disable_and_bound_history",
+      "ignored": false,
+      "cfg": null,
+      "body": "ecf8ceaca47d0669"
     },
     {
       "file": "crates/system-pressure/src/lib.rs",
@@ -6575,6 +6666,13 @@
       "body": "0066a4afa0ec3c4d"
     },
     {
+      "file": "tests/codeagent/review_remediation.rs",
+      "name": "uninstaller_stops_installed_pressure_and_snap_worker_or_keeps_payload",
+      "ignored": false,
+      "cfg": null,
+      "body": "6122c53098178189"
+    },
+    {
       "file": "tests/codeagent/sharing.rs",
       "name": "two_machines_one_http_center",
       "ignored": false,
@@ -8357,7 +8455,7 @@
       "name": "extract_confirmation_discloses_source_deletion_and_leaves_files_untouched",
       "ignored": false,
       "cfg": "feature = \"gui\"",
-      "body": "941438caa4dfaea2"
+      "body": "7a916a735e4f4b0a"
     },
     {
       "file": "tests/gui_flow.rs",
@@ -8396,10 +8494,17 @@
     },
     {
       "file": "tests/gui_log_panel/codeagent_sharing.rs",
+      "name": "codeagent_allowlist_replace_requires_second_confirmation",
+      "ignored": false,
+      "cfg": null,
+      "body": "f50b5aa709b614a7"
+    },
+    {
+      "file": "tests/gui_log_panel/codeagent_sharing.rs",
       "name": "codeagent_sharing_layout_and_clipboard",
       "ignored": false,
       "cfg": null,
-      "body": "8ecb0b026445048b"
+      "body": "151286cf8f97156f"
     },
     {
       "file": "tests/gui_log_panel/diagnostic_details.rs",
@@ -9134,7 +9239,7 @@
       "name": "app_slint_compiles_with_zero_diagnostics",
       "ignored": false,
       "cfg": null,
-      "body": "3dbdb6b5348ec20c"
+      "body": "04f63b30c2a0e4c2"
     },
     {
       "file": "tests/split/composite_staging.rs",

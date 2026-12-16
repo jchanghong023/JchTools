@@ -11,7 +11,7 @@ Expected generated layout:
   manifest.json
   NOTICE.txt
   licenses/
-  7z2603-src.tar.xz
+  7z2606-src.tar.xz
 
 These engine binaries exist ONLY on the build machine. build.rs verifies each
 file's SHA-256 against manifest.json, compresses them, and embeds them into the

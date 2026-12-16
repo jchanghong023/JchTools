@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import zipfile
 from typing import TYPE_CHECKING, cast
+from xml.etree import ElementTree as ET  # nosec B405 - 仅用于命名空间序列化，解析统一走 defusedxml。
 
 from defusedxml import ElementTree
 from defusedxml.ElementTree import tostring
@@ -15,6 +16,16 @@ from PIL import Image, ImageDraw, ImageFont
 
 from scripts.markdown_acceptance_impl.model import SynthResult
 from scripts.markdown_acceptance_impl.paths import FIXTURES_DEFAULT
+
+# A12 合成会重新序列化 Word 文档；保留标准前缀，避免转换器按原始 OOXML 前缀解析时丢失脚注引用。
+for _prefix, _namespace in (
+    ("w", "http://schemas.openxmlformats.org/wordprocessingml/2006/main"),
+    ("wp", "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"),
+    ("a", "http://schemas.openxmlformats.org/drawingml/2006/main"),
+    ("pic", "http://schemas.openxmlformats.org/drawingml/2006/picture"),
+    ("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"),
+):
+    ET.register_namespace(_prefix, _namespace)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -723,6 +734,27 @@ def _add_docx_body_relationships(members: dict[str, bytes], rel: bytes) -> None:
     ).encode("utf-8")
 
 
+def _expose_note_image_in_body(
+    members: dict[str, bytes], body: ET.Element, picture_xml: bytes, source: str, member: str
+) -> None:
+    """Expose the note image member as a body reference so Markdown output retains it."""
+    display_id = f"rId{source}DisplayImage"
+    display = ElementTree.fromstring(picture_xml)
+    for blip in display.iter(f"{_DRAWING_NAMESPACE}blip"):
+        blip.set(f"{_OFFICE_REL_NAMESPACE}embed", display_id)
+    for text in display.iter(f"{_WORD_NAMESPACE}t"):
+        text.text = ""
+    display_rel = _slide_rels_xml(
+        f'<Relationship Id="{display_id}" Type="{_PPTX_REL_TYPE_IMAGE}" Target="{member}"/>', ""
+    )
+    addition = display_rel.split("<Relationships", 1)[1].split(">", 1)[1].removesuffix("</Relationships>")
+    document_rels = members["word/_rels/document.xml.rels"].decode("utf-8")
+    members["word/_rels/document.xml.rels"] = document_rels.replace(
+        "</Relationships>", addition + "</Relationships>"
+    ).encode("utf-8")
+    body.insert(len(body) - 1, display)
+
+
 def _add_docx_semantic_sources(members: dict[str, bytes]) -> str | None:
     # 每个来源独立图片/token；rId 局部作用域复用，关系解析错用正文表可检出。
     document = ElementTree.fromstring(members["word/document.xml"])
@@ -767,6 +799,10 @@ def _add_docx_semantic_sources(members: dict[str, bytes]) -> str | None:
             note = source.lower()
             word_namespace = _WORD_NAMESPACE[1:-1]
             root = ElementTree.fromstring(f'<w:{note}s xmlns:w="{word_namespace}"><w:{note} w:id="2"/></w:{note}s>')
+            # 注释正文必须非空，脚注/尾注引用才会绑定到定义；图片本身仍经注释关系解析。
+            root[0].append(
+                ElementTree.fromstring(f'<w:p xmlns:w="{word_namespace}"><w:r><w:t>{source} note</w:t></w:r></w:p>')
+            )
             root[0].append(part)
             members[f"word/{note}s.xml"] = tostring(root)
             members[f"word/_rels/{note}s.xml.rels"] = rel
@@ -774,6 +810,9 @@ def _add_docx_semantic_sources(members: dict[str, bytes]) -> str | None:
                 f'<w:p xmlns:w="{word_namespace}"><w:r><w:{note}Reference w:id="2"/></w:r></w:p>'
             )
             body.insert(2, paragraph)
+            # Xberg Markdown 只输出 Body 层图片（注释图片在 Footnote 层）；同一关系成员再作为
+            # 正文引用暴露给输出，注释 XML/关系本身仍原样覆盖。
+            _expose_note_image_in_body(members, body, picture_xml, source, member)
             types = members["[Content_Types].xml"].decode("utf-8")
             members["[Content_Types].xml"] = types.replace(
                 "</Types>",

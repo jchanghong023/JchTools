@@ -43,7 +43,7 @@ priority = 90
 filter = '''
 (
   (kind(test) and (
-    binary(/^(background_settings|engine_cleanup_filter|markdown_convert_gate|markdown_media_e2e|xberg_legacy_protocol|xberg_shared_process|xberg_unknown_response)$/)
+    binary(/^(background_settings|codeagent|engine_cleanup_filter|markdown_convert_gate|markdown_media_e2e|scheduled_tasks|system_pressure|xberg_legacy_protocol|xberg_shared_process|xberg_unknown_response)$/)
     or (binary(/^jchocr$/) and test(/^(engine_asset_failure_is_an_explained_xberg_error|review_remediation_small_url_preserves_successful_ocr_text)$/))
   ))
   or (binary_id(/^snap-ocr-worker(::|$)/) and not (

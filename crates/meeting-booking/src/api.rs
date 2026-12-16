@@ -104,7 +104,7 @@ pub(crate) struct Client {
 }
 pub(crate) fn open(user: String, password: String) -> crate::Result<Client> {
     #[cfg(windows)]
-    let io = crate::windows::Http::new().map_err(|e| e.text())?;
+    let io = crate::windows::Http::new().map_err(Error::text)?;
     #[cfg(not(windows))]
     let io = Unsupported;
     Ok(Client::new(Box::new(io), user, password))
@@ -193,7 +193,9 @@ impl Client {
             headers.push_str("Content-Type: application/json\r\n");
         }
         if auth || u.as_str() == TOKEN {
-            headers.push_str(&format!("Referer: {PAGE}\r\nx-welink-source: 0\r\n"));
+            headers.push_str("Referer: ");
+            headers.push_str(PAGE);
+            headers.push_str("\r\nx-welink-source: 0\r\n");
         }
         if auth {
             if u.host_str() != Some("inner.welink.huawei.com")
@@ -203,10 +205,11 @@ impl Client {
             {
                 return Err(Error::Protocol);
             }
-            headers.push_str(&format!(
-                "Authorization: {}\r\nx-xsrf-token: {}\r\n",
-                self.token, self.xsrf
-            ));
+            headers.push_str("Authorization: ");
+            headers.push_str(&self.token);
+            headers.push_str("\r\nx-xsrf-token: ");
+            headers.push_str(&self.xsrf);
+            headers.push_str("\r\n");
         }
         let bytes = body.map(|v| v.to_string());
         if cancel() {
@@ -321,11 +324,11 @@ impl Client {
     fn refresh(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
         let r = self.send(&parse(TOKEN)?, None, false, cancel)?;
         r.check()?;
-        self.token = ["data", "token"]
+        ["data", "token"]
             .iter()
             .find_map(|key| r.body[*key].as_str().filter(|s| !s.is_empty() && clean(s)))
             .ok_or(Error::Protocol)?
-            .to_owned();
+            .clone_into(&mut self.token);
         Ok(())
     }
     pub(crate) fn recover(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {

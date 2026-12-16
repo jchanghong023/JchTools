@@ -183,6 +183,20 @@ def check_delimiters(path: Path, text: str, stack: list[str]) -> None:
             raise AssertionError(str(path.relative_to(ROOT)))
 
 
+def _statement_params(raw: str) -> int:
+    params = 0
+    next_index = 0
+    for placeholder in re.finditer(r"\?(\d*)", raw):
+        if placeholder.group(1):
+            index = int(placeholder.group(1))
+            next_index = max(next_index, index)
+        else:
+            next_index += 1
+            index = next_index
+        params = max(params, index)
+    return params
+
+
 def sql_syntax() -> str:
     conn = sqlite3.connect(":memory:")
     _ = conn.executescript(read_text(ROOT / "crates/file-core/src/schema.sql"))
@@ -233,7 +247,12 @@ def sql_syntax() -> str:
         elif path == ledger_dir / "migration.rs":
             database = migration
         elif path.is_relative_to(sharing):
-            database = ledger if path.relative_to(sharing).parts[0] in {"ledger.rs", "ledger", "allowlist.rs", "allowlist"} else settings
+            # http.rs 的集成测试直接向共享账本库插入白名单账号；生产代码经 Ledger 访问同一库。
+            database = (
+                ledger
+                if path.relative_to(sharing).parts[0] in {"ledger.rs", "ledger", "allowlist.rs", "allowlist", "http.rs"}
+                else settings
+            )
         for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', read_text(path)):
             raw = match.group(1)
             if not re.match(r"^(SELECT|UPDATE|INSERT|DELETE)\b", raw):
@@ -244,8 +263,7 @@ def sql_syntax() -> str:
             if "{" in raw or "}" in raw or ";" in raw:
                 continue
             raw = raw.replace('\\"', '"')
-            question_params: list[str] = re.findall(r"\?(\d+)", raw)
-            params = max([int(x) for x in question_params] + [0])
+            params = _statement_params(raw)
             _ = database.execute("EXPLAIN " + raw, [None] * params)
             statements.add(raw)
     _ = migration.executescript(read_text(ledger_dir / "migrate.sql"))

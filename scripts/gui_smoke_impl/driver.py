@@ -36,6 +36,10 @@ if TYPE_CHECKING:
 
 from scripts.gui_smoke_impl import config
 
+# 新版 types-pywin32 对 PostMessage lparam 引用的 _typeshed.FloatInt 在当前
+# basedpyright 自带 typeshed 中缺失，函数类型因此含 Unknown；在调用边界固定为实际签名。
+_POST_MESSAGE = cast("Callable[[int | None, int, int | None, int | None], None]", win32gui.PostMessage)
+
 TRANSIENT_GUI_ERRORS: tuple[type[Exception], ...] = (
     pywintypes.error,
     pywintypes.com_error,
@@ -232,17 +236,17 @@ def post_control_click(window: WindowSpecification, control: WindowSpecification
         "局部点击拒绝操作：控件或目标窗口不可见/未启用",
     )
     rectangle = control.rectangle()
-    left, top = cast("tuple[int, int]", win32gui.ScreenToClient(handle, (rectangle.left, rectangle.top)))
-    right, bottom = cast("tuple[int, int]", win32gui.ScreenToClient(handle, (rectangle.right, rectangle.bottom)))
+    left, top = win32gui.ScreenToClient(handle, (rectangle.left, rectangle.top))
+    right, bottom = win32gui.ScreenToClient(handle, (rectangle.right, rectangle.bottom))
     client_left, client_top, client_right, client_bottom = win32gui.GetClientRect(handle)
     require(
         client_left <= left < right <= client_right and client_top <= top < bottom <= client_bottom,
         "局部点击拒绝操作：控件矩形为空或超出目标客户区",
     )
     point = (((top + bottom) // 2) << 16) | ((left + right) // 2)
-    win32gui.PostMessage(handle, win32con.WM_MOUSEMOVE, 0, point)
-    win32gui.PostMessage(handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, point)
-    win32gui.PostMessage(handle, win32con.WM_LBUTTONUP, 0, point)
+    _POST_MESSAGE(handle, win32con.WM_MOUSEMOVE, 0, point)
+    _POST_MESSAGE(handle, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, point)
+    _POST_MESSAGE(handle, win32con.WM_LBUTTONUP, 0, point)
 
 
 def click(window: WindowSpecification, control: WindowSpecification | BaseWrapper) -> None:
@@ -365,7 +369,7 @@ def open_confirm(window: WindowSpecification, button_title: str, timeout: int = 
 def close_app(window: WindowSpecification) -> None:
     """先发 WM_CLOSE；窗口仍在时仅通过 UIA/所属 HWND 局部消息尝试关闭按钮."""
     handle = window.handle
-    win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
+    _POST_MESSAGE(handle, win32con.WM_CLOSE, 0, 0)
     time.sleep(0.3)
     with contextlib.suppress(*TRANSIENT_GUI_ERRORS, RuntimeError):
         if not window.exists():
@@ -378,7 +382,7 @@ def close_app(window: WindowSpecification) -> None:
 def escalate_close(window: WindowSpecification) -> None:
     """关闭兜底：向窗口发标准 WM_CLOSE，走同一条 on_close_requested 路径，不依赖坐标命中."""
     with contextlib.suppress(*TRANSIENT_GUI_ERRORS):
-        win32gui.PostMessage(window.handle, win32con.WM_CLOSE, 0, 0)
+        _POST_MESSAGE(window.handle, win32con.WM_CLOSE, 0, 0)
 
 
 def wait_exit_or_kill(

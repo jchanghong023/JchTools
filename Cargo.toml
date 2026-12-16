@@ -76,7 +76,7 @@ windows-sys = { workspace = true }
 
 [dev-dependencies]
 i-slint-backend-testing = { workspace = true }
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 jchtools-file-core = { workspace = true }
 jchtools-recursive-extract = { workspace = true }
 jchtools-directory-organizer = { workspace = true }
@@ -196,22 +196,20 @@ members = [
 ]
 # 本地修复 crate 作为普通 path 依赖追踪源码变化，不加入 workspace 的测试/构建目标矩阵。
 exclude = [
-    "vendor/ureq-3.4.2",
-    "vendor/image-webp-0.2.4",
+    "vendor/ureq-3.6.0",
+    "vendor/image-webp-0.2.5",
     "vendor/fax-0.2.7",
     "vendor/strict-num-0.1.1",
-    "vendor/zerovec-0.11.8",
+    "vendor/zerovec-0.11.9",
     "vendor/ttf-parser-0.25.1",
     "vendor/blocking-1.7.0",
     "vendor/rspolib-0.1.2",
-    "vendor/pxfm-0.1.30",
     "vendor/error-code-3.4.0",
     "vendor/nu-ansi-term-0.50.3",
     "vendor/tiny-skia-0.11.4",
     "vendor/tiny-skia-0.12.0",
     "vendor/dpi-0.1.2",
-    "vendor/rfd-0.17.2",
-    "vendor/tokio-1.53.3",
+    "vendor/rfd-0.18.0",
     "vendor/imagesize-0.15.0",
 ]
 default-members = [
@@ -273,36 +271,36 @@ hex = "0.4"
 flate2 = "1.1"
 # C-08：显式内容签名修正复用锁定的解码器与 OOXML 解析器。
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
-lopdf = { version = "=0.45.0", default-features = false }
+lopdf = { version = "=0.48.0", default-features = false }
 rayon = "1.10"
 regex = "1.11"
-roxmltree = "=0.21.1"
-rusqlite = { version = "0.40", features = ["bundled"] }
+roxmltree = "=0.21.3"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 # P-09：Windows 系统代理的 socks= 条目需要 ureq 的 SOCKS 支持。
-ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "rustls-webpki-roots", "socks-proxy"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 unicode-normalization = "0.1"
 url = "2.5"
 uuid = { version = "1.16", features = ["v4", "serde"] }
-walkdir = "2.5"
-zip = { version = "=9.0.4", default-features = false, features = ["deflate"] }
-slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
-rfd = "0.17"
+walkdir = "3.1"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+rfd = "0.18"
 open = "5.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-appender = "0.2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 libc = "0.2"
-slint-build = "=1.18.1"
+slint-build = "=1.19.1"
 tempfile = "3.19"
 filetime = "0.2"
-i-slint-backend-testing = "=1.18.1"
+i-slint-backend-testing = "=1.19.1"
 proptest = "1.12.0"
 # U-08：解释器的默认特性会在测试构建中重新启用 GPU 渲染。
-slint-interpreter = { version = "=1.18.1", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "accessibility", "system-tray"] }
+slint-interpreter = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "accessibility", "system-tray"] }
 spin_on = "0.1"
 
 [lints]
@@ -310,24 +308,21 @@ workspace = true
 
 # 只有本地修复包使用路径覆盖，其余依赖由 Cargo 按锁文件获取。
 [patch.crates-io]
-ureq = { version = "=3.4.2", path = "vendor/ureq-3.4.2" }
-image-webp = { version = "=0.2.4", path = "vendor/image-webp-0.2.4" }
+ureq = { version = "=3.6.0", path = "vendor/ureq-3.6.0" }
+image-webp = { version = "=0.2.5", path = "vendor/image-webp-0.2.5" }
 fax = { version = "=0.2.7", path = "vendor/fax-0.2.7" }
 strict-num = { version = "=0.1.1", path = "vendor/strict-num-0.1.1" }
-zerovec = { version = "=0.11.8", path = "vendor/zerovec-0.11.8" }
+zerovec = { version = "=0.11.9", path = "vendor/zerovec-0.11.9" }
 ttf-parser = { version = "=0.25.1", path = "vendor/ttf-parser-0.25.1" }
 blocking = { version = "=1.7.0", path = "vendor/blocking-1.7.0" }
 rspolib = { version = "=0.1.2", path = "vendor/rspolib-0.1.2" }
-pxfm = { version = "=0.1.30", path = "vendor/pxfm-0.1.30" }
 error-code = { version = "=3.4.0", path = "vendor/error-code-3.4.0" }
 nu-ansi-term = { version = "=0.50.3", path = "vendor/nu-ansi-term-0.50.3" }
 tiny-skia-0-11 = { package = "tiny-skia", version = "=0.11.4", path = "vendor/tiny-skia-0.11.4" }
 tiny-skia-0-12 = { package = "tiny-skia", version = "=0.12.0", path = "vendor/tiny-skia-0.12.0" }
 dpi = { version = "=0.1.2", path = "vendor/dpi-0.1.2" }
-rfd = { version = "=0.17.2", path = "vendor/rfd-0.17.2" }
-tokio = { version = "=1.53.3", path = "vendor/tokio-1.53.3" }
+rfd = { version = "=0.18.0", path = "vendor/rfd-0.18.0" }
 imagesize = { version = "=0.15.0", path = "vendor/imagesize-0.15.0" }
-lopdf = { version = "=0.45.0", path = "vendor/lopdf-0.45.0" }
 
 
 [profile.release]

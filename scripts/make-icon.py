@@ -6,6 +6,7 @@ Run from the repository root with python scripts/make-icon.py.
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -23,8 +24,10 @@ def gradient(size: int) -> Image.Image:
     image = Image.new("RGB", (size, size), ACCENT)
     draw = ImageDraw.Draw(image)
     for offset in range(2 * size):
-        factor = (offset / (2 * size - 1)) ** 1.3
-        r, g, b = (round(a + (b - a) * factor) for a, b in zip(ACCENT, ACCENT_2, strict=False))
+        factor = math.pow(offset / (2 * size - 1), 1.3)
+        r = round(ACCENT[0] + (ACCENT_2[0] - ACCENT[0]) * factor)
+        g = round(ACCENT[1] + (ACCENT_2[1] - ACCENT[1]) * factor)
+        b = round(ACCENT[2] + (ACCENT_2[2] - ACCENT[2]) * factor)
         draw.line([(offset, 0), (0, offset)], fill=(r, g, b), width=2)
     return image
 
@@ -44,18 +47,19 @@ def glyph(size: int) -> Image.Image:
     white = (255, 255, 255, 255)
     clear = (0, 0, 0, 0)
 
-    def box(x: int, y: int, right: int, bottom: int, radius: int, *, hollow: bool = False) -> None:
+    def box(rect: tuple[int, int, int, int], radius: int, *, hollow: bool = False) -> None:
+        x, y, right, bottom = rect
         draw.rounded_rectangle(
             (x * scale, y * scale, right * scale - 1, bottom * scale - 1),
             radius=radius * scale,
             fill=clear if hollow else white,
         )
 
-    box(75, 44, 181, 119, 27)
-    box(94, 63, 162, 108, 8, hollow=True)
-    box(43, 102, 213, 211, 20)
-    box(34, 88, 222, 127, 20)
-    box(34, 108, 222, 127, 4)
+    box((75, 44, 181, 119), 27)
+    box((94, 63, 162, 108), 8, hollow=True)
+    box((43, 102, 213, 211), 20)
+    box((34, 88, 222, 127), 20)
+    box((34, 108, 222, 127), 4)
 
     # 负形直接透出底色。圆角保留尖端的方向感，避免小图标尖角断裂。
     corners = [(147, 103), (134, 141), (162, 141), (109, 197), (121, 158), (94, 158)]

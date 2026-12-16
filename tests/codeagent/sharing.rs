@@ -130,8 +130,12 @@ impl Gateway {
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let thread = thread::spawn(move || {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
             let server = Arc::new(
-                ServerConfig::builder()
+                ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
                     .with_no_client_auth()
                     .with_single_cert(
                         vec![CertificateDer::from_pem_file(fixture("loopback.pem")).unwrap()],

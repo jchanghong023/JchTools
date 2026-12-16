@@ -22,7 +22,8 @@ def build_rc_prefers_windows_kits() -> str:
     text = read_text(ROOT / "build_support/windows_brand.rs")
     for script in ("build.rs", "optional/snap-ocr-worker/build.rs"):
         if "windows_brand::embed(" not in read_text(ROOT / script):
-            raise AssertionError(f"{script} 未接入共享 Windows 图标与版本资源")
+            detail = f"{script} 未接入共享 Windows 图标与版本资源"
+            raise AssertionError(detail)
     kits = text.find("Windows Kits")
     from_path = text.find('var_os("PATH")')
     if kits == -1 or (from_path != -1 and kits >= from_path):

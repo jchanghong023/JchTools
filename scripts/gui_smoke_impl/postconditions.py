@@ -381,7 +381,7 @@ def verify_layout_at_two_sizes(window: WindowSpecification) -> None:
         for page, titles in LAYOUT_PAGES:
             driver.click(window, driver.find_button(window, page))
             if page == "截图 OCR":
-                _ = convert_ui.wait_text_containing(window, "截图快捷键")
+                _ = convert_ui.wait_text_containing(window, "截图识别文字（OCR）")
             elif page == "关于":
                 _ = convert_ui.wait_text_containing(window, "关于秒启工具箱")
             buttons = [convert_ui.wait_button(window, title, config.TIMEOUT) for title in titles]

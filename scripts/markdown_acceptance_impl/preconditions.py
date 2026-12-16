@@ -51,7 +51,9 @@ def _c03_normal_state_artifact(path: Path, state_root: Path) -> bool:
         re.fullmatch(pattern, relative) is not None
         for pattern in (
             r"organizer\.lock",
-            r"(?:config|hash-cache)\.sqlite3(?:-(?:wal|shm|journal))?",
+            r"(?:config|hash-cache|scheduled-tasks)\.sqlite3(?:-(?:wal|shm|journal))?",
+            r"scheduled-tasks-(?:control|service)\.lock",
+            r"scheduled-tasks-service\.pid",
             r"xberg-[A-Za-z0-9_.-]+\.lock",
             task_directory + r"/task\.sqlite3(?:-(?:wal|shm|journal))?",
         )

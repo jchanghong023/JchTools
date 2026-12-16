@@ -57,10 +57,13 @@ pub(super) fn windows_client() -> Result<Arc<ClientConfig>, ConnectFault> {
         count = roots.len(),
         "已加载 Windows 根证书"
     );
-    let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .map_err(|_| ConnectFault::NoRoots)?;
-    let mut config = ClientConfig::builder()
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), super::ring_provider())
+            .build()
+            .map_err(|_| ConnectFault::NoRoots)?;
+    let mut config = ClientConfig::builder_with_provider(super::ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| ConnectFault::Tls)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(WithIntermediates(
             verifier,
@@ -149,9 +152,10 @@ fn cached_issuer_still_requires_a_trusted_root_and_matching_name() {
     let verify = |root, host: &'static str| {
         let mut roots = RootCertStore::empty();
         roots.add(root).unwrap();
-        let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
+        let verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), super::ring_provider())
+                .build()
+                .unwrap();
         let name = ServerName::try_from(host).unwrap();
         let now = UnixTime::since_unix_epoch(std::time::Duration::from_hours(500_000));
         let leaf = chain().pop().unwrap();

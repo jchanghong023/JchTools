@@ -60,7 +60,7 @@ component AccessRow inherits HorizontalLayout {
     Rectangle { horizontal-stretch: 1; min-width: 0px; height: root.model-row ? 34px : 36px;
         background: Design.inset; border-color: Design.line; border-width: 1px; border-radius: 7px; clip: true;
         HorizontalLayout { padding-left: 10px; padding-right: 10px;
-            copy-source := TextInput { text: root.value; read-only: true; single-line: true; text-cursor-width: 0px;
+            copy-source := TextInput { text: root.value; read-only: true;text-cursor-width: 0px;
                 visible: !root.model-row; enabled: root.confirm-kind == 0 && Sharing.ready && !root.model-row;
                 color: Design.text; font-family: "Consolas"; font-size: 13px; min-width: 0px; vertical-alignment: center;
                 accessible-label: "Base URL";
@@ -330,6 +330,6 @@ export component CodeAgentPage inherits Rectangle {
         width: min(540px, message.preferred-width + 32px); height: message.preferred-height + 18px;
         border-radius: 7px; background: Design.tip-bg;
         message := Label { x: 16px; y: 9px; text: Sharing.toast; color: Design.tip-ink; wrap: word-wrap; width: min(508px, self.preferred-width); }
-        Timer { interval: 1800ms; running: true; triggered => { Sharing.toast = ""; } }
+        Timer { interval: 1800ms;triggered => { Sharing.toast = ""; } }
     }
 }

@@ -56,7 +56,7 @@ export component ConvertPage inherits VerticalLayout {
                             clicked => { root.convert-choose-input(); } }
                     }
                     HorizontalLayout { padding-left: 76px;
-                        Muted { text: "只读扫描，包含 Git 项目、隐藏文件和系统文件，不跟随符号链接或目录联接。"; font-size: 12px; }
+                        Muted { text: "只读扫描，包含 Git 项目、隐藏文件和系统文件，不跟随符号链接或目录联接。";}
                     }
                     HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
                         Label { width: 64px; text: "输出目录"; font-weight: 600; }
@@ -70,7 +70,7 @@ export component ConvertPage inherits VerticalLayout {
                             enabled: !root.busy && !root.convert-initializing && !root.convert-preparing && !root.convert-runtime-saving && root.confirm-kind == 0; }
                     }
                     HorizontalLayout { padding-left: 76px;
-                        Muted { text: root.convert-flat ? "所有结果放在同一目录。同名时只转换排序最靠前的一份，其余跳过。" : "保留输入目录层级；输出位于输入目录内时，自动排除输出子树。"; font-size: 12px; }
+                        Muted { text: root.convert-flat ? "所有结果放在同一目录。同名时只转换排序最靠前的一份，其余跳过。" : "保留输入目录层级；输出位于输入目录内时，自动排除输出子树。";}
                     }
                 }
             }
@@ -93,7 +93,7 @@ export component ConvertPage inherits VerticalLayout {
                         Check { text: "其他"; checked <=> root.convert-other;
                             enabled: !root.busy && !root.convert-initializing && !root.convert-preparing && !root.convert-runtime-saving && root.confirm-kind == 0;
                             toggled => { root.convert-selection-changed(); } }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Rectangle { horizontal-stretch: 1;}
                     }
                     Rectangle { height: 1px; background: Design.line-soft; }
                     HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
@@ -103,7 +103,7 @@ export component ConvertPage inherits VerticalLayout {
                             enabled: !root.busy && !root.convert-initializing && !root.convert-preparing && !root.convert-runtime-saving && root.confirm-kind == 0;
                             edited(value) => { root.convert-timeout-edited(); } }
                         Muted { text: "秒"; }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Rectangle { horizontal-stretch: 1;}
                     }
                     if root.convert-timeout-error != "": HorizontalLayout {
                         padding-left: 76px;
@@ -132,12 +132,11 @@ export component ConvertPage inherits VerticalLayout {
                         convert-detail-text := Text {
                             x: 0px; y: 0px; width: convert-detail-scroll.visible-width;
                             height: self.preferred-height;
-                            vertical-alignment: top;
                             text: root.convert-detail-text; wrap: word-wrap; color: Design.danger-ink;
                         }
                     }
                     if root.convert-initializing: ProgressBar { progress: root.convert-progress; }
-                    Muted { text: "截图与文档组件随包提供；音频资产在设置中按需下载，故障原因见详情。"; font-size: 12px; }
+                    Muted { text: "截图与文档组件随包提供；音频资产在设置中按需下载，故障原因见详情。";}
                 }
             }
             // 日志随可用空间伸展；小窗口可滚动，任务操作始终固定在底部。
@@ -147,12 +146,12 @@ export component ConvertPage inherits VerticalLayout {
                 expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
         }
     }
-    Surface { radius: 10px; min-height: 58px;
+    Surface {min-height: 58px;
         VerticalLayout { padding-top: 10px; padding-bottom: 10px; padding-left: 16px; padding-right: 16px; spacing: 6px;
             HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
                 Dot { tone: root.busy ? Design.accent : Design.muted-2; }
                 Label { text: root.convert-metrics; overflow: elide; horizontal-stretch: 1; font-weight: 600; }
-                if root.busy: Text { text: root.convert-progress-note; wrap: no-wrap; overflow: elide; color: Design.accent-ink; font-weight: 600; }
+                if root.busy: Text { text: root.convert-progress-note;overflow: elide; color: Design.accent-ink; font-weight: 600; }
                 if root.busy || root.convert-preparing: AppButton { text: root.convert-preparing ? "取消检查" : "停止任务";
                     enabled: root.confirm-kind == 0; clicked => { root.convert-stop(); } }
                 if !root.busy: AppButton { text: "开始转换"; primary: true; icon: 10;

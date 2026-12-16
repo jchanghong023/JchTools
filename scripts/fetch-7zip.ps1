@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Version = '26.03',
+    [string]$Version = '26.06',
     [string]$Destination = (Join-Path $PSScriptRoot '..\resources\7zip')
 )
 $ErrorActionPreference = 'Stop'

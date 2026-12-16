@@ -19,11 +19,17 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pywinauto import controls
     from pywinauto.application import WindowSpecification
     from pywinauto.base_wrapper import BaseWrapper
 
 from scripts.gui_smoke_impl import config, driver
+
+# 新版 types-pywin32 对 PostMessage lparam 引用的 _typeshed.FloatInt 在当前
+# basedpyright 自带 typeshed 中缺失，函数类型因此含 Unknown；在调用边界固定为实际签名。
+_POST_MESSAGE = cast("Callable[[int | None, int, int | None, int | None], None]", win32gui.PostMessage)
 
 
 def converter_directory_rows(window: WindowSpecification) -> list[BaseWrapper]:
@@ -171,14 +177,14 @@ def check_flat_output(window: WindowSpecification) -> None:
     """勾选「平铺输出」.
 
     Slint 的 Check 不暴露 UIA TogglePattern，无法直读勾选状态；用随 convert-flat
-    切换的提示文案（app.slint 输出目录卡片）作为状态锚：点击后等「平铺时同名结果
-    只处理排序第一份」出现，未出现按点击落空重试（奇数次点击收敛到勾选态）。
+    切换的提示文案（convert.slint 输出目录卡片）作为状态锚：点击后等「同名时只转换
+    排序最靠前的一份」出现，未出现按点击落空重试（奇数次点击收敛到勾选态）。
     """
     _ = find_check(window, "平铺输出").wait("visible", timeout=config.TIMEOUT)
     for _attempt in range(3):
         driver.click(window, find_check(window, "平铺输出"))
         try:
-            _ = wait_text_containing(window, "平铺时同名结果只处理排序第一份", timeout=8)
+            _ = wait_text_containing(window, "同名时只转换排序最靠前的一份", timeout=8)
         except RuntimeError:
             continue
         return
@@ -276,7 +282,7 @@ def wait_completion_with_anchor(
 def close_title_bar(window: WindowSpecification) -> None:
     """直接向目标 GUI 窗口发送 WM_CLOSE，并等待停止确认弹窗出现."""
     handle = window.handle
-    win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
+    _POST_MESSAGE(handle, win32con.WM_CLOSE, 0, 0)
     _ = wait_text_containing(window, config.STOP_AND_CLOSE_TITLE, timeout=config.TIMEOUT)
 
 

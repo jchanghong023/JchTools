@@ -13,6 +13,12 @@ use ureq::unversioned::transport::{
     SocksConnector, TcpConnector, Transport, TransportAdapter,
 };
 
+pub(crate) fn ring_provider() -> Arc<CryptoProvider> {
+    // P-09 明确锁定 ring 实现；弃用提示仅因 ring 暂不提供后量子密钥交换。
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub(crate) fn agent(config: ureq::config::Config) -> Result<ureq::Agent, ureq::Error> {
     // 与 ureq 的默认链顺序一致；CONNECT 递归建立代理连接时也使用此 TLS 层。
     let connector =
@@ -88,7 +94,7 @@ struct DownloadTlsConnector {
 impl DownloadTlsConnector {
     fn new() -> Result<Self, ureq::Error> {
         // 显式选取已锁定的 ring 实现，不安装或更改全局 CryptoProvider；配置错误向调用方传播。
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = ring_provider();
         let config = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(rustls::ALL_VERSIONS)?
             .dangerous()
@@ -125,7 +131,7 @@ impl<In: Transport> Connector<In> for DownloadTlsConnector {
             .map_err(|_| ureq::Error::Tls("下载 TLS 主机名无效"))?
             .to_owned();
         let mut conn = ClientConnection::new(self.config.clone(), name)?;
-        let mut sock = TransportAdapter::new(transport.boxed());
+        let mut sock = TransportAdapter::new(transport.boxed(), details.current_time.clone());
         sock.set_timeout(details.timeout);
         conn.complete_io(&mut sock)?;
         Ok(Some(Either::B(DownloadTlsTransport {

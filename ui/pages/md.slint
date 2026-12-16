@@ -37,11 +37,11 @@ export component MdPage inherits VerticalLayout {
                     HorizontalLayout { spacing: 2px;
                         Tab { text: "合并 MD"; active: md-subpage == 0; width: 104px; enabled: confirm-kind == 0; clicked => { md-select-subpage(0); } }
                         Tab { text: "拆分 MD"; active: md-subpage == 1; width: 104px; enabled: confirm-kind == 0; clicked => { md-select-subpage(1); } }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Rectangle { horizontal-stretch: 1;}
                     }
                 }
                 if md-subpage == 0: Surface {
-                    VerticalLayout { spacing: 0px;
+                    VerticalLayout {
                         Rectangle {
                             HorizontalLayout { padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 12px; cross-axis-alignment: center;
                                 Label { width: 76px; text: "输入目录"; font-weight: 600; vertical-alignment: center; }
@@ -63,7 +63,7 @@ export component MdPage inherits VerticalLayout {
                     }
                 }
                 if md-subpage == 0: Surface {
-                    VerticalLayout { spacing: 0px;
+                    VerticalLayout {
                         Rectangle {
                             HorizontalLayout { padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 12px; cross-axis-alignment: center;
                                 Label { width: 76px; text: "文件名"; font-weight: 600; vertical-alignment: center; }
@@ -93,7 +93,7 @@ export component MdPage inherits VerticalLayout {
                     }
                 }
                 if md-subpage == 1: Surface {
-                    VerticalLayout { spacing: 0px;
+                    VerticalLayout {
                         Rectangle {
                             HorizontalLayout { padding-top: 12px; padding-bottom: 12px; padding-left: 16px; padding-right: 16px; spacing: 12px; cross-axis-alignment: center;
                                 Label { width: 76px; text: "输入文件"; font-weight: 600; vertical-alignment: center; }
@@ -112,7 +112,7 @@ export component MdPage inherits VerticalLayout {
                                 ComboBox { model: ["KB", "MB"]; current-index: md-split-unit; width: 100px;
                                     enabled: !busy && confirm-kind == 0;
                                     selected(value) => { md-split-unit = self.current-index; } }
-                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                Rectangle { horizontal-stretch: 1;}
                             }
                             Rectangle { y: parent.height - 1px; height: 1px; x: 16px; width: parent.width - 32px; background: Design.line-soft; }
                         }
@@ -140,7 +140,7 @@ export component MdPage inherits VerticalLayout {
                 LogCard { vertical-stretch: 1; body <=> log-text;
                     expansion-enabled: confirm-kind == 0; toggle-expanded => { log-expanded = true; } }
                 // 底部状态与主操作（U-12：后台执行，界面保持响应、可取消）
-                Surface { pop: true; radius: 10px; min-height: 58px;
+                Surface { pop: true;min-height: 58px;
                     VerticalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 16px; padding-right: 16px; spacing: 6px;
                         HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
                             Rectangle {
@@ -153,8 +153,8 @@ export component MdPage inherits VerticalLayout {
                                 }
                             }
                             VerticalLayout { horizontal-stretch: 1; spacing: 1px;
-                                Label { text: status; overflow: elide; font-weight: 600; font-size: 13px; }
-                                Muted { text: metrics; wrap: no-wrap; overflow: elide; font-size: 12px; color: Design.text-muted; }
+                                Label { text: status; overflow: elide; font-weight: 600;}
+                                Muted { text: metrics; wrap: no-wrap; overflow: elide;color: Design.text-muted; }
                             }
                             if busy: AppButton { text: "取消任务"; enabled: confirm-kind == 0; clicked => { cancel-task(); } }
                             if !busy && md-subpage == 0: AppButton { text: "开始合并"; primary: true; icon: 10;

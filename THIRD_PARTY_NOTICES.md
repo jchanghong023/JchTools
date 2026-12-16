@@ -2,7 +2,7 @@
 
 Original JchTools code is MIT-licensed. This does not relicense dependencies.
 
-## Slint 1.18.1
+## Slint 1.19.1
 
 Slint is separately licensed. This project intends the Slint Royalty-free Software License for a desktop application, not a claim that Slint itself is MIT. Its `AboutSlint` component is included visibly in the About page for attribution. Review the exact Slint license texts packaged from the resolved crate before redistributing, including all required attribution conditions.
 
@@ -14,7 +14,7 @@ Palette and widget reference: https://docs.slint.dev/latest/docs/slint/reference
 
 The main window uses Windows system fonts. The screenshot result font is embedded in the shipped worker; see its attribution below.
 
-## 7-Zip 26.03
+## 7-Zip 26.06
 
 The source repository intentionally contains no 7-Zip binaries: engine executables are kept out of git and out of the delivered packages by policy (contract E-01), not because the build environment could not download them. `scripts/fetch-7zip.ps1` fetches the fixed official full x64 MSI and corresponding source on a connected build machine (upstream SHA-256 verification, official domains only). The portable application uses unmodified `7z.exe` and `7z.dll` as a separate local process. It does not use the limited `7za` as a substitute for full RAR support.
 
@@ -24,9 +24,9 @@ Official download: https://www.7-zip.org/download.html
 
 Official license: https://www.7-zip.org/license.txt
 
-Official source: https://github.com/ip7z/7zip/releases/download/26.03/7z2603-src.tar.xz
+Official source: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz
 
-Full x64 MSI: https://github.com/ip7z/7zip/releases/download/26.03/7z2603-x64.msi
+Full x64 MSI: https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi
 
 ## Rust dependencies
 

@@ -170,13 +170,27 @@ pub(super) fn reject_output_aliasing_input(
     Ok(())
 }
 
+fn is_link(meta: &walkdir::Metadata) -> bool {
+    if meta.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use walkdir::os::windows::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
 }
 
 /// 创建时间不可得时的兜底时间（M-03：不可得按修改时间替代，再不可得取零点）。
-fn effective_created(meta: &std::fs::Metadata) -> SystemTime {
+fn effective_created(meta: &walkdir::Metadata) -> SystemTime {
     meta.created()
         .or_else(|_| meta.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH)
@@ -218,7 +232,7 @@ pub fn scan_markdown(
             let meta = entry
                 .metadata()
                 .with_context(|| format!("读取文件属性失败：{}", entry.path().display()))?;
-            if jchtools_file_core::fsutil::is_link(&meta) {
+            if is_link(&meta) {
                 if entry.file_type().is_dir() {
                     walker.skip_current_dir();
                 }

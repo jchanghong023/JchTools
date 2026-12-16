@@ -17,6 +17,8 @@ test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks"]
 [dependencies]
 jchtools-foundation = { workspace = true }
 jchtools-xberg = { workspace = true }
+# 与资产下载统一锁定 rustls/ring 实现，不启用 ureq 默认的 aws-lc-rs。
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

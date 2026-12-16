@@ -26,7 +26,7 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 ureq = { workspace = true }
 # 下载专用 TLS verifier 与 ureq 使用同一锁定 rustls/ring 实现，保留握手签名校验。
-rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }
 # ureq 3 移除了 request_url() 的 URL 校验/规范化，重定向 Location 拼接改用
 # url crate（与 ureq 2 内部同一实现）；P-03 联网文件白名单不受影响（非 HTTP 客户端）。
 url = { workspace = true }

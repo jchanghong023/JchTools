@@ -39,7 +39,7 @@ cargo clippy --manifest-path optional/snap-ocr-worker/Cargo.toml --lib --bin sna
 
 ## 本地约定与陷阱
 
-- 仅 Windows（`cfg(windows)` 贯穿服务、截图与托盘）；Slint 锁 `=1.18.1`，与主程序同版本。
+- 仅 Windows（`cfg(windows)` 贯穿服务、截图与托盘）；Slint 锁 `=1.19.1`，与主程序同版本。
 - 界面与错误文案中文；错误按 O-30 分类并去敏。截图的隐私边界唯一见 O-29；实现使用内存图像经 base64 传共享引擎，Xberg 子进程 stderr 丢弃，不进日志。
 - 识别经共享 Xberg 运行时代理（XB-14 唯一共享进程，不再直连子进程）；取消、超时与进程退出的语义边界见根仓 `crates/xberg/src/xberg_runtime.rs` 与 XB 分区需求，服务侧按 `ClientError` 分类处置并触发重载，不自动重试（XB-08）。
 - 测试专用环境变量与常量：管道前缀 `jchtools-snap-ocr-test-`（测试绝不触碰真实管道与 launcher.json）、`JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT`（测试资产根覆盖）。管道及单实例身份复用 foundation 从当前主 Token 取得的用户 SID 与 SessionId；读取失败返回错误，不回退继承的 `USERNAME` / `USERPROFILE`。

@@ -493,29 +493,27 @@ fn extract_confirmation_discloses_source_deletion_and_leaves_files_untouched() {
                         match steps.get() {
                             0 => {
                                 // X-02：清点为 0——门禁必须保持（确认不可用），文案如实提示。
-                                if ui.get_confirm_kind() == 1 {
-                                    if ui.get_confirm_pending() {
-                                        let text = ui.get_confirm_text().to_string();
-                                        if text.contains("未发现") {
-                                            gate_flag.store(true, Ordering::Relaxed);
-                                            // 返回检查收尾：流程到此为止，不启动解压任务。
-                                            ui.set_confirm_kind(0);
-                                            steps.set(2);
-                                        } else {
-                                            record_failure(
-                                                &failures,
-                                                format!(
-                                                    "X-02：清点为 0 必须如实提示无可处理包：{text}"
-                                                ),
-                                            );
-                                        }
-                                    } else {
+                                if ui.get_confirm_kind() == 1 && ui.get_confirm_pending() {
+                                    let text = ui.get_confirm_text().to_string();
+                                    if text.contains("未发现") {
+                                        gate_flag.store(true, Ordering::Relaxed);
+                                        // 返回检查收尾：流程到此为止，不启动解压任务。
+                                        ui.set_confirm_kind(0);
+                                        steps.set(2);
+                                    } else if !text.contains("正在清点压缩包") {
                                         record_failure(
                                             &failures,
-                                            "X-02：清点为 0 不得解除确认门禁（不得启动空解压任务）"
-                                                .to_string(),
+                                            format!(
+                                                "X-02：清点为 0 必须如实提示无可处理包：{text}"
+                                            ),
                                         );
                                     }
+                                } else if ui.get_confirm_kind() == 1 {
+                                    record_failure(
+                                        &failures,
+                                        "X-02：清点为 0 不得解除确认门禁（不得启动空解压任务）"
+                                            .to_string(),
+                                    );
                                 }
                             }
                             2 if !ui.get_busy() => {

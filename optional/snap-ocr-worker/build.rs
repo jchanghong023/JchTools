@@ -16,7 +16,10 @@ fn main() {
     std::thread::Builder::new()
         .name("slint-compiler".into())
         .stack_size(16 * 1024 * 1024)
-        .spawn(|| slint_build::compile("ui/result.slint"))
+        .spawn(|| {
+            let config = slint_build::CompilerConfiguration::new().with_edition((1, 19));
+            slint_build::compile_with_config("ui/result.slint", config)
+        })
         .unwrap_or_else(|error| panic!("无法启动 Slint 编译线程：{error}"))
         .join()
         .unwrap_or_else(|_| panic!("Slint 编译线程异常退出"))

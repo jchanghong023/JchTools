@@ -37,109 +37,108 @@ export component Ico inherits Rectangle {
     in property <int> kind: 0;
     in property <brush> tint: Design.text;
     width: 15px; height: 15px;
-    background: transparent;
     if kind == 0: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 1: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0 M12 11v5 M11 8a1 1 0 1 1 2 0a1 1 0 1 1-2 0";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 2: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M12 3 4 7v10l8 4 8-4V7l-8-4Z M4 7l8 4 8-4 M12 11v10";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 3: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z M14 3v5h5 M9 13h6 M9 17h6";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 4: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z M14 3v5h5 M12 12v6 M9 15l3 3 3-3";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 5: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M3.6 6a2.4 2.4 0 1 1 4.8 0a2.4 2.4 0 1 1-4.8 0 M3.6 18a2.4 2.4 0 1 1 4.8 0a2.4 2.4 0 1 1-4.8 0 M15.6 8a2.4 2.4 0 1 1 4.8 0a2.4 2.4 0 1 1-4.8 0 M6 8.4v7.2 M18 10.4c0 4.4-5 4.8-9.4 5";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 6: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M4 8V6a2 2 0 0 1 2-2h2 M16 4h2a2 2 0 0 1 2 2v2 M20 16v2a2 2 0 0 1-2 2h-2 M8 20H6a2 2 0 0 1-2-2v-2 M7 12h10";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 7: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M12 3 5 6v5c0 4.5 3 7.6 7 9 4-1.4 7-4.5 7-9V6l-7-3Z M9.5 12l2 2 3.5-3.5";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 8: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M4 11a7 7 0 1 1 14 0a7 7 0 1 1-14 0 M20 20l-3.5-3.5";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 9: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M6 9l6 6 6-6";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 10: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M7 5.5v13l11-6.5-11-6.5Z";
         fill: root.tint;
     }
     if kind == 11: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M12 3v12 M7 10l5 5 5-5 M5 21h14";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 12: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M21 12a9 9 0 1 1-2.64-6.36 M21 3v6h-6";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 13: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M4 7h16 M4 17h16 M9 4v6 M15 14v6";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 14: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0 M12 7v5l3 2";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 15: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M3 12h4l3-7 4 14 3-7h4";
         stroke: root.tint; stroke-width: 1.4px;
     }
     if kind == 16: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M8 8h12v13H8Z M5 16H3V3h12v2";
         stroke: root.tint; stroke-width: 1.6px;
     }
     if kind == 17: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M3 12h18 M8 7l-5 5 5 5 M16 7l5 5-5 5";
         stroke: root.tint; stroke-width: 1.6px;
     }
     if kind == 18: Path {
-        width: parent.width; height: parent.height; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M3 7h17l-4-4 M20 7l-4 4 M21 17H4l4-4 M4 17l4 4";
         stroke: root.tint; stroke-width: 1.6px;
     }
     if kind == 19: Path {
-        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M4 12H20 M12 4V20";
         stroke: root.tint; stroke-width: 1.6px;
     }
     if kind == 20: Path {
-        width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+        viewbox-width: 24; viewbox-height: 24;
         commands: "M14 2L4 14H11L10 22L20 10H13Z";
         stroke: root.tint; stroke-width: 1.6px;
     }
@@ -166,7 +165,6 @@ export component NavItem inherits Rectangle {
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     // FocusScope 参与 Tab 导航并接收按键；Space/回车等同于点击。
     fs := FocusScope {
-        width: 100%; height: 100%;
         enabled: root.enabled;
         key-pressed(event) => {
             if (!root.enabled) { return reject; }
@@ -213,7 +211,6 @@ export component Pill inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     fs := FocusScope {
-        width: 100%; height: 100%;
         // TouchArea 的禁用不影响 FocusScope；静态计数也必须退出鼠标/Tab 焦点导航。
         enabled: root.enabled;
         key-pressed(event) => {
@@ -255,7 +252,6 @@ export component Tab inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     fs := FocusScope {
-        width: 100%; height: 100%;
         enabled: root.enabled;
         key-pressed(event) => {
             if (!root.enabled) { return reject; }
@@ -313,7 +309,6 @@ export component CaptionButton inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.activated(); } }
     fs := FocusScope {
-        width: 100%; height: 100%;
         enabled: root.enabled;
         key-pressed(event) => {
             if (!root.enabled) { return reject; }
@@ -334,12 +329,12 @@ export component CaptionButton inherits Rectangle {
         x: (root.width - 12px) / 2; y: (root.height - 1.2px) / 2;
     }
     if kind == 1 && !maximized: Rectangle {
-        width: 11px; height: 11px; background: transparent;
+        width: 11px; height: 11px;
         border-width: 1.2px; border-color: root.glyph-color;
         x: (root.width - 11px) / 2; y: (root.height - 11px) / 2;
     }
     if kind == 1 && maximized: Rectangle {
-        width: 10px; height: 10px; background: transparent;
+        width: 10px; height: 10px;
         border-width: 1.2px; border-color: root.glyph-color;
         x: (root.width - 10px) / 2 - 2px; y: (root.height - 10px) / 2 + 2px;
     }
@@ -394,7 +389,6 @@ export component AppButton inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     fs := FocusScope {
-        width: 100%; height: 100%;
         enabled: root.enabled;
         key-pressed(event) => {
             if (!root.enabled) { return reject; }
@@ -444,7 +438,6 @@ export component Check inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.checked = !root.checked; root.toggled(); } }
     fs := FocusScope {
-        width: 100%; height: 100%;
         enabled: root.enabled;
         key-pressed(event) => {
             if (!root.enabled) { return reject; }
@@ -470,7 +463,7 @@ export component Check inherits Rectangle {
             }
         }
         if root.text != "": Text {
-            text: root.text; font-size: 12.5px; vertical-alignment: center; wrap: no-wrap;
+            text: root.text; font-size: 12.5px; vertical-alignment: center;
             color: root.enabled ? Design.text-muted : Design.muted-2;
         }
     }
@@ -525,7 +518,6 @@ export component Field inherits Rectangle {
                 width: max(cma.width - self.text-cursor-width, self.preferred-width);
                 height: 100%;
                 vertical-alignment: center;
-                single-line: true;
                 enabled: root.enabled;
                 font-size: 12.5px;
                 color: root.enabled ? Design.ink : Design.muted-2;
@@ -587,7 +579,7 @@ export component LogCard inherits Surface {
             }
             return reject;
         }
-    VerticalLayout { spacing: 0px;
+    VerticalLayout {
         Rectangle {
             height: 40px;
             background: Design.card;
@@ -629,8 +621,8 @@ export component RuleRowItem inherits Rectangle {
     HorizontalLayout { padding-left: 20px; padding-right: 20px; spacing: 16px; cross-axis-alignment: center;
         Rectangle { horizontal-stretch: 1;
             VerticalLayout { spacing: 2px;
-                Label { text: root.rule.title; font-weight: 600; font-size: 13px; overflow: elide; }
-                Muted { text: root.rule.hint; wrap: no-wrap; overflow: elide; font-size: 12px; color: Design.text-muted; }
+                Label { text: root.rule.title; font-weight: 600;overflow: elide; }
+                Muted { text: root.rule.hint; wrap: no-wrap; overflow: elide;color: Design.text-muted; }
             }
             if root.show-hint: Tooltip { HintTip { width: 400px; body: root.rule.hint; } }
         }

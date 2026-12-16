@@ -101,16 +101,7 @@ def slint_colors() -> str:
     return "十六进制颜色只出现在 Design 全局内。"
 
 
-def product_naming() -> str:
-    # P-01 显示名与持久化标识分开校验，升级时继续读取原有用户数据。
-    ui = chr(10).join(read_text(path) for path in ui_slint_files())
-    config = read_text(ROOT / "crates/file-core/src/config.rs")
-    if not re.search(r'title:\s*"秒启工具箱"', ui):
-        detail = "窗口标题必须是秒启工具箱"
-        raise AssertionError(detail)
-    if re.search(r"(?i)jchtools|本地工具箱", ui):
-        raise AssertionError("Slint 界面仍含旧的产品名或副标题")
-    installer = read_text(ROOT / "installer/JchTools.iss")
+def _check_installer_brand(installer: str) -> None:
     for line in (
         "AppName=秒启工具箱",
         "OutputBaseFilename=秒启工具箱-安装版-x64-{#PackageSuffix}",
@@ -119,21 +110,21 @@ def product_naming() -> str:
         "WizardSmallImageFile=wizard-small.bmp",
     ):
         if line not in installer.splitlines():
-            raise AssertionError(f"安装器品牌设置缺失 {line}")
+            detail = f"安装器品牌设置缺失 {line}"
+            raise AssertionError(detail)
+
+
+def _check_delivery_names() -> None:
     for rel in ("scripts/package-windows.ps1", ".github/workflows/check.yml", ".github/workflows/release.yml"):
         source = read_text(ROOT / rel)
         suffix = "${{ steps.package.outputs.suffix }}" if rel.endswith("check.yml") else "$suffix"
         for name in (f"秒启工具箱-安装版-x64-{suffix}.exe", f"秒启工具箱-便携版-x64-{suffix}.zip"):
             if name not in source:
-                raise AssertionError(f"{rel} 没有引用交付文件 {name}")
-    # 状态定位可由 config 委托给应用共享设置；检查实际定位方，不能要求
-    # 调用方为满足字符串检查重复维护产品目录名。
-    shared_settings = read_text(ROOT / "crates/foundation/src/xberg_settings.rs")
-    locator = shared_settings if "jchtools_foundation::xberg_settings::state_dir()" in config else config
-    if not re.search(r'ProjectDirs::from\(\s*""\s*,\s*""\s*,\s*"JchTools"\s*\)', locator):
-        detail = '实际状态定位方的用户数据目录名必须是 "JchTools"'
-        raise AssertionError(detail)
-    ui_rels = [path.relative_to(ROOT).as_posix() for path in ui_slint_files()]
+                detail = f"{rel} 没有引用交付文件 {name}"
+                raise AssertionError(detail)
+
+
+def _check_legacy_product_names(ui_rels: list[str]) -> str:
     for rel in [
         *ui_rels,
         "crates/file-core/src/config.rs",
@@ -145,3 +136,27 @@ def product_naming() -> str:
             detail = f"{rel} 残留旧产品名 MyTools"
             raise AssertionError(detail)
     return "窗口与安装包使用秒启工具箱，保留 JchTools 用户数据目录。"
+
+
+def product_naming() -> str:
+    # P-01 显示名与持久化标识分开校验，升级时继续读取原有用户数据。
+    ui = chr(10).join(read_text(path) for path in ui_slint_files())
+    config = read_text(ROOT / "crates/file-core/src/config.rs")
+    if not re.search(r'title:\s*"秒启工具箱"', ui):
+        detail = "窗口标题必须是秒启工具箱"
+        raise AssertionError(detail)
+    if re.search(r"(?i)jchtools|本地工具箱", ui):
+        detail = "Slint 界面仍含旧的产品名或副标题"
+        raise AssertionError(detail)
+    installer = read_text(ROOT / "installer/JchTools.iss")
+    _check_installer_brand(installer)
+    _check_delivery_names()
+    # 状态定位可由 config 委托给应用共享设置；检查实际定位方，不能要求
+    # 调用方为满足字符串检查重复维护产品目录名。
+    shared_settings = read_text(ROOT / "crates/foundation/src/xberg_settings.rs")
+    locator = shared_settings if "jchtools_foundation::xberg_settings::state_dir()" in config else config
+    if not re.search(r'ProjectDirs::from\(\s*""\s*,\s*""\s*,\s*"JchTools"\s*\)', locator):
+        detail = '实际状态定位方的用户数据目录名必须是 "JchTools"'
+        raise AssertionError(detail)
+    ui_rels = [path.relative_to(ROOT).as_posix() for path in ui_slint_files()]
+    return _check_legacy_product_names(ui_rels)

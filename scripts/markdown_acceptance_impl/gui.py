@@ -34,6 +34,10 @@ from scripts.markdown_acceptance_impl.model import (
     _isolated_environment_error,
 )
 
+# 新版 types-pywin32 对 PostMessage lparam 引用的 _typeshed.FloatInt 在当前
+# basedpyright 自带 typeshed 中缺失，函数类型因此含 Unknown；在调用边界固定为实际签名。
+_POST_MESSAGE = cast("Callable[[int | None, int, int | None, int | None], None]", win32gui.PostMessage)
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
@@ -228,7 +232,7 @@ def _window_texts(window: WindowSpecification) -> str:
 def _request_close(window: WindowSpecification) -> None:
     """先发 WM_CLOSE，未退出时共用不占用硬件输入的按钮激活边界."""
     handle = window.handle
-    win32gui.PostMessage(handle, win32con.WM_CLOSE, 0, 0)
+    _POST_MESSAGE(handle, win32con.WM_CLOSE, 0, 0)
     time.sleep(0.3)
     with contextlib.suppress(*TRANSIENT_ERRORS):
         if not window.exists():

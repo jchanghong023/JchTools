@@ -1,4 +1,7 @@
-"""以最快速度上传 CNB 最新 Windows 安装包。以服务器上传响应为准，不下载验证。"""
+"""以最快速度上传 CNB 最新 Windows 安装包.
+
+以服务器上传响应为准，不下载验证。
+"""
 
 import argparse
 import base64
@@ -8,8 +11,22 @@ import shutil
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeIs
+
+# json.loads 的返回含 Any；经固定签名别名收口为 object，再做类型收窄。
+_parse_json: Callable[[str], object] = json.loads
+
+
+def object_map(value: object) -> TypeIs[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def object_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools/latest"
@@ -64,27 +81,53 @@ def credentials() -> bytes:
     return b'header = "Authorization: Basic ' + base64.b64encode(b"cnb:" + password) + b'"\n'
 
 
+def _seven_zip_ready(engine: Path) -> bool:
+    manifest = _parse_json((engine / "manifest.json").read_text(encoding="utf-8"))
+    if not object_map(manifest):
+        return False
+    source = manifest.get("source")
+    if not object_map(source):
+        return False
+    source_name = source.get("name")
+    return isinstance(source_name, str) and all((engine / name).is_file() for name in ("7z.exe", "7z.dll", source_name))
+
+
+def _locked_assets(cache: Path) -> dict[str, str] | None:
+    release = _parse_json((cache / "locked-release.json").read_text(encoding="utf-8"))
+    if not object_map(release):
+        return None
+    assets_value = release.get("assets")
+    if not object_list(assets_value):
+        return None
+    assets: dict[str, str] = {}
+    for item in assets_value:
+        if not object_map(item):
+            continue
+        item_name = item.get("name")
+        item_digest = item.get("digest")
+        if isinstance(item_name, str):
+            assets[item_name] = item_digest if isinstance(item_digest, str) else ""
+    return assets
+
+
 def assets_cached() -> bool:
     # 只判断缓存是否齐备，摘要和来源仍由打包脚本校验。
     engine = ROOT / "resources/7zip"
     cache = ROOT / ".tmp/xberg-release-cache"
     try:
-        manifest = json.loads((engine / "manifest.json").read_bytes())
-        if not all((engine / name).is_file() for name in ("7z.exe", "7z.dll", manifest["source"]["name"])):
+        if not _seven_zip_ready(engine):
             return False
-        release = json.loads((cache / "locked-release.json").read_bytes())
-        assets = {item["name"]: item for item in release["assets"]}
-        for name in (
+        assets = _locked_assets(cache)
+        if assets is None:
+            return False
+        required = (
             "xberg-components-x86_64-pc-windows-msvc.json",
             "xberg-document-x86_64-pc-windows-msvc.zip",
             "xberg-snapshot-x86_64-pc-windows-msvc.zip",
-        ):
-            digest = (assets[name]["digest"] or "").removeprefix("sha256:")
-            if not (cache / f"{digest}-{name}").is_file():
-                return False
-    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        )
+        return all((cache / f"{assets.get(name, '').removeprefix('sha256:')}-{name}").is_file() for name in required)
+    except (FileNotFoundError, json.JSONDecodeError):
         return False
-    return True
 
 
 def build(work: Path, *, release: bool) -> Path:
@@ -182,10 +225,14 @@ def publish(curl: str, work: Path, installer: Path, auth: bytes) -> None:
     put(metadata, f"{BASE}/{VERSION}/maven-metadata.xml")
 
 
+class Arguments(argparse.Namespace):
+    release: bool = False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="构建并发布 CNB 最新 Windows 安装包。", allow_abbrev=False)
     _ = parser.add_argument("--release", action="store_true", help="发布 Release 版，默认发布 Debug 版")
-    args = parser.parse_args()
+    args = parser.parse_args(namespace=Arguments())
     curl = executable("curl.exe")
     auth = credentials()
     work = ROOT / ".tmp" / f"cnb-{uuid.uuid4().hex}"

@@ -26,7 +26,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # 截图复制按需使用原色索引 PNG；复用 image 已锁定的 PNG 实现。
 png = "0.18"
 # 结果窗（O-21）：与主程序同版本 Slint；worker 是可选资产，不进主 EXE。
-slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-fontique-011", "raw-window-handle-06"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-fontique-012", "raw-window-handle-06"] }
 serde_json = "1"
 # 命名管道身份哈希（service/protocol）、内置字体/许可清单校验（service/inference）与测试隔离路径哈希（service/autostart）使用 SHA-256。
 sha2 = "0.11"
@@ -41,14 +41,14 @@ tracing = { workspace = true }
 jchtools-foundation = { workspace = true, features = ["test-hooks"] }
 tracing-subscriber = { workspace = true }
 tempfile = "3.19"
-i-slint-backend-testing = { version = "=1.18.1", features = ["renderer-software"] }
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 
 [build-dependencies]
-slint-build = "=1.18.1"
+slint-build = "=1.19.1"
 
 [target.'cfg(windows)'.dependencies]
 # 截图后台统一使用官方 Win32 绑定；额外的桌面/诊断接口供隔离验证使用。
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp",
     "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
     "Win32_Security", "Win32_Security_Authorization",

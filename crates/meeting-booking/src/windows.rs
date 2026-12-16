@@ -176,7 +176,7 @@ impl Transport for Http {
         // SAFETY: 已发送的同步请求，保留参数必须为空。
         check(unsafe { WinHttpReceiveResponse(h.0, null_mut()) })?;
         let mut raw = vec![0u16; 65536];
-        let mut bytes = 131072u32;
+        let mut bytes = 131_072_u32;
         // SAFETY: 缓冲区可写 131072 字节，长度以字节为单位返回。
         check(unsafe {
             WinHttpQueryHeaders(

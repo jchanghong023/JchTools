@@ -73,7 +73,7 @@ export component ScheduledTasksPage inherits ScrollView {
                 Label { text: "任务列表"; font-size: 16px; font-weight: 600; vertical-stretch: 0; }
                 scheduled-status-label := Muted { vertical-stretch: 0; text: root.scheduled-pending ? "正在处理… " + root.scheduled-status : root.scheduled-status; }
             }
-            AppButton { text: root.show-exceed ? "收起保活" : "Exceed 保活"; enabled: root.exceed-ready;
+            AppButton { text: root.show-exceed ? "收起保活" : "Exceed 保活"; enabled: root.confirm-kind == 0 && root.exceed-ready;
                 clicked => {
                     root.show-exceed = !root.show-exceed;
                     if root.show-exceed { root.exceed-action("refresh"); }
@@ -91,14 +91,14 @@ export component ScheduledTasksPage inherits ScrollView {
             vertical-stretch: 0;
             VerticalLayout { padding: 14px; spacing: 8px;
                 Label { text: "Exceed 锁屏保活试验"; font-weight: 600; }
-                Muted { wrap: word-wrap; text: "仅限获准使用。锁屏每满 1 分钟尝试左击一次，解锁清零。远程内容变化可能导致误点，投递成功也可能断线。"; }
+                Muted {text: "仅限获准使用。锁屏每满 1 分钟尝试左击一次，解锁清零。远程内容变化可能导致误点，投递成功也可能断线。"; }
                 Label { wrap: word-wrap; text: root.exceed-status; }
-                if root.exceed-selection != "": Muted { wrap: word-wrap; text: "待启用 · " + root.exceed-selection; }
+                if root.exceed-selection != "": Muted {text: "待启用 · " + root.exceed-selection; }
                 HorizontalLayout { spacing: 8px; vertical-stretch: 0;
-                    AppButton { text: "5 秒后选点"; enabled: root.exceed-ready; clicked => { root.exceed-action("pick"); } }
-                    AppButton { text: "启用选点"; primary: true; enabled: root.exceed-ready && root.exceed-selection != ""; clicked => { root.exceed-action("enable"); } }
-                    AppButton { text: "停用"; enabled: root.exceed-ready; clicked => { root.exceed-action("disable"); } }
-                    AppButton { text: "刷新日志"; enabled: root.exceed-ready; clicked => { root.exceed-action("refresh"); } }
+                    AppButton { text: "5 秒后选点"; enabled: root.confirm-kind == 0 && root.exceed-ready; clicked => { root.exceed-action("pick"); } }
+                    AppButton { text: "启用选点"; primary: true; enabled: root.confirm-kind == 0 && root.exceed-ready && root.exceed-selection != ""; clicked => { root.exceed-action("enable"); } }
+                    AppButton { text: "停用"; enabled: root.confirm-kind == 0 && root.exceed-ready; clicked => { root.exceed-action("disable"); } }
+                    AppButton { text: "刷新日志"; enabled: root.confirm-kind == 0 && root.exceed-ready; clicked => { root.exceed-action("refresh"); } }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if root.exceed-log != "": TextEdit { text: root.exceed-log; read-only: true; height: 110px; vertical-stretch: 0; }
@@ -203,6 +203,6 @@ export component ScheduledTasksPage inherits ScrollView {
             }
         }
         // 末尾透明占位：吸收多余视口高度，让全部内容靠顶排列。
-        Rectangle { vertical-stretch: 1; background: transparent; }
+        Rectangle { vertical-stretch: 1;}
     }
 }

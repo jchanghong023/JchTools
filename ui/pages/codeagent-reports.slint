@@ -44,7 +44,6 @@ component ReportNotice inherits Rectangle {
 
 component Period inherits Pill {
     foreground: self.active ? Design.accent-ink : Design.text-muted;
-    height: 28px;
 }
 
 component RangeActions inherits HorizontalLayout {
@@ -89,7 +88,6 @@ component ReportCell inherits Label {
     font-family: root.mono && !root.header ? "Consolas" : "";
     color: root.header ? Design.text-muted : Design.text;
     font-weight: root.header ? 600 : 400;
-    font-size: 13px;
     horizontal-alignment: root.numeric ? right : left;
     min-width: 0px;
     preferred-width: 0px;

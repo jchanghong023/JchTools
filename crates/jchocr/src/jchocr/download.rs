@@ -1,5 +1,7 @@
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
+use ureq::tls::{TlsConfig, TlsProvider};
 use ureq::unversioned::{
     resolver::DefaultResolver,
     transport::{
@@ -84,7 +86,17 @@ fn http_request(
     // ureq 3 的 config_builder 默认继承环境代理（Proxy::try_from_env）；
     // P-09 要求逐跳显式路由，无代理时必须显式清空，避免环境变量劫持"直连"。
     let proxy = proxy.and_then(|value| ureq::Proxy::new(value).ok());
-    config = config.proxy(proxy);
+    // 下载 TLS 与共享资产下载统一锁定 ring 实现，不启用 aws-lc-rs。
+    #[allow(deprecated)]
+    let ring_provider = Arc::new(rustls::crypto::ring::default_provider());
+    config = config
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(ring_provider)
+                .build(),
+        )
+        .proxy(proxy);
     // 与锁定 ureq 的默认 SOCKS → CONNECT → TCP → rustls 链一致，仅在 TLS
     // 之前标记连接错误。证书校验及握手签名校验保持默认开启。
     let connection =

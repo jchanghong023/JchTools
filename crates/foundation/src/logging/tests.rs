@@ -211,7 +211,10 @@ fn gui_quick_exit_with_busy_retention_lock_flushes_to_fallback() {
     assert!(!fallback.exists());
     drop(guard);
 
-    assert!(contents(&directory).is_empty(), "主目录必须继续受保留锁保护");
+    assert!(
+        contents(&directory).is_empty(),
+        "主目录必须继续受保留锁保护"
+    );
     assert!(fallback.is_dir(), "主目录锁持续占用时必须切换到备用目录");
     let logs = contents(&fallback);
     assert!(logs.contains("event=diagnostic_directory_fallback"));

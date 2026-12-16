@@ -17,7 +17,7 @@
 
 ## 二、Slint MCP 无头端到端
 
-启用根包 feature `mcp-server = ["gui", "slint/mcp", "jchtools-ui/mcp-debug-info"]` 后，JchTools 二进制内嵌 Slint MCP 服务器（`i-slint-backend-testing` 1.18.1 的 `mcp_server.rs`）。运行期由 `SLINT_MCP_PORT` 激活；首次显示窗口后 HTTP 服务监听 `127.0.0.1:<port>`。无头模式的全部交互注入进程内事件，不碰真实键鼠，但不替代真实桌面或真实窗口验收。
+启用根包 feature `mcp-server = ["gui", "slint/mcp", "jchtools-ui/mcp-debug-info"]` 后，JchTools 二进制内嵌 Slint MCP 服务器（`i-slint-backend-testing` 1.19.1 的 `mcp_server.rs`）。运行期由 `SLINT_MCP_PORT` 激活；首次显示窗口后 HTTP 服务监听 `127.0.0.1:<port>`。无头模式的全部交互注入进程内事件，不碰真实键鼠，但不替代真实桌面或真实窗口验收。
 
 ### 2.1 构建
 

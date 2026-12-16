@@ -63,16 +63,23 @@ fn tls_fault(err: &std::io::Error) -> ConnectFault {
     }
 }
 
+pub(super) fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // 显式锁定 ring 实现；rustls 的弃用提示仅因 ring 暂不提供后量子密钥交换。
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 static CLIENT: LazyLock<Result<Arc<ClientConfig>, ConnectFault>> =
     LazyLock::new(certificates::windows_client);
 
 #[cfg(any(test, feature = "test-hooks"))]
 fn client_config(roots: RootCertStore) -> Arc<ClientConfig> {
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    let Ok(builder) =
+        ClientConfig::builder_with_provider(ring_provider()).with_safe_default_protocol_versions()
+    else {
+        unreachable!("ring 提供者支持默认协议版本")
+    };
+    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 pub(super) fn network_error(e: &std::io::Error) -> Fault {
@@ -386,7 +393,9 @@ pub(super) fn test_pair() -> (Client, StreamOwned<rustls::ServerConnection, TcpS
         CertificateDer::from_pem_slice(include_bytes!("../../tests/tls/loopback.pem")).unwrap();
     let key =
         PrivateKeyDer::from_pem_slice(include_bytes!("../../tests/tls/loopback.key")).unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .unwrap();

@@ -139,7 +139,9 @@ pub(super) fn diagnostic_tls_server(
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<bool>>) {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(crate::download_tls::ring_provider())
+        .with_safe_default_protocol_versions()
+        .expect("默认协议版本可用")
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(
@@ -273,13 +275,11 @@ pub(super) fn review_f29_tls_server(
         )],
         key,
     );
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[version])
-    .expect("锁定测试 TLS 版本")
-    .with_no_client_auth()
-    .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+    let config = rustls::ServerConfig::builder_with_provider(crate::download_tls::ring_provider())
+        .with_protocol_versions(&[version])
+        .expect("锁定测试 TLS 版本")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();

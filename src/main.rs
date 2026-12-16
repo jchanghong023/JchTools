@@ -52,7 +52,7 @@ fn main() {
                     event = "application_failed",
                     component = "meeting",
                     "会议预约后台退出异常"
-                )
+                );
             },
         );
         return;

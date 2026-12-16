@@ -63,7 +63,7 @@ export component OrganizerPage inherits VerticalLayout {
                         Tab { text: "处理规则"; active: panel == 0; width: 104px; enabled: confirm-kind == 0; clicked => { panel = 0; } }
                         Tab { text: "整理计划"; active: panel == 1; width: 104px; enabled: has-task && confirm-kind == 0; clicked => { panel = 1; } }
                         Tab { text: "进度与日志"; active: panel == 2; width: 118px; enabled: confirm-kind == 0; clicked => { panel = 2; } }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Rectangle { horizontal-stretch: 1;}
                         if has-task: AppButton { text: "打开任务目录"; small: true; enabled: !busy && confirm-kind == 0; clicked => { open-report(); } }
                     }
                 }
@@ -95,7 +95,7 @@ export component OrganizerPage inherits VerticalLayout {
                 if panel == 0: Surface { vertical-stretch: rules.length == 0 ? 0 : 1;
                     // 行高 44px：U-05 要求默认 1120×720 下「处理规则」同屏可见 9 行；
                     // 说明文字单行省略，完整说明由行内 Tooltip 悬浮显示。
-                    VerticalLayout { spacing: 0px;
+                    VerticalLayout {
                         // 归类分区的基础规则已全部固定，默认未开启高级选项时 rules 为空；
                         // 给出空态与开关入口，避免整张卡片空白被误判为加载失败。
                         if rules.length == 0: VerticalLayout {
@@ -155,14 +155,14 @@ export component OrganizerPage inherits VerticalLayout {
                                 clicked => { plan-filter = 1; filter-plan("delete"); } }
                             Pill { text: "移动 " + plan-move-count; active: plan-filter == 2; width: 88px; height: 26px; enabled: !busy && plan-move-count > 0 && confirm-kind == 0;
                                 clicked => { plan-filter = 2; filter-plan("move"); } }
-                            Pill { text: "Git 项目 " + plan-git-count; active: false; width: 96px; height: 26px; enabled: false; }
+                            Pill { text: "Git 项目 " + plan-git-count;width: 96px; height: 26px; enabled: false; }
                             Pill { text: "空目录 " + plan-empty-count; active: plan-filter == 4; width: 96px; height: 26px; enabled: !busy && plan-empty-count > 0 && confirm-kind == 0;
                                 clicked => { plan-filter = 4; filter-plan("empty_directory"); } }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Rectangle { horizontal-stretch: 1;}
                         }
                     }
                     Surface { vertical-stretch: 1;
-                        VerticalLayout { spacing: 0px;
+                        VerticalLayout {
                             ListView { vertical-stretch: 1; for item in plans: Rectangle { height: 78px;
                                 HorizontalLayout { padding-top: 10px; padding-bottom: 10px; padding-left: 16px; padding-right: 16px; spacing: 12px; cross-axis-alignment: center;
                                     // 勾选保存中 ready 短暂为 false：此时仍允许继续改其他勾选，
@@ -172,10 +172,9 @@ export component OrganizerPage inherits VerticalLayout {
                                     // H-05/C-07：空目录清理是整理收尾的强制动作，不受勾选影响，
                                     // 因此这些行不得可取消勾选（勾了也会被清理，显示会与结果不符）。
                                     Check { checked: item.selected; enabled: !busy && confirm-kind == 0 && (item.state == "待执行" || item.state == "已取消勾选") && item.kind != "空目录复查" && plan-editable;
-                                        text: "";
                                         toggled => { plan-toggle(item.id,self.checked); } }
                                     VerticalLayout { horizontal-stretch: 1; spacing: 3px;
-                                        Label { text: item.kind + "  ·  " + item.state; font-weight: 600; color: Design.accent-ink; font-size: 13px; overflow: elide; }
+                                        Label { text: item.kind + "  ·  " + item.state; font-weight: 600; color: Design.accent-ink;overflow: elide; }
                                         Label { text: item.source; overflow: elide; }
                                         // 固定 78px 行高内单行省略：Muted 默认 word-wrap 会让长路径
                                         // 折行，把这一行挤出行界被裁掉。
@@ -195,7 +194,7 @@ export component OrganizerPage inherits VerticalLayout {
                 if panel == 2: LogCard { vertical-stretch: 1; body <=> log-text;
                     expansion-enabled: confirm-kind == 0; toggle-expanded => { log-expanded = true; } }
                 // 底部状态与主操作
-                Surface { pop: true; radius: 10px; min-height: 58px;
+                Surface { pop: true;min-height: 58px;
                     VerticalLayout { padding-top: 8px; padding-bottom: 8px; padding-left: 16px; padding-right: 16px; spacing: 6px;
                         HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
                             Rectangle {
@@ -208,10 +207,10 @@ export component OrganizerPage inherits VerticalLayout {
                                 }
                             }
                             VerticalLayout { horizontal-stretch: 1; spacing: 1px;
-                                Label { text: status; overflow: elide; font-weight: 600; font-size: 13px; }
-                                Muted { text: metrics; wrap: no-wrap; overflow: elide; font-size: 12px; }
+                                Label { text: status; overflow: elide; font-weight: 600;}
+                                Muted { text: metrics; wrap: no-wrap; overflow: elide;}
                             }
-                            if busy: Text { text: progress-note; wrap: no-wrap; overflow: elide; color: Design.accent-ink; font-weight: 600; }
+                            if busy: Text { text: progress-note;overflow: elide; color: Design.accent-ink; font-weight: 600; }
                             if busy && progress >= 0: Text {
                                 text: round(progress * 100) + "%"; font-size: 20px; font-weight: 700; color: Design.accent-ink;
                             }

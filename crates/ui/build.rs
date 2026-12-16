@@ -18,7 +18,9 @@ fn main() {
         "cargo:rerun-if-changed={}",
         repository.join("resources/app-icon.png").display()
     );
-    let mut config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
+    let mut config = slint_build::CompilerConfiguration::new()
+        .with_style("fluent".into())
+        .with_edition((1, 19));
     if cfg!(feature = "mcp-debug-info") {
         // MCP 调试构建注入元素级调试信息：运行期元素树查询与交互依赖这些数据。
         config = config.with_debug_info(true);
