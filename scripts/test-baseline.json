@@ -3306,6 +3306,13 @@
       "body": "4ee6680fda48362d"
     },
     {
+      "file": "crates/gui/src/gui/tests_settings.rs",
+      "name": "update_handoff_blocks_late_startup_reconnect",
+      "ignored": false,
+      "cfg": null,
+      "body": "b55d23c608116a01"
+    },
+    {
       "file": "crates/gui/src/gui/tests_snap.rs",
       "name": "copy_fix_async_save_failure_preserves_drafts_independently_of_ocr_error",
       "ignored": false,
@@ -4535,7 +4542,7 @@
       "name": "mb03_mb06_query_refresh_and_booking",
       "ignored": false,
       "cfg": null,
-      "body": "b45a773d13924753"
+      "body": "f0fe859ea52719fc"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
@@ -4543,6 +4550,13 @@
       "ignored": false,
       "cfg": null,
       "body": "e5768cf777ca2aa3"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb04_next_day_booking_sends_unix_seconds_on_every_attempt",
+      "ignored": false,
+      "cfg": null,
+      "body": "d0091b8ef0aca3d7"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
@@ -6397,7 +6411,7 @@
       "name": "restart_after_unsuccessful_cross_midnight_attempt_does_not_retry",
       "ignored": false,
       "cfg": null,
-      "body": "8e86d4c8dc9eac46"
+      "body": "dea718046e45c262"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/update.rs",
