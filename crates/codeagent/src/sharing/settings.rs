@@ -391,6 +391,9 @@ pub fn save_preferences(config: &Config) -> Result<(), String> {
     update(config, Section::Preferences)
 }
 fn update(config: &Config, section: Section) -> Result<(), String> {
+    if jchtools_foundation::app_exit::paused() {
+        return Err("应用正在退出，暂不受理共享设置更新".into());
+    }
     let c = db()?;
     let service = crate::codeagent::status()?;
     if !service.running {
@@ -412,6 +415,9 @@ pub(super) fn manual(model: &str, request_id: Uuid) -> Result<(), String> {
 }
 
 fn send(c: &Connection, instance: &str, action: &Control) -> Result<(), String> {
+    if jchtools_foundation::app_exit::paused() {
+        return Err("应用正在退出，暂不受理共享操作".into());
+    }
     c.execute(
         "INSERT INTO controls(instance,action,expires) VALUES(?1,?2,unixepoch()+10)",
         params![

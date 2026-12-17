@@ -453,6 +453,9 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
 /// confirmed 回调主体：kind=3 停止并关闭、kind=4 MD 覆盖重跑、
 /// kind=2 整理计划执行，其余在解压页进入解压启动。
 fn handle_confirmed(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender, kind: i32) {
+    if super::exit_paused() {
+        return;
+    }
     if kind == 3 {
         state.borrow_mut().close_after = true;
         state.borrow().codeagent_sharing.stop_trial();
@@ -488,7 +491,7 @@ fn handle_window_close(
     state: &Rc<RefCell<State>>,
 ) -> slint::CloseRequestResponse {
     if let Some(ui) = ui {
-        if ui.get_update_handoff() {
+        if ui.get_update_handoff() || super::exit_paused() {
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         if gui_activity_in_flight(ui) {

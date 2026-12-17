@@ -17,6 +17,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 pub(super) fn identity() -> Result<String, String> {
+    identity_for(&xberg_settings::state_dir()?)
+}
+
+fn identity_for(root: &Path) -> Result<String, String> {
     let mut session = 0;
     // SAFETY: 当前进程 ID 与有效可写 session 指针。
     let pid = unsafe { GetCurrentProcessId() };
@@ -25,17 +29,25 @@ pub(super) fn identity() -> Result<String, String> {
     if ok == 0 {
         return Err("无法查询 Windows 登录会话".into());
     }
-    let root = xberg_settings::state_dir()?;
     let digest = Sha256::digest(format!("{}:{session}", root.display()).as_bytes());
     Ok(hex::encode(digest))
 }
 
 pub(super) fn pipe_name() -> Result<String, String> {
-    Ok(format!(r"\\.\pipe\jchtools-xberg-{}", identity()?))
+    Ok(pipe_for(&identity()?))
+}
+
+fn pipe_for(id: &str) -> String {
+    format!(r"\\.\pipe\jchtools-xberg-{id}")
 }
 
 fn stopped_marker() -> Result<PathBuf, String> {
-    Ok(xberg_settings::state_dir()?.join(format!("background-stopped-{}", identity()?)))
+    let root = xberg_settings::state_dir()?;
+    Ok(marker_for(&root, &identity_for(&root)?))
+}
+
+fn marker_for(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("background-stopped-{id}"))
 }
 pub(crate) fn resume_background() -> Result<(), String> {
     let span = logging::operation_span("xberg_runtime", "background_resume");
@@ -81,7 +93,7 @@ pub(crate) fn background_allowed() -> Result<(), String> {
     }
 }
 pub(crate) fn background_control(stop: bool) -> Result<Value, String> {
-    background_command(if stop { "broker-stop" } else { "broker-state" })
+    background_command(if stop { "broker-stop" } else { "broker-state" }, false)
 }
 pub(crate) fn background_control_for_update(stop: bool) -> Result<(), String> {
     let pipe = match OpenOptions::new().read(true).write(true).open(pipe_name()?) {
@@ -141,14 +153,23 @@ pub(super) fn maintenance_peer(pid: u32, wait: bool) -> Option<OwnedHandle> {
     let peer = std::fs::canonicalize(OsString::from_wide(&path[..len as usize])).ok()?;
     let own = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
     let binary = peer.file_name()?;
-    (peer.parent() == own.parent()
+    (jchtools_foundation::process_identity::same_user_session(&handle).ok()?
+        && peer.parent() == own.parent()
         && (binary.eq_ignore_ascii_case("JchTools.exe")
             || binary.eq_ignore_ascii_case("snap-ocr-worker.exe")))
     .then_some(handle)
 }
 
 pub(crate) fn force_background_exit() -> Result<Value, String> {
-    background_command("broker-force-stop")
+    background_command("broker-force-stop", false)
+}
+
+pub(crate) fn tray_background_control(stop: bool) -> Result<Value, String> {
+    background_command(if stop { "broker-stop" } else { "broker-state" }, true)
+}
+
+pub(crate) fn tray_force_background_exit() -> Result<Value, String> {
+    background_command("broker-force-stop", true)
 }
 pub(crate) fn activate_bundled_runtime(root: &Path, preserve_media: bool) -> Result<(), String> {
     let root =
@@ -168,7 +189,7 @@ pub(crate) fn activate_bundled_runtime(root: &Path, preserve_media: bool) -> Res
     super::checked(response).map(|_| ())
 }
 
-fn background_command(command: &str) -> Result<Value, String> {
+fn background_command(command: &str, tray: bool) -> Result<Value, String> {
     let operation_id = logging::new_operation_id();
     let span =
         logging::operation_span_with_id("xberg_runtime", "background_control", &operation_id);
@@ -181,14 +202,34 @@ fn background_command(command: &str) -> Result<Value, String> {
         "后台控制请求开始"
     );
     let result = (|| {
-        let name = pipe_name()?;
-        let pipe = match OpenOptions::new().read(true).write(true).open(name) {
+        let root = xberg_settings::state_dir_unlogged()?;
+        let id = identity_for(&root)?;
+        let pipe = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_for(&id))
+        {
             Ok(pipe) => pipe,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 代理在创建管道前已取得独占锁；此时不能把尚未就绪误报成已退出。
+                let _idle = if tray {
+                    let path = root.join(format!("xberg-{id}.lock"));
+                    match OpenOptions::new().read(true).write(true).open(path) {
+                        Ok(lock) => {
+                            fs2::FileExt::try_lock_exclusive(&lock)
+                                .map_err(|_| "共享代理正在启动或收尾，请稍后重试")?;
+                            Some(lock)
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(format!("无法确认共享代理状态：{e}")),
+                    }
+                } else {
+                    None
+                };
                 let response = json!({"ok":true,"running":false,"active":0});
                 if command != "broker-state" {
                     stage = "stopped_marker";
-                    mark_background_stopped()?;
+                    write_stopped_marker(&marker_for(&root, &id))?;
                 }
                 return Ok(response);
             }
@@ -201,8 +242,17 @@ fn background_command(command: &str) -> Result<Value, String> {
                 return Err(format!("后台控制连接失败：{e}"));
             }
         };
+        let peer = if tray {
+            Some(
+                pipe_server_pid(&pipe)
+                    .and_then(|pid| maintenance_peer(pid, true))
+                    .ok_or("无法确认共享引擎属于本安装，未停止")?,
+            )
+        } else {
+            None
+        };
         stage = "exchange";
-        let response = exchange(
+        let mut response = exchange(
             pipe,
             &json!({"request":{"id":"background-control", "command":command},"diagnostic":{"operation_id":operation_id,"caller_pid":std::process::id()}}),
             QUERY_TIMEOUT,
@@ -212,7 +262,15 @@ fn background_command(command: &str) -> Result<Value, String> {
         // 把仍在运行的服务永久标成 stopped。
         if should_mark_background_stopped(command, &response) {
             stage = "stopped_marker";
-            mark_background_stopped()?;
+            write_stopped_marker(&marker_for(&root, &id))?;
+            if let Some(process) = peer {
+                stage = "wait_broker";
+                // SAFETY: 同一管道对端的进程句柄经安装目录、用户及会话核验，持有同步权限。
+                if unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) } != WAIT_OBJECT_0 {
+                    return Err("共享代理仍在收尾，请稍后重试".into());
+                }
+                response["running"] = Value::Bool(false);
+            }
         }
         Ok(response)
     })();
@@ -242,7 +300,10 @@ pub(super) fn should_mark_background_stopped(command: &str, response: &Value) ->
 }
 
 fn mark_background_stopped() -> Result<(), String> {
-    let marker = stopped_marker()?;
+    write_stopped_marker(&stopped_marker()?)
+}
+
+fn write_stopped_marker(marker: &Path) -> Result<(), String> {
     if let Some(parent) = marker.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             tracing::warn!(

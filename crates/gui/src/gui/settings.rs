@@ -57,7 +57,7 @@ pub(super) fn restore_finished(ui: &AppWindow, state: &Rc<RefCell<State>>, out: 
 pub(super) fn startup_migration_finished(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     state.borrow_mut().asset_checks.migration_pending = false;
     // 通知直接进入安装时，后台可能已正常退出，不能在交接期间将它重新拉起。
-    if !ui.get_update_handoff() {
+    if !ui.get_update_handoff() && !super::exit_stopping() {
         connect_snap(state);
     }
 }
@@ -256,7 +256,8 @@ fn send_settings_result(out: &EventSender, generation: u64, result: Result<Strin
 }
 
 fn settings_blocked(ui: &AppWindow, state: &Rc<RefCell<State>>, allow_load_retry: bool) -> bool {
-    !(ui.get_settings_loaded() || allow_load_retry && ui.get_settings_load_failed())
+    super::exit_paused()
+        || !(ui.get_settings_loaded() || allow_load_retry && ui.get_settings_load_failed())
         || gui_activity_in_flight(ui)
         || ui.get_confirm_kind() != 0
         || state.borrow().close_after

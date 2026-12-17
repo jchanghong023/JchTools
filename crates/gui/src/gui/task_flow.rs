@@ -98,7 +98,7 @@ pub(super) fn start_task(
     out: &EventSender,
     apply: bool,
 ) {
-    if ui.get_busy() {
+    if super::exit_paused() || ui.get_busy() {
         return;
     }
     if state.borrow().pending_selection != 0 || state.borrow().plan_recompute_inflight != 0 {
@@ -226,7 +226,7 @@ pub(super) fn start_task(
 /// 「递归解压」一段式启动（X-02）：一段确认后连续执行到结束；无计划审核环节，
 /// 结束事件 ExtractDone 只收尾摘要，不改 ready/has_task（那是目录整理两段式的状态）。
 pub(super) fn start_extract(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if ui.get_busy() {
+    if super::exit_paused() || ui.get_busy() {
         return;
     }
     if let Some(error) = invalid_number_error(&state.borrow(), Tool::Extract) {

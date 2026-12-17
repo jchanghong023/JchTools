@@ -1,4 +1,6 @@
 //! CA-02～CA-08：独立本地凭据维护；SQLite 仅保存设置和去敏状态。
+use crate::service_exit::{Intake, Task};
+use jchtools_foundation::app_exit;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::PathBuf;
@@ -670,6 +672,9 @@ pub(crate) fn sync_now() -> bool {
 
 /// 由 GUI 工作线程请求一次本地检查。请求文件在后台发布检查结果后移除。
 pub fn sync_local_now() -> Result<()> {
+    if app_exit::paused() {
+        return Err("应用正在退出，暂不受理 CodeAgent 凭据同步".into());
+    }
     ensure_started()?;
     let request = jchtools_foundation::xberg_settings::state_dir()?.join(SYNC_REQUEST);
     File::create_new(&request).map_err(|error| {
@@ -832,6 +837,9 @@ pub fn serve() -> Result<()> {
         .set(lock)
         .map_err(|_| "CodeAgent 后台进程锁已登记")?;
     drop(control);
+    let intake = Intake::default();
+    let listener = intake.clone();
+    app_exit::listen(move |phase| Ok(listener.phase(phase)))?;
     let connection = service_db().ok();
     let (interval_seconds, mut auto_sync) = connection
         .as_ref()
@@ -865,22 +873,15 @@ pub fn serve() -> Result<()> {
         event = "codeagent_service_started",
         "CodeAgent 后台开始运行"
     );
-    let _sharing = crate::sharing::start(root);
+    let sharing = crate::sharing::start(root, intake.clone());
     let mut last_check = None;
     let mut sync_pending = false;
-    loop {
-        let stop_requested = stop_request.exists();
-        if stop_requested {
-            state.running = false;
-            state.pid = None;
-            // 维护退出绝不等待 SQLite 可写；锁与进程退出才是停止事实。
-            let _ = publish(&state);
-            tracing::info!(
-                component = "codeagent",
-                event = "codeagent_service_stopped",
-                "CodeAgent 后台已按维护请求停止"
-            );
-            return Ok(());
+    let exiting = loop {
+        if intake.stopping() {
+            break true;
+        }
+        if stop_request.exists() {
+            break false;
         }
         match service_db().and_then(|db| read_schedule(&db)) {
             Ok((interval, enabled)) => {
@@ -900,7 +901,10 @@ pub fn serve() -> Result<()> {
         let due = auto_sync
             && last_check
                 .is_none_or(|last: Instant| last.elapsed().as_secs() >= state.interval_seconds);
-        if manual || due {
+        if let Some(_work) = (manual || due)
+            .then(|| intake.start(Task::Credential))
+            .flatten()
+        {
             sync_pending |= manual;
             state.result = check_once();
             state.last_check = Some(chrono::Local::now().to_rfc3339());
@@ -924,5 +928,22 @@ pub fn serve() -> Result<()> {
         }
         // 每秒读取设置及请求；未到期且没有手动请求时不读取凭据。
         std::thread::sleep(Duration::from_secs(1));
+    };
+
+    drop(sharing);
+    if exiting {
+        // 未受理的手动同步不应在下一轮正常启动时补做。
+        let _ = std::fs::remove_file(&sync_request);
     }
+    state.running = false;
+    state.pid = None;
+    // 退出绝不等待 SQLite 可写；锁与进程退出才是停止事实。
+    let _ = publish(&state);
+    tracing::info!(
+        component = "codeagent",
+        event = "codeagent_service_stopped",
+        app_exit = exiting,
+        "CodeAgent 后台已停止"
+    );
+    Ok(())
 }

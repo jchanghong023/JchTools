@@ -50,6 +50,17 @@ pub fn background_control(stop: bool) -> Result<Value, String> {
     }
 }
 
+/// 托盘专用：核验本安装的管道对端，并在停止时等待进程真正结束。
+#[cfg(windows)]
+pub fn tray_background_control(stop: bool) -> Result<Value, String> {
+    platform::tray_background_control(stop)
+}
+
+#[cfg(windows)]
+pub fn tray_force_background_exit() -> Result<Value, String> {
+    platform::tray_force_background_exit()
+}
+
 /// 安装维护只查询或停止本安装的空闲代理，不启动或中断现有代理。
 pub fn background_control_for_update(stop: bool) -> Result<(), String> {
     #[cfg(windows)]

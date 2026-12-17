@@ -6,6 +6,77 @@ use slint::ComponentHandle;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[test]
+fn unified_exit_preflight_blocks_intake_but_cancel_keeps_current_task(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let (mut service, work) = ready_busy_service(temp.path());
+    service.exit_preparing = true;
+
+    assert_eq!(
+        service.pipe(&serde_json::json!({"command":"copy-capture"}))["ok"],
+        false
+    );
+    service.handle(Command::ExitCoordinated(Ok(None)));
+    assert_eq!(service.status()["task"], "recognizing");
+    assert!(!service.cancel.load(Ordering::Acquire));
+    assert!(!service.intake_paused());
+    assert!(matches!(work.try_recv()?, Work::ResumeKeepalive));
+    assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    Ok(())
+}
+
+#[test]
+fn unified_exit_commit_invalidates_copy_and_defers_local_stop_until_peers_finish(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::service::CopyState;
+
+    review_remediation_testing_backend(false)?;
+    let temp = tempfile::tempdir()?;
+    let (mut service, work) = ready_busy_service(temp.path());
+    service.exit_preparing = true;
+    service.phase = ActivityPhase::Copying;
+    let copy_state = Arc::new(std::sync::Mutex::new(CopyState::Active));
+    service.copy_task = Some(CopyTask {
+        generation: 1,
+        max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+        sequence: 0,
+        state: Arc::clone(&copy_state),
+    });
+    service.copy_jobs.insert(1);
+
+    let (ready, received) = mpsc::sync_channel(1);
+    service.handle(Command::ExitWaiting(ready));
+    received.try_recv()?;
+    assert_eq!(
+        *copy_state.lock().map_err(|_| "复制状态锁已中毒")?,
+        CopyState::Cancelled,
+        "确认退出后，未发布的图片不得再写入剪贴板"
+    );
+    service.handle(Command::CopyFinished(1, Err("复制已取消".into())));
+    assert_eq!(service.status()["task"], "idle");
+    assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    // 模拟已经超过 10 秒，但协调尚未返回；不允许绕过其他服务的安全停止。
+    service.exit_pending = Some(
+        Instant::now()
+            .checked_sub(Duration::from_secs(11))
+            .ok_or("无法设置退出超时")?,
+    );
+    service.phase = ActivityPhase::Processing;
+    assert!(!service.can_force_exit());
+    service.phase = ActivityPhase::Idle;
+
+    service.handle(Command::ExitCoordinated(Err("预约后台尚未退出".into())));
+    assert!(!service.intake_paused(), "退出失败后托盘须恢复并支持重试");
+    assert!(service
+        .exit_error
+        .as_deref()
+        .is_some_and(|error| error.contains("预约后台尚未退出")));
+    assert!(matches!(work.try_recv()?, Work::ResumeKeepalive));
+    assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    Ok(())
+}
+
 // P3-31 / O-16 / O-20：在真实 message-only 托盘销毁前后各请求一次截图。
 #[test]
 #[cfg(feature = "test-hooks")]
@@ -106,8 +177,12 @@ fn review_remediation_dead_tray_case(
         let events = service.commands.clone();
         let cancel = service.cancel.clone();
         let worker = std::thread::spawn(move || super::worker(&root, &work_rx, &events, &cancel));
-        // 不调用会弹出原生确认框的 shutdown；消费真实的“确认退出”回执。
-        service.handle(Command::ExitDecision(true));
+        // 不调用会弹出原生确认框的协调器，只覆盖托盘故障后的本地安全收尾。
+        service.exit_preparing = true;
+        let (ready, received) = mpsc::sync_channel(1);
+        service.handle(Command::ExitWaiting(ready));
+        received.try_recv()?;
+        service.exit_preparing = false;
         service.exit_pending = Some(
             Instant::now()
                 .checked_sub(Duration::from_secs(3))

@@ -53,7 +53,7 @@ pub fn state_dir() -> Result<PathBuf, String> {
         source = "ProjectDirs",
         "定位用户状态目录"
     );
-    let result = state_dir_for_logging();
+    let result = state_dir_unlogged();
     let elapsed_ms = crate::logging::elapsed_ms(started);
     match &result {
         Ok(path) => {
@@ -69,8 +69,8 @@ pub fn state_dir() -> Result<PathBuf, String> {
     result
 }
 
-/// 写入线程不能向自己的诊断队列发送事件。
-pub(crate) fn state_dir_for_logging() -> Result<PathBuf, String> {
+/// 日志写入线程及后台停止诊断使用：避免递归入队或在停止事件中附带完整本机路径。
+pub fn state_dir_unlogged() -> Result<PathBuf, String> {
     if let Some(path) = test_directory_override(cfg!(any(test, feature = "test-hooks")), |key| {
         std::env::var_os(key)
     })? {

@@ -32,7 +32,7 @@ impl Service {
         }
     }
     pub(super) fn retry(&mut self) {
-        if self.exit_pending.is_some()
+        if self.intake_paused()
             || self.model == ModelState::Loading
             || self.model == ModelState::Ready
         {
@@ -112,7 +112,7 @@ impl Service {
         });
     }
     pub(super) fn save_settings(&mut self, hotkey: &str, enabled: bool) -> Result<(), String> {
-        if self.phase != ActivityPhase::Idle || self.exit_pending.is_some() {
+        if self.phase != ActivityPhase::Idle || self.intake_paused() {
             return Err("请等待当前截图任务结束后保存设置".into());
         }
         if self.pending_hotkey.is_some() || self.pending_copy_hotkey.is_some() {
@@ -337,7 +337,7 @@ impl Service {
         hotkey: &str,
         max_image_bytes: usize,
     ) -> Result<(), String> {
-        if self.phase != ActivityPhase::Idle || self.exit_pending.is_some() {
+        if self.phase != ActivityPhase::Idle || self.intake_paused() {
             return Err("请等待当前截图任务结束后保存设置".into());
         }
         if self.pending_hotkey.is_some() || self.pending_copy_hotkey.is_some() {

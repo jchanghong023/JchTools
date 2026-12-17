@@ -29,6 +29,26 @@ fn icon(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+fn remove_icon(hwnd: HWND, id: usize) {
+    let data = icon(hwnd);
+    // SAFETY: 调用者在窗口线程，并持有仍有效的窗口句柄。
+    if unsafe { RemoveWindowSubclass(hwnd, Some(notify), id) } != 0 {
+        // SAFETY: data 是与注册时相同的窗口和图标标识。
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
+    }
+}
+
+pub(super) fn remove(window: &slint::Window) {
+    let _ = window.with_winit_window(|window| {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+            remove_icon(handle.hwnd.get() as HWND, CALLBACK as usize);
+        }
+    });
+}
+
 unsafe extern "system" fn notify(
     hwnd: HWND,
     msg: u32,
@@ -42,15 +62,7 @@ unsafe extern "system" fn notify(
     // 资源管理器重启时图标会丢失，重新显示窗口以保证仍有入口。
     let restore = clicked || msg as usize == restart;
     if restore || msg == WM_NCDESTROY {
-        // SAFETY: 与注册时相同的窗口、过程和标识，未借用任何 Rust 对象。
-        unsafe {
-            RemoveWindowSubclass(hwnd, Some(notify), id);
-        }
-        let data = icon(hwnd);
-        // SAFETY: 删除只依赖窗口和图标编号，结构体在调用期间有效。
-        unsafe {
-            Shell_NotifyIconW(NIM_DELETE, &raw const data);
-        }
+        remove_icon(hwnd, id);
         if restore {
             // SAFETY: 回调仍在该窗口的消息线程上，窗口未销毁。
             unsafe {

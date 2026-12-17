@@ -7,7 +7,7 @@ use std::{
     collections::BTreeSet,
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -19,6 +19,22 @@ struct Revisions {
     login: AtomicU64,
     status: AtomicU64,
     reading: AtomicBool,
+    workers: AtomicUsize,
+}
+
+struct Foreground(Arc<Revisions>);
+
+impl Foreground {
+    fn new(rev: &Arc<Revisions>) -> Self {
+        rev.workers.fetch_add(1, Ordering::Relaxed);
+        Self(rev.clone())
+    }
+}
+
+impl Drop for Foreground {
+    fn drop(&mut self) {
+        self.0.workers.fetch_sub(1, Ordering::Release);
+    }
 }
 impl Drop for Observer {
     fn drop(&mut self) {
@@ -27,7 +43,7 @@ impl Drop for Observer {
     }
 }
 #[derive(Default)]
-struct Observer {
+pub(super) struct Observer {
     rev: Arc<Revisions>,
     poll: Timer,
     debounce: Timer,
@@ -189,8 +205,10 @@ fn search(ui: &AppWindow, rev: &Arc<Revisions>, version: u64) {
     let selected = choices(&v);
     let epoch = v.get_epoch().to_string();
     let weak = ui.as_weak();
+    let worker = Foreground::new(rev);
     let rev = Arc::clone(rev);
     std::thread::spawn(move || {
+        let _worker = worker;
         let result = mb::query(&key, capacity, &epoch, &|| {
             rev.search.load(Ordering::Relaxed) != version
         });
@@ -256,8 +274,10 @@ fn credentials(ui: &AppWindow, rev: &Arc<Revisions>, action: &str) {
     let user = v.get_account().to_string();
     let password = v.get_password().to_string();
     let weak = ui.as_weak();
+    let worker = Foreground::new(rev);
     let rev = Arc::clone(rev);
     std::thread::spawn(move || {
+        let _worker = worker;
         if test {
             let result = mb::test_login(&user, &password, &|| {
                 rev.login.load(Ordering::Relaxed) != serial
@@ -331,6 +351,19 @@ fn command(ui: &AppWindow, rev: &Arc<Revisions>, action: &str) {
 }
 
 impl Observer {
+    #[cfg(windows)]
+    pub(super) fn active(&self) -> bool {
+        self.debounce.running() || self.rev.workers.load(Ordering::Acquire) != 0
+    }
+
+    #[cfg(windows)]
+    pub(super) fn stop_for_exit(&self) {
+        self.poll.stop();
+        self.debounce.stop();
+        self.rev.search.fetch_add(1, Ordering::Relaxed);
+        self.rev.login.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn page(&self, ui: &AppWindow) {
         self.poll.stop();
         self.debounce.stop();
@@ -365,7 +398,7 @@ impl Observer {
             self.page(ui);
             return;
         }
-        if ui.get_confirm_kind() != 0 {
+        if super::exit_paused() || ui.get_confirm_kind() != 0 {
             return;
         }
         if ui.get_screen() == 7 {
@@ -413,12 +446,13 @@ impl Observer {
     }
 }
 
-pub(super) fn wire(ui: &AppWindow) {
+pub(super) fn wire(ui: &AppWindow) -> Rc<Observer> {
     let v = ui.global::<Meeting<'_>>();
-    let observer = Observer::default();
+    let observer = Rc::new(Observer::default());
     let weak = ui.as_weak();
+    let active = Rc::downgrade(&observer);
     v.on_action(move |a| {
-        if let Some(ui) = weak.upgrade() {
+        if let (Some(ui), Some(observer)) = (weak.upgrade(), active.upgrade()) {
             observer.action(&ui, a.as_str());
         }
     });
@@ -451,4 +485,5 @@ pub(super) fn wire(ui: &AppWindow) {
             rows(&v, items);
         }
     });
+    observer
 }

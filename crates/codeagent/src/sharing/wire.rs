@@ -5,6 +5,7 @@ mod tests;
 mod websocket;
 
 use super::{transport, Advert, Catalog, Endpoint, Event, Fault, Job, Report, Runtime, Totals};
+use crate::service_exit::{Intake, Task, Work};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -651,6 +652,7 @@ fn launch(
     job: Job,
     endpoint: Arc<dyn Endpoint>,
     receipts: Arc<Receipts>,
+    work: Work,
 ) -> Result<LocalRun, Fault> {
     let attempt = job.attempt;
     let deadline = Instant::now() + Duration::from_millis(job.remaining_ms.min(300_000));
@@ -661,6 +663,7 @@ fn launch(
     let _worker = thread::Builder::new()
         .name("codeagent-shared-call".into())
         .spawn(move || {
+            let _work = work;
             let cancelled = || worker_stop.load(Relaxed) || Instant::now() >= deadline;
             let mut started = false;
             let send =
@@ -723,6 +726,7 @@ impl LocalCalls {
         message: ToNode<'static>,
         endpoint: &Arc<dyn Endpoint>,
         receipts: &Arc<Receipts>,
+        intake: &Intake,
     ) -> Result<Option<ToCenter<'static>>, Fault> {
         match message {
             ToNode::Dispatch(job) => {
@@ -732,8 +736,10 @@ impl LocalCalls {
                     Err(Fault::Busy)
                 } else if job.remaining_ms == 0 {
                     Err(Fault::Deadline)
+                } else if let Some(work) = intake.start(Task::Node) {
+                    launch(job, endpoint.clone(), Arc::clone(receipts), work)
                 } else {
-                    launch(job, endpoint.clone(), Arc::clone(receipts))
+                    Err(Fault::Offline)
                 };
                 match run {
                     Ok(run) => {
@@ -807,7 +813,7 @@ fn node_session(
     receive_catalog: &dyn Fn(Arc<Catalog>) -> Result<(), String>,
     active: &dyn Fn() -> bool,
     report: &dyn Fn(u64),
-    receipts: &Arc<Receipts>,
+    (receipts, intake): (&Arc<Receipts>, &Intake),
 ) -> Result<IpOccupied, Fault> {
     // 代次只在各端本地使用：中心区分注册，节点区分执行许可和补报。
     let generation = link.generation;
@@ -882,7 +888,7 @@ fn node_session(
                             fault: Fault::Offline,
                         });
                     }
-                    message => pending = calls.receive(message, &endpoint, receipts)?,
+                    message => pending = calls.receive(message, &endpoint, receipts, intake)?,
                 }
             }
         }
@@ -977,6 +983,10 @@ pub(super) fn join(
     let authority = format!("{host}:{port}");
     let active = || !stopped(&stop, &rt);
     while active() {
+        if rt.node.intake.paused() {
+            thread::sleep(CHECK);
+            continue;
+        }
         attempt += 1;
         let link = Link::new("tcp");
         let generation = link.generation;
@@ -1002,7 +1012,7 @@ pub(super) fn join(
                         format!("冷却剩余 {cooldown} 秒")
                     };
                 },
-                &rt.receipts,
+                (&rt.receipts, &rt.node.intake),
             )
         });
         let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);

@@ -35,7 +35,12 @@ fn configured_runtime(root: &Path, id: Uuid, config: Config) -> Arc<Runtime> {
         catalog: RwLock::new(catalog),
         config: RwLock::new(config.clone()),
         pool,
-        node: Arc::new(Node::new(id, Arc::clone(&ledger), config)),
+        node: Arc::new(Node::new(
+            id,
+            Arc::clone(&ledger),
+            config,
+            Intake::default(),
+        )),
         ledger,
         stopped: AtomicBool::new(false),
         receipts: Arc::default(),
@@ -369,6 +374,78 @@ impl Endpoint for Model {
     }
 }
 
+#[test]
+fn app_exit_rejects_new_node_dispatch_without_cancelling_admitted_work() {
+    use jchtools_foundation::app_exit::Phase;
+
+    let intake = Intake::default();
+    let endpoint: Arc<dyn Endpoint> = Arc::new(Model {
+        attempted_chunks: AtomicUsize::new(0),
+        cancelled: mpsc::sync_channel(1).0,
+    });
+    let job = |attempt| {
+        ToNode::Dispatch(Job {
+            request: Uuid::new_v4(),
+            proof: 1,
+            attempt,
+            day: day(),
+            body: json!({"model":MODEL,"echo":"completed"}),
+            retry: false,
+            remaining_ms: 3_000,
+        })
+    };
+    let mut calls = LocalCalls::default();
+    let receipts = Arc::default();
+    let attempt = Uuid::new_v4();
+    assert!(calls
+        .receive(job(attempt), &endpoint, &receipts, &intake)
+        .unwrap()
+        .is_none());
+    let mut message = None;
+    wait_for(|| {
+        message = calls.reply();
+        message.is_some()
+    });
+    assert!(matches!(
+        message,
+        Some(ToCenter::Reply {
+            event: Event::Started,
+            ..
+        })
+    ));
+    assert_eq!(intake.phase(Phase::Prepare), ["模型共享节点执行或验证"]);
+    let denied = Uuid::new_v4();
+    assert!(matches!(
+        calls
+            .receive(job(denied), &endpoint, &receipts, &intake)
+            .unwrap(),
+        Some(ToCenter::Rejected { attempt, fault: Fault::Offline }) if attempt == denied
+    ));
+
+    calls
+        .receive(
+            ToNode::Credit { attempt, count: 1 },
+            &endpoint,
+            &receipts,
+            &intake,
+        )
+        .unwrap();
+    wait_for(|| {
+        matches!(
+            calls.reply(),
+            Some(ToCenter::Reply {
+                event: Event::Finished(_, None),
+                ..
+            })
+        )
+    });
+    let _ = intake.phase(Phase::Cancel);
+    assert!(calls
+        .receive(job(Uuid::new_v4()), &endpoint, &receipts, &intake)
+        .unwrap()
+        .is_none());
+}
+
 fn start_node(
     ws: WebSocket,
     id: Uuid,
@@ -391,7 +468,7 @@ fn start_node(
             &|_| {
                 let _ = registered.try_send(());
             },
-            &receipts,
+            (&receipts, &Intake::default()),
         )
     });
     ready.recv_timeout(LIMIT).unwrap();
@@ -535,7 +612,7 @@ fn upgraded_node_does_not_advertise_cached_models_to_legacy_center() {
             &|_| panic!("旧中心不能下发目录"),
             &|| true,
             &|_| (),
-            &Arc::default(),
+            (&Arc::default(), &Intake::default()),
         )
     });
     let (mut server, _) = listener.accept().unwrap();
@@ -611,7 +688,7 @@ fn node_publishes_revocation_before_rejected_completion() {
             },
             &|| true,
             &|_| (),
-            &Arc::default(),
+            (&Arc::default(), &Intake::default()),
         )
     });
     let (mut server, _) = listener.accept().unwrap();

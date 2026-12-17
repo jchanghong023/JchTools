@@ -8,9 +8,29 @@ use serde_json::{json, Value};
 use slint::ComponentHandle;
 
 use super::autostart::{autostart_value, AutostartValue};
-use super::selection_cancel_is_current;
+use super::{protocol::wide, selection_cancel_is_current};
 use super::{ActivityPhase, Command, CopyState, ModelState, Service};
 use crate::result_window::{ProgressWindow, ResultWindowHandle, SettingsWindow};
+
+pub(super) fn confirm_app_exit(tasks: &[String]) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+    let text = wide(&format!(
+        "退出会关闭秒启工具箱的全部窗口，并安全停止以下任务：\n\n• {}\n\n确定退出？",
+        tasks.join("\n• "),
+    ));
+    let title = wide("退出秒启工具箱");
+    // SAFETY: 确认框同步读取以 NUL 结尾的宽字符串，没有窗口所有权转移。
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST,
+        ) == IDYES
+    }
+}
 
 impl Service {
     pub(super) fn task_span(&self) -> tracing::Span {
@@ -99,7 +119,7 @@ impl Service {
         json!({"ok":true,"exiting":self.exit_pending.is_some(),"shared_xberg_protocol":2,"background_service_protocol":1,"model":self.model.as_str(),
             "task":match self.phase {ActivityPhase::Idle => "idle", ActivityPhase::Selecting => "selecting", ActivityPhase::Copying => "copying", ActivityPhase::Processing => "recognizing"},
             "hotkey":self.settings.hotkey,"copy_hotkey":self.settings.copy_hotkey,"max_image_bytes":self.settings.max_image_bytes,
-            "copy_available":self.tray.copy_available(&self.settings.copy_hotkey) && self.exit_pending.is_none(),
+            "copy_available":self.tray.copy_available(&self.settings.copy_hotkey) && !self.intake_paused(),
             "autostart":matches!(autostart, Ok(AutostartValue::Current)),
             "autostart_corrupt":matches!(autostart, Ok(AutostartValue::Corrupt)),
             "settings_pending":self.pending_hotkey.is_some() || self.pending_copy_hotkey.is_some(),
@@ -268,6 +288,9 @@ impl Service {
         }
     }
     pub(super) fn open_main(&self, settings: bool) {
+        if self.intake_paused() {
+            return;
+        }
         let span = crate::logging::operation_span("ocr_service", "open_main");
         let _entered = span.enter();
         let started = Instant::now();
@@ -306,16 +329,18 @@ impl Service {
         }
     }
     pub(super) fn open_settings(&mut self) {
+        if !self.intake_paused() && self.settings.main_exe.as_ref().is_some_and(|p| p.is_file()) {
+            self.open_main(true);
+        } else {
+            self.show_local_settings();
+        }
+    }
+
+    pub(super) fn show_local_settings(&mut self) {
         let span = crate::logging::operation_span("ocr_service", "open_settings");
         let _entered = span.enter();
         let started = Instant::now();
         tracing::debug!(event = "ocr_settings_open_started", "请求打开截图设置");
-        if self.exit_pending.is_none()
-            && self.settings.main_exe.as_ref().is_some_and(|p| p.is_file())
-        {
-            self.open_main(true);
-            return;
-        }
         if let Some(window) = self.settings_window.as_ref() {
             if !window.window().is_visible() {
                 window.set_draft_key("".into());
@@ -467,8 +492,10 @@ impl Service {
                 ModelState::Uninitialized | ModelState::Error
             ));
             window.set_exit_waiting(self.exit_pending.is_some());
+            window.set_exit_busy(self.intake_paused() && self.exit_error.is_none());
             window.set_force_exit_available(self.can_force_exit());
             let mut status = [
+                self.exit_error.as_deref(),
                 self.settings.warning.as_deref(),
                 self.model_error.as_deref(),
                 autostart_warning.filter(|error| Some(*error) != self.settings.warning.as_deref()),
@@ -488,7 +515,11 @@ impl Service {
                 }
                 status.push_str("正在框选");
             }
-            window.set_status_error(self.model_error.is_some() || autostart_warning.is_some());
+            window.set_status_error(
+                self.exit_error.is_some()
+                    || self.model_error.is_some()
+                    || autostart_warning.is_some(),
+            );
             window.set_status_message(status.into());
         }
     }

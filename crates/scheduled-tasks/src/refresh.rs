@@ -1,10 +1,11 @@
 //! 串行所有权：定时调度循环处理固定刷新动作的附加、取消、认领及进程退出。
 use crate::{
     refresh_pipe::Server,
-    runner::{Completion, Execution},
+    runner::Execution,
+    service::Worker,
     storage::{self, Start},
 };
-use std::{path::Path, thread};
+use std::path::Path;
 
 struct Active {
     id: u64,
@@ -46,11 +47,16 @@ impl Refresh {
         self.next_id
     }
 
-    pub(crate) fn poll(&mut self, workers: &mut Vec<thread::JoinHandle<()>>) {
+    pub(crate) fn poll(&mut self, workers: &mut Vec<Worker>, dispatch: bool) {
         if let Some(pipe) = self.pipe.as_mut() {
             pipe.poll();
+            if !dispatch {
+                pipe.reject_ready();
+            }
         }
-        self.join_existing();
+        if dispatch {
+            self.join_existing();
+        }
         let orphaned = self.standalone.as_ref().is_some_and(|active| {
             self.pipe
                 .as_ref()
@@ -69,11 +75,7 @@ impl Refresh {
         })
     }
 
-    pub(crate) fn start_scheduled(
-        &mut self,
-        start: Start,
-        workers: &mut Vec<thread::JoinHandle<()>>,
-    ) {
+    pub(crate) fn start_scheduled(&mut self, start: Start, workers: &mut Vec<Worker>) {
         if start.adopted {
             // 同一循环内，认领时间只能来自尚未离开此槽位的执行。
             if let Some(mut active) = self.standalone.take() {
@@ -88,7 +90,7 @@ impl Refresh {
                         execution,
                     });
                 }
-                Err(completed) => save(completed, workers),
+                Err(completed) => workers.push(Worker::save(completed)),
             }
         }
     }
@@ -141,7 +143,20 @@ impl Refresh {
             || self.pipe.as_ref().is_some_and(Server::ready)
     }
 
-    pub(crate) fn shutdown(mut self, workers: &mut Vec<thread::JoinHandle<()>>) {
+    pub(crate) fn append_active_labels(&self, labels: &mut Vec<String>) {
+        if let Some(name) = self
+            .scheduled
+            .as_ref()
+            .and_then(|active| active.execution.task_name())
+        {
+            labels.push(format!("定时任务：{name}"));
+        }
+        if self.standalone.is_some() {
+            labels.push("CodeAgent 刷新".into());
+        }
+    }
+
+    pub(crate) fn shutdown(mut self, workers: &mut Vec<Worker>) {
         drop(self.pipe.take());
         poll_active(&mut self.standalone, None, true, workers);
         poll_active(&mut self.scheduled, None, true, workers);
@@ -152,7 +167,7 @@ fn poll_active(
     slot: &mut Option<Active>,
     pipe: Option<&mut Server>,
     cancel: bool,
-    workers: &mut Vec<thread::JoinHandle<()>>,
+    workers: &mut Vec<Worker>,
 ) {
     let Some(outcome) = slot
         .as_mut()
@@ -166,11 +181,7 @@ fn poll_active(
             pipe.finish(active.id, ok);
         }
         if let Some(completion) = completion {
-            save(completion, workers);
+            workers.push(Worker::save(completion));
         }
     }
-}
-
-fn save(completion: Completion, workers: &mut Vec<thread::JoinHandle<()>>) {
-    workers.push(thread::spawn(move || completion.save()));
 }

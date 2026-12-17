@@ -256,7 +256,9 @@ impl UiPump {
                             ui.set_snap_asset_status("组件初始化完成，可离线使用".into());
                             ui.set_snap_asset_detail("".into());
                             ui.set_snap_progress("".into());
-                            ensure_snap_supervisor(&self.state);
+                            if !super::exit_stopping() {
+                                ensure_snap_supervisor(&self.state);
+                            }
                         }
                         Err(error) => {
                             ui.set_snap_ready(false);
@@ -568,7 +570,7 @@ impl UiPump {
             ui.set_convert_preparing(false);
             if ok {
                 if let Some(options) = options {
-                    let closing = self.state.borrow().close_after;
+                    let closing = self.state.borrow().close_after || super::exit_stopping();
                     // 刻意收窄：预检已接受，convert_preparing 已清 false；这里不查
                     // convert_preparing/snap_initializing，与 gui_activity_in_flight
                     // 的五 getter 合取不同是故意的。

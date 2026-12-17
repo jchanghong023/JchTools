@@ -297,6 +297,10 @@ pub fn start(form: Form, epoch: &str) -> Result<()> {
     let _guard = lease()?.ok_or("已有预约正在运行")?;
     let task = create(form, now(), epoch, &name)?;
     modify(|db, t| {
+        #[cfg(windows)]
+        if jchtools_foundation::app_exit::paused() {
+            return Err("正在退出秒启工具箱，不能启动会议预约".into());
+        }
         if t.phase.active() {
             return Err("当前任务尚未结束".into());
         }
@@ -333,7 +337,11 @@ pub(crate) fn request_stop(t: &mut Task) {
     }
 }
 pub fn stop(id: &str) -> Result<()> {
-    modify(|_, t| {
+    stop_in(&mut connect()?, id)
+}
+
+pub(crate) fn stop_in(db: &mut Connection, id: &str) -> Result<()> {
+    transaction(db, |_, t| {
         if t.id == id {
             request_stop(t);
         }

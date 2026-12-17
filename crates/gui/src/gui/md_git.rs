@@ -212,7 +212,7 @@ fn spawn_md_worker(
 
 /// 启动 MD 合并任务（M-02~M-07）：纯参数校验后转后台扫描与合并。
 fn start_md_merge(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if ui.get_busy() {
+    if super::exit_paused() || ui.get_busy() {
         return;
     }
     let root = PathBuf::from(ui.get_md_input_dir().to_string());
@@ -263,7 +263,7 @@ fn start_md_merge(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender)
 
 /// 启动 MD 拆分任务（M-08~M-11）。
 fn start_md_split(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if ui.get_busy() {
+    if super::exit_paused() || ui.get_busy() {
         return;
     }
     let input = PathBuf::from(ui.get_md_split_file().to_string());
@@ -406,7 +406,7 @@ fn spawn_git_worker(
 
 /// 启动 Git 逐文件提交并推送任务（G-02~G-16）。
 fn start_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if ui.get_busy() {
+    if super::exit_paused() || ui.get_busy() {
         return;
     }
     let repo = PathBuf::from(ui.get_git_repo().to_string());

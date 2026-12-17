@@ -398,6 +398,14 @@ impl Server {
             .any(|session| session.state == State::Waiting(id))
     }
 
+    pub(crate) fn reject_ready(&mut self) {
+        for session in &mut self.sessions {
+            if session.state == State::Ready {
+                session.state = State::Reply(false);
+            }
+        }
+    }
+
     pub(crate) fn attach_ready(&mut self, id: u64) {
         for session in &mut self.sessions {
             if session.state == State::Ready {

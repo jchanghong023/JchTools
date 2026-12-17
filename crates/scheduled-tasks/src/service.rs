@@ -1,8 +1,12 @@
 use crate::{runner, storage};
 use fs2::FileExt;
+#[cfg(windows)]
+use jchtools_foundation::app_exit::{self, Phase};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::mpsc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -188,6 +192,73 @@ pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct Worker {
+    handle: thread::JoinHandle<()>,
+    #[cfg(windows)]
+    name: Option<String>,
+}
+
+impl Worker {
+    fn dispatch(start: storage::Start, shutdown: &Arc<AtomicBool>) -> Self {
+        let shutdown = Arc::clone(shutdown);
+        #[cfg(windows)]
+        let name = Some(start.task.name.clone());
+        Self {
+            handle: thread::spawn(move || runner::execute(start, &shutdown)),
+            #[cfg(windows)]
+            name,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn save(completion: runner::Completion) -> Self {
+        Self {
+            handle: thread::spawn(move || completion.save()),
+            name: None,
+        }
+    }
+}
+
+#[cfg(windows)]
+type PrepareRequests = mpsc::Receiver<mpsc::Sender<Vec<String>>>;
+
+#[cfg(windows)]
+fn exit_listener(
+    shutdown: &Arc<AtomicBool>,
+) -> (
+    PrepareRequests,
+    impl Fn(Phase) -> Result<Vec<String>> + Send + 'static,
+) {
+    let (request, prepare) = mpsc::channel::<mpsc::Sender<Vec<String>>>();
+    let shutdown = Arc::clone(shutdown);
+    let handle = move |phase| match phase {
+        Phase::Prepare => {
+            // Snapshot on the dispatch thread: a batch already being claimed is
+            // included, and no new batch can start after this reply while paused.
+            if shutdown.load(Ordering::Relaxed) {
+                return Ok(Vec::new());
+            }
+            let (reply, labels) = mpsc::channel();
+            match request
+                .send(reply)
+                .ok()
+                .and_then(|()| labels.recv_timeout(Duration::from_secs(5)).ok())
+            {
+                Some(labels) => Ok(labels),
+                // A retry still needs to be able to wait for this process as it drains.
+                None if shutdown.load(Ordering::Relaxed) => Ok(Vec::new()),
+                None => Err("定时任务后台无法报告执行状态".into()),
+            }
+        }
+        Phase::Cancel => Ok(Vec::new()),
+        Phase::Stop => {
+            shutdown.store(true, Ordering::Relaxed);
+            Ok(Vec::new())
+        }
+    };
+    (prepare, handle)
+}
+
 pub(crate) fn serve() -> Result<()> {
     let lock = lock_file("scheduled-tasks-service.lock")?;
     match FileExt::try_lock_exclusive(&lock) {
@@ -210,7 +281,14 @@ pub(crate) fn serve() -> Result<()> {
     let update = update_request(&root, std::process::id());
     remove_if_present(&update)?;
     #[cfg(windows)]
-    let mut refresh = crate::refresh::Refresh::new(&root);
+    let refresh = crate::refresh::Refresh::new(&root);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let prepare = {
+        let (prepare, handle) = exit_listener(&shutdown);
+        app_exit::listen(handle)?;
+        prepare
+    };
     std::fs::write(
         root.join("scheduled-tasks-service.pid"),
         std::process::id().to_string(),
@@ -224,25 +302,63 @@ pub(crate) fn serve() -> Result<()> {
         category = "start",
         "定时任务后台开始运行"
     );
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    run(
+        &root,
+        &update,
+        &shutdown,
+        #[cfg(windows)]
+        refresh,
+        #[cfg(windows)]
+        prepare,
+        #[cfg(windows)]
+        app_exit::paused,
+    );
+    tracing::info!(
+        event = "scheduled_service_stopped",
+        category = "stopped",
+        "定时任务后台已停止"
+    );
+    Ok(())
+}
+
+fn run(
+    root: &Path,
+    update: &Path,
+    shutdown: &Arc<AtomicBool>,
+    #[cfg(windows)] mut refresh: crate::refresh::Refresh,
+    #[cfg(windows)] prepare: PrepareRequests,
+    #[cfg(windows)] paused: impl Fn() -> bool,
+) {
+    let mut workers: Vec<Worker> = Vec::new();
     #[cfg(windows)]
     let mut exceed = crate::exceed::Monitor::default();
     let mut last_poll_error: Option<Instant> = None;
     let stop = root.join("scheduled-tasks-service.stop");
     let mut check_update = Instant::now();
-    while !stop.exists() {
+    while !shutdown.load(Ordering::Relaxed) && !stop.exists() {
+        #[cfg(windows)]
+        if let Ok(reply) = prepare.try_recv() {
+            let mut labels: Vec<_> = workers
+                .iter()
+                .filter(|worker| !worker.handle.is_finished())
+                .filter_map(|worker| worker.name.as_ref())
+                .map(|name| format!("定时任务：{name}"))
+                .collect();
+            refresh.append_active_labels(&mut labels);
+            let _ = reply.send(labels);
+        }
+
         // 在认领下一轮工作之前判断，不能由安装器先查询空闲再发送无条件停止。
         if Instant::now() >= check_update {
             check_update = Instant::now() + Duration::from_millis(500);
             if update.exists() {
-                let busy = workers.iter().any(|worker| !worker.is_finished());
+                let busy = workers.iter().any(|worker| !worker.handle.is_finished());
                 #[cfg(windows)]
                 let busy = busy || refresh.busy();
                 if !busy {
                     break;
                 }
-                if remove_if_present(&update).is_err() {
+                if remove_if_present(update).is_err() {
                     tracing::warn!(
                         event = "scheduled_update_refusal_failed",
                         "无法回复安装维护请求"
@@ -251,44 +367,53 @@ pub(crate) fn serve() -> Result<()> {
             }
         }
         #[cfg(windows)]
-        exceed.poll();
-        #[cfg(windows)]
-        refresh.poll(&mut workers);
-        #[cfg(windows)]
-        let starts = storage::poll(|| refresh.adopt_started_at());
+        let dispatch = !paused() && !shutdown.load(Ordering::Relaxed);
         #[cfg(not(windows))]
-        let starts = storage::poll(|| None);
-        match starts {
-            Ok(starts) => {
-                for start in starts {
-                    #[cfg(windows)]
-                    if start.merge_eligible {
-                        refresh.start_scheduled(start, &mut workers);
-                        continue;
-                    }
-                    let shutdown = Arc::clone(&shutdown);
-                    workers.push(thread::spawn(move || runner::execute(start, &shutdown)));
-                }
-            }
-            Err(_) => {
-                if last_poll_error.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
-                    tracing::warn!(
-                        event = "scheduled_service_poll_failed",
-                        stage = "poll",
-                        category = "database",
-                        "定时任务调度查询失败"
-                    );
-                    last_poll_error = Some(Instant::now());
-                }
-            }
-        }
+        let dispatch = true;
+
         #[cfg(windows)]
-        refresh.attach_waiters();
+        {
+            if dispatch {
+                exceed.poll();
+            }
+            refresh.poll(&mut workers, dispatch);
+        }
+        if dispatch {
+            #[cfg(windows)]
+            let starts = storage::poll(|| refresh.adopt_started_at());
+            #[cfg(not(windows))]
+            let starts = storage::poll(|| None);
+            match starts {
+                Ok(starts) => {
+                    for start in starts {
+                        #[cfg(windows)]
+                        if start.merge_eligible {
+                            refresh.start_scheduled(start, &mut workers);
+                            continue;
+                        }
+                        workers.push(Worker::dispatch(start, shutdown));
+                    }
+                }
+                Err(_) => {
+                    if last_poll_error.is_none_or(|at| at.elapsed() >= Duration::from_secs(5)) {
+                        tracing::warn!(
+                            event = "scheduled_service_poll_failed",
+                            stage = "poll",
+                            category = "database",
+                            "定时任务调度查询失败"
+                        );
+                        last_poll_error = Some(Instant::now());
+                    }
+                }
+            }
+            #[cfg(windows)]
+            refresh.attach_waiters();
+        }
         let mut index = 0;
         while index < workers.len() {
-            if workers[index].is_finished() {
+            if workers[index].handle.is_finished() {
                 let worker = workers.swap_remove(index);
-                let _ = worker.join();
+                let _ = worker.handle.join();
             } else {
                 index += 1;
             }
@@ -297,16 +422,13 @@ pub(crate) fn serve() -> Result<()> {
     }
     shutdown.store(true, Ordering::Relaxed);
     #[cfg(windows)]
-    refresh.shutdown(&mut workers);
-    for worker in workers {
-        let _ = worker.join();
+    {
+        drop(prepare);
+        refresh.shutdown(&mut workers);
     }
-    tracing::info!(
-        event = "scheduled_service_stopped",
-        category = "stopped",
-        "定时任务后台已停止"
-    );
-    Ok(())
+    for worker in workers {
+        let _ = worker.handle.join();
+    }
 }
 
 #[cfg(windows)]
@@ -397,3 +519,6 @@ pub(crate) fn stop_service() -> Result<()> {
     }
     remove_if_present(&root.join("scheduled-tasks-service.stop"))
 }
+
+#[cfg(all(test, windows, feature = "test-hooks"))]
+mod tests;

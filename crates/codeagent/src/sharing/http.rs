@@ -2,6 +2,7 @@
 use super::{
     day, gateway, node, settings, transport, wire, Catalog, Config, Fault, Runtime, Snapshot, Uuid,
 };
+use crate::service_exit::Task;
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -155,6 +156,9 @@ fn serve_request(
     }
     match (req.method, req.path) {
         (Some("GET"), Some("/internal/nodes")) if end == bytes.len() => {
+            if rt.node.intake.paused() {
+                return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
+            }
             wire::serve(rt, stop, stream, req.headers, ip);
             return Ok(());
         }
@@ -252,6 +256,9 @@ fn serve_request(
     if bytes.len() - end > size {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
     }
+    let Some(_work) = rt.node.intake.start(Task::Center) else {
+        return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
+    };
     if header(req.headers, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         stream.flush()?;
@@ -584,6 +591,9 @@ pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
 }
 
 pub fn test_local(cfg: &Config) -> Result<String, String> {
+    if jchtools_foundation::app_exit::paused() {
+        return Err("应用正在退出，暂不受理本机测试".into());
+    }
     let start = Instant::now();
     let request_id = Uuid::new_v4();
     let _span = tracing::info_span!(
@@ -681,7 +691,12 @@ mod tests {
             root: root.path().to_owned(),
             catalog: RwLock::new(Arc::new(super::Catalog::default().updated(&cfg))),
             config: RwLock::new(cfg.clone()),
-            node: Arc::new(node::Node::new(Uuid::new_v4(), ledger.clone(), cfg)),
+            node: Arc::new(node::Node::new(
+                Uuid::new_v4(),
+                ledger.clone(),
+                cfg,
+                crate::service_exit::Intake::default(),
+            )),
             pool: scheduler::Pool::new(ledger.clone()),
             ledger,
             stopped: AtomicBool::new(false),

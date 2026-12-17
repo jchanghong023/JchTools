@@ -14,13 +14,27 @@ fn query_user_session_key() -> Result<String, String> {
 
 #[cfg(windows)]
 fn query_user_session_key() -> Result<String, String> {
+    // SAFETY: 当前进程伪句柄不转交所有权。
+    process_key(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+
+#[cfg(windows)]
+pub fn same_user_session(process: &std::os::windows::io::OwnedHandle) -> Result<bool, String> {
+    use std::os::windows::io::AsRawHandle;
+    Ok(process_key(process.as_raw_handle())? == user_session_key()?)
+}
+
+#[cfg(windows)]
+pub(crate) fn process_key(
+    process: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<String, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{
         GetTokenInformation, TokenSessionId, TokenUser, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
         TOKEN_USER,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
 
     struct Token(HANDLE);
     impl Drop for Token {
@@ -41,9 +55,7 @@ fn query_user_session_key() -> Result<String, String> {
     }
 
     let mut raw_token = std::ptr::null_mut();
-    // SAFETY: 获取当前进程伪句柄，不转交所有权。
-    let process = unsafe { GetCurrentProcess() };
-    // SAFETY: 当前进程伪句柄有效，输出指针可写；只查询进程主令牌，不取线程模拟身份。
+    // SAFETY: 调用方在查询期间持有进程句柄，输出指针可写；只查询进程主令牌。
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut raw_token) } == 0 {
         return Err(failure("读取 Windows 进程主令牌失败"));
     }

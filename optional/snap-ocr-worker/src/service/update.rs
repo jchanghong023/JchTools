@@ -19,32 +19,52 @@ pub(super) enum ClockEvent {
     Suspended,
     Resumed(Instant),
     Changed(Instant),
+    IntakeResumed,
     Stop,
 }
 
 #[derive(Default)]
 struct Check {
     cancel: AtomicBool,
-    active: Mutex<()>,
+    state: Mutex<CheckState>,
+}
+
+#[derive(Default)]
+struct CheckState {
+    accepting: bool,
+    active: bool,
 }
 
 impl Check {
-    fn launch(self: &Arc<Self>) -> Result<(), String> {
-        if self.cancel.load(Ordering::Acquire) {
-            return Err("后台正在退出，未开始检查更新".into());
+    fn state(&self) -> std::sync::MutexGuard<'_, CheckState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 返回 false 表示暂停期间未接单，调度线程恢复后再补做。
+    fn launch(self: &Arc<Self>) -> Result<bool, String> {
+        let mut state = self.state();
+        if !state.accepting {
+            return Ok(false);
         }
+        if state.active {
+            return Ok(true);
+        }
+        state.active = true;
+        self.cancel.store(false, Ordering::Release);
         let check = Arc::clone(self);
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("jchtools-update-check".into())
             .spawn(move || {
-                if let Ok(_active) = check.active.try_lock() {
-                    if !check.cancel.load(Ordering::Acquire) {
-                        jchtools_assets::app_update::automatic(&check.cancel);
-                    }
-                }
+                jchtools_assets::app_update::automatic(&check.cancel);
+                check.state().active = false;
             })
-            .map_err(|error| format!("无法启动后台更新检查：{error}"))?;
-        Ok(())
+        {
+            state.active = false;
+            return Err(format!("无法启动后台更新检查：{error}"));
+        }
+        Ok(true)
     }
 }
 
@@ -60,13 +80,9 @@ impl Updates {
             return None;
         }
         let (clock, events) = mpsc::channel();
-        Some((
-            Self {
-                check: Arc::new(Check::default()),
-                clock,
-            },
-            events,
-        ))
+        let check = Arc::new(Check::default());
+        check.state().accepting = true;
+        Some((Self { check, clock }, events))
     }
 
     pub(super) fn clock(&self) -> mpsc::Sender<ClockEvent> {
@@ -89,11 +105,35 @@ impl Updates {
     }
 
     pub(super) fn check_now(&self) -> Result<(), String> {
-        self.check.launch()
+        if self.check.launch()? {
+            Ok(())
+        } else {
+            Err("后台正在退出，未开始检查更新".into())
+        }
+    }
+
+    pub(super) fn pause(&self) -> bool {
+        let mut state = self.check.state();
+        state.accepting = false;
+        state.active
+    }
+
+    pub(super) fn resume(&self) {
+        self.check.state().accepting = true;
+        let _ = self.clock.send(ClockEvent::IntakeResumed);
+    }
+
+    pub(super) fn cancel_active(&self) {
+        self.check.cancel.store(true, Ordering::Release);
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.check.state().active
     }
 
     pub(super) fn stop(&self) {
-        self.check.cancel.store(true, Ordering::Release);
+        let _ = self.pause();
+        self.cancel_active();
         let _ = self.clock.send(ClockEvent::Stop);
     }
 }
@@ -126,11 +166,12 @@ fn run_schedule(
         refresh: Some(started),
         ..Wake::default()
     };
+    let mut deferred = false;
     loop {
         while let Ok(event) = events.try_recv() {
             wake.handle(event);
         }
-        if check.cancel.load(Ordering::Acquire) || wake.stopped {
+        if wake.stopped {
             return Ok(());
         }
         if wake.suspended {
@@ -140,16 +181,29 @@ fn run_schedule(
             wake.handle(event);
             continue;
         }
-        let plan = claim(&dir, &mut wake, installed, || {
-            (Local::now(), Instant::now())
-        })
-        .map_err(|error| error.to_string())?;
+        let plan = if deferred {
+            Plan::Check
+        } else {
+            claim(&dir, &mut wake, installed, || {
+                (Local::now(), Instant::now())
+            })
+            .map_err(|error| error.to_string())?
+        };
         match plan {
-            Plan::Check => {
-                if let Err(error) = check.launch() {
+            Plan::Check => match check.launch() {
+                Ok(true) => deferred = false,
+                Ok(false) => {
+                    deferred = true;
+                    let Ok(event) = events.recv() else {
+                        return Ok(());
+                    };
+                    wake.handle(event);
+                }
+                Err(error) => {
+                    deferred = false;
                     tracing::warn!(event = "update_check_spawn_failed", %error, "无法派发自动更新检查");
                 }
-            }
+            },
             Plan::Wait(delay) => match events.recv_timeout(delay) {
                 Ok(event) => wake.handle(event),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -186,6 +240,7 @@ impl Wake {
             ClockEvent::Changed(at) => {
                 self.refresh.get_or_insert(at);
             }
+            ClockEvent::IntakeResumed => {}
             ClockEvent::Stop => self.stopped = true,
         }
     }

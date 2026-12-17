@@ -3,6 +3,8 @@ use crate::{
     api::{self, Booking, Client, Error},
     now, store, Phase, Result, Room, Task,
 };
+#[cfg(windows)]
+use jchtools_foundation::app_exit::{self, Phase as ExitPhase};
 use std::{
     thread::sleep,
     time::{Duration, Instant},
@@ -10,6 +12,36 @@ use std::{
 use uuid::Uuid;
 
 const POLL: Duration = Duration::from_millis(250);
+
+fn exit_paused() -> bool {
+    #[cfg(windows)]
+    {
+        app_exit::paused()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn exit_request(
+    phase: ExitPhase,
+    id: &str,
+    connect: impl FnOnce() -> Result<rusqlite::Connection>,
+) -> Result<Vec<String>> {
+    match phase {
+        ExitPhase::Prepare => {
+            let task = store::read(&connect()?)?;
+            if task.id == id && task.phase.active() {
+                return Ok(vec!["会议预约".into()]);
+            }
+        }
+        ExitPhase::Cancel => {}
+        ExitPhase::Stop => store::stop_in(&mut connect()?, id)?,
+    }
+    Ok(Vec::new())
+}
 
 fn change<T>(id: &str, f: impl FnOnce(&mut Task) -> Result<T>) -> Result<T> {
     store::modify(|_, t| {
@@ -39,9 +71,20 @@ fn stopped(t: &mut Task) -> bool {
     }
     false
 }
+// 尚未发送的请求等待退出决定，同时保留账号版本和任务状态校验。
+fn may_request(t: &Task) -> Result<bool> {
+    while store::running(&t.id, &t.epoch)? {
+        if !exit_paused() {
+            return Ok(true);
+        }
+        sleep(POLL);
+    }
+    Ok(false)
+}
+
 fn wait(t: &Task, until: i64) -> Result<bool> {
     loop {
-        if !store::running(&t.id, &t.epoch)? {
+        if !may_request(t)? {
             return Ok(false);
         }
         let left = until.saturating_sub(now());
@@ -130,7 +173,7 @@ fn verify(client: &mut Client, task: &Task, key: &str) -> Result<Outcome> {
     {
         return Ok(Outcome::Stop);
     }
-    let cancel = || !store::running(id, &task.epoch).unwrap_or(false);
+    let cancel = || !may_request(task).unwrap_or(false);
     let _scope = tracing::info_span!("meeting_verify",task_id=%id,submission_id=%key).entered();
     for retry in [false, true] {
         if cancel() {
@@ -197,8 +240,11 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
     let mut refreshed = false;
     let mut retried = false;
     let id = &t.id;
-    let cancel = || !store::running(&t.id, &t.epoch).unwrap_or(false);
+    let cancel = || !may_request(t).unwrap_or(false);
     loop {
+        if exit_paused() && !may_request(t)? {
+            return Ok(Outcome::Stop);
+        }
         let Some(key) = change(id, |current| {
             if stopped(current) || current.epoch != t.epoch {
                 return Ok(None);
@@ -276,7 +322,7 @@ pub(crate) fn round(client: &mut Client, t: &Task) -> Result<Outcome> {
         }
     }
     let mut rooms = match client.search(&t.form.keyword, t.form.capacity, &|| {
-        !store::running(&t.id, &t.epoch).unwrap_or(false)
+        !may_request(t).unwrap_or(false)
     }) {
         Ok(list) => list,
         Err(e) => {
@@ -298,7 +344,7 @@ pub(crate) fn round(client: &mut Client, t: &Task) -> Result<Outcome> {
         &format!("第 {} 轮，匹配 {} 间会议室", t.rounds, rooms.len()),
     )?;
     for room in rooms {
-        if !store::running(&t.id, &t.epoch)? {
+        if !may_request(t)? {
             return Ok(Outcome::Stop);
         }
         if room.limit.is_some_and(|m| t.duration.unsigned_abs() > m) {
@@ -331,6 +377,10 @@ fn run(id: &str) -> Result<bool> {
         }
         let at = now();
         if task.phase != Phase::Stopping && at < task.start {
+            if exit_paused() {
+                sleep(POLL);
+                continue;
+            }
             let (user, epoch) = store::identity(&reader)?;
             if task.epoch != epoch || task.account != user || task.auth_blocked {
                 session = None;
@@ -367,7 +417,7 @@ fn run(id: &str) -> Result<bool> {
             }
         }
         let Some(current) = change(id, |t| {
-            if stopped(t) || t.epoch != task.epoch {
+            if stopped(t) || t.epoch != task.epoch || exit_paused() {
                 return Ok(None);
             }
             let at = now();
@@ -481,6 +531,11 @@ pub fn service(argument: Option<&str>) -> Result<()> {
         }
         sleep(Duration::from_millis(50));
     };
+    #[cfg(windows)]
+    {
+        let task_id = id.to_owned();
+        app_exit::listen(move |phase| exit_request(phase, &task_id, store::connect))?;
+    }
     change(id, |t| {
         if t.launched == 0 || !t.phase.active() {
             return Err("任务已结束".into());
@@ -514,6 +569,67 @@ pub fn service(argument: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_exit_leaves_waiting_booking_unchanged_until_stop() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let db = dir.path().join("state.sqlite3");
+        let connect = || rusqlite::Connection::open(&db).map_err(|e| e.to_string());
+        connect()?
+            .execute_batch(include_str!("schema.sql"))
+            .map_err(|e| e.to_string())?;
+        store::transaction(&mut connect()?, |_, t| {
+            t.id = "booking".into();
+            t.phase = Phase::Waiting;
+            t.next = 123;
+            t.form.topic = "原会议主题".into();
+            Ok(())
+        })?;
+
+        assert_eq!(
+            exit_request(ExitPhase::Prepare, "booking", connect)?,
+            ["会议预约"]
+        );
+        exit_request(ExitPhase::Cancel, "booking", connect)?;
+        let waiting = store::read(&connect()?)?;
+        assert_eq!(waiting.phase, Phase::Waiting);
+        assert_eq!(waiting.next, 123);
+
+        exit_request(ExitPhase::Stop, "booking", connect)?;
+        exit_request(ExitPhase::Stop, "booking", connect)?;
+        let mut stopping = store::read(&connect()?)?;
+        assert!(stopped(&mut stopping));
+        assert_eq!(stopping.phase, Phase::Stopped);
+        assert_eq!(stopping.next, 0);
+        assert_eq!(stopping.form.topic, "原会议主题");
+        Ok(())
+    }
+
+    #[test]
+    fn mb07_unconfirmed_submission_survives_stop_without_retry() -> Result<()> {
+        let mut t = Task {
+            phase: Phase::Running,
+            ..Task::default()
+        };
+        let room = Room {
+            id: 17.into(),
+            name: "A".into(),
+            capacity: 10,
+            advance: None,
+            limit: None,
+        };
+        let key = mark(&mut t, &room)?;
+        store::request_stop(&mut t);
+        settle(&mut t, &key, &Err(Error::Network))?;
+        assert_eq!(t.phase, Phase::Stopped);
+        assert!(t.pending.is_none());
+        assert!(settle(&mut t, &key, &Ok(Booking::Success)).is_err());
+        assert_eq!(t.phase, Phase::Stopped);
+        assert!(mark(&mut t, &room).is_err());
+        Ok(())
+    }
+
     #[test]
     fn mb07_unknown_keeps_submission_active() -> Result<()> {
         for result in [

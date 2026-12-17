@@ -139,6 +139,19 @@ fn observe_first_frame(
     let weak = ui.as_weak();
     let mut redraw = !supported;
     ui.window().on_winit_window_event(move |_, event| {
+        if super::exit_paused()
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::MouseWheel { .. }
+                    | WindowEvent::Touch(_)
+                    | WindowEvent::Ime(_)
+                    | WindowEvent::DroppedFile(_)
+            )
+        {
+            return EventResult::PreventDefault;
+        }
         match event {
             // Winit 的事件过滤器先于同步 draw 调用；等本次事件处理完成再交接。
             WindowEvent::RedrawRequested if redraw => {
@@ -375,7 +388,7 @@ pub(super) fn run_gui(
     wire_snap_ocr(&ui, &state);
     wire_settings(&ui, &state, &out);
     wire_codeagent(&ui, &state);
-    super::meeting::wire(&ui);
+    let meeting = super::meeting::wire(&ui);
     wire_task_lifecycle(&ui, &state, &out);
     #[cfg(feature = "perf-tracing")]
     drop(callback_wiring);
@@ -409,6 +422,12 @@ pub(super) fn run_gui(
     let weak = ui.as_weak();
     let clipboard = Rc::new(std::cell::OnceCell::new());
     let clipboard_target = Rc::downgrade(&clipboard);
+    let startup_worker = Rc::new(RefCell::new(None));
+    let startup_worker_target = Rc::clone(&startup_worker);
+    let migration_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let migration_cancel_target = Arc::clone(&migration_cancel);
+    #[cfg(windows)]
+    let exit_meeting = Rc::clone(&meeting);
     observe_first_frame(
         &ui,
         Rc::downgrade(&clipboard),
@@ -418,6 +437,9 @@ pub(super) fn run_gui(
             let (Some(ui), Some(target)) = (weak.upgrade(), target.upgrade()) else {
                 return;
             };
+            if super::exit_stopping() {
+                return;
+            }
             if let Some(log) = diagnostic.and_then(|log| log.upgrade()) {
                 log.start();
             }
@@ -425,31 +447,52 @@ pub(super) fn run_gui(
             if !ui.window().is_minimized() && !ui.window().is_maximized() {
                 center_window(ui.window());
             }
-            if let Some(slot) = clipboard_target.upgrade() {
-                slot.get_or_init(|| super::cross_clipboard::wire(&ui, theme_root));
-            }
+            let Some(slot) = clipboard_target.upgrade() else {
+                return;
+            };
+            let controller = slot.get_or_init(|| super::cross_clipboard::wire(&ui, theme_root));
             if !isolated_test {
-                target.get_or_init(|| (wire_scheduled_tasks(&ui), wire_system_pressure(&ui)));
+                target.get_or_init(|| {
+                    (
+                        wire_scheduled_tasks(&ui),
+                        wire_system_pressure(&ui),
+                        #[cfg(windows)]
+                        super::app_exit::install(
+                            &ui,
+                            &state,
+                            &slot,
+                            &exit_meeting,
+                            startup_worker,
+                            migration_cancel,
+                        ),
+                    )
+                });
                 dispatch_center_check(jchtools_codeagent::sharing::start_center_if_local);
-                let clipboard = clipboard_target
-                    .upgrade()
-                    .and_then(|slot| slot.get().map(Rc::downgrade))
-                    .unwrap_or_default();
-                super::update::wire(&ui, &state, clipboard);
+                super::update::wire(&ui, &state, Rc::downgrade(controller));
             }
             let resume = entry != Entry::About;
-            drop(spawn_startup_settings_load(
+            *startup_worker_target.borrow_mut() = Some(spawn_startup_settings_load(
                 out.clone(),
                 state.borrow().settings_generation,
                 move |progress| {
+                    #[cfg(windows)]
+                    if !isolated_test {
+                        match super::app_exit::start_listener() {
+                            Ok(true) => (),
+                            Ok(false) => {
+                                let _ = slint::quit_event_loop();
+                                return Err("工具箱正在退出".into());
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "托盘退出通道不可用，主界面仍可独立使用")
+                            }
+                        }
+                    }
                     if resume {
                         jchtools_xberg::xberg_runtime::resume_background()?;
                     }
-                    markdown_assets::migrate_bundled_runtime(
-                        &std::sync::atomic::AtomicBool::new(false),
-                        progress,
-                    )
-                    .map(|_| ())
+                    markdown_assets::migrate_bundled_runtime(&migration_cancel_target, progress)
+                        .map(|_| ())
                 },
             ));
             settings::page_changed(&ui, &state, &out);
@@ -479,6 +522,7 @@ pub(super) fn run_gui(
     let loop_result = slint::run_event_loop();
     // CS-20：先收回测试客户端，再等待独立后台交接，避免关窗后继续消耗额度。
     exit_state.borrow_mut().codeagent_sharing.shutdown_trial();
+    drop(meeting);
     drop(clipboard);
     drop(observers);
     // 退出后清掉唤醒钩子：它持有本次运行的 State 与事件通道，留着会跨运行泄漏。

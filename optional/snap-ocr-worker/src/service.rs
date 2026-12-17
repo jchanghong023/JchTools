@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use jchtools_foundation::app_exit::ExitGuard;
 use serde_json::Value;
 
 use autostart::AutostartValue;
@@ -111,7 +112,7 @@ pub(crate) enum Command {
     OcrFinished(Result<Option<String>, OcrError>, (i32, i32, i32, i32)),
     CopyFinished(u64, Result<usize, String>),
     WorkerStopped(tracing::Span),
-    WorkerStopFailed(tracing::Span),
+    WorkerStopFailed(tracing::Span, String),
     TrayStopped,
     HotkeyUnavailable(String),
     OpenMain,
@@ -124,7 +125,8 @@ pub(crate) enum Command {
     ForceExitFinished(Result<(), String>),
     ToggleAutostart,
     ExitRequested,
-    ExitDecision(bool),
+    ExitWaiting(mpsc::SyncSender<()>),
+    ExitCoordinated(Result<Option<ExitGuard>, String>),
     /// 托盘热键替换的迟到回执（S8-01）：保存流程进入待确认后由等待线程派发。
     HotkeyReplaced(Result<(), String>),
     /// 等待托盘回执超过提示时限；恢复操作仍须保留通道等待明确终态。
@@ -211,6 +213,8 @@ impl QueuedTaskSpan {
 enum Work {
     Load(tracing::Span),
     Recognize(BgrImage, (i32, i32, i32, i32), QueuedTaskSpan),
+    PauseKeepalive,
+    ResumeKeepalive,
     Stop,
     StopAfterUpdateHandoff,
 }
@@ -269,10 +273,13 @@ struct Service {
     settings_window: Option<SettingsWindow>,
     last_theme_sync: Instant,
     exit_pending: Option<Instant>,
-    exit_confirming: Option<Instant>,
+    exit_preparing: bool,
+    exit_guard: Option<ExitGuard>,
+    exit_error: Option<String>,
+    force_exit_in_progress: bool,
     exit_for_update: bool,
     exit_stop_sent: bool,
-    stop_retry_at: Option<Instant>,
+    stop_retry_needed: bool,
     pending_hotkey: Option<PendingHotkey>,
     pending_copy_hotkey: Option<PendingCopyHotkey>,
     copy_settings_error: Option<String>,
@@ -288,7 +295,7 @@ fn selection_cancel_is_current(
 }
 
 /// 主窗口关闭不会调用此函数的退出；托盘退出才释放后台常驻模型。
-pub fn run_service(autostart: bool) -> Result<(), String> {
+pub fn run_service(autostart: bool) -> Result<Option<ExitGuard>, String> {
     let span = crate::logging::operation_span("snap_ocr_service", "run");
     let _entered = span.enter();
     let started = Instant::now();
@@ -373,24 +380,17 @@ fn service_timer_tick(
     }
     {
         let mut current = service.borrow_mut();
-        if current.exit_pending.is_some()
-            && current.phase == ActivityPhase::Idle
-            && current.model != ModelState::Loading
-        {
-            current.stop_worker();
-        }
+        current.stop_worker();
         current.release_closed_result();
         current.refresh_theme_if_due();
     }
     let current = service.borrow();
-    if current.can_force_exit() {
-        if let Some(window) = current.settings_window.as_ref() {
-            window.set_force_exit_available(true);
-        }
+    if let Some(window) = current.settings_window.as_ref() {
+        window.set_force_exit_available(current.can_force_exit());
     }
 }
 
-fn run_service_inner(autostart: bool) -> Result<(), String> {
+fn run_service_inner(autostart: bool) -> Result<Option<ExitGuard>, String> {
     #[cfg(feature = "perf-tracing")]
     let startup = tracing::info_span!(target: "perf", "screenshot_service_startup");
     #[cfg(feature = "perf-tracing")]
@@ -398,7 +398,7 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
     let Some(_instance) =
         protocol::claim_instance().map_err(|error| service_failure(error, "claim_instance"))?
     else {
-        return forward_settings_to_running_service();
+        return forward_settings_to_running_service().map(|()| None);
     };
     // 登录自启代表新一轮用户登录；只有取得单实例后才解除上次退出抑制。
     // 普通启动与后台保活必须继续尊重用户在本会话内的明确退出。
@@ -438,7 +438,7 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
     #[cfg(feature = "perf-tracing")]
     drop(startup_entered);
     let worker_span = tracing::Span::current();
-    std::thread::spawn(move || {
+    let worker_thread = std::thread::spawn(move || {
         let _entered = worker_span.enter();
         worker(&worker_root, &work_rx, &worker_events, &worker_cancel);
     });
@@ -476,10 +476,13 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
         settings_window: None,
         last_theme_sync: Instant::now(),
         exit_pending: None,
-        exit_confirming: None,
+        exit_preparing: false,
+        exit_guard: None,
+        exit_error: None,
+        force_exit_in_progress: false,
         exit_for_update: false,
         exit_stop_sent: false,
-        stop_retry_at: None,
+        stop_retry_needed: false,
         pending_hotkey: None,
         pending_copy_hotkey: None,
         copy_settings_error: None,
@@ -525,7 +528,13 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
     let mut service = service.borrow_mut();
     service.stop_updates();
     service.finish_task("cancelled", "event_loop_exit");
-    outcome
+    outcome.map(|()| {
+        if service.exit_guard.is_some() || service.exit_for_update {
+            // 已收到正常停止回执（或线程已断开）；先完成工作线程的收尾日志。
+            let _ = worker_thread.join();
+        }
+        service.exit_guard.take()
+    })
 }
 
 #[cfg(all(test, feature = "test-hooks"))]

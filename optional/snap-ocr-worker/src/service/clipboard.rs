@@ -1,4 +1,4 @@
-//! OCR 文本与最终 PNG/标准位图剪贴板写入、GUI 进程存活探测与退出确认框。
+//! OCR 文本与最终 PNG/标准位图剪贴板写入、GUI 进程存活探测。
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -445,22 +445,4 @@ pub(super) fn gui_process_alive(pid: u32) -> bool {
     // SAFETY: 查询完成即关闭句柄，此后不再使用。
     unsafe { CloseHandle(handle) };
     alive
-}
-pub(super) fn confirm_background_exit() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO,
-    };
-    let text = protocol::wide(
-        "退出后台服务将停止当前任务、截图及 Xberg。正在处理的内容会在安全边界结束。确定退出？",
-    );
-    let title = protocol::wide("退出秒启工具箱后台服务");
-    // SAFETY: 同步系统确认框，宽字符串在调用期间有效。
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) == IDYES
-    }
 }

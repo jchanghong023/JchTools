@@ -1,8 +1,13 @@
 use crate::{collector::Collector, output_path, window::Window, Snapshot};
 use fs2::FileExt;
+use jchtools_foundation::app_exit::{self, Phase};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -123,6 +128,9 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
     let mut pending = PendingService(None);
     let started = Instant::now();
     if !active(&root)? {
+        if app_exit::paused() {
+            return Err("正在退出秒启工具箱，不能启动系统压力记录".into());
+        }
         for name in [READY, ERROR, STOP] {
             remove_if_present(&root.join(name))?;
         }
@@ -194,6 +202,17 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
     }
 }
 
+fn exit_request(phase: Phase, stopping: &AtomicBool) -> Vec<String> {
+    match phase {
+        Phase::Prepare if !stopping.load(Ordering::Acquire) => {
+            return vec!["系统压力记录".into()];
+        }
+        Phase::Stop => stopping.store(true, Ordering::Release),
+        Phase::Prepare | Phase::Cancel => {}
+    }
+    Vec::new()
+}
+
 pub(crate) fn serve() -> Result<()> {
     let root = root()?;
     let lock = lock_file(&root, SERVICE_LOCK)?;
@@ -204,7 +223,10 @@ pub(crate) fn serve() -> Result<()> {
     }
     remove_if_present(&root.join(READY))?;
     remove_if_present(&root.join(ERROR))?;
-    let result = record(&root);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let exit_stopping = Arc::clone(&stopping);
+    app_exit::listen(move |phase| Ok(exit_request(phase, &exit_stopping)))?;
+    let result = record(&root, &output_path(), &stopping);
     // 先撤销就绪，再发布错误；持锁到停止采样、所有输出写入和状态清理完成。
     let cleanup = remove_if_present(&root.join(READY));
     let result = result.and(cleanup);
@@ -222,8 +244,7 @@ pub(crate) fn serve() -> Result<()> {
     result
 }
 
-fn record(root: &Path) -> Result<()> {
-    let path = output_path();
+fn record(root: &Path, path: &Path, stopping: &AtomicBool) -> Result<()> {
     let mut collector = Collector::new();
     let mut window = Window::new();
     let origin = Instant::now();
@@ -232,11 +253,17 @@ fn record(root: &Path) -> Result<()> {
     let mut retrying = false;
     let stop_path = root.join(STOP);
     loop {
-        if stop_path
-            .try_exists()
-            .map_err(|error| format!("无法读取系统压力停止请求：{error}"))?
+        if stopping.load(Ordering::Acquire)
+            || stop_path
+                .try_exists()
+                .map_err(|error| format!("无法读取系统压力停止请求：{error}"))?
         {
             return Ok(());
+        }
+        // 首次采样完成后才发布就绪，避免启动方在退出确认期间把初始化误判为超时。
+        if ready && app_exit::paused() {
+            thread::sleep(Duration::from_millis(50));
+            continue;
         }
         let now = Instant::now();
         if now >= next {
@@ -247,7 +274,7 @@ fn record(root: &Path) -> Result<()> {
             } else {
                 Duration::ZERO
             };
-            match window.record(elapsed, &sample, &path) {
+            match window.record(elapsed, &sample, path) {
                 Ok(()) => {
                     if retrying {
                         remove_if_present(&root.join(ERROR))?;
@@ -347,4 +374,46 @@ pub(crate) fn stop() -> Result<Snapshot> {
     remove_if_present(&root.join(STOP))?;
     tracing::info!(event="system_pressure_stop_completed", root=%root.display(), "后台停止已确认");
     snapshot(&root)
+}
+
+#[test]
+fn tray_stop_finishes_recording_and_retains_csv() -> Result<()> {
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let root = temp.path();
+    let path = root.join("pressure.csv");
+    let stopping = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let prepare = exit_request(Phase::Prepare, &stopping);
+        exit_request(Phase::Cancel, &stopping);
+        let (done, result) = std::sync::mpsc::channel();
+        let (record_path, record_stopping) = (&path, &stopping);
+        let _worker = scope.spawn(move || {
+            let _ = done.send(record(root, record_path, record_stopping));
+        });
+        let before_stop: Result<String> = (|| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while read_if_present(&root.join(READY))?.is_none() {
+                if Instant::now() >= deadline {
+                    return Err("未写入首个系统压力样本".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            read_if_present(&path)?.ok_or_else(|| "未写入 CSV".into())
+        })();
+
+        exit_request(Phase::Stop, &stopping);
+        let finished = result.recv_timeout(Duration::from_secs(1));
+        if finished.is_err() {
+            // 即使协调停止回归，仍用手动停止路径释放测试线程。
+            std::fs::write(root.join(STOP), b"stop").map_err(|e| e.to_string())?;
+        }
+        finished.map_err(|e| format!("退出后记录后台没有停止：{e}"))??;
+
+        assert_eq!(prepare, ["系统压力记录"]);
+        let contents = before_stop?;
+        assert!(!contents.is_empty());
+        assert!(read_if_present(&path)?.is_some_and(|saved| saved.starts_with(&contents)));
+        Ok(())
+    })
 }

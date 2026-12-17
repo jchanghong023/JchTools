@@ -178,7 +178,7 @@ pub fn init_gui(override_dir: Option<PathBuf>) -> Option<GuiGuard> {
     let level = selected_level(configured.as_deref().ok());
     let ready = Arc::new(OnceLock::new());
     let directory = LazyLock::new(move || {
-        override_dir.or_else(|| crate::xberg_settings::state_dir_for_logging().ok())
+        override_dir.or_else(|| crate::xberg_settings::state_dir_unlogged().ok())
     });
     #[cfg(feature = "perf-tracing")]
     let directory = Arc::new(directory);

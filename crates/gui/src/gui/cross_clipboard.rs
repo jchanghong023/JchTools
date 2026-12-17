@@ -19,7 +19,7 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -117,7 +117,7 @@ impl Receipt {
     }
 }
 
-fn write_clipboard(text: &str, cancel: &AtomicBool) -> Result<(), String> {
+fn write_clipboard(text: &str, cancel: &AtomicBool, closed: &Mutex<bool>) -> Result<(), String> {
     if text.is_empty() || text.contains('\0') {
         return Err("没有可写入的文字或包含空字符，原剪贴板未改动".into());
     }
@@ -125,7 +125,10 @@ fn write_clipboard(text: &str, cancel: &AtomicBool) -> Result<(), String> {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if cancel.load(Ordering::Acquire) {
+        let closed = closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *closed || cancel.load(Ordering::Acquire) {
             return Err("已取消接收".into());
         }
         if let Ok(mut clipboard) = Clipboard::new() {
@@ -190,6 +193,8 @@ pub(super) struct Controller {
     revision: Cell<u64>,
     cancel: RefCell<Arc<AtomicBool>>,
     request: RefCell<Arc<AtomicBool>>,
+    closed: Arc<Mutex<bool>>,
+    workers: Cell<usize>,
 }
 
 impl Drop for Controller {
@@ -256,6 +261,7 @@ impl Controller {
         job: impl FnOnce() -> Result<T, String> + Send + 'static,
         complete: impl FnOnce(&Rc<Self>, &AppWindow, Result<T, String>) + 'static,
     ) {
+        self.workers.set(self.workers.get() + 1);
         let (tx, rx) = futures_channel::oneshot::channel();
         let worker = std::thread::Builder::new()
             .name("cross-clipboard".into())
@@ -271,6 +277,7 @@ impl Controller {
                 Err(e) => Err(format!("无法启动后台任务：{e}")),
             };
             if let Some(this) = weak.upgrade() {
+                this.workers.set(this.workers.get() - 1);
                 if let Some(ui) = this.ui.upgrade() {
                     complete(&this, &ui, result);
                 }
@@ -372,6 +379,9 @@ impl Controller {
     }
 
     fn configure(self: &Rc<Self>, ui: &AppWindow, next: Settings) {
+        if super::exit_paused() {
+            return;
+        }
         let v = ui.global::<ClipBridge<'_>>();
         let result = self
             .path
@@ -427,7 +437,7 @@ impl Controller {
     }
 
     fn receive(self: &Rc<Self>) {
-        if self.receiving.replace(true) {
+        if super::exit_paused() || self.receiving.replace(true) {
             return;
         }
         let started = Instant::now();
@@ -487,6 +497,7 @@ impl Controller {
     fn deliver(self: &Rc<Self>, ui: &AppWindow, started: Instant, oid: String, items: Vec<Item>) {
         let cancel = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
+        let closed = self.closed.clone();
         self.delivery.replace(Some(Delivery {
             oid: oid.clone(),
             cancel: cancel.clone(),
@@ -499,12 +510,21 @@ impl Controller {
                 if text.is_empty() && !errors.is_empty() {
                     return Err(errors.join("；"));
                 }
-                write_clipboard(&text, &cancel)?;
+                write_clipboard(&text, &cancel, &closed)?;
                 Ok((Receipt::text(text), errors))
             },
             move |this, ui, result| {
+                // 即使关闭已请求取消，仍保存此前已成功写入的当前内容的接收进度。
                 if token.load(Ordering::Acquire) {
-                    return;
+                    let current = this.delivery.borrow();
+                    if result.is_err()
+                        || !super::exit_stopping()
+                        || !current
+                            .as_ref()
+                            .is_some_and(|job| Arc::ptr_eq(&job.cancel, &token))
+                    {
+                        return;
+                    }
                 }
                 this.delivery.take();
                 let (receipt, errors) = match result {
@@ -533,7 +553,7 @@ impl Controller {
 
     fn send(self: &Rc<Self>, ui: &AppWindow) {
         let v = ui.global::<ClipBridge<'_>>();
-        if !v.get_can_send() {
+        if super::exit_paused() || !v.get_can_send() {
             return;
         }
         let items = self.draft.borrow().snapshot(&v);
@@ -567,11 +587,43 @@ impl Controller {
         self.sending.get()
     }
 
+    #[cfg(windows)]
+    pub(super) fn active(&self) -> bool {
+        self.workers.get() != 0
+            || !self.dropped.borrow().is_empty()
+            || !self.pending.borrow().is_empty()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn stop_for_exit(&self) {
+        // 等已取得写入许可的系统调用返回；之后任何转换或日志复制都不能再写入。
+        *self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.cancel.borrow().store(true, Ordering::Release);
+        self.request.borrow().store(true, Ordering::Release);
+        if let Some(job) = self.delivery.borrow().as_ref() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        self.drop_timer.stop();
+        self.poll.stop();
+        self.dropped.borrow_mut().clear();
+        self.pending.borrow_mut().clear();
+        self.prepare_id.set(self.prepare_id.get().wrapping_add(1));
+    }
+
+    #[cfg(windows)]
+    pub(super) fn remove_tray(ui: &AppWindow) {
+        tray::remove(ui.window());
+    }
+
     pub(super) fn drop_file(self: &Rc<Self>, path: &Path) {
-        if self
-            .ui
-            .upgrade()
-            .is_none_or(|ui| ui.get_screen() != 12 || ui.get_confirm_kind() != 0)
+        if super::exit_paused()
+            || self
+                .ui
+                .upgrade()
+                .is_none_or(|ui| ui.get_screen() != 12 || ui.get_confirm_kind() != 0)
         {
             return;
         }
@@ -676,6 +728,8 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
         revision: Cell::default(),
         cancel: RefCell::default(),
         request: RefCell::default(),
+        closed: Arc::default(),
+        workers: Cell::default(),
     });
     // 回调不持有窗口或控制器，事件循环结束时即可取消后台请求。
     let action = || {
@@ -708,6 +762,9 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
     });
     let get = action();
     v.on_paste(move || {
+        if super::exit_paused() {
+            return;
+        }
         let Some((this, ui)) = get() else {
             return;
         };
@@ -750,6 +807,9 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
     });
     let get = action();
     v.on_copy_log(move |index| {
+        if super::exit_paused() {
+            return;
+        }
         let Some((this, _)) = get() else {
             return;
         };
@@ -763,8 +823,9 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
         };
         drop(records);
         let cancel = this.request.borrow().clone();
+        let closed = this.closed.clone();
         this.background(
-            move || write_clipboard(&text, &cancel),
+            move || write_clipboard(&text, &cancel, &closed),
             |_, ui, result| {
                 let v = ui.global::<ClipBridge<'_>>();
                 match result {
@@ -805,6 +866,9 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
     });
     let get = action();
     v.on_test_connection(move |raw| {
+        if super::exit_paused() {
+            return;
+        }
         let Some((this, ui)) = get() else {
             return;
         };
@@ -849,6 +913,9 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
     {
         let get = action();
         v.on_to_tray(move || {
+            if super::exit_paused() {
+                return;
+            }
             if let Some((_, ui)) = get() {
                 if !tray::hide(ui.window()) {
                     ui.global::<ClipBridge<'_>>()

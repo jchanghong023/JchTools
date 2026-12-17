@@ -2,7 +2,7 @@ use super::background::{background_allowed, identity, maintenance_peer, pipe_nam
 use super::client::{log_response, submission_acknowledgement};
 use super::deadline::IoDeadline;
 use super::engine::{
-    activate_runtime, fail_pending, kill_engine, log_engine_exit, wait_engine, Engine,
+    activate_runtime, kill_engine, log_engine_exit, stop_owned_engine, wait_engine, Engine,
 };
 use super::message::{read_json, write_json};
 use super::{diagnostic_id, BROKER_PROTOCOL, QUERY_TIMEOUT};
@@ -209,17 +209,10 @@ fn handle_control_request(
                 );
             }
             stopping.store(true, Ordering::Release);
-            if let Some(mut current) = slot.take() {
-                kill_engine(&mut current, "force_stop").map_err(|e| StagedError {
-                    stage: "dispatch",
-                    error: e.to_string(),
-                })?;
-                wait_engine(&mut current, "force_stop").map_err(|e| StagedError {
-                    stage: "dispatch",
-                    error: e.to_string(),
-                })?;
-                fail_pending(&current.pending, &current.broken);
-            }
+            stop_owned_engine(&mut slot, "force_stop").map_err(|error| StagedError {
+                stage: "dispatch",
+                error,
+            })?;
         }
         let active = slot.as_ref().map_or(Some(0), |e| {
             e.pending
@@ -728,14 +721,14 @@ fn spawn_broker_watchdog(
                     // 中；等 write_pipe_response 的有界刷出完成或连接失败。
                     continue;
                 }
-                if let Some(mut current) = slot.take() {
-                    let kill_ok = kill_engine(&mut current, "stop_watchdog").is_ok();
-                    let wait_ok = wait_engine(&mut current, "stop_watchdog").is_ok();
+                if let Some(engine_pid) = slot.as_ref().map(|current| current.child.id()) {
+                    if let Err(error) = stop_owned_engine(&mut slot, "stop_watchdog") {
+                        tracing::warn!(engine_pid, %error, "未确认引擎退出，保留句柄等待回收");
+                        continue;
+                    }
                     tracing::info!(
                         event = "xberg_engine_stop_watchdog_terminated",
-                        kill_ok,
-                        wait_ok,
-                        engine_pid = current.child.id(),
+                        engine_pid,
                         "停止看门狗已完成共享引擎终结处理（XB-23）"
                     );
                 }
@@ -836,6 +829,10 @@ pub(crate) fn serve() -> Result<(), String> {
     tracing::info!(event = "xberg_broker_serve_started", "共享代理初始化开始");
     let result = (|| {
         close_inherited_pipes();
+        // 此前会清理管道句柄；本进程自己的退出通道只能在清理之后创建。
+        if !jchtools_foundation::app_exit::register(true)? {
+            return Ok(());
+        }
         let root = xberg_settings::state_dir()?;
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         stage = "session_lock";

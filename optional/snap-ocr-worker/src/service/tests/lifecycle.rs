@@ -49,7 +49,7 @@ fn review_f37_autostart_resumes_previous_session_stop() -> Result<(), Box<dyn st
     let started = super::run_service_inner(autostart);
     REVIEW_F37_STARTUP_CHECKPOINT.with(|checkpoint| checkpoint.set(false));
     assert_eq!(
-        started.as_ref().map_err(String::as_str),
+        started.as_ref().map(|_| ()).map_err(String::as_str),
         Err("review_f37 startup checkpoint")
     );
     assert_eq!(
@@ -547,12 +547,13 @@ fn review_remediation_stop_failure_retains_safe_diagnostic_correlation(
         .map_err(|_| "停止指令通道已断开")?;
     let failure = event_rx.recv_timeout(Duration::from_secs(5))?;
     assert!(
-        matches!(&failure, Command::WorkerStopFailed(_)),
+        matches!(&failure, Command::WorkerStopFailed(..)),
         "锁定停止标记必须通过真实停止回执报告失败"
     );
+    super::review_remediation_testing_backend(false)?;
     service.handle(failure);
     assert!(
-        service.stop_retry_at.is_some(),
+        service.stop_retry_needed,
         "停止失败须继续保留安全重试"
     );
     let (closed_work, _) = mpsc::channel();

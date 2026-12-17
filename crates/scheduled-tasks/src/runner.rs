@@ -191,6 +191,17 @@ pub(crate) struct Completion {
 }
 
 impl Completion {
+    fn unstarted(start: &Start, outcome: &'static str) -> Self {
+        Self {
+            task_id: start.task.id,
+            run_id: start.run_id,
+            started: start.started,
+            ended: storage::now(),
+            outcome,
+            code: None,
+        }
+    }
+
     pub(crate) fn save(&self) {
         let category = match self.outcome {
             "成功" => "success",
@@ -234,6 +245,9 @@ impl Completion {
 }
 
 pub(crate) fn execute(start: Start, shutdown: &AtomicBool) {
+    if shutdown.load(Ordering::Relaxed) {
+        return Completion::unstarted(&start, "已停止").save();
+    }
     let mut execution = match Execution::scheduled(start) {
         Ok(execution) => execution,
         Err(completed) => return completed.save(),
@@ -278,14 +292,7 @@ impl Execution {
                 execution.link(start);
                 Ok(execution)
             }
-            Err(()) => Err(Completion {
-                task_id: start.task.id,
-                run_id: start.run_id,
-                started: start.started,
-                ended: storage::now(),
-                outcome: "失败",
-                code: None,
-            }),
+            Err(()) => Err(Completion::unstarted(&start, "失败")),
         }
     }
 
@@ -306,6 +313,13 @@ impl Execution {
     #[cfg(windows)]
     pub(crate) fn task_id(&self) -> Option<i64> {
         self.history.as_ref().map(|history| history.start.task.id)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn task_name(&self) -> Option<&str> {
+        self.history
+            .as_ref()
+            .map(|history| history.start.task.name.as_str())
     }
 
     fn launch(task: &Task, prepare_directory: bool, run_id: i64, started: i64) -> Result<Self, ()> {

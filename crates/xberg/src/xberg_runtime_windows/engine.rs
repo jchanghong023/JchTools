@@ -731,7 +731,10 @@ pub(super) fn log_engine_exit(
 }
 
 /// 调用方持有唯一引擎槽锁；成功回收之前绝不清空槽或启动替代进程。
-fn stop_owned_engine(slot: &mut Option<Engine>, reason: &'static str) -> Result<(), String> {
+pub(super) fn stop_owned_engine(
+    slot: &mut Option<Engine>,
+    reason: &'static str,
+) -> Result<(), String> {
     if let Some(current) = slot.as_mut() {
         if let Some(status) = current
             .child

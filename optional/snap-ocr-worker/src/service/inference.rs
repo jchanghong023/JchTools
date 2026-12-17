@@ -14,18 +14,19 @@ use crate::shared_xberg::{ClientError, SharedXbergClient, SnapshotState};
 
 pub(super) const WORKER_STOP_ATTEMPTS: usize = 3;
 
-pub(super) fn stop_background_with_retry<F>(mut control: F) -> Result<(), ()>
+pub(super) fn stop_background_with_retry<F>(mut control: F) -> Result<(), String>
 where
     F: FnMut() -> Result<Value, String>,
 {
     let started = Instant::now();
+    let mut reason = String::new();
     for attempt in 0..WORKER_STOP_ATTEMPTS {
         tracing::info!(
             event = "ocr_stop_attempt_started",
             attempt = attempt + 1,
             "请求停止共享后台"
         );
-        match control() {
+        match control().and_then(crate::xberg_runtime::checked) {
             Ok(state) if state["running"] == false => {
                 tracing::info!(
                     event = "ocr_stop_completed",
@@ -35,7 +36,8 @@ where
                 );
                 return Ok(());
             }
-            Ok(_) | Err(_) => {}
+            Ok(_) => reason = "无法确认代理进程已经退出".into(),
+            Err(error) => reason = error,
         }
         tracing::warn!(
             event = "ocr_stop_attempt_failed",
@@ -54,7 +56,23 @@ where
         elapsed_ms = crate::logging::elapsed_ms(started),
         "共享后台停止重试耗尽"
     );
-    Err(())
+    Err(reason)
+}
+
+pub(super) fn finish_worker_stop(events: &mpsc::Sender<Command>) -> bool {
+    let span = crate::logging::operation_span("snap_ocr", "stop");
+    let _entered = span.enter();
+    tracing::info!(event = "ocr_stop_started", "截图推理线程开始停止");
+    match stop_background_with_retry(|| crate::xberg_runtime::tray_background_control(true)) {
+        Ok(()) => {
+            let _ = events.send(Command::WorkerStopped(span.clone()));
+            true
+        }
+        Err(error) => {
+            let _ = events.send(Command::WorkerStopFailed(span.clone(), error));
+            false
+        }
+    }
 }
 
 /// 截图服务使用应用级 SQLite 保存的共享 Xberg 目录，不提供环境变量覆盖。
@@ -383,11 +401,19 @@ pub(super) fn worker(
     let mut engine_pid = None;
     tracing::info!(event = "ocr_worker_started", "截图推理线程已启动");
     let mut verified_root = None;
+    let mut keepalive_paused = false;
     loop {
-        let work = match receiver.recv_timeout(Duration::from_secs(3)) {
+        // 退出预检期间等待工作指令，不让空闲心跳自动启动代理。
+        let next = if keepalive_paused {
+            receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            receiver.recv_timeout(Duration::from_secs(3))
+        };
+        let work = match next {
             Ok(work) => work,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            // 通道断开是正常服务收尾，末端统一记录。
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let alive = (|| {
                     let component =
@@ -447,6 +473,8 @@ pub(super) fn worker(
             }
         };
         match work {
+            Work::PauseKeepalive => keepalive_paused = true,
+            Work::ResumeKeepalive => keepalive_paused = false,
             Work::Load(parent_span) => {
                 let _parent_entered = parent_span.enter();
                 let span = crate::logging::operation_span("snap_ocr", "load");
@@ -560,20 +588,10 @@ pub(super) fn worker(
                 break;
             }
             Work::Stop => {
-                let span = crate::logging::operation_span("snap_ocr", "stop");
-                let _entered = span.enter();
-                tracing::info!(event = "ocr_stop_started", "截图推理线程开始停止");
                 drop(client.take());
-                // GUI 任务已结束，截图调用已返回；请求代理排空剩余业务响应并退出。
-                match stop_background_with_retry(|| crate::xberg_runtime::background_control(true))
-                {
-                    Ok(()) => {
-                        let _ = events.send(Command::WorkerStopped(span.clone()));
-                        break;
-                    }
-                    Err(()) => {
-                        let _ = events.send(Command::WorkerStopFailed(span.clone()));
-                    }
+                // 其他服务已经安全退出，截图请求也已到达终态。
+                if finish_worker_stop(events) {
+                    break;
                 }
             }
         }

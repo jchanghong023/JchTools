@@ -4,12 +4,15 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use jchtools_foundation::app_exit::{coordinate, ExitGuard};
 use serde_json::{json, Value};
 use slint::ComponentHandle;
 
 use super::autostart::{autostart_value, set_autostart, AutostartValue};
-use super::clipboard::{confirm_background_exit, copy_text, gui_process_alive};
+use super::clipboard::{copy_text, gui_process_alive};
+use super::inference::finish_worker_stop;
 use super::protocol;
+use super::windows_ui::confirm_app_exit;
 use super::{
     ActivityPhase, Command, CopyState, CopyTask, LoadFailure, ModelState, OcrError, Service, Work,
 };
@@ -17,24 +20,27 @@ use crate::capture_win::BgrImage;
 use crate::result_window::ResultWindowHandle;
 
 impl Service {
-    pub(super) fn request_capture(&mut self) {
-        self.request_screenshot(false);
+    pub(super) fn intake_paused(&self) -> bool {
+        self.exit_preparing || self.exit_pending.is_some()
     }
-    pub(super) fn request_copy_capture(&mut self) {
-        self.request_screenshot(true);
-    }
-    fn request_screenshot(&mut self, copy: bool) {
-        if self.exit_pending.is_some() {
-            self.tray.notice("截图服务正在退出");
-            return;
+
+    fn require_intake(&self) -> Result<(), String> {
+        if self.intake_paused() {
+            Err("秒启工具箱正在处理退出请求，暂不接受新任务".into())
+        } else {
+            Ok(())
         }
+    }
+
+    fn request_screenshot(&mut self, copy: bool) -> Result<(), String> {
+        self.require_intake()?;
         if self.phase != ActivityPhase::Idle {
             self.tray.notice(match self.phase {
                 ActivityPhase::Selecting => "正在框选",
                 ActivityPhase::Copying => "正在处理图片",
                 _ => "正在识别",
             });
-            return;
+            return Ok(());
         }
         let operation_id = crate::logging::new_operation_id();
         let span =
@@ -90,23 +96,125 @@ impl Service {
             ));
         }
         self.refresh_settings();
+        Ok(())
     }
+
+    fn local_exit_tasks(&self) -> Vec<String> {
+        let mut tasks = Vec::new();
+        match self.phase {
+            ActivityPhase::Selecting if self.copy_task.is_some() => {
+                tasks.push("图片复制框选".into());
+            }
+            ActivityPhase::Selecting => tasks.push("截图识别框选".into()),
+            ActivityPhase::Processing => tasks.push("截图文字识别".into()),
+            ActivityPhase::Idle | ActivityPhase::Copying => {}
+        }
+        if self.phase == ActivityPhase::Copying || !self.copy_jobs.is_empty() {
+            tasks.push("截图图片复制".into());
+        }
+        if self.model == ModelState::Loading {
+            tasks.push("截图模型加载".into());
+        }
+        tasks
+    }
+
     pub(super) fn request_exit(&mut self) {
-        if self.exit_pending.is_some() || self.exit_confirming.is_some() {
+        if self.exit_preparing || (self.exit_for_update && !self.stop_retry_needed) {
             return;
         }
-        self.exit_confirming = Some(Instant::now());
+        if self.exit_pending.is_some() {
+            if std::mem::take(&mut self.stop_retry_needed) {
+                self.exit_error = None;
+                self.stop_worker();
+            }
+            self.open_settings();
+            return;
+        }
+        self.exit_preparing = true;
+        self.exit_error = None;
+        let _ = self.work.send(Work::PauseKeepalive);
+        let mut local = self.local_exit_tasks();
+        if self
+            .updates
+            .as_ref()
+            .is_some_and(super::update::Updates::pause)
+        {
+            local.push("后台更新检查或下载".into());
+        }
         let commands = self.commands.clone();
-        // 确认框不阻塞服务事件循环：GUI 心跳仍可更新在途任务和取消结果。
         let span = tracing::Span::current();
-        std::thread::spawn(move || {
-            let _entered = span.enter();
-            let _ = commands.send(Command::ExitDecision(confirm_background_exit()));
-        });
+        let launched = std::thread::Builder::new()
+            .name("jchtools-app-exit".into())
+            .spawn(move || {
+                let _entered = span.enter();
+                let outcome = (|| {
+                    let broker = crate::xberg_runtime::tray_background_control(false)
+                        .and_then(crate::xberg_runtime::checked)
+                        .map_err(|error| format!("无法核实共享 Xberg 的任务：{error}"))?;
+                    let active = broker["active"]
+                        .as_u64()
+                        .ok_or("无法核实共享 Xberg 的任务：后台状态不完整")?;
+                    if active > 0 {
+                        local.push("共享 Xberg 推理".into());
+                    }
+                    coordinate(local, confirm_app_exit, || {
+                        // 退出提交已确认。先在线程安全边界取消本地复制，再停止其他服务。
+                        let (ready, received) = mpsc::sync_channel(1);
+                        if commands.send(Command::ExitWaiting(ready)).is_ok() {
+                            let _ = received.recv();
+                        }
+                    })
+                })();
+                let _ = commands.send(Command::ExitCoordinated(outcome));
+            });
+        if let Err(error) = launched {
+            self.finish_app_exit_preparation(Err(format!("无法启动退出协调：{error}")));
+        }
     }
-    pub(super) fn begin_exit(&mut self) {
+
+    fn begin_exit_wait(&mut self) {
+        self.exit_pending = Some(Instant::now());
         self.cancel_recognition();
-        self.begin_stop();
+        if let Some(updates) = &self.updates {
+            updates.cancel_active();
+        }
+        self.show_local_settings();
+    }
+
+    fn finish_app_exit_preparation(&mut self, result: Result<Option<ExitGuard>, String>) {
+        self.exit_preparing = false;
+        match result {
+            Ok(Some(guard)) => {
+                self.exit_guard = Some(guard);
+                self.stop_updates();
+            }
+            outcome => {
+                self.exit_pending = None;
+                let _ = self.work.send(Work::ResumeKeepalive);
+                if let Some(updates) = &self.updates {
+                    updates.resume();
+                }
+                if let Err(error) = outcome {
+                    self.show_exit_error(error);
+                }
+            }
+        }
+    }
+
+    fn show_exit_error(&mut self, error: impl std::fmt::Display) {
+        tracing::warn!(event = "app_exit_failed", "秒启工具箱未完全退出");
+        self.exit_error = Some(format!("退出未完成：{error}\n请从托盘选择「退出」重试。"));
+        self.show_local_settings();
+        self.refresh_settings();
+        if let Some(window) = self.settings_window.as_ref() {
+            window.set_status_detail_open(true);
+        }
+    }
+
+    fn updates_active(&self) -> bool {
+        self.updates
+            .as_ref()
+            .is_some_and(super::update::Updates::active)
     }
 
     fn begin_stop(&mut self) {
@@ -132,19 +240,27 @@ impl Service {
 
     pub(super) fn can_force_exit(&self) -> bool {
         !self.exit_for_update
+            && self.exit_guard.is_some()
+            && !self.force_exit_in_progress
+            && self.phase == ActivityPhase::Processing
+            && self.pending_image.is_none()
+            && self.model != ModelState::Loading
+            && self.copy_jobs.is_empty()
+            && !self.updates_active()
             && self
                 .exit_pending
                 .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
     }
 
     fn check_update_idle(&mut self) -> Result<(), String> {
-        if self.exit_confirming.is_some() || self.exit_pending.is_some() {
+        if self.intake_paused() {
             return Err("截图后台正在处理退出请求，请稍后重试".into());
         }
         self.gui_tasks.retain(|pid, _| gui_process_alive(*pid));
         if self.phase != ActivityPhase::Idle
             || self.model == ModelState::Loading
             || !self.copy_jobs.is_empty()
+            || self.updates_active()
             || self.gui_tasks.values().any(|busy| *busy)
         {
             return Err("截图后台或工具箱仍有任务，请在任务结束后重试安装".into());
@@ -159,7 +275,17 @@ impl Service {
         }
         if start {
             // 在代理验证及停止期间阻止新截图，不提前取消在途业务或停止本服务。
+            if let Some(updates) = &self.updates {
+                if updates.pause() {
+                    updates.resume();
+                    let _ = response.send(
+                        json!({"ok":false,"error":"后台更新仍有任务，请在任务结束后重试安装"}),
+                    );
+                    return;
+                }
+            }
             self.exit_for_update = true;
+            let _ = self.work.send(Work::PauseKeepalive);
             self.exit_pending = Some(Instant::now());
             self.exit_stop_sent = true;
         }
@@ -193,6 +319,10 @@ impl Service {
             } else {
                 self.exit_pending = None;
                 self.exit_for_update = false;
+                let _ = self.work.send(Work::ResumeKeepalive);
+                if let Some(updates) = &self.updates {
+                    updates.resume();
+                }
             }
             result
         } else {
@@ -205,22 +335,23 @@ impl Service {
     }
 
     pub(super) fn stop_worker(&mut self) {
-        if self.exit_stop_sent
-            || self
-                .exit_pending
-                .is_none_or(|at| at.elapsed() < Duration::from_secs(2))
+        if self.exit_pending.is_none()
+            || self.exit_preparing
+            || self.force_exit_in_progress
+            || self.exit_stop_sent
+            || self.stop_retry_needed
+            || self.phase != ActivityPhase::Idle
+            || self.model == ModelState::Loading
+            || !self.copy_jobs.is_empty()
+            || self.updates_active()
         {
             return;
         }
-        if self.stop_retry_at.is_some_and(|at| Instant::now() < at) {
-            return;
-        }
-        if !self.copy_jobs.is_empty() {
-            return;
-        }
-        self.stop_retry_at = None;
-        self.gui_tasks.retain(|pid, _| gui_process_alive(*pid));
-        if self.gui_tasks.values().any(|busy| *busy) {
+        if self.exit_for_update
+            && self
+                .exit_pending
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
             return;
         }
         self.exit_stop_sent = true;
@@ -230,16 +361,33 @@ impl Service {
             Work::Stop
         };
         if self.work.send(stop).is_err() {
-            tracing::warn!(
-                event = "ocr_stop_dispatch_failed",
-                stage = "worker_dispatch",
-                error_type = "disconnected",
-                "推理线程已退出，结束截图服务"
-            );
-            self.complete_exit();
+            if self.exit_for_update {
+                self.complete_exit();
+            } else {
+                // 推理线程意外退出并不意味着共享代理已退出。
+                let commands = self.commands.clone();
+                let launched = std::thread::Builder::new()
+                    .name("jchtools-shared-engine-stop".into())
+                    .spawn(move || {
+                        finish_worker_stop(&commands);
+                    });
+                if let Err(error) = launched {
+                    self.stop_failed(format!("无法启动共享 Xberg 停止请求：{error}"));
+                }
+            }
         }
     }
+    fn stop_failed(&mut self, error: String) {
+        self.exit_stop_sent = false;
+        self.stop_retry_needed = true;
+        self.show_exit_error(error);
+    }
+
     pub(super) fn complete_exit(&mut self) {
+        if let Err(error) = self.tray.stop() {
+            self.stop_failed(error);
+            return;
+        }
         self.stop_updates();
         // 异常停止也收尾观测，不能留下没有终态的在途任务。
         if self.diagnostic_task.is_some() {
@@ -249,7 +397,6 @@ impl Service {
             event = "ocr_service_exit_requested",
             "请求结束截图服务事件循环"
         );
-        self.tray.stop();
         if let Some(result) = self.result.take() {
             result.hide_and_clear();
         }
@@ -304,18 +451,9 @@ impl Service {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "缺少主程序路径".to_string())
                 .and_then(|path| self.attach_main_exe(path)),
-            "retry-load" => {
-                self.retry();
-                Ok(())
-            }
-            "capture" => {
-                self.request_capture();
-                Ok(())
-            }
-            "copy-capture" => {
-                self.request_copy_capture();
-                Ok(())
-            }
+            "retry-load" => self.require_intake().map(|()| self.retry()),
+            "capture" => self.request_screenshot(false),
+            "copy-capture" => self.request_screenshot(true),
             "cancel" => {
                 self.cancel_recognition();
                 Ok(())
@@ -378,8 +516,12 @@ impl Service {
             } => {
                 self.finish_update_shutdown(start, result, response);
             }
-            Command::CaptureRequested => self.request_capture(),
-            Command::CopyCaptureRequested => self.request_copy_capture(),
+            Command::CaptureRequested | Command::CopyCaptureRequested => {
+                let copy = matches!(command, Command::CopyCaptureRequested);
+                if let Err(error) = self.request_screenshot(copy) {
+                    self.tray.notice(error);
+                }
+            }
             Command::Image(image, work) => {
                 // 托盘销毁后可能仍有框选的迟到回执，不能重新启动已终结的任务。
                 // 该提前 return 会跳过 handle 尾部公共收尾，守卫保留在分派处。
@@ -469,8 +611,9 @@ impl Service {
             }
             Command::ForceExitRequested => self.handle_force_exit_requested(),
             Command::ForceExitFinished(result) => {
+                self.force_exit_in_progress = false;
                 if let Err(error) = result {
-                    self.tray.notice(error);
+                    self.show_exit_error(error);
                 }
             }
             Command::ToggleAutostart => self.handle_toggle_autostart(),
@@ -479,40 +622,28 @@ impl Service {
             Command::CopyHotkeyReplaced(outcome) => self.finish_copy_hotkey_receipt(Some(outcome)),
             Command::CopyHotkeyReceiptTimedOut => self.finish_copy_hotkey_receipt(None),
             Command::ExitRequested => self.request_exit(),
-            Command::ExitDecision(confirmed) => {
-                self.exit_confirming = None;
-                if confirmed {
-                    self.begin_exit();
-                }
+            Command::ExitWaiting(ready) => {
+                self.begin_exit_wait();
+                let _ = ready.send(());
             }
+            Command::ExitCoordinated(result) => self.finish_app_exit_preparation(result),
             Command::WorkerStopped(span) => {
                 let _entered = span.enter();
                 tracing::debug!(event = "ocr_stop_received", "已收到截图推理线程停止回执");
                 self.complete_exit();
                 return;
             }
-            Command::WorkerStopFailed(span) => {
+            Command::WorkerStopFailed(span, error) => {
                 let _entered = span.enter();
                 tracing::warn!(
                     event = "ocr_stop_retry_scheduled",
                     error_type = "stop_failed",
-                    retry_delay_ms = 1_000,
-                    "截图推理线程停止未完成，安排重试"
+                    "截图推理线程停止未完成，保留重试入口"
                 );
-                self.exit_stop_sent = false;
-                self.stop_retry_at = Some(Instant::now() + Duration::from_secs(1));
-                if !self.exit_for_update {
-                    self.tray
-                        .notice("后台停止暂未完成，将继续重试；仍可使用强制退出");
-                }
+                self.stop_failed(format!("共享 Xberg 尚未停止：{error}"));
             }
         }
-        if self.exit_pending.is_some()
-            && self.phase == ActivityPhase::Idle
-            && self.model != ModelState::Loading
-        {
-            self.stop_worker();
-        }
+        self.stop_worker();
         self.refresh_settings();
     }
     /// Command::Image 分支：迟到回执守卫留在 handle 分派处（其提前 return
@@ -784,6 +915,9 @@ impl Service {
     }
     /// Command::InitializeAssets 分支：打开工具箱主界面以初始化截图组件。
     fn handle_initialize_assets(&mut self) {
+        if self.intake_paused() {
+            return;
+        }
         let started = Instant::now();
         tracing::info!(
             component = "snap_ocr_service",
@@ -829,42 +963,48 @@ impl Service {
     }
     /// Command::ForceExitRequested 分支：退出等待超时后的强制停止入口。
     fn handle_force_exit_requested(&mut self) {
-        if self.can_force_exit() {
-            self.gui_tasks.retain(|pid, _| gui_process_alive(*pid));
-            if self.gui_tasks.values().any(|busy| *busy) {
-                self.tray
-                    .notice("其他界面任务仍在处理，等待安全停止后才能强制退出截图推理");
-            } else {
-                let commands = self.commands.clone();
-                let span = tracing::Span::current();
-                std::thread::spawn(move || {
-                    let _entered = span.enter();
-                    let started = Instant::now();
-                    tracing::warn!(event = "ocr_force_stop_started", "开始强制停止共享后台");
-                    let result = crate::xberg_runtime::force_background_exit()
-                        .and_then(crate::xberg_runtime::checked)
-                        .map(|_| ());
-                    if result.is_ok() {
-                        tracing::info!(
-                            event = "ocr_force_stop_completed",
-                            elapsed_ms = crate::logging::elapsed_ms(started),
-                            "共享后台强制停止完成"
-                        );
-                    } else {
-                        tracing::error!(
-                            event = "ocr_force_stop_failed",
-                            error_type = "runtime",
-                            elapsed_ms = crate::logging::elapsed_ms(started),
-                            "共享后台强制停止失败"
-                        );
-                    }
-                    let _ = commands.send(Command::ForceExitFinished(result));
-                });
-            }
+        if !self.can_force_exit() {
+            return;
+        }
+        // exit_guard 证明其他服务已退出；代理仍须拒绝有其他在途推理的强制请求。
+        self.force_exit_in_progress = true;
+        let commands = self.commands.clone();
+        let span = tracing::Span::current();
+        let launched = std::thread::Builder::new()
+            .name("jchtools-screenshot-force-exit".into())
+            .spawn(move || {
+                let _entered = span.enter();
+                let started = Instant::now();
+                tracing::warn!(event = "ocr_force_stop_started", "开始强制停止共享后台");
+                let result = crate::xberg_runtime::tray_force_background_exit()
+                    .and_then(crate::xberg_runtime::checked)
+                    .map(|_| ());
+                if result.is_ok() {
+                    tracing::info!(
+                        event = "ocr_force_stop_completed",
+                        elapsed_ms = crate::logging::elapsed_ms(started),
+                        "共享后台强制停止完成"
+                    );
+                } else {
+                    tracing::error!(
+                        event = "ocr_force_stop_failed",
+                        error_type = "runtime",
+                        elapsed_ms = crate::logging::elapsed_ms(started),
+                        "共享后台强制停止失败"
+                    );
+                }
+                let _ = commands.send(Command::ForceExitFinished(result));
+            });
+        if let Err(error) = launched {
+            self.force_exit_in_progress = false;
+            self.show_exit_error(format!("无法发出截图推理强制退出请求：{error}"));
         }
     }
     /// Command::ToggleAutostart 分支：切换截图服务开机启动（S8-01 防迟到回执覆盖）。
     fn handle_toggle_autostart(&mut self) {
+        if self.intake_paused() {
+            return;
+        }
         let started = Instant::now();
         tracing::info!(
             component = "snap_ocr_service",

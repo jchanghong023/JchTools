@@ -162,7 +162,21 @@ fn subprocess(scenario: &str) {
         uuid::Uuid::new_v4()
     );
     let executable = std::env::current_exe().unwrap();
-    let mut command = Command::new(&executable);
+    let mut command = if scenario == "tray_exit" {
+        let worker = directory.path().join("snap-ocr-worker.exe");
+        let main = directory.path().join("JchTools.exe");
+        for (source, target) in [
+            (executable.as_path(), &worker),
+            (Path::new(env!("CARGO_BIN_EXE_JchTools")), &main),
+        ] {
+            if std::fs::hard_link(source, target).is_err() {
+                std::fs::copy(source, target).unwrap();
+            }
+        }
+        Command::new(worker)
+    } else {
+        Command::new(&executable)
+    };
     command.env_remove(FIXTURE);
     if scenario.starts_with("refresh_") {
         // 截获真实命令查找路径；启用夹具后其调用次数必须始终为零。
@@ -227,6 +241,39 @@ fn subprocess(scenario: &str) {
     }
 }
 
+// U-09 / XB-23：真实后台可在没有主窗口时独立运行，托盘确认后才退出。
+#[test]
+fn tray_exit_stops_detached_scheduler() {
+    subprocess("tray_exit");
+}
+
+fn tray_exit() {
+    use jchtools_foundation::app_exit::coordinate;
+    let main = std::env::current_exe()
+        .unwrap()
+        .with_file_name("JchTools.exe");
+    let snapshot = scheduled::ensure_started_for_test(main).unwrap();
+    let process = Process::open(snapshot.pid.unwrap());
+    let id = scheduled::save(&task("Start-Sleep -Seconds 60".into(), &root())).unwrap();
+    scheduled::run_now(id).unwrap();
+    let active = running_record(id);
+    let cancelled = coordinate(
+        Vec::new(),
+        |labels| {
+            assert!(labels.iter().any(|label| label.contains("隔离任务")));
+            false
+        },
+        || panic!("取消不应停止服务"),
+    )
+    .unwrap();
+    assert!(cancelled.is_none());
+    assert!(process.alive());
+    assert_eq!(running_record(id).id, active.id);
+    let guard = coordinate(Vec::new(), |_| true, || ()).unwrap();
+    assert!(guard.is_some());
+    assert!(!process.alive(), "返回成功时后台必须已退出");
+}
+
 #[test]
 fn persistence_and_snapshots() {
     subprocess("persistence");
@@ -288,6 +335,7 @@ fn scenario_entry() {
     };
     let _service = ServiceGuard;
     match scenario.as_str() {
+        "tray_exit" => tray_exit(),
         "persistence" => persistence(),
         "periodic" => periodic(),
         "processes" => processes(),

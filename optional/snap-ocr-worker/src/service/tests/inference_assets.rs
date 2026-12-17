@@ -11,7 +11,7 @@ fn stop_background_retries_are_bounded_on_error() {
         calls += 1;
         Err("代理不可用".to_string())
     });
-    assert!(result.is_err());
+    assert_eq!(result, Err("代理不可用".into()));
     assert_eq!(calls, super::WORKER_STOP_ATTEMPTS);
 }
 

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{gateway, ledger::Ledger, refresh, token};
 use super::{Advert, Catalog, Config, Endpoint, Event, Fault, Job, Report, Sample, Totals};
+use crate::service_exit::{Intake, Task, Work};
 
 mod validation;
 use validation::{Proof, Ticket, Validation};
@@ -21,6 +22,7 @@ const CREDENTIAL_POLL: Duration = Duration::from_secs(1);
 const RETRY_HANDOFF: Duration = Duration::from_secs(2);
 
 pub(super) struct Node {
+    pub(super) intake: Intake,
     id: Uuid,
     ledger: Arc<Ledger>,
     state: Mutex<State>,
@@ -92,8 +94,9 @@ impl State {
 }
 
 impl Node {
-    pub(super) fn new(id: Uuid, ledger: Arc<Ledger>, config: Config) -> Self {
+    pub(super) fn new(id: Uuid, ledger: Arc<Ledger>, config: Config, intake: Intake) -> Self {
         Self {
+            intake,
             id,
             ledger,
             state: Mutex::new(State {
@@ -230,12 +233,14 @@ impl Node {
             None => return None,
         };
         let id = state.validation.next(now)?.to_owned();
+        let work = self.intake.start(Task::Node)?;
         let ticket = state.validation.begin(id)?;
         state.automatic = true;
         Some((
             Automatic {
                 node: Arc::clone(self),
                 ticket,
+                _work: work,
             },
             token,
             today,
@@ -549,6 +554,7 @@ impl Drop for Manual<'_> {
 struct Automatic {
     node: Arc<Node>,
     ticket: Ticket,
+    _work: Work,
 }
 
 impl Automatic {
@@ -718,6 +724,7 @@ impl Recovery {
                 node: Arc::clone(node),
                 recovery: Arc::clone(self),
                 identity: None,
+                _work: node.intake.continuation(Task::Node),
             };
             let services = services.clone();
             let deadline = Instant::now() + REFRESH_LIMIT;
@@ -737,6 +744,7 @@ struct Completion {
     node: Arc<Node>,
     recovery: Arc<Recovery>,
     identity: Option<u64>,
+    _work: Work,
 }
 
 impl Completion {

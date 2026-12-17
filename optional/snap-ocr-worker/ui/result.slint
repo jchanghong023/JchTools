@@ -192,6 +192,7 @@ export component SettingsWindow inherits SnapWindow {
     in property <bool> recognizing: false;
     in property <bool> needs-initialization: false;
     in property <bool> exit-waiting: false;
+    in property <bool> exit-busy: false;
     in property <bool> force-exit-available: false;
     in-out property <bool> status-detail-open: false;
     private property <bool> recording: false;
@@ -203,7 +204,6 @@ export component SettingsWindow inherits SnapWindow {
     private property <string> draft-label:
         (root.draft-control ? "Ctrl+" : "") + (root.draft-alt ? "Alt+" : "")
         + (root.draft-shift ? "Shift+" : "") + (root.draft-meta ? "Win+" : "") + root.draft-key;
-    private property <bool> confirm-exit: false;
     changed status-message => { root.status-detail-open = false; }
 
     title: "截图 OCR 设置 · 秒启工具箱";
@@ -377,27 +377,22 @@ export component SettingsWindow inherits SnapWindow {
         }
 
         Rectangle { vertical-stretch: 1; }
-        if root.confirm-exit : SnapPanel {
+        if root.exit-waiting : SnapPanel {
             vertical-stretch: 0;
             VerticalLayout {
                 padding: 8px;
                 spacing: 4px;
                 Text {
-                    text: root.force-exit-available ? "截图推理尚未结束；其他任务停止后可强制退出。"
-                         : root.exit-waiting ? "正在等待任务安全结束，后台退出后热键与托盘将停止。"
-                                             : "确定退出后台服务？截图与 Xberg 将停止。";
+                    text: root.force-exit-available ? "截图推理仍未结束，可强制退出截图推理。"
+                         : root.exit-busy ? "正在等待秒启工具箱的窗口和后台任务安全结束。"
+                                          : "退出未完成，请查看详情并重试。";
                     color: Design.text;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
-                    if !root.exit-waiting : SnapButton { text: "取消"; clicked => { root.confirm-exit = false; } }
-                    if root.exit-waiting : SnapButton { text: "隐藏设置"; clicked => { root.close-requested(); } }
-                    if !root.exit-waiting : SnapButton {
-                        text: "确认退出"; destructive: true;
-                        clicked => { root.exit-service(); }
-                    }
+                    SnapButton { text: "隐藏设置"; clicked => { root.close-requested(); } }
                     if root.force-exit-available : SnapButton {
                         text: "强制退出"; destructive: true;
                         clicked => { root.force-exit-service(); }
@@ -408,7 +403,11 @@ export component SettingsWindow inherits SnapWindow {
         SnapDivider {}
         HorizontalLayout {
             spacing: 8px;
-            SnapButton { text: "退出后台服务"; clicked => { root.confirm-exit = true; } }
+            SnapButton {
+                text: "退出";
+                enabled: !root.exit-busy;
+                clicked => { root.exit-service(); }
+            }
             Rectangle { horizontal-stretch: 1; }
             SnapButton {
                 text: "保存设置";

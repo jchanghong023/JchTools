@@ -135,7 +135,7 @@ fn can_close(ui: &AppWindow, state: &RefCell<State>, clipboard_sending: bool) ->
 }
 
 fn begin_install(ui: &AppWindow, state: &RefCell<State>, clipboard_sending: bool) -> bool {
-    if ui.get_update_handoff() || ui.get_update_check_pending() {
+    if super::exit_paused() || ui.get_update_handoff() || ui.get_update_check_pending() {
         return false;
     }
     if !can_close(ui, state, clipboard_sending) {
@@ -202,7 +202,8 @@ pub(super) fn wire(
         let weak = ui.as_weak();
         ui.on_update_check(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_screen() != 1
+            if super::exit_paused()
+                || ui.get_screen() != 1
                 || ui.get_confirm_kind() != 0
                 || ui.get_update_view().working
                 || ui.get_update_check_pending()
@@ -266,6 +267,11 @@ pub(super) fn wire(
         let state = state.clone();
         ui.on_update_installer_started(move || {
             if let Some(ui) = weak.upgrade() {
+                if super::exit_stopping() {
+                    // 整应用协调负责退出；安装回调不能跳过仍在收尾的窗口任务。
+                    ui.set_update_handoff(false);
+                    return;
+                }
                 let sending = clipboard
                     .upgrade()
                     .is_some_and(|clipboard| clipboard.sending());

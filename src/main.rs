@@ -49,6 +49,34 @@ fn main() {
     }) {
         std::process::exit(2);
     }
+    #[cfg(windows)]
+    if matches!(
+        mode.as_deref().and_then(std::ffi::OsStr::to_str),
+        Some(
+            "--meeting-booking-service"
+                | "--scheduled-tasks-service"
+                | "--codeagent-service"
+                | "--system-pressure-service"
+        )
+    ) && !matches!(
+        std::env::args_os()
+            .nth(2)
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str),
+        Some("--stop" | "--stop-if-idle")
+    ) {
+        match jchtools_foundation::app_exit::register(false) {
+            Ok(true) => (),
+            Ok(false) => return,
+            Err(error) => {
+                rfd::MessageDialog::new()
+                    .set_title("秒启工具箱")
+                    .set_description(format!("无法建立安全退出通道：{error}"))
+                    .show();
+                return;
+            }
+        }
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--meeting-booking-service")) {
         run_background(
             || jchtools_meeting_booking::service(std::env::args().nth(2).as_deref()),

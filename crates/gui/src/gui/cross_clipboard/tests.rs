@@ -70,9 +70,24 @@ fn superseded_delivery_cannot_write() {
     drop(old);
     assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(
-        super::write_clipboard("旧内容", &cancel).unwrap_err(),
+        super::write_clipboard("旧内容", &cancel, &false.into()).unwrap_err(),
         "已取消接收"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn committed_exit_blocks_late_clipboard_write_even_with_uncancelled_token() {
+    with_gui(|app| {
+        let controller = wire(&app.ui, Err("隔离剪贴板配置".into()));
+        controller.stop_for_exit();
+        assert_eq!(
+            super::write_clipboard("迟到的转换结果", &false.into(), &controller.closed)
+                .unwrap_err(),
+            "已取消接收",
+        );
+    })
+    .unwrap();
 }
 
 // CC-02/03：保留加入时的文件字节；接收时追加标题造成的增长不受传输限额约束。

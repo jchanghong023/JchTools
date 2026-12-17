@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use serde_json::json;
 
 use super::{
-    lock, thread, Arc, Catalog, Config, Duration, Event, Fault, Instant, Job, Ledger, Mutex,
+    lock, thread, Arc, Catalog, Config, Duration, Event, Fault, Instant, Intake, Job, Ledger, Mutex,
     NaiveDate, NaiveDateTime, Node, Sample, Services, TimeDelta, Totals, Uuid, Value,
 };
 
@@ -177,6 +177,7 @@ fn cs14_unverified_claim_never_calls_business_gateway() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let calls = Arc::new(AtomicUsize::new(0));
     let mut fake = Fake::new();
@@ -222,6 +223,7 @@ fn cs14_catalog_generations_backoff_and_account_change_keep_only_current_proofs(
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let mut fake = Fake::new();
     let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -305,6 +307,7 @@ fn cs18_manual_can_test_cached_model_without_catalog_but_cancels_on_stop() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let mut fake = Fake::new();
     let (started, running) = mpsc::channel();
@@ -343,6 +346,7 @@ fn cs14_job_queued_before_reverification_cannot_use_new_account() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let fake = Fake::new();
     let generation = Uuid::new_v4();
@@ -376,6 +380,7 @@ fn cs14_removal_manual_supersession_and_disabling_cancel_automatic_verification(
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let fake = Fake::new();
     let original = catalog(&["A"]);
@@ -436,6 +441,7 @@ fn cs14_business_denial_revokes_only_its_proof_before_completion() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let mut fake = Fake::new();
     node.catalog(catalog(&["A", "B"]));
@@ -494,6 +500,7 @@ fn cs17_automatic_uses_one_slot_and_local_quota_but_manual_does_not_settle() {
         Uuid::new_v4(),
         Arc::clone(&ledger),
         config.clone(),
+        Intake::default(),
     ));
     let mut fake = Fake::new();
     fake.probe = Arc::new(|_, _, emit, _| {
@@ -553,6 +560,7 @@ fn cs05_old_connections_hold_slots_until_gateway_exits() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let old = Uuid::new_v4();
     let new = Uuid::new_v4();
@@ -603,6 +611,7 @@ fn cs06_late_401_reuses_same_result_even_with_unchanged_token_then_next_round_ca
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let generation = Uuid::new_v4();
     let rounds = Arc::new(AtomicUsize::new(0));
@@ -664,6 +673,7 @@ fn cs06_retry_rereads_the_token_published_by_immediate_sync() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let generation = Uuid::new_v4();
     let mut fake = Fake::new();
@@ -723,6 +733,7 @@ fn cs06_model_rejection_during_refresh_prevents_retry_with_revoked_proof() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let generation = Uuid::new_v4();
     let mut fake = Fake::new();
@@ -785,6 +796,7 @@ fn cs06_successful_refresh_keeps_slot_for_retry_before_next_probe() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let mut fake = Fake::new();
     node.catalog(catalog(&[&config.model, "B"]));
@@ -818,6 +830,7 @@ fn cs06_cancelled_waiter_does_not_abandon_another_waiters_refresh() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config(None),
+        Intake::default(),
     ));
     let recovery = Arc::clone(&lock(&node.state).recovery);
     let (check_tx, check_rx) = mpsc::channel();
@@ -849,6 +862,7 @@ fn cs06_late_waiter_can_adopt_a_refresh_before_it_observes_cancellation() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config(None),
+        Intake::default(),
     ));
     let recovery = Arc::clone(&lock(&node.state).recovery);
     let (started, ready) = mpsc::channel();
@@ -881,6 +895,7 @@ fn cs06_refused_refresh_notification_cannot_start_recovery_after_commit() {
         Uuid::new_v4(),
         Arc::new(Ledger::open(root.path()).unwrap()),
         config.clone(),
+        Intake::default(),
     ));
     let mut fake = Fake::new();
     fake.call = Arc::new(|_, emit, _| {
@@ -917,7 +932,12 @@ fn cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day() {
     let config = config(None);
     let ledger = Arc::new(Ledger::open(root.path()).unwrap());
     let id = Uuid::new_v4();
-    let node = Arc::new(Node::new(id, Arc::clone(&ledger), config.clone()));
+    let node = Arc::new(Node::new(
+        id,
+        Arc::clone(&ledger),
+        config.clone(),
+        Intake::default(),
+    ));
     let generation = Uuid::new_v4();
     let fake = Fake::new();
     verify(&node, &config, &fake);
@@ -982,6 +1002,7 @@ fn cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day() {
             daily_limit: Some(11),
             ..config.clone()
         },
+        Intake::default(),
     ));
     assert!(restarted.report_with(generation, &fake).advert.limited);
     let tomorrow = Fake {
@@ -1011,6 +1032,7 @@ fn cs17_inflight_usage_after_setting_limit_is_still_settled_on_attempt_day() {
         Uuid::new_v4(),
         Arc::clone(&ledger),
         config.clone(),
+        Intake::default(),
     ));
     let generation = Uuid::new_v4();
     let mut fake = Fake::new();

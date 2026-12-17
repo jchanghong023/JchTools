@@ -60,6 +60,8 @@ fn logged_file_dialog(
 }
 
 // 拆分自本文件的子模块：装配层按内聚边界分置，彼此经 `use super::*` 互访。
+#[cfg(windows)]
+mod app_exit;
 mod center_win;
 mod codeagent;
 mod codeagent_sharing;
@@ -120,6 +122,21 @@ use ui_state::{
     refresh_scope_notice, reload_after_failed, reset_tool_list, sync_ready_after_directory,
 };
 use wiring::{wire_sync, wire_task_lifecycle};
+
+#[cfg(windows)]
+use self::app_exit::stopping as exit_stopping;
+#[cfg(windows)]
+use jchtools_foundation::app_exit::paused as exit_paused;
+
+#[cfg(not(windows))]
+fn exit_paused() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn exit_stopping() -> bool {
+    false
+}
 
 #[cfg(test)]
 use self::{

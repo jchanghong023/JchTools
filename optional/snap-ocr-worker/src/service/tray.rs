@@ -106,13 +106,11 @@ fn cleanup_tray_state(hwnd: HWND, failure: Option<&str>) {
     STATE.with(|slot| {
         if let Some(mut state) = slot.borrow_mut().take() {
             stop_icon_retry(hwnd, &mut state);
-            // 与投递共用同一把锁：死亡之后不能再留下无人消费的控制请求。
-            let _ = state
+            // 保持与投递互斥，直到退出方确认托盘和热键都已经清理。
+            let mut queue = state
                 .queue
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            let _ = state.commands.send(Command::TrayStopped);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.active != 0 {
                 // SAFETY: state.active 是本线程成功注册的热键 ID；0 表示未注册。
                 unsafe { UnregisterHotKey(hwnd, state.active) };
@@ -124,6 +122,8 @@ fn cleanup_tray_state(hwnd: HWND, failure: Option<&str>) {
             // SAFETY: hwnd 与图标 ID 属于本线程创建的通知区图标；删除失败不影响
             // 其余句柄清理。
             notify(hwnd, None, &state.hotkey, NIM_DELETE);
+            let _ = queue.take();
+            let _ = state.commands.send(Command::TrayStopped);
             if let Some(reason) = failure {
                 let _ = state
                     .commands
@@ -478,7 +478,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     (1, "截图识别"),
                     (2, "设置"),
                     (3, "开机启动"),
-                    (4, "退出后台服务"),
+                    (4, "退出"),
                 ] {
                     let text = wide(title);
                     let flags = if id == 3 && autostart {
@@ -583,8 +583,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         Control::Stop(response) => {
                             let _ = crate::capture_win::cancel_selection();
                             // SAFETY: 仅按值传递本线程创建的窗口句柄。
-                            unsafe { DestroyWindow(hwnd) };
-                            let _ = response.send(());
+                            if unsafe { DestroyWindow(hwnd) } != 0 {
+                                let _ = response.send(());
+                            }
                             return 0;
                         }
                     }
@@ -706,11 +707,23 @@ impl TrayHandle {
         let (tx, _rx) = mpsc::sync_channel(1);
         let _ = self.send(Control::Replace(name, tx));
     }
-    pub(crate) fn stop(&self) {
+    pub(super) fn stop(&self) -> Result<(), String> {
         let _ = Self::cancel_selection();
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.send(Control::Stop(tx)).is_ok() {
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        if self.send(Control::Stop(tx)).is_ok()
+            && rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+        {
+            return Ok(());
+        }
+        if self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+        {
+            Ok(())
+        } else {
+            Err("通知区图标与截图热键尚未确认清理".into())
         }
     }
 }

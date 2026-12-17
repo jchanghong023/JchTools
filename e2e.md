@@ -15,6 +15,10 @@
    `acceptance.ps1 -WithGuiSmoke` / `-WithMarkdownAcceptance` 参数本身不创造授权，`MUST` 与 `-WithDesktopTests`（即本次用户明确授权）同时出现，脚本会拒绝单独传入。
 4. **软件渲染不等于无焦点隔离**：`SLINT_BACKEND=winit-software`（或 `sw`）仍是真实 winit 窗口，仍会激活焦点；只有第二节的无头后端不创建窗口。
 
+### 整应用退出（U-09、XB-23、O-16，须单独授权桌面）
+
+在隔离安装与状态目录记录各窗口、托盘图标、热键、进程路径、PID 和子进程。另开独立副本作对照。点主窗口 × 后确认后台仍可用，重开没有重复服务。分别在主窗口打开、已关闭时右键统一托盘选择「退出」：空闲不询问；有活动任务时先取消，确认原窗口与任务仍在，再次退出并确认，核对只提示一次、等待可见。确认本安装所属窗口、热键、托盘、所有服务和子进程消失，对照副本不受影响；重开仅一套后台，原登录启动选择未变。
+
 ## 二、Slint MCP 无头端到端
 
 启用根包 feature `mcp-server = ["gui", "slint/mcp", "jchtools-ui/mcp-debug-info"]` 后，JchTools 二进制内嵌 Slint MCP 服务器（`i-slint-backend-testing` 1.19.1 的 `mcp_server.rs`）。运行期由 `SLINT_MCP_PORT` 激活；首次显示窗口后 HTTP 服务监听 `127.0.0.1:<port>`。无头模式的全部交互注入进程内事件，不碰真实键鼠，但不替代真实桌面或真实窗口验收。

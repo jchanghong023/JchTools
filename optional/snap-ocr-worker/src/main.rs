@@ -16,6 +16,8 @@ fn main() {
             );
         }
         Some("--xberg-broker") => {
+            #[cfg(windows)]
+            require_start_allowed();
             // P-10：代理进程落盘诊断日志（IPC 与引擎生命周期的关键证据）。
             if let Some(guard) = xberg_settings::state_dir()
                 .ok()
@@ -49,6 +51,8 @@ fn main() {
             }
         }
         Some(flag @ ("--service" | "--service--autostart")) => {
+            #[cfg(windows)]
+            require_start_allowed();
             let autostart = flag == "--service--autostart";
             // P-10：初始化失败尝试用户级日志落点；均失败时 stderr 报告并继续服务。
             if let Some(guard) = xberg_settings::state_dir()
@@ -79,13 +83,27 @@ fn main() {
                 eprintln!("截图服务启动失败：{error}");
             }
             logging::flush_before_exit();
-            if served.is_err() {
-                std::process::exit(1);
+            match served {
+                Ok(Some(_guard)) => std::process::exit(0),
+                Ok(None) => {}
+                Err(_) => std::process::exit(1),
             }
         }
         _ => {
             eprintln!("请从秒启工具箱主界面启动截图服务");
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn require_start_allowed() {
+    match jchtools_foundation::app_exit::exiting() {
+        Ok(false) => {}
+        Ok(true) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("无法确认秒启工具箱是否正在退出：{error}");
+            std::process::exit(1);
         }
     }
 }
