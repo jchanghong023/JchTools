@@ -3111,6 +3111,13 @@
     },
     {
       "file": "crates/gui/src/gui/tests_snap.rs",
+      "name": "only_missing_pipe_during_snap_ping_is_expected",
+      "ignored": false,
+      "cfg": null,
+      "body": "d3882eeb47965025"
+    },
+    {
+      "file": "crates/gui/src/gui/tests_snap.rs",
       "name": "snap_asset_root_override_isolates_pipe_name",
       "ignored": false,
       "cfg": null,
@@ -4277,6 +4284,13 @@
       "ignored": false,
       "cfg": null,
       "body": "e5768cf777ca2aa3"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_redirect_failure_logs_reason_without_credentials",
+      "ignored": false,
+      "cfg": null,
+      "body": "f5dee47952175ad7"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
