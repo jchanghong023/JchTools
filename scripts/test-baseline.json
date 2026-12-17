@@ -4385,6 +4385,13 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_uniportal_sso_navigation_only",
+      "ignored": false,
+      "cfg": null,
+      "body": "d91ade3e49372848"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb07_history_and_crash_recovery",
       "ignored": false,
       "cfg": null,
