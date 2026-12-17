@@ -223,3 +223,49 @@ fn tls_errors_keep_the_specific_cause_and_stop() {
         assert!(failure_reason(&error).contains(expected));
     }
 }
+
+// P-09 / P-16：单次读限制也作用于 CONNECT、TLS 和响应头，不能提前截断阶段预算。
+#[test]
+fn update_read_limit_covers_connection_and_response_headers() {
+    let config = Download::new("https://example.invalid/", &SystemProxy::default())
+        .config(settings(Duration::from_secs(30)))
+        .unwrap();
+    let per_read = config.timeout_per_read().expect("大包下载保留停滞上限");
+    assert!(per_read >= config.timeouts().connect.unwrap());
+    assert!(per_read >= config.timeouts().recv_response.unwrap());
+    assert!(per_read <= Duration::from_secs(60));
+}
+
+// P-09 / P-10：同为单次读取超时，仅隧道建立前的代理故障允许回退直连。
+#[test]
+fn update_read_timeouts_distinguish_proxy_connect_from_tls() {
+    for established in [false, true] {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let (proxy, server) = loopback(move |mut stream| {
+            expect_anonymous_connect(&mut stream);
+            if established {
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .unwrap();
+                let mut hello = [0_u8; 1];
+                stream.read_exact(&mut hello).unwrap();
+                assert_eq!(hello[0], 22);
+            }
+            let _ = wait.recv_timeout(TEST_BUDGET);
+        });
+        let system = SystemProxy::from_registry_values(1, Some(&proxy.to_string()), None);
+        let error = Download::new("https://127.0.0.1:443/index", &system)
+            .request(settings(TEST_BUDGET).timeout_per_read(Some(Duration::from_millis(300))))
+            .unwrap()
+            .call()
+            .unwrap_err();
+        drop(done);
+        server.join().unwrap();
+        assert_eq!(proxy_connection_failed(&error), !established, "{error:?}");
+        let reason = failure_reason(&error);
+        assert!(
+            reason.contains(if established { "TLS" } else { "隧道" }),
+            "{reason}"
+        );
+    }
+}

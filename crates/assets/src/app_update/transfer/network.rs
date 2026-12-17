@@ -38,14 +38,17 @@ fn accept(response: Response<Body>) -> Result<Body, String> {
 }
 
 fn settings(body_budget: Duration) -> Settings {
-    // 显式指定代理或直连，避免继承进程环境代理。
+    // ureq 在整个连接、握手和响应头阶段也应用单次读取上限。
+    // 让各阶段预算先到期，同时保留安装包单次读取的停滞保护。
+    const CONNECT: Duration = Duration::from_secs(25);
+    const HEADERS: Duration = Duration::from_secs(30);
     Agent::config_builder()
         .https_only(true)
         .timeout_resolve(Some(Duration::from_secs(10)))
         // Windows 证书链验证本身可能等待 10 秒，给代理连接与握手保留时间。
-        .timeout_connect(Some(Duration::from_secs(25)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_per_read(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(CONNECT))
+        .timeout_recv_response(Some(HEADERS))
+        .timeout_per_read(Some(CONNECT.max(HEADERS)))
         .timeout_per_write(Some(Duration::from_secs(10)))
         .timeout_recv_body(Some(body_budget))
         .user_agent("JchTools-AppUpdate/1")

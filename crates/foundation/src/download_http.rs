@@ -4,10 +4,10 @@ use ureq::unversioned::{
     resolver::DefaultResolver,
     transport::{
         ConnectProxyConnector, ConnectionDetails, Connector, RustlsConnector, SocksConnector,
-        TcpConnector,
+        TcpConnector, Transport,
     },
 };
-use ureq::{Agent, Error};
+use ureq::{Agent, Error, Timeout};
 
 fn tls_config() -> TlsConfig {
     #[allow(deprecated)]
@@ -114,7 +114,9 @@ impl<'a> Download<'a> {
             let _scope = tracing::info_span!("download_http", request_id, attempt, route,
                 method = "GET", target = %crate::logging::safe_endpoint(self.url),
                 proxy_endpoint = self.endpoint().map(crate::logging::safe_endpoint),
-                trust = "platform", connect_timeout = ?timeouts.connect, read_timeout = ?timeouts.recv_body)
+                trust = "platform", resolve_timeout = ?timeouts.resolve, connect_timeout = ?timeouts.connect,
+                headers_timeout = ?timeouts.recv_response, body_timeout = ?timeouts.recv_body,
+                per_read_timeout = ?config.timeout_per_read(), per_write_timeout = ?config.timeout_per_write())
             .entered();
             tracing::info!(event = "download_request_started", "下载请求开始");
             let result = agent(config).get(self.url).call();
@@ -166,7 +168,7 @@ fn agent(config: ureq::config::Config) -> Agent {
         ().chain(SocksConnector::default())
             .chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default());
-    let connector = ConnectionStage(connection).chain(RustlsConnector::default());
+    let connector = ConnectionStage(connection).chain(HandshakeStage(RustlsConnector::default()));
     Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
@@ -174,17 +176,70 @@ fn agent(config: ureq::config::Config) -> Agent {
 struct ConnectionStage<C>(C);
 
 #[derive(Debug)]
-struct ConnectionFailure(Error);
+struct ConnectionFailure {
+    stage: SetupStage,
+    cause: Error,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SetupStage {
+    Socket,
+    Tunnel,
+    Tls,
+}
+
+impl SetupStage {
+    fn description(&self) -> &'static str {
+        match self {
+            Self::Socket => "建立网络连接",
+            Self::Tunnel => "建立代理隧道",
+            Self::Tls => "TLS 握手",
+        }
+    }
+}
 
 impl std::fmt::Display for ConnectionFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("连接阶段失败")
+        write!(formatter, "{}失败", self.stage.description())
     }
 }
 
 impl std::error::Error for ConnectionFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.cause)
+    }
+}
+
+// 在实际握手处标记超时，不能仅按 Timeout::Connect 判断是否允许直连。
+#[derive(Debug)]
+struct HandshakeStage(RustlsConnector);
+
+impl<T: Transport> Connector<T> for HandshakeStage {
+    type Out = <RustlsConnector as Connector<T>>::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<T>,
+    ) -> Result<Option<Self::Out>, Error> {
+        if !details.needs_tls() {
+            return self.0.connect(details, chained);
+        }
+        let started = std::time::Instant::now();
+        let result = self.0.connect(details, chained);
+        tracing::info!(
+            event = "download_tls_finished",
+            success = result.is_ok(),
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            "TLS 握手结束"
+        );
+        result.map_err(|cause| match cause {
+            Error::Timeout(_) => Error::Other(Box::new(ConnectionFailure {
+                stage: SetupStage::Tls,
+                cause,
+            })),
+            _ => cause,
+        })
     }
 }
 
@@ -196,6 +251,8 @@ impl<C: Connector> Connector for ConnectionStage<C> {
         details: &ConnectionDetails<'_>,
         chained: Option<()>,
     ) -> Result<Option<Self::Out>, Error> {
+        let started = std::time::Instant::now();
+        let via_proxy = details.config.proxy().is_some();
         let mut result = self.0.connect(details, chained);
         if let Err(Error::ConnectProxyFailed(reason)) = &result {
             if let Some(status @ 502..=504) = connect_status(reason) {
@@ -216,9 +273,19 @@ impl<C: Connector> Connector for ConnectionStage<C> {
                 );
             }
         }
+        let stage = if via_proxy {
+            SetupStage::Tunnel
+        } else {
+            SetupStage::Socket
+        };
+        tracing::info!(event = "download_connection_finished", stage = ?stage, success = result.is_ok(),
+            elapsed_ms = crate::logging::elapsed_ms(started), "网络连接阶段结束");
         result.map_err(|error| {
-            if matches!(error, Error::Io(_) | Error::Timeout(ureq::Timeout::Connect)) {
-                Error::Other(Box::new(ConnectionFailure(error)))
+            if matches!(error, Error::Io(_) | Error::Timeout(_)) {
+                Error::Other(Box::new(ConnectionFailure {
+                    stage,
+                    cause: error,
+                }))
             } else {
                 error
             }
@@ -230,7 +297,9 @@ impl<C: Connector> Connector for ConnectionStage<C> {
 pub fn proxy_connection_failed(error: &Error) -> bool {
     match error {
         Error::HostNotFound | Error::ConnectionFailed | Error::ConnectProxyFailed(_) => true,
-        Error::Other(error) => error.is::<ConnectionFailure>(),
+        Error::Other(error) => error
+            .downcast_ref::<ConnectionFailure>()
+            .is_some_and(|failure| failure.stage != SetupStage::Tls),
         _ => false,
     }
 }
@@ -258,12 +327,15 @@ pub fn tls_failed(error: &Error) -> bool {
 
 #[must_use]
 pub fn failure_reason(error: &Error) -> String {
-    let error = match error {
-        Error::Other(inner) => inner
-            .downcast_ref::<ConnectionFailure>()
-            .map_or(error, |e| &e.0),
-        _ => error,
-    };
+    if let Error::Other(inner) = error {
+        if let Some(failure) = inner.downcast_ref::<ConnectionFailure>() {
+            return format!(
+                "{}失败：{}",
+                failure.stage.description(),
+                failure_reason(&failure.cause)
+            );
+        }
+    }
     match error {
         Error::Rustls(tls) => tls_reason(tls),
         Error::Tls(_) | Error::TlsRequired => "HTTPS 证书或握手验证失败".into(),
@@ -280,6 +352,12 @@ pub fn failure_reason(error: &Error) -> String {
             }
         }
         Error::HostNotFound => "找不到主机地址".into(),
+        Error::Timeout(Timeout::PerRead) => "单次读取超时".into(),
+        Error::Timeout(Timeout::PerWrite) => "单次写入超时".into(),
+        Error::Timeout(Timeout::Connect) => "连接时间已耗尽".into(),
+        Error::Timeout(Timeout::Resolve) => "解析主机地址超时".into(),
+        Error::Timeout(Timeout::RecvResponse) => "等待 HTTP 响应头超时".into(),
+        Error::Timeout(Timeout::RecvBody) => "读取响应体超时".into(),
         Error::Timeout(stage) => format!("网络超时（{stage}）"),
         Error::ConnectProxyFailed(reason) => match connect_status(reason) {
             Some(407) => "代理要求身份验证（HTTP 407）".into(),
