@@ -1,5 +1,37 @@
 use super::{settings, test_local, transport, Config};
 
+// CS-14：模拟旧版自建列表及绕过 GUI 的本地保存。
+#[test]
+fn cs14_non_center_cannot_publish_a_private_catalog() {
+    let root = tempfile::tempdir().unwrap();
+    let db = settings::open(root.path()).unwrap();
+    let private = Config {
+        models: vec!["private".into()],
+        model: "private".into(),
+        selected_model: "private".into(),
+        capacity: 7,
+        ..Config::default()
+    };
+    db.execute(
+        "INSERT INTO settings VALUES('config',?1)",
+        [serde_json::to_string(&private).unwrap()],
+    )
+    .unwrap();
+    let forged = Config {
+        models: vec!["injected".into()],
+        model: "injected".into(),
+        selected_model: "injected".into(),
+        ..private.clone()
+    };
+    assert!(
+        settings::apply(&db, &forged, settings::Section::All, false).is_err(),
+        "普通节点越权保存目录"
+    );
+    let local = settings::stored_for(&db, false).unwrap();
+    assert!(local.models.is_empty() && local.model.is_empty());
+    assert_eq!(local.capacity, 7);
+}
+
 #[test]
 fn cs01_cs10_cs14_settings_keep_fixed_center_and_independent_model_selection() {
     let root = tempfile::tempdir().unwrap();
@@ -9,7 +41,7 @@ fn cs01_cs10_cs14_settings_keep_fixed_center_and_independent_model_selection() {
         [],
     )
     .unwrap();
-    let initial = settings::stored(&c).unwrap();
+    let initial = settings::stored_for(&c, true).unwrap();
     assert!(!initial.sharing);
     assert_eq!(initial.base_url(), "http://10.242.201.214:8317/v1");
     assert_eq!(initial.model, "deepseek-v4.1-flash-1017");
@@ -20,13 +52,13 @@ fn cs01_cs10_cs14_settings_keep_fixed_center_and_independent_model_selection() {
         ..initial.clone()
     };
     cfg.validate().unwrap();
-    settings::persist(&c, &cfg).unwrap();
+    settings::apply(&c, &cfg, settings::Section::All, true).unwrap();
     assert_eq!(
-        settings::stored(&c).unwrap().base_url(),
+        settings::stored_for(&c, true).unwrap().base_url(),
         "http://10.242.201.214:8317/v1"
     );
-    assert_eq!(settings::stored(&c).unwrap().model, "a");
-    assert_eq!(settings::stored(&c).unwrap().selected_model, "A");
+    assert_eq!(settings::stored_for(&c, true).unwrap().model, "a");
+    assert_eq!(settings::stored_for(&c, true).unwrap().selected_model, "A");
     let mut deleted = cfg.clone();
     deleted.models.remove(0);
     deleted.validate().unwrap();
@@ -45,9 +77,9 @@ fn cs01_cs10_cs14_settings_keep_fixed_center_and_independent_model_selection() {
     let mut invalid = cfg.clone();
     invalid.daily_limit = Some(0);
     assert!(invalid.validate().is_err());
-    assert_eq!(settings::stored(&c).unwrap(), cfg);
-    settings::persist(&c, &initial).unwrap();
-    assert_eq!(settings::stored(&c).unwrap(), initial);
+    assert_eq!(settings::stored_for(&c, true).unwrap(), cfg);
+    settings::apply(&c, &initial, settings::Section::All, true).unwrap();
+    assert_eq!(settings::stored_for(&c, true).unwrap(), initial);
     assert_eq!(
         c.query_row(
             "SELECT count(*) FROM settings WHERE k='acp_http_config'",
@@ -89,12 +121,70 @@ fn cs08_cs10_upgrade_ignores_old_address_and_preserves_node_and_settings() {
     )
     .unwrap();
     settings::initialize(&c).unwrap();
-    assert_eq!(settings::stored(&c).unwrap(), cfg);
+    assert_eq!(settings::stored_for(&c, true).unwrap(), cfg);
     assert_eq!(settings::node_id(&c).unwrap(), id);
     assert_eq!(
-        settings::stored(&c).unwrap().base_url(),
+        settings::stored_for(&c, true).unwrap().base_url(),
         "http://10.242.201.214:8317/v1"
     );
+}
+
+#[test]
+fn cs14_catalog_lifetime_selection_and_stale_health_response() {
+    use super::{settings::Section, Catalog};
+    let root = tempfile::tempdir().unwrap();
+    let c = settings::open(root.path()).unwrap();
+    let mut cfg = Config {
+        model: "A".into(),
+        models: vec!["A".into(), "B".into()],
+        selected_model: "B".into(),
+        ..Config::default()
+    };
+    settings::apply(&c, &cfg, Section::All, true).unwrap();
+    let original = Catalog::default().updated(&cfg);
+    assert!(settings::stored_for(&c, false).unwrap().models.is_empty());
+    settings::cache(&c, &original, true).unwrap();
+    assert_eq!(settings::ws_revision(&c), 1);
+    cfg.models.reverse();
+    cfg.models.push("C".into());
+    let added = original.updated(&cfg);
+    assert_eq!(added.versions["A"], original.versions["A"]);
+    assert_eq!(added.versions["B"], original.versions["B"]);
+    settings::cache(&c, &added, false).unwrap();
+    assert_eq!(settings::stored_for(&c, false).unwrap().selected_model, "B");
+    // 较早的 WS 帧晚于健康查询到达，不能回滚新增项。
+    assert!(settings::cache(&c, &original, true).is_err());
+    assert_eq!(settings::ws_revision(&c), 1);
+    assert_eq!(
+        settings::stored_for(&c, false).unwrap().models,
+        added.models
+    );
+    cfg.models.remove(0);
+    let removed = added.updated(&cfg);
+    settings::cache(&c, &removed, true).unwrap();
+    assert!(settings::cache(&c, &original, false).is_err());
+    let local = settings::stored_for(&c, false).unwrap();
+    assert_eq!(local.selected_model, "A");
+    assert!(settings::changed(&c));
+    cfg.models.push("B".into());
+    let restored = removed.updated(&cfg);
+    assert_ne!(restored.versions["B"], original.versions["B"]);
+    settings::cache(&c, &restored, true).unwrap();
+    let mut stale = local;
+    stale.capacity = 8;
+    let (saved, _) = settings::apply(&c, &stale, Section::Preferences, false).unwrap();
+    assert_eq!(saved.models, cfg.models);
+    assert_eq!(saved.capacity, 8);
+    assert_eq!(saved.selected_model, "A");
+    assert_eq!(
+        settings::stored_for(&c, true).unwrap().models,
+        original.models
+    );
+    assert!(settings::apply(&c, &saved, Section::Catalog, false).is_err());
+    let mut invalid = restored;
+    invalid.versions.clear();
+    assert!(settings::cache(&c, &invalid, true).is_err());
+    assert_eq!(settings::stored_for(&c, false).unwrap(), saved);
 }
 
 #[test]

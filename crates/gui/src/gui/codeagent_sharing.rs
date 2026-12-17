@@ -53,36 +53,46 @@ enum Reply {
     Accounts(u64, GuiResult<accounts::Response>),
     Config(GuiResult<Config>, Option<SaveKind>),
     Shared(GuiResult<Config>),
-    Monitor(u64, GuiResult<Monitor>),
+    Monitor(u64, GuiResult<Monitor>, Option<Config>, bool),
     Nodes(u64, GuiResult<NodeReport>),
     Usage(u64, GuiResult<Snapshot>),
-    Test(Query, u64, GuiResult<String>),
+    Center(u64, GuiResult<String>, Option<Config>),
+    Local(u64, GuiResult<String>),
 }
 
 fn execute(command: Command) -> Reply {
     match command {
         Command::Accounts(version, job) => Reply::Accounts(version, job.execute()),
         Command::Load => Reply::Config(sharing::load(), None),
-        Command::Monitor(version) => Reply::Monitor(version, sharing::monitor()),
-        Command::Save(mut config, kind) => Reply::Config(
-            config
-                .validate()
-                .and_then(|()| sharing::save(&config))
-                .map(|()| config),
-            Some(kind),
+        Command::Monitor(version) => Reply::Monitor(
+            version,
+            sharing::monitor(),
+            sharing::load().ok(),
+            sharing::is_center(),
         ),
-        Command::Share(config) => Reply::Shared(sharing::save(&config).map(|()| config)),
+        Command::Save(config, kind) => {
+            let saved = match kind {
+                SaveKind::Models => sharing::save_catalog(&config),
+                SaveKind::Limits | SaveKind::Selection => sharing::save_preferences(&config),
+            };
+            Reply::Config(saved.and_then(|()| sharing::load()), Some(kind))
+        }
+        Command::Share(config) => {
+            Reply::Shared(sharing::save_preferences(&config).and_then(|()| sharing::load()))
+        }
         Command::Query(Query::Nodes, version, config) => {
             Reply::Nodes(version, sharing::node_report(&config))
         }
         Command::Query(Query::Usage, version, config) => {
             Reply::Usage(version, sharing::usage(&config))
         }
-        Command::Query(query @ Query::Center, version, config) => {
-            Reply::Test(query, version, sharing::test_center(&config))
+        Command::Query(Query::Center, version, config) => {
+            let (result, synced) = sharing::test_center_with_sync(&config);
+            let synced_config = if synced { sharing::load().ok() } else { None };
+            Reply::Center(version, result, synced_config)
         }
-        Command::Query(query @ Query::Local, version, config) => {
-            Reply::Test(query, version, sharing::test_local(&config))
+        Command::Query(Query::Local, version, config) => {
+            Reply::Local(version, sharing::test_local(&config))
         }
     }
 }
@@ -99,6 +109,8 @@ pub(super) struct SharingUi {
     remote: Option<NodeReport>,
     report_revision: u64,
     probe_revision: u64,
+    catalog_ws_revision: u64,
+    probe_ws_revision: u64,
     monitor_revision: u64,
     pending_monitor: bool,
     polled: Option<Instant>,
@@ -124,6 +136,8 @@ impl Default for SharingUi {
             report_revision: 0,
             remote: None,
             probe_revision: 0,
+            catalog_ws_revision: 0,
+            probe_ws_revision: 0,
             monitor_revision: 0,
             pending_monitor: false,
             polled: None,
@@ -198,13 +212,18 @@ impl SharingUi {
                 );
                 self.report_revision
             }
-            Query::Center if !view.get_center_test_busy() => {
+            Query::Center if !view.get_center_test_busy() && !view.get_busy() => {
+                self.probe_ws_revision = self.catalog_ws_revision;
                 view.set_center_test_busy(true);
                 view.set_center_test_failed(false);
                 view.set_center_test("".into());
                 self.probe_revision
             }
-            Query::Local if !view.get_local_test_busy() => {
+            Query::Local
+                if !view.get_local_test_busy()
+                    && !view.get_busy()
+                    && !view.get_model().is_empty() =>
+            {
                 view.set_local_test_busy(true);
                 view.set_local_test_failed(false);
                 view.set_local_test("正在测试本机 CodeAgent…".into());
@@ -212,11 +231,36 @@ impl SharingUi {
             }
             _ => return,
         };
-        let mut config = config.clone();
-        if matches!(query, Query::Center | Query::Local) && !config.selected_model.is_empty() {
-            config.model.clone_from(&config.selected_model);
+        self.send(Command::Query(query, version, config.clone()));
+    }
+
+    fn model_changed(&mut self, view: &CodeAgentSharing<'_>, old: &str) {
+        if old != view.get_model().as_str() {
+            self.probe_revision += 1;
+            view.set_center_test_busy(false);
+            view.set_local_test_busy(false);
+            view.set_center_test("".into());
+            view.set_local_test("".into());
+            view.set_center_test_failed(false);
+            view.set_local_test_failed(false);
         }
-        self.send(Command::Query(query, version, config));
+    }
+
+    fn sync_catalog(&mut self, view: &CodeAgentSharing<'_>, config: Config) {
+        let Some(current) = &mut self.config else {
+            return;
+        };
+        if current.models != config.models
+            || current.model != config.model
+            || current.selected_model != config.selected_model
+        {
+            current.models = config.models;
+            current.model = config.model;
+            current.selected_model = config.selected_model;
+            let old = view.get_model();
+            editor::present_catalog(view, current);
+            self.model_changed(view, &old);
+        }
     }
 
     fn saved(
@@ -235,18 +279,15 @@ impl SharingUi {
                 return;
             }
         };
-        if !toggle {
-            let old = view.get_model();
+        let old = view.get_model();
+        if toggle {
+            editor::present_catalog(view, &config);
+        } else {
             editor::present(view, &config, kind);
-            if old != view.get_model() {
-                self.probe_revision += 1;
-                view.set_center_test_busy(false);
-                view.set_local_test_busy(false);
-                view.set_center_test("".into());
-                view.set_local_test("".into());
-                view.set_center_test_failed(false);
-                view.set_local_test_failed(false);
-            }
+        }
+        self.model_changed(view, &old);
+        if matches!(kind, Some(SaveKind::Selection)) {
+            view.set_catalog_changed(false);
         }
         view.set_base_url(config.base_url().into());
         view.set_slots_local(config.capacity.to_string().into());
@@ -287,6 +328,19 @@ impl SharingUi {
             return;
         };
         view.set_center_running(self.monitor.as_ref().is_some_and(|m| m.center));
+        view.set_center_issue(
+            self.monitor
+                .as_ref()
+                .map_or("", |m| {
+                    if m.center {
+                        ""
+                    } else {
+                        m.center_status.as_str()
+                    }
+                })
+                .into(),
+        );
+        editor::present_states(view, config, self.monitor.as_ref());
         let Some(m) = &self.monitor else {
             view.set_today("—".into());
             view.set_active("—".into());
@@ -345,7 +399,7 @@ impl SharingUi {
             } else if !config.sharing && m.today == 0 {
                 "开启后开始统计"
             } else {
-                "今日贡献"
+                "含自动验证用量"
             }
             .into(),
         );
@@ -375,13 +429,26 @@ impl SharingUi {
             }
             Reply::Config(result, kind) => self.saved(view, result, kind, false),
             Reply::Shared(result) => self.saved(view, result, None, true),
-            Reply::Monitor(version, result) => {
+            Reply::Monitor(version, result, config, center) => {
                 self.pending_monitor = false;
                 if version != self.monitor_revision {
                     return;
                 }
+                editor::present_role(view, center);
+                if let Some(config) = config {
+                    let ws_revision = result.as_ref().map_or(0, |m| m.catalog_ws_revision);
+                    if !center && ws_revision > self.catalog_ws_revision {
+                        self.catalog_ws_revision = ws_revision;
+                        self.sync_catalog(view, config);
+                        view.set_catalog_stale(false);
+                    } else if !view.get_center_test_busy() {
+                        // 主动测试写入的快照由它的结果回包上屏，避免提前使同一次测试失效。
+                        self.sync_catalog(view, config);
+                    }
+                }
                 match result {
                     Ok(m) => {
+                        view.set_catalog_changed(m.catalog_changed);
                         if self.tab == 1 && (m.center || !m.center_status.is_empty()) {
                             if view.get_nodes_busy() {
                                 self.report_revision += 1;
@@ -454,21 +521,32 @@ impl SharingUi {
                     }
                 }
             }
-            Reply::Test(query, version, result) if version == self.probe_revision => {
+            Reply::Center(version, result, config) if version == self.probe_revision => {
+                // 使测试完成前启动的本机快照读取失效，避免回退至旧目录。
+                self.monitor_revision += 1;
+                self.polled = None;
+                // 后到的健康查询仍可报告连通性，但不能覆盖更新的 WS 快照或将它标为过期。
+                if self.catalog_ws_revision == self.probe_ws_revision {
+                    view.set_catalog_stale(config.is_none());
+                    if let Some(config) = config {
+                        self.sync_catalog(view, config);
+                        self.present_home(view, "");
+                    }
+                }
+                view.set_center_test_busy(false);
+                view.set_center_test_failed(result.is_err());
+                view.set_center_test(result.unwrap_or_else(|e| e).into());
+            }
+            Reply::Local(version, result) if version == self.probe_revision => {
+                self.polled = None;
                 let failed = result.is_err();
                 let text: SharedString = result.unwrap_or_else(|e| e).into();
-                if matches!(query, Query::Local) {
-                    view.set_local_test_busy(false);
-                    view.set_local_test_failed(failed);
-                    if self.active && !failed && matches!(view.get_tab(), 0 | 4) {
-                        view.set_toast(text.clone());
-                    }
-                    view.set_local_test(text);
-                } else {
-                    view.set_center_test_busy(false);
-                    view.set_center_test_failed(failed);
-                    view.set_center_test(text);
+                view.set_local_test_busy(false);
+                view.set_local_test_failed(failed);
+                if self.active && !failed && matches!(view.get_tab(), 0 | 4) {
+                    view.set_toast(text.clone());
                 }
+                view.set_local_test(text);
             }
             _ => {} // 旧页签和旧模型的迟到响应不能覆盖当前结果。
         }

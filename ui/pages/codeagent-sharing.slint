@@ -65,8 +65,12 @@ export global CodeAgentSharing {
     in-out property <string> base-url: "正在读取…";
     in-out property <string> model;
     in-out property <[string]> models;
-    in-out property <int> selected-index;
-    in-out property <int> default-index;
+    in-out property <[string]> model-states;
+    in-out property <bool> is-center;
+    in-out property <bool> catalog-changed;
+    in-out property <bool> catalog-stale;
+    in-out property <int> selected-index: -1;
+    in-out property <int> default-index: -1;
     in-out property <int> edit-index: -1;
     in-out property <string> edit-model;
     in-out property <string> new-model;
@@ -93,6 +97,7 @@ export global CodeAgentSharing {
     in-out property <string> daily-limit: "—";
     in-out property <string> remaining;
     in-out property <bool> center-running;
+    in-out property <string> center-issue;
     in-out property <bool> center-test-busy;
     in-out property <bool> local-test-busy;
     in-out property <string> center-test;

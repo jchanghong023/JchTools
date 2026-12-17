@@ -1,7 +1,7 @@
 //! 固定中心只在本机持有目标地址时启动。网络故障不能中止凭据维护。
 use super::{
-    day, http, node, scheduler, settings, wire, Config, Endpoint, Event, Fault, Job, Ledger,
-    Monitor, Runtime, Uuid,
+    day, http, node, scheduler, settings, wire, Catalog, Config, Endpoint, Event, Fault, Job,
+    Ledger, Monitor, Runtime, Uuid,
 };
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ pub(crate) fn start(root: PathBuf) -> Service {
 
 fn start_with(
     root: PathBuf,
-    center_target: impl FnOnce() -> Option<(&'static str, u16)> + Send + 'static,
+    center_target: impl FnMut() -> Option<(&'static str, u16)> + Send + 'static,
 ) -> Service {
     let quit = Arc::new(AtomicBool::new(false));
     let stop = quit.clone();
@@ -48,13 +48,53 @@ impl Drop for Service {
 impl Runtime {
     fn new(root: &Path, config: Config, id: Uuid) -> Result<Self, String> {
         let ledger = Arc::new(Ledger::open(root)?);
+        let catalog = Catalog::default().updated(&config);
+        let pool = scheduler::Pool::new(ledger.clone());
+        pool.set_catalog(&catalog);
         Ok(Self {
+            receipts: Arc::default(),
+            local_publication: Mutex::default(),
+            root: root.to_owned(),
+            catalog: RwLock::new(Arc::new(catalog)),
             node: Arc::new(node::Node::new(id, ledger.clone(), config.clone())),
-            pool: scheduler::Pool::new(ledger.clone()),
+            pool,
             config: RwLock::new(config),
             ledger,
             stopped: AtomicBool::new(false),
         })
+    }
+
+    // 本机完成通知和周期心跳共用发布顺序，避免旧负载、额度覆盖新状态。
+    fn publish_local(&self, generation: Uuid) -> bool {
+        let _guard = self
+            .local_publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.pool.report(generation, self.node.report(generation))
+    }
+
+    fn publish_catalog(&self, catalog: Catalog) {
+        let mut current = self
+            .catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if **current != catalog {
+            self.pool.set_catalog(&catalog);
+            *current = Arc::new(catalog);
+        }
+    }
+
+    pub(super) fn receive_catalog(&self, catalog: Arc<Catalog>) -> Result<(), String> {
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !config.sharing || self.stopped.load(Ordering::Acquire) {
+            return Err("共享已关闭".into());
+        }
+        settings::cache(&settings::open(&self.root)?, &catalog, true)?;
+        self.node.catalog(catalog);
+        Ok(())
     }
 }
 struct Role {
@@ -106,10 +146,23 @@ impl Endpoint for LocalEndpoint {
         emit: &mut dyn FnMut(Event) -> bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Fault> {
-        let result = self.endpoint.execute(job, emit, cancel);
-        if let Some(rt) = self.runtime.upgrade() {
-            rt.pool
-                .heartbeat(self.generation, rt.node.advert(self.generation));
+        let report = || {
+            if let Some(rt) = self.runtime.upgrade() {
+                rt.publish_local(self.generation);
+            }
+        };
+        let result = self.endpoint.execute(
+            job,
+            &mut |event| {
+                if matches!(event, Event::Finished(..)) {
+                    report();
+                }
+                emit(event)
+            },
+            cancel,
+        );
+        if result.is_err() {
+            report();
         }
         result
     }
@@ -181,7 +234,7 @@ impl Roles {
             "未共享"
         } else if let Some(center) = &self.center {
             let generation = Uuid::new_v4();
-            let advert = self.rt.node.advert(generation);
+            let advert = self.rt.node.report(generation).advert;
             let id = advert.id;
             // 双机集成测试共用回环监听，给中心本机单独的节点地址。
             let ip = center.host;
@@ -199,6 +252,8 @@ impl Roles {
                 }),
             ) {
                 self.local = Some((id, generation));
+                self.rt.node.catalog(self.rt.catalog());
+                self.rt.publish_local(generation);
                 "已接入本机中心"
             } else {
                 self.local_retry = Some(Instant::now() + wire::occupied_delay());
@@ -218,26 +273,61 @@ impl Roles {
         };
         self.node_status = Arc::new(Mutex::new(status.into()));
     }
-    fn change(&mut self, c: &rusqlite::Connection, mut next: Config) -> Result<(), String> {
-        next.validate()?;
-        settings::persist(c, &next)?;
-        let rejoin = next.sharing
-            != self
-                .rt
-                .config
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .sharing;
-        if rejoin {
-            self.detach();
+    fn recheck(
+        &mut self,
+        c: &rusqlite::Connection,
+        target: Option<(&'static str, u16)>,
+    ) -> Result<(), String> {
+        if self.center.is_some() == target.is_some() {
+            return Ok(());
+        }
+        self.detach();
+        self.rt.node.catalog(Arc::default());
+        self.center = None;
+        self.center_status.clear();
+        let config = settings::stored_for(c, target.is_some())?;
+        self.rt.node.update(config.clone());
+        if let Some(target) = target {
+            self.rt
+                .publish_catalog(settings::center_catalog(c, &config)?);
+            self.start_center(target);
         }
         *self
             .rt
             .config
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next.clone();
-        self.rt.node.update(next);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+        self.share();
+        Ok(())
+    }
+
+    fn change(
+        &mut self,
+        c: &rusqlite::Connection,
+        config: &Config,
+        section: settings::Section,
+    ) -> Result<(), String> {
+        let target = settings::local_center_target();
+        let center = target.is_some();
+        if !center {
+            self.recheck(c, target)?;
+        }
+        let (next, catalog) = settings::apply(c, config, section, center)?;
+        let rejoin = next.sharing != self.rt.config().sharing;
+        self.rt.node.update(next.clone());
+        if let Some(catalog) = catalog {
+            self.rt.publish_catalog(catalog);
+            if self.local.is_some() && next.sharing {
+                self.rt.node.catalog(self.rt.catalog());
+            }
+        }
+        *self
+            .rt
+            .config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
         if rejoin {
+            self.detach();
             self.share();
             tracing::info!(event = "sharing_role_updated", "本机共享状态已更新");
         } else {
@@ -246,6 +336,9 @@ impl Roles {
         Ok(())
     }
     fn tick(&mut self) {
+        if self.local.is_some() || self.remote.is_some() {
+            self.rt.node.drive();
+        }
         if self.center.as_ref().is_some_and(|c| c.role.ended()) {
             self.detach();
             self.center = None;
@@ -261,11 +354,7 @@ impl Roles {
             self.local_retry = None;
             self.share();
         } else if let Some((_, generation)) = self.local {
-            if !self
-                .rt
-                .pool
-                .heartbeat(generation, self.rt.node.advert(generation))
-            {
+            if !self.rt.publish_local(generation) {
                 self.detach();
                 self.share();
             }
@@ -291,6 +380,9 @@ impl Roles {
             center: self.center.is_some(),
             center_status: self.center_status.clone(),
             node_status,
+            model_states: self.rt.node.states(),
+            catalog_changed: false,
+            catalog_ws_revision: 0,
             active: self.rt.node.active(),
             refreshing: self.rt.node.refreshing(),
             today,
@@ -303,6 +395,9 @@ impl Roles {
 impl Drop for Roles {
     fn drop(&mut self) {
         self.rt.stopped.store(true, Ordering::Release);
+        let mut config = self.rt.config();
+        config.sharing = false;
+        self.rt.node.update(config);
         self.detach();
         self.center = None;
         // 旧代调用可跨重连运行，但后台维护退出前须等实际调用和按需刷新释放。
@@ -322,13 +417,14 @@ impl Drop for Roles {
 fn run(
     root: &Path,
     stop: &AtomicBool,
-    center_target: impl FnOnce() -> Option<(&'static str, u16)>,
+    mut center_target: impl FnMut() -> Option<(&'static str, u16)>,
 ) -> Result<(), String> {
     let c = settings::open(root)?;
     let instance = settings::initialize(&c)?;
+    let center = center_target();
     let rt = Arc::new(Runtime::new(
         root,
-        settings::stored(&c)?,
+        settings::stored_for(&c, center.is_some())?,
         settings::node_id(&c)?,
     )?);
     let mut roles = Roles {
@@ -340,35 +436,81 @@ fn run(
         node_status: Arc::default(),
         center_status: String::new(),
     };
-    let center = center_target();
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
     if let Some(target) = center {
+        roles
+            .rt
+            .publish_catalog(settings::center_catalog(&c, &roles.rt.config())?);
         roles.start_center(target);
     }
     roles.share();
     let mut report = Instant::now();
+    let mut address_check = Instant::now() + Duration::from_secs(5);
     let mut receipt = None;
+    let mut probe: Option<(i64, JoinHandle<Result<(), Fault>>)> = None;
     while !stop.load(Ordering::Acquire) {
+        if Instant::now() >= address_check {
+            address_check = Instant::now() + Duration::from_secs(5);
+            let target = center_target();
+            if (target.is_none() || roles.center_status.is_empty())
+                && roles.center.is_some() != target.is_some()
+            {
+                if let Err(reason) = roles.recheck(&c, target) {
+                    tracing::warn!(event="sharing_address_check_failed", %reason, "中心角色更新失败");
+                }
+                report = Instant::now();
+            }
+        }
         roles.tick();
         // 操作只执行一次。状态写入或回执暂时失败不能关闭已在工作的角色。
+        if receipt.is_none() && probe.as_ref().is_some_and(|(_, work)| work.is_finished()) {
+            if let Some((id, work)) = probe.take() {
+                let result = work.join().unwrap_or(Err(Fault::Broken));
+                receipt = Some((id, result.err().map_or("", Fault::message).to_owned()));
+                report = Instant::now();
+            }
+        }
         if receipt.is_none() {
             if let Ok(Some((id, action))) = settings::pending(&c, &instance) {
                 let result = match action {
-                    settings::Control::Save(config) => roles.change(&c, config),
-                    settings::Control::RecheckAddress => {
-                        if roles.center.is_none() {
-                            if let Some(target) = settings::local_center_target() {
-                                roles.start_center(target);
-                                if roles.center.is_some() {
-                                    roles.detach();
-                                    roles.share();
+                    settings::Control::Save(config) => {
+                        roles.change(&c, &config, settings::Section::All)
+                    }
+                    settings::Control::Update(config, section) => {
+                        roles.change(&c, &config, section)
+                    }
+                    settings::Control::Probe(model, request_id) => {
+                        if probe.is_some() {
+                            Err("本机测试正在进行".into())
+                        } else if !settings::stored(&c)
+                            .is_ok_and(|cfg| cfg.sharing && cfg.models.contains(&model))
+                        {
+                            Err("共享状态或模型目录已变化，请重新测试".into())
+                        } else if settings::claim_probe(&c, id).is_err() {
+                            Err("无法登记本机测试".into())
+                        } else {
+                            let node = roles.rt.node.clone();
+                            match thread::Builder::new()
+                                .name("sharing-manual".into())
+                                .spawn(move || {
+                                    let _span = tracing::info_span!("sharing_manual", %request_id).entered();
+                                    tracing::info!(event = "sharing_manual_started", %request_id, "后台开始本机测试");
+                                    let result = node.manual(&model);
+                                    tracing::info!(event = "sharing_manual_finished", %request_id, ?result, "后台本机测试结束");
+                                    result
+                                })
+                            {
+                                Ok(work) => {
+                                    probe = Some((id, work));
+                                    continue;
                                 }
+                                Err(_) => Err("无法启动本机测试".into()),
                             }
                         }
-                        Ok(())
                     }
+                    settings::Control::RecheckAddress => roles.recheck(&c, center_target()),
                 };
                 if let Err(reason) = &result {
                     tracing::warn!(event="sharing_change_failed",%reason,"共享操作未生效");
@@ -378,7 +520,10 @@ fn run(
             }
         }
         if Instant::now() >= report {
-            if settings::publish(&c, &roles.report()).is_err() {
+            let mut snapshot = roles.report();
+            snapshot.catalog_changed = settings::changed(&c);
+            snapshot.catalog_ws_revision = settings::ws_revision(&c);
+            if settings::publish(&c, &snapshot).is_err() {
                 tracing::warn!(event = "sharing_status_failed", "无法发布共享状态");
             }
             report = Instant::now() + Duration::from_secs(1);
@@ -389,6 +534,10 @@ fn run(
             }
         }
         thread::sleep(Duration::from_millis(100));
+    }
+    drop(roles);
+    if let Some((_, work)) = probe {
+        let _ = work.join();
     }
     Ok(())
 }
@@ -439,6 +588,51 @@ fn cs10_center_is_not_ready_until_background_address_check_completes() {
     assert!(TcpStream::connect(target).is_err());
 }
 
+// CS-10、CS-14：在同一后台复查地址时失去中心角色，不依赖下一次保存设置。
+#[cfg(test)]
+#[test]
+fn recheck_relinquishes_center_when_address_is_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let store = settings::open(root.path()).unwrap();
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = ("127.0.0.1", reserved.local_addr().unwrap().port());
+    drop(reserved);
+    let mut address = Some(target);
+    let _service = start_with(root.path().to_owned(), move || address.take());
+    let until = Instant::now() + Duration::from_secs(3);
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], target.1));
+    while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(50)).is_err() {
+        assert!(Instant::now() < until);
+    }
+    let instance: String = store
+        .query_row("SELECT v FROM settings WHERE k='instance'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    store
+        .execute(
+            "INSERT INTO controls(instance,action,expires) VALUES(?1,?2,unixepoch()+10)",
+            rusqlite::params![
+                instance,
+                serde_json::to_string(&settings::Control::RecheckAddress).unwrap()
+            ],
+        )
+        .unwrap();
+    let id = store.last_insert_rowid();
+    while store
+        .query_row(
+            "SELECT result IS NULL FROM controls WHERE id=?1",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(std::net::TcpStream::connect(target).is_err());
+}
+
 // CS-02：本机中心与远端遵循相同的占用规则，退避期间不抢占已释放的地址。
 #[cfg(test)]
 #[test]
@@ -468,7 +662,7 @@ fn local_share_waits_for_retry_after_ip_conflict() {
         center_status: String::new(),
     };
     let generation = Uuid::new_v4();
-    let mut owner = rt.node.advert(generation);
+    let mut owner = rt.node.report(generation).advert;
     owner.id = Uuid::new_v4();
     let id = owner.id;
     assert!(rt.pool.register(

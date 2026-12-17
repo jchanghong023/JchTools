@@ -232,7 +232,11 @@ pub(super) fn retry_after(raw: &str) -> Option<u64> {
     from_date(chrono::DateTime::parse_from_rfc2822(raw).ok()?.timestamp())
 }
 
-fn rate(reader: &mut impl Read, time: &Time<'_>, retry: Option<u64>) -> Fault {
+pub(super) fn model_missing(error: &serde_json::Value) -> bool {
+    error["code"].as_str() == Some("model_not_found")
+}
+
+fn error_body(reader: &mut impl Read, time: &Time<'_>) -> Option<serde_json::Value> {
     let until = time.event.replace(
         time.event
             .get()
@@ -242,12 +246,12 @@ fn rate(reader: &mut impl Read, time: &Time<'_>, retry: Option<u64>) -> Fault {
     let read = reader.take(ERROR_LIMIT as u64 + 1).read_to_end(&mut body);
     time.event.set(until);
     if read.is_err() || body.len() > ERROR_LIMIT {
-        return Fault::Rate(retry);
+        return None;
     }
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return Fault::Rate(retry);
-    };
-    let error = &body["error"];
+    serde_json::from_slice(&body).ok()
+}
+
+fn rate(error: &serde_json::Value, retry: Option<u64>) -> Fault {
     // 只有明确标明是节点额度的结构化码才允许换机。信息文本或普通 429 不足以判定范围。
     if matches!(
         error["code"].as_str(),
@@ -326,28 +330,36 @@ pub(super) fn response<R: BufRead>(mut reader: R, time: &Time<'_>) -> Result<imp
         Some(200) => event_body(reader, head.headers),
         Some(401) => Err(Fault::Auth),
         Some(403) => Err(Fault::Forbidden),
-        Some(404) => Err(Fault::UnknownModel),
         Some(408) => Err(Fault::Timeout),
-        Some(429) => {
-            let retry = header(head.headers, "Retry-After")
-                .ok()
-                .flatten()
-                .and_then(retry_after);
-            let fault = framing(head.headers).map_or(Fault::Rate(retry), |framing| {
-                rate(
+        Some(code @ 400..=499) => {
+            let body = framing(head.headers).ok().and_then(|framing| {
+                error_body(
                     &mut Body {
                         inner: reader,
                         framing,
                         chunk_header: Vec::new(),
                     },
                     time,
-                    retry,
                 )
             });
             time.check()?;
-            Err(fault)
+            let error = body
+                .as_ref()
+                .map_or(&serde_json::Value::Null, |body| &body["error"]);
+            Err(if model_missing(error) {
+                Fault::UnknownModel
+            } else if code == 404 {
+                Fault::UpstreamNotFound
+            } else if code == 429 {
+                let retry = header(head.headers, "Retry-After")
+                    .ok()
+                    .flatten()
+                    .and_then(retry_after);
+                rate(error, retry)
+            } else {
+                Fault::Invalid
+            })
         }
-        Some(400..=499) => Err(Fault::Invalid),
         _ => Err(Fault::Broken),
     }
 }

@@ -8,11 +8,17 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{gateway, ledger::Ledger, refresh, token};
-use super::{Advert, Config, Endpoint, Event, Fault, Job, Sample, Totals};
+use super::{Advert, Catalog, Config, Endpoint, Event, Fault, Job, Report, Sample, Totals};
+
+mod validation;
+use validation::{Proof, Ticket, Validation};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(300);
 const REFRESH_LIMIT: Duration = Duration::from_secs(60);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+const CREDENTIAL_POLL: Duration = Duration::from_secs(1);
+const RETRY_HANDOFF: Duration = Duration::from_secs(2);
 
 pub(super) struct Node {
     id: Uuid,
@@ -25,9 +31,64 @@ struct State {
     epoch: u64,
     active: HashMap<Uuid, u32>,
     // 只有确实收到认证拒绝并恢复成功的同一请求，才可在移除模型后继续原机重试。
-    retries: HashMap<(Uuid, Uuid), (String, Instant)>,
+    retries: HashMap<(Uuid, Uuid), Retry>,
     recovery: Arc<Recovery>,
     storage_failed_day: Option<i32>,
+    validation: Validation,
+    credential_check: Option<Instant>,
+    automatic: bool,
+    manual_active: usize,
+}
+
+struct Retry {
+    model: String,
+    deadline: Instant,
+    hold_until: Instant,
+    identity: u64,
+    proof: Arc<Proof>,
+}
+
+impl State {
+    fn load(&self, excluding: Option<Uuid>) -> u32 {
+        let now = Instant::now();
+        let active = self
+            .active
+            .iter()
+            .filter(|(&id, _)| Some(id) != excluding)
+            .map(|(_, &load)| load)
+            .sum::<u32>();
+        let handoff = self
+            .retries
+            .iter()
+            .filter(|(&(id, _), retry)| {
+                Some(id) != excluding
+                    && now < retry.hold_until
+                    && self.validation.allows_retry(&retry.model, &retry.proof)
+            })
+            .map(|_| 1_u32)
+            .sum::<u32>();
+        active + handoff + u32::from(self.automatic)
+    }
+
+    fn release(&mut self, generation: Uuid) {
+        if let std::collections::hash_map::Entry::Occupied(mut load) = self.active.entry(generation)
+        {
+            if *load.get() == 1 {
+                load.remove();
+            } else {
+                *load.get_mut() -= 1;
+            }
+        }
+    }
+
+    fn credential(&mut self, services: &impl Services) -> Result<String, Fault> {
+        let credential = read_credential(services);
+        self.credential_check = Some(Instant::now() + CREDENTIAL_POLL);
+        if self.validation.observe(credential.as_deref().ok()) {
+            self.retries.clear();
+        }
+        credential
+    }
 }
 
 impl Node {
@@ -42,43 +103,210 @@ impl Node {
                 retries: HashMap::new(),
                 recovery: Arc::default(),
                 storage_failed_day: None,
+                validation: Validation::default(),
+                credential_check: None,
+                automatic: false,
+                manual_active: 0,
             }),
         }
     }
 
     pub(super) fn update(&self, config: Config) {
         let mut state = lock(&self.state);
-        if state.config.sharing != config.sharing {
+        if state.config.sharing && !config.sharing {
             state.epoch += 1;
             state.retries.clear();
+            state.credential_check = None;
+            state.validation.catalog(Arc::default());
+            state.validation.observe(None);
         }
         state.config = config;
     }
 
-    pub(super) fn advert(&self, generation: Uuid) -> Advert {
-        self.advert_with(generation, &System)
+    pub(super) fn catalog(&self, catalog: Arc<Catalog>) {
+        let mut state = lock(&self.state);
+        if state.config.sharing {
+            state.validation.catalog(catalog);
+        }
     }
 
-    fn advert_with(&self, generation: Uuid, services: &impl Services) -> Advert {
+    pub(super) fn report(&self, generation: Uuid) -> Report {
+        self.report_with(generation, &System)
+    }
+
+    fn report_with(&self, generation: Uuid, services: &impl Services) -> Report {
         let state = lock(&self.state);
         let limit = self.check_limit(&state, date_code(services.now().date()));
-        let mut advert = Advert {
+        let mut models = Vec::new();
+        let mut versions = HashMap::new();
+        let mut proofs = HashMap::new();
+        for id in &state.validation.catalog.models {
+            if let Some(proof) = state
+                .validation
+                .models
+                .get(id)
+                .and_then(validation::Model::proof)
+            {
+                models.push(id.clone());
+                versions.insert(id.clone(), proof.version);
+                proofs.insert(id.clone(), proof.revision);
+            }
+        }
+        let advert = Advert {
             id: self.id,
-            models: state.config.models.clone(),
+            models,
             capacity: state.config.capacity,
-            old_load: state
-                .active
-                .iter()
-                .filter(|(&id, _)| id != generation)
-                .map(|(_, &load)| load)
-                .sum(),
-            ready: state.config.sharing && limit != Err(Fault::Offline),
+            old_load: state.load(Some(generation)),
+            ready: state.config.sharing
+                && state.validation.credential.is_some()
+                && limit != Err(Fault::Offline),
             limited: limit == Err(Fault::Limited),
             refreshing: state.recovery.refreshing(),
         };
-        drop(state);
-        advert.ready = advert.ready && services.token().is_ok();
-        advert
+        Report {
+            advert,
+            versions,
+            proofs,
+            revision: state.validation.revision,
+        }
+    }
+
+    pub(super) fn states(&self) -> HashMap<String, String> {
+        lock(&self.state)
+            .validation
+            .models
+            .iter()
+            .map(|(id, model)| (id.clone(), model.label()))
+            .collect()
+    }
+
+    pub(super) fn drive(self: &Arc<Self>) {
+        self.drive_with(&System);
+    }
+
+    fn drive_with(self: &Arc<Self>, services: &impl Services) {
+        let Some((task, token, today)) = self.prepare_probe(Instant::now(), services) else {
+            return;
+        };
+        let services = services.clone();
+        if thread::Builder::new()
+            .name("codeagent-verify".into())
+            .spawn(move || task.run(&token, today, &services))
+            .is_err()
+        {
+            tracing::warn!(
+                event = "codeagent_validation_spawn_failed",
+                "无法启动本机模型验证"
+            );
+        }
+    }
+
+    fn prepare_probe(
+        self: &Arc<Self>,
+        now: Instant,
+        services: &impl Services,
+    ) -> Option<(Automatic, String, i32)> {
+        let mut state = lock(&self.state);
+        if !state.config.sharing || (state.validation.models.is_empty() && state.manual_active == 0)
+        {
+            return None;
+        }
+        let mut fresh = None;
+        if state.credential_check.is_none_or(|due| now >= due) {
+            fresh = state.credential(services).ok();
+        }
+        if state.automatic
+            || state.recovery.refreshing()
+            || state.load(None) >= state.config.capacity
+        {
+            return None;
+        }
+        state.validation.next(now)?;
+        let today = date_code(services.now().date());
+        self.check_limit(&state, today).ok()?;
+        let token = match fresh {
+            Some(token) => token,
+            None if state.validation.credential.is_some() => state.credential(services).ok()?,
+            None => return None,
+        };
+        let id = state.validation.next(now)?.to_owned();
+        let ticket = state.validation.begin(id)?;
+        state.automatic = true;
+        Some((
+            Automatic {
+                node: Arc::clone(self),
+                ticket,
+            },
+            token,
+            today,
+        ))
+    }
+
+    pub(super) fn manual(self: &Arc<Self>, model: &str) -> Result<(), Fault> {
+        self.manual_with(model, &System)
+    }
+
+    fn manual_with(&self, model: &str, services: &impl Services) -> Result<(), Fault> {
+        let (token, ticket, epoch, identity) = {
+            let mut state = lock(&self.state);
+            if !state.config.sharing {
+                return Err(Fault::Offline);
+            }
+            let token = state.credential(services)?;
+            state.manual_active += 1;
+            (
+                token,
+                state.validation.begin(model.to_owned()),
+                state.epoch,
+                state.validation.identity,
+            )
+        };
+        let _manual = Manual(self);
+        let _span = tracing::info_span!("codeagent_manual_probe", %model).entered();
+        let cancel = || {
+            let state = lock(&self.state);
+            state.epoch != epoch
+                || state.validation.identity != identity
+                || ticket
+                    .as_ref()
+                    .is_some_and(|ticket| !state.validation.checking(ticket))
+        };
+        let result = services.probe(
+            model,
+            &token,
+            Instant::now() + PROBE_LIMIT,
+            &mut |_| true,
+            &cancel,
+        );
+        let mut state = lock(&self.state);
+        if state.epoch != epoch || state.validation.identity != identity {
+            return Err(Fault::Cancelled);
+        }
+        if let Some(ticket) = ticket {
+            if !Self::apply_probe(&mut state, &ticket, result, services) {
+                return Err(Fault::Cancelled);
+            }
+        }
+        result
+    }
+
+    fn apply_probe(
+        state: &mut State,
+        ticket: &Ticket,
+        result: Result<(), Fault>,
+        services: &impl Services,
+    ) -> bool {
+        if !state.validation.checking(ticket) {
+            return false;
+        }
+        // 即使没有下一次轮询，也不采纳本机换账号后才返回的验证结果。
+        let identity = state.validation.identity;
+        let _ = state.credential(services);
+        if state.validation.identity != identity {
+            return false;
+        }
+        state.validation.end(ticket, result, Instant::now());
+        true
     }
 
     pub(super) fn endpoint(self: &Arc<Self>, generation: Uuid) -> Arc<dyn Endpoint> {
@@ -89,7 +317,7 @@ impl Node {
     }
 
     pub(super) fn active(&self) -> u32 {
-        lock(&self.state).active.values().sum()
+        lock(&self.state).load(None)
     }
 
     pub(super) fn refreshing(&self) -> bool {
@@ -98,7 +326,10 @@ impl Node {
 
     pub(super) fn idle(&self) -> bool {
         let state = lock(&self.state);
-        state.active.is_empty() && !state.recovery.refreshing()
+        state.active.is_empty()
+            && !state.automatic
+            && state.manual_active == 0
+            && !state.recovery.refreshing()
     }
 
     fn enabled(&self, epoch: u64) -> bool {
@@ -128,39 +359,58 @@ impl Node {
         generation: Uuid,
         today: i32,
         job: &Job,
+        model: &str,
         services: &impl Services,
     ) -> Result<(Permit<'_>, String), Fault> {
         let mut state = lock(&self.state);
         if !state.config.sharing {
             return Err(Fault::Offline);
         }
+        // 消费原请求预留的并发位，再重新检查当前额度和并发配置。
+        let retry = if job.retry {
+            state.retries.remove(&(generation, job.request))
+        } else {
+            None
+        };
         self.check_limit(&state, today)?;
-        if state.recovery.refreshing()
-            || state.active.values().sum::<u32>() >= state.config.capacity
-        {
+        if state.recovery.refreshing() || state.load(None) >= state.config.capacity {
             return Err(Fault::Busy);
         }
-        let model = job
-            .body
-            .get("model")
-            .and_then(Value::as_str)
-            .ok_or(Fault::Invalid)?;
-        let reserved = job.retry
-            && state
-                .retries
-                .remove(&(generation, job.request))
-                .is_some_and(|(name, until)| name == model && Instant::now() < until);
-        if !reserved && !state.config.models.iter().any(|name| name == model) {
-            return Err(Fault::UnknownModel);
-        }
-        let token = services.token().map_err(|_| Fault::NoCredential)?;
+        let token = state.credential(services)?;
+        let current = state
+            .validation
+            .models
+            .get(model)
+            .and_then(validation::Model::proof);
+        let identity = state.validation.identity;
+        let proof = if job.retry {
+            let retry = retry
+                .filter(|r| {
+                    r.model == model
+                        && r.identity == identity
+                        && Instant::now() < r.deadline
+                        && r.proof.revision == job.proof
+                        && state.validation.allows_retry(model, &r.proof)
+                })
+                .ok_or(Fault::Busy)?;
+            current.cloned().unwrap_or(retry.proof)
+        } else {
+            // 中心目录可能仍有该项，但本机没有资格；并非网关报告模型不存在。
+            current
+                .filter(|proof| proof.revision == job.proof)
+                .cloned()
+                .ok_or(Fault::Busy)?
+        };
         *state.active.entry(generation).or_default() += 1;
         Ok((
             Permit {
                 node: self,
                 generation,
                 epoch: state.epoch,
+                identity,
+                proof,
                 recovery: Arc::clone(&state.recovery),
+                held: true,
             },
             token,
         ))
@@ -204,7 +454,12 @@ impl Node {
                 return Err(Fault::Offline);
             }
         }
-        let (permit, token) = self.acquire(generation, today, job, services)?;
+        let model = job
+            .body
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or(Fault::Invalid)?;
+        let (mut permit, token) = self.acquire(generation, today, job, model, services)?;
         let epoch = permit.epoch;
         let stop = || cancel() || !self.enabled(epoch);
         if let Some(fault) = interrupted(&stop, deadline) {
@@ -232,6 +487,12 @@ impl Node {
             &stop,
         );
 
+        if let Some(reason @ (Fault::Forbidden | Fault::UnknownModel)) = fault {
+            lock(&self.state)
+                .validation
+                .revoke(model, &permit.proof, reason);
+        }
+
         if fault == Some(Fault::Auth) && !job.retry {
             if interrupted(&stop, deadline).is_none() && !emit(Event::Refreshing) {
                 return Err(Fault::Cancelled);
@@ -239,27 +500,87 @@ impl Node {
             if let Some(reason) = interrupted(&stop, deadline) {
                 fault = Some(reason);
             } else {
-                let waiter = permit.recovery.join(self, epoch, services);
+                let waiter = permit.recovery.join(self, epoch, permit.identity, services);
+                let result = match waiter.and_then(|waiter| waiter.wait(&stop, deadline)) {
+                    Ok(identity) => interrupted(&stop, deadline)
+                        .unwrap_or_else(|| permit.handoff(job.request, model, deadline, identity)),
+                    Err(fault) => fault,
+                };
                 drop(permit);
-                let result = waiter.wait(&stop, deadline);
-                if result == Fault::Auth {
-                    let mut state = lock(&self.state);
-                    state
-                        .retries
-                        .retain(|_, (_, until)| *until > Instant::now());
-                    if state.epoch == epoch && state.retries.len() < 256 {
-                        if let Some(model) = job.body["model"].as_str() {
-                            state
-                                .retries
-                                .insert((generation, job.request), (model.to_owned(), deadline));
-                        }
-                    }
+                let sent = finish(emit, sample, Some(result));
+                if result == Fault::Auth && sent.is_err() {
+                    lock(&self.state).retries.remove(&(generation, job.request));
                 }
-                return finish(emit, sample, Some(result));
+                return sent;
             }
         }
         drop(permit);
         finish(emit, sample, fault)
+    }
+}
+
+pub(super) fn probe(model: &str) -> Result<(), Fault> {
+    let token = read_credential(&System)?;
+    System.probe(
+        model,
+        &token,
+        Instant::now() + PROBE_LIMIT,
+        &mut |_| true,
+        &|| false,
+    )
+}
+
+fn read_credential(services: &impl Services) -> Result<String, Fault> {
+    services
+        .token()
+        .ok()
+        .filter(|token| !token.trim().is_empty() && !token.bytes().any(|c| c.is_ascii_control()))
+        .ok_or(Fault::NoCredential)
+}
+
+struct Manual<'a>(&'a Node);
+
+impl Drop for Manual<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).manual_active -= 1;
+    }
+}
+
+struct Automatic {
+    node: Arc<Node>,
+    ticket: Ticket,
+}
+
+impl Automatic {
+    fn run(&self, token: &str, today: i32, services: &impl Services) {
+        let attempt = Uuid::new_v4();
+        let _span = tracing::info_span!("codeagent_automatic_probe", %attempt).entered();
+        let result = services.probe(
+            &self.ticket.model,
+            token,
+            Instant::now() + PROBE_LIMIT,
+            &mut |event| {
+                match event {
+                    Event::Started => self.node.settle(attempt, today, None),
+                    Event::Usage(usage) => self.node.settle(attempt, today, Some(usage)),
+                    _ => (),
+                }
+                true
+            },
+            &|| !lock(&self.node.state).validation.checking(&self.ticket),
+        );
+        Node::apply_probe(&mut lock(&self.node.state), &self.ticket, result, services);
+    }
+}
+
+impl Drop for Automatic {
+    fn drop(&mut self) {
+        let mut state = lock(&self.node.state);
+        state.automatic = false;
+        // 若未能启动线程，归还并发且让待测项在退避后继续。
+        state
+            .validation
+            .end(&self.ticket, Err(Fault::Offline), Instant::now());
     }
 }
 
@@ -280,24 +601,60 @@ impl Endpoint for Connection {
     }
 }
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        lock(&self.node.state)
+            .retries
+            .retain(|&(id, _), _| id != self.generation);
+    }
+}
+
 struct Permit<'a> {
     node: &'a Node,
     generation: Uuid,
     epoch: u64,
+    identity: u64,
+    proof: Arc<Proof>,
     recovery: Arc<Recovery>,
+    held: bool,
+}
+
+impl Permit<'_> {
+    fn handoff(&mut self, request: Uuid, model: &str, deadline: Instant, identity: u64) -> Fault {
+        let mut state = lock(&self.node.state);
+        let now = Instant::now();
+        state
+            .retries
+            .retain(|_, retry| retry.deadline > now && !retry.proof.revoked());
+        if state.epoch != self.epoch
+            || state.validation.identity != identity
+            || !state.validation.allows_retry(model, &self.proof)
+            || state.retries.len() >= 256
+        {
+            return Fault::RefreshFailed;
+        }
+        // 刷新期间始终持有本机名额。认证结果发出后短暂预留给下一帧；
+        // 若对端不再重试则自动释放并发，但原请求的认证恢复票仍遵守总截止时间。
+        state.release(self.generation);
+        self.held = false;
+        state.retries.insert(
+            (self.generation, request),
+            Retry {
+                model: model.to_owned(),
+                deadline,
+                hold_until: deadline.min(now + RETRY_HANDOFF),
+                identity,
+                proof: Arc::clone(&self.proof),
+            },
+        );
+        Fault::Auth
+    }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        let mut state = lock(&self.node.state);
-        if let std::collections::hash_map::Entry::Occupied(mut load) =
-            state.active.entry(self.generation)
-        {
-            if *load.get() == 1 {
-                load.remove();
-            } else {
-                *load.get_mut() -= 1;
-            }
+        if self.held {
+            lock(&self.node.state).release(self.generation);
         }
     }
 }
@@ -317,7 +674,7 @@ enum Phase {
     Running {
         waiters: usize,
     },
-    Complete(bool),
+    Complete(Option<u64>),
 }
 
 impl Recovery {
@@ -325,13 +682,26 @@ impl Recovery {
         matches!(*lock(&self.phase), Phase::Running { .. })
     }
 
-    fn join(self: &Arc<Self>, node: &Arc<Node>, epoch: u64, services: &impl Services) -> Waiter {
+    fn join(
+        self: &Arc<Self>,
+        node: &Arc<Node>,
+        epoch: u64,
+        identity: u64,
+        services: &impl Services,
+    ) -> Result<Waiter, Fault> {
         let leader = {
             // 与新尝试读取凭据、绑定恢复代次共用一次短暂的状态锁。
-            let _admission = lock(&node.state);
+            let mut state = lock(&node.state);
             let mut phase = lock(&self.phase);
             match &mut *phase {
                 Phase::Idle => {
+                    // 迟到的旧账号 401 不得启动新账号的刷新。
+                    if state.epoch != epoch
+                        || state.credential(services).is_err()
+                        || state.validation.identity != identity
+                    {
+                        return Err(Fault::RefreshFailed);
+                    }
                     *phase = Phase::Running { waiters: 1 };
                     true
                 }
@@ -347,7 +717,7 @@ impl Recovery {
             let completion = Completion {
                 node: Arc::clone(node),
                 recovery: Arc::clone(self),
-                success: false,
+                identity: None,
             };
             let services = services.clone();
             let deadline = Instant::now() + REFRESH_LIMIT;
@@ -359,14 +729,14 @@ impl Recovery {
                 tracing::warn!("CodeAgent 无法启动共享凭据恢复等待线程");
             }
         }
-        Waiter(Arc::clone(self))
+        Ok(Waiter(Arc::clone(self)))
     }
 }
 
 struct Completion {
     node: Arc<Node>,
     recovery: Arc<Recovery>,
-    success: bool,
+    identity: Option<u64>,
 }
 
 impl Completion {
@@ -376,14 +746,19 @@ impl Completion {
                 || !self.node.enabled(epoch)
                 || matches!(*lock(&self.recovery.phase), Phase::Running { waiters: 0 })
         };
-        self.success = !stop() && services.refresh(&stop) && !stop();
+        if !stop() && services.refresh(&stop) && !stop() {
+            let mut state = lock(&self.node.state);
+            if state.epoch == epoch && state.credential(services).is_ok() {
+                self.identity = Some(state.validation.identity);
+            }
+        }
     }
 }
 
 impl Drop for Completion {
     fn drop(&mut self) {
         let mut state = lock(&self.node.state);
-        *lock(&self.recovery.phase) = Phase::Complete(self.success);
+        *lock(&self.recovery.phase) = Phase::Complete(self.identity);
         state.recovery = Arc::default();
         self.recovery.changed.notify_all();
     }
@@ -392,23 +767,19 @@ impl Drop for Completion {
 struct Waiter(Arc<Recovery>);
 
 impl Waiter {
-    fn wait(self, cancel: &dyn Fn() -> bool, total: Instant) -> Fault {
+    fn wait(self, cancel: &dyn Fn() -> bool, total: Instant) -> Result<u64, Fault> {
         let limit = Instant::now() + REFRESH_LIMIT;
         loop {
             if let Some(reason) = interrupted(cancel, total) {
-                return reason;
+                return Err(reason);
             }
             let phase = lock(&self.0.phase);
-            if let Phase::Complete(success) = *phase {
-                return if success {
-                    Fault::Auth
-                } else {
-                    Fault::RefreshFailed
-                };
+            if let Phase::Complete(identity) = *phase {
+                return identity.ok_or(Fault::RefreshFailed);
             }
             let now = Instant::now();
             if now >= limit {
-                return Fault::RefreshFailed;
+                return Err(Fault::RefreshFailed);
             }
             let delay = total
                 .min(limit)
@@ -461,6 +832,14 @@ trait Services: Clone + Send + 'static {
     fn now(&self) -> NaiveDateTime;
     fn token(&self) -> Result<String, String>;
     fn refresh(&self, cancel: &dyn Fn() -> bool) -> bool;
+    fn probe(
+        &self,
+        model: &str,
+        token: &str,
+        deadline: Instant,
+        emit: &mut dyn FnMut(Event) -> bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), Fault>;
     fn call(
         &self,
         body: &Value,
@@ -485,6 +864,17 @@ impl Services for System {
 
     fn refresh(&self, cancel: &dyn Fn() -> bool) -> bool {
         refresh(cancel)
+    }
+
+    fn probe(
+        &self,
+        model: &str,
+        token: &str,
+        deadline: Instant,
+        emit: &mut dyn FnMut(Event) -> bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), Fault> {
+        gateway::probe(model, token, deadline, emit, cancel)
     }
 
     fn call(

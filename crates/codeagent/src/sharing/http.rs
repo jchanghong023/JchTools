@@ -1,5 +1,7 @@
 //! CS-03/07/11：每条 HTTP 连接只受理一个请求；节点升级独占连接。
-use super::{day, gateway, token, transport, wire, Config, Fault, Runtime, Snapshot, Uuid};
+use super::{
+    day, gateway, node, settings, transport, wire, Catalog, Config, Fault, Runtime, Snapshot, Uuid,
+};
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -65,10 +67,14 @@ pub(super) fn listen(listener: TcpListener, rt: &Arc<Runtime>, stop: &Arc<Atomic
     }
 }
 
-fn read_head(reader: &mut impl Read) -> io::Result<(Vec<u8>, usize)> {
+fn read_head(reader: &mut TcpStream, deadline: Instant) -> io::Result<(Vec<u8>, usize)> {
     let mut bytes = Vec::with_capacity(4096);
     let mut buf = [0; 4096];
     loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        reader.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
         let start = bytes.len().saturating_sub(3);
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -123,9 +129,8 @@ fn serve_request(
     ip: &str,
 ) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(300);
-    stream.set_read_timeout(Some(PROBE))?;
     stream.set_write_timeout(Some(PROBE))?;
-    let (bytes, end) = read_head(&mut stream)?;
+    let (bytes, end) = read_head(&mut stream, Instant::now() + PROBE)?;
     let mut slots = [httparse::EMPTY_HEADER; 96];
     let mut req = httparse::Request::new(&mut slots);
     if !matches!(req.parse(&bytes[..end]), Ok(httparse::Status::Complete(_)))
@@ -144,7 +149,7 @@ fn serve_request(
     tracing::info!(event = "sharing_http_request_received", %ip,
         method = match req.method { Some("GET") => "GET", Some("POST") => "POST", _ => "other" },
         path = match req.path { Some("/internal/nodes") => "/internal/nodes", Some("/internal/allowlist") => "/internal/allowlist", Some("/internal/monitor") => "/internal/monitor", Some("/internal/usage") => "/internal/usage", Some("/internal/health") => "/internal/health", Some("/v1/models") => "/v1/models", Some("/v1/chat/completions") => "/v1/chat/completions", _ => "other" }, "收到共享服务请求");
-    let cfg = rt.config();
+    let cfg = rt.catalog();
     if stop.load(Ordering::Acquire) {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
     }
@@ -182,7 +187,7 @@ fn serve_request(
                 &mut stream,
                 200,
                 None,
-                &json!({"status":"ok","models":models}),
+                &json!({"status":"ok","models":models,"catalog":cfg.as_ref()}),
             );
         }
         (Some("GET"), Some("/v1/models")) | (Some("POST"), Some("/v1/chat/completions")) => {}
@@ -258,7 +263,7 @@ fn serve_request(
     let Ok(mut body) = serde_json::from_slice::<Value>(&body) else {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
     };
-    if let Err(fault) = gateway::validate(&mut body, &cfg.models) {
+    if let Err(fault) = gateway::validate(&mut body, &rt.catalog().models) {
         return finish_rejection(&mut stream, |s| failure(s, fault));
     }
     chat(&mut stream, &rt, &stop, &employee, &body, deadline)
@@ -373,6 +378,7 @@ fn failure(stream: &mut TcpStream, fault: Fault) -> io::Result<()> {
     let code = match fault.status() {
         400 => "invalid_request",
         403 => "permission_denied",
+        404 if fault == Fault::UpstreamNotFound => "upstream_not_found",
         404 => "model_not_found",
         429 => "rate_limit",
         504 => "deadline_exceeded",
@@ -456,7 +462,7 @@ fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, 
             cfg.authority()
         )
         .map_err(read_error)?;
-        let (mut bytes, end) = read_head(&mut stream).map_err(read_error)?;
+        let (mut bytes, end) = read_head(&mut stream, deadline).map_err(read_error)?;
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut response = httparse::Response::new(&mut headers);
         if !response
@@ -516,32 +522,85 @@ pub(super) fn accounts() -> Result<Vec<String>, String> {
 pub fn usage(cfg: &Config) -> Result<Snapshot, String> {
     query(cfg, "usage").map_err(|e| format!("用量统计不可用：{}", e.message()))
 }
-pub fn test_center(cfg: &Config) -> Result<String, String> {
-    let start = Instant::now();
-    let result = query::<Value>(cfg, "health");
-    let ms = start.elapsed().as_millis();
-    let health = result.map_err(|e| format!("中心测试失败：{}（{ms} ms）", e.message()))?;
-    if health["status"] != "ok" || !health["models"].is_object() {
-        return Err(format!("中心响应无效（{ms} ms）"));
-    }
-    match health["models"][&cfg.model].as_u64() {
-        None => Err(format!("中心可达，未配置当前模型（{ms} ms）")),
-        Some(0) => Err(format!("中心可达，模型已配置，暂无可用节点（{ms} ms）")),
-        Some(n) => Ok(format!("{n} 个可用节点 · {ms} ms")),
+fn selected(cfg: &Config) -> &str {
+    if cfg.selected_model.is_empty() {
+        &cfg.model
+    } else {
+        &cfg.selected_model
     }
 }
+
+pub fn test_center(cfg: &Config) -> Result<String, String> {
+    test_center_with_sync(cfg).0
+}
+
+pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
+    let start = Instant::now();
+    let mut synced = false;
+    let result = (|| {
+        let db = settings::db()?;
+        let mut health =
+            query::<Value>(cfg, "health").map_err(|e| format!("中心测试失败：{}", e.message()))?;
+        let catalog: Catalog = serde_json::from_value(health["catalog"].take())
+            .map_err(|_| "中心未提供有效目录，请检查中心版本")?;
+        catalog.validate()?;
+        if health["status"] != "ok"
+            || !catalog
+                .models
+                .iter()
+                .all(|id| health["models"][id].is_u64())
+        {
+            return Err("中心响应无效".into());
+        }
+        if !settings::is_center() {
+            settings::cache(&db, &catalog, false)?;
+        }
+        synced = true;
+        let requested = selected(cfg);
+        let model = if requested.is_empty() || !catalog.models.iter().any(|m| m == requested) {
+            &catalog.model
+        } else {
+            requested
+        };
+        let count = health["models"][model].as_u64().ok_or("中心响应无效")?;
+        let change = if !requested.is_empty() && model != requested {
+            "未配置当前模型，原选择已移除，改用默认模型 · "
+        } else {
+            ""
+        };
+        if count == 0 {
+            Err(format!("{change}中心可达，模型已配置，暂无可用节点"))
+        } else {
+            Ok(format!("{change}{count} 个可用节点"))
+        }
+    })();
+    let ms = start.elapsed().as_millis();
+    (
+        result
+            .map(|message| format!("{message} · {ms} ms"))
+            .map_err(|message| format!("{message}（{ms} ms）")),
+        synced,
+    )
+}
+
 pub fn test_local(cfg: &Config) -> Result<String, String> {
     let start = Instant::now();
+    let request_id = Uuid::new_v4();
     let _span = tracing::info_span!(
         "codeagent_local_probe",
-        request_id = %Uuid::new_v4()
+        %request_id
     )
     .entered();
-    let result = token()
-        .map_err(|_| Fault::NoCredential)
-        .and_then(|secret| gateway::probe(&cfg.model, &secret, start + PROBE));
+    let model = selected(cfg);
+    let result = if !cfg.models.iter().any(|id| id == model) {
+        Err("请先同步并选择中心模型".to_owned())
+    } else if cfg.sharing {
+        settings::manual(model, request_id)
+    } else {
+        node::probe(model).map_err(|fault| fault.message().to_owned())
+    };
     let ms = start.elapsed().as_millis();
-    if let Err(fault) = result {
+    if let Err(fault) = &result {
         tracing::error!(
             component = "codeagent",
             event = "codeagent_local_probe_failed",
@@ -552,7 +611,7 @@ pub fn test_local(cfg: &Config) -> Result<String, String> {
     }
     result
         .map(|()| format!("本机 CodeAgent 可用（{ms} ms）"))
-        .map_err(|e| format!("本机测试失败：{}（{ms} ms）", e.message()))
+        .map_err(|e| format!("本机测试失败：{e}（{ms} ms）"))
 }
 
 #[cfg(test)]
@@ -563,6 +622,21 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::RwLock;
     use std::thread;
+
+    #[test]
+    fn cs18_incomplete_headers_obey_total_deadline() {
+        let (mut client, mut server) = connection();
+        server.write_all(b"HTTP/1.1 200 OK\r\nX: ").unwrap();
+        let err = super::read_head(
+            &mut client,
+            std::time::Instant::now() + Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+    }
 
     fn connection() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -602,6 +676,10 @@ mod tests {
             .unwrap();
         let cfg = Config::default();
         let rt = Arc::new(super::Runtime {
+            receipts: Arc::default(),
+            local_publication: std::sync::Mutex::default(),
+            root: root.path().to_owned(),
+            catalog: RwLock::new(Arc::new(super::Catalog::default().updated(&cfg))),
             config: RwLock::new(cfg.clone()),
             node: Arc::new(node::Node::new(Uuid::new_v4(), ledger.clone(), cfg)),
             pool: scheduler::Pool::new(ledger.clone()),

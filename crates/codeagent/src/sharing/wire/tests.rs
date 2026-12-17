@@ -17,13 +17,54 @@ fn runtime(root: &Path) -> Arc<Runtime> {
 
 fn configured_runtime(root: &Path, id: Uuid, config: Config) -> Arc<Runtime> {
     let ledger = Arc::new(Ledger::open(root).unwrap());
+    let catalog = Arc::new(
+        super::super::settings::center_catalog(
+            &super::super::settings::open(root).unwrap(),
+            &Config {
+                models: vec![MODEL.into()],
+                model: MODEL.into(),
+                ..Config::default()
+            },
+        )
+        .unwrap(),
+    );
+    let pool = Pool::new(Arc::clone(&ledger));
+    pool.set_catalog(&catalog);
     Arc::new(Runtime {
+        root: root.to_owned(),
+        catalog: RwLock::new(catalog),
         config: RwLock::new(config.clone()),
-        pool: Pool::new(Arc::clone(&ledger)),
+        pool,
         node: Arc::new(Node::new(id, Arc::clone(&ledger), config)),
         ledger,
         stopped: AtomicBool::new(false),
+        receipts: Arc::default(),
+        local_publication: Mutex::default(),
     })
+}
+
+fn test_catalog(model: &str) -> Catalog {
+    Catalog {
+        serial: 1,
+        models: vec![model.into()],
+        model: model.into(),
+        versions: HashMap::from([(model.into(), Uuid::new_v4())]),
+    }
+}
+
+fn report(id: Uuid, catalog: &Catalog, revision: u64) -> Report {
+    let mut advert = advert(id);
+    advert.models.clone_from(&catalog.models);
+    Report {
+        advert,
+        versions: catalog.versions.clone(),
+        revision,
+        proofs: catalog
+            .models
+            .iter()
+            .map(|id| (id.clone(), revision))
+            .collect(),
+    }
 }
 
 fn advert(id: Uuid) -> Advert {
@@ -43,6 +84,7 @@ fn socket_pair(
     stop: &Arc<AtomicBool>,
     ip: &'static str,
     login: &str,
+    catalogs: bool,
 ) -> (WebSocket, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -52,7 +94,7 @@ fn socket_pair(
     client.set_read_timeout(Some(LIMIT)).unwrap();
     client.set_write_timeout(Some(LIMIT)).unwrap();
     (
-        websocket::client(client, &address.to_string(), login).unwrap(),
+        websocket::client(client, &address.to_string(), login, catalogs).unwrap(),
         server,
     )
 }
@@ -73,6 +115,7 @@ fn listen_once(
     ip: &'static str,
 ) -> JoinHandle<()> {
     let listener = listener.try_clone().unwrap();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     thread::spawn(move || {
         let mut socket = None;
         wait_for(|| {
@@ -87,12 +130,61 @@ fn listen_once(
         socket.set_nonblocking(false).unwrap();
         socket.set_read_timeout(Some(LIMIT)).unwrap();
         socket.set_write_timeout(Some(LIMIT)).unwrap();
-        serve_socket(rt, stop, socket, ip);
+        tracing::dispatcher::with_default(&dispatch, || serve_socket(rt, stop, socket, ip));
     })
+}
+
+#[derive(Clone, Default)]
+struct InfoTrace(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for InfoTrace {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() <= tracing::Level::INFO
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        tracing::span::Id::from_u64(NEXT.fetch_add(1, Relaxed))
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, " {field}={value:?}");
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        lock(&self.0).push(fields.0);
+    }
 }
 
 #[test]
 fn real_ws_automatically_reconnects_after_center_restart() {
+    // tracing 的调用点缓存全进程共享，隔离其他 WS 测试在无订阅器线程上的首次注册。
+    if std::env::var_os("JCHTOOLS_ISOLATED_WS_RECONNECT").is_none() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sharing::wire::tests::real_ws_automatically_reconnects_after_center_restart",
+                "--nocapture"
+            ])
+            .env("JCHTOOLS_ISOLATED_WS_RECONNECT", "1")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let trace = InfoTrace::default();
+    let dispatch = tracing::Dispatch::new(trace.clone());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
     let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -113,7 +205,9 @@ fn real_ws_automatically_reconnects_after_center_restart() {
         "10.21.4.8",
     );
     let (node_stop, node_status) = (Arc::clone(&stop), Arc::clone(&status));
-    let node = thread::spawn(move || join(rt, node_stop, node_status, target));
+    let node = thread::spawn(move || {
+        tracing::dispatcher::with_default(&dispatch, || join(rt, node_stop, node_status, target));
+    });
     wait_for(|| *lock(&status) == "已连接中心");
 
     center.stopped.store(true, Relaxed);
@@ -134,6 +228,85 @@ fn real_ws_automatically_reconnects_after_center_restart() {
     node.join().unwrap();
     server.join().unwrap();
     assert_eq!(*lock(&status), "未共享");
+
+    let lines = lock(&trace.0);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("sharing_websocket_closed")
+                && line.contains("role_stopped")
+                && line.contains("generation=")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("sharing_node_reconnect_scheduled")
+                && line.contains("retry_ms=")
+                && line.contains("peer_disconnected")
+                && line.contains("generation=")),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn ws_replays_unacknowledged_usage_after_sharing_is_reenabled() {
+    let center_root = tempfile::tempdir().unwrap();
+    let node_root = tempfile::tempdir().unwrap();
+    let center = runtime(center_root.path());
+    let id = Uuid::new_v4();
+    let rt = configured_runtime(
+        node_root.path(),
+        id,
+        Config {
+            sharing: true,
+            ..Config::default()
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let target = ("127.0.0.1", listener.local_addr().unwrap().port());
+    let start = || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = listen_once(
+            &listener,
+            Arc::clone(&center),
+            Arc::new(AtomicBool::new(false)),
+            "10.22.5.8",
+        );
+        let status = Arc::new(Mutex::new(String::new()));
+        let (node_rt, node_stop, node_status) =
+            (Arc::clone(&rt), Arc::clone(&stop), Arc::clone(&status));
+        let node = thread::spawn(move || join(node_rt, node_stop, node_status, target));
+        wait_for(|| *lock(&status) == "已连接中心");
+        (stop, node, server)
+    };
+    let (stop, node, server) = start();
+    let attempt = Uuid::new_v4();
+    center.ledger.begin(attempt, id, "fake_01", day()).unwrap();
+    center
+        .ledger
+        .finish(attempt, id, Sample::default())
+        .unwrap();
+    stop.store(true, Relaxed);
+    node.join().unwrap();
+    server.join().unwrap();
+
+    // 模拟旧连接的业务在关闭共享后才交付用量；不可能由旧连接确认。
+    let totals = Totals {
+        input: 9,
+        output: 11,
+        total: 20,
+    };
+    rt.receipts.save(attempt, totals);
+    let (stop, node, server) = start();
+    wait_for(|| lock(&rt.receipts.0).is_empty());
+    stop.store(true, Relaxed);
+    node.join().unwrap();
+    server.join().unwrap();
+    let range = &center.ledger.snapshot(day()).unwrap().ranges[2];
+    assert_eq!(range.employees[0].tokens, totals);
+    assert_eq!(range.nodes[0].tokens, totals);
 }
 
 fn wait_for(mut ready: impl FnMut() -> bool) {
@@ -205,10 +378,15 @@ fn start_node(
 ) -> JoinHandle<Result<IpOccupied, Fault>> {
     let (registered, ready) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || {
+        let catalog = std::cell::RefCell::new(Arc::new(Catalog::default()));
         node_session(
-            ws,
+            (ws, &Link::new("registration")),
             &|_| Arc::clone(&model) as Arc<dyn Endpoint>,
-            &|_| advert(id),
+            &|_| report(id, &catalog.borrow(), 1),
+            &|next| {
+                catalog.replace(next);
+                Ok(())
+            },
             &|| active.load(Relaxed),
             &|_| {
                 let _ = registered.try_send(());
@@ -227,11 +405,271 @@ fn register_raw(ws: WebSocket, id: Uuid) -> Protocol {
         protocol.expect(&|| false).unwrap(),
         ToNode::Registered
     ));
+    protocol
+}
+
+fn expect_catalog(protocol: &mut Protocol) -> Catalog {
+    let ToNode::Catalog(catalog) = protocol.expect(&|| false).unwrap() else {
+        panic!("中心未下发目录");
+    };
+    catalog.into_owned()
+}
+
+fn publish(protocol: &mut Protocol, report: &Report) {
+    protocol
+        .send(ToCenter::Report(Cow::Borrowed(report)))
+        .unwrap();
+    heartbeat_ack(protocol);
+}
+
+fn heartbeat_ack(protocol: &mut Protocol) {
     assert!(matches!(
         protocol.expect(&|| false).unwrap(),
         ToNode::Heartbeat
     ));
-    protocol
+}
+
+// CS-02：旧代理可以在线，但本地自建列表和重复心跳均不能取得资格。
+#[test]
+fn legacy_ws_advert_does_not_qualify_for_dispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let id = Uuid::new_v4();
+    let (ws, server) = socket_pair(&rt, &stop, "127.0.0.1", "legacy", false);
+    let mut protocol = register_raw(ws, id);
+    heartbeat_ack(&mut protocol);
+    protocol.send(ToCenter::Heartbeat(advert(id))).unwrap();
+    heartbeat_ack(&mut protocol);
+    let rows = rt.pool.rows().1;
+    assert!(rows[0].online);
+    assert_eq!(rt.pool.available(MODEL), 0);
+    drop(protocol);
+    server.join().unwrap();
+}
+
+#[test]
+fn catalog_push_keeps_unchanged_models_and_ignores_late_qualification() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let id = Uuid::new_v4();
+    let (ws, server) = socket_pair(&rt, &stop, "127.0.0.1", "", true);
+    let mut protocol = register_raw(ws, id);
+    let original = expect_catalog(&mut protocol);
+    assert_eq!(original, *rt.catalog());
+    assert_eq!(rt.pool.available(MODEL), 0);
+
+    let mut unrelated = original.clone();
+    unrelated.models.push("off-catalog".into());
+    unrelated
+        .versions
+        .insert("off-catalog".into(), Uuid::new_v4());
+    publish(&mut protocol, &report(id, &unrelated, 1));
+    assert_eq!(rt.pool.available(MODEL), 1);
+    assert_eq!(rt.pool.available("off-catalog"), 0);
+
+    let added = "second-model";
+    let mut expanded = original.clone();
+    expanded.models.push(added.into());
+    expanded.versions.insert(added.into(), Uuid::new_v4());
+    expanded.model = added.into();
+    rt.pool.set_catalog(&expanded);
+    *rt.catalog.write().unwrap() = Arc::new(expanded.clone());
+    assert_eq!(expect_catalog(&mut protocol), expanded);
+    assert_eq!(rt.pool.available(MODEL), 1);
+    assert_eq!(rt.pool.available(added), 0);
+
+    let mut qualified = report(id, &expanded, 2);
+    qualified.proofs.insert(MODEL.into(), 1);
+    publish(&mut protocol, &qualified);
+    assert_eq!(rt.pool.available(added), 1);
+
+    let mut removed = expanded.clone();
+    removed.models.retain(|model| model != MODEL);
+    removed.versions.remove(MODEL);
+    rt.pool.set_catalog(&removed);
+    *rt.catalog.write().unwrap() = Arc::new(removed.clone());
+    assert_eq!(expect_catalog(&mut protocol), removed);
+    assert_eq!(rt.pool.available(MODEL), 0);
+
+    let mut restored = expanded;
+    restored.versions.insert(MODEL.into(), Uuid::new_v4());
+    rt.pool.set_catalog(&restored);
+    *rt.catalog.write().unwrap() = Arc::new(restored.clone());
+    assert_eq!(expect_catalog(&mut protocol), restored);
+    qualified.revision = 3;
+    publish(&mut protocol, &qualified);
+    assert_eq!(rt.pool.available(MODEL), 0);
+    assert_eq!(rt.pool.available(added), 1);
+
+    let mut fresh = report(id, &restored, 4);
+    fresh.proofs.insert(added.into(), 2);
+    publish(&mut protocol, &fresh);
+    assert_eq!(rt.pool.available(MODEL), 1);
+
+    let mut revoked = report(id, &removed, 5);
+    revoked.proofs.insert(added.into(), 2);
+    publish(&mut protocol, &revoked);
+    publish(&mut protocol, &fresh);
+    assert_eq!(rt.pool.available(MODEL), 0);
+    assert_eq!(rt.pool.available(added), 1);
+    drop(protocol);
+    server.join().unwrap();
+}
+
+#[test]
+fn upgraded_node_does_not_advertise_cached_models_to_legacy_center() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let catalog = test_catalog(MODEL);
+    let id = Uuid::new_v4();
+    let node = thread::spawn(move || {
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(LIMIT)).unwrap();
+        let ws = websocket::client(client, &addr.to_string(), "", true).unwrap();
+        node_session(
+            (ws, &Link::new("registration")),
+            &|_| Arc::new(RemoteEndpoint::default()),
+            &|_| report(id, &catalog, 1),
+            &|_| panic!("旧中心不能下发目录"),
+            &|| true,
+            &|_| (),
+            &Arc::default(),
+        )
+    });
+    let (mut server, _) = listener.accept().unwrap();
+    server.set_read_timeout(Some(LIMIT)).unwrap();
+    let bytes = websocket::read_headers(&mut server, Instant::now() + LIMIT).unwrap();
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    assert!(request.parse(&bytes).unwrap().is_complete());
+    // 旧中心忽略新扩展头，不在 101 响应中确认此版本。
+    let headers = request
+        .headers
+        .iter()
+        .copied()
+        .filter(|header| !header.name.eq_ignore_ascii_case("X-Node-Model-Catalog"))
+        .collect::<Vec<_>>();
+    let mut session = Protocol::new(websocket::server(server, &headers).unwrap());
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Register(advert) if advert.id == id && advert.models.is_empty()
+    ));
+    session.send(ToNode::Registered).unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Heartbeat(advert) if advert.id == id && advert.models.is_empty()
+    ));
+    drop(session);
+    assert_eq!(node.join().unwrap(), Err(Fault::Offline));
+}
+
+#[test]
+fn node_publishes_revocation_before_rejected_completion() {
+    struct Rejecting(AtomicBool);
+    impl Endpoint for Rejecting {
+        fn execute(
+            &self,
+            _: Job,
+            emit: &mut dyn FnMut(Event) -> bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(), Fault> {
+            assert!(emit(Event::Started));
+            self.0.store(true, Relaxed);
+            assert!(emit(Event::Finished(
+                Sample::default(),
+                Some(Fault::UnknownModel)
+            )));
+            Ok(())
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let id = Uuid::new_v4();
+    let catalog = test_catalog(MODEL);
+    let endpoint = Arc::new(Rejecting(AtomicBool::new(false)));
+    let node = thread::spawn(move || {
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(LIMIT)).unwrap();
+        let ws = websocket::client(client, &addr.to_string(), "", true).unwrap();
+        let confirmed = std::cell::RefCell::new(Arc::new(Catalog::default()));
+        node_session(
+            (ws, &Link::new("registration")),
+            &|_| Arc::clone(&endpoint) as Arc<dyn Endpoint>,
+            &|_| {
+                if endpoint.0.load(Relaxed) {
+                    report(id, &Catalog::default(), 2)
+                } else {
+                    report(id, &confirmed.borrow(), 1)
+                }
+            },
+            &|catalog| {
+                confirmed.replace(catalog);
+                Ok(())
+            },
+            &|| true,
+            &|_| (),
+            &Arc::default(),
+        )
+    });
+    let (mut server, _) = listener.accept().unwrap();
+    server.set_read_timeout(Some(LIMIT)).unwrap();
+    let bytes = websocket::read_headers(&mut server, Instant::now() + LIMIT).unwrap();
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    assert!(request.parse(&bytes).unwrap().is_complete());
+    let mut session = Protocol::new(websocket::server(server, request.headers).unwrap());
+    let ToCenter::Register(initial) = session.expect(&|| false).unwrap() else {
+        panic!("节点未注册");
+    };
+    assert!(initial.models.is_empty());
+    session.send(ToNode::Registered).unwrap();
+    wait_for(|| {
+        session.flush().unwrap();
+        session.ws.ready()
+    });
+    session
+        .send(ToNode::Catalog(Cow::Borrowed(&catalog)))
+        .unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Report(report) if report.advert.models == [MODEL]
+    ));
+    let attempt = Uuid::new_v4();
+    session
+        .send(ToNode::Dispatch(Job {
+            request: Uuid::new_v4(),
+            proof: 1,
+            attempt,
+            day: day(),
+            body: json!({"model":MODEL}),
+            retry: false,
+            remaining_ms: 1_000,
+        }))
+        .unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Reply {
+            event: Event::Started,
+            ..
+        }
+    ));
+    session.send(ToNode::Credit { attempt, count: 1 }).unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Report(report) if report.advert.models.is_empty() && report.revision == 2
+    ));
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Reply {
+            event: Event::Finished(_, Some(Fault::UnknownModel)),
+            ..
+        }
+    ));
+    drop(session);
+    assert_eq!(node.join().unwrap(), Err(Fault::Offline));
 }
 
 // CS-02：同 IP 反复注册不打断流；原代理退出后才可接管。
@@ -242,7 +680,7 @@ fn occupied_ip_preserves_stream_and_allows_handover() {
     let stop = Arc::new(AtomicBool::new(false));
     let ip = "127.0.0.1";
     let (first, next) = (Uuid::new_v4(), Uuid::new_v4());
-    let (client, server) = socket_pair(&rt, &stop, ip, "first");
+    let (client, server) = socket_pair(&rt, &stop, ip, "first", true);
     let active = Arc::new(AtomicBool::new(true));
     let node = start_node(
         client,
@@ -255,7 +693,7 @@ fn occupied_ip_preserves_stream_and_allows_handover() {
         Arc::default(),
     );
     let rejected = |id| {
-        let (ws, worker) = socket_pair(&rt, &stop, ip, "denied");
+        let (ws, worker) = socket_pair(&rt, &stop, ip, "denied", true);
         let mut protocol = Protocol::new(ws);
         protocol.send(ToCenter::Register(advert(id))).unwrap();
         assert!(matches!(
@@ -291,8 +729,10 @@ fn occupied_ip_preserves_stream_and_allows_handover() {
     active.store(false, Relaxed);
     assert_eq!(node.join().unwrap(), Err(Fault::Offline));
     server.join().unwrap();
-    let (ws, server) = socket_pair(&rt, &stop, ip, "next");
-    let current = register_raw(ws, next);
+    let (ws, server) = socket_pair(&rt, &stop, ip, "next", true);
+    let mut current = register_raw(ws, next);
+    let catalog = expect_catalog(&mut current);
+    publish(&mut current, &report(next, &catalog, 1));
     rejected(first);
     assert_eq!(rt.pool.rows().1[0].login, "next");
     assert_eq!(rt.pool.available(MODEL), 1);
@@ -306,8 +746,9 @@ fn occupied_join_stops_during_backoff() {
     let root = tempfile::tempdir().unwrap();
     let center = runtime(root.path());
     let stop = Arc::new(AtomicBool::new(false));
-    let (ws, server) = socket_pair(&center, &stop, "127.0.0.1", "first");
-    let owner = register_raw(ws, Uuid::new_v4());
+    let (ws, server) = socket_pair(&center, &stop, "127.0.0.1", "first", false);
+    let mut owner = register_raw(ws, Uuid::new_v4());
+    heartbeat_ack(&mut owner);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let target = ("127.0.0.1", listener.local_addr().unwrap().port());
@@ -340,7 +781,7 @@ fn real_ws_backpressure_cancel_and_rejoin() {
     let rt = runtime(root.path());
     let id = Uuid::new_v4();
     let stop = Arc::new(AtomicBool::new(false));
-    let (client, server) = socket_pair(&rt, &stop, "10.10.1.5", "演示007");
+    let (client, server) = socket_pair(&rt, &stop, "10.10.1.5", "演示007", true);
     let (cancelled, cancelled_rx) = mpsc::sync_channel(1);
     let model = Arc::new(Model {
         attempted_chunks: AtomicUsize::new(0),
@@ -411,8 +852,11 @@ fn real_ws_backpressure_cancel_and_rejoin() {
     let cancelled_attempt = cancelled_rx.recv_timeout(LIMIT).unwrap();
 
     // 同 UUID 的新连接替换旧连接；旧代次断开及迟到的尝试不会撤销新注册。
-    let (new, newer_server) = socket_pair(&rt, &stop, "10.11.2.6", "");
+    let (new, newer_server) = socket_pair(&rt, &stop, "10.11.2.6", "", true);
     let mut current = register_raw(new, id);
+    let catalog = expect_catalog(&mut current);
+    let qualified = report(id, &catalog, 1);
+    publish(&mut current, &qualified);
     assert_eq!(node.join().unwrap(), Err(Fault::Offline));
     server.join().unwrap();
     assert_eq!(rt.pool.available(MODEL), 1);
@@ -427,19 +871,11 @@ fn real_ws_backpressure_cancel_and_rejoin() {
         current.flush().unwrap();
         current.ws.ready()
     });
-    let mut not_ready = advert(id);
-    not_ready.ready = false;
-    current.send(ToCenter::Heartbeat(not_ready)).unwrap();
-    assert!(matches!(
-        current.expect(&|| false).unwrap(),
-        ToNode::Heartbeat
-    ));
+    let mut not_ready = qualified.clone();
+    not_ready.advert.ready = false;
+    publish(&mut current, &not_ready);
     assert_eq!(rt.pool.available(MODEL), 0);
-    current.send(ToCenter::Heartbeat(advert(id))).unwrap();
-    assert!(matches!(
-        current.expect(&|| false).unwrap(),
-        ToNode::Heartbeat
-    ));
+    publish(&mut current, &qualified);
     assert_eq!(rt.pool.available(MODEL), 1);
 
     // 旧节点未携带登录名，不能继续显示上个会话的用户。
@@ -449,7 +885,7 @@ fn real_ws_backpressure_cancel_and_rejoin() {
         .is_empty());
     current.send(ToCenter::Leave).unwrap();
     assert!(matches!(
-        current.expect::<ToNode>(&|| false),
+        current.expect::<ToNode<'static>>(&|| false),
         Err(Fault::Offline)
     ));
     newer_server.join().unwrap();
@@ -466,7 +902,7 @@ fn real_ws_backpressure_cancel_and_rejoin() {
         total: 20,
     };
     receipts.save(late, late_usage);
-    let (new, server) = socket_pair(&rt, &stop, "10.19.2.7", "demo002");
+    let (new, server) = socket_pair(&rt, &stop, "10.19.2.7", "demo002", true);
     let node = start_node(
         new,
         id,
@@ -513,7 +949,7 @@ fn gateway_detail_is_optional_for_older_centers_and_nodes() {
     assert_eq!(value["data"]["gateway"], "UnknownIssuer");
     value["data"].as_object_mut().unwrap().remove("gateway");
     assert!(matches!(
-        serde_json::from_value::<ToCenter>(value).unwrap(),
+        serde_json::from_value::<ToCenter<'static>>(value).unwrap(),
         ToCenter::Reply {
             event: Event::Finished(_, Some(Fault::Offline)),
             gateway: None,

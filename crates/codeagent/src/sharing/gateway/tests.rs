@@ -15,9 +15,14 @@ thread_local! {
 struct Script {
     response: Option<Vec<u8>>,
     request: Rc<RefCell<Vec<u8>>>,
+    stall: bool,
 }
 
 fn with_mock_response<T>(response: Vec<u8>, f: impl FnOnce() -> T) -> (T, Vec<u8>) {
+    with_mock(response, false, f)
+}
+
+fn with_mock<T>(response: Vec<u8>, stall: bool, f: impl FnOnce() -> T) -> (T, Vec<u8>) {
     struct Restore(Option<Script>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -28,6 +33,7 @@ fn with_mock_response<T>(response: Vec<u8>, f: impl FnOnce() -> T) -> (T, Vec<u8
     let _restore = Restore(MOCK.replace(Some(Script {
         response: Some(response),
         request: Rc::clone(&request),
+        stall,
     })));
     let result = f();
     let request = request.take();
@@ -37,6 +43,7 @@ fn with_mock_response<T>(response: Vec<u8>, f: impl FnOnce() -> T) -> (T, Vec<u8
 pub(super) struct Transport {
     input: Cursor<Vec<u8>>,
     output: Rc<RefCell<Vec<u8>>>,
+    stall: bool,
 }
 
 pub(super) fn mock_transport() -> Option<Transport> {
@@ -45,6 +52,7 @@ pub(super) fn mock_transport() -> Option<Transport> {
         Some(Transport {
             input: Cursor::new(script.response.take().unwrap_or_default()),
             output: Rc::clone(&script.request),
+            stall: script.stall,
         })
     })
 }
@@ -53,7 +61,10 @@ impl Read for Transport {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         // 逐字节交付以覆盖 HTTP framing 和 SSE 字符同时碎片化。
         let size = bytes.len().min(1);
-        self.input.read(&mut bytes[..size])
+        match self.input.read(&mut bytes[..size]) {
+            Ok(0) if self.stall && size > 0 => Err(io::ErrorKind::TimedOut.into()),
+            result => result,
+        }
     }
 }
 
@@ -354,7 +365,13 @@ fn only_explicit_node_quota_is_switchable_and_redirect_is_not_followed() {
             "{\"error\":\"raw-sensitive-body\"}",
             Fault::Invalid,
         ),
-        (404, "", "", Fault::UnknownModel),
+        (404, "", "", Fault::UpstreamNotFound),
+        (
+            404,
+            "",
+            r#"{"error":{"code":"model_not_found"}}"#,
+            Fault::UnknownModel,
+        ),
         (503, "", "", Fault::Broken),
         (
             302,
@@ -390,11 +407,36 @@ fn only_explicit_node_quota_is_switchable_and_redirect_is_not_followed() {
     }
 }
 
+// CS-07、CS-14：网关路由错误没有提供模型不存在的证据。
+#[test]
+fn route_not_found_is_not_evidence_of_model_denial() {
+    let ((_, fault, events), _) = run_script(
+        &input(),
+        json_response(404, "", r#"{"error":{"code":"route_not_found"}}"#),
+    );
+    assert_ne!(fault, Some(Fault::UnknownModel));
+    assert_eq!(fault.unwrap().status(), 404);
+    assert!(matches!(events.as_slice(), [Event::Started]));
+}
+
+#[test]
+fn explicit_upstream_model_missing_code_is_not_a_retryable_stream_fault() {
+    for reply in [
+        json_response(400, "", r#"{"error":{"code":"model_not_found"}}"#),
+        sse("data: {\"error\":{\"code\":\"model_not_found\"}}\n\n"),
+    ] {
+        let ((_, fault, events), _) = run_script(&input(), reply);
+        assert_eq!(fault, Some(Fault::UnknownModel));
+        assert!(matches!(events.as_slice(), [Event::Started]));
+    }
+}
+
 #[test]
 fn explicit_local_probe_uses_one_short_request_and_honors_deadline() {
     // CS-18：测试只发一个固定短请求，没有工具，没有认证恢复。
-    let (status, wire) =
-        with_mock_response(sse(COMPLETE), || probe("flash", "test-token", deadline()));
+    let (status, wire) = with_mock_response(sse(COMPLETE), || {
+        probe("flash", "test-token", deadline(), &mut |_| true, &|| false)
+    });
     assert_eq!(status, Ok(()));
     let (_, body) = request_json(&wire);
     assert_eq!(body["thinking"]["type"], "disabled");
@@ -402,15 +444,72 @@ fn explicit_local_probe_uses_one_short_request_and_honors_deadline() {
     assert!(body.get("tools").is_none());
     assert!(body.get("reasoning_effort").is_none());
     let (status, wire) = with_mock_response(json_response(401, "", ""), || {
-        probe("flash", "test-token", deadline())
+        probe("flash", "test-token", deadline(), &mut |_| true, &|| false)
     });
     assert_eq!(status, Err(Fault::Auth));
     request_json(&wire);
     let (status, wire) = with_mock_response(sse(COMPLETE), || {
-        probe("flash", "test-token", Instant::now())
+        probe(
+            "flash",
+            "test-token",
+            Instant::now(),
+            &mut |_| true,
+            &|| false,
+        )
     });
     assert_eq!(status, Err(Fault::Deadline));
     assert_eq!(wire, Vec::<u8>::new());
+}
+
+#[test]
+fn probe_requires_a_nonempty_normal_answer_and_keeps_reported_usage_on_failure() {
+    let tail = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+    let no_text = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"  \",\"reasoning_content\":\"hidden\"}},\"finish_reason\":\"stop\"}}]}}\n\n{tail}");
+    let content_without_done = COMPLETE.split_once("data: [DONE]").unwrap().0;
+    for (reply, expected, counted) in [
+        (sse(&no_text), Fault::Broken, 5),
+        (sse(content_without_done), Fault::Broken, 0),
+        (json_response(403, "", "{}"), Fault::Forbidden, 0),
+    ] {
+        let mut total = 0;
+        let (result, wire) = with_mock_response(reply, || {
+            probe(
+                "test/exact",
+                "test-token",
+                deadline(),
+                &mut |event| {
+                    if let Event::Usage(usage) = event {
+                        total = usage.total;
+                    }
+                    true
+                },
+                &|| false,
+            )
+        });
+        assert_eq!(result, Err(expected));
+        assert_eq!(total, counted);
+        let (head, body) = request_json(&wire);
+        assert!(head.contains("X-Auth-Token: test-token"));
+        assert_eq!(body["model"], "test/exact");
+        assert_eq!(
+            body["messages"],
+            json!([{"role":"user","content":"请回复 OK。"}])
+        );
+    }
+    let stall =
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\n"
+            .to_vec();
+    let (result, wire) = with_mock(stall, true, || {
+        probe(
+            "test/exact",
+            "test-token",
+            Instant::now() + Duration::from_millis(30),
+            &mut |_| true,
+            &|| false,
+        )
+    });
+    assert_eq!(result, Err(Fault::Deadline));
+    request_json(&wire);
 }
 
 #[test]

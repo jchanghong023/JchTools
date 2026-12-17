@@ -30,7 +30,13 @@ pub(super) fn validate(body: &mut Value, models: &[String]) -> Result<(), Fault>
     }
 }
 
-pub(super) fn probe(model: &str, token: &str, deadline: Instant) -> Result<(), Fault> {
+pub(super) fn probe(
+    model: &str,
+    token: &str,
+    deadline: Instant,
+    emit: &mut dyn FnMut(Event) -> bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), Fault> {
     let body = json!({
         "model":model,"messages":[{"role":"user","content":"请回复 OK。"}],
         "max_tokens":16,"thinking":{"type":"disabled"},
@@ -41,19 +47,22 @@ pub(super) fn probe(model: &str, token: &str, deadline: Instant) -> Result<(), F
         token,
         deadline,
         &mut |event| {
-            if let Event::Chunk(chunk) = event {
+            if let Event::Chunk(chunk) = &event {
                 text |= chunk["choices"][0]["delta"]["content"]
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty());
             }
-            true
+            emit(event)
         },
-        &|| false,
+        cancel,
     );
     match fault {
         Some(fault) => Err(fault),
         None if text => Ok(()),
-        None => Err(Fault::Broken),
+        None => {
+            tracing::warn!(event = "codeagent_probe_empty", %model, "上游探测正常结束，但未返回有效正文");
+            Err(Fault::Broken)
+        }
     }
 }
 
@@ -221,8 +230,12 @@ impl Call<'_> {
                 continue;
             }
             let mut chunk: Value = serde_json::from_str(text).map_err(|_| Fault::Broken)?;
-            if chunk.get("error").is_some_and(|error| !error.is_null()) {
-                return Err(Fault::Broken);
+            if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+                return Err(if http::model_missing(error) {
+                    Fault::UnknownModel
+                } else {
+                    Fault::Broken
+                });
             }
             let now = Instant::now();
             if let Some(current) = response::usage(&chunk["usage"]) {

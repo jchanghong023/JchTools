@@ -1,0 +1,202 @@
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use super::{Arc, Catalog, Duration, Fault, HashMap, Instant, Uuid};
+
+#[derive(Default)]
+pub(super) struct Validation {
+    pub(super) catalog: Arc<Catalog>,
+    // 令牌不透明；无法从不同令牌安全确认同一账号，不记录、不上传。
+    pub(super) credential: Option<String>,
+    pub(super) identity: u64,
+    pub(super) revision: u64,
+    pub(super) models: HashMap<String, Model>,
+}
+
+#[derive(Default)]
+pub(super) struct Model {
+    stamp: u64,
+    failures: u32,
+    blocked: bool,
+    phase: Phase,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Pending,
+    Checking,
+    Passed(Arc<Proof>),
+    Retry(Fault, Instant),
+    Refused(Fault),
+}
+
+pub(super) struct Proof {
+    pub(super) revision: u64,
+    pub(super) version: Uuid,
+    revoked: AtomicBool,
+}
+
+impl Proof {
+    pub(super) fn revoked(&self) -> bool {
+        self.revoked.load(Relaxed)
+    }
+}
+
+pub(super) struct Ticket {
+    pub(super) model: String,
+    stamp: u64,
+}
+
+impl Validation {
+    pub(super) fn catalog(&mut self, catalog: Arc<Catalog>) {
+        if Arc::ptr_eq(&catalog, &self.catalog) || *catalog == *self.catalog {
+            return;
+        }
+        if catalog.versions != self.catalog.versions {
+            self.revision += 1;
+            self.models
+                .retain(|id, _| catalog.versions.get(id) == self.catalog.versions.get(id));
+            for id in &catalog.models {
+                if catalog.versions.contains_key(id) && !self.models.contains_key(id) {
+                    self.models.insert(id.clone(), Model::default());
+                }
+            }
+        }
+        self.catalog = catalog;
+    }
+
+    pub(super) fn observe(&mut self, credential: Option<&str>) -> bool {
+        if self.credential.as_deref() == credential {
+            return false;
+        }
+        self.credential = credential.map(str::to_owned);
+        self.identity += 1;
+        self.revision += 1;
+        for model in self.models.values_mut() {
+            *model = Model::default();
+        }
+        true
+    }
+
+    pub(super) fn next(&self, now: Instant) -> Option<&str> {
+        self.catalog.models.iter().map(String::as_str).find(|id| {
+            self.models.get(*id).is_some_and(|model| match model.phase {
+                Phase::Pending => true,
+                Phase::Retry(_, at) => now >= at,
+                _ => false,
+            })
+        })
+    }
+
+    pub(super) fn begin(&mut self, id: String) -> Option<Ticket> {
+        let model = self.models.get_mut(&id)?;
+        self.revision += 1;
+        model.stamp = self.revision;
+        model.phase = Phase::Checking;
+        Some(Ticket {
+            model: id,
+            stamp: model.stamp,
+        })
+    }
+
+    pub(super) fn checking(&self, ticket: &Ticket) -> bool {
+        self.models.get(&ticket.model).is_some_and(|model| {
+            model.stamp == ticket.stamp && matches!(model.phase, Phase::Checking)
+        })
+    }
+
+    pub(super) fn end(&mut self, ticket: &Ticket, result: Result<(), Fault>, now: Instant) {
+        let Some(model) = self
+            .models
+            .get_mut(&ticket.model)
+            .filter(|model| model.stamp == ticket.stamp && matches!(model.phase, Phase::Checking))
+        else {
+            return;
+        };
+        self.revision += 1;
+        model.stamp = self.revision;
+        model.phase = match result {
+            Ok(()) => {
+                model.failures = 0;
+                model.blocked = false;
+                Phase::Passed(Arc::new(Proof {
+                    revision: model.stamp,
+                    version: self.catalog.versions[&ticket.model],
+                    revoked: AtomicBool::new(false),
+                }))
+            }
+            Err(fault) if !model.blocked && transient(fault) => {
+                let shift = model.failures.min(5);
+                model.failures = (model.failures + 1).min(5);
+                let delay = (1 << shift).min(30);
+                let delay = match fault {
+                    Fault::Rate(Some(retry)) | Fault::Quota(Some(retry)) => delay.max(retry),
+                    _ => delay,
+                };
+                Phase::Retry(fault, now + Duration::from_secs(delay.min(86_400)))
+            }
+            Err(fault) => {
+                model.blocked = true;
+                Phase::Refused(fault)
+            }
+        };
+    }
+
+    pub(super) fn allows_retry(&self, id: &str, proof: &Proof) -> bool {
+        !proof.revoked()
+            && self
+                .catalog
+                .versions
+                .get(id)
+                .is_none_or(|version| *version == proof.version)
+            && self.models.get(id).is_none_or(|model| !model.blocked)
+    }
+
+    pub(super) fn revoke(&mut self, id: &str, proof: &Proof, fault: Fault) {
+        // 即使目录或账号已更新，也撤销仍由在途请求持有的旧 proof。
+        proof.revoked.store(true, Relaxed);
+        let Some(model) = self.models.get_mut(id) else {
+            return;
+        };
+        if model
+            .proof()
+            .is_some_and(|current| current.revision == proof.revision)
+        {
+            model.blocked = true;
+            model.phase = Phase::Refused(fault);
+            self.revision += 1;
+        }
+    }
+}
+
+impl Model {
+    pub(super) fn proof(&self) -> Option<&Arc<Proof>> {
+        match &self.phase {
+            Phase::Passed(proof) => Some(proof),
+            _ => None,
+        }
+    }
+
+    pub(super) fn label(&self) -> String {
+        match self.phase {
+            Phase::Pending => "待验证".to_owned(),
+            Phase::Checking => "验证中".to_owned(),
+            Phase::Passed(_) => "可用".to_owned(),
+            Phase::Retry(fault, _) => format!("暂未通过：{}", fault.message()),
+            Phase::Refused(fault) => format!("未通过：{}", fault.message()),
+        }
+    }
+}
+
+fn transient(fault: Fault) -> bool {
+    matches!(
+        fault,
+        Fault::Gateway(_)
+            | Fault::Timeout
+            | Fault::Deadline
+            | Fault::Broken
+            | Fault::Rate(_)
+            | Fault::Quota(_)
+            | Fault::Offline
+    )
+}

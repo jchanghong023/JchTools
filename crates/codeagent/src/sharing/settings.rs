@@ -1,5 +1,5 @@
 //! CS-01/08/10/14：本机设置和只对当前后台实例生效的控制请求。无网络管理入口。
-use super::{Monitor, Uuid};
+use super::{Catalog, Monitor, Uuid};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::net::UdpSocket;
@@ -29,6 +29,10 @@ fn test_port() -> Option<u16> {
         .parse()
         .ok()
         .filter(|&port| port != 0)
+}
+
+pub fn is_center() -> bool {
+    local_center_target().is_some()
 }
 
 pub(super) fn local_center_target() -> Option<(&'static str, u16)> {
@@ -109,7 +113,7 @@ impl Config {
     pub fn base_url(&self) -> String {
         format!("http://{}/v1", self.authority())
     }
-    pub fn validate(&mut self) -> Result<(), String> {
+    pub fn validate_preferences(&self) -> Result<(), String> {
         if !(1..=64).contains(&self.capacity) {
             return Err("并发上限应为 1～64".into());
         }
@@ -119,6 +123,10 @@ impl Config {
         {
             return Err("每日共享上限应为正整数或不限".into());
         }
+        Ok(())
+    }
+    pub fn validate(&mut self) -> Result<(), String> {
+        self.validate_preferences()?;
         self.model = self.model.trim().into();
         if self.models.is_empty() || self.models.len() > 64 {
             return Err("请配置 1～64 个模型".into());
@@ -160,7 +168,7 @@ pub(super) fn root() -> Result<PathBuf, String> {
         jchtools_foundation::xberg_settings::state_dir()
     }
 }
-fn db() -> Result<Connection, String> {
+pub(super) fn db() -> Result<Connection, String> {
     let root = root()?;
     std::fs::create_dir_all(&root).map_err(|_| STORE_ERROR)?;
     open(&root)
@@ -186,40 +194,221 @@ fn put(c: &Connection, k: &str, v: impl rusqlite::ToSql) -> Result<(), String> {
     .map(|_| ())
     .map_err(|_| STORE_ERROR.into())
 }
-pub(super) fn stored(c: &Connection) -> Result<Config, String> {
-    let mut config = match get::<String>(c, "config")? {
-        Some(text) => serde_json::from_str::<Config>(&text).map_err(|_| STORE_ERROR)?,
-        None => Config::default(),
-    };
+fn raw(c: &Connection) -> Result<Config, String> {
+    get::<String>(c, "config")?
+        .map(|text| serde_json::from_str(&text).map_err(|_| STORE_ERROR.to_owned()))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn cached(c: &Connection) -> Result<Option<String>, String> {
+    get(c, "remote_catalog")
+}
+
+pub(super) fn stored_for(c: &Connection, center: bool) -> Result<Config, String> {
+    let mut config = raw(c)?;
+    if !center {
+        let Some(text) = cached(c)? else {
+            config.validate_preferences()?;
+            config.models.clear();
+            config.model.clear();
+            config.selected_model.clear();
+            return Ok(config);
+        };
+        let catalog: Catalog = serde_json::from_str(&text).map_err(|_| STORE_ERROR)?;
+        config.models = catalog.models;
+        config.model = catalog.model;
+    }
     config.validate()?;
     Ok(config)
 }
-pub fn load() -> Result<Config, String> {
-    stored(&db()?)
+
+pub(super) fn stored(c: &Connection) -> Result<Config, String> {
+    stored_for(c, is_center())
 }
-pub(super) fn persist(c: &Connection, config: &Config) -> Result<(), String> {
+
+pub fn load() -> Result<Config, String> {
+    let mut c = db()?;
+    let tx = c.transaction().map_err(|_| STORE_ERROR)?;
+    stored(&tx)
+}
+
+fn write_config(c: &Connection, config: &Config) -> Result<(), String> {
     put(
         c,
         "config",
         serde_json::to_string(config).map_err(|_| STORE_ERROR)?,
     )
 }
+
+// 健康查询和 WS 共用中心持久化序号。较早发出的任一通道响应不能回滚个人选择。
+pub(super) fn cache(c: &Connection, catalog: &Catalog, websocket: bool) -> Result<(), String> {
+    catalog.validate()?;
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| STORE_ERROR)?;
+    let old = cached(&tx)?.and_then(|text| serde_json::from_str::<Catalog>(&text).ok());
+    if old
+        .as_ref()
+        .is_some_and(|item| item.serial >= catalog.serial && item != catalog)
+    {
+        return Err("目录已变化，已忽略较早的结果".into());
+    }
+    if websocket {
+        put(&tx, "ws_revision", ws_revision(&tx).saturating_add(1))?;
+    }
+    if old.as_ref() == Some(catalog) {
+        return tx.commit().map_err(|_| STORE_ERROR.into());
+    }
+    let text = serde_json::to_string(catalog).map_err(|_| STORE_ERROR)?;
+    let mut config = raw(&tx)?;
+    if !catalog.models.contains(&config.selected_model) {
+        if !config.selected_model.is_empty() {
+            put(&tx, "selection_changed", true)?;
+        }
+        config.selected_model.clone_from(&catalog.model);
+        write_config(&tx, &config)?;
+    }
+    put(&tx, "remote_catalog", text)?;
+    tx.commit().map_err(|_| STORE_ERROR.into())
+}
+
+pub(super) fn ws_revision(c: &Connection) -> u64 {
+    get(c, "ws_revision").ok().flatten().unwrap_or_default()
+}
+
+pub(super) fn changed(c: &Connection) -> bool {
+    get::<bool>(c, "selection_changed")
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) enum Section {
+    All,
+    Catalog,
+    Preferences,
+}
+
+// 同一个 ID 跨中心重启保留代次；删除、重加（即使期间没有节点在线）也必须换代。
+pub(super) fn center_catalog(c: &Connection, config: &Config) -> Result<Catalog, String> {
+    let previous: Catalog = get::<String>(c, "center_catalog")?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    if previous.models == config.models
+        && previous.model == config.model
+        && previous.validate().is_ok()
+    {
+        return Ok(previous);
+    }
+    let catalog = previous.updated(config);
+    put(
+        c,
+        "center_catalog",
+        serde_json::to_string(&catalog).map_err(|_| STORE_ERROR)?,
+    )?;
+    Ok(catalog)
+}
+
+pub(super) fn apply(
+    c: &Connection,
+    config: &Config,
+    section: Section,
+    center: bool,
+) -> Result<(Config, Option<Catalog>), String> {
+    let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| STORE_ERROR)?;
+    let mut next = stored_for(&tx, center)?;
+    let previous = next.selected_model.clone();
+    if !matches!(section, Section::Preferences) {
+        if !center
+            && (matches!(section, Section::Catalog)
+                || config.models != next.models
+                || config.model != next.model)
+        {
+            return Err("仅中心电脑可修改模型目录和默认项".into());
+        }
+        next.models.clone_from(&config.models);
+        next.model.clone_from(&config.model);
+    }
+    if !matches!(section, Section::Catalog) {
+        next.sharing = config.sharing;
+        next.capacity = config.capacity;
+        next.daily_limit = config.daily_limit;
+        if !config.selected_model.is_empty()
+            && (matches!(section, Section::All) || next.models.contains(&config.selected_model))
+        {
+            next.selected_model.clone_from(&config.selected_model);
+        }
+    }
+    if center || !next.models.is_empty() {
+        next.validate()?;
+    } else {
+        next.validate_preferences()?;
+        next.selected_model.clear();
+    }
+    if next.selected_model != previous {
+        put(
+            &tx,
+            "selection_changed",
+            !previous.is_empty() && !next.models.contains(&previous),
+        )?;
+    }
+    // 普通节点的快照永远不写入中心目录；角色切换后不能把远端缓存变成中心设置。
+    let catalog = if center {
+        write_config(&tx, &next)?;
+        Some(center_catalog(&tx, &next)?)
+    } else {
+        let mut local = raw(&tx)?;
+        local.sharing = next.sharing;
+        local.capacity = next.capacity;
+        local.daily_limit = next.daily_limit;
+        if !next.selected_model.is_empty() {
+            local.selected_model.clone_from(&next.selected_model);
+        }
+        write_config(&tx, &local)?;
+        None
+    };
+    tx.commit().map_err(|_| STORE_ERROR)?;
+    Ok((next, catalog))
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum Control {
     Save(Config),
+    Update(Config, Section),
+    Probe(String, Uuid),
     RecheckAddress,
 }
 
 pub fn save(config: &Config) -> Result<(), String> {
-    let mut config = config.clone();
-    config.validate()?;
+    update(config, Section::All)
+}
+pub fn save_catalog(config: &Config) -> Result<(), String> {
+    update(config, Section::Catalog)
+}
+pub fn save_preferences(config: &Config) -> Result<(), String> {
+    update(config, Section::Preferences)
+}
+fn update(config: &Config, section: Section) -> Result<(), String> {
     let c = db()?;
     let service = crate::codeagent::status()?;
     if !service.running {
-        return persist(&c, &config);
+        return apply(&c, config, section, is_center()).map(|_| ());
     }
     let instance = live_instance(&c, service.pid)?;
-    send(&c, &instance, &Control::Save(config))
+    send(&c, &instance, &Control::Update(config.clone(), section))
+}
+
+pub(super) fn manual(model: &str, request_id: Uuid) -> Result<(), String> {
+    let service = crate::codeagent::status()?;
+    if !service.running {
+        // 尚未投递控制请求时才能直测。回执超时不重发。
+        return super::node::probe(model).map_err(|fault| fault.message().to_owned());
+    }
+    let c = db()?;
+    let instance = live_instance(&c, service.pid)?;
+    send(&c, &instance, &Control::Probe(model.to_owned(), request_id))
 }
 
 fn send(c: &Connection, instance: &str, action: &Control) -> Result<(), String> {
@@ -232,7 +421,12 @@ fn send(c: &Connection, instance: &str, action: &Control) -> Result<(), String> 
     )
     .map_err(|_| STORE_ERROR)?;
     let id = c.last_insert_rowid();
-    let until = Instant::now() + Duration::from_secs(11);
+    let until = Instant::now()
+        + Duration::from_secs(if matches!(action, Control::Probe(..)) {
+            27
+        } else {
+            11
+        });
     while Instant::now() < until {
         let result: Option<Option<String>> = c
             .query_row("SELECT result FROM controls WHERE id=?1", [id], |r| {
@@ -287,6 +481,11 @@ pub(super) fn pending(c: &Connection, instance: &str) -> Result<Option<(i64, Con
             .map_err(|_| STORE_ERROR.into())
     })
     .transpose()
+}
+pub(super) fn claim_probe(c: &Connection, id: i64) -> Result<(), String> {
+    c.execute("UPDATE controls SET expires=0 WHERE id=?1", [id])
+        .map(|_| ())
+        .map_err(|_| STORE_ERROR.into())
 }
 pub(super) fn respond(c: &Connection, id: i64, message: &str) -> Result<(), String> {
     c.execute(

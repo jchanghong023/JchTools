@@ -1,12 +1,15 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{day, ledger::Ledger, Advert, Endpoint, Event, Fault, Job, Metric, NodeRow, Sample};
+use super::{
+    day, ledger::Ledger, Advert, Catalog, Endpoint, Event, Fault, Job, Metric, NodeRow, Report,
+    Sample,
+};
 
 const ROUTING_WINDOW: Duration = Duration::from_secs(60);
 const RENT: Duration = Duration::from_secs(30);
@@ -38,6 +41,7 @@ impl Clock for SystemClock {
 
 #[derive(Default)]
 struct State {
+    catalog: HashMap<String, Uuid>,
     nodes: BTreeMap<Uuid, Member>,
     routes: BTreeMap<String, ModelRoute>,
     stats: Counts,
@@ -45,6 +49,8 @@ struct State {
 
 #[derive(Default)]
 struct ModelRoute {
+    version: Uuid,
+    active: usize,
     cursor: Option<Uuid>,
     recent: BTreeMap<Uuid, VecDeque<Instant>>,
 }
@@ -61,6 +67,7 @@ struct Counts {
 
 struct Member {
     advert: Advert,
+    eligible: HashMap<String, Grant>,
     ip: String,
     login: String,
     last_seen: Instant,
@@ -75,6 +82,30 @@ struct Connection {
     active: u32,
     refreshing: u32,
     probe: bool,
+    legacy: bool,
+    revision: Option<u64>,
+    rejected: HashMap<String, Grant>,
+}
+
+impl Connection {
+    fn new(generation: Uuid, endpoint: Arc<dyn Endpoint>) -> Self {
+        Self {
+            generation,
+            endpoint,
+            active: 0,
+            refreshing: 0,
+            probe: false,
+            legacy: false,
+            revision: None,
+            rejected: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Grant {
+    version: Uuid,
+    proof: u64,
 }
 
 struct Cooldown {
@@ -108,11 +139,17 @@ impl Member {
             && self.connection.as_ref().is_some_and(|c| !c.probe)
     }
 
-    fn supports(&self, model: &str) -> bool {
-        self.advert
-            .models
-            .iter()
-            .any(|candidate| candidate == model)
+    fn grant(&self, model: &str) -> Option<Grant> {
+        self.eligible.get(model).copied()
+    }
+
+    fn update_advert(&mut self, mut advert: Advert, now: Instant) {
+        if self.advert.limited && !advert.limited && self.reason == Some(Fault::Limited) {
+            self.reason = None;
+        }
+        advert.models = Vec::new();
+        self.advert = advert;
+        self.last_seen = now;
     }
 
     fn fail(&mut self, fault: Fault, now: Instant) {
@@ -170,6 +207,8 @@ impl Member {
 
 struct Slot<'a> {
     pool: &'a Pool,
+    model: &'a str,
+    grant: Grant,
     id: Uuid,
     generation: Uuid,
     endpoint: Arc<dyn Endpoint>,
@@ -178,30 +217,107 @@ struct Slot<'a> {
 }
 
 impl Slot<'_> {
-    fn state(&self, update: impl FnOnce(&mut Member)) {
-        if let Some(node) = self.pool.lock().nodes.get_mut(&self.id) {
-            if node
-                .connection
+    fn member<'a>(&self, state: &'a mut State) -> Option<&'a mut Member> {
+        state.nodes.get_mut(&self.id).filter(|node| {
+            node.connection
                 .as_ref()
-                .is_some_and(|c| c.generation == self.generation)
+                .is_some_and(|connection| connection.generation == self.generation)
+        })
+    }
+
+    fn start_attempt(&self, retry: bool, now: Instant) -> Result<(), Fault> {
+        let mut state = self.pool.lock();
+        let node = state
+            .nodes
+            .get(&self.id)
+            .filter(|node| node.online(now))
+            .ok_or(Fault::Offline)?;
+        let connection = node
+            .connection
+            .as_ref()
+            .filter(|c| c.generation == self.generation)
+            .ok_or(Fault::Offline)?;
+        let version = state.catalog.get(self.model);
+        if retry {
+            // 同账号续跑允许刷新或删除导致资格不再发布，但明确拒绝或同名换代会使续跑失效。
+            if state
+                .routes
+                .get(self.model)
+                .is_none_or(|route| route.version != self.grant.version)
             {
-                update(node);
+                return Err(if version.is_some() {
+                    Fault::Busy
+                } else {
+                    Fault::UnknownModel
+                });
             }
+            if connection
+                .rejected
+                .get(self.model)
+                .is_some_and(|rejected| rejected.proof >= self.grant.proof)
+            {
+                return Err(Fault::Busy);
+            }
+            state.stats.dispatched += 1;
+            state.stats.retries += 1;
+        } else if *version.ok_or(Fault::UnknownModel)? != self.grant.version
+            || node.grant(self.model) != Some(self.grant)
+        {
+            return Err(Fault::Busy);
+        }
+        Ok(())
+    }
+
+    fn reject(&self, fault: Fault) {
+        let mut state = self.pool.lock();
+        if state
+            .routes
+            .get(self.model)
+            .is_none_or(|route| route.version != self.grant.version)
+        {
+            return;
+        }
+        let Some(node) = self.member(&mut state) else {
+            return;
+        };
+        let Some(connection) = node.connection.as_mut() else {
+            return;
+        };
+        // 其他模型的变化可能提高快照版本，但不能替代本模型的成功复验。
+        if let Some(rejected) = connection.rejected.get_mut(self.model) {
+            rejected.proof = rejected.proof.max(self.grant.proof);
+        } else {
+            connection
+                .rejected
+                .insert(self.model.to_owned(), self.grant);
+        }
+        if node
+            .eligible
+            .get(self.model)
+            .is_none_or(|grant| grant.proof <= self.grant.proof)
+        {
+            node.eligible.remove(self.model);
+            node.reason = Some(fault);
         }
     }
 
     fn mark_refreshing(&self) {
         self.refreshing.set(true);
-        self.state(|node| {
-            if let Some(connection) = &mut node.connection {
-                connection.refreshing += 1;
-            }
-        });
+        if let Some(connection) = self
+            .member(&mut self.pool.lock())
+            .and_then(|node| node.connection.as_mut())
+        {
+            connection.refreshing += 1;
+        }
     }
 
     fn record(&self, result: Result<(), Fault>) {
         let now = self.pool.clock.now();
-        self.state(|node| match result {
+        let mut state = self.pool.lock();
+        let Some(node) = self.member(&mut state) else {
+            return;
+        };
+        match result {
             Ok(()) => {
                 if self.probe && node.cooldown.as_ref().is_some_and(|c| c.until <= now) {
                     node.cooldown = None;
@@ -210,23 +326,31 @@ impl Slot<'_> {
                     node.reason = None;
                 }
             }
-            Err(Fault::Cancelled | Fault::Deadline) => (),
+            Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel) => (),
             Err(fault) => node.fail(fault, now),
-        });
+        }
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        self.state(|node| {
-            if let Some(connection) = &mut node.connection {
-                connection.active -= 1;
-                connection.refreshing -= u32::from(self.refreshing.get());
-                if self.probe {
-                    connection.probe = false;
-                }
+        let mut state = self.pool.lock();
+        if let Some(connection) = self
+            .member(&mut state)
+            .and_then(|node| node.connection.as_mut())
+        {
+            connection.active -= 1;
+            connection.refreshing -= u32::from(self.refreshing.get());
+            if self.probe {
+                connection.probe = false;
             }
-        });
+        }
+        if let Some(route) = state.routes.get_mut(self.model) {
+            route.active -= 1;
+            if route.active == 0 && !state.catalog.contains_key(self.model) {
+                state.routes.remove(self.model);
+            }
+        }
     }
 }
 
@@ -249,10 +373,48 @@ impl Pool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(super) fn set_catalog(&self, catalog: &Catalog) {
+        let mut state = self.lock();
+        let State {
+            catalog: previous,
+            nodes,
+            routes,
+            ..
+        } = &mut *state;
+        if *previous == catalog.versions {
+            return;
+        }
+        routes.retain(|model, route| {
+            let version = catalog.versions.get(model);
+            if version != previous.get(model) {
+                if let Some(&version) = version {
+                    route.version = version;
+                }
+                route.cursor = None;
+                route.recent.clear();
+            }
+            // 保留删除前已接单的目录代次；同名重加会淘汰该代次。
+            version.is_some() || route.active != 0
+        });
+        for node in nodes.values_mut() {
+            node.eligible
+                .retain(|model, grant| catalog.versions.get(model) == Some(&grant.version));
+            if let Some(connection) = node.connection.as_mut() {
+                connection.rejected.retain(|model, grant| {
+                    catalog.versions.get(model) == Some(&grant.version)
+                        || routes
+                            .get(model)
+                            .is_some_and(|route| route.version == grant.version)
+                });
+            }
+        }
+        previous.clone_from(&catalog.versions);
+    }
+
     pub(super) fn register(
         &self,
         generation: Uuid,
-        advert: Advert,
+        mut advert: Advert,
         ip: &str,
         login: &str,
         endpoint: Arc<dyn Endpoint>,
@@ -276,6 +438,8 @@ impl Pool {
                 state.nodes.remove(&id);
             }
         }
+        // 注册声明只用于上线，不能授予调度资格。
+        advert.models = Vec::new();
         if let Some(node) = state.nodes.get_mut(&advert.id) {
             if node
                 .cooldown
@@ -288,13 +452,8 @@ impl Pool {
             node.last_seen = now;
             ip.clone_into(&mut node.ip);
             login.clone_into(&mut node.login);
-            node.connection = Some(Connection {
-                generation,
-                endpoint,
-                active: 0,
-                refreshing: 0,
-                probe: false,
-            });
+            node.connection = Some(Connection::new(generation, endpoint));
+            node.eligible.clear();
             node.advert = advert;
             Self::persist(&self.ledger.register(node.advert.id, ip, login));
         } else {
@@ -303,16 +462,11 @@ impl Pool {
                 advert.id,
                 Member {
                     advert,
+                    eligible: HashMap::new(),
                     ip: ip.to_owned(),
                     login: login.to_owned(),
                     last_seen: now,
-                    connection: Some(Connection {
-                        generation,
-                        endpoint,
-                        active: 0,
-                        refreshing: 0,
-                        probe: false,
-                    }),
+                    connection: Some(Connection::new(generation, endpoint)),
                     cooldown: None,
                     reason: None,
                 },
@@ -335,11 +489,74 @@ impl Pool {
         {
             return false;
         }
-        if node.advert.limited && !advert.limited && node.reason == Some(Fault::Limited) {
-            node.reason = None;
+        node.update_advert(advert, now);
+        true
+    }
+
+    pub(super) fn report(&self, generation: Uuid, mut report: Report) -> bool {
+        let mut state = self.lock();
+        let now = self.clock.now();
+        let State { catalog, nodes, .. } = &mut *state;
+        let Some(node) = nodes
+            .get_mut(&report.advert.id)
+            .filter(|node| node.online(now))
+        else {
+            return false;
+        };
+        let Some(connection) = node
+            .connection
+            .as_mut()
+            .filter(|c| c.generation == generation)
+        else {
+            return false;
+        };
+        match connection.revision {
+            Some(revision) if revision > report.revision => {
+                node.last_seen = now;
+                return true;
+            }
+            Some(revision) if revision == report.revision => (),
+            _ => {
+                connection.revision = Some(report.revision);
+                connection.legacy = false;
+                node.eligible.clear();
+                for model in std::mem::take(&mut report.advert.models) {
+                    let (Some(&version), Some(&proof)) =
+                        (catalog.get(&model), report.proofs.get(&model))
+                    else {
+                        continue;
+                    };
+                    if report.versions.get(&model) == Some(&version)
+                        && proof <= report.revision
+                        && connection
+                            .rejected
+                            .get(&model)
+                            .is_none_or(|rejected| proof > rejected.proof)
+                    {
+                        node.eligible.insert(model, Grant { version, proof });
+                    }
+                }
+            }
         }
-        node.advert = advert;
-        node.last_seen = now;
+        node.update_advert(report.advert, now);
+        true
+    }
+
+    pub(super) fn legacy(&self, generation: Uuid, id: Uuid) -> bool {
+        let mut state = self.lock();
+        let now = self.clock.now();
+        let Some(connection) = state
+            .nodes
+            .get_mut(&id)
+            .filter(|node| node.online(now))
+            .and_then(|node| node.connection.as_mut())
+            .filter(|c| c.generation == generation)
+        else {
+            return false;
+        };
+        if connection.revision.is_none() {
+            connection.legacy = true;
+        }
         true
     }
 
@@ -374,7 +591,7 @@ impl Pool {
         state
             .nodes
             .values()
-            .filter(|node| node.supports(model) && node.selectable(now))
+            .filter(|node| node.grant(model).is_some() && node.selectable(now))
             .count()
     }
 
@@ -416,7 +633,9 @@ impl Pool {
             .iter()
             .map(|(&id, node)| {
                 let connected = node.online(now);
-                let selectable = node.selectable(now);
+                let legacy = node.connection.as_ref().is_some_and(|c| c.legacy);
+                let qualified = !node.eligible.is_empty();
+                let selectable = qualified && node.selectable(now);
                 let active = if connected { node.load() } else { 0 };
                 online += usize::from(connected);
                 available += usize::from(selectable);
@@ -427,6 +646,8 @@ impl Pool {
                 let last = now.saturating_duration_since(node.last_seen).as_secs();
                 let status = if !connected {
                     "离线"
+                } else if legacy {
+                    "待升级"
                 } else if node.advert.limited {
                     "今日已达限"
                 } else if node.refreshing() {
@@ -437,6 +658,8 @@ impl Pool {
                     "恢复试探中"
                 } else if !node.advert.ready {
                     "未就绪"
+                } else if !qualified {
+                    "暂无可贡献模型"
                 } else if active >= node.advert.capacity {
                     "已满载"
                 } else {
@@ -446,6 +669,8 @@ impl Pool {
                     "心跳已过期"
                 } else if !connected {
                     "节点连接已断开"
+                } else if legacy {
+                    "旧版共享节点，升级并验证模型后才能接单"
                 } else if node.advert.limited {
                     Fault::Limited.message()
                 } else if cooldown > 0 {
@@ -503,20 +728,29 @@ impl Pool {
         }
     }
 
-    fn reserve(
-        &self,
+    fn reserve<'a>(
+        &'a self,
         candidates: &BTreeSet<Uuid>,
-        model: &str,
+        model: &'a str,
+        version: Uuid,
         switched: bool,
-    ) -> Result<Slot<'_>, Fault> {
+    ) -> Result<Slot<'a>, Fault> {
         let mut state = self.lock();
         let now = self.clock.now();
+        if *state.catalog.get(model).ok_or(Fault::UnknownModel)? != version {
+            return Err(Fault::Busy);
+        }
         if candidates.is_empty() {
             return Err(no_candidate(&state, model, now));
         }
         let State { nodes, routes, .. } = &mut *state;
         // 记录跟随模型和机器，重连不清零。窗口过期不影响在途占位。
-        let route = routes.entry(model.to_owned()).or_default();
+        let route = routes
+            .entry(model.to_owned())
+            .or_insert_with(|| ModelRoute {
+                version,
+                ..ModelRoute::default()
+            });
         route.recent.retain(|_, times| {
             while times
                 .front()
@@ -526,12 +760,16 @@ impl Pool {
             }
             !times.is_empty()
         });
-        let Some(node) = nodes
+        let Some((node, grant)) = nodes
             .values_mut()
-            .filter(|node| {
-                candidates.contains(&node.advert.id) && node.supports(model) && node.selectable(now)
+            .filter_map(|node| {
+                if candidates.contains(&node.advert.id) && node.selectable(now) {
+                    node.grant(model).map(|grant| (node, grant))
+                } else {
+                    None
+                }
             })
-            .min_by_key(|node| {
+            .min_by_key(|(node, _)| {
                 let id = node.advert.id;
                 let count = route.recent.get(&id).map_or(0, VecDeque::len);
                 (count, route.cursor.is_some_and(|cursor| id <= cursor), id)
@@ -546,12 +784,15 @@ impl Pool {
         connection.probe = probe;
         let slot = Slot {
             pool: self,
+            model,
+            grant,
             id,
             generation: connection.generation,
             endpoint: Arc::clone(&connection.endpoint),
             probe,
             refreshing: Cell::new(false),
         };
+        route.active += 1;
         route.recent.entry(id).or_default().push_back(now);
         route.cursor = Some(id);
         state.stats.dispatched += 1;
@@ -579,22 +820,25 @@ impl Pool {
             .get("model")
             .and_then(Value::as_str)
             .ok_or(Fault::Invalid)?;
-        let mut candidates: BTreeSet<_> = {
+        let (version, mut candidates) = {
             let mut state = self.lock();
             let now = self.clock.now();
             state.stats.requests += 1;
-            state
+            let version = *state.catalog.get(model).ok_or(Fault::UnknownModel)?;
+            let candidates = state
                 .nodes
                 .iter()
-                .filter(|(_, node)| node.supports(model) && node.selectable(now))
+                // 固定已加入的在线机器，不冻结并发、冷却或验证状态。
+                .filter(|(_, node)| node.online(now))
                 .map(|(&id, _)| id)
-                .collect()
+                .collect::<BTreeSet<_>>();
+            (version, candidates)
         };
         let mut last_failure = None;
         loop {
             input.check(self.clock.now())?;
             let slot = self
-                .reserve(&candidates, model, last_failure.is_some())
+                .reserve(&candidates, model, version, last_failure.is_some())
                 .map_err(|reason| {
                     // 保留本次请求中已经确认的网关故障。全员达限等更具体的调度结论仍优先。
                     let fault = match (reason, last_failure) {
@@ -624,17 +868,8 @@ impl Pool {
             let mut output = Output::new(body, emit);
             let mut result = self.attempt(&slot, &input, false, &mut output);
             if result == Err(Fault::Auth) && !output.committed {
-                input.check(self.clock.now())?;
-                if self.current(slot.id, slot.generation) {
-                    let mut state = self.lock();
-                    state.stats.dispatched += 1;
-                    state.stats.retries += 1;
-                    drop(state);
-                    output.reset();
-                    result = self.attempt(&slot, &input, true, &mut output);
-                } else {
-                    result = Err(Fault::Offline);
-                }
+                output.reset();
+                result = self.attempt(&slot, &input, true, &mut output);
             }
             slot.record(result);
             drop(slot);
@@ -660,13 +895,12 @@ impl Pool {
     ) -> Result<(), Fault> {
         let now = self.clock.now();
         input.check(now)?;
-        if !self.current(slot.id, slot.generation) {
-            return Err(Fault::Offline);
-        }
+        slot.start_attempt(retry, now)?;
         let id = Uuid::new_v4();
         let day = self.clock.day();
         let job = Job {
             request: input.request,
+            proof: slot.grant.proof,
             attempt: id,
             day,
             body: input.body.clone(),
@@ -723,6 +957,9 @@ impl Pool {
                         Self::persist(&self.ledger.settle(id, slot.id, tokens));
                     }
                     Event::Finished(sample, fault) if finished.is_none() => {
+                        if let Some(denial @ (Fault::Forbidden | Fault::UnknownModel)) = fault {
+                            slot.reject(denial);
+                        }
                         if let Err(reason) = active() {
                             stopped.set(Some(reason));
                         }
@@ -786,6 +1023,10 @@ impl Pool {
                 }
                 (Some((_, Some(fault))), _) => Err(fault),
                 (Some((_, None)), _) if started => Ok(()),
+                (_, Err(fault @ (Fault::Forbidden | Fault::UnknownModel))) => {
+                    slot.reject(fault);
+                    Err(fault)
+                }
                 (_, Err(fault)) => Err(if fault == Fault::Auth {
                     Fault::RefreshFailed
                 } else {
@@ -940,52 +1181,49 @@ fn seconds_left(until: Instant, now: Instant) -> u64 {
 
 fn no_candidate(state: &State, model: &str, now: Instant) -> Fault {
     // 冷却期没有新尝试。仅当唯一匹配节点确实因上次故障冷却时才返回该原因。
-    let mut matching = state.nodes.values().filter(|node| node.supports(model));
-    if let (Some(node), None) = (matching.next(), matching.next()) {
-        if node.online(now)
-            && node.advert.ready
-            && !node.advert.limited
-            && !node.refreshing()
-            && node.load() < node.advert.capacity
-        {
-            if let Some(c) = node
-                .cooldown
-                .as_ref()
-                .filter(|c| c.until > now && !matches!(c.fault, Fault::Quota(_)))
-            {
-                return c.fault;
-            }
-        }
-    }
-    let mut matches = false;
-    let mut wait = None;
-    for node in state.nodes.values().filter(|node| node.supports(model)) {
-        // 未就绪、失联和满载都是独立的故障，不能据其他节点的额度伪造等待提示。
-        if !node.online(now)
-            || !node.advert.ready
-            || node.refreshing()
-            || node.load() >= node.advert.capacity
-        {
-            return Fault::Busy;
-        }
-        matches = true;
-        let quota = node
+    let mut matching = state
+        .nodes
+        .values()
+        .filter(|node| node.grant(model).is_some())
+        .peekable();
+    let Some(first) = matching.next() else {
+        return Fault::Busy;
+    };
+    if matching.peek().is_none()
+        && first.online(now)
+        && first.advert.ready
+        && !first.advert.limited
+        && !first.refreshing()
+        && first.load() < first.advert.capacity
+    {
+        if let Some(c) = first
             .cooldown
             .as_ref()
-            .filter(|c| matches!(c.fault, Fault::Quota(_)) && c.until > now);
-        if !node.advert.limited {
-            let Some(quota) = quota else {
-                return Fault::Busy;
-            };
-            let seconds = seconds_left(quota.until, now);
-            wait = Some(wait.map_or(seconds, |old: u64| old.min(seconds)));
+            .filter(|c| c.until > now && !matches!(c.fault, Fault::Quota(_)))
+        {
+            return c.fault;
         }
     }
-    if matches {
-        Fault::Quota(wait)
-    } else {
-        Fault::Busy
+    let mut wait = None;
+    for node in std::iter::once(first).chain(matching) {
+        // 在线节点明确达限时，已有在途请求仍可继续；满载不会掩盖额度结论。
+        if !node.online(now) {
+            return Fault::Busy;
+        }
+        if node.advert.limited {
+            continue;
+        }
+        let Some(quota) = node
+            .cooldown
+            .as_ref()
+            .filter(|c| matches!(c.fault, Fault::Quota(_)) && c.until > now)
+        else {
+            return Fault::Busy;
+        };
+        let seconds = seconds_left(quota.until, now);
+        wait = Some(wait.map_or(seconds, |old: u64| old.min(seconds)));
     }
+    Fault::Quota(wait)
 }
 
 fn can_switch(fault: Fault) -> bool {

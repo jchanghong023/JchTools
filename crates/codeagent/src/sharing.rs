@@ -18,19 +18,29 @@ use chrono::Datelike;
 use ledger::Ledger;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, RwLock};
 use uuid::Uuid;
 
 pub use gateway::model_test;
-pub use http::{node_report, test_center, test_local, usage};
+pub use http::{node_report, test_center, test_center_with_sync, test_local, usage};
 pub(crate) use service::start;
-pub use settings::{load, monitor, save, start_center_if_local, Config};
+pub use settings::{
+    is_center, load, monitor, save, save_catalog, save_preferences, start_center_if_local, Config,
+};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Monitor {
     pub center: bool,
     pub center_status: String,
     pub node_status: String,
+    #[serde(default)]
+    pub model_states: HashMap<String, String>,
+    #[serde(default)]
+    pub catalog_changed: bool,
+    #[serde(default)]
+    pub catalog_ws_revision: u64,
     pub active: u32,
     pub refreshing: bool,
     pub today: u64,
@@ -121,6 +131,7 @@ fn refresh(cancel: &dyn Fn() -> bool) -> bool {
 enum Fault {
     Invalid,
     UnknownModel,
+    UpstreamNotFound,
     Forbidden,
     Auth,
     Quota(Option<u64>),
@@ -141,7 +152,8 @@ impl Fault {
         match self {
             Self::Invalid => "请求参数不受支持或格式错误",
             Self::UnknownModel => "模型未配置或不可用",
-            Self::Forbidden => "账号无权使用该模型",
+            Self::UpstreamNotFound => "上游未找到请求的资源",
+            Self::Forbidden => "上游拒绝该模型请求",
             Self::Auth => "上游拒绝本机凭据",
             Self::Quota(_) => "节点额度已耗尽",
             Self::Rate(_) => "上游限流，请稍后重试",
@@ -160,7 +172,7 @@ impl Fault {
     fn status(self) -> u16 {
         match self {
             Self::Invalid => 400,
-            Self::UnknownModel => 404,
+            Self::UnknownModel | Self::UpstreamNotFound => 404,
             Self::Forbidden => 403,
             Self::Quota(_) | Self::Rate(_) | Self::Limited => 429,
             Self::Deadline => 504,
@@ -179,6 +191,7 @@ impl Fault {
 #[serde(deny_unknown_fields)]
 struct Job {
     request: Uuid,
+    proof: u64,
     attempt: Uuid,
     day: i32,
     body: Value,
@@ -204,6 +217,70 @@ struct Advert {
     limited: bool,
     refreshing: bool,
 }
+
+// 目录代次只随 ID 新增而生成，顺序、默认值和连接代次不参与相等性判断。
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    serial: u64,
+    models: Vec<String>,
+    model: String,
+    versions: HashMap<String, Uuid>,
+}
+
+impl Catalog {
+    fn updated(&self, config: &Config) -> Self {
+        Self {
+            serial: self
+                .serial
+                .saturating_add(1)
+                .max(chrono::Utc::now().timestamp_micros().unsigned_abs()),
+            models: config.models.clone(),
+            model: config.model.clone(),
+            versions: config
+                .models
+                .iter()
+                .map(|id| {
+                    (
+                        id.clone(),
+                        self.versions.get(id).copied().unwrap_or_else(Uuid::new_v4),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let mut config = Config {
+            models: self.models.clone(),
+            model: self.model.clone(),
+            ..Config::default()
+        };
+        config.validate()?;
+        if self.serial == 0
+            || config.models != self.models
+            || config.model != self.model
+            || self.models.len() != self.versions.len()
+            || self
+                .models
+                .iter()
+                .any(|id| self.versions.get(id).is_none_or(Uuid::is_nil))
+        {
+            return Err("中心模型目录无效".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    advert: Advert,
+    versions: HashMap<String, Uuid>,
+    revision: u64,
+    proofs: HashMap<String, u64>,
+}
+
 trait Endpoint: Send + Sync {
     fn execute(
         &self,
@@ -213,6 +290,10 @@ trait Endpoint: Send + Sync {
     ) -> Result<(), Fault>;
 }
 struct Runtime {
+    receipts: Arc<wire::Receipts>,
+    local_publication: std::sync::Mutex<()>,
+    root: PathBuf,
+    catalog: RwLock<Arc<Catalog>>,
     config: RwLock<Config>,
     ledger: Arc<Ledger>,
     pool: scheduler::Pool,
@@ -220,6 +301,12 @@ struct Runtime {
     stopped: AtomicBool,
 }
 impl Runtime {
+    fn catalog(&self) -> Arc<Catalog> {
+        self.catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
     fn config(&self) -> Config {
         self.config
             .read()

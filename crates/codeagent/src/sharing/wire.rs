@@ -4,8 +4,9 @@
 mod tests;
 mod websocket;
 
-use super::{transport, Advert, Endpoint, Event, Fault, Job, Runtime, Totals};
+use super::{transport, Advert, Catalog, Endpoint, Event, Fault, Job, Report, Runtime, Totals};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpStream;
@@ -34,8 +35,9 @@ const RECEIPT_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
-enum ToNode {
+enum ToNode<'a> {
     Registered,
+    Catalog(Cow<'a, Catalog>),
     IpOccupied,
     Heartbeat,
     Cooling(u64),
@@ -47,9 +49,10 @@ enum ToNode {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
-enum ToCenter {
+enum ToCenter<'a> {
     Register(Advert),
     Heartbeat(Advert),
+    Report(Cow<'a, Report>),
     Leave,
     Reply {
         attempt: Uuid,
@@ -68,7 +71,7 @@ enum ToCenter {
 }
 
 // 旧中心仍能识别 Offline，新中心从可选字段恢复具体原因。
-impl ToCenter {
+impl ToCenter<'_> {
     fn reply(attempt: Uuid, mut event: Event) -> Self {
         let mut gateway = None;
         if let Event::Finished(_, Some(fault)) = &mut event {
@@ -148,6 +151,29 @@ fn stopped(stop: &AtomicBool, rt: &Runtime) -> bool {
     stop.load(Relaxed) || rt.stopped.load(Relaxed)
 }
 
+struct Link {
+    generation: Uuid,
+    stage: Cell<&'static str>,
+}
+
+impl Link {
+    fn new(stage: &'static str) -> Self {
+        Self {
+            generation: Uuid::new_v4(),
+            stage: Cell::new(stage),
+        }
+    }
+}
+
+fn connection_reason(fault: Fault) -> &'static str {
+    match fault {
+        Fault::Offline => "peer_disconnected",
+        Fault::Broken => "protocol_error",
+        Fault::Timeout => "timeout",
+        _ => "connection_failed",
+    }
+}
+
 #[derive(Default)]
 struct RemoteState {
     runs: HashMap<Uuid, RemoteRun>,
@@ -218,7 +244,7 @@ impl RemoteEndpoint {
         state.pending.clear();
     }
 
-    fn next_command(&self) -> Option<ToNode> {
+    fn next_command(&self) -> Option<ToNode<'static>> {
         let mut state = lock(&self.0);
         if let Some((&attempt, _)) = state.runs.iter().find(|(_, run)| run.cancelled) {
             state.runs.remove(&attempt);
@@ -233,14 +259,14 @@ impl RemoteEndpoint {
         }
     }
 
-    fn credit(state: &mut RemoteState) -> Option<ToNode> {
+    fn credit(state: &mut RemoteState) -> Option<ToNode<'static>> {
         let (&attempt, run) = state.runs.iter_mut().find(|(_, run)| run.credit > 0)?;
         let count = std::mem::take(&mut run.credit);
         run.used -= count;
         Some(ToNode::Credit { attempt, count })
     }
 
-    fn dispatch(state: &mut RemoteState) -> Option<ToNode> {
+    fn dispatch(state: &mut RemoteState) -> Option<ToNode<'static>> {
         let attempt = state.pending.pop_front()?;
         let run = state.runs.get_mut(&attempt)?;
         let mut job = run.job.take()?;
@@ -362,24 +388,28 @@ pub(super) fn serve(
         &operation_id,
     );
     let _entered = span.enter();
-    tracing::info!(event = "sharing_websocket_accepted", %ip, "收到共享节点连接");
-    if let Ok(ws) = websocket::server(stream, headers) {
-        let login = websocket::read_login(headers);
-        let mut session = Protocol::new(ws);
-        if let Err(fault) = center_session(&mut session, &rt.pool, &rt.ledger, ip, &login, &|| {
-            stopped(&stop, &rt)
-        }) {
-            tracing::debug!(
-                event = "codeagent_sharing_connection_closed",
-                ?fault,
-                "共享连接已断开"
-            );
+    let started = Instant::now();
+    let link = Link::new("websocket_upgrade");
+    let generation = link.generation;
+    tracing::info!(event = "sharing_websocket_accepted", %ip, %generation, protocol = "ws", path = "/internal/nodes", "收到共享节点连接");
+    let ws = match websocket::server(stream, headers) {
+        Ok(ws) => ws,
+        Err(fault) => {
+            tracing::warn!(event = "sharing_websocket_handshake_failed", %ip, %generation, stage = link.stage.get(), reason = connection_reason(fault), ?fault, elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "共享节点握手失败");
+            return;
         }
-        session.ws.close();
-        tracing::info!(event = "sharing_websocket_closed", %ip, "共享节点连接关闭");
-    } else {
-        tracing::warn!(event = "sharing_websocket_handshake_failed", %ip, "共享节点握手失败");
-    }
+    };
+    let login = websocket::read_login(headers);
+    let mut session = Protocol::new(ws);
+    let stop = || stopped(&stop, &rt);
+    link.stage.set("registration");
+    let (reason, fault) = match center_session(&mut session, &link, &rt, ip, &login, &stop) {
+        Ok(reason) => (reason, None),
+        Err(fault) if stop() => ("role_stopped", Some(fault)),
+        Err(fault) => (connection_reason(fault), Some(fault)),
+    };
+    session.ws.close();
+    tracing::info!(event = "sharing_websocket_closed", %ip, %generation, stage = link.stage.get(), reason, ?fault, elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "共享节点连接关闭");
 }
 
 struct Registration<'a> {
@@ -399,17 +429,19 @@ impl Drop for Registration<'_> {
 
 fn center_session(
     session: &mut Protocol,
-    pool: &super::scheduler::Pool,
-    ledger: &super::ledger::Ledger,
+    link: &Link,
+    rt: &Runtime,
     ip: &str,
     login: &str,
     stop: &dyn Fn() -> bool,
-) -> Result<(), Fault> {
+) -> Result<&'static str, Fault> {
+    let pool = &rt.pool;
+    let catalogs = session.ws.catalogs();
     let ToCenter::Register(advert) = session.expect(stop)? else {
         return Err(Fault::Broken);
     };
     let id = advert.id;
-    let generation = Uuid::new_v4();
+    let generation = link.generation;
     let endpoint = Arc::new(RemoteEndpoint::default());
     tracing::info!(event = "sharing_node_registration_requested", node_id = %id, %generation, %ip, %login, "收到节点注册");
     if !pool.register(generation, advert, ip, login, endpoint.clone()) {
@@ -421,7 +453,7 @@ fn center_session(
                 thread::sleep(POLL);
             }
         }
-        return Ok(());
+        return Ok("ip_occupied");
     }
     let _registration = Registration {
         pool,
@@ -429,11 +461,17 @@ fn center_session(
         generation,
         endpoint: endpoint.clone(),
     };
+    if !catalogs && !pool.legacy(generation, id) {
+        return Ok("lease_expired_or_replaced");
+    }
     session.send(ToNode::Registered)?;
-    tracing::info!(event = "sharing_node_registered", node_id = %id, %generation, %ip, "节点注册成功");
-    let mut heartbeat = true;
+    link.stage.set("session");
+    tracing::info!(event = "sharing_node_registered", node_id = %id, %generation, %ip, catalogs, "节点注册成功");
+    let mut heartbeat = !catalogs;
     let mut cooldown = 0;
     let mut next_status = Instant::now();
+    let mut last_catalog = None;
+    let mut next_catalog = next_status;
     let mut acks = VecDeque::new();
     while !stop() && pool.current(id, generation) {
         let mut progress = session.flush()?;
@@ -445,9 +483,16 @@ fn center_session(
         progress |= read;
         if let Some(message) = message {
             match message {
-                ToCenter::Heartbeat(advert) => {
+                ToCenter::Heartbeat(advert) if !catalogs => {
                     if !pool.heartbeat(generation, advert) {
-                        return Err(Fault::Offline);
+                        return Ok("lease_expired_or_replaced");
+                    }
+                    heartbeat = true;
+                }
+                ToCenter::Report(report) if catalogs && report.advert.id == id => {
+                    tracing::info!(event = "sharing_model_report_received", node_id = %id, %generation, revision = report.revision, qualified = report.advert.models.len(), "收到节点模型资格报告");
+                    if !pool.report(generation, report.into_owned()) {
+                        return Ok("lease_expired_or_replaced");
                     }
                     heartbeat = true;
                 }
@@ -464,16 +509,31 @@ fn center_session(
                     endpoint.reply(attempt, Ok(event))?;
                 }
                 ToCenter::Rejected { attempt, fault } => endpoint.reply(attempt, Err(fault))?,
-                ToCenter::Leave => return Ok(()),
+                ToCenter::Leave => return Ok("node_left"),
                 ToCenter::LateUsage { attempt, totals } => {
-                    if ledger.settle(attempt, id, totals).is_ok() {
+                    if rt.ledger.settle(attempt, id, totals).is_ok() {
                         acks.push_back(attempt);
                     }
                 }
-                ToCenter::Register(_) => return Err(Fault::Broken),
+                ToCenter::Register(_) | ToCenter::Heartbeat(_) | ToCenter::Report(_) => {
+                    return Err(Fault::Broken)
+                }
             }
         }
         if session.ws.ready() {
+            if catalogs && Instant::now() >= next_catalog {
+                let catalog = rt.catalog();
+                next_catalog = Instant::now() + CHECK;
+                if last_catalog
+                    .as_ref()
+                    .is_none_or(|last| !Arc::ptr_eq(last, &catalog))
+                {
+                    tracing::info!(event = "sharing_model_catalog_sent", node_id = %id, %generation, models = catalog.models.len(), "下发中心模型目录");
+                    session.send(ToNode::Catalog(Cow::Borrowed(&catalog)))?;
+                    last_catalog = Some(catalog);
+                    continue;
+                }
+            }
             // 复用共享连接，仅在冷却变化时额外通知，普通首页无需轮询中心。
             if heartbeat || Instant::now() >= next_status {
                 let remaining = pool.cooldown(id);
@@ -501,7 +561,11 @@ fn center_session(
             thread::sleep(POLL);
         }
     }
-    Err(Fault::Offline)
+    Ok(if stop() {
+        "role_stopped"
+    } else {
+        "lease_expired_or_replaced"
+    })
 }
 
 struct Receipt {
@@ -512,7 +576,7 @@ struct Receipt {
 }
 
 #[derive(Default)]
-struct Receipts(Mutex<VecDeque<Receipt>>);
+pub(super) struct Receipts(Mutex<VecDeque<Receipt>>);
 
 impl Receipts {
     fn save(&self, attempt: Uuid, totals: Totals) {
@@ -535,7 +599,7 @@ impl Receipts {
         lock(&self.0).retain(|receipt| receipt.attempt != attempt);
     }
 
-    fn next(&self, generation: Uuid, now: Instant) -> Option<ToCenter> {
+    fn next(&self, generation: Uuid, now: Instant) -> Option<ToCenter<'static>> {
         let mut entries = lock(&self.0);
         while entries
             .front()
@@ -656,10 +720,10 @@ impl LocalCalls {
 
     fn receive(
         &mut self,
-        message: ToNode,
+        message: ToNode<'static>,
         endpoint: &Arc<dyn Endpoint>,
         receipts: &Arc<Receipts>,
-    ) -> Result<Option<ToCenter>, Fault> {
+    ) -> Result<Option<ToCenter<'static>>, Fault> {
         match message {
             ToNode::Dispatch(job) => {
                 let attempt = job.attempt;
@@ -694,12 +758,14 @@ impl LocalCalls {
             ToNode::Cancel(attempt) => self.remove(attempt),
             ToNode::UsageAck(attempt) => receipts.ack(attempt),
             ToNode::Heartbeat | ToNode::Cooling(_) => (),
-            ToNode::Registered | ToNode::IpOccupied => return Err(Fault::Broken),
+            ToNode::Registered | ToNode::IpOccupied | ToNode::Catalog(_) => {
+                return Err(Fault::Broken)
+            }
         }
         Ok(None)
     }
 
-    fn reply(&mut self) -> Option<ToCenter> {
+    fn reply(&mut self) -> Option<ToCenter<'static>> {
         for _ in 0..self.order.len() {
             let attempt = self.order.pop_front()?;
             let run = self.runs.get(&attempt)?;
@@ -735,45 +801,73 @@ impl LocalCalls {
 }
 
 fn node_session(
-    ws: WebSocket,
+    (ws, link): (WebSocket, &Link),
     endpoint: &dyn Fn(Uuid) -> Arc<dyn Endpoint>,
-    advert: &dyn Fn(Uuid) -> Advert,
+    node_report: &dyn Fn(Uuid) -> Report,
+    receive_catalog: &dyn Fn(Arc<Catalog>) -> Result<(), String>,
     active: &dyn Fn() -> bool,
     report: &dyn Fn(u64),
     receipts: &Arc<Receipts>,
 ) -> Result<IpOccupied, Fault> {
     // 代次只在各端本地使用：中心区分注册，节点区分执行许可和补报。
-    let generation = Uuid::new_v4();
+    let generation = link.generation;
+    let catalogs = ws.catalogs();
     let mut session = Protocol::new(ws);
-    let mut last_advert = advert(generation);
-    tracing::info!(event = "sharing_node_registration_sent", node_id = %last_advert.id, %generation, "发送节点注册");
-    session.send(ToCenter::Register(last_advert.clone()))?;
+    let initial = node_report(generation);
+    let mut advert = initial.advert;
+    // 连接成功还未接收本次目录。旧中心也不能用缓存资格分派任务。
+    advert.models.clear();
+    let id = advert.id;
+    tracing::info!(event = "sharing_node_registration_sent", node_id = %id, %generation, catalogs, "发送节点注册");
+    session.send(ToCenter::Register(advert))?;
     match session.expect(&|| !active())? {
         ToNode::Registered => {
-            tracing::info!(event = "sharing_node_registration_accepted", node_id = %last_advert.id, %generation, "节点注册获接受")
+            tracing::info!(event = "sharing_node_registration_accepted", node_id = %id, %generation, catalogs, "节点注册获接受");
         }
         ToNode::IpOccupied => {
-            tracing::warn!(event = "sharing_node_registration_occupied", node_id = %last_advert.id, %generation, "节点地址已占用");
+            tracing::warn!(event = "sharing_node_registration_occupied", node_id = %id, %generation, "节点地址已占用");
             return Ok(IpOccupied);
         }
         _ => return Err(Fault::Broken),
     }
-    report(0);
+    link.stage.set("session");
+    if !catalogs {
+        report(0);
+    }
     let endpoint = endpoint(generation);
     let mut calls = LocalCalls::default();
-    let mut last_heartbeat = Instant::now();
-    let mut last_renewal = last_heartbeat;
-    let mut next_check = last_heartbeat + CHECK;
+    let mut last_renewal = Instant::now();
+    let mut next_heartbeat = last_renewal + HEARTBEAT;
+    let mut next_check = last_renewal;
+    let mut next_receipt = last_renewal;
+    let mut last_report = None;
+    let mut have_catalog = false;
     let mut pending = None;
-    let mut next_receipt = last_heartbeat;
     while active() && last_renewal.elapsed() < LEASE {
         let now = Instant::now();
         let mut progress = session.flush()?;
+        if !active() {
+            break;
+        }
         if pending.is_none() {
             let (message, read) = session.recv()?;
             progress |= read;
             if let Some(message) = message {
                 match message {
+                    ToNode::Catalog(catalog) if catalogs => {
+                        if !active() {
+                            break;
+                        }
+                        let catalog = Arc::new(catalog.into_owned());
+                        let models = catalog.models.len();
+                        if receive_catalog(catalog).is_err() {
+                            tracing::warn!(event = "sharing_model_catalog_rejected", %generation, models, "未能接收中心模型目录");
+                            return Err(Fault::Broken);
+                        }
+                        tracing::info!(event = "sharing_model_catalog_received", %generation, models, "收到中心模型目录");
+                        have_catalog = true;
+                        next_check = now;
+                    }
                     ToNode::Heartbeat => {
                         last_renewal = now;
                         report(0);
@@ -782,46 +876,58 @@ fn node_session(
                         last_renewal = now;
                         report(seconds);
                     }
-                    _ => {}
+                    ToNode::Dispatch(job) if !have_catalog => {
+                        pending = Some(ToCenter::Rejected {
+                            attempt: job.attempt,
+                            fault: Fault::Offline,
+                        });
+                    }
+                    message => pending = calls.receive(message, &endpoint, receipts)?,
                 }
-                pending = calls.receive(message, &endpoint, receipts)?;
             }
         }
         if session.ws.ready() {
             let mut message = pending.take();
-            if message.is_none()
-                && (now >= next_check || now.duration_since(last_heartbeat) >= HEARTBEAT)
-            {
-                let current = advert(generation);
-                if now.duration_since(last_heartbeat) >= HEARTBEAT || current != last_advert {
-                    last_advert = current;
-                    message = Some(ToCenter::Heartbeat(last_advert.clone()));
-                    last_heartbeat = now;
-                }
-                next_check = now + CHECK;
-            }
             if message.is_none() && now >= next_receipt {
                 message = receipts.next(generation, now);
                 next_receipt = now + POLL;
             }
-            if let Some(message) = message.or_else(|| calls.reply()) {
-                // 在结束帧前发布额度或刷新变化，下一次分发不必等待定时心跳。
-                if matches!(
-                    message,
+            let message = message.or_else(|| calls.reply());
+            let finished = matches!(
+                message,
+                Some(
                     ToCenter::Reply {
                         event: Event::Finished(..),
                         ..
                     } | ToCenter::Rejected { .. }
-                ) {
-                    let current = advert(generation);
-                    if current != last_advert {
-                        last_advert = current;
-                        last_heartbeat = now;
-                        pending = Some(message);
-                        session.send(ToCenter::Heartbeat(last_advert.clone()))?;
-                        continue;
-                    }
+                )
+            );
+            // 同一线程采样和发送：先下发撤销、额度或刷新变化，再让中心处理完成帧。
+            if (have_catalog || !catalogs)
+                && (now >= next_check || now >= next_heartbeat || finished)
+            {
+                let mut current = node_report(generation);
+                if !catalogs {
+                    current.advert.models.clear();
+                    current.versions.clear();
+                    current.proofs.clear();
+                    current.revision = 0;
                 }
+                next_check = now + CHECK;
+                if now >= next_heartbeat || last_report.as_ref() != Some(&current) {
+                    next_heartbeat = now + HEARTBEAT;
+                    pending = message;
+                    if catalogs {
+                        tracing::info!(event = "sharing_model_report_sent", node_id = %id, %generation, revision = current.revision, qualified = current.advert.models.len(), "发送节点模型资格报告");
+                        session.send(ToCenter::Report(Cow::Borrowed(&current)))?;
+                    } else {
+                        session.send(ToCenter::Heartbeat(current.advert.clone()))?;
+                    }
+                    last_report = Some(current);
+                    continue;
+                }
+            }
+            if let Some(message) = message {
                 session.send(message)?;
                 progress = true;
             }
@@ -831,12 +937,18 @@ fn node_session(
         }
     }
     drop(calls);
-    if !active() && session.ws.ready() {
+    let active = active();
+    if !active && session.ws.ready() {
         let _ = session.send(ToCenter::Leave);
         let _ = session.flush();
     }
     session.ws.close();
-    Err(Fault::Offline)
+    if active {
+        link.stage.set("lease");
+        Err(Fault::Timeout)
+    } else {
+        Err(Fault::Offline)
+    }
 }
 
 pub(super) fn occupied_delay() -> Duration {
@@ -858,19 +970,29 @@ pub(super) fn join(
     status: Arc<Mutex<String>>,
     (host, port): (&str, u16),
 ) {
+    let span = jchtools_foundation::logging::operation_span("codeagent", "sharing_node_connection");
+    let _entered = span.enter();
     let mut level = 0u32;
-    let receipts = Arc::new(Receipts::default());
+    let mut attempt = 0u64;
     let authority = format!("{host}:{port}");
     let active = || !stopped(&stop, &rt);
     while active() {
+        attempt += 1;
+        let link = Link::new("tcp");
+        let generation = link.generation;
+        let started = Instant::now();
         let connected = Cell::new(false);
         *lock(&status) = "正在连接中心…".into();
+        tracing::info!(event = "sharing_node_connection_started", host, port, protocol = "ws", path = "/internal/nodes", attempt, %generation, handshake_timeout_secs = HANDSHAKE.as_secs(), "连接共享中心");
         let result = transport::tcp(host, port, HANDSHAKE, &|| !active()).and_then(|socket| {
-            let ws = websocket::client(socket, &authority, &super::login::current())?;
+            link.stage.set("websocket_upgrade");
+            let ws = websocket::client(socket, &authority, &super::login::current(), true)?;
+            link.stage.set("registration");
             node_session(
-                ws,
+                (ws, &link),
                 &|generation| rt.node.endpoint(generation),
-                &|generation| rt.node.advert(generation),
+                &|generation| rt.node.report(generation),
+                &|catalog| rt.receive_catalog(catalog),
                 &active,
                 &|cooldown| {
                     connected.set(true);
@@ -880,14 +1002,19 @@ pub(super) fn join(
                         format!("冷却剩余 {cooldown} 秒")
                     };
                 },
-                &receipts,
+                &rt.receipts,
             )
         });
-        let delay = match result {
+        let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
+        if !active() {
+            tracing::info!(event = "sharing_node_connection_stopped", host, port, attempt, %generation, stage = link.stage.get(), reason = "role_stopped", elapsed_ms, "本机共享已停止");
+            break;
+        }
+        let (delay, reason) = match result {
             Ok(IpOccupied) => {
                 *lock(&status) = IP_OCCUPIED.into();
                 level = 0;
-                occupied_delay()
+                (occupied_delay(), "ip_occupied")
             }
             Err(fault) => {
                 let delay = backoff(if connected.get() { 0 } else { level });
@@ -901,12 +1028,16 @@ pub(super) fn join(
                     fault => fault.message(),
                 };
                 *lock(&status) = format!("连接中心断开：{reason}；正在等待重连");
-                delay
+                (delay, connection_reason(fault))
             }
         };
+        tracing::warn!(event = "sharing_node_reconnect_scheduled", host, port, attempt, %generation, stage = link.stage.get(), reason, ?result, elapsed_ms, retry_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX), "等待重新连接共享中心");
         let end = Instant::now() + delay;
         while active() && Instant::now() < end {
             thread::sleep(CHECK.min(end.saturating_duration_since(Instant::now())));
+        }
+        if !active() {
+            tracing::info!(event = "sharing_node_connection_stopped", host, port, attempt, %generation, stage = "retry_wait", reason = "role_stopped", "本机共享已停止");
         }
     }
     *lock(&status) = "未共享".into();

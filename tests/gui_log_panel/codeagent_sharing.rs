@@ -82,6 +82,9 @@ fn codeagent_sharing_layout_and_clipboard() {
         let address = "http://10.242.201.214:8317/v1";
         let model = "deepseek-v4.1-flash-1017";
         set(view, "ready", true);
+        set(view, "is-center", true);
+        set(view, "selected-index", 0.0);
+        set(view, "default-index", 0.0);
         set(view, "credential-checked", true);
         for (name, value) in [
             ("base-url", address),
@@ -126,7 +129,7 @@ fn codeagent_sharing_layout_and_clipboard() {
                     ("10.242.201.101", "正常", true, 1),
                     ("10.242.201.102", "满载", false, 2),
                     ("10.242.201.103", "空闲", true, 0),
-                    ("10.242.201.104", "冷却", false, 0),
+                    ("10.242.201.104", "待升级", false, 0),
                 ]
                 .into_iter()
                 .enumerate()
@@ -138,7 +141,14 @@ fn codeagent_sharing_layout_and_clipboard() {
                         ("state", text(state)),
                         ("load", text(&format!("{active}/2"))),
                         ("heartbeat", text("最近心跳：3 秒前")),
-                        ("detail", text("最近失败：—")),
+                        (
+                            "detail",
+                            text(if state == "待升级" {
+                                "旧版共享节点，升级并验证模型后才能接单"
+                            } else {
+                                "最近失败：—"
+                            }),
+                        ),
                         ("success", text("98.2%")),
                         ("first", text("0.7 s")),
                         ("speed", text("43 t/s")),
@@ -203,7 +213,7 @@ fn codeagent_sharing_layout_and_clipboard() {
                 set(view, "center-test", text(""));
                 view.render();
                 assert!(
-                    !view.has_button("开启后将使用本机账号额度处理他人请求。"),
+                    !view.has_button("验证模型和处理他人请求都可能消耗本机额度。"),
                     "共享说明不应常驻首页"
                 );
                 let copy_y = view.button("复制 URL").absolute_position().y;
@@ -267,6 +277,13 @@ fn codeagent_sharing_layout_and_clipboard() {
                             ));
                             view.screenshot(&format!("codeagent-expanded-{suffix}"));
                             view.click("10.242.201.101 · 登录用户 demo_user · 正常，收起节点详情");
+                            view.click(
+                                "10.242.201.104 · 登录用户 demo_user · 待升级，展开节点详情",
+                            );
+                            assert!(view.has_button(
+                                "10.242.201.104 · 登录用户 demo_user · 待升级，收起节点详情"
+                            ));
+                            view.screenshot(&format!("codeagent-legacy-{suffix}"));
                         }
                         "usage" => {
                             for name in ["按账号消耗", "按节点贡献", "刷新", "上一页", "下一页"]
@@ -301,11 +318,26 @@ fn codeagent_sharing_layout_and_clipboard() {
                         }
                         _ => {
                             assert!(!view.has_button("还原地址"));
-                            let save_y = view.button("保存限制").absolute_position().y;
-                            let reference_y = if width == 960 { 296.0 } else { 314.0 };
+                            let field = |label| {
+                                ElementHandle::find_by_accessible_label(&view.ui, label)
+                                    .next()
+                                    .unwrap_or_else(|| panic!("找不到 {label}"))
+                            };
+                            let capacity = field("最大共享并发数");
+                            let daily = field("每日共享 Token 上限");
                             assert!(
-                                (save_y - reference_y).abs() <= 4.0,
-                                "共享限制出现多余空白：{save_y}"
+                                (capacity.absolute_position().y - daily.absolute_position().y)
+                                    .abs()
+                                    < 1.0
+                            );
+                            assert!(
+                                daily.absolute_position().x
+                                    >= capacity.absolute_position().x + capacity.size().width
+                            );
+                            assert!(
+                                view.button("保存限制").absolute_position().y
+                                    - daily.absolute_position().y
+                                    < 64.0
                             );
                             for name in ["保存限制", "恢复默认列表", "修改", "设为默认", "添加"]
                             {
@@ -338,6 +370,79 @@ fn codeagent_sharing_layout_and_clipboard() {
                 .unwrap(),
             Value::Number(1.0)
         );
+    });
+}
+
+/// CS-01 / CS-14 / CS-18：尚未同步的普通电脑不会显示可复制或可测试的模型。
+#[test]
+fn codeagent_unsynced_and_read_only_catalog() {
+    with_review_remediation_view(|view| {
+        view.set("screen", 8.0);
+        view.set("active-tool-id", text("codeagent"));
+        set(view, "ready", true);
+        for (width, height, size) in [(960, 620, "minimum"), (1120, 720, "standard")] {
+            view.window.set_size(PhysicalSize::new(width, height));
+            view.pixels = SharedPixelBuffer::new(width, height);
+            for (theme, mode) in [(1.0, "light"), (2.0, "dark")] {
+                let suffix = format!("{size}-{mode}");
+                view.set("theme", theme);
+                set(view, "models", list(vec![]));
+                set(view, "model", text(""));
+                view.render();
+                select(view, "模型共享");
+                assert!(view.has_button("尚未同步，请点击「测试连通性」获取模型目录。"));
+                assert_eq!(view.button("复制模型").accessible_enabled(), Some(false));
+                assert_eq!(
+                    view.button("测试本机 CodeAgent").accessible_enabled(),
+                    Some(false)
+                );
+                assert_eq!(view.button("测试连通性").accessible_enabled(), Some(true));
+                view.screenshot(&format!("codeagent-unsynced-{suffix}"));
+
+                set(
+                    view,
+                    "models",
+                    list(vec![text("fictional-model"), text("work-model")]),
+                );
+                set(view, "model", text("fictional-model"));
+                set(view, "selected-index", 0.0);
+                set(view, "default-index", 0.0);
+                set(view, "sharing", true);
+                set(
+                    view,
+                    "model-states",
+                    list(vec![text("上游拒绝（403）"), text("待验证")]),
+                );
+                view.render();
+                assert!(view.has_button("当前模型 · 上游拒绝（403）"));
+                assert_eq!(
+                    view.button("测试本机 CodeAgent").accessible_enabled(),
+                    Some(true)
+                );
+                view.screenshot(&format!("codeagent-model-denied-{suffix}"));
+                set(
+                    view,
+                    "model-states",
+                    list(vec![text("可用"), text("待验证")]),
+                );
+                set(view, "local-test", text("本机 CodeAgent 可用（24 ms）"));
+                set(view, "catalog-changed", true);
+                view.render();
+                assert!(view.has_button("当前模型 · 可用"));
+                assert!(view.has_button("先前选择的模型已移除，已改用中心默认项。"));
+                view.screenshot(&format!("codeagent-model-recovered-{suffix}"));
+                select(view, "高级设置");
+                assert!(view.has_button("模型目录"));
+                for label in ["恢复默认列表", "添加", "修改", "删除", "设为默认"] {
+                    assert!(!view.has_button(label), "普通电脑不应看到 {label}");
+                }
+                assert_eq!(view.button("保存限制").accessible_enabled(), Some(true));
+                view.screenshot(&format!("codeagent-read-only-{suffix}"));
+                set(view, "sharing", false);
+                set(view, "local-test", text(""));
+                set(view, "catalog-changed", false);
+            }
+        }
     });
 }
 

@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver};
 use serde_json::json;
 
 use super::{
-    lock, thread, Arc, Config, Duration, Event, Fault, Instant, Job, Ledger, Mutex, NaiveDate,
-    NaiveDateTime, Node, Sample, Services, TimeDelta, Totals, Uuid, Value,
+    lock, thread, Arc, Catalog, Config, Duration, Event, Fault, Instant, Job, Ledger, Mutex,
+    NaiveDate, NaiveDateTime, Node, Sample, Services, TimeDelta, Totals, Uuid, Value,
 };
 
 const TODAY: i32 = 20_261_215;
@@ -18,12 +18,16 @@ type Call = dyn Fn(&str, &mut dyn FnMut(Event) -> bool, &dyn Fn() -> bool) -> (S
     + Send
     + Sync;
 type Refresh = dyn Fn(&dyn Fn() -> bool) -> bool + Send + Sync;
+type Probe = dyn Fn(&str, &str, &mut dyn FnMut(Event) -> bool, &dyn Fn() -> bool) -> Result<(), Fault>
+    + Send
+    + Sync;
 
 #[derive(Clone)]
 struct Fake {
     now: NaiveDateTime,
     token: Arc<Mutex<String>>,
     call: Arc<Call>,
+    probe: Arc<Probe>,
     refresh: Arc<Refresh>,
 }
 
@@ -50,6 +54,7 @@ impl Fake {
                     None,
                 )
             }),
+            probe: Arc::new(|_, _, _, _| Ok(())),
             refresh: Arc::new(|_| panic!("该路径不应刷新凭据")),
         }
     }
@@ -66,6 +71,17 @@ impl Services for Fake {
 
     fn refresh(&self, cancel: &dyn Fn() -> bool) -> bool {
         (self.refresh)(cancel)
+    }
+
+    fn probe(
+        &self,
+        model: &str,
+        token: &str,
+        _deadline: Instant,
+        emit: &mut dyn FnMut(Event) -> bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), Fault> {
+        (self.probe)(model, token, emit, cancel)
     }
 
     fn call(
@@ -89,11 +105,29 @@ fn config(limit: Option<u64>) -> Config {
     }
 }
 
+fn catalog(models: &[&str]) -> Arc<Catalog> {
+    Arc::new(Catalog {
+        serial: 1,
+        models: models.iter().map(|id| (*id).into()).collect(),
+        model: models[0].into(),
+        versions: models
+            .iter()
+            .map(|id| ((*id).into(), Uuid::new_v4()))
+            .collect(),
+    })
+}
+
+fn verify(node: &Node, config: &Config, fake: &Fake) {
+    node.catalog(catalog(&[&config.model]));
+    assert_eq!(node.manual_with(&config.model, fake), Ok(()));
+}
+
 fn job(config: &Config, day: i32, retry: bool) -> Job {
     Job {
         request: Uuid::new_v4(),
         attempt: Uuid::new_v4(),
         day,
+        proof: 0,
         body: json!({"model": config.model, "messages":[{"role":"user", "content":"测试"}]}),
         retry,
         remaining_ms: 10_000,
@@ -108,9 +142,21 @@ fn run(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Fault>, Fault> {
     let mut result = None;
+    let mut job = job.clone();
+    if job.proof == 0 && !job.retry {
+        job.proof = job.body["model"]
+            .as_str()
+            .and_then(|model| {
+                node.report_with(generation, fake)
+                    .proofs
+                    .get(model)
+                    .copied()
+            })
+            .unwrap_or_default();
+    }
     node.execute(
         generation,
-        job,
+        &job,
         &mut |event| {
             if let Event::Finished(_, fault) = event {
                 result = Some(fault);
@@ -121,6 +167,32 @@ fn run(
         fake,
     )?;
     Ok(result.expect("成功执行的传输必须收到结束事件"))
+}
+
+#[test]
+fn cs14_unverified_claim_never_calls_business_gateway() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut fake = Fake::new();
+    let count = Arc::clone(&calls);
+    fake.call = Arc::new(move |_, _, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        (Sample::default(), Some(Fault::Forbidden))
+    });
+    let _ = run(
+        &node,
+        Uuid::new_v4(),
+        &job(&config, TODAY, false),
+        &fake,
+        &|| false,
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 fn receive<T>(receiver: &Receiver<T>) -> T {
@@ -143,6 +215,337 @@ fn blocked_gateway(fake: &Fake, fault: Option<Fault>) -> (Fake, Receiver<()>, mp
 }
 
 #[test]
+fn cs14_catalog_generations_backoff_and_account_change_keep_only_current_proofs() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let mut fake = Fake::new();
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&attempts);
+    fake.probe = Arc::new(move |model, token, _, _| {
+        let mut seen = lock(&seen);
+        seen.push((model.to_owned(), token.to_owned()));
+        match model {
+            "A" if seen.len() == 1 => Err(Fault::Timeout),
+            "B" if token == "synthetic-token" => Err(Fault::Forbidden),
+            _ => Ok(()),
+        }
+    });
+    let initial = catalog(&["A", "B"]);
+    node.catalog(Arc::clone(&initial));
+    let now = Instant::now();
+    let generation = Uuid::new_v4();
+    let auto = |now| {
+        let (task, token, today) = node.prepare_probe(now, &fake).unwrap();
+        task.run(&token, today, &fake);
+    };
+    auto(now);
+    assert!(node.states()["A"].starts_with("暂未通过"));
+    auto(now);
+    assert!(node.states()["B"].starts_with("未通过"));
+    assert!(node.prepare_probe(now, &fake).is_none());
+    let later = now + Duration::from_secs(10);
+    auto(later);
+    let first = node.report_with(generation, &fake);
+    assert_eq!(first.advert.models, ["A"]);
+    let first_proof = first.proofs["A"];
+
+    let mut reordered = (*initial).clone();
+    reordered.models.reverse();
+    reordered.model = "B".into();
+    node.catalog(Arc::new(reordered));
+    assert!(node.prepare_probe(later, &fake).is_none());
+    let reconnected = node.report_with(Uuid::new_v4(), &fake);
+    assert_eq!(reconnected.revision, first.revision);
+    assert_eq!(reconnected.proofs["A"], first_proof);
+
+    let mut added = (*initial).clone();
+    added.models.push("C".into());
+    added.versions.insert("C".into(), Uuid::new_v4());
+    node.catalog(Arc::new(added));
+    auto(later);
+    assert_eq!(
+        node.report_with(generation, &fake).advert.models,
+        ["A", "C"]
+    );
+
+    *lock(&fake.token) = "synthetic-other".into();
+    let mut request = job(&config, TODAY, false);
+    request.body["model"] = json!("A");
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| false),
+        Err(Fault::Busy)
+    );
+    assert!(node.report_with(generation, &fake).advert.models.is_empty());
+    auto(later);
+    let report = node.report_with(generation, &fake);
+    assert_eq!(report.advert.models, ["A"]);
+    assert!(report.proofs["A"] > first_proof);
+    assert_eq!(
+        *lock(&attempts),
+        [
+            ("A".to_owned(), "synthetic-token".to_owned()),
+            ("B".to_owned(), "synthetic-token".to_owned()),
+            ("A".to_owned(), "synthetic-token".to_owned()),
+            ("C".to_owned(), "synthetic-token".to_owned()),
+            ("A".to_owned(), "synthetic-other".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn cs18_manual_can_test_cached_model_without_catalog_but_cancels_on_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let mut fake = Fake::new();
+    let (started, running) = mpsc::channel();
+    let (stop, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    fake.probe = Arc::new(move |model, _, _, cancel| {
+        assert_eq!(model, "cached");
+        started.send(()).unwrap();
+        receive(&lock(&resume));
+        assert!(cancel());
+        Err(Fault::Cancelled)
+    });
+    thread::scope(|scope| {
+        let probe = scope.spawn(|| node.manual_with("cached", &fake));
+        receive(&running);
+        node.update(Config {
+            sharing: false,
+            ..config
+        });
+        stop.send(()).unwrap();
+        assert_eq!(probe.join().unwrap(), Err(Fault::Cancelled));
+    });
+    assert!(node
+        .report_with(Uuid::nil(), &fake)
+        .advert
+        .models
+        .is_empty());
+    assert_eq!(node.manual_with("cached", &fake), Err(Fault::Offline));
+}
+
+#[test]
+fn cs14_job_queued_before_reverification_cannot_use_new_account() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let fake = Fake::new();
+    let generation = Uuid::new_v4();
+    verify(&node, &config, &fake);
+    let mut request = job(&config, TODAY, false);
+    request.proof = node.report_with(generation, &fake).proofs[&config.model];
+    *lock(&fake.token) = "synthetic-other".into();
+    node.manual_with(&config.model, &fake).unwrap();
+    assert_eq!(
+        node.execute(
+            generation,
+            &request,
+            &mut |_| panic!("旧账号的请求不应发到网关"),
+            &|| false,
+            &fake
+        ),
+        Err(Fault::Busy)
+    );
+    let new_proof = node.report_with(generation, &fake).proofs[&config.model];
+    assert_ne!(request.proof, new_proof);
+    let mut request = job(&config, TODAY, false);
+    request.proof = new_proof;
+    assert_eq!(run(&node, generation, &request, &fake, &|| false), Ok(None));
+}
+
+#[test]
+fn cs14_removal_manual_supersession_and_disabling_cancel_automatic_verification() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let fake = Fake::new();
+    let original = catalog(&["A"]);
+    node.catalog(Arc::clone(&original));
+    let now = Instant::now();
+    let (old, token, today) = node.prepare_probe(now, &fake).unwrap();
+    node.catalog(catalog(&["B"]));
+    node.catalog(catalog(&["A"]));
+    assert!(node.prepare_probe(now, &fake).is_none());
+    let mut stale = fake.clone();
+    stale.probe = Arc::new(|model, _, _, cancel| {
+        assert_eq!(model, "A");
+        assert!(cancel());
+        Ok(()) // uncooperative gateway cannot restore an obsolete version
+    });
+    old.run(&token, today, &stale);
+    drop(old);
+    assert!(node
+        .report_with(Uuid::nil(), &fake)
+        .advert
+        .models
+        .is_empty());
+
+    let (competing, token, today) = node.prepare_probe(now, &fake).unwrap();
+    assert_eq!(node.manual_with("A", &fake), Ok(()));
+    assert_eq!(node.report_with(Uuid::nil(), &fake).advert.models, ["A"]);
+    competing.run(&token, today, &stale);
+    drop(competing);
+
+    let mut newer = catalog(&["A", "B"]);
+    Arc::make_mut(&mut newer)
+        .versions
+        .insert("A".into(), original.versions["A"]);
+    node.catalog(newer);
+    let (old, token, today) = node.prepare_probe(now, &fake).unwrap();
+    node.update(Config {
+        sharing: false,
+        ..config
+    });
+    let mut stopped = fake.clone();
+    stopped.probe = Arc::new(|model, _, _, cancel| {
+        assert_eq!(model, "A");
+        assert!(cancel());
+        Err(Fault::Cancelled)
+    });
+    old.run(&token, today, &stopped);
+    drop(old);
+    assert!(node.idle());
+    assert!(node.states().is_empty());
+    assert!(node.prepare_probe(now, &fake).is_none());
+}
+
+#[test]
+fn cs14_business_denial_revokes_only_its_proof_before_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let mut fake = Fake::new();
+    node.catalog(catalog(&["A", "B"]));
+    node.manual_with("A", &fake).unwrap();
+    node.manual_with("B", &fake).unwrap();
+    let generation = Uuid::new_v4();
+    let first = node.report_with(generation, &fake);
+    let mut request = job(&config, TODAY, false);
+    request.body["model"] = json!("A");
+    for fault in [Fault::Forbidden, Fault::UnknownModel] {
+        request.proof = node.report_with(generation, &fake).proofs["A"];
+        fake.call = Arc::new(move |_, emit, _| {
+            assert!(emit(Event::Started));
+            (Sample::default(), Some(fault))
+        });
+        let mut revoked = false;
+        node.execute(
+            generation,
+            &request,
+            &mut |event| {
+                if let Event::Finished(_, Some(actual)) = event {
+                    assert_eq!(actual, fault);
+                    let report = node.report_with(generation, &fake);
+                    assert_eq!(report.advert.models, ["B"]);
+                    assert_eq!(report.proofs["B"], first.proofs["B"]);
+                    revoked = true;
+                }
+                true
+            },
+            &|| false,
+            &fake,
+        )
+        .unwrap();
+        assert!(revoked);
+        assert_eq!(
+            run(&node, generation, &request, &fake, &|| false),
+            Err(Fault::Busy)
+        );
+        assert!(node
+            .prepare_probe(Instant::now() + Duration::from_secs(60), &fake)
+            .is_none());
+        node.manual_with("A", &fake).unwrap();
+        assert!(node.report_with(generation, &fake).proofs["A"] > first.proofs["A"]);
+    }
+}
+
+#[test]
+fn cs17_automatic_uses_one_slot_and_local_quota_but_manual_does_not_settle() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        capacity: 1,
+        ..config(Some(25))
+    };
+    let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::clone(&ledger),
+        config.clone(),
+    ));
+    let mut fake = Fake::new();
+    fake.probe = Arc::new(|_, _, emit, _| {
+        assert!(emit(Event::Started));
+        assert!(emit(Event::Usage(Totals {
+            input: 2,
+            output: 3,
+            total: 5
+        })));
+        Ok(())
+    });
+    fake.call = Arc::new(|_, emit, _| {
+        assert!(emit(Event::Started));
+        assert!(emit(Event::Usage(Totals {
+            input: 10,
+            output: 10,
+            total: 20
+        })));
+        (
+            Sample {
+                success: true,
+                ..Sample::default()
+            },
+            None,
+        )
+    });
+    node.catalog(catalog(&["A", "B", "C"]));
+    let generation = Uuid::new_v4();
+    let mut request = job(&config, TODAY, false);
+    request.body["model"] = json!("A");
+    node.manual_with("A", &fake).unwrap();
+    assert_eq!(ledger.today(TODAY).unwrap(), (0, false));
+    let now = Instant::now();
+    let (task, token, today) = node.prepare_probe(now, &fake).unwrap();
+    assert_eq!(task.ticket.model, "B");
+    assert!(node.prepare_probe(now, &fake).is_none());
+    assert_eq!(node.report_with(generation, &fake).advert.old_load, 1);
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| false),
+        Err(Fault::Busy)
+    );
+    task.run(&token, today, &fake);
+    drop(task);
+    assert_eq!(run(&node, generation, &request, &fake, &|| false), Ok(None));
+    assert_eq!(ledger.today(TODAY).unwrap(), (25, false));
+    assert!(node.report_with(generation, &fake).advert.limited);
+    assert!(node.prepare_probe(now, &fake).is_none());
+    node.manual_with("C", &fake).unwrap();
+    assert_eq!(ledger.today(TODAY).unwrap(), (25, false));
+}
+
+#[test]
 fn cs05_old_connections_hold_slots_until_gateway_exits() {
     let root = tempfile::tempdir().unwrap();
     let config = config(None);
@@ -154,6 +557,7 @@ fn cs05_old_connections_hold_slots_until_gateway_exits() {
     let old = Uuid::new_v4();
     let new = Uuid::new_v4();
     let fake = Fake::new();
+    verify(&node, &config, &fake);
     let (first, first_entered, first_exit) = blocked_gateway(&fake, Some(Fault::Cancelled));
     let (second, second_entered, second_exit) = blocked_gateway(&fake, Some(Fault::Cancelled));
     let disconnected = AtomicBool::new(false);
@@ -167,7 +571,7 @@ fn cs05_old_connections_hold_slots_until_gateway_exits() {
         receive(&second_entered);
         disconnected.store(true, Ordering::Relaxed);
 
-        let advert = node.advert_with(new, &fake);
+        let advert = node.report_with(new, &fake).advert;
         assert_eq!(advert.capacity - advert.old_load, 0);
         assert_eq!(
             run(&node, new, &job(&config, TODAY, false), &fake, &|| false),
@@ -176,17 +580,17 @@ fn cs05_old_connections_hold_slots_until_gateway_exits() {
 
         first_exit.send(()).unwrap();
         assert_eq!(first.join().unwrap(), Ok(Some(Fault::Cancelled)));
-        let advert = node.advert_with(new, &fake);
+        let advert = node.report_with(new, &fake).advert;
         assert_eq!(advert.capacity - advert.old_load, 1);
         assert_eq!(
             run(&node, new, &job(&config, TODAY, false), &fake, &|| false),
             Ok(None)
         );
-        assert_eq!(node.advert_with(new, &fake).old_load, 1);
+        assert_eq!(node.report_with(new, &fake).advert.old_load, 1);
 
         second_exit.send(()).unwrap();
         assert_eq!(second.join().unwrap(), Ok(Some(Fault::Cancelled)));
-        let advert = node.advert_with(new, &fake);
+        let advert = node.report_with(new, &fake).advert;
         assert_eq!(advert.capacity - advert.old_load, 2);
     });
 }
@@ -210,6 +614,7 @@ fn cs06_late_401_reuses_same_result_even_with_unchanged_token_then_next_round_ca
         assert!(emit(Event::Started));
         (Sample::default(), Some(Fault::Auth))
     });
+    verify(&node, &config, &unauthenticated);
     let (late, entered, exit) = blocked_gateway(&unauthenticated, Some(Fault::Auth));
     thread::scope(|scope| {
         let late = scope.spawn(|| {
@@ -228,6 +633,7 @@ fn cs06_late_401_reuses_same_result_even_with_unchanged_token_then_next_round_ca
             Ok(Some(Fault::Auth))
         );
         let mut retry = job(&config, TODAY, true);
+        retry.proof = node.report_with(generation, &unauthenticated).proofs[&config.model];
         retry.request = first.request;
         assert_eq!(
             run(&node, generation, &retry, &unauthenticated, &|| false),
@@ -261,6 +667,7 @@ fn cs06_retry_rereads_the_token_published_by_immediate_sync() {
     ));
     let generation = Uuid::new_v4();
     let mut fake = Fake::new();
+    verify(&node, &config, &fake);
     let store = Arc::clone(&fake.token);
     fake.refresh = Arc::new(move |_| {
         *lock(&store) = "synthetic-fresh".to_owned();
@@ -285,29 +692,123 @@ fn cs06_retry_rereads_the_token_published_by_immediate_sync() {
         }
     });
     let first = job(&config, TODAY, false);
+    let proof = node.report_with(generation, &fake).proofs[&config.model];
     assert_eq!(
         run(&node, generation, &first, &fake, &|| false),
         Ok(Some(Fault::Auth))
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     // CS-14：在途请求保留原模型，只能由同一代次、同一请求消费一次重试资格。
-    node.update(Config {
-        model: "replacement".into(),
-        models: vec!["replacement".into()],
-        ..config.clone()
-    });
+    node.catalog(catalog(&["replacement"]));
     let mut retry = job(&config, TODAY, true);
+    retry.proof = proof;
     assert_eq!(
         run(&node, generation, &retry, &fake, &|| false),
-        Err(Fault::UnknownModel)
+        Err(Fault::Busy)
     );
     retry.request = first.request;
     assert_eq!(run(&node, generation, &retry, &fake, &|| false), Ok(None));
     assert_eq!(
         run(&node, generation, &retry, &fake, &|| false),
-        Err(Fault::UnknownModel)
+        Err(Fault::Busy)
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn cs06_model_rejection_during_refresh_prevents_retry_with_revoked_proof() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let generation = Uuid::new_v4();
+    let mut fake = Fake::new();
+    verify(&node, &config, &fake);
+    let (refresh_started, refreshing) = mpsc::channel();
+    let (refreshed, refresh_exit) = mpsc::channel();
+    let refresh_exit = Mutex::new(refresh_exit);
+    fake.refresh = Arc::new(move |_| {
+        refresh_started.send(()).unwrap();
+        receive(&lock(&refresh_exit));
+        true
+    });
+    let (auth, auth_entered, auth_exit) = blocked_gateway(&fake, Some(Fault::Auth));
+    let (denied, denied_entered, denied_exit) = blocked_gateway(&fake, Some(Fault::Forbidden));
+    let first = job(&config, TODAY, false);
+    let proof = node.report_with(generation, &fake).proofs[&config.model];
+    thread::scope(|scope| {
+        let auth = scope.spawn(|| run(&node, generation, &first, &auth, &|| false));
+        let denied = scope.spawn(|| {
+            run(
+                &node,
+                generation,
+                &job(&config, TODAY, false),
+                &denied,
+                &|| false,
+            )
+        });
+        receive(&auth_entered);
+        receive(&denied_entered);
+        auth_exit.send(()).unwrap();
+        receive(&refreshing);
+        denied_exit.send(()).unwrap();
+        assert_eq!(denied.join().unwrap(), Ok(Some(Fault::Forbidden)));
+        refreshed.send(()).unwrap();
+        let outcome = auth.join().unwrap();
+        assert!(matches!(
+            outcome,
+            Ok(Some(Fault::Auth | Fault::RefreshFailed))
+        ));
+    });
+
+    let mut retry = job(&config, TODAY, true);
+    retry.proof = proof;
+    retry.request = first.request;
+    assert_eq!(
+        run(&node, generation, &retry, &fake, &|| false),
+        Err(Fault::Busy)
+    );
+    assert_eq!(node.active(), 0);
+}
+
+#[test]
+fn cs06_successful_refresh_keeps_slot_for_retry_before_next_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        capacity: 1,
+        ..config(None)
+    };
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+    ));
+    let mut fake = Fake::new();
+    node.catalog(catalog(&[&config.model, "B"]));
+    node.manual_with(&config.model, &fake).unwrap();
+    fake.refresh = Arc::new(|_| true);
+    let mut unauthenticated = fake.clone();
+    unauthenticated.call = Arc::new(|_, emit, _| {
+        assert!(emit(Event::Started));
+        (Sample::default(), Some(Fault::Auth))
+    });
+    let generation = Uuid::new_v4();
+    let job1 = job(&config, TODAY, false);
+    assert_eq!(
+        run(&node, generation, &job1, &unauthenticated, &|| false),
+        Ok(Some(Fault::Auth))
+    );
+    assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+    let mut retry = job(&config, TODAY, true);
+    retry.proof = node.report_with(generation, &fake).proofs[&config.model];
+    retry.request = job1.request;
+    assert_eq!(run(&node, generation, &retry, &fake, &|| false), Ok(None));
+    let (task, token, today) = node.prepare_probe(Instant::now(), &fake).unwrap();
+    assert_eq!(task.ticket.model, "B");
+    task.run(&token, today, &fake);
 }
 
 #[test]
@@ -326,17 +827,19 @@ fn cs06_cancelled_waiter_does_not_abandon_another_waiters_refresh() {
         receive(&lock(&check_rx));
         !cancel()
     });
-    let first = recovery.join(&node, 0, &fake);
-    let second = recovery.join(&node, 0, &fake);
+    let identity = {
+        let mut state = lock(&node.state);
+        state.credential(&fake).unwrap();
+        state.validation.identity
+    };
+    let first = recovery.join(&node, 0, identity, &fake).unwrap();
+    let second = recovery.join(&node, 0, identity, &fake).unwrap();
     assert_eq!(
         first.wait(&|| true, Instant::now() + TEST_WAIT),
-        Fault::Cancelled
+        Err(Fault::Cancelled)
     );
     check_tx.send(()).unwrap();
-    assert_eq!(
-        second.wait(&|| false, Instant::now() + TEST_WAIT),
-        Fault::Auth
-    );
+    assert!(second.wait(&|| false, Instant::now() + TEST_WAIT).is_ok());
 }
 
 #[test]
@@ -357,15 +860,17 @@ fn cs06_late_waiter_can_adopt_a_refresh_before_it_observes_cancellation() {
         receive(&lock(&release));
         !cancel()
     });
-    let first = recovery.join(&node, 0, &fake);
+    let identity = {
+        let mut state = lock(&node.state);
+        state.credential(&fake).unwrap();
+        state.validation.identity
+    };
+    let first = recovery.join(&node, 0, identity, &fake).unwrap();
     receive(&ready);
     drop(first);
-    let late = recovery.join(&node, 0, &fake);
+    let late = recovery.join(&node, 0, identity, &fake).unwrap();
     resume.send(()).unwrap();
-    assert_eq!(
-        late.wait(&|| false, Instant::now() + TEST_WAIT),
-        Fault::Auth
-    );
+    assert!(late.wait(&|| false, Instant::now() + TEST_WAIT).is_ok());
 }
 
 #[test]
@@ -383,10 +888,13 @@ fn cs06_refused_refresh_notification_cannot_start_recovery_after_commit() {
         (Sample::default(), Some(Fault::Auth))
     });
     let generation = Uuid::new_v4();
+    verify(&node, &config, &fake);
     let mut refresh_notified = false;
+    let mut request = job(&config, TODAY, false);
+    request.proof = node.report_with(generation, &fake).proofs[&config.model];
     let result = node.execute(
         generation,
-        &job(&config, TODAY, false),
+        &request,
         &mut |event| {
             if matches!(event, Event::Refreshing) {
                 refresh_notified = true;
@@ -400,7 +908,7 @@ fn cs06_refused_refresh_notification_cannot_start_recovery_after_commit() {
     );
     assert_eq!(result, Err(Fault::Cancelled));
     assert!(refresh_notified);
-    assert!(!node.advert_with(generation, &fake).refreshing);
+    assert!(!node.report_with(generation, &fake).advert.refreshing);
 }
 
 #[test]
@@ -412,6 +920,7 @@ fn cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day() {
     let node = Arc::new(Node::new(id, Arc::clone(&ledger), config.clone()));
     let generation = Uuid::new_v4();
     let fake = Fake::new();
+    verify(&node, &config, &fake);
     let (missing, entered, exit) = blocked_gateway(&fake, Some(Fault::Timeout));
     thread::scope(|scope| {
         let missing = scope.spawn(|| {
@@ -439,7 +948,7 @@ fn cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day() {
             ..config.clone()
         });
         let new = Uuid::new_v4();
-        assert!(node.advert_with(new, &fake).limited);
+        assert!(node.report_with(new, &fake).advert.limited);
         assert_eq!(
             run(&node, new, &job(&config, TODAY, true), &fake, &|| false),
             Err(Fault::Limited)
@@ -456,7 +965,7 @@ fn cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day() {
         run(
             &node,
             generation,
-            &job(&config, TODAY, true),
+            &job(&config, TODAY, false),
             &fake,
             &|| false
         ),
@@ -474,12 +983,13 @@ fn cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day() {
             ..config.clone()
         },
     ));
-    assert!(restarted.advert_with(generation, &fake).limited);
+    assert!(restarted.report_with(generation, &fake).advert.limited);
     let tomorrow = Fake {
         now: fake.now + TimeDelta::days(1),
         ..fake
     };
-    assert!(!restarted.advert_with(generation, &tomorrow).limited);
+    assert!(!restarted.report_with(generation, &tomorrow).advert.limited);
+    verify(&restarted, &config, &tomorrow);
     assert_eq!(
         run(
             &restarted,
@@ -505,6 +1015,7 @@ fn cs17_inflight_usage_after_setting_limit_is_still_settled_on_attempt_day() {
     let generation = Uuid::new_v4();
     let mut fake = Fake::new();
     fake.now += TimeDelta::hours(12) + TimeDelta::seconds(1);
+    verify(&node, &config, &fake);
     let callback_node = Arc::clone(&node);
     let callback_config = config.clone();
     fake.call = Arc::new(move |_, emit, _| {

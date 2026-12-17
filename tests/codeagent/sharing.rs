@@ -44,6 +44,7 @@ struct Machine {
     root: tempfile::TempDir,
     key: String,
     center: bool,
+    gateway_port: std::ffi::OsString,
 }
 impl Machine {
     fn new(secret: &str, center: bool) -> Self {
@@ -54,12 +55,14 @@ impl Machine {
                 uuid::Uuid::new_v4()
             ),
             center,
+            gateway_port: std::env::var_os("JCHTOOLS_TEST_GATEWAY_LOOPBACK_PORT").unwrap(),
         };
         m.select();
         credentials(&m.root.path().join("credentials.json"), &protect(secret));
         m
     }
     fn select(&self) {
+        std::env::set_var("JCHTOOLS_TEST_GATEWAY_LOOPBACK_PORT", &self.gateway_port);
         std::env::set_var("JCHTOOLS_TEST_STATE_DIR", self.root.path());
         std::env::set_var(
             "JCHTOOLS_TEST_CODEAGENT_CREDENTIALS",
@@ -76,16 +79,38 @@ impl Machine {
         codeagent::ensure_started_for_test(app()).unwrap();
         wait_for(|| api::monitor().is_ok() && codeagent::status().unwrap().last_check.is_some());
     }
-    fn check_logs(&self) {
+    fn check_logs(&self) -> bool {
+        let mut events = 0;
+        let mut started = std::collections::BTreeSet::new();
+        let mut finished = std::collections::BTreeSet::new();
         for file in walkdir::WalkDir::new(self.root.path().join("logs"))
             .into_iter()
-            .flatten()
+            .map(Result::unwrap)
             .filter(|f| f.file_type().is_file())
         {
-            safe(&String::from_utf8_lossy(
-                &std::fs::read(file.path()).unwrap(),
-            ));
+            let bytes = std::fs::read(file.path()).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            safe(&text);
+            for line in text.lines().filter(|line| line.contains("event=")) {
+                events += 1;
+                let ids = if line.contains("event=sharing_manual_started") {
+                    &mut started
+                } else if line.contains("event=sharing_manual_finished") {
+                    &mut finished
+                } else {
+                    continue;
+                };
+                let id = line
+                    .split_once("request_id=")
+                    .unwrap()
+                    .1
+                    .trim_start_matches('"');
+                ids.insert(uuid::Uuid::parse_str(&id[..36]).unwrap());
+            }
         }
+        assert!(events > 0);
+        assert_eq!(started, finished);
+        !started.is_empty()
     }
 }
 impl Drop for Machine {
@@ -97,6 +122,33 @@ impl Drop for Machine {
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&self.key).as_ptr()) };
     }
 }
+fn reserve_center() {
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    std::env::set_var(
+        "JCHTOOLS_TEST_SHARING_PORT",
+        reserved.local_addr().unwrap().port().to_string(),
+    );
+}
+fn selected(cfg: &api::Config, model: &str) -> api::Config {
+    api::Config {
+        selected_model: model.into(),
+        ..cfg.clone()
+    }
+}
+fn available(cfg: &api::Config, model: &str, count: u32) -> bool {
+    api::test_center(&selected(cfg, model))
+        .is_ok_and(|s| s.starts_with(&format!("{count} 个可用节点")))
+}
+fn completion(cfg: &api::Config, model: &str, account: &str) -> (u16, String) {
+    request(
+        cfg,
+        account,
+        Some(&json!({
+            "model": model,
+            "messages": [{"role":"user", "content":"prompt-sentinel"}],
+        })),
+    )
+}
 fn safe(text: &str) {
     for sentinel in [
         OLD,
@@ -104,6 +156,7 @@ fn safe(text: &str) {
         REMOTE,
         "internal-error-sentinel",
         "prompt-sentinel",
+        "请回复 OK。",
         "argument-sentinel",
         "tool-result-sentinel",
         "answer-sentinel",
@@ -111,15 +164,39 @@ fn safe(text: &str) {
         assert!(!text.contains(sentinel), "脱敏失败");
     }
 }
+#[derive(Clone, Debug)]
+struct GatewayCall {
+    secret: String,
+    body: Value,
+}
+impl GatewayCall {
+    fn probe(&self) -> bool {
+        self.body["messages"][0]["content"] == "请回复 OK。"
+    }
+}
+const PROBE_ANSWER: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\ndata: [DONE]\n\n"
+);
+const ANSWER: &str = concat!(
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"推理\"}}]}\n\n",
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer-sentinel\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7,\"total_tokens\":10}}\n\ndata: [DONE]\n\n"
+);
 struct Gateway {
     port: u16,
-    calls: Arc<Mutex<Vec<String>>>,
+    calls: Arc<Mutex<Vec<GatewayCall>>>,
     held: Arc<(Mutex<bool>, Condvar)>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Gateway {
     fn new() -> Self {
+        Self::responding(|_| None)
+    }
+    fn responding(
+        respond: impl Fn(&GatewayCall) -> Option<(&'static str, &'static str)> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::env::set_var("JCHTOOLS_TEST_GATEWAY_LOOPBACK_PORT", port.to_string());
@@ -176,12 +253,17 @@ impl Gateway {
                 assert!(
                     !request.to_ascii_lowercase().contains("authorization:")
                         && !request.contains("00000001")
+                        && !request.contains("demo_client")
                 );
                 let secret = request
                     .lines()
                     .find_map(|s| s.strip_prefix("X-Auth-Token: "))
                     .unwrap();
-                capture.lock().unwrap().push(secret.to_owned());
+                let call = GatewayCall {
+                    secret: secret.to_owned(),
+                    body: serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap(),
+                };
+                capture.lock().unwrap().push(call.clone());
                 if request.contains("held-monitor-request") {
                     let (waiting, release) = &*hold;
                     drop(
@@ -194,7 +276,11 @@ impl Gateway {
                             .unwrap(),
                     );
                 }
-                let (code, body) = if secret == OLD {
+                let (code, body) = if let Some(response) = respond(&call) {
+                    response
+                } else if call.probe() {
+                    ("200 OK", PROBE_ANSWER)
+                } else if secret == OLD {
                     ("401 Unauthorized", "internal-error-sentinel")
                 } else if request.contains("reject-me") {
                     ("403 Forbidden", "internal-error-sentinel")
@@ -214,10 +300,7 @@ impl Gateway {
                 } else if request.contains("truncate-me") {
                     ("200 OK","data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n")
                 } else {
-                    ("200 OK",concat!(
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"推理\"}}]}\n\n",
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer-sentinel\"},\"finish_reason\":\"stop\"}]}\n\n",
-                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7,\"total_tokens\":10}}\n\ndata: [DONE]\n\n"))
+                    ("200 OK", ANSWER)
                 };
                 write!(conn,"HTTP/1.1 {code}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
                 conn.flush().unwrap();
@@ -232,7 +315,34 @@ impl Gateway {
         }
     }
     fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| !call.probe())
+            .map(|call| call.secret.clone())
+            .collect()
+    }
+    fn counts(&self) -> (usize, usize) {
+        let calls = self.calls.lock().unwrap();
+        let probes = calls.iter().filter(|call| call.probe()).count();
+        (probes, calls.len() - probes)
+    }
+    fn probe_models(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.probe())
+            .map(|call| {
+                assert_eq!(call.body["max_tokens"], 16);
+                assert_eq!(
+                    call.body["messages"],
+                    json!([{"role":"user","content":"请回复 OK。"}])
+                );
+                call.body["model"].as_str().unwrap().to_owned()
+            })
+            .collect()
     }
     fn release_request(&self) {
         *self.held.0.lock().unwrap() = false;
@@ -280,19 +390,445 @@ fn request(cfg: &api::Config, id: &str, body: Option<&Value>) -> (u16, String) {
 }
 
 #[test]
-fn two_machines_one_http_center() {
-    // 不与其他真实后台回归共享进程环境变量。
-    if std::env::var_os("JCHTOOLS_SHARING_FIXTURE").is_none() {
-        assert!(Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sharing::two_machines_one_http_center",
-                "--nocapture"
-            ])
-            .env("JCHTOOLS_SHARING_FIXTURE", "1")
-            .status()
+fn only_verified_nodes_receive_one_hundred_identical_requests() {
+    if !isolated("sharing::only_verified_nodes_receive_one_hundred_identical_requests") {
+        return;
+    }
+    reserve_center();
+
+    let good = Gateway::new();
+    let center = Machine::new(NEW, true);
+    center.start();
+    api::allowlist::add("demo_client").unwrap();
+    let mut cfg = api::load().unwrap();
+    cfg.sharing = true;
+    api::save(&cfg).unwrap();
+
+    let denied = Gateway::responding(|_| Some(("403 Forbidden", "internal-error-sentinel")));
+    let remote = Machine::new(REMOTE, false);
+    remote.start();
+    // 旧版可保存同一模型，新版必须从中心取得同一模型。
+    let _ = api::test_center(&cfg);
+    let mut remote_cfg = api::load().unwrap();
+    remote_cfg.sharing = true;
+    api::save(&remote_cfg).unwrap();
+    center.select();
+    wait_for(|| {
+        let online = api::node_report(&cfg)
+            .is_ok_and(|(_, rows)| rows.iter().filter(|node| node.online).count() == 2);
+        online
+            && (api::test_center(&cfg).is_ok_and(|s| s.starts_with("2 个可用节点"))
+                || (good.counts().0 == 1
+                    && denied.counts().0 == 1
+                    && api::test_center(&cfg).is_ok_and(|s| s.starts_with("1 个可用节点"))))
+    });
+
+    let payload = json!({
+        "model":cfg.model,"messages":[{"role":"user","content":"prompt-sentinel"}]
+    });
+    let failures: Vec<_> = (1..=100)
+        .map(|attempt| (attempt, request(&cfg, "demo_client", Some(&payload)).0))
+        .filter(|(_, status)| *status != 200)
+        .collect();
+    let (good_counts, denied_counts) = (good.counts(), denied.counts());
+    eprintln!("甲 (探测, 业务) {good_counts:?}；乙 (探测, 业务) {denied_counts:?}");
+    assert_eq!(denied_counts.1, 0, "未验证的乙收到业务调用");
+    assert!(failures.is_empty(), "业务请求失败：{failures:?}");
+    assert_eq!(good_counts, (1, 100));
+    assert_eq!(denied_counts, (1, 0));
+}
+
+#[test]
+fn catalog_updates_and_model_specific_recovery() {
+    if !isolated("sharing::catalog_updates_and_model_specific_recovery") {
+        return;
+    }
+    const A: &str = "fixture-model-A";
+    const B: &str = "fixture-model-B";
+    const C: &str = "fixture-model-C";
+    const RENAMED: &str = "fixture-model-renamed";
+    const DENIED: &str = "fixture-denied";
+    const EMPTY: &str = "fixture-empty";
+    const TRUNCATED: &str = "fixture-truncated";
+    const ACCOUNT: &str = "demo_client";
+    const REJECT: (&str, &str) = ("403 Forbidden", "internal-error-sentinel");
+
+    reserve_center();
+    let local_gateway = Gateway::responding(|call| {
+        assert_eq!(call.secret, NEW);
+        (call.body["model"] == B || call.body["model"] == DENIED).then_some(REJECT)
+    });
+    let mut center = Machine::new(NEW, true);
+    center.start();
+    let mut cfg = api::load().unwrap();
+    cfg.models = [A, B, C, DENIED].map(str::to_owned).into();
+    cfg.model = A.into();
+    cfg.selected_model = A.into();
+    api::save(&cfg).unwrap();
+    assert_eq!(request(&cfg, ACCOUNT, None).0, 403);
+
+    let deny_a = Arc::new(AtomicBool::new(false));
+    let rotate = deny_a.clone();
+    let missing_b = Arc::new(AtomicBool::new(false));
+    let remove_b = missing_b.clone();
+    let remote_gateway = Gateway::responding(move |call| {
+        assert!(call.secret == REMOTE || call.secret == OLD);
+        let model = call.body["model"].as_str().unwrap();
+        match model {
+            C | DENIED => Some(REJECT),
+            A if !call.probe() && rotate.load(Ordering::Acquire) => Some(REJECT),
+            B if !call.probe() && remove_b.load(Ordering::Acquire) => Some(("404 Not Found", r#"{"error":{"code":"model_not_found"}}"#)),
+            EMPTY => Some(("200 OK", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")),
+            TRUNCATED => Some(("200 OK", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")),
+            _ if call.probe() => Some(("200 OK", PROBE_ANSWER)),
+            _ => Some(("200 OK", ANSWER)),
+        }
+    });
+    let remote = Machine::new(REMOTE, false);
+    remote.start();
+    let store =
+        rusqlite::Connection::open(remote.root.path().join("codeagent-sharing.sqlite3")).unwrap();
+    let old_config = json!({
+        "models": ["legacy-only"], "model":"legacy-only","selected_model":"legacy-only",
+        "capacity": 2, "daily_limit": null, "sharing":false
+    });
+    store
+        .execute(
+            "INSERT OR REPLACE INTO settings(k,v) VALUES ('config', ?)",
+            [old_config.to_string()],
+        )
+        .unwrap();
+    drop(store);
+    let unsynced = api::load().unwrap();
+    assert!(unsynced.models.is_empty());
+    assert!(unsynced.model.is_empty() && unsynced.selected_model.is_empty());
+    assert_eq!(unsynced.capacity, 2);
+    assert_eq!(remote_gateway.counts(), (0, 0));
+    assert_eq!(local_gateway.counts(), (0, 0));
+    assert!(api::test_center(&unsynced).is_err_and(|s| s.contains("暂无可用节点")));
+    assert_eq!(remote_gateway.counts(), (0, 0));
+    assert_eq!(local_gateway.counts(), (0, 0));
+    let mut remote_cfg = api::load().unwrap();
+    assert_eq!(remote_cfg.models, cfg.models);
+    assert_eq!(remote_cfg.model, A);
+    let mut forged = remote_cfg.clone();
+    forged.models.push("remote-only".into());
+    forged.model = "remote-only".into();
+    assert!(api::save(&forged).is_err());
+    assert_eq!(api::load().unwrap(), remote_cfg);
+
+    remote_cfg.selected_model = B.into();
+    remote_cfg.sharing = true;
+    api::save(&remote_cfg).unwrap();
+    center.select();
+    api::allowlist::add(ACCOUNT).unwrap();
+    cfg.sharing = true;
+    api::save(&cfg).unwrap();
+    wait_for(|| {
+        available(&cfg, A, 2)
+            && available(&cfg, B, 1)
+            && available(&cfg, C, 1)
+            && api::monitor()
+                .unwrap()
+                .model_states
+                .get(DENIED)
+                .is_some_and(|s| s.starts_with("未通过"))
+    });
+    remote.select();
+    wait_for(|| {
+        api::monitor()
             .unwrap()
-            .success());
+            .model_states
+            .get(DENIED)
+            .is_some_and(|s| s.starts_with("未通过"))
+    });
+    assert_eq!(api::load().unwrap().selected_model, B);
+    center.select();
+    assert_eq!(local_gateway.probe_models(), [A, B, C, DENIED]);
+    assert_eq!(remote_gateway.probe_models(), [A, B, C, DENIED]);
+    let (status, models) = request(&cfg, ACCOUNT, None);
+    assert_eq!(status, 200);
+    let models: Value = serde_json::from_str(&models).unwrap();
+    let ids: Vec<_> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [A, B, C, DENIED]);
+    assert_eq!(completion(&cfg, "remote-only", ACCOUNT).0, 404);
+    assert_eq!(completion(&cfg, "legacy-only", ACCOUNT).0, 404);
+    assert_eq!(completion(&cfg, DENIED, ACCOUNT).0, 503);
+
+    assert_eq!(completion(&cfg, B, ACCOUNT).0, 200);
+    assert_eq!(completion(&cfg, C, ACCOUNT).0, 200);
+    assert_eq!(
+        (local_gateway.counts().1, remote_gateway.counts().1),
+        (1, 1)
+    );
+    let (status, error) = completion(&cfg, A, "unlisted_client");
+    assert_eq!(status, 403);
+    assert!(error.contains("account_not_allowed"));
+    assert_eq!(
+        (local_gateway.counts().1, remote_gateway.counts().1),
+        (1, 1)
+    );
+    deny_a.store(true, Ordering::Release);
+    // 两台均可用且 A 没有历史分配，至多两次一定会选中普通节点。
+    let mut rejected = false;
+    for _ in 0..2 {
+        let before = local_gateway.counts().1 + remote_gateway.counts().1;
+        let (status, response) = completion(&cfg, A, ACCOUNT);
+        assert_eq!(
+            local_gateway.counts().1 + remote_gateway.counts().1,
+            before + 1
+        );
+        if status == 403 {
+            safe(&response);
+            assert!(response.contains("permission_denied"), "{response}");
+            rejected = true;
+            break;
+        }
+        assert_eq!(status, 200);
+    }
+    assert!(rejected);
+    wait_for(|| available(&cfg, A, 1));
+    let remote_business = remote_gateway.counts().1;
+    assert_eq!(completion(&cfg, A, ACCOUNT).0, 200);
+    assert_eq!(remote_gateway.counts().1, remote_business);
+    assert_eq!(completion(&cfg, B, ACCOUNT).0, 200);
+    assert_eq!(remote_gateway.counts().1, remote_business + 1);
+    assert_eq!(remote_gateway.probe_models(), [A, B, C, DENIED]);
+
+    deny_a.store(false, Ordering::Release);
+    remote.select();
+    assert!(api::test_local(&selected(&api::load().unwrap(), A)).is_ok());
+    center.select();
+    wait_for(|| available(&cfg, A, 2));
+    assert_eq!(remote_gateway.probe_models(), [A, B, C, DENIED, A]);
+    let business = remote_gateway.counts().1;
+    for _ in 0..2 {
+        assert_eq!(completion(&cfg, A, ACCOUNT).0, 200);
+    }
+    assert!(remote_gateway.counts().1 > business);
+
+    // 仅调整顺序和默认项不重测；普通节点仍保留自己的有效选择。
+    cfg.models.swap(0, 2);
+    cfg.model = C.into();
+    api::save(&cfg).unwrap();
+    remote.select();
+    wait_for(|| api::load().is_ok_and(|loaded| loaded.model == C));
+    assert_eq!(api::load().unwrap().selected_model, B);
+    center.select();
+    assert_eq!(remote_gateway.probe_models(), [A, B, C, DENIED, A]);
+
+    // 删除后立即拒绝新请求；同名重新添加必须重新走探测。
+    cfg.models.retain(|model| model != A);
+    cfg.selected_model = C.into();
+    api::save(&cfg).unwrap();
+    wait_for(|| completion(&cfg, A, ACCOUNT).0 == 404);
+    cfg.models.push(A.into());
+    api::save(&cfg).unwrap();
+    wait_for(|| available(&cfg, A, 2));
+    assert_eq!(local_gateway.probe_models(), [A, B, C, DENIED, A]);
+    assert_eq!(remote_gateway.probe_models(), [A, B, C, DENIED, A, A]);
+
+    // 节点凭据一旦更换，已经通过的模型也要按新凭据重新验证。
+    remote.select();
+    credentials(&remote.root.path().join("credentials.json"), &protect(OLD));
+    assert!(!codeagent::check_once().failed());
+    assert_eq!(super::registry_value(&remote.key).1, wide(OLD));
+    wait_for(|| {
+        remote_gateway
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.probe() && call.secret == OLD && call.body["model"] == A)
+    });
+    center.select();
+    wait_for(|| available(&cfg, A, 2));
+    let probes_before = remote_gateway.probe_models();
+    assert_eq!(probes_before[6..], [C, B, DENIED, A]);
+    codeagent::stop().unwrap();
+    let probe_count = local_gateway.counts().0;
+    assert!(api::test_local(&cfg).is_ok());
+    assert_eq!(local_gateway.counts().0, probe_count + 1);
+    remote.select();
+    let cached = api::load().unwrap();
+    assert!(api::test_center(&cached).is_err());
+    assert_eq!(api::load().unwrap(), cached);
+    center.start();
+    wait_for(|| available(&cfg, A, 2) && available(&cfg, B, 1));
+    assert_eq!(remote_gateway.probe_models(), probes_before);
+
+    missing_b.store(true, Ordering::Release);
+    let before = remote_gateway.counts();
+    assert_eq!(completion(&cfg, B, ACCOUNT).0, 404);
+    assert_eq!(completion(&cfg, B, ACCOUNT).0, 503);
+    assert_eq!(remote_gateway.counts(), (before.0, before.1 + 1));
+    assert!(available(&cfg, A, 2));
+
+    // 改名是撤销旧项再验证新项，不得把旧 ID 当作别名继续接单。
+    let index = cfg.models.iter().position(|id| id == B).unwrap();
+    cfg.models[index] = RENAMED.into();
+    api::save_catalog(&cfg).unwrap();
+    assert_eq!(completion(&cfg, B, ACCOUNT).0, 404);
+    wait_for(|| available(&cfg, RENAMED, 2));
+    assert_eq!(&remote_gateway.probe_models()[before.0..], [RENAMED]);
+    assert_eq!(completion(&cfg, RENAMED, ACCOUNT).0, 200);
+    remote.select();
+    assert_eq!(api::load().unwrap().selected_model, C);
+    center.select();
+
+    // 空正文及收到正文后断流均不能给普通节点增加资格。
+    cfg.models.extend([EMPTY, TRUNCATED].map(str::to_owned));
+    api::save(&cfg).unwrap();
+    remote.select();
+    wait_for(|| {
+        api::monitor()
+            .unwrap()
+            .model_states
+            .get(TRUNCATED)
+            .is_some_and(|s| s.contains("未通过"))
+    });
+    let states = api::monitor().unwrap().model_states;
+    assert!(states[TRUNCATED].contains("未通过"));
+    assert_ne!(states[EMPTY], "可用");
+    let probes = remote_gateway.probe_models();
+    assert_eq!(&probes[..probes_before.len()], probes_before.as_slice());
+    assert!(probes[probes_before.len()..].contains(&EMPTY.to_owned()));
+    assert!(probes[probes_before.len()..].contains(&TRUNCATED.to_owned()));
+    center.select();
+    wait_for(|| available(&cfg, EMPTY, 1) && available(&cfg, TRUNCATED, 1));
+    cfg.models.retain(|model| model != RENAMED);
+    api::save(&cfg).unwrap();
+    assert_eq!(completion(&cfg, RENAMED, ACCOUNT).0, 404);
+    remote.select();
+    wait_for(|| api::load().is_ok_and(|loaded| loaded.selected_model == C));
+    assert_eq!(api::load().unwrap().model, C);
+    assert_eq!(completion(&cfg, B, ACCOUNT).0, 404);
+    center.select();
+    // 原中心失去角色后，历史本地目录也不能绕过当前角色检查。
+    cfg.sharing = false;
+    api::save(&cfg).unwrap();
+    codeagent::stop().unwrap();
+    center.center = false;
+    center.start();
+    let mut downgraded = api::load().unwrap();
+    downgraded.models.push("not-a-center".into());
+    downgraded.model = "not-a-center".into();
+    assert!(api::save(&downgraded).is_err());
+    assert!(TcpStream::connect(cfg.target()).is_err());
+    center.check_logs();
+    assert!(remote.check_logs());
+}
+
+#[test]
+fn automatic_probe_uses_capacity_and_only_local_daily_quota() {
+    if !isolated("sharing::automatic_probe_uses_capacity_and_only_local_daily_quota") {
+        return;
+    }
+    const ACCOUNT: &str = "demo_client";
+    const NEW_MODEL: &str = "fixture-next";
+    const BUSINESS: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer-sentinel\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":12,\"total_tokens\":20}}\n\ndata: [DONE]\n\n"
+    );
+    reserve_center();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let blocked = gate.clone();
+    let gateway = Gateway::responding(move |call| {
+        assert_eq!(call.secret, NEW);
+        if call.probe() {
+            let (lock, signal) = &*blocked;
+            drop(
+                signal
+                    .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(5), |go| !*go)
+                    .unwrap(),
+            );
+            Some(("200 OK", PROBE_ANSWER))
+        } else {
+            Some(("200 OK", BUSINESS))
+        }
+    });
+    let center = Machine::new(NEW, true);
+    center.start();
+    api::allowlist::add(ACCOUNT).unwrap();
+    let mut cfg = api::load().unwrap();
+    cfg.sharing = true;
+    cfg.capacity = 1;
+    cfg.daily_limit = Some(25);
+    api::save(&cfg).unwrap();
+    wait_for(|| {
+        gateway.counts().0 == 1
+            && api::monitor().is_ok_and(|m| m.active == 1)
+            && api::node_report(&cfg)
+                .is_ok_and(|(_, nodes)| nodes.iter().any(|node| node.online && node.active == 1))
+    });
+    assert_eq!(completion(&cfg, &cfg.model, ACCOUNT).0, 503);
+    assert_eq!(gateway.counts(), (1, 0));
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_one();
+
+    wait_for(|| available(&cfg, &cfg.model, 1) && api::monitor().is_ok_and(|m| m.today == 5));
+    let empty = api::usage(&cfg).unwrap();
+    // 已注册的节点在贡献表中始终有一行，自动验证不能产生任何贡献或缺失记录。
+    for range in &empty.ranges {
+        assert!(range.employees.is_empty());
+        assert_eq!(range.nodes.len(), 1);
+        assert_eq!(range.nodes[0].tokens, api::Totals::default());
+        assert_eq!(range.missing, 0);
+    }
+    assert_eq!(completion(&cfg, &cfg.model, ACCOUNT).0, 200);
+    wait_for(|| api::monitor().is_ok_and(|m| m.today == 25));
+    let usage = api::usage(&cfg).unwrap();
+    for range in &usage.ranges {
+        assert_eq!(range.employees.len(), 1);
+        assert_eq!(range.employees[0].id, ACCOUNT);
+        assert_eq!(range.employees[0].tokens.total, 20);
+        assert_eq!(range.nodes.len(), 1);
+        assert_eq!(range.nodes[0].tokens.total, 20);
+    }
+    assert_eq!(completion(&cfg, &cfg.model, ACCOUNT).0, 429);
+
+    cfg.models.push(NEW_MODEL.into());
+    api::save(&cfg).unwrap();
+    wait_for(|| api::monitor().is_ok_and(|m| m.model_states.contains_key(NEW_MODEL)));
+    assert_eq!(completion(&cfg, NEW_MODEL, ACCOUNT).0, 503);
+    assert_eq!(gateway.counts(), (1, 1));
+    assert!(api::test_local(&cfg).is_ok());
+    assert_eq!(api::monitor().unwrap().today, 25);
+    assert_eq!(
+        serde_json::to_value(api::usage(&cfg).unwrap().ranges).unwrap(),
+        serde_json::to_value(usage.ranges).unwrap(),
+    );
+    cfg.daily_limit = None;
+    api::save(&cfg).unwrap();
+    wait_for(|| available(&cfg, NEW_MODEL, 1) && api::monitor().is_ok_and(|m| m.today == 30));
+    assert_eq!(
+        gateway.probe_models(),
+        [cfg.model.as_str(), cfg.model.as_str(), NEW_MODEL]
+    );
+}
+
+fn isolated(test: &str) -> bool {
+    // 不与其他真实后台回归共享进程环境变量。
+    if std::env::var_os("JCHTOOLS_SHARING_FIXTURE").is_some() {
+        return true;
+    }
+    assert!(Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("JCHTOOLS_SHARING_FIXTURE", "1")
+        .status()
+        .unwrap()
+        .success());
+    false
+}
+
+#[test]
+fn two_machines_one_http_center() {
+    if !isolated("sharing::two_machines_one_http_center") {
         return;
     }
     let gateway = Gateway::new();
@@ -350,12 +886,14 @@ fn two_machines_one_http_center() {
     let empty = api::test_center(&cfg).unwrap_err();
     assert!(empty.contains("暂无可用节点"), "{empty}");
     let missing = api::Config {
-        model: "missing".into(),
+        selected_model: "missing".into(),
         ..cfg.clone()
     };
-    assert!(api::test_center(&missing)
-        .unwrap_err()
-        .contains("未配置当前模型"));
+    let fallback = api::test_center(&missing).unwrap_err();
+    assert!(
+        fallback.contains("原选择已移除，改用默认模型"),
+        "{fallback}"
+    );
     let mut bad = cfg.clone();
     bad.capacity = 0;
     assert!(api::save(&bad).is_err());
@@ -390,10 +928,12 @@ fn two_machines_one_http_center() {
         assert!(text.contains("other-model"));
     }
     assert_eq!(request(&cfg, "000002", Some(&body)).0, 503);
-    assert_eq!(gateway.calls(), Vec::<String>::new());
+    assert_eq!(gateway.counts(), (0, 0));
     cfg.sharing = true;
-    cfg.daily_limit = Some(10);
     api::save(&cfg).unwrap();
+    // 两项自动验证各计 5 Token。只有真实业务请求才收到 401 并触发原机刷新。
+    wait_for(|| api::monitor().is_ok_and(|report| report.today == 10));
+    wait_for(|| api::test_center(&cfg).is_ok());
     let (code, text) = request(&cfg, "00000001", Some(&body));
     assert_eq!(code, 200, "{text}");
     assert_eq!(gateway.calls(), [OLD, NEW]);
@@ -402,6 +942,14 @@ fn two_machines_one_http_center() {
         "2"
     );
     assert!(text.contains("answer-sentinel") && text.contains("推理"));
+    let other = api::Config {
+        selected_model: "other-model".into(),
+        ..cfg.clone()
+    };
+    wait_for(|| api::test_center(&cfg).is_ok() && api::test_center(&other).is_ok());
+    wait_for(|| api::monitor().is_ok_and(|report| report.today >= 20));
+    cfg.daily_limit = Some(api::monitor().unwrap().today);
+    api::save(&cfg).unwrap();
     assert_eq!(request(&cfg, "000002", Some(&body)).0, 429);
     // CS-09：重开客户端复用原后台；注册表保留直连凭据，直连不走中心限额和记账。
     let running = codeagent::status().unwrap().pid.unwrap();
@@ -414,6 +962,7 @@ fn two_machines_one_http_center() {
     let totals = || serde_json::to_value(api::usage(&cfg).unwrap().ranges).unwrap();
     let before_probe = totals();
     assert!(api::test_local(&cfg).is_ok());
+    assert_eq!(Some(api::monitor().unwrap().today), cfg.daily_limit);
     assert_eq!(totals(), before_probe);
     let remote = Machine::new(REMOTE, false);
     remote.start();
@@ -439,10 +988,11 @@ fn two_machines_one_http_center() {
     };
     assert!(sole.online && !sole.ready);
     let center_node = sole.id.clone();
-    let mut remote_cfg = cfg.clone();
-    remote_cfg.daily_limit = None;
-    remote_cfg.models.truncate(1);
-    // 第二台后台只保存共享设置，即可自动加入中心。
+    let mut remote_cfg = api::load().unwrap();
+    assert!(remote_cfg.models.is_empty());
+    assert!(remote_cfg.model.is_empty() && remote_cfg.selected_model.is_empty());
+    // 第二台后台只保存本机开关，即可自动加入中心并取得目录。
+    remote_cfg.sharing = true;
     api::save(&remote_cfg).unwrap();
     center.select();
     wait_for(|| api::test_center(&cfg).is_ok());
@@ -484,7 +1034,7 @@ fn two_machines_one_http_center() {
         assert!(sse.contains("total_tokens"));
     }
     let calls = gateway.calls();
-    assert_eq!(calls[4..].iter().filter(|s| *s == REMOTE).count(), 2);
+    assert_eq!(calls[3..].iter().filter(|s| *s == REMOTE).count(), 2);
     let before = api::usage(&cfg).unwrap();
     for range in &before.ranges {
         assert_eq!(range.employees.len(), 3);
@@ -500,6 +1050,14 @@ fn two_machines_one_http_center() {
     let (code, error) = request(&cfg, "000002", Some(&body));
     assert_eq!(code, 403);
     safe(&error);
+    assert_eq!(gateway.calls().len(), calls.len() + 1);
+    wait_for(|| api::test_center(&cfg).is_ok_and(|s| s.contains("1 个可用节点")));
+    if gateway.calls().last().unwrap() == REMOTE {
+        remote.select();
+    }
+    assert!(api::test_local(&api::load().unwrap()).is_ok());
+    center.select();
+    wait_for(|| api::test_center(&cfg).is_ok_and(|s| s.contains("2 个可用节点")));
     body["messages"][0]["content"] = json!("truncate-me");
     let (code, partial) = request(&cfg, "000002", Some(&body));
     assert_eq!(code, 200);
@@ -596,6 +1154,7 @@ fn two_machines_one_http_center() {
     store.execute_batch("DROP TRIGGER fail_report;").unwrap();
     drop(store);
     remote.select();
+    remote_cfg = api::load().unwrap();
     remote_cfg.sharing = false;
     api::save(&remote_cfg).unwrap();
     center.select();

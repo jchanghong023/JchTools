@@ -15,6 +15,9 @@ const DAY: i32 = 20_261_231;
 const A: Uuid = Uuid::from_u128(1);
 const B: Uuid = Uuid::from_u128(2);
 const C: Uuid = Uuid::from_u128(3);
+const MODEL_VERSION: Uuid = Uuid::from_u128(101);
+const OTHER: &str = "other";
+const OTHER_VERSION: Uuid = Uuid::from_u128(102);
 
 struct TestClock {
     start: Instant,
@@ -51,6 +54,7 @@ impl Fixture {
             ledger,
             Arc::clone(&clock) as Arc<dyn Clock>,
         ));
+        pool.set_catalog(&catalog(&[(MODEL, MODEL_VERSION), (OTHER, OTHER_VERSION)]));
         Self {
             pool,
             clock,
@@ -61,8 +65,7 @@ impl Fixture {
     fn register(&self, advert: Advert, action: impl Run + 'static) -> Uuid {
         let generation = Uuid::new_v4();
         let ip = format!("192.0.2.{}", advert.id.as_u128());
-        self.pool
-            .register(generation, advert, &ip, "", Arc::new(Script(action)));
+        register_verified(&self.pool, generation, advert, &ip, "", action);
         generation
     }
 
@@ -82,14 +85,254 @@ fn dispatch(
     seconds: u64,
     emit: &mut dyn FnMut(Value) -> bool,
 ) -> Result<(), Fault> {
+    request_model(pool, MODEL, stream, seconds, emit)
+}
+
+fn request_model(
+    pool: &Pool,
+    model: &str,
+    stream: bool,
+    seconds: u64,
+    emit: &mut dyn FnMut(Value) -> bool,
+) -> Result<(), Fault> {
     pool.dispatch(
         EMPLOYEE,
         Uuid::new_v4(),
-        &json!({"model":MODEL,"stream":stream}),
+        &json!({"model":model,"stream":stream}),
         pool.clock.now() + Duration::from_secs(seconds),
         emit,
         &|| false,
     )
+}
+
+// CS-14：同一模型声明不足以接单。探测的失败不能变成客户端的失败。
+#[test]
+fn unverified_declaration_never_receives_business_request() {
+    let f = Fixture::new();
+    let probes = AtomicU64::new(0);
+    let denied_calls = Arc::new(AtomicU64::new(0));
+    let denied = Arc::clone(&denied_calls);
+    for (id, probe) in [(A, Ok(())), (B, Err(Fault::Forbidden))] {
+        probes.fetch_add(1, Relaxed);
+        let denied = Arc::clone(&denied);
+        let action = move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            assert_eq!(job.body["model"], MODEL);
+            assert!(!job.retry);
+            start(emit);
+            if id == B {
+                denied.fetch_add(1, Relaxed);
+            }
+            finish(emit, probe.err());
+            Ok(())
+        };
+        if probe.is_ok() {
+            f.register(advert(id, 1), action);
+        } else {
+            let generation = Uuid::new_v4();
+            assert!(f.pool.register(
+                generation,
+                advert(id, 1),
+                "192.0.2.2",
+                "",
+                Arc::new(Script(action)),
+            ));
+            assert!(f.pool.legacy(generation, id));
+            assert!(f.pool.heartbeat(generation, advert(id, 1)));
+        }
+    }
+    assert_eq!(probes.load(Relaxed), 2);
+    let outcomes = [false, false].map(|stream| f.dispatch(stream, 300, &mut |_| true));
+    assert_eq!(denied_calls.load(Relaxed), 0);
+    assert_eq!(outcomes, [Ok(()), Ok(())]);
+    let (summary, rows) = f.pool.rows();
+    assert!(summary.starts_with("在线 2｜可用 1"));
+    assert_eq!(rows[1].state, "待升级");
+    assert!(!rows[1].ready);
+}
+
+// CS-05/CS-14：三台机器的两个模型独立均衡，业务拒绝只移除相关资格。
+#[test]
+fn three_nodes_balance_only_verified_models_and_restore_after_revalidation() {
+    let f = Fixture::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let reject = Arc::new(AtomicI32::new(0));
+    let mut c = Uuid::nil();
+    for id in [A, B, C] {
+        let calls = Arc::clone(&calls);
+        let reject = Arc::clone(&reject);
+        let mut node = advert(id, 2);
+        match id {
+            B => node.models = vec![OTHER.into()],
+            C => node.models.push(OTHER.into()),
+            _ => (),
+        }
+        let generation = f.register(
+            node,
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                assert!(!job.retry);
+                let model = job.body["model"].as_str().unwrap();
+                calls.lock().unwrap().push((id, model.to_owned()));
+                start(emit);
+                let denied = id == C && model == MODEL && reject.load(Relaxed) != 0;
+                finish(emit, denied.then_some(Fault::Forbidden));
+                Ok(())
+            },
+        );
+        if id == C {
+            c = generation;
+        }
+    }
+    let request = |model| request_model(&f.pool, model, false, 300, &mut |_| true);
+    let observed = || std::mem::take(&mut *calls.lock().unwrap());
+    for model in [MODEL, OTHER] {
+        assert_eq!(request(model), Ok(()));
+        assert_eq!(request(model), Ok(()));
+    }
+    assert_eq!(
+        observed(),
+        [
+            (A, MODEL.to_owned()),
+            (C, MODEL.to_owned()),
+            (B, OTHER.to_owned()),
+            (C, OTHER.to_owned()),
+        ]
+    );
+
+    reject.store(1, Relaxed);
+    assert_eq!(request(MODEL), Ok(()));
+    assert_eq!(request(MODEL), Err(Fault::Forbidden));
+    assert_eq!(observed(), [(A, MODEL.to_owned()), (C, MODEL.to_owned())]);
+    assert_eq!(f.pool.available(MODEL), 1);
+    assert_eq!(f.pool.available(OTHER), 2);
+
+    // 普通心跳和因另一个模型变化而提高版本的旧 A 凭证均不能恢复 A。
+    assert!(f.pool.heartbeat(c, advert(C, 2)));
+    assert!(f.pool.report(
+        c,
+        qualified(
+            advert(C, 2),
+            3,
+            &[(MODEL, MODEL_VERSION, 1), (OTHER, OTHER_VERSION, 3),]
+        )
+    ));
+    assert_eq!(request(MODEL), Ok(()));
+    assert_eq!(request(MODEL), Ok(()));
+    assert_eq!(request(OTHER), Ok(()));
+    assert_eq!(request(OTHER), Ok(()));
+    assert_eq!(
+        observed(),
+        [
+            (A, MODEL.to_owned()),
+            (A, MODEL.to_owned()),
+            (B, OTHER.to_owned()),
+            (C, OTHER.to_owned()),
+        ]
+    );
+
+    reject.store(0, Relaxed);
+    assert!(f.pool.report(
+        c,
+        qualified(
+            advert(C, 2),
+            4,
+            &[(MODEL, MODEL_VERSION, 4), (OTHER, OTHER_VERSION, 3),]
+        )
+    ));
+    assert_eq!(request(MODEL), Ok(()));
+    assert_eq!(observed(), [(C, MODEL.to_owned())]);
+}
+
+#[test]
+fn catalog_generation_and_current_connection_gate_reports() {
+    let f = Fixture::new();
+    let generation = f.register(
+        advert(A, 2),
+        |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            finish(emit, None);
+            Ok(())
+        },
+    );
+    let replacement = Uuid::from_u128(103);
+    f.pool.set_catalog(&catalog(&[(OTHER, OTHER_VERSION)]));
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::UnknownModel)
+    );
+    let stale = qualified(advert(A, 2), 2, &[(MODEL, MODEL_VERSION, 1)]);
+    assert!(f.pool.report(generation, stale.clone()));
+    f.pool
+        .set_catalog(&catalog(&[(MODEL, replacement), (OTHER, OTHER_VERSION)]));
+    assert!(f.pool.report(
+        generation,
+        qualified(
+            advert(A, 2),
+            3,
+            &[(MODEL, MODEL_VERSION, 3), ("foreign", replacement, 3),]
+        )
+    ));
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    assert_eq!(
+        request_model(&f.pool, "foreign", false, 300, &mut |_| true),
+        Err(Fault::UnknownModel)
+    );
+
+    assert!(f.pool.report(
+        generation,
+        qualified(advert(A, 2), 4, &[(MODEL, replacement, 4)])
+    ));
+    assert!(f.pool.report(generation, stale));
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    f.pool.disconnect(A, generation);
+    let next = Uuid::new_v4();
+    assert!(f.pool.register(
+        next,
+        advert(A, 2),
+        "192.0.2.1",
+        "",
+        Arc::new(Script(|_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| panic!(
+            "新连接尚未上报资格"
+        ),))
+    ));
+    assert!(!f.pool.report(
+        generation,
+        qualified(advert(A, 2), 5, &[(MODEL, replacement, 5)])
+    ));
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+}
+
+#[test]
+fn late_business_denial_cannot_revoke_newer_model_proof() {
+    let f = Fixture::new();
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let calls = AtomicI32::new(0);
+    let generation = f.register(
+        advert(A, 2),
+        move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            let denied = calls.fetch_add(1, Relaxed) == 0;
+            if denied {
+                entered_tx.send(()).unwrap();
+                recv(&release_rx.lock().unwrap());
+            }
+            finish(emit, denied.then_some(Fault::UnknownModel));
+            Ok(())
+        },
+    );
+    let pool = Arc::clone(&f.pool);
+    let worker = thread::spawn(move || dispatch(&pool, false, 300, &mut |_| true));
+    recv(&entered_rx);
+    assert!(f.pool.report(generation, qualified(advert(A, 2), 2, &[])));
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    assert!(f.pool.report(
+        generation,
+        qualified(advert(A, 2), 3, &[(MODEL, MODEL_VERSION, 3)])
+    ));
+    release_tx.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), Err(Fault::UnknownModel));
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
 }
 
 type Emit<'a> = dyn FnMut(Event) -> bool + 'a;
@@ -114,6 +357,73 @@ fn advert(id: Uuid, capacity: u32) -> Advert {
         ready: true,
         limited: false,
         refreshing: false,
+    }
+}
+
+fn catalog(models: &[(&str, Uuid)]) -> Catalog {
+    Catalog {
+        serial: 1,
+        models: models
+            .iter()
+            .map(|(model, _)| (*model).to_owned())
+            .collect(),
+        model: models
+            .first()
+            .map_or_else(String::new, |(model, _)| (*model).to_owned()),
+        versions: models
+            .iter()
+            .map(|(model, version)| ((*model).to_owned(), *version))
+            .collect(),
+    }
+}
+
+fn qualified(mut advert: Advert, revision: u64, grants: &[(&str, Uuid, u64)]) -> Report {
+    advert.models = grants
+        .iter()
+        .map(|(model, _, _)| (*model).to_owned())
+        .collect();
+    Report {
+        advert,
+        versions: grants
+            .iter()
+            .map(|(model, version, _)| ((*model).to_owned(), *version))
+            .collect(),
+        proofs: grants
+            .iter()
+            .map(|(model, _, proof)| ((*model).to_owned(), *proof))
+            .collect(),
+        revision,
+    }
+}
+
+fn register_verified(
+    pool: &Pool,
+    generation: Uuid,
+    advert: Advert,
+    ip: &str,
+    login: &str,
+    action: impl Run + 'static,
+) {
+    if pool.register(
+        generation,
+        advert.clone(),
+        ip,
+        login,
+        Arc::new(Script(action)),
+    ) {
+        let grants = advert
+            .models
+            .iter()
+            .map(|model| {
+                let version = match model.as_str() {
+                    MODEL => MODEL_VERSION,
+                    OTHER => OTHER_VERSION,
+                    _ => panic!("未知测试模型"),
+                };
+                (model.as_str(), version, 1)
+            })
+            .collect::<Vec<_>>();
+        assert!(pool.report(generation, qualified(advert.clone(), 1, &grants)));
     }
 }
 
@@ -149,16 +459,17 @@ fn recv<T>(rx: &Receiver<T>) -> T {
 
 fn register_at(pool: &Pool, id: Uuid, ip: &str, login: &str) -> Uuid {
     let generation = Uuid::new_v4();
-    pool.register(
+    register_verified(
+        pool,
         generation,
         advert(id, 1),
         ip,
         login,
-        Arc::new(Script(|_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
             start(emit);
             finish(emit, None);
             Ok(())
-        })),
+        },
     );
     generation
 }
@@ -228,7 +539,10 @@ fn concurrent_registration_keeps_busy_owner() {
         .filter(|&(id, generation)| f.pool.current(id, generation));
     let (id, generation) = owners.next().unwrap();
     assert!(owners.next().is_none());
-    let _slot = f.pool.reserve(&BTreeSet::from([id]), MODEL, false).unwrap();
+    let _slot = f
+        .pool
+        .reserve(&BTreeSet::from([id]), MODEL, MODEL_VERSION, false)
+        .unwrap();
     register_at(&f.pool, C, ip, "late");
     assert!(f.pool.current(id, generation));
     assert_eq!(f.pool.available(MODEL), 0);
@@ -277,7 +591,11 @@ fn least_loaded_node_wins_before_rotation() {
             Ok(())
         },
     );
-    drop(f.pool.reserve(&BTreeSet::from([A]), MODEL, false).unwrap());
+    drop(
+        f.pool
+            .reserve(&BTreeSet::from([A]), MODEL, MODEL_VERSION, false)
+            .unwrap(),
+    );
     let busy = Arc::clone(&f.pool);
     let worker = thread::spawn(move || dispatch(&busy, false, 300, &mut |_| true));
     recv(&entered_rx);
@@ -306,7 +624,13 @@ fn least_loaded_node_wins_before_rotation() {
         );
     }
     let both = BTreeSet::from([A, B]);
-    assert_eq!(f.pool.reserve(&both, MODEL, false).unwrap().id, A);
+    assert_eq!(
+        f.pool
+            .reserve(&both, MODEL, MODEL_VERSION, false)
+            .unwrap()
+            .id,
+        A
+    );
     exit_tx.send(()).unwrap();
     assert_eq!(worker.join().unwrap(), Ok(()));
 }
@@ -317,7 +641,7 @@ fn routing_window_expires_each_assignment_after_sixty_seconds() {
     let f = Fixture::new();
     let register = |id| {
         let mut node = advert(id, 2);
-        node.models.push("other".into());
+        node.models.push(OTHER.into());
         f.register(
             node,
             |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| unreachable!(),
@@ -325,10 +649,17 @@ fn routing_window_expires_each_assignment_after_sixty_seconds() {
     };
     let a = register(A);
     let b = register(B);
-    let pick = |ids, model: &str| f.pool.reserve(&ids, model, false).unwrap().id;
+    let pick = |ids, model: &str| {
+        let version = if model == MODEL {
+            MODEL_VERSION
+        } else {
+            OTHER_VERSION
+        };
+        f.pool.reserve(&ids, model, version, false).unwrap().id
+    };
     let both = || BTreeSet::from([A, B]);
     assert_eq!(pick(both(), MODEL), A);
-    assert_eq!(pick(both(), "other"), A);
+    assert_eq!(pick(both(), OTHER), A);
     assert_eq!(pick(BTreeSet::from([A]), MODEL), A);
     advance(&f.clock, &f.pool, a, b, 1);
     assert_eq!(pick(both(), MODEL), B);
@@ -419,7 +750,9 @@ fn atomic_slots_survive_generation_replacement() {
     assert_eq!(f.pool.available(MODEL), 0);
     exit_tx.send(()).unwrap();
     next.old_load = 1;
-    assert!(f.pool.heartbeat(current, next));
+    assert!(f
+        .pool
+        .report(current, qualified(next, 1, &[(MODEL, MODEL_VERSION, 1)])));
     assert_eq!(f.pool.available(MODEL), 1);
     let active_pool = Arc::clone(&f.pool);
     let active = thread::spawn(move || dispatch(&active_pool, true, 300, &mut |_| true));
@@ -429,7 +762,10 @@ fn atomic_slots_survive_generation_replacement() {
     assert_eq!(first.join().unwrap(), Err(Fault::Busy));
     assert_eq!(second.join().unwrap(), Err(Fault::Busy));
     assert_eq!(f.pool.available(MODEL), 0);
-    assert!(f.pool.heartbeat(current, advert(A, 2)));
+    assert!(f.pool.report(
+        current,
+        qualified(advert(A, 2), 1, &[(MODEL, MODEL_VERSION, 1)])
+    ));
     assert_eq!(f.pool.rows().1[0].load, "1/2");
     done_tx.send(()).unwrap();
     assert_eq!(active.join().unwrap(), Ok(()));
@@ -456,35 +792,35 @@ fn auth_clock_case(deadline: u64) -> (Result<(), Fault>, usize, Vec<Value>) {
     let pool = Arc::downgrade(&f.pool);
     let clock = Arc::clone(&f.clock);
     let observed = Arc::clone(&attempts);
-    f.pool.register(
+    register_verified(
+        &f.pool,
         generation,
         advert(A, 2),
         "192.0.2.1",
         "",
-        Arc::new(Script(
-            move |job: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
-                let pool = pool.upgrade().unwrap();
-                observed.lock().unwrap().push((job.retry, job.remaining_ms));
-                start(emit);
-                if job.retry {
-                    advance(&clock, &pool, generation, standby, 20);
-                    assert!(!cancel());
-                    assert!(emit(chunk("retry")));
-                    finish(emit, None);
-                } else {
-                    advance(&clock, &pool, generation, standby, 55);
-                    assert!(emit(Event::Refreshing));
-                    assert_eq!(pool.available(MODEL), 1);
-                    assert_eq!(pool.rows().1[0].state, "刷新中");
-                    advance(&clock, &pool, generation, standby, 45);
-                    if cancel() {
-                        return Err(Fault::Cancelled);
-                    }
-                    finish(emit, Some(Fault::Auth));
+        move |job: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
+            let pool = pool.upgrade().unwrap();
+            observed.lock().unwrap().push((job.retry, job.remaining_ms));
+            start(emit);
+            if job.retry {
+                advance(&clock, &pool, generation, standby, 20);
+                assert!(!cancel());
+                assert!(emit(chunk("retry")));
+                finish(emit, None);
+            } else {
+                advance(&clock, &pool, generation, standby, 55);
+                assert!(emit(Event::Refreshing));
+                assert_eq!(pool.available(MODEL), 1);
+                assert_eq!(pool.rows().1[0].state, "刷新中");
+                advance(&clock, &pool, generation, standby, 45);
+                if cancel() {
+                    return Err(Fault::Cancelled);
                 }
-                Ok(())
-            },
-        )),
+                assert!(pool.report(generation, qualified(advert(A, 2), 2, &[])));
+                finish(emit, Some(Fault::Auth));
+            }
+            Ok(())
+        },
     );
     let mut chunks = Vec::new();
     let result = f.dispatch(false, deadline, &mut |value| {
@@ -739,6 +1075,131 @@ fn failed_chunks_are_discarded_but_late_tokens_are_settled() {
     }
 }
 
+#[test]
+fn flow_review_fallback_uses_already_registered_node_that_becomes_idle() {
+    let f = Fixture::new();
+    let mut busy = advert(B, 1);
+    busy.old_load = 1;
+    let b = f.register(busy, |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        assert_eq!(job.body["model"], MODEL);
+        assert!(!job.retry);
+        start(emit);
+        assert!(emit(chunk("recovered")));
+        finish(emit, None);
+        Ok(())
+    });
+    let pool = Arc::downgrade(&f.pool);
+    f.register(
+        advert(A, 1),
+        move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            assert!(pool.upgrade().unwrap().heartbeat(b, advert(B, 1)));
+            finish(emit, Some(Fault::Broken));
+            Ok(())
+        },
+    );
+    let mut output = Vec::new();
+    assert_eq!(
+        f.dispatch(false, 300, &mut |value| {
+            output.push(value);
+            true
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        output,
+        [json!({"choices":[{"index":0,"delta":{"content":"recovered"}}]})]
+    );
+}
+
+#[test]
+fn flow_review_explicit_limit_wins_even_with_all_slots_busy() {
+    let f = Fixture::new();
+    let mut full = advert(A, 1);
+    full.old_load = 1;
+    let a = f.register(full.clone(), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+        panic!("满载或达限时均不可分发")
+    });
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    full.limited = true;
+    assert!(f.pool.heartbeat(a, full));
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(None))
+    );
+}
+
+#[test]
+fn flow_review_auth_retry_cannot_use_proof_revoked_by_another_request() {
+    let f = Fixture::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let pool = Arc::downgrade(&f.pool);
+    f.register(
+        advert(A, 2),
+        move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            if observed.fetch_add(1, Relaxed) == 0 {
+                assert_eq!(
+                    dispatch(&pool.upgrade().unwrap(), false, 300, &mut |_| true),
+                    Err(Fault::Forbidden)
+                );
+                assert!(emit(Event::Refreshing));
+                finish(emit, Some(Fault::Auth));
+            } else {
+                finish(emit, (!job.retry).then_some(Fault::Forbidden));
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+    assert_eq!(calls.load(Relaxed), 2);
+}
+
+#[test]
+fn flow_review_deleted_model_only_allows_the_already_bound_recovery() {
+    for reintroduced in [false, true] {
+        let f = Fixture::new();
+        let pool = Arc::downgrade(&f.pool);
+        f.register(
+            advert(A, 2),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                start(emit);
+                if job.retry {
+                    assert!(!reintroduced, "同名新代不能继续旧请求");
+                    finish(emit, None);
+                } else {
+                    assert!(emit(Event::Refreshing));
+                    let pool = pool.upgrade().unwrap();
+                    let removed = catalog(&[(OTHER, OTHER_VERSION)]);
+                    pool.set_catalog(&removed);
+                    if reintroduced {
+                        pool.set_catalog(&catalog(&[
+                            (MODEL, Uuid::from_u128(103)),
+                            (OTHER, OTHER_VERSION),
+                        ]));
+                        pool.set_catalog(&removed);
+                    }
+                    finish(emit, Some(Fault::Auth));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(
+            f.dispatch(false, 300, &mut |_| true),
+            if reintroduced {
+                Err(Fault::UnknownModel)
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(
+            f.dispatch(false, 300, &mut |_| true),
+            Err(Fault::UnknownModel)
+        );
+    }
+}
+
 // CS-07：未转发的用量块不提交响应；失败后不会临时扩大初始候选。
 #[test]
 fn hidden_usage_does_not_commit_and_late_join_does_not_expand_candidates() {
@@ -751,17 +1212,18 @@ fn hidden_usage_does_not_commit_and_late_join_does_not_expand_candidates() {
             assert!(emit(Event::Chunk(
                 json!({"choices":[],"usage":{"total_tokens":20}})
             )));
-            pool.upgrade().unwrap().register(
+            register_verified(
+                &pool.upgrade().unwrap(),
                 Uuid::new_v4(),
                 advert(B, 1),
                 "192.0.2.2",
                 "",
-                Arc::new(Script(|_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
                     start(emit);
                     assert!(emit(chunk("new node")));
                     finish(emit, None);
                     Ok(())
-                })),
+                },
             );
             finish(emit, Some(Fault::Broken));
             Ok(())

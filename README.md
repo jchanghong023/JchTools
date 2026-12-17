@@ -51,7 +51,7 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 
 已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md)
 
-[CodeAgent 模型共享方案](docs/codeagent-sharing-background.md#中心模型目录与节点验证)已确认，待实现。模型由中心统一配置。开启共享的节点用本机凭据逐个验证，只为验证通过的模型接单。
+[CodeAgent 模型共享](docs/codeagent-sharing-background.md#中心模型目录与节点验证)由中心统一管理模型 ID 和默认项。普通电脑点击「测试连通性」即可同步目录；开启共享后自动用本机凭据逐项验证，只为通过的模型接单。自动验证消耗计入本机每日共享限额。
 
 [构建与验证](AGENTS.md) · [桌面验收](e2e.md) · [诊断日志](LOGGING.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 

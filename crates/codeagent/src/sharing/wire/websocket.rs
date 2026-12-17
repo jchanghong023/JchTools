@@ -52,6 +52,22 @@ fn is_upgrade(headers: &[httparse::Header<'_>]) -> bool {
     header_has(headers, "Upgrade", "websocket") && header_has(headers, "Connection", "upgrade")
 }
 
+// 协商目录和资格帧；旧实现忽略扩展头，但会拒绝未知消息类型。
+const CATALOG_HEADER: &str = "X-Node-Model-Catalog";
+const CATALOG_VERSION: &str = "1";
+
+fn catalog_protocol(headers: &[httparse::Header<'_>]) -> bool {
+    header(headers, CATALOG_HEADER) == Some(CATALOG_VERSION)
+}
+
+fn catalog_header(enabled: bool) -> &'static str {
+    if enabled {
+        "X-Node-Model-Catalog: 1\r\n"
+    } else {
+        ""
+    }
+}
+
 pub(super) fn server(
     mut socket: TcpStream,
     headers: &[httparse::Header<'_>],
@@ -66,8 +82,10 @@ pub(super) fn server(
         );
         return Err(Fault::Broken);
     };
-    write!(socket, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept(key)).map_err(|_| Fault::Offline)?;
-    WebSocket::new(socket, false)
+    let catalogs = catalog_protocol(headers);
+    let extension = catalog_header(catalogs);
+    write!(socket, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n{extension}\r\n", accept(key)).map_err(|_| Fault::Offline)?;
+    WebSocket::new(socket, false, catalogs)
 }
 
 pub(super) fn read_headers(socket: &mut TcpStream, deadline: Instant) -> WireResult<Vec<u8>> {
@@ -96,7 +114,12 @@ pub(super) fn read_login(headers: &[httparse::Header<'_>]) -> String {
         .unwrap_or_default()
 }
 
-pub(super) fn client(mut socket: TcpStream, authority: &str, login: &str) -> WireResult<WebSocket> {
+pub(super) fn client(
+    mut socket: TcpStream,
+    authority: &str,
+    login: &str,
+    catalogs: bool,
+) -> WireResult<WebSocket> {
     let extra = if super::super::login::valid(login) {
         format!("{LOGIN_HEADER}: {}\r\n", STANDARD.encode(login))
     } else {
@@ -105,7 +128,8 @@ pub(super) fn client(mut socket: TcpStream, authority: &str, login: &str) -> Wir
     let mut nonce = [0; 16];
     random(&mut nonce)?;
     let challenge = STANDARD.encode(nonce);
-    write!(socket, "GET /internal/nodes HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {challenge}\r\n{extra}\r\n").map_err(|_| Fault::Offline)?;
+    let extension = catalog_header(catalogs);
+    write!(socket, "GET /internal/nodes HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {challenge}\r\n{extra}{extension}\r\n").map_err(|_| Fault::Offline)?;
     let bytes = read_headers(&mut socket, Instant::now() + HANDSHAKE)?;
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut response = httparse::Response::new(&mut headers);
@@ -127,7 +151,7 @@ pub(super) fn client(mut socket: TcpStream, authority: &str, login: &str) -> Wir
     {
         return Err(Fault::Broken);
     }
-    WebSocket::new(socket, true)
+    WebSocket::new(socket, true, catalogs && catalog_protocol(response.headers))
 }
 
 struct Incoming {
@@ -228,6 +252,7 @@ pub(super) enum Packet<T> {
 pub(super) struct WebSocket {
     socket: TcpStream,
     client: bool,
+    catalogs: bool,
     incoming: Incoming,
     pending: Vec<u8>,
     written: usize,
@@ -235,17 +260,22 @@ pub(super) struct WebSocket {
 }
 
 impl WebSocket {
-    fn new(socket: TcpStream, client: bool) -> WireResult<Self> {
+    fn new(socket: TcpStream, client: bool, catalogs: bool) -> WireResult<Self> {
         socket.set_nonblocking(true).map_err(|_| Fault::Offline)?;
         socket.set_nodelay(true).map_err(|_| Fault::Offline)?;
         Ok(Self {
             socket,
             client,
+            catalogs,
             incoming: Incoming::new(),
             pending: Vec::new(),
             written: 0,
             writing_since: Instant::now(),
         })
+    }
+
+    pub(super) fn catalogs(&self) -> bool {
+        self.catalogs
     }
 
     pub(super) fn ready(&self) -> bool {

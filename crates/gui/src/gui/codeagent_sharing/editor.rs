@@ -1,6 +1,6 @@
 use super::{
     guarded, model_of, set_status, AppWindow, CodeAgentSharing, Command, ComponentHandle, Config,
-    Model, Rc, RefCell, SharedString, SharingUi,
+    Model, ModelRc, Monitor, Rc, RefCell, SharedString, SharingUi,
 };
 
 #[derive(Clone, Copy)]
@@ -47,8 +47,27 @@ pub(super) fn present(view: &CodeAgentSharing<'_>, config: &Config, kind: Option
         close_editor(view);
         view.set_new_model(SharedString::default());
     }
-    if matches!(kind, None | Some(SaveKind::Models)) {
-        let old_rows = view.get_models();
+    // 只有新增成功才清空新增草稿，改名和保存限额不能丢掉草稿。
+    if matches!(kind, Some(SaveKind::Models))
+        && config.models.len() > view.get_models().row_count()
+        && config
+            .models
+            .last()
+            .is_some_and(|name| name == view.get_new_model().trim())
+    {
+        view.set_new_model(SharedString::default());
+    }
+    present_catalog(view, config);
+}
+
+pub(super) fn present_catalog(view: &CodeAgentSharing<'_>, config: &Config) {
+    let old_rows = view.get_models();
+    if old_rows.row_count() != config.models.len()
+        || old_rows
+            .iter()
+            .zip(&config.models)
+            .any(|(shown, saved)| shown.as_str() != saved.as_str())
+    {
         if let Ok(index) = usize::try_from(view.get_edit_index()) {
             let new_index = old_rows
                 .row_data(index)
@@ -59,34 +78,58 @@ pub(super) fn present(view: &CodeAgentSharing<'_>, config: &Config, kind: Option
                 view.set_edit_index(new_index);
             }
         }
-        // 只有新增成功才清空新增草稿，改名和保存限额不能丢掉草稿。
-        if config.models.len() > old_rows.row_count()
-            && config
+        view.set_models(model_of(
+            config
                 .models
-                .last()
-                .is_some_and(|name| name == view.get_new_model().trim())
-        {
-            view.set_new_model(SharedString::default());
-        }
-        if old_rows.row_count() != config.models.len()
-            || old_rows
                 .iter()
-                .zip(&config.models)
-                .any(|(shown, saved)| shown.as_str() != saved.as_str())
-        {
-            view.set_models(model_of(
-                config
-                    .models
-                    .iter()
-                    .map(|name| name.as_str().into())
-                    .collect(),
-            ));
-        }
-        view.set_default_index(model_index(config, &config.model));
+                .map(|name| name.as_str().into())
+                .collect(),
+        ));
     }
+    view.set_default_index(model_index(config, &config.model));
     let selection = selected(config);
     view.set_selected_index(model_index(config, selection));
     view.set_model(selection.into());
+}
+
+pub(super) fn present_role(view: &CodeAgentSharing<'_>, center: bool) {
+    if view.get_is_center() != center {
+        view.set_is_center(center);
+        if !center {
+            close_editor(view);
+            view.set_new_model(SharedString::default());
+        }
+    }
+}
+
+pub(super) fn present_states(
+    view: &CodeAgentSharing<'_>,
+    config: &Config,
+    monitor: Option<&Monitor>,
+) {
+    let states = view.get_model_states();
+    let state = |name: &str| match monitor {
+        Some(m) => m.model_states.get(name).map_or("待验证", String::as_str),
+        None => "状态未知",
+    };
+    if !config.sharing {
+        if states.row_count() != 0 {
+            view.set_model_states(ModelRc::default());
+        }
+    } else if states.row_count() != config.models.len()
+        || states
+            .iter()
+            .zip(&config.models)
+            .any(|(old, name)| old.as_str() != state(name))
+    {
+        view.set_model_states(model_of(
+            config
+                .models
+                .iter()
+                .map(|name| state(name).into())
+                .collect(),
+        ));
+    }
 }
 
 fn editable(view: &CodeAgentSharing<'_>) -> bool {
@@ -99,7 +142,7 @@ fn update(
     kind: SaveKind,
     change: impl FnOnce(&mut Config) -> Result<(), &'static str>,
 ) {
-    if !editable(view) {
+    if !editable(view) || (matches!(kind, SaveKind::Models) && !view.get_is_center()) {
         return;
     }
     let Some(mut config) = sharing.config.clone() else {
@@ -141,7 +184,7 @@ pub(super) fn wire(ui: &AppWindow, state: &Rc<RefCell<super::super::State>>) {
         });
     });
     bind!(ui, state, on_edit_selected, |view, sharing, index| {
-        if !editable(&view) {
+        if !editable(&view) || !view.get_is_center() {
             return;
         }
         if index == -1 {
@@ -174,7 +217,7 @@ pub(super) fn wire(ui: &AppWindow, state: &Rc<RefCell<super::super::State>>) {
         else {
             return;
         };
-        if !editable(&view) {
+        if !editable(&view) || !view.get_is_center() {
             return;
         }
         if name == old {
@@ -183,13 +226,14 @@ pub(super) fn wire(ui: &AppWindow, state: &Rc<RefCell<super::super::State>>) {
         }
         update(&view, sharing, SaveKind::Models, |config| {
             let old = &config.models[index];
-            if selected(config) == old.as_str() {
-                config.selected_model = name.into();
-            }
+            let selected_removed = selected(config) == old;
             if config.model == *old {
                 config.model = name.into();
             }
             config.models[index] = name.into();
+            if selected_removed {
+                config.selected_model.clone_from(&config.model);
+            }
             Ok(())
         });
     });
@@ -219,8 +263,7 @@ pub(super) fn wire(ui: &AppWindow, state: &Rc<RefCell<super::super::State>>) {
     bind!(ui, state, on_set_default, |view, sharing, index| {
         update(&view, sharing, SaveKind::Models, |config| {
             let name = row(config, index).ok_or("请选择默认模型。")?;
-            config.selected_model = name.into();
-            config.model.clone_from(&config.selected_model);
+            config.model = name.into();
             Ok(())
         });
     });
@@ -229,7 +272,9 @@ pub(super) fn wire(ui: &AppWindow, state: &Rc<RefCell<super::super::State>>) {
             let defaults = Config::default();
             config.models = defaults.models;
             config.model = defaults.model;
-            config.selected_model = defaults.selected_model;
+            if !config.models.contains(&config.selected_model) {
+                config.selected_model.clone_from(&config.model);
+            }
             Ok(())
         });
     });
