@@ -680,6 +680,13 @@ fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
             if let Some(mut stderr) = child.stderr.take() {
                 let _ = stderr.read_to_string(&mut message);
             }
+            tracing::error!(
+                component = "snap_supervisor",
+                event = "snap_service_start_failed",
+                stage = "early_exit",
+                exit_code = status.code(),
+                "截图服务在就绪前退出"
+            );
             let detail = message.trim();
             return Err(if detail.is_empty() {
                 format!("截图服务启动失败（退出码：{status}）")
@@ -688,6 +695,13 @@ fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
             });
         }
     }
+    tracing::error!(
+        component = "snap_supervisor",
+        event = "snap_service_start_failed",
+        stage = "wait_ready",
+        error_type = "probe_exhausted",
+        "截图服务启动后未响应"
+    );
     Err("截图服务启动后未响应；请检查托盘及服务状态，再点击重连".into())
 }
 
@@ -700,6 +714,7 @@ fn ensure_snap_supervisor(state: &Rc<RefCell<State>>) {
         let mut parent = Some(tracing::Span::current());
         std::thread::spawn(move || {
             let mut connected = false;
+            let mut first_connection = true;
             loop {
                 let command = match receiver.recv_timeout(Duration::from_millis(500)) {
                     Ok(command) => command,
@@ -740,6 +755,14 @@ fn ensure_snap_supervisor(state: &Rc<RefCell<State>>) {
                     }
                 }
                 connected = result.is_ok();
+                if connected && first_connection {
+                    first_connection = false;
+                    tracing::info!(
+                        component = "snap_supervisor",
+                        event = "snap_service_connected",
+                        "已连接截图后台服务"
+                    );
+                }
                 #[cfg(feature = "perf-tracing")]
                 if first_check {
                     tracing::info!(

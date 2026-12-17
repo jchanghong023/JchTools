@@ -92,6 +92,13 @@ fn start_snap_initialize(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     });
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn missing_snap_probe_pipe(command: &str, stage: &str, error_code: Option<i32>) -> bool {
+    // 监督线程在复用服务前和等待启动时用 ping 探测，管道此时可能尚未创建。
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    command == "ping" && stage == "connect" && error_code == Some(ERROR_FILE_NOT_FOUND)
+}
+
 /// 每条请求打开独立管道连接；服务重启时无需保存失效句柄。
 #[cfg(windows)]
 pub(super) fn snap_pipe_request(request: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -158,6 +165,7 @@ pub(super) fn snap_pipe_request_on(
     }
     let mut stage = "connect";
     let mut peer_pid = 0_u32;
+    let mut connect_error_code = None;
     let result = (|| {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut stream = loop {
@@ -172,7 +180,10 @@ pub(super) fn snap_pipe_request_on(
                 Err(error) if error.raw_os_error() == Some(231) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(error) => return Err(format!("无法连接截图服务：{error}")),
+                Err(error) => {
+                    connect_error_code = error.raw_os_error();
+                    return Err(format!("无法连接截图服务：{error}"));
+                }
             }
         };
         use std::os::windows::io::AsRawHandle;
@@ -261,8 +272,17 @@ pub(super) fn snap_pipe_request_on(
             diagnostic_id_received = response["diagnostic_id"] == operation_id,
             "截图控制请求完成"
         ),
+        Err(_) if missing_snap_probe_pipe(command, stage, connect_error_code) => tracing::debug!(
+            event = "snap_service_pipe_pending",
+            command,
+            stage,
+            elapsed_ms,
+            error_code = connect_error_code,
+            "截图服务探测时管道尚未创建"
+        ),
         Err(_) => tracing::warn!(
             event = "snap_control_request_failed",
+            error_code = connect_error_code,
             command,
             stage,
             peer_pid,

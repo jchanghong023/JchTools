@@ -13,6 +13,17 @@
 use super::gui_tests::*;
 use super::*;
 
+#[test]
+fn only_missing_pipe_during_snap_ping_is_expected() {
+    assert!(missing_snap_probe_pipe("ping", "connect", Some(2)));
+    for code in [Some(5), Some(231), None] {
+        assert!(!missing_snap_probe_pipe("ping", "connect", code));
+    }
+    assert!(!missing_snap_probe_pipe("ping", "receive_timeout", Some(2)));
+    assert!(!missing_snap_probe_pipe("get-state", "connect", Some(2)));
+    assert!(!missing_snap_probe_pipe("capture", "connect", Some(2)));
+}
+
 // 覆盖 O-06/XB-24：已就绪时主动检查仍须重新执行离线校验；
 // 隔离资产缺失时回到未就绪，而不是重新初始化或保留陈旧的就绪状态。
 #[test]
