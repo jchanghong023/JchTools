@@ -34,28 +34,28 @@
       "name": "failed_direct_retry_keeps_the_proxy_status",
       "ignored": false,
       "cfg": null,
-      "body": "4e0058d0c93853c7"
+      "body": "6cd572881699dc74"
     },
     {
       "file": "crates/assets/src/app_update/transfer/network/tests.rs",
       "name": "failed_proxy_connect_falls_back_to_strict_tls",
       "ignored": false,
       "cfg": null,
-      "body": "748f31903977ae29"
+      "body": "9d114b045749263e"
     },
     {
       "file": "crates/assets/src/app_update/transfer/network/tests.rs",
       "name": "invalid_certificate_through_proxy_does_not_attempt_direct_connection",
       "ignored": false,
       "cfg": null,
-      "body": "271aabc49c447b6f"
+      "body": "f576194dd2a87b13"
     },
     {
       "file": "crates/assets/src/app_update/transfer/network/tests.rs",
       "name": "redirects_and_offline_connections_are_failures_not_release_candidates",
       "ignored": false,
       "cfg": null,
-      "body": "d97d910b495f323b"
+      "body": "1ad4c342b93cb99d"
     },
     {
       "file": "crates/assets/src/app_update/transfer/network/tests.rs",
@@ -69,7 +69,7 @@
       "name": "update_uses_system_trust_with_and_without_a_gateway",
       "ignored": false,
       "cfg": null,
-      "body": "c2f6ffcac511ae4b"
+      "body": "0a97f745fb75817c"
     },
     {
       "file": "crates/assets/src/app_update/transfer/tests.rs",
@@ -381,38 +381,31 @@
     },
     {
       "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
-      "name": "certificate_bypass_applies_to_each_redirect_target",
-      "ignored": false,
-      "cfg": null,
-      "body": "4e12de53cbc6ea65"
-    },
-    {
-      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
-      "name": "certificate_bypass_direct_only_respects_cancellation",
-      "ignored": false,
-      "cfg": null,
-      "body": "006d2e5e12c534d4"
-    },
-    {
-      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
-      "name": "certificate_bypass_uses_first_proxy_request_and_preserves_transport_fallback",
-      "ignored": false,
-      "cfg": null,
-      "body": "f88d5ee5c2d810db"
-    },
-    {
-      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
       "name": "http_proxy_authentication_failure_falls_back_to_direct_metadata",
       "ignored": false,
       "cfg": null,
-      "body": "de2f6ff895cd152f"
+      "body": "53a4158310c09378"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "persistent_gateway_errors_use_only_one_reconnect_and_one_direct_attempt",
+      "ignored": false,
+      "cfg": null,
+      "body": "d345ec3cbc077470"
     },
     {
       "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
       "name": "proxy_authentication_failure_allows_direct_fallback",
       "ignored": false,
       "cfg": null,
-      "body": "d717939d413df797"
+      "body": "d1aa196265530753"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "reconnected_gateway_with_wrong_hostname_stops_before_http",
+      "ignored": false,
+      "cfg": null,
+      "body": "724831a8dd0be389"
     },
     {
       "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
@@ -423,10 +416,52 @@
     },
     {
       "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
-      "name": "review_f29_certificate_bypass_rejects_invalid_handshake_signatures",
+      "name": "review_f29_trusted_certificate_rejects_invalid_handshake_signatures",
       "ignored": false,
       "cfg": null,
-      "body": "b13b72529f223533"
+      "body": "365efc005c7f5aee"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "transient_connect_retries_same_gateway_before_direct",
+      "ignored": false,
+      "cfg": null,
+      "body": "1b3ff7097dc1a82e"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "trusted_asset_redirect_cannot_downgrade_to_http",
+      "ignored": false,
+      "cfg": null,
+      "body": "bfca0bd4c115ebf4"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "trusted_certificate_applies_to_each_redirect_target",
+      "ignored": false,
+      "cfg": null,
+      "body": "6ddd03a82074fba1"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "trusted_certificate_direct_only_respects_cancellation",
+      "ignored": false,
+      "cfg": null,
+      "body": "4250f7530572130f"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "trusted_certificate_uses_first_proxy_request_and_preserves_transport_fallback",
+      "ignored": false,
+      "cfg": null,
+      "body": "0e4c870ad47dd519"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/tests_transport.rs",
+      "name": "untrusted_gateway_never_receives_metadata_or_asset_requests",
+      "ignored": false,
+      "cfg": null,
+      "body": "164d4f0a4191138a"
     },
     {
       "file": "crates/codeagent/src/sharing/allowlist/tests.rs",
@@ -2187,6 +2222,13 @@
     },
     {
       "file": "crates/foundation/src/system_proxy.rs",
+      "name": "explicit_http_prefix_and_regional_endpoints_share_bypass_rules",
+      "ignored": false,
+      "cfg": null,
+      "body": "cd0427fe8dcf32df"
+    },
+    {
+      "file": "crates/foundation/src/system_proxy.rs",
       "name": "ipv6_bracket_bypass_entries_match_bare_url_host",
       "ignored": false,
       "cfg": null,
@@ -2282,6 +2324,13 @@
       "ignored": false,
       "cfg": null,
       "body": "a878172c2d373ad2"
+    },
+    {
+      "file": "crates/git-tools/src/git_tools/command/tests.rs",
+      "name": "clipboard_https_uses_system_default_without_affecting_other_protocols",
+      "ignored": false,
+      "cfg": null,
+      "body": "134ceeedf9488e73"
     },
     {
       "file": "crates/git-tools/src/git_tools/command/tests.rs",
@@ -2429,6 +2478,13 @@
       "ignored": false,
       "cfg": null,
       "body": "a52a36b7a787e75f"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "proxy_selection_uses_git_fetch_and_push_rewrites_without_persisting_remote",
+      "ignored": false,
+      "cfg": null,
+      "body": "dc0647a0ab03bd29"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
@@ -3660,7 +3716,7 @@
       "name": "image_download_requires_system_certificate_validation",
       "ignored": false,
       "cfg": null,
-      "body": "bcd7d8b5f24e1035"
+      "body": "5e50cca2e6cf5595"
     },
     {
       "file": "crates/jchocr/src/jchocr/tests.rs",

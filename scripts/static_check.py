@@ -134,6 +134,88 @@ def rust_sources() -> list[Path]:
     return sorted(paths)
 
 
+def _script_network_violations(unsafe_tls: re.Pattern[str]) -> list[str]:
+    violations: list[str] = []
+    script_clients = re.compile(
+        r"""\b(?:Invoke-WebRequest|Invoke-RestMethod|Net\.WebClient|Net\.Http\.HttpClient|urlopen)\b
+        |^\s*(?:from|import)\s+(?:requests|httpx|aiohttp|urllib\.request|http\.client)\b
+        |['"]curl(?:\.exe)?['"]""",
+        re.IGNORECASE | re.VERBOSE | re.MULTILINE,
+    )
+    for path in (ROOT / "scripts").rglob("*"):
+        if path.suffix not in {".ps1", ".py"} or path == Path(__file__).resolve():
+            continue
+        source = read_text(path)
+        name = path.relative_to(ROOT).as_posix()
+        if unsafe_tls.search(source):
+            violations.append(f"{name} 存在关闭证书检查的配置")
+        if name not in {"scripts/windows_network.py", "scripts/windows-download.ps1"} and script_clients.search(source):
+            violations.append(f"{name} 存在独立下载入口，请使用共享网络脚本并核对目标")
+    return violations
+
+
+def network_policy() -> str:
+    """P-03、P-09：核对已审查的客户端构造位置，拦截常见不安全配置."""
+    shared = "crates/foundation/src/download_http.rs"
+    downloads = {
+        "crates/assets/src/app_update/transfer/network.rs",
+        "crates/assets/src/snap_ocr_assets/download.rs",
+        "crates/assets/src/snap_ocr_assets/metadata.rs",
+        "crates/jchocr/src/jchocr/download.rs",
+    }
+    internal = {
+        "crates/meeting-booking/src/windows.rs",
+        "crates/codeagent/src/sharing/settings.rs",  # UDP bind 检查本地接口是否可用
+        "crates/codeagent/src/sharing/transport.rs",
+        "crates/codeagent/src/sharing/transport/certificates.rs",
+        "crates/codeagent/src/sharing/http.rs",
+        "crates/codeagent/src/sharing/service.rs",
+        "crates/codeagent/src/sharing/wire.rs",
+        "crates/codeagent/src/sharing/wire/websocket.rs",
+    }
+    clients = re.compile(
+        r"""\b(?:reqwest|isahc|attohttpc|hyper|ureq|rustls|native_tls|tungstenite)\s*::
+        |\b(?:TcpStream|UdpSocket|TcpListener|WinHttpOpen|InternetOpenW|URLDownloadToFileW)\b""",
+        re.VERBOSE,
+    )
+    unsafe_tls = re.compile(
+        r"""(?:disable_verification|danger_accept_invalid_(?:certs|hostnames))\s*\(\s*true
+        |ServerCertVerified\s*::\s*assertion|WINHTTP_OPTION_SECURITY_FLAGS
+        |GIT_SSL_NO_VERIFY|sslVerify\s*=\s*false|--(?:insecure|ssl-no-revoke)\b
+        |SkipCertificateCheck|DangerousAcceptAnyServerCertificateValidator
+        |verify\s*=\s*False|_create_unverified_context|CERT_NONE\b|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0""",
+        re.IGNORECASE | re.VERBOSE,
+    )
+    violations: list[str] = []
+    for path in rust_sources():
+        name = path.relative_to(ROOT).as_posix()
+        if "tests" in path.relative_to(ROOT).parts or path.stem.startswith("tests"):
+            continue
+        source = mask_rust_comments(read_text(path))
+        if unsafe_tls.search(source):
+            violations.append(f"{name} 存在关闭证书检查的代码")
+        if name in downloads and "Download::new(" not in source:
+            violations.append(f"{name} 未使用统一下载客户端")
+        if name == shared and not all(
+            token in source for token in ("RootCerts::PlatformVerifier", ".proxy(proxy)", ".max_redirects(0)")
+        ):
+            violations.append(f"{name} 缺少系统信任链、显式代理或逐跳选路")
+        if name not in internal | downloads | {
+            shared,
+            "crates/assets/src/app_update/transfer.rs",
+            "crates/assets/src/download_tls.rs",
+        } and clients.search(source):
+            violations.append(f"{name} 新增网络入口，需核对 P-03 与 P-09")
+        if name != shared and re.search(
+            r"\bAgent::(?:new|with_parts)|\bureq::(?:Proxy::new|get|post|put|run)\s*\(", source
+        ):
+            violations.append(f"{name} 绕过统一下载客户端")
+    violations.extend(_script_network_violations(unsafe_tls))
+    if violations:
+        raise AssertionError(violations)
+    return "已检查 Rust 联网入口、下载代理与证书策略及脚本中的常见校验绕过写法。"
+
+
 def _collect_file_tests(path: Path) -> list[dict[str, object]]:
     text = read_text(path)
     structural = mask_rust_comments(text)
@@ -336,6 +418,7 @@ for fn in [
     sql_syntax,
     shell_syntax,
     ps1_utf8_bom,
+    network_policy,
     test_baseline,
     requirements_registry,
     snap_pipe_command_sync,
