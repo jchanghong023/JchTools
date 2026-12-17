@@ -66,6 +66,20 @@
     },
     {
       "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "update_read_limit_covers_connection_and_response_headers",
+      "ignored": false,
+      "cfg": null,
+      "body": "5f8f400de836009c"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "update_read_timeouts_distinguish_proxy_connect_from_tls",
+      "ignored": false,
+      "cfg": null,
+      "body": "b4c1f84938e0e30c"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
       "name": "update_uses_system_trust_with_and_without_a_gateway",
       "ignored": false,
       "cfg": null,
