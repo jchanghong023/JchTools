@@ -2222,6 +2222,13 @@
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
+      "name": "cancelled_render_does_not_return_clipboard_text",
+      "ignored": false,
+      "cfg": null,
+      "body": "a53aab268a0e3281"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
       "name": "clipboard_image_encoding_preserves_rgba_pixels",
       "ignored": false,
       "cfg": null,
@@ -2232,42 +2239,70 @@
       "name": "file_batch_keeps_text_in_order_despite_per_file_failures",
       "ignored": false,
       "cfg": null,
-      "body": "bc60bacb75b87bbd"
+      "body": "cff4cff516c9773c"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
       "name": "malformed_clipboard_image_reports_error_instead_of_panicking",
       "ignored": false,
       "cfg": null,
-      "body": "202ef3c5d87e131d"
+      "body": "8b30ebf60098510a"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
+      "name": "mixed_items_keep_order_and_do_not_replace_duplicate_names",
+      "ignored": false,
+      "cfg": null,
+      "body": "c2b4978530bca546"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
       "name": "single_extensionless_source_preserves_text_and_has_no_heading",
       "ignored": false,
       "cfg": null,
-      "body": "b2e6268d544a5d3f"
+      "body": "c536c5c92db79981"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
+      "name": "staged_documents_with_same_extension_are_isolated_and_cleaned",
+      "ignored": false,
+      "cfg": null,
+      "body": "9ce558049389bb19"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "file_snapshot_survives_source_changes_and_conversion_can_expand",
+      "ignored": false,
+      "cfg": null,
+      "body": "1621486e37cacf92"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "large_paste_keeps_editor_bounded",
+      "ignored": false,
+      "cfg": null,
+      "body": "bfb8b93ff27f0921"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
       "name": "multiple_files_start_on_a_new_line",
       "ignored": false,
       "cfg": null,
-      "body": "6cfb850c3f0df052"
+      "body": "4073dbe2a6212e35"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
       "name": "paste_replaces_only_selected_text",
       "ignored": false,
       "cfg": null,
-      "body": "26a6bdeb29a4c3ca"
+      "body": "e7e626d309c1f09a"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
       "name": "paused_editor_and_recent_history",
       "ignored": false,
       "cfg": null,
-      "body": "3c9d7a9f951b36f6"
+      "body": "41a271cf08cb787c"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
@@ -2277,32 +2312,60 @@
       "body": "75a68e6a4d64c29f"
     },
     {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "superseded_delivery_cannot_write",
+      "ignored": false,
+      "cfg": null,
+      "body": "d1fd7b3ee43192d7"
+    },
+    {
       "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
       "name": "protects_an_existing_ordinary_branch_even_if_shallow_fetch_hides_its_parent",
       "ignored": false,
       "cfg": null,
-      "body": "f2690aa85d98a844"
+      "body": "a52a36b7a787e75f"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "receives_legacy_text_and_migrates_the_dedicated_branch",
+      "ignored": false,
+      "cfg": null,
+      "body": "8dc185833a93b491"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
       "name": "rejects_local_and_remote_payloads_at_the_utf8_size_limit",
       "ignored": false,
       "cfg": null,
-      "body": "d247b962100a9c14"
+      "body": "1e93740c341af0b5"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "rejects_malformed_remote_snapshots_and_unsafe_file_names",
+      "ignored": false,
+      "cfg": null,
+      "body": "873a8b89877c95cb"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
       "name": "replaces_only_the_dedicated_branch_with_parentless_snapshots",
       "ignored": false,
       "cfg": null,
-      "body": "853be24817d9288d"
+      "body": "a9740100390bb35e"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
       "name": "reports_remote_pack_size_refusal_without_returning_raw_git_diagnostics",
       "ignored": false,
       "cfg": null,
-      "body": "1e5add088ad29cb2"
+      "body": "937ab351f4dc9331"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "round_trips_mixed_raw_bytes_beyond_the_default_capture_limit",
+      "ignored": false,
+      "cfg": null,
+      "body": "4b9b24b508a30763"
     },
     {
       "file": "crates/gui/src/gui/run.rs",
