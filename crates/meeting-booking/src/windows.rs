@@ -259,11 +259,12 @@ impl Transport for Http {
     fn request(&mut self, url: &url::Url, headers: &str, body: Option<&[u8]>) -> Reply<Response> {
         tracing::info!(event="meeting_transport_started", target=%url.origin().ascii_serialization(), method=if body.is_some() { "POST" } else { "GET" }, proxy_mode="direct", access_type=WINHTTP_ACCESS_TYPE_NO_PROXY, "开始 WinHTTP 请求");
         let host = wide(url.host_str().ok_or(Error::Redirect)?);
+        let port = url.port_or_known_default().ok_or(Error::Redirect)?;
         let path = wide(&url[url::Position::BeforePath..url::Position::AfterQuery]);
         let verb = wide(if body.is_some() { "POST" } else { "GET" });
         // SAFETY: host 由已校验 URL 提取并以零结尾，连接从属于会话。
         let conn = Handle::take(
-            unsafe { WinHttpConnect(self.0 .0, host.as_ptr(), 443, 0) },
+            unsafe { WinHttpConnect(self.0 .0, host.as_ptr(), port, 0) },
             "connect",
         )?;
         // SAFETY: 路径、方法和连接在整个同步请求期间有效，使用默认 TLS 验证。

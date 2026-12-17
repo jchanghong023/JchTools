@@ -257,7 +257,7 @@ fn mb06_redirect_failure_logs_reason_without_credentials() -> std::io::Result<()
                 Response {
                     status: 302,
                     headers:
-                        "Location: https://private.invalid/private-path-secret?code=private-code"
+                        "Location: http://private.invalid/private-path-secret?code=private-code"
                             .into(),
                     body: Value::Null,
                 },
@@ -795,5 +795,143 @@ fn mb06_uniportal_sso_navigation_only() {
         "https://other.huawei.com/",
     ] {
         assert!(url::Url::parse(denied).is_ok_and(|u| !api::allowed(&u)));
+    }
+}
+
+#[test]
+fn mb06_follow_dynamic_sso_to_final_code() {
+    struct Chain(usize);
+    impl Transport for Chain {
+        fn request(
+            &mut self,
+            url: &url::Url,
+            headers: &str,
+            body: Option<&[u8]>,
+        ) -> api::Reply<Response> {
+            self.0 += 1;
+            assert_eq!(body.is_some(), self.0 == 1);
+            assert!(!headers.contains("Authorization:"));
+            assert!(!headers.contains("x-xsrf-token:"));
+            let origin = url.origin().ascii_serialization();
+            let next = match self.0 {
+                1 => {
+                    assert_eq!(origin, "https://login.huawei.com");
+                    return Ok(Response {
+                        status: 200,
+                        headers: "Set-Cookie: w3=private; Domain=huawei.com; Path=/; Secure".into(),
+                        body: json!({"statusCode":0}),
+                    });
+                }
+                2 => "https://uniportal.huawei.com/example/sso/one",
+                3 => "/example/sso/two",
+                4 => "https://api.inner.welink.huawei.com/sso/example/callback?code=intermediate",
+                5 => {
+                    assert_eq!(origin, "https://api.inner.welink.huawei.com");
+                    assert_eq!(url.query(), Some("code=intermediate"));
+                    assert!(headers.contains("w3=private"));
+                    "https://new-idp.example.org/unknown/step"
+                }
+                6 => {
+                    assert_eq!(origin, "https://new-idp.example.org");
+                    assert!(!headers.contains("w3=private"));
+                    return Ok(Response {
+                        status: 302,
+                        headers: "Location: ./continue\r\nSet-Cookie: idp=isolated; Path=/; Secure\r\nSet-Cookie: second=exact; Domain=new-idp.example.org; Path=/; Secure".into(),
+                        body: Value::Null,
+                    });
+                }
+                7 => {
+                    assert_eq!(url.path(), "/unknown/continue");
+                    assert!(headers.contains("idp=isolated"));
+                    assert!(headers.contains("second=exact"));
+                    assert!(!headers.contains("w3=private"));
+                    "https://next-idp.huawei.com/new/step"
+                }
+                8 => {
+                    assert_eq!(origin, "https://next-idp.huawei.com");
+                    assert!(!headers.contains("idp=isolated"));
+                    "https://inner.welink.huawei.com/new/landing?code=final%2Bvalue"
+                }
+                9 => {
+                    assert!(!headers.contains("idp=isolated"));
+                    assert!(!headers.contains("second=exact"));
+                    return Ok(response(404, Value::Null));
+                }
+                10 => {
+                    assert_eq!(origin, "https://login.inner.welink.huawei.com");
+                    assert_eq!(url.path(), "/sso/v3/auth/callbackCode/switch");
+                    assert_eq!(url.query(), Some("code=final%2Bvalue"));
+                    "https://another.example.org:8443/new/callback"
+                }
+                11 => {
+                    assert_eq!(origin, "https://another.example.org:8443");
+                    assert!(!headers.contains("w3=private"));
+                    assert!(!headers.contains("idp=isolated"));
+                    return Ok(response(200, Value::Null));
+                }
+                12 => {
+                    assert_eq!(
+                        url.as_str(),
+                        "https://inner.welink.huawei.com/sso/v1/session/token"
+                    );
+                    return Ok(response(200, json!({"token":"demo"})));
+                }
+                _ => return Err(Error::Protocol),
+            };
+            Ok(redirect(302, next))
+        }
+    }
+    let mut client = Client::new(Box::new(Chain(0)), "sample".into(), "dummy".into());
+    assert_eq!(client.login(&|| false), Ok(()));
+}
+
+#[test]
+fn mb06_external_navigation_cannot_supply_session_code() {
+    let calls = Calls::default();
+    let mut client = Client::new(
+        Box::new(Mock {
+            replies: VecDeque::from([
+                response(200, json!({"statusCode":0})),
+                redirect(
+                    302,
+                    "https://inner.welink.huawei.com.example.org/entry?code=foreign",
+                ),
+                response(200, Value::Null),
+            ]),
+            calls: Rc::clone(&calls),
+        }),
+        "sample".into(),
+        "dummy".into(),
+    );
+    assert_eq!(client.login(&|| false), Err(Error::Redirect));
+    let sent = calls.borrow();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[2].0, "/entry");
+    assert!(!sent[2].1.contains("Authorization:"));
+    assert!(sent[2].2.is_null());
+}
+
+#[test]
+fn mb06_external_redirect_cannot_force_callback() {
+    for endpoint in [
+        "https://login.inner.welink.huawei.com/sso/v3/auth/callbackCode/switch?code=foreign",
+        "https://inner.welink.huawei.com/nonexistent?code=foreign",
+    ] {
+        let calls = Calls::default();
+        let mut client = Client::new(
+            Box::new(Mock {
+                replies: VecDeque::from([
+                    response(200, json!({"statusCode":0})),
+                    redirect(302, "https://example.org/entry"),
+                    redirect(302, endpoint),
+                    response(404, Value::Null),
+                ]),
+                calls: Rc::clone(&calls),
+            }),
+            "sample".into(),
+            "dummy".into(),
+        );
+        assert_eq!(client.login(&|| false), Err(Error::Redirect));
+        assert_eq!(calls.borrow().len(), 3);
     }
 }

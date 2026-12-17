@@ -15,7 +15,7 @@ pub(super) struct SessionCookies {
 impl SessionCookies {
     pub(super) fn receive(&mut self, url: &Url, raw: &str) {
         let parsed = Cookie::parse(raw, url);
-        let cookie = match parsed {
+        let mut cookie = match parsed {
             Ok(c) => c,
             Err(error) => {
                 let reason = if error == CookieError::DomainMismatch {
@@ -31,16 +31,21 @@ impl SessionCookies {
                 return;
             }
         };
-        let domain = cookie.domain.as_cow().unwrap_or_default();
-        // 所有允许的来源都在 huawei.com 下，不允许更宽的 .com 等公共后缀。
-        if domain != "huawei.com" && !domain.ends_with(".huawei.com") {
-            tracing::warn!(
-                event = "meeting_cookie_rejected",
-                reason = "domain_scope",
-                "拒绝过宽的会话作用域"
-            );
-            return;
+        // 外部认证站点的会话只在原主机使用，不能扩大到父域或公共后缀。
+        if let CookieDomain::Suffix(domain) = &cookie.domain {
+            if domain != "huawei.com" && !domain.ends_with(".huawei.com") {
+                if url.host_str() != Some(domain.as_str()) || cookie.name().starts_with("__Host-") {
+                    tracing::warn!(
+                        event = "meeting_cookie_rejected",
+                        reason = "domain_scope",
+                        "拒绝扩大外部站点会话作用域"
+                    );
+                    return;
+                }
+                cookie.domain = CookieDomain::HostOnly(domain.clone());
+            }
         }
+        let domain = cookie.domain.as_cow().unwrap_or_default();
         let host_only = matches!(cookie.domain, CookieDomain::HostOnly(_));
         let secure = cookie.secure().unwrap_or(false);
         let name = cookie.name();

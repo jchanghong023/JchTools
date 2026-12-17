@@ -126,29 +126,70 @@ pub(crate) fn open(user: String, password: String) -> crate::Result<Client> {
     Ok(Client::new(Box::new(io), user, password))
 }
 
-const UNIPORTAL: &str = "uniportal.huawei.com";
-
-fn login_host(u: &Url) -> bool {
-    matches!(
-        u.host_str(),
-        Some("login.huawei.com" | "login.inner.welink.huawei.com" | UNIPORTAL)
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Navigation,
+    Login,
+    Session,
+    Business,
 }
 
-pub(crate) fn allowed(u: &Url) -> bool {
+fn https_target(u: &Url) -> bool {
     u.scheme() == "https"
-        && u.port_or_known_default() == Some(443)
+        && u.host_str().is_some()
+        && u.port_or_known_default() != Some(0)
         && u.username().is_empty()
         && u.password().is_none()
-        && (login_host(u) || u.host_str() == Some("inner.welink.huawei.com"))
 }
 
-// 登录服务会动态选择中间路径，业务域名仅允许 SSO 和会议室入口。
-fn navigation_target(u: &Url) -> bool {
-    login_host(u)
-        || (u.host_str() == Some("inner.welink.huawei.com")
-            && matches!(path_class(u), "meetingroom" | "sso")
-            && u.path() != "/sso/v1/session/token")
+// 固定接口只允许原服务。动态 URL 只能通过 follow 的无正文 GET 进入。
+pub(crate) fn allowed(u: &Url) -> bool {
+    https_target(u)
+        && u.port_or_known_default() == Some(443)
+        && matches!(
+            u.host_str(),
+            Some("login.huawei.com" | "login.inner.welink.huawei.com" | "inner.welink.huawei.com")
+        )
+}
+
+fn welink_origin(u: &Url) -> bool {
+    u.host_str()
+        .is_some_and(|h| h == "inner.welink.huawei.com" || h.ends_with(".inner.welink.huawei.com"))
+}
+
+fn redirect_denial(source: &Url, next: &Url) -> Option<&'static str> {
+    // 固定换码接口只由 login_inner 构造，外部 Location 不能代为调用。
+    if next.host_str() == Some("login.inner.welink.huawei.com")
+        && next.path().trim_end_matches('/') == "/sso/v3/auth/callbackCode/switch"
+    {
+        return Some("callback_requires_local_code");
+    }
+    if welink_origin(next)
+        && has_code(next)
+        && !source
+            .host_str()
+            .is_some_and(|h| h == "huawei.com" || h.ends_with(".huawei.com"))
+    {
+        return Some("untrusted_code_issuer");
+    }
+    navigation_denial(next)
+}
+
+fn navigation_denial(u: &Url) -> Option<&'static str> {
+    if !https_target(u) {
+        return Some("origin_denied");
+    }
+    if u.host_str() == Some("inner.welink.huawei.com")
+        && matches!(
+            u.path(),
+            "/meetingroom/schedule/v1/bookings"
+                | "/meetingroom/schedule/v1/rooms:search"
+                | "/sso/v1/session/token"
+        )
+    {
+        return Some("path_denied");
+    }
+    None
 }
 
 fn path_class(u: &Url) -> &'static str {
@@ -237,13 +278,13 @@ impl Client {
         &mut self,
         u: &Url,
         body: Option<Value>,
-        auth: bool,
+        purpose: Purpose,
         cancel: &dyn Fn() -> bool,
     ) -> Reply<Response> {
         self.send_attempt(
             u,
             body,
-            auth,
+            purpose,
             cancel,
             &jchtools_foundation::logging::new_operation_id(),
             1,
@@ -253,7 +294,7 @@ impl Client {
         &mut self,
         u: &Url,
         body: Option<Value>,
-        auth: bool,
+        purpose: Purpose,
         cancel: &dyn Fn() -> bool,
         request_id: &str,
         attempt: u32,
@@ -274,36 +315,40 @@ impl Client {
         let _scope =
             tracing::info_span!("meeting_request", %request_id, attempt, method, %target, route)
                 .entered();
-        if !allowed(u) {
-            tracing::warn!(
-                event = "meeting_request_blocked",
-                stage = "origin",
-                sent = false,
-                "请求目标不允许"
-            );
-            return Err(Error::Redirect);
-        }
-        if u.host_str() == Some(UNIPORTAL) && (body.is_some() || auth) {
+        let auth = purpose == Purpose::Business;
+        let permitted = match purpose {
+            Purpose::Navigation => body.is_none() && navigation_denial(u).is_none(),
+            Purpose::Login => body.is_some() && u.as_str() == LOGIN,
+            Purpose::Session => body.is_none() && u.as_str() == TOKEN,
+            Purpose::Business => {
+                allowed(u)
+                    && u.host_str() == Some("inner.welink.huawei.com")
+                    && matches!(
+                        u.path(),
+                        "/meetingroom/schedule/v1/rooms:search"
+                            | "/meetingroom/schedule/v1/bookings"
+                    )
+            }
+        };
+        if !permitted {
             tracing::warn!(
                 event = "meeting_request_blocked",
                 stage = "purpose",
-                reason = "uniportal_navigation_only",
                 sent = false,
-                "UniPortal 仅允许登录导航"
+                "请求目标与用途不符"
             );
             return Err(Error::Redirect);
         }
-        // 与 httpx 一致，SSO 导航接收 HTML 等任意类型，API 仍请求 JSON。
-        let accept = if body.is_none() && !auth && u.as_str() != TOKEN {
-            "*/*"
-        } else {
-            "application/json"
+        let accept = match purpose {
+            Purpose::Navigation => "*/*",
+            Purpose::Business => "application/json, text/plain, */*",
+            Purpose::Login | Purpose::Session => "application/json",
         };
         let mut headers = format!("Accept: {accept}\r\n");
         if body.is_some() {
             headers.push_str("Content-Type: application/json\r\n");
         }
-        if auth || u.as_str() == TOKEN {
+        if auth || purpose == Purpose::Session {
             headers.push_str("Referer: ");
             headers.push_str(PAGE);
             headers.push_str("\r\nx-welink-source: 0\r\n");
@@ -377,9 +422,11 @@ impl Client {
             let _step =
                 tracing::info_span!("meeting_navigation", stage = trace.stage, hop).entered();
             trace.last_status = None;
-            let r = self.send(&u, None, false, cancel).inspect_err(|_| {
-                trace.reason = Some("navigation_request_failed");
-            })?;
+            let r = self
+                .send(&u, None, Purpose::Navigation, cancel)
+                .inspect_err(|_| {
+                    trace.reason = Some("navigation_request_failed");
+                })?;
             trace.last_status = Some(r.status);
             if !matches!(r.status, 301 | 302 | 303 | 307 | 308) {
                 tracing::info!(event="meeting_landing", origin=%u.origin().ascii_serialization(),
@@ -399,12 +446,8 @@ impl Client {
             trace.redirects += 1;
             let denied = if hop == MAX_REDIRECTS {
                 Some("redirect_limit")
-            } else if !allowed(&next) {
-                Some("origin_denied")
-            } else if !navigation_target(&next) {
-                Some("path_denied")
             } else {
-                None
+                redirect_denial(&u, &next)
             };
             tracing::info!(event="meeting_redirect", source=%u.origin().ascii_serialization(),
                 status=r.status, destination_origin=%next.origin().ascii_serialization(),
@@ -429,7 +472,7 @@ impl Client {
             stage: "w3_login",
             ..LoginTrace::default()
         };
-        tracing::info!(event="meeting_login_started", account=%self.user, stage=trace.stage, flow="w3_sso_v2", "会议室登录开始");
+        tracing::info!(event="meeting_login_started", account=%self.user, stage=trace.stage, flow="w3_sso_v2", redirect_policy="dynamic_https_get", "会议室登录开始");
         let result = self.login_inner(cancel, &mut trace);
         let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
         match result {
@@ -461,7 +504,7 @@ impl Client {
         self.token.clear();
         let payload = json!({"lang":"zh_CN","loginAccount":self.user,"uid":self.user,"password":self.password});
         let r = self
-            .send(&parse(LOGIN)?, Some(payload), false, cancel)
+            .send(&parse(LOGIN)?, Some(payload), Purpose::Login, cancel)
             .inspect_err(|_| {
                 trace.reason = Some("w3_request_failed");
             })?;
@@ -501,7 +544,7 @@ impl Client {
         let mut url = parse(REDIRECT)?;
         url.query_pairs_mut().append_pair("redirect_uri", PAGE);
         let (landed, response) = self.follow(url, cancel, trace)?;
-        if response.status >= 300 {
+        if response.status >= 300 && !has_code(&landed) {
             trace.reason = Some("sso_http_error");
             return response.check().and(Err(Error::Auth));
         }
@@ -518,6 +561,12 @@ impl Client {
         if codes.next().is_some() {
             return Err(trace.reject("ambiguous_code"));
         }
+        // 任意 HTTPS 站点可参与导航，只有 WeLink 返回的最终 code 可用于建立会议会话。
+        if !welink_origin(&landed) {
+            return Err(trace.reject("untrusted_code_source"));
+        }
+        tracing::info!(event="meeting_code_selected", origin=%landed.origin().ascii_serialization(),
+            status=response.status, decision="fixed_callback", "使用最终落点的授权码验证会话");
         trace.stage = "sso_callback";
         tracing::info!(
             event = "meeting_login_stage",
@@ -547,7 +596,7 @@ impl Client {
     fn refresh(&mut self, cancel: &dyn Fn() -> bool, trace: Option<&mut LoginTrace>) -> Reply<()> {
         let mut trace = trace;
         let r = self
-            .send(&parse(TOKEN)?, None, false, cancel)
+            .send(&parse(TOKEN)?, None, Purpose::Session, cancel)
             .inspect_err(|_| {
                 if let Some(t) = trace.as_deref_mut() {
                     t.reason = Some("session_request_failed");
@@ -638,8 +687,14 @@ impl Client {
             let payload = json!({"displayName":key});
             let request_id = jchtools_foundation::logging::new_operation_id();
             let _page = tracing::info_span!("search_page", offset, limit = 30).entered();
-            let mut r =
-                self.send_attempt(&url, Some(payload.clone()), true, cancel, &request_id, 1)?;
+            let mut r = self.send_attempt(
+                &url,
+                Some(payload.clone()),
+                Purpose::Business,
+                cancel,
+                &request_id,
+                1,
+            )?;
             if matches!(r.status, 401 | 403) {
                 tracing::info!(
                     event = "meeting_search_retry",
@@ -648,7 +703,14 @@ impl Client {
                     "搜索会话失效，恢复后重试"
                 );
                 self.recover(cancel)?;
-                r = self.send_attempt(&url, Some(payload), true, cancel, &request_id, 2)?;
+                r = self.send_attempt(
+                    &url,
+                    Some(payload),
+                    Purpose::Business,
+                    cancel,
+                    &request_id,
+                    2,
+                )?;
             }
             tracing::info!(event="meeting_search_response", status=r.status, business_code=?number(&r.body["code"]), "会议室搜索响应已分类");
             r.check()?;
@@ -677,7 +739,7 @@ impl Client {
         let _entered = span.enter();
         tracing::info!(event = "meeting_booking_started", task_id = %t.id, room_id = %room.key(), start_time = t.start, duration = t.duration, "开始预约会议室");
         let body = json!({"topic":t.form.topic,"roomBookings":[{"roomId":room.id,"startTime":t.start,"length":t.duration}]});
-        let result = self.send(&parse(BOOK)?, Some(body), true, cancel).map(|r| {
+        let result = self.send(&parse(BOOK)?, Some(body), Purpose::Business, cancel).map(|r| {
             let booking = classify(&r);
             let classification = match &booking { Booking::Success => "success", Booking::Rejected(_) => "rejected", Booking::Refresh => "refresh", Booking::Limited(_) => "limited", Booking::Unknown => "unknown" };
             tracing::info!(event="meeting_booking_completed", status=r.status, business_code=?number(&r.body["code"]), classification, "预约响应已分类");
