@@ -4308,6 +4308,27 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_cookie_chain_domain_path_and_rotation",
+      "ignored": false,
+      "cfg": null,
+      "body": "0ac4bdbc0c3d8f0e"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_cookie_recovery_isolation_and_safe_diagnostics",
+      "ignored": false,
+      "cfg": null,
+      "body": "f73c53912d28c559"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_expired_xsrf_not_reused_after_refresh",
+      "ignored": false,
+      "cfg": null,
+      "body": "a6ffb4d37785ef55"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb06_login_failures_in_default_log",
       "ignored": false,
       "cfg": null,
@@ -4340,6 +4361,13 @@
       "ignored": false,
       "cfg": null,
       "body": "32d73898b0fd8d11"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_refresh_rotates_xsrf_scope_without_reusing_old_header",
+      "ignored": false,
+      "cfg": null,
+      "body": "86a7fc60574c1d44"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
