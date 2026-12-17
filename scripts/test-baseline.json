@@ -4329,6 +4329,27 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_external_navigation_cannot_supply_session_code",
+      "ignored": false,
+      "cfg": null,
+      "body": "d06a75134ee96dad"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_external_redirect_cannot_force_callback",
+      "ignored": false,
+      "cfg": null,
+      "body": "4f0accf7b16ebe56"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_follow_dynamic_sso_to_final_code",
+      "ignored": false,
+      "cfg": null,
+      "body": "11c0a605cad44ce1"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb06_login_failures_in_default_log",
       "ignored": false,
       "cfg": null,
@@ -4360,7 +4381,7 @@
       "name": "mb06_redirect_failure_logs_reason_without_credentials",
       "ignored": false,
       "cfg": null,
-      "body": "32d73898b0fd8d11"
+      "body": "e02273ac60dd6957"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
