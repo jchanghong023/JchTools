@@ -6758,6 +6758,20 @@
     },
     {
       "file": "tests/codeagent/review_remediation.rs",
+      "name": "p05_locked_nested_dll_switches_whole_install",
+      "ignored": false,
+      "cfg": null,
+      "body": "89511590eccf645f"
+    },
+    {
+      "file": "tests/codeagent/review_remediation.rs",
+      "name": "p05_readonly_nested_dll_switches_whole_install",
+      "ignored": false,
+      "cfg": null,
+      "body": "2c6f5d2feb85605b"
+    },
+    {
+      "file": "tests/codeagent/review_remediation.rs",
       "name": "review_remediation_p3_22_saved_interval_is_not_effective_interval",
       "ignored": false,
       "cfg": null,
