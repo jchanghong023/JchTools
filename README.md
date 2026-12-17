@@ -16,6 +16,7 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 | 复制截图 | 按 `Ctrl+Alt+C` 框选，再按 `Ctrl+V` 粘贴。PNG 默认上限 1000 KB，可在「截图 OCR」修改。 |
 | 整理文档 | 「转 Markdown」支持文档、图片和音视频；「MD 整理」可合并或拆分文件。 |
 | 提交代码 | 「Git 工具」逐文件提交并推送，遇到冲突停止。需安装 Git for Windows。 |
+| [跨机剪贴板](openspec/specs/cross-clipboard/spec.md) | 两台电脑填同一个可信私有 Git 仓库地址。粘贴文字、图片或文件，核对转换结果后按 Ctrl+Enter 发送。启用接收的电脑每 5 秒检查一次，新内容覆盖系统剪贴板。正文不加密，专用分支 `jch-clipboard` 仅保留最新提交，服务器可能保留旧对象。 |
 
 还可以设置定时任务、预约内网会议室、记录最近 20 分钟的系统压力，或使用 [CodeAgent 凭据维护和模型共享](docs/codeagent-sharing-background.md)。
 

@@ -76,6 +76,7 @@ _REQUIREMENT_DOCS = [
     "openspec/specs/directory-organization/spec.md",
     "openspec/specs/markdown-organization/spec.md",
     "openspec/specs/git-file-publishing/spec.md",
+    "openspec/specs/cross-clipboard/spec.md",
     "openspec/specs/markdown-conversion/spec.md",
     "openspec/specs/screenshot-ocr/spec.md",
     "openspec/specs/shared-inference/spec.md",

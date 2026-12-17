@@ -90,6 +90,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 - 新增、删除或改变用户可见行为：先在 `openspec/changes/<名称>/` 写 `proposal.md` 和可验收的增量规格，用户明确批准后再更新 `openspec/specs/<能力>/spec.md` 和交叉引用。实现、登记或测试通过不代表批准。修复违约或仅调整实现不新建需求，不为迁就实现削弱规格。（无执法点 · 软法）
 - 保留编号、有效语义和验收条件。用 `### Requirement:`、SHALL/MUST 和 `#### Scenario:` 的 WHEN/THEN。优先复用现有功能域；新增能力同步本文、README 需求入口和 `scripts/static_check_impl/misc.py` 的 `requirements_registry`。入口、命令或纪律变化同步本文。
 - 共享推理按 XB 关联 T/O；CodeAgent 共享同时遵守 P-03、本机凭据维护与 ST-06。定时任务、会议预约、系统压力记录分别按 ST、MB、SPL 及适用的全局规则执行。
+- 跨机剪贴板按 CC 与 P-03 执行，独立于逐文件提交工具。
 - 查看 `openspec list --specs`。分别运行 `openspec validate --specs --strict --no-interactive` 和 `openspec validate --changes --strict --no-interactive`。结构通过不代表功能验收或执行授权。
 
 ## 9. 可信基隔离
