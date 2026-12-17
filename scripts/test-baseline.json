@@ -31,6 +31,13 @@
     },
     {
       "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "failed_direct_retry_keeps_the_proxy_status",
+      "ignored": false,
+      "cfg": null,
+      "body": "4e0058d0c93853c7"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
       "name": "failed_proxy_connect_falls_back_to_strict_tls",
       "ignored": false,
       "cfg": null,
@@ -49,6 +56,20 @@
       "ignored": false,
       "cfg": null,
       "body": "d97d910b495f323b"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "tls_errors_keep_the_specific_cause_and_stop",
+      "ignored": false,
+      "cfg": null,
+      "body": "63fdb9f7eec09b7c"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "update_uses_system_trust_with_and_without_a_gateway",
+      "ignored": false,
+      "cfg": null,
+      "body": "c2f6ffcac511ae4b"
     },
     {
       "file": "crates/assets/src/app_update/transfer/tests.rs",
@@ -3633,6 +3654,13 @@
       "ignored": false,
       "cfg": null,
       "body": "3d33dde8ed97b525"
+    },
+    {
+      "file": "crates/jchocr/src/jchocr/download.rs",
+      "name": "image_download_requires_system_certificate_validation",
+      "ignored": false,
+      "cfg": null,
+      "body": "bcd7d8b5f24e1035"
     },
     {
       "file": "crates/jchocr/src/jchocr/tests.rs",
