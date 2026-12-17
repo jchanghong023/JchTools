@@ -10,6 +10,8 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 
 每天 17:15 从 CNB 检查正式版，错过后在下次后台启动或唤醒 5 分钟后补查，每天最多自动检查一次。新版在后台下载并校验，收到 Windows 通知后点击「立即安装」才会升级。也可随时在「关于」查看进度、检查更新或安装已下载的版本。请先结束正在运行的任务。
 
+应用更新和 `jchocr` 下载网络图片时会读取当前 Windows 用户的手动代理及例外列表，HTTPS 使用系统信任链校验证书。切换代理后重新发起请求即可，无需设置 PowerShell 环境变量。若企业网关重新签发证书，需由公司 IT 将对应的根证书部署到 Windows 信任库。仅配置 PAC 或 WPAD 的环境不在支持范围内。
+
 <a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/v1.19.1/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="128"></a>
 
 ## 功能
@@ -40,6 +42,10 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 ## 从源码构建
 
 安装 Rust 1.98.1 或更新版本（Windows x64 MSVC）、Visual Studio C++ Build Tools 和 Windows SDK。运行 `cargo run --bin JchTools`。生成安装包还需安装 Inno Setup 6（ISCC.exe）。构建前可用 `scripts/fetch-7zip.ps1` 获取解压引擎。
+
+### 企业代理下的 HTTPS 下载
+
+新增使用 `ureq` 的严格 HTTPS 下载时，参考 [更新客户端](crates/assets/src/app_update/transfer/network.rs)。用 `system_proxy::read()` 按目标选路，显式传入代理或直连，并在 TLS 配置中指定 `RootCerts::PlatformVerifier`。仅打开 Cargo 的 `platform-verifier` 特性不会自动切换信任库。回归时同时覆盖代理隧道、系统信任的企业签发证书、不受信任的证书和错误域名。代理连接失败与证书验证失败的处理规则见 [P-09](openspec/specs/application-contract/spec.md)。
 
 ### CNB 安装包发布
 

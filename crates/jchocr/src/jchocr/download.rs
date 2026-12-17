@@ -73,9 +73,31 @@ fn proxy_connection_failed(error: &ureq::Error) -> bool {
 
 // 图片 URL 的路径可能包含签名或访问令牌，仅记录来源。
 fn url_origin(value: &str) -> String {
-    url::Url::parse(value)
-        .map(|url| url.origin().ascii_serialization())
-        .unwrap_or_else(|_| "invalid".to_string())
+    url::Url::parse(value).map_or_else(
+        |_| "invalid".to_string(),
+        |url| url.origin().ascii_serialization(),
+    )
+}
+
+// P-09 / O-34：与应用更新一致，校验系统信任链，不继承可选音频资产的例外策略。
+fn image_tls_config() -> TlsConfig {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(provider)
+        .build()
+}
+
+#[test]
+fn image_download_requires_system_certificate_validation() {
+    let config = image_tls_config();
+    assert!(matches!(
+        config.root_certs(),
+        ureq::tls::RootCerts::PlatformVerifier
+    ));
+    assert!(!config.disable_verification());
 }
 
 fn http_request(
@@ -87,7 +109,7 @@ fn http_request(
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
     let started = std::time::Instant::now();
     tracing::info!(component = "jchocr", event = "image_http_request_started", operation_id, request_id, attempt,
-        method = "GET", target = %url_origin(url),
+        method = "GET", target = %url_origin(url), tls_trust = "platform",
         route = if proxy.is_some() { "proxy" } else { "direct" },
         proxy = proxy.map(jchtools_foundation::logging::safe_endpoint),
         timeout_seconds = 30, "图片 HTTP 请求开始");
@@ -115,17 +137,7 @@ fn http_request(
             })
             .ok()
     });
-    // 下载 TLS 与共享资产下载统一锁定 ring 实现，不启用 aws-lc-rs。
-    #[allow(deprecated)]
-    let ring_provider = Arc::new(rustls::crypto::ring::default_provider());
-    config = config
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::Rustls)
-                .unversioned_rustls_crypto_provider(ring_provider)
-                .build(),
-        )
-        .proxy(proxy);
+    config = config.tls_config(image_tls_config()).proxy(proxy);
     // 与锁定 ureq 的默认 SOCKS → CONNECT → TCP → rustls 链一致，仅在 TLS
     // 之前标记连接错误。证书校验及握手签名校验保持默认开启。
     let connection =
@@ -147,7 +159,7 @@ fn http_request(
                 http_status = response.status().as_u16(),
                 elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
                 "图片 HTTP 响应已收到"
-            )
+            );
         }
         Err(error) => tracing::warn!(
             component = "jchocr",
