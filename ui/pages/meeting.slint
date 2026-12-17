@@ -1,5 +1,5 @@
 import { ScrollView, TextEdit, ComboBox, DatePickerPopup, TimePickerPopup, LineEdit } from "std-widgets.slint";
-import { Label, Muted, Surface, AppButton, Check, Field } from "../widgets.slint";
+import { Label, Muted, Surface, AppButton, Check, Field, Ico } from "../widgets.slint";
 import { Design } from "../theme.slint";
 
 export struct MeetingRoom { key: string, name: string, capacity: string, advance: string, duration: string, chosen: bool }
@@ -51,13 +51,15 @@ export component W3Settings inherits Surface {
     private property <bool> reveal;
     private property <bool> ready: Meeting.loaded && !Meeting.saving && !Meeting.pending;
     vertical-stretch: 0;
-    VerticalLayout { padding: 12px; spacing: 8px;
+    VerticalLayout { padding: 16px; spacing: 12px;
         HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+            Ico { kind: 21; width: 20px; height: 20px; }
             Label { text: "W3 账号"; font-size: Design.section-size; font-weight: 600; }
-            Rectangle { horizontal-stretch: 1; }
-            Muted { text: Meeting.saved == "" ? "未配置" : "已保存 · " + Meeting.saved; }
+            Muted { text: Meeting.saved == "" ? "未配置" : "已保存 · " + Meeting.saved; min-width: 0px; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+            AppButton { text: Meeting.testing ? "验证中…" : "测试登录"; small: true; subtle: true; enabled: root.confirm-kind == 0 && root.ready && !Meeting.testing; clicked => { Meeting.action("test"); } }
+            AppButton { text: "清除"; small: true; subtle: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = false; Meeting.action("clear"); } }
         }
-        HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+        HorizontalLayout { vertical-stretch: 0; spacing: 8px; padding-left: 32px; cross-axis-alignment: center;
             Label { text: "账号"; }
             Field { accessible-label: "W3 账号"; placeholder-text: "输入账号"; enabled: root.confirm-kind == 0 && root.ready; horizontal-stretch: 1; text <=> Meeting.account; edited(_) => { Meeting.action("credentials"); } }
             Label { text: "密码"; }
@@ -67,17 +69,10 @@ export component W3Settings inherits Surface {
                 edited(_) => { Meeting.action("credentials"); }
             }
             AppButton { text: root.reveal ? "隐藏" : "显示"; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = !root.reveal; } }
-        }
-        Rectangle { height: 1px; background: Design.line-soft; }
-        HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
-            VerticalLayout { horizontal-stretch: 1; spacing: 4px;
-                if Meeting.feedback != "": Muted { text: Meeting.feedback; wrap: char-wrap; }
-                if Meeting.active: Muted { text: "更换或清除凭据将停止当前预约。"; color: Design.warning-ink; }
-            }
-            AppButton { text: Meeting.testing ? "验证中…" : "测试登录"; enabled: root.confirm-kind == 0 && root.ready && !Meeting.testing; clicked => { Meeting.action("test"); } }
-            AppButton { text: "清除"; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = false; Meeting.action("clear"); } }
             AppButton { text: "保存"; primary: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = false; Meeting.action("save"); } }
         }
+        if Meeting.feedback != "": Muted { text: Meeting.feedback; wrap: char-wrap; }
+        if Meeting.active: Muted { text: "更换或清除凭据将停止当前预约。"; color: Design.warning-ink; }
     }
 }
 

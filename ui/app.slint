@@ -465,14 +465,13 @@ export component AppWindow inherits Window {
                     VerticalLayout { spacing: 2px; horizontal-stretch: 1;
                         Label { text: root.screen == 1 ? "关于秒启工具箱" : root.screen-title();
                             font-size: Design.page-title-size; font-weight: 600; vertical-alignment: center; }
-                        Muted { font-size: Design.subtitle-size; text: root.screen == 0 ? "先预览去重、归类与清理计划，确认后再执行。不解压文件。"
+                        if root.screen != 7: Muted { font-size: Design.subtitle-size; text: root.screen == 0 ? "先预览去重、归类与清理计划，确认后再执行。不解压文件。"
                             : root.screen == 2 ? "完整解压后永久删除原包及分卷（不可恢复）。失败或未完全解开的包会保留。"
                             : root.screen == 3 ? "合并或拆分 Markdown 文件，保留原文件。"
                             : root.screen == 4 ? "逐文件提交并推送；冲突即停，失败无限重试（可停止）。"
                             : root.screen == 12 ? "发送文字、图片和文件原件。接收端在后台转成文字，替换本机剪贴板。"
                             : root.screen == 5 ? "将文档、图片和媒体转为 Markdown，保留目录层级或平铺输出。"
                             : root.screen == 6 ? "热键截图与识别由独立后台运行，关闭窗口不影响托盘和热键。"
-                            : root.screen == 7 ? "管理 W3 账号、共享组件与后台服务。"
                             : root.screen == 11 ? "按时寻找会议室，预约成功后自动停止。关闭窗口不影响已启动的预约。"
                             : root.screen == 10 ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
                             : "版本 " + root.app-version;
@@ -644,6 +643,7 @@ if root.screen == 4: GitPage {
                     snap-autostart: root.snap-autostart;
                     snap-autostart-draft: root.snap-autostart-draft;
                     snap-connected: root.snap-connected;
+                    snap-ready: root.snap-ready;
                     snap-error: root.snap-error;
                     snap-initializing: root.snap-initializing;
                     snap-progress: root.snap-progress;
