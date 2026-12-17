@@ -2250,17 +2250,24 @@
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "multiple_files_start_on_a_new_line",
+      "ignored": false,
+      "cfg": null,
+      "body": "6cfb850c3f0df052"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
       "name": "paste_replaces_only_selected_text",
       "ignored": false,
       "cfg": null,
-      "body": "5a4c86a5841c7e53"
+      "body": "26a6bdeb29a4c3ca"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
       "name": "paused_editor_and_recent_history",
       "ignored": false,
       "cfg": null,
-      "body": "14c947283a7fe8bd"
+      "body": "3c9d7a9f951b36f6"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
