@@ -30,6 +30,7 @@ impl Staging {
         fs::create_dir(&stage.content)
             .with_context(|| format!("无法初始化解压内容目录：{}", stage.directory.display()))?;
         stage.initialized = true;
+        tracing::info!(event = "archive_staging_created", path = %stage.directory.display(), content = %stage.content.display(), "归档暂存区已创建");
         Ok(stage)
     }
 
@@ -98,6 +99,7 @@ impl Drop for Staging {
                 == Some(self.owner.as_str())
         {
             // 内容清空后才移除标记；清理失败的残留仍须被后续扫描识别并保护。
+            tracing::info!(event = "archive_staging_cleanup_started", path = %self.directory.display(), initialized = self.initialized, "开始清理本次归档暂存区");
             let cleanup = if self.initialized {
                 fs::remove_dir_all(&self.content)
                     .and_then(|()| fs::remove_file(self.directory.join("OWNER")))
@@ -109,7 +111,7 @@ impl Drop for Staging {
             if let Err(error) = cleanup {
                 tracing::warn!(
                     event = "archive_staging_cleanup_failed",
-                    stage = "owned_directory",
+                    stage = "owned_directory", path = %self.directory.display(),
                     error_type = "io",
                     error_code = error.raw_os_error(),
                     "本次归档暂存目录清理失败"
@@ -121,6 +123,7 @@ impl Drop for Staging {
                     )));
                 return;
             }
+            tracing::info!(event = "archive_staging_cleanup_completed", path = %self.directory.display(), "归档暂存区已清理");
             if !self.remove_container {
                 return;
             }
@@ -131,7 +134,7 @@ impl Drop for Staging {
                     {
                         tracing::warn!(
                             event = "archive_staging_cleanup_failed",
-                            stage = "work_directory",
+                            stage = "work_directory", path = %parent.display(),
                             error_type = "io",
                             error_code = error.raw_os_error(),
                             "归档工作空目录清理失败"

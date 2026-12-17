@@ -67,13 +67,16 @@ pub fn elapsed_ms(started: Instant) -> u64 {
 }
 
 mod appender;
+mod environment;
 mod format;
 mod lifecycle;
 mod sanitize;
 
 pub use appender::Guard;
+pub(crate) use environment::proxy_authority;
+pub use environment::{child_environment, environment_var};
 pub use lifecycle::{flush_before_exit, hold_for_process, init, init_gui, FlushOnDrop, GuiGuard};
-pub use sanitize::{safe_error, safe_url};
+pub use sanitize::{safe_endpoint, safe_error, safe_url};
 #[rustfmt::skip]
 #[warn(
     warnings,

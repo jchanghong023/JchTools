@@ -129,23 +129,36 @@ struct Roles {
 }
 impl Roles {
     fn start_center(&mut self, (host, port): (&'static str, u16)) {
+        let operation_id = jchtools_foundation::logging::new_operation_id();
+        tracing::info!(event = "sharing_listen_requested", %operation_id, %host, port, "请求启动共享中心监听");
         let listen = TcpListener::bind((host, port))
+            .map_err(|error| {
+                tracing::error!(event = "sharing_listen_setup_failed", %operation_id, stage = "bind", kind = ?error.kind(), os_code = error.raw_os_error(), "共享中心监听设置失败");
+                error
+            })
             .and_then(|socket| {
-                socket.set_nonblocking(true)?;
+                socket.set_nonblocking(true).map_err(|error| {
+                    tracing::error!(event = "sharing_listen_setup_failed", %operation_id, stage = "set_nonblocking", kind = ?error.kind(), os_code = error.raw_os_error(), "共享中心监听设置失败");
+                    error
+                })?;
                 Ok(socket)
             })
             .map_err(|error| error.to_string())
             .and_then(|socket| {
                 let rt = self.rt.clone();
-                Role::launch(move |stop| http::listen(socket, &rt, &stop))
+                Role::launch(move |stop| http::listen(socket, &rt, &stop)).map_err(|error| {
+                    tracing::error!(event = "sharing_listen_setup_failed", %operation_id, stage = "launch", reason = "thread_spawn_failed", "共享中心监听设置失败");
+                    error
+                })
             });
         match listen {
             Ok(role) => {
+                tracing::info!(event = "sharing_listen_started", %operation_id, %host, port, "共享中心监听已启动");
                 self.center = Some(Center { role, host });
                 self.center_status = format!("正在监听 {host}:{port}");
             }
             Err(reason) => {
-                tracing::error!(event = "sharing_listen_failed", %host, port, %reason, "无法启动共享中心监听");
+                tracing::error!(event = "sharing_listen_failed", %operation_id, %host, port, "无法启动共享中心监听");
                 self.center_status = format!("无法监听 {host}:{port}：{reason}");
             }
         }

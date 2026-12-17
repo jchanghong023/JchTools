@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
     let started = Instant::now();
-    tracing::debug!(
+    let _scope =
+        tracing::info_span!("broker_connect", request_id = %logging::new_operation_id()).entered();
+    tracing::info!(
         event = "xberg_broker_connect_started",
         allow_start = start,
         "开始连接共享代理"
@@ -25,13 +27,43 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
     let mut attempt = 0u64;
     let result = (|| {
         let name = pipe_name()?;
+        tracing::info!(event = "xberg_broker_pipe_selected", pipe = %name, allow_start = start, "选择共享代理管道");
         let open = || OpenOptions::new().read(true).write(true).open(&name);
         if Instant::now() >= deadline {
             return Err("共享 Xberg 代理连接期限已到".into());
         }
+        attempt += 1;
+        tracing::info!(
+            event = "xberg_broker_connect_attempt_started",
+            attempt, pipe = %name, "开始连接代理管道"
+        );
         match open() {
-            Ok(pipe) => return Ok(pipe),
-            Err(error) => last_error_code = error.raw_os_error(),
+            Ok(pipe) => {
+                tracing::info!(
+                    event = "xberg_broker_connect_attempt_completed",
+                    attempt,
+                    "代理管道连接成功"
+                );
+                return Ok(pipe);
+            }
+            Err(error) => {
+                last_error_code = error.raw_os_error();
+                if matches!(last_error_code, Some(2 | 231)) {
+                    tracing::info!(
+                        event = "xberg_broker_pipe_pending",
+                        attempt,
+                        error_code = last_error_code,
+                        "代理管道尚未就绪"
+                    );
+                } else {
+                    tracing::warn!(
+                        event = "xberg_broker_connect_attempt_failed",
+                        attempt,
+                        error_code = last_error_code,
+                        "代理管道连接失败"
+                    );
+                }
+            }
         }
         if start {
             background_allowed()?;
@@ -46,7 +78,8 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
             .map_or_else(|| std::env::current_exe().map_err(|e| e.to_string()), Ok)?;
             tracing::info!(
                 event = "xberg_broker_spawn_started",
-                executable = "JchTools",
+                executable = %executable.display(),
+                arguments = "--xberg-broker",
                 mode = "xberg_broker",
                 "开始启动共享代理候选进程"
             );
@@ -75,9 +108,37 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
         }
         loop {
             attempt = attempt.saturating_add(1);
+            tracing::info!(
+                event = "xberg_broker_connect_attempt_started",
+                attempt, pipe = %name, "开始连接代理管道"
+            );
             match open() {
-                Ok(pipe) => return Ok(pipe),
-                Err(error) => last_error_code = error.raw_os_error(),
+                Ok(pipe) => {
+                    tracing::info!(
+                        event = "xberg_broker_connect_attempt_completed",
+                        attempt,
+                        "代理管道连接成功"
+                    );
+                    return Ok(pipe);
+                }
+                Err(error) => {
+                    last_error_code = error.raw_os_error();
+                    if matches!(last_error_code, Some(2 | 231)) {
+                        tracing::info!(
+                            event = "xberg_broker_pipe_pending",
+                            attempt,
+                            error_code = last_error_code,
+                            "代理管道尚未就绪"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event = "xberg_broker_connect_attempt_failed",
+                            attempt,
+                            error_code = last_error_code,
+                            "代理管道连接失败"
+                        );
+                    }
+                }
             }
             tracing::debug!(
                 event = "xberg_broker_connect_retry",
@@ -93,7 +154,7 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
         }
     })();
     if result.is_ok() {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_broker_connect_completed",
             attempt,
             elapsed_ms = logging::elapsed_ms(started),
@@ -188,15 +249,23 @@ fn exchange_with_submission(
     let started = Instant::now();
     let mut stage = "io_deadline";
     let peer_pid = pipe_server_pid(&pipe);
-    tracing::debug!(event = "xberg_exchange_started", "共享代理消息交换开始");
+    let request_id = super::diagnostic_id(envelope["request"]["id"].as_str());
+    tracing::info!(
+        event = "xberg_exchange_started",
+        request_id,
+        attempt = 1,
+        peer_pid,
+        "共享代理消息交换开始"
+    );
     let result = (|| {
         // 截图原请求在取消后仍可能处于不可中断推理；读终态不能沿用请求期限。
         // 写入仍有界，终态由引擎响应、通信断裂或用户显式强退交付。
         let mut deadline = Some(IoDeadline::new(timeout)?);
         stage = "write";
         write_json(&mut pipe, envelope)?;
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_request_sent",
+            request_id,
             peer_pid,
             "共享代理请求消息已发送"
         );
@@ -207,8 +276,10 @@ fn exchange_with_submission(
             submitted,
             (envelope["request"]["command"] == "ocr_snapshot").then_some(&mut deadline),
         )?;
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_response_received",
+            request_id,
+            attempt = 1,
             peer_pid,
             broker_pid = response["jchtools_broker_pid"].as_u64(),
             engine_pid = response["jchtools_xberg_pid"].as_u64(),
@@ -219,6 +290,8 @@ fn exchange_with_submission(
     if result.is_err() {
         tracing::warn!(
             event = "xberg_exchange_failed",
+            request_id,
+            attempt = 1,
             peer_pid,
             stage,
             elapsed_ms = logging::elapsed_ms(started),
@@ -236,6 +309,7 @@ pub(super) fn log_response(
     peer_pid: Option<u32>,
 ) {
     let elapsed_ms = logging::elapsed_ms(started);
+    let request_id = super::diagnostic_id(response["id"].as_str());
     let broker_pid = response["jchtools_broker_pid"].as_u64();
     let engine_pid = response["jchtools_xberg_pid"].as_u64();
     let accepted = response["accepted"].as_bool();
@@ -246,6 +320,8 @@ pub(super) fn log_response(
         tracing::warn!(
             event = "xberg_response_failed",
             side,
+            request_id,
+            attempt = 1,
             command,
             stage = "remote",
             error_kind = super::diagnostic_error_kind(response),
@@ -257,9 +333,11 @@ pub(super) fn log_response(
             "共享引擎返回失败结果，通信成功不代表业务成功"
         );
     } else if command == "keepalive" {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_response_completed",
             side,
+            request_id,
+            attempt = 1,
             command,
             peer_pid,
             broker_pid,
@@ -268,9 +346,11 @@ pub(super) fn log_response(
             "共享引擎保活完成"
         );
     } else {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_response_completed",
             side,
+            request_id,
+            attempt = 1,
             command,
             peer_pid,
             broker_pid,
@@ -301,8 +381,9 @@ pub(crate) fn request(
     let _entered = span.enter();
     let command = super::diagnostic_command(value["command"].as_str());
     if command == "keepalive" {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_client_request_started",
+            attempt = 1,
             parent_operation_id,
             request_id = id,
             command,
@@ -310,8 +391,9 @@ pub(crate) fn request(
             "客户端提交共享引擎请求"
         );
     } else {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_client_request_started",
+            attempt = 1,
             parent_operation_id,
             request_id = id,
             command,
@@ -326,6 +408,9 @@ pub(crate) fn request(
         tracing::warn!(
             event = "xberg_client_request_failed",
             stage = "transport_or_cancel",
+            request_id = id,
+            parent_operation_id,
+            attempt = 1,
             command,
             elapsed_ms = logging::elapsed_ms(started),
             "共享引擎客户端请求失败"

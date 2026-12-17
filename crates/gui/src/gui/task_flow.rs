@@ -345,12 +345,17 @@ pub(super) fn pick_directory(
     entered: &str,
     apply: impl FnOnce(&AppWindow, PathBuf),
 ) {
+    let request_id = jchtools_foundation::logging::new_operation_id();
+    tracing::info!(component = "gui", event = "directory_picker_started", operation_id = %request_id, request_id = %request_id, attempt = 1, title, entered, "打开目录选择器");
     let mut dialog = rfd::FileDialog::new().set_title(title);
     if let Some(start) = directory_dialog_start(entered) {
         dialog = dialog.set_directory(start);
     }
     if let Some(path) = dialog.pick_folder() {
+        tracing::info!(component = "gui", event = "directory_picker_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), "已选择目录");
         apply(ui, path);
+    } else {
+        tracing::info!(component = "gui", event = "directory_picker_cancelled", operation_id = %request_id, request_id = %request_id, attempt = 1, "目录选择已取消或对话框未返回路径");
     }
 }
 

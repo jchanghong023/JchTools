@@ -915,3 +915,41 @@ fn oversized_existing_history_blocks_without_destructive_migration() {
     assert!(open_appender(&directory, RetentionWait::Blocking).is_err());
     assert_eq!(std::fs::metadata(existing).unwrap().len(), FILE_LIMIT + 1);
 }
+
+#[test]
+fn p10_configuration_trace_keeps_identity_and_omits_credentials() {
+    if !in_child("logging::tests::p10_configuration_trace_keeps_identity_and_omits_credentials") {
+        return;
+    }
+    let temp = workspace();
+    let guard = init(temp.path()).unwrap();
+    let _ = environment_var("JCHTOOLS_FIXTURE_MISSING_VALUE");
+    let mut command = std::process::Command::new(r"C:\Users\Alice\tool.exe");
+    command.env("USERNAME", "Alice")
+        .env("HTTP_PROXY", "http://bob:private-key@server.internal:3128/path?code=secret-value")
+        .env("PRIVATE_CREDENTIAL", "hidden-credential")
+        .env_remove("HF_HOME");
+    child_environment(&command, "test-request");
+    let proxy = crate::system_proxy::SystemProxy::from_registry_values(
+        1, Some("proxy.internal:8080"), Some("*.local"));
+    assert_eq!(proxy.endpoint_for_url("https://host.local/query?secret-value"), None);
+    assert!(proxy.endpoint_for_url("https://bob:private-key@remote.internal/a").is_some());
+    drop(guard);
+    let captured = contents(&temp.path().join(LOG_DIR));
+    for expected in ["environment_read_started", "environment_read_completed", "missing",
+        "child_environment_configured", "test-request", "Alice", "server.internal:3128", "remove",
+        "proxy_selection_started", "proxy_selection_completed", "bypass", "host.local",
+        "remote.internal", "proxy.internal:8080"] {
+        assert!(captured.contains(expected), "缺少字段 {expected}");
+    }
+    for secret in ["private-key", "secret-value", "hidden-credential", "bob:"] {
+        assert!(!captured.contains(secret), "诊断日志泄露凭据");
+    }
+}
+
+#[test]
+fn endpoint_log_omits_credentials_and_signed_path() {
+    assert_eq!(safe_endpoint("https://user:pass@example.test/private-token?q=secret"), "https://example.test");
+    assert_eq!(safe_endpoint("invalid private value"), "[invalid_url]");
+    assert_eq!(safe_endpoint("socks5://[::1]:1080"), "socks5://[::1]:1080");
+}

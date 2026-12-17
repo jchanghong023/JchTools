@@ -53,6 +53,9 @@ fn run_value() -> Result<StoredAutostartValue, String> {
 }
 
 pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostartValue, String> {
+    let request_id = crate::logging::new_operation_id();
+    let started = std::time::Instant::now();
+    tracing::info!(component = "snap_autostart", event = "registry_read_started", operation_id = %request_id, request_id = %request_id, attempt = 1, root = "HKCU", subkey = registry_path, value_name = VALUE, view = "default", "读取开机启动项");
     let mut key: HKEY = std::ptr::null_mut();
     let path = protocol::wide(registry_path);
     let name = protocol::wide(VALUE);
@@ -66,10 +69,13 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
             &raw mut key,
         )
     };
+    tracing::info!(component = "snap_autostart", event = "registry_open_result", operation_id = %request_id, request_id = %request_id, attempt = 1, status = opened, "注册表打开结果");
     if opened == ERROR_FILE_NOT_FOUND {
+        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = opened, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
         return Ok(StoredAutostartValue::Absent);
     }
     if opened != ERROR_SUCCESS {
+        tracing::warn!(component = "snap_autostart", event = "registry_read_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = opened, elapsed_ms = started.elapsed().as_millis() as u64);
         return Err("无法读取当前用户开机启动项".into());
     }
     let mut ty = 0u32;
@@ -85,17 +91,21 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
             &raw mut size,
         )
     };
+    tracing::info!(component = "snap_autostart", event = "registry_query_metadata", operation_id = %request_id, request_id = %request_id, attempt = 1, status = code, value_type = ty, size, "注册表值元数据");
     if code == ERROR_FILE_NOT_FOUND {
+        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
         // SAFETY: key 由上文打开，本分支关闭后不再使用。
         unsafe { RegCloseKey(key) };
         return Ok(StoredAutostartValue::Absent);
     }
     if code != ERROR_SUCCESS {
+        tracing::warn!(component = "snap_autostart", event = "registry_read_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, elapsed_ms = started.elapsed().as_millis() as u64);
         // SAFETY: 同上，key 仅在此关闭一次。
         unsafe { RegCloseKey(key) };
         return Err("开机启动项类型无效".into());
     }
     if ty != REG_SZ || size > 32768 {
+        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, outcome = "invalid", value_type = ty, size, elapsed_ms = started.elapsed().as_millis() as u64);
         // O-15：已存在但类型/大小无效的值只报告损坏，读取不改写，
         // 也不阻止托盘与热键启动；真实注册表查询失败仍由上方报错。
         // SAFETY: key 由上文打开，本分支关闭后不再使用。
@@ -117,6 +127,7 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
     // SAFETY: 第二次查询结束（无论成败）即关闭 key，与原实现一致。
     unsafe { RegCloseKey(key) };
     if status != ERROR_SUCCESS {
+        tracing::warn!(component = "snap_autostart", event = "registry_read_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, elapsed_ms = started.elapsed().as_millis() as u64);
         return Err("无法读取当前用户开机启动项".into());
     }
     let units = data
@@ -126,9 +137,17 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
         .map(|pair| u16::from_le_bytes(*pair))
         .take_while(|unit| *unit != 0)
         .collect::<Vec<_>>();
-    Ok(StoredAutostartValue::Command(String::from_utf16_lossy(
-        &units,
-    )))
+    let command = String::from_utf16_lossy(&units);
+    let parsed_path = std::env::current_exe().ok().and_then(|exe| {
+        let base = exe.file_name()?.to_str()?;
+        parse_autostart_command(&command, base)
+    });
+    if let Some(path) = parsed_path {
+        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "success", path = %path.display(), elapsed_ms = started.elapsed().as_millis() as u64);
+    } else {
+        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "invalid", elapsed_ms = started.elapsed().as_millis() as u64);
+    }
+    Ok(StoredAutostartValue::Command(command))
 }
 pub(super) fn set_autostart(enabled: bool) -> Result<(), String> {
     set_autostart_value(&autostart_registry_path()?, enabled)
@@ -144,6 +163,9 @@ pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<
     if command.contains('\0') {
         return Err("开机启动路径无效".into());
     }
+    let request_id = crate::logging::new_operation_id();
+    let started = std::time::Instant::now();
+    tracing::info!(component = "snap_autostart", event = "registry_update_started", operation_id = %request_id, request_id = %request_id, attempt = 1, root = "HKCU", subkey = registry_path, value_name = VALUE, view = "default", enabled, "更新开机启动项");
     let value = if enabled {
         let bytes = protocol::wide(&command);
         let length = bytes
@@ -160,7 +182,7 @@ pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<
     let name = protocol::wide(VALUE);
     // Windows Run 项仅修改本功能的值，不动其他应用。
     // SAFETY: HKCU 预定义键与 NUL 结尾宽字符串；key 出参指向本栈变量，由本函数关闭。
-    if unsafe {
+    let open_status = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
             path.as_ptr(),
@@ -172,8 +194,9 @@ pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<
             &raw mut key,
             std::ptr::null_mut(),
         )
-    } != ERROR_SUCCESS
-    {
+    };
+    if open_status != ERROR_SUCCESS {
+        tracing::warn!(component = "snap_autostart", event = "registry_update_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = open_status, elapsed_ms = started.elapsed().as_millis() as u64, "注册表打开失败");
         return Err("无法打开当前用户开机启动项".into());
     }
     let status = if let Some((bytes, length)) = value.as_ref() {
@@ -200,8 +223,10 @@ pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<
     // SAFETY: 写入/删除已完成，key 关闭后不再使用。
     unsafe { RegCloseKey(key) };
     if status != ERROR_SUCCESS {
+        tracing::warn!(component = "snap_autostart", event = "registry_update_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = if enabled { "write" } else { "delete" }, status, enabled, elapsed_ms = started.elapsed().as_millis() as u64, "注册表更新失败");
         return Err("开机启动设置更新失败".into());
     }
+    tracing::info!(component = "snap_autostart", event = "registry_update_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = if enabled { "write" } else { "delete" }, status, enabled, verified = false, elapsed_ms = started.elapsed().as_millis() as u64, "注册表更新已返回，未验证生效");
     Ok(())
 }
 pub(super) fn autostart_enabled() -> bool {

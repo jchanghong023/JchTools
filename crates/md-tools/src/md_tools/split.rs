@@ -234,11 +234,11 @@ fn split_task(
     let mut start = 0u64;
     *stage = "split_parts";
     for (index, end) in plan.bounds.iter().enumerate() {
-        let item_span = tracing::info_span!("md_split_item", item_index = index + 1);
+        let item_span = tracing::info_span!("md_split_item", item_index = index + 1, input = %input.display(), target = %out_dir.join(&names[index]).display());
         let _item_entered = item_span.enter();
         let item_started = std::time::Instant::now();
         let mut item_stage = "callback";
-        tracing::debug!(
+        tracing::info!(
             event = "md_split_item_started",
             bytes = end.saturating_sub(start),
             "MD分片开始"
@@ -284,7 +284,17 @@ fn split_task(
                     .with_context(|| format!("写分片失败（磁盘可能已满）：{}", path.display()))?;
                 drop(out);
                 item_stage = "output_commit";
-                std::fs::rename(&temp_path, &path).with_context(|| {
+                tracing::info!(event = "md_output_commit_started", source = %temp_path.display(), target = %path.display(), "开始发布分片");
+                let committed = std::fs::rename(&temp_path, &path);
+                match &committed {
+                    Ok(()) => {
+                        tracing::info!(event = "md_output_commit_completed", source = %temp_path.display(), target = %path.display(), "分片已发布")
+                    }
+                    Err(error) => {
+                        tracing::error!(event = "md_output_commit_failed", source = %temp_path.display(), target = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "分片发布失败")
+                    }
+                }
+                committed.with_context(|| {
                     format!(
                         "分片落盘失败（{} → {}）：目标可能被占用或权限不足，已清理临时文件",
                         temp_path.display(),
@@ -296,7 +306,7 @@ fn split_task(
                 if let Err(cleanup) = std::fs::remove_file(&temp_path) {
                     tracing::warn!(
                         event = "md_cleanup_failed",
-                        stage = "split_rollback",
+                        stage = "split_rollback", path = %temp_path.display(),
                         error_type = "io",
                         error_code = cleanup.raw_os_error(),
                         "MD拆分未完成临时文件清理失败"

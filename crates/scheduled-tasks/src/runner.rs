@@ -251,6 +251,8 @@ pub(crate) fn execute(start: Start, shutdown: &AtomicBool) {
 
 pub(crate) struct Execution {
     child: Child,
+    request_id: String,
+    task_id: i64,
     #[cfg(windows)]
     job: jchtools_file_core::process::ProcessTreeJob,
     output: Output,
@@ -308,6 +310,8 @@ impl Execution {
 
     fn launch(task: &Task, prepare_directory: bool, run_id: i64, started: i64) -> Result<Self, ()> {
         let began = Instant::now();
+        let request_id = jchtools_foundation::logging::new_operation_id();
+        tracing::info!(event = "scheduled_run_attempt_started", task_id = task.id, run_id, %request_id, attempt = 1, shell = %task.shell, working_directory = %task.working_directory, environment_override_count = task.environment.len(), timeout_seconds = ?task.timeout_seconds, "定时任务执行开始");
         #[cfg(not(windows))]
         let _ = started;
         let fail = |category| {
@@ -315,6 +319,8 @@ impl Execution {
                 event = "scheduled_run_launch_failed",
                 task_id = task.id,
                 run_id,
+                %request_id,
+                attempt = 1,
                 category,
                 "定时任务启动失败"
             );
@@ -322,11 +328,29 @@ impl Execution {
         let mut command = command(task, prepare_directory)
             .inspect_err(|category| fail(*category))
             .map_err(|_| ())?;
+        jchtools_foundation::logging::child_environment(&command, &request_id);
+        tracing::info!(event = "scheduled_run_process_started", task_id = task.id, %request_id, run_id, attempt = 1, executable = %command.get_program().to_string_lossy(), working_directory = %task.working_directory, "开始创建定时任务进程");
         #[cfg(windows)]
         let spawned = jchtools_file_core::process::spawn_suspended(&mut command);
         #[cfg(not(windows))]
         let spawned = command.spawn();
-        let mut child = spawned.map_err(|_| fail("spawn"))?;
+        let mut child = spawned.map_err(|error| {
+            #[cfg(windows)]
+            let cause = error.downcast_ref::<std::io::Error>();
+            #[cfg(not(windows))]
+            let cause = Some(&error);
+            tracing::error!(event = "scheduled_run_process_spawn_failed", task_id = task.id, %request_id, run_id, attempt = 1, error_kind = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "创建定时任务进程失败");
+            fail("spawn")
+        })?;
+        tracing::info!(
+            event = "scheduled_run_process_spawned",
+            task_id = task.id,
+            %request_id,
+            run_id,
+            attempt = 1,
+            peer_pid = child.id(),
+            "定时任务进程已创建"
+        );
         #[cfg(windows)]
         let job = jchtools_file_core::process::attach_job_or_reap(&mut child, false)
             .map_err(|_| fail("job"))?;
@@ -350,6 +374,8 @@ impl Execution {
         ];
         Ok(Self {
             child,
+            request_id,
+            task_id: task.id,
             #[cfg(windows)]
             job,
             output: Output { tail, failed },
@@ -367,7 +393,9 @@ impl Execution {
     /// 仅查询内核状态，不读写数据库，可在推进计划的事务中判定归属。
     pub(crate) fn active(&mut self) -> std::io::Result<bool> {
         if self.exit.is_none() {
-            self.exit = self.child.try_wait()?;
+            self.exit = self.child.try_wait().inspect_err(|error| {
+                tracing::error!(event = "scheduled_run_process_wait_failed", task_id = self.task_id, request_id = %self.request_id, attempt = 1, peer_pid = self.child.id(), error_kind = ?error.kind(), error_code = error.raw_os_error(), "查询定时任务进程失败");
+            })?;
         }
         #[cfg(windows)]
         let remaining = self.job.active_processes()? != 0;
@@ -429,6 +457,7 @@ impl Execution {
 
     pub(crate) fn finish(mut self, outcome: &'static str) -> (bool, Option<Completion>) {
         if !outcome.is_empty() {
+            tracing::info!(event = "scheduled_run_stop_started", task_id = self.task_id, request_id = %self.request_id, attempt = 1, peer_pid = self.child.id(), outcome, elapsed_ms = jchtools_foundation::logging::elapsed_ms(self.began), "开始终止定时任务进程");
             #[cfg(windows)]
             if self.job.terminate().is_ok() {
                 while self.job.active_processes().is_ok_and(|count| count != 0) {
@@ -439,7 +468,9 @@ impl Execution {
                 drop(self.job);
             }
             #[cfg(not(windows))]
-            let _ = self.child.kill();
+            if let Err(error) = self.child.kill() {
+                tracing::warn!(event = "scheduled_run_stop_failed", task_id = self.task_id, request_id = %self.request_id, attempt = 1, peer_pid = self.child.id(), error_kind = ?error.kind(), error_code = error.raw_os_error(), "终止定时任务进程失败");
+            }
             if self.exit.is_none() {
                 self.exit = self.child.wait().ok();
             }
@@ -457,6 +488,7 @@ impl Execution {
         } else {
             "成功"
         };
+        tracing::info!(event = "scheduled_run_process_finished", task_id = self.task_id, request_id = %self.request_id, attempt = 1, peer_pid = self.child.id(), exit_code = ?self.exit.and_then(|status| status.code()), outcome = result, elapsed_ms = jchtools_foundation::logging::elapsed_ms(self.began), "定时任务进程结束");
         let completion = self.history.map(|mut history| {
             // 捕获线程已完成，落盘包括命令退出前的尾部。
             history.flush(&self.output);
@@ -547,7 +579,7 @@ fn command(task: &Task, prepare_directory: bool) -> Result<Command, &'static str
         command.env("NoDefaultCurrentDirectoryInExePath", "1");
     }
     if safe_lookup {
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = jchtools_foundation::logging::environment_var("PATH").unwrap_or_default();
         let trusted =
             std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
                 .map_err(|_| "search_path")?;

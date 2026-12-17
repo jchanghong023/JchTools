@@ -83,8 +83,10 @@ pub fn convert_cancelable(
     let _entered = span.enter();
     let started = std::time::Instant::now();
     let mut stage = "input";
-    tracing::debug!(
+    tracing::info!(
         event = "document_conversion_started",
+        input_path = %path.display(),
+        runtime_dir = %runtime_dir.display(),
         timeout_ms = u64::try_from(deadline.remaining().as_millis()).unwrap_or(u64::MAX),
         "文档转换开始"
     );
@@ -121,7 +123,7 @@ pub fn convert_cancelable(
     })();
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     if let Ok(document) = &result {
-        tracing::debug!(
+        tracing::info!(
             event = "document_conversion_completed",
             elapsed_ms,
             markdown_bytes = document.markdown.len(),

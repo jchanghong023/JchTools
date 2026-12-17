@@ -324,7 +324,14 @@ fn send_action(ui: &AppWindow, observer: &ScheduledObserver, command: Command) {
             Command::Run(id) => scheduled::ensure_started().and_then(|()| scheduled::run_now(id)),
             Command::Stop(id) => scheduled::stop_run(id),
             Command::Export(path, text) => {
-                std::fs::write(path, text).map_err(|error| format!("导出日志失败：{error}"))
+                let request_id = jchtools_foundation::logging::new_operation_id();
+                tracing::info!(component = "scheduled_tasks_gui", event = "log_export_started", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), bytes = text.len(), "开始导出任务日志");
+                std::fs::write(&path, text).map(|()| {
+                    tracing::info!(component = "scheduled_tasks_gui", event = "log_export_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, "任务日志已导出");
+                }).map_err(|error| {
+                    tracing::error!(component = "scheduled_tasks_gui", event = "log_export_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, error_type = ?error.kind(), error_code = ?error.raw_os_error(), "任务日志导出失败");
+                    format!("导出日志失败：{error}")
+                })
             }
         };
         let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -549,12 +556,16 @@ pub(super) fn wire_scheduled_tasks(ui: &AppWindow) -> Rc<ScheduledObserver> {
                     .set_title("导出执行日志")
                     .set_file_name("scheduled-task-log.txt")
                     .add_filter("文本文件", &["txt"]);
-                if let Some(start) =
-                    super::task_flow::directory_dialog_start(ui.get_scheduled_directory().as_str())
-                {
+                let start =
+                    super::task_flow::directory_dialog_start(ui.get_scheduled_directory().as_str());
+                if let Some(start) = &start {
                     dialog = dialog.set_directory(start);
                 }
-                if let Some(path) = dialog.save_file() {
+                if let Some(path) =
+                    super::logged_file_dialog("导出执行日志", start.as_deref(), || {
+                        dialog.save_file()
+                    })
+                {
                     dispatch(
                         &ui,
                         Command::Export(path, ui.get_scheduled_log_text().to_string()),

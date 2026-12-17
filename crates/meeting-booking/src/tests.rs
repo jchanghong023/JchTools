@@ -223,8 +223,25 @@ fn mb07_history_and_crash_recovery() -> Result<(), String> {
     })
 }
 
+// 独立进程避免其他并行测试先注册无订阅者的调用点，导致首条事件未被捕获。
+fn capture_child(test_name: &str) -> std::io::Result<bool> {
+    const MARKER: &str = "JCHTOOLS_TEST_MEETING_LOG_CHILD";
+    if std::env::var(MARKER).as_deref() == Ok(test_name) {
+        return Ok(true);
+    }
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test_name, "--nocapture"])
+        .env(MARKER, test_name)
+        .status()?;
+    assert!(status.success(), "会议日志隔离测试失败");
+    Ok(false)
+}
+
 #[test]
 fn mb06_redirect_failure_logs_reason_without_credentials() -> std::io::Result<()> {
+    if !capture_child("tests::mb06_redirect_failure_logs_reason_without_credentials")? {
+        return Ok(());
+    }
     let log = tempfile::NamedTempFile::new()?;
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
@@ -238,7 +255,9 @@ fn mb06_redirect_failure_logs_reason_without_credentials() -> std::io::Result<()
                 response(200, json!({"statusCode":0})),
                 Response {
                     status: 302,
-                    headers: "Location: https://private.invalid/path?code=private-code".into(),
+                    headers:
+                        "Location: https://private.invalid/private-path-secret?code=private-code"
+                            .into(),
                     body: Value::Null,
                 },
             ]),
@@ -257,6 +276,96 @@ fn mb06_redirect_failure_logs_reason_without_credentials() -> std::io::Result<()
     assert!(text.contains("last_status=302"));
     assert!(text.contains("sso_redirect"));
     assert!(text.contains("origin_denied"));
-    assert!(!text.contains("private"));
+    assert!(text.contains("private-account"));
+    assert!(text.contains("operation_id"));
+    assert!(text.contains("request_id"));
+    assert!(text.contains("meeting_request_started"));
+    assert!(!text.contains("private-password"));
+    assert!(!text.contains("private-code"));
+    assert!(!text.contains("private-path-secret"));
+    assert!(text.contains("private.invalid"));
+    assert!(text.contains("path_class"));
+    Ok(())
+}
+
+#[test]
+fn mb06_login_success_logs_correlation_without_secrets() -> std::io::Result<()> {
+    if !capture_child("tests::mb06_login_success_logs_correlation_without_secrets")? {
+        return Ok(());
+    }
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(std::sync::Mutex::new(log.reopen()?))
+        .finish();
+    let calls = Calls::default();
+    let mut client = session(vec![], &calls);
+    assert_eq!(
+        tracing::subscriber::with_default(subscriber, || client.login(&|| false)),
+        Ok(())
+    );
+    let text = std::fs::read_to_string(log.path())?;
+    for expected in [
+        "meeting_login_started",
+        "meeting_login_succeeded",
+        "sample",
+        "operation_id",
+        "request_id",
+        "sso_redirect",
+        "sso_callback",
+        "session_token",
+        "meeting_redirect",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    for secret in ["dummy", "code=demo", "X-XSRF-TOKEN", "first"] {
+        assert!(!text.contains(secret), "leaked {secret}");
+    }
+    assert_eq!(text.matches("meeting_request_started").count(), 5);
+    assert_eq!(text.matches("event=\"meeting_request\"").count(), 5);
+    Ok(())
+}
+
+#[test]
+fn mb06_retry_identifies_both_attempts_without_query_body() -> std::io::Result<()> {
+    if !capture_child("tests::mb06_retry_identifies_both_attempts_without_query_body")? {
+        return Ok(());
+    }
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(log.reopen()?))
+        .finish();
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            response(401, Value::Null),
+            response(200, json!({"token":"replacement-secret"})),
+            response(200, json!({"rooms":[], "totalSize":0})),
+        ],
+        &calls,
+    );
+    let result = tracing::subscriber::with_default(subscriber, || {
+        client.search("private-input", 4, &|| false)
+    });
+    assert!(result.is_ok());
+    let text = std::fs::read_to_string(log.path())?;
+    let requests: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("rooms:search") && line.contains("meeting_request_started"))
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("attempt=1"));
+    assert!(requests[1].contains("attempt=2"));
+    let ids: Vec<_> = requests
+        .iter()
+        .filter_map(|line| line.split_once("request_id="))
+        .filter_map(|(_, tail)| tail.split_whitespace().next())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    assert!(!text.contains("replacement-secret") && !text.contains("private-input"));
     Ok(())
 }

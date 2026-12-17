@@ -24,6 +24,26 @@ pub(super) fn selected_level(value: Option<&str>) -> LevelFilter {
     }
 }
 
+// 启动阈值必须在安装订阅者前读取，安装后记录本次快照，避免再次查询。
+fn log_level_source(configured: &Result<String, std::env::VarError>, level: LevelFilter) {
+    let state = match configured {
+        Err(std::env::VarError::NotPresent) => "missing",
+        Err(std::env::VarError::NotUnicode(_)) => "non_unicode",
+        Ok(value) if value.is_empty() => "empty",
+        Ok(value)
+            if matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "error" | "warning" | "info" | "debug"
+            ) =>
+        {
+            "configured"
+        }
+        Ok(_) => "invalid",
+    };
+    tracing::info!(event = "log_level_selected", variable = "JCH_LOG_LEVEL", scope = "process", state,
+        effective = %level, "已应用本次进程日志级别");
+}
+
 fn install_subscriber(
     writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
     dropped: ErrorCounter,
@@ -101,7 +121,8 @@ pub fn init(state_dir: &Path) -> Option<Guard> {
         writer
     });
     let dropped = writer.error_counter();
-    let level = selected_level(std::env::var("JCH_LOG_LEVEL").ok().as_deref());
+    let configured = std::env::var("JCH_LOG_LEVEL");
+    let level = selected_level(configured.as_deref().ok());
     install_subscriber(
         writer,
         dropped.clone(),
@@ -111,6 +132,7 @@ pub fn init(state_dir: &Path) -> Option<Guard> {
     )?;
     let mode = build_mode();
     tracing::info!(component = "logging", event = "application_started", application = "JchTools", role = detect_role(), version = env!("CARGO_PKG_VERSION"), log_file = %file_path.display(), %level, mode, debug_assertions = cfg!(debug_assertions), elapsed_ms = elapsed_ms(started), "应用诊断日志已启动");
+    log_level_source(&configured, level);
     if let Some(error) = fallback_error {
         tracing::warn!(component = "logging", event = "diagnostic_directory_fallback", stage = "primary", error_type = ?error.kind(), error_code = error.raw_os_error(), "主日志目录不可写，已使用用户级备用目录");
     }
@@ -152,10 +174,12 @@ impl Drop for GuiGuard {
 /// 仅接入内存队列和 panic hook。目录覆盖值或默认目录只在后台 writer 打开文件时使用。
 pub fn init_gui(override_dir: Option<PathBuf>) -> Option<GuiGuard> {
     let started = Instant::now();
-    let level = selected_level(std::env::var("JCH_LOG_LEVEL").ok().as_deref());
+    let configured = std::env::var("JCH_LOG_LEVEL");
+    let level = selected_level(configured.as_deref().ok());
     let ready = Arc::new(OnceLock::new());
-    let directory =
-        LazyLock::new(move || override_dir.or_else(|| crate::xberg_settings::state_dir().ok()));
+    let directory = LazyLock::new(move || {
+        override_dir.or_else(|| crate::xberg_settings::state_dir_for_logging().ok())
+    });
     #[cfg(feature = "perf-tracing")]
     let directory = Arc::new(directory);
     let startup = GuiStartup::new(started, level);
@@ -187,6 +211,7 @@ pub fn init_gui(override_dir: Option<PathBuf>) -> Option<GuiGuard> {
         #[cfg(feature = "perf-tracing")]
         perf_writer,
     )?;
+    log_level_source(&configured, level);
     // 即使日志阈值抑制所有启动事件，也要唤醒诊断 writer 并尝试主目录/回退。
     let write_result = writer.write(&[]);
     debug_assert!(matches!(write_result, Ok(0)));

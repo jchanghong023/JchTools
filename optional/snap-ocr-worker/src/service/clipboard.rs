@@ -71,7 +71,7 @@ impl Drop for ClipboardOwner {
 )]
 pub(super) fn copy_text(text: &str) -> Result<(), String> {
     let started = Instant::now();
-    tracing::debug!(
+    tracing::info!(
         component = "snap_ocr",
         event = "ocr_copy_started",
         text_bytes = text.len(),
@@ -158,7 +158,7 @@ pub(super) fn copy_text(text: &str) -> Result<(), String> {
         );
         return Err("复制到剪贴板失败".into());
     }
-    tracing::debug!(
+    tracing::info!(
         component = "snap_ocr",
         event = "ocr_copy_completed",
         result = "copied",
@@ -280,6 +280,36 @@ fn prepare_dib(image: &crate::image_copy::CompressedImage) -> Result<ClipboardMe
 /// 同时发布最终 PNG 与对应 CF_DIB，支持只识别标准位图的普通图片粘贴端。
 /// 最多打开 5 次，相邻失败尝试间隔 20 ms；调用方必须在后台线程执行。
 pub(super) fn copy_png(
+    image: &crate::image_copy::CompressedImage,
+    expected_sequence: u32,
+    state: &Mutex<CopyState>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    tracing::info!(
+        component = "snap_ocr",
+        event = "ocr_image_copy_started",
+        "开始将截图写入剪贴板"
+    );
+    let result = copy_png_inner(image, expected_sequence, state);
+    match &result {
+        Ok(()) => tracing::info!(
+            component = "snap_ocr",
+            event = "ocr_image_copy_completed",
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            "截图已写入剪贴板"
+        ),
+        Err(_) => tracing::warn!(
+            component = "snap_ocr",
+            event = "ocr_image_copy_failed",
+            error_type = "clipboard_write",
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            "截图写入剪贴板未完成"
+        ),
+    }
+    result
+}
+
+fn copy_png_inner(
     image: &crate::image_copy::CompressedImage,
     expected_sequence: u32,
     state: &Mutex<CopyState>,

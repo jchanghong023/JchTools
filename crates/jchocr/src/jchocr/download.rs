@@ -71,10 +71,26 @@ fn proxy_connection_failed(error: &ureq::Error) -> bool {
     }
 }
 
+// 图片 URL 的路径可能包含签名或访问令牌，仅记录来源。
+fn url_origin(value: &str) -> String {
+    url::Url::parse(value)
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|_| "invalid".to_string())
+}
+
 fn http_request(
     url: &str,
     proxy: Option<&str>,
+    operation_id: &str,
+    request_id: &str,
+    attempt: u8,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let started = std::time::Instant::now();
+    tracing::info!(component = "jchocr", event = "image_http_request_started", operation_id, request_id, attempt,
+        method = "GET", target = %url_origin(url),
+        route = if proxy.is_some() { "proxy" } else { "direct" },
+        proxy = proxy.map(jchtools_foundation::logging::safe_endpoint),
+        timeout_seconds = 30, "图片 HTTP 请求开始");
     // HTTP 错误状态仍是有效响应：统一交给下载层判断状态码，避免错误枚举携带响应体。
     let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -85,7 +101,20 @@ fn http_request(
         .timeout_recv_body(Some(Duration::from_secs(30)));
     // ureq 3 的 config_builder 默认继承环境代理（Proxy::try_from_env）；
     // P-09 要求逐跳显式路由，无代理时必须显式清空，避免环境变量劫持"直连"。
-    let proxy = proxy.and_then(|value| ureq::Proxy::new(value).ok());
+    let proxy = proxy.and_then(|value| {
+        ureq::Proxy::new(value)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    event = "image_proxy_invalid",
+                    operation_id,
+                    request_id,
+                    attempt,
+                    decision = "direct",
+                    "代理地址解析失败，本次按现有策略直连"
+                );
+            })
+            .ok()
+    });
     // 下载 TLS 与共享资产下载统一锁定 ring 实现，不启用 aws-lc-rs。
     #[allow(deprecated)]
     let ring_provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -104,9 +133,34 @@ fn http_request(
             .chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default());
     let connector = ConnectionStage(connection).chain(RustlsConnector::default());
-    ureq::Agent::with_parts(config.build(), connector, DefaultResolver::default())
+    let result = ureq::Agent::with_parts(config.build(), connector, DefaultResolver::default())
         .get(url)
-        .call()
+        .call();
+    match &result {
+        Ok(response) => {
+            tracing::info!(
+                component = "jchocr",
+                event = "image_http_request_completed",
+                operation_id,
+                request_id,
+                attempt,
+                http_status = response.status().as_u16(),
+                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+                "图片 HTTP 响应已收到"
+            )
+        }
+        Err(error) => tracing::warn!(
+            component = "jchocr",
+            event = "image_http_request_failed",
+            operation_id,
+            request_id,
+            attempt,
+            proxy_connection_failed = proxy_connection_failed(error),
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "图片 HTTP 请求失败"
+        ),
+    }
+    result
 }
 
 fn image_download_over_budget(stage: &'static str) -> Failure {
@@ -121,111 +175,154 @@ fn image_download_over_budget(stage: &'static str) -> Failure {
 }
 
 pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
-    let proxy = jchtools_foundation::system_proxy::read();
-    for hop in 0..3 {
-        let endpoint = proxy.endpoint_for_url(&url);
-        let mut attempt = 1_u8;
-        let mut route = if endpoint.is_some() {
-            "proxy"
-        } else {
-            "direct"
-        };
-        tracing::info!(
-            component = "jchocr",
-            event = "image_download_started",
-            redirect_hop = hop,
-            target = "image_download",
-            attempt,
-            route,
-            "图片下载开始"
-        );
-        let response = match http_request(&url, endpoint.as_deref()) {
-            Err(error) if endpoint.is_some() && proxy_connection_failed(&error) => {
-                tracing::warn!(
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    let started = std::time::Instant::now();
+    let span = jchtools_foundation::logging::operation_span_with_id(
+        "jchocr",
+        "image_download",
+        &operation_id,
+    );
+    let _entered = span.enter();
+    let mut stage = "proxy_selection";
+    tracing::info!(component = "jchocr", event = "image_download_route_selection", stage, target = %url_origin(&url), "选择图片下载路由");
+    let result = (|| {
+        let proxy = jchtools_foundation::system_proxy::read();
+        for hop in 0..3 {
+            let request_id = jchtools_foundation::logging::new_operation_id();
+            let endpoint = proxy.endpoint_for_url(&url);
+            let mut attempt = 1_u8;
+            let mut route = if endpoint.is_some() {
+                "proxy"
+            } else {
+                "direct"
+            };
+            tracing::info!(
+                component = "jchocr",
+                event = "image_download_started",
+                redirect_hop = hop,
+                %request_id,
+                target = %url_origin(&url),
+                attempt,
+                route,
+                "图片下载开始"
+            );
+            stage = "http_request";
+            let response = match http_request(
+                &url,
+                endpoint.as_deref(),
+                &operation_id,
+                &request_id,
+                attempt,
+            ) {
+                Err(error) if endpoint.is_some() && proxy_connection_failed(&error) => {
+                    tracing::warn!(
+                        component = "jchocr",
+                        event = "image_download_direct_retry",
+                        target = "image_download",
+                        stage = "connect",
+                        %request_id,
+                        redirect_hop = hop,
+                        route,
+                        attempt,
+                        next_attempt = 2,
+                        "系统代理连接失败，直连重试一次"
+                    );
+                    attempt = 2;
+                    route = "direct";
+                    http_request(&url, None, &operation_id, &request_id, attempt)
+                }
+                result => result,
+            }
+            .map_err(|_| Failure::new(1, "network", "图片下载失败：网络连接错误"))?;
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                stage = "redirect_limit";
+                if hop == 2 {
+                    return Err(Failure::new(
+                        1,
+                        "network",
+                        "图片下载达到 HTTP 重定向次数上限",
+                    ));
+                }
+                stage = "redirect_location";
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| Failure::new(1, "network", "图片重定向缺少 Location 响应头"))?;
+                stage = "redirect_source";
+                let source = url::Url::parse(&url)
+                    .map_err(|_| Failure::new(1, "network", "图片重定向源地址无效"))?;
+                stage = "redirect_target";
+                let target = source
+                    .join(location)
+                    .map_err(|_| Failure::new(1, "network", "图片重定向目标地址无效"))?;
+                if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
+                    return Err(Failure::new(1, "network", "图片重定向仅接受 HTTP 或 HTTPS"));
+                }
+                tracing::info!(component = "jchocr", event = "image_download_redirect", %request_id, attempt, redirect_hop = hop, source = %url_origin(&url), target = %url_origin(target.as_str()), http_status = response.status().as_u16(), "图片下载跟随重定向");
+                url = target.to_string();
+                continue;
+            }
+            stage = "response_status";
+            if !(200..300).contains(&response.status().as_u16()) {
+                tracing::error!(
                     component = "jchocr",
-                    event = "image_download_direct_retry",
+                    event = "image_download_failed",
                     target = "image_download",
-                    stage = "connect",
+                    stage = "response_status",
+                    %request_id,
+                    http_status = response.status().as_u16(),
                     redirect_hop = hop,
                     route,
                     attempt,
-                    next_attempt = 2,
-                    "系统代理连接失败，直连重试一次"
+                    "图片下载返回失败状态"
                 );
-                attempt = 2;
-                route = "direct";
-                http_request(&url, None)
-            }
-            result => result,
-        }
-        .map_err(|_| Failure::new(1, "network", "图片下载失败：网络连接错误"))?;
-        if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            if hop == 2 {
                 return Err(Failure::new(
                     1,
                     "network",
-                    "图片下载达到 HTTP 重定向次数上限",
+                    format!("图片下载失败：HTTP {}", response.status().as_u16()),
                 ));
             }
-            let location = response
+            stage = "content_length";
+            if response
                 .headers()
-                .get("location")
+                .get("content-length")
                 .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| Failure::new(1, "network", "图片重定向缺少 Location 响应头"))?;
-            let source = url::Url::parse(&url)
-                .map_err(|_| Failure::new(1, "network", "图片重定向源地址无效"))?;
-            let target = source
-                .join(location)
-                .map_err(|_| Failure::new(1, "network", "图片重定向目标地址无效"))?;
-            if !matches!(target.scheme(), "http" | "https") || target.host_str().is_none() {
-                return Err(Failure::new(1, "network", "图片重定向仅接受 HTTP 或 HTTPS"));
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .is_some_and(|length| length > MAX_DOWNLOADED_IMAGE_BYTES)
+            {
+                return Err(image_download_over_budget("content_length"));
             }
-            url = target.to_string();
-            continue;
-        }
-        if !(200..300).contains(&response.status().as_u16()) {
-            tracing::error!(
+            stage = "body_read";
+            let mut bytes = Vec::new();
+            response
+                .into_body()
+                .into_reader()
+                .take(MAX_DOWNLOADED_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| Failure::new(1, "network", "无法读取下载的图片"))?;
+            if bytes.len() as u64 > MAX_DOWNLOADED_IMAGE_BYTES {
+                return Err(image_download_over_budget("body"));
+            }
+            tracing::info!(
                 component = "jchocr",
-                event = "image_download_failed",
-                target = "image_download",
-                stage = "response_status",
-                http_status = response.status().as_u16(),
-                redirect_hop = hop,
-                route,
-                attempt,
-                "图片下载返回失败状态"
+                event = "image_download_completed",
+                %request_id, attempt, redirect_hop = hop, bytes = bytes.len(),
+                "图片下载完成"
             );
-            return Err(Failure::new(
-                1,
-                "network",
-                format!("图片下载失败：HTTP {}", response.status().as_u16()),
-            ));
+            return Ok(bytes);
         }
-        if response
-            .headers()
-            .get("content-length")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .is_some_and(|length| length > MAX_DOWNLOADED_IMAGE_BYTES)
-        {
-            return Err(image_download_over_budget("content_length"));
-        }
-        let mut bytes = Vec::new();
-        response
-            .into_body()
-            .into_reader()
-            .take(MAX_DOWNLOADED_IMAGE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Failure::new(1, "network", "无法读取下载的图片"))?;
-        if bytes.len() as u64 > MAX_DOWNLOADED_IMAGE_BYTES {
-            return Err(image_download_over_budget("body"));
-        }
-        tracing::info!(
+        unreachable!("最后一跳必然结束重定向循环")
+    })();
+    if let Err(error) = &result {
+        tracing::warn!(
             component = "jchocr",
-            event = "image_download_completed",
-            "图片下载完成"
+            event = "image_download_failed",
+            stage,
+            error_kind = error.kind,
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "图片下载未完成"
         );
-        return Ok(bytes);
     }
-    unreachable!("最后一跳必然结束重定向循环")
+    result
 }

@@ -64,9 +64,18 @@ pub(super) fn call(
     emit: &mut dyn FnMut(Event) -> bool,
     cancel: &dyn Fn() -> bool,
 ) -> (Sample, Option<Fault>) {
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    let span =
+        jchtools_foundation::logging::operation_span_with_id("codeagent", "gateway", &operation_id);
+    let _entered = span.enter();
     tracing::info!(
         component = "codeagent",
         event = "codeagent_gateway_started",
+        host = HOST,
+        port = PORT,
+        path = PATH,
+        method = "POST",
+        model = body["model"].as_str().unwrap_or(""),
         "开始连接上游网关"
     );
     let mut result = Call {
@@ -84,6 +93,14 @@ pub(super) fn call(
             elapsed_ms = milliseconds(result.started.elapsed()),
             first_ms = result.sample.first_ms,
             "网关响应完成"
+        );
+    }
+    if let Err(fault) = status {
+        tracing::warn!(
+            event = "codeagent_gateway_result_failed",
+            ?fault,
+            elapsed_ms = milliseconds(result.started.elapsed()),
+            "网关调用结束"
         );
     }
     result.sample.cancelled = status == Err(Fault::Cancelled);

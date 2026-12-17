@@ -85,24 +85,58 @@ impl SystemProxy {
     /// `None`（直连）。https 目标优先 `https=`，其次 `socks=`，再次 `http=`；
     /// http 目标优先 `http=`，其次 `socks=`，再次 `https=`。
     pub fn endpoint_for_url(&self, url: &str) -> Option<String> {
-        if !self.is_enabled() {
-            return None;
-        }
-        let (scheme, host) = split_scheme_host(url)?;
-        if self.bypass.iter().any(|rule| rule_matches(rule, &host)) {
-            return None;
-        }
-        if scheme == "https" {
-            self.https
-                .clone()
-                .or_else(|| self.socks.clone())
-                .or_else(|| self.http.clone())
-        } else {
-            self.http
-                .clone()
-                .or_else(|| self.socks.clone())
-                .or_else(|| self.https.clone())
-        }
+        let request_id = crate::logging::new_operation_id();
+        let started = std::time::Instant::now();
+        let _scope = tracing::info_span!("proxy", operation_id = %request_id, %request_id, attempt = 1,
+            target = %crate::logging::proxy_authority(url), source = "HKCU", auto_discovery = "not_used").entered();
+        tracing::info!(
+            event = "proxy_selection_started",
+            enabled = self.is_enabled(),
+            "选择手动代理"
+        );
+        let target = split_scheme_host(url);
+        let matched = target
+            .as_ref()
+            .and_then(|(_, host)| self.bypass.iter().find(|rule| rule_matches(rule, host)));
+        let (reason, endpoint) = match target {
+            _ if !self.is_enabled() => ("disabled", None),
+            None => ("invalid_target", None),
+            Some(_) if matched.is_some() => ("bypass", None),
+            Some((scheme, _)) if scheme == "https" => (
+                "https_socks_http",
+                self.https
+                    .as_ref()
+                    .or(self.socks.as_ref())
+                    .or(self.http.as_ref()),
+            ),
+            Some(_) => (
+                "http_socks_https",
+                self.http
+                    .as_ref()
+                    .or(self.socks.as_ref())
+                    .or(self.https.as_ref()),
+            ),
+        };
+        let rule = matched.map(|entry| match entry {
+            BypassRule::Local => "<local>".to_owned(),
+            BypassRule::Pattern(value) | BypassRule::Exact(value) => {
+                crate::logging::proxy_authority(value)
+            }
+        });
+        tracing::info!(
+            event = "proxy_selection_completed",
+            reason,
+            rule,
+            route = if endpoint.is_some() {
+                "proxy"
+            } else {
+                "direct"
+            },
+            endpoint = endpoint.map(|value| crate::logging::proxy_authority(value)),
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            "系统代理候选选择完成"
+        );
+        endpoint.cloned()
     }
 }
 
@@ -110,10 +144,23 @@ impl SystemProxy {
 /// （P-07：仅支持 Windows，此分支只服务本地编译）。
 #[cfg(windows)]
 pub fn read() -> SystemProxy {
+    let _scope = crate::logging::operation_span("system_proxy", "read").entered();
     let enable = read_registry_dword("ProxyEnable").unwrap_or(0);
     let server = read_registry_string("ProxyServer");
     let override_list = read_registry_string("ProxyOverride");
-    SystemProxy::from_registry_values(enable, server.as_deref(), override_list.as_deref())
+    let result =
+        SystemProxy::from_registry_values(enable, server.as_deref(), override_list.as_deref());
+    tracing::info!(
+        event = "proxy_settings_loaded",
+        enable,
+        effective = result.is_enabled(),
+        http = result.http.as_deref().map(crate::logging::proxy_authority),
+        https = result.https.as_deref().map(crate::logging::proxy_authority),
+        socks = result.socks.as_deref().map(crate::logging::proxy_authority),
+        bypass_count = result.bypass.len(),
+        "已解析手动代理配置"
+    );
+    result
 }
 
 #[cfg(not(windows))]
@@ -257,9 +304,22 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 #[cfg(windows)]
+const INTERNET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+#[cfg(windows)]
+fn registry_scope(name: &str, kind: &str) -> tracing::span::EnteredSpan {
+    let scope = tracing::info_span!("proxy_registry", request_id = %crate::logging::new_operation_id(),
+        attempt = 1, root = "HKCU", subkey = INTERNET_KEY, view = "default", value_name = name, value_type = kind).entered();
+    tracing::info!(event = "registry_read_started", "读取系统代理设置");
+    scope
+}
+
+#[cfg(windows)]
 fn read_registry_dword(name: &str) -> Option<u32> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let path = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let _scope = registry_scope(name, "REG_DWORD");
+    let started = std::time::Instant::now();
+    let path = wide_null(INTERNET_KEY);
     let name = wide_null(name);
     let mut value: u32 = 0;
     let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(u32::MAX);
@@ -276,13 +336,18 @@ fn read_registry_dword(name: &str) -> Option<u32> {
             &raw mut size,
         )
     };
-    (status == 0).then_some(value)
+    let result = (status == 0).then_some(value);
+    registry_result("value", status, started, result.map(|v| v.to_string()));
+    result
 }
 
 #[cfg(windows)]
 fn read_registry_string(name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-    let path = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let is_server = name == "ProxyServer";
+    let _scope = registry_scope(name, "REG_SZ");
+    let started = std::time::Instant::now();
+    let path = wide_null(INTERNET_KEY);
     let name = wide_null(name);
     let mut size: u32 = 0;
     // SAFETY: path/name 是以 NUL 结尾的 UTF-16 缓冲区；size 为字节尺寸输出，
@@ -299,8 +364,15 @@ fn read_registry_string(name: &str) -> Option<String> {
         )
     };
     if status != 0 {
+        registry_result("size", status, started, None);
         return None;
     }
+    tracing::info!(
+        event = "registry_size_received",
+        size,
+        status,
+        "注册表值长度已返回"
+    );
     let mut buffer = vec![0_u16; (size as usize / 2).max(1)];
     // SAFETY: buffer 按探测到的尺寸分配，足以容纳 REG_SZ 输出；size 与缓冲区
     // 配套（字节数），调用期间指针均有效。
@@ -316,13 +388,64 @@ fn read_registry_string(name: &str) -> Option<String> {
         )
     };
     if status != 0 {
+        registry_result("value", status, started, None);
         return None;
     }
     let len = buffer
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(buffer.len());
-    Some(String::from_utf16_lossy(&buffer[..len]))
+    let value = String::from_utf16_lossy(&buffer[..len]);
+    let summary = value
+        .split(';')
+        .map(|entry| {
+            if is_server {
+                if let Some((scheme, address)) = entry.split_once('=') {
+                    if matches!(scheme.trim(), "http" | "https" | "socks") {
+                        return format!("{scheme}={}", crate::logging::proxy_authority(address));
+                    }
+                }
+            }
+            crate::logging::proxy_authority(entry)
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    registry_result(
+        "value",
+        status,
+        started,
+        Some(if value.is_empty() {
+            String::new()
+        } else {
+            summary
+        }),
+    );
+    Some(value)
+}
+
+#[cfg(windows)]
+fn registry_result(stage: &str, status: u32, started: std::time::Instant, value: Option<String>) {
+    let elapsed_ms = crate::logging::elapsed_ms(started);
+    if matches!(status, 0 | 2 | 3) {
+        tracing::info!(
+            event = "registry_read_completed",
+            stage,
+            status,
+            value,
+            elapsed_ms,
+            state = if status == 0 { "present" } else { "missing" },
+            "代理注册表读取结束"
+        );
+    } else {
+        tracing::warn!(
+            event = "registry_read_failed",
+            stage,
+            error_code = status,
+            elapsed_ms,
+            decision = "use_default",
+            "无法读取代理配置，使用缺省值"
+        );
+    }
 }
 
 #[cfg(windows)]

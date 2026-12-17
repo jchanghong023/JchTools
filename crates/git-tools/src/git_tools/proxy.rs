@@ -1,5 +1,6 @@
 //! G-17：只为 Git HTTP(S) 子进程提供系统代理缺省值，不写持久配置。
 use anyhow::Result;
+use jchtools_foundation::logging::safe_endpoint;
 use std::path::Path;
 
 use super::command::run_git_ok;
@@ -13,10 +14,12 @@ pub(super) fn environment(
     push: bool,
 ) -> Result<Option<(&'static str, String)>> {
     if remote == "." {
+        tracing::info!(event = "git_proxy_local", remote, "本地远端无需代理");
         return Ok(None);
     }
     let proxy = jchtools_foundation::system_proxy::read();
     if !proxy.is_enabled() {
+        tracing::info!(event = "git_proxy_disabled", "系统代理未启用");
         return Ok(None);
     }
     // remote get-url 由 Git 展开 insteadOf / pushInsteadOf，不能按配置原文选择例外表。
@@ -28,6 +31,7 @@ pub(super) fn environment(
     };
     let url = run_git_ok(git, root, args)?;
     let url = url.trim();
+    let target = safe_endpoint(url);
     let Some((scheme, _)) = url.split_once("://") else {
         return Ok(None);
     };
@@ -40,10 +44,12 @@ pub(super) fn environment(
     };
     if [variable, uppercase, "all_proxy", "ALL_PROXY"]
         .iter()
-        .any(|name| std::env::var_os(name).is_some())
+        .any(|name| jchtools_foundation::logging::environment_var(name).is_some())
     {
-        tracing::debug!(
+        tracing::info!(
             event = "git_proxy_inherited",
+            target,
+            variable,
             "Git 保留继承环境中的代理策略"
         );
         return Ok(None);
@@ -51,12 +57,14 @@ pub(super) fn environment(
     let endpoint = proxy.endpoint_for_url(url);
     if endpoint.is_some() {
         tracing::info!(
-            event = "git_system_proxy_default",
+            event = "git_system_proxy_default", target, variable, endpoint = %safe_endpoint(endpoint.as_deref().unwrap_or_default()),
             "已为 Git 提供 Windows 系统代理缺省值，Git 显式配置和环境绕过规则优先"
         );
     } else {
-        tracing::debug!(
+        tracing::info!(
             event = "git_system_proxy_bypassed",
+            target,
+            variable,
             "Git 目标命中系统代理例外表或没有可用端点，不补充代理"
         );
     }

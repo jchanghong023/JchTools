@@ -200,8 +200,28 @@ impl Task {
 }
 
 pub fn test_login(user: &str, password: &str, cancel: &dyn Fn() -> bool) -> Result<()> {
-    let (name, secret) = store::resolve(user, password)?;
-    let mut client = api::open(name, secret)?;
+    let _scope = jchtools_foundation::logging::operation_span("meeting", "test_login").entered();
+    tracing::info!(
+        event = "meeting_test_login_started",
+        account = user,
+        "测试会议登录"
+    );
+    let (name, secret) = store::resolve(user, password).inspect_err(|_| {
+        tracing::error!(
+            event = "meeting_test_login_failed",
+            stage = "resolve_account",
+            sent = false,
+            "无法取得本次登录凭据"
+        );
+    })?;
+    let mut client = api::open(name, secret).inspect_err(|_| {
+        tracing::error!(
+            event = "meeting_test_login_failed",
+            stage = "open_transport",
+            sent = false,
+            "无法创建会议服务连接"
+        );
+    })?;
     client.login(cancel).map_err(|e| e.text().into())
 }
 pub fn query(

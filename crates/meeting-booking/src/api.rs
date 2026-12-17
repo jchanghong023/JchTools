@@ -201,7 +201,47 @@ impl Client {
         auth: bool,
         cancel: &dyn Fn() -> bool,
     ) -> Reply<Response> {
+        self.send_attempt(
+            u,
+            body,
+            auth,
+            cancel,
+            &jchtools_foundation::logging::new_operation_id(),
+            1,
+        )
+    }
+    fn send_attempt(
+        &mut self,
+        u: &Url,
+        body: Option<Value>,
+        auth: bool,
+        cancel: &dyn Fn() -> bool,
+        request_id: &str,
+        attempt: u32,
+    ) -> Reply<Response> {
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let target = u.origin().ascii_serialization();
+        let route = match u.path() {
+            "/login1/rest/hwidcenter/login"
+            | "/sso/v1/loginenduser"
+            | "/sso/v3/auth/callbackCode/switch"
+            | "/meetingroom/"
+            | "/meetingroom"
+            | "/sso/v1/session/token"
+            | "/meetingroom/schedule/v1/rooms:search"
+            | "/meetingroom/schedule/v1/bookings" => u.path(),
+            _ => "redirect",
+        };
+        let _scope =
+            tracing::info_span!("meeting_request", %request_id, attempt, method, %target, route)
+                .entered();
         if !allowed(u) {
+            tracing::warn!(
+                event = "meeting_request_blocked",
+                stage = "origin",
+                sent = false,
+                "请求目标不允许"
+            );
             return Err(Error::Redirect);
         }
         let mut headers = String::from("Accept: application/json\r\n");
@@ -219,6 +259,12 @@ impl Client {
                 || !clean(&self.token)
                 || !clean(&self.xsrf)
             {
+                tracing::warn!(
+                    event = "meeting_request_blocked",
+                    stage = "auth_validation",
+                    sent = false,
+                    "会话校验失败"
+                );
                 return Err(Error::Protocol);
             }
             headers.push_str("Authorization: ");
@@ -229,13 +275,32 @@ impl Client {
         }
         let bytes = body.map(|v| v.to_string());
         if cancel() {
+            tracing::info!(event="meeting_request_cancelled", target=%u.origin().ascii_serialization(), decision="stop", "请求已取消");
             return Err(Error::Cancelled);
         }
         let started = std::time::Instant::now();
-        let r = self
+        tracing::info!(
+            event = "meeting_request_started",
+            request_bytes = bytes.as_ref().map_or(0, String::len),
+            timeout_ms = 30000,
+            "会议服务请求开始"
+        );
+        let r = match self
             .io
-            .request(u, &headers, bytes.as_deref().map(str::as_bytes))?;
-        tracing::info!(event="meeting_request",host=u.host_str().unwrap_or_default(),status=r.status,elapsed_ms=?started.elapsed().as_millis(),"会议服务响应");
+            .request(u, &headers, bytes.as_deref().map(str::as_bytes))
+        {
+            Ok(r) => r,
+            Err(error) => {
+                tracing::warn!(event="meeting_request_failed", error_type=?error, elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "会议服务请求失败");
+                return Err(error);
+            }
+        };
+        tracing::info!(
+            event = "meeting_request",
+            status = r.status,
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "会议服务响应"
+        );
         for cookie in r.values("Set-Cookie") {
             let mut parts = cookie.split(';');
             let Some(value) = parts
@@ -306,24 +371,47 @@ impl Client {
                 .values("Location")
                 .next()
                 .ok_or_else(|| trace.reject("missing_location"))?;
-            u = u.join(next).map_err(|_| trace.reject("invalid_location"))?;
+            let next_url = u.join(next).map_err(|_| trace.reject("invalid_location"))?;
+            let origin = next_url.origin().ascii_serialization();
+            let path_class = match (next_url.host_str(), next_url.path()) {
+                (Some("inner.welink.huawei.com"), "/meetingroom" | "/meetingroom/") => {
+                    "meetingroom"
+                }
+                (Some("inner.welink.huawei.com" | "login.inner.welink.huawei.com"), path)
+                    if path.starts_with("/sso/") =>
+                {
+                    "sso"
+                }
+                (Some("login.huawei.com"), path) if path.starts_with("/login1/") => "login",
+                (Some("login.huawei.com"), path) if path.starts_with("/oauth2/") => "oauth",
+                _ => "other",
+            };
+            tracing::info!(event="meeting_redirect", hop=trace.redirects+1, source=%u.origin().ascii_serialization(), status=r.status, destination_origin=%origin, path_class, "会议登录跳转");
+            u = next_url;
             trace.redirects += 1;
         }
         Err(trace.reject("redirect_limit"))
     }
     pub(crate) fn login(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
+        let operation_id = jchtools_foundation::logging::new_operation_id();
+        let span = tracing::info_span!("meeting_login", %operation_id);
+        let _entered = span.enter();
         let mut trace = LoginTrace {
             stage: "w3_login",
             ..LoginTrace::default()
         };
+        tracing::info!(event="meeting_login_started", account=%self.user, stage=trace.stage, "会议室登录开始");
         let result = self.login_inner(cancel, &mut trace);
         match result {
-            Ok(()) => tracing::info!(event = "meeting_login_succeeded", "会议室登录成功"),
+            Ok(()) => {
+                tracing::info!(event = "meeting_login_succeeded", account = %self.user, "会议室登录成功")
+            }
             Err(Error::Cancelled) => {
-                tracing::debug!(event = "meeting_login_cancelled", "会议室登录已取消");
+                tracing::info!(event = "meeting_login_cancelled", "会议室登录已取消");
             }
             Err(error) => tracing::error!(
                 event = "meeting_login_failed",
+                account = %self.user,
                 stage = trace.stage,
                 reason = trace.reason,
                 redirects = trace.redirects,
@@ -351,6 +439,11 @@ impl Client {
             return Err(Error::Auth);
         }
         trace.stage = "sso_redirect";
+        tracing::info!(
+            event = "meeting_login_stage",
+            stage = trace.stage,
+            "会议登录阶段"
+        );
         let mut url = parse(REDIRECT)?;
         url.query_pairs_mut().append_pair("redirect_uri", PAGE);
         let (landed, response) = self.follow(url, cancel, trace)?;
@@ -371,6 +464,11 @@ impl Client {
             })?
             .1;
         trace.stage = "sso_callback";
+        tracing::info!(
+            event = "meeting_login_stage",
+            stage = trace.stage,
+            "会议登录阶段"
+        );
         let mut cb = parse(CALLBACK)?;
         cb.query_pairs_mut().append_pair("code", &code);
         let (_, callback) = self.follow(cb, cancel, trace)?;
@@ -378,6 +476,11 @@ impl Client {
             return callback.check().and(Err(Error::Auth));
         }
         trace.stage = "session_token";
+        tracing::info!(
+            event = "meeting_login_stage",
+            stage = trace.stage,
+            "会议登录阶段"
+        );
         trace.last_status = None;
         self.refresh(cancel, Some(trace))
     }
@@ -398,8 +501,14 @@ impl Client {
         Ok(())
     }
     pub(crate) fn recover(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
+        tracing::info!(event = "meeting_recover_started", "刷新会议会话");
         match self.refresh(cancel, None) {
             Err(Error::Expired) => {
+                tracing::info!(
+                    event = "meeting_recover_decision",
+                    decision = "reset_and_login",
+                    "会话失效，重新登录"
+                );
                 self.io.reset()?;
                 self.login(cancel)
             }
@@ -407,6 +516,29 @@ impl Client {
         }
     }
     pub(crate) fn search(
+        &mut self,
+        key: &str,
+        capacity: u32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Reply<Vec<Room>> {
+        let operation_id = jchtools_foundation::logging::new_operation_id();
+        let span = tracing::info_span!("meeting_search", %operation_id);
+        let _entered = span.enter();
+        tracing::info!(event = "meeting_search_started", capacity, "开始搜索会议室");
+        let result = self.search_inner(key, capacity, cancel);
+        match &result {
+            Ok(rooms) => tracing::info!(
+                event = "meeting_search_completed",
+                count = rooms.len(),
+                "会议室搜索完成"
+            ),
+            Err(error) => {
+                tracing::warn!(event="meeting_search_failed", error_type=?error, decision="stop", "会议室搜索结束")
+            }
+        }
+        result
+    }
+    fn search_inner(
         &mut self,
         key: &str,
         capacity: u32,
@@ -421,11 +553,21 @@ impl Client {
                 "{BASE}/meetingroom/schedule/v1/rooms:search?offset={offset}&limit=30"
             ))?;
             let payload = json!({"displayName":key});
-            let mut r = self.send(&url, Some(payload.clone()), true, cancel)?;
+            let request_id = jchtools_foundation::logging::new_operation_id();
+            let _page = tracing::info_span!("search_page", offset, limit = 30).entered();
+            let mut r =
+                self.send_attempt(&url, Some(payload.clone()), true, cancel, &request_id, 1)?;
             if matches!(r.status, 401 | 403) {
+                tracing::info!(
+                    event = "meeting_search_retry",
+                    status = r.status,
+                    decision = "recover_then_retry",
+                    "搜索会话失效，恢复后重试"
+                );
                 self.recover(cancel)?;
-                r = self.send(&url, Some(payload), true, cancel)?;
+                r = self.send_attempt(&url, Some(payload), true, cancel, &request_id, 2)?;
             }
+            tracing::info!(event="meeting_search_response", status=r.status, business_code=?number(&r.body["code"]), "会议室搜索响应已分类");
             r.check()?;
             let list = r.body["rooms"].as_array().ok_or(Error::Protocol)?;
             for v in list {
@@ -447,9 +589,21 @@ impl Client {
         t: &crate::Task,
         cancel: &dyn Fn() -> bool,
     ) -> Reply<Booking> {
+        let operation_id = jchtools_foundation::logging::new_operation_id();
+        let span = tracing::info_span!("meeting_booking", %operation_id);
+        let _entered = span.enter();
+        tracing::info!(event = "meeting_booking_started", task_id = %t.id, room_id = %room.key(), start_time = t.start, duration = t.duration, "开始预约会议室");
         let body = json!({"topic":t.form.topic,"roomBookings":[{"roomId":room.id,"startTime":t.start,"length":t.duration}]});
-        self.send(&parse(BOOK)?, Some(body), true, cancel)
-            .map(|r| classify(&r))
+        let result = self.send(&parse(BOOK)?, Some(body), true, cancel).map(|r| {
+            let booking = classify(&r);
+            let classification = match &booking { Booking::Success => "success", Booking::Rejected(_) => "rejected", Booking::Refresh => "refresh", Booking::Limited(_) => "limited", Booking::Unknown => "unknown" };
+            tracing::info!(event="meeting_booking_completed", status=r.status, business_code=?number(&r.body["code"]), classification, "预约响应已分类");
+            booking
+        });
+        if let Err(error) = &result {
+            tracing::warn!(event="meeting_booking_failed", error_type=?error, "预约请求结束");
+        }
+        result
     }
 }
 

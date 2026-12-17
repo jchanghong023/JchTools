@@ -82,6 +82,7 @@ impl SevenZip {
         observe_archive("list_members", &control, |boundary_stage| {
             *boundary_stage = "member_listing_protocol";
             let result: Result<Listing> = (|| {
+                tracing::info!(event = "seven_zip_request", action = "list_members", archive = %archive.display(), options = "l -slt -ba -sccUTF-8 -p- --", "请求列出归档条目");
                 let mut command = self.command();
                 command
                     .args(["l", "-slt", "-ba", "-sccUTF-8", "-p-", "--"])
@@ -210,6 +211,7 @@ impl SevenZip {
         observe_archive("volume_count", &control, |boundary_stage| {
             *boundary_stage = "volume_header_protocol";
             let result: Result<ArchiveVolumes> = (|| {
+                tracing::info!(event = "seven_zip_request", action = "volume_count", archive = %archive.display(), options = "l -slt -sccUTF-8 -p- --", "请求读取归档卷信息");
                 let mut command = self.command();
                 command
                     .args(["l", "-slt", "-sccUTF-8", "-p-", "--"])
@@ -300,6 +302,7 @@ impl SevenZip {
             let space_messages = engine_space_messages();
             #[cfg(windows)]
             let mut system_error = false;
+            tracing::info!(event = "seven_zip_request", action = "extract", archive = %archive.display(), output = %output.display(), options = "x -aou -y -bb1 -bsp2 -bso1 -bse2 -sccUTF-8 -p- -mmt=2 --", "请求解压归档");
             let mut command = self.command();
             command
                 .args([

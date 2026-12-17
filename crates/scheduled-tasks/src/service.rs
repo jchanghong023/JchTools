@@ -140,6 +140,8 @@ pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
         let root = root()?;
         remove_if_present(&root.join("scheduled-tasks-service.stop"))?;
         remove_if_present(&root.join("scheduled-tasks-service.pid"))?;
+        let request_id = jchtools_foundation::logging::new_operation_id();
+        tracing::info!(event = "scheduled_service_spawn_started", %request_id, attempt = 1, executable = %executable.display(), argument = "--scheduled-tasks-service", timeout_seconds = 15, "启动定时任务后台");
         let mut command = Command::new(executable);
         command
             .arg("--scheduled-tasks-service")
@@ -151,11 +153,17 @@ pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let mut child = PendingService(Some(command.spawn().map_err(|_| "无法启动定时任务后台")?));
+        let spawned = command.spawn().map_err(|error| {
+            tracing::error!(event = "scheduled_service_spawn_failed", %request_id, attempt = 1, error_kind = ?error.kind(), error_code = error.raw_os_error(), "定时任务后台进程创建失败");
+            "无法启动定时任务后台"
+        })?;
+        tracing::info!(event = "scheduled_service_spawned", %request_id, attempt = 1, peer_pid = spawned.id(), "定时任务后台进程已创建");
+        let mut child = PendingService(Some(spawned));
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let (running, pid) = status()?;
             if running && pid.is_some() {
+                tracing::info!(event = "scheduled_service_ready", %request_id, attempt = 1, peer_pid = ?pid, "定时任务后台已就绪");
                 break;
             }
             if child
@@ -166,9 +174,11 @@ pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
                 .map_err(|_| "无法查询定时任务后台启动状态")?
                 .is_some()
             {
+                tracing::error!(event = "scheduled_service_start_failed", %request_id, attempt = 1, stage = "early_exit", "定时任务后台提前退出");
                 return Err("定时任务后台启动失败".into());
             }
             if Instant::now() >= deadline {
+                tracing::error!(event = "scheduled_service_start_failed", %request_id, attempt = 1, stage = "timeout", "等待定时任务后台超时");
                 return Err("等待定时任务后台启动超时".into());
             }
             thread::sleep(Duration::from_millis(50));

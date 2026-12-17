@@ -57,6 +57,7 @@ pub(super) fn recognize(input: Input) -> Result<String, Failure> {
     if bytes.is_empty() {
         return Err(Failure::input("图片输入为空"));
     }
+    tracing::info!(component = "jchocr", event = "ocr_image_handoff_started", runtime_dir = %root.display(), image_bytes = bytes.len(), command = "ocr_snapshot", "向共享引擎提交图片");
     // 显式 CLI 调用可恢复托盘停止后的共享代理，但不启动托盘或 GUI，
     // 也不改变已保存的 Xberg 选择。
     jchtools_xberg::xberg_runtime::resume_background()

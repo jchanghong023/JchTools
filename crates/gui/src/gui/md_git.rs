@@ -571,10 +571,14 @@ pub(super) fn wire_md_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Even
                     let fallback = PathBuf::from(ui.get_md_input_dir().to_string());
                     fallback.is_dir().then_some(fallback)
                 };
-                if let Some(start) = start {
+                if let Some(start) = &start {
                     dialog = dialog.set_directory(start);
                 }
-                if let Some(path) = dialog.pick_file() {
+                if let Some(path) = super::logged_file_dialog(
+                    "选择要拆分的 Markdown 文件",
+                    start.as_deref(),
+                    || dialog.pick_file(),
+                ) {
                     ui.set_md_split_file(path.display().to_string().into());
                 }
             }

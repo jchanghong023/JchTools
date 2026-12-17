@@ -671,9 +671,15 @@ pub(super) fn wire_task_lifecycle(ui: &AppWindow, state: &Rc<RefCell<State>>, ou
         let weak = ui.as_weak();
         ui.on_open_report(move || {
             if let Some(path) = &state.borrow().task {
-                if let Err(error) = open::that(path) {
-                    if let Some(ui) = weak.upgrade() {
-                        show_error(&ui, error);
+                let request_id = jchtools_foundation::logging::new_operation_id();
+                tracing::info!(component = "gui", event = "report_open_started", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), "请求打开报告目录");
+                match open::that(path) {
+                    Ok(()) => tracing::info!(component = "gui", event = "report_open_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, "报告目录打开请求已提交"),
+                    Err(error) => {
+                        tracing::error!(component = "gui", event = "report_open_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, error_type = ?error.kind(), error_code = ?error.raw_os_error(), "报告目录打开失败");
+                        if let Some(ui) = weak.upgrade() {
+                            show_error(&ui, error);
+                        }
                     }
                 }
             }

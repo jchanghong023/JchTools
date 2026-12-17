@@ -41,22 +41,31 @@ pub(crate) fn connect() -> Result<Connection> {
 }
 
 pub(crate) fn lease() -> Result<Option<File>> {
+    let path = root()?.join("meeting.lock");
+    tracing::info!(event="meeting_lease_started", path=%path.display(), "申请会议后台租约");
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root()?.join("meeting.lock"))
-        .map_err(|_| DB)?;
+        .open(&path)
+        .map_err(|e| { tracing::warn!(event="meeting_lease_failed", path=%path.display(), error_type=?e.kind(), error_code=e.raw_os_error(), "无法打开会议租约"); DB })?;
     match FileExt::try_lock_exclusive(&lock) {
-        Ok(()) => Ok(Some(lock)),
+        Ok(()) => {
+            tracing::info!(event="meeting_lease_acquired", path=%path.display(), "取得会议租约");
+            Ok(Some(lock))
+        }
         Err(e)
             if e.kind() == std::io::ErrorKind::WouldBlock
                 || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
         {
+            tracing::info!(event="meeting_lease_contended", path=%path.display(), "会议租约已被占用");
             Ok(None)
         }
-        Err(_) => Err(DB.into()),
+        Err(e) => {
+            tracing::warn!(event="meeting_lease_failed", path=%path.display(), error_type=?e.kind(), error_code=e.raw_os_error(), "会议租约失败");
+            Err(DB.into())
+        }
     }
 }
 pub(crate) fn read(db: &Connection) -> Result<Task> {
@@ -129,6 +138,34 @@ pub(crate) fn resolve(user: &str, password: &str) -> Result<(String, String)> {
     credentials(&epoch)
 }
 pub fn configure(pair: Option<(&str, &str)>) -> Result<()> {
+    let action = if pair.is_some() { "save" } else { "clear" };
+    let _scope = jchtools_foundation::logging::operation_span("meeting", "configure").entered();
+    let started = std::time::Instant::now();
+    tracing::info!(
+        event = "meeting_account_change_started",
+        action,
+        account = pair.map(|(name, _)| name),
+        "更新会议账号配置"
+    );
+    let result = configure_inner(pair);
+    let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
+    match &result {
+        Ok(()) => tracing::info!(
+            event = "meeting_account_change_completed",
+            action,
+            elapsed_ms,
+            "会议账号配置已写入"
+        ),
+        Err(_) => tracing::error!(
+            event = "meeting_account_change_failed",
+            action,
+            elapsed_ms,
+            "会议账号配置未写入"
+        ),
+    }
+    result
+}
+fn configure_inner(pair: Option<(&str, &str)>) -> Result<()> {
     let (name, bytes) = if let Some((user, password)) = pair {
         if password.is_empty() {
             return Err("请填写新密码，已保存的密码无需重复保存".into());
@@ -217,7 +254,12 @@ pub fn start(form: Form, epoch: &str) -> Result<()> {
             cmd.creation_flags(0x0800_0000);
         }
         // 进程必须等到事务提交并取得租约后才能读取本次任务。
-        cmd.spawn().map_err(|_| "无法启动会议预约后台")?;
+        tracing::info!(event="meeting_service_spawn_started", executable=%t.exe.display(), task_id=%t.id, argument="--meeting-booking-service", "启动会议预约后台");
+        let child = cmd.spawn().map_err(|e| {
+            tracing::error!(event="meeting_service_spawn_failed", task_id=%t.id, error_type=?e.kind(), error_code=e.raw_os_error(), "会议预约后台启动失败");
+            "无法启动会议预约后台"
+        })?;
+        tracing::info!(event="meeting_service_spawned", task_id=%t.id, peer_pid = child.id(), "会议预约后台进程已创建，等待事务提交和租约");
         Ok(())
     })
 }

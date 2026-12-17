@@ -637,3 +637,34 @@ fn root_preflight_reuses_caller_diagnostic_id_without_logging_request_body() {
         "零预算不得越过请求预检：{logs}"
     );
 }
+
+/// P-10：响应日志保留可信请求 ID，拒绝将不可信正文作为 ID 写入。
+#[test]
+fn response_diagnostics_correlate_safe_request_id() {
+    if !in_log_capture_child(
+        "xberg_runtime::platform::tests::response_diagnostics_correlate_safe_request_id",
+    ) {
+        return;
+    }
+    let (dispatch, bytes) = capture_logs();
+    tracing::dispatcher::with_default(&dispatch, || {
+        log_response(
+            "broker",
+            "extract",
+            &json!({"id":"request-123","ok":false}),
+            Instant::now(),
+            None,
+        );
+        log_response(
+            "engine",
+            "extract",
+            &json!({"id":"private body sentinel","ok":false}),
+            Instant::now(),
+            None,
+        );
+    });
+    let logs = String::from_utf8(bytes.try_iter().flatten().collect()).unwrap();
+    assert!(logs.contains("request-123"), "{logs}");
+    assert!(logs.contains("attempt=1"), "{logs}");
+    assert!(!logs.contains("private body sentinel"), "{logs}");
+}

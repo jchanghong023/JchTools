@@ -25,10 +25,13 @@ impl Job {
             Self::Load => "",
             Self::Import => {
                 allowlist::require_center()?;
-                let Some(path) = rfd::FileDialog::new()
-                    .set_title("导入账号白名单")
-                    .add_filter("Excel 工作簿", &["xlsx"])
-                    .pick_file()
+                let Some(path) =
+                    super::super::logged_file_dialog("导入账号白名单", None, || {
+                        rfd::FileDialog::new()
+                            .set_title("导入账号白名单")
+                            .add_filter("Excel 工作簿", &["xlsx"])
+                            .pick_file()
+                    })
                 else {
                     return Ok(Response::Cancel);
                 };

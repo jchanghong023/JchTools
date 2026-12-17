@@ -473,7 +473,17 @@ pub(super) fn quarantine(job: &mut Job, archive_rel: &str, reason: &str) -> Resu
                 job.context.control.checkpoint()?;
                 let source_rel = fsutil::relative_string(&job.root, &source)?;
                 let size = fsutil::snapshot(&source).map_or(0, |s| s.size);
-                fsutil::rename_noreplace(&source, &target)?;
+                tracing::info!(event = "archive_quarantine_move_started", source = %source.display(), target = %target.display(), "开始隔离归档卷");
+                let result = fsutil::rename_noreplace(&source, &target);
+                match &result {
+                    Ok(()) => {
+                        tracing::info!(event = "archive_quarantine_move_completed", source = %source.display(), target = %target.display(), "归档卷已隔离")
+                    }
+                    Err(error) => {
+                        tracing::error!(event = "archive_quarantine_move_failed", source = %source.display(), target = %target.display(), error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "归档卷隔离失败")
+                    }
+                }
+                result?;
                 moved.push((source.clone(), target.clone()));
                 let target_rel = fsutil::relative_string(&job.root, &target)?;
                 job.summary.archives_quarantined += 1;
@@ -528,6 +538,7 @@ pub(super) fn merge_extracted(
     target: &Path,
     parents: &mut DestinationParents,
 ) -> Result<MergeOutcome> {
+    tracing::info!(event = "archive_member_publish_started", source = %source.display(), target = %target.display(), "开始发布解压成员");
     // 过滤获准后才创建父链，最终名仍按成员级冲突改名，绝不覆盖。
     parents.ensure(root, target.parent().context("目标缺少父目录")?)?;
     let reserved = parents
@@ -535,16 +546,21 @@ pub(super) fn merge_extracted(
         .contains(&fsutil::fold_rel(&fsutil::path_string(target)?));
     if !reserved && matches!(classify_occupancy(target)?, Occupancy::Free) {
         match fsutil::rename_noreplace(source, target) {
-            Ok(()) => return Ok(MergeOutcome::Placed(target.to_path_buf())),
+            Ok(()) => {
+                tracing::info!(event = "archive_member_publish_completed", source = %source.display(), target = %target.display(), renamed = false, "解压成员已发布");
+                return Ok(MergeOutcome::Placed(target.to_path_buf()));
+            }
             Err(error) => {
                 // TOCTOU：目标在 try_exists 与 rename 之间出现。与既有冲突同一处置：
                 // 改用唯一名落盘，而不是整包失败（P-08 不要求防御外部改动，但这里
                 // 本来就有不覆盖的安全落点）。
+                tracing::warn!(event = "archive_member_publish_retry", source = %source.display(), target = %target.display(), error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "成员发布失败，按错误分类决定是否改名重试");
                 if stops_extraction(&error) {
                     return Err(error);
                 }
                 let emergency = member_unique_target(root, target, &parents.reserved_directories)?;
                 fsutil::rename_noreplace(source, &emergency)?;
+                tracing::info!(event = "archive_member_publish_completed", source = %source.display(), target = %emergency.display(), renamed = true, "解压成员改名发布完成");
                 return Ok(MergeOutcome::Renamed(emergency));
             }
         }
@@ -557,6 +573,9 @@ pub(super) fn merge_extracted(
     #[cfg(test)]
     let publish = super::tests::review_f11_publish_fault(source, &renamed)
         .map_or_else(|| fsutil::rename_noreplace(source, &renamed), Err);
+    if let Err(error) = &publish {
+        tracing::error!(event = "archive_member_publish_failed", source = %source.display(), target = %renamed.display(), error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "解压成员发布失败");
+    }
     publish.with_context(|| {
         format!(
             "目标已存在且改名落盘失败：{} → {}",
@@ -564,6 +583,7 @@ pub(super) fn merge_extracted(
             renamed.display()
         )
     })?;
+    tracing::info!(event = "archive_member_publish_completed", source = %source.display(), target = %renamed.display(), renamed = true, "解压成员改名发布完成");
     Ok(MergeOutcome::Renamed(renamed))
 }
 

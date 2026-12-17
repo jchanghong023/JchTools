@@ -101,6 +101,10 @@ fn settle(t: &mut Task, key: &str, result: &api::Reply<Booking>) -> Result<()> {
 }
 
 fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
+    let chain = jchtools_foundation::logging::new_operation_id();
+    let _scope =
+        tracing::info_span!("booking_chain", operation_id = %chain, task_id = %t.id).entered();
+    let mut attempt = 0u32;
     let mut refreshed = false;
     let mut retried = false;
     let id = &t.id;
@@ -115,8 +119,35 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
         else {
             return Ok(Outcome::Stop);
         };
+        attempt += 1;
+        let _attempt =
+            tracing::info_span!("submission", submission_id = %key, submission_attempt = attempt)
+                .entered();
         let response = client.book(room, t, &cancel);
-        change(id, |current| settle(current, &key, &response))?;
+        change(id, |current| settle(current, &key, &response)).inspect_err(|_| {
+            tracing::error!(
+                event = "meeting_settle_failed",
+                stage = "persist",
+                decision = "stop",
+                "无法保存预约响应，不再自动重试"
+            );
+        })?;
+        let decision = match &response {
+            Ok(Booking::Success) => "success",
+            Ok(Booking::Unknown) | Err(Error::Network | Error::Protocol | Error::Redirect) => {
+                "manual_review"
+            }
+            Ok(Booking::Rejected(_)) => "next_room",
+            Ok(Booking::Limited(_)) if retried => "next_round",
+            Ok(Booking::Limited(_)) => "wait_then_retry",
+            Ok(Booking::Refresh) if !refreshed => "refresh_then_retry",
+            _ => "stop_attempt",
+        };
+        tracing::info!(
+            event = "meeting_booking_decision",
+            decision,
+            "已保存预约结果及后续处理决定"
+        );
         match response {
             Ok(Booking::Success) => return Ok(Outcome::Success),
             Ok(Booking::Unknown) | Err(Error::Network | Error::Protocol | Error::Redirect) => {

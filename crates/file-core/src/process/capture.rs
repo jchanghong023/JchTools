@@ -388,15 +388,22 @@ pub(super) fn run_with_timeout_ext(
     let span = tracing::info_span!(
         "subprocess",
         executable = executable_kind(command),
+        request_id = %jchtools_foundation::logging::new_operation_id(),
+        attempt = 1,
         peer_pid = tracing::field::Empty
     );
     let _entered = span.enter();
     let started = Instant::now();
     tracing::info!(
         event = "spawn_started",
+        program = %std::path::Path::new(command.get_program()).is_absolute().then(|| std::path::Path::new(command.get_program()).display().to_string()).unwrap_or_else(|| "unresolved_relative_program".to_string()),
+        cwd = %command.get_current_dir().map(|p| p.display().to_string()).unwrap_or_else(|| "inherited".to_string()),
+        argument_count = command.get_args().count(),
+        environment_override_count = command.get_envs().count(),
         timeout_ms = timeout.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)),
         capture_limit,
         stdin_present = stdin_data.is_some(),
+        stdin_bytes = stdin_data.map_or(0, <[u8]>::len),
         "开始启动捕获子进程"
     );
     let result = run_with_timeout_inner(
@@ -503,6 +510,14 @@ fn run_with_timeout_inner(
             let _dispatcher = tracing::dispatcher::set_default(&stdin_dispatcher);
             let _entered = stdin_span.enter();
             let result = stdin.write_all(&data).and_then(|()| stdin.flush());
+            if result.is_ok() {
+                tracing::info!(
+                    event = "pipe_write_completed",
+                    stream = "stdin",
+                    bytes = data.len(),
+                    "子进程输入写入完成"
+                );
+            }
             if let Err(error) = &result {
                 tracing::warn!(event = "pipe_write_failed", stream = "stdin", error_type = ?error.kind(), error_code = error.raw_os_error(), "子进程输入管道写入失败，按退出状态判断结果");
             }

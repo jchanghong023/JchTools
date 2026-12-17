@@ -349,17 +349,24 @@ fn ensure_started_with(executable: PathBuf) -> Result<Status> {
     }
     if !running {
         use std::os::windows::process::CommandExt;
-        Command::new(executable)
+        let started = Instant::now();
+        tracing::info!(event = "codeagent_service_spawn_started", executable = %executable.display(), argument = "--codeagent-service", timeout_ms = 5000, "启动 CodeAgent 独立后台");
+        let child = Command::new(&executable)
             .arg("--codeagent-service")
             .creation_flags(0x0800_0000 | 0x0000_0008) // CREATE_NO_WINDOW | DETACHED_PROCESS
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "启动 CodeAgent 独立后台失败")?;
+            .map_err(|error| {
+                tracing::error!(event = "codeagent_service_spawn_failed", executable = %executable.display(), error_kind = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = started.elapsed().as_millis() as u64, "启动 CodeAgent 独立后台失败");
+                "启动 CodeAgent 独立后台失败"
+            })?;
         tracing::info!(
             component = "codeagent",
             event = "codeagent_service_spawned",
+            peer_pid = child.id(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
             "CodeAgent 独立后台已启动"
         );
     }
@@ -421,7 +428,8 @@ fn locations() -> Result<(PathBuf, String)> {
             return Err("缺少隔离凭据，拒绝访问用户注册表".into());
         }
     }
-    let profile = std::env::var_os("USERPROFILE").ok_or("无法定位当前用户凭据目录")?;
+    let profile = jchtools_foundation::logging::environment_var("USERPROFILE")
+        .ok_or("无法定位当前用户凭据目录")?;
     Ok((
         PathBuf::from(profile)
             .join(".cac")
@@ -521,75 +529,134 @@ impl Drop for RegistryKey {
 }
 
 fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult, CheckResult> {
-    if token.is_empty() || token.contains('\0') {
-        return Err(CheckResult::RegistryFailed);
-    }
-    let subkey = wide(subkey);
-    let name = wide(VALUE_NAME);
-    let value = wide(token);
-    let mut raw = std::ptr::null_mut();
-    // SAFETY: 凭据已成功解密；仅打开或创建当前用户目标键，生产路径固定为 Environment。
-    if unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            std::ptr::null(),
-            0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
-            std::ptr::null(),
-            &raw mut raw,
-            std::ptr::null_mut(),
-        )
-    } != ERROR_SUCCESS
-    {
-        return Err(CheckResult::RegistryFailed);
-    }
-    let key = RegistryKey(raw);
-    let mut kind = 0;
-    let mut size = 0;
-    // SAFETY: 句柄有效，名称以 NUL 结尾；本次只写入类型与所需字节数。
-    let queried = unsafe {
-        RegQueryValueExW(
-            key.0,
-            name.as_ptr(),
-            std::ptr::null(),
-            &raw mut kind,
-            std::ptr::null_mut(),
-            &raw mut size,
-        )
-    };
-    if queried != ERROR_SUCCESS && queried != ERROR_FILE_NOT_FOUND {
-        return Err(CheckResult::RegistryFailed);
-    }
-    if queried == ERROR_SUCCESS && kind == REG_SZ && size as usize == value.len() * 2 {
-        let mut current = vec![0u16; value.len()];
-        // SAFETY: 缓冲区按查询所得字节数分配，名称和句柄在调用期间有效。
-        if unsafe {
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    tracing::info!(event = "codeagent_registry_update_requested", %operation_id, key = %subkey, value_name = VALUE_NAME, "请求更新注册表凭据");
+    let span = jchtools_foundation::logging::operation_span_with_id(
+        "codeagent",
+        "registry_update",
+        &operation_id,
+    );
+    let _entered = span.enter();
+    let started = Instant::now();
+    let result = (|| {
+        if token.is_empty() || token.contains('\0') {
+            return Err(CheckResult::RegistryFailed);
+        }
+        let subkey = wide(subkey);
+        let name = wide(VALUE_NAME);
+        let value = wide(token);
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: 凭据已成功解密；仅打开或创建当前用户目标键，生产路径固定为 Environment。
+        let code = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                std::ptr::null(),
+                &raw mut raw,
+                std::ptr::null_mut(),
+            )
+        };
+        tracing::info!(
+            event = "codeagent_registry_stage",
+            stage = "create_or_open",
+            error_code = code,
+            view = "default",
+            value_name = VALUE_NAME,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "注册表操作完成"
+        );
+        if code != ERROR_SUCCESS {
+            return Err(CheckResult::RegistryFailed);
+        }
+        let key = RegistryKey(raw);
+        let mut kind = 0;
+        let mut size = 0;
+        // SAFETY: 句柄有效，名称以 NUL 结尾；本次只写入类型与所需字节数。
+        let queried = unsafe {
             RegQueryValueExW(
                 key.0,
                 name.as_ptr(),
                 std::ptr::null(),
                 &raw mut kind,
-                current.as_mut_ptr().cast(),
+                std::ptr::null_mut(),
                 &raw mut size,
             )
-        } != ERROR_SUCCESS
-        {
+        };
+        tracing::info!(
+            event = "codeagent_registry_stage",
+            stage = "query_size",
+            error_code = queried,
+            registry_type = kind,
+            size,
+            view = "default",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "注册表操作完成"
+        );
+        if queried != ERROR_SUCCESS && queried != ERROR_FILE_NOT_FOUND {
             return Err(CheckResult::RegistryFailed);
         }
-        if kind == REG_SZ && current == value {
-            return Ok(CheckResult::Unchanged);
+        if queried == ERROR_SUCCESS && kind == REG_SZ && size as usize == value.len() * 2 {
+            let mut current = vec![0u16; value.len()];
+            // SAFETY: 缓冲区按查询所得字节数分配，名称和句柄在调用期间有效。
+            let code = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    &raw mut kind,
+                    current.as_mut_ptr().cast(),
+                    &raw mut size,
+                )
+            };
+            tracing::info!(
+                event = "codeagent_registry_stage",
+                stage = "query_value",
+                error_code = code,
+                registry_type = kind,
+                size,
+                view = "default",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "注册表操作完成"
+            );
+            if code != ERROR_SUCCESS {
+                return Err(CheckResult::RegistryFailed);
+            }
+            if kind == REG_SZ && current == value {
+                return Ok(CheckResult::Unchanged);
+            }
+        }
+        let size = u32::try_from(value.len() * 2).map_err(|_| CheckResult::RegistryFailed)?;
+        // SAFETY: UTF-16 REG_SZ 包含终止 NUL，size 为真实字节数。
+        let code =
+            unsafe { RegSetValueExW(key.0, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), size) };
+        tracing::info!(
+            event = "codeagent_registry_stage",
+            stage = "set_value",
+            error_code = code,
+            registry_type = REG_SZ,
+            size,
+            view = "default",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "注册表操作完成"
+        );
+        if code != ERROR_SUCCESS {
+            return Err(CheckResult::RegistryFailed);
+        }
+        Ok(CheckResult::Updated)
+    })();
+    match &result {
+        Ok(outcome) => {
+            tracing::info!(event = "codeagent_registry_update_completed", %operation_id, key = %subkey, result = ?outcome, "注册表凭据更新完成")
+        }
+        Err(outcome) => {
+            tracing::warn!(event = "codeagent_registry_update_failed", %operation_id, key = %subkey, result = ?outcome, "注册表凭据更新失败")
         }
     }
-    let size = u32::try_from(value.len() * 2).map_err(|_| CheckResult::RegistryFailed)?;
-    // SAFETY: UTF-16 REG_SZ 包含终止 NUL，size 为真实字节数。
-    if unsafe { RegSetValueExW(key.0, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), size) }
-        != ERROR_SUCCESS
-    {
-        return Err(CheckResult::RegistryFailed);
-    }
-    Ok(CheckResult::Updated)
+    result
 }
 
 /// CA-03 / CA-07：全部读取与解密完成后才可能写注册表；失败不触碰已有值。
@@ -637,6 +704,8 @@ pub fn check_observed_for_test(after_read: impl FnOnce()) -> Result<CheckResult>
 pub(crate) fn read_token() -> Result<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     let (_, registry) = locations()?;
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    tracing::info!(event = "codeagent_registry_read_requested", %operation_id, key = %registry, value_name = VALUE_NAME, "请求读取注册表凭据");
     let registry = wide(&registry);
     let name = wide(VALUE_NAME);
     let mut size = 0;
@@ -653,6 +722,7 @@ pub(crate) fn read_token() -> Result<String> {
         )
     };
     if code != ERROR_SUCCESS || !(4..=65_536).contains(&size) || !size.is_multiple_of(2) {
+        tracing::warn!(event = "codeagent_registry_read_failed", %operation_id, stage = "size", error_code = code, size, "读取注册表凭据失败");
         return Err("本机凭据不可用".into());
     }
     let mut value = vec![0u16; size as usize / 2];
@@ -669,9 +739,13 @@ pub(crate) fn read_token() -> Result<String> {
         )
     };
     if code != ERROR_SUCCESS || size <= 2 || !size.is_multiple_of(2) {
+        tracing::warn!(event = "codeagent_registry_read_failed", %operation_id, stage = "value", error_code = code, size, "读取注册表凭据失败");
         return Err("本机凭据不可用".into());
     }
-    String::from_utf16(&value[..size as usize / 2 - 1]).map_err(|_| "本机凭据格式无效".into())
+    let result =
+        String::from_utf16(&value[..size as usize / 2 - 1]).map_err(|_| "本机凭据格式无效".into());
+    tracing::info!(event = "codeagent_registry_read_completed", %operation_id, success = result.is_ok(), size, "注册表凭据读取结束");
+    result
 }
 
 fn synchronize(after_read: impl FnOnce()) -> CheckResult {
@@ -685,7 +759,13 @@ fn synchronize(after_read: impl FnOnce()) -> CheckResult {
     tracing::info!(event = "codeagent_check_started", "CodeAgent 检查开始");
     let result = (|| {
         let (source, registry) = locations().map_err(|_| CheckResult::ReadFailed)?;
-        let bytes = std::fs::read(source).map_err(|_| CheckResult::ReadFailed)?;
+        let started = Instant::now();
+        tracing::info!(event = "codeagent_source_read_requested", path = %source.display(), "读取凭据来源文件");
+        let bytes = std::fs::read(&source).map_err(|error| {
+            tracing::warn!(event = "codeagent_source_read_failed", path = %source.display(), error_kind = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = started.elapsed().as_millis() as u64, "读取凭据来源文件失败");
+            CheckResult::ReadFailed
+        })?;
+        tracing::info!(event = "codeagent_source_read_completed", path = %source.display(), bytes = bytes.len(), elapsed_ms = started.elapsed().as_millis() as u64, "凭据来源文件读取完成");
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| CheckResult::DecodeFailed)?;
         let encoded = value
@@ -693,7 +773,12 @@ fn synchronize(after_read: impl FnOnce()) -> CheckResult {
             .and_then(|oauth| oauth.get("xAuthToken"))
             .and_then(serde_json::Value::as_str)
             .ok_or(CheckResult::DecodeFailed)?;
-        let token = decrypt_token(&decode_base64(encoded)?)?;
+        let decrypt_started = Instant::now();
+        tracing::info!(event = "codeagent_decrypt_requested", path = %source.display(), "开始解码和解密凭据");
+        let token = decode_base64(encoded).and_then(|bytes| decrypt_token(&bytes)).inspect_err(|result| {
+            tracing::warn!(event = "codeagent_decrypt_failed", path = %source.display(), ?result, elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解码或解密失败");
+        })?;
+        tracing::info!(event = "codeagent_decrypt_completed", path = %source.display(), elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解密完成");
         after_read();
         update_registry(&registry, &token)
     })()

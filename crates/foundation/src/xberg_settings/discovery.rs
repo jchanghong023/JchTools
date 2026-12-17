@@ -126,9 +126,20 @@ fn installed_directory() -> Result<Option<PathBuf>, String> {
     use windows_sys::Win32::System::Registry::{
         RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
     };
+    let _scope = tracing::info_span!("install_location", request_id = %crate::logging::new_operation_id(), attempt = 1).entered();
     let key: Vec<u16> = "Software\\JchTools".encode_utf16().chain(Some(0)).collect();
     let value: Vec<u16> = "InstallDir".encode_utf16().chain(Some(0)).collect();
     let flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
+    tracing::info!(
+        component = "xberg_settings",
+        event = "settings_registry_read_started",
+        root = "HKEY_CURRENT_USER",
+        subkey = "Software\\JchTools",
+        value_name = "InstallDir",
+        view = "64",
+        value_type = "REG_SZ",
+        "读取安装目录注册表"
+    );
     let mut bytes = 0;
     // SAFETY: 键名和值名均以 NUL 结尾，第一次调用只读取所需缓冲区长度。
     let status = unsafe {
@@ -142,6 +153,14 @@ fn installed_directory() -> Result<Option<PathBuf>, String> {
             &raw mut bytes,
         )
     };
+    tracing::info!(
+        component = "xberg_settings",
+        event = "settings_registry_query_result",
+        stage = "size",
+        status,
+        bytes,
+        "注册表大小查询完成"
+    );
     if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
         return Ok(None);
     }
@@ -166,6 +185,14 @@ fn installed_directory() -> Result<Option<PathBuf>, String> {
             &raw mut bytes,
         )
     };
+    tracing::info!(
+        component = "xberg_settings",
+        event = "settings_registry_query_result",
+        stage = "value",
+        status,
+        bytes,
+        "注册表读取完成"
+    );
     if status != ERROR_SUCCESS {
         return Err(format!(
             "读取秒启工具箱安装目录注册表失败：系统错误 {status}"
@@ -182,6 +209,7 @@ fn installed_directory() -> Result<Option<PathBuf>, String> {
     if !path.is_absolute() {
         return Err("秒启工具箱安装目录注册表不是绝对路径".into());
     }
+    tracing::info!(component = "xberg_settings", event = "settings_registry_directory_selected", path = %path.display(), "已读取安装目录");
     Ok(Some(path))
 }
 
@@ -206,5 +234,17 @@ pub fn bundled_directory() -> Result<Option<PathBuf>, String> {
         std::env::current_exe().map_err(|error| format!("定位当前程序失败：{error}"))?;
     let windows_apps = directories_next::BaseDirs::new()
         .map(|dirs| dirs.data_local_dir().join("Microsoft/WindowsApps"));
-    discover_bundle(&executable, windows_apps.as_deref(), installed_directory)
+    tracing::info!(component = "xberg_settings", event = "settings_bundle_discovery_started", executable = %executable.display(), windows_apps = ?windows_apps, "发现随包目录");
+    let result = discover_bundle(&executable, windows_apps.as_deref(), installed_directory);
+    match &result {
+        Ok(path) => {
+            tracing::info!(component = "xberg_settings", event = "settings_bundle_discovery_completed", path = ?path, "随包目录发现完成")
+        }
+        Err(_) => tracing::warn!(
+            component = "xberg_settings",
+            event = "settings_bundle_discovery_failed",
+            "随包目录发现失败"
+        ),
+    }
+    result
 }

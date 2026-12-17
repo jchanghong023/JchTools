@@ -39,12 +39,18 @@ pub fn run_with_idle_timeout(
     let span = tracing::info_span!(
         "subprocess",
         executable = executable_kind(command),
+        request_id = %jchtools_foundation::logging::new_operation_id(),
+        attempt = 1,
         peer_pid = tracing::field::Empty
     );
     let _entered = span.enter();
     let started = Instant::now();
     tracing::info!(
         event = "spawn_started",
+        program = %std::path::Path::new(command.get_program()).is_absolute().then(|| std::path::Path::new(command.get_program()).display().to_string()).unwrap_or_else(|| "unresolved_relative_program".to_string()),
+        cwd = %command.get_current_dir().map(|p| p.display().to_string()).unwrap_or_else(|| "inherited".to_string()),
+        argument_count = command.get_args().count(),
+        environment_override_count = command.get_envs().count(),
         idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX),
         "开始启动流式子进程"
     );

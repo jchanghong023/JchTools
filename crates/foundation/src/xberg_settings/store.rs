@@ -12,11 +12,15 @@ pub fn open(root: &Path) -> Result<Connection, String> {
 /// 打开同一应用配置数据库，仅由调用方选择 SQLite 争用等待时长。
 /// `Duration::ZERO` 用于不能因设置存储争用而停顿的后台维护循环（CA-05）。
 pub fn open_with_timeout(root: &Path, timeout: Duration) -> Result<Connection, String> {
+    let _scope = tracing::info_span!("settings_database", request_id = %crate::logging::new_operation_id(), attempt = 1).entered();
+    let started = std::time::Instant::now();
+    let db_path = root.join("config.sqlite3");
+    tracing::info!(component = "xberg_settings", event = "settings_database_open_started", path = %db_path.display(), timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX), "打开配置数据库");
     std::fs::create_dir_all(root).map_err(|e| {
         tracing::error!(event = "settings_storage_failed", stage = "create_directory", error_type = ?e.kind(), error_code = ?e.raw_os_error(), "创建配置目录失败");
         format!("创建应用配置目录失败：{e}")
     })?;
-    let db = Connection::open(root.join("config.sqlite3")).map_err(|e| {
+    let db = Connection::open(&db_path).map_err(|e| {
         tracing::error!(event = "settings_storage_failed", stage = "sqlite_open", error_type = ?e.sqlite_error_code(), "打开配置数据库失败");
         format!("打开应用配置 SQLite 失败：{e}")
     })?;
@@ -28,6 +32,7 @@ pub fn open_with_timeout(root: &Path, timeout: Duration) -> Result<Connection, S
         sqlite_failure("initialize_schema", &e);
         format!("初始化应用配置 SQLite 失败：{e}")
     })?;
+    tracing::info!(component = "xberg_settings", event = "settings_database_open_completed", elapsed_ms = crate::logging::elapsed_ms(started), path = %db_path.display(), "配置数据库已就绪");
     Ok(db)
 }
 
@@ -38,9 +43,17 @@ pub(super) fn read_legacy(root: &Path) -> Result<Option<String>, String> {
         None
     }
     .unwrap_or_else(|| root.join("markdown-assets"));
-    match std::fs::read_to_string(legacy_root.join("xberg-runtime-path.txt")) {
-        Ok(value) => Ok(Some(value)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    let path = legacy_root.join("xberg-runtime-path.txt");
+    tracing::info!(component = "xberg_settings", event = "settings_legacy_read_started", path = %path.display(), "读取旧配置");
+    match std::fs::read_to_string(&path) {
+        Ok(value) => {
+            tracing::info!(component = "xberg_settings", event = "settings_legacy_read_completed", path = %path.display(), found = true, "旧配置已读取");
+            Ok(Some(value))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!(component = "xberg_settings", event = "settings_legacy_read_completed", path = %path.display(), found = false, "旧配置不存在");
+            Ok(None)
+        }
         Err(e) => {
             tracing::error!(event = "settings_storage_failed", stage = "read_legacy", error_type = ?e.kind(), error_code = ?e.raw_os_error(), "读取旧配置失败");
             Err(format!("读取旧 Xberg 配置失败：{e}"))

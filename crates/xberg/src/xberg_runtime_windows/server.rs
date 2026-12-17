@@ -467,7 +467,7 @@ pub(super) fn handle(
     };
     let request = envelope["request"].clone();
     let fallback_id;
-    let request_id = if let Some(id) =
+    let operation_id = if let Some(id) =
         diagnostic_id(envelope["diagnostic"]["operation_id"].as_str())
             .or_else(|| diagnostic_id(request["id"].as_str()))
     {
@@ -476,14 +476,17 @@ pub(super) fn handle(
         fallback_id = logging::new_operation_id();
         &fallback_id
     };
-    let span = logging::operation_span_with_id("xberg_runtime", "broker_handle", request_id);
+    let span = logging::operation_span_with_id("xberg_runtime", "broker_handle", operation_id);
+    let request_id = diagnostic_id(request["id"].as_str());
     let _entered = span.enter();
     let command = super::diagnostic_command(request["command"].as_str());
     let parent_operation_id = diagnostic_id(envelope["diagnostic"]["parent_operation_id"].as_str());
     let caller_pid = envelope["diagnostic"]["caller_pid"].as_u64();
     if command == "keepalive" {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_broker_request_started",
+            request_id,
+            attempt = 1,
             parent_operation_id,
             caller_pid,
             command,
@@ -491,8 +494,10 @@ pub(super) fn handle(
             "共享代理接收到客户端请求"
         );
     } else {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_broker_request_started",
+            request_id,
+            attempt = 1,
             parent_operation_id,
             caller_pid,
             command,
@@ -546,20 +551,29 @@ pub(super) fn handle(
         write_pipe_response(reader.get_mut(), &response, caller_pid, started)
     })();
     match &result {
-        Ok(()) if command == "keepalive" => tracing::debug!(
+        Ok(()) if command == "keepalive" => tracing::info!(
             event = "xberg_broker_request_completed",
+            request_id,
+            parent_operation_id,
+            attempt = 1,
             caller_pid,
             elapsed_ms = logging::elapsed_ms(started),
             "共享代理已完成保活响应发送"
         ),
-        Ok(()) => tracing::debug!(
+        Ok(()) => tracing::info!(
             event = "xberg_broker_request_completed",
+            request_id,
+            parent_operation_id,
+            attempt = 1,
             caller_pid,
             elapsed_ms = logging::elapsed_ms(started),
             "共享代理已完成请求响应发送"
         ),
         Err(_) => tracing::warn!(
             event = "xberg_broker_request_failed",
+            request_id,
+            parent_operation_id,
+            attempt = 1,
             caller_pid,
             command,
             stage,

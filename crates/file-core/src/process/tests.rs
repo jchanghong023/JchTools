@@ -203,7 +203,11 @@ fn subprocess_logs_preserve_results_and_thread_correlation_without_body_leaks() 
                 .iter()
                 .any(|line| line.contains("timeout_ms=5000")
                     && line.contains("capture_limit=8")
-                    && line.contains("stdin_present=false")),
+                    && line.contains("stdin_present=false")
+                    && line.contains("request_id=")
+                    && line.contains("attempt=1")
+                    && line.contains("argument_count=")
+                    && line.contains("environment_override_count=")),
             "子进程缺少关联的开始诊断：{text}"
         );
         let terminal = correlated
@@ -306,7 +310,12 @@ fn subprocess_logs_spawn_failure_and_timeout_recovery() {
         assert!(
             text.lines().any(|line| line.contains(id)
                 && line.contains(&format!("timeout_ms={timeout_ms}"))
-                && line.contains("stdin_present=false")),
+                && line.contains("stdin_present=false")
+                && line.contains("stdin_bytes=0")
+                && line.contains("request_id=")
+                && line.contains("attempt=1")
+                && line.contains("argument_count=")
+                && line.contains("environment_override_count=")),
             "失败操作缺少开始诊断：{text}"
         );
         assert!(

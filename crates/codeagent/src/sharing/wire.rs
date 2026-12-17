@@ -250,6 +250,7 @@ impl RemoteEndpoint {
                 .as_millis(),
         )
         .unwrap_or(0);
+        tracing::info!(event = "sharing_dispatch_sent", %attempt, remaining_ms = job.remaining_ms, "分派节点任务");
         Some(ToNode::Dispatch(job))
     }
 
@@ -354,6 +355,14 @@ pub(super) fn serve(
     headers: &[httparse::Header<'_>],
     ip: &str,
 ) {
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    let span = jchtools_foundation::logging::operation_span_with_id(
+        "codeagent",
+        "sharing_websocket",
+        &operation_id,
+    );
+    let _entered = span.enter();
+    tracing::info!(event = "sharing_websocket_accepted", %ip, "收到共享节点连接");
     if let Ok(ws) = websocket::server(stream, headers) {
         let login = websocket::read_login(headers);
         let mut session = Protocol::new(ws);
@@ -367,6 +376,9 @@ pub(super) fn serve(
             );
         }
         session.ws.close();
+        tracing::info!(event = "sharing_websocket_closed", %ip, "共享节点连接关闭");
+    } else {
+        tracing::warn!(event = "sharing_websocket_handshake_failed", %ip, "共享节点握手失败");
     }
 }
 
@@ -379,6 +391,7 @@ struct Registration<'a> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
+        tracing::info!(event = "sharing_node_disconnected", node_id = %self.id, generation = %self.generation, "节点已断开");
         self.pool.disconnect(self.id, self.generation);
         self.endpoint.close();
     }
@@ -398,7 +411,9 @@ fn center_session(
     let id = advert.id;
     let generation = Uuid::new_v4();
     let endpoint = Arc::new(RemoteEndpoint::default());
+    tracing::info!(event = "sharing_node_registration_requested", node_id = %id, %generation, %ip, %login, "收到节点注册");
     if !pool.register(generation, advert, ip, login, endpoint.clone()) {
+        tracing::warn!(event = "sharing_node_registration_rejected", node_id = %id, %generation, %ip, reason = "ip_occupied", "节点注册被拒绝");
         session.send(ToNode::IpOccupied)?;
         let deadline = Instant::now() + HANDSHAKE;
         while !session.ws.ready() && !stop() && Instant::now() < deadline {
@@ -415,6 +430,7 @@ fn center_session(
         endpoint: endpoint.clone(),
     };
     session.send(ToNode::Registered)?;
+    tracing::info!(event = "sharing_node_registered", node_id = %id, %generation, %ip, "节点注册成功");
     let mut heartbeat = true;
     let mut cooldown = 0;
     let mut next_status = Instant::now();
@@ -647,6 +663,7 @@ impl LocalCalls {
         match message {
             ToNode::Dispatch(job) => {
                 let attempt = job.attempt;
+                tracing::info!(event = "sharing_dispatch_received", %attempt, remaining_ms = job.remaining_ms, "收到节点任务");
                 let run = if self.runs.len() >= MAX_CALLS {
                     Err(Fault::Busy)
                 } else if job.remaining_ms == 0 {
@@ -659,7 +676,10 @@ impl LocalCalls {
                         self.runs.insert(attempt, run);
                         self.order.push_back(attempt);
                     }
-                    Err(fault) => return Ok(Some(ToCenter::Rejected { attempt, fault })),
+                    Err(fault) => {
+                        tracing::warn!(event = "sharing_dispatch_rejected", %attempt, ?fault, "节点任务被拒绝");
+                        return Ok(Some(ToCenter::Rejected { attempt, fault }));
+                    }
                 }
             }
             ToNode::Credit { attempt, count } => {
@@ -686,6 +706,7 @@ impl LocalCalls {
             match run.rx.try_recv() {
                 Ok(Ok(event)) => {
                     if matches!(event, Event::Finished(..)) {
+                        tracing::info!(event = "sharing_dispatch_finished", %attempt, "节点任务结束");
                         self.runs.remove(&attempt);
                     } else {
                         self.order.push_back(attempt);
@@ -693,11 +714,13 @@ impl LocalCalls {
                     return Some(ToCenter::reply(attempt, event));
                 }
                 Ok(Err(fault)) => {
+                    tracing::warn!(event = "sharing_dispatch_failed", %attempt, ?fault, "节点任务失败");
                     self.runs.remove(&attempt);
                     return Some(ToCenter::Rejected { attempt, fault });
                 }
                 Err(TryRecvError::Empty) => self.order.push_back(attempt),
                 Err(TryRecvError::Disconnected) => {
+                    tracing::warn!(event = "sharing_dispatch_disconnected", %attempt, "节点任务通道断开");
                     // 已到调用截止时间或任务意外退出；中心不再等待这个执行槽。
                     self.runs.remove(&attempt);
                     return Some(ToCenter::reply(
@@ -723,10 +746,16 @@ fn node_session(
     let generation = Uuid::new_v4();
     let mut session = Protocol::new(ws);
     let mut last_advert = advert(generation);
+    tracing::info!(event = "sharing_node_registration_sent", node_id = %last_advert.id, %generation, "发送节点注册");
     session.send(ToCenter::Register(last_advert.clone()))?;
     match session.expect(&|| !active())? {
-        ToNode::Registered => (),
-        ToNode::IpOccupied => return Ok(IpOccupied),
+        ToNode::Registered => {
+            tracing::info!(event = "sharing_node_registration_accepted", node_id = %last_advert.id, %generation, "节点注册获接受")
+        }
+        ToNode::IpOccupied => {
+            tracing::warn!(event = "sharing_node_registration_occupied", node_id = %last_advert.id, %generation, "节点地址已占用");
+            return Ok(IpOccupied);
+        }
         _ => return Err(Fault::Broken),
     }
     report(0);

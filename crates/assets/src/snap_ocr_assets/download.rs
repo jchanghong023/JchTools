@@ -1,4 +1,5 @@
 use crate::asset_util::{ensure_not_cancelled, verify_file_with_cancel, AssetDownloader};
+use jchtools_foundation::logging::safe_endpoint;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ pub fn download_asset(
     let span = jchtools_foundation::logging::operation_span("snap_ocr_assets", "download_asset");
     let _entered = span.enter();
     let started = std::time::Instant::now();
-    tracing::info!(event = "asset_download_started", url = %jchtools_foundation::logging::safe_url(url), size_bytes = expected_size, "资产下载开始");
+    tracing::info!(event = "asset_download_started", url = %safe_endpoint(url), size_bytes = expected_size, "资产下载开始");
     let mut stage = "prepare_directory";
     let result = (|| {
         if let Some(parent) = destination.parent() {
@@ -341,7 +342,7 @@ pub(super) fn download_attempt(
                     event = "asset_direct_fallback_retrying",
                     stage = "request",
                     elapsed_ms = jchtools_foundation::logging::elapsed_ms(hop_started),
-                    url = %jchtools_foundation::logging::safe_url(&current_url),
+                    url = %safe_endpoint(&current_url),
                     "系统代理连接失败，按 P-09 自动回退直连重试"
                 );
                 progress("系统代理连接失败，自动回退直连重试".to_string());
@@ -413,7 +414,7 @@ pub(super) fn download_attempt(
                     event = "asset_direct_fallback_retrying",
                     stage = "body_read",
                     elapsed_ms = jchtools_foundation::logging::elapsed_ms(hop_started),
-                    url = %jchtools_foundation::logging::safe_url(&current_url),
+                    url = %safe_endpoint(&current_url),
                     "系统代理读取失败，按 P-09 自动回退直连重试"
                 );
                 progress("系统代理连接失败，自动回退直连重试".to_string());
@@ -511,7 +512,7 @@ fn resolve_redirect(
                 ));
             }
         };
-        tracing::info!(event = "asset_redirect_followed", status, next_url = %jchtools_foundation::logging::safe_url(next_url.as_str()), next_hop = redirects_followed + 1, "资产请求跟随重定向");
+        tracing::info!(event = "asset_redirect_followed", status, next_url = %safe_endpoint(next_url.as_str()), next_hop = redirects_followed + 1, "资产请求跟随重定向");
         if retry_direct {
             tracing::info!(
                 event = "asset_direct_fallback_completed",
@@ -541,7 +542,7 @@ fn download_attempt_error(
 fn proxy_direct_failure(url: &str, proxy_message: &str, direct_message: &str) -> (String, bool) {
     tracing::error!(
         event = "asset_proxy_and_direct_failed",
-        url = %jchtools_foundation::logging::safe_url(url),
+        url = %safe_endpoint(url),
         result = "proxy_and_direct_failed",
         "系统代理与直连均失败"
     );
@@ -715,7 +716,7 @@ pub(super) fn download_request(
     // P-09：下载独立 TLS connector 只跳身份检查，TLS 1.2/1.3 签名仍由 rustls 验证。
     // 构造配置失败与握手失败共用下方 TLS 错误分类，不触发代理直连回退。
     let agent = crate::download_tls::agent(config.build());
-    tracing::info!(event = "asset_http_request_started", method = "GET", url = %jchtools_foundation::logging::safe_url(url), route, certificate_verification = false, connect_timeout_ms = 30_000, read_timeout_ms = u64::try_from(recv_body.as_millis()).unwrap_or(u64::MAX), automatic_redirects = 0, "资产 GET 请求开始");
+    tracing::info!(event = "asset_http_request_started", method = "GET", url = %safe_endpoint(url), route, proxy_endpoint = %proxy.map(safe_endpoint).unwrap_or_default(), certificate_verification = false, connect_timeout_ms = 30_000, read_timeout_ms = u64::try_from(recv_body.as_millis()).unwrap_or(u64::MAX), automatic_redirects = 0, "资产 GET 请求开始");
     let result = agent.and_then(|agent| agent.get(url).call());
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     let response = match result {
@@ -822,6 +823,7 @@ pub(super) fn download_request(
             };
             tracing::error!(
                 event = "asset_http_request_failed",
+                route,
                 stage = class.stage,
                 error_type = "Transport",
                 error_variant = class.variant,
@@ -839,6 +841,7 @@ pub(super) fn download_request(
         tracing::info!(
             event = "asset_http_request_completed",
             status,
+            route,
             elapsed_ms,
             result = "headers_received",
             "资产 GET 请求收到响应"
@@ -855,6 +858,8 @@ pub(super) fn download_request(
         stage = "http_status",
         error_type = "HttpStatus",
         status,
+        route,
+        retryable,
         elapsed_ms,
         timed_out = false,
         "资产 GET 请求返回错误状态"

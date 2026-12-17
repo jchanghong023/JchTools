@@ -40,9 +40,9 @@ impl SevenZip {
         // 随包目录与内嵌引擎统一走 resolve_executable：随包路径与 AGENTS §3.1 一致
         // 仅警告放行（LGPL 允许替换外部 7-Zip 引擎），内嵌释放路径保留硬校验。
         // 不再对随包路径做硬哈希 bail——那会拒绝用户自备/替换的引擎，与 LGPL 冲突。
-        Ok(Self {
-            executable: jchtools_file_core::engine_bundle::resolve_executable()?,
-        })
+        let executable = jchtools_file_core::engine_bundle::resolve_executable()?;
+        tracing::info!(event = "seven_zip_engine_selected", executable = %executable.display(), "已选择归档引擎");
+        Ok(Self { executable })
     }
     /// Explicit test/development injection, never inferred from the system PATH.
     pub fn with_executable(executable: &Path) -> Result<Self> {

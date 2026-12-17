@@ -41,6 +41,7 @@ pub fn merge_markdown_with_events(
     tracing::info!(
         event = "md_merge_started",
         files = entries.len(),
+        output = %output.display(), overwrite,
         "MD 合并任务开始"
     );
     let started = std::time::Instant::now();
@@ -115,15 +116,20 @@ fn merge_task(
     match write_merge_entries(entries, target, control, on_event) {
         Ok(()) => {
             *stage = "output_commit";
+            tracing::info!(event = "md_output_commit_started", source = %temp_path.display(), target = %output.display(), "开始发布合并结果");
             match std::fs::rename(&temp_path, output) {
-                Ok(()) => Ok(MergeStats {
-                    files: entries.len(),
-                }),
+                Ok(()) => {
+                    tracing::info!(event = "md_output_commit_completed", source = %temp_path.display(), target = %output.display(), "合并结果已发布");
+                    Ok(MergeStats {
+                        files: entries.len(),
+                    })
+                }
                 Err(error) => {
+                    tracing::error!(event = "md_output_commit_failed", source = %temp_path.display(), target = %output.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "合并结果发布失败");
                     if let Err(cleanup) = std::fs::remove_file(&temp_path) {
                         tracing::warn!(
                             event = "md_cleanup_failed",
-                            stage = "merge_commit_rollback",
+                            stage = "merge_commit_rollback", path = %temp_path.display(),
                             error_type = "io",
                             error_code = cleanup.raw_os_error(),
                             "MD合并失败临时文件清理失败"
@@ -144,7 +150,7 @@ fn merge_task(
             if let Err(cleanup) = std::fs::remove_file(&temp_path) {
                 tracing::warn!(
                     event = "md_cleanup_failed",
-                    stage = "merge_rollback",
+                    stage = "merge_rollback", path = %temp_path.display(),
                     error_type = "io",
                     error_code = cleanup.raw_os_error(),
                     "MD合并未完成临时文件清理失败"
@@ -182,11 +188,11 @@ fn write_merge_entries(
     let mut out = BufWriter::with_capacity(512 * 1024, target);
     let mut prev_empty = true;
     for (index, entry) in entries.iter().enumerate() {
-        let item_span = tracing::info_span!("md_merge_item", item_index = index + 1, file = %jchtools_foundation::logging::safe_error(&entry.rel));
+        let item_span = tracing::info_span!("md_merge_item", item_index = index + 1, file = %entry.path.display());
         let _item_entered = item_span.enter();
         let item_started = std::time::Instant::now();
         let mut item_stage = "callback";
-        tracing::debug!(event = "md_merge_item_started", "MD合并输入项开始");
+        tracing::info!(event = "md_merge_item_started", "MD合并输入项开始");
         let item_result: Result<()> = (|| {
             control.checkpoint()?;
             on_event(MdProgress::FileStarted(index + 1, entries.len()))?;

@@ -37,6 +37,7 @@ pub(super) fn delete_successful_source(
         } else {
             "已完全解压落盘：按 X-05 随主体一并永久删除分卷"
         };
+        tracing::info!(event = "archive_source_delete_started", path = %volume.display(), volume_index = index, volume_count = volumes.len(), mode = "permanent", "开始删除已解压源卷");
         if let Err(error) = job.delete_path(
             volume,
             expected.as_ref(),
@@ -45,6 +46,7 @@ pub(super) fn delete_successful_source(
             true,
         ) {
             let unattempted = volumes.len() - index - 1;
+            tracing::error!(event = "archive_source_delete_failed", path = %volume.display(), unattempted, state = "unknown", error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "源卷删除或记录失败，停止处理后续卷");
             let volume_rel = fsutil::relative_string(&job.root, volume)
                 .unwrap_or_else(|_| volume.display().to_string());
             let stop = StopExtraction(format!(
@@ -65,6 +67,7 @@ pub(super) fn delete_successful_source(
             );
             return Err(stop.into());
         }
+        tracing::info!(event = "archive_source_delete_completed", path = %volume.display(), "已删除并记录源卷");
     }
     Ok(())
 }

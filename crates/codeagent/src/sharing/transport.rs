@@ -161,6 +161,8 @@ pub(super) fn tcp(
     timeout: Duration,
     cancel: &dyn Fn() -> bool,
 ) -> Result<TcpStream, Fault> {
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    tracing::info!(event = "sharing_tcp_requested", %operation_id, %host, port, timeout_ms = timeout.as_millis() as u64, "请求连接共享节点");
     // 隔离验收只能连接本机夹具，不得意外访问默认内网地址。
     #[cfg(any(test, feature = "test-hooks"))]
     if (cfg!(test) || std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some()) && host != "127.0.0.1"
@@ -183,9 +185,11 @@ pub(super) fn tcp(
             Ok(s) => s,
             Err(e) => {
                 last = network_error(&e);
+                tracing::warn!(event = "sharing_tcp_attempt_failed", %operation_id, address = %addr, error_kind = ?e.kind(), "共享节点连接失败");
                 continue;
             }
         };
+        tracing::info!(event = "sharing_tcp_connected", %operation_id, address = %addr, "共享节点连接成功");
         let _ = socket.set_nodelay(true);
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -199,6 +203,7 @@ pub(super) fn tcp(
             .map_err(|_| Fault::Offline)?;
         return Ok(socket);
     }
+    tracing::warn!(event = "sharing_tcp_failed", %operation_id, %host, port, "共享节点连接未完成");
     Err(last)
 }
 
@@ -240,6 +245,7 @@ fn connect_gateway(
     until: Instant,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Client, Fault> {
+    let operation_id = jchtools_foundation::logging::new_operation_id();
     let mut last = Fault::Gateway(ConnectFault::Dns);
     for (index, addr) in addresses.iter().enumerate() {
         if cancel() {
@@ -250,12 +256,14 @@ fn connect_gateway(
         if left.is_zero() {
             return Err(Fault::Timeout);
         }
+        tracing::info!(event = "codeagent_gateway_tcp_attempt", %operation_id, address = %addr, address_index = index, "尝试连接上游 TCP");
         let socket = match TcpStream::connect_timeout(addr, left.min(Duration::from_secs(2))) {
             Ok(socket) => socket,
             Err(e) => {
                 tracing::warn!(
                     component = "codeagent",
                     event = "codeagent_gateway_tcp_failed",
+                    %operation_id, address = %addr,
                     address_index = index,
                     addresses = addresses.len(),
                     kind = ?e.kind(),
@@ -271,14 +279,25 @@ fn connect_gateway(
                 continue;
             }
         };
+        tracing::info!(event = "codeagent_gateway_tcp_connected", %operation_id, address = %addr, address_index = index, "上游 TCP 连接成功");
         let _ = socket.set_nodelay(true);
         let end = if index + 1 < addresses.len() {
             until.min(start + Duration::from_secs(5))
         } else {
             until
         };
-        match handshake(socket, Arc::clone(client), name.clone(), end, cancel) {
+        tracing::info!(event = "codeagent_gateway_tls_attempt", %operation_id, address = %addr, address_index = index, "尝试上游 TLS 握手");
+        match handshake(
+            socket,
+            Arc::clone(client),
+            name.clone(),
+            end,
+            cancel,
+            addr,
+            index,
+        ) {
             Ok(socket) => {
+                tracing::info!(event = "codeagent_gateway_tls_connected", %operation_id, address = %addr, address_index = index, "上游 TLS 握手成功");
                 if index != 0 {
                     tracing::info!(
                         component = "codeagent",
@@ -289,11 +308,15 @@ fn connect_gateway(
                 }
                 return Ok(socket);
             }
-            Err(Fault::Cancelled) => return Err(Fault::Cancelled),
+            Err(Fault::Cancelled) => {
+                tracing::warn!(event = "codeagent_gateway_tls_failed", %operation_id, address = %addr, address_index = index, fault = ?Fault::Cancelled, "上游 TLS 握手取消");
+                return Err(Fault::Cancelled);
+            }
             Err(fault) => {
                 tracing::warn!(
                     component = "codeagent",
                     event = "codeagent_gateway_tls_failed",
+                    %operation_id, address = %addr,
                     address_index = index,
                     addresses = addresses.len(),
                     ?fault,
@@ -313,9 +336,14 @@ fn handshake(
     name: ServerName<'static>,
     until: Instant,
     cancel: &dyn Fn() -> bool,
+    addr: &std::net::SocketAddr,
+    index: usize,
 ) -> Result<Client, Fault> {
     let mut conn =
-        ClientConnection::new(client, name).map_err(|_| Fault::Gateway(ConnectFault::Tls))?;
+        ClientConnection::new(client, name).map_err(|_| {
+            tracing::warn!(event = "codeagent_tls_setup_failed", address = %addr, address_index = index, stage = "client_connection", reason = "tls_configuration", "TLS 握手设置失败");
+            Fault::Gateway(ConnectFault::Tls)
+        })?;
     while conn.is_handshaking() {
         if cancel() {
             return Err(Fault::Cancelled);
@@ -326,16 +354,23 @@ fn handshake(
         }
         socket
             .set_read_timeout(Some(slice))
-            .map_err(|_| Fault::Gateway(ConnectFault::Tls))?;
+            .map_err(|e| {
+                tracing::warn!(event = "codeagent_tls_setup_failed", address = %addr, address_index = index, stage = "read_timeout", kind = ?e.kind(), os_code = e.raw_os_error(), "TLS 握手设置失败");
+                Fault::Gateway(ConnectFault::Tls)
+            })?;
         socket
             .set_write_timeout(Some(slice))
-            .map_err(|_| Fault::Gateway(ConnectFault::Tls))?;
+            .map_err(|e| {
+                tracing::warn!(event = "codeagent_tls_setup_failed", address = %addr, address_index = index, stage = "write_timeout", kind = ?e.kind(), os_code = e.raw_os_error(), "TLS 握手设置失败");
+                Fault::Gateway(ConnectFault::Tls)
+            })?;
         if let Err(e) = conn.complete_io(&mut socket) {
             if network_error(&e) != Fault::Timeout {
                 let reason = tls_fault(&e);
                 tracing::warn!(
                     component = "codeagent",
                     event = "codeagent_tls_io_failed",
+                    address = %addr, address_index = index,
                     kind = ?e.kind(),
                     os_code = e.raw_os_error(),
                     ?reason,

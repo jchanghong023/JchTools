@@ -270,6 +270,7 @@ impl Service {
             "请求打开工具箱主界面"
         );
         if let Some(exe) = self.settings.main_exe.as_ref().filter(|p| p.is_file()) {
+            tracing::info!(event = "ocr_main_spawn_request", executable = %exe.display(), settings, "启动工具箱主程序");
             let mut command = std::process::Command::new(exe);
             if settings {
                 command.arg("--settings");

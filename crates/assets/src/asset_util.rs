@@ -59,7 +59,7 @@ pub fn state_dir_asset_root(data_directory: &str) -> PathBuf {
     if let Ok(path) = jchtools_file_core::config::state_dir() {
         return path.join(data_directory);
     }
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(local_app_data) = jchtools_foundation::logging::environment_var("LOCALAPPDATA") {
         return PathBuf::from(local_app_data)
             .join("JchTools")
             .join(data_directory);

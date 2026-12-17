@@ -100,7 +100,23 @@ fn employee<'a>(headers: &[httparse::Header<'a>]) -> Option<&'a str> {
     let id = header(headers, "authorization")?.strip_prefix("Bearer ")?;
     super::allowlist::valid(id).then_some(id)
 }
-fn serve(
+fn serve(stream: TcpStream, rt: Arc<Runtime>, stop: Arc<AtomicBool>, ip: &str) -> io::Result<()> {
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    let span = jchtools_foundation::logging::operation_span_with_id(
+        "codeagent",
+        "sharing_http",
+        &operation_id,
+    );
+    let _entered = span.enter();
+    tracing::info!(event = "sharing_http_connection_received", %ip, "收到共享服务连接");
+    let result = serve_request(stream, rt, stop, ip);
+    if let Err(e) = &result {
+        tracing::warn!(event = "sharing_http_connection_failed", error_type = ?e.kind(), error_code = ?e.raw_os_error(), "共享服务连接未完成");
+    }
+    result
+}
+
+fn serve_request(
     mut stream: TcpStream,
     rt: Arc<Runtime>,
     stop: Arc<AtomicBool>,
@@ -118,8 +134,16 @@ fn serve(
             .iter()
             .any(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
     {
+        tracing::warn!(
+            event = "sharing_http_request_invalid",
+            stage = "headers",
+            "共享请求头无效"
+        );
         return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
     }
+    tracing::info!(event = "sharing_http_request_received", %ip,
+        method = match req.method { Some("GET") => "GET", Some("POST") => "POST", _ => "other" },
+        path = match req.path { Some("/internal/nodes") => "/internal/nodes", Some("/internal/allowlist") => "/internal/allowlist", Some("/internal/monitor") => "/internal/monitor", Some("/internal/usage") => "/internal/usage", Some("/internal/health") => "/internal/health", Some("/v1/models") => "/v1/models", Some("/v1/chat/completions") => "/v1/chat/completions", _ => "other" }, "收到共享服务请求");
     let cfg = rt.config();
     if stop.load(Ordering::Acquire) {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
@@ -327,6 +351,9 @@ fn chat(
     if committed {
         if result.is_ok() {
             stream.write_all(b"data: [DONE]\n\n")?;
+            tracing::info!(event = "sharing_http_stream_completed", request_id = %request, "共享流结束标记已写入");
+        } else {
+            tracing::warn!(event = "sharing_http_stream_interrupted", request_id = %request, "共享流中断，未发送结束标记");
         }
         return Ok(());
     }
@@ -403,51 +430,75 @@ fn respond(
         write!(stream, "Retry-After: {wait}\r\n")?;
     }
     stream.write_all(b"\r\n")?;
-    stream.write_all(&body)
+    let result = stream.write_all(&body);
+    match &result {
+        Ok(()) => {
+            tracing::info!(event = "sharing_http_response", status, bytes = body.len(), retry_seconds = ?retry, "共享服务响应已写入")
+        }
+        Err(e) => {
+            tracing::warn!(event = "sharing_http_response_failed", status, error_type = ?e.kind(), error_code = ?e.raw_os_error(), "共享服务响应写入失败")
+        }
+    }
+    result
 }
 
 fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {
-    let deadline = Instant::now() + PROBE;
+    let operation_id = jchtools_foundation::logging::new_operation_id();
     let (host, port) = cfg.target();
-    let mut stream = transport::tcp(host, port, PROBE, &|| false)?;
-    let read_error = |e: io::Error| transport::network_error(&e);
-    write!(
-        stream,
-        "GET /internal/{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-        cfg.authority()
-    )
-    .map_err(read_error)?;
-    let (mut bytes, end) = read_head(&mut stream).map_err(read_error)?;
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut response = httparse::Response::new(&mut headers);
-    if !response
-        .parse(&bytes[..end])
-        .map_err(|_| Fault::Broken)?
-        .is_complete()
-    {
-        return Err(Fault::Broken);
-    }
-    if response.code != Some(200) {
-        return Err(Fault::Offline);
-    }
-    let size = header(response.headers, "content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n <= 32 * 1024 * 1024)
-        .ok_or(Fault::Broken)?;
-    while bytes.len() < end + size {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Fault::Timeout);
-        }
-        stream.set_read_timeout(Some(left)).map_err(read_error)?;
-        let mut buf = [0; 8192];
-        let n = stream.read(&mut buf).map_err(read_error)?;
-        if n == 0 {
+    tracing::info!(event = "sharing_query_requested", %operation_id, %host, port, %path, method = "GET", "请求共享中心数据");
+    let result = (|| {
+        let deadline = Instant::now() + PROBE;
+        let mut stream = transport::tcp(host, port, PROBE, &|| false)?;
+        let read_error = |e: io::Error| transport::network_error(&e);
+        write!(
+            stream,
+            "GET /internal/{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            cfg.authority()
+        )
+        .map_err(read_error)?;
+        let (mut bytes, end) = read_head(&mut stream).map_err(read_error)?;
+        let mut headers = [httparse::EMPTY_HEADER; 32];
+        let mut response = httparse::Response::new(&mut headers);
+        if !response
+            .parse(&bytes[..end])
+            .map_err(|_| Fault::Broken)?
+            .is_complete()
+        {
             return Err(Fault::Broken);
         }
-        bytes.extend_from_slice(&buf[..n]);
+        tracing::info!(event = "sharing_query_headers_received", %operation_id, status = ?response.code, "收到共享中心响应头");
+        if response.code != Some(200) {
+            return Err(Fault::Offline);
+        }
+        let size = header(response.headers, "content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n <= 32 * 1024 * 1024)
+            .ok_or(Fault::Broken)?;
+        while bytes.len() < end + size {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Fault::Timeout);
+            }
+            stream.set_read_timeout(Some(left)).map_err(read_error)?;
+            let mut buf = [0; 8192];
+            let n = stream.read(&mut buf).map_err(read_error)?;
+            if n == 0 {
+                return Err(Fault::Broken);
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        tracing::info!(event = "sharing_query_response", %operation_id, status = 200, bytes = size, "收到共享中心响应");
+        serde_json::from_slice(&bytes[end..end + size]).map_err(|_| Fault::Broken)
+    })();
+    match &result {
+        Ok(_) => {
+            tracing::info!(event = "sharing_query_completed", %operation_id, "共享中心查询完成")
+        }
+        Err(fault) => {
+            tracing::warn!(event = "sharing_query_failed", %operation_id, ?fault, "共享中心查询失败")
+        }
     }
-    serde_json::from_slice(&bytes[end..end + size]).map_err(|_| Fault::Broken)
+    result
 }
 pub fn node_report(cfg: &Config) -> Result<(String, Vec<super::NodeRow>), String> {
     query(cfg, "monitor").map_err(|e| format!("中心节点状态不可用：{}", e.message()))

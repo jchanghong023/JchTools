@@ -677,20 +677,27 @@ impl Service {
             "请求打开工具箱主界面以初始化组件"
         );
         if let Some(exe) = self.settings.main_exe.as_ref().filter(|p| p.is_file()) {
-            if std::process::Command::new(exe)
-                .arg("--settings")
-                .spawn()
-                .is_err()
-            {
-                tracing::error!(
-                    component = "snap_ocr_service",
-                    event = "ocr_main_spawn_failed",
-                    stage = "spawn",
-                    error_type = "spawn",
-                    elapsed_ms = crate::logging::elapsed_ms(started),
-                    "无法启动工具箱主界面以初始化组件"
-                );
-                self.tray.notice("无法打开秒启工具箱以初始化组件");
+            let request_id = crate::logging::new_operation_id();
+            tracing::info!(component = "snap_ocr_service", event = "ocr_main_spawn_request", operation_id = %request_id, request_id = %request_id, attempt = 1, executable = %exe.display(), arguments = "--settings", "启动主程序");
+            match std::process::Command::new(exe).arg("--settings").spawn() {
+                Ok(child) => {
+                    tracing::info!(component = "snap_ocr_service", event = "ocr_main_spawn_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, peer_pid = child.id(), elapsed_ms = crate::logging::elapsed_ms(started), "主程序已创建")
+                }
+                Err(error) => {
+                    tracing::error!(
+                        component = "snap_ocr_service",
+                        event = "ocr_main_spawn_failed",
+                        stage = "spawn",
+                        operation_id = %request_id,
+                        request_id = %request_id,
+                        attempt = 1,
+                        error_type = ?error.kind(),
+                        error_code = ?error.raw_os_error(),
+                        elapsed_ms = crate::logging::elapsed_ms(started),
+                        "无法启动工具箱主界面以初始化组件"
+                    );
+                    self.tray.notice("无法打开秒启工具箱以初始化组件");
+                }
             }
         } else {
             tracing::error!(

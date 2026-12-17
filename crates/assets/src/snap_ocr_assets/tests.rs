@@ -160,6 +160,14 @@ fn metadata_proxy_body_failure_logs_one_direct_fallback_and_parsed_result() {
         result.expect("直连必须恢复成功")["private"],
         "DIRECT_PRIVATE_RESPONSE"
     );
+    assert!(
+        logs.contains(&proxy_address.to_string()),
+        "代理端点应可定位：{logs}"
+    );
+    assert!(
+        logs.contains("route=\"proxy\"") && logs.contains("route=\"direct\""),
+        "代理及回退路由应可区分：{logs}"
+    );
     assert_eq!(
         logs.matches("asset_http_request_started").count(),
         2,

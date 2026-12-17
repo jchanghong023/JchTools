@@ -104,9 +104,10 @@ pub fn request(
     let started = std::time::Instant::now();
     let command = diagnostic_command(request["command"].as_str());
     if command == "keepalive" {
-        tracing::debug!(
+        tracing::info!(
             event = "xberg_request_started",
             command,
+            root = %root.display(),
             timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             "共享引擎请求开始"
         );
@@ -114,12 +115,14 @@ pub fn request(
         tracing::info!(
             event = "xberg_request_started",
             command,
+            root = %root.display(),
             timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             "共享引擎请求开始"
         );
     }
     let mut stage = "preflight";
-    let result = (|| {
+    let mut request_id = None;
+    let result: Result<Value, String> = (|| {
         if cancel.load(Ordering::Acquire) {
             stage = "preflight_cancelled";
             return Err("请求已取消".into());
@@ -165,6 +168,8 @@ pub fn request(
                 .as_nanos(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
+        request_id = Some(id.clone());
+        tracing::info!(event = "xberg_request_dispatch", request_id = %id, attempt = 1, command, root = %root.display(), "共享引擎请求发送");
         request["id"] = json!(id);
         request["timeout_ms"] = json!(u64::try_from(timeout.as_millis())
             .unwrap_or(u64::MAX)
@@ -184,8 +189,10 @@ pub fn request(
     match &result {
         Ok(response) if response["ok"] == true => {
             if command == "keepalive" {
-                tracing::debug!(
+                tracing::info!(
                     event = "xberg_request_completed",
+                    request_id = request_id.as_deref(),
+                    attempt = 1,
                     command,
                     elapsed_ms,
                     result = "ok",
@@ -194,6 +201,8 @@ pub fn request(
             } else {
                 tracing::info!(
                     event = "xberg_request_completed",
+                    request_id = request_id.as_deref(),
+                    attempt = 1,
                     command,
                     elapsed_ms,
                     result = "ok",
@@ -203,6 +212,8 @@ pub fn request(
         }
         Ok(response) => tracing::warn!(
             event = "xberg_request_failed",
+            request_id = request_id.as_deref(),
+            attempt = 1,
             command,
             elapsed_ms,
             stage = "remote",
@@ -211,6 +222,8 @@ pub fn request(
         ),
         Err(_) => tracing::warn!(
             event = "xberg_request_failed",
+            request_id = request_id.as_deref(),
+            attempt = 1,
             command,
             elapsed_ms,
             stage,

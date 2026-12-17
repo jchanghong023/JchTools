@@ -43,6 +43,34 @@ fn sqlite_failure(stage: &'static str, error: &rusqlite::Error) {
 }
 
 pub fn state_dir() -> Result<PathBuf, String> {
+    let id = crate::logging::new_operation_id();
+    let _scope =
+        tracing::info_span!("state_directory", operation_id = %id, request_id = %id, attempt = 1)
+            .entered();
+    let started = std::time::Instant::now();
+    tracing::info!(
+        event = "state_directory_requested",
+        source = "ProjectDirs",
+        "定位用户状态目录"
+    );
+    let result = state_dir_for_logging();
+    let elapsed_ms = crate::logging::elapsed_ms(started);
+    match &result {
+        Ok(path) => {
+            tracing::info!(event = "state_directory_resolved", path = %path.display(), elapsed_ms, "状态目录已定位")
+        }
+        Err(_) => tracing::error!(
+            event = "state_directory_failed",
+            stage = "resolve",
+            elapsed_ms,
+            "无法定位状态目录"
+        ),
+    }
+    result
+}
+
+/// 写入线程不能向自己的诊断队列发送事件。
+pub(crate) fn state_dir_for_logging() -> Result<PathBuf, String> {
     if let Some(path) = test_directory_override(cfg!(any(test, feature = "test-hooks")), |key| {
         std::env::var_os(key)
     })? {
@@ -170,12 +198,15 @@ pub fn settings() -> Result<Settings, String> {
     observe("read_sources", || {
         let result = settings_inner();
         if let Ok(value) = &result {
-            tracing::debug!(
+            tracing::info!(
                 event = "settings_sources_loaded",
                 source = value.source.value(),
                 custom_present = value.custom.is_some(),
                 downloaded_present = value.downloaded.is_some(),
                 bundled_present = value.bundled.is_some(),
+                custom = ?value.custom.as_deref().map(|p| p.display().to_string()),
+                downloaded = ?value.downloaded.as_deref().map(|p| p.display().to_string()),
+                bundled = ?value.bundled.as_deref().map(|p| p.display().to_string()),
                 "共享运行目录来源已读取"
             );
         }
@@ -283,6 +314,7 @@ pub fn save_source(source: Source, path: &Path) -> Result<(), String> {
             tracing::info!(
                 event = "settings_source_saved",
                 source = source.value(),
+                path = %path.display(),
                 "共享运行目录来源已保存"
             );
         }
@@ -478,7 +510,7 @@ mod tests {
     // 覆盖 XB-18：隔离测试可显式选择根目录，且不触碰真实用户配置。
     #[test]
     fn explicit_test_directory_policy_preserves_isolation() {
-        let root = PathBuf::from("C:/synthetic-jchtools-state");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("synthetic-jchtools-state");
         assert_eq!(
             test_directory_override(true, |key| {
                 (key == "JCHTOOLS_TEST_STATE_DIR").then(|| root.clone().into_os_string())
@@ -504,13 +536,13 @@ mod tests {
         ] {
             assert_eq!(
                 super::test_bundle_override(true, |name| {
-                    (name == key).then(|| OsString::from("C:/isolated-state"))
+                    (name == key).then(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("isolated-state").into_os_string())
                 }),
                 Ok(super::BundleOverride::Isolated(None)),
                 "隔离状态必须禁用真实程序目录和安装注册表"
             );
         }
-        let bundled = PathBuf::from("C:/isolated-bundle");
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("isolated-bundle");
         assert_eq!(
             super::test_bundle_override(true, |key| {
                 (key == "JCHTOOLS_TEST_BUNDLED_XBERG_DIR")

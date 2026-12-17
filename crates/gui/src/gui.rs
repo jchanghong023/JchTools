@@ -39,6 +39,26 @@ use std::{
 #[path = "../../../tests/fixtures/unresolvable_output.rs"]
 mod review_unresolvable_output;
 
+// 对话框 API 不区分用户取消与系统未返回路径。
+fn logged_file_dialog(
+    purpose: &str,
+    initial_directory: Option<&Path>,
+    select: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let request_id = jchtools_foundation::logging::new_operation_id();
+    tracing::info!(component = "gui", event = "file_dialog_started", operation_id = %request_id, request_id = %request_id, attempt = 1, purpose, initial_directory = ?initial_directory, "打开文件选择对话框");
+    let result = select();
+    match &result {
+        Some(path) => {
+            tracing::info!(component = "gui", event = "file_dialog_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), "对话框已返回路径")
+        }
+        None => {
+            tracing::info!(component = "gui", event = "file_dialog_cancelled", operation_id = %request_id, request_id = %request_id, attempt = 1, "对话框已取消或未返回路径")
+        }
+    }
+    result
+}
+
 // 拆分自本文件的子模块：装配层按内聚边界分置，彼此经 `use super::*` 互访。
 mod center_win;
 mod codeagent;
@@ -630,25 +650,33 @@ fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
     }
     jchtools_xberg::xberg_runtime::background_allowed()?;
     let executable = snap_ocr_assets::worker_install_path()?;
+    let request_id = jchtools_foundation::logging::new_operation_id();
+    tracing::info!(component = "snap_supervisor", event = "snap_capabilities_request", operation_id = %request_id, request_id = %request_id, attempt = 1, executable = %executable.display(), arguments = "--capabilities", timeout_ms = 10000, "检查截图服务能力");
     let mut probe = std::process::Command::new(&executable);
     probe.arg("--capabilities");
     let output = jchtools_file_core::process::run_with_timeout(
         &mut probe,
         std::time::Duration::from_secs(10),
     )
-    .map_err(|error| format!("截图工作进程能力检查失败：{error}"))?;
+    .map_err(|error| {
+        tracing::error!(component = "snap_supervisor", event = "snap_capabilities_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "execute", "截图服务能力检查失败");
+        format!("截图工作进程能力检查失败：{error}")
+    })?;
     let capabilities: serde_json::Value =
         serde_json::from_slice(&output.stdout).unwrap_or_default();
+    tracing::info!(component = "snap_supervisor", event = "snap_capabilities_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, exit_code = ?output.status.code(), stdout_bytes = output.stdout.len(), stdout_truncated = output.stdout_truncated, shared_xberg_protocol = ?capabilities["shared_xberg_protocol"].as_u64(), background_service_protocol = ?capabilities["background_service_protocol"].as_u64(), "截图服务能力检查完成");
     if !output.status.success()
         || output.stdout_truncated
         || capabilities["shared_xberg_protocol"] != 2
         || capabilities["background_service_protocol"] != 1
     {
+        tracing::error!(component = "snap_supervisor", event = "snap_capabilities_rejected", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "validation", "截图服务能力不兼容");
         return Err(
             "截图工作进程尚未支持共享 Xberg，需更新可选组件发布物；不会启动旧版独占引擎".into(),
         );
     }
     let main_exe = std::env::current_exe().map_err(|error| format!("无法定位主程序：{error}"))?;
+    tracing::info!(component = "snap_supervisor", event = "snap_service_spawn_started", operation_id = %request_id, request_id = %request_id, attempt = 1, executable = %executable.display(), main_exe = %main_exe.display(), arguments = "--service --main-exe", "启动截图服务");
     let mut child = std::process::Command::new(&executable)
         .arg("--service")
         .arg("--main-exe")
@@ -659,6 +687,9 @@ fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
             tracing::error!(
                 component = "snap_supervisor",
                 event = "snap_service_spawn_failed",
+                operation_id = %request_id,
+                request_id = %request_id,
+                attempt = 1,
                 stage = "spawn",
                 error_type = ?error.kind(),
                 error_code = ?error.raw_os_error(),
@@ -666,6 +697,7 @@ fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
             );
             format!("无法启动截图服务：{error}")
         })?;
+    tracing::info!(component = "snap_supervisor", event = "snap_service_spawn_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, peer_pid = child.id(), "截图服务进程已创建，等待就绪");
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(150));
         if let Ok(response) = snap_pipe_request(&ping) {

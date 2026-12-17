@@ -141,6 +141,19 @@ pub(super) fn system_dark() -> bool {
             &raw mut size,
         )
     };
+    tracing::info!(
+        component = "system_theme",
+        event = "theme_registry_read",
+        root = "HKCU",
+        subkey = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        value_name = "AppsUseLightTheme",
+        view = "default",
+        value_type = "DWORD",
+        status,
+        value = if status == 0 { Some(value) } else { None },
+        effective_dark = status == 0 && value == 0,
+        "读取系统主题设置"
+    );
     status == 0 && value == 0
 }
 

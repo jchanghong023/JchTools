@@ -147,22 +147,16 @@ pub(super) fn snap_pipe_request_on(
             )
         })
         .unwrap_or("other");
-    let polling = command == "get-state";
-    if polling {
-        tracing::debug!(
-            event = "snap_control_request_started",
-            command,
-            "截图控制查询开始"
-        );
-    } else {
-        tracing::debug!(
-            event = "snap_control_request_started",
-            command,
-            connect_timeout_ms = 2000,
-            read_timeout_ms = u64::try_from(read_timeout.as_millis()).unwrap_or(u64::MAX),
-            "截图控制请求开始"
-        );
-    }
+    let _request =
+        tracing::info_span!("control", request_id = %operation_id, attempt = 1).entered();
+    tracing::info!(
+        event = "snap_control_request_started",
+        command,
+        pipe,
+        connect_timeout_ms = 2000,
+        read_timeout_ms = u64::try_from(read_timeout.as_millis()).unwrap_or(u64::MAX),
+        "截图控制请求开始"
+    );
     let mut stage = "connect";
     let mut peer_pid = 0_u32;
     let mut connect_error_code = None;
@@ -255,15 +249,7 @@ pub(super) fn snap_pipe_request_on(
     })();
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     match &result {
-        Ok(response) if polling => tracing::debug!(
-            event = "snap_control_request_completed",
-            command,
-            peer_pid,
-            elapsed_ms,
-            ok = response["ok"].as_bool(),
-            "截图控制查询完成"
-        ),
-        Ok(response) => tracing::debug!(
+        Ok(response) => tracing::info!(
             event = "snap_control_request_completed",
             command,
             peer_pid,
@@ -272,7 +258,7 @@ pub(super) fn snap_pipe_request_on(
             diagnostic_id_received = response["diagnostic_id"] == operation_id,
             "截图控制请求完成"
         ),
-        Err(_) if missing_snap_probe_pipe(command, stage, connect_error_code) => tracing::debug!(
+        Err(_) if missing_snap_probe_pipe(command, stage, connect_error_code) => tracing::info!(
             event = "snap_service_pipe_pending",
             command,
             stage,

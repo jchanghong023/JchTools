@@ -63,9 +63,12 @@ fn remove_if_present(path: &Path) -> Result<()> {
 
 fn publish(root: &Path, name: &str, text: &str) -> Result<()> {
     let pending = root.join(format!("{name}.pending"));
+    tracing::info!(event="system_pressure_ipc_publish_started", path=%root.join(name).display(), bytes=text.len(), "发布后台状态");
     std::fs::write(&pending, text)
         .and_then(|()| std::fs::rename(&pending, root.join(name)))
+        .map(|()| { tracing::info!(event="system_pressure_ipc_published", path=%root.join(name).display(), "后台状态已发布"); })
         .map_err(|error| {
+            tracing::warn!(event="system_pressure_ipc_publish_failed", path=%root.join(name).display(), error_type=?error.kind(), error_code=error.raw_os_error(), "发布后台状态失败");
             format!(
                 "无法发布系统压力状态 {}：{error}",
                 root.join(name).display()
@@ -118,41 +121,73 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
     let root = root()?;
     let _control = control_lock(&root)?;
     let mut pending = PendingService(None);
+    let started = Instant::now();
     if !active(&root)? {
         for name in [READY, ERROR, STOP] {
             remove_if_present(&root.join(name))?;
         }
-        let child = Command::new(executable)
+        tracing::info!(event="system_pressure_spawn_started", executable=%executable.display(), argument="--system-pressure-service", timeout_ms=20000, "启动系统压力后台");
+        let child = Command::new(&executable)
             .arg("--system-pressure-service")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()
-            .map_err(|error| format!("无法启动系统压力后台：{error}"))?;
+            .map_err(|error| {
+                tracing::error!(event="system_pressure_spawn_failed", error_type=?error.kind(), error_code=?error.raw_os_error(), executable=%executable.display(), elapsed_ms=started.elapsed().as_millis() as u64, "启动系统压力后台失败");
+                format!("无法启动系统压力后台：{error}")
+            })?;
+        tracing::info!(
+            event = "system_pressure_spawned",
+            peer_pid = child.id(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "系统压力后台进程已创建"
+        );
         pending.0 = Some(child);
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let current = snapshot(&root)?;
         if current.running {
+            tracing::info!(event="system_pressure_service_ready", root=%root.display(), elapsed_ms=started.elapsed().as_millis() as u64, "系统压力后台已就绪");
             pending.confirmed();
             return Ok(current);
         }
         // 占用告警可能先于READY发布；只有后台退出才把ERROR视为启动失败。
         let exited = match pending.0.as_mut() {
-            Some(child) => child
-                .try_wait()
-                .map_err(|error| format!("无法查询系统压力后台启动结果：{error}"))?
-                .is_some(),
+            Some(child) => {
+                let pid = child.id();
+                let status = child.try_wait().map_err(|error| {
+                    tracing::error!(event="system_pressure_wait_failed", peer_pid=pid, error_kind=?error.kind(), error_code=?error.raw_os_error(), elapsed_ms=started.elapsed().as_millis() as u64, "查询后台启动结果失败");
+                    format!("无法查询系统压力后台启动结果：{error}")
+                })?;
+                if let Some(status) = status {
+                    tracing::error!(event="system_pressure_child_exited", peer_pid=pid, exit_code=?status.code(), success=status.success(), elapsed_ms=started.elapsed().as_millis() as u64, "后台就绪前退出");
+                    true
+                } else {
+                    false
+                }
+            }
             None => !active(&root)?,
         };
         if exited {
+            tracing::error!(
+                event = "system_pressure_service_start_failed",
+                reason = "exited_before_ready",
+                "后台就绪前退出"
+            );
             return Err(snapshot(&root)?
                 .error
                 .unwrap_or_else(|| "系统压力后台在就绪前退出".into()));
         }
         if Instant::now() >= deadline {
+            tracing::error!(
+                event = "system_pressure_service_start_failed",
+                reason = "timeout",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "等待后台就绪超时"
+            );
             return Err("等待系统压力后台初始化超时".into());
         }
         thread::sleep(Duration::from_millis(50));
@@ -285,6 +320,7 @@ pub(crate) fn stop() -> Result<Snapshot> {
                 Some(unsafe { OwnedHandle::from_raw_handle(handle.cast()) })
             }
         });
+    tracing::info!(event="system_pressure_stop_started", path=%root.join(STOP).display(), "发送后台停止请求");
     std::fs::write(root.join(STOP), b"stop")
         .map_err(|error| format!("无法发送系统压力停止请求：{error}"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -309,5 +345,6 @@ pub(crate) fn stop() -> Result<Snapshot> {
         }
     }
     remove_if_present(&root.join(STOP))?;
+    tracing::info!(event="system_pressure_stop_completed", root=%root.display(), "后台停止已确认");
     snapshot(&root)
 }

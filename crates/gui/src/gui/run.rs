@@ -340,7 +340,11 @@ pub(super) fn run_gui(
                 if entered.is_dir() {
                     dialog = dialog.set_directory(&entered);
                 }
-                if let Some(path) = dialog.pick_folder() {
+                if let Some(path) = super::logged_file_dialog(
+                    "选择工具目录",
+                    entered.is_dir().then_some(entered.as_path()),
+                    || dialog.pick_folder(),
+                ) {
                     ui.set_directory(path.display().to_string().into());
                     // 立即撤销旧执行权，再由后台快照恢复仍匹配的计划。
                     sync_ready_after_directory(&ui, &state.borrow(), &out);

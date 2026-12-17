@@ -269,7 +269,12 @@ fn replace_hotkey(
     copy: bool,
 ) {
     let started = std::time::Instant::now();
-    tracing::info!(event = "ocr_hotkey_replace_started", "开始替换截图热键");
+    tracing::info!(
+        event = "ocr_hotkey_replace_started",
+        hotkey = name,
+        copy,
+        "开始替换截图热键"
+    );
     let result = parse_hotkey(name).and_then(|(mods, key)| {
         STATE.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -302,12 +307,30 @@ fn replace_hotkey(
             let next = if active == first { standby } else { first };
             // SAFETY: 参数均为句柄、热键 ID 与键值按值传递，hwnd 属于本线程。
             if unsafe { RegisterHotKey(hwnd, next, mods, key) } == 0 {
+                let error_code = std::io::Error::last_os_error().raw_os_error();
+                tracing::warn!(
+                    event = "ocr_hotkey_register_failed",
+                    hotkey = name,
+                    copy,
+                    modifiers = mods,
+                    key,
+                    error_code,
+                    "热键注册失败，保留原热键"
+                );
                 return Err("快捷键冲突；原快捷键保持有效".into());
             }
             if active != 0
                 // SAFETY: 仅释放本线程先前注册的当前用途热键。
                 && unsafe { UnregisterHotKey(hwnd, active) } == 0
             {
+                let error_code = std::io::Error::last_os_error().raw_os_error();
+                tracing::warn!(
+                    event = "ocr_hotkey_unregister_failed",
+                    hotkey = name,
+                    copy,
+                    error_code,
+                    "原热键注销失败，回滚新热键"
+                );
                 // SAFETY: 仅按值传递窗口句柄与上一步刚注册的热键 ID。
                 unsafe { UnregisterHotKey(hwnd, next) };
                 return Err("原快捷键无法注销；设置未更改".into());
@@ -334,12 +357,16 @@ fn replace_hotkey(
     if result.is_ok() {
         tracing::info!(
             event = "ocr_hotkey_replace_completed",
+            hotkey = name,
+            copy,
             elapsed_ms = crate::logging::elapsed_ms(started),
             "截图热键替换完成"
         );
     } else {
         tracing::warn!(
             event = "ocr_hotkey_replace_failed",
+            hotkey = name,
+            copy,
             error_type = "registration",
             elapsed_ms = crate::logging::elapsed_ms(started),
             "截图热键替换失败，保留原状态"

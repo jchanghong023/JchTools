@@ -38,13 +38,16 @@ pub(super) struct Engine {
 }
 impl Engine {
     pub(super) fn spawn(root: &Path) -> Result<Self, String> {
-        let span = logging::operation_span("xberg_runtime", "engine_spawn");
+        let request_id = logging::new_operation_id();
+        let span = logging::operation_span_with_id("xberg_runtime", "engine_spawn", &request_id);
         let _entered = span.enter();
         let started = Instant::now();
         let mut stage = "existing_engine_guard";
         tracing::info!(
             event = "xberg_engine_spawn_started",
-            executable = "xberg.exe",
+            executable = %root.join("xberg.exe").display(),
+            working_directory = %root.display(),
+            arguments = "worker --no-config-discovery --config-json",
             mode = "worker",
             "开始创建唯一共享引擎"
         );
@@ -102,7 +105,9 @@ impl Engine {
                     root.join("xberg.exe").join("perf-disabled")
                 }
             };
+            tracing::info!(event = "xberg_engine_environment_selected", root = %root.display(), perf_directory = %perf_directory.display(), offline = true, execution_provider = "cpu", "已选择引擎环境覆盖");
             command.env("XBERG_PERF_LOG_DIR", perf_directory);
+            jchtools_foundation::logging::child_environment(&command, &request_id);
             stage = "spawn";
             let mut child = command
                 .spawn()
@@ -308,8 +313,11 @@ fn spawn_engine_writer_thread(
         for (request, request_span) in incoming {
             let _request_entered = request_span.enter();
             let started = Instant::now();
-            tracing::debug!(
+            let request_id = super::diagnostic_id(request["id"].as_str());
+            tracing::info!(
                 event = "xberg_engine_write_started",
+                request_id,
+                attempt = 1,
                 engine_pid,
                 command = super::diagnostic_command(request["command"].as_str()),
                 "开始向共享引擎提交请求"
@@ -319,6 +327,8 @@ fn spawn_engine_writer_thread(
             if result.is_err() {
                 tracing::warn!(
                     event = "xberg_engine_write_failed",
+                    request_id,
+                    attempt = 1,
                     stage = "stdin_write",
                     engine_pid,
                     elapsed_ms = logging::elapsed_ms(started),
@@ -327,8 +337,10 @@ fn spawn_engine_writer_thread(
                 fail_pending(&pending, &broken);
                 break;
             }
-            tracing::debug!(
+            tracing::info!(
                 event = "xberg_engine_write_completed",
+                request_id,
+                attempt = 1,
                 engine_pid,
                 elapsed_ms = logging::elapsed_ms(started),
                 "共享引擎请求已写入 stdin"
@@ -441,6 +453,8 @@ fn deliver_oversized_failure(
             let _request_entered = sender.span.enter();
             tracing::warn!(
                 event = "xberg_engine_response_failed",
+                request_id = super::diagnostic_id(Some(&id)),
+                attempt = 1,
                 engine_pid,
                 stage = "message_limit",
                 bytes,

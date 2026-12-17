@@ -1,6 +1,22 @@
 use super::*;
 use std::fmt::{self, Write as _};
 
+/// 动态地址的路径可能携带授权信息，只记录来源。
+#[must_use]
+pub fn safe_endpoint(value: &str) -> String {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return "[invalid_url]".into();
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks" | "socks4" | "socks5" | "socks5h"
+    ) || rest.starts_with('/')
+    {
+        return "[invalid_url]".into();
+    }
+    super::proxy_authority(value)
+}
+
 /// 仅保留 URL 的 scheme/host/path，删除 userinfo、query、fragment。
 /// 无法识别的 URL 不原样返回；这不是任意外部正文的安全摘要器。
 pub fn safe_url(value: &str) -> String {

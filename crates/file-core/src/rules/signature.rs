@@ -362,6 +362,7 @@ fn archive_oracle(path: &Path, control: &Control, format: &str, expected: &str) 
     } else {
         Cow::Owned(std::env::current_dir()?.join(path))
     };
+    tracing::info!(event = "seven_zip_request", action = "archive_signature", archive = %source.display(), format, options = "l -slt -xr!* -sccUTF-8 -p- -bd -bb0 --", "请求检查归档格式");
     let mut command = Command::new(&executable);
     if let Some(directory) = executable.parent() {
         command.current_dir(directory);

@@ -19,9 +19,9 @@ pub fn find_git() -> Result<PathBuf> {
     let span = jchtools_foundation::logging::operation_span("git", "resolve_executable");
     let _entered = span.enter();
     let started = std::time::Instant::now();
-    tracing::debug!(event = "git_resolve_started", "开始查找 Git 可执行程序");
+    tracing::info!(event = "git_resolve_started", "开始查找 Git 可执行程序");
     let result = (|| {
-        if let Some(paths) = std::env::var_os("PATH") {
+        if let Some(paths) = jchtools_foundation::logging::environment_var("PATH") {
             for directory in std::env::split_paths(&paths) {
                 if !directory.is_absolute() {
                     continue;
@@ -34,9 +34,9 @@ pub fn find_git() -> Result<PathBuf> {
         }
         bail!("找不到 git.exe：请安装 Git for Windows 并将其加入系统 PATH")
     })();
-    if result.is_ok() {
-        tracing::debug!(
-            event = "git_resolve_completed",
+    if let Ok(path) = &result {
+        tracing::info!(
+            event = "git_resolve_completed", executable = %path.display(),
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "已找到 Git 可执行程序"
         );
@@ -85,7 +85,14 @@ fn run_git_with_proxy(
     let _entered = operation.enter();
     let stage = command_stage(args);
     let started = std::time::Instant::now();
-    tracing::debug!(event = "git_command_started", stage, "开始执行 Git 子命令");
+    let request_id = jchtools_foundation::logging::new_operation_id();
+    let request_span = tracing::info_span!("git_request", request_id = %request_id, attempt = 1);
+    let _request_entered = request_span.enter();
+    tracing::info!(event = "git_command_started", request_id, attempt = 1, stage,
+        executable = %git.display(), cwd = %cwd.display(),
+        proxy_override = proxy.map(|(name, _)| name).unwrap_or("none"),
+        argument_count = args.len(),
+        timeout = "none", "开始执行 Git 子命令");
     let mut command = Command::new(git);
     // G-04/G-05：porcelain 输出的文件名按字面匹配，避免 pathspec 通配语义
     // 导致错误暂存兄弟文件；使用 Git 参数，不改用户环境或配置。
@@ -97,11 +104,14 @@ fn run_git_with_proxy(
         // G-17：仅设置本条 HTTP(S) 命令的缺省代理，不改宿主环境或 Git 配置。
         command.env(variable, endpoint);
     }
+    jchtools_foundation::logging::child_environment(&command, &request_id);
     // G-15：停止只在命令边界生效，不能因宿主 deadline 强杀 Git/hook/filter。
     let result = process::run_to_completion(&mut command);
     match &result {
-        Ok(out) if out.status.success() => tracing::debug!(
+        Ok(out) if out.status.success() => tracing::info!(
             event = "git_command_completed",
+            request_id,
+            attempt = 1,
             stage,
             exit_code = out.status.code(),
             stdout_bytes = out.stdout.len(),
@@ -111,6 +121,8 @@ fn run_git_with_proxy(
         ),
         Ok(out) => tracing::warn!(
             event = "git_command_failed",
+            request_id,
+            attempt = 1,
             stage,
             error_type = "nonzero_exit",
             exit_code = out.status.code(),
@@ -121,6 +133,8 @@ fn run_git_with_proxy(
         ),
         Err(_) => tracing::warn!(
             event = "git_command_failed",
+            request_id,
+            attempt = 1,
             stage,
             error_type = "subprocess_error",
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
@@ -149,7 +163,12 @@ pub(super) fn run_git_network(
             "Git 网络操作启动前已停止"
         );
     })?;
-    tracing::debug!(event = "git_network_started", stage, "开始 Git 网络操作");
+    tracing::info!(
+        event = "git_network_started",
+        stage,
+        route = "delegated_to_git",
+        "开始 Git 网络操作"
+    );
     let result = (|| {
         let proxy = super::proxy::environment(git, cwd, remote, args.first() == Some(&"push"))?;
         control.check_cancelled()?;
@@ -163,7 +182,7 @@ pub(super) fn run_git_network(
         )
     })();
     match &result {
-        Ok(out) if out.status.success() => tracing::debug!(
+        Ok(out) if out.status.success() => tracing::info!(
             event = "git_network_completed",
             stage,
             exit_code = out.status.code(),
