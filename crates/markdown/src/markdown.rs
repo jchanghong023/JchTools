@@ -21,7 +21,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-pub use formats::FormatGroup;
+pub use formats::{is_common_document_format, supported_document_formats, FormatGroup};
 pub use media::{e2e_convert_media, test_media_dir_name};
 pub use output::test_write_new_markdown;
 pub use run::{

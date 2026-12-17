@@ -32,6 +32,7 @@ fn apply_tool_switch(
             Tool::ScheduledTasks => 9,
             Tool::SystemPressure => 10,
             Tool::Meeting => 11,
+            Tool::CrossClipboard => 12,
         };
         ui.set_screen(screen);
         ui.set_active_tool_id(id.clone());

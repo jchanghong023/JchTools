@@ -32,7 +32,7 @@ export component BrandBadge inherits Image {
 // kind：0 目录整理/通用目录，1 关于，2 递归解压，3 MD 整理，4 转 Markdown，
 //       5 Git 工具，6 截图 OCR，7 盾牌（固定规则），8 搜索，9 展开箭头，
 //      10 播放（开始），11 下载（初始化），12 刷新（重连），13 设置，14 定时，15 压力记录
-//      16 复制，17 双向接入，18 共享，19 添加，20 闪电，21 会议日历，22 错误，23 收起箭头
+//      16 复制，17 双向接入，18 共享，19 添加，20 闪电，21 会议日历，22 错误，23 收起箭头，24 跨机剪贴板
 export component Ico inherits Rectangle {
     in property <int> kind: 0;
     in property <brush> tint: Design.text;
@@ -155,6 +155,11 @@ export component Ico inherits Rectangle {
     if kind == 22: Path {
         viewbox-width: 24; viewbox-height: 24;
         commands: "M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0 M9 9l6 6 M15 9l-6 6";
+        stroke: root.tint; stroke-width: 1.75px;
+    }
+    if kind == 24: Path {
+        viewbox-width: 24; viewbox-height: 24;
+        commands: "M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-12a2 2 0 0 0-2-2h-2 M8 4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v3H8Z M8 14h8 M13 11l3 3-3 3";
         stroke: root.tint; stroke-width: 1.75px;
     }
 }

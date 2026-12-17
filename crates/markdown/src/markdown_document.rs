@@ -26,7 +26,7 @@ mod media;
 #[cfg(test)]
 mod tests;
 
-pub use convert::{convert, convert_cancelable, Deadline, DocumentOutput, MediaFile};
+pub use convert::{convert, convert_cancelable, convert_text, Deadline, DocumentOutput, MediaFile};
 
 #[cfg(test)]
 use serde_json::Value;

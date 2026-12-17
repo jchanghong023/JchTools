@@ -131,6 +131,7 @@ pub(super) fn start_task(
         | Tool::CodeAgent
         | Tool::ScheduledTasks
         | Tool::SystemPressure
+        | Tool::CrossClipboard
         | Tool::Meeting => Ok(()),
     };
     if let Err(error) = validation {

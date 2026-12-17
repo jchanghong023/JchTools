@@ -40,6 +40,12 @@ pub fn tools() -> &'static [ToolDescriptor] {
             summary: "逐文件提交并推送 · 自动重试 · 冲突即停",
         },
         ToolDescriptor {
+            id: "cross-clipboard",
+            name: "跨机剪贴板",
+            category: "开发",
+            summary: "图片识字 · 文件转文字 · 自动接收到剪贴板",
+        },
+        ToolDescriptor {
             id: "snap-ocr",
             name: "截图 OCR",
             // O-01：类别沿用现有枚举（文件/文档/开发），「效率」类不存在，OCR 输出

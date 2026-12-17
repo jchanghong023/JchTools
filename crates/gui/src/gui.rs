@@ -64,6 +64,7 @@ mod center_win;
 mod codeagent;
 mod codeagent_sharing;
 mod convert;
+mod cross_clipboard;
 mod fail_list;
 mod md_git;
 mod meeting;
@@ -169,6 +170,7 @@ enum Tool {
     Organizer,
     Md,
     Git,
+    CrossClipboard,
     MarkdownConverter,
     /// 截图 OCR（O-01）：第六个注册工具，独立后台服务 + 热键截图。
     SnapOcr,
@@ -186,6 +188,7 @@ impl Tool {
             // R-01：MD 整理与 Git 工具不设规则面板，分区集合为空。
             Tool::Md
             | Tool::Git
+            | Tool::CrossClipboard
             | Tool::MarkdownConverter
             | Tool::SnapOcr
             | Tool::CodeAgent
@@ -200,6 +203,7 @@ impl Tool {
             "directory-organizer" => Some(Tool::Organizer),
             "md-organizer" => Some(Tool::Md),
             "git-tools" => Some(Tool::Git),
+            "cross-clipboard" => Some(Tool::CrossClipboard),
             "markdown-converter" => Some(Tool::MarkdownConverter),
             "snap-ocr" => Some(Tool::SnapOcr),
             "codeagent" => Some(Tool::CodeAgent),

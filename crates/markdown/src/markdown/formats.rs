@@ -20,6 +20,27 @@ const IMAGES: &[&str] = &[
 ];
 pub(super) const MEDIA: &[&str] = &["mp4", "m4a"];
 
+/// 常用需解析的文档与图片。是否可转换仍由当前引擎格式清单决定。
+pub fn is_common_document_format(extension: &str) -> bool {
+    PDF.contains(&extension)
+        || OFFICE.contains(&extension)
+        || IMAGES.contains(&extension)
+        || matches!(extension, "epub" | "rtf")
+}
+
+pub fn supported_document_formats(runtime_dir: &Path) -> Result<BTreeSet<String>, String> {
+    supported_formats(
+        runtime_dir,
+        &[
+            FormatGroup::Pdf,
+            FormatGroup::Office,
+            FormatGroup::Images,
+            FormatGroup::Other,
+        ],
+        &AtomicBool::new(false),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FormatGroup {
     Pdf,

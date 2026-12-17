@@ -93,6 +93,7 @@ fn once_after_frame(start: impl FnOnce(&'static str) + 'static) -> impl Fn(&'sta
 /// H-09：绘制通知与软件重绘共用一次性交接。绘制栈内不启动线程或执行 I/O。
 fn observe_first_frame(
     ui: &AppWindow,
+    clipboard: std::rc::Weak<std::cell::OnceCell<Rc<super::cross_clipboard::Controller>>>,
     #[cfg(feature = "perf-tracing")] startup: &Rc<StartupPerf>,
     start: impl FnOnce() + 'static,
 ) {
@@ -137,6 +138,13 @@ fn observe_first_frame(
                 dispatch("first_redraw_returned");
             }
             WindowEvent::Occluded(true) => dispatch("window_occluded"),
+            WindowEvent::DroppedFile(path) => {
+                if let Some(slot) = clipboard.upgrade() {
+                    if let Some(controller) = slot.get() {
+                        controller.drop_file(path);
+                    }
+                }
+            }
             WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {
                 dispatch("window_minimized");
             }
@@ -353,7 +361,7 @@ pub(super) fn run_gui(
         });
     }
     wire_sync(&ui, &state, &out);
-    super::theme::wire(&ui, &state, theme_root);
+    super::theme::wire(&ui, &state, theme_root.clone());
     wire_md_git(&ui, &state, &out);
     wire_markdown_converter(&ui, &state, &out);
     wire_snap_ocr(&ui, &state);
@@ -385,8 +393,11 @@ pub(super) fn run_gui(
     let target = Rc::downgrade(&observers);
     let exit_state = Rc::clone(&state);
     let weak = ui.as_weak();
+    let clipboard = Rc::new(std::cell::OnceCell::new());
+    let clipboard_target = Rc::downgrade(&clipboard);
     observe_first_frame(
         &ui,
+        Rc::downgrade(&clipboard),
         #[cfg(feature = "perf-tracing")]
         startup,
         move || {
@@ -399,6 +410,9 @@ pub(super) fn run_gui(
             // 初次映射后 Windows 可能重置窗口位置，仅在实际偏移时纠正。
             if !ui.window().is_minimized() && !ui.window().is_maximized() {
                 center_window(ui.window());
+            }
+            if let Some(slot) = clipboard_target.upgrade() {
+                slot.get_or_init(|| super::cross_clipboard::wire(&ui, theme_root));
             }
             if !isolated_test {
                 target.get_or_init(|| (wire_scheduled_tasks(&ui), wire_system_pressure(&ui)));
@@ -443,6 +457,7 @@ pub(super) fn run_gui(
     let loop_result = slint::run_event_loop();
     // CS-20：先收回测试客户端，再等待独立后台交接，避免关窗后继续消耗额度。
     exit_state.borrow_mut().codeagent_sharing.shutdown_trial();
+    drop(clipboard);
     drop(observers);
     // 退出后清掉唤醒钩子：它持有本次运行的 State 与事件通道，留着会跨运行泄漏。
     EVENT_LOOP_DRAIN.with(|slot| {

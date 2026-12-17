@@ -79,6 +79,32 @@ pub fn convert_cancelable(
     deadline: &Deadline,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<DocumentOutput, String> {
+    convert_output(path, runtime_dir, Some(media_dir), deadline, cancel)
+}
+
+/// 返回引擎原文和警告，不解码、不改写或落盘图片附件。
+pub fn convert_text(
+    path: &Path,
+    runtime_dir: &Path,
+    deadline: &Deadline,
+) -> Result<(String, Vec<String>), String> {
+    let output = convert_output(
+        path,
+        runtime_dir,
+        None,
+        deadline,
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
+    Ok((output.markdown, output.warnings))
+}
+
+fn convert_output(
+    path: &Path,
+    runtime_dir: &Path,
+    media_dir: Option<&str>,
+    deadline: &Deadline,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<DocumentOutput, String> {
     let span = jchtools_foundation::logging::operation_span("markdown_document", "convert");
     let _entered = span.enter();
     let started = std::time::Instant::now();
@@ -119,7 +145,10 @@ pub fn convert_cancelable(
         .and_then(jchtools_xberg::xberg_runtime::checked)?;
         stage = "response_protocol";
         jchtools_assets::asset_util::ensure_not_cancelled(cancel)?;
-        parse_document_response(&response, media_dir)
+        match media_dir {
+            Some(dir) => parse_document_response(&response, dir),
+            None => parse_text_response(response),
+        }
     })();
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     if let Ok(document) = &result {
@@ -199,6 +228,20 @@ pub(super) fn parse_document_response(
         markdown,
         warnings,
         media,
+    })
+}
+
+fn parse_text_response(mut response: Value) -> Result<DocumentOutput, String> {
+    let markdown = match response.pointer_mut("/document/content").map(Value::take) {
+        Some(Value::String(text)) => text,
+        _ => return Err("Xberg 输出协议异常：document.content 必须是字符串".to_string()),
+    };
+    let mut warnings = Vec::new();
+    relay_warnings(&response, &mut warnings);
+    Ok(DocumentOutput {
+        markdown,
+        warnings,
+        media: Vec::new(),
     })
 }
 

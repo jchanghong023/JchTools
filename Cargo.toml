@@ -262,6 +262,8 @@ jchocr = { path = "crates/jchocr" }
 jchtools-ui = { path = "crates/ui", default-features = false }
 jchtools-gui = { path = "crates/gui", default-features = false }
 anyhow = "1.0"
+arboard = "=3.7.0"
+futures-channel = "0.3"
 base64 = "=0.23.1"
 blake3 = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

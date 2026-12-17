@@ -159,6 +159,10 @@ pub(super) fn invalidate(ui: &AppWindow, state: &State) {
         ui.set_status("定时任务在独立后台运行，关闭窗口不停止任务".into());
         return;
     }
+    if tool == Tool::CrossClipboard {
+        ui.set_status("跨机剪贴板只传文字，不加密，请使用可信私有仓库".into());
+        return;
+    }
     if tool == Tool::Meeting {
         ui.set_status("会议预约按北京时间执行，关窗后继续预约".into());
         return;

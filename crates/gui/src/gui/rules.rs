@@ -289,6 +289,7 @@ pub(super) fn changed(
                 | Tool::CodeAgent
                 | Tool::ScheduledTasks
                 | Tool::SystemPressure
+                | Tool::CrossClipboard
                 | Tool::Meeting => Ok(()),
             };
             let validation = invalid_number_error(&state, tool)

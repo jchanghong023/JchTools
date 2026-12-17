@@ -1,0 +1,422 @@
+use super::LIMIT;
+use jchtools_file_core::process::{run_with_timeout_cancel, CapturedOutput};
+use jchtools_git_tools::git_tools::find_git;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    str,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tempfile::TempDir;
+
+#[cfg(test)]
+mod tests;
+
+const BRANCH: &str = "refs/heads/jch-clipboard";
+const BODY: &str = "jch-clipboard-v1.txt";
+const MARKER: &str = "JchTools cross-clipboard v1";
+const TOO_LARGE: &str = "正文须小于 1 MB（1,048,576 字节），请缩减后再发送。";
+const BAD_BRANCH: &str = "远端 jch-clipboard 是普通分支，跨机剪贴板不会读取或覆盖。";
+const BAD_REPLY: &str = "Git 返回的分支或对象信息无效。";
+const CANCELLED: &str = "操作已取消。";
+
+pub(super) fn check(url: &str, cancel: &AtomicBool) -> Result<(), String> {
+    Session::new(url, cancel, true)?.probe().map(|_| ())
+}
+
+pub(super) fn send(url: &str, text: &str, cancel: &AtomicBool) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("正文为空，请输入内容后再发送。".into());
+    }
+    if text.len() >= LIMIT {
+        return Err(TOO_LARGE.into());
+    }
+    let git = Session::new(url, cancel, false)?;
+    let advertised = git.probe()?;
+    git.init(advertised.as_deref())?;
+    if advertised.is_some() {
+        let fetched = git.fetch()?;
+        git.clipboard_blob(&fetched)?;
+    }
+    let new = git.make_commit(text)?;
+    let refspec = format!("{new}:{BRANCH}");
+    git.run(
+        "发送正文",
+        &[
+            "push",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--no-signed",
+            "--no-verify",
+            "--force",
+            "--",
+            git.url,
+            &refspec,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn receive(
+    url: &str,
+    last: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<(String, String)>, String> {
+    let git = Session::new(url, cancel, false)?;
+    let Some(advertised) = git.probe()? else {
+        return Ok(None);
+    };
+    if advertised == last {
+        return Ok(None);
+    }
+    git.init(Some(&advertised))?;
+    let fetched = git.fetch()?;
+    // 查询后分支可能已被替换，以本次实际取到的提交为准。
+    if fetched == last {
+        return Ok(None);
+    }
+    let blob = git.clipboard_blob(&fetched)?;
+    let size = git.run("检查正文大小", &["cat-file", "-s", &blob])?;
+    let size = str::from_utf8(&size)
+        .ok()
+        .and_then(|size| size.trim_ascii().parse::<usize>().ok())
+        .ok_or(BAD_REPLY)?;
+    if size >= LIMIT {
+        return Err("远端正文达到或超过 1 MB（1,048,576 字节），未写入剪贴板。".into());
+    }
+    if size == 0 {
+        return Err("远端正文为空，未写入剪贴板。".into());
+    }
+    let data = git.run("读取正文", &["cat-file", "blob", &blob])?;
+    let text = String::from_utf8(data).map_err(|_| "远端正文不是有效的 UTF-8 文字。")?;
+    Ok(Some((fetched, text)))
+}
+
+struct Session<'a> {
+    exe: PathBuf,
+    root: TempDir,
+    url: &'a str,
+    cancel: &'a AtomicBool,
+    interactive: bool,
+}
+
+impl<'a> Session<'a> {
+    fn new(url: &'a str, cancel: &'a AtomicBool, interactive: bool) -> Result<Self, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("请填写仓库地址。".into());
+        }
+        if url.chars().any(char::is_control) || !(url.contains(':') || Path::new(url).is_absolute())
+        {
+            return Err("请输入 Git 仓库地址，而不是远端名称或相对路径。".into());
+        }
+        let exe = find_git().map_err(|_| "找不到系统 Git，请安装 Git 并将其加入 PATH。")?;
+        let root = tempfile::Builder::new()
+            .prefix("jch-clipboard-")
+            .rand_bytes(16)
+            .tempdir()
+            .map_err(|_| "无法建立跨机剪贴板的临时 Git 缓存。")?;
+        Ok(Self {
+            exe,
+            root,
+            url,
+            cancel,
+            interactive,
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.exe);
+        let root = self.root.path();
+        cmd.current_dir(root)
+            .arg("--no-replace-objects")
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C")
+            .env("GIT_AUTHOR_NAME", "JchTools Clipboard")
+            .env("GIT_AUTHOR_EMAIL", "clipboard@jchtools.invalid")
+            .env("GIT_COMMITTER_NAME", "JchTools Clipboard")
+            .env("GIT_COMMITTER_EMAIL", "clipboard@jchtools.invalid")
+            .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file")
+            .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap_or(root))
+            // 禁止继承可把凭据、请求或对象写到外部文件的跟踪设置。
+            .env("GIT_TRACE2", "0")
+            .env("GIT_TRACE2_EVENT", "0")
+            .env("GIT_TRACE2_PERF", "0");
+        // 保留系统/用户级代理、凭据和 SSH 配置，不继承调用者选定的仓库或对象库。
+        for key in [
+            "GIT_DIR",
+            "GIT_CONFIG",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_SHALLOW_FILE",
+            "GIT_QUARANTINE_PATH",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_DATE",
+            "GIT_CURL_VERBOSE",
+            "GIT_TRACE",
+            "GIT_TRACE_CURL",
+            "GIT_TRACE_PACKET",
+            "GIT_TRACE_PACKFILE",
+            "GIT_TRACE_PACK_ACCESS",
+            "GIT_TRACE_PERFORMANCE",
+            "GIT_TRACE_SETUP",
+            "GIT_TRACE_SHALLOW",
+            "GIT_TRACE_REFS",
+            "GCM_TRACE",
+            "GCM_TRACE_SECRETS",
+        ] {
+            cmd.env_remove(key);
+        }
+        if !self.interactive {
+            cmd.args(["-c", "credential.interactive=false"])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never")
+                .env("GIT_ASKPASS", "")
+                .env("SSH_ASKPASS_REQUIRE", "never")
+                .env("GIT_SSH_VARIANT", "ssh")
+                .env(
+                    "GIT_SSH_COMMAND",
+                    "ssh -oBatchMode=yes -oConnectTimeout=8 -oConnectionAttempts=1 \
+                     -oStrictHostKeyChecking=yes -oUpdateHostKeys=no -oControlPath=none",
+                );
+        }
+        cmd
+    }
+
+    fn execute(&self, stage: &str, args: &[&str]) -> Result<CapturedOutput, String> {
+        let seconds = if self.interactive { 120 } else { 20 };
+        let mut command = self.command();
+        command.args(args);
+        run_with_timeout_cancel(&mut command, Duration::from_secs(seconds), self.cancel).map_err(
+            |error| {
+                // 只分类，不返回 Git 诊断原文、远端地址、命令参数或路径。
+                if self.cancel.load(Ordering::Acquire) {
+                    CANCELLED.into()
+                } else if error.to_string().contains("已按超时处理") {
+                    format!("{stage}超时，请检查网络、代理或认证。")
+                } else {
+                    format!("{stage}失败：无法完成系统 Git 命令。")
+                }
+            },
+        )
+    }
+
+    fn run(&self, stage: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+        checked_stdout(self.execute(stage, args)?, stage)
+    }
+
+    fn probe(&self) -> Result<Option<String>, String> {
+        let stage = "检查远端专用分支";
+        let output = self.execute(
+            stage,
+            &["ls-remote", "--refs", "--exit-code", "--", self.url, BRANCH],
+        )?;
+        if output.status.code() == Some(2) && output.stdout.is_empty() && !output.stdout_truncated {
+            return Ok(None);
+        }
+        let output = checked_stdout(output, stage)?;
+        let (oid, reference) = str::from_utf8(&output)
+            .map_err(|_| BAD_REPLY)?
+            .trim_ascii_end()
+            .split_once('\t')
+            .ok_or(BAD_REPLY)?;
+        if reference != BRANCH || !is_oid(oid) {
+            return Err(BAD_REPLY.into());
+        }
+        Ok(Some(oid.into()))
+    }
+
+    fn init(&self, known_oid: Option<&str>) -> Result<(), String> {
+        let mut args = vec!["init", "--bare", "--template="];
+        if let Some(oid) = known_oid {
+            args.push(if oid.len() == 64 {
+                "--object-format=sha256"
+            } else {
+                "--object-format=sha1"
+            });
+        }
+        self.run("初始化临时 Git 缓存", &args)?;
+        Ok(())
+    }
+
+    fn fetch(&self) -> Result<String, String> {
+        self.run(
+            "下载远端提交",
+            &[
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-auto-maintenance",
+                "--",
+                self.url,
+                BRANCH,
+            ],
+        )?;
+        object_id(self.run("读取远端提交编号", &["rev-parse", "--verify", "FETCH_HEAD"])?)
+    }
+
+    fn clipboard_blob(&self, commit: &str) -> Result<String, String> {
+        let raw = self.run("检查远端分支类型", &["cat-file", "commit", commit])?;
+        let raw = str::from_utf8(&raw).map_err(|_| BAD_BRANCH)?;
+        let (headers, message) = raw.split_once("\n\n").ok_or(BAD_BRANCH)?;
+        // 不用 rev-list 判父提交：浅克隆会隐藏普通提交的父节点。
+        if message.lines().next() != Some(MARKER)
+            || headers.lines().any(|line| line.starts_with("parent "))
+        {
+            return Err(BAD_BRANCH.into());
+        }
+        let tree = self.run("检查远端正文", &["ls-tree", "-z", commit])?;
+        let (entry, name) = str::from_utf8(&tree)
+            .map_err(|_| BAD_BRANCH)?
+            .strip_suffix('\0')
+            .and_then(|tree| tree.split_once('\t'))
+            .ok_or(BAD_BRANCH)?;
+        let oid = entry.strip_prefix("100644 blob ").ok_or(BAD_BRANCH)?;
+        if name != BODY || !is_oid(oid) {
+            return Err(BAD_BRANCH.into());
+        }
+        Ok(oid.into())
+    }
+
+    fn make_commit(&self, text: &str) -> Result<String, String> {
+        let body = self.root.path().join(BODY);
+        fs::write(&body, text).map_err(|_| "无法写入跨机剪贴板的临时正文。")?;
+        let blob = object_id(self.run(
+            "写入 Git 正文对象",
+            &["hash-object", "-w", "--no-filters", "--", BODY],
+        )?)?;
+        fs::remove_file(body).map_err(|_| "无法清理跨机剪贴板的临时正文。")?;
+        let entry = format!("100644,{blob},{BODY}");
+        self.run(
+            "写入 Git 索引",
+            &["update-index", "--add", "--cacheinfo", &entry],
+        )?;
+        let tree = object_id(self.run("生成 Git 正文树", &["write-tree"])?)?;
+        // 同一秒重发完全相同的正文，仍须生成新编号。只使用随机目录名，不写入路径。
+        let nonce = self
+            .root
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(BAD_REPLY)?;
+        object_id(self.run(
+            "生成独立 Git 提交",
+            &[
+                "-c",
+                "commit.gpgSign=false",
+                "commit-tree",
+                &tree,
+                "-m",
+                MARKER,
+                "-m",
+                nonce,
+            ],
+        )?)
+    }
+}
+
+fn checked_stdout(output: CapturedOutput, stage: &str) -> Result<Vec<u8>, String> {
+    if !output.status.success() {
+        return Err(git_error(stage, &output.stderr));
+    }
+    if output.stdout_truncated {
+        return Err(format!("{stage}失败：Git 返回的信息过大或不完整。"));
+    }
+    Ok(output.stdout)
+}
+
+fn is_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn object_id(output: Vec<u8>) -> Result<String, String> {
+    let mut text = String::from_utf8(output).map_err(|_| BAD_REPLY)?;
+    text.truncate(text.trim_ascii_end().len());
+    if !is_oid(&text) {
+        return Err(BAD_REPLY.into());
+    }
+    Ok(text)
+}
+
+fn git_error(stage: &str, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
+    let reason = if has(&[
+        "error: 413",
+        "http 413",
+        "payload too large",
+        "request entity too large",
+        "maximum allowed size",
+        "exceeds the file size limit",
+        "exceeds maximum size",
+        "pack exceeds",
+        "push too large",
+    ]) {
+        "远端拒绝过大的请求，请缩减正文后再发送。"
+    } else if has(&[
+        "host key verification failed",
+        "remote host identification has changed",
+    ]) {
+        "SSH 主机身份未确认或已变更，请在系统 Git 中核实。"
+    } else if has(&["certificate", "ssl connect", "tls connect"]) {
+        "TLS 连接或证书校验失败，请检查系统 Git 和代理配置。"
+    } else if has(&["proxy", "error: 407", "http 407"]) {
+        "代理连接或认证失败，请检查系统 Git 的代理设置。"
+    } else if has(&[
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "permission denied (",
+        "error: 401",
+        "http 401",
+    ]) {
+        "认证失败或缺少凭据，请先主动测试连接并完成授权。"
+    } else if has(&[
+        "not found",
+        "does not appear to be a git repository",
+        "error: 404",
+        "http 404",
+    ]) {
+        "仓库或分支不存在，或没有访问权限；请检查地址和权限。"
+    } else if has(&[
+        "could not resolve",
+        "failed to connect",
+        "connection refused",
+        "connection reset",
+        "timed out",
+        "network is unreachable",
+    ]) {
+        "无法连接远端，请检查网络和仓库地址。"
+    } else if has(&[
+        "not allowed",
+        "protocol error",
+        "unsupported protocol",
+        "object format",
+    ]) {
+        "仓库地址使用的 Git 协议或对象格式不受支持。"
+    } else if has(&[
+        "remote rejected",
+        "hook declined",
+        "protected branch",
+        "permission denied",
+        "error: 403",
+        "http 403",
+    ]) {
+        "远端拒绝操作，请检查仓库权限及专用分支是否允许强推。"
+    } else {
+        "系统 Git 操作失败，请检查仓库地址、权限和网络。"
+    };
+    format!("{stage}失败：{reason}")
+}
