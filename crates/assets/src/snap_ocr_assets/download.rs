@@ -1,20 +1,15 @@
 use crate::asset_util::{ensure_not_cancelled, verify_file_with_cancel, AssetDownloader};
-use jchtools_foundation::logging::safe_endpoint;
+use jchtools_foundation::{
+    download_http::{self, Download},
+    logging::safe_endpoint,
+};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// 下载接缝共用 [`crate::asset_util::AssetDownloader`]；本文件持有唯一的
-/// HTTP 下载原语（P-03 联网边界测试按文件白名单执法：`ureq` 只允许出现在
-/// `snap_ocr_assets.rs` 与 `markdown_assets.rs`）。标准清单截图 OCR 初始化不下载
-/// 资产；构建环境增补的非内置条目、转 Markdown 的主动音频可选资产下载共用本
-/// 流式下载与校验/落位原语（T-05/T-21），测试可注入本地供给验证「补缺下载」与
-/// 「失败后重试不重下」。
-///
-/// 适配器只访问调用方提供的清单地址；标准清单条目均已内嵌或位于共享目录，
-/// 仅构建环境增补的非内置条目或测试注入会经此下载。
+/// 标准截图 OCR 不联网。构建时补充的清单条目与音频组件共用下载、校验和落位。
 pub(super) struct NetworkDownloader;
 
 impl AssetDownloader for NetworkDownloader {
@@ -71,7 +66,7 @@ pub fn download_asset(
         let mut fetch = |partial: &Path, progress: &mut dyn FnMut(String)| {
             download_stream(url, partial, expected_size, cancel, progress)
         };
-        download_asset_with(
+        download_with_policy(
             destination,
             &partial,
             expected_size,
@@ -114,10 +109,14 @@ fn cleanup_download_partial(partial: &Path, stage: &'static str) {
     }
 }
 
-/// 下载 + 校验重试核心：单次流式拉取经 `fetch` 注入（生产为 HTTP 流式下载
-/// [`download_stream`]，测试注入中断脚本），`.part` 命名与目录准备由调用方
-/// 承担。重试语义（C-3）：拉取中断与校验失败均最多重试 3 次；第 3 次仍失败
-/// 时返回含最后一次错误信息的 Err；取消或最终落位失败也清理 `.part`，保留既有目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Retry {
+    Direct,
+    NextAttempt,
+    Stop,
+}
+
+#[cfg(test)]
 pub(super) fn download_asset_with<F>(
     destination: &Path,
     partial: &Path,
@@ -130,6 +129,33 @@ pub(super) fn download_asset_with<F>(
 where
     F: FnMut(&Path, &mut dyn FnMut(String)) -> Result<(), String>,
 {
+    download_with_policy(
+        destination,
+        partial,
+        expected_size,
+        expected_sha256,
+        cancel,
+        progress,
+        &mut |path, report| fetch(path, report).map_err(|error| (error, Retry::NextAttempt)),
+    )
+}
+
+/// 下载 + 校验重试核心：单次流式拉取经 `fetch` 注入（生产为 HTTP 流式下载
+/// [`download_stream`]，测试注入中断脚本），`.part` 命名与目录准备由调用方
+/// 承担。重试语义（C-3）：拉取中断与校验失败均最多重试 3 次；第 3 次仍失败
+/// 时返回含最后一次错误信息的 Err；取消或最终落位失败也清理 `.part`，保留既有目标。
+fn download_with_policy<F>(
+    destination: &Path,
+    partial: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    fetch: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &mut dyn FnMut(String)) -> Result<(), (String, Retry)>,
+{
     let started = std::time::Instant::now();
     for attempt in 1..=3 {
         let attempt_span = tracing::info_span!("asset_download_attempt", attempt, max_attempts = 3);
@@ -137,11 +163,15 @@ where
         let attempt_started = std::time::Instant::now();
         tracing::info!(event = "asset_attempt_started", attempt, "资产下载尝试开始");
         ensure_not_cancelled(cancel)?;
-        if let Err(error) = fetch(partial, progress) {
+        if let Err((error, retry)) = fetch(partial, progress) {
             // 取消优先于重试语义：用户取消时不发重试提示，直接收场。
             if let Err(cancelled) = ensure_not_cancelled(cancel) {
                 cleanup_download_partial(partial, "cancel_fetch_error");
                 return Err(cancelled);
+            }
+            if retry == Retry::Stop {
+                cleanup_download_partial(partial, "trust_failed");
+                return Err(error);
             }
             if attempt < 3 {
                 tracing::warn!(
@@ -237,22 +267,21 @@ fn download_stream(
     expected_size: u64,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
-) -> Result<(), String> {
+) -> Result<(), (String, Retry)> {
     // P-09 的 ProxyOverride 按每个实际请求目标匹配，不能沿用初始 URL 的代理
     // 策略处理重定向；每跳失败时仅对该目标执行一次代理→直连回退。
     let proxy = jchtools_foundation::system_proxy::read();
     download_attempt(url, partial, expected_size, cancel, progress, &proxy)
-        .map_err(|(message, _)| message)
 }
 
-/// P-09：组件下载首轮即跳过证书身份校验；在取消检查前给出明确提示。
-pub(super) fn announce_certificate_bypass(progress: &mut dyn FnMut(String)) {
-    tracing::warn!(
-        event = "asset_tls_verification_bypassed",
-        certificate_verification = false,
-        "组件下载已跳过服务端证书校验，连接身份不再验证"
+pub(super) fn announce_tls(progress: &mut dyn FnMut(String)) {
+    tracing::info!(
+        event = "asset_tls_policy",
+        certificate_verification = true,
+        trust = "platform",
+        "HTTPS 使用系统信任链"
     );
-    progress("已跳过 TLS 证书校验（连接身份不再验证）".into());
+    progress("HTTPS 下载使用系统证书校验".into());
 }
 
 /// 响应体读取预算（P-09：下载超时口径）。
@@ -294,15 +323,15 @@ pub(super) fn download_attempt(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
     proxy: &jchtools_foundation::system_proxy::SystemProxy,
-) -> Result<(), (String, bool)> {
+) -> Result<(), (String, Retry)> {
     let mut current_url = url.to_string();
     let mut redirects_followed = 0_u32;
-    let mut retry_direct = false;
+    let mut request = Download::new(&current_url, proxy);
     let mut proxy_failure = None;
     // ureq 3 的响应体超时是总预算（见 download_body_budget），同一尝试的
     // 代理跳与直连回退跳共用同一预算。
     let recv_body = download_body_budget(expected_size);
-    announce_certificate_bypass(progress);
+    announce_tls(progress);
     loop {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             tracing::info!(
@@ -311,15 +340,11 @@ pub(super) fn download_attempt(
                 "资产请求尝试已取消"
             );
             cleanup_download_partial(partial, "cancel_before_request");
-            return Err(("用户已取消初始化".to_string(), false));
+            return Err(("用户已取消初始化".to_string(), Retry::Stop));
         }
-        let endpoint = if retry_direct {
-            None
-        } else {
-            proxy.endpoint_for_url(&current_url)
-        };
+        let retry_direct = request.is_fallback();
         let request_id = jchtools_foundation::logging::new_operation_id();
-        let hop_span = tracing::info_span!("asset_http_hop", request_id = %request_id, redirect_hop = redirects_followed, route = if endpoint.is_some() { "proxy" } else if retry_direct { "direct_fallback" } else { "direct" });
+        let hop_span = tracing::info_span!("asset_http_hop", request_id = %request_id, redirect_hop = redirects_followed, route = request.route());
         let _hop_entered = hop_span.enter();
         let hop_started = std::time::Instant::now();
         if retry_direct {
@@ -329,15 +354,9 @@ pub(super) fn download_attempt(
                 "资产请求开始直连回退"
             );
         }
-        let response = match download_request(
-            &current_url,
-            endpoint.as_deref(),
-            recv_body,
-            progress,
-            &request_id,
-        ) {
+        let response = match download_request(&request, recv_body, &request_id) {
             Ok(response) => response,
-            Err((proxy_message, true)) if endpoint.is_some() => {
+            Err((proxy_message, Retry::Direct)) if request.fallback_once() => {
                 tracing::warn!(
                     event = "asset_direct_fallback_retrying",
                     stage = "request",
@@ -347,8 +366,11 @@ pub(super) fn download_attempt(
                 );
                 progress("系统代理连接失败，自动回退直连重试".to_string());
                 proxy_failure = Some(proxy_message);
-                retry_direct = true;
                 continue;
+            }
+            Err((reason, Retry::Stop)) => {
+                let (message, _) = download_attempt_error(&current_url, &mut proxy_failure, reason);
+                return Err((message, Retry::Stop));
             }
             Err((direct_message, _)) => {
                 if retry_direct {
@@ -379,7 +401,7 @@ pub(super) fn download_attempt(
             drop(response);
             current_url = next_url.to_string();
             redirects_followed += 1;
-            retry_direct = false;
+            request = Download::new(&current_url, proxy);
             proxy_failure = None;
             continue;
         }
@@ -409,7 +431,7 @@ pub(super) fn download_attempt(
                 }
                 return Ok(());
             }
-            Err((proxy_message, true)) if endpoint.is_some() => {
+            Err((proxy_message, true)) if request.fallback_once() => {
                 tracing::warn!(
                     event = "asset_direct_fallback_retrying",
                     stage = "body_read",
@@ -420,7 +442,6 @@ pub(super) fn download_attempt(
                 progress("系统代理连接失败，自动回退直连重试".to_string());
                 cleanup_download_partial(partial, "proxy_body_fallback");
                 proxy_failure = Some(proxy_message);
-                retry_direct = true;
             }
             Err((direct_message, _)) => {
                 if retry_direct {
@@ -452,7 +473,7 @@ fn resolve_redirect(
     retry_direct: bool,
     hop_started: std::time::Instant,
     proxy_failure: &mut Option<String>,
-) -> Result<(u16, Option<url::Url>), (String, bool)> {
+) -> Result<(u16, Option<url::Url>), (String, Retry)> {
     let status = response.status().as_u16();
     // ureq checks the redirect limit before looking up Location, including
     // a third 3xx response without a Location header.
@@ -467,7 +488,10 @@ fn resolve_redirect(
         return Err(download_attempt_error(
             current_url,
             proxy_failure,
-            format!("下载请求失败：达到重定向次数上限（3）：{current_url}"),
+            format!(
+                "下载请求失败：达到重定向次数上限（3）：{}",
+                safe_endpoint(current_url)
+            ),
         ));
     }
     let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -512,6 +536,12 @@ fn resolve_redirect(
                 ));
             }
         };
+        if !download_http::valid_redirect(&request_url, &next_url) {
+            return Err((
+                "拒绝不安全的资产重定向，禁止 HTTPS 降级或携带凭据".into(),
+                Retry::Stop,
+            ));
+        }
         tracing::info!(event = "asset_redirect_followed", status, next_url = %safe_endpoint(next_url.as_str()), next_hop = redirects_followed + 1, "资产请求跟随重定向");
         if retry_direct {
             tracing::info!(
@@ -531,15 +561,15 @@ fn download_attempt_error(
     url: &str,
     proxy_failure: &mut Option<String>,
     direct_message: String,
-) -> (String, bool) {
+) -> (String, Retry) {
     if let Some(proxy_message) = proxy_failure.take() {
         proxy_direct_failure(url, &proxy_message, &direct_message)
     } else {
-        (direct_message, false)
+        (direct_message, Retry::NextAttempt)
     }
 }
 
-fn proxy_direct_failure(url: &str, proxy_message: &str, direct_message: &str) -> (String, bool) {
+fn proxy_direct_failure(url: &str, proxy_message: &str, direct_message: &str) -> (String, Retry) {
     tracing::error!(
         event = "asset_proxy_and_direct_failed",
         url = %safe_endpoint(url),
@@ -548,7 +578,7 @@ fn proxy_direct_failure(url: &str, proxy_message: &str, direct_message: &str) ->
     );
     (
         format!("系统代理与直连均失败——系统代理：{proxy_message}；直连：{direct_message}"),
-        false,
+        Retry::NextAttempt,
     )
 }
 
@@ -650,190 +680,62 @@ fn download_response_body(
     Ok(())
 }
 
-/// ureq 传输错误的单次分类结果：`stage`/`variant` 供日志聚合，`retryable`
-/// 是 P-09 直连回退判据，`timed_out` 对应日志字段，`io_error` 携带底层 IO
-/// 错误码来源。合并原先并行的分类表，避免新增错误变体时各表静默漂移。
-struct TransportErrorClass<'a> {
-    stage: &'static str,
-    variant: &'static str,
-    retryable: bool,
-    timed_out: bool,
-    io_error: Option<&'a std::io::Error>,
-}
-
 /// 发起一个不自动跟随重定向的 GET；调用方按新 URL 重新应用系统代理策略。
 /// `recv_body` 为响应体读取总预算（下载与元数据两路口径不同，见
 /// [`download_body_budget`]）。
 pub(super) fn download_request(
-    url: &str,
-    proxy: Option<&str>,
+    download: &Download<'_>,
     recv_body: Duration,
-    progress: &mut dyn FnMut(String),
     request_id: &str,
-) -> Result<ureq::http::Response<ureq::Body>, (String, bool)> {
+) -> Result<ureq::http::Response<ureq::Body>, (String, Retry)> {
     let span = tracing::info_span!("asset_http_request", request_id);
     let _entered = span.enter();
     let started = std::time::Instant::now();
-    let mut route = if proxy.is_some() { "proxy" } else { "direct" };
-    // ureq 3 移植口径：
-    // - `redirects(0)` → `max_redirects(0)` + `max_redirects_will_error(false)`，
-    //   3xx 响应原样返回，由调用方逐跳处理；
-    // - `http_status_as_error(false)`：错误枚举不再携带响应体，4xx/5xx 以
-    //   Ok(Response) 返回，状态分类统一在本函数收口；
-    // - `timeout_connect`/`timeout_read` → `timeout_resolve`/`timeout_connect`/
-    //   `timeout_recv_response`（各 30/30/60 秒，与原连接+单次读超时一致），
-    //   读体改为 `timeout_recv_body` 总预算（见 download_body_budget 的差异说明）。
+    let route = if download.endpoint().is_some() {
+        "proxy"
+    } else {
+        "direct"
+    };
+    let url = download.url();
+    let proxy = download.endpoint();
     let config = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .http_status_as_error(false)
         .timeout_resolve(Some(Duration::from_secs(30)))
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_recv_body(Some(recv_body))
         .user_agent("JchTools-snap-ocr-assets/1");
-    let mut endpoint_proxy = None;
-    if let Some(proxy_url) = proxy {
-        match ureq::Proxy::new(proxy_url) {
-            Ok(parsed) => endpoint_proxy = Some(parsed),
-            // 端点字符串由本仓库解析生成，正常不可能非法；异常时按直连
-            // 继续，不让代理问题阻塞下载（P-09 可用性优先）。
-            Err(error) => {
-                tracing::warn!(
-                    event = "asset_proxy_invalid",
-                    stage = "proxy_parse",
-                    fallback = "direct",
-                    "系统代理地址无效，本次直连"
-                );
-                route = "direct_invalid_proxy";
-                progress(format!("系统代理地址无法解析（{error}），本次直连"));
-            }
-        }
-    }
-    // P-09：两种分支都必须显式写 .proxy(...)。ureq 3 的 Config 默认继承
-    // Proxy::try_from_env() 读到的环境代理，逐跳路由只能由本仓库的系统代理解析决定。
-    let config = config.proxy(endpoint_proxy);
-    // P-09：下载独立 TLS connector 只跳身份检查，TLS 1.2/1.3 签名仍由 rustls 验证。
-    // 构造配置失败与握手失败共用下方 TLS 错误分类，不触发代理直连回退。
-    let agent = crate::download_tls::agent(config.build());
-    tracing::info!(event = "asset_http_request_started", method = "GET", url = %safe_endpoint(url), route, proxy_endpoint = %proxy.map(safe_endpoint).unwrap_or_default(), certificate_verification = false, connect_timeout_ms = 30_000, read_timeout_ms = u64::try_from(recv_body.as_millis()).unwrap_or(u64::MAX), automatic_redirects = 0, "资产 GET 请求开始");
-    let result = agent.and_then(|agent| agent.get(url).call());
+    tracing::info!(event = "asset_http_request_started", method = "GET", url = %safe_endpoint(url), route, proxy_endpoint = %proxy.map(safe_endpoint).unwrap_or_default(), certificate_verification = true, trust = "platform", connect_timeout_ms = 30_000, read_timeout_ms = u64::try_from(recv_body.as_millis()).unwrap_or(u64::MAX), automatic_redirects = 0, "资产 GET 请求开始");
+    let request = download
+        .request(config)
+        .map_err(|_| ("无法解析下载所用的系统代理".to_string(), Retry::Direct))?;
+    #[cfg(test)]
+    let request = match crate::download_tls::fixture_config() {
+        Some(config) => request.config().tls_config(config).build(),
+        None => request,
+    };
+    let result = request.call();
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     let response = match result {
         Ok(response) => response,
         Err(error) => {
-            // ureq 2 → 3 的传输错误分类等价映射（stage 用于日志聚合）：
-            // Dns → HostNotFound；ConnectionFailed 不变；ProxyConnect 与
-            // ProxyUnauthorized（CONNECT 建立失败/CONNECT 407）→ ConnectProxyFailed；
-            // InvalidUrl/UnknownScheme → Http/BadUri；BadStatus/BadHeader → Protocol。
-            // 证书身份失败（旧 tls_certificate 阶段）在跳过证书校验后不会再出现，
-            // 其余 rustls 错误按 tls 归类。错误变体名入日志，不记录错误全文
-            // （P-10：ConnectProxyFailed 等文本可能携带服务端内容）。
-            // P-09 直连回退判据：ureq 2 的 Dns/ConnectionFailed/ProxyConnect/
-            // ProxyUnauthorized/Io 在 ureq 3 的等价种类；Timeout 是旧版以 Io
-            // 携带的连接/读超时在 ureq 3 拆分出的独立种类，保持可回退。
-            let class = match &error {
-                ureq::Error::Timeout(_) => TransportErrorClass {
-                    stage: "timeout",
-                    variant: "Timeout",
-                    retryable: true,
-                    timed_out: true,
-                    io_error: None,
-                },
-                ureq::Error::HostNotFound => TransportErrorClass {
-                    stage: "dns",
-                    variant: "HostNotFound",
-                    retryable: true,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::ConnectionFailed => TransportErrorClass {
-                    stage: "connect",
-                    variant: "ConnectionFailed",
-                    retryable: true,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::ConnectProxyFailed(_) => TransportErrorClass {
-                    stage: "proxy_connect",
-                    variant: "ConnectProxyFailed",
-                    retryable: true,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::Io(error) => TransportErrorClass {
-                    // Io 未入原 stage/variant 表，按通配兜底口径归 transport/Other。
-                    stage: "transport",
-                    variant: "Other",
-                    retryable: true,
-                    timed_out: false,
-                    io_error: Some(error),
-                },
-                ureq::Error::InvalidProxyUrl => TransportErrorClass {
-                    stage: "proxy_connect",
-                    variant: "InvalidProxyUrl",
-                    retryable: false,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::BadUri(_) => TransportErrorClass {
-                    stage: "request_url",
-                    variant: "BadUri",
-                    retryable: false,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::Http(_) => TransportErrorClass {
-                    stage: "request_url",
-                    variant: "Http",
-                    retryable: false,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::Rustls(_) => TransportErrorClass {
-                    stage: "tls",
-                    variant: "Rustls",
-                    retryable: false,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::Tls(_) => TransportErrorClass {
-                    stage: "tls",
-                    variant: "Tls",
-                    retryable: false,
-                    timed_out: false,
-                    io_error: None,
-                },
-                ureq::Error::Protocol(_) => TransportErrorClass {
-                    stage: "response_headers",
-                    variant: "Protocol",
-                    retryable: false,
-                    timed_out: false,
-                    io_error: None,
-                },
-                // 通配兜底显式给 retryable=false：新增错误变体不再依赖并行
-                // 表的一致性，统一按不可回退的 transport/Other 处理。
-                _ => TransportErrorClass {
-                    stage: "transport",
-                    variant: "Other",
-                    retryable: false,
-                    timed_out: false,
-                    io_error: None,
-                },
+            let retry = if download_http::tls_failed(&error) {
+                Retry::Stop
+            } else if download_http::proxy_connection_failed(&error) {
+                Retry::Direct
+            } else {
+                Retry::NextAttempt
             };
-            tracing::error!(
-                event = "asset_http_request_failed",
-                route,
-                stage = class.stage,
-                error_type = "Transport",
-                error_variant = class.variant,
-                error_code = class.io_error.and_then(std::io::Error::raw_os_error),
-                elapsed_ms,
-                timed_out = class.timed_out,
-                retryable = class.retryable,
-                "资产 GET 请求传输失败"
-            );
-            return Err((format!("下载请求失败：{error}"), class.retryable));
+            let stage = match &error {
+                ureq::Error::ConnectProxyFailed(_) => "proxy_connect",
+                ureq::Error::HostNotFound => "dns",
+                _ if retry == Retry::Stop => "tls",
+                _ if retry == Retry::Direct => "connect",
+                _ => "transport",
+            };
+            let reason = download_http::failure_reason(&error);
+            tracing::error!(event="asset_http_request_failed", route,stage, elapsed_ms,
+                 retryable = retry == Retry::Direct, %reason, "资产 GET 请求传输失败");
+            return Err((format!("下载请求失败：{reason}"), retry));
         }
     };
     let status = response.status().as_u16();
@@ -864,7 +766,14 @@ pub(super) fn download_request(
         timed_out = false,
         "资产 GET 请求返回错误状态"
     );
-    Err((format!("下载请求失败：http status: {status}"), retryable))
+    Err((
+        format!("下载请求失败：http status: {status}"),
+        if retryable {
+            Retry::Direct
+        } else {
+            Retry::NextAttempt
+        },
+    ))
 }
 
 pub(super) fn checked_download_total(

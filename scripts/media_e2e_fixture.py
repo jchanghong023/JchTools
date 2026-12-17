@@ -31,6 +31,11 @@ import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts.windows_network import https_environment, system_curl
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import TypeIs
@@ -157,14 +162,12 @@ def portable_tools(environment: dict[str, str], *, offline: bool = False) -> tup
         if offline:
             message = f"离线模式需要 SHA-256 匹配的本地 FFmpeg 归档，文件缺失或损坏：{archive}"
             raise ValueError(message)
-        curl = shutil.which("curl.exe")
-        if curl is None:
-            message = "缺少用于下载固定便携 FFmpeg 的 Windows curl.exe"
-            raise FileNotFoundError(message)
         partial = archive.with_suffix(".zip.download")
         _ = run(
             [
-                curl,
+                system_curl(),
+                "-q",
+                "--ssl-revoke-best-effort",
                 "--fail",
                 "--location",
                 "--proto",
@@ -175,7 +178,7 @@ def portable_tools(environment: dict[str, str], *, offline: bool = False) -> tup
                 str(partial),
                 ARCHIVE_URL,
             ],
-            environment,
+            https_environment(ARCHIVE_URL, environment),
             timeout=600,
         )
         if digest_file(partial) != ARCHIVE_SHA256:

@@ -30,17 +30,23 @@ pub(super) fn environment(
         &["remote", "get-url", remote]
     };
     let url = run_git_ok(git, root, args)?;
-    let url = url.trim();
+    Ok(system_proxy_default(url.trim(), &proxy))
+}
+
+/// 仅补充 Git HTTP(S) 子进程缺省值。传入 Git 展开地址重写后的 URL。
+#[must_use]
+pub fn system_proxy_default(
+    url: &str,
+    proxy: &jchtools_foundation::system_proxy::SystemProxy,
+) -> Option<(&'static str, String)> {
     let target = safe_endpoint(url);
-    let Some((scheme, _)) = url.split_once("://") else {
-        return Ok(None);
-    };
+    let (scheme, _) = url.split_once("://")?;
     let (variable, uppercase) = if scheme.eq_ignore_ascii_case("https") {
         ("https_proxy", "HTTPS_PROXY")
     } else if scheme.eq_ignore_ascii_case("http") {
         ("http_proxy", "HTTP_PROXY")
     } else {
-        return Ok(None);
+        return None;
     };
     if [variable, uppercase, "all_proxy", "ALL_PROXY"]
         .iter()
@@ -52,7 +58,7 @@ pub(super) fn environment(
             variable,
             "Git 保留继承环境中的代理策略"
         );
-        return Ok(None);
+        return None;
     }
     let endpoint = proxy.endpoint_for_url(url);
     if endpoint.is_some() {
@@ -68,5 +74,5 @@ pub(super) fn environment(
             "Git 目标命中系统代理例外表或没有可用端点，不补充代理"
         );
     }
-    Ok(endpoint.map(|endpoint| (variable, endpoint)))
+    endpoint.map(|endpoint| (variable, endpoint))
 }

@@ -8,6 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'windows-download.ps1')
 
 . ([IO.Path]::Combine($PSScriptRoot, 'windows-paths.ps1'))
 function Assert-XbergRelativePath([string]$Path) {
@@ -47,7 +48,7 @@ function Get-XbergReleaseAsset([object]$Release, [string]$Name) {
 function Save-XbergDownload([string]$Url, [string]$Path, [hashtable]$Headers) {
     $part = "$Path.$([guid]::NewGuid().ToString('N')).part"
     try {
-        Invoke-WebRequest -Uri $Url -Headers $Headers -UseBasicParsing -OutFile $part | Out-Null
+        Invoke-JchHttpsDownload -Uri $Url -Headers $Headers -OutFile $part | Out-Null
         Move-Item -LiteralPath $part -Destination $Path -Force
     } finally {
         if (Test-Path -LiteralPath $part) {Remove-Item -LiteralPath $part -Force}

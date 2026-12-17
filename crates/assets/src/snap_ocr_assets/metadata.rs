@@ -1,4 +1,4 @@
-use super::download::{announce_certificate_bypass, download_request, is_read_timeout};
+use super::download::{announce_tls, download_request, is_read_timeout, Retry};
 use crate::asset_util::ensure_not_cancelled;
 use std::io::Read;
 use std::sync::atomic::AtomicBool;
@@ -28,14 +28,15 @@ pub(super) fn fetch_release_json_with_proxy(
     let _entered = span.enter();
     let started = std::time::Instant::now();
     tracing::info!(event = "release_metadata_started", url = %jchtools_foundation::logging::safe_url(url), max_bytes = MAX_METADATA_BYTES, "发布元数据查询开始");
-    announce_certificate_bypass(progress);
-    let endpoint = proxy.endpoint_for_url(url);
-    let mut direct = false;
+    announce_tls(progress);
+    let mut request = jchtools_foundation::download_http::Download::new(url, proxy);
+    let mut proxy_failure = None;
     let mut attempt_number = 0;
     loop {
+        let direct = request.is_fallback();
         attempt_number += 1;
         let request_id = jchtools_foundation::logging::new_operation_id();
-        let attempt_span = tracing::info_span!("release_metadata_attempt", attempt = attempt_number, request_id = %request_id, route = if direct { "direct_fallback" } else if endpoint.is_some() { "proxy" } else { "direct" });
+        let attempt_span = tracing::info_span!("release_metadata_attempt", attempt = attempt_number, request_id = %request_id, route = request.route());
         let _attempt_entered = attempt_span.enter();
         let attempt_started = std::time::Instant::now();
         let mut stage = "cancel_check";
@@ -55,13 +56,12 @@ pub(super) fn fetch_release_json_with_proxy(
             ensure_not_cancelled(cancel).map_err(|error| (error, false))?;
             stage = "request";
             let response = download_request(
-                url,
-                if direct { None } else { endpoint.as_deref() },
+                &request,
                 // 发布元数据上限 2MB，60 秒总预算与既有单次读超时口径相当。
                 Duration::from_secs(60),
-                progress,
                 &request_id,
-            )?;
+            )
+            .map_err(|(message, retry)| (message, retry == Retry::Direct))?;
             let status = response.status().as_u16();
             if (300..400).contains(&status) {
                 tracing::warn!(
@@ -122,7 +122,7 @@ pub(super) fn fetch_release_json_with_proxy(
                 );
                 return Ok(value);
             }
-            Err((message, true)) if endpoint.is_some() && !direct => {
+            Err((message, true)) if request.fallback_once() => {
                 tracing::warn!(
                     event = "release_metadata_direct_retrying",
                     stage,
@@ -131,7 +131,7 @@ pub(super) fn fetch_release_json_with_proxy(
                     "经系统代理查询失败，直连重试一次"
                 );
                 progress(format!("经系统代理查询失败，直连重试一次：{message}"));
-                direct = true;
+                proxy_failure = Some(message);
             }
             Err((message, _)) => {
                 if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -152,7 +152,12 @@ pub(super) fn fetch_release_json_with_proxy(
                         "发布元数据查询失败"
                     );
                 }
-                return Err(message);
+                return Err(match proxy_failure {
+                    Some(cause) if !cancel.load(std::sync::atomic::Ordering::Acquire) => {
+                        format!("系统代理查询失败（{cause}），直连查询失败（{message}）")
+                    }
+                    _ => message,
+                });
             }
         }
     }

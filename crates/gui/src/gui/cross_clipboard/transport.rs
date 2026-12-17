@@ -227,6 +227,66 @@ impl<'a> Session<'a> {
         cmd
     }
 
+    fn apply_network_defaults(&self, command: &mut Command, push: bool) -> Result<(), String> {
+        let proxy = jchtools_foundation::system_proxy::read();
+        if !proxy.is_enabled() {
+            return Ok(());
+        }
+        let url = self.network_url(push)?;
+        if let Some((name, endpoint)) =
+            jchtools_git_tools::git_tools::system_proxy_default(&url, &proxy)
+        {
+            command.env(name, endpoint);
+        }
+        Ok(())
+    }
+
+    fn network_url(&self, push: bool) -> Result<String, String> {
+        // 只在本地展开 Git 的 insteadOf 和 pushInsteadOf，保持隔离环境和取消边界。
+        let mut resolve = self.command();
+        // Git 2.56 可列出 -c 临时远端，但 remote get-url 要求已写入仓库的远端。
+        // 用本次隔离目录的随机名定位 push 行，不将 URL 写入配置文件。
+        let remote = self
+            .root
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("无法确定临时 Git 缓存名称。")?;
+        if push {
+            resolve
+                .arg("-c")
+                .arg(format!("remote.{remote}.url={}", self.url))
+                .args(["remote", "--verbose"]);
+        } else {
+            resolve.args(["ls-remote", "--get-url", "--", self.url]);
+        }
+        let error = "无法确定系统 Git 的目标地址。";
+        let output = run_with_timeout_cancel(&mut resolve, Duration::from_secs(8), self.cancel)
+            .map_err(|_| {
+                if self.cancel.load(Ordering::Acquire) {
+                    CANCELLED
+                } else {
+                    error
+                }
+            })?;
+        if !output.status.success() || output.stdout_truncated {
+            return Err(error.into());
+        }
+        let text = str::from_utf8(&output.stdout).map_err(|_| error)?;
+        let url = if push {
+            text.lines()
+                .find_map(|line| {
+                    line.strip_prefix(remote)?
+                        .strip_prefix('\t')?
+                        .strip_suffix(" (push)")
+                })
+                .ok_or(error)?
+        } else {
+            text.trim_end()
+        };
+        Ok(url.to_owned())
+    }
+
     fn execute(&self, stage: &str, args: &[&str]) -> Result<CapturedOutput, String> {
         self.execute_bounded(stage, args, None)
     }
@@ -239,6 +299,9 @@ impl<'a> Session<'a> {
     ) -> Result<CapturedOutput, String> {
         let timeout = Duration::from_secs(if self.interactive { 120 } else { 20 });
         let mut command = self.command();
+        if matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push")) {
+            self.apply_network_defaults(&mut command, args[0] == "push")?;
+        }
         command.args(args);
         let output = match limit {
             // 两条流共用上限；小正文失败时仍应拿到可分类的 Git 诊断。

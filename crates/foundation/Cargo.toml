@@ -12,11 +12,15 @@ categories = ["config", "development-tools::debugging"]
 
 [features]
 default = []
+download-http = ["dep:ureq", "dep:rustls", "dep:url"]
 perf-tracing = []
 # 仅隔离测试使用；普通启动与生产打包不启用环境覆盖。
 test-hooks = []
 
 [dependencies]
+ureq = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"], optional = true }
 directories-next = { workspace = true }
 rusqlite = { workspace = true }
 tracing = { workspace = true }

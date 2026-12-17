@@ -9,6 +9,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use super::*;
+use jchtools_foundation::{
+    download_http::{failure_reason, proxy_connection_failed},
+    system_proxy::SystemProxy,
+};
+use ureq::Error;
 
 const TEST_BUDGET: Duration = Duration::from_secs(2);
 
@@ -85,7 +90,7 @@ fn failed_proxy_connect_falls_back_to_strict_tls() {
     });
     let result = get(
         &format!("https://{direct}/installer/test.exe"),
-        Some(&format!("http://{proxy}")),
+        &SystemProxy::from_registry_values(1, Some(&proxy.to_string()), None),
         TEST_BUDGET,
         &AtomicBool::new(false),
     );
@@ -108,7 +113,7 @@ fn invalid_certificate_through_proxy_does_not_attempt_direct_connection() {
     });
     let result = get(
         &format!("https://{target}/stable-index.json"),
-        Some(&format!("http://{proxy}")),
+        &SystemProxy::from_registry_values(1, Some(&proxy.to_string()), None),
         TEST_BUDGET,
         &AtomicBool::new(false),
     );
@@ -136,9 +141,85 @@ fn redirects_and_offline_connections_are_failures_not_release_candidates() {
     }
     let result = get(
         "https://127.0.0.1:0/",
-        None,
+        &SystemProxy::default(),
         TEST_BUDGET,
         &AtomicBool::new(false),
     );
     assert!(result.is_err());
+}
+
+// P-09 / P-16：代理拒绝 CONNECT 后，即使直连也失败，仍应看到原始原因。
+#[test]
+fn failed_direct_retry_keeps_the_proxy_status() {
+    let (proxy, thread) = loopback(|mut stream| {
+        expect_anonymous_connect(&mut stream);
+        stream
+            .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+    let result = get(
+        "https://127.0.0.1:0/stable-index.json",
+        &SystemProxy::from_registry_values(1, Some(&proxy.to_string()), None),
+        TEST_BUDGET,
+        &AtomicBool::new(false),
+    );
+    thread.join().unwrap();
+    let message = result.err().unwrap();
+    assert!(
+        message.contains("407") && message.contains("直连"),
+        "{message}"
+    );
+}
+
+// P-09 / P-16：当前区域可变，无需命令行环境变量，直连与代理均须校验系统信任链。
+#[test]
+fn update_uses_system_trust_with_and_without_a_gateway() {
+    for server in ["east.corp.example:8080", "west.corp.example:3128"] {
+        let settings = SystemProxy::from_registry_values(
+            1,
+            Some(server),
+            Some("*.corp.example;10.*;127.0.0.1;<local>"),
+        );
+        for target in [
+            "https://maven.cnb.cool/",
+            "https://host.corp.example/",
+            "https://local/",
+        ] {
+            let config = Download::new(target, &settings)
+                .config(super::settings(TEST_BUDGET))
+                .unwrap();
+            if target == "https://maven.cnb.cool/" {
+                let proxy = config.proxy().unwrap();
+                assert_eq!(format!("{}:{}", proxy.host(), proxy.port()), server);
+                assert!(!proxy.resolve_target());
+            } else {
+                assert!(config.proxy().is_none());
+            }
+            assert!(config.https_only());
+            assert!(matches!(
+                config.tls_config().root_certs(),
+                ureq::tls::RootCerts::PlatformVerifier
+            ));
+            assert!(!config.tls_config().disable_verification());
+        }
+    }
+}
+
+// P-10：rustls 握手错误常由 I/O 包装，不能归入连接失败并回退直连。
+#[test]
+fn tls_errors_keep_the_specific_cause_and_stop() {
+    use rustls::CertificateError as Cert;
+    for (cause, expected) in [
+        (Cert::UnknownIssuer, "签发者"),
+        (Cert::Revoked, "吊销"),
+        (Cert::Expired, "过期"),
+        (Cert::NotValidForName, "域名"),
+    ] {
+        let error = Error::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(cause),
+        ));
+        assert!(!proxy_connection_failed(&error));
+        assert!(failure_reason(&error).contains(expected));
+    }
 }
