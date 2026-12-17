@@ -136,6 +136,41 @@ pub(crate) fn allowed(u: &Url) -> bool {
             Some("login.huawei.com" | "login.inner.welink.huawei.com" | "inner.welink.huawei.com")
         )
 }
+// 两个登录服务会动态选择中间路径；业务域名仅允许 SSO 和会议室入口。
+fn navigation_target(u: &Url) -> bool {
+    match u.host_str() {
+        Some("login.huawei.com" | "login.inner.welink.huawei.com") => true,
+        Some("inner.welink.huawei.com") => {
+            matches!(path_class(u), "meetingroom" | "sso") && u.path() != "/sso/v1/session/token"
+        }
+        _ => false,
+    }
+}
+
+fn path_class(u: &Url) -> &'static str {
+    let path = u.path();
+    if matches!(
+        path.trim_end_matches('/'),
+        "/meetingroom" | "/meetingroom/index.html"
+    ) {
+        "meetingroom"
+    } else if path.starts_with("/sso/") {
+        "sso"
+    } else if path.starts_with("/login1/") {
+        "login"
+    } else if path.starts_with("/oauth2/") {
+        "oauth"
+    } else if path == "/" {
+        "root"
+    } else {
+        "other"
+    }
+}
+
+fn has_code(u: &Url) -> bool {
+    u.query_pairs().any(|(k, v)| k == "code" && !v.is_empty())
+}
+
 fn parse(s: &str) -> Reply<Url> {
     Url::parse(s).map_err(|_| Error::Redirect)
 }
@@ -244,7 +279,13 @@ impl Client {
             );
             return Err(Error::Redirect);
         }
-        let mut headers = String::from("Accept: application/json\r\n");
+        // 与 httpx 一致，SSO 导航接收 HTML 等任意类型，API 仍请求 JSON。
+        let accept = if body.is_none() && !auth && u.as_str() != TOKEN {
+            "*/*"
+        } else {
+            "application/json"
+        };
+        let mut headers = format!("Accept: {accept}\r\n");
         if body.is_some() {
             headers.push_str("Content-Type: application/json\r\n");
         }
@@ -281,6 +322,9 @@ impl Client {
         let started = std::time::Instant::now();
         tracing::info!(
             event = "meeting_request_started",
+            accept,
+            authenticated_api = auth,
+            query_present = u.query().is_some(),
             request_bytes = bytes.as_ref().map_or(0, String::len),
             timeout_ms = 30000,
             "会议服务请求开始"
@@ -298,6 +342,9 @@ impl Client {
         tracing::info!(
             event = "meeting_request",
             status = r.status,
+            set_cookie_count = r.values("Set-Cookie").count(),
+            location_count = r.values("Location").count(),
+            json_object = r.body.is_object(),
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "会议服务响应"
         );
@@ -338,79 +385,87 @@ impl Client {
         }
         Ok(r)
     }
+    // 仅登录导航使用。密码 POST、带授权头的 API 和预约请求均不在这里重放。
     fn follow(
         &mut self,
         mut u: Url,
         cancel: &dyn Fn() -> bool,
         trace: &mut LoginTrace,
     ) -> Reply<(Url, Response)> {
-        for _ in 0..10 {
-            if !allowed(&u) {
-                return Err(trace.reject("origin_denied"));
-            }
-            let valid = match u.host_str() {
-                Some("inner.welink.huawei.com") => {
-                    u.path().trim_end_matches('/') == "/meetingroom"
-                        || u.path().starts_with("/sso/")
-                }
-                Some("login.inner.welink.huawei.com") => u.path().starts_with("/sso/"),
-                Some("login.huawei.com") => {
-                    u.path().starts_with("/login1/") || u.path().starts_with("/oauth2/")
-                }
-                _ => false,
-            };
-            if !valid {
-                return Err(trace.reject("path_denied"));
-            }
-            let r = self.send(&u, None, false, cancel)?;
+        const MAX_REDIRECTS: u8 = 20;
+        for hop in 0..=MAX_REDIRECTS {
+            let _step =
+                tracing::info_span!("meeting_navigation", stage = trace.stage, hop).entered();
+            trace.last_status = None;
+            let r = self.send(&u, None, false, cancel).inspect_err(|_| {
+                trace.reason = Some("navigation_request_failed");
+            })?;
             trace.last_status = Some(r.status);
             if !matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+                tracing::info!(event="meeting_landing", origin=%u.origin().ascii_serialization(),
+                    status=r.status, code_present=has_code(&u), path_class=path_class(&u),
+                    "登录导航结束");
                 return Ok((u, r));
             }
-            let next = r
-                .values("Location")
+            let mut locations = r.values("Location");
+            let raw = locations
                 .next()
+                .filter(|v| !v.is_empty())
                 .ok_or_else(|| trace.reject("missing_location"))?;
-            let next_url = u.join(next).map_err(|_| trace.reject("invalid_location"))?;
-            let origin = next_url.origin().ascii_serialization();
-            let path_class = match (next_url.host_str(), next_url.path()) {
-                (Some("inner.welink.huawei.com"), "/meetingroom" | "/meetingroom/") => {
-                    "meetingroom"
-                }
-                (Some("inner.welink.huawei.com" | "login.inner.welink.huawei.com"), path)
-                    if path.starts_with("/sso/") =>
-                {
-                    "sso"
-                }
-                (Some("login.huawei.com"), path) if path.starts_with("/login1/") => "login",
-                (Some("login.huawei.com"), path) if path.starts_with("/oauth2/") => "oauth",
-                _ => "other",
-            };
-            tracing::info!(event="meeting_redirect", hop=trace.redirects+1, source=%u.origin().ascii_serialization(), status=r.status, destination_origin=%origin, path_class, "会议登录跳转");
-            u = next_url;
+            if locations.next().is_some() {
+                return Err(trace.reject("ambiguous_location"));
+            }
+            let next = u.join(raw).map_err(|_| trace.reject("invalid_location"))?;
             trace.redirects += 1;
+            let denied = if hop == MAX_REDIRECTS {
+                Some("redirect_limit")
+            } else if !allowed(&next) {
+                Some("origin_denied")
+            } else if !navigation_target(&next) {
+                Some("path_denied")
+            } else {
+                None
+            };
+            tracing::info!(event="meeting_redirect", source=%u.origin().ascii_serialization(),
+                status=r.status, destination_origin=%next.origin().ascii_serialization(),
+                path_class=path_class(&next), path_depth=next.path_segments().map(|p| p.filter(|part| !part.is_empty()).count()),
+                code_present=has_code(&next), query_present=next.query().is_some(),
+                has_userinfo=!next.username().is_empty() || next.password().is_some(),
+                decision=if denied.is_some() {"stop"} else {"follow"}, reason=denied,
+                "会议登录跳转校验");
+            if let Some(reason) = denied {
+                return Err(trace.reject(reason));
+            }
+            u = next;
         }
         Err(trace.reject("redirect_limit"))
     }
     pub(crate) fn login(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
         let operation_id = jchtools_foundation::logging::new_operation_id();
+        let started = std::time::Instant::now();
         let span = tracing::info_span!("meeting_login", %operation_id);
         let _entered = span.enter();
         let mut trace = LoginTrace {
             stage: "w3_login",
             ..LoginTrace::default()
         };
-        tracing::info!(event="meeting_login_started", account=%self.user, stage=trace.stage, "会议室登录开始");
+        tracing::info!(event="meeting_login_started", account=%self.user, stage=trace.stage, flow="w3_sso_v2", "会议室登录开始");
         let result = self.login_inner(cancel, &mut trace);
+        let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
         match result {
             Ok(()) => {
-                tracing::info!(event = "meeting_login_succeeded", account = %self.user, "会议室登录成功")
+                tracing::info!(event = "meeting_login_succeeded", elapsed_ms, redirects=trace.redirects, token_present=!self.token.is_empty(), xsrf_present=!self.xsrf.is_empty(), account = %self.user, "会议室登录成功");
             }
             Err(Error::Cancelled) => {
-                tracing::info!(event = "meeting_login_cancelled", "会议室登录已取消");
+                tracing::info!(
+                    event = "meeting_login_cancelled",
+                    elapsed_ms,
+                    stage = trace.stage,
+                    "会议室登录已取消"
+                );
             }
             Err(error) => tracing::error!(
-                event = "meeting_login_failed",
+                event = "meeting_login_failed", elapsed_ms,
                 account = %self.user,
                 stage = trace.stage,
                 reason = trace.reason,
@@ -426,9 +481,28 @@ impl Client {
         self.token.clear();
         self.xsrf.clear();
         let payload = json!({"lang":"zh_CN","loginAccount":self.user,"uid":self.user,"password":self.password});
-        let r = self.send(&parse(LOGIN)?, Some(payload), false, cancel)?;
+        let r = self
+            .send(&parse(LOGIN)?, Some(payload), false, cancel)
+            .inspect_err(|_| {
+                trace.reason = Some("w3_request_failed");
+            })?;
         trace.last_status = Some(r.status);
+        tracing::info!(
+            event = "meeting_w3_response",
+            status = r.status,
+            status_code = number(&r.body["statusCode"]),
+            status_code_present = !r.body["statusCode"].is_null(),
+            json_object = r.body.is_object(),
+            "W3 登录响应校验"
+        );
         r.check().map_err(|e| {
+            trace.reason = Some(if matches!(e, Error::Redirect) {
+                "password_redirect_blocked"
+            } else if r.status >= 400 {
+                "w3_http_error"
+            } else {
+                "w3_invalid_response"
+            });
             if matches!(e, Error::Network | Error::Rate(_)) {
                 e
             } else {
@@ -436,6 +510,7 @@ impl Client {
             }
         })?;
         if !r.body["statusCode"].is_null() && number(&r.body["statusCode"]) != Some(0) {
+            trace.reason = Some("w3_rejected");
             return Err(Error::Auth);
         }
         trace.stage = "sso_redirect";
@@ -447,22 +522,23 @@ impl Client {
         let mut url = parse(REDIRECT)?;
         url.query_pairs_mut().append_pair("redirect_uri", PAGE);
         let (landed, response) = self.follow(url, cancel, trace)?;
-        if response.status >= 400 {
+        if response.status >= 300 {
+            trace.reason = Some("sso_http_error");
             return response.check().and(Err(Error::Auth));
         }
-        if landed.host_str() != Some("inner.welink.huawei.com")
-            || landed.path().trim_end_matches('/') != "/meetingroom"
-        {
-            return Err(trace.reject("unexpected_landing"));
+        // 与 httpx 一样在最终 URL 提取 code。来源与导航用途已逐跳验证，
+        // 授权码仅发给固定 CALLBACK，不接受服务端提供的回调地址。
+        let mut codes = landed.query_pairs().filter(|(key, _)| key == "code");
+        let Some((_, code)) = codes.next().filter(|(_, value)| !value.is_empty()) else {
+            if path_class(&landed) != "meetingroom" {
+                return Err(trace.reject("unexpected_landing"));
+            }
+            trace.reason = Some("missing_code");
+            return Err(Error::Auth);
+        };
+        if codes.next().is_some() {
+            return Err(trace.reject("ambiguous_code"));
         }
-        let code = landed
-            .query_pairs()
-            .find(|(k, v)| k == "code" && !v.is_empty())
-            .ok_or_else(|| {
-                trace.reason = Some("missing_code");
-                Error::Auth
-            })?
-            .1;
         trace.stage = "sso_callback";
         tracing::info!(
             event = "meeting_login_stage",
@@ -471,8 +547,13 @@ impl Client {
         );
         let mut cb = parse(CALLBACK)?;
         cb.query_pairs_mut().append_pair("code", &code);
-        let (_, callback) = self.follow(cb, cancel, trace)?;
-        if callback.status >= 400 {
+        let (callback_url, callback) = self.follow(cb, cancel, trace)?;
+        tracing::info!(event="meeting_callback_result", status=callback.status,
+            origin=%callback_url.origin().ascii_serialization(), path_class=path_class(&callback_url),
+            decision=if callback.status >= 300 { "stop" } else { "verify_session" },
+            "会议回调完成，按会话令牌判断登录结果");
+        if callback.status >= 300 {
+            trace.reason = Some("callback_http_error");
             return callback.check().and(Err(Error::Auth));
         }
         trace.stage = "session_token";
@@ -485,19 +566,36 @@ impl Client {
         self.refresh(cancel, Some(trace))
     }
     fn refresh(&mut self, cancel: &dyn Fn() -> bool, trace: Option<&mut LoginTrace>) -> Reply<()> {
-        let r = self.send(&parse(TOKEN)?, None, false, cancel)?;
+        let mut trace = trace;
+        let r = self
+            .send(&parse(TOKEN)?, None, false, cancel)
+            .inspect_err(|_| {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.reason = Some("session_request_failed");
+                }
+            })?;
+        let token = ["data", "token"]
+            .iter()
+            .find_map(|key| r.body[*key].as_str().filter(|s| !s.is_empty() && clean(s)));
+        tracing::info!(
+            event = "meeting_session_response",
+            status = r.status,
+            token_present = token.is_some(),
+            xsrf_present = !self.xsrf.is_empty(),
+            "会议会话响应校验"
+        );
+        let result = r.check().and(token.ok_or(Error::Protocol));
         if let Some(trace) = trace {
             trace.last_status = Some(r.status);
-            if (300..400).contains(&r.status) {
-                return Err(trace.reject("unexpected_token_redirect"));
+            if result.is_err() {
+                trace.reason = Some(match r.status {
+                    300..=399 => "unexpected_token_redirect",
+                    200..=299 => "missing_or_invalid_token",
+                    _ => "session_http_error",
+                });
             }
         }
-        r.check()?;
-        ["data", "token"]
-            .iter()
-            .find_map(|key| r.body[*key].as_str().filter(|s| !s.is_empty() && clean(s)))
-            .ok_or(Error::Protocol)?
-            .clone_into(&mut self.token);
+        result?.clone_into(&mut self.token);
         Ok(())
     }
     pub(crate) fn recover(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
@@ -533,7 +631,7 @@ impl Client {
                 "会议室搜索完成"
             ),
             Err(error) => {
-                tracing::warn!(event="meeting_search_failed", error_type=?error, decision="stop", "会议室搜索结束")
+                tracing::warn!(event="meeting_search_failed", error_type=?error, decision="stop", "会议室搜索结束");
             }
         }
         result

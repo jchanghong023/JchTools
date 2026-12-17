@@ -15,9 +15,8 @@ use windows_sys::Win32::{
         ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE, ERROR_WINHTTP_SECURE_CHANNEL_ERROR,
         ERROR_WINHTTP_SECURE_FAILURE, ERROR_WINHTTP_SECURE_FAILURE_PROXY,
         ERROR_WINHTTP_SECURE_INVALID_CA, ERROR_WINHTTP_SECURE_INVALID_CERT,
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION,
-        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
-        WINHTTP_QUERY_RAW_HEADERS_CRLF,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_REDIRECTS,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_RAW_HEADERS_CRLF,
     },
     Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -211,8 +210,8 @@ fn observe_connection(handle: &Handle) {
         return;
     }
     tracing::info!(event = "meeting_connection_observed", local = ?connection_address(&info.LocalAddress),
-        peer = ?connection_address(&info.RemoteAddress), proxy_mode = "automatic_system",
-        "WinHTTP 已返回实际连接地址，地址本身不能证明是否经过代理");
+        peer = ?connection_address(&info.RemoteAddress), proxy_mode = "direct",
+        "WinHTTP 直连会话的本地地址和对端地址");
 }
 
 pub(crate) struct Http(Handle);
@@ -220,15 +219,17 @@ impl Http {
     pub(crate) fn new() -> Reply<Self> {
         tracing::info!(
             event = "meeting_transport_open",
-            proxy_mode = "automatic_system",
-            actual_route = "unknown_winhttp",
+            proxy_mode = "direct",
+            system_proxy_used = false,
+            environment_proxy_used = false,
+            tls_validation = "windows_default",
             timeout_ms = 30000,
             "创建会议网络会话"
         );
-        // SAFETY: 同步会话，代理从系统获取，用户代理字符串以零结尾。
+        // SAFETY: 仅本会议会话直连。代理参数为空，用户代理字符串以零结尾。
         let session = Handle::take(
             unsafe {
-                WinHttpOpen(wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36").as_ptr(),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,null(),null(),0)
+                WinHttpOpen(wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36").as_ptr(),WINHTTP_ACCESS_TYPE_NO_PROXY,null(),null(),0)
             },
             "open",
         )?;
@@ -237,6 +238,13 @@ impl Http {
             unsafe { WinHttpSetTimeouts(session.0, 30000, 30000, 30000, 30000) },
             "timeouts",
         )?;
+        tracing::info!(
+            event = "meeting_transport_ready",
+            proxy_mode = "direct",
+            access_type = WINHTTP_ACCESS_TYPE_NO_PROXY,
+            timeout_ms = 30000,
+            "会议直连会话已建立"
+        );
         Ok(Self(session))
     }
 }
@@ -247,7 +255,7 @@ impl Transport for Http {
         Ok(())
     }
     fn request(&mut self, url: &url::Url, headers: &str, body: Option<&[u8]>) -> Reply<Response> {
-        tracing::info!(event="meeting_transport_started", target=%url.origin().ascii_serialization(), method=if body.is_some() { "POST" } else { "GET" }, proxy_mode="automatic_system", actual_route="unknown_winhttp", "开始 WinHTTP 请求");
+        tracing::info!(event="meeting_transport_started", target=%url.origin().ascii_serialization(), method=if body.is_some() { "POST" } else { "GET" }, proxy_mode="direct", access_type=WINHTTP_ACCESS_TYPE_NO_PROXY, "开始 WinHTTP 请求");
         let host = wide(url.host_str().ok_or(Error::Redirect)?);
         let path = wide(&url[url::Position::BeforePath..url::Position::AfterQuery]);
         let verb = wide(if body.is_some() { "POST" } else { "GET" });

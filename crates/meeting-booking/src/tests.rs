@@ -232,6 +232,7 @@ fn capture_child(test_name: &str) -> std::io::Result<bool> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", test_name, "--nocapture"])
         .env(MARKER, test_name)
+        .env_remove("JCH_LOG_LEVEL")
         .status()?;
     assert!(status.success(), "会议日志隔离测试失败");
     Ok(false)
@@ -368,4 +369,216 @@ fn mb06_retry_identifies_both_attempts_without_query_body() -> std::io::Result<(
     assert_eq!(ids[0], ids[1]);
     assert!(!text.contains("replacement-secret") && !text.contains("private-input"));
     Ok(())
+}
+
+fn redirect(status: u16, target: &str) -> Response {
+    Response {
+        status,
+        headers: format!("location: {target}\r\nSet-Cookie: session=cookie-secret; Secure"),
+        body: Value::Null,
+    }
+}
+
+#[test]
+fn mb06_python_sso_chain_and_diagnostics() -> std::io::Result<()> {
+    if !capture_child("tests::mb06_python_sso_chain_and_diagnostics")? {
+        return Ok(());
+    }
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(std::sync::Mutex::new(log.reopen()?))
+        .finish();
+    let calls = Calls::default();
+    let mut client = Client::new(
+        Box::new(Mock {
+            replies: VecDeque::from([
+                response(200, json!({"statusCode":0})),
+                redirect(
+                    302,
+                    "https://login.huawei.com/auth/opaque-secret?state=state-secret",
+                ),
+                redirect(303, "../authorize"),
+                redirect(307, "//login.inner.welink.huawei.com/bridge"),
+                redirect(
+                    302,
+                    "https://inner.welink.huawei.com/meetingroom/?code=code-secret",
+                ),
+                response(200, Value::Null),
+                redirect(308, "/callback/complete"),
+                response(200, Value::Null),
+                response(200, json!({"token":"token-secret"})),
+            ]),
+            calls: Rc::clone(&calls),
+        }),
+        "account".into(),
+        "password-secret".into(),
+    );
+    assert_eq!(
+        tracing::subscriber::with_default(subscriber, || client.login(&|| false)),
+        Ok(())
+    );
+    let requests = calls.borrow();
+    assert_eq!(requests.len(), 9);
+    assert_eq!(requests[0].2["password"], "password-secret");
+    assert_eq!(requests[2].0, "/auth/opaque-secret");
+    assert_eq!(requests[3].0, "/authorize");
+    assert_eq!(requests[6].0, "/sso/v3/auth/callbackCode/switch");
+    for (i, (_, headers, body)) in requests.iter().enumerate() {
+        assert!(!headers.contains("Authorization:"));
+        if i > 0 {
+            assert!(body.is_null());
+        }
+        if i == 0 || i == 8 {
+            assert!(headers.contains("Accept: application/json"));
+        } else {
+            assert!(headers.contains("Accept: */*"));
+        }
+    }
+    let text = std::fs::read_to_string(log.path())?;
+    assert_eq!(text.matches("event=\"meeting_redirect\"").count(), 5);
+    for expected in [
+        "meeting_login_succeeded",
+        "decision=\"follow\"",
+        "code_present=true",
+        "set_cookie_count=1",
+        "token_present=true",
+        "login.huawei.com",
+        "elapsed_ms",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    assert!(!text.contains("-secret"));
+    Ok(())
+}
+
+#[test]
+fn mb06_login_failures_in_default_log() -> std::io::Result<()> {
+    if !capture_child("tests::mb06_login_failures_in_default_log")? {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let guard = jchtools_foundation::logging::init(dir.path())
+        .ok_or_else(|| std::io::Error::other("未初始化诊断日志"))?;
+    let mut failures = vec![
+        (redirect(302, ""), "missing_location"),
+        (redirect(302, "https://[bad"), "invalid_location"),
+        (
+            redirect(302, "/first\r\nLocation: /second"),
+            "ambiguous_location",
+        ),
+        (
+            redirect(302, "http://login.huawei.com/test"),
+            "origin_denied",
+        ),
+        (
+            redirect(302, "https://alice:password-secret@login.huawei.com/test"),
+            "origin_denied",
+        ),
+        (
+            redirect(
+                302,
+                "https://inner.welink.huawei.com/meetingroom/schedule/v1/bookings",
+            ),
+            "path_denied",
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (reply, reason) in failures.drain(..) {
+        let calls = Calls::default();
+        let mut client = Client::new(
+            Box::new(Mock {
+                replies: VecDeque::from([response(200, json!({"statusCode":0})), reply]),
+                calls: Rc::clone(&calls),
+            }),
+            "sample-account".into(),
+            "password-secret".into(),
+        );
+        assert_eq!(client.login(&|| false), Err(Error::Redirect));
+        assert_eq!(calls.borrow().len(), 2);
+        expected.push(reason);
+    }
+    drop(guard);
+    let mut text = String::new();
+    for entry in std::fs::read_dir(dir.path().join("logs"))? {
+        text.push_str(&std::fs::read_to_string(entry?.path())?);
+    }
+    assert_eq!(
+        text.matches("event=meeting_login_failed").count(),
+        expected.len()
+    );
+    for field in expected.into_iter().chain([
+        "w3_sso_v2",
+        "sample-account",
+        "operation_id=",
+        "request_id=",
+        "stage=\"sso_redirect\"",
+        "last_status=302",
+        "set_cookie_count=1",
+        "decision=\"stop\"",
+        "level=ERROR",
+    ]) {
+        assert!(text.contains(field), "missing {field}");
+    }
+    assert!(!text.contains("-secret"));
+    Ok(())
+}
+
+#[test]
+fn mb06_navigation_limits_and_password_not_replayed() {
+    for status in [307, 308] {
+        let calls = Calls::default();
+        let mut client = Client::new(
+            Box::new(Mock {
+                replies: VecDeque::from([redirect(
+                    status,
+                    "https://login.inner.welink.huawei.com/sso/",
+                )]),
+                calls: Rc::clone(&calls),
+            }),
+            "sample".into(),
+            "password-secret".into(),
+        );
+        assert_eq!(client.login(&|| false), Err(Error::Auth));
+        assert_eq!(calls.borrow().len(), 1);
+    }
+    let calls = Calls::default();
+    let mut replies = VecDeque::from([response(200, json!({"statusCode":0}))]);
+    replies.extend((0..21).map(|_| redirect(302, "/loop")));
+    let mut client = Client::new(
+        Box::new(Mock {
+            replies,
+            calls: Rc::clone(&calls),
+        }),
+        "sample".into(),
+        "dummy".into(),
+    );
+    assert_eq!(client.login(&|| false), Err(Error::Redirect));
+    assert_eq!(calls.borrow().len(), 22);
+}
+
+#[test]
+fn mb06_code_on_trusted_sso_landing_uses_fixed_callback() {
+    let calls = Calls::default();
+    let mut client = Client::new(
+        Box::new(Mock {
+            replies: VecDeque::from([
+                response(200, json!({"statusCode":0})),
+                redirect(302, "https://inner.welink.huawei.com/sso/finish?code=demo"),
+                response(200, Value::Null),
+                response(200, Value::Null),
+                response(200, json!({"data":"demo-token"})),
+            ]),
+            calls: Rc::clone(&calls),
+        }),
+        "sample".into(),
+        "dummy".into(),
+    );
+    assert_eq!(client.login(&|| false), Ok(()));
+    let requests = calls.borrow();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3].0, "/sso/v3/auth/callbackCode/switch");
+    assert_eq!(requests[4].0, "/sso/v1/session/token");
 }
