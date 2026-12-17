@@ -2274,7 +2274,7 @@
       "name": "file_snapshot_survives_source_changes_and_conversion_can_expand",
       "ignored": false,
       "cfg": null,
-      "body": "1621486e37cacf92"
+      "body": "d8f7de2f395ffccd"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
@@ -2302,7 +2302,7 @@
       "name": "paused_editor_and_recent_history",
       "ignored": false,
       "cfg": null,
-      "body": "41a271cf08cb787c"
+      "body": "97713d923daa36b0"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
@@ -2337,7 +2337,7 @@
       "name": "rejects_local_and_remote_payloads_at_the_utf8_size_limit",
       "ignored": false,
       "cfg": null,
-      "body": "1e93740c341af0b5"
+      "body": "e9b95a4cfd90a535"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
@@ -2362,10 +2362,10 @@
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "round_trips_mixed_raw_bytes_beyond_the_default_capture_limit",
+      "name": "round_trips_mixed_raw_bytes_at_one_mib",
       "ignored": false,
       "cfg": null,
-      "body": "4b9b24b508a30763"
+      "body": "568dcab33166a405"
     },
     {
       "file": "crates/gui/src/gui/run.rs",
