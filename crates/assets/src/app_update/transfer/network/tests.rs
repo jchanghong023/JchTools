@@ -269,3 +269,80 @@ fn update_read_timeouts_distinguish_proxy_connect_from_tls() {
         );
     }
 }
+
+// P-09：网关可能不响应拆成多次写入的 CONNECT。检查传输层写入次数，
+// 不能通过服务端 read 的次数推断，因为 TCP 可以合并或拆分字节流。
+#[test]
+fn update_connect_submits_complete_headers_in_one_write() {
+    use std::sync::{Arc, Mutex};
+    use ureq::unversioned::{
+        resolver::{DefaultResolver, Resolver},
+        transport::{
+            time, Buffers, ConnectProxyConnector, ConnectionDetails, Connector, LazyBuffers,
+            NextTimeout, Transport,
+        },
+    };
+
+    #[derive(Debug)]
+    struct Capture {
+        buffers: LazyBuffers,
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Transport for Capture {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+        fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), Error> {
+            self.writes
+                .lock()
+                .unwrap()
+                .push(self.buffers.output()[..amount].to_vec());
+            Ok(())
+        }
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, Error> {
+            let reply = b"HTTP/1.1 200 Connection established\r\n\r\n";
+            self.buffers.input_append_buf()[..reply.len()].copy_from_slice(reply);
+            self.buffers.input_appended(reply.len());
+            Ok(true)
+        }
+        fn is_open(&mut self) -> bool {
+            true
+        }
+    }
+
+    let url = "https://maven.cnb.cool/stable-index.json";
+    let proxy = SystemProxy::from_registry_values(1, Some("127.0.0.1:8080"), None);
+    let config = Download::new(url, &proxy)
+        .config(settings(TEST_BUDGET))
+        .unwrap();
+    let resolver = DefaultResolver::default();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&writes);
+    let size = config.output_buffer_size();
+    let details = ConnectionDetails {
+        uri: &url.parse().unwrap(),
+        addrs: resolver.empty(),
+        config: &config,
+        request_level: false,
+        resolver: &resolver,
+        now: time::Instant::now(),
+        timeout: NextTimeout::default(),
+        current_time: Arc::new(time::Instant::now),
+        run_connector: Arc::new(move |_| {
+            Ok(Capture {
+                buffers: LazyBuffers::new(1024, size),
+                writes: Arc::clone(&captured),
+            }
+            .boxed())
+        }),
+        register_shutdown: Arc::new(|_| Ok(())),
+    };
+    assert!(ConnectProxyConnector::default()
+        .connect(&details, None::<()>)
+        .unwrap()
+        .is_some());
+    let writes = writes.lock().unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0], b"CONNECT maven.cnb.cool:443 HTTP/1.1\r\nHost: maven.cnb.cool:443\r\nUser-Agent: JchTools-AppUpdate/1\r\nProxy-Connection: Keep-Alive\r\n\r\n");
+}

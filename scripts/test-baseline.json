@@ -66,6 +66,13 @@
     },
     {
       "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "update_connect_submits_complete_headers_in_one_write",
+      "ignored": false,
+      "cfg": null,
+      "body": "e163c52f97cf78f3"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
       "name": "update_read_limit_covers_connection_and_response_headers",
       "ignored": false,
       "cfg": null,
