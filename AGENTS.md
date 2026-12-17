@@ -67,6 +67,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 ## 4. 实现约定
 
 - 只实现当前需求。注释、错误和界面文案用中文；关键步骤与异常按 P-10 和 [日志规范](LOGGING.md) 记录。
+- 全部外部交互（含外部程序、API、IPC、环境变量、注册表及代理配置）强制执行 P-10。默认本地日志必须能独立还原每次请求、返回、异常、处理决定及最终结果。个人本地诊断不匿名化，保留真实身份和非秘密配置，严禁记录认证秘密和业务正文。按 [外部交互验收](LOGGING.md#外部交互验收) 逐项核验。当前为文档要求，自动执法待实现。
 - GUI 入口 `src/main.rs` → `crates/gui/src/gui.rs`。新工具在 `crates/gui/src/registry.rs` 注册，接入 `ui/` 真实页面，保持导航通用。`crates/jchocr/` 是独立 CLI，不注册为 GUI 工具。
 - Slint 颜色用 `ui/theme.slint` 的 `Design`。子项自身宽度不得绑定 `root.width` 或 `parent.width`，避免绑定环。
 
