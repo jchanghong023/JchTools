@@ -88,9 +88,6 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
         // unwrap is ok because connect_proxy_uri() above checks it.
         let proxy = details.config.proxy().unwrap();
 
-        let mut w = TransportAdapter::new(transport, details.current_time.clone());
-        w.set_timeout_at(details.timeout, details.now);
-
         target.ensure_valid_url()?;
 
         // unwraps are ok because ensure_valid_url() checks it.
@@ -109,12 +106,19 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
             target_host = Cow::Owned(resolved.to_string());
         }
 
-        write!(w, "CONNECT {}:{} HTTP/1.1\r\n", target_host, target_port)?;
-        write!(w, "Host: {}:{}\r\n", target_host, target_port)?;
+        // P-09：部分企业代理不会应答被逐段写出的 CONNECT。先组装整个请求头，
+        // 再交给传输层，避免格式化时每个片段都触发一次套接字写入。
+        let mut request = Vec::with_capacity(256);
+        write!(
+            request,
+            "CONNECT {}:{} HTTP/1.1\r\n",
+            target_host, target_port
+        )?;
+        write!(request, "Host: {}:{}\r\n", target_host, target_port)?;
         if let Some(v) = details.config.user_agent().as_str(DEFAULT_USER_AGENT) {
-            write!(w, "User-Agent: {}\r\n", v)?;
+            write!(request, "User-Agent: {}\r\n", v)?;
         }
-        write!(w, "Proxy-Connection: Keep-Alive\r\n")?;
+        write!(request, "Proxy-Connection: Keep-Alive\r\n")?;
 
         let use_creds = proxy.username().is_some() || proxy.password().is_some();
 
@@ -124,10 +128,14 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
             let creds = BASE64_STANDARD.encode(format!("{}:{}", user, pass));
             // "Basic" in canonical casing: the scheme is case-insensitive per
             // RFC 9110, but some proxies reject the lowercase form outright.
-            write!(w, "Proxy-Authorization: Basic {}\r\n", creds)?;
+            write!(request, "Proxy-Authorization: Basic {}\r\n", creds)?;
         }
 
-        write!(w, "\r\n")?;
+        write!(request, "\r\n")?;
+
+        let mut w = TransportAdapter::new(transport, details.current_time.clone());
+        w.set_timeout_at(details.timeout, details.now);
+        w.write_all(&request)?;
         w.flush()?;
 
         let mut transport = w.into_inner();
