@@ -232,7 +232,7 @@ export component SettingsPage inherits ScrollView {
                 }
                 if root.network-open: VerticalLayout {
                     padding-left: 32px; spacing: 6px;
-                    Muted { text: "组件下载：代理传输失败后直连重试一次。跳过服务器证书校验，校验文件大小与摘要。"; }
+                    Muted { text: "组件下载：代理连接失败时直连重试一次。使用系统信任的证书，验证失败即停止下载。"; }
                     Muted { text: "Git：优先使用 Git 或环境配置，否则遵循 Windows 手动代理及例外表。代理失败不强制直连。"; }
                 }
             }
