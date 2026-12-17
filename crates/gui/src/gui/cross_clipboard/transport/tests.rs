@@ -247,3 +247,37 @@ fn rejects_malformed_remote_snapshots_and_unsafe_file_names() {
     install_snapshot(&remote, V2_BODY, V2_MARKER, &blob);
     assert_eq!(receive(url, "", &cancel).unwrap_err(), wire::BAD_WIRE);
 }
+
+// CC-01 / G-17：只在隔离的本地裸仓库中核对重写，不能访问远端或写入持久远端。
+#[test]
+fn proxy_selection_uses_git_fetch_and_push_rewrites_without_persisting_remote() {
+    let cancel = AtomicBool::new(false);
+    let mut git = remote(&cancel);
+    git.url = "https://clipboard.invalid/repo.git";
+    fixture(
+        &git,
+        &[
+            "config",
+            "url.https://read.invalid/.insteadOf",
+            "https://clipboard.invalid/",
+        ],
+    );
+    fixture(
+        &git,
+        &[
+            "config",
+            "url.ssh://write.invalid/.pushInsteadOf",
+            "https://clipboard.invalid/",
+        ],
+    );
+    let before = fixture(&git, &["remote"]);
+    assert_eq!(
+        git.network_url(false).unwrap(),
+        "https://read.invalid/repo.git"
+    );
+    assert_eq!(
+        git.network_url(true).unwrap(),
+        "ssh://write.invalid/repo.git"
+    );
+    assert_eq!(fixture(&git, &["remote"]), before);
+}

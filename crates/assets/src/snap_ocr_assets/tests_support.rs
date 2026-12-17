@@ -59,7 +59,7 @@ impl DiagnosticWorkspace {
             .arg(repo.join("scripts/make_tmp.py"))
             .args(["workspace", "--destination"])
             .arg(&root)
-            .current_dir(&repo)
+            .current_dir(repo)
             .output()
             .expect("通过工作目录工厂创建资产诊断测试目录");
         assert!(
@@ -129,7 +129,7 @@ pub(super) fn diagnostic_http_responses(
     (address, thread)
 }
 
-// 合成证书仅用于 127.0.0.1，2020–2120 年有效；私钥不是生产凭据，不写系统证书库。
+// 合成证书仅用于 127.0.0.1，与 CodeAgent 共用测试根；私钥不是生产凭据，不写系统证书库。
 // ureq 3 不再转发 rustls，测试 TLS 服务端经 dev-dependency 直接使用 rustls
 //（与 ureq 依赖的 rustls 0.23 同一副本，feature 并集启用 ring 提供者）。
 pub(super) fn diagnostic_tls_server(
@@ -137,19 +137,24 @@ pub(super) fn diagnostic_tls_server(
     connections: usize,
     response: String,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<bool>>) {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    diagnostic_tls_after_connect_errors(proxy, connections, response, &[])
+}
+
+pub(super) fn diagnostic_tls_after_connect_errors(
+    proxy: bool,
+    connections: usize,
+    response: String,
+    errors: &'static [u16],
+) -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<bool>>) {
+    use rustls::pki_types::PrivateKeyDer;
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
     let config = ServerConfig::builder_with_provider(crate::download_tls::ring_provider())
         .with_safe_default_protocol_versions()
         .expect("默认协议版本可用")
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from(
-                include_bytes!("../../tests/fixtures/download-server.der").to_vec(),
-            )],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                include_bytes!("../../tests/fixtures/download-server-key.der").to_vec(),
-            )),
+            vec![crate::download_tls::leaf()],
+            PrivateKeyDer::Pkcs8(crate::download_tls::key()),
         )
         .expect("加载合成 TLS 服务端证书");
     let config = std::sync::Arc::new(config);
@@ -170,7 +175,7 @@ pub(super) fn diagnostic_tls_server(
             Ok(headers)
         }
         let mut results = Vec::new();
-        for _ in 0..connections {
+        for index in 0..connections + errors.len() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut socket = loop {
                 match listener.accept() {
@@ -193,6 +198,10 @@ pub(super) fn diagnostic_tls_server(
                 .unwrap();
             if proxy {
                 assert!(read_headers(&mut socket).unwrap().starts_with(b"CONNECT "));
+                if let Some(status) = errors.get(index) {
+                    write!(socket, "HTTP/1.1 {status} Gateway error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
                 socket
                     .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     .unwrap();
@@ -254,14 +263,12 @@ pub(super) fn review_f29_tls_server(
     wrong_signature: bool,
     response: String,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<bool>) {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::PrivateKeyDer;
     use rustls::sign::{CertifiedKey, SingleCertAndKey};
     use std::sync::Arc;
 
     let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
-        PrivatePkcs8KeyDer::from(
-            include_bytes!("../../tests/fixtures/download-server-key.der").to_vec(),
-        ),
+        crate::download_tls::key(),
     ))
     .expect("加载本地 TLS 测试私钥");
     let key: Arc<dyn rustls::sign::SigningKey> = if wrong_signature {
@@ -270,9 +277,7 @@ pub(super) fn review_f29_tls_server(
         key
     };
     let certified = CertifiedKey::new(
-        vec![CertificateDer::from(
-            include_bytes!("../../tests/fixtures/download-server.der").to_vec(),
-        )],
+        vec![crate::download_tls::leaf()],
         key,
     );
     let config = rustls::ServerConfig::builder_with_provider(crate::download_tls::ring_provider())

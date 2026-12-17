@@ -456,3 +456,27 @@ fn system_bypass_and_disabled_proxy_remain_direct() {
         },
     );
 }
+
+// CC-01 / G-17：剪贴板的 URL 直用入口与按远端名称执行的 Git 工具共用缺省值。
+#[test]
+fn clipboard_https_uses_system_default_without_affecting_other_protocols() {
+    isolated(
+        "clipboard_https_uses_system_default_without_affecting_other_protocols",
+        |registry, _| {
+            registry.set(1, "gateway.corp.example:8080", "*.corp.example;<local>");
+            let proxy = jchtools_foundation::system_proxy::read();
+            assert_eq!(
+                crate::git_tools::system_proxy_default("https://git.example/path", &proxy),
+                Some(("https_proxy", "http://gateway.corp.example:8080".into()))
+            );
+            for url in [
+                "https://git.corp.example/x",
+                "ssh://other.example/x",
+                "file:///local",
+                "git@other.example:x",
+            ] {
+                assert_eq!(crate::git_tools::system_proxy_default(url, &proxy), None);
+            }
+        },
+    );
+}

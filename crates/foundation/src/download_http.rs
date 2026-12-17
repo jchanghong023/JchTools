@@ -1,0 +1,318 @@
+//! P-09：应用自己的 HTTP 下载共用客户端。调用方负责来源、预算和取消。
+use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::unversioned::{
+    resolver::DefaultResolver,
+    transport::{
+        ConnectProxyConnector, ConnectionDetails, Connector, RustlsConnector, SocksConnector,
+        TcpConnector,
+    },
+};
+use ureq::{Agent, Error};
+
+fn tls_config() -> TlsConfig {
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(provider)
+        .build()
+}
+
+/// 一次请求只绑定一个目标。重定向必须新建请求，按新目标重新匹配代理例外。
+pub struct Download<'a> {
+    url: &'a str,
+    endpoint: Option<String>,
+    fallback: bool,
+}
+
+pub type Settings = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+
+impl<'a> Download<'a> {
+    #[must_use]
+    pub fn new(url: &'a str, proxy: &crate::system_proxy::SystemProxy) -> Self {
+        Self {
+            url,
+            endpoint: proxy.endpoint_for_url(url),
+            fallback: false,
+        }
+    }
+
+    #[must_use]
+    pub fn url(&self) -> &str {
+        self.url
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+
+    #[must_use]
+    pub fn route(&self) -> &'static str {
+        if self.fallback {
+            "direct_fallback"
+        } else if self.endpoint.is_some() {
+            "proxy"
+        } else {
+            "direct"
+        }
+    }
+
+    #[must_use]
+    pub fn is_fallback(&self) -> bool {
+        self.fallback
+    }
+
+    /// 代理连接或流式传输失败时使用。初始直连和已经回退的请求都不会再次回退。
+    #[must_use]
+    pub fn fallback_once(&mut self) -> bool {
+        if self.endpoint.take().is_none() {
+            return false;
+        }
+        self.fallback = true;
+        true
+    }
+
+    /// 仅供需要在读取响应体时一并处理回退的流式下载使用。
+    pub fn request(
+        &self,
+        settings: Settings,
+    ) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>, Error> {
+        Ok(agent(self.config(settings)?).get(self.url))
+    }
+
+    /// 实际生效的配置，便于离线核对选路、超时和信任策略。
+    pub fn config(&self, settings: Settings) -> Result<ureq::config::Config, Error> {
+        let proxy = self.endpoint().map(ureq::Proxy::new).transpose()?;
+        Ok(settings
+            .proxy(proxy)
+            .tls_config(tls_config())
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build())
+    }
+
+    /// 常规 GET 统一处理代理连接回退、取消和脱敏诊断。调用方检查 HTTP 状态与内容。
+    pub fn get(
+        &mut self,
+        settings: impl Fn() -> Settings,
+        request_id: &str,
+        ensure_running: impl Fn() -> Result<(), String>,
+    ) -> Result<ureq::http::Response<ureq::Body>, String> {
+        let mut first = None;
+        loop {
+            ensure_running()?;
+            let attempt = 1 + u8::from(self.fallback);
+            let route = self.route();
+            let started = std::time::Instant::now();
+            let config = self
+                .config(settings())
+                .map_err(|_| "无法解析 Windows 系统代理")?;
+            let timeouts = config.timeouts();
+            let _scope = tracing::info_span!("download_http", request_id, attempt, route,
+                method = "GET", target = %crate::logging::safe_endpoint(self.url),
+                proxy_endpoint = self.endpoint().map(crate::logging::safe_endpoint),
+                trust = "platform", connect_timeout = ?timeouts.connect, read_timeout = ?timeouts.recv_body)
+            .entered();
+            tracing::info!(event = "download_request_started", "下载请求开始");
+            let result = agent(config).get(self.url).call();
+            let elapsed_ms = crate::logging::elapsed_ms(started);
+            match result {
+                Ok(response) => {
+                    tracing::info!(
+                        event = "download_response_received",
+                        status = response.status().as_u16(),
+                        elapsed_ms,
+                        "收到下载响应"
+                    );
+                    if let Some(cause) = first {
+                        if !response.status().is_success() && !response.status().is_redirection() {
+                            return Err(format!(
+                                "代理连接失败（{cause}），直连返回 HTTP {}",
+                                response.status().as_u16()
+                            ));
+                        }
+                    }
+                    return Ok(response);
+                }
+                Err(error) => {
+                    let reason = failure_reason(&error);
+                    tracing::warn!(event = "download_request_failed", %reason, elapsed_ms, "下载请求失败");
+                    if proxy_connection_failed(&error) && self.fallback_once() {
+                        tracing::warn!(
+                            event = "download_proxy_retry",
+                            decision = "direct",
+                            "代理连接失败，直连重试一次"
+                        );
+                        first = Some(reason);
+                        continue;
+                    }
+                    return Err(match first {
+                        Some(cause) => format!("代理连接失败（{cause}），直连重试失败（{reason}）"),
+                        None if self.endpoint.is_some() => format!("经系统代理访问失败：{reason}"),
+                        None => format!("直连失败：{reason}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn agent(config: ureq::config::Config) -> Agent {
+    // 仅标识 TLS 之前的连接失败。握手阶段的 I/O 故障不得触发直连回退。
+    let connection =
+        ().chain(SocksConnector::default())
+            .chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default());
+    let connector = ConnectionStage(connection).chain(RustlsConnector::default());
+    Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+#[derive(Debug)]
+struct ConnectionStage<C>(C);
+
+#[derive(Debug)]
+struct ConnectionFailure(Error);
+
+impl std::fmt::Display for ConnectionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("连接阶段失败")
+    }
+}
+
+impl std::error::Error for ConnectionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl<C: Connector> Connector for ConnectionStage<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, Error> {
+        let mut result = self.0.connect(details, chained);
+        if let Err(Error::ConnectProxyFailed(reason)) = &result {
+            if let Some(status @ 502..=504) = connect_status(reason) {
+                // CONNECT 尚未建隧道，未发送业务请求。复用原 details，ureq 以
+                // details.now 为起点扣除已耗时间，不能重置连接超时或递归重试。
+                tracing::warn!(
+                    event = "proxy_connect_retry",
+                    status,
+                    connect_attempt = 2,
+                    "代理网关暂时不可用，在剩余连接时间内重新建立一次隧道"
+                );
+                result = self.0.connect(details, None);
+                tracing::info!(
+                    event = "proxy_connect_retry_completed",
+                    connect_attempt = 2,
+                    connected = result.is_ok(),
+                    "代理重连结束"
+                );
+            }
+        }
+        result.map_err(|error| {
+            if matches!(error, Error::Io(_) | Error::Timeout(ureq::Timeout::Connect)) {
+                Error::Other(Box::new(ConnectionFailure(error)))
+            } else {
+                error
+            }
+        })
+    }
+}
+
+#[must_use]
+pub fn proxy_connection_failed(error: &Error) -> bool {
+    match error {
+        Error::HostNotFound | Error::ConnectionFailed | Error::ConnectProxyFailed(_) => true,
+        Error::Other(error) => error.is::<ConnectionFailure>(),
+        _ => false,
+    }
+}
+
+/// 只接受 HTTP(S) 地址，禁止降级或从跳转地址引入凭据。
+#[must_use]
+pub fn valid_redirect(source: &url::Url, target: &url::Url) -> bool {
+    (target.scheme() == "https" || (source.scheme() == "http" && target.scheme() == "http"))
+        && target.host_str().is_some()
+        && target.username().is_empty()
+        && target.password().is_none()
+}
+
+#[must_use]
+pub fn tls_failed(error: &Error) -> bool {
+    match error {
+        Error::Rustls(_) | Error::Tls(_) | Error::TlsRequired => true,
+        Error::Io(io) => io
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<rustls::Error>())
+            .is_some(),
+        _ => false,
+    }
+}
+
+#[must_use]
+pub fn failure_reason(error: &Error) -> String {
+    let error = match error {
+        Error::Other(inner) => inner
+            .downcast_ref::<ConnectionFailure>()
+            .map_or(error, |e| &e.0),
+        _ => error,
+    };
+    match error {
+        Error::Rustls(tls) => tls_reason(tls),
+        Error::Tls(_) | Error::TlsRequired => "HTTPS 证书或握手验证失败".into(),
+        Error::Io(io) => {
+            if let Some(tls) = io
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            {
+                return tls_reason(tls);
+            }
+            match io.raw_os_error() {
+                Some(code) => format!("网络 I/O 失败（系统错误 {code}）"),
+                None => format!("网络 I/O 失败（{:?}）", io.kind()),
+            }
+        }
+        Error::HostNotFound => "找不到主机地址".into(),
+        Error::Timeout(stage) => format!("网络超时（{stage}）"),
+        Error::ConnectProxyFailed(reason) => match connect_status(reason) {
+            Some(407) => "代理要求身份验证（HTTP 407）".into(),
+            Some(status) => format!("代理拒绝 CONNECT（HTTP {status}）"),
+            None => "代理未建立 CONNECT 隧道".into(),
+        },
+        Error::Protocol(_) => "HTTP 协议错误".into(),
+        _ => "无法建立连接或读取响应".into(),
+    }
+}
+
+// 锁定的 ureq 仅提供字符串原因。只取 CONNECT 状态码，不透传代理返回的文本。
+fn connect_status(reason: &str) -> Option<u16> {
+    reason
+        .strip_prefix("proxy server responded ")?
+        .split_once('/')?
+        .0
+        .parse()
+        .ok()
+}
+
+fn tls_reason(error: &rustls::Error) -> String {
+    use rustls::CertificateError as Cert;
+    let cause = match error {
+        rustls::Error::InvalidCertificate(cert) => match cert {
+            Cert::UnknownIssuer => "系统不信任证书签发者或证书链不完整，请检查系统时间和企业根证书",
+            Cert::Expired | Cert::ExpiredContext { .. } => "证书已过期",
+            Cert::NotValidYet | Cert::NotValidYetContext { .. } => "证书尚未生效",
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => "证书域名不匹配",
+            Cert::Revoked => "证书已吊销",
+            _ => "证书无效",
+        },
+        _ => "TLS 握手失败",
+    };
+    format!("HTTPS 证书或握手验证失败（{cause}）")
+}

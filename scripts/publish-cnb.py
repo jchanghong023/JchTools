@@ -20,6 +20,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeIs
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts.windows_network import https_environment, system_curl
+
 # json.loads 的返回含 Any；经固定签名别名收口为 object，再做类型收窄。
 _parse_json: Callable[[str], object] = json.loads
 _parse_toml: Callable[[str], object] = tomllib.loads
@@ -50,6 +55,7 @@ HTTP_OK = 200
 HTTP_NOT_FOUND = 404
 CURL = (
     "-q",
+    "--ssl-revoke-best-effort",
     "--silent",
     "--show-error",
     "--proto",
@@ -74,6 +80,7 @@ def executable(name: str) -> str:
 def login_password() -> bytes:
     result = subprocess.run(
         [executable("cnb"), "git-credential", "get"],
+        env=https_environment("https://cnb.cool", build_environment(debug=False)),
         input=b"protocol=https\nhost=cnb.cool\npath=jchanghong/maven.git\n\n",
         capture_output=True,
         timeout=30,
@@ -205,7 +212,7 @@ class Maven:
             [self.curl, *CURL, *options, "--output", output, "--write-out", "%{http_code}", url],
             input=auth,
             stdout=subprocess.PIPE,
-            env=build_environment(debug=False),
+            env=https_environment(url, build_environment(debug=False)),
             check=False,
         )
         if result.returncode or not result.stdout.isdigit():
@@ -489,7 +496,7 @@ def main() -> None:
         parser.error("--verify-group 必须是 verify<8 到 32 位小写十六进制>")
     if args.repair_index is not None and not args.release:
         parser.error("--repair-index 需要 --release")
-    repo = Maven(executable("curl.exe"), args.verify_group, credentials())
+    repo = Maven(system_curl(), args.verify_group, credentials())
     with publish_lock(repo):
         publish_current(repo, release=args.release, repair_index=args.repair_index)
 
