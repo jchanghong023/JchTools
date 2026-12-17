@@ -87,14 +87,9 @@ pub fn convert_text(
     path: &Path,
     runtime_dir: &Path,
     deadline: &Deadline,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<(String, Vec<String>), String> {
-    let output = convert_output(
-        path,
-        runtime_dir,
-        None,
-        deadline,
-        &std::sync::atomic::AtomicBool::new(false),
-    )?;
+    let output = convert_output(path, runtime_dir, None, deadline, cancel)?;
     Ok((output.markdown, output.warnings))
 }
 

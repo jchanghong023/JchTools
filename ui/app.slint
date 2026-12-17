@@ -7,7 +7,7 @@ import { ExtractPage } from "./pages/extract.slint";
 import { MdPage } from "./pages/md.slint";
 import { GitPage } from "./pages/git.slint";
 import { CrossClipboardPage } from "./pages/cross-clipboard.slint";
-export { ClipBridge, ClipLogRow } from "./pages/cross-clipboard.slint";
+export { ClipBridge, ClipLogRow, ClipPart } from "./pages/cross-clipboard.slint";
 import { CodeAgentPage } from "./pages/codeagent.slint";
 import { CodeAgentSharing } from "./pages/codeagent-sharing.slint";
 export { CodeAgentSharing, SharingUsageRow, SharingNodeRow } from "./pages/codeagent-sharing.slint";
@@ -457,7 +457,7 @@ export component AppWindow inherits Window {
                             : root.screen == 2 ? "完整解压后永久删除原包及分卷（不可恢复）。失败或未完全解开的包会保留。"
                             : root.screen == 3 ? "合并或拆分 Markdown 文件，保留原文件。"
                             : root.screen == 4 ? "逐文件提交并推送；冲突即停，失败无限重试（可停止）。"
-                            : root.screen == 12 ? "通过私有 Git 仓库交换文字，自动接收会替换本机剪贴板。"
+                            : root.screen == 12 ? "发送文字、图片和文件原件。接收端在后台转成文字，替换本机剪贴板。"
                             : root.screen == 5 ? "将文档、图片和媒体转为 Markdown，保留目录层级或平铺输出。"
                             : root.screen == 6 ? "热键截图与识别由独立后台运行，关闭窗口不影响托盘和热键。"
                             : root.screen == 7 ? "管理 W3 账号、共享组件与后台服务。"

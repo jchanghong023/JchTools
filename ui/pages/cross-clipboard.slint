@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
 import { AppButton, Dot, Field, Ico, Label, Muted, Surface } from "../widgets.slint";
 
@@ -11,7 +11,14 @@ export struct ClipLogRow {
     can-copy: bool,
 }
 
-// 异步转换可能在切页后完成，保留草稿的选区与插入位置。
+export struct ClipPart {
+    kind: string,
+    preview: string,
+    size: string,
+    editable: bool,
+}
+
+// 切页时保留短文本选区。
 global ClipSelection {
     in-out property <int> anchor;
     in-out property <int> cursor;
@@ -21,7 +28,14 @@ global ClipSelection {
 
 export global ClipBridge {
     in-out property <string> draft;
-    in property <int> char-count;
+    out property <int> selection-start: min(ClipSelection.anchor, ClipSelection.cursor);
+    out property <int> selection-end: max(ClipSelection.anchor, ClipSelection.cursor);
+    in property <[ClipPart]> parts;
+    in property <bool> too-large;
+    in property <bool> preparing;
+    in property <int> editing: -1;
+    callback remove-part(int);
+    callback edit-part(int);
     in property <int> byte-count;
     in property <string> repository;
     in property <bool> paused;
@@ -42,14 +56,14 @@ export global ClipBridge {
     callback pause-changed(bool);
     callback to-tray();
     callback copy-log(int);
-    callback replace-selection(string, int, int, bool) -> int;
-    callback insert-text(string, bool);
+    callback replace-selection(string, int, int) -> int;
+    callback insert-text(string);
 
-    insert-text(text, multiple-files) => {
+    insert-text(text) => {
         if (text != "") {
             let start = root.draft == "" ? 0 : min(ClipSelection.anchor, ClipSelection.cursor);
             let end = root.draft == "" ? 0 : max(ClipSelection.anchor, ClipSelection.cursor);
-            let caret = root.replace-selection(text, start, end, multiple-files);
+            let caret = root.replace-selection(text, start, end);
             ClipSelection.anchor = caret;
             ClipSelection.cursor = caret;
             ClipSelection.insertion-caret = caret;
@@ -101,6 +115,7 @@ component DraftEditor inherits Rectangle {
                 height: draft-scroll.content-height;
                 text <=> ClipBridge.draft;
                 enabled: root.confirm-kind == 0;
+                read-only: ClipBridge.preparing;
                 single-line: false;
                 wrap: word-wrap;
                 page-height: draft-scroll.visible-height;
@@ -122,12 +137,13 @@ component DraftEditor inherits Rectangle {
                     }
                 }
                 key-pressed(event) => {
+                    if (((event.text == "v" || event.text == "V") && event.modifiers.control)
+                        || (event.text == Key.Insert && event.modifiers.shift)) && !event.modifiers.alt {
+                        root.track-selection();
+                        ClipBridge.paste();
+                        return accept;
+                    }
                     if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
-                        if (event.text == "v" || event.text == "V") && !event.modifiers.shift {
-                            root.track-selection();
-                            ClipBridge.paste();
-                            return accept;
-                        }
                         if event.text == Key.Return && !event.modifiers.shift {
                             if (root.can-send) { ClipBridge.send(); }
                             return accept;
@@ -152,8 +168,7 @@ export component CrossClipboardPage inherits ScrollView {
     private property <string> address: root.saved-address;
     private property <bool> configuration-open: root.saved-address == "";
     private property <bool> log-open;
-    private property <bool> too-large: ClipBridge.byte-count >= 1048576;
-    private property <bool> send-enabled: ClipBridge.can-send && !root.too-large && ClipBridge.draft != "";
+    private property <bool> send-enabled: ClipBridge.can-send && root.confirm-kind == 0;
     changed saved-address => {
         root.address = root.saved-address;
         root.configuration-open = root.saved-address == "";
@@ -239,8 +254,37 @@ export component CrossClipboardPage inherits ScrollView {
                     Label { text: "发送草稿"; font-weight: 600; horizontal-stretch: 1; }
                     Muted { text: "回车换行  ·  Ctrl+Enter 发送"; wrap: no-wrap; }
                 }
+                if ClipBridge.parts.length > 0: ListView {
+                    height: min(3, ClipBridge.parts.length) * 42px;
+                    for part[i] in ClipBridge.parts: Rectangle {
+                        height: 42px;
+                        background: i == ClipBridge.editing ? Design.accent-soft : Design.base;
+                        HorizontalLayout {
+                            spacing: 8px; padding-left: 8px; padding-right: 4px;
+                            cross-axis-alignment: center;
+                            Label { text: part.kind; font-weight: 600; }
+                            Label {
+                                horizontal-stretch: 1; min-width: 0px;
+                                text: i == ClipBridge.editing ? "正在下方编辑" : part.preview;
+                                overflow: elide;
+                            }
+                            Muted { text: part.size; wrap: no-wrap; }
+                            if part.editable: AppButton {
+                                text: i == ClipBridge.editing ? "完成" : "编辑"; small: true; subtle: true;
+                                enabled: root.confirm-kind == 0 && !ClipBridge.preparing;
+                                clicked => { ClipBridge.edit-part(i); }
+                            }
+                            AppButton {
+                                text: "移除"; small: true; subtle: true;
+                                enabled: root.confirm-kind == 0 && !ClipBridge.preparing;
+                                clicked => { ClipBridge.remove-part(i); }
+                            }
+                        }
+                    }
+                }
                 DraftEditor {
                     height: clamp(root.visible-height - (root.configuration-open ? 326px : 254px)
+                        - min(3, ClipBridge.parts.length) * 42px
                         - (root.log-open ? min(2, max(1, ClipBridge.logs.length)) * 89px : 0px)
                         - (ClipBridge.error != "" ? 54px : 0px), 112px, 380px);
                     confirm-kind: root.confirm-kind;
@@ -252,18 +296,18 @@ export component CrossClipboardPage inherits ScrollView {
                         horizontal-stretch: 1; spacing: 2px;
                         Label {
                             font-size: Design.subtitle-size;
-                            text: ClipBridge.char-count + " 字  ·  " + ClipBridge.byte-count + " 字节（UTF-8）";
+                            text: ClipBridge.preparing ? "正在读取原件…" : "合计 " + ClipBridge.byte-count + " 字节  ·  最多 1 MB";
                         }
-                        if root.too-large: Label {
-                            text: "正文须小于 1,048,576 字节。请缩减后再发。";
+                        if ClipBridge.too-large: Label {
+                            text: "合计超过 1 MB，请移除部分内容后再发。";
                             font-size: Design.subtitle-size; color: Design.danger-ink;
                             wrap: word-wrap;
                         }
-                        if !root.too-large: Muted { text: "文字不加密，仅向可信仓库发送。"; }
+                        if !ClipBridge.too-large: Muted { text: "原件不加密，仅发到可信私有仓库。接收端自动转文字。"; }
                     }
                     AppButton {
                         text: "清空草稿";
-                        enabled: root.confirm-kind == 0 && ClipBridge.draft != "";
+                        enabled: root.confirm-kind == 0 && (ClipBridge.draft != "" || ClipBridge.parts.length > 0 || ClipBridge.preparing);
                         clicked => { ClipBridge.clear(); }
                     }
                     AppButton {

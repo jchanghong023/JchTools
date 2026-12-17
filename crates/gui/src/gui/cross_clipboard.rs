@@ -1,5 +1,7 @@
-//! CC：只在首帧之后装配。窗口负责草稿、定时器和剪贴板，Git 与转换在后台运行。
+//! CC：首帧后装配。界面只处理短文字和摘要，原件读取、Git、转换和剪贴板写入在后台。
 mod convert;
+mod draft;
+use draft::{Draft, EDIT_LIMIT};
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -60,10 +62,94 @@ impl Settings {
 
 struct Record {
     row: ClipLogRow,
+    body: Option<Arc<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Item {
+    Text(String),
+    Image(Vec<u8>),
+    File(String, Vec<u8>),
+}
+
+struct Receipt {
+    summary: String,
+    bytes: usize,
     body: Option<String>,
 }
 
+impl Receipt {
+    fn text(text: String) -> Self {
+        let summary = text
+            .chars()
+            .take(50)
+            .collect::<String>()
+            .replace(['\r', '\n', '\t'], " ");
+        Self {
+            summary,
+            bytes: text.len(),
+            body: Some(text),
+        }
+    }
+
+    fn sent(items: &[Arc<Item>]) -> Self {
+        let bytes = items.iter().map(|item| item.len()).sum();
+        if items.iter().all(|item| matches!(**item, Item::Text(_))) {
+            let mut body = String::with_capacity(bytes);
+            for item in items {
+                if let Item::Text(s) = item.as_ref() {
+                    if !body.is_empty() {
+                        body.push_str("\n\n");
+                    }
+                    body.push_str(s);
+                }
+            }
+            return Self {
+                bytes,
+                ..Self::text(body)
+            };
+        }
+        Self {
+            summary: format!("已发送 {} 项，接收端自动转文字", items.len()),
+            bytes,
+            body: None,
+        }
+    }
+}
+
+fn write_clipboard(text: &str, cancel: &AtomicBool) -> Result<(), String> {
+    if text.is_empty() || text.contains('\0') {
+        return Err("没有可写入的文字或包含空字符，原剪贴板未改动".into());
+    }
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消接收".into());
+        }
+        if let Ok(mut clipboard) = Clipboard::new() {
+            if !cancel.load(Ordering::Acquire) && clipboard.set_text(text).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err("剪贴板被占用，请稍后重试".into())
+}
+
+struct Delivery {
+    oid: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 enum Input {
+    Paste,
     Files(Vec<PathBuf>),
     Image(arboard::ImageData<'static>),
     Text(String),
@@ -96,7 +182,9 @@ pub(super) struct Controller {
     drop_timer: Timer,
     dropped: RefCell<Vec<PathBuf>>,
     pending: RefCell<VecDeque<Input>>,
-    converting: Cell<bool>,
+    draft: RefCell<Draft>,
+    prepare_id: Cell<u64>,
+    delivery: RefCell<Option<Delivery>>,
     sending: Cell<bool>,
     receiving: Cell<bool>,
     revision: Cell<u64>,
@@ -115,18 +203,12 @@ fn count(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
 
-fn replace(text: &str, insert: &str, start: i32, end: i32, multiple_files: bool) -> (String, i32) {
+fn replace(text: &str, insert: &str, start: i32, end: i32) -> (String, i32) {
     let offset =
         |n| text.floor_char_boundary(usize::try_from(n).unwrap_or_default().min(text.len()));
     let (a, b) = (offset(start.min(end)), offset(start.max(end)));
-    let prefix = &text[..a];
-    let new_line = multiple_files && !prefix.is_empty() && !prefix.ends_with(['\n', '\r']);
-    let mut result =
-        String::with_capacity(text.len() - (b - a) + insert.len() + usize::from(new_line));
-    result.push_str(prefix);
-    if new_line {
-        result.push('\n');
-    }
+    let mut result = String::with_capacity(text.len() - (b - a) + insert.len());
+    result.push_str(&text[..a]);
     result.push_str(insert);
     let caret = count(result.len());
     result.push_str(&text[b..]);
@@ -201,38 +283,38 @@ impl Controller {
         ui: &AppWindow,
         action: &str,
         started: Instant,
-        result: Result<String, String>,
+        result: Result<Receipt, String>,
     ) {
         let v = ui.global::<ClipBridge<'_>>();
         let time = chrono::Local::now().format("%H:%M:%S").to_string();
-        let (title, summary, body) = match result {
-            Ok(text) => {
+        let success = result.is_ok();
+        let (title, summary, body, bytes) = match result {
+            Ok(receipt) => {
                 let title = format!("{action}成功");
                 let hint = if action == "接收" {
                     "，已写入剪贴板"
                 } else {
                     ""
                 };
-                v.set_status(format!("{time}  {title}，{} 字{hint}", text.chars().count()).into());
+                v.set_status(format!("{time}  {title}，{} B{hint}", receipt.bytes).into());
                 v.set_error(SharedString::default());
-                let preview = text
-                    .chars()
-                    .take(50)
-                    .collect::<String>()
-                    .replace(['\r', '\n', '\t'], " ");
-                (title, preview, Some(text))
+                (
+                    title,
+                    receipt.summary,
+                    receipt.body.map(Arc::new),
+                    receipt.bytes,
+                )
             }
             Err(error) => {
                 let title = format!("{action}失败");
                 v.set_error(format!("{title}：{error}").into());
-                (title, error, None)
+                (title, error, None, 0)
             }
         };
         let elapsed = started.elapsed().as_millis();
-        let bytes = body.as_ref().map_or(0, String::len);
-        tracing::info!(event="cross_clipboard_finished", action, ok=body.is_some(), bytes, elapsed_ms=?elapsed, "跨机剪贴板操作结束");
+        tracing::info!(event="cross_clipboard_finished", action, ok=success, bytes, elapsed_ms=?elapsed, "跨机剪贴板操作结束");
         let mut records = self.records.borrow_mut();
-        if body.is_none()
+        if !success
             && records.front().is_some_and(|r| {
                 r.row.result == title.as_str() && r.row.summary == summary.as_str()
             })
@@ -243,7 +325,7 @@ impl Controller {
             time: time.into(),
             result: title.into(),
             summary: summary.into(),
-            size: if body.is_some() {
+            size: if success {
                 format!("{bytes} B").into()
             } else {
                 SharedString::default()
@@ -259,21 +341,34 @@ impl Controller {
     }
 
     fn ready(&self, v: &ClipBridge<'_>) {
-        let text = v.get_draft();
+        let bytes = self.draft.borrow().bytes(v);
+        v.set_byte_count(count(bytes));
+        v.set_too_large(bytes > LIMIT);
         v.set_can_send(
             !self.sending.get()
-                && !self.converting.get()
+                && !v.get_preparing()
                 && !v.get_repository().is_empty()
-                && text.len() < LIMIT
-                && !text.trim().is_empty(),
+                && bytes <= LIMIT
+                && bytes > 0
+                && (bytes > v.get_draft().len() || !v.get_draft().trim().is_empty()),
         );
     }
 
-    fn edited(&self, v: &ClipBridge<'_>, text: &str) {
+    fn changed(&self, v: &ClipBridge<'_>) {
         self.revision.set(self.revision.get().wrapping_add(1));
-        v.set_char_count(count(text.chars().count()));
-        v.set_byte_count(count(text.len()));
         self.ready(v);
+    }
+
+    fn set_text(&self, v: &ClipBridge<'_>, text: String, caret: i32) -> i32 {
+        let result = if text.len() > EDIT_LIMIT {
+            self.draft.borrow_mut().large_text(v, text);
+            0
+        } else {
+            v.set_draft(text.as_str().into());
+            caret
+        };
+        self.changed(v);
+        result
     }
 
     fn configure(self: &Rc<Self>, ui: &AppWindow, next: Settings) {
@@ -294,6 +389,7 @@ impl Controller {
 
     fn restart(self: &Rc<Self>, ui: &AppWindow) {
         self.poll.stop();
+        self.delivery.take();
         let old = ui.global::<ClipBridge<'_>>().get_repository();
         if old.as_str() != self.settings.borrow().repository {
             self.request
@@ -344,23 +440,43 @@ impl Controller {
             .unwrap_or_default();
         let cancel = self.cancel.borrow().clone();
         let token = cancel.clone();
+        let active = self
+            .delivery
+            .borrow()
+            .as_ref()
+            .map(|job| (job.oid.clone(), job.cancel.clone()));
         self.background(
-            move || transport::receive(&repo, &last, &cancel),
+            move || {
+                if let Some((oid, stale)) = active {
+                    if transport::latest(&repo, &cancel)?.as_deref() == Some(&oid) {
+                        return Ok(None);
+                    }
+                    stale.store(true, Ordering::Release);
+                }
+                transport::receive(&repo, &last, &cancel)
+            },
             move |this, ui, result| {
                 if token.load(Ordering::Acquire) {
                     return;
                 }
+                this.receiving.set(false);
+                let mut current = this.delivery.borrow_mut();
+                if current
+                    .as_ref()
+                    .is_some_and(|d| d.cancel.load(Ordering::Acquire))
+                {
+                    current.take();
+                    ui.global::<ClipBridge<'_>>()
+                        .set_status("等待新内容".into());
+                }
+                drop(current);
                 match result {
-                    Ok(Some((oid, text))) => this.deliver(ui, started, oid, text, 3),
-                    other => {
-                        this.receiving.set(false);
-                        if let Err(e) = other {
-                            this.record(ui, "接收", started, Err(e));
-                        } else {
-                            let v = ui.global::<ClipBridge<'_>>();
-                            if v.get_error().starts_with("接收失败：") {
-                                v.set_error(SharedString::default());
-                            }
+                    Ok(Some((oid, items))) => this.deliver(ui, started, oid, items),
+                    Err(e) => this.record(ui, "接收", started, Err(e)),
+                    Ok(None) => {
+                        let v = ui.global::<ClipBridge<'_>>();
+                        if v.get_error().starts_with("接收失败：") {
+                            v.set_error(SharedString::default());
                         }
                     }
                 }
@@ -368,48 +484,51 @@ impl Controller {
         );
     }
 
-    fn deliver(
-        self: &Rc<Self>,
-        ui: &AppWindow,
-        started: Instant,
-        oid: String,
-        text: String,
-        retries: u8,
-    ) {
-        if Clipboard::new()
-            .and_then(|mut c| c.set_text(text.as_str()))
-            .is_err()
-        {
-            if retries == 0 {
-                self.receiving.set(false);
-                self.record(ui, "接收", started, Err("剪贴板被占用，下轮重试".into()));
-                return;
-            }
-            let weak = Rc::downgrade(self);
-            let token = self.cancel.borrow().clone();
-            Timer::single_shot(Duration::from_millis(100), move || {
+    fn deliver(self: &Rc<Self>, ui: &AppWindow, started: Instant, oid: String, items: Vec<Item>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        self.delivery.replace(Some(Delivery {
+            oid: oid.clone(),
+            cancel: cancel.clone(),
+        }));
+        ui.global::<ClipBridge<'_>>()
+            .set_status(format!("正在后台处理 {} 项…", items.len()).into());
+        self.background(
+            move || {
+                let (text, errors) = convert::render(items, &cancel)?;
+                if text.is_empty() && !errors.is_empty() {
+                    return Err(errors.join("；"));
+                }
+                write_clipboard(&text, &cancel)?;
+                Ok((Receipt::text(text), errors))
+            },
+            move |this, ui, result| {
                 if token.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(this) = weak.upgrade() {
-                    if let Some(ui) = this.ui.upgrade() {
-                        this.deliver(&ui, started, oid, text, retries - 1);
+                this.delivery.take();
+                let (receipt, errors) = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        this.record(ui, "接收", started, Err(e));
+                        return;
+                    }
+                };
+                this.record(ui, "接收", started, Ok(receipt));
+                let v = ui.global::<ClipBridge<'_>>();
+                if !errors.is_empty() {
+                    v.set_error(errors.join("；").into());
+                }
+                let mut settings = this.settings.borrow_mut();
+                let key = settings.key();
+                settings.received.insert(key, oid);
+                if let Ok(path) = &this.path {
+                    if let Err(e) = settings.save(path) {
+                        v.set_error(format!("已复制，无法保存接收进度：{e}").into());
                     }
                 }
-            });
-            return;
-        }
-        self.receiving.set(false);
-        self.record(ui, "接收", started, Ok(text));
-        let mut settings = self.settings.borrow_mut();
-        let key = settings.key();
-        settings.received.insert(key, oid);
-        if let Ok(path) = &self.path {
-            if let Err(e) = settings.save(path) {
-                ui.global::<ClipBridge<'_>>()
-                    .set_error(format!("已复制，无法保存接收进度：{e}").into());
-            }
-        }
+            },
+        );
     }
 
     fn send(self: &Rc<Self>, ui: &AppWindow) {
@@ -417,10 +536,7 @@ impl Controller {
         if !v.get_can_send() {
             return;
         }
-        let text = v.get_draft().to_string();
-        if text.len() >= LIMIT || text.trim().is_empty() {
-            return;
-        }
+        let items = self.draft.borrow().snapshot(&v);
         let revision = self.revision.get();
         let repo = self.settings.borrow().repository.clone();
         let token = self.request.borrow().clone();
@@ -431,7 +547,7 @@ impl Controller {
         v.set_error(SharedString::default());
         let active = token.clone();
         self.background(
-            move || transport::send(&repo, &text, &token).map(|()| text),
+            move || transport::send(&repo, &items, &token).map(|()| Receipt::sent(&items)),
             move |this, ui, result| {
                 if active.load(Ordering::Acquire) {
                     return;
@@ -439,13 +555,16 @@ impl Controller {
                 let v = ui.global::<ClipBridge<'_>>();
                 this.sending.set(false);
                 if result.is_ok() && this.revision.get() == revision {
-                    v.set_draft(SharedString::default());
-                    this.edited(&v, "");
+                    this.draft.borrow_mut().clear(&v);
                 }
                 this.ready(&v);
                 this.record(ui, "发送", started, result);
             },
         );
+    }
+
+    pub(super) fn sending(&self) -> bool {
+        self.sending.get()
     }
 
     pub(super) fn drop_file(self: &Rc<Self>, path: &Path) {
@@ -474,46 +593,58 @@ impl Controller {
 
     fn enqueue(self: &Rc<Self>, ui: &AppWindow, input: Input) {
         self.pending.borrow_mut().push_back(input);
-        if !self.converting.get() {
+        let v = ui.global::<ClipBridge<'_>>();
+        self.revision.set(self.revision.get().wrapping_add(1));
+        if !v.get_preparing() {
             self.next(ui);
         }
     }
 
     fn next(self: &Rc<Self>, ui: &AppWindow) {
         let v = ui.global::<ClipBridge<'_>>();
-        loop {
-            let Some(input) = self.pending.borrow_mut().pop_front() else {
-                self.converting.set(false);
-                self.ready(&v);
-                return;
-            };
-            if let Input::Text(text) = input {
-                v.invoke_insert_text(text.into(), false);
-                continue;
-            }
-            let multiple_files = matches!(&input, Input::Files(paths) if paths.len() > 1);
-            self.converting.set(true);
-            self.ready(&v);
-            v.set_status("正在转换为文字…".into());
-            self.background(
-                move || match input {
-                    Input::Files(paths) => Ok(convert::files(paths)),
-                    Input::Image(image) => convert::image(&image).map(|s| (s, Vec::new())),
-                    Input::Text(text) => Ok((text, Vec::new())),
-                },
-                move |this, ui, result| {
-                    let v = ui.global::<ClipBridge<'_>>();
-                    let (text, errors) = result.unwrap_or_else(|e| (String::new(), vec![e]));
-                    if !text.is_empty() {
-                        v.invoke_insert_text(text.into(), multiple_files);
-                    }
-                    v.set_status("转换结束".into());
-                    v.set_error(errors.join("；").into());
-                    this.next(ui);
-                },
-            );
+        let input = self.pending.borrow_mut().pop_front();
+        v.set_preparing(input.is_some());
+        self.ready(&v);
+        let Some(input) = input else {
             return;
-        }
+        };
+        let id = self.prepare_id.get();
+        self.background(
+            move || input.prepare(),
+            move |this, ui, result| {
+                if this.prepare_id.get() != id {
+                    return;
+                }
+                let v = ui.global::<ClipBridge<'_>>();
+                match result {
+                    Ok(mut items) => {
+                        v.set_error(SharedString::default());
+                        if matches!(items.first(), Some(Item::Text(_))) {
+                            if let Some(Item::Text(text)) = items.pop() {
+                                if text.len() > EDIT_LIMIT && v.get_draft().is_empty() {
+                                    this.set_text(&v, text, 0);
+                                } else if text.len() > EDIT_LIMIT {
+                                    let (text, _) = replace(
+                                        &v.get_draft(),
+                                        &text,
+                                        v.get_selection_start(),
+                                        v.get_selection_end(),
+                                    );
+                                    this.set_text(&v, text, 0);
+                                } else {
+                                    v.invoke_insert_text(text.into());
+                                }
+                            }
+                        } else {
+                            this.draft.borrow_mut().append(&v, items);
+                            this.changed(&v);
+                        }
+                    }
+                    Err(e) => v.set_error(e.into()),
+                }
+                this.next(ui);
+            },
+        );
     }
 }
 
@@ -537,7 +668,9 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
         drop_timer: Timer::default(),
         dropped: RefCell::default(),
         pending: RefCell::default(),
-        converting: Cell::default(),
+        draft: RefCell::default(),
+        prepare_id: Cell::default(),
+        delivery: RefCell::default(),
         sending: Cell::default(),
         receiving: Cell::default(),
         revision: Cell::default(),
@@ -556,36 +689,57 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
     let get = action();
     v.on_edited(move |text| {
         if let Some((this, ui)) = get() {
-            this.edited(&ui.global::<ClipBridge<'_>>(), &text);
+            let v = ui.global::<ClipBridge<'_>>();
+            if text.len() > EDIT_LIMIT {
+                this.set_text(&v, text.to_string(), 0);
+            } else {
+                this.changed(&v);
+            }
         }
     });
     let get = action();
-    v.on_replace_selection(move |insert, a, b, multiple_files| {
+    v.on_replace_selection(move |insert, a, b| {
         let Some((this, ui)) = get() else {
             return 0;
         };
         let v = ui.global::<ClipBridge<'_>>();
-        let (text, pos) = replace(&v.get_draft(), &insert, a, b, multiple_files);
-        v.set_draft(text.as_str().into());
-        this.edited(&v, &text);
-        pos
+        let (text, pos) = replace(&v.get_draft(), &insert, a, b);
+        this.set_text(&v, text, pos)
     });
     let get = action();
     v.on_paste(move || {
         let Some((this, ui)) = get() else {
             return;
         };
-        match Input::paste() {
-            Ok(input) => this.enqueue(&ui, input),
-            Err(e) => ui.global::<ClipBridge<'_>>().set_error(e.into()),
+        this.enqueue(&ui, Input::Paste);
+    });
+    let get = action();
+    v.on_remove_part(move |index| {
+        if let Some((this, ui)) = get() {
+            let v = ui.global::<ClipBridge<'_>>();
+            this.draft.borrow_mut().remove(&v, index);
+            this.changed(&v);
+        }
+    });
+    let get = action();
+    v.on_edit_part(move |index| {
+        if let Some((this, ui)) = get() {
+            let v = ui.global::<ClipBridge<'_>>();
+            this.draft.borrow_mut().edit(&v, index);
+            this.changed(&v);
         }
     });
     let get = action();
     v.on_clear(move || {
         if let Some((this, ui)) = get() {
             let v = ui.global::<ClipBridge<'_>>();
-            v.set_draft(SharedString::default());
-            this.edited(&v, "");
+            this.prepare_id.set(this.prepare_id.get().wrapping_add(1));
+            this.drop_timer.stop();
+            this.dropped.borrow_mut().clear();
+            this.pending.borrow_mut().clear();
+            v.set_preparing(false);
+            this.draft.borrow_mut().clear(&v);
+            this.changed(&v);
         }
     });
     let get = action();
@@ -596,24 +750,32 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
     });
     let get = action();
     v.on_copy_log(move |index| {
-        let Some((this, ui)) = get() else {
+        let Some((this, _)) = get() else {
             return;
         };
         let records = this.records.borrow();
         let Some(text) = usize::try_from(index)
             .ok()
             .and_then(|i| records.get(i))
-            .and_then(|r| r.body.as_deref())
+            .and_then(|r| r.body.clone())
         else {
             return;
         };
-        let v = ui.global::<ClipBridge<'_>>();
-        if Clipboard::new().and_then(|mut c| c.set_text(text)).is_err() {
-            v.set_error("剪贴板被占用，请稍后再复制".into());
-        } else {
-            v.set_status("已复制日志正文".into());
-            v.set_error(SharedString::default());
-        }
+        drop(records);
+        let cancel = this.request.borrow().clone();
+        this.background(
+            move || write_clipboard(&text, &cancel),
+            |_, ui, result| {
+                let v = ui.global::<ClipBridge<'_>>();
+                match result {
+                    Ok(()) => {
+                        v.set_status("已复制日志正文".into());
+                        v.set_error(SharedString::default());
+                    }
+                    Err(e) => v.set_error(e.into()),
+                }
+            },
+        );
     });
     let get = action();
     v.on_save_repository(move |raw| {

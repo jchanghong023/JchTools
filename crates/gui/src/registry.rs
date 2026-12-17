@@ -43,7 +43,7 @@ pub fn tools() -> &'static [ToolDescriptor] {
             id: "cross-clipboard",
             name: "跨机剪贴板",
             category: "开发",
-            summary: "图片识字 · 文件转文字 · 自动接收到剪贴板",
+            summary: "原件发送 · 接收端识图和转换文件 · 自动写入剪贴板",
         },
         ToolDescriptor {
             id: "snap-ocr",

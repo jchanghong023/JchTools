@@ -1,23 +1,34 @@
-use super::LIMIT;
-use jchtools_file_core::process::{run_with_timeout_cancel, CapturedOutput};
+use super::{Item, LIMIT};
+use jchtools_file_core::process::{
+    run_with_timeout_cancel, run_with_timeout_cancel_limit, CapturedOutput,
+};
 use jchtools_git_tools::git_tools::find_git;
 use std::{
     fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::Command,
     str,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tempfile::TempDir;
 
 #[cfg(test)]
 mod tests;
+mod wire;
 
 const BRANCH: &str = "refs/heads/jch-clipboard";
-const BODY: &str = "jch-clipboard-v1.txt";
-const MARKER: &str = "JchTools cross-clipboard v1";
-const TOO_LARGE: &str = "正文须小于 1 MB（1,048,576 字节），请缩减后再发送。";
+const V1_BODY: &str = "jch-clipboard-v1.txt";
+const V1_MARKER: &str = "JchTools cross-clipboard v1";
+const V2_BODY: &str = "jch-clipboard-v2.bin";
+const V2_MARKER: &str = "JchTools cross-clipboard v2";
+const TOO_LARGE: &str = "原始内容合计最多 1 MB（1,048,576 字节），请缩减后再发送。";
+const REMOTE_TOO_LARGE: &str = "远端原始内容合计超过 1 MB（1,048,576 字节），未写入剪贴板。";
+const TEMP_WRITE: &str = "无法写入跨机剪贴板的临时内容。";
 const BAD_BRANCH: &str = "远端 jch-clipboard 是普通分支，跨机剪贴板不会读取或覆盖。";
 const BAD_REPLY: &str = "Git 返回的分支或对象信息无效。";
 const CANCELLED: &str = "操作已取消。";
@@ -26,13 +37,12 @@ pub(super) fn check(url: &str, cancel: &AtomicBool) -> Result<(), String> {
     Session::new(url, cancel, true)?.probe().map(|_| ())
 }
 
-pub(super) fn send(url: &str, text: &str, cancel: &AtomicBool) -> Result<(), String> {
-    if text.is_empty() {
-        return Err("正文为空，请输入内容后再发送。".into());
-    }
-    if text.len() >= LIMIT {
-        return Err(TOO_LARGE.into());
-    }
+pub(super) fn latest(url: &str, cancel: &AtomicBool) -> Result<Option<String>, String> {
+    Session::new(url, cancel, false)?.probe()
+}
+
+pub(super) fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Result<(), String> {
+    wire::validate(items)?;
     let git = Session::new(url, cancel, false)?;
     let advertised = git.probe()?;
     git.init(advertised.as_deref())?;
@@ -40,10 +50,15 @@ pub(super) fn send(url: &str, text: &str, cancel: &AtomicBool) -> Result<(), Str
         let fetched = git.fetch()?;
         git.clipboard_blob(&fetched)?;
     }
-    let new = git.make_commit(text)?;
+    let body = git.root.path().join(V2_BODY);
+    let mut writer = BufWriter::new(fs::File::create(&body).map_err(|_| TEMP_WRITE)?);
+    wire::write(&mut writer, items).map_err(|_| TEMP_WRITE)?;
+    writer.flush().map_err(|_| TEMP_WRITE)?;
+    drop(writer);
+    let new = git.make_commit(V2_BODY, V2_MARKER)?;
     let refspec = format!("{new}:{BRANCH}");
     git.run(
-        "发送正文",
+        "发送内容",
         &[
             "push",
             "--no-follow-tags",
@@ -63,7 +78,7 @@ pub(super) fn receive(
     url: &str,
     last: &str,
     cancel: &AtomicBool,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, Vec<Item>)>, String> {
     let git = Session::new(url, cancel, false)?;
     let Some(advertised) = git.probe()? else {
         return Ok(None);
@@ -77,21 +92,40 @@ pub(super) fn receive(
     if fetched == last {
         return Ok(None);
     }
-    let blob = git.clipboard_blob(&fetched)?;
-    let size = git.run("检查正文大小", &["cat-file", "-s", &blob])?;
+    let (blob, version) = git.clipboard_blob(&fetched)?;
+    let size = git.run("检查内容大小", &["cat-file", "-s", &blob])?;
     let size = str::from_utf8(&size)
         .ok()
         .and_then(|size| size.trim_ascii().parse::<usize>().ok())
         .ok_or(BAD_REPLY)?;
-    if size >= LIMIT {
-        return Err("远端正文达到或超过 1 MB（1,048,576 字节），未写入剪贴板。".into());
+    match version {
+        Version::V1 if size > LIMIT => return Err(REMOTE_TOO_LARGE.into()),
+        Version::V1 if size == 0 => return Err("远端正文为空，未写入剪贴板。".into()),
+        Version::V2 if size > wire::MAX_BLOB => return Err(wire::BAD_WIRE.into()),
+        _ => {}
     }
-    if size == 0 {
-        return Err("远端正文为空，未写入剪贴板。".into());
+
+    let stage = "读取内容";
+    let data = checked_stdout(
+        git.execute_bounded(stage, &["cat-file", "blob", &blob], Some(size))?,
+        stage,
+    )?;
+    if data.len() != size {
+        return Err(BAD_REPLY.into());
     }
-    let data = git.run("读取正文", &["cat-file", "blob", &blob])?;
-    let text = String::from_utf8(data).map_err(|_| "远端正文不是有效的 UTF-8 文字。")?;
-    Ok(Some((fetched, text)))
+    let items = match version {
+        Version::V1 => {
+            let text = String::from_utf8(data).map_err(|_| "远端正文不是有效的 UTF-8 文字。")?;
+            vec![Item::Text(text)]
+        }
+        Version::V2 => wire::read(&data)?,
+    };
+    Ok(Some((fetched, items)))
+}
+
+enum Version {
+    V1,
+    V2,
 }
 
 struct Session<'a> {
@@ -194,21 +228,35 @@ impl<'a> Session<'a> {
     }
 
     fn execute(&self, stage: &str, args: &[&str]) -> Result<CapturedOutput, String> {
-        let seconds = if self.interactive { 120 } else { 20 };
+        self.execute_bounded(stage, args, None)
+    }
+
+    fn execute_bounded(
+        &self,
+        stage: &str,
+        args: &[&str],
+        limit: Option<usize>,
+    ) -> Result<CapturedOutput, String> {
+        let timeout = Duration::from_secs(if self.interactive { 120 } else { 20 });
         let mut command = self.command();
         command.args(args);
-        run_with_timeout_cancel(&mut command, Duration::from_secs(seconds), self.cancel).map_err(
-            |error| {
-                // 只分类，不返回 Git 诊断原文、远端地址、命令参数或路径。
-                if self.cancel.load(Ordering::Acquire) {
-                    CANCELLED.into()
-                } else if error.to_string().contains("已按超时处理") {
-                    format!("{stage}超时，请检查网络、代理或认证。")
-                } else {
-                    format!("{stage}失败：无法完成系统 Git 命令。")
-                }
-            },
-        )
+        let output = match limit {
+            // 两条流共用上限；小正文失败时仍应拿到可分类的 Git 诊断。
+            Some(size) => {
+                run_with_timeout_cancel_limit(&mut command, timeout, self.cancel, size.max(4096))
+            }
+            None => run_with_timeout_cancel(&mut command, timeout, self.cancel),
+        };
+        output.map_err(|error| {
+            // 只分类，不返回 Git 诊断原文、远端地址、命令参数或路径。
+            if self.cancel.load(Ordering::Acquire) {
+                CANCELLED.into()
+            } else if error.to_string().contains("已按超时处理") {
+                format!("{stage}超时，请检查网络、代理或认证。")
+            } else {
+                format!("{stage}失败：无法完成系统 Git 命令。")
+            }
+        })
     }
 
     fn run(&self, stage: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -266,44 +314,46 @@ impl<'a> Session<'a> {
         object_id(self.run("读取远端提交编号", &["rev-parse", "--verify", "FETCH_HEAD"])?)
     }
 
-    fn clipboard_blob(&self, commit: &str) -> Result<String, String> {
+    fn clipboard_blob(&self, commit: &str) -> Result<(String, Version), String> {
         let raw = self.run("检查远端分支类型", &["cat-file", "commit", commit])?;
         let raw = str::from_utf8(&raw).map_err(|_| BAD_BRANCH)?;
         let (headers, message) = raw.split_once("\n\n").ok_or(BAD_BRANCH)?;
         // 不用 rev-list 判父提交：浅克隆会隐藏普通提交的父节点。
-        if message.lines().next() != Some(MARKER)
-            || headers.lines().any(|line| line.starts_with("parent "))
-        {
+        if headers.lines().any(|line| line.starts_with("parent ")) {
             return Err(BAD_BRANCH.into());
         }
-        let tree = self.run("检查远端正文", &["ls-tree", "-z", commit])?;
+        let (body, version) = match message.lines().next() {
+            Some(V1_MARKER) => (V1_BODY, Version::V1),
+            Some(V2_MARKER) => (V2_BODY, Version::V2),
+            _ => return Err(BAD_BRANCH.into()),
+        };
+        let tree = self.run("检查远端内容", &["ls-tree", "-z", commit])?;
         let (entry, name) = str::from_utf8(&tree)
             .map_err(|_| BAD_BRANCH)?
             .strip_suffix('\0')
             .and_then(|tree| tree.split_once('\t'))
             .ok_or(BAD_BRANCH)?;
         let oid = entry.strip_prefix("100644 blob ").ok_or(BAD_BRANCH)?;
-        if name != BODY || !is_oid(oid) {
+        if name != body || !is_oid(oid) {
             return Err(BAD_BRANCH.into());
         }
-        Ok(oid.into())
+        Ok((oid.into(), version))
     }
 
-    fn make_commit(&self, text: &str) -> Result<String, String> {
-        let body = self.root.path().join(BODY);
-        fs::write(&body, text).map_err(|_| "无法写入跨机剪贴板的临时正文。")?;
+    fn make_commit(&self, body: &str, marker: &str) -> Result<String, String> {
         let blob = object_id(self.run(
-            "写入 Git 正文对象",
-            &["hash-object", "-w", "--no-filters", "--", BODY],
+            "写入 Git 内容对象",
+            &["hash-object", "-w", "--no-filters", "--", body],
         )?)?;
-        fs::remove_file(body).map_err(|_| "无法清理跨机剪贴板的临时正文。")?;
-        let entry = format!("100644,{blob},{BODY}");
+        fs::remove_file(self.root.path().join(body))
+            .map_err(|_| "无法清理跨机剪贴板的临时内容。")?;
+        let entry = format!("100644,{blob},{body}");
         self.run(
             "写入 Git 索引",
             &["update-index", "--add", "--cacheinfo", &entry],
         )?;
-        let tree = object_id(self.run("生成 Git 正文树", &["write-tree"])?)?;
-        // 同一秒重发完全相同的正文，仍须生成新编号。只使用随机目录名，不写入路径。
+        let tree = object_id(self.run("生成 Git 内容树", &["write-tree"])?)?;
+        // 同一秒重发完全相同的内容，仍须生成新编号。只使用随机目录名，不写入路径。
         let nonce = self
             .root
             .path()
@@ -318,7 +368,7 @@ impl<'a> Session<'a> {
                 "commit-tree",
                 &tree,
                 "-m",
-                MARKER,
+                marker,
                 "-m",
                 nonce,
             ],
@@ -363,7 +413,7 @@ fn git_error(stage: &str, stderr: &[u8]) -> String {
         "pack exceeds",
         "push too large",
     ]) {
-        "远端拒绝过大的请求，请缩减正文后再发送。"
+        "远端拒绝过大的请求，请缩减内容后再发送。"
     } else if has(&[
         "host key verification failed",
         "remote host identification has changed",

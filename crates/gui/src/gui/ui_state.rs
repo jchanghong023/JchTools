@@ -160,7 +160,7 @@ pub(super) fn invalidate(ui: &AppWindow, state: &State) {
         return;
     }
     if tool == Tool::CrossClipboard {
-        ui.set_status("跨机剪贴板只传文字，不加密，请使用可信私有仓库".into());
+        ui.set_status("跨机剪贴板发送原件，不加密，请使用可信私有仓库".into());
         return;
     }
     if tool == Tool::Meeting {

@@ -28,7 +28,10 @@ pub fn is_common_document_format(extension: &str) -> bool {
         || matches!(extension, "epub" | "rtf")
 }
 
-pub fn supported_document_formats(runtime_dir: &Path) -> Result<BTreeSet<String>, String> {
+pub fn supported_document_formats(
+    runtime_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<BTreeSet<String>, String> {
     supported_formats(
         runtime_dir,
         &[
@@ -37,7 +40,7 @@ pub fn supported_document_formats(runtime_dir: &Path) -> Result<BTreeSet<String>
             FormatGroup::Images,
             FormatGroup::Other,
         ],
-        &AtomicBool::new(false),
+        cancel,
     )
 }
 

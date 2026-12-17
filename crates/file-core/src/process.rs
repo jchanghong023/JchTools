@@ -8,7 +8,7 @@ pub use capture::spawn_suspended;
 pub use capture::{attach_job_or_reap, ProcessTreeJob};
 pub use capture::{
     join_with_deadline, run_to_completion, run_with_timeout, run_with_timeout_cancel,
-    run_with_timeout_control_limit, CapturedOutput,
+    run_with_timeout_cancel_limit, run_with_timeout_control_limit, CapturedOutput,
 };
 pub use stream::{run, run_with_idle_timeout, DEFAULT_IDLE_TIMEOUT};
 

@@ -148,12 +148,22 @@ pub fn run_with_timeout_cancel(
     timeout: Duration,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<CapturedOutput> {
+    run_with_timeout_cancel_limit(command, timeout, cancel, MAX_CAPTURE_BYTES)
+}
+
+/// 同 [`run_with_timeout_cancel`]，由调用方指定单流捕获上限，超限时标记截断。
+pub fn run_with_timeout_cancel_limit(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+    capture_limit: usize,
+) -> Result<CapturedOutput> {
     run_with_timeout_ext(
         command,
         None,
         Some(timeout),
         Some(&CancelSource::Atomic(cancel)),
-        MAX_CAPTURE_BYTES,
+        capture_limit,
         false,
     )
 }
