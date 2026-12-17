@@ -2221,6 +2221,83 @@
       "body": "3d861a200de70a44"
     },
     {
+      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
+      "name": "clipboard_image_encoding_preserves_rgba_pixels",
+      "ignored": false,
+      "cfg": null,
+      "body": "96b8ef3e7f7d7343"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
+      "name": "file_batch_keeps_text_in_order_despite_per_file_failures",
+      "ignored": false,
+      "cfg": null,
+      "body": "bc60bacb75b87bbd"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
+      "name": "malformed_clipboard_image_reports_error_instead_of_panicking",
+      "ignored": false,
+      "cfg": null,
+      "body": "202ef3c5d87e131d"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
+      "name": "single_extensionless_source_preserves_text_and_has_no_heading",
+      "ignored": false,
+      "cfg": null,
+      "body": "b2e6268d544a5d3f"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "paste_replaces_only_selected_text",
+      "ignored": false,
+      "cfg": null,
+      "body": "5a4c86a5841c7e53"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "paused_editor_and_recent_history",
+      "ignored": false,
+      "cfg": null,
+      "body": "14c947283a7fe8bd"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "repository_and_credentials_are_separate",
+      "ignored": false,
+      "cfg": null,
+      "body": "75a68e6a4d64c29f"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "protects_an_existing_ordinary_branch_even_if_shallow_fetch_hides_its_parent",
+      "ignored": false,
+      "cfg": null,
+      "body": "f2690aa85d98a844"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "rejects_local_and_remote_payloads_at_the_utf8_size_limit",
+      "ignored": false,
+      "cfg": null,
+      "body": "d247b962100a9c14"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "replaces_only_the_dedicated_branch_with_parentless_snapshots",
+      "ignored": false,
+      "cfg": null,
+      "body": "853be24817d9288d"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
+      "name": "reports_remote_pack_size_refusal_without_returning_raw_git_diagnostics",
+      "ignored": false,
+      "cfg": null,
+      "body": "1e5add088ad29cb2"
+    },
+    {
       "file": "crates/gui/src/gui/run.rs",
       "name": "codeagent_startup_check_does_not_block_navigation",
       "ignored": false,
