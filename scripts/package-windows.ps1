@@ -4,6 +4,8 @@ param(
     [switch]$SkipTests,
     [switch]$Offline,
     [string]$DestinationRoot,
+    [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')][string]$ExpectedVersion,
+    [ValidatePattern('(?-i:\Averify[0-9a-f]{8,32}\z)')][string]$VerifyCnbGroup,
     [ValidateRange(0, 28)][int]$TestThreads = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -24,6 +26,8 @@ Set-Location -LiteralPath $root
 if ($DestinationRoot) {
     if (-not [IO.Path]::IsPathRooted($DestinationRoot)) {$DestinationRoot = Join-Path $root $DestinationRoot}
     $DestinationRoot = [IO.Path]::GetFullPath($DestinationRoot)
+} elseif ($VerifyCnbGroup) {
+    $DestinationRoot = Join-Path $root "dist\$VerifyCnbGroup"
 } else {
     $DestinationRoot = Join-Path $root 'dist'
 }
@@ -161,7 +165,11 @@ $hostInfo = & rustc -vV | Out-String
 if ($LASTEXITCODE -ne 0 -or $hostInfo -notmatch 'host: x86_64-pc-windows-msvc') {throw 'Select the x86_64-pc-windows-msvc Rust toolchain before packaging this x64 build.'}
 function Invoke-Cargo([string[]]$Arguments, [switch]$CaptureBuildMetadata) {
     $previousOutputEncoding = [Console]::OutputEncoding
+    $previousCnbGroup = $env:JCHTOOLS_CNB_VERIFY_GROUP
     try {
+        # 验证组只能显式指定，且不能与普通打包并发覆盖同一路径的 EXE。
+        $env:JCHTOOLS_CNB_VERIFY_GROUP = if ($VerifyCnbGroup) {$VerifyCnbGroup} else {$null}
+        if ($VerifyCnbGroup) {$Arguments += @('--target-dir', (Join-Path $root "target\cnb-verify\$VerifyCnbGroup"))}
         if ($CaptureBuildMetadata) {
             # 原生命令 stdout 按 UTF-8 解码，保留含中文的实际 Cargo 产物路径。
             [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -181,6 +189,7 @@ function Invoke-Cargo([string[]]$Arguments, [switch]$CaptureBuildMetadata) {
         }
         if ($LASTEXITCODE -ne 0) {throw "cargo $($Arguments -join ' ') failed: $LASTEXITCODE"}
     } finally {
+        $env:JCHTOOLS_CNB_VERIFY_GROUP = $previousCnbGroup
         if ($CaptureBuildMetadata) {[Console]::OutputEncoding = $previousOutputEncoding}
     }
 }
@@ -525,6 +534,7 @@ Assert-PackageAudioExclusion -Directory $folder
 Start-PackageStep 'installer'
 $version = ($metadata.packages | Where-Object { $_.id -eq $mainArtifact.package_id }).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') {throw "无效的主程序版本：$version"}
+if ($ExpectedVersion -and $version -cne $ExpectedVersion) {throw "主程序版本 $version 与发布版本 $ExpectedVersion 不一致"}
 $displayVersion = $version -replace '\.0$', ''
 $suffix = "$displayVersion-$stamp"
 $info = @{created=(Get-Date).ToUniversalTime().ToString('o');rustc=(& rustc --version | Out-String).Trim();tests= $(if($SkipTests){'NOT RUN'}else{'non-desktop cargo tests and real-engine archive tests passed on this build machine'});desktop_tests='NOT RUN (requires separate explicit desktop acceptance authorization)';installer='NOT VERIFIED (this record was captured before the installer compiler completed)';windows_ui_manual='NOT VERIFIED BY THIS SCRIPT';multi_tb_benchmark='NOT VERIFIED BY THIS SCRIPT';source_validation='Use local Windows test evidence for functional acceptance; CI builds and packages without running tests.'}

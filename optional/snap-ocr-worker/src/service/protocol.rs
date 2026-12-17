@@ -1,7 +1,9 @@
 //! 当前用户会话专属命名管道：小型状态/控制消息，不传递截图或文字。
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
@@ -25,7 +27,10 @@ use windows_sys::Win32::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
             PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
         },
-        Threading::{CreateMutexW, GetCurrentThreadId, OpenThread, THREAD_TERMINATE},
+        Threading::{
+            CreateMutexW, GetCurrentThreadId, OpenProcess, OpenThread, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION, THREAD_TERMINATE,
+        },
         IO::CancelSynchronousIo,
     },
 };
@@ -460,19 +465,28 @@ fn serve_connection(
                 peer_pid,
                 "截图控制请求已解码"
             );
-            let (tx, rx) = mpsc::sync_channel(1);
-            if commands
-                .send(Command::Pipe(value, tx, span.clone()))
-                .is_ok()
+            if matches!(
+                command_kind,
+                "check-updates" | "can-shutdown-for-update" | "shutdown-for-update"
+            ) && !peer_pid.is_some_and(is_current_install_gui)
             {
-                rx.recv_timeout(std::time::Duration::from_secs(10))
-                    .unwrap_or_else(|_| {
-                        failure_stage = Some("service_response_timeout");
-                        json!({"ok":false,"error":"截图服务响应超时"})
-                    })
+                failure_stage = Some("peer_identity");
+                json!({"ok":false,"error":"只接受本安装工具箱的更新请求"})
             } else {
-                failure_stage = Some("service_dispatch");
-                json!({"ok":false,"error":"截图服务已关闭"})
+                let (tx, rx) = mpsc::sync_channel(1);
+                if commands
+                    .send(Command::Pipe(value, tx, span.clone()))
+                    .is_ok()
+                {
+                    rx.recv_timeout(Duration::from_secs(10))
+                        .unwrap_or_else(|_| {
+                            failure_stage = Some("service_response_timeout");
+                            json!({"ok":false,"error":"截图服务响应超时"})
+                        })
+                } else {
+                    failure_stage = Some("service_dispatch");
+                    json!({"ok":false,"error":"截图服务已关闭"})
+                }
             }
         } else {
             failure_stage = Some("decode");
@@ -556,6 +570,30 @@ fn serve_connection(
     drop(deadline);
 }
 
+fn is_current_install_gui(pid: u32) -> bool {
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(expected) = std::fs::canonicalize(executable.with_file_name("JchTools.exe")) else {
+        return false;
+    };
+    // SAFETY: 参数均为标量；仅查询本地进程映像，句柄所有权移交给 OwnedHandle。
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return false;
+    }
+    // SAFETY: 非空句柄来自成功的 OpenProcess，此处移交唯一所有权。
+    let _handle = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut path = vec![0; 32_768];
+    let mut len = 32_768;
+    // SAFETY: process 在 _handle 生命周期内有效，path 和 len 均为可写的输出缓冲。
+    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len) } == 0 {
+        return false;
+    }
+    let actual = OsString::from_wide(&path[..len as usize]);
+    std::fs::canonicalize(actual).is_ok_and(|actual| actual == expected)
+}
+
 pub(super) fn diagnostic_command(command: Option<&str>) -> &'static str {
     match command {
         Some("ping") => "ping",
@@ -569,6 +607,9 @@ pub(super) fn diagnostic_command(command: Option<&str>) -> &'static str {
         Some("copy-capture") => "copy-capture",
         Some("cancel") => "cancel",
         Some("shutdown") => "shutdown",
+        Some("check-updates") => "check-updates",
+        Some("can-shutdown-for-update") => "can-shutdown-for-update",
+        Some("shutdown-for-update") => "shutdown-for-update",
         _ => "unknown",
     }
 }

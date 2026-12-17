@@ -34,6 +34,11 @@ fn main() {
     #[cfg(feature = "perf-tracing")]
     let startup_started = std::time::Instant::now();
     let mode = std::env::args_os().nth(1);
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--update-activation"))
+        && !jchtools_assets::app_update::accept_activation(std::env::args_os().skip(2))
+    {
+        return;
+    }
     // 生产构建与隔离构建可能共用输出路径。隔离调用误启动生产程序时，
     // 必须在初始化日志、访问用户数据、启动预置任务之前拒绝，而不是回退到真实账户。
     if matches!(
@@ -82,15 +87,22 @@ fn main() {
         return;
     }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--scheduled-tasks-service")) {
-        let stopping =
-            std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--stop"));
         run_background(
-            || {
-                if stopping {
-                    jchtools_scheduled_tasks::stop_service()
-                } else {
-                    jchtools_scheduled_tasks::serve()
+            || match std::env::args_os()
+                .nth(2)
+                .as_deref()
+                .and_then(std::ffi::OsStr::to_str)
+            {
+                Some("--stop") => jchtools_scheduled_tasks::stop_service(),
+                Some("--stop-if-idle") => {
+                    let pid = std::env::args_os()
+                        .nth(3)
+                        .and_then(|value| value.to_str()?.parse::<u32>().ok())
+                        .filter(|&pid| pid != 0)
+                        .ok_or("缺少待维护的定时任务后台进程号")?;
+                    jchtools_scheduled_tasks::stop_if_idle(pid)
                 }
+                _ => jchtools_scheduled_tasks::serve(),
             },
             |_| {
                 tracing::error!(

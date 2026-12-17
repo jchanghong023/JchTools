@@ -24,6 +24,7 @@ export component SettingsPage inherits ScrollView {
     in property <string> settings-status;
     in property <string> snap-asset-detail;
     in property <string> snap-asset-status;
+    in property <bool> snap-autostart;
     in property <bool> snap-autostart-draft;
     in property <bool> snap-connected;
     in property <string> snap-error;
@@ -190,7 +191,18 @@ export component SettingsPage inherits ScrollView {
                         clicked => { root.snap-save-settings(); }
                     }
                 }
-                Muted { text: "关闭主窗口后后台继续运行。需要完全退出时，请使用系统托盘的「退出后台服务」。"; }
+                if root.snap-connected: Muted {
+                    text: root.snap-autostart ? "当前：已开启登录启动" : "当前：未启用登录启动";
+                    wrap: word-wrap;
+                }
+                Muted {
+                    text: "新安装默认开启。登录时仅在托盘启动，不打开主窗口；也可在托盘菜单中更改此设置。";
+                    wrap: word-wrap;
+                }
+                Muted {
+                    text: "关闭主窗口不会停止后台。要完全退出，请选择托盘菜单中的「退出后台服务」。";
+                    wrap: word-wrap;
+                }
             }
         }
 

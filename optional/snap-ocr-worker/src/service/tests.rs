@@ -17,7 +17,7 @@ use crate::service::inference::{
 };
 use crate::service::protocol;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use windows_sys::Win32::System::{
@@ -155,6 +155,7 @@ fn ready_busy_service(root: &Path) -> (Service, mpsc::Receiver<Work>) {
             warning: None,
         },
         tray: tray::TrayHandle::for_test(),
+        updates: None,
         work,
         cancel: Arc::new(AtomicBool::new(false)),
         cancel_generation: Arc::new(AtomicU64::new(0)),
@@ -174,6 +175,7 @@ fn ready_busy_service(root: &Path) -> (Service, mpsc::Receiver<Work>) {
         last_theme_sync: Instant::now(),
         exit_pending: None,
         exit_confirming: None,
+        exit_for_update: false,
         exit_stop_sent: false,
         stop_retry_at: None,
         pending_hotkey: None,
@@ -182,6 +184,26 @@ fn ready_busy_service(root: &Path) -> (Service, mpsc::Receiver<Work>) {
         gui_tasks: std::collections::HashMap::new(),
     };
     (service, work_rx)
+}
+
+#[test]
+fn update_handoff_refuses_busy_screenshot_without_cancelling_it(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let (mut service, work) = ready_busy_service(temp.path());
+    let (send, reply) = mpsc::sync_channel(1);
+    service.handle(Command::Pipe(
+        serde_json::json!({"command":"shutdown-for-update"}),
+        send,
+        tracing::Span::none(),
+    ));
+
+    assert_eq!(reply.try_recv()?["ok"], false);
+    assert_eq!(service.phase, ActivityPhase::Processing);
+    assert!(service.exit_pending.is_none());
+    assert!(!service.cancel.load(Ordering::Acquire));
+    assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    Ok(())
 }
 
 fn review_remediation_testing_backend(threading: bool) -> Result<(), Box<dyn std::error::Error>> {

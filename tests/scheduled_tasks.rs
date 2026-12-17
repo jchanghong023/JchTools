@@ -341,6 +341,9 @@ fn persistence() {
     );
     scheduled::run_now(id).unwrap();
     let running = running_record(id);
+    // P-17：安装维护不能终止尚未释放的任务，也不能留下延迟执行的退出请求。
+    assert!(scheduled::stop_if_idle(pid).is_err());
+    assert!(scheduled::list().unwrap().running);
     let old_command = item.command.clone();
     item.id = id;
     item.command = "[Console]::Out.WriteLine('edited-command')".into();
@@ -377,7 +380,17 @@ fn persistence() {
         .unwrap()
         .stdout
         .contains("edited-command"));
-    scheduled::stop_service().unwrap();
+    assert!(scheduled::stop_if_idle(pid.wrapping_add(1)).is_err());
+    assert!(Command::new(env!("CARGO_BIN_EXE_JchTools"))
+        .args([
+            "--scheduled-tasks-service",
+            "--stop-if-idle",
+            &pid.to_string()
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(!scheduled::list().unwrap().running);
     started();
     let restored = status(id);
     assert_eq!(restored.task.command, item.command);

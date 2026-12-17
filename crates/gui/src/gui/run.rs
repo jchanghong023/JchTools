@@ -51,12 +51,20 @@ enum Entry {
     Extract,
     Snap,
     Settings,
+    About,
 }
 
 impl Entry {
-    fn from_args(args: impl Iterator<Item = std::ffi::OsString>) -> Self {
+    fn from_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Self {
         let mut entry = Self::Extract;
-        for arg in args {
+        let Some(first) = args.next() else {
+            return entry;
+        };
+        let mut rest = args.peekable();
+        if first == "--update-about" && rest.peek().is_none() {
+            return Self::About;
+        }
+        for arg in std::iter::once(first).chain(rest) {
             if arg == "--settings" {
                 return Self::Settings;
             }
@@ -69,10 +77,10 @@ impl Entry {
 
     fn open(self, ui: &AppWindow, state: &RefCell<State>) {
         match self {
-            Self::Settings => {
+            Self::Settings | Self::About => {
                 reset_tool_list(ui);
                 apply_theme(ui, &state.borrow());
-                ui.invoke_navigation(7);
+                ui.invoke_navigation(if self == Self::About { 1 } else { 7 });
             }
             Self::Extract => ui.invoke_select_tool("recursive-extract".into()),
             Self::Snap => ui.invoke_select_tool("snap-ocr".into()),
@@ -373,11 +381,17 @@ pub(super) fn run_gui(
     drop(callback_wiring);
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_page_data");
-    {
+    let entry = {
         jchtools_foundation::perf_span!("gui_page_data");
         ui.set_tool_count(i32::try_from(registry::tools().len()).unwrap_or(i32::MAX));
-        Entry::from_args(std::env::args_os().skip(1)).open(&ui, &state);
-    }
+        let entry = if jchtools_assets::app_update::activation().is_some() {
+            Entry::About
+        } else {
+            Entry::from_args(std::env::args_os().skip(1))
+        };
+        entry.open(&ui, &state);
+        entry
+    };
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_event_pump_setup");
     #[cfg(feature = "perf-tracing")]
@@ -417,12 +431,20 @@ pub(super) fn run_gui(
             if !isolated_test {
                 target.get_or_init(|| (wire_scheduled_tasks(&ui), wire_system_pressure(&ui)));
                 dispatch_center_check(jchtools_codeagent::sharing::start_center_if_local);
+                let clipboard = clipboard_target
+                    .upgrade()
+                    .and_then(|slot| slot.get().map(Rc::downgrade))
+                    .unwrap_or_default();
+                super::update::wire(&ui, &state, clipboard);
             }
+            let resume = entry != Entry::About;
             drop(spawn_startup_settings_load(
                 out.clone(),
                 state.borrow().settings_generation,
-                |progress| {
-                    jchtools_xberg::xberg_runtime::resume_background()?;
+                move |progress| {
+                    if resume {
+                        jchtools_xberg::xberg_runtime::resume_background()?;
+                    }
                     markdown_assets::migrate_bundled_runtime(
                         &std::sync::atomic::AtomicBool::new(false),
                         progress,
@@ -494,6 +516,8 @@ fn startup_entries_work_before_settings_arrive() {
         (vec!["--snap-ocr-settings"], 6, "snap-ocr"),
         (vec!["--settings"], 7, ""),
         (vec!["--settings", "--snap-ocr-settings"], 7, ""),
+        (vec!["--update-about"], 1, ""),
+        (vec!["--update-about", "0.4.0"], 2, "recursive-extract"),
     ] {
         super::gui_tests::with_gui(move |app| {
             app.state.borrow_mut().asset_checks = settings::AssetChecks::startup_pending();

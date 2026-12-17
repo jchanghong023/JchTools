@@ -1,0 +1,358 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use jchtools_foundation::{system_proxy, APP_VERSION};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+mod network;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(super) fn cache_fixture(dir: &Path, version: &str, package: &[u8]) -> PathBuf {
+    let index = serde_json::json!({
+        "schema": 1,
+        "channel": "release",
+        "platform": "windows-x64",
+        "version": version,
+        "artifact": format!("installer/{version}/installer-{version}.exe"),
+        "size": package.len(),
+        "sha256": hex::encode(Sha256::digest(package)),
+    })
+    .to_string();
+    let (manifest, _) = Manifest::read(index.as_bytes()).unwrap();
+    let path = manifest.package(dir);
+    fs::write(&path, package).unwrap();
+    fs::write(dir.join(READY_INDEX), index).unwrap();
+    path
+}
+
+const REPOSITORY: &str = env!("JCHTOOLS_CNB_ROOT");
+const INDEX: &str = "stable-index/1.0.0-SNAPSHOT/stable-index-1.0.0-20260101.000000-1.json";
+const MAX_INDEX_BYTES: u64 = 8 * 1024;
+const READY_INDEX: &str = "stable-index.json";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    schema: u32,
+    channel: String,
+    platform: String,
+    version: String,
+    artifact: String,
+    size: u64,
+    sha256: String,
+}
+
+fn version(value: &str) -> Option<[u64; 3]> {
+    let mut version = [0; 3];
+    let mut parts = value.split('.');
+    for slot in &mut version {
+        let part = parts.next()?;
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(version)
+}
+
+impl Manifest {
+    fn read(reader: impl Read) -> Result<(Self, Vec<u8>), String> {
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_INDEX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("读取正式版清单失败：{error}"))?;
+        if bytes.len() as u64 > MAX_INDEX_BYTES {
+            return Err("正式版清单过大".into());
+        }
+        let manifest: Self =
+            serde_json::from_slice(&bytes).map_err(|_| "正式版清单格式无效".to_string())?;
+        if manifest.schema != 1
+            || manifest.channel != "release"
+            || manifest.platform != "windows-x64"
+        {
+            return Err("清单不是受支持的 Windows x64 正式版清单".into());
+        }
+        if version(&manifest.version).is_none() {
+            return Err("清单的正式版版本号无效".into());
+        }
+        let version = &manifest.version;
+        if manifest.artifact != format!("installer/{version}/installer-{version}.exe") {
+            return Err("清单的正式版安装包坐标无效".into());
+        }
+        if manifest.size == 0
+            || manifest.sha256.len() != 64
+            || !manifest
+                .sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("清单的安装包大小或 SHA-256 无效".into());
+        }
+        Ok((manifest, bytes))
+    }
+
+    fn is_newer(&self, installed: &str) -> Result<bool, String> {
+        let installed = version(installed).ok_or("当前程序的正式版版本号无效")?;
+        Ok(version(&self.version).is_some_and(|available| available > installed))
+    }
+
+    fn package(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("installer-{}-{}.exe", self.version, self.sha256))
+    }
+}
+
+pub(super) fn check(
+    dir: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(u64, u64),
+) -> Result<Option<String>, String> {
+    let proxy = system_proxy::read();
+    check_with(dir, cancel, progress, APP_VERSION, |coordinate, budget| {
+        let url = format!("{REPOSITORY}/{coordinate}");
+        let proxy = proxy.endpoint_for_url(&url);
+        network::get(&url, proxy.as_deref(), budget, cancel).map(ureq::Body::into_reader)
+    })
+}
+
+fn check_with<R: Read>(
+    dir: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(u64, u64),
+    installed: &str,
+    mut fetch: impl FnMut(&str, Duration) -> Result<R, String>,
+) -> Result<Option<String>, String> {
+    ensure_running(cancel)?;
+    let (manifest, bytes) = Manifest::read(fetch(INDEX, Duration::from_secs(30))?)?;
+    ensure_running(cancel)?;
+    if !manifest.is_newer(installed)? {
+        return Ok(None);
+    }
+    let index_path = dir.join(READY_INDEX);
+    let index_matched = open_cache(&index_path)?
+        .and_then(|file| Manifest::read(file).ok())
+        .is_some_and(|(_, previous)| previous == bytes);
+    let package = manifest.package(dir);
+    let matched = match open_cache(&package)? {
+        Some(mut file) => verify_package(&mut file, &manifest, |_| ensure_running(cancel)).is_ok(),
+        None => false,
+    };
+    ensure_running(cancel)?;
+    if !matched {
+        publish(dir.join("installer.part"), &package, |file| {
+            let body = fetch(&manifest.artifact, Duration::from_mins(30))?;
+            copy_verified(body, file, &manifest, |written| {
+                progress(written, manifest.size);
+                ensure_running(cancel)
+            })
+        })?;
+    }
+    ensure_running(cancel)?;
+    if !index_matched {
+        publish(dir.join("stable-index.part"), &index_path, |file| {
+            file.write_all(&bytes).map_err(cache_write_error)
+        })?;
+    }
+    Ok(Some(manifest.version))
+}
+
+// 仅在恢复缓存时验包，页面轮询不重复计算摘要。
+pub(super) fn ready(dir: &Path) -> Result<Option<String>, String> {
+    let Some((manifest, _)) = cached_index(dir)? else {
+        return Ok(None);
+    };
+    if !manifest.is_newer(APP_VERSION)? {
+        return Ok(None);
+    }
+    verified_package(dir, &manifest)?;
+    Ok(Some(manifest.version))
+}
+
+pub(super) fn verified(dir: &Path, version: &str) -> Result<(PathBuf, File), String> {
+    let (manifest, _) = cached_index(dir)?.ok_or("没有已验证的安装包，请重新检查更新")?;
+    if manifest.version != version || !manifest.is_newer(APP_VERSION)? {
+        return Err("所选更新已失效，请重新检查更新".into());
+    }
+    verified_package(dir, &manifest)
+}
+
+fn cached_index(dir: &Path) -> Result<Option<(Manifest, Vec<u8>)>, String> {
+    open_cache(&dir.join(READY_INDEX))?
+        .map(Manifest::read)
+        .transpose()
+}
+
+fn verified_package(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, File), String> {
+    let path = manifest.package(dir);
+    let mut file = open_cache(&path)?.ok_or("找不到已下载的安装包，请重新检查更新")?;
+    verify_package(&mut file, manifest, |_| Ok(()))?;
+    Ok((path, file))
+}
+
+fn verify_package(
+    file: &mut File,
+    manifest: &Manifest,
+    report: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    if file.metadata().map_err(cache_open_error)?.len() != manifest.size {
+        return Err("缓存安装包大小与正式版清单不符".into());
+    }
+    copy_verified(file, io::sink(), manifest, report)
+}
+
+fn copy_verified(
+    mut source: impl Read,
+    mut dest: impl Write,
+    manifest: &Manifest,
+    mut report: impl FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut written = 0;
+    report(written)?;
+    while written < manifest.size {
+        let remaining = usize::try_from(manifest.size - written).unwrap_or(usize::MAX);
+        let limit = remaining.min(buffer.len());
+        let n = source
+            .read(&mut buffer[..limit])
+            .map_err(package_read_error)?;
+        if n == 0 {
+            return Err("安装包未完整下载，大小与正式版清单不符".into());
+        }
+        dest.write_all(&buffer[..n]).map_err(cache_write_error)?;
+        hash.update(&buffer[..n]);
+        written += n as u64;
+        report(written)?;
+    }
+    if source.read(&mut buffer[..1]).map_err(package_read_error)? != 0 {
+        return Err("安装包超过正式版清单声明的大小".into());
+    }
+    if hex::encode(hash.finalize()) != manifest.sha256 {
+        return Err("安装包 SHA-256 与正式版清单不符".into());
+    }
+    Ok(())
+}
+
+fn ensure_running(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已停止更新检查".into());
+    }
+    Ok(())
+}
+
+fn package_read_error(error: impl std::fmt::Display) -> String {
+    format!("读取安装包失败：{error}")
+}
+
+fn cache_write_error(error: impl std::fmt::Display) -> String {
+    format!("无法保存更新缓存：{error}")
+}
+
+fn cache_open_error(error: impl std::fmt::Display) -> String {
+    format!("无法安全打开更新缓存：{error}")
+}
+
+// 两个名称都是持锁的本安装缓存目录中的固定文件。
+fn publish(
+    temp: PathBuf,
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(stale) = open_cache(&temp)? {
+        drop(stale);
+        fs::remove_file(&temp).map_err(cache_write_error)?;
+    }
+    struct PartialFile {
+        path: PathBuf,
+        committed: bool,
+    }
+    impl Drop for PartialFile {
+        fn drop(&mut self) {
+            if !self.committed {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.open(&temp).map_err(cache_write_error)?;
+    let mut partial = PartialFile {
+        path: temp,
+        committed: false,
+    };
+    {
+        let mut file = file;
+        write(&mut file)?;
+        file.sync_all().map_err(cache_write_error)?;
+    }
+    fs::rename(&partial.path, path).map_err(cache_write_error)?;
+    partial.committed = true;
+    Ok(())
+}
+
+fn open_cache(path: &Path) -> Result<Option<File>, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        // 直到创建安装进程返回前，禁止写入、重命名和删除。
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
+    }
+    #[cfg(not(windows))]
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err("更新缓存不是普通文件".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(cache_open_error(error)),
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(cache_open_error(error)),
+    };
+    let metadata = file.metadata().map_err(cache_open_error)?;
+    if !metadata.is_file() {
+        return Err("更新缓存不是普通文件".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("更新缓存不能使用重解析点".into());
+        }
+        // SAFETY: Windows 文件信息结构可安全清零。
+        let mut identity: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: 文件句柄仍有效，输出缓冲区可写。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut identity) } == 0 {
+            return Err(cache_open_error(io::Error::last_os_error()));
+        }
+        if identity.nNumberOfLinks != 1 {
+            return Err("更新缓存不能使用硬链接".into());
+        }
+    }
+    Ok(Some(file))
+}

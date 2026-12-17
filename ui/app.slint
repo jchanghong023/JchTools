@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { ComboBox, ListView, TextEdit, Spinner, AboutSlint, Palette } from "std-widgets.slint";
+import { ComboBox, ListView, TextEdit, Spinner, Palette } from "std-widgets.slint";
 
 import { Design } from "./theme.slint";
 import { OrganizerPage } from "./pages/organizer.slint";
@@ -11,7 +11,8 @@ export { ClipBridge, ClipLogRow, ClipPart } from "./pages/cross-clipboard.slint"
 import { CodeAgentPage } from "./pages/codeagent.slint";
 import { CodeAgentSharing } from "./pages/codeagent-sharing.slint";
 export { CodeAgentSharing, SharingUsageRow, SharingNodeRow } from "./pages/codeagent-sharing.slint";
-import { AboutPage } from "./pages/about.slint";
+import { AboutPage, UpdateView } from "./pages/about.slint";
+export { UpdateView } from "./pages/about.slint";
 import { Meeting, MeetingPage } from "./pages/meeting.slint";
 export { Meeting, MeetingRoom } from "./pages/meeting.slint";
 import { SettingsPage } from "./pages/settings.slint";
@@ -80,6 +81,17 @@ export component AppWindow inherits Window {
     in-out property <bool> plan-prev-enabled: false;
     in-out property <bool> plan-next-enabled: false;
     in property <string> app-version;
+    in-out property <UpdateView> update-view: {
+        message: "正在读取更新状态…", version: "", progress: -1, working: false, failed: false
+    };
+    in-out property <bool> update-enabled: false;
+    in-out property <bool> update-check-pending: false;
+    in-out property <bool> update-handoff: false;
+    in-out property <string> update-error;
+    callback update-visible-changed(bool);
+    callback update-check();
+    callback update-install(string);
+    callback update-installer-started();
     in-out property <int> theme: 1;
     in-out property <[RuleRow]> rules;
     in-out property <[PlanRow]> plans;
@@ -339,6 +351,7 @@ export component AppWindow inherits Window {
         Meeting.action("page");
         root.scheduled-visible-changed(root.screen == 9);
         root.pressure-visible-changed(root.screen == 10);
+        root.update-visible-changed(root.screen == 1);
         root.pump-state-changed();
     }
     changed panel => { root.log-expanded = false; root.pump-state-changed(); }
@@ -409,7 +422,7 @@ export component AppWindow inherits Window {
                         height: 32px; icon: 8;
                         placeholder-text: "搜索工具";
                         text <=> root.tool-search;
-                        enabled: root.confirm-kind == 0;
+                        enabled: root.confirm-kind == 0 && !root.update-handoff;
                         edited(value) => { root.search-tools(value); }
                     }
                     Rectangle { height: 8px; }
@@ -423,8 +436,7 @@ export component AppWindow inherits Window {
                                 text: tool.name;
                                 icon: root.tool-icon(tool.id);
                                 active: tool.id == root.active-tool-id;
-                                // 确认层打开时不改变原有导航门禁。
-                                enabled: root.confirm-kind == 0;
+                                enabled: root.confirm-kind == 0 && !root.update-handoff;
                                 clicked => { root.select-tool(tool.id); }
                             }
                             if root.tools.length == 0: VerticalLayout {
@@ -438,8 +450,8 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle { height: 1px; background: Design.line; }
-                    NavItem { text: "设置"; icon: 13; active: root.screen == 7; enabled: root.confirm-kind == 0; clicked => { root.navigation(7); } }
-                    NavItem { text: "关于"; icon: 1; active: root.screen == 1; enabled: root.confirm-kind == 0; clicked => { root.navigation(1); } }
+                    NavItem { text: "设置"; icon: 13; active: root.screen == 7; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(7); } }
+                    NavItem { text: "关于"; icon: 1; active: root.screen == 1; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(1); } }
                 }
             }
             // ===== 内容区 =====
@@ -463,7 +475,7 @@ export component AppWindow inherits Window {
                             : root.screen == 7 ? "管理 W3 账号、共享组件与后台服务。"
                             : root.screen == 11 ? "按时寻找会议室，预约成功后自动停止。关闭窗口不影响已启动的预约。"
                             : root.screen == 10 ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
-                            : "版本信息、外观与开源许可";
+                            : "版本 " + root.app-version;
                             wrap: no-wrap; overflow: elide; vertical-alignment: center; }
                     }
                     if root.busy: Spinner { width: 18px; height: 18px; }
@@ -629,6 +641,7 @@ if root.screen == 4: GitPage {
                     settings-status: root.settings-status;
                     snap-asset-detail: root.snap-asset-detail;
                     snap-asset-status: root.snap-asset-status;
+                    snap-autostart: root.snap-autostart;
                     snap-autostart-draft: root.snap-autostart-draft;
                     snap-connected: root.snap-connected;
                     snap-error: root.snap-error;
@@ -779,15 +792,18 @@ if root.screen == 4: GitPage {
                     system-pressure-start => root.system-pressure-start();
                     system-pressure-stop => root.system-pressure-stop();
                 }
-                // ============ 关于 ============
-                // 内容总高在最小窗口（960×620）下会超出可视区，包进 ScrollView 滚动查看，
-                // 不再压缩裁切；视口宽度与设置页同口径钉住。
-if root.screen == 1: AboutPage {
-        app-version: root.app-version;
-        confirm-kind: root.confirm-kind;
-        theme: root.theme;
-        select-theme(a) => root.select-theme(a);
-    }
+                if root.screen == 1: AboutPage {
+                    confirm-kind: root.confirm-kind;
+                    theme: root.theme;
+                    update-view: root.update-view;
+                    update-enabled: root.update-enabled;
+                    update-check-pending: root.update-check-pending;
+                    update-handoff: root.update-handoff;
+                    update-error: root.update-error;
+                    select-theme(a) => root.select-theme(a);
+                    update-check => root.update-check();
+                    update-install(version) => root.update-install(version);
+                }
             }
         }
     }
@@ -811,7 +827,7 @@ if root.screen == 1: AboutPage {
         HorizontalLayout {
             CaptionButton {enabled: root.confirm-kind == 0; activated => { root.minimized = true; } }
             CaptionButton { kind: 1; enabled: root.confirm-kind == 0; maximized: root.maximized; activated => { root.maximized = !root.maximized; } }
-            CaptionButton { kind: 2; enabled: root.confirm-kind == 0; activated => { root.close(); } }
+            CaptionButton { kind: 2; enabled: root.confirm-kind == 0 && !root.update-handoff; activated => { root.close(); } }
         }
     }
     // 确认层是唯一的模态层：任务运行中收到关闭请求时（confirm-kind=3）显示在最上层。

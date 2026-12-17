@@ -87,6 +87,7 @@ impl ReviewTray {
             STATE.with(|slot| {
                 *slot.borrow_mut() = Some(TrayState {
                     commands,
+                    update_clock: None,
                     queue: queue.clone(),
                     active: 0,
                     hotkey: String::new(),

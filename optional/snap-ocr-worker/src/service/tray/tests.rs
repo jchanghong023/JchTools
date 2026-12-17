@@ -226,6 +226,7 @@ fn taskbar_recreation_retries_after_native_registration_failure() {
         STATE.with(|slot| {
             *slot.borrow_mut() = Some(TrayState {
                 commands,
+                update_clock: None,
                 queue: Arc::new(Mutex::new(Some(super::ControlQueue::default()))),
                 active: 0, // 不注册或注销任何用户全局热键。
                 hotkey: "Ctrl+Alt+O".into(),

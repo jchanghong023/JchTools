@@ -17,11 +17,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
-    TranslateMessage, MF_CHECKED, MF_STRING, MSG, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_HOTKEY, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    TranslateMessage, MF_CHECKED, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER, WNDCLASSW,
 };
 
-use super::{protocol::wide, Command};
+use super::{protocol::wide, update::ClockEvent, Command};
 use crate::capture_win;
 
 mod hotkey;
@@ -182,6 +183,7 @@ struct ControlQueue {
 
 struct TrayState {
     commands: mpsc::Sender<Command>,
+    update_clock: Option<mpsc::Sender<ClockEvent>>,
     queue: Arc<Mutex<Option<ControlQueue>>>,
     active: i32,
     hotkey: String,
@@ -397,6 +399,31 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         return 0;
     }
     match msg {
+        WM_POWERBROADCAST | WM_TIMECHANGE | WM_SETTINGCHANGE => {
+            // 此窗口是普通顶层窗口（不是 HWND_MESSAGE），可接收系统广播。
+            let event = match (msg, u32::try_from(w).ok()) {
+                (WM_POWERBROADCAST, Some(PBT_APMSUSPEND)) => Some(ClockEvent::Suspended),
+                (WM_POWERBROADCAST, Some(PBT_APMRESUMEAUTOMATIC)) => {
+                    Some(ClockEvent::Resumed(std::time::Instant::now()))
+                }
+                (WM_TIMECHANGE | WM_SETTINGCHANGE, _) => {
+                    Some(ClockEvent::Changed(std::time::Instant::now()))
+                }
+                _ => None,
+            };
+            if let Some(event) = event {
+                STATE.with(|slot| {
+                    if let Some(clock) = slot
+                        .borrow()
+                        .as_ref()
+                        .and_then(|state| state.update_clock.as_ref())
+                    {
+                        let _ = clock.send(event);
+                    }
+                });
+            }
+            return if msg == WM_POWERBROADCAST { 1 } else { 0 };
+        }
         WM_TIMER if w == ID_ICON_RETRY => {
             STATE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
@@ -445,7 +472,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let menu = unsafe { CreatePopupMenu() };
             if !menu.is_null() {
                 // 每次打开菜单读取当前用户 Run 值，避免设置窗口或外部更改后的旧状态。
-                let autostart = super::autostart_enabled();
+                let autostart = super::autostart::autostart_enabled();
                 for (id, title) in [
                     (5, "打开主界面"),
                     (1, "截图识别"),
@@ -715,11 +742,12 @@ mod review;
 #[cfg(test)]
 pub(super) use review::ReviewTray;
 
-pub(crate) fn start(
+pub(super) fn start(
     sender: mpsc::Sender<Command>,
     hotkey: String,
     copy_hotkey: String,
     autostart: bool,
+    update_clock: Option<mpsc::Sender<ClockEvent>>,
 ) -> Result<TrayHandle, String> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let span = tracing::Span::current();
@@ -831,6 +859,7 @@ pub(crate) fn start(
         STATE.with(|slot| {
             *slot.borrow_mut() = Some(TrayState {
                 commands: sender,
+                update_clock,
                 queue: queue.clone(),
                 active: if hotkey_registered { ID_ACTIVE } else { 0 },
                 hotkey: hotkey.clone(),

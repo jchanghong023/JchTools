@@ -17,8 +17,8 @@ mod message;
 mod server;
 
 pub(crate) use background::{
-    activate_bundled_runtime, background_allowed, background_control, force_background_exit,
-    resume_background,
+    activate_bundled_runtime, background_allowed, background_control,
+    background_control_for_update, force_background_exit, resume_background,
 };
 pub(crate) use client::request;
 pub(crate) use server::serve;

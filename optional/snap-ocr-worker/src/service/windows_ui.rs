@@ -76,25 +76,32 @@ impl Service {
         self.restore_old();
     }
     pub(super) fn status(&self) -> Value {
-        // S8-05：损坏的 Run 值不得计入已启用（保持 bool 口径兼容主界面），
-        // 并以独立字段呈现损坏状态。
-        let autostart = autostart_value().unwrap_or(AutostartValue::Absent);
-        let error = match (
-            self.settings.warning.as_deref(),
-            self.model_error.as_deref(),
-        ) {
-            (Some(warning), Some(model)) if warning != model => {
-                Some(std::borrow::Cow::Owned(format!("{warning}\n{model}")))
-            }
-            (Some(message), _) | (_, Some(message)) => Some(std::borrow::Cow::Borrowed(message)),
-            (None, None) => None,
+        let autostart = autostart_value();
+        let autostart_warning = match &autostart {
+            Ok(state) => state.warning(),
+            Err(reason) => Some(reason.as_str()),
         };
+        let warning = self.settings.warning.as_deref();
+        let model_error = self
+            .model_error
+            .as_deref()
+            .filter(|error| Some(*error) != warning);
+        let error = [
+            warning,
+            model_error,
+            autostart_warning.filter(|error| Some(*error) != warning),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+        let error = (!error.is_empty()).then_some(error);
         json!({"ok":true,"exiting":self.exit_pending.is_some(),"shared_xberg_protocol":2,"background_service_protocol":1,"model":self.model.as_str(),
             "task":match self.phase {ActivityPhase::Idle => "idle", ActivityPhase::Selecting => "selecting", ActivityPhase::Copying => "copying", ActivityPhase::Processing => "recognizing"},
             "hotkey":self.settings.hotkey,"copy_hotkey":self.settings.copy_hotkey,"max_image_bytes":self.settings.max_image_bytes,
             "copy_available":self.tray.copy_available(&self.settings.copy_hotkey) && self.exit_pending.is_none(),
-            "autostart":matches!(autostart, AutostartValue::Current | AutostartValue::Stale),
-            "autostart_corrupt":autostart == AutostartValue::Corrupt,
+            "autostart":matches!(autostart, Ok(AutostartValue::Current)),
+            "autostart_corrupt":matches!(autostart, Ok(AutostartValue::Corrupt)),
             "settings_pending":self.pending_hotkey.is_some() || self.pending_copy_hotkey.is_some(),
             "copy_settings_error":self.copy_settings_error,
             "error":error})
@@ -442,10 +449,11 @@ impl Service {
                 }
                 .into(),
             );
-            let (enabled, corrupt) = match autostart_value() {
-                Ok(AutostartValue::Current | AutostartValue::Stale) => (true, false),
-                Ok(AutostartValue::Corrupt) => (false, true),
-                Ok(AutostartValue::Absent) | Err(_) => (false, false),
+            let autostart = autostart_value();
+            let enabled = matches!(&autostart, Ok(AutostartValue::Current));
+            let autostart_warning = match &autostart {
+                Ok(state) => state.warning(),
+                Err(reason) => Some(reason.as_str()),
             };
             if window.get_autostart_draft() == window.get_autostart_enabled() {
                 window.set_autostart_draft(enabled);
@@ -459,28 +467,16 @@ impl Service {
                 ModelState::Uninitialized | ModelState::Error
             ));
             window.set_exit_waiting(self.exit_pending.is_some());
-            window.set_force_exit_available(
-                self.exit_pending
-                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(10)),
-            );
-            // 设置警告与模型错误都有时以「；」连接，单一存在时原文上屏；
-            // 损坏的开机启动值单独追加说明（S8-05：明确报告，不当已启用）。
+            window.set_force_exit_available(self.can_force_exit());
             let mut status = [
                 self.settings.warning.as_deref(),
                 self.model_error.as_deref(),
+                autostart_warning.filter(|error| Some(*error) != self.settings.warning.as_deref()),
             ]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join("；");
-            if corrupt {
-                if !status.is_empty() {
-                    status.push('；');
-                }
-                status.push_str(
-                    "开机启动项已损坏（未当作已启用，也不会自动改写）；重新保存设置可清除",
-                );
-            }
             if self.phase == ActivityPhase::Copying {
                 if !status.is_empty() {
                     status.push('；');
@@ -492,7 +488,7 @@ impl Service {
                 }
                 status.push_str("正在框选");
             }
-            window.set_status_error(self.model_error.is_some() || corrupt);
+            window.set_status_error(self.model_error.is_some() || autostart_warning.is_some());
             window.set_status_message(status.into());
         }
     }

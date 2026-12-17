@@ -737,8 +737,10 @@ impl Client {
         let operation_id = jchtools_foundation::logging::new_operation_id();
         let span = tracing::info_span!("meeting_booking", %operation_id);
         let _entered = span.enter();
-        tracing::info!(event = "meeting_booking_started", task_id = %t.id, room_id = %room.key(), start_time = t.start, duration = t.duration, "开始预约会议室");
-        let body = json!({"topic":t.form.topic,"roomBookings":[{"roomId":room.id,"startTime":t.start,"length":t.duration}]});
+        // 本地保存、停止和轮询都按毫秒计算，仅 WeLink 提交接口使用 Unix 秒。
+        let start_seconds = t.start / 1_000;
+        tracing::info!(event = "meeting_booking_started", task_id = %t.id, room_id = %room.key(), start_time_seconds = start_seconds, duration = t.duration, "开始预约会议室");
+        let body = json!({"topic":t.form.topic,"roomBookings":[{"roomId":room.id,"startTime":start_seconds,"length":t.duration}]});
         let result = self.send(&parse(BOOK)?, Some(body), Purpose::Business, cancel).map(|r| {
             let booking = classify(&r);
             let classification = match &booking { Booking::Success => "success", Booking::Rejected(_) => "rejected", Booking::Refresh => "refresh", Booking::Limited(_) => "limited", Booking::Unknown => "unknown" };

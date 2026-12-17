@@ -170,11 +170,58 @@ fn mb03_mb06_query_refresh_and_booking() -> api::Reply<()> {
     assert!(sent[9].1.contains("x-xsrf-token: demo"));
     assert_eq!(
         sent[9].2["roomBookings"][0],
-        json!({"roomId":"17","length":90,"startTime":task.start})
+        json!({"roomId":"17","length":90,"startTime":task.start / 1_000})
     );
     Ok(())
 }
 
+// MB-04 / MB-05：本地时间和轮询使用毫秒，WeLink 首次提交和重试均使用秒。
+#[test]
+fn mb04_next_day_booking_sends_unix_seconds_on_every_attempt() -> api::Reply<()> {
+    let form = Form {
+        keyword: "U8-2".into(),
+        date: "2026-12-18".into(),
+        from: "09:00".into(),
+        to: "10:00".into(),
+        ..sample()
+    };
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T17:20:00+08:00")
+        .unwrap()
+        .timestamp_millis();
+    let task = store::create(form, now, "e", "guest").map_err(|_| Error::Protocol)?;
+    assert_eq!(task.start, 1_797_555_600_000);
+    assert_eq!(task.start - now, 940 * 60_000);
+    assert_eq!(task.next, now + 300_000);
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            response(
+                200,
+                json!({"rooms":[{"id":17,"displayName":"U8-2","capacity":10,"advanceDays":3}]}),
+            ),
+            response(429, Value::Null),
+            response(200, json!({"code":0})),
+        ],
+        &calls,
+    );
+    let rooms = client.search(&task.form.keyword, task.form.capacity, &|| false)?;
+    assert!(matches!(
+        client.book(&rooms[0], &task, &|| false)?,
+        Booking::Limited(_)
+    ));
+    assert!(matches!(
+        client.book(&rooms[0], &task, &|| false)?,
+        Booking::Success
+    ));
+    let sent = calls.borrow();
+    for request in &sent[6..=7] {
+        assert_eq!(
+            request.2["roomBookings"],
+            json!([{"roomId":17,"length":60,"startTime":1_797_555_600}])
+        );
+    }
+    Ok(())
+}
 #[test]
 fn mb06_stop_and_redirect() {
     let calls = Calls::default();

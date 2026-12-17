@@ -1,12 +1,20 @@
-use super::client::{connect, exchange, log_response};
+use super::client::{connect, exchange, log_response, pipe_server_pid};
 use super::{ProcessIdToSessionId, QUERY_TIMEOUT};
 use jchtools_foundation::{logging, xberg_settings};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fs::OpenOptions;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 pub(super) fn identity() -> Result<String, String> {
     let mut session = 0;
@@ -75,6 +83,70 @@ pub(crate) fn background_allowed() -> Result<(), String> {
 pub(crate) fn background_control(stop: bool) -> Result<Value, String> {
     background_command(if stop { "broker-stop" } else { "broker-state" })
 }
+pub(crate) fn background_control_for_update(stop: bool) -> Result<(), String> {
+    let pipe = match OpenOptions::new().read(true).write(true).open(pipe_name()?) {
+        Ok(pipe) => pipe,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return if stop {
+                mark_background_stopped()
+            } else {
+                Ok(())
+            };
+        }
+        Err(error) => return Err(format!("无法确认共享后台是否空闲：{error}")),
+    };
+    let peer = pipe_server_pid(&pipe)
+        .and_then(|pid| maintenance_peer(pid, stop))
+        .ok_or("无法确认共享后台属于本安装；未停止后台")?;
+    let command = if stop {
+        "broker-update-stop"
+    } else {
+        "broker-update-state"
+    };
+    let response = exchange(
+        pipe,
+        &json!({"request":{"id":"update-maintenance","command":command}}),
+        Duration::from_secs(3),
+    )?;
+    let response = super::checked(response)?;
+    if stop {
+        if response["stopping"] != true {
+            return Err("共享后台没有确认退出".into());
+        }
+        mark_background_stopped()?;
+        // SAFETY: 已验证映像的同一进程句柄仍由 peer 持有，且具有 SYNCHRONIZE。
+        if unsafe { WaitForSingleObject(peer.as_raw_handle(), 4_000) } != WAIT_OBJECT_0 {
+            return Err("共享后台尚未退出；请稍后重试安装".into());
+        }
+    }
+    Ok(())
+}
+
+/// 校验管道另一端属于同一安装；两个随包的 EXE 均可作为代理宿主。
+pub(super) fn maintenance_peer(pid: u32, wait: bool) -> Option<OwnedHandle> {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | if wait { SYNCHRONIZE } else { 0 };
+    // SAFETY: 参数为按值传递的权限与进程 ID，不请求终止权限。
+    let raw = unsafe { OpenProcess(access, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: 唯一拥有成功打开的非空句柄，离开作用域时由 OwnedHandle 释放。
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut path = vec![0; 32_768];
+    let mut len = 32_768;
+    // SAFETY: raw 仍由 handle 持有，两个输出缓冲均可写且长度匹配。
+    if unsafe { QueryFullProcessImageNameW(raw, 0, path.as_mut_ptr(), &raw mut len) } == 0 {
+        return None;
+    }
+    let peer = std::fs::canonicalize(OsString::from_wide(&path[..len as usize])).ok()?;
+    let own = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let binary = peer.file_name()?;
+    (peer.parent() == own.parent()
+        && (binary.eq_ignore_ascii_case("JchTools.exe")
+            || binary.eq_ignore_ascii_case("snap-ocr-worker.exe")))
+    .then_some(handle)
+}
+
 pub(crate) fn force_background_exit() -> Result<Value, String> {
     background_command("broker-force-stop")
 }

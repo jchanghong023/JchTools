@@ -46,15 +46,9 @@ impl Service {
         old_hotkey: &str,
         new_hotkey: &str,
         hotkey_changed: bool,
-        old_autostart: Option<bool>,
         reason: String,
     ) -> String {
         let mut detail = reason;
-        if let Some(enabled) = old_autostart {
-            if set_autostart(enabled).is_err() {
-                detail.push_str("；开机启动未能恢复，请检查当前开关状态");
-            }
-        }
         if hotkey_changed {
             match self.tray.replace(old_hotkey.to_owned()) {
                 tray::HotkeyReceipt::Done(Ok(())) => {
@@ -185,30 +179,6 @@ impl Service {
             event = "ocr_settings_save_started",
             "保存截图设置"
         );
-        let autostart_changed = autostart_update_required(old_autostart, enabled);
-        let old_enabled = matches!(
-            old_autostart,
-            AutostartValue::Current | AutostartValue::Stale
-        );
-        if autostart_changed {
-            if let Err(reason) = set_autostart(enabled) {
-                tracing::error!(
-                    component = "snap_ocr_service",
-                    event = "ocr_settings_save_failed",
-                    stage = "autostart",
-                    error_type = "update_failed",
-                    elapsed_ms = crate::logging::elapsed_ms(started),
-                    "截图开机启动设置更新失败"
-                );
-                return Err(self.rollback_settings(
-                    old_hotkey,
-                    hotkey,
-                    hotkey_changed,
-                    Some(old_enabled),
-                    reason,
-                ));
-            }
-        }
         if let Err(reason) = self.settings.save(&self.root) {
             tracing::error!(
                 component = "snap_ocr_service",
@@ -218,13 +188,28 @@ impl Service {
                 elapsed_ms = crate::logging::elapsed_ms(started),
                 "截图设置文件保存失败"
             );
-            return Err(self.rollback_settings(
-                old_hotkey,
-                hotkey,
-                hotkey_changed,
-                autostart_changed.then_some(old_enabled),
-                reason,
-            ));
+            return Err(self.rollback_settings(old_hotkey, hotkey, hotkey_changed, reason));
+        }
+        if autostart_update_required(old_autostart, enabled) {
+            if let Err(mut reason) = set_autostart(enabled) {
+                tracing::error!(
+                    component = "snap_ocr_service",
+                    event = "ocr_settings_save_failed",
+                    stage = "autostart",
+                    error_type = "update_failed",
+                    elapsed_ms = crate::logging::elapsed_ms(started),
+                    "截图开机启动设置更新失败"
+                );
+                // 注册表最后更新，设置文件写入失败不能清掉原有的系统禁用状态。
+                if hotkey_changed {
+                    old_hotkey.clone_into(&mut self.settings.hotkey);
+                    if let Err(error) = self.settings.save(&self.root) {
+                        let _ = write!(reason, "；无法恢复原快捷键设置：{error}");
+                    }
+                    hotkey.clone_into(&mut self.settings.hotkey);
+                }
+                return Err(self.rollback_settings(old_hotkey, hotkey, hotkey_changed, reason));
+            }
         }
         self.refresh_settings();
         tracing::info!(
@@ -292,7 +277,7 @@ impl Service {
                     // 新键替换仍可能执行；把旧键排在其后恢复，并同样等待明确
                     // 回执。恢复也可能因旧键被占用而失败，不能无回执假称已恢复。
                     let detail = format!("快捷键确认超时，正在恢复 {old_hotkey}；请稍后重试保存");
-                    let detail = self.rollback_settings(&old_hotkey, &hotkey, true, None, detail);
+                    let detail = self.rollback_settings(&old_hotkey, &hotkey, true, detail);
                     self.tray.notice(detail);
                 }
             },

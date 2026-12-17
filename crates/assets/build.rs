@@ -18,6 +18,21 @@ fn embed_snap_ocr_manifest(repository_root: &std::path::Path) {
 }
 
 fn main() {
+    // 隔离联调仅能在同一个 CNB 仓库下增加验证分组，不开放运行时更新源。
+    println!("cargo:rerun-if-env-changed=JCHTOOLS_CNB_VERIFY_GROUP");
+    let mut root = String::from("https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools");
+    if let Some(value) = std::env::var_os("JCHTOOLS_CNB_VERIFY_GROUP") {
+        let group = value.to_string_lossy();
+        assert!(
+            group.strip_prefix("verify").is_some_and(|id| {
+                (8..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
+            "CNB 隔离分组无效"
+        );
+        root.push('/');
+        root.push_str(&group);
+    }
+    println!("cargo:rustc-env=JCHTOOLS_CNB_ROOT={root}");
     let manifest_dir = std::path::PathBuf::from(cargo_env("CARGO_MANIFEST_DIR"));
     let repository_root = manifest_dir
         .ancestors()

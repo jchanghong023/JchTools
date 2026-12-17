@@ -552,6 +552,13 @@ pub(super) fn worker(
                 }
                 let _ = events.send(Command::OcrFinished(outcome, work));
             }
+            Work::StopAfterUpdateHandoff => {
+                // 同安装共享代理已确认空闲并实际退出，不再向共用管道发停止请求。
+                drop(client.take());
+                let span = crate::logging::operation_span("snap_ocr", "stop");
+                let _ = events.send(Command::WorkerStopped(span));
+                break;
+            }
             Work::Stop => {
                 let span = crate::logging::operation_span("snap_ocr", "stop");
                 let _entered = span.enter();

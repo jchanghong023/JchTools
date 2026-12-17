@@ -1,4 +1,4 @@
-use super::background::{background_allowed, identity, pipe_name};
+use super::background::{background_allowed, identity, maintenance_peer, pipe_name};
 use super::client::{log_response, submission_acknowledgement};
 use super::deadline::IoDeadline;
 use super::engine::{
@@ -130,7 +130,7 @@ struct StagedError {
     error: String,
 }
 
-/// broker-state / broker-stop / broker-force-stop 分支：状态快照与停止变更在
+/// 后台状态及停止命令：状态快照与停止变更在
 /// 引擎锁内完成，控制响应在本函数内写回。返回 None 表示非控制命令，交回
 /// 推理分发；拒绝强制停止的写回失败仍记 dispatch 阶段，正常写回失败记
 /// response_write，与原内联分支一致。
@@ -140,16 +140,40 @@ fn handle_control_request(
     request: &Value,
     pipe: &mut File,
     command: &'static str,
-    caller_pid: Option<u64>,
-    started: Instant,
+    context: (Option<u64>, Instant),
+    active_handlers: &AtomicUsize,
 ) -> Option<Result<(), StagedError>> {
-    if !matches!(
-        request["command"].as_str(),
-        Some("broker-state" | "broker-stop" | "broker-force-stop")
-    ) {
+    let (caller_pid, started) = context;
+    let requested = request["command"].as_str()?;
+    let maintenance = matches!(requested, "broker-update-state" | "broker-update-stop");
+    if !maintenance
+        && !matches!(
+            requested,
+            "broker-state" | "broker-stop" | "broker-force-stop"
+        )
+    {
         return None;
     }
     Some((|| {
+        if maintenance {
+            let mut pid = 0;
+            // SAFETY: pipe 是已连接的服务器端点，pid 是有效的 DWORD 输出缓冲。
+            let known = unsafe {
+                windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
+                    pipe.as_raw_handle(),
+                    &raw mut pid,
+                )
+            };
+            if known == 0 || maintenance_peer(pid, false).is_none() {
+                let response = json!({"id":request["id"],"ok":false,"error":"只接受本安装的共享后台维护请求","jchtools_broker_protocol":BROKER_PROTOCOL});
+                return write_pipe_response(pipe, &response, caller_pid, started).map_err(
+                    |error| StagedError {
+                        stage: "response_write",
+                        error,
+                    },
+                );
+            }
+        }
         // 状态快照与停止变更在锁内完成；交付由 Flush 和 ActiveHandler 保证。
         let mut slot = engine.lock().map_err(|_| StagedError {
             stage: "dispatch",
@@ -197,15 +221,30 @@ fn handle_control_request(
                 fail_pending(&current.pending, &current.broken);
             }
         }
-        let active = slot
-            .as_ref()
-            .and_then(|e| {
-                e.pending
-                    .lock()
-                    .ok()
-                    .map(|p| p.values().filter(|v| v.lane.is_some()).count())
-            })
-            .unwrap_or(0);
+        let active = slot.as_ref().map_or(Some(0), |e| {
+            e.pending
+                .lock()
+                .ok()
+                .map(|p| p.values().filter(|v| v.lane.is_some()).count())
+        });
+        if maintenance {
+            if stopping.load(Ordering::Acquire)
+                || active != Some(0)
+                || active_handlers.load(Ordering::Acquire) > 1
+            {
+                drop(slot);
+                let response = json!({"id":request["id"],"ok":false,"error":"共享后台仍有任务或正在退出，请稍后重试安装","jchtools_broker_protocol":BROKER_PROTOCOL});
+                return write_pipe_response(pipe, &response, caller_pid, started).map_err(
+                    |error| StagedError {
+                        stage: "response_write",
+                        error,
+                    },
+                );
+            }
+            if requested == "broker-update-stop" {
+                stopping.store(true, Ordering::Release);
+            }
+        }
         let original_pending = request["target_id"].as_str().map(|target_id| {
             slot.as_ref().is_some_and(|current| {
                 current
@@ -214,7 +253,7 @@ fn handle_control_request(
                     .map_or(true, |pending| pending.contains_key(target_id))
             })
         });
-        let response = json!({"id":request["id"],"ok":true,"running":true,"active":active,"original_pending":original_pending,"stopping":stopping.load(Ordering::Acquire),"jchtools_broker_protocol":BROKER_PROTOCOL});
+        let response = json!({"id":request["id"],"ok":true,"running":true,"active":active.unwrap_or_default(),"original_pending":original_pending,"stopping":stopping.load(Ordering::Acquire),"jchtools_broker_protocol":BROKER_PROTOCOL});
         drop(slot); // 控制客户端未读响应不能阻塞其他请求或停止回收。
         log_response("broker", command, &response, started, None);
         write_pipe_response(pipe, &response, caller_pid, started).map_err(|error| StagedError {
@@ -514,8 +553,8 @@ pub(super) fn handle(
             &request,
             reader.get_mut(),
             command,
-            caller_pid,
-            started,
+            (caller_pid, started),
+            active_handlers,
         ) {
             return outcome.map_err(|staged| {
                 stage = staged.stage;

@@ -1,6 +1,6 @@
 //! 当前用户会话后台 OCR 服务：管道/托盘/热键独立于 JchTools 主窗口。
 //! 统一后台随主包交付，识别由共享 Xberg 代理承接（XB-20～XB-25）；
-//! 仅资产与显式设置落盘；截图、裁剪与识别结果只在内存与剪贴板。
+//! 截图、裁剪与识别结果只在内存与剪贴板；正式安装另保存更新调度。
 
 mod autostart;
 mod clipboard;
@@ -10,6 +10,7 @@ mod settings;
 mod settings_flow;
 mod tasks;
 mod tray;
+mod update;
 mod windows_ui;
 
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use autostart::{autostart_enabled, autostart_value, set_autostart, AutostartValue};
+use autostart::AutostartValue;
 use inference::worker;
 use settings::{root, save_launcher, Settings};
 
@@ -96,6 +97,11 @@ impl LoadFailure {
 
 pub(crate) enum Command {
     Pipe(Value, mpsc::SyncSender<Value>, tracing::Span),
+    UpdateShutdownChecked {
+        start: bool,
+        result: Result<(), String>,
+        response: mpsc::SyncSender<Value>,
+    },
     CaptureRequested,
     CopyCaptureRequested,
     Image(BgrImage, (i32, i32, i32, i32)),
@@ -206,6 +212,7 @@ enum Work {
     Load(tracing::Span),
     Recognize(BgrImage, (i32, i32, i32, i32), QueuedTaskSpan),
     Stop,
+    StopAfterUpdateHandoff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +250,7 @@ struct Service {
     self_weak: std::rc::Weak<std::cell::RefCell<Service>>,
     settings: Settings,
     tray: tray::TrayHandle,
+    updates: Option<update::Updates>,
     work: mpsc::Sender<Work>,
     cancel: Arc<AtomicBool>,
     cancel_generation: Arc<AtomicU64>,
@@ -262,6 +270,7 @@ struct Service {
     last_theme_sync: Instant,
     exit_pending: Option<Instant>,
     exit_confirming: Option<Instant>,
+    exit_for_update: bool,
     exit_stop_sent: bool,
     stop_retry_at: Option<Instant>,
     pending_hotkey: Option<PendingHotkey>,
@@ -374,10 +383,7 @@ fn service_timer_tick(
         current.refresh_theme_if_due();
     }
     let current = service.borrow();
-    if current
-        .exit_pending
-        .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
-    {
+    if current.can_force_exit() {
         if let Some(window) = current.settings_window.as_ref() {
             window.set_force_exit_available(true);
         }
@@ -419,15 +425,6 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
             settings.main_exe = Some(path);
         }
     }
-    // S8-05：仅当 Run 值形状有效但路径已迁移/过期（Stale——用户此前主动开启
-    // 的值）时刷新为本机路径；损坏值（空串/不可解析/他程序）不据此开启、不
-    // 重写，只经 status()/设置页报告，绝不擅自开启开机启动。
-    if matches!(
-        autostart_value().map_err(|error| service_failure(error, "autostart_read"))?,
-        AutostartValue::Stale
-    ) {
-        set_autostart(true).map_err(|error| service_failure(error, "autostart_refresh"))?;
-    }
     // S9-11：截图期间隐藏主程序窗口改按完整进程路径比对（basename 撞名的
     // 其他实例不隐藏），登记当前已知的主程序路径。
     crate::capture_win::register_main_exe(settings.main_exe.as_deref());
@@ -445,17 +442,20 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
         let _entered = worker_span.enter();
         worker(&worker_root, &work_rx, &worker_events, &worker_cancel);
     });
+    let (updates, clock_events) = update::Updates::new().unzip();
     let tray = tray::start(
         tx.clone(),
         settings.hotkey.clone(),
         settings.copy_hotkey.clone(),
         autostart,
+        updates.as_ref().map(update::Updates::clock),
     )
     .map_err(|error| service_failure(error, "tray"))?;
     let mut service = Service {
         root,
         settings,
         tray,
+        updates,
         commands: tx.clone(),
         self_weak: std::rc::Weak::new(),
         work: work_tx,
@@ -477,6 +477,7 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
         last_theme_sync: Instant::now(),
         exit_pending: None,
         exit_confirming: None,
+        exit_for_update: false,
         exit_stop_sent: false,
         stop_retry_at: None,
         pending_hotkey: None,
@@ -495,6 +496,9 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| service_failure("截图控制管道启动超时".to_string(), "pipe_ready_timeout"))?
         .map_err(|error| service_failure(error, "pipe_start"))?;
+    if let (Some(updates), Some(events)) = (&service.updates, clock_events) {
+        updates.start(events);
+    }
     service.begin_model_load();
     #[cfg(feature = "perf-tracing")]
     tracing::info!(target: "perf", event = "screenshot_service_ready", result = "success");
@@ -518,9 +522,9 @@ fn run_service_inner(autostart: bool) -> Result<(), String> {
     // 无可见窗时仍继续驻留：只由托盘「退出」显式退出。
     let outcome = slint::run_event_loop_until_quit()
         .map_err(|_| service_failure("截图服务窗口事件循环失败".to_string(), "event_loop"));
-    service
-        .borrow_mut()
-        .finish_task("cancelled", "event_loop_exit");
+    let mut service = service.borrow_mut();
+    service.stop_updates();
+    service.finish_task("cancelled", "event_loop_exit");
     outcome
 }
 

@@ -32,9 +32,17 @@
 #ifdef ReviewRemediationRoot
 #define InstallLocationKey "Software\JchTools-Review-" + ReviewRemediationAppId
 #define SnapRunKey InstallLocationKey
+#define SnapApprovalKey InstallLocationKey + "\StartupApproved"
+#define UpdateAppIdKey InstallLocationKey + "\AppUserModelId\JchTools.Update"
+#define UpdateProtocolKey InstallLocationKey + "\jchtools-update"
+#define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\" + ReviewRemediationAppId + "_is1"
 #else
 #define InstallLocationKey "Software\JchTools"
 #define SnapRunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#define SnapApprovalKey "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+#define UpdateAppIdKey "Software\Classes\AppUserModelId\JchTools.Update"
+#define UpdateProtocolKey "Software\Classes\jchtools-update"
+#define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F4A2B9C-8D3E-4C71-9A5B-0E2D7C8F1A34}_is1"
 #endif
 
 [Setup]
@@ -116,15 +124,23 @@ Source: "{#SourceDir}\jchocr.exe"; DestDir: "{localappdata}\Microsoft\WindowsApp
 ; WindowsApps 中的独立 jchocr 通过此用户级位置发现同一基础树；不修改 PATH。
 ; 不使用 uninsdeletevalue：旧安装卸载器不能删掉后来另一安装登记的新位置。
 Root: HKCU; Subkey: "{#InstallLocationKey}"; ValueType: string; ValueName: "InstallDir"; ValueData: "{code:ProgramDir}"
-; O-15：仅在整包换目录时迁移本安装已启用的自启项，不启用或接管其他副本。
-Root: HKCU; Subkey: "{#SnapRunKey}"; ValueType: string; ValueName: "JchToolsSnapOcr"; ValueData: """{code:ProgramDir}\snap-ocr-worker.exe"" --service--autostart"; Check: MigrateSnapAutostart
+; 沿用同名 Run 值，迁移不改 Windows StartupApproved 中用户已设置的状态。
+Root: HKCU; Subkey: "{#SnapRunKey}"; ValueType: string; ValueName: "JchToolsSnapOcr"; ValueData: """{code:ProgramDir}\snap-ocr-worker.exe"" --service--autostart"; Check: RegisterSnapAutostart
+; 仅卸载仍属于本安装路径的值，不使用无条件的 uninsdeletevalue。
+Root: HKCU; Subkey: "{#UpdateAppIdKey}"; ValueType: string; ValueName: "DisplayName"; ValueData: "秒启工具箱"; Check: RegisterUpdateIdentity
+Root: HKCU; Subkey: "{#UpdateAppIdKey}"; ValueType: string; ValueName: "IconUri"; ValueData: "{code:ProgramDir}\JchTools.exe"; Check: RegisterUpdateIdentity
+Root: HKCU; Subkey: "{#UpdateProtocolKey}"; ValueType: string; ValueData: "URL:秒启工具箱更新"; Check: RegisterUpdateIdentity
+Root: HKCU; Subkey: "{#UpdateProtocolKey}"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Check: RegisterUpdateIdentity
+Root: HKCU; Subkey: "{#UpdateProtocolKey}\shell\open\command"; ValueType: string; ValueData: """{code:ProgramDir}\JchTools.exe"" --update-activation ""%1"""; Check: RegisterUpdateIdentity
 
+#ifndef ReviewRemediationRoot
 [Icons]
 Name: "{group}\秒启工具箱"; Filename: "{code:ProgramDir}\JchTools.exe"; IconFilename: "{code:ProgramDir}\app-{#PackageSuffix}.ico"
 Name: "{group}\卸载秒启工具箱"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\秒启工具箱"; Filename: "{code:ProgramDir}\JchTools.exe"; IconFilename: "{code:ProgramDir}\app-{#PackageSuffix}.ico"; Tasks: desktopicon
 Name: "{userappdata}\Microsoft\Internet Explorer\Quick Launch\秒启工具箱"; Filename: "{code:ProgramDir}\JchTools.exe"; IconFilename: "{code:ProgramDir}\app-{#PackageSuffix}.ico"; Tasks: quicklaunchicon
 
+#endif
 [Run]
 Filename: "{code:ProgramDir}\JchTools.exe"; Description: "立即运行秒启工具箱"; Flags: nowait postinstall skipifsilent
 
@@ -135,6 +151,7 @@ Type: files; Name: "{code:ProgramDir}\jchocr.exe"
 [UninstallDelete]
 ; 仅清理程序自身生成的空壳；用户数据（%LOCALAPPDATA%\JchTools）不动。
 Type: filesandordirs; Name: "{code:ProgramDir}\resources\7zip"
+Type: files; Name: "{code:ProgramDir}\update-installed"
 
 
 [Code]
@@ -151,6 +168,12 @@ var
   ReuseCli: Boolean;
   KeepOldDirectory: Boolean;
   DeniedDirectory: String;
+  AppUpdate: Boolean;
+  ExistingInstall: Boolean;
+  OwnsUpdateIdentity: Boolean;
+  StartupConflict: Boolean;
+  StartupUnreadable: Boolean;
+  MaintenanceFailure: String;
 #ifndef ReviewRemediationRoot
   RetirePreviousShortcuts: Boolean;
 #endif
@@ -177,13 +200,112 @@ begin
     Result := Registered;
 end;
 
-function MigrateSnapAutostart: Boolean;
+function OpenRegistryKey(Root: Cardinal; Name: String; Options, Access: Cardinal;
+  var Key: Cardinal): Integer;
+  external 'RegOpenKeyExW@advapi32.dll stdcall';
+function QueryRegistryValue(Key: Cardinal; Name: String; Reserved, ValueType,
+  Data, DataSize: Cardinal): Integer;
+  external 'RegQueryValueExW@advapi32.dll stdcall';
+function CloseRegistryKey(Key: Cardinal): Integer;
+  external 'RegCloseKey@advapi32.dll stdcall';
+
+// 访问被拒绝不能视为新装缺项，否则可能覆盖无法读取的既有启动项。
+function SnapStartupExists(var Exists: Boolean): Boolean;
 var
-  Command: String;
+  Key: Cardinal;
+  Status: Integer;
 begin
-  Result := (PreviousDir <> ActiveDir) and
-    RegQueryStringValue(HKCU, '{#SnapRunKey}', 'JchToolsSnapOcr', Command) and
-    (CompareText(Command, '"' + PreviousDir + '\snap-ocr-worker.exe" --service--autostart') = 0);
+  Status := OpenRegistryKey($80000001, '{#SnapRunKey}', 0, 1, Key);
+  if Status = 0 then
+  begin
+    Status := QueryRegistryValue(Key, 'JchToolsSnapOcr', 0, 0, 0, 0);
+    CloseRegistryKey(Key);
+  end;
+  Exists := Status = 0;
+  Result := Exists or (Status = 2);
+end;
+
+function RegistryKeyMissing(const Name: String): Boolean;
+var
+  Key: Cardinal;
+  Status: Integer;
+begin
+  Status := OpenRegistryKey($80000001, Name, 0, 1, Key);
+  if Status = 0 then
+    CloseRegistryKey(Key);
+  Result := Status = 2;
+end;
+
+function ValueMatches(const Key, Name, Expected: String): Boolean;
+var
+  Actual: String;
+begin
+  Result := RegQueryStringValue(HKCU, Key, Name, Actual) and
+    (CompareText(Actual, Expected) = 0);
+end;
+
+function SnapCommand(const Dir: String): String;
+begin
+  Result := '"' + Dir + '\snap-ocr-worker.exe" --service--autostart';
+end;
+
+function UpdateCommand(const Dir: String): String;
+begin
+  Result := '"' + Dir + '\JchTools.exe" --update-activation "%1"';
+end;
+
+function RegisterSnapAutostart: Boolean;
+var
+  Exists: Boolean;
+begin
+  if not SnapStartupExists(Exists) then
+  begin
+    StartupUnreadable := True;
+    Result := False;
+    Exit;
+  end;
+  if Exists then
+    Result := (CompareText(PreviousDir, ActiveDir) <> 0) and
+      ValueMatches('{#SnapRunKey}', 'JchToolsSnapOcr', SnapCommand(PreviousDir))
+  else
+    Result := not ExistingInstall;
+end;
+
+function RegisterUpdateIdentity: Boolean;
+begin
+  Result := OwnsUpdateIdentity;
+end;
+
+procedure SaveUpdateInstallTime;
+var
+  Marker, OldMarker: String;
+begin
+  Marker := ActiveDir + '\update-installed';
+  if FileExists(Marker) then
+    Exit;
+  OldMarker := PreviousDir + '\update-installed';
+  if FileExists(OldMarker) then
+  begin
+    if not CopyFile(OldMarker, Marker, True) then
+      RaiseException('无法迁移更新安装时间：' + Marker);
+  end
+  else if not SaveStringToFile(Marker, '', False) then
+    RaiseException('无法保存更新安装时间：' + Marker);
+end;
+
+function InitializeSetup: Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/JchUpdate') = 0 then
+      AppUpdate := True;
+#ifdef ReviewRemediationRoot
+  // 隔离回归可静默跑预检；生产应用内更新必须显示安装向导。
+  Result := True;
+#else
+  Result := not (AppUpdate and WizardSilent);
+#endif
 end;
 
 function InstallCli: Boolean;
@@ -196,6 +318,13 @@ begin
   Result := ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe');
   if not FileExists(Result) then
     Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+procedure CaptureMaintenanceOutput(const Line: String; const Error, FirstLine: Boolean);
+begin
+  if not Error and (Pos('JCHUPDATE_ERROR:', Line) = 1) then
+    MaintenanceFailure := Copy(Line, Length('JCHUPDATE_ERROR:') + 1, Length(Line));
+  Log(Line);
 end;
 
 function CloseInstalledProcesses(const CliPath: String): String;
@@ -214,17 +343,23 @@ begin
       ExpandConstant('{tmp}\close-installed-processes.ps1') + '" -InstallDirectory "' +
       RemoveBackslashUnlessRoot(ExpandConstant('{app}')) + '" -CliPath "' + CliPath +
       '" -ControllerPath "' + ExpandConstant('{tmp}\JchTools-maintenance.exe') + '"';
+    if AppUpdate then
+      Parameters := Parameters + ' -AppUpdate';
+    MaintenanceFailure := '';
     if ExecAndLogOutput(MaintenancePowerShell, Parameters, ExpandConstant('{tmp}'),
-      SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode, nil) then
+      SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode, @CaptureMaintenanceOutput) then
     begin
       if ResultCode = 0 then
         Exit;
-      if ResultCode = 10 then
+      if (ResultCode = 10) and not AppUpdate then
       begin
         KeepOldDirectory := True;
         Exit;
       end;
-      Result := Format('关闭旧进程失败（退出码 %d）。请退出秒启工具箱及相关后台后重试。', [ResultCode]);
+      if MaintenanceFailure <> '' then
+        Result := MaintenanceFailure
+      else
+        Result := Format('关闭旧进程失败（退出码 %d）。请退出秒启工具箱及相关后台后重试。', [ResultCode]);
     end
     else
       Result := '无法启动 Windows PowerShell。' + SysErrorMessage(ResultCode);
@@ -412,7 +547,7 @@ begin
     Result := '旧客户端仍在运行，保留原目录。'
   else
     Result := CheckProgramFiles(ActiveDir);
-  if Result = '' then
+  if (Result = '') or AppUpdate then
     Exit;
 
   Log(Result);
@@ -452,24 +587,28 @@ begin
     Result := CheckPayloadFile(CliPath);
 end;
 
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if AppUpdate and (CurPageID = wpReady) then
+    WizardForm.PageDescriptionLabel.Caption :=
+      '准备更新秒启工具箱。若仍有工作在运行，安装将暂停，请正常退出后重试。';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  CliPath: String;
-#ifndef ReviewRemediationRoot
-  RegisteredInstallRoot: String;
-#endif
+  CliPath, RegisteredInstallRoot: String;
+  SameInstallRoot, StartupExists: Boolean;
 begin
+  // 优先依据本 AppId 的卸载项；兼容尚无该位置记录或位置不全的旧版。
+  ExistingInstall := RegKeyExists(HKCU, '{#UninstallKey}') or
+    RegValueExists(HKCU, '{#InstallLocationKey}', 'InstallDir') or
+    FileExists(ExpandConstant('{app}\JchTools.exe'));
+  SameInstallRoot := RegQueryStringValue(HKCU, '{#UninstallKey}',
+    'InstallLocation', RegisteredInstallRoot) and
+    (CompareText(RemoveBackslashUnlessRoot(RegisteredInstallRoot),
+      RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0);
 #ifndef ReviewRemediationRoot
-  // 在本次安装写入卸载登记前取证：原 AppId、当前用户、相同安装根三者必须匹配。
-  // 当前安装根之外的同名程序不能授权清理快捷方式。
-  RetirePreviousShortcuts :=
-    RegQueryStringValue(HKCU,
-      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F4A2B9C-8D3E-4C71-9A5B-0E2D7C8F1A34}_is1',
-      'InstallLocation', RegisteredInstallRoot);
-  if RetirePreviousShortcuts then
-    RetirePreviousShortcuts := CompareText(
-      RemoveBackslashUnlessRoot(RegisteredInstallRoot),
-      RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0;
+  RetirePreviousShortcuts := SameInstallRoot;
 #endif
 #ifdef ReviewRemediationRoot
   CliPath := ExpandConstant('{#ReviewRemediationRoot}\WindowsApps\jchocr.exe');
@@ -478,9 +617,23 @@ begin
 #endif
   PreviousDir := PreviousProgramDir;
   ActiveDir := PreviousDir;
+  StartupUnreadable := not SnapStartupExists(StartupExists);
+  StartupConflict := StartupExists and
+    not ValueMatches('{#SnapRunKey}', 'JchToolsSnapOcr', SnapCommand(PreviousDir));
+  OwnsUpdateIdentity :=
+    (RegistryKeyMissing('{#UpdateProtocolKey}') or
+      ValueMatches('{#UpdateProtocolKey}\shell\open\command', '', UpdateCommand(PreviousDir))) and
+    (RegistryKeyMissing('{#UpdateAppIdKey}') or
+      ValueMatches('{#UpdateAppIdKey}', 'IconUri', PreviousDir + '\JchTools.exe'));
   KeepOldDirectory := False;
   DeniedDirectory := '';
-  if DirectoryDenied(ExpandConstant('{app}'), False) then
+  if AppUpdate and (not SameInstallRoot or not FileExists(PreviousDir + '\JchTools.exe')) then
+  begin
+    Log('更新目录不匹配：登记=' + RegisteredInstallRoot + '，目标=' +
+      ExpandConstant('{app}') + '，程序=' + PreviousDir);
+    Result := '应用内更新只能升级当前安装；请保留原安装目录后重试。';
+  end
+  else if DirectoryDenied(ExpandConstant('{app}'), False) then
     Result := '无法写入安装目录。'
   else
     Result := CloseInstalledProcesses(CliPath);
@@ -507,6 +660,17 @@ begin
       Result := '本次更新未写入。' + #13#10 + Result;
     Result := Result + #13#10'安装日志：' + ExpandConstant('{log}');
   end;
+end;
+
+procedure CompletePostInstall;
+begin
+  SaveUpdateInstallTime;
+  if StartupUnreadable then
+    SuppressibleMsgBox('无法读取当前用户的登录启动项，未更改登录启动设置。', mbInformation, MB_OK, IDOK)
+  else if StartupConflict then
+    SuppressibleMsgBox('已有其他副本或程序占用后台登录启动项，已保留原设置。', mbInformation, MB_OK, IDOK);
+  if not OwnsUpdateIdentity then
+    SuppressibleMsgBox('已有其他副本占用更新通知注册，已保留原设置。仍可在「关于」页手动安装更新。', mbInformation, MB_OK, IDOK);
 end;
 
 #ifndef ReviewRemediationRoot
@@ -559,24 +723,61 @@ begin
   Desktop := ExpandConstant('{autodesktop}\');
   if WizardIsTaskSelected('desktopicon') and FileExists(Desktop + '秒启工具箱.lnk') then
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Desktop + '秒启工具箱.lnk', 0);
-  if not RetirePreviousShortcuts then
-    Exit;
-  OldExe := PreviousDir + '\JchTools.exe';
-  NewExe := ActiveDir + '\JchTools.exe';
-  OldGroup := ExpandConstant('{userprograms}\JchTools\');
-  NewGroup := ExpandConstant('{group}\');
-  QuickLaunch := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\');
-  RetireShortcut(OldGroup + 'JchTools.lnk', NewGroup + '秒启工具箱.lnk', OldExe, NewExe, True);
-  RetireShortcut(OldGroup + '卸载 JchTools.lnk', NewGroup + '卸载秒启工具箱.lnk',
-    ExpandConstant('{uninstallexe}'), ExpandConstant('{uninstallexe}'), True);
-  RetireShortcut(Desktop + 'JchTools.lnk', Desktop + '秒启工具箱.lnk', OldExe, NewExe,
-    WizardIsTaskSelected('desktopicon'));
-  RetireShortcut(QuickLaunch + 'JchTools.lnk', QuickLaunch + '秒启工具箱.lnk', OldExe, NewExe,
-    WizardIsTaskSelected('quicklaunchicon'));
-  // 仅删除空目录；其中还有其他程序或用户自建入口时保留。
-  RemoveDir(RemoveBackslashUnlessRoot(OldGroup));
+  if RetirePreviousShortcuts then
+  begin
+    OldExe := PreviousDir + '\JchTools.exe';
+    NewExe := ActiveDir + '\JchTools.exe';
+    OldGroup := ExpandConstant('{userprograms}\JchTools\');
+    NewGroup := ExpandConstant('{group}\');
+    QuickLaunch := ExpandConstant('{userappdata}\Microsoft\Internet Explorer\Quick Launch\');
+    RetireShortcut(OldGroup + 'JchTools.lnk', NewGroup + '秒启工具箱.lnk', OldExe, NewExe, True);
+    RetireShortcut(OldGroup + '卸载 JchTools.lnk', NewGroup + '卸载秒启工具箱.lnk',
+      ExpandConstant('{uninstallexe}'), ExpandConstant('{uninstallexe}'), True);
+    RetireShortcut(Desktop + 'JchTools.lnk', Desktop + '秒启工具箱.lnk', OldExe, NewExe,
+      WizardIsTaskSelected('desktopicon'));
+    RetireShortcut(QuickLaunch + 'JchTools.lnk', QuickLaunch + '秒启工具箱.lnk', OldExe, NewExe,
+      WizardIsTaskSelected('quicklaunchicon'));
+    // 仅删除空目录；其中还有其他程序或用户自建入口时保留。
+    RemoveDir(RemoveBackslashUnlessRoot(OldGroup));
+  end;
+  CompletePostInstall;
+end;
+#else
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    CompletePostInstall;
 end;
 #endif
+
+procedure RemoveOwnedStartupAndActivation;
+var
+  ExePath: String;
+begin
+  if ValueMatches('{#SnapRunKey}', 'JchToolsSnapOcr', SnapCommand(ActiveDir)) and
+    RegDeleteValue(HKCU, '{#SnapRunKey}', 'JchToolsSnapOcr') then
+    RegDeleteValue(HKCU, '{#SnapApprovalKey}', 'JchToolsSnapOcr');
+  if ValueMatches('{#UpdateProtocolKey}\shell\open\command', '', UpdateCommand(ActiveDir)) and
+    RegDeleteValue(HKCU, '{#UpdateProtocolKey}\shell\open\command', '') then
+  begin
+    RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}\shell\open\command');
+    RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}\shell\open');
+    RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}\shell');
+    if ValueMatches('{#UpdateProtocolKey}', '', 'URL:秒启工具箱更新') then
+      RegDeleteValue(HKCU, '{#UpdateProtocolKey}', '');
+    if ValueMatches('{#UpdateProtocolKey}', 'URL Protocol', '') then
+      RegDeleteValue(HKCU, '{#UpdateProtocolKey}', 'URL Protocol');
+    RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}');
+  end;
+  ExePath := ActiveDir + '\JchTools.exe';
+  if ValueMatches('{#UpdateAppIdKey}', 'IconUri', ExePath) and
+    RegDeleteValue(HKCU, '{#UpdateAppIdKey}', 'IconUri') then
+  begin
+    if ValueMatches('{#UpdateAppIdKey}', 'DisplayName', '秒启工具箱') then
+      RegDeleteValue(HKCU, '{#UpdateAppIdKey}', 'DisplayName');
+    RegDeleteKeyIfEmpty(HKCU, '{#UpdateAppIdKey}');
+  end;
+end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
@@ -585,6 +786,8 @@ var
 begin
   if CurUninstallStep = usPostUninstall then
   begin
+    Log('清理本安装的启动项和更新通知：' + ActiveDir);
+    RemoveOwnedStartupAndActivation;
     if RegQueryStringValue(HKCU, '{#InstallLocationKey}', 'InstallDir', RegisteredDirectory) and
       (CompareText(RemoveBackslashUnlessRoot(RegisteredDirectory),
         RemoveBackslashUnlessRoot(ActiveDir)) = 0) then

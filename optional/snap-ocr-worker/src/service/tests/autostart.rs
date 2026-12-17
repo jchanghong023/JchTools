@@ -1,5 +1,6 @@
-//! //! 开机启动注册表回归：隔离写入、损坏值分类与显式保存修复。
-//! 从 `service.rs` 的内联测试模块原样搬移（仅调整 use 导入与自引用测试名）。
+//! 登录启动注册表回归：隔离写入、占用保护、系统禁用与保存失败。
+
+use crate::service::autostart::approval_registry_path;
 
 use super::*;
 use windows_sys::Win32::{
@@ -10,7 +11,8 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::WRITE_DAC,
     System::Registry::{
-        RegSetKeySecurity, HKEY, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ,
+        RegCreateKeyExW, RegDeleteKeyW, RegSetKeySecurity, HKEY, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     },
 };
 
@@ -63,9 +65,61 @@ fn isolated_service_autostart_preserves_existing_sentinel() -> Result<(), Box<dy
     std::env::set_var("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT", temp.path());
     let isolated = super::autostart_registry_path().map_err(std::io::Error::other)?;
     assert_ne!(isolated, sentinel);
+    let approval = protocol::wide(&approval_registry_path(&isolated));
     cleanup.0.push(isolated);
     super::set_autostart(true).map_err(std::io::Error::other)?;
     assert!(super::autostart_enabled());
+
+    let mut key = std::ptr::null_mut();
+    let name = protocol::wide(VALUE);
+    let disabled = [3u8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    // SAFETY: 仅创建本轮临时目录派生的测试审批子键，写完关闭句柄。
+    unsafe {
+        assert_eq!(
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                approval.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null_mut(),
+                &raw mut key,
+                std::ptr::null_mut(),
+            ),
+            0
+        );
+        assert_eq!(
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_BINARY,
+                disabled.as_ptr(),
+                disabled.len() as u32,
+            ),
+            0
+        );
+        RegCloseKey(key);
+    }
+    struct Approval(Vec<u16>);
+    impl Drop for Approval {
+        fn drop(&mut self) {
+            // SAFETY: 删除此测试独占的审批子键；父键由 Values 清理。
+            unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, self.0.as_ptr()) };
+        }
+    }
+    let _approval = Approval(approval);
+    assert!(
+        !super::autostart_enabled(),
+        "Windows 已禁用的自启不能显示为启用"
+    );
+    super::set_autostart(true).map_err(std::io::Error::other)?;
+    assert!(
+        super::autostart_enabled(),
+        "用户可显式重新启用 Windows 已禁用的自启"
+    );
+
     let (mut service, _work_rx) = ready_busy_service(temp.path());
     service.phase = ActivityPhase::Idle;
     service
@@ -90,7 +144,6 @@ fn invalid_autostart_registry_type_is_corrupt() -> Result<(), Box<dyn std::error
     struct Cleanup(String);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            super::set_autostart_value(&self.0, false).expect("清理本测试启动项");
             let path = super::protocol::wide(&self.0);
             assert_eq!(
                 // SAFETY: 仅删除本测试独占的非 Run 子键，不接触产品自启。
@@ -217,8 +270,9 @@ fn invalid_autostart_registry_type_is_corrupt() -> Result<(), Box<dyn std::error
         0
     );
     for (sddl, deny) in [
-        ("D:P(D;;0x1;;;OW)(A;;GA;;;OW)", true),
-        ("D:P(A;;GA;;;OW)", false),
+        ("D:P(D;;0x1;;;OW)(A;;GA;;;OW)", KEY_QUERY_VALUE),
+        ("D:P(D;;0x2;;;OW)(A;;GA;;;OW)", KEY_SET_VALUE),
+        ("D:P(A;;GA;;;OW)", 0),
     ] {
         let text = super::protocol::wide(sddl);
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -239,15 +293,52 @@ fn invalid_autostart_registry_type_is_corrupt() -> Result<(), Box<dyn std::error
         // SAFETY: 描述符由上述转换分配，设置完成后释放一次。
         unsafe { LocalFree(descriptor) };
         assert_eq!(changed, 0);
-        if deny {
+        if deny == KEY_QUERY_VALUE {
             assert!(
                 super::read_autostart_value(&path).is_err(),
                 "真实拒绝读取不得误报损坏"
             );
         }
+        if deny == KEY_SET_VALUE {
+            assert!(
+                super::set_autostart_value(&path, false).is_err(),
+                "无法删除的 Run 值不能冒报关闭成功"
+            );
+            assert_eq!(
+                super::read_autostart_value(&path).map_err(std::io::Error::other)?,
+                super::StoredAutostartValue::Command(command.clone()),
+                "写入失败必须保留实际启用状态"
+            );
+        }
     }
-    // SAFETY: 已恢复测试键权限，关闭独占句柄。
-    unsafe { super::RegCloseKey(key) };
+    let foreign = r#""C:\another-copy\snap-ocr-worker.exe" --service--autostart"#;
+    let foreign_wide = protocol::wide(foreign);
+    // SAFETY: 已恢复测试键权限，写入测试命令后关闭独占句柄。
+    unsafe {
+        assert_eq!(
+            super::RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                foreign_wide.as_ptr().cast(),
+                u32::try_from(foreign_wide.len() * 2)?,
+            ),
+            0
+        );
+        super::RegCloseKey(key);
+    }
+    for enabled in [true, false] {
+        assert!(
+            super::set_autostart_value(&path, enabled)
+                .is_err_and(|error| error.contains("其他副本")),
+            "开关不能接管另一副本的启动项"
+        );
+        assert_eq!(
+            super::read_autostart_value(&path).map_err(std::io::Error::other)?,
+            super::StoredAutostartValue::Command(foreign.into())
+        );
+    }
     Ok(())
 }
 
@@ -263,9 +354,7 @@ fn explicit_disabled_save_repairs_corrupt_autostart() {
     assert!(autostart_update_required(AutostartValue::Absent, true));
 }
 
-// 覆盖 S8-05：Run 值归类——空串/不可解析/他程序/缺参数都是损坏，不得
-// 当作已启用（否则启动时会静默重写、擅自重开自启动）；形状有效但路径
-// 迁移/过期（Stale）仍按已启用处理（用户此前主动开启，启动时刷新路径）。
+// 覆盖 S8-05：不可解析视为损坏；合法命令指向其他路径时不得推定归属。
 #[test]
 fn autostart_value_classification_rejects_corrupt_entries() {
     use super::{classify_autostart, AutostartValue};
@@ -285,8 +374,8 @@ fn autostart_value_classification_rejects_corrupt_entries() {
             Some(r#""C:\Windows\System32\notepad.exe" --service--autostart"#),
             current
         ),
-        AutostartValue::Corrupt,
-        "指向他程序（basename 不符）是损坏值"
+        AutostartValue::Other,
+        "不能改写其他程序的合法命令"
     );
     assert_eq!(
         classify_autostart(Some(r#""C:\app\worker\v1\snap-ocr-worker.exe""#), current),
@@ -305,13 +394,7 @@ fn autostart_value_classification_rejects_corrupt_entries() {
             Some(r#""C:\app\worker\v9\snap-ocr-worker.exe" --service--autostart"#),
             current
         ),
-        AutostartValue::Stale,
-        "形状有效的旧安装路径按「已启用待刷新」处理"
-    );
-    // 损坏值永远不是 Stale：启动时的刷新分支（仅 Stale 触发）不会改写它。
-    assert_ne!(
-        classify_autostart(Some(""), current),
-        AutostartValue::Stale,
-        "损坏值不得触发启动重写（S8-05）"
+        AutostartValue::Other,
+        "不能仅靠同名程序推定本安装曾移动"
     );
 }

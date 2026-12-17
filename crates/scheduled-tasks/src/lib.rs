@@ -126,6 +126,9 @@ pub fn serve() -> Result<(), String> {
 pub fn stop_service() -> Result<(), String> {
     service::stop_service()
 }
+pub fn stop_if_idle(expected_pid: u32) -> Result<(), String> {
+    service::stop_if_idle(expected_pid)
+}
 #[cfg(feature = "test-hooks")]
 pub fn ensure_started_for_test(executable: std::path::PathBuf) -> Result<Snapshot, String> {
     service::ensure_started(executable)?;

@@ -7,14 +7,16 @@ use sha2::{Digest, Sha256};
 use super::protocol;
 
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS},
     System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_WRITE,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
         REG_OPTION_NON_VOLATILE, REG_SZ,
     },
 };
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APPROVAL_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 pub(super) const VALUE: &str = "JchToolsSnapOcr";
 
 // 测试自启只写非 Run 子键，避免资产探测和单测更改用户登录启动项。
@@ -48,8 +50,92 @@ pub(super) enum StoredAutostartValue {
     Command(String),
 }
 
-fn run_value() -> Result<StoredAutostartValue, String> {
-    read_autostart_value(&autostart_registry_path()?)
+pub(super) fn approval_registry_path(run_path: &str) -> String {
+    if run_path == RUN_KEY {
+        APPROVAL_KEY.to_owned()
+    } else {
+        format!("{run_path}\\StartupApproved")
+    }
+}
+
+fn is_system_disabled(run_path: &str) -> Result<bool, String> {
+    let path = protocol::wide(&approval_registry_path(run_path));
+    let name = protocol::wide(VALUE);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: HKCU、宽字符串和输出指针在调用期间均有效。
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &raw mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    if status != ERROR_SUCCESS {
+        return Err("无法读取 Windows 登录启动状态".into());
+    }
+    let mut data = [0u8; 12];
+    let mut size = data.len() as u32;
+    let mut kind = 0;
+    // SAFETY: data 为可写缓冲，size 以字节计；查询完成后关闭句柄。
+    let status = unsafe {
+        let status = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &raw mut kind,
+            data.as_mut_ptr(),
+            &raw mut size,
+        );
+        RegCloseKey(key);
+        status
+    };
+    match status {
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        // Windows 使用 02/06 开启、03/07 禁用。未知格式时不要冒报开关已启用。
+        ERROR_SUCCESS if kind == REG_BINARY && size == data.len() as u32 => match data[0] {
+            2 | 6 => Ok(false),
+            3 | 7 => Ok(true),
+            _ => Err("Windows 登录启动状态无法识别".into()),
+        },
+        ERROR_SUCCESS | ERROR_MORE_DATA => Err("Windows 登录启动状态无法识别".into()),
+        _ => Err("无法读取 Windows 登录启动状态".into()),
+    }
+}
+
+fn clear_system_approval(run_path: &str) -> Result<(), String> {
+    let path = protocol::wide(&approval_registry_path(run_path));
+    let name = protocol::wide(VALUE);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: HKCU、宽字符串和输出指针在调用期间均有效。
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &raw mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if status == ERROR_SUCCESS {
+        // SAFETY: key 为本函数的句柄，删除后关闭。
+        let deleted = unsafe {
+            let status = RegDeleteValueW(key, name.as_ptr());
+            RegCloseKey(key);
+            status
+        };
+        if matches!(deleted, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
+            return Ok(());
+        }
+    }
+    Err("无法重新启用 Windows 登录启动".into())
 }
 
 pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostartValue, String> {
@@ -138,11 +224,7 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
         .take_while(|unit| *unit != 0)
         .collect::<Vec<_>>();
     let command = String::from_utf16_lossy(&units);
-    let parsed_path = std::env::current_exe().ok().and_then(|exe| {
-        let base = exe.file_name()?.to_str()?;
-        parse_autostart_command(&command, base)
-    });
-    if let Some(path) = parsed_path {
+    if let Some((path, _)) = quoted_target(&command) {
         tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "success", path = %path.display(), elapsed_ms = started.elapsed().as_millis() as u64);
     } else {
         tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "invalid", elapsed_ms = started.elapsed().as_millis() as u64);
@@ -154,20 +236,25 @@ pub(super) fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<(), String> {
-    let command = if enabled {
-        let exe = std::env::current_exe().map_err(|_| "无法定位截图服务程序".to_string())?;
-        format!("\"{}\" --service--autostart", exe.display())
-    } else {
-        String::new()
-    };
-    if command.contains('\0') {
-        return Err("开机启动路径无效".into());
+    let exe = std::env::current_exe().map_err(|_| "无法定位截图服务程序".to_string())?;
+    let previous = registry_value(registry_path, &exe)?;
+    if previous == AutostartValue::Other {
+        return Err("其他副本或程序已占用登录启动项；请先在原副本关闭登录启动".into());
+    }
+    if enabled {
+        // 仅在用户主动开启自启时解除 Windows 对同一名称的禁用状态。
+        match previous {
+            AutostartValue::Current => return Ok(()),
+            AutostartValue::SystemDisabled => return clear_system_approval(registry_path),
+            _ if is_system_disabled(registry_path)? => clear_system_approval(registry_path)?,
+            _ => {}
+        }
     }
     let request_id = crate::logging::new_operation_id();
     let started = std::time::Instant::now();
     tracing::info!(component = "snap_autostart", event = "registry_update_started", operation_id = %request_id, request_id = %request_id, attempt = 1, root = "HKCU", subkey = registry_path, value_name = VALUE, view = "default", enabled, "更新开机启动项");
     let value = if enabled {
-        let bytes = protocol::wide(&command);
+        let bytes = protocol::wide(&format!("\"{}\" --service--autostart", exe.display()));
         let length = bytes
             .len()
             .checked_mul(2)
@@ -189,7 +276,7 @@ pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<
             0,
             std::ptr::null_mut(),
             REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
+            KEY_SET_VALUE,
             std::ptr::null(),
             &raw mut key,
             std::ptr::null_mut(),
@@ -230,10 +317,7 @@ pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<
     Ok(())
 }
 pub(super) fn autostart_enabled() -> bool {
-    matches!(
-        autostart_value(),
-        Ok(AutostartValue::Current | AutostartValue::Stale)
-    )
+    matches!(autostart_value(), Ok(AutostartValue::Current))
 }
 
 /// 开机启动 Run 值的归类（S8-05）：只认「命令行可解析且属于本服务」的值。
@@ -243,38 +327,34 @@ pub(super) enum AutostartValue {
     Absent,
     /// 命令行可解析且路径即当前程序：有效启用。
     Current,
-    /// 命令行可解析、basename 与当前程序一致，但路径是旧安装位置（移动或
-    /// 版本升级后）：视为「已启用但待刷新」，启动时按既有语义刷新为本机
-    /// 路径——这是用户此前主动开启的值，不属于损坏。
-    Stale,
-    /// 值存在但不可解析（空串/无引号/缺 `--service--autostart` 参数/指向
-    /// 其他程序）：损坏。不得当作已启用，也不得在启动时据此重写——外部
-    /// 残留的损坏值曾导致启动时「静默重开自启动」。
+    /// 本安装的 Run 命令仍存在，但 Windows 已禁用。
+    SystemDisabled,
+    /// 有效命令指向另一副本或程序；安装器可核验旧路径，后台不能猜测归属。
+    Other,
+    /// 值存在但不能解析为有效启动命令，读取时不修复。
     Corrupt,
+}
+
+impl AutostartValue {
+    pub(super) fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Other => Some("其他副本或程序已占用登录启动项；请先在原副本关闭登录启动"),
+            Self::Corrupt => Some("登录启动项已损坏；可在设置中重新保存"),
+            Self::SystemDisabled => Some("Windows 已关闭登录启动；可在设置或托盘中重新开启"),
+            Self::Current | Self::Absent => None,
+        }
+    }
 }
 
 /// 显式保存必须落实开关；损坏的本功能启动项不能仅因「显示关闭」而跳过删除。
 pub(super) fn autostart_update_required(previous: AutostartValue, enabled: bool) -> bool {
-    previous == AutostartValue::Corrupt
-        || matches!(previous, AutostartValue::Current | AutostartValue::Stale) != enabled
+    previous == AutostartValue::Corrupt || (previous == AutostartValue::Current) != enabled
 }
 
-/// 解析 Run 值命令行里的 EXE 路径：形状必须是 `"绝对路径" --service--autostart`。
-fn parse_autostart_command(raw: &str, exe_basename: &str) -> Option<PathBuf> {
-    let rest = raw.strip_prefix('"')?;
-    let (path, args) = rest.split_once('"')?;
-    if args != " --service--autostart" {
-        return None;
-    }
-    let path = PathBuf::from(path);
-    if !path.is_absolute() {
-        return None;
-    }
-    let matches_basename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case(exe_basename));
-    matches_basename.then_some(path)
+fn quoted_target(raw: &str) -> Option<(&Path, &str)> {
+    let (path, args) = raw.trim_start().strip_prefix('"')?.split_once('"')?;
+    let path = Path::new(path);
+    (path.is_absolute() && path.file_name().is_some()).then_some((path, args))
 }
 
 /// Run 原始值 + 当前程序路径 → 归类（纯函数，供单测）。
@@ -282,30 +362,35 @@ pub(super) fn classify_autostart(raw: Option<&str>, current_exe: &Path) -> Autos
     let Some(raw) = raw else {
         return AutostartValue::Absent;
     };
-    let Some(base) = current_exe
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_ascii_lowercase)
-    else {
+    let Some((exe, args)) = quoted_target(raw) else {
         return AutostartValue::Corrupt;
     };
-    let Some(exe) = parse_autostart_command(raw, &base) else {
-        return AutostartValue::Corrupt;
-    };
-    let same = exe.to_string_lossy().to_ascii_lowercase()
-        == current_exe.to_string_lossy().to_ascii_lowercase();
-    if same {
+    let same = exe
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&current_exe.to_string_lossy());
+    if !same {
+        AutostartValue::Other
+    } else if args == " --service--autostart" {
         AutostartValue::Current
     } else {
-        AutostartValue::Stale
+        AutostartValue::Corrupt
     }
 }
 
 pub(super) fn autostart_value() -> Result<AutostartValue, String> {
     let current = std::env::current_exe().map_err(|_| "无法定位截图服务程序".to_string())?;
-    Ok(match run_value()? {
+    registry_value(&autostart_registry_path()?, &current)
+}
+
+fn registry_value(registry_path: &str, current: &Path) -> Result<AutostartValue, String> {
+    let state = match read_autostart_value(registry_path)? {
         StoredAutostartValue::Absent => AutostartValue::Absent,
         StoredAutostartValue::Corrupt => AutostartValue::Corrupt,
-        StoredAutostartValue::Command(command) => classify_autostart(Some(&command), &current),
-    })
+        StoredAutostartValue::Command(command) => classify_autostart(Some(&command), current),
+    };
+    if state == AutostartValue::Current && is_system_disabled(registry_path)? {
+        Ok(AutostartValue::SystemDisabled)
+    } else {
+        Ok(state)
+    }
 }

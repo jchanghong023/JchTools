@@ -3,6 +3,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$InstallDirectory,
     [Parameter(Mandatory = $true, ParameterSetName = 'Upgrade')][string]$CliPath,
+    [Parameter(ParameterSetName = 'Upgrade')][switch]$AppUpdate,
     [Parameter(Mandatory = $true, ParameterSetName = 'Uninstall')][switch]$Uninstall,
     [Parameter(Mandatory = $true)][string]$ControllerPath
 )
@@ -80,7 +81,7 @@ function Close-InstalledProcess($ProcessInfo) {
     }
 }
 
-function Stop-ManagedService([string]$Service) {
+function Stop-ManagedService([string]$Service, [uint32]$ExpectedPid = 0) {
     $serviceDirectory = $workingDirectory
     if ($Service -eq 'meeting-booking') {
         # 升级可能使用子目录。只将已核实的运行镜像所在目录交给控制器。
@@ -91,7 +92,11 @@ function Stop-ManagedService([string]$Service) {
         $bookingProcess = Get-Process -Id $targets[0].ProcessId -ErrorAction SilentlyContinue
         if ($null -eq $bookingProcess) { return }
     }
-    $controller = Start-Process -FilePath $ControllerPath -ArgumentList @("--$Service-service", '--stop') `
+    $stopArgs = @("--$Service-service", '--stop')
+    if ($AppUpdate -and $Service -eq 'scheduled-tasks') {
+        $stopArgs = @("--$Service-service", '--stop-if-idle', [string]$ExpectedPid)
+    }
+    $controller = Start-Process -FilePath $ControllerPath -ArgumentList $stopArgs `
         -WorkingDirectory $serviceDirectory -WindowStyle Hidden -Wait -PassThru
     try {
         if ($controller.ExitCode -ne 0) { throw "后台 $Service 未能安全退出。" }
@@ -132,9 +137,51 @@ function Stop-UninstallProcesses {
     }
 }
 
+function Stop-AppUpdateServices {
+    $services = @{}
+    foreach ($processInfo in @(Get-InstalledProcesses)) {
+        $service = Get-ManagedService $processInfo
+        if (-not $service) {
+            throw '秒启工具箱、截图后台或 OCR 命令仍在运行。请等待任务结束并正常退出后重试。'
+        }
+        if ($service -eq 'meeting-booking' -or $service -eq 'system-pressure') {
+            throw '会议预约或系统压力记录仍在运行，请等待任务结束或在主界面安全停止后重试。'
+        }
+        if ($services.ContainsKey($service)) {
+            throw "无法确认本安装的唯一 $service 后台，已停止更新。"
+        }
+        $services[$service] = $processInfo.ProcessId
+    }
+    if ($services.Count -ne 0) {
+        $instances = @(Get-CimInstance Win32_Process -Filter "Name = 'JchTools.exe'" `
+            -Property ProcessId,ExecutablePath,CommandLine)
+        foreach ($processInfo in $instances) {
+            if ((Test-InstalledImage $processInfo.ExecutablePath)) { continue }
+            if (-not $processInfo.ExecutablePath -or -not $processInfo.CommandLine) {
+                throw '另一个客户端的安装位置或角色不可核验，已停止更新。'
+            }
+            $service = Get-ManagedService $processInfo
+            if ($service -and $services.ContainsKey($service)) {
+                throw "无法区分本安装与其他副本的 $service 后台，已停止更新。"
+            }
+        }
+        # 先让定时后台自己判定空闲；有活动任务时不先停其他服务。
+        foreach ($service in @('scheduled-tasks', 'codeagent')) {
+            if ($services.ContainsKey($service)) { Stop-ManagedService $service ($services[$service]) }
+        }
+    }
+    if (@(Get-InstalledProcesses).Count -ne 0) {
+        throw '本安装仍在使用中，请正常退出后重试。'
+    }
+}
+
 try {
     if ($Uninstall) {
         Stop-UninstallProcesses
+        exit 0
+    }
+    if ($AppUpdate) {
+        Stop-AppUpdateServices
         exit 0
     }
     $services = @{}
@@ -164,6 +211,7 @@ try {
     Write-Output '本次安装所属旧进程已全部退出，可以替换文件。'
     exit 0
 } catch {
+    if ($AppUpdate) { Write-Output "JCHUPDATE_ERROR:$($_.Exception.Message)" }
     Write-Error $_ -ErrorAction Continue
     exit 1
 }

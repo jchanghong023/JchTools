@@ -54,9 +54,12 @@ pub(super) fn restore_finished(ui: &AppWindow, state: &Rc<RefCell<State>>, out: 
     page_changed(ui, state, out);
 }
 
-pub(super) fn startup_migration_finished(state: &Rc<RefCell<State>>) {
+pub(super) fn startup_migration_finished(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     state.borrow_mut().asset_checks.migration_pending = false;
-    connect_snap(state);
+    // 通知直接进入安装时，后台可能已正常退出，不能在交接期间将它重新拉起。
+    if !ui.get_update_handoff() {
+        connect_snap(state);
+    }
 }
 
 fn connect_snap(state: &Rc<RefCell<State>>) {

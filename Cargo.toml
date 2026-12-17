@@ -59,6 +59,7 @@ test-hooks = [
 ]
 
 [dependencies]
+jchtools-assets = { workspace = true }
 jchtools-meeting-booking = { workspace = true }
 jchtools-foundation = { workspace = true }
 jchtools-xberg = { workspace = true }
@@ -82,7 +83,6 @@ jchtools-recursive-extract = { workspace = true }
 jchtools-directory-organizer = { workspace = true }
 jchtools-md-tools = { workspace = true }
 jchtools-git-tools = { workspace = true }
-jchtools-assets = { workspace = true }
 jchtools-markdown = { workspace = true }
 jchtools-scheduled-tasks = { workspace = true }
 jchtools-system-pressure = { workspace = true }
@@ -234,7 +234,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.98.1"
 license = "MIT"

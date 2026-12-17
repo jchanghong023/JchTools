@@ -27,7 +27,7 @@ impl UiPump {
     /// 旧代际结果视为已消费，不交给通用提示。
     pub(super) fn apply_notice_settings_protocol(&self, ui: &AppWindow, text: &str) -> bool {
         if text == "SETTINGS_MIGRATION_FINISHED" {
-            settings::startup_migration_finished(&self.state);
+            settings::startup_migration_finished(ui, &self.state);
             return true;
         }
         if let Some(rest) = text.strip_prefix("SETTINGS_LOADED|") {

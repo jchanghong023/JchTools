@@ -86,6 +86,7 @@ mod ui_pump_events_plan;
 mod ui_pump_events_runtime;
 mod ui_pump_events_settings;
 mod ui_state;
+mod update;
 mod wiring;
 use center_win::{center_window, pointer_position, system_dark};
 use codeagent::{
@@ -679,6 +680,8 @@ fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
             "截图工作进程尚未支持共享 Xberg，需更新可选组件发布物；不会启动旧版独占引擎".into(),
         );
     }
+    // 能力探测期间可能收到托盘退出或升级请求。
+    jchtools_xberg::xberg_runtime::background_allowed()?;
     let main_exe = std::env::current_exe().map_err(|error| format!("无法定位主程序：{error}"))?;
     tracing::info!(component = "snap_supervisor", event = "snap_service_spawn_started", operation_id = %request_id, request_id = %request_id, attempt = 1, executable = %executable.display(), main_exe = %main_exe.display(), arguments = "--service --main-exe", "启动截图服务");
     let mut child = std::process::Command::new(&executable)

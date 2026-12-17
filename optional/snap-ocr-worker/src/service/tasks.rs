@@ -1,12 +1,13 @@
 //! `Service` 的截图任务、退出流程与控制管道命令分派。
 
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use slint::ComponentHandle;
 
-use super::autostart::{autostart_enabled, set_autostart};
+use super::autostart::{autostart_value, set_autostart, AutostartValue};
 use super::clipboard::{confirm_background_exit, copy_text, gui_process_alive};
 use super::protocol;
 use super::{
@@ -105,6 +106,11 @@ impl Service {
     }
     pub(super) fn begin_exit(&mut self) {
         self.cancel_recognition();
+        self.begin_stop();
+    }
+
+    fn begin_stop(&mut self) {
+        self.stop_updates();
         tracing::info!(
             event = "ocr_service_stopping",
             busy = self.phase != ActivityPhase::Idle,
@@ -118,6 +124,86 @@ impl Service {
             self.open_settings();
         }
     }
+    pub(super) fn stop_updates(&self) {
+        if let Some(updates) = &self.updates {
+            updates.stop();
+        }
+    }
+
+    pub(super) fn can_force_exit(&self) -> bool {
+        !self.exit_for_update
+            && self
+                .exit_pending
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
+    }
+
+    fn check_update_idle(&mut self) -> Result<(), String> {
+        if self.exit_confirming.is_some() || self.exit_pending.is_some() {
+            return Err("截图后台正在处理退出请求，请稍后重试".into());
+        }
+        self.gui_tasks.retain(|pid, _| gui_process_alive(*pid));
+        if self.phase != ActivityPhase::Idle
+            || self.model == ModelState::Loading
+            || !self.copy_jobs.is_empty()
+            || self.gui_tasks.values().any(|busy| *busy)
+        {
+            return Err("截图后台或工具箱仍有任务，请在任务结束后重试安装".into());
+        }
+        Ok(())
+    }
+
+    fn request_update_shutdown(&mut self, start: bool, response: mpsc::SyncSender<Value>) {
+        if let Err(error) = self.check_update_idle() {
+            let _ = response.send(json!({"ok":false,"error":error}));
+            return;
+        }
+        if start {
+            // 在代理验证及停止期间阻止新截图，不提前取消在途业务或停止本服务。
+            self.exit_for_update = true;
+            self.exit_pending = Some(Instant::now());
+            self.exit_stop_sent = true;
+        }
+        let commands = self.commands.clone();
+        let reply = response.clone();
+        let result = std::thread::Builder::new()
+            .name("jchtools-update-handoff".into())
+            .spawn(move || {
+                let result = crate::xberg_runtime::background_control_for_update(start);
+                let _ = commands.send(Command::UpdateShutdownChecked {
+                    start,
+                    result,
+                    response: reply,
+                });
+            });
+        if let Err(error) = result {
+            self.finish_update_shutdown(start, Err(format!("无法验证共享后台：{error}")), response);
+        }
+    }
+
+    fn finish_update_shutdown(
+        &mut self,
+        start: bool,
+        result: Result<(), String>,
+        response: mpsc::SyncSender<Value>,
+    ) {
+        let result = if start {
+            self.exit_stop_sent = false;
+            if result.is_ok() {
+                self.begin_stop();
+            } else {
+                self.exit_pending = None;
+                self.exit_for_update = false;
+            }
+            result
+        } else {
+            result.and_then(|()| self.check_update_idle())
+        };
+        let _ = response.send(match result {
+            Ok(()) => self.status(),
+            Err(error) => json!({"ok":false,"error":error}),
+        });
+    }
+
     pub(super) fn stop_worker(&mut self) {
         if self.exit_stop_sent
             || self
@@ -138,7 +224,12 @@ impl Service {
             return;
         }
         self.exit_stop_sent = true;
-        if self.work.send(Work::Stop).is_err() {
+        let stop = if self.exit_for_update {
+            Work::StopAfterUpdateHandoff
+        } else {
+            Work::Stop
+        };
+        if self.work.send(stop).is_err() {
             tracing::warn!(
                 event = "ocr_stop_dispatch_failed",
                 stage = "worker_dispatch",
@@ -149,6 +240,7 @@ impl Service {
         }
     }
     pub(super) fn complete_exit(&mut self) {
+        self.stop_updates();
         // 异常停止也收尾观测，不能留下没有终态的在途任务。
         if self.diagnostic_task.is_some() {
             self.finish_task("cancelled", "service_exit");
@@ -232,6 +324,11 @@ impl Service {
                 self.request_exit();
                 Ok(())
             }
+            "check-updates" => self
+                .updates
+                .as_ref()
+                .ok_or_else(|| "当前构建未启用正式版后台更新".to_owned())
+                .and_then(super::update::Updates::check_now),
             _ => Err("未知的截图服务命令".into()),
         };
         self.refresh_settings();
@@ -264,7 +361,22 @@ impl Service {
         match command {
             Command::Pipe(request, response, span) => {
                 let _entered = span.enter();
-                let _ = response.send(self.pipe(&request));
+                match request["command"].as_str() {
+                    Some("can-shutdown-for-update") => {
+                        self.request_update_shutdown(false, response)
+                    }
+                    Some("shutdown-for-update") => self.request_update_shutdown(true, response),
+                    _ => {
+                        let _ = response.send(self.pipe(&request));
+                    }
+                }
+            }
+            Command::UpdateShutdownChecked {
+                start,
+                result,
+                response,
+            } => {
+                self.finish_update_shutdown(start, result, response);
             }
             Command::CaptureRequested => self.request_capture(),
             Command::CopyCaptureRequested => self.request_copy_capture(),
@@ -327,6 +439,7 @@ impl Service {
                 }
             }
             Command::TrayStopped => {
+                self.stop_updates();
                 self.settings.warning = Some("托盘服务已退出，截图暂不可用".into());
                 if self.phase == ActivityPhase::Selecting {
                     self.handle(Command::CaptureFailed("托盘服务已退出，截图未完成".into()));
@@ -388,8 +501,10 @@ impl Service {
                 );
                 self.exit_stop_sent = false;
                 self.stop_retry_at = Some(Instant::now() + Duration::from_secs(1));
-                self.tray
-                    .notice("后台停止暂未完成，将继续重试；仍可使用强制退出");
+                if !self.exit_for_update {
+                    self.tray
+                        .notice("后台停止暂未完成，将继续重试；仍可使用强制退出");
+                }
             }
         }
         if self.exit_pending.is_some()
@@ -714,10 +829,7 @@ impl Service {
     }
     /// Command::ForceExitRequested 分支：退出等待超时后的强制停止入口。
     fn handle_force_exit_requested(&mut self) {
-        if self
-            .exit_pending
-            .is_some_and(|at| at.elapsed() >= Duration::from_secs(10))
-        {
+        if self.can_force_exit() {
             self.gui_tasks.retain(|pid, _| gui_process_alive(*pid));
             if self.gui_tasks.values().any(|busy| *busy) {
                 self.tray
@@ -772,7 +884,9 @@ impl Service {
             );
             self.tray
                 .notice("快捷键设置等待确认期间暂不能切换开机启动，请稍后再试");
-        } else if let Err(reason) = set_autostart(!autostart_enabled()) {
+        } else if let Err(reason) =
+            autostart_value().and_then(|state| set_autostart(state != AutostartValue::Current))
+        {
             tracing::error!(
                 component = "snap_ocr_service",
                 event = "ocr_autostart_toggle_failed",

@@ -249,7 +249,7 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let state = state.clone();
         let out = out.clone();
         ui.on_select_tool(move |id| {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(|ui| !ui.get_update_handoff()) {
                 apply_tool_switch(&ui, &state, &out, &id);
             }
         });
@@ -287,7 +287,7 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let state = state.clone();
         let out = out.clone();
         ui.on_navigation(move |screen| {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(|ui| !ui.get_update_handoff()) {
                 ui.set_screen(screen);
                 ui.set_error_text("".into());
                 ui.set_notice_text("".into());
@@ -488,6 +488,9 @@ fn handle_window_close(
     state: &Rc<RefCell<State>>,
 ) -> slint::CloseRequestResponse {
     if let Some(ui) = ui {
+        if ui.get_update_handoff() {
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
         if gui_activity_in_flight(ui) {
             ui.set_confirm_text("任务或可选组件初始化仍在进行。确认后会请求取消，等待当前操作结束，再关闭窗口。已经完成的操作不会自动回滚。已经启动的截图服务不受影响。".into());
             ui.set_confirm_kind(3);
@@ -495,12 +498,15 @@ fn handle_window_close(
             return slint::CloseRequestResponse::KeepWindowShown;
         }
     }
+    let _ = quit_window(state);
+    slint::CloseRequestResponse::HideWindow
+}
+
+pub(super) fn quit_window(state: &RefCell<State>) -> Result<(), slint::EventLoopError> {
     state.borrow().codeagent_sharing.stop_trial();
     state.borrow().cancel_all_running();
-    // Slint 1.17 的 CloseRequestResponse 只有 HideWindow / KeepWindowShown，
-    // HideWindow 仅隐藏窗口、事件循环仍在跑；必须显式 quit 才能让进程真正退出。
-    let _ = slint::quit_event_loop();
-    slint::CloseRequestResponse::HideWindow
+    // HideWindow 只隐藏窗口；GUI 进程仍需通过正常事件循环退出。
+    slint::quit_event_loop()
 }
 
 /// 任务生命周期与窗口控制回调（确认、暂停、取消、勾选、计划翻页/筛选、

@@ -207,7 +207,8 @@ impl ReviewRemediationInstaller {
     fn prepare(root: &Path) -> Self {
         let fixture = Self {
             root: root.to_owned(),
-            app_id: format!("JchTools-review-remediation-{}", uuid::Uuid::new_v4()),
+            // 保持在 Inno 的 AppId 长度限制内，否则卸载键名会被截短并追加散列。
+            app_id: format!("JchTools-test-{}", uuid::Uuid::new_v4()),
         };
         std::fs::create_dir(root.join("package")).unwrap();
         std::fs::create_dir(root.join("setup")).unwrap();
@@ -360,11 +361,13 @@ impl Drop for ReviewRemediationInstaller {
     }
 }
 
-// O-15 / P-05：只迁移本安装已启用的截图自启命令；不接触真实 Run 键。
+// O-15 / P-05 / P-17：隔离验证新装、升级、占用保护与卸载，不接触真实启动项或协议。
 #[test]
 fn installer_redirects_only_its_own_snap_autostart() {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::System::Registry::{RegGetValueW, RegSetKeyValueW, RRF_RT_REG_SZ};
+    use windows_sys::Win32::System::Registry::{
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, RRF_RT_REG_SZ,
+    };
 
     if !isolated_case("review_remediation::installer_redirects_only_its_own_snap_autostart") {
         return;
@@ -372,8 +375,9 @@ fn installer_redirects_only_its_own_snap_autostart() {
     let (isolated, _) = Isolation::new();
     let installer = ReviewRemediationInstaller::prepare(isolated.root.path());
     assert!(installer.install("initial.log").success());
-    let key = wide(&format!(r"Software\JchTools-Review-{}", installer.app_id));
-    let read = |name: &str| {
+    let root_key = format!(r"Software\JchTools-Review-{}", installer.app_id);
+    let key = wide(&root_key);
+    let read_key = |key: &[u16], name: &str| {
         let mut buffer = [0u16; 1024];
         let mut bytes = std::mem::size_of_val(&buffer) as u32;
         let status = unsafe {
@@ -393,6 +397,7 @@ fn installer_redirects_only_its_own_snap_autostart() {
         assert_eq!(status, ERROR_SUCCESS);
         Some(String::from_utf16(&buffer[..bytes as usize / 2 - 1]).unwrap())
     };
+    let read = |name: &str| read_key(&key, name);
     let name = "JchToolsSnapOcr";
     let set = |command: &str| {
         let value = wide(command);
@@ -425,16 +430,66 @@ fn installer_redirects_only_its_own_snap_autostart() {
         active
     };
     let command = |dir: &str| format!(r#""{dir}\snap-ocr-worker.exe" --service--autostart"#);
+    let activate = |dir: &str| format!(r#""{dir}\JchTools.exe" --update-activation "%1""#);
+    let protocol_key = wide(&format!(r"{root_key}\jchtools-update\shell\open\command"));
+    let app_key = wide(&format!(r"{root_key}\AppUserModelId\JchTools.Update"));
+    let initial = read("InstallDir").unwrap();
+    let marker_time = |dir: &str| {
+        std::fs::metadata(Path::new(dir).join("update-installed"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let installed_at = marker_time(&initial);
+    assert_eq!(read(name), Some(command(&initial)));
+    assert_eq!(read_key(&protocol_key, ""), Some(activate(&initial)));
+    assert_eq!(
+        read_key(&app_key, "IconUri").as_deref(),
+        Some(format!(r"{initial}\JchTools.exe").as_str())
+    );
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(Path::new(&initial).join("snap-ocr-worker.exe"))
+        .unwrap();
+    assert!(
+        !review_remediation_run(
+            installer
+                .install_command("app-update-locked.log")
+                .arg("/JchUpdate"),
+        )
+        .success(),
+        "应用内更新遇到占用必须拒绝，而非切换到另一目录"
+    );
+    drop(lock);
+    let log = std::fs::read_to_string(isolated.root.path().join("app-update-locked.log")).unwrap();
+    assert!(
+        log.contains("无法替换") && log.contains("snap-ocr-worker.exe"),
+        "未按占用文件拒绝更新：{log}"
+    );
+    assert_eq!(read("InstallDir").as_deref(), Some(initial.as_str()));
+    assert_eq!(
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), wide(name).as_ptr()) },
+        ERROR_SUCCESS
+    );
     let original = redirect("disabled.log");
+    assert_eq!(marker_time(&original), installed_at, "迁移不能重置更新计时");
     assert_eq!(read(name), None);
     set(&command(&original));
     let active = redirect("enabled.log");
     assert_eq!(read(name), Some(command(&active)));
+    assert_eq!(read_key(&protocol_key, ""), Some(activate(&active)));
     let other = command(r"C:\Portable");
     set(&other);
     redirect("portable.log");
-    assert_eq!(read(name), Some(other));
+    assert_eq!(read(name), Some(other.clone()));
     assert!(installer.uninstall().success());
+    // Inno 第一阶段在删除卸载器后即返回，第二阶段才执行 usPostUninstall。
+    wait_for(|| read("InstallDir").is_none());
+    assert_eq!(read(name), Some(other));
+    assert_eq!(read_key(&protocol_key, ""), None);
+    assert_eq!(read_key(&app_key, "IconUri"), None);
 }
 
 #[test]

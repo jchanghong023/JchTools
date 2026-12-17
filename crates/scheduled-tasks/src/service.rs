@@ -207,6 +207,8 @@ pub(crate) fn serve() -> Result<()> {
     let root = root()?;
     remove_if_present(&root.join("scheduled-tasks-service.pid"))?;
     storage::recover()?;
+    let update = update_request(&root, std::process::id());
+    remove_if_present(&update)?;
     #[cfg(windows)]
     let mut refresh = crate::refresh::Refresh::new(&root);
     std::fs::write(
@@ -227,7 +229,27 @@ pub(crate) fn serve() -> Result<()> {
     #[cfg(windows)]
     let mut exceed = crate::exceed::Monitor::default();
     let mut last_poll_error: Option<Instant> = None;
-    while !root.join("scheduled-tasks-service.stop").exists() {
+    let stop = root.join("scheduled-tasks-service.stop");
+    let mut check_update = Instant::now();
+    while !stop.exists() {
+        // 在认领下一轮工作之前判断，不能由安装器先查询空闲再发送无条件停止。
+        if Instant::now() >= check_update {
+            check_update = Instant::now() + Duration::from_millis(500);
+            if update.exists() {
+                let busy = workers.iter().any(|worker| !worker.is_finished());
+                #[cfg(windows)]
+                let busy = busy || refresh.busy();
+                if !busy {
+                    break;
+                }
+                if remove_if_present(&update).is_err() {
+                    tracing::warn!(
+                        event = "scheduled_update_refusal_failed",
+                        "无法回复安装维护请求"
+                    );
+                }
+            }
+        }
         #[cfg(windows)]
         exceed.poll();
         #[cfg(windows)]
@@ -298,6 +320,39 @@ fn process_handle(pid: u32) -> Result<std::os::windows::io::OwnedHandle> {
     }
     // SAFETY: OpenProcess returned a valid owned handle.
     Ok(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle.cast()) })
+}
+
+fn update_request(root: &Path, pid: u32) -> PathBuf {
+    root.join(format!("scheduled-tasks-service.{pid}.update"))
+}
+
+/// 更新专用请求与旧版强制停止标记分离。旧服务不识别时拒绝继续安装。
+pub(crate) fn stop_if_idle(expected: u32) -> Result<()> {
+    let _control = control_lock()?;
+    match status()? {
+        (false, _) => return Ok(()),
+        (true, Some(pid)) if pid == expected => (),
+        _ => return Err("无法确认定时任务后台属于本次安装".into()),
+    }
+    let request = update_request(&root()?, expected);
+    File::create_new(&request).map_err(|_| "无法请求定时任务后台空闲退出")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = loop {
+        match status() {
+            Ok((false, _)) => break Ok(()),
+            Ok((true, Some(pid))) if pid == expected => (),
+            _ => break Err("定时任务后台身份已变化".into()),
+        }
+        if !request.exists() {
+            break Err("定时任务正在运行，请稍后安装".into());
+        }
+        if Instant::now() >= deadline {
+            break Err("定时任务后台未确认空闲退出".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    remove_if_present(&request)?;
+    result
 }
 
 pub(crate) fn stop_service() -> Result<()> {

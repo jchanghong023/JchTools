@@ -197,6 +197,27 @@ fn startup_settings_results_do_not_replace_newer_audio_state() {
     .unwrap();
 }
 
+// P-17：通知启动的窗口正在退出，迟到的启动回包不能重新占用安装目录。
+#[test]
+fn update_handoff_blocks_late_startup_reconnect() {
+    with_gui(|app| {
+        with_settings_fixture(|_| {
+            app.state.borrow_mut().asset_checks = settings::AssetChecks::startup_pending();
+            app.ui.invoke_navigation(1);
+            app.ui.set_update_handoff(true);
+            app.pump
+                .out
+                .send(Event::Notice("SETTINGS_MIGRATION_FINISHED".into()))
+                .unwrap();
+            app.pump.run(&app.ui);
+            assert!(app.state.borrow().snap_commands.is_none());
+            app.ui.set_update_handoff(false);
+            app.ui.invoke_select_tool("snap-ocr".into());
+            assert!(app.state.borrow().snap_commands.is_some());
+        });
+    })
+    .unwrap();
+}
 // H-09 / XB-22：迁移在途不能启动会预热模型的截图服务；迁移失败仍自动连接。
 #[test]
 fn screenshot_service_waits_for_startup_migration_even_on_failure() {

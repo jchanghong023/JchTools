@@ -135,6 +135,12 @@ impl Refresh {
         }
     }
 
+    pub(crate) fn busy(&self) -> bool {
+        self.scheduled.is_some()
+            || self.standalone.is_some()
+            || self.pipe.as_ref().is_some_and(Server::ready)
+    }
+
     pub(crate) fn shutdown(mut self, workers: &mut Vec<thread::JoinHandle<()>>) {
         drop(self.pipe.take());
         poll_active(&mut self.standalone, None, true, workers);

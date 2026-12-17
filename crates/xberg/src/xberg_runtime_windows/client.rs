@@ -174,7 +174,7 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
     result
 }
 
-fn pipe_server_pid(pipe: &File) -> Option<u32> {
+pub(super) fn pipe_server_pid(pipe: &File) -> Option<u32> {
     let mut pid = 0;
     // SAFETY: File 持有有效客户端管道句柄，pid 是有效输出指针；查询不改变通信状态。
     let ok = unsafe {

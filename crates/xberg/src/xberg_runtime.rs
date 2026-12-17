@@ -50,6 +50,19 @@ pub fn background_control(stop: bool) -> Result<Value, String> {
     }
 }
 
+/// 安装维护只查询或停止本安装的空闲代理，不启动或中断现有代理。
+pub fn background_control_for_update(stop: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        platform::background_control_for_update(stop)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = stop;
+        Err("后台服务仅支持 Windows".into())
+    }
+}
+
 /// O-16/XB-23：仅用户显式强退且没有其他场景任务时终结本应用引擎。
 pub fn force_background_exit() -> Result<Value, String> {
     #[cfg(windows)]
@@ -256,6 +269,8 @@ pub(super) fn diagnostic_command(command: Option<&str>) -> &'static str {
         Some("cancel") => "cancel",
         Some("broker-state") => "broker_state",
         Some("broker-stop") => "broker_stop",
+        Some("broker-update-state") => "broker_update_state",
+        Some("broker-update-stop") => "broker_update_stop",
         Some("broker-force-stop") => "broker_force_stop",
         Some("broker-activate-bundled") => "broker_activate_bundled",
         _ => "unknown",

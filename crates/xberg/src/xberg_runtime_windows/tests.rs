@@ -350,6 +350,8 @@ fn query_and_control_exchanges_do_not_require_submission_acknowledgement() {
         "cancel",
         "broker-state",
         "broker-stop",
+        "broker-update-state",
+        "broker-update-stop",
         "broker-force-stop",
         "keepalive",
         "capabilities",
@@ -372,6 +374,62 @@ fn query_and_control_exchanges_do_not_require_submission_acknowledgement() {
         None,
     )
     .is_err());
+}
+
+#[test]
+fn broker_update_stop_refuses_active_handlers() -> Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "JCHTOOLS_BROKER_UPDATE_STOP_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let location = tempfile::tempdir()?;
+        let executable = location.path().join("JchTools.exe");
+        std::fs::copy(std::env::current_exe()?, &executable)?;
+        let status = Command::new(executable)
+            .arg("broker_update_stop_refuses_active_handlers")
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    for (busy, expected) in [(true, false), (false, true)] {
+        let name = format!(
+            r"\\.\pipe\jchtools-xberg-update-test-{}-{}",
+            std::process::id(),
+            logging::new_operation_id()
+        );
+        let server = create_pipe(&name)?;
+        let client = std::thread::spawn(move || {
+            let pipe = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(name)
+                .map_err(|error| error.to_string())?;
+            exchange(
+                pipe,
+                &json!({"request":{"id":"update-test","command":"broker-update-stop"}}),
+                Duration::from_secs(2),
+            )
+        });
+        // SAFETY: 独占测试服务器句柄及同步连接；客户端先于 ConnectNamedPipe 连接也有效。
+        let connected = unsafe {
+            windows_sys::Win32::System::Pipes::ConnectNamedPipe(
+                server.as_raw_handle(),
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: 紧接失败的连接检查当前线程的 Win32 错误码。
+        if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let stopping = AtomicBool::new(false);
+        // 已登记的其他响应仍在传输时，即使引擎待处理列表为空也不允许更新停止。
+        let handlers = Arc::new(AtomicUsize::new(usize::from(busy)));
+        handle(server, &Mutex::new(None), &stopping, &handlers)?;
+        let response = client.join().map_err(|_| "测试客户端异常退出")??;
+        assert_eq!(response["ok"], expected);
+        assert_eq!(stopping.load(Ordering::Acquire), expected);
+    }
+    Ok(())
 }
 
 /// 覆盖 XB-23：停止确认必须交到客户端，不能写完缓冲便释放状态锁并退出。

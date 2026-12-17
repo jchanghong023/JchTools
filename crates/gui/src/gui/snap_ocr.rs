@@ -124,6 +124,16 @@ pub(super) fn snap_pipe_request_on(
     request: &serde_json::Value,
     read_timeout: Duration,
 ) -> Result<serde_json::Value, String> {
+    snap_pipe_exchange(pipe, request, read_timeout, |_| Ok(())).0
+}
+
+#[cfg(windows)]
+fn snap_pipe_exchange(
+    pipe: &str,
+    request: &serde_json::Value,
+    read_timeout: Duration,
+    authorize: impl FnOnce(u32) -> Result<(), String>,
+) -> (Result<serde_json::Value, String>, Option<i32>) {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let span = jchtools_foundation::logging::operation_span_with_id(
         "snap_control_client",
@@ -144,6 +154,9 @@ pub(super) fn snap_pipe_request_on(
                     | "attach-main-exe"
                     | "save-settings"
                     | "save-copy-settings"
+                    | "check-updates"
+                    | "can-shutdown-for-update"
+                    | "shutdown-for-update"
             )
         })
         .unwrap_or("other");
@@ -188,6 +201,8 @@ pub(super) fn snap_pipe_request_on(
                 &raw mut peer_pid,
             )
         };
+        stage = "authorize";
+        authorize(peer_pid)?;
         stage = "encode";
         let mut payload =
             serde_json::to_vec(request).map_err(|error| format!("请求编码失败：{error}"))?;
@@ -277,7 +292,79 @@ pub(super) fn snap_pipe_request_on(
             "截图控制请求失败"
         ),
     }
-    result
+    (result, connect_error_code)
+}
+
+/// 更新命令不得发给占用会话管道的另一份安装。退出等待持有同一个真实进程句柄。
+#[cfg(windows)]
+pub(super) fn snap_update_request(
+    command: &str,
+) -> Result<Option<std::os::windows::io::OwnedHandle>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut peer = None;
+    let mut other_install = false;
+    let (result, connect_error) = snap_pipe_exchange(
+        &snap_ocr_assets::pipe_name()?,
+        &serde_json::json!({"command": command}),
+        SNAP_PIPE_READ_TIMEOUT,
+        |pid| {
+            // SAFETY: 仅查询映像及等待已连接的管道进程，不继承句柄，不请求终止权限。
+            let process =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x0010_0000, 0, pid) };
+            if process.is_null() {
+                return Err("无法确认截图后台身份".into());
+            }
+            // SAFETY: 独占 OpenProcess 返回的句柄，作用域结束时 CloseHandle。
+            let process =
+                unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process.cast()) };
+            let mut image = vec![0_u16; 32_768];
+            let mut len = 32_768;
+            // SAFETY: 句柄在调用期间有效，image 的容量与 len 一致。
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    process.as_raw_handle().cast(),
+                    0,
+                    image.as_mut_ptr(),
+                    &raw mut len,
+                )
+            } == 0
+            {
+                return Err("无法读取截图后台映像，未发送更新请求".into());
+            }
+            let image =
+                std::path::PathBuf::from(std::ffi::OsString::from_wide(&image[..len as usize]));
+            let worker = std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .map_err(|error| format!("无法定位当前安装：{error}"))?
+                .with_file_name("snap-ocr-worker.exe");
+            let image = image
+                .canonicalize()
+                .map_err(|error| format!("无法核实截图后台路径：{error}"))?;
+            if image != worker {
+                other_install = true;
+                return Err("截图后台不属于当前安装，未发送更新请求".into());
+            }
+            peer = Some(process);
+            Ok(())
+        },
+    );
+    if connect_error == Some(2) || other_install {
+        return Ok(None);
+    }
+    let response = result?;
+    if response["ok"] == true {
+        Ok(peer)
+    } else {
+        Err(response["error"]
+            .as_str()
+            .unwrap_or("截图后台没有接受此更新请求")
+            .to_owned())
+    }
 }
 
 /// 取消句柄上的未决同步 I/O（C-1）：读线程阻塞在复制句柄的 read_line 上，

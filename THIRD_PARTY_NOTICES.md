@@ -4,7 +4,7 @@ Original JchTools code is MIT-licensed. This does not relicense dependencies.
 
 ## Slint 1.19.1
 
-Slint is separately licensed. This project intends the Slint Royalty-free Software License for a desktop application, not a claim that Slint itself is MIT. Its `AboutSlint` component is included visibly in the About page for attribution. Review the exact Slint license texts packaged from the resolved crate before redistributing, including all required attribution conditions.
+Slint is separately licensed under the [Slint Royalty-free License 2.0](https://github.com/slint-ui/slint/blob/v1.19.1/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md), not MIT. For attribution under section 2(b), the project README displays the Slint badge near the download link. Before distributing binaries, ensure the badge is easily visible on a public webpage and review the license texts packaged from the resolved crate.
 
 Official project and license reference: https://github.com/slint-ui/slint/blob/master/LICENSE.md
 

@@ -6,6 +6,12 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 
 运行安装包后，从开始菜单启动秒启工具箱。无需管理员权限。
 
+新安装默认登录后静默驻留托盘，可在「设置」或托盘菜单关闭开机启动。升级保留原有选择。关闭主窗口不退出后台；要停止本次自动检查，请在托盘选择「退出后台服务」。
+
+每天 17:15 从 CNB 检查正式版，错过后在下次后台启动或唤醒 5 分钟后补查，每天最多自动检查一次。新版在后台下载并校验，收到 Windows 通知后点击「立即安装」才会升级。也可随时在「关于」查看进度、检查更新或安装已下载的版本。请先结束正在运行的任务。
+
+<a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/v1.19.1/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="128"></a>
+
 ## 功能
 
 | 想做什么 | 怎么用 |
@@ -34,6 +40,12 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 ## 从源码构建
 
 安装 Rust 1.98.1 或更新版本（Windows x64 MSVC）、Visual Studio C++ Build Tools 和 Windows SDK。运行 `cargo run --bin JchTools`。生成安装包还需安装 Inno Setup 6（ISCC.exe）。构建前可用 `scripts/fetch-7zip.ps1` 获取解压引擎。
+
+### CNB 安装包发布
+
+在已登录 CNB 的 Windows 构建机上，一次只运行一个发布任务。`python scripts/publish-cnb.py` 覆盖调试快照，不通知客户端。`python scripts/publish-cnb.py --release` 按主程序完整版本号发布正式安装包，不能覆盖或回退；匿名回读大小和 SHA-256 一致后才更新正式索引。若安装包已上传但索引更新失败，可用 `--release --repair-index <本次原始安装包路径>` 核对原件后修复，不重传安装包。
+
+联调必须另加 `--verify-group verify<8至32位小写十六进制编号>`，使用独立发布和下载地址，不将隔离构建分发给正式用户。首次获得应用内更新能力仍需手动安装一次。
 
 ## 需求与工程入口
 
