@@ -4871,7 +4871,7 @@
       "name": "mb02_form_and_mb05_clock",
       "ignored": false,
       "cfg": null,
-      "body": "581e2eea295e067e"
+      "body": "0e2ca5e7fc2bc097"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
@@ -4879,6 +4879,13 @@
       "ignored": false,
       "cfg": null,
       "body": "f0fe859ea52719fc"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb04_mb07_two_empty_queries_then_next_room",
+      "ignored": false,
+      "cfg": null,
+      "body": "606b088a875d5f11"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
@@ -4994,6 +5001,13 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_spans_cannot_be_opened_as_login_redirect",
+      "ignored": false,
+      "cfg": null,
+      "body": "9e2c61317aa4f60a"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb06_stop_and_redirect",
       "ignored": false,
       "cfg": null,
@@ -5008,10 +5022,45 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_delay_then_hit_never_resubmits",
+      "ignored": false,
+      "cfg": null,
+      "body": "8bbc298c78415f00"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb07_history_and_crash_recovery",
       "ignored": false,
       "cfg": null,
-      "body": "94e5d3e85188f419"
+      "body": "5cfd09c37cdd754a"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_incomplete_page_keeps_pending_and_recovers_before_search",
+      "ignored": false,
+      "cfg": null,
+      "body": "be4986f34c46e2d7"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_invalid_query_is_neither_success_nor_miss",
+      "ignored": false,
+      "cfg": null,
+      "body": "c47baf87af0c81b4"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_legacy_and_cancelled_tasks",
+      "ignored": false,
+      "cfg": null,
+      "body": "3531fca3087b1ed2"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_stop_deadline_and_account_change_prevent_lookup",
+      "ignored": false,
+      "cfg": null,
+      "body": "7afe28bf71c237ac"
     },
     {
       "file": "crates/meeting-booking/src/worker.rs",
@@ -5019,6 +5068,13 @@
       "ignored": false,
       "cfg": null,
       "body": "d25e3846c3d87647"
+    },
+    {
+      "file": "crates/meeting-booking/src/worker.rs",
+      "name": "mb07_unknown_keeps_submission_active",
+      "ignored": false,
+      "cfg": null,
+      "body": "1e6c1e03a1e71db9"
     },
     {
       "file": "crates/recursive-extract/src/archive/tests/engine_cases.rs",
