@@ -4301,10 +4301,38 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_code_on_trusted_sso_landing_uses_fixed_callback",
+      "ignored": false,
+      "cfg": null,
+      "body": "fd5153c9c4ff9818"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_login_failures_in_default_log",
+      "ignored": false,
+      "cfg": null,
+      "body": "7697a20c59fb3657"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb06_login_success_logs_correlation_without_secrets",
       "ignored": false,
       "cfg": null,
       "body": "f7505459002d40c2"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_navigation_limits_and_password_not_replayed",
+      "ignored": false,
+      "cfg": null,
+      "body": "b6faabdc8402c021"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_python_sso_chain_and_diagnostics",
+      "ignored": false,
+      "cfg": null,
+      "body": "b0fd9664d5a09b39"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
