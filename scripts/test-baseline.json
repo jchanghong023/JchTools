@@ -2,6 +2,90 @@
   "note": "由 static_check.py --update-test-baseline 生成。删除/改名/新增 ignore 或平台门禁、以及任何测试体修改（含放宽或清空断言）都必须重新生成本文件，并在提交信息说明理由；body 哈希用于防止「保留测试名、掏空测试体」式削弱。",
   "tests": [
     {
+      "file": "crates/assets/src/app_update/notification.rs",
+      "name": "activation_is_version_bound_and_single_use",
+      "ignored": false,
+      "cfg": null,
+      "body": "72aee58b30f764ce"
+    },
+    {
+      "file": "crates/assets/src/app_update/tests.rs",
+      "name": "concurrent_request_observes_the_existing_transfer",
+      "ignored": false,
+      "cfg": null,
+      "body": "c32df379b2669e67"
+    },
+    {
+      "file": "crates/assets/src/app_update/tests.rs",
+      "name": "migrated_install_keeps_daily_identity",
+      "ignored": false,
+      "cfg": null,
+      "body": "5b23bb59055eedb9"
+    },
+    {
+      "file": "crates/assets/src/app_update/tests.rs",
+      "name": "only_verified_idle_package_can_request_handoff",
+      "ignored": false,
+      "cfg": null,
+      "body": "2784a730b296e9cf"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "failed_proxy_connect_falls_back_to_strict_tls",
+      "ignored": false,
+      "cfg": null,
+      "body": "748f31903977ae29"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "invalid_certificate_through_proxy_does_not_attempt_direct_connection",
+      "ignored": false,
+      "cfg": null,
+      "body": "271aabc49c447b6f"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/network/tests.rs",
+      "name": "redirects_and_offline_connections_are_failures_not_release_candidates",
+      "ignored": false,
+      "cfg": null,
+      "body": "d97d910b495f323b"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/tests.rs",
+      "name": "disk_full_during_stream_never_publishes_partial_installer",
+      "ignored": false,
+      "cfg": null,
+      "body": "2e5a9d18ec5f9437"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/tests.rs",
+      "name": "invalid_or_cancelled_download_leaves_previous_update_ready_and_no_partial",
+      "ignored": false,
+      "cfg": null,
+      "body": "5b9bc556d6a7c41d"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/tests.rs",
+      "name": "locked_installer_cannot_be_changed_or_replaced_before_launch",
+      "ignored": false,
+      "cfg": "windows",
+      "body": "252f6273da4a2d61"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/tests.rs",
+      "name": "release_selection_compares_all_numeric_segments_and_rejects_other_channels",
+      "ignored": false,
+      "cfg": null,
+      "body": "a49941830d9b33d2"
+    },
+    {
+      "file": "crates/assets/src/app_update/transfer/tests.rs",
+      "name": "valid_package_is_recovered_and_reused_but_equal_length_tampering_is_rejected",
+      "ignored": false,
+      "cfg": null,
+      "body": "fee90db7af1a973e"
+    },
+    {
       "file": "crates/assets/src/asset_util.rs",
       "name": "asset_path_rejects_alternate_data_stream",
       "ignored": false,
@@ -2379,7 +2463,7 @@
       "name": "startup_entries_work_before_settings_arrive",
       "ignored": false,
       "cfg": null,
-      "body": "a0d6dd8a7c631ed1"
+      "body": "1489592c28b2a251"
     },
     {
       "file": "crates/gui/src/gui/run.rs",
@@ -3521,6 +3605,20 @@
       "ignored": false,
       "cfg": null,
       "body": "9009e066b453b92e"
+    },
+    {
+      "file": "crates/gui/src/gui/update.rs",
+      "name": "about_update_keeps_progress_across_navigation_and_restores_install_action",
+      "ignored": false,
+      "cfg": null,
+      "body": "c2627aa56f501319"
+    },
+    {
+      "file": "crates/gui/src/gui/update.rs",
+      "name": "update_handoff_refuses_busy_or_duplicate_and_never_retries_automatically",
+      "ignored": false,
+      "cfg": null,
+      "body": "7fcecda3376bb1fe"
     },
     {
       "file": "crates/gui/src/registry.rs",
@@ -5134,6 +5232,13 @@
     },
     {
       "file": "crates/xberg/src/xberg_runtime_windows/tests.rs",
+      "name": "broker_update_stop_refuses_active_handlers",
+      "ignored": false,
+      "cfg": null,
+      "body": "658163ab2a974f6a"
+    },
+    {
+      "file": "crates/xberg/src/xberg_runtime_windows/tests.rs",
       "name": "cancellation_waits_for_original_submission_before_terminal",
       "ignored": false,
       "cfg": null,
@@ -5186,7 +5291,7 @@
       "name": "query_and_control_exchanges_do_not_require_submission_acknowledgement",
       "ignored": false,
       "cfg": null,
-      "body": "030ee2a1ceb6851a"
+      "body": "aaa57129adaa62a6"
     },
     {
       "file": "crates/xberg/src/xberg_runtime_windows/tests.rs",
@@ -5882,11 +5987,18 @@
       "body": "15f3c171c04cabda"
     },
     {
+      "file": "optional/snap-ocr-worker/src/service/tests.rs",
+      "name": "update_handoff_refuses_busy_screenshot_without_cancelling_it",
+      "ignored": false,
+      "cfg": null,
+      "body": "e64e560f1547dd37"
+    },
+    {
       "file": "optional/snap-ocr-worker/src/service/tests/autostart.rs",
       "name": "autostart_value_classification_rejects_corrupt_entries",
       "ignored": false,
       "cfg": null,
-      "body": "616b4c1899ead954"
+      "body": "564a4c2b100e4903"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/autostart.rs",
@@ -5900,14 +6012,14 @@
       "name": "invalid_autostart_registry_type_is_corrupt",
       "ignored": false,
       "cfg": null,
-      "body": "b3330684dc3f6f06"
+      "body": "5819c91d032b3d7a"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/autostart.rs",
       "name": "isolated_service_autostart_preserves_existing_sentinel",
       "ignored": false,
       "cfg": null,
-      "body": "96a2e4c4c2043863"
+      "body": "8209045cb308abe2"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/clipboard.rs",
@@ -6180,14 +6292,14 @@
       "name": "inference_failure_does_not_unload_ready_model",
       "ignored": false,
       "cfg": null,
-      "body": "4e0a6d8a874e68a3"
+      "body": "ed9b244aaf45f0f2"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/model_state.rs",
       "name": "load_failures_map_to_distinct_model_states",
       "ignored": false,
       "cfg": null,
-      "body": "8e4cd2a93b3a1334"
+      "body": "99c91c77a95af301"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/model_state.rs",
@@ -6264,7 +6376,35 @@
       "name": "taskbar_recreation_retries_after_native_registration_failure",
       "ignored": false,
       "cfg": null,
-      "body": "f8c9dd2f2e13f7b7"
+      "body": "b91d7628928adf07"
+    },
+    {
+      "file": "optional/snap-ocr-worker/src/service/update.rs",
+      "name": "failed_schedule_write_never_claims_network_attempt",
+      "ignored": false,
+      "cfg": null,
+      "body": "6a84626222f2b981"
+    },
+    {
+      "file": "optional/snap-ocr-worker/src/service/update.rs",
+      "name": "first_install_waits_for_local_17_15",
+      "ignored": false,
+      "cfg": null,
+      "body": "7c3d4f0289f1286f"
+    },
+    {
+      "file": "optional/snap-ocr-worker/src/service/update.rs",
+      "name": "restart_after_unsuccessful_cross_midnight_attempt_does_not_retry",
+      "ignored": false,
+      "cfg": null,
+      "body": "8e86d4c8dc9eac46"
+    },
+    {
+      "file": "optional/snap-ocr-worker/src/service/update.rs",
+      "name": "resume_waits_five_minutes_and_merges_next_point",
+      "ignored": false,
+      "cfg": null,
+      "body": "33a8599981db6384"
     },
     {
       "file": "optional/snap-ocr-worker/src/shared_xberg.rs",
@@ -6901,7 +7041,7 @@
       "name": "installer_redirects_only_its_own_snap_autostart",
       "ignored": false,
       "cfg": null,
-      "body": "729773d9cb0576c1"
+      "body": "821d7b3eda5e2827"
     },
     {
       "file": "tests/codeagent/review_remediation.rs",
