@@ -25,6 +25,7 @@ tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Networking_WinHttp","Win32_UI_Shell"] }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tempfile.workspace = true
 
 [lints]

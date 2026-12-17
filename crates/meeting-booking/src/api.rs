@@ -95,6 +95,22 @@ impl Transport for Unsupported {
     }
 }
 
+// 仅保存固定分类和数值，避免跳转地址、授权码及凭据进入日志。
+#[derive(Default)]
+struct LoginTrace {
+    stage: &'static str,
+    reason: Option<&'static str>,
+    redirects: u8,
+    last_status: Option<u16>,
+}
+
+impl LoginTrace {
+    fn reject(&mut self, reason: &'static str) -> Error {
+        self.reason = Some(reason);
+        Error::Redirect
+    }
+}
+
 pub(crate) struct Client {
     io: Box<dyn Transport>,
     user: String,
@@ -257,8 +273,16 @@ impl Client {
         }
         Ok(r)
     }
-    fn follow(&mut self, mut u: Url, cancel: &dyn Fn() -> bool) -> Reply<(Url, Response)> {
+    fn follow(
+        &mut self,
+        mut u: Url,
+        cancel: &dyn Fn() -> bool,
+        trace: &mut LoginTrace,
+    ) -> Reply<(Url, Response)> {
         for _ in 0..10 {
+            if !allowed(&u) {
+                return Err(trace.reject("origin_denied"));
+            }
             let valid = match u.host_str() {
                 Some("inner.welink.huawei.com") => {
                     u.path().trim_end_matches('/') == "/meetingroom"
@@ -271,22 +295,51 @@ impl Client {
                 _ => false,
             };
             if !valid {
-                return Err(Error::Redirect);
+                return Err(trace.reject("path_denied"));
             }
             let r = self.send(&u, None, false, cancel)?;
+            trace.last_status = Some(r.status);
             if !matches!(r.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok((u, r));
             }
-            let next = r.values("Location").next().ok_or(Error::Redirect)?;
-            u = u.join(next).map_err(|_| Error::Redirect)?;
+            let next = r
+                .values("Location")
+                .next()
+                .ok_or_else(|| trace.reject("missing_location"))?;
+            u = u.join(next).map_err(|_| trace.reject("invalid_location"))?;
+            trace.redirects += 1;
         }
-        Err(Error::Redirect)
+        Err(trace.reject("redirect_limit"))
     }
     pub(crate) fn login(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
+        let mut trace = LoginTrace {
+            stage: "w3_login",
+            ..LoginTrace::default()
+        };
+        let result = self.login_inner(cancel, &mut trace);
+        match result {
+            Ok(()) => tracing::info!(event = "meeting_login_succeeded", "会议室登录成功"),
+            Err(Error::Cancelled) => {
+                tracing::debug!(event = "meeting_login_cancelled", "会议室登录已取消");
+            }
+            Err(error) => tracing::error!(
+                event = "meeting_login_failed",
+                stage = trace.stage,
+                reason = trace.reason,
+                redirects = trace.redirects,
+                last_status = trace.last_status,
+                error_type = ?error,
+                "会议室登录失败"
+            ),
+        }
+        result
+    }
+    fn login_inner(&mut self, cancel: &dyn Fn() -> bool, trace: &mut LoginTrace) -> Reply<()> {
         self.token.clear();
         self.xsrf.clear();
         let payload = json!({"lang":"zh_CN","loginAccount":self.user,"uid":self.user,"password":self.password});
         let r = self.send(&parse(LOGIN)?, Some(payload), false, cancel)?;
+        trace.last_status = Some(r.status);
         r.check().map_err(|e| {
             if matches!(e, Error::Network | Error::Rate(_)) {
                 e
@@ -297,32 +350,45 @@ impl Client {
         if !r.body["statusCode"].is_null() && number(&r.body["statusCode"]) != Some(0) {
             return Err(Error::Auth);
         }
+        trace.stage = "sso_redirect";
         let mut url = parse(REDIRECT)?;
         url.query_pairs_mut().append_pair("redirect_uri", PAGE);
-        let (landed, response) = self.follow(url, cancel)?;
+        let (landed, response) = self.follow(url, cancel, trace)?;
         if response.status >= 400 {
             return response.check().and(Err(Error::Auth));
         }
         if landed.host_str() != Some("inner.welink.huawei.com")
             || landed.path().trim_end_matches('/') != "/meetingroom"
         {
-            return Err(Error::Redirect);
+            return Err(trace.reject("unexpected_landing"));
         }
         let code = landed
             .query_pairs()
             .find(|(k, v)| k == "code" && !v.is_empty())
-            .ok_or(Error::Auth)?
+            .ok_or_else(|| {
+                trace.reason = Some("missing_code");
+                Error::Auth
+            })?
             .1;
+        trace.stage = "sso_callback";
         let mut cb = parse(CALLBACK)?;
         cb.query_pairs_mut().append_pair("code", &code);
-        let (_, callback) = self.follow(cb, cancel)?;
+        let (_, callback) = self.follow(cb, cancel, trace)?;
         if callback.status >= 400 {
             return callback.check().and(Err(Error::Auth));
         }
-        self.refresh(cancel)
+        trace.stage = "session_token";
+        trace.last_status = None;
+        self.refresh(cancel, Some(trace))
     }
-    fn refresh(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
+    fn refresh(&mut self, cancel: &dyn Fn() -> bool, trace: Option<&mut LoginTrace>) -> Reply<()> {
         let r = self.send(&parse(TOKEN)?, None, false, cancel)?;
+        if let Some(trace) = trace {
+            trace.last_status = Some(r.status);
+            if (300..400).contains(&r.status) {
+                return Err(trace.reject("unexpected_token_redirect"));
+            }
+        }
         r.check()?;
         ["data", "token"]
             .iter()
@@ -332,7 +398,7 @@ impl Client {
         Ok(())
     }
     pub(crate) fn recover(&mut self, cancel: &dyn Fn() -> bool) -> Reply<()> {
-        match self.refresh(cancel) {
+        match self.refresh(cancel, None) {
             Err(Error::Expired) => {
                 self.io.reset()?;
                 self.login(cancel)

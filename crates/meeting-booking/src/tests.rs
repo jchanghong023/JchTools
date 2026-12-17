@@ -222,3 +222,41 @@ fn mb07_history_and_crash_recovery() -> Result<(), String> {
         Ok(())
     })
 }
+
+#[test]
+fn mb06_redirect_failure_logs_reason_without_credentials() -> std::io::Result<()> {
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(std::sync::Mutex::new(log.reopen()?))
+        .finish();
+    let calls = Calls::default();
+    let mut client = Client::new(
+        Box::new(Mock {
+            replies: VecDeque::from([
+                response(200, json!({"statusCode":0})),
+                Response {
+                    status: 302,
+                    headers: "Location: https://private.invalid/path?code=private-code".into(),
+                    body: Value::Null,
+                },
+            ]),
+            calls: Rc::clone(&calls),
+        }),
+        "private-account".into(),
+        "private-password".into(),
+    );
+    let result = tracing::subscriber::with_default(subscriber, || client.login(&|| false));
+    assert_eq!(result, Err(Error::Redirect));
+    assert_eq!(calls.borrow().len(), 2);
+    let text = std::fs::read_to_string(log.path())?;
+    assert_eq!(text.matches("meeting_login_failed").count(), 1);
+    assert!(text.contains("ERROR"));
+    assert!(text.contains("redirects=1"));
+    assert!(text.contains("last_status=302"));
+    assert!(text.contains("sso_redirect"));
+    assert!(text.contains("origin_denied"));
+    assert!(!text.contains("private"));
+    Ok(())
+}
