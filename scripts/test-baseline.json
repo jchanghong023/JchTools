@@ -118,7 +118,7 @@
       "name": "metadata_proxy_body_failure_logs_one_direct_fallback_and_parsed_result",
       "ignored": false,
       "cfg": null,
-      "body": "60ae3efa19fd1a63"
+      "body": "702f538c02d2d041"
     },
     {
       "file": "crates/assets/src/snap_ocr_assets/tests_initialize.rs",
@@ -1399,14 +1399,14 @@
       "name": "subprocess_logs_preserve_results_and_thread_correlation_without_body_leaks",
       "ignored": false,
       "cfg": "windows",
-      "body": "d42855fab64d3dce"
+      "body": "4ade89ec775f7645"
     },
     {
       "file": "crates/file-core/src/process/tests.rs",
       "name": "subprocess_logs_spawn_failure_and_timeout_recovery",
       "ignored": false,
       "cfg": "windows",
-      "body": "fd8d6ae88966be46"
+      "body": "27ce92cbf7fc4fac"
     },
     {
       "file": "crates/file-core/src/process/tests_runtime.rs",
@@ -1879,6 +1879,13 @@
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
+      "name": "endpoint_log_omits_credentials_and_signed_path",
+      "ignored": false,
+      "cfg": null,
+      "body": "7c9df9fe15eb4efa"
+    },
+    {
+      "file": "crates/foundation/src/logging/tests.rs",
       "name": "failed_log_file_initialization_does_not_call_panic_hook",
       "ignored": false,
       "cfg": null,
@@ -1932,6 +1939,13 @@
       "ignored": false,
       "cfg": null,
       "body": "13c76e440c66a172"
+    },
+    {
+      "file": "crates/foundation/src/logging/tests.rs",
+      "name": "p10_configuration_trace_keeps_identity_and_omits_credentials",
+      "ignored": false,
+      "cfg": null,
+      "body": "704ba7d6fd59f9e6"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2106,7 +2120,7 @@
       "name": "bundled_discovery_policy_isolates_real_installations",
       "ignored": false,
       "cfg": null,
-      "body": "0f252893ce104206"
+      "body": "f2b1c291679b6fa7"
     },
     {
       "file": "crates/foundation/src/xberg_settings.rs",
@@ -2120,7 +2134,7 @@
       "name": "explicit_test_directory_policy_preserves_isolation",
       "ignored": false,
       "cfg": null,
-      "body": "2ec52880e649543b"
+      "body": "98aac8be381c361c"
     },
     {
       "file": "crates/foundation/src/xberg_settings.rs",
@@ -4287,10 +4301,24 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_login_success_logs_correlation_without_secrets",
+      "ignored": false,
+      "cfg": null,
+      "body": "f7505459002d40c2"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb06_redirect_failure_logs_reason_without_credentials",
       "ignored": false,
       "cfg": null,
-      "body": "f5dee47952175ad7"
+      "body": "32d73898b0fd8d11"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb06_retry_identifies_both_attempts_without_query_body",
+      "ignored": false,
+      "cfg": null,
+      "body": "41c47e74407c3db5"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
@@ -4928,6 +4956,13 @@
       "ignored": false,
       "cfg": null,
       "body": "030ee2a1ceb6851a"
+    },
+    {
+      "file": "crates/xberg/src/xberg_runtime_windows/tests.rs",
+      "name": "response_diagnostics_correlate_safe_request_id",
+      "ignored": false,
+      "cfg": null,
+      "body": "c073d371d1991d3a"
     },
     {
       "file": "crates/xberg/src/xberg_runtime_windows/tests.rs",
