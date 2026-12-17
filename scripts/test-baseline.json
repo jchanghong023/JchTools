@@ -454,7 +454,14 @@
       "name": "explicit_local_probe_uses_one_short_request_and_honors_deadline",
       "ignored": false,
       "cfg": null,
-      "body": "bd14d3b8f37aa4a4"
+      "body": "419a4ddfe0683b62"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/gateway/tests.rs",
+      "name": "explicit_upstream_model_missing_code_is_not_a_retryable_stream_fault",
+      "ignored": false,
+      "cfg": null,
+      "body": "9de11f97cc666fa5"
     },
     {
       "file": "crates/codeagent/src/sharing/gateway/tests.rs",
@@ -489,7 +496,21 @@
       "name": "only_explicit_node_quota_is_switchable_and_redirect_is_not_followed",
       "ignored": false,
       "cfg": null,
-      "body": "a026efa16cceae22"
+      "body": "ffeaf599fe7879a1"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/gateway/tests.rs",
+      "name": "probe_requires_a_nonempty_normal_answer_and_keeps_reported_usage_on_failure",
+      "ignored": false,
+      "cfg": null,
+      "body": "1395e5d78c03c8e4"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/gateway/tests.rs",
+      "name": "route_not_found_is_not_evidence_of_model_denial",
+      "ignored": false,
+      "cfg": null,
+      "body": "03eeabbf883d4c3a"
     },
     {
       "file": "crates/codeagent/src/sharing/gateway/tests.rs",
@@ -500,10 +521,17 @@
     },
     {
       "file": "crates/codeagent/src/sharing/http.rs",
+      "name": "cs18_incomplete_headers_obey_total_deadline",
+      "ignored": false,
+      "cfg": null,
+      "body": "416e5b4d6f299ed2"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/http.rs",
       "name": "early_rejections_deliver_json_while_body_is_in_flight",
       "ignored": false,
       "cfg": null,
-      "body": "7d548f240e1e3dff"
+      "body": "2710d9916a693afe"
     },
     {
       "file": "crates/codeagent/src/sharing/ledger/tests.rs",
@@ -559,63 +587,126 @@
       "name": "cs05_old_connections_hold_slots_until_gateway_exits",
       "ignored": false,
       "cfg": null,
-      "body": "723624236cfe0f95"
+      "body": "9d5099fe1b30d448"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_cancelled_waiter_does_not_abandon_another_waiters_refresh",
       "ignored": false,
       "cfg": null,
-      "body": "3e30271cb6cb0013"
+      "body": "c5e561be82f5bb6a"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_late_401_reuses_same_result_even_with_unchanged_token_then_next_round_can_fail",
       "ignored": false,
       "cfg": null,
-      "body": "8bc06f0c45974a47"
+      "body": "4df0807aa81df054"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_late_waiter_can_adopt_a_refresh_before_it_observes_cancellation",
       "ignored": false,
       "cfg": null,
-      "body": "7167571f734d0faf"
+      "body": "6bb0e738ea424cce"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs06_model_rejection_during_refresh_prevents_retry_with_revoked_proof",
+      "ignored": false,
+      "cfg": null,
+      "body": "402551f73a1e476a"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_refused_refresh_notification_cannot_start_recovery_after_commit",
       "ignored": false,
       "cfg": null,
-      "body": "655aab96c4caef94"
+      "body": "73135e1dfe5f02a7"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_retry_rereads_the_token_published_by_immediate_sync",
       "ignored": false,
       "cfg": null,
-      "body": "0a26b6fa6017ec41"
+      "body": "fab4372ca964f37e"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs06_successful_refresh_keeps_slot_for_retry_before_next_probe",
+      "ignored": false,
+      "cfg": null,
+      "body": "282555ee0617a18e"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs14_business_denial_revokes_only_its_proof_before_completion",
+      "ignored": false,
+      "cfg": null,
+      "body": "39a0d57a73a4ec1c"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs14_catalog_generations_backoff_and_account_change_keep_only_current_proofs",
+      "ignored": false,
+      "cfg": null,
+      "body": "caa9fd01f6287a39"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs14_job_queued_before_reverification_cannot_use_new_account",
+      "ignored": false,
+      "cfg": null,
+      "body": "a18755595c0207d3"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs14_removal_manual_supersession_and_disabling_cancel_automatic_verification",
+      "ignored": false,
+      "cfg": null,
+      "body": "c30569d029037f48"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs14_unverified_claim_never_calls_business_gateway",
+      "ignored": false,
+      "cfg": null,
+      "body": "5a233ee54bffe1fc"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs17_automatic_uses_one_slot_and_local_quota_but_manual_does_not_settle",
+      "ignored": false,
+      "cfg": null,
+      "body": "2a992d1ed01318f0"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs17_inflight_usage_after_setting_limit_is_still_settled_on_attempt_day",
       "ignored": false,
       "cfg": null,
-      "body": "09a3db3285d38985"
+      "body": "ca022333dc9a6f87"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day",
       "ignored": false,
       "cfg": null,
-      "body": "9ea4e4e5ffaa688c"
+      "body": "e23d584e2044933a"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/node/tests.rs",
+      "name": "cs18_manual_can_test_cached_model_without_catalog_but_cancels_on_stop",
+      "ignored": false,
+      "cfg": null,
+      "body": "860bcd7b950c83d6"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
       "name": "atomic_slots_survive_generation_replacement",
       "ignored": false,
       "cfg": null,
-      "body": "8d32787dd6a7c24f"
+      "body": "4b45d0da5aa82019"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
@@ -623,6 +714,13 @@
       "ignored": false,
       "cfg": null,
       "body": "9161c41caf282db2"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "catalog_generation_and_current_connection_gate_reports",
+      "ignored": false,
+      "cfg": null,
+      "body": "6d4707348db9fef4"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
@@ -636,7 +734,7 @@
       "name": "concurrent_registration_keeps_busy_owner",
       "ignored": false,
       "cfg": null,
-      "body": "a747562c78381482"
+      "body": "9accce249c9749f5"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
@@ -654,17 +752,52 @@
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "flow_review_auth_retry_cannot_use_proof_revoked_by_another_request",
+      "ignored": false,
+      "cfg": null,
+      "body": "e93377460fa7b95c"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "flow_review_deleted_model_only_allows_the_already_bound_recovery",
+      "ignored": false,
+      "cfg": null,
+      "body": "6651f0f4ba6cee53"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "flow_review_explicit_limit_wins_even_with_all_slots_busy",
+      "ignored": false,
+      "cfg": null,
+      "body": "321b04d42181bc74"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "flow_review_fallback_uses_already_registered_node_that_becomes_idle",
+      "ignored": false,
+      "cfg": null,
+      "body": "9e7d474d19afec01"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
       "name": "hidden_usage_does_not_commit_and_late_join_does_not_expand_candidates",
       "ignored": false,
       "cfg": null,
-      "body": "4d94c5135a581c67"
+      "body": "85d907a80b940bca"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "late_business_denial_cannot_revoke_newer_model_proof",
+      "ignored": false,
+      "cfg": null,
+      "body": "a58949564cd73166"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
       "name": "least_loaded_node_wins_before_rotation",
       "ignored": false,
       "cfg": null,
-      "body": "73b4735d4fa882c4"
+      "body": "f41919e87da803e1"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
@@ -699,7 +832,7 @@
       "name": "routing_window_expires_each_assignment_after_sixty_seconds",
       "ignored": false,
       "cfg": null,
-      "body": "ca63af591e697b7b"
+      "body": "ec8eee2fe2b5fa09"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
@@ -724,10 +857,24 @@
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "three_nodes_balance_only_verified_models_and_restore_after_revalidation",
+      "ignored": false,
+      "cfg": null,
+      "body": "92467fffa975c98b"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
       "name": "three_shared_slots_reject_a_fourth_until_completion",
       "ignored": false,
       "cfg": null,
       "body": "afeed53a30117d81"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
+      "name": "unverified_declaration_never_receives_business_request",
+      "ignored": false,
+      "cfg": null,
+      "body": "7a1791a5854af4d2"
     },
     {
       "file": "crates/codeagent/src/sharing/service.rs",
@@ -748,7 +895,14 @@
       "name": "local_share_waits_for_retry_after_ip_conflict",
       "ignored": false,
       "cfg": null,
-      "body": "084fd51a2a673729"
+      "body": "1a669fd176e135f4"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/service.rs",
+      "name": "recheck_relinquishes_center_when_address_is_lost",
+      "ignored": false,
+      "cfg": null,
+      "body": "a2ef9a43db207d56"
     },
     {
       "file": "crates/codeagent/src/sharing/tests.rs",
@@ -762,14 +916,14 @@
       "name": "cs01_cs10_cs14_settings_keep_fixed_center_and_independent_model_selection",
       "ignored": false,
       "cfg": null,
-      "body": "a4104575840c1358"
+      "body": "16df8997d1e486c8"
     },
     {
       "file": "crates/codeagent/src/sharing/tests.rs",
       "name": "cs08_cs10_upgrade_ignores_old_address_and_preserves_node_and_settings",
       "ignored": false,
       "cfg": null,
-      "body": "76360b9f3eac2570"
+      "body": "f69218973b623b3c"
     },
     {
       "file": "crates/codeagent/src/sharing/tests.rs",
@@ -777,6 +931,20 @@
       "ignored": false,
       "cfg": null,
       "body": "2366f5ad5cfc3ac9"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/tests.rs",
+      "name": "cs14_catalog_lifetime_selection_and_stale_health_response",
+      "ignored": false,
+      "cfg": null,
+      "body": "4be234f6dd48bbf8"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/tests.rs",
+      "name": "cs14_non_center_cannot_publish_a_private_catalog",
+      "ignored": false,
+      "cfg": null,
+      "body": "24f50b46ac93681b"
     },
     {
       "file": "crates/codeagent/src/sharing/tests.rs",
@@ -808,10 +976,24 @@
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
+      "name": "catalog_push_keeps_unchanged_models_and_ignores_late_qualification",
+      "ignored": false,
+      "cfg": null,
+      "body": "cf426aef49b0dc23"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/wire/tests.rs",
       "name": "gateway_detail_is_optional_for_older_centers_and_nodes",
       "ignored": false,
       "cfg": null,
-      "body": "b2a7d68550acbe46"
+      "body": "40145182f8d7b31f"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/wire/tests.rs",
+      "name": "legacy_ws_advert_does_not_qualify_for_dispatch",
+      "ignored": false,
+      "cfg": null,
+      "body": "387377911c9e7099"
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
@@ -822,31 +1004,52 @@
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
+      "name": "node_publishes_revocation_before_rejected_completion",
+      "ignored": false,
+      "cfg": null,
+      "body": "1d6bf54a0e4c186e"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/wire/tests.rs",
       "name": "occupied_ip_preserves_stream_and_allows_handover",
       "ignored": false,
       "cfg": null,
-      "body": "5cb256f4a1f507c1"
+      "body": "6a9c423cbaf32817"
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
       "name": "occupied_join_stops_during_backoff",
       "ignored": false,
       "cfg": null,
-      "body": "bd84b90254f93b26"
+      "body": "ae17153ddb573ad5"
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
       "name": "real_ws_automatically_reconnects_after_center_restart",
       "ignored": false,
       "cfg": null,
-      "body": "bfbf817baafd9ecd"
+      "body": "7d9b3641e7ffa64a"
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
       "name": "real_ws_backpressure_cancel_and_rejoin",
       "ignored": false,
       "cfg": null,
-      "body": "077add4a80515243"
+      "body": "c19cba246f634ab9"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/wire/tests.rs",
+      "name": "upgraded_node_does_not_advertise_cached_models_to_legacy_center",
+      "ignored": false,
+      "cfg": null,
+      "body": "62494aa3b6efd57f"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/wire/tests.rs",
+      "name": "ws_replays_unacknowledged_usage_after_sharing_is_reenabled",
+      "ignored": false,
+      "cfg": null,
+      "body": "73bdd1a30411615e"
     },
     {
       "file": "crates/directory-organizer/src/dedup_components.rs",
@@ -2495,6 +2698,20 @@
     },
     {
       "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
+      "name": "center_default_edit_preserves_personal_selection",
+      "ignored": false,
+      "cfg": null,
+      "body": "ed8a4876754003c3"
+    },
+    {
+      "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
+      "name": "center_sync_keeps_catalog_when_no_nodes_or_when_refresh_fails",
+      "ignored": false,
+      "cfg": null,
+      "body": "67afefad4bf98a98"
+    },
+    {
+      "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
       "name": "closing_stops_trial_before_other_tasks_finish",
       "ignored": false,
       "cfg": null,
@@ -2512,14 +2729,21 @@
       "name": "codeagent_sharing_ignores_old_queries_and_reuses_usage_snapshot",
       "ignored": false,
       "cfg": null,
-      "body": "e0dee404310741f6"
+      "body": "1e3d7c4339970a7f"
     },
     {
       "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
       "name": "codeagent_sharing_roles_and_saved_settings",
       "ignored": false,
       "cfg": null,
-      "body": "73aa3cd559abe8a5"
+      "body": "8dbd01fcb261872e"
+    },
+    {
+      "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
+      "name": "codeagent_ws_catalog_recovers_after_center_probe_failure",
+      "ignored": false,
+      "cfg": null,
+      "body": "a940500b36fa9452"
     },
     {
       "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
@@ -2541,6 +2765,13 @@
       "ignored": false,
       "cfg": null,
       "body": "5e7984ff490328e5"
+    },
+    {
+      "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
+      "name": "ordinary_node_cannot_edit_or_probe_without_a_catalog",
+      "ignored": false,
+      "cfg": null,
+      "body": "ec80abd36c4252d2"
     },
     {
       "file": "crates/gui/src/gui/tests_codeagent_sharing.rs",
@@ -7122,10 +7353,31 @@
     },
     {
       "file": "tests/codeagent/sharing.rs",
+      "name": "automatic_probe_uses_capacity_and_only_local_daily_quota",
+      "ignored": false,
+      "cfg": null,
+      "body": "2f22077f709f7fbf"
+    },
+    {
+      "file": "tests/codeagent/sharing.rs",
+      "name": "catalog_updates_and_model_specific_recovery",
+      "ignored": false,
+      "cfg": null,
+      "body": "4c7e59094d83f744"
+    },
+    {
+      "file": "tests/codeagent/sharing.rs",
+      "name": "only_verified_nodes_receive_one_hundred_identical_requests",
+      "ignored": false,
+      "cfg": null,
+      "body": "d23201884fcefc59"
+    },
+    {
+      "file": "tests/codeagent/sharing.rs",
       "name": "two_machines_one_http_center",
       "ignored": false,
       "cfg": null,
-      "body": "a3b527bed2f57056"
+      "body": "06e5994ed04ff612"
     },
     {
       "file": "tests/contract_engine/cleanup_and_scan.rs",
@@ -8952,7 +9204,14 @@
       "name": "codeagent_sharing_layout_and_clipboard",
       "ignored": false,
       "cfg": null,
-      "body": "151286cf8f97156f"
+      "body": "4e17a56b670d8a63"
+    },
+    {
+      "file": "tests/gui_log_panel/codeagent_sharing.rs",
+      "name": "codeagent_unsynced_and_read_only_catalog",
+      "ignored": false,
+      "cfg": null,
+      "body": "68209962cc190a1e"
     },
     {
       "file": "tests/gui_log_panel/diagnostic_details.rs",

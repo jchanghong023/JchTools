@@ -26,4 +26,4 @@
 
 涉及高级设置、中心健康查询、共享节点注册与心跳、网关探测、调度和本机额度。复用现有固定网关和 CS-05 的均衡算法，保留白名单、CS-07 的请求重放限制及本机 OMP 行为。旧节点可连接新版中心，升级并完成验证后才接单。建议先升级中心，再逐台升级共享节点，过渡期可能暂时没有可用节点。
 
-方案已确认，需求已同步至[模型共享规格](../../specs/codeagent-model-sharing/spec.md)和[全局联网约束](../../specs/application-contract/spec.md)。本次只更新文档。后续工作见[实现与验收清单](tasks.md)。
+方案已确认，需求已同步至[模型共享规格](../../specs/codeagent-model-sharing/spec.md)和[全局联网约束](../../specs/application-contract/spec.md)。见[实现与验收清单](tasks.md)。
