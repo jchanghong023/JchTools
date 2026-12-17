@@ -19,6 +19,7 @@ fs2.workspace = true
 rusqlite.workspace = true
 uuid.workspace = true
 url.workspace = true
+cookie_store.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]

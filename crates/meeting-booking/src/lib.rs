@@ -1,5 +1,6 @@
 //! 会议预约。网络会话仅存在于测试登录、查询或独立预约后台的工作线程。
 mod api;
+mod cookies;
 mod store;
 #[cfg(test)]
 mod tests;

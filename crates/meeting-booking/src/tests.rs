@@ -582,3 +582,174 @@ fn mb06_code_on_trusted_sso_landing_uses_fixed_callback() {
     assert_eq!(requests[3].0, "/sso/v3/auth/callbackCode/switch");
     assert_eq!(requests[4].0, "/sso/v1/session/token");
 }
+
+#[test]
+fn mb06_expired_xsrf_not_reused_after_refresh() -> api::Reply<()> {
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            response(401, Value::Null),
+            Response {
+                status: 200,
+                headers:
+                    "Set-Cookie: X-XSRF-TOKEN=stale; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
+                        .into(),
+                body: json!({"token":"renewed"}),
+            },
+            response(200, json!({"rooms":[]})),
+        ],
+        &calls,
+    );
+    client.search("u8", 10, &|| false)?;
+    let requests = calls.borrow();
+    assert!(requests[5].1.contains("x-xsrf-token: demo\r\n"));
+    assert!(requests[7].1.contains("x-xsrf-token: \r\n"));
+    assert!(!requests[7].1.contains("stale"));
+    Ok(())
+}
+
+#[test]
+fn mb06_cookie_chain_domain_path_and_rotation() -> api::Reply<()> {
+    let calls = Calls::default();
+    let mut client = Client::new(Box::new(Mock {
+        replies: VecDeque::from([
+            Response {
+                status: 200,
+                headers: "Set-Cookie: root=parent; Domain=.huawei.com; Path=/; Secure; HttpOnly\r\nSet-Cookie: only=local; Path=/; Secure\r\nSet-Cookie: bad=foreign; Domain=.com; Path=/".into(),
+                body: json!({"statusCode":0}),
+            },
+            Response {
+                status: 302,
+                headers: "Location: https://inner.welink.huawei.com/meetingroom/?code=demo\r\nSet-Cookie: bridge=one; Path=/sso; Secure\r\nSet-Cookie: root=rotated; Domain=huawei.com; Path=/".into(),
+                body: Value::Null,
+            },
+            response(200, Value::Null),
+            Response {
+                status: 200,
+                headers: "Set-Cookie: root=; Domain=huawei.com; Path=/; Max-Age=0\r\nSet-Cookie: shared=ok; Domain=.inner.welink.huawei.com; Path=/; Secure".into(),
+                body: Value::Null,
+            },
+            Response {
+                status: 200,
+                headers: "Set-Cookie: X-XSRF-TOKEN=csrf; Path=/; Secure".into(),
+                body: json!({"data":"first"}),
+            },
+            response(200, json!({"rooms":[]})),
+        ]),
+        calls: Rc::clone(&calls),
+    }), "sample".into(), "dummy".into());
+    client.search("u8", 10, &|| false)?;
+    let requests = calls.borrow();
+    let cookies = |i: usize| {
+        requests[i]
+            .1
+            .lines()
+            .find_map(|h| h.strip_prefix("Cookie: "))
+            .unwrap_or("")
+    };
+    assert_eq!(cookies(0), "");
+    assert_eq!(cookies(1), "root=parent");
+    assert_eq!(cookies(2), "root=rotated");
+    assert_eq!(cookies(3), "bridge=one; root=rotated");
+    assert_eq!(cookies(4), "shared=ok");
+    assert!(cookies(5).contains("shared=ok"));
+    assert!(cookies(5).contains("X-XSRF-TOKEN=csrf"));
+    assert!(requests[5].1.contains("x-xsrf-token: csrf\r\n"));
+    Ok(())
+}
+
+#[test]
+fn mb06_cookie_recovery_isolation_and_safe_diagnostics() -> std::io::Result<()> {
+    if !capture_child("tests::mb06_cookie_recovery_isolation_and_safe_diagnostics")? {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let guard = jchtools_foundation::logging::init(dir.path())
+        .ok_or_else(|| std::io::Error::other("未初始化诊断日志"))?;
+    let calls = Calls::default();
+    let mut client = session(vec![
+        Response {
+            status: 401,
+            headers: "Set-Cookie: private-name=private-old; Domain=huawei.com; Path=/; Secure\r\nSet-Cookie: foreign=private-foreign; Domain=invalid.test; Path=/".into(),
+            body: Value::Null,
+        },
+        Response {
+            status: 403,
+            headers: "Set-Cookie: private-name=private-new; Domain=huawei.com; Path=/; Secure\r\nSet-Cookie: X-XSRF-TOKEN=; Max-Age=0".into(),
+            body: Value::Null,
+        },
+        response(200, json!({"statusCode":0})),
+        redirect(302,"https://inner.welink.huawei.com/meetingroom/?code=private-code"),
+        response(200,Value::Null),
+        response(200,Value::Null),
+        response(200,json!({"token":"private-token"})),
+        response(200,json!({"rooms":[]})),
+    ], &calls);
+    assert!(client.search("u8", 10, &|| false).is_ok());
+    let sent = calls.borrow();
+    assert_eq!(sent.len(), 13);
+    assert!(sent[6].1.contains("private-name=private-old"));
+    assert!(sent[7].1.contains("Cookie: private-name=private-new"));
+    assert!(!sent[7].1.contains("Authorization:"));
+    assert!(sent[12].1.contains("x-xsrf-token: \r\n"));
+    let other_calls = Calls::default();
+    let mut other = Client::new(
+        Box::new(Mock {
+            replies: VecDeque::from([response(401, Value::Null)]),
+            calls: Rc::clone(&other_calls),
+        }),
+        "another-account".into(),
+        "private-password".into(),
+    );
+    assert_eq!(other.login(&|| false), Err(Error::Auth));
+    assert!(!other_calls.borrow()[0].1.contains("Cookie:"));
+    drop(guard);
+    let mut text = String::new();
+    for entry in std::fs::read_dir(dir.path().join("logs"))? {
+        text.push_str(&std::fs::read_to_string(entry?.path())?);
+    }
+    for field in [
+        "meeting_cookie_selection",
+        "meeting_cookie_update",
+        "meeting_cookie_recovery",
+        "meeting_cookie_rejected",
+        "domain_mismatch",
+        "action=\"replace\"",
+        "action=\"delete\"",
+        "xsrf_source=\"missing\"",
+        "selected_count=1",
+        "request_id=",
+        "domain=\"huawei.com\"",
+    ] {
+        assert!(text.contains(field), "missing {field}");
+    }
+    assert!(!text.contains("private-"));
+    assert!(!text.contains("X-XSRF-TOKEN"));
+    Ok(())
+}
+
+#[test]
+fn mb06_refresh_rotates_xsrf_scope_without_reusing_old_header() -> api::Reply<()> {
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            Response {
+                status: 401,
+                headers: "Set-Cookie: X-XSRF-TOKEN=old; Path=/; Secure".into(),
+                body: Value::Null,
+            },
+            Response {
+                status: 200,
+                headers: "Set-Cookie: X-XSRF-TOKEN=new; Secure".into(),
+                body: json!({"token":"renewed"}),
+            },
+            response(200, json!({"rooms":[]})),
+        ],
+        &calls,
+    );
+    client.search("u8", 10, &|| false)?;
+    let sent = calls.borrow();
+    assert!(sent[7].1.contains("x-xsrf-token: new\r\n"));
+    assert!(!sent[7].1.contains("x-xsrf-token: old\r\n"));
+    Ok(())
+}

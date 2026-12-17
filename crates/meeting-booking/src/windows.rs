@@ -1,4 +1,4 @@
-//! Windows 原生凭据保护、同步 WinHTTP 和通知。每个会话独占句柄和 Cookie。
+//! Windows 原生凭据保护、同步 WinHTTP 和通知。每个会话独占句柄，Cookie 由上层统一管理。
 use crate::api::{Error, Reply, Response, Transport};
 use std::{
     ffi::c_void,
@@ -15,8 +15,9 @@ use windows_sys::Win32::{
         ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE, ERROR_WINHTTP_SECURE_CHANNEL_ERROR,
         ERROR_WINHTTP_SECURE_FAILURE, ERROR_WINHTTP_SECURE_FAILURE_PROXY,
         ERROR_WINHTTP_SECURE_INVALID_CA, ERROR_WINHTTP_SECURE_INVALID_CERT,
-        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_REDIRECTS,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_RAW_HEADERS_CRLF,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
+        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+        WINHTTP_QUERY_RAW_HEADERS_CRLF,
     },
     Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -240,6 +241,7 @@ impl Http {
         )?;
         tracing::info!(
             event = "meeting_transport_ready",
+            cookie_policy = "client_memory",
             proxy_mode = "direct",
             access_type = WINHTTP_ACCESS_TYPE_NO_PROXY,
             timeout_ms = 30000,
@@ -279,7 +281,8 @@ impl Transport for Http {
             },
             "open_request",
         )?;
-        let disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+        let disabled =
+            WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
         // SAFETY: 该选项接收一个 DWORD，不允许系统重放登录信息或重定向预约。
         check(
             unsafe {
@@ -290,7 +293,7 @@ impl Transport for Http {
                     4,
                 )
             },
-            "disable_redirect_auth",
+            "disable_redirect_auth_cookies",
         )?;
         let len = u32::try_from(body.map_or(0, <[u8]>::len)).map_err(|_| Error::Protocol)?;
         let data = body.map_or(null(), |s| s.as_ptr().cast());

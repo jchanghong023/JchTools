@@ -116,7 +116,7 @@ pub(crate) struct Client {
     user: String,
     password: String,
     token: String,
-    xsrf: String,
+    cookies: crate::cookies::SessionCookies,
 }
 pub(crate) fn open(user: String, password: String) -> crate::Result<Client> {
     #[cfg(windows)]
@@ -226,7 +226,7 @@ impl Client {
             user,
             password,
             token: String::new(),
-            xsrf: String::new(),
+            cookies: crate::cookies::SessionCookies::default(),
         }
     }
     fn send(
@@ -298,7 +298,6 @@ impl Client {
             if u.host_str() != Some("inner.welink.huawei.com")
                 || self.token.is_empty()
                 || !clean(&self.token)
-                || !clean(&self.xsrf)
             {
                 tracing::warn!(
                     event = "meeting_request_blocked",
@@ -310,8 +309,6 @@ impl Client {
             }
             headers.push_str("Authorization: ");
             headers.push_str(&self.token);
-            headers.push_str("\r\nx-xsrf-token: ");
-            headers.push_str(&self.xsrf);
             headers.push_str("\r\n");
         }
         let bytes = body.map(|v| v.to_string());
@@ -319,6 +316,7 @@ impl Client {
             tracing::info!(event="meeting_request_cancelled", target=%u.origin().ascii_serialization(), decision="stop", "请求已取消");
             return Err(Error::Cancelled);
         }
+        self.cookies.append(u, auth, &mut headers);
         let started = std::time::Instant::now();
         tracing::info!(
             event = "meeting_request_started",
@@ -349,39 +347,7 @@ impl Client {
             "会议服务响应"
         );
         for cookie in r.values("Set-Cookie") {
-            let mut parts = cookie.split(';');
-            let Some(value) = parts
-                .next()
-                .and_then(|s| s.trim().strip_prefix("X-XSRF-TOKEN="))
-            else {
-                continue;
-            };
-            let mut domain = u.host_str().unwrap_or_default().to_ascii_lowercase();
-            let mut expired = false;
-            for part in parts {
-                if let Some((k, v)) = part.trim().split_once('=') {
-                    if k.eq_ignore_ascii_case("domain") {
-                        domain = v.trim_start_matches('.').to_ascii_lowercase();
-                    }
-                    if k.eq_ignore_ascii_case("max-age")
-                        && v.parse::<i64>().is_ok_and(|age| age <= 0)
-                    {
-                        expired = true;
-                    }
-                }
-            }
-            let host = u.host_str().unwrap_or_default();
-            if matches!(
-                domain.as_str(),
-                "inner.welink.huawei.com" | "welink.huawei.com" | "huawei.com"
-            ) && (host == domain || host.ends_with(&format!(".{domain}")))
-            {
-                self.xsrf = if expired {
-                    String::new()
-                } else {
-                    value.to_owned()
-                };
-            }
+            self.cookies.receive(u, cookie);
         }
         Ok(r)
     }
@@ -454,7 +420,7 @@ impl Client {
         let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
         match result {
             Ok(()) => {
-                tracing::info!(event = "meeting_login_succeeded", elapsed_ms, redirects=trace.redirects, token_present=!self.token.is_empty(), xsrf_present=!self.xsrf.is_empty(), account = %self.user, "会议室登录成功");
+                tracing::info!(event = "meeting_login_succeeded", elapsed_ms, redirects=trace.redirects, token_present=!self.token.is_empty(), xsrf_present=self.cookies.has_xsrf(), account = %self.user, "会议室登录成功");
             }
             Err(Error::Cancelled) => {
                 tracing::info!(
@@ -479,7 +445,6 @@ impl Client {
     }
     fn login_inner(&mut self, cancel: &dyn Fn() -> bool, trace: &mut LoginTrace) -> Reply<()> {
         self.token.clear();
-        self.xsrf.clear();
         let payload = json!({"lang":"zh_CN","loginAccount":self.user,"uid":self.user,"password":self.password});
         let r = self
             .send(&parse(LOGIN)?, Some(payload), false, cancel)
@@ -581,7 +546,7 @@ impl Client {
             event = "meeting_session_response",
             status = r.status,
             token_present = token.is_some(),
-            xsrf_present = !self.xsrf.is_empty(),
+            xsrf_present = self.cookies.has_xsrf(),
             "会议会话响应校验"
         );
         let result = r.check().and(token.ok_or(Error::Protocol));
@@ -606,6 +571,12 @@ impl Client {
                     event = "meeting_recover_decision",
                     decision = "reset_and_login",
                     "会话失效，重新登录"
+                );
+                // 同一账号恢复登录时保留未过期的 SSO 会话，重建底层连接不重放旧授权头。
+                tracing::info!(
+                    event = "meeting_cookie_recovery",
+                    decision = "keep_unexpired",
+                    "恢复同一账号的会话"
                 );
                 self.io.reset()?;
                 self.login(cancel)
