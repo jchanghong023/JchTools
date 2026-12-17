@@ -126,25 +126,29 @@ pub(crate) fn open(user: String, password: String) -> crate::Result<Client> {
     Ok(Client::new(Box::new(io), user, password))
 }
 
+const UNIPORTAL: &str = "uniportal.huawei.com";
+
+fn login_host(u: &Url) -> bool {
+    matches!(
+        u.host_str(),
+        Some("login.huawei.com" | "login.inner.welink.huawei.com" | UNIPORTAL)
+    )
+}
+
 pub(crate) fn allowed(u: &Url) -> bool {
     u.scheme() == "https"
         && u.port_or_known_default() == Some(443)
         && u.username().is_empty()
         && u.password().is_none()
-        && matches!(
-            u.host_str(),
-            Some("login.huawei.com" | "login.inner.welink.huawei.com" | "inner.welink.huawei.com")
-        )
+        && (login_host(u) || u.host_str() == Some("inner.welink.huawei.com"))
 }
-// 两个登录服务会动态选择中间路径；业务域名仅允许 SSO 和会议室入口。
+
+// 登录服务会动态选择中间路径，业务域名仅允许 SSO 和会议室入口。
 fn navigation_target(u: &Url) -> bool {
-    match u.host_str() {
-        Some("login.huawei.com" | "login.inner.welink.huawei.com") => true,
-        Some("inner.welink.huawei.com") => {
-            matches!(path_class(u), "meetingroom" | "sso") && u.path() != "/sso/v1/session/token"
-        }
-        _ => false,
-    }
+    login_host(u)
+        || (u.host_str() == Some("inner.welink.huawei.com")
+            && matches!(path_class(u), "meetingroom" | "sso")
+            && u.path() != "/sso/v1/session/token")
 }
 
 fn path_class(u: &Url) -> &'static str {
@@ -276,6 +280,16 @@ impl Client {
                 stage = "origin",
                 sent = false,
                 "请求目标不允许"
+            );
+            return Err(Error::Redirect);
+        }
+        if u.host_str() == Some(UNIPORTAL) && (body.is_some() || auth) {
+            tracing::warn!(
+                event = "meeting_request_blocked",
+                stage = "purpose",
+                reason = "uniportal_navigation_only",
+                sent = false,
+                "UniPortal 仅允许登录导航"
             );
             return Err(Error::Redirect);
         }

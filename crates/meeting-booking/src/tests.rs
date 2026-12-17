@@ -753,3 +753,47 @@ fn mb06_refresh_rotates_xsrf_scope_without_reusing_old_header() -> api::Reply<()
     assert!(!sent[7].1.contains("x-xsrf-token: old\r\n"));
     Ok(())
 }
+
+#[test]
+fn mb06_uniportal_sso_navigation_only() {
+    let calls = Calls::default();
+    let mut client = Client::new(Box::new(Mock {
+        replies: VecDeque::from([
+            Response {
+                status: 200,
+                headers: "Set-Cookie: sso=shared; Domain=.huawei.com; Path=/; Secure\r\nSet-Cookie: private=local; Path=/; Secure".into(),
+                body: json!({"statusCode":0}),
+            },
+            redirect(302, "https://uniportal.huawei.com/example/sso/start?state=demo"),
+            redirect(302, "/example/sso/finish"),
+            redirect(302, "https://inner.welink.huawei.com/meetingroom/?code=demo"),
+            response(200, Value::Null),
+            response(200, Value::Null),
+            response(200, json!({"token":"demo-token"})),
+        ]),
+        calls: Rc::clone(&calls),
+    }), "sample".into(), "dummy".into());
+    assert_eq!(client.login(&|| false), Ok(()));
+    let sent = calls.borrow();
+    assert_eq!(sent.len(), 7);
+    assert_eq!(sent[2].0, "/example/sso/start");
+    assert_eq!(sent[3].0, "/example/sso/finish");
+    for (_, headers, body) in &sent[2..=3] {
+        assert!(body.is_null());
+        assert!(headers.contains("sso=shared"));
+        assert!(!headers.contains("private=local"));
+        assert!(!headers.contains("Authorization:"));
+        assert!(!headers.contains("x-xsrf-token:"));
+    }
+    assert_eq!(sent[5].0, "/sso/v3/auth/callbackCode/switch");
+    assert_eq!(sent[6].0, "/sso/v1/session/token");
+    for denied in [
+        "http://uniportal.huawei.com/",
+        "https://uniportal.huawei.com:444/",
+        "https://uniportal.huawei.com.evil.invalid/",
+        "https://user@uniportal.huawei.com/",
+        "https://other.huawei.com/",
+    ] {
+        assert!(url::Url::parse(denied).is_ok_and(|u| !api::allowed(&u)));
+    }
+}
