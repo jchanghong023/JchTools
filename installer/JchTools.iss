@@ -99,8 +99,8 @@ Name: "quicklaunchicon"; Description: "添加到快速启动栏"; GroupDescripti
 ; 升级控制器仅从本次 setup 解压到临时目录，不安装第二份 EXE。
 ; 独特名称防止 ExtractTemporaryFile 匹配到普通安装载荷中的 JchTools.exe。
 Source: "{#SourceDir}\JchTools.exe"; DestDir: "{tmp}"; DestName: "JchTools-maintenance.exe"; Flags: dontcopy
-; 同一退出脚本也供卸载器使用，放在稳定的安装根目录。
-Source: "close-installed-processes.ps1"; DestDir: "{app}"; Flags: ignoreversion
+; 退出脚本也随整包切换，卸载时从当前生效的程序目录读取。
+Source: "close-installed-processes.ps1"; DestDir: "{code:ProgramDir}"; Flags: ignoreversion
 ; 仅复制本次交付的基础成员；不清空 xberg，不覆盖用户配置或已下载音频资产。
 Source: "{#SourceDir}\*"; DestDir: "{code:ProgramDir}"; Excludes: "{#PayloadExclude}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; P-01/P-05：同路径覆盖 EXE 时，资源管理器可能继续使用旧图标。每次打包使用独立路径。
@@ -237,6 +237,8 @@ end;
 function OpenForReplacement(Name: String; Access, Share: Cardinal; Security: Integer;
   Disposition, Attributes: Cardinal; Template: Integer): Integer;
   external 'CreateFileW@kernel32.dll stdcall';
+function PayloadAttributes(Name: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 function ReleaseFileHandle(Handle: Integer): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
@@ -269,60 +271,7 @@ begin
     DeniedDirectory := Dir;
 end;
 
-function MissingPayloadDirectoryDenied(const Path: String): Boolean;
-var
-  Parent: String;
-begin
-  Result := False;
-  if DirExists(Path) then
-    Exit;
-  // 只检查第一个缺失目录的父目录；上层已经缺失时，其创建权限已先检查。
-  Parent := ExtractFileDir(Path);
-  if DirExists(Parent) then
-    Result := DirectoryDenied(Parent, True);
-end;
-
-// 从 [Files] 的源树生成预检，包括空目录，并与通配符条目一样跳过隐藏和排除项。
-#define PayloadHandle
-#define FoundEntry
-#define PayloadPrefix ""
-#sub EmitPayloadDirectoryCheck
-  #define private EntryName FindGetFileName(PayloadHandle)
-  #define private RelativeDir PayloadPrefix + EntryName
-  #if EntryName != "." && EntryName != ".." && EntryName != PayloadExclude && DirExists(AddBackslash(SourceDir) + RelativeDir)
-    if MissingPayloadDirectoryDenied(Root + '{#StringChange(RelativeDir, "'", "''")}') then Exit;
-    #define private ParentPrefix PayloadPrefix
-    #define private ParentHandle PayloadHandle
-    #expr PayloadPrefix = RelativeDir + "\"
-    #call EmitPayloadDirectoryChecks
-    #expr PayloadHandle = ParentHandle
-    #expr PayloadPrefix = ParentPrefix
-  #endif
-#endsub
-#sub EmitPayloadDirectoryChecks
-  #expr PayloadHandle = FindFirst(AddBackslash(SourceDir) + PayloadPrefix + "*", faAnyFile & ~faHidden)
-  #if PayloadHandle
-    #for {FoundEntry = 1; FoundEntry; FoundEntry = FindNext(PayloadHandle)} EmitPayloadDirectoryCheck
-    #call FindClose(PayloadHandle)
-  #endif
-#endsub
-
-function PayloadDirectoryDenied(const Dir: String): Boolean;
-var
-  Root: String;
-begin
-  Result := True;
-  if DirectoryDenied(Dir, False) then
-    Exit;
-  if DirExists(Dir) then
-  begin
-    Root := AddBackslash(Dir);
-    #call EmitPayloadDirectoryChecks
-  end;
-  Result := False;
-end;
-
-function CheckReplacement(const Path: String): String;
+function CheckFileAccess(const Path: String; Access: Cardinal): String;
 var
   Attempt, Handle, ErrorCode: Integer;
 begin
@@ -330,10 +279,12 @@ begin
   // CIM 可能看不到高权限进程，也无法发现其他程序持有的文件句柄。
   for Attempt := 0 to 20 do
   begin
-    Handle := OpenForReplacement(Path, WriteDataAndDelete, ShareAll, 0, OpenExisting, 0, 0);
+    Handle := OpenForReplacement(Path, Access, ShareAll, 0, OpenExisting, 0, 0);
     if Handle <> -1 then
     begin
       ReleaseFileHandle(Handle);
+      if Attempt > 0 then
+        Log(Format('文件已释放（重试 %d 次）：%s', [Attempt, Path]));
       Exit;
     end;
     ErrorCode := DLLGetLastError;
@@ -349,22 +300,118 @@ begin
   Result := Format('无法替换 %s（Windows %d：%s）', [Path, ErrorCode, SysErrorMessage(ErrorCode)]);
 end;
 
+function CheckPayloadFile(const Path: String): String;
+var
+  Attributes: Cardinal;
+begin
+  Result := '';
+  // Windows 可允许打开文件却拒绝 DeleteFile。只读、目录或链接均不原地覆盖。
+  Attributes := PayloadAttributes(Path);
+  if (Attributes <> $FFFFFFFF) and ((Attributes and $411) <> 0) then
+  begin
+    Result := Format('不可原地替换（属性 %d）：%s', [Attributes, Path]);
+    Exit;
+  end;
+  Result := CheckFileAccess(Path, WriteDataAndDelete);
+end;
+
+function CheckUninstallImage(const Path: String): String;
+var
+  Attributes: Cardinal;
+begin
+  // 只读旧映像无需写数据权限。仍检查删除共享，不能跳过占用检查。
+  Attributes := PayloadAttributes(Path);
+  if (Attributes <> $FFFFFFFF) and ((Attributes and $411) = 1) then
+    Result := CheckFileAccess(Path, $10000)
+  else
+    Result := CheckFileAccess(Path, WriteDataAndDelete);
+end;
+
+function CheckPayloadDirectory(const Path: String): String;
+var
+  Parent: String;
+begin
+  Result := '';
+  if DirExists(Path) then
+  begin
+    if (PayloadAttributes(Path) and $400) <> 0 then
+      Result := '不覆盖重解析目录：' + Path
+    else if DirectoryDenied(Path, False) then
+      Result := '无法写入 ' + DeniedDirectory;
+    Exit;
+  end;
+  if FileExists(Path) then
+  begin
+    Result := '安装目录被文件占用：' + Path;
+    Exit;
+  end;
+  Parent := ExtractFileDir(Path);
+  if DirExists(Parent) and DirectoryDenied(Parent, True) then
+    Result := '无法创建目录：' + Path;
+end;
+
+// 从 [Files] 的源树生成预检，包括空目录，并与通配符条目一样跳过隐藏和排除项。
+#define PayloadHandle
+#define FoundEntry
+#define PayloadPrefix ""
+#sub EmitPayloadCheck
+  #define private EntryName FindGetFileName(PayloadHandle)
+  #define private RelativeName PayloadPrefix + EntryName
+  #if EntryName != "." && EntryName != ".." && EntryName != PayloadExclude
+    #if DirExists(AddBackslash(SourceDir) + RelativeName)
+    Result := CheckPayloadDirectory(Root + '{#StringChange(RelativeName, "'", "''")}');
+    if Result <> '' then Exit;
+    #define private ParentPrefix PayloadPrefix
+    #define private ParentHandle PayloadHandle
+    #expr PayloadPrefix = RelativeName + "\"
+    #call EmitPayloadChecks
+    #expr PayloadHandle = ParentHandle
+    #expr PayloadPrefix = ParentPrefix
+    #else
+    Result := CheckPayloadFile(Root + '{#StringChange(RelativeName, "'", "''")}');
+    if Result <> '' then Exit;
+    #endif
+  #endif
+#endsub
+#sub EmitPayloadChecks
+  #expr PayloadHandle = FindFirst(AddBackslash(SourceDir) + PayloadPrefix + "*", faAnyFile & ~faHidden)
+  #if PayloadHandle
+    #for {FoundEntry = 1; FoundEntry; FoundEntry = FindNext(PayloadHandle)} EmitPayloadCheck
+    #call FindClose(PayloadHandle)
+  #endif
+#endsub
+
+// 按编译时的实际安装清单检查，不遍历用户下载的额外资产。
+function CheckProgramFiles(const Dir: String): String;
+var
+  Root: String;
+begin
+  Result := '';
+  if not DirExists(Dir) then
+    Exit;
+  if DirectoryDenied(Dir, False) then
+  begin
+    Result := '无法写入 ' + DeniedDirectory;
+    Exit;
+  end;
+  Root := AddBackslash(Dir);
+  Log('预检整包目标：' + Root);
+  #call EmitPayloadChecks
+  Result := CheckPayloadFile(Root + 'app-{#PackageSuffix}.ico');
+  if Result = '' then
+    Result := CheckPayloadFile(Root + 'close-installed-processes.ps1');
+  if Result = '' then
+    Result := CheckPayloadFile(Root + 'jchocr.exe');
+end;
+
 function SelectProgramDir: String;
 var
   Candidate: String;
 begin
   if KeepOldDirectory then
     Result := '旧客户端仍在运行，保留原目录。'
-  else if PayloadDirectoryDenied(ActiveDir) then
-    Result := '无法写入 ' + DeniedDirectory
   else
-    Result := CheckReplacement(ActiveDir + '\JchTools.exe');
-  if Result = '' then
-    Result := CheckReplacement(ActiveDir + '\snap-ocr-worker.exe');
-  if Result = '' then
-    Result := CheckReplacement(ActiveDir + '\xberg\xberg.exe');
-  if Result = '' then
-    Result := CheckReplacement(ActiveDir + '\jchocr.exe');
+    Result := CheckProgramFiles(ActiveDir);
   if Result = '' then
     Exit;
 
@@ -384,9 +431,11 @@ end;
 function PrepareCli(const CliPath: String): String;
 begin
   ReuseCli := False;
-  Result := CheckReplacement(CliPath);
-  if Result = '' then
+  if not FileExists(CliPath) then
+  begin
+    Result := CheckPayloadFile(CliPath);
     Exit;
+  end;
   // WindowsApps 是固定入口。只在逐字节内容一致时免写，绝不忽略版本差异。
   try
     ReuseCli := CompareText(GetSHA256OfFile(CliPath),
@@ -398,7 +447,9 @@ begin
   begin
     Log('WindowsApps 中的 OCR 命令与安装包一致，保留现有文件。');
     Result := '';
-  end;
+  end
+  else
+    Result := CheckPayloadFile(CliPath);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -453,7 +504,7 @@ begin
         Result := '管理员也无法写入此目录。请联系电脑管理员开放写入权限：' + DeniedDirectory;
     end
     else
-      Result := '本次更新未写入。请重启电脑后直接再次运行安装包。';
+      Result := '本次更新未写入。' + #13#10 + Result;
     Result := Result + #13#10'安装日志：' + ExpandConstant('{log}');
   end;
 end;
@@ -549,7 +600,7 @@ begin
   ActiveDir := PreviousProgramDir;
   InstallRoot := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
   Parameters := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-    ExpandConstant('{app}\close-installed-processes.ps1') + '" -Uninstall -InstallDirectory "' +
+    ActiveDir + '\close-installed-processes.ps1' + '" -Uninstall -InstallDirectory "' +
     InstallRoot + '" -ControllerPath "' + ActiveDir + '\JchTools.exe"';
   try
     if not ExecAndLogOutput(MaintenancePowerShell, Parameters, ExpandConstant('{app}'),
@@ -560,14 +611,14 @@ begin
     else
     begin
       // CIM 可能看不到高权限进程。不能把占用的安装镜像留到重启再删除。
-      Failure := CheckReplacement(ActiveDir + '\JchTools.exe');
+      Failure := CheckUninstallImage(ActiveDir + '\JchTools.exe');
       if Failure = '' then
-        Failure := CheckReplacement(ActiveDir + '\snap-ocr-worker.exe');
+        Failure := CheckUninstallImage(ActiveDir + '\snap-ocr-worker.exe');
       if (Failure = '') and (CompareText(ActiveDir, InstallRoot) <> 0) then
       begin
-        Failure := CheckReplacement(InstallRoot + '\JchTools.exe');
+        Failure := CheckUninstallImage(InstallRoot + '\JchTools.exe');
         if Failure = '' then
-          Failure := CheckReplacement(InstallRoot + '\snap-ocr-worker.exe');
+          Failure := CheckUninstallImage(InstallRoot + '\snap-ocr-worker.exe');
       end;
     end;
   except

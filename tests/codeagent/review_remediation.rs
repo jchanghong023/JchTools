@@ -980,3 +980,84 @@ fn review_remediation_p3_29_service_start_exits_while_maintenance_lock_is_held()
     wait_for_image_teardown(|| std::fs::write(&image, b"maintenance released image"));
     wait_for_image_teardown(|| std::fs::remove_file(&image));
 }
+
+#[test]
+fn p05_locked_nested_dll_switches_whole_install() {
+    if isolated_case("review_remediation::p05_locked_nested_dll_switches_whole_install") {
+        check_nested_dll_upgrade(false);
+    }
+}
+
+#[test]
+fn p05_readonly_nested_dll_switches_whole_install() {
+    if isolated_case("review_remediation::p05_readonly_nested_dll_switches_whole_install") {
+        check_nested_dll_upgrade(true);
+    }
+}
+
+fn check_nested_dll_upgrade(readonly: bool) {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (isolated, _) = Isolation::new();
+    let root = isolated.root.path();
+    let installer = ReviewRemediationInstaller::prepare(root);
+    let relative = "xberg/nested/engine.dll";
+    let payload = root.join("package").join(relative);
+    std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+    std::fs::write(&payload, b"old runtime").unwrap();
+    installer.build();
+    assert!(installer.install("initial.log").success());
+    let installed = root.join("installed");
+    let old = installed.join(relative);
+    let original = old.metadata().unwrap().permissions();
+    let held = if readonly {
+        let mut permissions = original.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&old, permissions).unwrap();
+        let error = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old)
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        None
+    } else {
+        Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1 | 2)
+                .open(&old)
+                .unwrap(),
+        )
+    };
+    std::fs::write(&payload, b"new runtime").unwrap();
+    installer.build();
+    assert!(installer.install("locked-dll.log").success());
+    assert_eq!(std::fs::read(&old).unwrap(), b"old runtime");
+    let active = std::fs::read_dir(&installed)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("秒启工具箱-update-")
+        })
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read(active.join(relative)).unwrap(),
+        b"new runtime"
+    );
+    for file in [
+        "JchTools.exe",
+        "snap-ocr-worker.exe",
+        "xberg/xberg.exe",
+        "close-installed-processes.ps1",
+    ] {
+        assert!(active.join(file).is_file(), "{file}");
+    }
+    drop(held);
+    if readonly {
+        std::fs::set_permissions(&old, original).unwrap();
+    }
+    assert!(installer.uninstall().success());
+}
