@@ -17,7 +17,20 @@ fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
     Err("W3 凭据仅支持 Windows".into())
 }
 
-const DB: &str = "无法读写会议预约状态，请检查用户目录";
+pub(crate) const DB: &str = "无法读写会议预约状态，请检查用户目录";
+#[cfg(test)]
+fn root() -> Result<PathBuf> {
+    thread_local! {
+        static DIR: std::io::Result<tempfile::TempDir> = tempfile::tempdir();
+    }
+    DIR.with(|dir| {
+        dir.as_ref()
+            .map(|d| d.path().to_owned())
+            .map_err(ToString::to_string)
+    })
+}
+
+#[cfg(not(test))]
 fn root() -> Result<PathBuf> {
     let root = jchtools_foundation::xberg_settings::state_dir()?;
     std::fs::create_dir_all(&root).map_err(|_| DB)?;
@@ -76,7 +89,7 @@ pub(crate) fn read(db: &Connection) -> Result<Task> {
         .map_err(|_| DB)?;
     match json {
         None => Ok(Task::default()),
-        Some(s) => serde_json::from_str(&s).map_err(|_| "预约状态损坏，请先在会议系统核对".into()),
+        Some(s) => serde_json::from_str(&s).map_err(|_| "预约状态损坏，无法读取任务".into()),
     }
 }
 pub(crate) fn modify<T>(f: impl FnOnce(&Connection, &mut Task) -> Result<T>) -> Result<T> {
@@ -97,7 +110,7 @@ pub(crate) fn transaction<T>(
     tx.commit().map_err(|_| DB)?;
     Ok(result)
 }
-fn identity(db: &Connection) -> Result<(String, String)> {
+pub(crate) fn identity(db: &Connection) -> Result<(String, String)> {
     db.query_row(
         "SELECT account,epoch FROM meeting_state WHERE id=1",
         [],
@@ -149,19 +162,20 @@ pub fn configure(pair: Option<(&str, &str)>) -> Result<()> {
     );
     let result = configure_inner(pair);
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
-    match &result {
-        Ok(()) => tracing::info!(
+    if result.is_ok() {
+        tracing::info!(
             event = "meeting_account_change_completed",
             action,
             elapsed_ms,
             "会议账号配置已写入"
-        ),
-        Err(_) => tracing::error!(
+        );
+    } else {
+        tracing::error!(
             event = "meeting_account_change_failed",
             action,
             elapsed_ms,
             "会议账号配置未写入"
-        ),
+        );
     }
     result
 }
@@ -176,29 +190,72 @@ fn configure_inner(pair: Option<(&str, &str)>) -> Result<()> {
         (String::new(), Vec::new())
     };
     modify(|db, t| {
-        request_stop(t);
+        let epoch = Uuid::new_v4().to_string();
+        let (old, version) = identity(db)?;
+        if t.phase.active() && t.phase != Phase::Stopping {
+            if t.account.is_empty() && t.epoch == version {
+                t.account = old;
+            }
+            if !name.is_empty() && t.account == name {
+                t.epoch.clone_from(&epoch);
+                t.auth_blocked = false;
+                t.message = "原账号凭据已更新".into();
+            } else {
+                t.epoch.clear();
+                t.message = "等待恢复原预约账号".into();
+            }
+            t.log(&t.message.clone());
+        }
         db.execute(
             "UPDATE meeting_state SET account=?1,secret=?2,epoch=?3 WHERE id=1",
-            params![name, bytes, Uuid::new_v4().to_string()],
+            params![name, bytes, epoch],
         )
         .map_err(|_| DB)?;
         Ok(())
     })
 }
 pub(crate) fn interrupted(t: &mut Task) {
-    if t.pending.is_some() {
-        t.finish(Phase::Review, "预约结果待核对 · 后台中断或结果未能保存");
-    } else {
-        t.finish(Phase::Failed, "后台已中断，未自动重新启动");
+    if t.phase == Phase::Stopping {
+        t.finish(Phase::Stopped, "已停止");
+    } else if now() >= t.start {
+        t.finish(Phase::Expired, "已到会议开始时间");
+    } else if t.phase != Phase::Waiting {
+        if t.room_id.is_empty() {
+            // 旧版只保存了“名称 (ID)”。
+            if let Some((_, suffix)) = t.room.rsplit_once(" (") {
+                t.room_id = suffix.trim_end_matches(')').into();
+            }
+        }
+        t.phase = Phase::Waiting;
+        t.next = now();
+        t.message = if t.pending.is_some() {
+            "正在恢复预约结果查询"
+        } else {
+            "正在恢复预约任务"
+        }
+        .into();
+        t.log(&t.message.clone());
     }
 }
 pub fn snapshot() -> Result<Task> {
     let t = read(&connect()?)?;
     if t.phase.active() && (t.launched == 0 || now().abs_diff(t.launched) > 15000) {
         let Some(_guard) = lease()? else { return Ok(t) };
-        return modify(|_, current| {
-            if current.id == t.id && current.phase.active() {
+        return modify(|db, current| {
+            if current.id == t.id && current.phase.active() && current.launched == t.launched {
                 interrupted(current);
+                if current.phase.active() {
+                    let (name, epoch) = identity(db)?;
+                    if current.account.is_empty() && current.epoch == epoch {
+                        current.account = name;
+                    }
+                    current.exe = std::env::current_exe().map_err(|_| DB)?;
+                    current.launched = now();
+                    if let Err(e) = spawn(current) {
+                        current.message = format!("{e}，稍后重试");
+                        current.log(&current.message.clone());
+                    }
+                }
             }
             Ok(current.clone())
         });
@@ -223,6 +280,7 @@ pub(crate) fn create(mut form: Form, at: i64, epoch: &str, name: &str) -> Result
         last: at,
         launched: at,
         epoch: epoch.into(),
+        account: name.into(),
         exe: std::env::current_exe().map_err(|_| DB)?,
         ..Task::default()
     };
@@ -239,29 +297,33 @@ pub fn start(form: Form, epoch: &str) -> Result<()> {
     let _guard = lease()?.ok_or("已有预约正在运行")?;
     let task = create(form, now(), epoch, &name)?;
     modify(|db, t| {
-        if t.phase.active() || t.phase == Phase::Review || t.pending.is_some() {
-            return Err("当前任务尚未结束或需要核对".into());
+        if t.phase.active() {
+            return Err("当前任务尚未结束".into());
         }
         if identity(db)?.1 != epoch {
             return Err("账号已变更，请重新填写".into());
         }
         *t = task;
-        let mut cmd = Command::new(&t.exe);
-        cmd.arg("--meeting-booking-service").arg(&t.id);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        // 进程必须等到事务提交并取得租约后才能读取本次任务。
-        tracing::info!(event="meeting_service_spawn_started", executable=%t.exe.display(), task_id=%t.id, argument="--meeting-booking-service", "启动会议预约后台");
-        let child = cmd.spawn().map_err(|e| {
-            tracing::error!(event="meeting_service_spawn_failed", task_id=%t.id, error_type=?e.kind(), error_code=e.raw_os_error(), "会议预约后台启动失败");
-            "无法启动会议预约后台"
-        })?;
-        tracing::info!(event="meeting_service_spawned", task_id=%t.id, peer_pid = child.id(), "会议预约后台进程已创建，等待事务提交和租约");
-        Ok(())
+        spawn(t)
     })
+}
+
+fn spawn(t: &Task) -> Result<()> {
+    let mut cmd = Command::new(&t.exe);
+    cmd.arg("--meeting-booking-service").arg(&t.id);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    // 进程必须等到事务提交并取得租约后才能读取本次任务。
+    tracing::info!(event="meeting_service_spawn_started", executable=%t.exe.display(), task_id=%t.id, argument="--meeting-booking-service", "启动会议预约后台");
+    let child = cmd.spawn().map_err(|e| {
+        tracing::error!(event="meeting_service_spawn_failed", task_id=%t.id, error_type=?e.kind(), error_code=e.raw_os_error(), "会议预约后台启动失败");
+        "无法启动会议预约后台"
+    })?;
+    tracing::info!(event="meeting_service_spawned", task_id=%t.id, peer_pid = child.id(), "会议预约后台进程已创建，等待事务提交和租约");
+    Ok(())
 }
 pub(crate) fn request_stop(t: &mut Task) {
     if t.phase.active() {
@@ -286,21 +348,12 @@ pub fn clear_logs(id: &str) -> Result<()> {
         Ok(())
     })
 }
-pub fn confirm(id: &str, success: bool) -> Result<()> {
-    modify(|_, t| {
-        if t.phase != Phase::Review || t.id != id {
-            return Err("请核对当前任务".into());
-        }
-        t.pending = None;
-        if success {
-            t.finish(Phase::Confirmed, "人工确认已订到");
-        } else {
-            t.finish(Phase::Rejected, "人工确认未订到");
-        }
-        Ok(())
-    })
-}
-pub(crate) fn running(id: &str) -> Result<bool> {
-    let t = read(&connect()?)?;
-    Ok(t.id == id && t.phase == Phase::Running && now() < t.start)
+pub(crate) fn running(id: &str, epoch: &str) -> Result<bool> {
+    let db = connect()?;
+    let t = read(&db)?;
+    Ok(t.id == id
+        && t.phase == Phase::Running
+        && now() < t.start
+        && t.epoch == epoch
+        && identity(&db)?.1 == epoch)
 }

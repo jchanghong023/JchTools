@@ -113,17 +113,11 @@ fn present(v: &Meeting<'_>, t: &Task, rev: &Revisions) {
     }
     v.set_active(t.phase.active());
     v.set_stopping(t.phase == Phase::Stopping);
-    v.set_review(t.phase == Phase::Review);
     if !v.get_fresh() {
         v.set_success(matches!(t.phase, Phase::Success | Phase::Confirmed));
         v.set_status(t.summary().into());
     }
-    if (changed || ended)
-        && !t.phase.active()
-        && v.get_specific()
-        && !v.get_review()
-        && !v.get_success()
-    {
+    if (changed || ended) && !t.phase.active() && v.get_specific() && !v.get_success() {
         v.set_error("重新启动前，请查询并重新勾选指定会议室".into());
     }
     let logs = t
@@ -322,7 +316,6 @@ fn command(ui: &AppWindow, rev: &Arc<Revisions>, action: &str) {
             ("start", Some(f)) => mb::start(f, &epoch),
             ("stop", _) => mb::stop(&id),
             ("erase", _) => mb::clear_logs(&id),
-            ("yes" | "no", _) => mb::confirm(&id, action == "yes"),
             _ => return,
         };
         let snapshot = read();
@@ -414,7 +407,7 @@ impl Observer {
                 v.set_querying(false);
                 reset(&v);
             }
-            "start" | "yes" | "no" | "erase" | "stop" => command(ui, &self.rev, action),
+            "start" | "erase" | "stop" => command(ui, &self.rev, action),
             _ => {}
         }
     }

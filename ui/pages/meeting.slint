@@ -34,7 +34,6 @@ export global Meeting {
     in-out property <bool> immediate: true;
     in-out property <bool> active;
     in-out property <bool> stopping;
-    in-out property <bool> review;
     in-out property <bool> success;
     in-out property <bool> pending;
     in-out property <string> status;
@@ -72,7 +71,7 @@ export component W3Settings inherits Surface {
             AppButton { text: "保存"; primary: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = false; Meeting.action("save"); } }
         }
         if Meeting.feedback != "": Muted { text: Meeting.feedback; wrap: char-wrap; }
-        if Meeting.active: Muted { text: "更换或清除凭据将停止当前预约。"; color: Design.warning-ink; }
+        if Meeting.active: Muted { text: "更换或清除凭据后，任务将等待原账号恢复。"; color: Design.warning-ink; }
     }
 }
 
@@ -97,7 +96,7 @@ export component MeetingPage inherits ScrollView {
     in property <int> confirm-kind;
     callback settings();
     private property <bool> ready: Meeting.loaded && !Meeting.pending;
-    private property <bool> editable: root.ready && !Meeting.active && !Meeting.review;
+    private property <bool> editable: root.ready && !Meeting.active;
     private property <bool> needs-account: Meeting.loaded && Meeting.saved == "";
     content-width: root.visible-width;
     VerticalLayout { width: min(root.visible-width, 980px); padding-right: 12px; padding-bottom: 8px; spacing: 12px;
@@ -138,7 +137,7 @@ export component MeetingPage inherits ScrollView {
                     Field { text <=> Meeting.topic; accessible-label: "会议主题"; enabled: root.confirm-kind == 0 && root.editable; placeholder-text: "选填，留空按日期和时段生成"; horizontal-stretch: 1; }
                     Check { text: "指定会议室"; checked <=> Meeting.specific; enabled: root.confirm-kind == 0 && root.editable; toggled => { Meeting.action("filter"); } }
                 }
-                if Meeting.specific && !Meeting.active && !Meeting.review: VerticalLayout { vertical-stretch: 0; spacing: 4px;
+                if Meeting.specific && !Meeting.active: VerticalLayout { vertical-stretch: 0; spacing: 4px;
                     Rectangle { height: 1px; background: Design.line-soft; }
                     HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
                         Check { text: "全选"; checked <=> Meeting.all-chosen; enabled: root.confirm-kind == 0 && root.editable && Meeting.rooms.length > 0 && !Meeting.querying;
@@ -194,15 +193,10 @@ export component MeetingPage inherits ScrollView {
                     AppButton { text: "停止"; width: 80px; enabled: root.confirm-kind == 0 && root.ready && Meeting.active && !Meeting.stopping; clicked => { Meeting.action("stop"); } }
                 }
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
-                    Label { text: Meeting.status; wrap: char-wrap; horizontal-stretch: 1; color: Meeting.success ? Design.success : Meeting.review ? Design.warning-ink : Design.ink; }
+                    Label { text: Meeting.status; wrap: char-wrap; horizontal-stretch: 1; color: Meeting.success ? Design.success : Design.ink; }
                     if root.editable && !Meeting.fresh && Meeting.task-id != "": AppButton { text: "新建预约"; small: true; enabled: root.confirm-kind == 0; clicked => { Meeting.action("new"); } }
                 }
                 if Meeting.error != "": Label { text: Meeting.error; wrap: char-wrap; color: Design.danger-ink; }
-                if Meeting.review: HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
-                    Label { text: "请先到会议系统核对，再标记结果"; horizontal-stretch: 1; wrap: word-wrap; }
-                    AppButton { text: "已订到"; enabled: root.confirm-kind == 0 && root.ready; clicked => { Meeting.action("yes"); } }
-                    AppButton { text: "未订到"; enabled: root.confirm-kind == 0 && root.ready; clicked => { Meeting.action("no"); } }
-                }
             }
         }
         VerticalLayout { spacing: 8px;

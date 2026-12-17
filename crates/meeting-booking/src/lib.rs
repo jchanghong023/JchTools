@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
-pub use store::{account, clear_logs, configure, confirm, snapshot, start, stop};
+pub use store::{account, clear_logs, configure, snapshot, start, stop};
 pub use worker::service;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -121,7 +121,10 @@ pub enum Phase {
 }
 impl Phase {
     pub fn active(self) -> bool {
-        matches!(self, Self::Waiting | Self::Running | Self::Stopping)
+        matches!(
+            self,
+            Self::Waiting | Self::Running | Self::Stopping | Self::Review
+        )
     }
 }
 
@@ -143,6 +146,12 @@ pub struct Task {
     pending: Option<String>,
     launched: i64,
     epoch: String,
+    #[serde(default)]
+    account: String,
+    #[serde(default)]
+    room_id: String,
+    #[serde(default)]
+    auth_blocked: bool,
     exe: std::path::PathBuf,
 }
 impl Task {
@@ -158,6 +167,7 @@ impl Task {
         self.logs.truncate(300);
     }
     fn finish(&mut self, phase: Phase, msg: &str) {
+        self.pending = None;
         self.phase = phase;
         self.next = 0;
         self.message = msg.into();

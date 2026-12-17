@@ -36,7 +36,7 @@ fn mb02_form_and_mb05_clock() -> Result<(), String> {
     assert_eq!(t.duration, 90);
     assert_eq!(super::time(t.next), "01/01 10:35:00");
     let boundary = t.next;
-    t.schedule(boundary + 2000, boundary + 362000);
+    t.schedule(boundary + 2000, boundary + 362_000);
     assert_eq!(super::time(t.next), "01/01 10:45:00");
     t.last = boundary;
     t.schedule(at, 0);
@@ -50,7 +50,7 @@ fn mb02_form_and_mb05_clock() -> Result<(), String> {
     t.schedule(at, 0);
     assert_eq!(super::time(t.next), "01/01 10:32:30");
     let mut f = sample();
-    f.selection = Some(Default::default());
+    f.selection = Some(std::collections::BTreeSet::default());
     assert!(f.prepare(at).is_err());
     f.selection = None;
     f.to = "14:30".into();
@@ -264,7 +264,8 @@ fn mb07_history_and_crash_recovery() -> Result<(), String> {
         assert_eq!(t.logs.len(), 300);
         assert!(t.logs[0].ends_with("第300条"));
         store::interrupted(t);
-        assert_eq!(t.phase, Phase::Review);
+        assert_eq!(t.phase, Phase::Stopped);
+        assert!(t.pending.is_none());
         assert_eq!(t.room, "A");
         Ok(())
     })
@@ -980,5 +981,247 @@ fn mb06_external_redirect_cannot_force_callback() {
         );
         assert_eq!(client.login(&|| false), Err(Error::Redirect));
         assert_eq!(calls.borrow().len(), 3);
+    }
+}
+
+fn running_task() -> Result<Task, String> {
+    let t = Task {
+        id: "test".into(),
+        phase: Phase::Running,
+        account: "sample".into(),
+        form: sample(),
+        start: super::now() + 3_600_000,
+        duration: 90,
+        rounds: 1,
+        ..Task::default()
+    };
+    store::modify(|db, current| {
+        db.execute("UPDATE meeting_state SET account='sample' WHERE id=1", [])
+            .map_err(|e| e.to_string())?;
+        *current = t.clone();
+        Ok(t)
+    })
+}
+fn two_rooms() -> Response {
+    response(
+        200,
+        json!({"rooms":[{"id":17,"displayName":"U8-A","capacity":10},{"id":18,"displayName":"U8-B","capacity":11}]}),
+    )
+}
+fn empty_page() -> Response {
+    response(200, json!({"totalSize":0,"spans":[]}))
+}
+
+#[test]
+fn mb04_mb07_two_empty_queries_then_next_room() -> Result<(), String> {
+    let t = running_task()?;
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            two_rooms(),
+            response(200, json!({"code":9876})),
+            empty_page(),
+            empty_page(),
+            response(200, json!({"code":0})),
+        ],
+        &calls,
+    );
+    let begin = std::time::Instant::now();
+    assert!(matches!(
+        super::worker::round(&mut client, &t)?,
+        super::worker::Outcome::Success
+    ));
+    assert!(begin.elapsed() >= std::time::Duration::from_secs(5));
+    let sent = calls.borrow();
+    assert_eq!(sent.len(), 10);
+    assert_eq!(sent[6].2["roomBookings"][0]["roomId"], 17);
+    for (path, headers, body) in &sent[7..9] {
+        assert_eq!(
+            path,
+            "/meetingroom/schedule/v1/bookings/-/roomBookings/-/spans:search"
+        );
+        assert!(headers.contains("Authorization: first"));
+        assert_eq!(
+            *body,
+            json!({"bookerId":"","bookerOrConvenerId":"sample","completeRoomBooking":true,
+            "queryAll":false,"searchKey":"","state":"to_attend","timeOrder":"asc","startTimeFrom":t.start/1000,"startTimeTo":t.start/1000+90*60-1})
+        );
+    }
+    assert_eq!(sent[9].2["roomBookings"][0]["roomId"], 18);
+    let saved = store::read(&store::connect()?)?;
+    assert_eq!(saved.phase, Phase::Success);
+    assert_eq!(saved.rounds, 1);
+    assert!(saved.pending.is_none());
+    assert!(saved.logs.iter().any(|line| line.contains("业务码 9876")));
+    Ok(())
+}
+
+#[test]
+fn mb07_delay_then_hit_never_resubmits() -> Result<(), String> {
+    let t = running_task()?;
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            two_rooms(),
+            response(500, Value::Null),
+            empty_page(),
+            response(200, json!({"spans":[{"id":"example"}],"totalSize":1})),
+        ],
+        &calls,
+    );
+    assert!(matches!(
+        super::worker::round(&mut client, &t)?,
+        super::worker::Outcome::Success
+    ));
+    assert_eq!(calls.borrow().len(), 9);
+    let saved = store::read(&store::connect()?)?;
+    assert_eq!(saved.room_id, "17");
+    assert_eq!(saved.phase, Phase::Success);
+    Ok(())
+}
+
+#[test]
+fn mb07_incomplete_page_keeps_pending_and_recovers_before_search() -> Result<(), String> {
+    let t = running_task()?;
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            two_rooms(),
+            response(202, json!({})),
+            response(200, json!({"totalSize":1,"spans":[]})),
+            response(429, Value::Null),
+            response(401, Value::Null),
+            response(200, json!({"token":"second"})),
+            response(
+                200,
+                json!({"totalSize":16,"spans":vec![json!({"roomId":18});15]}),
+            ),
+            response(
+                200,
+                json!({"totalSize":16,"spans":[{"roomId":"17","startTime":t.start/1000}]}),
+            ),
+        ],
+        &calls,
+    );
+    assert!(matches!(
+        super::worker::round(&mut client, &t)?,
+        super::worker::Outcome::Failed(Error::Protocol)
+    ));
+    let pending = store::read(&store::connect()?)?;
+    assert!(pending.pending.is_some());
+    assert!(
+        matches!(super::worker::round(&mut client,&pending)?,super::worker::Outcome::Later(until) if until>super::now())
+    );
+    assert_eq!(store::read(&store::connect()?)?.pending, pending.pending);
+    assert!(matches!(
+        super::worker::round(&mut client, &pending)?,
+        super::worker::Outcome::Success
+    ));
+    assert_eq!(
+        calls
+            .borrow()
+            .iter()
+            .filter(|(p, _, _)| p.ends_with("/bookings"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .borrow()
+            .iter()
+            .filter(|(p, _, _)| p.ends_with("rooms:search"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn mb07_legacy_and_cancelled_tasks() -> Result<(), String> {
+    let mut t = running_task()?;
+    t.phase = Phase::Review;
+    t.room = "U8 (17)".into();
+    t.pending = Some("previous".into());
+    store::interrupted(&mut t);
+    assert_eq!(t.phase, Phase::Waiting);
+    assert_eq!(t.room_id, "17");
+    assert_eq!(t.pending.as_deref(), Some("previous"));
+    let mut expired = t.clone();
+    expired.start = super::now();
+    store::interrupted(&mut expired);
+    assert_eq!(expired.phase, Phase::Expired);
+    store::request_stop(&mut t);
+    store::interrupted(&mut t);
+    assert_eq!(t.phase, Phase::Stopped);
+    assert!(t.pending.is_none());
+    Ok(())
+}
+
+#[test]
+fn mb06_spans_cannot_be_opened_as_login_redirect() {
+    let calls = Calls::default();
+    let mut client = Client::new(
+        Box::new(Mock {
+            replies: VecDeque::from([
+                response(200, json!({"statusCode":0})),
+                redirect(302, "https://inner.welink.huawei.com/meetingroom/schedule/v1/bookings/-/roomBookings/-/spans:search"),
+            ]),
+            calls: Rc::clone(&calls),
+        }),
+        "sample".into(), "dummy".into(),
+    );
+    assert_eq!(client.login(&|| false), Err(Error::Redirect));
+    assert!(client.login_blocked(Error::Redirect));
+    assert_eq!(calls.borrow().len(), 2);
+}
+
+#[test]
+fn mb07_stop_deadline_and_account_change_prevent_lookup() -> Result<(), String> {
+    for action in ["stop", "deadline", "credentials"] {
+        let mut t = running_task()?;
+        t.pending = Some("previous".into());
+        store::modify(|_, current| {
+            *current = t.clone();
+            Ok(())
+        })?;
+        match action {
+            "stop" => store::stop(&t.id)?,
+            "deadline" => store::modify(|_, current| {
+                current.start = super::now();
+                Ok(())
+            })?,
+            _ => store::configure(None)?,
+        }
+        let calls = Calls::default();
+        let mut client = session(vec![], &calls);
+        assert!(matches!(
+            super::worker::round(&mut client, &t)?,
+            super::worker::Outcome::Stop
+        ));
+        assert!(calls.borrow().is_empty());
+        let saved = store::read(&store::connect()?)?;
+        assert_eq!(saved.pending, t.pending);
+        if action == "credentials" {
+            assert_eq!(saved.phase, Phase::Running);
+            assert_eq!(saved.account, "sample");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mb07_invalid_query_is_neither_success_nor_miss() {
+    for body in [
+        json!({}),
+        json!({"spans":[],"totalSize":0,"code":11008}),
+        json!({"spans":[null],"totalSize":1}),
+        json!({"spans":[],"totalSize":0,"error":"失效"}),
+    ] {
+        let calls = Calls::default();
+        let mut client = session(vec![response(200, body)], &calls);
+        assert_eq!(
+            client.booked(&Task::default(), &|| false),
+            Err(Error::Protocol)
+        );
     }
 }

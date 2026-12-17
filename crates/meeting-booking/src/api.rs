@@ -10,6 +10,7 @@ const LOGIN: &str = "https://login.huawei.com/login1/rest/hwidcenter/login";
 const REDIRECT: &str = "https://login.inner.welink.huawei.com/sso/v1/loginenduser";
 const CALLBACK: &str = "https://login.inner.welink.huawei.com/sso/v3/auth/callbackCode/switch";
 const TOKEN: &str = "https://inner.welink.huawei.com/sso/v1/session/token";
+const SPANS: &str = "/meetingroom/schedule/v1/bookings/-/roomBookings/-/spans:search";
 const BOOK: &str = "https://inner.welink.huawei.com/meetingroom/schedule/v1/bookings";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +33,7 @@ impl Error {
             Self::Network => "暂时无法连接内网服务，请检查网络或代理",
             Self::Auth => "登录未通过，请检查 W3 账号、密码或额外验证要求",
             #[cfg(windows)]
-            Self::Certificate => "证书或安全连接验证失败，已停止",
+            Self::Certificate => "证书或安全连接验证失败",
             Self::Redirect => "登录跳转异常，请检查是否需要交互验证",
             Self::Protocol => "会议服务响应格式异常",
             Self::Cancelled => "操作已取消",
@@ -116,9 +117,13 @@ pub(crate) struct Client {
     user: String,
     password: String,
     token: String,
+    pub(crate) last_status: String,
     cookies: crate::cookies::SessionCookies,
 }
 pub(crate) fn open(user: String, password: String) -> crate::Result<Client> {
+    if user.trim().is_empty() || password.is_empty() {
+        return Err("请先配置 W3 账号和密码".into());
+    }
     #[cfg(windows)]
     let io = crate::windows::Http::new().map_err(Error::text)?;
     #[cfg(not(windows))]
@@ -182,7 +187,8 @@ fn navigation_denial(u: &Url) -> Option<&'static str> {
     if u.host_str() == Some("inner.welink.huawei.com")
         && matches!(
             u.path(),
-            "/meetingroom/schedule/v1/bookings"
+            SPANS
+                | "/meetingroom/schedule/v1/bookings"
                 | "/meetingroom/schedule/v1/rooms:search"
                 | "/sso/v1/session/token"
         )
@@ -246,7 +252,7 @@ pub(crate) fn classify(r: &Response) -> Booking {
             || "尚未开放预约".into(),
             |days| format!("尚未开放，最多提前 {days} 天"),
         )),
-        // 只接受脚本显式零码且无错误信号的终态。没有证据的缺码响应由用户核对。
+        // 只接受脚本显式零码且无错误信号的终态。缺码时自动查预约记录。
         Some(0)
             if matches!(r.status, 200 | 201)
                 && (b["code"].as_u64() == Some(0) || b["code"] == "0")
@@ -271,6 +277,7 @@ impl Client {
             user,
             password,
             token: String::new(),
+            last_status: String::new(),
             cookies: crate::cookies::SessionCookies::default(),
         }
     }
@@ -299,6 +306,7 @@ impl Client {
         request_id: &str,
         attempt: u32,
     ) -> Reply<Response> {
+        self.last_status.clear();
         let method = if body.is_some() { "POST" } else { "GET" };
         let target = u.origin().ascii_serialization();
         let route = match u.path() {
@@ -309,6 +317,7 @@ impl Client {
             | "/meetingroom"
             | "/sso/v1/session/token"
             | "/meetingroom/schedule/v1/rooms:search"
+            | SPANS
             | "/meetingroom/schedule/v1/bookings" => u.path(),
             _ => "redirect",
         };
@@ -326,6 +335,7 @@ impl Client {
                     && matches!(
                         u.path(),
                         "/meetingroom/schedule/v1/rooms:search"
+                            | SPANS
                             | "/meetingroom/schedule/v1/bookings"
                     )
             }
@@ -405,6 +415,10 @@ impl Client {
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "会议服务响应"
         );
+        self.last_status = match number(&r.body["code"]) {
+            Some(code) => format!("HTTP {} · 业务码 {code}", r.status),
+            None => format!("HTTP {}", r.status),
+        };
         for cookie in r.values("Set-Cookie") {
             self.cookies.receive(u, cookie);
         }
@@ -670,6 +684,77 @@ impl Client {
         }
         result
     }
+    // 只读查询可在认证恢复后重放一次。预约提交不走这条路径。
+    fn read_page(
+        &mut self,
+        url: &Url,
+        payload: Value,
+        cancel: &dyn Fn() -> bool,
+    ) -> Reply<Response> {
+        let request_id = jchtools_foundation::logging::new_operation_id();
+
+        let mut r = self.send_attempt(
+            url,
+            Some(payload.clone()),
+            Purpose::Business,
+            cancel,
+            &request_id,
+            1,
+        )?;
+        if matches!(r.status, 401 | 403) {
+            tracing::info!(
+                event = "meeting_search_retry",
+                status = r.status,
+                decision = "recover_then_retry",
+                "查询会话失效，恢复后重试"
+            );
+            self.recover(cancel)?;
+            r = self.send_attempt(
+                url,
+                Some(payload),
+                Purpose::Business,
+                cancel,
+                &request_id,
+                2,
+            )?;
+        }
+        Ok(r)
+    }
+
+    pub(crate) fn login_blocked(&self, error: Error) -> bool {
+        matches!(error, Error::Auth | Error::Expired)
+            || (self.token.is_empty() && matches!(error, Error::Redirect | Error::Protocol))
+    }
+
+    pub(crate) fn booked(&mut self, task: &crate::Task, cancel: &dyn Fn() -> bool) -> Reply<bool> {
+        if self.token.is_empty() {
+            self.login(cancel)?;
+        }
+        let start = task.start / 1000;
+        // 按开始时间查询原账号的目标时段，排除紧接本场结束时开始的下一场。
+        let last = start + task.duration * 60 - 1;
+        let payload = json!({"queryAll":false,"searchKey":"","state":"to_attend","timeOrder":"asc",
+            "bookerId":"","bookerOrConvenerId":self.user,"completeRoomBooking":true,
+            "startTimeFrom":start,"startTimeTo":last});
+        let mut offset = 0;
+        let mut total = None;
+        loop {
+            let url = parse(&format!(
+                "{BASE}{SPANS}?offset={offset}&limit=15&_t={}",
+                now()
+            ))?;
+            tracing::info!(event="meeting_spans_started",account=%self.user,task=%task.id,offset,start,"查询预约结果");
+            let response = self.read_page(&url, payload.clone(), cancel)?;
+            let page = spans_page(&response, offset, total, task);
+            tracing::info!(event="meeting_spans_result",status=response.status,business_code=?number(&response.body["code"]),offset,result=?page,"预约查询结果");
+            let (size, found) = page?;
+            if found || size.saturating_sub(offset) <= 15 {
+                return Ok(found);
+            }
+            total = Some(size);
+            offset += 15;
+        }
+    }
     fn search_inner(
         &mut self,
         key: &str,
@@ -685,33 +770,8 @@ impl Client {
                 "{BASE}/meetingroom/schedule/v1/rooms:search?offset={offset}&limit=30"
             ))?;
             let payload = json!({"displayName":key});
-            let request_id = jchtools_foundation::logging::new_operation_id();
             let _page = tracing::info_span!("search_page", offset, limit = 30).entered();
-            let mut r = self.send_attempt(
-                &url,
-                Some(payload.clone()),
-                Purpose::Business,
-                cancel,
-                &request_id,
-                1,
-            )?;
-            if matches!(r.status, 401 | 403) {
-                tracing::info!(
-                    event = "meeting_search_retry",
-                    status = r.status,
-                    decision = "recover_then_retry",
-                    "搜索会话失效，恢复后重试"
-                );
-                self.recover(cancel)?;
-                r = self.send_attempt(
-                    &url,
-                    Some(payload),
-                    Purpose::Business,
-                    cancel,
-                    &request_id,
-                    2,
-                )?;
-            }
+            let r = self.read_page(&url, payload, cancel)?;
             tracing::info!(event="meeting_search_response", status=r.status, business_code=?number(&r.body["code"]), "会议室搜索响应已分类");
             r.check()?;
             let list = r.body["rooms"].as_array().ok_or(Error::Protocol)?;
@@ -752,6 +812,73 @@ impl Client {
         }
         result
     }
+}
+
+fn spans_page(
+    r: &Response,
+    offset: u64,
+    expected: Option<u64>,
+    task: &crate::Task,
+) -> Reply<(u64, bool)> {
+    r.check()?;
+    let b = &r.body;
+    if r.status != 200
+        || b.get("code").is_some_and(|c| number(c) != Some(0))
+        || !b["error"].is_null()
+        || !b["errors"].is_null()
+        || !b["errorCode"].is_null()
+        || ["success", "ok"]
+            .iter()
+            .any(|k| b.get(*k).is_some_and(|v| v.as_bool() != Some(true)))
+    {
+        return Err(Error::Protocol);
+    }
+    let size = number(&b["totalSize"]).ok_or(Error::Protocol)?;
+    let spans = b["spans"].as_array().ok_or(Error::Protocol)?;
+    if expected.is_some_and(|n| n != size)
+        || size.checked_sub(offset).map(|n| n.min(15)) != Some(spans.len() as u64)
+    {
+        return Err(Error::Protocol);
+    }
+    for span in spans {
+        // 服务按账号、待参加状态和目标时段筛选。若记录还带有明细，排除显式冲突。
+        if !span.is_object() {
+            return Err(Error::Protocol);
+        }
+        if let Some(owner) = span.get("bookerOrConvenerId").and_then(Value::as_str) {
+            if !owner.eq_ignore_ascii_case(&task.account) {
+                continue;
+            }
+        }
+        if let Some(room) = span.get("roomId") {
+            let key = room
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| room.as_u64().map(|v| v.to_string()))
+                .ok_or(Error::Protocol)?;
+            if key != task.room_id {
+                continue;
+            }
+        }
+        let start = task.start / 1000;
+        let mut matches = true;
+        for (field, value) in [
+            ("startTime", start),
+            ("endTime", start + task.duration * 60),
+            ("length", task.duration),
+        ] {
+            if let Some(actual) = span.get(field) {
+                matches &= number(actual).ok_or(Error::Protocol)? == value.unsigned_abs();
+            }
+        }
+        if matches
+            && span["cancelled"] != true
+            && !matches!(span["state"].as_str(), Some("cancelled" | "canceled"))
+        {
+            return Ok((size, true));
+        }
+    }
+    Ok((size, false))
 }
 
 pub(crate) fn room(v: &Value, key: &str, min: u32) -> Option<Room> {
