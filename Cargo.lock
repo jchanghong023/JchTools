@@ -2650,7 +2650,6 @@ dependencies = [
  "image",
  "jchtools-foundation",
  "jchtools-xberg",
- "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -2804,10 +2803,13 @@ version = "0.3.1"
 dependencies = [
  "directories-next",
  "rusqlite",
+ "rustls",
  "tempfile",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "ureq",
+ "url",
  "windows-sys 0.101.0",
 ]
 

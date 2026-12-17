@@ -54,7 +54,9 @@ impl SystemProxy {
                 let Some((protocol, target)) = entry.trim().split_once('=') else {
                     continue;
                 };
-                let Some(endpoint) = normalize_host_port(target) else {
+                let Some(endpoint) =
+                    normalize_host_port(target, protocol.eq_ignore_ascii_case("socks"))
+                else {
                     continue;
                 };
                 match protocol.trim().to_ascii_lowercase().as_str() {
@@ -67,7 +69,7 @@ impl SystemProxy {
                 }
             }
         } else {
-            let Some(endpoint) = normalize_host_port(server) else {
+            let Some(endpoint) = normalize_host_port(server, false) else {
                 return SystemProxy::default();
             };
             proxy.http = Some(format!("http://{endpoint}"));
@@ -189,14 +191,26 @@ fn split_scheme_host(url: &str) -> Option<(String, String)> {
     }
 }
 
-/// `ProxyServer` 端点合法性检查：非空且不含路径分隔与空白即接受（端口缺省
-/// 由代理 scheme 默认值决定）。
-fn normalize_host_port(target: &str) -> Option<String> {
-    let target = target.trim();
-    if target.is_empty() || target.contains(['/', '\\', ' ', '\t']) {
+/// 兼容带协议前缀的手动代理。禁止把凭据、路径或不同传输协议拼入代理 URL。
+fn normalize_host_port(target: &str, socks: bool) -> Option<String> {
+    let raw = target.trim();
+    let authority = if let Some((scheme, rest)) = raw.split_once("://") {
+        if !scheme.eq_ignore_ascii_case(if socks { "socks5" } else { "http" }) {
+            return None;
+        }
+        rest.strip_suffix('/').unwrap_or(rest)
+    } else {
+        raw
+    };
+    if authority.is_empty()
+        || authority.contains(['/', '\\', '@', '?', '#', '%', ';'])
+        || authority
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return None;
     }
-    Some(target.to_string())
+    Some(authority.to_owned())
 }
 
 /// 解析 `ProxyOverride` 例外表；`<-loopback>` 是「不例外回环」的否定标记，
@@ -337,7 +351,12 @@ fn read_registry_dword(name: &str) -> Option<u32> {
         )
     };
     let result = (status == 0).then_some(value);
-    registry_result("value", status, started, result.map(|v| v.to_string()));
+    registry_result(
+        "value",
+        status,
+        started,
+        result.map(|v| v.to_string()).as_deref(),
+    );
     result
 }
 
@@ -373,7 +392,7 @@ fn read_registry_string(name: &str) -> Option<String> {
         status,
         "注册表值长度已返回"
     );
-    let mut buffer = vec![0_u16; (size as usize / 2).max(1)];
+    let mut buffer = vec![0_u16; (size as usize).div_ceil(2).max(1)];
     // SAFETY: buffer 按探测到的尺寸分配，足以容纳 REG_SZ 输出；size 与缓冲区
     // 配套（字节数），调用期间指针均有效。
     let status = unsafe {
@@ -414,17 +433,13 @@ fn read_registry_string(name: &str) -> Option<String> {
         "value",
         status,
         started,
-        Some(if value.is_empty() {
-            String::new()
-        } else {
-            summary
-        }),
+        Some(if value.is_empty() { "" } else { &summary }),
     );
     Some(value)
 }
 
 #[cfg(windows)]
-fn registry_result(stage: &str, status: u32, started: std::time::Instant, value: Option<String>) {
+fn registry_result(stage: &str, status: u32, started: std::time::Instant, value: Option<&str>) {
     let elapsed_ms = crate::logging::elapsed_ms(started);
     if matches!(status, 0 | 2 | 3) {
         tracing::info!(
@@ -468,6 +483,36 @@ fn wide_null(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::SystemProxy;
+
+    // P-09：带协议前缀和分区域配置仍须按系统例外选路。
+    #[test]
+    fn explicit_http_prefix_and_regional_endpoints_share_bypass_rules() {
+        for entry in [
+            "http://east.corp.example:8080",
+            "https=http://east.corp.example:8080/;http=west:3128",
+        ] {
+            let settings = SystemProxy::from_registry_values(
+                1,
+                Some(entry),
+                Some("*.corp.example;100.10*;<local>"),
+            );
+            assert_eq!(
+                settings
+                    .endpoint_for_url("https://maven.cnb.cool")
+                    .as_deref(),
+                Some("http://east.corp.example:8080")
+            );
+            assert_eq!(settings.endpoint_for_url("https://git.corp.example"), None);
+            assert_eq!(settings.endpoint_for_url("https://100.102.1.1"), None);
+        }
+        for invalid in [
+            "https://proxy:8080",
+            "http://proxy/path",
+            "user:password@proxy:8080",
+        ] {
+            assert!(!SystemProxy::from_registry_values(1, Some(invalid), None).is_enabled());
+        }
+    }
 
     // 覆盖 P-09：整体 ProxyServer 同时作为 http 与 https 出口；例外表命中则直连。
     #[test]

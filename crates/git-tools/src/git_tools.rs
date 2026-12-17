@@ -16,6 +16,7 @@ mod status;
 mod task;
 
 pub use command::find_git;
+pub use proxy::system_proxy_default;
 pub use shared::{backoff_duration, GitShared, BACKOFF_UNIT};
 pub use status::{
     inspect, middle_state, parse_status, status_changes, FileChange, MiddleState, RepoInfo,

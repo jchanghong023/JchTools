@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import shutil
 import stat
 import subprocess
@@ -16,6 +17,11 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts.windows_network import https_environment
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -328,6 +334,7 @@ def install_latest(gh: str, release: Release) -> None:
                 "--dir",
                 str(scratch),
             ],
+            env=https_environment("https://api.github.com", os.environ),
             check=True,
             timeout=600,
         )
@@ -389,7 +396,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="核验固定测试引擎，或准备官方最新发布")
     _ = parser.add_argument("--offline", action="store_true", help="只读校验本地引擎，不查询或下载发布")
     args = parser.parse_args(namespace=Arguments())
-    if sys.platform != "win32":
+    if platform.system() != "Windows":
         print("UNVERIFIED：真实 Xberg 测试仅支持 Windows")
         return 2
     if args.offline:
@@ -405,6 +412,7 @@ def main() -> int:
     try:
         response = subprocess.run(
             [gh, "api", f"repos/{REPOSITORY}/releases/latest"],
+            env=https_environment("https://api.github.com", os.environ),
             capture_output=True,
             encoding="utf-8",
             check=True,

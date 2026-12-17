@@ -9,6 +9,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use super::*;
+use jchtools_foundation::{
+    download_http::{failure_reason, proxy_connection_failed},
+    system_proxy::SystemProxy,
+};
+use ureq::Error;
 
 const TEST_BUDGET: Duration = Duration::from_secs(2);
 
@@ -85,7 +90,7 @@ fn failed_proxy_connect_falls_back_to_strict_tls() {
     });
     let result = get(
         &format!("https://{direct}/installer/test.exe"),
-        Some(&format!("http://{proxy}")),
+        &SystemProxy::from_registry_values(1, Some(&proxy.to_string()), None),
         TEST_BUDGET,
         &AtomicBool::new(false),
     );
@@ -108,7 +113,7 @@ fn invalid_certificate_through_proxy_does_not_attempt_direct_connection() {
     });
     let result = get(
         &format!("https://{target}/stable-index.json"),
-        Some(&format!("http://{proxy}")),
+        &SystemProxy::from_registry_values(1, Some(&proxy.to_string()), None),
         TEST_BUDGET,
         &AtomicBool::new(false),
     );
@@ -136,7 +141,7 @@ fn redirects_and_offline_connections_are_failures_not_release_candidates() {
     }
     let result = get(
         "https://127.0.0.1:0/",
-        None,
+        &SystemProxy::default(),
         TEST_BUDGET,
         &AtomicBool::new(false),
     );
@@ -154,7 +159,7 @@ fn failed_direct_retry_keeps_the_proxy_status() {
     });
     let result = get(
         "https://127.0.0.1:0/stable-index.json",
-        Some(&format!("http://{proxy}")),
+        &SystemProxy::from_registry_values(1, Some(&proxy.to_string()), None),
         TEST_BUDGET,
         &AtomicBool::new(false),
     );
@@ -169,7 +174,6 @@ fn failed_direct_retry_keeps_the_proxy_status() {
 // P-09 / P-16：当前区域可变，无需命令行环境变量，直连与代理均须校验系统信任链。
 #[test]
 fn update_uses_system_trust_with_and_without_a_gateway() {
-    use jchtools_foundation::system_proxy::SystemProxy;
     for server in ["east.corp.example:8080", "west.corp.example:3128"] {
         let settings = SystemProxy::from_registry_values(
             1,
@@ -181,16 +185,9 @@ fn update_uses_system_trust_with_and_without_a_gateway() {
             "https://host.corp.example/",
             "https://local/",
         ] {
-            let endpoint = settings.endpoint_for_url(target);
-            let client = agent(
-                endpoint
-                    .as_deref()
-                    .map(ureq::Proxy::new)
-                    .transpose()
-                    .unwrap(),
-                TEST_BUDGET,
-            );
-            let config = client.config();
+            let config = Download::new(target, &settings)
+                .config(super::settings(TEST_BUDGET))
+                .unwrap();
             if target == "https://maven.cnb.cool/" {
                 let proxy = config.proxy().unwrap();
                 assert_eq!(format!("{}:{}", proxy.host(), proxy.port()), server);

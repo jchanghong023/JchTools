@@ -6,6 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'windows-download.ps1')
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 if ($env:OS -ne 'Windows_NT') { throw 'This packaging helper requires Windows.' }
 if ($Version -notmatch '^\d{2}\.\d{2}$') { throw 'Invalid 7-Zip release version.' }
@@ -17,7 +18,7 @@ $headers = @{ 'User-Agent'='JchTools-Builder'; 'Accept'='application/vnd.github+
 if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
 $releaseUrl = "https://api.github.com/repos/ip7z/7zip/releases/tags/$Version"
 Write-Host "Reading official 7-Zip release $Version..."
-$release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers
+$release = Invoke-JchHttpsDownload -Uri $releaseUrl -Headers $headers
 function Get-VerifiedAsset([string]$Name) {
     $asset = @($release.assets | Where-Object { $_.name -ceq $Name })
     if ($asset.Count -ne 1) { throw "Official release asset is missing: $Name. No mirror fallback." }
@@ -32,7 +33,7 @@ function Get-VerifiedAsset([string]$Name) {
     $path = Join-Path $cache $Name
     if (-not (Test-Path -LiteralPath $path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
         Write-Host "Downloading $Name..."
-        Invoke-WebRequest -Uri $asset.browser_download_url -UseBasicParsing -OutFile "$path.download"
+        Invoke-JchHttpsDownload -Uri $asset.browser_download_url -Headers @{'User-Agent'='JchTools-Builder'} -OutFile "$path.download"
         if ((Get-FileHash -LiteralPath "$path.download" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw "SHA-256 mismatch: $Name" }
         Move-Item -LiteralPath "$path.download" -Destination $path -Force
     }

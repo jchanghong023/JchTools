@@ -120,8 +120,7 @@ pub(super) fn check(
     let proxy = system_proxy::read();
     check_with(dir, cancel, progress, APP_VERSION, |coordinate, budget| {
         let url = format!("{REPOSITORY}/{coordinate}");
-        let proxy = proxy.endpoint_for_url(&url);
-        network::get(&url, proxy.as_deref(), budget, cancel).map(ureq::Body::into_reader)
+        network::get(&url, &proxy, budget, cancel).map(ureq::Body::into_reader)
     })
 }
 
