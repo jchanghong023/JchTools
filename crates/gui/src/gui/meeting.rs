@@ -92,6 +92,7 @@ fn form(v: &Meeting<'_>) -> mb::Result<Form> {
 fn reset(v: &Meeting<'_>) {
     v.set_fresh(true);
     v.set_success(false);
+    v.set_immediate(false);
     v.set_specific(false);
     v.set_topic("".into());
     date(v, mb::tomorrow());
@@ -145,6 +146,31 @@ fn present(v: &Meeting<'_>, t: &Task, rev: &Revisions) {
     if v.get_logs().as_str() != logs {
         v.set_logs(logs.into());
     }
+}
+
+#[test]
+fn mb05_new_and_restored_booking() -> Result<(), String> {
+    super::gui_tests::with_gui(|app| {
+        let v = app.ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        let mut task = Task::default();
+        present(&v, &task, &rev);
+        assert!(!v.get_immediate());
+        task.id = "saved".into();
+        task.form.immediate = true;
+        task.phase = Phase::Running;
+        task.rounds = 1;
+        task.message = "已查房，计划提交 01/01 15:00:00.100".into();
+        present(&v, &task, &rev);
+        assert!(v.get_immediate());
+        assert!(v.get_status().contains("15:00:00.100 · 已尝试 1 轮"));
+        task.phase = Phase::Stopped;
+        task.message = "已停止".into();
+        present(&v, &task, &rev);
+        assert!(!v.get_status().contains("15:00"));
+        reset(&v);
+        assert!(!v.get_immediate());
+    })
 }
 
 type Snapshot = (String, String, Task);

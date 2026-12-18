@@ -91,7 +91,13 @@ fn wait(t: &Task, until: i64) -> Result<bool> {
         if left <= 0 {
             return Ok(true);
         }
-        sleep(POLL.min(Duration::from_millis(left.unsigned_abs())));
+        let delay = POLL.min(Duration::from_millis(left.unsigned_abs()));
+        #[cfg(test)]
+        if let Some(at) = crate::tests::CLOCK.get() {
+            crate::tests::CLOCK.set(Some(at + left.min(250)));
+            continue;
+        }
+        sleep(delay);
     }
 }
 
@@ -120,6 +126,8 @@ fn mark(t: &mut Task, room: &Room) -> Result<String> {
     t.room_id = room.key();
     t.room = format!("{} ({})", room.name, room.key());
     t.pending = Some(key.clone());
+    t.message = "正在预约".into();
+    t.next = 0;
     t.log(&format!("尝试预约 {}", room.name));
     Ok(key)
 }
@@ -232,6 +240,32 @@ fn verify(client: &mut Client, task: &Task, key: &str) -> Result<Outcome> {
     Ok(Outcome::Later(0))
 }
 
+// 登记前和交给传输层前均检查，避免回拨、休眠或本地写入延迟造成误发。
+fn submission_ready(t: &Task) -> Result<bool> {
+    loop {
+        if !may_request(t)? {
+            return Ok(false);
+        }
+        let at = now();
+        let period = t.form.period();
+        let target = if t.next != 0 {
+            if at >= t.next.saturating_add(period) {
+                return Ok(false);
+            }
+            t.target()
+        } else {
+            // 主动首轮或中断恢复：仅保护当前对齐边界。
+            at - (at - t.anchor).rem_euclid(period) + 100
+        };
+        if at >= target {
+            return Ok(true);
+        }
+        if !wait(t, target)? {
+            return Ok(false);
+        }
+    }
+}
+
 fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
     let chain = jchtools_foundation::logging::new_operation_id();
     let _scope =
@@ -242,7 +276,7 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
     let id = &t.id;
     let cancel = || !may_request(t).unwrap_or(false);
     loop {
-        if exit_paused() && !may_request(t)? {
+        if !submission_ready(t)? {
             return Ok(Outcome::Stop);
         }
         let Some(key) = change(id, |current| {
@@ -258,7 +292,21 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
         let _attempt =
             tracing::info_span!("submission", submission_id = %key, submission_attempt = attempt)
                 .entered();
-        let response = client.book(room, t, &cancel);
+        let response = client.book(room, t, &|| {
+            if !submission_ready(t).unwrap_or(false) {
+                return true;
+            }
+            let sent_at = now();
+            let target = (t.next != 0).then(|| t.target());
+            tracing::info!(
+                event = "meeting_submit_time",
+                target_ms = target,
+                sent_ms = sent_at,
+                delay_ms = target.map(|ms| sent_at - ms),
+                "发起预约提交"
+            );
+            false
+        });
         persist(id, |current| {
             if !client.last_status.is_empty() {
                 current.log(&format!("预约响应 · {}", client.last_status));
@@ -339,15 +387,31 @@ pub(crate) fn round(client: &mut Client, t: &Task) -> Result<Outcome> {
     if let Some(keys) = &t.form.selection {
         rooms.retain(|r| keys.contains(&r.key()));
     }
-    log(
-        id,
-        &format!("第 {} 轮，匹配 {} 间会议室", t.rounds, rooms.len()),
-    )?;
-    for room in rooms {
-        if !may_request(t)? {
-            return Ok(Outcome::Stop);
+    let ready = now();
+    tracing::info!(
+        event = "meeting_rooms_ready",
+        prepared_ms = ready,
+        candidates = rooms.len(),
+        "会议室筛选完成"
+    );
+    change(id, |current| {
+        if current.phase == Phase::Running && current.epoch == t.epoch {
+            current.log(&format!(
+                "第 {} 轮，匹配 {} 间会议室",
+                t.rounds,
+                rooms.len()
+            ));
+            if !rooms.is_empty() && t.next != 0 && ready < t.target() {
+                current.message = format!("已查房，计划提交 {}", t.target_text());
+            }
         }
+        Ok(())
+    })?;
+    for room in rooms {
         if room.limit.is_some_and(|m| t.duration.unsigned_abs() > m) {
+            if !may_request(t)? {
+                return Ok(Outcome::Stop);
+            }
             log(id, &format!("{} · 超过最长预约时长", room.name))?;
             continue;
         }
@@ -365,6 +429,32 @@ fn schedule(t: &mut Task, until: i64, reason: &str) {
         t.message = format!("{reason} · {}", t.message);
     }
     t.log(&t.message.clone());
+}
+
+pub(crate) fn begin(t: &mut Task, at: i64) -> bool {
+    if at < t.wake_at() || at >= t.start {
+        return false;
+    }
+    if t.pending.is_none() && !t.immediate() && at - t.next >= t.form.period().min(2000) {
+        t.schedule(at, 0);
+        return false;
+    }
+    if t.immediate() {
+        t.next = 0;
+    }
+    t.phase = Phase::Running;
+    // 预查失败或无房时，本轮边界也已经消费。
+    t.last = at.max(t.next).max(t.last);
+    t.rounds += 1;
+    t.message = if t.pending.is_some() {
+        "正在查询预约结果".into()
+    } else if t.next == 0 {
+        "正在查询会议室".into()
+    } else {
+        format!("正在查房，计划提交 {}", t.target_text())
+    };
+    t.log(&format!("第 {} 轮，{}", t.rounds, t.message));
+    true
 }
 
 fn run(id: &str) -> Result<bool> {
@@ -393,61 +483,43 @@ fn run(id: &str) -> Result<bool> {
             {
                 session = None;
             }
-            if task.phase == Phase::Waiting && at < task.next {
-                sleep(POLL.min(Duration::from_millis(
-                    (task.next.min(task.start) - at).unsigned_abs(),
-                )));
+            if task.phase == Phase::Running {
+                change(id, |t| {
+                    store::interrupted(t);
+                    Ok(())
+                })?;
                 continue;
             }
-            if session.is_none() {
-                match store::credentials(&epoch)
-                    .and_then(|(name, password)| api::open(name, password))
-                {
-                    Ok(client) => session = Some((epoch, client)),
-                    Err(e) => {
-                        change(id, |t| {
-                            if !stopped(t) && t.epoch == epoch {
-                                schedule(t, 0, &e);
-                            }
-                            Ok(())
-                        })?;
-                        continue;
-                    }
-                }
+            let wake = task.wake_at().min(task.start);
+            if at < wake {
+                sleep(POLL.min(Duration::from_millis((wake - at).unsigned_abs())));
+                continue;
             }
         }
         let Some(current) = change(id, |t| {
             if stopped(t) || t.epoch != task.epoch || exit_paused() {
                 return Ok(None);
             }
-            let at = now();
-            if at < t.next {
-                return Ok(None);
-            }
-            if t.pending.is_none()
-                && t.phase == Phase::Waiting
-                && at - t.next >= t.form.period().min(2000)
-                && !(t.rounds == 0 && t.form.immediate)
-            {
-                t.schedule(at, 0);
-                return Ok(None);
-            }
-            t.phase = Phase::Running;
-            t.last = at;
-            t.next = 0;
-            t.rounds += 1;
-            t.message = if t.pending.is_some() {
-                "正在查询预约结果"
-            } else {
-                "正在预约"
-            }
-            .into();
-            t.log(&format!("第 {} 轮，{}", t.rounds, t.message));
-            Ok(Some(t.clone()))
+            Ok(begin(t, now()).then(|| t.clone()))
         })?
         else {
             continue;
         };
+        if session.is_none() {
+            let epoch = &current.epoch;
+            match store::credentials(epoch).and_then(|(name, password)| api::open(name, password)) {
+                Ok(client) => session = Some((epoch.clone(), client)),
+                Err(e) => {
+                    change(id, |t| {
+                        if !stopped(t) && t.epoch == *epoch {
+                            schedule(t, 0, &e);
+                        }
+                        Ok(())
+                    })?;
+                    continue;
+                }
+            }
+        }
         let Some((_, client)) = &mut session else {
             continue;
         };

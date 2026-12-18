@@ -31,7 +31,7 @@ export global Meeting {
     in-out property <bool> querying;
     in-out property <string> interval: "5";
     in-out property <int> unit: 1;
-    in-out property <bool> immediate: true;
+    in-out property <bool> immediate;
     in-out property <bool> active;
     in-out property <bool> stopping;
     in-out property <bool> success;
@@ -193,6 +193,11 @@ export component MeetingPage inherits ScrollView {
                     AppButton { text: "停止"; width: 80px; enabled: root.confirm-kind == 0 && root.ready && Meeting.active && !Meeting.stopping; clicked => { Meeting.action("stop"); } }
                 }
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                    if root.editable && Meeting.immediate && !Meeting.success: Muted {
+                        text: "首轮不等下个定时点，可能提前提交。";
+                        wrap: char-wrap;
+                        color: Design.warning-ink;
+                    }
                     Label { text: Meeting.status; wrap: char-wrap; horizontal-stretch: 1; color: Meeting.success ? Design.success : Design.ink; }
                     if root.editable && !Meeting.fresh && Meeting.task-id != "": AppButton { text: "新建预约"; small: true; enabled: root.confirm-kind == 0; clicked => { Meeting.action("new"); } }
                 }

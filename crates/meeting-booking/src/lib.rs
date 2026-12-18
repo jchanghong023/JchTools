@@ -17,6 +17,10 @@ pub use worker::service;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub(crate) fn now() -> i64 {
+    #[cfg(test)]
+    if let Some(at) = tests::CLOCK.get() {
+        return at;
+    }
     Utc::now().timestamp_millis()
 }
 fn local(ms: i64) -> DateTime<Utc> {
@@ -143,6 +147,8 @@ pub struct Task {
     duration: i64,
     anchor: i64,
     last: i64,
+    #[serde(default)]
+    limited_until: i64,
     pending: Option<String>,
     launched: i64,
     epoch: String,
@@ -173,17 +179,44 @@ impl Task {
         self.message = msg.into();
         self.log(msg);
     }
+    fn immediate(&self) -> bool {
+        self.form.immediate && self.rounds == 0
+    }
+
+    fn target(&self) -> i64 {
+        self.next.saturating_add(100)
+    }
+
+    fn wake_at(&self) -> i64 {
+        if self.immediate() || self.pending.is_some() {
+            return self.next.max(self.limited_until);
+        }
+        if self.target() >= self.start {
+            return self.start;
+        }
+        (self.next - (self.form.period() / 2).min(5000)).max(self.limited_until)
+    }
+
+    fn target_text(&self) -> String {
+        local(self.target())
+            .format("%m/%d %H:%M:%S%.3f")
+            .to_string()
+    }
+
     fn schedule(&mut self, at: i64, until: i64) {
+        self.limited_until = until;
         let earliest = at.max(self.last).max(until.saturating_sub(1));
         let step = self.form.period();
         self.next = self
             .anchor
             .saturating_add(((earliest - self.anchor).div_euclid(step) + 1).saturating_mul(step));
         self.phase = Phase::Waiting;
-        self.message = if self.next >= self.start {
+        self.message = if self.pending.is_some() && self.next < self.start {
+            format!("下次核实 {}", time(self.next))
+        } else if self.target() >= self.start {
             "等待截止，会议开始前已无轮询时刻".into()
         } else {
-            format!("下次执行 {}", time(self.next))
+            format!("计划提交 {}", self.target_text())
         };
     }
     pub fn summary(&self) -> String {

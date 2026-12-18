@@ -226,14 +226,13 @@ pub(crate) fn interrupted(t: &mut Task) {
                 t.room_id = suffix.trim_end_matches(')').into();
             }
         }
-        t.phase = Phase::Waiting;
-        t.next = now();
-        t.message = if t.pending.is_some() {
-            "正在恢复预约结果查询"
+        if t.pending.is_some() {
+            t.phase = Phase::Waiting;
+            t.next = 0;
+            t.message = "正在恢复预约结果查询".into();
         } else {
-            "正在恢复预约任务"
+            t.schedule(now(), t.limited_until);
         }
-        .into();
         t.log(&t.message.clone());
     }
 }

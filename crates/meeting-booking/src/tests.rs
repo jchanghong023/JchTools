@@ -90,6 +90,11 @@ fn mb04_missing_code_does_not_imply_success() {
     }
 }
 
+thread_local! {
+    pub(super) static CLOCK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    static REQUEST_TIMES: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+}
+
 type Calls = Rc<RefCell<Vec<(String, String, Value)>>>;
 struct Mock {
     replies: VecDeque<Response>,
@@ -102,6 +107,9 @@ impl Transport for Mock {
         headers: &str,
         body: Option<&[u8]>,
     ) -> api::Reply<Response> {
+        if let Some(at) = CLOCK.get() {
+            REQUEST_TIMES.with_borrow_mut(|times| times.push(at));
+        }
         self.calls.borrow_mut().push((
             url.path().to_owned(),
             headers.to_owned(),
@@ -1002,6 +1010,214 @@ fn running_task() -> Result<Task, String> {
         Ok(t)
     })
 }
+
+// MB-05：北京时间 2030-01-01 15:00，固定时钟仅属于当前测试线程。
+const B: i64 = 1_893_481_200_000;
+
+#[test]
+fn mb05_log_distinguishes_target_from_late_submission() -> std::io::Result<()> {
+    if !capture_child("tests::mb05_log_distinguishes_target_from_late_submission")? {
+        return Ok(());
+    }
+    let log = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(std::sync::Mutex::new(log.reopen()?))
+        .finish();
+    let t = prepared(false).map_err(std::io::Error::other)?;
+    CLOCK.set(Some(B + 725));
+    let mut client = session(
+        vec![two_rooms(), response(200, json!({"code":0}))],
+        &Calls::default(),
+    );
+    tracing::subscriber::with_default(subscriber, || super::worker::round(&mut client, &t))
+        .map_err(std::io::Error::other)?;
+    let text = std::fs::read_to_string(log.path())?;
+    assert!(text.contains(&format!("prepared_ms={}", B + 725)));
+    let line = text
+        .lines()
+        .find(|s| s.contains("meeting_submit_time"))
+        .ok_or_else(|| std::io::Error::other("缺少预约提交时间"))?;
+    assert!(line.contains(&format!("target_ms={}", B + 100)));
+    assert!(line.contains(&format!("sent_ms={}", B + 725)));
+    assert!(line.contains("delay_ms=625"));
+    Ok(())
+}
+
+#[test]
+fn mb05_prepare_window_and_consumed_boundary() -> Result<(), String> {
+    let mut t = store::create(sample(), B - 6000, "", "sample")?;
+    assert_eq!(t.next, B);
+    assert!(t.summary().contains("15:00:00.100"));
+    assert!(!super::worker::begin(&mut t, B - 5001));
+    assert!(super::worker::begin(&mut t, B - 5000));
+    assert!(t.summary().contains("15:00:00.100"));
+    assert_eq!(t.rounds, 1);
+    t.schedule(B - 4000, 0);
+    assert_eq!(t.next, B + 300_000);
+    t.schedule(B, B + 299_500);
+    assert_eq!(t.wake_at(), B + 299_500);
+    assert!(!super::worker::begin(&mut t, B + 302_000));
+    assert_eq!(t.next, B + 600_000);
+    let mut short = sample();
+    short.interval = 1;
+    short.minutes = false;
+    let mut t = store::create(short, B - 200, "", "sample")?;
+    assert_eq!(t.wake_at(), B - 500);
+    assert!(super::worker::begin(&mut t, B - 200));
+    t.schedule(B - 600, 0);
+    assert_eq!(t.next, B + 1000);
+    t.start = t.target();
+    assert_eq!(t.wake_at(), t.start);
+    assert!(!super::worker::begin(&mut t, B + 1000));
+    store::request_stop(&mut t);
+    assert_eq!(t.next, 0);
+    assert!(!t.summary().contains("计划提交"));
+    Ok(())
+}
+
+fn prepared(immediate: bool) -> Result<Task, String> {
+    CLOCK.set(Some(B - 5000));
+    REQUEST_TIMES.with_borrow_mut(Vec::clear);
+    let mut form = sample();
+    form.immediate = immediate;
+    let mut t = store::create(form, B - 5000, "", "sample")?;
+    assert!(super::worker::begin(&mut t, super::now()));
+    store::modify(|db, current| {
+        db.execute(
+            "UPDATE meeting_state SET account='sample',epoch='' WHERE id=1",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        *current = t.clone();
+        Ok(t)
+    })
+}
+
+#[test]
+fn mb05_search_once_then_submit_at_first_allowed_millisecond() -> Result<(), String> {
+    for (immediate, offset, expected) in [
+        (false, -5000, 100),
+        (false, -1, 100),
+        (false, 0, 100),
+        (false, 99, 100),
+        (false, 100, 100),
+        (false, 725, 725),
+        (true, -800, -800),
+        (true, 0, 100),
+        (true, 99, 100),
+    ] {
+        let t = prepared(immediate)?;
+        CLOCK.set(Some(B + offset));
+        let calls = Calls::default();
+        let mut client = session(vec![two_rooms(), response(200, json!({"code":0}))], &calls);
+        assert!(matches!(
+            super::worker::round(&mut client, &t)?,
+            super::worker::Outcome::Success
+        ));
+        let sent = calls.borrow();
+        assert_eq!(sent.len(), 7);
+        assert!(sent[5].0.ends_with("rooms:search"));
+        assert_eq!(sent[6].2["roomBookings"][0]["roomId"], 17);
+        REQUEST_TIMES.with_borrow(|times| assert_eq!(times[5..], [B + offset, B + expected]));
+        assert_eq!(store::read(&store::connect()?)?.rounds, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn mb05_incomplete_empty_and_stale_candidates_never_submit() -> Result<(), String> {
+    let room = json!({"id":17,"displayName":"U8-A","capacity":10});
+    for (responses, offset, pages) in [
+        (vec![response(200, json!({"rooms":[]}))], -5000, 1),
+        (
+            vec![
+                response(200, json!({"rooms":vec![room;30],"totalSize":31})),
+                response(503, Value::Null),
+            ],
+            -5000,
+            2,
+        ),
+        (vec![two_rooms()], 300_000, 1),
+    ] {
+        let mut t = prepared(false)?;
+        CLOCK.set(Some(B + offset));
+        let calls = Calls::default();
+        let mut client = session(responses, &calls);
+        let _ = super::worker::round(&mut client, &t)?;
+        assert_eq!(calls.borrow().len(), 5 + pages);
+        assert!(calls
+            .borrow()
+            .iter()
+            .all(|(_, _, body)| body.get("roomBookings").is_none()));
+        t.schedule(super::now(), 0);
+        assert!(t.next > B);
+    }
+    Ok(())
+}
+
+#[test]
+fn mb05_registration_failure_and_cancel_prevent_submission() -> Result<(), String> {
+    for action in ["stop", "deadline", "account", "storage"] {
+        let t = prepared(false)?;
+        match action {
+            "stop" => store::stop(&t.id)?,
+            "deadline" => CLOCK.set(Some(t.start)),
+            "account" => store::configure(None)?,
+            _ => store::connect()?
+                .execute_batch(
+                    "CREATE TRIGGER reject_pending BEFORE UPDATE ON meeting_state
+                 WHEN json_extract(NEW.task,'$.pending') IS NOT NULL
+                 BEGIN SELECT RAISE(ABORT,'write failed'); END;",
+                )
+                .map_err(|e| e.to_string())?,
+        }
+        let calls = Calls::default();
+        let mut client = session(vec![two_rooms()], &calls);
+        let result = super::worker::round(&mut client, &t);
+        if action == "storage" {
+            assert_eq!(result.err().as_deref(), Some(store::DB));
+            assert_eq!(calls.borrow().len(), 6);
+        } else {
+            assert!(matches!(result?, super::worker::Outcome::Stop));
+            assert!(calls.borrow().is_empty());
+        }
+        assert!(store::read(&store::connect()?)?.pending.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn mb05_refresh_and_rate_limit_keep_original_budgets() -> Result<(), String> {
+    let t = prepared(false)?;
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            two_rooms(),
+            response(401, Value::Null),
+            response(200, json!({"token":"second"})),
+            response(429, Value::Null),
+            response(429, Value::Null),
+        ],
+        &calls,
+    );
+    assert!(
+        matches!(super::worker::round(&mut client,&t)?, super::worker::Outcome::Later(until) if until == B + 3100)
+    );
+    REQUEST_TIMES
+        .with_borrow(|times| assert_eq!(times[6..], [B + 100, B + 100, B + 100, B + 1600]));
+    assert_eq!(
+        calls
+            .borrow()
+            .iter()
+            .filter(|(_, _, body)| body.get("roomBookings").is_some())
+            .count(),
+        3
+    );
+    Ok(())
+}
+
 fn two_rooms() -> Response {
     response(
         200,
