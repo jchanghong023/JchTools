@@ -578,11 +578,11 @@ fn execute_move_at(job: &mut Job, action: &Action, source: &Path) -> Result<bool
         &action.reason,
         action.expected.as_ref().map_or(0, |snapshot| snapshot.size),
     )?;
-    tracing::info!(event = "organizer_move_started", source = %source.display(), target = %target.display(), "开始移动文件");
+    tracing::debug!(event = "organizer_move_started", source = %source.display(), target = %target.display(), "开始移动文件");
     let moved = fsutil::move_file_preserving_times(source, &target);
     match &moved {
         Ok(()) => {
-            tracing::info!(event = "organizer_move_completed", source = %source.display(), target = %target.display(), "文件移动完成")
+            tracing::debug!(event = "organizer_move_completed", source = %source.display(), target = %target.display(), "文件移动完成")
         }
         Err(error) => {
             tracing::error!(event = "organizer_move_failed", source = %source.display(), target = %target.display(), error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "文件移动失败")

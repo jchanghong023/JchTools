@@ -162,14 +162,26 @@ fn snap_pipe_exchange(
         .unwrap_or("other");
     let _request =
         tracing::info_span!("control", request_id = %operation_id, attempt = 1).entered();
-    tracing::info!(
-        event = "snap_control_request_started",
-        command,
-        pipe,
-        connect_timeout_ms = 2000,
-        read_timeout_ms = u64::try_from(read_timeout.as_millis()).unwrap_or(u64::MAX),
-        "截图控制请求开始"
-    );
+    // get-state 是监督线程每 500ms 的无变化心跳轮询，仅进 DEBUG；真实命令保留 INFO 逐请求证据。
+    if command == "get-state" {
+        tracing::debug!(
+            event = "snap_control_request_started",
+            command,
+            pipe,
+            connect_timeout_ms = 2000,
+            read_timeout_ms = u64::try_from(read_timeout.as_millis()).unwrap_or(u64::MAX),
+            "截图控制请求开始"
+        );
+    } else {
+        tracing::info!(
+            event = "snap_control_request_started",
+            command,
+            pipe,
+            connect_timeout_ms = 2000,
+            read_timeout_ms = u64::try_from(read_timeout.as_millis()).unwrap_or(u64::MAX),
+            "截图控制请求开始"
+        );
+    }
     let mut stage = "connect";
     let mut peer_pid = 0_u32;
     let mut connect_error_code = None;
@@ -264,16 +276,30 @@ fn snap_pipe_exchange(
     })();
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     match &result {
-        Ok(response) => tracing::info!(
-            event = "snap_control_request_completed",
-            command,
-            peer_pid,
-            elapsed_ms,
-            ok = response["ok"].as_bool(),
-            diagnostic_id_received = response["diagnostic_id"] == operation_id,
-            "截图控制请求完成"
-        ),
-        Err(_) if missing_snap_probe_pipe(command, stage, connect_error_code) => tracing::info!(
+        Ok(response) => {
+            if command == "get-state" {
+                tracing::debug!(
+                    event = "snap_control_request_completed",
+                    command,
+                    peer_pid,
+                    elapsed_ms,
+                    ok = response["ok"].as_bool(),
+                    diagnostic_id_received = response["diagnostic_id"] == operation_id,
+                    "截图控制请求完成"
+                );
+            } else {
+                tracing::info!(
+                    event = "snap_control_request_completed",
+                    command,
+                    peer_pid,
+                    elapsed_ms,
+                    ok = response["ok"].as_bool(),
+                    diagnostic_id_received = response["diagnostic_id"] == operation_id,
+                    "截图控制请求完成"
+                );
+            }
+        }
+        Err(_) if missing_snap_probe_pipe(command, stage, connect_error_code) => tracing::debug!(
             event = "snap_service_pipe_pending",
             command,
             stage,

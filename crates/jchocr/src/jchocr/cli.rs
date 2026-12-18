@@ -116,11 +116,11 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
         Input::File(path) => {
             let started = std::time::Instant::now();
             let operation_id = jchtools_foundation::logging::new_operation_id();
-            tracing::info!(component = "jchocr", event = "image_file_read_started", %operation_id, path = %path.display(), "读取本地图片");
+            tracing::debug!(component = "jchocr", event = "image_file_read_started", %operation_id, path = %path.display(), "读取本地图片");
             let result = std::fs::read(&path);
             match &result {
                 Ok(bytes) => {
-                    tracing::info!(component = "jchocr", event = "image_file_read_completed", %operation_id, path = %path.display(), bytes = bytes.len(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取完成");
+                    tracing::debug!(component = "jchocr", event = "image_file_read_completed", %operation_id, path = %path.display(), bytes = bytes.len(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取完成");
                 }
                 Err(error) => {
                     tracing::warn!(component = "jchocr", event = "image_file_read_failed", %operation_id, path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取失败");

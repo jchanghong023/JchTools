@@ -123,20 +123,27 @@ impl<'a> Download<'a> {
             let elapsed_ms = crate::logging::elapsed_ms(started);
             match result {
                 Ok(response) => {
-                    tracing::info!(
-                        event = "download_response_received",
-                        status = response.status().as_u16(),
-                        elapsed_ms,
-                        "收到下载响应"
-                    );
                     if let Some(cause) = first {
                         if !response.status().is_success() && !response.status().is_redirection() {
+                            tracing::error!(
+                                event = "download_response_received",
+                                stage = "response_status",
+                                http_status = response.status().as_u16(),
+                                elapsed_ms,
+                                "直连重试返回失败状态"
+                            );
                             return Err(format!(
                                 "代理连接失败（{cause}），直连返回 HTTP {}",
                                 response.status().as_u16()
                             ));
                         }
                     }
+                    tracing::info!(
+                        event = "download_response_received",
+                        status = response.status().as_u16(),
+                        elapsed_ms,
+                        "收到下载响应"
+                    );
                     return Ok(response);
                 }
                 Err(error) => {
@@ -227,7 +234,7 @@ impl<T: Transport> Connector<T> for HandshakeStage {
         }
         let started = std::time::Instant::now();
         let result = self.0.connect(details, chained);
-        tracing::info!(
+        tracing::debug!(
             event = "download_tls_finished",
             success = result.is_ok(),
             elapsed_ms = crate::logging::elapsed_ms(started),
@@ -278,7 +285,7 @@ impl<C: Connector> Connector for ConnectionStage<C> {
         } else {
             SetupStage::Socket
         };
-        tracing::info!(event = "download_connection_finished", stage = ?stage, success = result.is_ok(),
+        tracing::debug!(event = "download_connection_finished", stage = ?stage, success = result.is_ok(),
             elapsed_ms = crate::logging::elapsed_ms(started), "网络连接阶段结束");
         result.map_err(|error| {
             if matches!(error, Error::Io(_) | Error::Timeout(_)) {

@@ -61,7 +61,7 @@ pub fn environment_var(name: &str) -> Option<OsString> {
     let started = Instant::now();
     let request_id = new_operation_id();
     let _scope = tracing::info_span!("environment", operation_id = %request_id, %request_id, attempt = 1, variable = name, scope = "process").entered();
-    tracing::info!(event = "environment_read_started", "读取进程环境变量");
+    tracing::debug!(event = "environment_read_started", "读取进程环境变量");
     let result = std::env::var_os(name);
     let state = match &result {
         None => "missing",
@@ -69,7 +69,7 @@ pub fn environment_var(name: &str) -> Option<OsString> {
         Some(value) if value.to_str().is_none() => "non_unicode",
         Some(_) => "present",
     };
-    tracing::info!(
+    tracing::debug!(
         event = "environment_read_completed",
         state,
         value = result.as_ref().map(|v| visible_value(name, v)),
@@ -83,7 +83,7 @@ pub fn environment_var(name: &str) -> Option<OsString> {
 pub fn child_environment(command: &std::process::Command, request_id: &str) {
     for (key, value) in command.get_envs() {
         let name = key.to_string_lossy();
-        tracing::info!(event = "child_environment_configured", request_id, attempt = 1,
+        tracing::debug!(event = "child_environment_configured", request_id, attempt = 1,
             executable = %command.get_program().to_string_lossy(), scope = "child",
             variable = %name, action = if value.is_some() { "set" } else { "remove" },
             value = value.map(|v| visible_value(&name, v)), result = "configured",

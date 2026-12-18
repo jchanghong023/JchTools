@@ -91,7 +91,7 @@ impl SystemProxy {
         let started = std::time::Instant::now();
         let _scope = tracing::info_span!("proxy", operation_id = %request_id, %request_id, attempt = 1,
             target = %crate::logging::proxy_authority(url), source = "HKCU", auto_discovery = "not_used").entered();
-        tracing::info!(
+        tracing::debug!(
             event = "proxy_selection_started",
             enabled = self.is_enabled(),
             "选择手动代理"
@@ -324,7 +324,7 @@ const INTERNET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet 
 fn registry_scope(name: &str, kind: &str) -> tracing::span::EnteredSpan {
     let scope = tracing::info_span!("proxy_registry", request_id = %crate::logging::new_operation_id(),
         attempt = 1, root = "HKCU", subkey = INTERNET_KEY, view = "default", value_name = name, value_type = kind).entered();
-    tracing::info!(event = "registry_read_started", "读取系统代理设置");
+    tracing::debug!(event = "registry_read_started", "读取系统代理设置");
     scope
 }
 
@@ -386,7 +386,7 @@ fn read_registry_string(name: &str) -> Option<String> {
         registry_result("size", status, started, None);
         return None;
     }
-    tracing::info!(
+    tracing::debug!(
         event = "registry_size_received",
         size,
         status,
@@ -442,7 +442,7 @@ fn read_registry_string(name: &str) -> Option<String> {
 fn registry_result(stage: &str, status: u32, started: std::time::Instant, value: Option<&str>) {
     let elapsed_ms = crate::logging::elapsed_ms(started);
     if matches!(status, 0 | 2 | 3) {
-        tracing::info!(
+        tracing::debug!(
             event = "registry_read_completed",
             stage,
             status,

@@ -532,7 +532,7 @@ impl Drop for RegistryKey {
 
 fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult, CheckResult> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
-    tracing::info!(event = "codeagent_registry_update_requested", %operation_id, key = %subkey, value_name = VALUE_NAME, "请求更新注册表凭据");
+    tracing::debug!(event = "codeagent_registry_update_requested", %operation_id, key = %subkey, value_name = VALUE_NAME, "请求更新注册表凭据");
     let span = jchtools_foundation::logging::operation_span_with_id(
         "codeagent",
         "registry_update",
@@ -562,7 +562,7 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
                 std::ptr::null_mut(),
             )
         };
-        tracing::info!(
+        tracing::debug!(
             event = "codeagent_registry_stage",
             stage = "create_or_open",
             error_code = code,
@@ -588,7 +588,7 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
                 &raw mut size,
             )
         };
-        tracing::info!(
+        tracing::debug!(
             event = "codeagent_registry_stage",
             stage = "query_size",
             error_code = queried,
@@ -614,7 +614,7 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
                     &raw mut size,
                 )
             };
-            tracing::info!(
+            tracing::debug!(
                 event = "codeagent_registry_stage",
                 stage = "query_value",
                 error_code = code,
@@ -635,7 +635,7 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
         // SAFETY: UTF-16 REG_SZ 包含终止 NUL，size 为真实字节数。
         let code =
             unsafe { RegSetValueExW(key.0, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), size) };
-        tracing::info!(
+        tracing::debug!(
             event = "codeagent_registry_stage",
             stage = "set_value",
             error_code = code,
@@ -710,7 +710,7 @@ pub(crate) fn read_token() -> Result<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     let (_, registry) = locations()?;
     let operation_id = jchtools_foundation::logging::new_operation_id();
-    tracing::info!(event = "codeagent_registry_read_requested", %operation_id, key = %registry, value_name = VALUE_NAME, "请求读取注册表凭据");
+    tracing::debug!(event = "codeagent_registry_read_requested", %operation_id, key = %registry, value_name = VALUE_NAME, "请求读取注册表凭据");
     let registry = wide(&registry);
     let name = wide(VALUE_NAME);
     let mut size = 0;
@@ -749,7 +749,7 @@ pub(crate) fn read_token() -> Result<String> {
     }
     let result =
         String::from_utf16(&value[..size as usize / 2 - 1]).map_err(|_| "本机凭据格式无效".into());
-    tracing::info!(event = "codeagent_registry_read_completed", %operation_id, success = result.is_ok(), size, "注册表凭据读取结束");
+    tracing::debug!(event = "codeagent_registry_read_completed", %operation_id, success = result.is_ok(), size, "注册表凭据读取结束");
     result
 }
 
@@ -765,12 +765,12 @@ fn synchronize(after_read: impl FnOnce()) -> CheckResult {
     let result = (|| {
         let (source, registry) = locations().map_err(|_| CheckResult::ReadFailed)?;
         let started = Instant::now();
-        tracing::info!(event = "codeagent_source_read_requested", path = %source.display(), "读取凭据来源文件");
+        tracing::debug!(event = "codeagent_source_read_requested", path = %source.display(), "读取凭据来源文件");
         let bytes = std::fs::read(&source).map_err(|error| {
             tracing::warn!(event = "codeagent_source_read_failed", path = %source.display(), error_kind = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = started.elapsed().as_millis() as u64, "读取凭据来源文件失败");
             CheckResult::ReadFailed
         })?;
-        tracing::info!(event = "codeagent_source_read_completed", path = %source.display(), bytes = bytes.len(), elapsed_ms = started.elapsed().as_millis() as u64, "凭据来源文件读取完成");
+        tracing::debug!(event = "codeagent_source_read_completed", path = %source.display(), bytes = bytes.len(), elapsed_ms = started.elapsed().as_millis() as u64, "凭据来源文件读取完成");
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| CheckResult::DecodeFailed)?;
         let encoded = value
@@ -779,11 +779,11 @@ fn synchronize(after_read: impl FnOnce()) -> CheckResult {
             .and_then(serde_json::Value::as_str)
             .ok_or(CheckResult::DecodeFailed)?;
         let decrypt_started = Instant::now();
-        tracing::info!(event = "codeagent_decrypt_requested", path = %source.display(), "开始解码和解密凭据");
+        tracing::debug!(event = "codeagent_decrypt_requested", path = %source.display(), "开始解码和解密凭据");
         let token = decode_base64(encoded).and_then(|bytes| decrypt_token(&bytes)).inspect_err(|result| {
             tracing::warn!(event = "codeagent_decrypt_failed", path = %source.display(), ?result, elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解码或解密失败");
         })?;
-        tracing::info!(event = "codeagent_decrypt_completed", path = %source.display(), elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解密完成");
+        tracing::debug!(event = "codeagent_decrypt_completed", path = %source.display(), elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解密完成");
         after_read();
         update_registry(&registry, &token)
     })()

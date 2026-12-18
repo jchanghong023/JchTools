@@ -1,7 +1,7 @@
 use super::appender::{
     open_diagnostics, summarize_record, DeferredWriter, Guard, ObservedWriter, RetentionWait,
 };
-use super::format::{header, quoted, DiagnosticEvent, DiagnosticFields};
+use super::format::{finish_record, header, quoted, DiagnosticEvent, DiagnosticFields};
 use super::{elapsed_ms, report_stderr, safe_error, RECORD_LIMIT};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
@@ -17,10 +17,10 @@ const GUI_QUEUE_LINES: usize = 1024;
 
 pub(super) fn selected_level(value: Option<&str>) -> LevelFilter {
     match value.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("debug") => LevelFilter::DEBUG,
+        Some(value) if value.eq_ignore_ascii_case("info") => LevelFilter::INFO,
         Some(value) if value.eq_ignore_ascii_case("warning") => LevelFilter::WARN,
         Some(value) if value.eq_ignore_ascii_case("error") => LevelFilter::ERROR,
-        _ => LevelFilter::INFO,
+        _ => LevelFilter::DEBUG,
     }
 }
 
@@ -40,7 +40,7 @@ fn log_level_source(configured: &Result<String, std::env::VarError>, level: Leve
         }
         Ok(_) => "invalid",
     };
-    tracing::info!(event = "log_level_selected", variable = "JCH_LOG_LEVEL", scope = "process", state,
+    tracing::debug!(event = "log_level_selected", variable = "JCH_LOG_LEVEL", scope = "process", state,
         effective = %level, "已应用本次进程日志级别");
 }
 
@@ -109,7 +109,7 @@ pub fn init(state_dir: &Path) -> Option<Guard> {
     let started = Instant::now();
     let (appender, removed, fallback_error) =
         open_diagnostics(Some(state_dir), RetentionWait::Blocking)?;
-    let file_path = appender.path.clone();
+    let directory = appender.directory.clone();
     let (writer, worker) = tracing_appender::non_blocking(ObservedWriter::new(appender));
     let workers = vec![worker];
     #[cfg(feature = "perf-tracing")]
@@ -124,14 +124,14 @@ pub fn init(state_dir: &Path) -> Option<Guard> {
     let configured = std::env::var("JCH_LOG_LEVEL");
     let level = selected_level(configured.as_deref().ok());
     install_subscriber(
-        writer,
+        BoundedRecords(writer),
         dropped.clone(),
         level,
         #[cfg(feature = "perf-tracing")]
         perf_writer,
     )?;
     let mode = build_mode();
-    tracing::info!(component = "logging", event = "application_started", application = "JchTools", role = detect_role(), version = env!("CARGO_PKG_VERSION"), log_file = %file_path.display(), %level, mode, debug_assertions = cfg!(debug_assertions), elapsed_ms = elapsed_ms(started), "应用诊断日志已启动");
+    tracing::info!(component = "logging", event = "application_started", application = "JchTools", role = detect_role(), version = env!("CARGO_PKG_VERSION"), log_directory = %directory.display(), %level, mode, debug_assertions = cfg!(debug_assertions), elapsed_ms = elapsed_ms(started), "应用诊断日志已启动");
     log_level_source(&configured, level);
     if let Some(error) = fallback_error {
         tracing::warn!(component = "logging", event = "diagnostic_directory_fallback", stage = "primary", error_type = ?error.kind(), error_code = error.raw_os_error(), "主日志目录不可写，已使用用户级备用目录");
@@ -238,11 +238,11 @@ impl MakeWriter<'_> for BoundedRecords {
 
 impl io::Write for BoundedRecords {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() <= RECORD_LIMIT {
+        if bytes.len() <= RECORD_LIMIT + 1 {
             return self.0.write(bytes);
         }
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-            if line.len() > RECORD_LIMIT {
+            if line.len() > RECORD_LIMIT + 1 {
                 self.0.write_all(summarize_record(line)?.as_bytes())?;
             } else {
                 self.0.write_all(line)?;
@@ -273,7 +273,7 @@ impl GuiStartup {
             );
             let _ = write!(
                 started_record,
-                " application=\"JchTools\" role=\"gui\" version=\"{}\" level=\"{level}\" mode=\"{}\" debug_assertions={} elapsed_ms={} message=\"应用诊断日志已启动\" log_file=",
+                " application=\"JchTools\" role=\"gui\" version=\"{}\" level=\"{level}\" mode=\"{}\" debug_assertions={} elapsed_ms={} message=\"应用诊断日志已启动\" log_directory=",
                 env!("CARGO_PKG_VERSION"),
                 build_mode(),
                 cfg!(debug_assertions),
@@ -289,9 +289,9 @@ impl GuiStartup {
         if !self.started_record.is_empty() {
             let _ = quoted(
                 &mut Writer::new(&mut self.started_record),
-                &safe_error(&appender.path.to_string_lossy()),
+                &safe_error(&appender.directory.to_string_lossy()),
             );
-            self.started_record.push('\n');
+            let _ = finish_record(&mut Writer::new(&mut self.started_record));
         }
         if let Some(error) = fallback_error.filter(|_| level >= LevelFilter::WARN) {
             let _ = header(
@@ -309,7 +309,8 @@ impl GuiStartup {
                 let _ = write!(self.started_record, " error_code={code}");
             }
             self.started_record
-                .push_str(" message=\"主日志目录暂不可用，已使用用户级备用目录\"\n");
+                .push_str(" message=\"主日志目录暂不可用，已使用用户级备用目录\"");
+            let _ = finish_record(&mut Writer::new(&mut self.started_record));
         }
         if removed > 0 && level >= LevelFilter::INFO {
             let _ = header(
@@ -318,10 +319,11 @@ impl GuiStartup {
                 "logging",
                 "diagnostic_retention_completed",
             );
-            let _ = writeln!(
+            let _ = write!(
                 self.started_record,
                 " removed_count={removed} failed_count=0 message=\"诊断日志保留期清理完成\"",
             );
+            let _ = finish_record(&mut Writer::new(&mut self.started_record));
         }
         let mut writer = ObservedWriter::new(appender);
         let _ = writer.write_all(self.started_record.as_bytes());
@@ -381,8 +383,36 @@ impl Drop for FlushOnDrop {
 }
 
 fn detect_role() -> &'static str {
-    let executable = std::env::current_exe().ok();
-    role_for_process(executable.as_deref(), std::env::args_os().nth(1).as_deref())
+    static ROLE: LazyLock<&str> = LazyLock::new(|| {
+        let executable = std::env::current_exe().ok();
+        role_for_process(executable.as_deref(), std::env::args_os().nth(1).as_deref())
+    });
+    *ROLE
+}
+
+pub(super) fn service_name() -> &'static str {
+    static NAME: LazyLock<String> = LazyLock::new(|| {
+        std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or_else(
+                || "未知进程".to_owned(),
+                |name| name.to_string_lossy().replace(['[', ']', '\r', '\n'], "_"),
+            )
+    });
+    match detect_role() {
+        "gui" => "主界面",
+        "codeagent-service" => "CodeAgent 服务",
+        "xberg-broker" => "Xberg 代理",
+        "snap-ocr-service" => "截图服务",
+        "snap-ocr-worker" => "截图工作进程",
+        "jchocr" => "jchocr",
+        "meeting-booking-service" => "会议预约服务",
+        "scheduled-tasks-service" => "定时任务服务",
+        "system-pressure-service" => "系统压力服务",
+        _ => &NAME,
+    }
 }
 
 pub(super) fn role_for_process(
@@ -391,20 +421,25 @@ pub(super) fn role_for_process(
 ) -> &'static str {
     let role = role_for_mode(mode);
     // jchocr 也会以内部代理模式重启自身；明确的后台角色优先于程序名。
-    if role == "gui"
-        && executable
-            .and_then(Path::file_stem)
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("jchocr"))
+    if role != "gui" {
+        return role;
+    }
+    match executable
+        .and_then(Path::file_stem)
+        .and_then(std::ffi::OsStr::to_str)
     {
-        "jchocr"
-    } else {
-        role
+        Some(name) if name.eq_ignore_ascii_case("jchocr") => "jchocr",
+        Some(name) if name.eq_ignore_ascii_case("snap-ocr-worker") => "snap-ocr-worker",
+        Some(name) if name.eq_ignore_ascii_case("JchTools") => "gui",
+        _ => "unknown",
     }
 }
 
 pub(super) fn role_for_mode(mode: Option<&std::ffi::OsStr>) -> &'static str {
     match mode {
+        Some(flag) if flag == "--meeting-booking-service" => "meeting-booking-service",
+        Some(flag) if flag == "--scheduled-tasks-service" => "scheduled-tasks-service",
+        Some(flag) if flag == "--system-pressure-service" => "system-pressure-service",
         Some(flag) if flag == std::ffi::OsStr::new("--codeagent-service") => "codeagent-service",
         Some(flag) if flag == std::ffi::OsStr::new("--xberg-broker") => "xberg-broker",
         Some(flag)

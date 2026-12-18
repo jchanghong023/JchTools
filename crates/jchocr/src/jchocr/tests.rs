@@ -373,7 +373,7 @@ mod review_network {
         });
     }
 
-    // P-10 / O-34 / O-36：默认 INFO 日志必须留下实际 HTTP 失败状态、阶段和尝试，
+    // P-10 / O-34 / O-36：显式 INFO 阈值下，错误日志必须留下实际 HTTP 失败状态、阶段和尝试，
     // URL 凭据、路径、query、响应正文和图像标记均不得入盘；不需要任何模型。
     #[test]
     fn review_f44_http_failures_log_safe_status_stage_and_attempt() {
@@ -433,9 +433,15 @@ mod review_network {
                 urls.push(url);
             }
             drop(logging_guard);
-            let logs = std::fs::read_dir(root.join("state/logs")).unwrap()
-                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-                .collect::<Vec<_>>().join("\n");
+            let read_level = |name: &str| {
+                std::fs::read_to_string(root.join("state/logs").join(name)).unwrap_or_default()
+            };
+            let logs = ["debug.log", "info.log", "warn.log", "error.log"]
+                .iter()
+                .map(|name| read_level(name))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let errors = read_level("error.log");
             for secret in [
                 "review-user", "review-password", "private-image.png", "review-secret",
                 "private-response-body", "image-base64-sensitive",
@@ -446,11 +452,11 @@ mod review_network {
                 assert!(!logs.contains(&url));
             }
             for status in [403, 404, 500] {
-                let line = logs.lines().find(|line| {
+                let line = errors.lines().find(|line| {
                     line.split_ascii_whitespace().any(|field| {
                         field == format!("status={status}") || field == format!("http_status={status}")
                     })
-                }).unwrap_or_else(|| panic!("default logs lack HTTP {status} failure:\n{logs}"));
+                }).unwrap_or_else(|| panic!("error log lacks HTTP {status} failure:\n{errors}"));
                 assert!(line.contains("stage="), "HTTP failure must identify its stage: {line}");
                 assert!(
                     line.split_ascii_whitespace().any(|field| field == "attempt=1"),
@@ -458,12 +464,14 @@ mod review_network {
                 );
                 assert!(line.contains("operation_id="), "HTTP failure must retain correlation: {line}");
             }
-            let retried = logs.lines().find(|line| {
+            let retried = errors.lines().find(|line| {
                 line.split_ascii_whitespace().any(|field| field == "http_status=500")
                     && line.split_ascii_whitespace().any(|field| field == "attempt=2")
             }).expect("direct retry HTTP failure must log the actual second attempt");
             assert!(retried.contains("stage="));
-            assert!(retried.contains("route=direct") || retried.contains("route=\"direct\""));
+            assert!(retried.split_ascii_whitespace().any(|field| {
+                field.strip_prefix("route=").is_some_and(|route| route.trim_matches('"') == "direct_fallback")
+            }), "重试必须是代理失败后的直连：{retried}");
             assert!(retried.contains("operation_id="));
         });
     }

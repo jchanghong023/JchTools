@@ -141,7 +141,7 @@ pub(super) fn system_dark() -> bool {
             &raw mut size,
         )
     };
-    tracing::info!(
+    tracing::debug!(
         component = "system_theme",
         event = "theme_registry_read",
         root = "HKCU",

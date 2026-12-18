@@ -51,7 +51,7 @@ pub(super) fn windows_client() -> Result<Arc<ClientConfig>, ConnectFault> {
     enumerate(windows_sys::core::w!("ROOT"), |cert| {
         let _ = roots.add(cert);
     });
-    tracing::info!(
+    tracing::debug!(
         component = "codeagent",
         event = "codeagent_tls_roots",
         count = roots.len(),

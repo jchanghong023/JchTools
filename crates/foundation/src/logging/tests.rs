@@ -262,12 +262,24 @@ fn warns_and_errors_reach_disk_file() {
     }
     let temp = workspace();
     let guard = init(temp.path()).unwrap();
+    tracing::debug!(event = "probe_debug", "p10-debug-marker");
+    tracing::info!(event = "probe_info", "p10-info-marker");
     tracing::warn!(event = "probe_warning", "p10-warn-marker");
     tracing::error!(event = "probe_error", path = "probe", "p10-error-marker");
     drop(guard);
-    let found = contents(&temp.path().join(LOG_DIR));
-    assert!(found.contains("p10-warn-marker") && found.contains("p10-error-marker"));
-    assert!(found.contains("level=ERROR"));
+    let directory = temp.path().join(LOG_DIR);
+    assert_eq!(directory.read_dir().unwrap().count(), 4);
+    for level in ["debug", "info", "warn", "error"] {
+        let found = std::fs::read_to_string(directory.join(format!("{level}.log"))).unwrap();
+        assert!(found.contains(&format!("p10-{level}-marker")));
+        let prefix = format!(
+            " [{}] [{}] thread_id=",
+            service_name(),
+            level.to_uppercase()
+        );
+        assert!(found.lines().all(|line| line[27..].starts_with(&prefix)));
+        assert_eq!(found.matches("-marker").count(), 1);
+    }
 }
 
 // P-10：真实 tracing 的主 EXE target 必须在默认级别落盘，放行不能扩大到第三方正文。
@@ -333,7 +345,7 @@ fn review_f35_main_binary_error_target_reaches_disk_without_credentials() {
         .lines()
         .find(|line| line.contains("event=review_f35_application_failed"))
         .expect("主 EXE target=JchTools 的 ERROR 不能在过滤器处静默丢失");
-    assert!(failure.contains("level=ERROR") && failure.contains("exit_code=1"));
+    assert!(failure.contains("[ERROR]") && failure.contains("exit_code=1"));
     assert!(
         failure.contains("stage=\"serve\"") && failure.contains("error_type=\"broker_failure\"")
     );
@@ -401,16 +413,12 @@ fn disk_records_are_single_line_correlated_and_redacted() {
     let directory = temp.path().join(LOG_DIR);
     let text = contents(&directory);
     for line in text.lines() {
-        assert!(line.starts_with("timestamp="), "裸续行：{line}");
-        let timestamp = line
-            .split_whitespace()
-            .next()
-            .unwrap()
-            .trim_start_matches("timestamp=");
+        let timestamp = line.split_whitespace().next().unwrap();
         assert!(timestamp.ends_with('Z') && timestamp.split('.').nth(1).unwrap().len() >= 4);
-        assert!(line.contains(&format!("pid={}", std::process::id())));
+        assert!(!line.contains(" pid="));
+        assert!(line.ends_with(&format!(" run_id={:016x}", diagnostic_run_id())));
         assert!(
-            line.contains(" level=")
+            line.contains(&format!(" [{}] [", service_name()))
                 && line.contains(" thread_id=")
                 && line.contains(" component=")
                 && line.contains(" event=")
@@ -452,7 +460,7 @@ fn disk_records_are_single_line_correlated_and_redacted() {
     assert!(text.contains("https://example.invalid/a"));
 }
 
-/// 覆盖 P-10：默认 INFO 配置必须记录设置操作开始、成功终态和耗时。
+/// 覆盖 P-10：显式 INFO 配置必须记录设置操作开始、成功终态和耗时。
 #[test]
 fn settings_operations_are_observable_at_default_info_level() {
     if !in_child("logging::tests::settings_operations_are_observable_at_default_info_level") {
@@ -491,8 +499,8 @@ fn settings_operations_are_observable_at_default_info_level() {
             .split_whitespace()
             .find(|field| field.starts_with("operation_id="))
             .unwrap();
-        assert!(started.contains("level=INFO"));
-        assert!(completed.contains("level=INFO"));
+        assert!(started.contains("[INFO]"));
+        assert!(completed.contains("[INFO]"));
         assert!(completed.contains("elapsed_ms="));
         assert!(completed.contains(correlation));
     }
@@ -608,6 +616,9 @@ fn warning_threshold_preserves_operation_correlation() {
 fn internal_process_roles_are_identified() {
     use std::ffi::OsStr;
     for (flag, expected) in [
+        ("--meeting-booking-service", "meeting-booking-service"),
+        ("--scheduled-tasks-service", "scheduled-tasks-service"),
+        ("--system-pressure-service", "system-pressure-service"),
         ("--codeagent-service", "codeagent-service"),
         ("--xberg-broker", "xberg-broker"),
         ("--service", "snap-ocr-service"),
@@ -638,7 +649,11 @@ fn cli_process_role_uses_executable_identity_and_preserves_broker_mode() {
         role_for_process(Some(Path::new("JchTools.exe")), None),
         "gui"
     );
-    assert_eq!(role_for_process(None, None), "gui");
+    assert_eq!(role_for_process(None, None), "unknown");
+    assert_eq!(
+        role_for_process(Some(Path::new("snap-ocr-worker.exe")), None),
+        "snap-ocr-worker"
+    );
 }
 
 /// 覆盖 P-10：启动记录的构建模式不能误用进程角色。
@@ -693,14 +708,14 @@ fn safe_helpers_bound_diagnostic_data() {
     assert_ne!(new_operation_id(), new_operation_id());
 }
 
-/// 覆盖 P-10：配置阈值接受大小写和首尾空白，非法值回到 INFO。
+/// 覆盖 P-10：配置阈值接受大小写和首尾空白，非法值回到 DEBUG。
 #[test]
 fn log_level_selection_accepts_supported_values_and_defaults() {
     use tracing::level_filters::LevelFilter;
     for (input, expected) in [
-        (None, LevelFilter::INFO),
-        (Some(""), LevelFilter::INFO),
-        (Some(" trace "), LevelFilter::INFO),
+        (None, LevelFilter::DEBUG),
+        (Some(""), LevelFilter::DEBUG),
+        (Some(" trace "), LevelFilter::DEBUG),
         (Some(" DeBuG \t"), LevelFilter::DEBUG),
         (Some("INFO"), LevelFilter::INFO),
         (Some(" Warning "), LevelFilter::WARN),
@@ -730,67 +745,141 @@ fn same_pid_history_is_never_reopened_by_a_new_appender() {
         std::fs::write(path, b"previous-process-record\n").unwrap();
     }
     let (mut appender, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
-    appender.write_all(b"new-process-record\n").unwrap();
-    appender.flush().unwrap();
+    let record = info_record("new-process-record", 0);
+    appender.append(1, record.as_bytes()).unwrap();
     for path in &history {
         assert_eq!(std::fs::read(path).unwrap(), b"previous-process-record\n");
-        assert_ne!(&appender.path, path);
     }
     assert_eq!(
-        std::fs::read(&appender.path).unwrap(),
-        b"new-process-record\n"
+        std::fs::read_to_string(directory.join("info.log")).unwrap(),
+        record
     );
 }
 
-/// 覆盖 P-10：同一进程重新创建 appender 也必须保留各 writer 的独立文件。
+fn info_record(event: &str, size: usize) -> String {
+    let mut text = String::new();
+    super::format::header(
+        &mut Writer::new(&mut text),
+        tracing::Level::INFO,
+        "测试",
+        event,
+    )
+    .unwrap();
+    text.remove(0);
+    if size != 0 {
+        let padding = size - text.len() - 25;
+        text.push_str(&"诊".repeat(padding / 3));
+        text.push_str(&"a".repeat(padding % 3));
+    }
+    super::format::finish_record(&mut Writer::new(&mut text)).unwrap();
+    text
+}
+
+/// P-10：沿用历史用例名；重启复用分级文件，旧版分段不再续写。
 #[test]
 fn reinitialized_appenders_never_share_existing_files() {
     let temp = workspace();
     let directory = temp.path().join(LOG_DIR);
     let (mut first, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
-    first.write_all(b"first-writer-record\n").unwrap();
-    first.flush().unwrap();
+    let one = info_record("first", 0);
+    let two = info_record("second", 0);
+    first.append(1, one.as_bytes()).unwrap();
     let (mut second, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
-    second.write_all(b"second-writer-record\n").unwrap();
-    second.flush().unwrap();
-    assert_ne!(first.path, second.path);
-    first.write_all(b"first-writer-still-active\n").unwrap();
-    first.flush().unwrap();
+    second.append(1, two.as_bytes()).unwrap();
+    first.append(1, one.as_bytes()).unwrap();
     assert_eq!(
-        std::fs::read(&first.path).unwrap(),
-        b"first-writer-record\nfirst-writer-still-active\n"
+        std::fs::read_to_string(directory.join("info.log")).unwrap(),
+        format!("{one}{two}{one}")
     );
-    assert_eq!(
-        std::fs::read(&second.path).unwrap(),
-        b"second-writer-record\n"
-    );
+    assert_eq!(directory.read_dir().unwrap().count(), 4);
 }
 
-/// 覆盖 P-10：轮转目标已被其他 writer 占用时必须跳过，不能追加旧字节。
+/// P-10：两个真实进程在同一满额文件上启动，压缩和追加必须串行且可按实例还原。
+#[test]
+fn shared_file_rollover_keeps_concurrent_process_records() {
+    const ROOT: &str = "JCH_LOG_TEST_CONCURRENT_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let guard = init(Path::new(&root)).unwrap();
+        for sequence in 0..32 {
+            tracing::info!(event = "parallel_probe", sequence, "并发写入");
+        }
+        drop(guard);
+        return;
+    }
+    let temp = workspace();
+    let directory = temp.path().join(LOG_DIR);
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("info.log");
+    let record = info_record("history", RECORD_LIMIT);
+    std::fs::write(&path, record.repeat(FILE_LIMIT as usize / RECORD_LIMIT)).unwrap();
+    let spawn = || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::tests::shared_file_rollover_keeps_concurrent_process_records",
+            ])
+            .env(ROOT, temp.path())
+            .env_remove("JCH_LOG_LEVEL")
+            .spawn()
+            .unwrap()
+    };
+    let children = [spawn(), spawn()];
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(saved.len() <= FILE_LIMIT as usize && saved.starts_with(&record));
+    let mut instances = std::collections::HashMap::new();
+    for line in saved.lines().filter(|l| l.contains("event=parallel_probe")) {
+        let id = line.rsplit_once(" run_id=").unwrap().1;
+        let next = instances.entry(id).or_insert(0);
+        assert!(line.contains(&format!("sequence={next} ")));
+        *next += 1;
+    }
+    assert_eq!(instances.len(), 2);
+    assert!(instances.values().all(|count| *count == 32));
+    assert_eq!(directory.read_dir().unwrap().count(), 4);
+}
+
+/// P-10：按记录时间清理，即使文件今天仍有写入，也不保留过期行。
+#[test]
+fn dated_records_expire_without_splitting_at_midnight() {
+    let temp = workspace();
+    let directory = temp.path().join(LOG_DIR);
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("info.log");
+    let mut expired = info_record("expired", 0);
+    expired.replace_range(..10, "2000-01-01");
+    let mut yesterday = info_record("previous_day", 0);
+    yesterday.replace_range(
+        ..10,
+        &(time::OffsetDateTime::now_utc() - Duration::from_secs(86400))
+            .date()
+            .to_string(),
+    );
+    let recent = info_record("recent", 0);
+    std::fs::write(&path, format!("{expired}{yesterday}{recent}")).unwrap();
+    drop(open_appender(&directory, RetentionWait::Blocking).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("{yesterday}{recent}")
+    );
+    assert_eq!(directory.read_dir().unwrap().count(), 4);
+}
+
+/// P-10：同名文件被其他程序占用时不能覆盖或追加。
 #[test]
 fn rotation_skips_files_reserved_by_other_writers() {
     let temp = workspace();
     let directory = temp.path().join(LOG_DIR);
     let (mut appender, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
-    let record = format!("{}\n", "x".repeat(RECORD_LIMIT - 1));
-    for _ in 0..FILE_LIMIT / RECORD_LIMIT as u64 {
-        appender.write_all(record.as_bytes()).unwrap();
-    }
-    appender.flush().unwrap();
-    let filename = appender.path.file_name().unwrap().to_str().unwrap();
-    let suffix = if appender.segment == 0 {
-        ".log".to_owned()
-    } else {
-        format!(".{}.log", appender.segment)
-    };
-    let prefix = filename.strip_suffix(&suffix).unwrap();
-    let occupied = directory.join(format!("{prefix}.{}.log", appender.segment + 1));
+    let occupied = directory.join("info.log");
     std::fs::write(&occupied, b"other-writer-record\n").unwrap();
-    appender.write_all(b"rotated-record\n").unwrap();
-    appender.flush().unwrap();
+    assert!(appender
+        .append(1, info_record("new", 0).as_bytes())
+        .is_err());
+    assert!(open_appender(&directory, RetentionWait::Blocking).is_err());
     assert_eq!(std::fs::read(&occupied).unwrap(), b"other-writer-record\n");
-    assert_ne!(appender.path, occupied);
-    assert_eq!(std::fs::read(&appender.path).unwrap(), b"rotated-record\n");
 }
 
 /// 覆盖 P-10：新旧精确归属均参与保留期，近似名称与未知文件不受影响。
@@ -845,26 +934,27 @@ fn bounded_sink_rotates_before_overflow_and_limits_owned_history() {
     let (mut appender, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
     let unowned = directory.join("jchtools.2026-01-01.123.log.gz");
     std::fs::write(&unowned, b"unowned compressed history").unwrap();
-    let record = format!("{}aaa\n", "诊".repeat((RECORD_LIMIT - 4) / 3));
+    let record = info_record("retained", RECORD_LIMIT);
     assert_eq!(record.len(), RECORD_LIMIT);
-    for _ in 0..(FILE_COUNT_LIMIT + 2) * 16 {
-        appender.write_all(record.as_bytes()).unwrap();
+    let path = directory.join("info.log");
+    let final_record = info_record("final-observable-record", 0);
+    for excess in [0, 1] {
+        std::fs::write(&path, []).unwrap();
+        for _ in 1..FILE_LIMIT / RECORD_LIMIT as u64 {
+            appender.append(1, record.as_bytes()).unwrap();
+        }
+        let fill = info_record("fill", RECORD_LIMIT - final_record.len() + excess);
+        appender.append(1, fill.as_bytes()).unwrap();
+        appender.append(1, final_record.as_bytes()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.len() == FILE_LIMIT as usize, excess == 0);
+        assert!(saved.len() <= FILE_LIMIT as usize);
+        assert!(saved.starts_with(&record) && saved.ends_with(&final_record));
+        assert!(saved
+            .lines()
+            .all(|line| line.ends_with(&format!("run_id={:016x}", diagnostic_run_id()))));
     }
-    appender.write_all(b"final-observable-record\n").unwrap();
-    appender.flush().unwrap();
-    let owned: Vec<_> = std::fs::read_dir(&directory)
-        .unwrap()
-        .flatten()
-        .filter(|entry| product_log_name(&entry.file_name().to_string_lossy()))
-        .collect();
-    assert_eq!(owned.len(), FILE_COUNT_LIMIT);
-    assert!(owned
-        .iter()
-        .all(|entry| entry.metadata().unwrap().len() <= FILE_LIMIT));
-    assert!(owned
-        .iter()
-        .any(|entry| entry.metadata().unwrap().len() == FILE_LIMIT));
-    assert!(contents(&directory).contains("final-observable-record"));
+    assert_eq!(directory.read_dir().unwrap().count(), 5);
     assert_eq!(
         std::fs::read(&unowned).unwrap(),
         b"unowned compressed history"
@@ -876,14 +966,19 @@ fn bounded_sink_rotates_before_overflow_and_limits_owned_history() {
 fn oversized_record_preserves_identity_and_error_metadata() {
     let temp = workspace();
     let directory = temp.path().join(LOG_DIR);
-    let (mut appender, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
+    let (appender, _) = open_appender(&directory, RetentionWait::Blocking).unwrap();
+    let mut writer = ObservedWriter::new(appender);
     let record = format!(
-        "timestamp=2026-10-11T00:00:00.000Z level=ERROR pid=1 thread_id=ThreadId(1) component=\"安全组件\" event=oversized_failure span_id=1 span=\"outer\" stage=\"外层阶段\" error_type=OuterContext error_code=1 elapsed_ms=999 detail=\"{}\" stage=\"连接失败\" error_type=ConnectionRefused error_code=10061 elapsed_ms=7 request_id=probe-id\n",
+        "32026-10-11T00:00:00.000000Z [截图服务] [ERROR] thread_id=ThreadId(1) component=\"安全组件\" event=oversized_failure span_id=1 span=\"outer\" stage=\"外层阶段\" error_type=OuterContext error_code=1 elapsed_ms=999 detail=\"{}\" stage=\"连接失败\" error_type=ConnectionRefused error_code=10061 elapsed_ms=7 request_id=probe-id\n",
         "诊断\\\"".repeat(RECORD_LIMIT)
     );
-    appender.write_all(record.as_bytes()).unwrap();
-    appender.flush().unwrap();
-    let captured = contents(&directory);
+    writer
+        .write_all(summarize_record(record.as_bytes()).unwrap().as_bytes())
+        .unwrap();
+    writer.flush().unwrap();
+    let captured = std::fs::read_to_string(directory.join("error.log")).unwrap();
+    assert!(captured.starts_with("2026-10-11T00:00:00.000000Z [截图服务] [ERROR]"));
+    assert!(captured.ends_with(&format!("run_id={:016x}\n", diagnostic_run_id())));
     assert_eq!(captured.lines().count(), 1);
     assert!(captured.len() <= RECORD_LIMIT);
     for field in [
@@ -925,21 +1020,45 @@ fn p10_configuration_trace_keeps_identity_and_omits_credentials() {
     let guard = init(temp.path()).unwrap();
     let _ = environment_var("JCHTOOLS_FIXTURE_MISSING_VALUE");
     let mut command = std::process::Command::new(r"C:\Users\Alice\tool.exe");
-    command.env("USERNAME", "Alice")
-        .env("HTTP_PROXY", "http://bob:private-key@server.internal:3128/path?code=secret-value")
+    command
+        .env("USERNAME", "Alice")
+        .env(
+            "HTTP_PROXY",
+            "http://bob:private-key@server.internal:3128/path?code=secret-value",
+        )
         .env("PRIVATE_CREDENTIAL", "hidden-credential")
         .env_remove("HF_HOME");
     child_environment(&command, "test-request");
     let proxy = crate::system_proxy::SystemProxy::from_registry_values(
-        1, Some("proxy.internal:8080"), Some("*.local"));
-    assert_eq!(proxy.endpoint_for_url("https://host.local/query?secret-value"), None);
-    assert!(proxy.endpoint_for_url("https://bob:private-key@remote.internal/a").is_some());
+        1,
+        Some("proxy.internal:8080"),
+        Some("*.local"),
+    );
+    assert_eq!(
+        proxy.endpoint_for_url("https://host.local/query?secret-value"),
+        None
+    );
+    assert!(proxy
+        .endpoint_for_url("https://bob:private-key@remote.internal/a")
+        .is_some());
     drop(guard);
     let captured = contents(&temp.path().join(LOG_DIR));
-    for expected in ["environment_read_started", "environment_read_completed", "missing",
-        "child_environment_configured", "test-request", "Alice", "server.internal:3128", "remove",
-        "proxy_selection_started", "proxy_selection_completed", "bypass", "host.local",
-        "remote.internal", "proxy.internal:8080"] {
+    for expected in [
+        "environment_read_started",
+        "environment_read_completed",
+        "missing",
+        "child_environment_configured",
+        "test-request",
+        "Alice",
+        "server.internal:3128",
+        "remove",
+        "proxy_selection_started",
+        "proxy_selection_completed",
+        "bypass",
+        "host.local",
+        "remote.internal",
+        "proxy.internal:8080",
+    ] {
         assert!(captured.contains(expected), "缺少字段 {expected}");
     }
     for secret in ["private-key", "secret-value", "hidden-credential", "bob:"] {
@@ -949,7 +1068,10 @@ fn p10_configuration_trace_keeps_identity_and_omits_credentials() {
 
 #[test]
 fn endpoint_log_omits_credentials_and_signed_path() {
-    assert_eq!(safe_endpoint("https://user:pass@example.test/private-token?q=secret"), "https://example.test");
+    assert_eq!(
+        safe_endpoint("https://user:pass@example.test/private-token?q=secret"),
+        "https://example.test"
+    );
     assert_eq!(safe_endpoint("invalid private value"), "[invalid_url]");
     assert_eq!(safe_endpoint("socks5://[::1]:1080"), "socks5://[::1]:1080");
 }

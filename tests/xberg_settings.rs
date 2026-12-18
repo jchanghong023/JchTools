@@ -429,14 +429,16 @@ fn review_f34_read_legacy_with_rejected_migration(test_name: &str, reader: &str)
             Ok(Some(expected)),
             "XB-18/XB-21：SQLite 迁入写入失败不能使已读到的有效旧目录失效：{reader}"
         );
-        let diagnostics: String = std::fs::read_dir(root.join("state/logs"))
-            .unwrap()
-            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-            .collect();
+        let diagnostics: String = ["debug.log", "info.log", "warn.log", "error.log"]
+            .iter()
+            .map(|name| {
+                std::fs::read_to_string(root.join("state/logs").join(name)).unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             diagnostics.lines().any(|line| {
-                (line.contains("level=WARN") || line.contains("level=ERROR"))
-                    && line.contains("stage=")
+                (line.contains("[WARN]") || line.contains("[ERROR]")) && line.contains("stage=")
             }),
             "迁入失败必须留下明确阶段诊断，不能静默冒称已保存"
         );
@@ -446,10 +448,17 @@ fn review_f34_read_legacy_with_rejected_migration(test_name: &str, reader: &str)
                 "拒绝写入后不能报告保存成功：{event}"
             );
         }
-        assert!(
-            !diagnostics.contains("旧有效目录"),
-            "日志不能包含旧配置中的用户目录"
-        );
+        // P-10：真实非秘密配置只在 DEBUG 明细中保留，不能混进告警或关键摘要。
+        let debug = std::fs::read_to_string(root.join("state/logs/debug.log")).unwrap();
+        if reader != "load" {
+            assert!(debug.lines().any(|line| {
+                line.contains("event=settings_sources_loaded") && line.contains("旧有效目录")
+            }));
+        }
+        for name in ["info.log", "warn.log", "error.log"] {
+            let text = std::fs::read_to_string(root.join("state/logs").join(name)).unwrap();
+            assert!(!text.contains("旧有效目录"), "配置读取明细不应进入 {name}");
+        }
         return;
     }
 

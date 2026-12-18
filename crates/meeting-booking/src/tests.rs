@@ -566,7 +566,7 @@ fn mb06_login_failures_in_default_log() -> std::io::Result<()> {
         "last_status=302",
         "set_cookie_count=1",
         "decision=\"stop\"",
-        "level=ERROR",
+        "[ERROR]",
     ]) {
         assert!(text.contains(field), "missing {field}");
     }

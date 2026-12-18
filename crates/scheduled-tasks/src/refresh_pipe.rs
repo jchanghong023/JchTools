@@ -77,11 +77,11 @@ pub(crate) fn request(root: &Path, pid: u32, cancel: &dyn Fn() -> bool) -> bool 
                 .open(&name)
             {
                 Ok(pipe) => {
-                    tracing::info!(event="refresh_pipe_connected", %request_id, attempt, target_pid=pid, "刷新管道已连接");
+                    tracing::debug!(event="refresh_pipe_connected", %request_id, attempt, target_pid=pid, "刷新管道已连接");
                     break pipe;
                 }
                 Err(err) if has_code(&err, ERROR_PIPE_BUSY) => {
-                    tracing::info!(event="refresh_pipe_busy", %request_id, attempt, retry_ms=20, "刷新管道忙，等待重试");
+                    tracing::debug!(event="refresh_pipe_busy", %request_id, attempt, retry_ms=20, "刷新管道忙，等待重试");
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(error) => {
@@ -121,11 +121,11 @@ pub(crate) fn request(root: &Path, pid: u32, cancel: &dyn Fn() -> bool) -> bool 
             tracing::warn!(event = "refresh_pipe_request_failed", %request_id, attempt = 1, stage = "write_request", error_kind = ?error.kind(), error_code = error.raw_os_error(), "刷新管道请求写入失败");
             return false;
         }
-        tracing::info!(event = "refresh_pipe_request_sent", %request_id, attempt = 1, target = %name, target_pid = pid, client_pid = std::process::id(), bytes = 1, "刷新管道请求已发送");
+        tracing::debug!(event = "refresh_pipe_request_sent", %request_id, attempt = 1, target = %name, target_pid = pid, client_pid = std::process::id(), bytes = 1, "刷新管道请求已发送");
         while !cancel() && started.elapsed() < REFRESH_LIMIT {
             match read_byte(&mut pipe) {
                 Ok(Some(value)) => {
-                    tracing::info!(event = "refresh_pipe_reply_received", %request_id, attempt = 1, accepted = value == OK, recognized = value == OK || value == FAILED, "刷新管道收到响应");
+                    tracing::debug!(event = "refresh_pipe_reply_received", %request_id, attempt = 1, accepted = value == OK, recognized = value == OK || value == FAILED, "刷新管道收到响应");
                     return value == OK && !cancel();
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -239,7 +239,7 @@ impl Session {
         }
         match read_byte(&mut self.pipe) {
             Ok(Some(REQUEST)) if self.state == State::Request => {
-                tracing::info!(event = "refresh_pipe_server_request_received", request_id = %self.request_id, attempt = 1, bytes = 1, "刷新管道收到请求");
+                tracing::debug!(event = "refresh_pipe_server_request_received", request_id = %self.request_id, attempt = 1, bytes = 1, "刷新管道收到请求");
                 self.state = State::Ready;
             }
             Ok(None) => {}
@@ -256,7 +256,7 @@ impl Session {
         if let State::Reply(ok) = self.state {
             match self.pipe.write(&[if ok { OK } else { FAILED }]) {
                 Ok(1) => {
-                    tracing::info!(event = "refresh_pipe_server_reply_sent", request_id = %self.request_id, attempt = 1, result = ok, elapsed_ms = jchtools_foundation::logging::elapsed_ms(self.since), "刷新管道响应已发送");
+                    tracing::debug!(event = "refresh_pipe_server_reply_sent", request_id = %self.request_id, attempt = 1, result = ok, elapsed_ms = jchtools_foundation::logging::elapsed_ms(self.since), "刷新管道响应已发送");
                     self.state = State::Sent;
                 }
                 Ok(0) => {}
@@ -284,7 +284,7 @@ pub(crate) struct Server {
 impl Server {
     pub(crate) fn new(root: &Path) -> Result<Self, String> {
         let (name, sid) = identity(root)?;
-        tracing::info!(event = "refresh_pipe_listener_started", target = %name, server_pid = std::process::id(), "刷新管道开始创建");
+        tracing::debug!(event = "refresh_pipe_listener_started", target = %name, server_pid = std::process::id(), "刷新管道开始创建");
         let name = wide(&name);
         let sddl = wide(&format!("D:P(A;;GA;;;{sid})"));
         let mut descriptor = std::ptr::null_mut();
@@ -349,7 +349,7 @@ impl Server {
                 }
                 if !has_code(&error, ERROR_PIPE_CONNECTED) {
                     if has_code(&error, ERROR_NO_DATA) {
-                        tracing::info!(
+                        tracing::debug!(
                             event = "refresh_pipe_client_departed",
                             stage = "accept",
                             "刷新管道客户端在接收前离开"
@@ -379,7 +379,7 @@ impl Server {
                 since: Instant::now(),
                 state: State::Request,
             };
-            tracing::info!(event = "refresh_pipe_server_accepted", request_id = %session.request_id, attempt = 1, target = %String::from_utf16_lossy(&self.name[..self.name.len() - 1]), server_pid = std::process::id(), client_pid, client_pid_known, "刷新管道已接收客户端");
+            tracing::debug!(event = "refresh_pipe_server_accepted", request_id = %session.request_id, attempt = 1, target = %String::from_utf16_lossy(&self.name[..self.name.len() - 1]), server_pid = std::process::id(), client_pid, client_pid_known, "刷新管道已接收客户端");
             if session.poll() {
                 self.sessions.push(session);
             }

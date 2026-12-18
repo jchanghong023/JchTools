@@ -105,14 +105,14 @@ impl Engine {
                     root.join("xberg.exe").join("perf-disabled")
                 }
             };
-            tracing::info!(event = "xberg_engine_environment_selected", root = %root.display(), perf_directory = %perf_directory.display(), offline = true, execution_provider = "cpu", "已选择引擎环境覆盖");
+            tracing::debug!(event = "xberg_engine_environment_selected", root = %root.display(), perf_directory = %perf_directory.display(), offline = true, execution_provider = "cpu", "已选择引擎环境覆盖");
             command.env("XBERG_PERF_LOG_DIR", perf_directory);
             jchtools_foundation::logging::child_environment(&command, &request_id);
             stage = "spawn";
             let mut child = command
                 .spawn()
                 .map_err(|e| format!("共享 Xberg 启动失败：{e}"))?;
-            tracing::info!(
+            tracing::debug!(
                 event = "xberg_engine_process_started",
                 engine_pid = child.id(),
                 executable = "xberg.exe",
@@ -314,7 +314,7 @@ fn spawn_engine_writer_thread(
             let _request_entered = request_span.enter();
             let started = Instant::now();
             let request_id = super::diagnostic_id(request["id"].as_str());
-            tracing::info!(
+            tracing::debug!(
                 event = "xberg_engine_write_started",
                 request_id,
                 attempt = 1,
@@ -337,7 +337,7 @@ fn spawn_engine_writer_thread(
                 fail_pending(&pending, &broken);
                 break;
             }
-            tracing::info!(
+            tracing::debug!(
                 event = "xberg_engine_write_completed",
                 request_id,
                 attempt = 1,

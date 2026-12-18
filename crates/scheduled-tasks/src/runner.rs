@@ -343,7 +343,7 @@ impl Execution {
             .inspect_err(|category| fail(*category))
             .map_err(|_| ())?;
         jchtools_foundation::logging::child_environment(&command, &request_id);
-        tracing::info!(event = "scheduled_run_process_started", task_id = task.id, %request_id, run_id, attempt = 1, executable = %command.get_program().to_string_lossy(), working_directory = %task.working_directory, "开始创建定时任务进程");
+        tracing::debug!(event = "scheduled_run_process_started", task_id = task.id, %request_id, run_id, attempt = 1, executable = %command.get_program().to_string_lossy(), working_directory = %task.working_directory, "开始创建定时任务进程");
         #[cfg(windows)]
         let spawned = jchtools_file_core::process::spawn_suspended(&mut command);
         #[cfg(not(windows))]
@@ -356,7 +356,7 @@ impl Execution {
             tracing::error!(event = "scheduled_run_process_spawn_failed", task_id = task.id, %request_id, run_id, attempt = 1, error_kind = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "创建定时任务进程失败");
             fail("spawn")
         })?;
-        tracing::info!(
+        tracing::debug!(
             event = "scheduled_run_process_spawned",
             task_id = task.id,
             %request_id,

@@ -538,19 +538,15 @@ fn codeagent_native_registry_and_detached_service() {
     );
     codeagent::stop().unwrap();
     wait_for(|| codeagent::status().is_ok_and(|state| !state.running));
-    let logs = isolated.root.path().join("logs");
-    if logs.exists() {
-        for entry in std::fs::read_dir(logs).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_file() {
-                let text = std::fs::read_to_string(path).unwrap();
-                assert!(
-                    !text.contains(token)
-                        && !text.contains("synthetic-rotated")
-                        && !text.contains(outage_token)
-                        && contention_tokens.iter().all(|value| !text.contains(value))
-                );
-            }
+    for name in ["debug.log", "info.log", "warn.log", "error.log"] {
+        let path = isolated.root.path().join("logs").join(name);
+        if let Ok(text) = std::fs::read_to_string(path) {
+            assert!(
+                !text.contains(token)
+                    && !text.contains("synthetic-rotated")
+                    && !text.contains(outage_token)
+                    && contention_tokens.iter().all(|value| !text.contains(value))
+            );
         }
     }
 }

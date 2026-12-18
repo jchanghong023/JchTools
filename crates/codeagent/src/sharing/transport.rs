@@ -162,7 +162,7 @@ pub(super) fn tcp(
     cancel: &dyn Fn() -> bool,
 ) -> Result<TcpStream, Fault> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
-    tracing::info!(event = "sharing_tcp_requested", %operation_id, %host, port, timeout_ms = timeout.as_millis() as u64, "请求连接共享节点");
+    tracing::debug!(event = "sharing_tcp_requested", %operation_id, %host, port, timeout_ms = timeout.as_millis() as u64, "请求连接共享节点");
     // 隔离验收只能连接本机夹具，不得意外访问默认内网地址。
     #[cfg(any(test, feature = "test-hooks"))]
     if (cfg!(test) || std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some()) && host != "127.0.0.1"
@@ -189,7 +189,7 @@ pub(super) fn tcp(
                 continue;
             }
         };
-        tracing::info!(event = "sharing_tcp_connected", %operation_id, address = %addr, "共享节点连接成功");
+        tracing::debug!(event = "sharing_tcp_connected", %operation_id, address = %addr, "共享节点连接成功");
         let _ = socket.set_nodelay(true);
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -256,7 +256,7 @@ fn connect_gateway(
         if left.is_zero() {
             return Err(Fault::Timeout);
         }
-        tracing::info!(event = "codeagent_gateway_tcp_attempt", %operation_id, address = %addr, address_index = index, "尝试连接上游 TCP");
+        tracing::debug!(event = "codeagent_gateway_tcp_attempt", %operation_id, address = %addr, address_index = index, "尝试连接上游 TCP");
         let socket = match TcpStream::connect_timeout(addr, left.min(Duration::from_secs(2))) {
             Ok(socket) => socket,
             Err(e) => {
@@ -279,14 +279,14 @@ fn connect_gateway(
                 continue;
             }
         };
-        tracing::info!(event = "codeagent_gateway_tcp_connected", %operation_id, address = %addr, address_index = index, "上游 TCP 连接成功");
+        tracing::debug!(event = "codeagent_gateway_tcp_connected", %operation_id, address = %addr, address_index = index, "上游 TCP 连接成功");
         let _ = socket.set_nodelay(true);
         let end = if index + 1 < addresses.len() {
             until.min(start + Duration::from_secs(5))
         } else {
             until
         };
-        tracing::info!(event = "codeagent_gateway_tls_attempt", %operation_id, address = %addr, address_index = index, "尝试上游 TLS 握手");
+        tracing::debug!(event = "codeagent_gateway_tls_attempt", %operation_id, address = %addr, address_index = index, "尝试上游 TLS 握手");
         match handshake(
             socket,
             Arc::clone(client),
@@ -297,7 +297,7 @@ fn connect_gateway(
             index,
         ) {
             Ok(socket) => {
-                tracing::info!(event = "codeagent_gateway_tls_connected", %operation_id, address = %addr, address_index = index, "上游 TLS 握手成功");
+                tracing::debug!(event = "codeagent_gateway_tls_connected", %operation_id, address = %addr, address_index = index, "上游 TLS 握手成功");
                 if index != 0 {
                     tracing::info!(
                         component = "codeagent",

@@ -69,7 +69,7 @@ pub(super) fn convert_media(
     let _entered = span.enter();
     let started = std::time::Instant::now();
     let mut stage = "media_assets";
-    tracing::info!(event = "media_conversion_started", input_path = %path.display(), "媒体转换开始");
+    tracing::debug!(event = "media_conversion_started", input_path = %path.display(), "媒体转换开始");
     let result = (|| {
         jchtools_assets::asset_util::ensure_not_cancelled(cancel)?;
         stage = "path_encoding";
@@ -81,7 +81,7 @@ pub(super) fn convert_media(
         let component = markdown_assets::media_component_dir().map_err(|error| {
             format!("缺少可选音频资产，请在设置页主动下载；不会自动联网：{error}")
         })?;
-        tracing::info!(event = "media_engine_selected", runtime_dir = %component.display(), input_path = %path.display(), command = "transcribe", "向共享引擎提交媒体");
+        tracing::debug!(event = "media_engine_selected", runtime_dir = %component.display(), input_path = %path.display(), command = "transcribe", "向共享引擎提交媒体");
         stage = "transcribe_request_boundary";
         let response = jchtools_xberg::xberg_runtime::request(
             &component,
@@ -101,7 +101,7 @@ pub(super) fn convert_media(
         Ok(markdown.to_owned())
     })();
     if let Ok(markdown) = &result {
-        tracing::info!(
+        tracing::debug!(
             event = "media_conversion_completed",
             markdown_bytes = markdown.len(),
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),

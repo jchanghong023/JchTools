@@ -268,11 +268,7 @@ fn ocr_call_logs_correlated_start_and_result_without_input_content() {
     let harness = Harness::new();
     let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png());
     failure(&harness.run(&["--base64", &encoded], None), 3);
-    let logs = std::fs::read_dir(harness.root.path().join("state/logs"))
-        .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let logs = std::fs::read_to_string(harness.root.path().join("state/logs/info.log")).unwrap();
     let started = logs
         .lines()
         .find(|line| line.contains("event=ocr_cli_started"))
@@ -281,17 +277,31 @@ fn ocr_call_logs_correlated_start_and_result_without_input_content() {
         .lines()
         .find(|line| line.contains("event=ocr_cli_completed"))
         .unwrap();
-    let operation_id = |line: &str| {
+    let field = |line: &str, key: &str| {
         line.split_ascii_whitespace()
-            .find_map(|field| field.strip_prefix("operation_id="))
+            .find_map(|token| token.strip_prefix(key))
+            .map(|value| value.trim_matches('"').to_owned())
             .unwrap()
-            .to_owned()
     };
-    assert_eq!(operation_id(started), operation_id(completed));
+    assert_eq!(field(started, "operation_id="), field(completed, "operation_id="));
+    assert_eq!(field(started, "run_id="), field(completed, "run_id="));
     assert!(completed.contains("exit_code=3"));
     assert!(completed.contains("elapsed_ms="));
     assert!(!logs.contains(&encoded));
     for line in [started, completed] {
+        assert!(line.contains(" [jchocr] [INFO] "), "{line}");
+        assert!(
+            line.split_ascii_whitespace()
+                .last()
+                .is_some_and(|token| token.starts_with("run_id=")),
+            "{line}"
+        );
+        for header in ["timestamp=", "level=", "pid="] {
+            assert!(
+                !line.split_ascii_whitespace().any(|token| token.starts_with(header)),
+                "{line}"
+            );
+        }
         assert!(!line.contains(harness.root.path().to_str().unwrap()));
     }
 }
@@ -370,13 +380,8 @@ fn engine_asset_failure_is_an_explained_xberg_error() {
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let ready = std::fs::read_dir(harness.root.path().join("state/logs"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .any(|log| log.contains("event=xberg_broker_listening"));
+        let ready = std::fs::read_to_string(harness.root.path().join("state/logs/info.log"))
+            .is_ok_and(|log| log.contains("[INFO]") && log.contains("event=xberg_broker_listening"));
         if ready {
             break;
         }
@@ -672,13 +677,8 @@ fn main() {
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let ready = std::fs::read_dir(harness.root.path().join("state/logs"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .any(|log| log.contains("event=xberg_broker_listening"));
+        let ready = std::fs::read_to_string(harness.root.path().join("state/logs/info.log"))
+            .is_ok_and(|log| log.contains("[INFO]") && log.contains("event=xberg_broker_listening"));
         if ready {
             break;
         }

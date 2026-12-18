@@ -68,10 +68,10 @@ fn remove_if_present(path: &Path) -> Result<()> {
 
 fn publish(root: &Path, name: &str, text: &str) -> Result<()> {
     let pending = root.join(format!("{name}.pending"));
-    tracing::info!(event="system_pressure_ipc_publish_started", path=%root.join(name).display(), bytes=text.len(), "发布后台状态");
+    tracing::debug!(event="system_pressure_ipc_publish_started", path=%root.join(name).display(), bytes=text.len(), "发布后台状态");
     std::fs::write(&pending, text)
         .and_then(|()| std::fs::rename(&pending, root.join(name)))
-        .map(|()| { tracing::info!(event="system_pressure_ipc_published", path=%root.join(name).display(), "后台状态已发布"); })
+        .map(|()| { tracing::debug!(event="system_pressure_ipc_published", path=%root.join(name).display(), "后台状态已发布"); })
         .map_err(|error| {
             tracing::warn!(event="system_pressure_ipc_publish_failed", path=%root.join(name).display(), error_type=?error.kind(), error_code=error.raw_os_error(), "发布后台状态失败");
             format!(
@@ -146,7 +146,7 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
                 tracing::error!(event="system_pressure_spawn_failed", error_type=?error.kind(), error_code=?error.raw_os_error(), executable=%executable.display(), elapsed_ms=started.elapsed().as_millis() as u64, "启动系统压力后台失败");
                 format!("无法启动系统压力后台：{error}")
             })?;
-        tracing::info!(
+        tracing::debug!(
             event = "system_pressure_spawned",
             peer_pid = child.id(),
             elapsed_ms = started.elapsed().as_millis() as u64,

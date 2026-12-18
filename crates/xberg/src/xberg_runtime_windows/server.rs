@@ -515,7 +515,7 @@ pub(super) fn handle(
     let parent_operation_id = diagnostic_id(envelope["diagnostic"]["parent_operation_id"].as_str());
     let caller_pid = envelope["diagnostic"]["caller_pid"].as_u64();
     if command == "keepalive" {
-        tracing::info!(
+        tracing::debug!(
             event = "xberg_broker_request_started",
             request_id,
             attempt = 1,
@@ -583,7 +583,7 @@ pub(super) fn handle(
         write_pipe_response(reader.get_mut(), &response, caller_pid, started)
     })();
     match &result {
-        Ok(()) if command == "keepalive" => tracing::info!(
+        Ok(()) if command == "keepalive" => tracing::debug!(
             event = "xberg_broker_request_completed",
             request_id,
             parent_operation_id,

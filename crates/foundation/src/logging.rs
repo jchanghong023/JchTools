@@ -1,12 +1,11 @@
 //! 常开诊断日志（P-10）：与 perf 共用 tracing registry，不读取外部 RUST_LOG。
 //!
-//! 主落点为状态目录 `logs/jchtools.<UTC日期>.<pid>-<启动纳秒>-<序号>[.<分段>].log`；
-//! 每次进程运行独占新文件并按天轮转。单文件不超过 1 MiB，自有文件最多 10 个，
-//! 最长保留 14 天（精确识别旧 PID 分段及 `jchtools.log.<日期>` 历史文件）。
+//! 所有进程共用 `logs/` 下四级文件，各自最多 20 MiB，按整行保留最近 14 天。
+//! 旧版日期和进程分段只按原保留期清理，不再续写。
 //! 主目录不可写时使用当前用户 LocalAppData 下的 `JchTools/Logs`；测试构建只使用隔离状态目录
 //! 下的 `logs-fallback`。两处失败仅向 stderr 报告错误类型/码，不影响业务。
 //!
-//! 每个事件为 UTC 微秒时间戳的单行 key=value，包含级别、PID、线程、组件、
+//! 每个事件为 UTC 微秒时间戳开头的单行，包含服务、级别、线程、组件、
 //! 稳定 event 与当前 span 链。文本有界，控制字符转义，已知凭据与 URL 去敏；
 //! 调用方仍不得提交文件/OCR/模型/终端/协议正文。panic 只记录元数据。
 //! 日志阈值只过滤事件，INFO 关联 span 始终保留；启动模式描述实际 debug assertions
@@ -14,14 +13,13 @@
 use std::fmt;
 use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{Instant, SystemTime};
 pub const LOG_DIR: &str = "logs";
-const LOG_FILE_PREFIX: &str = "jchtools";
+const LOG_FILES: [&str; 4] = ["debug.log", "info.log", "warn.log", "error.log"];
 const RETENTION_DAYS: u64 = 14;
 const TEXT_LIMIT: usize = 2048;
-const FILE_LIMIT: u64 = 1_048_576;
-const FILE_COUNT_LIMIT: usize = 10;
+const FILE_LIMIT: u64 = 20 * 1024 * 1024;
 const RECORD_LIMIT: usize = 65_536;
 
 static OPERATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -42,8 +40,15 @@ pub fn new_operation_id() -> String {
 
 /// 本次进程运行共用的日志命名空间；只在首次使用时分配启动标识。
 pub(crate) fn process_run_id() -> &'static str {
-    static RUN_ID: OnceLock<String> = OnceLock::new();
-    RUN_ID.get_or_init(new_operation_id)
+    static RUN_ID: LazyLock<String> = LazyLock::new(new_operation_id);
+    &RUN_ID
+}
+
+// 独立随机种子区分同时启动的实例，避免把性能目录的 PID 带入行尾。
+fn diagnostic_run_id() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static ID: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(process_run_id()));
+    *ID
 }
 
 /// 建立独立操作 span；tracing 保留当前父 span，格式器输出完整上下文链。

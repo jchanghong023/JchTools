@@ -45,7 +45,7 @@ pub fn run_with_idle_timeout(
     );
     let _entered = span.enter();
     let started = Instant::now();
-    tracing::info!(
+    tracing::debug!(
         event = "spawn_started",
         program = %std::path::Path::new(command.get_program()).is_absolute().then(|| std::path::Path::new(command.get_program()).display().to_string()).unwrap_or_else(|| "unresolved_relative_program".to_string()),
         cwd = %command.get_current_dir().map(|p| p.display().to_string()).unwrap_or_else(|| "inherited".to_string()),
@@ -56,7 +56,7 @@ pub fn run_with_idle_timeout(
     );
     let result = run_with_idle_timeout_inner(command, control, idle_timeout, line, tick);
     match &result {
-        Ok(()) => tracing::info!(
+        Ok(()) => tracing::debug!(
             event = "subprocess_completed",
             state = "success",
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
@@ -228,7 +228,7 @@ fn run_with_idle_timeout_inner(
             Some(&CancelSource::Control(control)),
             None,
         )?;
-        tracing::info!(
+        tracing::debug!(
             event = "subprocess_exited",
             peer_pid = child.id(),
             success = status.success(),

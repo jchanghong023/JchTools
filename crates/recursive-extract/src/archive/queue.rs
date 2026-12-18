@@ -37,7 +37,7 @@ pub(super) fn delete_successful_source(
         } else {
             "已完全解压落盘：按 X-05 随主体一并永久删除分卷"
         };
-        tracing::info!(event = "archive_source_delete_started", path = %volume.display(), volume_index = index, volume_count = volumes.len(), mode = "permanent", "开始删除已解压源卷");
+        tracing::debug!(event = "archive_source_delete_started", path = %volume.display(), volume_index = index, volume_count = volumes.len(), mode = "permanent", "开始删除已解压源卷");
         if let Err(error) = job.delete_path(
             volume,
             expected.as_ref(),
@@ -67,7 +67,7 @@ pub(super) fn delete_successful_source(
             );
             return Err(stop.into());
         }
-        tracing::info!(event = "archive_source_delete_completed", path = %volume.display(), "已删除并记录源卷");
+        tracing::debug!(event = "archive_source_delete_completed", path = %volume.display(), "已删除并记录源卷");
     }
     Ok(())
 }

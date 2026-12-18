@@ -743,7 +743,7 @@ impl Client {
                 "{BASE}{SPANS}?offset={offset}&limit=15&_t={}",
                 now()
             ))?;
-            tracing::info!(event="meeting_spans_started",account=%self.user,task=%task.id,offset,start,"查询预约结果");
+            tracing::debug!(event="meeting_spans_started",account=%self.user,task=%task.id,offset,start,"查询预约结果");
             let response = self.read_page(&url, payload.clone(), cancel)?;
             let page = spans_page(&response, offset, total, task);
             tracing::info!(event="meeting_spans_result",status=response.status,business_code=?number(&response.body["code"]),offset,result=?page,"预约查询结果");
@@ -772,7 +772,7 @@ impl Client {
             let payload = json!({"displayName":key});
             let _page = tracing::info_span!("search_page", offset, limit = 30).entered();
             let r = self.read_page(&url, payload, cancel)?;
-            tracing::info!(event="meeting_search_response", status=r.status, business_code=?number(&r.body["code"]), "会议室搜索响应已分类");
+            tracing::debug!(event="meeting_search_response", status=r.status, business_code=?number(&r.body["code"]), "会议室搜索响应已分类");
             r.check()?;
             let list = r.body["rooms"].as_array().ok_or(Error::Protocol)?;
             for v in list {

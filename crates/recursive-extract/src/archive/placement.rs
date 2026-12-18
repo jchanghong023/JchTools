@@ -538,7 +538,7 @@ pub(super) fn merge_extracted(
     target: &Path,
     parents: &mut DestinationParents,
 ) -> Result<MergeOutcome> {
-    tracing::info!(event = "archive_member_publish_started", source = %source.display(), target = %target.display(), "开始发布解压成员");
+    tracing::debug!(event = "archive_member_publish_started", source = %source.display(), target = %target.display(), "开始发布解压成员");
     // 过滤获准后才创建父链，最终名仍按成员级冲突改名，绝不覆盖。
     parents.ensure(root, target.parent().context("目标缺少父目录")?)?;
     let reserved = parents
@@ -547,7 +547,7 @@ pub(super) fn merge_extracted(
     if !reserved && matches!(classify_occupancy(target)?, Occupancy::Free) {
         match fsutil::rename_noreplace(source, target) {
             Ok(()) => {
-                tracing::info!(event = "archive_member_publish_completed", source = %source.display(), target = %target.display(), renamed = false, "解压成员已发布");
+                tracing::debug!(event = "archive_member_publish_completed", source = %source.display(), target = %target.display(), renamed = false, "解压成员已发布");
                 return Ok(MergeOutcome::Placed(target.to_path_buf()));
             }
             Err(error) => {
@@ -560,7 +560,7 @@ pub(super) fn merge_extracted(
                 }
                 let emergency = member_unique_target(root, target, &parents.reserved_directories)?;
                 fsutil::rename_noreplace(source, &emergency)?;
-                tracing::info!(event = "archive_member_publish_completed", source = %source.display(), target = %emergency.display(), renamed = true, "解压成员改名发布完成");
+                tracing::debug!(event = "archive_member_publish_completed", source = %source.display(), target = %emergency.display(), renamed = true, "解压成员改名发布完成");
                 return Ok(MergeOutcome::Renamed(emergency));
             }
         }
@@ -583,7 +583,7 @@ pub(super) fn merge_extracted(
             renamed.display()
         )
     })?;
-    tracing::info!(event = "archive_member_publish_completed", source = %source.display(), target = %renamed.display(), renamed = true, "解压成员改名发布完成");
+    tracing::debug!(event = "archive_member_publish_completed", source = %source.display(), target = %renamed.display(), renamed = true, "解压成员改名发布完成");
     Ok(MergeOutcome::Renamed(renamed))
 }
 

@@ -161,7 +161,7 @@ pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
             tracing::error!(event = "scheduled_service_spawn_failed", %request_id, attempt = 1, error_kind = ?error.kind(), error_code = error.raw_os_error(), "定时任务后台进程创建失败");
             "无法启动定时任务后台"
         })?;
-        tracing::info!(event = "scheduled_service_spawned", %request_id, attempt = 1, peer_pid = spawned.id(), "定时任务后台进程已创建");
+        tracing::debug!(event = "scheduled_service_spawned", %request_id, attempt = 1, peer_pid = spawned.id(), "定时任务后台进程已创建");
         let mut child = PendingService(Some(spawned));
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {

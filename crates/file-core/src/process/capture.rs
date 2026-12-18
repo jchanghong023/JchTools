@@ -352,7 +352,7 @@ pub fn spawn_suspended(command: &mut Command) -> Result<Child> {
         )
     })?;
     tracing::Span::current().record("peer_pid", child.id());
-    tracing::info!(
+    tracing::debug!(
         event = "spawn_completed",
         peer_pid = child.id(),
         "子进程已创建"
@@ -404,7 +404,7 @@ pub(super) fn run_with_timeout_ext(
     );
     let _entered = span.enter();
     let started = Instant::now();
-    tracing::info!(
+    tracing::debug!(
         event = "spawn_started",
         program = %std::path::Path::new(command.get_program()).is_absolute().then(|| std::path::Path::new(command.get_program()).display().to_string()).unwrap_or_else(|| "unresolved_relative_program".to_string()),
         cwd = %command.get_current_dir().map(|p| p.display().to_string()).unwrap_or_else(|| "inherited".to_string()),
@@ -425,7 +425,7 @@ pub(super) fn run_with_timeout_ext(
         reject_truncation,
     );
     match &result {
-        Ok(output) => tracing::info!(
+        Ok(output) => tracing::debug!(
             event = "subprocess_completed",
             success = output.status.success(),
             exit_code = output.status.code(),
@@ -521,7 +521,7 @@ fn run_with_timeout_inner(
             let _entered = stdin_span.enter();
             let result = stdin.write_all(&data).and_then(|()| stdin.flush());
             if result.is_ok() {
-                tracing::info!(
+                tracing::debug!(
                     event = "pipe_write_completed",
                     stream = "stdin",
                     bytes = data.len(),
@@ -627,7 +627,7 @@ fn run_with_timeout_inner(
     };
     match status {
         Ok(status) => {
-            tracing::info!(
+            tracing::debug!(
                 event = "subprocess_exited",
                 peer_pid = child.id(),
                 success = status.success(),

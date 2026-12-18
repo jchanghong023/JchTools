@@ -55,7 +55,7 @@ pub(crate) fn connect() -> Result<Connection> {
 
 pub(crate) fn lease() -> Result<Option<File>> {
     let path = root()?.join("meeting.lock");
-    tracing::info!(event="meeting_lease_started", path=%path.display(), "申请会议后台租约");
+    tracing::debug!(event="meeting_lease_started", path=%path.display(), "申请会议后台租约");
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -72,7 +72,7 @@ pub(crate) fn lease() -> Result<Option<File>> {
             if e.kind() == std::io::ErrorKind::WouldBlock
                 || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
         {
-            tracing::info!(event="meeting_lease_contended", path=%path.display(), "会议租约已被占用");
+            tracing::debug!(event="meeting_lease_contended", path=%path.display(), "会议租约已被占用");
             Ok(None)
         }
         Err(e) => {
@@ -326,7 +326,7 @@ fn spawn(t: &Task) -> Result<()> {
         tracing::error!(event="meeting_service_spawn_failed", task_id=%t.id, error_type=?e.kind(), error_code=e.raw_os_error(), "会议预约后台启动失败");
         "无法启动会议预约后台"
     })?;
-    tracing::info!(event="meeting_service_spawned", task_id=%t.id, peer_pid = child.id(), "会议预约后台进程已创建，等待事务提交和租约");
+    tracing::debug!(event="meeting_service_spawned", task_id=%t.id, peer_pid = child.id(), "会议预约后台进程已创建，等待事务提交和租约");
     Ok(())
 }
 pub(crate) fn request_stop(t: &mut Task) {

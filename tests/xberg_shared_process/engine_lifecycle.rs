@@ -220,48 +220,49 @@ fn watchdog_exit_flushes_diagnostic_log_before_process_exit() {
     // P-10：退出前写入的关键记录必须已经落盘（exit 前显式刷盘），不能停留在
     // 非阻塞写入线程的缓冲里随 exit(0) 整批丢失。
     let log_dir = root.join("state").join("logs");
-    let mut logs = String::new();
-    for entry in std::fs::read_dir(&log_dir).unwrap().flatten() {
-        logs.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
-    }
-    let broker_pid_field = format!("pid={broker_pid}");
-    let broker_record = |event: &str| {
-        logs.lines().find(|line| {
-            line.split_ascii_whitespace()
-                .any(|field| field == broker_pid_field)
-                && line
-                    .split_ascii_whitespace()
-                    .any(|field| field.strip_prefix("event=") == Some(event))
-        })
+    let read_level = |name: &str| {
+        std::fs::read_to_string(log_dir.join(name)).unwrap_or_default()
     };
-    assert!(
-        broker_record("xberg_broker_listening").is_some(),
-        "日志应含代理启动记录（证明初始化本身生效）：目录 {log_dir:?}；{logs}"
-    );
+    let info_logs = read_level("info.log");
+    let warn_logs = read_level("warn.log");
+    // 分级文件跨进程共用：行内不再输出本进程 PID，代理归属改由行尾
+    // run_id 串联启动行与终态行，避免把其他实例的记录误作本次证据。
+    fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+        line.split_ascii_whitespace()
+            .find_map(|token| token.strip_prefix(key))
+            .map(|value| value.trim_matches('"'))
+    }
+    let broker_run = info_logs
+        .lines()
+        .rev()
+        .find(|line| line.contains(" [Xberg 代理] [INFO] ") && field(line, "event=") == Some("xberg_broker_listening"))
+        .and_then(|line| field(line, "run_id="))
+        .unwrap_or_else(|| panic!("缺少代理启动记录：目录 {log_dir:?}；info={info_logs}；warn={warn_logs}"));
+    let broker_record = |event: &str| {
+        info_logs
+            .lines()
+            .chain(warn_logs.lines())
+            .find(|line| {
+                field(line, "event=") == Some(event)
+                    && field(line, "run_id=") == Some(broker_run)
+            })
+    };
     let engine_pid = engine_pid.expect("此退出场景必须启动真实引擎");
-    let engine_pid_field = format!("engine_pid={engine_pid}");
     let engine_exit = broker_record("xberg_engine_exited")
-        .unwrap_or_else(|| panic!("退出前的引擎终态必须落盘（P-10）：{logs}"));
+        .unwrap_or_else(|| panic!("退出前的引擎终态必须落盘（P-10）：info={info_logs}；warn={warn_logs}"));
+    let engine_pid_text = engine_pid.to_string();
     assert!(
-        engine_exit
-            .split_ascii_whitespace()
-            .any(|field| field == engine_pid_field)
-            && engine_exit
-                .split_ascii_whitespace()
-                .any(|field| field == "reason=\"stop_watchdog\"")
-            && engine_exit
-                .split_ascii_whitespace()
-                .any(|field| field.starts_with("exit_code=")),
-        "引擎终态须归属本次看门狗回收的真实进程并包含退出码：{logs}"
+        field(engine_exit, "engine_pid=") == Some(engine_pid_text.as_str())
+            && field(engine_exit, "reason=") == Some("stop_watchdog")
+            && field(engine_exit, "exit_code=").is_some(),
+        "引擎终态须归属本次看门狗回收的真实进程并包含退出码：info={info_logs}；warn={warn_logs}"
     );
     let stopped = broker_record("xberg_broker_stopped")
-        .unwrap_or_else(|| panic!("代理退出事件自身必须落盘（P-10）：{logs}"));
+        .unwrap_or_else(|| panic!("代理退出事件自身必须落盘（P-10）：info={info_logs}；warn={warn_logs}"));
     assert!(
-        stopped
-            .split_ascii_whitespace()
-            .any(|field| field == "exit_code=0")
+        field(stopped, "exit_code=") == Some("0")
             && broker_record("application_stopped").is_some(),
-        "代理实际退出前必须完成日志生命周期并记录退出结果：{logs}"
+        "代理实际退出前必须完成日志生命周期并记录退出结果：info={info_logs}；warn={warn_logs}"
     );
     // XB-23：退出须实际回收本应用拥有的引擎；守卫只负责失败清场，不能把泄漏
     // 强杀后计为成功。

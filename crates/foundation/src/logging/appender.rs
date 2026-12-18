@@ -1,32 +1,38 @@
 use super::*;
 use std::fmt::Write as _;
 use std::fs::{File, TryLockError};
-use std::io;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
-use tracing_subscriber::fmt::format::Writer;
-use tracing_subscriber::fmt::time::FormatTime;
 
-// tracing-appender 保留非阻塞队列；文件容量、分段和保留期只由 BoundedAppender 管理。
+// tracing-appender 在队列排空时 flush；按级别聚合，单批不超过一条记录上限。
 pub(super) struct ObservedWriter {
-    appender: io::BufWriter<BoundedAppender>,
+    appender: BoundedAppender,
+    pending: [Vec<u8>; 4],
     failure_reported: AtomicBool,
 }
 
 impl io::Write for ObservedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let result = self.appender.write(bytes);
-        if let Err(error) = &result {
-            self.report(error);
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            let index = usize::from(line[0].wrapping_sub(b'0'));
+            let record = &line[1..];
+            if index >= LOG_FILES.len() || record.len() > RECORD_LIMIT || !record.ends_with(b"\n") {
+                return Err(io::Error::other("无效的诊断日志记录"));
+            }
+            if self.pending[index].len() + record.len() > RECORD_LIMIT {
+                self.drain(index)?;
+            }
+            self.pending[index].extend_from_slice(record);
         }
-        result
+        Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        let result = self.appender.flush();
-        if let Err(error) = &result {
-            self.report(error);
+        let mut result = Ok(());
+        for index in 0..LOG_FILES.len() {
+            result = result.and(self.drain(index));
         }
         result
     }
@@ -35,9 +41,23 @@ impl io::Write for ObservedWriter {
 impl ObservedWriter {
     pub(super) fn new(appender: BoundedAppender) -> Self {
         Self {
-            appender: io::BufWriter::with_capacity(RECORD_LIMIT, appender),
+            appender,
+            pending: Default::default(),
             failure_reported: AtomicBool::new(false),
         }
+    }
+
+    fn drain(&mut self, index: usize) -> io::Result<()> {
+        let batch = &mut self.pending[index];
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let result = self.appender.append(index, batch);
+        batch.clear();
+        if let Err(error) = &result {
+            self.report(error);
+        }
+        result
     }
 
     fn report(&self, error: &io::Error) {
@@ -169,13 +189,10 @@ pub(super) fn open_appender(
         directory: directory.to_owned(),
         lock,
         wait,
-        writer: None,
-        path: PathBuf::new(),
-        day: u64::MAX,
-        segment: 0,
+        last_cleanup: Instant::now(),
     };
     wait.lock(&appender.lock)?;
-    let result = appender.prepare(RECORD_LIMIT);
+    let result = appender.maintain();
     let unlock = appender.lock.unlock();
     let removed = result?;
     unlock?;
@@ -226,143 +243,170 @@ impl<W: io::Write, F: FnOnce() -> Option<W>> io::Write for DeferredWriter<W, F> 
 }
 
 pub(super) struct BoundedAppender {
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
     lock: File,
     wait: RetentionWait,
-    writer: Option<File>,
-    pub(super) path: PathBuf,
-    day: u64,
-    pub(super) segment: u64,
+    last_cleanup: Instant,
 }
 
 impl BoundedAppender {
-    fn prepare(&mut self, incoming: usize) -> io::Result<u64> {
-        let day = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs()
-            / 86_400;
-        if day != self.day {
-            self.writer = None;
-            self.day = day;
-            self.segment = 0;
-            self.path = self.segment_path();
-        }
-        let mut removed = 0;
-        loop {
-            let metadata = match std::fs::symlink_metadata(&self.path) {
-                Ok(metadata) if metadata.is_file() => Some(metadata),
-                Ok(_) => return Err(io::Error::other("日志路径不是普通文件")),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            let size = metadata.as_ref().map_or(0, std::fs::Metadata::len);
-            if size > FILE_LIMIT {
-                return Err(io::Error::other("已有诊断日志超出容量，需要另行批准迁移"));
+    // 锁覆盖重新打开、容量检查、替换和追加；跨批次不持有可能失效的文件句柄。
+    pub(super) fn append(&mut self, index: usize, bytes: &[u8]) -> io::Result<()> {
+        self.wait.lock(&self.lock)?;
+        let result = (|| {
+            if self.last_cleanup.elapsed() >= Duration::from_secs(3600) {
+                self.maintain()?;
             }
-            // 只有当前 writer 已持有的文件才能继续写；重建或轮转时跳过已占用分段。
-            if self.writer.is_none() && metadata.is_some() {
-                self.advance_segment()?;
-                continue;
-            }
-            if size.saturating_add(u64::try_from(incoming).unwrap_or(u64::MAX)) <= FILE_LIMIT {
-                // 所有进程共享同一把锁。其他进程可能已按策略淘汰本进程的旧分段；
-                // 文件不存在时丢弃旧句柄，重新排他创建，避免向已删除的文件写入。
-                if metadata.is_none() {
-                    self.writer = None;
-                }
-                if self.writer.is_none() {
-                    removed += retain_owned(&self.directory)?;
-                    match std::fs::OpenOptions::new()
-                        .append(true)
-                        .create_new(true)
-                        .open(&self.path)
-                    {
-                        Ok(file) => self.writer = Some(file),
-                        // 排他创建是最终边界；重新检查文件类型并跳过已有普通文件。
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                        Err(error) => return Err(error),
-                    }
-                }
-                return Ok(removed);
-            }
-            self.advance_segment()?;
-        }
-    }
-
-    fn advance_segment(&mut self) -> io::Result<()> {
-        self.writer = None;
-        self.segment = self
-            .segment
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("日志分段编号耗尽"))?;
-        self.path = self.segment_path();
-        Ok(())
-    }
-
-    fn segment_path(&self) -> PathBuf {
-        let mut timestamp = String::new();
-        let _ =
-            tracing_subscriber::fmt::time::SystemTime.format_time(&mut Writer::new(&mut timestamp));
-        let date = timestamp.get(..10).unwrap_or("unknown-date");
-        let run_id = process_run_id();
-        let name = if self.segment == 0 {
-            format!("{LOG_FILE_PREFIX}.{date}.{run_id}.log")
-        } else {
-            format!("{LOG_FILE_PREFIX}.{date}.{run_id}.{}.log", self.segment)
-        };
-        self.directory.join(name)
-    }
-
-    fn write_locked(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        // 非阻塞 worker 按完整事件提交；缓冲批次也只在事件边界刷盘。
-        // 一批最多 RECORD_LIMIT 字节时一次加锁/容量检查，不逐条访问文件系统。
-        if bytes.len() <= RECORD_LIMIT {
-            self.prepare(bytes.len())?;
-            self.writer
-                .as_mut()
-                .ok_or_else(|| io::Error::other("日志写入器不可用"))?
-                .write_all(bytes)?;
-            return Ok(bytes.len());
-        }
-        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-            let summary;
-            let record = if line.len() > RECORD_LIMIT {
-                summary = summarize_record(line)?;
-                summary.as_bytes()
+            let path = self.directory.join(LOG_FILES[index]);
+            let (mut file, size) = open_level(&path, index)?;
+            if size + bytes.len() as u64 > FILE_LIMIT {
+                compact(&path, file, size - FILE_LIMIT * 3 / 4, &cutoff(), bytes)
             } else {
-                line
-            };
-            self.prepare(record.len())?;
-            self.writer
-                .as_mut()
-                .ok_or_else(|| io::Error::other("日志写入器不可用"))?
-                .write_all(record)?;
+                file.write_all(bytes)
+            }
+        })();
+        let unlock = self.lock.unlock();
+        result.and(unlock)
+    }
+
+    fn maintain(&mut self) -> io::Result<u64> {
+        let removed = retain_owned(&self.directory)?;
+        let cutoff = cutoff();
+        for (index, name) in LOG_FILES.iter().enumerate() {
+            let path = self.directory.join(name);
+            let (mut file, size) = open_level(&path, index)?;
+            if size > 0 {
+                let mut stamp = [0; 27];
+                file.read_exact(&mut stamp)?;
+                if stamp.as_slice() < cutoff.as_bytes() {
+                    compact(&path, file, 0, &cutoff, &[])?;
+                }
+            }
         }
-        Ok(bytes.len())
+        self.last_cleanup = Instant::now();
+        Ok(removed)
     }
 }
 
-impl io::Write for BoundedAppender {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.wait.lock(&self.lock)?;
-        let result = self.write_locked(bytes);
-        let unlock = self.lock.unlock();
-        result.and_then(|count| unlock.map(|()| count))
-    }
+fn cutoff() -> String {
+    let utc = time::OffsetDateTime::now_utc() - Duration::from_secs(RETENTION_DAYS * 86400);
+    format!(
+        "{}T{:02}:{:02}:{:02}.{:06}Z",
+        utc.date(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.microsecond()
+    )
+}
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.as_mut().map_or(Ok(()), io::Write::flush)
+fn open_level(path: &Path, index: usize) -> io::Result<(File, u64)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::other("日志路径不是普通文件"));
+    }
+    let mut file = options.open(path)?;
+    let meta = file.metadata()?;
+    let size = meta.len();
+    if !meta.is_file() || size > FILE_LIMIT || has_other_links(&file)? {
+        return Err(io::Error::other("已有日志类型或容量异常"));
+    }
+    if size > 0 {
+        // 同名文件未必属于程序。只接受带诊断前缀和实例标识的完整记录。
+        let mut prefix = [0; 1024];
+        let n = prefix
+            .len()
+            .min(usize::try_from(size).map_err(io::Error::other)?);
+        file.read_exact(&mut prefix[..n])?;
+        let head = &prefix[..n];
+        let marker = [
+            " [DEBUG] thread_id=",
+            " [INFO] thread_id=",
+            " [WARN] thread_id=",
+            " [ERROR] thread_id=",
+        ][index];
+        if head.get(26..29) != Some(b"Z [")
+            || !head.windows(marker.len()).any(|s| s == marker.as_bytes())
+        {
+            return Err(io::Error::other("同名文件不是本程序的分级日志"));
+        }
+        let mut tail = [0; 25];
+        file.seek(SeekFrom::End(-25))?;
+        file.read_exact(&mut tail)?;
+        if !tail.starts_with(b" run_id=")
+            || !tail[8..24].iter().all(u8::is_ascii_hexdigit)
+            || tail[24] != b'\n'
+        {
+            return Err(io::Error::other("日志缺少完整实例标识"));
+        }
+        file.rewind()?;
+    }
+    Ok((file, size))
+}
+
+#[cfg(windows)]
+fn has_other_links(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file 在调用期间持有有效句柄，info 为独占可写结构。
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks > 1)
+}
+
+#[cfg(unix)]
+fn has_other_links(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() > 1)
+}
+
+// 容量淘汰只复制最近约 15 MiB；保留期清理按行判断，不依赖文件修改时间。
+fn compact(
+    path: &Path,
+    mut file: File,
+    skip: u64,
+    cutoff: &str,
+    incoming: &[u8],
+) -> io::Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    file.seek(SeekFrom::Start(skip.saturating_sub(1)))?;
+    let mut input = BufReader::with_capacity(RECORD_LIMIT, file);
+    if skip > 0 {
+        input.skip_until(b'\n')?;
+    }
+    let mut output = io::BufWriter::with_capacity(RECORD_LIMIT, temp.as_file_mut());
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        if line.as_slice() >= cutoff.as_bytes() {
+            output.write_all(&line)?;
+        }
+    }
+    output.write_all(incoming)?;
+    output.flush()?;
+    drop(output);
+    drop(input);
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 // 只在整条记录超限时分配摘要；不截断 UTF-8 或带引号的字段。
 // 保留事件身份、错误元数据及首个可用关联 ID，不复制 span/正文大块内容。
 pub(super) fn summarize_record(bytes: &[u8]) -> io::Result<String> {
-    const KEYS: [&str; 12] = [
-        "timestamp",
-        "level",
-        "pid",
+    const KEYS: [&str; 9] = [
         "thread_id",
         "component",
         "event",
@@ -374,7 +418,11 @@ pub(super) fn summarize_record(bytes: &[u8]) -> io::Result<String> {
         "request_id",
     ];
     let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-    let mut fields: [Option<&str>; 12] = [None; 12];
+    let offset = text
+        .find(" thread_id=")
+        .ok_or_else(|| io::Error::other("日志缺少线程标识"))?;
+    let (prefix, text) = text.split_at(offset + 1);
+    let mut fields = [None; KEYS.len()];
     let mut start = 0;
     let mut quoted = false;
     let mut escaped = false;
@@ -394,7 +442,7 @@ pub(super) fn summarize_record(bytes: &[u8]) -> io::Result<String> {
             if let Some(slot) = KEYS.iter().position(|candidate| *candidate == key) {
                 // 头部身份和首个关联 ID 保持；事件字段位于 span 链之后，
                 // 因而阶段/错误/耗时必须取最后一个，不能被外层 span 同名字段遮蔽。
-                if fields[slot].is_none() || (6..10).contains(&slot) {
+                if fields[slot].is_none() || (3..7).contains(&slot) {
                     fields[slot] = Some(field);
                 }
             }
@@ -407,14 +455,20 @@ pub(super) fn summarize_record(bytes: &[u8]) -> io::Result<String> {
         .map(|field| field.len() + 1)
         .sum::<usize>()
         + 80;
-    let mut summary = String::with_capacity(capacity.min(RECORD_LIMIT));
+    let mut summary = String::with_capacity((capacity + prefix.len()).min(RECORD_LIMIT));
+    summary.push_str(prefix);
     for field in fields.into_iter().flatten() {
         if summary.len() + field.len() + 80 < RECORD_LIMIT {
             summary.push_str(field);
             summary.push(' ');
         }
     }
-    let _ = writeln!(summary, "truncated=true original_bytes={}", bytes.len());
+    let _ = writeln!(
+        summary,
+        "truncated=true original_bytes={} run_id={:016x}",
+        bytes.len() - 1,
+        diagnostic_run_id()
+    );
     Ok(summary)
 }
 
@@ -463,8 +517,7 @@ pub(super) fn product_log_name(name: &str) -> bool {
     log_date(date) && owned_identity && parts.next().is_none_or(numeric) && parts.next().is_none()
 }
 
-/// 唯一保留机制：先校验归属和容量，再按修改时间、文件名排序；不遍历链接。
-/// 调用时新分段尚未创建，为其预留一个名额。
+/// 旧版分段按原保留期自然淘汰，不占用新文件配额。
 fn retain_owned(directory: &Path) -> io::Result<u64> {
     let mut owned = Vec::new();
     for entry in std::fs::read_dir(directory)? {
@@ -476,19 +529,16 @@ fn retain_owned(directory: &Path) -> io::Result<u64> {
         if !metadata.is_file() {
             continue;
         }
-        if metadata.len() > FILE_LIMIT {
+        if metadata.len() > 1024 * 1024 {
             return Err(io::Error::other("已有诊断日志超出容量，需要另行批准迁移"));
         }
         owned.push((metadata.modified()?, entry.path()));
     }
-    owned.sort_unstable();
     let cutoff = SystemTime::now() - Duration::from_secs(RETENTION_DAYS * 24 * 3600);
-    let mut remaining = owned.len();
     let mut removed = 0;
     for (modified, path) in owned {
-        if modified < cutoff || remaining >= FILE_COUNT_LIMIT {
+        if modified < cutoff {
             std::fs::remove_file(path)?;
-            remaining -= 1;
             removed += 1;
         }
     }

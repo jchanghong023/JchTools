@@ -61,7 +61,7 @@ pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
     );
     let _entered = span.enter();
     let mut stage = "proxy_selection";
-    tracing::info!(component = "jchocr", event = "image_download_route_selection", stage, target = %url_origin(&url), "选择图片下载路由");
+    tracing::debug!(component = "jchocr", event = "image_download_route_selection", stage, target = %url_origin(&url), "选择图片下载路由");
     let result = (|| {
         let proxy = jchtools_foundation::system_proxy::read();
         for hop in 0..3 {

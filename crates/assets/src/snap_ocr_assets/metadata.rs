@@ -41,13 +41,13 @@ pub(super) fn fetch_release_json_with_proxy(
         let attempt_started = std::time::Instant::now();
         let mut stage = "cancel_check";
         let mut byte_count = 0;
-        tracing::info!(
+        tracing::debug!(
             event = "release_metadata_attempt_started",
             attempt = attempt_number,
             "发布元数据查询尝试开始"
         );
         if direct {
-            tracing::info!(
+            tracing::debug!(
                 event = "release_metadata_direct_started",
                 "发布元数据开始直连回退"
             );
@@ -76,7 +76,7 @@ pub(super) fn fetch_release_json_with_proxy(
             let mut bytes = Vec::new();
             let mut buffer = [0_u8; 8192];
             stage = "body_read";
-            tracing::info!(
+            tracing::debug!(
                 event = "release_metadata_body_started",
                 read_timeout_ms = 60_000,
                 "发布元数据读取开始"
@@ -99,7 +99,7 @@ pub(super) fn fetch_release_json_with_proxy(
             }
             ensure_not_cancelled(cancel).map_err(|error| (error, false))?;
             stage = "json_parse";
-            tracing::info!(
+            tracing::debug!(
                 event = "release_metadata_body_completed",
                 bytes = byte_count,
                 elapsed_ms = jchtools_foundation::logging::elapsed_ms(attempt_started),

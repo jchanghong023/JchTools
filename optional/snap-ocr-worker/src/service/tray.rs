@@ -459,7 +459,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 })
             });
             if let Some((commands, command)) = command {
-                tracing::info!(event = "ocr_hotkey_received", "收到截图热键");
+                tracing::debug!(event = "ocr_hotkey_received", "收到截图热键");
                 let _ = commands.send(command);
             }
             return 0;

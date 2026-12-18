@@ -277,7 +277,7 @@ impl RemoteEndpoint {
                 .as_millis(),
         )
         .unwrap_or(0);
-        tracing::info!(event = "sharing_dispatch_sent", %attempt, remaining_ms = job.remaining_ms, "分派节点任务");
+        tracing::debug!(event = "sharing_dispatch_sent", %attempt, remaining_ms = job.remaining_ms, "分派节点任务");
         Some(ToNode::Dispatch(job))
     }
 
@@ -392,7 +392,7 @@ pub(super) fn serve(
     let started = Instant::now();
     let link = Link::new("websocket_upgrade");
     let generation = link.generation;
-    tracing::info!(event = "sharing_websocket_accepted", %ip, %generation, protocol = "ws", path = "/internal/nodes", "收到共享节点连接");
+    tracing::debug!(event = "sharing_websocket_accepted", %ip, %generation, protocol = "ws", path = "/internal/nodes", "收到共享节点连接");
     let ws = match websocket::server(stream, headers) {
         Ok(ws) => ws,
         Err(fault) => {
@@ -444,7 +444,7 @@ fn center_session(
     let id = advert.id;
     let generation = link.generation;
     let endpoint = Arc::new(RemoteEndpoint::default());
-    tracing::info!(event = "sharing_node_registration_requested", node_id = %id, %generation, %ip, %login, "收到节点注册");
+    tracing::debug!(event = "sharing_node_registration_requested", node_id = %id, %generation, %ip, %login, "收到节点注册");
     if !pool.register(generation, advert, ip, login, endpoint.clone()) {
         tracing::warn!(event = "sharing_node_registration_rejected", node_id = %id, %generation, %ip, reason = "ip_occupied", "节点注册被拒绝");
         session.send(ToNode::IpOccupied)?;
@@ -491,7 +491,7 @@ fn center_session(
                     heartbeat = true;
                 }
                 ToCenter::Report(report) if catalogs && report.advert.id == id => {
-                    tracing::info!(event = "sharing_model_report_received", node_id = %id, %generation, revision = report.revision, qualified = report.advert.models.len(), "收到节点模型资格报告");
+                    tracing::debug!(event = "sharing_model_report_received", node_id = %id, %generation, revision = report.revision, qualified = report.advert.models.len(), "收到节点模型资格报告");
                     if !pool.report(generation, report.into_owned()) {
                         return Ok("lease_expired_or_replaced");
                     }
@@ -731,7 +731,7 @@ impl LocalCalls {
         match message {
             ToNode::Dispatch(job) => {
                 let attempt = job.attempt;
-                tracing::info!(event = "sharing_dispatch_received", %attempt, remaining_ms = job.remaining_ms, "收到节点任务");
+                tracing::debug!(event = "sharing_dispatch_received", %attempt, remaining_ms = job.remaining_ms, "收到节点任务");
                 let run = if self.runs.len() >= MAX_CALLS {
                     Err(Fault::Busy)
                 } else if job.remaining_ms == 0 {
@@ -824,7 +824,7 @@ fn node_session(
     // 连接成功还未接收本次目录。旧中心也不能用缓存资格分派任务。
     advert.models.clear();
     let id = advert.id;
-    tracing::info!(event = "sharing_node_registration_sent", node_id = %id, %generation, catalogs, "发送节点注册");
+    tracing::debug!(event = "sharing_node_registration_sent", node_id = %id, %generation, catalogs, "发送节点注册");
     session.send(ToCenter::Register(advert))?;
     match session.expect(&|| !active())? {
         ToNode::Registered => {
@@ -924,7 +924,7 @@ fn node_session(
                     next_heartbeat = now + HEARTBEAT;
                     pending = message;
                     if catalogs {
-                        tracing::info!(event = "sharing_model_report_sent", node_id = %id, %generation, revision = current.revision, qualified = current.advert.models.len(), "发送节点模型资格报告");
+                        tracing::debug!(event = "sharing_model_report_sent", node_id = %id, %generation, revision = current.revision, qualified = current.advert.models.len(), "发送节点模型资格报告");
                         session.send(ToCenter::Report(Cow::Borrowed(&current)))?;
                     } else {
                         session.send(ToCenter::Heartbeat(current.advert.clone()))?;

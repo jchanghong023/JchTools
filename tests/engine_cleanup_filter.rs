@@ -433,13 +433,8 @@ mod bounded_engine_warning_regression {
             "candidate validation must never execute the rejected engine"
         );
         drop(guard);
-        let mut diagnostics = String::new();
-        for entry in fs::read_dir(state.join("logs")).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|extension| extension == "log") {
-                diagnostics.push_str(&fs::read_to_string(path).unwrap());
-            }
-        }
+        let diagnostics =
+            fs::read_to_string(state.join("logs").join("warn.log")).unwrap_or_default();
         assert!(
             diagnostics.contains("event=engine_candidate_rejected"),
             "real rejection must reach the controlled diagnostic logs"

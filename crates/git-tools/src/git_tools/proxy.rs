@@ -14,12 +14,12 @@ pub(super) fn environment(
     push: bool,
 ) -> Result<Option<(&'static str, String)>> {
     if remote == "." {
-        tracing::info!(event = "git_proxy_local", remote, "本地远端无需代理");
+        tracing::debug!(event = "git_proxy_local", remote, "本地远端无需代理");
         return Ok(None);
     }
     let proxy = jchtools_foundation::system_proxy::read();
     if !proxy.is_enabled() {
-        tracing::info!(event = "git_proxy_disabled", "系统代理未启用");
+        tracing::debug!(event = "git_proxy_disabled", "系统代理未启用");
         return Ok(None);
     }
     // remote get-url 由 Git 展开 insteadOf / pushInsteadOf，不能按配置原文选择例外表。
@@ -52,7 +52,7 @@ pub fn system_proxy_default(
         .iter()
         .any(|name| jchtools_foundation::logging::environment_var(name).is_some())
     {
-        tracing::info!(
+        tracing::debug!(
             event = "git_proxy_inherited",
             target,
             variable,
@@ -62,12 +62,12 @@ pub fn system_proxy_default(
     }
     let endpoint = proxy.endpoint_for_url(url);
     if endpoint.is_some() {
-        tracing::info!(
+        tracing::debug!(
             event = "git_system_proxy_default", target, variable, endpoint = %safe_endpoint(endpoint.as_deref().unwrap_or_default()),
             "已为 Git 提供 Windows 系统代理缺省值，Git 显式配置和环境绕过规则优先"
         );
     } else {
-        tracing::info!(
+        tracing::debug!(
             event = "git_system_proxy_bypassed",
             target,
             variable,

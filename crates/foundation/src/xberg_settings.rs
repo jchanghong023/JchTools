@@ -48,23 +48,22 @@ pub fn state_dir() -> Result<PathBuf, String> {
         tracing::info_span!("state_directory", operation_id = %id, request_id = %id, attempt = 1)
             .entered();
     let started = std::time::Instant::now();
-    tracing::info!(
+    tracing::debug!(
         event = "state_directory_requested",
         source = "ProjectDirs",
         "定位用户状态目录"
     );
     let result = state_dir_unlogged();
     let elapsed_ms = crate::logging::elapsed_ms(started);
-    match &result {
-        Ok(path) => {
-            tracing::info!(event = "state_directory_resolved", path = %path.display(), elapsed_ms, "状态目录已定位")
-        }
-        Err(_) => tracing::error!(
+    if let Ok(path) = &result {
+        tracing::debug!(event = "state_directory_resolved", path = %path.display(), elapsed_ms, "状态目录已定位");
+    } else {
+        tracing::error!(
             event = "state_directory_failed",
             stage = "resolve",
             elapsed_ms,
             "无法定位状态目录"
-        ),
+        );
     }
     result
 }
@@ -198,7 +197,7 @@ pub fn settings() -> Result<Settings, String> {
     observe("read_sources", || {
         let result = settings_inner();
         if let Ok(value) = &result {
-            tracing::info!(
+            tracing::debug!(
                 event = "settings_sources_loaded",
                 source = value.source.value(),
                 custom_present = value.custom.is_some(),

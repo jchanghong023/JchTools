@@ -35,7 +35,7 @@ pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> crate::Result<Vec<u8>> {
     let _scope = tracing::info_span!("dpapi", request_id = %jchtools_foundation::logging::new_operation_id(), attempt=1,
         operation=if encrypt { "protect" } else { "unprotect" }).entered();
     let began = std::time::Instant::now();
-    tracing::info!(
+    tracing::debug!(
         event = "meeting_dpapi_started",
         scope = "current_user",
         "调用 Windows 凭据保护"
@@ -92,7 +92,7 @@ pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> crate::Result<Vec<u8>> {
     data.fill(0);
     // SAFETY: 仅释放一次本次 DPAPI 调用返回的缓冲区。
     unsafe { LocalFree(output.pbData.cast()) };
-    tracing::info!(
+    tracing::debug!(
         event = "meeting_dpapi_completed",
         operation = if encrypt { "protect" } else { "unprotect" },
         elapsed_ms = jchtools_foundation::logging::elapsed_ms(began),
@@ -134,7 +134,7 @@ fn check(ok: i32, stage: &str) -> Reply<()> {
         tracing::warn!(event="meeting_transport_stage_failed", stage, error_type=?error, "WinHTTP 阶段失败");
         Err(error)
     } else {
-        tracing::info!(
+        tracing::debug!(
             event = "meeting_transport_stage_completed",
             stage,
             "WinHTTP 阶段完成"
@@ -210,7 +210,7 @@ fn observe_connection(handle: &Handle) {
         );
         return;
     }
-    tracing::info!(event = "meeting_connection_observed", local = ?connection_address(&info.LocalAddress),
+    tracing::debug!(event = "meeting_connection_observed", local = ?connection_address(&info.LocalAddress),
         peer = ?connection_address(&info.RemoteAddress), proxy_mode = "direct",
         "WinHTTP 直连会话的本地地址和对端地址");
 }
@@ -218,7 +218,7 @@ fn observe_connection(handle: &Handle) {
 pub(crate) struct Http(Handle);
 impl Http {
     pub(crate) fn new() -> Reply<Self> {
-        tracing::info!(
+        tracing::debug!(
             event = "meeting_transport_open",
             proxy_mode = "direct",
             system_proxy_used = false,
@@ -239,7 +239,7 @@ impl Http {
             unsafe { WinHttpSetTimeouts(session.0, 30000, 30000, 30000, 30000) },
             "timeouts",
         )?;
-        tracing::info!(
+        tracing::debug!(
             event = "meeting_transport_ready",
             cookie_policy = "client_memory",
             proxy_mode = "direct",
@@ -257,7 +257,7 @@ impl Transport for Http {
         Ok(())
     }
     fn request(&mut self, url: &url::Url, headers: &str, body: Option<&[u8]>) -> Reply<Response> {
-        tracing::info!(event="meeting_transport_started", target=%url.origin().ascii_serialization(), method=if body.is_some() { "POST" } else { "GET" }, proxy_mode="direct", access_type=WINHTTP_ACCESS_TYPE_NO_PROXY, "开始 WinHTTP 请求");
+        tracing::debug!(event="meeting_transport_started", target=%url.origin().ascii_serialization(), method=if body.is_some() { "POST" } else { "GET" }, proxy_mode="direct", access_type=WINHTTP_ACCESS_TYPE_NO_PROXY, "开始 WinHTTP 请求");
         let host = wide(url.host_str().ok_or(Error::Redirect)?);
         let port = url.port_or_known_default().ok_or(Error::Redirect)?;
         let path = wide(&url[url::Position::BeforePath..url::Position::AfterQuery]);
@@ -339,7 +339,7 @@ impl Transport for Http {
                 );
                 Error::Protocol
             })?;
-        tracing::info!(
+        tracing::debug!(
             event = "meeting_transport_response",
             status,
             "已收到 HTTP 响应"
@@ -372,7 +372,7 @@ impl Transport for Http {
             }
             result.extend_from_slice(&chunk[..read as usize]);
         }
-        tracing::info!(
+        tracing::debug!(
             event = "meeting_transport_completed",
             status,
             response_bytes = result.len(),

@@ -116,10 +116,10 @@ fn merge_task(
     match write_merge_entries(entries, target, control, on_event) {
         Ok(()) => {
             *stage = "output_commit";
-            tracing::info!(event = "md_output_commit_started", source = %temp_path.display(), target = %output.display(), "开始发布合并结果");
+            tracing::debug!(event = "md_output_commit_started", source = %temp_path.display(), target = %output.display(), "开始发布合并结果");
             match std::fs::rename(&temp_path, output) {
                 Ok(()) => {
-                    tracing::info!(event = "md_output_commit_completed", source = %temp_path.display(), target = %output.display(), "合并结果已发布");
+                    tracing::debug!(event = "md_output_commit_completed", source = %temp_path.display(), target = %output.display(), "合并结果已发布");
                     Ok(MergeStats {
                         files: entries.len(),
                     })
@@ -192,7 +192,7 @@ fn write_merge_entries(
         let _item_entered = item_span.enter();
         let item_started = std::time::Instant::now();
         let mut item_stage = "callback";
-        tracing::info!(event = "md_merge_item_started", "MD合并输入项开始");
+        tracing::debug!(event = "md_merge_item_started", "MD合并输入项开始");
         let item_result: Result<()> = (|| {
             control.checkpoint()?;
             on_event(MdProgress::FileStarted(index + 1, entries.len()))?;

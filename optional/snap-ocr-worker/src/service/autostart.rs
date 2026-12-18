@@ -141,7 +141,7 @@ fn clear_system_approval(run_path: &str) -> Result<(), String> {
 pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostartValue, String> {
     let request_id = crate::logging::new_operation_id();
     let started = std::time::Instant::now();
-    tracing::info!(component = "snap_autostart", event = "registry_read_started", operation_id = %request_id, request_id = %request_id, attempt = 1, root = "HKCU", subkey = registry_path, value_name = VALUE, view = "default", "读取开机启动项");
+    tracing::debug!(component = "snap_autostart", event = "registry_read_started", operation_id = %request_id, request_id = %request_id, attempt = 1, root = "HKCU", subkey = registry_path, value_name = VALUE, view = "default", "读取开机启动项");
     let mut key: HKEY = std::ptr::null_mut();
     let path = protocol::wide(registry_path);
     let name = protocol::wide(VALUE);
@@ -155,9 +155,9 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
             &raw mut key,
         )
     };
-    tracing::info!(component = "snap_autostart", event = "registry_open_result", operation_id = %request_id, request_id = %request_id, attempt = 1, status = opened, "注册表打开结果");
+    tracing::debug!(component = "snap_autostart", event = "registry_open_result", operation_id = %request_id, request_id = %request_id, attempt = 1, status = opened, "注册表打开结果");
     if opened == ERROR_FILE_NOT_FOUND {
-        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = opened, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
+        tracing::debug!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = opened, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
         return Ok(StoredAutostartValue::Absent);
     }
     if opened != ERROR_SUCCESS {
@@ -177,9 +177,9 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
             &raw mut size,
         )
     };
-    tracing::info!(component = "snap_autostart", event = "registry_query_metadata", operation_id = %request_id, request_id = %request_id, attempt = 1, status = code, value_type = ty, size, "注册表值元数据");
+    tracing::debug!(component = "snap_autostart", event = "registry_query_metadata", operation_id = %request_id, request_id = %request_id, attempt = 1, status = code, value_type = ty, size, "注册表值元数据");
     if code == ERROR_FILE_NOT_FOUND {
-        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
+        tracing::debug!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
         // SAFETY: key 由上文打开，本分支关闭后不再使用。
         unsafe { RegCloseKey(key) };
         return Ok(StoredAutostartValue::Absent);
@@ -225,7 +225,7 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
         .collect::<Vec<_>>();
     let command = String::from_utf16_lossy(&units);
     if let Some((path, _)) = quoted_target(&command) {
-        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "success", path = %path.display(), elapsed_ms = started.elapsed().as_millis() as u64);
+        tracing::debug!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "success", path = %path.display(), elapsed_ms = started.elapsed().as_millis() as u64);
     } else {
         tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "invalid", elapsed_ms = started.elapsed().as_millis() as u64);
     }

@@ -19,7 +19,7 @@ pub fn find_git() -> Result<PathBuf> {
     let span = jchtools_foundation::logging::operation_span("git", "resolve_executable");
     let _entered = span.enter();
     let started = std::time::Instant::now();
-    tracing::info!(event = "git_resolve_started", "开始查找 Git 可执行程序");
+    tracing::debug!(event = "git_resolve_started", "开始查找 Git 可执行程序");
     let result = (|| {
         if let Some(paths) = jchtools_foundation::logging::environment_var("PATH") {
             for directory in std::env::split_paths(&paths) {
@@ -88,7 +88,7 @@ fn run_git_with_proxy(
     let request_id = jchtools_foundation::logging::new_operation_id();
     let request_span = tracing::info_span!("git_request", request_id = %request_id, attempt = 1);
     let _request_entered = request_span.enter();
-    tracing::info!(event = "git_command_started", request_id, attempt = 1, stage,
+    tracing::debug!(event = "git_command_started", request_id, attempt = 1, stage,
         executable = %git.display(), cwd = %cwd.display(),
         proxy_override = proxy.map(|(name, _)| name).unwrap_or("none"),
         argument_count = args.len(),
@@ -108,7 +108,7 @@ fn run_git_with_proxy(
     // G-15：停止只在命令边界生效，不能因宿主 deadline 强杀 Git/hook/filter。
     let result = process::run_to_completion(&mut command);
     match &result {
-        Ok(out) if out.status.success() => tracing::info!(
+        Ok(out) if out.status.success() => tracing::debug!(
             event = "git_command_completed",
             request_id,
             attempt = 1,

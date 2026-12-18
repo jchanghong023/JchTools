@@ -104,7 +104,7 @@ fn convert_output(
     let _entered = span.enter();
     let started = std::time::Instant::now();
     let mut stage = "input";
-    tracing::info!(
+    tracing::debug!(
         event = "document_conversion_started",
         input_path = %path.display(),
         runtime_dir = %runtime_dir.display(),
@@ -147,7 +147,7 @@ fn convert_output(
     })();
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     if let Ok(document) = &result {
-        tracing::info!(
+        tracing::debug!(
             event = "document_conversion_completed",
             elapsed_ms,
             markdown_bytes = document.markdown.len(),

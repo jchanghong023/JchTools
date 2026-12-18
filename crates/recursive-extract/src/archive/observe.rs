@@ -9,7 +9,7 @@ pub(super) fn observe_archive<T>(
     let _entered = span.enter();
     let started = std::time::Instant::now();
     let mut stage = "archive_boundary";
-    tracing::info!(
+    tracing::debug!(
         event = "archive_operation_started",
         operation,
         "归档操作开始"
@@ -17,7 +17,7 @@ pub(super) fn observe_archive<T>(
     let result = run(&mut stage);
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     match &result {
-        Ok(_) => tracing::info!(
+        Ok(_) => tracing::debug!(
             event = "archive_operation_completed",
             operation,
             stage,

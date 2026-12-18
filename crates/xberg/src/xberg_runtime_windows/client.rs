@@ -27,19 +27,19 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
     let mut attempt = 0u64;
     let result = (|| {
         let name = pipe_name()?;
-        tracing::info!(event = "xberg_broker_pipe_selected", pipe = %name, allow_start = start, "选择共享代理管道");
+        tracing::debug!(event = "xberg_broker_pipe_selected", pipe = %name, allow_start = start, "选择共享代理管道");
         let open = || OpenOptions::new().read(true).write(true).open(&name);
         if Instant::now() >= deadline {
             return Err("共享 Xberg 代理连接期限已到".into());
         }
         attempt += 1;
-        tracing::info!(
+        tracing::debug!(
             event = "xberg_broker_connect_attempt_started",
             attempt, pipe = %name, "开始连接代理管道"
         );
         match open() {
             Ok(pipe) => {
-                tracing::info!(
+                tracing::debug!(
                     event = "xberg_broker_connect_attempt_completed",
                     attempt,
                     "代理管道连接成功"
@@ -49,7 +49,7 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
             Err(error) => {
                 last_error_code = error.raw_os_error();
                 if matches!(last_error_code, Some(2 | 231)) {
-                    tracing::info!(
+                    tracing::debug!(
                         event = "xberg_broker_pipe_pending",
                         attempt,
                         error_code = last_error_code,
@@ -108,13 +108,13 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
         }
         loop {
             attempt = attempt.saturating_add(1);
-            tracing::info!(
+            tracing::debug!(
                 event = "xberg_broker_connect_attempt_started",
                 attempt, pipe = %name, "开始连接代理管道"
             );
             match open() {
                 Ok(pipe) => {
-                    tracing::info!(
+                    tracing::debug!(
                         event = "xberg_broker_connect_attempt_completed",
                         attempt,
                         "代理管道连接成功"
@@ -124,7 +124,7 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
                 Err(error) => {
                     last_error_code = error.raw_os_error();
                     if matches!(last_error_code, Some(2 | 231)) {
-                        tracing::info!(
+                        tracing::debug!(
                             event = "xberg_broker_pipe_pending",
                             attempt,
                             error_code = last_error_code,
@@ -250,7 +250,7 @@ fn exchange_with_submission(
     let mut stage = "io_deadline";
     let peer_pid = pipe_server_pid(&pipe);
     let request_id = super::diagnostic_id(envelope["request"]["id"].as_str());
-    tracing::info!(
+    tracing::debug!(
         event = "xberg_exchange_started",
         request_id,
         attempt = 1,
@@ -263,7 +263,7 @@ fn exchange_with_submission(
         let mut deadline = Some(IoDeadline::new(timeout)?);
         stage = "write";
         write_json(&mut pipe, envelope)?;
-        tracing::info!(
+        tracing::debug!(
             event = "xberg_request_sent",
             request_id,
             peer_pid,
@@ -276,7 +276,7 @@ fn exchange_with_submission(
             submitted,
             (envelope["request"]["command"] == "ocr_snapshot").then_some(&mut deadline),
         )?;
-        tracing::info!(
+        tracing::debug!(
             event = "xberg_response_received",
             request_id,
             attempt = 1,
@@ -333,7 +333,7 @@ pub(super) fn log_response(
             "共享引擎返回失败结果，通信成功不代表业务成功"
         );
     } else if command == "keepalive" {
-        tracing::info!(
+        tracing::debug!(
             event = "xberg_response_completed",
             side,
             request_id,
@@ -381,7 +381,7 @@ pub(crate) fn request(
     let _entered = span.enter();
     let command = super::diagnostic_command(value["command"].as_str());
     if command == "keepalive" {
-        tracing::info!(
+        tracing::debug!(
             event = "xberg_client_request_started",
             attempt = 1,
             parent_operation_id,

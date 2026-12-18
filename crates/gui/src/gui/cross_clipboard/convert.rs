@@ -191,7 +191,7 @@ fn stage_document(extension: &str, bytes: &[u8]) -> Result<(tempfile::TempDir, P
         .map_err(|error| format!("无法建立文档转换临时目录：{error}"))?;
     let path = std::path::absolute(temp.path().join(format!("input.{extension}")))
         .map_err(|error| format!("无法解析临时文件路径：{error}"))?;
-    tracing::info!(
+    tracing::debug!(
         event = "cross_clipboard_document_stage_started",
         path = %path.display(),
         bytes = bytes.len(),
@@ -207,7 +207,7 @@ fn stage_document(extension: &str, bytes: &[u8]) -> Result<(tempfile::TempDir, P
         );
         format!("无法写入文档转换临时文件：{error}")
     })?;
-    tracing::info!(
+    tracing::debug!(
         event = "cross_clipboard_document_stage_completed",
         path = %path.display(),
         bytes = bytes.len(),

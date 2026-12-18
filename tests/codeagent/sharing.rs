@@ -83,12 +83,10 @@ impl Machine {
         let mut events = 0;
         let mut started = std::collections::BTreeSet::new();
         let mut finished = std::collections::BTreeSet::new();
-        for file in walkdir::WalkDir::new(self.root.path().join("logs"))
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|f| f.file_type().is_file())
-        {
-            let bytes = std::fs::read(file.path()).unwrap();
+        for name in ["debug.log", "info.log", "warn.log", "error.log"] {
+            let Ok(bytes) = std::fs::read(self.root.path().join("logs").join(name)) else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&bytes);
             safe(&text);
             for line in text.lines().filter(|line| line.contains("event=")) {
@@ -101,11 +99,10 @@ impl Machine {
                     continue;
                 };
                 let id = line
-                    .split_once("request_id=")
-                    .unwrap()
-                    .1
-                    .trim_start_matches('"');
-                ids.insert(uuid::Uuid::parse_str(&id[..36]).unwrap());
+                    .split_ascii_whitespace()
+                    .find_map(|field| field.strip_prefix("request_id="))
+                    .unwrap();
+                ids.insert(uuid::Uuid::parse_str(id.trim_matches('"')).unwrap());
             }
         }
         assert!(events > 0);

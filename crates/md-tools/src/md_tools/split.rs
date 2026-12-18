@@ -238,7 +238,7 @@ fn split_task(
         let _item_entered = item_span.enter();
         let item_started = std::time::Instant::now();
         let mut item_stage = "callback";
-        tracing::info!(
+        tracing::debug!(
             event = "md_split_item_started",
             bytes = end.saturating_sub(start),
             "MD分片开始"
@@ -284,11 +284,11 @@ fn split_task(
                     .with_context(|| format!("写分片失败（磁盘可能已满）：{}", path.display()))?;
                 drop(out);
                 item_stage = "output_commit";
-                tracing::info!(event = "md_output_commit_started", source = %temp_path.display(), target = %path.display(), "开始发布分片");
+                tracing::debug!(event = "md_output_commit_started", source = %temp_path.display(), target = %path.display(), "开始发布分片");
                 let committed = std::fs::rename(&temp_path, &path);
                 match &committed {
                     Ok(()) => {
-                        tracing::info!(event = "md_output_commit_completed", source = %temp_path.display(), target = %path.display(), "分片已发布")
+                        tracing::debug!(event = "md_output_commit_completed", source = %temp_path.display(), target = %path.display(), "分片已发布")
                     }
                     Err(error) => {
                         tracing::error!(event = "md_output_commit_failed", source = %temp_path.display(), target = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "分片发布失败")

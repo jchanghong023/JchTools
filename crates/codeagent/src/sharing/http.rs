@@ -115,7 +115,7 @@ fn serve(stream: TcpStream, rt: Arc<Runtime>, stop: Arc<AtomicBool>, ip: &str) -
         &operation_id,
     );
     let _entered = span.enter();
-    tracing::info!(event = "sharing_http_connection_received", %ip, "收到共享服务连接");
+    tracing::debug!(event = "sharing_http_connection_received", %ip, "收到共享服务连接");
     let result = serve_request(stream, rt, stop, ip);
     if let Err(e) = &result {
         tracing::warn!(event = "sharing_http_connection_failed", error_type = ?e.kind(), error_code = ?e.raw_os_error(), "共享服务连接未完成");
@@ -458,7 +458,7 @@ fn respond(
 fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let (host, port) = cfg.target();
-    tracing::info!(event = "sharing_query_requested", %operation_id, %host, port, %path, method = "GET", "请求共享中心数据");
+    tracing::debug!(event = "sharing_query_requested", %operation_id, %host, port, %path, method = "GET", "请求共享中心数据");
     let result = (|| {
         let deadline = Instant::now() + PROBE;
         let mut stream = transport::tcp(host, port, PROBE, &|| false)?;
@@ -479,7 +479,7 @@ fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, 
         {
             return Err(Fault::Broken);
         }
-        tracing::info!(event = "sharing_query_headers_received", %operation_id, status = ?response.code, "收到共享中心响应头");
+        tracing::debug!(event = "sharing_query_headers_received", %operation_id, status = ?response.code, "收到共享中心响应头");
         if response.code != Some(200) {
             return Err(Fault::Offline);
         }
@@ -500,12 +500,12 @@ fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, 
             }
             bytes.extend_from_slice(&buf[..n]);
         }
-        tracing::info!(event = "sharing_query_response", %operation_id, status = 200, bytes = size, "收到共享中心响应");
+        tracing::debug!(event = "sharing_query_response", %operation_id, status = 200, bytes = size, "收到共享中心响应");
         serde_json::from_slice(&bytes[end..end + size]).map_err(|_| Fault::Broken)
     })();
     match &result {
         Ok(_) => {
-            tracing::info!(event = "sharing_query_completed", %operation_id, "共享中心查询完成")
+            tracing::debug!(event = "sharing_query_completed", %operation_id, "共享中心查询完成")
         }
         Err(fault) => {
             tracing::warn!(event = "sharing_query_failed", %operation_id, ?fault, "共享中心查询失败")

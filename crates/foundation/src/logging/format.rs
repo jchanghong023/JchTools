@@ -155,17 +155,36 @@ pub(super) fn header(
     component: &str,
     event: &str,
 ) -> fmt::Result {
-    writer.write_str("timestamp=")?;
+    // 队列内首字节为分流标记，落盘前剥离。混合批次中的告警也独立分流。
+    writer.write_char(match level {
+        tracing::Level::ERROR => '3',
+        tracing::Level::WARN => '2',
+        tracing::Level::INFO => '1',
+        _ => '0',
+    })?;
     tracing_subscriber::fmt::time::SystemTime.format_time(writer)?;
     write!(
         writer,
-        " level={level} pid={} thread_id={:?} component=",
-        std::process::id(),
+        " [{}] [{level}] thread_id={:?} component=",
+        lifecycle::service_name(),
         std::thread::current().id()
     )?;
     atom(writer, component)?;
     writer.write_str(" event=")?;
-    atom(writer, event)
+    atom(writer, event)?;
+    #[cfg(feature = "test-hooks")]
+    if component == "logging" && event == "application_started" {
+        if let Ok(marker) = std::env::var("JCHTOOLS_TEST_LAUNCH") {
+            if marker.len() == 32 && marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+                write!(writer, " test_launch={marker}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn finish_record(writer: &mut Writer<'_>) -> fmt::Result {
+    writeln!(writer, " run_id={:016x}", diagnostic_run_id())
 }
 
 impl<S> FormatEvent<S, DiagnosticFields> for DiagnosticEvent
@@ -191,10 +210,11 @@ where
                 "logging",
                 "diagnostic_queue_dropped",
             )?;
-            writeln!(
+            write!(
                 writer,
                 " dropped_lines={dropped} message=\"诊断日志队列记录丢失\""
             )?;
+            finish_record(&mut writer)?;
         }
         let mut fields = HeaderVisitor::default();
         event.record(&mut fields);
@@ -223,6 +243,6 @@ where
         };
         event.record(&mut visitor);
         visitor.result?;
-        writeln!(writer)
+        finish_record(&mut writer)
     }
 }

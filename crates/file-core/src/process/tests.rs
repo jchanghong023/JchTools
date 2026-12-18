@@ -25,7 +25,7 @@ impl Write for DiagnosticBuffer {
     }
 }
 
-// P-10：用真实子进程输出的 PID 核对默认 INFO 级别的磁盘诊断，不依赖 DEBUG subscriber。
+// P-10：用真实子进程输出的 PID 核对默认 DEBUG 级别的磁盘诊断，不依赖测试 subscriber。
 #[cfg(windows)]
 fn review_f08_default_lifecycle_logs(test_name: &str, streaming: bool) {
     const CHILD: &str = "JCHTOOLS_REVIEW_F08_LOG_CHILD";
@@ -36,7 +36,7 @@ fn review_f08_default_lifecycle_logs(test_name: &str, streaming: bool) {
             .env_remove("JCH_LOG_LEVEL")
             .status()
             .unwrap();
-        assert!(status.success(), "默认 INFO 子进程生命周期诊断回归失败");
+        assert!(status.success(), "默认 DEBUG 子进程生命周期诊断回归失败");
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -78,13 +78,17 @@ fn review_f08_default_lifecycle_logs(test_name: &str, streaming: bool) {
     let child_pid = lines[0].trim().parse::<u32>().unwrap();
     assert!(child_pid > 0);
     assert_eq!(lines[1].trim(), "review-f08-output");
-    let mut text = String::new();
-    for entry in std::fs::read_dir(directory.path().join("logs")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|extension| extension == "log") {
-            text.push_str(&std::fs::read_to_string(path).unwrap());
-        }
-    }
+    let debug_text =
+        std::fs::read_to_string(directory.path().join("logs/debug.log")).unwrap_or_default();
+    let info_text =
+        std::fs::read_to_string(directory.path().join("logs/info.log")).unwrap_or_default();
+    assert!(
+        !info_text.contains("event=spawn_started")
+            && !info_text.contains("event=spawn_completed")
+            && !info_text.contains("event=subprocess_completed"),
+        "子进程生命周期事件应只进 DEBUG 日志：{info_text}"
+    );
+    let text = &debug_text;
     let records: Vec<_> = text.lines().collect();
     let has_event = |line: &str, event: &str| {
         line.split_whitespace()
@@ -92,7 +96,7 @@ fn review_f08_default_lifecycle_logs(test_name: &str, streaming: bool) {
     };
     assert!(
         records.iter().any(|line| has_event(line, "spawn_started")),
-        "默认 INFO 磁盘日志缺少子进程开始事件：{text}"
+        "默认 DEBUG 磁盘日志缺少子进程开始事件：{text}"
     );
     let peer = format!("peer_pid={child_pid}");
     assert!(
@@ -100,7 +104,7 @@ fn review_f08_default_lifecycle_logs(test_name: &str, streaming: bool) {
             && line
                 .split_whitespace()
                 .any(|field| field.trim_end_matches(['}', ':']) == peer)),
-        "默认 INFO 必须记录真实子进程 PID，而不是只创建无事件的 span：{text}"
+        "默认 DEBUG 必须记录真实子进程 PID，而不是只创建无事件的 span：{text}"
     );
     assert!(
         records
@@ -108,18 +112,18 @@ fn review_f08_default_lifecycle_logs(test_name: &str, streaming: bool) {
             .any(|line| has_event(line, "subprocess_completed")
                 && line.contains(&peer)
                 && line.contains("elapsed_ms=")),
-        "默认 INFO 磁盘日志缺少关联到真实 PID 的完成及耗时：{text}"
+        "默认 DEBUG 磁盘日志缺少关联到真实 PID 的完成及耗时：{text}"
     );
     assert!(
         records.iter().any(|line| line.contains(&peer)
             && line.contains("success=true")
             && line.contains("exit_code=0")),
-        "默认 INFO 必须保留真实成功退出结果：{text}"
+        "默认 DEBUG 必须保留真实成功退出结果：{text}"
     );
     assert!(!text.contains("review-f08-output"), "管道正文不应进入诊断");
 }
 
-// P-10：捕获 API 的正常调用必须在默认级别留下开始、真实 PID、退出结果与耗时。
+// P-10：捕获 API 的正常调用必须在默认级别留下开始、真实 PID、退出结果与耗时。用例名沿用历史命名（_at_default_info），默认级别现为 DEBUG，生命周期事件只进 debug.log。
 #[cfg(windows)]
 #[test]
 fn review_f08_capture_lifecycle_is_persisted_at_default_info() {
@@ -129,7 +133,7 @@ fn review_f08_capture_lifecycle_is_persisted_at_default_info() {
     );
 }
 
-// P-10：流式 API 也必须保留同一生命周期诊断；输出回调接收真实命令结果。
+// P-10：流式 API 也必须保留同一生命周期诊断；输出回调接收真实命令结果。用例名沿用历史命名（_at_default_info），默认级别现为 DEBUG，生命周期事件只进 debug.log。
 #[cfg(windows)]
 #[test]
 fn review_f08_stream_lifecycle_is_persisted_at_default_info() {

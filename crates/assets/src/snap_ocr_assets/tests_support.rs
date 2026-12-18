@@ -33,7 +33,7 @@ pub(super) fn capture_diagnostics<T>(run: impl FnOnce() -> T) -> (T, String) {
     let writer = DiagnosticCapture(bytes.clone());
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.clone())
         .finish();
     let result = tracing::subscriber::with_default(subscriber, run);

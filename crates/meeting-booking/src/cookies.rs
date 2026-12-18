@@ -85,7 +85,7 @@ impl SessionCookies {
             Err(CookieError::Expired) => "already_expired",
             Err(_) => "reject",
         };
-        tracing::info!(
+        tracing::debug!(
             event = "meeting_cookie_update",
             action,
             active_count = self.jar.iter_unexpired().count(),
@@ -137,7 +137,7 @@ impl SessionCookies {
             headers.push_str(value);
             headers.push_str("\r\n");
         }
-        tracing::info!(
+        tracing::debug!(
             event = "meeting_cookie_selection",
             active_count = self.jar.iter_unexpired().count(),
             selected_count = selected.len(),

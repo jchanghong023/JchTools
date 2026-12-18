@@ -453,12 +453,22 @@ fn serve_connection(
                 &diagnostic_id,
             );
             let _entered = span.enter();
-            tracing::info!(
-                event = "ocr_control_request_started", request_id = %diagnostic_id, attempt = 1,
-                command = command_kind,
-                peer_pid,
-                "开始处理截图控制请求"
-            );
+            // get-state 是主界面监督线程的无变化心跳轮询，仅进 DEBUG；失败仍走下方 WARN。
+            if command_kind == "get-state" {
+                tracing::debug!(
+                    event = "ocr_control_request_started", request_id = %diagnostic_id, attempt = 1,
+                    command = command_kind,
+                    peer_pid,
+                    "开始处理截图控制请求"
+                );
+            } else {
+                tracing::info!(
+                    event = "ocr_control_request_started", request_id = %diagnostic_id, attempt = 1,
+                    command = command_kind,
+                    peer_pid,
+                    "开始处理截图控制请求"
+                );
+            }
             tracing::debug!(
                 event = "ocr_control_request_received",
                 command = command_kind,
@@ -544,13 +554,23 @@ fn serve_connection(
         Err(_) => failure_stage = Some("encode"),
     }
     if delivered && response["ok"] == true && failure_stage.is_none() {
-        tracing::info!(
-            event = "ocr_control_request_completed", request_id = %diagnostic_id, attempt = 1,
-            command = command_kind,
-            peer_pid,
-            elapsed_ms = crate::logging::elapsed_ms(started),
-            "截图控制请求完成"
-        );
+        if command_kind == "get-state" {
+            tracing::debug!(
+                event = "ocr_control_request_completed", request_id = %diagnostic_id, attempt = 1,
+                command = command_kind,
+                peer_pid,
+                elapsed_ms = crate::logging::elapsed_ms(started),
+                "截图控制请求完成"
+            );
+        } else {
+            tracing::info!(
+                event = "ocr_control_request_completed", request_id = %diagnostic_id, attempt = 1,
+                command = command_kind,
+                peer_pid,
+                elapsed_ms = crate::logging::elapsed_ms(started),
+                "截图控制请求完成"
+            );
+        }
     } else {
         tracing::warn!(
             event = "ocr_control_request_failed", request_id = %diagnostic_id, attempt = 1,

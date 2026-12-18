@@ -161,7 +161,7 @@ where
         let attempt_span = tracing::info_span!("asset_download_attempt", attempt, max_attempts = 3);
         let _attempt_entered = attempt_span.enter();
         let attempt_started = std::time::Instant::now();
-        tracing::info!(event = "asset_attempt_started", attempt, "资产下载尝试开始");
+        tracing::debug!(event = "asset_attempt_started", attempt, "资产下载尝试开始");
         ensure_not_cancelled(cancel)?;
         if let Err((error, retry)) = fetch(partial, progress) {
             // 取消优先于重试语义：用户取消时不发重试提示，直接收场。
@@ -213,7 +213,7 @@ where
                     cleanup_download_partial(partial, "install_failed");
                     return Err(format!("写入下载资产失败：{error}"));
                 }
-                tracing::info!(
+                tracing::debug!(
                     event = "asset_attempt_completed",
                     attempt,
                     elapsed_ms = jchtools_foundation::logging::elapsed_ms(attempt_started),
@@ -275,7 +275,7 @@ fn download_stream(
 }
 
 pub(super) fn announce_tls(progress: &mut dyn FnMut(String)) {
-    tracing::info!(
+    tracing::debug!(
         event = "asset_tls_policy",
         certificate_verification = true,
         trust = "platform",
@@ -348,7 +348,7 @@ pub(super) fn download_attempt(
         let _hop_entered = hop_span.enter();
         let hop_started = std::time::Instant::now();
         if retry_direct {
-            tracing::info!(
+            tracing::debug!(
                 event = "asset_direct_fallback_started",
                 stage = "request",
                 "资产请求开始直连回退"
@@ -542,7 +542,7 @@ fn resolve_redirect(
                 Retry::Stop,
             ));
         }
-        tracing::info!(event = "asset_redirect_followed", status, next_url = %safe_endpoint(next_url.as_str()), next_hop = redirects_followed + 1, "资产请求跟随重定向");
+        tracing::debug!(event = "asset_redirect_followed", status, next_url = %safe_endpoint(next_url.as_str()), next_hop = redirects_followed + 1, "资产请求跟随重定向");
         if retry_direct {
             tracing::info!(
                 event = "asset_direct_fallback_completed",
@@ -590,7 +590,7 @@ fn download_response_body(
     progress: &mut dyn FnMut(String),
 ) -> Result<(), (String, bool)> {
     let started = std::time::Instant::now();
-    tracing::info!(
+    tracing::debug!(
         event = "asset_body_started",
         expected_size,
         read_timeout_ms =
@@ -670,7 +670,7 @@ fn download_response_body(
             tracing::error!(event = "asset_body_failed", stage = "file_sync", error_kind = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "同步下载文件失败");
             (format!("同步下载文件失败：{error}"), false)
         })?;
-    tracing::info!(
+    tracing::debug!(
         event = "asset_body_completed",
         bytes = current,
         elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
@@ -704,7 +704,7 @@ pub(super) fn download_request(
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .timeout_recv_body(Some(recv_body))
         .user_agent("JchTools-snap-ocr-assets/1");
-    tracing::info!(event = "asset_http_request_started", method = "GET", url = %safe_endpoint(url), route, proxy_endpoint = %proxy.map(safe_endpoint).unwrap_or_default(), certificate_verification = true, trust = "platform", connect_timeout_ms = 30_000, read_timeout_ms = u64::try_from(recv_body.as_millis()).unwrap_or(u64::MAX), automatic_redirects = 0, "资产 GET 请求开始");
+    tracing::debug!(event = "asset_http_request_started", method = "GET", url = %safe_endpoint(url), route, proxy_endpoint = %proxy.map(safe_endpoint).unwrap_or_default(), certificate_verification = true, trust = "platform", connect_timeout_ms = 30_000, read_timeout_ms = u64::try_from(recv_body.as_millis()).unwrap_or(u64::MAX), automatic_redirects = 0, "资产 GET 请求开始");
     let request = download
         .request(config)
         .map_err(|_| ("无法解析下载所用的系统代理".to_string(), Retry::Direct))?;
@@ -740,7 +740,7 @@ pub(super) fn download_request(
     };
     let status = response.status().as_u16();
     if (200..300).contains(&status) || (300..400).contains(&status) {
-        tracing::info!(
+        tracing::debug!(
             event = "asset_http_request_completed",
             status,
             route,
