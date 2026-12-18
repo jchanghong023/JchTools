@@ -42,7 +42,29 @@ fn present(ui: &AppWindow, status: Status) {
             "安装器正在使用此更新。".into()
         }
     };
-    ui.set_update_view(view);
+    // 手动检查和轮询都会更新页面。两次轮询之间可能已显示过「检查中」，
+    // 因此只能对照页面当前内容去重，不能跳过和上次轮询相同的结果。
+    if ui.get_update_view() != view {
+        ui.set_update_view(view);
+    }
+}
+
+fn poll_updates(
+    mut read: impl FnMut() -> Status,
+    mut publish: impl FnMut(Status) -> bool,
+    mut wait: impl FnMut(Duration) -> bool,
+) {
+    loop {
+        let status = read();
+        let interval = if matches!(status, Status::Checking | Status::Downloading(..)) {
+            Duration::from_millis(400)
+        } else {
+            Duration::from_secs(2)
+        };
+        if !publish(status) || !wait(interval) {
+            break;
+        }
+    }
 }
 
 fn watch(ui: &AppWindow, life: &Arc<()>) -> std::io::Result<mpsc::Sender<()>> {
@@ -53,32 +75,21 @@ fn watch(ui: &AppWindow, life: &Arc<()>) -> std::io::Result<mpsc::Sender<()>> {
         std::thread::Builder::new()
             .name("app-update-status".into())
             .spawn(move || {
-                let mut previous = None;
-                loop {
-                    let status = app_update::status();
-                    let interval = if matches!(status, Status::Checking | Status::Downloading(..)) {
-                        Duration::from_millis(400)
-                    } else {
-                        Duration::from_secs(2)
-                    };
-                    if previous.as_ref() != Some(&status) {
-                        previous = Some(status.clone());
+                poll_updates(
+                    app_update::status,
+                    |status| {
                         let life = life.clone();
-                        if weak
-                            .upgrade_in_event_loop(move |ui| {
-                                if life.strong_count() != 0 && ui.get_screen() == 1 {
-                                    present(&ui, status);
-                                }
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    if stopped.recv_timeout(interval) != Err(mpsc::RecvTimeoutError::Timeout) {
-                        break;
-                    }
-                }
+                        weak.upgrade_in_event_loop(move |ui| {
+                            if life.strong_count() != 0 && ui.get_screen() == 1 {
+                                present(&ui, status);
+                            }
+                        })
+                        .is_ok()
+                    },
+                    |interval| {
+                        stopped.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout)
+                    },
+                );
             })?,
     );
     Ok(stop)
@@ -292,6 +303,70 @@ pub(super) fn wire(
 mod tests {
     use super::*;
     use crate::gui::gui_tests::with_gui;
+
+    // P-16：手动请求在两次轮询之间短暂显示忙碌，后台最终结果与之前相同。
+    fn poll_across_manual_check(ui: &AppWindow, result: Status, busy: Status) {
+        let mut polls = 0;
+        poll_updates(
+            || result.clone(),
+            |status| {
+                present(ui, status);
+                true
+            },
+            |_| {
+                polls += 1;
+                if polls == 1 {
+                    assert!(!ui.get_update_view().working);
+                    if result == Status::Current {
+                        assert_eq!(ui.get_update_view().message, "当前已是最新正式版。");
+                    }
+                    present(ui, busy.clone());
+                    assert!(ui.get_update_view().working);
+                }
+                polls < 2
+            },
+        );
+    }
+
+    #[test]
+    fn fast_manual_check_restores_unchanged_result() {
+        with_gui(|app| {
+            let ui = &app.ui;
+            ui.invoke_navigation(1);
+            poll_across_manual_check(ui, Status::Current, Status::Checking);
+            assert!(
+                !ui.get_update_view().working,
+                "检查已完成，检查按钮仍被禁用"
+            );
+            assert_eq!(ui.get_update_view().message, "当前已是最新正式版。");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn repeated_update_result_restores_retry_or_install_after_progress() {
+        // P-16：重试仍失败、重新校验同一安装包时也要退出忙碌状态。
+        with_gui(|app| {
+            let ui = &app.ui;
+            ui.invoke_navigation(1);
+            for result in [
+                Status::Failed("网络连接中断".into()),
+                Status::Ready("1.10.12".into()),
+            ] {
+                poll_across_manual_check(ui, result.clone(), Status::Downloading(1, 2));
+                let view = ui.get_update_view();
+                assert!(!view.working && view.progress < 0.0);
+                if let Status::Failed(error) = result {
+                    assert!(view.failed && view.message.contains(&error));
+                    assert!(view.version.is_empty());
+                } else {
+                    assert!(!view.failed);
+                    assert_eq!(view.version, "1.10.12");
+                }
+            }
+        })
+        .unwrap();
+    }
 
     #[test]
     fn about_update_keeps_progress_across_navigation_and_restores_install_action() {
