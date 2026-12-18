@@ -129,7 +129,7 @@ fn serve_request(
     stop: Arc<AtomicBool>,
     ip: &str,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + super::REQUEST_LIMIT;
     stream.set_write_timeout(Some(PROBE))?;
     let (bytes, end) = read_head(&mut stream, Instant::now() + PROBE)?;
     let mut slots = [httparse::EMPTY_HEADER; 96];

@@ -946,14 +946,9 @@ impl Pool {
                         started = true;
                         Self::persist(&self.ledger.begin(id, slot.id, input.employee, day));
                         self.lock().stats.started += 1;
-                        phase.set(self.clock.now() + PHASE);
+                        phase.set(self.clock.now() + super::FIRST_OUTPUT_LIMIT);
                     }
                     Event::Usage(tokens) if started => {
-                        if !refreshing && finished.is_none() {
-                            if let Ok(now) = active() {
-                                phase.set(now + PHASE);
-                            }
-                        }
                         Self::persist(&self.ledger.settle(id, slot.id, tokens));
                     }
                     Event::Finished(sample, fault) if finished.is_none() => {
@@ -981,7 +976,9 @@ impl Pool {
                     Event::Chunk(chunk) if started && !refreshing && finished.is_none() => {
                         match active() {
                             Ok(now) => {
-                                phase.set(now + PHASE);
+                                if super::gateway::has_output(&chunk) {
+                                    phase.set(now + super::OUTPUT_IDLE_LIMIT);
+                                }
                                 if let Err(fault) = output.push(chunk) {
                                     rejected.set(Some(fault));
                                 }

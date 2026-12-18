@@ -46,6 +46,10 @@ impl<'a> Time<'a> {
         }
     }
 
+    pub(super) fn set_event_deadline(&self, deadline: Instant) {
+        self.event.set(deadline);
+    }
+
     pub(super) fn activity(&self, now: Instant) {
         self.event.set(now + EVENT_TIMEOUT);
     }

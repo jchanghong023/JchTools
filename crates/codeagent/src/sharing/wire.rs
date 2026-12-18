@@ -208,7 +208,8 @@ impl RemoteEndpoint {
             return Err(Fault::Busy);
         }
         let attempt = job.attempt;
-        let deadline = Instant::now() + Duration::from_millis(job.remaining_ms.min(300_000));
+        let deadline =
+            Instant::now() + Duration::from_millis(job.remaining_ms).min(super::REQUEST_LIMIT);
         let (events, rx) = mpsc::sync_channel(WINDOW);
         state.runs.insert(
             attempt,
@@ -655,7 +656,8 @@ fn launch(
     work: Work,
 ) -> Result<LocalRun, Fault> {
     let attempt = job.attempt;
-    let deadline = Instant::now() + Duration::from_millis(job.remaining_ms.min(300_000));
+    let deadline =
+        Instant::now() + Duration::from_millis(job.remaining_ms).min(super::REQUEST_LIMIT);
     let (tx, rx) = mpsc::sync_channel(WINDOW);
     let stop = Arc::new(AtomicBool::new(false));
     let credit = Arc::new(AtomicUsize::new(WINDOW));

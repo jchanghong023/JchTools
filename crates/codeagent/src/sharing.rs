@@ -21,7 +21,13 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, RwLock};
+use std::time::Duration;
 use uuid::Uuid;
+
+const REQUEST_LIMIT: Duration = Duration::from_secs(900);
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+const FIRST_OUTPUT_LIMIT: Duration = Duration::from_secs(180);
+const OUTPUT_IDLE_LIMIT: Duration = Duration::from_secs(120);
 
 pub use gateway::model_test;
 pub use http::{node_report, test_center, test_center_with_sync, test_local, usage};

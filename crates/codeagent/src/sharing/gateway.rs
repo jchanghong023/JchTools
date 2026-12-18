@@ -145,7 +145,7 @@ impl Call<'_> {
             return Err(Fault::NoCredential);
         }
         let payload = serde_json::to_vec(&request::build(body)?).map_err(|_| Fault::Invalid)?;
-        let remaining = time.remaining()?;
+        let remaining = time.remaining()?.min(super::CONNECT_LIMIT);
         #[cfg(test)]
         if let Some(mut transport) = tests::mock_transport() {
             return self.exchange(&mut transport, token, &payload, time);
@@ -172,6 +172,7 @@ impl Call<'_> {
         time: &http::Time<'_>,
     ) -> Result<(), Fault> {
         time.check()?;
+        time.set_event_deadline(Instant::now() + super::FIRST_OUTPUT_LIMIT);
         self.send(Event::Started)?;
         let mut io = http::Bounded(socket, time);
         write!(io, "POST {PATH} HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nX-Auth-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
@@ -240,7 +241,6 @@ impl Call<'_> {
             let now = Instant::now();
             if let Some(current) = response::usage(&chunk["usage"]) {
                 *usage = Some(current);
-                time.activity(now);
                 if chunk.get("choices").is_none() {
                     continue;
                 }
@@ -258,7 +258,9 @@ impl Call<'_> {
                     .map_or_else(|| json!(chrono::Utc::now().timestamp()), |n| json!(n))
             });
             chunk["created"] = created.clone();
-            time.activity(now);
+            if has_output(&chunk) {
+                time.set_event_deadline(now + super::OUTPUT_IDLE_LIMIT);
+            }
             if tools.observe(&chunk)? {
                 let first = *first.get_or_insert(now);
                 self.sample.first_ms = Some(milliseconds(first.duration_since(self.started)));
@@ -267,6 +269,22 @@ impl Call<'_> {
             self.send(Event::Chunk(chunk))?;
         }
     }
+}
+
+// 中心和网关共用同一判据，角色、心跳、用量和空增量不延长等待。
+pub(super) fn has_output(chunk: &Value) -> bool {
+    let delta = &chunk["choices"][0]["delta"];
+    let nonempty = |value: &Value| value.as_str().is_some_and(|s| !s.is_empty());
+    nonempty(&delta["content"])
+        || nonempty(&delta["reasoning_content"])
+        || nonempty(&delta["refusal"])
+        || delta["tool_calls"].as_array().is_some_and(|calls| {
+            calls.iter().any(|call| {
+                nonempty(&call["id"])
+                    || nonempty(&call["function"]["name"])
+                    || nonempty(&call["function"]["arguments"])
+            })
+        })
 }
 
 fn milliseconds(value: Duration) -> u64 {

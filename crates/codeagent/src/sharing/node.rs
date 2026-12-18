@@ -14,7 +14,6 @@ use crate::service_exit::{Intake, Task, Work};
 mod validation;
 use validation::{Proof, Ticket, Validation};
 
-const REQUEST_LIMIT: Duration = Duration::from_secs(300);
 const REFRESH_LIMIT: Duration = Duration::from_secs(60);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
@@ -445,7 +444,8 @@ impl Node {
             retry = job.retry
         )
         .entered();
-        let deadline = Instant::now() + Duration::from_millis(job.remaining_ms).min(REQUEST_LIMIT);
+        let deadline =
+            Instant::now() + Duration::from_millis(job.remaining_ms).min(super::REQUEST_LIMIT);
         if let Some(fault) = interrupted(cancel, deadline) {
             return Err(fault);
         }
