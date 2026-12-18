@@ -2662,6 +2662,13 @@
       "body": "a878172c2d373ad2"
     },
     {
+      "file": "crates/foundation/src/xberg_settings/discovery.rs",
+      "name": "windows_apps_cli_uses_the_registered_background_installation",
+      "ignored": false,
+      "cfg": null,
+      "body": "db409fe48b6787e6"
+    },
+    {
       "file": "crates/git-tools/src/git_tools/command/tests.rs",
       "name": "clipboard_https_uses_system_default_without_affecting_other_protocols",
       "ignored": false,
@@ -6880,7 +6887,7 @@
       "name": "temporary_requests_share_a_host_and_release_it",
       "ignored": false,
       "cfg": null,
-      "body": "8bc3b6a135c197c0"
+      "body": "a78e103cb240061a"
     },
     {
       "file": "optional/snap-ocr-worker/tests/image_copy_quality.rs",
