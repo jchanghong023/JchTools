@@ -2312,6 +2312,13 @@
       "body": "fedd4dcfe18a061b"
     },
     {
+      "file": "crates/foundation/src/app_exit/tests.rs",
+      "name": "duplicate_foreground_claim_reuses_the_existing_endpoint",
+      "ignored": false,
+      "cfg": null,
+      "body": "9f35ab4920110438"
+    },
+    {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "both_log_directories_blocked_do_not_panic",
       "ignored": false,
@@ -5574,6 +5581,13 @@
       "body": "ecf8ceaca47d0669"
     },
     {
+      "file": "crates/scheduled-tasks/src/service/tests.rs",
+      "name": "first_save_survives_concurrent_database_initialization",
+      "ignored": false,
+      "cfg": null,
+      "body": "845380b2cf781224"
+    },
+    {
       "file": "crates/system-pressure/src/lib.rs",
       "name": "pressure_path_uses_existing_drive_or_temp_without_starting_capture",
       "ignored": false,
@@ -6390,7 +6404,7 @@
       "name": "review_f40_pipe_identity_ignores_inherited_user_environment",
       "ignored": false,
       "cfg": null,
-      "body": "37e47b68c743a33e"
+      "body": "def47acbba7cedb9"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/protocol/tests.rs",
