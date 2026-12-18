@@ -1380,11 +1380,15 @@ fn mb06_spans_cannot_be_opened_as_login_redirect() {
         Box::new(Mock {
             replies: VecDeque::from([
                 response(200, json!({"statusCode":0})),
-                redirect(302, "https://inner.welink.huawei.com/meetingroom/schedule/v1/bookings/-/roomBookings/-/spans:search"),
+                redirect(
+                    302,
+                    "https://inner.welink.huawei.com/meetingroom/schedule/v1/bookings/-/roomBookings/-/spans:search",
+                ),
             ]),
             calls: Rc::clone(&calls),
         }),
-        "sample".into(), "dummy".into(),
+        "sample".into(),
+        "dummy".into(),
     );
     assert_eq!(client.login(&|| false), Err(Error::Redirect));
     assert!(client.login_blocked(Error::Redirect));
@@ -1422,6 +1426,70 @@ fn mb07_stop_deadline_and_account_change_prevent_lookup() -> Result<(), String> 
             assert_eq!(saved.account, "sample");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mb07_span_status_excludes_only_known_invalid_meetings() {
+    for (span, found) in [
+        (json!({"approveState":"rejected"}), false),
+        (
+            json!({"approveState":"approved","state":"completed"}),
+            false,
+        ),
+        (json!({"approveState":"pending","state":"cancelled"}), false),
+        (
+            json!({"approveState":"approved","state":"inProgress"}),
+            true,
+        ),
+        (json!({"approveState":"needless"}), true),
+        (json!({"approveState":"unknown"}), true),
+        (json!({}), true),
+    ] {
+        let calls = Calls::default();
+        let page = response(200, json!({"spans":[span],"totalSize":1}));
+        let mut client = session(vec![page], &calls);
+        assert_eq!(
+            client.booked(&Task::default(), &|| false),
+            Ok(found),
+            "{span}"
+        );
+    }
+}
+
+#[test]
+fn mb07_pending_approval_rechecks_without_resubmitting() -> Result<(), String> {
+    let t = running_task()?;
+    let calls = Calls::default();
+    let pending = json!({"approveState":"pending"});
+    let mut client = session(
+        vec![
+            two_rooms(),
+            response(500, Value::Null),
+            response(200, json!({"spans":[pending],"totalSize":1})),
+            response(
+                200,
+                json!({"spans":[pending,{"approveState":"approved"}],"totalSize":2}),
+            ),
+        ],
+        &calls,
+    );
+    super::worker::round(&mut client, &t)?;
+    let saved = store::read(&store::connect()?)?;
+    assert!(saved.pending.is_some());
+    assert_eq!(saved.phase, Phase::Running);
+    assert!(matches!(
+        super::worker::round(&mut client, &saved)?,
+        super::worker::Outcome::Success
+    ));
+    assert_eq!(
+        calls
+            .borrow()
+            .iter()
+            .filter(|(p, _, _)| p.ends_with("/bookings"))
+            .count(),
+        1
+    );
     Ok(())
 }
 

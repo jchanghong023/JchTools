@@ -21,6 +21,7 @@ pub(crate) enum Error {
     Certificate,
     Redirect,
     Protocol,
+    PendingApproval,
     Cancelled,
     Rate(i64),
     Expired,
@@ -36,6 +37,7 @@ impl Error {
             Self::Certificate => "证书或安全连接验证失败",
             Self::Redirect => "登录跳转异常，请检查是否需要交互验证",
             Self::Protocol => "会议服务响应格式异常",
+            Self::PendingApproval => "预约已提交，仍在审批中",
             Self::Cancelled => "操作已取消",
             Self::Rate(_) => "服务限流，稍后重试",
             Self::Expired => "会话已失效，请检查账号",
@@ -738,6 +740,7 @@ impl Client {
             "startTimeFrom":start,"startTimeTo":last});
         let mut offset = 0;
         let mut total = None;
+        let mut pending_approval = false;
         loop {
             let url = parse(&format!(
                 "{BASE}{SPANS}?offset={offset}&limit=15&_t={}",
@@ -745,11 +748,19 @@ impl Client {
             ))?;
             tracing::debug!(event="meeting_spans_started",account=%self.user,task=%task.id,offset,start,"查询预约结果");
             let response = self.read_page(&url, payload.clone(), cancel)?;
-            let page = spans_page(&response, offset, total, task);
+            let page = spans_page(&response, offset, total, task, &mut pending_approval);
             tracing::info!(event="meeting_spans_result",status=response.status,business_code=?number(&response.body["code"]),offset,result=?page,"预约查询结果");
             let (size, found) = page?;
-            if found || size.saturating_sub(offset) <= 15 {
-                return Ok(found);
+            if found {
+                return Ok(true);
+            }
+            if size.saturating_sub(offset) <= 15 {
+                // 后续页可能有有效预约；全部查完仍待审批时，保留原提交继续回查。
+                return if pending_approval {
+                    Err(Error::PendingApproval)
+                } else {
+                    Ok(false)
+                };
             }
             total = Some(size);
             offset += 15;
@@ -819,6 +830,7 @@ fn spans_page(
     offset: u64,
     expected: Option<u64>,
     task: &crate::Task,
+    pending_approval: &mut bool,
 ) -> Reply<(u64, bool)> {
     r.check()?;
     let b = &r.body;
@@ -873,9 +885,16 @@ fn spans_page(
         }
         if matches
             && span["cancelled"] != true
-            && !matches!(span["state"].as_str(), Some("cancelled" | "canceled"))
+            && !matches!(
+                span["state"].as_str(),
+                Some("cancelled" | "canceled" | "completed")
+            )
         {
-            return Ok((size, true));
+            match span["approveState"].as_str() {
+                Some("rejected") => continue,
+                Some("pending") => *pending_approval = true,
+                _ => return Ok((size, true)),
+            }
         }
     }
     Ok((size, false))
