@@ -377,7 +377,7 @@
       "name": "review_f40_pipe_name_uses_shared_token_identity_and_preserves_test_isolation",
       "ignored": false,
       "cfg": "windows",
-      "body": "f6a2d2ebe78a0d1e"
+      "body": "0cfe73509f4b9947"
     },
     {
       "file": "crates/assets/src/snap_ocr_assets/tests_readiness.rs",
@@ -7552,7 +7552,7 @@
       "name": "uninstaller_stops_installed_pressure_and_snap_worker_or_keeps_payload",
       "ignored": false,
       "cfg": null,
-      "body": "6122c53098178189"
+      "body": "446342e019471460"
     },
     {
       "file": "tests/codeagent/sharing.rs",
