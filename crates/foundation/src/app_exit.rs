@@ -203,7 +203,19 @@ fn start_listener(
 fn respond(pipe: &mut File, broker: bool, handler: &impl Fn(Phase) -> Reply) -> io::Result<()> {
     if broker {
         pipe.write_all(b"B\n")?;
-        return pipe.read_exact(&mut [0]);
+        // 协调端收到 B 后直接关闭连接，不发送提交或取消指令。
+        return match pipe.read_exact(&mut [0]) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                tracing::debug!("托盘退出协调端已关闭代理连接");
+                Ok(())
+            }
+            result => result,
+        };
     }
     let committed = PAUSED.swap(true, Ordering::AcqRel);
     let result: io::Result<bool> = (|| {

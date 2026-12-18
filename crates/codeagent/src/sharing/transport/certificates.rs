@@ -82,6 +82,38 @@ fn cached_intermediates() -> Vec<CertificateDer<'static>> {
     certs
 }
 
+// 仅去重成功重验的日志。每次连接仍执行完整校验，不缓存信任决定。
+fn repeated_chain_retry(
+    name: &ServerName<'_>,
+    leaf: &CertificateDer<'_>,
+    chain: &[CertificateDer<'_>],
+) -> bool {
+    use ring::digest::{Context, SHA256};
+    use std::sync::Mutex;
+
+    const LIMIT: usize = 64;
+    static SEEN: Mutex<Vec<[u8; 32]>> = Mutex::new(Vec::new());
+    let mut hash = Context::new(&SHA256);
+    hash.update(name.to_str().as_bytes());
+    for cert in std::iter::once(leaf.as_ref()).chain(chain.iter().map(|cert| cert.as_ref())) {
+        hash.update(&cert.len().to_be_bytes());
+        hash.update(cert);
+    }
+    let mut key = [0; 32];
+    key.copy_from_slice(hash.finish().as_ref());
+    let Ok(mut seen) = SEEN.lock() else {
+        return false;
+    };
+    if seen.contains(&key) {
+        return true;
+    }
+    if seen.len() == LIMIT {
+        seen.remove(0);
+    }
+    seen.push(key);
+    false
+}
+
 #[derive(Debug)]
 struct WithIntermediates(
     Arc<WebPkiServerVerifier>,
@@ -105,14 +137,27 @@ impl ServerCertVerifier for WithIntermediates {
                 extended.extend((self.1)());
                 // 再次执行同一完整校验，不能将中间证书升级为根或忽略主机名。
                 let result = verify(&extended);
-                tracing::warn!(
-                    component = "codeagent",
-                    event = "codeagent_tls_chain_retry",
-                    supplied = chain.len(),
-                    local = extended.len() - chain.len(),
-                    verified = result.is_ok(),
-                    "上游证书链缺少可信签发者，已使用本机中间证书重验"
-                );
+                let supplied = chain.len();
+                let local = extended.len() - supplied;
+                if result.is_ok() && repeated_chain_retry(name, leaf, chain) {
+                    tracing::debug!(
+                        component = "codeagent",
+                        event = "codeagent_tls_chain_retry",
+                        supplied,
+                        local,
+                        verified = true,
+                        "相同上游证书链再次使用本机中间证书重验成功"
+                    );
+                } else {
+                    tracing::warn!(
+                        component = "codeagent",
+                        event = "codeagent_tls_chain_retry",
+                        supplied,
+                        local,
+                        verified = result.is_ok(),
+                        "上游证书链缺少可信签发者，已使用本机中间证书重验"
+                    );
+                }
                 result
             }
             result => result,

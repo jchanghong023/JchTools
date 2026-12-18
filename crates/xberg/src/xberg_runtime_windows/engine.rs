@@ -32,6 +32,7 @@ pub(super) struct Engine {
     outgoing: mpsc::SyncSender<(Value, tracing::Span)>,
     pub(super) pending: Pending,
     pub(super) broken: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     _job: Job,
     lifecycle_span: tracing::Span,
     started: Instant,
@@ -160,10 +161,12 @@ impl Engine {
                 Arc::clone(&broken),
                 engine_pid,
             );
+            let stopping = Arc::new(AtomicBool::new(false));
             spawn_engine_reader_thread(
                 stdout,
                 Arc::clone(&pending),
                 Arc::clone(&broken),
+                Arc::clone(&stopping),
                 engine_pid,
             );
             Ok(Self {
@@ -172,6 +175,7 @@ impl Engine {
                 outgoing,
                 pending,
                 broken,
+                stopping,
                 _job: job,
                 lifecycle_span: tracing::Span::current(),
                 started,
@@ -356,6 +360,7 @@ fn spawn_engine_reader_thread(
     stdout: ChildStdout,
     pending: Pending,
     broken: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     engine_pid: u32,
 ) {
     let reader_span = tracing::Span::current();
@@ -368,6 +373,23 @@ fn spawn_engine_reader_thread(
                 Ok(EngineResponse::Oversized { id, bytes }) => {
                     if deliver_oversized_failure(&pending, engine_pid, id, bytes) {
                         continue;
+                    }
+                    break;
+                }
+                Ok(EngineResponse::Closed) => {
+                    if stopping.load(Ordering::Acquire) {
+                        tracing::debug!(
+                            event = "xberg_engine_stdout_closed",
+                            engine_pid,
+                            "主动停止共享引擎，输出管道已关闭"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event = "xberg_engine_response_failed",
+                            engine_pid,
+                            stage = "stdout_read",
+                            "共享引擎输出管道意外关闭"
+                        );
                     }
                     break;
                 }
@@ -538,12 +560,22 @@ fn reject_existing_engine() -> Result<(), String> {
 }
 
 pub(super) fn fail_pending(pending: &Pending, broken: &AtomicBool) {
-    broken.store(true, Ordering::Release);
-    tracing::warn!(
-        event = "xberg_engine_communication_broken",
-        "共享引擎通信断裂：在途请求全部按失败交付"
-    );
+    // 读写线程和回收路径都可能到达这里。只合并日志，每次仍检查待交付请求。
+    let first = !broken.swap(true, Ordering::AcqRel);
     if let Ok(mut entries) = pending.lock() {
+        if !entries.is_empty() {
+            tracing::warn!(
+                event = "xberg_engine_communication_broken",
+                pending_count = entries.len(),
+                "共享引擎通信断裂，开始交付在途请求失败终态"
+            );
+        } else if first {
+            tracing::debug!(
+                event = "xberg_engine_communication_closed",
+                pending_count = 0,
+                "共享引擎通信结束，无在途请求"
+            );
+        }
         for (id, send) in entries.drain() {
             let _entered = send.span.enter();
             tracing::warn!(
@@ -682,8 +714,11 @@ pub(super) fn kill_engine(engine: &mut Engine, reason: &'static str) -> std::io:
         reason,
         "开始终结共享引擎"
     );
+    // kill 返回前读取线程就可能收到 EOF。
+    engine.stopping.store(true, Ordering::Release);
     let result = engine.child.kill();
     if let Err(error) = &result {
+        engine.stopping.store(false, Ordering::Release);
         tracing::warn!(
             event = "xberg_engine_kill_failed",
             engine_pid = engine.child.id(),

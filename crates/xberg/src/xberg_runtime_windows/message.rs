@@ -257,11 +257,20 @@ pub(super) fn read_json(reader: &mut impl BufRead) -> Result<Value, String> {
 }
 
 pub(super) enum EngineResponse {
+    Closed,
     Json(Value),
     Oversized { id: Option<String>, bytes: u64 },
 }
 
 pub(super) fn read_engine_response(reader: &mut impl BufRead) -> Result<EngineResponse, String> {
+    // 只在两条消息之间识别正常 EOF。读到半行后断开仍由行读取器报错。
+    if reader
+        .fill_buf()
+        .map_err(|e| format!("共享 Xberg 读取失败：{e}"))?
+        .is_empty()
+    {
+        return Ok(EngineResponse::Closed);
+    }
     match read_bounded_line(reader, MAX_MESSAGE_BYTES)? {
         BoundedLine::Complete(bytes) => serde_json::from_slice(&bytes)
             .map(EngineResponse::Json)
