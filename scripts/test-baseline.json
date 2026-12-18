@@ -1178,6 +1178,13 @@
       "body": "9ce558049389bb19"
     },
     {
+      "file": "crates/cross-clipboard/src/tests.rs",
+      "name": "superseded_delivery_cannot_write",
+      "ignored": false,
+      "cfg": null,
+      "body": "a94f18b1d6d111cc"
+    },
+    {
       "file": "crates/cross-clipboard/src/transport/tests.rs",
       "name": "protects_an_existing_ordinary_branch_even_if_shallow_fetch_hides_its_parent",
       "ignored": false,
@@ -2744,13 +2751,6 @@
       "ignored": false,
       "cfg": null,
       "body": "75a68e6a4d64c29f"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
-      "name": "superseded_delivery_cannot_write",
-      "ignored": false,
-      "cfg": null,
-      "body": "d1fd7b3ee43192d7"
     },
     {
       "file": "crates/gui/src/gui/run.rs",
