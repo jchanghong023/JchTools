@@ -1129,6 +1129,111 @@
       "body": "73bdd1a30411615e"
     },
     {
+      "file": "crates/cross-clipboard/src/convert/tests.rs",
+      "name": "cancelled_render_does_not_return_clipboard_text",
+      "ignored": false,
+      "cfg": null,
+      "body": "a53aab268a0e3281"
+    },
+    {
+      "file": "crates/cross-clipboard/src/convert/tests.rs",
+      "name": "clipboard_image_encoding_preserves_rgba_pixels",
+      "ignored": false,
+      "cfg": null,
+      "body": "96b8ef3e7f7d7343"
+    },
+    {
+      "file": "crates/cross-clipboard/src/convert/tests.rs",
+      "name": "file_batch_keeps_text_in_order_despite_per_file_failures",
+      "ignored": false,
+      "cfg": null,
+      "body": "cff4cff516c9773c"
+    },
+    {
+      "file": "crates/cross-clipboard/src/convert/tests.rs",
+      "name": "malformed_clipboard_image_reports_error_instead_of_panicking",
+      "ignored": false,
+      "cfg": null,
+      "body": "8b30ebf60098510a"
+    },
+    {
+      "file": "crates/cross-clipboard/src/convert/tests.rs",
+      "name": "mixed_items_keep_order_and_do_not_replace_duplicate_names",
+      "ignored": false,
+      "cfg": null,
+      "body": "c2b4978530bca546"
+    },
+    {
+      "file": "crates/cross-clipboard/src/convert/tests.rs",
+      "name": "single_extensionless_source_preserves_text_and_has_no_heading",
+      "ignored": false,
+      "cfg": null,
+      "body": "c536c5c92db79981"
+    },
+    {
+      "file": "crates/cross-clipboard/src/convert/tests.rs",
+      "name": "staged_documents_with_same_extension_are_isolated_and_cleaned",
+      "ignored": false,
+      "cfg": null,
+      "body": "9ce558049389bb19"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "protects_an_existing_ordinary_branch_even_if_shallow_fetch_hides_its_parent",
+      "ignored": false,
+      "cfg": null,
+      "body": "a52a36b7a787e75f"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "proxy_selection_uses_git_fetch_and_push_rewrites_without_persisting_remote",
+      "ignored": false,
+      "cfg": null,
+      "body": "dc0647a0ab03bd29"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "receives_legacy_text_and_migrates_the_dedicated_branch",
+      "ignored": false,
+      "cfg": null,
+      "body": "8dc185833a93b491"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "rejects_local_and_remote_payloads_at_the_utf8_size_limit",
+      "ignored": false,
+      "cfg": null,
+      "body": "e9b95a4cfd90a535"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "rejects_malformed_remote_snapshots_and_unsafe_file_names",
+      "ignored": false,
+      "cfg": null,
+      "body": "873a8b89877c95cb"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "replaces_only_the_dedicated_branch_with_parentless_snapshots",
+      "ignored": false,
+      "cfg": null,
+      "body": "a9740100390bb35e"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "reports_remote_pack_size_refusal_without_returning_raw_git_diagnostics",
+      "ignored": false,
+      "cfg": null,
+      "body": "937ab351f4dc9331"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/tests.rs",
+      "name": "round_trips_mixed_raw_bytes_at_one_mib",
+      "ignored": false,
+      "cfg": null,
+      "body": "568dcab33166a405"
+    },
+    {
       "file": "crates/directory-organizer/src/dedup_components.rs",
       "name": "copy_flag_does_not_reenable_same_name_by_itself",
       "ignored": false,
@@ -2599,55 +2704,6 @@
       "body": "3d861a200de70a44"
     },
     {
-      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
-      "name": "cancelled_render_does_not_return_clipboard_text",
-      "ignored": false,
-      "cfg": null,
-      "body": "a53aab268a0e3281"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
-      "name": "clipboard_image_encoding_preserves_rgba_pixels",
-      "ignored": false,
-      "cfg": null,
-      "body": "96b8ef3e7f7d7343"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
-      "name": "file_batch_keeps_text_in_order_despite_per_file_failures",
-      "ignored": false,
-      "cfg": null,
-      "body": "cff4cff516c9773c"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
-      "name": "malformed_clipboard_image_reports_error_instead_of_panicking",
-      "ignored": false,
-      "cfg": null,
-      "body": "8b30ebf60098510a"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
-      "name": "mixed_items_keep_order_and_do_not_replace_duplicate_names",
-      "ignored": false,
-      "cfg": null,
-      "body": "c2b4978530bca546"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
-      "name": "single_extensionless_source_preserves_text_and_has_no_heading",
-      "ignored": false,
-      "cfg": null,
-      "body": "c536c5c92db79981"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/convert/tests.rs",
-      "name": "staged_documents_with_same_extension_are_isolated_and_cleaned",
-      "ignored": false,
-      "cfg": null,
-      "body": "9ce558049389bb19"
-    },
-    {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
       "name": "file_snapshot_survives_source_changes_and_conversion_can_expand",
       "ignored": false,
@@ -2695,62 +2751,6 @@
       "ignored": false,
       "cfg": null,
       "body": "d1fd7b3ee43192d7"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "protects_an_existing_ordinary_branch_even_if_shallow_fetch_hides_its_parent",
-      "ignored": false,
-      "cfg": null,
-      "body": "a52a36b7a787e75f"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "proxy_selection_uses_git_fetch_and_push_rewrites_without_persisting_remote",
-      "ignored": false,
-      "cfg": null,
-      "body": "dc0647a0ab03bd29"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "receives_legacy_text_and_migrates_the_dedicated_branch",
-      "ignored": false,
-      "cfg": null,
-      "body": "8dc185833a93b491"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "rejects_local_and_remote_payloads_at_the_utf8_size_limit",
-      "ignored": false,
-      "cfg": null,
-      "body": "e9b95a4cfd90a535"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "rejects_malformed_remote_snapshots_and_unsafe_file_names",
-      "ignored": false,
-      "cfg": null,
-      "body": "873a8b89877c95cb"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "replaces_only_the_dedicated_branch_with_parentless_snapshots",
-      "ignored": false,
-      "cfg": null,
-      "body": "a9740100390bb35e"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "reports_remote_pack_size_refusal_without_returning_raw_git_diagnostics",
-      "ignored": false,
-      "cfg": null,
-      "body": "937ab351f4dc9331"
-    },
-    {
-      "file": "crates/gui/src/gui/cross_clipboard/transport/tests.rs",
-      "name": "round_trips_mixed_raw_bytes_at_one_mib",
-      "ignored": false,
-      "cfg": null,
-      "body": "568dcab33166a405"
     },
     {
       "file": "crates/gui/src/gui/run.rs",
@@ -6757,6 +6757,20 @@
       "body": "6098dbb4731f209c"
     },
     {
+      "file": "optional/snap-ocr-worker/src/service/tests/tray_cases.rs",
+      "name": "unified_exit_commit_invalidates_copy_and_defers_local_stop_until_peers_finish",
+      "ignored": false,
+      "cfg": null,
+      "body": "4370dfa13f154aee"
+    },
+    {
+      "file": "optional/snap-ocr-worker/src/service/tests/tray_cases.rs",
+      "name": "unified_exit_preflight_blocks_intake_but_cancel_keeps_current_task",
+      "ignored": false,
+      "cfg": null,
+      "body": "005a4e0a67973246"
+    },
+    {
       "file": "optional/snap-ocr-worker/src/service/tray/tests.rs",
       "name": "accepts_original_key_domain_but_rejects_invalid_combinations",
       "ignored": false,
@@ -6860,6 +6874,13 @@
       "ignored": false,
       "cfg": null,
       "body": "2828e98b69d2297a"
+    },
+    {
+      "file": "optional/snap-ocr-worker/tests/background_host.rs",
+      "name": "temporary_requests_share_a_host_and_release_it",
+      "ignored": false,
+      "cfg": null,
+      "body": "8bc3b6a135c197c0"
     },
     {
       "file": "optional/snap-ocr-worker/tests/image_copy_quality.rs",
@@ -8540,13 +8561,6 @@
       "ignored": false,
       "cfg": null,
       "body": "aec095a3d8717322"
-    },
-    {
-      "file": "tests/core/scan_classify.rs",
-      "name": "hidden_root_directory_still_scanned",
-      "ignored": false,
-      "cfg": "windows",
-      "body": "8e4fbddaa2ed7ab4"
     },
     {
       "file": "tests/core/scan_classify.rs",

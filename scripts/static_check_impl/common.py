@@ -40,6 +40,7 @@ PRODUCTION_CRATES = (
     "meeting-booking",
     "system-pressure",
     "jchocr",
+    "cross-clipboard",
     "ui",
     "gui",
 )
