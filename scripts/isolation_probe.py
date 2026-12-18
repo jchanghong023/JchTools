@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import subprocess
+    from collections.abc import Mapping
 
 __all__ = [
     "_CURRENT_PRODUCT_LOG",
@@ -16,23 +18,23 @@ __all__ = [
     "_ISOLATED_LOG_DIRECTORIES",
     "_is_under_tmp",
     "_isolated_log_paths",
-    "_isolation_log_snapshot",
-    "_process_isolation_ready",
-    "_startup_event_matches",
     "_wait_process_isolation",
+    "launch_environment",
 ]
 
 ROOT = Path(__file__).resolve().parent.parent
 TMP_ROOT = ROOT / ".tmp"
 _PRODUCT_LOG_DATE = r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
-_CURRENT_PRODUCT_LOG = re.compile(rf"jchtools\.{_PRODUCT_LOG_DATE}\.(?P<pid>[0-9]+)-[0-9]+-[0-9]+(?:\.[0-9]+)?\.log")
+_CURRENT_PRODUCT_LOG = re.compile(r"(?:debug|info|warn|error)\.log")
 _HISTORICAL_PRODUCT_LOG = re.compile(
-    rf"(?:jchtools\.{_PRODUCT_LOG_DATE}\.[0-9]+(?:\.[0-9]+)?\.log|jchtools\.log\.{_PRODUCT_LOG_DATE})"
+    rf"(?:jchtools\.{_PRODUCT_LOG_DATE}\.[0-9]+-[0-9]+-[0-9]+(?:\.[0-9]+)?\.log"
+    rf"|jchtools\.{_PRODUCT_LOG_DATE}\.[0-9]+(?:\.[0-9]+)?\.log|jchtools\.log\.{_PRODUCT_LOG_DATE})"
 )
+_DIAGNOSTIC_LOG_FILES = ("debug.log", "info.log", "warn.log", "error.log")
 _ISOLATED_LOG_DIRECTORIES = ("logs", "logs-fallback")
-_LOG_FIELD = r'[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|[^\s"]+)'
-_LOG_LINE = re.compile(rf"{_LOG_FIELD}(?:\s+{_LOG_FIELD})*")
 _LOG_FIELDS = re.compile(r'(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>"(?:[^"\\]|\\.)*"|[^\s"]+)')
+_STARTUP_PREFIX = re.compile(r"\S+ \[[^\[\]\r\n]+\] \[INFO\] ")
+_STARTUP_KEYS = ("component", "event", "role", "run_id", "test_launch")
 
 
 def _is_under_tmp(path: Path) -> bool:
@@ -45,58 +47,76 @@ def _is_under_tmp(path: Path) -> bool:
 
 
 def _isolated_log_paths(state: Path) -> list[Path]:
-    """仅枚举隔离主/备用目录中当前产品拥有的日志，不接受任意 .log 文件。."""
+    """仅枚举隔离主/备用目录中当前分级诊断文件，不接受任意 .log 文件。."""
     return [
         path
         for directory in _ISOLATED_LOG_DIRECTORIES
-        for path in (state / directory).glob("jchtools.*.log")
-        if _CURRENT_PRODUCT_LOG.fullmatch(path.name) is not None and path.is_file() and _is_under_tmp(path)
+        for name in _DIAGNOSTIC_LOG_FILES
+        if (path := state / directory / name).is_file() and _is_under_tmp(path)
     ]
 
 
-def _isolation_log_snapshot(state: Path) -> frozenset[Path]:
-    return frozenset(_isolated_log_paths(state))
+def _normalized(value: str) -> str:
+    """去掉字段值的成对引号，使带引号与裸值两种写法可比。."""
+    if len(value) > 1 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    return value
 
 
-def _startup_event_matches(line: str, pid: int, role: str) -> bool:
-    """识别真实结构字段，消息字符串中的伪字段及重复归属字段不算启动证据。."""
-    if _LOG_LINE.fullmatch(line) is None:
-        return False
-    expected = {"component": "logging", "event": "application_started", "pid": str(pid), "role": f'"{role}"'}
-    fields: dict[str, list[str]] = {key: [] for key in expected}
-    for match in _LOG_FIELDS.finditer(line):
+def _startup_fields(line: str) -> dict[str, list[str]] | None:
+    """校验时间/服务名/[INFO] 前缀并提取真实结构字段；缺失或重复归属字段不算启动证据。."""
+    prefix = _STARTUP_PREFIX.match(line)
+    if prefix is None:
+        return None
+    fields: dict[str, list[str]] = {key: [] for key in _STARTUP_KEYS}
+    for match in _LOG_FIELDS.finditer(line, prefix.end()):
         key = match["key"]
         if key in fields:
-            fields[key].append(match["value"])
-    return all(fields[key] == [value] for key, value in expected.items())
+            fields[key].append(_normalized(match["value"]))
+    if fields["component"] != ["logging"] or fields["event"] != ["application_started"]:
+        return None
+    if len(fields["role"]) != 1 or len(fields["run_id"]) != 1 or not fields["run_id"][0]:
+        return None
+    return fields
 
 
-def _process_isolation_ready(state: Path, pid: int, role: str, existing_logs: frozenset[Path]) -> bool:
-    """要求隔离 SQLite 与本轮新文件中的同角色/PID 启动事件；旧文件补写也不算证明。."""
+def launch_environment(environment: Mapping[str, str]) -> tuple[dict[str, str], str]:
+    """单次启动标记仅交给被验收的子进程，避免并发同角色实例相互授权。."""
+    marker = secrets.token_hex(16)
+    return {**environment, "JCHTOOLS_TEST_LAUNCH": marker}, marker
+
+
+def _process_isolation_ready(state: Path, role: str, marker: str) -> bool:
+    """隔离 SQLite 和本次启动的同角色日志必须同时存在。."""
     database = state / "config.sqlite3"
     if not database.is_file() or not _is_under_tmp(database):
         return False
     for path in _isolated_log_paths(state):
-        if path in existing_logs:
-            continue
-        ownership = _CURRENT_PRODUCT_LOG.fullmatch(path.name)
-        if ownership is None or ownership["pid"] != str(pid):
+        if path.name != "info.log":
             continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if marker not in line:
+                        continue
+                    fields = _startup_fields(line)
+                    if fields and fields["role"] == [role] and fields["test_launch"] == [marker]:
+                        return True
         except OSError:
             continue
-        if any(_startup_event_matches(line, pid, role) for line in text.splitlines()):
-            return True
     return False
 
 
 def _wait_process_isolation(
-    state: Path, proc: subprocess.Popen[bytes], role: str, existing_logs: frozenset[Path], deadline: float
+    state: Path,
+    proc: subprocess.Popen[bytes],
+    role: str,
+    marker: str,
+    deadline: float,
 ) -> bool:
     """在发起业务操作前有界等待实际隔离证据，无法证明时 fail-closed 拒绝。."""
     while time.monotonic() < deadline:
-        if _process_isolation_ready(state, proc.pid, role, existing_logs):
+        if _process_isolation_ready(state, role, marker):
             return True
         if proc.poll() is not None:
             return False

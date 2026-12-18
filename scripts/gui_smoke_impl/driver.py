@@ -447,7 +447,7 @@ def run_stage(  # noqa: PLR0913 - 脚手架的收尾钩子与子进程环境天�
     Object 的 GUI 及其子服务；最后无论前面哪一步失败都执行 after。pre 也在统一
     try/finally 内，且必须先取得本轮 GUI 隔离证明。Job Object 在进程恢复前绑定，
     不能触碰其他用户实例。env 非 None 时传给子进程。
-    启动前始终检查两个隔离变量并记录日志快照，旧 SQLite 或旧日志不能授权业务。
+    启动前始终检查两个隔离变量并生成本轮标记，旧 SQLite 或旧日志不能授权业务。
     收尾断言与最终 PASS 行统一在此打印。
     """
     effective_env = dict(os.environ if env is None else env)
@@ -456,16 +456,16 @@ def run_stage(  # noqa: PLR0913 - 脚手架的收尾钩子与子进程环境天�
         message = f"GUI 启动前必须隔离状态目录与资产根，缺少：{','.join(missing)}；请经 scripts/acceptance.ps1 执行"
         raise RuntimeError(message)
     state = Path(effective_env["JCHTOOLS_TEST_STATE_DIR"])
-    existing_logs = isolation_probe._isolation_log_snapshot(state)  # noqa: SLF001 - 合同固定的共享隔离证据接口。
+    effective_env, marker = isolation_probe.launch_environment(effective_env)
     proc, owner = start_owned_process([exe], env=effective_env)
     window: WindowSpecification | None = None
     try:
         _, window = wait_window(proc.pid)
         if not isolation_probe._wait_process_isolation(  # noqa: SLF001 - 合同固定的共享隔离证据接口。
-            state, proc, "gui", existing_logs, time.monotonic() + config.TIMEOUT
+            state, proc, "gui", marker, time.monotonic() + config.TIMEOUT
         ):
             message = (
-                "GUI 未证明隔离 SQLite 与本轮 PID 的启动日志；"
+                "GUI 未证明隔离 SQLite 与本轮实例的启动日志；"
                 "请先 cargo build --features test-hooks，禁止操作真实用户配置"
             )
             raise RuntimeError(message)

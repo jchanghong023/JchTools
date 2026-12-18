@@ -358,19 +358,19 @@ def drive_conversion(exe: Path, input_dir: Path, output_dir: Path, *, stop_after
     if environment_error is not None:
         return GuiRun([], "", environment_error)
     state = Path(os.environ["JCHTOOLS_TEST_STATE_DIR"])
-    existing_logs = isolation_probe._isolation_log_snapshot(state)  # noqa: SLF001  # 固定共享隔离 API。
+    environment, marker = isolation_probe.launch_environment(os.environ)
     startup_deadline = time.monotonic() + GUI_WINDOW_TIMEOUT
-    proc, owner = start_owned_process([str(exe)])
+    proc, owner = start_owned_process([str(exe)], env=environment)
     window: WindowSpecification | None = None
     try:
         _, window = _connect_window(proc.pid)
         if not isolation_probe._wait_process_isolation(  # noqa: SLF001  # 固定共享隔离 API。
-            state, proc, "gui", existing_logs, startup_deadline
+            state, proc, "gui", marker, startup_deadline
         ):
             return GuiRun(
                 [],
                 "",
-                "GUI 未证明使用隔离配置（须隔离 SQLite 与本轮 GUI PID 启动日志）；请使用 test-hooks 构建",
+                "GUI 未证明使用隔离配置（须隔离 SQLite 与本轮 GUI 实例启动日志）；请使用 test-hooks 构建",
             )
         setup_error = _configure_conversion_paths(window, input_dir, output_dir)
         if setup_error is not None:

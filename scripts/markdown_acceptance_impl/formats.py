@@ -88,9 +88,10 @@ def _open_formats_pipe(ctx: Context, state: str, deadline: float) -> PyHANDLE:
                 if reason is not None or exe is None:
                     raise RuntimeError(reason or "缺少 JchTools GUI 可执行文件") from error
                 root = Path(state)
-                existing_logs = isolation_probe._isolation_log_snapshot(root)  # noqa: SLF001  # 固定共享隔离 API。
+                environment, marker = isolation_probe.launch_environment(os.environ)
                 proc, owner = start_owned_process(
                     [str(exe), "--xberg-broker"],
+                    env=environment,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -100,9 +101,9 @@ def _open_formats_pipe(ctx: Context, state: str, deadline: float) -> PyHANDLE:
                 ctx.broker_close = owner.close
                 launched = True
                 if not isolation_probe._wait_process_isolation(  # noqa: SLF001  # 固定共享隔离 API。
-                    root, proc, "xberg-broker", existing_logs, deadline
+                    root, proc, "xberg-broker", marker, deadline
                 ):
-                    message = "新启动 broker 未证明隔离 SQLite 与本轮 PID；请使用 test-hooks 构建"
+                    message = "新启动 broker 未证明隔离 SQLite 与本轮实例；请使用 test-hooks 构建"
                     raise RuntimeError(message) from error
         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
     message = "连接共享 formats 管道超时"
