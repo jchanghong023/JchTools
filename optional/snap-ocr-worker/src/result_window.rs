@@ -250,9 +250,6 @@ fn activate_result_window(
     position: slint::PhysicalPosition,
     size: slint::PhysicalSize,
 ) -> bool {
-    if !window.window().is_visible() {
-        return false;
-    }
     // 窗口首次显示后才能得到目标显示器的 DPI；此时重新指定物理尺寸，
     // 避免首次建窗的逻辑尺寸按 150% 缩放成超出工作区的大窗口。
     window.window().set_size(size);
@@ -261,21 +258,63 @@ fn activate_result_window(
     if let Ok(native) = handle.window_handle() {
         if let RawWindowHandle::Win32(win) = native.as_raw() {
             let hwnd = win.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-            // SAFETY: HWND 属于当前存活的 Slint 窗口；显示不改变置顶等持久标志。
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    hwnd,
-                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                );
-            }
-            // SAFETY: 同一存活窗口句柄；前台切换失败仅表现为窗口不被前置，无副作用。
-            let foreground =
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) }
-                    != 0;
-            return foreground;
+            return present_result(hwnd, || {
+                // SAFETY: HWND 属于当前存活的 Slint 窗口。
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) != 0
+                }
+            });
         }
     }
     false
+}
+
+fn present_result(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    activate: impl FnOnce() -> bool,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SW_SHOW,
+    };
+    // SAFETY: HWND 属于当前存活的结果窗。
+    unsafe { ShowWindow(hwnd, SW_SHOW) };
+    let activated = activate();
+    if activated {
+        tracing::debug!(
+            component = "ocr_result_window",
+            event = "ocr_result_activation_completed",
+            "截图结果窗已切换到前台"
+        );
+    }
+
+    // O-21：切到其他应用后系统可能拒绝激活。只提升显示层级，立即解除置顶，
+    // 不模拟按键、不接管其他线程的输入，也不在用户再次切走后重复前置。
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    for (order, stage) in [(HWND_TOPMOST, "raise"), (HWND_NOTOPMOST, "unpin")] {
+        // 上次解除置顶失败时，即使本次激活成功也要恢复普通层级。
+        if activated && order == HWND_TOPMOST {
+            continue;
+        }
+        // SAFETY: 同步调整当前窗口的层级，位置和大小均保持不变。
+        if unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(
+                component = "ocr_result_window",
+                event = "ocr_result_raise_failed",
+                stage, %error, "截图结果窗激活被拒，调整显示层级失败"
+            );
+            return false;
+        }
+    }
+    if !activated {
+        tracing::debug!(
+            component = "ocr_result_window",
+            event = "ocr_result_raised_without_focus",
+            "系统拒绝激活，截图结果窗已前置并解除置顶"
+        );
+    }
+    true
 }
 
 fn schedule_activation(
@@ -287,13 +326,7 @@ fn schedule_activation(
     let delay = if attempt == 0 { 1 } else { 16 };
     slint::Timer::single_shot(std::time::Duration::from_millis(delay), move || {
         if let Some(window) = window.upgrade() {
-            if activate_result_window(&window, position, size) {
-                tracing::debug!(
-                    component = "ocr_result_window",
-                    event = "ocr_result_activation_completed",
-                    attempt = u32::from(attempt) + 1,
-                    "截图结果窗已切换到前台"
-                );
+            if !window.window().is_visible() || activate_result_window(&window, position, size) {
                 return;
             }
             if attempt < 2 {

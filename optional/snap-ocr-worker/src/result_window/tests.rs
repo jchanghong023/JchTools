@@ -9,6 +9,107 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+// O-21：识别期间切走，系统拒绝激活时仍应露出结果，且不能永久压住其他窗口。
+#[test]
+fn denied_foreground_raises_result_without_pinning() {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS,
+        DESKTOP_WRITEOBJECTS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, GetWindow, GetWindowLongW, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV,
+        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    let name: Vec<_> = format!("JchOcrRaise-{}\0", std::process::id())
+        .encode_utf16()
+        .collect();
+    // SAFETY: 新建不可见桌面，名称以 NUL 结束，不切换用户桌面。
+    let desktop = unsafe {
+        CreateDesktopW(
+            name.as_ptr(),
+            null(),
+            null(),
+            0,
+            DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS,
+            null(),
+        )
+    };
+    assert!(!desktop.is_null());
+    let address = desktop as usize;
+    let outcome = std::thread::spawn(move || {
+        // SAFETY: 新线程未创建窗口，父线程持有桌面直至本线程退出。
+        assert_ne!(unsafe { SetThreadDesktop(address as _) }, 0);
+        let create = || {
+            let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: 系统窗口类；两个窗口均在隔离桌面，随线程退出销毁。
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    null(),
+                    WS_POPUP | WS_VISIBLE,
+                    0,
+                    0,
+                    200,
+                    200,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            hwnd
+        };
+        let result = create();
+        let other = create();
+        let above_result = || {
+            // SAFETY: 只遍历隔离桌面上排在结果窗前面的窗口。
+            let mut current = unsafe { GetWindow(result, GW_HWNDPREV) };
+            while !current.is_null() && current != other {
+                // SAFETY: 同一隔离桌面的窗口，遍历期间不销毁。
+                current = unsafe { GetWindow(current, GW_HWNDPREV) };
+            }
+            current == other
+        };
+        let switch_away = || {
+            // SAFETY: 仅调整本线程窗口的顺序。
+            assert_ne!(
+                unsafe {
+                    SetWindowPos(
+                        other,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    )
+                },
+                0
+            );
+            assert!(above_result());
+        };
+        super::present_result(result, || {
+            switch_away();
+            false
+        });
+        assert!(!above_result(), "拒绝激活后结果仍被遮挡");
+        // SAFETY: 查询本线程尚未销毁的窗口。
+        assert_eq!(
+            unsafe { GetWindowLongW(result, GWL_EXSTYLE) }.cast_unsigned() & WS_EX_TOPMOST,
+            0
+        );
+        switch_away();
+    })
+    .join();
+    // SAFETY: 测试线程已退出，不再使用桌面。
+    assert_ne!(unsafe { CloseDesktop(desktop) }, 0);
+    outcome.unwrap();
+}
+
 // 覆盖 O-13（修复3回归）：字体注册进程级只执行一次——「取消 → 后台重载」
 // 路径每次 ModelLoaded(Ok) 都会调 register_fonts，若每次都重新读取 16MB
 // 字体并注册新 blob，存在无界重复注册的内存增长风险。注入计数读取器
