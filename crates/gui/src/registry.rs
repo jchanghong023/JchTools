@@ -72,6 +72,12 @@ pub fn tools() -> &'static [ToolDescriptor] {
             summary: "每 2 秒记录 CPU、内存与物理磁盘 · 保留最近 20 分钟",
         },
         ToolDescriptor {
+            id: "welink-forwarding",
+            name: "WeLink 黄区转发",
+            category: "开发",
+            summary: "手动启停 · 增量转发 redomp 群消息 · 保留待发项",
+        },
+        ToolDescriptor {
             id: "meeting-booking",
             name: "会议预约",
             category: "开发",

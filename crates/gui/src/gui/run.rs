@@ -530,6 +530,7 @@ pub(super) fn run_gui(
                     (
                         wire_scheduled_tasks(&ui),
                         wire_system_pressure(&ui),
+                        super::welink_forwarding::wire(&ui),
                         #[cfg(windows)]
                         super::app_exit::install(
                             &ui,

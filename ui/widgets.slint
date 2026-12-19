@@ -551,8 +551,10 @@ export component Field inherits Rectangle {
     in property <string> placeholder-text: "";
     in property <bool> enabled: true;
     in property <bool> right-align: false;
+    in property <bool> password;
     in property <int> icon: -1;
     callback edited(string);
+    callback accepted();
     forward-focus: input;
     height: 36px;
     border-radius: Design.control-radius;
@@ -563,7 +565,8 @@ export component Field inherits Rectangle {
     clip: true;
     accessible-role: text-input;
     accessible-enabled: root.enabled;
-    accessible-value <=> input.text;
+    // 密码模式不将输入内容放入系统无障碍值，也不提供明文切换。
+    accessible-value: root.password ? (input.text == "" ? "" : "已输入") : input.text;
     accessible-placeholder-text: root.placeholder-text;
     accessible-read-only: false;
     accessible-action-set-value(v) => { if (root.enabled) { root.text = v; root.edited(v); } }
@@ -579,9 +582,9 @@ export component Field inherits Rectangle {
             horizontal-stretch: 1;
             height: 100%;
             Menu {
-                MenuItem { title: "剪切"; enabled: root.enabled;
+                if !root.password: MenuItem { title: "剪切"; enabled: root.enabled;
                     activated => { input.cut(); } }
-                MenuItem { title: "复制"; enabled: input.text != "";
+                if !root.password: MenuItem { title: "复制"; enabled: input.text != "";
                     activated => { input.copy(); } }
                 MenuItem { title: "粘贴"; enabled: root.enabled;
                     activated => { input.paste(); } }
@@ -598,6 +601,7 @@ export component Field inherits Rectangle {
                     height: 100%;
                     vertical-alignment: center;
                     enabled: root.enabled;
+                    input-type: root.password ? InputType.password : InputType.text;
                     font-size: Design.body-size;
                     color: root.enabled ? Design.text : Design.muted-2;
                     selection-background-color: Design.accent-soft;
@@ -611,6 +615,7 @@ export component Field inherits Rectangle {
                         }
                     }
                     edited => { root.edited(self.text); }
+                    accepted => { root.accepted(); }
                 }
                 Text {
                     width: 100%; height: 100%; accessible-role: none;

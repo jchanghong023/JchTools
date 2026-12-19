@@ -132,7 +132,8 @@ pub(super) fn start_task(
         | Tool::ScheduledTasks
         | Tool::SystemPressure
         | Tool::CrossClipboard
-        | Tool::Meeting => Ok(()),
+        | Tool::Meeting
+        | Tool::WeLinkForwarding => Ok(()),
     };
     if let Err(error) = validation {
         ui.set_error_text(format!("{error:#}").into());

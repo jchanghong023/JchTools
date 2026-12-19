@@ -257,7 +257,8 @@ pub(super) fn invalid_number_error(state: &State, tool: Tool) -> Option<String> 
         | Tool::ScheduledTasks
         | Tool::SystemPressure
         | Tool::CrossClipboard
-        | Tool::Meeting => return None,
+        | Tool::Meeting
+        | Tool::WeLinkForwarding => return None,
     };
     if state.invalid_rule_inputs.is_empty() {
         return None;

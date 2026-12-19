@@ -33,6 +33,7 @@ fn apply_tool_switch(
             Tool::SystemPressure => 10,
             Tool::Meeting => 11,
             Tool::CrossClipboard => 12,
+            Tool::WeLinkForwarding => super::welink_forwarding::SCREEN,
         };
         ui.set_screen(screen);
         ui.set_active_tool_id(id.clone());

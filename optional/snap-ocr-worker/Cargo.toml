@@ -60,6 +60,7 @@ jchtools-cross-clipboard = { workspace = true }
 jchtools-meeting-booking = { workspace = true }
 jchtools-scheduled-tasks = { workspace = true }
 jchtools-system-pressure = { workspace = true }
+jchtools-welink-forwarding = { workspace = true }
 # 截图后台统一使用官方 Win32 绑定；额外的桌面/诊断接口供隔离验证使用。
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp",

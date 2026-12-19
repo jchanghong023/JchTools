@@ -68,6 +68,7 @@ jchtools-scheduled-tasks = { workspace = true }
 jchtools-system-pressure = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+jchtools-welink-forwarding = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 
 [dev-dependencies]

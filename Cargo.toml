@@ -190,6 +190,7 @@ members = [
     "crates/meeting-booking",
     "crates/jchocr",
     "crates/cross-clipboard",
+    "crates/welink-forwarding",
     "crates/ui",
     "crates/gui",
     "optional/snap-ocr-core",
@@ -230,6 +231,7 @@ default-members = [
     "crates/meeting-booking",
     "crates/jchocr",
     "crates/cross-clipboard",
+    "crates/welink-forwarding",
     "crates/ui",
     "crates/gui",
 ]
@@ -264,6 +266,7 @@ jchocr = { path = "crates/jchocr" }
 jchtools-ui = { path = "crates/ui", default-features = false }
 jchtools-gui = { path = "crates/gui", default-features = false }
 jchtools-cross-clipboard = { path = "crates/cross-clipboard" }
+jchtools-welink-forwarding = { path = "crates/welink-forwarding" }
 anyhow = "1.0"
 arboard = "=3.7.0"
 futures-channel = "0.3"

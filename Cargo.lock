@@ -2874,6 +2874,7 @@ dependencies = [
  "jchtools-scheduled-tasks",
  "jchtools-system-pressure",
  "jchtools-ui",
+ "jchtools-welink-forwarding",
  "jchtools-xberg",
  "open",
  "rfd",
@@ -2984,6 +2985,25 @@ version = "0.1.0"
 dependencies = [
  "slint",
  "slint-build",
+]
+
+[[package]]
+name = "jchtools-welink-forwarding"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "flate2",
+ "jchtools-foundation",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "walkdir",
+ "windows-sys 0.101.0",
+ "zip",
 ]
 
 [[package]]
@@ -5488,6 +5508,7 @@ dependencies = [
  "jchtools-meeting-booking",
  "jchtools-scheduled-tasks",
  "jchtools-system-pressure",
+ "jchtools-welink-forwarding",
  "jchtools-xberg",
  "png",
  "raw-window-handle",

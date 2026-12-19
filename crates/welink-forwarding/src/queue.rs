@@ -1,0 +1,294 @@
+//! 单写者待发状态：先记录采集，再确认上传；失败不改变游标或在途批次身份。
+
+use chrono::Local;
+use jchtools_foundation::logging;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const QUIET: Duration = Duration::from_secs(5);
+
+#[derive(Deserialize, Serialize)]
+struct Pending {
+    account: PathBuf,
+    group: String,
+    current: Option<Batch>,
+    next: Vec<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Batch {
+    ids: Vec<u64>,
+    file: String,
+    ready: bool,
+}
+
+pub(super) struct Queue {
+    state: PathBuf,
+    pending: Pending,
+    quiet_until: Duration,
+}
+
+fn storage<T>(path: &Path, verb: &str, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let request_id = logging::new_operation_id();
+    let start = Instant::now();
+    tracing::debug!(event = "welink_queue_io_start", path = %path.display(), %request_id, attempt = 1, verb, "操作 WeLink 待发状态");
+    let result = action();
+    match &result {
+        Ok(_) => {
+            tracing::debug!(event = "welink_queue_io_end", path = %path.display(), %request_id, attempt = 1, verb, result = "ok", elapsed_ms = logging::elapsed_ms(start), "WeLink 待发状态操作完成");
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            tracing::debug!(event = "welink_queue_io_end", path = %path.display(), %request_id, attempt = 1, verb, result = "missing", error_code = error.raw_os_error(), elapsed_ms = logging::elapsed_ms(start), "WeLink 待发文件不存在");
+        }
+        Err(error) => {
+            tracing::warn!(event = "welink_queue_io_end", path = %path.display(), %request_id, attempt = 1, verb, error_type = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = logging::elapsed_ms(start), "WeLink 待发状态操作失败");
+        }
+    }
+    result
+}
+
+fn load(path: &Path) -> Result<Option<Pending>, String> {
+    match storage(path, "read", || fs::read(path)) {
+        Ok(bytes) => {
+            let value: Pending = serde_json::from_slice(&bytes).map_err(|error| {
+                tracing::warn!(event = "welink_queue_invalid", path = %path.display(), kind = ?error.classify(), line = error.line(), "无法解析 WeLink 待发状态");
+                "待发状态无效，未修改原文件".to_string()
+            })?;
+            if !ordered(&value.next)
+                || value.current.as_ref().is_some_and(|batch| !batch.valid())
+                || value
+                    .current
+                    .as_ref()
+                    .and_then(|batch| batch.ids.last())
+                    .zip(value.next.first())
+                    .is_some_and(|(last, first)| last >= first)
+            {
+                return Err("待发记录顺序或文件名无效，未修改原文件".into());
+            }
+            Ok(Some(value))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("无法读取 WeLink 待发状态，请检查状态目录权限".into()),
+    }
+}
+
+fn ordered(ids: &[u64]) -> bool {
+    ids.first() != Some(&0) && ids.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn file_name(timestamp: i64, ids: &[u64]) -> String {
+    format!(
+        "omp_welink_{timestamp}_{}_{}.zip",
+        ids[0],
+        ids[ids.len() - 1]
+    )
+}
+
+impl Batch {
+    fn valid(&self) -> bool {
+        !self.ids.is_empty()
+            && ordered(&self.ids)
+            && self
+                .file
+                .strip_prefix("omp_welink_")
+                .and_then(|name| name.split_once('_'))
+                .and_then(|(timestamp, _)| timestamp.parse::<i64>().ok())
+                .is_some_and(|timestamp| {
+                    (1_000_000_000_000..=9_999_999_999_999).contains(&timestamp)
+                        && file_name(timestamp, &self.ids) == self.file
+                })
+    }
+}
+
+impl Queue {
+    pub(super) fn open(root: &Path, account: &Path, group: &str) -> Result<Self, String> {
+        let state = root.join("pending.json");
+        let pending = load(&state)?.unwrap_or_else(|| Pending {
+            account: account.to_owned(),
+            group: group.to_owned(),
+            current: None,
+            next: Vec::new(),
+        });
+        if !pending
+            .account
+            .as_os_str()
+            .eq_ignore_ascii_case(account.as_os_str())
+            || pending.group != group
+        {
+            return Err("待发消息属于其他账号或群，请恢复原账号和群".into());
+        }
+        Ok(Self {
+            state,
+            pending,
+            quiet_until: Duration::ZERO,
+        })
+    }
+
+    pub(super) fn stored_count(root: &Path) -> Result<usize, String> {
+        Ok(load(&root.join("pending.json"))?
+            .as_ref()
+            .map_or(0, Pending::count))
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.pending.count()
+    }
+
+    pub(super) fn append(
+        &mut self,
+        ids: &[u64],
+        now: impl FnOnce() -> Duration,
+    ) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let last = self.pending.next.last().or_else(|| {
+            self.pending
+                .current
+                .as_ref()
+                .and_then(|batch| batch.ids.last())
+        });
+        if !ordered(ids) || last.is_some_and(|last| *last >= ids[0]) {
+            return Err("发现重复或乱序的 WeLink 记录，已保留待发消息".into());
+        }
+        let len = self.pending.next.len();
+        self.pending.next.extend_from_slice(ids);
+        if let Err(error) = self.save() {
+            self.pending.next.truncate(len);
+            return Err(error);
+        }
+        self.quiet_until = now() + QUIET;
+        Ok(())
+    }
+
+    pub(super) fn pack(
+        &mut self,
+        now: Duration,
+        make_zip: impl FnOnce(&[u64], &Path) -> Result<(), String>,
+    ) -> Result<Option<PathBuf>, String> {
+        self.pack_at(now, Local::now().timestamp_millis(), make_zip)
+    }
+
+    fn pack_at(
+        &mut self,
+        now: Duration,
+        timestamp: i64,
+        make_zip: impl FnOnce(&[u64], &Path) -> Result<(), String>,
+    ) -> Result<Option<PathBuf>, String> {
+        if self.pending.current.is_none()
+            && !self.pending.next.is_empty()
+            && now >= self.quiet_until
+        {
+            if !(1_000_000_000_000..=9_999_999_999_999).contains(&timestamp) {
+                return Err("系统时间无法生成有效的 WeLink 批次名".into());
+            }
+            self.pending.current = Some(Batch {
+                file: file_name(timestamp, &self.pending.next),
+                ids: std::mem::take(&mut self.pending.next),
+                ready: false,
+            });
+            if let Err(error) = self.save() {
+                self.pending.next = self
+                    .pending
+                    .current
+                    .take()
+                    .map_or_else(Vec::new, |batch| batch.ids);
+                return Err(error);
+            }
+        }
+        let Some(batch) = self.pending.current.as_ref() else {
+            return Ok(None);
+        };
+        let root = self.state.parent().ok_or("WeLink 待发目录不存在")?;
+        let zip = root.join(&batch.file);
+        let exists =
+            storage(&zip, "stat", || zip.try_exists()).map_err(|_| "无法检查 WeLink 待发 ZIP")?;
+        if batch.ready && !exists {
+            return Err("待发 ZIP 已丢失，无法安全重试；已保留待发状态".into());
+        }
+        if !exists {
+            let tmp = storage(root, "create_zip_temp", || {
+                tempfile::NamedTempFile::new_in(root)
+            })
+            .map_err(|_| "无法创建 WeLink 临时包")?;
+            let tmp = tmp.into_temp_path();
+            make_zip(&batch.ids, tmp.as_ref())?;
+            storage(&zip, "publish_zip", || {
+                fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+                tmp.persist_noclobber(&zip).map_err(|error| error.error)
+            })
+            .map_err(|_| "无法保存 WeLink 待发 ZIP")?;
+        }
+        if !batch.ready {
+            if let Some(batch) = self.pending.current.as_mut() {
+                batch.ready = true;
+            }
+            if let Err(error) = self.save() {
+                if let Some(batch) = self.pending.current.as_mut() {
+                    batch.ready = false;
+                }
+                return Err(error);
+            }
+        }
+        Ok(Some(zip))
+    }
+
+    /// 先持久确认，再清包；清理失败不重新发送。
+    pub(super) fn confirm(&mut self, zip: &Path) -> Result<(), String> {
+        let batch = self.pending.current.take().ok_or("没有可确认的在途批次")?;
+        if zip.file_name() != Some(std::ffi::OsStr::new(&batch.file)) {
+            self.pending.current = Some(batch);
+            return Err("上传回执与在途批次不匹配".into());
+        }
+        if let Err(error) = self.save() {
+            self.pending.current = Some(batch);
+            return Err(error);
+        }
+        if let Err(error) = storage(zip, "delete_confirmed_zip", || fs::remove_file(zip)) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(event = "welink_zip_cleanup_failed", path = %zip.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "上传已确认，不重发；原包未能清理");
+            }
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<(), String> {
+        if self.count() == 0 {
+            return match storage(&self.state, "delete_empty_state", || {
+                fs::remove_file(&self.state)
+            }) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err("无法确认 WeLink 待发状态".into()),
+            };
+        }
+        storage(&self.state, "persist_state", || {
+            replace_json(&self.state, &self.pending)
+        })
+        .map_err(|_| "无法持久保存 WeLink 待发状态，请检查磁盘空间和权限".into())
+    }
+}
+
+pub(super) fn replace_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let root = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(&mut tmp, value)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+impl Pending {
+    fn count(&self) -> usize {
+        self.current.as_ref().map_or(0, |batch| batch.ids.len()) + self.next.len()
+    }
+}
+
+#[cfg(test)]
+mod tests;

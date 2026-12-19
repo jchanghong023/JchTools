@@ -1,0 +1,124 @@
+//! WeLink 黄区转发的界面、统一后台及本地状态入口。
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(windows)]
+mod credentials;
+#[cfg(windows)]
+mod history;
+#[cfg(windows)]
+mod queue;
+#[cfg(windows)]
+mod service;
+#[cfg(windows)]
+mod transfer;
+
+#[cfg(windows)]
+pub use service::Controller;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Action {
+    Start,
+    Stop,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Phase {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Batching,
+    Uploading,
+    Retrying,
+    Stopping,
+    Busy,
+}
+
+impl Phase {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "未运行",
+            Self::Starting => "正在启动",
+            Self::Running => "运行中",
+            Self::Batching => "合并中",
+            Self::Uploading => "上传中",
+            Self::Retrying => "等待重试",
+            Self::Stopping => "正在停止",
+            Self::Busy => "本机已占用",
+        }
+    }
+
+    #[must_use]
+    pub const fn active(self) -> bool {
+        !matches!(self, Self::Stopped | Self::Busy)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Status {
+    pub phase: Phase,
+    pub pid: Option<u32>,
+    pub group_name: Option<String>,
+    pub pending: usize,
+    pub last_message: Option<String>,
+    pub last_upload: Option<String>,
+    pub error: Option<String>,
+}
+
+#[cfg(windows)]
+struct Message {
+    id: u64,
+    time: i64,
+    text: String,
+    files: String,
+}
+
+#[cfg(windows)]
+pub fn request(action: Action) -> Result<Status, String> {
+    use jchtools_foundation::{app_exit::ControlEndpoint, logging};
+
+    let (command, verb) = match action {
+        Action::Start => ("welink-forwarding:start", "start"),
+        Action::Stop => ("welink-forwarding:stop", "stop"),
+        Action::Status => ("welink-forwarding:status", "status"),
+    };
+    let request_id = logging::new_operation_id();
+    let started = std::time::Instant::now();
+    let _span = logging::operation_span_with_id("welink_forwarding", verb, &request_id).entered();
+    tracing::debug!(event = "welink_control_request", %request_id, attempt = 1, command, "请求统一后台处理 WeLink 转发");
+    let result = ControlEndpoint::Background
+        .request(command)
+        .and_then(|response| {
+            serde_json::from_str::<Status>(&response)
+                .map_err(|_| "无法识别 WeLink 后台返回的状态".into())
+        });
+    match &result {
+        Ok(status) => {
+            tracing::debug!(event = "welink_control_response", %request_id, attempt = 1, command, phase = ?status.phase, peer_pid = status.pid, elapsed_ms = logging::elapsed_ms(started), "收到 WeLink 后台状态");
+        }
+        Err(error) => {
+            tracing::warn!(event = "welink_control_failed", %request_id, attempt = 1, command, %error, elapsed_ms = logging::elapsed_ms(started), "WeLink 后台控制失败");
+        }
+    }
+    result
+}
+
+#[cfg(windows)]
+pub fn key_configured() -> Result<bool, String> {
+    credentials::configured()
+}
+
+#[cfg(windows)]
+pub fn save_key(key: &str) -> Result<(), String> {
+    let _lease = service::Lease::try_acquire()?.ok_or("请先停止 WeLink 黄区转发，再保存密钥")?;
+    credentials::save(key)
+}
+
+#[cfg(windows)]
+pub fn clear_key() -> Result<(), String> {
+    let _lease = service::Lease::try_acquire()?.ok_or("请先停止 WeLink 黄区转发，再清除密钥")?;
+    credentials::clear()
+}

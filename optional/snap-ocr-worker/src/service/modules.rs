@@ -19,6 +19,7 @@ pub(super) fn listen(mode: Arc<AtomicU8>, maintenance: Maintenance) -> Result<()
         .ok_or("统一后台控制已由其他进程占用")?;
     app_exit::host_modules();
     let mut clipboard = None;
+    let mut welink = None;
     listener.start(move |request| {
         if request == "maintenance" {
             let sender = maintenance
@@ -56,6 +57,11 @@ pub(super) fn listen(mode: Arc<AtomicU8>, maintenance: Maintenance) -> Result<()
         let (module, argument) = request.split_once(':').unwrap_or((&request, ""));
         if module == "clipboard" {
             return clipboard_command(&mut clipboard, argument);
+        }
+        if module == "welink-forwarding" {
+            return welink
+                .get_or_insert_with(jchtools_welink_forwarding::Controller::default)
+                .command(argument);
         }
         let worker: fn(&str) -> Result<(), String>;
         let role = match (module, argument.is_empty()) {

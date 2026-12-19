@@ -1,0 +1,848 @@
+//! 统一后台中按需运行：一条采集线程持久化状态，至多一个上传在途。
+
+use crate::{
+    credentials, history,
+    queue::{replace_json, Queue},
+    transfer, Phase, Status,
+};
+use jchtools_foundation::{app_exit, logging, xberg_settings};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    os::windows::io::{FromRawHandle, OwnedHandle},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND},
+    System::{
+        SystemInformation::{OSVERSIONINFOEXW, OSVERSIONINFOW},
+        Threading::{CreateMutexExW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE},
+    },
+};
+
+const POLL: Duration = Duration::from_secs(1);
+const CLIENT_POLL: Duration = Duration::from_secs(15);
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+const START_TIMEOUT_MESSAGE: &str =
+    "WeLink 转发启动超时（20 秒），请检查 WeLink 和 GreeneTrans 后重试";
+const LEASE_NAME: &str = r"Global\JchTools-WeLinkForwarding-v1";
+const STOP_TIMEOUT: Duration = Duration::from_secs(220);
+const STOP_TIMEOUT_MESSAGE: &str = "后台未确认停止，请稍后重试；未确认消息仍保留";
+
+pub(super) struct Lease {
+    _handle: OwnedHandle,
+}
+
+impl Lease {
+    pub(super) fn try_acquire() -> Result<Option<Self>, String> {
+        Self::named(LEASE_NAME)
+    }
+
+    fn occupied(name: &str) -> Result<bool, String> {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: 名称以零终止；只打开现有对象，不创建或等待互斥体。
+        let raw = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide.as_ptr()) };
+        if !raw.is_null() {
+            // SAFETY: 成功返回的句柄只接管一次，不延长独占对象的寿命。
+            drop(unsafe { OwnedHandle::from_raw_handle(raw) });
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(code) if code == ERROR_FILE_NOT_FOUND.cast_signed() => Ok(false),
+            Some(code) if code == ERROR_ACCESS_DENIED.cast_signed() => Ok(true),
+            _ => {
+                tracing::warn!(
+                    event = "welink_lease_probe_failed",
+                    error_code = error.raw_os_error(),
+                    "无法确认本机转发状态"
+                );
+                Err("无法确认本机 WeLink 转发状态，请稍后重试".into())
+            }
+        }
+    }
+
+    fn named(name: &str) -> Result<Option<Self>, String> {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let start = Instant::now();
+        let request_id = logging::new_operation_id();
+        tracing::debug!(event = "welink_lease_request", %request_id, attempt = 1, name, "申请 WeLink 整机独占");
+        // SAFETY: wide 以零终止，默认安全描述符；对象存续由句柄维护，不使用线程所有权。
+        let raw = unsafe {
+            CreateMutexExW(
+                std::ptr::null(),
+                wide.as_ptr(),
+                0,
+                SYNCHRONIZATION_SYNCHRONIZE,
+            )
+        };
+        let error = io::Error::last_os_error();
+        let error_code = error.raw_os_error();
+        let busy = if raw.is_null() {
+            error_code == Some(ERROR_ACCESS_DENIED.cast_signed())
+        } else {
+            error_code == Some(ERROR_ALREADY_EXISTS.cast_signed())
+        };
+        tracing::debug!(event = "welink_lease_result", %request_id, attempt = 1, name, busy, acquired = !raw.is_null() && !busy, ?error_code, elapsed_ms = logging::elapsed_ms(start), "WeLink 独占请求结束");
+        if raw.is_null() {
+            return if busy {
+                Ok(None)
+            } else {
+                Err(format!("无法确认本机转发独占：{error}"))
+            };
+        }
+        // SAFETY: 成功的非空句柄只转交一次，竞争者也立即关闭自身句柄。
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let lease = Self { _handle: handle };
+        Ok((!busy).then_some(lease))
+    }
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    #[link_name = "RtlGetVersion"]
+    fn rtl_get_version(info: *mut OSVERSIONINFOW) -> i32;
+}
+
+fn check_platform() -> Result<(), String> {
+    // SAFETY: 结构是纯 C 布局；RtlGetVersion 按声明的大小填充输出。
+    let mut version: OSVERSIONINFOEXW = unsafe { std::mem::zeroed() };
+    version.dwOSVersionInfoSize =
+        u32::try_from(std::mem::size_of_val(&version)).map_err(|_| "无法确认 Windows 版本")?;
+    // SAFETY: 两种结构的共同前缀与 API 所需布局相同。
+    let status = unsafe { rtl_get_version((&raw mut version).cast::<OSVERSIONINFOW>()) };
+    tracing::debug!(
+        event = "welink_platform_checked",
+        status,
+        build = version.dwBuildNumber,
+        product_type = version.wProductType,
+        "检查 WeLink 转发可用平台"
+    );
+    if status < 0
+        || !cfg!(target_arch = "x86_64")
+        || version.dwMajorVersion != 10
+        || version.dwBuildNumber < 22_000
+        || version.wProductType != 1
+    {
+        return Err("WeLink 黄区转发仅支持 Windows 11 x64".into());
+    }
+    Ok(())
+}
+
+fn root() -> Result<PathBuf, String> {
+    Ok(xberg_settings::state_dir()?.join("welink-forwarding"))
+}
+
+/// 由统一后台控制管道独占，不工作时不启动线程、不探测依赖。
+#[derive(Default)]
+pub struct Controller {
+    run: Option<Arc<Run>>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Summary {
+    last_message: Option<String>,
+    last_upload: Option<String>,
+    // 后台只写入面向用户的去敏错误，不保存底层错误或日志。
+    error: Option<String>,
+}
+
+impl Summary {
+    fn load(root: &Path) -> Self {
+        let path = root.join("summary.json");
+        match fs::read(path) {
+            Ok(bytes) => {
+                if let Ok(summary) = serde_json::from_slice(&bytes) {
+                    return summary;
+                }
+                tracing::warn!(
+                    event = "welink_summary_invalid",
+                    "无法解析 WeLink 上次运行摘要"
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => tracing::warn!(
+                event = "welink_summary_read_failed",
+                error_code = error.raw_os_error(),
+                "无法读取 WeLink 上次运行摘要"
+            ),
+        }
+        Self::default()
+    }
+
+    fn save(&self, root: &Path) {
+        if let Err(error) = replace_json(&root.join("summary.json"), self) {
+            tracing::warn!(
+                event = "welink_summary_write_failed",
+                error_code = error.raw_os_error(),
+                "无法保存 WeLink 运行摘要，不影响待发队列"
+            );
+        }
+    }
+}
+
+fn busy_status() -> Status {
+    Status {
+        phase: Phase::Busy,
+        error: Some("本机已有秒启工具箱的 WeLink 转发正在启动或运行".into()),
+        ..Status::default()
+    }
+}
+
+impl Controller {
+    pub fn command(&mut self, verb: &str) -> Result<String, String> {
+        let started = Instant::now();
+        let request_id = logging::new_operation_id();
+        let _span =
+            logging::operation_span_with_id("welink_forwarding", "control", &request_id).entered();
+        let verb = match verb {
+            "start" => "start",
+            "status" => "status",
+            "stop" => "stop",
+            _ => return Err("不支持此 WeLink 后台请求".into()),
+        };
+        tracing::debug!(event = "welink_background_request", %request_id, attempt = 1, verb, "收到 WeLink 后台请求");
+        let result = match verb {
+            "start" => self.start(),
+            "stop" => {
+                if let Some(run) = &self.run {
+                    run.request_stop();
+                }
+                self.snapshot()
+            }
+            _ => self.snapshot(),
+        };
+        match &result {
+            Ok(status) => {
+                tracing::debug!(event = "welink_background_response", %request_id, attempt = 1, verb, phase = ?status.phase, pending = status.pending, elapsed_ms = logging::elapsed_ms(started), "返回 WeLink 后台状态");
+            }
+            Err(error) => {
+                tracing::warn!(event = "welink_background_failed", %request_id, attempt = 1, verb, %error, elapsed_ms = logging::elapsed_ms(started), "WeLink 后台请求失败");
+            }
+        }
+        serde_json::to_string(&result?).map_err(|_| "无法返回 WeLink 后台状态".into())
+    }
+
+    fn snapshot(&mut self) -> Result<Status, String> {
+        self.snapshot_with(root, || Lease::occupied(LEASE_NAME))
+    }
+
+    fn snapshot_with(
+        &mut self,
+        root: impl FnOnce() -> Result<PathBuf, String>,
+        occupied: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Status, String> {
+        let completed = if let Some(run) = &self.run {
+            let status = run.snapshot();
+            if status.phase.active() {
+                return Ok(status);
+            }
+            Some(status)
+        } else {
+            None
+        };
+        if occupied()? {
+            self.run = None;
+            return Ok(busy_status());
+        }
+        let root = root()?;
+        let status = match completed {
+            Some(mut status) => {
+                status.pending = Queue::stored_count(&root)?;
+                status.group_name = None;
+                self.run = None;
+                status
+            }
+            None => Self::stored_status(&root)?,
+        };
+        Ok(status)
+    }
+
+    fn stored_status(root: &Path) -> Result<Status, String> {
+        let Summary {
+            last_message,
+            last_upload,
+            error,
+        } = Summary::load(root);
+        Ok(Status {
+            pending: Queue::stored_count(root)?,
+            last_message,
+            last_upload,
+            error,
+            ..Status::default()
+        })
+    }
+
+    fn start(&mut self) -> Result<Status, String> {
+        if let Some(run) = &self.run {
+            let status = run.snapshot();
+            if status.phase.active() {
+                return Ok(status);
+            }
+        }
+        check_platform()?;
+        if !credentials::configured()? {
+            return Err("未配置 DB Key，请先在设置中保存 WeLink 数据库密钥".into());
+        }
+        let Some(lease) = Lease::try_acquire()? else {
+            return Ok(busy_status());
+        };
+        let root = root()?;
+        let mut status = Self::stored_status(&root)?;
+        let last_error = status.error.take();
+        status.phase = Phase::Starting;
+        status.pid = Some(std::process::id());
+        let run = Arc::new(Run::new(root, status.clone(), last_error));
+        let owner = Arc::downgrade(&run);
+        let lifetime = app_exit::listen_module(move |phase| {
+            let Some(run) = owner.upgrade() else {
+                return Ok(Vec::new());
+            };
+            run.exit(phase)
+        })?;
+        let worker = Arc::clone(&run);
+        let span = tracing::Span::current();
+        thread::Builder::new()
+            .name("welink-forwarding".into())
+            .spawn(move || {
+                let _span = span.enter();
+                tracing::info!(event = "welink_forwarding_started", "启动 WeLink 转发后台");
+                let result = std::panic::catch_unwind(|| forward(&worker))
+                    .unwrap_or_else(|_| Err("WeLink 转发后台异常结束，未确认消息仍保留".into()));
+                worker.finish(result, Some(lease));
+                drop(lifetime);
+            })
+            .map_err(|error| format!("无法启动 WeLink 转发后台：{error}"))?;
+        self.run = Some(run);
+        Ok(status)
+    }
+}
+
+struct Run {
+    root: PathBuf,
+    state: Mutex<RunState>,
+    wake: Condvar,
+}
+
+struct RunState {
+    status: Status,
+    start_deadline: Option<Instant>,
+    stop: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl RunState {
+    // 查询状态和每个阻塞初始化步骤都检查期限，无需前台在线。
+    fn expire_start(&mut self, now: Instant) {
+        if let Some(deadline) = self.start_deadline.filter(|deadline| now >= *deadline) {
+            self.start_deadline = None;
+            self.stop = Some(deadline);
+            self.status.phase = Phase::Stopping;
+            self.status.error = Some(START_TIMEOUT_MESSAGE.into());
+        }
+    }
+
+    fn changed_summary(&mut self, time_changed: bool) -> Option<Summary> {
+        let error_changed = self.status.error.is_some() && self.status.error != self.last_error;
+        if error_changed {
+            self.last_error.clone_from(&self.status.error);
+        }
+        (time_changed || error_changed).then(|| Summary {
+            last_message: self.status.last_message.clone(),
+            last_upload: self.status.last_upload.clone(),
+            error: self.last_error.clone(),
+        })
+    }
+}
+
+impl Run {
+    fn new(root: PathBuf, status: Status, last_error: Option<String>) -> Self {
+        let start_deadline =
+            (status.phase == Phase::Starting).then(|| Instant::now() + START_TIMEOUT);
+        Self {
+            root,
+            state: Mutex::new(RunState {
+                status,
+                start_deadline,
+                stop: None,
+                last_error,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RunState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> Status {
+        self.snapshot_at(Instant::now())
+    }
+
+    fn snapshot_at(&self, now: Instant) -> Status {
+        let mut state = self.lock();
+        state.expire_start(now);
+        let mut status = state.status.clone();
+        if status.phase == Phase::Stopping
+            && status.error.as_deref() != Some(START_TIMEOUT_MESSAGE)
+            && state
+                .stop
+                .is_some_and(|stop| now.saturating_duration_since(stop) >= STOP_TIMEOUT)
+        {
+            status.error = Some(STOP_TIMEOUT_MESSAGE.into());
+        }
+        status
+    }
+
+    fn request_stop(&self) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        state.expire_start(now);
+        if state.status.phase.active() && state.stop.is_none() {
+            state.start_deadline = None;
+            state.stop = Some(now);
+            state.status.phase = Phase::Stopping;
+            tracing::info!(
+                event = "welink_stop_requested",
+                pending = state.status.pending,
+                "停止 WeLink 转发，等待在途上传"
+            );
+            self.wake.notify_all();
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        let mut state = self.lock();
+        state.expire_start(Instant::now());
+        state.stop.is_some()
+    }
+
+    fn ready(&self, pending: usize, group_name: &str) -> bool {
+        let mut state = self.lock();
+        state.expire_start(Instant::now());
+        if state.stop.is_some() {
+            return false;
+        }
+        state.start_deadline = None;
+        state.status.phase = if pending == 0 {
+            Phase::Running
+        } else {
+            Phase::Batching
+        };
+        state.status.pending = pending;
+        state.status.group_name = Some(group_name.into());
+        true
+    }
+
+    fn wait_tick(&self, duration: Duration) {
+        let _waited = self
+            .wake
+            .wait_timeout_while(self.lock(), duration, |state| state.stop.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    // 更新时间的调用者标记摘要已变；常规轮询仅在发现新错误时写盘。
+    fn update(&self, update: impl FnOnce(&mut Status) -> bool) {
+        let summary = {
+            let mut state = self.lock();
+            let time_changed = update(&mut state.status);
+            if state.stop.is_some() {
+                state.status.phase = Phase::Stopping;
+            }
+            state.changed_summary(time_changed)
+        };
+        if let Some(summary) = summary {
+            summary.save(&self.root);
+        }
+    }
+
+    fn finish(&self, result: Result<(), String>, lease: Option<Lease>) {
+        let summary = {
+            let mut state = self.lock();
+            state.expire_start(Instant::now());
+            state.start_deadline = None;
+            if let Err(error) = result {
+                tracing::error!(event = "welink_forwarding_failed", %error, "WeLink 转发后台停止");
+                if state.status.error.as_deref() != Some(START_TIMEOUT_MESSAGE) {
+                    state.status.error = Some(error);
+                }
+            }
+            state.changed_summary(false)
+        };
+        if let Some(summary) = summary {
+            summary.save(&self.root);
+        }
+        let mut state = self.lock();
+        drop(lease);
+        let state = &mut *state;
+        state.status.phase = Phase::Stopped;
+        state.status.pid = None;
+        if state.status.error.is_none() {
+            state.status.error.clone_from(&state.last_error);
+        }
+        tracing::info!(
+            event = "welink_forwarding_stopped",
+            pending = state.status.pending,
+            "WeLink 转发已停止"
+        );
+        self.wake.notify_all();
+    }
+
+    fn exit(&self, phase: app_exit::Phase) -> Result<Vec<String>, String> {
+        match phase {
+            app_exit::Phase::Prepare => {
+                let status = self.snapshot();
+                if status.phase == Phase::Starting
+                    || status.pending > 0
+                    || matches!(status.phase, Phase::Uploading | Phase::Stopping)
+                {
+                    return Ok(vec!["WeLink 黄区转发（保留未确认消息）".into()]);
+                }
+            }
+            app_exit::Phase::Stop => {
+                self.request_stop();
+                let state = self.lock();
+                let remaining = state.stop.map_or(STOP_TIMEOUT, |stop| {
+                    STOP_TIMEOUT.saturating_sub(stop.elapsed())
+                });
+                let (state, _) = self
+                    .wake
+                    .wait_timeout_while(state, remaining, |state| state.status.phase.active())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.status.phase.active() {
+                    tracing::error!(
+                        event = "welink_stop_timeout",
+                        "WeLink 转发未在期限内确认停止"
+                    );
+                    return Err(STOP_TIMEOUT_MESSAGE.into());
+                }
+            }
+            app_exit::Phase::Cancel => (),
+        }
+        Ok(Vec::new())
+    }
+}
+
+struct Source<'a, H = history::History> {
+    key: &'a str,
+    pid: Option<u32>,
+    history: Option<H>,
+    account: PathBuf,
+    group: String,
+    next_check: Instant,
+}
+
+impl<'a> Source<'a> {
+    fn open(key: &'a str, pid: u32) -> Result<Self, String> {
+        let history = history::History::open(key)?;
+        Ok(Source {
+            key,
+            pid: Some(pid),
+            account: history.account.clone(),
+            group: history.group.clone(),
+            history: Some(history),
+            next_check: Instant::now() + CLIENT_POLL,
+        })
+    }
+
+    fn current(&mut self) -> Result<&history::History, String> {
+        self.current_at(
+            Instant::now(),
+            history::client_pid,
+            history::History::open,
+            |source| (&source.account, &source.group),
+        )
+    }
+}
+
+impl<H> Source<'_, H> {
+    fn current_at(
+        &mut self,
+        now: Instant,
+        client_pid: impl FnOnce() -> Result<Option<u32>, String>,
+        open: impl FnOnce(&str) -> Result<H, String>,
+        binding: impl FnOnce(&H) -> (&Path, &str),
+    ) -> Result<&H, String> {
+        if now >= self.next_check {
+            self.next_check = now + CLIENT_POLL;
+            let pid = client_pid().inspect_err(|_| {
+                self.history = None;
+            })?;
+            if pid != self.pid {
+                self.history = None;
+                self.pid = pid;
+            }
+            if pid.is_some() && self.history.is_none() {
+                let source = open(self.key)?;
+                let (account, group) = binding(&source);
+                if !self
+                    .account
+                    .as_os_str()
+                    .eq_ignore_ascii_case(account.as_os_str())
+                    || self.group != group
+                {
+                    return Err("WeLink 账号或群已变更，等待原账号和群恢复".into());
+                }
+                self.history = Some(source);
+            }
+        }
+        self.history
+            .as_ref()
+            .ok_or_else(|| "等待 WeLink 恢复".to_string())
+    }
+}
+
+struct Flight {
+    zip: PathBuf,
+    worker: Option<JoinHandle<Result<(), String>>>,
+    result: Option<Result<(), String>>,
+}
+
+impl Flight {
+    fn start(transmitter: transfer::Transfer, zip: PathBuf) -> Result<Self, String> {
+        let target = zip.clone();
+        let span = tracing::Span::current();
+        let worker = thread::Builder::new()
+            .name("welink-upload".into())
+            .spawn(move || {
+                let _span = span.enter();
+                transmitter.upload(&target)
+            })
+            .map_err(|error| {
+                tracing::warn!(
+                    event = "welink_upload_spawn_failed",
+                    error_code = error.raw_os_error(),
+                    "无法启动 WeLink 上传工作"
+                );
+                "无法启动 WeLink 上传工作，请稍后重试"
+            })?;
+        Ok(Self {
+            zip,
+            worker: Some(worker),
+            result: None,
+        })
+    }
+
+    fn settle(&mut self, wait: bool) {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| wait || worker.is_finished())
+        {
+            if let Some(worker) = self.worker.take() {
+                self.result = Some(
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err("WeLink 上传工作异常结束".into())),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.settle(true);
+    }
+}
+
+fn finish_upload(
+    flight: &mut Option<Flight>,
+    queue: &mut Queue,
+    run: &Run,
+    wait: bool,
+) -> Result<Option<String>, String> {
+    let Some(active) = flight.as_mut() else {
+        return Ok(None);
+    };
+    active.settle(wait);
+    let Some(result) = active.result.as_ref() else {
+        return Ok(None);
+    };
+    let error = match result {
+        Ok(()) => {
+            queue.confirm(&active.zip)?;
+            None
+        }
+        Err(error) => Some(error.clone()),
+    };
+    let report = if error.is_some() {
+        "上传失败"
+    } else {
+        "上传成功"
+    };
+    run.update(|status| {
+        status.last_upload = Some(format!("{} {report}", now_label()));
+        status.pending = queue.count();
+        status.error.clone_from(&error);
+        true
+    });
+    *flight = None;
+    Ok(error)
+}
+
+fn now_label() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn forward(run: &Run) -> Result<(), String> {
+    if run.stopping() {
+        return Ok(());
+    }
+    create_state_dir(&run.root)?;
+    if run.stopping() {
+        return Ok(());
+    }
+    let secret = credentials::load()?;
+    if run.stopping() {
+        return Ok(());
+    }
+    let transfer = transfer::Transfer::configured()?;
+    if run.stopping() {
+        return Ok(());
+    }
+    let pid = history::client_pid()?.ok_or("请先启动并登录 WeLink")?;
+    if run.stopping() {
+        return Ok(());
+    }
+    let mut source = Source::open(secret.as_str().trim(), pid)?;
+    if run.stopping() {
+        return Ok(());
+    }
+    let history = source.current()?;
+    let mut cursor = history.tail()?;
+    if run.stopping() {
+        return Ok(());
+    }
+    let mut queue = Queue::open(&run.root, &history.account, &history.group)?;
+    if !run.ready(queue.count(), &history.group_name) {
+        return Ok(());
+    }
+    tracing::info!(event = "welink_ready", account_path = %source.account.display(), group = %source.group, cursor, pending = queue.count(), "WeLink 转发已就绪");
+    let begin = Instant::now();
+    let mut in_flight = None;
+    let mut upload_error = None;
+    while !run.stopping() {
+        let tick = Instant::now();
+        let result = (|| {
+            let had_upload = in_flight.is_some();
+            let failure = finish_upload(&mut in_flight, &mut queue, run, false)?;
+            if had_upload && in_flight.is_none() {
+                upload_error.clone_from(&failure);
+            }
+            if app_exit::paused() || run.stopping() {
+                return Ok(());
+            }
+            let history = source.current()?;
+            if run.stopping() {
+                return Ok(());
+            }
+            if collect(
+                &mut queue,
+                &mut cursor,
+                || begin.elapsed(),
+                |cursor| {
+                    let ids = history.after(cursor)?;
+                    Ok(if run.stopping() { Vec::new() } else { ids })
+                },
+            )? {
+                run.update(|status| {
+                    status.last_message = Some(now_label());
+                    status.pending = queue.count();
+                    true
+                });
+            }
+            if in_flight.is_none() && failure.is_none() && !run.stopping() {
+                let zip = queue.pack(begin.elapsed(), |ids, path| {
+                    transfer::pack(&history.account, &history.messages(ids)?, path)
+                })?;
+                if let Some(zip) = zip {
+                    // 与停止标记在同一锁下判断；退出确认期间也不新开上传。
+                    let mut state = run.lock();
+                    if state.stop.is_none() && !app_exit::paused() {
+                        in_flight = Some(Flight::start(transfer.clone(), zip)?);
+                        state.status.phase = Phase::Uploading;
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        })();
+        let pending = queue.count();
+        let error = result.err().or_else(|| upload_error.clone());
+        run.update(|status| {
+            let phase = if in_flight.is_some() {
+                Phase::Uploading
+            } else if error.is_some() {
+                Phase::Retrying
+            } else if pending > 0 {
+                Phase::Batching
+            } else {
+                Phase::Running
+            };
+            if status.error != error && error.is_some() {
+                tracing::warn!(
+                    event = "welink_forwarding_retrying",
+                    ?error,
+                    pending,
+                    "WeLink 待发消息已保留，等待重试"
+                );
+            }
+            let group_name = source
+                .history
+                .as_ref()
+                .map(|history| history.group_name.as_str());
+            if status.group_name.as_deref() != group_name {
+                status.group_name = group_name.map(str::to_owned);
+            }
+            status.phase = phase;
+            status.pending = pending;
+            status.error = error;
+            false
+        });
+        run.wait_tick(POLL.saturating_sub(tick.elapsed()));
+    }
+    if let Some(error) = finish_upload(&mut in_flight, &mut queue, run, true)? {
+        tracing::warn!(event = "welink_inflight_unconfirmed", %error, "停止时上传未确认，保留原包");
+    }
+    Ok(())
+}
+
+/// 采集成功并写盘后才移动游标。每次启动的游标来自当前库尾，不补扫停机区间。
+fn collect(
+    queue: &mut Queue,
+    cursor: &mut u64,
+    now: impl FnOnce() -> Duration,
+    after: impl FnOnce(u64) -> Result<Vec<u64>, String>,
+) -> Result<bool, String> {
+    let ids = after(*cursor)?;
+    let Some(&last) = ids.last() else {
+        return Ok(false);
+    };
+    queue.append(&ids, now)?;
+    *cursor = last;
+    Ok(true)
+}
+
+fn create_state_dir(root: &Path) -> Result<(), String> {
+    let request_id = logging::new_operation_id();
+    let started = Instant::now();
+    tracing::debug!(event = "welink_state_dir_request", %request_id, attempt = 1, path = %root.display(), "准备 WeLink 待发状态目录");
+    let result = fs::create_dir_all(root);
+    match &result {
+        Ok(()) => {
+            tracing::debug!(event = "welink_state_dir_result", %request_id, attempt = 1, path = %root.display(), elapsed_ms = logging::elapsed_ms(started), "WeLink 待发状态目录就绪");
+        }
+        Err(error) => {
+            tracing::warn!(event = "welink_state_dir_result", %request_id, attempt = 1, path = %root.display(), error_code = error.raw_os_error(), elapsed_ms = logging::elapsed_ms(started), "无法创建 WeLink 待发状态目录");
+        }
+    }
+    result.map_err(|_| "无法创建 WeLink 待发状态目录，请检查权限和磁盘空间".into())
+}
+
+#[cfg(test)]
+mod tests;

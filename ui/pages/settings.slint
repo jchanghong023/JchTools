@@ -1,7 +1,8 @@
 // 设置页（screen 7）：共享 Xberg 组件状态、截图后台组件与音频资产下载入口。
 import { W3Settings } from "./meeting.slint";
+import { WeLinkKeyView } from "./welink-forwarding.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, ProgressBar, AppButton, Check, Ico } from "../widgets.slint";
+import { Label, Muted, Surface, ProgressBar, AppButton, Check, Field, Ico } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 component SettingRow inherits HorizontalLayout {
@@ -56,6 +57,23 @@ export component SettingsPage inherits ScrollView {
     callback snap-initialize();
     callback snap-retry-load();
     callback snap-save-settings();
+    in property <WeLinkKeyView> welink-key;
+    in property <bool> welink-key-locked;
+    in property <bool> welink-enabled;
+    in property <string> welink-operation;
+    in property <string> welink-operation-error;
+    in property <string> welink-key-notice;
+    callback welink-key-save(string);
+    callback welink-key-clear();
+    private property <bool> can-edit-welink-key: root.welink-enabled && root.welink-key.known
+        && !root.welink-key-locked && root.welink-operation == "";
+    function submit-welink-key() {
+        if root.can-edit-welink-key && welink-key-input.text != "" {
+            let value = welink-key-input.text;
+            welink-key-input.text = "";
+            root.welink-key-save(value);
+        }
+    }
 
     private property <bool> can-save-autostart: root.snap-connected && !root.snap-request-pending;
 
@@ -158,6 +176,56 @@ export component SettingsPage inherits ScrollView {
                         text: "取消初始化"; enabled: root.confirm-kind == 0;
                         clicked => { root.snap-cancel-initialize(); }
                     }
+                }
+            }
+        }
+
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: 16px; spacing: 8px;
+                SettingRow {
+                    icon: 7; title: "WeLink 数据库密钥";
+                    Muted {
+                        text: root.welink-key.error != "" ? "配置状态不可用"
+                            : !root.welink-key.known ? "正在读取…"
+                            : root.welink-key.configured ? "已保存" : "未配置";
+                        color: root.welink-key.error != "" ? Design.danger-ink : Design.text-muted;
+                        horizontal-stretch: 1; min-width: 0px;
+                    }
+                }
+                VerticalLayout {
+                    padding-left: 32px; spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px; cross-axis-alignment: center;
+                        welink-key-input := Field {
+                            accessible-label: "WeLink 数据库密钥（DB Key）";
+                            password: true;
+                            enabled: root.can-edit-welink-key;
+                            horizontal-stretch: 1;
+                            placeholder-text: root.welink-key.configured ? "输入新 DB Key 以替换" : "输入 DB Key";
+                            accepted => { root.submit-welink-key(); }
+                        }
+                        welink-key-save-button := AppButton {
+                            text: "保存"; primary: true;
+                            enabled: root.can-edit-welink-key && welink-key-input.text != "";
+                            clicked => { root.submit-welink-key(); }
+                        }
+                        welink-key-clear-button := AppButton {
+                            text: "清除";
+                            enabled: root.can-edit-welink-key && root.welink-key.configured;
+                            clicked => {
+                                welink-key-input.text = "";
+                                root.welink-key-clear();
+                            }
+                        }
+                    }
+                    Muted { text: "密钥由 Windows 按当前用户保护。保存不验证密钥，也不会启动转发。"; }
+                    if root.welink-key-locked: Muted { text: "请先停止转发，再替换或清除密钥。"; color: Design.warning-ink; }
+                    if root.welink-key.error != "": Label { text: root.welink-key.error; color: Design.danger-ink; wrap: char-wrap; }
+                    if root.welink-operation != "": Label { text: root.welink-operation; wrap: char-wrap; }
+                    if root.welink-operation-error != "": Label { text: root.welink-operation-error; color: Design.danger-ink; wrap: char-wrap; }
+                    if root.welink-key-notice != "": Label { text: root.welink-key-notice; wrap: char-wrap; }
                 }
             }
         }

@@ -89,6 +89,7 @@ mod ui_pump_events_runtime;
 mod ui_pump_events_settings;
 mod ui_state;
 mod update;
+mod welink_forwarding;
 mod wiring;
 use center_win::{center_window, pointer_position, system_dark};
 use codeagent::{
@@ -196,6 +197,7 @@ enum Tool {
     ScheduledTasks,
     SystemPressure,
     Meeting,
+    WeLinkForwarding,
 }
 
 impl Tool {
@@ -212,7 +214,8 @@ impl Tool {
             | Tool::CodeAgent
             | Tool::ScheduledTasks
             | Tool::SystemPressure
-            | Tool::Meeting => &[],
+            | Tool::Meeting
+            | Tool::WeLinkForwarding => &[],
         }
     }
     fn from_id(id: &str) -> Option<Self> {
@@ -228,6 +231,7 @@ impl Tool {
             "scheduled-tasks" => Some(Tool::ScheduledTasks),
             "meeting-booking" => Some(Tool::Meeting),
             "system-pressure" => Some(Tool::SystemPressure),
+            "welink-forwarding" => Some(Tool::WeLinkForwarding),
             _ => None,
         }
     }

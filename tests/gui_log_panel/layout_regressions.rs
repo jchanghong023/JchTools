@@ -1,5 +1,108 @@
 use super::*;
 
+/// WF-01 / WF-07：缺少密钥可进入设置，真实渲染下启停仍可见但不会触发。
+#[test]
+fn welink_unconfigured_page_keeps_setup_visible_and_start_disabled() {
+    with_review_remediation_view(|view| {
+        let tools = jchtools_gui::registry::tools();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.id == "welink-forwarding")
+            .unwrap();
+        assert_eq!(tool.category, "开发");
+        view.set("tool-count", f64::from(u32::try_from(tools.len()).unwrap()));
+        view.set("active-tool-id", Value::String(tool.id.into()));
+        view.set(
+            "tools",
+            Value::Model(slint::ModelRc::new(slint::VecModel::from(
+                tools
+                    .iter()
+                    .map(|tool| {
+                        Value::Struct(
+                            [
+                                ("name".to_owned(), Value::String(tool.name.into())),
+                                ("id".to_owned(), Value::String(tool.id.into())),
+                                ("summary".to_owned(), Value::String(tool.summary.into())),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ))),
+        );
+        view.set("screen", 13);
+        view.set(
+            "welink-key",
+            Value::Struct(
+                [
+                    ("known", Value::Bool(true)),
+                    ("configured", Value::Bool(false)),
+                    ("error", Value::String("".into())),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+            ),
+        );
+        view.set(
+            "welink-view",
+            Value::Struct(
+                [
+                    ("status", Value::String("未运行".into())),
+                    ("error", Value::String("".into())),
+                    ("running", Value::Bool(false)),
+                    ("startable", Value::Bool(true)),
+                    ("stoppable", Value::Bool(false)),
+                    ("key-locked", Value::Bool(false)),
+                    ("group-name", Value::String("".into())),
+                    ("pending-count", Value::String("3".into())),
+                    ("pid", Value::String("".into())),
+                    ("last-message", Value::String("".into())),
+                    ("last-upload", Value::String("".into())),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+            ),
+        );
+        let starts = Rc::new(Cell::new(0));
+        let starts_seen = Rc::clone(&starts);
+        view.ui
+            .set_callback("welink-start", move |_| {
+                starts_seen.set(starts_seen.get() + 1);
+                Value::Void
+            })
+            .unwrap();
+        for (width, height) in [(960, 620), (1120, 720)] {
+            view.window.set_size(PhysicalSize::new(width, height));
+            view.pixels = SharedPixelBuffer::new(width, height);
+            view.render();
+            assert!(
+                ElementHandle::find_by_accessible_label(&view.ui, "未配置 DB Key")
+                    .any(|element| element.size().height > 0.0)
+            );
+            for label in ["启动转发", "停止转发", "前往设置"] {
+                let button = view.button(label);
+                let point = button.absolute_position();
+                let size = button.size();
+                assert!(point.x > 0.0 && point.y > 0.0);
+                assert!(f64::from(point.x + size.width) <= f64::from(width));
+                assert!(f64::from(point.y + size.height) <= f64::from(height));
+            }
+            view.screenshot(&format!("welink-unconfigured-{width}x{height}"));
+            let start = view.button("启动转发");
+            let point = start.absolute_position();
+            let size = start.size();
+            view.click_at(LogicalPosition::new(
+                point.x + size.width / 2.0,
+                point.y + size.height / 2.0,
+            ));
+            assert_eq!(starts.get(), 0);
+        }
+    });
+}
+
 /// P-01：关于页显示与本次主程序构建一致的完整版本。
 #[test]
 fn about_shows_application_version() {

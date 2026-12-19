@@ -290,7 +290,8 @@ pub(super) fn changed(
                 | Tool::ScheduledTasks
                 | Tool::SystemPressure
                 | Tool::CrossClipboard
-                | Tool::Meeting => Ok(()),
+                | Tool::Meeting
+                | Tool::WeLinkForwarding => Ok(()),
             };
             let validation = invalid_number_error(&state, tool)
                 .map_or(validation, |error| Err(anyhow::anyhow!(error)));

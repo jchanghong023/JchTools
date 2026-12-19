@@ -20,6 +20,8 @@ import { ConvertPage } from "./pages/convert.slint";
 import { SnapPage } from "./pages/snap.slint";
 import { ScheduledTasksPage } from "./pages/scheduled-tasks.slint";
 import { SystemPressurePage } from "./pages/system-pressure.slint";
+import { WeLinkForwardingPage, WeLinkForwardingView, WeLinkKeyView } from "./pages/welink-forwarding.slint";
+export { WeLinkForwardingView, WeLinkKeyView } from "./pages/welink-forwarding.slint";
 import { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 export { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 import { Label, Muted, Surface, BrandBadge, Ico, Dot, NavItem, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
@@ -218,6 +220,16 @@ export component AppWindow inherits Window {
     in-out property <string> system-pressure-path;
     callback system-pressure-start();
     callback system-pressure-stop();
+    in-out property <WeLinkForwardingView> welink-view;
+    in-out property <WeLinkKeyView> welink-key;
+    in-out property <string> welink-operation;
+    in-out property <string> welink-operation-error;
+    in-out property <string> welink-key-notice;
+    callback welink-visibility-changed();
+    callback welink-start();
+    callback welink-stop();
+    callback welink-key-save(string);
+    callback welink-key-clear();
     in-out property <[ScheduledTaskRow]> scheduled-rows;
     in-out property <[ScheduledRunRow]> scheduled-runs;
     in-out property <string> scheduled-selected;
@@ -351,6 +363,7 @@ export component AppWindow inherits Window {
         Meeting.action("page");
         root.scheduled-visible-changed(root.screen == 9);
         root.pressure-visible-changed(root.screen == 10);
+        root.welink-visibility-changed();
         root.update-visible-changed(root.screen == 1);
         root.pump-state-changed();
     }
@@ -359,7 +372,7 @@ export component AppWindow inherits Window {
     // 页头与展开日志共用标题。
     function screen-title() -> string {
         return root.screen == 0 ? "目录整理" : root.screen == 2 ? "递归解压"
-            : root.screen == 3 ? "MD 整理" : root.screen == 4 ? "Git 工具" : root.screen == 5 ? "转 Markdown" : root.screen == 6 ? "截图 OCR" : root.screen == 7 ? "设置" : root.screen == 8 ? "CodeAgent" : root.screen == 9 ? "定时任务" : root.screen == 10 ? "系统压力记录" : root.screen == 11 ? "会议预约" : root.screen == 12 ? "跨机剪贴板" : "关于";
+            : root.screen == 3 ? "MD 整理" : root.screen == 4 ? "Git 工具" : root.screen == 5 ? "转 Markdown" : root.screen == 6 ? "截图 OCR" : root.screen == 7 ? "设置" : root.screen == 8 ? "CodeAgent" : root.screen == 9 ? "定时任务" : root.screen == 10 ? "系统压力记录" : root.screen == 11 ? "会议预约" : root.screen == 12 ? "跨机剪贴板" : root.screen == 13 ? "WeLink 黄区转发" : "关于";
     }
     // 侧栏图标按工具 id 映射（registry 中注册的 id）
     function tool-icon(id: string) -> int {
@@ -374,6 +387,7 @@ export component AppWindow inherits Window {
         if (id == "scheduled-tasks") { return 14; }
         if (id == "meeting-booking") { return 21; }
         if (id == "system-pressure") { return 15; }
+        if (id == "welink-forwarding") { return 17; }
         return 0;
     }
 
@@ -474,6 +488,7 @@ export component AppWindow inherits Window {
                             : root.screen == 6 ? "热键截图与识别由独立后台运行，关闭窗口不影响托盘和热键。"
                             : root.screen == 11 ? "按时寻找会议室，预约成功后自动停止。关闭窗口不影响已启动的预约。"
                             : root.screen == 10 ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
+                            : root.screen == 13 ? "配置 DB Key 后手动启动，经获准的 GreeneTrans 通道单向上传。"
                             : "版本 " + root.app-version;
                             wrap: no-wrap; overflow: elide; vertical-alignment: center; }
                     }
@@ -657,6 +672,14 @@ if root.screen == 4: GitPage {
                     snap-initialize => root.snap-initialize();
                     snap-retry-load => root.snap-retry-load();
                     snap-save-settings => root.snap-save-settings();
+                    welink-key: root.welink-key;
+                    welink-key-locked: root.welink-view.key-locked;
+                    welink-enabled: root.confirm-kind == 0 && !root.update-handoff;
+                    welink-operation: root.welink-operation;
+                    welink-operation-error: root.welink-operation-error;
+                    welink-key-notice: root.welink-key-notice;
+                    welink-key-save(value) => root.welink-key-save(value);
+                    welink-key-clear => root.welink-key-clear();
                 }
                 // ============ 转 Markdown ============
                 if root.screen == 5: ConvertPage {
@@ -791,6 +814,16 @@ if root.screen == 4: GitPage {
                     system-pressure-path: root.system-pressure-path;
                     system-pressure-start => root.system-pressure-start();
                     system-pressure-stop => root.system-pressure-stop();
+                }
+                if root.screen == 13: WeLinkForwardingPage {
+                    actions-enabled: root.confirm-kind == 0 && !root.update-handoff;
+                    view: root.welink-view;
+                    db-key: root.welink-key;
+                    operation: root.welink-operation;
+                    operation-error: root.welink-operation-error;
+                    start-forwarding => root.welink-start();
+                    stop-forwarding => root.welink-stop();
+                    open-settings => root.navigation(7);
                 }
                 if root.screen == 1: AboutPage {
                     confirm-kind: root.confirm-kind;
