@@ -2767,6 +2767,13 @@
       "body": "75a68e6a4d64c29f"
     },
     {
+      "file": "crates/gui/src/gui/red_zone_clipboard.rs",
+      "name": "red_clipboard_controls_and_history_follow_confirmed_backend_state",
+      "ignored": false,
+      "cfg": null,
+      "body": "e4469572f45f4410"
+    },
+    {
       "file": "crates/gui/src/gui/run.rs",
       "name": "codeagent_startup_check_does_not_block_navigation",
       "ignored": false,
@@ -5560,6 +5567,97 @@
       "body": "51ab9b9e5864b726"
     },
     {
+      "file": "crates/red-zone-clipboard/src/packet/tests.rs",
+      "name": "fixed_name_single_member_preserves_text_and_pixels_and_cleans_each_package",
+      "ignored": false,
+      "cfg": null,
+      "body": "b069fda577cc2746"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/packet/tests.rs",
+      "name": "payload_limit_checks_utf8_and_complete_png_bytes_including_final_chunk",
+      "ignored": false,
+      "cfg": null,
+      "body": "c81926626b5d9634"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/schedule.rs",
+      "name": "rcb_02_rcb_03_busy_content_cannot_displace_new_copy_or_replay",
+      "ignored": false,
+      "cfg": null,
+      "body": "a0678b87eb342077"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/schedule.rs",
+      "name": "rcb_03_fixed_five_second_window_sends_the_last_copy",
+      "ignored": false,
+      "cfg": null,
+      "body": "9faf3462a076fc45"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/service/tests.rs",
+      "name": "rcb_isolated_backend_latest_copy_cancel_exit_stop_and_record",
+      "ignored": false,
+      "cfg": null,
+      "body": "96e210c637b30975"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/service/tests.rs",
+      "name": "rcb_recent_uploads_are_bounded_newest_first_and_survive_stop",
+      "ignored": false,
+      "cfg": null,
+      "body": "c771a9524b5fb7cd"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/service/tests.rs",
+      "name": "rcb_start_cleans_only_feature_owned_abandoned_packets",
+      "ignored": false,
+      "cfg": null,
+      "body": "9480a53126f98888"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/service/tests.rs",
+      "name": "rcb_stopping_before_spawn_creates_no_upload_record",
+      "ignored": false,
+      "cfg": null,
+      "body": "e8ea3614249f02e7"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/service/tests.rs",
+      "name": "rcb_unconfirmed_fixed_name_stops_followup_upload_and_preserves_diagnostics",
+      "ignored": false,
+      "cfg": null,
+      "body": "6cd7173757d74b3d"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/source/tests.rs",
+      "name": "a_new_update_invalidates_a_read_even_when_the_clipboard_was_busy",
+      "ignored": false,
+      "cfg": null,
+      "body": "83e739bd92d82465"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/source/tests.rs",
+      "name": "empty_and_unsupported_contents_do_not_select_a_payload",
+      "ignored": false,
+      "cfg": null,
+      "body": "f827a6e2a97feb77"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/source/tests.rs",
+      "name": "last_update_is_rejected_when_it_contains_both_text_and_bitmap_or_file_formats",
+      "ignored": false,
+      "cfg": null,
+      "body": "e8f1263326481e9f"
+    },
+    {
+      "file": "crates/red-zone-clipboard/src/source/tests.rs",
+      "name": "only_latest_plain_text_is_eligible_and_whitespace_is_not_empty",
+      "ignored": false,
+      "cfg": null,
+      "body": "920d35b38e26b032"
+    },
+    {
       "file": "crates/scheduled-tasks/src/exceed.rs",
       "name": "st07_hdp_short_title",
       "ignored": false,
@@ -5621,6 +5719,20 @@
       "ignored": false,
       "cfg": null,
       "body": "1266d9456ebea90c"
+    },
+    {
+      "file": "crates/welink-forwarding/src/greene_trans/clipboard/tests.rs",
+      "name": "fixed_name_overwrites_only_on_confirmed_current_attempt_and_pending_survives_restart",
+      "ignored": false,
+      "cfg": null,
+      "body": "cffb7a81f9dd3eb0"
+    },
+    {
+      "file": "crates/welink-forwarding/src/greene_trans/clipboard/tests.rs",
+      "name": "missing_managed_approval_blocks_before_client_discovery",
+      "ignored": false,
+      "cfg": null,
+      "body": "77ad9740984be577"
     },
     {
       "file": "crates/welink-forwarding/src/history.rs",
@@ -9709,6 +9821,13 @@
       "ignored": false,
       "cfg": null,
       "body": "85b8769466729bd0"
+    },
+    {
+      "file": "tests/gui_log_panel/layout_regressions.rs",
+      "name": "red_clipboard_renders_controls_and_recent_uploads_at_supported_sizes",
+      "ignored": false,
+      "cfg": "windows",
+      "body": "bc9eb1f65a611950"
     },
     {
       "file": "tests/gui_log_panel/layout_regressions.rs",

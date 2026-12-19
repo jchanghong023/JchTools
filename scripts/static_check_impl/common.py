@@ -42,6 +42,7 @@ PRODUCTION_CRATES = (
     "jchocr",
     "cross-clipboard",
     "welink-forwarding",
+    "red-zone-clipboard",
     "ui",
     "gui",
 )
