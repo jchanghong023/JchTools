@@ -27,6 +27,7 @@ use crate::service::{check_platform, Lease};
 /// 受管理通道中为红区粘贴板预留的唯一包名。
 pub const CLIPBOARD_ZIP: &str = "jchtools_red_clipboard_v1.zip";
 const PENDING_FILE: &str = ".greene-trans-clipboard.pending";
+const INITIAL_GENERATION: u32 = 1;
 const POLICY_ERROR: &str = "缺少 GreeneTrans 受管理通道及固定包名覆盖授权，未上传";
 const STATE_ERROR: &str = "无法核实红区粘贴板上传状态，请检查本地状态目录";
 const PENDING_ERROR: &str =
@@ -100,7 +101,12 @@ impl ClipboardTransfer {
         discover: impl FnOnce() -> Result<Transfer, String>,
         allow_advanced_generation: bool,
     ) -> Result<Self, String> {
-        let generation = generation().ok_or(POLICY_ERROR)?;
+        let read_recovery_generation = if allow_advanced_generation {
+            Some(generation)
+        } else {
+            generation().ok_or(POLICY_ERROR)?;
+            None
+        };
         let lease = Lease::named(lease_name)
             .map_err(|_| "无法确认红区粘贴板本机独占状态")?
             .ok_or("本机已有红区粘贴板发布者，请停止后再启动")?;
@@ -116,7 +122,10 @@ impl ClipboardTransfer {
             }
             Err(_) => return Err(STATE_ERROR.into()),
         };
-        if pending_blocks(pending, generation, allow_advanced_generation) {
+        if pending != 0
+            && read_recovery_generation
+                .is_none_or(|read| pending >= read().unwrap_or(INITIAL_GENERATION))
+        {
             return Err(PENDING_ERROR.into());
         }
         Ok(Self {
@@ -201,7 +210,12 @@ impl ClipboardTransfer {
         }
         let (mut file, pending) =
             open_pending(&self.pending_path, true).map_err(|_| Unconfirmed(STATE_ERROR.into()))?;
-        let generation = generation().ok_or_else(|| NotStarted(POLICY_ERROR.into()))?;
+        // 普通上传未配置策略时仍记录初始代次；结果未确认仍需管理员推进代次才能恢复。
+        let generation = match generation() {
+            Some(generation) => generation,
+            None if allow_advanced_generation => INITIAL_GENERATION,
+            None => return Err(NotStarted(POLICY_ERROR.into())),
+        };
         if pending_blocks(pending, generation, allow_advanced_generation) {
             return Err(Unconfirmed(PENDING_ERROR.into()));
         }
