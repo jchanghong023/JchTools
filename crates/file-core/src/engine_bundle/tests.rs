@@ -4,8 +4,6 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-use super::*;
-
 // 覆盖 E-02：固定释放目录本身被文件占用时，使用同级独立目录，不删除占用文件。
 #[test]
 fn resolve_uses_sibling_release_when_fixed_directory_is_a_file() {
@@ -436,4 +434,162 @@ fn resolve_without_embedded_reports_incomplete_bundled_dir() {
         message.contains("缺少 7z.exe"),
         "报错应说明随包引擎缺少清单声明的主程序：{message}"
     );
+}
+
+#[test]
+fn external_manifest_rejects_incomplete_ambiguous_or_unofficial_releases() {
+    use super::locate::external_required_engine_files;
+    use serde_json::{json, Value};
+
+    let directory = tempfile::tempdir().unwrap();
+    let executable = b"synthetic payload";
+    let library = b"synthetic library";
+    write_external_manifest(directory.path(), executable, library);
+    let path = directory.path().join("manifest.json");
+    let original: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut uppercase = original.clone();
+    uppercase["files"][0] = json!({
+        "name": engine_name().to_ascii_uppercase(),
+        "sha256": hex::encode_upper(Sha256::digest(executable))
+    });
+    std::fs::write(&path, serde_json::to_vec(&uppercase).unwrap()).unwrap();
+    let expected = (
+        engine_name().to_owned(),
+        hex::encode(Sha256::digest(executable)),
+    );
+    assert_eq!(
+        external_required_engine_files(directory.path()).unwrap()[0],
+        expected
+    );
+
+    let check_bad_manifest = |manifest: &Value, reason: &str| {
+        std::fs::write(&path, serde_json::to_vec(manifest).unwrap()).unwrap();
+        let error = external_required_engine_files(directory.path()).unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+    };
+    for (key, value, reason) in [
+        ("version", Value::Null, "缺少 version"),
+        ("version", json!("26-03"), "version 格式无效"),
+        ("version", json!("2x.03"), "version 格式无效"),
+        ("version", json!("26.0x"), "version 格式无效"),
+        (
+            "upstream",
+            json!("https://mirror.invalid/"),
+            "upstream 不是官方地址",
+        ),
+        ("installer", Value::Null, "缺少 installer 信息"),
+        ("files", Value::Null, "缺少 files 数组"),
+        ("files", json!([]), "缺少必需文件"),
+    ] {
+        let mut invalid = original.clone();
+        invalid[key] = value;
+        check_bad_manifest(&invalid, reason);
+    }
+    for kind in ["installer", "source"] {
+        for (key, value, reason) in [
+            ("name", Value::Null, "名称"),
+            ("name", json!("asset.bin"), "名称与版本不匹配"),
+            (
+                "url",
+                json!("https://mirror.invalid/"),
+                "不是对应官方 release",
+            ),
+            ("sha256", Value::Null, "sha256"),
+            ("sha256", json!("g".repeat(64)), "sha256 格式无效"),
+        ] {
+            let mut invalid = original.clone();
+            invalid[kind][key] = value;
+            check_bad_manifest(&invalid, reason);
+        }
+    }
+    for (hash, reason) in [
+        (Value::Null, "缺少"),
+        (json!("abcd"), "格式无效"),
+        (json!("g".repeat(64)), "格式无效"),
+    ] {
+        let mut invalid = original.clone();
+        invalid["files"][0]["sha256"] = hash;
+        check_bad_manifest(&invalid, reason);
+    }
+    let mut duplicate = uppercase.clone();
+    duplicate["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(original["files"][0].clone());
+    check_bad_manifest(&duplicate, "重复声明");
+    std::fs::write(&path, b"{").unwrap();
+    assert!(external_required_engine_files(directory.path())
+        .unwrap_err()
+        .to_string()
+        .contains("解析"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(external_required_engine_files(directory.path())
+        .unwrap_err()
+        .to_string()
+        .contains("读取"));
+}
+
+#[test]
+fn embedded_release_refuses_unsafe_paths_corrupt_data_and_occupied_target() {
+    use super::release::release_from;
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().join("engine");
+    let bytes = b"inert engine fixture";
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let name = engine_name();
+    let expected = hex::encode(Sha256::digest(bytes));
+    let manifest = |name: &str, hash: &str| {
+        serde_json::json!({"files": [{"name": name, "sha256": hash}]}).to_string()
+    };
+    let bundled = manifest(name, &expected);
+    let target = base.join(name);
+
+    assert!(release_from(
+        &base,
+        &manifest("../outside", &expected),
+        &[("../outside", &compressed)]
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("文件名不安全"));
+    assert!(!directory.path().join("outside").exists());
+    assert!(release_from(&base, &bundled, &[])
+        .unwrap_err()
+        .to_string()
+        .contains("缺少清单里声明"));
+    assert!(
+        release_from(&base, &bundled, &[(name, b"not a zlib stream")])
+            .unwrap_err()
+            .to_string()
+            .contains("解压内嵌引擎失败")
+    );
+    let wrong_digest = manifest(name, &"0".repeat(64));
+    assert!(release_from(&base, &wrong_digest, &[(name, &compressed)])
+        .unwrap_err()
+        .to_string()
+        .contains("与清单不一致"));
+    assert!(
+        !target.exists(),
+        "invalid release must not publish a target"
+    );
+
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep.txt"), b"user").unwrap();
+    assert!(release_from(&base, &bundled, &[(name, &compressed)])
+        .unwrap_err()
+        .to_string()
+        .contains("写入引擎文件失败"));
+    assert_eq!(std::fs::read(target.join("keep.txt")).unwrap(), b"user");
+    assert_eq!(
+        std::fs::read_dir(&base).unwrap().count(),
+        1,
+        "failed release leaves no owned temporary file"
+    );
+    std::fs::remove_dir_all(&target).unwrap();
+    release_from(&base, &bundled, &[(name, &compressed)]).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
 }

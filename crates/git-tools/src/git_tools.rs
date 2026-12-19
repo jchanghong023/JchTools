@@ -11,11 +11,11 @@ mod merge;
 mod preflight;
 mod proxy;
 mod push;
-#[cfg(all(test, feature = "realtest"))]
-mod realtest;
 mod shared;
 mod status;
 mod task;
+#[cfg(test)]
+mod testing;
 
 pub use command::find_git;
 pub use proxy::system_proxy_default;

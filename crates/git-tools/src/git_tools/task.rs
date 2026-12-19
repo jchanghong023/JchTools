@@ -8,7 +8,10 @@ use std::{
 
 use jchtools_file_core::control::Control;
 
-use super::command::{log_command_output, output_text, run_git, run_git_ok, summarize};
+use super::command::{log_command_output, output_text, summarize, GitRunner, ProcessGit};
+
+#[cfg(test)]
+mod tests;
 use super::merge::complete_merge_commit;
 use super::preflight::{
     check_change_structure, check_commit_identity, deletion_fully_staged, partial_stage_divergence,
@@ -16,10 +19,12 @@ use super::preflight::{
 };
 use super::push::push_with_retry;
 use super::shared::{Ctx, GitShared, StepOutcome};
-use super::status::{inspect, middle_state, status_changes, FileChange, MiddleState, RepoInfo};
+use super::status::{
+    inspect_with, middle_state_with, status_changes_with, FileChange, MiddleState, RepoInfo,
+};
 
 fn process_change(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     change: &FileChange,
     remote: &str,
@@ -62,7 +67,7 @@ fn process_change(
 }
 
 fn process_change_inner(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     change: &FileChange,
     remote: &str,
@@ -177,7 +182,7 @@ pub(super) fn commit_args<'a>(message: &'a str, paths: &'a [String]) -> Vec<&'a 
 /// 后跳过 add 直接提交。返回 [`StageStep::Added`] 即等价原 added=true
 /// （add 成功或删除已完全暂存两种情况）。
 fn add_stage(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     change: &FileChange,
     ctx: &Ctx<'_>,
@@ -205,8 +210,8 @@ fn add_stage(
     if ctx.control.is_cancelled() {
         return StageStep::Cancelled;
     }
-    match run_git(git, root, &args) {
-        Ok(out) if out.status.success() => {
+    match git.run(root, &args) {
+        Ok(out) if out.success => {
             // F14/G-14：成功也采集真实输出（add 通常无输出，空输出不记条目）
             log_command_output(ctx.log, "git add", &out);
             StageStep::Added
@@ -250,7 +255,7 @@ fn add_stage(
 /// G-03/G-05：commit 阶段——单文件 `commit --only`；非零退出时先核实提交身份，
 /// 再按真实路径状态区分“已提交但退出码非零”与可重试失败。
 fn commit_stage(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     message: &str,
     commit_paths: &[String],
@@ -271,8 +276,8 @@ fn commit_stage(
     if ctx.control.is_cancelled() {
         return StageStep::Cancelled;
     }
-    match run_git(git, root, &args) {
-        Ok(out) if out.status.success() => {
+    match git.run(root, &args) {
+        Ok(out) if out.success => {
             // F14/G-14：成功也采集真实输出（分支、提交号与文件统计）
             log_command_output(ctx.log, "git commit", &out);
         }
@@ -302,7 +307,7 @@ fn commit_stage(
             // 后续仍执行 G-05 验证，不能把“nothing to commit”翻译当作协议。
             let mut check: Vec<&str> = vec!["status", "--porcelain=v1", "-z", "--"];
             check.extend(commit_paths.iter().map(String::as_str));
-            match run_git_ok(git, root, &check) {
+            match git.run_ok(root, &check) {
                 Ok(text) if text.is_empty() => {}
                 Ok(_) => {
                     (ctx.log)(&format!(
@@ -333,14 +338,14 @@ fn commit_stage(
 /// F12/G-12/G-16：统计 HEAD 与本地已知 upstream 引用的提交差集，返回
 /// (upstream 领先数, 本地领先数)。不访问远端，因此不能据此确认实际远端一致。
 /// porcelain 干净也不代表本地没有尚未推送的提交。
-fn ahead_behind(git: &Path, root: &Path) -> Result<(u64, u64)> {
-    let out = run_git(
-        git,
-        root,
-        &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
-    )
-    .with_context(|| "执行 git rev-list 失败".to_string())?;
-    if !out.status.success() {
+fn ahead_behind(git: &dyn GitRunner, root: &Path) -> Result<(u64, u64)> {
+    let out = git
+        .run(
+            root,
+            &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
+        )
+        .with_context(|| "执行 git rev-list 失败".to_string())?;
+    if !out.success {
         bail!(
             "git rev-list 失败：{}",
             summarize(&output_text(&out.stderr), &output_text(&out.stdout))
@@ -363,7 +368,7 @@ fn ahead_behind(git: &Path, root: &Path) -> Result<(u64, u64)> {
 /// F12/G-12/G-16：工作区没有未提交变更时的收尾。只比较本地记录的 upstream 与 HEAD，
 /// 不额外 fetch；零差集不证明实际远端一致。本地领先则进入只推送流程（G-09 阶段
 /// 记忆——只重试 push、不重复 commit）；推送失败或分叉冲突时如实报告未推送状态。
-fn finish_without_changes(git: &Path, info: &RepoInfo, ctx: &Ctx<'_>) -> String {
+fn finish_without_changes(git: &dyn GitRunner, info: &RepoInfo, ctx: &Ctx<'_>) -> String {
     let shared = ctx.shared;
     let started = std::time::Instant::now();
     let (behind, ahead) = match ahead_behind(git, &info.root) {
@@ -459,7 +464,15 @@ pub fn run(
     let _entered = operation.enter();
     tracing::info!(event = "git_task_started", "Git 任务开始");
     let started = std::time::Instant::now();
-    let result = run_task(git, repo, control, shared, log, status, unit);
+    let result = run_task(
+        &ProcessGit::new(git),
+        repo,
+        control,
+        shared,
+        log,
+        status,
+        unit,
+    );
     let state = shared.state();
     let total = shared.total.load(Ordering::Relaxed);
     let done = shared.done.load(Ordering::Relaxed);
@@ -507,7 +520,7 @@ pub fn run(
 }
 
 fn run_task(
-    git: &Path,
+    git: &dyn GitRunner,
     repo: &Path,
     control: &Control,
     shared: &Arc<GitShared>,
@@ -518,7 +531,7 @@ fn run_task(
     shared.set_state("检查仓库");
     shared.set_stage("扫描");
     status("正在验证仓库（分支、upstream 与仓库状态）");
-    let info = match inspect(git, repo) {
+    let info = match inspect_with(git, repo) {
         Ok(info) => info,
         Err(error) => {
             tracing::error!(
@@ -581,7 +594,7 @@ fn run_task(
         stage = "middle_state",
         "开始检查 Git 仓库中间态"
     );
-    match middle_state(git, repo) {
+    match middle_state_with(git, repo) {
         Ok(MiddleState::Clean) => {}
         Ok(MiddleState::Merge { unresolved }) => {
             if unresolved.is_empty() {
@@ -638,7 +651,7 @@ fn run_task(
     // 扫描（G-12）
     shared.set_stage("扫描");
     status("正在扫描未提交变更（以 git 状态为准）");
-    let changes = match status_changes(git, &info.root) {
+    let changes = match status_changes_with(git, &info.root) {
         Ok(changes) => changes,
         Err(error) => {
             tracing::error!(
@@ -723,7 +736,7 @@ fn run_task(
 /// 才算完成当前任务。返回 `None` 表示继续扫描剩余变更，`Some(终止文案)` 由
 /// [`run_task`] 原样返回；取消/失败时的 set_state/set_stage 写入留在本函数内。
 fn resume_resolved_merge(
-    git: &Path,
+    git: &dyn GitRunner,
     repo: &Path,
     info: &RepoInfo,
     ctx: &Ctx<'_>,

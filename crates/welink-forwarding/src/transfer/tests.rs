@@ -9,12 +9,87 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{Local, TimeZone};
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
-use std::{fs, io::Write, os::windows::ffi::OsStrExt};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::Write,
+    os::windows::{ffi::OsStrExt, process::ExitStatusExt},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tempfile::tempdir;
 use zip::ZipArchive;
 
 const BATCH: &str = "omp_welink_1797327076176_101_103.zip";
 const DONE: &str = "226 Transfer complete.\r\n";
+
+/// Scripted replacement for the managed client process: each step answers one
+/// bounded wait, and `stop` records that cleanup was requested.
+#[derive(Clone, Copy)]
+pub(crate) enum FakeWait {
+    Exit(u32),
+    Running,
+    WaitError,
+    ExitStatusError,
+}
+
+pub(crate) struct FakeChild {
+    steps: VecDeque<FakeWait>,
+    stop_code: Option<i32>,
+    pub(crate) stopped: Arc<AtomicBool>,
+}
+
+impl FakeChild {
+    pub(crate) fn scripted(
+        steps: impl IntoIterator<Item = FakeWait>,
+        stop_code: Option<i32>,
+    ) -> (Self, Arc<AtomicBool>) {
+        let stopped = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                steps: steps.into_iter().collect(),
+                stop_code,
+                stopped: Arc::clone(&stopped),
+            },
+            stopped,
+        )
+    }
+
+    pub(crate) fn exiting(code: u32) -> (Self, Arc<AtomicBool>) {
+        Self::scripted([FakeWait::Exit(code)], None)
+    }
+}
+
+impl LaunchedChild for FakeChild {
+    fn pid(&self) -> u32 {
+        4242
+    }
+
+    fn wait_step(&mut self, _timeout: Duration) -> io::Result<ChildWait> {
+        match self.steps.pop_front() {
+            Some(FakeWait::Exit(code)) => Ok(ChildWait::Exited(Ok(ExitStatusExt::from_raw(code)))),
+            Some(FakeWait::WaitError) => Err(io::Error::other("fake wait failure")),
+            Some(FakeWait::ExitStatusError) => Ok(ChildWait::Exited(Err(io::Error::other(
+                "fake exit status failure",
+            )))),
+            _ => Ok(ChildWait::Running),
+        }
+    }
+
+    fn stop(&mut self) -> Option<i32> {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.stop_code
+    }
+}
+
+fn fake_transfer(root: &Path) -> Transfer {
+    Transfer {
+        tool: root.join("GreeneTransClientTool.exe"),
+        log: root.join("log.txt"),
+    }
+}
 
 fn write(path: &Path, contents: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -378,132 +453,6 @@ fn attachment_search_does_not_follow_a_cache_junction_outside_the_account() {
     );
 }
 
-pub(super) fn compile_fixture(root: &Path) -> PathBuf {
-    let source = root.join("upload_fixture.rs");
-    let executable = root.join("greene-fixture.exe");
-    write(&source, include_str!("upload_fixture.rs"));
-    let result = Command::new("rustc")
-        .args(["--edition=2021", "-o"])
-        .arg(&executable)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    executable
-}
-
-fn fixture_command(executable: &Path, outcome: &str) -> Command {
-    let mut command = Command::new(executable);
-    command
-        .env("fixture_outcome", outcome)
-        .env("WELINK_DB_KEY", "test must not inherit this value");
-    command
-}
-
-#[test]
-fn external_child_requires_normal_exit_and_new_receipt() {
-    const CHILD: &str = "JCHTOOLS_TEST_GREENE_TRANS_CHILD";
-    if env::var_os(CHILD).is_none() {
-        let temp = tempdir().unwrap();
-        let programs = temp.path().join("Program Files (x86)");
-        let appdata = temp.path().join("AppData");
-        let install = temp.path().join("managed install");
-        let user_log = temp.path().join("managed log");
-        fs::create_dir_all(&install).unwrap();
-        fs::create_dir_all(&user_log).unwrap();
-        junction(&programs.join("GreeneTransClient"), &install);
-        junction(&appdata.join("GreeneTrans"), &user_log);
-        fs::copy(
-            compile_fixture(temp.path()),
-            install.join("GreeneTransClientTool.exe"),
-        )
-        .unwrap();
-        let module = module_path!().split_once("::").unwrap().1;
-        let output = Command::new(env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("{module}::external_child_requires_normal_exit_and_new_receipt"),
-            ])
-            .env(CHILD, temp.path())
-            .env("ProgramFiles(x86)", programs)
-            .env("APPDATA", appdata)
-            .env_remove("JCH_LOG_LEVEL")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}"
-        );
-        return;
-    }
-
-    let root = PathBuf::from(env::var_os(CHILD).unwrap());
-    let diagnostics = logging::init(&root).unwrap();
-    logging::hold_for_process(diagnostics);
-    let state = root.join("space in path");
-    let zip = state.join(BATCH);
-    write(&zip, b"synthetic batch bytes");
-    let programs = root.join("Program Files (x86)");
-    let appdata = root.join("AppData");
-    let transfer = Transfer::in_folders(&programs, &appdata, Some(&appdata)).unwrap();
-    assert_eq!(transfer.log, root.join("managed log/log.txt"));
-    assert!(!transfer.log.exists());
-    let stale_profile = Transfer::in_folders(&programs, &appdata, Some(&root.join("OldProfile")));
-    assert!(stale_profile
-        .err()
-        .is_some_and(|reason| reason.contains("与当前 Windows 用户不一致")));
-    let canonical_zip = fs::canonicalize(&zip).unwrap();
-    let attempt = |outcome| {
-        transfer.invoke(
-            fixture_command(&transfer.tool, outcome),
-            &canonical_zip,
-            Duration::from_secs(1),
-            Duration::from_millis(80),
-        )
-    };
-
-    assert_eq!(attempt("ok"), Ok(())); // Starts without log.txt.
-    let error = attempt("old_only").unwrap_err();
-    assert!(error.contains("上传确认超时"), "{error}");
-    let error = attempt("nonzero").unwrap_err(); // It wrote a valid receipt but did not exit normally.
-    assert!(error.contains("上传工具失败"), "{error}");
-    let error = transfer
-        .invoke(
-            fixture_command(&transfer.tool, "hang"),
-            &zip,
-            Duration::from_millis(70),
-            Duration::from_millis(80),
-        )
-        .unwrap_err();
-    assert!(error.contains("上传工具超时"), "{error}");
-    assert_eq!(fs::read(zip).unwrap(), b"synthetic batch bytes");
-    logging::flush_before_exit();
-    let logs = root.join("logs");
-    let info = fs::read_to_string(logs.join("info.log")).unwrap();
-    let warn = fs::read_to_string(logs.join("warn.log")).unwrap();
-    assert!(info.contains("outcome=\"confirmed\"") && info.contains("GreeneTransClientTool.exe"));
-    for failure in ["confirmation_timeout", "nonzero_exit", "process_timeout"] {
-        assert!(warn.contains(failure), "默认诊断缺少 {failure}");
-    }
-    for level in ["debug", "info", "warn", "error"] {
-        let text = fs::read_to_string(logs.join(format!("{level}.log"))).unwrap();
-        assert!(!text.contains("test must not inherit this value"));
-        assert!(!text.contains("synthetic batch bytes"));
-    }
-
-    fs::remove_file(&transfer.log).unwrap();
-    fs::create_dir(&transfer.log).unwrap();
-    let reason = Transfer::in_folders(&programs, &appdata, Some(&appdata))
-        .err()
-        .expect("日志目录不是可读日志");
-    assert!(reason.contains("无法读取 GreeneTrans 日志"), "{reason}");
-}
-
 #[test]
 fn client_zip_uses_the_final_dos_path_of_a_local_directory_alias() {
     let temp = tempdir().unwrap();
@@ -513,4 +462,797 @@ fn client_zip_uses_the_final_dos_path_of_a_local_directory_alias() {
     write(&zip, b"local batch");
     junction(&alias, &real);
     assert_eq!(verified_local_file(&alias.join(BATCH)).unwrap(), zip);
+}
+
+#[test]
+fn in_folders_resolves_the_managed_install_and_rejects_stale_profiles() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let programs = root.join("Program Files (x86)");
+    let appdata = root.join("AppData");
+    let install = root.join("managed install");
+    let user_log = root.join("managed log");
+    fs::create_dir_all(&install).unwrap();
+    fs::create_dir_all(&user_log).unwrap();
+    junction(&programs.join("GreeneTransClient"), &install);
+    junction(&appdata.join("GreeneTrans"), &user_log);
+    fs::write(install.join("GreeneTransClientTool.exe"), b"synthetic tool").unwrap();
+
+    let transfer = Transfer::in_folders(&programs, &appdata, Some(&appdata)).unwrap();
+    assert_eq!(transfer.tool, install.join("GreeneTransClientTool.exe"));
+    assert_eq!(transfer.log, user_log.join("log.txt"));
+    assert!(!transfer.log.exists());
+
+    // 允许首次使用时还没有日志；目录、不可读文件不可用状态在采集前拒绝。
+    let stale = Transfer::in_folders(&programs, &appdata, Some(&root.join("OldProfile")));
+    assert!(stale
+        .err()
+        .is_some_and(|reason| reason.contains("与当前 Windows 用户不一致")));
+    let missing_profile = Transfer::in_folders(&programs, &appdata, None);
+    assert!(missing_profile
+        .err()
+        .is_some_and(|reason| reason.contains("与当前 Windows 用户不一致")));
+
+    fs::create_dir(&transfer.log).unwrap();
+    let reason = Transfer::in_folders(&programs, &appdata, Some(&appdata))
+        .err()
+        .expect("日志目录不是可读日志");
+    assert!(reason.contains("无法读取 GreeneTrans 日志"), "{reason}");
+
+    fs::remove_file(install.join("GreeneTransClientTool.exe")).unwrap();
+    let reason = Transfer::in_folders(&programs, &appdata, Some(&appdata))
+        .err()
+        .unwrap();
+    assert!(
+        reason.contains("未找到本地安装的 GreeneTrans 客户端"),
+        "{reason}"
+    );
+}
+
+fn no_launch(_: &mut Command) -> io::Result<FakeChild> {
+    panic!("must not launch the managed client");
+}
+
+fn interrupted_launch(_: &mut Command) -> io::Result<FakeChild> {
+    Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
+}
+
+fn denied_launch(_: &mut Command) -> io::Result<FakeChild> {
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+}
+
+#[test]
+fn invoke_preflight_failures_never_launch() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let transfer = fake_transfer(root);
+    let timeouts = (Duration::from_secs(1), Duration::from_millis(50));
+    let batch = root.join(BATCH);
+    write(&batch, b"synthetic batch bytes");
+
+    let missing = root.join("missing.zip");
+    assert_eq!(
+        transfer.upload(&missing).unwrap_err(),
+        "GreeneTrans 待发包路径不可用"
+    );
+
+    let wrong_name = root.join("other.zip");
+    write(&wrong_name, b"bytes");
+    assert_eq!(
+        transfer.invoke_with(&wrong_name, UploadKind::Clipboard, timeouts, no_launch),
+        Err(ClipboardFailure::NotStarted(
+            "红区粘贴板上传只允许使用预留的固定 ZIP 名称".into()
+        ))
+    );
+
+    let directory_log = fake_transfer(&root.join("state"));
+    fs::create_dir_all(&directory_log.log).unwrap();
+    assert_eq!(
+        directory_log.invoke_with(&batch, UploadKind::Forwarding, timeouts, no_launch),
+        Err(ClipboardFailure::NotStarted(
+            "无法读取 GreeneTrans 日志，请检查当前用户的客户端配置".into()
+        ))
+    );
+
+    let clipboard_zip = root.join(CLIPBOARD_ZIP);
+    write(&clipboard_zip, b"bytes");
+    for (kind, zip_path, expected) in [
+        (
+            UploadKind::Forwarding,
+            &batch as &Path,
+            "无法启动 GreeneTrans，请检查受管理的客户端安装",
+        ),
+        (
+            UploadKind::Clipboard,
+            &clipboard_zip as &Path,
+            "上传在启动前已停止",
+        ),
+    ] {
+        assert_eq!(
+            transfer.invoke_with(zip_path, kind, timeouts, interrupted_launch,),
+            Err(ClipboardFailure::NotStarted(expected.into()))
+        );
+    }
+    assert_eq!(
+        transfer.invoke_with(
+            &clipboard_zip,
+            UploadKind::Clipboard,
+            timeouts,
+            denied_launch,
+        ),
+        Err(ClipboardFailure::NotStarted(
+            "无法启动 GreeneTrans，请检查受管理的客户端安装".into()
+        ))
+    );
+}
+
+#[test]
+fn invoke_with_fake_child_confirms_and_classifies_forwarding_outcomes() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let transfer = fake_transfer(root);
+    let zip = root.join(BATCH);
+    write(&zip, b"synthetic batch bytes");
+    let log = transfer.log.clone();
+    let timeouts = (Duration::from_secs(1), Duration::from_secs(2));
+
+    let (child, _stopped) = FakeChild::scripted([FakeWait::Running, FakeWait::Exit(0)], None);
+    let writing = {
+        let log = log.clone();
+        move |_: &mut Command| -> io::Result<FakeChild> {
+            append(&log, format!("STOR {BATCH}\r\n{DONE}"));
+            Ok(child)
+        }
+    };
+    assert_eq!(
+        transfer.invoke_with(&zip, UploadKind::Forwarding, timeouts, writing),
+        Ok(())
+    );
+
+    let (child, _stopped) = FakeChild::exiting(17);
+    assert_eq!(
+        transfer.invoke_with(&zip, UploadKind::Forwarding, timeouts, |_| Ok(child),),
+        Err(ClipboardFailure::Unconfirmed(
+            "GreeneTrans 上传工具失败，请检查客户端".into()
+        ))
+    );
+
+    let (child, stopped) = FakeChild::scripted([], None);
+    let outcome = transfer.invoke_with(
+        &zip,
+        UploadKind::Forwarding,
+        (Duration::from_millis(60), Duration::from_millis(50)),
+        |_| Ok(child),
+    );
+    assert_eq!(
+        outcome,
+        Err(ClipboardFailure::Unconfirmed(
+            "GreeneTrans 上传工具超时，待发包已保留".into()
+        ))
+    );
+    assert!(stopped.load(Ordering::SeqCst));
+
+    let (child, stopped) = FakeChild::scripted([FakeWait::WaitError], None);
+    assert_eq!(
+        transfer.invoke_with(&zip, UploadKind::Forwarding, timeouts, |_| Ok(child),),
+        Err(ClipboardFailure::Unconfirmed(
+            "无法确认 GreeneTrans 上传工具的退出结果".into()
+        ))
+    );
+    assert!(stopped.load(Ordering::SeqCst));
+
+    let (child, _stopped) = FakeChild::exiting(0);
+    let fresh = fake_transfer(&root.join("fresh"));
+    fs::create_dir_all(fresh.log.parent().unwrap()).unwrap();
+    assert_eq!(
+        fresh.invoke_with(
+            &zip,
+            UploadKind::Forwarding,
+            (Duration::from_secs(1), Duration::from_millis(30)),
+            |_| Ok(child),
+        ),
+        Err(ClipboardFailure::Unconfirmed(
+            "GreeneTrans 上传确认超时，待发包已保留".into()
+        ))
+    );
+}
+
+#[test]
+fn invoke_with_fake_child_classifies_strict_clipboard_receipts() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let transfer = fake_transfer(root);
+    let zip = root.join(CLIPBOARD_ZIP);
+    write(&zip, b"synthetic clipboard bytes");
+    let log = transfer.log.clone();
+    // The log exists before the boundary snapshot, as with a running client.
+    write(&log, b"");
+    let prefix = "<MASK> <MASK> <MASK> ";
+    let timeouts = (Duration::from_secs(1), Duration::from_secs(2));
+
+    let (child, _stopped) = FakeChild::exiting(0);
+    let confirmed = {
+        let log = log.clone();
+        move |_: &mut Command| -> io::Result<FakeChild> {
+            append(
+                &log,
+                format!("{prefix}STOR {CLIPBOARD_ZIP}\r\n{prefix}150 Opening data connection.\r\n{prefix}{DONE}"),
+            );
+            Ok(child)
+        }
+    };
+    assert_eq!(
+        transfer.invoke_with(&zip, UploadKind::Clipboard, timeouts, confirmed),
+        Ok(())
+    );
+
+    let (child, _stopped) = FakeChild::exiting(17);
+    let rejected = {
+        let log = log.clone();
+        move |_: &mut Command| -> io::Result<FakeChild> {
+            append(
+                &log,
+                format!("STOR {CLIPBOARD_ZIP}\r\n550 Overwrite denied.\r\n"),
+            );
+            Ok(child)
+        }
+    };
+    assert_eq!(
+        transfer.invoke_with(&zip, UploadKind::Clipboard, timeouts, rejected),
+        Err(ClipboardFailure::Rejected(
+            "GreeneTrans 服务端拒绝本次固定包名上传（FTP 550）".into()
+        ))
+    );
+
+    let (child, _stopped) = FakeChild::exiting(0);
+    let rejected_after_exit = {
+        let log = log.clone();
+        move |_: &mut Command| -> io::Result<FakeChild> {
+            append(
+                &log,
+                format!("STOR {CLIPBOARD_ZIP}\r\n553 Requested action not taken.\r\n"),
+            );
+            Ok(child)
+        }
+    };
+    assert_eq!(
+        transfer.invoke_with(&zip, UploadKind::Clipboard, timeouts, rejected_after_exit),
+        Err(ClipboardFailure::Rejected(
+            "GreeneTrans 服务端拒绝本次固定包名上传（FTP 553）".into()
+        ))
+    );
+
+    let (child, _stopped) = FakeChild::exiting(0);
+    let late = {
+        let log = log.clone();
+        move |_: &mut Command| -> io::Result<FakeChild> {
+            append(&log, DONE);
+            Ok(child)
+        }
+    };
+    assert_eq!(
+        transfer.invoke_with(&zip, UploadKind::Clipboard, timeouts, late),
+        Err(ClipboardFailure::Unconfirmed(
+            "无法将 GreeneTrans 新日志归属到本次上传".into()
+        ))
+    );
+
+    let (child, stopped) = FakeChild::scripted([], Some(5));
+    assert_eq!(
+        transfer.invoke_with(
+            &zip,
+            UploadKind::Clipboard,
+            (Duration::from_millis(60), Duration::from_millis(50)),
+            |_| Ok(child),
+        ),
+        Err(ClipboardFailure::Unconfirmed(
+            CHILD_CLEANUP_UNCONFIRMED.into()
+        ))
+    );
+    assert!(stopped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn scan_line_tracks_only_the_target_stor_until_a_failure_or_receipt() {
+    let name = BATCH.as_bytes();
+    assert_eq!(
+        scan_line(
+            b"STOR omp_welink_1797327076176_101_103.zip\r\n",
+            false,
+            name
+        ),
+        (true, false)
+    );
+    assert_eq!(scan_line(DONE.as_bytes(), true, name), (true, true));
+    assert_eq!(scan_line(DONE.as_bytes(), false, name), (false, false));
+    assert_eq!(scan_line(b"STOR other.zip\r\n", true, name), (false, false));
+    assert_eq!(
+        scan_line(b"451 Local error.\r\n", true, name),
+        (false, false)
+    );
+    assert_eq!(
+        scan_line(b"226 Data connection closed.\r\n", true, name),
+        (true, false)
+    );
+    assert_eq!(
+        scan_line(
+            b"prefix STOR omp_welink_1797327076176_101_103.zip\r\n",
+            false,
+            name
+        ),
+        (true, false)
+    );
+    assert_eq!(
+        scan_line(format!("LIST {BATCH}\r\n").as_bytes(), true, name),
+        (false, false)
+    );
+    assert_eq!(
+        scan_line(b"unrelated line\r\n", false, name),
+        (false, false)
+    );
+}
+
+#[test]
+fn clipboard_protocol_records_start_at_the_first_protocol_field() {
+    assert_eq!(
+        clipboard_protocol_record(b"  <MASK> STOR x.zip\r\n"),
+        b"STOR x.zip"
+    );
+    assert_eq!(
+        clipboard_protocol_record(b"2026-01-01 226 Transfer complete.\r\n"),
+        b"226 Transfer complete."
+    );
+    assert_eq!(
+        clipboard_protocol_record(b"plain log line"),
+        b"plain log line"
+    );
+    // An earlier reply wins over a later data command.
+    assert_eq!(
+        clipboard_protocol_record(b"226 first STOR x.zip"),
+        b"226 first STOR x.zip"
+    );
+}
+
+#[test]
+fn clipboard_receipt_scan_requires_one_complete_data_transaction() {
+    let name = CLIPBOARD_ZIP.as_bytes();
+    let mut receipt = ClipboardReceipt::default();
+    receipt
+        .scan(b"STOR jchtools_red_clipboard_v1.zip\r\n", name)
+        .unwrap();
+    assert!(receipt
+        .scan(b"STOR jchtools_red_clipboard_v1.zip\r\n", name)
+        .is_err());
+    receipt
+        .scan(b"150 Opening data connection.\r\n", name)
+        .unwrap();
+    assert!(receipt.scan(b"226 Transfer complete.\r\n", name).is_ok());
+    assert_eq!(receipt.terminal, Some(Receipt::Confirmed));
+
+    let mut rejected = ClipboardReceipt::default();
+    rejected
+        .scan(format!("STOR {CLIPBOARD_ZIP}\r\n").as_bytes(), name)
+        .unwrap();
+    rejected.scan(b"553 Overwrite denied.\r\n", name).unwrap();
+    assert_eq!(rejected.terminal, Some(Receipt::Rejected(553)));
+
+    let mut early = ClipboardReceipt::default();
+    early
+        .scan(format!("STOR {CLIPBOARD_ZIP}\r\n").as_bytes(), name)
+        .unwrap();
+    assert!(early.scan(DONE.as_bytes(), name).is_err());
+
+    let mut discarded = ClipboardReceipt {
+        discard_prefix: true,
+        ..ClipboardReceipt::default()
+    };
+    discarded.scan(b"226 Transfer complete.\r\n", name).unwrap();
+    assert!(!discarded.discard_prefix);
+    assert_eq!(discarded.terminal, None);
+}
+
+#[test]
+fn clipboard_boundary_rejects_visible_open_transactions_only() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    let check = |content: &[u8]| -> bool {
+        write(&log, content);
+        let mut file = File::open(&log).unwrap();
+        check_clipboard_boundary(&mut file, content.len() as u64).is_ok()
+    };
+    assert!(check(b""));
+    assert!(check(b"226 Transfer complete.\r\n"));
+    assert!(check(b"451 Local error.\r\n"));
+    assert!(check(b"unrelated log line\r\n"));
+    assert!(!check(b"STOR x.zip\r\n"));
+    assert!(!check(b"150 Opening data connection.\r\n"));
+    assert!(!check(
+        b"125 Data connection already open; transfer starting.\r\n"
+    ));
+}
+
+#[test]
+fn log_boundary_and_length_helpers_are_bounded() {
+    assert_eq!(bounded_len(5, 32), 5);
+    assert_eq!(bounded_len(100, 32), 32);
+    assert_eq!(bounded_len(u64::MAX, 32), 32);
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, b"0123456789");
+    let mut file = File::open(&log).unwrap();
+    assert_eq!(log_boundary(&mut file, 0).unwrap(), [0; 32]);
+    let mut expected = [0; 32];
+    expected[27..].copy_from_slice(b"01234");
+    assert_eq!(log_boundary(&mut file, 5).unwrap(), expected);
+    let mut expected = [0; 32];
+    expected[22..].copy_from_slice(b"0123456789");
+    assert_eq!(log_boundary(&mut file, 10).unwrap(), expected);
+    assert!(log_boundary(&mut file, 40).is_err());
+}
+
+#[test]
+fn open_log_and_identity_classify_managed_log_files() {
+    let temp = tempdir().unwrap();
+    let missing = temp.path().join("missing.txt");
+    assert!(open_log(&missing, false).unwrap().is_none());
+    let log = temp.path().join("log.txt");
+    write(&log, b"contents");
+    let (file, metadata) = open_log(&log, false).unwrap().unwrap();
+    assert_eq!(metadata.len(), 8);
+    let identity = log_identity(&file).unwrap();
+    let (again, _) = open_log(&log, false).unwrap().unwrap();
+    assert_eq!(log_identity(&again).unwrap(), identity);
+    let other = temp.path().join("other.txt");
+    write(&other, b"contents");
+    let (other_file, _) = open_log(&other, false).unwrap().unwrap();
+    assert_ne!(log_identity(&other_file).unwrap(), identity);
+    let error = open_log(temp.path(), false).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn strict_confirmation_reads_clipboard_receipts_attributably() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "previous session without a newline");
+    let mut receipt = UploadConfirmation::at_boundary(&log, CLIPBOARD_ZIP, true).unwrap();
+    append(
+        &log,
+        format!(" continuation\r\nSTOR {CLIPBOARD_ZIP}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    assert_eq!(
+        receipt.read_receipt(&log, deadline).unwrap(),
+        Some(Receipt::Confirmed)
+    );
+
+    let mut rejected = UploadConfirmation::at_boundary(&log, CLIPBOARD_ZIP, true).unwrap();
+    append(
+        &log,
+        format!("STOR {CLIPBOARD_ZIP}\r\n550 Overwrite denied.\r\n"),
+    );
+    assert_eq!(
+        rejected.read_receipt(&log, deadline).unwrap(),
+        Some(Receipt::Rejected(550))
+    );
+
+    fs::remove_file(&log).unwrap();
+    assert_eq!(
+        rejected.read_receipt(&log, deadline).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn strict_confirmation_rejects_oversized_partial_lines() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "old\r\n");
+    let mut receipt = UploadConfirmation::at_boundary(&log, CLIPBOARD_ZIP, true).unwrap();
+    append(&log, vec![b'x'; 70_000]);
+    assert_eq!(
+        receipt
+            .read_receipt(&log, Instant::now() + Duration::from_secs(2))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn log_busy_errors_are_only_sharing_or_lock_violations() {
+    assert!(log_is_busy(&io::Error::from_raw_os_error(32))); // ERROR_SHARING_VIOLATION
+    assert!(log_is_busy(&io::Error::from_raw_os_error(33))); // ERROR_LOCK_VIOLATION
+    assert!(!log_is_busy(&io::Error::from_raw_os_error(2)));
+    assert!(!log_is_busy(&io::Error::new(
+        io::ErrorKind::InvalidData,
+        "synthetic"
+    )));
+}
+
+#[test]
+fn discovery_reports_the_missing_folder_and_preserves_managed_profile_rules() {
+    use windows_sys::Win32::UI::Shell::FOLDERID_ProgramFilesX86;
+
+    let temp = tempdir().unwrap();
+    let programs = temp.path().join("programs");
+    let appdata = temp.path().join("fixture-profile");
+    write(
+        &programs.join("GreeneTransClient/GreeneTransClientTool.exe"),
+        b"not executed",
+    );
+    let logs = crate::test_support::diagnostics(|| {
+        let absent = Transfer::configured_with(|| Transfer::discover_in(|_| None, || None));
+        assert_eq!(
+            absent.err().as_deref(),
+            Some("无法定位 Windows 的 GreeneTrans 安装目录")
+        );
+        let missing_profile = Transfer::configured_with(|| {
+            Transfer::discover_in(
+                |id| (id.data1 == FOLDERID_ProgramFilesX86.data1).then(|| programs.clone()),
+                || panic!("cannot read inherited profile before discovering the managed path"),
+            )
+        });
+        assert_eq!(
+            missing_profile.err().as_deref(),
+            Some("当前用户的应用数据目录不可用，无法读取 GreeneTrans 日志")
+        );
+        let transfer = Transfer::configured_with(|| {
+            Transfer::discover_in(
+                |id| {
+                    Some(if id.data1 == FOLDERID_ProgramFilesX86.data1 {
+                        programs.clone()
+                    } else {
+                        appdata.clone()
+                    })
+                },
+                || Some(appdata.clone()),
+            )
+        })
+        .unwrap();
+        assert_eq!(transfer.log, appdata.join("GreeneTrans/log.txt"));
+    });
+    assert!(logs.contains("outcome=\"rejected\""));
+    assert!(logs.contains("outcome=\"local_ready\""));
+}
+
+#[test]
+fn forwarding_upload_reports_confirmation_without_logging_payload() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(BATCH);
+    let payload = b"fixture payload must never enter logs";
+    write(&zip, payload);
+    let logs = crate::test_support::diagnostics(|| {
+        let (child, stopped) = FakeChild::exiting(0);
+        transfer
+            .forwarding_upload(
+                &zip,
+                (Duration::from_secs(1), Duration::from_secs(1)),
+                |_| {
+                    append(&transfer.log, format!("STOR {BATCH}\r\n{DONE}"));
+                    Ok(child)
+                },
+            )
+            .unwrap();
+        assert!(!stopped.load(Ordering::SeqCst));
+        assert_eq!(fs::read(&zip).unwrap(), payload);
+    });
+    assert!(logs.contains("outcome=\"confirmed\""));
+    assert!(logs.contains("ftp_code=226"));
+    assert!(!logs.contains(std::str::from_utf8(payload).unwrap()));
+}
+
+#[test]
+fn non_profile_known_folder_resolves_an_absolute_path_and_unknown_id_fails() {
+    use windows_sys::{core::GUID, Win32::UI::Shell::FOLDERID_System};
+
+    let system = known_folder(&FOLDERID_System).unwrap();
+    assert!(system.is_absolute());
+    assert!(system.is_dir());
+    assert!(known_folder(&GUID::from_u128(0)).is_none());
+}
+
+#[test]
+fn exit_status_failure_does_not_attempt_to_kill_an_exited_process() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(BATCH);
+    write(&zip, b"archive");
+    let (child, stopped) = FakeChild::scripted([FakeWait::ExitStatusError], None);
+    let outcome =
+        transfer.forwarding_upload(&zip, (Duration::from_secs(1), Duration::ZERO), |_| {
+            Ok(child)
+        });
+    assert_eq!(
+        outcome.unwrap_err(),
+        "无法确认 GreeneTrans 上传工具的退出结果"
+    );
+    assert!(!stopped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn non_unicode_archive_name_is_rejected_before_upload() {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(OsString::from_wide(&[
+        0xd800,
+        b'.'.into(),
+        b'z'.into(),
+        b'i'.into(),
+        b'p'.into(),
+    ]));
+    fs::write(&zip, b"archive").unwrap();
+    let result = transfer.forwarding_upload(&zip, (Duration::ZERO, Duration::ZERO), no_launch);
+    assert_eq!(result.unwrap_err(), "GreeneTrans 待发包名称不可用");
+}
+
+#[test]
+fn log_errors_after_launch_preserve_the_archive_with_a_distinct_reason() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(BATCH);
+    write(&zip, b"archive");
+    let timeouts = (Duration::from_secs(1), Duration::from_secs(1));
+
+    write(&transfer.log, b"prior log\n");
+    let (child, _) = FakeChild::exiting(0);
+    let changed = transfer.forwarding_upload(&zip, timeouts, |_| {
+        write(&transfer.log, format!("rewritten\nSTOR {BATCH}\r\n{DONE}"));
+        Ok(child)
+    });
+    assert_eq!(
+        changed.unwrap_err(),
+        "无法核实轮转后的 GreeneTrans 新日志，待发包已保留"
+    );
+
+    let (child, _) = FakeChild::exiting(0);
+    let unreadable = transfer.forwarding_upload(&zip, timeouts, |_| {
+        fs::remove_file(&transfer.log).unwrap();
+        fs::create_dir(&transfer.log).unwrap();
+        Ok(child)
+    });
+    assert_eq!(unreadable.unwrap_err(), LOG_ERROR);
+    assert_eq!(fs::read(&zip).unwrap(), b"archive");
+}
+
+#[test]
+fn strict_receipt_timeout_and_failed_cleanup_are_unconfirmed() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(CLIPBOARD_ZIP);
+    write(&zip, b"archive");
+    write(&transfer.log, b"");
+
+    let (child, stopped) = FakeChild::scripted([], None);
+    let timeout = transfer.invoke_with(
+        &zip,
+        UploadKind::Clipboard,
+        (Duration::ZERO, Duration::ZERO),
+        |_| Ok(child),
+    );
+    assert_eq!(
+        timeout.unwrap_err(),
+        ClipboardFailure::Unconfirmed("GreeneTrans 上传工具超时，上传结果未知".into())
+    );
+    assert!(stopped.load(Ordering::SeqCst));
+    let (child, stopped) = FakeChild::scripted([FakeWait::WaitError], Some(5));
+    let cleanup = transfer.invoke_with(
+        &zip,
+        UploadKind::Clipboard,
+        (Duration::ZERO, Duration::ZERO),
+        |_| Ok(child),
+    );
+    assert_eq!(
+        cleanup.unwrap_err(),
+        ClipboardFailure::Unconfirmed(CHILD_CLEANUP_UNCONFIRMED.into())
+    );
+    assert!(stopped.load(Ordering::SeqCst));
+    let (child, _) = FakeChild::exiting(0);
+    let timeout = transfer.invoke_with(
+        &zip,
+        UploadKind::Clipboard,
+        (Duration::ZERO, Duration::ZERO),
+        |_| Ok(child),
+    );
+    assert_eq!(
+        timeout.unwrap_err(),
+        ClipboardFailure::Unconfirmed("GreeneTrans 上传确认超时，上传结果未知".into())
+    );
+}
+
+#[test]
+fn foreign_log_alias_and_strict_rotation_cannot_confirm() {
+    let temp = tempdir().unwrap();
+    let log_dir = temp.path().join("outside");
+    let log = log_dir.join("log.txt");
+    write(&log, b"previous log\n");
+    let alias = temp.path().join("alias");
+    junction(&alias, &log_dir);
+    assert_eq!(
+        open_log(&alias.join("log.txt"), false).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    let mut receipt = UploadConfirmation::at_boundary(&log, CLIPBOARD_ZIP, true).unwrap();
+    fs::rename(&log, log_dir.join("backup")).unwrap();
+    write(&log, b"prior log\n");
+    append(
+        &log,
+        format!("STOR {CLIPBOARD_ZIP}\r\n125 Opening data connection.\r\n{DONE}"),
+    );
+    assert_eq!(
+        receipt
+            .read_receipt(&log, Instant::now() + Duration::from_secs(1))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn receipt_timeout_does_not_consume_an_unread_boundary() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, b"old\n");
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(&log, format!("STOR {BATCH}\r\n{DONE}"));
+    assert!(!receipt.read(&log, Instant::now()).unwrap());
+    assert!(confirmed(&mut receipt, &log));
+}
+
+#[test]
+fn forwarding_does_not_confirm_a_receipt_it_cannot_read_under_sharing_lock() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(BATCH);
+    write(&zip, b"archive");
+    write(&transfer.log, b"previous\n");
+    let (child, _) = FakeChild::exiting(0);
+    let mut locked = None;
+    let result =
+        transfer.forwarding_upload(&zip, (Duration::ZERO, Duration::from_millis(40)), |_| {
+            append(&transfer.log, format!("STOR {BATCH}\r\n{DONE}"));
+            locked = Some(
+                OpenOptions::new()
+                    .write(true)
+                    .share_mode(0)
+                    .open(&transfer.log)
+                    .unwrap(),
+            );
+            Ok(child)
+        });
+    assert_eq!(
+        result.unwrap_err(),
+        "GreeneTrans 上传确认超时，待发包已保留"
+    );
+    assert_eq!(fs::read(zip).unwrap(), b"archive");
+    drop(locked);
+}
+
+#[test]
+fn strict_mode_rejects_an_extra_data_reply_after_a_terminal_receipt() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    let mut prior = vec![b'x'; 4 * 1024];
+    prior.extend_from_slice(b"partial prefix\nunrelated diagnostic\n");
+    write(&log, prior);
+    let mut receipt = UploadConfirmation::at_boundary(&log, CLIPBOARD_ZIP, true).unwrap();
+    // A normal FTP 125/226 transaction is accepted alongside unrelated diagnostics.
+    append(
+        &log,
+        format!("STOR {CLIPBOARD_ZIP}\r\n125 Opening data connection.\r\n{DONE}"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert_eq!(
+        receipt.read_receipt(&log, deadline).unwrap(),
+        Some(Receipt::Confirmed)
+    );
+    append(&log, DONE);
+    assert_eq!(
+        receipt.read_receipt(&log, deadline).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

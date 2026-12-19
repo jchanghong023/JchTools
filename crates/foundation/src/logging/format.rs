@@ -27,7 +27,7 @@ pub(super) fn quoted(writer: &mut Writer<'_>, value: &str) -> fmt::Result {
     writer.write_char('"')
 }
 
-fn atom(writer: &mut Writer<'_>, value: &str) -> fmt::Result {
+pub(super) fn atom(writer: &mut Writer<'_>, value: &str) -> fmt::Result {
     if !value.is_empty()
         && value.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | ':' | '.')
@@ -172,14 +172,6 @@ pub(super) fn header(
     atom(writer, component)?;
     writer.write_str(" event=")?;
     atom(writer, event)?;
-    #[cfg(feature = "test-hooks")]
-    if component == "logging" && event == "application_started" {
-        if let Ok(marker) = std::env::var("JCHTOOLS_TEST_LAUNCH") {
-            if marker.len() == 32 && marker.bytes().all(|b| b.is_ascii_hexdigit()) {
-                write!(writer, " test_launch={marker}")?;
-            }
-        }
-    }
     Ok(())
 }
 

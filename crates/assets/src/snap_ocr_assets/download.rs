@@ -8,6 +8,20 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use ureq::{http::Response, typestate::WithoutBody, Body, RequestBuilder};
+
+use jchtools_foundation::system_proxy::SystemProxy;
+
+pub(super) type RequestSender<'a> =
+    dyn FnMut(&Download<'_>, RequestBuilder<WithoutBody>) -> Result<Response<Body>, ureq::Error>
+        + 'a;
+
+pub(super) fn send_http(
+    _: &Download<'_>,
+    request: RequestBuilder<WithoutBody>,
+) -> Result<Response<Body>, ureq::Error> {
+    request.call()
+}
 
 /// 标准截图 OCR 不联网。构建时补充的清单条目与音频组件共用下载、校验和落位。
 pub(super) struct NetworkDownloader;
@@ -52,18 +66,21 @@ pub fn download_asset(
         expected_sha256,
         cancel,
         progress,
-        |_| true,
+        jchtools_foundation::system_proxy::read,
+        &mut send_http,
     )
 }
 
-fn download_asset_scoped(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn download_asset_scoped(
     url: &str,
     destination: &Path,
     expected_size: u64,
     expected_sha256: &str,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
-    permits_redirect: impl Fn(&url::Url) -> bool,
+    read_proxy: impl Fn() -> SystemProxy,
+    send: &mut RequestSender<'_>,
 ) -> Result<(), String> {
     let span = jchtools_foundation::logging::operation_span("snap_ocr_assets", "download_asset");
     let _entered = span.enter();
@@ -85,7 +102,7 @@ fn download_asset_scoped(
         stage = "download_verify_install";
         let mut fetch = |partial: &Path, progress: &mut dyn FnMut(String)| {
             // 按每个实际目标重新匹配代理例外，每跳只允许一次直连回退。
-            let proxy = jchtools_foundation::system_proxy::read();
+            let proxy = read_proxy();
             download_attempt_scoped(
                 url,
                 partial,
@@ -93,7 +110,7 @@ fn download_asset_scoped(
                 cancel,
                 progress,
                 &proxy,
-                &permits_redirect,
+                send,
             )
         };
         download_with_policy(
@@ -310,7 +327,7 @@ pub(super) fn announce_tls(progress: &mut dyn FnMut(String)) {
 /// 线性放大预算：60 秒起步、每 MiB 追加 2 秒（约 512 KiB/s 的地板平均
 /// 速率）。代价是停滞连接的最长检出时间从 60 秒变为剩余预算；用户取消
 /// 仍在每次成功读取之间生效（C-3 弱网重试与取消优先级不变）。
-fn download_body_budget(expected_size: u64) -> Duration {
+pub(super) fn download_body_budget(expected_size: u64) -> Duration {
     const MEBIBYTE: u64 = 1024 * 1024;
     let mebibytes = expected_size / MEBIBYTE;
     Duration::from_secs(60_u64.saturating_add(mebibytes.saturating_mul(2)))
@@ -333,28 +350,14 @@ pub(super) fn is_read_timeout(error: &std::io::Error) -> bool {
 /// 单次下载尝试：逐跳重新选择系统代理；仅代理传输失败时对当前目标直连重试一次。
 /// 重定向上限与既有 ureq 2.12.1 `.redirects(3)` 口径一致（最多跟随两跳）；
 /// ureq 3 侧以 `max_redirects(0)` 关闭自动跟随，由本函数逐跳手工处理。
-#[cfg(test)]
-pub(super) fn download_attempt(
+pub(super) fn download_attempt_scoped(
     url: &str,
     partial: &Path,
     expected_size: u64,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
-    proxy: &jchtools_foundation::system_proxy::SystemProxy,
-) -> Result<(), (String, Retry)> {
-    download_attempt_scoped(url, partial, expected_size, cancel, progress, proxy, |_| {
-        true
-    })
-}
-
-fn download_attempt_scoped(
-    url: &str,
-    partial: &Path,
-    expected_size: u64,
-    cancel: &AtomicBool,
-    progress: &mut dyn FnMut(String),
-    proxy: &jchtools_foundation::system_proxy::SystemProxy,
-    permits_redirect: impl Fn(&url::Url) -> bool,
+    proxy: &SystemProxy,
+    send: &mut RequestSender<'_>,
 ) -> Result<(), (String, Retry)> {
     let mut current_url = url.to_string();
     let mut redirects_followed = 0_u32;
@@ -386,7 +389,7 @@ fn download_attempt_scoped(
                 "资产请求开始直连回退"
             );
         }
-        let response = match download_request(&request, recv_body, &request_id) {
+        let response = match download_request(&request, recv_body, &request_id, send) {
             Ok(response) => response,
             Err((proxy_message, Retry::Direct)) if request.fallback_once() => {
                 tracing::warn!(
@@ -428,7 +431,7 @@ fn download_attempt_scoped(
             retry_direct,
             hop_started,
             &mut proxy_failure,
-            &permits_redirect,
+            |_| true,
         )?;
         if let Some(next_url) = next_url {
             drop(response);
@@ -499,7 +502,7 @@ fn download_attempt_scoped(
 /// 返回 `(状态码, Some(下一跳地址))`：为 `Some` 时跟随日志已记录，由调用点
 /// 更新逐跳状态并 continue；为 `None` 时表示非重定向，调用点按普通响应以
 /// 状态码继续分类。返回 `Err` 时失败日志已记录，由调用点直接传播。
-fn resolve_redirect(
+pub(super) fn resolve_redirect(
     response: &ureq::http::Response<ureq::Body>,
     current_url: &str,
     redirects_followed: u32,
@@ -598,7 +601,7 @@ fn resolve_redirect(
     }
 }
 
-fn download_attempt_error(
+pub(super) fn download_attempt_error(
     url: &str,
     proxy_failure: &mut Option<String>,
     direct_message: String,
@@ -610,7 +613,11 @@ fn download_attempt_error(
     }
 }
 
-fn proxy_direct_failure(url: &str, proxy_message: &str, direct_message: &str) -> (String, Retry) {
+pub(super) fn proxy_direct_failure(
+    url: &str,
+    proxy_message: &str,
+    direct_message: &str,
+) -> (String, Retry) {
     tracing::error!(
         event = "asset_proxy_and_direct_failed",
         url = %safe_endpoint(url),
@@ -623,7 +630,7 @@ fn proxy_direct_failure(url: &str, proxy_message: &str, direct_message: &str) ->
     )
 }
 
-fn download_response_body(
+pub(super) fn download_response_body(
     response: ureq::http::Response<ureq::Body>,
     partial: &Path,
     expected_size: u64,
@@ -728,7 +735,8 @@ pub(super) fn download_request(
     download: &Download<'_>,
     recv_body: Duration,
     request_id: &str,
-) -> Result<ureq::http::Response<ureq::Body>, (String, Retry)> {
+    send: &mut RequestSender<'_>,
+) -> Result<Response<Body>, (String, Retry)> {
     let span = tracing::info_span!("asset_http_request", request_id);
     let _entered = span.enter();
     let started = std::time::Instant::now();
@@ -749,23 +757,13 @@ pub(super) fn download_request(
     let request = download
         .request(config)
         .map_err(|_| ("无法解析下载所用的系统代理".to_string(), Retry::Direct))?;
-    #[cfg(test)]
-    let request = match crate::download_tls::fixture_config() {
-        Some(config) => request.config().tls_config(config).build(),
-        None => request,
-    };
-    let result = request.call();
+    let result = send(download, request);
+
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     let response = match result {
         Ok(response) => response,
         Err(error) => {
-            let retry = if download_http::tls_failed(&error) {
-                Retry::Stop
-            } else if download_http::proxy_connection_failed(&error) {
-                Retry::Direct
-            } else {
-                Retry::NextAttempt
-            };
+            let retry = request_retry(&error);
             let stage = match &error {
                 ureq::Error::ConnectProxyFailed(_) => "proxy_connect",
                 ureq::Error::HostNotFound => "dns",
@@ -794,8 +792,10 @@ pub(super) fn download_request(
     // 其余状态（4xx/5xx）对齐 ureq 2 的 Error::Status 行为：记录失败并转为错误，
     // 调用方无需重复处理。P-09：HTTP 代理认证失败以状态码而非 CONNECT 传输错误
     // 返回；只让实际经代理的 407 进入已有直连回退，普通直连的 407 与其他
-    // 4xx/5xx 一样不可重试。
-    let retryable = proxy.is_some() && status == 407;
+    // 4xx/5xx 一样不可重试（见 [`http_status_failure`]）。
+    let (message, retry) = http_status_failure(status, proxy.is_some())
+        .expect("非 2xx/3xx 状态已在上方分流，此处必然是失败状态");
+    let retryable = retry == Retry::Direct;
     tracing::error!(
         event = "asset_http_request_failed",
         stage = "http_status",
@@ -807,96 +807,35 @@ pub(super) fn download_request(
         timed_out = false,
         "资产 GET 请求返回错误状态"
     );
-    Err((
+    Err((message, retry))
+}
+
+/// 传输错误的重试分类：TLS 失败停止（直连同样失败）、代理连接失败直连
+/// 回退一次、其余按普通尝试重试。
+pub(super) fn request_retry(error: &ureq::Error) -> Retry {
+    if download_http::tls_failed(error) {
+        Retry::Stop
+    } else if download_http::proxy_connection_failed(error) {
+        Retry::Direct
+    } else {
+        Retry::NextAttempt
+    }
+}
+
+/// 响应状态的失败分类：2xx/3xx 由调用方继续处理（返回 `None`）；只有实际
+/// 经代理的 407 进入直连回退，其余 4xx/5xx 按普通尝试重试。
+pub(super) fn http_status_failure(status: u16, via_proxy: bool) -> Option<(String, Retry)> {
+    if (200..300).contains(&status) || (300..400).contains(&status) {
+        return None;
+    }
+    Some((
         format!("下载请求失败：http status: {status}"),
-        if retryable {
+        if via_proxy && status == 407 {
             Retry::Direct
         } else {
             Retry::NextAttempt
         },
     ))
-}
-
-/// 只下载并校验随包收据锁定的公开归档，不解包或写入安装目录。
-#[cfg(feature = "realtest")]
-pub fn download_audio_archive_for_realtest(
-    url: &str,
-    destination: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-    cancel: &AtomicBool,
-) -> Result<(), &'static str> {
-    if !url::Url::parse(url).is_ok_and(|url| {
-        public_github_https(&url)
-            && url.host_str() == Some("github.com")
-            && url.query().is_none()
-            && url
-                .path()
-                .starts_with("/jchanghong023/xberg/releases/download/")
-            && url
-                .path()
-                .ends_with("/xberg-audio-assets-x86_64-pc-windows-msvc.zip")
-    }) {
-        return Err("音频组件地址未获授权");
-    }
-    if expected_size > 1024 * 1024 * 1024 {
-        return Err("音频组件超过本轮 1 GiB 下载上限");
-    }
-    download_asset_scoped(
-        url,
-        destination,
-        expected_size,
-        expected_sha256,
-        cancel,
-        &mut |_| {},
-        permits_release_cdn,
-    )
-    .map_err(|_| "音频组件下载或归档大小、SHA-256 校验失败")
-}
-
-#[cfg(feature = "realtest")]
-fn public_github_https(url: &url::Url) -> bool {
-    url.scheme() == "https"
-        && url.port_or_known_default() == Some(443)
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-}
-
-#[cfg(feature = "realtest")]
-fn permits_release_cdn(url: &url::Url) -> bool {
-    public_github_https(url)
-        && matches!(
-            url.host_str(),
-            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-        )
-        && (url.path().starts_with("/github-production-release-asset/")
-            || url
-                .path()
-                .starts_with("/github-production-release-asset-2e65be/"))
-}
-
-#[cfg(all(test, feature = "realtest"))]
-#[test]
-fn release_redirect_scope_excludes_other_github_and_lookalike_destinations() {
-    for denied in [
-        "http://objects.githubusercontent.com/github-production-release-asset-2e65be/1",
-        "https://objects.githubusercontent.com:444/github-production-release-asset-2e65be/1",
-        "https://objects.githubusercontent.com.invalid/github-production-release-asset-2e65be/1",
-        "https://user@objects.githubusercontent.com/github-production-release-asset-2e65be/1",
-        "https://raw.githubusercontent.com/github-production-release-asset-2e65be/1",
-        "https://release-assets.githubusercontent.com/other/1",
-        "https://release-assets.githubusercontent.com/github-production-release-asset/1#fragment",
-    ] {
-        assert!(
-            url::Url::parse(denied).is_ok_and(|url| !permits_release_cdn(&url)),
-            "{denied}"
-        );
-    }
-    assert!(url::Url::parse(
-        "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=fixed"
-    )
-    .is_ok_and(|url| permits_release_cdn(&url)));
 }
 
 pub(super) fn checked_download_total(

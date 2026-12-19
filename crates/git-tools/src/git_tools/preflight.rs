@@ -4,16 +4,21 @@ use std::path::Path;
 
 use jchtools_file_core::control::Control;
 
-use super::command::{
-    config_get_bool, config_get_opt, output_text, run_git, run_git_ok, summarize,
-};
+use super::command::{config_get_bool, config_get_opt, output_text, summarize, GitRunner};
 use super::status::{FileChange, RepoInfo};
+
+#[cfg(test)]
+mod tests;
 
 /// F10/P-03/G-08：任务启动前只读预检裸 `git push` 的目标。除 remote 及 refspec
 /// 选择外，还核实最终 push URL 与 upstream fetch URL 一致：`remote.<r>.url` /
 /// `pushurl` 可重复，`insteadOf` / `pushInsteadOf` 会改写实际地址，必须按 Git
 /// 展开的全部 URL 判断，避免访问 upstream 之外的地址。
-pub(super) fn push_target_preflight(git: &Path, root: &Path, info: &RepoInfo) -> Result<()> {
+pub(super) fn push_target_preflight(
+    git: &dyn GitRunner,
+    root: &Path,
+    info: &RepoInfo,
+) -> Result<()> {
     let branch = &info.branch;
     let upstream_remote = info.upstream_remote.trim();
     let push_remote = config_get_opt(git, root, &format!("branch.{branch}.pushRemote"));
@@ -54,15 +59,13 @@ pub(super) fn push_target_preflight(git: &Path, root: &Path, info: &RepoInfo) ->
     // 比较 Git 展开后的实际 URL，覆盖多值 url/pushurl 以及 insteadOf/pushInsteadOf
     // 改写；`--all` 列出裸 push 将使用的全部地址，fetch 默认使用首个 URL。
     if effective != "." {
-        let fetch_url = run_git_ok(git, root, &["remote", "get-url", &effective])
+        let fetch_url = git
+            .run_ok(root, &["remote", "get-url", &effective])
             .with_context(|| format!("读取 upstream 远端「{effective}」的 fetch URL 失败"))?;
         let fetch_url = fetch_url.trim();
-        let push_urls = run_git_ok(
-            git,
-            root,
-            &["remote", "get-url", "--push", "--all", &effective],
-        )
-        .with_context(|| format!("读取 upstream 远端「{effective}」的 push URL 失败"))?;
+        let push_urls = git
+            .run_ok(root, &["remote", "get-url", "--push", "--all", &effective])
+            .with_context(|| format!("读取 upstream 远端「{effective}」的 push URL 失败"))?;
         let push_urls: Vec<String> = push_urls
             .lines()
             .map(str::trim)
@@ -128,8 +131,12 @@ pub(super) fn push_target_preflight(git: &Path, root: &Path, info: &RepoInfo) ->
 }
 
 /// 验证 HEAD 提交只包含指定路径（G-05 硬性要求）。
-pub(super) fn verify_single_path_commit(git: &Path, root: &Path, paths: &[String]) -> Result<bool> {
-    verify_commit_paths(paths, |args| run_git_ok(git, root, args))
+pub(super) fn verify_single_path_commit(
+    git: &dyn GitRunner,
+    root: &Path,
+    paths: &[String],
+) -> Result<bool> {
+    verify_commit_paths(paths, |args| git.run_ok(root, args))
 }
 
 pub(super) fn verify_commit_paths(
@@ -193,11 +200,15 @@ pub(super) fn verify_commit_paths(
 }
 
 /// Git 自己解析环境、配置及默认身份；不翻译诊断、不覆盖 hooks/filters 的环境。
-pub(super) fn check_commit_identity(git: &Path, root: &Path, control: &Control) -> Result<()> {
+pub(super) fn check_commit_identity(
+    git: &dyn GitRunner,
+    root: &Path,
+    control: &Control,
+) -> Result<()> {
     for identity in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
         control.check_cancelled()?;
-        let out = run_git(git, root, &["var", identity])?;
-        if !out.status.success() {
+        let out = git.run(root, &["var", identity])?;
+        if !out.success {
             bail!(
                 "git 未配置有效提交身份（user.name / user.email），无法提交；请先配置 git 身份后重新开始任务：{}",
                 summarize(&output_text(&out.stderr), &output_text(&out.stdout))
@@ -212,7 +223,7 @@ pub(super) fn check_commit_identity(git: &Path, root: &Path, control: &Control) 
 /// `git add -- <paths>` 报 pathspec 不匹配时核实：这些路径相对 HEAD 的删除是否已
 /// 完全暂存（porcelain 首列 `D`、次列空，即 `D ` 形态；工作树与索引一致）。
 /// 是则无需也无法再 add，直接进入 commit 阶段。
-pub(super) fn deletion_fully_staged(git: &Path, root: &Path, paths: &[String]) -> bool {
+pub(super) fn deletion_fully_staged(git: &dyn GitRunner, root: &Path, paths: &[String]) -> bool {
     if paths.is_empty() {
         return false;
     }
@@ -220,10 +231,10 @@ pub(super) fn deletion_fully_staged(git: &Path, root: &Path, paths: &[String]) -
     for path in paths {
         args.push(path.as_str());
     }
-    let Ok(out) = run_git(git, root, &args) else {
+    let Ok(out) = git.run(root, &args) else {
         return false;
     };
-    if !out.status.success() || out.stdout_truncated || out.stderr_truncated {
+    if !out.success || out.stdout_truncated || out.stderr_truncated {
         return false;
     }
     let mut staged = 0usize;
@@ -245,7 +256,11 @@ pub(super) fn deletion_fully_staged(git: &Path, root: &Path, paths: &[String]) -
 ///（MM、AM、RM、MD 等）说明暂存区与工作区各有一份不同的改动；已暂存删除后重建
 /// 同名文件则分成「D 路径」与「?? 路径」两条记录，也必须保护。检查 commit 的全部
 /// 路径（包括 rename 旧路径），避免 add 或 commit --only 用工作区重写用户暂存状态。
-pub(super) fn partial_stage_divergence(git: &Path, root: &Path, paths: &[String]) -> Result<bool> {
+pub(super) fn partial_stage_divergence(
+    git: &dyn GitRunner,
+    root: &Path,
+    paths: &[String],
+) -> Result<bool> {
     if paths.is_empty() {
         return Ok(false);
     }
@@ -261,9 +276,10 @@ pub(super) fn partial_stage_divergence(git: &Path, root: &Path, paths: &[String]
     for path in paths {
         args.push(path.as_str());
     }
-    let out = run_git(git, root, &args)
+    let out = git
+        .run(root, &args)
         .with_context(|| "执行 git status 失败（检查部分暂存状态）".to_string())?;
-    if !out.status.success() {
+    if !out.success {
         bail!(
             "检查部分暂存状态失败：{}",
             summarize(&output_text(&out.stderr), &output_text(&out.stdout))
@@ -293,7 +309,7 @@ pub(super) fn partial_stage_divergence(git: &Path, root: &Path, paths: &[String]
 
 /// 写索引前拒绝父仓库无法安全逐文件提交的结构性状态，不用 add 探测后再回滚。
 pub(super) fn check_change_structure(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     change: &FileChange,
     control: &Control,
@@ -323,7 +339,7 @@ pub(super) fn check_change_structure(
     }
     let path = change.path();
     control.check_cancelled()?;
-    let entry = run_git_ok(git, root, &["ls-tree", "-z", "HEAD", "--", path])?;
+    let entry = git.run_ok(root, &["ls-tree", "-z", "HEAD", "--", path])?;
     control.check_cancelled()?;
     for record in entry.split('\0').filter(|record| !record.is_empty()) {
         let Some((header, entry_path)) = record.split_once('\t') else {
@@ -340,7 +356,8 @@ pub(super) fn check_change_structure(
         else {
             bail!("解析子模块「{path}」的 gitlink 失败");
         };
-        let head = run_git_ok(git, &root.join(path), &["rev-parse", "HEAD"])
+        let head = git
+            .run_ok(&root.join(path), &["rev-parse", "HEAD"])
             .with_context(|| format!("检查子模块「{path}」的 HEAD 失败"))?;
         control.check_cancelled()?;
         if head.trim() == oid {
@@ -354,30 +371,34 @@ pub(super) fn check_change_structure(
 }
 
 /// 合并提交不带 pathspec；每次尝试都检查范围，保护等待期间用户另行暂存的文件。
-pub(super) fn check_merge_staging(git: &Path, root: &Path, control: &Control) -> Result<()> {
+pub(super) fn check_merge_staging(
+    git: &dyn GitRunner,
+    root: &Path,
+    control: &Control,
+) -> Result<()> {
     control.check_cancelled()?;
     // 两侧统一禁用 rename 折叠，避免 index↔HEAD 与 HEAD↔MERGE_HEAD 的
     // 相似度识别不同，导致同一 rename 的旧路径被误判为范围外。
-    let staged = run_git_ok(
-        git,
-        root,
-        &["diff", "--cached", "--name-only", "--no-renames", "-z"],
-    )
-    .context("检查合并暂存区失败（G-06）")?;
+    let staged = git
+        .run_ok(
+            root,
+            &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+        )
+        .context("检查合并暂存区失败（G-06）")?;
     control.check_cancelled()?;
-    let merge_scope = run_git_ok(
-        git,
-        root,
-        &[
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            "HEAD",
-            "MERGE_HEAD",
-        ],
-    )
-    .context("无法确定合并涉及的文件范围（G-06）")?;
+    let merge_scope = git
+        .run_ok(
+            root,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "HEAD",
+                "MERGE_HEAD",
+            ],
+        )
+        .context("无法确定合并涉及的文件范围（G-06）")?;
     control.check_cancelled()?;
     let in_scope: std::collections::HashSet<&str> = merge_scope
         .split('\0')

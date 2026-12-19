@@ -28,7 +28,8 @@ component StatusRow inherits HorizontalLayout {
 }
 
 export component WeLinkForwardingPage inherits Rectangle {
-    in property <bool> actions-enabled;
+    in property <int> confirm-kind;
+    in property <bool> update-handoff;
     in property <WeLinkForwardingView> view;
     in property <WeLinkKeyView> db-key;
     in property <string> operation;
@@ -63,12 +64,12 @@ export component WeLinkForwardingPage inherits Rectangle {
                 }
                 welink-start := AppButton {
                     text: "启动转发"; primary: true;
-                    enabled: root.actions-enabled && root.operation == "" && root.view.startable && root.db-key.configured;
+                    enabled: root.confirm-kind == 0 && !root.update-handoff && root.operation == "" && root.view.startable && root.db-key.configured;
                     clicked => { root.start-forwarding(); }
                 }
                 welink-stop := AppButton {
                     text: "停止转发";
-                    enabled: root.actions-enabled && root.operation == "" && root.view.stoppable;
+                    enabled: root.confirm-kind == 0 && !root.update-handoff && root.operation == "" && root.view.stoppable;
                     clicked => { root.stop-forwarding(); }
                 }
             }
@@ -84,7 +85,7 @@ export component WeLinkForwardingPage inherits Rectangle {
                     min-width: 0px; horizontal-stretch: 1;
                 }
                 AppButton {
-                    text: "前往设置"; enabled: root.actions-enabled;
+                    text: "前往设置"; enabled: root.confirm-kind == 0 && !root.update-handoff;
                     clicked => { root.open-settings(); }
                 }
             }

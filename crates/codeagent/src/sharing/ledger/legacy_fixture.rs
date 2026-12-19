@@ -84,38 +84,7 @@ pub(super) fn repair_legacy_employee(db: &Connection) {
     .unwrap();
 }
 
+/// 旧库夹具的“加密”：只经测试替身加标记，不调用真实 DPAPI。
 fn legacy_encrypt(value: &str) -> Vec<u8> {
-    use std::{ptr::null_mut, slice::from_raw_parts};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB},
-    };
-
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(value.len()).unwrap(),
-        pbData: value.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: null_mut(),
-    };
-    // SAFETY: 传入有效缓冲区，DPAPI 以旧版的 CurrentUser、NULL 熵及无交互设置加密。
-    let encrypted = unsafe {
-        CryptProtectData(
-            &raw const input,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &raw mut output,
-        )
-    };
-    assert_ne!(encrypted, 0);
-    assert!(!output.pbData.is_null());
-    // SAFETY: 成功后输出指向 cbData 字节的 DPAPI 分配，复制后仅释放一次。
-    let bytes = unsafe { from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
-    // SAFETY: 指针由 DPAPI 分配，已不再访问。
-    unsafe { LocalFree(output.pbData.cast()) };
-    bytes
+    crate::codeagent::fake_protect(value.as_bytes())
 }

@@ -6,13 +6,24 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder as _};
-use jchtools_markdown::{markdown, markdown_assets, markdown_document};
+use jchtools_markdown::{markdown, markdown_document};
 use jchtools_xberg::xberg_runtime;
 
 use super::Item;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use tests::engine;
+#[cfg(not(test))]
+mod engine {
+    pub(super) use jchtools_markdown::{
+        markdown::supported_document_formats,
+        markdown_assets::{ensure_document_notice, runtime_dir, validate_runtime_dir},
+        markdown_document::convert_text,
+    };
+    pub(super) use jchtools_xberg::xberg_runtime::{request, validate_assets};
+}
 
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -161,7 +172,7 @@ fn convert_file(
     ensure_running(cancel)?;
     let (temp, path) = stage_document(&extension, &bytes)?;
     drop(bytes);
-    let result = markdown_document::convert_text(
+    let result = engine::convert_text(
         &path,
         root,
         &markdown_document::Deadline::new(CONVERSION_TIMEOUT),
@@ -214,11 +225,11 @@ fn stage_document(extension: &str, bytes: &[u8]) -> Result<(tempfile::TempDir, P
 }
 
 fn document_runtime_for_batch(cancel: &AtomicBool) -> Result<DocumentRuntime, String> {
-    let root = markdown_assets::runtime_dir()?;
-    markdown_assets::validate_runtime_dir(&root)?;
-    markdown_assets::ensure_document_notice()?;
+    let root = engine::runtime_dir()?;
+    engine::validate_runtime_dir(&root)?;
+    engine::ensure_document_notice()?;
     ensure_running(cancel)?;
-    let formats = markdown::supported_document_formats(&root, cancel)?;
+    let formats = engine::supported_document_formats(&root, cancel)?;
     Ok((root, formats))
 }
 
@@ -281,13 +292,13 @@ fn ocr_bytes(bytes: &[u8], cancel: &AtomicBool) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("图片为空".into());
     }
-    let root = markdown_assets::runtime_dir()?;
-    xberg_runtime::validate_assets(&root, "snapshot")
+    let root = engine::runtime_dir()?;
+    engine::validate_assets(&root, "snapshot")
         .map_err(|error| format!("图片 OCR 不可用，请在设置中检查 Xberg 截图资产：{error}"))?;
     ensure_running(cancel)?;
     let request =
         serde_json::json!({"command": "ocr_snapshot", "image_base64": STANDARD.encode(bytes)});
-    let mut response = xberg_runtime::request(&root, request, CONVERSION_TIMEOUT, cancel)
+    let mut response = engine::request(&root, request, CONVERSION_TIMEOUT, cancel)
         .and_then(xberg_runtime::checked)
         .map_err(|error| format!("图片 OCR 失败：{error}"))?;
     if response["error_kind"] == "no_text" {

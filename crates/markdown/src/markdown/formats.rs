@@ -3,11 +3,6 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-#[cfg(test)]
-use std::process::Command;
-#[cfg(test)]
-use std::sync::atomic::Ordering as AtomicOrdering;
-
 const PDF: &[&str] = &["pdf"];
 const OFFICE: &[&str] = &[
     "doc", "docx", "docm", "dot", "dotx", "dotm", "ppt", "pptx", "pptm", "pps", "ppsx", "pot",
@@ -62,7 +57,7 @@ pub(super) fn supported_formats(
 ) -> Result<BTreeSet<String>, String> {
     let mut selected = BTreeSet::new();
     if groups.iter().any(|group| *group != FormatGroup::Media) {
-        let response = jchtools_xberg::xberg_runtime::request(
+        let response = crate::engine::request(
             runtime_dir,
             serde_json::json!({"command": "formats"}),
             Duration::from_secs(15),
@@ -94,71 +89,11 @@ pub(super) fn supported_formats(
     Ok(selected)
 }
 
-/// 有界且可取消地运行格式清单探测（F21）：超时或取消后 kill + 限时收尾，
-/// 输出被截断时如实报错，不得把半截清单当完整结果。
-#[rustfmt::skip]
-#[warn(
-    warnings,
-    unused_must_use,
-    unreachable_patterns,
-    unreachable_pub,
-    unused_variables,
-    rust_2018_idioms,
-    explicit_outlives_requirements,
-    elided_lifetimes_in_paths,
-    single_use_lifetimes
-)]
-#[cfg(test)]
-pub(super) fn run_formats_probe(
-    command: &mut Command,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<jchtools_file_core::process::CapturedOutput, String> {
-    let result = jchtools_file_core::process::run_with_timeout_cancel(command, timeout, cancel);
-    let output = match result {
-        Ok(output) => output,
-        Err(error) => {
-            // 先判取消：停止不是错误（T-23），由调用方转为已停止汇总。
-            if cancel.load(AtomicOrdering::Relaxed) {
-                return Err("格式探测已取消".to_string());
-            }
-            return Err(format!("无法读取 Xberg 格式清单：{error:#}"));
-        }
-    };
-    if !output.status.success() {
-        return Err(format!(
-            "Xberg 格式清单失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    if output.stdout_truncated {
-        return Err("Xberg 格式清单输出被截断（超过捕获上限），不能当完整清单".to_string());
-    }
-    Ok(output)
-}
-
-/// 解析 Xberg formats JSON 并按分组筛入支持集（纯函数，便于回归）。
-#[rustfmt::skip]
-#[warn(
-    warnings,
-    unused_must_use,
-    unreachable_patterns,
-    unreachable_pub,
-    unused_variables,
-    rust_2018_idioms,
-    explicit_outlives_requirements,
-    elided_lifetimes_in_paths,
-    single_use_lifetimes
-)]
-#[cfg(test)]
-pub(super) fn parse_formats(stdout: &[u8], groups: &[FormatGroup]) -> Result<BTreeSet<String>, String> {
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_slice(stdout).map_err(|e| format!("Xberg 格式清单无效：{e}"))?;
-    Ok(parse_format_rows(&rows, groups))
-}
-
 /// 直接读取共享响应中的格式行，不序列化再解析同一份 JSON。
-fn parse_format_rows(rows: &[serde_json::Value], groups: &[FormatGroup]) -> BTreeSet<String> {
+pub(super) fn parse_format_rows(
+    rows: &[serde_json::Value],
+    groups: &[FormatGroup],
+) -> BTreeSet<String> {
     let mut selected = BTreeSet::new();
     for row in rows {
         let Some(extension) = row.get("extension").and_then(serde_json::Value::as_str) else {

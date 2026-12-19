@@ -14,9 +14,6 @@ categories = ["config", "development-tools::debugging"]
 default = []
 download-http = ["dep:ureq", "dep:rustls", "dep:url"]
 perf-tracing = []
-# 仅隔离测试使用；普通启动与生产打包不启用环境覆盖。
-test-hooks = []
-realtest = []
 
 [dependencies]
 ureq = { workspace = true, optional = true }

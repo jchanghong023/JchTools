@@ -5,16 +5,20 @@ use super::{startup_config, Pending, PendingRequest, ProcessIdToSessionId, QUERY
 use jchtools_foundation::{logging, xberg_settings};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::io::{self, BufReader, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+use windows_sys::Win32::System::JobObjects::{
+    JOBOBJECTINFOCLASS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 /// 同一个 broker 替换或重启引擎时，也必须为每次 spawn 排他预留性能目录。
@@ -26,19 +30,85 @@ pub(super) fn create_engine_perf_directory(state_dir: &Path) -> std::io::Result<
     Ok(directory)
 }
 
-pub(super) struct Engine {
-    pub(super) child: Child,
+/// 唯一引擎的进程边界；请求排队、终态交付和回收策略由代理管理。
+pub(super) trait EngineProcess {
+    type Input: Write + Send + 'static;
+    type Output: Read + Send + 'static;
+    type Job;
+
+    fn id(&self) -> u32;
+    fn attach_job(&self) -> Result<Self::Job, String>;
+    fn take_stdin(&mut self) -> Option<Self::Input>;
+    fn take_stdout(&mut self) -> Option<Self::Output>;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+    fn kill(&mut self) -> io::Result<()>;
+    fn wait(&mut self) -> io::Result<ExitStatus>;
+}
+
+impl EngineProcess for Child {
+    type Input = ChildStdin;
+    type Output = ChildStdout;
+    type Job = OwnedHandle;
+
+    fn id(&self) -> u32 {
+        Child::id(self)
+    }
+
+    fn attach_job(&self) -> Result<Self::Job, String> {
+        attach_job(self)
+    }
+
+    fn take_stdin(&mut self) -> Option<Self::Input> {
+        self.stdin.take()
+    }
+
+    fn take_stdout(&mut self) -> Option<Self::Output> {
+        self.stdout.take()
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        Child::wait(self)
+    }
+}
+
+pub(super) struct Engine<P: EngineProcess = Child> {
+    pub(super) child: P,
     pub(super) root: PathBuf,
     outgoing: mpsc::SyncSender<(Value, tracing::Span)>,
     pub(super) pending: Pending,
     pub(super) broken: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
-    _job: Job,
+    _job: P::Job,
     lifecycle_span: tracing::Span,
     started: Instant,
 }
+
 impl Engine {
     pub(super) fn spawn(root: &Path) -> Result<Self, String> {
+        Self::spawn_with(
+            root,
+            reject_existing_engine,
+            xberg_settings::state_dir,
+            Command::spawn,
+        )
+    }
+}
+
+impl<P: EngineProcess> Engine<P> {
+    fn spawn_with(
+        root: &Path,
+        check_existing: impl FnOnce() -> Result<(), String>,
+        state_dir: impl Fn() -> Result<PathBuf, String>,
+        spawn: impl FnOnce(&mut Command) -> io::Result<P>,
+    ) -> Result<Self, String> {
         let request_id = logging::new_operation_id();
         let span = logging::operation_span_with_id("xberg_runtime", "engine_spawn", &request_id);
         let _entered = span.enter();
@@ -53,7 +123,7 @@ impl Engine {
             "开始创建唯一共享引擎"
         );
         let result = (|| {
-            reject_existing_engine()?;
+            check_existing()?;
             stage = "startup_config";
             let mut command = Command::new(root.join("xberg.exe"));
             command
@@ -87,11 +157,8 @@ impl Engine {
                 .env("XBERG_SENSEVOICE_MODEL_DIR", root.join("models"))
                 .env("XBERG_SHERPA_DLL_DIR", root.join("sherpa-onnx"))
                 .env("XBERG_FFMPEG_DLL_DIR", root.join("ffmpeg"))
-                .env(
-                    "XBERG_CACHE_DIR",
-                    xberg_settings::state_dir()?.join("xberg-cache"),
-                );
-            let perf_directory = match create_engine_perf_directory(&xberg_settings::state_dir()?) {
+                .env("XBERG_CACHE_DIR", state_dir()?.join("xberg-cache"));
+            let perf_directory = match create_engine_perf_directory(&state_dir()?) {
                 Ok(directory) => directory,
                 Err(error) => {
                     tracing::warn!(
@@ -110,9 +177,7 @@ impl Engine {
             command.env("XBERG_PERF_LOG_DIR", perf_directory);
             jchtools_foundation::logging::child_environment(&command, &request_id);
             stage = "spawn";
-            let mut child = command
-                .spawn()
-                .map_err(|e| format!("共享 Xberg 启动失败：{e}"))?;
+            let mut child = spawn(&mut command).map_err(|e| format!("共享 Xberg 启动失败：{e}"))?;
             tracing::debug!(
                 event = "xberg_engine_process_started",
                 engine_pid = child.id(),
@@ -120,7 +185,7 @@ impl Engine {
                 "共享 Xberg 引擎进程已启动"
             );
             stage = "job_attach";
-            let job = match Job::attach(&child) {
+            let job = match child.attach_job() {
                 Ok(job) => job,
                 Err(error) => {
                     if let Err(error) = child.kill() {
@@ -148,13 +213,13 @@ impl Engine {
                 }
             };
             stage = "stdio_setup";
-            let stdin = child.stdin.take().ok_or("Xberg stdin 缺失")?;
-            let stdout = child.stdout.take().ok_or("Xberg stdout 缺失")?;
+            let stdin = child.take_stdin().ok_or("Xberg stdin 缺失")?;
+            let stdout = child.take_stdout().ok_or("Xberg stdout 缺失")?;
             let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
             let broken = Arc::new(AtomicBool::new(false));
             let (outgoing, incoming) = mpsc::sync_channel::<(Value, tracing::Span)>(32);
             let engine_pid = child.id();
-            spawn_engine_writer_thread(
+            let _writer_thread = spawn_engine_writer_thread(
                 stdin,
                 incoming,
                 Arc::clone(&pending),
@@ -162,7 +227,7 @@ impl Engine {
                 engine_pid,
             );
             let stopping = Arc::new(AtomicBool::new(false));
-            spawn_engine_reader_thread(
+            let _reader_thread = spawn_engine_reader_thread(
                 stdout,
                 Arc::clone(&pending),
                 Arc::clone(&broken),
@@ -199,121 +264,134 @@ impl Engine {
         result
     }
     pub(super) fn submit(&self, request: Value) -> Result<mpsc::Receiver<Value>, String> {
-        let started = Instant::now();
-        tracing::debug!(
-            event = "xberg_engine_submit_started",
-            engine_pid = self.child.id(),
-            command = super::diagnostic_command(request["command"].as_str()),
-            "开始登记并排队共享引擎请求"
-        );
-        let id = request["id"]
-            .as_str()
-            .ok_or_else(|| {
-                tracing::warn!(
-                    event = "xberg_engine_submit_failed",
-                    stage = "request_id",
-                    "共享请求 ID 无效"
-                );
-                "请求 ID 无效"
-            })?
-            .to_string();
-        let (send, receive) = mpsc::channel();
-        let mut pending = self.pending.lock().map_err(|_| {
-            tracing::warn!(
-                event = "xberg_engine_submit_failed",
-                stage = "pending_lock",
-                "共享请求登记表锁异常"
-            );
-            "共享请求表异常"
-        })?;
-        if self.broken.load(Ordering::Acquire) {
-            tracing::warn!(
-                event = "xberg_engine_submit_failed",
-                stage = "broken",
-                "共享请求被拒绝：引擎通信已中断"
-            );
-            return Err("共享 Xberg 通信已中断；不会为仍存活的引擎启动副本".into());
-        }
-        if pending.len() >= 64 || pending.contains_key(&id) {
-            tracing::warn!(
-                event = "xberg_engine_submit_failed",
-                stage = "queue_limit_or_duplicate",
-                pending = pending.len(),
-                "共享请求被拒绝：请求队列已满或 ID 重复"
-            );
-            return Err("共享 Xberg 请求队列已满或 ID 重复".into());
-        }
-        let lane = match request["command"].as_str() {
-            Some("extract" | "transcribe") => Some("document"),
-            Some("ocr_snapshot") => Some("snapshot"),
-            _ => None,
-        };
-        if lane.is_some() && pending.values().any(|entry| entry.lane == lane) {
-            tracing::warn!(
-                event = "xberg_engine_submit_failed",
-                stage = "lane_busy",
-                lane = lane.unwrap_or("?"),
-                "共享请求被拒绝：同场景上一请求未结束"
-            );
-            return Err("该场景的上一个请求尚未确认结束，请等待其终态；其他场景可继续使用".into());
-        }
-        pending.insert(
-            id.clone(),
-            PendingRequest {
-                sender: send,
-                lane,
-                span: tracing::Span::current(),
-                started,
-                command: super::diagnostic_command(request["command"].as_str()),
-                cancel_requested: false,
-            },
-        );
-        let cancel_target = (request["command"] == "cancel")
-            .then(|| request["target_id"].as_str().map(str::to_owned))
-            .flatten();
-        if self
-            .outgoing
-            .try_send((request, tracing::Span::current()))
-            .is_err()
-        {
-            pending.remove(&id);
-            tracing::warn!(
-                event = "xberg_engine_submit_failed",
-                stage = "outgoing_queue",
-                "共享请求排队失败，已撤销登记"
-            );
-            return Err("共享 Xberg 请求队列不可用".into());
-        }
-        if let Some(target_id) = cancel_target {
-            if let Some(target) = pending.get_mut(&target_id) {
-                // 只有实际进入唯一 FIFO 的取消才赋予截图显式强退资格；ACK 不是终态。
-                target.cancel_requested = true;
-            }
-        }
-        tracing::debug!(
-            event = "xberg_engine_submit_completed",
-            engine_pid = self.child.id(),
-            pending = pending.len(),
-            lane,
-            elapsed_ms = logging::elapsed_ms(started),
-            "共享引擎请求已登记并排队"
-        );
-        Ok(receive)
+        register_submission(
+            &self.pending,
+            &self.broken,
+            &self.outgoing,
+            self.child.id(),
+            request,
+        )
     }
+}
+
+pub(super) fn register_submission(
+    pending: &Pending,
+    broken: &AtomicBool,
+    outgoing: &mpsc::SyncSender<(Value, tracing::Span)>,
+    engine_pid: u32,
+    request: Value,
+) -> Result<mpsc::Receiver<Value>, String> {
+    let started = Instant::now();
+    tracing::debug!(
+        event = "xberg_engine_submit_started",
+        engine_pid,
+        command = super::diagnostic_command(request["command"].as_str()),
+        "开始登记并排队共享引擎请求"
+    );
+    let id = request["id"]
+        .as_str()
+        .ok_or_else(|| {
+            tracing::warn!(
+                event = "xberg_engine_submit_failed",
+                stage = "request_id",
+                "共享请求 ID 无效"
+            );
+            "请求 ID 无效"
+        })?
+        .to_string();
+    let (send, receive) = mpsc::channel();
+    let mut pending = pending.lock().map_err(|_| {
+        tracing::warn!(
+            event = "xberg_engine_submit_failed",
+            stage = "pending_lock",
+            "共享请求登记表锁异常"
+        );
+        "共享请求表异常"
+    })?;
+    if broken.load(Ordering::Acquire) {
+        tracing::warn!(
+            event = "xberg_engine_submit_failed",
+            stage = "broken",
+            "共享请求被拒绝：引擎通信已中断"
+        );
+        return Err("共享 Xberg 通信已中断；不会为仍存活的引擎启动副本".into());
+    }
+    if pending.len() >= 64 || pending.contains_key(&id) {
+        tracing::warn!(
+            event = "xberg_engine_submit_failed",
+            stage = "queue_limit_or_duplicate",
+            pending = pending.len(),
+            "共享请求被拒绝：请求队列已满或 ID 重复"
+        );
+        return Err("共享 Xberg 请求队列已满或 ID 重复".into());
+    }
+    let lane = match request["command"].as_str() {
+        Some("extract" | "transcribe") => Some("document"),
+        Some("ocr_snapshot") => Some("snapshot"),
+        _ => None,
+    };
+    if lane.is_some() && pending.values().any(|entry| entry.lane == lane) {
+        tracing::warn!(
+            event = "xberg_engine_submit_failed",
+            stage = "lane_busy",
+            lane = lane.unwrap_or("?"),
+            "共享请求被拒绝：同场景上一请求未结束"
+        );
+        return Err("该场景的上一个请求尚未确认结束，请等待其终态；其他场景可继续使用".into());
+    }
+    pending.insert(
+        id.clone(),
+        PendingRequest {
+            sender: send,
+            lane,
+            span: tracing::Span::current(),
+            started,
+            command: super::diagnostic_command(request["command"].as_str()),
+            cancel_requested: false,
+        },
+    );
+    let cancel_target = (request["command"] == "cancel")
+        .then(|| request["target_id"].as_str().map(str::to_owned))
+        .flatten();
+    if outgoing
+        .try_send((request, tracing::Span::current()))
+        .is_err()
+    {
+        pending.remove(&id);
+        tracing::warn!(
+            event = "xberg_engine_submit_failed",
+            stage = "outgoing_queue",
+            "共享请求排队失败，已撤销登记"
+        );
+        return Err("共享 Xberg 请求队列不可用".into());
+    }
+    if let Some(target_id) = cancel_target {
+        if let Some(target) = pending.get_mut(&target_id) {
+            // 只有实际进入唯一 FIFO 的取消才赋予截图显式强退资格；ACK 不是终态。
+            target.cancel_requested = true;
+        }
+    }
+    tracing::debug!(
+        event = "xberg_engine_submit_completed",
+        engine_pid,
+        pending = pending.len(),
+        lane,
+        elapsed_ms = logging::elapsed_ms(started),
+        "共享引擎请求已登记并排队"
+    );
+    Ok(receive)
 }
 
 /// 引擎 stdin 写线程：逐条写入 FIFO 请求并记录提交日志；写入失败即宣告
 /// 通信断裂（broken）并交付全部在途失败终态，随后退出线程。
-fn spawn_engine_writer_thread(
-    mut stdin: ChildStdin,
+pub(super) fn spawn_engine_writer_thread(
+    mut stdin: impl std::io::Write + Send + 'static,
     incoming: mpsc::Receiver<(Value, tracing::Span)>,
     pending: Pending,
     broken: Arc<AtomicBool>,
     engine_pid: u32,
-) {
-    let writer_span = tracing::Span::current();
-    std::thread::spawn(move || {
-        let _entered = writer_span.enter();
+) -> std::thread::JoinHandle<()> {
+    spawn_engine_io(move || {
         for (request, request_span) in incoming {
             let _request_entered = request_span.enter();
             let started = Instant::now();
@@ -350,25 +428,41 @@ fn spawn_engine_writer_thread(
                 "共享引擎请求已写入 stdin"
             );
         }
-    });
+    })
 }
 
-/// 引擎 stdout 读线程：解析单行响应并按 id 交付等待端；超限、无效 JSON、
-/// 缺失 id 与未知 id 均按通信断裂处理，退出循环前交付全部在途失败终态
+/// 引擎 stdout 读线程：解析单行响应并按 id 交付等待端；无法定位请求的超限响应、
+/// 无效 JSON、缺失或未知 id 均按通信断裂处理，退出前交付全部在途失败终态
 /// （XB-05/XB-07）。
-fn spawn_engine_reader_thread(
-    stdout: ChildStdout,
+pub(super) fn spawn_engine_reader_thread(
+    stdout: impl Read + Send + 'static,
     pending: Pending,
     broken: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     engine_pid: u32,
-) {
-    let reader_span = tracing::Span::current();
-    std::thread::spawn(move || {
-        let _entered = reader_span.enter();
+) -> std::thread::JoinHandle<()> {
+    spawn_engine_reader_with(
+        stdout,
+        pending,
+        broken,
+        stopping,
+        engine_pid,
+        read_engine_response,
+    )
+}
+
+fn spawn_engine_reader_with<R: Read + Send + 'static>(
+    stdout: R,
+    pending: Pending,
+    broken: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    engine_pid: u32,
+    mut read_response: impl FnMut(&mut BufReader<R>) -> Result<EngineResponse, String> + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    spawn_engine_io(move || {
         let mut reader = BufReader::new(stdout);
         loop {
-            let mut response = match read_engine_response(&mut reader) {
+            let mut response = match read_response(&mut reader) {
                 Ok(EngineResponse::Json(response)) => response,
                 Ok(EngineResponse::Oversized { id, bytes }) => {
                     if deliver_oversized_failure(&pending, engine_pid, id, bytes) {
@@ -454,13 +548,22 @@ fn spawn_engine_reader_thread(
             }
         }
         fail_pending(&pending, &broken);
-    });
+    })
+}
+
+fn spawn_engine_io(run: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    // 请求日志继承启动引擎时的订阅者与操作上下文，不依赖线程的缺省订阅者。
+    let dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    std::thread::spawn(move || {
+        tracing::dispatcher::with_default(&dispatcher, || span.in_scope(run))
+    })
 }
 
 /// 超限响应的失败终态交付：能按 id 定位在途请求时按 response_too_large
 /// 交付并返回 true（继续读下一行）；无法定位时返回 false，由调用方按
 /// 通信断裂退出读循环。
-fn deliver_oversized_failure(
+pub(super) fn deliver_oversized_failure(
     pending: &Pending,
     engine_pid: u32,
     id: Option<String>,
@@ -516,45 +619,80 @@ fn deliver_oversized_failure(
 /// 升级期间旧截图服务可能仍持有独占引擎。不能接管未知 stdio，也不能另开副本。
 fn reject_existing_engine() -> Result<(), String> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
     };
-    // SAFETY: 只读获取进程目录快照，不访问进程内容。
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    scan_session_processes(
+        &ProcessCatalog {
+            snapshot: CreateToolhelp32Snapshot,
+            current_pid: GetCurrentProcessId,
+            query_session: ProcessIdToSessionId,
+            first: Process32FirstW,
+            next: Process32NextW,
+        },
+        // SAFETY: 只接管成功创建的独占句柄。
+        |snapshot| unsafe { OwnedHandle::from_raw_handle(snapshot.cast()) },
+    )
+}
+
+type ReadProcessEntry = unsafe extern "system" fn(HANDLE, *mut PROCESSENTRY32W) -> i32;
+
+struct ProcessCatalog {
+    snapshot: unsafe extern "system" fn(u32, u32) -> HANDLE,
+    current_pid: unsafe extern "system" fn() -> u32,
+    query_session: unsafe extern "system" fn(u32, *mut u32) -> i32,
+    first: ReadProcessEntry,
+    next: ReadProcessEntry,
+}
+
+fn scan_session_processes<S>(
+    catalog: &ProcessCatalog,
+    own_snapshot: impl FnOnce(HANDLE) -> S,
+) -> Result<(), String> {
+    // SAFETY: 只读获取进程快照，不访问进程内容。
+    let snapshot = unsafe { (catalog.snapshot)(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err("无法检查已有 Xberg 进程，未启动新引擎".into());
     }
-    // SAFETY: 快照句柄所有权转移给 File，析构仅调用 CloseHandle。
-    let snapshot = unsafe { File::from_raw_handle(snapshot.cast()) };
+    let _snapshot_owner = own_snapshot(snapshot);
     // SAFETY: PROCESSENTRY32W 是 C POD 结构，dwSize 按 API 要求填写。
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = u32::try_from(std::mem::size_of_val(&entry)).map_err(|e| e.to_string())?;
     let mut session = 0;
-    // SAFETY: 有效进程 ID 与可写的 session 指针。
-    let pid = unsafe { GetCurrentProcessId() };
-    // SAFETY: session 是有效输出指针，pid 是当前进程。
-    if unsafe { ProcessIdToSessionId(pid, &raw mut session) } == 0 {
+    // SAFETY: 当前进程 ID 和可写的 session 输出参数。
+    if unsafe { (catalog.query_session)((catalog.current_pid)(), &raw mut session) } == 0 {
         return Err("无法确认当前登录会话".into());
     }
-    // SAFETY: 有效快照与已初始化长度的输出结构。
-    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle().cast(), &raw mut entry) };
+    // SAFETY: 有效快照及填写了 dwSize 的输出结构。
+    let mut found = unsafe { (catalog.first)(snapshot, &raw mut entry) };
     while found != 0 {
-        let length = entry
-            .szExeFile
-            .iter()
-            .position(|c| *c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        if String::from_utf16_lossy(&entry.szExeFile[..length]).eq_ignore_ascii_case("xberg.exe") {
+        reject_session_engine(entry.th32ProcessID, &entry.szExeFile, session, |pid| {
             let mut other_session = u32::MAX;
-            // SAFETY: 快照提供的进程 ID，输出指针有效；已退出进程的查询允许失败。
-            if unsafe { ProcessIdToSessionId(entry.th32ProcessID, &raw mut other_session) } != 0
-                && other_session == session
-            {
-                return Err(format!("当前会话已有 Xberg（PID {}），无法接管其通信；请先结束旧实例。未启动第二个引擎", entry.th32ProcessID));
-            }
-        }
+            // SAFETY: 快照提供进程 ID，输出指针有效；已退出进程的查询允许失败。
+            (unsafe { (catalog.query_session)(pid, &raw mut other_session) } != 0)
+                .then_some(other_session)
+        })?;
         // SAFETY: 同一有效快照及输出结构，逐项只读枚举。
-        found = unsafe { Process32NextW(snapshot.as_raw_handle().cast(), &raw mut entry) };
+        found = unsafe { (catalog.next)(snapshot, &raw mut entry) };
+    }
+    Ok(())
+}
+
+fn reject_session_engine(
+    pid: u32,
+    executable: &[u16],
+    session: u32,
+    session_of: impl FnOnce(u32) -> Option<u32>,
+) -> Result<(), String> {
+    let length = executable
+        .iter()
+        .position(|c| *c == 0)
+        .unwrap_or(executable.len());
+    if String::from_utf16_lossy(&executable[..length]).eq_ignore_ascii_case("xberg.exe")
+        && session_of(pid) == Some(session)
+    {
+        return Err(format!(
+            "当前会话已有 Xberg（PID {pid}），无法接管其通信；请先结束旧实例。未启动第二个引擎"
+        ));
     }
     Ok(())
 }
@@ -635,78 +773,104 @@ fn prune_document_heavy_fields(value: &mut Value, depth: usize) {
 }
 
 // Job 只由代理拥有，GUI/截图服务退出不会关闭此句柄。
-struct Job(windows_sys::Win32::Foundation::HANDLE);
-// SAFETY: 句柄只在 Engine 的互斥锁内转移/访问；Drop 只执行一次 CloseHandle。
-unsafe impl Send for Job {}
-impl Job {
-    fn attach(child: &Child) -> Result<Self, String> {
-        use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        };
-        // SAFETY: 创建无继承的未命名 job，不传外部指针。
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            let error_code = std::io::Error::last_os_error().raw_os_error();
-            tracing::warn!(
-                event = "xberg_engine_job_failed",
-                stage = "job_create",
-                engine_pid = child.id(),
-                error_code,
-                "无法创建共享引擎进程组"
-            );
-            return Err("无法创建共享引擎进程组".into());
-        }
-        let job = Self(handle);
-        // SAFETY: C POD 结构允许全零初始化。
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: 有效 job 及同步读取的配置结构。
-        if unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                u32::try_from(std::mem::size_of_val(&limits)).map_err(|e| e.to_string())?,
-            )
-        } == 0
-        {
-            let error_code = std::io::Error::last_os_error().raw_os_error();
-            tracing::warn!(
-                event = "xberg_engine_job_failed",
-                stage = "job_configure",
-                engine_pid = child.id(),
-                error_code,
-                "无法配置共享引擎进程组"
-            );
-            return Err("无法配置共享引擎进程组".into());
-        }
-        // SAFETY: child 为当前代理创建的有效进程，job 由本代理持有。
-        if unsafe { AssignProcessToJobObject(handle, child.as_raw_handle().cast()) } == 0 {
-            let error_code = std::io::Error::last_os_error().raw_os_error();
-            tracing::warn!(
-                event = "xberg_engine_job_failed",
-                stage = "job_assign",
-                engine_pid = child.id(),
-                error_code,
-                "无法将共享引擎加入进程组"
-            );
-            return Err("无法将共享引擎加入进程组".into());
-        }
-        Ok(job)
-    }
-}
-impl Drop for Job {
-    fn drop(&mut self) {
-        /* SAFETY: 独占有效 job 句柄。 */
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
+fn attach_job(child: &Child) -> Result<OwnedHandle, String> {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+    };
+
+    bind_owned_job(
+        &JobApi {
+            create: CreateJobObjectW,
+            configure: SetInformationJobObject,
+            assign: AssignProcessToJobObject,
+        },
+        child.id(),
+        child.as_raw_handle().cast(),
+        // SAFETY: 只接管成功创建的独占句柄。
+        |handle| unsafe { OwnedHandle::from_raw_handle(handle.cast()) },
+        io::Error::last_os_error,
+    )
 }
 
-pub(super) fn kill_engine(engine: &mut Engine, reason: &'static str) -> std::io::Result<()> {
+struct JobApi {
+    create: unsafe extern "system" fn(*const SECURITY_ATTRIBUTES, *const u16) -> HANDLE,
+    configure:
+        unsafe extern "system" fn(HANDLE, JOBOBJECTINFOCLASS, *const std::ffi::c_void, u32) -> i32,
+    assign: unsafe extern "system" fn(HANDLE, HANDLE) -> i32,
+}
+
+fn bind_owned_job<J>(
+    api: &JobApi,
+    engine_pid: u32,
+    process: HANDLE,
+    own: impl FnOnce(HANDLE) -> J,
+    last_error: impl Fn() -> io::Error,
+) -> Result<J, String> {
+    use windows_sys::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    let failure = |stage: &'static str, message: &str, error: io::Error| -> String {
+        tracing::warn!(
+            event = "xberg_engine_job_failed",
+            stage,
+            engine_pid,
+            error_code = error.raw_os_error(),
+            "{message}"
+        );
+        message.into()
+    };
+    // SAFETY: 创建无继承的未命名 job，不传外部指针。
+    let handle = unsafe { (api.create)(std::ptr::null(), std::ptr::null()) };
+    if handle.is_null() {
+        return Err(failure(
+            "job_create",
+            "无法创建共享引擎进程组",
+            last_error(),
+        ));
+    }
+    let job = own(handle);
+    // SAFETY: C POD 结构允许全零初始化，不启用其他限制。
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = u32::try_from(std::mem::size_of_val(&limits)).map_err(|error| {
+        failure(
+            "job_configure",
+            "无法配置共享引擎进程组",
+            io::Error::other(error),
+        )
+    })?;
+    // SAFETY: 有效 job 及同步读取的配置结构。
+    if unsafe {
+        (api.configure)(
+            handle,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size,
+        )
+    } == 0
+    {
+        return Err(failure(
+            "job_configure",
+            "无法配置共享引擎进程组",
+            last_error(),
+        ));
+    }
+    // SAFETY: process 为调用方当前持有的子进程，且 job 仍由本作用域持有。
+    if unsafe { (api.assign)(handle, process) } == 0 {
+        return Err(failure(
+            "job_assign",
+            "无法将共享引擎加入进程组",
+            last_error(),
+        ));
+    }
+    Ok(job)
+}
+
+pub(super) fn kill_engine<P: EngineProcess>(
+    engine: &mut Engine<P>,
+    reason: &'static str,
+) -> io::Result<()> {
     let _entered = engine.lifecycle_span.enter();
     tracing::info!(
         event = "xberg_engine_terminate_started",
@@ -730,10 +894,10 @@ pub(super) fn kill_engine(engine: &mut Engine, reason: &'static str) -> std::io:
     result
 }
 
-pub(super) fn wait_engine(
-    engine: &mut Engine,
+pub(super) fn wait_engine<P: EngineProcess>(
+    engine: &mut Engine<P>,
     reason: &'static str,
-) -> std::io::Result<std::process::ExitStatus> {
+) -> io::Result<ExitStatus> {
     let result = engine.child.wait();
     match &result {
         Ok(status) => log_engine_exit(engine, *status, reason),
@@ -752,9 +916,9 @@ pub(super) fn wait_engine(
     result
 }
 
-pub(super) fn log_engine_exit(
-    engine: &Engine,
-    status: std::process::ExitStatus,
+pub(super) fn log_engine_exit<P: EngineProcess>(
+    engine: &Engine<P>,
+    status: ExitStatus,
     reason: &'static str,
 ) {
     let _entered = engine.lifecycle_span.enter();
@@ -766,8 +930,8 @@ pub(super) fn log_engine_exit(
 }
 
 /// 调用方持有唯一引擎槽锁；成功回收之前绝不清空槽或启动替代进程。
-pub(super) fn stop_owned_engine(
-    slot: &mut Option<Engine>,
+pub(super) fn stop_owned_engine<P: EngineProcess>(
+    slot: &mut Option<Engine<P>>,
     reason: &'static str,
 ) -> Result<(), String> {
     if let Some(current) = slot.as_mut() {
@@ -793,6 +957,24 @@ pub(super) fn activate_runtime(
     slot: &mut Option<Engine>,
     root: &Path,
     preserve_media: bool,
+) -> Result<Value, String> {
+    activate_runtime_with(
+        slot,
+        root,
+        preserve_media,
+        QUERY_TIMEOUT,
+        Engine::spawn,
+        xberg_settings::save_bundled_directory,
+    )
+}
+
+pub(super) fn activate_runtime_with<P: EngineProcess>(
+    slot: &mut Option<Engine<P>>,
+    root: &Path,
+    preserve_media: bool,
+    query_timeout: Duration,
+    mut spawn: impl FnMut(&Path) -> Result<Engine<P>, String>,
+    save: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<Value, String> {
     if let Some(current) = slot.as_ref() {
         if current
@@ -831,17 +1013,17 @@ pub(super) fn activate_runtime(
         stop_owned_engine(slot, "bundled_activation")?;
     }
     let result: Result<Value, String> = (|| {
-        if slot.is_none() {
-            *slot = Some(Engine::spawn(root)?);
-        }
-        let current = slot.as_ref().ok_or("随包共享引擎初始化失败")?;
+        let current = match slot {
+            Some(current) => current,
+            None => slot.insert(spawn(root)?),
+        };
         let capabilities = current
             .submit(json!({
                 "id": logging::new_operation_id(),
                 "command":"capabilities",
-                "timeout_ms": u64::try_from(QUERY_TIMEOUT.as_millis()).unwrap_or(u64::MAX)
+                "timeout_ms": u64::try_from(query_timeout.as_millis()).unwrap_or(u64::MAX)
             }))?
-            .recv_timeout(QUERY_TIMEOUT)
+            .recv_timeout(query_timeout)
             .map_err(|error| format!("随包 Xberg 能力握手失败：{error}"))?;
         let capabilities = super::checked(capabilities)?;
         for command in ["extract", "ocr_snapshot"] {
@@ -851,7 +1033,7 @@ pub(super) fn activate_runtime(
             super::validate_assets(root, "media")?;
             super::validate_capabilities(&capabilities, "transcribe")?;
         }
-        xberg_settings::save_bundled_directory(root)?;
+        save(root)?;
         Ok(json!({"ok":true,"jchtools_xberg_pid":current.child.id()}))
     })();
     if let Err(error) = result {
@@ -860,7 +1042,7 @@ pub(super) fn activate_runtime(
             .map_err(|rollback| format!("{error}；回收迁移目标失败：{rollback}；原配置未更改"))?;
         if let Some(previous) = previous {
             *slot =
-                Some(Engine::spawn(&previous).map_err(|restore| {
+                Some(spawn(&previous).map_err(|restore| {
                     format!("{error}；原配置保留，但旧引擎恢复失败：{restore}")
                 })?);
         }
@@ -868,3 +1050,7 @@ pub(super) fn activate_runtime(
     }
     result
 }
+
+#[cfg(test)]
+#[path = "engine/tests.rs"]
+pub(super) mod tests;

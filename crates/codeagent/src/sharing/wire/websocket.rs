@@ -8,6 +8,10 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+#[path = "websocket_tests.rs"]
+mod tests;
+
 pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 8 * 1024 * 1024 + 64 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
@@ -18,6 +22,50 @@ const PING: u8 = 9;
 const PONG: u8 = 10;
 
 type WireResult<T> = Result<T, Fault>;
+
+/// WS 与 HTTP 共用的连接抽象：生产实现为 TcpStream，测试实现为内存双端流。
+pub(crate) trait ConnStream: Read + Write {
+    fn prepare(&mut self) -> WireResult<()>;
+    fn shutdown_both(&mut self);
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+    fn shutdown_write(&mut self) -> io::Result<()>;
+    fn clone_stream(&self) -> io::Result<Self>
+    where
+        Self: Sized;
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+impl ConnStream for TcpStream {
+    fn prepare(&mut self) -> WireResult<()> {
+        self.set_nonblocking(true).map_err(|_| Fault::Offline)?;
+        self.set_nodelay(true).map_err(|_| Fault::Offline)
+    }
+
+    fn shutdown_both(&mut self) {
+        let _ = self.shutdown(Shutdown::Both);
+    }
+
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
+
+    fn shutdown_write(&mut self) -> io::Result<()> {
+        self.shutdown(Shutdown::Write)
+    }
+
+    fn clone_stream(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        TcpStream::peek(self, buf)
+    }
+}
 
 pub(super) fn random(bytes: &mut [u8]) -> WireResult<()> {
     rand::SecureRandom::fill(&rand::SystemRandom::new(), bytes).map_err(|_| Fault::Offline)
@@ -68,10 +116,10 @@ fn catalog_header(enabled: bool) -> &'static str {
     }
 }
 
-pub(super) fn server(
-    mut socket: TcpStream,
+pub(super) fn server<S: ConnStream>(
+    mut socket: S,
     headers: &[httparse::Header<'_>],
-) -> WireResult<WebSocket> {
+) -> WireResult<WebSocket<S>> {
     let key = header(headers, "Sec-WebSocket-Key")
         .filter(|value| STANDARD.decode(value).is_ok_and(|bytes| bytes.len() == 16));
     let Some(key) = key
@@ -88,7 +136,7 @@ pub(super) fn server(
     WebSocket::new(socket, false, catalogs)
 }
 
-pub(super) fn read_headers(socket: &mut TcpStream, deadline: Instant) -> WireResult<Vec<u8>> {
+pub(super) fn read_headers<S: Read>(socket: &mut S, deadline: Instant) -> WireResult<Vec<u8>> {
     let mut bytes = Vec::new();
     while bytes.len() < MAX_HEADERS && Instant::now() < deadline {
         let mut byte = [0];
@@ -114,12 +162,12 @@ pub(super) fn read_login(headers: &[httparse::Header<'_>]) -> String {
         .unwrap_or_default()
 }
 
-pub(super) fn client(
-    mut socket: TcpStream,
+pub(super) fn client<S: ConnStream>(
+    mut socket: S,
     authority: &str,
     login: &str,
     catalogs: bool,
-) -> WireResult<WebSocket> {
+) -> WireResult<WebSocket<S>> {
     let extra = if super::super::login::valid(login) {
         format!("{LOGIN_HEADER}: {}\r\n", STANDARD.encode(login))
     } else {
@@ -249,8 +297,8 @@ pub(super) enum Packet<T> {
     Ping(Vec<u8>),
 }
 
-pub(super) struct WebSocket {
-    socket: TcpStream,
+pub(super) struct WebSocket<S: ConnStream> {
+    socket: S,
     client: bool,
     catalogs: bool,
     incoming: Incoming,
@@ -259,10 +307,9 @@ pub(super) struct WebSocket {
     writing_since: Instant,
 }
 
-impl WebSocket {
-    fn new(socket: TcpStream, client: bool, catalogs: bool) -> WireResult<Self> {
-        socket.set_nonblocking(true).map_err(|_| Fault::Offline)?;
-        socket.set_nodelay(true).map_err(|_| Fault::Offline)?;
+impl<S: ConnStream> WebSocket<S> {
+    fn new(mut socket: S, client: bool, catalogs: bool) -> WireResult<Self> {
+        socket.prepare()?;
         Ok(Self {
             socket,
             client,
@@ -283,11 +330,15 @@ impl WebSocket {
     }
 
     pub(super) fn flush(&mut self) -> WireResult<bool> {
+        self.flush_with(Write::write)
+    }
+
+    fn flush_with(&mut self, write: impl FnOnce(&mut S, &[u8]) -> io::Result<usize>) -> WireResult<bool> {
         if self.ready() {
             return Ok(false);
         }
         // TCP 写满时让出本轮，接收方向仍可以继续处理其他任务。
-        match self.socket.write(&self.pending[self.written..]) {
+        match write(&mut self.socket, &self.pending[self.written..]) {
             Ok(0) => Err(Fault::Offline),
             Ok(count) => {
                 self.written += count;
@@ -369,7 +420,7 @@ impl WebSocket {
             let _ = self.control(CLOSE, &1000u16.to_be_bytes());
             let _ = self.flush();
         }
-        let _ = self.socket.shutdown(Shutdown::Both);
+        self.socket.shutdown_both();
     }
 
     pub(super) fn recv<T: DeserializeOwned>(&mut self) -> WireResult<Option<Packet<T>>> {
@@ -444,7 +495,7 @@ impl WebSocket {
     }
 }
 
-fn read(socket: &mut TcpStream, dst: &mut [u8]) -> WireResult<usize> {
+fn read<S: Read>(socket: &mut S, dst: &mut [u8]) -> WireResult<usize> {
     match socket.read(dst) {
         Ok(0) => Err(Fault::Offline),
         Ok(count) => Ok(count),

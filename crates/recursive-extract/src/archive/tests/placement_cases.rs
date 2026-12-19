@@ -1,5 +1,54 @@
 use super::*;
 
+#[test]
+fn parent_creation_rechecks_occupancy_after_planning() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("parent");
+    let mut planned = DestinationParents::default();
+    planned.validate(temp.path(), &parent).unwrap();
+    fs::write(&parent, b"user file").unwrap();
+    let error = planned.ensure(temp.path(), &parent).unwrap_err();
+    assert!(error.to_string().contains("普通目录"), "{error:#}");
+    assert_eq!(fs::read(&parent).unwrap(), b"user file");
+}
+
+#[cfg(windows)]
+#[test]
+fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("data");
+    let hidden = root.join("hidden");
+    let system = root.join("system");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::create_dir(&system).unwrap();
+    for (path, attrs) in [
+        (&root, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
+        (&hidden, FILE_ATTRIBUTE_HIDDEN),
+        (&system, FILE_ATTRIBUTE_SYSTEM),
+    ] {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: wide is a NUL-terminated path to a directory under the test's temporary root.
+        assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), attrs) }, 0);
+    }
+    let mut config = Config {
+        include_hidden: false,
+        include_system: false,
+        ..Config::default()
+    };
+    let mut git = GitBoundaries::default();
+    assert!(excluded_destination(&root, &hidden.join("out.txt"), &config, &mut git).unwrap());
+    assert!(excluded_destination(&root, &system.join("out.txt"), &config, &mut git).unwrap());
+    assert!(!excluded_destination(&root, &root.join("out.txt"), &config, &mut git).unwrap());
+    config.include_hidden = true;
+    assert!(!excluded_destination(&root, &hidden.join("out.txt"), &config, &mut git).unwrap());
+    assert!(excluded_destination(&root, &system.join("out.txt"), &config, &mut git).unwrap());
+}
+
 // 覆盖 X-04/X-10：改名目录不能占用同包另一个目录的原名，避免嵌套卷族混合。
 #[test]
     #[rustfmt::skip]

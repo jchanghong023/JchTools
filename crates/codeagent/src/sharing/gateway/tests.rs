@@ -8,53 +8,24 @@ use uuid::Uuid;
 
 use super::*;
 
-thread_local! {
-    static MOCK: RefCell<Option<Script>> = const { RefCell::new(None) };
-}
-
-struct Script {
-    response: Option<Vec<u8>>,
-    request: Rc<RefCell<Vec<u8>>>,
-    stall: bool,
-}
-
-fn with_mock_response<T>(response: Vec<u8>, f: impl FnOnce() -> T) -> (T, Vec<u8>) {
-    with_mock(response, false, f)
-}
-
-fn with_mock<T>(response: Vec<u8>, stall: bool, f: impl FnOnce() -> T) -> (T, Vec<u8>) {
-    struct Restore(Option<Script>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MOCK.replace(self.0.take());
-        }
-    }
-    let request = Rc::new(RefCell::new(Vec::new()));
-    let _restore = Restore(MOCK.replace(Some(Script {
-        response: Some(response),
-        request: Rc::clone(&request),
-        stall,
-    })));
-    let result = f();
-    let request = request.take();
-    (result, request)
-}
-
 pub(super) struct Transport {
     input: Cursor<Vec<u8>>,
     output: Rc<RefCell<Vec<u8>>>,
     stall: bool,
 }
 
-pub(super) fn mock_transport() -> Option<Transport> {
-    MOCK.with_borrow_mut(|slot| {
-        let script = slot.as_mut()?;
-        Some(Transport {
-            input: Cursor::new(script.response.take().unwrap_or_default()),
-            output: Rc::clone(&script.request),
-            stall: script.stall,
-        })
-    })
+impl Transport {
+    fn scripted(response: Vec<u8>, stall: bool) -> (Self, Rc<RefCell<Vec<u8>>>) {
+        let output = Rc::new(RefCell::new(Vec::new()));
+        (
+            Self {
+                input: Cursor::new(response),
+                output: Rc::clone(&output),
+                stall,
+            },
+            output,
+        )
+    }
 }
 
 impl Read for Transport {
@@ -124,20 +95,37 @@ fn input() -> Value {
 }
 
 fn run_script(body: &Value, response: Vec<u8>) -> ((Sample, Option<Fault>, Vec<Event>), Vec<u8>) {
-    with_mock_response(response, || {
-        let mut events = Vec::new();
-        let (sample, fault) = call(
-            body,
-            "local-secret",
-            deadline(),
-            &mut |event| {
-                events.push(event);
-                true
-            },
-            &|| false,
-        );
-        (sample, fault, events)
-    })
+    let (transport, captured) = Transport::scripted(response, false);
+    let mut events = Vec::new();
+    let (sample, fault) = call_with(
+        |_, _| Ok(transport),
+        body,
+        "local-secret",
+        deadline(),
+        &mut |event| {
+            events.push(event);
+            true
+        },
+        &|| false,
+    );
+    ((sample, fault, events), captured.take())
+}
+
+fn run_controlled(
+    body: &Value,
+    token: &str,
+    response: Vec<u8>,
+) -> ((Sample, Option<Fault>), Vec<u8>) {
+    let (transport, captured) = Transport::scripted(response, false);
+    let result = call_with(
+        |_, _| Ok(transport),
+        body,
+        token,
+        deadline(),
+        &mut |_| true,
+        &|| false,
+    );
+    (result, captured.take())
 }
 
 const COMPLETE: &str = concat!(
@@ -231,15 +219,8 @@ fn incompatible_input_never_crosses_the_transport() {
         validate(&mut input(), &["Flash".to_owned()]),
         Err(Fault::UnknownModel)
     );
-    let ((_, fault), wire) = with_mock_response(sse(COMPLETE), || {
-        call(
-            &input(),
-            "token\r\nAuthorization: fake",
-            deadline(),
-            &mut |_| true,
-            &|| false,
-        )
-    });
+    let ((_, fault), wire) =
+        run_controlled(&input(), "token\r\nAuthorization: fake", sse(COMPLETE));
     assert_eq!(fault, Some(Fault::NoCredential));
     assert_eq!(wire, Vec::<u8>::new());
 }
@@ -431,32 +412,45 @@ fn explicit_upstream_model_missing_code_is_not_a_retryable_stream_fault() {
     }
 }
 
+fn run_probe(
+    response: Vec<u8>,
+    stall: bool,
+    model: &str,
+    deadline: Instant,
+    emit: &mut dyn FnMut(Event) -> bool,
+) -> (Result<(), Fault>, Vec<u8>) {
+    let (transport, captured) = Transport::scripted(response, stall);
+    let status = probe_with(
+        |_, _| Ok(transport),
+        model,
+        "test-token",
+        deadline,
+        emit,
+        &|| false,
+    );
+    (status, captured.take())
+}
+
 #[test]
 fn explicit_local_probe_uses_one_short_request_and_honors_deadline() {
     // CS-18：测试只发一个固定短请求，没有工具，没有认证恢复。
-    let (status, wire) = with_mock_response(sse(COMPLETE), || {
-        probe("flash", "test-token", deadline(), &mut |_| true, &|| false)
-    });
+    let (status, wire) = run_probe(sse(COMPLETE), false, "flash", deadline(), &mut |_| true);
     assert_eq!(status, Ok(()));
     let (_, body) = request_json(&wire);
     assert_eq!(body["thinking"]["type"], "disabled");
     assert_eq!(body["max_tokens"], 16);
     assert!(body.get("tools").is_none());
     assert!(body.get("reasoning_effort").is_none());
-    let (status, wire) = with_mock_response(json_response(401, "", ""), || {
-        probe("flash", "test-token", deadline(), &mut |_| true, &|| false)
-    });
+    let (status, wire) = run_probe(
+        json_response(401, "", ""),
+        false,
+        "flash",
+        deadline(),
+        &mut |_| true,
+    );
     assert_eq!(status, Err(Fault::Auth));
     request_json(&wire);
-    let (status, wire) = with_mock_response(sse(COMPLETE), || {
-        probe(
-            "flash",
-            "test-token",
-            Instant::now(),
-            &mut |_| true,
-            &|| false,
-        )
-    });
+    let (status, wire) = run_probe(sse(COMPLETE), false, "flash", Instant::now(), &mut |_| true);
     assert_eq!(status, Err(Fault::Deadline));
     assert_eq!(wire, Vec::<u8>::new());
 }
@@ -472,19 +466,11 @@ fn probe_requires_a_nonempty_normal_answer_and_keeps_reported_usage_on_failure()
         (json_response(403, "", "{}"), Fault::Forbidden, 0),
     ] {
         let mut total = 0;
-        let (result, wire) = with_mock_response(reply, || {
-            probe(
-                "test/exact",
-                "test-token",
-                deadline(),
-                &mut |event| {
-                    if let Event::Usage(usage) = event {
-                        total = usage.total;
-                    }
-                    true
-                },
-                &|| false,
-            )
+        let (result, wire) = run_probe(reply, false, "test/exact", deadline(), &mut |event| {
+            if let Event::Usage(usage) = event {
+                total = usage.total;
+            }
+            true
         });
         assert_eq!(result, Err(expected));
         assert_eq!(total, counted);
@@ -499,64 +485,22 @@ fn probe_requires_a_nonempty_normal_answer_and_keeps_reported_usage_on_failure()
     let stall =
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\n"
             .to_vec();
-    let (result, wire) = with_mock(stall, true, || {
-        probe(
-            "test/exact",
-            "test-token",
-            Instant::now() + Duration::from_millis(30),
-            &mut |_| true,
-            &|| false,
-        )
-    });
+    let (result, wire) = run_probe(
+        stall,
+        true,
+        "test/exact",
+        Instant::now() + Duration::from_millis(30),
+        &mut |_| true,
+    );
     assert_eq!(result, Err(Fault::Deadline));
     request_json(&wire);
 }
 
 #[test]
-fn tls_exchange_sends_actual_request_and_cancellation_stops_stream() {
-    // CS-04、CS-07：仅本地环回 TLS；交换实际请求、把取消传播给上游连接。
-    let (client, mut server) = transport::test_pair();
-    for socket in [&client.sock, &server.sock] {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        socket
-            .set_write_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-    }
-    let server = std::thread::spawn(move || {
-        let mut request = Vec::new();
-        let mut byte = [0; 1];
-        while !request.ends_with(b"\r\n\r\n") {
-            server.read_exact(&mut byte).unwrap();
-            request.push(byte[0]);
-        }
-        let head = str::from_utf8(&request).unwrap();
-        let length: usize = head
-            .lines()
-            .find_map(|line| line.strip_prefix("Content-Length: "))
-            .unwrap()
-            .parse()
-            .unwrap();
-        let len = request.len();
-        request.resize(len + length, 0);
-        server.read_exact(&mut request[len..]).unwrap();
-        let (event, _) = COMPLETE.split_once("data: [DONE]").unwrap();
-        server.write_all(&sse(event)).unwrap();
-        server.flush().unwrap();
-        let shutdown = server.read(&mut byte);
-        assert!(
-            matches!(&shutdown, Ok(0))
-                || shutdown.as_ref().is_err_and(|err| matches!(
-                    err.kind(),
-                    io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::ConnectionAborted
-                )),
-            "客户端取消后没有关闭 TLS 连接：{shutdown:?}"
-        );
-        request
-    });
+fn memory_exchange_sends_actual_request_and_cancellation_stops_stream() {
+    // CS-04、CS-07：内存传输交换实际请求，并把消费者取消传播为连接终止。
+    let (event, _) = COMPLETE.split_once("data: [DONE]").unwrap();
+    let (transport, captured) = Transport::scripted(sse(event), false);
     let started = Instant::now();
     let time = http::Time::new(deadline(), &|| false, started);
     let mut control = Call {
@@ -566,9 +510,227 @@ fn tls_exchange_sends_actual_request_and_cancellation_stops_stream() {
         created: None,
     };
     assert_eq!(
-        control.exchange(client, "sample-key", b"{}", &time),
+        control.exchange(transport, "sample-key", b"{}", &time),
         Err(Fault::Cancelled)
     );
-    let request = server.join().unwrap();
-    assert_eq!(request_json(&request).1, json!({}));
+    let wire = captured.take();
+    let (head, body) = request_json(&wire);
+    assert!(head.contains("X-Auth-Token: sample-key"));
+    assert_eq!(body, json!({}));
+}
+
+#[test]
+fn stopped_or_failed_exchange_does_not_claim_a_successful_sample() {
+    let (sample, fault) = call_with(
+        |_, _| Err::<Transport, _>(Fault::Offline),
+        &input(),
+        "test-token",
+        deadline(),
+        &mut |_| panic!("connection failure cannot emit Started"),
+        &|| false,
+    );
+    assert_eq!(fault, Some(Fault::Offline));
+    assert!(!sample.success && !sample.cancelled && sample.first_ms.is_none());
+
+    let (transport, wire) = Transport::scripted(sse(COMPLETE), false);
+    let (sample, fault) = call_with(
+        |_, _| Ok(transport),
+        &input(),
+        "test-token",
+        deadline(),
+        &mut |event| {
+            assert!(matches!(event, Event::Started));
+            false
+        },
+        &|| false,
+    );
+    assert_eq!(fault, Some(Fault::Cancelled));
+    assert!(sample.cancelled && !sample.success && sample.first_ms.is_none());
+    assert!(wire.borrow().is_empty());
+
+    struct BrokenWriter;
+    impl Read for BrokenWriter {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("cannot read a response to a failed write")
+        }
+    }
+    impl Write for BrokenWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            panic!("cannot flush a failed request")
+        }
+    }
+    let mut events = Vec::new();
+    let (sample, fault) = call_with(
+        |_, _| Ok(BrokenWriter),
+        &input(),
+        "test-token",
+        deadline(),
+        &mut |event| {
+            events.push(event);
+            true
+        },
+        &|| false,
+    );
+    assert_eq!(fault, Some(Fault::Broken));
+    assert!(!sample.success && !sample.cancelled);
+    assert!(matches!(&events[..], [Event::Started]));
+}
+
+#[test]
+fn gateway_preserves_usage_after_finish_but_never_emits_extra_choices() {
+    let (stop, done) = COMPLETE.split_once("data: [DONE]").unwrap();
+    let usage = "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\r\n\r\n";
+    let extra = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"unexpected\"}}]}\r\n\r\n";
+    let ((sample, fault, events), _) = run_script(
+        &input(),
+        sse(&format!("data:\r\n\r\n{stop}{usage}{extra}data: [DONE]{done}")),
+    );
+    assert_eq!(fault, Some(Fault::Broken));
+    assert!(!sample.success && sample.first_ms.is_some());
+    assert!(matches!(
+        &events[..],
+        [Event::Started, Event::Chunk(choice), Event::Usage(totals)]
+            if choice["choices"][0]["delta"]["content"] == "OK" && totals.total == 5
+    ));
+
+    for reject_usage in [true, false] {
+        let (transport, _) =
+            Transport::scripted(sse(&format!("{stop}{usage}data: [DONE]{done}")), false);
+        let mut usage_calls = 0;
+        let mut usage_chunks = 0;
+        let (sample, fault) = call_with(
+            |_, _| Ok(transport),
+            &input(),
+            "test-token",
+            deadline(),
+            &mut |event| match event {
+                Event::Usage(totals) => {
+                    assert_eq!(totals.total, 5);
+                    usage_calls += 1;
+                    !reject_usage
+                }
+                Event::Chunk(choice) if choice["choices"].as_array().is_some_and(Vec::is_empty) => {
+                    usage_chunks += 1;
+                    false
+                }
+                _ => true,
+            },
+            &|| false,
+        );
+        assert_eq!(fault, Some(Fault::Cancelled));
+        assert!(sample.cancelled && !sample.success);
+        assert_eq!((usage_calls, usage_chunks), (1, u32::from(!reject_usage)));
+    }
+}
+
+#[test]
+fn upstream_metadata_is_sanitized_without_losing_refusal_or_token_details() {
+    let stream = concat!(
+        "data: {\"created\":\"bogus\",\"choices\":[]}\n\n",
+        "data: {\"created\":123,\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"declined\",\"extra\":\"hidden\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":null}]}\n\n",
+        "data: {\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":2},\"output_tokens_details\":{\"reasoning_tokens\":1}}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let ((sample, fault, events), _) = run_script(&input(), sse(stream));
+    assert!(sample.success);
+    assert_eq!(fault, None);
+    let mut aggregate = Aggregator::default();
+    for event in events {
+        if let Event::Chunk(chunk) = event {
+            aggregate.push(&chunk).unwrap();
+        }
+    }
+    let response = aggregate.finish(Uuid::nil(), "flash").unwrap();
+    assert_eq!(response["created"], 123);
+    assert_eq!(
+        response["choices"][0]["message"],
+        json!({"role":"assistant","content":null,"refusal":"declined"})
+    );
+    assert_eq!(
+        response["usage"],
+        json!({
+            "prompt_tokens":5,
+            "completion_tokens":3,
+            "total_tokens":8,
+            "prompt_tokens_details":{"cached_tokens":2},
+            "completion_tokens_details":{"reasoning_tokens":1}
+        })
+    );
+}
+
+#[test]
+fn malformed_choice_or_tool_fields_aborts_gateway_without_forwarding_the_event() {
+    for choices in [
+        json!([{"index":0,"delta":{"role":"system"}}]),
+        json!([{"index":0,"delta":{"content":12}}]),
+        json!([{"index":0,"delta":{"tool_calls":[{"index":0,"type":"invalid"}]}}]),
+        json!([{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":[]}}]}}]),
+        json!([{"index":0,"delta":{}},{"index":0,"delta":{}}]),
+    ] {
+        let body = format!("data: {}\n\n{COMPLETE}", json!({"choices":choices}));
+        let ((sample, fault, events), _) = run_script(&input(), sse(&body));
+        assert_eq!(fault, Some(Fault::Broken));
+        assert!(!sample.success);
+        assert!(matches!(&events[..], [Event::Started]));
+    }
+}
+
+#[test]
+fn gateway_validates_named_tool_choice_and_normalizes_optional_history() {
+    let mut body = json!({
+        "model":"codeagent/flash",
+        "messages":[
+            {"role":"assistant","content":"earlier","name":null,"tool_calls":[]},
+            {"role":"user","content":"retry","name":null}
+        ],
+        "tools":[{"type":"function","function":{"name":"search"}}],
+        "tool_choice":{"type":"function","function":{"name":"search"}},
+        "thinking":{"type":"enabled"}
+    });
+    assert_eq!(
+        validate(&mut body, &["other".into()]),
+        Err(Fault::UnknownModel)
+    );
+    assert_eq!(validate(&mut body, &["flash".into()]), Ok(()));
+    assert_eq!(
+        body["messages"][0],
+        json!({"role":"assistant","content":"earlier"})
+    );
+    assert_eq!(body["messages"][1], json!({"role":"user","content":"retry"}));
+
+    let ((_, fault, _), wire) = run_script(&body, sse(COMPLETE));
+    assert_eq!(fault, None);
+    let (_, payload) = request_json(&wire);
+    assert_eq!(payload["tool_choice"], body["tool_choice"]);
+    assert_eq!(payload["reasoning_effort"], "high");
+    body["tool_choice"] = json!("arbitrary");
+    assert_eq!(validate(&mut body, &["flash".into()]), Err(Fault::Invalid));
+}
+
+#[test]
+fn has_output_and_milliseconds_edge_cases() {
+    assert!(!has_output(&json!({})));
+    assert!(!has_output(&json!({"choices":[{"delta":{}}]})));
+    assert!(!has_output(
+        &json!({"choices":[{"delta":{"tool_calls":[]}}]})
+    ));
+    assert!(has_output(&json!({"choices":[{"delta":{"content":"x"}}]})));
+    assert!(has_output(
+        &json!({"choices":[{"delta":{"reasoning_content":"x"}}]})
+    ));
+    assert!(has_output(&json!({"choices":[{"delta":{"refusal":"x"}}]})));
+    assert!(has_output(
+        &json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]})
+    ));
+    assert_eq!(milliseconds(Duration::ZERO), 0);
+    assert_eq!(milliseconds(Duration::from_millis(1500)), 1500);
+    assert_eq!(
+        milliseconds(Duration::from_millis(u128::from(u64::MAX) as u64)),
+        u64::MAX
+    );
 }

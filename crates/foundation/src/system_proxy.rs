@@ -170,10 +170,19 @@ impl SystemProxy {
 /// （P-07：仅支持 Windows，此分支只服务本地编译）。
 #[cfg(windows)]
 pub fn read() -> SystemProxy {
+    read_values(windows_sys::Win32::System::Registry::RegGetValueW)
+}
+
+#[cfg(windows)]
+use crate::RegistryQuery;
+
+#[cfg(windows)]
+fn read_values(query: RegistryQuery) -> SystemProxy {
     let _scope = crate::logging::operation_span("system_proxy", "read").entered();
-    let enable = read_registry_dword("ProxyEnable").unwrap_or(0);
-    let server = read_registry_string("ProxyServer");
-    let override_list = read_registry_string("ProxyOverride");
+    let path = wide_null(INTERNET_KEY);
+    let enable = read_registry_dword(query, &path, "ProxyEnable").unwrap_or(0);
+    let server = read_registry_string(query, &path, "ProxyServer");
+    let override_list = read_registry_string(query, &path, "ProxyOverride");
     let result =
         SystemProxy::from_registry_values(enable, server.as_deref(), override_list.as_deref());
     tracing::info!(
@@ -353,27 +362,26 @@ fn registry_scope(name: &str, kind: &str) -> tracing::span::EnteredSpan {
 }
 
 #[cfg(windows)]
-fn read_registry_dword(name: &str) -> Option<u32> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+fn read_registry_dword(query: RegistryQuery, path: &[u16], name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let _scope = registry_scope(name, "REG_DWORD");
     let started = std::time::Instant::now();
-    let path = wide_null(INTERNET_KEY);
-    let name = wide_null(name);
-    let mut value: u32 = 0;
-    let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(u32::MAX);
-    // SAFETY: path/name 都是以 NUL 结尾的 UTF-16 缓冲区；value/size 是配套的
-    // DWORD 输出缓冲区（RRF_RT_REG_DWORD 要求大小恰为 4），调用期间指针有效。
+    let key = wide_null(name);
+    let mut value = 0_u32;
+    let mut size = 4;
+    // SAFETY: key/path 均以 NUL 结尾；value 和 size 是有效的 DWORD 输出。
     let status = unsafe {
-        RegGetValueW(
+        query(
             HKEY_CURRENT_USER,
             path.as_ptr(),
-            name.as_ptr(),
+            key.as_ptr(),
             RRF_RT_REG_DWORD,
             std::ptr::null_mut(),
-            (&raw mut value).cast::<core::ffi::c_void>(),
+            (&raw mut value).cast(),
             &raw mut size,
         )
     };
+    let status = checked_read_size(status, size == 4);
     let result = (status == 0).then_some(value);
     registry_result(
         "value",
@@ -385,27 +393,45 @@ fn read_registry_dword(name: &str) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn read_registry_string(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+fn checked_read_size(status: u32, valid: bool) -> u32 {
+    if status == 0 && !valid {
+        windows_sys::Win32::Foundation::ERROR_INVALID_DATA
+    } else {
+        status
+    }
+}
+
+#[cfg(windows)]
+fn read_registry_string(query: RegistryQuery, path: &[u16], name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let key = wide_null(name);
+    read_string_with(name, |buffer, size| {
+        // SAFETY: path/key 以 NUL 结尾；buffer 为空或容量至少为 size 字节。
+        unsafe {
+            query(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                key.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.map_or(std::ptr::null_mut(), |data| data.as_mut_ptr().cast()),
+                size,
+            )
+        }
+    })
+}
+
+#[cfg(windows)]
+fn read_string_with(
+    name: &str,
+    mut query: impl FnMut(Option<&mut [u16]>, &mut u32) -> u32,
+) -> Option<String> {
     let is_server = name == "ProxyServer";
     let _scope = registry_scope(name, "REG_SZ");
     let started = std::time::Instant::now();
-    let path = wide_null(INTERNET_KEY);
-    let name = wide_null(name);
-    let mut size: u32 = 0;
-    // SAFETY: path/name 是以 NUL 结尾的 UTF-16 缓冲区；size 为字节尺寸输出，
-    // 只探测所需长度，不写数据缓冲区。
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &raw mut size,
-        )
-    };
+    let mut size = 0;
+    let status = query(None, &mut size);
+    let status = checked_read_size(status, size % 2 == 0);
     if status != 0 {
         registry_result("size", status, started, None);
         return None;
@@ -416,30 +442,33 @@ fn read_registry_string(name: &str) -> Option<String> {
         status,
         "注册表值长度已返回"
     );
-    let mut buffer = vec![0_u16; (size as usize).div_ceil(2).max(1)];
-    // SAFETY: buffer 按探测到的尺寸分配，足以容纳 REG_SZ 输出；size 与缓冲区
-    // 配套（字节数），调用期间指针均有效。
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            buffer.as_mut_ptr().cast::<core::ffi::c_void>(),
-            &raw mut size,
-        )
-    };
+    let capacity = size;
+    let mut buffer = vec![0_u16; (capacity as usize / 2).max(1)];
+    let status = query(Some(&mut buffer), &mut size);
+    let status = checked_read_size(status, size <= capacity && size % 2 == 0);
     if status != 0 {
         registry_result("value", status, started, None);
         return None;
     }
+    let buffer = &buffer[..size as usize / 2];
     let len = buffer
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(buffer.len());
     let value = String::from_utf16_lossy(&buffer[..len]);
-    let summary = value
+    let summary = registry_string_summary(is_server, &value);
+    registry_result(
+        "value",
+        status,
+        started,
+        Some(if value.is_empty() { "" } else { &summary }),
+    );
+    Some(value)
+}
+
+/// 注册表字符串的脱敏摘要：ProxyServer 按协议条目保留 scheme 与端点主机。
+fn registry_string_summary(is_server: bool, value: &str) -> String {
+    value
         .split(';')
         .map(|entry| {
             if is_server {
@@ -452,14 +481,7 @@ fn read_registry_string(name: &str) -> Option<String> {
             crate::logging::proxy_authority(entry)
         })
         .collect::<Vec<_>>()
-        .join(";");
-    registry_result(
-        "value",
-        status,
-        started,
-        Some(if value.is_empty() { "" } else { &summary }),
-    );
-    Some(value)
+        .join(";")
 }
 
 #[cfg(windows)]
@@ -491,6 +513,9 @@ fn registry_result(stage: &str, status: u32, started: std::time::Instant, value:
 fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
+
+#[cfg(all(test, windows))]
+mod tests_registry;
 
 #[rustfmt::skip]
 #[warn(
@@ -736,6 +761,173 @@ mod tests {
                 "<local> 不能替代显式 IP 例外：{url}"
             );
         }
+    }
+
+    #[test]
+    fn protocol_entries_reject_mismatched_schemes_and_unknown_protocols() {
+        // 未知协议条目被忽略；其余条目为空时整体不可用。
+        let ftp_only = SystemProxy::from_registry_values(1, Some("ftp=proxy:21"), None);
+        assert!(!ftp_only.is_enabled());
+        // socks 条目只接受 socks5 前缀，http 条目只接受 http 前缀。
+        let mismatched = SystemProxy::from_registry_values(
+            1,
+            Some("socks=http://h:1080;https=https://h:443"),
+            None,
+        );
+        assert!(!mismatched.is_enabled());
+        let socks5 = SystemProxy::from_registry_values(1, Some("socks=socks5://h:1080"), None);
+        assert_eq!(socks5.socks_endpoint(), Some("socks5://h:1080"));
+        // 协议名大小写不敏感，空白分隔与空段不影响解析。
+        let mixed =
+            SystemProxy::from_registry_values(1, Some(" HTTP=h1:80;;\tSoCkS=h2:1080 "), None);
+        assert_eq!(mixed.http_endpoint(), Some("http://h1:80"));
+        assert_eq!(mixed.socks_endpoint(), Some("socks5://h2:1080"));
+    }
+
+    #[test]
+    fn endpoint_fallback_order_covers_single_protocol_proxies() {
+        let https_only =
+            SystemProxy::from_registry_values(1, Some("https=secure:443"), None);
+        assert_eq!(
+            https_only.endpoint_for_url("http://example.com/a"),
+            Some("http://secure:443".to_string()),
+            "http 目标在 http/socks 缺失时回退 https 端点"
+        );
+        let http_only = SystemProxy::from_registry_values(1, Some("http=plain:80"), None);
+        assert_eq!(
+            http_only.endpoint_for_url("https://example.com/a"),
+            Some("http://plain:80".to_string()),
+            "https 目标在 https/socks 缺失时回退 http 端点"
+        );
+        assert_eq!(https_only.endpoint_for_url("not-a-url"), None);
+    }
+
+    #[test]
+    fn override_entries_keep_unparseable_port_forms_verbatim() {
+        let proxy = SystemProxy::from_registry_values(
+            1,
+            Some("p:1"),
+            Some("[::1;host:80x;host:;:80;ok.example:443"),
+        );
+        assert_eq!(
+            proxy.bypass_entries(),
+            ["[::1", "host:80x", "host:", ":80", "ok.example"]
+        );
+        assert_eq!(proxy.endpoint_for_url("https://ok.example/a"), None);
+    }
+
+    #[test]
+    fn host_normalization_rejects_authority_decorations() {
+        for target in [
+            "",
+            "http://",
+            "https://h:1",
+            "h:1/path",
+            r"h:1\path",
+            "user@h:1",
+            "h:1?query",
+            "h:1#frag",
+            "h%3a1",
+            "h:1;param",
+            "h :1",
+            "http://h:1//",
+        ] {
+            assert_eq!(
+                super::normalize_host_port(target, false),
+                None,
+                "应拒绝：{target:?}"
+            );
+        }
+        assert_eq!(
+            super::normalize_host_port("http://h:1/", false),
+            Some("h:1".to_string())
+        );
+        assert_eq!(
+            super::normalize_host_port("socks5://h:1080", true),
+            Some("h:1080".to_string())
+        );
+        assert_eq!(super::split_scheme_host("http://:8080"), None);
+        assert_eq!(super::split_scheme_host("http://"), None);
+        assert_eq!(super::split_scheme_host("noscheme"), None);
+    }
+
+    #[test]
+    fn registry_summary_redacts_server_credentials() {
+        assert_eq!(
+            super::registry_string_summary(true, "http=user:secret@proxy.internal:8080;socks=bob@host:1080"),
+            "http=proxy.internal:8080;socks=host:1080"
+        );
+        assert_eq!(
+            super::registry_string_summary(true,             "ftp=user@host:21"),
+            "host:21"
+        );
+        assert_eq!(
+            super::registry_string_summary(false, "*.local;user@host:8080"),
+            "*.local;host:8080"
+        );
+        assert_eq!(super::registry_string_summary(false, ""), "[invalid_endpoint]");
+    }
+
+    #[cfg(windows)]
+    pub(super) fn capture_logs<T>(action: impl FnOnce() -> T) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone)]
+        struct VecWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for VecWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for VecWriter {
+            type Writer = Self;
+            fn make_writer(&self) -> Self {
+                self.clone()
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(VecWriter(captured.clone())),
+            ),
+        );
+        let result = tracing::dispatcher::with_default(&dispatch, action);
+        let bytes = std::mem::take(&mut *captured.lock().unwrap());
+        (result, String::from_utf8(bytes).unwrap())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_result_logs_each_status_class_without_reading_registry() {
+        let ((), text) = capture_logs(|| {
+            for status in [0, 2, 3] {
+                super::registry_result("value", status, std::time::Instant::now(), Some("x"));
+            }
+            super::registry_result("value", 5, std::time::Instant::now(), None);
+        });
+        assert_eq!(text.matches("registry_read_completed").count(), 3, "{text}");
+        assert_eq!(text.matches("registry_read_failed").count(), 1, "{text}");
+        assert!(text.contains("state=\"present\"") || text.contains("state=present"), "{text}");
+        assert_eq!(super::wide_null("ab"), vec![b'a' as u16, b'b' as u16, 0]);
+    }
+
+    #[test]
+    fn wildcard_match_backtracks_and_ignores_case() {
+        assert!(super::wildcard_match("*", ""));
+        assert!(super::wildcard_match("a*c", "abbbc"));
+        assert!(super::wildcard_match("a*c*e", "abcde"));
+        assert!(super::wildcard_match("*.EXAMPLE", "x.example"));
+        assert!(!super::wildcard_match("a*c", "abbbd"));
+        assert!(!super::wildcard_match("abc", "abcd"));
+        assert!(!super::wildcard_match("abcd", "abc"));
     }
 
     // 覆盖 P-09：URL 主机解析覆盖 userinfo、端口、IPv6 与尾点 FQDN 形态。

@@ -253,7 +253,7 @@ impl Config {
 }
 
 pub fn state_dir() -> Result<PathBuf> {
-    // 任务库、哈希缓存与应用配置共用状态定位，测试时不能写入真实用户目录。
+    // 任务库、哈希缓存与应用配置共用状态定位。
     jchtools_foundation::xberg_settings::state_dir().map_err(anyhow::Error::msg)
 }
 #[rustfmt::skip]
@@ -270,39 +270,7 @@ pub fn state_dir() -> Result<PathBuf> {
 )]
 #[cfg(test)]
 mod tests {
-    use super::Config;
-
-    // 覆盖 P-11/P-13：GUI 验收的任务库、缓存与配置必须同用显式隔离根，
-    // 不能只隔离 Xberg SQLite 而把普通工具任务写入真实用户状态目录。
-    #[test]
-    fn state_directory_honors_explicit_test_isolation() {
-        let _lock = jchtools_foundation::test_support::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                if let Some(previous) = self.0.take() {
-                    std::env::set_var("JCHTOOLS_TEST_STATE_DIR", previous);
-                } else {
-                    std::env::remove_var("JCHTOOLS_TEST_STATE_DIR");
-                }
-            }
-        }
-        let _restore = Restore(std::env::var_os("JCHTOOLS_TEST_STATE_DIR"));
-        let directory = tempfile::tempdir().expect("创建隔离状态根");
-        std::env::set_var("JCHTOOLS_TEST_STATE_DIR", directory.path());
-        assert_eq!(
-            super::state_dir().expect("状态目录解析成功"),
-            directory.path(),
-            "普通工具的任务库也必须落入测试根"
-        );
-        std::env::set_var("JCHTOOLS_TEST_STATE_DIR", "relative-state");
-        assert!(
-            super::state_dir().is_err(),
-            "无效的测试根必须拒绝，不得回落真实用户目录"
-        );
-    }
+    use super::{Config, DeleteChoice, DeleteMode};
 
     #[test]
     fn validation_is_scoped_to_the_active_tool() {
@@ -346,5 +314,165 @@ mod tests {
         };
         assert!(config.validate_organizer().is_err());
         assert!(config.validate_extract().is_err());
+    }
+
+    // 覆盖 S-02/S-03
+    #[test]
+    fn config_roundtrip_and_legacy_theme_values() {
+        let cfg = Config::default();
+        cfg.validate_organizer().unwrap();
+        cfg.validate_extract().unwrap();
+        let text = serde_json::to_string(&cfg).unwrap();
+        let back = Config::from_json_text(&text).unwrap();
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap(),
+            serde_json::to_value(&back).unwrap()
+        );
+        // 无主题字段的旧配置采用浅色；已有选择原样保留；BOM 前缀可读。
+        assert_eq!(Config::from_json_text("{}").unwrap().theme, "light");
+        assert_eq!(
+            Config::from_json_text("\u{feff}{}").unwrap().theme,
+            "light"
+        );
+        for mode in ["light", "dark", "system"] {
+            let old = serde_json::json!({ "theme": mode });
+            assert_eq!(
+                Config::from_json_text(&old.to_string()).unwrap().theme,
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_configuration_keys_are_rejected() {
+        assert!(Config::from_json_text(r#"{"delete_everything":true}"#).is_err());
+        let mut cfg = Config::default();
+        assert!(cfg.set_json("delete_everything", serde_json::json!(true)).is_err());
+    }
+
+    // S-03/C-02：旧任务库携带已移除键仍能读取。
+    #[test]
+    fn legacy_config_with_removed_fields_still_loads() {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        for (key, v) in [
+            ("hash_algorithm", serde_json::json!("md5")),
+            ("verify_bytes", serde_json::json!(false)),
+            ("same_name_same_size", serde_json::json!(true)),
+            ("same_size_keep", serde_json::json!("oldest")),
+            ("same_name_different_size", serde_json::json!(true)),
+            ("different_size_keep", serde_json::json!("oldest")),
+            ("conflict_scope_directory", serde_json::json!(false)),
+            ("classify", serde_json::json!(true)),
+            ("output_dir", serde_json::json!("x")),
+            ("max_unpacked_gib", serde_json::json!(1)),
+        ] {
+            value.as_object_mut().unwrap().insert(key.into(), v);
+        }
+        Config::from_json_text(&value.to_string()).unwrap();
+    }
+
+    // 覆盖 S-02
+    #[test]
+    fn legacy_recycle_values_load_as_permanent() {
+        let mut value = serde_json::to_value(Config::default()).unwrap();
+        for key in ["global_delete", "junk_delete", "temp_delete", "zero_delete"] {
+            value[key] = serde_json::json!("recycle");
+        }
+        let cfg = Config::from_json_text(&value.to_string()).unwrap();
+        assert_eq!(cfg.global_delete, DeleteMode::Permanent);
+        assert_eq!(cfg.junk_delete.resolve(cfg.global_delete), DeleteMode::Permanent);
+        assert_eq!(cfg.temp_delete.resolve(cfg.global_delete), DeleteMode::Permanent);
+        assert_eq!(cfg.zero_delete.resolve(cfg.global_delete), DeleteMode::Permanent);
+        // 显式 Keep 不受回收值映射影响。
+        let kept = Config::from_json_text(r#"{"global_delete":"keep"}"#).unwrap();
+        assert_eq!(kept.global_delete, DeleteMode::Keep);
+        assert_eq!(
+            DeleteChoice::Global.resolve(DeleteMode::Keep),
+            DeleteMode::Keep
+        );
+        assert_eq!(
+            DeleteChoice::Permanent.resolve(DeleteMode::Keep),
+            DeleteMode::Permanent
+        );
+    }
+
+    // 覆盖 R-03
+    #[test]
+    fn coupled_bounds_are_scoped_per_tool() {
+        let mut c = Config::default();
+        c.fix_extension = true;
+        c.detect_type = true;
+        assert!(c.validate_organizer().is_ok());
+        assert!(c.validate_extract().is_ok());
+        // 影子键恒同值：fix_extension 为主，detect_type 每次写入后都被同步覆盖。
+        c.set_json("fix_extension", serde_json::json!(false)).unwrap();
+        assert!(!c.detect_type && !c.fix_extension);
+        c.set_json("detect_type", serde_json::json!(true)).unwrap();
+        assert!(
+            !c.detect_type && !c.fix_extension,
+            "单独写影子键不得与主开关分叉"
+        );
+        c.set_json("fix_extension", serde_json::json!(true)).unwrap();
+        assert!(c.detect_type && c.fix_extension);
+        let synced =
+            Config::from_json_text(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(synced.detect_type, synced.fix_extension);
+
+        for workers in [0usize, 17] {
+            let mut bad = Config::default();
+            bad.hash_workers = workers;
+            assert!(bad.validate_organizer().is_err(), "hash_workers={workers}");
+            assert!(bad.validate_extract().is_ok(), "整理线程数不属于解压配置");
+        }
+        let mut c = Config::default();
+        c.max_depth = 0;
+        assert!(c.validate_extract().is_err());
+        c.max_depth = 65;
+        assert!(c.validate_extract().is_err());
+        c.max_depth = 64;
+        assert!(c.validate_extract().is_ok());
+        c.max_entries = 0;
+        assert!(c.validate_extract().is_err());
+        c.max_entries = 1_000_000_001;
+        assert!(c.validate_extract().is_err());
+        c.max_entries = 1;
+        c.max_ratio = 1_000_000_001;
+        assert!(c.validate_extract().is_err());
+        c.max_ratio = 0;
+        assert!(c.validate_extract().is_ok(), "比例 0 表示关闭校验");
+        c.reserve_bytes = u64::MAX;
+        assert!(c.validate_extract().is_err());
+        assert!(c.validate_organizer().is_ok(), "磁盘预留不属于整理配置");
+        let mut large = Config {
+            large_files: true,
+            large_threshold_bytes: u64::MAX,
+            ..Config::default()
+        };
+        assert!(large.validate_organizer().is_err());
+        large.large_threshold_bytes = 1;
+        assert!(large.validate_organizer().is_ok());
+    }
+
+    #[test]
+    fn destructive_warning_reports_each_category_choice() {
+        let cfg = Config::default();
+        let text = cfg.destructive_warning();
+        assert!(text.contains("重复副本：永久删除"), "{text}");
+        assert!(text.contains("系统附属文件：永久删除"), "{text}");
+        assert!(text.contains("不可由本软件恢复"), "{text}");
+        let mut off = Config {
+            clean_junk: false,
+            junk_delete: DeleteChoice::Keep,
+            ..Config::default()
+        };
+        assert!(off.destructive_warning().contains("系统附属文件：不清理"));
+        off.clean_junk = true;
+        assert!(off.destructive_warning().contains("系统附属文件：保留"));
+        let kept_global = Config {
+            global_delete: DeleteMode::Keep,
+            ..Config::default()
+        };
+        assert!(kept_global.destructive_warning().contains("重复副本：保留"));
+        assert!(kept_global.destructive_warning().contains("空目录：永久删除"));
     }
 }

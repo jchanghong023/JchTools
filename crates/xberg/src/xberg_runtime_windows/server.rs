@@ -3,6 +3,7 @@ use super::client::{log_response, submission_acknowledgement};
 use super::deadline::IoDeadline;
 use super::engine::{
     activate_runtime, kill_engine, log_engine_exit, stop_owned_engine, wait_engine, Engine,
+    EngineProcess,
 };
 use super::message::{read_json, write_json};
 use super::{diagnostic_id, BROKER_PROTOCOL, QUERY_TIMEOUT};
@@ -10,14 +11,14 @@ use fs2::FileExt;
 use jchtools_foundation::{logging, xberg_settings};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
-use std::io::BufReader;
+use std::io::{self, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
 };
 
 struct HostedState {
@@ -31,12 +32,20 @@ struct HostedState {
 static HOST: OnceLock<Arc<HostedState>> = OnceLock::new();
 
 pub(crate) fn hosted_ownership() -> Option<bool> {
-    HOST.get().map(|host| host.ready.load(Ordering::Acquire))
+    ownership(HOST.get())
+}
+
+fn ownership(host: Option<&Arc<HostedState>>) -> Option<bool> {
+    host.map(|host| host.ready.load(Ordering::Acquire))
 }
 
 /// 等待同一宿主的引擎回收，不能等待正在调用此函数的宿主进程退出。
 pub(crate) fn wait_for_hosted_stop(timeout: Duration) -> Result<(), String> {
-    let host = HOST.get().ok_or("统一后台没有登记共享引擎")?;
+    wait_for_stop(HOST.get(), timeout)
+}
+
+fn wait_for_stop(host: Option<&Arc<HostedState>>, timeout: Duration) -> Result<(), String> {
+    let host = host.ok_or("统一后台没有登记共享引擎")?;
     let deadline = Instant::now() + timeout;
     while !host.stopped.load(Ordering::Acquire) {
         if Instant::now() >= deadline {
@@ -48,7 +57,11 @@ pub(crate) fn wait_for_hosted_stop(timeout: Duration) -> Result<(), String> {
 }
 
 pub(crate) fn retire_idle_host() -> bool {
-    let Some(host) = HOST.get() else { return false };
+    retire_idle(HOST.get())
+}
+
+fn retire_idle(host: Option<&Arc<HostedState>>) -> bool {
+    let Some(host) = host else { return false };
     let Ok(_engine) = host.engine.lock() else {
         return false;
     };
@@ -61,9 +74,9 @@ pub(crate) fn retire_idle_host() -> bool {
 
 /// 引擎终态从 pending 移除后，客户端管道仍可能等待取走响应。
 /// 停止看门狗必须等已解析登记的请求处理结束，不能仅凭引擎场景已空就退出代理。
-struct ActiveHandler(Arc<AtomicUsize>);
+pub(super) struct ActiveHandler(Arc<AtomicUsize>);
 impl ActiveHandler {
-    fn new(active: &Arc<AtomicUsize>) -> Self {
+    pub(super) fn new(active: &Arc<AtomicUsize>) -> Self {
         active.fetch_add(1, Ordering::AcqRel);
         Self(Arc::clone(active))
     }
@@ -74,67 +87,145 @@ impl Drop for ActiveHandler {
     }
 }
 
-pub(super) fn create_pipe(name: &str) -> std::io::Result<File> {
-    use windows_sys::Win32::Security::{
-        Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES,
-    };
+struct PipeSecurity(windows_sys::Win32::Security::SECURITY_ATTRIBUTES);
+
+impl PipeSecurity {
+    fn new() -> io::Result<Self> {
+        use windows_sys::Win32::Security::{
+            Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SECURITY_ATTRIBUTES,
+        };
+        let sddl: Vec<_> = "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let length =
+            u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?;
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: 有效宽字符串和可写输出指针；成功后描述符由 PipeSecurity 独占。
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &raw mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(SECURITY_ATTRIBUTES {
+            nLength: length,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        }))
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        // SAFETY: 描述符由转换函数分配并由本对象独占。
+        unsafe { LocalFree(self.0.lpSecurityDescriptor) };
+    }
+}
+
+struct PipeInstance<'a> {
+    name: &'a [u16],
+    security: &'a windows_sys::Win32::Security::SECURITY_ATTRIBUTES,
+    access: u32,
+    mode: u32,
+    instances: u32,
+    buffer_bytes: u32,
+}
+
+fn open_pipe<P>(
+    name: &str,
+    create: impl FnOnce(PipeInstance<'_>) -> io::Result<P>,
+) -> io::Result<P> {
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+    let security = PipeSecurity::new()?;
+    create(PipeInstance {
+        name: &name,
+        security: &security.0,
+        access: 3, // PIPE_ACCESS_DUPLEX
+        mode: 8,   // PIPE_REJECT_REMOTE_CLIENTS
+        instances: 64,
+        buffer_bytes: 65536,
+    })
+}
+
+fn create_pipe(name: &str) -> io::Result<File> {
     use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
-    let wide = |value: &str| value.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let name = wide(name);
-    let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;OW)");
-    let mut descriptor = std::ptr::null_mut();
-    // SAFETY: 有效宽字符串和可写输出指针；descriptor 随后由 LocalFree 释放。
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &raw mut descriptor,
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
+    open_pipe(name, |instance| {
+        // SAFETY: 属性与名字在调用期间存活；拒绝远程客户端，允许多个本地请求并发连接。
+        let raw = unsafe {
+            CreateNamedPipeW(
+                instance.name.as_ptr(),
+                instance.access,
+                instance.mode,
+                instance.instances,
+                instance.buffer_bytes,
+                instance.buffer_bytes,
+                0,
+                instance.security,
+            )
+        };
+        // LocalFree 也会调用 Win32；必须在释放描述符之前保存创建失败的原始错误码。
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: 将新建管道句柄唯一所有权交给 File。
+        Ok(unsafe { File::from_raw_handle(raw.cast()) })
+    })
+}
+
+pub(super) trait BrokerPipe: Read + Write {
+    type Deadline;
+    fn deadline(&self) -> Result<Self::Deadline, String>;
+    fn flush_delivery(&self) -> io::Result<()>;
+    fn maintenance_allowed(&self) -> bool;
+}
+
+impl BrokerPipe for File {
+    type Deadline = IoDeadline;
+
+    fn deadline(&self) -> Result<IoDeadline, String> {
+        IoDeadline::new(QUERY_TIMEOUT)
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>())
-            .map_err(std::io::Error::other)?,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    // SAFETY: 属性与名字在调用期间存活；拒绝远程客户端，允许多个本地请求并发连接。
-    let raw = unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            3,
-            8,
-            64,
-            65536,
-            65536,
-            0,
-            &raw const attributes,
-        )
-    };
-    // LocalFree 也会调用 Win32；必须在它之前保存创建失败的原始错误码。
-    let create_error = (raw == INVALID_HANDLE_VALUE).then(std::io::Error::last_os_error);
-    // SAFETY: descriptor 为上方 API 分配的内存，管道创建已复制所需内容。
-    unsafe {
-        LocalFree(descriptor);
+
+    fn flush_delivery(&self) -> io::Result<()> {
+        // SAFETY: 有效管道；等待客户端取走响应，调用方负责设置 I/O 期限。
+        if unsafe {
+            windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(self.as_raw_handle().cast())
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
-    if let Some(os_error) = create_error {
-        return Err(os_error);
+
+    fn maintenance_allowed(&self) -> bool {
+        let mut pid = 0;
+        // SAFETY: self 是已连接的服务器端点，pid 是有效的 DWORD 输出缓冲。
+        let known = unsafe {
+            windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
+                self.as_raw_handle(),
+                &raw mut pid,
+            )
+        };
+        known != 0 && maintenance_peer(pid, false).is_some()
     }
-    // SAFETY: 将新建管道句柄唯一所有权交给 File。
-    Ok(unsafe { File::from_raw_handle(raw.cast()) })
 }
 
 /// 命名管道响应须等客户端读走后才关闭；控制确认也不能绕过这一收尾。
-fn write_pipe_response(
-    pipe: &mut File,
+pub(super) fn write_pipe_response(
+    pipe: &mut impl BrokerPipe,
     response: &Value,
     caller_pid: Option<u64>,
     started: Instant,
 ) -> Result<(), String> {
-    let _guard = IoDeadline::new(QUERY_TIMEOUT)?;
+    let _guard = pipe.deadline()?;
     write_json(pipe, response)?;
     tracing::debug!(
         event = "xberg_broker_response_sent",
@@ -142,18 +233,12 @@ fn write_pipe_response(
         elapsed_ms = logging::elapsed_ms(started),
         "共享代理响应已发送"
     );
-    // SAFETY: 有效管道，等待客户端取走响应后断开；受上方 I/O 期限保护。
-    let flushed = unsafe {
-        windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(pipe.as_raw_handle().cast())
-    };
-    if flushed == 0 {
-        // SAFETY: 本线程紧邻失败的 FlushFileBuffers 查询错误码。
-        let code = unsafe { GetLastError() };
+    if let Err(error) = pipe.flush_delivery() {
         tracing::warn!(
             event = "xberg_broker_response_flush_failed",
             stage = "response_flush",
             caller_pid,
-            code,
+            code = error.raw_os_error(),
             elapsed_ms = logging::elapsed_ms(started),
             "共享代理响应已写出，但未确认客户端取走；保持原有返回语义"
         );
@@ -164,20 +249,63 @@ fn write_pipe_response(
 /// 子函数失败时携带出错阶段：错误文案保持原文，stage 供外层还原
 /// xberg_broker_dispatch_failed / xberg_broker_request_failed 的原字段值，
 /// 替代原先跨闭包可变捕获的 stage 追踪。
-struct StagedError {
-    stage: &'static str,
-    error: String,
+#[derive(Debug)]
+pub(super) struct StagedError {
+    pub(super) stage: &'static str,
+    pub(super) error: String,
+}
+
+trait Runtime<P: EngineProcess> {
+    fn paused(&self) -> bool;
+    fn saved_root(&self) -> Result<PathBuf, String>;
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+    fn spawn(&self, root: &Path) -> Result<Engine<P>, String>;
+    fn activate(
+        &self,
+        slot: &mut Option<Engine<P>>,
+        root: &Path,
+        preserve_media: bool,
+    ) -> Result<Value, String>;
+}
+
+struct WindowsRuntime;
+
+impl Runtime<std::process::Child> for WindowsRuntime {
+    fn paused(&self) -> bool {
+        HOST.get().is_some() && jchtools_foundation::app_exit::paused()
+    }
+
+    fn saved_root(&self) -> Result<PathBuf, String> {
+        xberg_settings::required()
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+
+    fn spawn(&self, root: &Path) -> Result<Engine, String> {
+        Engine::spawn(root)
+    }
+
+    fn activate(
+        &self,
+        slot: &mut Option<Engine>,
+        root: &Path,
+        preserve_media: bool,
+    ) -> Result<Value, String> {
+        activate_runtime(slot, root, preserve_media)
+    }
 }
 
 /// 后台状态及停止命令：状态快照与停止变更在
 /// 引擎锁内完成，控制响应在本函数内写回。返回 None 表示非控制命令，交回
 /// 推理分发；拒绝强制停止的写回失败仍记 dispatch 阶段，正常写回失败记
 /// response_write，与原内联分支一致。
-fn handle_control_request(
-    engine: &Mutex<Option<Engine>>,
+pub(super) fn handle_control_request<P: EngineProcess>(
+    engine: &Mutex<Option<Engine<P>>>,
     stopping: &AtomicBool,
     request: &Value,
-    pipe: &mut File,
+    pipe: &mut impl BrokerPipe,
     command: &'static str,
     context: (Option<u64>, Instant),
     active_handlers: &AtomicUsize,
@@ -194,24 +322,14 @@ fn handle_control_request(
         return None;
     }
     Some((|| {
-        if maintenance {
-            let mut pid = 0;
-            // SAFETY: pipe 是已连接的服务器端点，pid 是有效的 DWORD 输出缓冲。
-            let known = unsafe {
-                windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
-                    pipe.as_raw_handle(),
-                    &raw mut pid,
-                )
-            };
-            if known == 0 || maintenance_peer(pid, false).is_none() {
-                let response = json!({"id":request["id"],"ok":false,"error":"只接受本安装的共享后台维护请求","jchtools_broker_protocol":BROKER_PROTOCOL});
-                return write_pipe_response(pipe, &response, caller_pid, started).map_err(
-                    |error| StagedError {
-                        stage: "response_write",
-                        error,
-                    },
-                );
-            }
+        if maintenance && !pipe.maintenance_allowed() {
+            let response = json!({"id":request["id"],"ok":false,"error":"只接受本安装的共享后台维护请求","jchtools_broker_protocol":BROKER_PROTOCOL});
+            return write_pipe_response(pipe, &response, caller_pid, started).map_err(|error| {
+                StagedError {
+                    stage: "response_write",
+                    error,
+                }
+            });
         }
         // 状态快照与停止变更在锁内完成；交付由 Flush 和 ActiveHandler 保证。
         let mut slot = engine.lock().map_err(|_| StagedError {
@@ -298,10 +416,11 @@ fn handle_control_request(
 /// 引擎获取：退出探测、broken 引擎重建（T-23）、目录切换校验与按需 spawn，
 /// 全部在调用方持有的引擎槽锁内完成。返回 Ok(Some(response)) 表示取消目标
 /// 已不在场、直接按空应答短路；Ok(None) 表示引擎已就绪，继续推理分发。
-fn acquire_engine_for_request(
-    slot: &mut Option<Engine>,
+fn acquire_engine_for_request<P: EngineProcess>(
+    slot: &mut Option<Engine<P>>,
     root: &Path,
     request: &Value,
+    runtime: &impl Runtime<P>,
 ) -> Result<Option<Value>, StagedError> {
     let mut stage = "engine_exit_probe";
     if let Some(current) = slot.as_mut() {
@@ -316,28 +435,23 @@ fn acquire_engine_for_request(
     // T-23：通信断裂（响应超限/非法行/流中断）不终止引擎进程时，broken 永不
     // 复位会让后续所有请求连坐失败。终结断裂引擎并重建，让批次继续；在途
     // 请求已由 fail_pending 逐个交付失败终态，此处不存在并发在途项。
-    let broken = slot
-        .as_ref()
-        .is_some_and(|engine| engine.broken.load(Ordering::Acquire));
-    if broken {
-        if let Some(mut dead) = slot.take() {
-            tracing::warn!(
-                event = "xberg_engine_rebuild_started",
-                reason = "communication_broken",
-                old_pid = dead.child.id(),
-                "共享引擎通信断裂：终结旧引擎并重建（T-23）"
-            );
-            let _ = kill_engine(&mut dead, "broken_rebuild");
-            let _ = wait_engine(&mut dead, "broken_rebuild");
-        }
+    if let Some(mut dead) = take_broken(slot) {
+        tracing::warn!(
+            event = "xberg_engine_rebuild_started",
+            reason = "communication_broken",
+            old_pid = dead.child.id(),
+            "共享引擎通信断裂：终结旧引擎并重建（T-23）"
+        );
+        let _ = kill_engine(&mut dead, "broken_rebuild");
+        let _ = wait_engine(&mut dead, "broken_rebuild");
     }
     if let Some(current) = slot.as_mut() {
         if current.root != root {
             stage = "runtime_switch_validate";
-            let saved = std::fs::canonicalize(
-                xberg_settings::required().map_err(|error| StagedError { stage, error })?,
-            )
-            .map_err(|e| StagedError {
+            let required = runtime
+                .saved_root()
+                .map_err(|error| StagedError { stage, error })?;
+            let saved = runtime.canonicalize(&required).map_err(|e| StagedError {
                 stage,
                 error: e.to_string(),
             })?;
@@ -387,10 +501,10 @@ fn acquire_engine_for_request(
             return Ok(Some(json!({"id":request["id"],"ok":true,"accepted":false})));
         }
         stage = "saved_runtime_validate";
-        let saved = std::fs::canonicalize(
-            xberg_settings::required().map_err(|error| StagedError { stage, error })?,
-        )
-        .map_err(|e| StagedError {
+        let required = runtime
+            .saved_root()
+            .map_err(|error| StagedError { stage, error })?;
+        let saved = runtime.canonicalize(&required).map_err(|e| StagedError {
             stage,
             error: format!("已保存的 Xberg 目录不可读：{e}"),
         })?;
@@ -401,22 +515,60 @@ fn acquire_engine_for_request(
             });
         }
         stage = "engine_spawn";
-        *slot = Some(Engine::spawn(&saved).map_err(|error| StagedError { stage, error })?);
+        *slot = Some(
+            runtime
+                .spawn(&saved)
+                .map_err(|error| StagedError { stage, error })?,
+        );
     }
     Ok(None)
+}
+
+fn take_broken<P: EngineProcess>(slot: &mut Option<Engine<P>>) -> Option<Engine<P>> {
+    if slot
+        .as_ref()
+        .is_some_and(|engine| engine.broken.load(Ordering::Acquire))
+    {
+        slot.take()
+    } else {
+        None
+    }
 }
 
 /// 推理请求调度：停止闸门与随包激活在引擎锁内完成，随后经引擎获取（退出
 /// 探测、broken 重建、目录切换、按需 spawn）进入提交、可选登记 ACK 与终态
 /// 等待；等待响应前显式释放引擎锁。失败携带出错阶段供外层日志还原。
-fn dispatch_inference(
+pub(super) fn dispatch_inference(
     engine: &Mutex<Option<Engine>>,
     stopping: &AtomicBool,
-    pipe: &mut File,
+    pipe: &mut impl BrokerPipe,
     envelope: &Value,
     request: &Value,
     root: &Path,
     started: Instant,
+) -> Result<Value, StagedError> {
+    dispatch(
+        engine,
+        stopping,
+        pipe,
+        envelope,
+        request,
+        root,
+        started,
+        &WindowsRuntime,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch<P: EngineProcess>(
+    engine: &Mutex<Option<Engine<P>>>,
+    stopping: &AtomicBool,
+    pipe: &mut impl BrokerPipe,
+    envelope: &Value,
+    request: &Value,
+    root: &Path,
+    started: Instant,
+    runtime: &impl Runtime<P>,
 ) -> Result<Value, StagedError> {
     let mut stage = "engine_lock";
     let mut slot = engine.lock().map_err(|_| StagedError {
@@ -424,10 +576,7 @@ fn dispatch_inference(
         error: "共享引擎状态异常".into(),
     })?;
     stage = "stopping_gate";
-    if (stopping.load(Ordering::Acquire)
-        || (HOST.get().is_some() && jchtools_foundation::app_exit::paused()))
-        && request["command"] != "cancel"
-    {
+    if (stopping.load(Ordering::Acquire) || runtime.paused()) && request["command"] != "cancel" {
         return Err(StagedError {
             stage,
             error: "后台正在退出，不接受新请求".into(),
@@ -435,22 +584,23 @@ fn dispatch_inference(
     }
     if request["command"] == "broker-activate-bundled" {
         stage = "bundled_activation";
-        let root = std::fs::canonicalize(root).map_err(|error| StagedError {
+        let root = runtime.canonicalize(root).map_err(|error| StagedError {
             stage,
             error: format!("随包 Xberg 目录不可读：{error}"),
         })?;
-        return activate_runtime(
-            &mut slot,
-            &root,
-            request["preserve_media"].as_bool().unwrap_or(false),
-        )
-        .map(|mut response| {
-            response["id"] = request["id"].clone();
-            response
-        })
-        .map_err(|error| StagedError { stage, error });
+        return runtime
+            .activate(
+                &mut slot,
+                &root,
+                request["preserve_media"].as_bool().unwrap_or(false),
+            )
+            .map(|mut response| {
+                response["id"] = request["id"].clone();
+                response
+            })
+            .map_err(|error| StagedError { stage, error });
     }
-    if let Some(response) = acquire_engine_for_request(&mut slot, root, request)? {
+    if let Some(response) = acquire_engine_for_request(&mut slot, root, request, runtime)? {
         return Ok(response);
     }
     let current = slot.as_ref().ok_or_else(|| StagedError {
@@ -476,8 +626,9 @@ fn dispatch_inference(
     drop(slot); // 等待响应时不持有引擎锁；截图、取消和查询可立即提交。
     if envelope["acknowledge_submission"] == true {
         stage = "submission_acknowledgement";
-        let _guard =
-            IoDeadline::new(QUERY_TIMEOUT).map_err(|error| StagedError { stage, error })?;
+        let _guard = pipe
+            .deadline()
+            .map_err(|error| StagedError { stage, error })?;
         write_json(pipe, &submission_acknowledgement(request, pid))
             .map_err(|error| StagedError { stage, error })?;
         tracing::debug!(
@@ -486,8 +637,24 @@ fn dispatch_inference(
             "原请求已登记排队，向原连接交付确认"
         );
     }
-    stage = "engine_terminal_wait";
-    let terminal = if request["command"] == "ocr_snapshot" {
+    wait_for_terminal(
+        receive,
+        request["command"] == "ocr_snapshot",
+        timeout,
+        pid,
+        started,
+    )
+}
+
+fn wait_for_terminal(
+    receive: mpsc::Receiver<Value>,
+    snapshot: bool,
+    timeout: Duration,
+    pid: u32,
+    started: Instant,
+) -> Result<Value, StagedError> {
+    let stage = "engine_terminal_wait";
+    let terminal = if snapshot {
         // 模型 Ready 和取消 ACK 均不能释放截图 lane；持续等待原请求真实终态。
         receive
             .recv()
@@ -518,15 +685,33 @@ fn dispatch_inference(
 }
 
 pub(super) fn handle(
-    pipe: File,
+    pipe: impl BrokerPipe,
     engine: &Mutex<Option<Engine>>,
     stopping: &AtomicBool,
     active_handlers: &Arc<AtomicUsize>,
 ) -> Result<(), String> {
+    handle_connection(pipe, engine, stopping, active_handlers, dispatch_inference)
+}
+
+fn handle_connection<P: EngineProcess, T: BrokerPipe>(
+    pipe: T,
+    engine: &Mutex<Option<Engine<P>>>,
+    stopping: &AtomicBool,
+    active_handlers: &Arc<AtomicUsize>,
+    dispatch: impl FnOnce(
+        &Mutex<Option<Engine<P>>>,
+        &AtomicBool,
+        &mut T,
+        &Value,
+        &Value,
+        &Path,
+        Instant,
+    ) -> Result<Value, StagedError>,
+) -> Result<(), String> {
     let started = Instant::now();
     let mut reader = BufReader::new(pipe);
     let envelope = {
-        let _guard = IoDeadline::new(QUERY_TIMEOUT)?;
+        let _guard = reader.get_ref().deadline()?;
         read_json(&mut reader)?
     };
     // 完整 JSON 及读取期限看门狗结束后才登记，未提交请求的连接不能拖住退出。
@@ -598,7 +783,7 @@ pub(super) fn handle(
         }
         stage = "runtime_dir";
         let root = PathBuf::from(envelope["runtime_dir"].as_str().ok_or("缺少 Xberg 目录")?);
-        let response = dispatch_inference(
+        let response = dispatch(
             engine,
             stopping,
             reader.get_mut(),
@@ -666,31 +851,39 @@ pub(super) fn handle(
 /// 此处仅在 serve() 最前执行：本进程尚未创建任何自有管道，std 句柄是 NUL
 /// 字符设备，能命中的只有继承来的管道。
 pub(crate) fn close_inherited_pipes() {
-    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE};
-    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
-    for value in (4usize..65536).step_by(4) {
-        // SAFETY: handle 只是本进程句柄表的探测值，转换本身无副作用。
-        let handle: HANDLE = value as HANDLE;
-        let mut flags = 0u32;
-        // SAFETY: 探测本进程句柄表中的值；无效值由返回 0 过滤，flags 是有效输出指针。
-        let known = unsafe { GetHandleInformation(handle, &raw mut flags) };
-        if known == 0 {
-            continue;
-        }
-        // SAFETY: handle 已被 GetHandleInformation 确认有效；GetFileType 只读句柄类型。
-        let file_type = unsafe { GetFileType(handle) };
-        if file_type != FILE_TYPE_PIPE {
-            continue;
-        }
-        // SAFETY: 关闭本进程内确认有效的继承管道句柄；此后不再有任何引用。
-        let closed = unsafe { CloseHandle(handle) };
+    use windows_sys::Win32::Foundation::HANDLE;
+    close_pipes((4usize..65536).step_by(4), live_file_type, |value| {
+        // SAFETY: 仅关闭本进程内确认为继承管道的句柄，此后不再有任何引用。
+        let closed = unsafe { CloseHandle(value as HANDLE) };
         debug_assert_ne!(closed, 0);
-    }
+    });
+}
+
+fn live_file_type(value: usize) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::GetFileType;
+    let handle = value as HANDLE;
+    let mut flags = 0;
+    // SAFETY: 探测本进程句柄；无效值由返回 0 过滤，flags 是有效输出指针。
+    let known = unsafe { GetHandleInformation(handle, &raw mut flags) };
+    // SAFETY: 仅对有效句柄查询其类型。
+    (known != 0).then(|| unsafe { GetFileType(handle) })
+}
+
+fn close_pipes(
+    handles: impl Iterator<Item = usize>,
+    mut live_file_type: impl FnMut(usize) -> Option<u32>,
+    close: impl FnMut(usize),
+) {
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_PIPE;
+    handles
+        .filter(|&value| live_file_type(value) == Some(FILE_TYPE_PIPE))
+        .for_each(close);
 }
 
 /// 停止看门狗线程：非停止期巡检断开的引擎；停止后等待任务和写回完成，
 /// 通知宿主引擎已回收。不由推理线程决定整个应用何时结束。
-fn spawn_broker_watchdog(
+pub(super) fn spawn_broker_watchdog(
     engine: Arc<Mutex<Option<Engine>>>,
     stopping: Arc<AtomicBool>,
     active_handlers: Arc<AtomicUsize>,
@@ -700,128 +893,200 @@ fn spawn_broker_watchdog(
     let watch_span = tracing::Span::current();
     std::thread::spawn(move || {
         let _entered = watch_span.enter();
-        let mut engine_lock_failure_logged = false;
-        let mut pending_lock_failure_logged = false;
+        let mut watchdog = Watchdog::default();
         loop {
             std::thread::sleep(Duration::from_millis(100));
-            if !stopping.load(Ordering::Acquire) {
-                // T-23 复审：reader 线程通信断裂时只能置 broken 并交付在途失败；
-                // 引擎进程本体若此后再无请求，会带着模型内存一直存活到代理退出。
-                // 非停止期巡检 broken 引擎并立即终结，把该窗口从「下一请求」
-                // 收敛到本循环周期；期间 handle() 的 T-23 重建分支同样以空槽重建，
-                // 两者不冲突（槽锁互斥）。
-                if let Ok(mut slot) = engine.lock() {
-                    let broken = slot
-                        .as_ref()
-                        .is_some_and(|engine| engine.broken.load(Ordering::Acquire));
-                    if broken {
-                        if let Some(mut dead) = slot.take() {
-                            let kill_ok = kill_engine(&mut dead, "broken_watchdog").is_ok();
-                            let wait_ok = wait_engine(&mut dead, "broken_watchdog").is_ok();
-                            tracing::info!(
-                                event = "xberg_engine_watchdog_terminated",
-                                kill_ok,
-                                wait_ok,
-                                engine_pid = dead.child.id(),
-                                "看门狗已完成通信断裂引擎的终结处理（T-23）"
-                            );
-                        }
-                    }
-                } else if !engine_lock_failure_logged {
-                    engine_lock_failure_logged = true;
-                    tracing::warn!(
-                        event = "xberg_engine_watchdog_failed",
-                        stage = "engine_lock",
-                        error_kind = "mutex_poisoned",
-                        "共享引擎看门狗状态锁异常，保留既有隔离状态"
-                    );
-                }
-                continue;
-            }
-            if let Ok(mut slot) = engine.lock() {
-                let active = slot.as_ref().is_some_and(|e| {
-                    e.pending.lock().map_or_else(
-                        |_| {
-                            if !pending_lock_failure_logged {
-                                pending_lock_failure_logged = true;
-                                tracing::warn!(
-                                    event = "xberg_engine_watchdog_failed",
-                                    stage = "pending_lock",
-                                    error_kind = "mutex_poisoned",
-                                    "停止看门狗不能确认在途场景任务，保持后台运行"
-                                );
-                            }
-                            true
-                        },
-                        |p| p.values().any(|v| v.lane.is_some()),
-                    )
-                });
-                if active {
-                    continue;
-                }
-                if active_handlers.load(Ordering::Acquire) != 0 {
-                    // 请求可能已经从 pending 交付给 handle，但响应仍在管道
-                    // 中；等 write_pipe_response 的有界刷出完成或连接失败。
-                    continue;
-                }
-                if let Some(engine_pid) = slot.as_ref().map(|current| current.child.id()) {
-                    if let Err(error) = stop_owned_engine(&mut slot, "stop_watchdog") {
-                        tracing::warn!(engine_pid, %error, "未确认引擎退出，保留句柄等待回收");
-                        continue;
-                    }
-                    tracing::info!(
-                        event = "xberg_engine_stop_watchdog_terminated",
-                        engine_pid,
-                        "停止看门狗已完成共享引擎终结处理（XB-23）"
-                    );
-                }
-                if HOST.get().is_some() {
-                    tracing::info!(
-                        event = "xberg_broker_stopped",
-                        elapsed_ms = logging::elapsed_ms(started),
-                        "共享引擎已回收，报告宿主"
-                    );
-                } else {
-                    tracing::info!(
-                        event = "xberg_broker_stopped",
-                        exit_code = 0,
-                        elapsed_ms = logging::elapsed_ms(started),
-                        "共享代理已结束，准备退出"
-                    );
-                }
-                drop(slot);
+            if watchdog.poll(
+                &engine,
+                stopping.load(Ordering::Acquire),
+                &active_handlers,
+                started,
+                || HOST.get().is_some(),
+            ) {
                 stopped();
                 return;
-            } else if !engine_lock_failure_logged {
-                engine_lock_failure_logged = true;
-                tracing::warn!(
-                    event = "xberg_engine_watchdog_failed",
-                    stage = "engine_lock",
-                    error_kind = "mutex_poisoned",
-                    "停止看门狗状态锁异常，保持后台运行"
-                );
             }
         }
     });
 }
 
+#[derive(Default)]
+struct Watchdog {
+    engine_lock_failure_logged: bool,
+    pending_lock_failure_logged: bool,
+}
+
+impl Watchdog {
+    fn poll<P: EngineProcess>(
+        &mut self,
+        engine: &Mutex<Option<Engine<P>>>,
+        stopping: bool,
+        active_handlers: &AtomicUsize,
+        started: Instant,
+        hosted: impl FnOnce() -> bool,
+    ) -> bool {
+        let Ok(mut slot) = engine.lock() else {
+            if !self.engine_lock_failure_logged {
+                self.engine_lock_failure_logged = true;
+                let message = if stopping {
+                    "停止看门狗状态锁异常，保持后台运行"
+                } else {
+                    "共享引擎看门狗状态锁异常，保留既有隔离状态"
+                };
+                tracing::warn!(
+                    event = "xberg_engine_watchdog_failed",
+                    stage = "engine_lock",
+                    error_kind = "mutex_poisoned",
+                    "{message}"
+                );
+            }
+            return false;
+        };
+        if !stopping {
+            // 即使没有下一个请求，也回收因通信断裂而残留的引擎；槽锁保护替换。
+            if let Some(mut dead) = take_broken(&mut slot) {
+                let kill_ok = kill_engine(&mut dead, "broken_watchdog").is_ok();
+                let wait_ok = wait_engine(&mut dead, "broken_watchdog").is_ok();
+                tracing::info!(
+                    event = "xberg_engine_watchdog_terminated",
+                    kill_ok,
+                    wait_ok,
+                    engine_pid = dead.child.id(),
+                    "看门狗已完成通信断裂引擎的终结处理（T-23）"
+                );
+            }
+            return false;
+        }
+        let active = slot.as_ref().is_some_and(|e| {
+            e.pending.lock().map_or_else(
+                |_| {
+                    if !self.pending_lock_failure_logged {
+                        self.pending_lock_failure_logged = true;
+                        tracing::warn!(
+                            event = "xberg_engine_watchdog_failed",
+                            stage = "pending_lock",
+                            error_kind = "mutex_poisoned",
+                            "停止看门狗不能确认在途场景任务，保持后台运行"
+                        );
+                    }
+                    true
+                },
+                |p| p.values().any(|v| v.lane.is_some()),
+            )
+        });
+        // 终态可能已从 pending 移除，但处理线程仍在刷出响应。
+        if active || active_handlers.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        if let Some(engine_pid) = slot.as_ref().map(|current| current.child.id()) {
+            if let Err(error) = stop_owned_engine(&mut slot, "stop_watchdog") {
+                tracing::warn!(engine_pid, %error, "未确认引擎退出，保留句柄等待回收");
+                return false;
+            }
+            tracing::info!(
+                event = "xberg_engine_stop_watchdog_terminated",
+                engine_pid,
+                "停止看门狗已完成共享引擎终结处理（XB-23）"
+            );
+        }
+        if hosted() {
+            tracing::info!(
+                event = "xberg_broker_stopped",
+                elapsed_ms = logging::elapsed_ms(started),
+                "共享引擎已回收，报告宿主"
+            );
+        } else {
+            tracing::info!(
+                event = "xberg_broker_stopped",
+                exit_code = 0,
+                elapsed_ms = logging::elapsed_ms(started),
+                "共享代理已结束，准备退出"
+            );
+        }
+        true
+    }
+}
+
 /// 监听循环：创建共享管道实例、等待客户端连接，并为每个连接派生独立处理
 /// 线程；ERROR_PIPE_BUSY 时等待局部容量释放后重试，不回收在途共享引擎。
 fn accept_loop(
+    broker: &impl BrokerEnvironment,
     name: &str,
     engine: &Arc<Mutex<Option<Engine>>>,
     stopping: &Arc<AtomicBool>,
     active_handlers: &Arc<AtomicUsize>,
-    mut ready: Option<mpsc::SyncSender<()>>,
+    ready: Option<mpsc::SyncSender<()>>,
     host: Option<&HostedState>,
 ) -> Result<(), String> {
+    listen(
+        || broker.create(name),
+        |pipe| broker.connect(pipe),
+        |pipe| {
+            let engine = Arc::clone(engine);
+            let stopping = Arc::clone(stopping);
+            // XB-08/XB-23：停止后仍解析新连接，让已登记任务的取消可达。
+            let active_handlers = Arc::clone(active_handlers);
+            let connection = host.map(register_connection);
+            let span = tracing::Span::current();
+            std::thread::spawn(move || {
+                let _connection = connection;
+                let _entered = span.enter();
+                report_connection(handle(pipe, &engine, &stopping, &active_handlers));
+            });
+        },
+        ready,
+        || std::thread::sleep(Duration::from_millis(20)),
+    )
+}
+
+fn register_connection(host: &HostedState) -> ActiveHandler {
+    // 连接接纳与退休判定使用同一把锁。
+    let _gate = host
+        .engine
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ActiveHandler::new(&host.connections)
+}
+
+fn report_connection(result: Result<(), String>) {
+    if result.is_err() {
+        tracing::warn!(
+            event = "xberg_broker_connection_failed",
+            stage = "receive_or_handle",
+            "共享代理连接处理失败"
+        );
+    }
+}
+
+fn connect_pipe_instance(pipe: &File) -> io::Result<()> {
+    // SAFETY: 同步管道的有效句柄。
+    let connected = unsafe {
+        windows_sys::Win32::System::Pipes::ConnectNamedPipe(
+            pipe.as_raw_handle().cast(),
+            std::ptr::null_mut(),
+        )
+    };
+    if connected == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn listen<P>(
+    mut create: impl FnMut() -> io::Result<P>,
+    mut connect: impl FnMut(&P) -> io::Result<()>,
+    mut accept: impl FnMut(P),
+    mut ready: Option<mpsc::SyncSender<()>>,
+    mut wait_for_capacity: impl FnMut(),
+) -> Result<(), String> {
     loop {
-        let pipe = match create_pipe(name) {
+        let pipe = match create() {
             Ok(pipe) => pipe,
             Err(error) if error.raw_os_error() == Some(231) => {
                 // ERROR_PIPE_BUSY：64 个实例仍被客户端持有，只等待局部容量释放。
                 // 停止看门狗仍独立推进；不得因接入压力回收在途共享引擎。
-                std::thread::sleep(Duration::from_millis(20));
+                wait_for_capacity();
                 continue;
             }
             Err(error) => {
@@ -837,66 +1102,82 @@ fn accept_loop(
         if let Some(ready) = ready.take() {
             let _ = ready.send(());
         }
-        // SAFETY: 同步管道的有效句柄；客户端先连接的 ERROR_PIPE_CONNECTED 也有效。
-        let connected = unsafe {
-            windows_sys::Win32::System::Pipes::ConnectNamedPipe(
-                pipe.as_raw_handle().cast(),
-                std::ptr::null_mut(),
-            )
-        };
-        // SAFETY: 读取本线程紧邻 API 调用的错误码。
-        if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-            // P-10：管道接受失败是 IPC 关键异常，必须落盘（含 Windows 错误码）。
-            // SAFETY: 与上一行读取同一错误码，两次调用之间没有任何其他 API。
-            let code = unsafe { GetLastError() };
-            tracing::warn!(
-                event = "xberg_pipe_accept_failed",
-                stage = "accept",
-                code,
-                "共享管道接受客户端连接失败"
-            );
-            continue;
-        }
-        let engine = Arc::clone(engine);
-        let stopping = Arc::clone(stopping);
-        // XB-08/XB-23：停止后仍解析新连接，让已登记任务的取消可达。
-        let active_handlers = Arc::clone(active_handlers);
-        let connection = host.map(|host| {
-            // 连接接纳与退休判定使用同一把锁。
-            let _gate = host
-                .engine
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ActiveHandler::new(&host.connections)
-        });
-        let span = tracing::Span::current();
-        std::thread::spawn(move || {
-            let _connection = connection;
-            let _entered = span.enter();
-            if handle(pipe, &engine, &stopping, &active_handlers).is_err() {
+        if let Err(error) = connect(&pipe) {
+            // 客户端已先连接也有效；真正的接受失败须保留 Windows 错误码。
+            let code = error.raw_os_error();
+            if code != Some(ERROR_PIPE_CONNECTED as i32) {
                 tracing::warn!(
-                    event = "xberg_broker_connection_failed",
-                    stage = "receive_or_handle",
-                    "共享代理连接处理失败"
+                    event = "xberg_pipe_accept_failed",
+                    stage = "accept",
+                    code,
+                    "共享管道接受客户端连接失败"
                 );
+                continue;
             }
-        });
+        }
+        accept(pipe);
     }
 }
 
 pub(crate) fn serve() -> Result<(), String> {
-    close_inherited_pipes();
-    // 独立代理兼容入口：只有此独立进程可以在引擎完成后结束整个进程。
-    if !jchtools_foundation::app_exit::register(true)? {
+    serve_standalone(
+        close_inherited_pipes,
+        || jchtools_foundation::app_exit::register(true),
+        &WindowsBroker,
+        exit_process,
+    )
+}
+
+fn serve_standalone(
+    close_pipes: impl FnOnce(),
+    register: impl FnOnce() -> Result<bool, String>,
+    broker: &impl BrokerEnvironment,
+    exit: impl FnOnce(i32) + Send + 'static,
+) -> Result<(), String> {
+    close_pipes();
+    if !register()? {
         return Ok(());
     }
-    serve_broker(None, None, || {
-        logging::flush_before_exit();
-        std::process::exit(0);
-    })
+    // 独立代理兼容入口：只有此独立进程可以在引擎完成后结束整个进程。
+    serve_broker(broker, None, BrokerOwner::Standalone(exit))
 }
 
 pub(crate) fn start_in_host() -> Result<(), String> {
+    launch_host(&HOST, Duration::from_secs(5), WindowsBroker)
+}
+
+fn launch_host(
+    registered: &OnceLock<Arc<HostedState>>,
+    timeout: Duration,
+    broker: impl BrokerEnvironment + Send + 'static,
+) -> Result<(), String> {
+    start_host(registered, timeout, |listener, ready| {
+        let span = tracing::Span::current();
+        std::thread::Builder::new()
+            .name("xberg-host".into())
+            .spawn(move || {
+                let _entered = span.enter();
+                report_host(serve_broker(
+                    &broker,
+                    Some(ready),
+                    BrokerOwner::<fn(i32)>::Hosted(listener),
+                ));
+            })
+            .map(|_| ())
+    })
+}
+
+fn report_host(result: Result<(), String>) {
+    if let Err(error) = result {
+        tracing::error!(%error, "统一后台的共享引擎管道已停止");
+    }
+}
+
+fn start_host(
+    registered: &OnceLock<Arc<HostedState>>,
+    timeout: Duration,
+    launch: impl FnOnce(Arc<HostedState>, mpsc::SyncSender<()>) -> io::Result<()>,
+) -> Result<(), String> {
     let host = Arc::new(HostedState {
         ready: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
@@ -904,34 +1185,135 @@ pub(crate) fn start_in_host() -> Result<(), String> {
         connections: Arc::new(AtomicUsize::new(0)),
         engine: Arc::new(Mutex::new(None)),
     });
-    HOST.set(Arc::clone(&host))
+    registered
+        .set(Arc::clone(&host))
         .map_err(|_| "共享引擎已登记到统一后台")?;
     let (ready, waiting) = mpsc::sync_channel(1);
-    let span = tracing::Span::current();
-    let listener = Arc::clone(&host);
-    std::thread::Builder::new()
-        .name("xberg-host".into())
-        .spawn(move || {
-            let _entered = span.enter();
-            let done = Arc::clone(&listener);
-            if let Err(error) = serve_broker(Some(ready), Some(&listener), move || {
-                done.stopped.store(true, Ordering::Release);
-            }) {
-                tracing::error!(%error, "统一后台的共享引擎管道已停止");
-            }
-        })
+    launch(Arc::clone(&host), ready)
         .map_err(|error| format!("无法启动共享引擎控制线程：{error}"))?;
     waiting
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(timeout)
         .map_err(|_| "共享引擎控制线程未就绪；请检查是否已有其他安装在当前会话运行".to_owned())?;
     host.ready.store(true, Ordering::Release);
     Ok(())
 }
 
+trait BrokerEnvironment {
+    type Pipe: BrokerPipe + Send + 'static;
+
+    fn state_dir(&self) -> Result<PathBuf, String>;
+    fn identity(&self) -> Result<String, String>;
+    fn pipe_name(&self) -> Result<String, String>;
+    fn allowed(&self) -> Result<(), String>;
+    fn create(&self, name: &str) -> io::Result<Self::Pipe>;
+    fn connect(&self, pipe: &Self::Pipe) -> io::Result<()>;
+}
+
+struct WindowsBroker;
+
+impl BrokerEnvironment for WindowsBroker {
+    type Pipe = File;
+
+    fn state_dir(&self) -> Result<PathBuf, String> {
+        xberg_settings::state_dir()
+    }
+
+    fn identity(&self) -> Result<String, String> {
+        identity()
+    }
+
+    fn pipe_name(&self) -> Result<String, String> {
+        pipe_name()
+    }
+
+    fn allowed(&self) -> Result<(), String> {
+        background_allowed()
+    }
+
+    fn create(&self, name: &str) -> io::Result<File> {
+        create_pipe(name)
+    }
+
+    fn connect(&self, pipe: &File) -> io::Result<()> {
+        connect_pipe_instance(pipe)
+    }
+}
+
+enum BrokerOwner<F> {
+    Hosted(Arc<HostedState>),
+    Standalone(F),
+}
+
+impl<F: FnOnce(i32)> BrokerOwner<F> {
+    fn host(&self) -> Option<&Arc<HostedState>> {
+        match self {
+            Self::Hosted(host) => Some(host),
+            Self::Standalone(_) => None,
+        }
+    }
+
+    fn finish(self) {
+        match self {
+            Self::Hosted(host) => host.stopped.store(true, Ordering::Release),
+            Self::Standalone(exit) => exit(0),
+        }
+    }
+}
+
 fn serve_broker(
+    broker: &impl BrokerEnvironment,
     ready: Option<mpsc::SyncSender<()>>,
-    host: Option<&HostedState>,
-    stopped: impl FnOnce() + Send + 'static,
+    owner: BrokerOwner<impl FnOnce(i32) + Send + 'static>,
+) -> Result<(), String> {
+    run_broker(
+        || broker.state_dir(),
+        || broker.identity(),
+        || broker.pipe_name(),
+        || broker.allowed(),
+        FileExt::try_lock_exclusive,
+        |name, started| {
+            let host = owner.host().cloned();
+            let engine = host.as_ref().map_or_else(
+                || Arc::new(Mutex::new(None)),
+                |host| Arc::clone(&host.engine),
+            );
+            let stopping = host.as_ref().map_or_else(
+                || Arc::new(AtomicBool::new(false)),
+                |host| Arc::clone(&host.stopping),
+            );
+            let active_handlers = Arc::new(AtomicUsize::new(0));
+            spawn_broker_watchdog(
+                Arc::clone(&engine),
+                Arc::clone(&stopping),
+                Arc::clone(&active_handlers),
+                started,
+                move || owner.finish(),
+            );
+            accept_loop(
+                broker,
+                name,
+                &engine,
+                &stopping,
+                &active_handlers,
+                ready,
+                host.as_deref(),
+            )
+        },
+    )
+}
+
+fn exit_process(code: i32) {
+    logging::flush_before_exit();
+    std::process::exit(code);
+}
+
+fn run_broker(
+    state_dir: impl FnOnce() -> Result<PathBuf, String>,
+    identity: impl FnOnce() -> Result<String, String>,
+    pipe_name: impl FnOnce() -> Result<String, String>,
+    allowed: impl FnOnce() -> Result<(), String>,
+    try_lock: impl FnOnce(&File) -> io::Result<()>,
+    listen: impl FnOnce(&str, Instant) -> Result<(), String>,
 ) -> Result<(), String> {
     let span = logging::operation_span("xberg_runtime", "broker_serve");
     let _entered = span.enter();
@@ -939,7 +1321,7 @@ fn serve_broker(
     let mut stage = "state_directory";
     tracing::info!(event = "xberg_broker_serve_started", "共享代理初始化开始");
     let result = (|| {
-        let root = xberg_settings::state_dir()?;
+        let root = state_dir()?;
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         stage = "session_lock";
         let lock = OpenOptions::new()
@@ -949,7 +1331,7 @@ fn serve_broker(
             .write(true)
             .open(root.join(format!("xberg-{}.lock", identity()?)))
             .map_err(|e| e.to_string())?;
-        match lock.try_lock_exclusive() {
+        match try_lock(&lock) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 tracing::debug!(
@@ -968,7 +1350,7 @@ fn serve_broker(
             }
         }
         let name = pipe_name()?;
-        if let Err(error) = background_allowed() {
+        if let Err(error) = allowed() {
             tracing::warn!(
                 event = "xberg_broker_start_blocked",
                 reason = "tray_stopped",
@@ -982,24 +1364,8 @@ fn serve_broker(
             elapsed_ms = logging::elapsed_ms(started),
             "共享代理开始监听"
         );
-        let engine = host.map_or_else(
-            || Arc::new(Mutex::new(None)),
-            |host| Arc::clone(&host.engine),
-        );
-        let stopping = host.map_or_else(
-            || Arc::new(AtomicBool::new(false)),
-            |host| Arc::clone(&host.stopping),
-        );
-        let active_handlers = Arc::new(AtomicUsize::new(0));
-        spawn_broker_watchdog(
-            engine.clone(),
-            stopping.clone(),
-            Arc::clone(&active_handlers),
-            started,
-            stopped,
-        );
         stage = "listener";
-        accept_loop(&name, &engine, &stopping, &active_handlers, ready, host)
+        listen(&name, started)
     })();
     if result.is_err() {
         tracing::error!(
@@ -1011,3 +1377,7 @@ fn serve_broker(
     }
     result
 }
+
+#[cfg(test)]
+#[path = "server/tests.rs"]
+mod tests;

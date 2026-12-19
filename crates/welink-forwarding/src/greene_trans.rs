@@ -27,12 +27,6 @@ use windows_sys::Win32::{
 
 mod clipboard;
 pub(crate) mod local_path;
-#[cfg(feature = "realtest")]
-mod synthetic;
-#[cfg(feature = "realtest")]
-pub use synthetic::upload_synthetic_clipboard;
-#[cfg(all(test, feature = "realtest"))]
-pub(super) use synthetic::upload_synthetic_green;
 
 const CLIPBOARD_LEASE_NAME: &str = r"Global\JchTools-RedZoneClipboard-v1";
 
@@ -40,8 +34,39 @@ const CLIPBOARD_LEASE_NAME: &str = r"Global\JchTools-RedZoneClipboard-v1";
 enum UploadKind {
     Forwarding,
     Clipboard,
-    #[cfg(all(test, feature = "realtest"))]
-    SyntheticGreen,
+}
+
+enum ChildWait {
+    Running,
+    Exited(io::Result<std::process::ExitStatus>),
+}
+
+/// Poll the process handle separately from collecting the exit status; a
+/// failed handle wait requires cleanup, an exited process does not.
+trait LaunchedChild {
+    fn pid(&self) -> u32;
+    fn wait_step(&mut self, timeout: Duration) -> io::Result<ChildWait>;
+    fn stop(&mut self) -> Option<i32>;
+}
+
+impl LaunchedChild for Child {
+    fn pid(&self) -> u32 {
+        self.id()
+    }
+
+    fn wait_step(&mut self, timeout: Duration) -> io::Result<ChildWait> {
+        let wait_ms = u32::try_from(timeout.as_millis()).unwrap_or(250);
+        // SAFETY: 子进程句柄在等待期间保持打开，超时值小于 INFINITE。
+        match unsafe { WaitForSingleObject(self.as_raw_handle(), wait_ms) } {
+            WAIT_OBJECT_0 => Ok(ChildWait::Exited(self.wait())),
+            WAIT_TIMEOUT => Ok(ChildWait::Running),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    fn stop(&mut self) -> Option<i32> {
+        stop_child(self)
+    }
 }
 
 pub use clipboard::{ClipboardFailure, ClipboardTransfer, CLIPBOARD_ZIP};
@@ -107,6 +132,10 @@ pub(super) struct Transfer {
 
 impl Transfer {
     pub(super) fn configured() -> Result<Self, String> {
+        Self::configured_with(Self::discover)
+    }
+
+    fn configured_with(discover: impl FnOnce() -> Result<Self, String>) -> Result<Self, String> {
         let operation_id = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
         tracing::info!(
             operation_id,
@@ -116,7 +145,7 @@ impl Transfer {
             folder_source = "Windows_known_folders",
             "welink_transfer_request"
         );
-        match Self::discover() {
+        match discover() {
             Ok(transfer) => {
                 tracing::info!(operation_id, component = "welink_forwarding", peer = "GreeneTrans", stage = "configure", outcome = "local_ready", destination_visibility = "not_exposed_by_client", program = %transfer.tool.display(), log = %transfer.log.display(), "welink_transfer_result");
                 Ok(transfer)
@@ -137,13 +166,20 @@ impl Transfer {
     }
 
     fn discover() -> Result<Self, String> {
+        Self::discover_in(known_folder, || env::var_os("APPDATA").map(PathBuf::from))
+    }
+
+    fn discover_in(
+        mut folder: impl FnMut(&windows_sys::core::GUID) -> Option<PathBuf>,
+        inherited_appdata: impl FnOnce() -> Option<PathBuf>,
+    ) -> Result<Self, String> {
         use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData};
 
-        let installed = known_folder(&FOLDERID_ProgramFilesX86)
-            .ok_or("无法定位 Windows 的 GreeneTrans 安装目录")?;
-        let appdata = known_folder(&FOLDERID_RoamingAppData)
+        let installed =
+            folder(&FOLDERID_ProgramFilesX86).ok_or("无法定位 Windows 的 GreeneTrans 安装目录")?;
+        let appdata = folder(&FOLDERID_RoamingAppData)
             .ok_or("当前用户的应用数据目录不可用，无法读取 GreeneTrans 日志")?;
-        let inherited = env::var_os("APPDATA").map(PathBuf::from);
+        let inherited = inherited_appdata();
         Self::in_folders(&installed, &appdata, inherited.as_deref())
     }
 
@@ -174,38 +210,25 @@ impl Transfer {
     }
 
     pub(super) fn upload(&self, zip: &Path) -> Result<(), String> {
-        self.invoke(
-            Command::new(&self.tool),
-            zip,
-            PROCESS_TIMEOUT,
-            CONFIRM_TIMEOUT,
-        )
+        self.forwarding_upload(zip, (PROCESS_TIMEOUT, CONFIRM_TIMEOUT), Command::spawn)
     }
 
-    fn invoke(
+    fn forwarding_upload<C: LaunchedChild>(
         &self,
-        command: Command,
         zip: &Path,
-        process_timeout: Duration,
-        confirm_timeout: Duration,
+        timeouts: (Duration, Duration),
+        launch: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<(), String> {
-        self.invoke_with(
-            command,
-            zip,
-            UploadKind::Forwarding,
-            (process_timeout, confirm_timeout),
-            Command::spawn,
-        )
-        .map_err(ClipboardFailure::into_reason)
+        self.invoke_with(zip, UploadKind::Forwarding, timeouts, launch)
+            .map_err(ClipboardFailure::into_reason)
     }
 
-    fn invoke_with(
+    fn invoke_with<C: LaunchedChild>(
         &self,
-        mut command: Command,
         zip: &Path,
         kind: UploadKind,
         (process_timeout, confirm_timeout): (Duration, Duration),
-        launch: impl FnOnce(&mut Command) -> io::Result<Child>,
+        launch: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<(), ClipboardFailure> {
         let strict_receipt = !matches!(kind, UploadKind::Forwarding);
         let started = Instant::now();
@@ -279,6 +302,7 @@ impl Transfer {
             );
         };
         // OMP 后台在自身状态目录启动客户端，和待上传的包在同一目录。
+        let mut command = Command::new(&self.tool);
         command
             .arg("-r")
             .arg(&zip)
@@ -313,7 +337,7 @@ impl Transfer {
                 os_code = error.raw_os_error(),
             ),
         };
-        let pid = child.id();
+        let pid = child.pid();
         if !strict_receipt {
             tracing::info!(
                 operation_id,
@@ -328,23 +352,18 @@ impl Transfer {
         let process_deadline = Instant::now() + process_timeout;
         let status = loop {
             let remaining = process_deadline.saturating_duration_since(Instant::now());
-            let wait_ms = u32::try_from(remaining.min(CONFIRM_POLL).as_millis()).unwrap_or(250);
-            // SAFETY: 子进程句柄在等待期间保持打开，超时值小于 INFINITE。
-            let wait = unsafe { WaitForSingleObject(child.as_raw_handle(), wait_ms) };
-            match wait {
-                WAIT_OBJECT_0 => match child.wait() {
-                    Ok(status) => break status,
-                    Err(error) => failed!(
-                        Unconfirmed,
-                        "exit",
-                        "wait_error",
-                        "无法确认 GreeneTrans 上传工具的退出结果",
-                        pid,
-                        os_code = error.raw_os_error(),
-                    ),
-                },
-                WAIT_TIMEOUT if remaining.is_zero() => {
-                    let cleanup_os_code = stop_child(&mut child);
+            match child.wait_step(remaining.min(CONFIRM_POLL)) {
+                Ok(ChildWait::Exited(Ok(status))) => break status,
+                Ok(ChildWait::Exited(Err(error))) => failed!(
+                    Unconfirmed,
+                    "exit",
+                    "wait_error",
+                    "无法确认 GreeneTrans 上传工具的退出结果",
+                    pid,
+                    os_code = error.raw_os_error(),
+                ),
+                Ok(ChildWait::Running) if remaining.is_zero() => {
+                    let cleanup_os_code = child.stop();
                     failed!(
                         Unconfirmed,
                         "exit",
@@ -360,15 +379,14 @@ impl Transfer {
                         cleanup_os_code,
                     );
                 }
-                WAIT_TIMEOUT => {
+                Ok(ChildWait::Running) => {
                     // 仅查元数据，不用读权限句柄争抢正在写入的日志。
                     if !strict_receipt {
                         receipt.observe_empty_log(&self.log);
                     }
                 }
-                _ => {
-                    let os_code = io::Error::last_os_error().raw_os_error();
-                    let cleanup_os_code = stop_child(&mut child);
+                Err(error) => {
+                    let cleanup_os_code = child.stop();
                     failed!(
                         Unconfirmed,
                         "exit",
@@ -379,7 +397,7 @@ impl Transfer {
                             "无法确认 GreeneTrans 上传工具的退出结果"
                         },
                         pid,
-                        os_code,
+                        os_code = error.raw_os_error(),
                         cleanup_os_code,
                     );
                 }
@@ -524,7 +542,7 @@ fn open_log(path: &Path, metadata_only: bool) -> io::Result<Option<(File, Metada
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LogIdentity {
     volume: u32,
     index: (u32, u32),
@@ -558,7 +576,7 @@ fn log_boundary(log: &mut File, offset: u64) -> io::Result<[u8; LOG_BOUNDARY_BYT
     Ok(bytes)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Receipt {
     Confirmed,
     Rejected(u16),

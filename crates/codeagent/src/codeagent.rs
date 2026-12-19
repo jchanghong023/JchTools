@@ -3,9 +3,7 @@ use crate::service_exit::{Intake, Task};
 use jchtools_foundation::app_exit;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
-use std::path::PathBuf;
-#[cfg(feature = "test-hooks")]
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
@@ -23,6 +21,8 @@ use windows_sys::Win32::System::Registry::{
 
 const VALUE_NAME: &str = "JCH_CODEAGENT3_X_AUTH_TOKEN";
 const DEFAULT_INTERVAL: u64 = 60;
+const SERVICE_LOCK: &str = "codeagent-service.lock";
+const CONTROL_LOCK: &str = "codeagent-service-control.lock";
 const SYNC_REQUEST: &str = "codeagent-service.sync";
 type Result<T, E = String> = std::result::Result<T, E>;
 
@@ -67,17 +67,18 @@ pub struct Status {
 }
 
 fn db() -> Result<rusqlite::Connection> {
-    jchtools_foundation::xberg_settings::open(&jchtools_foundation::xberg_settings::state_dir()?)
+    open_db(&jchtools_foundation::xberg_settings::state_dir()?)
+}
+
+fn open_db(root: &Path) -> Result<rusqlite::Connection> {
+    jchtools_foundation::xberg_settings::open(root)
         .map_err(|_| "CodeAgent 配置数据库不可用".into())
 }
 
 // CA-05：后台存储操作不等待 SQLite 争用，凭据检查不依赖存储即时可用。
-fn service_db() -> Result<rusqlite::Connection> {
-    jchtools_foundation::xberg_settings::open_with_timeout(
-        &jchtools_foundation::xberg_settings::state_dir()?,
-        Duration::ZERO,
-    )
-    .map_err(|_| "CodeAgent 配置数据库不可用".into())
+fn service_db(root: &Path) -> Result<rusqlite::Connection> {
+    jchtools_foundation::xberg_settings::open_with_timeout(root, Duration::ZERO)
+        .map_err(|_| "CodeAgent 配置数据库不可用".into())
 }
 
 pub fn load_interval() -> Result<u64> {
@@ -105,7 +106,11 @@ fn read_auto_sync(connection: &rusqlite::Connection) -> Result<bool> {
 }
 
 pub fn save_auto_sync(enabled: bool) -> Result<()> {
-    db()?.execute(
+    save_auto_sync_to(&db()?, enabled)
+}
+
+fn save_auto_sync_to(connection: &rusqlite::Connection, enabled: bool) -> Result<()> {
+    connection.execute(
         "INSERT INTO app_settings(key,value) VALUES('codeagent_auto_sync',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [if enabled { "1" } else { "0" }],
     ).map_err(|_| "保存 CodeAgent 自动同步开关失败")?;
@@ -138,7 +143,11 @@ pub fn parse_interval(value: &str) -> Result<u64> {
 
 pub fn save_interval(value: &str) -> Result<()> {
     let seconds = parse_interval(value)?;
-    db()?.execute(
+    save_interval_to(&db()?, seconds)
+}
+
+fn save_interval_to(connection: &rusqlite::Connection, seconds: u64) -> Result<()> {
+    connection.execute(
         "INSERT INTO app_settings(key,value) VALUES('codeagent_interval_seconds',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [seconds.to_string()],
     ).map_err(|_| "保存 CodeAgent 检查间隔失败")?;
@@ -151,13 +160,8 @@ pub fn save_interval(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn lock_file() -> Result<File> {
-    named_lock_file("codeagent-service.lock")
-}
-
-fn named_lock_file(name: &str) -> Result<File> {
-    let root = jchtools_foundation::xberg_settings::state_dir()?;
-    std::fs::create_dir_all(&root).map_err(|error| {
+fn open_lock_file(root: &Path, name: &str) -> Result<File> {
+    std::fs::create_dir_all(root).map_err(|error| {
         tracing::error!(event = "codeagent_lock_failed", stage = "create_state_directory", path = %root.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "无法创建 CodeAgent 状态目录");
         "创建 CodeAgent 状态目录失败"
     })?;
@@ -206,7 +210,14 @@ fn try_acquire_lock(
 }
 
 fn is_running() -> Result<bool> {
-    let mut lock = lock_file()?;
+    running_at(&jchtools_foundation::xberg_settings::state_dir()?)
+}
+
+fn running_at(root: &Path) -> Result<bool> {
+    service_running(&mut open_lock_file(root, SERVICE_LOCK)?)
+}
+
+fn service_running(lock: &mut impl Read) -> Result<bool> {
     // Windows ReadFile 遇到后台独占锁会失败（空文件亦如此），但读取本身不持锁。
     match lock.read(&mut [0]) {
         Ok(_) => Ok(false),
@@ -218,31 +229,36 @@ fn is_running() -> Result<bool> {
     }
 }
 
-fn control_lock_file() -> Result<File> {
-    named_lock_file("codeagent-service-control.lock")
+// CA-08：启动清理旧请求与维护请求串行，避免请求在启动握手中丢失。
+fn control_lock(root: &Path) -> Result<File> {
+    let lock = open_lock_file(root, CONTROL_LOCK)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    acquire_control_lock(lock, || Instant::now() >= deadline, || {
+        std::thread::sleep(Duration::from_millis(50));
+    })
 }
 
-// CA-08：启动清理旧请求与维护请求串行，避免请求在启动握手中丢失。
-fn control_lock() -> Result<File> {
-    let lock = control_lock_file()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+fn acquire_control_lock(
+    lock: File,
+    expired: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+) -> Result<File> {
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => return Ok(lock),
-            Err(error) if is_lock_contended(&error) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
+            Err(error) if is_lock_contended(&error) && !expired() => {
+                pause();
             }
             Err(error) => {
-                tracing::error!(event = "codeagent_lock_failed", stage = "acquire_control_lock", contended = is_lock_contended(&error), timed_out = Instant::now() >= deadline, error_type = ?error.kind(), error_code = error.raw_os_error(), "无法取得 CodeAgent 维护锁");
+                tracing::error!(event = "codeagent_lock_failed", stage = "acquire_control_lock", contended = is_lock_contended(&error), timed_out = expired(), error_type = ?error.kind(), error_code = error.raw_os_error(), "无法取得 CodeAgent 维护锁");
                 return Err("取得 CodeAgent 维护锁失败".into());
             }
         }
     }
 }
 
-fn remove_stop_request() -> Result<()> {
-    let path = jchtools_foundation::xberg_settings::state_dir()?.join("codeagent-service.stop");
-    match std::fs::remove_file(path) {
+fn remove_stop_request(root: &Path) -> Result<()> {
+    match std::fs::remove_file(root.join("codeagent-service.stop")) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err("清理 CodeAgent 维护请求失败".into()),
@@ -252,79 +268,139 @@ fn remove_stop_request() -> Result<()> {
 /// CA-08：只请求本应用后台自然退出，不依赖 SQLite，不终止任何进程。
 /// 返回成功前等待持锁进程退出及单实例锁释放，安装器随后才可替换/删除镜像。
 pub fn stop() -> Result<()> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
-    };
+    stop_at(
+        &jchtools_foundation::xberg_settings::state_dir()?,
+        open_exit_wait,
+        |running| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            wait_for_lock_release(running, || Instant::now() >= deadline, || {
+                std::thread::sleep(Duration::from_millis(25));
+            })
+        },
+    )
+}
 
-    #[cfg(feature = "test-hooks")]
-    test_isolation()?;
-    let _control = control_lock()?;
-    if !is_running()? {
-        return remove_stop_request();
+fn stop_at<W>(
+    root: &Path,
+    open_exit_wait: impl FnOnce(u32) -> Result<W>,
+    wait_for_release: impl FnOnce(&mut dyn FnMut() -> Result<bool>) -> Result<()>,
+) -> Result<()>
+where
+    W: FnOnce() -> Result<()>,
+{
+    let _control = control_lock(root)?;
+    let mut running = || running_at(root);
+    if !running()? {
+        return remove_stop_request(root);
     }
-    let root = jchtools_foundation::xberg_settings::state_dir()?;
     let pid = std::fs::read_to_string(root.join("codeagent-service.pid"))
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|pid| *pid != 0)
         .ok_or("读取 CodeAgent 后台进程身份失败")?;
+    let wait_for_exit = open_exit_wait(pid)?;
+    std::fs::write(root.join("codeagent-service.stop"), b"stop")
+        .map_err(|_| "发送 CodeAgent 维护请求失败")?;
+    wait_for_exit()?;
+    wait_for_release(&mut running)?;
+    remove_stop_request(root)
+}
+
+fn open_exit_wait(pid: u32) -> Result<impl FnOnce() -> Result<()>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
     // SAFETY: PID 由持锁的本应用实例发布；只申请同步权限，不修改或终止进程。
     let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     let process = if raw.is_null() {
-        if std::io::Error::last_os_error().raw_os_error()
-            != Some(ERROR_INVALID_PARAMETER.cast_signed())
-        {
-            return Err("打开 CodeAgent 后台退出等待句柄失败".into());
-        }
-        None // 在读取 PID 后已经自然退出。
+        Err(std::io::Error::last_os_error())
     } else {
         // SAFETY: 本函数拥有 OpenProcess 返回的唯一有效句柄。
-        Some(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw.cast()) })
     };
-    std::fs::write(root.join("codeagent-service.stop"), b"stop")
-        .map_err(|_| "发送 CodeAgent 维护请求失败")?;
-    if let Some(process) = process.filter(|_| !app_exit::ControlEndpoint::Background.owns_pid(pid))
-    {
-        // SAFETY: OwnedHandle 保证句柄在整个有界等待期间有效。
-        if unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 15_000) } != WAIT_OBJECT_0 {
+    process_exit_wait(
+        process,
+        move || app_exit::ControlEndpoint::Background.owns_pid(pid),
+        |process| {
+            // SAFETY: OwnedHandle 保证句柄在整个有界等待期间有效。
+            unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 15_000) }
+        },
+    )
+}
+
+fn process_exit_wait<P>(
+    process: std::io::Result<P>,
+    hosted: impl FnOnce() -> bool,
+    wait: impl FnOnce(P) -> u32,
+) -> Result<impl FnOnce() -> Result<()>> {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+
+    let process = match process {
+        Ok(process) => Some(process),
+        // 在读取 PID 后已经自然退出。
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) => None,
+        Err(_) => return Err("打开 CodeAgent 后台退出等待句柄失败".into()),
+    };
+    Ok(move || {
+        if process.filter(|_| !hosted()).is_some_and(|process| wait(process) != WAIT_OBJECT_0) {
             return Err("等待 CodeAgent 后台自然退出失败".into());
         }
-    }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while is_running()? {
-        if Instant::now() >= deadline {
+        Ok(())
+    })
+}
+
+fn wait_for_lock_release(
+    mut running: impl FnMut() -> Result<bool>,
+    expired: impl Fn() -> bool,
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    while running()? {
+        if expired() {
             return Err("CodeAgent 后台单实例锁尚未释放".into());
         }
-        std::thread::sleep(Duration::from_millis(25));
+        pause();
     }
-    remove_stop_request()
+    Ok(())
 }
 
 pub fn status() -> Result<Status> {
-    let connection = db()?;
-    let mut state = read_status(&connection)?;
+    status_from(&db()?, is_running)
+}
+
+fn status_from(
+    connection: &rusqlite::Connection,
+    running: impl FnOnce() -> Result<bool>,
+) -> Result<Status> {
+    let mut state = read_status(connection, running)?;
     if state.interval_seconds == 0 {
-        state.interval_seconds = read_interval(&connection)?;
+        state.interval_seconds = read_interval(connection)?;
     }
     Ok(state)
 }
 
 /// 同一连接读取后台有效状态、已保存间隔和开关；有效间隔非零时不覆盖它。
 pub fn status_with_settings() -> Result<(Status, u64, bool)> {
-    let connection = db()?;
-    let mut state = read_status(&connection)?;
-    let (saved, auto_sync) = read_schedule(&connection)?;
+    status_with_settings_from(&db()?, is_running)
+}
+
+fn status_with_settings_from(
+    connection: &rusqlite::Connection,
+    running: impl FnOnce() -> Result<bool>,
+) -> Result<(Status, u64, bool)> {
+    let mut state = read_status(connection, running)?;
+    let (saved, auto_sync) = read_schedule(connection)?;
     if state.interval_seconds == 0 {
         state.interval_seconds = saved;
     }
     Ok((state, saved, auto_sync))
 }
 
-fn read_status(connection: &rusqlite::Connection) -> Result<Status> {
+fn read_status(
+    connection: &rusqlite::Connection,
+    running: impl FnOnce() -> Result<bool>,
+) -> Result<Status> {
     let mut state = read_record(connection)?;
-    state.running = is_running()?;
+    state.running = running()?;
     if !state.running {
         state.pid = None;
     }
@@ -345,9 +421,13 @@ fn read_record(connection: &rusqlite::Connection) -> Result<Status> {
         |value| serde_json::from_str(&value).map_err(|_| "CodeAgent 状态记录无效".into()),
     )
 }
-fn publish(state: &Status) -> Result<()> {
+fn publish(root: &Path, state: &Status) -> Result<()> {
+    publish_to(&service_db(root)?, state)
+}
+
+fn publish_to(connection: &rusqlite::Connection, state: &Status) -> Result<()> {
     let value = serde_json::to_string(state).map_err(|_| "编码 CodeAgent 状态失败")?;
-    service_db()?.execute(
+    connection.execute(
         "INSERT INTO app_settings(key,value) VALUES('codeagent_status',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [value],
     ).map_err(|_| "保存 CodeAgent 状态失败")?;
     Ok(())
@@ -355,109 +435,76 @@ fn publish(state: &Status) -> Result<()> {
 
 /// CA-05：调用方只启动并观察，不拥有服务；单实例的最终裁决在服务持有的文件锁。
 pub fn ensure_started() -> Result<Status> {
-    if !is_running()? {
-        app_exit::ControlEndpoint::Background.activate("codeagent")?;
-    }
-    wait_until_service_ready()
+    ensure_started_at(
+        &jchtools_foundation::xberg_settings::state_dir()?,
+        activate_background,
+        pause_status_poll,
+    )
 }
 
-#[cfg(feature = "test-hooks")]
-fn ensure_started_with(executable: PathBuf) -> Result<Status> {
-    // 状态存储不可用不能阻止首次启动；先只观察独占锁，再读取安全状态。
-    let running = is_running()?;
-    if running {
-        let current = status()?;
-        if current.pid.is_some() {
-            return Ok(current);
-        }
-    }
-    if !running {
-        use std::os::windows::process::CommandExt;
-        let started = Instant::now();
-        tracing::info!(event = "codeagent_service_spawn_started", executable = %executable.display(), argument = "--codeagent-service", timeout_ms = 5000, "启动 CodeAgent 独立后台");
-        let child = Command::new(&executable)
-            .arg("--codeagent-service")
-            .creation_flags(0x0800_0000 | 0x0000_0008) // CREATE_NO_WINDOW | DETACHED_PROCESS
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                tracing::error!(event = "codeagent_service_spawn_failed", executable = %executable.display(), error_kind = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = started.elapsed().as_millis() as u64, "启动 CodeAgent 独立后台失败");
-                "启动 CodeAgent 独立后台失败"
-            })?;
-        tracing::info!(
-            component = "codeagent",
-            event = "codeagent_service_spawned",
-            peer_pid = child.id(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "CodeAgent 独立后台已启动"
-        );
-    }
-    wait_until_service_ready()
+fn activate_background() -> Result<()> {
+    app_exit::ControlEndpoint::Background.activate("codeagent").map(drop)
 }
 
-fn wait_until_service_ready() -> Result<Status> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+fn pause_status_poll() {
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+fn ensure_started_at(
+    root: &Path,
+    activate: impl FnOnce() -> Result<()>,
+    pause: impl FnMut(),
+) -> Result<Status> {
+    ensure_started_with(
+        || running_at(root),
+        activate,
+        || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            wait_until_service_ready(
+                || status_from(&open_db(root)?, || running_at(root)),
+                || Instant::now() < deadline,
+                pause,
+            )
+        },
+    )
+}
+
+fn ensure_started_with(
+    running: impl FnOnce() -> Result<bool>,
+    activate: impl FnOnce() -> Result<()>,
+    wait: impl FnOnce() -> Result<Status>,
+) -> Result<Status> {
+    if !running()? {
+        activate()?;
+    }
+    wait()
+}
+
+fn wait_until_service_ready(
+    mut status: impl FnMut() -> Result<Status>,
+    mut time_left: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> Result<Status> {
+    while time_left() {
         let current = status()?;
         if current.running && current.pid.is_some() {
             return Ok(current);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        pause();
     }
     Err("CodeAgent 后台尚未就绪，请重新打开页面".into())
-}
-
-/// test-hooks 的真实入口仍使用相同的启动路径；只允许调用方指定受检主程序。
-#[cfg(feature = "test-hooks")]
-pub fn ensure_started_for_test(executable: PathBuf) -> Result<Status> {
-    if test_isolation()?.is_none() {
-        return Err("CodeAgent 测试必须配置隔离凭据、注册表及状态目录".into());
-    }
-    ensure_started_with(executable)
 }
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(feature = "test-hooks")]
-fn test_isolation() -> Result<Option<(PathBuf, String)>> {
-    let source = std::env::var_os("JCHTOOLS_TEST_CODEAGENT_CREDENTIALS");
-    let registry = std::env::var_os("JCHTOOLS_TEST_CODEAGENT_REGISTRY");
-    if source.is_none() && registry.is_none() {
-        return Ok(None);
-    }
-    // 非 Unicode 值也属于已配置隔离；转换失败必须拒绝，不能当作变量未设置。
-    let registry = registry.and_then(|value| value.into_string().ok());
-    let source = source.map(PathBuf::from).filter(|path| path.is_absolute());
-    let root = std::env::var_os("JCHTOOLS_TEST_STATE_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-    match (source, registry, root) {
-        (Some(source), Some(registry), Some(_))
-            if registry.starts_with("Software\\JchTools\\Tests\\CodeAgent\\")
-                && !registry.contains('\0') =>
-        {
-            Ok(Some((source, registry)))
-        }
-        _ => Err("CodeAgent 测试隔离配置不完整，拒绝访问真实凭据或注册表".into()),
-    }
+fn locations() -> Result<(PathBuf, String)> {
+    locations_for(jchtools_foundation::logging::environment_var("USERPROFILE"))
 }
 
-fn locations() -> Result<(PathBuf, String)> {
-    #[cfg(feature = "test-hooks")]
-    {
-        if let Some(locations) = test_isolation()? {
-            return Ok(locations);
-        }
-        if std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some() {
-            return Err("缺少隔离凭据，拒绝访问用户注册表".into());
-        }
-    }
-    let profile = jchtools_foundation::logging::environment_var("USERPROFILE")
-        .ok_or("无法定位当前用户凭据目录")?;
+fn locations_for(profile: Option<std::ffi::OsString>) -> Result<(PathBuf, String)> {
+    let profile = profile.ok_or("无法定位当前用户凭据目录")?;
     Ok((
         PathBuf::from(profile)
             .join(".cac")
@@ -508,6 +555,18 @@ fn decode_base64(value: &str) -> std::result::Result<Vec<u8>, CheckResult> {
 
 /// CA-02：只使用 CurrentUser、NULL 熵及禁止交互的 DPAPI，错误不含密文或明文。
 pub fn decrypt_token(ciphertext: &[u8]) -> std::result::Result<String, CheckResult> {
+    decrypt_token_with(ciphertext, dpapi_unprotect)
+}
+
+fn decrypt_token_with(
+    ciphertext: &[u8],
+    unprotect: impl Fn(&[u8]) -> std::result::Result<Vec<u8>, CheckResult>,
+) -> std::result::Result<String, CheckResult> {
+    let bytes = unprotect(ciphertext)?;
+    String::from_utf8(bytes).map_err(|_| CheckResult::InvalidUtf8)
+}
+
+fn dpapi_unprotect(ciphertext: &[u8]) -> std::result::Result<Vec<u8>, CheckResult> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(ciphertext.len()).map_err(|_| CheckResult::DecryptFailed)?,
         pbData: ciphertext.as_ptr().cast_mut(),
@@ -534,18 +593,41 @@ pub fn decrypt_token(ciphertext: &[u8]) -> std::result::Result<String, CheckResu
     if output.pbData.is_null() {
         return Err(CheckResult::DecryptFailed);
     }
-    // SAFETY: DPAPI 输出是 cbData 字节的有效分配；释放前清除本机明文缓冲区。
+    // SAFETY: DPAPI 输出是 cbData 字节的有效分配；复制后清除本机明文缓冲区并只释放一次。
     let bytes = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
-    let token = std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .map_err(|_| CheckResult::InvalidUtf8);
+    let plaintext = bytes.to_vec();
     for byte in bytes {
         // SAFETY: byte 是上述有效输出缓冲区中独占借用的可写字节。
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     // SAFETY: 该指针由 DPAPI 分配，已停止访问且只释放一次。
     unsafe { LocalFree(output.pbData.cast()) };
-    token
+    Ok(plaintext)
+}
+
+/// 测试替身：仅合成标记加明文，不调用真实 DPAPI、不接触任何真实账户。
+#[cfg(test)]
+const FAKE_PROTECT_PREFIX: &[u8] = b"\0fake-dpapi\0";
+
+/// 测试替身的“保护”：给合成明文加上固定标记。
+#[cfg(test)]
+pub(crate) fn fake_protect(plaintext: &[u8]) -> Vec<u8> {
+    [FAKE_PROTECT_PREFIX, plaintext].concat()
+}
+
+/// 测试替身的“解保护”：缺少标记即解密失败，与真实 DPAPI 的失败分类一致。
+#[cfg(test)]
+pub(crate) fn fake_unprotect(ciphertext: &[u8]) -> std::result::Result<Vec<u8>, CheckResult> {
+    ciphertext
+        .strip_prefix(FAKE_PROTECT_PREFIX)
+        .map(<[u8]>::to_vec)
+        .ok_or(CheckResult::DecryptFailed)
+}
+
+/// 测试替身的完整解密：与生产共用 UTF-8 分类逻辑。
+#[cfg(test)]
+pub(crate) fn fake_decrypt_token(ciphertext: &[u8]) -> std::result::Result<String, CheckResult> {
+    decrypt_token_with(ciphertext, fake_unprotect)
 }
 
 struct RegistryKey(HKEY);
@@ -556,25 +638,21 @@ impl Drop for RegistryKey {
     }
 }
 
-fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult, CheckResult> {
-    let operation_id = jchtools_foundation::logging::new_operation_id();
-    tracing::debug!(event = "codeagent_registry_update_requested", %operation_id, key = %subkey, value_name = VALUE_NAME, "请求更新注册表凭据");
-    let span = jchtools_foundation::logging::operation_span_with_id(
-        "codeagent",
-        "registry_update",
-        &operation_id,
-    );
-    let _entered = span.enter();
-    let started = Instant::now();
-    let result = (|| {
-        if token.is_empty() || token.contains('\0') {
-            return Err(CheckResult::RegistryFailed);
-        }
+trait RegistryValue {
+    fn query(&self, kind: &mut u32, size: &mut u32, value: Option<&mut [u16]>) -> u32;
+    fn set(&self, value: &[u16], size: u32) -> u32;
+}
+
+struct WinRegistryValue {
+    key: RegistryKey,
+    name: Vec<u16>,
+}
+
+impl WinRegistryValue {
+    fn open(subkey: &str) -> Result<Self, u32> {
         let subkey = wide(subkey);
-        let name = wide(VALUE_NAME);
-        let value = wide(token);
         let mut raw = std::ptr::null_mut();
-        // SAFETY: 凭据已成功解密；仅打开或创建当前用户目标键，生产路径固定为 Environment。
+        // SAFETY: 仅打开或创建当前用户目标键，生产路径固定为 Environment。
         let code = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -588,6 +666,71 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
                 std::ptr::null_mut(),
             )
         };
+        if code != ERROR_SUCCESS {
+            return Err(code);
+        }
+        Ok(Self {
+            key: RegistryKey(raw),
+            name: wide(VALUE_NAME),
+        })
+    }
+}
+
+impl RegistryValue for WinRegistryValue {
+    fn query(&self, kind: &mut u32, size: &mut u32, value: Option<&mut [u16]>) -> u32 {
+        // SAFETY: 名称以 NUL 结尾；输出缓冲区为空或按前一次查询的大小分配。
+        unsafe {
+            RegQueryValueExW(
+                self.key.0,
+                self.name.as_ptr(),
+                std::ptr::null(),
+                kind,
+                value.map_or(std::ptr::null_mut(), |value| value.as_mut_ptr().cast()),
+                size,
+            )
+        }
+    }
+
+    fn set(&self, value: &[u16], size: u32) -> u32 {
+        // SAFETY: UTF-16 REG_SZ 包含终止 NUL，size 为真实字节数。
+        unsafe {
+            RegSetValueExW(
+                self.key.0,
+                self.name.as_ptr(),
+                0,
+                REG_SZ,
+                value.as_ptr().cast(),
+                size,
+            )
+        }
+    }
+}
+
+fn update_registry(subkey: &str, token: &str) -> Result<CheckResult, CheckResult> {
+    update_registry_with(subkey, token, WinRegistryValue::open)
+}
+
+fn update_registry_with<V: RegistryValue>(
+    subkey: &str,
+    token: &str,
+    open: impl FnOnce(&str) -> Result<V, u32>,
+) -> Result<CheckResult, CheckResult> {
+    let operation_id = jchtools_foundation::logging::new_operation_id();
+    tracing::debug!(event = "codeagent_registry_update_requested", %operation_id, key = %subkey, value_name = VALUE_NAME, "请求更新注册表凭据");
+    let span = jchtools_foundation::logging::operation_span_with_id(
+        "codeagent",
+        "registry_update",
+        &operation_id,
+    );
+    let _entered = span.enter();
+    let started = Instant::now();
+    let result = (|| {
+        if token.is_empty() || token.contains('\0') {
+            return Err(CheckResult::RegistryFailed);
+        }
+        let value = wide(token);
+        let key = open(subkey);
+        let code = key.as_ref().err().copied().unwrap_or(ERROR_SUCCESS);
         tracing::debug!(
             event = "codeagent_registry_stage",
             stage = "create_or_open",
@@ -597,23 +740,10 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
             elapsed_ms = started.elapsed().as_millis() as u64,
             "注册表操作完成"
         );
-        if code != ERROR_SUCCESS {
-            return Err(CheckResult::RegistryFailed);
-        }
-        let key = RegistryKey(raw);
+        let key = key.map_err(|_| CheckResult::RegistryFailed)?;
         let mut kind = 0;
         let mut size = 0;
-        // SAFETY: 句柄有效，名称以 NUL 结尾；本次只写入类型与所需字节数。
-        let queried = unsafe {
-            RegQueryValueExW(
-                key.0,
-                name.as_ptr(),
-                std::ptr::null(),
-                &raw mut kind,
-                std::ptr::null_mut(),
-                &raw mut size,
-            )
-        };
+        let queried = key.query(&mut kind, &mut size, None);
         tracing::debug!(
             event = "codeagent_registry_stage",
             stage = "query_size",
@@ -629,17 +759,7 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
         }
         if queried == ERROR_SUCCESS && kind == REG_SZ && size as usize == value.len() * 2 {
             let mut current = vec![0u16; value.len()];
-            // SAFETY: 缓冲区按查询所得字节数分配，名称和句柄在调用期间有效。
-            let code = unsafe {
-                RegQueryValueExW(
-                    key.0,
-                    name.as_ptr(),
-                    std::ptr::null(),
-                    &raw mut kind,
-                    current.as_mut_ptr().cast(),
-                    &raw mut size,
-                )
-            };
+            let code = key.query(&mut kind, &mut size, Some(&mut current));
             tracing::debug!(
                 event = "codeagent_registry_stage",
                 stage = "query_value",
@@ -658,9 +778,7 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
             }
         }
         let size = u32::try_from(value.len() * 2).map_err(|_| CheckResult::RegistryFailed)?;
-        // SAFETY: UTF-16 REG_SZ 包含终止 NUL，size 为真实字节数。
-        let code =
-            unsafe { RegSetValueExW(key.0, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), size) };
+        let code = key.set(&value, size);
         tracing::debug!(
             event = "codeagent_registry_stage",
             stage = "set_value",
@@ -689,94 +807,124 @@ fn update_registry(subkey: &str, token: &str) -> std::result::Result<CheckResult
 
 /// CA-03 / CA-07：全部读取与解密完成后才可能写注册表；失败不触碰已有值。
 pub fn check_once() -> CheckResult {
-    synchronize(|| {})
+    synchronize(
+        |source| std::fs::read(source),
+        decrypt_token,
+        locations(),
+        update_registry,
+    )
 }
 
-#[cfg(all(test, feature = "realtest"))]
-mod credential_source;
-
-#[cfg(all(test, feature = "realtest"))]
-pub(crate) fn check_local_credentials() -> CheckResult {
-    synchronize_with(credential_source::read_local_credentials, || {})
-}
+#[cfg(test)]
+mod tests;
 
 pub(crate) fn sync_now() -> bool {
-    !check_once().failed() && read_token().is_ok()
+    sync_and_confirm(check_once, read_token)
+}
+
+fn sync_and_confirm(check: impl FnOnce() -> CheckResult, read: impl FnOnce() -> Result<String>) -> bool {
+    !check().failed() && read().is_ok()
 }
 
 /// 由 GUI 工作线程请求一次本地检查。请求文件在后台发布检查结果后移除。
 pub fn sync_local_now() -> Result<()> {
-    if app_exit::paused() {
+    sync_local_now_with(
+        app_exit::paused(),
+        jchtools_foundation::xberg_settings::state_dir,
+        activate_background,
+        pause_status_poll,
+    )
+}
+
+fn sync_local_now_with(
+    paused: bool,
+    root: impl FnOnce() -> Result<PathBuf>,
+    activate: impl FnOnce() -> Result<()>,
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    if paused {
         return Err("应用正在退出，暂不受理 CodeAgent 凭据同步".into());
     }
-    ensure_started()?;
-    let request = jchtools_foundation::xberg_settings::state_dir()?.join(SYNC_REQUEST);
-    File::create_new(&request).map_err(|error| {
+    let root = root()?;
+    ensure_started_at(&root, activate, &mut pause)?;
+    let request = root.join(SYNC_REQUEST);
+    create_sync_request(&request)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    wait_for_sync(
+        &request,
+        || running_at(&root),
+        || Instant::now() < deadline,
+        pause,
+    )
+}
+
+fn create_sync_request(request: &Path) -> Result<()> {
+    File::create_new(request).map_err(|error| {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             "CodeAgent 凭据同步正在进行"
         } else {
             "发送 CodeAgent 凭据同步请求失败"
         }
     })?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+    Ok(())
+}
+
+fn wait_for_sync(
+    request: &Path,
+    mut running: impl FnMut() -> Result<bool>,
+    mut time_left: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    while time_left() {
         if !request
             .try_exists()
             .map_err(|_| "读取 CodeAgent 同步进度失败")?
         {
             return Ok(());
         }
-        if !is_running()? {
+        if !running()? {
             return Err("CodeAgent 后台已停止，未完成凭据同步".into());
         }
-        std::thread::sleep(Duration::from_millis(50));
+        pause();
     }
     Err("等待 CodeAgent 凭据同步结果超时".into())
-}
-
-#[cfg(feature = "test-hooks")]
-pub fn check_observed_for_test(after_read: impl FnOnce()) -> Result<CheckResult> {
-    test_isolation()?.ok_or("测试需要隔离凭据和注册表")?;
-    Ok(synchronize(after_read))
 }
 
 pub(crate) fn read_token() -> Result<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     let (_, registry) = locations()?;
+    let subkey = wide(&registry);
+    let name = wide(VALUE_NAME);
+    read_registry_token(&registry, |value, size| {
+        // SAFETY: 名称以 NUL 结束，空缓冲区仅查询大小；非空时按上次返回的字节数分配。
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                value.map_or(std::ptr::null_mut(), |value| value.as_mut_ptr().cast()),
+                size,
+            )
+        }
+    })
+}
+
+fn read_registry_token(
+    registry: &str,
+    mut query: impl FnMut(Option<&mut [u16]>, &mut u32) -> u32,
+) -> Result<String> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     tracing::debug!(event = "codeagent_registry_read_requested", %operation_id, key = %registry, value_name = VALUE_NAME, "请求读取注册表凭据");
-    let registry = wide(&registry);
-    let name = wide(VALUE_NAME);
     let mut size = 0;
-    // SAFETY: 名称以 NUL 结束，空缓冲区仅查询当前用户 REG_SZ 所需字节数。
-    let code = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            registry.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &raw mut size,
-        )
-    };
+    let code = query(None, &mut size);
     if code != ERROR_SUCCESS || !(4..=65_536).contains(&size) || !size.is_multiple_of(2) {
         tracing::warn!(event = "codeagent_registry_read_failed", %operation_id, stage = "size", error_code = code, size, "读取注册表凭据失败");
         return Err("本机凭据不可用".into());
     }
     let mut value = vec![0u16; size as usize / 2];
-    // SAFETY: 缓冲区按上次返回的字节数分配，长度变化时以本次返回码及实际大小为准。
-    let code = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            registry.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
-            value.as_mut_ptr().cast(),
-            &raw mut size,
-        )
-    };
+    let code = query(Some(&mut value), &mut size);
     if code != ERROR_SUCCESS || size <= 2 || !size.is_multiple_of(2) {
         tracing::warn!(event = "codeagent_registry_read_failed", %operation_id, stage = "value", error_code = code, size, "读取注册表凭据失败");
         return Err("本机凭据不可用".into());
@@ -787,13 +935,11 @@ pub(crate) fn read_token() -> Result<String> {
     result
 }
 
-fn synchronize(after_read: impl FnOnce()) -> CheckResult {
-    synchronize_with(|source| std::fs::read(source), after_read)
-}
-
-fn synchronize_with(
-    read: impl FnOnce(&std::path::Path) -> std::io::Result<Vec<u8>>,
-    after_read: impl FnOnce(),
+fn synchronize(
+    read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+    decrypt: impl Fn(&[u8]) -> Result<String, CheckResult>,
+    locations: Result<(PathBuf, String)>,
+    update: impl FnOnce(&str, &str) -> Result<CheckResult, CheckResult>,
 ) -> CheckResult {
     // CS-06：周期与按需使用同一把锁，从读取文件前一直持有到注册表写入完成。
     static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -804,7 +950,7 @@ fn synchronize_with(
     let _entered = span.enter();
     tracing::info!(event = "codeagent_check_started", "CodeAgent 检查开始");
     let result = (|| {
-        let (source, registry) = locations().map_err(|_| CheckResult::ReadFailed)?;
+        let (source, registry) = locations.map_err(|_| CheckResult::ReadFailed)?;
         let started = Instant::now();
         tracing::debug!(event = "codeagent_source_read_requested", path = %source.display(), "读取凭据来源文件");
         let bytes = read(&source).map_err(|error| {
@@ -821,12 +967,11 @@ fn synchronize_with(
             .ok_or(CheckResult::DecodeFailed)?;
         let decrypt_started = Instant::now();
         tracing::debug!(event = "codeagent_decrypt_requested", path = %source.display(), "开始解码和解密凭据");
-        let token = decode_base64(encoded).and_then(|bytes| decrypt_token(&bytes)).inspect_err(|result| {
+        let token = decode_base64(encoded).and_then(|bytes| decrypt(&bytes)).inspect_err(|result| {
             tracing::warn!(event = "codeagent_decrypt_failed", path = %source.display(), ?result, elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解码或解密失败");
         })?;
         tracing::debug!(event = "codeagent_decrypt_completed", path = %source.display(), elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解密完成");
-        after_read();
-        update_registry(&registry, &token)
+        update(&registry, &token)
     })()
     .unwrap_or_else(|result| result);
     if result.failed() {
@@ -837,91 +982,83 @@ fn synchronize_with(
     result
 }
 
-/// CA-04 / CA-05：后台拥有锁到退出，GUI 生命周期与本循环无关；维护期间不等待重启。
-pub fn serve() -> Result<()> {
-    #[cfg(feature = "test-hooks")]
-    test_isolation()?;
-    let control = control_lock_file()?;
-    let control = match try_acquire_lock(
+fn prepare_service(root: &Path, pid: u32) -> Result<Option<(File, File)>> {
+    let control = open_lock_file(root, CONTROL_LOCK)?;
+    let Some(control) = try_acquire_lock(
         control,
         "codeagent_service_maintenance_active",
         "CodeAgent 正在维护，后台不启动",
         "取得 CodeAgent 维护锁失败",
-    ) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(()),
-        Err(error) => return Err(error),
+    )? else {
+        return Ok(None);
     };
-    let lock = lock_file()?;
-    let lock = match try_acquire_lock(
+    let lock = open_lock_file(root, SERVICE_LOCK)?;
+    let Some(lock) = try_acquire_lock(
         lock,
         "codeagent_service_already_running",
         "CodeAgent 后台已在运行",
         "取得 CodeAgent 后台单实例锁失败",
-    ) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(()),
-        Err(error) => return Err(error),
+    )? else {
+        return Ok(None);
     };
-    remove_stop_request()?;
-    let root = jchtools_foundation::xberg_settings::state_dir()?;
-    let stop_request = root.join("codeagent-service.stop");
-    let sync_request = root.join(SYNC_REQUEST);
-    std::fs::write(
-        root.join("codeagent-service.pid"),
-        std::process::id().to_string(),
-    )
-    .map_err(|_| "发布 CodeAgent 后台进程身份失败")?;
+    remove_stop_request(root)?;
+    std::fs::write(root.join("codeagent-service.pid"), pid.to_string())
+        .map_err(|_| "发布 CodeAgent 后台进程身份失败")?;
+    Ok(Some((control, lock)))
+}
+
+/// CA-04 / CA-05：后台拥有锁到退出，GUI 生命周期与本循环无关；维护期间不等待重启。
+pub fn serve() -> Result<()> {
     // 锁保持到服务进程真正结束（包括 main 的日志刷盘），不在 serve 返回时提前释放。
     static PROCESS_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-    let hosted_lock = if app_exit::hosting_modules() {
-        Some(lock)
-    } else {
-        PROCESS_LOCK
+    serve_at(
+        &jchtools_foundation::xberg_settings::state_dir()?,
+        std::process::id(),
+        || (!app_exit::hosting_modules()).then_some(&PROCESS_LOCK),
+        |intake| app_exit::listen_module(move |phase| Ok(intake.phase(phase))),
+        |root, intake| crate::sharing::start(root.to_owned(), intake),
+        || {
+            let result = check_once();
+            (result, chrono::Local::now().to_rfc3339(), Instant::now())
+        },
+        || std::thread::sleep(Duration::from_secs(1)),
+    )
+}
+
+fn serve_at<'a, L, S>(
+    root: &Path,
+    pid: u32,
+    process_lock: impl FnOnce() -> Option<&'a std::sync::OnceLock<File>>,
+    listen: impl FnOnce(Intake) -> Result<L>,
+    start_sharing: impl FnOnce(&Path, Intake) -> S,
+    mut check: impl FnMut() -> (CheckResult, String, Instant),
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    let Some((control, lock)) = prepare_service(root, pid)? else {
+        return Ok(());
+    };
+    let stop_request = root.join("codeagent-service.stop");
+    let sync_request = root.join(SYNC_REQUEST);
+    let hosted_lock = if let Some(process_lock) = process_lock() {
+        process_lock
             .set(lock)
             .map_err(|_| "CodeAgent 后台进程锁已登记")?;
         None
+    } else {
+        Some(lock)
     };
     drop(control);
     let intake = Intake::default();
-    let listener = intake.clone();
-    let lifetime = app_exit::listen_module(move |phase| Ok(listener.phase(phase)))?;
-    let connection = service_db().ok();
-    let (interval_seconds, mut auto_sync) = connection
-        .as_ref()
-        .and_then(|db| read_schedule(db).ok())
-        .unwrap_or_else(|| {
-            tracing::warn!(
-                component = "codeagent",
-                event = "codeagent_schedule_read_failed",
-                "读取初始 CodeAgent 同步设置失败，暂时使用默认设置"
-            );
-            (DEFAULT_INTERVAL, true)
-        });
-    let mut state = Status {
-        running: true,
-        pid: Some(std::process::id()),
-        interval_seconds,
-        ..connection
-            .and_then(|db| read_record(&db).ok())
-            .unwrap_or_default()
-    };
-    let mut publish_pending = publish(&state).is_err();
-    if publish_pending {
-        tracing::warn!(
-            component = "codeagent",
-            event = "codeagent_status_publish_failed",
-            "发布初始 CodeAgent 状态失败，后台继续检查"
-        );
-    }
+    let lifetime = listen(intake.clone())?;
+    let connection = service_db(root).ok();
+    let publish_state = |state: &Status| publish(root, state);
+    let mut service = ServicePoll::new(connection.as_ref(), pid, publish_state);
     tracing::info!(
         component = "codeagent",
         event = "codeagent_service_started",
         "CodeAgent 后台开始运行"
     );
-    let sharing = crate::sharing::start(root, intake.clone());
-    let mut last_check = None;
-    let mut sync_pending = false;
+    let sharing = start_sharing(root, intake.clone());
     let exiting = loop {
         if intake.stopping() {
             break true;
@@ -929,62 +1066,19 @@ pub fn serve() -> Result<()> {
         if stop_request.exists() {
             break false;
         }
-        match service_db().and_then(|db| read_schedule(&db)) {
-            Ok((interval, enabled)) => {
-                publish_pending |= state.interval_seconds != interval;
-                state.interval_seconds = interval;
-                auto_sync = enabled;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    component = "codeagent",
-                    event = "codeagent_schedule_read_failed",
-                    "读取 CodeAgent 同步设置失败，继续使用上次有效设置"
-                );
-            }
-        }
-        let manual = !sync_pending && sync_request.exists();
-        let due = auto_sync
-            && last_check
-                .is_none_or(|last: Instant| last.elapsed().as_secs() >= state.interval_seconds);
-        if let Some(_work) = (manual || due)
-            .then(|| intake.start(Task::Credential))
-            .flatten()
-        {
-            sync_pending |= manual;
-            state.result = check_once();
-            state.last_check = Some(chrono::Local::now().to_rfc3339());
-            last_check = Some(Instant::now());
-            publish_pending = true;
-        }
-        // 状态写入失败不取消凭据维护；正常轮询恢复后发布最新安全状态。
-        if publish_pending {
-            if publish(&state).is_ok() {
-                publish_pending = false;
-            } else {
-                tracing::warn!(
-                    component = "codeagent",
-                    event = "codeagent_status_publish_failed",
-                    "发布 CodeAgent 状态失败，后台继续检查"
-                );
-            }
-        }
-        if sync_pending && !publish_pending && std::fs::remove_file(&sync_request).is_ok() {
-            sync_pending = false;
-        }
+        service.tick(
+            &intake,
+            &sync_request,
+            service_db(root).and_then(|db| read_schedule(&db)),
+            &mut check,
+            publish_state,
+        );
         // 每秒读取设置及请求；未到期且没有手动请求时不读取凭据。
-        std::thread::sleep(Duration::from_secs(1));
+        pause();
     };
 
     drop(sharing);
-    if exiting {
-        // 未受理的手动同步不应在下一轮正常启动时补做。
-        let _ = std::fs::remove_file(&sync_request);
-    }
-    state.running = false;
-    state.pid = None;
-    // 退出绝不等待 SQLite 可写；锁与进程退出才是停止事实。
-    let _ = publish(&state);
+    service.finish(exiting, &sync_request, publish_state);
     tracing::info!(
         component = "codeagent",
         event = "codeagent_service_stopped",
@@ -994,4 +1088,118 @@ pub fn serve() -> Result<()> {
     drop(hosted_lock);
     drop(lifetime);
     Ok(())
+}
+
+struct ServicePoll {
+    state: Status,
+    auto_sync: bool,
+    publish_pending: bool,
+    last_check: Option<Instant>,
+    sync_pending: bool,
+}
+
+impl ServicePoll {
+    fn new(
+        connection: Option<&rusqlite::Connection>,
+        pid: u32,
+        publish: impl FnOnce(&Status) -> Result<()>,
+    ) -> Self {
+        let (interval_seconds, auto_sync) = connection
+            .and_then(|db| read_schedule(db).ok())
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    component = "codeagent",
+                    event = "codeagent_schedule_read_failed",
+                    "读取初始 CodeAgent 同步设置失败，暂时使用默认设置"
+                );
+                (DEFAULT_INTERVAL, true)
+            });
+        let state = Status {
+            running: true,
+            pid: Some(pid),
+            interval_seconds,
+            ..connection.and_then(|db| read_record(db).ok()).unwrap_or_default()
+        };
+        let publish_pending = publish(&state).is_err();
+        if publish_pending {
+            tracing::warn!(
+                component = "codeagent",
+                event = "codeagent_status_publish_failed",
+                "发布初始 CodeAgent 状态失败，后台继续检查"
+            );
+        }
+        Self {
+            state,
+            auto_sync,
+            publish_pending,
+            last_check: None,
+            sync_pending: false,
+        }
+    }
+
+    fn tick(
+        &mut self,
+        intake: &Intake,
+        sync_request: &Path,
+        schedule: Result<(u64, bool)>,
+        check: impl FnOnce() -> (CheckResult, String, Instant),
+        publish: impl FnOnce(&Status) -> Result<()>,
+    ) {
+        match schedule {
+            Ok((interval, enabled)) => {
+                self.publish_pending |= self.state.interval_seconds != interval;
+                self.state.interval_seconds = interval;
+                self.auto_sync = enabled;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    component = "codeagent",
+                    event = "codeagent_schedule_read_failed",
+                    "读取 CodeAgent 同步设置失败，继续使用上次有效设置"
+                );
+            }
+        }
+        let manual = !self.sync_pending && sync_request.exists();
+        let due = self.auto_sync
+            && self.last_check
+                .is_none_or(|last| last.elapsed().as_secs() >= self.state.interval_seconds);
+        if let Some(_work) = (manual || due)
+            .then(|| intake.start(Task::Credential))
+            .flatten()
+        {
+            self.sync_pending |= manual;
+            let (result, timestamp, finished) = check();
+            self.state.result = result;
+            self.state.last_check = Some(timestamp);
+            self.last_check = Some(finished);
+            self.publish_pending = true;
+        }
+        // 状态写入失败不取消凭据维护；正常轮询恢复后发布最新安全状态。
+        if self.publish_pending {
+            if publish(&self.state).is_ok() {
+                self.publish_pending = false;
+            } else {
+                tracing::warn!(
+                    component = "codeagent",
+                    event = "codeagent_status_publish_failed",
+                    "发布 CodeAgent 状态失败，后台继续检查"
+                );
+            }
+        }
+        if self.sync_pending && !self.publish_pending && std::fs::remove_file(sync_request).is_ok() {
+            self.sync_pending = false;
+        }
+    }
+
+    fn finish(self, exiting: bool, sync_request: &Path, publish: impl FnOnce(&Status) -> Result<()>) {
+        if exiting {
+            // 未受理的手动同步不应在下一轮正常启动时补做。
+            let _ = std::fs::remove_file(sync_request);
+        }
+        let mut state = self.state;
+        state.running = false;
+        state.pid = None;
+        // 退出绝不等待 SQLite 可写；锁与进程退出才是停止事实。
+        let _ = publish(&state);
+    }
 }

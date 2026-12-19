@@ -3,7 +3,10 @@ use std::path::Path;
 
 use jchtools_file_core::control::Control;
 
-use super::command::{output_log_entry, output_text, run_git_network, summarize};
+use super::command::{output_log_entry, output_text, summarize, GitRunner};
+
+#[cfg(test)]
+mod tests;
 use super::merge::{fetch_and_merge, MergeOutcome};
 use super::shared::{Ctx, StepOutcome};
 
@@ -20,7 +23,7 @@ enum PushOutcome {
 
 /// 一次 push 尝试（G-08：不带额外远程/分支参数，用已配置 upstream）。
 fn try_push(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     remote: &str,
     log: &dyn Fn(&str),
@@ -28,7 +31,7 @@ fn try_push(
 ) -> PushOutcome {
     // P-03：子模块有各自的远端，不能借递归推送突破当前upstream边界。
     log("git push --porcelain --no-recurse-submodules");
-    let out = match run_git_network(git, root, remote, PUSH_ARGS, control) {
+    let out = match git.run_network(root, remote, PUSH_ARGS, control) {
         Ok(out) => out,
         Err(error) => return PushOutcome::Retryable(format!("{error:#}")),
     };
@@ -39,7 +42,7 @@ fn try_push(
     if let Some(entry) = output_log_entry(&stdout, &stderr) {
         log(&format!("git push 输出：\n{entry}"));
     }
-    if out.status.success() && !stdout.lines().any(|line| line.starts_with('!')) {
+    if out.success && !stdout.lines().any(|line| line.starts_with('!')) {
         tracing::debug!(
             event = "git_push_classified",
             result = "success",
@@ -71,7 +74,7 @@ fn try_push(
 /// 可重试失败按退避无限重试；供 process_change 的单文件流程、冲突续接的合并提交与
 /// 只推送补推流程（F12）共用。
 pub(super) fn push_with_retry(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     remote: &str,
     upstream_branch: &str,

@@ -25,3 +25,21 @@ pub mod image_copy;
 pub mod result_window;
 pub mod service;
 mod shared_xberg;
+
+#[cfg(test)]
+fn init_model_platform() {
+    use slint::platform::{
+        software_renderer::MinimalSoftwareWindow, Platform, PlatformError, WindowAdapter,
+    };
+    struct MemoryPlatform;
+    impl Platform for MemoryPlatform {
+        fn create_window_adapter(&self) -> Result<std::rc::Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(Default::default()))
+        }
+    }
+    thread_local! {
+        static PLATFORM: () = slint::platform::set_platform(Box::new(MemoryPlatform))
+            .expect("只允许使用内存平台");
+    }
+    PLATFORM.with(|()| ());
+}

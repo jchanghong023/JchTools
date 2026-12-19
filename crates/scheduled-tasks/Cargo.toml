@@ -10,8 +10,8 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[features]
-test-hooks = ["jchtools-foundation/test-hooks", "jchtools-file-core/test-hooks"]
+[dev-dependencies]
+tempfile.workspace = true
 
 [dependencies]
 jchtools-foundation.workspace = true

@@ -2,45 +2,210 @@
 
 //! 工具箱统一后台；托盘、后台模块与引擎控制共用宿主。
 
-use jchtools_foundation::logging;
-#[cfg(feature = "test-hooks")]
+use jchtools_foundation::{app_exit, logging, process_job};
 use jchtools_xberg::xberg_runtime;
+use std::fmt;
+use std::io::{self, Write};
+use std::time::Duration;
 
 fn main() {
+    run_process(std::env::args(), &mut ProcessHost, |code| {
+        std::process::exit(code);
+    });
+}
+
+fn run_process(
+    args: impl Iterator<Item = String>,
+    host: &mut impl Host,
+    terminate: impl FnOnce(i32),
+) {
+    match run_entry(args, host) {
+        Outcome::Return => {}
+        Outcome::Exit(code) => terminate(code),
+        // 主进程协调退出期间保持退出门直到后台进程终止。
+        Outcome::KeepGuard(_guard) => terminate(0),
+    }
+}
+
+enum Outcome<G> {
+    Return,
+    Exit(i32),
+    KeepGuard(G),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceMode {
+    Resident { autostart: bool },
+    Temporary,
+}
+
+enum Output {
+    Stdout,
+    Stderr,
+}
+
+impl Output {
+    fn print(self, host: &mut impl Host, message: fmt::Arguments<'_>) {
+        let (result, stream) = match self {
+            Self::Stdout => (writeln!(host.stdout(), "{message}"), "stdout"),
+            Self::Stderr => (writeln!(host.stderr(), "{message}"), "stderr"),
+        };
+        // 保留 println!/eprintln! 在输出不可用时的失败契约。
+        result.unwrap_or_else(|error| panic!("failed printing to {stream}: {error}"));
+    }
+}
+
+trait Host {
+    type ExitGuard;
+    type Diagnostics;
+
+    fn has_env(&self, name: &str) -> bool;
+    fn init_logging(&mut self) -> Self::Diagnostics;
+    fn flush_logging(&mut self);
+    fn request_control(
+        &mut self,
+        endpoint: app_exit::ControlEndpoint,
+        request: &str,
+        timeout: Duration,
+    ) -> Result<String, String>;
+    fn release_launcher_pipes(&mut self);
+    #[cfg(windows)]
+    fn exiting(&mut self) -> Result<bool, String>;
+    fn serve_broker(&mut self) -> Result<(), String>;
+    fn protect_child_tree(&mut self) -> Result<(), String>;
+    fn serve_resident(&mut self, autostart: bool) -> Result<Option<Self::ExitGuard>, String>;
+    fn serve_temporary(&mut self) -> Result<Option<Self::ExitGuard>, String>;
+    fn stdout(&mut self) -> impl Write;
+    fn stderr(&mut self) -> impl Write;
+}
+
+struct ProcessHost;
+
+impl Host for ProcessHost {
+    type ExitGuard = app_exit::ExitGuard;
+    type Diagnostics = logging::FlushOnDrop;
+
+    fn has_env(&self, name: &str) -> bool {
+        std::env::var_os(name).is_some()
+    }
+
+    fn init_logging(&mut self) -> Self::Diagnostics {
+        logging::init_for_process()
+    }
+
+    fn flush_logging(&mut self) {
+        logging::flush_before_exit();
+    }
+
+    fn request_control(
+        &mut self,
+        endpoint: app_exit::ControlEndpoint,
+        request: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        endpoint.request_with_timeout(request, timeout)
+    }
+
+    fn release_launcher_pipes(&mut self) {
+        xberg_runtime::release_launcher_pipes();
+    }
+
+    #[cfg(windows)]
+    fn exiting(&mut self) -> Result<bool, String> {
+        app_exit::exiting()
+    }
+
+    fn serve_broker(&mut self) -> Result<(), String> {
+        xberg_runtime::serve()
+    }
+
+    fn protect_child_tree(&mut self) -> Result<(), String> {
+        process_job::protect_child_tree()
+    }
+
+    fn serve_resident(&mut self, autostart: bool) -> Result<Option<Self::ExitGuard>, String> {
+        snap_ocr_worker::service::run_service(autostart)
+    }
+
+    fn serve_temporary(&mut self) -> Result<Option<Self::ExitGuard>, String> {
+        snap_ocr_worker::service::run_temporary()
+    }
+
+    fn stdout(&mut self) -> impl Write {
+        io::stdout().lock()
+    }
+
+    fn stderr(&mut self) -> impl Write {
+        io::stderr().lock()
+    }
+}
+
+fn run_entry<H: Host>(
+    mut args: impl Iterator<Item = String>,
+    host: &mut H,
+) -> Outcome<H::ExitGuard> {
     #[cfg(feature = "perf-tracing")]
     let entry_started = std::time::Instant::now();
-    match std::env::args().nth(1).as_deref() {
+    let service_mode = match args.nth(1).as_deref() {
         Some("--maintenance-stop") => {
-            use jchtools_foundation::app_exit::ControlEndpoint;
-            require_isolation();
-            let _diagnostics = logging::init_for_process();
-            let result = ControlEndpoint::Background
-                .request_with_timeout("maintenance", std::time::Duration::from_secs(40));
-            logging::flush_before_exit();
-            if result.is_err() {
-                std::process::exit(1);
+            if requests_unsupported_isolation(host) {
+                return Outcome::Exit(64);
             }
+            let _diagnostics = host.init_logging();
+            let result = host.request_control(
+                app_exit::ControlEndpoint::Background,
+                "maintenance",
+                Duration::from_secs(40),
+            );
+            host.flush_logging();
+            return if result.is_ok() {
+                Outcome::Return
+            } else {
+                Outcome::Exit(1)
+            };
         }
         Some("--capabilities") => {
-            println!(
-                "{{\"shared_xberg_protocol\":2,\"background_service_protocol\":1,\"test_hooks\":{}}}",
-                cfg!(feature = "test-hooks")
+            Output::Stdout.print(
+                host,
+                format_args!(
+                    "{{\"shared_xberg_protocol\":2,\"background_service_protocol\":1,\"test_hooks\":false}}"
+                ),
             );
+            return Outcome::Return;
         }
-        #[cfg(feature = "test-hooks")]
-        Some("--xberg-broker") => {
-            let _flush_on_unwind = logging::init_for_process();
-            #[cfg(windows)]
-            require_start_allowed();
-            #[cfg(feature = "perf-tracing")]
-            tracing::info!(
-                target: "perf",
-                event = "screenshot_worker_entry",
-                mode = "broker",
-                elapsed_ms = entry_started.elapsed().as_secs_f64() * 1000.0,
-                "截图工作进程入口至日志初始化"
-            );
-            let served = xberg_runtime::serve();
+        Some("--xberg-broker") => None,
+        Some("--service") => Some(ServiceMode::Resident { autostart: false }),
+        Some("--service--autostart") => Some(ServiceMode::Resident { autostart: true }),
+        Some("--service--xberg") => Some(ServiceMode::Temporary),
+        _ => {
+            Output::Stderr.print(host, format_args!("请从秒启工具箱主界面启动截图服务"));
+            return Outcome::Exit(2);
+        }
+    };
+    if requests_unsupported_isolation(host) {
+        return Outcome::Exit(64);
+    }
+    if service_mode.is_some() {
+        host.release_launcher_pipes();
+    }
+    let _diagnostics = host.init_logging();
+    #[cfg(windows)]
+    if let Some(code) = startup_denied(host) {
+        host.flush_logging();
+        return Outcome::Exit(code);
+    }
+    #[cfg(feature = "perf-tracing")]
+    tracing::info!(
+        target: "perf",
+        event = "screenshot_worker_entry",
+        mode = if service_mode.is_some() { "service" } else { "broker" },
+        elapsed_ms = entry_started.elapsed().as_secs_f64() * 1000.0,
+        "截图工作进程入口至日志初始化"
+    );
+    match service_mode {
+        Some(mode) => run_service(host, mode),
+        None => {
+            let served = host.serve_broker();
             if served.is_err() {
                 tracing::error!(
                     event = "application_failed",
@@ -50,82 +215,31 @@ fn main() {
                     "截图共享代理异常退出"
                 );
             }
-            logging::flush_before_exit();
-            if served.is_err() {
-                std::process::exit(1);
+            host.flush_logging();
+            if served.is_ok() {
+                Outcome::Return
+            } else {
+                Outcome::Exit(1)
             }
-        }
-        Some(flag @ ("--service" | "--service--autostart" | "--service--xberg")) => {
-            require_isolation();
-            jchtools_xberg::xberg_runtime::release_launcher_pipes();
-            let _flush_on_unwind = logging::init_for_process();
-            #[cfg(windows)]
-            require_start_allowed();
-            let autostart = flag == "--service--autostart";
-            #[cfg(feature = "perf-tracing")]
-            tracing::info!(
-                target: "perf",
-                event = "screenshot_worker_entry",
-                mode = "service",
-                elapsed_ms = entry_started.elapsed().as_secs_f64() * 1000.0,
-                "截图工作进程入口至日志初始化"
-            );
-            let mut stage = "protect_child_tree";
-            let served = jchtools_foundation::process_job::protect_child_tree().and_then(|()| {
-                stage = if flag == "--service--xberg" {
-                    "temporary_service"
-                } else {
-                    "resident_service"
-                };
-                if flag == "--service--xberg" {
-                    snap_ocr_worker::service::run_temporary()
-                } else {
-                    snap_ocr_worker::service::run_service(autostart)
-                }
-            });
-            if let Err(error) = &served {
-                tracing::error!(
-                    event = "application_failed",
-                    stage,
-                    error_type = "service_failure",
-                    exit_code = 1,
-                    "截图服务异常退出"
-                );
-                eprintln!("截图服务启动失败：{error}");
-            }
-            logging::flush_before_exit();
-            match served {
-                Ok(Some(_guard)) => std::process::exit(0),
-                Ok(None) => {}
-                Err(_) => std::process::exit(1),
-            }
-        }
-        _ => {
-            eprintln!("请从秒启工具箱主界面启动截图服务");
-            std::process::exit(2);
         }
     }
 }
 
-fn require_isolation() {
-    for variable in [
+fn requests_unsupported_isolation(host: &impl Host) -> bool {
+    // 不接受隔离驱动参数，避免用错版本时访问真实配置、任务或注册表。
+    // 2 保留给不认识维护命令的旧版；拒绝隔离失败时不得让安装器回退到强制停止。
+    [
         "JCHTOOLS_TEST_STATE_DIR",
         "JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT",
-    ] {
-        if std::env::var_os(variable).is_some_and(|path| {
-            !cfg!(feature = "test-hooks") || !std::path::Path::new(&path).is_absolute()
-        }) {
-            // 隔离驱动启动错版本时不回退到真实配置、任务或注册表。
-            // 2 保留给不认识维护命令的旧版；拒绝隔离失败时不得让安装器回退到强制停止。
-            std::process::exit(64);
-        }
-    }
+    ]
+    .into_iter()
+    .any(|variable| host.has_env(variable))
 }
 
 #[cfg(windows)]
-fn require_start_allowed() {
-    match jchtools_foundation::app_exit::exiting() {
-        Ok(false) => {}
+fn startup_denied(host: &mut impl Host) -> Option<i32> {
+    match host.exiting() {
+        Ok(false) => None,
         Ok(true) => {
             tracing::info!(
                 event = "background_launch_skipped",
@@ -133,14 +247,415 @@ fn require_start_allowed() {
                 reason = "application_exiting",
                 "应用正在退出，未启动后台"
             );
-            logging::flush_before_exit();
-            std::process::exit(0);
+            Some(0)
         }
         Err(error) => {
             tracing::error!(event = "application_failed", stage = "exit_check", reason = %logging::safe_error(&error), exit_code = 1, "无法确认应用退出状态");
-            eprintln!("无法确认秒启工具箱是否正在退出：{error}");
-            logging::flush_before_exit();
-            std::process::exit(1);
+            Output::Stderr.print(
+                host,
+                format_args!("无法确认秒启工具箱是否正在退出：{error}"),
+            );
+            Some(1)
+        }
+    }
+}
+
+fn run_service<H: Host>(host: &mut H, mode: ServiceMode) -> Outcome<H::ExitGuard> {
+    let mut stage = "protect_child_tree";
+    let served = host.protect_child_tree().and_then(|()| match mode {
+        ServiceMode::Resident { autostart } => {
+            stage = "resident_service";
+            host.serve_resident(autostart)
+        }
+        ServiceMode::Temporary => {
+            stage = "temporary_service";
+            host.serve_temporary()
+        }
+    });
+    if let Err(error) = &served {
+        tracing::error!(
+            event = "application_failed",
+            stage,
+            error_type = "service_failure",
+            exit_code = 1,
+            "截图服务异常退出"
+        );
+        Output::Stderr.print(host, format_args!("截图服务启动失败：{error}"));
+    }
+    host.flush_logging();
+    match served {
+        Ok(Some(guard)) => Outcome::KeepGuard(guard),
+        Ok(None) => Outcome::Return,
+        Err(_) => Outcome::Exit(1),
+    }
+}
+
+#[cfg(test)]
+#[path = "service/protocol/test_events.rs"]
+mod test_events;
+
+#[cfg(test)]
+mod tests {
+    use super::test_events::capture;
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use tracing::Level;
+
+    enum LaunchFailure {
+        Stop,
+        Broker,
+        Protect,
+        Service,
+    }
+
+    #[derive(Default)]
+    struct MemoryHost {
+        env: Option<&'static str>,
+        #[cfg(windows)]
+        exiting: Option<bool>,
+        failure: Option<LaunchFailure>,
+        guard_dropped: Option<Rc<Cell<bool>>>,
+        launches: Vec<ServiceMode>,
+        actions: Vec<&'static str>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    struct ExitGate(Rc<Cell<bool>>);
+    impl Drop for ExitGate {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    impl Host for MemoryHost {
+        type ExitGuard = ExitGate;
+        type Diagnostics = ();
+
+        fn has_env(&self, name: &str) -> bool {
+            self.env == Some(name)
+        }
+
+        fn init_logging(&mut self) {
+            self.actions.push("logging");
+        }
+
+        fn flush_logging(&mut self) {
+            self.actions.push("flush");
+        }
+
+        fn request_control(
+            &mut self,
+            endpoint: app_exit::ControlEndpoint,
+            request: &str,
+            timeout: Duration,
+        ) -> Result<String, String> {
+            self.actions.push("stop");
+            assert!(matches!(endpoint, app_exit::ControlEndpoint::Background));
+            assert_eq!(request, "maintenance");
+            assert_eq!(timeout, Duration::from_secs(40));
+            if matches!(self.failure, Some(LaunchFailure::Stop)) {
+                return Err("后台未确认停止".into());
+            }
+            Ok("后台已确认退出".into())
+        }
+
+        fn release_launcher_pipes(&mut self) {
+            self.actions.push("detach");
+        }
+
+        #[cfg(windows)]
+        fn exiting(&mut self) -> Result<bool, String> {
+            self.actions.push("exiting");
+            self.exiting.ok_or_else(|| "退出门无法打开".to_owned())
+        }
+
+        fn serve_broker(&mut self) -> Result<(), String> {
+            self.actions.push("broker");
+            if matches!(self.failure, Some(LaunchFailure::Broker)) {
+                return Err("代理退出".into());
+            }
+            Ok(())
+        }
+
+        fn protect_child_tree(&mut self) -> Result<(), String> {
+            self.actions.push("protect");
+            if matches!(self.failure, Some(LaunchFailure::Protect)) {
+                return Err("子进程树无法保护".into());
+            }
+            Ok(())
+        }
+
+        fn serve_resident(&mut self, autostart: bool) -> Result<Option<Self::ExitGuard>, String> {
+            self.serve(ServiceMode::Resident { autostart })
+        }
+
+        fn serve_temporary(&mut self) -> Result<Option<Self::ExitGuard>, String> {
+            self.serve(ServiceMode::Temporary)
+        }
+
+        fn stdout(&mut self) -> impl Write {
+            &mut self.stdout
+        }
+
+        fn stderr(&mut self) -> impl Write {
+            &mut self.stderr
+        }
+    }
+
+    impl MemoryHost {
+        fn serve(&mut self, mode: ServiceMode) -> Result<Option<ExitGate>, String> {
+            self.actions.push("service");
+            self.launches.push(mode);
+            if matches!(self.failure, Some(LaunchFailure::Service)) {
+                return Err("服务无法启动".into());
+            }
+            Ok(self
+                .guard_dropped
+                .as_ref()
+                .map(|gate| ExitGate(Rc::clone(gate))))
+        }
+    }
+
+    fn allowed_host() -> MemoryHost {
+        MemoryHost {
+            #[cfg(windows)]
+            exiting: Some(false),
+            ..MemoryHost::default()
+        }
+    }
+
+    fn launch(flag: Option<&str>, host: &mut MemoryHost) -> Outcome<ExitGate> {
+        run_entry(
+            std::iter::once("snap-ocr-worker")
+                .chain(flag)
+                .map(str::to_owned),
+            host,
+        )
+    }
+
+    #[test]
+    fn capabilities_and_unrecognized_flags_never_start_background_components() {
+        let mut host = MemoryHost::default();
+        assert!(matches!(
+            launch(Some("--capabilities"), &mut host),
+            Outcome::Return
+        ));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&host.stdout).ok(),
+            Some(serde_json::json!({
+                "shared_xberg_protocol": 2,
+                "background_service_protocol": 1,
+                "test_hooks": false
+            }))
+        );
+        assert!(host.stdout.ends_with(b"\n"), "能力探测必须返回完整的一行");
+        assert!(host.stderr.is_empty());
+        assert!(host.actions.is_empty());
+        for flag in [None, Some("--service--unknown")] {
+            let mut host = MemoryHost::default();
+            assert!(matches!(launch(flag, &mut host), Outcome::Exit(2)));
+            assert!(host.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&host.stderr).contains("从秒启工具箱主界面启动"));
+            assert!(host.stderr.ends_with(b"\n"));
+            assert!(host.actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn isolation_mismatch_has_distinct_exit_status_and_no_side_effects() {
+        for env in [
+            "JCHTOOLS_TEST_STATE_DIR",
+            "JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT",
+        ] {
+            for flag in [
+                "--maintenance-stop",
+                "--xberg-broker",
+                "--service",
+                "--service--autostart",
+                "--service--xberg",
+            ] {
+                let mut host = MemoryHost {
+                    env: Some(env),
+                    ..allowed_host()
+                };
+                assert!(matches!(launch(Some(flag), &mut host), Outcome::Exit(64)));
+                assert!(host.actions.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn maintenance_stop_requires_a_confirmed_reply_without_launching_service() {
+        for (failure, expected_exit) in [(None, None), (Some(LaunchFailure::Stop), Some(1))] {
+            let mut host = MemoryHost {
+                failure,
+                ..MemoryHost::default()
+            };
+            let exit_code = Cell::new(None);
+            run_process(
+                ["snap-ocr-worker", "--maintenance-stop"]
+                    .into_iter()
+                    .map(str::to_owned),
+                &mut host,
+                |code| exit_code.set(Some(code)),
+            );
+            assert_eq!(exit_code.get(), expected_exit);
+            assert_eq!(host.actions, ["logging", "stop", "flush"]);
+            assert!(host.launches.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exit_gate_blocks_broker_and_service_before_starting_children() {
+        for flag in ["--xberg-broker", "--service", "--service--xberg"] {
+            let mut exiting = MemoryHost {
+                exiting: Some(true),
+                ..MemoryHost::default()
+            };
+            assert!(matches!(launch(Some(flag), &mut exiting), Outcome::Exit(0)));
+            assert!(exiting.stderr.is_empty());
+            let mut failed = MemoryHost::default();
+            assert!(matches!(launch(Some(flag), &mut failed), Outcome::Exit(1)));
+            assert!(String::from_utf8_lossy(&failed.stderr).contains("退出门无法打开"));
+            for host in [&exiting, &failed] {
+                assert!(host.actions.ends_with(&["logging", "exiting", "flush"]));
+                assert!(!host
+                    .actions
+                    .iter()
+                    .any(|action| matches!(*action, "broker" | "protect" | "service")));
+            }
+        }
+    }
+
+    #[test]
+    fn service_modes_preserve_autostart_and_protect_the_child_tree() {
+        for (flag, mode) in [
+            ("--service", ServiceMode::Resident { autostart: false }),
+            (
+                "--service--autostart",
+                ServiceMode::Resident { autostart: true },
+            ),
+            ("--service--xberg", ServiceMode::Temporary),
+        ] {
+            let mut host = allowed_host();
+            assert!(matches!(launch(Some(flag), &mut host), Outcome::Return));
+            assert_eq!(host.launches, [mode]);
+            assert!(host.actions.ends_with(&["protect", "service", "flush"]));
+            assert!(host.actions.starts_with(&["detach", "logging"]));
+        }
+        let mut host = MemoryHost {
+            failure: Some(LaunchFailure::Protect),
+            ..allowed_host()
+        };
+        assert!(matches!(
+            launch(Some("--service--xberg"), &mut host),
+            Outcome::Exit(1)
+        ));
+        assert!(host.launches.is_empty());
+        assert!(String::from_utf8_lossy(&host.stderr).contains("子进程树无法保护"));
+    }
+
+    #[test]
+    fn service_exit_keeps_gate_alive_and_reports_startup_errors() {
+        let gate = Rc::new(Cell::new(false));
+        let mut host = MemoryHost {
+            guard_dropped: Some(Rc::clone(&gate)),
+            ..allowed_host()
+        };
+        let exit_code = Cell::new(None);
+        run_process(
+            ["snap-ocr-worker", "--service"]
+                .into_iter()
+                .map(str::to_owned),
+            &mut host,
+            |code| {
+                exit_code.set(Some(code));
+                assert!(!gate.get(), "进程退出之前不能解除退出门");
+            },
+        );
+        assert_eq!(exit_code.get(), Some(0));
+        assert_eq!(host.actions.last(), Some(&"flush"));
+        assert!(gate.get());
+
+        let mut host = MemoryHost {
+            failure: Some(LaunchFailure::Service),
+            ..allowed_host()
+        };
+        assert!(matches!(
+            launch(Some("--service"), &mut host),
+            Outcome::Exit(1)
+        ));
+        assert!(String::from_utf8_lossy(&host.stderr).contains("服务无法启动"));
+        assert_eq!(host.actions.last(), Some(&"flush"));
+    }
+
+    #[test]
+    fn startup_diagnostics_identify_the_failed_stage_without_exposing_error_details() {
+        for (flag, failure, stage) in [
+            (
+                "--service--autostart",
+                LaunchFailure::Protect,
+                "protect_child_tree",
+            ),
+            ("--service", LaunchFailure::Service, "resident_service"),
+            (
+                "--service--xberg",
+                LaunchFailure::Service,
+                "temporary_service",
+            ),
+            ("--xberg-broker", LaunchFailure::Broker, "serve"),
+        ] {
+            let mut host = MemoryHost {
+                failure: Some(failure),
+                ..allowed_host()
+            };
+            let status = Cell::new(None);
+            let ((), events) = capture(|| {
+                run_process(
+                    ["snap-ocr-worker", flag].into_iter().map(str::to_owned),
+                    &mut host,
+                    |code| status.set(Some(code)),
+                )
+            });
+            assert_eq!(status.get(), Some(1));
+            let failure = events
+                .iter()
+                .find(|event| event.field("event") == Some("application_failed"));
+            assert!(
+                failure.is_some_and(|failure| failure.level() == Level::ERROR
+                    && failure.field("stage") == Some(stage)
+                    && !failure.contains("服务无法启动"))
+            );
+        }
+        run_process(
+            ["snap-ocr-worker", "--xberg-broker"]
+                .into_iter()
+                .map(str::to_owned),
+            &mut allowed_host(),
+            |_| panic!("正常退出的代理不需要强制终止"),
+        );
+    }
+
+    #[test]
+    fn broker_failure_exits_nonzero_without_starting_service() {
+        for failure in [None, Some(LaunchFailure::Broker)] {
+            let succeeds = failure.is_none();
+            let mut host = MemoryHost {
+                failure,
+                ..allowed_host()
+            };
+            let outcome = launch(Some("--xberg-broker"), &mut host);
+            assert!(if succeeds {
+                matches!(outcome, Outcome::Return)
+            } else {
+                matches!(outcome, Outcome::Exit(1))
+            });
+            assert!(host.actions.ends_with(&["broker", "flush"]));
+            assert!(host.launches.is_empty());
+            assert!(!host.actions.contains(&"protect"));
         }
     }
 }

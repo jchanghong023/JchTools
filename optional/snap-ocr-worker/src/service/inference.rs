@@ -14,10 +14,17 @@ use crate::shared_xberg::{ClientError, SharedXbergClient, SnapshotState};
 
 pub(super) const WORKER_STOP_ATTEMPTS: usize = 3;
 
-pub(super) fn stop_background_with_retry<F>(mut control: F) -> Result<(), String>
+pub(super) fn stop_background_with_retry<F>(control: F) -> Result<(), String>
 where
     F: FnMut() -> Result<Value, String>,
 {
+    stop_background_retrying(control, std::thread::sleep)
+}
+
+fn stop_background_retrying(
+    mut control: impl FnMut() -> Result<Value, String>,
+    mut wait: impl FnMut(Duration),
+) -> Result<(), String> {
     let started = Instant::now();
     let mut reason = String::new();
     for attempt in 0..WORKER_STOP_ATTEMPTS {
@@ -47,7 +54,7 @@ where
             "共享后台停止未完成"
         );
         if attempt + 1 < WORKER_STOP_ATTEMPTS {
-            std::thread::sleep(Duration::from_millis(200));
+            wait(Duration::from_millis(200));
         }
     }
     tracing::warn!(
@@ -60,10 +67,14 @@ where
 }
 
 pub(super) fn finish_worker_stop(events: &mpsc::Sender<Command>) -> bool {
+    finish_worker_stop_with(&NativeRuntime, events)
+}
+
+fn finish_worker_stop_with(runtime: &impl Runtime, events: &mpsc::Sender<Command>) -> bool {
     let span = crate::logging::operation_span("snap_ocr", "stop");
     let _entered = span.enter();
     tracing::info!(event = "ocr_stop_started", "截图推理线程开始停止");
-    match stop_background_with_retry(|| crate::xberg_runtime::tray_background_control(true)) {
+    match runtime.stop() {
         Ok(()) => {
             let _ = events.send(Command::WorkerStopped(span.clone()));
             true
@@ -75,9 +86,66 @@ pub(super) fn finish_worker_stop(events: &mpsc::Sender<Command>) -> bool {
     }
 }
 
-/// 截图服务使用应用级 SQLite 保存的共享 Xberg 目录，不提供环境变量覆盖。
-pub(super) fn xberg_component_dir() -> Result<PathBuf, LoadFailure> {
-    crate::xberg_settings::required().map_err(LoadFailure::NotConfigured)
+trait Scene {
+    fn recognize(&mut self, png: &[u8], cancel: &AtomicBool)
+        -> Result<Option<String>, ClientError>;
+    fn snapshot_state(&mut self) -> Result<SnapshotState, ClientError>;
+}
+
+impl Scene for SharedXbergClient {
+    fn recognize(
+        &mut self,
+        png: &[u8],
+        cancel: &AtomicBool,
+    ) -> Result<Option<String>, ClientError> {
+        SharedXbergClient::recognize(self, png, cancel)
+    }
+
+    fn snapshot_state(&mut self) -> Result<SnapshotState, ClientError> {
+        SharedXbergClient::snapshot_state(self)
+    }
+}
+
+trait Runtime {
+    type Client: Scene;
+
+    fn configured(&self) -> Result<PathBuf, String>;
+    fn validate(&self, directory: &Path, scene: &str) -> Result<(), String>;
+    fn connect(&self, directory: &Path) -> Self::Client;
+    fn keepalive(&self, directory: &Path) -> Result<Value, String>;
+    fn stop(&self) -> Result<(), String>;
+}
+
+struct NativeRuntime;
+
+impl Runtime for NativeRuntime {
+    type Client = SharedXbergClient;
+
+    // 截图服务使用应用级 SQLite 保存的共享 Xberg 目录，不提供环境变量覆盖。
+    fn configured(&self) -> Result<PathBuf, String> {
+        crate::xberg_settings::required()
+    }
+
+    fn validate(&self, directory: &Path, scene: &str) -> Result<(), String> {
+        crate::xberg_runtime::validate_assets(directory, scene)
+    }
+
+    fn connect(&self, directory: &Path) -> Self::Client {
+        SharedXbergClient::connect(directory)
+    }
+
+    fn keepalive(&self, directory: &Path) -> Result<Value, String> {
+        crate::xberg_runtime::request(
+            directory,
+            json!({"command":"keepalive"}),
+            Duration::from_secs(15),
+            &AtomicBool::new(false),
+        )
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        stop_background_with_retry(|| crate::xberg_runtime::tray_background_control(true))
+    }
 }
 
 /// 组件在位校验（XB-09：运行时只检查场景所需成员是否存在，不校验摘要）：
@@ -141,7 +209,19 @@ pub(super) fn verify_manifest_file(
 }
 
 pub(super) fn verify_font_assets(_root: &Path) -> Result<(), LoadFailure> {
-    let manifest: Value = serde_json::from_str(SNAP_ASSET_MANIFEST)
+    verify_font_manifest(
+        SNAP_ASSET_MANIFEST,
+        crate::result_window::EMBEDDED_FONT,
+        include_bytes!("../../../../resources/fonts/LICENSE-noto-ofl.txt"),
+    )
+}
+
+fn verify_font_manifest(
+    manifest: &str,
+    font_bytes: &[u8],
+    license_bytes: &[u8],
+) -> Result<(), LoadFailure> {
+    let manifest: Value = serde_json::from_str(manifest)
         .map_err(|_| LoadFailure::Failed("截图字体清单损坏".into()))?;
     let assets = manifest["assets"]
         .as_array()
@@ -170,12 +250,7 @@ pub(super) fn verify_font_assets(_root: &Path) -> Result<(), LoadFailure> {
     let sha256 = member["sha256"]
         .as_str()
         .ok_or_else(|| LoadFailure::Failed("截图字体摘要清单无效".into()))?;
-    verify_manifest_file(
-        crate::result_window::EMBEDDED_FONT,
-        size,
-        sha256,
-        "截图字体",
-    )?;
+    verify_manifest_file(font_bytes, size, sha256, "截图字体")?;
 
     let license = assets
         .iter()
@@ -198,7 +273,7 @@ pub(super) fn verify_font_assets(_root: &Path) -> Result<(), LoadFailure> {
         .as_str()
         .ok_or_else(|| LoadFailure::Failed("截图字体许可摘要清单无效".into()))?;
     verify_manifest_file(
-        include_bytes!("../../../../resources/fonts/LICENSE-noto-ofl.txt"),
+        license_bytes,
         license_size,
         license_sha256,
         "截图字体许可文件",
@@ -207,19 +282,22 @@ pub(super) fn verify_font_assets(_root: &Path) -> Result<(), LoadFailure> {
 
 /// 连接共享 Xberg 客户端并完成预热（模型懒加载发生在首个识别请求，
 /// 预热图触发加载后 `snapshot_state` 才会是 ready，O-13）。
-pub(super) fn start_inference(root: &Path) -> Result<SharedXbergClient, LoadFailure> {
+fn start_inference<R: Runtime>(runtime: &R, root: &Path) -> Result<R::Client, LoadFailure> {
     jchtools_foundation::perf_span!("screenshot_model_initialize");
     verify_font_assets(root).map_err(|error| log_load_stage(error, "font_assets"))?;
-    let component_dir =
-        xberg_component_dir().map_err(|error| log_load_stage(error, "configuration"))?;
+    let component_dir = runtime
+        .configured()
+        .map_err(|error| log_load_stage(LoadFailure::NotConfigured(error), "configuration"))?;
     verify_component(&component_dir).map_err(|error| log_load_stage(error, "component_assets"))?;
-    crate::xberg_runtime::validate_assets(&component_dir, "snapshot").map_err(|error| {
-        log_load_stage(
-            LoadFailure::Failed(redact_user_path(&error, &component_dir)),
-            "runtime_assets",
-        )
-    })?;
-    let mut client = SharedXbergClient::connect(&component_dir);
+    runtime
+        .validate(&component_dir, "snapshot")
+        .map_err(|error| {
+            log_load_stage(
+                LoadFailure::Failed(redact_user_path(&error, &component_dir)),
+                "runtime_assets",
+            )
+        })?;
+    let mut client = runtime.connect(&component_dir);
     warm_up(&mut client)?;
     Ok(client)
 }
@@ -252,7 +330,7 @@ pub(super) fn warm_up_failure(kind: Option<&str>, message: &str) -> String {
 
 /// 预热：向常驻子进程发一张 1×1 白图，触发 Xberg 侧模型懒加载，并确认通道
 /// 状态进入 ready（O-13 预热行为；无文字图片是成功响应）。
-pub(super) fn warm_up(client: &mut SharedXbergClient) -> Result<(), LoadFailure> {
+fn warm_up(client: &mut impl Scene) -> Result<(), LoadFailure> {
     jchtools_foundation::perf_span!("screenshot_model_prewarm");
     let started = Instant::now();
     tracing::debug!(event = "ocr_prewarm_started", "开始预热截图模型");
@@ -283,7 +361,7 @@ pub(super) fn warm_up(client: &mut SharedXbergClient) -> Result<(), LoadFailure>
     outcome
 }
 
-pub(super) fn warm_up_inner(client: &mut SharedXbergClient) -> Result<(), LoadFailure> {
+fn warm_up_inner(client: &mut impl Scene) -> Result<(), LoadFailure> {
     let white = BgrImage::from_vec(1, 1, vec![255, 255, 255])
         .map_err(|_| LoadFailure::Failed("预热图像无效".into()))?;
     let png = white.png_bytes().map_err(LoadFailure::Failed)?;
@@ -334,8 +412,8 @@ pub(super) fn ocr_error(error: ClientError) -> OcrError {
 }
 
 /// 识别一张裁剪图：内存 PNG 编码后交给 Xberg 子进程，取回布局文本。
-pub(super) fn recognize(
-    client: &mut SharedXbergClient,
+fn recognize(
+    client: &mut impl Scene,
     image: &BgrImage,
     cancel: &AtomicBool,
 ) -> Result<Option<String>, OcrError> {
@@ -383,12 +461,21 @@ pub(super) fn reload_plan(probe: Option<&Result<SnapshotState, ClientError>>) ->
     }
 }
 
+#[cfg(test)]
 pub(super) fn reuse_inference(
     root: &Path,
     component_dir: &Path,
 ) -> Result<SharedXbergClient, LoadFailure> {
+    reuse_inference_with(&NativeRuntime, root, component_dir)
+}
+
+fn reuse_inference_with<R: Runtime>(
+    runtime: &R,
+    root: &Path,
+    component_dir: &Path,
+) -> Result<R::Client, LoadFailure> {
     verify_font_assets(root).map_err(|error| log_load_stage(error, "reuse_font_assets"))?;
-    Ok(SharedXbergClient::connect(component_dir))
+    Ok(runtime.connect(component_dir))
 }
 
 pub(super) fn worker(
@@ -397,44 +484,67 @@ pub(super) fn worker(
     events: &mpsc::Sender<Command>,
     cancel: &AtomicBool,
 ) {
-    let mut client: Option<SharedXbergClient> = None;
-    let mut engine_pid = None;
-    tracing::info!(event = "ocr_worker_started", "截图推理线程已启动");
-    let mut verified_root = None;
-    let mut keepalive_paused = false;
-    loop {
+    worker_on(&NativeRuntime, root, receiver, events, cancel);
+}
+
+fn worker_on(
+    runtime: &impl Runtime,
+    root: &Path,
+    receiver: &mpsc::Receiver<Work>,
+    events: &mpsc::Sender<Command>,
+    cancel: &AtomicBool,
+) {
+    worker_with(runtime, root, events, cancel, |paused| {
         // 退出预检期间等待工作指令，不让空闲心跳自动启动代理。
-        let next = if keepalive_paused {
+        if paused {
             receiver
                 .recv()
                 .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         } else {
             receiver.recv_timeout(Duration::from_secs(3))
-        };
-        let work = match next {
+        }
+    });
+}
+
+fn worker_with<R: Runtime>(
+    runtime: &R,
+    root: &Path,
+    events: &mpsc::Sender<Command>,
+    cancel: &AtomicBool,
+    mut next: impl FnMut(bool) -> Result<Work, mpsc::RecvTimeoutError>,
+) {
+    let mut client: Option<R::Client> = None;
+    let mut engine_pid = None;
+    tracing::info!(event = "ocr_worker_started", "截图推理线程已启动");
+    let mut verified_root = None;
+    let mut keepalive_paused = false;
+    loop {
+        let work = match next(keepalive_paused) {
             Ok(work) => work,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let alive = (|| {
-                    let component =
-                        crate::xberg_settings::required().map_err(LoadFailure::NotConfigured)?;
+                    let component = runtime.configured().map_err(LoadFailure::NotConfigured)?;
                     if verified_root.as_ref() != Some(&component) {
-                        crate::xberg_runtime::validate_assets(&component, "engine").map_err(
-                            |error| LoadFailure::Failed(redact_user_path(&error, &component)),
-                        )?;
+                        runtime.validate(&component, "engine").map_err(|error| {
+                            LoadFailure::Failed(redact_user_path(&error, &component))
+                        })?;
                         verified_root = Some(component.clone());
                     }
-                    crate::xberg_runtime::request(
-                        &component,
-                        json!({"command":"keepalive"}),
-                        Duration::from_secs(15),
-                        &AtomicBool::new(false),
-                    )
-                    .and_then(crate::xberg_runtime::checked)
-                    .map_err(LoadFailure::Failed)
+                    runtime
+                        .keepalive(&component)
+                        .and_then(crate::xberg_runtime::checked)
+                        .and_then(|status| {
+                            status["jchtools_xberg_pid"]
+                                .as_u64()
+                                .and_then(|pid| u32::try_from(pid).ok())
+                                .filter(|pid| *pid != 0)
+                                .ok_or_else(|| "共享引擎保活未确认推理进程".into())
+                        })
+                        .map_err(LoadFailure::Failed)
                 })();
                 match alive {
-                    Ok(value) => {
+                    Ok(pid) => {
                         // S8-04：保活只比较 jchtools_xberg_pid——broker 的 keepalive
                         // 响应（crates/xberg/src/xberg_runtime_windows.rs）仅含 jchtools_xberg_pid
                         // 与 broker 协议字段，没有引擎启动时间或代次编号；Windows 的
@@ -443,11 +553,10 @@ pub(super) fn worker(
                         // 侧在响应中暴露引擎启动时间或代次，属跨模块配合项，本轮
                         // 不强行实现：以本注释说明边界与后果（SNAP2TEXT 附录 C
                         // 「后台生命周期」不受影响，模型常驻语义由引擎侧保证）。
-                        let pid = value["jchtools_xberg_pid"].as_u64();
-                        if pid == engine_pid {
+                        if Some(pid) == engine_pid {
                             continue;
                         }
-                        engine_pid = pid;
+                        engine_pid = Some(pid);
                         tracing::info!(
                             event = "ocr_engine_changed",
                             peer_pid = pid,
@@ -487,8 +596,8 @@ pub(super) fn worker(
                 // 免完整重预热直接复用（S8-02——旧实现无条件重载预热是直连子
                 // 进程时代「取消即杀进程」的遗留语义），探测不可用或非就绪才走
                 // 完整加载（校验 + 连接 + 预热）。
-                let probe = crate::xberg_settings::required().ok().map(|dir| {
-                    let mut probe_client = SharedXbergClient::connect(&dir);
+                let probe = runtime.configured().ok().map(|dir| {
+                    let mut probe_client = runtime.connect(&dir);
                     probe_client.snapshot_state()
                 });
                 match reload_plan(probe.as_ref()) {
@@ -500,9 +609,9 @@ pub(super) fn worker(
                         );
                         // 探测刚确认已配置；此处失败只可能是竞态，按未配置报错
                         // 走 O-13 的初始化入口。
-                        match crate::xberg_settings::required() {
+                        match runtime.configured() {
                             Ok(dir) => {
-                                let outcome = reuse_inference(root, &dir);
+                                let outcome = reuse_inference_with(runtime, root, &dir);
                                 let status = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
                                 log_load_outcome(&status, started, "reuse");
                                 client = outcome.ok();
@@ -530,7 +639,7 @@ pub(super) fn worker(
                             "完整加载并预热截图模型"
                         );
                         client.take();
-                        let outcome = start_inference(root);
+                        let outcome = start_inference(runtime, root);
                         let status = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
                         log_load_outcome(&status, started, "full");
                         client = outcome.ok();
@@ -590,7 +699,7 @@ pub(super) fn worker(
             Work::Stop => {
                 drop(client.take());
                 // 其他服务已经安全退出，截图请求也已到达终态。
-                if finish_worker_stop(events) {
+                if finish_worker_stop_with(runtime, events) {
                     break;
                 }
             }
@@ -635,5 +744,610 @@ pub(super) fn log_load_outcome(
             elapsed_ms = crate::logging::elapsed_ms(started),
             "截图模型加载失败"
         ),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn unconfigured_test_worker(
+    root: &Path,
+    work: &mpsc::Receiver<Work>,
+    commands: &mpsc::Sender<Command>,
+    cancel: &AtomicBool,
+) {
+    tests::run_unconfigured_worker(root, work, commands, cancel);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
+
+    #[derive(Default)]
+    struct Engine {
+        directory: PathBuf,
+        states: RefCell<VecDeque<Result<SnapshotState, ClientError>>>,
+        inference: RefCell<VecDeque<Result<Option<String>, ClientError>>>,
+        heartbeat: RefCell<VecDeque<Result<Value, String>>>,
+        checks: RefCell<Vec<String>>,
+        validation_error: Option<String>,
+        missing_after: Option<usize>,
+        reads: Cell<usize>,
+        pixels: RefCell<Vec<(Vec<u8>, bool)>>,
+        stops: RefCell<VecDeque<Result<(), String>>>,
+    }
+
+    struct Peer<'a>(&'a Engine);
+
+    impl Scene for Peer<'_> {
+        fn recognize(
+            &mut self,
+            png: &[u8],
+            cancel: &AtomicBool,
+        ) -> Result<Option<String>, ClientError> {
+            let pixels = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .expect("引擎应收到可解码的 PNG")
+                .into_rgb8();
+            self.0
+                .pixels
+                .borrow_mut()
+                .push((pixels.into_raw(), cancel.load(Ordering::Acquire)));
+            self.0
+                .inference
+                .borrow_mut()
+                .pop_front()
+                .expect("内存端响应不足")
+        }
+
+        fn snapshot_state(&mut self) -> Result<SnapshotState, ClientError> {
+            self.0
+                .states
+                .borrow_mut()
+                .pop_front()
+                .expect("缺少模型状态响应")
+        }
+    }
+
+    impl<'a> Runtime for &'a Engine {
+        type Client = Peer<'a>;
+
+        fn configured(&self) -> Result<PathBuf, String> {
+            let reads = self.reads.get();
+            self.reads.set(reads + 1);
+            if self.missing_after.is_some_and(|n| reads >= n) {
+                return Err("未配置共享引擎".into());
+            }
+            Ok(self.directory.clone())
+        }
+
+        fn validate(&self, _: &Path, scene: &str) -> Result<(), String> {
+            self.checks.borrow_mut().push(scene.into());
+            self.validation_error.clone().map_or(Ok(()), Err)
+        }
+
+        fn connect(&self, _: &Path) -> Self::Client {
+            Peer(self)
+        }
+
+        fn keepalive(&self, _: &Path) -> Result<Value, String> {
+            self.heartbeat
+                .borrow_mut()
+                .pop_front()
+                .expect("缺少心跳响应")
+        }
+
+        fn stop(&self) -> Result<(), String> {
+            self.stops.borrow_mut().pop_front().expect("缺少停止响应")
+        }
+    }
+
+    pub(super) fn run_unconfigured_worker(
+        root: &Path,
+        work: &mpsc::Receiver<Work>,
+        commands: &mpsc::Sender<Command>,
+        cancel: &AtomicBool,
+    ) {
+        let unavailable = Engine {
+            missing_after: Some(0),
+            ..Engine::default()
+        };
+        worker_on(&&unavailable, root, work, commands, cancel);
+    }
+
+    fn model_files(dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir.join("models/snapshot-ocr/dict"))?;
+        for name in [
+            "xberg.exe",
+            "onnxruntime.dll",
+            "models/snapshot-ocr/det.onnx",
+            "models/snapshot-ocr/rec.onnx",
+            "models/snapshot-ocr/dict/dict.txt",
+        ] {
+            std::fs::write(dir.join(name), b"")?;
+        }
+        Ok(())
+    }
+
+    fn image_work() -> Work {
+        Work::Recognize(
+            BgrImage::from_vec(1, 1, vec![17, 43, 91]).unwrap(),
+            (-640, 20, 180, 140),
+            super::super::QueuedTaskSpan::new(tracing::Span::none(), "ocr_worker"),
+        )
+    }
+
+    fn process(
+        engine: &Engine,
+        work: impl IntoIterator<Item = Result<Work, mpsc::RecvTimeoutError>>,
+    ) -> Vec<Command> {
+        let (send, receive) = mpsc::channel();
+        let mut work = work.into_iter();
+        worker_with(
+            &engine,
+            &engine.directory,
+            &send,
+            &AtomicBool::new(false),
+            |_| {
+                work.next()
+                    .unwrap_or(Err(mpsc::RecvTimeoutError::Disconnected))
+            },
+        );
+        receive.try_iter().collect()
+    }
+
+    #[test]
+    fn full_load_prewarms_then_preserves_nonempty_layout_and_suppresses_blank_text(
+    ) -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        model_files(dir.path())?;
+        let engine = Engine {
+            directory: dir.path().to_path_buf(),
+            states: RefCell::new(VecDeque::from([
+                Ok(SnapshotState::Uninitialized),
+                Ok(SnapshotState::Ready),
+            ])),
+            inference: RefCell::new(VecDeque::from([
+                Ok(None),
+                Ok(Some(" \n\t".into())),
+                Ok(Some("标题\n第二行".into())),
+            ])),
+            ..Engine::default()
+        };
+        let events = process(
+            &engine,
+            [
+                Ok(Work::Load(tracing::Span::none())),
+                Ok(image_work()),
+                Ok(image_work()),
+                Ok(Work::StopAfterUpdateHandoff),
+            ],
+        );
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())),
+            Command::OcrFinished(Ok(None), (-640, 20, 180, 140)),
+            Command::OcrFinished(Ok(Some(text)), (-640, 20, 180, 140)),
+            Command::WorkerStopped(_),
+        ] if text == "标题\n第二行"));
+        assert_eq!(
+            *engine.pixels.borrow(),
+            [
+                (vec![255, 255, 255], false),
+                (vec![91, 43, 17], false),
+                (vec![91, 43, 17], false)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stop_confirmation_requires_explicit_nonrunning_status_and_retries_only_until_confirmed() {
+        let mut responses = VecDeque::from([
+            Ok(json!({"ok":true})),
+            Ok(json!({"ok":true,"running":false})),
+        ]);
+        let mut waits = Vec::new();
+        assert_eq!(
+            stop_background_retrying(|| responses.pop_front().unwrap(), |wait| waits.push(wait)),
+            Ok(())
+        );
+        assert!(responses.is_empty());
+        assert_eq!(waits, [Duration::from_millis(200)]);
+        let mut calls = 0;
+        let mut waits = 0;
+        let result = stop_background_retrying(
+            || {
+                calls += 1;
+                Ok(json!({"ok":true,"running":true}))
+            },
+            |_| waits += 1,
+        );
+        assert_eq!(result.unwrap_err(), "无法确认代理进程已经退出");
+        assert_eq!(calls, WORKER_STOP_ATTEMPTS);
+        assert_eq!(waits, WORKER_STOP_ATTEMPTS - 1);
+    }
+
+    #[test]
+    fn image_encoding_error_does_not_send_malformed_data_or_drop_ready_model() {
+        let engine = Engine {
+            states: RefCell::new(VecDeque::from([Ok(SnapshotState::Ready)])),
+            inference: RefCell::new(VecDeque::from([Ok(Some("恢复识别".into()))])),
+            ..Engine::default()
+        };
+        let invalid = Work::Recognize(
+            BgrImage::from_vec(0, 1, vec![]).unwrap(),
+            (0, 0, 10, 10),
+            super::super::QueuedTaskSpan::new(tracing::Span::none(), "ocr_worker"),
+        );
+        let events = process(
+            &engine,
+            [
+                Ok(Work::Load(tracing::Span::none())),
+                Ok(invalid),
+                Ok(image_work()),
+            ],
+        );
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())), Command::OcrFinished(Err(OcrError::Backend(error)), (0, 0, 10, 10)),
+            Command::OcrFinished(Ok(Some(text)), _),
+        ] if error.contains("PNG") && text == "恢复识别"));
+        assert_eq!(engine.pixels.borrow().len(), 1);
+    }
+
+    #[test]
+    fn inference_diagnostics_identify_failure_kind_but_never_include_recognized_text() {
+        let engine = Engine {
+            states: RefCell::new(VecDeque::from([Ok(SnapshotState::Ready)])),
+            inference: RefCell::new(VecDeque::from([
+                Ok(Some("不应写入日志的识别内容".into())),
+                Ok(None),
+                Err(ClientError::Backend {
+                    message: "模型文件已损坏".into(),
+                    kind: Some("asset_invalid".into()),
+                }),
+            ])),
+            ..Engine::default()
+        };
+        let (events, logs) = crate::service::record_test_logs(|| {
+            process(
+                &engine,
+                [
+                    Ok(Work::Load(tracing::Span::none())),
+                    Ok(image_work()),
+                    Ok(image_work()),
+                    Ok(image_work()),
+                ],
+            )
+        });
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())),
+            Command::OcrFinished(Ok(Some(text)), _),
+            Command::OcrFinished(Ok(None), _),
+            Command::OcrFinished(Err(OcrError::ModelFailure(reason)), _),
+        ] if text == "不应写入日志的识别内容" && reason == "模型文件已损坏"));
+        assert!(logs.iter().any(|fields| fields
+            .get("error_type")
+            .is_some_and(|kind| kind == "asset_invalid")));
+        assert!(logs
+            .iter()
+            .any(|fields| fields.get("result").is_some_and(|result| result == "empty")));
+        assert!(!logs
+            .iter()
+            .flat_map(std::collections::BTreeMap::values)
+            .any(|value| value.contains("不应写入日志的识别内容")));
+    }
+
+    #[test]
+    fn unavailable_runtime_assets_prevent_keepalive_and_redact_model_path() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine {
+            directory: dir.path().to_path_buf(),
+            validation_error: Some(format!("{} 已移除", dir.path().display())),
+            ..Engine::default()
+        };
+        let events = process(
+            &engine,
+            [Err(mpsc::RecvTimeoutError::Timeout), Ok(image_work())],
+        );
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Err(LoadFailure::Failed(error))),
+            Command::OcrFinished(Err(OcrError::Backend(unavailable)), _),
+        ] if error == "共享推理目录 已移除" && unavailable == "模型未就绪"));
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_discards_client_but_a_single_backend_failure_does_not() {
+        let engine = Engine {
+            states: RefCell::new(VecDeque::from([
+                Ok(SnapshotState::Ready),
+                Ok(SnapshotState::Ready),
+            ])),
+            inference: RefCell::new(VecDeque::from([
+                Err(ClientError::Backend {
+                    message: "本次失败".into(),
+                    kind: None,
+                }),
+                Err(ClientError::Cancelled),
+                Ok(Some("重新识别".into())),
+            ])),
+            ..Engine::default()
+        };
+        let events = process(
+            &engine,
+            [
+                Ok(Work::Load(tracing::Span::none())),
+                Ok(image_work()),
+                Ok(image_work()),
+                Ok(image_work()),
+                Ok(Work::Load(tracing::Span::none())),
+                Ok(image_work()),
+            ],
+        );
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())),
+            Command::OcrFinished(Err(OcrError::Backend(error)), _),
+            Command::OcrFinished(Err(OcrError::Cancelled), _),
+            Command::OcrFinished(Err(OcrError::Backend(unavailable)), _),
+            Command::ModelLoaded(Ok(())),
+            Command::OcrFinished(Ok(Some(text)), _),
+        ] if error == "本次失败" && unavailable == "模型未就绪" && text == "重新识别"));
+    }
+
+    #[test]
+    fn heartbeat_success_without_live_engine_identity_must_not_restore_ready_state() {
+        for response in [
+            json!({"ok":true}),
+            json!({"ok":true,"jchtools_xberg_pid":0}),
+            json!({"ok":false,"jchtools_xberg_pid":42,"error":"共享引擎拒绝保活"}),
+        ] {
+            let reason = if response["ok"] == false {
+                "拒绝保活"
+            } else {
+                "未确认推理进程"
+            };
+            let engine = Engine {
+                states: RefCell::new(VecDeque::from([Ok(SnapshotState::Ready)])),
+                heartbeat: RefCell::new(VecDeque::from([Ok(response)])),
+                ..Engine::default()
+            };
+            let events = process(
+                &engine,
+                [
+                    Ok(Work::Load(tracing::Span::none())),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    Ok(image_work()),
+                ],
+            );
+            assert!(matches!(events.as_slice(), [
+                Command::ModelLoaded(Ok(())),
+                Command::ModelLoaded(Err(LoadFailure::Failed(error))),
+                Command::OcrFinished(Err(OcrError::Backend(unavailable)), _),
+            ] if error.contains(reason) && unavailable == "模型未就绪"));
+        }
+    }
+
+    #[test]
+    fn heartbeat_same_pid_reuses_ready_model_but_failure_revokes_it() {
+        let engine = Engine {
+            heartbeat: RefCell::new(VecDeque::from([
+                Ok(json!({"ok":true,"jchtools_xberg_pid":42})),
+                Ok(json!({"ok":true,"jchtools_xberg_pid":42})),
+                Err("引擎无响应".into()),
+                Ok(json!({"ok":true,"jchtools_xberg_pid":42})),
+            ])),
+            states: RefCell::new(VecDeque::from([
+                Ok(SnapshotState::Ready),
+                Ok(SnapshotState::Ready),
+            ])),
+            ..Engine::default()
+        };
+        let timeout = || Err(mpsc::RecvTimeoutError::Timeout);
+        let events = process(
+            &engine,
+            [timeout(), timeout(), timeout(), Ok(image_work()), timeout()],
+        );
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Ok(())),
+            Command::ModelLoaded(Err(LoadFailure::Failed(reason))),
+            Command::OcrFinished(Err(OcrError::Backend(unavailable)), _),
+            Command::ModelLoaded(Ok(())),
+        ] if reason == "引擎无响应" && unavailable == "模型未就绪"));
+        assert_eq!(engine.checks.borrow().as_slice(), ["engine"]);
+    }
+
+    #[test]
+    fn vanished_configuration_after_probe_is_not_reported_ready() {
+        let engine = Engine {
+            missing_after: Some(1),
+            states: RefCell::new(VecDeque::from([Ok(SnapshotState::Ready)])),
+            ..Engine::default()
+        };
+        let events = process(
+            &engine,
+            [
+                Ok(Work::Load(tracing::Span::none())),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                Ok(image_work()),
+            ],
+        );
+        assert!(matches!(events.as_slice(), [
+            Command::ModelLoaded(Err(LoadFailure::NotConfigured(load))),
+            Command::ModelLoaded(Err(LoadFailure::NotConfigured(keepalive))),
+            Command::OcrFinished(Err(OcrError::Backend(unavailable)), _),
+        ] if load == keepalive && unavailable == "模型未就绪"));
+    }
+
+    #[test]
+    fn worker_failed_stop_stays_available_until_stop_can_be_confirmed() {
+        let engine = Engine {
+            stops: RefCell::new(VecDeque::from([Err("代理仍在处理任务".into()), Ok(())])),
+            ..Engine::default()
+        };
+        let events = process(
+            &engine,
+            [
+                Ok(Work::PauseKeepalive),
+                Ok(Work::Stop),
+                Ok(Work::ResumeKeepalive),
+                Ok(Work::Stop),
+            ],
+        );
+        assert!(matches!(events.as_slice(), [
+            Command::WorkerStopFailed(_, reason),
+            Command::WorkerStopped(_),
+        ] if reason == "代理仍在处理任务"));
+    }
+
+    #[test]
+    fn warmup_diagnostics_do_not_leak_backend_asset_path() {
+        let engine = Engine {
+            inference: RefCell::new(VecDeque::from([Err(ClientError::Backend {
+                message: "模型加载失败：私人目录/model.onnx".into(),
+                kind: Some("asset_invalid".into()),
+            })])),
+            ..Engine::default()
+        };
+        let (result, logs) = crate::service::record_test_logs(|| warm_up(&mut Peer(&engine)));
+        assert!(
+            matches!(result, Err(LoadFailure::Failed(message)) if message.contains("推理模型加载失败"))
+        );
+        assert!(logs.iter().any(|fields| fields
+            .get("event")
+            .is_some_and(|event| event == "ocr_prewarm_failed")));
+        assert!(!logs
+            .iter()
+            .flat_map(std::collections::BTreeMap::values)
+            .any(|value| value.contains("私人目录")));
+    }
+
+    #[test]
+    fn warmup_requires_ready_state_even_when_inference_returns_no_text() {
+        for (state, reason) in [
+            (Ok(SnapshotState::Loading), "loading"),
+            (Ok(SnapshotState::Error("模型损坏".into())), "模型损坏"),
+            (Err(ClientError::Io("通道关闭".into())), "通道关闭"),
+        ] {
+            let engine = Engine {
+                states: RefCell::new(VecDeque::from([state])),
+                inference: RefCell::new(VecDeque::from([Ok(None)])),
+                ..Engine::default()
+            };
+            let error = warm_up(&mut Peer(&engine)).unwrap_err();
+            assert!(matches!(error, LoadFailure::Failed(message) if message.contains(reason)));
+        }
+        for (error, reason) in [
+            (
+                ClientError::Backend {
+                    message: "asset missing".into(),
+                    kind: Some("asset_invalid".into()),
+                },
+                "推理模型加载失败",
+            ),
+            (ClientError::Timeout, "超时"),
+        ] {
+            let engine = Engine {
+                inference: RefCell::new(VecDeque::from([Err(error)])),
+                ..Engine::default()
+            };
+            assert!(matches!(
+                warm_up(&mut Peer(&engine)),
+                Err(LoadFailure::Failed(message)) if message.contains(reason)
+            ));
+        }
+    }
+
+    #[test]
+    fn real_runtime_asset_check_rejects_same_named_directory_before_model_start(
+    ) -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../../../resources/markdown-assets.json"))
+                .unwrap();
+        for member in manifest["xberg"]["members"].as_array().unwrap() {
+            let name = member["path"].as_str().unwrap();
+            if name != "LICENSE" {
+                let path = dir.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(path, b"")?;
+            }
+        }
+        let license = dir.path().join("LICENSE");
+        std::fs::create_dir(&license)?;
+        // OCR 自身的成员齐全仍不够，公共运行时许可必须是文件。
+        assert!(verify_component(dir.path()).is_ok());
+        let failed = NativeRuntime.validate(dir.path(), "snapshot").unwrap_err();
+        assert!(failed.contains("资产 LICENSE 缺失"));
+        std::fs::remove_dir(&license)?;
+        std::fs::write(license, b"local test fixture")?;
+        assert_eq!(NativeRuntime.validate(dir.path(), "snapshot"), Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_assets_do_not_reach_engine_and_do_not_expose_local_path() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = Engine {
+            directory: dir.path().to_path_buf(),
+            validation_error: Some(format!("{}：错误模型版本", dir.path().display())),
+            ..Engine::default()
+        };
+        let Err(LoadFailure::Failed(error)) = start_inference(&&engine, dir.path()) else {
+            panic!("缺少文件时不得连接");
+        };
+        assert!(error.contains("xberg.exe"));
+        model_files(dir.path())?;
+        let Err(LoadFailure::Failed(error)) = start_inference(&&engine, dir.path()) else {
+            panic!("版本无效时不得连接");
+        };
+        assert_eq!(error, "共享推理目录：错误模型版本");
+        let missing = Engine {
+            missing_after: Some(0),
+            ..engine
+        };
+        assert!(matches!(
+            start_inference(&&missing, dir.path()),
+            Err(LoadFailure::NotConfigured(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_manifest_never_authorizes_font_or_license() {
+        let font = b"font";
+        let license = b"license";
+        let metadata = json!({"license": "OFL-1.1", "component": "Noto", "source": "upstream"});
+        let mut manifest = json!({"assets": [
+            {"id": "noto-sans-mono-cjk-sc", "license": metadata, "members": [
+                {"install_path": SNAP_FONT_MEMBER, "size_bytes": font.len(), "sha256": hex::encode(Sha256::digest(font))}
+            ]},
+            {"id": "noto-cjk-ofl-license", "install_path": SNAP_FONT_LICENSE, "license": metadata,
+                "size_bytes": license.len(), "sha256": hex::encode(Sha256::digest(license))}
+        ]});
+        assert!(verify_font_manifest(&manifest.to_string(), font, license).is_ok());
+        for (pointer, reason) in [
+            ("/assets", "缺少资产"),
+            ("/assets/0/id", "缺少字体条目"),
+            ("/assets/0/license/component", "字体许可清单无效"),
+            ("/assets/0/members/0/install_path", "缺少字体文件"),
+            ("/assets/0/members/0/size_bytes", "字体大小清单无效"),
+            ("/assets/0/members/0/sha256", "字体摘要清单无效"),
+            ("/assets/1/id", "缺少许可文件"),
+            ("/assets/1/license/source", "许可条目无效"),
+            ("/assets/1/install_path", "许可路径无效"),
+            ("/assets/1/size_bytes", "许可大小清单无效"),
+            ("/assets/1/sha256", "许可摘要清单无效"),
+        ] {
+            let previous = std::mem::take(manifest.pointer_mut(pointer).unwrap());
+            assert!(
+                matches!(verify_font_manifest(&manifest.to_string(), font, license),
+                Err(LoadFailure::Failed(message)) if message.contains(reason))
+            );
+            *manifest.pointer_mut(pointer).unwrap() = previous;
+        }
+        assert!(matches!(verify_font_manifest("{", font, license),
+            Err(LoadFailure::Failed(message)) if message.contains("清单损坏")));
     }
 }

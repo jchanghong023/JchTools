@@ -1,5 +1,60 @@
 use super::*;
 
+#[test]
+fn publish_race_never_overwrites_the_late_occupant() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("staged");
+    let target = root.join("note.txt");
+    fs::write(&source, b"new extracted bytes").unwrap();
+    let outcome = merge_with_rename(
+        root,
+        &source,
+        &target,
+        &mut DestinationParents::default(),
+        |from, to| {
+            if to == target {
+                fs::write(&target, b"created after planning")?;
+            }
+            fsutil::rename_noreplace(from, to)
+        },
+    )
+    .unwrap();
+    let MergeOutcome::Renamed(new_path) = outcome else {
+        panic!("后来出现的目标只能改名避让");
+    };
+    assert_eq!(new_path, root.join("note (1).txt"));
+    assert_eq!(fs::read(&target).unwrap(), b"created after planning");
+    assert_eq!(fs::read(&new_path).unwrap(), b"new extracted bytes");
+    assert!(!source.exists());
+}
+
+#[test]
+fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("staged");
+    let target = root.join("note.txt");
+    fs::write(&source, b"staged bytes").unwrap();
+    let result = merge_with_rename(
+        root,
+        &source,
+        &target,
+        &mut DestinationParents::default(),
+        |from, to| {
+            if to == target {
+                return Err(std::io::Error::from_raw_os_error(112).into());
+            }
+            fsutil::rename_noreplace(from, to)
+        },
+    );
+    let error = result.err().unwrap();
+    assert!(stops_extraction(&error), "{error:#}");
+    assert_eq!(fs::read(&source).unwrap(), b"staged bytes");
+    assert!(!target.exists());
+    assert!(!root.join("note (1).txt").exists());
+}
+
 // 覆盖 X-03（成员就地解到包所在位置，含缺失父目录）
 #[test]
     #[rustfmt::skip]

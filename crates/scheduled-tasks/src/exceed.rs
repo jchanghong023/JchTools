@@ -74,9 +74,18 @@ fn change(db: &mut Connection, target: Option<&Target>) -> Result<()> {
 
 #[cfg(windows)]
 pub fn configure(target: Option<&Target>) -> Result<()> {
+    configure_with(target, crate::ensure_started, native::validate)
+}
+
+#[cfg(windows)]
+fn configure_with(
+    target: Option<&Target>,
+    ensure: impl FnOnce() -> Result<()>,
+    validate: impl FnOnce(&Target) -> std::result::Result<(), &'static str>,
+) -> Result<()> {
     if let Some(t) = target {
-        crate::ensure_started()?;
-        native::validate(t).map_err(str::to_owned)?;
+        ensure()?;
+        validate(t).map_err(str::to_owned)?;
     }
     change(&mut storage::open()?, target)
 }
@@ -148,7 +157,16 @@ pub(crate) struct Monitor {
 impl Monitor {
     #[cfg(windows)]
     pub(crate) fn poll(&mut self) {
-        let now = Instant::now();
+        self.poll_at(Instant::now(), native::locked, native::click);
+    }
+
+    #[cfg(windows)]
+    fn poll_at(
+        &mut self,
+        now: Instant,
+        state: impl FnOnce() -> Option<bool>,
+        click: impl FnOnce(&Target) -> &'static str,
+    ) {
         if self
             .last
             .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
@@ -157,7 +175,7 @@ impl Monitor {
         }
         self.last = Some(now);
         if storage::open_poll()
-            .and_then(|mut db| self.tick(&mut db, now, native::locked, native::click))
+            .and_then(|mut db| self.tick(&mut db, now, state, click))
             .is_err()
         {
             self.timer.next = None;
@@ -343,6 +361,178 @@ mod tests {
                 .get::<_, i64>(0))
                 .map_err(|_| DB_ERROR)?,
             24
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn target_label_and_inside_edges() {
+        let mut target = Target {
+            root: 1,
+            window: 2,
+            pid: 3,
+            created: 4,
+            title: "会话".into(),
+            width: 10,
+            height: 20,
+            x: 3,
+            y: 4,
+        };
+        assert_eq!(target.label(), "会话  (3, 4)");
+        for (x, y, expected) in [
+            (0, 0, true),
+            (9, 19, true),
+            (10, 19, false),
+            (9, 20, false),
+            (-1, 0, false),
+            (0, -1, false),
+        ] {
+            target.x = x;
+            target.y = y;
+            assert_eq!(target.inside(), expected, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn tick_without_selection_or_with_unknown_lock_state() -> Result<()> {
+        let mut db = Connection::open_in_memory().map_err(|_| DB_ERROR)?;
+        db.execute_batch(include_str!("schema.sql"))
+            .map_err(|_| DB_ERROR)?;
+        let start = Instant::now();
+        let mut monitor = Monitor::default();
+        monitor.timer.next = Some((1, start));
+        monitor.unknown = true;
+        monitor.tick(&mut db, start, || None, |_| "不应投递")?;
+        assert!(monitor.timer.next.is_none());
+        assert!(!monitor.unknown);
+
+        let target = Target {
+            root: 1,
+            window: 2,
+            pid: 3,
+            created: 4,
+            title: "test".into(),
+            width: 80,
+            height: 60,
+            x: 1,
+            y: 2,
+        };
+        change(&mut db, Some(&target))?;
+        monitor.tick(&mut db, start, || None, |_| "不应投递")?;
+        monitor.tick(
+            &mut db,
+            start + Duration::from_secs(10),
+            || None,
+            |_| "不应投递",
+        )?;
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM exceed_events", [], |r| r.get(0))
+            .map_err(|_| DB_ERROR)?;
+        assert_eq!(count, 1, "未知锁屏只记录一次，随后计时清零");
+        assert!(monitor.unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_selection_report_and_disable() -> Result<()> {
+        let _root = crate::storage::TestStateRoot::new();
+        let mut db = storage::open()?;
+        db.execute("INSERT INTO exceed_trial(target) VALUES('{bad')", [])
+            .map_err(|_| DB_ERROR)?;
+        match selected(&db) {
+            Err(error) => assert_eq!(error, "选点记录损坏，请停用后重新选点"),
+            Ok(_) => panic!("损坏选点必须报错"),
+        }
+        let target = Target {
+            root: 1,
+            window: 2,
+            pid: 3,
+            created: 4,
+            title: "test".into(),
+            width: 80,
+            height: 60,
+            x: 1,
+            y: 2,
+        };
+        change(&mut db, Some(&target))?;
+        drop(db);
+        record(&storage::open()?, "手工事件")?;
+        let current = report()?;
+        assert_eq!(current.active.as_deref(), Some(target.label().as_str()));
+        assert_eq!(
+            current.events.first().map(|event| event.1.as_str()),
+            Some("手工事件")
+        );
+        #[cfg(windows)]
+        {
+            configure(None)?;
+            assert!(report()?.active.is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_reselection_if_host_or_target_fails_and_restarts_timer_after_database_error(
+    ) -> Result<()> {
+        let _root = storage::TestStateRoot::new();
+        let target = Target {
+            root: 1,
+            window: 2,
+            pid: 3,
+            created: 4,
+            title: "原会话".into(),
+            width: 80,
+            height: 60,
+            x: 1,
+            y: 2,
+        };
+        configure_with(Some(&target), || Ok(()), |_| Ok(()))?;
+        let replacement = Target {
+            title: "新会话".into(),
+            ..target.clone()
+        };
+        assert_eq!(
+            configure_with(
+                Some(&replacement),
+                || Err("后台不可用".into()),
+                |_| unreachable!()
+            ),
+            Err("后台不可用".into())
+        );
+        assert_eq!(
+            configure_with(Some(&replacement), || Ok(()), |_| Err("窗口已变化")),
+            Err("窗口已变化".into())
+        );
+        assert_eq!(report()?.active.as_deref(), Some("原会话  (1, 2)"));
+        let mut monitor = Monitor::default();
+        let now = Instant::now();
+        let never_send = |_: &Target| panic!("未满足点击条件不得投递点击");
+        monitor.poll_at(now, || Some(true), never_send);
+        monitor.poll_at(
+            now + Duration::from_millis(500),
+            || panic!("轮询不足一秒不查询"),
+            never_send,
+        );
+        let db = storage::open()?;
+        let saved = serde_json::to_string(&target).map_err(|_| DB_ERROR)?;
+        db.execute("UPDATE exceed_trial SET target='损坏'", [])
+            .map_err(|_| DB_ERROR)?;
+        monitor.poll_at(now + Duration::from_secs(59), || unreachable!(), never_send);
+        db.execute("UPDATE exceed_trial SET target=?1", [saved])
+            .map_err(|_| DB_ERROR)?;
+        monitor.poll_at(now + Duration::from_secs(60), || Some(true), never_send);
+        monitor.poll_at(
+            now + Duration::from_secs(120),
+            || Some(true),
+            |observed| {
+                assert_eq!(observed, &target);
+                "本地投递成功"
+            },
+        );
+        assert_eq!(
+            report()?.events.first().map(|event| event.1.as_str()),
+            Some("本地投递成功")
         );
         Ok(())
     }

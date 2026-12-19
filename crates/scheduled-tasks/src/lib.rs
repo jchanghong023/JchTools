@@ -21,16 +21,25 @@ const REFRESH_LIMIT: Duration = Duration::from_secs(60);
 /// 后台不可达时返回失败，不启动后台或另一份命令。
 pub fn refresh_codeagent(cancel: &dyn Fn() -> bool) -> bool {
     #[cfg(windows)]
-    {
-        if cancel() || !storage::refresh_allowed() {
-            return false;
-        }
-        if let (Ok(root), Ok((true, Some(pid)))) = (service::root(), service::status()) {
-            return refresh_pipe::request(&root, pid, cancel);
-        }
-    }
+    return refresh_codeagent_with(cancel, refresh_pipe::request);
     #[cfg(not(windows))]
-    let _ = cancel;
+    {
+        let _ = cancel;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn refresh_codeagent_with(
+    cancel: &dyn Fn() -> bool,
+    request: impl FnOnce(&std::path::Path, u32, &dyn Fn() -> bool) -> bool,
+) -> bool {
+    if cancel() {
+        return false;
+    }
+    if let (Ok(root), Ok((true, Some(pid)))) = (service::root(), service::status()) {
+        return request(&root, pid, cancel);
+    }
     false
 }
 
@@ -132,8 +141,6 @@ pub fn stop_service() -> Result<(), String> {
 pub fn stop_if_idle(expected_pid: u32) -> Result<(), String> {
     service::stop_if_idle(expected_pid)
 }
-#[cfg(feature = "test-hooks")]
-pub fn ensure_started_for_test(executable: std::path::PathBuf) -> Result<Snapshot, String> {
-    service::ensure_started(executable)?;
-    list()
-}
+
+#[cfg(test)]
+mod trace_fixture;

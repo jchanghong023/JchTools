@@ -28,7 +28,7 @@ pub(super) fn configured() -> Result<bool, String> {
 }
 
 pub(super) fn save(key: &str) -> Result<(), String> {
-    save_at(&key_path()?, key)
+    save_at(&key_path()?, key, &DPAPI)
 }
 
 pub(super) fn clear() -> Result<(), String> {
@@ -36,12 +36,7 @@ pub(super) fn clear() -> Result<(), String> {
 }
 
 pub(super) fn load() -> Result<Secret, String> {
-    load_at(&key_path()?)
-}
-
-#[cfg(all(test, feature = "realtest", target_arch = "x86_64"))]
-pub(super) fn realtest_key_path() -> Result<PathBuf, String> {
-    Ok(jchtools_foundation::xberg_settings::state_dir_unlogged()?.join(KEY_FILE))
+    load_at(&key_path()?, &DPAPI)
 }
 
 fn key_path() -> Result<PathBuf, String> {
@@ -56,16 +51,16 @@ fn configured_at(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn save_at(path: &Path, key: &str) -> Result<(), String> {
+fn save_at(path: &Path, key: &str, protection: &dyn Protection) -> Result<(), String> {
     if key.trim().is_empty() {
         return Err("请输入 WeLink DB Key。".into());
     }
-    let protected = protect(key.as_bytes())?;
+    let protected = protection.protect(key.as_bytes())?;
     let directory = path.parent().ok_or(SAVE_FAILED)?;
     file_operation("replace", path, || {
         fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(protected.bytes())?;
+        file.write_all(&protected)?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|error| error.error)?;
         Ok(())
@@ -81,7 +76,7 @@ fn clear_at(path: &Path) -> Result<(), String> {
     }
 }
 
-fn load_at(path: &Path) -> Result<Secret, String> {
+fn load_at(path: &Path, protection: &dyn Protection) -> Result<Secret, String> {
     let protected = file_operation("read", path, || fs::read(path)).map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
             NOT_CONFIGURED
@@ -89,7 +84,50 @@ fn load_at(path: &Path) -> Result<Secret, String> {
             READ_FAILED
         }
     })?;
-    unprotect(&protected)
+    secret_from_plain(protection.unprotect(&protected)?)
+}
+
+/// 外部密钥保护边界：产品使用 DPAPI，测试使用确定性替身，不触达真实用户凭据。
+trait Protection {
+    fn protect(&self, bytes: &[u8]) -> Result<Vec<u8>, String>;
+    fn unprotect(&self, bytes: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+// Reads the borrowed input and returns an output allocated for LocalFree.
+type Transform = unsafe fn(&CRYPT_INTEGER_BLOB, &mut CRYPT_INTEGER_BLOB) -> i32;
+
+struct DpapiProtection {
+    protect: Transform,
+    unprotect: Transform,
+}
+
+const DPAPI: DpapiProtection = DpapiProtection {
+    protect: encrypt,
+    unprotect: decrypt,
+};
+
+impl Protection for DpapiProtection {
+    fn protect(&self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let input = input_blob(bytes).ok_or("WeLink DB Key 过长。")?;
+        Ok(transform("protect", &input, self.protect, PROTECT_FAILED)?
+            .bytes()
+            .to_vec())
+    }
+
+    fn unprotect(&self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let input = input_blob(bytes).ok_or(READ_FAILED)?;
+        let mut output = transform("unprotect", &input, self.unprotect, READ_FAILED)?;
+        let plain = output.bytes().to_vec();
+        output.zero();
+        Ok(plain)
+    }
+}
+
+pub(super) fn secret_from_plain(bytes: Vec<u8>) -> Result<Secret, String> {
+    match str::from_utf8(&bytes) {
+        Ok(key) if !key.trim().is_empty() => Ok(Secret(bytes)),
+        _ => Err(READ_FAILED.into()),
+    }
 }
 
 fn file_operation<T>(
@@ -132,58 +170,53 @@ fn input_blob(bytes: &[u8]) -> Option<CRYPT_INTEGER_BLOB> {
     })
 }
 
-fn protect(bytes: &[u8]) -> Result<LocalBlob, String> {
-    let input = input_blob(bytes).ok_or("WeLink DB Key 过长。")?;
+fn transform(
+    operation: &'static str,
+    input: &CRYPT_INTEGER_BLOB,
+    call: Transform,
+    failure: &str,
+) -> Result<LocalBlob, String> {
     let mut output = LocalBlob::default();
     tracing::debug!(
         event = "welink_key_dpapi_started",
-        operation = "protect",
+        operation,
         "调用 Windows 当前用户密钥保护"
     );
+    // SAFETY: Input bytes remain borrowed here and output is a writable, empty blob.
+    let ok = unsafe { call(input, &mut output.native) };
+    if !dpapi_outcome(operation, ok, &output) {
+        return Err(failure.into());
+    }
+    Ok(output)
+}
+
+unsafe fn encrypt(input: &CRYPT_INTEGER_BLOB, output: &mut CRYPT_INTEGER_BLOB) -> i32 {
     // SAFETY: DPAPI 在调用期间读取输入，并以可由 LocalFree 释放的内存初始化输出。
-    let ok = unsafe {
+    unsafe {
         CryptProtectData(
-            &raw const input,
+            input,
             null(),
             null(),
             null(),
             null(),
             CRYPTPROTECT_UI_FORBIDDEN,
-            &raw mut output.native,
+            output,
         )
-    };
-    if !dpapi_outcome("protect", ok, &output) {
-        return Err(PROTECT_FAILED.into());
     }
-    Ok(output)
 }
 
-pub(super) fn unprotect(bytes: &[u8]) -> Result<Secret, String> {
-    let input = input_blob(bytes).ok_or(READ_FAILED)?;
-    let mut secret = Secret(LocalBlob::default());
-    tracing::debug!(
-        event = "welink_key_dpapi_started",
-        operation = "unprotect",
-        "调用 Windows 当前用户密钥保护"
-    );
-    // SAFETY: 输入在调用期间有效；不请求描述，输出由 secret 持有。
-    let ok = unsafe {
+unsafe fn decrypt(input: &CRYPT_INTEGER_BLOB, output: &mut CRYPT_INTEGER_BLOB) -> i32 {
+    // SAFETY: 输入在调用期间有效；不请求描述，输出由调用者持有。
+    unsafe {
         CryptUnprotectData(
-            &raw const input,
+            input,
             null_mut(),
             null(),
             null(),
             null(),
             CRYPTPROTECT_UI_FORBIDDEN,
-            &raw mut secret.0.native,
+            output,
         )
-    };
-    if !dpapi_outcome("unprotect", ok, &secret.0) {
-        return Err(READ_FAILED.into());
-    }
-    match str::from_utf8(secret.0.bytes()) {
-        Ok(key) if !key.trim().is_empty() => Ok(secret),
-        _ => Err(READ_FAILED.into()),
     }
 }
 
@@ -212,6 +245,13 @@ impl LocalBlob {
         // SAFETY: Called only after successful DPAPI allocation, which provides cbData bytes.
         unsafe { slice::from_raw_parts(self.native.pbData, self.native.cbData as usize) }
     }
+
+    fn zero(&mut self) {
+        // SAFETY: Only called after a successful transform returning owned writable bytes.
+        let bytes =
+            unsafe { slice::from_raw_parts_mut(self.native.pbData, self.native.cbData as usize) };
+        zero_bytes(bytes);
+    }
 }
 
 impl Drop for LocalBlob {
@@ -223,117 +263,27 @@ impl Drop for LocalBlob {
     }
 }
 
-pub(super) struct Secret(LocalBlob);
+pub(super) struct Secret(Vec<u8>);
 
 impl Secret {
     pub(super) fn as_str(&self) -> &str {
-        // SAFETY: unprotect validates the UTF-8 once before exposing Secret; the bytes stay immutable.
-        unsafe { str::from_utf8_unchecked(self.0.bytes()) }
+        // SAFETY: secret_from_plain validates the UTF-8 once before constructing Secret.
+        unsafe { str::from_utf8_unchecked(&self.0) }
     }
 }
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        let blob = &mut self.0.native;
-        if !blob.pbData.is_null() {
-            // SAFETY: Secret owns these writable DPAPI bytes until LocalBlob releases them.
-            for byte in unsafe { slice::from_raw_parts_mut(blob.pbData, blob.cbData as usize) } {
-                // SAFETY: Each byte is uniquely borrowed; volatile writes must not disappear before LocalFree.
-                unsafe { ptr::write_volatile(byte, 0) };
-            }
-        }
+        zero_bytes(&mut self.0);
+    }
+}
+
+fn zero_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: Each byte is uniquely borrowed; volatile writes must not be optimized away.
+        unsafe { ptr::write_volatile(byte, 0) };
     }
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-    use std::{env, os::windows::fs::OpenOptionsExt, process::Command};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-
-    const KEY: &str = "  合成 DB Key – no actual credentials  ";
-    const LEGACY_KEY_FIXTURE: &str = "synthetic OMP environment key";
-
-    #[test]
-    fn wf_07_protected_key_lifecycle_never_uses_legacy_environment() {
-        const CHILD: &str = "JCHTOOLS_TEST_WELINK_CREDENTIAL_CHILD";
-        if env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new("1")) {
-            // A separate test process avoids changing the environment of parallel tests.
-            let module = module_path!().split_once("::").unwrap().1;
-            let output = Command::new(env::current_exe().unwrap())
-                .arg("--exact")
-                .arg(format!(
-                    "{module}::wf_07_protected_key_lifecycle_never_uses_legacy_environment"
-                ))
-                .env(CHILD, "1")
-                .env("WELINK_DB_KEY", LEGACY_KEY_FIXTURE)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-            return;
-        }
-        assert_eq!(env::var("WELINK_DB_KEY").unwrap(), LEGACY_KEY_FIXTURE);
-        let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("state");
-        let path = directory.join(KEY_FILE);
-        assert!(!configured_at(&path).unwrap());
-        assert_eq!(load_at(&path).err().as_deref(), Some(NOT_CONFIGURED));
-        clear_at(&path).unwrap();
-        assert!(!directory.exists());
-
-        save_at(&path, KEY).unwrap();
-        let stored = fs::read(&path).unwrap();
-        assert!(!stored
-            .windows(KEY.len())
-            .any(|window| window == KEY.as_bytes()));
-        assert!(configured_at(&path).unwrap());
-        assert_eq!(load_at(&path).unwrap().as_str(), KEY);
-        let pending = directory.join("welink-forwarding");
-        fs::create_dir(&pending).unwrap();
-        let batch = pending.join("pending.zip");
-        fs::write(&batch, b"synthetic pending bytes").unwrap();
-
-        save_at(&path, "replacement fixture").unwrap();
-        assert_eq!(load_at(&path).unwrap().as_str(), "replacement fixture");
-        fs::write(&path, b"damaged key file").unwrap();
-        // Presence queries do not attempt decryption, even for an unreadable key.
-        assert!(configured_at(&path).unwrap());
-        assert_eq!(load_at(&path).err().as_deref(), Some(READ_FAILED));
-        fs::write(&path, protect(&[0xff]).unwrap().bytes()).unwrap();
-        assert_eq!(load_at(&path).err().as_deref(), Some(READ_FAILED));
-
-        clear_at(&path).unwrap();
-        assert!(!configured_at(&path).unwrap());
-        assert_eq!(load_at(&path).err().as_deref(), Some(NOT_CONFIGURED));
-        assert_eq!(fs::read(&batch).unwrap(), b"synthetic pending bytes");
-        assert_eq!(
-            configured_at(&directory).err().as_deref(),
-            Some(CHECK_FAILED)
-        );
-    }
-
-    #[test]
-    fn wf_07_failed_atomic_replace_preserves_the_key() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join(KEY_FILE);
-        save_at(&path, KEY).unwrap();
-        let held = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(&path)
-            .unwrap();
-        // Deny rename/removal but allow writes, so a non-atomic replacement would succeed.
-        assert_eq!(
-            save_at(&path, "replacement fixture").err().as_deref(),
-            Some(SAVE_FAILED)
-        );
-        drop(held);
-        assert_eq!(load_at(&path).unwrap().as_str(), KEY);
-    }
-}
+mod tests;

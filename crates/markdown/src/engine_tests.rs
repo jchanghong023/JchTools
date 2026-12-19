@@ -1,0 +1,466 @@
+use crate::markdown::{self, Event, FormatGroup, Options, Summary};
+use crate::markdown_assets::tests_support::redirect_component_env;
+use crate::markdown_document::{self, Deadline};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// Replace only the broker I/O. Request interpretation, validation, scanning and disk
+// commits still use production code. No test can accidentally start a real broker.
+type Broker = dyn FnMut(Value, &AtomicBool) -> Result<Value, String>;
+thread_local! {
+    static BROKER: RefCell<Option<Box<Broker>>> = RefCell::new(None);
+}
+
+pub(crate) fn request(
+    _runtime: &Path,
+    request: Value,
+    _timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    BROKER.with_borrow_mut(|broker| {
+        broker.as_mut().expect("unexpected Xberg broker request")(request, cancel)
+    })
+}
+
+fn with_broker<T>(
+    broker: impl FnMut(Value, &AtomicBool) -> Result<Value, String> + 'static,
+    test: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BROKER.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+    BROKER.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Box::new(broker));
+    });
+    let _reset = Reset;
+    test()
+}
+
+fn capture_diagnostics<T>(test: impl FnOnce() -> T) -> (T, String) {
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || LogWriter(Arc::clone(&sink)))
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, test);
+    let text = String::from_utf8(Arc::try_unwrap(log).unwrap().into_inner().unwrap()).unwrap();
+    (result, text)
+}
+
+fn format_response() -> Value {
+    json!({"ok": true, "formats": [
+        {"extension": ".PDF"}, {"extension": "docx"}, {"extension": "pptx"},
+        {"extension": "xlsx"}, {"extension": "png"}, {"extension": "html"},
+        {"extension": "m4a", "mime_type": "audio/mp4"},
+        {"extension": "mp3", "mime_type": "audio/mpeg"}
+    ]})
+}
+
+#[test]
+fn document_format_capabilities_require_the_base_extensions_and_exclude_audio() {
+    let root = Path::new("unused-by-fixture");
+    let cancel = AtomicBool::new(false);
+    let expected: BTreeSet<String> = ["pdf", "docx", "pptx", "xlsx", "png", "html"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let formats = with_broker(
+        |_, _| Ok(format_response()),
+        || markdown::supported_document_formats(root, &cancel),
+    )
+    .unwrap();
+    assert_eq!(formats, expected);
+
+    let mut incomplete = format_response();
+    incomplete["formats"].as_array_mut().unwrap().remove(2);
+    let error = with_broker(
+        move |_, _| Ok(incomplete.take()),
+        || markdown::supported_document_formats(root, &cancel),
+    )
+    .unwrap_err();
+    assert!(error.contains("必需文档格式：pptx"), "{error}");
+
+    let error = with_broker(
+        |_, _| Ok(json!({"ok": true, "formats": {"extension": "pdf"}})),
+        || markdown::supported_document_formats(root, &cancel),
+    )
+    .unwrap_err();
+    assert!(error.contains("formats 必须是数组"), "{error}");
+}
+
+struct Batch {
+    _component: crate::markdown_assets::tests_support::ComponentGuard,
+    _workspace: tempfile::TempDir,
+    options: Options,
+}
+
+impl Batch {
+    fn new(groups: Vec<FormatGroup>) -> Self {
+        let component = redirect_component_env();
+        let workspace = tempfile::tempdir().unwrap();
+        let input_dir = workspace.path().join("input");
+        let output_dir = workspace.path().join("output");
+        let runtime = workspace.path().join("engine");
+        fs::create_dir(&input_dir).unwrap();
+        fs::create_dir(&output_dir).unwrap();
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../../resources/markdown-assets.json")).unwrap();
+        for member in manifest["xberg"]["members"].as_array().unwrap() {
+            let file = runtime.join(member["path"].as_str().unwrap());
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"presence only").unwrap();
+        }
+        component.set_runtime_dir(&runtime);
+        let options = Options {
+            input_dir,
+            output_dir,
+            flat: false,
+            groups,
+            timeout_secs: 60,
+        };
+        Self {
+            _component: component,
+            _workspace: workspace,
+            options,
+        }
+    }
+
+    fn input(&self, name: &str) -> PathBuf {
+        let path = self.options.input_dir.join(name);
+        fs::write(&path, b"source").unwrap();
+        path
+    }
+
+    fn output(&self, name: &str) -> PathBuf {
+        self.options.output_dir.join(name)
+    }
+}
+
+fn media_response(request: &Value) -> Value {
+    let filename = Path::new(request["path"].as_str().unwrap())
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    match filename {
+        "03-blank.mp4" => json!({"ok": true, "markdown": "  \n\t"}),
+        "04-omitted.m4a" => json!({"ok": true}),
+        _ => json!({"ok": true, "markdown": "# 转录\n\n你好\n"}),
+    }
+}
+
+#[test]
+fn batch_commits_success_and_partial_results_but_not_failed_files() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Pdf, FormatGroup::Media]);
+    for name in [
+        "00-existing.pdf",
+        "01-figures.pdf",
+        "02-audio.m4a",
+        "03-blank.mp4",
+        "04-omitted.m4a",
+        "05-bad.pdf",
+        "06-new.pdf",
+        "07-gone.pdf",
+    ] {
+        batch.input(name);
+    }
+    let existing = batch.output("00-existing_pdf.md");
+    let concurrent = batch.output("06-new_pdf.md");
+    fs::write(&existing, b"original").unwrap();
+    let mut started = Vec::new();
+    let mut finished = Vec::new();
+    let (summary, log) = capture_diagnostics(|| {
+        with_broker(|request, _| match request["command"].as_str() {
+        Some("formats") => Ok(format_response()),
+        Some("transcribe") => Ok(media_response(&request)),
+        Some("extract") => {
+            if request["path"].as_str().unwrap().ends_with("05-bad.pdf") {
+                return Ok(json!({"ok": true, "document": {"content": null}}));
+            }
+            Ok(json!({"ok": true,
+                "document": {"content": "# 报告\n![图](image_1.png)", "images": [{"image_index": 1, "format": "png", "data": [1, 2, 3]}]},
+                "warnings": [{"source": "ocr", "message": "第二页不可读"}]
+            }))
+        }
+        _ => panic!("unexpected command"),
+    }, || markdown::run(&batch.options, &AtomicBool::new(false), |event| match event {
+        Event::Started { total } => assert_eq!(total, 8),
+        Event::FileStarted { relative, index, total } => {
+            assert_eq!(total, 8);
+            if relative == Path::new("06-new.pdf") {
+                fs::write(&concurrent, b"outside writer").unwrap();
+            } else if relative == Path::new("07-gone.pdf") {
+                fs::remove_file(batch.options.input_dir.join(&relative)).unwrap();
+            }
+            started.push((relative, index));
+        }
+        Event::FileFinished { relative, success, partial, message } => {
+            finished.push((relative, success, partial, message));
+        }
+        Event::FileCancelled { relative } => panic!("unexpected cancellation: {relative:?}"),
+        Event::Log(_) => {}
+    })).unwrap()
+    });
+    assert_eq!(
+        summary,
+        Summary {
+            success: 1,
+            partial: 1,
+            failed: 5,
+            skipped_existing: 1,
+            ..Summary::default()
+        }
+    );
+    for diagnostic in [
+        "with_failures",
+        "empty_transcription",
+        "invalid_document_response",
+        "write_rejected",
+        "input_unavailable",
+    ] {
+        assert!(log.contains(diagnostic), "missing {diagnostic}: {log}");
+    }
+    assert!(
+        !log.contains("第二页不可读"),
+        "engine warning text must stay out of diagnostics"
+    );
+    assert_eq!(
+        started.first().unwrap(),
+        &(PathBuf::from("01-figures.pdf"), 2)
+    );
+    assert_eq!(started.last().unwrap(), &(PathBuf::from("07-gone.pdf"), 8));
+    assert_eq!(finished.len(), 7);
+    for (relative, success, partial, message) in finished {
+        let name = relative.to_str().unwrap();
+        let expected = match name {
+            "01-figures.pdf" => (false, true, "第二页不可读"),
+            "02-audio.m4a" => (true, false, "转换成功"),
+            "03-blank.mp4" => (false, false, "markdown 为空"),
+            "04-omitted.m4a" => (false, false, "缺少 markdown"),
+            "05-bad.pdf" => (false, false, "document.content 必须是字符串"),
+            "06-new.pdf" => (false, false, "已有结果不会覆盖"),
+            "07-gone.pdf" => (false, false, "输入文件不存在或不可读"),
+            _ => panic!("unexpected result: {name}"),
+        };
+        assert_eq!((success, partial), (expected.0, expected.1), "{name}");
+        assert!(message.contains(expected.2), "{name}: {message}");
+    }
+    let actual_outputs: BTreeSet<String> = fs::read_dir(&batch.options.output_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        actual_outputs,
+        [
+            "00-existing_pdf.md",
+            "01-figures_pdf.md",
+            "01-figures_pdf_media",
+            "02-audio_m4a.md",
+            "06-new_pdf.md"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
+    assert_eq!(fs::read(existing).unwrap(), b"original");
+    assert_eq!(fs::read(concurrent).unwrap(), b"outside writer");
+    assert_eq!(
+        fs::read_to_string(batch.output("01-figures_pdf.md")).unwrap(),
+        "# 报告\n![图](01-figures_pdf_media/image_1.png)"
+    );
+    assert_eq!(
+        fs::read(batch.output("01-figures_pdf_media/image_1.png")).unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        fs::read_to_string(batch.output("02-audio_m4a.md")).unwrap(),
+        "# 转录\n\n你好\n"
+    );
+}
+
+#[test]
+fn cancelled_format_query_never_starts_a_file_but_unconfirmed_stop_stays_an_error() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Pdf]);
+    batch.input("a.pdf");
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let summary = with_broker(
+        |_, cancel| {
+            cancel.store(true, Ordering::Release);
+            Ok(json!({"ok": false, "error_kind": "cancelled", "error": "fixture stopped"}))
+        },
+        || markdown::run(&batch.options, &cancel, |event| events.push(event)),
+    )
+    .unwrap();
+    assert_eq!(
+        summary,
+        Summary {
+            stopped: true,
+            ..Summary::default()
+        }
+    );
+    assert!(
+        matches!(events.as_slice(), [Event::Started { total: 0 }, Event::Log(message)] if message.contains("格式查询期间"))
+    );
+
+    cancel.store(false, Ordering::Release);
+    let error = with_broker(
+        |_, cancel| {
+            cancel.store(true, Ordering::Release);
+            Err("取消接口失败：代理仍保留任务".into())
+        },
+        || {
+            markdown::run(&batch.options, &cancel, |event| {
+                panic!("unexpected event: {event:?}")
+            })
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("代理仍保留任务"), "{error}");
+    assert_eq!(fs::read_dir(&batch.options.output_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn text_only_preserves_references_and_rejects_success_arriving_after_cancel() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("input.pdf");
+    let executable = if cfg!(windows) { "xberg.exe" } else { "xberg" };
+    fs::write(&path, b"source").unwrap();
+    fs::write(temp.path().join(executable), b"presence only").unwrap();
+    let cancel = AtomicBool::new(false);
+    let deadline = Deadline::new(Duration::from_secs(60));
+    let (text, warnings) = with_broker(
+        |_, _| {
+            Ok(json!({"ok": true,
+                "document": {"content": "![图](image_1.png)\r\n", "images": [null]},
+                "warnings": [{"source": "ocr", "message": "跳过一页"}]
+            }))
+        },
+        || markdown_document::convert_text(&path, temp.path(), &deadline, &cancel),
+    )
+    .unwrap();
+    assert_eq!(text, "![图](image_1.png)\r\n");
+    assert_eq!(warnings, ["ocr：跳过一页"]);
+    let error = with_broker(
+        |_, cancel| {
+            cancel.store(true, Ordering::Release);
+            Ok(json!({"ok": true, "document": {"content": "late result"}}))
+        },
+        || markdown_document::convert_cancelable(&path, temp.path(), "m", &deadline, &cancel),
+    )
+    .unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+}
+
+#[test]
+fn no_file_starts_if_stop_requested_after_planning() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Media]);
+    batch.input("a.m4a");
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let summary = markdown::run(&batch.options, &cancel, |event| {
+        if matches!(event, Event::Started { .. }) {
+            cancel.store(true, Ordering::Release);
+        }
+        events.push(event);
+    })
+    .unwrap();
+    assert_eq!(
+        summary,
+        Summary {
+            stopped: true,
+            ..Summary::default()
+        }
+    );
+    assert!(
+        matches!(events.as_slice(), [Event::Started { total: 1 }, Event::Log(message)] if message.contains("不再开始转换"))
+    );
+    assert!(!batch.output("a_m4a.md").exists());
+}
+
+#[test]
+fn scan_error_is_not_reported_as_an_empty_success() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Media]);
+    fs::remove_dir(&batch.options.input_dir).unwrap();
+    let error = markdown::run(&batch.options, &AtomicBool::new(false), |event| {
+        panic!("unexpected event: {event:?}")
+    })
+    .unwrap_err();
+    assert!(error.contains("无法检查目录"), "{error}");
+    assert_eq!(fs::read_dir(&batch.options.output_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn late_media_response_cannot_commit_or_start_the_next_file() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Media]);
+    batch.input("a.m4a");
+    batch.input("b.m4a");
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let (summary, log) = capture_diagnostics(|| {
+        with_broker(
+            |_, cancel| {
+                cancel.store(true, Ordering::Release);
+                Ok(json!({"ok": true, "markdown": "late transcription"}))
+            },
+            || markdown::run(&batch.options, &cancel, |event| events.push(event)),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        summary,
+        Summary {
+            stopped: true,
+            ..Summary::default()
+        }
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Started { total: 2 }, Event::FileStarted { index: 1, total: 2, .. }, Event::FileCancelled { relative }]
+            if relative == Path::new("a.m4a")
+    ));
+    assert!(log.contains("markdown_file_cancelled"), "{log}");
+    assert!(!log.contains("late transcription"));
+    assert_eq!(fs::read_dir(&batch.options.output_dir).unwrap().count(), 0);
+}

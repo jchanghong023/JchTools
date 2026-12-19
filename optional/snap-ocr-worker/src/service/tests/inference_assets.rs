@@ -127,6 +127,167 @@ fn reload_plan_reuses_only_ready_engine() {
 }
 
 #[test]
+fn stop_background_succeeds_when_confirmed_stopped() {
+    use serde_json::json;
+    let mut calls = 0;
+    let result = super::stop_background_with_retry(|| {
+        calls += 1;
+        Ok(json!({"ok": true, "running": false}))
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, 1);
+    // 先报仍在运行、再确认停止：重试后成功。
+    let mut calls = 0;
+    let result = super::stop_background_with_retry(|| {
+        calls += 1;
+        Ok(json!({"ok": true, "running": calls < 2}))
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, 2);
+    // ok:false 响应按错误计次，耗尽返回该错误文案。
+    let result = super::stop_background_with_retry(|| {
+        Ok(json!({"ok": false, "error_kind": "internal", "error": "代理故障"}))
+    });
+    assert!(result.unwrap_err().contains("代理故障"));
+}
+
+#[test]
+fn verify_component_requires_every_listed_file() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let missing = super::verify_component(temp.path()).unwrap_err();
+    assert!(matches!(
+        &missing,
+        super::LoadFailure::Failed(message) if message.contains("xberg.exe")
+    ));
+    let model_dir = temp.path().join("models").join("snapshot-ocr");
+    std::fs::create_dir_all(model_dir.join("dict"))?;
+    for relative in [
+        "xberg.exe",
+        "onnxruntime.dll",
+        "models/snapshot-ocr/det.onnx",
+        "models/snapshot-ocr/rec.onnx",
+        "models/snapshot-ocr/dict/dict.txt",
+    ] {
+        std::fs::write(temp.path().join(relative), b"x")?;
+    }
+    super::verify_component(temp.path()).map_err(|_| "组件校验应成功")?;
+    std::fs::remove_file(temp.path().join("models/snapshot-ocr/rec.onnx"))?;
+    let missing = super::verify_component(temp.path()).unwrap_err();
+    assert!(matches!(
+        &missing,
+        super::LoadFailure::Failed(message) if message.contains("rec.onnx")
+    ));
+    Ok(())
+}
+
+#[test]
+fn verify_manifest_file_checks_size_format_and_digest() {
+    use sha2::{Digest, Sha256};
+    let bytes = b"bad";
+    let digest = hex::encode(Sha256::digest(bytes));
+    assert!(super::verify_manifest_file(bytes, 3, &digest, "截图字体").is_ok());
+    // 大写摘要同样接受（eq_ignore_ascii_case）。
+    assert!(super::verify_manifest_file(bytes, 3, &digest.to_uppercase(), "截图字体").is_ok());
+    let bad_format = super::verify_manifest_file(bytes, 3, "not-hex", "截图字体").unwrap_err();
+    assert!(matches!(
+        &bad_format,
+        super::LoadFailure::Failed(message) if message.contains("摘要无效")
+    ));
+    let mismatch = super::verify_manifest_file(bytes, 3, &"00".repeat(32), "截图字体").unwrap_err();
+    assert!(matches!(
+        &mismatch,
+        super::LoadFailure::Failed(message) if message.contains("摘要校验失败")
+    ));
+}
+
+#[test]
+fn ocr_error_maps_every_client_classification() {
+    use crate::shared_xberg::ClientError;
+    assert!(matches!(
+        super::ocr_error(ClientError::Cancelled),
+        super::OcrError::Cancelled
+    ));
+    assert!(matches!(
+        super::ocr_error(ClientError::Timeout),
+        super::OcrError::TimedOut(_)
+    ));
+    assert!(matches!(
+        super::ocr_error(ClientError::ProcessExited(Some(3))),
+        super::OcrError::ProcessExited(message) if message.contains("退出码 3")
+    ));
+    assert!(matches!(
+        super::ocr_error(ClientError::Backend {
+            message: "资产缺失".into(),
+            kind: Some("asset_invalid".into()),
+        }),
+        super::OcrError::ModelFailure(message) if message == "资产缺失"
+    ));
+    assert!(matches!(
+        super::ocr_error(ClientError::Backend {
+            message: "代理故障".into(),
+            kind: Some("shared_runtime".into()),
+        }),
+        super::OcrError::Communication(message) if message == "代理故障"
+    ));
+    assert!(matches!(
+        super::ocr_error(ClientError::Backend {
+            message: "内部错误".into(),
+            kind: Some("internal".into()),
+        }),
+        super::OcrError::Backend(message) if message.contains("内部错误")
+    ));
+    assert!(matches!(
+        super::ocr_error(ClientError::Io("管道断开".into())),
+        super::OcrError::Communication(message) if message == "管道断开"
+    ));
+}
+
+#[test]
+fn worker_without_client_reports_not_ready_then_stops_on_handoff() {
+    use crate::service::{QueuedTaskSpan, Work};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    let (work_tx, work_rx) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::channel();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let root = std::env::temp_dir();
+    let worker_cancel = std::sync::Arc::clone(&cancel);
+    let handle = std::thread::spawn(move || {
+        super::worker(&root, &work_rx, &events_tx, &worker_cancel);
+    });
+    let image = crate::capture_win::BgrImage::from_vec(1, 1, vec![0, 0, 0]).unwrap();
+    work_tx
+        .send(Work::Recognize(
+            image,
+            (0, 0, 8, 8),
+            QueuedTaskSpan::new(tracing::Span::none(), "ocr_worker"),
+        ))
+        .unwrap();
+    match events_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+    {
+        super::Command::OcrFinished(outcome, work) => {
+            assert_eq!(work, (0, 0, 8, 8));
+            assert!(matches!(
+                outcome,
+                Err(super::OcrError::Backend(message)) if message == "模型未就绪"
+            ));
+        }
+        _other => panic!("unexpected first event"),
+    }
+    work_tx.send(Work::StopAfterUpdateHandoff).unwrap();
+    assert!(matches!(
+        events_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        super::Command::WorkerStopped(_)
+    ));
+    handle.join().unwrap();
+    assert!(!cancel.load(Ordering::Acquire));
+}
+
+#[test]
 fn xberg_validation_errors_hide_the_user_directory() {
     let directory = Path::new(r"C:\Users\example\Documents\xberg");
     let error = format!(

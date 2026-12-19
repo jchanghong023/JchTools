@@ -174,7 +174,7 @@ pub fn bytes(value: u64) -> String {
 )]
 #[cfg(test)]
 mod tests {
-    use super::ActionState;
+    use super::{ActionState, Summary, bytes};
     use std::str::FromStr;
 
     // 覆盖 C-11
@@ -198,5 +198,39 @@ mod tests {
             assert_eq!(as_string, text);
         }
         assert!(ActionState::from_str("unknown").is_err());
+    }
+
+    // S-06：字节展示含 u64 极值不溢出。
+    #[test]
+    fn bytes_formats_boundaries_without_overflow() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(1024), "1.00 KiB");
+        assert_eq!(bytes(10u64 << 40), "10.00 TiB");
+        assert!(bytes(u64::MAX).ends_with("EiB"), "{}", bytes(u64::MAX));
+    }
+
+    #[test]
+    fn summary_descriptions_report_counts_and_permanent_bytes() {
+        let mut summary = Summary::default();
+        summary.scanned = 3;
+        summary.scanned_bytes = 2048;
+        summary.planned_delete = 1;
+        summary.planned_move = 2;
+        summary.planned_git = 1;
+        summary.planned_empty = 4;
+        summary.candidate_bytes = 1024;
+        summary.deleted = 1;
+        summary.permanent_bytes = 1024;
+        summary.moved = 2;
+        summary.skipped = 5;
+        summary.errors = 6;
+        let text = summary.description();
+        assert!(text.contains("扫描 3 个文件"), "{text}");
+        assert!(text.contains("已永久删除 1 项"), "{text}");
+        assert!(text.contains("错误 6 项"), "{text}");
+        let extracted = summary.extract_description();
+        assert!(extracted.contains("成功原包及分卷已永久删除 1 个"), "{extracted}");
+        assert!(extracted.contains("错误 6 项"), "{extracted}");
     }
 }

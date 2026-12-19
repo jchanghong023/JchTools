@@ -647,4 +647,133 @@ mod tests {
         assert_eq!(result.stats.output_spans, 0);
         assert_eq!(result.stats.line_count, 0);
     }
+
+    #[test]
+    fn char_cell_width_follows_combining_and_wide_classes() {
+        assert_eq!(char_cell_width('a'), 1);
+        assert_eq!(char_cell_width(' '), 1);
+        assert_eq!(char_cell_width('中'), 2);
+        assert_eq!(char_cell_width('\u{301}'), 0);
+        assert_eq!(display_cell_width("a中\u{301}"), 3);
+    }
+
+    #[test]
+    fn median_helpers_cover_trimming_and_fallbacks() {
+        assert!((median_of(&[3.0, 1.0, 2.0]) - 2.0).abs() < 1e-9);
+        assert!((median_of(&[4.0, 1.0, 3.0, 2.0]) - 2.5).abs() < 1e-9);
+        assert!(trimmed_median(&[-1.0, 0.0]).abs() < 1e-9);
+        assert!((trimmed_median(&[100.0, 1.0, 2.0, 3.0, 4.0]) - 3.0).abs() < 1e-9);
+        assert_eq!(or_fallback(0.0, 5.0).to_bits(), 5.0_f64.to_bits());
+        assert_eq!(or_fallback(-0.0, 5.0).to_bits(), 5.0_f64.to_bits());
+        assert_eq!(or_fallback(2.5, 5.0).to_bits(), 2.5_f64.to_bits());
+    }
+
+    #[test]
+    fn round_half_up_rounds_halves_up() {
+        assert_eq!(round_nonnegative_half_up(0.4), 0);
+        assert_eq!(round_nonnegative_half_up(0.5), 1);
+        assert_eq!(round_nonnegative_half_up(1.5), 2);
+        assert_eq!(round_nonnegative_half_up(2.49), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-negative")]
+    fn round_half_up_rejects_negative_input() {
+        let _ = round_nonnegative_half_up(-0.1);
+    }
+
+    #[test]
+    fn build_layout_skips_empty_text_and_degenerate_spans() {
+        let spans = [
+            span("", 0.0, 0.0, 50.0, 10.0),
+            span("flat-x", 10.0, 0.0, 10.0, 10.0),
+            span("flat-y", 0.0, 10.0, 50.0, 10.0),
+            span("kept", 0.0, 0.0, 40.0, 10.0),
+        ];
+        let result = build_layout(&spans);
+        assert_eq!(result.text, "kept");
+        assert_eq!(result.stats.input_spans, 4);
+        assert_eq!(result.stats.output_spans, 1);
+        assert_eq!(result.stats.line_count, 1);
+    }
+
+    #[test]
+    fn build_layout_sanitizes_control_characters_inside_spans() {
+        let spans = [span("a\tb", 0.0, 0.0, 30.0, 10.0)];
+        assert_eq!(build_layout(&spans).text, "a b");
+    }
+
+    #[test]
+    fn single_span_stats_use_body_height_fallbacks() {
+        let result = build_layout(&[span("abcd", 0.0, 0.0, 40.0, 20.0)]);
+        assert!((result.stats.grid_cell_width - 10.0).abs() < 1e-9);
+        assert!((result.stats.row_step - 28.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_cell_text_falls_back_to_unit_grid() {
+        let result = build_layout(&[span("\u{301}", 0.0, 0.0, 10.0, 10.0)]);
+        assert!((result.stats.grid_cell_width - 1.0).abs() < 1e-9);
+        assert_eq!(result.stats.output_spans, 1);
+    }
+
+    #[test]
+    fn baseline_proximity_joins_line_when_overlap_is_low() {
+        // 重叠比 0.4 < 0.45，但基线差 6 <= 正文高(15)*0.5：仍归同一输出行。
+        let spans = [
+            span("A", 0.0, 0.0, 50.0, 20.0),
+            span("B", 60.0, 16.0, 110.0, 26.0),
+        ];
+        // 同一行渲染：B 左缘距 A 右缘 10px，不足半格网格宽，不插入空格。
+        assert_eq!(build_layout(&spans).text, "AB");
+    }
+
+    #[test]
+    fn line_overlap_with_zero_height_is_zero() {
+        let flat = LayoutItem {
+            text: "x".to_string(),
+            left: 0.0,
+            top: 10.0,
+            right: 10.0,
+            bottom: 10.0,
+            baseline: 10.0,
+            quad: [(0.0, 10.0), (10.0, 10.0), (10.0, 10.0), (0.0, 10.0)],
+        };
+        let line = TextLine {
+            items: vec![LayoutItem {
+                text: "y".to_string(),
+                left: 0.0,
+                top: 0.0,
+                right: 10.0,
+                bottom: 20.0,
+                baseline: 20.0,
+                quad: [(0.0, 0.0), (10.0, 0.0), (10.0, 20.0), (0.0, 20.0)],
+            }],
+        };
+        assert!(line_overlap(&flat, &line).abs() < 1e-9);
+    }
+
+    #[test]
+    fn row_step_ignores_gaps_beyond_three_body_heights() {
+        fn line_at(baseline: f64) -> TextLine {
+            TextLine {
+                items: vec![LayoutItem {
+                    text: "x".to_string(),
+                    left: 0.0,
+                    top: baseline - 10.0,
+                    right: 10.0,
+                    bottom: baseline,
+                    baseline,
+                    quad: [
+                        (0.0, baseline - 10.0),
+                        (10.0, baseline - 10.0),
+                        (10.0, baseline),
+                        (0.0, baseline),
+                    ],
+                }],
+            }
+        }
+        let lines = vec![line_at(10.0), line_at(20.0), line_at(1000.0)];
+        assert!((estimate_row_step(&lines, 20.0) - 10.0).abs() < 1e-9);
+    }
 }

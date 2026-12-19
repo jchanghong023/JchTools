@@ -203,6 +203,10 @@ impl Completion {
     }
 
     pub(crate) fn save(&self) {
+        self.save_with_delay(thread::sleep);
+    }
+
+    fn save_with_delay(&self, mut delay: impl FnMut(Duration)) {
         let category = match self.outcome {
             "成功" => "success",
             "超时" => "timeout",
@@ -231,7 +235,7 @@ impl Completion {
             {
                 return;
             }
-            thread::sleep(Duration::from_millis(100));
+            delay(Duration::from_millis(100));
         }
         tracing::error!(
             event = "scheduled_run_finish_failed",
@@ -245,10 +249,14 @@ impl Completion {
 }
 
 pub(crate) fn execute(start: Start, shutdown: &AtomicBool) {
+    execute_with::<NativeProcess>(start, shutdown);
+}
+
+fn execute_with<P: Process>(start: Start, shutdown: &AtomicBool) {
     if shutdown.load(Ordering::Relaxed) {
         return Completion::unstarted(&start, "已停止").save();
     }
-    let mut execution = match Execution::scheduled(start) {
+    let mut execution = match Execution::<P>::scheduled(start) {
         Ok(execution) => execution,
         Err(completed) => return completed.save(),
     };
@@ -263,12 +271,100 @@ pub(crate) fn execute(start: Start, shutdown: &AtomicBool) {
     }
 }
 
-pub(crate) struct Execution {
+pub(crate) trait Process: Sized {
+    type Stdout: Read + Send + 'static;
+    type Stderr: Read + Send + 'static;
+
+    fn spawn(command: &mut Command) -> Result<Self, Option<std::io::Error>>;
+    #[cfg(windows)]
+    fn attach(&mut self) -> Result<(), Option<std::io::Error>>;
+    fn id(&self) -> u32;
+    fn take_output(&mut self) -> (Option<Self::Stdout>, Option<Self::Stderr>);
+    fn kill(&mut self) -> std::io::Result<()>;
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>>;
+    fn wait(&mut self) -> std::io::Result<ExitStatus>;
+    #[cfg(windows)]
+    fn active_processes(&self) -> std::io::Result<u32>;
+    #[cfg(windows)]
+    fn terminate(&self) -> std::io::Result<()>;
+    #[cfg(windows)]
+    fn close_job(&mut self);
+}
+
+pub(crate) struct NativeProcess {
     child: Child,
+    #[cfg(windows)]
+    job: Option<jchtools_file_core::process::ProcessTreeJob>,
+}
+
+impl Process for NativeProcess {
+    type Stdout = std::process::ChildStdout;
+    type Stderr = std::process::ChildStderr;
+
+    fn spawn(command: &mut Command) -> Result<Self, Option<std::io::Error>> {
+        #[cfg(windows)]
+        let child = jchtools_file_core::process::spawn_suspended(command)
+            .map_err(|error| error.downcast::<std::io::Error>().ok())?;
+        #[cfg(not(windows))]
+        let child = command.spawn().map_err(Some)?;
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job: None,
+        })
+    }
+
+    #[cfg(windows)]
+    fn attach(&mut self) -> Result<(), Option<std::io::Error>> {
+        self.job = Some(
+            jchtools_file_core::process::attach_job_or_reap(&mut self.child, false)
+                .map_err(|error| error.downcast::<std::io::Error>().ok())?,
+        );
+        Ok(())
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn take_output(&mut self) -> (Option<Self::Stdout>, Option<Self::Stderr>) {
+        (self.child.stdout.take(), self.child.stderr.take())
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.child.kill()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    #[cfg(windows)]
+    fn active_processes(&self) -> std::io::Result<u32> {
+        self.job
+            .as_ref()
+            .map_or(Ok(0), |job| job.active_processes())
+    }
+
+    #[cfg(windows)]
+    fn terminate(&self) -> std::io::Result<()> {
+        self.job.as_ref().map_or(Ok(()), |job| job.terminate())
+    }
+
+    #[cfg(windows)]
+    fn close_job(&mut self) {
+        drop(self.job.take());
+    }
+}
+
+pub(crate) struct Execution<P = NativeProcess> {
+    child: P,
     request_id: String,
     task_id: i64,
-    #[cfg(windows)]
-    job: jchtools_file_core::process::ProcessTreeJob,
     output: Output,
     readers: [thread::JoinHandle<()>; 2],
     history: Option<History>,
@@ -280,7 +376,7 @@ pub(crate) struct Execution {
     stop_error_logged: bool,
 }
 
-impl Execution {
+impl<P: Process> Execution<P> {
     pub(crate) fn scheduled(start: Start) -> Result<Self, Completion> {
         match Self::launch(
             &start.task,
@@ -299,9 +395,7 @@ impl Execution {
     #[cfg(windows)]
     pub(crate) fn on_demand() -> Option<Self> {
         let task = storage::refresh_task().ok()?;
-        let mut execution = Self::launch(&task, true, 0, storage::now()).ok()?;
-        execution.demand_limit = storage::refresh_command_limit();
-        Some(execution)
+        Self::launch(&task, true, 0, storage::now()).ok()
     }
 
     pub(crate) fn link(&mut self, start: Start) {
@@ -344,15 +438,8 @@ impl Execution {
             .map_err(|_| ())?;
         jchtools_foundation::logging::child_environment(&command, &request_id);
         tracing::debug!(event = "scheduled_run_process_started", task_id = task.id, %request_id, run_id, attempt = 1, executable = %command.get_program().to_string_lossy(), working_directory = %task.working_directory, "开始创建定时任务进程");
-        #[cfg(windows)]
-        let spawned = jchtools_file_core::process::spawn_suspended(&mut command);
-        #[cfg(not(windows))]
-        let spawned = command.spawn();
-        let mut child = spawned.map_err(|error| {
-            #[cfg(windows)]
-            let cause = error.downcast_ref::<std::io::Error>();
-            #[cfg(not(windows))]
-            let cause = Some(&error);
+        let mut child = P::spawn(&mut command).map_err(|error| {
+            let cause = error.as_ref();
             tracing::error!(event = "scheduled_run_process_spawn_failed", task_id = task.id, %request_id, run_id, attempt = 1, error_kind = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "创建定时任务进程失败");
             fail("spawn")
         })?;
@@ -368,13 +455,12 @@ impl Execution {
         #[cfg(windows)]
         let peer_pid = child.id();
         #[cfg(windows)]
-        let job = jchtools_file_core::process::attach_job_or_reap(&mut child, false)
-            .map_err(|error| {
-                let cause = error.downcast_ref::<std::io::Error>();
+        child.attach().map_err(|error| {
+                let cause = error.as_ref();
                 tracing::error!(event = "scheduled_run_job_attach_failed", task_id = task.id, %request_id, run_id, attempt = 1, peer_pid, error_type = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "无法限制定时任务进程组");
                 fail("job");
             })?;
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let (Some(stdout), Some(stderr)) = child.take_output() else {
             fail("output_pipe");
             let _ = child.kill();
             let _ = child.wait();
@@ -396,8 +482,6 @@ impl Execution {
             child,
             request_id,
             task_id: task.id,
-            #[cfg(windows)]
-            job,
             output: Output { tail, failed },
             readers,
             history: None,
@@ -418,7 +502,7 @@ impl Execution {
             })?;
         }
         #[cfg(windows)]
-        let remaining = self.job.active_processes().inspect_err(|error| {
+        let remaining = self.child.active_processes().inspect_err(|error| {
             tracing::error!(event = "scheduled_run_job_query_failed", task_id = self.task_id, request_id = %self.request_id, attempt = 1, peer_pid = self.child.id(), error_type = ?error.kind(), error_code = error.raw_os_error(), "无法查询定时任务进程组活动状态");
         })? != 0;
         #[cfg(not(windows))]
@@ -481,13 +565,13 @@ impl Execution {
         if !outcome.is_empty() {
             tracing::info!(event = "scheduled_run_stop_started", task_id = self.task_id, request_id = %self.request_id, attempt = 1, peer_pid = self.child.id(), outcome, elapsed_ms = jchtools_foundation::logging::elapsed_ms(self.began), "开始终止定时任务进程");
             #[cfg(windows)]
-            if self.job.terminate().is_ok() {
-                while self.job.active_processes().is_ok_and(|count| count != 0) {
+            if self.child.terminate().is_ok() {
+                while self.child.active_processes().is_ok_and(|count| count != 0) {
                     thread::sleep(Duration::from_millis(20));
                 }
             } else {
                 // 终止调用失败时仍由关闭 Job 终止整个进程树。
-                drop(self.job);
+                self.child.close_job();
             }
             #[cfg(not(windows))]
             if let Err(error) = self.child.kill() {
@@ -535,12 +619,24 @@ impl Execution {
 
 #[cfg(windows)]
 fn system_cmd() -> Result<std::path::PathBuf, &'static str> {
+    system_cmd_from(|buffer| {
+        // SAFETY: 缓冲区可写，长度以 UTF-16 代码单元计。
+        unsafe {
+            windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
+                buffer.as_mut_ptr(),
+                260,
+            ) as usize
+        }
+    })
+}
+
+#[cfg(windows)]
+fn system_cmd_from(
+    query: impl FnOnce(&mut [u16; 260]) -> usize,
+) -> Result<std::path::PathBuf, &'static str> {
     use std::os::windows::ffi::OsStringExt;
     let mut buffer = [0_u16; 260];
-    // SAFETY: 缓冲区可写，长度以 UTF-16 代码单元计。
-    let len = unsafe {
-        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buffer.as_mut_ptr(), 260)
-    } as usize;
+    let len = query(&mut buffer);
     if len == 0 || len >= buffer.len() {
         return Err("system_directory");
     }
@@ -551,19 +647,6 @@ fn command(task: &Task, prepare_directory: bool) -> Result<Command, &'static str
     let is_cmd = task.shell.eq_ignore_ascii_case("cmd.exe");
     let script = task.command.as_str();
     let fixed = script.trim().eq_ignore_ascii_case(storage::REFRESH_COMMAND);
-    #[cfg(feature = "test-hooks")]
-    let (script, fixture) = if fixed && storage::isolated_root().is_some() {
-        // 只更换命令入口；保留当前任务配置、进程组、时间、日志及退出语义。
-        let fixture = storage::refresh_fixture().ok_or("isolated_refresh_disabled")?;
-        let replacement = if is_cmd {
-            "\"%JCHTOOLS_TEST_SCHEDULED_REFRESH_FIXTURE%\" --exact refresh_fixture_entry --nocapture"
-        } else {
-            "& $env:JCHTOOLS_TEST_SCHEDULED_REFRESH_FIXTURE --exact refresh_fixture_entry --nocapture; exit $LASTEXITCODE"
-        };
-        (replacement, Some(fixture))
-    } else {
-        (script, None)
-    };
     let safe_lookup = fixed && prepare_directory && task.environment.is_empty();
     #[cfg(windows)]
     let mut command = if is_cmd && safe_lookup {
@@ -615,10 +698,8 @@ fn command(task: &Task, prepare_directory: bool) -> Result<Command, &'static str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(feature = "test-hooks")]
-    if let Some(fixture) = fixture {
-        // 用户编辑的 ST-02 环境不能覆盖隔离命令的入口。
-        command.env("JCHTOOLS_TEST_SCHEDULED_REFRESH_FIXTURE", fixture);
-    }
     Ok(command)
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

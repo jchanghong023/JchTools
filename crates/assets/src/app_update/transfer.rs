@@ -9,9 +9,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 mod network;
-#[cfg(all(test, feature = "realtest"))]
-mod realtest;
 #[cfg(test)]
+
 mod tests;
 
 #[cfg(test)]
@@ -119,12 +118,28 @@ pub(super) fn check(
     cancel: &AtomicBool,
     progress: impl Fn(u64, u64),
 ) -> Result<Option<String>, String> {
-    let proxy = system_proxy::read();
+    check_repository(
+        dir,
+        cancel,
+        progress,
+        &system_proxy::read(),
+        &mut network::send_http,
+    )
+}
+
+fn check_repository(
+    dir: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(u64, u64),
+    proxy: &system_proxy::SystemProxy,
+    send: &mut network::Sender<'_>,
+) -> Result<Option<String>, String> {
     check_with(dir, cancel, progress, APP_VERSION, |coordinate, budget| {
         let url = format!("{REPOSITORY}/{coordinate}");
-        network::get(&url, &proxy, budget, cancel).map(ureq::Body::into_reader)
+        network::receive(&url, proxy, budget, cancel, send).map(ureq::Body::into_reader)
     })
 }
+
 
 fn check_with<R: Read>(
     dir: &Path,

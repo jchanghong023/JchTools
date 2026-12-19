@@ -1,7 +1,8 @@
 //! CS-20：作为普通客户端访问固定中心，仅读取有界 SSE 事件，不保存正文。
 use super::super::{http, response, transport, Fault, IO_POLL};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const QUESTIONS: [&str; 2] = [
@@ -14,9 +15,34 @@ pub(super) struct Request {
     bodies: [String; 2],
 }
 
+pub(in crate::sharing::gateway) trait IoStream:
+    Read + Write + Send
+{
+}
+impl<T: Read + Write + Send> IoStream for T {}
+
+pub(in crate::sharing::gateway) type BoxedStream = Box<dyn IoStream>;
+
+pub(in crate::sharing::gateway) type Connector =
+    Arc<dyn Fn(&str, u16, Duration, &dyn Fn() -> bool) -> Result<BoxedStream, Fault> + Send + Sync>;
+
 pub(in crate::sharing::gateway) struct Client {
     target: (&'static str, u16),
     header: String,
+    connector: Connector,
+}
+
+fn default_connector() -> Connector {
+    Arc::new(|host, port, timeout, cancel| {
+        let socket = transport::tcp(host, port, timeout, cancel)?;
+        socket
+            .set_read_timeout(Some(IO_POLL))
+            .map_err(|_| Fault::Offline)?;
+        socket
+            .set_write_timeout(Some(IO_POLL))
+            .map_err(|_| Fault::Offline)?;
+        Ok(Box::new(socket) as BoxedStream)
+    })
 }
 
 #[derive(Debug)]
@@ -40,6 +66,25 @@ impl From<Fault> for Failure {
 pub(in crate::sharing::gateway) type Outcome = Result<Sample, Failure>;
 
 impl Request {
+    #[cfg(test)]
+    pub(super) fn with_connector(
+        account: &str,
+        model: &str,
+        target: (&'static str, u16),
+        connector: Connector,
+    ) -> Self {
+        Self {
+            client: Client::with_connector(account, target, connector),
+            bodies: QUESTIONS.map(|q| {
+                json!({
+                    "model": model, "messages": [{"role":"user","content":q}],
+                    "stream": true, "stream_options": {"include_usage":true}
+                })
+                .to_string()
+            }),
+        }
+    }
+
     pub(super) fn new(account: &str, model: &str, target: (&'static str, u16)) -> Self {
         Self {
             client: Client::new(account, target),
@@ -79,10 +124,19 @@ impl Request {
 
 impl Client {
     pub(in crate::sharing::gateway) fn new(account: &str, target: (&'static str, u16)) -> Self {
+        Self::with_connector(account, target, default_connector())
+    }
+
+    pub(in crate::sharing::gateway) fn with_connector(
+        account: &str,
+        target: (&'static str, u16),
+        connector: Connector,
+    ) -> Self {
         let (host, port) = target;
         Self {
             target,
             header: format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {account}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\n"),
+            connector,
         }
     }
 
@@ -96,14 +150,20 @@ impl Client {
     ) -> Outcome {
         let (host, port) = self.target;
         let timeout = time.remaining()?.min(Duration::from_secs(2));
-        let socket = transport::tcp(host, port, timeout, &|| time.check().is_err())
+        let socket = (self.connector)(host, port, timeout, &|| time.check().is_err())
             .map_err(|fault| time.check().err().unwrap_or(fault))?;
-        socket
-            .set_read_timeout(Some(IO_POLL))
-            .map_err(|_| Fault::Offline)?;
-        socket
-            .set_write_timeout(Some(IO_POLL))
-            .map_err(|_| Fault::Offline)?;
+        self.complete_connected(socket, body, started, time, sending, observe)
+    }
+
+    pub(in crate::sharing::gateway) fn complete_connected(
+        &self,
+        socket: impl Read + Write,
+        body: &str,
+        started: Instant,
+        time: &http::Time<'_>,
+        sending: impl FnOnce(),
+        observe: impl FnMut(&Value),
+    ) -> Outcome {
         time.check()?;
         sending();
         let mut io = http::Bounded(socket, time);

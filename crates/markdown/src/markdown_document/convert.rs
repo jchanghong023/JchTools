@@ -131,7 +131,7 @@ fn convert_output(
             return Err(format!("Xberg 可执行文件不存在：{}", executable.display()));
         }
         stage = "extract_request_boundary";
-        let response = jchtools_xberg::xberg_runtime::request(
+        let response = crate::engine::request(
             runtime_dir,
             serde_json::json!({"command": "extract", "path": request_path}),
             deadline.remaining(),
@@ -226,7 +226,7 @@ pub(super) fn parse_document_response(
     })
 }
 
-fn parse_text_response(mut response: Value) -> Result<DocumentOutput, String> {
+pub(super) fn parse_text_response(mut response: Value) -> Result<DocumentOutput, String> {
     let markdown = match response.pointer_mut("/document/content").map(Value::take) {
         Some(Value::String(text)) => text,
         _ => return Err("Xberg 输出协议异常：document.content 必须是字符串".to_string()),

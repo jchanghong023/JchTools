@@ -1,78 +1,97 @@
 //! 目录整理/递归解压任务启动与输入解析、目录选择对话框（自 gui.rs 拆分）。
+use super::rules::validate_tool_config;
+use super::ui_pump::PumpView;
 use super::{
-    count_selected_pending, extract_engine, invalid_number_error, organizer_engine,
-    reset_fail_list, watch_extract_task, AppWindow, Arc, Context, Control, EngineTestOverrides,
-    Event, EventSender, Instant, PathBuf, Rc, RefCell, Result, RuntimeMode, State, Tool,
-    EXTRACT_TASK_WATCH_TIMEOUT,
+    control, count_selected_pending, extract_engine, invalid_number_error, mpsc, organizer_engine,
+    reset_fail_list, watch_extract_task, AppWindow, Arc, Config, Context, Control, Event,
+    EventSender, FailChannelMsg, Instant, Path, PathBuf, Rc, RefCell, Result, RuntimeMode, State,
+    Tool, EXTRACT_TASK_WATCH_TIMEOUT,
 };
+use jchtools_file_core::task::TaskResult;
+
+struct TaskEvents<D> {
+    live: control::EventSender,
+    finish: D,
+}
+
+fn task_events(out: &EventSender) -> TaskEvents<impl FnOnce(Event) -> bool + Send + 'static> {
+    let live = out.channel();
+    let out = out.clone();
+    TaskEvents {
+        live,
+        finish: move |event| out.send(event).is_ok(),
+    }
+}
 
 /// 引擎侧后台线程公共骨架：body 产出终态事件；panic 以固定文案转
 /// [`Event::Failed`]，引擎错误转 `{error:#}` 文本。发送失败静默放弃
 /// （界面事件循环已退出时无处投递）。清点等事件形状不同的站点不适用本骨架。
 fn spawn_event_worker(
-    out: &EventSender,
+    events: TaskEvents<impl FnOnce(Event) -> bool + Send + 'static>,
+    control: Arc<Control>,
     panic_text: &'static str,
-    body: impl FnOnce() -> anyhow::Result<Event> + Send + 'static,
-) {
-    let out = out.clone();
+    body: impl FnOnce(Context) -> Result<Event> + Send + 'static,
+) -> std::thread::JoinHandle<()> {
     let parent = tracing::Span::current();
+    let context = Context {
+        control,
+        events: Some(events.live),
+    };
     std::thread::spawn(move || {
         let _parent = parent.enter();
-        let span = jchtools_foundation::logging::operation_span("gui_worker", "engine_task");
-        let _entered = span.enter();
-        let started = Instant::now();
-        tracing::debug!(event = "gui_worker_started", "后台任务开始");
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-        let event = match result {
-            Ok(Ok(event)) => event,
-            Ok(Err(error)) => Event::Failed(format!("{error:#}")),
-            Err(_) => Event::Failed(panic_text.to_string()),
-        };
-        if matches!(&event, Event::Failed(_)) {
-            tracing::error!(
-                event = "gui_worker_failed",
-                stage = "task",
-                error_type = "worker_result",
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-                "后台任务失败"
-            );
-        } else {
-            tracing::debug!(
-                event = "gui_worker_completed",
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-                "后台任务结果已生成"
-            );
-        }
-        if out.send(event).is_err() {
-            tracing::warn!(
-                event = "gui_worker_delivery_failed",
-                stage = "event_send",
-                error_type = "gui_closed",
-                "后台结果无法投递到已关闭界面"
-            );
-        }
-    });
+        run_event_worker(panic_text, || body(context), events.finish);
+    })
+}
+
+fn run_event_worker(
+    panic_text: &str,
+    body: impl FnOnce() -> Result<Event>,
+    deliver: impl FnOnce(Event) -> bool,
+) {
+    let span = jchtools_foundation::logging::operation_span("gui_worker", "engine_task");
+    let _entered = span.enter();
+    let started = Instant::now();
+    tracing::debug!(event = "gui_worker_started", "后台任务开始");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    let event = match result {
+        Ok(Ok(event)) => event,
+        Ok(Err(error)) => Event::Failed(format!("{error:#}")),
+        Err(_) => Event::Failed(panic_text.to_string()),
+    };
+    if matches!(&event, Event::Failed(_)) {
+        tracing::error!(
+            event = "gui_worker_failed",
+            stage = "task",
+            error_type = "worker_result",
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "后台任务失败"
+        );
+    } else {
+        tracing::debug!(
+            event = "gui_worker_completed",
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "后台任务结果已生成"
+        );
+    }
+    if !deliver(event) {
+        tracing::warn!(
+            event = "gui_worker_delivery_failed",
+            stage = "event_send",
+            error_type = "gui_closed",
+            "后台结果无法投递到已关闭界面"
+        );
+    }
 }
 
 /// 任务启动样板（五个 start_* 站点共用）：新建 Control、复位共享日志与关闭标记、
 /// 记录起算时间与运行口径，并把忙碌态上屏（busy/paused/错误/日志四项清态）。
 /// progress/note 复位与 notice 清理等并非五处共有，仍由各站点自留。
 pub(super) fn begin_task_run(
-    ui: &AppWindow,
+    ui: &impl PumpView,
     state: &Rc<RefCell<State>>,
     runtime: RuntimeMode,
 ) -> Arc<Control> {
-    let control = Arc::new(Control::default());
-    {
-        let mut s = state.borrow_mut();
-        s.control = Some(Arc::clone(&control));
-        s.logs.clear();
-        // U-09：一次「停止并关闭」只作用于当次任务收尾，启动新任务必须重置；
-        // U-03：实时耗时从本次任务起算。
-        s.close_after = false;
-        s.started = Instant::now();
-        s.runtime = runtime;
-    }
+    let control = reset_task_run(&mut state.borrow_mut(), runtime);
     ui.set_busy(true);
     ui.set_paused(false);
     ui.set_error_text("".into());
@@ -80,87 +99,212 @@ pub(super) fn begin_task_run(
     control
 }
 
-/// 同一次 GUI 会话里可能先分析再执行：覆盖对象必须可重复使用，不能 take。
-/// start_task 与 start_extract 的引擎注入克隆同源复用此处。
-fn clone_engine_overrides(state: &Rc<RefCell<State>>) -> Option<EngineTestOverrides> {
-    state
-        .borrow()
-        .engine_overrides
-        .as_ref()
-        .map(|o| EngineTestOverrides {
-            state_dir: o.state_dir.clone(),
-        })
+pub(super) fn reset_task_run(state: &mut State, runtime: RuntimeMode) -> Arc<Control> {
+    let control = Arc::new(Control::default());
+    state.control = Some(Arc::clone(&control));
+    state.logs.clear();
+    // U-09：关闭标记只作用于当次任务；U-03：耗时从本次任务起算。
+    state.close_after = false;
+    state.started = Instant::now();
+    state.runtime = runtime;
+    control
+}
+
+enum OrganizerJob {
+    Analyze(PathBuf, Config),
+    Apply(PathBuf),
+}
+
+fn organizer_preflight(
+    state: &State,
+    apply: bool,
+    ready: bool,
+    directory: &str,
+) -> Result<OrganizerJob> {
+    if state.pending_selection != 0 || state.plan_recompute_inflight != 0 {
+        anyhow::bail!("计划勾选或依赖重算仍在进行，请稍后再试");
+    }
+    if apply && state.plan_recompute_failed {
+        anyhow::bail!("计划依赖重算失败，请重新分析后再执行");
+    }
+    if apply && (state.plan_page_pending || !ready) {
+        anyhow::bail!("请等待更新后的计划显示完成，再确认执行");
+    }
+    if let Some(error) = invalid_number_error(state, state.tool) {
+        anyhow::bail!("{error}");
+    }
+    if let Err(error) = validate_tool_config(&state.config, state.tool) {
+        tracing::error!(event = "file_task_preflight_failed", tool = if matches!(state.tool, Tool::Organizer) { "directory_organizer" } else { "recursive_extract" }, stage = "validate_configuration", apply, task_started = false, reason = %error, "文件任务配置无效，未开始");
+        return Err(error);
+    }
+    if apply {
+        let task = state
+            .task
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("还没有可以执行的计划"))?;
+        Ok(OrganizerJob::Apply(task))
+    } else {
+        Ok(OrganizerJob::Analyze(
+            directory.into(),
+            state.config.clone(),
+        ))
+    }
+}
+
+fn reset_organizer_progress(state: &mut State, apply: bool) {
+    state.plan_recompute_inflight = 0;
+    state.plan_recompute_failed = false;
+    state.plan_page_pending = true;
+    state.readiness_status_pending.set(false);
+    state.page = 0;
+    state.page_starts = vec![0];
+    state.applying = apply;
+    state.extracting = false;
+}
+
+fn run_organizer_job(
+    job: OrganizerJob,
+    context: Context,
+    prepare: impl FnOnce(&Path, Config, Context) -> Result<TaskResult>,
+    apply: impl FnOnce(&Path, Context) -> Result<TaskResult>,
+) -> Result<Event> {
+    // 工作线程取得请求前可能已经取消，不必再查任务库或启动任何引擎。
+    if context.control.is_cancelled() {
+        anyhow::bail!("用户取消任务");
+    }
+    match job {
+        OrganizerJob::Apply(task_path) => {
+            // 按已勾选的待执行项修正进度分母；计数失败时保留全量分母。
+            if let Ok(n) = count_selected_pending(&task_path) {
+                context.control.set_planned(n);
+            }
+            apply(&task_path, context).map(|result| Event::Done(result.directory, result.summary))
+        }
+        OrganizerJob::Analyze(directory, configuration) => {
+            prepare(&directory, configuration, context)
+                .map(|result| Event::Ready(result.directory, result.summary))
+        }
+    }
+}
+
+/// 仅在校验通过、运行状态已经上屏后生成；交给工作线程，不再读取界面数据。
+pub(super) struct FileTaskLaunch(FileTaskWork);
+
+enum FileTaskWork {
+    Organizer(OrganizerJob, Arc<Control>),
+    Extract(ExtractJob),
 }
 
 pub(super) fn start_task(
     ui: &AppWindow,
     state: &Rc<RefCell<State>>,
-    out: &EventSender,
+    paused_for_exit: bool,
     apply: bool,
+    submit: impl FnOnce(FileTaskLaunch),
 ) {
-    if super::exit_paused() || ui.get_busy() {
-        return;
+    if let Some((job, control)) = prepare_organizer_start(ui, state, paused_for_exit, apply) {
+        submit(FileTaskLaunch(FileTaskWork::Organizer(job, control)));
     }
-    if state.borrow().pending_selection != 0 || state.borrow().plan_recompute_inflight != 0 {
-        ui.set_error_text("计划勾选或依赖重算仍在进行，请稍后再试".into());
-        return;
+}
+
+/// 解压只需一次确认；进度与失败列表单独运行，不经过整理计划审核。
+pub(super) fn start_extract(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    paused_for_exit: bool,
+    submit: impl FnOnce(FileTaskLaunch),
+) {
+    if let Some(job) = prepare_extract_start(ui, state, paused_for_exit) {
+        submit(FileTaskLaunch(FileTaskWork::Extract(job)));
     }
-    if apply && state.borrow().plan_recompute_failed {
-        ui.set_error_text("计划依赖重算失败，请重新分析后再执行".into());
-        return;
+}
+
+struct FileTaskIo {
+    analyze: fn(&Path, Config, Context) -> Result<TaskResult>,
+    apply: fn(&Path, Context) -> Result<TaskResult>,
+    extract: fn(&Path, Config, Context) -> Result<TaskResult>,
+    state_dir: fn() -> Option<PathBuf>,
+    watch: fn(ExtractWatch),
+}
+
+const NATIVE_FILE_TASK_IO: FileTaskIo = FileTaskIo {
+    analyze: organizer_engine::prepare,
+    apply: organizer_engine::apply,
+    extract: extract_engine::extract_run,
+    state_dir: || jchtools_file_core::config::state_dir().ok(),
+    watch: |watch| {
+        std::thread::spawn(move || {
+            watch_extract_task(
+                &watch.tasks_root,
+                &watch.known,
+                watch.generation,
+                &watch.fail_sender,
+                EXTRACT_TASK_WATCH_TIMEOUT,
+            );
+        });
+    },
+};
+
+impl FileTaskLaunch {
+    pub(super) fn spawn(self, out: &EventSender) {
+        drop(self.spawn_with(task_events(out), NATIVE_FILE_TASK_IO));
     }
-    if apply && (state.borrow().plan_page_pending || !ui.get_ready()) {
-        ui.set_error_text("请等待更新后的计划显示完成，再确认执行".into());
-        return;
+
+    fn spawn_with(
+        self,
+        events: TaskEvents<impl FnOnce(Event) -> bool + Send + 'static>,
+        io: FileTaskIo,
+    ) -> std::thread::JoinHandle<()> {
+        match self.0 {
+            FileTaskWork::Organizer(job, control) => {
+                spawn_organizer_job(events, control, job, io.analyze, io.apply)
+            }
+            FileTaskWork::Extract(job) => {
+                spawn_extract_job(events, job, io.state_dir, io.watch, io.extract)
+            }
+        }
     }
-    if let Some(error) = invalid_number_error(&state.borrow(), state.borrow().tool) {
-        show_error(ui, error);
-        return;
+}
+
+fn spawn_organizer_job(
+    events: TaskEvents<impl FnOnce(Event) -> bool + Send + 'static>,
+    control: Arc<Control>,
+    job: OrganizerJob,
+    prepare: impl FnOnce(&Path, Config, Context) -> Result<TaskResult> + Send + 'static,
+    apply: impl FnOnce(&Path, Context) -> Result<TaskResult> + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    spawn_event_worker(
+        events,
+        control,
+        "整理线程意外退出；未执行的步骤不会继续",
+        move |context| run_organizer_job(job, context, prepare, apply),
+    )
+}
+
+fn prepare_organizer_start(
+    ui: &impl PumpView,
+    state: &Rc<RefCell<State>>,
+    paused_for_exit: bool,
+    apply: bool,
+) -> Option<(OrganizerJob, Arc<Control>)> {
+    if paused_for_exit || ui.get_busy() {
+        return None;
     }
-    let (configuration, task, tool) = {
-        let s = state.borrow();
-        (s.config.clone(), s.task.clone(), s.tool)
+    let preflight = organizer_preflight(
+        &state.borrow(),
+        apply,
+        ui.get_ready(),
+        ui.get_directory().as_str(),
+    );
+    let job = match preflight {
+        Ok(job) => job,
+        Err(error) => {
+            show_error(ui, format!("{error:#}"));
+            return None;
+        }
     };
-    let validation = match tool {
-        Tool::Organizer => configuration.validate_organizer(),
-        Tool::Extract => configuration.validate_extract(),
-        Tool::Md
-        | Tool::Git
-        | Tool::MarkdownConverter
-        | Tool::SnapOcr
-        | Tool::CodeAgent
-        | Tool::ScheduledTasks
-        | Tool::SystemPressure
-        | Tool::CrossClipboard
-        | Tool::Meeting
-        | Tool::WeLinkForwarding => Ok(()),
-        #[cfg(windows)]
-        Tool::RedZoneClipboard => Ok(()),
-        #[cfg(windows)]
-        Tool::ProxyManagement => Ok(()),
-    };
-    if let Err(error) = validation {
-        tracing::error!(event = "file_task_preflight_failed", tool = if matches!(tool, Tool::Organizer) { "directory_organizer" } else { "recursive_extract" }, stage = "validate_configuration", apply, task_started = false, reason = %error, "文件任务配置无效，未开始");
-        ui.set_error_text(format!("{error:#}").into());
-        return;
-    }
-    let directory = PathBuf::from(ui.get_directory().as_str());
-    if apply && task.is_none() {
-        ui.set_error_text("还没有可以执行的计划".into());
-        return;
-    }
     let control = begin_task_run(ui, state, RuntimeMode::Organizer);
-    {
-        let mut s = state.borrow_mut();
-        s.plan_recompute_inflight = 0;
-        s.plan_recompute_failed = false;
-        s.plan_page_pending = true;
-        s.readiness_status_pending.set(false);
-        s.page = 0;
-        s.page_starts = vec![0];
-        s.applying = apply;
-        s.extracting = false;
-    }
+    reset_organizer_progress(&mut state.borrow_mut(), apply);
     // 先把运行态上屏，再让 worker 做磁盘工作：busy/状态文案必须早于任何等待 I/O 的操作
     // 画出来（H-02：点确认后界面立即有反馈，项目计数不再拖住首帧）。
     ui.set_ready(false);
@@ -178,146 +322,138 @@ pub(super) fn start_task(
         }
         .into(),
     );
-    // 目录整理不调用解压、不询问解压冲突（C-01/H-03）：引擎只需任务控制与事件通道。
-    // 引擎侧只接受裸通道（接口不变）；结果事件由本 worker 用 `out` 回传并唤醒事件循环。
-    let context = Context {
-        control: control.clone(),
-        events: Some(out.channel()),
-    };
-    let overrides = clone_engine_overrides(state);
-    #[cfg(test)]
-    let path_preflight = state.borrow().review_remediation.path_preflight.clone();
-    spawn_event_worker(
-        out,
-        "整理线程意外退出；未执行的步骤不会继续",
-        move || {
-            if apply {
-                // apply 分支在函数入口已校验任务库存在；工作线程内不使用 unwrap，
-                // 若状态被并发改动则按错误返回，交给事件循环统一呈现。
-                let Some(task_path) = task.as_deref() else {
-                    anyhow::bail!("内部错误：执行阶段任务库缺失");
-                };
-                // 执行分母按将实际执行的勾选数修正（U-03）：规划期 planned 是全量，用户可能已
-                // 取消部分勾选。计数在 worker 线程完成并写入本次运行的 control——界面线程不为此
-                // 打开任务库（H-02），计数失败则保留全量分母，不阻断执行（分母可能偏大但仍收敛）。
-                if let Ok(n) = count_selected_pending(task_path) {
-                    control.set_planned(n);
-                }
-                organizer_engine::apply(task_path, context)
-                    .map(|result| Event::Done(result.directory, result.summary))
-            } else {
-                #[cfg(test)]
-                if let Some(probe) = path_preflight {
-                    probe();
-                }
-                if control.is_cancelled() {
-                    anyhow::bail!("用户取消任务");
-                }
-                let prepare = match &overrides {
-                    // 测试注入只需隔离任务库状态目录（回收站注入随 S-02 一并移除）。
-                    Some(o) => organizer_engine::prepare_at(
-                        &directory,
-                        configuration,
-                        context,
-                        &o.state_dir,
-                    ),
-                    None => organizer_engine::prepare(&directory, configuration, context),
-                };
-                prepare.map(|result| Event::Ready(result.directory, result.summary))
-            }
-        },
-    );
+    Some((job, control))
 }
 
-/// 「递归解压」一段式启动（X-02）：一段确认后连续执行到结束；无计划审核环节，
-/// 结束事件 ExtractDone 只收尾摘要，不改 ready/has_task（那是目录整理两段式的状态）。
-pub(super) fn start_extract(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if super::exit_paused() || ui.get_busy() {
-        return;
+struct ExtractJob {
+    directory: PathBuf,
+    configuration: Config,
+    control: Arc<Control>,
+    generation: u64,
+    fail_sender: mpsc::Sender<FailChannelMsg>,
+}
+
+struct ExtractWatch {
+    tasks_root: PathBuf,
+    known: Vec<PathBuf>,
+    generation: u64,
+    fail_sender: mpsc::Sender<FailChannelMsg>,
+}
+
+fn spawn_extract_job(
+    events: TaskEvents<impl FnOnce(Event) -> bool + Send + 'static>,
+    job: ExtractJob,
+    state_root: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    watch: impl FnOnce(ExtractWatch) + Send + 'static,
+    run: impl FnOnce(&Path, Config, Context) -> Result<TaskResult> + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let ExtractJob {
+        directory,
+        configuration,
+        control,
+        generation,
+        fail_sender,
+    } = job;
+    spawn_event_worker(
+        events,
+        control,
+        "解压线程意外退出；未执行的步骤不会继续",
+        move |context| {
+            // 启动请求排队期间可能已经取消；不要再打开状态目录、启动监听或建立任务库。
+            context.control.check_cancelled()?;
+            run_extract_job(
+                state_root(),
+                &directory,
+                configuration,
+                context,
+                |tasks_root, known| {
+                    watch(ExtractWatch {
+                        tasks_root,
+                        known,
+                        generation,
+                        fail_sender,
+                    })
+                },
+                run,
+            )
+        },
+    )
+}
+
+fn prepare_extract_start(
+    ui: &impl PumpView,
+    state: &Rc<RefCell<State>>,
+    paused_for_exit: bool,
+) -> Option<ExtractJob> {
+    if paused_for_exit || ui.get_busy() {
+        return None;
     }
-    if let Some(error) = invalid_number_error(&state.borrow(), Tool::Extract) {
-        show_error(ui, error);
-        return;
-    }
-    let configuration = {
-        let s = state.borrow();
-        s.config.clone()
+    let preflight = extract_preflight(&state.borrow());
+    let configuration = match preflight {
+        Ok(config) => config,
+        Err(error) => {
+            show_error(ui, format!("{error:#}"));
+            return None;
+        }
     };
-    if let Err(error) = configuration.validate_extract() {
-        tracing::error!(event = "file_task_preflight_failed", tool = "recursive_extract", stage = "validate_configuration", task_started = false, reason = %error, "解压配置无效，未开始");
-        ui.set_error_text(format!("{error:#}").into());
-        return;
-    }
     let directory = PathBuf::from(ui.get_directory().as_str());
     let control = begin_task_run(ui, state, RuntimeMode::Extract);
-    {
-        let mut s = state.borrow_mut();
-        s.applying = false;
-        s.extracting = true;
-        s.planned = 0;
-    }
+    reset_extract_progress(&mut state.borrow_mut());
     ui.set_ready(false);
     ui.set_notice_text("".into());
     ui.set_panel(1);
     ui.set_quarantined_count(0);
-    // U-10：新解压任务开始——清空上一任务的失败列表与分页游标（在途分页结果一并作废）。
+    // U-10：清空上一任务的失败列表，并使在途分页结果过期。
     reset_fail_list(ui, &mut state.borrow_mut());
-    // X-05/S-02：成功删原包是破坏性行为，运行期状态栏必须如实说明删除条件与保留条件。
+    // X-05/S-02：运行状态必须说明永久删除条件与保留条件。
     ui.set_status(
         "正在解压；完整成功解出的原压缩包及分卷会永久删除（不经回收站，不可恢复），失败、未完全解开或取消的包保留，无法完全解开的包移入「解压失败」并记录原因".into(),
     );
-    // X-05/X-06/H-07：解压只按成功条件删原包，不删除无关文件、不覆盖、不询问冲突；
-    // 引擎侧只需任务控制与事件通道（裸通道接口不变，结果事件由本 worker 用 `out` 回传）。
-    let context = Context {
-        control: control.clone(),
-        events: Some(out.channel()),
-    };
-    let overrides = clone_engine_overrides(state);
-    let generation = state.borrow().extract_generation;
-    let fail_sender = state.borrow().fail_sender.clone();
-    spawn_event_worker(
-        out,
-        "解压线程意外退出；未执行的步骤不会继续",
-        move || {
-            // U-10/H-02：先在工作线程记录旧任务，再启动引擎；不能在引擎建库后
-            // 才取快照，否则当前任务会被当成旧任务，运行中失败列表无法关联。
-            let state_root = overrides.as_ref().map_or_else(
-                || jchtools_file_core::config::state_dir().ok(),
-                |overrides| Some(overrides.state_dir.clone()),
-            );
-            if let Some(state_root) = state_root {
-                let tasks_root = state_root.join("tasks");
-                let known = std::fs::read_dir(&tasks_root)
-                    .map(|entries| {
-                        entries
-                            .flatten()
-                            .map(|entry| entry.path())
-                            .collect::<Vec<PathBuf>>()
-                    })
-                    .unwrap_or_default();
-                std::thread::spawn(move || {
-                    watch_extract_task(
-                        &tasks_root,
-                        &known,
-                        generation,
-                        &fail_sender,
-                        EXTRACT_TASK_WATCH_TIMEOUT,
-                    );
-                });
-            }
-            let result = match overrides {
-                Some(overrides) => extract_engine::extract_run_at(
-                    &directory,
-                    configuration,
-                    context,
-                    &overrides.state_dir,
-                    None,
-                ),
-                None => extract_engine::extract_run(&directory, configuration, context),
-            };
-            result.map(|result| Event::ExtractDone(result.directory, result.summary))
-        },
-    );
+    let state = state.borrow();
+    Some(ExtractJob {
+        directory,
+        configuration,
+        control,
+        generation: state.extract_generation,
+        fail_sender: state.fail_sender.clone(),
+    })
+}
+
+fn reset_extract_progress(state: &mut State) {
+    state.applying = false;
+    state.extracting = true;
+    state.planned = 0;
+}
+
+fn run_extract_job(
+    state_root: Option<PathBuf>,
+    directory: &Path,
+    configuration: Config,
+    context: Context,
+    watch: impl FnOnce(PathBuf, Vec<PathBuf>),
+    run: impl FnOnce(&Path, Config, Context) -> Result<TaskResult>,
+) -> Result<Event> {
+    // 必须在引擎创建任务库前记录旧目录，否则失败列表可能认不出本次任务。
+    if let Some(state_root) = state_root {
+        let tasks_root = state_root.join("tasks");
+        let known = std::fs::read_dir(&tasks_root)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        watch(tasks_root, known);
+    }
+    run(directory, configuration, context)
+        .map(|result| Event::ExtractDone(result.directory, result.summary))
+}
+
+fn extract_preflight(state: &State) -> Result<Config> {
+    if let Some(error) = invalid_number_error(state, Tool::Extract) {
+        anyhow::bail!("{error}");
+    }
+    if let Err(error) = state.config.validate_extract() {
+        tracing::error!(event = "file_task_preflight_failed", tool = "recursive_extract", stage = "validate_configuration", task_started = false, reason = %error, "解压配置无效，未开始");
+        return Err(error);
+    }
+    Ok(state.config.clone())
 }
 
 /// 「开始解压」确认框文案（X-02，S-02 的破坏性告知）：数量由后台清点（大目录不阻塞界面），
@@ -337,7 +473,7 @@ pub(super) fn extract_confirm_text(count_text: &str, directory: &str) -> String 
     )
 }
 
-pub(super) fn show_error(ui: &AppWindow, error: impl std::fmt::Display) {
+pub(super) fn show_error(ui: &impl PumpView, error: impl std::fmt::Display) {
     ui.set_error_text(error.to_string().into());
 }
 
@@ -353,15 +489,31 @@ pub(super) fn pick_directory(
     entered: &str,
     apply: impl FnOnce(&AppWindow, PathBuf),
 ) {
+    pick_directory_with(
+        title,
+        entered,
+        |title, start| {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if let Some(start) = start {
+                dialog = dialog.set_directory(start);
+            }
+            dialog.pick_folder()
+        },
+        |path| apply(ui, path),
+    );
+}
+
+fn pick_directory_with(
+    title: &str,
+    entered: &str,
+    pick: impl FnOnce(&str, Option<PathBuf>) -> Option<PathBuf>,
+    apply: impl FnOnce(PathBuf),
+) {
     let request_id = jchtools_foundation::logging::new_operation_id();
     tracing::info!(component = "gui", event = "directory_picker_started", operation_id = %request_id, request_id = %request_id, attempt = 1, title, entered, "打开目录选择器");
-    let mut dialog = rfd::FileDialog::new().set_title(title);
-    if let Some(start) = directory_dialog_start(entered) {
-        dialog = dialog.set_directory(start);
-    }
-    if let Some(path) = dialog.pick_folder() {
+    if let Some(path) = pick(title, directory_dialog_start(entered)) {
         tracing::info!(component = "gui", event = "directory_picker_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), "已选择目录");
-        apply(ui, path);
+        apply(path);
     } else {
         tracing::info!(component = "gui", event = "directory_picker_cancelled", operation_id = %request_id, request_id = %request_id, attempt = 1, "目录选择已取消或对话框未返回路径");
     }
@@ -446,5 +598,478 @@ pub(super) fn normalize_output_name(raw: &str) -> Result<String, String> {
         Ok(name.to_owned())
     } else {
         Ok(format!("{name}.md"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{model_fixture::model, run::initial_state, Database};
+    use super::*;
+    use jchtools_file_core::model::Summary;
+
+    const DENY_FILE_IO: FileTaskIo = FileTaskIo {
+        analyze: |_, _, _| panic!("不得启动真实分析引擎"),
+        apply: |_, _| panic!("不得启动真实整理引擎"),
+        extract: |_, _, _| panic!("不得启动真实解压引擎"),
+        state_dir: || panic!("不得打开真实状态目录"),
+        watch: |_| panic!("不得启动真实失败监听"),
+    };
+
+    #[test]
+    fn organizer_refuses_to_apply_until_plan_changes_are_visible() {
+        let mut state = initial_state();
+        let blocked =
+            |state: &State, apply, ready| match organizer_preflight(state, apply, ready, "data") {
+                Err(error) => error.to_string(),
+                Ok(_) => panic!("不应允许启动"),
+            };
+        state.pending_selection = 1;
+        assert!(blocked(&state, false, false).contains("仍在进行"));
+        state.pending_selection = 0;
+        state.plan_recompute_inflight = 1;
+        assert!(blocked(&state, true, true).contains("仍在进行"));
+        state.plan_recompute_inflight = 0;
+        state.plan_recompute_failed = true;
+        assert!(blocked(&state, true, true).contains("重算失败"));
+        assert!(matches!(
+            organizer_preflight(&state, false, false, "data"),
+            Ok(OrganizerJob::Analyze(_, _))
+        ));
+        state.plan_recompute_failed = false;
+        state.plan_page_pending = true;
+        assert!(blocked(&state, true, true).contains("等待更新"));
+        state.plan_page_pending = false;
+        assert!(blocked(&state, true, false).contains("等待更新"));
+        assert!(blocked(&state, true, true).contains("还没有"));
+        state.task = Some("plan".into());
+        state
+            .invalid_rule_inputs
+            .insert("hash_workers".into(), "x".into());
+        assert!(blocked(&state, true, true).contains("非负整数"));
+        state.invalid_rule_inputs.clear();
+        state.config.hash_workers = 0;
+        assert!(blocked(&state, true, true).contains("Hash"));
+        state.config.hash_workers = 1;
+        assert!(matches!(
+            organizer_preflight(&state, true, true, "data"),
+            Ok(OrganizerJob::Apply(path)) if path == Path::new("plan")
+        ));
+    }
+
+    #[test]
+    fn extract_preflight_rejects_bad_drafts_and_out_of_range_configuration() {
+        let mut state = initial_state();
+        state
+            .invalid_rule_inputs
+            .insert("max_depth".into(), "no".into());
+        let error = extract_preflight(&state).err().unwrap();
+        assert!(error.to_string().contains("非负整数"));
+        state.invalid_rule_inputs.clear();
+        state.config.max_depth = 65;
+        assert!(extract_preflight(&state)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("1～64"));
+        state.config.max_depth = 64;
+        assert_eq!(extract_preflight(&state).unwrap().max_depth, 64);
+    }
+
+    #[test]
+    fn starting_new_work_discards_previous_cancellation_and_page_state() {
+        let mut state = initial_state();
+        let previous = reset_task_run(&mut state, RuntimeMode::Organizer);
+        previous.cancel();
+        state.logs.push_back("旧任务日志".into());
+        state.close_after = true;
+        state.page = 2;
+        state.page_starts = vec![0, 101, 201];
+        state.plan_recompute_failed = true;
+        state.readiness_status_pending.set(true);
+        let current = reset_task_run(&mut state, RuntimeMode::Organizer);
+        reset_organizer_progress(&mut state, true);
+        assert!(!current.is_cancelled() && !state.close_after && state.logs.is_empty());
+        assert!(state.plan_page_pending && !state.readiness_status_pending.get());
+        assert!(!state.plan_recompute_failed);
+        assert_eq!((state.page, state.page_starts.as_slice()), (0, &[0][..]));
+
+        state.planned = 253;
+        reset_task_run(&mut state, RuntimeMode::Extract);
+        reset_extract_progress(&mut state);
+        assert!(!state.applying && state.extracting && state.planned == 0);
+    }
+
+    #[test]
+    fn organizer_start_shows_read_only_analysis_but_preserves_notice_for_execution() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = model();
+        ui.set_directory("input".into());
+        ui.set_notice_text("上一任务的说明".into());
+        ui.set_status("旧状态".into());
+        ui.set_paused(true);
+        ui.set_log_text("旧日志".into());
+        ui.set_error_text("旧错误".into());
+        assert!(prepare_organizer_start(&ui, &state, true, false).is_none());
+        assert_eq!(ui.get_status().as_str(), "旧状态");
+        assert_eq!(ui.get_notice_text().as_str(), "上一任务的说明");
+
+        let (job, control) = prepare_organizer_start(&ui, &state, false, false).unwrap();
+        assert!(matches!(job, OrganizerJob::Analyze(path, _) if path == Path::new("input")));
+        assert!(ui.get_busy() && !ui.get_ready() && !ui.get_paused());
+        assert!(ui.get_status().as_str().contains("只读，不会改动任何文件"));
+        assert_eq!(ui.get_panel(), 2);
+        assert!(ui.get_log_text().is_empty() && ui.get_error_text().is_empty());
+        assert!(ui.get_notice_text().is_empty());
+        assert!(prepare_organizer_start(&ui, &state, false, false).is_none());
+        state.borrow().cancel_all_running();
+        assert!(control.is_cancelled());
+
+        ui.set_busy(false);
+        ui.set_ready(true);
+        ui.set_notice_text("Git 项目整体归类".into());
+        state.borrow_mut().task = Some("ready-plan".into());
+        assert!(prepare_organizer_start(&ui, &state, false, true).is_none());
+        assert!(ui.get_error_text().as_str().contains("等待更新后的计划"));
+        assert!(!ui.get_busy());
+
+        state.borrow_mut().plan_page_pending = false;
+        let (job, _) = prepare_organizer_start(&ui, &state, false, true).unwrap();
+        assert!(matches!(job, OrganizerJob::Apply(task) if task == Path::new("ready-plan")));
+        assert_eq!(ui.get_notice_text().as_str(), "Git 项目整体归类");
+        assert!(ui.get_error_text().is_empty());
+        assert_eq!(ui.get_status().as_str(), "正在执行已确认的整理计划");
+        assert!(!ui.get_ready() && state.borrow().applying);
+    }
+
+    #[test]
+    fn extract_rejects_invalid_preflight_without_resetting_previous_failure_history() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = model();
+        ui.set_directory("archives".into());
+        ui.set_fail_ready(true);
+        ui.set_fail_total(7);
+        ui.set_quarantined_count(5);
+        ui.set_fail_page_label("第 2 页".into());
+        ui.set_fail_prev_enabled(true);
+        ui.set_notice_text("上一任务的隔离说明".into());
+        {
+            let mut state = state.borrow_mut();
+            state.config.max_entries = 0;
+            state.extract_task = Some("old".into());
+            state.fail_page = 1;
+            state.fail_page_starts = vec![0, 101];
+            state.fail_gen = 17;
+        }
+        assert!(prepare_extract_start(&ui, &state, true).is_none());
+        assert!(ui.get_error_text().is_empty());
+        assert!(prepare_extract_start(&ui, &state, false).is_none());
+        assert!(ui.get_error_text().as_str().contains("压缩包条目上限"));
+        assert!(ui.get_fail_ready() && !ui.get_busy());
+        assert_eq!(ui.get_fail_total(), 7);
+        assert_eq!(state.borrow().fail_gen, 17);
+
+        state.borrow_mut().config.max_entries = 100;
+        let job = prepare_extract_start(&ui, &state, false).unwrap();
+        assert_eq!(job.directory, Path::new("archives"));
+        assert!(ui.get_busy() && !ui.get_fail_ready());
+        assert_eq!(ui.get_panel(), 1);
+        assert_eq!(ui.get_fail_page_label().as_str(), "第 1 页");
+        assert_eq!((ui.get_fail_total(), ui.get_quarantined_count()), (0, 0));
+        assert!(!ui.get_fail_prev_enabled() && !ui.get_fail_next_enabled());
+        assert!(ui.get_status().as_str().contains("永久删除"));
+        assert!(ui.get_status().as_str().contains("取消的包保留"));
+        assert!(ui.get_error_text().is_empty() && ui.get_notice_text().is_empty());
+        let state = state.borrow();
+        assert!(state.extracting && state.extract_task.is_none());
+        assert_eq!(
+            (
+                state.fail_gen,
+                state.fail_page,
+                state.fail_page_starts.as_slice()
+            ),
+            (18, 0, &[0][..])
+        );
+    }
+
+    #[test]
+    fn apply_updates_progress_only_for_work_that_has_not_been_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        drop(db);
+        for (path, expected_count, cancelled) in [
+            (dir.path().to_path_buf(), 0, false),
+            (dir.path().join("missing"), 20, false),
+            (dir.path().to_path_buf(), 20, true),
+        ] {
+            let ui = model();
+            let state = Rc::new(RefCell::new(initial_state()));
+            state.borrow_mut().task = Some(path.clone());
+            ui.set_ready(true);
+            let mut launch = None;
+            start_task(&ui, &state, false, true, |job| launch = Some(job));
+            let control = state.borrow().control.clone().unwrap();
+            control.set_planned(20);
+            if cancelled {
+                state.borrow().cancel_all_running();
+            }
+            let (live, live_in) = control::event_channel();
+            let (done, terminal) = mpsc::channel();
+            launch
+                .unwrap()
+                .spawn_with(
+                    TaskEvents {
+                        live,
+                        finish: move |event| done.send(event).is_ok(),
+                    },
+                    FileTaskIo {
+                        apply: |task, context| {
+                            context.status(format!(
+                                "正在执行 {} 项",
+                                context.control.planned().unwrap()
+                            ));
+                            Ok(TaskResult {
+                                directory: task.into(),
+                                summary: Summary::default(),
+                            })
+                        },
+                        ..DENY_FILE_IO
+                    },
+                )
+                .join()
+                .unwrap();
+            if cancelled {
+                assert!(
+                    matches!(terminal.try_recv(), Ok(Event::Failed(error)) if error.contains("用户取消任务"))
+                );
+            } else {
+                assert!(
+                    matches!(live_in.try_recv(), Ok(Event::Status(text)) if text == format!("正在执行 {expected_count} 项"))
+                );
+                assert!(matches!(terminal.try_recv(), Ok(Event::Done(task, _)) if task == path));
+            }
+            assert_eq!(control.planned(), Some(expected_count));
+            assert!(live_in.try_recv().is_err() && terminal.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn cancelled_analysis_never_scans_and_success_returns_ready_instead_of_done() {
+        for cancelled in [true, false] {
+            let state = Rc::new(RefCell::new(initial_state()));
+            let ui = model();
+            ui.set_directory("data".into());
+            let mut launch = None;
+            start_task(&ui, &state, false, false, |job| launch = Some(job));
+            if cancelled {
+                state.borrow().cancel_all_running();
+            }
+            let (live, live_in) = control::event_channel();
+            let (done, terminal) = mpsc::channel();
+            launch
+                .unwrap()
+                .spawn_with(
+                    TaskEvents {
+                        live,
+                        finish: move |event| done.send(event).is_ok(),
+                    },
+                    FileTaskIo {
+                        analyze: |input, _, context| {
+                            assert_eq!(input, Path::new("data"));
+                            context.status("只读分析中");
+                            Ok(TaskResult {
+                                directory: "plan".into(),
+                                summary: Summary::default(),
+                            })
+                        },
+                        ..DENY_FILE_IO
+                    },
+                )
+                .join()
+                .unwrap();
+            if cancelled {
+                assert!(
+                    matches!(terminal.try_recv(), Ok(Event::Failed(error)) if error.contains("用户取消任务"))
+                );
+                assert!(live_in.try_recv().is_err());
+            } else {
+                assert!(
+                    matches!(live_in.try_recv(), Ok(Event::Status(text)) if text == "只读分析中")
+                );
+                assert!(
+                    matches!(terminal.try_recv(), Ok(Event::Ready(path, _)) if path == Path::new("plan"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extraction_watches_for_new_task_after_capturing_existing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = dir.path().join("tasks");
+        std::fs::create_dir_all(tasks.join("previous")).unwrap();
+        for root in [
+            Some(dir.path().to_path_buf()),
+            Some(dir.path().join("missing")),
+            None,
+        ] {
+            let state = Rc::new(RefCell::new(initial_state()));
+            let ui = model();
+            ui.set_directory(dir.path().to_str().unwrap().into());
+            state.borrow_mut().extract_generation = 5;
+            let job = prepare_extract_start(&ui, &state, false).unwrap();
+            state.borrow_mut().extract_generation = 6;
+            let (live, live_in) = control::event_channel();
+            let (done, terminal) = mpsc::channel();
+            let (seen, watched) = mpsc::channel();
+            let expected_snapshot = root.as_ref().map(|root| root.join("tasks"));
+            let previous = tasks.join("previous");
+            let current = tasks.join("current");
+            let expected_current = current.clone();
+            spawn_extract_job(
+                TaskEvents {
+                    live,
+                    finish: move |event| done.send(event).is_ok(),
+                },
+                job,
+                move || root,
+                move |watch| assert!(seen.send(watch).is_ok()),
+                move |input, _, context| {
+                    match expected_snapshot {
+                        Some(expected) => {
+                            let watch = watched.try_recv().expect("监听快照必须先于创建任务");
+                            assert_eq!(watch.tasks_root, expected);
+                            assert_eq!(watch.generation, 5, "运行中的旧任务不能标记为新清点");
+                            if previous.starts_with(&expected) {
+                                assert_eq!(watch.known, vec![previous]);
+                            } else {
+                                assert!(watch.known.is_empty());
+                            }
+                        }
+                        None => assert!(watched.try_recv().is_err()),
+                    }
+                    std::fs::create_dir_all(&current)?;
+                    assert_eq!(input, current.parent().unwrap().parent().unwrap());
+                    context.status("解压中");
+                    Ok(TaskResult {
+                        directory: current,
+                        summary: Summary {
+                            archives_ok: 1,
+                            ..Summary::default()
+                        },
+                    })
+                },
+            )
+            .join()
+            .unwrap();
+            assert!(matches!(live_in.try_recv(), Ok(Event::Status(text)) if text == "解压中"));
+            assert!(matches!(
+                terminal.try_recv(),
+                Ok(Event::ExtractDone(task, summary)) if task == expected_current && summary.archives_ok == 1
+            ));
+        }
+    }
+
+    #[test]
+    fn cancelled_extract_does_not_open_state_or_start_a_failure_watcher() {
+        let ui = model();
+        let state = Rc::new(RefCell::new(initial_state()));
+        ui.set_directory("archives".into());
+        let mut launch = None;
+        start_extract(&ui, &state, false, |job| launch = Some(job));
+        assert!(ui.get_busy());
+        state.borrow().cancel_all_running();
+        let (live, _) = control::event_channel();
+        let (terminal, result) = mpsc::channel();
+        launch
+            .unwrap()
+            .spawn_with(
+                TaskEvents {
+                    live,
+                    finish: move |event| terminal.send(event).is_ok(),
+                },
+                DENY_FILE_IO,
+            )
+            .join()
+            .unwrap();
+        assert!(
+            matches!(result.try_recv(), Ok(Event::Failed(error)) if error.contains("任务已取消"))
+        );
+        assert!(result.try_recv().is_err());
+    }
+
+    #[test]
+    fn worker_delivers_one_terminal_event_even_on_engine_error_or_panic() {
+        let mut received = Vec::new();
+        run_event_worker(
+            "后台意外退出",
+            || Ok(Event::Done("plan".into(), Summary::default())),
+            |event| {
+                received.push(event);
+                true
+            },
+        );
+        run_event_worker(
+            "后台意外退出",
+            || Err(anyhow::anyhow!("原始原因").context("引擎失败")),
+            |event| {
+                received.push(event);
+                true
+            },
+        );
+        run_event_worker(
+            "后台意外退出",
+            || panic!("内部细节"),
+            |event| {
+                received.push(event);
+                false
+            },
+        );
+        let [Event::Done(_, _), Event::Failed(error), Event::Failed(panic)] = received.as_slice()
+        else {
+            panic!("每次运行只应发布一个终态");
+        };
+        assert_eq!(error, "引擎失败: 原始原因");
+        assert_eq!(panic, "后台意外退出");
+    }
+
+    #[test]
+    fn picker_leaves_input_unchanged_on_cancel_and_commits_only_the_selected_directory() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut selection = first.path().to_path_buf();
+        let entered = selection.to_str().unwrap().to_owned();
+        pick_directory_with(
+            "选择目录",
+            &entered,
+            |_, start| {
+                assert_eq!(start.as_deref(), Some(first.path()));
+                None
+            },
+            |path| selection = path,
+        );
+        assert_eq!(selection, first.path());
+        pick_directory_with(
+            "选择目录",
+            &entered,
+            |_, _| Some(second.path().to_path_buf()),
+            |path| selection = path,
+        );
+        assert_eq!(selection, second.path());
+    }
+
+    #[test]
+    fn parsed_split_size_distinguishes_zero_and_fractional_byte_from_overflow() {
+        assert_eq!(parse_size_bytes(".0009765625", 0), Ok(1));
+        assert!(parse_size_bytes("0.000", 0).unwrap_err().contains("大于 0"));
+        assert!(parse_size_bytes("0.00000000001", 0)
+            .unwrap_err()
+            .contains("整数字节"));
+        assert!(parse_size_bytes("18014398509481984", 0)
+            .unwrap_err()
+            .contains("超出"));
+        assert_eq!(normalize_output_name(" archive "), Ok("archive.md".into()));
+        assert!(normalize_output_name("COM1")
+            .unwrap_err()
+            .contains("Windows"));
     }
 }

@@ -4,9 +4,9 @@ use jchtools_foundation::logging;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// 单条 IPC 消息的请求/响应共用上限；调用方须为 JSON envelope 预留空间。
+/// 单条 IPC 的 JSON 请求/响应共用上限（不含换行）；调用方须为 envelope 预留空间。
 /// 512 MiB 覆盖包含正文、图片、页和表数据的现有响应峰值，超限不得截断。
 pub const MAX_MESSAGE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -125,10 +125,18 @@ pub fn release_launcher_pipes() {
 /// 独立 CLI 的临时宿主没有剩余连接时回收引擎；此入口不写托盘退出标记。
 #[cfg(windows)]
 pub fn retire_idle_host() -> Result<bool, String> {
-    if !platform::retire_idle_host() {
+    retire_when_idle(platform::retire_idle_host, platform::wait_for_hosted_stop)
+}
+
+#[cfg(windows)]
+fn retire_when_idle(
+    retire: impl FnOnce() -> bool,
+    wait: impl FnOnce(Duration) -> Result<(), String>,
+) -> Result<bool, String> {
+    if !retire() {
         return Ok(false);
     }
-    platform::wait_for_hosted_stop(Duration::from_secs(5))?;
+    wait(Duration::from_secs(5))?;
     Ok(true)
 }
 
@@ -141,9 +149,29 @@ pub fn startup_lease(timeout: Duration) -> Result<std::fs::File, String> {
 /// 每次请求独立连接代理，响应使用全局唯一 ID；图像与正文仅存在于内存。
 pub fn request(
     root: &Path,
+    request: Value,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    #[cfg(windows)]
+    let transport = platform::request;
+    #[cfg(not(windows))]
+    let transport = |_: &Path, _: &Value, _: Duration, _: &AtomicBool, _: &str| {
+        Err("共享 Xberg 仅支持 Windows".into())
+    };
+    request_with(root, request, timeout, cancel, &transport, &Instant::now)
+}
+
+type RequestTransport<'a> =
+    dyn Fn(&Path, &Value, Duration, &AtomicBool, &str) -> Result<Value, String> + 'a;
+
+fn request_with(
+    root: &Path,
     mut request: Value,
     timeout: Duration,
     cancel: &AtomicBool,
+    transport: &RequestTransport<'_>,
+    now: &dyn Fn() -> Instant,
 ) -> Result<Value, String> {
     let operation_id = diagnostic_id(request["diagnostic_id"].as_str())
         .map_or_else(logging::new_operation_id, str::to_owned);
@@ -183,17 +211,19 @@ pub fn request(
             stage = "preflight_timeout";
             return Err("Xberg 请求已超时".into());
         }
-        let budget_started = std::time::Instant::now();
+        let budget_started = now();
         if matches!(
             request["command"].as_str(),
             Some("extract" | "ocr_snapshot" | "transcribe")
         ) {
             stage = "capabilities_handshake";
-            let capabilities = self::request(
+            let capabilities = request_with(
                 root,
                 json!({"command":"capabilities","diagnostic_id":operation_id}),
                 timeout.min(Duration::from_secs(15)),
                 cancel,
+                transport,
+                now,
             )
             .and_then(checked)
             .map_err(|error| {
@@ -206,7 +236,7 @@ pub fn request(
             )?;
         }
         stage = "request_budget";
-        let timeout = timeout.saturating_sub(budget_started.elapsed());
+        let timeout = timeout.saturating_sub(now().saturating_duration_since(budget_started));
         if timeout.is_zero() {
             return Err("Xberg 请求已超时（能力查询占用预算）".into());
         }
@@ -227,15 +257,7 @@ pub fn request(
             .unwrap_or(u64::MAX)
             .max(1));
         stage = "broker_request";
-        #[cfg(windows)]
-        {
-            platform::request(root, &request, timeout, cancel, &operation_id)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (root, request);
-            Err("共享 Xberg 仅支持 Windows".into())
-        }
+        transport(root, &request, timeout, cancel, &operation_id)
     })();
     let elapsed_ms = logging::elapsed_ms(started);
     match &result {
@@ -473,7 +495,6 @@ pub fn validate_assets(root: &Path, scenario: &str) -> Result<(), String> {
     elided_lifetimes_in_paths,
     single_use_lifetimes
 )]
-#[cfg(any(test, feature = "test-hooks"))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +593,268 @@ mod tests {
         }))
         .expect_err("旧 worker 不支持 capabilities 时必须明确失败");
         assert!(error.contains("unsupported command 'capabilities'"));
+    }
+}
+
+#[cfg(test)]
+#[path = "xberg_runtime/tests.rs"]
+mod tests_extra;
+
+#[cfg(test)]
+mod test_diagnostics {
+    use std::collections::BTreeMap;
+    use std::fmt::Debug;
+    use std::sync::{Arc, Mutex};
+    use tracing::{field, span, Event, Metadata, Subscriber};
+
+    pub(super) type Fields = BTreeMap<&'static str, String>;
+    type Events = Arc<Mutex<Vec<Fields>>>;
+
+    struct EventFields(Fields);
+
+    impl field::Visit for EventFields {
+        fn record_str(&mut self, field: &field::Field, value: &str) {
+            self.0.insert(field.name(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &field::Field, value: &dyn Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+    }
+
+    struct Capture {
+        events: Events,
+        next_span: AtomicU64,
+    }
+
+    use super::{AtomicU64, Ordering};
+
+    impl Subscriber for Capture {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed))
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = EventFields(BTreeMap::new());
+            event.record(&mut fields);
+            self.events.lock().unwrap().push(fields.0);
+        }
+
+        fn enter(&self, _: &span::Id) {}
+
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    pub(super) fn capture<T>(run: impl FnOnce() -> T) -> (T, Vec<Fields>) {
+        let events = Events::default();
+        let subscriber = Capture {
+            events: Arc::clone(&events),
+            next_span: AtomicU64::new(1),
+        };
+        let result = tracing::subscriber::with_default(subscriber, run);
+        let entries = std::mem::take(&mut *events.lock().unwrap());
+        (result, entries)
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn inference_spends_only_the_remaining_budget_and_keeps_diagnostic_data_out_of_worker() {
+        let start = Instant::now();
+        let current = Cell::new(start);
+        let handshake_id = std::cell::RefCell::new(Value::Null);
+        let root = Path::new("synthetic-runtime");
+        let cancel = AtomicBool::new(false);
+        let response = request_with(
+            root,
+            json!({"command":"extract","diagnostic_id":"operation-17","path":"paper.pdf","id":"caller-id"}),
+            Duration::from_secs(20),
+            &cancel,
+            &|path, message, budget, token, operation| {
+                assert_eq!(path, root);
+                assert!(std::ptr::eq(token, &cancel));
+                assert_eq!(operation, "operation-17");
+                assert!(message.get("diagnostic_id").is_none());
+                if message["command"] == "capabilities" {
+                    assert_eq!(budget, Duration::from_secs(15));
+                    handshake_id.replace(message["id"].clone());
+                    current.set(start + Duration::from_secs(8));
+                    return Ok(json!({
+                        "ok":true,"commands":["cancel","extract"],"protocol_version":2,
+                        "cancellation":"cooperative","timeout_ms":true,
+                        "document_snapshot_concurrent":true,"paddle_ocr":true
+                    }));
+                }
+                assert_eq!(message["path"], "paper.pdf");
+                assert_ne!(message["id"], "caller-id");
+                assert_ne!(message["id"], *handshake_id.borrow());
+                assert_eq!(message["timeout_ms"], 12_000);
+                assert_eq!(budget, Duration::from_secs(12));
+                Ok(json!({"ok":true,"document":{"content":"result"}}))
+            },
+            &|| current.get(),
+        )
+        .unwrap();
+        assert_eq!(response["document"]["content"], "result");
+    }
+
+    #[test]
+    fn invalid_capabilities_and_exhausted_handshake_budget_never_submit_inference() {
+        let start = Instant::now();
+        for (capabilities, elapsed, expected_error) in [
+            (
+                Err("pipe disconnected".into()),
+                Duration::ZERO,
+                "能力握手失败",
+            ),
+            (
+                Ok(json!({"ok":false,"error":"unsupported"})),
+                Duration::ZERO,
+                "能力握手失败",
+            ),
+            (
+                Ok(json!({"ok":true,"protocol_version":1})),
+                Duration::ZERO,
+                "当前引擎不满足",
+            ),
+            (
+                Ok(json!({
+                    "ok":true,"commands":["cancel","ocr_snapshot"],"protocol_version":2,
+                    "cancellation":"cooperative","timeout_ms":true,"document_snapshot_concurrent":true
+                })),
+                Duration::from_secs(1),
+                "能力查询占用预算",
+            ),
+        ] {
+            let current = Cell::new(start);
+            let error = request_with(
+                Path::new("synthetic-runtime"),
+                json!({"command":"ocr_snapshot"}),
+                Duration::from_secs(1),
+                &AtomicBool::new(false),
+                &|_, message, _, _, _| {
+                    assert_eq!(message["command"], "capabilities", "失败不得降级提交推理");
+                    current.set(start + elapsed);
+                    capabilities.clone()
+                },
+                &|| current.get(),
+            )
+            .unwrap_err();
+            assert!(error.contains(expected_error), "{error}");
+        }
+    }
+
+    #[test]
+    fn keepalive_does_not_handshake_and_preserves_remote_failure() {
+        let start = Instant::now();
+        for response in [
+            json!({"ok":true,"running":true}),
+            json!({"ok":false,"error_kind":"shared_runtime","error":"pending stop"}),
+        ] {
+            let actual = request_with(
+                Path::new("synthetic-runtime"),
+                json!({"command":"keepalive","diagnostic_id":"invalid/private"}),
+                Duration::from_micros(500),
+                &AtomicBool::new(false),
+                &|_, message, _, _, operation| {
+                    assert_eq!(message["command"], "keepalive");
+                    assert_eq!(message["timeout_ms"], 1);
+                    assert_ne!(operation, "invalid/private");
+                    assert!(message.get("diagnostic_id").is_none());
+                    Ok(response.clone())
+                },
+                &|| start,
+            )
+            .unwrap();
+            assert_eq!(actual, response);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn temporary_host_retirement_does_not_block_active_sessions_or_hide_wait_failure() {
+        assert!(!retire_when_idle(|| false, |_| panic!("仍有连接时不得等待退出")).unwrap());
+        assert!(retire_when_idle(|| true, |_| Ok(())).unwrap());
+        let error = retire_when_idle(|| true, |_| Err("共享代理仍在收尾".into())).unwrap_err();
+        assert!(error.contains("仍在收尾"));
+    }
+
+    #[test]
+    fn diagnostic_events_expose_failure_stage_without_leaking_remote_content() {
+        let clock = Instant::now();
+        let (_, events) = super::test_diagnostics::capture(|| {
+            for (command, response) in [
+                ("keepalive", Ok(json!({"ok":true}))),
+                ("formats", Ok(json!({"ok":true}))),
+                (
+                    "formats",
+                    Ok(json!({
+                        "ok":false,"error_kind":"private-engine-detail","error":"private-engine-error"
+                    })),
+                ),
+                ("formats", Err("private-transport-error".into())),
+            ] {
+                let _ = request_with(
+                    Path::new("runtime"),
+                    json!({"command": command,"text":"private-inference-input"}),
+                    Duration::from_secs(1),
+                    &AtomicBool::new(false),
+                    &|_, _, _, _, _| response.clone(),
+                    &|| clock,
+                );
+            }
+        });
+        let field = |event: &test_diagnostics::Fields, key| {
+            event.get(key).map(String::as_str) == Some("xberg_request_failed")
+        };
+        let failures: Vec<_> = events
+            .iter()
+            .filter(|event| field(event, "event"))
+            .collect();
+        assert!(failures
+            .iter()
+            .any(|event| { event["stage"] == "remote" && event["error_kind"] == "remote_error" }));
+        assert!(failures
+            .iter()
+            .any(|event| event["stage"] == "broker_request"));
+        assert!(!events
+            .iter()
+            .flat_map(|event| event.values())
+            .any(|value| value.contains("private-")));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unsupported_platform_does_not_report_running_or_accept_inference() {
+        assert!(resume_background().is_ok());
+        for error in [
+            background_allowed().unwrap_err(),
+            background_control(false).unwrap_err(),
+            background_control_for_update(true).unwrap_err(),
+            force_background_exit().unwrap_err(),
+            activate_bundled_runtime(Path::new("synthetic-runtime"), false).unwrap_err(),
+            serve().unwrap_err(),
+            request(
+                Path::new("synthetic-runtime"),
+                json!({"command":"keepalive"}),
+                Duration::from_secs(1),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err(),
+        ] {
+            assert!(error.contains("仅支持 Windows"), "{error}");
+        }
     }
 }

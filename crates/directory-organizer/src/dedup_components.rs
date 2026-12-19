@@ -170,18 +170,6 @@ pub fn find_duplicate_groups(
     output
 }
 
-#[rustfmt::skip]
-#[warn(
-    warnings,
-    unused_must_use,
-    unreachable_patterns,
-    unreachable_pub,
-    unused_variables,
-    rust_2018_idioms,
-    explicit_outlives_requirements,
-    elided_lifetimes_in_paths,
-    single_use_lifetimes
-)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +416,81 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn empty_and_all_rules_off_yield_no_groups() {
+        let records = vec![
+            record(1, "a/x.txt", "x.txt", "x.txt", Some("same")),
+            record(2, "b/x.txt", "x.txt", "x.txt", Some("same")),
+        ];
+        assert!(find_duplicate_groups(
+            &records,
+            DedupRules {
+                same_name: false,
+                copy_names: false,
+                other_names: false,
+            },
+            KeepPolicy::Oldest,
+        )
+        .is_empty());
+        assert!(find_duplicate_groups(
+            &[],
+            DedupRules {
+                same_name: true,
+                copy_names: true,
+                other_names: true,
+            },
+            KeepPolicy::Oldest,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn same_name_rule_never_matches_across_sizes_or_hashes() {
+        let mut smaller = record(3, "c/x.txt", "x.txt", "x.txt", Some("same"));
+        smaller.snapshot.size = 2;
+        let records = vec![
+            record(1, "a/x.txt", "x.txt", "x.txt", Some("same")),
+            record(2, "b/x.txt", "x.txt", "x.txt", Some("other")),
+            smaller,
+        ];
+        assert!(find_duplicate_groups(
+            &records,
+            DedupRules {
+                same_name: true,
+                copy_names: false,
+                other_names: false,
+            },
+            KeepPolicy::Oldest,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn groups_are_sorted_by_keeper_rel() {
+        let records = vec![
+            record(1, "m/one.txt", "one.txt", "one.txt", Some("h1")),
+            record(2, "m/two.txt", "two.txt", "two.txt", Some("h2")),
+            record(3, "a/one.txt", "one.txt", "one.txt", Some("h1")),
+            record(4, "z/two.txt", "two.txt", "two.txt", Some("h2")),
+        ];
+        let groups = find_duplicate_groups(
+            &records,
+            DedupRules {
+                same_name: true,
+                copy_names: false,
+                other_names: false,
+            },
+            KeepPolicy::Oldest,
+        );
+        assert_eq!(groups.len(), 2);
+        let keeper_rels: Vec<&str> = groups
+            .iter()
+            .map(|group| records[group.keeper].rel.as_str())
+            .collect();
+        let mut sorted = keeper_rels.clone();
+        sorted.sort_unstable();
+        assert_eq!(keeper_rels, sorted, "组按保留者 rel 稳定升序输出");
     }
 }

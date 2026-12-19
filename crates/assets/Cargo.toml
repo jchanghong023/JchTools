@@ -13,8 +13,6 @@ categories.workspace = true
 
 [features]
 default = []
-realtest = ["jchtools-foundation/realtest"]
-test-hooks = ["jchtools-foundation/test-hooks", "jchtools-file-core/test-hooks", "jchtools-xberg/test-hooks"]
 perf-tracing = ["jchtools-foundation/perf-tracing"]
 
 [dependencies]
@@ -38,11 +36,10 @@ windows-sys = { workspace = true }
 windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 
 [dev-dependencies]
-rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }
-jchtools-foundation = { workspace = true, features = ["test-hooks"] }
-jchtools-xberg = { workspace = true, features = ["test-hooks"] }
+jchtools-foundation = { workspace = true }
+jchtools-xberg = { workspace = true }
 tempfile = { workspace = true }
-tracing-subscriber = { workspace = true }
+
 
 [lints]
 workspace = true

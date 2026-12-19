@@ -11,7 +11,6 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-test-hooks = ["jchtools-file-core/test-hooks", "jchtools-foundation/test-hooks"]
 perf-tracing = ["jchtools-file-core/perf-tracing", "jchtools-foundation/perf-tracing"]
 
 [dependencies]
@@ -23,6 +22,9 @@ walkdir = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true }
 
 [lints]
 workspace = true

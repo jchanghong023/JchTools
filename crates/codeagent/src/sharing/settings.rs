@@ -1,34 +1,21 @@
 //! CS-01/08/10/14：本机设置和只对当前后台实例生效的控制请求。无网络管理入口。
 use super::{Catalog, Monitor, Uuid};
+use crate::codeagent::{self, Status};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod tests;
+
 const STORE_ERROR: &str = "共享设置存储不可用";
 pub(super) const MODEL: &str = "deepseek-v4.1-flash-1017";
 const CENTER: (&str, u16) = ("10.242.201.214", 8317);
 
 pub(super) fn target() -> (&'static str, u16) {
-    #[cfg(feature = "test-hooks")]
-    if let Some(port) = test_port() {
-        return ("127.0.0.1", port);
-    }
     CENTER
-}
-
-#[cfg(feature = "test-hooks")]
-fn test_port() -> Option<u16> {
-    let root = std::env::var_os("JCHTOOLS_TEST_STATE_DIR")?;
-    if !Path::new(&root).is_absolute() {
-        return None;
-    }
-    std::env::var("JCHTOOLS_TEST_SHARING_PORT")
-        .ok()?
-        .parse()
-        .ok()
-        .filter(|&port| port != 0)
 }
 
 pub fn is_center() -> bool {
@@ -36,41 +23,45 @@ pub fn is_center() -> bool {
 }
 
 pub(super) fn local_center_target() -> Option<(&'static str, u16)> {
-    let address = target();
-    #[cfg(feature = "test-hooks")]
-    if std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some()
-        && (address == CENTER
-            || std::env::var_os("JCHTOOLS_TEST_SHARING_CENTER").as_deref()
-                != Some(std::ffi::OsStr::new("1")))
-    {
-        return None;
-    }
-    local_target(address)
+    local_target(target())
 }
 
-pub(super) fn local_target((host, port): (&str, u16)) -> Option<(&str, u16)> {
+pub(super) fn local_target(target: (&str, u16)) -> Option<(&str, u16)> {
     // 只检查本机任一网卡是否拥有该地址，不发包，也不受 TCP 端口占用影响。
-    UdpSocket::bind((host, 0)).ok().map(|_| (host, port))
+    target_if_local(target, |host| UdpSocket::bind((host, 0)).is_ok())
+}
+
+fn target_if_local(
+    (host, port): (&str, u16),
+    owns_address: impl FnOnce(&str) -> bool,
+) -> Option<(&str, u16)> {
+    owns_address(host).then_some((host, port))
 }
 
 /// 仅由正常启动的 GUI 在后台线程调用。
 pub fn start_center_if_local() {
-    if local_center_target().is_none() {
-        return;
-    }
-    let ensure = || {
-        let service = crate::codeagent::ensure_started()?;
-        // 已有实例可能早于网卡就绪或曾遇到端口占用。检查不依赖监控快照；
-        // 尚未登记实例的新后台会在登记完毕后自行判断地址。
-        let c = db()?;
-        if let Ok(instance) = live_instance(&c, service.pid) {
-            send(&c, &instance, &Control::RecheckAddress)?;
-        }
-        Ok::<_, String>(())
-    };
-    if let Err(reason) = ensure() {
+    if let Err(reason) = start_local(is_center(), codeagent::ensure_started, db, send) {
         tracing::warn!(event = "sharing_startup_failed", %reason, "无法启动共享中心后台");
     }
+}
+
+fn start_local(
+    center: bool,
+    ensure_started: impl FnOnce() -> Result<Status, String>,
+    open: impl FnOnce() -> Result<Connection, String>,
+    deliver: impl FnOnce(&Connection, &str, &Control) -> Result<(), String>,
+) -> Result<(), String> {
+    if !center {
+        return Ok(());
+    }
+    let service = ensure_started()?;
+    // 已有实例可能早于网卡就绪或曾遇到端口占用。检查不依赖监控快照；
+    // 尚未登记实例的新后台会在登记完毕后自行判断地址。
+    let c = open()?;
+    if let Ok(instance) = live_instance(&c, service.pid) {
+        deliver(&c, &instance, &Control::RecheckAddress)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,9 +160,11 @@ pub(super) fn root() -> Result<PathBuf, String> {
     }
 }
 pub(super) fn db() -> Result<Connection, String> {
-    let root = root()?;
-    std::fs::create_dir_all(&root).map_err(|_| STORE_ERROR)?;
-    open(&root)
+    open_local(&root()?)
+}
+fn open_local(root: &Path) -> Result<Connection, String> {
+    std::fs::create_dir_all(root).map_err(|_| STORE_ERROR)?;
+    open(root)
 }
 pub(super) fn open(root: &Path) -> Result<Connection, String> {
     let c = Connection::open(root.join("codeagent-sharing.sqlite3")).map_err(|_| STORE_ERROR)?;
@@ -228,9 +221,15 @@ pub(super) fn stored(c: &Connection) -> Result<Config, String> {
 }
 
 pub fn load() -> Result<Config, String> {
-    let mut c = db()?;
+    load_from(db()?, stored)
+}
+
+fn load_from(
+    mut c: Connection,
+    read: impl FnOnce(&Connection) -> Result<Config, String>,
+) -> Result<Config, String> {
     let tx = c.transaction().map_err(|_| STORE_ERROR)?;
-    stored(&tx)
+    read(&tx)
 }
 
 fn write_config(c: &Connection, config: &Config) -> Result<(), String> {
@@ -391,31 +390,87 @@ pub fn save_preferences(config: &Config) -> Result<(), String> {
     update(config, Section::Preferences)
 }
 fn update(config: &Config, section: Section) -> Result<(), String> {
-    if jchtools_foundation::app_exit::paused() {
+    update_with(
+        config,
+        section,
+        jchtools_foundation::app_exit::paused(),
+        db,
+        codeagent::status,
+        is_center,
+        send,
+    )
+}
+
+fn update_with(
+    config: &Config,
+    section: Section,
+    paused: bool,
+    open: impl FnOnce() -> Result<Connection, String>,
+    status: impl FnOnce() -> Result<Status, String>,
+    center: impl FnOnce() -> bool,
+    deliver: impl FnOnce(&Connection, &str, &Control) -> Result<(), String>,
+) -> Result<(), String> {
+    if paused {
         return Err("应用正在退出，暂不受理共享设置更新".into());
     }
-    let c = db()?;
-    let service = crate::codeagent::status()?;
+    let c = open()?;
+    let service = status()?;
     if !service.running {
-        return apply(&c, config, section, is_center()).map(|_| ());
+        return apply(&c, config, section, center()).map(|_| ());
     }
     let instance = live_instance(&c, service.pid)?;
-    send(&c, &instance, &Control::Update(config.clone(), section))
+    deliver(&c, &instance, &Control::Update(config.clone(), section))
 }
 
 pub(super) fn manual(model: &str, request_id: Uuid) -> Result<(), String> {
-    let service = crate::codeagent::status()?;
+    manual_with(
+        model,
+        request_id,
+        codeagent::status,
+        db,
+        super::node::probe,
+        send,
+    )
+}
+
+fn manual_with(
+    model: &str,
+    request_id: Uuid,
+    status: impl FnOnce() -> Result<Status, String>,
+    open: impl FnOnce() -> Result<Connection, String>,
+    probe: impl FnOnce(&str) -> Result<(), super::Fault>,
+    deliver: impl FnOnce(&Connection, &str, &Control) -> Result<(), String>,
+) -> Result<(), String> {
+    let service = status()?;
     if !service.running {
         // 尚未投递控制请求时才能直测。回执超时不重发。
-        return super::node::probe(model).map_err(|fault| fault.message().to_owned());
+        return probe(model).map_err(|fault| fault.message().to_owned());
     }
-    let c = db()?;
+    let c = open()?;
     let instance = live_instance(&c, service.pid)?;
-    send(&c, &instance, &Control::Probe(model.to_owned(), request_id))
+    deliver(&c, &instance, &Control::Probe(model.to_owned(), request_id))
 }
 
 fn send(c: &Connection, instance: &str, action: &Control) -> Result<(), String> {
-    if jchtools_foundation::app_exit::paused() {
+    send_with(
+        c,
+        instance,
+        action,
+        jchtools_foundation::app_exit::paused(),
+        Instant::now,
+        std::thread::sleep,
+    )
+}
+
+fn send_with(
+    c: &Connection,
+    instance: &str,
+    action: &Control,
+    paused: bool,
+    now: impl Fn() -> Instant,
+    wait: impl FnMut(Duration),
+) -> Result<(), String> {
+    if paused {
         return Err("应用正在退出，暂不受理共享操作".into());
     }
     c.execute(
@@ -427,13 +482,23 @@ fn send(c: &Connection, instance: &str, action: &Control) -> Result<(), String> 
     )
     .map_err(|_| STORE_ERROR)?;
     let id = c.last_insert_rowid();
-    let until = Instant::now()
+    await_response(c, id, action, now, wait)
+}
+
+fn await_response(
+    c: &Connection,
+    id: i64,
+    action: &Control,
+    now: impl Fn() -> Instant,
+    mut wait: impl FnMut(Duration),
+) -> Result<(), String> {
+    let until = now()
         + Duration::from_secs(if matches!(action, Control::Probe(..)) {
             27
         } else {
             11
         });
-    while Instant::now() < until {
+    while now() < until {
         let result: Option<Option<String>> = c
             .query_row("SELECT result FROM controls WHERE id=?1", [id], |r| {
                 r.get(0)
@@ -450,7 +515,7 @@ fn send(c: &Connection, instance: &str, action: &Control) -> Result<(), String> 
                 };
             }
             None => break,
-            Some(None) => std::thread::sleep(Duration::from_millis(40)),
+            Some(None) => wait(Duration::from_millis(40)),
         }
     }
     Err("共享后台未确认操作，请检查运行状态".into())
@@ -509,15 +574,23 @@ pub(super) fn publish(c: &Connection, value: &Monitor) -> Result<(), String> {
     )
 }
 pub fn monitor() -> Result<Monitor, String> {
-    let service = crate::codeagent::status()?;
+    monitor_with(codeagent::status, db, || chrono::Utc::now().timestamp())
+}
+
+fn monitor_with(
+    status: impl FnOnce() -> Result<Status, String>,
+    open: impl FnOnce() -> Result<Connection, String>,
+    now: impl FnOnce() -> i64,
+) -> Result<Monitor, String> {
+    let service = status()?;
     if !service.running {
         return Err("共享后台未运行".into());
     }
-    let c = db()?;
+    let c = open()?;
     live_instance(&c, service.pid)?;
     let text = get::<String>(&c, "monitor")?.ok_or("正在读取共享状态")?;
     let (at, value): (i64, Monitor) = serde_json::from_str(&text).map_err(|_| STORE_ERROR)?;
-    if chrono::Utc::now().timestamp().saturating_sub(at) > 5 {
+    if now().saturating_sub(at) > 5 {
         return Err("共享后台状态已过期".into());
     }
     Ok(value)

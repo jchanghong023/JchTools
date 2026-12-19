@@ -278,4 +278,82 @@ mod tests {
         assert_eq!(metrics.distance, 0.0);
         assert!(metrics.touches);
     }
+
+    #[test]
+    fn axis_parameter_errors_and_error_display() {
+        assert_eq!(
+            generate_tiles_with(0, 100, 128, 0).unwrap_err(),
+            TilingError::NonPositiveAxisLength
+        );
+        assert_eq!(
+            generate_tiles_with(100, 0, 128, 0).unwrap_err(),
+            TilingError::NonPositiveAxisLength
+        );
+        assert_eq!(
+            generate_tiles_with(100, 100, 0, 0).unwrap_err(),
+            TilingError::NonPositiveTileSize
+        );
+        assert!(TilingError::NonPositiveAxisLength
+            .to_string()
+            .contains("轴长度"));
+        assert!(TilingError::NonPositiveTileSize
+            .to_string()
+            .contains("tile_size"));
+        assert!(TilingError::InvalidOverlap
+            .to_string()
+            .contains("overlap"));
+        let wrapped = TilingError::from(DomainError::NegativeEdgeDistance);
+        assert_eq!(
+            wrapped,
+            TilingError::InvalidTile(DomainError::NegativeEdgeDistance)
+        );
+        assert!(wrapped.to_string().contains("internal_edge_distance"));
+        assert!(std::error::Error::source(&wrapped).is_some());
+        assert!(std::error::Error::source(&TilingError::InvalidOverlap).is_none());
+    }
+
+    #[test]
+    fn axis_origins_terminate_at_u32_max_length() {
+        let origins = axis_origins(u32::MAX, 1216, 128).unwrap();
+        let last = *origins.last().unwrap();
+        assert!(u64::from(last) + 1216 >= u64::from(u32::MAX));
+        assert!(u64::from(last) - 1088 + 1216 < u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn internal_edge_metrics_without_internal_edges_is_infinite() {
+        let tile = TileRegion::new(0, 0, 0, 100, 100, 100, 100).unwrap();
+        let quad: Quad = [(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)];
+        let metrics = internal_edge_metrics(&quad, &tile);
+        assert!(metrics.distance.is_infinite());
+        assert!(!metrics.touches);
+    }
+
+    #[test]
+    fn internal_edge_metrics_only_uses_present_edges() {
+        // 仅左侧存在内部接缝（x=100），其余三边钉在图像边界。
+        let tile = TileRegion::new(1, 100, 0, 100, 100, 200, 100).unwrap();
+        let quad: Quad = [(150.0, 10.0), (160.0, 10.0), (160.0, 20.0), (150.0, 20.0)];
+        let metrics = internal_edge_metrics(&quad, &tile);
+        assert_eq!(metrics.distance, 50.0);
+        assert!(!metrics.touches);
+        assert!(internal_edge_metrics_with(&quad, &tile, 50.0).touches);
+        assert!(!internal_edge_metrics_with(&quad, &tile, 49.5).touches);
+    }
+
+    #[test]
+    #[should_panic(expected = "tolerance")]
+    fn internal_edge_metrics_rejects_negative_tolerance() {
+        let tile = TileRegion::new(0, 0, 0, 100, 100, 100, 100).unwrap();
+        let quad: Quad = [(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)];
+        let _ = internal_edge_metrics_with(&quad, &tile, -1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "tolerance")]
+    fn internal_edge_metrics_rejects_nan_tolerance() {
+        let tile = TileRegion::new(0, 0, 0, 100, 100, 100, 100).unwrap();
+        let quad: Quad = [(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)];
+        let _ = internal_edge_metrics_with(&quad, &tile, f64::NAN);
+    }
 }

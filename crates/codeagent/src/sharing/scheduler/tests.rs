@@ -1369,6 +1369,254 @@ fn pre_send_failure_is_not_capacity_exhaustion() {
 }
 
 #[test]
+fn uncommitted_auth_without_refresh_never_retries_same_node() {
+    for transport_only in [false, true] {
+        let f = Fixture::new();
+        f.register(
+            advert(A, 1),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                assert!(!job.retry);
+                start(emit);
+                assert!(emit(chunk("discard this response")));
+                if transport_only {
+                    Err(Fault::Auth)
+                } else {
+                    finish(emit, Some(Fault::Auth));
+                    Ok(())
+                }
+            },
+        );
+        f.register(advert(B, 1), |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            assert!(!job.retry);
+            start(emit);
+            assert!(emit(chunk("standby")));
+            finish(emit, None);
+            Ok(())
+        });
+        let mut output = Vec::new();
+        assert_eq!(f.dispatch(false, 10, &mut |value| {
+            output.push(value);
+            true
+        }), Ok(()));
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["choices"][0]["delta"]["content"], "standby");
+        let (summary, rows) = f.pool.rows();
+        assert!(summary.contains("原机重试 0｜换机 1｜成功 1"));
+        let failed = rows.iter().find(|row| row.id == A.to_string()).unwrap();
+        assert_eq!(failed.reason, Fault::RefreshFailed.message());
+    }
+}
+
+#[test]
+fn transport_denial_invalidates_the_grant_even_without_a_finished_event() {
+    let f = Fixture::new();
+    f.register(advert(A, 1), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+        Err(Fault::Forbidden)
+    });
+    assert_eq!(f.dispatch(true, 10, &mut |_| panic!("denied request produced output")),
+        Err(Fault::Forbidden));
+    assert_eq!(f.pool.available(MODEL), 0);
+    assert_eq!(f.dispatch(true, 10, &mut |_| panic!("denied grant was reused")), Err(Fault::Busy));
+    let (_, rows) = f.pool.rows();
+    assert_eq!(rows[0].reason, Fault::Forbidden.message());
+    assert_eq!(rows[0].cooldown, 0);
+}
+
+#[test]
+fn finished_frame_is_judged_at_arrival_but_disconnected_inflight_output_is_discarded() {
+    let f = Fixture::new();
+    let clock = Arc::clone(&f.clock);
+    f.register(advert(A, 1), move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        start(emit);
+        assert!(emit(chunk("completed")));
+        finish(emit, None);
+        clock.seconds.store(181, Relaxed);
+        // A completed response is not replaced by a later transport error or expired lease.
+        Err(Fault::Offline)
+    });
+    let mut output = Vec::new();
+    assert_eq!(f.dispatch(false, 300, &mut |value| {
+        output.push(value);
+        true
+    }), Ok(()));
+    assert_eq!(output[0]["choices"][0]["delta"]["content"], "completed");
+
+    let f = Fixture::new();
+    let pool = Arc::downgrade(&f.pool);
+    let generation = Uuid::new_v4();
+    register_verified(
+        &f.pool,
+        generation,
+        advert(A, 1),
+        "192.0.2.1",
+        "",
+        move |_: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
+            start(emit);
+            assert!(emit(chunk("not committed")));
+            pool.upgrade().unwrap().disconnect(A, generation);
+            assert!(!emit(chunk("from a disconnected generation")));
+            assert!(cancel());
+            Ok(())
+        },
+    );
+    f.register(advert(B, 1), |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        start(emit);
+        assert!(emit(chunk("live node")));
+        finish(emit, None);
+        Ok(())
+    });
+    output.clear();
+    assert_eq!(f.dispatch(false, 10, &mut |value| {
+        output.push(value);
+        true
+    }), Ok(()));
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["choices"][0]["delta"]["content"], "live node");
+}
+
+#[test]
+fn cancellation_while_flushing_buffered_output_never_counts_a_success() {
+    for deadline_during_flush in [false, true] {
+        let f = Fixture::new();
+        f.register(advert(A, 1), |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            assert!(emit(chunk("first")));
+            assert!(emit(chunk("second")));
+            finish(emit, None);
+            Ok(())
+        });
+        let mut forwarded = Vec::new();
+        let result = f.dispatch(false, 15, &mut |value| {
+            forwarded.push(value);
+            if deadline_during_flush {
+                f.clock.seconds.store(15, Relaxed);
+            }
+            deadline_during_flush
+        });
+        assert_eq!(
+            result,
+            Err(if deadline_during_flush { Fault::Deadline } else { Fault::Cancelled })
+        );
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0]["choices"][0]["delta"]["content"], "first");
+        assert!(f.pool.rows().0.ends_with("换机 0｜成功 0"));
+        assert_eq!(f.pool.available(MODEL), 1);
+    }
+}
+
+#[test]
+fn status_ignores_stale_reports_and_keeps_live_rows_when_metrics_storage_fails() {
+    let f = Fixture::new();
+    let mut a = advert(A, 2);
+    let generation = f.register(a.clone(), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+        panic!("status changes must not dispatch requests")
+    });
+    assert!(!f.pool.heartbeat(generation, advert(B, 1)));
+    a.ready = false;
+    assert!(f.pool.report(generation, qualified(a.clone(), 2, &[(MODEL, MODEL_VERSION, 1)])));
+    let mut stale = a.clone();
+    stale.ready = true;
+    assert!(f.pool.report(generation, qualified(stale, 1, &[(MODEL, MODEL_VERSION, 1)])));
+    let (_, rows) = f.pool.rows();
+    assert!(!rows[0].ready);
+    assert_eq!(rows[0].state, "未就绪");
+    assert_eq!(rows[0].reason, "节点未报告就绪");
+
+    a.ready = true;
+    a.old_load = 2;
+    assert!(f.pool.heartbeat(generation, a));
+    let db = rusqlite::Connection::open(f._root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch("DROP VIEW node_stats").unwrap();
+    let (summary, rows) = f.pool.rows();
+    assert!(summary.contains("性能统计暂不可用"));
+    assert_eq!(rows[0].state, "已满载");
+    assert_eq!(rows[0].load, "2/2");
+    assert_eq!(rows[0].metrics[0].speed, "—");
+}
+
+#[test]
+fn a_replaced_catalog_version_cannot_be_used_by_an_inflight_retry() {
+    let f = Fixture::new();
+    let pool = Arc::downgrade(&f.pool);
+    f.register(advert(A, 1), move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        assert!(!job.retry, "a new generation of the same model requires new dispatch");
+        start(emit);
+        assert!(emit(Event::Refreshing));
+        pool.upgrade().unwrap().set_catalog(&catalog(&[(MODEL, OTHER_VERSION)]));
+        finish(emit, Some(Fault::Auth));
+        Ok(())
+    });
+    assert_eq!(
+        f.dispatch(false, 60, &mut |_| panic!("a stale attempt published output")),
+        Err(Fault::Busy)
+    );
+    assert_eq!(f.pool.available(MODEL), 0);
+    assert!(f.pool.rows().0.contains("原机重试 0"));
+}
+
+#[test]
+fn a_stream_that_already_committed_rejects_in_place_refresh() {
+    let f = Fixture::new();
+    f.register(advert(A, 1), |job: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
+        assert!(!job.retry);
+        start(emit);
+        assert!(emit(chunk("committed")));
+        assert!(!emit(Event::Refreshing));
+        assert!(cancel());
+        Ok(())
+    });
+    f.register(advert(B, 1), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+        panic!("a committed stream must not replay on a different node")
+    });
+    let mut values = Vec::new();
+    assert_eq!(
+        f.dispatch(true, 30, &mut |value| {
+            values.push(value);
+            true
+        }),
+        Err(Fault::Auth)
+    );
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["choices"][0]["delta"]["content"], "committed");
+}
+
+#[test]
+fn streaming_usage_is_forwarded_only_when_requested_and_present() {
+    let f = Fixture::new();
+    f.register(advert(A, 1), |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        start(emit);
+        assert!(emit(chunk("text")));
+        assert!(emit(Event::Chunk(json!({"choices": [], "usage": null}))));
+        assert!(emit(Event::Chunk(json!({"choices": [], "usage": {"total_tokens":7}}))));
+        finish(emit, None);
+        Ok(())
+    });
+    let mut results = Vec::new();
+    for include_usage in [false, true] {
+        results.clear();
+        assert_eq!(
+            f.pool.dispatch(
+                EMPLOYEE,
+                Uuid::new_v4(),
+                &json!({"model": MODEL, "stream": true, "stream_options": {"include_usage": include_usage}}),
+                f.clock.now() + Duration::from_secs(1),
+                &mut |value| {
+                    results.push(value);
+                    true
+                },
+                &|| false,
+            ),
+            Ok(())
+        );
+        assert_eq!(results.len(), 1 + usize::from(include_usage));
+        assert_eq!(results[0]["choices"][0]["delta"]["content"], "text");
+        if include_usage {
+            assert_eq!(results[1]["usage"]["total_tokens"], 7);
+        }
+    }
+}
+
+#[test]
 fn busy_fallback_keeps_the_previous_gateway_failure() {
     let f = Fixture::new();
     let cause = Fault::Gateway(crate::sharing::transport::ConnectFault::UnknownIssuer);

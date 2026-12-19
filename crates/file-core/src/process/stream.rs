@@ -1,13 +1,15 @@
-#[cfg(windows)]
-use super::capture::attach_job_or_reap;
+#[cfg(not(windows))]
+use super::capture::NoopTreeGuard;
 use super::capture::{
-    join_with_deadline, reap, spawn_suspended, wait_child_with_deadline, CancelSource,
-    PIPE_DRAIN_GRACE,
+    join_with_deadline, reap, spawn_suspended_with, wait_child_with_deadline, CancelSource,
+    ChildProcess, ChildStatus, PIPE_DRAIN_GRACE,
 };
+#[cfg(windows)]
+use super::job::attach_job_or_reap;
 use super::pipe::{executable_kind, pump, summarize_failure, PipeMessage};
 use crate::control::Control;
 use anyhow::{bail, Result};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,22 @@ pub fn run_with_idle_timeout(
     line: impl FnMut(bool, &str) -> Result<()>,
     tick: impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    #[cfg(windows)]
+    let attach = |child: &mut Child| attach_job_or_reap(child, false);
+    #[cfg(not(windows))]
+    let attach = |_: &mut Child| -> Result<NoopTreeGuard> { Ok(NoopTreeGuard) };
+    run_stream_logged(command, |cmd| cmd.spawn(), attach, control, idle_timeout, line, tick)
+}
+
+pub(super) fn run_stream_logged<C: ChildProcess, G>(
+    command: &mut Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<C>,
+    attach: impl FnOnce(&mut C) -> Result<G>,
+    control: &Control,
+    idle_timeout: Duration,
+    line: impl FnMut(bool, &str) -> Result<()>,
+    tick: impl FnMut() -> Result<()>,
+) -> Result<()> {
     let operation = jchtools_foundation::logging::operation_span("process", "stream");
     let _operation = operation.enter();
     let span = tracing::info_span!(
@@ -54,7 +72,21 @@ pub fn run_with_idle_timeout(
         idle_timeout_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX),
         "开始启动流式子进程"
     );
-    let result = run_with_idle_timeout_inner(command, control, idle_timeout, line, tick);
+    let result = run_stream_core(
+        move || {
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            spawn_suspended_with(command, spawn)
+        },
+        attach,
+        control,
+        idle_timeout,
+        PIPE_DRAIN_GRACE,
+        line,
+        tick,
+    );
     match &result {
         Ok(()) => tracing::debug!(
             event = "subprocess_completed",
@@ -80,10 +112,16 @@ pub fn run_with_idle_timeout(
     result
 }
 
-fn run_with_idle_timeout_inner(
-    command: &mut Command,
+/// 流式核心：只依赖 [`ChildProcess`] 边界与调用方给出的进程树守卫挂接点，
+/// 真实子进程与 UT 内存替身走同一份取消、空闲超时、回调与收尾逻辑。
+/// `attach` 失败时须已按自身契约回收子进程（如 `attach_job_or_reap`）；
+/// 成功返回的守卫在终态收尾（或失败回收）时由本函数释放。
+pub(super) fn run_stream_core<C: ChildProcess, G>(
+    spawn: impl FnOnce() -> Result<C>,
+    attach: impl FnOnce(&mut C) -> Result<G>,
     control: &Control,
     idle_timeout: Duration,
+    drain_grace: Duration,
     mut line: impl FnMut(bool, &str) -> Result<()>,
     mut tick: impl FnMut() -> Result<()>,
 ) -> Result<()> {
@@ -94,47 +132,40 @@ fn run_with_idle_timeout_inner(
             "子进程启动前控制检查未通过"
         );
     })?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = spawn_suspended(command)?;
+    let mut child = spawn()?;
     if let Err(error) = control.check_cancelled() {
         reap(&mut child);
         return Err(error);
     }
     // 与捕获入口相同：恢复执行前加入本次拥有的 Job，失败/取消时回收整棵进程树。
     // 流式入口原路径失败时静默回收，report_failure 传 false 保持日志行为不变。
-    #[cfg(windows)]
-    let mut job = Some(attach_job_or_reap(&mut child, false)?);
+    let mut guard = Some(attach(&mut child)?);
     let (send, recv) = mpsc::sync_channel(64);
     // spawn 成功后若 take 失败，必须 kill+wait 回收子进程，避免残留。
-    let Some(stdout_pipe) = child.stdout.take() else {
+    let Some(stdout_pipe) = child.take_stdout() else {
         tracing::error!(
             event = "pipe_missing",
             stream = "stdout",
             stage = "stream_setup",
             "子进程缺少输出管道"
         );
-        #[cfg(windows)]
-        drop(job.take());
+        drop(guard.take());
         reap(&mut child);
         bail!("缺少 stdout");
     };
     let stdout = pump(stdout_pipe, false, send.clone());
-    let Some(stderr_pipe) = child.stderr.take() else {
+    let Some(stderr_pipe) = child.take_stderr() else {
         tracing::error!(
             event = "pipe_missing",
             stream = "stderr",
             stage = "stream_setup",
             "子进程缺少错误管道"
         );
-        #[cfg(windows)]
-        drop(job.take());
+        drop(guard.take());
         reap(&mut child);
         drop(send);
         drop(recv);
-        let _ = join_with_deadline(stdout, PIPE_DRAIN_GRACE);
+        let _ = join_with_deadline(stdout, drain_grace);
         bail!("缺少 stderr");
     };
     let stderr = pump(stderr_pipe, true, send);
@@ -157,8 +188,8 @@ fn run_with_idle_timeout_inner(
             if last_tick.elapsed() > Duration::from_millis(500) {
                 // 即使后代持续输出也检查根退出；释放本次 Job 后再排空剩余管道。
                 #[cfg(windows)]
-                if job.is_some() && child.try_wait()?.is_some() {
-                    drop(job.take());
+                if guard.is_some() && child.try_wait()?.is_some() {
+                    drop(guard.take());
                 }
                 tick().inspect_err(|_| {
                     tracing::error!(
@@ -231,20 +262,20 @@ fn run_with_idle_timeout_inner(
         tracing::debug!(
             event = "subprocess_exited",
             peer_pid = child.id(),
-            success = status.success(),
-            exit_code = status.code(),
+            success = status.is_success(),
+            exit_code = status.exit_code(),
             "流式子进程已退出"
         );
-        if !status.success() {
+        if !status.is_success() {
             tracing::error!(
                 event = "subprocess_exit_failed",
                 stage = "exit",
-                exit_code = status.code(),
+                exit_code = status.exit_code(),
                 error_type = "nonzero_exit",
                 "子进程退出状态不成功"
             );
             let code = status
-                .code()
+                .exit_code()
                 .map_or_else(|| "未知".into(), |code| code.to_string());
             let summary = summarize_failure(&stderr_tail, &stdout_tail);
             if summary.is_empty() {
@@ -254,14 +285,13 @@ fn run_with_idle_timeout_inner(
         }
         Ok(())
     })();
-    #[cfg(windows)]
-    drop(job.take());
+    drop(guard.take());
     if result.is_err() {
         reap(&mut child);
     }
     drop(recv);
     // 7z 退出后管道应立即 EOF；限时收尾防止孙进程继承写端时 join 永久阻塞。
-    let _ = join_with_deadline(stdout, PIPE_DRAIN_GRACE);
-    let _ = join_with_deadline(stderr, PIPE_DRAIN_GRACE);
+    let _ = join_with_deadline(stdout, drain_grace);
+    let _ = join_with_deadline(stderr, drain_grace);
     result
 }

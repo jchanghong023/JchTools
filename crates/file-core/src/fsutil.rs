@@ -40,3 +40,6 @@ pub use rootops::protected_root;
 )]
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_path_safety;

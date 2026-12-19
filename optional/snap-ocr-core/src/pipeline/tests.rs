@@ -74,6 +74,7 @@ struct FakeBackend {
     rotations_called: RefCell<Vec<u16>>,
     enhanced_calls: Cell<usize>,
     stretched_calls: Cell<usize>,
+    tile_error: Option<PipelineError>,
 }
 
 fn label(image: &FakeImage) -> String {
@@ -101,7 +102,13 @@ impl FakeBackend {
             rotations_called: RefCell::new(Vec::new()),
             enhanced_calls: Cell::new(0),
             stretched_calls: Cell::new(0),
+            tile_error: None,
         }
+    }
+
+    fn with_tile_error(mut self, error: PipelineError) -> Self {
+        self.tile_error = Some(error);
+        self
     }
 
     fn with_detect(
@@ -170,6 +177,9 @@ impl OcrBackend for FakeBackend {
     }
 
     fn tile(&self, _image: &Self::Image, tile: &TileRegion) -> Result<Self::Image, PipelineError> {
+        if let Some(error) = &self.tile_error {
+            return Err(error.clone());
+        }
         Ok(FakeImage::Tile {
             index: tile.index(),
         })
@@ -516,4 +526,247 @@ fn cancellation_during_final_empty_span_scan_wins_over_empty() {
     cancel.store(true, AtomicOrdering::SeqCst);
     let outcome = assemble_spans(&records, Some(cancel.as_ref()));
     assert_eq!(outcome, Err(PipelineError::Cancelled));
+}
+
+#[test]
+fn perspective_accepts_clockwise_winding_and_rejects_non_finite() {
+    let clockwise = [(0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0)];
+    let (width, height) = validate_perspective(&clockwise).expect("顺时针凸四边形应通过");
+    assert!((width - 10.0).abs() < 1e-9);
+    assert!((height - 10.0).abs() < 1e-9);
+    let nan_quad = [(0.0, 0.0), (10.0, f64::NAN), (10.0, 10.0), (0.0, 10.0)];
+    assert!(matches!(
+        validate_perspective(&nan_quad),
+        Err(PipelineError::InvalidDetectionQuad)
+    ));
+}
+
+#[test]
+fn detect_rejects_output_contract_violations() {
+    // 四边形与分数数量不一致。
+    let backend =
+        FakeBackend::new().with_detect(|_| Ok((vec![quad(10.0, 10.0, 30.0, 30.0)], Vec::new())));
+    assert_eq!(
+        detect_candidates(&backend, &FakeImage::Canvas, 200, 100, None),
+        Err(PipelineError::PredictorOutput)
+    );
+    // 非有限坐标。
+    let mut bad = quad(10.0, 10.0, 30.0, 30.0);
+    bad[1].0 = f64::INFINITY;
+    let backend = FakeBackend::new().with_detect(move |_| Ok((vec![bad], vec![0.9])));
+    assert_eq!(
+        detect_candidates(&backend, &FakeImage::Canvas, 200, 100, None),
+        Err(PipelineError::PredictorOutput)
+    );
+    // 分数越界与后端错误透传。
+    let backend =
+        FakeBackend::new().with_detect(|_| Ok((vec![quad(10.0, 10.0, 30.0, 30.0)], vec![1.5])));
+    assert_eq!(
+        detect_candidates(&backend, &FakeImage::Canvas, 200, 100, None),
+        Err(PipelineError::PredictorOutput)
+    );
+    let backend =
+        FakeBackend::new().with_detect(|_| Err(PipelineError::Backend("det boom".into())));
+    assert_eq!(
+        detect_candidates(&backend, &FakeImage::Canvas, 200, 100, None),
+        Err(PipelineError::Backend("det boom".into()))
+    );
+    let backend = FakeBackend::new().with_tile_error(PipelineError::Backend("tile boom".into()));
+    assert_eq!(
+        detect_candidates(&backend, &FakeImage::Canvas, 200, 100, None),
+        Err(PipelineError::Backend("tile boom".into()))
+    );
+    // 非法图像尺寸经瓦片生成报错（不是 PredictorOutput）。
+    let backend = FakeBackend::new();
+    assert!(matches!(
+        detect_candidates(&backend, &FakeImage::Canvas, 0, 100, None),
+        Err(PipelineError::Tiling(_))
+    ));
+}
+
+#[test]
+fn detect_clamps_local_coordinates_into_tile_bounds() {
+    let backend =
+        FakeBackend::new().with_detect(|_| Ok((vec![quad(-50.0, -50.0, 500.0, 500.0)], vec![0.9])));
+    let candidates =
+        detect_candidates(&backend, &FakeImage::Canvas, 200, 100, None).expect("检测应成功");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(*candidates[0].quad(), quad(0.0, 0.0, 200.0, 100.0));
+}
+
+#[test]
+fn detect_cancelled_before_first_tile_never_calls_backend() {
+    let cancel = AtomicBool::new(true);
+    let backend = FakeBackend::new();
+    let outcome = detect_candidates(&backend, &FakeImage::Canvas, 200, 100, Some(&cancel));
+    assert_eq!(outcome, Err(PipelineError::Cancelled));
+    assert_eq!(backend.detect_calls(), 0);
+}
+
+#[test]
+fn recognize_rejects_output_contract_violations() {
+    let mut records = vec![crop_record(quad(0.0, 0.0, 100.0, 20.0), 0.9, 100, 20)];
+    let backend = FakeBackend::new().with_recognize(|_| Ok(Vec::new()));
+    assert_eq!(
+        recognize_records(&backend, &mut records, None),
+        Err(PipelineError::PredictorOutput)
+    );
+    let mut records = vec![crop_record(quad(0.0, 0.0, 100.0, 20.0), 0.9, 100, 20)];
+    let backend = FakeBackend::new().with_recognize(|_| Ok(vec![("text".to_string(), f64::NAN)]));
+    assert_eq!(
+        recognize_records(&backend, &mut records, None),
+        Err(PipelineError::PredictorOutput)
+    );
+    let mut records = vec![crop_record(quad(0.0, 0.0, 100.0, 20.0), 0.9, 100, 20)];
+    let backend =
+        FakeBackend::new().with_recognize(|_| Err(PipelineError::Backend("rec boom".into())));
+    assert_eq!(
+        recognize_records(&backend, &mut records, None),
+        Err(PipelineError::Backend("rec boom".into()))
+    );
+}
+
+#[test]
+fn small_crop_is_enhanced_before_initial_batch() {
+    let mut records = vec![crop_record(quad(0.0, 0.0, 40.0, 10.0), 0.9, 40, 10)];
+    let backend = FakeBackend::new();
+    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    assert_eq!(backend.enhanced_calls(), 1);
+    assert_eq!(
+        backend.recognize_batches()[0],
+        vec!["enh(crop(0,10))".to_string()]
+    );
+    assert_eq!(backend.rotations_called(), [] as [u16; 0]);
+}
+
+#[test]
+fn dense_outline_detection_boundaries() {
+    assert!(looks_like_dense_code_outline(&format!(
+        "{}{}{}",
+        "|".repeat(3),
+        "::",
+        "x".repeat(35)
+    )));
+    assert!(looks_like_dense_code_outline(&format!(
+        "{}{}{}",
+        "|".repeat(3),
+        "__",
+        "x".repeat(35)
+    )));
+    assert!(!looks_like_dense_code_outline(&format!(
+        "{}{}{}",
+        "|".repeat(3),
+        "::",
+        "x".repeat(34)
+    )));
+    assert!(!looks_like_dense_code_outline(&format!(
+        "{}{}{}",
+        "|".repeat(2),
+        "::",
+        "x".repeat(36)
+    )));
+    assert!(!looks_like_dense_code_outline(&format!(
+        "{}{}{}",
+        "|".repeat(3),
+        "_",
+        "x".repeat(36)
+    )));
+    assert!(!looks_like_dense_code_outline("short|::text"));
+}
+
+#[test]
+fn dense_retry_replacement_rules() {
+    let initial_text =
+        "@0|entry.py::module|UNAVAILABLE|;M1|entry.py::module|UNAVAILABLE|".to_string();
+    let same_length = initial_text.replacen("entry", "entrz", 1);
+    assert_eq!(same_length.chars().count(), initial_text.chars().count());
+    let cases: Vec<(String, f64, bool)> = vec![
+        (same_length.clone(), 0.995, true),
+        (same_length, 0.99, false),
+        (format!("{initial_text}XX"), 0.96, false),
+        (String::new(), 0.99, false),
+        (format!("{initial_text}XX"), 0.99, true),
+    ];
+    for (retry_text, retry_score, replaces) in cases {
+        let mut records = vec![crop_record(quad(0.0, 0.0, 500.0, 20.0), 0.9, 500, 20)];
+        let retry_for_script = retry_text.clone();
+        let initial_for_script = initial_text.clone();
+        let backend = FakeBackend::new().with_recognize(move |batch| {
+            Ok(batch
+                .iter()
+                .map(|image| match image {
+                    FakeImage::Stretched(_) => (retry_for_script.clone(), retry_score),
+                    _ => (initial_for_script.clone(), 0.99),
+                })
+                .collect())
+        });
+        recognize_records(&backend, &mut records, None).expect("识别应成功");
+        let spans = assemble_spans(&records, None).expect("组装应成功");
+        let expected = if replaces {
+            retry_text.clone()
+        } else {
+            initial_text.clone()
+        };
+        assert_eq!(
+            span_texts(&spans),
+            vec![expected],
+            "retry={retry_text:?} score={retry_score} replaces={replaces}"
+        );
+    }
+}
+
+#[test]
+fn assemble_spans_all_empty_without_cancel_is_empty_ok() {
+    assert_eq!(assemble_spans::<FakeImage>(&[], None), Ok(Vec::new()));
+    let mut records = vec![crop_record(quad(0.0, 0.0, 20.0, 20.0), 0.9, 20, 20)];
+    let backend = FakeBackend::new().with_recognize(|_| Ok(vec![(String::new(), 0.9)]));
+    recognize_records(&backend, &mut records, None).expect("识别应成功");
+    assert_eq!(assemble_spans(&records, None), Ok(Vec::new()));
+}
+
+#[test]
+fn cancel_set_during_only_batch_stops_before_any_retry_stage() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let arm = cancel.clone();
+    let mut records = vec![crop_record(quad(0.0, 0.0, 100.0, 20.0), 0.9, 100, 20)];
+    let backend = FakeBackend::new().with_recognize(move |batch| {
+        arm.store(true, AtomicOrdering::SeqCst);
+        Ok(batch.iter().map(|_| ("plain".to_string(), 0.9)).collect())
+    });
+    // 初批返回后由批次尾检查点观察取消：报 Cancelled 且不再发起后续批次。
+    let outcome = recognize_records(&backend, &mut records, Some(cancel.as_ref()));
+    assert_eq!(outcome, Err(PipelineError::Cancelled));
+    assert_eq!(backend.recognize_batches().len(), 1);
+}
+
+#[test]
+fn pipeline_error_display_sources_and_from_conversions() {
+    use crate::tiling::TilingError;
+    use crate::types::DomainError;
+    assert!(PipelineError::InvalidDetectionQuad
+        .to_string()
+        .contains("检测四边形非法"));
+    assert!(PipelineError::DegenerateDetectionQuad
+        .to_string()
+        .contains("检测四边形退化"));
+    assert!(PipelineError::PredictorOutput
+        .to_string()
+        .contains("推理后端输出"));
+    assert!(PipelineError::Cancelled.to_string().contains("取消"));
+    assert!(PipelineError::Backend("boom".into())
+        .to_string()
+        .contains("boom"));
+    let domain = PipelineError::from(DomainError::NegativeEdgeDistance);
+    assert_eq!(
+        domain,
+        PipelineError::Domain(DomainError::NegativeEdgeDistance)
+    );
+    assert!(domain.to_string().contains("数据边界校验失败"));
+    assert!(std::error::Error::source(&domain).is_some());
+    let tiling = PipelineError::from(TilingError::InvalidOverlap);
+    assert_eq!(tiling, PipelineError::Tiling(TilingError::InvalidOverlap));
+    assert!(tiling.to_string().contains("瓦片参数非法"));
+    assert!(std::error::Error::source(&tiling).is_some());
+    assert!(std::error::Error::source(&PipelineError::Cancelled).is_none());
+    assert!(std::error::Error::source(&PipelineError::PredictorOutput).is_none());
 }

@@ -1024,6 +1024,259 @@ fn cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day() {
 }
 
 #[test]
+fn cancellation_before_gateway_start_never_creates_a_usage_entry_or_holds_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+    let config = config(Some(100));
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::clone(&ledger),
+        config.clone(),
+        Intake::default(),
+    ));
+    let generation = Uuid::new_v4();
+    let mut fake = Fake::new();
+    verify(&node, &config, &fake);
+    fake.call = Arc::new(|_, _, _| panic!("rejected attempt must not call the gateway"));
+    let mut request = job(&config, TODAY, false);
+    request.remaining_ms = 0;
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| true),
+        Err(Fault::Deadline)
+    );
+
+    request.remaining_ms = 10_000;
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| true),
+        Err(Fault::Cancelled)
+    );
+    // The first check passes; cancellation is then observed after acquiring a permit.
+    let checked = std::cell::Cell::new(false);
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| checked.replace(true)),
+        Err(Fault::Cancelled)
+    );
+    assert!(node.idle());
+    assert_eq!(ledger.today(TODAY).unwrap(), (0, false));
+
+    request.body = json!({"model": 42});
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| false),
+        Err(Fault::Invalid)
+    );
+    request = job(&config, TODAY, false);
+    node.update(Config {
+        sharing: false,
+        ..config.clone()
+    });
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| false),
+        Err(Fault::Offline)
+    );
+    assert_eq!(node.manual_with(&config.model, &fake), Err(Fault::Offline));
+    assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+}
+
+#[test]
+fn a_discarded_automatic_probe_releases_capacity_and_respects_server_retry() {
+    use jchtools_foundation::app_exit::Phase;
+
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+        Intake::default(),
+    ));
+    let mut fake = Fake::new();
+    node.catalog(catalog(&[&config.model]));
+    assert!(node.intake.phase(Phase::Prepare).is_empty());
+    assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+    assert!(node.idle());
+    assert!(node.intake.phase(Phase::Cancel).is_empty());
+
+    // The cached credential is present when work is admitted after reopening intake.
+    let (task, _, _) = node.prepare_probe(Instant::now(), &fake).unwrap();
+    assert_eq!(node.active(), 1);
+    assert!(!node.intake.idle());
+    drop(task);
+    assert!(node.idle() && node.intake.idle());
+    assert!(node.states()[&config.model].contains(Fault::Offline.message()));
+    assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+
+    fake.probe = Arc::new(|_, _, _, _| Err(Fault::Rate(Some(60))));
+    let earliest = Instant::now();
+    assert_eq!(
+        node.manual_with(&config.model, &fake),
+        Err(Fault::Rate(Some(60)))
+    );
+    assert!(node
+        .prepare_probe(earliest + Duration::from_secs(30), &fake)
+        .is_none());
+    assert!(node
+        .prepare_probe(Instant::now() + Duration::from_secs(60), &fake)
+        .is_some());
+}
+
+#[test]
+fn changed_or_invalid_credential_cannot_publish_a_manual_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+        Intake::default(),
+    ));
+    let mut fake = Fake::new();
+    node.catalog(catalog(&[&config.model]));
+    let token = Arc::clone(&fake.token);
+    fake.probe = Arc::new(move |_, _, _, _| {
+        *lock(&token) = "changed\ninvalid".to_owned();
+        Ok(())
+    });
+    assert_eq!(node.manual_with(&config.model, &fake), Err(Fault::Cancelled));
+    let generation = Uuid::new_v4();
+    let report = node.report_with(generation, &fake);
+    assert!(!report.advert.ready);
+    assert!(!report.proofs.contains_key(&config.model));
+    assert_eq!(
+        node.manual_with(&config.model, &fake),
+        Err(Fault::NoCredential)
+    );
+    assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+    assert!(node.idle());
+}
+
+#[test]
+fn auth_cancellation_and_undelivered_handoff_never_leak_a_retry_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(None);
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config.clone(),
+        Intake::default(),
+    ));
+    let generation = Uuid::new_v4();
+    let mut fake = Fake::new();
+    verify(&node, &config, &fake);
+    let mut request = job(&config, TODAY, false);
+    request.proof = node.report_with(generation, &fake).proofs[&config.model];
+    fake.call = Arc::new(|_, emit, _| {
+        assert!(emit(Event::Started));
+        (Sample::default(), Some(Fault::Auth))
+    });
+    let stop = std::cell::Cell::new(false);
+    let mut finished = None;
+    assert_eq!(
+        node.execute(
+            generation,
+            &request,
+            &mut |event| {
+                match event {
+                    Event::Refreshing => stop.set(true),
+                    Event::Finished(_, fault) => finished = fault,
+                    _ => (),
+                }
+                true
+            },
+            &|| stop.get(),
+            &fake,
+        ),
+        Ok(())
+    );
+    assert_eq!(finished, Some(Fault::Cancelled));
+    assert_eq!(node.active(), 0);
+
+    fake.refresh = Arc::new(|_| true);
+    let mut reserved = false;
+    assert_eq!(
+        node.execute(
+            generation,
+            &request,
+            &mut |event| {
+                if let Event::Finished(_, fault) = event {
+                    assert_eq!(fault, Some(Fault::Auth));
+                    reserved = node.active() == 1;
+                    return false;
+                }
+                true
+            },
+            &|| false,
+            &fake,
+        ),
+        Err(Fault::Cancelled)
+    );
+    assert!(reserved);
+    assert_eq!(node.active(), 0);
+    request.retry = true;
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| false),
+        Err(Fault::Busy)
+    );
+
+    request.retry = false;
+    let endpoint = node.endpoint(generation);
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| false),
+        Ok(Some(Fault::Auth))
+    );
+    assert_eq!(node.active(), 1);
+    drop(endpoint);
+    assert_eq!(node.active(), 0);
+    request.retry = true;
+    assert_eq!(
+        run(&node, generation, &request, &fake, &|| false),
+        Err(Fault::Busy)
+    );
+}
+
+#[test]
+fn ledger_write_failure_blocks_quota_limited_node_until_next_day() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+    let config = config(Some(100));
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::clone(&ledger),
+        config.clone(),
+        Intake::default(),
+    ));
+    let generation = Uuid::new_v4();
+    let fake = Fake::new();
+    verify(&node, &config, &fake);
+    let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_local BEFORE INSERT ON local_attempts
+         BEGIN SELECT RAISE(FAIL, 'fixture write failure'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&node, generation, &job(&config, TODAY, false), &fake, &|| false),
+        Ok(None)
+    );
+    db.execute_batch("DROP TRIGGER reject_local").unwrap();
+    assert!(!node.report_with(generation, &fake).advert.ready);
+    assert_eq!(
+        run(&node, generation, &job(&config, TODAY, false), &fake, &|| false),
+        Err(Fault::Offline)
+    );
+
+    let tomorrow = Fake {
+        now: fake.now + TimeDelta::days(1),
+        ..fake
+    };
+    assert!(node.report_with(generation, &tomorrow).advert.ready);
+    assert_eq!(
+        run(&node, generation, &job(&config, TOMORROW, false), &tomorrow, &|| false),
+        Ok(None)
+    );
+    assert_eq!(ledger.today(TOMORROW).unwrap().0, 10);
+}
+
+#[test]
 fn cs17_inflight_usage_after_setting_limit_is_still_settled_on_attempt_day() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Arc::new(Ledger::open(root.path()).unwrap());

@@ -16,6 +16,14 @@ use std::process::Command;
 use std::time::Duration;
 
 pub fn detect_extension(path: &Path, control: &Control) -> Result<Option<&'static str>> {
+    detect_extension_with(path, control, archive_oracle)
+}
+
+fn detect_extension_with(
+    path: &Path,
+    control: &Control,
+    oracle: impl FnOnce(&Path, &Control, &str, &str) -> Result<bool>,
+) -> Result<Option<&'static str>> {
     control.check_cancelled()?;
     let file = File::open(path)?;
     let length = file.metadata()?.len();
@@ -47,12 +55,12 @@ pub fn detect_extension(path: &Path, control: &Control) -> Result<Option<&'stati
     } else if prefix.starts_with(b"%PDF-") {
         pdf_extension(reader, length)
     } else if prefix.starts_with(b"7z\xbc\xaf\x27\x1c") {
-        archive_oracle(path, control, "-t7z", "7z")?.then_some("7z")
+        oracle(path, control, "-t7z", "7z")?.then_some("7z")
     } else if prefix.starts_with(b"Rar!\x1a\x07\0") {
-        archive_oracle(path, control, "-trar", "Rar")?.then_some("rar")
+        oracle(path, control, "-trar", "Rar")?.then_some("rar")
     } else if prefix.starts_with(b"Rar!\x1a\x07\x01\0") {
         (rar5_extra_fields_valid(&mut reader, length).unwrap_or(false)
-            && archive_oracle(path, control, "-trar5", "Rar5")?)
+            && oracle(path, control, "-trar5", "Rar5")?)
         .then_some("rar")
     } else if prefix.starts_with(b"RIFF") && &prefix[8..12] == b"WAVE" {
         valid_wav(&mut reader, length)
@@ -354,7 +362,30 @@ fn office_override_extension<R: Read + Seek>(
 // 成熟官方引擎只解析档案头；不做解压或全体 payload test。排除成员输出使捕获量
 // 不随文件数增长；不完整输出、超时、引擎不可用都不能授权改扩展名。
 fn archive_oracle(path: &Path, control: &Control, format: &str, expected: &str) -> Result<bool> {
-    let Ok(executable) = crate::engine_bundle::resolve_executable() else {
+    archive_oracle_with(
+        path,
+        control,
+        format,
+        expected,
+        crate::engine_bundle::resolve_executable,
+        crate::process::run_with_timeout_control_limit,
+    )
+}
+
+fn archive_oracle_with(
+    path: &Path,
+    control: &Control,
+    format: &str,
+    expected: &str,
+    resolve: impl FnOnce() -> Result<std::path::PathBuf>,
+    capture: impl FnOnce(
+        &mut Command,
+        Duration,
+        &Control,
+        usize,
+    ) -> Result<crate::process::CapturedOutput>,
+) -> Result<bool> {
+    let Ok(executable) = resolve() else {
         return Ok(false);
     };
     let source = if path.is_absolute() {
@@ -380,12 +411,7 @@ fn archive_oracle(path: &Path, control: &Control, format: &str, expected: &str) 
             "--",
         ])
         .arg(source.as_ref());
-    let Ok(output) = crate::process::run_with_timeout_control_limit(
-        &mut command,
-        Duration::from_secs(10),
-        control,
-        64 * 1024,
-    ) else {
+    let Ok(output) = capture(&mut command, Duration::from_secs(10), control, 64 * 1024) else {
         control.check_cancelled()?;
         return Ok(false);
     };
@@ -415,3 +441,7 @@ fn archive_oracle(path: &Path, control: &Control, format: &str, expected: &str) 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_flac;
+#[cfg(test)]
+mod tests_formats;

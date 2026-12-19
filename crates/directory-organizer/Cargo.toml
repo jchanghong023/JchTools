@@ -13,7 +13,6 @@ categories.workspace = true
 [features]
 default = []
 perf-tracing = ["jchtools-foundation/perf-tracing", "jchtools-file-core/perf-tracing"]
-test-hooks = ["jchtools-foundation/test-hooks", "jchtools-file-core/test-hooks"]
 
 [dependencies]
 jchtools-foundation = { workspace = true }
@@ -27,8 +26,11 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-jchtools-foundation = { workspace = true, features = ["test-hooks"] }
-jchtools-file-core = { workspace = true, features = ["test-hooks"] }
+jchtools-foundation = { workspace = true }
+jchtools-file-core = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true }
 
 [lints]
 workspace = true

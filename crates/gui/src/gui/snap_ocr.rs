@@ -1,75 +1,176 @@
 //! 截图 OCR 页：就绪/初始化流程、命名管道请求与热键映射接线（自 gui.rs 拆分）。
+use super::settings::AssetChecks;
+#[cfg(windows)]
+use super::BufReader;
 use super::{
     ensure_snap_supervisor, snap_ocr_assets, snap_send_command, wake_event_loop, AppWindow, Arc,
-    BufReader, ComponentHandle, Duration, Instant, Ordering, Rc, RefCell, Result, SnapCommand,
+    ComponentHandle, Duration, Instant, Ordering, Path, Rc, RefCell, Result, SnapCommand,
     SnapMessage, State,
 };
-use std::io::{BufRead, Write};
+#[cfg(all(test, not(windows)))]
+use std::io::BufReader;
+#[cfg(any(windows, test))]
+use std::io::{self, BufRead, Read, Write};
+use std::sync::atomic::AtomicBool;
 
 /// 已安装资产只在工作线程校验；打开工具页不会联网。
 pub(super) fn start_snap_readiness(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    drop(start_snap_readiness_job(ui, state, &SNAP_ASSETS));
+}
+
+fn start_snap_readiness_job(
+    ui: &AppWindow,
+    state: &RefCell<State>,
+    backend: &'static SnapAssetBackend,
+) -> Option<std::thread::JoinHandle<()>> {
+    let job = prepare_snap_readiness(ui, state)?;
+    Some(spawn_snap_assets_job(job, state, backend))
+}
+
+enum SnapAssetsJob {
+    Readiness {
+        generation: u64,
+        root: Option<Arc<Path>>,
+    },
+    Initialize {
+        generation: u64,
+        cancel: Arc<AtomicBool>,
+    },
+}
+
+impl SnapAssetsJob {
+    fn run(
+        self,
+        check: impl FnOnce(Option<&Path>) -> Result<(), String>,
+        initialize: impl FnOnce(&AtomicBool, &mut dyn FnMut(String)) -> Result<(), String>,
+        mut publish: impl FnMut(SnapMessage),
+    ) {
+        match self {
+            Self::Readiness { generation, root } => {
+                jchtools_foundation::perf_span!("gui_snap_readiness");
+                let result = check(root.as_deref());
+                #[cfg(feature = "perf-tracing")]
+                tracing::info!(
+                    target: "perf",
+                    event = "gui_snap_readiness_checked",
+                    generation,
+                    ok = result.is_ok(),
+                );
+                publish(SnapMessage::Readiness(generation, result));
+            }
+            Self::Initialize { generation, cancel } => {
+                let result = initialize(&cancel, &mut |progress| {
+                    publish(SnapMessage::Progress(generation, progress))
+                });
+                publish(snap_initialized(generation, &cancel, result));
+            }
+        }
+    }
+}
+
+struct SnapAssetBackend {
+    check_at: fn(&Path) -> Result<(), String>,
+    check_default: fn() -> Result<(), String>,
+    initialize: fn(&AtomicBool, &mut dyn FnMut(String)) -> Result<(), String>,
+    wake: fn(),
+}
+
+const SNAP_ASSETS: SnapAssetBackend = SnapAssetBackend {
+    check_at: snap_ocr_assets::readiness_at,
+    check_default: snap_ocr_assets::readiness,
+    initialize: |cancel, progress| snap_ocr_assets::initialize(cancel, progress),
+    wake: wake_event_loop,
+};
+
+fn spawn_snap_assets(job: SnapAssetsJob, state: &RefCell<State>) {
+    drop(spawn_snap_assets_job(job, state, &SNAP_ASSETS));
+}
+
+fn spawn_snap_assets_job(
+    job: SnapAssetsJob,
+    state: &RefCell<State>,
+    backend: &'static SnapAssetBackend,
+) -> std::thread::JoinHandle<()> {
+    let sender = state.borrow().snap_sender.clone();
+    #[cfg(feature = "perf-tracing")]
+    let readiness = matches!(&job, SnapAssetsJob::Readiness { .. });
+    #[cfg(feature = "perf-tracing")]
+    let parent = readiness.then(tracing::Span::current);
+    #[cfg(feature = "perf-tracing")]
+    let _dispatch = readiness.then(|| {
+        tracing::info_span!(
+            target: jchtools_foundation::perf::TARGET,
+            "gui_snap_readiness_dispatch"
+        )
+        .entered()
+    });
+    std::thread::spawn(move || {
+        #[cfg(feature = "perf-tracing")]
+        let _parent = parent.as_ref().map(tracing::Span::enter);
+        job.run(
+            |root| match root {
+                Some(root) => (backend.check_at)(root),
+                None => (backend.check_default)(),
+            },
+            backend.initialize,
+            |message| {
+                let _ = sender.send(message);
+                (backend.wake)();
+            },
+        );
+    })
+}
+
+fn prepare_snap_readiness(ui: &AppWindow, state: &RefCell<State>) -> Option<SnapAssetsJob> {
     if ui.get_snap_initializing()
         || ui.get_convert_initializing()
         || ui.get_convert_runtime_saving()
     {
-        return;
+        return None;
     }
-    let (generation, sender, root) = {
-        let mut state = state.borrow_mut();
-        if state.asset_checks.restoring() || state.asset_checks.snap_pending {
-            return;
-        }
-        state.asset_checks.snap_pending = true;
-        state.snap_generation = state.snap_generation.wrapping_add(1);
-        (
-            state.snap_generation,
-            state.snap_sender.clone(),
-            state.asset_checks.root.clone(),
-        )
+    let (generation, root) = {
+        let state = &mut *state.borrow_mut();
+        let generation = queue_snap_readiness(&mut state.asset_checks, &mut state.snap_generation)?;
+        (generation, state.asset_checks.root.clone())
     };
     ui.set_snap_ready(false);
     ui.set_snap_asset_status("正在离线校验已安装组件…".into());
     ui.set_snap_asset_detail("".into());
     ui.set_snap_error("".into());
-    #[cfg(feature = "perf-tracing")]
-    let parent = tracing::Span::current();
-    jchtools_foundation::perf_span!("gui_snap_readiness_dispatch");
-    std::thread::spawn(move || {
-        #[cfg(feature = "perf-tracing")]
-        let _parent = parent.enter();
-        jchtools_foundation::perf_span!("gui_snap_readiness");
-        let result = match root {
-            Some(root) => snap_ocr_assets::readiness_at(&root),
-            None => snap_ocr_assets::readiness(),
-        };
-        #[cfg(feature = "perf-tracing")]
-        tracing::info!(
-            target: "perf",
-            event = "gui_snap_readiness_checked",
-            generation,
-            ok = result.is_ok(),
-        );
-        let _ = sender.send(SnapMessage::Readiness(generation, result));
-        wake_event_loop();
-    });
+    Some(SnapAssetsJob::Readiness { generation, root })
 }
 
-fn start_snap_initialize(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+fn queue_snap_readiness(checks: &mut AssetChecks, generation: &mut u64) -> Option<u64> {
+    if checks.restoring() || checks.snap_pending {
+        return None;
+    }
+    checks.snap_pending = true;
+    *generation = generation.wrapping_add(1);
+    Some(*generation)
+}
+
+fn supersede_snap_readiness(checks: &mut AssetChecks, generation: &mut u64) -> u64 {
+    *generation = generation.wrapping_add(1);
+    checks.snap_pending = false;
+    *generation
+}
+
+fn prepare_snap_initialize(ui: &AppWindow, state: &RefCell<State>) -> Option<SnapAssetsJob> {
     if ui.get_snap_ready()
         || ui.get_snap_initializing()
         || ui.get_convert_initializing()
         || ui.get_convert_runtime_saving()
         || state.borrow().asset_checks.restoring()
     {
-        return;
+        return None;
     }
-    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (generation, sender) = {
-        let mut state = state.borrow_mut();
-        state.snap_generation = state.snap_generation.wrapping_add(1);
-        state.asset_checks.snap_pending = false;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let generation = {
+        let state = &mut *state.borrow_mut();
+        let generation =
+            supersede_snap_readiness(&mut state.asset_checks, &mut state.snap_generation);
         state.snap_init_cancel = Some(cancel.clone());
-        (state.snap_generation, state.snap_sender.clone())
+        generation
     };
     ui.set_snap_ready(false);
     ui.set_snap_initializing(true);
@@ -77,19 +178,20 @@ fn start_snap_initialize(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     ui.set_snap_asset_detail("".into());
     ui.set_snap_progress("正在准备组件…".into());
     ui.set_snap_asset_status("正在初始化可选组件…".into());
-    std::thread::spawn(move || {
-        let result = snap_ocr_assets::initialize(&cancel, |progress| {
-            let _ = sender.send(SnapMessage::Progress(generation, progress));
-            wake_event_loop();
-        });
-        let result = if cancel.load(Ordering::Acquire) {
-            Err("用户取消初始化".to_owned())
-        } else {
-            result
-        };
-        let _ = sender.send(SnapMessage::Initialized(generation, result));
-        wake_event_loop();
-    });
+    Some(SnapAssetsJob::Initialize { generation, cancel })
+}
+
+fn snap_initialized(
+    generation: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+    result: Result<(), String>,
+) -> SnapMessage {
+    let result = if cancel.load(Ordering::Acquire) {
+        Err("用户取消初始化".to_owned())
+    } else {
+        result
+    };
+    SnapMessage::Initialized(generation, result)
 }
 
 #[cfg(any(windows, test))]
@@ -115,9 +217,13 @@ pub(super) fn snap_pipe_request(request: &serde_json::Value) -> Result<serde_jso
 #[cfg(windows)]
 const SNAP_PIPE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 在指定命名管道上执行一次「单连接请求-响应」（C-1：读响应带 deadline，
-/// 服务挂起时按超时错误返回而不是永久阻塞）。生产用固定管道名与默认超时；
-/// 回归测试经管道名与超时参数注入，用本地服务端模拟挂起。
+#[cfg(any(windows, test))]
+const SNAP_PIPE_CONNECT_WINDOW: Duration = Duration::from_secs(2);
+
+#[cfg(any(windows, test))]
+type PipeResult = (Result<serde_json::Value, String>, Option<i32>);
+
+/// 在指定命名管道上执行一次读响应带 deadline 的单连接请求。
 #[cfg(windows)]
 pub(super) fn snap_pipe_request_on(
     pipe: &str,
@@ -133,7 +239,132 @@ fn snap_pipe_exchange(
     request: &serde_json::Value,
     read_timeout: Duration,
     authorize: impl FnOnce(u32) -> Result<(), String>,
-) -> (Result<serde_json::Value, String>, Option<i32>) {
+) -> PipeResult {
+    snap_pipe_exchange_with(
+        pipe,
+        request,
+        read_timeout,
+        || {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true);
+            connect_snap_pipe(|| options.open(pipe), Instant::now, std::thread::sleep)
+        },
+        authorize,
+        read_snap_pipe,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn connect_snap_pipe<T>(
+    mut open: impl FnMut() -> io::Result<T>,
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(Duration),
+) -> io::Result<T> {
+    let deadline = now() + SNAP_PIPE_CONNECT_WINDOW;
+    loop {
+        // 服务只有一个管道实例；响应写出后，给服务留出断开并重新接入的窗口。
+        let error = match open() {
+            Err(error) if error.raw_os_error() == Some(231) => error,
+            result => return result,
+        };
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Err(error);
+        }
+        wait(remaining.min(Duration::from_millis(10)));
+        if now() >= deadline {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+trait SnapPipe: Write {
+    type Reader: Read + Send + 'static;
+    fn server_pid(&self) -> u32;
+    fn clone_reader(&self) -> io::Result<Self::Reader>;
+    fn cancel_read(&self);
+}
+
+#[cfg(windows)]
+impl SnapPipe for std::fs::File {
+    type Reader = Self;
+
+    fn server_pid(&self) -> u32 {
+        use std::os::windows::io::AsRawHandle;
+        let mut pid = 0;
+        // SAFETY: 文件是有效连接句柄，pid 在同步查询期间有效。
+        let _ = unsafe {
+            windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(
+                self.as_raw_handle().cast(),
+                &raw mut pid,
+            )
+        };
+        pid
+    }
+
+    fn clone_reader(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn cancel_read(&self) {
+        cancel_pipe_io(self);
+    }
+}
+
+#[cfg(any(windows, test))]
+enum PipeRead {
+    NotStarted(io::Error),
+    Finished(io::Result<String>),
+    TimedOut,
+}
+
+#[cfg(any(windows, test))]
+fn read_snap_line(stream: impl Read) -> io::Result<String> {
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response)?;
+    Ok(response)
+}
+
+#[cfg(windows)]
+fn read_snap_pipe(stream: impl Read + Send + 'static, timeout: Duration) -> PipeRead {
+    read_snap_pipe_with(stream, timeout, jchtools_file_core::process::join_with_deadline)
+}
+
+#[cfg(any(windows, test))]
+fn read_snap_pipe_with(
+    stream: impl Read + Send + 'static,
+    timeout: Duration,
+    wait: impl FnOnce(
+        std::thread::JoinHandle<io::Result<String>>,
+        Duration,
+    ) -> Option<io::Result<String>>,
+) -> PipeRead {
+    let reader_span = tracing::Span::current();
+    let reader = std::thread::Builder::new()
+        .name("snap-pipe-read".into())
+        .spawn(move || {
+            let _entered = reader_span.enter();
+            read_snap_line(stream)
+        });
+    match reader {
+        Ok(reader) => match wait(reader, timeout) {
+            Some(result) => PipeRead::Finished(result),
+            None => PipeRead::TimedOut,
+        },
+        Err(error) => PipeRead::NotStarted(error),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn snap_pipe_exchange_with<P: SnapPipe>(
+    pipe: &str,
+    request: &serde_json::Value,
+    read_timeout: Duration,
+    connect: impl FnOnce() -> io::Result<P>,
+    authorize: impl FnOnce(u32) -> Result<(), String>,
+    receive: impl FnOnce(P::Reader, Duration) -> PipeRead,
+) -> PipeResult {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let span = jchtools_foundation::logging::operation_span_with_id(
         "snap_control_client",
@@ -168,7 +399,7 @@ fn snap_pipe_exchange(
             event = "snap_control_request_started",
             command,
             pipe,
-            connect_timeout_ms = 2000,
+            connect_timeout_ms = SNAP_PIPE_CONNECT_WINDOW.as_millis() as u64,
             read_timeout_ms = u64::try_from(read_timeout.as_millis()).unwrap_or(u64::MAX),
             "截图控制请求开始"
         );
@@ -177,7 +408,7 @@ fn snap_pipe_exchange(
             event = "snap_control_request_started",
             command,
             pipe,
-            connect_timeout_ms = 2000,
+            connect_timeout_ms = SNAP_PIPE_CONNECT_WINDOW.as_millis() as u64,
             read_timeout_ms = u64::try_from(read_timeout.as_millis()).unwrap_or(u64::MAX),
             "截图控制请求开始"
         );
@@ -192,34 +423,12 @@ fn snap_pipe_exchange(
         let mut io_error = |error: &std::io::Error| {
             io_failure = Some((error.kind(), error.raw_os_error()));
         };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut stream = loop {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(pipe)
-            {
-                Ok(stream) => break stream,
-                // 服务只有一个管道实例。前一条响应写出后，它还需断开客户端并
-                // 重新等待连接；立即发送下一条请求时应等待这个正常交接窗口。
-                Err(error) if error.raw_os_error() == Some(231) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => {
-                    connect_error_code = error.raw_os_error();
-                    io_error(&error);
-                    return Err(format!("无法连接截图服务：{error}"));
-                }
-            }
-        };
-        use std::os::windows::io::AsRawHandle;
-        // SAFETY: stream 是有效连接句柄，peer_pid 指针在同步查询期间有效。
-        let _ = unsafe {
-            windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(
-                stream.as_raw_handle().cast(),
-                &raw mut peer_pid,
-            )
-        };
+        let mut stream = connect().map_err(|error| {
+            connect_error_code = error.raw_os_error();
+            io_error(&error);
+            format!("无法连接截图服务：{error}")
+        })?;
+        peer_pid = stream.server_pid();
         stage = "authorize";
         authorize(peer_pid)?;
         stage = "encode";
@@ -248,35 +457,25 @@ fn snap_pipe_exchange(
             .inspect_err(&mut io_error)
             .map_err(|error| format!("刷新服务请求失败：{error}"))?;
         stage = "clone_connection";
-        // 读响应放入独立线程、主线程限时 join（jchtools_file_core::process::join_with_deadline）：
-        // 超时后取消原句柄上的未决读，让读线程以错误返回并退出（防线程泄漏）。
-        let mut read_stream = stream
-            .try_clone()
+        let read_stream = stream
+            .clone_reader()
             .inspect_err(&mut io_error)
             .map_err(|error| format!("复制服务连接失败：{error}"))?;
-        stage = "spawn_reader";
-        let reader_span = tracing::Span::current();
-        let reader = std::thread::Builder::new()
-            .name("snap-pipe-read".into())
-            .spawn(move || {
-                let _entered = reader_span.enter();
-                let mut response = String::new();
-                BufReader::new(&mut read_stream)
-                    .read_line(&mut response)
-                    .map(|_| response)
-            })
-            .inspect_err(&mut io_error)
-            .map_err(|error| format!("启动响应读取线程失败：{error}"))?;
         stage = "receive";
-        let response = match jchtools_file_core::process::join_with_deadline(reader, read_timeout) {
-            Some(Ok(response)) => response,
-            Some(Err(error)) => {
+        let response = match receive(read_stream, read_timeout) {
+            PipeRead::NotStarted(error) => {
+                stage = "spawn_reader";
+                io_error(&error);
+                return Err(format!("启动响应读取线程失败：{error}"));
+            }
+            PipeRead::Finished(Ok(response)) => response,
+            PipeRead::Finished(Err(error)) => {
                 io_error(&error);
                 return Err(format!("读取服务响应失败：{error}"));
             }
-            None => {
+            PipeRead::TimedOut => {
                 stage = "receive_timeout";
-                cancel_pipe_io(&stream);
+                stream.cancel_read();
                 return Err(format!(
                     "截图服务响应超时（{read_timeout:.1?} 未返回）；请在设置页重试后台连接"
                 ));
@@ -346,52 +545,83 @@ fn snap_pipe_exchange(
 pub(super) fn snap_update_request(
     command: &str,
 ) -> Result<Option<std::os::windows::io::OwnedHandle>, String> {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    let pipe = snap_ocr_assets::pipe_name()?;
+    snap_update_request_with(
+        command,
+        |request, authorize| snap_pipe_exchange(&pipe, request, SNAP_PIPE_READ_TIMEOUT, authorize),
+        identify_snap_worker,
+        || std::env::current_exe().and_then(std::fs::canonicalize),
+    )
+}
+
+#[cfg(windows)]
+fn identify_snap_worker(
+    pid: u32,
+) -> Result<(std::os::windows::io::OwnedHandle, std::path::PathBuf), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    let mut peer = None;
-    let mut other_install = false;
-    let (result, connect_error) = snap_pipe_exchange(
-        &snap_ocr_assets::pipe_name()?,
-        &serde_json::json!({"command": command}),
-        SNAP_PIPE_READ_TIMEOUT,
+    identify_snap_worker_with(
+        pid,
         |pid| {
             // SAFETY: 仅查询映像及等待已连接的管道进程，不继承句柄，不请求终止权限。
             let process =
                 unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x0010_0000, 0, pid) };
             if process.is_null() {
-                return Err("无法确认截图后台身份".into());
+                return None;
             }
             // SAFETY: 独占 OpenProcess 返回的句柄，作用域结束时 CloseHandle。
-            let process =
-                unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process.cast()) };
-            let mut image = vec![0_u16; 32_768];
-            let mut len = 32_768;
-            // SAFETY: 句柄在调用期间有效，image 的容量与 len 一致。
-            if unsafe {
+            Some(unsafe { OwnedHandle::from_raw_handle(process.cast()) })
+        },
+        |process, image, len| {
+            // SAFETY: 句柄在调用期间有效，image 的容量与传入 len 一致。
+            let queried = unsafe {
                 QueryFullProcessImageNameW(
                     process.as_raw_handle().cast(),
                     0,
                     image.as_mut_ptr(),
-                    &raw mut len,
+                    len,
                 )
-            } == 0
-            {
-                return Err("无法读取截图后台映像，未发送更新请求".into());
-            }
-            let image =
-                std::path::PathBuf::from(std::ffi::OsString::from_wide(&image[..len as usize]));
-            let worker = std::env::current_exe()
-                .and_then(std::fs::canonicalize)
-                .map_err(|error| format!("无法定位当前安装：{error}"))?
-                .with_file_name("snap-ocr-worker.exe");
-            let image = image
-                .canonicalize()
-                .map_err(|error| format!("无法核实截图后台路径：{error}"))?;
-            if image != worker {
+            };
+            queried != 0
+        },
+    )
+}
+
+#[cfg(windows)]
+fn identify_snap_worker_with<T>(
+    pid: u32,
+    open: impl FnOnce(u32) -> Option<T>,
+    query_image: impl FnOnce(&T, &mut [u16], &mut u32) -> bool,
+) -> Result<(T, std::path::PathBuf), String> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let process = open(pid).ok_or("无法确认截图后台身份")?;
+    let mut image = vec![0_u16; 32_768];
+    let mut len = image.len() as u32;
+    if !query_image(&process, &mut image, &mut len) {
+        return Err("无法读取截图后台映像，未发送更新请求".into());
+    }
+    let image = std::path::PathBuf::from(std::ffi::OsString::from_wide(&image[..len as usize]));
+    Ok((process, image))
+}
+
+#[cfg(any(windows, test))]
+fn snap_update_request_with<T>(
+    command: &str,
+    exchange: impl FnOnce(&serde_json::Value, &mut dyn FnMut(u32) -> Result<(), String>) -> PipeResult,
+    mut identify: impl FnMut(u32) -> Result<(T, std::path::PathBuf), String>,
+    mut resolve_main_exe: impl FnMut() -> io::Result<std::path::PathBuf>,
+) -> Result<Option<T>, String> {
+    let mut peer = None;
+    let mut other_install = false;
+    let (result, connect_error) = exchange(
+        &serde_json::json!({"command": command}),
+        &mut |pid| {
+            let (process, image) = identify(pid)?;
+            if !is_snap_worker_of_install(&image, &mut resolve_main_exe)? {
                 other_install = true;
                 return Err("截图后台不属于当前安装，未发送更新请求".into());
             }
@@ -399,6 +629,30 @@ pub(super) fn snap_update_request(
             Ok(())
         },
     );
+    snap_update_response(result, connect_error, other_install, peer)
+}
+
+#[cfg(any(windows, test))]
+fn is_snap_worker_of_install(
+    image: &std::path::Path,
+    resolve_main_exe: impl FnOnce() -> io::Result<std::path::PathBuf>,
+) -> Result<bool, String> {
+    let worker = resolve_main_exe()
+        .map_err(|error| format!("无法定位当前安装：{error}"))?
+        .with_file_name("snap-ocr-worker.exe");
+    let image = image
+        .canonicalize()
+        .map_err(|error| format!("无法核实截图后台路径：{error}"))?;
+    Ok(image == worker)
+}
+
+#[cfg(any(windows, test))]
+fn snap_update_response<T>(
+    result: Result<serde_json::Value, String>,
+    connect_error: Option<i32>,
+    other_install: bool,
+    peer: Option<T>,
+) -> Result<Option<T>, String> {
     if connect_error == Some(2) || other_install {
         return Ok(None);
     }
@@ -476,6 +730,39 @@ pub(super) fn normalize_recorded_primary_key(text: &str, shift: bool) -> Option<
             .find_map(|(symbol, base)| (*symbol == code).then_some(*base))
             .unwrap_or(code),
     )
+}
+
+fn recorded_hotkey(key: &str, control: bool, alt: bool, shift: bool, meta: bool) -> Option<String> {
+    if !(control || alt || shift || meta) {
+        return None;
+    }
+    let code = normalize_recorded_primary_key(key, shift)?;
+    let mut combination = String::with_capacity(24);
+    if control {
+        combination.push_str("Ctrl+");
+    }
+    if alt {
+        combination.push_str("Alt+");
+    }
+    if shift {
+        combination.push_str("Shift+");
+    }
+    if meta {
+        combination.push_str("Win+");
+    }
+    if code.is_ascii_alphanumeric() {
+        combination.push(code.to_ascii_uppercase());
+    } else if let Some(number) = (code as u32)
+        .checked_sub(char::from(slint::platform::Key::F1) as u32)
+        .filter(|number| *number < 24)
+    {
+        // 函数键编码从 F1 连续排列。
+        combination.push('F');
+        combination.push_str(&(number + 1).to_string());
+    } else {
+        combination.push_str(snap_named_hotkey(code)?);
+    }
+    Some(combination)
 }
 
 fn snap_named_hotkey(code: char) -> Option<&'static str> {
@@ -558,103 +845,161 @@ pub(super) fn format_copy_kb(bytes: usize) -> String {
     }
 }
 
+fn snap_settings_request(
+    screen: i32,
+    hotkey: &str,
+    hotkey_draft: &str,
+    autostart: bool,
+    autostart_draft: bool,
+) -> serde_json::Value {
+    // 两个页面分别编辑一个字段；另一个字段保留已生效的值。
+    serde_json::json!({
+        "command": "save-settings",
+        "hotkey": if screen == 7 { hotkey } else { hotkey_draft },
+        "autostart": if screen == 6 { autostart } else { autostart_draft },
+    })
+}
+
+fn snap_copy_settings_request(
+    hotkey_draft: &str,
+    size_kb: &str,
+) -> Result<serde_json::Value, String> {
+    let max_image_bytes = parse_copy_kb(size_kb)?;
+    Ok(serde_json::json!({
+        "command": "save-copy-settings",
+        "copy_hotkey": hotkey_draft,
+        "max_image_bytes": max_image_bytes,
+    }))
+}
+
+fn snap_asset_action(ui: &AppWindow, state: &RefCell<State>) -> Option<SnapAssetsJob> {
+    if state.borrow().asset_checks.restoring() {
+        state.borrow_mut().asset_checks.snap_action_pending = true;
+        ui.set_snap_asset_status("正在恢复设置，完成后检查组件…".into());
+        None
+    } else if ui.get_snap_ready() {
+        prepare_snap_readiness(ui, state)
+    } else {
+        prepare_snap_initialize(ui, state)
+    }
+}
+
+fn cancel_snap_initialization(ui: Option<&AppWindow>, state: &RefCell<State>) {
+    // 即使窗口已关闭，仍须令外部初始化尽快停止。
+    if let Some(cancel) = &state.borrow().snap_init_cancel {
+        cancel.store(true, Ordering::Release);
+    }
+    if let Some(ui) = ui {
+        ui.set_snap_asset_status("正在取消初始化…".into());
+    }
+}
+
+fn snap_connect(ui: &AppWindow, migrating: bool) -> bool {
+    ui.set_snap_request_pending(true);
+    if migrating {
+        ui.set_snap_service_status("等待运行目录迁移结束后连接截图服务…".into());
+        false
+    } else {
+        ui.set_snap_service_status("正在连接截图服务…".into());
+        true
+    }
+}
+
+fn apply_recorded_hotkey(
+    ui: &AppWindow,
+    key: &str,
+    control: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) {
+    let Some(combination) = recorded_hotkey(key, control, alt, shift, meta) else {
+        return;
+    };
+    if ui.get_snap_copy_recording() {
+        ui.set_snap_copy_hotkey_draft(combination.into());
+        ui.set_snap_copy_recording(false);
+        ui.set_snap_copy_settings_error("".into());
+    } else {
+        ui.set_snap_hotkey_draft(combination.into());
+        ui.set_snap_recording(false);
+    }
+    ui.set_snap_error("".into());
+}
+
+fn prepare_snap_settings(ui: &AppWindow) -> serde_json::Value {
+    ui.set_snap_request_pending(true);
+    snap_settings_request(
+        ui.get_screen(),
+        ui.get_snap_hotkey().as_str(),
+        ui.get_snap_hotkey_draft().as_str(),
+        ui.get_snap_autostart(),
+        ui.get_snap_autostart_draft(),
+    )
+}
+
+fn prepare_snap_copy_settings(ui: &AppWindow) -> Option<serde_json::Value> {
+    let request = match snap_copy_settings_request(
+        ui.get_snap_copy_hotkey_draft().as_str(),
+        ui.get_snap_max_image_kb_draft().as_str(),
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            ui.set_snap_copy_settings_error(error.into());
+            return None;
+        }
+    };
+    ui.set_snap_copy_settings_error("".into());
+    ui.set_snap_copy_saving(true);
+    ui.set_snap_copy_confirming(false);
+    ui.set_snap_request_pending(true);
+    Some(request)
+}
+
 pub(super) fn wire_snap_ocr(ui: &AppWindow, state: &Rc<RefCell<State>>) {
+    wire_snap_ocr_with(ui, state, spawn_snap_assets);
+}
+
+fn wire_snap_ocr_with(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    start_assets: impl Fn(SnapAssetsJob, &RefCell<State>) + 'static,
+) {
     let weak = ui.as_weak();
     let state_init = state.clone();
     ui.on_snap_initialize(move || {
         if let Some(ui) = weak.upgrade() {
-            if state_init.borrow().asset_checks.restoring() {
-                state_init.borrow_mut().asset_checks.snap_action_pending = true;
-                ui.set_snap_asset_status("正在恢复设置，完成后检查组件…".into());
-            } else if ui.get_snap_ready() {
-                start_snap_readiness(&ui, &state_init);
-            } else {
-                start_snap_initialize(&ui, &state_init);
+            if let Some(job) = snap_asset_action(&ui, &state_init) {
+                start_assets(job, &state_init);
             }
         }
     });
     let weak = ui.as_weak();
     let state_cancel = state.clone();
     ui.on_snap_cancel_initialize(move || {
-        if let Some(cancel) = &state_cancel.borrow().snap_init_cancel {
-            cancel.store(true, Ordering::Release);
-        }
-        if let Some(ui) = weak.upgrade() {
-            ui.set_snap_asset_status("正在取消初始化…".into());
-        }
+        cancel_snap_initialization(weak.upgrade().as_ref(), &state_cancel);
     });
     let weak = ui.as_weak();
     let state_connect = state.clone();
     ui.on_snap_connect(move || {
         if let Some(ui) = weak.upgrade() {
-            ui.set_snap_request_pending(true);
-            if state_connect.borrow().asset_checks.migration_pending() {
-                ui.set_snap_service_status("等待运行目录迁移结束后连接截图服务…".into());
-                return;
+            if snap_connect(&ui, state_connect.borrow().asset_checks.migration_pending()) {
+                ensure_snap_supervisor(&state_connect);
             }
-            ui.set_snap_service_status("正在连接截图服务…".into());
-            ensure_snap_supervisor(&state_connect);
         }
     });
     let weak = ui.as_weak();
     ui.on_snap_record_key(move |key, control, alt, shift, meta| {
         let Some(ui) = weak.upgrade() else { return };
-        if !(control || alt || shift || meta) {
-            return;
-        }
-        let Some(code) = normalize_recorded_primary_key(&key, shift) else {
-            return;
-        };
-        let mut combination = String::with_capacity(24);
-        if control {
-            combination.push_str("Ctrl+");
-        }
-        if alt {
-            combination.push_str("Alt+");
-        }
-        if shift {
-            combination.push_str("Shift+");
-        }
-        if meta {
-            combination.push_str("Win+");
-        }
-        if code.is_ascii_alphanumeric() {
-            combination.push(code.to_ascii_uppercase());
-        } else if let Some(number) = (code as u32)
-            .checked_sub(char::from(slint::platform::Key::F1) as u32)
-            .filter(|number| *number < 24)
-        {
-            // number ∈ 1..=24：直接按十进制拼出 F1–F24。
-            let number = number + 1;
-            combination.push('F');
-            combination.push_str(&number.to_string());
-        } else if let Some(name) = snap_named_hotkey(code) {
-            combination.push_str(name);
-        } else {
-            return;
-        }
-        if ui.get_snap_copy_recording() {
-            ui.set_snap_copy_hotkey_draft(combination.into());
-            ui.set_snap_copy_recording(false);
-            ui.set_snap_copy_settings_error("".into());
-        } else {
-            ui.set_snap_hotkey_draft(combination.into());
-            ui.set_snap_recording(false);
-        }
-        ui.set_snap_error("".into());
+        apply_recorded_hotkey(&ui, key.as_str(), control, alt, shift, meta);
     });
     let weak = ui.as_weak();
     let state_save = state.clone();
     ui.on_snap_save_settings(move || {
         if let Some(ui) = weak.upgrade() {
-            ui.set_snap_request_pending(true);
             snap_send_command(
                 &state_save,
-                SnapCommand::Request(serde_json::json!({
-                    "command": "save-settings",
-                    "hotkey": if ui.get_screen() == 7 { ui.get_snap_hotkey() } else { ui.get_snap_hotkey_draft() }.as_str(),
-                    "autostart": if ui.get_screen() == 6 { ui.get_snap_autostart() } else { ui.get_snap_autostart_draft() },
-                })),
+                SnapCommand::Request(prepare_snap_settings(&ui)),
             );
         }
     });
@@ -662,25 +1007,9 @@ pub(super) fn wire_snap_ocr(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     let state_copy_save = state.clone();
     ui.on_snap_save_copy_settings(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let max_image_bytes = match parse_copy_kb(ui.get_snap_max_image_kb_draft().as_str()) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                ui.set_snap_copy_settings_error(error.into());
-                return;
-            }
-        };
-        ui.set_snap_copy_settings_error("".into());
-        ui.set_snap_copy_saving(true);
-        ui.set_snap_copy_confirming(false);
-        ui.set_snap_request_pending(true);
-        snap_send_command(
-            &state_copy_save,
-            SnapCommand::Request(serde_json::json!({
-                "command": "save-copy-settings",
-                "copy_hotkey": ui.get_snap_copy_hotkey_draft().as_str(),
-                "max_image_bytes": max_image_bytes,
-            })),
-        );
+        if let Some(request) = prepare_snap_copy_settings(&ui) {
+            snap_send_command(&state_copy_save, SnapCommand::Request(request));
+        }
     });
     let weak = ui.as_weak();
     ui.on_snap_draft_autostart(move |enabled| {
@@ -710,4 +1039,878 @@ pub(super) fn wire_snap_ocr(ui: &AppWindow, state: &Rc<RefCell<State>>) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{control, model_fixture::model, ui_pump::UiPump, EventSender};
+    use super::*;
+    use serde_json::{json, Value};
+    use std::cell::Cell;
+    use std::io::Cursor;
+    use std::sync::mpsc::{self, Receiver};
+
+    struct SnapFixture {
+        ui: AppWindow,
+        state: Rc<RefCell<State>>,
+        pump: UiPump,
+        requests: Receiver<SnapCommand>,
+        assets: Receiver<SnapAssetsJob>,
+    }
+
+    impl SnapFixture {
+        fn new() -> Self {
+            let ui = model();
+            let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+            let (commands, requests) = mpsc::channel();
+            state.borrow_mut().snap_commands = Some(commands);
+            let (start_assets, assets) = mpsc::channel();
+            wire_snap_ocr_with(&ui, &state, move |job, _| start_assets.send(job).unwrap());
+            let (out, input) = control::event_channel();
+            let pump = UiPump::new(input, state.clone(), EventSender::new(out));
+            Self {
+                ui,
+                state,
+                pump,
+                requests,
+                assets,
+            }
+        }
+
+        fn apply(&self, message: SnapMessage) {
+            self.state.borrow().snap_sender.send(message).unwrap();
+            self.pump.apply_snap_messages(&self.ui);
+        }
+
+        fn request(&self) -> Value {
+            let SnapCommand::Request(request) = self.requests.try_recv().unwrap() else {
+                panic!("预期截图控制请求");
+            };
+            request
+        }
+    }
+
+    #[test]
+    fn snapshot_restoration_defers_installation_and_service_connection() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        fixture.state.borrow_mut().asset_checks = AssetChecks::startup_pending();
+
+        ui.invoke_snap_initialize();
+        assert!(fixture.state.borrow().asset_checks.snap_action_pending);
+        assert!(ui.get_snap_asset_status().contains("正在恢复设置"));
+        assert!(!ui.get_snap_initializing());
+        assert!(fixture.assets.try_recv().is_err());
+        assert!(prepare_snap_readiness(ui, &fixture.state).is_none());
+        assert!(prepare_snap_initialize(ui, &fixture.state).is_none());
+
+        ui.invoke_snap_connect();
+        assert!(ui.get_snap_request_pending());
+        assert!(ui
+            .get_snap_service_status()
+            .contains("等待运行目录迁移结束"));
+        assert!(fixture.requests.try_recv().is_err());
+
+        fixture.state.borrow_mut().asset_checks = AssetChecks::default();
+        ui.invoke_snap_connect();
+        assert_eq!(ui.get_snap_service_status(), "正在连接截图服务…");
+        assert!(matches!(
+            fixture.requests.try_recv(),
+            Ok(SnapCommand::Ensure)
+        ));
+        fixture.apply(SnapMessage::Service(Err("后台连接失败".into()), true));
+        assert!(!ui.get_snap_request_pending());
+        assert!(!ui.get_snap_connected());
+        assert_eq!(ui.get_snap_error(), "后台连接失败");
+    }
+
+    #[test]
+    fn ready_assets_recheck_offline_without_reinstall_and_coalesce_refreshes() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_ready(true);
+        ui.set_snap_asset_detail("上次校验详情".into());
+        ui.set_snap_error("上次错误".into());
+        ui.set_convert_runtime_saving(true);
+        ui.invoke_snap_initialize();
+        assert!(fixture.assets.try_recv().is_err());
+        assert!(ui.get_snap_ready());
+
+        static LOCAL_ASSETS: SnapAssetBackend = SnapAssetBackend {
+            // readiness_at 首先检查用户资产根；这里只实际校验隔离目录的截图成员。
+            check_at: |root| jchtools_xberg::xberg_runtime::validate_assets(root, "snapshot"),
+            check_default: || panic!("已恢复的目录不能回退到用户资产根"),
+            initialize: |_, _| panic!("已安装资产只准离线校验"),
+            wake: || (),
+        };
+        ui.set_convert_runtime_saving(false);
+        let empty_runtime = tempfile::tempdir().unwrap();
+        fixture.state.borrow_mut().asset_checks.root = Some(Arc::from(empty_runtime.path()));
+        start_snap_readiness_job(ui, &fixture.state, &LOCAL_ASSETS)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!ui.get_snap_ready());
+        assert!(!ui.get_snap_initializing());
+        assert!(ui.get_snap_asset_status().contains("离线校验"));
+        assert!(ui.get_snap_error().is_empty() && ui.get_snap_asset_detail().is_empty());
+        assert!(start_snap_readiness_job(ui, &fixture.state, &LOCAL_ASSETS).is_none());
+        fixture.pump.apply_snap_messages(ui);
+        assert!(!ui.get_snap_ready());
+        assert!(!ui.get_snap_initializing());
+        let detail = ui.get_snap_asset_detail();
+        assert!(detail.contains("缺失"));
+        assert!(detail.contains(&empty_runtime.path().display().to_string()));
+    }
+
+    #[test]
+    fn installation_reports_progress_then_cancellation_despite_external_success() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        static STARTUP_ASSETS: SnapAssetBackend = SnapAssetBackend {
+            check_at: |_| panic!("尚未恢复任何显式目录"),
+            check_default: || Ok(()),
+            initialize: |_, _| panic!("就绪检查不得安装"),
+            wake: || (),
+        };
+        start_snap_readiness_job(ui, &fixture.state, &STARTUP_ASSETS)
+            .unwrap()
+            .join()
+            .unwrap();
+
+        ui.set_convert_initializing(true);
+        ui.invoke_snap_initialize();
+        assert!(!ui.get_snap_initializing() && fixture.assets.try_recv().is_err());
+        ui.set_convert_initializing(false);
+        ui.invoke_snap_initialize();
+        let job = fixture.assets.try_recv().unwrap();
+        assert!(ui.get_snap_initializing());
+        assert!(ui.get_snap_progress().contains("正在准备组件"));
+        ui.invoke_snap_initialize();
+        assert!(fixture.assets.try_recv().is_err());
+
+        fixture.pump.apply_snap_messages(ui);
+        assert!(!ui.get_snap_ready() && ui.get_snap_initializing());
+        job.run(
+            |_| panic!("主动初始化不走离线检查"),
+            |cancel, progress| {
+                progress("正在核对资产".into());
+                assert_eq!(ui.get_snap_progress(), "正在核对资产");
+                ui.invoke_snap_cancel_initialize();
+                assert!(ui.get_snap_asset_status().contains("正在取消初始化"));
+                assert!(cancel.load(Ordering::Acquire));
+                Ok(())
+            },
+            |message| fixture.apply(message),
+        );
+        assert!(!ui.get_snap_initializing() && !ui.get_snap_ready());
+        assert!(ui.get_snap_asset_status().contains("初始化已取消"));
+        assert!(ui.get_snap_error().is_empty());
+        ui.invoke_snap_initialize();
+        let retry = fixture.assets.try_recv().unwrap();
+        static RETRY_ASSETS: SnapAssetBackend = SnapAssetBackend {
+            check_at: |_| panic!("主动初始化不走离线检查"),
+            check_default: || panic!("主动初始化不走离线检查"),
+            initialize: |cancel, progress| {
+                assert!(!cancel.load(Ordering::Acquire));
+                progress("正在复核".into());
+                Err("组件校验失败".into())
+            },
+            wake: || (),
+        };
+        spawn_snap_assets_job(retry, &fixture.state, &RETRY_ASSETS)
+            .join()
+            .unwrap();
+        fixture.pump.apply_snap_messages(ui);
+        assert!(!ui.get_snap_initializing());
+        assert_eq!(ui.get_snap_error(), "组件校验失败");
+    }
+
+    #[test]
+    fn recording_a_copy_hotkey_does_not_overwrite_the_capture_hotkey() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_hotkey_draft("Alt+C".into());
+        ui.set_snap_copy_hotkey_draft("Alt+P".into());
+        ui.set_snap_copy_recording(true);
+        ui.set_snap_copy_settings_error("原来的参数错误".into());
+        ui.invoke_snap_record_key("输入法".into(), true, false, false, false);
+        assert!(ui.get_snap_copy_recording());
+        assert_eq!(ui.get_snap_copy_hotkey_draft(), "Alt+P");
+        ui.invoke_snap_record_key("&".into(), true, false, true, false);
+        assert!(!ui.get_snap_copy_recording());
+        assert_eq!(ui.get_snap_copy_hotkey_draft(), "Ctrl+Shift+7");
+        assert_eq!(ui.get_snap_hotkey_draft(), "Alt+C");
+        assert!(ui.get_snap_copy_settings_error().is_empty());
+
+        ui.set_snap_recording(true);
+        ui.set_snap_error("旧错误".into());
+        ui.invoke_snap_record_key("q".into(), true, true, false, false);
+        assert!(!ui.get_snap_recording());
+        assert_eq!(ui.get_snap_hotkey_draft(), "Ctrl+Alt+Q");
+        assert_eq!(ui.get_snap_copy_hotkey_draft(), "Ctrl+Shift+7");
+        assert!(ui.get_snap_error().is_empty());
+    }
+
+    #[test]
+    fn rejected_copy_limit_leaves_confirmation_open_until_save_begins() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_copy_confirming(true);
+        ui.set_snap_max_image_kb_draft("0.0001".into());
+        ui.invoke_snap_save_copy_settings();
+        assert!(ui.get_snap_copy_confirming());
+        assert!(!ui.get_snap_request_pending() && !ui.get_snap_copy_saving());
+        assert!(ui.get_snap_copy_settings_error().contains("整数个字节"));
+        assert!(fixture.requests.try_recv().is_err());
+
+        ui.set_snap_max_image_kb_draft("0.001".into());
+        ui.set_snap_copy_hotkey_draft("Ctrl+P".into());
+        ui.invoke_snap_save_copy_settings();
+        assert_eq!(fixture.request(), json!({
+            "command": "save-copy-settings", "max_image_bytes": 1, "copy_hotkey": "Ctrl+P",
+        }));
+        assert!(!ui.get_snap_copy_confirming());
+        assert!(ui.get_snap_request_pending() && ui.get_snap_copy_saving());
+        assert!(ui.get_snap_copy_settings_error().is_empty());
+        fixture.apply(SnapMessage::Service(
+            Ok(json!({"ok": false, "copy_settings_error": "热键已被占用"})),
+            true,
+        ));
+        assert!(!ui.get_snap_request_pending() && !ui.get_snap_copy_saving());
+        assert_eq!(ui.get_snap_copy_settings_error(), "热键已被占用");
+        assert_eq!(ui.get_snap_copy_hotkey_draft(), "Ctrl+P");
+        assert_eq!(ui.get_snap_max_image_kb_draft(), "0.001");
+    }
+
+    #[test]
+    fn saving_settings_never_commits_the_other_pages_stale_draft() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_hotkey("Alt+C".into());
+        ui.set_snap_hotkey_draft("Ctrl+C".into());
+        ui.set_snap_autostart(false);
+        ui.invoke_snap_draft_autostart(true);
+        assert!(!ui.get_snap_autostart());
+
+        ui.set_screen(6);
+        ui.invoke_snap_save_settings();
+        assert!(ui.get_snap_request_pending());
+        assert_eq!(fixture.request(), json!({
+            "command": "save-settings", "hotkey": "Ctrl+C", "autostart": false,
+        }));
+        fixture.apply(SnapMessage::Service(
+            Ok(json!({"ok": false, "error": "热键已被占用"})),
+            true,
+        ));
+        assert!(!ui.get_snap_request_pending());
+        assert_eq!(ui.get_snap_hotkey(), "Alt+C");
+        assert_eq!(ui.get_snap_hotkey_draft(), "Ctrl+C");
+
+        ui.set_screen(7);
+        ui.invoke_snap_save_settings();
+        assert_eq!(fixture.request(), json!({
+            "command": "save-settings", "hotkey": "Alt+C", "autostart": true,
+        }));
+    }
+
+    #[test]
+    fn failed_model_retry_reenables_the_control_without_reconnecting() {
+        let fixture = SnapFixture::new();
+        let ui = &fixture.ui;
+        ui.set_snap_connected(true);
+        ui.set_snap_model("failed".into());
+        ui.invoke_snap_retry_load();
+        assert!(ui.get_snap_request_pending());
+        assert_eq!(fixture.request(), json!({"command": "retry-load"}));
+
+        fixture.apply(SnapMessage::Service(
+            Ok(json!({"ok": false, "error": "模型文件损坏"})),
+            true,
+        ));
+        assert!(!ui.get_snap_request_pending());
+        assert!(ui.get_snap_connected());
+        assert_eq!(ui.get_snap_model(), "failed");
+        assert_eq!(ui.get_snap_error(), "模型文件损坏");
+        ui.invoke_snap_retry_load();
+        assert!(ui.get_snap_request_pending());
+        fixture.request();
+    }
+
+    #[test]
+    fn records_modifier_order_named_keys_and_shifted_digits() {
+        use slint::platform::Key;
+        for (key, expected) in [
+            (Key::F1, "Ctrl+F1"),
+            (Key::LeftArrow, "Ctrl+Left"),
+            (Key::Delete, "Ctrl+Delete"),
+        ] {
+            assert_eq!(
+                recorded_hotkey(&char::from(key).to_string(), true, false, false, false).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            recorded_hotkey("&", true, true, true, true).as_deref(),
+            Some("Ctrl+Alt+Shift+Win+7")
+        );
+        assert_eq!(
+            recorded_hotkey("b", false, true, false, false).as_deref(),
+            Some("Alt+B")
+        );
+        for (key, control) in [
+            ("b", false),
+            ("", true),
+            ("文本", true),
+            ("中", true),
+            ("&", true),
+        ] {
+            assert_eq!(recorded_hotkey(key, control, false, false, false), None);
+        }
+    }
+
+    #[test]
+    fn initial_restore_blocks_readiness_and_installation_invalidates_an_inflight_check() {
+        let mut generation = 0;
+        assert_eq!(
+            queue_snap_readiness(&mut AssetChecks::startup_pending(), &mut generation),
+            None
+        );
+        let mut checks = AssetChecks::default();
+        let first = queue_snap_readiness(&mut checks, &mut generation).unwrap();
+        assert_eq!(queue_snap_readiness(&mut checks, &mut generation), None);
+        assert_eq!(generation, first);
+        let installing = supersede_snap_readiness(&mut checks, &mut generation);
+        assert_ne!(first, installing);
+        let fresh = queue_snap_readiness(&mut checks, &mut generation).unwrap();
+        assert_ne!(fresh, installing);
+    }
+
+    #[test]
+    fn cancelling_initialization_wins_even_if_assets_are_already_ready() {
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            snap_initialized(4, &cancel, Ok(())),
+            SnapMessage::Initialized(4, Ok(()))
+        ));
+        assert!(
+            matches!(snap_initialized(5, &cancel, Err("校验失败".into())),
+            SnapMessage::Initialized(5, Err(reason)) if reason == "校验失败")
+        );
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(snap_initialized(6, &cancel, Ok(())),
+            SnapMessage::Initialized(6, Err(reason)) if reason == "用户取消初始化"));
+    }
+
+    #[test]
+    fn busy_connection_does_not_reopen_after_its_retry_window() {
+        let started = Instant::now();
+        let clock = Cell::new(started);
+        let attempts = Cell::new(0);
+        let result = connect_snap_pipe(
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    clock.set(started + Duration::from_millis(1_995));
+                    Err(io::Error::from_raw_os_error(231))
+                } else {
+                    Ok("late connection")
+                }
+            },
+            || clock.get(),
+            |delay| clock.set(clock.get() + delay),
+        );
+
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(231));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn copy_limit_round_trips_maximum_without_accepting_the_next_byte() {
+        assert_eq!(parse_copy_kb(&format_copy_kb(usize::MAX)), Ok(usize::MAX));
+        let whole = usize::MAX / 1000;
+        let bytes = usize::MAX % 1000 + 1;
+        let next = format!("{}.{:03}", whole + bytes / 1000, bytes % 1000);
+        assert!(parse_copy_kb(&next).unwrap_err().contains("超出支持范围"));
+
+        let decimal = format!("{}0", usize::MAX);
+        assert!(parse_copy_kb(&decimal).unwrap_err().contains("超出支持范围"));
+    }
+
+    struct MemoryPipe<'a> {
+        writes: &'a RefCell<Vec<u8>>,
+        cancelled: &'a Cell<bool>,
+        response: &'static [u8],
+        fail_at: Option<&'static str>,
+    }
+
+    impl Write for MemoryPipe<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_at == Some("write") {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.writes.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_at == Some("flush") {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl SnapPipe for MemoryPipe<'_> {
+        type Reader = Cursor<&'static [u8]>;
+
+        fn server_pid(&self) -> u32 {
+            48
+        }
+
+        fn clone_reader(&self) -> io::Result<Self::Reader> {
+            if self.fail_at == Some("clone") {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(Cursor::new(self.response))
+        }
+
+        fn cancel_read(&self) {
+            self.cancelled.set(true);
+        }
+    }
+
+    #[test]
+    fn pipe_retries_only_busy_within_the_connection_window() {
+        let outcomes =
+            RefCell::new([Err(io::Error::from_raw_os_error(231)), Ok("连接")].into_iter());
+        let started = Instant::now();
+        assert_eq!(
+            connect_snap_pipe(
+                || outcomes.borrow_mut().next().unwrap(),
+                || started,
+                |_| (),
+            )
+            .unwrap(),
+            "连接"
+        );
+        let clock = Cell::new(started);
+        let error = connect_snap_pipe(
+            || {
+                clock.set(started + Duration::from_secs(2));
+                Err::<(), _>(io::Error::from_raw_os_error(231))
+            },
+            || clock.get(),
+            |_| panic!("过期后不得继续等待"),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(231));
+        let attempts = Cell::new(0);
+        let error = connect_snap_pipe(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err::<(), _>(io::Error::from_raw_os_error(5))
+            },
+            || started,
+            |_| panic!("权限错误不得重试"),
+        )
+        .unwrap_err();
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(error.raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn pipe_does_not_send_to_unauthorized_peer_and_frames_only_one_request() {
+        let writes = RefCell::new(Vec::new());
+        let cancelled = Cell::new(false);
+        let connect = || {
+            Ok(MemoryPipe {
+                writes: &writes,
+                cancelled: &cancelled,
+                response: b"{\"ok\":true}\nsecond line\n",
+                fail_at: None,
+            })
+        };
+        let request = serde_json::json!({ "command": "save-settings", "hotkey": "Ctrl+8", "autostart": false });
+        let (result, _) = snap_pipe_exchange_with(
+            "memory",
+            &request,
+            Duration::ZERO,
+            connect,
+            |pid| Err(format!("不属于当前安装：{pid}")),
+            |reader, _| PipeRead::Finished(read_snap_line(reader)),
+        );
+        assert_eq!(result.unwrap_err(), "不属于当前安装：48");
+        assert!(writes.borrow().is_empty());
+
+        for request in [request, serde_json::json!({}), serde_json::json!([1, 2])] {
+            writes.borrow_mut().clear();
+            let (result, _) = snap_pipe_exchange_with(
+                "memory",
+                &request,
+                Duration::ZERO,
+                connect,
+                |_| Ok(()),
+                |reader, timeout| {
+                    read_snap_pipe_with(reader, timeout, |thread, _| Some(thread.join().unwrap()))
+                },
+            );
+            assert_eq!(result.unwrap(), serde_json::json!({"ok": true}));
+            let written = writes.borrow();
+            assert_eq!(written.last(), Some(&b'\n'));
+            assert_eq!(written.iter().filter(|byte| **byte == b'\n').count(), 1);
+            let mut sent: serde_json::Value = serde_json::from_slice(&written).unwrap();
+            if let Some(fields) = sent.as_object_mut() {
+                assert!(fields
+                    .remove("diagnostic_id")
+                    .unwrap()
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()));
+            }
+            assert_eq!(sent, request);
+        }
+        assert!(!cancelled.get());
+    }
+
+    #[test]
+    fn pipe_distinguishes_missing_service_protocol_errors_and_timeout() {
+        let writes = RefCell::new(Vec::new());
+        let cancelled = Cell::new(false);
+        let request = serde_json::json!({"command": "ping"});
+        let (result, code) = snap_pipe_exchange_with::<MemoryPipe<'_>>(
+            "memory",
+            &request,
+            Duration::ZERO,
+            || Err(io::Error::from_raw_os_error(2)),
+            |_| Ok(()),
+            |reader, _| PipeRead::Finished(read_snap_line(reader)),
+        );
+        assert_eq!(code, Some(2));
+        assert!(result.unwrap_err().contains("无法连接截图服务"));
+
+        let request = serde_json::json!({"command": "get-state"});
+        for (response, fail_at, expected) in [
+            (b"".as_slice(), Some("write"), "发送服务请求失败"),
+            (b"".as_slice(), Some("flush"), "刷新服务请求失败"),
+            (b"".as_slice(), Some("clone"), "复制服务连接失败"),
+            (b"\xff\n".as_slice(), None, "读取服务响应失败"),
+            (b"".as_slice(), Some("spawn"), "启动响应读取线程失败"),
+            (b"".as_slice(), None, "截图服务未返回响应"),
+            (b"{incomplete\n".as_slice(), None, "截图服务响应格式错误"),
+            (b"{}\n".as_slice(), Some("timeout"), "截图服务响应超时"),
+        ] {
+            let late_reader = RefCell::new(None);
+            let (result, code) = snap_pipe_exchange_with(
+                "memory",
+                &request,
+                Duration::ZERO,
+                || {
+                    Ok(MemoryPipe {
+                        writes: &writes,
+                        cancelled: &cancelled,
+                        response,
+                        fail_at,
+                    })
+                },
+                |_| Ok(()),
+                |reader, timeout| match fail_at {
+                    Some("spawn") => PipeRead::NotStarted(io::ErrorKind::WouldBlock.into()),
+                    _ => read_snap_pipe_with(reader, timeout, |thread, _| {
+                        if fail_at == Some("timeout") {
+                            late_reader.replace(Some(thread));
+                            None
+                        } else {
+                            Some(thread.join().unwrap())
+                        }
+                    }),
+                },
+            );
+            if let Some(thread) = late_reader.into_inner() {
+                assert_eq!(thread.join().unwrap().unwrap(), "{}\n");
+            }
+            assert_eq!(code, None);
+            assert!(result.unwrap_err().starts_with(expected), "{expected}");
+            assert_eq!(cancelled.replace(false), fail_at == Some("timeout"));
+        }
+        let (ok, _) = snap_pipe_exchange_with(
+            "memory",
+            &request,
+            Duration::ZERO,
+            || {
+                Ok(MemoryPipe {
+                    writes: &writes,
+                    cancelled: &cancelled,
+                    response: b"{\"ok\":true,\"ready\":false}\n",
+                    fail_at: None,
+                })
+            },
+            |_| Ok(()),
+            |reader, _| PipeRead::Finished(read_snap_line(reader)),
+        );
+        assert_eq!(ok.unwrap()["ready"], false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_sends_only_to_its_installation_and_retains_the_authorized_handle() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let current = tempfile::tempdir().unwrap();
+        let sibling = tempfile::tempdir().unwrap();
+        let install = current.path().join("当前安装");
+        std::fs::create_dir(&install).unwrap();
+        let current_exe = install.canonicalize().unwrap().join("app.exe");
+        let worker = install.join("snap-ocr-worker.exe");
+        let other_worker = sibling.path().join("snap-ocr-worker.exe");
+        std::fs::write(&worker, []).unwrap();
+        std::fs::write(&other_worker, []).unwrap();
+
+        let writes = RefCell::new(Vec::new());
+        let cancelled = Cell::new(false);
+        let opened = RefCell::new(std::rc::Weak::<u32>::new());
+        let send_update = |can_open: bool, image: Option<&Path>, response: &'static [u8], connect_error| {
+            writes.borrow_mut().clear();
+            snap_update_request_with(
+                "shutdown-for-update",
+                |request, authorize| snap_pipe_exchange_with(
+                    "memory",
+                    request,
+                    Duration::ZERO,
+                    || match connect_error {
+                        Some(code) => Err(io::Error::from_raw_os_error(code)),
+                        None => Ok(MemoryPipe {
+                            writes: &writes,
+                            cancelled: &cancelled,
+                            response,
+                            fail_at: None,
+                        }),
+                    },
+                    authorize,
+                    |reader, _| PipeRead::Finished(read_snap_line(reader)),
+                ),
+                |pid| identify_snap_worker_with(
+                    pid,
+                    |pid| {
+                        can_open.then(|| {
+                            let handle = Rc::new(pid);
+                            opened.replace(Rc::downgrade(&handle));
+                            handle
+                        })
+                    },
+                    |_, output, len| {
+                        let Some(path) = image else { return false };
+                        let mut wide = path.as_os_str().encode_wide();
+                        let mut written = 0;
+                        for (slot, unit) in output.iter_mut().zip(&mut wide) {
+                            *slot = unit;
+                            written += 1;
+                        }
+                        assert!(wide.next().is_none());
+                        *len = written;
+                        true
+                    },
+                ),
+                || Ok(current_exe.clone()),
+            )
+        };
+
+        let accepted: &[u8] = b"{\"ok\":true}\n";
+        assert_eq!(send_update(false, None, accepted, Some(2)), Ok(None));
+        assert_eq!(
+            send_update(false, None, accepted, None),
+            Err("无法确认截图后台身份".into())
+        );
+        assert!(writes.borrow().is_empty());
+        assert_eq!(
+            send_update(true, None, accepted, None),
+            Err("无法读取截图后台映像，未发送更新请求".into())
+        );
+        assert!(opened.borrow().upgrade().is_none());
+        assert!(writes.borrow().is_empty());
+        assert_eq!(
+            send_update(true, Some(&other_worker), accepted, None),
+            Ok(None)
+        );
+        assert!(opened.borrow().upgrade().is_none());
+        assert!(writes.borrow().is_empty());
+
+        let rejected: &[u8] = "{\"ok\":false,\"error\":\"正在截图\"}\n".as_bytes();
+        assert_eq!(
+            send_update(true, Some(&worker), rejected, None),
+            Err("正在截图".into())
+        );
+        assert!(opened.borrow().upgrade().is_none());
+        let peer = send_update(true, Some(&worker), accepted, None).unwrap().unwrap();
+        assert!(Rc::ptr_eq(&peer, &opened.borrow().upgrade().unwrap()));
+        assert_eq!(*peer, 48);
+        let request: serde_json::Value = serde_json::from_slice(&writes.borrow()).unwrap();
+        assert_eq!(request["command"], "shutdown-for-update");
+    }
+
+    #[derive(Default)]
+    struct DiagnosticEvents {
+        spans: std::sync::atomic::AtomicU64,
+        events: std::sync::Mutex<Vec<(tracing::Level, DiagnosticFields)>>,
+    }
+
+    #[derive(Default)]
+    struct DiagnosticFields(std::collections::BTreeMap<&'static str, String>);
+
+    impl tracing::field::Visit for DiagnosticFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name(), value.into());
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Diagnostics(Arc<DiagnosticEvents>);
+
+    impl tracing::Subscriber for Diagnostics {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(self.0.spans.fetch_add(1, Ordering::Relaxed) + 1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = DiagnosticFields::default();
+            event.record(&mut fields);
+            self.0.events.lock().unwrap().push((*event.metadata().level(), fields));
+        }
+    }
+
+    #[test]
+    fn pipe_diagnostics_correlate_commands_without_logging_request_data() {
+        use tracing::Level;
+
+        let events = Diagnostics::default();
+        let _subscriber = tracing::subscriber::set_default(events.clone());
+        let writes = RefCell::new(Vec::new());
+        let cancelled = Cell::new(false);
+        for command in ["save-settings", "get-state"] {
+            let (result, _) = snap_pipe_exchange_with(
+                "memory",
+                &serde_json::json!({"command": command, "hotkey": "Ctrl+Private"}),
+                Duration::ZERO,
+                || Ok(MemoryPipe {
+                    writes: &writes,
+                    cancelled: &cancelled,
+                    response: b"",
+                    fail_at: None,
+                }),
+                |_| Ok(()),
+                |_, _| {
+                    let written: serde_json::Value =
+                        serde_json::from_slice(&writes.take()).unwrap();
+                    let response = serde_json::json!({
+                        "ok": true,
+                        "diagnostic_id": written["diagnostic_id"],
+                    });
+                    PipeRead::Finished(Ok(response.to_string()))
+                },
+            );
+            assert_eq!(result.unwrap()["ok"], true);
+        }
+        for command in ["ping", "capture"] {
+            let (result, _) = snap_pipe_exchange_with::<MemoryPipe<'_>>(
+                "memory",
+                &serde_json::json!({"command": command}),
+                Duration::ZERO,
+                || Err(io::Error::from_raw_os_error(2)),
+                |_| panic!("连接失败时不应授权"),
+                |_, _| panic!("连接失败时不能读响应"),
+            );
+            assert!(result.is_err());
+        }
+
+        let recorded = events.0.events.lock().unwrap();
+        let report = |level, event: &str, command: &str| {
+            recorded.iter().find_map(|(actual_level, fields)| {
+                (*actual_level == level
+                    && fields.0.get("event").is_some_and(|value| value == event)
+                    && fields.0.get("command").is_some_and(|value| value == command))
+                    .then_some(&fields.0)
+            }).unwrap_or_else(|| panic!("missing {level} {event} for {command}"))
+        };
+        for (command, level) in [("save-settings", Level::INFO), ("get-state", Level::DEBUG)] {
+            report(level, "snap_control_request_started", command);
+            let fields = report(level, "snap_control_request_completed", command);
+            assert_eq!(fields["diagnostic_id_received"], "true");
+        }
+        assert_eq!(report(Level::DEBUG, "snap_service_pipe_pending", "ping")["stage"], "connect");
+        let failure = report(Level::WARN, "snap_control_request_failed", "capture");
+        assert_eq!(failure["stage"], "connect");
+        assert_eq!(failure["request_written"], "false");
+        assert!(recorded.iter().all(|(_, fields)| {
+            fields.0.values().all(|value| !value.contains("Ctrl+Private"))
+        }));
+    }
+
+    #[test]
+    fn update_verifies_install_directory_not_just_worker_name() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let image = first.path().join("snap-ocr-worker.exe");
+        let other = second.path().join("snap-ocr-worker.exe");
+        std::fs::write(&image, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let locate = || Ok(first.path().canonicalize()?.join("app.exe"));
+        assert_eq!(is_snap_worker_of_install(&image, locate), Ok(true));
+        assert_eq!(is_snap_worker_of_install(&other, locate), Ok(false));
+        assert!(
+            is_snap_worker_of_install(&first.path().join("missing.exe"), locate)
+                .unwrap_err()
+                .contains("无法核实截图后台路径")
+        );
+        assert!(
+            is_snap_worker_of_install(&image, || Err(io::ErrorKind::PermissionDenied.into()))
+                .unwrap_err()
+                .contains("无法定位当前安装")
+        );
+    }
+
+    #[test]
+    fn update_proceeds_only_if_no_service_or_matching_service_accepts() {
+        let refusal = || Err::<serde_json::Value, _>("拒绝发送更新".into());
+        assert_eq!(
+            snap_update_response(refusal(), Some(2), false, None::<()>),
+            Ok(None)
+        );
+        assert_eq!(
+            snap_update_response(refusal(), None, true, None::<()>),
+            Ok(None)
+        );
+        assert_eq!(
+            snap_update_response(refusal(), None, false, None::<()>).unwrap_err(),
+            "拒绝发送更新"
+        );
+        assert_eq!(
+            snap_update_response(Ok(serde_json::json!({"ok": true})), None, false, Some(48)),
+            Ok(Some(48)),
+        );
+        assert_eq!(
+            snap_update_response(
+                Ok(serde_json::json!({"ok": false, "error": "正在截图"})),
+                None,
+                false,
+                Some(48)
+            ),
+            Err("正在截图".to_owned()),
+        );
+        assert_eq!(
+            snap_update_response(Ok(serde_json::json!({"ok": false})), None, false, Some(48)),
+            Err("截图后台没有接受此更新请求".to_owned()),
+        );
+    }
 }

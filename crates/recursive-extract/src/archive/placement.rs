@@ -538,6 +538,22 @@ pub(super) fn merge_extracted(
     target: &Path,
     parents: &mut DestinationParents,
 ) -> Result<MergeOutcome> {
+    merge_with_rename(root, source, target, parents, |from, to| {
+        #[cfg(test)]
+        if let Some(error) = super::tests::review_f11_publish_fault(from, to) {
+            return Err(error);
+        }
+        fsutil::rename_noreplace(from, to)
+    })
+}
+
+pub(super) fn merge_with_rename(
+    root: &Path,
+    source: &Path,
+    target: &Path,
+    parents: &mut DestinationParents,
+    mut rename: impl FnMut(&Path, &Path) -> Result<()>,
+) -> Result<MergeOutcome> {
     tracing::debug!(event = "archive_member_publish_started", source = %source.display(), target = %target.display(), "开始发布解压成员");
     // 过滤获准后才创建父链，最终名仍按成员级冲突改名，绝不覆盖。
     parents.ensure(root, target.parent().context("目标缺少父目录")?)?;
@@ -545,7 +561,7 @@ pub(super) fn merge_extracted(
         .reserved_directories
         .contains(&fsutil::fold_rel(&fsutil::path_string(target)?));
     if !reserved && matches!(classify_occupancy(target)?, Occupancy::Free) {
-        match fsutil::rename_noreplace(source, target) {
+        match rename(source, target) {
             Ok(()) => {
                 tracing::debug!(event = "archive_member_publish_completed", source = %source.display(), target = %target.display(), renamed = false, "解压成员已发布");
                 return Ok(MergeOutcome::Placed(target.to_path_buf()));
@@ -559,7 +575,7 @@ pub(super) fn merge_extracted(
                     return Err(error);
                 }
                 let emergency = member_unique_target(root, target, &parents.reserved_directories)?;
-                fsutil::rename_noreplace(source, &emergency)?;
+                rename(source, &emergency)?;
                 tracing::debug!(event = "archive_member_publish_completed", source = %source.display(), target = %emergency.display(), renamed = true, "解压成员改名发布完成");
                 return Ok(MergeOutcome::Renamed(emergency));
             }
@@ -567,12 +583,7 @@ pub(super) fn merge_extracted(
     }
     // 目标已存在（普通文件、链接、坏链或目录）：绝不覆盖、不淘汰，直接改名落盘。
     let renamed = member_unique_target(root, target, &parents.reserved_directories)?;
-    #[cfg(not(test))]
-    let publish = fsutil::rename_noreplace(source, &renamed);
-    // 测试只替换本次独占成员的发布 I/O 结果；解码、目标规划和错误上下文仍走真实路径。
-    #[cfg(test)]
-    let publish = super::tests::review_f11_publish_fault(source, &renamed)
-        .map_or_else(|| fsutil::rename_noreplace(source, &renamed), Err);
+    let publish = rename(source, &renamed);
     if let Err(error) = &publish {
         tracing::error!(event = "archive_member_publish_failed", source = %source.display(), target = %renamed.display(), error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "解压成员发布失败");
     }

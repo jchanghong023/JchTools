@@ -4,7 +4,7 @@ use fs2::FileExt;
 use jchtools_foundation::app_exit::{self, Phase};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-#[cfg(any(not(windows), feature = "test-hooks"))]
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::mpsc;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, String>;
 
 pub(crate) fn root() -> Result<PathBuf> {
-    let path = jchtools_foundation::xberg_settings::state_dir()?;
+    let path = storage::state_dir()?;
     std::fs::create_dir_all(&path).map_err(|_| "无法创建定时任务状态目录")?;
     Ok(path)
 }
@@ -38,8 +38,12 @@ fn contended(error: &std::io::Error) -> bool {
 }
 
 fn control_lock() -> Result<File> {
+    control_lock_for(Duration::from_secs(30))
+}
+
+fn control_lock_for(wait: Duration) -> Result<File> {
     let file = lock_file("scheduled-tasks-control.lock")?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + wait;
     loop {
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
@@ -74,10 +78,10 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(any(not(windows), feature = "test-hooks"))]
+#[cfg(not(windows))]
 struct PendingService(Option<std::process::Child>);
 
-#[cfg(any(not(windows), feature = "test-hooks"))]
+#[cfg(not(windows))]
 impl Drop for PendingService {
     fn drop(&mut self) {
         if let Some(child) = self.0.as_mut() {
@@ -87,14 +91,14 @@ impl Drop for PendingService {
     }
 }
 
-#[cfg(any(not(windows), feature = "test-hooks"))]
+#[cfg(not(windows))]
 impl PendingService {
     fn confirmed(mut self) {
         drop(self.0.take());
     }
 }
 
-#[cfg(any(not(windows), feature = "test-hooks"))]
+#[cfg(not(windows))]
 pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
     let _control = control_lock()?;
     if !status()?.0 {
@@ -151,14 +155,26 @@ pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn ensure_hosted() -> Result<()> {
+    ensure_hosted_with(
+        || {
+            app_exit::ControlEndpoint::Background
+                .activate("scheduled-tasks")
+                .map(|_| ())
+        },
+        Duration::from_secs(15),
+    )
+}
+
+#[cfg(windows)]
+fn ensure_hosted_with(activate: impl FnOnce() -> Result<()>, wait: Duration) -> Result<()> {
     let _control = control_lock()?;
     if !status()?.0 {
         let root = root()?;
         remove_if_present(&root.join("scheduled-tasks-service.stop"))?;
         remove_if_present(&root.join("scheduled-tasks-service.pid"))?;
-        app_exit::ControlEndpoint::Background.activate("scheduled-tasks")?;
+        activate()?;
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + wait;
     while Instant::now() < deadline {
         if matches!(status()?, (true, Some(_))) {
             return Ok(());
@@ -184,6 +200,10 @@ impl Worker {
             #[cfg(windows)]
             name,
         }
+    }
+
+    pub(crate) fn join(self) {
+        let _ = self.handle.join();
     }
 
     #[cfg(windows)]
@@ -235,7 +255,59 @@ fn exit_listener(
     (prepare, handle)
 }
 
+#[cfg(windows)]
+trait ServiceHost {
+    type Subscription;
+    fn protect(&self) -> Result<()>;
+    fn subscribe(
+        &self,
+        handler: impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
+    ) -> Result<Self::Subscription>;
+    fn refresh(&self, root: &Path) -> crate::refresh::Refresh;
+    fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>>;
+    fn paused(&self) -> bool;
+}
+
+#[cfg(windows)]
+struct NativeHost;
+
+#[cfg(windows)]
+impl ServiceHost for NativeHost {
+    type Subscription = app_exit::ModuleLifetime;
+
+    fn protect(&self) -> Result<()> {
+        jchtools_foundation::process_job::protect_child_tree()
+    }
+
+    fn subscribe(
+        &self,
+        handler: impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
+    ) -> Result<Self::Subscription> {
+        app_exit::listen_module(handler)
+    }
+
+    fn refresh(&self, root: &Path) -> crate::refresh::Refresh {
+        crate::refresh::Refresh::new(root)
+    }
+
+    fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>> {
+        static PROCESS_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
+        (!app_exit::hosting_modules()).then_some(&PROCESS_LOCK)
+    }
+
+    fn paused(&self) -> bool {
+        app_exit::paused()
+    }
+}
+
 pub(crate) fn serve() -> Result<()> {
+    serve_with(
+        #[cfg(windows)]
+        &NativeHost,
+    )
+}
+
+fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
     let lock = lock_file("scheduled-tasks-service.lock")?;
     match FileExt::try_lock_exclusive(&lock) {
         Ok(()) => {}
@@ -243,7 +315,7 @@ pub(crate) fn serve() -> Result<()> {
         Err(_) => return Err("无法取得定时任务后台单实例锁".into()),
     }
     #[cfg(windows)]
-    jchtools_foundation::process_job::protect_child_tree().inspect_err(|_| {
+    host.protect().inspect_err(|_| {
         tracing::error!(
             event = "scheduled_service_failed",
             stage = "process_job",
@@ -257,12 +329,12 @@ pub(crate) fn serve() -> Result<()> {
     let update = update_request(&root, std::process::id());
     remove_if_present(&update)?;
     #[cfg(windows)]
-    let refresh = crate::refresh::Refresh::new(&root);
+    let refresh = host.refresh(&root);
     let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     let (prepare, _lifetime) = {
         let (prepare, handle) = exit_listener(&shutdown);
-        (prepare, app_exit::listen_module(handle)?)
+        (prepare, host.subscribe(handle)?)
     };
     std::fs::write(
         root.join("scheduled-tasks-service.pid"),
@@ -271,12 +343,11 @@ pub(crate) fn serve() -> Result<()> {
     .map_err(|_| "无法发布定时任务后台进程身份")?;
     // The internal mode returns directly to main; retain the lock until process exit.
     #[cfg(windows)]
-    let _lock = if app_exit::hosting_modules() {
-        Some(lock)
-    } else {
-        static PROCESS_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-        PROCESS_LOCK.set(lock).map_err(|_| "定时任务后台锁已登记")?;
+    let _lock = if let Some(lifetime) = host.lifetime_lock() {
+        lifetime.set(lock).map_err(|_| "定时任务后台锁已登记")?;
         None
+    } else {
+        Some(lock)
     };
     #[cfg(not(windows))]
     let _lock = lock;
@@ -294,7 +365,8 @@ pub(crate) fn serve() -> Result<()> {
         #[cfg(windows)]
         prepare,
         #[cfg(windows)]
-        app_exit::paused,
+        || host.paused(),
+        Worker::dispatch,
     );
     tracing::info!(
         event = "scheduled_service_stopped",
@@ -304,13 +376,14 @@ pub(crate) fn serve() -> Result<()> {
     Ok(())
 }
 
-fn run(
+fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pipe::Pipe>(
     root: &Path,
     update: &Path,
     shutdown: &Arc<AtomicBool>,
-    #[cfg(windows)] mut refresh: crate::refresh::Refresh,
+    #[cfg(windows)] mut refresh: crate::refresh::Refresh<P, T>,
     #[cfg(windows)] prepare: PrepareRequests,
     #[cfg(windows)] paused: impl Fn() -> bool,
+    start_worker: impl Fn(storage::Start, &Arc<AtomicBool>) -> Worker,
 ) {
     let mut workers: Vec<Worker> = Vec::new();
     #[cfg(windows)]
@@ -374,7 +447,7 @@ fn run(
                             refresh.start_scheduled(start, &mut workers);
                             continue;
                         }
-                        workers.push(Worker::dispatch(start, shutdown));
+                        workers.push(start_worker(start, shutdown));
                     }
                 }
                 Err(_) => {
@@ -396,7 +469,7 @@ fn run(
         while index < workers.len() {
             if workers[index].handle.is_finished() {
                 let worker = workers.swap_remove(index);
-                let _ = worker.handle.join();
+                worker.join();
             } else {
                 index += 1;
             }
@@ -410,7 +483,7 @@ fn run(
         refresh.shutdown(&mut workers);
     }
     for worker in workers {
-        let _ = worker.handle.join();
+        worker.join();
     }
 }
 
@@ -433,17 +506,29 @@ fn update_request(root: &Path, pid: u32) -> PathBuf {
 
 /// 更新专用请求与旧版强制停止标记分离。旧服务不识别时拒绝继续安装。
 pub(crate) fn stop_if_idle(expected: u32) -> Result<()> {
+    stop_if_idle_for(expected, Duration::from_secs(5))
+}
+
+fn stop_if_idle_for(expected: u32, wait: Duration) -> Result<()> {
+    stop_if_idle_with(expected, wait, status)
+}
+
+fn stop_if_idle_with(
+    expected: u32,
+    wait: Duration,
+    service_status: impl Fn() -> Result<(bool, Option<u32>)>,
+) -> Result<()> {
     let _control = control_lock()?;
-    match status()? {
+    match service_status()? {
         (false, _) => return Ok(()),
         (true, Some(pid)) if pid == expected => (),
         _ => return Err("无法确认定时任务后台属于本次安装".into()),
     }
     let request = update_request(&root()?, expected);
     File::create_new(&request).map_err(|_| "无法请求定时任务后台空闲退出")?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + wait;
     let result = loop {
-        match status() {
+        match service_status() {
             Ok((false, _)) => break Ok(()),
             Ok((true, Some(pid))) if pid == expected => (),
             _ => break Err("定时任务后台身份已变化".into()),
@@ -461,6 +546,31 @@ pub(crate) fn stop_if_idle(expected: u32) -> Result<()> {
 }
 
 pub(crate) fn stop_service() -> Result<()> {
+    #[cfg(windows)]
+    return stop_service_with(
+        process_handle,
+        |pid| app_exit::ControlEndpoint::Background.owns_pid(pid),
+        |process| {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+            };
+            // SAFETY: the owned synchronization handle remains valid for the entire wait.
+            (unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 30_000) })
+                == WAIT_OBJECT_0
+        },
+        Duration::from_secs(30),
+    );
+    #[cfg(not(windows))]
+    stop_service_with()
+}
+
+fn stop_service_with<#[cfg(windows)] T>(
+    #[cfg(windows)] open: impl FnOnce(u32) -> Result<T>,
+    #[cfg(windows)] hosted: impl FnOnce(u32) -> bool,
+    #[cfg(windows)] wait_for_exit: impl FnOnce(T) -> bool,
+    #[cfg(windows)] module_wait: Duration,
+) -> Result<()> {
     let _control = control_lock()?;
     let root = root()?;
     let (running, pid) = status()?;
@@ -468,7 +578,7 @@ pub(crate) fn stop_service() -> Result<()> {
         return remove_if_present(&root.join("scheduled-tasks-service.stop"));
     }
     #[cfg(windows)]
-    let process = match pid.and_then(|value| process_handle(value).ok()) {
+    let process = match pid.and_then(|value| open(value).ok()) {
         Some(process) => process,
         None if !status()?.0 => {
             return remove_if_present(&root.join("scheduled-tasks-service.stop"))
@@ -481,22 +591,15 @@ pub(crate) fn stop_service() -> Result<()> {
         .map_err(|_| "无法发送定时任务后台停止请求")?;
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::{
-            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
-        };
-        // SAFETY: the owned synchronization handle remains valid for the entire wait.
-        if pid.is_some_and(|pid| app_exit::ControlEndpoint::Background.owns_pid(pid)) {
-            let deadline = Instant::now() + Duration::from_secs(30);
+        if pid.is_some_and(hosted) {
+            let deadline = Instant::now() + module_wait;
             while status()?.0 {
                 if Instant::now() >= deadline {
                     return Err("等待定时任务模块退出超时".into());
                 }
                 thread::sleep(Duration::from_millis(50));
             }
-        } else if unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 30_000) }
-            != WAIT_OBJECT_0
-        {
+        } else if !wait_for_exit(process) {
             return Err("等待定时任务后台退出超时".into());
         }
     }
@@ -513,5 +616,5 @@ pub(crate) fn stop_service() -> Result<()> {
     remove_if_present(&root.join("scheduled-tasks-service.stop"))
 }
 
-#[cfg(all(test, windows, feature = "test-hooks"))]
+#[cfg(test)]
 mod tests;

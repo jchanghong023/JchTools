@@ -2,7 +2,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::Duration;
 
 use super::naming::OccupiedIndex;
 use crate::{markdown_assets, markdown_document};
@@ -11,12 +10,6 @@ use jchtools_file_core::fsutil;
 /// T-14：媒体目录名 = 产物主干（空白折叠为下划线，去掉尾部点/空格）+ `_media`。
 /// 与目标所在输出父目录内已有普通项同名时追加序号让路；链接/junction 直接拒绝。
 /// 同一批次内已分配的媒体目录也计入占用，避免空白折叠后的名称碰撞。
-pub(super) fn media_dir_name(output_root: &Path, target: &Path) -> Result<String, String> {
-    let parent = target.parent().unwrap_or(output_root);
-    let mut occupied = OccupiedIndex::default();
-    media_dir_name_reserved(parent, target, &mut occupied)
-}
-
 pub(super) fn media_dir_name_reserved(
     parent: &Path,
     target: &Path,
@@ -83,7 +76,7 @@ pub(super) fn convert_media(
         })?;
         tracing::debug!(event = "media_engine_selected", runtime_dir = %component.display(), input_path = %path.display(), command = "transcribe", "向共享引擎提交媒体");
         stage = "transcribe_request_boundary";
-        let response = jchtools_xberg::xberg_runtime::request(
+        let response = crate::engine::request(
             &component,
             serde_json::json!({"command":"transcribe","path":request_path}),
             deadline.remaining(),
@@ -122,21 +115,4 @@ pub(super) fn convert_media(
         );
     }
     result
-}
-
-/// E2E 专用接缝（#[doc(hidden)]）：单个媒体文件的真实转录路径（组件解析 →
-/// 常驻进程 → 协议请求 → markdown）。批处理语义（T-22/T-23/T-24/T-29）由
-/// [`run`] 承载；本接缝仅供自动化验收从真实实现驱动一次完整转录。
-#[doc(hidden)]
-pub fn e2e_convert_media(path: &Path, timeout_secs: u64) -> Result<String, String> {
-    if timeout_secs == 0 {
-        return Err("单文件超时必须为正整秒".to_string());
-    }
-    let deadline = markdown_document::Deadline::new(Duration::from_secs(timeout_secs));
-    convert_media(path, &deadline, &AtomicBool::new(false))
-}
-
-#[doc(hidden)]
-pub fn test_media_dir_name(output_root: &Path, target: &Path) -> Result<String, String> {
-    media_dir_name(output_root, target)
 }

@@ -4,7 +4,7 @@ use super::{
     SharedString, VecModel,
 };
 use jchtools_codeagent::sharing::{self, Config, Monitor, Snapshot};
-use jchtools_ui::CodeAgentSharing;
+use jchtools_ui::{CodeAgentSharing, SharingNodeRow, SharingUsageRow};
 use slint::{Model, ModelRc};
 
 type GuiResult<T> = Result<T, String>;
@@ -31,6 +31,137 @@ mod reports;
 mod trial;
 use editor::SaveKind;
 use reports::{number, present_nodes};
+
+// 业务回包和页面动作只读写属性，不依赖窗口或事件循环。
+macro_rules! sharing_properties {
+    ($($field:ident: $ty:ty => $($set:ident)? $(, $get:ident)?;)*) => {
+        trait SharingView {
+            $(
+                $(fn $set(&self, value: $ty);)?
+                $(fn $get(&self) -> $ty;)?
+            )*
+        }
+
+        impl SharingView for CodeAgentSharing<'_> {
+            $(
+                $(fn $set(&self, value: $ty) { CodeAgentSharing::$set(self, value); })?
+                $(fn $get(&self) -> $ty { CodeAgentSharing::$get(self) })?
+            )*
+        }
+
+        #[cfg(test)]
+        #[derive(Default)]
+        struct MemoryView {
+            $($field: RefCell<$ty>,)*
+        }
+
+        #[cfg(test)]
+        impl SharingView for MemoryView {
+            $(
+                $(fn $set(&self, value: $ty) { *self.$field.borrow_mut() = value; })?
+                $(fn $get(&self) -> $ty { read_property(&self.$field) })?
+            )*
+        }
+
+        #[cfg(test)]
+        fn read_property<T: Clone>(value: &RefCell<T>) -> T {
+            value.borrow().clone()
+        }
+    };
+}
+
+sharing_properties! {
+    tab: i32 => set_tab, get_tab;
+    toast: SharedString => set_toast;
+    busy: bool => set_busy, get_busy;
+    ready: bool => set_ready, get_ready;
+    failed: bool => set_failed;
+    status: SharedString => set_status;
+    sharing: bool => set_sharing;
+    base_url: SharedString => set_base_url;
+    model: SharedString => set_model, get_model;
+    models: ModelRc<SharedString> => set_models, get_models;
+    model_states: ModelRc<SharedString> => set_model_states, get_model_states;
+    is_center: bool => set_is_center, get_is_center;
+    catalog_changed: bool => set_catalog_changed;
+    catalog_stale: bool => set_catalog_stale;
+    selected_index: i32 => set_selected_index;
+    default_index: i32 => set_default_index;
+    edit_index: i32 => set_edit_index, get_edit_index;
+    edit_model: SharedString => set_edit_model, get_edit_model;
+    new_model: SharedString => set_new_model, get_new_model;
+    capacity: SharedString => set_capacity, get_capacity;
+    limit: SharedString => set_limit, get_limit;
+    node_status: SharedString => set_node_status;
+    node_note: SharedString => set_node_note;
+    connected: bool => set_connected;
+    active: SharedString => set_active;
+    slots_local: SharedString => set_slots_local;
+    today: SharedString => set_today;
+    today_note: SharedString => set_today_note;
+    daily_limit: SharedString => set_daily_limit;
+    remaining: SharedString => set_remaining;
+    center_running: bool => set_center_running;
+    center_issue: SharedString => set_center_issue;
+    center_test_busy: bool => set_center_test_busy, get_center_test_busy;
+    local_test_busy: bool => set_local_test_busy, get_local_test_busy;
+    center_test: SharedString => set_center_test;
+    local_test: SharedString => set_local_test;
+    center_test_failed: bool => set_center_test_failed;
+    local_test_failed: bool => set_local_test_failed;
+    node_range: i32 => set_node_range, get_node_range;
+    nodes_busy: bool => set_nodes_busy, get_nodes_busy;
+    nodes_failed: bool => set_nodes_failed;
+    nodes_status: SharedString => set_nodes_status;
+    nodes_at: SharedString => set_nodes_at;
+    summary: SharedString => set_summary;
+    online: SharedString => set_online;
+    available: SharedString => set_available;
+    used: SharedString => set_used;
+    slots: SharedString => set_slots;
+    nodes: ModelRc<SharingNodeRow> => set_nodes;
+    contribution: bool => set_contribution, get_contribution;
+    range: i32 => set_range, get_range;
+    usage_busy: bool => set_usage_busy, get_usage_busy;
+    usage_failed: bool => set_usage_failed, get_usage_failed;
+    usage_status: SharedString => set_usage_status;
+    usage_info: SharedString => set_usage_info;
+    usage_at: SharedString => set_usage_at;
+    usage_total: SharedString => set_usage_total;
+    usage_input: SharedString => set_usage_input;
+    usage_output: SharedString => set_usage_output;
+    usage_count: SharedString => set_usage_count;
+    usage_rows: ModelRc<SharingUsageRow> => set_usage_rows;
+    usage_prev: bool => set_usage_prev;
+    usage_next: bool => set_usage_next;
+    usage_page: SharedString => set_usage_page;
+    accounts_busy: bool => set_accounts_busy, get_accounts_busy;
+    accounts_failed: bool => set_accounts_failed;
+    accounts_note: SharedString => set_accounts_note;
+    accounts_role: SharedString => set_accounts_role;
+    accounts_total: SharedString => set_accounts_total;
+    accounts: ModelRc<SharedString> => set_accounts;
+    account_filter: SharedString => set_account_filter, get_account_filter;
+    account_draft: SharedString => set_account_draft, get_account_draft;
+    account_mode: SharedString => set_account_mode, get_account_mode;
+    account_summary: SharedString => set_account_summary;
+    account_merge: SharedString => set_account_merge;
+    account_replace: SharedString => set_account_replace;
+    trial_parallel: SharedString => , get_trial_parallel;
+    trial_account: SharedString => , get_trial_account;
+    trial_active: bool => set_trial_active;
+    trial_stopping: bool => set_trial_stopping;
+    trial_error: SharedString => set_trial_error;
+    trial_total: SharedString => set_trial_total;
+    trial_ok: SharedString => set_trial_ok;
+    trial_failed: SharedString => set_trial_failed;
+    trial_rate: SharedString => set_trial_rate;
+    trial_detail: SharedString => set_trial_detail;
+    trial_progress: SharedString => set_trial_progress;
+    trial_thinking: SharedString => set_trial_thinking;
+    trial_answer: SharedString => set_trial_answer;
+    trial_lines: ModelRc<SharedString> => set_trial_lines;
+}
 
 #[derive(Clone, Copy)]
 enum Query {
@@ -60,39 +191,78 @@ enum Reply {
     Local(u64, GuiResult<String>),
 }
 
-fn execute(command: Command) -> Reply {
+struct SharingOps {
+    accounts: fn(accounts::Job) -> GuiResult<accounts::Response>,
+    load: fn() -> GuiResult<Config>,
+    monitor: fn() -> GuiResult<Monitor>,
+    is_center: fn() -> bool,
+    save_catalog: fn(&Config) -> GuiResult<()>,
+    save_preferences: fn(&Config) -> GuiResult<()>,
+    nodes: fn(&Config) -> GuiResult<NodeReport>,
+    usage: fn(&Config) -> GuiResult<Snapshot>,
+    test_center: fn(&Config) -> (GuiResult<String>, bool),
+    test_local: fn(&Config) -> GuiResult<String>,
+}
+
+const SHARING_OPS: SharingOps = SharingOps {
+    accounts: accounts::Job::execute,
+    load: sharing::load,
+    monitor: sharing::monitor,
+    is_center: sharing::is_center,
+    save_catalog: sharing::save_catalog,
+    save_preferences: sharing::save_preferences,
+    nodes: sharing::node_report,
+    usage: sharing::usage,
+    test_center: sharing::test_center_with_sync,
+    test_local: sharing::test_local,
+};
+
+fn execute(command: Command, ops: &SharingOps) -> Reply {
     match command {
-        Command::Accounts(version, job) => Reply::Accounts(version, job.execute()),
-        Command::Load => Reply::Config(sharing::load(), None),
+        Command::Accounts(version, job) => Reply::Accounts(version, (ops.accounts)(job)),
+        Command::Load => Reply::Config((ops.load)(), None),
         Command::Monitor(version) => Reply::Monitor(
             version,
-            sharing::monitor(),
-            sharing::load().ok(),
-            sharing::is_center(),
+            (ops.monitor)(),
+            (ops.load)().ok(),
+            (ops.is_center)(),
         ),
         Command::Save(config, kind) => {
             let saved = match kind {
-                SaveKind::Models => sharing::save_catalog(&config),
-                SaveKind::Limits | SaveKind::Selection => sharing::save_preferences(&config),
+                SaveKind::Models => (ops.save_catalog)(&config),
+                SaveKind::Limits | SaveKind::Selection => (ops.save_preferences)(&config),
             };
-            Reply::Config(saved.and_then(|()| sharing::load()), Some(kind))
+            Reply::Config(saved.and_then(|()| (ops.load)()), Some(kind))
         }
         Command::Share(config) => {
-            Reply::Shared(sharing::save_preferences(&config).and_then(|()| sharing::load()))
+            Reply::Shared((ops.save_preferences)(&config).and_then(|()| (ops.load)()))
         }
         Command::Query(Query::Nodes, version, config) => {
-            Reply::Nodes(version, sharing::node_report(&config))
+            Reply::Nodes(version, (ops.nodes)(&config))
         }
         Command::Query(Query::Usage, version, config) => {
-            Reply::Usage(version, sharing::usage(&config))
+            Reply::Usage(version, (ops.usage)(&config))
         }
         Command::Query(Query::Center, version, config) => {
-            let (result, synced) = sharing::test_center_with_sync(&config);
-            let synced_config = if synced { sharing::load().ok() } else { None };
+            let (result, synced) = (ops.test_center)(&config);
+            let synced_config = if synced { (ops.load)().ok() } else { None };
             Reply::Center(version, result, synced_config)
         }
         Command::Query(Query::Local, version, config) => {
-            Reply::Local(version, sharing::test_local(&config))
+            Reply::Local(version, (ops.test_local)(&config))
+        }
+    }
+}
+
+struct BackgroundWork {
+    command: Command,
+    replies: mpsc::Sender<Reply>,
+}
+
+impl BackgroundWork {
+    fn run(self, ops: &SharingOps, wake: impl FnOnce()) {
+        if self.replies.send(execute(self.command, ops)).is_ok() {
+            wake();
         }
     }
 }
@@ -101,11 +271,12 @@ pub(super) struct SharingUi {
     sender: mpsc::Sender<Reply>,
     receiver: mpsc::Receiver<Reply>,
     #[cfg(test)]
-    test_commands: Option<mpsc::Sender<Command>>,
+    outbox: Option<RefCell<Vec<BackgroundWork>>>,
     active: bool,
     config: Option<Config>,
     tab: i32,
     nodes_polled: Option<Instant>,
+    nodes_time: fn() -> chrono::NaiveTime,
     remote: Option<NodeReport>,
     report_revision: u64,
     probe_revision: u64,
@@ -117,6 +288,8 @@ pub(super) struct SharingUi {
     monitor: Option<Monitor>,
     trial: Option<trial::Active>,
     accounts: accounts::Page,
+    account_center: fn() -> bool,
+    account_authorize: fn() -> GuiResult<()>,
     usage: Option<Snapshot>,
     page: usize,
 }
@@ -128,11 +301,12 @@ impl Default for SharingUi {
             sender,
             receiver,
             #[cfg(test)]
-            test_commands: None,
+            outbox: None,
             active: false,
             config: None,
             tab: 0,
             nodes_polled: None,
+            nodes_time: || chrono::Local::now().time(),
             report_revision: 0,
             remote: None,
             probe_revision: 0,
@@ -144,6 +318,8 @@ impl Default for SharingUi {
             monitor: None,
             trial: None,
             accounts: accounts::Page::default(),
+            account_center: sharing::allowlist::is_center,
+            account_authorize: sharing::allowlist::require_center,
             usage: None,
             page: 0,
         }
@@ -152,20 +328,19 @@ impl Default for SharingUi {
 
 impl SharingUi {
     fn send(&self, command: Command) {
+        let work = BackgroundWork {
+            command,
+            replies: self.sender.clone(),
+        };
         #[cfg(test)]
-        if let Some(commands) = &self.test_commands {
-            let _ = commands.send(command);
+        if let Some(outbox) = &self.outbox {
+            outbox.borrow_mut().push(work);
             return;
         }
-        let sender = self.sender.clone();
-        std::thread::spawn(move || {
-            if sender.send(execute(command)).is_ok() {
-                wake_event_loop();
-            }
-        });
+        std::thread::spawn(move || work.run(&SHARING_OPS, wake_event_loop));
     }
 
-    fn load(&self, view: &CodeAgentSharing<'_>) {
+    fn load(&self, view: &impl SharingView) {
         if !view.get_busy() {
             view.set_busy(true);
             set_status(view, "正在读取模型共享设置…", false);
@@ -173,7 +348,7 @@ impl SharingUi {
         }
     }
 
-    fn begin_update(&mut self, view: &CodeAgentSharing<'_>, command: Command, note: &str) {
+    fn begin_update(&mut self, view: &impl SharingView, command: Command, note: &str) {
         if !view.get_ready() || view.get_busy() {
             return;
         }
@@ -183,7 +358,7 @@ impl SharingUi {
         self.send(command);
     }
 
-    fn request(&mut self, view: &CodeAgentSharing<'_>, query: Query) {
+    fn request(&mut self, view: &impl SharingView, query: Query) {
         let Some(config) = self.config.as_ref() else {
             return;
         };
@@ -191,7 +366,7 @@ impl SharingUi {
             Query::Nodes if self.tab == 1 && !view.get_nodes_busy() => {
                 if let Some(m) = &self.monitor {
                     if m.center || !m.center_status.is_empty() {
-                        Self::show_local_nodes(view, m);
+                        self.show_local_nodes(view, m);
                         return;
                     }
                 }
@@ -234,7 +409,7 @@ impl SharingUi {
         self.send(Command::Query(query, version, config.clone()));
     }
 
-    fn model_changed(&mut self, view: &CodeAgentSharing<'_>, old: &str) {
+    fn model_changed(&mut self, view: &impl SharingView, old: &str) {
         if old != view.get_model().as_str() {
             self.probe_revision += 1;
             view.set_center_test_busy(false);
@@ -246,7 +421,7 @@ impl SharingUi {
         }
     }
 
-    fn sync_catalog(&mut self, view: &CodeAgentSharing<'_>, config: Config) {
+    fn sync_catalog(&mut self, view: &impl SharingView, config: Config) {
         let Some(current) = &mut self.config else {
             return;
         };
@@ -265,7 +440,7 @@ impl SharingUi {
 
     fn saved(
         &mut self,
-        view: &CodeAgentSharing<'_>,
+        view: &impl SharingView,
         result: GuiResult<Config>,
         kind: Option<SaveKind>,
         toggle: bool,
@@ -323,7 +498,7 @@ impl SharingUi {
         self.present_home(view, "");
     }
 
-    fn present_home(&self, view: &CodeAgentSharing<'_>, error: &str) {
+    fn present_home(&self, view: &impl SharingView, error: &str) {
         let Some(config) = &self.config else {
             return;
         };
@@ -412,15 +587,22 @@ impl SharingUi {
         );
     }
 
-    fn show_local_nodes(view: &CodeAgentSharing<'_>, m: &Monitor) {
+    fn show_nodes(&self, view: &impl SharingView, rows: &[sharing::NodeRow], summary: &str) {
+        present_nodes(view, rows, summary);
+        view.set_nodes_failed(false);
+        view.set_nodes_status("".into());
+        view.set_nodes_at((self.nodes_time)().format("%H:%M:%S").to_string().into());
+    }
+
+    fn show_local_nodes(&self, view: &impl SharingView, m: &Monitor) {
         if m.center {
-            show_nodes(view, &m.nodes, &m.summary);
+            self.show_nodes(view, &m.nodes, &m.summary);
         } else {
             nodes_error(view, &m.center_status);
         }
     }
 
-    fn apply(&mut self, view: &CodeAgentSharing<'_>, reply: Reply) {
+    fn apply(&mut self, view: &impl SharingView, reply: Reply) {
         match reply {
             Reply::Accounts(version, result)
                 if version == self.report_revision && self.tab == 3 =>
@@ -456,7 +638,7 @@ impl SharingUi {
                             }
                             self.remote = None;
                             self.nodes_polled = None;
-                            Self::show_local_nodes(view, &m);
+                            self.show_local_nodes(view, &m);
                         }
                         self.monitor = Some(m);
                         self.present_home(view, "");
@@ -481,7 +663,7 @@ impl SharingUi {
                 }
                 match result {
                     Ok((summary, rows)) => {
-                        show_nodes(view, &rows, &summary);
+                        self.show_nodes(view, &rows, &summary);
                         self.remote = Some((summary, rows));
                     }
                     Err(err) => {
@@ -552,12 +734,7 @@ impl SharingUi {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn suppress_worker(&mut self) {
-        self.test_commands = Some(mpsc::channel().0);
-    }
-
-    fn poll_deadlines(&self, view: &CodeAgentSharing<'_>, now: Instant) -> [Option<Instant>; 2] {
+    fn poll_deadlines(&self, view: &impl SharingView, now: Instant) -> [Option<Instant>; 2] {
         if !self.active || self.config.is_none() {
             return [None, None];
         }
@@ -571,23 +748,30 @@ impl SharingUi {
     }
 
     pub(super) fn next_poll(&self, ui: &AppWindow) -> Option<Instant> {
+        self.next_deadline(&ui.global::<CodeAgentSharing<'_>>(), Instant::now)
+    }
+
+    fn next_deadline(
+        &self,
+        view: &impl SharingView,
+        clock: impl FnOnce() -> Instant,
+    ) -> Option<Instant> {
         if !self.active {
             return None;
         }
-        let view = ui.global();
-        let now = Instant::now();
-        self.poll_deadlines(&view, now)
+        let now = clock();
+        self.poll_deadlines(view, now)
             .into_iter()
             .flatten()
             .chain(
                 self.trial
                     .as_ref()
-                    .and_then(|run| run.next_refresh(&view, now)),
+                    .and_then(|run| run.next_refresh(view.get_tab(), now)),
             )
             .min()
     }
 
-    fn sync_tab(&mut self, view: &CodeAgentSharing<'_>) {
+    fn sync_tab(&mut self, view: &impl SharingView) {
         let tab = view.get_tab();
         if self.tab == tab || self.config.is_none() {
             return;
@@ -615,13 +799,19 @@ impl SharingUi {
     }
 
     pub(super) fn pump(&mut self, ui: &AppWindow) {
-        let view = ui.global::<CodeAgentSharing<'_>>();
-        self.refresh_trial(&view);
-        let active = ui.get_active_tool_id() == "codeagent";
+        self.pump_view(
+            &ui.global::<CodeAgentSharing<'_>>(),
+            ui.get_active_tool_id() == "codeagent",
+            Instant::now,
+        );
+    }
+
+    fn pump_view(&mut self, view: &impl SharingView, active: bool, clock: impl Fn() -> Instant) {
+        self.refresh_trial(view);
         if active != self.active {
             self.active = active;
             if active && self.config.is_none() {
-                self.load(&view);
+                self.load(view);
             } else if !active {
                 view.set_tab(0);
                 view.set_toast("".into());
@@ -629,17 +819,17 @@ impl SharingUi {
         }
         // 先推进页签代际以丢弃旧回包；如果本轮才读到配置，同轮补发当前页签的查询。
         let configured = self.config.is_some();
-        self.sync_tab(&view);
+        self.sync_tab(view);
         while let Ok(reply) = self.receiver.try_recv() {
-            self.apply(&view, reply);
+            self.apply(view, reply);
         }
         if !configured {
-            self.sync_tab(&view);
+            self.sync_tab(view);
         }
-        let now = Instant::now();
-        let [nodes_due, monitor_due] = self.poll_deadlines(&view, now);
+        let now = clock();
+        let [nodes_due, monitor_due] = self.poll_deadlines(view, now);
         if nodes_due.is_some_and(|due| due <= now) {
-            self.request(&view, Query::Nodes);
+            self.request(view, Query::Nodes);
         }
         if monitor_due.is_some_and(|due| due <= now) {
             self.polled = Some(now);
@@ -649,24 +839,34 @@ impl SharingUi {
     }
 }
 
-fn nodes_error(view: &CodeAgentSharing<'_>, message: &str) {
+fn nodes_error(view: &impl SharingView, message: &str) {
     present_nodes(view, &[], "");
     view.set_nodes_failed(true);
     view.set_nodes_status(message.into());
 }
-fn show_nodes(view: &CodeAgentSharing<'_>, rows: &[sharing::NodeRow], summary: &str) {
-    present_nodes(view, rows, summary);
-    view.set_nodes_failed(false);
-    view.set_nodes_status("".into());
-    view.set_nodes_at(chrono::Local::now().format("%H:%M:%S").to_string().into());
-}
-fn set_status(view: &CodeAgentSharing<'_>, text: &str, failed: bool) {
+fn set_status(view: &impl SharingView, text: &str, failed: bool) {
     view.set_status(text.into());
     view.set_failed(failed);
 }
 
 fn model_of<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(rows)))
+}
+
+// 模态确认、工具切换和退出优先于后台操作；旧页面事件不得再写设置。
+fn with_sharing_action(
+    state: &RefCell<super::State>,
+    active_tool: &str,
+    confirm_kind: i32,
+    action: impl FnOnce(&mut SharingUi),
+) {
+    if confirm_kind != 0 || active_tool != "codeagent" {
+        return;
+    }
+    let mut state = state.borrow_mut();
+    if !state.close_after {
+        action(&mut state.codeagent_sharing);
+    }
 }
 
 fn guarded<T: 'static>(
@@ -678,13 +878,70 @@ fn guarded<T: 'static>(
     let weak = ui.as_weak();
     move |arg| {
         if let Some(ui) = weak.upgrade() {
-            if ui.get_confirm_kind() == 0 && ui.get_active_tool_id() == "codeagent" {
-                let mut state = state.borrow_mut();
-                if !state.close_after {
-                    action(ui.global(), &mut state.codeagent_sharing, arg);
-                }
+            with_sharing_action(
+                &state,
+                &ui.get_active_tool_id(),
+                ui.get_confirm_kind(),
+                |sharing| {
+                    action(ui.global(), sharing, arg);
+                },
+            );
+        }
+    }
+}
+
+impl SharingUi {
+    fn toggle(&mut self, view: &impl SharingView) {
+        if let Some(mut config) = self.config.clone() {
+            config.sharing = !config.sharing;
+            self.begin_update(view, Command::Share(config), "正在更新共享状态…");
+        }
+    }
+
+    fn refresh_nodes(&mut self, view: &impl SharingView) {
+        if self
+            .monitor
+            .as_ref()
+            .is_some_and(|m| m.center || !m.center_status.is_empty())
+        {
+            self.polled = None;
+        } else {
+            self.request(view, Query::Nodes);
+        }
+    }
+
+    fn select_node_range(&self, view: &impl SharingView, range: i32) {
+        view.set_node_range(range.clamp(0, 2));
+        if let Some((summary, rows)) = &self.remote {
+            present_nodes(view, rows, summary);
+        } else if let Some(m) = &self.monitor {
+            if m.center {
+                present_nodes(view, &m.nodes, &m.summary);
             }
         }
+    }
+
+    fn select_range(&mut self, view: &impl SharingView, range: i32) {
+        if range == view.get_range() || !(0..=2).contains(&range) {
+            return;
+        }
+        view.set_range(range);
+        self.page = 0;
+        self.present_usage(view);
+    }
+
+    fn view_usage(&mut self, view: &impl SharingView, contribution: bool) {
+        if contribution == view.get_contribution() {
+            return;
+        }
+        view.set_contribution(contribution);
+        self.page = 0;
+        self.present_usage(view);
+    }
+
+    fn page_usage(&mut self, view: &impl SharingView, step: i32) {
+        self.page = self.page.saturating_add_signed(step as isize);
+        self.present_usage(view);
     }
 }
 
@@ -696,10 +953,7 @@ pub(super) fn wire_sharing(ui: &AppWindow, state: &Rc<RefCell<super::State>>) {
         sharing.load(&view);
     });
     bind!(ui, state, on_toggle_sharing, |view, sharing| {
-        if let Some(mut config) = sharing.config.clone() {
-            config.sharing = !config.sharing;
-            sharing.begin_update(&view, Command::Share(config), "正在更新共享状态…");
-        }
+        sharing.toggle(&view);
     });
     bind!(ui, state, on_test_center, |view, sharing| {
         sharing.request(&view, Query::Center);
@@ -711,53 +965,814 @@ pub(super) fn wire_sharing(ui: &AppWindow, state: &Rc<RefCell<super::State>>) {
         sharing.request(&view, Query::Usage);
     });
     bind!(ui, state, on_refresh_nodes, |view, sharing| {
-        if sharing
-            .monitor
-            .as_ref()
-            .is_some_and(|m| m.center || !m.center_status.is_empty())
-        {
-            sharing.polled = None;
-        } else {
-            sharing.request(&view, Query::Nodes);
-        }
+        sharing.refresh_nodes(&view);
     });
     bind!(
         ui,
         state,
         on_select_node_range,
         |view, sharing, range: i32| {
-            view.set_node_range(range.clamp(0, 2));
-            if let Some((summary, rows)) = &sharing.remote {
-                present_nodes(&view, rows, summary);
-            } else if let Some(m) = &sharing.monitor {
-                if m.center {
-                    present_nodes(&view, &m.nodes, &m.summary);
-                }
-            }
+            sharing.select_node_range(&view, range);
         }
     );
     bind!(ui, state, on_select_range, |view, sharing, range: i32| {
-        if range == view.get_range() || !(0..=2).contains(&range) {
-            return;
-        }
-        view.set_range(range);
-        sharing.page = 0;
-        sharing.present_usage(&view);
+        sharing.select_range(&view, range);
     });
     bind!(ui, state, on_view_usage, |view, sharing, contribution| {
-        if contribution == view.get_contribution() {
-            return;
-        }
-        view.set_contribution(contribution);
-        sharing.page = 0;
-        sharing.present_usage(&view);
+        sharing.view_usage(&view, contribution);
     });
     bind!(ui, state, on_page_usage, |view, sharing, step| {
-        sharing.page = sharing.page.saturating_add_signed(step as isize);
-        sharing.present_usage(&view);
+        sharing.page_usage(&view, step);
     });
 }
 
 #[cfg(test)]
-#[path = "tests_codeagent_sharing.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    fn isolated_sharing() -> SharingUi {
+        SharingUi {
+            outbox: Some(RefCell::new(Vec::new())),
+            account_center: || false,
+            account_authorize: || Err("仅中心可编辑".into()),
+            nodes_time: || chrono::NaiveTime::from_hms_opt(10, 15, 30).unwrap_or_default(),
+            ..SharingUi::default()
+        }
+    }
+
+    pub(super) fn isolated() -> (SharingUi, MemoryView) {
+        (isolated_sharing(), MemoryView::default())
+    }
+
+    pub(super) fn controller_model() -> (AppWindow, Rc<RefCell<crate::gui::State>>) {
+        let model = crate::gui::model_fixture::model();
+        model.set_active_tool_id("codeagent".into());
+        let mut state = super::super::run::initial_state();
+        state.codeagent_sharing = isolated_sharing();
+        (model, Rc::new(RefCell::new(state)))
+    }
+
+    fn take_work(state: &SharingUi) -> Vec<BackgroundWork> {
+        state.outbox.as_ref().map_or_else(Vec::new, RefCell::take)
+    }
+
+    pub(super) fn take_commands(state: &SharingUi) -> Vec<Command> {
+        take_work(state)
+            .into_iter()
+            .map(|work| work.command)
+            .collect()
+    }
+
+    fn config() -> Config {
+        Config {
+            model: "first".into(),
+            selected_model: "first".into(),
+            models: vec!["first".into(), "second".into()],
+            capacity: 2,
+            daily_limit: Some(1_000),
+            sharing: true,
+            ..Config::default()
+        }
+    }
+
+    fn attempt(state: &mut SharingUi, view: &MemoryView, r: Reply) {
+        state.apply(view, r);
+    }
+
+    const ISOLATED_OPS: SharingOps = SharingOps {
+        accounts: |_| panic!("测试没有提供白名单结果"),
+        load: || panic!("测试没有提供设置"),
+        monitor: || panic!("测试没有提供后台状态"),
+        is_center: || panic!("测试没有提供节点角色"),
+        save_catalog: |_| panic!("测试没有提供目录保存结果"),
+        save_preferences: |_| panic!("测试没有提供设置保存结果"),
+        nodes: |_| panic!("测试没有提供节点列表"),
+        usage: |_| panic!("测试没有提供用量数据"),
+        test_center: |_| panic!("测试没有提供中心连通性"),
+        test_local: |_| panic!("测试没有提供本机连通性"),
+    };
+
+    #[test]
+    fn start_retries_after_settings_failure_and_refreshes_from_the_worker_reply() {
+        let (model, state) = controller_model();
+        let view = model.global::<CodeAgentSharing<'_>>();
+        wire_sharing(&model, &state);
+        let now = Instant::now();
+        let take = || take_work(&state.borrow().codeagent_sharing).pop();
+        let drain = || {
+            state
+                .borrow_mut()
+                .codeagent_sharing
+                .pump_view(&view, true, || now)
+        };
+        state.borrow_mut().codeagent_sharing.pump(&model);
+        let Some(first) = take() else {
+            panic!("应加载设置");
+        };
+        first.run(
+            &SharingOps {
+                load: || Err("设置损坏".into()),
+                ..ISOLATED_OPS
+            },
+            drain,
+        );
+        assert!(!view.get_ready());
+        assert!(!view.get_busy());
+        assert_eq!(view.get_status().as_str(), "设置损坏");
+        view.invoke_test_local();
+        assert!(take().is_none(), "无有效配置时不得测试模型");
+        assert!(state.borrow().codeagent_sharing.next_poll(&model).is_none());
+
+        view.invoke_retry_load();
+        let Some(retry) = take() else {
+            panic!("修复后应可重新加载");
+        };
+        let ops = SharingOps {
+            load: || Ok(config()),
+            monitor: || {
+                Ok(Monitor {
+                    node_status: "已连接中心".into(),
+                    today: 1_001,
+                    ..Monitor::default()
+                })
+            },
+            is_center: || false,
+            ..ISOLATED_OPS
+        };
+        retry.run(&ops, drain);
+        assert!(view.get_ready());
+        assert!(!view.get_failed());
+        assert_eq!(view.get_node_status().as_str(), "更新中");
+        let Some(monitor) = take() else {
+            panic!("配置生效后应开始读取后台状态");
+        };
+        monitor.run(&ops, drain);
+        assert_eq!(view.get_node_status().as_str(), "今日已达限");
+        assert_eq!(view.get_today().as_str(), "1,001");
+        assert_eq!(view.get_remaining().as_str(), "剩余 0 Token");
+        assert!(take().is_none());
+        assert!(state.borrow().codeagent_sharing.next_poll(&model).is_some());
+    }
+
+    #[test]
+    fn stale_tool_actions_do_not_toggle_sharing_during_confirmation_or_exit() {
+        let (model, state) = controller_model();
+        let view = model.global::<CodeAgentSharing<'_>>();
+        state
+            .borrow_mut()
+            .codeagent_sharing
+            .saved(&view, Ok(config()), None, false);
+        wire_sharing(&model, &state);
+        model.set_active_tool_id("organizer".into());
+        view.invoke_toggle_sharing();
+        model.set_active_tool_id("codeagent".into());
+        model.set_confirm_kind(2);
+        view.invoke_toggle_sharing();
+        model.set_confirm_kind(0);
+        state.borrow_mut().close_after = true;
+        view.invoke_toggle_sharing();
+        assert!(take_work(&state.borrow().codeagent_sharing).is_empty());
+        assert!(!view.get_busy());
+        assert!(view.get_sharing());
+
+        state.borrow_mut().close_after = false;
+        view.invoke_toggle_sharing();
+        let Some(work) = take_work(&state.borrow().codeagent_sharing).pop() else {
+            panic!("应更新共享");
+        };
+        work.run(
+            &SharingOps {
+                save_preferences: |candidate| {
+                    if candidate.sharing {
+                        Err("共享未关闭".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                load: || {
+                    Ok(Config {
+                        sharing: false,
+                        ..config()
+                    })
+                },
+                ..ISOLATED_OPS
+            },
+            || state.borrow_mut().codeagent_sharing.pump(&model),
+        );
+        assert!(!view.get_sharing());
+        assert!(!view.get_busy());
+        assert_eq!(view.get_toast().as_str(), "本机共享已停止");
+    }
+
+    #[test]
+    fn return_to_accounts_reloads_and_a_previous_visit_cannot_replace_the_new_list() {
+        let (mut state, view) = isolated();
+        state.toggle(&view);
+        view.set_tab(3);
+        state.sync_tab(&view);
+        assert!(take_commands(&state).is_empty());
+        state.saved(&view, Ok(config()), None, false);
+        state.sync_tab(&view);
+        let Some(first) = take_commands(&state).pop() else {
+            panic!("账号页应读取数据");
+        };
+        assert!(view.get_accounts_busy());
+
+        let ops = SharingOps {
+            accounts: |_| Ok(accounts::Response::Rows(vec!["上一次账号".into()], "")),
+            ..ISOLATED_OPS
+        };
+        let previous = execute(first, &ops);
+        view.set_tab(0);
+        state.sync_tab(&view);
+        assert!(!*view.accounts_busy.borrow());
+        view.set_tab(3);
+        state.sync_tab(&view);
+        let Some(second) = take_commands(&state).pop() else {
+            panic!("再次进入应重新读取");
+        };
+        let ops = SharingOps {
+            accounts: |_| Ok(accounts::Response::Rows(vec!["当前账号".into()], "")),
+            ..ISOLATED_OPS
+        };
+        state.apply(&view, execute(second, &ops));
+        state.apply(&view, previous);
+        assert_eq!(
+            view.accounts
+                .borrow()
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+            ["当前账号"]
+        );
+        assert!(!*view.accounts_busy.borrow());
+    }
+
+    #[test]
+    fn command_save_does_not_reload_after_failure_and_uses_returned_config_after_success() {
+        let (mut state, view) = isolated();
+        state.saved(&view, Ok(config()), None, false);
+        let ops = SharingOps {
+            load: || {
+                Ok(Config {
+                    sharing: false,
+                    capacity: 6,
+                    ..config()
+                })
+            },
+            save_preferences: |candidate| {
+                if candidate.sharing {
+                    Err("设置不可写".into())
+                } else {
+                    Ok(())
+                }
+            },
+            save_catalog: |_| Err("目录不允许写入".into()),
+            ..ISOLATED_OPS
+        };
+        for (kind, expected) in [
+            (SaveKind::Models, "目录不允许写入"),
+            (SaveKind::Limits, "设置不可写"),
+            (SaveKind::Selection, "设置不可写"),
+        ] {
+            let ops = SharingOps {
+                load: || panic!("保存失败时不应读取设置"),
+                ..ops
+            };
+            state.apply(&view, execute(Command::Save(config(), kind), &ops));
+            assert_eq!(view.status.borrow().as_str(), expected);
+            assert_eq!(view.get_capacity().as_str(), "2");
+        }
+        state.toggle(&view);
+        let Some(job @ Command::Share(_)) = take_commands(&state).pop() else {
+            panic!("共享开关应请求后台保存");
+        };
+        assert!(*view.sharing.borrow(), "操作完成前保留生效值");
+        state.apply(&view, execute(job, &ops));
+        assert!(!*view.sharing.borrow(), "使用后台保存后的生效值");
+        assert_eq!(view.slots_local.borrow().as_str(), "6");
+    }
+
+    #[test]
+    fn center_test_loads_synced_directory_only_when_backend_reports_sync() {
+        let (model, state) = controller_model();
+        let view = model.global::<CodeAgentSharing<'_>>();
+        wire_sharing(&model, &state);
+        let apply = |job, ops: &SharingOps| {
+            state
+                .borrow_mut()
+                .codeagent_sharing
+                .apply(&view, execute(job, ops))
+        };
+        let work = || take_commands(&state.borrow().codeagent_sharing).pop();
+        apply(
+            Command::Load,
+            &SharingOps {
+                load: || Ok(config()),
+                ..ISOLATED_OPS
+            },
+        );
+        view.invoke_test_center();
+        let Some(job) = work() else {
+            panic!("缺少中心测试请求");
+        };
+        let ops = SharingOps {
+            test_center: |_| (Ok("中心可用".into()), false),
+            load: || panic!("目录未同步时不可覆盖"),
+            ..ISOLATED_OPS
+        };
+        apply(job, &ops);
+        assert_eq!(view.get_center_test().as_str(), "中心可用");
+        assert!(view.get_catalog_stale());
+
+        view.invoke_test_center();
+        let Some(job) = work() else {
+            panic!("缺少中心测试请求");
+        };
+        let ops = SharingOps {
+            test_center: |_| (Ok("目录已同步".into()), true),
+            load: || {
+                Ok(Config {
+                    selected_model: "second".into(),
+                    ..config()
+                })
+            },
+            ..ops
+        };
+        apply(job, &ops);
+        assert!(!view.get_catalog_stale());
+        assert_eq!(view.get_model().as_str(), "second");
+
+        view.invoke_test_local();
+        let Some(job) = work() else {
+            panic!("缺少本机测试请求");
+        };
+        let ops = SharingOps {
+            test_local: |cfg| Err(format!("{} 不可用", cfg.selected_model)),
+            ..ops
+        };
+        apply(job, &ops);
+        assert_eq!(view.get_local_test().as_str(), "second 不可用");
+
+        view.set_tab(2);
+        state.borrow_mut().codeagent_sharing.tab = 2;
+        view.invoke_refresh_usage();
+        let Some(job) = work() else {
+            panic!("缺少用量查询");
+        };
+        apply(
+            job,
+            &SharingOps {
+                usage: |_| Err("查询超时".into()),
+                ..ops
+            },
+        );
+        assert_eq!(view.get_usage_status().as_str(), "查询超时");
+    }
+
+    #[test]
+    fn reports_change_range_from_cached_data_and_local_refresh_only_invalidates_monitor() {
+        let (model, state) = controller_model();
+        let view = model.global::<CodeAgentSharing<'_>>();
+        wire_sharing(&model, &state);
+        {
+            let mut state = state.borrow_mut();
+            let sharing = &mut state.codeagent_sharing;
+            sharing.active = true;
+            sharing.saved(&view, Ok(config()), None, false);
+            view.set_tab(1);
+            sharing.sync_tab(&view);
+        }
+        let work = || take_commands(&state.borrow().codeagent_sharing).pop();
+        let Some(job) = work() else {
+            panic!("缺少节点查询");
+        };
+        fn node() -> sharing::NodeRow {
+            let mut row = sharing::NodeRow::default();
+            row.metrics[2].success = "99%".into();
+            row
+        }
+        let ops = SharingOps {
+            nodes: |_| Ok(("远程统计".into(), vec![node()])),
+            monitor: || {
+                Ok(Monitor {
+                    center: true,
+                    nodes: vec![node()],
+                    summary: "本机统计".into(),
+                    ..Monitor::default()
+                })
+            },
+            is_center: || true,
+            load: || Ok(config()),
+            ..ISOLATED_OPS
+        };
+        let success = || {
+            view.get_nodes()
+                .row_data(0)
+                .map(|row| row.success.to_string())
+        };
+        let apply = |job| {
+            state
+                .borrow_mut()
+                .codeagent_sharing
+                .apply(&view, execute(job, &ops))
+        };
+        apply(job);
+        assert_eq!(success().as_deref(), Some("—"));
+        assert_eq!(view.get_nodes_at().as_str(), "10:15:30");
+        view.invoke_select_node_range(5);
+        assert_eq!(success().as_deref(), Some("99%"));
+        let monitor_revision = state.borrow().codeagent_sharing.monitor_revision;
+        apply(Command::Monitor(monitor_revision));
+        view.invoke_select_node_range(-5);
+        assert_eq!(success().as_deref(), Some("—"));
+        state.borrow_mut().codeagent_sharing.polled = Some(Instant::now());
+        view.invoke_refresh_nodes();
+        assert!(work().is_none());
+        assert_eq!(view.get_summary().as_str(), "本机统计");
+        assert!(state.borrow().codeagent_sharing.polled.is_none());
+
+        let mut snapshot = Snapshot::default();
+        snapshot.ranges[1].employees = (0..6)
+            .map(|i| sharing::UsageRow {
+                id: format!("用户{i}"),
+                ..Default::default()
+            })
+            .collect();
+        snapshot.ranges[1].nodes.push(sharing::UsageRow {
+            ip: "192.0.2.1".into(),
+            ..Default::default()
+        });
+        state.borrow_mut().codeagent_sharing.usage = Some(snapshot);
+        view.invoke_select_range(1);
+        view.invoke_page_usage(1);
+        assert_eq!(view.get_usage_page().as_str(), "2 / 2");
+        view.invoke_select_range(1);
+        view.invoke_select_range(5);
+        assert_eq!(view.get_usage_page().as_str(), "2 / 2");
+        view.invoke_view_usage(true);
+        view.invoke_view_usage(true);
+        assert_eq!(view.get_usage_page().as_str(), "1 / 1");
+        view.invoke_page_usage(-1);
+        let names: Vec<_> = view
+            .get_usage_rows()
+            .iter()
+            .map(|row| row.name.to_string())
+            .collect();
+        assert_eq!(names, ["192.0.2.1"]);
+    }
+
+    #[test]
+    fn loading_then_entering_a_tab_in_one_pump_and_leaving_rejects_late_reports() {
+        let (mut state, view) = isolated();
+        let now = Instant::now();
+        view.set_tab(2);
+        assert_eq!(state.next_deadline(&view, || now), None);
+        state.pump_view(&view, true, || now);
+        state.load(&view);
+        assert!(matches!(take_commands(&state).as_slice(), [Command::Load]));
+        assert!(view.get_busy());
+        assert!(state.sender.send(Reply::Config(Ok(config()), None)).is_ok());
+        state.pump_view(&view, true, || now);
+        assert!(view.get_ready());
+        let rev = state.report_revision;
+        assert!(matches!(
+            take_commands(&state).as_slice(),
+            [Command::Query(Query::Usage, _, _), Command::Monitor(0)]
+        ));
+        assert_eq!(view.usage_status.borrow().as_str(), "正在读取中心用量…");
+        assert_eq!(state.next_deadline(&view, || now), None);
+        state.pump_view(&view, false, || now);
+        assert_eq!(view.get_tab(), 0);
+        attempt(&mut state, &view, Reply::Usage(rev, Err("旧结果".into())));
+        assert!(!view.get_usage_failed());
+        assert!(!view.get_usage_busy());
+        assert!(view.toast.borrow().is_empty());
+        assert!(take_commands(&state).is_empty());
+    }
+
+    #[test]
+    fn usage_sorts_ties_by_id_and_keeps_the_last_snapshot_on_failure() {
+        let (mut state, view) = isolated();
+        state.config = Some(config());
+        state.tab = 2;
+        state.request(&view, Query::Usage);
+        state.request(&view, Query::Usage);
+        assert_eq!(take_commands(&state).len(), 1);
+        let mut stats = Snapshot::default();
+        let row = |id: &str, total| sharing::UsageRow {
+            id: id.into(),
+            tokens: sharing::Totals {
+                total,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        stats.ranges[0].employees = vec![row("b", 10), row("c", 20), row("a", 10)];
+        stats.ranges[0].nodes = vec![row("y", 3), row("x", 3)];
+        attempt(&mut state, &view, Reply::Usage(0, Ok(stats)));
+        assert_eq!(
+            view.usage_rows
+                .borrow()
+                .iter()
+                .map(|r| r.name.to_string())
+                .collect::<Vec<_>>(),
+            ["c", "a", "b"]
+        );
+        assert_eq!(view.usage_total.borrow().as_str(), "40");
+        state.request(&view, Query::Usage);
+        assert_eq!(
+            view.usage_status.borrow().as_str(),
+            "正在刷新，上次成功数据仍可查阅。"
+        );
+        attempt(&mut state, &view, Reply::Usage(0, Err("中心不可用".into())));
+        assert!(view.get_usage_failed());
+        assert_eq!(
+            view.usage_status.borrow().as_str(),
+            "中心不可用；显示上次成功数据。"
+        );
+        assert_eq!(view.usage_total.borrow().as_str(), "40");
+
+        let (mut empty, view) = isolated();
+        attempt(&mut empty, &view, Reply::Usage(0, Err("尚无数据".into())));
+        assert_eq!(view.usage_status.borrow().as_str(), "尚无数据");
+    }
+
+    #[test]
+    fn node_monitor_takes_precedence_over_an_inflight_remote_report() {
+        let (mut state, view) = isolated();
+        state.active = true;
+        state.config = Some(config());
+        view.set_tab(1);
+        state.sync_tab(&view);
+        let revision = state.report_revision;
+        assert!(view.get_nodes_busy());
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Err("暂不可用".into())),
+        );
+        assert!(*view.nodes_failed.borrow());
+        state.refresh_nodes(&view);
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Ok(("远端".into(), vec![]))),
+        );
+        assert_eq!(view.summary.borrow().as_str(), "远端");
+        state.request(&view, Query::Nodes);
+        attempt(
+            &mut state,
+            &view,
+            Reply::Monitor(
+                0,
+                Ok(Monitor {
+                    center: true,
+                    summary: "本机".into(),
+                    ..Monitor::default()
+                }),
+                None,
+                true,
+            ),
+        );
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Ok(("过时".into(), vec![]))),
+        );
+        assert_eq!(view.summary.borrow().as_str(), "本机");
+        assert!(!view.get_nodes_busy());
+        assert!(state.remote.is_none());
+        state.request(&view, Query::Nodes);
+        assert_eq!(view.summary.borrow().as_str(), "本机");
+        attempt(
+            &mut state,
+            &view,
+            Reply::Monitor(0, Err("中心停止".into()), None, true),
+        );
+        assert_eq!(view.nodes_status.borrow().as_str(), "中心停止");
+        assert_eq!(view.node_status.borrow().as_str(), "状态未知");
+
+        attempt(
+            &mut state,
+            &view,
+            Reply::Monitor(
+                0,
+                Ok(Monitor {
+                    center_status: "启动失败".into(),
+                    ..Monitor::default()
+                }),
+                None,
+                true,
+            ),
+        );
+        assert_eq!(view.nodes_status.borrow().as_str(), "启动失败");
+        state.select_node_range(&view, 2);
+        assert!(*view.nodes_failed.borrow(), "切换范围不能清除中心启动错误");
+        assert_eq!(view.nodes_status.borrow().as_str(), "启动失败");
+        let revision = state.report_revision;
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Ok(("不应覆盖".into(), vec![]))),
+        );
+        assert_eq!(view.nodes_status.borrow().as_str(), "启动失败");
+    }
+
+    #[test]
+    fn health_reply_cannot_replace_newer_websocket_catalog_and_old_model_probe_is_invalidated() {
+        let (mut state, view) = isolated();
+        state.saved(&view, Ok(config()), None, false);
+        state.request(&view, Query::Center);
+        let probe = state.probe_revision;
+        let mut newest = config();
+        newest.models.push("third".into());
+        attempt(
+            &mut state,
+            &view,
+            Reply::Monitor(
+                0,
+                Ok(Monitor {
+                    catalog_ws_revision: 7,
+                    ..Monitor::default()
+                }),
+                Some(newest.clone()),
+                false,
+            ),
+        );
+        attempt(
+            &mut state,
+            &view,
+            Reply::Center(probe, Ok("可连接".into()), Some(config())),
+        );
+        assert_eq!(view.models.borrow().row_count(), 3);
+        assert_eq!(view.center_test.borrow().as_str(), "可连接");
+        assert!(!*view.catalog_stale.borrow());
+        state.request(&view, Query::Center);
+        attempt(
+            &mut state,
+            &view,
+            Reply::Center(probe, Err("失败".into()), None),
+        );
+        assert!(*view.catalog_stale.borrow());
+        assert!(*view.center_test_failed.borrow());
+
+        state.active = true;
+        view.set_tab(4);
+        state.request(&view, Query::Local);
+        attempt(
+            &mut state,
+            &view,
+            Reply::Local(probe, Ok("本机可用".into())),
+        );
+        assert_eq!(view.toast.borrow().as_str(), "本机可用");
+        state.request(&view, Query::Local);
+        let mut selected = newest;
+        selected.selected_model = "second".into();
+        state.saved(&view, Ok(selected), Some(SaveKind::Selection), false);
+        attempt(
+            &mut state,
+            &view,
+            Reply::Local(probe, Err("旧模型不可用".into())),
+        );
+        assert_eq!(view.get_model().as_str(), "second");
+        assert!(view.local_test.borrow().is_empty());
+        assert!(!view.get_local_test_busy());
+
+        state.request(&view, Query::Local);
+        let revision = state.probe_revision;
+        attempt(
+            &mut state,
+            &view,
+            Reply::Local(revision, Err("当前模型不可用".into())),
+        );
+        assert!(*view.local_test_failed.borrow());
+        assert_eq!(view.local_test.borrow().as_str(), "当前模型不可用");
+    }
+
+    #[test]
+    fn save_feedback_keeps_last_settings_when_saving_fails() {
+        let (mut state, view) = isolated();
+        state.active = true;
+        state.begin_update(&view, Command::Load, "不会提交");
+        assert!(take_commands(&state).is_empty());
+        state.saved(&view, Ok(config()), None, false);
+        view.set_tab(5);
+        state.begin_update(&view, Command::Save(config(), SaveKind::Limits), "正在保存");
+        state.begin_update(&view, Command::Load, "不会重复提交");
+        assert_eq!(take_commands(&state).len(), 1);
+        assert_eq!(view.status.borrow().as_str(), "正在保存");
+        attempt(
+            &mut state,
+            &view,
+            Reply::Config(Err("保存失败".into()), Some(SaveKind::Limits)),
+        );
+        assert!(!view.get_busy());
+        assert!(*view.failed.borrow());
+        assert_eq!(view.get_capacity().as_str(), "2");
+        assert_eq!(view.status.borrow().as_str(), "保存失败");
+        attempt(
+            &mut state,
+            &view,
+            Reply::Config(Ok(config()), Some(SaveKind::Limits)),
+        );
+        assert_eq!(view.toast.borrow().as_str(), "共享限制已保存");
+        attempt(
+            &mut state,
+            &view,
+            Reply::Config(Ok(config()), Some(SaveKind::Models)),
+        );
+        assert_eq!(view.toast.borrow().as_str(), "模型列表已保存");
+        view.set_tab(0);
+        let mut off = config();
+        off.sharing = false;
+        off.daily_limit = None;
+        attempt(&mut state, &view, Reply::Shared(Ok(off)));
+        assert_eq!(view.toast.borrow().as_str(), "本机共享已停止");
+        assert_eq!(view.daily_limit.borrow().as_str(), "不限额");
+        attempt(&mut state, &view, Reply::Shared(Ok(config())));
+        assert_eq!(view.toast.borrow().as_str(), "本机共享已开启");
+    }
+
+    #[test]
+    fn home_node_state_prioritizes_refresh_limit_and_cooldown_over_link_state() {
+        let (mut state, view) = isolated();
+        state.config = Some(config());
+        state.present_home(&view, "");
+        assert_eq!(view.node_status.borrow().as_str(), "更新中");
+        for (input, today, active, refreshing, expected) in [
+            ("已连接中心", 0, 0, false, "已连接"),
+            ("已接入中心", 0, 2, false, "已满载"),
+            ("正在连接中心", 0, 0, false, "正在连接"),
+            ("等待重连", 0, 0, false, "自动重连"),
+            ("冷却 5 秒", 0, 0, false, "冷却 5 秒"),
+            ("冷却 5 秒", 1_001, 2, false, "今日已达限"),
+            ("冷却 5 秒", 1_001, 2, true, "刷新中"),
+            ("凭据不可用", 0, 0, false, "未连接"),
+        ] {
+            state.monitor = Some(Monitor {
+                node_status: input.into(),
+                today,
+                active,
+                refreshing,
+                incomplete: today > 1_000,
+                ..Monitor::default()
+            });
+            state.present_home(&view, "");
+            assert_eq!(view.node_status.borrow().as_str(), expected);
+            assert_eq!(*view.connected.borrow(), expected == "已连接");
+            if today > 1_000 {
+                assert_eq!(view.remaining.borrow().as_str(), "剩余 0 Token");
+                assert_eq!(view.today_note.borrow().as_str(), "统计可能不完整");
+            }
+            if matches!(expected, "自动重连" | "未连接") {
+                assert_eq!(view.node_note.borrow().as_str(), input);
+            }
+        }
+        state.config = Some(Config {
+            sharing: false,
+            daily_limit: None,
+            ..config()
+        });
+        state.present_home(&view, "");
+        assert_eq!(view.node_status.borrow().as_str(), "未开启");
+        assert_eq!(view.today_note.borrow().as_str(), "开启后开始统计");
+        assert_eq!(view.remaining.borrow().as_str(), "不限制每日共享量");
+    }
+
+    #[test]
+    fn monitor_deadline_does_not_overlap_and_stale_monitor_cannot_change_role() {
+        let (mut state, view) = isolated();
+        let now = Instant::now();
+        state.config = Some(config());
+        state.active = true;
+        state.tab = 1;
+        view.set_tab(1);
+        state.nodes_polled = Some(now);
+        state.polled = Some(now);
+        assert_eq!(state.next_deadline(&view, || now), Some(now + MONITOR_POLL));
+        state.pump_view(&view, true, || now + MONITOR_POLL);
+        assert!(matches!(
+            take_commands(&state).as_slice(),
+            [Command::Monitor(0)]
+        ));
+        state.monitor_revision = 1;
+        state.pump_view(&view, true, || now + NODES_POLL);
+        assert!(matches!(
+            take_commands(&state).as_slice(),
+            [Command::Query(Query::Nodes, 0, _)]
+        ));
+        attempt(
+            &mut state,
+            &view,
+            Reply::Monitor(0, Ok(Monitor::default()), None, true),
+        );
+        assert!(!view.get_is_center());
+        assert!(!state.pending_monitor);
+        state.pump_view(&view, true, || now + MONITOR_POLL + MONITOR_POLL);
+        assert!(matches!(
+            take_commands(&state).as_slice(),
+            [Command::Monitor(1)]
+        ));
+    }
+}

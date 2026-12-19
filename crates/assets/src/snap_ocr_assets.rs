@@ -21,8 +21,6 @@ mod metadata;
 mod readiness;
 
 pub use download::download_asset;
-#[cfg(feature = "realtest")]
-pub use download::download_audio_archive_for_realtest;
 pub use install::initialize;
 pub use metadata::fetch_release_json;
 pub use readiness::{
@@ -36,18 +34,23 @@ use crate::asset_util::finalize_staging;
 #[cfg(test)]
 use {
     download::{
-        checked_download_total, download_asset_with, download_attempt, download_request,
-        NetworkDownloader,
+        checked_download_total, download_asset_with, download_attempt_scoped,
+        download_attempt_error, download_asset_scoped, download_body_budget, download_response_body,
+        http_status_failure,
+
+        is_read_timeout, proxy_direct_failure, request_retry, resolve_redirect, NetworkDownloader,
+        Retry,
     },
-    install::initialize_staged,
+    install::{initialize_staged_at_component, initialize_staged_with, initialize_with},
+
     manifest::{
-        load_manifest, write_notice, SnapAsset, SnapAssetManifest, SnapInferencePack, SnapLicense,
-        SnapWorker,
+        load_manifest, validate_manifest, write_notice, SnapAsset, SnapAssetManifest,
+        SnapInferencePack, SnapLicense, SnapMember, SnapWorker,
     },
-    metadata::fetch_release_json_with_proxy,
+    metadata::{fetch_release_json_with_proxy, read_release_body},
     readiness::{
-        local_asset_readiness, readiness_inference_pack, verify_bundled_worker, worker_readiness,
-        worker_ready, worker_repair_message, xberg_layout_ready,
+        asset_ready, local_asset_readiness, snapshot_readiness, verify_bundled_worker,
+        worker_readiness, worker_ready, worker_repair_message, xberg_layout_ready,
     },
 };
 
@@ -79,6 +82,20 @@ mod tests;
 )]
 #[cfg(test)]
 mod tests_initialize;
+#[rustfmt::skip]
+#[warn(
+    warnings,
+    unused_must_use,
+    unreachable_patterns,
+    unreachable_pub,
+    unused_variables,
+    rust_2018_idioms,
+    explicit_outlives_requirements,
+    elided_lifetimes_in_paths,
+    single_use_lifetimes
+)]
+#[cfg(test)]
+mod tests_manifest;
 #[rustfmt::skip]
 #[warn(
     warnings,

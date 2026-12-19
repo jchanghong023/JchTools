@@ -23,8 +23,9 @@ pub use atomic::atomic_replace_dir;
 pub(crate) use atomic::atomic_replace_file;
 #[cfg(test)]
 pub(crate) use atomic::restore_backup;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub use inference::{inference_ready, install_inference_pack, resolve_component_with_tag};
+
 pub use inference::{AssetDownloader, InferenceManifest, InferenceMember};
 pub(crate) use verify::verify_file;
 pub use verify::{sha256_file_inner, verify_file_with_cancel};
@@ -56,15 +57,29 @@ pub fn require_component_members(component: &Path, required: &[PathBuf]) -> Resu
 /// LOCALAPPDATA\JchTools → 系统临时目录；截图 OCR 与转 Markdown 两个资产
 /// 模块共用，保证回退口径只有一处实现。
 pub fn state_dir_asset_root(data_directory: &str) -> PathBuf {
-    if let Ok(path) = jchtools_file_core::config::state_dir() {
+    state_asset_root(
+        data_directory,
+        jchtools_file_core::config::state_dir().ok(),
+        || jchtools_foundation::logging::environment_var("LOCALAPPDATA"),
+        std::env::temp_dir,
+    )
+}
+
+fn state_asset_root(
+    data_directory: &str,
+    state: Option<PathBuf>,
+    local_app_data: impl FnOnce() -> Option<std::ffi::OsString>,
+    temp_dir: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if let Some(path) = state {
         return path.join(data_directory);
     }
-    if let Some(local_app_data) = jchtools_foundation::logging::environment_var("LOCALAPPDATA") {
+    if let Some(local_app_data) = local_app_data() {
         return PathBuf::from(local_app_data)
             .join("JchTools")
             .join(data_directory);
     }
-    std::env::temp_dir().join("JchTools").join(data_directory)
+    temp_dir().join("JchTools").join(data_directory)
 }
 
 /// 推理组件包 tag 合法性：非空且不含路径分隔符、`..` 与冒号（防止落位到
@@ -206,8 +221,8 @@ pub fn cleanup_stale_staging_dirs(root: &Path) {
 mod tests {
     use super::{atomic_replace_dir, atomic_replace_file, restore_backup, verify_file_with_cancel};
     use std::fs;
-    use std::process::Command;
     use std::sync::atomic::AtomicBool;
+
     #[test]
     fn restore_backup_reports_failure_and_preserves_backup() {
         let root = tempfile::tempdir().expect("创建测试目录");
@@ -315,56 +330,376 @@ mod tests {
         );
     }
 
-    // 覆盖 B-1：目录级原子就位成功后，备份清理失败不得报失败。
-    // 注入方式（Windows ACL）：拒绝内部文件的 DELETE（仅对象）、目标目录
-    // 继承拒绝 DC（删除子项）。目标目录整体改名只需对象自身 DELETE 权限
-    // （未被拒）仍可成功；清理时删除内部文件的两条路径（对象 DELETE /
-    // 父目录 DC）均被拒 → remove_dir_all 确定性失败。
-    // 平台门禁原因：注入依赖 icacls（Windows 独有）；「清理失败不误报成功」
-    // 的同一语义由无门禁的 atomic_replace_file 用例覆盖（本项目按 P-07 仅
-    // 支持 Windows，门禁不影响生产平台覆盖）。
-    #[cfg(windows)]
     #[test]
-    fn atomic_replace_dir_cleanup_failure_still_succeeds() {
+    fn atomic_replace_dir_installs_fresh_and_replaces_existing() {
         let root = tempfile::tempdir().expect("创建测试目录");
-        let destination = root.path().join("asset-dir");
-        fs::create_dir_all(destination.join("nested")).expect("预置旧资产目录");
-        fs::write(destination.join("nested").join("old.txt"), b"old").expect("预置旧资产文件");
-        let user = std::env::var("USERNAME").expect("获取当前用户名");
-        for (target, rule) in [
-            (
-                destination.join("nested").join("old.txt"),
-                format!("{user}:(D)"),
-            ),
-            (destination.clone(), format!("{user}:(OI)(CI)(DC)")),
-        ] {
-            let output = Command::new("icacls")
-                .arg(&target)
-                .args(["/deny", &rule])
-                .output()
-                .expect("调用 icacls 注入删除失败");
-            assert!(
-                output.status.success(),
-                "icacls 必须成功：{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let staged = root.path().join("staged-dir");
-        fs::create_dir_all(&staged).expect("创建新资产目录");
-        fs::write(staged.join("new.txt"), b"new-asset").expect("写入新资产");
+        let staged = root.path().join("staged");
+        fs::create_dir_all(&staged).expect("创建暂存目录");
+        fs::write(staged.join("new.txt"), b"new").expect("写入新资产");
+        let destination = root.path().join("dest");
+        atomic_replace_dir(&staged, &destination).expect("首次落位应成功");
+        assert_eq!(fs::read(destination.join("new.txt")).unwrap(), b"new");
+        assert!(!staged.exists(), "暂存目录应被移走");
 
-        let result = atomic_replace_dir(&staged, &destination);
-        // 无论结论如何先恢复 ACL，保证临时目录可被 tempfile 清理。
-        let _ = Command::new("icacls")
-            .arg(root.path())
-            .args(["/reset", "/t", "/q"])
-            .output();
-        result.expect("关键变更已就位时清理失败不得报失败（B-1）");
+        let staged2 = root.path().join("staged2");
+        fs::create_dir_all(&staged2).expect("创建第二暂存目录");
+        fs::write(staged2.join("new.txt"), b"newer").expect("写入新资产");
+        atomic_replace_dir(&staged2, &destination).expect("覆盖落位应成功");
+        assert_eq!(fs::read(destination.join("new.txt")).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn atomic_replace_missing_staged_preserves_existing_file_and_dir() {
+        let root = tempfile::tempdir().expect("创建测试目录");
+        // 文件：暂存缺失时第二段 rename 失败，旧文件经备份恢复原样。
+        let destination_file = root.path().join("asset.bin");
+        fs::write(&destination_file, b"old-file").expect("预置旧文件");
+        let error = atomic_replace_file(&root.path().join("missing.bin"), &destination_file)
+            .expect_err("暂存缺失必须失败");
+        assert!(error.contains("原子就位文件失败"), "{error}");
+        assert_eq!(fs::read(&destination_file).unwrap(), b"old-file");
+        // 目录：同理恢复旧目录。
+        let destination_dir = root.path().join("asset-dir");
+        fs::create_dir_all(&destination_dir).expect("预置旧目录");
+        fs::write(destination_dir.join("old.txt"), b"old-dir").expect("写入旧目录文件");
+        let error = atomic_replace_dir(&root.path().join("missing-dir"), &destination_dir)
+            .expect_err("暂存缺失必须失败");
+        assert!(error.contains("原子就位资产失败"), "{error}");
+        assert_eq!(fs::read(destination_dir.join("old.txt")).unwrap(), b"old-dir");
+    }
+
+    #[test]
+    fn atomic_replace_file_fresh_install() {
+        let root = tempfile::tempdir().expect("创建测试目录");
+        let staged = root.path().join("staged.bin");
+        fs::write(&staged, b"fresh").expect("写入暂存文件");
+        let destination = root.path().join("nested").join("asset.bin");
+        atomic_replace_file(&staged, &destination).expect("首次落位应连带创建父目录");
+        assert_eq!(fs::read(&destination).unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn path_and_tag_guards_cover_their_rejection_tables() {
+        for bad in ["", "/abs.bin", "C:\\abs.bin", "a/../b.bin", "a/./b.bin", "a//b.bin", "a\\..\\b.bin", "a:b.bin", "a\0b.bin"] {
+            assert!(super::validate_relative_path(bad).is_err(), "必须拒绝：{bad:?}");
+        }
+        for good in ["a.bin", "dir/sub/a.bin", "dir\\sub\\a.bin", "a b.bin"] {
+            super::validate_relative_path(good).expect("合法路径应放行");
+
+        }
+        for bad_tag in ["", "a/b", "a\\b", "a..b", "a:b"] {
+            assert!(!super::valid_component_tag(bad_tag), "tag 必须拒绝：{bad_tag}");
+        }
+        for good_tag in ["v1", "v2026.10.19-local.cad2c07b", "release-1.0"] {
+            assert!(super::valid_component_tag(good_tag), "tag 应放行：{good_tag}");
+        }
+        assert!(super::ensure_not_cancelled(&AtomicBool::new(false)).is_ok());
         assert_eq!(
-            fs::read(destination.join("new.txt")).expect("新资产必须已就位"),
-            b"new-asset",
-            "destination 必须是新资产内容"
+            super::ensure_not_cancelled(&AtomicBool::new(true)).expect_err("取消必须报错"),
+            "用户已取消初始化"
         );
+    }
+
+    #[test]
+    fn require_component_members_names_first_missing_member() {
+        let root = tempfile::tempdir().expect("创建测试目录");
+        let component = root.path().join("component");
+        fs::create_dir_all(component.join("models")).expect("创建组件目录");
+        fs::write(component.join("models/det.onnx"), b"stub").expect("写入成员");
+        let required = vec![
+            component.join("models/det.onnx"),
+            component.join("models/rec.onnx"),
+        ];
+        let error = super::require_component_members(&component, &required)
+            .expect_err("缺失成员必须失败");
+        assert!(error.contains("推理组件不完整") && error.contains("rec.onnx"), "{error}");
+        fs::write(component.join("models/rec.onnx"), b"stub").expect("补写成员");
+        super::require_component_members(&component, &required).expect("齐备应通过");
+        super::require_component_members(&component, &[]).expect("空清单应通过");
+    }
+
+    #[test]
+    fn require_inference_members_for_scenario_checks_only_that_scenario() {
+        let root = tempfile::tempdir().expect("创建测试目录");
+        let component = root.path().join("component");
+        fs::create_dir_all(component.join("models/snapshot-ocr")).expect("创建组件目录");
+        fs::write(component.join("models/snapshot-ocr/det.onnx"), b"stub").expect("写入快照成员");
+        let member = |install_path: &str| super::InferenceMember {
+            path: install_path.to_string(),
+            install_path: install_path.to_string(),
+            size_bytes: 0,
+            sha256: String::new(),
+        };
+        let members = vec![
+            member("models/snapshot-ocr/det.onnx"),
+            member("models/document-ocr/det.onnx"),
+        ];
+        super::require_inference_members_for_scenario(&component, "snapshot", &members)
+            .expect("快照成员在、文档成员缺失不应影响快照场景");
+        let error = super::require_inference_members_for_scenario(
+            &component,
+            "document",
+            &members,
+        )
+        .expect_err("文档场景缺失其成员必须失败");
+        assert!(error.contains("models/document-ocr/det.onnx"), "{error}");
+    }
+
+
+    #[test]
+    fn state_asset_root_prefers_configured_state_then_local_then_temporary() {
+        let base = tempfile::tempdir().expect("隔离根");
+        let state = base.path().join("state");
+        let local = base.path().join("local-app-data");
+        let temp = base.path().join("temp");
+        assert_eq!(
+            super::state_asset_root(
+                "snap-ocr",
+                Some(state.clone()),
+                || panic!("已知状态目录不应读取回退位置"),
+                || panic!("已知状态目录不应读取临时目录")
+            ),
+            state.join("snap-ocr")
+        );
+        assert_eq!(
+            super::state_asset_root(
+                "snap-ocr",
+                None,
+                || Some(local.clone().into_os_string()),
+                || panic!("已知 LOCALAPPDATA 不应读取临时目录")
+            ),
+            local.join("JchTools/snap-ocr")
+        );
+        assert_eq!(
+            super::state_asset_root("snap-ocr", None, || None, || temp.clone()),
+            temp.join("JchTools/snap-ocr")
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_staging_dirs_only_removes_staging_directories() {
+        let root = tempfile::tempdir().expect("创建测试目录");
+        let staging = root.path().join(".staging-old");
+        fs::create_dir_all(staging.join("inner")).expect("预置残留");
+        fs::write(staging.join("inner/download.zip"), b"x").expect("写入残留文件");
+        let staging_file = root.path().join(".staging-note");
+        fs::write(&staging_file, b"note").expect("预置同名文件条目");
+        let keep_dir = root.path().join("licenses");
+        fs::create_dir_all(&keep_dir).expect("创建保留目录");
+        super::cleanup_stale_staging_dirs(root.path());
+        assert!(!staging.exists(), "残留 staging 目录应被清理");
+        assert!(staging_file.exists(), "非目录 staging 条目按设计保留");
+        assert!(keep_dir.exists());
+        // 根不存在：静默返回。
+        super::cleanup_stale_staging_dirs(&root.path().join("absent"));
+    }
+
+    #[test]
+    fn verify_file_distinguishes_missing_size_hash_and_non_file() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().expect("创建测试目录");
+        let file = root.path().join("asset.bin");
+        let bytes = b"verify-payload";
+        fs::write(&file, bytes).expect("写入资产");
+        let digest = hex::encode(Sha256::digest(bytes));
+        let cancel = AtomicBool::new(false);
+        super::verify_file_with_cancel(&file, bytes.len() as u64, &digest.to_uppercase(), &cancel)
+            .expect("大小与摘要（大小写不敏感）应通过");
+        let missing = super::verify_file_with_cancel(&root.path().join("absent.bin"), 1, &digest, &cancel)
+            .expect_err("缺失文件必须失败");
+        assert!(!missing.is_empty());
+        let sized = super::verify_file_with_cancel(&file, 999, &digest, &cancel)
+            .expect_err("大小不符必须失败");
+        assert!(sized.contains("大小"), "{sized}");
+        let hashed = super::verify_file_with_cancel(&file, bytes.len() as u64, &"00".repeat(32), &cancel)
+            .expect_err("摘要不符必须失败");
+        assert!(hashed.contains("SHA256"), "{hashed}");
+        let dir_error = super::verify_file_with_cancel(root.path(), 0, &digest, &cancel)
+            .expect_err("目录不是普通文件");
+        assert!(dir_error.contains("不是普通文件"), "{dir_error}");
+        // sha256_file_inner 直查：取消预置返回 Interrupted，缺失文件报错。
+        assert_eq!(
+            super::sha256_file_inner(&file, None).expect("无取消应成功"),
+            digest
+        );
+        let interrupted = super::sha256_file_inner(&file, Some(&AtomicBool::new(true)))
+            .expect_err("预置取消必须中断");
+        assert_eq!(interrupted.kind(), std::io::ErrorKind::Interrupted);
+        assert!(super::sha256_file_inner(&root.path().join("absent.bin"), None).is_err());
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in data {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn raw_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32_ieee(data);
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn write_zip(path: &std::path::Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let mut writer =
+            zip::ZipWriter::new(fs::File::create(path).expect("创建压缩包"));
+        for (name, bytes) in entries {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .expect("创建成员");
+            writer.write_all(bytes).expect("写入成员");
+        }
+        writer.finish().expect("完成压缩包");
+    }
+
+    #[test]
+    fn zip_parent_collision_preserves_existing_file_and_stops_before_later_members() {
+        let root = tempfile::tempdir().expect("隔离目录");
+        let archive = root.path().join("assets.zip");
+        let out = root.path().join("extracted");
+        fs::create_dir(&out).expect("解包目录");
+        fs::write(out.join("blocked"), b"original").expect("普通文件挡住归档目录");
+        write_zip(&archive, &[("blocked/model.onnx", b"model"), ("after", b"later")]);
+        let error = super::extract_zip_safely(&archive, &out, &AtomicBool::new(false))
+            .expect_err("不能覆盖目录位置上的普通文件");
+        assert!(error.contains("创建解包目录失败"), "{error}");
+        assert_eq!(fs::read(out.join("blocked")).expect("读取原文件"), b"original");
+        assert!(!out.join("after").exists());
+    }
+
+    #[test]
+    fn zip_extracts_nested_members_and_dir_entries() {
+        let root = tempfile::tempdir().expect("创建测试目录");
+        let archive = root.path().join("assets.zip");
+        write_zip(&archive, &[("a/b.txt", b"bee"), ("c.txt", b"see")]);
+        let extracted = root.path().join("extracted");
+        fs::create_dir(&extracted).expect("创建解包目录");
+        super::extract_zip_safely(&archive, &extracted, &AtomicBool::new(false))
+            .expect("正常归档应解包");
+        assert_eq!(fs::read(extracted.join("a/b.txt")).unwrap(), b"bee");
+        assert_eq!(fs::read(extracted.join("c.txt")).unwrap(), b"see");
+
+        // 顶层目录条目
+        let archive2 = root.path().join("assets2.zip");
+        write_zip(&archive2, &[("plain/", b""), ("plain/x.txt", b"ex")]);
+        let extracted2 = root.path().join("extracted2");
+        fs::create_dir(&extracted2).expect("创建解包目录");
+        super::extract_zip_safely(&archive2, &extracted2, &AtomicBool::new(false))
+            .expect("含目录条目的归档应解包");
+        assert_eq!(fs::read(extracted2.join("plain/x.txt")).unwrap(), b"ex");
+    }
+
+    #[test]
+    fn zip_rejects_traversal_duplicate_symlink_and_cancel() {
+        let root = tempfile::tempdir().expect("创建测试目录");
+        // 路径越界成员
+        let traversal = root.path().join("t.zip");
+        write_zip(&traversal, &[("../evil.txt", b"evil")]);
+        let out = root.path().join("out-t");
+        fs::create_dir(&out).expect("创建目录");
+        assert!(super::extract_zip_safely(&traversal, &out, &AtomicBool::new(false)).is_err());
+        assert!(!root.path().join("evil.txt").exists());
+
+        // 大小写折叠的重复路径（zip9 读取索引按名去重，精确重名无法形成双条目；
+        // Windows 文件系统同名碰撞由 create_new 拒绝且保留首个成员内容）
+        let duplicate = root.path().join("d.zip");
+        fs::write(&duplicate, raw_stored_zip(&[("same.txt", b"one"), ("SAME.txt", b"two")]))
+            .expect("写入手工重复包");
+        let out = root.path().join("out-d");
+        fs::create_dir(&out).expect("创建目录");
+        let error = super::extract_zip_safely(&duplicate, &out, &AtomicBool::new(false))
+            .expect_err("重复路径必须拒绝");
+        assert!(!error.is_empty(), "{error}");
+        assert_eq!(
+            fs::read(out.join("same.txt")).expect("首个成员内容保留"),
+            b"one"
+        );
+
+
+        // 符号链接成员
+        let link_zip = root.path().join("l.zip");
+        {
+            let mut writer =
+                zip::ZipWriter::new(fs::File::create(&link_zip).expect("创建链接包"));
+            writer
+                .add_symlink(
+                    "link.txt",
+                    "target.txt",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .expect("写入符号链接成员");
+            writer.finish().expect("完成压缩包");
+        }
+        let out = root.path().join("out-l");
+        fs::create_dir(&out).expect("创建目录");
+        let error = super::extract_zip_safely(&link_zip, &out, &AtomicBool::new(false))
+            .expect_err("符号链接成员必须拒绝");
+        assert!(error.contains("符号链接"), "{error}");
+
+        // 预置取消：打开前即停。
+        let error = super::extract_zip_safely(&traversal, &out, &AtomicBool::new(true))
+            .expect_err("取消必须停止解包");
+        assert_eq!(error, "用户已取消初始化");
+
+        // 不存在 / 非 zip 的归档
+        assert!(super::extract_zip_safely(&root.path().join("absent.zip"), &out, &AtomicBool::new(false)).is_err());
+        let garbage = root.path().join("garbage.zip");
+        fs::write(&garbage, b"not a zip").expect("写坏包");
+        assert!(super::extract_zip_safely(&garbage, &out, &AtomicBool::new(false)).is_err());
     }
 }

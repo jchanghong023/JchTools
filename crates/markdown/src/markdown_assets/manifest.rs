@@ -105,7 +105,7 @@ pub(super) fn parse_manifest(text: &str) -> Result<AssetManifest, String> {
 }
 
 pub(super) fn asset_root() -> PathBuf {
-    if cfg!(test) || cfg!(feature = "test-hooks") {
+    if cfg!(test) {
         if let Some(path) = std::env::var_os("JCHTOOLS_MARKDOWN_TEST_ASSET_ROOT") {
             let path = PathBuf::from(path);
             if path.is_absolute() {

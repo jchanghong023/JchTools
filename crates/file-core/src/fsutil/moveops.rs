@@ -190,12 +190,20 @@ fn systemtime_to_filetime(
 /// 满足 S-01 忠实移动要求）；确因跨文件系统失败时按「不覆盖完整复制 → 设置创建/修改
 /// 时间 → 删除源项」执行，复制、写时间或删除任一失败都保留源项并如实报错。
 pub fn move_file_preserving_times(source: &Path, target: &Path) -> Result<()> {
+    move_file_with_rename(source, target, rename_noreplace)
+}
+
+pub(super) fn move_file_with_rename(
+    source: &Path,
+    target: &Path,
+    rename: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let span = jchtools_foundation::logging::operation_span("fsutil", "move_file");
     let _entered = span.enter();
     let started = std::time::Instant::now();
     tracing::debug!(event = "filesystem_move_started", "保留时间移动开始");
     let result: Result<()> = (|| {
-        match rename_noreplace(source, target) {
+        match rename(source, target) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let cross_volume = error

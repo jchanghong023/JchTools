@@ -7,8 +7,6 @@ use super::{transport, Event, Fault, Sample, Totals};
 
 mod http;
 pub mod model_test;
-#[cfg(all(test, feature = "realtest"))]
-pub(super) mod realtest;
 mod request;
 mod response;
 #[cfg(test)]
@@ -32,7 +30,32 @@ pub(super) fn validate(body: &mut Value, models: &[String]) -> Result<(), Fault>
     }
 }
 
+fn connect_gateway(time: &http::Time<'_>, remaining: Duration) -> Result<impl Read + Write, Fault> {
+    let socket = transport::https(HOST, PORT, remaining, &|| time.check().is_err())
+        .map_err(|fault| time.check().err().unwrap_or(fault))?;
+    socket
+        .sock
+        .set_read_timeout(Some(IO_POLL))
+        .map_err(|_| Fault::Broken)?;
+    socket
+        .sock
+        .set_write_timeout(Some(IO_POLL))
+        .map_err(|_| Fault::Broken)?;
+    Ok(socket)
+}
+
 pub(super) fn probe(
+    model: &str,
+    token: &str,
+    deadline: Instant,
+    emit: &mut dyn FnMut(Event) -> bool,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), Fault> {
+    probe_with(connect_gateway, model, token, deadline, emit, cancel)
+}
+
+fn probe_with<S: Read + Write>(
+    connect: impl FnOnce(&http::Time<'_>, Duration) -> Result<S, Fault>,
     model: &str,
     token: &str,
     deadline: Instant,
@@ -44,7 +67,8 @@ pub(super) fn probe(
         "max_tokens":16,"thinking":{"type":"disabled"},
     });
     let mut text = false;
-    let (_, fault) = call(
+    let (_, fault) = call_with(
+        connect,
         &body,
         token,
         deadline,
@@ -75,6 +99,17 @@ pub(super) fn call(
     emit: &mut dyn FnMut(Event) -> bool,
     cancel: &dyn Fn() -> bool,
 ) -> (Sample, Option<Fault>) {
+    call_with(connect_gateway, body, token, deadline, emit, cancel)
+}
+
+fn call_with<S: Read + Write>(
+    connect: impl FnOnce(&http::Time<'_>, Duration) -> Result<S, Fault>,
+    body: &Value,
+    token: &str,
+    deadline: Instant,
+    emit: &mut dyn FnMut(Event) -> bool,
+    cancel: &dyn Fn() -> bool,
+) -> (Sample, Option<Fault>) {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let span =
         jchtools_foundation::logging::operation_span_with_id("codeagent", "gateway", &operation_id);
@@ -96,7 +131,7 @@ pub(super) fn call(
         created: None,
     };
     let time = http::Time::new(deadline, cancel, result.started);
-    let status = result.run(body, token, &time);
+    let status = result.run_with(connect, body, token, &time);
     if status.is_ok() {
         tracing::info!(
             component = "codeagent",
@@ -140,7 +175,13 @@ impl Call<'_> {
         }
     }
 
-    fn run(&mut self, body: &Value, token: &str, time: &http::Time<'_>) -> Result<(), Fault> {
+    fn run_with<S: Read + Write>(
+        &mut self,
+        connect: impl FnOnce(&http::Time<'_>, Duration) -> Result<S, Fault>,
+        body: &Value,
+        token: &str,
+        time: &http::Time<'_>,
+    ) -> Result<(), Fault> {
         time.check()?;
         // 拒绝控制字符，避免将无效本机凭据变成额外的 HTTP 头。
         if token.is_empty() || token.bytes().any(|c| c.is_ascii_control()) {
@@ -148,21 +189,8 @@ impl Call<'_> {
         }
         let payload = serde_json::to_vec(&request::build(body)?).map_err(|_| Fault::Invalid)?;
         let remaining = time.remaining()?.min(super::CONNECT_LIMIT);
-        #[cfg(test)]
-        if let Some(mut transport) = transport::isolated().then(tests::mock_transport).flatten() {
-            return self.exchange(&mut transport, token, &payload, time);
-        }
-        let socket = transport::https(HOST, PORT, remaining, &|| time.check().is_err())
-            .map_err(|fault| time.check().err().unwrap_or(fault))
-            .inspect_err(|fault| self.log_failure("connect", *fault))?;
-        socket
-            .sock
-            .set_read_timeout(Some(IO_POLL))
-            .map_err(|_| Fault::Broken)?;
-        socket
-            .sock
-            .set_write_timeout(Some(IO_POLL))
-            .map_err(|_| Fault::Broken)?;
+        let socket =
+            connect(time, remaining).inspect_err(|fault| self.log_failure("connect", *fault))?;
         self.exchange(socket, token, &payload, time)
     }
 

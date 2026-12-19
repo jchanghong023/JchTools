@@ -277,17 +277,34 @@ impl Controller {
     }
 
     fn start(&mut self) -> Result<Status, String> {
+        self.start_with(
+            check_platform,
+            credentials::configured,
+            Lease::try_acquire,
+            root,
+            |run| forward(run, &WindowsForwarding),
+        )
+    }
+
+    fn start_with(
+        &mut self,
+        platform: impl FnOnce() -> Result<(), String>,
+        configured: impl FnOnce() -> Result<bool, String>,
+        acquire: impl FnOnce() -> Result<Option<Lease>, String>,
+        root: impl FnOnce() -> Result<PathBuf, String>,
+        work: impl FnOnce(&Run) -> Result<(), String> + Send + std::panic::UnwindSafe + 'static,
+    ) -> Result<Status, String> {
         if let Some(run) = &self.run {
             let status = run.snapshot();
             if status.phase.active() {
                 return Ok(status);
             }
         }
-        check_platform()?;
-        if !credentials::configured()? {
+        platform()?;
+        if !configured()? {
             return Err("未配置 DB Key，请先在设置中保存 WeLink 数据库密钥".into());
         }
-        let Some(lease) = Lease::try_acquire()? else {
+        let Some(lease) = acquire()? else {
             return Ok(busy_status());
         };
         let root = root()?;
@@ -310,7 +327,7 @@ impl Controller {
             .spawn(move || {
                 let _span = span.enter();
                 tracing::info!(event = "welink_forwarding_started", "启动 WeLink 转发后台");
-                let result = std::panic::catch_unwind(|| forward(&worker))
+                let result = std::panic::catch_unwind(|| work(&worker))
                     .unwrap_or_else(|_| Err("WeLink 转发后台异常结束，未确认消息仍保留".into()));
                 worker.finish(result, Some(lease));
                 drop(lifetime);
@@ -537,24 +554,24 @@ struct Source<'a, H = history::History> {
     next_check: Instant,
 }
 
-impl<'a> Source<'a> {
-    fn open(key: &'a str, pid: u32) -> Result<Self, String> {
-        let history = history::History::open(key)?;
+impl<'a, D: history::ReadRows> Source<'a, history::History<D>> {
+    fn open(key: &'a str, pid: u32, io: &impl Forwarding<Db = D>) -> Result<Self, String> {
+        let history = io.open_history(key)?;
         Ok(Source {
             key,
             pid: Some(pid),
             account: history.account.clone(),
             group: history.group.clone(),
             history: Some(history),
-            next_check: Instant::now() + CLIENT_POLL,
+            next_check: io.now() + CLIENT_POLL,
         })
     }
 
-    fn current(&mut self) -> Result<&history::History, String> {
+    fn current(&mut self, io: &impl Forwarding<Db = D>) -> Result<&history::History<D>, String> {
         self.current_at(
-            Instant::now(),
-            history::client_pid,
-            history::History::open,
+            io.now(),
+            || io.client_pid(),
+            |key| io.open_history(key),
             |source| (&source.account, &source.group),
         )
     }
@@ -604,7 +621,10 @@ struct Flight {
 }
 
 impl Flight {
-    fn start(transmitter: transfer::Transfer, zip: PathBuf) -> Result<Self, String> {
+    fn start(
+        zip: PathBuf,
+        upload: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, String> {
         let target = zip.clone();
         let operation_id = jchtools_foundation::logging::new_operation_id();
         let span = tracing::info_span!(
@@ -618,7 +638,7 @@ impl Flight {
             .name("welink-upload".into())
             .spawn(move || {
                 let _span = span.enter();
-                transmitter.upload(&target)
+                upload(&target)
             })
             .map_err(|error| {
                 tracing::warn!(
@@ -703,7 +723,60 @@ fn now_label() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-fn forward(run: &Run) -> Result<(), String> {
+/// External dependencies of the worker. The durable queue and batch format
+/// belong to the worker and are shared by both adapters.
+trait Forwarding {
+    type Db: history::ReadRows;
+    type Transmitter: Clone + Send + 'static;
+
+    fn key(&self) -> Result<credentials::Secret, String>;
+    fn transmitter(&self) -> Result<Self::Transmitter, String>;
+    fn client_pid(&self) -> Result<Option<u32>, String>;
+    fn open_history(&self, key: &str) -> Result<history::History<Self::Db>, String>;
+    fn upload(transmitter: Self::Transmitter, path: &Path) -> Result<(), String>;
+    fn paused(&self) -> bool;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wait(&self, run: &Run, duration: Duration) {
+        run.wait_tick(duration);
+    }
+}
+
+struct WindowsForwarding;
+
+impl Forwarding for WindowsForwarding {
+    type Db = history::NativeDatabase;
+    type Transmitter = transfer::Transfer;
+
+    fn key(&self) -> Result<credentials::Secret, String> {
+        credentials::load()
+    }
+
+    fn transmitter(&self) -> Result<Self::Transmitter, String> {
+        transfer::Transfer::configured()
+    }
+
+    fn client_pid(&self) -> Result<Option<u32>, String> {
+        history::client_pid()
+    }
+
+    fn open_history(&self, key: &str) -> Result<history::History<Self::Db>, String> {
+        history::History::open(key)
+    }
+
+    fn upload(transmitter: Self::Transmitter, path: &Path) -> Result<(), String> {
+        transmitter.upload(path)
+    }
+
+    fn paused(&self) -> bool {
+        app_exit::paused()
+    }
+}
+
+fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), String> {
     if run.stopping() {
         return Ok(());
     }
@@ -711,23 +784,23 @@ fn forward(run: &Run) -> Result<(), String> {
     if run.stopping() {
         return Ok(());
     }
-    let secret = credentials::load()?;
+    let secret = io.key()?;
     if run.stopping() {
         return Ok(());
     }
-    let transfer = transfer::Transfer::configured()?;
+    let transfer = io.transmitter()?;
     if run.stopping() {
         return Ok(());
     }
-    let pid = history::client_pid()?.ok_or("请先启动并登录 WeLink")?;
+    let pid = io.client_pid()?.ok_or("请先启动并登录 WeLink")?;
     if run.stopping() {
         return Ok(());
     }
-    let mut source = Source::open(secret.as_str().trim(), pid)?;
+    let mut source = Source::open(secret.as_str().trim(), pid, io)?;
     if run.stopping() {
         return Ok(());
     }
-    let history = source.current()?;
+    let history = source.current(io)?;
     let mut cursor = history.tail()?;
     if run.stopping() {
         return Ok(());
@@ -737,28 +810,28 @@ fn forward(run: &Run) -> Result<(), String> {
         return Ok(());
     }
     tracing::info!(event = "welink_ready", account_path = %source.account.display(), group = %source.group, cursor, pending = queue.count(), "WeLink 转发已就绪");
-    let begin = Instant::now();
+    let begin = io.now();
     let mut in_flight = None;
     let mut upload_error = None;
     while !run.stopping() {
-        let tick = Instant::now();
+        let tick = io.now();
         let result = (|| {
             let had_upload = in_flight.is_some();
             let failure = finish_upload(&mut in_flight, &mut queue, run, false)?;
             if had_upload && in_flight.is_none() {
                 upload_error.clone_from(&failure);
             }
-            if app_exit::paused() || run.stopping() {
+            if io.paused() || run.stopping() {
                 return Ok(());
             }
-            let history = source.current()?;
+            let history = source.current(io)?;
             if run.stopping() {
                 return Ok(());
             }
             if collect(
                 &mut queue,
                 &mut cursor,
-                || begin.elapsed(),
+                || io.now() - begin,
                 |cursor| {
                     let ids = history.after(cursor)?;
                     Ok(if run.stopping() { Vec::new() } else { ids })
@@ -771,14 +844,17 @@ fn forward(run: &Run) -> Result<(), String> {
                 });
             }
             if in_flight.is_none() && failure.is_none() && !run.stopping() {
-                let zip = queue.pack(begin.elapsed(), |ids, path| {
+                let zip = queue.pack(io.now() - begin, |ids, path| {
                     transfer::pack(&history.account, &history.messages(ids)?, path)
                 })?;
                 if let Some(zip) = zip {
                     // 与停止标记在同一锁下判断；退出确认期间也不新开上传。
                     let mut state = run.lock();
-                    if state.stop.is_none() && !app_exit::paused() {
-                        in_flight = Some(Flight::start(transfer.clone(), zip)?);
+                    if state.stop.is_none() && !io.paused() {
+                        let transmitter = transfer.clone();
+                        in_flight = Some(Flight::start(zip, move |path| {
+                            F::upload(transmitter, path)
+                        })?);
                         state.status.phase = Phase::Uploading;
                     }
                 }
@@ -817,7 +893,7 @@ fn forward(run: &Run) -> Result<(), String> {
             status.error = error;
             false
         });
-        run.wait_tick(POLL.saturating_sub(tick.elapsed()));
+        io.wait(run, POLL.saturating_sub(io.now() - tick));
     }
     if let Some(error) = finish_upload(&mut in_flight, &mut queue, run, true)? {
         tracing::warn!(event = "welink_inflight_unconfirmed", %error, "停止时上传未确认，保留原包");
@@ -857,5 +933,7 @@ fn create_state_dir(root: &Path) -> Result<(), String> {
     result.map_err(|_| "无法创建 WeLink 待发状态目录，请检查权限和磁盘空间".into())
 }
 
+#[cfg(test)]
+mod forwarding_tests;
 #[cfg(test)]
 mod tests;

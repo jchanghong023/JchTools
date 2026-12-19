@@ -1,4 +1,4 @@
-use super::download::{announce_tls, download_request, is_read_timeout, Retry};
+use super::download::{announce_tls, download_request, is_read_timeout, send_http, RequestSender, Retry};
 use crate::asset_util::ensure_not_cancelled;
 use std::io::Read;
 use std::sync::atomic::AtomicBool;
@@ -12,15 +12,16 @@ pub fn fetch_release_json(
     progress: &mut dyn FnMut(String),
 ) -> Result<serde_json::Value, String> {
     let proxy = jchtools_foundation::system_proxy::read();
-    fetch_release_json_with_proxy(url, cancel, progress, &proxy)
+    fetch_release_json_with_proxy(url, cancel, progress, &proxy, &mut send_http)
 }
 
-// 测试注入代理策略，仍消费真实 GET 响应、读取边界与 JSON 解析路径。
+// 每次尝试消费 HTTP 响应，代理回退与 JSON 解析不依赖实际发送方式。
 pub(super) fn fetch_release_json_with_proxy(
     url: &str,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
     proxy: &jchtools_foundation::system_proxy::SystemProxy,
+    send: &mut RequestSender<'_>,
 ) -> Result<serde_json::Value, String> {
     const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
     let span =
@@ -60,7 +61,9 @@ pub(super) fn fetch_release_json_with_proxy(
                 // 发布元数据上限 2MB，60 秒总预算与既有单次读超时口径相当。
                 Duration::from_secs(60),
                 &request_id,
+                send,
             )
+
             .map_err(|(message, retry)| (message, retry == Retry::Direct))?;
             let status = response.status().as_u16();
             if (300..400).contains(&status) {
@@ -72,43 +75,18 @@ pub(super) fn fetch_release_json_with_proxy(
                     "发布元数据响应为重定向，按既有策略不跟随并继续解析响应"
                 );
             }
-            let mut reader = response.into_body().into_reader();
-            let mut bytes = Vec::new();
-            let mut buffer = [0_u8; 8192];
             stage = "body_read";
-            tracing::debug!(
-                event = "release_metadata_body_started",
-                read_timeout_ms = 60_000,
-                "发布元数据读取开始"
-            );
-            loop {
-                ensure_not_cancelled(cancel).map_err(|error| (error, false))?;
-                let read = reader.read(&mut buffer).map_err(|error| {
-                    tracing::warn!(event = "release_metadata_read_failed", stage, error_kind = ?error.kind(), error_code = error.raw_os_error(), timed_out = is_read_timeout(&error), elapsed_ms = jchtools_foundation::logging::elapsed_ms(attempt_started), "读取发布元数据失败");
-                    (format!("读取发布元数据失败：{error}"), true)
-                })?;
-                if read == 0 {
-                    break;
+            let reader = response.into_body().into_reader();
+            match read_release_body(reader, cancel, attempt_started, MAX_METADATA_BYTES) {
+                Ok(body) => {
+                    byte_count = body.bytes;
+                    Ok(body.value)
                 }
-                if bytes.len().saturating_add(read) > MAX_METADATA_BYTES {
-                    stage = "size_limit";
-                    return Err(("发布元数据超过大小上限".into(), false));
+                Err((message, retryable, err_stage)) => {
+                    stage = err_stage;
+                    Err((message, retryable))
                 }
-                bytes.extend_from_slice(&buffer[..read]);
-                byte_count = bytes.len();
             }
-            ensure_not_cancelled(cancel).map_err(|error| (error, false))?;
-            stage = "json_parse";
-            tracing::debug!(
-                event = "release_metadata_body_completed",
-                bytes = byte_count,
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(attempt_started),
-                "发布元数据读取完成"
-            );
-            serde_json::from_slice(&bytes).map_err(|error| {
-                tracing::error!(event = "release_metadata_parse_failed", stage, error_type = "Json", error_category = ?error.classify(), line = error.line(), column = error.column(), "发布元数据 JSON 解析失败");
-                (format!("发布元数据不是有效 JSON：{error}"), false)
-            })
         })();
         match attempt {
             Ok(value) => {
@@ -161,4 +139,58 @@ pub(super) fn fetch_release_json_with_proxy(
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub(super) struct ReleaseBody {
+    pub(super) value: serde_json::Value,
+    pub(super) bytes: usize,
+}
+
+/// 有界读取响应体并解析 JSON：逐块响应取消、超过上限即拒绝、读错可重试；
+/// 返回的阶段名供调用方日志沿用原 stage 口径。离线测试直接以内存读取器驱动。
+pub(super) fn read_release_body(
+    mut reader: impl Read,
+    cancel: &AtomicBool,
+    attempt_started: std::time::Instant,
+    max_bytes: usize,
+) -> Result<ReleaseBody, (String, bool, &'static str)> {
+    let mut stage = "body_read";
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    tracing::debug!(
+        event = "release_metadata_body_started",
+        read_timeout_ms = 60_000,
+        "发布元数据读取开始"
+    );
+    loop {
+        ensure_not_cancelled(cancel).map_err(|error| (error, false, stage))?;
+        let read = reader.read(&mut buffer).map_err(|error| {
+            tracing::warn!(event = "release_metadata_read_failed", stage, error_kind = ?error.kind(), error_code = error.raw_os_error(), timed_out = is_read_timeout(&error), elapsed_ms = jchtools_foundation::logging::elapsed_ms(attempt_started), "读取发布元数据失败");
+            (format!("读取发布元数据失败：{error}"), true, stage)
+        })?;
+        if read == 0 {
+            break;
+        }
+        if bytes.len().saturating_add(read) > max_bytes {
+            return Err(("发布元数据超过大小上限".into(), false, "size_limit"));
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    ensure_not_cancelled(cancel).map_err(|error| (error, false, stage))?;
+    stage = "json_parse";
+    tracing::debug!(
+        event = "release_metadata_body_completed",
+        bytes = bytes.len(),
+        elapsed_ms = jchtools_foundation::logging::elapsed_ms(attempt_started),
+        "发布元数据读取完成"
+    );
+    let value = serde_json::from_slice(&bytes).map_err(|error| {
+        tracing::error!(event = "release_metadata_parse_failed", stage, error_type = "Json", error_category = ?error.classify(), line = error.line(), column = error.column(), "发布元数据 JSON 解析失败");
+        (format!("发布元数据不是有效 JSON：{error}"), false, stage)
+    })?;
+    Ok(ReleaseBody {
+        bytes: bytes.len(),
+        value,
+    })
 }

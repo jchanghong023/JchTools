@@ -11,8 +11,6 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-realtest = ["jchtools-foundation/realtest", "dep:url", "dep:windows-sys"]
-test-hooks = ["jchtools-file-core/test-hooks", "jchtools-foundation/test-hooks"]
 perf-tracing = ["jchtools-file-core/perf-tracing", "jchtools-foundation/perf-tracing"]
 
 [dependencies]
@@ -20,14 +18,9 @@ anyhow = { workspace = true }
 jchtools-file-core = { workspace = true }
 jchtools-foundation = { workspace = true }
 tracing = { workspace = true }
-url = { workspace = true, optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-windows-sys = { workspace = true }
 
 [lints]
 workspace = true

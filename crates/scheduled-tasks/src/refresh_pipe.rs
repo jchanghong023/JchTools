@@ -36,8 +36,8 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-fn identity(root: &Path) -> Result<(String, &str), String> {
-    let user = jchtools_foundation::process_identity::user_session_key()?;
+fn identity<'a>(root: &Path, user: Result<&'a str, String>) -> Result<(String, &'a str), String> {
+    let user = user?;
     let (sid, _) = user
         .split_once("-session-")
         .ok_or("Windows 用户会话身份无效")?;
@@ -53,9 +53,33 @@ fn identity(root: &Path) -> Result<(String, &str), String> {
 }
 
 pub(crate) fn request(root: &Path, pid: u32, cancel: &dyn Fn() -> bool) -> bool {
+    request_with::<File>(
+        root,
+        pid,
+        cancel,
+        jchtools_foundation::process_identity::user_session_key,
+    )
+}
+
+pub(crate) fn request_with<T: Pipe>(
+    root: &Path,
+    pid: u32,
+    cancel: &dyn Fn() -> bool,
+    user: impl FnOnce() -> Result<&'static str, String>,
+) -> bool {
+    request_opening(root, pid, cancel, user, T::open)
+}
+
+fn request_opening<T: Pipe>(
+    root: &Path,
+    pid: u32,
+    cancel: &dyn Fn() -> bool,
+    user: impl FnOnce() -> Result<&'static str, String>,
+    mut open: impl FnMut(&str) -> io::Result<T>,
+) -> bool {
     let request_id = jchtools_foundation::logging::new_operation_id();
     let resolving = Instant::now();
-    let Ok((name, _)) = identity(root) else {
+    let Ok((name, _)) = identity(root, user()) else {
         tracing::warn!(event = "refresh_pipe_request_failed", %request_id, attempt = 1, stage = "identity", target_pid = pid, elapsed_ms = jchtools_foundation::logging::elapsed_ms(resolving), "刷新管道身份解析失败");
         return false;
     };
@@ -69,13 +93,7 @@ pub(crate) fn request(root: &Path, pid: u32, cancel: &dyn Fn() -> bool) -> bool 
                 tracing::warn!(event = "refresh_pipe_request_failed", %request_id, attempt = 1, stage = "connect_timeout_or_cancel", elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "刷新管道连接中止");
                 return false;
             }
-            match OpenOptions::new()
-                .read(true)
-                .write(true)
-                // 允许服务识别客户端，但不能模拟客户端执行其他动作。
-                .security_qos_flags(SECURITY_IDENTIFICATION)
-                .open(&name)
-            {
+            match open(&name) {
                 Ok(pipe) => {
                     tracing::debug!(event="refresh_pipe_connected", %request_id, attempt, target_pid=pid, "刷新管道已连接");
                     break pipe;
@@ -90,26 +108,16 @@ pub(crate) fn request(root: &Path, pid: u32, cancel: &dyn Fn() -> bool) -> bool 
                 }
             }
         };
-        let handle = pipe.as_raw_handle().cast();
-        let mut actual_pid = 0;
-        // SAFETY: handle 是已连接的管道，actual_pid 是可写 DWORD。
-        let identity_ok = unsafe { GetNamedPipeServerProcessId(handle, &raw mut actual_pid) } != 0;
-        if !identity_ok || actual_pid != pid {
-            let error_code = if identity_ok {
-                None
-            } else {
-                io::Error::last_os_error().raw_os_error()
+        let peer = pipe.peer_pid(false);
+        if !matches!(peer, Ok(actual) if actual == pid) {
+            let (actual_pid, error_code) = match peer {
+                Ok(actual) => (actual, None),
+                Err(error) => (0, error.raw_os_error()),
             };
             tracing::warn!(event = "refresh_pipe_request_failed", %request_id, attempt = 1, stage = "server_identity", target_pid = pid, actual_pid, error_code, "刷新管道服务身份不匹配或查询失败");
             return false;
         }
-        let mode = PIPE_NOWAIT;
-        // SAFETY: 已连接的管道支持切换到非阻塞等待方式。
-        if unsafe {
-            SetNamedPipeHandleState(handle, &raw const mode, std::ptr::null(), std::ptr::null())
-        } == 0
-        {
-            let error = io::Error::last_os_error();
+        if let Err(error) = pipe.nowait() {
             tracing::warn!(event = "refresh_pipe_request_failed", %request_id, attempt = 1, stage = "set_mode", error_code = error.raw_os_error(), "刷新管道模式设置失败");
             return false;
         }
@@ -146,22 +154,94 @@ fn has_code(error: &io::Error, code: u32) -> bool {
     error.raw_os_error() == Some(code.cast_signed())
 }
 
-fn read_byte(pipe: &mut File) -> io::Result<Option<u8>> {
-    let mut count = 0;
-    // SAFETY: 活跃管道句柄，count 可写；只查询缓冲区，不等待或消费数据。
-    if unsafe {
-        PeekNamedPipe(
-            pipe.as_raw_handle().cast(),
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            &raw mut count,
-            std::ptr::null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+pub(crate) trait Pipe: Read + Write + Sized {
+    fn open(name: &str) -> io::Result<Self>;
+    fn create(name: &[u16], descriptor: &Descriptor, first: bool) -> io::Result<Self>;
+    fn peer_pid(&self, server_side: bool) -> io::Result<u32>;
+    fn nowait(&self) -> io::Result<()>;
+    fn connect(&self) -> io::Result<()>;
+    fn available(&self) -> io::Result<u32>;
+}
+
+impl Pipe for File {
+    fn open(name: &str) -> io::Result<Self> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            // 允许服务识别客户端，但不能模拟客户端执行其他动作。
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name)
     }
+
+    fn create(name: &[u16], descriptor: &Descriptor, first: bool) -> io::Result<Self> {
+        create_pipe(name, descriptor, first)
+    }
+
+    fn peer_pid(&self, server_side: bool) -> io::Result<u32> {
+        let mut pid = 0;
+        let handle = self.as_raw_handle().cast();
+        // SAFETY: 已连接管道句柄与可写的进程 ID。
+        let ok = unsafe {
+            if server_side {
+                GetNamedPipeClientProcessId(handle, &raw mut pid)
+            } else {
+                GetNamedPipeServerProcessId(handle, &raw mut pid)
+            }
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(pid)
+        }
+    }
+
+    fn nowait(&self) -> io::Result<()> {
+        let mode = PIPE_NOWAIT;
+        // SAFETY: 已连接管道句柄，mode 是可读的标量。
+        if unsafe {
+            SetNamedPipeHandleState(
+                self.as_raw_handle().cast(),
+                &raw const mode,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn connect(&self) -> io::Result<()> {
+        // SAFETY: 独占服务端管道句柄，PIPE_NOWAIT 保证不阻塞调度循环。
+        if unsafe { ConnectNamedPipe(self.as_raw_handle().cast(), std::ptr::null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn available(&self) -> io::Result<u32> {
+        let mut count = 0;
+        // SAFETY: 活跃管道句柄，count 可写；只查询缓冲区，不等待或消费数据。
+        if unsafe {
+            PeekNamedPipe(
+                self.as_raw_handle().cast(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &raw mut count,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(count)
+    }
+}
+
+fn read_byte(pipe: &mut impl Pipe) -> io::Result<Option<u8>> {
+    let count = pipe.available()?;
     if count == 0 {
         return Ok(None);
     }
@@ -172,7 +252,7 @@ fn read_byte(pipe: &mut File) -> io::Result<Option<u8>> {
     Ok(Some(message[0]))
 }
 
-struct Descriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+pub(crate) struct Descriptor(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
 impl Drop for Descriptor {
     fn drop(&mut self) {
         // SAFETY: 本结构独占 SDDL 转换成功后返回的 LocalAlloc 分配。
@@ -222,14 +302,14 @@ enum State {
     Sent,
 }
 
-struct Session {
-    pipe: File,
+struct Session<T> {
+    pipe: T,
     request_id: String,
     since: Instant,
     state: State,
 }
 
-impl Session {
+impl<T: Pipe> Session<T> {
     fn poll(&mut self) -> bool {
         if self.since.elapsed() >= REFRESH_LIMIT
             || (self.state == State::Request && self.since.elapsed() >= Duration::from_secs(1))
@@ -274,16 +354,25 @@ impl Session {
     }
 }
 
-pub(crate) struct Server {
+pub(crate) struct Server<T = File> {
     name: Vec<u16>,
     descriptor: Descriptor,
-    listener: Option<File>,
-    sessions: Vec<Session>,
+    listener: Option<T>,
+    sessions: Vec<Session<T>>,
 }
 
-impl Server {
+impl Server<File> {
     pub(crate) fn new(root: &Path) -> Result<Self, String> {
-        let (name, sid) = identity(root)?;
+        Self::new_with(
+            root,
+            jchtools_foundation::process_identity::user_session_key(),
+        )
+    }
+}
+
+impl<T: Pipe> Server<T> {
+    pub(crate) fn new_with(root: &Path, user: Result<&str, String>) -> Result<Self, String> {
+        let (name, sid) = identity(root, user)?;
         tracing::debug!(event = "refresh_pipe_listener_started", target = %name, server_pid = std::process::id(), "刷新管道开始创建");
         let name = wide(&name);
         let sddl = wide(&format!("D:P(A;;GA;;;{sid})"));
@@ -309,7 +398,7 @@ impl Server {
         }
         let descriptor = Descriptor(descriptor);
         let listener =
-            create_pipe(&name, &descriptor, true).map_err(|error| {
+            T::create(&name, &descriptor, true).map_err(|error| {
                 tracing::error!(event = "refresh_pipe_listener_failed", stage = "create", error_kind = ?error.kind(), error_code = error.raw_os_error(), "刷新管道创建失败");
                 "无法创建 CodeAgent 刷新管道"
             })?;
@@ -331,7 +420,7 @@ impl Server {
             let listener = self
                 .listener
                 .take()
-                .or_else(|| match create_pipe(&self.name, &self.descriptor, false) {
+                .or_else(|| match T::create(&self.name, &self.descriptor, false) {
                     Ok(pipe) => Some(pipe),
                     Err(error) => {
                         tracing::warn!(event = "refresh_pipe_listener_failed", stage = "create_next", error_kind = ?error.kind(), error_code = error.raw_os_error(), "刷新管道后续实例创建失败");
@@ -339,10 +428,7 @@ impl Server {
                     }
                 });
             let Some(pipe) = listener else { break };
-            let handle = pipe.as_raw_handle().cast();
-            // SAFETY: 独占服务端管道句柄，PIPE_NOWAIT 保证不阻塞调度循环。
-            if unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) } == 0 {
-                let error = io::Error::last_os_error();
+            if let Err(error) = pipe.connect() {
                 if has_code(&error, ERROR_PIPE_LISTENING) {
                     self.listener = Some(pipe);
                     break;
@@ -362,17 +448,14 @@ impl Server {
                 }
             } else {
                 // 非阻塞实例刚开始侦听时也可能返回成功；仅在已连接时接收请求。
-                let mut pid = 0;
-                // SAFETY: handle 为服务端管道，pid 是可写 DWORD。
-                if unsafe { GetNamedPipeClientProcessId(handle, &raw mut pid) } == 0 {
+                if pipe.peer_pid(true).is_err() {
                     self.listener = Some(pipe);
                     break;
                 }
             }
-            let mut client_pid = 0;
-            // SAFETY: 已连接管道句柄与可写进程 ID。
-            let client_pid_known =
-                unsafe { GetNamedPipeClientProcessId(handle, &raw mut client_pid) } != 0;
+            let peer = pipe.peer_pid(true);
+            let client_pid_known = peer.is_ok();
+            let client_pid = peer.unwrap_or_default();
             let mut session = Session {
                 pipe,
                 request_id: jchtools_foundation::logging::new_operation_id(),
@@ -424,3 +507,6 @@ impl Server {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

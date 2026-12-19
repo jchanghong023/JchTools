@@ -10,11 +10,11 @@
 
 ## 命令
 
-以下命令从仓库根目录执行，需要根文档所列 Windows Rust 构建条件。本包是 workspace 非默认成员，默认根构建/测试不覆盖；本地 `acceptance.ps1` 显式执行这两类检查，CI 不运行功能测试。列出命令不表示本次已验证：
+以下命令从仓库根目录执行，需要根文档所列 Windows Rust 构建条件。本包是 workspace 非默认成员，默认根构建不覆盖；全仓测试统一经根目录 `python scripts/ut.py` 执行（全部 22 包逐包判定，失败或漏包不通过），独立静态检查仍单独运行。本包子集命令如下，不再需要任何测试特性，列出不表示本次已验证：
 
 ```powershell
-cargo test --manifest-path optional/snap-ocr-core/Cargo.toml --all-targets --features test-hooks
-cargo clippy --manifest-path optional/snap-ocr-core/Cargo.toml --lib --features test-hooks -- -D warnings
+cargo test --manifest-path optional/snap-ocr-core/Cargo.toml --all-targets
+cargo clippy --manifest-path optional/snap-ocr-core/Cargo.toml --lib -- -D warnings
 ```
 
 测试均为 crate 内单元测试（含 `src/pipeline/tests.rs` 等外置测试模块，无独立集成测试 `tests/` 目录），不需要模型即可运行。
@@ -22,5 +22,5 @@ cargo clippy --manifest-path optional/snap-ocr-core/Cargo.toml --lib --features 
 ## 改动与删除前置
 
 - 不得往本 crate 加推理实现：`pipeline` 模块的识别与图像后端是 trait 注入，O-23 推理本体在 Xberg 侧。
-- 删除前须确认 O-23～O-28 的规格约束已有其他执法点承接。无 path 依赖不等于可跳过规格承接；删除时同步根 `Cargo.toml` workspace、`scripts/acceptance.ps1` 及 `scripts/local_gate_plan.py` 的本地覆盖、根 AGENTS.md 登记和相关文档引用。CI 当前不显式测试本包，若实际交付引用有变则另查。
+- 删除前须确认 O-23～O-28 的规格约束已有其他执法点承接。无 path 依赖不等于可跳过规格承接；删除时同步根 `Cargo.toml` workspace、`scripts/ut.py` 的包清单、根 AGENTS.md 登记和相关文档引用。
 - 本 crate 自带与主包同口径的独立 lint 硬门禁（`[lints]` 内 `warnings`、clippy pedantic、`unwrap_used` / `expect_used` / `todo` 等全 deny；workspace lints 不自动继承到成员），编辑须维持零告警。

@@ -248,17 +248,20 @@ fn cs11_cs12_cs19_usage_keeps_account_history_after_allowlist_spelling_changes()
 }
 
 #[test]
-fn cs12_cs13_cs15_cs17_upgrades_dpapi_history_and_preserves_late_settlement() {
+fn cs12_cs13_cs15_cs17_upgrades_legacy_history_and_preserves_late_settlement() {
     let root = tempfile::tempdir().unwrap();
     let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
     let [settled_a, settled_b, missing, in_flight, local_missing] =
         legacy_fixture::seed_legacy(&db);
     // 解密失败不得留下半成品；修复旧库后仍可重试整次迁移。
-    assert!(Ledger::open(root.path()).is_err());
+    assert!(
+        Ledger::open_with_decryptor(root.path(), crate::codeagent::fake_decrypt_token).is_err()
+    );
     legacy_fixture::repair_legacy_employee(&db);
     drop(db);
 
-    let ledger = Ledger::open(root.path()).unwrap();
+    let ledger =
+        Ledger::open_with_decryptor(root.path(), crate::codeagent::fake_decrypt_token).unwrap();
     let january = ledger.snapshot(JAN).unwrap();
     reconcile(&january);
     assert_eq!(january.since, "2026-01-01T00:00:00+08:00");
@@ -399,4 +402,81 @@ fn cs17_local_usage_persists_and_late_report_never_moves_days() {
     let snapshot = ledger.snapshot(JAN).unwrap();
     assert!(snapshot.ranges[2].employees.is_empty());
     assert!(snapshot.ranges[2].nodes.is_empty());
+}
+
+#[test]
+fn local_write_failure_rolls_back_amount_and_marks_subsequent_reads_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let run = Uuid::new_v4();
+    let usage = amount(2, 3, 5);
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_local BEFORE INSERT ON local_day
+         BEGIN SELECT RAISE(ABORT, '拒绝本机用量'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        ledger.local(run, JAN, Some(usage)).unwrap_err(),
+        "结算本机共享用量失败，共享用量可能不完整"
+    );
+    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
+    db.execute_batch("DROP TRIGGER reject_local").unwrap();
+    ledger.local(run, JAN, Some(usage)).unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (5, true));
+    assert!(!ledger.snapshot(JAN).unwrap().incomplete);
+}
+
+#[test]
+fn reports_are_bound_to_original_node_but_account_edits_do_not_delete_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute("INSERT INTO allowed_accounts VALUES ('Demo_1')", []).unwrap();
+    assert_eq!(ledger.accounts().unwrap(), ["Demo_1"]);
+    let employee = ledger.allowed_account("DEMO_1").unwrap().unwrap();
+    ledger.register(A, "192.0.2.1", "first_user").unwrap();
+    ledger.register(B, "192.0.2.2", "other_user").unwrap();
+    let run = Uuid::new_v4();
+    ledger.begin(run, A, &employee, JAN).unwrap();
+    assert_eq!(
+        ledger.settle(run, B, amount(3, 7, 10)).unwrap_err(),
+        "用量报告不属于该节点的已知尝试"
+    );
+    ledger.settle(run, A, amount(2, 3, 5)).unwrap();
+    ledger.register(A, "192.0.2.3", "").unwrap();
+    db.execute("DELETE FROM allowed_accounts", []).unwrap();
+    assert!(ledger.accounts().unwrap().is_empty());
+    assert!(ledger.allowed_account("DEMO_1").unwrap().is_none());
+    let snapshot = ledger.snapshot(JAN).unwrap();
+    let range = &snapshot.ranges[0];
+    assert_eq!((range.employees[0].id.as_str(), range.employees[0].tokens.total), ("Demo_1", 5));
+    assert_eq!((range.nodes[0].ip.as_str(), range.nodes[0].login.as_str(), range.nodes[0].tokens.total), ("192.0.2.3", "", 5));
+    assert_eq!((range.nodes[1].login.as_str(), range.nodes[1].tokens.total), ("other_user", 0));
+}
+
+#[test]
+fn storage_errors_are_returned_without_overwriting_existing_files() {
+    let root = tempfile::tempdir().unwrap();
+    let child = root.path().join("file");
+    std::fs::write(&child, "existing").unwrap();
+    assert_eq!(Ledger::open(&child).err().as_deref(), Some("无法创建共享用量目录"));
+    let corrupt = root.path().join("sharing-usage.sqlite3");
+    std::fs::write(&corrupt, "not a database").unwrap();
+    assert_eq!(Ledger::open(root.path()).err().as_deref(), Some("打开失败，共享用量可能不完整"));
+    assert_eq!(std::fs::read_to_string(corrupt).unwrap(), "not a database");
+}
+
+#[test]
+fn poisoned_store_reports_unavailable_instead_of_returning_empty_data() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = ledger.db.lock().unwrap();
+        panic!("账本操作异常");
+    });
+    assert_eq!(ledger.accounts().unwrap_err(), "白名单存储不可用");
+    assert_eq!(ledger.allowed_account("Demo_1").unwrap_err(), "白名单存储不可用");
+    assert_eq!(ledger.snapshot(JAN).err().as_deref(), Some("读取统计失败，共享用量可能不完整"));
+    assert_eq!(ledger.today(JAN).unwrap_err(), "读取本机共享用量失败，共享用量可能不完整");
 }

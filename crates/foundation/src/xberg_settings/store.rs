@@ -37,7 +37,7 @@ pub fn open_with_timeout(root: &Path, timeout: Duration) -> Result<Connection, S
 }
 
 pub(super) fn read_legacy(root: &Path) -> Result<Option<String>, String> {
-    let legacy_root = if cfg!(any(test, feature = "test-hooks")) {
+    let legacy_root = if cfg!(test) {
         std::env::var_os("JCHTOOLS_MARKDOWN_TEST_ASSET_ROOT").map(PathBuf::from)
     } else {
         None

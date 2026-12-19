@@ -1,6 +1,6 @@
 use jchtools_assets::asset_util::{
     atomic_replace_dir, cleanup_stale_staging_dirs, ensure_not_cancelled, finalize_staging,
-    require_component_members, require_inference_members_for_scenario, resolve_xberg_component,
+    require_component_members, require_inference_members_for_scenario,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,9 +11,85 @@ use uuid::Uuid;
 use super::manifest::{asset_root, load_manifest, write_notice, AssetManifest};
 
 const RUNTIME_SELECTION_FILE: &str = "xberg-runtime-path.txt";
+/// 隔离单元测试的运行目录覆盖变量名（仅 cfg(test) 读取，生产行为不变）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const TEST_RUNTIME_DIR_ENV: &str = "JCHTOOLS_MARKDOWN_TEST_RUNTIME_DIR";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const TEST_BUNDLED_DIR_ENV: &str = "JCHTOOLS_MARKDOWN_TEST_BUNDLED_DIR";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const TEST_MIGRATION_WARNING_ENV: &str = "JCHTOOLS_MARKDOWN_TEST_MIGRATION_WARNING";
+
+/// 测试覆盖读取：变量不存在返回 None（无覆盖）；存在且为空表示无目录；
+/// 存在且非空表示覆盖目录，非绝对路径视为非法覆盖并报错，避免误读真实配置。
+/// 生产构建恒无覆盖。
+#[cfg(test)]
+fn test_dir_override(name: &str) -> Result<Option<Option<PathBuf>>, String> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Ok(Some(None));
+    }
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err("测试 Xberg 目录覆盖必须是绝对路径".to_string());
+    }
+    Ok(Some(Some(path)))
+}
+
+#[cfg(not(test))]
+fn test_dir_override(_name: &str) -> Result<Option<Option<PathBuf>>, String> {
+    Ok(None)
+}
+
+/// 测试迁移警告覆盖：外层 None 表示无覆盖；生产构建恒无覆盖。
+#[cfg(test)]
+fn test_migration_warning() -> Option<Option<String>> {
+    std::env::var_os(TEST_MIGRATION_WARNING_ENV).map(|value| {
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string_lossy().into_owned())
+        }
+    })
+}
+
+#[cfg(not(test))]
+fn test_migration_warning() -> Option<Option<String>> {
+    None
+}
+
+/// 组件目录解析：测试覆盖优先（与已保存运行目录同一覆盖），生产走共享解析规则。
+pub(super) fn resolve_component_dir() -> Result<PathBuf, String> {
+    if let Some(override_dir) = test_dir_override(TEST_RUNTIME_DIR_ENV)? {
+        return override_dir.ok_or_else(|| {
+            "未找到有效的 Xberg 运行目录：请在设置页检查状态，并从安装包修复随包资产".to_string()
+        });
+    }
+    jchtools_assets::asset_util::resolve_xberg_component()
+}
+
+/// 随包目录解析：测试覆盖优先，生产走 foundation 的随包发现。
+pub(super) fn bundled_runtime_dir() -> Result<Option<PathBuf>, String> {
+    if let Some(override_dir) = test_dir_override(TEST_BUNDLED_DIR_ENV)? {
+        return Ok(override_dir);
+    }
+    jchtools_foundation::xberg_settings::bundled_directory()
+}
+
+/// 旧配置迁移警告：测试覆盖优先，生产读取共享设置。
+pub(super) fn migration_warning() -> Result<Option<String>, String> {
+    if let Some(warning) = test_migration_warning() {
+        return Ok(warning);
+    }
+    Ok(jchtools_foundation::xberg_settings::settings()?.migration_warning)
+}
 
 /// 读取应用级 SQLite 保存的共享 Xberg 运行目录。
 pub fn load_saved_runtime_dir() -> Result<Option<PathBuf>, String> {
+    if let Some(override_dir) = test_dir_override(TEST_RUNTIME_DIR_ENV)? {
+        return Ok(override_dir);
+    }
     jchtools_foundation::xberg_settings::effective_directory()
 }
 
@@ -48,6 +124,16 @@ pub fn validate_runtime_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+/// 保存运行目录：隔离测试已安装覆盖（变量存在）时只更新覆盖变量，
+/// 不触碰真实应用配置；生产恒走 foundation 的 SQLite 保存。
+fn persist_runtime_dir(path: &Path) -> Result<(), String> {
+    if cfg!(test) && std::env::var_os(TEST_RUNTIME_DIR_ENV).is_some() {
+        std::env::set_var(TEST_RUNTIME_DIR_ENV, path);
+        return Ok(());
+    }
+    jchtools_foundation::xberg_settings::save(path)
+}
+
 /// 保存共享目录到 SQLite；各功能启动前分别校验其模型和运行库。
 ///
 /// 保存成功后同步闭合文档场景就绪链（T-06/XB-19，S3-01 集成：转换页初始
@@ -55,7 +141,7 @@ pub fn validate_runtime_dir(path: &Path) -> Result<(), String> {
 /// notice 写入失败不回滚已保存的目录，但错误文本明确告知保存已生效，
 /// 避免用户把有效目录当坏目录（目录本身有效，仅记录写入受阻）。
 pub fn save_runtime_dir(path: &Path) -> Result<(), String> {
-    jchtools_foundation::xberg_settings::save(path)?;
+    persist_runtime_dir(path)?;
     ensure_document_notice().map_err(|error| {
         format!(
             "目录已保存，但许可证 notice 写入失败（文档场景就绪检查会被阻断，可重试保存）：{error}"
@@ -118,7 +204,7 @@ pub fn xberg_inference_root() -> PathBuf {
 /// sherpa-onnx 四 DLL + FFmpeg 四 DLL。返回解析出的组件目录供转录进程注入
 /// 环境变量。
 pub fn media_component_dir() -> Result<PathBuf, String> {
-    let component = resolve_xberg_component()?;
+    let component = resolve_component_dir()?;
     let required = [
         component.join("xberg.exe"),
         component
@@ -183,7 +269,7 @@ pub(super) fn readiness_inference_pack(
     _root: &Path,
 ) -> Result<(), String> {
     if let Some(inference) = &manifest.xberg_inference {
-        let component = resolve_xberg_component()?;
+        let component = resolve_component_dir()?;
         require_inference_members_for_scenario(&component, "media", &inference.members)?;
     }
     Ok(())

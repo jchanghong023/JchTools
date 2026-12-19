@@ -70,9 +70,7 @@ pub fn state_dir() -> Result<PathBuf, String> {
 
 /// 日志写入线程及后台停止诊断使用：避免递归入队或在停止事件中附带完整本机路径。
 pub fn state_dir_unlogged() -> Result<PathBuf, String> {
-    if let Some(path) = test_directory_override(cfg!(any(test, feature = "test-hooks")), |key| {
-        std::env::var_os(key)
-    })? {
+    if let Some(path) = test_directory_override(cfg!(test), |key| std::env::var_os(key))? {
         return Ok(path);
     }
     default_state_dir()
@@ -87,11 +85,7 @@ fn default_state_dir() -> Result<PathBuf, String> {
 /// 显式测试策略只负责隔离根；生产策略不查询这些环境变量。
 // 大文件按域拆分：目录发现与 SQLite 存取在子模块；对外 API 经本入口 re-export。
 mod discovery;
-#[cfg(all(windows, feature = "realtest"))]
-mod readonly;
 mod store;
-#[cfg(all(windows, feature = "realtest"))]
-pub use readonly::{check_local_realtest_path, readonly_effective_directory};
 
 pub use discovery::{application_directory, bundled_directory};
 #[cfg(test)]
@@ -571,16 +565,7 @@ mod tests {
 
     #[test]
     fn sibling_bundle_precedes_installed_registry_directory() {
-        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent().unwrap().parent().unwrap();
-        let workspace = repository.join(".tmp/foundation-bundle-discovery");
-        assert!(std::process::Command::new("python")
-            .arg(repository.join("scripts/make_tmp.py"))
-            .args(["workspace", "--destination"])
-            .arg(&workspace)
-            .current_dir(repository)
-            .status().unwrap().success());
-        let root = tempfile::tempdir_in(workspace).unwrap();
+        let root = tempfile::tempdir().unwrap();
         let portable = root.path().join("portable");
         let installed = root.path().join("installed");
         for directory in [&portable, &installed] {
@@ -596,16 +581,6 @@ mod tests {
             &portable.join("JchTools.exe"), None,
             || panic!("普通便携入口不得读取另一安装"),
         ).unwrap().is_none());
-        // 旧测试的无条件回退策略不再适用；仅 WindowsApps 独立命令允许回退。
-        let aliases = root.path().join("Microsoft/WindowsApps");
-        std::fs::create_dir_all(&aliases).unwrap();
-        let command = aliases.join("jchocr.exe");
-        assert_eq!(
-            super::discovery::discover_bundle(&command, Some(&aliases), || Ok(Some(installed.clone()))).unwrap(),
-            Some(installed.join("xberg"))
-        );
-        assert!(super::discovery::discover_bundle(&command, Some(&aliases), || Err("注册表读取失败".into())).is_err());
-        assert!(super::discovery::discover_bundle(&command, Some(&aliases), || Ok(None)).unwrap().is_none());
     }
 
     // XB-18/XB-20/XB-21：当前安装缺少本包引擎时，不能悄悄采用另一安装。
@@ -754,5 +729,510 @@ mod tests {
             latest.downloaded,
             Some(PathBuf::from("C:/new-downloaded"))
         );
+    }
+
+    struct IsolatedState {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl IsolatedState {
+        fn new(root: &std::path::Path) -> Self {
+            let lock = crate::test_support::env_lock()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = [
+                "JCHTOOLS_TEST_STATE_DIR",
+                "JCHTOOLS_MARKDOWN_TEST_ASSET_ROOT",
+                "JCHTOOLS_TEST_BUNDLED_XBERG_DIR",
+            ]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect::<Vec<_>>();
+            std::env::set_var("JCHTOOLS_TEST_STATE_DIR", root);
+            std::env::remove_var("JCHTOOLS_MARKDOWN_TEST_ASSET_ROOT");
+            std::env::remove_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR");
+            Self { _lock: lock, previous }
+        }
+    }
+
+    impl Drop for IsolatedState {
+        fn drop(&mut self) {
+            for (key, value) in &self.previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn runtime_dir(parent: &std::path::Path, name: &str) -> PathBuf {
+        let directory = parent.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("xberg.exe"), b"fixture").unwrap();
+        directory
+    }
+
+    fn write_legacy(root: &std::path::Path, contents: &str) {
+        let directory = root.join("markdown-assets");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("xberg-runtime-path.txt"), contents).unwrap();
+    }
+
+    #[test]
+    fn load_from_db_validates_stored_and_legacy_values() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = IsolatedState::new(root.path());
+        let db = super::open(root.path()).unwrap();
+        assert_eq!(super::load_from_db(root.path(), &db).unwrap(), None);
+
+        db.execute(
+            "INSERT INTO app_settings(key,value) VALUES('xberg_directory','')",
+            [],
+        )
+        .unwrap();
+        assert!(super::load_from_db(root.path(), &db).is_err());
+        db.execute(
+            "UPDATE app_settings SET value='relative/path' WHERE key='xberg_directory'",
+            [],
+        )
+        .unwrap();
+        assert!(super::load_from_db(root.path(), &db).is_err());
+
+        let stored = root.path().join("stored-runtime");
+        db.execute(
+            "UPDATE app_settings SET value=?1 WHERE key='xberg_directory'",
+            [stored.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        write_legacy(root.path(), "relative-garbage");
+        assert_eq!(
+            super::load_from_db(root.path(), &db).unwrap(),
+            Some(stored.clone()),
+            "SQLite 有值时不读取旧文本"
+        );
+
+        db.execute("DELETE FROM app_settings WHERE key='xberg_directory'", [])
+            .unwrap();
+        assert!(super::load_from_db(root.path(), &db).is_err());
+        write_legacy(root.path(), "  \n");
+        assert!(super::load_from_db(root.path(), &db).is_err());
+
+        let legacy = root.path().join("legacy-runtime");
+        write_legacy(root.path(), &format!(" {}\n", legacy.display()));
+        assert_eq!(
+            super::load_from_db(root.path(), &db).unwrap(),
+            Some(legacy.clone())
+        );
+        let migrated: String = db
+            .query_row(
+                "SELECT value FROM app_settings WHERE key='xberg_directory'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(migrated, legacy.to_string_lossy());
+    }
+
+    #[test]
+    fn settings_from_db_migrates_legacy_once_and_validates_source() {
+        let root = tempfile::tempdir().unwrap();
+        let db = super::open(root.path()).unwrap();
+        let legacy = root.path().join("legacy-runtime");
+        let legacy_text = legacy.to_string_lossy().into_owned();
+
+        let saved = super::settings_from_db(&db, || Ok(Some(legacy_text.clone())), false).unwrap();
+        assert_eq!(saved.source, super::Source::Custom);
+        assert_eq!(saved.custom, Some(legacy.clone()));
+        assert_eq!(saved.migration_warning, None);
+        let rows: i64 = db
+            .query_row("SELECT COUNT(*) FROM app_settings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "persist=false 不得写入");
+
+        db.execute_batch(
+            "CREATE TRIGGER deny_insert BEFORE INSERT ON app_settings \
+             BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+        )
+        .unwrap();
+        let saved = super::settings_from_db(&db, || Ok(Some(legacy_text.clone())), true).unwrap();
+        assert_eq!(saved.custom, Some(legacy.clone()));
+        assert!(
+            saved
+                .migration_warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("尚未保存"))
+        );
+        db.execute_batch("DROP TRIGGER deny_insert").unwrap();
+
+        let saved = super::settings_from_db(&db, || Ok(Some(legacy_text.clone())), true).unwrap();
+        assert_eq!(saved.migration_warning, None);
+        // 已迁移后不再读取旧文本：闭包被调用即测试失败。
+        let saved = super::settings_from_db(&db, || panic!("已配置时不得读取旧文本"), true).unwrap();
+        assert_eq!(saved.custom, Some(legacy));
+
+        db.execute(
+            "INSERT INTO app_settings(key,value) VALUES('xberg_source','bogus')",
+            [],
+        )
+        .unwrap();
+        assert!(super::settings_from_db(&db, || Ok(None), true).is_err());
+        db.execute(
+            "UPDATE app_settings SET value='downloaded' WHERE key='xberg_source'",
+            [],
+        )
+        .unwrap();
+        let downloaded = root.path().join("downloaded-runtime");
+        db.execute(
+            "INSERT INTO app_settings(key,value) VALUES('xberg_downloaded_directory',?1)",
+            [downloaded.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let saved = super::settings_from_db(&db, || Ok(Some("C:/legacy".to_string())), true).unwrap();
+        assert_eq!(saved.source, super::Source::Downloaded);
+        assert_eq!(saved.downloaded, Some(downloaded));
+        assert_eq!(saved.custom, None, "旧目录只在来源为 custom 时填充");
+    }
+
+    #[test]
+    fn save_directory_select_and_preserve_valid_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _guard = IsolatedState::new(&state);
+        assert_eq!(super::state_dir().unwrap(), state);
+        assert_eq!(super::state_dir_unlogged().unwrap(), state);
+
+        let custom_runtime = runtime_dir(temp.path(), "custom-runtime");
+        let downloaded_runtime = runtime_dir(temp.path(), "downloaded-runtime");
+        let custom_canonical = std::fs::canonicalize(&custom_runtime).unwrap();
+        let downloaded_canonical = std::fs::canonicalize(&downloaded_runtime).unwrap();
+
+        assert!(super::save_directory(super::Source::Custom, std::path::Path::new("relative"), false).is_err());
+        let empty_dir = temp.path().join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert!(super::save_directory(super::Source::Custom, &empty_dir, false).is_err());
+        assert!(super::save_directory(
+            super::Source::Custom,
+            &custom_runtime.join("xberg.exe"),
+            false
+        )
+        .is_err());
+
+        assert_eq!(
+            super::save_directory(super::Source::Custom, &custom_runtime, false).unwrap(),
+            custom_canonical
+        );
+        let saved = super::settings().unwrap();
+        assert_eq!(saved.source, super::Source::Custom);
+        assert_eq!(saved.directory(), Some(custom_canonical.as_path()));
+
+        super::save_directory(super::Source::Downloaded, &downloaded_runtime, false).unwrap();
+        let saved = super::settings().unwrap();
+        assert_eq!(saved.source, super::Source::Downloaded);
+        assert_eq!(saved.downloaded, Some(downloaded_canonical.clone()));
+        assert_eq!(saved.custom, Some(custom_canonical.clone()));
+
+        super::select(super::Source::Custom).unwrap();
+        assert_eq!(super::settings().unwrap().source, super::Source::Custom);
+        assert!(super::select(super::Source::Bundled).is_err());
+        super::select(super::Source::Downloaded).unwrap();
+        assert_eq!(super::required().unwrap(), downloaded_canonical);
+        super::select(super::Source::Custom).unwrap();
+        std::fs::remove_file(downloaded_runtime.join("xberg.exe")).unwrap();
+        assert!(super::select(super::Source::Downloaded).is_err());
+        assert_eq!(super::required().unwrap(), custom_canonical);
+        std::fs::write(downloaded_runtime.join("xberg.exe"), b"fixture").unwrap();
+
+        super::save_bundled_directory(&downloaded_runtime).unwrap();
+        assert_eq!(
+            super::save_directory(super::Source::Custom, &custom_runtime, true).unwrap(),
+            downloaded_canonical,
+            "preserve_valid 时保留已生效的随包来源"
+        );
+        assert_eq!(super::settings().unwrap().source, super::Source::Bundled);
+
+        let db = super::open(&state).unwrap();
+        assert_eq!(
+            super::active_directory_in_transaction(&db).unwrap(),
+            Some(downloaded_canonical)
+        );
+        db.execute(
+            "UPDATE app_settings SET value='bogus' WHERE key='xberg_source'",
+            [],
+        )
+        .unwrap();
+        assert!(super::active_directory_in_transaction(&db).is_err());
+    }
+
+    #[test]
+    fn save_directory_migrates_legacy_text_for_non_custom_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _guard = IsolatedState::new(&state);
+        let legacy = temp.path().join("legacy-runtime");
+        write_legacy(&state, &format!("  {}\n", legacy.display()));
+        let bundled_runtime = runtime_dir(temp.path(), "bundled-runtime");
+        super::save_bundled_directory(&bundled_runtime).unwrap();
+        let saved = super::settings().unwrap();
+        assert_eq!(saved.source, super::Source::Bundled);
+        assert_eq!(saved.custom, Some(legacy));
+        assert_eq!(
+            saved.bundled,
+            Some(std::fs::canonicalize(&bundled_runtime).unwrap())
+        );
+    }
+
+    #[test]
+    fn effective_directory_and_required_follow_bundled_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _guard = IsolatedState::new(&state);
+        assert_eq!(super::effective_directory().unwrap(), None);
+        assert!(super::required().is_err());
+        assert_eq!(super::bundled_directory().unwrap(), None);
+
+        let bundled_runtime = runtime_dir(temp.path(), "bundled-runtime");
+        std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &bundled_runtime);
+        assert_eq!(
+            super::bundled_directory().unwrap(),
+            Some(bundled_runtime.clone())
+        );
+        let (directory, warning) = super::effective_directory_with_warning().unwrap();
+        let canonical = std::fs::canonicalize(&bundled_runtime).unwrap();
+        assert_eq!(directory, Some(canonical.clone()));
+        assert_eq!(warning, None);
+        assert_eq!(super::settings().unwrap().source, super::Source::Bundled);
+        assert_eq!(super::required().unwrap(), canonical);
+
+        let invalid = temp.path().join("invalid-runtime");
+        std::fs::create_dir_all(&invalid).unwrap();
+        std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &invalid);
+        assert_eq!(super::bundled_directory().unwrap(), None);
+    }
+
+    #[test]
+    fn store_open_and_legacy_file_helpers_report_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_root = temp.path().join("root-file");
+        std::fs::write(&file_root, b"x").unwrap();
+        assert!(super::open(&file_root).is_err());
+
+        let blocked = temp.path().join("blocked");
+        std::fs::create_dir_all(blocked.join("config.sqlite3")).unwrap();
+        assert!(super::open(&blocked).is_err());
+
+        let missing = temp.path().join("missing.txt");
+        assert_eq!(
+            super::store::read_legacy_file(&missing).unwrap(),
+            None
+        );
+        let present = temp.path().join("present.txt");
+        std::fs::write(&present, "contents").unwrap();
+        assert_eq!(
+            super::store::read_legacy_file(&present).unwrap(),
+            Some("contents".to_string())
+        );
+        assert!(super::store::read_legacy_file(temp.path()).is_err());
+
+        assert!(super::store::legacy_directory_value("  ").is_err());
+        assert!(super::store::legacy_directory_value("relative/path").is_err());
+        let absolute = temp.path().join("runtime");
+        assert_eq!(
+            super::store::legacy_directory_value(&format!(" {} ", absolute.display())),
+            Ok(absolute.to_string_lossy().as_ref())
+        );
+
+        let db = super::open(temp.path()).unwrap();
+        let value = absolute.to_string_lossy().into_owned();
+        assert!(super::store::write_legacy_directory(&db, &value));
+        assert!(super::store::write_legacy_directory(&db, &value));
+        db.execute_batch(
+            "CREATE TRIGGER deny_insert BEFORE INSERT ON app_settings \
+             BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+        )
+        .unwrap();
+        let other = temp.path().join("other").to_string_lossy().into_owned();
+        assert!(!super::store::write_legacy_directory(&db, &other));
+    }
+
+    #[test]
+    fn failed_source_switch_rolls_back_new_path_and_keeps_effective_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _isolation = IsolatedState::new(&state);
+        assert_eq!(super::load().unwrap(), None);
+        let custom = runtime_dir(temp.path(), "old");
+        let bundled = runtime_dir(temp.path(), "new");
+        super::save(&custom).unwrap();
+        let previous = custom.canonicalize().unwrap();
+        assert_eq!(super::load().unwrap().as_ref(), Some(&previous));
+        let db = super::open(&state).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_switch BEFORE INSERT ON app_settings
+             WHEN NEW.key='xberg_source' AND NEW.value='bundled'
+             BEGIN SELECT RAISE(ABORT, 'source denied'); END;",
+        ).unwrap();
+        let error = super::save_bundled_directory(&bundled).unwrap_err();
+        assert!(error.contains("source denied"), "{error}");
+        let saved = super::settings().unwrap();
+        assert_eq!(saved.directory(), Some(previous.as_path()));
+        assert_eq!(saved.bundled, None, "失败事务不得保存前一条目录变更");
+        assert_eq!(super::load().unwrap(), Some(previous));
+    }
+
+    #[test]
+    fn failed_legacy_preservation_leaves_original_user_path_and_does_not_switch_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _isolation = IsolatedState::new(&state);
+        let custom = runtime_dir(temp.path(), "legacy");
+        let bundled = runtime_dir(temp.path(), "bundled");
+        let db = super::open(&state).unwrap();
+        let legacy_text = custom.to_str().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_preservation BEFORE INSERT ON app_settings
+             WHEN NEW.key='xberg_custom_directory'
+             BEGIN SELECT RAISE(ABORT, 'cannot preserve user path'); END;",
+        ).unwrap();
+
+        // First exercise the old text-file migration.
+        write_legacy(&state, legacy_text);
+        let error = super::save_bundled_directory(&bundled).unwrap_err();
+        assert!(error.contains("迁移旧 Xberg 用户目录失败") && error.contains("cannot preserve user path"), "{error}");
+        let saved = super::settings().unwrap();
+        assert_eq!(saved.source, super::Source::Custom);
+        assert_eq!(saved.custom.as_deref(), Some(custom.as_path()));
+        assert_eq!(saved.bundled, None);
+
+        // settings() persisted the original as the legacy SQLite value. A subsequent
+        // switch must not discard that value if promoting it to a source fails.
+        let error = super::save_bundled_directory(&bundled).unwrap_err();
+        assert!(error.contains("cannot preserve user path"), "{error}");
+        assert_eq!(super::load().unwrap().as_deref(), Some(custom.as_path()));
+        let saved = super::settings().unwrap();
+        assert_eq!(saved.source, super::Source::Custom);
+        assert_eq!(saved.custom.as_deref(), Some(custom.as_path()));
+        assert_eq!(saved.bundled, None);
+    }
+
+    #[test]
+    fn malformed_source_cannot_be_overwritten_by_automatic_bundle_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _isolation = IsolatedState::new(&state);
+        let runtime = runtime_dir(temp.path(), "runtime");
+        let db = super::open(&state).unwrap();
+        db.execute(
+            "INSERT INTO app_settings(key, value) VALUES ('xberg_source', x'ff')",
+            [],
+        ).unwrap();
+        let error = super::save_directory(super::Source::Bundled, &runtime, true).unwrap_err();
+        assert!(error.contains("读取 Xberg 当前来源失败"), "{error}");
+        let stored: String = db.query_row(
+            "SELECT hex(value) FROM app_settings WHERE key='xberg_source'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored, "FF");
+        assert_eq!(super::load().unwrap(), None);
+    }
+
+    #[test]
+    fn malformed_storage_and_nested_read_transactions_do_not_choose_a_default_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = super::open(temp.path()).unwrap();
+        db.execute_batch("BEGIN").unwrap();
+        let error = super::settings_from_db(&db, || Ok(None), true).unwrap_err();
+        assert!(error.contains("开始读取 Xberg 来源"), "{error}");
+        db.execute_batch("ROLLBACK").unwrap();
+        db.execute_batch("INSERT INTO app_settings(key,value) VALUES ('xberg_source', x'0102'), ('xberg_directory', x'0304');").unwrap();
+        assert!(super::settings_from_db(&db, || Ok(None), true).is_err_and(|error| error.contains("读取 Xberg 配置失败")));
+        assert!(super::load_from_db(temp.path(), &db).is_err_and(|error| error.contains("读取 Xberg 配置失败")));
+
+        drop(db);
+        std::fs::write(temp.path().join("config.sqlite3"), b"invalid database file with a broken header").unwrap();
+        assert!(super::open(temp.path()).is_err_and(|error| error.contains("初始化应用配置 SQLite 失败")));
+    }
+
+    #[test]
+    fn legacy_path_remains_usable_when_migration_cannot_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let _isolation = IsolatedState::new(temp.path());
+        let legacy = runtime_dir(temp.path(), "legacy");
+        write_legacy(temp.path(), &legacy.display().to_string());
+        let db = super::open(temp.path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER deny_migration BEFORE INSERT ON app_settings
+             BEGIN SELECT RAISE(ABORT, 'read only'); END;",
+        ).unwrap();
+
+        assert_eq!(super::load().unwrap(), Some(legacy.clone()));
+        let (effective, warning) = super::effective_directory_with_warning().unwrap();
+        assert_eq!(effective, Some(legacy));
+        assert!(warning.is_some_and(|text| text.contains("尚未保存")));
+        let count: i64 = db.query_row("SELECT count(*) FROM app_settings", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn directory_override_strategies_cover_asset_roots() {
+        assert_eq!(test_directory_override(true, |_| None), Ok(None));
+        let asset_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+        assert_eq!(
+            test_directory_override(true, |key| {
+                (key == "JCHTOOLS_MARKDOWN_TEST_ASSET_ROOT")
+                    .then(|| asset_root.clone().into_os_string())
+            }),
+            Ok(Some(asset_root.join("app-settings")))
+        );
+        assert!(test_directory_override(true, |key| {
+            (key == "JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT").then(|| OsString::from("relative-assets"))
+        })
+        .is_err());
+        assert_eq!(
+            super::test_bundle_override(true, |_| None),
+            Ok(super::BundleOverride::Unchanged)
+        );
+    }
+
+    #[test]
+    fn valid_runtime_directory_checks_members() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            super::discovery::valid_runtime_directory(std::path::Path::new("relative")).unwrap(),
+            false
+        );
+        let missing = temp.path().join("missing");
+        assert_eq!(
+            super::discovery::valid_runtime_directory(&missing).unwrap(),
+            false
+        );
+        let directory = temp.path().join("runtime");
+        std::fs::create_dir_all(&directory).unwrap();
+        assert_eq!(
+            super::discovery::valid_runtime_directory(&directory).unwrap(),
+            false
+        );
+        std::fs::create_dir_all(directory.join("xberg.exe")).unwrap();
+        assert_eq!(
+            super::discovery::valid_runtime_directory(&directory).unwrap(),
+            false,
+            "xberg.exe 必须是文件"
+        );
+        std::fs::remove_dir(directory.join("xberg.exe")).unwrap();
+        std::fs::write(directory.join("xberg.exe"), b"x").unwrap();
+        assert!(super::discovery::valid_runtime_directory(&directory).unwrap());
+    }
+
+    #[test]
+    fn application_directory_resolves_current_executable_parent() {
+        let expected = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        assert_eq!(super::application_directory().unwrap(), expected);
     }
 }

@@ -69,7 +69,13 @@ fn imports_only_account_column_from_workbook() {
         <row><c r="AA6" s="1"/></row>
         <row><c r="AA7" t="str"><v> 000123 </v></c></row>"#;
     write("账号", rows);
-    assert_eq!(xlsx::read(&path).unwrap(), ["demo_007", "Demo2", "000123"]);
+    let local = || local_with(true, || Ok(root.path().to_owned()));
+    let mut db = local().unwrap();
+    add_to(&db, "legacy").unwrap();
+    let preview = preview_from(&path, || check_center(true), local).unwrap();
+    assert_eq!((preview.current_count(), preview.unique_count(), preview.added, preview.removed), (1, 3, 3, 1));
+    preview.write(&mut db, true).unwrap();
+    assert_eq!(list(&db).unwrap(), ["000123", "Demo2", "demo_007"]);
     write("其他", rows);
     assert!(xlsx::read(&path).is_err());
     for cell in [
@@ -98,6 +104,78 @@ fn imports_only_account_column_from_workbook() {
         r#"<row><c t="s"><v>0</v></c></row><row><c t="s"><v>1</v></c></row>"#,
     );
     assert_eq!(xlsx::read(&path).unwrap(), ["demo_007"]);
+    for (cell, error) in [
+        (r#"<c r="XFE2" t="str"><v>demo</v></c>"#, "无法解析工作簿"),
+        (r#"<c r="2" t="str"><v>demo</v></c>"#, "无法解析工作簿"),
+        (r#"<c r="AA2" t="s"><v>99</v></c>"#, "无法解析工作簿"),
+    ] {
+        write("账号", &format!(r#"<row><c r="AA1" t="s"><v>0</v></c></row><row>{cell}</row>"#));
+        assert!(xlsx::read(&path).unwrap_err().contains(error));
+    }
+    write(
+        "账号",
+        r#"<row><c t="s"><v>0</v></c><c t="str"><v>账号</v></c></row>"#,
+    );
+    assert!(xlsx::read(&path).unwrap_err().contains("多个「账号」列"));
     std::fs::write(&path, "invalid").unwrap();
-    assert!(xlsx::read(&path).is_err());
+    assert!(xlsx::read(&path).unwrap_err().contains("无法解析工作簿"));
+}
+
+#[test]
+fn valid_rejects_non_account_characters_and_empty() {
+    for name in [
+        "", " ", "bad name", "bad-name", "bad.name", "bad@x", "é", "账号",
+    ] {
+        assert!(!valid(name), "{name:?}");
+    }
+    for name in ["a", "A1_", "000123", "_"] {
+        assert!(valid(name), "{name}");
+    }
+}
+
+#[test]
+fn add_and_remove_validate_and_report_duplicates() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Connection::open(root.path().join("test.db")).unwrap();
+    db.execute_batch(include_str!("../allowlist.sql")).unwrap();
+    add_to(&db, " demo_1 ").unwrap();
+    assert_eq!(lookup(&db, "demo_1").unwrap().as_deref(), Some("demo_1"));
+    assert!(add_to(&db, "demo_1").is_err());
+    assert!(add_to(&db, "bad name").is_err());
+    assert!(add_to(&db, "").is_err());
+    remove_from(&db, "demo_1").unwrap();
+    assert_eq!(lookup(&db, "demo_1").unwrap(), None);
+    assert!(remove_from(&db, "demo_1").is_err());
+}
+
+#[test]
+fn non_center_cannot_mutate_accounts_and_reads_use_authoritative_source() {
+    let root = tempfile::tempdir().unwrap();
+    let local = || local_with(true, || Ok(root.path().to_owned()));
+    let db = local().unwrap();
+    add_to(&db, "Stored_1").unwrap();
+    let err = local_with(false, || panic!("节点不应打开中心账本")).err().unwrap();
+    assert!(err.contains("当前电脑不是中心节点"));
+    let upload = root.path().join("missing.xlsx");
+    let err = preview_from(&upload, || check_center(false), local).err().unwrap();
+    assert!(err.contains("当前电脑不是中心节点"));
+    assert_eq!(load_from(true, local, || Err("远端不可用".into())).unwrap(), ["Stored_1"]);
+    assert_eq!(load_from(false, local, || Ok(vec!["Remote_2".into()])).unwrap(), ["Remote_2"]);
+    assert_eq!(load_from(false, local, || Err("远端不可用".into())).unwrap_err(), "远端不可用");
+}
+
+#[test]
+fn opening_allowlist_does_not_close_in_progress_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("sharing-usage.sqlite3");
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE attempts(completed INTEGER);
+         INSERT INTO attempts VALUES (0);",
+    ).unwrap();
+    let db = local_with(true, || Ok(root.path().to_owned())).unwrap();
+    add_to(&db, "Demo_1").unwrap();
+    assert_eq!(list(&db).unwrap(), ["Demo_1"]);
+    let open: i32 = db.query_row("SELECT completed FROM attempts", [], |row| row.get(0)).unwrap();
+    assert_eq!(open, 0);
 }

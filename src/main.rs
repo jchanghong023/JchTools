@@ -1,175 +1,147 @@
-// 测试骨架保持控制台子系统（not(test)）：GUI 子系统的骨架被 PowerShell `&`
-// 直调时不等待、无输出、无退出码，验收阶段会丢日志（回归测试见文件尾）。
+// 单元测试使用控制台子系统，以便捕获输出和退出码。
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 //! JchTools 图形界面入口：全部界面组装在 `jchtools_gui::gui`（保持 bin 为薄壳，便于测试）。
-/// 内部后台服务分支共用的骨架：初始化诊断日志并登记进程句柄、建立 FlushOnDrop
-/// 兜底后调用服务；失败时先按调用方字段上报 `application_failed`，再统一刷盘，最后以
-/// 退出码 1 退出（Err 路径先上报后刷盘，Ok 路径仅刷盘）。
-fn run_background<E>(service: impl FnOnce() -> Result<(), E>, report_failure: impl FnOnce(&E)) {
-    // P-10：代理进程同样落盘诊断日志（IPC 与引擎生命周期的关键证据）。
-    // 句柄登记为进程全局：停止看门狗 exit(0) 前能显式刷盘，serve 返回路径
-    // 也统一经 flush_before_exit 落盘（静态量不随进程退出自动析构）。
-    let _flush_on_unwind = jchtools_foundation::logging::init_for_process();
-    let served = service();
-    if let Err(error) = &served {
-        report_failure(error);
-    }
-    jchtools_foundation::logging::flush_before_exit();
-    if served.is_err() {
-        std::process::exit(1);
-    }
+use std::{ffi::OsString, process::ExitCode};
+
+type ServiceResult = Result<(), String>;
+
+struct Services<G> {
+    state_dir: fn() -> Option<OsString>,
+    init: fn() -> G,
+    flush: fn(),
+    meeting: fn(Option<&str>) -> ServiceResult,
+    stop_agent: fn() -> ServiceResult,
+    stop_tasks: fn() -> ServiceResult,
+    stop_idle: fn(u32) -> ServiceResult,
+    stop_pressure: fn() -> ServiceResult,
 }
-fn main() {
-    // 性能构建在日志安装前保存入口时刻；GUI 初始化日志后补报，不计入应用常驻时间。
-    #[cfg(feature = "perf-tracing")]
-    let startup_started = std::time::Instant::now();
-    let mode = std::env::args_os().nth(1);
-    #[cfg(not(feature = "test-hooks"))]
-    if matches!(
-        mode.as_deref().and_then(std::ffi::OsStr::to_str),
-        Some(
-            "--xberg-broker"
-                | "--meeting-booking-service"
-                | "--scheduled-tasks-service"
-                | "--codeagent-service"
-                | "--system-pressure-service"
-        )
-    ) && !matches!(
-        std::env::args_os()
-            .nth(2)
-            .as_deref()
-            .and_then(std::ffi::OsStr::to_str),
-        Some("--stop" | "--stop-if-idle")
-    ) {
-        // 安装器仍可向旧版本发维护停止命令，但本版不再提供独立后台启动入口。
-        std::process::exit(2);
+
+const SYSTEM: Services<jchtools_foundation::logging::FlushOnDrop> = Services {
+    state_dir: || std::env::var_os("JCHTOOLS_TEST_STATE_DIR"),
+    init: jchtools_foundation::logging::init_for_process,
+    flush: jchtools_foundation::logging::flush_before_exit,
+    meeting: jchtools_meeting_booking::service,
+    stop_agent: jchtools_codeagent::codeagent::stop,
+    stop_tasks: jchtools_scheduled_tasks::stop_service,
+    stop_idle: jchtools_scheduled_tasks::stop_if_idle,
+    stop_pressure: || jchtools_system_pressure::stop().map(|_| ()),
+};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Startup {
+    Gui,
+    Reject,
+    Meeting,
+    CodeAgent,
+    ScheduledTasks,
+    SystemPressure,
+}
+
+fn startup(mode: Option<&str>, action: Option<&str>, isolated: bool) -> Startup {
+    let service = match mode {
+        Some("--meeting-booking-service") => Startup::Meeting,
+        Some("--codeagent-service") => Startup::CodeAgent,
+        Some("--scheduled-tasks-service") => Startup::ScheduledTasks,
+        Some("--system-pressure-service") => Startup::SystemPressure,
+        Some("--xberg-broker") => return Startup::Reject,
+        _ => return Startup::Gui,
+    };
+    // 安装器仍可向旧版本发维护停止命令，但不允许独立启动后台或误用真实账户。
+    let supported = action == Some("--stop")
+        || (service == Startup::ScheduledTasks && action == Some("--stop-if-idle"));
+    if !supported
+        || (isolated
+            && matches!(
+                service,
+                Startup::Meeting | Startup::CodeAgent | Startup::ScheduledTasks
+            ))
+    {
+        return Startup::Reject;
     }
-    // 生产构建与隔离构建可能共用输出路径。隔离调用误启动生产程序时，
-    // 必须在初始化日志、访问用户数据、启动预置任务之前拒绝，而不是回退到真实账户。
-    if matches!(
+    service
+}
+
+fn maintenance_pid(value: Option<&str>) -> Result<u32, &'static str> {
+    value
+        .and_then(|value| value.parse().ok())
+        .filter(|&pid| pid != 0)
+        .ok_or("缺少待维护的定时任务后台进程号")
+}
+
+fn run<G, E: std::fmt::Display>(
+    mut args: impl Iterator<Item = OsString>,
+    isolated: bool,
+    services: &Services<G>,
+    gui: impl FnOnce() -> Result<(), E>,
+    show_error: impl FnOnce(rfd::MessageDialog),
+) -> ExitCode {
+    let mode = args.next();
+    let argument = args.next();
+    let action = argument.as_deref().and_then(std::ffi::OsStr::to_str);
+    let service = startup(
         mode.as_deref().and_then(std::ffi::OsStr::to_str),
-        Some("--meeting-booking-service" | "--scheduled-tasks-service" | "--codeagent-service")
-    ) && std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some_and(|root| {
-        !cfg!(feature = "test-hooks") || !std::path::Path::new(&root).is_absolute()
-    }) {
-        std::process::exit(2);
-    }
-    #[cfg(windows)]
-    if matches!(
-        mode.as_deref().and_then(std::ffi::OsStr::to_str),
-        Some(
-            "--meeting-booking-service"
-                | "--scheduled-tasks-service"
-                | "--codeagent-service"
-                | "--system-pressure-service"
-        )
-    ) && !matches!(
-        std::env::args_os()
-            .nth(2)
-            .as_deref()
-            .and_then(std::ffi::OsStr::to_str),
-        Some("--stop" | "--stop-if-idle")
-    ) {
-        match jchtools_foundation::app_exit::register(false) {
-            Ok(true) => (),
-            Ok(false) => return,
-            Err(error) => {
-                let _diagnostics = jchtools_foundation::logging::init_for_process();
-                tracing::error!(
-                    event = "application_failed",
-                    stage = "register_exit_channel",
-                    reason = %jchtools_foundation::logging::safe_error(&error),
-                    "无法建立安全退出通道"
+        action,
+        isolated,
+    );
+    match service {
+        Startup::Reject => return ExitCode::from(2),
+        Startup::Gui => {
+            if let Err(error) = gui() {
+                show_error(
+                    rfd::MessageDialog::new()
+                        .set_title("秒启工具箱启动失败")
+                        .set_description(format!("{error:#}"))
+                        .set_level(rfd::MessageLevel::Error),
                 );
-                rfd::MessageDialog::new()
-                    .set_title("秒启工具箱")
-                    .set_description(format!("无法建立安全退出通道：{error}"))
-                    .show();
-                return;
+                return ExitCode::FAILURE;
             }
+            return ExitCode::SUCCESS;
         }
+        _ => {}
     }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--meeting-booking-service")) {
-        run_background(
-            || jchtools_meeting_booking::service(std::env::args().nth(2).as_deref()),
-            |_| {
-                tracing::error!(
+
+    // 看门狗可直接退出进程；正常返回时也必须在错误上报后显式刷盘。
+    let _flush_on_unwind = (services.init)();
+    let stopping = action == Some("--stop");
+    let result = match service {
+        Startup::Meeting => (services.meeting)(action),
+        Startup::CodeAgent => (services.stop_agent)(),
+        Startup::ScheduledTasks if stopping => (services.stop_tasks)(),
+        Startup::ScheduledTasks => {
+            let pid = args.next();
+            maintenance_pid(pid.as_deref().and_then(std::ffi::OsStr::to_str))
+                .map_err(String::from)
+                .and_then(services.stop_idle)
+        }
+        Startup::SystemPressure => (services.stop_pressure)(),
+        Startup::Gui | Startup::Reject => unreachable!(),
+    };
+    let code = match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            match service {
+                Startup::Meeting => tracing::error!(
                     event = "application_failed",
                     component = "meeting",
                     "会议预约后台退出异常"
-                );
-            },
-        );
-        return;
-    }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--codeagent-service")) {
-        let stopping =
-            std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--stop"));
-        run_background(
-            || {
-                if stopping {
-                    jchtools_codeagent::codeagent::stop()
-                } else {
-                    jchtools_codeagent::codeagent::serve()
-                }
-            },
-            |_| {
-                tracing::error!(
+                ),
+                Startup::CodeAgent => tracing::error!(
                     event = "application_failed",
                     component = "codeagent",
                     stage = "serve",
                     error_type = "service_failure",
                     exit_code = 1,
                     "CodeAgent 后台异常退出"
-                );
-            },
-        );
-        return;
-    }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--scheduled-tasks-service")) {
-        run_background(
-            || match std::env::args_os()
-                .nth(2)
-                .as_deref()
-                .and_then(std::ffi::OsStr::to_str)
-            {
-                Some("--stop") => jchtools_scheduled_tasks::stop_service(),
-                Some("--stop-if-idle") => {
-                    let pid = std::env::args_os()
-                        .nth(3)
-                        .and_then(|value| value.to_str()?.parse::<u32>().ok())
-                        .filter(|&pid| pid != 0)
-                        .ok_or("缺少待维护的定时任务后台进程号")?;
-                    jchtools_scheduled_tasks::stop_if_idle(pid)
-                }
-                _ => jchtools_scheduled_tasks::serve(),
-            },
-            |_| {
-                tracing::error!(
+                ),
+                Startup::ScheduledTasks => tracing::error!(
                     event = "application_failed",
                     component = "scheduled_tasks",
                     stage = "serve",
                     error_type = "service_failure",
                     exit_code = 1,
                     "定时任务后台异常退出"
-                );
-            },
-        );
-        return;
-    }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--system-pressure-service")) {
-        let stopping =
-            std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--stop"));
-        run_background(
-            || {
-                if stopping {
-                    jchtools_system_pressure::stop().map(|_| ())
-                } else {
-                    jchtools_system_pressure::serve()
-                }
-            },
-            |error| {
-                tracing::error!(
+                ),
+                Startup::SystemPressure => tracing::error!(
                     event = "application_failed",
                     component = "system_pressure",
                     stage = "serve",
@@ -177,74 +149,258 @@ fn main() {
                     error = %error,
                     exit_code = 1,
                     "系统压力记录后台异常退出"
-                );
-            },
-        );
-        return;
-    }
-    #[cfg(feature = "test-hooks")]
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--xberg-broker")) {
-        run_background(jchtools_xberg::xberg_runtime::serve, |_| {
-            tracing::error!(
-                event = "application_failed",
-                component = "xberg_broker",
-                stage = "serve",
-                error_type = "broker_failure",
-                exit_code = 1,
-                "共享代理异常退出"
-            );
-        });
-        return;
-    }
+                ),
+                Startup::Gui | Startup::Reject => unreachable!(),
+            }
+            ExitCode::FAILURE
+        }
+    };
+    (services.flush)();
+    code
+}
+
+#[cfg(not(feature = "perf-tracing"))]
+use jchtools_gui::gui::run as open_gui;
+#[cfg(feature = "perf-tracing")]
+use jchtools_gui::gui::run_with_startup_clock as open_gui;
+
+fn launch<G, E: std::fmt::Display, I: Iterator<Item = OsString>, R>(
+    arguments: impl FnOnce() -> I,
+    services: &Services<G>,
+    #[cfg(feature = "perf-tracing")] gui: impl FnOnce(std::time::Instant) -> Result<(), E>,
+    #[cfg(not(feature = "perf-tracing"))] gui: impl FnOnce() -> Result<(), E>,
+    show: impl FnOnce(rfd::MessageDialog) -> R,
+) -> ExitCode {
     #[cfg(feature = "perf-tracing")]
-    let gui_result = jchtools_gui::gui::run_with_startup_clock(startup_started);
-    #[cfg(not(feature = "perf-tracing"))]
-    let gui_result = jchtools_gui::gui::run();
-    if let Err(error) = gui_result {
-        let _ = rfd::MessageDialog::new()
-            .set_title("秒启工具箱启动失败")
-            .set_description(format!("{error:#}"))
-            .set_level(rfd::MessageLevel::Error)
-            .show();
-        std::process::exit(1);
-    }
+    let started = std::time::Instant::now();
+    run(
+        arguments().skip(1),
+        (services.state_dir)().is_some(),
+        services,
+        #[cfg(feature = "perf-tracing")]
+        || gui(started),
+        #[cfg(not(feature = "perf-tracing"))]
+        gui,
+        |dialog| {
+            show(dialog);
+        },
+    )
+}
+
+fn main() -> ExitCode {
+    launch(
+        std::env::args_os,
+        &SYSTEM,
+        open_gui,
+        rfd::MessageDialog::show,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use super::*;
+    use std::cell::Cell;
 
-    /// 回归（2026-10-24）：bin 的测试骨架曾是 GUI 子系统（windows_subsystem 为
-    /// crate 级属性），验收脚本用 PowerShell `&` 直调骨架时不等待、不接输出、
-    /// 不设退出码，阶段日志缺失并中断验收。生产构建仍须是 GUI 子系统，测试
-    /// 构建必须是控制台子系统，此处自检当前骨架自身的 PE Subsystem 字段。
+    thread_local! {
+        static DIAGNOSTICS: Cell<&'static str> = const { Cell::new("未启动") };
+    }
+
+    const OFFLINE: Services<()> = Services {
+        state_dir: || None,
+        init: || assert_eq!(DIAGNOSTICS.replace("记录中"), "未启动"),
+        flush: || assert_eq!(DIAGNOSTICS.replace("已刷盘"), "记录中"),
+        meeting: |action| match action {
+            Some("--stop") => Ok(()),
+            _ => Err("会议服务忙".into()),
+        },
+        stop_agent: || Ok(()),
+        stop_tasks: || Ok(()),
+        stop_idle: |pid| {
+            if pid == 42 {
+                Ok(())
+            } else {
+                Err("后台进程已变更".into())
+            }
+        },
+        stop_pressure: || Err("停止超时".into()),
+    };
+
     #[test]
-    fn bin_test_harness_uses_console_subsystem() {
-        let exe = std::env::current_exe().expect("取得当前测试骨架路径");
-        let image = fs::read(&exe).expect("读取测试骨架 PE 镜像");
-        let pe_offset =
-            u32::from_le_bytes(image[0x3C..0x40].try_into().expect("DOS 头 e_lfanew 完整"))
-                as usize;
-        assert_eq!(&image[pe_offset..pe_offset + 4], b"PE\0\0", "PE 签名");
-        let optional_header = pe_offset + 24;
-        let magic = u16::from_le_bytes(
-            image[optional_header..optional_header + 2]
-                .try_into()
-                .expect("可选头 magic 完整"),
+    fn maintenance_returns_service_status_and_flushes_even_on_failure() {
+        for (mode, action, pid, expected) in [
+            ("--meeting-booking-service", "--stop", "", 0),
+            ("--codeagent-service", "--stop", "", 0),
+            ("--scheduled-tasks-service", "--stop", "", 0),
+            ("--scheduled-tasks-service", "--stop-if-idle", "42", 0),
+            ("--scheduled-tasks-service", "--stop-if-idle", "43", 1),
+            ("--scheduled-tasks-service", "--stop-if-idle", "0", 1),
+            ("--system-pressure-service", "--stop", "", 1),
+        ] {
+            let code = run(
+                [mode, action, pid].into_iter().map(OsString::from),
+                false,
+                &OFFLINE,
+                || -> ServiceResult { panic!("后台维护不应启动界面") },
+                |_| panic!("后台维护不应弹窗"),
+            );
+            assert_eq!(code, ExitCode::from(expected), "{mode} {action} {pid}");
+            assert_eq!(DIAGNOSTICS.replace("未启动"), "已刷盘");
+        }
+    }
+
+    #[test]
+    fn idle_stop_cannot_launch_an_unrelated_background_service() {
+        for mode in [
+            "--codeagent-service",
+            "--system-pressure-service",
+            "--meeting-booking-service",
+            "--xberg-broker",
+        ] {
+            let code = run(
+                [mode, "--stop-if-idle", "42"]
+                    .into_iter()
+                    .map(OsString::from),
+                false,
+                &OFFLINE,
+                || -> ServiceResult { panic!("维护请求不应打开窗口") },
+                |_| panic!("维护请求不应弹窗"),
+            );
+            assert_eq!(code, ExitCode::from(2), "{mode}");
+            assert_eq!(DIAGNOSTICS.get(), "未启动");
+        }
+    }
+
+    #[test]
+    fn failed_stop_reports_failure_without_opening_the_gui() {
+        let busy = Services {
+            meeting: |_| Err("预约仍在提交".into()),
+            stop_agent: || Err("等待退出超时".into()),
+            ..OFFLINE
+        };
+        for mode in ["--meeting-booking-service", "--codeagent-service"] {
+            let code = run(
+                [mode, "--stop"].into_iter().map(OsString::from),
+                false,
+                &busy,
+                || -> ServiceResult { panic!("停止失败不应启动窗口") },
+                |_| panic!("停止失败不应弹窗"),
+            );
+            assert_eq!(code, ExitCode::FAILURE);
+            assert_eq!(DIAGNOSTICS.replace("未启动"), "已刷盘");
+        }
+    }
+
+    #[test]
+    fn rejected_maintenance_has_no_service_or_window_side_effects() {
+        let isolated = Services {
+            state_dir: || Some(OsString::new()),
+            ..OFFLINE
+        };
+        let code = launch(
+            || {
+                ["tool.exe", "--meeting-booking-service", "--stop"]
+                    .into_iter()
+                    .map(OsString::from)
+            },
+            &isolated,
+            #[cfg(feature = "perf-tracing")]
+            |_| -> ServiceResult { panic!("拒绝启动后不应打开窗口") },
+            #[cfg(not(feature = "perf-tracing"))]
+            || -> ServiceResult { panic!("拒绝启动后不应打开窗口") },
+            |_| panic!("拒绝启动后不应弹窗"),
         );
-        assert!(
-            magic == 0x10B || magic == 0x20B,
-            "未知可选头格式：0x{magic:X}"
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(DIAGNOSTICS.get(), "未启动");
+    }
+
+    #[test]
+    fn executable_name_is_not_a_maintenance_request() {
+        let mut dialogs = 0;
+        let code = launch(
+            || {
+                ["--codeagent-service", "--stop"]
+                    .into_iter()
+                    .map(OsString::from)
+            },
+            &OFFLINE,
+            #[cfg(feature = "perf-tracing")]
+            |_| Err("创建窗口失败"),
+            #[cfg(not(feature = "perf-tracing"))]
+            || Err("创建窗口失败"),
+            |_| dialogs += 1,
         );
-        const SUBSYSTEM_CONSOLE: u16 = 3;
-        let subsystem = u16::from_le_bytes(
-            image[optional_header + 68..optional_header + 70]
-                .try_into()
-                .expect("Subsystem 字段完整"),
-        );
-        assert_eq!(
-            subsystem, SUBSYSTEM_CONSOLE,
-            "测试骨架必须是控制台子系统，否则验收驱动无法采集结果"
-        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(dialogs, 1);
+        assert_eq!(DIAGNOSTICS.get(), "未启动");
+    }
+
+    #[test]
+    fn only_gui_failure_requires_a_dialog() {
+        for result in [Ok(()), Err("创建窗口失败")] {
+            let mut shown = false;
+            let code = run(
+                std::iter::empty(),
+                false,
+                &OFFLINE,
+                || result,
+                |_| shown = true,
+            );
+            assert_eq!(shown, result.is_err());
+            assert_eq!(
+                code,
+                if shown {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
+            );
+            assert_eq!(DIAGNOSTICS.get(), "未启动");
+        }
+    }
+
+    #[test]
+    fn maintenance_only_accepts_explicit_stop_requests() {
+        for (mode, expected) in [
+            ("--meeting-booking-service", Startup::Meeting),
+            ("--codeagent-service", Startup::CodeAgent),
+            ("--scheduled-tasks-service", Startup::ScheduledTasks),
+            ("--system-pressure-service", Startup::SystemPressure),
+        ] {
+            for action in [None, Some("--start"), Some("--stop-now")] {
+                assert_eq!(startup(Some(mode), action, false), Startup::Reject);
+            }
+            assert_eq!(startup(Some(mode), Some("--stop"), false), expected);
+        }
+        assert_eq!(startup(None, None, false), Startup::Gui);
+        assert_eq!(startup(Some("notes.txt"), None, false), Startup::Gui);
+    }
+
+    #[test]
+    fn obsolete_broker_commands_cannot_open_the_foreground_window() {
+        for action in [None, Some("--stop"), Some("--stop-if-idle")] {
+            assert_eq!(
+                startup(Some("--xberg-broker"), action, false),
+                Startup::Reject
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_maintenance_cannot_reach_the_user_account() {
+        for mode in [
+            "--meeting-booking-service",
+            "--codeagent-service",
+            "--scheduled-tasks-service",
+        ] {
+            assert_eq!(startup(Some(mode), Some("--stop"), true), Startup::Reject);
+        }
+    }
+
+    #[test]
+    fn idle_stop_requires_a_nonzero_windows_pid() {
+        for value in [None, Some("0"), Some("-1"), Some("4294967296"), Some("12x")] {
+            assert!(maintenance_pid(value).is_err());
+        }
+        assert_eq!(maintenance_pid(Some("4294967295")), Ok(u32::MAX));
     }
 }

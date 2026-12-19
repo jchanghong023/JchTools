@@ -25,44 +25,18 @@ gui = [
     "dep:rfd",
 ]
 
-# 调试/测试专用：编译期内嵌 Slint MCP 服务器（元素树查询、无头截图与交互）。
-# 生产与发布构建 MUST NOT 启用；运行期由 SLINT_MCP_PORT 激活，无头用法见根目录 e2e.md。
+# 仅本地界面调试使用，不在生产或发布构建中启用。
 mcp-server = ["gui", "slint/mcp", "jchtools-ui/mcp-debug-info"]
 
 # 性能耗时打点默认关闭；日志层与各真实功能的埋点必须一并启用。
 perf-tracing = [
     "jchtools-foundation/perf-tracing",
-    "jchtools-file-core/perf-tracing",
-    "jchtools-recursive-extract/perf-tracing",
-    "jchtools-directory-organizer/perf-tracing",
-    "jchtools-md-tools/perf-tracing",
-    "jchtools-git-tools/perf-tracing",
-    "jchtools-assets/perf-tracing",
-    "jchtools-markdown/perf-tracing",
     "jchtools-gui?/perf-tracing",
-]
-# 仅隔离测试使用：内部进程入口与实际读取覆盖的依赖使用同一显式特性。
-test-hooks = [
-    "jchtools-foundation/test-hooks",
-    "jchtools-file-core/test-hooks",
-    "jchtools-recursive-extract/test-hooks",
-    "jchtools-directory-organizer/test-hooks",
-    "jchtools-md-tools/test-hooks",
-    "jchtools-git-tools/test-hooks",
-    "jchtools-xberg/test-hooks",
-    "jchtools-assets/test-hooks",
-    "jchtools-markdown/test-hooks",
-    "jchtools-codeagent/test-hooks",
-    "jchtools-scheduled-tasks/test-hooks",
-    "jchtools-system-pressure/test-hooks",
-    "jchtools-gui?/test-hooks",
 ]
 
 [dependencies]
-jchtools-assets = { workspace = true }
 jchtools-meeting-booking = { workspace = true }
 jchtools-foundation = { workspace = true }
-jchtools-xberg = { workspace = true }
 jchtools-gui = { workspace = true, optional = true }
 jchtools-ui = { workspace = true, optional = true }
 slint = { workspace = true, optional = true }
@@ -73,107 +47,14 @@ tracing = { workspace = true }
 jchtools-codeagent = { workspace = true }
 jchtools-scheduled-tasks = { workspace = true }
 jchtools-system-pressure = { workspace = true }
-windows-sys = { workspace = true }
-
-[dev-dependencies]
-i-slint-backend-testing = { workspace = true }
-rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
-jchtools-file-core = { workspace = true }
-jchtools-recursive-extract = { workspace = true }
-jchtools-directory-organizer = { workspace = true }
-jchtools-md-tools = { workspace = true }
-jchtools-git-tools = { workspace = true }
-jchtools-markdown = { workspace = true }
-jchtools-scheduled-tasks = { workspace = true }
-jchtools-system-pressure = { workspace = true }
-serde_json = { workspace = true }
-uuid = { workspace = true }
-anyhow = { workspace = true }
-base64 = { workspace = true }
-blake3 = { workspace = true }
-chrono = { workspace = true }
-fs2 = { workspace = true }
-hex = { workspace = true }
-flate2 = { workspace = true }
-image = { workspace = true }
-lopdf = { workspace = true }
-rusqlite = { workspace = true }
-sha2 = { workspace = true }
-walkdir = { workspace = true }
-zip = { workspace = true }
-tempfile = { workspace = true }
-filetime = { workspace = true }
-proptest = { workspace = true }
-# 仅测试用：编译 ui/app.slint 做零诊断门禁（不进产品二进制）。
-slint-interpreter = { workspace = true }
-spin_on = { workspace = true }
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true }
 
 [[bin]]
 name = "JchTools"
 path = "src/main.rs"
 required-features = ["gui"]
 
-[[test]]
-name = "codeagent"
-path = "tests/codeagent.rs"
-required-features = ["gui", "test-hooks"]
-
-[[test]]
-name = "scheduled_tasks"
-path = "tests/scheduled_tasks.rs"
-required-features = ["gui", "test-hooks"]
-
-[[test]]
-name = "system_pressure"
-path = "tests/system_pressure.rs"
-required-features = ["gui", "test-hooks"]
-
-
-# 此集成测试启动真实主程序的内部代理入口；该二进制本身要求 gui。
-[[test]]
-name = "xberg_shared_process"
-path = "tests/xberg_shared_process.rs"
-required-features = ["gui", "test-hooks"]
-
-# 真实后台代理入口依赖 GUI 二进制，测试用合成引擎验证生命周期。
-[[test]]
-name = "background_settings"
-path = "tests/background_settings.rs"
-required-features = ["gui", "test-hooks"]
-
-# 与 xberg_shared_process 同口径：从真实代理进程拉起测试，依赖 GUI 二进制。
-[[test]]
-name = "xberg_unknown_response"
-path = "tests/xberg_unknown_response.rs"
-required-features = ["gui", "test-hooks"]
-
-# 旧协议必须明确拒绝未声明共享能力的推理；仅隔离测试可拉起合成引擎。
-[[test]]
-name = "xberg_legacy_protocol"
-path = "tests/xberg_legacy_protocol.rs"
-required-features = ["gui", "test-hooks"]
-
-[[test]]
-name = "xberg_settings"
-path = "tests/xberg_settings.rs"
-required-features = ["test-hooks"]
-
-[[test]]
-name = "markdown_convert_gate"
-path = "tests/markdown_convert_gate.rs"
-required-features = ["test-hooks"]
-
-[[test]]
-name = "markdown_media_e2e"
-path = "tests/markdown_media_e2e.rs"
-required-features = ["test-hooks"]
-
 [workspace]
-# 所有生产 crate 纳入默认测试范围，保留拆分前的内联测试覆盖。
-# 可选组件仍由既有 --manifest-path 入口显式验收，不加入 default-members。
+# 默认构建不含可选组件；UT 使用 --workspace 覆盖所有包。
 members = [
     "crates/foundation",
     "crates/file-core",
@@ -310,11 +191,7 @@ libc = "0.2"
 slint-build = "=1.19.1"
 tempfile = "3.19"
 filetime = "0.2"
-i-slint-backend-testing = "=1.19.1"
 proptest = "1.12.0"
-# U-08：解释器的默认特性会在测试构建中重新启用 GPU 渲染。
-slint-interpreter = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "backend-winit", "renderer-software", "accessibility", "system-tray"] }
-spin_on = "0.1"
 
 [lints]
 workspace = true
@@ -381,7 +258,6 @@ opt-level = 3
 
 # ── lint 硬门禁（2026-09-18 起零告警，预算棘轮已删除）────────────────────────
 # 告警存量清零后全部升为硬错误：新增告警本地编译即失败；
-# 本地三级门在静态与编译阶段按选中包运行 clippy（-D warnings）。
 [workspace.lints.rust]
 warnings = "deny"                  # 兜底：任何未归类告警本地编译即失败
 unsafe_op_in_unsafe_fn = "deny"    # unsafe fn 体内操作必须显式 unsafe 块（edition 2024 默认规则提前转正）

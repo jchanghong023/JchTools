@@ -8,21 +8,39 @@ use ureq::{Agent, Body};
 
 use super::ensure_running;
 
-pub(super) fn get(
+pub(super) type Sender<'a> = dyn FnMut(
+    &mut Download<'_>,
+    &dyn Fn() -> Settings,
+    &str,
+    &dyn Fn() -> Result<(), String>,
+) -> Result<Response<Body>, String> + 'a;
+
+pub(super) fn receive(
     url: &str,
     proxy: &jchtools_foundation::system_proxy::SystemProxy,
     body_budget: Duration,
     cancel: &AtomicBool,
+    send: &mut Sender<'_>,
 ) -> Result<Body, String> {
+
     let request_id = logging::new_operation_id();
-    let response = Download::new(url, proxy)
-        .get(
-            || settings(body_budget),
-            &request_id,
-            || ensure_running(cancel),
-        )
-        .map_err(|reason| format!("CNB 更新请求未完成：{reason}"))?;
+    let response = send(
+        &mut Download::new(url, proxy),
+        &|| settings(body_budget),
+        &request_id,
+        &|| ensure_running(cancel),
+    )
+    .map_err(|reason| format!("CNB 更新请求未完成：{reason}"))?;
     accept(response)
+}
+
+pub(super) fn send_http(
+    download: &mut Download<'_>,
+    settings: &dyn Fn() -> Settings,
+    request_id: &str,
+    ensure_running: &dyn Fn() -> Result<(), String>,
+) -> Result<Response<Body>, String> {
+    download.get(settings, request_id, ensure_running)
 }
 
 fn accept(response: Response<Body>) -> Result<Body, String> {

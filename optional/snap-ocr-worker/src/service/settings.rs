@@ -201,26 +201,47 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 测试资产根覆盖：仅接受绝对路径，相对路径视为未覆盖（回退正常定位）。
+pub(super) fn test_asset_root(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 pub(super) fn root() -> Result<PathBuf, String> {
-    if cfg!(any(test, feature = "test-hooks")) {
-        if let Some(path) = std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-        {
-            return Ok(path);
-        }
+    let override_value = if cfg!(test) {
+        std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT")
+    } else {
+        None
+    };
+    root_with(
+        override_value,
+        std::env::current_exe,
+        crate::xberg_settings::state_dir,
+    )
+}
+
+fn root_with(
+    override_value: Option<std::ffi::OsString>,
+    executable: impl FnOnce() -> std::io::Result<PathBuf>,
+    state_dir: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = test_asset_root(override_value) {
+        return Ok(path);
     }
-    if std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("JchTools.exe")))
-        .is_some_and(|p| p.is_file())
+    locate_root(executable(), state_dir)
+}
+
+fn locate_root(
+    executable: std::io::Result<PathBuf>,
+    state_dir: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let executable = executable.map_err(|_| "无法定位截图服务程序".to_string())?;
+    if executable
+        .parent()
+        .is_some_and(|parent| parent.join("JchTools.exe").is_file())
     {
-        return crate::xberg_settings::state_dir().map(|p| p.join("snap-ocr"));
+        return state_dir().map(|p| p.join("snap-ocr"));
     }
-    // 主程序由 ProjectDirs 决定用户状态目录，不能在 worker 中重新拼 LOCALAPPDATA：
-    // Windows 上它实际位于 JchTools/data/snap-ocr。worker 总是从已校验的
-    // <资产根>/worker/<版本>/snap-ocr-worker.exe 启动，因此由自身路径回溯。
-    let executable = std::env::current_exe().map_err(|_| "无法定位截图服务程序".to_string())?;
+    // 主程序随包交付时共用用户状态目录；独立 worker 由已校验安装路径回溯资产根。
     let version_dir = executable
         .parent()
         .ok_or_else(|| "截图服务安装路径无效".to_string())?;
@@ -232,4 +253,185 @@ pub(super) fn root() -> Result<PathBuf, String> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "截图服务资产根目录无效".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn colocated_worker_uses_product_state_root_but_versioned_worker_uses_asset_root(
+    ) -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let install = tmp.path().join("install");
+        fs::create_dir(&install)?;
+        fs::write(install.join("JchTools.exe"), b"")?;
+        let state = tmp.path().join("state");
+        assert_eq!(
+            locate_root(
+                Ok(install.join("snap-ocr-worker.exe")),
+                || Ok(state.clone())
+            )
+            .unwrap(),
+            state.join("snap-ocr")
+        );
+        assert_eq!(
+            locate_root(
+                Ok(tmp.path().join("worker/v1/snap-ocr-worker.exe")),
+                || panic!("资产目录不可读取用户状态")
+            )
+            .unwrap(),
+            tmp.path()
+        );
+        assert_eq!(
+            locate_root(Ok(install.join("snap-ocr-worker.exe")), || Err(
+                "状态目录不可写".into()
+            )),
+            Err("状态目录不可写".into())
+        );
+        assert!(
+            locate_root(Ok(install.join("other/v1/snap-ocr-worker.exe")), || Ok(
+                state
+            ))
+            .unwrap_err()
+            .contains("未安装")
+        );
+        assert!(locate_root(Err(std::io::Error::other("test")), || panic!(
+            "程序位置未知"
+        ))
+        .unwrap_err()
+        .contains("无法定位"));
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_and_invalid_settings_preserve_original_entries_and_launcher(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let main = tmp.path().join("JchTools.exe");
+        fs::write(&main, b"")?;
+        save_launcher(tmp.path(), &main)?;
+        let path = tmp.path().join("settings.json");
+        fs::create_dir(&path)?;
+        let (settings, logs) = crate::service::record_test_logs(|| Settings::load(tmp.path()));
+        assert!(settings.warning.unwrap().contains("无法读取"));
+        assert!(logs.iter().any(|fields| fields
+            .get("error_type")
+            .is_some_and(|reason| reason == "io")));
+        assert_eq!(settings.main_exe.as_deref(), Some(main.as_path()));
+        assert!(path.is_dir());
+        fs::remove_dir(&path)?;
+        for (raw, warning, stage) in [
+            ("{", "损坏", Some("decode")),
+            (
+                r#"{"copy_hotkey":"Ctrl+Shift+F9"}"#,
+                "格式无效",
+                Some("schema"),
+            ),
+            (r#"{"hotkey":"F11"}"#, "截图热键无效", Some("hotkey")),
+            (
+                r#"{"hotkey":"Ctrl+Alt+O","copy_hotkey":"Ctrl+Shift+"}"#,
+                "复制快捷键无效",
+                None,
+            ),
+            (
+                r#"{"hotkey":"Ctrl+Alt+O","max_image_bytes":0}"#,
+                "正整数字节数",
+                None,
+            ),
+            (r#"{"hotkey":"Alt+Ctrl+C"}"#, "快捷键冲突", None),
+        ] {
+            fs::write(&path, raw)?;
+            let (settings, logs) = crate::service::record_test_logs(|| Settings::load(tmp.path()));
+            if let Some(stage) = stage {
+                assert!(logs
+                    .iter()
+                    .any(|fields| fields.get("stage").is_some_and(|value| value == stage)));
+            }
+            assert!(settings.warning.unwrap().contains(warning));
+            assert_eq!(settings.main_exe.as_deref(), Some(main.as_path()));
+            assert_eq!(fs::read_to_string(&path)?, raw);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_test_root_takes_priority_but_relative_override_cannot_escape_installation(
+    ) -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let override_path = dir.path().join("assets");
+        assert_eq!(
+            root_with(
+                Some(override_path.as_os_str().to_owned()),
+                || panic!("绝对覆盖不检查当前程序路径"),
+                || panic!("绝对覆盖不能读用户状态目录"),
+            )
+            .unwrap(),
+            override_path,
+        );
+        assert_eq!(
+            root_with(
+                Some("assets".into()),
+                || Ok(dir.path().join("worker/v1/worker.exe")),
+                || panic!("独立 worker 应由程序路径定位资产根"),
+            )
+            .unwrap(),
+            dir.path(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_settings_replacement_keeps_warning_until_user_can_retry(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("settings.json");
+        fs::create_dir(&target)?;
+        let contents = target.join("do-not-delete");
+        fs::write(&contents, "original")?;
+        let mut settings = Settings::load(tmp.path());
+        let warning = settings.warning.clone().unwrap();
+        settings.hotkey = "Ctrl+Shift+F9".into();
+
+        assert_eq!(
+            settings.save(tmp.path()),
+            Err("无法更新截图设置文件".into())
+        );
+        assert_eq!(settings.warning.as_deref(), Some(warning.as_str()));
+        assert_eq!(fs::read_to_string(&contents)?, "original");
+
+        fs::remove_dir_all(&target)?;
+        settings.save(tmp.path())?;
+        let saved = Settings::load(tmp.path());
+        assert_eq!(saved.hotkey, "Ctrl+Shift+F9");
+        assert!(saved.warning.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_update_rejects_failed_replace_without_disturbing_valid_target(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let launcher = tmp.path().join("launcher.json");
+        let first = tmp.path().join("JchTools.exe");
+        let second = tmp.path().join("Toolkit.exe");
+        fs::write(&first, b"")?;
+        fs::write(&second, b"")?;
+        save_launcher(tmp.path(), &first)?;
+        fs::create_dir(tmp.path().join("launcher.json.new"))?;
+        assert!(save_launcher(tmp.path(), &second).is_err());
+        assert_eq!(read_launcher(tmp.path()), Some(first));
+        fs::remove_dir(tmp.path().join("launcher.json.new"))?;
+        save_launcher(tmp.path(), &second)?;
+        assert_eq!(read_launcher(tmp.path()), Some(second.clone()));
+        fs::remove_file(second)?;
+        assert!(read_launcher(tmp.path()).is_none());
+        fs::remove_file(&launcher)?;
+        fs::create_dir(&launcher)?;
+        assert!(save_launcher(tmp.path(), tmp.path()).is_err());
+        assert!(launcher.is_dir());
+        Ok(())
+    }
 }

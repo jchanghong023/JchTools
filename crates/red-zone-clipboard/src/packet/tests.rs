@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{self, Read};
 
 use arboard::ImageData;
 use zip::ZipArchive;
@@ -88,4 +88,152 @@ fn payload_limit_checks_utf8_and_complete_png_bytes_including_final_chunk() {
         Some(OVERSIZE)
     );
     assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn invalid_image_dimensions_are_rejected_without_a_package() {
+    let root = tempfile::tempdir().unwrap();
+    for image in [
+        ImageData {
+            width: 0,
+            height: 1,
+            bytes: Vec::new().into(),
+        },
+        ImageData {
+            width: 1,
+            height: 0,
+            bytes: Vec::new().into(),
+        },
+        // 2x1 期望 8 字节。
+        ImageData {
+            width: 2,
+            height: 1,
+            bytes: vec![1, 2, 3].into(),
+        },
+        ImageData {
+            width: usize::MAX,
+            height: 2,
+            bytes: Vec::new().into(),
+        },
+    ] {
+        assert_eq!(
+            Packet::pack(Payload::Image(image), root.path())
+                .err()
+                .as_deref(),
+            Some(INVALID_IMAGE)
+        );
+    }
+    assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn pack_into_a_file_root_reports_tempdir_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let file_root = root.path().join("not-a-directory");
+    std::fs::write(&file_root, b"x").unwrap();
+    assert_eq!(
+        Packet::pack(Payload::Text("正文".into()), &file_root)
+            .err()
+            .as_deref(),
+        Some("无法创建剪贴板暂存目录")
+    );
+}
+
+struct FailingWriter {
+    kind: io::ErrorKind,
+    raw: Option<i32>,
+}
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(match self.raw {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(self.kind, "synthetic writer failure"),
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn limited_writer_counts_bytes_and_remembers_non_interrupted_failures() {
+    let mut sink: Vec<u8> = Vec::new();
+    let mut writer = LimitedWriter {
+        inner: &mut sink,
+        limit: 3,
+        bytes: 0,
+        exceeded: false,
+        io_failed: None,
+    };
+    writer.write_all(b"ab").unwrap();
+    assert_eq!(writer.bytes, 2);
+    let error = writer.write_all(b"cd").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+    assert!(writer.exceeded);
+    // 超限在写入内层之前被拒绝，不记为底层 I/O 失败。
+    assert!(writer.io_failed.is_none());
+    writer.flush().unwrap();
+
+    let mut writer = LimitedWriter {
+        inner: FailingWriter {
+            kind: io::ErrorKind::Interrupted,
+            raw: None,
+        },
+        limit: 64,
+        bytes: 0,
+        exceeded: false,
+        io_failed: None,
+    };
+    assert_eq!(
+        writer.write(b"x").unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert!(writer.io_failed.is_none());
+
+    let mut writer = LimitedWriter {
+        inner: FailingWriter {
+            kind: io::ErrorKind::Other,
+            raw: Some(5),
+        },
+        limit: 64,
+        bytes: 0,
+        exceeded: false,
+        io_failed: None,
+    };
+    assert!(writer.write(b"x").is_err());
+    assert_eq!(writer.io_failed.unwrap().raw_os_error(), Some(5));
+
+    let mut writer = LimitedWriter {
+        inner: FailingWriter {
+            kind: io::ErrorKind::InvalidData,
+            raw: None,
+        },
+        limit: 64,
+        bytes: 0,
+        exceeded: false,
+        io_failed: None,
+    };
+    assert!(writer.write(b"x").is_err());
+    assert_eq!(writer.io_failed.unwrap().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn pack_error_zip_maps_io_codes_and_discards_other_variants() {
+    let io_error = PackError::zip(
+        "finish_zip",
+        "无法完成剪贴板 ZIP",
+        ZipError::Io(io::Error::from_raw_os_error(5)),
+    );
+    assert_eq!(io_error.stage, "finish_zip");
+    assert_eq!(io_error.reason, "无法完成剪贴板 ZIP");
+    assert_eq!(io_error.code, Some(5));
+
+    let other = PackError::zip(
+        "zip_member",
+        "无法创建剪贴板 ZIP 成员",
+        ZipError::InvalidArchive("synthetic".into()),
+    );
+    assert_eq!(other.code, None);
 }

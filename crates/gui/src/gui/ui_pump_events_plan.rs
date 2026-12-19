@@ -1,17 +1,64 @@
 //! 界面事件泵的计划页事件处理器：勾选保存回执、依赖重算、计划分页与就绪快照的代际门禁及上屏（自 ui_pump_events.rs 拆分）。
 use super::{
-    apply_plan_readiness, apply_summary, load_plan_state, organizer_engine,
-    plan_page_event_accepted, plan_row_state, ActionKind, AppWindow, Event, Ordering, Path,
-    PathBuf, PlanQuery, PlanRow, PlanSnapshot, Rc, UiPump, VecModel,
+    apply_summary, organizer_engine, plan_page_event_accepted, plan_row_state, ui_pump::PumpView,
+    ActionKind, Event, EventSender, Ordering, Path, PathBuf, PlanQuery, PlanRow, PlanSnapshot, Rc,
+    UiPump, VecModel,
 };
 use jchtools_file_core::model::Action;
+
+pub(super) fn recompute_plan_async(out: EventSender, path: PathBuf) {
+    std::thread::spawn(move || {
+        let _ = out.send(recompute_plan_reply(path, organizer_engine::recompute_plan));
+    });
+}
+
+fn recompute_plan_reply(
+    path: PathBuf,
+    recompute: impl FnOnce(&Path) -> anyhow::Result<usize>,
+) -> Event {
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recompute(&path))) {
+        Ok(Ok(cancelled)) => Ok(cancelled),
+        Ok(Err(error)) => Err(format!("重算受影响计划失败：{error:#}")),
+        Err(_) => Err("重算受影响计划时后台操作意外退出".into()),
+    };
+    Event::PlanRecomputed(path, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reply(recompute: impl FnOnce(&Path) -> anyhow::Result<usize>) -> Result<usize, String> {
+        let task = PathBuf::from("保留结果归属的任务");
+        let Event::PlanRecomputed(replied_task, result) =
+            recompute_plan_reply(task.clone(), recompute)
+        else {
+            panic!("依赖重算必须产生计划收尾回执");
+        };
+        assert_eq!(replied_task, task);
+        result
+    }
+
+    #[test]
+    fn dependency_recompute_preserves_count_and_turns_engine_failures_into_failed_replies() {
+        assert_eq!(reply(|_| Ok(2)), Ok(2));
+        let failed = reply(|_| Err(anyhow::anyhow!("记录损坏").context("读取计划")));
+        assert_eq!(
+            failed.unwrap_err(),
+            "重算受影响计划失败：读取计划: 记录损坏"
+        );
+        assert!(reply(|_| panic!("后台错误"))
+            .unwrap_err()
+            .contains("后台操作意外退出"));
+    }
+}
 
 impl UiPump {
     /// Event::SelectionSaved 的处理：只接受当前任务的选择保存回执；本批次全部落库后
     /// 按数据库实际提交的选择发起依赖重算（C-01）。
     pub(super) fn handle_selection_saved(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         path: PathBuf,
         error: Option<String>,
     ) {
@@ -31,18 +78,7 @@ impl UiPump {
             s.plan_recompute_inflight = 1;
             ui.set_ready(false);
             ui.set_plan_editable(false);
-            let out = self.out.clone();
-            std::thread::spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    organizer_engine::recompute_plan(&path)
-                }));
-                let result = match result {
-                    Ok(Ok(cancelled)) => Ok(cancelled),
-                    Ok(Err(error)) => Err(format!("重算受影响计划失败：{error:#}")),
-                    Err(_) => Err("重算受影响计划时后台操作意外退出".into()),
-                };
-                let _ = out.send(Event::PlanRecomputed(path, result));
-            });
+            ui.recompute_plan(self.out.clone(), path);
         }
     }
 
@@ -50,7 +86,7 @@ impl UiPump {
     /// 继续执行），成功后在其余批次同样落定后按 DB 真值重载计划页。
     pub(super) fn handle_plan_recomputed(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         path: PathBuf,
         result: Result<usize, String>,
     ) {
@@ -78,7 +114,7 @@ impl UiPump {
             );
         }
         // cancelled=0 也重载：连续勾选及失败行均以 DB 真值呈现。
-        load_plan_state(
+        ui.load_plan(
             &self.out,
             &s.plan_load,
             path,
@@ -98,7 +134,7 @@ impl UiPump {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_plan_page(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         path: PathBuf,
         mut actions: Vec<Action>,
         page: usize,
@@ -177,11 +213,11 @@ impl UiPump {
             && !s.plan_recompute_failed
             && s.task.as_ref() == Some(&path)
         {
-            apply_plan_readiness(ui, &s, snapshot);
+            ui.apply_plan_readiness(&s, snapshot);
         }
         // 独立快照若先于新页到达，会被呈现门禁拒绝；显示后补查当前目录。
         if !ui.get_busy() && s.plan_load.state.load(Ordering::Acquire) != state_gen {
-            load_plan_state(
+            ui.load_plan(
                 &self.out,
                 &s.plan_load,
                 path,
@@ -194,7 +230,7 @@ impl UiPump {
     /// Event::PlanState 的处理：就绪快照按请求代际与运行/勾选在途门禁决定是否上屏。
     pub(super) fn handle_plan_state(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         path: &Path,
         gen: u64,
         snapshot: Option<&PlanSnapshot>,
@@ -216,13 +252,13 @@ impl UiPump {
         {
             return;
         }
-        apply_plan_readiness(ui, &s, snapshot);
+        ui.apply_plan_readiness(&s, snapshot);
     }
 
     /// Event::PlanLoadFailed 的处理：过期请求的失败不上屏。
     pub(super) fn handle_plan_load_failed(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         text: String,
         gen: u64,
         filter: Option<&str>,

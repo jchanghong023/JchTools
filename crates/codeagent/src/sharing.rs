@@ -10,6 +10,8 @@ mod scheduler;
 mod service;
 mod settings;
 #[cfg(test)]
+mod test_stream;
+#[cfg(test)]
 mod tests;
 mod transport;
 mod wire;

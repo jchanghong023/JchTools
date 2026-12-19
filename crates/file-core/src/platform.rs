@@ -105,7 +105,10 @@ pub fn remove(path: &Path, mode: DeleteMode, control: &Control) -> Result<Delete
 )]
 #[cfg(test)]
 mod tests {
-    use super::{display_path_text, display_time_text};
+    use super::{DeleteResult, display_path_text, display_time_text, remove};
+    use crate::config::DeleteMode;
+    use crate::control::Control;
+    use std::fs;
     #[test]
     fn ordinal_ignore_case_comparison_has_no_case_tiebreak() {
         use std::ffi::OsStr;
@@ -152,5 +155,73 @@ mod tests {
         assert!(display_time_text(i64::MAX).contains('-'));
         // 负时间戳（如 1601 Windows FILETIME 原点之前）不得 panic。
         let _ = display_time_text(i64::MIN);
+    }
+
+    // 覆盖 S-02
+    #[test]
+    fn keep_mode_never_deletes_anything() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("a.txt");
+        fs::write(&file, b"a").unwrap();
+        assert_eq!(
+            remove(&file, DeleteMode::Keep, &Control::default()).unwrap(),
+            DeleteResult::Kept
+        );
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn permanent_remove_deletes_file_and_empty_directory_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("a.txt");
+        fs::write(&file, b"a").unwrap();
+        assert_eq!(
+            remove(&file, DeleteMode::Permanent, &Control::default()).unwrap(),
+            DeleteResult::Permanent
+        );
+        assert!(!file.exists());
+        let empty = temp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert_eq!(
+            remove(&empty, DeleteMode::Permanent, &Control::default()).unwrap(),
+            DeleteResult::Permanent
+        );
+        assert!(!empty.exists());
+    }
+
+    // C-07：禁止递归删除有内容的目录。
+    #[test]
+    fn nonempty_directory_cannot_be_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let sub = temp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a.txt"), b"a").unwrap();
+        assert!(remove(&sub, DeleteMode::Permanent, &Control::default()).is_err());
+        assert!(sub.join("a.txt").exists());
+    }
+
+    #[test]
+    fn cancelled_remove_deletes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("a.txt");
+        fs::write(&file, b"a").unwrap();
+        let control = Control::default();
+        control.cancel();
+        assert!(remove(&file, DeleteMode::Permanent, &control).is_err());
+        assert!(file.exists());
+        assert!(remove(&temp.path().join("missing.txt"), DeleteMode::Permanent, &Control::default()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_refuses_symlink_without_touching_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real.txt");
+        fs::write(&real, b"real").unwrap();
+        let link = temp.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(remove(&link, DeleteMode::Permanent, &Control::default()).is_err());
+        assert_eq!(fs::read(&real).unwrap(), b"real");
+        assert!(link.symlink_metadata().is_ok(), "链接本体也不得删除");
     }
 }

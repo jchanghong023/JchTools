@@ -1,11 +1,11 @@
 //! 界面事件泵的 MD 与转 Markdown 事件：MdNeedsConfirm 冲突确认（M-07/M-11/U-09）、MdDone 终态与 CONVERTER_DONE/FAIL 子协议收尾（T-22/S1-03）（自 ui_pump_events.rs 拆分）。
-use super::{log_panel_text, push_event_log, AppWindow, RuntimeMode, UiPump};
+use super::{log_panel_text, push_event_log, ui_pump::PumpView, RuntimeMode, UiPump};
 
 impl UiPump {
     /// Event::MdNeedsConfirm 的处理：输出/分片冲突转确认框（kind=4）；挂起操作保存在
     /// state.md_pending，确认后重跑，返回检查则由下一次启动自然顶替。close_after 与
     /// 关闭确认框打开期间不得被覆盖确认顶替（U-09）。
-    pub(super) fn finish_md_confirm(&self, ui: &AppWindow, text: String) {
+    pub(super) fn finish_md_confirm(&self, ui: &impl PumpView, text: String) {
         let close_after = self.state.borrow().close_after;
         // M-07/M-11：输出/分片冲突转确认框；挂起的操作保存在 state.md_pending，
         // 确认（kind=4）后重跑，返回检查则由下一次启动自然顶替。
@@ -23,7 +23,7 @@ impl UiPump {
             // U-09：用户已确认「停止并关闭」。冲突结果可能先于取消检查点
             // 生成、稍后才送达；此时直接退出，不得再弹覆盖确认把用户留在
             // 界面里，也不得残留 close_after。
-            let _ = slint::quit_event_loop();
+            ui.quit();
         } else if close_after || ui.get_confirm_kind() == 3 {
             // U-09：「停止任务并关闭」确认框打开期间任务自然走到冲突点：
             // busy/control 均已清空，保持关闭确认框不被破坏性覆盖确认顶替，
@@ -40,7 +40,7 @@ impl UiPump {
     /// Event::MdDone 中 CONVERTER_DONE|（含统计收尾）与 CONVERTER_FAIL|（失败收尾）
     /// 两个子协议的解码与上屏；命中任一前缀返回 true（原臂以 continue 结束且不置
     /// terminal，不参与收尾日志上屏判定），否则返回 false 交回 MD 主分支收尾。
-    pub(super) fn apply_converter_terminal(&self, ui: &AppWindow, text: &str) -> bool {
+    pub(super) fn apply_converter_terminal(&self, ui: &impl PumpView, text: &str) -> bool {
         if let Some(rest) = text.strip_prefix("CONVERTER_DONE|") {
             let mut fields = rest.split('|');
             let success = fields.next().unwrap_or("0");
@@ -95,7 +95,7 @@ impl UiPump {
                 );
             }
             if self.close_after_if_idle(ui) {
-                let _ = slint::quit_event_loop();
+                ui.quit();
             }
             return true;
         }
@@ -128,7 +128,7 @@ impl UiPump {
             // 收尾日志直接上屏（S1-03 的例外路径），并清掉脏标记。
             self.convert_log_dirty.set(false);
             if self.close_after_if_idle(ui) {
-                let _ = slint::quit_event_loop();
+                ui.quit();
             }
             return true;
         }
@@ -136,7 +136,7 @@ impl UiPump {
     }
 
     /// Event::MdDone 主分支的处理（非 CONVERTER 子协议）：MD 合并/拆分任务终态。
-    pub(super) fn finish_md_task(&self, ui: &AppWindow, text: String) {
+    pub(super) fn finish_md_task(&self, ui: &impl PumpView, text: String) {
         // U-03：短 MD 任务可能先于下一次轮询完成；释放 Control 前定格最终计数。
         self.refresh_runtime(ui);
         {
@@ -152,7 +152,7 @@ impl UiPump {
         ui.set_progress_note("".into());
         ui.set_status(text.into());
         if self.close_after_if_idle(ui) {
-            let _ = slint::quit_event_loop();
+            ui.quit();
         }
     }
 }

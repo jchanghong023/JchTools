@@ -10,27 +10,37 @@ use std::{
     time::Instant,
 };
 
-use arboard::{Clipboard, Error, ImageData};
+use arboard::{Error, ImageData};
 use image::codecs::png::PngDecoder;
 use jchtools_foundation::logging::elapsed_ms;
 use windows_sys::{
     core::w,
     Win32::{
         Foundation::{HWND, WAIT_FAILED, WAIT_OBJECT_0},
-        System::{
-            DataExchange::{
-                AddClipboardFormatListener, CloseClipboard, CountClipboardFormats,
-                GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-                OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener,
-            },
-            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-            Threading::{CreateEventW, SetEvent, INFINITE},
-        },
+        System::Threading::{CreateEventW, SetEvent, INFINITE},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, MsgWaitForMultipleObjectsEx,
-            PeekMessageW, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-            WM_CLIPBOARDUPDATE, WM_QUIT,
+            HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_CLIPBOARDUPDATE,
+            WM_QUIT,
         },
+    },
+};
+
+#[cfg(test)]
+use self::tests::native::*;
+#[cfg(not(test))]
+use arboard::Clipboard;
+#[cfg(not(test))]
+use windows_sys::Win32::{
+    System::{
+        DataExchange::{
+            AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, GetClipboardData,
+            GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+            RegisterClipboardFormatW, RemoveClipboardFormatListener,
+        },
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    },
+    UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
     },
 };
 
@@ -84,8 +94,17 @@ pub(super) struct Watch {
     operation_id: u64,
 }
 
+type Ready = mpsc::SyncSender<Result<(), &'static str>>;
+
 impl Watch {
     pub(super) fn start(on_change: impl Fn(u32) + Send + 'static) -> Result<Self, String> {
+        Self::start_with(on_change, listen)
+    }
+
+    pub(super) fn start_with<F: Fn(u32) + Send + 'static>(
+        on_change: F,
+        run_listener: impl FnOnce(u64, &OwnedHandle, &Ready, F) + Send + 'static,
+    ) -> Result<Self, String> {
         let operation_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         tracing::info!(
             operation_id,
@@ -107,7 +126,7 @@ impl Watch {
         let thread_stop = Arc::clone(&stop);
         let thread = thread::Builder::new()
             .name("red-zone-clipboard-listener".into())
-            .spawn(move || listen(operation_id, &thread_stop, &ready, on_change))
+            .spawn(move || run_listener(operation_id, &thread_stop, &ready, on_change))
             .map_err(|err| {
                 log_os_error(operation_id, "spawn_listener", &err);
                 "无法启动剪贴板监听线程".to_owned()
@@ -205,12 +224,7 @@ impl Drop for Listener {
     }
 }
 
-fn listen(
-    operation_id: u64,
-    stop: &OwnedHandle,
-    ready: &mpsc::SyncSender<Result<(), &'static str>>,
-    on_change: impl Fn(u32),
-) {
+fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl Fn(u32)) {
     let started = Instant::now();
     // The built-in static class supplies DefWindowProc behavior. We consume
     // WM_CLIPBOARDUPDATE in this thread's queue, so no callback pointer in the HWND is needed.
@@ -447,30 +461,32 @@ struct RegisteredFormats {
 }
 
 fn registered_formats() -> Result<&'static RegisteredFormats, i32> {
-    static IDS: LazyLock<Result<RegisteredFormats, i32>> = LazyLock::new(|| {
-        fn register(name: *const u16) -> Result<u32, i32> {
-            // SAFETY: 所有调用点传入以零结尾的 UTF-16 常量。
-            let id = unsafe { RegisterClipboardFormatW(name) };
-            if id != 0 {
-                Ok(id)
-            } else {
-                Err(io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or_default())
-            }
-        }
-        Ok(RegisteredFormats {
-            png: register(w!("PNG"))?,
-            file_lists: [
-                register(w!("FileGroupDescriptor"))?,
-                register(w!("FileGroupDescriptorW"))?,
-                register(w!("FileContents"))?,
-                register(w!("FileName"))?,
-                register(w!("FileNameW"))?,
-            ],
-        })
-    });
+    static IDS: LazyLock<Result<RegisteredFormats, i32>> = LazyLock::new(load_formats);
     IDS.as_ref().map_err(|&code| code)
+}
+
+fn load_formats() -> Result<RegisteredFormats, i32> {
+    fn register(name: *const u16) -> Result<u32, i32> {
+        // SAFETY: 所有调用点传入以零结尾的 UTF-16 常量。
+        let id = unsafe { RegisterClipboardFormatW(name) };
+        if id != 0 {
+            Ok(id)
+        } else {
+            Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or_default())
+        }
+    }
+    Ok(RegisteredFormats {
+        png: register(w!("PNG"))?,
+        file_lists: [
+            register(w!("FileGroupDescriptor"))?,
+            register(w!("FileGroupDescriptorW"))?,
+            register(w!("FileContents"))?,
+            register(w!("FileName"))?,
+            register(w!("FileNameW"))?,
+        ],
+    })
 }
 
 struct OpenedClipboard(u64);
@@ -490,7 +506,15 @@ fn available(id: u32) -> bool {
 }
 
 fn read_native(expected: u32, request_id: u64) -> Read {
-    let ids = match registered_formats() {
+    read_native_with(expected, request_id, registered_formats())
+}
+
+fn read_native_with(
+    expected: u32,
+    request_id: u64,
+    formats: Result<&RegisteredFormats, i32>,
+) -> Read {
+    let ids = match formats {
         Ok(ids) => ids,
         Err(code) => {
             tracing::error!(

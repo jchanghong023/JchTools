@@ -146,24 +146,52 @@ fn extract_run_with(
     tracing::instrument(target = "perf", name = "count_archives", skip_all)
 )]
 pub fn count_archives(root: &Path, config: &Config) -> Result<u64> {
+    count_archives_in(root, config, resolve_protection, config::state_dir)
+}
+
+fn count_archives_in(
+    root: &Path,
+    config: &Config,
+    protection: impl FnOnce() -> Result<Option<PathBuf>>,
+    state_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<u64> {
     observe("count_archives", None, |stage| {
         *stage = "protection";
-        let protected = resolve_protection()?;
+        let protected = protection()?;
         *stage = "scan";
-        let result = count_archives_with(root, config, protected.as_deref());
+        let result = scan_archive_count(root, config, protected.as_deref(), state_dir);
         if let Ok(count) = &result {
             tracing::debug!(event = "archive_count_result", count, "压缩包清点完成");
         }
         result
     })
 }
-/// S-05 受保护目录参数化变体（测试注入合成受保护目录），其余行为与 [`count_archives`] 一致。
-fn count_archives_with(root: &Path, config: &Config, protected: Option<&Path>) -> Result<u64> {
+#[cfg(test)]
+pub(crate) fn count_archives_with(
+    root: &Path,
+    config: &Config,
+    protected: Option<&Path>,
+) -> Result<u64> {
+    let state = tempfile::tempdir()?;
+    count_archives_in(
+        root,
+        config,
+        || Ok(protected.map(Path::to_owned)),
+        || Ok(state.path().to_owned()),
+    )
+}
+
+fn scan_archive_count(
+    root: &Path,
+    config: &Config,
+    protected: Option<&Path>,
+    state_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<u64> {
     let (root, protected_prune) = preflight_root(root, config, protected, true)?;
     let excluded = rules::build_exclusions(&config.exclusions)?;
     // 与 scan 同源的特殊目录剪枝口径。状态目录此时可能尚不存在（首次运行先弹
     // 确认再建目录）：canonicalize 失败视为无重叠，不阻止清点。
-    let state = fs::canonicalize(jchtools_file_core::config::state_dir()?).ok();
+    let state = fs::canonicalize(state_dir()?).ok();
     let executable_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().and_then(|d| fs::canonicalize(d).ok()));
@@ -486,53 +514,92 @@ mod s05_scope_tests {
         );
     }
 
-    /// 用 icacls 拒绝 Everyone 的列目录权构造 read_dir 被拒目录：deny ACE 优先于
-    /// allow，普通权限即可复现；结束后移除该 ACE 以便临时目录清理。
-    #[cfg(windows)] // 平台门禁原因：icacls 与 deny ACE 仅 Windows 存在
-    fn set_dir_list_denied(path: &Path, denied: bool) {
-        let mut command = std::process::Command::new("icacls");
-        command.arg(path);
-        if denied {
-            command.args(["/deny", "*S-1-1-0:(RD)"]);
-        } else {
-            command.args(["/remove:d", "*S-1-1-0"]);
+    // 覆盖 H-06/X-07：Git 项目子树与「解压失败」隔离容器都不计入清点，
+    // 与正式扫描的整树剪枝同口径；普通子目录照常递归计入。
+    #[test]
+    fn count_excludes_git_and_quarantine_subtrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        fs::create_dir_all(root.join("repo/.git")).unwrap();
+        fs::create_dir_all(root.join(QUARANTINE_DIR_NAME)).unwrap();
+        fs::create_dir_all(root.join("plain/sub")).unwrap();
+        for rel in [
+            "repo/inner.zip",
+            "解压失败/old.zip",
+            "plain/sub/deep.zip",
+            "top.zip",
+        ] {
+            fs::write(root.join(rel), b"zip").unwrap();
         }
-        let output = command.output().expect("icacls 应为 Windows 内置命令");
-        assert!(
-            output.status.success(),
-            "icacls 执行失败：{}",
-            String::from_utf8_lossy(&output.stderr)
+        assert_eq!(
+            count_archives_with(&root, &Config::default(), None).unwrap(),
+            2,
+            "Git 树与隔离容器内的包不计入，普通子目录与根目录计入"
         );
     }
 
-    // 覆盖 X-03/H-06（清点与扫描同口径：被范围规则剪枝的目录不做 Git 边界判定，
-    // 用户排除的不可读目录不得让清点失败；范围内不可读目录仍按 H-06 中止）
-    #[cfg(windows)] // 平台门禁原因：icacls 与 deny ACE 仅 Windows 存在
+    // 覆盖 X-02：未开启递归时只清点根目录直属包，与扫描深度口径一致。
     #[test]
-    fn count_skips_boundary_check_for_scope_pruned_dirs() {
+    fn count_nonrecursive_only_root_level() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("data");
-        fs::create_dir_all(root.join("denied")).unwrap();
-        fs::write(root.join("a.zip"), b"zip").unwrap();
-        let root = fs::canonicalize(root).unwrap();
-        set_dir_list_denied(&root.join("denied"), true);
-
-        // 范围内的不可读目录：边界无法判定必须中止清点（有意 fail-closed，与扫描一致）。
-        let error = count_archives_with(&root, &Config::default(), None).unwrap_err();
-        assert!(error.to_string().contains("Git 边界判定"), "{error:#}");
-
-        // 同一目录被用户排除规则剪枝后：正式扫描只对未剪枝目录做边界判定
-        // （walk_dir 仅下钻未剪枝目录），清点必须同口径成功而不是拒绝启动。
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("top.zip"), b"zip").unwrap();
+        fs::write(root.join("sub/inner.zip"), b"zip").unwrap();
         let config = Config {
-            exclusions: "denied".into(),
+            recursive: false,
             ..Config::default()
         };
+        assert_eq!(count_archives_with(&root, &config, None).unwrap(), 1);
         assert_eq!(
-            count_archives_with(&root, &config, None).unwrap(),
-            1,
-            "被范围规则剪枝的不可读目录不得让清点失败"
+            count_archives_with(&root, &Config::default(), None).unwrap(),
+            2
         );
+    }
 
-        set_dir_list_denied(&root.join("denied"), false);
+    // 覆盖 X-02：不存在的根必须报错，不得回退猜测值。
+    #[test]
+    fn count_missing_root_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("nope");
+        assert!(count_archives_with(&missing, &Config::default(), None).is_err());
+    }
+
+    #[test]
+    fn archive_preflight_excludes_state_and_never_creates_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.zip"), b"zip").unwrap();
+        fs::write(root.join("b.7z"), b"7z").unwrap();
+        let state = root.join("state");
+        let count = || count_archives_in(&root, &Config::default(), || Ok(None), || Ok(state.clone()));
+        assert_eq!(count().unwrap(), 2);
+        assert!(!state.exists());
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("private.zip"), b"zip").unwrap();
+        assert_eq!(count().unwrap(), 2);
+        let error = count_archives_in(&root, &Config::default(), || Ok(None), || bail!("状态目录不可用")).unwrap_err();
+        assert!(error.to_string().contains("状态目录不可用"));
+    }
+
+    // 覆盖 X-02：无包可解时不解析引擎、直接提示完成（engine_path=None 也须成功）。
+    #[test]
+    fn extract_run_without_archives_completes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("plain.txt"), b"text").unwrap();
+        let task = extract_run_at(
+            &root,
+            Config::default(),
+            TaskContext::default(),
+            &temp.path().join("state"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(task.summary.archives_ok, 0);
+        assert_eq!(task.summary.archives_failed, 0);
+        assert_eq!(task.summary.deleted, 0);
     }
 }

@@ -1,10 +1,10 @@
 //! 界面事件泵的 Git 终态事件：GitDone 按共享进度定格全部界面字段后收尾（G-13）（自 ui_pump_events.rs 拆分）。
-use super::{push_event_log, AppWindow, Ordering, RuntimeMode, UiPump};
+use super::{push_event_log, ui_pump::PumpView, Ordering, RuntimeMode, UiPump};
 
 impl UiPump {
     /// Event::GitDone 的处理：终态可能先于首次周期刷新到达，收尾时从共享进度定格
     /// 全部 Git 界面字段（G-13），随后清运行态并上屏最终文案。
-    pub(super) fn finish_git_task(&self, ui: &AppWindow, text: String) {
+    pub(super) fn finish_git_task(&self, ui: &impl PumpView, text: String) {
         {
             let mut s = self.state.borrow_mut();
             s.control = None;
@@ -57,7 +57,7 @@ impl UiPump {
         };
         ui.set_status(status.into());
         if self.close_after_if_idle(ui) {
-            let _ = slint::quit_event_loop();
+            ui.quit();
         }
     }
 }

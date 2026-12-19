@@ -9,8 +9,6 @@ license = "MIT"
 default = []
 # 默认关闭；显式启用时同时编译截图阶段打点与共用性能日志层。
 perf-tracing = ["jchtools-foundation/perf-tracing"]
-# 仅隔离测试显式启用；发布的后台程序不能读取测试路径覆盖。
-test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks", "jchtools-assets/test-hooks", "jchtools-codeagent/test-hooks", "jchtools-scheduled-tasks/test-hooks", "jchtools-system-pressure/test-hooks"]
 
 [lib]
 name = "snap_ocr_worker"
@@ -18,11 +16,6 @@ name = "snap_ocr_worker"
 [[bin]]
 name = "snap-ocr-worker"
 path = "src/main.rs"
-
-[[test]]
-name = "background_host"
-path = "tests/background_host.rs"
-required-features = ["test-hooks"]
 
 [dependencies]
 jchtools-assets = { workspace = true }
@@ -46,10 +39,7 @@ base64 = "0.23"
 tracing = { workspace = true }
 
 [dev-dependencies]
-jchtools-foundation = { workspace = true, features = ["test-hooks"] }
-tracing-subscriber = { workspace = true }
 tempfile = "3.19"
-i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

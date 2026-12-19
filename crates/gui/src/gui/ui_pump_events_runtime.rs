@@ -1,9 +1,9 @@
 //! 界面事件泵的实时指标与进度刷新：refresh_runtime 按 RuntimeMode 分口径上屏（U-03/U-12/T-22/G-13）（自 ui_pump_events.rs 拆分）。
-use super::{bytes, AppWindow, Ordering, RuntimeMode, UiPump};
+use super::{bytes, ui_pump::PumpView, Ordering, RuntimeMode, UiPump};
 
 impl UiPump {
     /// 实时指标与进度：只在真正运行时刷新，空闲时不碰 metrics（否则耗时一直涨）。
-    pub(super) fn refresh_runtime(&self, ui: &AppWindow) {
+    pub(super) fn refresh_runtime(&self, ui: &impl PumpView) {
         if !ui.get_busy() {
             return;
         }

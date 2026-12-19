@@ -10,8 +10,6 @@ pub mod greene_trans;
 mod history;
 #[cfg(windows)]
 mod queue;
-#[cfg(all(test, feature = "realtest"))]
-mod realtest;
 #[cfg(windows)]
 mod service;
 #[cfg(windows)]
@@ -82,7 +80,17 @@ struct Message {
 
 #[cfg(windows)]
 pub fn request(action: Action) -> Result<Status, String> {
-    use jchtools_foundation::{app_exit::ControlEndpoint, logging};
+    request_with(action, |command| {
+        jchtools_foundation::app_exit::ControlEndpoint::Background.request(command)
+    })
+}
+
+#[cfg(windows)]
+fn request_with(
+    action: Action,
+    send: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Status, String> {
+    use jchtools_foundation::logging;
 
     let (command, verb) = match action {
         Action::Start => ("welink-forwarding:start", "start"),
@@ -93,12 +101,10 @@ pub fn request(action: Action) -> Result<Status, String> {
     let started = std::time::Instant::now();
     let _span = logging::operation_span_with_id("welink_forwarding", verb, &request_id).entered();
     tracing::debug!(event = "welink_control_request", %request_id, attempt = 1, command, "请求统一后台处理 WeLink 转发");
-    let result = ControlEndpoint::Background
-        .request(command)
-        .and_then(|response| {
-            serde_json::from_str::<Status>(&response)
-                .map_err(|_| "无法识别 WeLink 后台返回的状态".into())
-        });
+    let result = send(command).and_then(|response| {
+        serde_json::from_str::<Status>(&response)
+            .map_err(|_| "无法识别 WeLink 后台返回的状态".into())
+    });
     match &result {
         Ok(status) => {
             tracing::debug!(event = "welink_control_response", %request_id, attempt = 1, command, phase = ?status.phase, peer_pid = status.pid, elapsed_ms = logging::elapsed_ms(started), "收到 WeLink 后台状态");
@@ -117,12 +123,34 @@ pub fn key_configured() -> Result<bool, String> {
 
 #[cfg(windows)]
 pub fn save_key(key: &str) -> Result<(), String> {
-    let _lease = service::Lease::try_acquire()?.ok_or("请先停止 WeLink 黄区转发，再保存密钥")?;
-    credentials::save(key)
+    with_key_lease(
+        service::Lease::try_acquire,
+        "请先停止 WeLink 黄区转发，再保存密钥",
+        || credentials::save(key),
+    )
 }
 
 #[cfg(windows)]
 pub fn clear_key() -> Result<(), String> {
-    let _lease = service::Lease::try_acquire()?.ok_or("请先停止 WeLink 黄区转发，再清除密钥")?;
-    credentials::clear()
+    with_key_lease(
+        service::Lease::try_acquire,
+        "请先停止 WeLink 黄区转发，再清除密钥",
+        credentials::clear,
+    )
 }
+
+#[cfg(windows)]
+fn with_key_lease(
+    acquire: impl FnOnce() -> Result<Option<service::Lease>, String>,
+    occupied: &str,
+    update: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let _lease = acquire()?.ok_or(occupied)?;
+    update()
+}
+
+#[cfg(all(test, windows))]
+mod test_support;
+
+#[cfg(test)]
+mod tests;

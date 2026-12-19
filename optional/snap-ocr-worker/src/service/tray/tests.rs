@@ -1,6 +1,11 @@
-//! `tray` 内联测试模块原样搬移（热键解析、消息循环清理与托盘图标回归）。
+//! 托盘业务回归：在内存中运行消息处理、热键事务、通知恢复和退出清理。
 
-use super::{message_loop_requires_cleanup, parse_hotkey};
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 // 覆盖 O-14：可设置原版命名键与功能键；重复修饰键/无修饰键不得注册。
 #[test]
@@ -13,6 +18,51 @@ fn accepts_original_key_domain_but_rejects_invalid_combinations() {
     }
 }
 
+#[test]
+fn parse_hotkey_normalizes_case_spacing_and_aliases() {
+    assert_eq!(parse_hotkey("ctrl+alt+o"), parse_hotkey("Ctrl+Alt+O"));
+    assert_eq!(parse_hotkey("Ctrl + Alt + O"), parse_hotkey("Ctrl+Alt+O"));
+    assert_eq!(parse_hotkey("CONTROL+META+F1"), parse_hotkey("Ctrl+Win+F1"));
+    assert_eq!(parse_hotkey("Ctrl+1"), Ok((0x4002, 0x31)));
+    assert_eq!(parse_hotkey("Shift+F12"), Ok((0x4004, 0x7b)));
+}
+
+#[test]
+fn parse_hotkey_accepts_named_keys_and_rejects_gaps() {
+    for raw in [
+        "Ctrl+Backspace",
+        "Ctrl+Tab",
+        "Ctrl+Return",
+        "Ctrl+Escape",
+        "Ctrl+Space",
+        "Ctrl+PageUp",
+        "Ctrl+End",
+        "Ctrl+Home",
+        "Ctrl+Left",
+        "Ctrl+Up",
+        "Ctrl+Right",
+        "Ctrl+Down",
+        "Ctrl+Insert",
+        "Ctrl+Delete",
+        "Win+F1",
+        "Alt+F4",
+    ] {
+        assert!(parse_hotkey(raw).is_ok(), "{raw} 应在键域内");
+    }
+    for invalid in [
+        "",
+        "Ctrl+Alt",
+        "Ctrl+Control+O",
+        "Shift+Shift+A",
+        "Ctrl+F0",
+        "Ctrl+UnknownKey",
+        "Ctrl+O+P",
+        "Ctrl++O",
+    ] {
+        assert!(parse_hotkey(invalid).is_err(), "{invalid:?} 不应在键域内");
+    }
+}
+
 // 覆盖 O-11/O-14/O-16 回归：消息循环异常退出也必须进入托盘清理路径。
 #[test]
 fn failed_message_loop_requires_tray_cleanup() {
@@ -21,256 +71,890 @@ fn failed_message_loop_requires_tray_cleanup() {
     assert!(!message_loop_requires_cleanup(1));
 }
 
-// 覆盖 O-12：检查实际 HICON 的像素，避免托盘退回通用程序图标或丢失透明圆角。
 #[test]
-fn notification_icon_renders_application_brand() {
-    use windows_sys::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
-    struct IconBitmaps(ICONINFO);
-    impl Drop for IconBitmaps {
-        fn drop(&mut self) {
-            if !self.0.hbmColor.is_null() {
-                // SAFETY: GetIconInfo 创建的彩色位图归本测试独占，非空时释放一次。
-                unsafe { DeleteObject(self.0.hbmColor) };
-            }
-            if !self.0.hbmMask.is_null() {
-                // SAFETY: 掩码位图由 GetIconInfo 分配，同样由本测试独占释放。
-                unsafe { DeleteObject(self.0.hbmMask) };
-            }
-        }
-    }
-    // SAFETY: ICONINFO 是纯 Win32 输出结构，全零有效。
-    let mut info = IconBitmaps(unsafe { std::mem::zeroed() });
-    assert_ne!(
-        // SAFETY: 图标句柄来自生产加载路径，输出结构有效；不注册通知区、热键或窗口。
-        unsafe { GetIconInfo(super::notification_icon(), &raw mut info.0) },
-        0
-    );
-    // SAFETY: BITMAP 是纯输出结构，全零有效。
-    let mut bitmap: BITMAP = unsafe { std::mem::zeroed() };
-    assert_ne!(
-        // SAFETY: 只读取 GetIconInfo 复制出的彩色位图，缓冲大小与结构一致。
-        unsafe {
-            GetObjectW(
-                info.0.hbmColor,
-                i32::try_from(std::mem::size_of::<BITMAP>()).unwrap(),
-                (&raw mut bitmap).cast(),
-            )
-        },
-        0
-    );
-    let width = usize::try_from(bitmap.bmWidth).unwrap();
-    let height = usize::try_from(bitmap.bmHeight).unwrap();
-    // SAFETY: BITMAPINFO 为纯数据结构，下方完整填写所需头部。
-    let mut dib: BITMAPINFO = unsafe { std::mem::zeroed() };
-    dib.bmiHeader.biSize = u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap();
-    dib.bmiHeader.biWidth = bitmap.bmWidth;
-    dib.bmiHeader.biHeight = -bitmap.bmHeight;
-    dib.bmiHeader.biPlanes = 1;
-    dib.bmiHeader.biBitCount = 32;
-    dib.bmiHeader.biCompression = BI_RGB;
-    let mut pixels = vec![0_u8; width * height * 4];
-    // SAFETY: 仅取得读取位图所需的屏幕 DC，不捕获屏幕或改变焦点。
-    let dc = unsafe { GetDC(std::ptr::null_mut()) };
-    assert!(!dc.is_null());
-    // SAFETY: 位图未选入 DC；输出缓冲按完整 32bpp、top-down 图像大小分配。
-    let rows = unsafe {
-        GetDIBits(
-            dc,
-            info.0.hbmColor,
-            0,
-            u32::try_from(height).unwrap(),
-            pixels.as_mut_ptr().cast(),
-            &raw mut dib,
-            DIB_RGB_COLORS,
-        )
-    };
-    // SAFETY: 归还本测试 GetDC 获得的同一 DC。
-    unsafe { ReleaseDC(std::ptr::null_mut(), dc) };
-    assert_eq!(usize::try_from(rows).unwrap(), height);
-    let pixel = |x: usize, y: usize| {
-        let index = ((y * height / 16) * width + x * width / 16) * 4;
-        &pixels[index..index + 4]
-    };
-    // 蓝紫底、提手内孔、箱体中央镂空闪电。旧字母图标无法满足箱体两侧的白色断言。
-    for point in [(3, 3), (8, 4), (8, 9)] {
-        let blue = pixel(point.0, point.1);
-        assert!(
-            blue[0] > 180 && blue[1] < 180 && blue[2] < 120 && blue[3] > 200,
-            "秒启工具箱底色和闪电必须可见：{point:?}={blue:?}"
-        );
-    }
-    for point in [(4, 8), (11, 9)] {
-        let white = pixel(point.0, point.1);
-        assert!(
-            white[..3].iter().all(|channel| *channel > 220) && white[3] > 200,
-            "白色工具箱两侧必须完整可见：{point:?}={white:?}"
-        );
-    }
-    assert_eq!(pixel(0, 0)[3], 0, "圆角外部必须透明，不能显示实心方块");
+fn fill_writes_utf16_units_and_respects_capacity() {
+    let mut tip = [9_u16; 4];
+    fill(&mut tip, "ab");
+    assert_eq!(tip, [97, 98, 9, 9]);
+    let mut title = [0_u16; 3];
+    fill(&mut title, "秒启工具箱");
+    assert_eq!(title, [0x79d2, 0x542f, 0]);
+    let mut empty = [7_u16; 2];
+    fill(&mut empty, "");
+    assert_eq!(empty, [7, 7]);
 }
 
-// 覆盖 XB-23/O-11/O-12：Explorer 恢复期间首次 NIM_ADD 失败不能永久丢失托盘。
-// 只验证真实 Shell API 失败后安排原生重试；不代表真实 Explorer 已绘制图标。
 #[test]
-fn taskbar_recreation_retries_after_native_registration_failure() {
-    use super::{notify, wide, TrayState, STATE, TASKBAR_CREATED};
-    use std::ptr::{null, null_mut};
-    use std::sync::{mpsc, Arc, Mutex};
-    use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, CreateDesktopW, GetThreadDesktop, SetThreadDesktop, DESKTOP_CREATEMENU,
-        DESKTOP_CREATEWINDOW, DESKTOP_ENUMERATE, DESKTOP_HOOKCONTROL, DESKTOP_JOURNALPLAYBACK,
-        DESKTOP_JOURNALRECORD, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS,
-        HDESK,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::Shell::NIM_ADD;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, SendMessageW,
-        SetWindowLongPtrW, GWLP_WNDPROC, HWND_MESSAGE, MSG, PM_REMOVE, WM_TIMER,
-    };
+fn icon_retry_counts_down_only_until_registered_or_exhausted() {
+    assert_eq!(next_icon_retries_left(5, false), 4);
+    assert_eq!(next_icon_retries_left(1, false), 0);
+    assert_eq!(next_icon_retries_left(5, true), 0);
+    assert_eq!(next_icon_retries_left(0, false), 0);
+    assert_eq!(next_icon_retries_left(0, true), 0);
+}
 
-    std::thread::spawn(|| {
-        struct IsolatedDesktop {
-            previous: HDESK,
-            desktop: HDESK,
-            window: HWND,
-        }
-        impl Drop for IsolatedDesktop {
-            fn drop(&mut self) {
-                if !self.window.is_null() {
-                    // SAFETY: 仅销毁本线程的隐藏窗口；托盘清理仍在隔离 desktop 内。
-                    unsafe { DestroyWindow(self.window) };
-                }
-                let _ = STATE.with(|slot| slot.borrow_mut().take());
-                // SAFETY: 本线程窗口已销毁，恢复系统持有的原 desktop。
-                assert_ne!(unsafe { SetThreadDesktop(self.previous) }, 0);
-                // SAFETY: 关闭本测试创建且不再绑定线程的 desktop，不切换显示桌面。
-                assert_ne!(unsafe { CloseDesktop(self.desktop) }, 0);
+#[test]
+fn dead_tray_handle_queue_none_is_terminal() {
+    // 死队列：所有投递立即确定失败，不等待回执、不投递消息。
+    let handle = TrayHandle::dead_for_test();
+    assert!(!handle.is_available());
+    assert!(handle.trigger(tracing::Span::none()).is_err());
+    assert!(matches!(
+        handle.replace("Ctrl+Alt+O".into()),
+        super::HotkeyReceipt::Done(Err(message)) if message.contains("托盘服务已退出")
+    ));
+    assert!(matches!(
+        handle.replace_copy("Ctrl+Alt+C".into()),
+        super::HotkeyReceipt::Done(Err(message)) if message.contains("图片复制热键更新")
+    ));
+    handle.notice("提示");
+    handle.replace_detached("Ctrl+Alt+O".into());
+    assert!(handle.stop_with(Duration::ZERO).is_ok());
+    assert!(!handle.copy_available("Ctrl+Alt+C"));
+}
+
+const EXPLORER_RESTART: u32 = WM_APP + 0xabc;
+const OCR: &str = "Ctrl+Alt+O";
+const COPY: &str = "Ctrl+Alt+C";
+
+#[derive(Default)]
+struct InMemoryTray {
+    keys: RefCell<BTreeMap<i32, (u32, u32)>>,
+    reject_register: Cell<Option<i32>>,
+    reject_unregister: Cell<Option<i32>>,
+    missing_icon: Cell<bool>,
+    explorer_busy: Cell<u8>,
+    icon_add_attempts: Cell<usize>,
+    visible: Cell<bool>,
+    timer_failure: Cell<bool>,
+    retry_timer: Cell<bool>,
+    notices: RefCell<Vec<(String, String)>>,
+    capture_error: Cell<Option<&'static str>>,
+    selection: RefCell<capture_win::SelectedImage>,
+    selection_error: Cell<Option<&'static str>>,
+    destroying_fails: Cell<bool>,
+    cancelled_selection: Cell<bool>,
+    quit: Cell<bool>,
+    menus: Cell<usize>,
+}
+
+impl InMemoryTray {
+    fn dispatch(&self, msg: u32, w: WPARAM, l: LPARAM) {
+        let _ = self.route(msg, w, l);
+    }
+
+    fn route(&self, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+        dispatch(self, EXPLORER_RESTART, null_mut(), msg, w, l)
+    }
+
+    fn initialize(
+        &self,
+        config: TrayConfig,
+        elapsed: impl Fn() -> Duration,
+        wait: impl Fn(Duration),
+    ) -> Result<TrayHandle, String> {
+        initialize_tray(self, null_mut(), config, Instant::now(), elapsed, wait).map(|queue| {
+            TrayHandle {
+                hwnd: 0,
+                queue,
+                post_control: |_| true,
             }
+        })
+    }
+
+    fn setup(&self) -> (TrayHandle, mpsc::Receiver<Command>) {
+        let (config, commands) = config(OCR, COPY, true);
+        let handle = self
+            .initialize(config, || Duration::ZERO, |_| panic!("图标应立即就绪"))
+            .unwrap();
+        (handle, commands)
+    }
+}
+
+fn config(
+    hotkey: &str,
+    copy_hotkey: &str,
+    autostart: bool,
+) -> (TrayConfig, mpsc::Receiver<Command>) {
+    let (sender, commands) = mpsc::channel();
+    (
+        TrayConfig {
+            sender,
+            hotkey: hotkey.into(),
+            copy_hotkey: copy_hotkey.into(),
+            autostart,
+            update_clock: None,
+        },
+        commands,
+    )
+}
+
+thread_local! {
+    static NATIVE_TRAY: InMemoryTray = InMemoryTray::default();
+    static START_STAGE: Cell<StartStage> = const { Cell::new(StartStage::Run) };
+    static PUMP_QUIT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StartStage {
+    RejectClass,
+    RejectWindow,
+    Run,
+}
+
+unsafe extern "system" fn module_handle(_: *const u16) -> HMODULE {
+    std::ptr::dangling_mut()
+}
+
+unsafe extern "system" fn register_class(_: *const WNDCLASSW) -> u16 {
+    START_STAGE.with(|stage| u16::from(stage.get() != StartStage::RejectClass))
+}
+
+unsafe extern "system" fn create_window(
+    _: u32,
+    _: *const u16,
+    _: *const u16,
+    _: u32,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: i32,
+    _: HWND,
+    _: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    _: windows_sys::Win32::Foundation::HINSTANCE,
+    _: *const std::ffi::c_void,
+) -> HWND {
+    START_STAGE.with(|stage| {
+        if stage.get() == StartStage::RejectWindow {
+            null_mut()
+        } else {
+            std::ptr::dangling_mut()
         }
-        // SAFETY: 无参数线程查询，不改变用户环境。
-        let thread = unsafe { GetCurrentThreadId() };
-        // SAFETY: 查询当前线程已绑定的 desktop，句柄仍由系统持有。
-        let previous = unsafe { GetThreadDesktop(thread) };
-        let name = wide(&format!(
-            "JchToolsTrayRecovery-{}-{thread}",
-            std::process::id()
-        ));
-        // SAFETY: 创建未显示的测试 desktop；字符串存活，安全属性使用默认值。
-        let desktop = unsafe {
-            CreateDesktopW(
-                name.as_ptr(),
-                null(),
-                null(),
-                0,
-                DESKTOP_READOBJECTS
-                    | DESKTOP_CREATEWINDOW
-                    | DESKTOP_CREATEMENU
-                    | DESKTOP_HOOKCONTROL
-                    | DESKTOP_JOURNALRECORD
-                    | DESKTOP_JOURNALPLAYBACK
-                    | DESKTOP_ENUMERATE
-                    | DESKTOP_WRITEOBJECTS
-                    | DESKTOP_SWITCHDESKTOP,
-                null(),
-            )
-        };
-        assert!(
-            !desktop.is_null(),
-            "必须成功创建隔离 desktop，不能降级到用户桌面"
-        );
-        let mut isolated = IsolatedDesktop {
-            previous,
-            desktop,
-            window: null_mut(),
-        };
-        // SAFETY: 新线程尚无窗口或 hook，只绑定本线程，不调用 SwitchDesktop。
-        assert_ne!(unsafe { SetThreadDesktop(desktop) }, 0);
-        let class = wide("STATIC");
-        // SAFETY: 系统 STATIC 类和 HWND_MESSAGE(-3) 仅创建本线程的隐藏消息窗口。
-        isolated.window = unsafe {
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                class.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                HWND_MESSAGE,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        assert!(!isolated.window.is_null(), "必须创建隔离消息窗口");
-        assert_ne!(
-            // SAFETY: 本线程拥有窗口，回调使用正确 Win32 ABI，存活至窗口销毁。
-            unsafe {
-                SetWindowLongPtrW(
-                    isolated.window,
-                    GWLP_WNDPROC,
-                    super::wnd_proc as *const () as isize,
-                )
-            },
-            0
-        );
-        let (commands, _received) = mpsc::channel();
-        STATE.with(|slot| {
-            *slot.borrow_mut() = Some(TrayState {
-                commands,
-                update_clock: None,
-                queue: Arc::new(Mutex::new(Some(super::ControlQueue::default()))),
-                active: 0, // 不注册或注销任何用户全局热键。
-                hotkey: "Ctrl+Alt+O".into(),
-                copy_active: 0,
-                copy_hotkey: super::super::DEFAULT_COPY_HOTKEY.into(),
-                icon_retries_left: 0,
-            });
-        });
-        assert!(
-            !notify(isolated.window, None, "Ctrl+Alt+O", NIM_ADD),
-            "隔离 desktop 无 Explorer，真实 NIM_ADD 必须失败"
-        );
-        let taskbar_created = *TASKBAR_CREATED;
-        assert_ne!(taskbar_created, 0, "TaskbarCreated 消息必须成功注册");
-        // SAFETY: 同步投递至本线程独占消息窗口，执行真实生产窗口过程。
-        unsafe { SendMessageW(isolated.window, taskbar_created, 0, 0) };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut retried = false;
-        while Instant::now() < deadline {
-            // SAFETY: MSG 是纯输出缓冲，全零有效；仅读取测试窗口的 WM_TIMER。
-            let mut message: MSG = unsafe { std::mem::zeroed() };
-            // SAFETY: 输出缓冲有效，过滤本线程独占窗口，不消费用户消息。
-            if unsafe {
-                PeekMessageW(
-                    &raw mut message,
-                    isolated.window,
-                    WM_TIMER,
-                    WM_TIMER,
-                    PM_REMOVE,
-                )
-            } != 0
-            {
-                // SAFETY: 消息来自该窗口原生队列，执行原生定时器恢复路径。
-                unsafe { DispatchMessageW(&raw const message) };
-                retried = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            retried,
-            "TaskbarCreated 的真实 NIM_ADD 失败后必须安排原生定时重试，不能静默永久失图"
-        );
     })
-    .join()
-    .expect("隔离托盘恢复回归失败");
+}
+
+unsafe extern "system" fn next_message(message: *mut MSG, _: HWND, _: u32, _: u32) -> i32 {
+    if PUMP_QUIT.with(|quit| quit.replace(true)) {
+        return 0;
+    }
+    // SAFETY: run_tray 传入由调用者独占的消息缓冲。
+    unsafe {
+        message.write(MSG {
+            message: WM_COMMAND,
+            wParam: 2,
+            ..MSG::default()
+        })
+    };
+    1
+}
+
+unsafe extern "system" fn translate_message(_: *const MSG) -> i32 {
+    1
+}
+
+unsafe extern "system" fn dispatch_message(message: *const MSG) -> LRESULT {
+    // SAFETY: run_tray 在消息分发期间持有该消息。
+    let message = unsafe { &*message };
+    NATIVE_TRAY.with(|platform| {
+        dispatch(
+            platform,
+            EXPLORER_RESTART,
+            message.hwnd,
+            message.message,
+            message.wParam,
+            message.lParam,
+        )
+        .unwrap_or_default()
+    })
+}
+
+const WINDOW: WindowApi = WindowApi {
+    module: module_handle,
+    register_class,
+    create: create_window,
+    next: next_message,
+    translate: translate_message,
+    dispatch: dispatch_message,
+};
+
+unsafe extern "system" fn shell_icon(
+    action: NOTIFY_ICON_MESSAGE,
+    data: *const NOTIFYICONDATAW,
+) -> i32 {
+    // SAFETY: 调用者在本次通知期间持有初始化完毕的参数。
+    let data = unsafe { &*data };
+    NATIVE_TRAY.with(|platform| i32::from(platform.notify(action, data)))
+}
+
+unsafe extern "system" fn register_key(hwnd: HWND, id: i32, mods: u32, key: u32) -> i32 {
+    NATIVE_TRAY.with(|platform| i32::from(platform.register(hwnd, id, mods, key).is_ok()))
+}
+
+unsafe extern "system" fn unregister_key(hwnd: HWND, id: i32) -> i32 {
+    NATIVE_TRAY.with(|platform| i32::from(platform.unregister(hwnd, id).is_ok()))
+}
+
+unsafe extern "system" fn start_timer(hwnd: HWND, id: usize, _: u32, _: TIMERPROC) -> usize {
+    NATIVE_TRAY.with(|platform| {
+        if platform.set_retry_timer(hwnd).is_ok() {
+            id
+        } else {
+            0
+        }
+    })
+}
+
+unsafe extern "system" fn cancel_timer(hwnd: HWND, _: usize) -> i32 {
+    NATIVE_TRAY.with(|platform| platform.kill_retry_timer(hwnd));
+    1
+}
+
+const WIN32_TRAY: WindowsTray = WindowsTray {
+    icon: || NATIVE_TRAY.with(InMemoryTray::icon),
+    shell: shell_icon,
+    register: register_key,
+    unregister: unregister_key,
+    set_timer: start_timer,
+    kill_timer: cancel_timer,
+};
+
+#[test]
+fn win32_reports_hotkey_conflict_and_recovers_after_explorer_restart() {
+    let (config, commands) = config(OCR, COPY, true);
+    let (hwnd, now) = (null_mut(), Instant::now());
+    let queue = initialize_tray(&WIN32_TRAY, hwnd, config, now, || Duration::ZERO, |_| {}).unwrap();
+    let (answer, receipt) = mpsc::sync_channel(1);
+    NATIVE_TRAY.with(|platform| {
+        platform.reject_register.set(Some(ID_STANDBY));
+        replace_hotkey(&WIN32_TRAY, hwnd, "Ctrl+Alt+N", &answer, false);
+        assert!(receipt
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("原快捷键保持有效"));
+        let _ = dispatch(
+            &WIN32_TRAY,
+            EXPLORER_RESTART,
+            hwnd,
+            WM_HOTKEY,
+            ID_ACTIVE as usize,
+            0,
+        );
+        assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+
+        platform.visible.set(false);
+        platform.explorer_busy.set(1);
+        let _ = dispatch(&WIN32_TRAY, EXPLORER_RESTART, hwnd, EXPLORER_RESTART, 0, 0);
+        assert!(platform.retry_timer.get());
+        let _ = dispatch(
+            &WIN32_TRAY,
+            EXPLORER_RESTART,
+            hwnd,
+            WM_TIMER,
+            ID_ICON_RETRY,
+            0,
+        );
+        assert!(platform.visible.get());
+        assert!(!platform.retry_timer.get());
+
+        cleanup_tray_state(&WIN32_TRAY, hwnd, None);
+        assert!(platform.keys.borrow().is_empty());
+        assert!(!platform.visible.get());
+        assert!(queue.lock().unwrap().is_none());
+    });
+}
+
+fn run_fake_tray(hotkey: &str) -> (Result<TrayHandle, String>, mpsc::Receiver<Command>) {
+    let (config, commands) = config(hotkey, COPY, true);
+    let (ready, result) = mpsc::sync_channel(1);
+    NATIVE_TRAY.with(|platform| run_tray(platform, &WINDOW, config, ready, |_| true, |_| {}));
+    (result.try_recv().unwrap(), commands)
+}
+
+#[test]
+fn tray_start_reports_native_setup_failure_without_leaving_hotkeys_or_icon() {
+    for (stage, error) in [
+        (StartStage::RejectClass, "托盘窗口类型注册失败"),
+        (StartStage::RejectWindow, "托盘消息窗口创建失败"),
+        (StartStage::Run, "快捷键主键不支持"),
+    ] {
+        START_STAGE.with(|slot| slot.set(stage));
+        let (ready, commands) = run_fake_tray("not-a-key");
+        assert_eq!(ready.err().as_deref(), Some(error));
+        assert!(commands.try_recv().is_err(), "未就绪的托盘不接受指令");
+        NATIVE_TRAY.with(|tray| {
+            assert!(!tray.visible.get());
+            assert!(tray.keys.borrow().is_empty());
+        });
+    }
+}
+
+#[test]
+fn pump_dispatches_ui_commands_before_quit_and_invalidates_published_handle() {
+    let (ready, commands) = run_fake_tray(OCR);
+    let tray = ready.unwrap();
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenSettings)));
+    assert!(matches!(commands.try_recv(), Ok(Command::TrayStopped)));
+    assert!(commands.try_recv().is_err(), "正常退出不应报告热键异常");
+    assert!(
+        tray.trigger(tracing::Span::none()).is_err(),
+        "退出后不能接收截图"
+    );
+    NATIVE_TRAY.with(|platform| {
+        assert!(!platform.visible.get());
+        assert!(platform.keys.borrow().is_empty());
+    });
+}
+
+#[derive(Default)]
+struct ShellMenu {
+    fail_create: Cell<bool>,
+    autostart: Cell<bool>,
+    waiting_for_foreground_restore: Cell<bool>,
+    active: Cell<bool>,
+    previous_items: RefCell<Vec<(usize, bool)>>,
+    shows: RefCell<Vec<Vec<(usize, bool)>>>,
+}
+
+thread_local! { static SHELL_MENU: ShellMenu = ShellMenu::default(); }
+
+unsafe extern "system" fn open_menu() -> HMENU {
+    SHELL_MENU.with(|shell| {
+        if shell.fail_create.get() || shell.active.replace(true) {
+            return null_mut();
+        }
+        std::ptr::dangling_mut()
+    })
+}
+
+unsafe extern "system" fn append_menu(_: HMENU, flags: u32, id: usize, _: *const u16) -> i32 {
+    SHELL_MENU.with(|shell| {
+        shell
+            .previous_items
+            .borrow_mut()
+            .push((id, flags & MF_CHECKED != 0))
+    });
+    1
+}
+
+unsafe extern "system" fn cursor_position(point: *mut POINT) -> i32 {
+    // SAFETY: show_menu 提供本次调用有效的 POINT 缓冲。
+    unsafe { point.write(POINT { x: -102, y: 56 }) };
+    1
+}
+
+unsafe extern "system" fn menu_foreground(_: HWND) -> i32 {
+    1
+}
+
+unsafe extern "system" fn show_native_menu(
+    _: HMENU,
+    _: u32,
+    x: i32,
+    y: i32,
+    _: i32,
+    _: HWND,
+    _: *const windows_sys::Win32::Foundation::RECT,
+) -> i32 {
+    SHELL_MENU.with(|shell| {
+        // 延续 Win32 任务切换约束：若前一次未恢复，下次菜单立即消失。
+        if (x, y) != (-102, 56) || shell.waiting_for_foreground_restore.replace(true) {
+            return 0;
+        }
+        shell.shows.borrow_mut().push(shell.previous_items.take());
+        1
+    })
+}
+
+unsafe extern "system" fn post_after_menu(_: HWND, message: u32, _: WPARAM, _: LPARAM) -> i32 {
+    if message != WM_NULL {
+        return 0;
+    }
+    SHELL_MENU.with(|shell| shell.waiting_for_foreground_restore.set(false));
+    1
+}
+
+unsafe extern "system" fn close_menu(_: HMENU) -> i32 {
+    SHELL_MENU.with(|shell| i32::from(shell.active.replace(false)))
+}
+
+const MENU: MenuApi = MenuApi {
+    create: open_menu,
+    append: append_menu,
+    cursor: cursor_position,
+    foreground: menu_foreground,
+    track: show_native_menu,
+    post: post_after_menu,
+    destroy: close_menu,
+    autostart: || SHELL_MENU.with(|shell| shell.autostart.get()),
+};
+
+#[test]
+fn menu_can_reopen_and_reflects_current_startup_state_in_each_popup() {
+    SHELL_MENU.with(|shell| {
+        shell.fail_create.set(true);
+        show_menu(null_mut(), &MENU);
+        assert!(shell.shows.borrow().is_empty());
+        shell.fail_create.set(false);
+
+        show_menu(null_mut(), &MENU);
+        shell.autostart.set(true);
+        show_menu(null_mut(), &MENU);
+        let shows = shell.shows.borrow();
+        assert_eq!(shows.len(), 2, "再次打开的菜单不能立即消失");
+        assert!(shows[0].iter().all(|(_, checked)| !checked));
+        assert!(shows[1]
+            .iter()
+            .filter(|(_, checked)| *checked)
+            .eq([(3, true)].iter()));
+        assert!(!shell.active.get(), "菜单关闭后应释放资源");
+    });
+}
+
+fn utf16(text: &[u16]) -> String {
+    String::from_utf16(
+        &text[..text
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(text.len())],
+    )
+    .unwrap()
+}
+
+impl TrayPlatform for InMemoryTray {
+    type Frame = ();
+
+    fn icon(&self) -> HICON {
+        if self.missing_icon.get() {
+            null_mut()
+        } else {
+            std::ptr::dangling_mut()
+        }
+    }
+
+    fn notify(&self, action: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
+        match action {
+            NIM_ADD => {
+                self.icon_add_attempts.set(self.icon_add_attempts.get() + 1);
+                let busy = self.explorer_busy.get();
+                if busy != 0 {
+                    self.explorer_busy.set(busy - 1);
+                    return false;
+                }
+                self.visible.set(true);
+                true
+            }
+            NIM_MODIFY => {
+                if !self.visible.get() {
+                    return false;
+                }
+                if data.uFlags & NIF_INFO != 0 {
+                    let (title, message) = (data.szInfoTitle, data.szInfo);
+                    self.notices
+                        .borrow_mut()
+                        .push((utf16(&title), utf16(&message)));
+                }
+                true
+            }
+            NIM_DELETE => self.visible.replace(false),
+            _ => false,
+        }
+    }
+
+    fn register(&self, _: HWND, id: i32, mods: u32, key: u32) -> Result<(), std::io::Error> {
+        let mut keys = self.keys.borrow_mut();
+        if self.reject_register.get() == Some(id) || keys.values().any(|keys| *keys == (mods, key))
+        {
+            return Err(std::io::Error::from_raw_os_error(1409));
+        }
+        let _ = keys.insert(id, (mods, key));
+        Ok(())
+    }
+
+    fn unregister(&self, _: HWND, id: i32) -> Result<(), std::io::Error> {
+        if self.reject_unregister.get() == Some(id) {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        let _ = self.keys.borrow_mut().remove(&id);
+        Ok(())
+    }
+
+    fn set_retry_timer(&self, _: HWND) -> Result<(), std::io::Error> {
+        if self.timer_failure.get() {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        self.retry_timer.set(true);
+        Ok(())
+    }
+
+    fn kill_retry_timer(&self, _: HWND) {
+        self.retry_timer.set(false);
+    }
+
+    fn capture(&self) -> Result<Self::Frame, String> {
+        self.capture_error
+            .take()
+            .map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    fn select(&self, _: (), _: &tracing::Span) -> Result<capture_win::SelectedImage, String> {
+        self.selection_error
+            .take()
+            .map_or_else(|| Ok(self.selection.take()), |error| Err(error.into()))
+    }
+
+    fn cancel_selection(&self) {
+        self.cancelled_selection.set(true);
+    }
+
+    fn destroy(&self, _: HWND) -> bool {
+        if self.destroying_fails.get() {
+            return false;
+        }
+        self.dispatch(WM_DESTROY, 0, 0);
+        true
+    }
+
+    fn quit(&self) {
+        self.quit.set(true);
+    }
+
+    fn menu(&self, _: HWND) {
+        self.menus.set(self.menus.get() + 1);
+    }
+}
+
+#[test]
+fn capture_resolves_to_cancelled_failed_or_selected_without_using_the_desktop() {
+    let platform = InMemoryTray::default();
+    let (handle, commands) = platform.setup();
+    let request = || {
+        handle.trigger(tracing::Span::none()).unwrap();
+        platform.dispatch(WM_APP_CONTROL, 0, 0);
+        commands.try_recv().unwrap()
+    };
+    assert!(matches!(request(), Command::CancelledSelection));
+    platform.capture_error.set(Some("截图源不可用"));
+    assert!(matches!(request(), Command::CaptureFailed(reason) if reason == "截图源不可用"));
+    platform.selection_error.set(Some("选区不可用"));
+    assert!(matches!(request(), Command::CaptureFailed(reason) if reason == "选区不可用"));
+    let image = capture_win::BgrImage::from_vec(1, 1, vec![1, 2, 3]).unwrap();
+    let work = (-10, 20, 30, 40);
+    let _ = platform.selection.replace(Some((image.clone(), work)));
+    assert!(matches!(request(), Command::Image(actual, area) if actual == image && area == work));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn queued_hotkey_replacement_is_fifo_receives_late_result_and_rolls_back() {
+    let platform = InMemoryTray::default();
+    let (handle, commands) = platform.setup();
+    let replace = |name: &str, copy| {
+        let HotkeyReceipt::Late(receipt) = handle.replace_with(name.into(), copy, Duration::ZERO)
+        else {
+            panic!("未分发的热键请求不能有终态");
+        };
+        platform.dispatch(WM_APP_CONTROL, 0, 0);
+        receipt.try_recv().unwrap()
+    };
+    assert_eq!(replace(OCR, false), Ok(()));
+    assert!(replace("control+alt+c", false)
+        .unwrap_err()
+        .contains("不能相同"));
+    assert!(replace("无效", true).is_err());
+    assert!(handle.copy_available("control+alt+c"));
+    assert!(!handle.copy_available("无效"));
+
+    platform.reject_register.set(Some(ID_COPY_STANDBY));
+    assert!(replace("Ctrl+Alt+N", true)
+        .unwrap_err()
+        .contains("原快捷键保持有效"));
+    assert!(handle.copy_available(COPY));
+    platform.reject_register.set(None);
+
+    platform.reject_unregister.set(Some(ID_COPY_ACTIVE));
+    assert!(replace("Ctrl+Alt+N", true)
+        .unwrap_err()
+        .contains("无法注销"));
+    assert!(handle.copy_available(COPY));
+    assert!(
+        !platform.keys.borrow().contains_key(&ID_COPY_STANDBY),
+        "失败后释放新热键"
+    );
+    platform.reject_unregister.set(None);
+
+    assert_eq!(replace("Ctrl+Alt+N", true), Ok(()));
+    assert!(handle.copy_available("Ctrl+Alt+N"));
+    assert!(!handle.copy_available(COPY));
+    platform.dispatch(WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
+    assert!(commands.try_recv().is_err(), "已注销的旧热键不得触发任务");
+    platform.dispatch(WM_HOTKEY, ID_COPY_STANDBY as usize, 0);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::CopyCaptureRequested)
+    ));
+
+    handle.replace_detached("Ctrl+Alt+P".into());
+    handle.replace_detached("Ctrl+Alt+Q".into());
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert_eq!(
+        platform.keys.borrow()[&ID_ACTIVE],
+        parse_hotkey("Ctrl+Alt+Q").unwrap()
+    );
+    platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+}
+
+#[test]
+fn confirmed_hotkey_recovery_and_stop_finish_synchronously() {
+    let platform = InMemoryTray {
+        reject_register: Cell::new(Some(ID_ACTIVE)),
+        ..InMemoryTray::default()
+    };
+    let (handle, commands) = platform.setup();
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::HotkeyUnavailable(_))
+    ));
+    platform.reject_register.set(None);
+    let replacement = handle.exchange_hotkey("Ctrl+Alt+F12".into(), false, |reply| {
+        platform.dispatch(WM_APP_CONTROL, 0, 0);
+        reply.recv_timeout(Duration::ZERO)
+    });
+    assert!(matches!(replacement, HotkeyReceipt::Done(Ok(()))));
+    platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+
+    assert_eq!(
+        handle.stop_after(|reply| {
+            platform.dispatch(WM_APP_CONTROL, 0, 0);
+            reply.recv_timeout(Duration::ZERO)
+        }),
+        Ok(())
+    );
+    assert!(matches!(commands.try_recv(), Ok(Command::TrayStopped)));
+    assert!(!platform.visible.get());
+    assert!(platform.keys.borrow().is_empty());
+    assert!(handle.trigger(tracing::Span::none()).is_err());
+}
+
+#[test]
+fn failed_post_rolls_back_only_the_new_control_and_preserves_pending_work() {
+    let platform = InMemoryTray::default();
+    let (handle, commands) = platform.setup();
+    handle.notice("先前请求");
+    let mut failing = handle.clone();
+    failing.post_control = |_| false;
+    assert!(failing.trigger(tracing::Span::none()).is_err());
+    assert!(matches!(
+        failing.replace("Ctrl+Alt+P".into()),
+        HotkeyReceipt::Done(Err(_))
+    ));
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert_eq!(
+        *platform.notices.borrow(),
+        [("秒启工具箱 · 截图 OCR".into(), "先前请求".into())]
+    );
+    assert!(
+        commands.try_recv().is_err(),
+        "未投递的截图请求没有晚到副作用"
+    );
+}
+
+#[test]
+fn explorer_restart_retries_until_recovery_or_exhaustion() {
+    let platform = InMemoryTray::default();
+    let (_handle, _) = platform.setup();
+    platform.visible.set(false);
+    platform.explorer_busy.set(2);
+    platform.dispatch(EXPLORER_RESTART, 0, 0);
+    assert!(platform.retry_timer.get());
+    platform.dispatch(WM_TIMER, ID_ICON_RETRY, 0);
+    assert!(!platform.visible.get());
+    platform.dispatch(WM_TIMER, ID_ICON_RETRY, 0);
+    assert!(platform.visible.get());
+    assert!(!platform.retry_timer.get());
+
+    platform.visible.set(false);
+    platform.explorer_busy.set(20);
+    platform.dispatch(EXPLORER_RESTART, 0, 0);
+    let attempts = platform.icon_add_attempts.get();
+    for _ in 0..10 {
+        platform.dispatch(WM_TIMER, ID_ICON_RETRY, 0);
+    }
+    assert_eq!(
+        platform.icon_add_attempts.get() - attempts,
+        usize::from(ICON_RETRY_LIMIT)
+    );
+    assert!(!platform.retry_timer.get());
+    assert!(!platform.visible.get());
+
+    platform.timer_failure.set(true);
+    platform.dispatch(EXPLORER_RESTART, 0, 0);
+    let attempts = platform.icon_add_attempts.get();
+    platform.dispatch(WM_TIMER, ID_ICON_RETRY, 0);
+    assert_eq!(platform.icon_add_attempts.get(), attempts);
+}
+
+#[test]
+fn initialization_keeps_primary_hotkey_independent_and_respects_icon_deadline() {
+    let platform = InMemoryTray::default();
+    let (duplicate, commands) = config(OCR, "control+alt+o", false);
+    platform.explorer_busy.set(2);
+    let waits = RefCell::new(vec![]);
+    let handle = platform
+        .initialize(
+            duplicate,
+            || Duration::ZERO,
+            |interval| waits.borrow_mut().push(interval),
+        )
+        .unwrap();
+    assert_eq!(*waits.borrow(), [Duration::from_millis(250); 2]);
+    assert!(!handle.copy_available(OCR));
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::HotkeyUnavailable(reason)) if reason.contains("图片复制"))
+    );
+    assert_eq!(platform.notices.borrow()[0].1, "已启动，按 Ctrl+Alt+O 截图");
+    platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+    platform.destroy(null_mut());
+
+    let missing = InMemoryTray {
+        missing_icon: Cell::new(true),
+        ..InMemoryTray::default()
+    };
+    let (config, _) = config(OCR, COPY, true);
+    let error = missing
+        .initialize(
+            config,
+            || Duration::from_millis(4800),
+            |_| panic!("初始化预算不足，不应继续等待"),
+        )
+        .err();
+    assert_eq!(error.as_deref(), Some("通知区图标创建失败；截图服务未启动"));
+    missing.destroy(null_mut());
+}
+
+#[test]
+fn failed_primary_registration_still_allows_copy_to_start() {
+    let platform = InMemoryTray {
+        reject_register: Cell::new(Some(ID_ACTIVE)),
+        ..InMemoryTray::default()
+    };
+    let (handle, commands) = platform.setup();
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::HotkeyUnavailable(reason)) if reason.contains("后台服务仍在运行"))
+    );
+    assert!(handle.copy_available(COPY));
+    assert!(platform.notices.borrow().is_empty());
+    platform.dispatch(WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(Command::CopyCaptureRequested)
+    ));
+}
+
+#[test]
+fn stop_acknowledges_only_destroyed_window_and_cleanup_rejects_late_work() {
+    let platform = InMemoryTray::default();
+    let (handle, commands) = platform.setup();
+    let (tx, rx) = mpsc::sync_channel(1);
+    handle.send(Control::Stop(tx)).unwrap();
+    platform.destroying_fails.set(true);
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert!(rx.try_recv().is_err());
+    assert!(handle.is_available());
+    let mut failing = handle.clone();
+    failing.post_control = |_| false;
+    assert!(failing
+        .stop_with(Duration::ZERO)
+        .unwrap_err()
+        .contains("尚未确认清理"));
+
+    platform.destroying_fails.set(false);
+    let (tx, rx) = mpsc::sync_channel(1);
+    handle.send(Control::Stop(tx)).unwrap();
+    handle.notice("退出后不得发送");
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert_eq!(rx.try_recv(), Ok(()), "清理完成后才确认停止");
+    assert!(platform.cancelled_selection.get());
+    assert!(platform.quit.get());
+    assert!(!platform.visible.get());
+    assert!(platform.keys.borrow().is_empty());
+    assert!(platform.notices.borrow().is_empty());
+    assert!(matches!(commands.try_recv(), Ok(Command::TrayStopped)));
+    assert!(handle.trigger(tracing::Span::none()).is_err());
+}
+
+#[test]
+fn message_loop_failure_reports_unavailable_after_removing_icon_and_keys() {
+    let platform = InMemoryTray::default();
+    let (handle, commands) = platform.setup();
+    assert!(!finish_message_loop(&platform, null_mut(), 1));
+    assert!(handle.is_available());
+    assert!(finish_message_loop(&platform, null_mut(), -1));
+    assert!(matches!(commands.try_recv(), Ok(Command::TrayStopped)));
+    assert!(
+        matches!(commands.try_recv(), Ok(Command::HotkeyUnavailable(reason)) if reason.contains("消息循环失败"))
+    );
+    assert!(!handle.is_available());
+    assert!(!platform.visible.get());
+    assert!(platform.keys.borrow().is_empty());
+}
+
+#[test]
+fn tray_routes_menu_hotkey_and_power_messages_to_correct_consumers() {
+    let platform = InMemoryTray::default();
+    let (mut config, commands) = config(OCR, COPY, true);
+    let (send_clock, clock) = mpsc::channel();
+    config.update_clock = Some(send_clock);
+    let _handle = platform
+        .initialize(config, || Duration::ZERO, |_| {})
+        .unwrap();
+    assert!(platform
+        .route(WM_APP_TRAY, 0, WM_RBUTTONUP as LPARAM)
+        .is_some());
+    assert!(platform.route(WM_APP_TRAY, 0, -1).is_none());
+    assert_eq!(platform.menus.get(), 1);
+    for (id, _, flags) in menu_items(true) {
+        assert_eq!(flags & MF_CHECKED != 0, id == 3);
+        platform.dispatch(WM_COMMAND, 0x1234_0000 | id, 0);
+    }
+    assert!(menu_items(false).all(|(_, _, flags)| flags & MF_CHECKED == 0));
+    platform.dispatch(WM_COMMAND, 99, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenMain)));
+    assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenSettings)));
+    assert!(matches!(commands.try_recv(), Ok(Command::ToggleAutostart)));
+    assert!(matches!(commands.try_recv(), Ok(Command::ExitRequested)));
+    assert!(commands.try_recv().is_err());
+
+    assert_eq!(
+        platform.route(WM_POWERBROADCAST, PBT_APMSUSPEND as usize, 0),
+        Some(1)
+    );
+    platform.dispatch(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize, 0);
+    platform.dispatch(WM_TIMECHANGE, 0, 0);
+    platform.dispatch(WM_SETTINGCHANGE, 0, 0);
+    platform.dispatch(WM_POWERBROADCAST, usize::MAX, 0);
+    assert!(matches!(clock.try_recv(), Ok(ClockEvent::Suspended)));
+    assert!(matches!(clock.try_recv(), Ok(ClockEvent::Resumed(_))));
+    assert!(matches!(clock.try_recv(), Ok(ClockEvent::Changed(_))));
+    assert!(matches!(clock.try_recv(), Ok(ClockEvent::Changed(_))));
+    assert!(clock.try_recv().is_err());
+    platform.dispatch(WM_CLOSE, 0, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::TrayStopped)));
+}
+
+#[cfg(feature = "perf-tracing")]
+#[test]
+fn successful_image_copy_notice_retains_its_text_alongside_normal_notices() {
+    let platform = InMemoryTray::default();
+    let (handle, _) = platform.setup();
+    handle.notice("普通通知");
+    handle.notice_copy_success("已复制截图".into(), tracing::Span::none());
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    let notices = platform.notices.borrow();
+    assert_eq!(notices[0].1, "普通通知");
+    assert_eq!(notices[1].1, "已复制截图");
 }

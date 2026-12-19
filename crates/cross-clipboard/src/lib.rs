@@ -139,6 +139,85 @@ impl Item {
     }
 }
 
+#[must_use]
+enum ClipboardAttempt {
+    Written,
+    CancelledBeforeWrite,
+    Failed(&'static str, arboard::Error),
+}
+
+#[cfg(not(test))]
+fn clipboard_attempt(text: &str, cancel: &AtomicBool) -> ClipboardAttempt {
+    let mut clipboard = match arboard::Clipboard::new() {
+        Ok(clipboard) => clipboard,
+        Err(error) => return ClipboardAttempt::Failed("open_clipboard", error),
+    };
+    if cancel.load(Ordering::Acquire) {
+        return ClipboardAttempt::CancelledBeforeWrite;
+    }
+    match clipboard.set_text(text) {
+        Ok(()) => ClipboardAttempt::Written,
+        Err(error) => ClipboardAttempt::Failed("write_clipboard", error),
+    }
+}
+
+#[cfg(test)]
+enum ClipboardScript {
+    Written,
+    OpenFailed(arboard::Error),
+    BeforeWriteCancelled,
+    WriteFailed(arboard::Error, bool),
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLIPBOARD_SCRIPT: std::cell::RefCell<std::collections::VecDeque<ClipboardScript>> =
+        std::cell::RefCell::new(std::collections::VecDeque::new());
+    static CLIPBOARD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CLIPBOARD_LAST_TEXT: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+#[cfg(test)]
+fn clipboard_attempt(text: &str, cancel: &AtomicBool) -> ClipboardAttempt {
+    CLIPBOARD_CALLS.with(|calls| calls.set(calls.get() + 1));
+    CLIPBOARD_LAST_TEXT.with(|last| *last.borrow_mut() = text.to_owned());
+    match CLIPBOARD_SCRIPT.with(|script| script.borrow_mut().pop_front()) {
+        // 未脚本化的调用（测试派生线程）按成功处理；脚本用例另行断言调用次数。
+        None | Some(ClipboardScript::Written) => ClipboardAttempt::Written,
+        Some(ClipboardScript::OpenFailed(error)) => {
+            ClipboardAttempt::Failed("open_clipboard", error)
+        }
+        Some(ClipboardScript::BeforeWriteCancelled) => {
+            cancel.store(true, Ordering::Release);
+            ClipboardAttempt::CancelledBeforeWrite
+        }
+        Some(ClipboardScript::WriteFailed(error, set_cancel)) => {
+            if set_cancel {
+                cancel.store(true, Ordering::Release);
+            }
+            ClipboardAttempt::Failed("write_clipboard", error)
+        }
+    }
+}
+
+#[cfg(test)]
+fn script_clipboard(outcomes: Vec<ClipboardScript>) {
+    CLIPBOARD_SCRIPT.with(|script| *script.borrow_mut() = outcomes.into());
+    CLIPBOARD_CALLS.with(|calls| calls.set(0));
+    CLIPBOARD_LAST_TEXT.with(|last| last.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn clipboard_calls() -> usize {
+    CLIPBOARD_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn clipboard_last_text() -> String {
+    CLIPBOARD_LAST_TEXT.with(|last| last.borrow().clone())
+}
+
 pub fn write_clipboard(
     text: &str,
     cancel: &AtomicBool,
@@ -167,9 +246,8 @@ pub fn write_clipboard(
             bytes = text.len(),
             "尝试写入系统剪贴板"
         );
-        let (stage, error) = match arboard::Clipboard::new() {
-            Err(error) => ("open_clipboard", error),
-            Ok(_) if cancel.load(Ordering::Acquire) => {
+        let (stage, error) = match clipboard_attempt(text, cancel) {
+            ClipboardAttempt::CancelledBeforeWrite => {
                 tracing::info!(
                     event = "cross_clipboard_publish_cancelled",
                     stage = "before_write",
@@ -177,16 +255,14 @@ pub fn write_clipboard(
                 );
                 continue;
             }
-            Ok(mut clipboard) => match clipboard.set_text(text) {
-                Ok(()) => {
-                    tracing::info!(
-                        event = "cross_clipboard_publish_completed",
-                        "已写入系统剪贴板"
-                    );
-                    return Ok(());
-                }
-                Err(error) => ("write_clipboard", error),
-            },
+            ClipboardAttempt::Written => {
+                tracing::info!(
+                    event = "cross_clipboard_publish_completed",
+                    "已写入系统剪贴板"
+                );
+                return Ok(());
+            }
+            ClipboardAttempt::Failed(stage, error) => (stage, error),
         };
         // Unknown 可能携带平台错误正文；只记录 arboard 的稳定分类。
         let category = match error {

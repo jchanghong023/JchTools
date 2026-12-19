@@ -174,3 +174,6 @@ pub(crate) fn final_path(file: &File) -> Option<PathBuf> {
     let count = usize::try_from(written).ok()?;
     (count != 0 && count < path.len()).then(|| OsString::from_wide(&path[..count]).into())
 }
+
+#[cfg(test)]
+mod tests;

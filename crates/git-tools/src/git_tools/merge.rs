@@ -5,13 +5,15 @@ use std::path::Path;
 use jchtools_file_core::control::Control;
 
 use super::command::{
-    bounded_text, config_get_bool, log_command_output, output_text, run_git, run_git_network,
-    run_git_ok, summarize,
+    bounded_text, config_get_bool, log_command_output, output_text, summarize, GitRunner,
 };
+
+#[cfg(test)]
+mod tests;
 use super::preflight::{check_commit_identity, check_merge_staging};
 use super::shared::{Ctx, StepOutcome};
 use super::status::{
-    git_dir, middle_state, status_changes, unresolved_paths, FileChange, MiddleState,
+    git_dir, middle_state_with, status_changes_with, unresolved_paths, FileChange, MiddleState,
 };
 
 /// fetch + merge 的结果分类（G-10）。
@@ -34,7 +36,7 @@ pub(super) enum MergeOutcome {
 /// 每条命令启动前检查停止标志（F13/G-15），成功与失败都把真实输出写入日志
 /// （F14/G-14）。
 pub(super) fn fetch_and_merge(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     remote: &str,
     upstream_branch: &str,
@@ -49,8 +51,7 @@ pub(super) fn fetch_and_merge(
         (ctx.log)(&format!(
             "git fetch --no-recurse-submodules {remote} {upstream_branch}"
         ));
-        let fetch = match run_git_network(
-            git,
+        let fetch = match git.run_network(
             root,
             remote,
             &["fetch", "--no-recurse-submodules", remote, upstream_branch],
@@ -61,7 +62,7 @@ pub(super) fn fetch_and_merge(
         };
         // G-14：失败也保留实际的两条输出流，错误摘要不能替代阶段输出。
         log_command_output(ctx.log, "git fetch", &fetch);
-        if !fetch.status.success() {
+        if !fetch.success {
             let reason = summarize(&output_text(&fetch.stderr), &output_text(&fetch.stdout));
             (ctx.log)(&format!("git fetch 失败：{reason}"));
             return MergeOutcome::Retryable(reason);
@@ -99,7 +100,7 @@ pub(super) fn fetch_and_merge(
     if ctx.control.is_cancelled() {
         return MergeOutcome::Cancelled;
     }
-    let out = match run_git(git, root, &["merge", "FETCH_HEAD"]) {
+    let out = match git.run(root, &["merge", "FETCH_HEAD"]) {
         Ok(out) => out,
         Err(error) => return MergeOutcome::Retryable(format!("{error:#}")),
     };
@@ -128,7 +129,7 @@ pub(super) fn fetch_and_merge(
         return MergeOutcome::Conflict(unresolved);
     }
     // autostash 的恢复可能留下冲突而 merge 仍退出 0；索引确认无冲突后才允许 push。
-    if out.status.success() {
+    if out.success {
         tracing::debug!(
             event = "git_merge_classified",
             result = "merged",
@@ -165,7 +166,7 @@ pub(super) fn fetch_and_merge(
             summarize(&stderr, &stdout)
         ));
     }
-    if out.status.code() == Some(129) || out.status.code().is_none() {
+    if out.code == Some(129) || out.code.is_none() {
         return MergeOutcome::Fatal(summarize(&stderr, &stdout));
     }
     MergeOutcome::Retryable(summarize(&stderr, &stdout))
@@ -173,10 +174,9 @@ pub(super) fn fetch_and_merge(
 
 /// 只保留远端相对共同祖先有改动、且两端 blob/mode 尚不一致的路径。
 /// 两端已提交相同结果时，merge 无需更新该路径，不能阻挡其隐藏工作区修改。
-fn incoming_merge_paths(git: &Path, root: &Path, control: &Control) -> Result<String> {
+fn incoming_merge_paths(git: &dyn GitRunner, root: &Path, control: &Control) -> Result<String> {
     control.check_cancelled()?;
-    let incoming = run_git_ok(
-        git,
+    let incoming = git.run_ok(
         root,
         &[
             "diff",
@@ -191,8 +191,7 @@ fn incoming_merge_paths(git: &Path, root: &Path, control: &Control) -> Result<St
     if incoming.is_empty() {
         return Ok(incoming);
     }
-    let differing = run_git_ok(
-        git,
+    let differing = git.run_ok(
         root,
         &[
             "diff",
@@ -221,7 +220,7 @@ fn incoming_merge_paths(git: &Path, root: &Path, control: &Control) -> Result<St
 
 /// 普通 dirty 仅在非零 merge 后分类，允许不受远端影响的本地内容安全合并。
 fn merge_has_dirty_blocker(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     incoming: &str,
     control: &Control,
@@ -245,20 +244,16 @@ fn merge_has_dirty_blocker(
     control.check_cancelled()?;
     if autostash {
         // 自动暂存可承接已跟踪内容；未跟踪文件不在其中，仍须保留真正的路径阻挡。
-        let untracked = run_git_ok(
-            git,
-            root,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?;
+        let untracked = git.run_ok(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
         control.check_cancelled()?;
         return Ok(untracked
             .split('\0')
             .filter(|path| !path.is_empty())
             .any(overlaps));
     }
-    let changes = status_changes(git, root)?;
+    let changes = status_changes_with(git, root)?;
     control.check_cancelled()?;
-    let staged = run_git_ok(git, root, &["diff", "--cached", "--name-only", "-z"])?;
+    let staged = git.run_ok(root, &["diff", "--cached", "--name-only", "-z"])?;
     control.check_cancelled()?;
     if !staged.is_empty() {
         return Ok(true);
@@ -270,7 +265,7 @@ fn merge_has_dirty_blocker(
 
 /// merge 前只读核对远端影响范围内的隐藏内容，不改变标记或逐文件提交清单。
 fn merge_has_hidden_dirty_blocker(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     incoming: &str,
     control: &Control,
@@ -307,7 +302,7 @@ fn merge_has_hidden_dirty_blocker(
             paths.next();
         }
         control.check_cancelled()?;
-        let entries = run_git_ok(git, root, &args)?;
+        let entries = git.run_ok(root, &args)?;
         control.check_cancelled()?;
         if hidden_index_entries_have_dirty_content(git, root, &entries, control)? {
             return Ok(true);
@@ -317,7 +312,7 @@ fn merge_has_hidden_dirty_blocker(
 }
 
 fn hidden_index_entries_have_dirty_content(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     entries: &str,
     control: &Control,
@@ -357,7 +352,7 @@ fn hidden_index_entries_have_dirty_content(
                 .to_str()
                 .context("隐藏符号链接的目标不是有效 UTF-8，无法安全核对")?;
             control.check_cancelled()?;
-            let expected = run_git_ok(git, root, &["cat-file", "blob", oid])?;
+            let expected = git.run_ok(root, &["cat-file", "blob", oid])?;
             control.check_cancelled()?;
             if target != expected {
                 return Ok(true);
@@ -378,11 +373,10 @@ fn hidden_index_entries_have_dirty_content(
             if !emulated_link {
                 return Ok(true);
             }
-            run_git_ok(git, root, &["hash-object", "--no-filters", "--", path])?
+            git.run_ok(root, &["hash-object", "--no-filters", "--", path])?
         } else {
             // --path 由 Git 应用路径的 clean filter / EOL 规则，不清除索引标记。
-            run_git_ok(
-                git,
+            git.run_ok(
                 root,
                 &["hash-object", &format!("--path={path}"), "--", path],
             )?
@@ -397,7 +391,7 @@ fn hidden_index_entries_have_dirty_content(
 
 /// 已解决的合并只重试提交阶段；成功后交给调用者补推，不能重新 add 或 merge。
 pub(super) fn complete_merge_commit(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     ctx: &Ctx<'_>,
     attempt: &mut u64,
@@ -405,7 +399,7 @@ pub(super) fn complete_merge_commit(
     if ctx.control.is_cancelled() {
         return StepOutcome::Cancelled;
     }
-    let parents = match run_git_ok(git, root, &["rev-parse", "HEAD", "MERGE_HEAD"]) {
+    let parents = match git.run_ok(root, &["rev-parse", "HEAD", "MERGE_HEAD"]) {
         Ok(text) => text,
         Err(error) => return StepOutcome::Fatal(format!("读取合并父提交失败：{error:#}")),
     };
@@ -425,10 +419,10 @@ pub(super) fn complete_merge_commit(
         if ctx.control.is_cancelled() {
             return StepOutcome::Cancelled;
         }
-        let reason = match run_git(git, root, &["commit", "--no-edit"]) {
+        let reason = match git.run(root, &["commit", "--no-edit"]) {
             Ok(out) => {
                 log_command_output(ctx.log, "git commit --no-edit", &out);
-                if out.status.success() {
+                if out.success {
                     return StepOutcome::Done;
                 }
                 summarize(&output_text(&out.stderr), &output_text(&out.stdout))
@@ -441,14 +435,13 @@ pub(super) fn complete_merge_commit(
         }
         // 不依据 hook/签名诊断的语言分类。先核对真实现场，避免已经完成提交后
         // 因非零退出再次 commit；其他中间态或新冲突则停止并保留内容。
-        let state = middle_state(git, root);
+        let state = middle_state_with(git, root);
         if ctx.control.is_cancelled() {
             return StepOutcome::Cancelled;
         }
         match state {
             Ok(MiddleState::Clean) => {
-                let tip = match run_git_ok(git, root, &["rev-list", "--parents", "-n", "1", "HEAD"])
-                {
+                let tip = match git.run_ok(root, &["rev-list", "--parents", "-n", "1", "HEAD"]) {
                     Ok(text) => text,
                     Err(error) => {
                         return StepOutcome::Fatal(format!("核实合并提交失败：{error:#}"));

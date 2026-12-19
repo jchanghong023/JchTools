@@ -8,6 +8,7 @@ use super::protocol;
 
 use windows_sys::Win32::{
     Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS},
+    Security::SECURITY_ATTRIBUTES,
     System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
         RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY,
@@ -19,26 +20,41 @@ const APPROVAL_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 pub(super) const VALUE: &str = "JchToolsSnapOcr";
 
-// 测试自启只写非 Run 子键，避免资产探测和单测更改用户登录启动项。
-pub(super) fn autostart_registry_path() -> Result<String, String> {
-    if cfg!(any(test, feature = "test-hooks")) {
-        if let Some(root) = std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT") {
+/// 测试子键派生：资产根经 SHA-256 摘要映射为专属子键，相对根直接拒绝；
+/// 无覆盖时按进程号隔离。纯路径逻辑，不访问注册表。
+pub(super) fn test_registry_path(root: Option<std::ffi::OsString>) -> Result<String, String> {
+    match root {
+        Some(root) => {
             let root = PathBuf::from(root);
             if !root.is_absolute() {
                 return Err("测试截图资产目录必须为绝对路径".into());
             }
             let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
-            return Ok(format!(
+            Ok(format!(
                 r"Software\JchTools\Tests\SnapOcr\{}",
                 hex::encode(digest)
-            ));
+            ))
         }
-        if cfg!(test) {
-            return Ok(format!(
-                r"Software\JchTools\Tests\SnapOcr\unit-{}",
-                std::process::id()
-            ));
-        }
+        None => Ok(format!(
+            r"Software\JchTools\Tests\SnapOcr\unit-{}",
+            std::process::id()
+        )),
+    }
+}
+
+// 测试自启只写非 Run 子键，避免资产探测和单测更改用户登录启动项。
+pub(super) fn autostart_registry_path() -> Result<String, String> {
+    registry_path_for(cfg!(test), || {
+        std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT")
+    })
+}
+
+fn registry_path_for(
+    isolated: bool,
+    asset_root: impl FnOnce() -> Option<std::ffi::OsString>,
+) -> Result<String, String> {
+    if isolated {
+        return test_registry_path(asset_root());
     }
     Ok(RUN_KEY.to_owned())
 }
@@ -58,42 +74,152 @@ pub(super) fn approval_registry_path(run_path: &str) -> String {
     }
 }
 
-fn is_system_disabled(run_path: &str) -> Result<bool, String> {
-    let path = protocol::wide(&approval_registry_path(run_path));
-    let name = protocol::wide(VALUE);
-    let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: HKCU、宽字符串和输出指针在调用期间均有效。
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &raw mut key,
-        )
+/// 该边界只封装 HKCU 中本产品值的原始读写；启动项判定留在上层。
+trait Registry {
+    type Key;
+    fn open(&self, path: &str, access: u32) -> Result<Self::Key, u32>;
+    fn create(&self, path: &str) -> Result<Self::Key, u32>;
+    fn query(&self, key: &Self::Key, data: Option<&mut [u8]>) -> (u32, u32, u32);
+    fn set(&self, key: &Self::Key, value: &[u16], length: u32) -> u32;
+    fn delete(&self, key: &Self::Key) -> u32;
+}
+
+type OpenKey = unsafe extern "system" fn(HKEY, *const u16, u32, u32, *mut HKEY) -> u32;
+type CreateKey = unsafe extern "system" fn(
+    HKEY,
+    *const u16,
+    u32,
+    *const u16,
+    u32,
+    u32,
+    *const SECURITY_ATTRIBUTES,
+    *mut HKEY,
+    *mut u32,
+) -> u32;
+type QueryValue =
+    unsafe extern "system" fn(HKEY, *const u16, *const u32, *mut u32, *mut u8, *mut u32) -> u32;
+type SetValue = unsafe extern "system" fn(HKEY, *const u16, u32, u32, *const u8, u32) -> u32;
+type DeleteValue = unsafe extern "system" fn(HKEY, *const u16) -> u32;
+type CloseKey = unsafe extern "system" fn(HKEY) -> u32;
+
+struct RegistryApi {
+    open: OpenKey,
+    create: CreateKey,
+    query: QueryValue,
+    set: SetValue,
+    delete: DeleteValue,
+    close: CloseKey,
+}
+
+const SYSTEM_REGISTRY: RegistryApi = RegistryApi {
+    open: RegOpenKeyExW,
+    create: RegCreateKeyExW,
+    query: RegQueryValueExW,
+    set: RegSetValueExW,
+    delete: RegDeleteValueW,
+    close: RegCloseKey,
+};
+
+struct RegistryKey(HKEY, CloseKey);
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        // SAFETY: 只有成功打开的句柄才构造 RegistryKey。
+        unsafe { (self.1)(self.0) };
+    }
+}
+
+impl Registry for RegistryApi {
+    type Key = RegistryKey;
+
+    fn open(&self, path: &str, access: u32) -> Result<Self::Key, u32> {
+        let path = protocol::wide(path);
+        let mut key = std::ptr::null_mut();
+        // SAFETY: HKCU、NUL 结尾路径和栈上的输出指针有效。
+        let status =
+            unsafe { (self.open)(HKEY_CURRENT_USER, path.as_ptr(), 0, access, &raw mut key) };
+        if status == ERROR_SUCCESS {
+            Ok(RegistryKey(key, self.close))
+        } else {
+            Err(status)
+        }
+    }
+
+    fn create(&self, path: &str) -> Result<Self::Key, u32> {
+        let path = protocol::wide(path);
+        let mut key = std::ptr::null_mut();
+        // SAFETY: HKCU、NUL 结尾路径和栈上的输出指针有效。
+        let status = unsafe {
+            (self.create)(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &raw mut key,
+                std::ptr::null_mut(),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Ok(RegistryKey(key, self.close))
+        } else {
+            Err(status)
+        }
+    }
+
+    fn query(&self, key: &Self::Key, data: Option<&mut [u8]>) -> (u32, u32, u32) {
+        let name = protocol::wide(VALUE);
+        let (mut size, data) = data.map_or((0, std::ptr::null_mut()), |data| {
+            (data.len() as u32, data.as_mut_ptr())
+        });
+        let mut kind = 0;
+        // SAFETY: key 仍打开；data 为指定容量的可写切片或空指针。
+        let status = unsafe {
+            (self.query)(
+                key.0,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &raw mut kind,
+                data,
+                &raw mut size,
+            )
+        };
+        (status, kind, size)
+    }
+
+    fn set(&self, key: &Self::Key, value: &[u16], length: u32) -> u32 {
+        let name = protocol::wide(VALUE);
+        // SAFETY: key 仍打开；value 已追加 NUL 且 length 是已核查的字节长。
+        unsafe {
+            (self.set)(
+                key.0,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                value.as_ptr().cast(),
+                length,
+            )
+        }
+    }
+
+    fn delete(&self, key: &Self::Key) -> u32 {
+        let name = protocol::wide(VALUE);
+        // SAFETY: key 仍打开，name 以 NUL 结尾。
+        unsafe { (self.delete)(key.0, name.as_ptr()) }
+    }
+}
+
+fn is_system_disabled(registry: &impl Registry, run_path: &str) -> Result<bool, String> {
+    let key = match registry.open(&approval_registry_path(run_path), KEY_QUERY_VALUE) {
+        Ok(key) => key,
+        Err(ERROR_FILE_NOT_FOUND) => return Ok(false),
+        Err(_) => return Err("无法读取 Windows 登录启动状态".into()),
     };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(false);
-    }
-    if status != ERROR_SUCCESS {
-        return Err("无法读取 Windows 登录启动状态".into());
-    }
     let mut data = [0u8; 12];
-    let mut size = data.len() as u32;
-    let mut kind = 0;
-    // SAFETY: data 为可写缓冲，size 以字节计；查询完成后关闭句柄。
-    let status = unsafe {
-        let status = RegQueryValueExW(
-            key,
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &raw mut kind,
-            data.as_mut_ptr(),
-            &raw mut size,
-        );
-        RegCloseKey(key);
-        status
-    };
+    let (status, kind, size) = registry.query(&key, Some(&mut data));
+    drop(key);
     match status {
         ERROR_FILE_NOT_FOUND => Ok(false),
         // Windows 使用 02/06 开启、03/07 禁用。未知格式时不要冒报开关已启用。
@@ -107,114 +233,62 @@ fn is_system_disabled(run_path: &str) -> Result<bool, String> {
     }
 }
 
-fn clear_system_approval(run_path: &str) -> Result<(), String> {
-    let path = protocol::wide(&approval_registry_path(run_path));
-    let name = protocol::wide(VALUE);
-    let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: HKCU、宽字符串和输出指针在调用期间均有效。
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &raw mut key,
-        )
-    };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(());
+fn clear_system_approval(registry: &impl Registry, run_path: &str) -> Result<(), String> {
+    match registry.open(&approval_registry_path(run_path), KEY_SET_VALUE) {
+        Err(ERROR_FILE_NOT_FOUND) => Ok(()),
+        Ok(key) if matches!(registry.delete(&key), ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) => Ok(()),
+        _ => Err("无法重新启用 Windows 登录启动".into()),
     }
-    if status == ERROR_SUCCESS {
-        // SAFETY: key 为本函数的句柄，删除后关闭。
-        let deleted = unsafe {
-            let status = RegDeleteValueW(key, name.as_ptr());
-            RegCloseKey(key);
-            status
-        };
-        if matches!(deleted, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
-            return Ok(());
-        }
-    }
-    Err("无法重新启用 Windows 登录启动".into())
 }
 
-pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostartValue, String> {
+fn read_autostart_value(
+    registry: &impl Registry,
+    registry_path: &str,
+) -> Result<StoredAutostartValue, String> {
     let request_id = crate::logging::new_operation_id();
     let started = std::time::Instant::now();
     tracing::debug!(component = "snap_autostart", event = "registry_read_started", operation_id = %request_id, request_id = %request_id, attempt = 1, root = "HKCU", subkey = registry_path, value_name = VALUE, view = "default", "读取开机启动项");
-    let mut key: HKEY = std::ptr::null_mut();
-    let path = protocol::wide(registry_path);
-    let name = protocol::wide(VALUE);
-    // SAFETY: 预定义键 HKCU 与 NUL 结尾宽字符串路径；key 出参指向本栈变量，由本函数关闭。
-    let opened = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &raw mut key,
-        )
+    let opened = registry.open(registry_path, KEY_QUERY_VALUE);
+    let status = opened.as_ref().err().copied().unwrap_or(ERROR_SUCCESS);
+    tracing::debug!(component = "snap_autostart", event = "registry_open_result", operation_id = %request_id, request_id = %request_id, attempt = 1, status, "注册表打开结果");
+    let key = match opened {
+        Ok(key) => key,
+        Err(ERROR_FILE_NOT_FOUND) => {
+            tracing::debug!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
+            return Ok(StoredAutostartValue::Absent);
+        }
+        Err(_) => {
+            tracing::warn!(component = "snap_autostart", event = "registry_read_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status, elapsed_ms = started.elapsed().as_millis() as u64);
+            return Err("无法读取当前用户开机启动项".into());
+        }
     };
-    tracing::debug!(component = "snap_autostart", event = "registry_open_result", operation_id = %request_id, request_id = %request_id, attempt = 1, status = opened, "注册表打开结果");
-    if opened == ERROR_FILE_NOT_FOUND {
-        tracing::debug!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = opened, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
-        return Ok(StoredAutostartValue::Absent);
-    }
-    if opened != ERROR_SUCCESS {
-        tracing::warn!(component = "snap_autostart", event = "registry_read_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = opened, elapsed_ms = started.elapsed().as_millis() as u64);
-        return Err("无法读取当前用户开机启动项".into());
-    }
-    let mut ty = 0u32;
-    let mut size = 0u32;
-    // SAFETY: key 为刚打开的 HKCU Run 子键句柄；类型/大小指针指向本栈变量，本次不取数据。
-    let code = unsafe {
-        RegQueryValueExW(
-            key,
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &raw mut ty,
-            std::ptr::null_mut(),
-            &raw mut size,
-        )
-    };
+    let (code, ty, size) = registry.query(&key, None);
     tracing::debug!(component = "snap_autostart", event = "registry_query_metadata", operation_id = %request_id, request_id = %request_id, attempt = 1, status = code, value_type = ty, size, "注册表值元数据");
     if code == ERROR_FILE_NOT_FOUND {
         tracing::debug!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, outcome = "absent", elapsed_ms = started.elapsed().as_millis() as u64);
-        // SAFETY: key 由上文打开，本分支关闭后不再使用。
-        unsafe { RegCloseKey(key) };
         return Ok(StoredAutostartValue::Absent);
     }
     if code != ERROR_SUCCESS {
         tracing::warn!(component = "snap_autostart", event = "registry_read_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, elapsed_ms = started.elapsed().as_millis() as u64);
-        // SAFETY: 同上，key 仅在此关闭一次。
-        unsafe { RegCloseKey(key) };
         return Err("开机启动项类型无效".into());
     }
     if ty != REG_SZ || size > 32768 {
         tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "metadata", status = code, outcome = "invalid", value_type = ty, size, elapsed_ms = started.elapsed().as_millis() as u64);
         // O-15：已存在但类型/大小无效的值只报告损坏，读取不改写，
         // 也不阻止托盘与热键启动；真实注册表查询失败仍由上方报错。
-        // SAFETY: key 由上文打开，本分支关闭后不再使用。
-        unsafe { RegCloseKey(key) };
         return Ok(StoredAutostartValue::Corrupt);
     }
     let mut data = vec![0u8; size as usize];
-    // SAFETY: data 按首查大小分配；写回的 size 不超过分配长度，仍以字节为单位。
-    let status = unsafe {
-        RegQueryValueExW(
-            key,
-            name.as_ptr(),
-            std::ptr::null_mut(),
-            &raw mut ty,
-            data.as_mut_ptr(),
-            &raw mut size,
-        )
-    };
-    // SAFETY: 第二次查询结束（无论成败）即关闭 key，与原实现一致。
-    unsafe { RegCloseKey(key) };
+    let (status, kind, size) = registry.query(&key, Some(&mut data));
+    drop(key);
     if status != ERROR_SUCCESS {
         tracing::warn!(component = "snap_autostart", event = "registry_read_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, elapsed_ms = started.elapsed().as_millis() as u64);
         return Err("无法读取当前用户开机启动项".into());
+    }
+    // 原值可能在两次查询之间被替换，不能把其他类型的字节当作启动命令。
+    if kind != REG_SZ {
+        tracing::info!(component = "snap_autostart", event = "registry_read_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "data", status, outcome = "invalid", value_type = kind, size, elapsed_ms = started.elapsed().as_millis() as u64);
+        return Ok(StoredAutostartValue::Corrupt);
     }
     let units = data
         .as_chunks::<2>()
@@ -232,24 +306,57 @@ pub(super) fn read_autostart_value(registry_path: &str) -> Result<StoredAutostar
     Ok(StoredAutostartValue::Command(command))
 }
 pub(super) fn set_autostart(enabled: bool) -> Result<(), String> {
-    set_autostart_value(&autostart_registry_path()?, enabled)
+    set_at_path(autostart_registry_path, set_autostart_value, enabled)
+}
+
+fn set_at_path(
+    path: impl FnOnce() -> Result<String, String>,
+    set: impl FnOnce(&str, bool) -> Result<(), String>,
+    enabled: bool,
+) -> Result<(), String> {
+    set(&path()?, enabled)
 }
 
 pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|_| "无法定位截图服务程序".to_string())?;
-    let previous = registry_value(registry_path, &exe)?;
+    update_for_exe(
+        &SYSTEM_REGISTRY,
+        registry_path,
+        std::env::current_exe(),
+        enabled,
+    )
+}
+
+fn update_for_exe(
+    registry: &impl Registry,
+    registry_path: &str,
+    executable: std::io::Result<PathBuf>,
+    enabled: bool,
+) -> Result<(), String> {
+    let exe = executable.map_err(|_| "无法定位截图服务程序".to_string())?;
+    update_value(registry, registry_path, &exe, enabled)
+}
+
+fn update_value(
+    registry: &impl Registry,
+    registry_path: &str,
+    exe: &Path,
+    enabled: bool,
+) -> Result<(), String> {
+    let previous = registry_value(registry, registry_path, exe)?;
     if previous == AutostartValue::Other {
         return Err("其他副本或程序已占用登录启动项；请先在原副本关闭登录启动".into());
     }
-    if enabled {
-        // 仅在用户主动开启自启时解除 Windows 对同一名称的禁用状态。
+    let clear_approval = if enabled {
         match previous {
             AutostartValue::Current => return Ok(()),
-            AutostartValue::SystemDisabled => return clear_system_approval(registry_path),
-            _ if is_system_disabled(registry_path)? => clear_system_approval(registry_path)?,
-            _ => {}
+            AutostartValue::SystemDisabled => {
+                return clear_system_approval(registry, registry_path)
+            }
+            _ => is_system_disabled(registry, registry_path)?,
         }
-    }
+    } else {
+        false
+    };
     let request_id = crate::logging::new_operation_id();
     let started = std::time::Instant::now();
     tracing::info!(component = "snap_autostart", event = "registry_update_started", operation_id = %request_id, request_id = %request_id, attempt = 1, root = "HKCU", subkey = registry_path, value_name = VALUE, view = "default", enabled, "更新开机启动项");
@@ -264,60 +371,40 @@ pub(super) fn set_autostart_value(registry_path: &str, enabled: bool) -> Result<
     } else {
         None
     };
-    let mut key: HKEY = std::ptr::null_mut();
-    let path = protocol::wide(registry_path);
-    let name = protocol::wide(VALUE);
     // Windows Run 项仅修改本功能的值，不动其他应用。
-    // SAFETY: HKCU 预定义键与 NUL 结尾宽字符串；key 出参指向本栈变量，由本函数关闭。
-    let open_status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            std::ptr::null_mut(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            std::ptr::null(),
-            &raw mut key,
-            std::ptr::null_mut(),
-        )
-    };
-    if open_status != ERROR_SUCCESS {
+    let key = registry.create(registry_path).map_err(|open_status| {
         tracing::warn!(component = "snap_autostart", event = "registry_update_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "open", status = open_status, elapsed_ms = started.elapsed().as_millis() as u64, "注册表打开失败");
-        return Err("无法打开当前用户开机启动项".into());
-    }
+        "无法打开当前用户开机启动项".to_owned()
+    })?;
     let status = if let Some((bytes, length)) = value.as_ref() {
-        // SAFETY: key 为刚创建/打开的句柄；bytes 为 NUL 结尾宽字符串数据，长度按字节计。
-        unsafe {
-            RegSetValueExW(
-                key,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                bytes.as_ptr().cast(),
-                *length,
-            )
-        }
+        registry.set(&key, bytes, *length)
     } else {
-        // SAFETY: key 有效；删除本功能条目，返回 2（值不存在）按成功处理。
-        let code = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+        let code = registry.delete(&key);
         if code == ERROR_FILE_NOT_FOUND {
             ERROR_SUCCESS
         } else {
             code
         }
     };
-    // SAFETY: 写入/删除已完成，key 关闭后不再使用。
-    unsafe { RegCloseKey(key) };
+    drop(key);
     if status != ERROR_SUCCESS {
         tracing::warn!(component = "snap_autostart", event = "registry_update_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = if enabled { "write" } else { "delete" }, status, enabled, elapsed_ms = started.elapsed().as_millis() as u64, "注册表更新失败");
         return Err("开机启动设置更新失败".into());
+    }
+    // 先保存有效命令，再解除禁用。写入失败须保留 Windows 的禁用状态；
+    // 解除失败则有效命令仍然禁用，用户重试时只需解除禁用。
+    if clear_approval {
+        clear_system_approval(registry, registry_path)?;
     }
     tracing::info!(component = "snap_autostart", event = "registry_update_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = if enabled { "write" } else { "delete" }, status, enabled, verified = false, elapsed_ms = started.elapsed().as_millis() as u64, "注册表更新已返回，未验证生效");
     Ok(())
 }
 pub(super) fn autostart_enabled() -> bool {
-    matches!(autostart_value(), Ok(AutostartValue::Current))
+    enabled_state(autostart_value())
+}
+
+fn enabled_state(value: Result<AutostartValue, String>) -> bool {
+    matches!(value, Ok(AutostartValue::Current))
 }
 
 /// 开机启动 Run 值的归类（S8-05）：只认「命令行可解析且属于本服务」的值。
@@ -378,19 +465,650 @@ pub(super) fn classify_autostart(raw: Option<&str>, current_exe: &Path) -> Autos
 }
 
 pub(super) fn autostart_value() -> Result<AutostartValue, String> {
-    let current = std::env::current_exe().map_err(|_| "无法定位截图服务程序".to_string())?;
-    registry_value(&autostart_registry_path()?, &current)
+    autostart_value_for(
+        &SYSTEM_REGISTRY,
+        std::env::current_exe(),
+        autostart_registry_path,
+    )
 }
 
-fn registry_value(registry_path: &str, current: &Path) -> Result<AutostartValue, String> {
-    let state = match read_autostart_value(registry_path)? {
+fn autostart_value_for(
+    registry: &impl Registry,
+    executable: std::io::Result<PathBuf>,
+    path: impl FnOnce() -> Result<String, String>,
+) -> Result<AutostartValue, String> {
+    let current = executable.map_err(|_| "无法定位截图服务程序".to_string())?;
+    registry_value(registry, &path()?, &current)
+}
+
+fn registry_value(
+    registry: &impl Registry,
+    registry_path: &str,
+    current: &Path,
+) -> Result<AutostartValue, String> {
+    let state = match read_autostart_value(registry, registry_path)? {
         StoredAutostartValue::Absent => AutostartValue::Absent,
         StoredAutostartValue::Corrupt => AutostartValue::Corrupt,
         StoredAutostartValue::Command(command) => classify_autostart(Some(&command), current),
     };
-    if state == AutostartValue::Current && is_system_disabled(registry_path)? {
+    if state == AutostartValue::Current && is_system_disabled(registry, registry_path)? {
         Ok(AutostartValue::SystemDisabled)
     } else {
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    const EXE: &str = r"C:\Program Files\秒启\snap-ocr-worker.exe";
+    const FAILED: u32 = 5;
+    type Values = HashMap<String, Option<(u32, Vec<u8>)>>;
+
+    thread_local! {
+        static SIM_REGISTRY: MemoryRegistry = MemoryRegistry::default();
+        static OPEN_KEYS: RefCell<HashMap<HKEY, OpenKeyData>> = RefCell::new(HashMap::new());
+        static NEXT_KEY: Cell<usize> = const { Cell::new(1) };
+        static DENY_CREATE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[derive(Clone)]
+    struct OpenKeyData {
+        path: String,
+        rights: u32,
+    }
+
+    // 安全契约：测试注册表与生产使用同一 NUL 终止的宽字符串边界。
+    unsafe fn read_wide(ptr: *const u16) -> String {
+        let mut len = 0;
+        // SAFETY: 调用者提供活跃且 NUL 终止的宽字符串。
+        while unsafe { *ptr.wrapping_add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: len 不包含终止符，区域仍在同一个宽字符串内。
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+
+    fn issue_key(path: String, rights: u32) -> HKEY {
+        let token = NEXT_KEY.with(|next| {
+            let id = next.get();
+            next.set(id + 1);
+            std::ptr::without_provenance_mut(id)
+        });
+        OPEN_KEYS.with(|keys| {
+            let _ = keys
+                .borrow_mut()
+                .insert(token, OpenKeyData { path, rights });
+        });
+        token
+    }
+
+    unsafe extern "system" fn open_key(
+        root: HKEY,
+        path: *const u16,
+        _: u32,
+        rights: u32,
+        out: *mut HKEY,
+    ) -> u32 {
+        if root != HKEY_CURRENT_USER {
+            return FAILED;
+        }
+        // SAFETY: open 接收活跃的 NUL 结尾路径。
+        let path = unsafe { read_wide(path) };
+        match SIM_REGISTRY.with(|registry| registry.open(&path, rights)) {
+            Ok(path) => {
+                // SAFETY: out 指向调用者的 HKEY 栈变量。
+                unsafe { out.write(issue_key(path, rights)) };
+                ERROR_SUCCESS
+            }
+            Err(error) => error,
+        }
+    }
+
+    unsafe extern "system" fn create_key(
+        root: HKEY,
+        path: *const u16,
+        _: u32,
+        _: *const u16,
+        _: u32,
+        rights: u32,
+        _: *const SECURITY_ATTRIBUTES,
+        out: *mut HKEY,
+        _: *mut u32,
+    ) -> u32 {
+        if root != HKEY_CURRENT_USER || DENY_CREATE.with(Cell::get) {
+            return FAILED;
+        }
+        // SAFETY: create 接收活跃的 NUL 结尾路径。
+        let path = unsafe { read_wide(path) };
+        match SIM_REGISTRY.with(|registry| registry.create(&path)) {
+            Ok(path) => {
+                // SAFETY: out 指向调用者的 HKEY 栈变量。
+                unsafe { out.write(issue_key(path, rights)) };
+                ERROR_SUCCESS
+            }
+            Err(error) => error,
+        }
+    }
+
+    unsafe extern "system" fn query_value(
+        key: HKEY,
+        name: *const u16,
+        _: *const u32,
+        kind: *mut u32,
+        target: *mut u8,
+        size: *mut u32,
+    ) -> u32 {
+        let Some(key) = OPEN_KEYS.with(|keys| keys.borrow().get(&key).cloned()) else {
+            return FAILED;
+        };
+        // SAFETY: query 始终传递活跃的 NUL 结尾值名。
+        if key.rights & KEY_QUERY_VALUE == 0 || unsafe { read_wide(name) } != VALUE {
+            return FAILED;
+        }
+        let target = (!target.is_null()).then(|| {
+            // SAFETY: size 是可写缓冲实际容量，且 target 非空。
+            let capacity = unsafe { size.read() } as usize;
+            // SAFETY: 调用者在查询期间独占整个缓冲。
+            unsafe { std::slice::from_raw_parts_mut(target, capacity) }
+        });
+        let (status, value_type, bytes) =
+            SIM_REGISTRY.with(|registry| registry.query(&key.path, target));
+        // SAFETY: kind、size 都指向调用者的栈变量。
+        unsafe { kind.write(value_type) };
+        // SAFETY: 同上；数据查询在本次写入前已完成。
+        unsafe { size.write(bytes) };
+        status
+    }
+
+    unsafe extern "system" fn write_value(
+        key: HKEY,
+        name: *const u16,
+        _: u32,
+        kind: u32,
+        data: *const u8,
+        size: u32,
+    ) -> u32 {
+        let Some(key) = OPEN_KEYS.with(|keys| keys.borrow().get(&key).cloned()) else {
+            return FAILED;
+        };
+        // SAFETY: 值名为活跃的 NUL 结尾宽字符串。
+        if key.rights & KEY_SET_VALUE == 0 || unsafe { read_wide(name) } != VALUE {
+            return FAILED;
+        }
+        // SAFETY: data 为本次写入提供 size 字节的存活数据。
+        let data = unsafe { std::slice::from_raw_parts(data, size as usize) };
+        SIM_REGISTRY.with(|registry| registry.put(&key.path, kind, data.to_vec()));
+        ERROR_SUCCESS
+    }
+
+    unsafe extern "system" fn delete_value(key: HKEY, name: *const u16) -> u32 {
+        let Some(key) = OPEN_KEYS.with(|keys| keys.borrow().get(&key).cloned()) else {
+            return FAILED;
+        };
+        // SAFETY: 值名为活跃的 NUL 结尾宽字符串。
+        if key.rights & KEY_SET_VALUE == 0 || unsafe { read_wide(name) } != VALUE {
+            return FAILED;
+        }
+        SIM_REGISTRY.with(|registry| registry.delete(&key.path))
+    }
+
+    unsafe extern "system" fn close_key(key: HKEY) -> u32 {
+        OPEN_KEYS.with(|keys| {
+            if keys.borrow_mut().remove(&key).is_some() {
+                ERROR_SUCCESS
+            } else {
+                FAILED
+            }
+        })
+    }
+
+    const REGISTRY: RegistryApi = RegistryApi {
+        open: open_key,
+        create: create_key,
+        query: query_value,
+        set: write_value,
+        delete: delete_value,
+        close: close_key,
+    };
+
+    #[derive(Default)]
+    struct MemoryRegistry {
+        values: RefCell<Values>,
+        open_failure: Option<u32>,
+        metadata_failure: Option<u32>,
+        data_failure: Option<u32>,
+        data_kind_after_metadata: Option<u32>,
+        create_failure: Option<u32>,
+        write_failure: Option<u32>,
+        delete_failure: Option<u32>,
+    }
+
+    impl MemoryRegistry {
+        fn put(&self, path: &str, kind: u32, bytes: Vec<u8>) {
+            let _ = self
+                .values
+                .borrow_mut()
+                .insert(path.into(), Some((kind, bytes)));
+        }
+
+        fn run_command(&self, command: &str) {
+            self.put(
+                RUN_KEY,
+                REG_SZ,
+                protocol::wide(command)
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            );
+        }
+
+        fn approve(&self, state: u8) {
+            let mut data = vec![0; 12];
+            data[0] = state;
+            self.put(APPROVAL_KEY, REG_BINARY, data);
+        }
+
+        fn value(&self) -> Result<AutostartValue, String> {
+            registry_value(self, RUN_KEY, Path::new(EXE))
+        }
+
+        fn update(&self, enable: bool) -> Result<(), String> {
+            update_value(self, RUN_KEY, Path::new(EXE), enable)
+        }
+    }
+
+    impl Registry for MemoryRegistry {
+        type Key = String;
+
+        fn open(&self, path: &str, _: u32) -> Result<Self::Key, u32> {
+            if let Some(status) = self.open_failure {
+                return Err(status);
+            }
+            self.values
+                .borrow()
+                .contains_key(path)
+                .then(|| path.into())
+                .ok_or(ERROR_FILE_NOT_FOUND)
+        }
+
+        fn create(&self, path: &str) -> Result<Self::Key, u32> {
+            if let Some(status) = self.create_failure {
+                return Err(status);
+            }
+            self.values.borrow_mut().entry(path.into()).or_default();
+            Ok(path.into())
+        }
+
+        fn query(&self, key: &Self::Key, data: Option<&mut [u8]>) -> (u32, u32, u32) {
+            let failure = if data.is_some() {
+                self.data_failure
+            } else {
+                self.metadata_failure
+            };
+            if let Some(status) = failure {
+                return (status, 0, 0);
+            }
+            let entries = self.values.borrow();
+            let Some((kind, bytes)) = entries[key].as_ref() else {
+                return (ERROR_FILE_NOT_FOUND, 0, 0);
+            };
+            let size = bytes.len() as u32;
+            if let Some(target) = data {
+                if target.len() < bytes.len() {
+                    return (ERROR_MORE_DATA, *kind, size);
+                }
+                target[..bytes.len()].copy_from_slice(bytes);
+                return (
+                    ERROR_SUCCESS,
+                    self.data_kind_after_metadata.unwrap_or(*kind),
+                    size,
+                );
+            }
+            (ERROR_SUCCESS, *kind, size)
+        }
+
+        fn set(&self, key: &Self::Key, value: &[u16], length: u32) -> u32 {
+            if let Some(status) = self.write_failure {
+                return status;
+            }
+            let mut bytes: Vec<_> = value.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+            bytes.truncate(length as usize);
+            self.put(key, REG_SZ, bytes);
+            ERROR_SUCCESS
+        }
+
+        fn delete(&self, key: &Self::Key) -> u32 {
+            if let Some(status) = self.delete_failure {
+                return status;
+            }
+            if self
+                .values
+                .borrow_mut()
+                .get_mut(key)
+                .and_then(Option::take)
+                .is_some()
+            {
+                ERROR_SUCCESS
+            } else {
+                ERROR_FILE_NOT_FOUND
+            }
+        }
+    }
+
+    #[test]
+    fn isolation_uses_its_own_run_entries_and_rejects_bad_configuration_before_writing() {
+        let path = |root: &'static str| registry_path_for(true, || Some(root.into()));
+        let update = |root, enabled| {
+            set_at_path(
+                || path(root),
+                |path, enabled| update_for_exe(&REGISTRY, path, Ok(EXE.into()), enabled),
+                enabled,
+            )
+        };
+        let status = |root| autostart_value_for(&REGISTRY, Ok(EXE.into()), || path(root));
+
+        assert_eq!(update(r"C:\test-assets\ocr-a", true), Ok(()));
+        assert_eq!(status(r"C:\test-assets\ocr-a"), Ok(AutostartValue::Current));
+        assert_eq!(status(r"C:\test-assets\ocr-b"), Ok(AutostartValue::Absent));
+        assert!(update(r"relative\assets", true)
+            .unwrap_err()
+            .contains("绝对路径"));
+        assert!(status(r"relative\assets").unwrap_err().contains("绝对路径"));
+        assert_eq!(
+            autostart_value_for(&REGISTRY, Ok(EXE.into()), || registry_path_for(
+                false,
+                || Some("relative".into())
+            )),
+            Ok(AutostartValue::Absent),
+            "隔离配置不能改写日常登录启动项"
+        );
+        assert_eq!(update(r"C:\test-assets\ocr-a", false), Ok(()));
+        assert_eq!(status(r"C:\test-assets\ocr-a"), Ok(AutostartValue::Absent));
+    }
+
+    #[test]
+    fn disabled_or_unwritable_login_startup_never_appears_enabled() {
+        let path = || Ok(RUN_KEY.into());
+        DENY_CREATE.with(|deny| deny.set(true));
+        assert_eq!(
+            set_at_path(
+                path,
+                |path, enabled| update_for_exe(&REGISTRY, path, Ok(EXE.into()), enabled),
+                true
+            ),
+            Err("无法打开当前用户开机启动项".into())
+        );
+        assert!(SIM_REGISTRY.with(|registry| registry.values.borrow().is_empty()));
+        let missing =
+            autostart_value_for(&REGISTRY, Err(std::io::ErrorKind::NotFound.into()), path);
+        assert_eq!(missing.as_ref().unwrap_err(), "无法定位截图服务程序");
+        assert!(!enabled_state(missing));
+    }
+
+    #[test]
+    fn run_entry_and_approval_survive_native_encoding_and_handle_lifetimes() {
+        let run_state = || registry_value(&REGISTRY, RUN_KEY, Path::new(EXE));
+        let update = |enable| update_for_exe(&REGISTRY, RUN_KEY, Ok(EXE.into()), enable);
+        assert!(!enabled_state(run_state()));
+        assert_eq!(update(true), Ok(()));
+        assert!(enabled_state(run_state()));
+        assert_eq!(
+            read_autostart_value(&REGISTRY, RUN_KEY),
+            Ok(StoredAutostartValue::Command(format!(
+                "\"{EXE}\" --service--autostart"
+            )))
+        );
+        SIM_REGISTRY.with(|registry| registry.approve(3));
+        assert!(!enabled_state(run_state()));
+        assert_eq!(update(true), Ok(()));
+        assert!(enabled_state(run_state()));
+        assert_eq!(update(false), Ok(()));
+        assert_eq!(run_state(), Ok(AutostartValue::Absent));
+        OPEN_KEYS.with(|open| assert!(open.borrow().is_empty(), "不能泄漏注册表访问句柄"));
+    }
+
+    #[test]
+    fn missing_executable_never_creates_or_removes_startup_entry() {
+        SIM_REGISTRY
+            .with(|registry| registry.run_command(&format!("\"{EXE}\" --service--autostart")));
+        for enable in [true, false] {
+            assert_eq!(
+                update_for_exe(
+                    &REGISTRY,
+                    RUN_KEY,
+                    Err(std::io::ErrorKind::NotFound.into()),
+                    enable
+                ),
+                Err("无法定位截图服务程序".into())
+            );
+        }
+        assert!(enabled_state(registry_value(
+            &REGISTRY,
+            RUN_KEY,
+            Path::new(EXE)
+        )));
+        OPEN_KEYS.with(|open| assert!(open.borrow().is_empty()));
+    }
+
+    #[test]
+    fn enabling_and_disabling_round_trips_unicode_path_and_clears_windows_veto() {
+        let registry = MemoryRegistry::default();
+        assert_eq!(registry.value(), Ok(AutostartValue::Absent));
+        registry.approve(7);
+        assert_eq!(registry.update(true), Ok(()));
+        assert_eq!(registry.value(), Ok(AutostartValue::Current));
+
+        for state in [2, 6] {
+            registry.approve(state);
+            assert_eq!(registry.value(), Ok(AutostartValue::Current));
+        }
+        for state in [3, 7] {
+            registry.approve(state);
+            assert_eq!(registry.value(), Ok(AutostartValue::SystemDisabled));
+            assert_eq!(registry.update(true), Ok(()));
+            assert_eq!(registry.value(), Ok(AutostartValue::Current));
+        }
+        assert_eq!(registry.update(true), Ok(()));
+        assert_eq!(registry.update(false), Ok(()));
+        assert_eq!(registry.update(false), Ok(()));
+        assert_eq!(registry.value(), Ok(AutostartValue::Absent));
+    }
+
+    #[test]
+    fn failed_enable_keeps_windows_veto_until_a_retry_can_finish() {
+        let mut registry = MemoryRegistry {
+            write_failure: Some(FAILED),
+            ..MemoryRegistry::default()
+        };
+        registry.run_command("原启动命令已损坏");
+        registry.approve(7);
+        assert_eq!(registry.update(true), Err("开机启动设置更新失败".into()));
+        assert_eq!(
+            read_autostart_value(&registry, RUN_KEY),
+            Ok(StoredAutostartValue::Command("原启动命令已损坏".into()))
+        );
+        assert_eq!(is_system_disabled(&registry, RUN_KEY), Ok(true));
+
+        registry.write_failure = None;
+        registry.delete_failure = Some(FAILED);
+        assert_eq!(
+            registry.update(true),
+            Err("无法重新启用 Windows 登录启动".into())
+        );
+        assert_eq!(registry.value(), Ok(AutostartValue::SystemDisabled));
+
+        registry.delete_failure = None;
+        registry.write_failure = Some(FAILED);
+        assert_eq!(registry.update(true), Ok(()));
+        assert_eq!(registry.value(), Ok(AutostartValue::Current));
+    }
+
+    #[test]
+    fn other_installation_is_never_replaced_but_damaged_entries_can_be_removed() {
+        let registry = MemoryRegistry::default();
+        let other = r#""C:\other\worker.exe" --service--autostart"#;
+        registry.run_command(other);
+        for enable in [true, false] {
+            assert!(registry.update(enable).unwrap_err().contains("其他副本"));
+            assert_eq!(
+                read_autostart_value(&registry, RUN_KEY),
+                Ok(StoredAutostartValue::Command(other.into()))
+            );
+        }
+        registry.run_command("损坏启动命令");
+        assert_eq!(registry.value(), Ok(AutostartValue::Corrupt));
+        assert_eq!(registry.update(false), Ok(()));
+        assert_eq!(registry.value(), Ok(AutostartValue::Absent));
+        for (kind, size) in [(REG_BINARY, 12), (REG_SZ, 32769)] {
+            registry.put(RUN_KEY, kind, vec![0; size]);
+            assert_eq!(registry.value(), Ok(AutostartValue::Corrupt));
+        }
+    }
+
+    #[test]
+    fn unrecognized_windows_approval_cannot_report_autostart_as_on() {
+        let registry = MemoryRegistry::default();
+        assert_eq!(registry.update(true), Ok(()));
+        for (kind, size, state) in [
+            (REG_BINARY, 12, 9),
+            (REG_SZ, 12, 2),
+            (REG_BINARY, 11, 2),
+            (REG_BINARY, 13, 2),
+        ] {
+            registry.put(APPROVAL_KEY, kind, vec![state; size]);
+            assert!(registry.value().unwrap_err().contains("无法识别"));
+            assert!(registry.update(true).unwrap_err().contains("无法识别"));
+        }
+    }
+
+    #[test]
+    fn denied_startup_approval_read_is_not_treated_as_missing_approval() {
+        let registry = MemoryRegistry {
+            open_failure: Some(FAILED),
+            ..MemoryRegistry::default()
+        };
+        assert_eq!(
+            is_system_disabled(&registry, RUN_KEY),
+            Err("无法读取 Windows 登录启动状态".into())
+        );
+        let registry = MemoryRegistry {
+            data_failure: Some(FAILED),
+            ..MemoryRegistry::default()
+        };
+        registry.approve(7);
+        assert_eq!(
+            is_system_disabled(&registry, RUN_KEY),
+            Err("无法读取 Windows 登录启动状态".into())
+        );
+        assert_eq!(
+            clear_system_approval(&registry, r"Software\JchTools\Tests\Missing"),
+            Ok(()),
+            "Windows 已删除批准项时，重新开启仍应成功"
+        );
+    }
+
+    #[test]
+    fn live_registry_change_preserves_other_command_and_reports_owned_write() {
+        let (_, trace) = crate::service::tray::observed_trace::observe(|| {
+            let registry = MemoryRegistry::default();
+            let foreign = r#""C:\old-install\worker.exe" --service--autostart"#;
+            registry.run_command(foreign);
+            assert_eq!(registry.value(), Ok(AutostartValue::Other));
+            assert!(registry.update(false).unwrap_err().contains("其他副本"));
+            assert_eq!(
+                read_autostart_value(&registry, RUN_KEY),
+                Ok(StoredAutostartValue::Command(foreign.into()))
+            );
+            registry.run_command("invalid command");
+            assert_eq!(registry.update(true), Ok(()));
+            assert_eq!(registry.value(), Ok(AutostartValue::Current));
+        });
+
+        let read = trace
+            .iter()
+            .find(|entry| {
+                entry.field("event") == Some("registry_read_completed")
+                    && entry.field("path") == Some(r"C:\old-install\worker.exe")
+            })
+            .unwrap();
+        assert_eq!(read.field("outcome"), Some("success"));
+        assert!(trace.iter().any(
+            |entry| entry.field("event") == Some("registry_read_completed")
+                && entry.field("stage") == Some("data")
+                && entry.field("outcome") == Some("invalid")
+        ));
+        let updates: Vec<_> = trace
+            .iter()
+            .filter(|entry| entry.field("event") == Some("registry_update_completed"))
+            .collect();
+        assert_eq!(updates.len(), 1, "不能改写其他安装的启动项");
+        assert_eq!(updates[0].field("stage"), Some("write"));
+        assert_eq!(updates[0].field("verified"), Some("false"));
+    }
+
+    #[test]
+    fn run_value_replaced_by_binary_during_read_is_not_a_working_login_command() {
+        let registry = MemoryRegistry {
+            data_kind_after_metadata: Some(REG_BINARY),
+            ..MemoryRegistry::default()
+        };
+        registry.run_command(&format!("\"{EXE}\" --service--autostart"));
+        assert_eq!(registry.value(), Ok(AutostartValue::Corrupt));
+        assert!(
+            !enabled_state(registry.value()),
+            "二次查询已不是 REG_SZ，不能显示登录启动已启用"
+        );
+    }
+
+    #[test]
+    fn registry_failures_are_not_misreported_as_absent_or_success() {
+        let registry = MemoryRegistry {
+            open_failure: Some(FAILED),
+            ..MemoryRegistry::default()
+        };
+        assert_eq!(registry.value().unwrap_err(), "无法读取当前用户开机启动项");
+        let registry = MemoryRegistry {
+            metadata_failure: Some(FAILED),
+            ..MemoryRegistry::default()
+        };
+        registry.run_command("损坏");
+        assert_eq!(registry.value().unwrap_err(), "开机启动项类型无效");
+        let registry = MemoryRegistry {
+            data_failure: Some(ERROR_MORE_DATA),
+            ..MemoryRegistry::default()
+        };
+        registry.run_command("并发修改");
+        assert_eq!(registry.value().unwrap_err(), "无法读取当前用户开机启动项");
+
+        let registry = MemoryRegistry {
+            create_failure: Some(FAILED),
+            ..MemoryRegistry::default()
+        };
+        assert_eq!(
+            registry.update(true).unwrap_err(),
+            "无法打开当前用户开机启动项"
+        );
+        let registry = MemoryRegistry {
+            write_failure: Some(FAILED),
+            delete_failure: Some(FAILED),
+            ..MemoryRegistry::default()
+        };
+        assert_eq!(registry.update(true).unwrap_err(), "开机启动设置更新失败");
+        registry.run_command("无法删除");
+        assert_eq!(registry.update(false).unwrap_err(), "开机启动设置更新失败");
+        assert_eq!(registry.value(), Ok(AutostartValue::Corrupt));
+        registry.run_command(&format!("\"{EXE}\" --service--autostart"));
+        registry.approve(3);
+        assert_eq!(
+            registry.update(true).unwrap_err(),
+            "无法重新启用 Windows 登录启动"
+        );
+        assert_eq!(registry.value(), Ok(AutostartValue::SystemDisabled));
     }
 }

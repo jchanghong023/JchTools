@@ -474,7 +474,7 @@ pub(crate) fn begin(t: &mut Task, at: i64) -> bool {
     true
 }
 
-fn run(id: &str) -> Result<bool> {
+fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool> {
     let mut session: Option<(String, Client)> = None;
     let reader = store::connect()?;
     loop {
@@ -537,7 +537,7 @@ fn run(id: &str) -> Result<bool> {
                     continue;
                 }
             };
-            match api::open(name, password) {
+            match open(name, password) {
                 Ok(client) => session = Some((epoch.clone(), client)),
                 Err(e) => {
                     change(id, |t| {
@@ -590,6 +590,10 @@ fn run(id: &str) -> Result<bool> {
 fn maintenance() -> Result<()> {
     let task = store::read(&store::connect()?)?;
     let folder = std::env::current_dir().map_err(|_| "无法定位安装目录")?;
+    maintenance_at(&task, &folder)
+}
+
+fn maintenance_at(task: &Task, folder: &std::path::Path) -> Result<()> {
     if !task.phase.active() {
         return Ok(());
     }
@@ -615,6 +619,16 @@ fn maintenance() -> Result<()> {
 }
 
 pub fn service(argument: Option<&str>) -> Result<()> {
+    #[cfg(windows)]
+    return serve(argument, |id| {
+        let task_id = id.to_owned();
+        app_exit::listen_module(move |phase| exit_request(phase, &task_id, store::connect))
+    });
+    #[cfg(not(windows))]
+    return serve(argument, |_| Ok(()));
+}
+
+fn serve<T>(argument: Option<&str>, listen: impl FnOnce(&str) -> Result<T>) -> Result<()> {
     if argument == Some("--stop") {
         return maintenance();
     }
@@ -631,11 +645,7 @@ pub fn service(argument: Option<&str>) -> Result<()> {
         }
         sleep(Duration::from_millis(50));
     };
-    #[cfg(windows)]
-    let _lifetime = {
-        let task_id = id.to_owned();
-        app_exit::listen_module(move |phase| exit_request(phase, &task_id, store::connect))?
-    };
+    let _lifetime = listen(id)?;
     change(id, |t| {
         if t.launched == 0 || !t.phase.active() {
             return Err("任务已结束".into());
@@ -644,7 +654,7 @@ pub fn service(argument: Option<&str>) -> Result<()> {
         Ok(())
     })?;
     let success = loop {
-        match run(id) {
+        match run(id, api::open) {
             Ok(success) => break success,
             Err(reason) if reason == store::DB => {
                 tracing::error!(
@@ -667,12 +677,17 @@ pub fn service(argument: Option<&str>) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "tests/worker_lifecycle.rs"]
+mod lifecycle_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     // MB-01/MB-06：凭据不可读取时保留任务等待原账号恢复，不反复发起新一轮。
     #[test]
     fn mb06_unavailable_saved_credentials_wait_for_account() -> Result<()> {
+        store::reset_for_test()?;
         let at = 1_893_600_000_000;
         crate::tests::CLOCK.set(Some(at));
         store::modify(|db, t| {
@@ -708,7 +723,7 @@ mod tests {
              END;",
         )
         .map_err(|e| e.to_string())?;
-        assert!(!run("booking")?);
+        assert!(!run("booking", |_, _| panic!("缺少凭据时不得打开会话"))?);
         let stopped = store::read(&db)?;
         assert_eq!(stopped.phase, Phase::Stopped);
         assert_eq!(stopped.rounds, 1);
@@ -820,6 +835,308 @@ mod tests {
         settle(&mut t, &key, &Ok(Booking::Success))?;
         assert_eq!(t.phase, Phase::Success);
         assert!(settle(&mut t, &key, &Ok(Booking::Success)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn settle_all_decisions() -> Result<()> {
+        crate::tests::CLOCK.set(Some(1_893_481_200_000));
+        let room = Room {
+            id: 17.into(),
+            name: "A".into(),
+            capacity: 10,
+            advance: None,
+            limit: None,
+        };
+        let mut marked = Task {
+            phase: Phase::Running,
+            start: 1_893_481_200_000 + 3_600_000,
+            ..Task::default()
+        };
+        let key = mark(&mut marked, &room)?;
+        assert_eq!(marked.room_id, "17");
+        assert_eq!(marked.room, "A (17)");
+        assert_eq!(marked.message, "正在预约");
+        assert_eq!(marked.next, 0);
+        assert!(uuid::Uuid::parse_str(&key).is_ok());
+        assert!(mark(&mut marked, &room).is_err());
+        let mut waiting = Task {
+            phase: Phase::Waiting,
+            ..Task::default()
+        };
+        assert!(mark(&mut waiting, &room).is_err());
+
+        let cases: Vec<(api::Reply<Booking>, Phase)> = vec![
+            (Ok(Booking::Success), Phase::Success),
+            (Ok(Booking::Rejected("no room".into())), Phase::Running),
+            (Ok(Booking::Refresh), Phase::Running),
+            (Ok(Booking::Limited(123)), Phase::Running),
+            (Err(Error::Auth), Phase::Running),
+            (Err(Error::Cancelled), Phase::Running),
+        ];
+        for (result, phase) in cases {
+            let mut t = Task {
+                phase: Phase::Running,
+                start: 1_893_481_200_000 + 3_600_000,
+                pending: Some("k".into()),
+                room: "A (17)".into(),
+                ..Task::default()
+            };
+            settle(&mut t, "k", &result)?;
+            assert_eq!(t.phase, phase, "{phase:?}");
+            assert_eq!(t.pending, None, "{phase:?}");
+        }
+        let mut rejected = Task {
+            phase: Phase::Running,
+            start: 1_893_481_200_000 + 3_600_000,
+            pending: Some("k".into()),
+            room: "A (17)".into(),
+            ..Task::default()
+        };
+        settle(&mut rejected, "k", &Ok(Booking::Rejected("full".into())))?;
+        assert!(rejected.logs.iter().any(|line| line.contains("full")));
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_and_failure_mapping() {
+        crate::tests::CLOCK.set(Some(1_893_481_200_000));
+        let mut idle = Task::default();
+        assert!(stopped(&mut idle));
+        assert_eq!(idle.phase, Phase::Idle);
+        let mut stopping = Task {
+            phase: Phase::Stopping,
+            pending: Some("k".into()),
+            ..Task::default()
+        };
+        assert!(stopped(&mut stopping));
+        assert_eq!(stopping.phase, Phase::Stopped);
+        assert_eq!(stopping.pending, None);
+        let mut expired = Task {
+            phase: Phase::Running,
+            start: 1_893_481_200_000,
+            ..Task::default()
+        };
+        assert!(stopped(&mut expired));
+        assert_eq!(expired.phase, Phase::Expired);
+        let mut waiting = Task {
+            phase: Phase::Waiting,
+            start: 1_893_481_200_000 + 60_000,
+            ..Task::default()
+        };
+        assert!(!stopped(&mut waiting));
+        assert_eq!(waiting.phase, Phase::Waiting);
+
+        assert!(matches!(failure(Error::Network), Outcome::Later(0)));
+        assert!(matches!(failure(Error::Rate(9)), Outcome::Later(9)));
+        assert!(matches!(failure(Error::Cancelled), Outcome::Stop));
+        for error in [
+            Error::Auth,
+            Error::Protocol,
+            Error::Redirect,
+            Error::Expired,
+            Error::PendingApproval,
+        ] {
+            assert!(
+                matches!(failure(error), Outcome::Failed(e) if e == error),
+                "{error:?}"
+            );
+        }
+        #[cfg(windows)]
+        assert!(matches!(
+            failure(Error::Certificate),
+            Outcome::Failed(Error::Certificate)
+        ));
+    }
+
+    #[test]
+    fn change_log_persist_and_wait_helpers() -> Result<()> {
+        store::reset_for_test()?;
+        crate::tests::CLOCK.set(Some(1_893_481_200_000));
+        store::modify(|_, t| {
+            *t = Task {
+                id: "job".into(),
+                phase: Phase::Running,
+                start: 1_893_481_200_000 + 3_600_000,
+                form: crate::Form {
+                    interval: 5,
+                    minutes: true,
+                    ..crate::Form::default()
+                },
+                ..Task::default()
+            };
+            Ok(())
+        })?;
+        assert_eq!(change("other", |_| Ok(())), Err("任务已更换".to_string()));
+        log("job", "hello")?;
+        assert!(store::read(&store::connect()?)?.logs[0].ends_with("hello"));
+        assert!(log("other", "nope").is_err());
+        persist("job", |t| {
+            t.message = "persisted".into();
+            Ok(())
+        })?;
+        assert_eq!(store::read(&store::connect()?)?.message, "persisted");
+        let mut called = false;
+        assert_eq!(
+            persist("other", |_| {
+                called = true;
+                Ok(())
+            }),
+            Err("任务已更换".to_string())
+        );
+        assert!(!called);
+
+        let mut t = Task {
+            start: 1_893_481_200_000 + 86_400_000,
+            form: crate::Form {
+                interval: 5,
+                minutes: true,
+                ..crate::Form::default()
+            },
+            ..Task::default()
+        };
+        wait_for_credentials(&mut t, "登录未通过");
+        assert!(t.auth_blocked);
+        assert!(t.message.contains("等待重新保存原账号凭据"));
+        schedule(&mut t, 0, "");
+        assert_eq!(t.phase, Phase::Waiting);
+        assert!(t.message.starts_with("计划提交"), "{}", t.message);
+        schedule(&mut t, 0, "重试");
+        assert!(t.message.starts_with("重试 · 计划提交"), "{}", t.message);
+        Ok(())
+    }
+
+    #[test]
+    fn may_request_wait_and_submission_ready() -> Result<()> {
+        store::reset_for_test()?;
+        let base = 1_893_481_200_000_i64;
+        crate::tests::CLOCK.set(Some(base));
+        let t = Task {
+            id: "job".into(),
+            phase: Phase::Running,
+            account: "sample".into(),
+            start: base + 3_600_000,
+            form: crate::Form {
+                interval: 5,
+                minutes: true,
+                ..crate::Form::default()
+            },
+            ..Task::default()
+        };
+        store::modify(|db, current| {
+            db.execute(
+                "UPDATE meeting_state SET account='sample',epoch='' WHERE id=1",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            *current = t.clone();
+            Ok(())
+        })?;
+        assert!(may_request(&t)?);
+        assert!(wait(&t, base + 10_000)?);
+        assert_eq!(crate::tests::CLOCK.get(), Some(base + 10_000));
+
+        crate::tests::CLOCK.set(Some(base));
+        let mut stale = t.clone();
+        stale.next = base;
+        crate::tests::CLOCK.set(Some(base + 300_000));
+        assert!(!submission_ready(&stale)?);
+        crate::tests::CLOCK.set(Some(base + 100));
+        assert!(submission_ready(&stale)?);
+
+        let mut fresh = t.clone();
+        fresh.next = 0;
+        fresh.anchor = 0;
+        crate::tests::CLOCK.set(Some(base));
+        assert!(submission_ready(&fresh)?);
+        assert_eq!(crate::tests::CLOCK.get(), Some(base + 100));
+
+        store::modify(|_, current| {
+            current.phase = Phase::Waiting;
+            Ok(())
+        })?;
+        assert!(!may_request(&t)?);
+        assert!(!wait(&t, base + 60_000)?);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_stops_on_stored_mismatch_without_requests() -> Result<()> {
+        store::reset_for_test()?;
+        let base = 1_893_481_200_000_i64;
+        crate::tests::CLOCK.set(Some(base));
+        let stored = Task {
+            id: "job".into(),
+            phase: Phase::Running,
+            account: "sample".into(),
+            start: base + 3_600_000,
+            pending: Some("dbkey".into()),
+            ..Task::default()
+        };
+        store::modify(|_, current| {
+            *current = stored.clone();
+            Ok(())
+        })?;
+        let calls = crate::tests::Calls::default();
+        let mut client = crate::tests::session(vec![], &calls);
+
+        let mut param = stored.clone();
+        param.pending = Some("other".into());
+        assert!(matches!(
+            verify(&mut client, &param, "other")?,
+            Outcome::Stop
+        ));
+
+        let mut param = stored.clone();
+        param.id = "other-task".into();
+        assert!(matches!(
+            verify(&mut client, &param, "dbkey")?,
+            Outcome::Stop
+        ));
+
+        store::modify(|_, current| {
+            current.phase = Phase::Waiting;
+            Ok(())
+        })?;
+        assert!(matches!(
+            verify(&mut client, &stored, "dbkey")?,
+            Outcome::Stop
+        ));
+        assert!(calls.borrow().is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_exit_ignores_idle_and_other_tasks() -> Result<()> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let db_path = dir.path().join("state.sqlite3");
+        let connect = || rusqlite::Connection::open(&db_path).map_err(|e| e.to_string());
+        connect()?
+            .execute_batch(include_str!("schema.sql"))
+            .map_err(|e| e.to_string())?;
+        store::transaction(&mut connect()?, |_, t| {
+            t.id = "booking".into();
+            t.phase = Phase::Idle;
+            t.next = 123;
+            Ok(())
+        })?;
+        assert_eq!(
+            exit_request(ExitPhase::Prepare, "booking", connect)?,
+            Vec::<String>::new()
+        );
+        store::transaction(&mut connect()?, |_, t| {
+            t.phase = Phase::Waiting;
+            Ok(())
+        })?;
+        assert_eq!(
+            exit_request(ExitPhase::Prepare, "other", connect)?,
+            Vec::<String>::new()
+        );
+        exit_request(ExitPhase::Stop, "other", connect)?;
+        let kept = store::read(&connect()?)?;
+        assert_eq!(kept.phase, Phase::Waiting);
+        assert_eq!(kept.next, 123);
         Ok(())
     }
 }

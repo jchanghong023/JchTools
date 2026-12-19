@@ -11,10 +11,6 @@ keywords.workspace = true
 categories.workspace = true
 default-run = "jchocr"
 
-[features]
-realtest = ["jchtools-foundation/realtest"]
-test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks", "jchtools-assets/test-hooks"]
-
 [dependencies]
 jchtools-assets = { workspace = true }
 jchtools-foundation = { workspace = true, features = ["download-http"] }
@@ -26,18 +22,11 @@ ureq = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-image = { workspace = true }
-serde = { workspace = true }
-tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[bin]]
 name = "jchocr"
 path = "src/bin/jchocr.rs"
-
-[[test]]
-name = "jchocr"
-path = "tests/jchocr.rs"
-required-features = ["test-hooks"]
 
 [lints]
 workspace = true

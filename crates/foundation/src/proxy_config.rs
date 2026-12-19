@@ -5,10 +5,27 @@ use std::{collections::BTreeSet, net::IpAddr};
 
 use crate::system_proxy::SystemProxy;
 
+#[cfg(windows)]
+use std::ptr::null_mut;
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, WIN32_ERROR},
+    System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
+        REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+    },
+    UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    },
+};
+
 /// 页面与判定关心的代理环境变量（小写口径，PM-03）。
 pub const PROXY_ENV_NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
 
+#[cfg(windows)]
 const USER_ENV_KEY: &str = "Environment";
+#[cfg(windows)]
 const MACHINE_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 
 /// 持久环境变量快照：四个代理变量在系统级与用户级的原始值（`None` 为未设置，
@@ -36,22 +53,27 @@ impl PersistedEnv {
     pub fn read() -> Self {
         #[cfg(windows)]
         {
-            let snapshot = Self {
-                machine: read_scope(true),
-                user: read_scope(false),
-            };
-            tracing::info!(
-                event = "persisted_env_loaded",
-                machine_present = present_names(&snapshot.machine),
-                user_present = present_names(&snapshot.user),
-                "已读取持久环境变量"
-            );
-            snapshot
+            Self::read_with(&WINDOWS_REGISTRY)
         }
         #[cfg(not(windows))]
         {
             Self::default()
         }
+    }
+
+    #[cfg(windows)]
+    fn read_with(registry: &RegistryApi) -> Self {
+        let snapshot = Self {
+            machine: read_scope(registry, true),
+            user: read_scope(registry, false),
+        };
+        tracing::info!(
+            event = "persisted_env_loaded",
+            machine_present = present_names(&snapshot.machine),
+            user_present = present_names(&snapshot.user),
+            "已读取持久环境变量"
+        );
+        snapshot
     }
 
     pub fn machine_value(&self, name: &str) -> Option<&str> {
@@ -78,6 +100,7 @@ impl PersistedEnv {
     }
 }
 
+#[cfg(windows)]
 fn present_names(values: &[Option<String>; 4]) -> String {
     PROXY_ENV_NAMES
         .iter()
@@ -90,42 +113,100 @@ fn present_names(values: &[Option<String>; 4]) -> String {
 /// 只写用户级环境变量（PM-04）：`Some` 写入新值，`None` 删除该项。
 /// 系统级永不写入，非代理变量名直接拒绝。非 Windows 平台返回错误。
 pub fn write_user_proxy_var(name: &str, value: Option<&str>) -> Result<(), String> {
-    let canonical = PROXY_ENV_NAMES
-        .iter()
-        .find(|candidate| candidate.eq_ignore_ascii_case(name))
-        .ok_or_else(|| format!("不是受支持的代理环境变量：{name}"))?;
     #[cfg(windows)]
     {
-        write_user_windows(canonical, value)
+        write_user_with(&WINDOWS_REGISTRY, name, value)
     }
     #[cfg(not(windows))]
     {
+        canonical_name(name)?;
         let _ = value;
         Err("持久环境变量写入仅支持 Windows".to_owned())
     }
 }
 
+fn canonical_name(name: &str) -> Result<&'static str, String> {
+    name_index(name)
+        .map(|index| PROXY_ENV_NAMES[index])
+        .ok_or_else(|| format!("不是受支持的代理环境变量：{name}"))
+}
+
 #[cfg(windows)]
-fn write_user_windows(name: &str, value: Option<&str>) -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
+struct RegistryApi {
+    open: unsafe extern "system" fn(HKEY, *const u16, u32, REG_SAM_FLAGS, *mut HKEY) -> WIN32_ERROR,
+    close: unsafe extern "system" fn(HKEY) -> WIN32_ERROR,
+    query: unsafe extern "system" fn(
+        HKEY,
+        *const u16,
+        *const u32,
+        *mut REG_VALUE_TYPE,
+        *mut u8,
+        *mut u32,
+    ) -> WIN32_ERROR,
+    set: unsafe extern "system" fn(
+        HKEY,
+        *const u16,
+        u32,
+        REG_VALUE_TYPE,
+        *const u8,
+        u32,
+    ) -> WIN32_ERROR,
+    remove: unsafe extern "system" fn(HKEY, *const u16) -> WIN32_ERROR,
+    broadcast: unsafe extern "system" fn(HWND, u32, usize, isize, u32, u32, *mut usize) -> isize,
+}
+
+#[cfg(windows)]
+const WINDOWS_REGISTRY: RegistryApi = RegistryApi {
+    open: RegOpenKeyExW,
+    close: RegCloseKey,
+    query: RegQueryValueExW,
+    set: RegSetValueExW,
+    remove: RegDeleteValueW,
+    broadcast: SendMessageTimeoutW,
+};
+
+#[cfg(windows)]
+struct RegistryKey<'a> {
+    handle: HKEY,
+    api: &'a RegistryApi,
+}
+
+#[cfg(windows)]
+impl Drop for RegistryKey<'_> {
+    fn drop(&mut self) {
+        // SAFETY: 本对象独占成功打开的句柄。
+        unsafe { (self.api.close)(self.handle) };
+    }
+}
+
+#[cfg(windows)]
+fn open_scope(
+    api: &RegistryApi,
+    machine: bool,
+    access: REG_SAM_FLAGS,
+) -> Result<RegistryKey<'_>, WIN32_ERROR> {
+    let (root, path) = if machine {
+        (HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY)
+    } else {
+        (HKEY_CURRENT_USER, USER_ENV_KEY)
     };
+    let subkey = wide_null(path);
+    let mut handle = null_mut();
+    // SAFETY: subkey 以 NUL 结尾，handle 是有效的输出地址。
+    let status = unsafe { (api.open)(root, subkey.as_ptr(), 0, access, &raw mut handle) };
+    if status == ERROR_SUCCESS {
+        Ok(RegistryKey { handle, api })
+    } else {
+        Err(status)
+    }
+}
+
+#[cfg(windows)]
+fn write_user_with(registry: &RegistryApi, name: &str, value: Option<&str>) -> Result<(), String> {
+    let name = canonical_name(name)?;
     let started = std::time::Instant::now();
-    let subkey = wide_null(USER_ENV_KEY);
     let value_name = wide_null(name);
-    let mut key = std::ptr::null_mut();
-    // SAFETY: 键名以 NUL 结尾；只以 KEY_SET_VALUE 打开当前用户 Environment 键。
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &raw mut key,
-        )
-    };
-    if status != 0 {
+    let key = open_scope(registry, false, KEY_SET_VALUE).map_err(|status| {
         tracing::warn!(
             event = "persisted_env_write_failed",
             stage = "open_user_key",
@@ -134,16 +215,19 @@ fn write_user_windows(name: &str, value: Option<&str>) -> Result<(), String> {
             elapsed_ms = crate::logging::elapsed_ms(started),
             "写入用户环境变量失败"
         );
-        return Err(format!("打开用户环境变量注册表键失败（错误码 {status}）"));
-    }
-    // SAFETY: key 由 RegOpenKeyExW 成功打开且只关闭一次；数组 buffers 在调用期间有效。
-    let status = unsafe {
-        match value {
-            Some(raw_value) => {
-                let wide = wide_null(raw_value);
-                let size = u32::try_from(wide.len() * 2).map_err(|_| "代理地址过长".to_owned())?;
-                RegSetValueExW(
-                    key,
+        format!("打开用户环境变量注册表键失败（错误码 {status}）")
+    })?;
+    let status = match value {
+        Some(raw_value) => {
+            let wide = wide_null(raw_value);
+            let size = u32::try_from(wide.len())
+                .ok()
+                .and_then(|units| units.checked_mul(2))
+                .ok_or_else(|| "代理地址过长".to_owned())?;
+            // SAFETY: 句柄有效，名称以 NUL 结尾，size 含值的 UTF-16 终止符。
+            unsafe {
+                (registry.set)(
+                    key.handle,
                     value_name.as_ptr(),
                     0,
                     REG_SZ,
@@ -151,38 +235,48 @@ fn write_user_windows(name: &str, value: Option<&str>) -> Result<(), String> {
                     size,
                 )
             }
-            None => RegDeleteValueW(key, value_name.as_ptr()),
         }
+        // SAFETY: 句柄有效，名称以 NUL 结尾。
+        None => unsafe { (registry.remove)(key.handle, value_name.as_ptr()) },
     };
-    let missing_ok = value.is_none() && status == 2; // ERROR_FILE_NOT_FOUND
-                                                     // SAFETY: 同上，句柄成功打开后只关闭一次。
-    unsafe { RegCloseKey(key) };
+    let missing_ok = value.is_none() && status == ERROR_FILE_NOT_FOUND;
+    drop(key);
     tracing::info!(
         event = "persisted_env_write_completed",
         value_name = name,
         action = if value.is_some() { "set" } else { "remove" },
-        safe_value = value.map(crate::logging::safe_endpoint),
+        safe_value = value.map(safe_proxy_log_value),
         status,
         elapsed_ms = crate::logging::elapsed_ms(started),
         "用户环境变量写入完成"
     );
-    if status != 0 && !missing_ok {
+    if status != ERROR_SUCCESS && !missing_ok {
         return Err(format!("写入用户环境变量 {name} 失败（错误码 {status}）"));
     }
-    broadcast_environment_change();
+    broadcast_environment_change(registry);
     Ok(())
 }
 
 #[cfg(windows)]
-fn broadcast_environment_change() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
-    };
-    let wide = wide_null("Environment");
+fn safe_proxy_log_value(value: &str) -> String {
+    // 畸形 userinfo 中未转义的分隔符可能让密码前缀被误判为主机。
+    if value
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once(['/', '?', '#']))
+        .is_some_and(|(_, tail)| tail.contains('@'))
+    {
+        return "[invalid_endpoint]".into();
+    }
+    crate::logging::safe_endpoint(value)
+}
+
+#[cfg(windows)]
+fn broadcast_environment_change(registry: &RegistryApi) {
+    let wide = wide_null(USER_ENV_KEY);
     let mut result = usize::MAX;
     // SAFETY: HWND_BROADCAST 为系统广播句柄；lparam 指向调用期间有效的 NUL 结尾字符串。
     unsafe {
-        SendMessageTimeoutW(
+        (registry.broadcast)(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
             0,
@@ -195,72 +289,63 @@ fn broadcast_environment_change() {
 }
 
 #[cfg(windows)]
-fn read_scope(machine: bool) -> [Option<String>; 4] {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+fn read_scope(registry: &RegistryApi, machine: bool) -> [Option<String>; 4] {
+    let key = match open_scope(registry, machine, KEY_READ) {
+        Ok(key) => key,
+        Err(status) => {
+            tracing::warn!(
+                event = "persisted_env_read_failed",
+                scope = if machine { "machine" } else { "user" },
+                error_code = status,
+                "打开持久环境变量注册表键失败"
+            );
+            return [None, None, None, None];
+        }
     };
-    let root = if machine {
-        HKEY_LOCAL_MACHINE
-    } else {
-        HKEY_CURRENT_USER
-    };
-    let subkey_name = if machine {
-        MACHINE_ENV_KEY
-    } else {
-        USER_ENV_KEY
-    };
-    let subkey = wide_null(subkey_name);
-    let mut key = std::ptr::null_mut();
-    // SAFETY: 键名以 NUL 结尾；以 KEY_READ 打开目标键，失败时四项全为未设置。
-    let status = unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &raw mut key) };
-    if status != 0 {
-        tracing::warn!(
-            event = "persisted_env_read_failed",
-            scope = if machine { "machine" } else { "user" },
-            error_code = status,
-            "打开持久环境变量注册表键失败"
-        );
-        return [None, None, None, None];
-    }
-    let values = PROXY_ENV_NAMES.map(|name| read_value(key, name));
-    // SAFETY: key 成功打开后只关闭一次。
-    unsafe { RegCloseKey(key) };
-    values
+    PROXY_ENV_NAMES.map(|name| read_value(&key, name))
 }
 
 #[cfg(windows)]
-fn read_value(key: windows_sys::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegQueryValueExW, REG_EXPAND_SZ, REG_SZ};
+fn read_value(key: &RegistryKey<'_>, name: &str) -> Option<String> {
     let value_name = wide_null(name);
-    let mut kind: u32 = 0;
-    let mut size: u32 = 0;
-    // SAFETY: name 以 NUL 结尾；只探测类型与字节数，不写数据缓冲区。
+    let mut kind = 0;
+    let mut size = 0;
+    // SAFETY: 句柄及输出地址有效，空数据指针仅查询类型和长度。
     let status = unsafe {
-        RegQueryValueExW(
-            key,
+        (key.api.query)(
+            key.handle,
             value_name.as_ptr(),
-            std::ptr::null_mut(),
-            &raw mut kind,
-            std::ptr::null_mut(),
-            &raw mut size,
+            std::ptr::null(),
+            &mut kind,
+            null_mut(),
+            &mut size,
         )
     };
-    if status != 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+    if status != ERROR_SUCCESS || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
         return None;
     }
     let mut buffer = vec![0_u16; (size as usize).div_ceil(2).max(1)];
-    // SAFETY: buffer 按探测尺寸分配，足以容纳 REG_SZ/REG_EXPAND_SZ 输出。
+    // SAFETY: 句柄及输出地址有效，缓冲区容量至少为 size 字节。
     let status = unsafe {
-        RegQueryValueExW(
-            key,
+        (key.api.query)(
+            key.handle,
             value_name.as_ptr(),
-            std::ptr::null_mut(),
-            &raw mut kind,
+            std::ptr::null(),
+            &mut kind,
             buffer.as_mut_ptr().cast(),
-            &raw mut size,
+            &mut size,
         )
     };
-    if status != 0 {
+    if size % 2 != 0 {
+        return None;
+    }
+    decode_registry_value(status, kind, buffer.get(..size as usize / 2)?)
+}
+
+/// 注册表字符串值解码：只接受 REG_SZ/REG_EXPAND_SZ，截至首个 NUL。
+#[cfg(windows)]
+fn decode_registry_value(status: u32, kind: u32, buffer: &[u16]) -> Option<String> {
+    if status != ERROR_SUCCESS || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
         return None;
     }
     let end = buffer
@@ -580,6 +665,9 @@ pub fn no_proxy_syntax(proxy: &SystemProxy) -> Result<Option<String>, String> {
     Ok(Some(tokens.join(",")))
 }
 
+#[cfg(all(test, windows))]
+mod tests_registry;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,5 +821,249 @@ mod tests {
             check_no_proxy(&proxy, Some("[2001:db8::1]:8080,10.0.0.5/32")),
             ProxyCheck::Malformed
         );
+    }
+
+    #[test]
+    fn proxy_check_labels_cover_every_state() {
+        assert_eq!(ProxyCheck::Ok.label(), "正常");
+        assert_eq!(ProxyCheck::Missing.label(), "未配置");
+        assert_eq!(ProxyCheck::Mismatch.label(), "不一致");
+        assert_eq!(ProxyCheck::Empty.label(), "空值");
+        assert_eq!(ProxyCheck::Malformed.label(), "格式错误");
+        assert_eq!(ProxyCheck::Unsupported.label(), "无法等价表示");
+    }
+
+    #[test]
+    fn normalize_proxy_covers_authority_forms_and_rejections() {
+        assert_eq!(
+            normalize_proxy("HTTP://User@EXAMPLE.com.:8080/"),
+            Some("http://User@example.com:8080".to_string())
+        );
+        assert_eq!(
+            normalize_proxy("socks5://[2001:DB8::1]:1080"),
+            Some("socks5://2001:db8::1:1080".to_string())
+        );
+        assert_eq!(normalize_proxy("http://h"), Some("http://h:".to_string()));
+        assert_eq!(
+            normalize_proxy("http://2001:db8::1"),
+            Some("http://2001:db8::1:".to_string())
+        );
+        for invalid in [
+            "h:8080",
+            "ftp://h:21",
+            "http://h:8080/path",
+            "http://h:8080?query",
+            "http://h:port",
+            "http://h:",
+            "http://[::1",
+            "http://[::1]x",
+            "http://[::1]:port",
+            "http://:8080",
+            "http://h ost:8080",
+            "http://",
+        ] {
+            assert_eq!(normalize_proxy(invalid), None, "应拒绝：{invalid}");
+        }
+    }
+
+    #[test]
+    fn endpoint_check_empty_and_unparseable_desired_states() {
+        assert_eq!(check_endpoint(None, Some(" ")), ProxyCheck::Empty);
+        assert_eq!(
+            check_endpoint(Some("garbage"), Some("http://h:1")),
+            ProxyCheck::Mismatch,
+            "期望值不可解析、实际可解析时不是格式错误而是不一致"
+        );
+        assert_eq!(
+            check_endpoint(Some("http://h:1"), Some("ftp://h:21")),
+            ProxyCheck::Malformed
+        );
+        assert_eq!(
+            check_endpoint(Some("socks5://H:1080"), Some("SOCKS5://h:1080/")),
+            ProxyCheck::Ok
+        );
+    }
+
+    #[test]
+    fn endpoint_for_scheme_fallback_orders() {
+        let disabled = SystemProxy::default();
+        assert_eq!(endpoint_for_scheme(&disabled, "https"), None);
+        let all = system("http=h1:80;https=h2:443;socks=h3:1080", None);
+        assert_eq!(
+            endpoint_for_scheme(&all, "HTTPS").as_deref(),
+            Some("http://h2:443")
+        );
+        assert_eq!(
+            endpoint_for_scheme(&all, "http").as_deref(),
+            Some("http://h1:80")
+        );
+        let socks_https = system("https=h2:443;socks=h3:1080", None);
+        assert_eq!(
+            endpoint_for_scheme(&socks_https, "http").as_deref(),
+            Some("socks5://h3:1080"),
+            "http 目标其次选 socks，最后才选 https"
+        );
+        let socks_http = system("http=h1:80;socks=h3:1080", None);
+        assert_eq!(
+            endpoint_for_scheme(&socks_http, "https").as_deref(),
+            Some("socks5://h3:1080")
+        );
+        let https_only = system("https=h2:443", None);
+        assert_eq!(
+            endpoint_for_scheme(&https_only, "gopher").as_deref(),
+            Some("http://h2:443"),
+            "未知 scheme 走 http 回退顺序"
+        );
+    }
+
+    #[test]
+    fn persisted_accessors_handle_unknown_and_user_scopes() {
+        let env = PersistedEnv {
+            machine: [Some("m-http".into()), None, None, None],
+            user: [None, Some("u-https".into()), None, None],
+        };
+        assert_eq!(env.user_value("https_proxy"), Some("u-https"));
+        assert_eq!(env.user_value("HTTPS_PROXY"), Some("u-https"));
+        assert_eq!(env.user_value("http_proxy"), None);
+        assert_eq!(env.machine_value("https_proxy"), None);
+        assert_eq!(env.machine_value("unknown"), None);
+        assert_eq!(env.user_value("unknown"), None);
+        assert_eq!(env.effective("unknown"), None);
+        assert_eq!(
+            env.effective("http_proxy")
+                .map(|value| (value.value, value.from_user)),
+            Some(("m-http", false))
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn write_user_proxy_var_rejects_unknown_names_without_touching_registry() {
+        assert!(write_user_proxy_var("PATH", Some("x")).is_err());
+        assert!(write_user_proxy_var("http_proxy ", None).is_err());
+        assert!(write_user_proxy_var("", Some("x")).is_err());
+    }
+
+    #[test]
+    fn curl_cidr_tokens_validate_masks_and_addresses() {
+        let proxy = system("127.0.0.1:7890", Some("*.corp.example"));
+        for malformed in [
+            "10.0.0.0/x",
+            "10.0.0.0/",
+            "999.0.0.0/24",
+            "10.0.0.0/33",
+            "2001:db8::1/129",
+            "10.0.0.0/999999999999999999999",
+        ] {
+            assert_eq!(
+                check_no_proxy(&proxy, Some(malformed)),
+                ProxyCheck::Malformed,
+                "应拒绝掩码：{malformed}"
+            );
+        }
+        let ip_proxy = system("127.0.0.1:7890", Some("10.0.0.0"));
+        assert_eq!(
+            check_no_proxy(&ip_proxy, Some("10.0.0.0/32")),
+            ProxyCheck::Ok
+        );
+        assert_eq!(
+            check_no_proxy(&ip_proxy, Some("10.0.0.0/0")),
+            ProxyCheck::Mismatch
+        );
+    }
+
+    #[test]
+    fn curl_domain_tokens_validate_dns_names() {
+        let proxy = system("127.0.0.1:7890", Some("*.corp.example"));
+        let long_label = "a".repeat(64);
+        let long_total = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63),
+        ]
+        .join(".");
+        for malformed in [
+            "-bad.example",
+            "bad-.example",
+            "a..b",
+            "bad_name.example",
+            "bad!.example",
+        ] {
+            assert_eq!(
+                check_no_proxy(&proxy, Some(malformed)),
+                ProxyCheck::Malformed,
+                "应拒绝域名：{malformed}"
+            );
+        }
+        assert_eq!(
+            check_no_proxy(&proxy, Some(&long_label)),
+            ProxyCheck::Malformed
+        );
+        assert_eq!(
+            check_no_proxy(&proxy, Some(&long_total)),
+            ProxyCheck::Malformed
+        );
+        assert_eq!(
+            check_no_proxy(&proxy, Some("\t.corp.example\t,,")),
+            ProxyCheck::Ok,
+            "制表符与空条目按 curl 规则忽略"
+        );
+    }
+
+    #[test]
+    fn windows_suffix_rules_reject_numeric_tails_and_deduplicate_nested() {
+        let numeric_tail = system("127.0.0.1:7890", Some("*.example.123"));
+        assert_eq!(
+            check_no_proxy(&numeric_tail, Some(".example.123")),
+            ProxyCheck::Unsupported
+        );
+        let nested = system("127.0.0.1:7890", Some("*.example;*.corp.example"));
+        assert_eq!(no_proxy_syntax(&nested), Ok(Some(".example".to_string())));
+        let trailing_dot = system("127.0.0.1:7890", Some("*.corp.example."));
+        assert_eq!(
+            check_no_proxy(&trailing_dot, Some(".corp.example")),
+            ProxyCheck::Ok
+        );
+        let ipv6_bare = system("127.0.0.1:7890", Some("::1"));
+        assert_eq!(no_proxy_syntax(&ipv6_bare), Ok(Some("::1".to_string())));
+        assert_eq!(check_no_proxy(&ipv6_bare, Some("::1")), ProxyCheck::Ok);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_value_decoding_checks_kind_status_and_terminator() {
+        use windows_sys::Win32::System::Registry::{REG_BINARY, REG_EXPAND_SZ, REG_SZ};
+        let units = |text: &str| {
+            text.encode_utf16()
+                .chain(Some(0))
+                .chain(Some(b'x' as u16))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            decode_registry_value(0, REG_SZ, &units("value")),
+            Some("value".to_string())
+        );
+        assert_eq!(
+            decode_registry_value(0, REG_EXPAND_SZ, &units("expanded")),
+            Some("expanded".to_string())
+        );
+        assert_eq!(decode_registry_value(0, REG_BINARY, &units("value")), None);
+        assert_eq!(decode_registry_value(2, REG_SZ, &units("value")), None);
+        assert_eq!(decode_registry_value(0, REG_SZ, &[]), Some(String::new()));
+        let unterminated: Vec<u16> = "tail".encode_utf16().collect();
+        assert_eq!(
+            decode_registry_value(0, REG_SZ, &unterminated),
+            Some("tail".to_string())
+        );
+        assert_eq!(wide_null("v"), vec![b'v' as u16, 0]);
+    }
+
+    #[test]
+    fn no_proxy_all_wildcard_must_match_exactly() {
+        let all = system("127.0.0.1:7890", Some("*"));
+        assert_eq!(check_no_proxy(&all, Some(".example")), ProxyCheck::Mismatch);
+        let scoped = system("127.0.0.1:7890", Some("*.example"));
+        assert_eq!(check_no_proxy(&scoped, Some("*")), ProxyCheck::Mismatch);
     }
 }

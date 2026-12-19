@@ -1,15 +1,409 @@
 #![allow(clippy::unwrap_used)]
 
+use super::super::test_stream::MemStream;
 use super::super::{day, ledger::Ledger, node::Node, scheduler::Pool, Config, Sample};
 use super::*;
 use serde_json::{json, Value};
-use std::net::TcpListener;
+use std::io::Write;
 use std::path::Path;
 use std::sync::RwLock;
 use std::thread::JoinHandle;
 
 const MODEL: &str = "wire-test";
 const LIMIT: Duration = Duration::from_secs(3);
+
+fn test_job(attempt: Uuid, remaining_ms: u64) -> Job {
+    Job {
+        request: Uuid::new_v4(),
+        proof: 1,
+        attempt,
+        day: day(),
+        body: json!({"model":MODEL}),
+        retry: false,
+        remaining_ms,
+    }
+}
+
+#[test]
+fn remote_calls_are_bounded_and_replies_respect_start_and_credit() {
+    let endpoint = RemoteEndpoint::default();
+    let cancelled = Uuid::new_v4();
+    let removed = endpoint.submit(test_job(cancelled, 1000)).unwrap();
+    let live = Uuid::new_v4();
+    let received = endpoint.submit(test_job(live, 1000)).unwrap();
+    endpoint.cancel(cancelled);
+    assert_eq!(removed.try_recv().err(), Some(TryRecvError::Disconnected));
+    assert!(matches!(endpoint.next_command(), Some(ToNode::Dispatch(job)) if job.attempt == live));
+
+    assert_eq!(endpoint.reply(live, Ok(Event::Refreshing)), Err(Fault::Broken));
+    endpoint.reply(live, Ok(Event::Started)).unwrap();
+    endpoint.reply(live, Ok(Event::Started)).unwrap();
+    assert_eq!(endpoint.reply(live, Err(Fault::Offline)), Err(Fault::Broken));
+    for _ in 1..WINDOW {
+        endpoint.reply(live, Ok(Event::Chunk(json!({})))).unwrap();
+    }
+    assert_eq!(endpoint.reply(live, Ok(Event::Chunk(json!({})))), Err(Fault::Broken));
+    assert!(matches!(received.try_recv(), Ok(Ok(Event::Started))));
+    for _ in 1..WINDOW {
+        assert!(matches!(received.try_recv(), Ok(Ok(Event::Chunk(_)))));
+    }
+    assert_eq!(received.try_recv().err(), Some(TryRecvError::Empty));
+    endpoint.cancel(live);
+    assert!(matches!(endpoint.next_command(), Some(ToNode::Cancel(id)) if id == live));
+    assert_eq!(received.try_recv().err(), Some(TryRecvError::Disconnected));
+
+    let pending: Vec<_> = (0..MAX_CALLS)
+        .map(|_| endpoint.submit(test_job(Uuid::new_v4(), 1000)).unwrap())
+        .collect();
+    assert_eq!(endpoint.submit(test_job(Uuid::new_v4(), 1000)).err(), Some(Fault::Busy));
+    endpoint.close();
+    assert_eq!(endpoint.submit(test_job(Uuid::new_v4(), 1000)).err(), Some(Fault::Offline));
+    assert!(pending.iter().all(|reply| reply.try_recv().err() == Some(TryRecvError::Disconnected)));
+}
+
+#[test]
+fn node_distinguishes_preflight_failure_after_start_failure_and_missing_terminal_event() {
+    struct FailingCall;
+
+    impl Endpoint for FailingCall {
+        fn execute(
+            &self,
+            job: Job,
+            emit: &mut dyn FnMut(Event) -> bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(), Fault> {
+            match job.body["behavior"].as_str().unwrap() {
+                "preflight" => Err(Fault::NoCredential),
+                "after_start" => {
+                    if !emit(Event::Started) {
+                        return Err(Fault::Cancelled);
+                    }
+                    Err(Fault::Gateway(transport::ConnectFault::UnknownIssuer))
+                }
+                "no_terminal" => Ok(()),
+                behavior => panic!("unexpected mode: {behavior}"),
+            }
+        }
+    }
+
+    fn next(calls: &mut LocalCalls) -> ToCenter<'static> {
+        let mut reply = None;
+        wait_for(|| {
+            reply = calls.reply();
+            reply.is_some()
+        });
+        reply.unwrap()
+    }
+
+    let endpoint: Arc<dyn Endpoint> = Arc::new(FailingCall);
+    let mut calls = LocalCalls::default();
+    let intake = Intake::default();
+    let receipts = Arc::default();
+    let dispatch = |calls: &mut LocalCalls, mode| {
+        let attempt = Uuid::new_v4();
+        let mut job = test_job(attempt, 3000);
+        job.body["behavior"] = json!(mode);
+        assert!(calls.receive(ToNode::Dispatch(job), &endpoint, &receipts, &intake).unwrap().is_none());
+        attempt
+    };
+    let before = dispatch(&mut calls, "preflight");
+    assert!(matches!(next(&mut calls), ToCenter::Rejected { attempt, fault: Fault::NoCredential } if attempt == before));
+
+    let after = dispatch(&mut calls, "after_start");
+    assert!(matches!(next(&mut calls), ToCenter::Reply { attempt, event: Event::Started, .. } if attempt == after));
+    calls.receive(ToNode::Credit { attempt: after, count: 1 }, &endpoint, &receipts, &intake).unwrap();
+    assert!(matches!(
+        next(&mut calls),
+        ToCenter::Reply {
+            attempt,
+            event: Event::Finished(_, Some(Fault::Offline)),
+            gateway: Some(transport::ConnectFault::UnknownIssuer)
+        } if attempt == after
+    ));
+
+    let vanished = dispatch(&mut calls, "no_terminal");
+    assert!(matches!(next(&mut calls), ToCenter::Reply { attempt, event: Event::Finished(_, Some(Fault::Timeout)), .. } if attempt == vanished));
+    let active = dispatch(&mut calls, "after_start");
+    assert!(matches!(next(&mut calls), ToCenter::Reply { attempt, event: Event::Started, .. } if attempt == active));
+    assert_eq!(
+        calls.receive(ToNode::Credit { attempt: active, count: WINDOW }, &endpoint, &receipts, &intake).err(),
+        Some(Fault::Broken)
+    );
+}
+
+#[test]
+fn downstream_cancellation_drops_buffered_text_without_losing_usage() {
+    let endpoint = Arc::new(RemoteEndpoint::default());
+    let attempt = Uuid::new_v4();
+    let (started, receive_started) = mpsc::sync_channel(1);
+    let (release, wait_release) = mpsc::sync_channel(1);
+    let totals = Totals { input: 2, output: 3, total: 5 };
+    let worker = thread::spawn({
+        let endpoint = Arc::clone(&endpoint);
+        move || {
+            let mut usage = None;
+            let result = endpoint.execute(
+                test_job(attempt, 1000),
+                &mut |event| match event {
+                    Event::Started => {
+                        started.send(()).unwrap();
+                        wait_release.recv_timeout(LIMIT).unwrap();
+                        false
+                    }
+                    Event::Usage(tokens) => {
+                        usage = Some(tokens);
+                        true
+                    }
+                    _ => panic!("cancelled call emitted a buffered response"),
+                },
+                &|| false,
+            );
+            (result, usage)
+        }
+    });
+    wait_for(|| matches!(endpoint.next_command(), Some(ToNode::Dispatch(job)) if job.attempt == attempt));
+    endpoint.reply(attempt, Ok(Event::Started)).unwrap();
+    receive_started.recv_timeout(LIMIT).unwrap();
+    endpoint.reply(attempt, Ok(Event::Chunk(json!({"buffered":true})))).unwrap();
+    endpoint.reply(attempt, Ok(Event::Usage(totals))).unwrap();
+    release.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), (Err(Fault::Cancelled), Some(totals)));
+    assert!(matches!(endpoint.next_command(), Some(ToNode::Cancel(id)) if id == attempt));
+}
+
+#[test]
+fn usage_receipts_retry_only_when_due_and_discard_stale_or_acked_attempts() {
+    let receipts = Receipts::default();
+    let oldest = Uuid::new_v4();
+    receipts.save(oldest, Totals::default());
+    let start = Instant::now();
+    let generation = Uuid::new_v4();
+    assert!(matches!(receipts.next(generation, start), Some(ToCenter::LateUsage { attempt, .. }) if attempt == oldest));
+    assert!(receipts.next(generation, start + RECEIPT_RETRY - POLL).is_none());
+    assert!(matches!(receipts.next(generation, start + RECEIPT_RETRY), Some(ToCenter::LateUsage { attempt, .. }) if attempt == oldest));
+    assert!(receipts.next(generation, start + RECEIPT_TTL).is_none());
+
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let totals = Totals { input: 3, output: 4, total: 7 };
+    receipts.save(first, totals);
+    receipts.save(first, Totals::default());
+    receipts.save(second, Totals::default());
+    let now = Instant::now();
+    assert!(matches!(receipts.next(generation, now), Some(ToCenter::LateUsage { attempt, totals: sent }) if attempt == first && sent == totals));
+    receipts.ack(first);
+    assert!(matches!(receipts.next(Uuid::new_v4(), now), Some(ToCenter::LateUsage { attempt, .. }) if attempt == second));
+}
+
+#[test]
+fn a_quota_rejection_puts_the_node_in_cooldown_over_the_same_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let center = runtime(root.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ws, worker) = socket_pair(&center, &stop, "192.0.2.1", "", true);
+    let id = Uuid::new_v4();
+    let mut session = register_raw(ws, id);
+    let catalog = expect_catalog(&mut session);
+    let qualified = report(id, &catalog, 1);
+    publish(&mut session, &qualified);
+    let dispatch = thread::spawn({
+        let center = Arc::clone(&center);
+        move || {
+            center.pool.dispatch(
+                "alice",
+                Uuid::new_v4(),
+                &json!({"model":MODEL}),
+                Instant::now() + LIMIT,
+                &mut |_| panic!("rejected task emitted data"),
+                &|| false,
+            )
+        }
+    });
+    let ToNode::Dispatch(job) = session.expect(&|| false).unwrap() else {
+        panic!("qualified node did not receive a dispatch");
+    };
+    session.send(ToCenter::Rejected {
+        attempt: job.attempt,
+        fault: Fault::Quota(Some(7)),
+    }).unwrap();
+    session.flush().unwrap();
+    assert!(matches!(dispatch.join().unwrap(), Err(Fault::Quota(Some(1..=7)))));
+    session.send(ToCenter::Report(Cow::Borrowed(&qualified))).unwrap();
+    assert!(matches!(session.expect(&|| false).unwrap(), ToNode::Cooling(1..=7)));
+    session.send(ToCenter::Leave).unwrap();
+    session.flush().unwrap();
+    worker.join().unwrap();
+    assert!(!center.pool.rows().1[0].online);
+}
+
+#[test]
+fn center_closes_links_that_skip_or_repeat_registration() {
+    let root = tempfile::tempdir().unwrap();
+    let center = runtime(root.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let id = Uuid::new_v4();
+
+    let (ws, worker) = socket_pair(&center, &stop, "192.0.2.1", "", true);
+    let mut session = Protocol::new(ws);
+    session.send(ToCenter::Heartbeat(advert(id))).unwrap();
+    assert_eq!(session.expect::<ToNode<'_>>(&|| false).err(), Some(Fault::Offline));
+    worker.join().unwrap();
+    assert!(center.pool.rows().1.is_empty());
+
+    let (ws, worker) = socket_pair(&center, &stop, "192.0.2.1", "", true);
+    let mut session = register_raw(ws, id);
+    let _ = expect_catalog(&mut session);
+    session.send(ToCenter::Register(advert(id))).unwrap();
+    assert_eq!(session.expect::<ToNode<'_>>(&|| false).err(), Some(Fault::Offline));
+    worker.join().unwrap();
+    assert!(!center.pool.rows().1[0].online);
+}
+
+#[test]
+fn node_rejects_work_before_qualification_and_at_expired_dispatch_deadlines() {
+    let (client, peer) = mem_pair();
+    let id = Uuid::new_v4();
+    let catalog = test_catalog(MODEL);
+    let node = thread::spawn({
+        let catalog = catalog.clone();
+        move || {
+            let ws = websocket::client(client, "center.invalid:8317", "", true).unwrap();
+            node_session(
+                (ws, &Link::new("registration")),
+                &|_| test_model() as Arc<dyn Endpoint>,
+                &|_| report(id, &catalog, 1),
+                &|_| Ok(()),
+                &|| true,
+                &|_| (),
+                (&Arc::default(), &Intake::default()),
+            )
+        }
+    });
+    let mut session = raw_center(peer, true);
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Register(advert) if advert.id == id && advert.models.is_empty()
+    ));
+    session.send(ToNode::Registered).unwrap();
+    session.flush().unwrap();
+    let early = Uuid::new_v4();
+    session.send(ToNode::Dispatch(test_job(early, 1000))).unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Rejected { attempt, fault: Fault::Offline } if attempt == early
+    ));
+    session.send(ToNode::Catalog(Cow::Owned(catalog))).unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Report(report) if report.advert.models == [MODEL]
+    ));
+    let expired = Uuid::new_v4();
+    session.send(ToNode::Dispatch(test_job(expired, 0))).unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Rejected { attempt, fault: Fault::Deadline } if attempt == expired
+    ));
+    session.send(ToNode::Registered).unwrap();
+    session.flush().unwrap();
+    assert_eq!(node.join().unwrap(), Err(Fault::Broken));
+}
+
+#[test]
+fn node_status_clears_cooldown_and_leaves_cleanly_after_maintenance() {
+    use jchtools_foundation::app_exit::Phase;
+
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let (client, peer) = mem_pair();
+    let stop = AtomicBool::new(false);
+    let status = Mutex::new(String::from("维护中"));
+    let _ = rt.node.intake.phase(Phase::Prepare);
+    thread::scope(|scope| {
+        let center = scope.spawn(|| {
+            let mut session = raw_center(peer, false);
+            let ToCenter::Register(registered) = session.expect(&|| false).unwrap() else {
+                panic!("节点未注册");
+            };
+            session.send(ToNode::Registered).unwrap();
+            assert!(matches!(session.expect(&|| false).unwrap(), ToCenter::Heartbeat(advert) if advert.id == registered.id));
+            session.send(ToNode::Cooling(7)).unwrap();
+            session.flush().unwrap();
+            wait_for(|| lock(&status).as_str() == "冷却剩余 7 秒");
+            session.send(ToNode::Heartbeat).unwrap();
+            session.flush().unwrap();
+            wait_for(|| lock(&status).as_str() == "已连接中心");
+            stop.store(true, Relaxed);
+            assert!(matches!(session.expect(&|| false).unwrap(), ToCenter::Leave));
+        });
+        join_with(
+            &rt,
+            &stop,
+            &status,
+            ("center.invalid", 8317),
+            |_, _, _, _| Ok(client.clone()),
+            String::new,
+            |_| {
+                assert_eq!(lock(&status).as_str(), "维护中");
+                let _ = rt.node.intake.phase(Phase::Cancel);
+            },
+        );
+        center.join().unwrap();
+    });
+    assert_eq!(lock(&status).as_str(), "未共享");
+}
+
+#[test]
+fn reconnect_status_distinguishes_occupied_ip_from_a_bad_upgrade() {
+    let root = tempfile::tempdir().unwrap();
+    let center = runtime(root.path());
+    let center_stop = Arc::new(AtomicBool::new(false));
+    let (ws, owner_worker) = socket_pair(&center, &center_stop, "192.0.2.1", "", false);
+    let mut owner = register_raw(ws, Uuid::new_v4());
+    heartbeat_ack(&mut owner);
+
+    let (client, server) = mem_pair();
+    let worker = thread::spawn({
+        let center = Arc::clone(&center);
+        let stop = Arc::clone(&center_stop);
+        move || serve_socket(center, stop, server, "192.0.2.1")
+    });
+    let stop = AtomicBool::new(false);
+    let status = Mutex::default();
+    join_with(
+        &center,
+        &stop,
+        &status,
+        ("center.invalid", 8317),
+        |_, _, _, _| Ok(client.clone()),
+        String::new,
+        |_| {
+            assert_eq!(lock(&status).as_str(), IP_OCCUPIED);
+            stop.store(true, Relaxed);
+        },
+    );
+    worker.join().unwrap();
+    assert_eq!(lock(&status).as_str(), "未共享");
+    assert!(center.pool.rows().1[0].online);
+
+    let (client, mut peer) = mem_pair();
+    peer.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n").unwrap();
+    stop.store(false, Relaxed);
+    join_with(
+        &center,
+        &stop,
+        &status,
+        ("center.invalid", 8317),
+        |_, _, _, _| Ok(client.clone()),
+        String::new,
+        |_| {
+            assert!(lock(&status).contains("中心节点协议无效或不兼容"));
+            stop.store(true, Relaxed);
+        },
+    );
+    assert_eq!(lock(&status).as_str(), "未共享");
+    drop(owner);
+    owner_worker.join().unwrap();
+}
 
 fn runtime(root: &Path) -> Arc<Runtime> {
     configured_runtime(root, Uuid::new_v4(), Config::default())
@@ -90,21 +484,48 @@ fn socket_pair(
     ip: &'static str,
     login: &str,
     catalogs: bool,
-) -> (WebSocket, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = listen_once(&listener, Arc::clone(rt), Arc::clone(stop), ip);
-    let client = TcpStream::connect(address).unwrap();
-    client.set_read_timeout(Some(LIMIT)).unwrap();
-    client.set_write_timeout(Some(LIMIT)).unwrap();
+) -> (WebSocket<MemStream>, JoinHandle<()>) {
+    let (client, server) = MemStream::pair();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let server_thread = thread::spawn({
+        let rt = Arc::clone(rt);
+        let stop = Arc::clone(stop);
+        move || serve_socket(rt, stop, server, ip)
+    });
     (
-        websocket::client(client, &address.to_string(), login, catalogs).unwrap(),
-        server,
+        websocket::client(client, "127.0.0.1:8317", login, catalogs).unwrap(),
+        server_thread,
     )
 }
 
-fn serve_socket(rt: Arc<Runtime>, stop: Arc<AtomicBool>, mut server: TcpStream, ip: &str) {
+fn mem_pair() -> (MemStream, MemStream) {
+    let (client, server) = MemStream::pair();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    (client, server)
+}
+
+fn raw_center(mut peer: MemStream, catalogs: bool) -> Protocol<MemStream> {
+    let bytes = websocket::read_headers(&mut peer, Instant::now() + LIMIT).unwrap();
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut request = httparse::Request::new(&mut headers);
+    assert!(request.parse(&bytes).unwrap().is_complete());
+    let accepted: Vec<_> = request.headers.iter().copied()
+        .filter(|entry| catalogs || !entry.name.eq_ignore_ascii_case("X-Node-Model-Catalog"))
+        .collect();
+    Protocol::new(websocket::server(peer, &accepted).unwrap())
+}
+
+fn serve_socket(rt: Arc<Runtime>, stop: Arc<AtomicBool>, mut server: MemStream, ip: &str) {
     let bytes = websocket::read_headers(&mut server, Instant::now() + LIMIT).unwrap();
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut request = httparse::Request::new(&mut headers);
@@ -113,149 +534,58 @@ fn serve_socket(rt: Arc<Runtime>, stop: Arc<AtomicBool>, mut server: TcpStream, 
     serve(rt, stop, server, request.headers, ip);
 }
 
-fn listen_once(
-    listener: &TcpListener,
-    rt: Arc<Runtime>,
-    stop: Arc<AtomicBool>,
-    ip: &'static str,
-) -> JoinHandle<()> {
-    let listener = listener.try_clone().unwrap();
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    thread::spawn(move || {
-        let mut socket = None;
-        wait_for(|| {
-            match listener.accept() {
-                Ok((accepted, _)) => socket = Some(accepted),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                Err(error) => panic!("回环中心接受连接失败：{error}"),
-            }
-            socket.is_some()
-        });
-        let socket = socket.unwrap();
-        socket.set_nonblocking(false).unwrap();
-        socket.set_read_timeout(Some(LIMIT)).unwrap();
-        socket.set_write_timeout(Some(LIMIT)).unwrap();
-        tracing::dispatcher::with_default(&dispatch, || serve_socket(rt, stop, socket, ip));
+fn wait_for(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + LIMIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "等待节点通道状态超时");
+        thread::sleep(POLL);
+    }
+}
+
+fn test_model() -> Arc<Model> {
+    Arc::new(Model {
+        attempted_chunks: AtomicUsize::new(0),
+        cancelled: mpsc::sync_channel(1).0,
     })
 }
 
-#[derive(Clone, Default)]
-struct InfoTrace(Arc<Mutex<Vec<String>>>);
-
-impl tracing::Subscriber for InfoTrace {
-    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
-        *meta.level() <= tracing::Level::INFO
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        tracing::span::Id::from_u64(NEXT.fetch_add(1, Relaxed))
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Fields(String);
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                use std::fmt::Write as _;
-                let _ = write!(self.0, " {field}={value:?}");
-            }
-        }
-        let mut fields = Fields(String::new());
-        event.record(&mut fields);
-        lock(&self.0).push(fields.0);
-    }
-}
-
 #[test]
-fn real_ws_automatically_reconnects_after_center_restart() {
-    // tracing 的调用点缓存全进程共享，隔离其他 WS 测试在无订阅器线程上的首次注册。
-    if std::env::var_os("JCHTOOLS_ISOLATED_WS_RECONNECT").is_none() {
-        assert!(std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sharing::wire::tests::real_ws_automatically_reconnects_after_center_restart",
-                "--nocapture"
-            ])
-            .env("JCHTOOLS_ISOLATED_WS_RECONNECT", "1")
-            .status()
-            .unwrap()
-            .success());
-        return;
-    }
-    let trace = InfoTrace::default();
-    let dispatch = tracing::Dispatch::new(trace.clone());
-    let _guard = tracing::dispatcher::set_default(&dispatch);
+fn node_session_reregisters_after_center_disconnect() {
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let config = Config {
-        sharing: true,
-        ..Config::default()
-    };
-    let target = ("127.0.0.1", listener.local_addr().unwrap().port());
-
-    let rt = configured_runtime(root.path(), Uuid::new_v4(), config);
-    let status = Arc::new(Mutex::new(String::new()));
+    let id = Uuid::new_v4();
+    let center = runtime(root.path());
     let stop = Arc::new(AtomicBool::new(false));
-    let center = runtime(root.path());
-    let server = listen_once(
-        &listener,
-        Arc::clone(&center),
-        Arc::new(AtomicBool::new(false)),
-        "10.21.4.8",
+    let active = Arc::new(AtomicBool::new(true));
+    let model = test_model();
+    let (client, server) = socket_pair(&center, &stop, "10.21.4.8", "", true);
+    let node = start_node(
+        client,
+        id,
+        Arc::clone(&model),
+        Arc::clone(&active),
+        Arc::default(),
     );
-    let (node_stop, node_status) = (Arc::clone(&stop), Arc::clone(&status));
-    let node = thread::spawn(move || {
-        tracing::dispatcher::with_default(&dispatch, || join(rt, node_stop, node_status, target));
-    });
-    wait_for(|| *lock(&status) == "已连接中心");
-
-    center.stopped.store(true, Relaxed);
-    server.join().unwrap();
-    wait_for(|| lock(&status).contains("正在等待重连"));
-    let center = runtime(root.path());
-    let server = listen_once(
-        &listener,
-        Arc::clone(&center),
-        Arc::new(AtomicBool::new(false)),
-        "10.21.5.8",
-    );
-    wait_for(|| *lock(&status) == "已连接中心");
-    let snapshot = center.ledger.snapshot(day()).unwrap();
-    assert_eq!(snapshot.ranges[2].nodes[0].ip, "10.21.5.8");
+    wait_for(|| center.pool.available(MODEL) == 1);
+    assert_eq!(center.pool.rows().1[0].ip, "10.21.4.8");
 
     stop.store(true, Relaxed);
-    node.join().unwrap();
     server.join().unwrap();
-    assert_eq!(*lock(&status), "未共享");
+    assert_eq!(node.join().unwrap(), Err(Fault::Offline));
 
-    let lines = lock(&trace.0);
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("sharing_websocket_closed")
-                && line.contains("role_stopped")
-                && line.contains("generation=")),
-        "{lines:#?}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("sharing_node_reconnect_scheduled")
-                && line.contains("retry_ms=")
-                && line.contains("peer_disconnected")
-                && line.contains("generation=")),
-        "{lines:#?}"
-    );
+    let center = runtime(root.path());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (client, server) = socket_pair(&center, &stop, "10.21.5.8", "", true);
+    let node = start_node(client, id, model, active.clone(), Arc::default());
+    wait_for(|| center.pool.available(MODEL) == 1);
+    assert_eq!(center.pool.rows().1[0].ip, "10.21.5.8");
+    active.store(false, Relaxed);
+    assert_eq!(node.join().unwrap(), Err(Fault::Offline));
+    stop.store(true, Relaxed);
+    server.join().unwrap();
 }
 
 #[test]
-fn ws_replays_unacknowledged_usage_after_sharing_is_reenabled() {
+fn node_session_replays_unacknowledged_usage_after_reconnect() {
     let center_root = tempfile::tempdir().unwrap();
     let node_root = tempfile::tempdir().unwrap();
     let center = runtime(center_root.path());
@@ -268,25 +598,21 @@ fn ws_replays_unacknowledged_usage_after_sharing_is_reenabled() {
             ..Config::default()
         },
     );
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let target = ("127.0.0.1", listener.local_addr().unwrap().port());
-    let start = || {
+    let active = Arc::new(AtomicBool::new(true));
+    let start = |rt: &Arc<Runtime>| {
         let stop = Arc::new(AtomicBool::new(false));
-        let server = listen_once(
-            &listener,
-            Arc::clone(&center),
-            Arc::new(AtomicBool::new(false)),
-            "10.22.5.8",
+        let (client, server) = socket_pair(&center, &stop, "10.22.5.8", "", true);
+        let node = start_node(
+            client,
+            id,
+            test_model(),
+            Arc::clone(&active),
+            Arc::clone(&rt.receipts),
         );
-        let status = Arc::new(Mutex::new(String::new()));
-        let (node_rt, node_stop, node_status) =
-            (Arc::clone(&rt), Arc::clone(&stop), Arc::clone(&status));
-        let node = thread::spawn(move || join(node_rt, node_stop, node_status, target));
-        wait_for(|| *lock(&status) == "已连接中心");
         (stop, node, server)
     };
-    let (stop, node, server) = start();
+    let (stop, node, server) = start(&rt);
+    wait_for(|| center.pool.rows().1.iter().any(|row| row.online));
     let attempt = Uuid::new_v4();
     center.ledger.begin(attempt, id, "fake_01", day()).unwrap();
     center
@@ -294,7 +620,7 @@ fn ws_replays_unacknowledged_usage_after_sharing_is_reenabled() {
         .finish(attempt, id, Sample::default())
         .unwrap();
     stop.store(true, Relaxed);
-    node.join().unwrap();
+    assert_eq!(node.join().unwrap(), Err(Fault::Offline));
     server.join().unwrap();
 
     // 模拟旧连接的业务在关闭共享后才交付用量；不可能由旧连接确认。
@@ -304,22 +630,15 @@ fn ws_replays_unacknowledged_usage_after_sharing_is_reenabled() {
         total: 20,
     };
     rt.receipts.save(attempt, totals);
-    let (stop, node, server) = start();
+    let (stop, node, server) = start(&rt);
     wait_for(|| lock(&rt.receipts.0).is_empty());
+    active.store(false, Relaxed);
+    assert_eq!(node.join().unwrap(), Err(Fault::Offline));
     stop.store(true, Relaxed);
-    node.join().unwrap();
     server.join().unwrap();
     let range = &center.ledger.snapshot(day()).unwrap().ranges[2];
     assert_eq!(range.employees[0].tokens, totals);
     assert_eq!(range.nodes[0].tokens, totals);
-}
-
-fn wait_for(mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + LIMIT;
-    while !ready() {
-        assert!(Instant::now() < deadline, "等待节点通道状态超时");
-        thread::sleep(POLL);
-    }
 }
 
 struct Model {
@@ -447,7 +766,7 @@ fn app_exit_rejects_new_node_dispatch_without_cancelling_admitted_work() {
 }
 
 fn start_node(
-    ws: WebSocket,
+    ws: WebSocket<MemStream>,
     id: Uuid,
     model: Arc<Model>,
     active: Arc<AtomicBool>,
@@ -475,7 +794,7 @@ fn start_node(
     worker
 }
 
-fn register_raw(ws: WebSocket, id: Uuid) -> Protocol {
+fn register_raw(ws: WebSocket<MemStream>, id: Uuid) -> Protocol<MemStream> {
     let mut protocol = Protocol::new(ws);
     protocol.send(ToCenter::Register(advert(id))).unwrap();
     assert!(matches!(
@@ -485,21 +804,21 @@ fn register_raw(ws: WebSocket, id: Uuid) -> Protocol {
     protocol
 }
 
-fn expect_catalog(protocol: &mut Protocol) -> Catalog {
+fn expect_catalog(protocol: &mut Protocol<MemStream>) -> Catalog {
     let ToNode::Catalog(catalog) = protocol.expect(&|| false).unwrap() else {
         panic!("中心未下发目录");
     };
     catalog.into_owned()
 }
 
-fn publish(protocol: &mut Protocol, report: &Report) {
+fn publish(protocol: &mut Protocol<MemStream>, report: &Report) {
     protocol
         .send(ToCenter::Report(Cow::Borrowed(report)))
         .unwrap();
     heartbeat_ack(protocol);
 }
 
-fn heartbeat_ack(protocol: &mut Protocol) {
+fn heartbeat_ack(protocol: &mut Protocol<MemStream>) {
     assert!(matches!(
         protocol.expect(&|| false).unwrap(),
         ToNode::Heartbeat
@@ -597,14 +916,11 @@ fn catalog_push_keeps_unchanged_models_and_ignores_late_qualification() {
 
 #[test]
 fn upgraded_node_does_not_advertise_cached_models_to_legacy_center() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (client, mut server) = mem_pair();
     let catalog = test_catalog(MODEL);
     let id = Uuid::new_v4();
     let node = thread::spawn(move || {
-        let client = TcpStream::connect(addr).unwrap();
-        client.set_read_timeout(Some(LIMIT)).unwrap();
-        let ws = websocket::client(client, &addr.to_string(), "", true).unwrap();
+        let ws = websocket::client(client, "127.0.0.1:8317", "", true).unwrap();
         node_session(
             (ws, &Link::new("registration")),
             &|_| Arc::new(RemoteEndpoint::default()),
@@ -615,8 +931,6 @@ fn upgraded_node_does_not_advertise_cached_models_to_legacy_center() {
             (&Arc::default(), &Intake::default()),
         )
     });
-    let (mut server, _) = listener.accept().unwrap();
-    server.set_read_timeout(Some(LIMIT)).unwrap();
     let bytes = websocket::read_headers(&mut server, Instant::now() + LIMIT).unwrap();
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut request = httparse::Request::new(&mut headers);
@@ -662,15 +976,12 @@ fn node_publishes_revocation_before_rejected_completion() {
         }
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (client, mut server) = mem_pair();
     let id = Uuid::new_v4();
     let catalog = test_catalog(MODEL);
     let endpoint = Arc::new(Rejecting(AtomicBool::new(false)));
     let node = thread::spawn(move || {
-        let client = TcpStream::connect(addr).unwrap();
-        client.set_read_timeout(Some(LIMIT)).unwrap();
-        let ws = websocket::client(client, &addr.to_string(), "", true).unwrap();
+        let ws = websocket::client(client, "127.0.0.1:8317", "", true).unwrap();
         let confirmed = std::cell::RefCell::new(Arc::new(Catalog::default()));
         node_session(
             (ws, &Link::new("registration")),
@@ -691,8 +1002,6 @@ fn node_publishes_revocation_before_rejected_completion() {
             (&Arc::default(), &Intake::default()),
         )
     });
-    let (mut server, _) = listener.accept().unwrap();
-    server.set_read_timeout(Some(LIMIT)).unwrap();
     let bytes = websocket::read_headers(&mut server, Instant::now() + LIMIT).unwrap();
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut request = httparse::Request::new(&mut headers);
@@ -819,41 +1128,50 @@ fn occupied_ip_preserves_stream_and_allows_handover() {
 
 // CS-02：真正的节点连接收到占用原因后，关闭共享不用等退避结束。
 #[test]
-fn occupied_join_stops_during_backoff() {
+fn occupied_node_session_returns_ip_occupied_without_waiting() {
     let root = tempfile::tempdir().unwrap();
     let center = runtime(root.path());
     let stop = Arc::new(AtomicBool::new(false));
     let (ws, server) = socket_pair(&center, &stop, "127.0.0.1", "first", false);
     let mut owner = register_raw(ws, Uuid::new_v4());
     heartbeat_ack(&mut owner);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let target = ("127.0.0.1", listener.local_addr().unwrap().port());
-    let denied = listen_once(&listener, center, Arc::clone(&stop), "127.0.0.1");
-    let status = Arc::new(Mutex::new(String::new()));
-    let (flag, state) = (Arc::clone(&stop), Arc::clone(&status));
-    let rt = configured_runtime(
-        root.path(),
-        Uuid::new_v4(),
-        Config {
-            sharing: true,
-            ..Config::default()
-        },
-    );
-    let node = thread::spawn(move || join(rt, flag, state, target));
-    wait_for(|| lock(&status).contains("当前 IP 已有共享节点在线"));
-    denied.join().unwrap();
-    stop.store(true, Relaxed);
-    wait_for(|| node.is_finished());
-    node.join().unwrap();
-    assert_eq!(*lock(&status), "未共享");
+
+    let (denied_ws, denied_server) = socket_pair(&center, &stop, "127.0.0.1", "", false);
+    let denied_id = Uuid::new_v4();
+    let node = thread::spawn(move || {
+        let catalog = Catalog::default();
+        node_session(
+            (denied_ws, &Link::new("registration")),
+            &|_| test_model() as Arc<dyn Endpoint>,
+            &|_| report(denied_id, &catalog, 1),
+            &|_| Ok(()),
+            &|| true,
+            &|_| (),
+            (&Arc::default(), &Intake::default()),
+        )
+    });
+    // node_session 收到占用回应立即返回 IpOccupied；退避等待属于 join 层。
+    assert_eq!(node.join().unwrap(), Ok(IpOccupied));
+    denied_server.join().unwrap();
     drop(owner);
     server.join().unwrap();
 }
 
-// CS-02、CS-03、CS-05、CS-07、CS-08、CS-13：真实回环 WS，仅替换模型执行。
 #[test]
-fn real_ws_backpressure_cancel_and_rejoin() {
+fn backoff_and_occupied_delay_stay_within_bounds() {
+    for level in 0..=8 {
+        let delay = backoff(level);
+        assert!(delay >= Duration::from_millis(1_000), "{level}: {delay:?}");
+        assert!(delay <= Duration::from_millis(32_000), "{level}: {delay:?}");
+    }
+    let occupied = occupied_delay();
+    assert!(occupied >= Duration::from_secs(24));
+    assert!(occupied <= Duration::from_secs(30));
+}
+
+// CS-02、CS-03、CS-05、CS-07、CS-08、CS-13：内存 WS，仅替换模型执行。
+#[test]
+fn ws_backpressure_cancel_and_rejoin() {
     let root = tempfile::tempdir().unwrap();
     let rt = runtime(root.path());
     let id = Uuid::new_v4();

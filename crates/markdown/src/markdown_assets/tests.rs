@@ -1,11 +1,7 @@
-use super::tests_support::{redirect_component_env, sha256_bytes};
+use super::tests_support::redirect_component_env;
 use super::{load_manifest, media_component_dir, write_notice};
-use jchtools_assets::asset_util::{
-    inference_ready, install_inference_pack, resolve_component_with_tag, AssetDownloader,
-    InferenceManifest, InferenceMember,
-};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 // 覆盖 T-06：内置清单必须可解析（媒体段退役后仅存 xberg 段）。
@@ -23,14 +19,7 @@ fn manifest_parses_with_xberg_segment_only() {
 // 后逐文件失败；page_readiness 允许任一场景可用即进入转换页）
 #[test]
 fn readiness_for_groups_checks_only_requested_scenarios() {
-    // 平台门槛前置分支（T-03：转 Markdown 仅支持 Windows 11 x64，不满足时
-    // 必须在启动前明确拒绝）。CI 与其他 Server 宿主（如 windows-2022 runner，
-    // build 20348 / Server 产品类型）上 platform_preflight 必须短路——此时
-    // 场景就绪组合不可观察，只断言平台错误如实透传；下方场景组合断言在
-    // Win11 开发机（fastcheck/fulltest 的 cargo test）上照常执行，覆盖不缩小。
-    // 背景：CI run 37128504702 在 Server runner 上因原测试无条件期待 Ok 而失败
-    //（validate_media 通过、readiness_for_groups 因平台门槛报错），该期望与
-    // T-03 相矛盾，故按合同纠正测试而非放宽产品行为。
+    // T-03：平台不满足时，优先向用户报告平台限制。
     if crate::markdown::platform_preflight().is_err() {
         let platform_error =
             crate::markdown::readiness_for_groups(&[crate::markdown::FormatGroup::Media])
@@ -42,7 +31,7 @@ fn readiness_for_groups_checks_only_requested_scenarios() {
         return;
     }
     let guard = redirect_component_env();
-    let component = install_component(guard.root.path());
+    let component = install_component(&guard);
     // install_component 只建 media_component_dir 在位校验所需文件；
     // 清单成员检查还要求根级通用成员（engine 运行库与许可），一并补齐。
     for extra in [
@@ -92,7 +81,8 @@ fn readiness_for_groups_checks_only_requested_scenarios() {
 /// 搭建组件在位校验所需的完整文件树（存在性校验，内容任意）。
 /// 目录名与真实清单的推理组件 tag 保持一致（清单未接线时回退固定名），
 /// 与 `resolve_xberg_component` 的解析规则同步。
-fn install_component(base: &Path) -> PathBuf {
+fn install_component(guard: &super::tests_support::ComponentGuard) -> PathBuf {
+    let base = guard.root.path();
     let tag = load_manifest()
         .ok()
         .and_then(|manifest| manifest.xberg_inference.map(|inference| inference.tag))
@@ -117,11 +107,7 @@ fn install_component(base: &Path) -> PathBuf {
         fs::create_dir_all(target.parent().expect("组件路径有父目录")).expect("创建组件目录");
         fs::write(&target, b"x").expect("预置组件文件");
     }
-    fs::write(
-        base.join("xberg-runtime-path.txt"),
-        component.to_str().expect("测试路径有效"),
-    )
-    .expect("模拟升级前的目录选择");
+    guard.set_runtime_dir(&component);
     component
 }
 
@@ -129,7 +115,7 @@ fn install_component(base: &Path) -> PathBuf {
 #[test]
 fn media_component_ready_returns_component_dir() {
     let guard = redirect_component_env();
-    let component = install_component(guard.root.path());
+    let component = install_component(&guard);
     let resolved = media_component_dir().expect("齐全组件应通过在位校验");
     assert_eq!(resolved, component);
     assert_eq!(
@@ -143,7 +129,7 @@ fn media_component_ready_returns_component_dir() {
 #[test]
 fn media_component_incomplete_reports_missing_file() {
     let guard = redirect_component_env();
-    let component = install_component(guard.root.path());
+    let component = install_component(&guard);
     fs::remove_file(component.join("ffmpeg").join("avcodec-63.dll")).expect("删除一个 DLL");
     let error = media_component_dir().expect_err("不完整组件必须失败");
     assert!(
@@ -165,7 +151,7 @@ fn media_component_saved_dir_points_at_local_tree() {
     let external = guard.root.path().join("external-component");
     fs::create_dir_all(&external).expect("创建外部组件目录");
     fs::write(external.join("xberg.exe"), b"x").expect("预置外部组件文件");
-    jchtools_foundation::xberg_settings::save(&external).expect("经设置链保存本地组件目录");
+    guard.set_runtime_dir(&external);
     let resolved = media_component_dir().expect_err("外部树缺模型时必须指出缺失项");
     assert!(resolved.contains("model.int8.onnx"), "{resolved}");
 }
@@ -288,225 +274,6 @@ fn concurrent_notice_repairs_publish_one_complete_notice() {
         "并发许可证修复失败：{results:?}"
     );
     assert_eq!(fs::read(&target).unwrap(), fs::read(&expected).unwrap());
-}
-
-// ── Xberg 推理组件包：下载安装、复用、失败保护与版本一致性（XB-09/XB-10）──
-
-/// 构造两成员（xberg.exe + 字典）的推理组件包夹具：内存 zip + 对应清单。
-fn fixture_inference_pack() -> (InferenceManifest, Vec<u8>) {
-    let exe = b"fake-xberg-exe-bytes".to_vec();
-    let dict = b"fake-snapshot-dict".to_vec();
-    let mut cursor = std::io::Cursor::new(Vec::new());
-    {
-        use std::io::Write as IoWrite;
-        let mut writer = zip::ZipWriter::new(&mut cursor);
-        let options = zip::write::SimpleFileOptions::default();
-        writer
-            .start_file("pkg/xberg.exe", options)
-            .expect("写入 zip 成员");
-        writer.write_all(&exe).expect("写入成员字节");
-        writer
-            .start_file("pkg/models/snapshot-ocr/dict.txt", options)
-            .expect("写入 zip 成员");
-        writer.write_all(&dict).expect("写入成员字节");
-        writer.finish().expect("完成 zip");
-    }
-    let archive = cursor.into_inner();
-    let manifest = InferenceManifest {
-        tag: "vtest-inference".to_string(),
-        url: "https://fixtures.invalid/inference.zip".to_string(),
-        size_bytes: archive.len() as u64,
-        sha256: sha256_bytes(&archive),
-        members: vec![
-            InferenceMember {
-                path: "pkg/xberg.exe".to_string(),
-                install_path: "xberg.exe".to_string(),
-                size_bytes: exe.len() as u64,
-                sha256: sha256_bytes(&exe),
-            },
-            InferenceMember {
-                path: "pkg/models/snapshot-ocr/dict.txt".to_string(),
-                install_path: "models/snapshot-ocr/dict.txt".to_string(),
-                size_bytes: dict.len() as u64,
-                sha256: sha256_bytes(&dict),
-            },
-        ],
-    };
-    (manifest, archive)
-}
-
-/// 注入式下载器：供给内存字节、可编程失败、记录调用次数。
-struct FakeInferenceDownloader {
-    archive: Vec<u8>,
-    fail: bool,
-    calls: usize,
-}
-
-impl AssetDownloader for FakeInferenceDownloader {
-    fn download(
-        &mut self,
-        _url: &str,
-        destination: &Path,
-        _expected_size: u64,
-        _expected_sha256: &str,
-        _cancel: &AtomicBool,
-        _progress: &mut dyn FnMut(String),
-    ) -> Result<(), String> {
-        self.calls += 1;
-        if self.fail {
-            return Err("模拟下载失败".to_string());
-        }
-        fs::write(destination, &self.archive).map_err(|error| error.to_string())
-    }
-}
-
-fn run_install(
-    inference: &InferenceManifest,
-    root: &Path,
-    downloader: &mut FakeInferenceDownloader,
-) -> Result<(), String> {
-    let staging = root.join("staging");
-    fs::create_dir_all(&staging).expect("创建 staging");
-    let cancel = AtomicBool::new(false);
-    let mut progress = |_message: String| {};
-    install_inference_pack(
-        inference,
-        &staging,
-        root,
-        &cancel,
-        downloader,
-        &mut progress,
-    )
-}
-
-// 覆盖 XB-10：组件包按成员落位到 xberg-inference/<tag>/，旧版本目录被移除。
-#[test]
-fn inference_pack_installs_members_and_prunes_old_tags() {
-    let root = tempfile::tempdir().expect("创建测试根");
-    let (manifest, archive) = fixture_inference_pack();
-    let old = root.path().join("xberg-inference").join("vold");
-    fs::create_dir_all(&old).expect("预置旧版本目录");
-    fs::write(old.join("xberg.exe"), b"old").expect("预置旧文件");
-
-    let mut downloader = FakeInferenceDownloader {
-        archive,
-        fail: false,
-        calls: 0,
-    };
-    run_install(&manifest, root.path(), &mut downloader).expect("安装推理组件包应成功");
-
-    let component = root.path().join("xberg-inference").join("vtest-inference");
-    assert_eq!(
-        fs::read(component.join("xberg.exe")).expect("xberg.exe 已安装"),
-        b"fake-xberg-exe-bytes"
-    );
-    assert_eq!(
-        fs::read(
-            component
-                .join("models")
-                .join("snapshot-ocr")
-                .join("dict.txt")
-        )
-        .expect("字典已安装"),
-        b"fake-snapshot-dict"
-    );
-    assert!(!old.exists(), "旧版本目录必须被移除（不混用版本）");
-    assert_eq!(downloader.calls, 1);
-    inference_ready(&manifest, root.path()).expect("安装后成员级校验应通过");
-}
-
-// 覆盖 XB-10「保留已校验资产」：已验证安装不重下，下载器不得被调用。
-#[test]
-fn inference_pack_reuse_skips_download() {
-    let root = tempfile::tempdir().expect("创建测试根");
-    let (manifest, archive) = fixture_inference_pack();
-    let mut downloader = FakeInferenceDownloader {
-        archive,
-        fail: false,
-        calls: 0,
-    };
-    run_install(&manifest, root.path(), &mut downloader).expect("首次安装应成功");
-    run_install(&manifest, root.path(), &mut downloader).expect("复用安装应成功");
-    assert_eq!(downloader.calls, 1, "已校验组件不得重复下载");
-}
-
-// 覆盖 XB-09/T-05：归档摘要不符时安装失败，已有安装不受影响。
-#[test]
-fn inference_pack_bad_archive_keeps_existing_install() {
-    let root = tempfile::tempdir().expect("创建测试根");
-    let (manifest, archive) = fixture_inference_pack();
-    let mut downloader = FakeInferenceDownloader {
-        archive,
-        fail: false,
-        calls: 0,
-    };
-    run_install(&manifest, root.path(), &mut downloader).expect("首次安装应成功");
-
-    // 破坏一个已安装成员触发重装，再供给坏归档。
-    let component = root.path().join("xberg-inference").join(&manifest.tag);
-    fs::write(component.join("xberg.exe"), b"tampered").expect("破坏一个成员");
-    let mut corrupt = FakeInferenceDownloader {
-        archive: b"corrupt-archive".to_vec(),
-        fail: false,
-        calls: 0,
-    };
-    let error = run_install(&manifest, root.path(), &mut corrupt).expect_err("摘要不符必须失败");
-    assert!(error.contains("校验失败"), "错误应说明校验失败：{error}");
-    assert_eq!(corrupt.calls, 1);
-}
-
-// 覆盖 XB-09：成员被篡改时成员级校验必须发现（不因同名文件认定兼容）。
-#[test]
-fn inference_ready_detects_tampered_member() {
-    let root = tempfile::tempdir().expect("创建测试根");
-    let (manifest, archive) = fixture_inference_pack();
-    let mut downloader = FakeInferenceDownloader {
-        archive,
-        fail: false,
-        calls: 0,
-    };
-    run_install(&manifest, root.path(), &mut downloader).expect("首次安装应成功");
-    let component = root.path().join("xberg-inference").join("vtest-inference");
-    fs::write(component.join("xberg.exe"), b"tampered").expect("篡改成员");
-    let error = inference_ready(&manifest, root.path()).expect_err("篡改必须被成员级校验发现");
-    assert!(error.contains("xberg.exe"), "错误应指明成员：{error}");
-}
-
-// 覆盖 XB-09：目录 tag 与清单不一致时明确报错并指引更新，不静默使用。
-#[test]
-fn resolve_component_with_tag_mismatch_errors() {
-    let root = tempfile::tempdir().expect("创建测试根");
-    let base = root.path().join("xberg-inference");
-    let installed = base.join("vinstalled");
-    fs::create_dir_all(&installed).expect("预置安装目录");
-    let error = resolve_component_with_tag(&base, Some("vexpected"), "未配置")
-        .expect_err("版本不一致必须报错");
-    assert!(
-        error.contains("vexpected") && error.contains("更新"),
-        "错误应指明清单要求并指引更新：{error}"
-    );
-    resolve_component_with_tag(&base, Some("vinstalled"), "未配置").expect("一致时应正常解析");
-    resolve_component_with_tag(&base, None, "未配置").expect("无清单 tag 时唯一目录可解析");
-}
-
-// 覆盖 XB-09 自愈：多目录（如一次清理失败残留旧版本）时优先选中清单 tag
-// 目录，不阻塞使用；无清单 tag 目录才报错。
-#[test]
-fn resolve_component_multiple_dirs_prefers_manifest_tag() {
-    let root = tempfile::tempdir().expect("创建测试根");
-    let base = root.path().join("xberg-inference");
-    for tag in ["vnew", "vold"] {
-        fs::create_dir_all(base.join(tag)).expect("预置版本目录");
-    }
-    let resolved =
-        resolve_component_with_tag(&base, Some("vnew"), "未配置").expect("应选中清单 tag 目录");
-    assert_eq!(
-        resolved.file_name().and_then(|name| name.to_str()),
-        Some("vnew")
-    );
-    let error = resolve_component_with_tag(&base, Some("vabsent"), "未配置")
-        .expect_err("清单 tag 不在场必须报错");
-    assert!(error.contains("vabsent"), "错误应指明缺失 tag：{error}");
 }
 
 // ── B-1/B-2：staging 清理降级与残留兜底清理 ──
@@ -712,7 +479,7 @@ fn readiness_inference_pack_honors_configured_component_dir() {
         fs::write(&target, b"replaced-engine").expect("预置桩成员（字节与清单不同）");
     }
     fs::write(external.join("xberg.exe"), b"engine").expect("预置引擎文件供设置链校验");
-    jchtools_foundation::xberg_settings::save(&external).expect("经设置链保存组件目录");
+    guard.set_runtime_dir(&external);
 
     super::readiness_inference_pack(&manifest, guard.root.path())
         .expect("桩字节成员应通过存在性检查（替换引擎免摘要校验）");
@@ -747,4 +514,152 @@ fn validate_runtime_dir_presence_only_accepts_replaced_engine() {
         error.contains("xberg.exe") && error.contains("缺失"),
         "错误应指认缺失成员：{error}"
     );
+}
+
+#[test]
+fn manifest_tamper_branches_are_rejected() {
+    fn tampered(mutate: impl FnOnce(&mut serde_json::Value)) -> Result<(), String> {
+        let mut value: serde_json::Value =
+            serde_json::from_str(super::MANIFEST).expect("内置清单必须是合法 JSON");
+        mutate(&mut value);
+        super::parse_manifest(&value.to_string()).map(|_| ())
+    }
+    assert!(tampered(|value| value["schema_version"] = serde_json::json!(2)).is_err());
+    assert!(
+        tampered(|value| value["xberg"]["tag"] = serde_json::json!("v2099.1"))
+            .unwrap_err()
+            .contains("不一致")
+    );
+    assert!(tampered(|value| value["xberg"]["archive_url"] = serde_json::json!("")).is_err());
+    assert!(tampered(|value| value["xberg"]["archive_size_bytes"] = serde_json::json!(0)).is_err());
+    assert!(
+        tampered(|value| value["xberg"]["archive_sha256"] = serde_json::json!("short")).is_err()
+    );
+    assert!(
+        tampered(|value| value["xberg"]["members"][0]["path"] = serde_json::json!("../evil"))
+            .is_err()
+    );
+    assert!(
+        tampered(|value| value["xberg_inference"]["tag"] = serde_json::json!("bad/tag")).is_err()
+    );
+    assert!(tampered(|value| value["xberg_inference"]["url"] = serde_json::json!("")).is_err());
+    assert!(
+        tampered(|value| value["xberg_inference"]["size_bytes"] = serde_json::json!(0)).is_err()
+    );
+    assert!(
+        tampered(|value| value["xberg_inference"]["sha256"] = serde_json::json!("short")).is_err()
+    );
+    assert!(
+        tampered(|value| value["xberg_inference"]["members"] = serde_json::json!([]))
+            .unwrap_err()
+            .contains("成员清单为空")
+    );
+    assert!(tampered(|value| {
+        value["xberg_inference"]["members"][0]["install_path"] = serde_json::json!("../evil");
+    })
+    .is_err());
+    assert!(super::parse_manifest("{not json").is_err());
+    assert!(super::parse_manifest("{}").is_err());
+}
+
+#[test]
+fn notice_write_error_is_reported() {
+    let guard = redirect_component_env();
+    let manifest = load_manifest().expect("内置清单必须可解析");
+    let missing_parent = guard.root.path().join("no-such-dir/THIRD_PARTY_NOTICES.md");
+    assert!(write_notice(&missing_parent, &manifest).is_err());
+    assert_eq!(super::asset_root(), guard.root.path());
+}
+
+#[test]
+fn ensure_notice_blocked_by_file_and_validate_runtime_dir_rejects_file() {
+    let guard = redirect_component_env();
+    fs::write(guard.root.path().join("licenses"), b"blocking file").unwrap();
+    assert!(super::ensure_document_notice().is_err());
+
+    let file_path = guard.root.path().join("a-file");
+    fs::write(&file_path, b"x").unwrap();
+    let error = super::validate_runtime_dir(&file_path).unwrap_err();
+    assert!(error.contains("不是目录"), "{error}");
+    let missing = guard.root.path().join("no-such-dir");
+    assert!(super::validate_runtime_dir(&missing).is_err());
+}
+
+#[test]
+fn runtime_dir_none_without_saved_override() {
+    let _guard = redirect_component_env();
+    assert_eq!(super::load_saved_runtime_dir().unwrap(), None);
+    let error = super::runtime_dir().unwrap_err();
+    assert!(error.contains("未找到 Xberg 运行目录"), "{error}");
+    assert!(super::initialize(&AtomicBool::new(false), |_| {}).is_err());
+}
+
+#[test]
+fn initialize_staged_replaces_blocking_licenses_file_then_ready() {
+    let guard = redirect_component_env();
+    let runtime = guard.root.path().join("runtime");
+    for member in load_manifest().expect("读取清单").xberg.members {
+        if !jchtools_xberg::xberg_runtime::asset_for_scenario(&member.path, "document") {
+            continue;
+        }
+        let target = runtime.join(&member.path);
+        fs::create_dir_all(target.parent().expect("成员路径有父目录")).expect("创建成员目录");
+        fs::write(target, b"replaced-engine").expect("预置成员");
+    }
+    guard.set_runtime_dir(&runtime);
+    // licenses 被普通文件占用：readiness 的 notice 补写失败，初始化走
+    // staging 路径，以整目录原子替换把许可目录真正就位。
+    fs::write(guard.root.path().join("licenses"), b"blocking file").unwrap();
+    let mut messages = Vec::new();
+    super::initialize(&AtomicBool::new(false), |message| messages.push(message))
+        .expect("staging 就位应成功");
+    assert!(messages
+        .iter()
+        .any(|message| message.contains("初始化完成")));
+    let notice = guard.root.path().join("licenses/THIRD_PARTY_NOTICES.md");
+    assert!(notice.is_file(), "{}", notice.display());
+
+    // 再次初始化走已就绪早退路径。
+    let mut messages = Vec::new();
+    super::initialize(&AtomicBool::new(false), |message| messages.push(message))
+        .expect("已就绪应直接通过");
+    assert_eq!(messages, vec!["转 Markdown 组件已就绪".to_string()]);
+}
+
+#[test]
+fn initialize_recreates_missing_asset_root() {
+    let guard = redirect_component_env();
+    let root = guard.root.path().to_path_buf();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(super::initialize(&AtomicBool::new(false), |_| {}).is_err());
+    assert!(root.is_dir(), "初始化应重建资产根目录");
+}
+
+#[test]
+fn saved_directory_survives_notice_publication_failure() {
+    let guard = redirect_component_env();
+    let runtime = guard.root.path().join("engine");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(runtime.join("xberg.exe"), b"presence only").unwrap();
+    let licenses = guard.root.path().join("licenses");
+    fs::create_dir(&licenses).unwrap();
+    let target = licenses.join("THIRD_PARTY_NOTICES.md");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), b"external directory").unwrap();
+
+    let error = super::save_runtime_dir(&runtime).unwrap_err();
+    assert!(
+        error.contains("目录已保存") && error.contains("许可证"),
+        "{error}"
+    );
+    assert_eq!(super::load_saved_runtime_dir().unwrap(), Some(runtime));
+    assert_eq!(
+        fs::read(target.join("keep")).unwrap(),
+        b"external directory"
+    );
+    assert!(!fs::read_dir(guard.root.path()).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".notice-staging-")));
 }

@@ -163,7 +163,6 @@ def build(work: Path, version: str | None, verify_group: str | None) -> Path:
             "RemoteSigned",
             "-File",
             str(ROOT / "scripts/package-windows.ps1"),
-            "-SkipTests",
             *options,
             "-DestinationRoot",
             str(work),
@@ -503,12 +502,7 @@ def main() -> None:
 
 def publish_current(repo: Maven, *, release: bool, repair_index: Path | None) -> None:
     work = ROOT / ".tmp" / f"cnb-{uuid.uuid4().hex}"
-    _ = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/make_tmp.py"), "workspace", "--destination", str(work)],
-        cwd=ROOT,
-        env=build_environment(debug=False),
-        check=True,
-    )
+    work.mkdir(parents=True, exist_ok=True)
     try:
         version = app_version() if release else None
         if version is None:

@@ -2,7 +2,10 @@
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
-use super::command::{output_text, run_git, run_git_ok, summarize};
+use super::command::{output_text, summarize, GitRunner, ProcessGit};
+
+#[cfg(test)]
+mod tests;
 
 /// 仓库基本信息（G-02 验证结果）。
 #[derive(Debug)]
@@ -74,8 +77,8 @@ pub enum MiddleState {
     Other(&'static str),
 }
 
-pub(super) fn git_dir(git: &Path, repo: &Path) -> Result<PathBuf> {
-    let text = run_git_ok(git, repo, &["rev-parse", "--git-path", "."])?;
+pub(super) fn git_dir(git: &dyn GitRunner, repo: &Path) -> Result<PathBuf> {
+    let text = git.run_ok(repo, &["rev-parse", "--git-path", "."])?;
     let dir = PathBuf::from(text.trim());
     Ok(if dir.is_absolute() {
         dir
@@ -84,8 +87,8 @@ pub(super) fn git_dir(git: &Path, repo: &Path) -> Result<PathBuf> {
     })
 }
 
-pub(super) fn unresolved_paths(git: &Path, repo: &Path) -> Result<Vec<String>> {
-    let text = run_git_ok(git, repo, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
+pub(super) fn unresolved_paths(git: &dyn GitRunner, repo: &Path) -> Result<Vec<String>> {
+    let text = git.run_ok(repo, &["diff", "--name-only", "--diff-filter=U", "-z"])?;
     Ok(text
         .split('\0')
         .filter(|path| !path.is_empty())
@@ -95,6 +98,10 @@ pub(super) fn unresolved_paths(git: &Path, repo: &Path) -> Result<Vec<String>> {
 
 /// 检查仓库中间态（G-06：无法安全保证时拒绝；G-11：merge 冲突等待用户）。
 pub fn middle_state(git: &Path, repo: &Path) -> Result<MiddleState> {
+    middle_state_with(&ProcessGit::new(git), repo)
+}
+
+pub(super) fn middle_state_with(git: &dyn GitRunner, repo: &Path) -> Result<MiddleState> {
     let dir = git_dir(git, repo)?;
     if dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists() {
         return Ok(MiddleState::Other("rebase"));
@@ -115,19 +122,23 @@ pub fn middle_state(git: &Path, repo: &Path) -> Result<MiddleState> {
 /// 读取当前分支 upstream 的结构化远端与分支名（F09）：远端取
 /// `branch.<b>.remote`（本地 upstream 时为 "."），分支取 `branch.<b>.merge`
 /// 去掉 `refs/heads/` 前缀（可含斜杠）。不从 upstream 显示串拆分。
-fn read_branch_upstream(git: &Path, root: &Path, branch: &str) -> Result<(String, String)> {
-    let remote = run_git_ok(
-        git,
-        root,
-        &["config", "--get", &format!("branch.{branch}.remote")],
-    )
-    .map_err(|error| anyhow::anyhow!("无法读取 branch.{branch}.remote：{error:#}"))?;
-    let merge = run_git_ok(
-        git,
-        root,
-        &["config", "--get", &format!("branch.{branch}.merge")],
-    )
-    .map_err(|error| anyhow::anyhow!("无法读取 branch.{branch}.merge：{error:#}"))?;
+fn read_branch_upstream(
+    git: &dyn GitRunner,
+    root: &Path,
+    branch: &str,
+) -> Result<(String, String)> {
+    let remote = git
+        .run_ok(
+            root,
+            &["config", "--get", &format!("branch.{branch}.remote")],
+        )
+        .map_err(|error| anyhow::anyhow!("无法读取 branch.{branch}.remote：{error:#}"))?;
+    let merge = git
+        .run_ok(
+            root,
+            &["config", "--get", &format!("branch.{branch}.merge")],
+        )
+        .map_err(|error| anyhow::anyhow!("无法读取 branch.{branch}.merge：{error:#}"))?;
     let upstream_branch = merge
         .trim()
         .strip_prefix("refs/heads/")
@@ -138,19 +149,26 @@ fn read_branch_upstream(git: &Path, root: &Path, branch: &str) -> Result<(String
 
 /// 验证仓库并读取基本信息（G-02）：目录存在、有效仓库、有检出分支、有 upstream。
 pub fn inspect(git: &Path, repo: &Path) -> Result<RepoInfo> {
-    let top = run_git_ok(git, repo, &["rev-parse", "--show-toplevel"])
+    inspect_with(&ProcessGit::new(git), repo)
+}
+
+pub(super) fn inspect_with(git: &dyn GitRunner, repo: &Path) -> Result<RepoInfo> {
+    let top = git
+        .run_ok(repo, &["rev-parse", "--show-toplevel"])
         .map_err(|error| anyhow::anyhow!("不是有效的 Git repository：{error:#}"))?;
     let root = PathBuf::from(top.trim());
-    let branch = run_git_ok(git, repo, &["symbolic-ref", "--short", "HEAD"]).map_err(|_| {
-        anyhow::anyhow!("当前没有检出的 branch（处于 detached HEAD），无法使用本工具")
-    })?;
+    let branch = git
+        .run_ok(repo, &["symbolic-ref", "--short", "HEAD"])
+        .map_err(|_| {
+            anyhow::anyhow!("当前没有检出的 branch（处于 detached HEAD），无法使用本工具")
+        })?;
     let branch = branch.trim().to_owned();
-    let upstream = run_git_ok(
-        git,
-        repo,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    )
-    .map_err(|_| anyhow::anyhow!("当前 branch「{branch}」未配置 upstream，无法推送"))?;
+    let upstream = git
+        .run_ok(
+            repo,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        )
+        .map_err(|_| anyhow::anyhow!("当前 branch「{branch}」未配置 upstream，无法推送"))?;
     let (upstream_remote, upstream_branch) = read_branch_upstream(git, &root, &branch)?;
     Ok(RepoInfo {
         root,
@@ -164,12 +182,15 @@ pub fn inspect(git: &Path, repo: &Path) -> Result<RepoInfo> {
 /// 扫描当前未提交变更（G-12：以 git status 为准，不做深度文件遍历）。
 /// untracked 目录按 `--untracked-files=all` 展开到文件。
 pub fn status_changes(git: &Path, root: &Path) -> Result<Vec<FileChange>> {
-    let out = run_git(
-        git,
+    status_changes_with(&ProcessGit::new(git), root)
+}
+
+pub(super) fn status_changes_with(git: &dyn GitRunner, root: &Path) -> Result<Vec<FileChange>> {
+    let out = git.run(
         root,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )?;
-    if !out.status.success() {
+    if !out.success {
         bail!(
             "git status 失败：{}",
             summarize(&output_text(&out.stderr), &output_text(&out.stdout))

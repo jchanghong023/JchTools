@@ -1,7 +1,7 @@
 use super::{count, ClipBridge, Input, Item, LIMIT};
 use jchtools_cross_clipboard::clipboard_png;
 use jchtools_ui::ClipPart;
-use slint::{ModelRc, VecModel};
+use slint::{ModelRc, SharedString, VecModel};
 use std::sync::Arc;
 
 pub(super) const EDIT_LIMIT: usize = 10 * 1024;
@@ -28,9 +28,12 @@ fn row(item: &Item) -> ClipPart {
 }
 
 impl Input {
-    pub(super) fn prepare(self) -> Result<Vec<Item>, String> {
+    pub(super) fn prepare(
+        self,
+        paste: impl FnOnce() -> Result<Self, String>,
+    ) -> Result<Vec<Item>, String> {
         let input = if matches!(self, Self::Paste) {
-            Self::paste()?
+            paste()?
         } else {
             self
         };
@@ -53,6 +56,32 @@ impl Input {
     }
 }
 
+pub(in crate::gui) trait DraftView {
+    fn get_editing(&self) -> i32;
+    fn get_draft(&self) -> SharedString;
+    fn set_editing(&self, index: i32);
+    fn set_draft(&self, text: SharedString);
+    fn set_parts(&self, rows: Vec<ClipPart>);
+}
+
+impl DraftView for ClipBridge<'_> {
+    fn get_editing(&self) -> i32 {
+        self.get_editing()
+    }
+    fn get_draft(&self) -> SharedString {
+        self.get_draft()
+    }
+    fn set_editing(&self, index: i32) {
+        self.set_editing(index);
+    }
+    fn set_draft(&self, text: SharedString) {
+        self.set_draft(text);
+    }
+    fn set_parts(&self, rows: Vec<ClipPart>) {
+        self.set_parts(ModelRc::new(VecModel::from(rows)));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Draft {
     parts: Vec<Arc<Item>>,
@@ -60,22 +89,69 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    pub(super) fn bytes(&self, v: &ClipBridge<'_>) -> usize {
+    pub(super) fn availability(
+        &self,
+        v: &impl DraftView,
+        configured: bool,
+        preparing: bool,
+        sending: bool,
+    ) -> (usize, bool) {
         let editing = self
             .parts
             .get(v.get_editing() as usize)
             .map_or(0, |s| s.len());
-        self.bytes - editing + v.get_draft().len()
+        let draft = v.get_draft();
+        let saved = self.bytes - editing;
+        let bytes = saved + draft.len();
+        let can_send = configured
+            && !preparing
+            && !sending
+            && bytes <= LIMIT
+            && (saved != 0 || !draft.trim().is_empty());
+        (bytes, can_send)
     }
 
-    fn refresh(&mut self, v: &ClipBridge<'_>) {
+    pub(super) fn set_text(&mut self, v: &impl DraftView, text: String, caret: i32) -> i32 {
+        if text.len() > EDIT_LIMIT {
+            self.large_text(v, text);
+            0
+        } else {
+            v.set_draft(text.as_str().into());
+            caret
+        }
+    }
+
+    pub(super) fn complete_paste(
+        &mut self,
+        v: &impl DraftView,
+        mut items: Vec<Item>,
+        selection: impl FnOnce() -> (i32, i32),
+    ) -> Option<String> {
+        let [Item::Text(text)] = items.as_mut_slice() else {
+            self.append(v, items);
+            return None;
+        };
+        let text = std::mem::take(text);
+        if text.len() <= EDIT_LIMIT {
+            return Some(text);
+        }
+        let draft = v.get_draft();
+        let text = if draft.is_empty() {
+            text
+        } else {
+            let (start, end) = selection();
+            super::replace(&draft, &text, start, end).0
+        };
+        self.large_text(v, text);
+        None
+    }
+
+    fn refresh(&mut self, v: &impl DraftView) {
         self.bytes = self.parts.iter().map(|s| s.len()).sum();
-        v.set_parts(ModelRc::new(VecModel::from(
-            self.parts.iter().map(|item| row(item)).collect::<Vec<_>>(),
-        )));
+        v.set_parts(self.parts.iter().map(|item| row(item)).collect());
     }
 
-    fn save_editor(&mut self, v: &ClipBridge<'_>) {
+    fn save_editor(&mut self, v: &impl DraftView) {
         let i = v.get_editing() as usize;
         let text = v.get_draft();
         if text.is_empty() {
@@ -94,7 +170,7 @@ impl Draft {
         v.set_draft(Default::default());
     }
 
-    pub(super) fn edit(&mut self, v: &ClipBridge<'_>, index: i32) {
+    pub(super) fn edit(&mut self, v: &impl DraftView, index: i32) {
         let next = self.parts.get(index as usize).cloned();
         let finish = index == v.get_editing();
         self.save_editor(v);
@@ -111,7 +187,7 @@ impl Draft {
         self.refresh(v);
     }
 
-    pub(super) fn large_text(&mut self, v: &ClipBridge<'_>, text: String) {
+    fn large_text(&mut self, v: &impl DraftView, text: String) {
         let item = Arc::new(Item::Text(text));
         if let Some(slot) = self.parts.get_mut(v.get_editing() as usize) {
             *slot = item;
@@ -123,13 +199,13 @@ impl Draft {
         self.refresh(v);
     }
 
-    pub(super) fn append(&mut self, v: &ClipBridge<'_>, items: Vec<Item>) {
+    pub(super) fn append(&mut self, v: &impl DraftView, items: Vec<Item>) {
         self.save_editor(v);
         self.parts.extend(items.into_iter().map(Arc::new));
         self.refresh(v);
     }
 
-    pub(super) fn remove(&mut self, v: &ClipBridge<'_>, index: i32) {
+    pub(super) fn remove(&mut self, v: &impl DraftView, index: i32) {
         if index as usize >= self.parts.len() {
             return;
         }
@@ -143,14 +219,14 @@ impl Draft {
         self.refresh(v);
     }
 
-    pub(super) fn clear(&mut self, v: &ClipBridge<'_>) {
+    pub(super) fn clear(&mut self, v: &impl DraftView) {
         self.parts.clear();
         v.set_draft(Default::default());
         v.set_editing(-1);
         self.refresh(v);
     }
 
-    pub(super) fn snapshot(&self, v: &ClipBridge<'_>) -> Vec<Arc<Item>> {
+    pub(super) fn snapshot(&self, v: &impl DraftView) -> Vec<Arc<Item>> {
         let mut items = self.parts.clone();
         let text = v.get_draft();
         let i = v.get_editing() as usize;

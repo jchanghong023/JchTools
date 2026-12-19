@@ -1,9 +1,12 @@
 use rusqlite::{params, Transaction};
 
 use super::{StorageError, Stored, SCHEMA};
-use crate::codeagent::decrypt_token;
+use crate::codeagent::CheckResult;
 
-pub(super) fn upgrade(tx: &Transaction<'_>) -> Stored<()> {
+pub(super) fn upgrade(
+    tx: &Transaction<'_>,
+    decrypt: impl Fn(&[u8]) -> Result<String, CheckResult>,
+) -> Stored<()> {
     tx.execute_batch(include_str!("migrate_prepare.sql"))?;
     tx.execute_batch(SCHEMA)?;
     {
@@ -19,7 +22,7 @@ pub(super) fn upgrade(tx: &Transaction<'_>) -> Stored<()> {
                 .get_ref(1)?
                 .as_blob()
                 .map_err(|_| StorageError::LegacyEmployee)?;
-            let employee = decrypt_token(ciphertext).map_err(|_| StorageError::LegacyEmployee)?;
+            let employee = decrypt(ciphertext).map_err(|_| StorageError::LegacyEmployee)?;
             insert.execute(params![id, employee])?;
         }
     }

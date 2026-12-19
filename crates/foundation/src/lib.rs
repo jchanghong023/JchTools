@@ -6,21 +6,27 @@ pub mod download_http;
 pub mod logging;
 pub mod perf;
 pub mod process_identity;
-pub mod proxy_config;
 #[cfg(windows)]
 pub mod process_job;
-#[cfg(feature = "realtest")]
-pub mod realtest;
-#[cfg(all(test, feature = "realtest"))]
-mod realtest_batch;
-#[cfg(all(test, feature = "realtest"))]
-mod realtest_permissions;
+pub mod proxy_config;
 pub mod system_proxy;
 pub mod xberg_settings;
+
+/// RegGetValueW 的原生边界；系统代理和安装目录查询使用各自的根键和视图。
+#[cfg(windows)]
+type RegistryQuery = unsafe extern "system" fn(
+    windows_sys::Win32::System::Registry::HKEY,
+    *const u16,
+    *const u16,
+    u32,
+    *mut u32,
+    *mut std::ffi::c_void,
+    *mut u32,
+) -> u32;
 
 /// 与主程序共用工作区版本，不取各功能模块的独立版本。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 隔离测试支持；环境覆盖只在测试或显式 `test-hooks` 特性下可用。
-#[cfg(any(test, feature = "test-hooks"))]
+/// 隔离测试支持；只在本包单元测试编译时可用。
+#[cfg(test)]
 pub mod test_support;

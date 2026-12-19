@@ -207,4 +207,62 @@ mod tests {
         ];
         assert!(std::ptr::eq(select_best(&attempts), &raw const attempts[0]));
     }
+
+    fn attempt(text: &str, score: f64, rotation_degrees: u16) -> RecognitionAttempt {
+        RecognitionAttempt {
+            text: text.to_string(),
+            score,
+            rotation_degrees,
+        }
+    }
+
+    #[test]
+    fn aspect_threshold_is_strict() {
+        // 高/宽恰为 1.3 时不触发竖排规则，回落到低置信度规则。
+        assert_eq!(additional_rotations(13.0, 10.0, 0.9), [] as [u16; 0]);
+        assert_eq!(additional_rotations(13.0, 10.0, 0.49), vec![180]);
+    }
+
+    #[test]
+    fn rotation_preference_orders_180_then_90_then_270() {
+        let attempts = vec![attempt("x", 0.8, 90), attempt("x", 0.8, 180)];
+        assert_eq!(select_best(&attempts), &attempts[1]);
+        let attempts = vec![attempt("x", 0.8, 270), attempt("x", 0.8, 90)];
+        assert_eq!(select_best(&attempts), &attempts[1]);
+        // 契约外角度与 270 同为最低偏好：完全并列保留先出现者。
+        let attempts = vec![attempt("x", 0.8, 45), attempt("x", 0.8, 270)];
+        assert!(std::ptr::eq(select_best(&attempts), &raw const attempts[0]));
+    }
+
+    #[test]
+    fn nan_score_ties_then_nonempty_text_wins() {
+        let attempts = vec![attempt("", f64::NAN, 0), attempt("文字", 0.5, 270)];
+        assert_eq!(select_best(&attempts), &attempts[1]);
+        let attempts = vec![attempt("文字", f64::NAN, 270), attempt("", 0.5, 0)];
+        assert!(std::ptr::eq(select_best(&attempts), &raw const attempts[0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "crop dimensions must be positive")]
+    fn additional_rotations_rejects_nonpositive_crop() {
+        let _ = additional_rotations(0.0, 10.0, 0.9);
+    }
+
+    #[test]
+    #[should_panic(expected = "initial_score")]
+    fn additional_rotations_rejects_nan_score() {
+        let _ = additional_rotations(10.0, 10.0, f64::NAN);
+    }
+
+    #[test]
+    #[should_panic(expected = "initial_score")]
+    fn additional_rotations_rejects_out_of_range_score() {
+        let _ = additional_rotations(10.0, 10.0, 1.1);
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one recognition attempt")]
+    fn select_best_rejects_empty_attempts() {
+        let _ = select_best(&[]);
+    }
 }

@@ -64,7 +64,6 @@ const BROKER_PROTOCOL: u64 = 3;
     elided_lifetimes_in_paths,
     single_use_lifetimes
 )]
-#[cfg(any(test, feature = "test-hooks"))]
 #[cfg(test)]
 #[path = "xberg_runtime_windows/tests.rs"]
 mod tests;

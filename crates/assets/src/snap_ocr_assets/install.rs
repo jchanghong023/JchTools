@@ -3,6 +3,9 @@ use super::manifest::{load_manifest, write_notice, SnapAsset, SnapAssetManifest}
 use super::readiness::{
     asset_ready, asset_root, readiness, readiness_inference_pack, worker_readiness,
 };
+#[cfg(test)]
+use super::readiness::{check_readiness_for, snapshot_readiness};
+
 use crate::asset_util::{
     atomic_replace_dir, atomic_replace_file, cleanup_stale_staging_dirs, ensure_not_cancelled,
     extract_zip_safely, finalize_staging, verify_file_with_cancel, AssetDownloader,
@@ -19,6 +22,26 @@ use uuid::Uuid;
 /// 删除本轮 staging 目录；最终位置已校验的资产跨重试复用、不重下；失败不覆盖
 /// 已经校验的完整资产。下载接缝共用 `crate::asset_util::AssetDownloader`。
 pub fn initialize(cancel: &AtomicBool, mut progress: impl FnMut(String)) -> Result<(), String> {
+    initialize_with(
+        cancel,
+        &mut progress,
+        asset_root,
+        load_manifest,
+        readiness,
+        readiness_inference_pack,
+        &mut NetworkDownloader,
+    )
+}
+
+pub(super) fn initialize_with(
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    root: impl FnOnce() -> std::path::PathBuf,
+    manifest: impl FnOnce() -> Result<SnapAssetManifest, String>,
+    check_ready: impl Fn() -> Result<(), String>,
+    check_inference: impl Fn(&Path) -> Result<(), String>,
+    downloader: &mut dyn AssetDownloader,
+) -> Result<(), String> {
     let span = jchtools_foundation::logging::operation_span("snap_ocr_assets", "initialize");
     let _entered = span.enter();
     let started = std::time::Instant::now();
@@ -26,7 +49,15 @@ pub fn initialize(cancel: &AtomicBool, mut progress: impl FnMut(String)) -> Resu
         event = "asset_initialize_started",
         "截图 OCR 组件初始化开始"
     );
-    let result = initialize_task(cancel, &mut progress);
+    let result = initialize_task(
+        cancel,
+        progress,
+        root,
+        manifest,
+        &check_ready,
+        &check_inference,
+        downloader,
+    );
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     match &result {
         Ok(()) => tracing::info!(
@@ -53,14 +84,22 @@ pub fn initialize(cancel: &AtomicBool, mut progress: impl FnMut(String)) -> Resu
     result
 }
 
-fn initialize_task(cancel: &AtomicBool, progress: &mut dyn FnMut(String)) -> Result<(), String> {
+fn initialize_task(
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    root: impl FnOnce() -> std::path::PathBuf,
+    manifest: impl FnOnce() -> Result<SnapAssetManifest, String>,
+    check_ready: &dyn Fn() -> Result<(), String>,
+    check_inference: &dyn Fn(&Path) -> Result<(), String>,
+    downloader: &mut dyn AssetDownloader,
+) -> Result<(), String> {
     let mut stage = "prepare";
     let result = (|| {
-        let root = asset_root();
+        let root = root();
         // B-2：先兜底清理历史残留的 staging（readiness 提前返回、取消后清理
         // 失败或进程崩溃都会残留 .staging-<uuid>，download.zip 残留可达约 291MB）。
         cleanup_stale_staging(&root);
-        if readiness().is_ok() {
+        if check_ready().is_ok() {
             tracing::debug!(
                 event = "asset_initialize_reused",
                 result = "already_ready",
@@ -71,21 +110,21 @@ fn initialize_task(cancel: &AtomicBool, progress: &mut dyn FnMut(String)) -> Res
         }
         ensure_not_cancelled(cancel)?;
         stage = "manifest";
-        let manifest = load_manifest()?;
+        let manifest = manifest()?;
         stage = "create_root";
         fs::create_dir_all(&root).map_err(|error| format!("创建资产目录失败：{error}"))?;
         let staging = root.join(format!(".staging-{}", Uuid::new_v4().simple()));
         stage = "create_staging";
         fs::create_dir_all(&staging).map_err(|error| format!("创建临时目录失败：{error}"))?;
-        let mut downloader = NetworkDownloader;
-        stage = "initialize_staged";
-        let result = initialize_staged(
+        let result = initialize_staged_with(
             &manifest,
             cancel,
             progress,
             &staging,
             &root,
-            &mut downloader,
+            downloader,
+            check_inference,
+            check_ready,
         );
         stage = "finalize_staging";
         finalize_staging(result, &staging, progress)
@@ -158,13 +197,44 @@ fn cleanup_expected_tag_residue(base: &Path) {
     }
 }
 
-pub(super) fn initialize_staged(
+
+
+/// 测试注入版：推理组件目录与最终就绪检查都用显式组件目录，
+/// 不经共享目录解析（避免测试读写真实用户配置）。
+#[cfg(test)]
+pub(super) fn initialize_staged_at_component(
+    manifest: &SnapAssetManifest,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    staging: &Path,
+    root: &Path,
+    component: &Path,
+    downloader: &mut dyn AssetDownloader,
+) -> Result<(), String> {
+    initialize_staged_with(
+        manifest,
+        cancel,
+        progress,
+        staging,
+        root,
+        downloader,
+        &|_| snapshot_readiness(component),
+        &|| check_readiness_for(manifest, root, || snapshot_readiness(component)),
+
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn initialize_staged_with(
+
     manifest: &SnapAssetManifest,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
     staging: &Path,
     root: &Path,
     downloader: &mut dyn AssetDownloader,
+    check_inference: &dyn Fn(&Path) -> Result<(), String>,
+    final_check: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     let mut stage = "assets";
@@ -198,7 +268,7 @@ pub(super) fn initialize_staged(
         }
         // XB-10：只校验共享目录，不下载、复制或改写用户的 Xberg。
         stage = "inference_readiness";
-        readiness_inference_pack(root)?;
+        check_inference(root)?;
         stage = "worker_manifest";
         let worker = manifest
             .workers
@@ -226,7 +296,7 @@ pub(super) fn initialize_staged(
         stage = "notice_install";
         atomic_replace_dir(&notice_stage, &root.join("licenses"))?;
         stage = "final_readiness";
-        readiness()?;
+        final_check()?;
         progress("截图 OCR 组件初始化完成".to_string());
         Ok(())
     })();

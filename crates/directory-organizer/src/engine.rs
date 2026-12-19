@@ -423,31 +423,35 @@ fn in_transaction(
     Ok(())
 }
 
-#[rustfmt::skip]
-#[warn(
-    warnings,
-    unused_must_use,
-    unreachable_patterns,
-    unreachable_pub,
-    unused_variables,
-    rust_2018_idioms,
-    explicit_outlives_requirements,
-    elided_lifetimes_in_paths,
-    single_use_lifetimes
-)]
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod lock_tests;
-#[rustfmt::skip]
-#[warn(
-    warnings,
-    unused_must_use,
-    unreachable_patterns,
-    unreachable_pub,
-    unused_variables,
-    rust_2018_idioms,
-    explicit_outlives_requirements,
-    elided_lifetimes_in_paths,
-    single_use_lifetimes
-)]
 #[cfg(test)]
 mod s05_scope_tests;
+#[cfg(test)]
+mod flow_tests;
+#[cfg(test)]
+mod apply_safety_tests;
+#[cfg(test)]
+mod cleanup_rules_tests;
+#[cfg(test)]
+mod dedup_plan_tests;
+#[cfg(test)]
+mod git_tree_tests;
+#[cfg(test)]
+mod lock_cancel_tests;
+#[cfg(test)]
+mod plan_actions_tests;
+#[cfg(test)]
+mod scan_classify_tests;
+#[cfg(test)]
+mod review_regressions_tests;
+#[cfg(test)]
+mod classify_shape_tests;
+#[cfg(test)]
+mod dedup_graph_tests;
+#[cfg(test)]
+mod fs_boundaries_tests;
+#[cfg(test)]
+mod execution_edges_tests;

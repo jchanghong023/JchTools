@@ -1,14 +1,19 @@
 //! 界面事件泵：排空回包、上屏日志并按需刷新运行指标。
-use super::codeagent::set_codeagent_observing;
 use super::{
-    apply_codeagent_messages, apply_idle_directory_messages, control, ensure_snap_supervisor,
-    gui_activity_in_flight, launch_markdown_conversion, log_panel_text, log_panel_visible,
-    push_event_log, request_fail_page, settings, start_markdown_readiness, wake_event_loop,
-    AppWindow, Cell, ComponentHandle, ConvertCounts, Duration, EventSender, FailChannelMsg,
-    FailRow, Instant, Ordering, PathBuf, Rc, RefCell, RuntimeMode, SnapMessage, State, Summary,
-    VecModel, FAIL_REFRESH_MIN,
+    apply_idle_directory_messages, control, gui_activity_in_flight, log_panel_text,
+    log_panel_visible, push_event_log, wake_event_loop, AppWindow, Cell, ComponentHandle,
+    ConvertCounts, Duration, EventSender, FailChannelMsg, FailRow, Instant, Ordering, PathBuf, Rc,
+    RefCell, RuntimeMode, SnapMessage, State, Summary, VecModel, FAIL_REFRESH_MIN,
 };
 use slint::{Timer, TimerMode};
+
+mod view;
+#[cfg(test)]
+pub(super) use view::MemoryView;
+pub(super) use view::PumpView;
+
+#[cfg(test)]
+mod tests;
 
 /// 回包和界面状态变化立即唤醒；只有引擎裸通道和共享进度需要在任务运行时每拍读取。
 pub(super) struct UiPump {
@@ -34,90 +39,66 @@ pub(super) struct UiPump {
 const LOG_REFRESH_MIN: Duration = Duration::from_millis(500);
 const RUN_REFRESH: Duration = Duration::from_millis(100);
 
+#[derive(Default)]
+struct PumpSchedule {
+    maintenance_due: Cell<Option<Instant>>,
+    codeagent_observing: Cell<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerChange {
+    StartProgress(Duration),
+    StopProgress,
+    StartMaintenance(Duration),
+    StopMaintenance,
+}
+
+impl PumpSchedule {
+    fn maintenance_fired(&self) {
+        self.maintenance_due.set(None);
+    }
+}
+
 /// 窗口会话持有驱动器；定时回调只持弱引用，不延长会话寿命。
 pub(super) struct UiPumpDriver {
     pump: Rc<UiPump>,
     ui: slint::Weak<AppWindow>,
     progress: Timer,
     maintenance: Timer,
-    maintenance_due: Cell<Option<Instant>>,
-    codeagent_observing: Cell<bool>,
+    schedule: PumpSchedule,
 }
 
 impl UiPumpDriver {
     pub(super) fn run(self: &Rc<Self>) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let observing = ui.get_active_tool_id() == "codeagent";
-        if self.codeagent_observing.replace(observing) != observing {
-            set_codeagent_observing(&self.pump.state, observing);
-        }
-        self.pump.run(&ui);
-        if ui.get_busy() {
-            if !self.progress.running() {
-                let driver = Rc::downgrade(self);
-                self.progress
-                    .start(TimerMode::Repeated, RUN_REFRESH, move || {
-                        if let Some(driver) = driver.upgrade() {
-                            driver.run();
-                        }
-                    });
-            }
-        } else if self.progress.running() {
-            self.progress.stop();
-        }
-        let log_due = (self.pump.log_dirty.get() && log_panel_visible(&ui))
-            .then(|| self.pump.log_refreshed.get() + LOG_REFRESH_MIN);
-        let sharing_due = self.pump.state.borrow().codeagent_sharing.next_poll(&ui);
-        let due = match (log_due, sharing_due) {
-            (Some(log), Some(sharing)) => Some(log.min(sharing)),
-            (log, sharing) => log.or(sharing),
-        };
-        if self.maintenance_due.replace(due) != due {
-            if let Some(due) = due {
-                let driver = Rc::downgrade(self);
-                self.maintenance.start(
-                    TimerMode::SingleShot,
-                    due.saturating_duration_since(Instant::now()),
-                    move || {
-                        if let Some(driver) = driver.upgrade() {
-                            driver.maintenance_due.set(None);
-                            driver.run();
-                        }
-                    },
-                );
-            } else {
-                self.maintenance.stop();
-            }
-        }
+        self.pump.run_scheduled(
+            &ui,
+            &self.schedule,
+            Instant::now,
+            || self.progress.running(),
+            |change| self.apply_timer(change),
+        );
     }
-}
 
-/// H-10：离开任务页不丢终态，收尾后没有常驻进度定时器。
-#[test]
-fn hidden_task_finishes_without_leaving_idle_timers() {
-    super::gui_tests::with_gui(|app| {
-        let ui = &app.ui;
-        let (channel, receiver) = control::event_channel();
-        let pump = Rc::new(UiPump::new(
-            receiver,
-            app.state.clone(),
-            EventSender::new(channel),
-        ));
-        let driver = pump.install(ui);
-        assert!(!driver.progress.running() && !driver.maintenance.running());
-        ui.set_busy(true);
-        driver.run();
-        assert!(driver.progress.running());
-        ui.invoke_navigation(1);
-        pump.out
-            .send(super::Event::Failed("测试任务失败".into()))
-            .unwrap();
-        driver.run();
-        assert!(!ui.get_busy());
-        assert!(ui.get_error_text().contains("测试任务失败"));
-        assert!(!driver.progress.running() && !driver.maintenance.running());
-    })
-    .unwrap();
+    fn apply_timer(self: &Rc<Self>, change: TimerChange) {
+        let (timer, mode, delay) = match change {
+            TimerChange::StartProgress(delay) => (&self.progress, TimerMode::Repeated, delay),
+            TimerChange::StopProgress => return self.progress.stop(),
+            TimerChange::StartMaintenance(delay) => {
+                (&self.maintenance, TimerMode::SingleShot, delay)
+            }
+            TimerChange::StopMaintenance => return self.maintenance.stop(),
+        };
+        let driver = Rc::downgrade(self);
+        timer.start(mode, delay, move || {
+            if let Some(driver) = driver.upgrade() {
+                if matches!(change, TimerChange::StartMaintenance(_)) {
+                    driver.schedule.maintenance_fired();
+                }
+                driver.run();
+            }
+        });
+    }
 }
 
 impl UiPump {
@@ -127,8 +108,7 @@ impl UiPump {
             ui: ui.as_weak(),
             progress: Timer::default(),
             maintenance: Timer::default(),
-            maintenance_due: Cell::new(None),
-            codeagent_observing: Cell::new(false),
+            schedule: PumpSchedule::default(),
         });
         ui.on_pump_state_changed(wake_event_loop);
         driver.run();
@@ -140,27 +120,61 @@ impl UiPump {
         state: Rc<RefCell<State>>,
         out: EventSender,
     ) -> Self {
+        let now = Instant::now();
         Self {
             receiver,
             state,
             out,
             // 首次刷新立即可做：减去最小间隔而不是从现在开始计时。
-            log_refreshed: Cell::new(
-                Instant::now()
-                    .checked_sub(LOG_REFRESH_MIN)
-                    .unwrap_or_else(Instant::now),
-            ),
+            log_refreshed: Cell::new(now.checked_sub(LOG_REFRESH_MIN).unwrap_or(now)),
             log_dirty: Cell::new(false),
             convert_log_dirty: Cell::new(false),
-            fail_refreshed: Cell::new(
-                Instant::now()
-                    .checked_sub(FAIL_REFRESH_MIN)
-                    .unwrap_or_else(Instant::now),
-            ),
+            fail_refreshed: Cell::new(now.checked_sub(FAIL_REFRESH_MIN).unwrap_or(now)),
         }
     }
+    fn next_maintenance(
+        &self,
+        ui: &impl PumpView,
+        sharing_due: Option<Instant>,
+    ) -> Option<Instant> {
+        let log_due = (self.log_dirty.get() && log_panel_visible(ui))
+            .then(|| self.log_refreshed.get() + LOG_REFRESH_MIN);
+        log_due.into_iter().chain(sharing_due).min()
+    }
+
+    /// 先按工具切换观察，再消费回包；定时器依据收尾后的忙态和最早待办调整。
+    fn run_scheduled(
+        &self,
+        ui: &impl PumpView,
+        schedule: &PumpSchedule,
+        now: impl Fn() -> Instant,
+        progress_running: impl FnOnce() -> bool,
+        mut update_timer: impl FnMut(TimerChange),
+    ) {
+        let observing = ui.get_active_tool_id() == "codeagent";
+        if schedule.codeagent_observing.replace(observing) != observing {
+            ui.observe_codeagent(&self.state, observing);
+        }
+
+        self.run_with_clock(ui, &now);
+        match (ui.get_busy(), progress_running()) {
+            (true, false) => update_timer(TimerChange::StartProgress(RUN_REFRESH)),
+            (false, true) => update_timer(TimerChange::StopProgress),
+            _ => {}
+        }
+        let sharing_due = ui.sharing_due(&self.state.borrow());
+        let due = self.next_maintenance(ui, sharing_due);
+        if schedule.maintenance_due.replace(due) != due {
+            update_timer(if let Some(due) = due {
+                TimerChange::StartMaintenance(due.saturating_duration_since(now()))
+            } else {
+                TimerChange::StopMaintenance
+            });
+        }
+    }
+
     /// 一次刷新：排空事件 → 日志上屏 → 失败列表 → 实时指标。
-    pub(super) fn run(&self, ui: &AppWindow) {
+    fn run_with_clock(&self, ui: &impl PumpView, now: impl Fn() -> Instant) {
         self.state
             .borrow()
             .snap_foreground_busy
@@ -180,19 +194,21 @@ impl UiPump {
             && self.state.borrow().convert_readiness_missed
         {
             self.state.borrow_mut().convert_readiness_missed = false;
-            start_markdown_readiness(ui, &self.state, &self.out);
+            ui.check_markdown(&self.state, &self.out);
         }
         // 隐藏时只置脏：日志面板没实例化就不重建 300 行文本；面板可见（含从隐藏切回来）
         // 的下一次刷新按环形缓冲上屏，保证打开时看到的是最新 300 条。
         // 整段重排按时间预算限流：结果事件唤醒只让结果尽快上屏/更新指标，不放大日志重排成本；
         // 收尾事件例外——失败原因与最终统计的日志必须立刻可见。
-        if self.log_dirty.get()
-            && log_panel_visible(ui)
-            && (terminal || self.log_refreshed.get().elapsed() >= LOG_REFRESH_MIN)
-        {
-            self.log_refreshed.set(Instant::now());
-            self.log_dirty.set(false);
-            ui.set_log_text(log_panel_text(&self.state.borrow().logs).into());
+        if self.log_dirty.get() && log_panel_visible(ui) {
+            let now = now();
+            if terminal
+                || now.saturating_duration_since(self.log_refreshed.get()) >= LOG_REFRESH_MIN
+            {
+                self.log_refreshed.set(now);
+                self.log_dirty.set(false);
+                ui.set_log_text(log_panel_text(&self.state.borrow().logs).into());
+            }
         }
         // 转换日志同口径（S1-03）：面板只在转 Markdown 页实例化，离开页面时整段
         // 重建纯属浪费；置脏后在页面可见的下一次刷新按环形缓冲补齐。
@@ -202,13 +218,12 @@ impl UiPump {
         }
         self.apply_fail_messages(ui);
         self.apply_snap_messages(ui);
-        apply_codeagent_messages(ui, &self.state);
-        self.state.borrow_mut().codeagent_sharing.pump(ui);
+        ui.pump_codeagent(&self.state);
         apply_idle_directory_messages(ui, &self.state.borrow());
-        self.refresh_fail_list(ui);
+        self.refresh_fail_list(ui, now);
         self.refresh_runtime(ui);
     }
-    pub(super) fn apply_snap_messages(&self, ui: &AppWindow) {
+    pub(super) fn apply_snap_messages(&self, ui: &impl PumpView) {
         let messages: Vec<SnapMessage> = self
             .state
             .borrow()
@@ -256,8 +271,8 @@ impl UiPump {
                             ui.set_snap_asset_status("组件初始化完成，可离线使用".into());
                             ui.set_snap_asset_detail("".into());
                             ui.set_snap_progress("".into());
-                            if !super::exit_stopping() {
-                                ensure_snap_supervisor(&self.state);
+                            if !ui.stopping() {
+                                ui.ensure_snap(&self.state);
                             }
                         }
                         Err(error) => {
@@ -275,7 +290,7 @@ impl UiPump {
                         }
                     }
                     if self.close_after_if_idle(ui) {
-                        let _ = slint::quit_event_loop();
+                        ui.quit();
                     }
                 }
                 SnapMessage::Service(result, requested) => {
@@ -362,7 +377,7 @@ impl UiPump {
     }
 
     /// watcher 与任务终态使用同一关联入口；迟到的同任务发现不重置当前页。
-    pub(super) fn associate_extract_task(&self, ui: &AppWindow, path: PathBuf) -> bool {
+    pub(super) fn associate_extract_task(&self, ui: &impl PumpView, path: PathBuf) -> bool {
         {
             let mut state = self.state.borrow_mut();
             if state.extract_task.as_ref() == Some(&path) && ui.get_fail_ready() {
@@ -379,13 +394,13 @@ impl UiPump {
         ui.set_fail_prev_enabled(false);
         ui.set_fail_next_enabled(false);
         ui.set_fail_page_label("加载中…".into());
-        request_fail_page(&self.state, 0);
+        ui.request_fail_page(&self.state, 0);
         true
     }
 
     /// 排空失败列表专用通道：任务目录发现与分页结果（U-10）。
     /// 迟到的结果按请求代际与当前解压任务整体丢弃，与计划页事件同一口径。
-    pub(super) fn apply_fail_messages(&self, ui: &AppWindow) {
+    pub(super) fn apply_fail_messages(&self, ui: &impl PumpView) {
         let messages: Vec<FailChannelMsg> = self
             .state
             .borrow()
@@ -452,7 +467,7 @@ impl UiPump {
     }
     /// 运行中自动刷新失败列表当前页（U-10「运行中可查看已经发生的失败」）：
     /// 只在解压任务运行且失败列表面板可见时按低频节流发起；空闲与其他页面不取数。
-    fn refresh_fail_list(&self, ui: &AppWindow) {
+    fn refresh_fail_list(&self, ui: &impl PumpView, now: impl FnOnce() -> Instant) {
         if ui.get_screen() != 2 || ui.get_panel() != 2 || !ui.get_busy() {
             return;
         }
@@ -460,12 +475,16 @@ impl UiPump {
             let s = self.state.borrow();
             (s.runtime == RuntimeMode::Extract, s.extract_task.is_some())
         };
-        if !extracting || !has_task || self.fail_refreshed.get().elapsed() < FAIL_REFRESH_MIN {
+        if !extracting || !has_task {
             return;
         }
-        self.fail_refreshed.set(Instant::now());
+        let now = now();
+        if now.saturating_duration_since(self.fail_refreshed.get()) < FAIL_REFRESH_MIN {
+            return;
+        }
+        self.fail_refreshed.set(now);
         let page = self.state.borrow().fail_page;
-        request_fail_page(&self.state, page);
+        ui.request_fail_page(&self.state, page);
     }
     /// 独立借用下的日志上屏：写环形缓冲并标脏。仅限 borrow_mut 只服务日志的
     /// 调用点；与其他字段共用同一借用的收尾分支不得使用（会扩大借用存活范围）。
@@ -480,7 +499,7 @@ impl UiPump {
     /// 并按 C'-2 口径维护错误文本。
     fn apply_snap_service_state(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         value: &serde_json::Value,
         requested: bool,
         update_copy_drafts: bool,
@@ -552,7 +571,7 @@ impl UiPump {
     /// CONVERTER_PREFLIGHT 分支（自 apply_converter_status 抽出）：接受代际 → 消费
     /// options → 忙/关窗仲裁 → launch_markdown_conversion 或复位 cancel → 错误上屏
     /// → close_after 补查。状态借用与副作用顺序原样保留。
-    fn apply_converter_preflight(&self, ui: &AppWindow, rest: &str) {
+    fn apply_converter_preflight(&self, ui: &impl PumpView, rest: &str) {
         let mut fields = rest.splitn(3, '|');
         let generation = fields.next().and_then(|value| value.parse::<u64>().ok());
         let ok = fields.next() == Some("1");
@@ -570,7 +589,7 @@ impl UiPump {
             ui.set_convert_preparing(false);
             if ok {
                 if let Some(options) = options {
-                    let closing = self.state.borrow().close_after || super::exit_stopping();
+                    let closing = self.state.borrow().close_after || ui.stopping();
                     // 刻意收窄：预检已接受，convert_preparing 已清 false；这里不查
                     // convert_preparing/snap_initializing，与 gui_activity_in_flight
                     // 的五 getter 合取不同是故意的。
@@ -589,7 +608,7 @@ impl UiPump {
                             .into(),
                         );
                     } else {
-                        launch_markdown_conversion(ui, &self.state, &self.out, options);
+                        ui.launch_markdown(&self.state, &self.out, options);
                     }
                 } else {
                     self.state.borrow_mut().convert_cancel = None;
@@ -609,14 +628,14 @@ impl UiPump {
                 }
             }
             if self.close_after_if_idle(ui) {
-                let _ = slint::quit_event_loop();
+                ui.quit();
             }
         }
     }
 
     /// CONVERTER_FILE_FINISHED 分支（自 apply_converter_status 抽出）：解析单文件
     /// 终态并推进计数与日志。副作用顺序原样保留。
-    fn apply_converter_file_finished(&self, ui: &AppWindow, rest: &str) {
+    fn apply_converter_file_finished(&self, ui: &impl PumpView, rest: &str) {
         let mut fields = rest.splitn(5, '|');
         let partial = fields.next() == Some("1");
         let success = fields.next() == Some("1");
@@ -664,7 +683,7 @@ impl UiPump {
 
     /// Event::Status 中 CONVERTER_* 协议前缀的解码与上屏（转 Markdown 页专属）；
     /// 命中任一前缀返回 true。前缀互斥，各分支按序执行副作用。
-    pub(super) fn apply_converter_status(&self, ui: &AppWindow, text: &str) -> bool {
+    pub(super) fn apply_converter_status(&self, ui: &impl PumpView, text: &str) -> bool {
         if let Some(log) = text.strip_prefix("CONVERTER_LOG|") {
             let mut s = self.state.borrow_mut();
             push_event_log(&mut s.convert_logs, log.to_string());
@@ -768,7 +787,12 @@ impl UiPump {
     /// （U-09/S1-01：任务运行中到达的收尾事件不得提前退出事件循环，关闭由任务
     /// 终态统一完成，镜像 on_close_requested 的守卫口径）；为假（启动快照）时
     /// 两者都不碰——迟到快照不得抹掉运行中的初始化状态。
-    pub(super) fn apply_settings_snapshot(&self, ui: &AppWindow, payload: &str, terminal: bool) {
+    pub(super) fn apply_settings_snapshot(
+        &self,
+        ui: &impl PumpView,
+        payload: &str,
+        terminal: bool,
+    ) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
             return;
         };
@@ -818,25 +842,25 @@ impl UiPump {
             ui.set_convert_initializing(false);
             self.state.borrow_mut().convert_init_cancel = None;
         }
-        settings::restore_finished(ui, &self.state, &self.out);
+        ui.restore_settings(&self.state, &self.out);
         if terminal {
             // 设置操作自身的标志已在上面清理；统一守卫仍会等待其它任务、转换预检/
             // 初始化及截图初始化完成后再消费 close_after。
             if self.close_after_if_idle(ui) {
-                let _ = slint::quit_event_loop();
+                ui.quit();
             }
         }
     }
 
     /// 仅在所有 GUI 管理的操作均空闲后消费已确认的关闭请求。
-    pub(super) fn close_after_if_idle(&self, ui: &AppWindow) -> bool {
+    pub(super) fn close_after_if_idle(&self, ui: &impl PumpView) -> bool {
         let idle = !gui_activity_in_flight(ui);
         idle && std::mem::take(&mut self.state.borrow_mut().close_after)
     }
 }
 
 /// 摘要上屏：任务收尾与失败重载共用（失败重载的摘要与计划页取自同一次后台开库）。
-pub(super) fn apply_summary(ui: &AppWindow, state: &mut State, summary: &Summary) {
+pub(super) fn apply_summary(ui: &impl PumpView, state: &mut State, summary: &Summary) {
     ui.set_summary(summary.description().into());
     // 计数为显示用途，超出 i32 的极端值饱和显示即可。
     ui.set_plan_delete_count(i32::try_from(summary.planned_delete).unwrap_or(i32::MAX));

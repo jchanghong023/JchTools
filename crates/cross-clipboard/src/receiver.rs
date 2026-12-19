@@ -2,6 +2,9 @@
 use super::{
     lock_configuration, render, transport, write_clipboard, Delivery, Item, Settings, INTERVAL,
 };
+
+#[cfg(test)]
+mod tests;
 use jchtools_foundation::{
     app_exit::{self, Phase},
     logging,
@@ -124,8 +127,39 @@ pub struct Receiver {
     closed: Arc<Mutex<bool>>,
 }
 
+struct ExitHandler {
+    events: mpsc::Sender<Event>,
+    view: Arc<Mutex<View>>,
+    closed: Arc<Mutex<bool>>,
+}
+
+impl ExitHandler {
+    fn handle(&self, phase: Phase) -> Result<Vec<String>, String> {
+        match phase {
+            Phase::Prepare if lock(&self.view).jobs != 0 => {
+                return Ok(vec!["跨机剪贴板接收".into()]);
+            }
+            Phase::Stop => {
+                *lock(&self.closed) = true;
+                let _ = self.events.send(Event::Stop);
+            }
+            Phase::Prepare | Phase::Cancel => {}
+        }
+        Ok(Vec::new())
+    }
+}
+
 impl Receiver {
     pub fn start(path: PathBuf) -> Result<Self, String> {
+        Self::start_with(path, |exit| {
+            app_exit::listen_module(move |phase| exit.handle(phase))
+        })
+    }
+
+    fn start_with<L: Send + 'static>(
+        path: PathBuf,
+        register: impl FnOnce(ExitHandler) -> Result<L, String>,
+    ) -> Result<Self, String> {
         let (events, queue) = mpsc::channel();
         let view = Arc::new(Mutex::new(View::default()));
         let closed = Arc::new(Mutex::new(false));
@@ -141,21 +175,10 @@ impl Receiver {
             delivery: None,
             next: None,
         };
-        let exit = events.clone();
-        let status = Arc::clone(&view);
-        let gate = Arc::clone(&closed);
-        let lifetime = app_exit::listen_module(move |phase| {
-            match phase {
-                Phase::Prepare if lock(&status).jobs != 0 => {
-                    return Ok(vec!["跨机剪贴板接收".into()])
-                }
-                Phase::Stop => {
-                    *lock(&gate) = true;
-                    let _ = exit.send(Event::Stop);
-                }
-                Phase::Prepare | Phase::Cancel => {}
-            }
-            Ok(Vec::new())
+        let lifetime = register(ExitHandler {
+            events: events.clone(),
+            view: Arc::clone(&view),
+            closed: Arc::clone(&closed),
         })?;
         std::thread::Builder::new()
             .name("clipboard-receiver".into())
@@ -332,15 +355,11 @@ impl Loop {
             .map(|entry| (entry.oid.clone(), Arc::clone(&entry.cancel)));
         let generation = self.generation;
         self.dispatch(move || {
-            let result = (|| {
-                if let Some((id, cancel_old)) = active {
-                    if transport::latest(&repository, &cancel)?.as_deref() == Some(&id) {
-                        return Ok(None);
-                    }
-                    cancel_old.store(true, Ordering::Release);
-                }
-                transport::receive(&repository, &last, &cancel)
-            })();
+            let result = check_items(
+                active,
+                || transport::latest(&repository, &cancel),
+                || transport::receive(&repository, &last, &cancel),
+            );
             Event::Checked(generation, started, result)
         });
     }
@@ -372,6 +391,20 @@ impl Loop {
             let _ = events.send(job());
         });
     }
+}
+
+fn check_items(
+    active: Option<(String, Arc<AtomicBool>)>,
+    latest: impl FnOnce() -> Result<Option<String>, String>,
+    receive: impl FnOnce() -> Result<Items, String>,
+) -> Result<Items, String> {
+    if let Some((id, cancel_old)) = active {
+        if latest()?.as_deref() == Some(&id) {
+            return Ok(None);
+        }
+        cancel_old.store(true, Ordering::Release);
+    }
+    receive()
 }
 
 fn deliver(

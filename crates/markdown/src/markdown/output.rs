@@ -80,23 +80,6 @@ fn deadline_exhausted(deadline: &markdown_document::Deadline) -> bool {
     deadline.remaining() == Duration::ZERO
 }
 
-pub(super) fn write_new_markdown(
-    output_root: &Path,
-    target: &Path,
-    content: &str,
-    media: &[markdown_document::MediaFile],
-    deadline: &markdown_document::Deadline,
-) -> Result<(), String> {
-    write_new_markdown_cancelable(
-        output_root,
-        target,
-        content,
-        media,
-        deadline,
-        &AtomicBool::new(false),
-    )
-}
-
 pub(super) fn write_new_markdown_cancelable(
     output_root: &Path,
     target: &Path,
@@ -325,23 +308,4 @@ fn rollback_uncommitted(created: &[PathBuf], created_dirs: &[PathBuf]) {
     for path in created_dirs.iter().rev() {
         log_output_cleanup(fs::remove_dir(path), "media_directory_rollback");
     }
-}
-
-#[doc(hidden)]
-pub fn test_write_new_markdown(
-    output_root: &Path,
-    target: &Path,
-    content: &str,
-    media: &[markdown_document::MediaFile],
-) -> Result<(), String> {
-    // 既有接缝签名不变：内部按无界预算驱动（Duration::MAX 经 checked_add 溢出
-    // 退化为不限时），专注 T-12/T-14/T-25 语义；超时约束由带 deadline 的新
-    // 用例经 `write_new_markdown` 直接覆盖。
-    write_new_markdown(
-        output_root,
-        target,
-        content,
-        media,
-        &markdown_document::Deadline::new(Duration::MAX),
-    )
 }

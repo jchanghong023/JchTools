@@ -17,9 +17,6 @@ jobs:
       - uses: actions/checkout@v4
       # 工具链固定：与 Cargo.toml 的 rust-version 同步更新。
       - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       # P-05/E-04：runner 镜像自带 Inno Setup 6；缺失时兜底安装，
       # 保证 package-windows.ps1 能编译出安装包（免 UAC + 桌面快捷方式 + 卸载项）。
       - name: Ensure Inno Setup 6
@@ -37,7 +34,7 @@ jobs:
       - name: Build installer with verified Xberg base
         shell: pwsh
         id: package
-        run: ./scripts/package-windows.ps1 -SkipTests
+        run: ./scripts/package-windows.ps1
       - name: Publish installer to GitHub Releases
         shell: pwsh
         env:

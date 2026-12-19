@@ -11,10 +11,7 @@ use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
 
 use super::manifest::AssetFile;
-use super::runtime::runtime_dir;
-
-#[cfg(all(test, feature = "realtest"))]
-mod realtest;
+use super::runtime::{load_saved_runtime_dir, runtime_dir};
 
 pub(super) const XBERG_RELEASE_RECEIPT: &str = "jchtools-xberg-release.json";
 pub(super) const XBERG_LATEST_RELEASE_URL: &str =
@@ -276,7 +273,7 @@ pub fn download_audio_runtime(
 }
 
 /// 注入真实资产供给器；来源、归档、成员与落位仍经过完整生产校验。
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn download_audio_runtime_with_downloader(
     cancel: &AtomicBool,
     progress: impl FnMut(String),
@@ -294,8 +291,6 @@ fn download_audio_runtime_with(
     ensure_not_cancelled(cancel)?;
     let root = runtime_dir()?;
     let receipt = load_receipt(&root)?;
-    #[cfg(any(test, feature = "test-hooks"))]
-    audio_download_test_barrier(cancel, &mut progress)?;
     let audio = &receipt.audio_assets.component;
     if verify_component(&root, audio, cancel).is_ok() {
         ensure_not_cancelled(cancel)?;
@@ -337,40 +332,6 @@ fn download_audio_runtime_with(
         progress("可选音频资产已安装，现有文档与截图任务不受影响".into());
         Ok(root.clone())
     })
-}
-
-/// 真实 GUI 取消路径的离线屏障：仅隔离测试构建可启用，不供应伪造资产或成功结果。
-#[cfg(any(test, feature = "test-hooks"))]
-fn audio_download_test_barrier(
-    cancel: &AtomicBool,
-    progress: &mut impl FnMut(String),
-) -> Result<(), String> {
-    let Some(marker) = std::env::var_os("JCHTOOLS_TEST_AUDIO_DOWNLOAD_BARRIER") else {
-        return Ok(());
-    };
-    let state = std::env::var_os("JCHTOOLS_TEST_STATE_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or("音频下载测试屏障必须使用隔离状态目录")?;
-    let marker = PathBuf::from(marker);
-    let parent = marker.parent().ok_or("音频下载测试屏障缺少父目录")?;
-    let state =
-        fs::canonicalize(state).map_err(|error| format!("解析测试状态目录失败：{error}"))?;
-    let parent =
-        fs::canonicalize(parent).map_err(|error| format!("解析测试屏障目录失败：{error}"))?;
-    if !marker.is_absolute() || !parent.starts_with(&state) {
-        return Err("音频下载测试屏障必须位于隔离状态目录内".into());
-    }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-        .map_err(|error| format!("创建音频下载测试屏障失败：{error}"))?;
-    progress("测试音频下载已进入可取消等待，未发出网络请求".into());
-    loop {
-        ensure_not_cancelled(cancel)?;
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
 }
 
 fn with_audio_staging<T>(
@@ -501,8 +462,8 @@ pub(super) fn migrate_bundled_runtime_with_activation(
     mut activate: impl FnMut(&Path, bool) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let _guard = OPTIONAL_INSTALL.lock().map_err(|_| "音频迁移锁不可用")?;
-    let previous = jchtools_foundation::xberg_settings::effective_directory()?;
-    if let Some(warning) = jchtools_foundation::xberg_settings::settings()?.migration_warning {
+    let previous = load_saved_runtime_dir()?;
+    if let Some(warning) = super::runtime::migration_warning()? {
         progress(warning);
         return previous.ok_or_else(|| "旧配置未保存，且没有可继续使用的运行目录".into());
     }
@@ -511,8 +472,8 @@ pub(super) fn migrate_bundled_runtime_with_activation(
         .is_some_and(|old| jchtools_xberg::xberg_runtime::validate_assets(old, "media").is_ok());
     let attempt = (|| -> Result<MigrationOutcome, String> {
         ensure_not_cancelled(cancel)?;
-        let bundled = jchtools_foundation::xberg_settings::bundled_directory()?
-            .ok_or("未找到随包 Xberg 目录，请修复安装包")?;
+        let bundled =
+            super::runtime::bundled_runtime_dir()?.ok_or("未找到随包 Xberg 目录，请修复安装包")?;
         let bundled =
             fs::canonicalize(&bundled).map_err(|error| format!("解析随包运行目录失败：{error}"))?;
         let receipt = load_receipt(&bundled)?;
@@ -625,7 +586,7 @@ fn migrate_audio_into_bundled(
             match activate(bundled, old_media_ready) {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    match jchtools_foundation::xberg_settings::effective_directory() {
+                    match load_saved_runtime_dir() {
                         Ok(Some(active)) if active == bundled => {
                             tracing::warn!(
                                 event = "bundled_runtime_commit_reply_lost",

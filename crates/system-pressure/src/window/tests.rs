@@ -1,0 +1,90 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)] // 夹具失败直接报告测试失败。
+use super::*;
+
+fn sample(seconds: i64) -> Sample {
+    Sample {
+        at: DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap(),
+        cpu: Some(12.5),
+        memory: Some(60.0),
+        disks: vec![Disk {
+            number: 0,
+            busy: Some(25.0),
+            read: Some(1.5),
+            write: None,
+        }],
+    }
+}
+
+// SPL-03 / SPL-04：缺失值输出、立即可读及20分钟循环淘汰边界。
+#[test]
+fn csv_is_visible_immediately_and_evicts_only_samples_older_than_twenty_minutes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pressure.csv");
+    let mut window = Window::new();
+    let first = sample(0);
+    let first_timestamp = first.at.to_rfc3339_opts(SecondsFormat::Millis, true);
+    window.record(Duration::ZERO, &first, &path).unwrap();
+    let initial = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(initial.lines().count(), 2, "未满窗口已能读到样本");
+    assert!(initial.contains("12.500,60.000,0,25.000,1.500,N/A"));
+    window
+        .record(Duration::from_secs(1200), &sample(1200), &path)
+        .unwrap();
+    let boundary = std::fs::read_to_string(&path).unwrap();
+    assert!(boundary.contains(&first_timestamp), "恰好20分钟仍保留");
+    window
+        .record(Duration::from_secs(1202), &sample(1202), &path)
+        .unwrap();
+    let rolled = std::fs::read_to_string(&path).unwrap();
+    assert!(!rolled.contains(&first_timestamp), "超出20分钟被淘汰");
+    assert_eq!(rolled.lines().count(), 3, "持续写入而非到时停止");
+    assert!(rolled.contains(&sample(1202).at.to_rfc3339_opts(SecondsFormat::Millis, true)));
+    assert_eq!(
+        std::fs::read_dir(directory.path()).unwrap().count(),
+        1,
+        "只有单个输出文件"
+    );
+}
+
+#[test]
+fn csv_empty_disks_and_non_finite_metrics_use_na() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pressure.csv");
+    let mut window = Window::new();
+    let mut empty = sample(1);
+    empty.disks.clear();
+    empty.cpu = None;
+    empty.memory = Some(f64::NAN);
+    window.record(Duration::ZERO, &empty, &path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let row = text.lines().nth(1).unwrap();
+    assert!(row.ends_with(",N/A,N/A,N/A,N/A,N/A,N/A"), "{row}");
+
+    let mut infinite = sample(2);
+    infinite.cpu = Some(f64::INFINITY);
+    infinite.disks[0].busy = Some(f64::NEG_INFINITY);
+    window.record(Duration::ZERO, &infinite, &path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(",N/A,60.000,0,N/A,1.500,N/A"), "{text}");
+}
+
+#[test]
+fn csv_multiple_disks_and_missing_output_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pressure.csv");
+    let mut window = Window::new();
+    let mut multi = sample(3);
+    multi.disks.push(Disk {
+        number: 2,
+        busy: None,
+        read: Some(0.0),
+        write: Some(9.25),
+    });
+    window.record(Duration::ZERO, &multi, &path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 3, "每块物理盘一行");
+    assert!(text.contains(",2,N/A,0.000,9.250"));
+
+    let missing = directory.path().join("missing").join("pressure.csv");
+    assert!(window.record(Duration::ZERO, &multi, &missing).is_err());
+}

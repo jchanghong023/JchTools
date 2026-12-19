@@ -1,23 +1,45 @@
 //! G-17：只为 Git HTTP(S) 子进程提供系统代理缺省值，不写持久配置。
 use anyhow::Result;
-use jchtools_foundation::logging::safe_endpoint;
+use jchtools_foundation::{logging::safe_endpoint, system_proxy::SystemProxy};
 use std::path::Path;
 
-use super::command::run_git_ok;
+use super::command::GitRunner;
+
+#[cfg(test)]
+mod tests;
 
 /// 交给 Git/libcurl 自身处理 http.proxy、URL/remote 配置、空值及 NO_PROXY 的优先级；
 /// 这里只补充缺失的协议代理环境变量，避免用 -c 覆盖用户已配置的策略。
 pub(super) fn environment(
-    git: &Path,
+    git: &dyn GitRunner,
     root: &Path,
     remote: &str,
     push: bool,
+) -> Result<Option<(&'static str, String)>> {
+    environment_with(
+        git,
+        root,
+        remote,
+        push,
+        jchtools_foundation::system_proxy::read,
+        |name| jchtools_foundation::logging::environment_var(name).is_some(),
+    )
+}
+
+/// [`environment`] 的可测内核：系统代理快照与环境变量存在性由调用方注入。
+pub(super) fn environment_with(
+    git: &dyn GitRunner,
+    root: &Path,
+    remote: &str,
+    push: bool,
+    read_proxy: impl FnOnce() -> SystemProxy,
+    has_env: impl Fn(&str) -> bool,
 ) -> Result<Option<(&'static str, String)>> {
     if remote == "." {
         tracing::debug!(event = "git_proxy_local", remote, "本地远端无需代理");
         return Ok(None);
     }
-    let proxy = jchtools_foundation::system_proxy::read();
+    let proxy = read_proxy();
     if !proxy.is_enabled() {
         tracing::debug!(event = "git_proxy_disabled", "系统代理未启用");
         return Ok(None);
@@ -29,15 +51,24 @@ pub(super) fn environment(
     } else {
         &["remote", "get-url", remote]
     };
-    let url = run_git_ok(git, root, args)?;
-    Ok(system_proxy_default(url.trim(), &proxy))
+    let url = git.run_ok(root, args)?;
+    Ok(system_proxy_default_with(url.trim(), &proxy, has_env))
 }
 
 /// 仅补充 Git HTTP(S) 子进程缺省值。传入 Git 展开地址重写后的 URL。
 #[must_use]
-pub fn system_proxy_default(
+pub fn system_proxy_default(url: &str, proxy: &SystemProxy) -> Option<(&'static str, String)> {
+    system_proxy_default_with(url, proxy, |name| {
+        jchtools_foundation::logging::environment_var(name).is_some()
+    })
+}
+
+/// [`system_proxy_default`] 的可测内核：环境变量存在性由调用方注入。
+#[must_use]
+pub(super) fn system_proxy_default_with(
     url: &str,
-    proxy: &jchtools_foundation::system_proxy::SystemProxy,
+    proxy: &SystemProxy,
+    has_env: impl Fn(&str) -> bool,
 ) -> Option<(&'static str, String)> {
     let target = safe_endpoint(url);
     let (scheme, _) = url.split_once("://")?;
@@ -50,7 +81,7 @@ pub fn system_proxy_default(
     };
     if [variable, uppercase, "all_proxy", "ALL_PROXY"]
         .iter()
-        .any(|name| jchtools_foundation::logging::environment_var(name).is_some())
+        .any(|name| has_env(name))
     {
         tracing::debug!(
             event = "git_proxy_inherited",

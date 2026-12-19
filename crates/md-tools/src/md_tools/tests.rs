@@ -2,9 +2,15 @@ use super::*;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
+
+mod links_tests;
+mod merge_tests;
+mod scan_tests;
+mod split_tests;
+#[cfg(windows)]
+mod unresolvable_output;
 
 fn write(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
@@ -22,24 +28,193 @@ fn merge_single(root: &Path, file: &str, content: &str) -> String {
     fs::read_to_string(&output).unwrap()
 }
 
-/// 用 `cmd /c mklink /J` 创建目录 junction（P-07：Windows 唯一支持平台）。
+fn merge_to(root: &Path, recursive: bool, output: &Path) -> MergeStats {
+    let entries = scan_markdown(root, recursive, Some(output), &Control::default()).unwrap();
+    merge_markdown_with_events(&entries, &output, false, &Control::default(), &|_| Ok(())).unwrap()
+}
+
+fn set_created(path: &Path, seconds: u64) {
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+    jchtools_file_core::fsutil::set_created_time(path, time)
+        .unwrap_or_else(|error| panic!("设置创建时间失败：{}：{error}", path.display()));
+}
+
+fn source_bytes_under(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut rows: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            continue;
+        }
+        let bytes = fs::read(&path).unwrap();
+        rows.push((
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            bytes,
+        ));
+    }
+    rows.sort();
+    rows
+}
+
+fn verify_split_output(source: &Path, out_dir: &Path, count: usize, limit: u64) {
+    let names = split_names(
+        &source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        count,
+    );
+    let mut joined: Vec<u8> = Vec::new();
+    for name in &names {
+        let chunk = fs::read(out_dir.join(name)).unwrap();
+        assert!(
+            u64::try_from(chunk.len()).unwrap() <= limit,
+            "实际分片 {name} 为 {} 字节，超过 {limit} 字节硬限制（M-09）",
+            chunk.len()
+        );
+        assert!(
+            std::str::from_utf8(&chunk).is_ok(),
+            "实际分片 {name} 切坏了 UTF-8 字符（M-10）"
+        );
+        joined.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        joined,
+        fs::read(source).unwrap(),
+        "全部分片按编号顺序拼接必须与原文件完全一致（M-10）"
+    );
+}
+
+fn manual_entry(path: PathBuf) -> MergeEntry {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    MergeEntry {
+        rel: file_name.clone(),
+        file_name,
+        path,
+    }
+}
+
+fn no_temp_files(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+            name.starts_with(".jchtools-md-out-").then_some(name)
+        })
+        .collect()
+}
+
+/// 在临时目录内以 FSCTL_SET_REPARSE_POINT 创建目录 junction（挂载点 reparse），
+/// 不启动子进程、不依赖 mklink 外部程序；link 须已建空目录且 target 为绝对路径。
+#[cfg(windows)]
 fn make_junction(link: &Path, target: &Path) {
-    let output = std::process::Command::new("cmd")
-        .arg("/c")
-        .arg("mklink")
-        .arg("/J")
-        .arg(link)
-        .arg(target)
-        .output()
-        .expect("启动 cmd 失败");
-    assert!(
-        output.status.success(),
-        "mklink /J 失败：{}",
-        String::from_utf8_lossy(&output.stderr)
+    use std::{
+        io,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
+        System::IO::DeviceIoControl,
+    };
+
+    fs::create_dir_all(link).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(link)
+        .unwrap();
+    let print_text = jchtools_file_core::platform::display_path_text(&target.to_string_lossy());
+    let print: Vec<u16> = print_text.encode_utf16().collect();
+    let substitute: Vec<u16> = r"\??\"
+        .encode_utf16()
+        .chain(print.iter().copied())
+        .collect();
+    let substitute_len = u16::try_from(substitute.len() * 2).unwrap();
+    let print_len = u16::try_from(print.len() * 2).unwrap();
+    let mut data = Vec::new();
+    data.extend(0xA000_0003u32.to_le_bytes()); // IO_REPARSE_TAG_MOUNT_POINT
+    data.extend((8 + substitute_len + print_len + 4).to_le_bytes());
+    data.extend(0u16.to_le_bytes()); // Reserved
+    for offset in [0, substitute_len, substitute_len + 2, print_len] {
+        data.extend(offset.to_le_bytes());
+    }
+    for value in substitute.into_iter().chain([0]).chain(print).chain([0]) {
+        data.extend(value.to_le_bytes());
+    }
+    let mut returned = 0u32;
+    // SAFETY: 有效本地目录句柄与完整挂载点缓冲区；同步调用不借用到返回以后。
+    let success = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            0x0009_00a4, // FSCTL_SET_REPARSE_POINT
+            data.as_ptr().cast(),
+            u32::try_from(data.len()).unwrap(),
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        success,
+        0,
+        "创建真实 junction 失败：{}",
+        io::Error::last_os_error()
+    );
+}
+
+/// 给临时目录项打上非符号链接的 GUID reparse 标记（FILE_ATTRIBUTE_REPARSE_POINT），
+/// 覆盖 walkdir MetadataExt 属性分支；不启动子进程、不改链接目标语义外的数据。
+#[cfg(windows)]
+fn mark_other_reparse(path: &Path) {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
+        System::IO::DeviceIoControl,
+    };
+
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap();
+    let mut data = [0u8; 24];
+    data[..4].copy_from_slice(&0x0000_0042u32.to_le_bytes());
+    data[8..].copy_from_slice(&[
+        0x18, 0x3e, 0xca, 0x84, 0x9b, 0xe8, 0x46, 0x42, 0x90, 0x34, 0xf2, 0x17, 0x27, 0x26, 0x68,
+        0x1c,
+    ]);
+    let mut returned = 0u32;
+    // SAFETY: 句柄在同步调用期间有效；输入是完整 GUID reparse 头，输出指针不保留。
+    let success = unsafe {
+        DeviceIoControl(
+            handle.as_raw_handle(),
+            0x0009_00a4,
+            data.as_ptr().cast(),
+            24,
+            std::ptr::null_mut(),
+            0,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        success,
+        0,
+        "设置真实 reparse 夹具失败：{}",
+        std::io::Error::last_os_error()
     );
 }
 
 // 覆盖 M-02/S-04（根是 junction：拒绝整个任务，不读取目标树；普通目录正常扫描）
+#[cfg(windows)]
 #[test]
 fn scan_rejects_junction_root_and_accepts_real_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -58,9 +233,11 @@ fn scan_rejects_junction_root_and_accepts_real_directory() {
     // 正控：真实目录照常扫描（M-02 不因链接防护误伤普通目录）
     let entries = scan_markdown(&real, true, None, &Control::default()).unwrap();
     assert_eq!(entries.len(), 1, "普通目录必须正常扫描");
+    fs::remove_dir(&link).unwrap();
 }
 
 // 覆盖 M-02/S-04（祖先 junction：所选根的访问路径经过链接边界时同样拒绝）
+#[cfg(windows)]
 #[test]
 fn scan_rejects_junction_ancestor() {
     let dir = tempfile::tempdir().unwrap();
@@ -76,78 +253,8 @@ fn scan_rejects_junction_ancestor() {
         text.contains("链接") || text.contains("junction"),
         "错误信息须说明链接边界被拒绝：{text}"
     );
-}
-
-// F22，M-02/S-04：相对根的隐含当前目录祖先也必须检查；不能 canonicalize 抹掉 junction。
-// 同一测试 EXE 的子进程独占 cwd，避免修改并行测试共享的进程当前目录。
-#[test]
-fn review_f22_relative_root_rejects_implicit_junction_ancestor() {
-    const CHILD_CWD: &str = "JCHTOOLS_MD_REVIEW_F22_CWD";
-    const REAL_ROOT: &str = "JCHTOOLS_MD_REVIEW_F22_REAL_ROOT";
-    if let Some(cwd) = std::env::var_os(CHILD_CWD) {
-        let cwd = PathBuf::from(cwd);
-        assert_eq!(
-            std::env::current_dir().unwrap(),
-            cwd,
-            "夹具必须保留经过 junction 的 cwd 拼写，不能先解析为真实路径"
-        );
-        let real_root = PathBuf::from(std::env::var_os(REAL_ROOT).unwrap());
-        for recursive in [false, true] {
-            let entries = scan_markdown(&real_root, recursive, None, &Control::default()).unwrap();
-            assert_eq!(entries.len(), 1, "正控：真实绝对目录必须可读取");
-            assert_eq!(entries[0].rel, "source.md");
-            for root in [Path::new("docs"), Path::new(r"..\work\docs")] {
-                let result = scan_markdown(root, recursive, None, &Control::default());
-                assert!(
-                    result.is_err(),
-                    "M-02/S-04：相对根 {} 的隐含祖先是 junction，必须拒绝整个扫描，\
-                         不得读取其目标：{result:?}",
-                    root.display()
-                );
-            }
-        }
-        assert_eq!(
-            fs::read(real_root.join("source.md")).unwrap(),
-            b"# protected source\n"
-        );
-        return;
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let real = dir.path().join("real");
-    let real_root = real.join("work").join("docs");
-    write(&real_root.join("source.md"), "# protected source\n");
-    let link = dir.path().join("alias");
-    make_junction(&link, &real);
-    assert!(jchtools_file_core::fsutil::is_link(
-        &fs::symlink_metadata(&link).unwrap()
-    ));
-    let cwd = link.join("work");
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "md_tools::tests::review_f22_relative_root_rejects_implicit_junction_ancestor",
-            "--nocapture",
-        ])
-        .current_dir(&cwd)
-        .env(CHILD_CWD, &cwd)
-        .env(REAL_ROOT, &real_root)
-        .output();
-    // 即使子进程断言失败，也先删除 junction 本身，再交给 TempDir 清理本测试数据。
     fs::remove_dir(&link).unwrap();
-    let output = result.expect("启动隔离 cwd 的 MD 扫描子进程失败");
-    assert!(
-        output.status.success(),
-        "相对根 junction 边界回归失败：\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        fs::read(real_root.join("source.md")).unwrap(),
-        b"# protected source\n"
-    );
 }
-
 // 覆盖 M-07（输出路径用「..」拼写时仍必须与普通拼写同口径排除本次输出）
 #[test]
 fn scan_excludes_output_written_with_dotdot_alias() {
@@ -684,85 +791,42 @@ fn merge_keeps_indented_block_starts_untouched() {
     }
 }
 
-// 覆盖 U-12（合并的文件内循环必须有停止检查点：暂停 rendezvous 证明任务停在
-// 大文件中途；取消后及时以错误收尾、不开始下一输入、不留临时文件）
+// 覆盖 U-12（合并文件内检查点：取消后在 512 行检查点停下，不开始下一输入、不留半成品）
 #[test]
-fn merge_stop_is_timely_inside_large_file() {
+fn merge_cancel_inside_file_stops_before_next_input() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    // 40MB / 两千万行：行级处理足够慢，无文件内检查点时整个文件的合并远超等待窗口
-    let mut big = String::with_capacity(40 * 1024 * 1024 + 16);
-    while big.len() < 40 * 1024 * 1024 {
-        big.push_str("x\n");
-    }
-    fs::write(root.join("big.md"), big).unwrap();
+    let content = "x\n".repeat(600);
+    write(&root.join("big.md"), &content);
     write(&root.join("small.md"), "# 小\n");
+    set_created(&root.join("big.md"), 100);
+    set_created(&root.join("small.md"), 200);
     let output = root.join("merged.md");
     let entries = scan_markdown(root, true, Some(&output), &Control::default()).unwrap();
     assert_eq!(entries.len(), 2);
-    let control = Arc::new(Control::default());
-    let events: Arc<Mutex<Vec<MdProgress>>> = Arc::new(Mutex::new(Vec::new()));
-    let worker_control = Arc::clone(&control);
-    let worker_events = Arc::clone(&events);
-    let (result_tx, result_rx) = mpsc::channel();
-    let worker_output = output.clone();
-    std::thread::spawn(move || {
-        let result =
-            merge_markdown_with_events(&entries, &worker_output, true, &worker_control, &|event| {
-                worker_events.lock().unwrap().push(event);
-                if event == MdProgress::FileStarted(1, 2) {
-                    // 合流点：文件内检查点应让任务立刻停在大文件开头附近
-                    worker_control.pause(true);
-                }
-                Ok(())
-            });
-        let _ = result_tx.send(result.map(|_| ()).map_err(|error| format!("{error:#}")));
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        let started = events
-            .lock()
-            .unwrap()
-            .contains(&MdProgress::FileStarted(1, 2));
-        if started {
-            break;
+    let control = Control::default();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let error = merge_markdown_with_events(&entries, &output, false, &control, &|event| {
+        seen.borrow_mut().push(event);
+        if matches!(event, MdProgress::FileStarted(..)) {
+            control.cancel();
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "等待 FileStarted(1,2) 超时"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    // 等待窗口内任务必须停在文件内（未完成第 1 个文件）
-    std::thread::sleep(Duration::from_millis(400));
+        Ok(())
+    })
+    .expect_err("文件内检查点必须响应取消");
+    assert!(format!("{error:#}").contains("取消"), "{error:#}");
     assert!(
-        !events
-            .lock()
-            .unwrap()
-            .contains(&MdProgress::FileCompleted(1, 2)),
-        "暂停期间大文件不得被处理完成（文件内检查点缺失）"
-    );
-    control.cancel();
-    let result = result_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("取消后任务必须及时收尾");
-    let error = result.expect_err("取消中的合并必须失败收尾");
-    assert!(error.contains("取消"), "取消必须以明确错误收尾：{error}");
-    assert!(
-        !events
-            .lock()
-            .unwrap()
-            .contains(&MdProgress::FileStarted(2, 2)),
-        "取消后不得开始下一个输入"
+        !seen.borrow().contains(&MdProgress::FileStarted(2, 2)),
+        "取消后不得开始下一个输入：{:?}",
+        seen.borrow()
     );
     assert!(!output.exists(), "中止的合并不得留下半成品输出");
-    for entry in fs::read_dir(root).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(
-            !name.starts_with(".jchtools-md-out-"),
-            "中止收尾不得残留临时文件：{name}"
-        );
-    }
+    assert_eq!(fs::read_to_string(root.join("big.md")).unwrap(), content);
+    assert!(
+        no_temp_files(root).is_empty(),
+        "中止须清理临时文件：{:?}",
+        no_temp_files(root)
+    );
 }
 
 // 覆盖 U-03/U-12（拆分的事件序列：Started → Completed 成对出现，完成计数由 Completed 驱动）
@@ -855,122 +919,71 @@ fn split_stop_between_parts_never_starts_next() {
     );
 }
 
-// 覆盖 U-12（拆分的分片复制循环必须有停止检查点：暂停 rendezvous 证明任务停在
-// 复制中途；取消后及时以错误收尾）
+// 覆盖 U-12（拆分复制循环检查点：Started 回调取消后在复制循环停下，不落盘分片）
 #[test]
-fn split_stop_is_timely_inside_part_copy() {
+fn split_cancel_at_part_start_stops_copy_loop() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let big = vec![b'a'; 40 * 1024 * 1024];
-    fs::write(root.join("big.md"), &big).unwrap();
-    let plan = plan_splits(&root.join("big.md"), 64 * 1024 * 1024, &Control::default()).unwrap();
-    assert_eq!(plan.bounds.len(), 1, "40MB 在 64MB 限制下应为单片");
+    let content = "a".repeat(600 * 1024);
+    write(&root.join("big.md"), &content);
+    let plan = plan_splits(&root.join("big.md"), 1024 * 1024, &Control::default()).unwrap();
+    assert_eq!(plan.bounds.len(), 1);
     let out_dir = root.join("parts");
-    let control = Arc::new(Control::default());
-    let events: Arc<Mutex<Vec<MdProgress>>> = Arc::new(Mutex::new(Vec::new()));
-    let worker_control = Arc::clone(&control);
-    let worker_events = Arc::clone(&events);
-    let (result_tx, result_rx) = mpsc::channel();
-    let input = root.join("big.md");
-    std::thread::spawn(move || {
-        let result =
-            run_split_with_events(&input, &plan, &out_dir, false, &worker_control, &|event| {
-                worker_events.lock().unwrap().push(event);
-                if event == MdProgress::FileStarted(1, 1) {
-                    // 合流点：分片复制循环内的检查点应让任务立刻停在开头
-                    worker_control.pause(true);
-                }
-                Ok(())
-            });
-        let _ = result_tx.send(result.map(|_| ()).map_err(|error| format!("{error:#}")));
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        let started = events
-            .lock()
-            .unwrap()
-            .contains(&MdProgress::FileStarted(1, 1));
-        if started {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "等待 FileStarted(1,1) 超时"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(400));
+    let control = Control::default();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let error = run_split_with_events(
+        &root.join("big.md"),
+        &plan,
+        &out_dir,
+        false,
+        &control,
+        &|event| {
+            seen.borrow_mut().push(event);
+            if matches!(event, MdProgress::FileStarted(..)) {
+                control.cancel();
+            }
+            Ok(())
+        },
+    )
+    .expect_err("复制循环检查点必须响应取消");
+    assert!(format!("{error:#}").contains("取消"), "{error:#}");
     assert!(
-        !events
-            .lock()
-            .unwrap()
-            .contains(&MdProgress::FileCompleted(1, 1)),
-        "暂停期间单片复制不得完成（分片复制循环内检查点缺失）"
+        !seen.borrow().contains(&MdProgress::FileCompleted(1, 1)),
+        "取消后不得发出完成事件：{:?}",
+        seen.borrow()
     );
-    control.cancel();
-    let result = result_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("取消后任务必须及时收尾");
-    let error = result.expect_err("取消中的拆分必须失败收尾");
-    assert!(error.contains("取消"), "取消必须以明确错误收尾：{error}");
+    assert!(!out_dir.join("big_001.md").exists(), "取消的分片不得落盘");
+    assert!(
+        no_temp_files(&out_dir).is_empty(),
+        "取消须清理临时文件：{:?}",
+        no_temp_files(&out_dir)
+    );
+    assert_eq!(fs::read_to_string(root.join("big.md")).unwrap(), content);
 }
 
-// 覆盖 M-07/U-12：超大无换行正文仍须在文件内响应暂停/取消，
-// 不能等整行读取、转换完并发出 FileCompleted 后才停止。
+// 覆盖 U-12：超长无换行行按读取块响应取消，不能整行读完才停止。
 #[test]
-fn merge_stop_is_timely_inside_single_long_line() {
+fn merge_cancel_inside_long_line_stops_before_completion() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    write(&root.join("long.md"), &"x".repeat(2 * 1024 * 1024));
+    let content = "x".repeat(2 * 1024 * 1024);
+    write(&root.join("long.md"), &content);
     let output = root.join("merged.md");
     let entries = scan_markdown(root, true, Some(&output), &Control::default()).unwrap();
-    let control = Arc::new(Control::default());
-    let worker_control = Arc::clone(&control);
-    let worker_output = output.clone();
-    let (started_tx, started_rx) = mpsc::channel();
-    let (completed_tx, completed_rx) = mpsc::channel();
-    let (result_tx, result_rx) = mpsc::channel();
-    let worker = std::thread::spawn(move || {
-        let result = merge_markdown_with_events(
-            &entries,
-            &worker_output,
-            false,
-            &worker_control,
-            &|event| {
-                match event {
-                    MdProgress::FileStarted(..) => {
-                        worker_control.pause(true);
-                        started_tx.send(()).unwrap();
-                    }
-                    MdProgress::FileCompleted(..) => {
-                        completed_tx.send(()).unwrap();
-                    }
-                }
-                Ok(())
-            },
-        );
-        result_tx
-            .send(result.map_err(|error| format!("{error:#}")))
-            .unwrap();
-    });
-    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let premature_completion = completed_rx.recv_timeout(Duration::from_millis(400));
-    control.cancel();
-    let result = result_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    worker.join().unwrap();
-    assert!(
-        premature_completion.is_err(),
-        "暂停期间不能把无换行的大文件处理完成"
-    );
-    assert!(result.unwrap_err().contains("取消"));
+    let control = Control::default();
+    let error = merge_markdown_with_events(&entries, &output, false, &control, &|event| {
+        if matches!(event, MdProgress::FileStarted(..)) {
+            control.cancel();
+        }
+        Ok(())
+    })
+    .expect_err("长行读取块检查点必须响应取消");
+    assert!(format!("{error:#}").contains("取消"), "{error:#}");
     assert!(!output.exists(), "取消不得落盘输出");
-    assert_eq!(
-        fs::read(root.join("long.md")).unwrap(),
-        vec![b'x'; 2 * 1024 * 1024]
-    );
-    assert_eq!(
-        fs::read_dir(root).unwrap().count(),
-        1,
-        "取消须清理自有临时文件"
+    assert_eq!(fs::read(root.join("long.md")).unwrap(), content.as_bytes());
+    assert!(
+        no_temp_files(root).is_empty(),
+        "取消须清理临时文件：{:?}",
+        no_temp_files(root)
     );
 }

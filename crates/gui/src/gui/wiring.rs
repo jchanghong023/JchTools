@@ -1,70 +1,80 @@
 //! 同步回调总接线：wire_sync 与任务生命周期 wire_task_lifecycle（自 gui.rs 拆分）。
+use super::task_flow::FileTaskLaunch;
+use super::ui_pump::PumpView;
 use super::{
     changed, confirm_md_override, extract_confirm_text, extract_engine, gui_activity_in_flight,
-    hint_for, invalid_number_error, invalidate_idle_directory, load_plan_state, log_panel_text,
-    mpsc, parse_capacity, patch_plan_row, patch_rule_row, pointer_position, refresh, registry,
+    hint_for, invalid_number_error, invalidate_idle_directory, log_panel_text, mpsc,
+    parse_capacity, patch_plan_row, patch_rule_row, pointer_position, refresh, registry,
     request_codeagent, request_fail_page, reset_tool_list, retain_invalid_number, show_error,
     start_extract, start_markdown_readiness, start_task, sync_ready_after_directory, sync_rules,
-    AppWindow, CodeAgentCommand, ComponentHandle, Database, Duration, Event, EventSender, Ordering,
-    PathBuf, PlanQuery, Rc, RefCell, RuntimeMode, SharedString, State, Tool, ToolRow, VecModel,
-    WindowDrag,
+    AppWindow, Arc, CodeAgentCommand, ComponentHandle, Config, Database, Duration, Event,
+    EventSender, Ordering, Path, PathBuf, PlanLoadSync, PlanQuery, Rc, RefCell, Result,
+    RuntimeMode, SharedString, State, Tool, ToolRow, VecModel, WindowDrag,
 };
 
-/// select_tool 回调主体（自 wire_sync 抽出）：screen 映射、状态迁移、三工具各自的
-/// 就绪/监督/连接分支与就绪重算。代码原样搬移，注释随行。
+fn tool_screen(tool: Tool) -> i32 {
+    match tool {
+        Tool::Extract => 2,
+        Tool::Organizer => 0,
+        Tool::Md => 3,
+        Tool::Git => 4,
+        Tool::MarkdownConverter => 5,
+        Tool::SnapOcr => 6,
+        Tool::CodeAgent => 8,
+        Tool::ScheduledTasks => 9,
+        Tool::SystemPressure => 10,
+        Tool::Meeting => 11,
+        Tool::CrossClipboard => 12,
+        Tool::WeLinkForwarding => super::welink_forwarding::SCREEN,
+        #[cfg(windows)]
+        Tool::RedZoneClipboard => super::red_zone_clipboard::SCREEN,
+        #[cfg(windows)]
+        Tool::ProxyManagement => super::proxy_management::SCREEN,
+    }
+}
+
+fn switch_tool_state(state: &mut State, tool: Tool, busy: bool) -> bool {
+    // 运行中保留任务上下文；已结束任务的共享日志不属于另一个工具。
+    let reset_runtime = state.tool != tool && !busy;
+    if reset_runtime {
+        state.logs.clear();
+    }
+    state.tool = tool;
+    state.section = tool
+        .sections()
+        .first()
+        .map_or_else(String::new, |first| (*first).to_string());
+    reset_runtime
+}
+
+/// 工具切换同时复位共享视图并按当前输入重新校验整理计划。
 fn apply_tool_switch(
-    ui: &AppWindow,
+    ui: &impl PumpView,
     state: &Rc<RefCell<State>>,
     out: &EventSender,
-    id: &SharedString,
+    id: SharedString,
+    page_changed: impl FnOnce(),
+    connect_codeagent: impl FnOnce(),
 ) {
+    if ui.get_update_handoff() {
+        return;
+    }
     // 点回工具时恢复全量列表：搜索过滤不得在切页后残留。
     reset_tool_list(ui);
     if let Some(tool) = Tool::from_id(id.as_str()) {
-        let screen = match tool {
-            Tool::Extract => 2,
-            Tool::Organizer => 0,
-            Tool::Md => 3,
-            Tool::Git => 4,
-            Tool::MarkdownConverter => 5,
-            Tool::SnapOcr => 6,
-            Tool::CodeAgent => 8,
-            Tool::ScheduledTasks => 9,
-            Tool::SystemPressure => 10,
-            Tool::Meeting => 11,
-            Tool::CrossClipboard => 12,
-            Tool::WeLinkForwarding => super::welink_forwarding::SCREEN,
-            #[cfg(windows)]
-            Tool::RedZoneClipboard => super::red_zone_clipboard::SCREEN,
-            #[cfg(windows)]
-            Tool::ProxyManagement => super::proxy_management::SCREEN,
-        };
-        ui.set_screen(screen);
-        ui.set_active_tool_id(id.clone());
+        ui.set_screen(tool_screen(tool));
+        ui.set_active_tool_id(id);
         // 全局提示属于当前页面；切换工具时不得把转换组件缺失详情
         // 残留到截图或旧工具页面。
         ui.set_error_text("".into());
         ui.set_notice_text("".into());
         ui.set_convert_detail_text("".into());
         ui.set_convert_detail_open(false);
-        {
-            let mut s = state.borrow_mut();
-            // U-11：已结束任务的共享日志和计数不属于另一个工具。
-            // 运行中保留任务上下文，不能因导航清除尚在产生的结果。
-            if s.tool != tool && !ui.get_busy() {
-                s.logs.clear();
-                ui.set_log_text("".into());
-                ui.set_metrics("尚未开始".into());
-                ui.set_progress(-1.0);
-                ui.set_progress_note("".into());
-            }
-            s.tool = tool;
-            // 切工具回到该工具的第一个规则分区；MD/Git 无规则分区（R-01），
-            // 分区名清空，界面不显示分区胶囊。分区集合随工具变化（R-01）。
-            s.section = tool
-                .sections()
-                .first()
-                .map_or_else(String::new, |first| (*first).to_string());
+        if switch_tool_state(&mut state.borrow_mut(), tool, ui.get_busy()) {
+            ui.set_log_text("".into());
+            ui.set_metrics("尚未开始".into());
+            ui.set_progress(-1.0);
+            ui.set_progress_note("".into());
         }
         ui.set_section(0);
         // 面板页签集合同样随工具变化（目录整理 0–2、递归解压 0–1）：
@@ -84,11 +94,11 @@ fn apply_tool_switch(
         if tool == Tool::MarkdownConverter {
             ui.set_convert_log_text(log_panel_text(&state.borrow().convert_logs).into());
         }
-        super::settings::page_changed(ui, state, out);
+        page_changed();
         if tool == Tool::CodeAgent {
             ui.set_codeagent_status("正在连接独立后台…".into());
             ui.set_codeagent_error("".into());
-            request_codeagent(state, CodeAgentCommand::Ensure);
+            connect_codeagent();
         }
         refresh(ui, &state.borrow());
         // 切工具不是规则或目录改动（C-10/R-04）：就绪计划按「任务+配置+目录」
@@ -98,153 +108,358 @@ fn apply_tool_switch(
 }
 
 /// request_extract_start 回调主体（自 wire_sync 抽出）：校验 + 确认框占位 +
-/// 清点代际 + 后台清点线程。清点请求代际与 #[cfg(test)] 探针原顺序保留；
+/// 清点代际 + 后台清点线程。
 /// tracing::Span::current() 仍在发起回调的界面线程上取值，语义不变。
-fn begin_extract_count(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if ui.get_busy() {
-        return;
-    }
-    if let Some(error) = invalid_number_error(&state.borrow(), Tool::Extract) {
-        show_error(ui, error);
-        return;
-    }
-    if let Err(error) = state.borrow().config.validate_extract() {
-        show_error(ui, error);
-        return;
-    }
-    let directory = PathBuf::from(ui.get_directory().as_str());
-    if directory.as_os_str().is_empty() {
-        show_error(ui, "请先选择需要解压的目录");
-        return;
-    }
-    ui.set_confirm_text(
-        extract_confirm_text("正在清点压缩包…", ui.get_directory().as_str()).into(),
-    );
+fn begin_extract_count(
+    ui: &impl PumpView,
+    state: &Rc<RefCell<State>>,
+    launch: impl FnOnce(ExtractCountRequest),
+) {
+    let input = ui.get_directory();
+    let request = extract_count_request(&mut state.borrow_mut(), ui.get_busy(), input.as_str());
+    let request = match request {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(error) => {
+            show_error(ui, error);
+            return;
+        }
+    };
+    ui.set_confirm_text(extract_confirm_text("正在清点压缩包…", input.as_str()).into());
     ui.set_acknowledge(false);
     ui.set_confirm_kind(1);
     // X-02：数量未知（清点进行中）不得允许确认；清点返回后在事件侧解除。
     ui.set_confirm_pending(true);
-    let out = out.clone();
-    let config = {
-        let s = state.borrow();
-        s.config.clone()
-    };
-    // 清点请求代际：每次发起清点请求时递增，迟到的低代际事件整体丢弃（X-02）。
-    let generation = {
-        let mut s = state.borrow_mut();
-        s.extract_generation += 1;
-        s.extract_generation
-    };
-    #[cfg(test)]
-    let path_preflight = state.borrow().review_remediation.path_preflight.clone();
+    launch(request);
+}
+
+fn spawn_extract_count(
+    request: ExtractCountRequest,
+    count: impl FnOnce(&Path, &Config) -> Result<u64> + Send + 'static,
+    deliver: impl FnOnce(Event) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let ExtractCountRequest {
+        directory,
+        config,
+        generation,
+    } = request;
     let parent = tracing::Span::current();
     std::thread::spawn(move || {
         let _parent = parent.enter();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(test)]
-            if let Some(probe) = path_preflight {
-                probe();
-            }
-            // 清点引擎统一执行原路径链接检查、规范化和范围校验。
-            extract_engine::count_archives(&directory, &config)
+        deliver(extract_count_event(generation, || {
+            count(&directory, &config)
         }));
-        let event = match result {
-            Ok(Ok(count)) => Event::ExtractCount(generation, Ok(count)),
-            Ok(Err(error)) => Event::ExtractCount(generation, Err(format!("{error:#}"))),
-            Err(_) => Event::ExtractCount(generation, Err("清点压缩包时后台操作意外退出".into())),
-        };
-        let _ = out.send(event);
-    });
+    })
 }
 
-/// rule_text 回调主体（自 wire_sync 抽出）：数值解析、失效输入保留与规则行联动。
-/// 代码原样搬移，注释随行。
-fn apply_rule_text(
-    ui: &AppWindow,
-    state: &Rc<RefCell<State>>,
-    key: &SharedString,
-    value: &SharedString,
-) {
+struct ExtractCountRequest {
+    directory: PathBuf,
+    config: Config,
+    generation: u64,
+}
+
+fn extract_count_request(
+    state: &mut State,
+    busy: bool,
+    input: &str,
+) -> Result<Option<ExtractCountRequest>> {
+    if busy {
+        return Ok(None);
+    }
+    if let Some(error) = invalid_number_error(state, Tool::Extract) {
+        anyhow::bail!("{error}");
+    }
+    state.config.validate_extract()?;
+    if input.is_empty() {
+        anyhow::bail!("请先选择需要解压的目录");
+    }
+    // 成功发起的每次清点拥有独立代际，迟到的旧结果不得覆盖确认框。
+    state.extract_generation += 1;
+    Ok(Some(ExtractCountRequest {
+        directory: input.into(),
+        config: state.config.clone(),
+        generation: state.extract_generation,
+    }))
+}
+
+fn extract_count_event(generation: u64, count: impl FnOnce() -> anyhow::Result<u64>) -> Event {
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(count)) {
+        Ok(Ok(count)) => Ok(count),
+        Ok(Err(error)) => Err(format!("{error:#}")),
+        Err(_) => Err("清点压缩包时后台操作意外退出".into()),
+    };
+    Event::ExtractCount(generation, result)
+}
+
+enum RuleText {
+    Number(u64),
+    InvalidNumber,
+    Text,
+}
+
+fn classify_rule_text(spec: Option<&super::rules::RuleSpec>, value: &str) -> RuleText {
+    let Some(spec) = spec.filter(|spec| spec.kind == "number") else {
+        return RuleText::Text;
+    };
+    match parse_capacity(value, spec.unit.as_deref() == Some("bytes")) {
+        Ok(value) => RuleText::Number(value),
+        Err(()) => RuleText::InvalidNumber,
+    }
+}
+
+/// 文本编辑保留非法草稿，合法数字用统一字节数回写可见行。
+fn apply_rule_text(ui: &impl PumpView, state: &Rc<RefCell<State>>, key: &str, value: &str) {
     let Ok(specs) = super::rules::specs() else {
         return;
     };
-    let spec = specs.iter().find(|s| s.key == key.as_str());
-    let numeric = spec.as_ref().is_some_and(|s| s.kind == "number");
-    let capacity = spec
-        .as_ref()
-        .is_some_and(|s| s.unit.as_deref() == Some("bytes"));
-    let parsed = if numeric {
-        if let Ok(v) = parse_capacity(value.as_str(), capacity) {
-            serde_json::Value::from(v)
-        } else {
-            retain_invalid_number(ui, state, key.as_str(), value.as_str());
+    let spec = specs.iter().find(|s| s.key == key);
+    let (parsed, numeric) = match classify_rule_text(spec, value) {
+        RuleText::Number(number) => {
+            state.borrow_mut().invalid_rule_inputs.remove(key);
+            (serde_json::Value::from(number), true)
+        }
+        RuleText::InvalidNumber => {
+            retain_invalid_number(ui, state, key, value);
             return;
         }
-    } else {
-        serde_json::Value::from(value.to_string())
+        RuleText::Text => (serde_json::Value::from(value), false),
     };
-    if numeric {
-        state.borrow_mut().invalid_rule_inputs.remove(key.as_str());
-    }
-    if changed(ui, state, key.as_str(), &parsed) {
-        // 模型行里的 value 是重建列表（切分区、恢复默认规则）时的唯一来源，必须跟着更新，
-        // 否则重建后这一行会拿旧值覆盖刚改好的设置。
-        let canonical = parsed
-            .as_u64()
-            .map_or_else(|| value.to_string(), |v| v.to_string());
-        patch_rule_row(ui, key.as_str(), |row| {
-            row.value = canonical.clone().into();
+    if changed(ui, state, key, &parsed) {
+        patch_rule_row(ui, key, |row| {
+            row.value = match parsed.as_u64() {
+                Some(number) => number.to_string().into(),
+                None => value.into(),
+            };
         });
-        // 联动行的可见性也取决于自身的值（如 large_threshold_bytes 改回默认）：
-        // 与 on_rule_choice 同步可见性，增量插删不重建整表。
+        // 数值回到默认值后，关闭依赖的高级行可能不再显示。
         sync_rules(ui, &state.borrow());
     } else if numeric {
-        retain_invalid_number(ui, state, key.as_str(), value.as_str());
+        retain_invalid_number(ui, state, key, value);
     }
 }
 
-/// 同步回调装配：规则表、分区/工具导航与输入校验——纯属性/状态操作，
-/// 不依赖事件循环，独立成函数以便无头 GUI 测试直接装配后断言。
+/// 勾选和下拉必须更新原行，避免在列表回调里重建控件并丢掉刚选的值。
+fn apply_rule_bool(ui: &impl PumpView, state: &Rc<RefCell<State>>, key: &str, value: bool) {
+    if changed(ui, state, key, &value.into()) {
+        patch_rule_row(ui, key, |row| row.checked = value);
+        sync_rules(ui, &state.borrow());
+    }
+}
+
+fn apply_rule_choice(ui: &impl PumpView, state: &Rc<RefCell<State>>, key: &str, index: i32) {
+    let Ok(specs) = super::rules::specs() else {
+        return;
+    };
+    let Some(spec) = specs.iter().find(|spec| spec.key == key) else {
+        return;
+    };
+    let Some(choice) = spec.choices.get(usize::try_from(index.max(0)).unwrap_or(0)) else {
+        return;
+    };
+    let value = serde_json::Value::from(choice[0].as_str());
+    if changed(ui, state, key, &value) {
+        patch_rule_row(ui, key, |row| {
+            row.index = index;
+            row.hint = hint_for(spec, &value).into();
+        });
+        sync_rules(ui, &state.borrow());
+    }
+}
+
+fn set_advanced_rules(ui: &impl PumpView, state: &Rc<RefCell<State>>, show: bool) {
+    state.borrow_mut().show_advanced = show;
+    ui.set_show_advanced(show);
+    refresh(ui, &state.borrow());
+}
+
+fn search_tool_rows(query: &str) -> Vec<ToolRow> {
+    let query = query.to_lowercase();
+    registry::tools()
+        .iter()
+        .filter(|tool| {
+            query.is_empty()
+                || format!("{} {}", tool.name, tool.summary)
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .map(ToolRow::from)
+        .collect()
+}
+
+fn select_rule_section(state: &mut State, index: i32) -> Option<i32> {
+    let index = index.max(0);
+    let section = state.tool.sections().get(usize::try_from(index).ok()?)?;
+    state.section = section.to_string();
+    Some(index)
+}
+
+fn show_rule_section(ui: Option<&impl PumpView>, state: &Rc<RefCell<State>>, index: i32) {
+    let selected = select_rule_section(&mut state.borrow_mut(), index);
+    if let (Some(selected), Some(ui)) = (selected, ui) {
+        ui.set_section(selected);
+        refresh(ui, &state.borrow());
+    }
+}
+
+fn edit_directory_state(state: &mut State, has_task: bool) -> Option<u64> {
+    // 两种旧结果都失效：清点确认不能使用旧目录的数量，空闲目录检查也不能覆盖新输入。
+    state.extract_generation += 1;
+    let generation = invalidate_idle_directory(state);
+    (has_task && state.tool == Tool::Organizer).then_some(generation)
+}
+
+fn directory_edited(
+    ui: &impl PumpView,
+    state: &Rc<RefCell<State>>,
+    out: &EventSender,
+) -> Option<u64> {
+    // 去抖期间不得凭陈旧的 ready 打开确认框。
+    ui.set_ready(false);
+    if ui.get_confirm_kind() == 1 {
+        ui.set_confirm_kind(0);
+        ui.set_confirm_pending(false);
+    }
+    let debounce_plan = edit_directory_state(&mut state.borrow_mut(), ui.get_has_task());
+    if debounce_plan.is_none() {
+        sync_ready_after_directory(ui, &state.borrow(), out);
+    }
+    debounce_plan
+}
+
+fn revalidate_edited_directory(
+    ui: &impl PumpView,
+    state: &State,
+    out: &EventSender,
+    generation: u64,
+) {
+    // 切工具或更新规则已经使旧目录请求过期；不能再禁用新快照刚点亮的执行按钮。
+    if state.idle_directory_generation.get() == generation {
+        sync_ready_after_directory(ui, state, out);
+    }
+}
+
+fn navigate(ui: &impl PumpView, screen: i32, page_changed: impl FnOnce()) {
+    if ui.get_update_handoff() {
+        return;
+    }
+    ui.set_screen(screen);
+    ui.set_error_text("".into());
+    ui.set_notice_text("".into());
+    // 关于与设置不是工具，不应高亮上个工具。
+    if screen == 1 || screen == 7 {
+        ui.set_active_tool_id("".into());
+    }
+    page_changed();
+}
+
+fn next_page(page: usize, direction: i32) -> usize {
+    if direction < 0 {
+        page.saturating_sub(1)
+    } else {
+        page + 1
+    }
+}
+
+fn next_fail_page(state: &State, direction: i32) -> Option<usize> {
+    let next = next_page(state.fail_page, direction);
+    (state.extract_task.is_some() && next < state.fail_page_starts.len()).then_some(next)
+}
+
+fn organizer_confirmation(directory: &str, summary: &str, config: &Config) -> String {
+    format!(
+        "目标目录：{directory}\n只执行「整理计划」中已勾选的操作。以下为分析时的总数，包含已取消勾选的项目。\n{summary}\n\n处理规则\n{}",
+        config.destructive_warning()
+    )
+}
+
+fn request_apply(ui: &impl PumpView, state: &State) {
+    if !ui.get_ready() {
+        return;
+    }
+    ui.set_confirm_text(
+        organizer_confirmation(
+            ui.get_directory().as_str(),
+            ui.get_summary().as_str(),
+            &state.config,
+        )
+        .into(),
+    );
+    ui.set_acknowledge(false);
+    ui.set_confirm_kind(2);
+}
+
+enum SyncAction {
+    SettingsPage,
+    ConnectCodeAgent,
+    ConverterSelection,
+    Analyze,
+    Count(ExtractCountRequest),
+    FailPage(usize),
+    DebounceDirectory(u64),
+}
+
+/// 同步控制器发出需要异步处理的请求；原生定时器与后台服务在这里消费请求。
 pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
+    let debounce = slint::Timer::default();
+    let worker_out = out.clone();
+    wire_sync_with(ui, state, out, move |ui, state, action| {
+        match action {
+            SyncAction::SettingsPage => super::settings::page_changed(ui, state, &worker_out),
+            SyncAction::ConnectCodeAgent => {
+                request_codeagent(state, CodeAgentCommand::Ensure);
+            }
+            SyncAction::ConverterSelection => start_markdown_readiness(ui, state, &worker_out),
+            // 分析阶段只读，不需要破坏性确认。
+            SyncAction::Analyze => start_task(ui, state, super::exit_paused(), false, |task| {
+                task.spawn(&worker_out);
+            }),
+            SyncAction::Count(request) => {
+                let out = worker_out.clone();
+                // 清点引擎统一执行原路径链接检查、规范化和范围校验。
+                drop(spawn_extract_count(
+                    request,
+                    extract_engine::count_archives,
+                    move |event| {
+                        let _ = out.send(event);
+                    },
+                ));
+            }
+            SyncAction::FailPage(page) => request_fail_page(state, page),
+            SyncAction::DebounceDirectory(generation) => {
+                let weak = ui.as_weak();
+                let state = state.clone();
+                let out = worker_out.clone();
+                debounce.start(
+                    slint::TimerMode::SingleShot,
+                    Duration::from_millis(300),
+                    move || {
+                        if let Some(ui) = weak.upgrade() {
+                            revalidate_edited_directory(&ui, &state.borrow(), &out, generation);
+                        }
+                    },
+                );
+            }
+        }
+    });
+}
+
+fn wire_sync_with(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    out: &EventSender,
+    dispatch: impl Fn(&AppWindow, &Rc<RefCell<State>>, SyncAction) + 'static,
+) {
+    let dispatch = Rc::new(dispatch);
     ui.set_app_version(jchtools_foundation::APP_VERSION.into());
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        // 无任务目录检查由单 worker 合并执行，不在界面线程触碰文件系统；
-        // 只有已有整理计划仍沿原来的 300ms 去抖 + 任务库快照路径重算。
-        let debounce = std::rc::Rc::new(slint::Timer::default());
-        ui.on_root_edited({
-            let weak = weak.clone();
-            let state = state.clone();
-            let debounce = debounce.clone();
-            let out = out.clone();
-            move || {
-                if let Some(ui) = weak.upgrade() {
-                    // 编辑目录立即失效执行按钮（旧同步行为的安全属性）：去抖窗口内不得凭
-                    // 陈旧 ready 打开确认框；随后去抖重算，目录与计划仍一致时重新点亮。
-                    ui.set_ready(false);
-                    if ui.get_confirm_kind() == 1 {
-                        ui.set_confirm_kind(0);
-                        ui.set_confirm_pending(false);
-                    }
-                    state.borrow_mut().extract_generation += 1;
-                    invalidate_idle_directory(&state.borrow());
-                    if !ui.get_has_task() || state.borrow().tool != Tool::Organizer {
-                        sync_ready_after_directory(&ui, &state.borrow(), &out);
-                        return;
-                    }
-                    let weak = weak.clone();
-                    let state = state.clone();
-                    let out = out.clone();
-                    debounce.start(
-                        slint::TimerMode::SingleShot,
-                        Duration::from_millis(300),
-                        move || {
-                            if let Some(ui) = weak.upgrade() {
-                                sync_ready_after_directory(&ui, &state.borrow(), &out);
-                            }
-                        },
-                    );
+        let out = out.clone();
+        let dispatch = dispatch.clone();
+        ui.on_root_edited(move || {
+            if let Some(ui) = weak.upgrade() {
+                if let Some(generation) = directory_edited(&ui, &state, &out) {
+                    dispatch(&ui, &state, SyncAction::DebounceDirectory(generation));
                 }
             }
         });
@@ -253,19 +468,27 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let weak = ui.as_weak();
         let state = state.clone();
         let out = out.clone();
+        let dispatch = dispatch.clone();
         ui.on_select_tool(move |id| {
-            if let Some(ui) = weak.upgrade().filter(|ui| !ui.get_update_handoff()) {
-                apply_tool_switch(&ui, &state, &out, &id);
+            if let Some(ui) = weak.upgrade() {
+                apply_tool_switch(
+                    &ui,
+                    &state,
+                    &out,
+                    id,
+                    || dispatch(&ui, &state, SyncAction::SettingsPage),
+                    || dispatch(&ui, &state, SyncAction::ConnectCodeAgent),
+                );
             }
         });
     }
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
+        let dispatch = dispatch.clone();
         ui.on_convert_selection_changed(move || {
             if let Some(ui) = weak.upgrade() {
-                start_markdown_readiness(&ui, &state, &out);
+                dispatch(&ui, &state, SyncAction::ConverterSelection);
             }
         });
     }
@@ -273,16 +496,7 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let weak = ui.as_weak();
         ui.on_search_tools(move |query| {
             if let Some(ui) = weak.upgrade() {
-                let query = query.to_lowercase();
-                let tools = registry::tools()
-                    .iter()
-                    .filter(|t| {
-                        format!("{} {}", t.name, t.summary)
-                            .to_lowercase()
-                            .contains(&query)
-                    })
-                    .map(ToolRow::from)
-                    .collect::<Vec<_>>();
+                let tools = search_tool_rows(query.as_str());
                 ui.set_tools(Rc::new(VecModel::from(tools)).into());
             }
         });
@@ -290,17 +504,12 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
+        let dispatch = dispatch.clone();
         ui.on_navigation(move |screen| {
-            if let Some(ui) = weak.upgrade().filter(|ui| !ui.get_update_handoff()) {
-                ui.set_screen(screen);
-                ui.set_error_text("".into());
-                ui.set_notice_text("".into());
-                // 「关于」不是工具：清空 active-tool-id，侧栏不高亮任何工具。
-                if screen == 1 || screen == 7 {
-                    ui.set_active_tool_id("".into());
-                }
-                super::settings::page_changed(&ui, &state, &out);
+            if let Some(ui) = weak.upgrade() {
+                navigate(&ui, screen, || {
+                    dispatch(&ui, &state, SyncAction::SettingsPage)
+                });
             }
         });
     }
@@ -308,35 +517,15 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let weak = ui.as_weak();
         let state = state.clone();
         ui.on_select_section(move |index| {
-            {
-                // 分区集合随工具变化（R-01）：递归解压=解压/安全与性能，目录整理=去重/归类/清理/安全与性能。
-                let sections = state.borrow().tool.sections();
-                if let Some(section) = sections.get(usize::try_from(index.max(0)).unwrap_or(0)) {
-                    // UI 与状态用同一个钳制值：负 index 不再出现「状态到解压、高亮停在 -1」的分叉。
-                    let index = index.max(0);
-                    state.borrow_mut().section = section.to_string();
-                    if let Some(ui) = weak.upgrade() {
-                        {
-                            ui.set_section(index);
-                            refresh(&ui, &state.borrow());
-                        }
-                    }
-                }
-            }
+            show_rule_section(weak.upgrade().as_ref(), &state, index);
         });
     }
-    // 布尔/下拉：不整表重建 rules。重建会在 selected/toggled 回调里销毁 ListView 里的
-    // ComboBox，用户点选后的文字会停在旧值；改为配置写入 + 就地更新该行，
-    // 联动行的出现/消失交给 sync_rules 增量插入删除。
     {
         let weak = ui.as_weak();
         let state = state.clone();
         ui.on_rule_bool(move |key, value| {
             if let Some(ui) = weak.upgrade() {
-                if changed(&ui, &state, key.as_str(), &value.into()) {
-                    patch_rule_row(&ui, key.as_str(), |row| row.checked = value);
-                    sync_rules(&ui, &state.borrow());
-                }
+                apply_rule_bool(&ui, &state, key.as_str(), value);
             }
         });
     }
@@ -345,28 +534,7 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let state = state.clone();
         ui.on_rule_choice(move |key, index| {
             if let Some(ui) = weak.upgrade() {
-                let Ok(specs) = super::rules::specs() else {
-                    return;
-                };
-                let spec = specs.iter().find(|s| s.key == key.as_str());
-                let selected = spec
-                    .as_ref()
-                    .and_then(|s| s.choices.get(usize::try_from(index.max(0)).unwrap_or(0)))
-                    .map(|c| c[0].clone());
-                if let Some(value) = selected {
-                    let hint = spec
-                        .as_ref()
-                        .map(|s| hint_for(s, &serde_json::Value::from(value.as_str())));
-                    if changed(&ui, &state, key.as_str(), &value.into()) {
-                        patch_rule_row(&ui, key.as_str(), |row| {
-                            row.index = index;
-                            if let Some(hint) = &hint {
-                                row.hint = hint.clone().into();
-                            }
-                        });
-                        sync_rules(&ui, &state.borrow());
-                    }
-                }
+                apply_rule_choice(&ui, &state, key.as_str(), index);
             }
         });
     }
@@ -375,9 +543,7 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let state = state.clone();
         ui.on_toggle_advanced(move |show| {
             if let Some(ui) = weak.upgrade() {
-                state.borrow_mut().show_advanced = show;
-                ui.set_show_advanced(show);
-                refresh(&ui, &state.borrow());
+                set_advanced_rules(&ui, &state, show);
             }
         });
     }
@@ -386,18 +552,17 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let state = state.clone();
         ui.on_rule_text(move |key, value| {
             if let Some(ui) = weak.upgrade() {
-                apply_rule_text(&ui, &state, &key, &value);
+                apply_rule_text(&ui, &state, key.as_str(), value.as_str());
             }
         });
     }
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
+        let dispatch = dispatch.clone();
         ui.on_request_start(move || {
             if let Some(ui) = weak.upgrade() {
-                // C-01：分析只读不改文件，无需破坏性确认；只有「执行计划」（kind=2）需要确认。
-                start_task(&ui, &state, &out, false);
+                dispatch(&ui, &state, SyncAction::Analyze);
             }
         });
     }
@@ -405,10 +570,12 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         // X-02：解压是一段确认。先弹确认框（数量先占位），后台清点压缩包后原位更新文案。
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
+        let dispatch = dispatch.clone();
         ui.on_request_extract_start(move || {
             if let Some(ui) = weak.upgrade() {
-                begin_extract_count(&ui, &state, &out);
+                begin_extract_count(&ui, &state, |request| {
+                    dispatch(&ui, &state, SyncAction::Count(request))
+                });
             }
         });
     }
@@ -417,74 +584,66 @@ pub(super) fn wire_sync(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventS
         let state = state.clone();
         ui.on_request_apply(move || {
             if let Some(ui) = weak.upgrade() {
-                if !ui.get_ready() {
-                    return;
-                }
-                ui.set_confirm_text(
-                    format!(
-                        "目标目录：{}\n只执行「整理计划」中已勾选的操作。以下为分析时的总数，包含已取消勾选的项目。\n{}\n\n处理规则\n{}",
-                        ui.get_directory(),
-                        ui.get_summary(),
-                        state.borrow().config.destructive_warning()
-                    )
-                    .into(),
-                );
-                ui.set_acknowledge(false);
-                ui.set_confirm_kind(2);
+                request_apply(&ui, &state.borrow());
             }
         });
     }
     {
         // U-10：失败列表翻页。页游标存在才发起（翻页按钮只在对应页真实存在时启用）；
         // 采用「先加载、结果落地再提交页码」，失败时按钮保持与列表一致。
+        let weak = ui.as_weak();
         let state = state.clone();
         ui.on_fail_page(move |direction| {
-            let next = if direction < 0 {
-                state.borrow().fail_page.saturating_sub(1)
-            } else {
-                state.borrow().fail_page + 1
-            };
-            let valid = {
-                let s = state.borrow();
-                s.extract_task.is_some() && next < s.fail_page_starts.len()
-            };
-            if valid {
-                request_fail_page(&state, next);
+            let next = next_fail_page(&state.borrow(), direction);
+            if let (Some(page), Some(ui)) = (next, weak.upgrade()) {
+                dispatch(&ui, &state, SyncAction::FailPage(page));
             }
         });
     }
 }
 
-/// confirmed 回调主体：kind=3 停止并关闭、kind=4 MD 覆盖重跑、
-/// kind=2 整理计划执行，其余在解压页进入解压启动。
-fn handle_confirmed(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender, kind: i32) {
-    if super::exit_paused() {
+fn cancel_before_close(state: &RefCell<State>, gui_active: impl FnOnce() -> bool) -> bool {
+    state.borrow_mut().close_after = true;
+    let state = state.borrow();
+    state.codeagent_sharing.stop_trial();
+    // 工具与组件初始化可以并行；只要任一阶段仍活跃，就等安全操作结束。
+    let wait_for_completion = state.control.is_some()
+        || state.convert_cancel.is_some()
+        || state.convert_init_cancel.is_some()
+        || state.snap_init_cancel.is_some()
+        || gui_active();
+    state.cancel_all_running();
+    wait_for_completion
+}
+
+/// 确认后先执行控制器门禁和状态变更，仅将运行请求交给宿主。
+fn handle_confirmed(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    host: &impl LifecycleHost,
+    kind: i32,
+) {
+    if host.paused() {
         return;
     }
-    if kind == 3 {
-        state.borrow_mut().close_after = true;
-        state.borrow().codeagent_sharing.stop_trial();
-        // 各 GUI 操作可并行（例如旧工具任务与字体初始化），关闭必须请求全部可取消阶段停止。
-        let has_running = {
-            let state = state.borrow();
-            state.control.is_some()
-                || state.convert_cancel.is_some()
-                || state.convert_init_cancel.is_some()
-                || state.snap_init_cancel.is_some()
-        } || gui_activity_in_flight(ui);
-        state.borrow().cancel_all_running();
-        if !has_running {
-            let _ = slint::quit_event_loop();
-            return;
+    match kind {
+        3 if cancel_before_close(state, || gui_activity_in_flight(ui)) => {
+            ui.set_status("取消任务中，完成当前安全操作后关闭".into());
         }
-        ui.set_status("取消任务中，完成当前安全操作后关闭".into());
-    } else if kind == 4 {
-        // M-07/M-11：覆盖确认后重跑挂起的 MD 操作（写入前重新扫描/规划）。
-        confirm_md_override(ui, state, out);
-    } else if kind == 2 {
-        start_task(ui, state, out, true);
-    } else if ui.get_screen() == 2 {
-        start_extract(ui, state, out);
+        3 => host.exit_loop(),
+        4 => host.submit_md_override(ui, state),
+        2 => start_task(ui, state, host.paused(), true, |job| {
+            host.submit_file_task(job)
+        }),
+        // 未清点、未勾选、确认框已关闭时都不能启动。
+        1 if ui.get_screen() == 2
+            && ui.get_confirm_kind() == 1
+            && !ui.get_confirm_pending()
+            && ui.get_acknowledge() =>
+        {
+            start_extract(ui, state, host.paused(), |job| host.submit_file_task(job));
+        }
+        _ => {}
     }
 }
 
@@ -492,11 +651,13 @@ fn handle_confirmed(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSende
 /// 确认，否则请求全部可取消阶段停止并退出事件循环。upgrade 失败（窗口已销毁）时
 /// 保持原语义：跳过守卫，仍取消共享任务并退出。
 fn handle_window_close(
-    ui: Option<&AppWindow>,
-    state: &Rc<RefCell<State>>,
+    ui: Option<&impl PumpView>,
+    state: &RefCell<State>,
+    paused_for_exit: bool,
+    exit_loop: impl FnOnce(),
 ) -> slint::CloseRequestResponse {
     if let Some(ui) = ui {
-        if ui.get_update_handoff() || super::exit_paused() {
+        if ui.get_update_handoff() || paused_for_exit {
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         if gui_activity_in_flight(ui) {
@@ -506,198 +667,471 @@ fn handle_window_close(
             return slint::CloseRequestResponse::KeepWindowShown;
         }
     }
-    let _ = quit_window(state);
+    cancel_for_exit(state);
+    exit_loop();
     slint::CloseRequestResponse::HideWindow
 }
 
+fn cancel_for_exit(state: &RefCell<State>) {
+    let state = state.borrow();
+    state.codeagent_sharing.stop_trial();
+    state.cancel_all_running();
+}
+
 pub(super) fn quit_window(state: &RefCell<State>) -> Result<(), slint::EventLoopError> {
-    state.borrow().codeagent_sharing.stop_trial();
-    state.borrow().cancel_all_running();
+    cancel_for_exit(state);
     // HideWindow 只隐藏窗口；GUI 进程仍需通过正常事件循环退出。
     slint::quit_event_loop()
 }
 
+fn toggle_pause(state: &State) -> Option<bool> {
+    // Git 和转换不接入暂停检查点，不得冻结展示。
+    if matches!(
+        state.runtime,
+        RuntimeMode::Git | RuntimeMode::MarkdownConverter
+    ) {
+        return None;
+    }
+    let control = state.control.as_ref()?;
+    let pause = !control.is_paused();
+    control.pause(pause);
+    Some(pause)
+}
+
+fn pause_task(ui: &impl PumpView, state: &State) {
+    let Some(paused) = toggle_pause(state) else {
+        ui.set_status("当前工具的任务不支持暂停".into());
+        return;
+    };
+    ui.set_paused(paused);
+    ui.set_status(
+        if paused {
+            "已请求暂停；正在运行的压缩包在完成后暂停，Hash 和整理操作在分块/文件边界暂停"
+        } else {
+            "继续处理"
+        }
+        .into(),
+    );
+}
+
+fn cancel_task(ui: Option<&impl PumpView>, state: &State) {
+    // 可取消阶段彼此独立；截图后台服务不受任务取消影响。
+    state.cancel_all_running();
+    if let Some(ui) = ui {
+        ui.set_status("正在取消；当前操作完成后停止，不会继续后续操作".into());
+    }
+}
+
+fn selection_failed(task: PathBuf) -> Event {
+    Event::SelectionSaved(task, None, Some("保存勾选时后台操作意外退出".into()))
+}
+
+fn save_plan_selection(task: PathBuf, id: i64, selected: bool) -> Event {
+    match std::panic::catch_unwind(|| {
+        Database::open_existing(&task).and_then(|db| db.set_selected(id, selected))
+    }) {
+        Ok(Ok(())) => Event::SelectionSaved(task, Some((id, selected)), None),
+        Ok(Err(error)) => Event::SelectionSaved(task, None, Some(format!("{error:#}"))),
+        Err(_) => selection_failed(task),
+    }
+}
+
+fn save_queued_selections(
+    queue: mpsc::Receiver<(PathBuf, i64, bool)>,
+    mut publish: impl FnMut(Event),
+) {
+    // 同一写端按用户操作顺序落库，失败项也要回包且不能丢掉后续勾选。
+    for (task, id, selected) in queue {
+        publish(save_plan_selection(task, id, selected));
+    }
+}
+
+fn queue_plan_selection(
+    state: &RefCell<State>,
+    writer: &mpsc::Sender<(PathBuf, i64, bool)>,
+    id: &str,
+    selected: bool,
+    window_busy: Option<bool>,
+    update_view: impl FnOnce(i64),
+) -> Option<Event> {
+    let task = state.borrow().task.clone()?;
+    let id = id.parse::<i64>().ok()?;
+    if window_busy.is_some_and(|busy| busy || state.borrow().plan_recompute_inflight != 0) {
+        return None;
+    }
+    update_view(id);
+    {
+        let mut state = state.borrow_mut();
+        // 每次勾选作废旧页面和快照，避免更早的选择覆盖新值。
+        state.plan_load.page.fetch_add(1, Ordering::AcqRel);
+        state.plan_load.state.fetch_add(1, Ordering::AcqRel);
+        state.plan_page_pending = true;
+        state.pending_selection += 1;
+    }
+    writer.send((task, id, selected)).err().map(|error| {
+        let (task, _, _) = error.0;
+        selection_failed(task)
+    })
+}
+
+fn toggle_plan_selection(
+    ui: Option<&impl PumpView>,
+    state: &RefCell<State>,
+    writer: &mpsc::Sender<(PathBuf, i64, bool)>,
+    id: &str,
+    selected: bool,
+) -> Option<Event> {
+    queue_plan_selection(
+        state,
+        writer,
+        id,
+        selected,
+        ui.map(PumpView::get_busy),
+        |id| {
+            if let Some(ui) = ui {
+                // 在途勾选禁止执行，行状态立即更新；失败后按数据库真值恢复。
+                ui.set_ready(false);
+                patch_plan_row(ui, id, selected);
+            }
+        },
+    )
+}
+
+fn turn_plan_page(state: &mut State, direction: i32) -> Option<(PathBuf, PlanQuery)> {
+    let next = next_page(state.page, direction);
+    let start = *state.page_starts.get(next)?;
+    let task = state.task.clone()?;
+    state.plan_page_pending = true;
+    // 等成功事件才提交页码，失败时维持旧列表和按钮状态。
+    Some((
+        task,
+        PlanQuery::page(start, next, state.plan_filter.clone(), false),
+    ))
+}
+
+fn filter_plan_page(state: &mut State, kind: &str) -> Option<(PathBuf, PlanQuery)> {
+    let task = state.task.clone()?;
+    // 筛选随胶囊立即切换，旧页游标不再有效。
+    state.plan_filter = (!kind.is_empty()).then(|| kind.to_string());
+    state.page = 0;
+    state.page_starts = vec![0];
+    state.plan_page_pending = true;
+    Some((
+        task,
+        PlanQuery::page(0, 0, state.plan_filter.clone(), false),
+    ))
+}
+
+fn request_plan_page(
+    ui: &impl PumpView,
+    state: &mut State,
+    direction: i32,
+    load: impl FnOnce(&Arc<PlanLoadSync>, PathBuf, String, PlanQuery),
+) {
+    let directory = ui.get_directory().to_string();
+    if let Some((task, query)) = turn_plan_page(state, direction) {
+        ui.set_ready(false);
+        load(&state.plan_load, task, directory, query);
+    }
+}
+
+fn request_plan_filter(
+    ui: &impl PumpView,
+    state: &mut State,
+    kind: &str,
+    load: impl FnOnce(&Arc<PlanLoadSync>, PathBuf, String, PlanQuery),
+) {
+    let directory = ui.get_directory().to_string();
+    let Some((task, query)) = filter_plan_page(state, kind) else {
+        return;
+    };
+    ui.set_ready(false);
+    ui.set_plan_prev_enabled(false);
+    ui.set_plan_next_enabled(false);
+    ui.set_plan_page_label("加载中…".into());
+    load(&state.plan_load, task, directory, query);
+}
+
+fn open_report(
+    state: &RefCell<State>,
+    open: impl FnOnce(&Path) -> std::io::Result<()>,
+    show_failure: impl FnOnce(std::io::Error),
+) {
+    let state = state.borrow();
+    let Some(path) = &state.task else { return };
+    let request_id = jchtools_foundation::logging::new_operation_id();
+    tracing::info!(component = "gui", event = "report_open_started", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), "请求打开报告目录");
+    match open(path) {
+        Ok(()) => {
+            tracing::info!(component = "gui", event = "report_open_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, "报告目录打开请求已提交")
+        }
+        Err(error) => {
+            tracing::error!(component = "gui", event = "report_open_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, error_type = ?error.kind(), error_code = ?error.raw_os_error(), "报告目录打开失败");
+            show_failure(error);
+        }
+    }
+}
+
+trait DragWindow {
+    fn maximized(&self) -> bool;
+    fn origin(&self) -> (f64, f64);
+    fn restore(&self);
+    fn move_to(&self, position: slint::PhysicalPosition);
+}
+
+impl DragWindow for slint::Window {
+    fn maximized(&self) -> bool {
+        self.is_maximized()
+    }
+
+    fn origin(&self) -> (f64, f64) {
+        let position = self.position();
+        (f64::from(position.x), f64::from(position.y))
+    }
+
+    fn restore(&self) {
+        self.set_maximized(false);
+    }
+
+    fn move_to(&self, position: slint::PhysicalPosition) {
+        self.set_position(position);
+    }
+}
+
+fn start_window_drag(
+    window: &impl DragWindow,
+    point: impl FnOnce() -> Option<(f64, f64)>,
+    fallback: (f64, f64),
+) -> WindowDrag {
+    // 仅记录按下点；最大化窗口须等真正移动才还原，不能打断双击切换。
+    let restoring = window.maximized();
+    WindowDrag {
+        origin: window.origin(),
+        press: point().unwrap_or(fallback),
+        restoring,
+    }
+}
+
+fn move_window_drag(
+    window: &impl DragWindow,
+    drag: Option<&mut WindowDrag>,
+    point: impl FnOnce() -> Option<(f64, f64)>,
+    fallback: (f64, f64),
+) {
+    let Some(drag) = drag else { return };
+    let pointer = point().unwrap_or(fallback);
+    match update_drag(drag, pointer, || window.maximized(), || window.origin()) {
+        DragUpdate::Restore => window.restore(),
+        DragUpdate::Reanchored => (),
+        DragUpdate::Move(position) => window.move_to(position),
+    }
+}
+
+enum DragUpdate {
+    Restore,
+    Reanchored,
+    Move(slint::PhysicalPosition),
+}
+
+fn update_drag(
+    drag: &mut WindowDrag,
+    pointer: (f64, f64),
+    is_maximized: impl FnOnce() -> bool,
+    restored_position: impl FnOnce() -> (f64, f64),
+) -> DragUpdate {
+    if drag.restoring {
+        // 还原后再锚定，不能沿用最大化时的坐标。
+        if is_maximized() {
+            return DragUpdate::Restore;
+        }
+        drag.origin = restored_position();
+        drag.press = pointer;
+        drag.restoring = false;
+        return DragUpdate::Reanchored;
+    }
+    // 坐标仅用于显示：舍入到像素并夹到 i32 的有效范围。
+    #[allow(clippy::cast_possible_truncation)]
+    let pixel = |position: f64| {
+        position
+            .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+            .round() as i32
+    };
+    DragUpdate::Move(slint::PhysicalPosition::new(
+        pixel(drag.origin.0 + pointer.0 - drag.press.0),
+        pixel(drag.origin.1 + pointer.1 - drag.press.1),
+    ))
+}
+
+trait LifecycleHost {
+    fn paused(&self) -> bool;
+    fn submit_file_task(&self, task: FileTaskLaunch);
+    fn submit_md_override(&self, ui: &AppWindow, state: &Rc<RefCell<State>>);
+    fn exit_loop(&self);
+    fn load(
+        &self,
+        ui: &AppWindow,
+        plan: &Arc<PlanLoadSync>,
+        task: PathBuf,
+        directory: String,
+        query: PlanQuery,
+    );
+    fn open(&self, path: &Path) -> std::io::Result<()>;
+    fn notify(&self, event: Event);
+}
+
+struct NativeLifecycle(EventSender);
+
+impl LifecycleHost for NativeLifecycle {
+    fn paused(&self) -> bool {
+        super::exit_paused()
+    }
+
+    fn submit_file_task(&self, task: FileTaskLaunch) {
+        task.spawn(&self.0);
+    }
+
+    fn submit_md_override(&self, ui: &AppWindow, state: &Rc<RefCell<State>>) {
+        confirm_md_override(ui, state, &self.0);
+    }
+
+    fn exit_loop(&self) {
+        let _ = slint::quit_event_loop();
+    }
+
+    fn load(
+        &self,
+        ui: &AppWindow,
+        plan: &Arc<PlanLoadSync>,
+        task: PathBuf,
+        directory: String,
+        query: PlanQuery,
+    ) {
+        ui.load_plan(&self.0, plan, task, directory, query);
+    }
+
+    fn open(&self, path: &Path) -> std::io::Result<()> {
+        open::that(path)
+    }
+
+    fn notify(&self, event: Event) {
+        let _ = self.0.send(event);
+    }
+}
+
 /// 任务生命周期与窗口控制回调（确认、暂停、取消、勾选、计划翻页/筛选、
-/// 打开任务目录、自绘标题栏拖动、关窗确认）：生产装配与无头测试装配共用同一
-/// 接线，保证经 invoke 层驱动的用例走与产品完全一致的处理器。
+/// 打开任务目录、自绘标题栏拖动、关窗确认）。
 pub(super) fn wire_task_lifecycle(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
     let (selection_writer, selection_queue) = mpsc::channel::<(PathBuf, i64, bool)>();
     let selection_out = out.clone();
     std::thread::spawn(move || {
-        while let Ok((task, id, selected)) = selection_queue.recv() {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Database::open_existing(&task).and_then(|db| db.set_selected(id, selected))
-            }));
-            let result =
-                result.unwrap_or_else(|_| Err(anyhow::anyhow!("保存勾选时后台操作意外退出")));
-            let saved = result.is_ok().then_some((id, selected));
-            let _ = selection_out.send(Event::SelectionSaved(
-                task,
-                saved,
-                result.err().map(|error| format!("{error:#}")),
-            ));
-        }
+        save_queued_selections(selection_queue, |event| {
+            let _ = selection_out.send(event);
+        });
     });
+    wire_task_lifecycle_with(ui, state, selection_writer, NativeLifecycle(out.clone()));
+}
+
+fn wire_task_lifecycle_with(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    selection_writer: mpsc::Sender<(PathBuf, i64, bool)>,
+    host: impl LifecycleHost + 'static,
+) {
+    let host = Rc::new(host);
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
+        let host = host.clone();
         ui.on_confirmed(move |kind| {
             if let Some(ui) = weak.upgrade() {
-                handle_confirmed(&ui, &state, &out, kind);
+                handle_confirmed(&ui, &state, host.as_ref(), kind);
             }
         });
     }
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        ui.on_pause_task(move||{if let Some(ui)=weak.upgrade(){
-            let s=state.borrow();
-            // H-02/G-13：Git 与转 Markdown 任务不接入暂停检查点（Git 逐文件提交、转换
-            // 顶层串行），暂停对它们无效；如实提示而不是翻转 paused 冻结状态显示。
-            if s.runtime==RuntimeMode::Git||s.runtime==RuntimeMode::MarkdownConverter||s.control.is_none(){
-                drop(s);
-                ui.set_status("当前工具的任务不支持暂停".into());
-                return;
+        ui.on_pause_task(move || {
+            if let Some(ui) = weak.upgrade() {
+                pause_task(&ui, &state.borrow());
             }
-            if let Some(control)=&s.control{let pause=!control.is_paused();control.pause(pause);ui.set_paused(pause);
-                ui.set_status(if pause{"已请求暂停；正在运行的压缩包在完成后暂停，Hash 和整理操作在分块/文件边界暂停"}else{"继续处理"}.into());}
-        }});
+        });
     }
     {
         let weak = ui.as_weak();
         let state = state.clone();
         ui.on_cancel_task(move || {
-            // 不同 GUI 阶段可并行；独立请求所有取消信号，截图服务本身不受影响。
-            state.borrow().cancel_all_running();
-            if let Some(ui) = weak.upgrade() {
-                ui.set_status("正在取消；当前操作完成后停止，不会继续后续操作".into());
-            }
+            cancel_task(weak.upgrade().as_ref(), &state.borrow());
         });
     }
     {
         let state = state.clone();
-        let out = out.clone();
-        let selection_writer = selection_writer.clone();
+        let host = host.clone();
         let weak = ui.as_weak();
         ui.on_plan_toggle(move |id, selected| {
-            let task = state.borrow().task.clone();
-            if let (Some(task), Ok(id)) = (task, id.parse::<i64>()) {
-                if let Some(ui) = weak.upgrade() {
-                    if ui.get_busy() || state.borrow().plan_recompute_inflight != 0 {
-                        return;
-                    }
-                    // 勾选保存中 ready 暂降，避免在途勾选时误点执行；其他项仍可在 Slint 侧继续编辑。
-                    ui.set_ready(false);
-                    // C-11：勾选后即时显示对应状态（取消勾选→已取消勾选，重新勾选→待执行），
-                    // 不等数据库事件回来；保存失败时由 SelectionSaved/重载恢复真值。
-                    patch_plan_row(&ui, id, selected);
-                }
-                // 每次勾选立即作废旧页和旧快照，不能恢复更早的多行选择。
-                let s = state.borrow();
-                s.plan_load.page.fetch_add(1, Ordering::AcqRel);
-                s.plan_load.state.fetch_add(1, Ordering::AcqRel);
-                drop(s);
-                state.borrow_mut().plan_page_pending = true;
-                state.borrow_mut().pending_selection += 1;
-                if let Err(error) = selection_writer.send((task, id, selected)) {
-                    let (task, _, _) = error.0;
-                    let _ = out.send(Event::SelectionSaved(
-                        task,
-                        None,
-                        Some("保存勾选时后台操作意外退出".into()),
-                    ));
-                }
+            let failed = toggle_plan_selection(
+                weak.upgrade().as_ref(),
+                &state,
+                &selection_writer,
+                id.as_str(),
+                selected,
+            );
+            if let Some(event) = failed {
+                host.notify(event);
             }
         });
     }
     {
         let state = state.clone();
-        let out = out.clone();
+        let host = host.clone();
         let weak = ui.as_weak();
         ui.on_plan_page(move |direction| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            // 目录原文随请求带走：页面自带的就绪快照同样按当前目录判定（见 classify_plan_snapshot）。
-            let directory = ui.get_directory().to_string();
-            let mut state = state.borrow_mut();
-            let Some(task) = state.task.clone() else {
-                return;
-            };
-            let next = if direction < 0 {
-                state.page.saturating_sub(1)
-            } else {
-                state.page + 1
-            };
-            if let Some(start) = state.page_starts.get(next).copied() {
-                state.plan_page_pending = true;
-                ui.set_ready(false);
-                // 先发起加载，成功事件再提交 page：失败时 page/按钮保持与列表一致，避免前进软锁。
-                load_plan_state(
-                    &out,
-                    &state.plan_load,
-                    task,
-                    directory,
-                    PlanQuery::page(start, next, state.plan_filter.clone(), false),
-                );
-            }
+            request_plan_page(
+                &ui,
+                &mut state.borrow_mut(),
+                direction,
+                |plan, task, directory, query| {
+                    host.load(&ui, plan, task, directory, query);
+                },
+            );
         });
     }
     {
         // 计划类型筛选：""=全部，否则 snake_case kind
         let state = state.clone();
-        let out = out.clone();
+        let host = host.clone();
         let weak = ui.as_weak();
         ui.on_filter_plan(move |kind| {
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            // 目录原文随请求带走：页面自带的就绪快照同样按当前目录判定（见 classify_plan_snapshot）。
-            let directory = ui.get_directory().to_string();
-            let mut s = state.borrow_mut();
-            let Some(task) = s.task.clone() else {
-                return;
-            };
-            // Slint 胶囊已先改 plan-filter 显示；这里必须同步 Rust 状态，否则 PlanPage 事件会被拒。
-            s.plan_filter = if kind.is_empty() {
-                None
-            } else {
-                Some(kind.to_string())
-            };
-            s.page = 0;
-            s.page_starts = vec![0];
-            s.plan_page_pending = true;
-            ui.set_ready(false);
-            ui.set_plan_prev_enabled(false);
-            ui.set_plan_next_enabled(false);
-            ui.set_plan_page_label("加载中…".into());
-            load_plan_state(
-                &out,
-                &s.plan_load,
-                task,
-                directory,
-                PlanQuery::page(0, 0, s.plan_filter.clone(), false),
+            request_plan_filter(
+                &ui,
+                &mut state.borrow_mut(),
+                kind.as_str(),
+                |plan, task, directory, query| {
+                    host.load(&ui, plan, task, directory, query);
+                },
             );
         });
     }
     {
         let state = state.clone();
         let weak = ui.as_weak();
+        let host = host.clone();
         ui.on_open_report(move || {
-            if let Some(path) = &state.borrow().task {
-                let request_id = jchtools_foundation::logging::new_operation_id();
-                tracing::info!(component = "gui", event = "report_open_started", operation_id = %request_id, request_id = %request_id, attempt = 1, path = %path.display(), "请求打开报告目录");
-                match open::that(path) {
-                    Ok(()) => tracing::info!(component = "gui", event = "report_open_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, "报告目录打开请求已提交"),
-                    Err(error) => {
-                        tracing::error!(component = "gui", event = "report_open_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, error_type = ?error.kind(), error_code = ?error.raw_os_error(), "报告目录打开失败");
-                        if let Some(ui) = weak.upgrade() {
-                            show_error(&ui, error);
-                        }
+            open_report(
+                &state,
+                |path| host.open(path),
+                |error| {
+                    if let Some(ui) = weak.upgrade() {
+                        show_error(&ui, error);
                     }
-                }
-            }
+                },
+            );
         });
     }
     {
@@ -706,16 +1140,11 @@ pub(super) fn wire_task_lifecycle(ui: &AppWindow, state: &Rc<RefCell<State>>, ou
         let anchor = drag.clone();
         ui.on_window_drag_start(move |x, y| {
             if let Some(ui) = weak.upgrade() {
-                let window = ui.window();
-                // 最大化状态下不在按下时立即还原：双击（无移动）要让 double-clicked 读到
-                // 仍最大化，从而切换为还原；真正的拖动由 drag-move 的 restoring 分支还原。
-                let restoring = window.is_maximized();
-                let position = window.position();
-                *anchor.borrow_mut() = Some(WindowDrag {
-                    origin: (f64::from(position.x), f64::from(position.y)),
-                    press: pointer_position().unwrap_or((f64::from(x), f64::from(y))),
-                    restoring,
-                });
+                *anchor.borrow_mut() = Some(start_window_drag(
+                    ui.window(),
+                    pointer_position,
+                    (f64::from(x), f64::from(y)),
+                ));
             }
         });
         let weak = ui.as_weak();
@@ -723,43 +1152,1100 @@ pub(super) fn wire_task_lifecycle(ui: &AppWindow, state: &Rc<RefCell<State>>, ou
             let Some(ui) = weak.upgrade() else {
                 return;
             };
-            let mut state = drag.borrow_mut();
-            let Some(drag) = state.as_mut() else {
-                return;
-            };
-            let pointer = pointer_position().unwrap_or((f64::from(x), f64::from(y)));
-            if drag.restoring {
-                // 按下时未还原（见 drag-start 注释）：真正的拖动在这里触发还原，
-                // 等窗口离开最大化后再重新锚定，避免和系统还原位置互相覆盖。
-                if ui.window().is_maximized() {
-                    ui.window().set_maximized(false);
-                    return;
-                }
-                let position = ui.window().position();
-                drag.origin = (f64::from(position.x), f64::from(position.y));
-                drag.press = pointer;
-                drag.restoring = false;
-                return;
-            }
-            // 拖动坐标为显示用途：饱和换算，越界值夹到 i32 边界。
-            // [quality-baseline approved 2026-09-19] clamp 后截断数学上不可能；std 无 f64→i32 受检转换
-            #[allow(clippy::cast_possible_truncation)]
-            let drag_x = (drag.origin.0 + pointer.0 - drag.press.0)
-                .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
-                .round() as i32;
-            // [quality-baseline approved 2026-09-19] 同 drag_x：clamp 后截断不可能，无受检转换可用
-            #[allow(clippy::cast_possible_truncation)]
-            let drag_y = (drag.origin.1 + pointer.1 - drag.press.1)
-                .clamp(f64::from(i32::MIN), f64::from(i32::MAX))
-                .round() as i32;
-            ui.window()
-                .set_position(slint::PhysicalPosition::new(drag_x, drag_y));
+            move_window_drag(
+                ui.window(),
+                drag.borrow_mut().as_mut(),
+                pointer_position,
+                (f64::from(x), f64::from(y)),
+            );
         });
     }
     {
         let state = state.clone();
         let weak = ui.as_weak();
-        ui.window()
-            .on_close_requested(move || handle_window_close(weak.upgrade().as_ref(), &state));
+        ui.window().on_close_requested(move || {
+            handle_window_close(weak.upgrade().as_ref(), &state, host.paused(), || {
+                host.exit_loop()
+            })
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        control, model_fixture::model, run::initial_state, ui_pump::MemoryView, Control, PlanRow,
+    };
+    use super::*;
+    use jchtools_file_core::{
+        config::DeleteMode,
+        model::{Action, ActionKind},
+    };
+    use slint::Model;
+    use std::cell::Cell;
+
+    fn sync_model(
+        state: &Rc<RefCell<State>>,
+        dispatch: impl Fn(SyncAction) + 'static,
+    ) -> AppWindow {
+        let ui = model();
+        let (sender, _) = control::event_channel();
+        wire_sync_with(
+            &ui,
+            state,
+            &EventSender::new(sender),
+            move |_, _, action| dispatch(action),
+        );
+        ui
+    }
+
+    fn rule_model(state: &Rc<RefCell<State>>) -> AppWindow {
+        sync_model(state, |_| panic!("规则编辑用例没有后台服务"))
+    }
+
+    #[derive(Clone, Default)]
+    struct MemoryLifecycle(Rc<LifecycleEffects>);
+
+    #[derive(Default)]
+    struct LifecycleEffects {
+        file_tasks: RefCell<Vec<FileTaskLaunch>>,
+        exits: Cell<usize>,
+        pages: RefCell<Vec<(PathBuf, String, PlanQuery)>>,
+        reports: RefCell<Vec<PathBuf>>,
+        report_error: Cell<bool>,
+        results: RefCell<Vec<Event>>,
+        paused: Cell<bool>,
+    }
+
+    impl LifecycleHost for MemoryLifecycle {
+        fn paused(&self) -> bool {
+            self.0.paused.get()
+        }
+
+        fn submit_file_task(&self, task: FileTaskLaunch) {
+            self.0.file_tasks.borrow_mut().push(task);
+        }
+
+        fn submit_md_override(&self, _: &AppWindow, _: &Rc<RefCell<State>>) {
+            panic!("文件任务不得启动 Markdown 覆盖重跑");
+        }
+
+        fn load(
+            &self,
+            _: &AppWindow,
+            _: &Arc<PlanLoadSync>,
+            task: PathBuf,
+            directory: String,
+            query: PlanQuery,
+        ) {
+            self.0.pages.borrow_mut().push((task, directory, query));
+        }
+
+        fn open(&self, path: &Path) -> std::io::Result<()> {
+            self.0.reports.borrow_mut().push(path.into());
+            if self.0.report_error.get() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "拒绝访问报告目录",
+                ));
+            }
+            Ok(())
+        }
+
+        fn notify(&self, event: Event) {
+            self.0.results.borrow_mut().push(event);
+        }
+
+        fn exit_loop(&self) {
+            self.0.exits.set(self.0.exits.get() + 1);
+        }
+    }
+
+    fn lifecycle_model(
+        state: &Rc<RefCell<State>>,
+        effects: &MemoryLifecycle,
+    ) -> (AppWindow, mpsc::Receiver<(PathBuf, i64, bool)>) {
+        let ui = model();
+        let (writer, pending) = mpsc::channel();
+        wire_task_lifecycle_with(&ui, state, writer, effects.clone());
+        (ui, pending)
+    }
+
+    #[test]
+    fn live_conversion_survives_navigation_but_idle_page_clears_previous_feedback() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        {
+            let mut state = state.borrow_mut();
+            state.tool = Tool::MarkdownConverter;
+            state.runtime = RuntimeMode::MarkdownConverter;
+            state.logs.push_back("旧工具正在收尾".into());
+            state.convert_logs.push_back("文件转换完成".into());
+        }
+        let ui = sync_model(&state, |action| {
+            assert!(matches!(
+                action,
+                SyncAction::SettingsPage | SyncAction::ConnectCodeAgent
+            ));
+        });
+        ui.set_busy(true);
+        ui.set_panel(2);
+        ui.set_md_subpage(1);
+        ui.set_convert_progress(0.5);
+        ui.set_convert_progress_note("1 / 2".into());
+        ui.set_error_text("先前错误".into());
+        ui.set_notice_text("先前提示".into());
+        ui.set_convert_detail_open(true);
+        ui.set_convert_detail_text("可选组件缺失".into());
+        ui.set_tool_search("Git".into());
+        ui.invoke_search_tools("Git".into());
+        assert!(!ui
+            .get_tools()
+            .iter()
+            .any(|row| row.id == "recursive-extract"));
+        ui.invoke_select_tool("md-organizer".into());
+        assert_eq!(ui.get_screen(), 3);
+        assert_eq!(ui.get_panel(), 0);
+        assert_eq!(ui.get_md_subpage(), 0);
+        assert!(!ui.get_convert_detail_open() && ui.get_convert_detail_text().is_empty());
+        assert!(ui.get_error_text().is_empty() && ui.get_notice_text().is_empty());
+        assert!(ui.get_tool_search().is_empty());
+        assert!(ui
+            .get_tools()
+            .iter()
+            .any(|row| row.id == "recursive-extract"));
+        assert_eq!(state.borrow().logs.front().unwrap(), "旧工具正在收尾");
+        ui.invoke_select_tool("markdown-converter".into());
+        assert_eq!(ui.get_convert_progress_note().as_str(), "1 / 2");
+        assert_eq!(ui.get_convert_log_text().as_str(), "文件转换完成");
+
+        ui.set_busy(false);
+        ui.set_codeagent_error("旧连接异常".into());
+        ui.invoke_select_tool("codeagent".into());
+        assert_eq!(ui.get_active_tool_id().as_str(), "codeagent");
+        assert!(ui.get_codeagent_status().as_str().contains("正在连接"));
+        assert!(ui.get_codeagent_error().is_empty());
+        assert!(state.borrow().logs.is_empty());
+        assert!(ui.get_convert_progress_note().is_empty());
+        assert_eq!(ui.get_metrics().as_str(), "尚未开始");
+    }
+
+    #[test]
+    fn navigation_during_update_handoff_leaves_current_page_and_feedback_unchanged() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = sync_model(&state, |action| {
+            assert!(matches!(action, SyncAction::SettingsPage))
+        });
+        ui.set_screen(0);
+        ui.set_active_tool_id("directory-organizer".into());
+        ui.set_notice_text("等待更新".into());
+        ui.set_update_handoff(true);
+        ui.invoke_select_tool("recursive-extract".into());
+        ui.invoke_navigation(1);
+        assert_eq!(ui.get_screen(), 0);
+        assert_eq!(ui.get_active_tool_id().as_str(), "directory-organizer");
+        assert_eq!(ui.get_notice_text().as_str(), "等待更新");
+
+        ui.set_update_handoff(false);
+        ui.invoke_navigation(1);
+        assert_eq!(ui.get_screen(), 1);
+        assert!(ui.get_active_tool_id().is_empty() && ui.get_notice_text().is_empty());
+    }
+
+    #[test]
+    fn extract_count_confirmation_blocks_until_count_and_directory_edit_invalidates_it() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        state.borrow_mut().tool = Tool::Extract;
+        let (count_tx, count_rx) = mpsc::channel();
+        let ui = sync_model(&state, move |action| {
+            let SyncAction::Count(request) = action else {
+                panic!("仅接受压缩包清点");
+            };
+            assert!(count_tx.send(request).is_ok());
+        });
+        ui.set_busy(true);
+        ui.invoke_request_extract_start();
+        assert_eq!(ui.get_confirm_kind(), 0);
+        ui.set_busy(false);
+        ui.invoke_request_extract_start();
+        assert!(ui.get_error_text().as_str().contains("请先选择"));
+        assert!(count_rx.try_recv().is_err());
+        ui.set_directory("archives".into());
+        ui.set_acknowledge(true);
+        let (completed, result) = mpsc::channel();
+        ui.invoke_request_extract_start();
+        assert_eq!(ui.get_confirm_kind(), 1);
+        assert!(ui.get_confirm_pending() && !ui.get_acknowledge());
+        let worker = spawn_extract_count(
+            count_rx.try_recv().unwrap(),
+            |input, _| {
+                assert_eq!(input, Path::new("archives"));
+                Ok(2)
+            },
+            move |event| assert!(completed.send(event).is_ok()),
+        );
+        assert!(ui.get_confirm_text().as_str().contains("正在清点压缩包"));
+        assert!(ui.get_confirm_text().as_str().contains("永久删除"));
+        let generation = state.borrow().extract_generation;
+        ui.set_screen(2);
+        ui.set_directory("".into());
+        ui.invoke_root_edited();
+        assert_eq!(ui.get_confirm_kind(), 0);
+        assert!(!ui.get_confirm_pending() && !ui.get_ready());
+        assert!(state.borrow().extract_generation > generation);
+        worker.join().unwrap();
+        let Event::ExtractCount(counted, count) = result.try_recv().unwrap() else {
+            panic!("缺少清点回包")
+        };
+        assert_eq!(counted, generation);
+        assert!(result.try_recv().is_err());
+
+        ui.set_directory("new-archives".into());
+        ui.invoke_request_extract_start();
+        let current = count_rx.try_recv().unwrap().generation;
+        let (sender, receiver) = control::event_channel();
+        let pump = super::super::UiPump::new(receiver, state, EventSender::new(sender));
+        pump.handle_extract_count(&ui, counted, count);
+        assert!(ui.get_confirm_pending());
+        assert!(ui.get_confirm_text().as_str().contains("正在清点"));
+        pump.handle_extract_count(&ui, current, Ok(0));
+        assert!(ui.get_confirm_pending());
+        assert!(ui.get_confirm_text().as_str().contains("未发现可处理"));
+        pump.handle_extract_count(&ui, current, Err("无法读取压缩包目录".into()));
+        assert_eq!(ui.get_confirm_kind(), 0);
+        assert!(ui.get_error_text().as_str().contains("无法读取压缩包目录"));
+    }
+
+    #[test]
+    fn stale_plan_cannot_open_apply_confirmation_before_debounce_revalidates() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        state.borrow_mut().task = Some("plan".into());
+        let ui = sync_model(&state, |action| {
+            assert!(matches!(action, SyncAction::DebounceDirectory(_)))
+        });
+        ui.set_has_task(true);
+        ui.set_ready(true);
+        ui.set_acknowledge(true);
+        ui.set_directory("new-directory".into());
+        ui.set_summary("扫描到 2 个文件".into());
+        ui.invoke_root_edited();
+        ui.invoke_request_apply();
+        assert_eq!(ui.get_confirm_kind(), 0);
+        // 最新快照判定可执行后才允许打开确认。
+        ui.set_ready(true);
+        ui.invoke_request_apply();
+        assert_eq!(ui.get_confirm_kind(), 2);
+        assert!(!ui.get_acknowledge());
+        assert!(ui
+            .get_confirm_text()
+            .as_str()
+            .contains("目标目录：new-directory"));
+        assert!(ui
+            .get_confirm_text()
+            .as_str()
+            .contains("只执行「整理计划」中已勾选"));
+    }
+
+    #[test]
+    fn invalid_rule_text_blocks_execution_and_correction_replaces_raw_draft_in_place() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = rule_model(&state);
+        {
+            let mut state = state.borrow_mut();
+            state.tool = Tool::Extract;
+            state.section = "解压".into();
+        }
+        ui.invoke_toggle_advanced(true);
+        let current_row = |key: &str| {
+            ui.get_rules()
+                .iter()
+                .find(|row| row.key.as_str() == key)
+                .unwrap()
+        };
+        let saved = state.borrow().config.reserve_bytes;
+        ui.set_ready(true);
+        ui.invoke_rule_text("reserve_bytes".into(), "1XB".into());
+        assert_eq!(state.borrow().config.reserve_bytes, saved);
+        assert_eq!(current_row("reserve_bytes").value.as_str(), "1XB");
+        assert!(ui.get_error_text().as_str().contains("整数字节"));
+        assert!(!ui.get_ready());
+        ui.invoke_toggle_advanced(false);
+        assert_eq!(ui.get_rules().row_count(), 0);
+        ui.invoke_toggle_advanced(true);
+        assert_eq!(current_row("reserve_bytes").value.as_str(), "1XB");
+
+        ui.set_confirm_kind(1);
+        ui.set_confirm_pending(true);
+        ui.invoke_rule_text("reserve_bytes".into(), "1.5 KiB".into());
+        assert_eq!(state.borrow().config.reserve_bytes, 1536);
+        assert_eq!(current_row("reserve_bytes").value.as_str(), "1536");
+        assert!(ui.get_error_text().is_empty());
+        assert_eq!(ui.get_confirm_kind(), 0);
+        assert!(!ui.get_confirm_pending());
+
+        let old_depth = state.borrow().config.max_depth;
+        ui.invoke_rule_text("max_depth".into(), "4294967296".into());
+        assert_eq!(state.borrow().config.max_depth, old_depth);
+        assert_eq!(current_row("max_depth").value.as_str(), "4294967296");
+        assert!(ui.get_error_text().as_str().contains("非负整数"));
+
+        ui.invoke_select_section(1);
+        ui.invoke_rule_text("exclusions".into(), "build/**".into());
+        assert_eq!(state.borrow().config.exclusions, "build/**");
+        assert_eq!(current_row("exclusions").value.as_str(), "build/**");
+        assert!(ui.get_notice_text().as_str().contains("排除路径规则"));
+    }
+
+    #[test]
+    fn superseded_directory_debounce_does_not_disable_newly_revalidated_plan() {
+        let ui = MemoryView::default();
+        let state = Rc::new(RefCell::new(initial_state()));
+        state.borrow_mut().task = Some("plan".into());
+        let (sender, _) = control::event_channel();
+        let out = EventSender::new(sender);
+        ui.set_has_task(true);
+        ui.directory.replace("analysis-root".into());
+        let generation = directory_edited(&ui, &state, &out).unwrap();
+
+        apply_tool_switch(
+            &ui,
+            &state,
+            &out,
+            "md-organizer".into(),
+            || {},
+            || unreachable!(),
+        );
+        apply_tool_switch(
+            &ui,
+            &state,
+            &out,
+            "directory-organizer".into(),
+            || {},
+            || unreachable!(),
+        );
+        assert_ne!(state.borrow().idle_directory_generation.get(), generation);
+        let mut config = serde_json::to_value(&state.borrow().config).unwrap();
+        config.as_object_mut().unwrap().remove("theme");
+        super::super::apply_plan_readiness(
+            &ui,
+            &state.borrow(),
+            Some(&super::super::PlanSnapshot {
+                status: Some("ready".into()),
+                config_json: Some(config),
+                root_matches: true,
+                requested_directory: "analysis-root".into(),
+                summary: None,
+            }),
+        );
+        assert!(ui.get_ready());
+        revalidate_edited_directory(&ui, &state.borrow(), &out, generation);
+        assert!(
+            ui.get_ready(),
+            "旧目录计时器不能在新快照已就绪后重新禁用执行"
+        );
+        assert!(ui.get_status().as_str().contains("可以确认执行"));
+
+        let generation = directory_edited(&ui, &state, &out).unwrap();
+        revalidate_edited_directory(&ui, &state.borrow(), &out, generation);
+        assert!(
+            state.borrow().readiness_status_pending.get(),
+            "当前编辑的去抖仍须发起校验"
+        );
+    }
+
+    #[test]
+    fn rule_section_keeps_visible_rows_in_step_with_highlight_and_restores_draft_on_return() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = rule_model(&state);
+        state.borrow_mut().tool = Tool::Extract;
+        ui.invoke_toggle_advanced(true);
+        ui.invoke_select_section(-1);
+        assert_eq!(ui.get_section(), 0);
+        ui.invoke_rule_text("max_depth".into(), "invalid".into());
+        ui.invoke_select_section(1);
+        assert_eq!(ui.get_section(), 1);
+        assert!(ui.get_rules().iter().any(|row| row.key == "exclusions"));
+        ui.invoke_select_section(2);
+        assert_eq!(ui.get_section(), 1);
+        assert!(!ui.get_rules().iter().any(|row| row.key == "max_depth"));
+        ui.invoke_select_section(0);
+        assert!(ui
+            .get_rules()
+            .iter()
+            .any(|row| row.key == "max_depth" && row.value == "invalid"));
+    }
+
+    #[test]
+    fn cleanup_choice_updates_its_hint_and_survives_disabling_the_dependent_rule() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let ui = rule_model(&state);
+        ui.invoke_select_section(2);
+        ui.invoke_toggle_advanced(true);
+        let row = |key: &str| ui.get_rules().iter().find(|row| row.key.as_str() == key);
+        assert!(row("temp_delete").is_none());
+        ui.invoke_rule_bool("clean_temp".into(), true);
+        assert!(row("clean_temp").unwrap().checked);
+        assert_eq!(row("temp_delete").unwrap().index, 0);
+        ui.invoke_rule_choice("temp_delete".into(), 1);
+        assert_eq!(row("temp_delete").unwrap().index, 1);
+        assert!(row("temp_delete")
+            .unwrap()
+            .hint
+            .as_str()
+            .contains("留在磁盘"));
+        ui.invoke_rule_choice("temp_delete".into(), 99);
+        ui.invoke_rule_choice("不存在的规则".into(), 0);
+        assert_eq!(row("temp_delete").unwrap().index, 1);
+        ui.invoke_rule_bool("clean_temp".into(), false);
+        assert!(!row("clean_temp").unwrap().checked);
+        assert_eq!(row("temp_delete").unwrap().index, 1);
+        ui.invoke_rule_choice("temp_delete".into(), 0);
+        assert!(row("temp_delete").is_none());
+
+        ui.set_ready(true);
+        ui.invoke_rule_bool("不存在的规则".into(), true);
+        assert!(ui.get_error_text().as_str().contains("未知设置"));
+        assert!(ui.get_ready(), "失败的编辑不得把有效计划标成已过期");
+    }
+
+    #[test]
+    fn lifecycle_reports_safe_pause_cancel_and_window_close_conditions() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let host = MemoryLifecycle::default();
+        let (ui, _pending) = lifecycle_model(&state, &host);
+        let control = Arc::new(Control::default());
+        state.borrow_mut().control = Some(control.clone());
+        state.borrow_mut().runtime = RuntimeMode::Git;
+        ui.invoke_pause_task();
+        assert!(ui.get_status().as_str().contains("不支持暂停"));
+        assert!(!ui.get_paused() && !control.is_paused());
+        state.borrow_mut().runtime = RuntimeMode::Extract;
+        ui.invoke_pause_task();
+        assert!(ui.get_paused() && control.is_paused());
+        assert!(ui.get_status().as_str().contains("完成后暂停"));
+        ui.invoke_pause_task();
+        assert!(!ui.get_paused() && !control.is_paused());
+        assert_eq!(ui.get_status().as_str(), "继续处理");
+
+        ui.set_convert_initializing(true);
+        ui.set_acknowledge(true);
+        ui.set_update_handoff(true);
+        assert!(matches!(
+            handle_window_close(Some(&ui), &state, false, || unreachable!()),
+            slint::CloseRequestResponse::KeepWindowShown
+        ));
+        assert_eq!(ui.get_confirm_kind(), 0);
+        ui.set_update_handoff(false);
+        assert!(matches!(
+            handle_window_close(Some(&ui), &state, true, || unreachable!()),
+            slint::CloseRequestResponse::KeepWindowShown
+        ));
+        assert_eq!(ui.get_confirm_kind(), 0);
+        assert!(matches!(
+            handle_window_close(Some(&ui), &state, false, || unreachable!()),
+            slint::CloseRequestResponse::KeepWindowShown
+        ));
+        assert_eq!(ui.get_confirm_kind(), 3);
+        assert!(!ui.get_acknowledge() && !control.is_cancelled());
+        assert!(ui.get_confirm_text().as_str().contains("不会自动回滚"));
+
+        host.0.paused.set(true);
+        ui.invoke_confirmed(3);
+        assert!(!control.is_cancelled());
+        host.0.paused.set(false);
+        ui.invoke_confirmed(3);
+        assert!(control.is_cancelled());
+        assert!(state.borrow().close_after);
+        assert!(ui.get_status().as_str().contains("完成当前安全操作后关闭"));
+
+        state.borrow_mut().control = None;
+        ui.set_convert_initializing(false);
+        let exited = Cell::new(false);
+        assert!(matches!(
+            handle_window_close(Some(&ui), &state, false, || exited.set(true)),
+            slint::CloseRequestResponse::HideWindow
+        ));
+        assert!(exited.get());
+        ui.invoke_confirmed(3);
+        assert_eq!(host.0.exits.get(), 1);
+    }
+
+    #[test]
+    fn confirmed_file_tasks_run_preflight_and_cancellation_before_the_host_starts_work() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let host = MemoryLifecycle::default();
+        let (ui, _pending) = lifecycle_model(&state, &host);
+        state.borrow_mut().task = Some("ready-plan".into());
+        ui.set_ready(true);
+        ui.set_screen(0);
+        ui.invoke_confirmed(1);
+        host.0.paused.set(true);
+        ui.invoke_confirmed(2);
+        assert!(host.0.file_tasks.borrow().is_empty() && !ui.get_busy());
+        host.0.paused.set(false);
+
+        state.borrow_mut().plan_page_pending = true;
+        ui.invoke_confirmed(2);
+        assert!(host.0.file_tasks.borrow().is_empty() && !ui.get_busy());
+        assert!(ui.get_error_text().as_str().contains("等待更新后的计划"));
+        state.borrow_mut().plan_page_pending = false;
+        ui.set_notice_text("分析阶段的 Git 项目说明".into());
+        ui.invoke_confirmed(2);
+        assert!(ui.get_busy() && !ui.get_ready() && state.borrow().applying);
+        assert_eq!(ui.get_notice_text().as_str(), "分析阶段的 Git 项目说明");
+        assert!(ui.get_error_text().is_empty());
+        ui.invoke_confirmed(2);
+        assert_eq!(
+            host.0.file_tasks.borrow().len(),
+            1,
+            "重复确认不能提交第二个执行"
+        );
+        let organizer = state.borrow().control.clone().unwrap();
+        ui.invoke_cancel_task();
+        assert!(organizer.is_cancelled());
+        assert!(ui.get_status().as_str().contains("不会继续后续操作"));
+
+        // 前一个任务已收尾；下一个不能继承取消、旧错误或隔离计数。
+        state.borrow_mut().control = None;
+        state.borrow_mut().tool = Tool::Extract;
+        state.borrow_mut().config.max_entries = 0;
+        ui.set_busy(false);
+        ui.set_screen(2);
+        ui.set_directory("archives".into());
+        ui.set_confirm_kind(1);
+        ui.set_acknowledge(true);
+        ui.set_confirm_pending(true);
+        ui.set_quarantined_count(7);
+        ui.invoke_confirmed(1);
+        ui.set_confirm_pending(false);
+        ui.invoke_confirmed(0);
+        ui.set_acknowledge(false);
+        ui.invoke_confirmed(1);
+        assert!(!ui.get_busy());
+        assert_eq!(host.0.file_tasks.borrow().len(), 1);
+
+        ui.set_acknowledge(true);
+        ui.invoke_confirmed(1);
+        assert!(!ui.get_busy());
+        assert!(ui.get_error_text().as_str().contains("压缩包条目上限"));
+        assert_eq!(ui.get_quarantined_count(), 7);
+
+        state.borrow_mut().config.max_entries = 100;
+        ui.invoke_confirmed(1);
+        assert_eq!(host.0.file_tasks.borrow().len(), 2);
+        assert!(ui.get_busy() && state.borrow().extracting);
+        assert!(ui.get_error_text().is_empty() && ui.get_quarantined_count() == 0);
+        assert!(!state.borrow().control.as_ref().unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn plan_filter_and_checkbox_disable_execution_until_database_results_arrive() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let host = MemoryLifecycle::default();
+        let (ui, pending) = lifecycle_model(&state, &host);
+        ui.set_directory("input".into());
+        ui.set_ready(true);
+        ui.invoke_filter_plan("move".into());
+        assert!(ui.get_ready(), "没有任务时不应清掉当前界面");
+
+        state.borrow_mut().task = Some("plan".into());
+        state.borrow_mut().page_starts = vec![0, 101];
+        ui.set_plan_prev_enabled(true);
+        ui.set_plan_next_enabled(true);
+        ui.set_plan_page_label("第 1 页".into());
+        ui.invoke_plan_page(1);
+        assert!(!ui.get_ready());
+        assert_eq!(ui.get_plan_page_label().as_str(), "第 1 页");
+        assert!(ui.get_plan_next_enabled());
+        ui.invoke_filter_plan("delete".into());
+        assert_eq!(ui.get_plan_page_label().as_str(), "加载中…");
+        assert!(!ui.get_plan_prev_enabled() && !ui.get_plan_next_enabled());
+        let requests = host.0.pages.borrow();
+        let [(_, _, next), (task, directory, filtered)] = requests.as_slice() else {
+            panic!("无任务时没有分页请求，切换筛选后从首页加载");
+        };
+        assert_eq!(task, Path::new("plan"));
+        assert_eq!(directory, "input");
+        assert_eq!(next.page.as_ref().unwrap().start, 101);
+        assert_eq!(
+            filtered.page.as_ref().unwrap().filter.as_deref(),
+            Some("delete")
+        );
+        assert_eq!(filtered.page.as_ref().unwrap().page, 0);
+
+        ui.set_plans(
+            Rc::new(VecModel::from(vec![PlanRow {
+                id: "21".into(),
+                selected: true,
+                state: "待执行".into(),
+                ..PlanRow::default()
+            }]))
+            .into(),
+        );
+        ui.set_ready(true);
+        ui.invoke_plan_toggle("21".into(), false);
+        assert!(!ui.get_ready());
+        let row = ui.get_plans().row_data(0).unwrap();
+        assert!(!row.selected);
+        assert_eq!(row.state.as_str(), "已取消勾选");
+        assert_eq!(state.borrow().pending_selection, 1);
+        assert_eq!(
+            pending.try_recv().unwrap(),
+            (PathBuf::from("plan"), 21, false)
+        );
+        drop(pending);
+        ui.invoke_plan_toggle("21".into(), true);
+        assert!(!ui.get_ready());
+        assert!(matches!(
+            host.0.results.borrow().as_slice(),
+            [Event::SelectionSaved(task, None, Some(error))]
+                if task == Path::new("plan") && error.contains("保存勾选时后台操作意外退出")
+        ));
+    }
+
+    #[test]
+    fn report_open_attempts_only_existing_task_and_surfaces_os_failure_without_clearing_it() {
+        let host = MemoryLifecycle::default();
+        let state = Rc::new(RefCell::new(initial_state()));
+        let (ui, _pending) = lifecycle_model(&state, &host);
+        ui.invoke_open_report();
+        assert!(host.0.reports.borrow().is_empty());
+        assert!(ui.get_error_text().is_empty());
+        state.borrow_mut().task = Some("task-report".into());
+        host.0.report_error.set(true);
+        ui.invoke_open_report();
+        assert_eq!(ui.get_error_text().as_str(), "拒绝访问报告目录");
+        assert_eq!(
+            state.borrow().task.as_deref(),
+            Some(Path::new("task-report"))
+        );
+        ui.set_error_text("上一反馈已读".into());
+        host.0.report_error.set(false);
+        ui.invoke_open_report();
+        assert_eq!(
+            host.0.reports.borrow().as_slice(),
+            [PathBuf::from("task-report"), PathBuf::from("task-report")]
+        );
+        assert_eq!(ui.get_error_text().as_str(), "上一反馈已读");
+    }
+
+    #[test]
+    fn search_uses_localized_name_and_case_insensitive_summary() {
+        let rows = search_tool_rows("递归解压");
+        assert!(rows.iter().any(|row| row.id == "recursive-extract"));
+        assert!(!rows.iter().any(|row| row.id == "directory-organizer"));
+        let rows = search_tool_rows("mArKdOwN");
+        assert!(rows
+            .iter()
+            .any(|row| row.name.as_str().contains("Markdown")));
+        assert!(search_tool_rows("not-a-tool-or-description").is_empty());
+        assert!(search_tool_rows("")
+            .iter()
+            .any(|row| row.id == "directory-organizer"));
+    }
+
+    #[test]
+    fn extract_confirmation_ignores_unstartable_requests_and_labels_each_count() {
+        let mut state = initial_state();
+        assert!(extract_count_request(&mut state, true, "dir")
+            .unwrap()
+            .is_none());
+        state
+            .invalid_rule_inputs
+            .insert("max_depth".into(), "?".into());
+        assert!(extract_count_request(&mut state, false, "dir")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("非负整数"));
+        state.invalid_rule_inputs.clear();
+        state.config.max_depth = 0;
+        assert!(extract_count_request(&mut state, false, "dir")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("嵌套层数"));
+        state.config.max_depth = 1;
+        assert!(extract_count_request(&mut state, false, "")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("请先选择"));
+        assert_eq!(state.extract_generation, 0);
+
+        let first = extract_count_request(&mut state, false, "old")
+            .unwrap()
+            .unwrap();
+        let latest = extract_count_request(&mut state, false, "new")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.directory, Path::new("new"));
+        assert!(first.generation < latest.generation);
+        assert!(
+            matches!(extract_count_event(latest.generation, || Ok(0)), Event::ExtractCount(gen, Ok(0)) if gen == state.extract_generation)
+        );
+        assert!(matches!(
+            extract_count_event(first.generation, || Err(anyhow::anyhow!("无权读取目录"))),
+            Event::ExtractCount(gen, Err(error)) if gen != state.extract_generation && error.contains("无权读取")
+        ));
+        assert!(matches!(
+            extract_count_event(latest.generation, || panic!("内部细节")),
+            Event::ExtractCount(_, Err(error)) if error == "清点压缩包时后台操作意外退出"
+        ));
+    }
+
+    #[test]
+    fn rule_text_only_enables_units_on_capacity_fields() {
+        let specs = super::super::rules::specs().unwrap();
+        let spec = |key| specs.iter().find(|spec| spec.key == key);
+        assert!(matches!(
+            classify_rule_text(spec("reserve_bytes"), "1.5 KiB"),
+            RuleText::Number(1536)
+        ));
+        assert!(matches!(
+            classify_rule_text(spec("max_entries"), "3 KiB"),
+            RuleText::InvalidNumber
+        ));
+        assert!(matches!(
+            classify_rule_text(spec("max_entries"), "3"),
+            RuleText::Number(3)
+        ));
+        assert!(matches!(
+            classify_rule_text(spec("exclusions"), "*.tmp"),
+            RuleText::Text
+        ));
+    }
+
+    #[test]
+    fn plan_confirmation_distinguishes_selected_work_from_original_summary() {
+        let config = Config {
+            global_delete: DeleteMode::Keep,
+            ..Config::default()
+        };
+        let confirm = organizer_confirmation("data", "原计划：删除 3 项", &config);
+        assert!(confirm.contains("目标目录：data"));
+        assert!(confirm.contains("只执行「整理计划」中已勾选"));
+        assert!(confirm.contains("包含已取消勾选的项目"));
+        assert!(confirm.contains("原计划：删除 3 项"));
+        assert!(confirm.contains("重复副本：保留"));
+        assert!(confirm.contains("空目录：永久删除"));
+    }
+
+    #[test]
+    fn pause_uses_running_tool_not_the_current_page() {
+        let mut state = initial_state();
+        assert_eq!(toggle_pause(&state), None);
+        let control = Arc::new(Control::default());
+        state.control = Some(control.clone());
+        for runtime in [RuntimeMode::Git, RuntimeMode::MarkdownConverter] {
+            state.runtime = runtime;
+            assert_eq!(toggle_pause(&state), None);
+            assert!(!control.is_paused());
+        }
+        state.tool = Tool::Git;
+        state.runtime = RuntimeMode::Organizer;
+        assert_eq!(toggle_pause(&state), Some(true));
+        assert!(control.is_paused());
+        assert_eq!(toggle_pause(&state), Some(false));
+        assert!(!control.is_paused());
+    }
+
+    #[test]
+    fn queued_selection_invalidates_old_snapshot_before_save_and_rejects_stale_task_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.set("status", &"ready").unwrap();
+        let id = db
+            .add_action(&Action {
+                id: 0,
+                kind: ActionKind::Delete,
+                source: "duplicate".into(),
+                target: None,
+                reason: String::new(),
+                expected: None,
+                keeper: None,
+                hash: None,
+                mode: DeleteMode::Keep,
+                selected: true,
+                state: "pending".into(),
+            })
+            .unwrap();
+        let state = RefCell::new(initial_state());
+        let (sender, receiver) = mpsc::channel();
+        let row_id = id.to_string();
+        let ignore_row = |_| {};
+        assert!(
+            queue_plan_selection(&state, &sender, &row_id, false, Some(false), ignore_row)
+                .is_none()
+        );
+        state.borrow_mut().task = Some(dir.path().into());
+        assert!(
+            queue_plan_selection(&state, &sender, "not-an-id", false, Some(false), ignore_row)
+                .is_none()
+        );
+        assert!(
+            queue_plan_selection(&state, &sender, &row_id, false, Some(true), ignore_row).is_none()
+        );
+        state.borrow_mut().plan_recompute_inflight = 1;
+        assert!(
+            queue_plan_selection(&state, &sender, &row_id, false, Some(false), ignore_row)
+                .is_none()
+        );
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(state.borrow().pending_selection, 0);
+        state.borrow_mut().plan_recompute_inflight = 0;
+        assert!(
+            queue_plan_selection(&state, &sender, &row_id, false, Some(false), ignore_row)
+                .is_none()
+        );
+        assert!(state.borrow().plan_page_pending);
+        assert_eq!(state.borrow().pending_selection, 1);
+        let sync = state.borrow().plan_load.clone();
+        assert!(sync.page.load(Ordering::Acquire) > 0 && sync.state.load(Ordering::Acquire) > 0);
+        let (task, row, selected) = receiver.try_recv().unwrap();
+        let result = save_plan_selection(task, row, selected);
+        assert!(
+            matches!(result, Event::SelectionSaved(_, Some((saved, false)), None) if saved == id)
+        );
+        assert!(!db.action(id).unwrap().selected);
+
+        db.set("status", &"running").unwrap();
+        let result = save_plan_selection(dir.path().into(), id, true);
+        assert!(
+            matches!(result, Event::SelectionSaved(_, None, Some(error)) if error.contains("只能修改待确认"))
+        );
+        assert!(!db.action(id).unwrap().selected);
+        drop(receiver);
+        let result = queue_plan_selection(&state, &sender, &row_id, true, Some(false), ignore_row);
+        assert!(
+            matches!(result, Some(Event::SelectionSaved(_, None, Some(error))) if error.contains("后台操作意外退出"))
+        );
+    }
+
+    #[test]
+    fn pagination_waits_for_a_real_cursor_and_filter_change_discards_old_cursors() {
+        let shared = Rc::new(RefCell::new(initial_state()));
+        let (request, pages) = mpsc::channel();
+        let ui = sync_model(&shared, move |action| {
+            let SyncAction::FailPage(page) = action else {
+                panic!("仅接受失败列表分页")
+            };
+            request.send(page).unwrap();
+        });
+        shared.borrow_mut().fail_page_starts = vec![0, 50];
+        ui.invoke_fail_page(1);
+        assert!(pages.try_recv().is_err());
+        shared.borrow_mut().extract_task = Some("failed".into());
+        ui.invoke_fail_page(1);
+        assert_eq!(pages.try_recv().unwrap(), 1);
+        assert_eq!(shared.borrow().fail_page, 0, "结果返回前保留当前页");
+        shared.borrow_mut().fail_page = 1;
+        ui.invoke_fail_page(1);
+        assert!(pages.try_recv().is_err());
+        ui.invoke_fail_page(-1);
+        assert_eq!(pages.try_recv().unwrap(), 0);
+        let mut state = shared.borrow_mut();
+
+        assert!(filter_plan_page(&mut state, "move").is_none());
+        state.task = Some("plan".into());
+        state.plan_filter = Some("move".into());
+        state.page_starts = vec![0, 101, 201];
+        state.page = 1;
+        let (_, query) = turn_plan_page(&mut state, 1).unwrap();
+        let next = query.page.unwrap();
+        assert_eq!((state.page, next.page, next.start), (1, 2, 201));
+        assert_eq!(next.filter.as_deref(), Some("move"));
+        assert!(state.plan_page_pending);
+        state.page = 2;
+        assert!(turn_plan_page(&mut state, 1).is_none());
+        let (_, query) = filter_plan_page(&mut state, "delete").unwrap();
+        assert_eq!(query.page.unwrap().filter.as_deref(), Some("delete"));
+        assert_eq!(state.page, 0);
+        assert!(turn_plan_page(&mut state, 1).is_none());
+        let (_, query) = filter_plan_page(&mut state, "").unwrap();
+        assert!(query.page.unwrap().filter.is_none() && state.plan_filter.is_none());
+    }
+
+    #[test]
+    fn directory_edit_invalidates_count_and_idle_results_before_plan_debounce() {
+        let mut state = initial_state();
+        let count = extract_count_request(&mut state, false, "old")
+            .unwrap()
+            .unwrap();
+        let directory_gen = state.idle_directory_generation.get();
+        assert!(edit_directory_state(&mut state, true).is_some());
+        assert_ne!(state.extract_generation, count.generation);
+        assert_ne!(state.idle_directory_generation.get(), directory_gen);
+        state.tool = Tool::Extract;
+        assert!(edit_directory_state(&mut state, true).is_none());
+        state.tool = Tool::Organizer;
+        assert!(edit_directory_state(&mut state, false).is_none());
+    }
+
+    #[test]
+    fn closing_cancels_each_running_phase_and_waits_for_safe_completion() {
+        let mut state = initial_state();
+        let control = Arc::new(Control::default());
+        let conversion = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let initialization = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let snap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.control = Some(control.clone());
+        state.convert_cancel = Some(conversion.clone());
+        state.convert_init_cancel = Some(initialization.clone());
+        state.snap_init_cancel = Some(snap.clone());
+        let state = RefCell::new(state);
+        assert!(cancel_before_close(&state, || false));
+        assert!(state.borrow().close_after);
+        assert!(control.is_cancelled());
+        assert!([conversion, initialization, snap]
+            .iter()
+            .all(|flag| flag.load(Ordering::Acquire)));
+        let idle = RefCell::new(initial_state());
+        assert!(cancel_before_close(&idle, || true));
+        assert!(!cancel_before_close(&idle, || false));
+    }
+
+    #[test]
+    fn queued_plan_edits_commit_in_order_even_if_one_target_has_disappeared() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.set("status", &"ready").unwrap();
+        let id = db
+            .add_action(&Action {
+                id: 0,
+                kind: ActionKind::Delete,
+                source: "candidate".into(),
+                target: None,
+                reason: String::new(),
+                expected: None,
+                keeper: None,
+                hash: None,
+                mode: DeleteMode::Keep,
+                selected: true,
+                state: "pending".into(),
+            })
+            .unwrap();
+        let (user, queue) = mpsc::channel();
+        for (row, selected) in [(id, false), (id + 1, false), (id, true)] {
+            user.send((dir.path().to_path_buf(), row, selected))
+                .unwrap();
+        }
+        drop(user);
+        let mut delivered = Vec::new();
+        save_queued_selections(queue, |event| delivered.push(event));
+        let [Event::SelectionSaved(_, Some((first, false)), None), Event::SelectionSaved(failed, None, Some(error)), Event::SelectionSaved(_, Some((last, true)), None)] =
+            delivered.as_slice()
+        else {
+            panic!("应按顺序保留每次反馈，未找到的项不能阻断后续保存");
+        };
+        assert_eq!((*first, *last), (id, id));
+        assert_eq!(failed, dir.path());
+        assert!(error.contains("选择未改变"));
+        assert!(db.action(id).unwrap().selected);
+    }
+
+    #[test]
+    fn destroyed_window_close_still_cancels_the_active_task_and_exits() {
+        let state = RefCell::new(initial_state());
+        let running = Arc::new(Control::default());
+        state.borrow_mut().control = Some(running.clone());
+        let exited = Cell::new(false);
+        let result = handle_window_close(None::<&MemoryView>, &state, true, || {
+            assert!(running.is_cancelled(), "事件循环退出前必须通知运行中的任务");
+            exited.set(true);
+        });
+        assert!(matches!(result, slint::CloseRequestResponse::HideWindow));
+        assert!(exited.get());
+    }
+
+    #[test]
+    fn drag_only_moves_after_restore_uses_actual_native_anchor_and_accepts_local_fallback() {
+        struct Surface {
+            maximized: Cell<bool>,
+            restore_requested: Cell<bool>,
+            position: Cell<(f64, f64)>,
+        }
+
+        impl DragWindow for Surface {
+            fn maximized(&self) -> bool {
+                self.maximized.get()
+            }
+            fn origin(&self) -> (f64, f64) {
+                self.position.get()
+            }
+            fn restore(&self) {
+                self.restore_requested.set(true);
+            }
+            fn move_to(&self, position: slint::PhysicalPosition) {
+                self.position
+                    .set((f64::from(position.x), f64::from(position.y)));
+            }
+        }
+
+        let window = Surface {
+            maximized: Cell::new(true),
+            restore_requested: Cell::new(false),
+            position: Cell::new((0.0, 0.0)),
+        };
+        move_window_drag(&window, None, || panic!("未按下时不应访问指针"), (0.0, 0.0));
+        let mut drag = start_window_drag(&window, || Some((400.0, 500.0)), (0.0, 0.0));
+        assert!(
+            !window.restore_requested.get(),
+            "单击不得先还原，否则会破坏双击切换"
+        );
+        move_window_drag(
+            &window,
+            Some(&mut drag),
+            || Some((410.0, 510.0)),
+            (0.0, 0.0),
+        );
+        assert!(window.restore_requested.get());
+        assert_eq!(window.position.get(), (0.0, 0.0));
+
+        // 模拟系统完成窗口还原，下一次移动仅重建锚点。
+        window.maximized.set(false);
+        window.position.set((10.0, 20.0));
+        move_window_drag(
+            &window,
+            Some(&mut drag),
+            || Some((415.0, 519.0)),
+            (0.0, 0.0),
+        );
+        assert_eq!(window.position.get(), (10.0, 20.0));
+        move_window_drag(
+            &window,
+            Some(&mut drag),
+            || Some((426.0, 515.0)),
+            (0.0, 0.0),
+        );
+        assert_eq!(window.position.get(), (21.0, 16.0));
+
+        let mut next = start_window_drag(&window, || None, (3.0, 7.0));
+        move_window_drag(&window, Some(&mut next), || None, (13.0, 5.0));
+        assert_eq!(window.position.get(), (31.0, 14.0));
+    }
+
+    #[test]
+    fn drag_reanchors_after_restore_and_saturates_display_coordinates() {
+        let mut drag = WindowDrag {
+            origin: (0.0, 0.0),
+            press: (10.0, 4.0),
+            restoring: true,
+        };
+        assert!(matches!(
+            update_drag(&mut drag, (15.0, 9.0), || true, || unreachable!()),
+            DragUpdate::Restore
+        ));
+        assert!(matches!(
+            update_drag(&mut drag, (20.0, 15.0), || false, || (100.0, 200.0)),
+            DragUpdate::Reanchored
+        ));
+        assert!(matches!(
+            update_drag(&mut drag, (24.5, 2.0), || unreachable!(), || unreachable!()),
+            DragUpdate::Move(position) if (position.x, position.y) == (105, 187)
+        ));
+        assert!(matches!(
+            update_drag(&mut drag, (1e20, -1e20), || unreachable!(), || unreachable!()),
+            DragUpdate::Move(position) if (position.x, position.y) == (i32::MAX, i32::MIN)
+        ));
     }
 }

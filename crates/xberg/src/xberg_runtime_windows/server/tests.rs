@@ -1,0 +1,1387 @@
+use super::super::engine::activate_runtime_with;
+use super::super::engine::tests::{
+    fake_engine, fake_engine_with_capabilities, install_fixture, valid_capabilities, FakeProcess,
+    FakeWorker,
+};
+use super::*;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::sync::atomic::AtomicU64;
+use tracing::{span, Event, Metadata, Subscriber};
+
+#[path = "tests_service.rs"]
+mod service;
+
+const ROOT: &str = "saved-runtime";
+type TestEngine = Engine<FakeProcess>;
+
+#[derive(Default)]
+struct EventFields(BTreeMap<&'static str, String>);
+
+impl tracing::field::Visit for EventFields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name(), format!("{value:?}"));
+    }
+}
+
+struct EventCapture {
+    ids: AtomicU64,
+    events: Arc<Mutex<Vec<EventFields>>>,
+}
+
+impl Subscriber for EventCapture {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(self.ids.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = EventFields::default();
+        event.record(&mut fields);
+        self.events.lock().unwrap().push(fields);
+    }
+}
+
+fn capture(run: impl FnOnce()) -> Vec<EventFields> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(
+        EventCapture {
+            ids: AtomicU64::new(1),
+            events: Arc::clone(&events),
+        },
+        run,
+    );
+    let collected = std::mem::take(&mut *events.lock().unwrap());
+    collected
+}
+
+impl EventFields {
+    fn is(&self, name: &str) -> bool {
+        self.get("event") == Some(name)
+    }
+
+    fn get(&self, field: &str) -> Option<&str> {
+        self.0.get(field).map(String::as_str)
+    }
+}
+
+fn event_named<'a>(events: &'a [EventFields], name: &str) -> &'a EventFields {
+    events
+        .iter()
+        .find(|event| event.is(name))
+        .unwrap_or_else(|| panic!("缺少诊断事件 {name}"))
+}
+
+fn terminal(receiver: mpsc::Receiver<Value>) -> Value {
+    receiver
+        .recv_timeout(Duration::from_secs(2))
+        .expect("应收到引擎终态")
+}
+
+fn break_communication(engine: &TestEngine, worker: &FakeWorker) {
+    let response = engine
+        .submit(json!({"id":"query","command":"capabilities"}))
+        .unwrap();
+    worker.respond(json!({"id":"unregistered","ok":true}));
+    assert_eq!(terminal(response)["error_kind"], "process_exited");
+}
+
+#[derive(Default)]
+struct MemoryPipe<'a> {
+    input: Cursor<Vec<u8>>,
+    output: Vec<u8>,
+    trusted: bool,
+    deadline_calls: Cell<usize>,
+    fail_deadline_at: Option<usize>,
+    fail_write: bool,
+    fail_delivery: bool,
+    on_write: Option<&'a dyn Fn()>,
+    on_delivery: Option<&'a dyn Fn()>,
+}
+
+impl MemoryPipe<'_> {
+    fn lines(&self) -> Vec<Value> {
+        self.output
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect()
+    }
+}
+
+impl Read for MemoryPipe<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.input.read(output)
+    }
+}
+
+impl Write for MemoryPipe<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.fail_write {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.output.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(on_write) = self.on_write {
+            on_write();
+        }
+        Ok(())
+    }
+}
+
+impl BrokerPipe for &mut MemoryPipe<'_> {
+    type Deadline = ();
+
+    fn deadline(&self) -> Result<(), String> {
+        let call = self.deadline_calls.get() + 1;
+        self.deadline_calls.set(call);
+        if self.fail_deadline_at == Some(call) {
+            Err("无法建立 I/O 期限".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush_delivery(&self) -> io::Result<()> {
+        if let Some(on_delivery) = self.on_delivery {
+            on_delivery();
+        }
+        if self.fail_delivery {
+            Err(io::Error::from_raw_os_error(109))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn maintenance_allowed(&self) -> bool {
+        self.trusted
+    }
+}
+
+struct MemoryRuntime {
+    paused: bool,
+    saved: Result<PathBuf, String>,
+    missing: bool,
+    next: RefCell<Option<TestEngine>>,
+    activated_root: RefCell<Option<PathBuf>>,
+}
+
+impl Default for MemoryRuntime {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            saved: Ok(ROOT.into()),
+            missing: false,
+            next: RefCell::new(None),
+            activated_root: RefCell::new(None),
+        }
+    }
+}
+
+impl Runtime<FakeProcess> for MemoryRuntime {
+    fn paused(&self) -> bool {
+        self.paused
+    }
+
+    fn saved_root(&self) -> Result<PathBuf, String> {
+        self.saved.clone()
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        if self.missing {
+            Err(io::ErrorKind::NotFound.into())
+        } else {
+            Ok(path.to_owned())
+        }
+    }
+
+    fn spawn(&self, _: &Path) -> Result<TestEngine, String> {
+        self.next.borrow_mut().take().ok_or("进程创建失败".into())
+    }
+
+    fn activate(
+        &self,
+        slot: &mut Option<TestEngine>,
+        root: &Path,
+        preserve_media: bool,
+    ) -> Result<Value, String> {
+        activate_runtime_with(
+            slot,
+            root,
+            preserve_media,
+            Duration::from_secs(2),
+            |root| self.spawn(root),
+            |root| {
+                self.activated_root.replace(Some(root.to_owned()));
+                Ok(())
+            },
+        )
+    }
+}
+
+fn poison<T>(mutex: &Mutex<T>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = mutex.lock().unwrap();
+        panic!("离线模拟持锁线程异常");
+    }));
+}
+
+fn control(
+    engine: &Mutex<Option<TestEngine>>,
+    stopping: &AtomicBool,
+    handlers: usize,
+    command: &'static str,
+    target: &str,
+) -> Value {
+    let mut pipe = MemoryPipe {
+        trusted: true,
+        ..Default::default()
+    };
+    handle_control_request(
+        engine,
+        stopping,
+        &json!({"id":"ctl","command":command,"target_id":target}),
+        &mut &mut pipe,
+        command,
+        (Some(2), Instant::now()),
+        &AtomicUsize::new(handlers),
+    )
+    .unwrap()
+    .unwrap();
+    let frames = pipe.lines();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["id"], "ctl");
+    assert_eq!(frames[0]["jchtools_broker_protocol"], BROKER_PROTOCOL);
+    frames.into_iter().next().unwrap()
+}
+
+#[test]
+fn update_stop_requires_no_scene_tasks_no_other_response_and_no_existing_stop() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 41);
+    let document = engine
+        .submit(json!({"id":"doc","command":"extract"}))
+        .unwrap();
+    let slot = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let state = control(&slot, &stopping, 1, "broker-state", "doc");
+    assert_eq!(state["active"], 1);
+    assert_eq!(state["original_pending"], true);
+    assert_eq!(
+        control(&slot, &stopping, 1, "broker-update-stop", "doc")["ok"],
+        false
+    );
+    assert!(!stopping.load(Ordering::Acquire));
+    worker.respond(json!({"id":"doc","ok":true}));
+    assert_eq!(terminal(document)["ok"], true);
+
+    assert_eq!(
+        control(&slot, &stopping, 2, "broker-update-stop", "doc")["ok"],
+        false
+    );
+    assert!(!stopping.load(Ordering::Acquire));
+    let state = control(&slot, &stopping, 1, "broker-update-state", "doc");
+    assert_eq!(state["original_pending"], false);
+    assert_eq!(state["stopping"], false);
+    assert_eq!(
+        control(&slot, &stopping, 1, "broker-update-stop", "doc")["stopping"],
+        true
+    );
+    assert_eq!(
+        control(&slot, &stopping, 1, "broker-update-state", "doc")["ok"],
+        false
+    );
+}
+
+#[test]
+fn force_stop_distinguishes_snapshot_cancel_from_unfinished_other_scenes() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 42);
+    let _snapshot = engine
+        .submit(json!({"id":"snap","command":"ocr_snapshot"}))
+        .unwrap();
+    let _meta = engine
+        .submit(json!({"id":"meta","command":"capabilities"}))
+        .unwrap();
+    let slot = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    assert_eq!(
+        control(&slot, &stopping, 1, "broker-force-stop", "snap")["ok"],
+        false
+    );
+    assert!(!stopping.load(Ordering::Acquire));
+    let document = {
+        let guard = slot.lock().unwrap();
+        let engine = guard.as_ref().unwrap();
+        engine
+            .submit(json!({"id":"cancel-snap","command":"cancel","target_id":"snap"}))
+            .unwrap();
+        let document = engine
+            .submit(json!({"id":"doc","command":"extract"}))
+            .unwrap();
+        engine
+            .submit(json!({"id":"cancel-doc","command":"cancel","target_id":"doc"}))
+            .unwrap();
+        document
+    };
+    assert_eq!(
+        control(&slot, &stopping, 1, "broker-force-stop", "snap")["ok"],
+        false
+    );
+    assert!(!stopping.load(Ordering::Acquire));
+    assert!(worker.operations().is_empty());
+    worker.respond(json!({"id":"doc","ok":true}));
+    assert_eq!(terminal(document)["ok"], true);
+    assert_eq!(
+        control(&slot, &stopping, 1, "broker-force-stop", "snap")["stopping"],
+        true
+    );
+    assert!(slot.lock().unwrap().is_none());
+    assert_eq!(worker.operations(), ["probe", "kill", "wait"]);
+}
+
+#[test]
+fn unknown_pending_state_blocks_dangerous_stops_and_preserves_target_visibility() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 43);
+    poison(&engine.pending);
+    let slot = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    assert_eq!(
+        control(&slot, &stopping, 1, "broker-state", "unknown")["original_pending"],
+        true
+    );
+    for command in ["broker-update-stop", "broker-force-stop"] {
+        assert_eq!(
+            control(&slot, &stopping, 1, command, "unknown")["ok"],
+            false
+        );
+    }
+    assert!(!stopping.load(Ordering::Acquire));
+    assert!(worker.operations().is_empty());
+}
+
+#[test]
+fn control_io_failure_preserves_rejection_stage_and_never_stops_on_denial() {
+    let (engine, _worker) = fake_engine(Path::new(ROOT), 44);
+    engine
+        .submit(json!({"id":"doc","command":"extract"}))
+        .unwrap();
+    let slot = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let mut pipe = MemoryPipe {
+        fail_write: true,
+        ..Default::default()
+    };
+    for (command, stage, trusted) in [
+        ("broker-update-stop", "response_write", false),
+        ("broker-update-stop", "response_write", true),
+        ("broker-force-stop", "dispatch", true),
+        ("broker-state", "response_write", false),
+    ] {
+        pipe.trusted = trusted;
+        let error = handle_control_request(
+            &slot,
+            &stopping,
+            &json!({"id":"ctl","command":command}),
+            &mut &mut pipe,
+            command,
+            (None, Instant::now()),
+            &AtomicUsize::new(1),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.stage, stage);
+        assert!(error.error.contains("写入失败"));
+        assert!(!stopping.load(Ordering::Acquire));
+    }
+}
+
+#[test]
+fn force_stop_reports_failure_and_keeps_ownership_until_engine_exit() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 45);
+    worker.fail_probe();
+    let slot = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let error = handle_control_request(
+        &slot,
+        &stopping,
+        &json!({"id":"ctl","command":"broker-force-stop"}),
+        &mut &mut MemoryPipe::default(),
+        "broker_force_stop",
+        (None, Instant::now()),
+        &AtomicUsize::new(1),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.stage, "dispatch");
+    assert!(error.error.contains("查询旧引擎退出失败"));
+    assert!(stopping.load(Ordering::Acquire));
+    assert_eq!(slot.lock().unwrap().as_ref().unwrap().child.id(), 45);
+}
+
+#[test]
+fn restart_only_uses_saved_readable_root_and_does_not_keep_a_failed_spawn() {
+    let root = Path::new(ROOT);
+    let request = json!({"id":"doc","command":"extract"});
+    let mut slot = None;
+    for (runtime, expected) in [
+        (
+            MemoryRuntime {
+                saved: Err("未设置引擎".into()),
+                ..Default::default()
+            },
+            "未设置引擎",
+        ),
+        (
+            MemoryRuntime {
+                missing: true,
+                ..Default::default()
+            },
+            "目录不可读",
+        ),
+        (
+            MemoryRuntime {
+                saved: Ok("different".into()),
+                ..Default::default()
+            },
+            "不一致",
+        ),
+        (MemoryRuntime::default(), "进程创建失败"),
+    ] {
+        let error = acquire_engine_for_request(&mut slot, root, &request, &runtime).unwrap_err();
+        assert!(error.error.contains(expected), "{error:?}");
+        assert!(slot.is_none());
+    }
+    let (replacement, _worker) = fake_engine(root, 46);
+    let runtime = MemoryRuntime {
+        next: RefCell::new(Some(replacement)),
+        ..Default::default()
+    };
+    assert!(
+        acquire_engine_for_request(&mut slot, root, &request, &runtime)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(slot.unwrap().child.id(), 46);
+}
+
+#[test]
+fn stale_runtime_switch_never_kills_active_engine_and_idle_switch_uses_saved_root() {
+    let old_root = Path::new("old-runtime");
+    let root = Path::new(ROOT);
+    let request = json!({"id":"doc","command":"extract"});
+    let (engine, worker) = fake_engine(old_root, 47);
+    let playback = engine
+        .submit(json!({"id":"playing","command":"transcribe"}))
+        .unwrap();
+    let mut slot = Some(engine);
+    let stale = MemoryRuntime {
+        saved: Ok("current-config".into()),
+        ..Default::default()
+    };
+    for (runtime, expected) in [
+        (
+            MemoryRuntime {
+                saved: Err("配置不可用".into()),
+                ..Default::default()
+            },
+            "配置不可用",
+        ),
+        (
+            MemoryRuntime {
+                missing: true,
+                ..Default::default()
+            },
+            &io::Error::from(io::ErrorKind::NotFound).to_string(),
+        ),
+        (stale, "请求使用旧目录"),
+        (MemoryRuntime::default(), "等待当前任务"),
+    ] {
+        let error = acquire_engine_for_request(&mut slot, root, &request, &runtime).unwrap_err();
+        assert_eq!(error.stage, "runtime_switch_validate");
+        assert!(error.error.contains(expected));
+        assert_eq!(slot.as_ref().unwrap().root, old_root);
+    }
+    assert!(worker.operations().iter().all(|op| *op == "probe"));
+    worker.respond(json!({"id":"playing","ok":true}));
+    assert_eq!(terminal(playback)["ok"], true);
+    let (replacement, _worker) = fake_engine(root, 48);
+    let runtime = MemoryRuntime {
+        next: RefCell::new(Some(replacement)),
+        ..Default::default()
+    };
+    assert!(
+        acquire_engine_for_request(&mut slot, root, &request, &runtime)
+            .unwrap()
+            .is_none()
+    );
+    assert!(worker.operations().ends_with(&["kill", "wait"]));
+    assert_eq!(slot.unwrap().child.id(), 48);
+}
+
+#[test]
+fn runtime_switch_keeps_old_engine_when_pending_probe_or_termination_fails() {
+    for failure in ["pending", "probe", "kill", "wait"] {
+        let (engine, worker) = fake_engine(Path::new("old-runtime"), 49);
+        match failure {
+            "pending" => poison(&engine.pending),
+            "probe" => worker.fail_probe(),
+            "kill" => worker.fail_kill(),
+            "wait" => worker.fail_wait(),
+            _ => unreachable!(),
+        }
+        let mut slot = Some(engine);
+        let result = acquire_engine_for_request(
+            &mut slot,
+            Path::new(ROOT),
+            &json!({"id":"q","command":"keepalive"}),
+            &MemoryRuntime::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            result.stage,
+            if failure == "probe" {
+                "engine_exit_probe"
+            } else {
+                "runtime_switch_validate"
+            }
+        );
+        assert_eq!(slot.unwrap().child.id(), 49);
+    }
+}
+
+#[test]
+fn canceled_request_does_not_restart_exited_engine_but_broken_engine_is_rebuilt() {
+    let root = Path::new(ROOT);
+    let (exited, exited_worker) = fake_engine(root, 50);
+    exited_worker.exit(3);
+    let mut slot = Some(exited);
+    let runtime = MemoryRuntime {
+        saved: Err("不应读取配置".into()),
+        ..Default::default()
+    };
+    let canceled = acquire_engine_for_request(
+        &mut slot,
+        root,
+        &json!({"id":"cancel","command":"cancel"}),
+        &runtime,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(canceled, json!({"id":"cancel","ok":true,"accepted":false}));
+    assert!(slot.is_none());
+    assert_eq!(exited_worker.operations(), ["probe"]);
+
+    let (broken, worker) = fake_engine(root, 51);
+    break_communication(&broken, &worker);
+    let (replacement, _worker) = fake_engine(root, 52);
+    let runtime = MemoryRuntime {
+        next: RefCell::new(Some(replacement)),
+        ..Default::default()
+    };
+    slot = Some(broken);
+    let events = capture(|| {
+        assert!(acquire_engine_for_request(
+            &mut slot,
+            root,
+            &json!({"id":"next","command":"keepalive"}),
+            &runtime
+        )
+        .unwrap()
+        .is_none());
+    });
+    let rebuild = event_named(&events, "xberg_engine_rebuild_started");
+    assert_eq!(rebuild.get("old_pid"), Some("51"));
+    assert_eq!(rebuild.get("reason"), Some("communication_broken"));
+    assert_eq!(worker.operations(), ["probe", "kill", "wait"]);
+    assert_eq!(slot.unwrap().child.id(), 52);
+}
+
+fn exchange(
+    pipe: &mut MemoryPipe<'_>,
+    envelope: Value,
+    engine: &Mutex<Option<TestEngine>>,
+    stopping: &AtomicBool,
+    handlers: &Arc<AtomicUsize>,
+    runtime: &MemoryRuntime,
+) -> Result<(), String> {
+    pipe.input = Cursor::new(Vec::new());
+    write_json(&mut pipe.input, &envelope).unwrap();
+    pipe.input.set_position(0);
+    handle_connection(
+        pipe,
+        engine,
+        stopping,
+        handlers,
+        |engine, stopping, pipe, envelope, request, root, started| {
+            dispatch(
+                engine, stopping, pipe, envelope, request, root, started, runtime,
+            )
+        },
+    )
+}
+
+#[test]
+fn acknowledged_inference_releases_engine_lock_but_holds_exit_gate_through_delivery() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 53);
+    let engine = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let on_write = || {
+        assert!(engine.try_lock().is_ok(), "客户端未读响应不应持有引擎锁");
+    };
+    let on_delivery = || {
+        assert_eq!(
+            control(
+                &engine,
+                &stopping,
+                handlers.load(Ordering::Acquire) + 1,
+                "broker-update-stop",
+                "doc"
+            )["ok"],
+            false
+        );
+    };
+    let mut pipe = MemoryPipe {
+        on_write: Some(&on_write),
+        on_delivery: Some(&on_delivery),
+        fail_delivery: true,
+        ..Default::default()
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let request = worker.recv_request();
+            worker.respond(json!({"id":request["id"],"ok":true,"text":"终态正文"}));
+        });
+        exchange(
+            &mut pipe, json!({"runtime_dir":ROOT,"acknowledge_submission":true,
+                "diagnostic":{"operation_id":"operation-1","parent_operation_id":"parent-1","caller_pid":12},
+                "request":{"id":"doc","command":"extract","timeout_ms":0}}),
+            &engine, &stopping, &handlers, &MemoryRuntime::default(),
+        ).unwrap();
+    });
+    let frames = pipe.lines();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["id"], "doc");
+    assert_eq!(frames[0]["jchtools_request_submitted"], true);
+    assert_eq!(frames[0]["jchtools_xberg_pid"], 53);
+    assert!(frames[0].get("text").is_none());
+    assert_eq!(frames[1]["text"], "终态正文");
+    assert_eq!(frames[1]["jchtools_xberg_pid"], 53);
+    assert_eq!(frames[1]["jchtools_broker_protocol"], BROKER_PROTOCOL);
+    assert_eq!(
+        control(
+            &engine,
+            &stopping,
+            handlers.load(Ordering::Acquire) + 1,
+            "broker-update-stop",
+            "doc"
+        )["ok"],
+        true
+    );
+}
+
+#[test]
+fn acknowledgement_io_errors_leave_original_scene_registered_for_cancellation() {
+    for deadline in [true, false] {
+        let (engine, _worker) = fake_engine(Path::new(ROOT), 54);
+        let engine = Mutex::new(Some(engine));
+        let mut pipe = MemoryPipe {
+            fail_deadline_at: deadline.then_some(1),
+            fail_write: !deadline,
+            ..Default::default()
+        };
+        let error = dispatch(
+            &engine,
+            &AtomicBool::new(false),
+            &mut &mut pipe,
+            &json!({"acknowledge_submission":true}),
+            &json!({"id":"doc","command":"extract"}),
+            Path::new(ROOT),
+            Instant::now(),
+            &MemoryRuntime::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.stage, "submission_acknowledgement");
+        assert!(pipe.lines().is_empty());
+        let state = control(&engine, &AtomicBool::new(false), 1, "broker-state", "doc");
+        assert_eq!(state["original_pending"], true);
+        assert_eq!(state["active"], 1);
+    }
+}
+
+#[test]
+fn keepalive_has_pid_without_submission_and_paused_transport_allows_cancellation() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 55);
+    let engine = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let runtime = MemoryRuntime::default();
+    let mut pipe = MemoryPipe::default();
+    exchange(&mut pipe, json!({"runtime_dir":ROOT,"acknowledge_submission":true,"request":{"id":"live","command":"keepalive"}}), &engine, &stopping, &handlers, &runtime).unwrap();
+    let frames = pipe.lines();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["jchtools_xberg_pid"], 55);
+    assert_eq!(frames[0]["ok"], true);
+    let runtime = MemoryRuntime {
+        paused: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        dispatch(
+            &engine,
+            &stopping,
+            &mut &mut pipe,
+            &Value::Null,
+            &json!({"id":"blocked","command":"extract"}),
+            Path::new(ROOT),
+            Instant::now(),
+            &runtime,
+        )
+        .unwrap_err()
+        .stage,
+        "stopping_gate"
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let request = worker.recv_request();
+            assert_eq!(request["target_id"], "gone");
+            worker.respond(json!({"id":request["id"],"ok":true,"accepted":false}));
+        });
+        let response = dispatch(
+            &engine,
+            &stopping,
+            &mut &mut pipe,
+            &Value::Null,
+            &json!({"id":"cancel","command":"cancel","target_id":"gone"}),
+            Path::new(ROOT),
+            Instant::now(),
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(response["accepted"], false);
+    });
+}
+
+#[test]
+fn dispatch_errors_are_protocol_failures_and_activated_response_is_correlated() {
+    let (engine, _worker) = fake_engine(Path::new(ROOT), 56);
+    let engine = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let mut pipe = MemoryPipe::default();
+    let runtime = MemoryRuntime::default();
+    exchange(
+        &mut pipe,
+        json!({"runtime_dir":ROOT,"request":{"command":"extract"}}),
+        &engine,
+        &stopping,
+        &handlers,
+        &runtime,
+    )
+    .unwrap();
+    let failure = &pipe.lines()[0];
+    assert_eq!(failure["error_kind"], "shared_runtime");
+    assert_eq!(failure["error"], "请求 ID 无效");
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let activation = json!({"runtime_dir":root,"request":{"id":"activate","command":"broker-activate-bundled","preserve_media":true}});
+    exchange(
+        &mut pipe,
+        activation.clone(),
+        &engine,
+        &stopping,
+        &handlers,
+        &runtime,
+    )
+    .unwrap();
+    let frames = pipe.lines();
+    assert_eq!(frames[1]["error_kind"], "shared_runtime");
+    assert!(frames[1]["error"].as_str().unwrap().contains("资产"));
+    assert_eq!(engine.lock().unwrap().as_ref().unwrap().child.id(), 56);
+    assert!(runtime.activated_root.borrow().is_none());
+
+    install_fixture(root, true);
+    let (replacement, _replacement_worker) =
+        fake_engine_with_capabilities(root, 66, valid_capabilities());
+    runtime.next.replace(Some(replacement));
+    exchange(
+        &mut pipe, activation, &engine, &stopping, &handlers, &runtime,
+    )
+    .unwrap();
+    let frames = pipe.lines();
+    assert_eq!(frames[2]["id"], "activate");
+    assert_eq!(frames[2]["ok"], true);
+    assert_eq!(frames[2]["jchtools_xberg_pid"], 66);
+    assert_eq!(frames[2]["jchtools_broker_pid"], std::process::id());
+    assert_eq!(runtime.activated_root.borrow().as_deref(), Some(root));
+}
+
+#[test]
+fn read_deadline_and_broken_response_cannot_leave_an_exit_barrier() {
+    let engine = Mutex::new(None);
+    let stopping = AtomicBool::new(false);
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let request = json!({"request":{"id":"state","command":"broker-state"}});
+    for fail_deadline_at in [Some(1), Some(2), None] {
+        let mut pipe = MemoryPipe {
+            fail_deadline_at,
+            fail_write: true,
+            ..Default::default()
+        };
+        assert!(exchange(
+            &mut pipe,
+            request.clone(),
+            &engine,
+            &stopping,
+            &handlers,
+            &MemoryRuntime::default()
+        )
+        .is_err());
+        assert!(pipe.lines().is_empty());
+        assert_eq!(
+            control(
+                &engine,
+                &stopping,
+                handlers.load(Ordering::Acquire) + 1,
+                "broker-update-state",
+                ""
+            )["ok"],
+            true
+        );
+    }
+}
+
+#[test]
+fn terminal_timeout_does_not_release_scene_and_snapshot_reads_real_terminal() {
+    let (engine, _worker) = fake_engine(Path::new(ROOT), 57);
+    let receiver = engine
+        .submit(json!({"id":"doc","command":"extract"}))
+        .unwrap();
+    let error = wait_for_terminal(receiver, false, Duration::ZERO, 57, Instant::now()).unwrap_err();
+    assert_eq!(error.stage, "engine_terminal_wait");
+    assert!(error.error.contains("未终止其他任务"));
+    assert!(engine
+        .submit(json!({"id":"next","command":"extract"}))
+        .unwrap_err()
+        .contains("该场景"));
+    let (sender, receiver) = mpsc::channel();
+    sender
+        .send(json!({"id":"snap","ok":true,"text":"截图文字"}))
+        .unwrap();
+    let response = wait_for_terminal(receiver, true, Duration::ZERO, 57, Instant::now()).unwrap();
+    assert_eq!(response["text"], "截图文字");
+    let (sender, receiver) = mpsc::channel();
+    drop(sender);
+    assert_eq!(
+        wait_for_terminal(receiver, true, Duration::ZERO, 57, Instant::now())
+            .unwrap_err()
+            .stage,
+        "engine_terminal_wait"
+    );
+}
+
+#[test]
+fn watchdog_waits_for_terminal_and_delivery_then_retries_failed_engine_reap() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 58);
+    let document = engine
+        .submit(json!({"id":"doc","command":"extract"}))
+        .unwrap();
+    let engine = Mutex::new(Some(engine));
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let mut watchdog = Watchdog::default();
+    let started = Instant::now();
+    assert!(!watchdog.poll(&engine, true, &handlers, started, || true));
+    worker.respond(json!({"id":"doc","ok":true}));
+    assert_eq!(terminal(document)["ok"], true);
+    let handler = ActiveHandler::new(&handlers);
+    assert!(!watchdog.poll(&engine, true, &handlers, started, || true));
+    assert!(worker.operations().is_empty());
+    drop(handler);
+    worker.fail_wait();
+    assert!(!watchdog.poll(&engine, true, &handlers, started, || true));
+    assert!(engine.lock().unwrap().is_some());
+    worker.exit(0);
+    assert!(watchdog.poll(&engine, true, &handlers, started, || true));
+    assert!(engine.lock().unwrap().is_none());
+}
+
+#[test]
+fn watchdog_reaps_broken_idle_worker_and_never_signals_stop_with_poisoned_state() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 59);
+    break_communication(&engine, &worker);
+    let engine = Mutex::new(Some(engine));
+    let started = Instant::now();
+    let handlers = AtomicUsize::new(0);
+    let mut watchdog = Watchdog::default();
+    let events = capture(|| {
+        assert!(!watchdog.poll(&engine, false, &handlers, started, || false));
+    });
+    let cleanup = event_named(&events, "xberg_engine_watchdog_terminated");
+    assert_eq!(cleanup.get("engine_pid"), Some("59"));
+    assert_eq!(cleanup.get("kill_ok"), Some("true"));
+    assert_eq!(cleanup.get("wait_ok"), Some("true"));
+    assert!(engine.lock().unwrap().is_none());
+    assert_eq!(worker.operations(), ["kill", "wait"]);
+    let (poisoned, worker) = fake_engine(Path::new(ROOT), 60);
+    poison(&poisoned.pending);
+    *engine.lock().unwrap() = Some(poisoned);
+    for _ in 0..2 {
+        assert!(!watchdog.poll(&engine, true, &handlers, started, || false));
+    }
+    poison(&engine);
+    for stopping in [true, false] {
+        let mut watchdog = Watchdog::default();
+        for _ in 0..2 {
+            assert!(!watchdog.poll(&engine, stopping, &handlers, started, || false));
+        }
+    }
+    assert!(worker.operations().is_empty());
+}
+
+#[test]
+fn hosted_stop_only_retires_after_last_connection_and_reports_reaped_state() {
+    let registration = OnceLock::new();
+    start_host(&registration, Duration::ZERO, |host, ready| {
+        assert_eq!(ownership(Some(&host)), Some(false));
+        ready.send(()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let host = registration.get().unwrap();
+    assert_eq!(ownership(Some(host)), Some(true));
+    assert!(
+        start_host(&registration, Duration::ZERO, |_, _| panic!("不得重复启动"))
+            .unwrap_err()
+            .contains("已登记")
+    );
+    let connection = register_connection(host);
+    assert!(!retire_idle(Some(host)));
+    assert!(!host.stopping.load(Ordering::Acquire));
+    drop(connection);
+    assert!(retire_idle(Some(host)));
+    assert!(host.stopping.load(Ordering::Acquire));
+    assert!(wait_for_stop(Some(host), Duration::ZERO)
+        .unwrap_err()
+        .contains("仍在收尾"));
+    BrokerOwner::<fn(i32)>::Hosted(Arc::clone(host)).finish();
+    wait_for_stop(Some(host), Duration::ZERO).unwrap();
+    poison(&host.engine);
+    let _connection = register_connection(host);
+    assert!(!retire_idle(Some(host)));
+}
+
+#[test]
+fn failed_host_start_does_not_report_ready() {
+    for (launch_error, message) in [(true, "无法启动"), (false, "未就绪")] {
+        let registration = OnceLock::new();
+        let error = start_host(&registration, Duration::ZERO, |_, _| {
+            if launch_error {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(error.contains(message));
+        assert_eq!(ownership(registration.get()), Some(false));
+    }
+}
+
+#[test]
+fn listener_retries_busy_and_failed_connect_but_delivers_already_connected_client() {
+    let (ready, receiver) = mpsc::sync_channel(1);
+    let mut opens = [
+        Err(io::Error::from_raw_os_error(231)),
+        Ok(1),
+        Ok(2),
+        Ok(3),
+        Err(io::Error::from_raw_os_error(5)),
+    ]
+    .into_iter();
+    let waits = Cell::new(0);
+    let mut accepted = Vec::new();
+    let error = listen(
+        || opens.next().unwrap(),
+        |client| match client {
+            1 => {
+                receiver
+                    .try_recv()
+                    .expect("首个实例创建后应在连接前宣告就绪");
+                Err(io::Error::from_raw_os_error(6))
+            }
+            2 => Err(io::Error::from_raw_os_error(ERROR_PIPE_CONNECTED as i32)),
+            _ => Ok(()),
+        },
+        |client| accepted.push(client),
+        Some(ready),
+        || waits.set(waits.get() + 1),
+    )
+    .unwrap_err();
+    assert!(error.contains("创建共享管道失败"));
+    assert_eq!(waits.get(), 1);
+    assert_eq!(accepted, [2, 3]);
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
+fn broker_start_requires_working_directory_exclusive_lock_and_resume_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("isolated-state");
+    let id = || Ok("session".into());
+    let name = || Ok("isolated-test".into());
+    let denied: fn() -> Result<(), String> = || Err("托盘停止".into());
+    let no_listener = |_: &str, _: Instant| panic!("未通过启动检查不得监听");
+    let priority = run_broker(
+        || Ok(root.clone()),
+        id,
+        name,
+        denied,
+        |_| Err(io::ErrorKind::WouldBlock.into()),
+        no_listener,
+    );
+    assert!(
+        priority.is_ok(),
+        "其他后台持有会话锁时应退出而不是开启第二个监听器"
+    );
+    let error = run_broker(
+        || Ok(root.clone()),
+        id,
+        name,
+        denied,
+        |_| Err(io::ErrorKind::PermissionDenied.into()),
+        no_listener,
+    )
+    .unwrap_err();
+    assert!(error.contains("共享引擎锁失败"));
+    let error = run_broker(
+        || Ok(root.clone()),
+        id,
+        name,
+        denied,
+        FileExt::try_lock_exclusive,
+        no_listener,
+    )
+    .unwrap_err();
+    assert_eq!(error, "托盘停止");
+    let error = run_broker(
+        || Ok(root.clone()),
+        id,
+        name,
+        || Ok(()),
+        FileExt::try_lock_exclusive,
+        |name, _| Err(format!("监听中断：{name}")),
+    )
+    .unwrap_err();
+    assert_eq!(error, "监听中断：isolated-test");
+    let not_dir = dir.path().join("file");
+    File::create(&not_dir).unwrap();
+    assert!(run_broker(
+        || Ok(not_dir),
+        id,
+        name,
+        denied,
+        FileExt::try_lock_exclusive,
+        no_listener
+    )
+    .is_err());
+    std::fs::remove_file(root.join("xberg-session.lock")).unwrap();
+    std::fs::create_dir(root.join("xberg-session.lock")).unwrap();
+    assert!(run_broker(
+        || Ok(root),
+        id,
+        name,
+        denied,
+        FileExt::try_lock_exclusive,
+        no_listener
+    )
+    .is_err());
+}
+
+#[test]
+fn inherited_handle_cleanup_leaves_files_and_unknown_handles_untouched() {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE};
+    let mut closed = Vec::new();
+    close_pipes(
+        [4, 8, 12, 16].into_iter(),
+        |handle| match handle {
+            4 => None,
+            8 | 16 => Some(FILE_TYPE_PIPE),
+            _ => Some(FILE_TYPE_DISK),
+        },
+        |handle| closed.push(handle),
+    );
+    assert_eq!(closed, [8, 16]);
+}
+
+#[test]
+fn inherited_handle_filter_does_not_close_an_isolated_file_or_invalid_handle() {
+    use std::io::{Seek, SeekFrom};
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"client output").unwrap();
+    close_pipes(
+        [0, file.as_raw_handle() as usize].into_iter(),
+        live_file_type,
+        |_| panic!("探测阶段不得关闭文件或无效句柄"),
+    );
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut output = String::new();
+    file.read_to_string(&mut output).unwrap();
+    assert_eq!(output, "client output");
+}
+
+#[test]
+fn pipe_policy_is_local_duplex_and_its_acl_allows_only_system_and_owner() {
+    use windows_sys::Win32::Security::{
+        Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW,
+        DACL_SECURITY_INFORMATION,
+    };
+    let name = r"\\.\pipe\本地夹具";
+    let error = open_pipe::<()>(name, |instance| {
+        assert_eq!(instance.name.last(), Some(&0));
+        assert_eq!(
+            String::from_utf16(&instance.name[..instance.name.len() - 1]).unwrap(),
+            name
+        );
+        assert_eq!(instance.access, 3);
+        assert_ne!(instance.mode & 8, 0, "必须拒绝远程客户端");
+        assert_eq!(instance.instances, 64);
+        assert_eq!(instance.security.bInheritHandle, 0);
+        let mut acl = std::ptr::null_mut();
+        let mut chars = 0;
+        // SAFETY: 使用有效描述符与可写输出地址；不创建管道或碰触用户 ACL。
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                instance.security.lpSecurityDescriptor,
+                1,
+                DACL_SECURITY_INFORMATION,
+                &raw mut acl,
+                &raw mut chars,
+            )
+        };
+        assert_ne!(converted, 0);
+        // SAFETY: 转换成功后 acl 指向 chars 个 UTF-16 单元，复制后释放。
+        let result = unsafe {
+            let acl_text =
+                String::from_utf16_lossy(std::slice::from_raw_parts(acl, chars as usize));
+            LocalFree(acl.cast());
+            acl_text
+        };
+        let acl = result.trim_end_matches('\0').strip_prefix("D:P").unwrap();
+        let mut entries: Vec<_> = acl.split_terminator(')').collect();
+        entries.sort_unstable();
+        assert_eq!(entries, ["(A;;GA;;;OW", "(A;;GA;;;SY"]);
+        Err(io::Error::from_raw_os_error(231))
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(231),
+        "释放安全描述符必须保留接入端错误"
+    );
+}
+
+#[test]
+fn request_diagnostics_preserve_safe_correlation_and_distinguish_failed_dispatch_and_delivery() {
+    let (engine, _worker) = fake_engine(Path::new(ROOT), 71);
+    let engine = Mutex::new(Some(engine));
+    let handlers = Arc::new(AtomicUsize::new(0));
+    let stopping = AtomicBool::new(false);
+    let runtime = MemoryRuntime::default();
+    let mut uncertain_delivery = MemoryPipe {
+        fail_delivery: true,
+        ..Default::default()
+    };
+    let mut broken_pipe = MemoryPipe {
+        fail_write: true,
+        ..Default::default()
+    };
+    let mut state = MemoryPipe::default();
+    let events = capture(|| {
+        exchange(
+            &mut uncertain_delivery,
+            json!({"runtime_dir":ROOT,"diagnostic":{"caller_pid":71},
+                "request":{"id":"keep-1","command":"keepalive","timeout_ms":321}}),
+            &engine,
+            &stopping,
+            &handlers,
+            &runtime,
+        )
+        .unwrap();
+        exchange(
+            &mut state,
+            json!({"request":{"id":"state-1","command":"broker-state"}}),
+            &engine,
+            &stopping,
+            &handlers,
+            &runtime,
+        )
+        .unwrap();
+        stopping.store(true, Ordering::Release);
+        let error = exchange(
+            &mut broken_pipe,
+            json!({"runtime_dir":ROOT,
+                "diagnostic":{"parent_operation_id":"parent-1","operation_id":"operation-1","caller_pid":71},
+                "request":{"id":"doc-1","command":"extract","timeout_ms":654,
+                    "target_id":"private/path","content":"不应写入诊断的正文"}}),
+            &engine, &stopping, &handlers, &runtime,
+        ).unwrap_err();
+        assert!(error.contains("写入失败"));
+    });
+
+    let get_request = |name, id| {
+        events
+            .iter()
+            .find(|event| event.is(name) && event.get("request_id") == Some(id))
+            .unwrap()
+    };
+    assert_eq!(
+        get_request("xberg_broker_request_started", "keep-1").get("timeout_ms"),
+        Some("321")
+    );
+    let started = get_request("xberg_broker_request_started", "doc-1");
+    assert_eq!(started.get("timeout_ms"), Some("654"));
+    assert_eq!(started.get("parent_operation_id"), Some("parent-1"));
+    assert_eq!(started.get("caller_pid"), Some("71"));
+    assert_eq!(started.get("target_request_id"), None);
+    let dispatch = event_named(&events, "xberg_broker_dispatch_failed");
+    assert_eq!(dispatch.get("stage"), Some("stopping_gate"));
+    assert!(dispatch.get("elapsed_ms").is_some());
+    let failed = get_request("xberg_broker_request_failed", "doc-1");
+    assert_eq!(failed.get("stage"), Some("response_write"));
+    assert!(failed.get("elapsed_ms").is_some());
+    for id in ["keep-1", "state-1"] {
+        let completed = get_request("xberg_broker_request_completed", id);
+        assert!(completed.get("elapsed_ms").is_some());
+    }
+    let flush = event_named(&events, "xberg_broker_response_flush_failed");
+    assert_eq!(flush.get("code"), Some("109"));
+    assert_eq!(flush.get("caller_pid"), Some("71"));
+    assert!(flush.get("elapsed_ms").is_some());
+    assert!(event_named(&events, "xberg_broker_response_sent")
+        .get("elapsed_ms")
+        .is_some());
+    assert!(events
+        .iter()
+        .flat_map(|event| event.0.values())
+        .all(|value| {
+            !value.contains("private/path") && !value.contains("不应写入诊断的正文")
+        }));
+    assert_eq!(uncertain_delivery.lines()[0]["ok"], true);
+}
+
+#[test]
+fn diagnostics_distinguish_timeout_from_disconnect_and_standalone_exit_from_hosted_stop() {
+    let events = capture(|| {
+        let (_sender, waiting) = mpsc::channel();
+        let error =
+            wait_for_terminal(waiting, false, Duration::ZERO, 72, Instant::now()).unwrap_err();
+        assert_eq!(error.stage, "engine_terminal_wait");
+        let (sender, waiting) = mpsc::channel();
+        drop(sender);
+        let error =
+            wait_for_terminal(waiting, true, Duration::ZERO, 73, Instant::now()).unwrap_err();
+        assert_eq!(error.stage, "engine_terminal_wait");
+
+        let engine = Mutex::new(None::<TestEngine>);
+        let mut watchdog = Watchdog::default();
+        for hosted in [true, false] {
+            assert!(
+                watchdog.poll(&engine, true, &AtomicUsize::new(0), Instant::now(), || {
+                    hosted
+                })
+            );
+        }
+    });
+    let terminals: Vec<_> = events
+        .iter()
+        .filter(|event| event.is("xberg_broker_terminal_wait_failed"))
+        .collect();
+    assert_eq!(terminals.len(), 2);
+    assert_eq!(terminals[0].get("engine_pid"), Some("72"));
+    assert_eq!(terminals[0].get("timed_out"), Some("true"));
+    assert_eq!(terminals[1].get("engine_pid"), Some("73"));
+    assert_eq!(terminals[1].get("timed_out"), Some("false"));
+    assert!(terminals
+        .iter()
+        .all(|event| event.get("elapsed_ms").is_some()));
+    let stops: Vec<_> = events
+        .iter()
+        .filter(|event| event.is("xberg_broker_stopped"))
+        .collect();
+    assert_eq!(stops.len(), 2);
+    assert_eq!(stops[0].get("exit_code"), None);
+    assert_eq!(stops[1].get("exit_code"), Some("0"));
+    assert!(stops.iter().all(|event| event.get("elapsed_ms").is_some()));
+}
+
+#[test]
+fn startup_and_listener_diagnostics_report_the_failed_stage_and_original_os_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = capture(|| {
+        let failed = run_broker(
+            || Ok(dir.path().into()),
+            || Ok("trace-lock".into()),
+            || Ok("memory".into()),
+            || Ok(()),
+            |_| Err(io::Error::from_raw_os_error(5)),
+            |_, _| panic!("会话锁失败后不得监听"),
+        )
+        .unwrap_err();
+        assert!(failed.contains("共享引擎锁失败"));
+
+        let error = run_broker(
+            || Ok(dir.path().into()),
+            || Ok("trace-lock".into()),
+            || Ok("memory".into()),
+            || Ok(()),
+            FileExt::try_lock_exclusive,
+            |_, _| {
+                listen::<()>(
+                    || Err(io::Error::from_raw_os_error(6)),
+                    |_| Ok(()),
+                    |_| {},
+                    None,
+                    || panic!("非繁忙错误不得重试"),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("创建共享管道失败"));
+    });
+    assert_eq!(
+        event_named(&events, "xberg_broker_lock_failed").get("error_code"),
+        Some("5")
+    );
+    assert_eq!(
+        event_named(&events, "xberg_pipe_create_failed").get("error_code"),
+        Some("6")
+    );
+    let listening = event_named(&events, "xberg_broker_listening");
+    assert_eq!(
+        listening.get("pid").unwrap().parse::<u32>().unwrap(),
+        std::process::id()
+    );
+    assert!(listening.get("elapsed_ms").is_some());
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|event| event.is("xberg_broker_serve_failed"))
+        .collect();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(failed[0].get("stage"), Some("session_lock"));
+    assert_eq!(failed[1].get("stage"), Some("listener"));
+    assert!(failed.iter().all(|event| event.get("elapsed_ms").is_some()));
+}

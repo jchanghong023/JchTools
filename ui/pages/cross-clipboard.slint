@@ -80,7 +80,7 @@ component DraftEditor inherits FieldFrame {
     enabled: root.confirm-kind == 0;
     field-focused: input.has-focus;
     field-hovered: hover.has-hover;
-    hover := TouchArea { enabled: root.enabled; mouse-cursor: MouseCursor.text; }
+    hover := TouchArea { enabled: root.confirm-kind == 0 && root.enabled; mouse-cursor: MouseCursor.text; }
 
     function track-selection() {
         ClipSelection.anchor = input.anchor-position-byte-offset;
@@ -97,7 +97,7 @@ component DraftEditor inherits FieldFrame {
     ContextMenuArea {
         x: 1px; y: 1px;
         width: parent.width - 2px; height: parent.height - 2px;
-        enabled: root.enabled;
+        enabled: root.confirm-kind == 0 && root.enabled;
         Menu {
             MenuItem { title: "剪切"; enabled: root.confirm-kind == 0 && input.has-selection; activated => { input.cut(); } }
             MenuItem { title: "复制"; enabled: root.confirm-kind == 0 && input.has-selection; activated => { input.copy(); } }
@@ -114,7 +114,7 @@ component DraftEditor inherits FieldFrame {
                 width: max(0px, draft-scroll.visible-width - Design.space-lg);
                 height: draft-scroll.content-height;
                 text <=> ClipBridge.draft;
-                enabled: root.enabled;
+                enabled: root.confirm-kind == 0 && root.enabled;
                 read-only: ClipBridge.preparing;
                 single-line: false;
                 wrap: word-wrap;

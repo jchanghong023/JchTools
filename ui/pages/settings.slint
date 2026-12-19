@@ -190,19 +190,19 @@ export component SettingsPage inherits ScrollView {
                         welink-key-input := Field {
                             accessible-label: "WeLink 数据库密钥（DB Key）";
                             password: true;
-                            enabled: root.can-edit-welink-key;
+                            enabled: root.confirm-kind == 0 && root.can-edit-welink-key;
                             min-width: 0px; horizontal-stretch: 1;
                             placeholder-text: root.welink-key.configured ? "输入新 DB Key 以替换" : "输入 DB Key";
                             accepted => { root.submit-welink-key(); }
                         }
                         welink-key-save-button := AppButton {
                             text: "保存"; primary: true;
-                            enabled: root.can-edit-welink-key && welink-key-input.text != "";
+                            enabled: root.confirm-kind == 0 && root.can-edit-welink-key && welink-key-input.text != "";
                             clicked => { root.submit-welink-key(); }
                         }
                         welink-key-clear-button := AppButton {
                             text: "清除";
-                            enabled: root.can-edit-welink-key && root.welink-key.configured;
+                            enabled: root.confirm-kind == 0 && root.can-edit-welink-key && root.welink-key.configured;
                             clicked => {
                                 welink-key-input.text = "";
                                 root.welink-key-clear();

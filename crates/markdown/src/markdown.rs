@@ -22,25 +22,23 @@ mod scan;
 mod tests;
 
 pub use formats::{is_common_document_format, supported_document_formats, FormatGroup};
-pub use media::{e2e_convert_media, test_media_dir_name};
-pub use output::test_write_new_markdown;
 pub use run::{
     page_readiness, readiness, readiness_for_groups, readiness_for_groups_at, run, Event, Options,
     Summary,
 };
-pub use scan::{test_scan_count_with_cancel, test_scan_media_dirs};
 
 #[cfg(test)]
 pub(crate) use run::platform_preflight;
 
 #[cfg(test)]
 use {
-    formats::{parse_formats, run_formats_probe, selected_xberg_extension},
-    media::media_dir_name,
+    formats::{parse_format_rows, selected_xberg_extension, supported_formats},
+    media::{convert_media, media_dir_name_reserved},
     naming::{
-        case_fold_key, compare_paths, compare_paths_insensitive, occupancy_key, OccupiedIndex,
+        case_fold_key, compare_paths, compare_paths_insensitive, markdown_name, occupancy_key,
+        path_begins_with, path_equal, OccupiedIndex,
     },
-    output::write_new_markdown,
+    output::write_new_markdown_cancelable,
     run::confirmed_cancellation,
-    scan::scan,
+    scan::scan_cancelable,
 };

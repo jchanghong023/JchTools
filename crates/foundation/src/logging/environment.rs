@@ -20,7 +20,7 @@ pub(crate) fn proxy_authority(raw: &str) -> String {
     }
 }
 
-fn visible_value(name: &str, value: &OsStr) -> String {
+pub(super) fn visible_value(name: &str, value: &OsStr) -> String {
     let Some(text) = value.to_str() else {
         return "[non_unicode]".into();
     };
@@ -88,5 +88,136 @@ pub fn child_environment(command: &std::process::Command, request_id: &str) {
             variable = %name, action = if value.is_some() { "set" } else { "remove" },
             value = value.map(|v| visible_value(&name, v)), result = "configured",
             "子进程环境覆盖已配置");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::ffi::OsString;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[derive(Clone)]
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for VecWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl MakeWriter<'_> for VecWriter {
+        type Writer = Self;
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn proxy_authority_keeps_only_scheme_and_host() {
+        assert_eq!(
+            proxy_authority("http://user:secret@h:8080/p?q=1"),
+            "http://h:8080"
+        );
+        assert_eq!(proxy_authority("SOCKS5://h:1080"), "SOCKS5://h:1080");
+        assert_eq!(proxy_authority("h:8080"), "h:8080");
+        assert_eq!(proxy_authority("ftp://h:21"), "[unsupported_scheme]");
+        assert_eq!(proxy_authority("http://"), "[invalid_endpoint]");
+        assert_eq!(proxy_authority("http://h%3a1"), "[invalid_endpoint]");
+        assert_eq!(proxy_authority(r"http://h\1"), "[invalid_endpoint]");
+        assert_eq!(proxy_authority("http://h 1"), "[invalid_endpoint]");
+        assert_eq!(
+            proxy_authority("https://[::1]:8443/x"),
+            "https://[::1]:8443"
+        );
+    }
+
+    #[test]
+    fn visible_value_classifies_names_without_leaking_credentials() {
+        assert_eq!(visible_value("JCHTOOLS_ANY", OsStr::new("")), "");
+        assert_eq!(
+            visible_value("HTTP_PROXY", OsStr::new("http://bob:secret@h:3128/p")),
+            "http://h:3128"
+        );
+        assert_eq!(visible_value("USERNAME", OsStr::new("Alice")), "Alice");
+        assert_eq!(
+            visible_value("SOME_SECRET", OsStr::new("x")),
+            "[unclassified]"
+        );
+        assert_eq!(visible_value("PATH", OsStr::new("C:\\tools")), "C:\\tools");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn visible_value_marks_non_unicode_values() {
+        use std::os::windows::ffi::OsStringExt;
+        let value = OsString::from_wide(&[0xD800]);
+        assert_eq!(visible_value("PATH", &value), "[non_unicode]");
+    }
+
+    #[test]
+    fn environment_var_returns_the_value_it_logs() {
+        let key = "JCHTOOLS_FOUNDATION_ENV_TEST";
+        let _lock = crate::test_support::env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(key);
+        assert_eq!(environment_var(key), None);
+        std::env::set_var(key, "present-value");
+        assert_eq!(environment_var(key), Some(OsString::from("present-value")));
+        std::env::set_var(key, "");
+        assert_eq!(environment_var(key), Some(OsString::new()));
+        match previous {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    #[test]
+    fn child_environment_logs_redacted_overrides() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = VecWriter(captured.clone());
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(writer),
+            ),
+        );
+        let mut command = std::process::Command::new("tool");
+        command
+            .env("USERNAME", "Alice")
+            .env(
+                "HTTP_PROXY",
+                "http://bob:private-key@server.internal:3128/path",
+            )
+            .env("PRIVATE_CREDENTIAL", "hidden-credential")
+            .env_remove("HF_HOME");
+        tracing::dispatcher::with_default(&dispatch, || {
+            child_environment(&command, "test-request");
+        });
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("child_environment_configured"), "{text}");
+        assert!(text.contains("test-request"), "{text}");
+        assert!(text.contains("Alice"), "{text}");
+        assert!(text.contains("server.internal:3128"), "{text}");
+        assert!(
+            text.contains("\"remove\"") || text.contains("remove"),
+            "{text}"
+        );
+        assert!(!text.contains("private-key"), "{text}");
+        assert!(
+            !text.contains("hidden-credential"),
+            "未分类变量不得输出原值：{text}"
+        );
     }
 }

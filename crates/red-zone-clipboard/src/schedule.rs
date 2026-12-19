@@ -132,4 +132,72 @@ mod tests {
         assert_eq!(queue.next(), None);
         assert!(!queue.observe(24, at(19)));
     }
+
+    #[test]
+    fn empty_schedule_rejects_consume_retry_and_attempt() {
+        let now = Instant::now();
+        let mut queue = Schedule::default();
+        assert_eq!(queue.next(), None);
+        assert!(!queue.is_current(1));
+        assert!(!queue.consume(1));
+        assert!(!queue.retry_busy(1, now));
+        assert!(!queue.begin_attempt(1, now + WINDOW));
+    }
+
+    #[test]
+    fn busy_retry_expires_exactly_at_its_limit() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        let mut queue = Schedule::default();
+        assert!(queue.observe(30, at(0)));
+        assert!(queue.begin_attempt(30, at(5)));
+        assert!(queue.observe(31, at(5)));
+        assert!(queue.retry_busy(31, at(11)));
+        // 下一次重试不晚于占用上限：本次先按 100ms 后重试。
+        assert_eq!(
+            queue.next(),
+            Some((31, at(11) + Duration::from_millis(100)))
+        );
+        assert!(queue.retry_busy(31, at(11) + Duration::from_millis(999)));
+        assert!(!queue.retry_busy(31, at(12)));
+        assert_eq!(queue.next(), None);
+        assert!(!queue.is_current(31));
+    }
+
+    #[test]
+    fn consumed_sequence_is_never_replayed_and_new_copy_resets_busy() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        let mut queue = Schedule::default();
+        assert!(queue.observe(40, at(0)));
+        assert!(queue.consume(40));
+        assert!(!queue.consume(40));
+        assert!(!queue.observe(40, at(1)));
+        assert!(queue.observe(41, at(1)));
+        assert!(queue.begin_attempt(41, at(6)));
+        assert!(queue.observe(42, at(6)));
+        assert!(queue.retry_busy(42, at(11)));
+        assert!(queue.observe(43, at(11)));
+        // 新复制到达后旧的占用窗口被丢弃，但原到期时刻不变。
+        assert_eq!(
+            queue.next(),
+            Some((43, at(11) + Duration::from_millis(100)))
+        );
+        assert!(!queue.retry_busy(42, at(11)));
+        assert!(queue.is_current(43));
+        assert!(!queue.is_current(42));
+    }
+
+    #[test]
+    fn attempt_window_starts_at_the_latest_attempt() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        let mut queue = Schedule::default();
+        assert!(queue.observe(50, at(0)));
+        assert!(queue.begin_attempt(50, at(5)));
+        assert!(queue.observe(51, at(5)));
+        assert_eq!(queue.next(), Some((51, at(10))));
+        assert!(!queue.begin_attempt(51, at(9)));
+        assert!(queue.begin_attempt(51, at(10)));
+    }
 }

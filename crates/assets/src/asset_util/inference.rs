@@ -3,20 +3,20 @@
 //! 推理组件的清单模型（InferenceManifest/InferenceMember）供转 Markdown 清单
 //! 解析与成员就绪检查使用；下载接缝（AssetDownloader）与「下载 → 校验 → 解包 →
 //! staging 内成员级复核 → 整目录原子落位 → 清理旧版本」安装链（XB-09/XB-10）
-//! 仅在测试与 test-hooks 构建启用（生产初始化只校验共享目录）。截图 OCR 使用
+//! 仅在测试构建启用（生产初始化只校验共享目录）。截图 OCR 使用
 //! 自己的快照清单与共享目录解析，不经过本安装链。
 
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 use super::verify::verify_file;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 use super::{atomic_replace_dir, ensure_not_cancelled, extract_zip_safely};
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 use std::fs;
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 use std::path::PathBuf;
 
 #[derive(Debug, Deserialize)]
@@ -74,7 +74,7 @@ pub trait AssetDownloader {
     elided_lifetimes_in_paths,
     single_use_lifetimes
 )]
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn resolve_component_with_tag(
     base: &Path,
     expected_tag: Option<&str>,
@@ -136,7 +136,7 @@ pub fn resolve_component_with_tag(
     elided_lifetimes_in_paths,
     single_use_lifetimes
 )]
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn install_inference_pack(
     inference: &InferenceManifest,
     staging: &Path,
@@ -218,7 +218,7 @@ pub fn install_inference_pack(
     elided_lifetimes_in_paths,
     single_use_lifetimes
 )]
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub fn inference_ready(inference: &InferenceManifest, root: &Path) -> Result<(), String> {
     inference_layout_ready(
         &root.join("xberg-inference").join(&inference.tag),
@@ -241,7 +241,7 @@ pub fn inference_ready(inference: &InferenceManifest, root: &Path) -> Result<(),
     elided_lifetimes_in_paths,
     single_use_lifetimes
 )]
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub(crate) fn inference_layout_ready(
     component: &Path,
     inference: &InferenceManifest,
@@ -270,7 +270,7 @@ pub(crate) fn inference_layout_ready(
     elided_lifetimes_in_paths,
     single_use_lifetimes
 )]
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub(crate) fn prune_old_inference_tags(root: &Path, keep: &str) -> Result<(), String> {
     let base = root.join("xberg-inference");
     let entries = fs::read_dir(&base).map_err(|error| format!("枚举推理组件目录失败：{error}"))?;
@@ -284,3 +284,6 @@ pub(crate) fn prune_old_inference_tags(root: &Path, keep: &str) -> Result<(), St
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

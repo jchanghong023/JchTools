@@ -294,7 +294,7 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
-    use super::{compress, CompressedImage};
+    use super::{compress, next_dimensions, CompressedImage};
     use crate::capture_win::BgrImage;
 
     // 五类合成内容均为内存数据，不依赖桌面、字体、模型或临时图片。
@@ -415,12 +415,105 @@ mod tests {
     }
 
     #[test]
+    fn palette_text_keeps_every_original_pixel_under_fixed_budget() -> Result<(), String> {
+        // 256 色调色板铺满高熵背景：RGB 编码必然超 56KiB 预算，
+        // 每像素一个索引的无损 PNG 只需索引数据 + 调色板，余量充足。
+        fn next_rgb(state: &mut u32) -> [u8; 3] {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            let [red, green, blue, _] = state.to_le_bytes();
+            [red, green, blue]
+        }
+        let mut state = 0x9e37_79b9_u32;
+        let mut palette: [[u8; 3]; 256] = std::array::from_fn(|_| next_rgb(&mut state));
+        for (entry, level) in palette.iter_mut().take(16).zip(0_u8..16) {
+            *entry = [level * 17; 3];
+        }
+        palette[16] = [231, 29, 53];
+        palette[17] = [13, 187, 163];
+        palette[18] = [37, 83, 229];
+        let source = image::RgbImage::from_fn(256, 192, |x, y| {
+            let background = usize::from(next_rgb(&mut state)[0]);
+            let local_x = x % 16;
+            let local_y = y % 24;
+            let stem_height = (5..=18).contains(&local_y);
+            let index = if x == 128 {
+                16
+            } else if y == 96 {
+                17
+            } else if x == y + 32 {
+                18
+            } else if (stem_height && (local_x == 4 || local_x == 10))
+                || (local_y == 11 && (4..=10).contains(&local_x))
+            {
+                0
+            } else if stem_height && (local_x == 3 || local_x == 11) {
+                3
+            } else if stem_height && (local_x == 5 || local_x == 9) {
+                9
+            } else if (local_y == 4 || local_y == 19) && (3..=11).contains(&local_x) {
+                12
+            } else {
+                background
+            };
+            image::Rgb(palette[index])
+        });
+        const LIMIT: usize = 56 * 1024;
+        let mut bgr = Vec::with_capacity(256 * 192 * 3);
+        for pixel in source.as_raw().as_chunks::<3>().0 {
+            bgr.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+        let input = BgrImage::from_vec(256, 192, bgr)?;
+        let rgb_first = compress(&input, usize::MAX, || false)?;
+        assert!(
+            rgb_first.byte_len() > LIMIT,
+            "夹具必须让原尺寸 RGB PNG 超限，才能覆盖无损索引候选"
+        );
+        let result = compress(&input, LIMIT, || false)?;
+        let output = decoded(&result, LIMIT)?;
+        assert_eq!(
+            output.dimensions(),
+            source.dimensions(),
+            "预算足够时不能缩图"
+        );
+        assert_eq!(
+            output.as_raw().as_slice(),
+            source.as_raw().as_slice(),
+            "无损索引候选必须逐像素保留原色"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scaling_estimates_follow_byte_budget_then_halve() {
+        // 预算估算：按面积比预留约 19% 像素预算后等比缩放。
+        assert_eq!(
+            next_dimensions((1000, 500), 1000, 40_000, 10_000, true),
+            (450, 225)
+        );
+        // 非估算轮次直接对半。
+        assert_eq!(
+            next_dimensions((1000, 500), 1000, 40_000, 10_000, false),
+            (500, 250)
+        );
+        // 极小候选不低于 1px，且不超过原尺寸。
+        assert_eq!(next_dimensions((3, 2), 3, 1_000_000, 1, false), (1, 1));
+        assert_eq!(next_dimensions((3, 2), 3, 1_000_000, 1, true), (1, 1));
+    }
+
+    #[test]
     fn impossible_limit_fails_with_actionable_message() -> Result<(), String> {
         let image = fixture(2, 160, 120)?;
-        assert!(
-            compress(&image, 1, || false).is_err(),
-            "无法容纳有效 PNG 的上限不能成功"
-        );
+        let error = |input, limit| {
+            compress(input, limit, || false)
+                .err()
+                .ok_or("错误返回了图片")
+        };
+        assert!(error(&image, 1)?.contains("无法容纳最小 PNG"));
+        assert!(error(&image, 0)?.contains("上限必须大于零"));
+        let empty = BgrImage::from_vec(0, 10, Vec::new())?;
+        assert!(error(&empty, usize::MAX)?.contains("截图尺寸必须大于零"));
         Ok(())
     }
 

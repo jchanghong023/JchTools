@@ -1,0 +1,338 @@
+use super::super::{test_stream::MemStream, Advert, Endpoint, Event, Job, Report, Sample};
+use super::*;
+use std::io::{Read, Write};
+
+fn exchange(rt: &Arc<Runtime>, request: &str, stop: bool, finished_writing: bool) -> String {
+    let (mut client, server) = MemStream::pair();
+    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    client.write_all(request.as_bytes()).unwrap();
+    if finished_writing {
+        client.shutdown_write().unwrap();
+    }
+    serve(server, rt.clone(), Arc::new(AtomicBool::new(stop)), "192.0.2.1").unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).unwrap();
+    // 101 后是二进制 WebSocket 帧，只有握手响应头属于 HTTP 文本。
+    if reply.starts_with(b"HTTP/1.1 101 ") {
+        let end = reply.windows(4).position(|s| s == b"\r\n\r\n").expect("握手响应头不完整");
+        reply.truncate(end + 4);
+    }
+    String::from_utf8(reply).unwrap()
+}
+
+fn response(raw: &str, status: &str) -> Value {
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert_eq!(head.split_ascii_whitespace().nth(1), Some(status), "{raw}");
+    assert!(head.contains(&format!("Content-Length: {}", body.len())));
+    serde_json::from_str(body).unwrap()
+}
+
+#[test]
+fn listener_continues_after_would_block_and_closes_after_fatal_accept_error() {
+    let (rt, _root) = tests::runtime();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mut peer, socket) = MemStream::pair();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    peer.write_all(b"GET /internal/health HTTP/1.1\r\n\r\n").unwrap();
+
+    let mut requests = [
+        Err(io::ErrorKind::WouldBlock.into()),
+        Ok((socket, SocketAddr::from(([192, 0, 2, 1], 1000)))),
+    ].into_iter();
+    let mut raw = String::new();
+    listen_with(
+        || {
+            requests.next().unwrap_or_else(|| {
+                let mut reader = std::io::BufReader::new(&mut peer);
+                use std::io::BufRead;
+                let mut head = String::new();
+                let mut size = 0;
+                loop {
+                    head.clear();
+                    assert!(reader.read_line(&mut head).unwrap() > 0);
+                    raw.push_str(&head);
+                    if head == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = head.strip_prefix("Content-Length: ") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                raw.push_str(std::str::from_utf8(&body).unwrap());
+                Err(io::ErrorKind::ConnectionAborted.into())
+            })
+        },
+        &rt,
+        &stop,
+        |socket| socket.set_nonblocking(false),
+        |_| (),
+    );
+    assert!(stop.load(Ordering::Acquire));
+    assert_eq!(response(&raw, "200")["status"], "ok");
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn center_query_routes_keep_operational_data_and_models_distinct() {
+    let (rt, _root) = tests::runtime();
+    let cfg = rt.catalog();
+    let request = |path| exchange(&rt, &format!("GET {path} HTTP/1.1\r\n\r\n"), false, true);
+    assert_eq!(response(&request("/internal/allowlist"), "200"), json!(["allowed"]));
+    let health = response(&request("/internal/health"), "200");
+    assert_eq!(health["catalog"], serde_json::to_value(cfg.as_ref()).unwrap());
+    assert_eq!(health["models"][&cfg.model], 0);
+    let monitor = response(&request("/internal/monitor"), "200");
+    assert_eq!(monitor[1], json!([]));
+    let usage = response(&request("/internal/usage"), "200");
+    serde_json::from_value::<Snapshot>(usage).unwrap();
+    let request = "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer allowed\r\n\r\n";
+    assert_eq!(response(&exchange(&rt, request, false, true), "200")["data"][0]["id"], cfg.model);
+    assert_eq!(response(&exchange(&rt, request, true, true), "503")["error"]["code"], "service_unavailable");
+}
+
+#[test]
+fn node_upgrade_is_exclusive_and_respects_maintenance() {
+    let (rt, _root) = tests::runtime();
+    let upgrade = "GET /internal/nodes HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    assert!(exchange(&rt, upgrade, false, true).starts_with("HTTP/1.1 101 "));
+    let wrong_key = upgrade.replace("dGhlIHNhbXBsZSBub25jZQ==", "invalid");
+    assert!(exchange(&rt, &wrong_key, false, true).starts_with("HTTP/1.1 400 "));
+    let pipelined = format!("{upgrade}GET /internal/health HTTP/1.1\r\n\r\n");
+    assert_eq!(response(&exchange(&rt, &pipelined, false, true), "404")["error"]["code"], "not_found");
+    let _ = rt.node.intake.phase(jchtools_foundation::app_exit::Phase::Prepare);
+    assert_eq!(response(&exchange(&rt, upgrade, false, true), "503")["error"]["code"], "service_unavailable");
+}
+
+#[test]
+fn unavailable_storage_is_not_reported_as_an_empty_allowlist_or_usage_snapshot() {
+    let (rt, root) = tests::runtime();
+    let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute("DROP TABLE allowed_accounts", []).unwrap();
+    for (request, code) in [
+        ("GET /internal/allowlist HTTP/1.1\r\n\r\n", "allowlist_unavailable"),
+        ("GET /internal/usage HTTP/1.1\r\n\r\n", "usage_unavailable"),
+        ("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer allowed\r\n\r\n", "allowlist_unavailable"),
+    ] {
+        assert_eq!(response(&exchange(&rt, request, false, true), "503")["error"]["code"], code);
+    }
+}
+
+#[test]
+fn body_framing_rejects_ambiguous_lengths_and_extra_bytes() {
+    let (rt, _root) = tests::runtime();
+    for fields in [
+        "\r\n{}",
+        "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}",
+        "Content-Length: 2\r\n\r\n{}trailing",
+    ] {
+        let request = format!("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\n{fields}");
+        let raw = exchange(&rt, &request, false, true);
+        assert_eq!(response(&raw, "400")["error"]["code"], "invalid_request");
+    }
+    let (mut client, server) = MemStream::pair();
+    client.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\nContent-Length: 8\r\n\r\n{}").unwrap();
+    client.shutdown_write().unwrap();
+    let error = serve(server, rt, Arc::default(), "192.0.2.1").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn http_header_budget_and_body_overread_are_distinct() {
+    let (mut peer, mut reader) = MemStream::pair();
+    peer.write_all(&vec![b'x'; MAX_HEAD]).unwrap();
+    assert_eq!(read_head(&mut reader, Instant::now() + PROBE).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    let (peer, mut reader) = MemStream::pair();
+    peer.shutdown_write().unwrap();
+    assert_eq!(read_head(&mut reader, Instant::now() + PROBE).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+    let (client, mut peer) = MemStream::pair();
+    let body = json!({"payload":"x".repeat(8192)}).to_string();
+    write!(peer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}not part of JSON", body.len()).unwrap();
+    let parsed = query_stream::<Value, _>(&Config::default(), "health", client).unwrap();
+    assert_eq!(parsed["payload"], "x".repeat(8192));
+}
+
+struct Upstream;
+
+impl Endpoint for Upstream {
+    fn execute(&self, job: Job, emit: &mut dyn FnMut(Event) -> bool, _: &dyn Fn() -> bool) -> Result<(), Fault> {
+        let mode = job.body["messages"][0]["content"].as_str().unwrap();
+        match mode {
+            "rate" => return Err(Fault::Rate(Some(7))),
+            "denied" => return Err(Fault::Forbidden),
+            "missing" => return Err(Fault::UpstreamNotFound),
+            "deadline" => return Err(Fault::Deadline),
+            _ => (),
+        }
+        let send = |accepted| if accepted { Ok(()) } else { Err(Fault::Cancelled) };
+        send(emit(Event::Started))?;
+        if mode != "empty" {
+            let index = u8::from(mode == "bad aggregate");
+            send(emit(Event::Chunk(json!({"choices":[{"index":index,"delta":{"content":"hello"}}]}))))?;
+            if mode != "unfinished" {
+                send(emit(Event::Chunk(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}))))?;
+                send(emit(Event::Chunk(json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}))))?;
+            }
+        }
+        send(emit(Event::Finished(
+            Sample::default(),
+            (mode == "interrupt").then_some(Fault::Deadline),
+        )))
+    }
+}
+
+#[test]
+fn chat_keeps_aggregate_json_and_stream_commit_semantics() {
+    let (rt, _root) = tests::runtime();
+    let cfg = rt.catalog();
+    rt.pool.set_catalog(&cfg);
+    let id = Uuid::new_v4();
+    let generation = Uuid::new_v4();
+    let advert = Advert {
+        id,
+        models: vec![cfg.model.clone()],
+        ready: true,
+        capacity: 1,
+        old_load: 0,
+        limited: false,
+        refreshing: false,
+    };
+    assert!(rt.pool.register(generation, advert.clone(), "192.0.2.3", "", Arc::new(Upstream)));
+    assert!(rt.pool.report(generation, Report {
+        advert,
+        versions: cfg.versions.clone(),
+        proofs: [(cfg.model.clone(), 1)].into(),
+        revision: 1,
+    }));
+
+    let request = |mode, stream| {
+        let mut body = json!({"model":cfg.model,"messages":[{"role":"user","content":mode}],"stream":stream});
+        if stream {
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        let body = body.to_string();
+        let request = format!("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        exchange(&rt, &request, false, false)
+    };
+    let aggregate = response(&request("normal", false), "200");
+    assert_eq!(aggregate["choices"][0]["message"]["content"], "hello");
+    assert_eq!(aggregate["choices"][0]["finish_reason"], "stop");
+    let stream = request("normal", true);
+    assert!(stream.contains("Content-Type: text/event-stream"));
+    assert!(stream.ends_with("data: [DONE]\n\n"));
+    let frames: Vec<Value> = stream.lines().filter_map(|line| {
+        let value = line.strip_prefix("data: ")?;
+        (value != "[DONE]").then(|| serde_json::from_str(value).unwrap())
+    }).collect();
+    assert_eq!(frames[0]["choices"][0]["delta"]["content"], "hello");
+    assert_eq!(frames[2]["usage"]["total_tokens"], 3);
+    let interrupted = request("interrupt", true);
+    assert!(interrupted.starts_with("HTTP/1.1 200 OK"));
+    assert!(interrupted.contains("hello"));
+    assert!(!interrupted.contains("[DONE]"));
+    for (mode, stream) in [("bad aggregate", false), ("unfinished", false), ("empty", true)] {
+        assert_eq!(response(&request(mode, stream), "503")["error"]["code"], "service_unavailable");
+    }
+    assert_eq!(response(&request("missing", false), "404")["error"]["code"], "upstream_not_found");
+    let timeout = request("deadline", true);
+    assert!(timeout.starts_with("HTTP/1.1 504 Gateway Timeout"));
+    assert_eq!(response(&timeout, "504")["error"]["code"], "deadline_exceeded");
+    let limited = request("rate", false);
+    assert!(limited.contains("Retry-After: 7\r\n"));
+    assert_eq!(response(&limited, "429")["error"]["type"], "rate_limit_error");
+    assert_eq!(response(&request("denied", false), "403")["error"]["code"], "permission_denied");
+    let body = json!({"model":"not configured","messages":[{"role":"user","content":"hello"}]});
+    let body = body.to_string();
+    let unknown = format!("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    assert_eq!(response(&exchange(&rt, &unknown, false, true), "404")["error"]["code"], "model_not_found");
+}
+
+#[test]
+fn probe_caches_valid_catalog_even_without_nodes_and_rejects_invalid_health() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = Config { selected_model: "retired".into(), ..Config::default() };
+    let catalog = Catalog::default().updated(&cfg);
+    let stored = || {
+        settings::open(root.path()).unwrap().query_row(
+            "SELECT v FROM settings WHERE k='remote_catalog'", [], |row| row.get::<_, String>(0),
+        ).ok().map(|value| serde_json::from_str::<Catalog>(&value).unwrap())
+    };
+    let probe = |status, count: Value| {
+        test_center_with(
+            &cfg,
+            || settings::open(root.path()),
+            |cfg, path| {
+                let (client, mut peer) = MemStream::pair();
+                let body = json!({"status":status,"catalog":catalog,"models":{(cfg.model.clone()):count}});
+                respond(&mut peer, 200, None, &body).unwrap();
+                query_stream(cfg, path, client)
+            },
+            || false,
+        )
+    };
+    let (result, synced) = probe("ok", json!("two"));
+    assert!(!synced && result.unwrap_err().contains("中心响应无效"));
+    assert!(stored().is_none());
+    let (result, synced) = probe("ok", json!(0));
+    assert!(synced && result.unwrap_err().contains("暂无可用节点"));
+    assert_eq!(stored().as_ref(), Some(&catalog));
+    let (result, synced) = probe("ok", json!(2));
+    let message = result.unwrap();
+    assert!(synced && message.contains("原选择已移除") && message.contains("2 个可用节点"));
+}
+
+#[test]
+fn center_probe_does_not_overwrite_a_newer_catalog_or_ignore_selected_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.selected_model = "alternate-model".into();
+    cfg.models.push(cfg.selected_model.clone());
+    let catalog = Catalog::default().updated(&cfg);
+    let current = Catalog { serial: catalog.serial + 1, ..catalog.clone() };
+    let database = settings::open(root.path()).unwrap();
+    settings::cache(&database, &current, true).unwrap();
+    let health = || json!({
+        "status":"ok",
+        "catalog":catalog,
+        "models":{(cfg.model.clone()):0, (cfg.selected_model.clone()):3}
+    });
+    let probe = |reply: Result<Value, Fault>, center| test_center_with(
+        &cfg, || settings::open(root.path()), |_, _| reply, || center,
+    );
+    let (result, synced) = probe(Ok(health()), false);
+    assert!(!synced);
+    assert!(result.unwrap_err().contains("已忽略较早的结果"));
+    let cached: String = database.query_row(
+        "SELECT v FROM settings WHERE k='remote_catalog'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(serde_json::from_str::<Catalog>(&cached).unwrap(), current);
+
+    let (result, synced) = probe(Ok(health()), true);
+    let message = result.unwrap();
+    assert!(synced);
+    assert!(message.starts_with("3 个可用节点"));
+    assert!(!message.contains("原选择已移除"));
+
+    let (result, synced) = probe(Err(Fault::Timeout), true);
+    assert!(!synced && result.unwrap_err().contains(Fault::Timeout.message()));
+    let (result, synced) = probe(Ok(json!({"status":"ok","catalog":null})), true);
+    assert!(!synced && result.unwrap_err().contains("未提供有效目录"));
+}
+
+#[test]
+fn local_probe_reports_maintenance_invalid_selection_and_gateway_failure() {
+    let mut cfg = Config::default();
+    assert!(test_local_with(&cfg, true, |_, _| panic!("maintenance"), |_| panic!("maintenance"))
+        .unwrap_err().contains("应用正在退出"));
+    cfg.selected_model = "unconfigured".into();
+    assert!(test_local_with(&cfg, false, |_, _| panic!("unconfigured"), |_| panic!("unconfigured"))
+        .unwrap_err().contains("请先同步并选择中心模型"));
+    cfg.selected_model.clear();
+    assert!(test_local_with(&cfg, false, |_, _| panic!("not shared"), |_| Err(Fault::NoCredential))
+        .unwrap_err().contains(Fault::NoCredential.message()));
+    cfg.sharing = true;
+    assert!(test_local_with(&cfg, false, |_, _| Ok(()), |_| panic!("shared"))
+        .unwrap().contains("本机 CodeAgent 可用"));
+}

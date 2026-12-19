@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests;
-mod websocket;
+pub(super) mod websocket;
 
 use super::{transport, Advert, Catalog, Endpoint, Event, Fault, Job, Report, Runtime, Totals};
 use crate::service_exit::{Intake, Task, Work};
@@ -10,13 +10,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use websocket::ConnStream;
 use websocket::{Packet, WebSocket, HANDSHAKE};
 
 pub(super) const IP_OCCUPIED: &str = "当前 IP 已有共享节点在线，24～30 秒后自动重连";
@@ -89,13 +89,13 @@ impl ToCenter<'_> {
     }
 }
 
-struct Protocol {
-    ws: WebSocket,
+struct Protocol<S: ConnStream> {
+    ws: WebSocket<S>,
     ping: Option<Vec<u8>>,
 }
 
-impl Protocol {
-    fn new(ws: WebSocket) -> Self {
+impl<S: ConnStream> Protocol<S> {
+    fn new(ws: WebSocket<S>) -> Self {
         Self { ws, ping: None }
     }
 
@@ -376,10 +376,10 @@ impl Endpoint for RemoteEndpoint {
 }
 
 #[allow(clippy::needless_pass_by_value)] // 拥有该连接线程的运行时及停止信号引用。
-pub(super) fn serve(
+pub(super) fn serve<S: ConnStream>(
     rt: Arc<Runtime>,
     stop: Arc<AtomicBool>,
-    stream: TcpStream,
+    stream: S,
     headers: &[httparse::Header<'_>],
     ip: &str,
 ) {
@@ -429,8 +429,8 @@ impl Drop for Registration<'_> {
     }
 }
 
-fn center_session(
-    session: &mut Protocol,
+fn center_session<S: ConnStream>(
+    session: &mut Protocol<S>,
     link: &Link,
     rt: &Runtime,
     ip: &str,
@@ -808,8 +808,8 @@ impl LocalCalls {
     }
 }
 
-fn node_session(
-    (ws, link): (WebSocket, &Link),
+fn node_session<S: ConnStream>(
+    (ws, link): (WebSocket<S>, &Link),
     endpoint: &dyn Fn(Uuid) -> Arc<dyn Endpoint>,
     node_report: &dyn Fn(Uuid) -> Report,
     receive_catalog: &dyn Fn(Arc<Catalog>) -> Result<(), String>,
@@ -978,15 +978,35 @@ pub(super) fn join(
     status: Arc<Mutex<String>>,
     (host, port): (&str, u16),
 ) {
+    join_with(
+        &rt,
+        &stop,
+        &status,
+        (host, port),
+        transport::tcp,
+        super::login::current,
+        thread::sleep,
+    );
+}
+
+fn join_with<S: ConnStream>(
+    rt: &Runtime,
+    stop: &AtomicBool,
+    status: &Mutex<String>,
+    (host, port): (&str, u16),
+    connect: impl Fn(&str, u16, Duration, &dyn Fn() -> bool) -> Result<S, Fault>,
+    login: impl Fn() -> String,
+    sleep: impl Fn(Duration),
+) {
     let span = jchtools_foundation::logging::operation_span("codeagent", "sharing_node_connection");
     let _entered = span.enter();
     let mut level = 0u32;
     let mut attempt = 0u64;
     let authority = format!("{host}:{port}");
-    let active = || !stopped(&stop, &rt);
+    let active = || !stopped(stop, rt);
     while active() {
         if rt.node.intake.paused() {
-            thread::sleep(CHECK);
+            sleep(CHECK);
             continue;
         }
         attempt += 1;
@@ -994,11 +1014,11 @@ pub(super) fn join(
         let generation = link.generation;
         let started = Instant::now();
         let connected = Cell::new(false);
-        *lock(&status) = "正在连接中心…".into();
+        *lock(status) = "正在连接中心…".into();
         tracing::info!(event = "sharing_node_connection_started", host, port, protocol = "ws", path = "/internal/nodes", attempt, %generation, handshake_timeout_secs = HANDSHAKE.as_secs(), "连接共享中心");
-        let result = transport::tcp(host, port, HANDSHAKE, &|| !active()).and_then(|socket| {
+        let result = connect(host, port, HANDSHAKE, &|| !active()).and_then(|socket| {
             link.stage.set("websocket_upgrade");
-            let ws = websocket::client(socket, &authority, &super::login::current(), true)?;
+            let ws = websocket::client(socket, &authority, &login(), true)?;
             link.stage.set("registration");
             node_session(
                 (ws, &link),
@@ -1008,7 +1028,7 @@ pub(super) fn join(
                 &active,
                 &|cooldown| {
                     connected.set(true);
-                    *lock(&status) = if cooldown == 0 {
+                    *lock(status) = if cooldown == 0 {
                         "已连接中心".into()
                     } else {
                         format!("冷却剩余 {cooldown} 秒")
@@ -1024,7 +1044,7 @@ pub(super) fn join(
         }
         let (delay, reason) = match result {
             Ok(IpOccupied) => {
-                *lock(&status) = IP_OCCUPIED.into();
+                *lock(status) = IP_OCCUPIED.into();
                 level = 0;
                 (occupied_delay(), "ip_occupied")
             }
@@ -1039,18 +1059,18 @@ pub(super) fn join(
                     Fault::Broken => "中心节点协议无效或不兼容",
                     fault => fault.message(),
                 };
-                *lock(&status) = format!("连接中心断开：{reason}；正在等待重连");
+                *lock(status) = format!("连接中心断开：{reason}；正在等待重连");
                 (delay, connection_reason(fault))
             }
         };
         tracing::warn!(event = "sharing_node_reconnect_scheduled", host, port, attempt, %generation, stage = link.stage.get(), reason, ?result, elapsed_ms, retry_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX), "等待重新连接共享中心");
         let end = Instant::now() + delay;
         while active() && Instant::now() < end {
-            thread::sleep(CHECK.min(end.saturating_duration_since(Instant::now())));
+            sleep(CHECK.min(end.saturating_duration_since(Instant::now())));
         }
         if !active() {
             tracing::info!(event = "sharing_node_connection_stopped", host, port, attempt, %generation, stage = "retry_wait", reason = "role_stopped", "本机共享已停止");
         }
     }
-    *lock(&status) = "未共享".into();
+    *lock(status) = "未共享".into();
 }

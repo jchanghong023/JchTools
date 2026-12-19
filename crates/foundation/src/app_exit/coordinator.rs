@@ -1,6 +1,6 @@
 use super::{
-    expected_exe, key, message, pipe_name, verified_process, ExitGuard, ModuleHandler, Phase,
-    MODULES, PAUSED,
+    available_bytes, expected_exe, key, message, pipe_name, verified_process, ExitGuard,
+    ModuleHandler, Phase, MODULES, PAUSED,
 };
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -10,6 +10,7 @@ use std::os::windows::{
     fs::OpenOptionsExt,
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
+use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -18,60 +19,132 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
     Storage::FileSystem::SECURITY_IDENTIFICATION,
-    System::{
-        Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe},
-        Threading::WaitForSingleObject,
-    },
+    System::{Pipes::GetNamedPipeServerProcessId, Threading::WaitForSingleObject},
 };
 
-struct Peer {
-    pid: u32,
-    process: OwnedHandle,
-    pipe: File,
+trait Clock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration);
 }
 
-impl Peer {
-    fn exited(&self) -> bool {
+trait ExitPipe: Read + Write {
+    fn server_pid(&self) -> io::Result<u32>;
+    fn available(&self) -> io::Result<usize>;
+}
+
+trait ProcessSnapshot {
+    fn advance(&mut self, first: bool, entry: &mut PROCESSENTRY32W) -> io::Result<()>;
+}
+
+trait ExitSystem: Clock {
+    type Process;
+    type Pipe: ExitPipe;
+
+    fn snapshot(&self) -> io::Result<impl ProcessSnapshot>;
+    fn verified(&self, pid: u32) -> Result<Self::Process, String>;
+    fn open_pipe(&self, name: &str) -> io::Result<Self::Pipe>;
+    fn exited(&self, process: &Self::Process, timeout_ms: u32) -> bool;
+}
+
+struct Windows;
+
+impl Clock for Windows {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+impl ExitPipe for File {
+    fn server_pid(&self) -> io::Result<u32> {
+        let mut server = 0;
+        // SAFETY: 已连接的管道和有效的输出地址。
+        if unsafe { GetNamedPipeServerProcessId(self.as_raw_handle(), &raw mut server) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(server)
+    }
+
+    fn available(&self) -> io::Result<usize> {
+        available_bytes(self)
+    }
+}
+
+impl ProcessSnapshot for OwnedHandle {
+    fn advance(&mut self, first: bool, entry: &mut PROCESSENTRY32W) -> io::Result<()> {
+        // SAFETY: 输出结构有效，快照句柄在调用期间保持打开。
+        let found = unsafe {
+            if first {
+                Process32FirstW(self.as_raw_handle(), entry)
+            } else {
+                Process32NextW(self.as_raw_handle(), entry)
+            }
+        };
+        if found == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl ExitSystem for Windows {
+    type Process = OwnedHandle;
+    type Pipe = File;
+
+    fn snapshot(&self) -> io::Result<impl ProcessSnapshot> {
+        // SAFETY: 只读进程快照，不获取终止权限。
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: 快照句柄只关闭一次。
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    fn verified(&self, pid: u32) -> Result<Self::Process, String> {
+        verified_process(pid, false)
+    }
+
+    fn open_pipe(&self, name: &str) -> io::Result<Self::Pipe> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name)
+    }
+
+    fn exited(&self, process: &Self::Process, timeout_ms: u32) -> bool {
         // SAFETY: 持有已核验身份且具备同步权限的句柄。
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) == WAIT_OBJECT_0 }
+    }
+}
+
+struct Peer<'a, S: ExitSystem> {
+    pid: u32,
+    process: S::Process,
+    pipe: S::Pipe,
+    system: &'a S,
+}
+
+impl<S: ExitSystem> Peer<'_, S> {
+    fn exited(&self) -> bool {
+        self.system.exited(&self.process, 0)
     }
 
     fn receive(&mut self) -> Result<String, String> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut bytes = Vec::new();
-        let mut buf = [0u8; 1024];
-        loop {
-            let mut available = 0;
-            // SAFETY: 只查询未读字节数，避免等待卡住的界面时无限阻塞。
-            if unsafe {
-                PeekNamedPipe(
-                    self.pipe.as_raw_handle(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &raw mut available,
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                return Err(message(io::Error::last_os_error()));
-            }
-            if available != 0 {
-                let count = self.pipe.read(&mut buf).map_err(message)?;
-                bytes.extend_from_slice(&buf[..count]);
-                if bytes.len() > 8192 || count == 0 {
-                    return Err("退出响应无效".into());
+        receive_with(
+            self.system,
+            self.system.now() + Duration::from_secs(10),
+            |buffer| {
+                if self.pipe.available()? == 0 {
+                    return Ok(None);
                 }
-                if bytes.last() == Some(&b'\n') {
-                    bytes.pop();
-                    return String::from_utf8(bytes).map_err(|_| "退出响应编码无效".into());
-                }
-            } else if Instant::now() >= deadline {
-                return Err("等待退出响应超时".into());
-            } else {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
+                self.pipe.read(buffer).map(Some)
+            },
+        )
     }
 
     fn decide(&mut self, decision: u8) -> Result<(), String> {
@@ -80,100 +153,120 @@ impl Peer {
             .write_all(&[decision])
             .map_err(message)
             .and_then(|()| self.receive());
-        if self.exited() {
-            return Ok(());
-        }
-        let reply = reply?;
-        if reply.as_bytes() != [decision] {
-            return Err(reply.trim_start_matches('E').to_owned());
-        }
-        Ok(())
+        check_decision(decision, reply, self.exited())
     }
 }
 
-fn connect(pid: u32, key: &str) -> Result<Option<Peer>, String> {
-    let name = pipe_name(key, pid);
-    let Ok(process) = verified_process(pid, false) else {
+fn receive_with(
+    clock: &impl Clock,
+    deadline: Instant,
+    mut read_available: impl FnMut(&mut [u8]) -> io::Result<Option<usize>>,
+) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    let mut buf = [0; 1024];
+    loop {
+        if let Some(count) = read_available(&mut buf).map_err(message)? {
+            bytes.extend_from_slice(&buf[..count]);
+            if bytes.len() > 8192 || count == 0 {
+                return Err("退出响应无效".into());
+            }
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+                return String::from_utf8(bytes).map_err(|_| "退出响应编码无效".into());
+            }
+        } else if clock.now() >= deadline {
+            return Err("等待退出响应超时".into());
+        } else {
+            clock.sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn check_decision(decision: u8, reply: Result<String, String>, exited: bool) -> Result<(), String> {
+    if exited {
+        return Ok(());
+    }
+    let reply = reply?;
+    if reply.as_bytes() != [decision] {
+        return Err(reply.trim_start_matches('E').to_owned());
+    }
+    Ok(())
+}
+
+fn connect<'a, S: ExitSystem>(
+    system: &'a S,
+    pid: u32,
+    key: &str,
+) -> Result<Option<Peer<'a, S>>, String> {
+    let Ok(process) = system.verified(pid) else {
         return Ok(None);
     };
-    let until = Instant::now() + Duration::from_secs(1);
+    let name = pipe_name(key, pid);
+    let until = system.now() + Duration::from_secs(1);
     let pipe = loop {
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(&name)
-        {
+        match system.open_pipe(&name) {
             Ok(pipe) => break pipe,
             Err(error)
                 if error.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed())
-                    && Instant::now() < until =>
+                    && system.now() < until =>
             {
-                std::thread::sleep(Duration::from_millis(10));
+                system.sleep(Duration::from_millis(10));
             }
             Err(error) => {
-                // 隔离验证允许同一测试镜像在其他独立状态目录运行。
-                if cfg!(any(test, feature = "test-hooks"))
-                    && error.kind() == io::ErrorKind::NotFound
-                {
-                    return Ok(None);
-                }
-                // SAFETY: 只等待正常退出中的同安装进程，不发送停止请求。
-                if unsafe { WaitForSingleObject(process.as_raw_handle(), 500) } == WAIT_OBJECT_0 {
+                if system.exited(&process, 500) {
                     return Ok(None);
                 }
                 return Err(format!("进程 {pid} 未提供兼容的退出通道：{error}"));
             }
         }
     };
-    let mut server = 0;
-    // SAFETY: 已连接的管道和有效的输出地址。
-    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut server) } == 0
-        || server != pid
-    {
+    if !matches!(pipe.server_pid(), Ok(server) if server == pid) {
         return Err(format!("无法核实进程 {pid} 的退出通道"));
     }
-    Ok(Some(Peer { pid, process, pipe }))
+    Ok(Some(Peer {
+        pid,
+        process,
+        pipe,
+        system,
+    }))
 }
 
-fn participants() -> Result<Vec<Peer>, String> {
-    let key = key()?;
-    let exe = expected_exe(false)?;
+fn participants<'a, S: ExitSystem>(
+    system: &'a S,
+    own_pid: u32,
+    key: &str,
+    exe: &Path,
+) -> Result<Vec<Peer<'a, S>>, String> {
     let name = exe.file_name().ok_or("找不到主程序")?;
-    // SAFETY: 只读进程快照，不获取终止权限。
-    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if raw == INVALID_HANDLE_VALUE {
-        return Err(message(io::Error::last_os_error()));
-    }
-    // SAFETY: 快照句柄只关闭一次。
-    let _snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut snapshot = system.snapshot().map_err(message)?;
     // SAFETY: 此结构仅含整数及固定数组，按 API 要求设置长度。
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = u32::try_from(std::mem::size_of_val(&entry)).map_err(|e| e.to_string())?;
-    // SAFETY: 输出结构有效，快照在循环结束前保持打开。
-    let mut found = unsafe { Process32FirstW(raw, &raw mut entry) };
     let mut peers = Vec::new();
-    while found != 0 {
+    let mut first = true;
+    loop {
+        match snapshot.advance(std::mem::replace(&mut first, false), &mut entry) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) => {
+                return Ok(peers);
+            }
+            Err(error) => return Err(message(error)),
+        }
+        let pid = entry.th32ProcessID;
+        if pid == own_pid {
+            continue;
+        }
         let len = entry
             .szExeFile
             .iter()
             .position(|c| *c == 0)
             .unwrap_or(entry.szExeFile.len());
-        if entry.th32ProcessID != std::process::id()
-            && OsString::from_wide(&entry.szExeFile[..len]).eq_ignore_ascii_case(name)
-        {
-            if let Some(peer) = connect(entry.th32ProcessID, &key)? {
+        if OsString::from_wide(&entry.szExeFile[..len]).eq_ignore_ascii_case(name) {
+            if let Some(peer) = connect(system, pid, key)? {
                 peers.push(peer);
             }
         }
-        // SAFETY: 同一快照及输出缓冲区。
-        found = unsafe { Process32NextW(raw, &raw mut entry) };
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES.cast_signed()) {
-        return Err(message(error));
-    }
-    Ok(peers)
 }
 
 struct LocalPreparation {
@@ -275,18 +368,25 @@ fn require_idle(modules: &LocalPreparation) -> Result<(), String> {
 
 /// 应用内升级保持原有前台交接；这里仅停止统一宿主内已确认空闲的模块。
 pub fn stop_idle_modules(finish: impl FnOnce() -> Result<(), String>) -> Result<ExitGuard, String> {
+    stop_idle_modules_with(&Windows, finish)
+}
+
+fn stop_idle_modules_with(
+    clock: &impl Clock,
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<ExitGuard, String> {
     let mut attempt = ExitAttempt::begin()?;
     let mut modules = LocalPreparation::begin()?;
     require_idle(&modules)?;
     modules.restore = false;
     attempt.committed = true;
     modules.phase(Phase::Stop)?;
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = clock.now() + Duration::from_secs(10);
     while modules.pending() {
-        if Instant::now() >= until {
+        if clock.now() >= until {
             return Err("后台模块尚未退出，请稍后重试".into());
         }
-        std::thread::sleep(Duration::from_millis(30));
+        clock.sleep(Duration::from_millis(30));
     }
     finish()?;
     attempt.finish()
@@ -306,12 +406,29 @@ pub fn coordinate_checked(
     confirm: impl FnOnce(&[String]) -> bool,
     waiting: impl FnOnce(),
 ) -> Result<Option<ExitGuard>, String> {
+    coordinate_with(
+        &Windows,
+        || Ok((std::process::id(), key()?, expected_exe(false)?)),
+        local,
+        confirm,
+        waiting,
+    )
+}
+
+fn coordinate_with(
+    system: &impl ExitSystem,
+    installation: impl FnOnce() -> Result<(u32, String, PathBuf), String>,
+    local: impl FnOnce() -> Result<Vec<String>, String>,
+    confirm: impl FnOnce(&[String]) -> bool,
+    waiting: impl FnOnce(),
+) -> Result<Option<ExitGuard>, String> {
     let mut attempt = ExitAttempt::begin()?;
     let mut modules = LocalPreparation::begin()?;
     let mut local = local()?;
     local.extend(modules.phase(Phase::Prepare)?);
+    let (own_pid, key, exe) = installation()?;
     let mut peers = Vec::new();
-    for mut peer in participants()? {
+    for mut peer in participants(system, own_pid, &key, &exe)? {
         let response = peer.receive();
         if peer.exited() {
             continue;
@@ -357,20 +474,23 @@ pub fn coordinate_checked(
     if !errors.is_empty() {
         return Err(errors.join("；"));
     }
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = system.now() + Duration::from_secs(30);
     loop {
         let peer = peers.iter().find(|peer| !peer.exited());
         if peer.is_none() && !modules.pending() {
             break;
         }
-        if Instant::now() >= deadline {
+        if system.now() >= deadline {
             return Err(peer.map_or_else(
                 || "后台模块仍在收尾，请稍后重试".into(),
                 |peer| format!("进程 {} 仍在收尾，请稍后重试", peer.pid),
             ));
         }
-        std::thread::sleep(Duration::from_millis(30));
+        system.sleep(Duration::from_millis(30));
     }
     tracing::info!("窗口和独立后台已结束");
     attempt.finish().map(Some)
 }
+
+#[cfg(test)]
+mod tests;

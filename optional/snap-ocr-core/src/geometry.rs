@@ -363,4 +363,74 @@ mod tests {
             [(-1.0, 3.0), (8.0, 3.0), (8.0, 9.0), (-1.0, 9.0)]
         );
     }
+
+    #[test]
+    fn fewer_than_three_points_pass_through_and_have_zero_area() {
+        let points = [(1.0, 2.0), (3.0, 4.0)];
+        assert_eq!(ordered_polygon(&points), points);
+        assert_almost_equal(polygon_area(&points), 0.0);
+        assert_almost_equal(polygon_area(&[]), 0.0);
+    }
+
+    #[test]
+    fn dimensions_center_and_bounds_of_axis_quad() {
+        let quad: Quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0)];
+        assert_eq!(quad_bounds(&quad), (0.0, 0.0, 10.0, 5.0));
+        assert_eq!(quad_dimensions(&quad), (10.0, 5.0));
+        assert_eq!(quad_center(&quad), (5.0, 2.5));
+    }
+
+    #[test]
+    fn horizontal_overlap_and_degenerate_ratios() {
+        let first: Quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let second: Quad = [(5.0, 0.0), (15.0, 0.0), (15.0, 10.0), (5.0, 10.0)];
+        assert_almost_equal(horizontal_overlap_ratio(&first, &second), 0.5);
+        let flat: Quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.0), (0.0, 0.0)];
+        let thin: Quad = [(0.0, 0.0), (0.0, 10.0), (0.0, 20.0), (0.0, 30.0)];
+        assert_almost_equal(vertical_overlap_ratio(&flat, &first), 0.0);
+        assert_almost_equal(horizontal_overlap_ratio(&thin, &first), 0.0);
+    }
+
+    #[test]
+    fn convex_intersection_handles_short_and_disjoint_inputs() {
+        let quad: Quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        assert!(convex_intersection(&[(0.0, 0.0), (1.0, 1.0)], &quad).is_empty());
+        let far: Quad = [(100.0, 0.0), (110.0, 0.0), (110.0, 10.0), (100.0, 10.0)];
+        assert!(convex_intersection(&quad, &far).is_empty());
+        assert_almost_equal(intersection_area(&quad, &far), 0.0);
+    }
+
+    #[test]
+    fn line_intersection_parallel_falls_back_to_segment_end() {
+        assert_eq!(
+            line_intersection((0.0, 0.0), (2.0, 0.0), (0.0, 1.0), (2.0, 1.0)),
+            (2.0, 0.0)
+        );
+        assert_eq!(
+            line_intersection((0.0, 0.0), (2.0, 2.0), (0.0, 1.0), (2.0, 1.0)),
+            (1.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn overlap_metrics_zero_area_is_all_zero() {
+        let flat: Quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.0), (0.0, 0.0)];
+        let square: Quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let metrics = overlap_metrics(&flat, &square);
+        assert_almost_equal(metrics.intersection, 0.0);
+        assert_almost_equal(metrics.iou, 0.0);
+        assert_almost_equal(metrics.smaller_ratio, 0.0);
+    }
+
+    #[test]
+    fn bounding_quad_single_and_empty_error() {
+        let quad: Quad = [(2.0, 3.0), (4.0, 3.0), (4.0, 5.0), (2.0, 5.0)];
+        assert_eq!(
+            bounding_quad(&quad),
+            [(2.0, 3.0), (4.0, 3.0), (4.0, 5.0), (2.0, 5.0)]
+        );
+        let error = bounding_quad_of_quads(&[]).unwrap_err();
+        assert_eq!(error, GeometryError::EmptyQuadList);
+        assert!(error.to_string().contains("至少需要一个四边形"));
+    }
 }

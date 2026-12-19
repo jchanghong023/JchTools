@@ -3,7 +3,7 @@ use jchtools_foundation::{logging, proxy_config, system_proxy::SystemProxy};
 use std::{
     os::windows::process::CommandExt as _,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
     time::Instant,
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -36,18 +36,35 @@ impl Value {
     }
 }
 
-pub(super) struct Git {
+pub(super) struct Git<R = fn(&mut Command) -> std::io::Result<Output>> {
     exe: PathBuf,
     home: PathBuf,
+    execute: R,
 }
 
 impl Git {
     pub(super) fn find() -> Result<Self, String> {
-        let exe = jchtools_git_tools::git_tools::find_git().map_err(|error| error.to_string())?;
-        let home = logging::environment_var("USERPROFILE")
+        Self::find_with(
+            || jchtools_git_tools::git_tools::find_git().map_err(|error| error.to_string()),
+            || logging::environment_var("USERPROFILE"),
+        )
+    }
+
+    fn find_with(
+        locate: impl FnOnce() -> Result<PathBuf, String>,
+        profile: impl FnOnce() -> Option<std::ffi::OsString>,
+    ) -> Result<Self, String> {
+        let exe = locate()?;
+        let home = profile()
             .map(PathBuf::from)
             .ok_or_else(|| "找不到当前用户的主目录".to_owned())?;
-        Ok(Self { exe, home })
+        Ok(Self::with_executor(exe, home, Command::output))
+    }
+}
+
+impl<R: Fn(&mut Command) -> std::io::Result<Output>> Git<R> {
+    pub(super) fn with_executor(exe: PathBuf, home: PathBuf, execute: R) -> Self {
+        Self { exe, home, execute }
     }
 
     pub(super) fn global(&self) -> Result<Option<Value>, String> {
@@ -164,7 +181,7 @@ impl Git {
     }
 
     fn run(&self, cwd: &Path, args: &[&str], stage: &'static str) -> Result<String, String> {
-        run_git_local(&self.exe, cwd, args, stage)
+        run_git_local(&self.exe, cwd, args, stage, &self.execute)
     }
 }
 
@@ -195,29 +212,30 @@ fn run_git_local(
     cwd: &Path,
     args: &[&str],
     stage: &'static str,
+    execute: impl FnOnce(&mut Command) -> std::io::Result<Output>,
 ) -> Result<String, String> {
     let request_id = logging::new_operation_id();
     let _span = tracing::info_span!("git_proxy_request", %request_id, attempt = 1, stage).entered();
     let started = Instant::now();
     tracing::info!(event = "git_proxy_command_started", executable = %git.display(), cwd = %cwd.display(), "开始读取或修改 Git 代理配置");
-    let output = Command::new(git)
+    let mut command = Command::new(git);
+    command
         .args(args)
         .current_dir(cwd)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_CONFIG")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|error| {
-            tracing::error!(
-                event = "git_proxy_start_failed",
-                os_error = error.raw_os_error(),
-                elapsed_ms = logging::elapsed_ms(started),
-                "Git 未能启动"
-            );
-            format!("启动 Git 失败：{error}")
-        })?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let output = execute(&mut command).map_err(|error| {
+        tracing::error!(
+            event = "git_proxy_start_failed",
+            os_error = error.raw_os_error(),
+            elapsed_ms = logging::elapsed_ms(started),
+            "Git 未能启动"
+        );
+        format!("启动 Git 失败：{error}")
+    })?;
     let code = output.status.code();
     let missing = code == Some(1) && stage == "config_get";
     let success = output.status.success();
@@ -243,7 +261,7 @@ fn run_git_local(
     String::from_utf8(output.stdout).map_err(|_| "Git 返回了无法识别的文本".to_owned())
 }
 
-fn parse_scoped_value(output: &str) -> Result<Option<Value>, String> {
+pub(super) fn parse_scoped_value(output: &str) -> Result<Option<Value>, String> {
     if output.is_empty() {
         return Ok(None);
     }
@@ -286,29 +304,351 @@ fn remote_scheme(url: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::RefCell, collections::VecDeque, os::windows::process::ExitStatusExt};
 
-    // PM-05：缺失的配置不是失败，多值导致的写入失败也不能当成成功。
+    fn output(code: u32, stdout: impl Into<Vec<u8>>) -> std::io::Result<Output> {
+        Ok(Output {
+            status: std::process::ExitStatus::from_raw(code),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+
+    type Step<'a> = (&'a [&'a str], std::io::Result<Output>);
+
+    fn scripted_git<'a>(
+        home: &Path,
+        steps: impl IntoIterator<Item = Step<'a>>,
+    ) -> Git<impl Fn(&mut Command) -> std::io::Result<Output> + 'a> {
+        let steps = RefCell::new(steps.into_iter().collect::<VecDeque<_>>());
+        Git {
+            exe: PathBuf::from("git.exe"),
+            home: home.into(),
+            execute: move |command: &mut Command| {
+                let (expected, result) = steps.borrow_mut().pop_front().expect("不应执行额外操作");
+                assert!(command
+                    .get_args()
+                    .eq(expected.iter().copied().map(std::ffi::OsStr::new)));
+                result
+            },
+        }
+    }
+
+    const GLOBAL: &[&str] = &[
+        "config",
+        "--global",
+        "--includes",
+        "--show-origin",
+        "--show-scope",
+        "--get",
+        "http.proxy",
+    ];
+    const DIRECT_GLOBAL: &[&str] = &[
+        "config",
+        "--global",
+        "--no-includes",
+        "--show-origin",
+        "--show-scope",
+        "--get",
+        "http.proxy",
+    ];
+    const UNSET_GLOBAL: &[&str] = &["config", "--global", "--unset-all", "http.proxy"];
+    const ROOT: &[&str] = &["rev-parse", "--git-dir"];
+    const ORIGIN: &[&str] = &["remote", "get-url", "origin"];
+    const GET_REMOTE: &[&str] = &[
+        "config",
+        "--show-origin",
+        "--show-scope",
+        "--get",
+        "remote.origin.proxy",
+    ];
+
     #[test]
-    fn proxy_git_distinguishes_missing_and_duplicate_values() {
-        let git = jchtools_git_tools::git_tools::find_git().expect("应安装系统 Git");
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("gitconfig");
-        let config = config.to_str().unwrap();
-        std::fs::write(config, "[http]\n\tproxy = first:80\n\tproxy = second:80\n").unwrap();
-        let missing = run_git_local(
-            &git,
-            dir.path(),
-            &["config", "--file", config, "--get", "http.notpresent"],
-            "config_get",
+    fn saved_proxy_reports_include_override_instead_of_claiming_success() {
+        let set: &[&str] = &[
+            "config",
+            "--global",
+            "--replace-all",
+            "http.proxy",
+            "localhost:8080",
+        ];
+        let overridden = b"global\tfile:included.cfg\tlocalhost:9090\r\n";
+        let git = scripted_git(
+            Path::new("unused"),
+            [
+                (GLOBAL, output(0, overridden.as_slice())),
+                (set, output(0, [])),
+                (GLOBAL, output(0, overridden.as_slice())),
+            ],
         );
-        let duplicate = run_git_local(
-            &git,
-            dir.path(),
-            &["config", "--file", config, "--unset", "http.proxy"],
-            "config_unset",
+        assert!(git
+            .save(" localhost:8080 ")
+            .unwrap_err()
+            .contains("包含文件覆盖"));
+
+        let git = scripted_git(
+            Path::new("unused"),
+            [
+                (GLOBAL, output(1, [])),
+                (set, output(0, [])),
+                (
+                    GLOBAL,
+                    output(0, b"global\tfile:.gitconfig\tlocalhost:8080\n".as_slice()),
+                ),
+            ],
         );
-        assert!(matches!(missing, Ok(text) if text.is_empty()));
-        assert!(duplicate.is_err(), "Git 未清除多值时不能报告成功");
+        assert_eq!(git.save(" localhost:8080 "), Ok(()));
+    }
+
+    #[test]
+    fn reset_only_removes_direct_global_configuration() {
+        let direct = b"global\tfile:.gitconfig\tlocalhost:8080\n";
+        let git = scripted_git(
+            Path::new("unused"),
+            [
+                (GLOBAL, output(0, direct.as_slice())),
+                (DIRECT_GLOBAL, output(0, direct.as_slice())),
+                (UNSET_GLOBAL, output(0, [])),
+                (GLOBAL, output(1, [])),
+            ],
+        );
+        assert_eq!(git.save(" "), Ok(()));
+
+        let included = b"global\tfile:included.cfg\tlocalhost:9090\n";
+        let git = scripted_git(
+            Path::new("unused"),
+            [
+                (GLOBAL, output(0, included.as_slice())),
+                (DIRECT_GLOBAL, output(1, [])),
+                (GLOBAL, output(0, included.as_slice())),
+            ],
+        );
+        assert!(git.save("").unwrap_err().contains("包含文件覆盖"));
+    }
+
+    #[test]
+    fn invalid_input_and_failed_reads_do_not_modify_global_configuration() {
+        let git = scripted_git(Path::new("unused"), []);
+        assert!(git
+            .save("http://host:invalid")
+            .unwrap_err()
+            .contains("代理地址不正确"));
+
+        let git = scripted_git(Path::new("unused"), [(GLOBAL, output(2, []))]);
+        assert!(git.save("localhost:8080").unwrap_err().contains("退出码 2"));
+        let git = scripted_git(Path::new("unused"), [(GLOBAL, output(0, [0xff]))]);
+        assert!(git.global().unwrap_err().contains("无法识别的文本"));
+        let git = scripted_git(
+            Path::new("unused"),
+            [(GLOBAL, Err(std::io::ErrorKind::NotFound.into()))],
+        );
+        assert!(git.global().unwrap_err().contains("启动 Git 失败"));
+    }
+
+    #[test]
+    fn repository_prefers_explicit_remote_policy_then_matching_url() {
+        let home = tempfile::tempdir().unwrap();
+        let url = "https://example.invalid/repo";
+        let url_match: &[&str] = &[
+            "config",
+            "--show-origin",
+            "--show-scope",
+            "--get-urlmatch",
+            "http.proxy",
+            url,
+        ];
+        let git = scripted_git(
+            home.path(),
+            [
+                (ROOT, output(0, ".git\n")),
+                (ORIGIN, output(0, url)),
+                (GET_REMOTE, output(0, "local\tfile:.git/config\t\n")),
+            ],
+        );
+        let result = git.repo_result(home.path()).unwrap();
+        assert!(result.contains("显式空值：不使用代理"));
+        assert!(result.contains("仓库本地"));
+
+        let git = scripted_git(
+            home.path(),
+            [
+                (ROOT, output(0, ".git\n")),
+                (ORIGIN, output(0, url)),
+                (GET_REMOTE, output(1, [])),
+                (
+                    url_match,
+                    output(0, "worktree\tfile:config.worktree\tlocalhost:8080\n"),
+                ),
+            ],
+        );
+        let result = git.repo_result(home.path()).unwrap();
+        assert!(result.contains("localhost:8080（工作区 file:config.worktree）"));
+
+        let git = scripted_git(
+            home.path(),
+            [
+                (ROOT, output(0, ".git\n")),
+                (ORIGIN, output(0, url)),
+                (GET_REMOTE, output(1, [])),
+                (url_match, output(1, [])),
+            ],
+        );
+        assert!(git
+            .repo_result(home.path())
+            .unwrap()
+            .contains("由命令行环境变量决定"));
+    }
+
+    #[test]
+    fn absent_origin_reports_generic_policy_but_non_http_origins_ignore_it() {
+        let home = tempfile::tempdir().unwrap();
+        let common: &[&str] = &[
+            "config",
+            "--show-origin",
+            "--show-scope",
+            "--get",
+            "http.proxy",
+        ];
+        let git = scripted_git(
+            home.path(),
+            [
+                (ROOT, output(0, ".git\n")),
+                (ORIGIN, output(2, [])),
+                (
+                    common,
+                    output(0, "system\tfile:system.cfg\tlocalhost:8080\n"),
+                ),
+            ],
+        );
+        let result = git.repo_result(home.path()).unwrap();
+        assert!(result.contains("未读取到远程 origin"));
+        assert!(result.contains("localhost:8080（系统 file:system.cfg）"));
+
+        for (url, expected) in [
+            ("git@example.invalid:repo", "HTTP 代理配置对 SSH 不生效"),
+            ("file:///repo", "不按 HTTP(S) 代理配置判断"),
+        ] {
+            let git = scripted_git(
+                home.path(),
+                [(ROOT, output(0, ".git\n")), (ORIGIN, output(0, url))],
+            );
+            assert!(git.repo_result(home.path()).unwrap().contains(expected));
+        }
+
+        let git = scripted_git(home.path(), []);
+        assert!(git
+            .repo_result(&home.path().join("missing"))
+            .unwrap_err()
+            .contains("路径不存在或不是文件夹"));
+    }
+
+    #[test]
+    fn git_audit_distinguishes_include_override_from_a_failed_command() {
+        let set: &[&str] = &[
+            "config",
+            "--global",
+            "--replace-all",
+            "http.proxy",
+            "localhost:8080",
+        ];
+        let override_value = "global\tfile:included.cfg\tproxy:9090\n";
+        let git = scripted_git(
+            Path::new("unused"),
+            [
+                (
+                    GLOBAL,
+                    output(
+                        0,
+                        "global\tfile:included.cfg\thttp://test:cfg-password@proxy:9090\n",
+                    ),
+                ),
+                (set, output(0, [])),
+                (GLOBAL, output(0, override_value)),
+            ],
+        );
+        let (result, events) = super::super::audit::capture(|| git.save("localhost:8080"));
+        assert!(result.unwrap_err().contains("包含文件覆盖"));
+        let verified = events
+            .iter()
+            .find(|fields| fields.get("event") == Some("git_proxy_save_verified"))
+            .unwrap();
+        assert_eq!(verified.get("matched"), Some("false"));
+        assert!(verified
+            .get("effective_source")
+            .unwrap()
+            .contains("included.cfg"));
+        assert!(verified
+            .get("effective_endpoint")
+            .unwrap()
+            .contains("http://proxy:9090"));
+        assert!(!events
+            .iter()
+            .any(|fields| fields.contains_value("cfg-password")));
+
+        let git = scripted_git(
+            Path::new("unused"),
+            [(GLOBAL, Err(std::io::ErrorKind::PermissionDenied.into()))],
+        );
+        let (result, events) = super::super::audit::capture(|| git.save("localhost:8080"));
+        assert!(result.unwrap_err().contains("启动 Git 失败"));
+        assert!(events
+            .iter()
+            .any(|fields| fields.get("event") == Some("git_proxy_start_failed")));
+        assert!(!events
+            .iter()
+            .any(|fields| fields.get("event") == Some("git_proxy_save_verified")));
+    }
+
+    #[test]
+    fn repository_shows_command_scoped_override_and_unknown_config_scope() {
+        let root = tempfile::tempdir().unwrap();
+        for (scope, label) in [("command", "命令行临时"), ("new-scope", "未知来源")] {
+            let git = scripted_git(
+                root.path(),
+                [
+                    (ROOT, output(0, ".git\n")),
+                    (ORIGIN, output(0, "https://repo.invalid/project\n")),
+                    (
+                        GET_REMOTE,
+                        output(0, format!("{scope}\tcommand line:\tlocalhost:8888\n")),
+                    ),
+                ],
+            );
+            assert!(git
+                .repo_result(root.path())
+                .unwrap()
+                .contains(&format!("localhost:8888（{label} command line:）")));
+        }
+    }
+
+    #[test]
+    fn git_discovery_explains_missing_executable_and_user_profile() {
+        let no_git = Git::find_with(
+            || Err("未找到 Git".into()),
+            || panic!("Git 不可用时无需读取主目录"),
+        );
+        assert_eq!(no_git.err().as_deref(), Some("未找到 Git"));
+        let no_profile = Git::find_with(|| Ok("synthetic-git.exe".into()), || None);
+        assert_eq!(no_profile.err().as_deref(), Some("找不到当前用户的主目录"));
+    }
+
+    #[test]
+    fn denied_git_write_is_not_reported_as_verified() {
+        let set: &[&str] = &[
+            "config",
+            "--global",
+            "--replace-all",
+            "http.proxy",
+            "localhost:8080",
+        ];
+        let git = scripted_git(
+            Path::new("unused"),
+            [(GLOBAL, output(1, [])), (set, output(1, []))],
+        );
+        assert!(git
+            .save("localhost:8080")
+            .unwrap_err()
+            .contains("config_set 未完成"));
     }
 
     // PM-05：Git 只有一个通用键，不能把两个不同端点报告为可同步。
@@ -342,5 +682,39 @@ mod tests {
         assert!(value.shown().contains("仓库本地 file:.git/config"));
         assert_eq!(remote_scheme("ssh+git://server/repo"), "SSH");
         assert_eq!(remote_scheme("git://server/repo"), "Git 协议");
+    }
+
+    #[test]
+    fn proxy_git_parsing_rejects_malformed_scoped_values() {
+        assert!(parse_scoped_value("only-one-field").is_err());
+        assert!(parse_scoped_value("scope\tonly-origin").is_err());
+        assert!(parse_scoped_value("").unwrap().is_none());
+        let scoped = parse_scoped_value("global\tC:/cfg\tlocalhost:8010\n").unwrap();
+        assert_eq!(
+            scoped.as_ref().map(|value| value.text.as_str()),
+            Some("localhost:8010")
+        );
+    }
+
+    #[test]
+    fn proxy_git_remote_scheme_and_shown_defaults() {
+        assert_eq!(remote_scheme("https://server/repo"), "HTTPS");
+        assert_eq!(remote_scheme("HTTP://server/repo"), "HTTP");
+        assert_eq!(remote_scheme("file:///repo"), "文件");
+        assert_eq!(remote_scheme("unknown://server/repo"), "其他协议");
+        assert_eq!(remote_scheme("git@host:repo.git"), "SSH");
+        assert_eq!(remote_scheme("C:\\repo"), "本地路径");
+        assert_eq!(remote_scheme("/repo/path"), "本地路径");
+        assert_eq!(shown(None), "未配置");
+    }
+
+    #[test]
+    fn proxy_git_normalized_requires_a_valid_endpoint() {
+        assert_eq!(
+            normalized("http://127.0.0.1:8080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert!(normalized("").is_none());
+        assert!(normalized("not a host").is_none());
     }
 }

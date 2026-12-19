@@ -93,6 +93,15 @@ impl<'a> Download<'a> {
         timeout: Duration,
         user_agent: &str,
     ) -> Result<LatencyProbe<'a>, ProbeFailure> {
+        self.latency_probe_with(timeout, user_agent, agent)
+    }
+
+    fn latency_probe_with(
+        &self,
+        timeout: Duration,
+        user_agent: &str,
+        make_agent: impl FnOnce(ureq::config::Config, bool) -> Agent,
+    ) -> Result<LatencyProbe<'a>, ProbeFailure> {
         let config = self
             .config(
                 Agent::config_builder()
@@ -108,7 +117,7 @@ impl<'a> Download<'a> {
                 detail: "无法解析 Windows 系统代理".into(),
             })?;
         Ok(LatencyProbe {
-            agent: agent(config, false),
+            agent: make_agent(config, false),
             url: self.url,
             via_proxy: self.endpoint.is_some(),
             cancelled: AtomicBool::new(false),
@@ -134,6 +143,16 @@ impl<'a> Download<'a> {
         request_id: &str,
         ensure_running: impl Fn() -> Result<(), String>,
     ) -> Result<ureq::http::Response<ureq::Body>, String> {
+        self.get_with(settings, request_id, ensure_running, agent)
+    }
+
+    fn get_with(
+        &mut self,
+        settings: impl Fn() -> Settings,
+        request_id: &str,
+        ensure_running: impl Fn() -> Result<(), String>,
+        make_agent: impl Fn(ureq::config::Config, bool) -> Agent,
+    ) -> Result<ureq::http::Response<ureq::Body>, String> {
         let mut first = None;
         loop {
             ensure_running()?;
@@ -152,7 +171,7 @@ impl<'a> Download<'a> {
                 per_read_timeout = ?config.timeout_per_read(), per_write_timeout = ?config.timeout_per_write())
             .entered();
             tracing::info!(event = "download_request_started", "下载请求开始");
-            let result = agent(config, true).get(self.url).call();
+            let result = make_agent(config, true).get(self.url).call();
             let elapsed_ms = crate::logging::elapsed_ms(started);
             match result {
                 Ok(response) => {
@@ -219,17 +238,29 @@ impl LatencyProbe<'_> {
 
     /// 以完整响应头到达计时，不下载正文；HTTP 状态码不视为网络错误。
     pub fn head(&self) -> Result<(u16, Duration), ProbeFailure> {
+        self.head_with(|| {
+            self.agent
+                .head(self.url)
+                .call()
+                .map(|response| response.status().as_u16())
+        })
+    }
+
+    fn head_with(
+        &self,
+        request_head: impl FnOnce() -> Result<u16, Error>,
+    ) -> Result<(u16, Duration), ProbeFailure> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(ProbeFailure::cancelled());
         }
         let started = Instant::now();
-        let response = self.agent.head(self.url).call();
+        let response = request_head();
         let elapsed = started.elapsed();
         if self.cancelled.load(Ordering::Acquire) {
             return Err(ProbeFailure::cancelled());
         }
         response
-            .map(|response| (response.status().as_u16(), elapsed))
+            .map(|status| (status, elapsed))
             .map_err(|error| ProbeFailure {
                 kind: probe_failure_kind(&error, self.via_proxy),
                 detail: failure_reason(&error),
@@ -342,39 +373,7 @@ fn agent(config: ureq::config::Config, retry_proxy_tunnel: bool) -> Agent {
         retry_proxy_tunnel,
     }
     .chain(HandshakeStage(RustlsConnector::default()));
-    #[cfg(feature = "realtest")]
-    let resolver = ObservedResolver(DefaultResolver::default());
-    #[cfg(not(feature = "realtest"))]
-    let resolver = DefaultResolver::default();
-    Agent::with_parts(config, connector, resolver)
-}
-
-#[cfg(feature = "realtest")]
-#[derive(Debug)]
-struct ObservedResolver(DefaultResolver);
-
-#[cfg(feature = "realtest")]
-impl ureq::unversioned::resolver::Resolver for ObservedResolver {
-    fn resolve(
-        &self,
-        uri: &ureq::http::Uri,
-        config: &ureq::config::Config,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, Error> {
-        let result = self.0.resolve(uri, config, timeout);
-        tracing::debug!(
-            event = "download_dns_finished",
-            success = result.is_ok(),
-            literal = uri.host().is_some_and(|host| {
-                host.trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok()
-            }),
-            proxy_endpoint = config.proxy().is_some_and(|proxy| proxy.uri() == uri),
-            "系统解析阶段结束"
-        );
-        result
-    }
+    Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
 #[derive(Debug)]
@@ -420,10 +419,10 @@ impl std::error::Error for ConnectionFailure {
 
 // 在实际握手处标记超时，不能仅按 Timeout::Connect 判断是否允许直连。
 #[derive(Debug)]
-struct HandshakeStage(RustlsConnector);
+struct HandshakeStage<C>(C);
 
-impl<T: Transport> Connector<T> for HandshakeStage {
-    type Out = <RustlsConnector as Connector<T>>::Out;
+impl<T: Transport, C: Connector<T>> Connector<T> for HandshakeStage<C> {
+    type Out = C::Out;
 
     fn connect(
         &self,
@@ -617,60 +616,6 @@ fn tls_reason(error: &rustls::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        io::{self, BufRead, BufReader, Write},
-        net::TcpListener,
-        thread,
-    };
-
-    // PM-07：本地代理返回 502 时，测速在第一次 CONNECT 结束，不消耗重连预算。
-    #[test]
-    fn proxy_latency_stops_after_first_connect_refusal() -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        listener.set_nonblocking(true)?;
-        let endpoint = format!("https={}", listener.local_addr()?);
-        let proxy =
-            crate::system_proxy::SystemProxy::from_registry_values(1, Some(&endpoint), None);
-        let download = Download::new("https://example.invalid/", &proxy);
-        assert!(download.endpoint().is_some());
-        let budget = Duration::from_secs(2);
-        let fixture = thread::spawn(move || -> io::Result<TcpListener> {
-            let deadline = Instant::now() + budget;
-            let (mut stream, _) = loop {
-                match listener.accept() {
-                    Err(error)
-                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    result => break result?,
-                }
-            };
-            stream.set_read_timeout(Some(budget))?;
-            let mut request = BufReader::new(&stream);
-            let mut line = String::new();
-            while request.read_line(&mut line)? != 0 && line != "\r\n" {
-                line.clear();
-            }
-            stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")?;
-            Ok(listener)
-        });
-        let Ok(probe) = download.latency_probe(budget, "JchTools-Test") else {
-            panic!("本地测速客户端配置失败");
-        };
-        let result = probe.head();
-        let Ok(listener) = fixture.join() else {
-            panic!("本地代理夹具异常退出");
-        };
-        let listener = listener?;
-        let Err(failure) = result else {
-            panic!("CONNECT 拒绝不能视为收到目标响应");
-        };
-        assert_eq!(failure.kind, ProbeFailureKind::ProxyConnection);
-        assert!(failure.detail.contains("502"));
-        assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
-        Ok(())
-    }
-}
+mod tests;
+#[cfg(test)]
+mod tests_transport;

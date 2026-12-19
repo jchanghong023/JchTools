@@ -1,9 +1,12 @@
 //! MD 整理与 Git 工具的运行流程与回调接线（自 gui.rs 拆分）。
+use super::convert::pick_tool_directory;
+use super::task_flow::reset_task_run;
 use super::{
-    begin_task_run, git_tools, md_tools, normalize_output_name, parse_size_bytes, pick_directory,
-    show_error, AppWindow, Arc, ComponentHandle, Control, Event, EventSender, GitShared, Instant,
-    MdPending, Ordering, Path, PathBuf, Rc, RefCell, Result, RuntimeMode, State, BACKOFF_UNIT,
+    git_tools, md_tools, normalize_output_name, parse_size_bytes, AppWindow, Arc, ComponentHandle,
+    Control, Event, EventSender, GitShared, Instant, MdPending, Ordering, Path, PathBuf, Rc,
+    RefCell, Result, RuntimeMode, SharedString, State, BACKOFF_UNIT,
 };
+use std::thread::{self, JoinHandle};
 
 /// MD 合并任务的公共运行段：扫描（排除输出自身）→（按 overwrite）合并（M-02~M-07）。
 /// 供首次启动（overwrite=false）与覆盖确认后的重跑共用；文件集合在执行时重新扫描。
@@ -11,16 +14,15 @@ use super::{
 /// FileCompleted 更新分母与完成计数（U-03/U-12：完成计数只由 FileCompleted 驱动，
 /// 单文件任务开局不得显示 1/1）。两处的计数口径只有这一份实现。
 fn md_progress_sink<'a>(
-    control: &'a Arc<Control>,
-    out: &'a EventSender,
+    control: &'a Control,
+    emit: &'a dyn Fn(Event),
     status_text: impl Fn(usize, usize) -> String + 'a,
 ) -> impl Fn(md_tools::MdProgress) -> anyhow::Result<()> + 'a {
-    let out = out.clone();
     move |event| {
         match event {
             md_tools::MdProgress::FileStarted(index, total) => {
                 control.set_planned(u64::try_from(total).unwrap_or(0));
-                let _ = out.send(Event::Status(status_text(index, total)));
+                emit(Event::Status(status_text(index, total)));
             }
             md_tools::MdProgress::FileCompleted(done, total) => {
                 control.set_planned(u64::try_from(total).unwrap_or(0));
@@ -33,17 +35,17 @@ fn md_progress_sink<'a>(
     }
 }
 
-pub(super) fn md_merge_run(
+fn md_merge_run(
     root: &Path,
     recursive: bool,
     output: &Path,
     overwrite: bool,
-    control: &Arc<Control>,
-    out: &EventSender,
+    control: &Control,
+    emit: &dyn Fn(Event),
 ) -> Result<String, String> {
     let entries = md_tools::scan_markdown(root, recursive, Some(output), control)
         .map_err(|error| format!("{error:#}"))?;
-    let _ = out.send(Event::Log(format!(
+    emit(Event::Log(format!(
         "扫描完成：找到 {} 个 .md 文件（{}），输出：{}",
         entries.len(),
         if recursive { "递归" } else { "不递归" },
@@ -67,7 +69,7 @@ pub(super) fn md_merge_run(
         output,
         overwrite,
         control,
-        &md_progress_sink(control, out, |index, total| {
+        &md_progress_sink(control, emit, |index, total| {
             format!("合并中：{index} / {total} 个文件")
         }),
     )
@@ -81,13 +83,13 @@ pub(super) fn md_merge_run(
 
 /// MD 拆分任务的公共运行段：规划（UTF-8 安全边界）→ 冲突检测 →（按 overwrite）写出
 /// （M-08~M-11）。供首次启动与覆盖确认后的重跑共用。
-pub(super) fn md_split_run(
+fn md_split_run(
     input: &Path,
     limit: u64,
     out_dir: &Path,
     overwrite: bool,
-    control: &Arc<Control>,
-    out: &EventSender,
+    control: &Control,
+    emit: &dyn Fn(Event),
 ) -> Result<String, String> {
     let plan =
         md_tools::plan_splits(input, limit, control).map_err(|error| format!("{error:#}"))?;
@@ -132,7 +134,7 @@ pub(super) fn md_split_run(
         out_dir,
         overwrite,
         control,
-        &md_progress_sink(control, out, |index, total| {
+        &md_progress_sink(control, emit, |index, total| {
             format!("拆分中：{index} / {total} 片")
         }),
     )
@@ -147,191 +149,251 @@ pub(super) fn md_split_run(
 
 /// 后台线程统一收尾：Err 前缀 MD_CONFLICT 表示需要覆盖确认（M-07/M-11），
 /// 由事件泵转为确认框；其余 Err 按失败收尾。
-fn spawn_md_worker(
-    out: EventSender,
-    body: impl FnOnce() -> Result<String, String> + Send + 'static,
-) {
+fn spawn_md_worker(job: MdJob, publish: impl Fn(Event) -> bool + Send + 'static) -> JoinHandle<()> {
     let parent = tracing::Span::current();
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let _parent = parent.enter();
-        let span = jchtools_foundation::logging::operation_span("gui_worker", "md_task");
-        let _entered = span.enter();
-        let started = Instant::now();
-        tracing::debug!(
-            component = "gui_worker",
-            event = "gui_md_worker_started",
-            "MD 后台任务开始"
-        );
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
-            .unwrap_or_else(|_| Err("MD 整理后台操作意外退出；未完成的输出请手动检查".to_string()));
-        let event = match result {
-            Ok(text) => Event::MdDone(text),
-            Err(text) if text.starts_with("MD_CONFLICT ") => {
-                Event::MdNeedsConfirm(text.trim_start_matches("MD_CONFLICT ").to_string())
-            }
-            Err(text) => Event::Failed(text),
-        };
-        match &event {
-            Event::Failed(_) => tracing::error!(
-                component = "gui_worker",
-                event = "gui_worker_failed",
-                operation = "md_task",
-                stage = "task",
-                error_type = "worker_result",
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-                "MD 后台任务失败"
-            ),
-            Event::MdNeedsConfirm(_) => tracing::debug!(
-                component = "gui_worker",
-                event = "gui_md_worker_completed",
-                outcome = "confirmation_required",
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-                "MD 后台任务等待覆盖确认"
-            ),
-            _ => tracing::debug!(
-                component = "gui_worker",
-                event = "gui_md_worker_completed",
-                outcome = "completed",
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-                "MD 后台任务结果已生成"
-            ),
-        }
-        if out.send(event).is_err() {
-            tracing::warn!(
-                component = "gui_worker",
-                event = "gui_worker_delivery_failed",
-                operation = "md_task",
-                stage = "event_send",
-                error_type = "gui_closed",
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-                "MD 后台结果无法投递到已关闭界面"
-            );
-        }
-    });
+        job.run(publish);
+    })
 }
 
-/// 启动 MD 合并任务（M-02~M-07）：纯参数校验后转后台扫描与合并。
-fn start_md_merge(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if super::exit_paused() || ui.get_busy() {
-        return;
+fn submit_md(out: &EventSender, job: MdJob) {
+    let out = out.clone();
+    let _ = spawn_md_worker(job, move |event| out.send(event).is_ok());
+}
+
+struct MdJob {
+    pending: MdPending,
+    overwrite: bool,
+    control: Arc<Control>,
+}
+
+impl MdJob {
+    fn run(self, publish: impl Fn(Event) -> bool) {
+        execute_md_worker(
+            || {
+                run_md_pending(&self.pending, self.overwrite, &self.control, &|event| {
+                    publish(event);
+                })
+            },
+            &publish,
+        );
     }
-    let root = PathBuf::from(ui.get_md_input_dir().to_string());
-    if root.as_os_str().is_empty() {
-        show_error(ui, "请先选择或输入要合并的目录");
-        return;
+}
+
+fn run_md_pending(
+    pending: &MdPending,
+    overwrite: bool,
+    control: &Control,
+    emit: &dyn Fn(Event),
+) -> Result<String, String> {
+    match pending {
+        MdPending::Merge {
+            root,
+            recursive,
+            output,
+        } => {
+            if !overwrite && control.is_cancelled() {
+                return Ok("MD 合并已取消；未写入输出".into());
+            }
+            md_merge_run(root, *recursive, output, overwrite, control, emit)
+        }
+        MdPending::Split {
+            input,
+            limit,
+            out_dir,
+        } => {
+            if !overwrite && control.is_cancelled() {
+                return Ok("MD 拆分已取消；未写入输出".into());
+            }
+            md_split_run(input, *limit, out_dir, overwrite, control, emit)
+        }
     }
-    let name = match normalize_output_name(ui.get_md_output_name().as_str()) {
-        Ok(name) => name,
+}
+
+fn execute_md_worker(
+    body: impl FnOnce() -> Result<String, String>,
+    send: impl FnOnce(Event) -> bool,
+) {
+    let span = jchtools_foundation::logging::operation_span("gui_worker", "md_task");
+    let _entered = span.enter();
+    let started = Instant::now();
+    tracing::debug!(
+        component = "gui_worker",
+        event = "gui_md_worker_started",
+        "MD 后台任务开始"
+    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+        .unwrap_or_else(|_| Err("MD 整理后台操作意外退出；未完成的输出请手动检查".to_string()));
+    let event = match result {
+        Ok(text) => Event::MdDone(text),
+        Err(text) if text.starts_with("MD_CONFLICT ") => {
+            Event::MdNeedsConfirm(text.trim_start_matches("MD_CONFLICT ").to_string())
+        }
+        Err(text) => Event::Failed(text),
+    };
+    match &event {
+        Event::Failed(_) => tracing::error!(
+            component = "gui_worker",
+            event = "gui_worker_failed",
+            operation = "md_task",
+            stage = "task",
+            error_type = "worker_result",
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "MD 后台任务失败"
+        ),
+        Event::MdNeedsConfirm(_) => tracing::debug!(
+            component = "gui_worker",
+            event = "gui_md_worker_completed",
+            outcome = "confirmation_required",
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "MD 后台任务等待覆盖确认"
+        ),
+        _ => tracing::debug!(
+            component = "gui_worker",
+            event = "gui_md_worker_completed",
+            outcome = "completed",
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "MD 后台任务结果已生成"
+        ),
+    }
+    if !send(event) {
+        tracing::warn!(
+            component = "gui_worker",
+            event = "gui_worker_delivery_failed",
+            operation = "md_task",
+            stage = "event_send",
+            error_type = "gui_closed",
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "MD 后台结果无法投递到已关闭界面"
+        );
+    }
+}
+
+fn merge_input(
+    root: &str,
+    name: &str,
+    out_dir: &str,
+    recursive: bool,
+) -> Result<MdPending, String> {
+    if root.is_empty() {
+        return Err("请先选择或输入要合并的目录".into());
+    }
+    let name = normalize_output_name(name)?;
+    if out_dir.is_empty() {
+        return Err("请填写输出目录（可用「选择目录…」指定）".into());
+    }
+    Ok(MdPending::Merge {
+        root: PathBuf::from(root),
+        recursive,
+        output: Path::new(out_dir).join(name),
+    })
+}
+
+fn reset_task_view(ui: &AppWindow, state: &RefCell<State>, runtime: RuntimeMode) -> Arc<Control> {
+    let control = reset_task_run(&mut state.borrow_mut(), runtime);
+    ui.set_busy(true);
+    ui.set_paused(false);
+    ui.set_error_text("".into());
+    ui.set_log_text("".into());
+    control
+}
+
+fn start_md(
+    ui: &AppWindow,
+    state: &RefCell<State>,
+    exit_paused: bool,
+    split: bool,
+) -> Option<MdJob> {
+    if exit_paused || ui.get_busy() {
+        return None;
+    }
+    let pending = if split {
+        split_input(
+            ui.get_md_split_file().as_str(),
+            ui.get_md_split_size().as_str(),
+            ui.get_md_split_unit(),
+            ui.get_md_split_dir().as_str(),
+        )
+        .map(|(input, limit, out_dir)| MdPending::Split {
+            input,
+            limit,
+            out_dir,
+        })
+    } else {
+        merge_input(
+            ui.get_md_input_dir().as_str(),
+            ui.get_md_output_name().as_str(),
+            ui.get_md_output_dir().as_str(),
+            ui.get_md_recursive(),
+        )
+    };
+    let pending = match pending {
+        Ok(pending) => pending,
         Err(text) => {
-            show_error(ui, text);
-            return;
+            ui.set_error_text(text.into());
+            return None;
         }
     };
-    let out_dir = PathBuf::from(ui.get_md_output_dir().to_string());
-    if out_dir.as_os_str().is_empty() {
-        show_error(ui, "请填写输出目录（可用「选择目录…」指定）");
-        return;
-    }
-    let recursive = ui.get_md_recursive();
-    let output = out_dir.join(&name);
-    let control = begin_task_run(ui, state, RuntimeMode::Md);
-    {
-        let mut s = state.borrow_mut();
-        s.md_pending = Some(MdPending::Merge {
-            root: root.clone(),
-            recursive,
-            output: output.clone(),
-        });
-    }
+    let control = reset_task_view(ui, state, RuntimeMode::Md);
+    state.borrow_mut().md_pending = Some(pending.clone());
     ui.set_progress(-1.0);
     ui.set_progress_note("".into());
-    ui.set_status("正在扫描并合并 Markdown 文件；原文件不会被改动".into());
-    let worker_out = out.clone();
-    #[cfg(test)]
-    let path_preflight = state.borrow().review_remediation.path_preflight.clone();
-    spawn_md_worker(worker_out.clone(), move || {
-        #[cfg(test)]
-        if let Some(probe) = path_preflight {
-            probe();
+    ui.set_status(match &pending {
+        MdPending::Merge { .. } => "正在扫描并合并 Markdown 文件；原文件不会被改动".into(),
+        MdPending::Split { limit, .. } => {
+            format!("正在规划拆分边界（单文件上限 {limit} 字节）").into()
         }
-        if control.is_cancelled() {
-            return Ok("MD 合并已取消；未写入输出".into());
-        }
-        md_merge_run(&root, recursive, &output, false, &control, &worker_out)
     });
+    Some(MdJob {
+        pending,
+        overwrite: false,
+        control,
+    })
 }
 
-/// 启动 MD 拆分任务（M-08~M-11）。
-fn start_md_split(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if super::exit_paused() || ui.get_busy() {
-        return;
+fn split_input(
+    input: &str,
+    size: &str,
+    unit: i32,
+    out_dir: &str,
+) -> Result<(PathBuf, u64, PathBuf), String> {
+    if input.is_empty() {
+        return Err("请先选择要拆分的 .md 文件".into());
     }
-    let input = PathBuf::from(ui.get_md_split_file().to_string());
-    if input.as_os_str().is_empty() {
-        show_error(ui, "请先选择要拆分的 .md 文件");
-        return;
-    }
+    let input = PathBuf::from(input);
     if !input
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
     {
-        show_error(ui, "MD 拆分只接受 .md 文件");
-        return;
+        return Err("MD 拆分只接受 .md 文件".into());
     }
-    let limit = match parse_size_bytes(ui.get_md_split_size().as_str(), ui.get_md_split_unit()) {
-        Ok(limit) => limit,
-        Err(text) => {
-            show_error(ui, text);
-            return;
-        }
-    };
-    let out_dir = PathBuf::from(ui.get_md_split_dir().to_string());
-    if out_dir.as_os_str().is_empty() {
-        show_error(ui, "请填写输出目录（可用「选择目录…」指定）");
-        return;
+    let limit = parse_size_bytes(size, unit)?;
+    if out_dir.is_empty() {
+        return Err("请填写输出目录（可用「选择目录…」指定）".into());
     }
-    let control = begin_task_run(ui, state, RuntimeMode::Md);
-    {
-        let mut s = state.borrow_mut();
-        s.md_pending = Some(MdPending::Split {
-            input: input.clone(),
-            limit,
-            out_dir: out_dir.clone(),
-        });
-    }
-    ui.set_progress(-1.0);
-    ui.set_progress_note("".into());
-    ui.set_status(format!("正在规划拆分边界（单文件上限 {limit} 字节）").into());
-    let worker_out = out.clone();
-    #[cfg(test)]
-    let path_preflight = state.borrow().review_remediation.path_preflight.clone();
-    spawn_md_worker(worker_out.clone(), move || {
-        #[cfg(test)]
-        if let Some(probe) = path_preflight {
-            probe();
-        }
-        if control.is_cancelled() {
-            return Ok("MD 拆分已取消；未写入输出".into());
-        }
-        md_split_run(&input, limit, &out_dir, false, &control, &worker_out)
-    });
+    Ok((input, limit, PathBuf::from(out_dir)))
 }
 
 /// 确认框 kind=4 的处理：消费挂起的 MD 操作并以覆盖模式重跑（M-07/M-11）。
-/// 生产由 on_confirmed(4) 调用；无头测试直接调用同一函数走完全相同的路径。
+/// 生产由 on_confirmed(4) 调用。
 pub(super) fn confirm_md_override(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    let pending = state.borrow_mut().md_pending.take();
-    if let Some(pending) = pending {
-        ui.set_busy(true);
-        ui.set_paused(false);
-        ui.set_acknowledge(false);
-        ui.set_status("已确认覆盖：正在重新扫描并写入输出".into());
-        resume_md_after_confirm(pending, state, out);
+    confirm_md_with(ui, state, |job| submit_md(out, job));
+}
+
+fn confirm_md_with(ui: &AppWindow, state: &RefCell<State>, submit: impl FnOnce(MdJob)) {
+    if let Some(job) = resume_md_after_confirm(ui, state) {
+        submit(job);
     }
 }
 
 /// 覆盖确认后的 MD 重跑（M-07/M-11）：重新扫描/规划并写入（overwrite=true）。
-fn resume_md_after_confirm(pending: MdPending, state: &Rc<RefCell<State>>, out: &EventSender) {
+fn resume_md_after_confirm(ui: &AppWindow, state: &RefCell<State>) -> Option<MdJob> {
+    let pending = state.borrow_mut().md_pending.take()?;
+    ui.set_busy(true);
+    ui.set_paused(false);
+    ui.set_acknowledge(false);
+    ui.set_status("已确认覆盖：正在重新扫描并写入输出".into());
     let control = Arc::new(Control::default());
     {
         let mut s = state.borrow_mut();
@@ -342,19 +404,11 @@ fn resume_md_after_confirm(pending: MdPending, state: &Rc<RefCell<State>>, out: 
         s.started = Instant::now();
         s.runtime = RuntimeMode::Md;
     }
-    let worker_out = out.clone();
-    spawn_md_worker(worker_out.clone(), move || match pending {
-        MdPending::Merge {
-            root,
-            recursive,
-            output,
-        } => md_merge_run(&root, recursive, &output, true, &control, &worker_out),
-        MdPending::Split {
-            input,
-            limit,
-            out_dir,
-        } => md_split_run(&input, limit, &out_dir, true, &control, &worker_out),
-    });
+    Some(MdJob {
+        pending,
+        overwrite: true,
+        control,
+    })
 }
 
 /// 把 Git 共享进度的 state/stage 两个字段统一置「失败」（G-13 界面可见终态）。
@@ -380,41 +434,128 @@ fn mark_git_shared_failed(shared: &GitShared, clear_poison: bool) {
 /// [`Event::GitDone`]，`Err` 表示启动预检失败转 [`Event::Failed`]；panic 以固定
 /// 文案转 GitDone 并把 shared.state/stage 置失败（panic payload 可能含凭据，只
 /// 交付固定文案）。operation_span("gui_worker", "git_task") 与最终投递口径不变。
+fn submit_git(out: &EventSender, job: GitJob) {
+    let out = out.clone();
+    let _ = spawn_git_worker(
+        job,
+        move |event| {
+            let _ = out.send(event);
+        },
+        git_tools::find_git,
+        |git, job, log, status| {
+            git_tools::run(
+                git,
+                &job.repo,
+                &job.control,
+                &job.shared,
+                log,
+                status,
+                BACKOFF_UNIT,
+            )
+        },
+    );
+}
+
 fn spawn_git_worker(
-    out: EventSender,
-    shared: Arc<GitShared>,
-    body: impl FnOnce() -> Result<String, String> + Send + 'static,
-) {
+    job: GitJob,
+    publish: impl Fn(Event) + Send + 'static,
+    find_git: impl FnOnce() -> anyhow::Result<PathBuf> + Send + 'static,
+    run: impl FnOnce(&Path, &GitJob, &dyn Fn(&str), &dyn Fn(&str)) -> String + Send + 'static,
+) -> JoinHandle<()> {
     let parent = tracing::Span::current();
-    std::thread::spawn(move || {
+    thread::spawn(move || {
         let _parent = parent.enter();
+        job.run(publish, find_git, run);
+    })
+}
+
+struct GitJob {
+    repo: PathBuf,
+    control: Arc<Control>,
+    shared: Arc<GitShared>,
+}
+
+impl GitJob {
+    fn run(
+        self,
+        publish: impl Fn(Event),
+        find_git: impl FnOnce() -> anyhow::Result<PathBuf>,
+        run: impl FnOnce(&Path, &Self, &dyn Fn(&str), &dyn Fn(&str)) -> String,
+    ) {
         let span = jchtools_foundation::logging::operation_span("gui_worker", "git_task");
         let _entered = span.enter();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-        let event = match result {
-            Ok(Ok(text)) => Event::GitDone(text),
-            Ok(Err(text)) => Event::Failed(text),
-            Err(_) => {
-                // panic payload 可能含凭据；只交付固定文案与本任务的专属终态。
-                mark_git_shared_failed(&shared, true);
-                Event::GitDone("Git 后台任务意外退出；请检查仓库后重试".to_string())
+        let event = git_worker_event(&self.shared, || {
+            git_preflight(&self.repo, &self.control, &self.shared, find_git, |git| {
+                run(
+                    git,
+                    &self,
+                    &|text| publish(Event::Log(text.to_string())),
+                    &|text| publish(Event::Status(text.to_string())),
+                )
+            })
+        });
+        publish(event);
+    }
+}
+
+fn git_worker_event(shared: &GitShared, body: impl FnOnce() -> Result<String, String>) -> Event {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(Ok(text)) => Event::GitDone(text),
+        Ok(Err(text)) => Event::Failed(text),
+        Err(_) => {
+            // panic payload 可能含凭据；只交付固定文案与本任务的专属终态。
+            mark_git_shared_failed(shared, true);
+            Event::GitDone("Git 后台任务意外退出；请检查仓库后重试".to_string())
+        }
+    }
+}
+
+fn git_preflight(
+    repo: &Path,
+    control: &Control,
+    shared: &GitShared,
+    find_git: impl FnOnce() -> anyhow::Result<PathBuf>,
+    run: impl FnOnce(&Path) -> String,
+) -> Result<String, String> {
+    if control.is_cancelled() {
+        return Ok("Git 任务已取消".into());
+    }
+    if !repo.is_dir() {
+        mark_git_shared_failed(shared, false);
+        return Err(format!("Git 目录不存在或无法访问：{}", repo.display()));
+    }
+    let git = match find_git() {
+        Ok(git) => git,
+        Err(error) => {
+            tracing::error!(
+                event = "git_task_start_failed",
+                stage = "find_git",
+                error_type = "git_unavailable",
+                "Git 程序不可用"
+            );
+            for field in [&shared.state, &shared.stage] {
+                if let Ok(mut value) = field.lock() {
+                    value.clear();
+                    value.push_str("失败");
+                }
             }
-        };
-        let _ = out.send(event);
-    });
+            return Ok(format!("无法启动 Git 任务：{error:#}"));
+        }
+    };
+    Ok(run(&git))
 }
 
 /// 启动 Git 逐文件提交并推送任务（G-02~G-16）。
-fn start_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
-    if super::exit_paused() || ui.get_busy() {
-        return;
+fn start_git(ui: &AppWindow, state: &RefCell<State>, exit_paused: bool) -> Option<GitJob> {
+    if exit_paused || ui.get_busy() {
+        return None;
     }
-    let repo = PathBuf::from(ui.get_git_repo().to_string());
+    let repo = PathBuf::from(ui.get_git_repo().as_str());
     if repo.as_os_str().is_empty() {
-        show_error(ui, "请先选择或输入 Git 项目目录");
-        return;
+        ui.set_error_text("请先选择或输入 Git 项目目录".into());
+        return None;
     }
-    let control = begin_task_run(ui, state, RuntimeMode::Git);
+    let control = reset_task_view(ui, state, RuntimeMode::Git);
     let shared = Arc::new(GitShared::new());
     {
         let mut s = state.borrow_mut();
@@ -435,122 +576,189 @@ fn start_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
     ui.set_git_total(0);
     ui.set_git_done(0);
     ui.set_status("正在验证仓库（分支、upstream 与仓库状态）…".into());
-    let worker_out = out.clone();
-    let body_out = out.clone();
-    #[cfg(test)]
-    let execution_hook = state.borrow().review_remediation.git.clone();
-    #[cfg(test)]
-    let path_preflight = state.borrow().review_remediation.path_preflight.clone();
-    spawn_git_worker(worker_out, Arc::clone(&shared), move || {
-        #[cfg(test)]
-        if let Some(probe) = path_preflight {
-            probe();
-        }
-        if control.is_cancelled() {
-            return Ok("Git 任务已取消".into());
-        }
-        if !repo.is_dir() {
-            mark_git_shared_failed(&shared, false);
-            return Err(format!("Git 目录不存在或无法访问：{}", repo.display()));
-        }
-        #[cfg(test)]
-        if let Some(hook) = execution_hook {
-            hook();
-        }
-        let git = match git_tools::find_git() {
-            Ok(git) => git,
-            Err(error) => {
-                tracing::error!(
-                    event = "git_task_start_failed",
-                    stage = "find_git",
-                    error_type = "git_unavailable",
-                    "Git 程序不可用"
-                );
-                if let Ok(mut state) = shared.state.lock() {
-                    state.clear();
-                    state.push_str("失败");
-                }
-                if let Ok(mut stage) = shared.stage.lock() {
-                    stage.clear();
-                    stage.push_str("失败");
-                }
-                return Ok(format!("无法启动 Git 任务：{error:#}"));
-            }
-        };
-        let log_out = body_out.clone();
-        let status_out = body_out.clone();
-        Ok(git_tools::run(
-            &git,
-            &repo,
-            &control,
-            &shared,
-            &|text: &str| {
-                let _ = log_out.send(Event::Log(text.to_string()));
-            },
-            &|text: &str| {
-                let _ = status_out.send(Event::Status(text.to_string()));
-            },
-            BACKOFF_UNIT,
-        ))
-    });
+    Some(GitJob {
+        repo,
+        control,
+        shared,
+    })
 }
 
-/// 允许测试注入状态目录；生产 GUI 走 `run()` / `run_with_pre_loop_hook`。
+fn split_dialog_directory(entered: &Path, fallback: &Path) -> Option<PathBuf> {
+    if entered.is_file() {
+        entered.parent().map(Path::to_path_buf)
+    } else if entered.is_dir() {
+        Some(entered.to_path_buf())
+    } else {
+        fallback.is_dir().then(|| fallback.to_path_buf())
+    }
+}
+
+fn stop_git_page(
+    control: Option<&Control>,
+    converter: Option<&std::sync::atomic::AtomicBool>,
+    converter_init: Option<&std::sync::atomic::AtomicBool>,
+    runtime: RuntimeMode,
+) -> &'static str {
+    // G-15/H-02：共享任务优先停止；没有共享任务时，再取消转换或初始化。
+    if let Some(control) = control {
+        control.cancel();
+        if runtime == RuntimeMode::Git {
+            "正在停止：等待当前 git 命令结束后不再继续；已成功推送的文件保持成功"
+        } else {
+            "正在取消；当前操作完成后停止，不会继续后续操作"
+        }
+    } else {
+        if let Some(cancel) = converter.or(converter_init) {
+            cancel.store(true, Ordering::Release);
+        }
+        "正在停止转 Markdown；正在取消当前文件"
+    }
+}
+
+fn select_md_page(ui: &AppWindow, page: i32) {
+    if page == 0 || page == 1 {
+        ui.set_md_subpage(page);
+    }
+}
+
+fn split_size_error(value: SharedString, unit: i32) -> SharedString {
+    parse_size_bytes(value.as_str(), unit)
+        .err()
+        .unwrap_or_default()
+        .into()
+}
+
+fn pick_split_input(ui: &AppWindow, pick: impl FnOnce(Option<&Path>) -> Option<PathBuf>) {
+    // U-07：文件选择从最近输入目录开始。
+    let start = split_dialog_directory(
+        Path::new(ui.get_md_split_file().as_str()),
+        Path::new(ui.get_md_input_dir().as_str()),
+    );
+    if let Some(path) = super::logged_file_dialog(
+        "选择要拆分的 Markdown 文件",
+        start.as_deref(),
+        || pick(start.as_deref()),
+    ) {
+        ui.set_md_split_file(path.display().to_string().into());
+    }
+}
+
+enum ToolDirectory {
+    MergeInput,
+    MergeOutput,
+    SplitOutput,
+    Repository,
+}
+
+fn choose_tool_directory(
+    ui: &AppWindow,
+    field: ToolDirectory,
+    pick: impl FnOnce(&str, &str) -> Option<PathBuf>,
+) {
+    let (title, current) = match field {
+        ToolDirectory::MergeInput => ("选择要合并的目录", ui.get_md_input_dir()),
+        ToolDirectory::MergeOutput => ("选择合并输出目录", ui.get_md_output_dir()),
+        ToolDirectory::SplitOutput => ("选择拆分输出目录", ui.get_md_split_dir()),
+        ToolDirectory::Repository => ("选择 Git 项目目录", ui.get_git_repo()),
+    };
+    if let Some(path) = pick(title, current.as_str()) {
+        let value = path.display().to_string().into();
+        match field {
+            ToolDirectory::MergeInput => ui.set_md_input_dir(value),
+            ToolDirectory::MergeOutput => ui.set_md_output_dir(value),
+            ToolDirectory::SplitOutput => ui.set_md_split_dir(value),
+            ToolDirectory::Repository => ui.set_git_repo(value),
+        }
+    }
+}
+
+fn stop_git(ui: Option<&AppWindow>, state: &RefCell<State>) {
+    let status = {
+        let state = state.borrow();
+        stop_git_page(
+            state.control.as_deref(),
+            state.convert_cancel.as_deref(),
+            state.convert_init_cancel.as_deref(),
+            state.runtime,
+        )
+    };
+    if let Some(ui) = ui {
+        ui.set_status(status.into());
+    }
+}
+
 /// MD 整理与 Git 工具的回调装配（M/G 分区；R-01 参数直接在页面提供）。
-/// 生产 `run_with_engine_overrides` 与无头测试 `with_gui` 共用：测试直接以真实回调驱动。
 pub(super) fn wire_md_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
+    let md_out = out.clone();
+    let git_out = out.clone();
+    wire_md_git_with(
+        ui,
+        state,
+        pick_tool_directory,
+        open_split_file_dialog,
+        super::exit_paused,
+        move |job| submit_md(&md_out, job),
+        move |job| submit_git(&git_out, job),
+    );
+}
+
+fn open_split_file_dialog(start: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("选择要拆分的 .md 文件")
+        .add_filter("Markdown", &["md"]);
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_file()
+}
+
+fn wire_md_git_with(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    pick_folder: impl Fn(&AppWindow, &str, &str) -> Option<PathBuf> + Clone + 'static,
+    pick_file: impl Fn(Option<&Path>) -> Option<PathBuf> + 'static,
+    exit_paused: impl Fn() -> bool + Clone + 'static,
+    submit_md: impl Fn(MdJob) + Clone + 'static,
+    submit_git: impl Fn(GitJob) + 'static,
+) {
     {
         let weak = ui.as_weak();
         ui.on_md_select_subpage(move |page| {
             if let Some(ui) = weak.upgrade() {
-                if page == 0 || page == 1 {
-                    ui.set_md_subpage(page);
-                }
+                select_md_page(&ui, page);
             }
         });
     }
     {
         let weak = ui.as_weak();
+        let pick_folder = pick_folder.clone();
         ui.on_md_choose_input(move || {
             if let Some(ui) = weak.upgrade() {
-                pick_directory(
-                    &ui,
-                    "选择要合并的目录",
-                    ui.get_md_input_dir().as_str(),
-                    |ui, path| {
-                        ui.set_md_input_dir(path.display().to_string().into());
-                    },
-                );
+                choose_tool_directory(&ui, ToolDirectory::MergeInput, |title, entered| {
+                    pick_folder(&ui, title, entered)
+                });
             }
         });
     }
     {
         let weak = ui.as_weak();
+        let pick_folder = pick_folder.clone();
         ui.on_md_choose_output(move || {
             if let Some(ui) = weak.upgrade() {
-                pick_directory(
-                    &ui,
-                    "选择合并输出目录",
-                    ui.get_md_output_dir().as_str(),
-                    |ui, path| {
-                        ui.set_md_output_dir(path.display().to_string().into());
-                    },
-                );
+                choose_tool_directory(&ui, ToolDirectory::MergeOutput, |title, entered| {
+                    pick_folder(&ui, title, entered)
+                });
             }
         });
     }
     {
         let weak = ui.as_weak();
+        let pick_folder = pick_folder.clone();
         ui.on_md_split_choose_dir(move || {
             if let Some(ui) = weak.upgrade() {
-                pick_directory(
-                    &ui,
-                    "选择拆分输出目录",
-                    ui.get_md_split_dir().as_str(),
-                    |ui, path| {
-                        ui.set_md_split_dir(path.display().to_string().into());
-                    },
-                );
+                choose_tool_directory(&ui, ToolDirectory::SplitOutput, |title, entered| {
+                    pick_folder(&ui, title, entered)
+                });
             }
         });
     }
@@ -558,29 +766,7 @@ pub(super) fn wire_md_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Even
         let weak = ui.as_weak();
         ui.on_md_split_choose_file(move || {
             if let Some(ui) = weak.upgrade() {
-                // U-07：文件选择从最近输入目录开始。
-                let mut dialog = rfd::FileDialog::new()
-                    .set_title("选择要拆分的 .md 文件")
-                    .add_filter("Markdown", &["md"]);
-                let entered = PathBuf::from(ui.get_md_split_file().to_string());
-                let start = if entered.is_file() {
-                    entered.parent().map(Path::to_path_buf)
-                } else if entered.is_dir() {
-                    Some(entered.clone())
-                } else {
-                    let fallback = PathBuf::from(ui.get_md_input_dir().to_string());
-                    fallback.is_dir().then_some(fallback)
-                };
-                if let Some(start) = &start {
-                    dialog = dialog.set_directory(start);
-                }
-                if let Some(path) = super::logged_file_dialog(
-                    "选择要拆分的 Markdown 文件",
-                    start.as_deref(),
-                    || dialog.pick_file(),
-                ) {
-                    ui.set_md_split_file(path.display().to_string().into());
-                }
+                pick_split_input(&ui, &pick_file);
             }
         });
     }
@@ -588,51 +774,47 @@ pub(super) fn wire_md_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Even
         let weak = ui.as_weak();
         ui.on_git_choose_repo(move || {
             if let Some(ui) = weak.upgrade() {
-                pick_directory(
-                    &ui,
-                    "选择 Git 项目目录",
-                    ui.get_git_repo().as_str(),
-                    |ui, path| {
-                        ui.set_git_repo(path.display().to_string().into());
-                    },
-                );
+                choose_tool_directory(&ui, ToolDirectory::Repository, |title, entered| {
+                    pick_folder(&ui, title, entered)
+                });
             }
         });
     }
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
+        let exit_paused = exit_paused.clone();
+        let submit_md = submit_md.clone();
         ui.on_md_merge_start(move || {
             if let Some(ui) = weak.upgrade() {
-                start_md_merge(&ui, &state, &out);
+                if let Some(job) = start_md(&ui, &state, exit_paused(), false) {
+                    submit_md(job);
+                }
             }
         });
     }
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
+        let exit_paused = exit_paused.clone();
         ui.on_md_split_start(move || {
             if let Some(ui) = weak.upgrade() {
-                start_md_split(&ui, &state, &out);
+                if let Some(job) = start_md(&ui, &state, exit_paused(), true) {
+                    submit_md(job);
+                }
             }
         });
     }
     // M-08：字段错误和启动校验复用同一精确字节换算，编辑大小/单位时立即更新。
-    ui.on_md_split_size_error(|value, unit| {
-        parse_size_bytes(value.as_str(), unit)
-            .err()
-            .unwrap_or_default()
-            .into()
-    });
+    ui.on_md_split_size_error(split_size_error);
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
         ui.on_git_start(move || {
             if let Some(ui) = weak.upgrade() {
-                start_git(&ui, &state, &out);
+                if let Some(job) = start_git(&ui, &state, exit_paused()) {
+                    submit_git(job);
+                }
             }
         });
     }
@@ -640,33 +822,688 @@ pub(super) fn wire_md_git(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Even
         let weak = ui.as_weak();
         let state = state.clone();
         ui.on_git_stop(move || {
-            // G-15：停止 = 不再处理新文件、不启动下一次 retry；当前 git 命令自然结束。
-            // 其他任务运行中跨页点击时同样必须真正取消：control 为 None 时回落
-            // 转换/初始化的取消原子量（与 on_confirmed(3)、on_cancel_task 同构，H-02）。
-            let control = state.borrow().control.clone();
-            let converter_cancel = state.borrow().convert_cancel.clone();
-            let converter_init_cancel = state.borrow().convert_init_cancel.clone();
-            let stopping_converter = control.is_none();
-            let stopping_shared_non_git =
-                control.is_some() && state.borrow().runtime != RuntimeMode::Git;
-            if let Some(control) = control {
-                control.cancel();
-            } else if let Some(cancel) = converter_cancel {
-                cancel.store(true, Ordering::Release);
-            } else if let Some(cancel) = converter_init_cancel {
-                cancel.store(true, Ordering::Release);
-            }
-            if let Some(ui) = weak.upgrade() {
-                ui.set_status(if stopping_converter {
-                    // 回落取消的是转 Markdown 任务：文案如实，不写 Git 专属描述。
-                    "正在停止转 Markdown；正在取消当前文件".into()
-                } else if stopping_shared_non_git {
-                    // 取消的是其他工具的共享任务（整理/解压/MD）：通用取消口径。
-                    "正在取消；当前操作完成后停止，不会继续后续操作".into()
-                } else {
-                    "正在停止：等待当前 git 命令结束后不再继续；已成功推送的文件保持成功".into()
-                });
-            }
+            stop_git(weak.upgrade().as_ref(), &state);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model_fixture::model;
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::mpsc;
+
+    #[derive(Default)]
+    struct PendingJobs {
+        md: RefCell<Vec<MdJob>>,
+        git: RefCell<Vec<GitJob>>,
+    }
+
+    fn wire_model(
+        ui: &AppWindow,
+        state: &Rc<RefCell<State>>,
+        pick_folder: impl Fn(&AppWindow, &str, &str) -> Option<PathBuf> + Clone + 'static,
+        pick_file: impl Fn(Option<&Path>) -> Option<PathBuf> + 'static,
+        exit_paused: impl Fn() -> bool + Clone + 'static,
+    ) -> Rc<PendingJobs> {
+        let pending = Rc::new(PendingJobs::default());
+        let md = pending.clone();
+        let git = pending.clone();
+        wire_md_git_with(
+            ui,
+            state,
+            pick_folder,
+            pick_file,
+            exit_paused,
+            move |job| md.md.borrow_mut().push(job),
+            move |job| git.git.borrow_mut().push(job),
+        );
+        pending
+    }
+
+    #[test]
+    fn directory_selection_uses_current_fields_and_keeps_other_tools_untouched() {
+        let ui = model();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        ui.set_md_input_dir("合并原目录".into());
+        ui.set_md_output_dir("合并旧输出".into());
+        ui.set_md_split_dir("拆分旧输出".into());
+        ui.set_git_repo("旧仓库".into());
+        let pick_split_directory = Rc::new(Cell::new(false));
+        let select = pick_split_directory.clone();
+        wire_model(
+            &ui,
+            &state,
+            move |_, _, current| match current {
+                "合并原目录" => Some("新合并目录".into()),
+                "合并旧输出" => Some("新合并输出".into()),
+                "拆分旧输出" if select.get() => Some("新拆分输出".into()),
+                "旧仓库" => Some("新仓库".into()),
+                _ => None,
+            },
+            |_| None,
+            || false,
+        );
+        ui.invoke_md_choose_input();
+        ui.invoke_md_choose_output();
+        ui.invoke_md_split_choose_dir();
+        assert_eq!(ui.get_md_split_dir().as_str(), "拆分旧输出");
+        ui.invoke_git_choose_repo();
+        pick_split_directory.set(true);
+        ui.invoke_md_split_choose_dir();
+        ui.invoke_git_choose_repo();
+        assert_eq!(ui.get_md_input_dir().as_str(), "新合并目录");
+        assert_eq!(ui.get_md_output_dir().as_str(), "新合并输出");
+        assert_eq!(ui.get_md_split_dir().as_str(), "新拆分输出");
+        assert_eq!(ui.get_git_repo().as_str(), "新仓库");
+    }
+
+    #[test]
+    fn split_worker_rejects_unusable_output_without_touching_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("long.md");
+        let output = root.path().join("not-a-directory");
+        let content = "正文\n".repeat(200);
+        std::fs::write(&source, &content).unwrap();
+        std::fs::write(&output, "不可覆盖").unwrap();
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        ui.set_md_split_file(source.display().to_string().into());
+        ui.set_md_split_dir(output.display().to_string().into());
+        ui.set_md_split_size("0.5".into());
+
+        let job = start_md(&ui, &state, false, true).unwrap();
+        let (publish, events) = mpsc::channel();
+        spawn_md_worker(job, move |event| publish.send(event).is_ok())
+            .join()
+            .unwrap();
+        assert!(matches!(events.try_iter().last(), Some(Event::Failed(text))
+            if text.contains("输出") || text.contains("分片")));
+        assert_eq!(std::fs::read_to_string(source).unwrap(), content);
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "不可覆盖");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn md_worker_logs_overwrite_confirmation_as_expected_not_failed() {
+        use super::super::tests::record_gui_logs;
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("merged.md");
+        std::fs::write(root.path().join("source.md"), "新内容").unwrap();
+        std::fs::write(&output, "旧内容").unwrap();
+        let job = |root: &Path, overwrite| MdJob {
+            pending: MdPending::Merge {
+                root: root.into(),
+                recursive: false,
+                output: output.clone(),
+            },
+            overwrite,
+            control: Arc::new(Control::default()),
+        };
+        let (publish, messages) = mpsc::channel();
+        let (_, records) =
+            record_gui_logs(|| job(root.path(), false).run(|event| publish.send(event).is_ok()));
+        assert!(matches!(
+            messages.try_iter().last(),
+            Some(Event::MdNeedsConfirm(_))
+        ));
+        assert!(records
+            .iter()
+            .any(|record| record.level == tracing::Level::DEBUG
+                && record
+                    .fields
+                    .get("outcome")
+                    .is_some_and(|value| value == "confirmation_required")));
+        assert!(records
+            .iter()
+            .all(|record| record.level != tracing::Level::ERROR));
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "旧内容");
+
+        drop(messages);
+        let (_, records) =
+            record_gui_logs(|| job(root.path(), true).run(|event| publish.send(event).is_ok()));
+        assert!(std::fs::read_to_string(&output).unwrap().contains("新内容"));
+        assert!(records
+            .iter()
+            .any(|record| record.level == tracing::Level::WARN
+                && record
+                    .fields
+                    .get("error_type")
+                    .is_some_and(|value| value == "gui_closed")));
+        assert!(records
+            .iter()
+            .any(|record| record.level == tracing::Level::DEBUG
+                && record
+                    .fields
+                    .get("outcome")
+                    .is_some_and(|value| value == "completed")));
+
+        let (publish, messages) = mpsc::channel();
+        let (_, records) = record_gui_logs(|| {
+            job(&root.path().join("missing"), false).run(|event| publish.send(event).is_ok());
+        });
+        assert!(matches!(messages.try_iter().last(), Some(Event::Failed(_))));
+        assert!(records
+            .iter()
+            .any(|record| record.level == tracing::Level::ERROR
+                && record
+                    .fields
+                    .get("event")
+                    .is_some_and(|value| value == "gui_worker_failed")));
+    }
+
+    #[test]
+    fn stop_without_a_live_view_still_prevents_background_git_work() {
+        let root = tempfile::tempdir().unwrap();
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        ui.set_git_repo(root.path().display().to_string().into());
+        let job = start_git(&ui, &state, false).unwrap();
+        stop_git(None, &state);
+        let (publish, events) = mpsc::channel();
+        spawn_git_worker(
+            job,
+            move |event| publish.send(event).unwrap(),
+            || panic!("取消的任务不查找 git.exe"),
+            |_, _, _, _| panic!("取消的任务不执行 Git"),
+        )
+        .join()
+        .unwrap();
+        assert!(
+            matches!(events.try_recv().unwrap(), Event::GitDone(text) if text == "Git 任务已取消")
+        );
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn merge_flow_rejects_invalid_input_and_consumes_overwrite_confirmation_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.md");
+        let output = temp.path().join("merged.md");
+        std::fs::write(&source, "原文").unwrap();
+        std::fs::write(&output, "旧输出").unwrap();
+
+        let ui = model();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let pending = wire_model(&ui, &state, |_, _, _| None, |_| None, || false);
+        ui.set_md_input_dir("".into());
+        ui.invoke_md_merge_start();
+        assert!(ui.get_error_text().contains("要合并的目录"));
+        assert!(!ui.get_busy());
+        assert!(pending.md.borrow().is_empty());
+        confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
+        assert!(pending.md.borrow().is_empty());
+
+        ui.set_md_input_dir(temp.path().display().to_string().into());
+        ui.set_md_output_dir(temp.path().display().to_string().into());
+        ui.set_md_output_name("merged".into());
+        ui.set_log_text("旧任务日志".into());
+        ui.invoke_md_merge_start();
+        let job = pending.md.borrow_mut().pop().unwrap();
+        assert!(ui.get_busy() && ui.get_error_text().is_empty());
+        assert!(ui.get_log_text().is_empty());
+        assert!(ui.get_status().contains("原文件不会被改动"));
+        ui.invoke_md_merge_start();
+        assert!(pending.md.borrow().is_empty());
+
+        let (publish, events) = mpsc::channel();
+        let tx = publish.clone();
+        spawn_md_worker(job, move |event| tx.send(event).is_ok())
+            .join()
+            .unwrap();
+        assert!(matches!(
+            events.try_iter().last(),
+            Some(Event::MdNeedsConfirm(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "旧输出");
+
+        ui.set_busy(false);
+        ui.set_paused(true);
+        ui.set_acknowledge(true);
+        state.borrow().control.as_ref().unwrap().cancel();
+        state.borrow_mut().close_after = true;
+        confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
+        let overwrite = pending.md.borrow_mut().pop().unwrap();
+        assert!(ui.get_busy() && !ui.get_paused() && !ui.get_acknowledge());
+        assert!(!state.borrow().close_after);
+        assert!(ui.get_status().contains("重新扫描"));
+        confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
+        assert!(pending.md.borrow().is_empty());
+
+        spawn_md_worker(overwrite, move |event| publish.send(event).is_ok())
+            .join()
+            .unwrap();
+        assert!(
+            matches!(events.try_iter().last(), Some(Event::MdDone(text)) if text.contains("1 个文件"))
+        );
+        assert!(std::fs::read_to_string(output).unwrap().contains("原文"));
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "原文");
+    }
+
+    #[test]
+    fn split_form_preserves_its_selection_when_picker_is_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("old.md");
+        let new = root.path().join("selected.md");
+        std::fs::write(&old, "旧输入").unwrap();
+        let ui = model();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let pick = Rc::new(Cell::new(false));
+        let select = pick.clone();
+        let expected = root.path().to_path_buf();
+        let chosen = new.clone();
+        let pending = wire_model(
+            &ui,
+            &state,
+            |_, _, _| None,
+            move |start| {
+                (start == Some(expected.as_path()) && select.get()).then(|| chosen.clone())
+            },
+            || false,
+        );
+        ui.set_md_split_file(old.display().to_string().into());
+        ui.set_md_split_size("0.1".into());
+        ui.set_md_split_unit(0);
+        ui.set_md_split_dir(root.path().display().to_string().into());
+        ui.invoke_md_split_choose_file();
+        assert_eq!(Path::new(ui.get_md_split_file().as_str()), old);
+        pick.set(true);
+        ui.invoke_md_split_choose_file();
+        assert_eq!(Path::new(ui.get_md_split_file().as_str()), new);
+
+        ui.invoke_md_select_subpage(1);
+        ui.invoke_md_select_subpage(3);
+        assert_eq!(ui.get_md_subpage(), 1);
+        ui.invoke_md_select_subpage(0);
+        assert_eq!(ui.get_md_subpage(), 0);
+
+        ui.invoke_md_split_start();
+        assert!(pending.md.borrow().is_empty());
+        let field_error =
+            ui.invoke_md_split_size_error(ui.get_md_split_size(), ui.get_md_split_unit());
+        assert!(field_error.contains("整数字节"));
+        assert_eq!(ui.get_error_text(), field_error);
+        assert!(!ui.get_busy());
+        ui.set_md_split_size("0.5".into());
+        ui.invoke_md_split_start();
+        let job = pending.md.borrow_mut().pop().unwrap();
+        assert!(ui.get_status().contains("512 字节"));
+        assert!(ui
+            .invoke_md_split_size_error(ui.get_md_split_size(), ui.get_md_split_unit())
+            .is_empty());
+        assert!(matches!(job.pending, MdPending::Split { input, limit: 512, .. } if input == new));
+    }
+
+    #[test]
+    fn new_git_launch_erases_previous_repository_details_and_blocks_late_md_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let ui = model();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let paused = Rc::new(Cell::new(true));
+        let exit = paused.clone();
+        let pending = wire_model(&ui, &state, |_, _, _| None, |_| None, move || exit.get());
+        ui.set_git_repo("".into());
+        ui.invoke_git_start();
+        assert!(ui.get_error_text().is_empty());
+        paused.set(false);
+        ui.invoke_git_start();
+        assert!(ui.get_error_text().contains("Git 项目目录"));
+        assert!(pending.git.borrow().is_empty());
+
+        ui.set_git_repo(root.path().display().to_string().into());
+        ui.set_git_branch("old-branch".into());
+        ui.set_git_upstream("old/upstream".into());
+        ui.set_git_current("other.txt".into());
+        ui.set_git_stage("推送".into());
+        ui.set_git_retry(2);
+        ui.set_git_retry_wait(10);
+        ui.set_git_total(3);
+        ui.set_git_done(2);
+        state.borrow_mut().md_pending = Some(MdPending::Merge {
+            root: root.path().into(),
+            recursive: false,
+            output: root.path().join("discarded.md"),
+        });
+        ui.invoke_git_start();
+        let job = pending.git.borrow_mut().pop().unwrap();
+        assert!(ui.get_busy());
+        assert!(ui.get_git_branch().is_empty() && ui.get_git_upstream().is_empty());
+        assert!(ui.get_git_current().is_empty());
+        assert_eq!(ui.get_git_state().as_str(), "检查仓库");
+        assert_eq!(ui.get_git_stage().as_str(), "扫描");
+        assert_eq!((ui.get_git_retry(), ui.get_git_retry_wait()), (0, 0));
+        assert_eq!((ui.get_git_total(), ui.get_git_done()), (0, 0));
+        confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
+        assert!(pending.md.borrow().is_empty());
+
+        let (publish, receiver) = mpsc::channel();
+        spawn_git_worker(
+            job,
+            move |event| publish.send(event).unwrap(),
+            || Ok("git.exe".into()),
+            |_, _, log, status| {
+                log("已忽略目录");
+                status("本地提交未推送");
+                "推送失败；本地提交已保留".into()
+            },
+        )
+        .join()
+        .unwrap();
+        let events: Vec<_> = receiver.try_iter().collect();
+        assert!(
+            matches!(events.as_slice(), [Event::Log(log), Event::Status(status), Event::GitDone(done)]
+            if log == "已忽略目录" && status == "本地提交未推送" && done.contains("已保留"))
+        );
+    }
+
+    fn execute(pending: &MdPending, overwrite: bool, control: &Control) -> Vec<Event> {
+        let events = RefCell::new(Vec::new());
+        execute_md_worker(
+            || {
+                run_md_pending(pending, overwrite, control, &|event| {
+                    events.borrow_mut().push(event)
+                })
+            },
+            |event| {
+                events.borrow_mut().push(event);
+                true
+            },
+        );
+        events.into_inner()
+    }
+
+    #[test]
+    fn merge_conflict_does_not_write_and_confirmation_rescans_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.md");
+        let output = dir.path().join("out.md");
+        std::fs::write(&source, "初始正文").unwrap();
+        std::fs::write(&output, "旧输出").unwrap();
+        let pending = MdPending::Merge {
+            root: dir.path().into(),
+            recursive: true,
+            output: output.clone(),
+        };
+        let control = Control::default();
+        let events = execute(&pending, false, &control);
+        assert!(
+            matches!(events.last(), Some(Event::MdNeedsConfirm(text)) if text.contains("不可恢复"))
+        );
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "旧输出");
+        assert_eq!(control.completed.load(Ordering::Relaxed), 0);
+
+        std::fs::write(&source, "确认时正文").unwrap();
+        let progress_at_start = std::cell::Cell::new(None);
+        let done = run_md_pending(&pending, true, &control, &|event| {
+            if matches!(event, Event::Status(text) if text == "合并中：1 / 1 个文件") {
+                progress_at_start.set(Some(control.completed.load(Ordering::Relaxed)));
+            }
+        })
+        .unwrap();
+        assert!(done.contains("1 个文件"));
+        assert_eq!(progress_at_start.get(), Some(0));
+        assert_eq!(control.planned(), Some(1));
+        assert_eq!(control.completed.load(Ordering::Relaxed), 1);
+        let text = std::fs::read_to_string(&output).unwrap();
+        assert!(text.contains("确认时正文"));
+        assert!(!text.contains("旧输出"));
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "确认时正文");
+    }
+
+    #[test]
+    fn split_conflict_lists_examples_and_confirmed_output_reconstructs_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("doc.md");
+        let out_dir = dir.path().join("parts");
+        std::fs::create_dir(&out_dir).unwrap();
+        let content = "# 一\n甲\n# 二\n乙\n".repeat(8);
+        std::fs::write(&input, &content).unwrap();
+        for i in 1..=4 {
+            std::fs::write(out_dir.join(format!("doc_{i:03}.md")), "旧分片").unwrap();
+        }
+        let pending = MdPending::Split {
+            input: input.clone(),
+            limit: 20,
+            out_dir: out_dir.clone(),
+        };
+        let control = Control::default();
+        let events = execute(&pending, false, &control);
+        assert!(matches!(events.last(), Some(Event::MdNeedsConfirm(text))
+            if text.contains("4 个同名分片") && text.contains("doc_001.md") && !text.contains("doc_004.md")));
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("doc_001.md")).unwrap(),
+            "旧分片"
+        );
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 4);
+
+        let events = execute(&pending, true, &control);
+        assert!(
+            matches!(events.last(), Some(Event::MdDone(text)) if text.contains("不超过 20 字节"))
+        );
+        let count = std::fs::read_dir(&out_dir).unwrap().count();
+        let joined = (1..=count)
+            .map(|i| {
+                let part = std::fs::read_to_string(out_dir.join(format!("doc_{i:03}.md"))).unwrap();
+                assert!(part.len() <= 20);
+                part
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(joined, content);
+        assert_eq!(std::fs::read_to_string(input).unwrap(), content);
+        assert_eq!(control.completed.load(Ordering::Relaxed), count as u64);
+    }
+
+    #[test]
+    fn confirmed_merge_does_not_replace_a_directory_with_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.md");
+        std::fs::create_dir(&output).unwrap();
+        let marker = output.join("marker.txt");
+        std::fs::write(&marker, "不要删除").unwrap();
+        std::fs::write(dir.path().join("a.md"), "正文").unwrap();
+        let pending = MdPending::Merge {
+            root: dir.path().into(),
+            recursive: false,
+            output: output.clone(),
+        };
+        let control = Control::default();
+        assert!(matches!(
+            execute(&pending, true, &control).last(),
+            Some(Event::Failed(_))
+        ));
+        assert!(output.is_dir());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "不要删除");
+    }
+
+    #[test]
+    fn md_no_input_cancelled_and_failed_are_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("a.md"), "# 子目录").unwrap();
+        let output = root.join("out.md");
+        let merge = MdPending::Merge {
+            root: root.into(),
+            recursive: false,
+            output: output.clone(),
+        };
+        let input = root.join("empty.md");
+        let split = MdPending::Split {
+            input: input.clone(),
+            limit: 20,
+            out_dir: root.into(),
+        };
+        let control = Control::default();
+        let events = execute(&merge, false, &control);
+        assert!(matches!(&events[0], Event::Log(text) if text.contains("不递归")));
+        assert!(
+            matches!(events.last(), Some(Event::MdDone(text)) if text.contains("没有 .md 文件"))
+        );
+        assert!(matches!(
+            execute(&split, false, &control).last(),
+            Some(Event::Failed(_))
+        ));
+        std::fs::write(&input, "").unwrap();
+        assert!(
+            matches!(execute(&split, false, &control).last(), Some(Event::MdDone(text))
+            if text.contains("输入文件为空"))
+        );
+        assert!(!output.exists());
+        assert!(!root.join("empty_001.md").exists());
+        control.cancel();
+        for pending in [&merge, &split] {
+            assert!(
+                matches!(execute(pending, false, &control).as_slice(), [Event::MdDone(text)]
+                if text.contains("已取消；未写入"))
+            );
+        }
+
+        execute_md_worker(
+            || panic!("内部故障详情"),
+            |event| {
+                assert!(
+                    matches!(event, Event::Failed(text) if text.contains("意外退出") && !text.contains("内部故障详情"))
+                );
+                false
+            },
+        );
+    }
+
+    #[test]
+    fn git_start_cancellation_and_missing_dependencies_never_run_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = Control::default();
+        let shared = GitShared::new();
+        let probe = std::cell::Cell::new(false);
+        let find = || {
+            probe.set(true);
+            Err(anyhow::anyhow!("本机没有 Git"))
+        };
+        let run = |_: &Path| -> String { panic!("不应执行 Git") };
+        let missing = dir.path().join("missing");
+        let failed = git_worker_event(&shared, || {
+            git_preflight(&missing, &control, &shared, find, run)
+        });
+        assert!(matches!(failed, Event::Failed(text) if text.contains("目录不存在")));
+        assert!(!probe.get());
+        assert_eq!(&*shared.state.lock().unwrap(), "失败");
+        assert_eq!(&*shared.stage.lock().unwrap(), "失败");
+        let done = git_worker_event(&shared, || {
+            git_preflight(dir.path(), &control, &shared, find, run)
+        });
+        assert!(
+            matches!(done, Event::GitDone(text) if text.contains("无法启动") && text.contains("本机没有 Git"))
+        );
+        assert!(probe.replace(false));
+        control.cancel();
+        let stopped = git_worker_event(&shared, || {
+            git_preflight(dir.path(), &control, &shared, find, run)
+        });
+        assert!(matches!(stopped, Event::GitDone(text) if text.contains("已取消")));
+        assert!(!probe.get());
+    }
+
+    #[test]
+    fn git_worker_recovers_poisoned_status_without_disclosing_panic() {
+        let shared = GitShared::new();
+        let event = git_worker_event(&shared, || {
+            let _state = shared.state.lock().unwrap();
+            let _stage = shared.stage.lock().unwrap();
+            panic!("内部故障详情");
+        });
+        assert!(
+            matches!(event, Event::GitDone(text) if text.contains("意外退出") && !text.contains("内部故障详情"))
+        );
+        assert_eq!(&*shared.state.lock().unwrap(), "失败");
+        assert_eq!(&*shared.stage.lock().unwrap(), "失败");
+    }
+
+    #[test]
+    fn split_dialog_prefers_current_file_parent_before_merge_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("nested");
+        std::fs::create_dir(&directory).unwrap();
+        let input = directory.join("file.md");
+        std::fs::write(&input, "正文").unwrap();
+        assert_eq!(
+            split_dialog_directory(&input, root.path()),
+            Some(directory.clone())
+        );
+        assert_eq!(
+            split_dialog_directory(&directory, root.path()),
+            Some(directory)
+        );
+        let missing = root.path().join("missing");
+        assert_eq!(
+            split_dialog_directory(&missing, root.path()).as_deref(),
+            Some(root.path())
+        );
+        assert!(split_dialog_directory(&missing, &input).is_none());
+    }
+
+    #[test]
+    fn git_stop_cancels_the_active_tool_with_its_own_semantics() {
+        use std::sync::atomic::AtomicBool;
+        let ui = model();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        wire_model(&ui, &state, |_, _, _| None, |_| None, || false);
+        let shared = Arc::new(Control::default());
+        let convert = Arc::new(AtomicBool::new(false));
+        let init = Arc::new(AtomicBool::new(false));
+        {
+            let mut state = state.borrow_mut();
+            state.control = Some(Arc::clone(&shared));
+            state.runtime = RuntimeMode::Md;
+            state.convert_cancel = Some(Arc::clone(&convert));
+            state.convert_init_cancel = Some(Arc::clone(&init));
+        }
+        ui.invoke_git_stop();
+        assert!(ui.get_status().contains("当前操作完成后停止"));
+        assert!(shared.is_cancelled());
+        assert!(!convert.load(Ordering::Acquire));
+        assert!(!init.load(Ordering::Acquire));
+
+        let git = Arc::new(Control::default());
+        state.borrow_mut().control = Some(Arc::clone(&git));
+        state.borrow_mut().runtime = RuntimeMode::Git;
+        ui.invoke_git_stop();
+        assert!(ui.get_status().contains("已成功推送的文件保持成功"));
+        assert!(git.is_cancelled());
+
+        state.borrow_mut().control = None;
+        state.borrow_mut().runtime = RuntimeMode::MarkdownConverter;
+        ui.invoke_git_stop();
+        assert!(ui.get_status().contains("正在取消当前文件"));
+        assert!(convert.load(Ordering::Acquire));
+        assert!(!init.load(Ordering::Acquire));
+        state.borrow_mut().convert_cancel = None;
+        ui.invoke_git_stop();
+        assert!(init.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn md_parameters_reject_incomplete_forms_before_running_tasks() {
+        assert!(
+            matches!(merge_input("", "result", "output", false), Err(text) if text.contains("要合并的目录"))
+        );
+        assert!(matches!(
+            merge_input("input", "../result", "output", false),
+            Err(_)
+        ));
+        assert!(
+            matches!(merge_input("input", "result", "", false), Err(text) if text.contains("输出目录"))
+        );
+        assert!(matches!(merge_input("input", "result", "output", true),
+            Ok(MdPending::Merge { recursive: true, output, .. }) if output == Path::new("output").join("result.md")));
+        assert!(matches!(split_input("", "1", 0, "output"), Err(text) if text.contains("要拆分")));
+        assert!(
+            matches!(split_input("a.txt", "1", 0, "output"), Err(text) if text.contains("只接受"))
+        );
+        assert!(matches!(split_input("a.md", "0", 0, "output"), Err(_)));
+        assert!(matches!(split_input("a.md", "1", 0, ""), Err(text) if text.contains("输出目录")));
+        assert!(split_input("a.MD", "1", 0, "output").is_ok());
     }
 }

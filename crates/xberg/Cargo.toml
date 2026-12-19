@@ -10,11 +10,6 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[features]
-default = []
-# 隔离测试覆盖必须在读取状态目录的真实 foundation 依赖中一并启用。
-test-hooks = ["jchtools-foundation/test-hooks"]
-
 [dependencies]
 jchtools-foundation = { workspace = true }
 serde_json = { workspace = true }
@@ -27,9 +22,7 @@ sha2 = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
-jchtools-foundation = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

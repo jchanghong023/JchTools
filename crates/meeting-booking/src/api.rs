@@ -919,3 +919,232 @@ pub(crate) fn room(v: &Value, key: &str, min: u32) -> Option<Room> {
         limit: number(&v["maxBookingTime"]).filter(|n| *n > 0),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn resp(status: u16, headers: &str, body: Value) -> Response {
+        Response {
+            status,
+            headers: headers.into(),
+            body,
+        }
+    }
+
+    fn url(s: &str) -> Url {
+        match Url::parse(s) {
+            Ok(u) => u,
+            Err(e) => panic!("invalid test url {s}: {e}"),
+        }
+    }
+
+    #[test]
+    fn response_values_and_retry() {
+        crate::tests::CLOCK.set(Some(1_893_481_200_000));
+        let r = resp(
+            429,
+            "Retry-After: 120\r\nretry-after: 999\r\nX-Test:  a \r\nbrokenline\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2",
+            Value::Null,
+        );
+        assert_eq!(r.values("retry-after").collect::<Vec<_>>(), ["120", "999"]);
+        assert_eq!(r.values("X-TEST").collect::<Vec<_>>(), ["a"]);
+        assert_eq!(r.values("missing").count(), 0);
+        assert_eq!(r.retry(), 1_893_481_200_000 + 120_000);
+
+        let later = chrono::DateTime::from_timestamp_millis(1_893_481_260_000)
+            .ok_or("timestamp")
+            .map(|d| d.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+            .unwrap_or_default();
+        let dated = resp(429, &format!("Retry-After: {later}"), Value::Null);
+        assert_eq!(dated.retry(), 1_893_481_260_000);
+        for headers in ["Retry-After: soon", "Retry-After: -5", ""] {
+            assert_eq!(
+                resp(429, headers, Value::Null).retry(),
+                1_893_481_200_000 + 1500,
+                "{headers}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_check_table() {
+        for (status, body, expect) in [
+            (200, json!({}), "ok"),
+            (201, json!({}), "ok"),
+            (299, json!({}), "ok"),
+            (200, json!([]), "protocol"),
+            (204, json!({}), "ok"),
+            (204, json!([]), "protocol"),
+            (401, json!({}), "expired"),
+            (403, json!({}), "expired"),
+            (408, json!({}), "network"),
+            (500, json!({}), "network"),
+            (599, json!({}), "network"),
+            (302, json!({}), "redirect"),
+            (404, json!({}), "protocol"),
+        ] {
+            let result = resp(status, "", body).check();
+            let matched = match expect {
+                "ok" => result.is_ok(),
+                "expired" => matches!(result, Err(Error::Expired)),
+                "network" => matches!(result, Err(Error::Network)),
+                "redirect" => matches!(result, Err(Error::Redirect)),
+                _ => matches!(result, Err(Error::Protocol)),
+            };
+            assert!(matched, "status {status}: {result:?}");
+        }
+        assert!(matches!(
+            resp(429, "", json!({})).check(),
+            Err(Error::Rate(_))
+        ));
+    }
+
+    #[test]
+    fn error_texts() {
+        assert_eq!(
+            Error::Network.text(),
+            "暂时无法连接内网服务，请检查网络或代理"
+        );
+        assert_eq!(
+            Error::Auth.text(),
+            "登录未通过，请检查 W3 账号、密码或额外验证要求"
+        );
+        #[cfg(windows)]
+        assert_eq!(Error::Certificate.text(), "证书或安全连接验证失败");
+        assert_eq!(
+            Error::Redirect.text(),
+            "登录跳转异常，请检查是否需要交互验证"
+        );
+        assert_eq!(Error::Protocol.text(), "会议服务响应格式异常");
+        assert_eq!(Error::PendingApproval.text(), "预约已提交，仍在审批中");
+        assert_eq!(Error::Cancelled.text(), "操作已取消");
+        assert_eq!(Error::Rate(0).text(), "服务限流，稍后重试");
+        assert_eq!(Error::Expired.text(), "会话已失效，请检查账号");
+        #[cfg(not(windows))]
+        assert_eq!(Error::Unavailable.text(), "仅支持 Windows");
+    }
+
+    #[test]
+    fn url_policy_helpers() {
+        assert!(https_target(&url("https://inner.welink.huawei.com:8443/")));
+        assert!(!https_target(&url("http://inner.welink.huawei.com/")));
+        assert!(!https_target(&url("https://user@inner.welink.huawei.com/")));
+        assert!(!https_target(&url("https://inner.welink.huawei.com:0/")));
+        assert!(welink_origin(&url("https://inner.welink.huawei.com/")));
+        assert!(welink_origin(&url("https://api.inner.welink.huawei.com/")));
+        assert!(!welink_origin(&url(
+            "https://inner.welink.huawei.com.example.org/"
+        )));
+        assert!(!welink_origin(&url("https://huawei.com/")));
+
+        assert_eq!(
+            navigation_denial(&url(
+                "https://inner.welink.huawei.com/meetingroom/schedule/v1/bookings"
+            )),
+            Some("path_denied")
+        );
+        assert_eq!(
+            navigation_denial(&url(
+                "https://inner.welink.huawei.com/meetingroom/schedule/v1/bookings/-/roomBookings/-/spans:search"
+            )),
+            Some("path_denied")
+        );
+        assert_eq!(
+            navigation_denial(&url("https://inner.welink.huawei.com/sso/v1/session/token")),
+            Some("path_denied")
+        );
+        assert_eq!(
+            navigation_denial(&url("https://inner.welink.huawei.com/meetingroom/")),
+            None
+        );
+        assert_eq!(
+            navigation_denial(&url("http://login.huawei.com/")),
+            Some("origin_denied")
+        );
+        assert_eq!(
+            navigation_denial(&url(
+                "https://api.inner.welink.huawei.com/meetingroom/schedule/v1/bookings"
+            )),
+            None
+        );
+
+        let trusted = url("https://login.huawei.com/");
+        let untrusted = url("https://example.org/");
+        assert_eq!(
+            redirect_denial(
+                &trusted,
+                &url(
+                    "https://login.inner.welink.huawei.com/sso/v3/auth/callbackCode/switch?code=x"
+                )
+            ),
+            Some("callback_requires_local_code")
+        );
+        assert_eq!(
+            redirect_denial(
+                &untrusted,
+                &url("https://inner.welink.huawei.com/meetingroom/?code=x")
+            ),
+            Some("untrusted_code_issuer")
+        );
+        assert_eq!(
+            redirect_denial(
+                &trusted,
+                &url("https://inner.welink.huawei.com/meetingroom/?code=x")
+            ),
+            None
+        );
+        assert_eq!(
+            redirect_denial(
+                &untrusted,
+                &url("https://inner.welink.huawei.com/meetingroom/?code=")
+            ),
+            None
+        );
+        assert_eq!(
+            redirect_denial(&untrusted, &url("http://inner.welink.huawei.com/")),
+            Some("origin_denied")
+        );
+    }
+
+    #[test]
+    fn path_class_code_clean_parse_and_number() {
+        for (path, expected) in [
+            ("https://inner.welink.huawei.com/meetingroom", "meetingroom"),
+            (
+                "https://inner.welink.huawei.com/meetingroom/index.html",
+                "meetingroom",
+            ),
+            (
+                "https://inner.welink.huawei.com/meetingroom/",
+                "meetingroom",
+            ),
+            ("https://inner.welink.huawei.com/sso/finish", "sso"),
+            ("https://login.huawei.com/login1/rest", "login"),
+            ("https://login.huawei.com/oauth2/authorize", "oauth"),
+            ("https://inner.welink.huawei.com/", "root"),
+            ("https://inner.welink.huawei.com/other", "other"),
+            ("https://inner.welink.huawei.com/meetingroom/other", "other"),
+        ] {
+            assert_eq!(path_class(&url(path)), expected, "{path}");
+        }
+        assert!(has_code(&url("https://inner.welink.huawei.com/?code=x")));
+        assert!(!has_code(&url("https://inner.welink.huawei.com/?code=")));
+        assert!(!has_code(&url(
+            "https://inner.welink.huawei.com/?other=code"
+        )));
+        assert!(clean("plain-token"));
+        assert!(!clean("bad\u{1}token"));
+        assert!(!clean("bad\ntoken"));
+        assert!(parse("https://inner.welink.huawei.com/").is_ok());
+        assert!(matches!(parse("https://[bad"), Err(Error::Redirect)));
+        assert_eq!(number(&json!(42)), Some(42));
+        assert_eq!(number(&json!("42")), Some(42));
+        assert_eq!(number(&json!("4x")), None);
+        assert_eq!(number(&json!(-1)), None);
+        assert_eq!(number(&json!(1.5)), None);
+        assert_eq!(number(&json!(true)), None);
+        assert_eq!(number(&json!(null)), None);
+    }
+}

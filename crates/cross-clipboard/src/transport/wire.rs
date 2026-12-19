@@ -1,6 +1,9 @@
 //! v2：魔数、项数，随后按顺序记录类型、原始字节数、文件名（仅文件项）与原始内容。
 //! 数值为小端，文件名为 UTF-8；元数据单独限长，不占用内容额度。
 use super::{Item, LIMIT, REMOTE_TOO_LARGE, TOO_LARGE};
+
+#[cfg(test)]
+mod tests;
 use std::{io, io::Write, str, sync::Arc};
 
 const MAGIC: &[u8; 8] = b"JCHCLIP2";

@@ -401,7 +401,6 @@ export component AppWindow inherits Window {
     property <length> caption-area: 138px;
     property <length> rail-width: 216px;
     property <length> page-padding: 24px;
-    private property <bool> navigation-enabled: root.confirm-kind == 0 && !root.update-handoff;
 
     // 主题：0 跟随系统，1 浅色，2 深色；自绘配色与控件配色保持一致
     function apply-theme() {
@@ -495,7 +494,7 @@ export component AppWindow inherits Window {
                         icon: 8;
                         placeholder-text: "搜索工具";
                         text <=> root.tool-search;
-                        enabled: root.navigation-enabled;
+                        enabled: root.confirm-kind == 0 && !root.update-handoff;
                         edited(value) => { root.search-tools(value); }
                     }
                     tool-scroll := ScrollView {
@@ -516,7 +515,7 @@ export component AppWindow inherits Window {
                                     icon-tint: tool.category == "文件" ? Design.nav-file
                                         : tool.category == "文档" ? Design.nav-document : Design.nav-developer;
                                     active: tool.id == root.active-tool-id;
-                                    enabled: root.navigation-enabled;
+                                    enabled: root.confirm-kind == 0 && !root.update-handoff;
                                     clicked => { root.select-tool(tool.id); }
                                 }
                             }
@@ -528,8 +527,8 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle { height: 1px; background: Design.line; }
-                    NavItem { height: 32px; text: "设置"; icon: 13; active: root.screen == 7; enabled: root.navigation-enabled; clicked => { root.navigation(7); } }
-                    NavItem { height: 32px; text: "关于"; icon: 1; active: root.screen == 1; enabled: root.navigation-enabled; clicked => { root.navigation(1); } }
+                    NavItem { height: 32px; text: "设置"; icon: 13; active: root.screen == 7; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(7); } }
+                    NavItem { height: 32px; text: "关于"; icon: 1; active: root.screen == 1; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(1); } }
                 }
             }
             // ===== 内容区 =====
@@ -882,7 +881,8 @@ if root.screen == 4: GitPage {
                     system-pressure-stop => root.system-pressure-stop();
                 }
                 if root.screen == 13: WeLinkForwardingPage {
-                    actions-enabled: root.confirm-kind == 0 && !root.update-handoff;
+                    confirm-kind: root.confirm-kind;
+                    update-handoff: root.update-handoff;
                     view: root.welink-view;
                     db-key: root.welink-key;
                     operation: root.welink-operation;
@@ -902,6 +902,8 @@ if root.screen == 4: GitPage {
                     stop-listening => root.red-clipboard-stop();
                 }
                 if root.screen == 15: ProxyManagementPage {
+                    confirm-kind: root.confirm-kind;
+                    update-handoff: root.update-handoff;
                     proxy-pending: root.proxy-pending;
                     proxy-testing: root.proxy-testing;
                     proxy-git-found: root.proxy-git-found;
@@ -1021,7 +1023,6 @@ if root.screen == 4: GitPage {
                 }
                 // 关闭确认不处理目录文件，不需要确认勾选；解压按 X-05 只删完整成功的原包及分卷，
                 // 且 S-02 要求破坏性确认明确告知不可恢复——文案必须说清「永久删除」。
-                // 该文案同时是 gui_smoke 的固定选择器，改动必须与 scripts/gui_smoke.py 同步。
                 if root.confirm-kind == 1: Check { text: "我已确认：成功原包及分卷永久删除（不可恢复）"; checked <=> root.acknowledge; }
                 if root.confirm-kind == 2: Check { text: "我已确认目录、规则及可能的永久删除行为（不可恢复）"; checked <=> root.acknowledge; }
                 // M-07/M-11：MD 合并/拆分的输出冲突确认（不静默覆盖）

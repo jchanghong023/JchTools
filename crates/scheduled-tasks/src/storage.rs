@@ -18,50 +18,63 @@ pub(crate) fn now() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-#[cfg(feature = "test-hooks")]
-pub(crate) fn isolated_root() -> Option<PathBuf> {
-    std::env::var_os("JCHTOOLS_TEST_STATE_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-}
-
-#[cfg(feature = "test-hooks")]
-pub(crate) fn refresh_fixture() -> Option<PathBuf> {
-    isolated_root()?;
-    std::env::var_os("JCHTOOLS_TEST_SCHEDULED_REFRESH_FIXTURE")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_file())
-}
-
-pub(crate) fn refresh_allowed() -> bool {
-    #[cfg(feature = "test-hooks")]
-    if isolated_root().is_some() {
-        return refresh_fixture().is_some();
-    }
-    true
-}
-
 pub(crate) const REFRESH_COMMAND: &str = "codeagent -p hello";
 
-#[cfg(windows)]
-pub(crate) fn refresh_command_limit() -> Duration {
-    #[cfg(feature = "test-hooks")]
-    if refresh_fixture().is_some() {
-        if let Some(ms) = std::env::var("JCHTOOLS_TEST_SCHEDULED_REFRESH_LIMIT_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-        {
-            return Duration::from_millis(ms).min(crate::REFRESH_LIMIT);
-        }
+/// 状态根目录：生产使用 foundation 的用户状态目录；本包 UT 以进程级
+/// `JCHTOOLS_TEST_STATE_DIR` 绝对路径覆盖（见 TestStateRoot），不读写真实状态。
+#[cfg(not(test))]
+pub(crate) fn state_dir() -> Result<PathBuf> {
+    jchtools_foundation::xberg_settings::state_dir()
+}
+
+#[cfg(test)]
+pub(crate) fn state_dir() -> Result<PathBuf> {
+    let path = std::env::var_os("JCHTOOLS_TEST_STATE_DIR").ok_or("定时任务 UT 未设置隔离目录")?;
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err("定时任务 UT 隔离目录必须为绝对路径".into());
     }
-    crate::REFRESH_LIMIT
+    Ok(path)
+}
+
+#[cfg(test)]
+static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// UT 隔离根：持有进程锁并发布测试状态目录，析构时清除。同一进程内的
+/// 数据库测试由此串行，避免环境变量互相干扰；工作线程仍可读取该目录。
+#[cfg(test)]
+pub(crate) struct TestStateRoot {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl TestStateRoot {
+    pub(crate) fn new() -> Self {
+        let guard = TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("创建测试状态目录");
+        std::env::set_var("JCHTOOLS_TEST_STATE_DIR", dir.path());
+        Self { _guard: guard, dir }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestStateRoot {
+    fn drop(&mut self) {
+        std::env::remove_var("JCHTOOLS_TEST_STATE_DIR");
+    }
 }
 
 pub(crate) fn refresh_directory() -> Result<String> {
-    #[cfg(feature = "test-hooks")]
-    let base = isolated_root().unwrap_or_else(std::env::temp_dir);
-    #[cfg(not(feature = "test-hooks"))]
+    #[cfg(test)]
+    let base = state_dir()?;
+    #[cfg(not(test))]
     let base = std::env::temp_dir();
     base.join("JchTools")
         .join("codeagent-refresh")
@@ -85,20 +98,6 @@ pub(crate) fn refresh_task() -> Result<Task> {
     })
 }
 
-fn minute_ms() -> u64 {
-    #[cfg(feature = "test-hooks")]
-    if isolated_root().is_some() {
-        if let Some(value) = std::env::var("JCHTOOLS_TEST_SCHEDULED_MINUTE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v > 0)
-        {
-            return value;
-        }
-    }
-    60_000
-}
-
 fn period(task: &Task) -> Result<i64> {
     let unit = match task.unit {
         IntervalUnit::Minutes => 1,
@@ -106,7 +105,7 @@ fn period(task: &Task) -> Result<i64> {
     };
     task.interval
         .checked_mul(unit)
-        .and_then(|v| v.checked_mul(minute_ms()))
+        .and_then(|v| v.checked_mul(60_000))
         .and_then(|v| i64::try_from(v).ok())
         .filter(|v| *v > 0)
         .ok_or_else(|| "执行周期必须为有效的正整数".into())
@@ -122,7 +121,7 @@ pub(crate) fn open_poll() -> Result<Connection> {
 }
 
 fn open_with_timeout(timeout: Duration) -> Result<Connection> {
-    let root = jchtools_foundation::xberg_settings::state_dir()?;
+    let root = state_dir()?;
     std::fs::create_dir_all(&root).map_err(|_| "无法创建定时任务状态目录")?;
     let db = Connection::open(root.join("scheduled-tasks.sqlite3"))
         .map_err(|_| "无法打开定时任务数据库")?;
@@ -439,7 +438,7 @@ fn history(db: &Connection, id: i64) -> Result<Vec<RunRecord>> {
 }
 
 fn log_path(run_id: i64) -> Result<PathBuf> {
-    Ok(jchtools_foundation::xberg_settings::state_dir()?
+    Ok(state_dir()?
         .join("scheduled-tasks-logs")
         .join(format!("{run_id}.log")))
 }
@@ -615,9 +614,6 @@ pub(crate) fn recover() -> Result<()> {
 
 fn schedule_codeagent(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     const ERROR: &str = "无法初始化 CodeAgent 定时任务";
-    if !refresh_allowed() {
-        return Ok(());
-    }
     // 记录即使在任务删除后也保留，避免重建或误认复用的任务编号。
     let existing: Option<Option<i64>> = tx
         .query_row(
@@ -901,3 +897,6 @@ pub(crate) fn finish(
     .map_err(|_| "无法更新任务状态")?;
     tx.commit().map_err(|_| "无法提交执行结果".into())
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn rar_part_numbers_grow_without_losing_the_original_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = (1..=10)
+        .map(|n| temp.path().join(format!("资料2026.part{n}.RAR")))
+        .collect();
+    for path in &paths {
+        fs::write(path, b"volume").unwrap();
+    }
+    let actual = VolumeScheme::RarParts
+        .actual_paths(
+            &paths[0],
+            &ArchiveVolumes {
+                kind: "Rar5".into(),
+                count: 10,
+                new_rar_names: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(actual, paths);
+}
+
+#[test]
+fn corroborated_volume_count_cannot_claim_directories_or_incompatible_tails() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("data.rar");
+    fs::write(&archive, b"archive").unwrap();
+    fs::create_dir(temp.path().join("data.r00")).unwrap();
+    let mut info = ArchiveVolumes {
+        kind: "rar".into(),
+        count: 2,
+        new_rar_names: false,
+    };
+    let actual = |info: &ArchiveVolumes| VolumeScheme::OldRar.actual_paths(&archive, info);
+    assert!(actual(&info)
+        .unwrap_err()
+        .to_string()
+        .contains("不是普通文件"));
+    info.new_rar_names = true;
+    assert!(actual(&info).unwrap_err().to_string().contains("新式卷名"));
+    info.new_rar_names = false;
+    info.count = 102;
+    assert!(actual(&info).unwrap_err().to_string().contains("超出"));
+    assert_eq!(fs::read(&archive).unwrap(), b"archive");
+}
+
+#[test]
+fn part_rar_oversized_index_is_rejected_with_volume_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("pack.part1.rar");
+    fs::write(&archive, b"first").unwrap();
+    fs::write(
+        temp.path().join("pack.part199999999999999999999.rar"),
+        b"tail",
+    )
+    .unwrap();
+    let set = volume_set(&archive).unwrap();
+    let error = x10_volume_precheck("pack.part1.rar", &archive, &set).unwrap_err();
+    assert!(error.to_string().contains("编号超出"), "{error:#}");
+}
+
+#[test]
+fn stream_names_restore_only_one_container_suffix() {
+    for (input, expected) in [
+        ("资料.TGZ", "资料.tar"),
+        ("data.tar.TGZ", "data.tar"),
+        ("data.tar.xz", "data.tar"),
+        ("data.tbz", "data.tar"),
+        ("data.unknown", "data"),
+        (".gz", ".gz"),
+    ] {
+        assert_eq!(stream_member_name(Path::new(input)), expected, "{input}");
+    }
+}
+
+#[test]
     #[rustfmt::skip]
     fn numbered_volume_growth_actual_paths_and_precheck_cross_999() {
         let temp = tempfile::tempdir().unwrap();

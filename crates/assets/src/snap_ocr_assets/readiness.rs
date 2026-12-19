@@ -6,13 +6,9 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
 
-/// 测试支持构建的资产根覆盖：`JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT`
-/// 指向绝对路径时，资产根与截图服务管道名（见 [`pipe_name`]）一并脱离生产
-/// 位置——无头测试因此既不会 spawn 真实 worker（readiness 对隔离根必然
-/// 失败），也不会向真实用户会话的服务管道发送请求（生产名可被真实服务应答，
-/// attach-main-exe 会改写其 launcher.json）。
+/// 仅单元测试从隔离夹具读取截图资产，不回退到安装目录。
 fn test_asset_root_override() -> Option<PathBuf> {
-    if !(cfg!(test) || cfg!(feature = "test-hooks")) {
+    if !cfg!(test) {
         return None;
     }
     std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT")
@@ -32,23 +28,14 @@ pub fn asset_root() -> PathBuf {
 
 /// 截图服务命名管道名：`\\.\pipe\jchtools-snap-ocr-<hash>`，hash 为当前进程
 /// TokenUser SID、TokenSessionId 和实际安装目录 SHA-256 的前 16 个小写字符。
-/// 身份查询失败时拒绝连接；测试资产根覆盖仍派生测试专用名。
+/// 身份查询失败时拒绝连接。
 pub fn pipe_name() -> Result<String, String> {
-    // C'-1：同一覆盖变量驱动管道名隔离——无头 GUI 测试的监督线程只会 ping
-    // 测试专用名（无服务监听，连接必然失败），不会触碰真实用户会话的服务。
-    if let Some(root) = test_asset_root_override() {
-        let mut identity = b"test:".to_vec();
-        identity.extend_from_slice(root.as_os_str().as_encoded_bytes());
-        let digest = Sha256::digest(&identity);
-        let mut hash = String::with_capacity(16);
-        for byte in digest.iter().take(8) {
-            // 两位十六进制，无格式化失败路径。
-            let _ = write!(&mut hash, "{byte:02x}");
-        }
-        return Ok(format!(r"\\.\pipe\jchtools-snap-ocr-test-{hash}"));
-    }
     let identity = jchtools_foundation::process_identity::user_session_key()?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    pipe_at(identity, &executable)
+}
+
+pub(super) fn pipe_at(identity: &str, executable: &Path) -> Result<String, String> {
     let install = executable
         .parent()
         .ok_or("无法确定后台安装目录")?
@@ -78,25 +65,35 @@ fn bundled_worker() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute() && p.is_file());
     }
-    let path = jchtools_foundation::xberg_settings::application_directory()
-        .ok()?
-        .join(WORKER_EXE_NAME);
+    worker_beside(&jchtools_foundation::xberg_settings::application_directory().ok()?)
+}
+
+pub(super) fn worker_beside(application: &Path) -> Option<PathBuf> {
+    let path = application.join(WORKER_EXE_NAME);
     path.is_file().then_some(path)
 }
 
 pub fn worker_install_path() -> Result<PathBuf, String> {
-    if let Some(path) = bundled_worker() {
-        let manifest = load_manifest()?;
+    worker_install_path_with(bundled_worker(), asset_root, load_manifest)
+}
+
+pub(super) fn worker_install_path_with(
+    bundled: Option<PathBuf>,
+    root: impl FnOnce() -> PathBuf,
+    manifest: impl FnOnce() -> Result<super::manifest::SnapAssetManifest, String>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = bundled {
+        let manifest = manifest()?;
         let worker = manifest.workers.first().ok_or("后台服务清单缺失")?;
         verify_bundled_worker(&path, worker)?;
         return Ok(path);
     }
-    let manifest = load_manifest()?;
+    let manifest = manifest()?;
     let worker = manifest
         .workers
         .first()
         .ok_or_else(|| "截图 OCR 工作进程清单缺失".to_string())?;
-    let root = asset_root();
+    let root = root();
     worker_ready(worker, &root).map_err(|error| format!("截图 OCR 工作进程校验失败：{error}"))?;
     Ok(root.join(&worker.install_path))
 }
@@ -142,7 +139,17 @@ pub fn readiness_at(runtime: &Path) -> Result<(), String> {
 fn check_readiness(runtime: Option<&Path>) -> Result<(), String> {
     let manifest = load_manifest()?;
     let root = asset_root();
-    local_asset_readiness(&manifest.assets, &root)?;
+    check_readiness_for(&manifest, &root, || {
+        snapshot_readiness_with(runtime, resolve_xberg_component)
+    })
+}
+
+pub(super) fn check_readiness_for(
+    manifest: &super::manifest::SnapAssetManifest,
+    root: &Path,
+    check_inference: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    local_asset_readiness(&manifest.assets, root)?;
     let worker = manifest
         .workers
         .first()
@@ -153,11 +160,8 @@ fn check_readiness(runtime: Option<&Path>) -> Result<(), String> {
             worker.id
         ));
     }
-    worker_readiness(worker, &root)?;
-    match runtime {
-        Some(runtime) => snapshot_readiness(runtime),
-        None => readiness_inference_pack(&root),
-    }
+    worker_readiness(worker, root)?;
+    check_inference()
 }
 
 pub(super) fn local_asset_readiness(assets: &[SnapAsset], root: &Path) -> Result<(), String> {
@@ -184,12 +188,24 @@ pub(super) fn local_asset_readiness(assets: &[SnapAsset], root: &Path) -> Result
 
 /// 截图就绪与 worker 启动共用完整的 snapshot 成员清单；共同运行库不可遗漏，
 /// 文档模型与音频可选资产不构成截图场景前置条件（XB-09）。
-pub(super) fn readiness_inference_pack(root: &Path) -> Result<(), String> {
-    let component = xberg_inference_ready(root)?;
-    jchtools_xberg::xberg_runtime::validate_assets(&component, "snapshot")
+pub(super) fn readiness_inference_pack(_root: &Path) -> Result<(), String> {
+    snapshot_readiness_with(None, resolve_xberg_component)
 }
 
-fn snapshot_readiness(component: &Path) -> Result<(), String> {
+pub(super) fn snapshot_readiness_with(
+    runtime: Option<&Path>,
+    configured_component: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<(), String> {
+    match runtime {
+        Some(runtime) => snapshot_readiness(runtime),
+        None => {
+            let component = configured_component()?;
+            snapshot_readiness(&component)
+        }
+    }
+}
+
+pub(super) fn snapshot_readiness(component: &Path) -> Result<(), String> {
     xberg_layout_ready(component)?;
     jchtools_xberg::xberg_runtime::validate_assets(component, "snapshot")
 }

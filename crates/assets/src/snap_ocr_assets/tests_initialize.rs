@@ -1,5 +1,8 @@
 use super::tests_support::{redirect_component_env, sha256_bytes};
+use crate::asset_util::AssetDownloader;
+use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 // P3-18 / O-06 / O-09：用已回填 worker 清单和有效 Xberg 成员实际初始化，
@@ -47,17 +50,17 @@ fn review_remediation_initialize_worker_failure(
             fs::write(target, b"local-component").expect("预置有效的本地组件成员");
         }
     }
-    jchtools_foundation::xberg_settings::save(&component).expect("保存组件目录");
-    super::readiness_inference_pack(root).expect("Xberg 前置条件必须就绪");
+    super::snapshot_readiness(&component).expect("Xberg 前置条件必须就绪");
     let staging = root.join(".staging-review-remediation-worker");
     fs::create_dir_all(&staging).expect("创建初始化暂存目录");
-    let error = super::initialize_staged(
+    let error = super::initialize_staged_at_component(
         &manifest,
         &AtomicBool::new(false),
         &mut |_| {},
         &staging,
         root,
-        &mut super::NetworkDownloader,
+        &component,
+        &mut no_download(),
     )
     .expect_err("缺失或损坏 worker 的实际初始化必须失败，不得回退其他副本");
     assert!(
@@ -150,7 +153,6 @@ fn initialize_cancellation_before_notice_install_preserves_existing_notice() {
             fs::write(target, b"local-component").expect("预置本地组件成员");
         }
     }
-    jchtools_foundation::xberg_settings::save(&component).expect("保存组件目录");
     let licenses = root.join("licenses");
     fs::create_dir_all(&licenses).expect("创建原有许可证目录");
     let notice = licenses.join("THIRD_PARTY_NOTICES.md");
@@ -158,7 +160,7 @@ fn initialize_cancellation_before_notice_install_preserves_existing_notice() {
     let staging = root.join(".staging-cancel-notice");
     fs::create_dir_all(&staging).expect("创建本轮暂存目录");
     let cancel = AtomicBool::new(false);
-    let result = super::initialize_staged(
+    let result = super::initialize_staged_at_component(
         &manifest,
         &cancel,
         &mut |message| {
@@ -168,7 +170,8 @@ fn initialize_cancellation_before_notice_install_preserves_existing_notice() {
         },
         &staging,
         root,
-        &mut super::NetworkDownloader,
+        &component,
+        &mut no_download(),
     );
     let error = result.expect_err("提交 notice 前取消必须返回取消");
     assert!(error.contains("取消"), "{error}");
@@ -240,8 +243,7 @@ fn initialize_cleans_stale_staging_residue_at_entry() {
     )
     .expect("预置残留文件");
 
-    let cancel = AtomicBool::new(true);
-    let _ = super::initialize(&cancel, |_message: String| {});
+    assert_cancelled_initialize_at(root);
 
     assert!(
         !residue.exists(),
@@ -275,8 +277,7 @@ fn initialize_skips_undeletable_stale_staging_and_continues() {
             .open(locked.join("inner.txt"))
             .expect("持有无共享删除句柄");
 
-        let cancel = AtomicBool::new(true);
-        let _ = super::initialize(&cancel, |_message: String| {});
+        assert_cancelled_initialize_at(root);
     }
     assert!(!normal.exists(), "普通残留必须被清理");
     assert!(
@@ -316,8 +317,7 @@ fn initialize_cleans_stale_expected_tag_residue_at_entry() {
     let keep_backup = inference.join(".old-deadbeef");
     fs::create_dir_all(&keep_backup).expect("预置旧备份残留");
 
-    let cancel = AtomicBool::new(true);
-    let _ = super::initialize(&cancel, |_message: String| {});
+    assert_cancelled_initialize_at(root);
 
     assert!(
         !residue.exists(),
@@ -327,4 +327,442 @@ fn initialize_cleans_stale_expected_tag_residue_at_entry() {
         keep_backup.exists(),
         ".old-* 备份不在初始化入口清扫范围（由原子替换路径管理），必须保留"
     );
+}
+
+// ── install_asset：文件/zip 成员下载落位（假下载器供给内存字节）──
+
+struct FixtureDownloader {
+    files: HashMap<String, Vec<u8>>,
+    calls: usize,
+}
+
+fn no_download() -> FixtureDownloader {
+    FixtureDownloader {
+        files: HashMap::new(),
+        calls: 0,
+    }
+}
+
+fn assert_cancelled_initialize_at(root: &Path) {
+    let result = super::initialize_with(
+        &AtomicBool::new(true),
+        &mut |_| {},
+        || root.to_owned(),
+        || panic!("取消后不得加载安装清单"),
+        || Err("尚未安装".into()),
+        |_| panic!("取消后不得解析共享配置"),
+        &mut no_download(),
+    );
+    assert_eq!(result, Err("用户已取消初始化".into()));
+}
+
+impl AssetDownloader for FixtureDownloader {
+    fn download(
+        &mut self,
+        url: &str,
+        destination: &Path,
+        _expected_size: u64,
+        _expected_sha256: &str,
+        _cancel: &AtomicBool,
+        _progress: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
+        self.calls += 1;
+        let bytes = self
+            .files
+            .get(url)
+            .ok_or_else(|| format!("无夹具字节：{url}"))?;
+        fs::write(destination, bytes).map_err(|error| error.to_string())
+    }
+}
+
+fn install_test_asset(
+    id: &str,
+    url: &str,
+    archive_type: &str,
+    install_path: Option<&str>,
+    bytes: &[u8],
+    members: Vec<super::SnapMember>,
+) -> super::SnapAsset {
+    super::SnapAsset {
+        id: id.to_string(),
+        url: url.to_string(),
+        archive_type: archive_type.to_string(),
+        install_path: install_path.map(str::to_string),
+        size_bytes: bytes.len() as u64,
+        sha256: sha256_bytes(bytes),
+        members,
+        license: super::SnapLicense {
+            component: "测试组件".to_string(),
+            license: "MIT".to_string(),
+            source: "https://fixtures.invalid".to_string(),
+        },
+    }
+}
+
+fn zip_bytes(members: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        for (name, bytes) in members {
+            writer
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .expect("写入 zip 成员");
+            writer.write_all(bytes).expect("写入 zip 成员内容");
+        }
+        writer.finish().expect("完成 zip");
+    }
+    cursor.into_inner()
+}
+
+fn install_manifest(assets: Vec<super::SnapAsset>) -> super::SnapAssetManifest {
+    let worker_bytes = b"worker-bytes";
+    super::SnapAssetManifest {
+        schema_version: 1,
+        assets,
+        workers: vec![super::SnapWorker {
+            id: "snap-ocr-worker".to_string(),
+            status: "ok".to_string(),
+            url: "https://fixtures.invalid/worker.exe".to_string(),
+            archive_type: "file".to_string(),
+            install_path: "worker/v0.1.2/snap-ocr-worker.exe".to_string(),
+            size_bytes: worker_bytes.len() as u64,
+            sha256: sha256_bytes(worker_bytes),
+            members: vec![],
+            license: super::SnapLicense {
+                component: "worker".to_string(),
+                license: "MIT".to_string(),
+                source: "https://fixtures.invalid".to_string(),
+            },
+        }],
+        xberg_inference: None,
+    }
+}
+
+#[test]
+fn initialize_staged_installs_file_and_zip_assets_then_notice() {
+    let guard = redirect_component_env();
+    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
+    let root = guard.root.path();
+    let component = root.join("component");
+    super::tests_support::write_snapshot_component(&component);
+
+    let worker_path = root.join("worker/v0.1.2/snap-ocr-worker.exe");
+    fs::create_dir_all(worker_path.parent().expect("worker 父目录")).expect("创建 worker 目录");
+    fs::write(&worker_path, b"worker-bytes").expect("预置 worker");
+
+    let file_payload = b"file-payload".to_vec();
+    let archive = zip_bytes(&[("a.txt", b"member-a"), ("dir/b.txt", b"member-b")]);
+    // zip 第一个成员已在最终位置校验通过：安装时应跳过原子落位复用它，
+    // 第二个成员缺失才经解包补齐。
+    let member_a_target = root.join("pkg/a.txt");
+    fs::create_dir_all(&member_a_target.parent().expect("成员父目录")).expect("创建成员目录");
+    fs::write(&member_a_target, b"member-a").expect("预置已校验成员");
+
+    let manifest = install_manifest(vec![
+        install_test_asset(
+            "file-asset",
+            "https://fixtures.invalid/file.bin",
+            "file",
+            Some("data.bin"),
+            &file_payload,
+            vec![],
+        ),
+        install_test_asset(
+            "zip-asset",
+            "https://fixtures.invalid/pack.zip",
+            "zip",
+            None,
+            &archive,
+            vec![
+                super::SnapMember {
+                    path: "a.txt".to_string(),
+                    install_path: "pkg/a.txt".to_string(),
+                    size_bytes: b"member-a".len() as u64,
+                    sha256: sha256_bytes(b"member-a"),
+                },
+                super::SnapMember {
+                    path: "dir/b.txt".to_string(),
+                    install_path: "pkg/dir/b.txt".to_string(),
+                    size_bytes: b"member-b".len() as u64,
+                    sha256: sha256_bytes(b"member-b"),
+                },
+            ],
+        ),
+    ]);
+    let mut downloader = FixtureDownloader {
+        files: HashMap::from([
+            (
+                "https://fixtures.invalid/file.bin".to_string(),
+                file_payload.clone(),
+            ),
+            ("https://fixtures.invalid/pack.zip".to_string(), archive),
+        ]),
+        calls: 0,
+    };
+    let staging = root.join(".staging-install");
+    fs::create_dir_all(&staging).expect("创建 staging");
+    let result = super::initialize_staged_at_component(
+        &manifest,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        &staging,
+        root,
+        &component,
+        &mut downloader,
+    );
+    result.expect("工作进程及显式组件完整，文件、归档与许可证已落位");
+    assert_eq!(downloader.calls, 2, "文件与 zip 资产各下载一次");
+    assert_eq!(
+        fs::read(root.join("data.bin")).expect("文件资产已落位"),
+        file_payload
+    );
+    assert_eq!(
+        fs::read(&member_a_target).expect("已校验成员保留"),
+        b"member-a"
+    );
+    assert_eq!(
+        fs::read(root.join("pkg/dir/b.txt")).expect("缺失成员已补齐"),
+        b"member-b"
+    );
+    let notice = fs::read_to_string(root.join("licenses/THIRD_PARTY_NOTICES.md"))
+        .expect("许可证 notice 应在最终 readiness 前原子落位");
+    assert!(notice.contains("测试组件"), "{notice}");
+}
+
+#[test]
+fn initialize_staged_rejects_unsupported_archive_type_after_download() {
+    let guard = redirect_component_env();
+    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
+    let root = guard.root.path();
+    let payload = b"rar-payload".to_vec();
+    let manifest = install_manifest(vec![install_test_asset(
+        "rar-asset",
+        "https://fixtures.invalid/pack.rar",
+        "rar",
+        None,
+        &payload,
+        vec![],
+    )]);
+    let mut downloader = FixtureDownloader {
+        files: HashMap::from([("https://fixtures.invalid/pack.rar".to_string(), payload)]),
+        calls: 0,
+    };
+    let staging = root.join(".staging-rar");
+    fs::create_dir_all(&staging).expect("创建 staging");
+    let error = super::initialize_staged_with(
+        &manifest,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        &staging,
+        root,
+        &mut downloader,
+        &|_| panic!("不支持的归档不得进入就绪检查"),
+        &|| panic!("安装失败不得进入就绪检查"),
+    )
+    .expect_err("未知归档格式必须在下载校验后被拒绝");
+    assert!(error.contains("不支持的资产归档格式"), "{error}");
+    assert_eq!(downloader.calls, 1);
+}
+
+#[test]
+fn initialize_staged_reuses_verified_assets_without_download() {
+    let guard = redirect_component_env();
+    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
+    let root = guard.root.path();
+    let component = root.join("component");
+    super::tests_support::write_snapshot_component(&component);
+    let worker_path = root.join("worker/v0.1.2/snap-ocr-worker.exe");
+    fs::create_dir_all(worker_path.parent().expect("worker 父目录")).expect("创建 worker 目录");
+    fs::write(&worker_path, b"worker-bytes").expect("预置 worker");
+    let payload = b"ready-payload".to_vec();
+    fs::write(root.join("data.bin"), &payload).expect("预置已校验文件资产");
+    let manifest = install_manifest(vec![install_test_asset(
+        "file-asset",
+        "https://fixtures.invalid/file.bin",
+        "file",
+        Some("data.bin"),
+        &payload,
+        vec![],
+    )]);
+    let mut downloader = FixtureDownloader {
+        files: HashMap::new(),
+        calls: 0,
+    };
+    let staging = root.join(".staging-reuse");
+    fs::create_dir_all(&staging).expect("创建 staging");
+    let result = super::initialize_staged_at_component(
+        &manifest,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        &staging,
+        root,
+        &component,
+        &mut downloader,
+    );
+    result.expect("已校验资产足以完成初始化");
+    assert_eq!(downloader.calls, 0, "已校验资产不得重复下载");
+}
+
+#[test]
+fn initialization_cleans_staging_after_success_and_reuses_completed_install() {
+    let guard = redirect_component_env();
+    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
+    let root = guard.root.path();
+    let component = root.join("component");
+    super::tests_support::write_snapshot_component(&component);
+    let worker_path = root.join("worker/v0.1.2/snap-ocr-worker.exe");
+    fs::create_dir_all(worker_path.parent().expect("worker 父目录")).expect("创建 worker 目录");
+    fs::write(&worker_path, b"worker-bytes").expect("预置 worker");
+    let url = "https://fixtures.invalid/file.bin";
+    let payload = b"asset bytes";
+    let manifest = || install_manifest(vec![install_test_asset(
+        "new-file",
+        url,
+        "file",
+        Some("data.bin"),
+        payload,
+        vec![],
+    )]);
+    let check_inference = || super::snapshot_readiness(&component);
+    let check_ready = || {
+        super::readiness::check_readiness_for(&manifest(), root, check_inference)
+    };
+    let cancel = AtomicBool::new(false);
+    let mut downloader = FixtureDownloader {
+        files: HashMap::from([(url.to_string(), payload.to_vec())]),
+        calls: 0,
+    };
+    super::initialize_with(
+        &cancel,
+        &mut |_| {},
+        || root.to_owned(),
+        || Ok(manifest()),
+        check_ready,
+        |_| check_inference(),
+        &mut downloader,
+    )
+    .expect("成功安装");
+    assert_eq!(fs::read(root.join("data.bin")).expect("已落位"), payload);
+    let notices = root.join("licenses/THIRD_PARTY_NOTICES.md");
+    assert!(notices.is_file());
+    assert!(fs::read_dir(root).expect("读取缓存").all(|entry| {
+        !entry.expect("读取条目").file_name().to_string_lossy().starts_with(".staging-")
+    }));
+    super::initialize_with(
+        &cancel,
+        &mut |_| {},
+        || root.to_owned(),
+        || panic!("已就绪时不再加载安装清单"),
+        check_ready,
+        |_| panic!("已就绪时不进入安装"),
+        &mut downloader,
+    )
+    .expect("就绪状态不重复下载");
+    assert_eq!(downloader.calls, 1);
+}
+
+#[test]
+fn initialization_removes_staging_but_keeps_notice_when_optional_asset_fails() {
+    let dir = tempfile::tempdir().expect("隔离目录");
+    let root = dir.path();
+    fs::create_dir(root.join("licenses")).expect("预置许可证目录");
+    let notice = root.join("licenses/THIRD_PARTY_NOTICES.md");
+    fs::write(&notice, b"current notices").expect("现有许可证");
+    let url = "https://fixtures.invalid/file.bin";
+    let mut downloader = FixtureDownloader {
+        files: HashMap::from([(url.to_string(), b"bad".to_vec())]),
+        calls: 0,
+    };
+    let error = super::initialize_with(
+        &AtomicBool::new(false),
+        &mut |_| {},
+        || root.to_owned(),
+        || Ok(install_manifest(vec![install_test_asset(
+            "new-file", url, "file", Some("data.bin"), b"new", vec![]
+        )])),
+        || Err("尚未安装".into()),
+        |_| panic!("下载校验失败时未到推理检查"),
+        &mut downloader,
+    )
+    .expect_err("忽略了暂存文件校验");
+    assert!(error.contains("下载内容校验失败"), "{error}");
+    assert_eq!(fs::read(&notice).expect("许可证未被替换"), b"current notices");
+    assert!(!root.join("data.bin").exists());
+    assert_eq!(fs::read_dir(root).expect("仅保留许可证目录").count(), 1);
+}
+
+#[test]
+fn manifest_placeholders_block_readiness_and_never_publish_installation_notice() {
+    use super::readiness::check_readiness_for;
+    let root = tempfile::tempdir().expect("隔离目录");
+    let dir = root.path();
+    let component = dir.join("runtime");
+    super::tests_support::write_snapshot_component(&component);
+    let mut manifest = install_manifest(vec![]);
+    manifest.workers[0].status = "pending-build".into();
+    manifest.workers[0].size_bytes = 0;
+    manifest.workers[0].sha256 = "PENDING-BUILD".into();
+
+    let not_ready = check_readiness_for(&manifest, dir, || {
+        panic!("随包工作进程尚未发布，应优先返回占位错误")
+    });
+    assert!(not_ready.expect_err("占位不得标记就绪").contains("尚未发布"));
+    let staging = dir.join(".staging");
+    let result = super::initialize_staged_at_component(
+        &manifest,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        &staging,
+        dir,
+        &component,
+        &mut no_download(),
+    );
+    assert!(result.expect_err("不可初始化未发布工作进程").contains("尚未发布"));
+    assert!(!dir.join("licenses/THIRD_PARTY_NOTICES.md").exists());
+}
+
+#[test]
+fn missing_or_corrupt_archive_member_is_not_installed() {
+    let root = tempfile::tempdir().expect("隔离目录");
+    let dir = root.path();
+    fs::write(dir.join("model.onnx"), b"old-model").expect("预置型号");
+    let url = "https://fixtures.invalid/models.zip";
+    let expected = b"new-model";
+    for (entry, actual) in [
+        ("wrong.onnx", &expected[..]),
+        ("model.onnx", &b"bad-model"[..]),
+    ] {
+        let archive = zip_bytes(&[(entry, actual)]);
+        let manifest = install_manifest(vec![install_test_asset(
+            "model-archive",
+            url,
+            "zip",
+            None,
+            &archive,
+            vec![super::SnapMember {
+                path: "model.onnx".into(),
+                install_path: "model.onnx".into(),
+                size_bytes: expected.len() as u64,
+                sha256: sha256_bytes(expected),
+            }],
+        )]);
+        let mut downloader = FixtureDownloader {
+            files: HashMap::from([(url.to_owned(), archive)]),
+            calls: 0,
+        };
+        let error = super::initialize_with(
+            &AtomicBool::new(false),
+            &mut |_| {},
+            || dir.to_owned(),
+            || Ok(manifest),
+            || Err("需要更新模型".into()),
+            |_| panic!("损坏的模型不进入就绪检查"),
+            &mut downloader,
+        )
+        .expect_err("不能把归档内未通过校验的成员落位");
+        assert!(error.contains("model-archive 成员 model.onnx 校验失败"), "{error}");
+        assert_eq!(fs::read(dir.join("model.onnx")).expect("旧模型保留"), b"old-model");
+        assert_eq!(fs::read_dir(dir).expect("仅剩原模型").count(), 1);
+    }
 }

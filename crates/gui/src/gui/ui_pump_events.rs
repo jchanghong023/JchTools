@@ -1,14 +1,14 @@
 //! 界面事件泵的事件排空骨架与核心任务事件（Status/Log/Ready/Done/Failed）及 finish_task 收尾；
 //! 计划页/设置协议/解压/MD·转换/Git 终态与实时指标处理器分置 ui_pump_events_* 子模块（自 gui.rs 拆分）。
+use super::ui_pump::PumpView;
 use super::{
-    apply_summary, load_plan_state, push_event_log, reload_after_failed, request_fail_page,
-    wake_event_loop, AppWindow, Event, PathBuf, PlanQuery, PlanRow, Rc, RuntimeMode, Summary, Tool,
-    UiPump, VecModel,
+    apply_summary, push_event_log, reload_after_failed, Event, PathBuf, PlanQuery, PlanRow, Rc,
+    RuntimeMode, Summary, Tool, UiPump, VecModel,
 };
 
 impl UiPump {
     /// 排空一批事件；返回是否处理过任务收尾，供日志刷新决定是否跳过节流。
-    pub(super) fn drain(&self, ui: &AppWindow) -> bool {
+    pub(super) fn drain(&self, ui: &impl PumpView) -> bool {
         const BATCH: usize = 256;
         let mut terminal = false;
         let mut processed = 0;
@@ -130,14 +130,14 @@ impl UiPump {
         }
         // 本次结果唤醒可能已被合并；即使已不忙，也要接着排空剩余消息。
         if processed == BATCH {
-            wake_event_loop();
+            ui.wake();
         }
         terminal
     }
     /// Event::Failed 终态收尾（自 drain 抽出，与 finish_* 家族对齐）：取消识别、
     /// 五字段清态、失败/取消双文案、计划与失败列表刷新及 close_after 补查。
     /// 语句顺序与借用范围（reload_after_failed 前的借用释放）原样保留。
-    fn handle_failed(&self, ui: &AppWindow, error: &str) {
+    fn handle_failed(&self, ui: &impl PumpView, error: &str) {
         // 用户点了“取消任务”时不要用红色错误条报同一个消息：取消是预期操作，不是故障。
         let (cancelled, read_only_analysis) = {
             let s = self.state.borrow();
@@ -207,15 +207,15 @@ impl UiPump {
         // 供查看（仅解压任务存在时；其他工具的失败与该列表无关）。
         if self.state.borrow().extract_task.is_some() {
             let page = self.state.borrow().fail_page;
-            request_fail_page(&self.state, page);
+            ui.request_fail_page(&self.state, page);
         }
         if self.close_after_if_idle(ui) {
-            let _ = slint::quit_event_loop();
+            ui.quit();
         }
     }
     /// Event::Error 的计划页恢复段（自 drain 抽出）：有任务且空闲时按当前状态
     /// 恢复分页控件与页码标签，避免筛选失败后的永久中间态。
-    fn restore_plan_controls_after_error(&self, ui: &AppWindow) {
+    fn restore_plan_controls_after_error(&self, ui: &impl PumpView) {
         if ui.get_has_task() && !ui.get_busy() {
             let s = self.state.borrow();
             let page = s.page;
@@ -230,7 +230,7 @@ impl UiPump {
     /// 分析结束与整理结束是事件自身的确定性结论，不依赖库读取（C-11 如实展示）。
     pub(super) fn finish_task(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         path: PathBuf,
         summary: &Summary,
         analysis: bool,
@@ -280,7 +280,7 @@ impl UiPump {
         // 旧行在此窗口内仍可交互，会把勾选写进新任务库的同 id 动作。
         ui.set_plans(Rc::new(VecModel::from(Vec::<PlanRow>::new())).into());
         // 页面与就绪快照同一次开库取回：快照落地后按库真值点亮或禁用执行（C-11）。
-        load_plan_state(
+        ui.load_plan(
             &self.out,
             &self.state.borrow().plan_load,
             path,
@@ -288,7 +288,7 @@ impl UiPump {
             PlanQuery::page(0, 0, filter, false),
         );
         if self.close_after_if_idle(ui) {
-            let _ = slint::quit_event_loop();
+            ui.quit();
         }
     }
 }

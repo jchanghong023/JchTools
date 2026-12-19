@@ -103,13 +103,15 @@ impl Drop for Guard {
     }
 }
 
-fn fallback_directory(state_dir: Option<&Path>) -> Option<PathBuf> {
-    if cfg!(any(test, feature = "test-hooks")) {
-        state_dir.map(|path| path.join("logs-fallback"))
-    } else {
-        directories_next::BaseDirs::new()
-            .map(|directories| directories.data_local_dir().join("JchTools").join("Logs"))
-    }
+#[cfg(test)]
+pub(super) fn fallback_directory(state_dir: Option<&Path>) -> Option<PathBuf> {
+    state_dir.map(|path| path.join("logs-fallback"))
+}
+
+#[cfg(not(test))]
+pub(super) fn fallback_directory(_state_dir: Option<&Path>) -> Option<PathBuf> {
+    directories_next::BaseDirs::new()
+        .map(|directories| directories.data_local_dir().join("JchTools").join("Logs"))
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +151,7 @@ impl RetentionWait {
 pub(super) fn open_diagnostics(
     state_dir: Option<&Path>,
     wait: RetentionWait,
+    fallback: impl FnOnce(Option<&Path>) -> Option<PathBuf>,
 ) -> Option<(BoundedAppender, u64, Option<io::Error>)> {
     let primary = state_dir
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
@@ -156,7 +159,7 @@ pub(super) fn open_diagnostics(
     match primary {
         Ok((writer, removed)) => Some((writer, removed, None)),
         Err(primary_error) => {
-            let Some(fallback) = fallback_directory(state_dir) else {
+            let Some(fallback) = fallback(state_dir) else {
                 report_stderr(format_args!(
                     "event=diagnostic_init_failed stage=primary error_type={:?} error_code={:?}",
                     primary_error.kind(),

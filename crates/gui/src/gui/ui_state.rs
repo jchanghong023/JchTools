@@ -1,24 +1,12 @@
 //! 界面状态同步：目录 probe、invalidate、主题、范围提示与日志面板（自 gui.rs 拆分）。
-#[cfg(test)]
-use super::gui_tests;
 use super::{
-    load_plan_state, registry, wake_event_loop, AppWindow, Arc, Config, EventSender,
-    IdleDirectoryMessage, IdleDirectoryRequest, Path, PlanQuery, Rc, RefCell, State, Tool, ToolRow,
+    registry, ui_pump::PumpView, wake_event_loop, Arc, Config, EventSender, IdleDirectoryMessage,
+    IdleDirectoryQueue, IdleDirectoryRequest, Path, PlanQuery, Rc, RefCell, State, Tool, ToolRow,
     VecDeque, VecModel,
 };
+use std::sync::mpsc;
 
 fn idle_directory_is_dir(path: &Path) -> bool {
-    #[cfg(test)]
-    {
-        let probe = gui_tests::review_remediation_directory_probes()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(path)
-            .cloned();
-        if let Some(probe) = probe {
-            return probe();
-        }
-    }
     path.is_dir()
 }
 
@@ -33,11 +21,11 @@ pub(super) fn invalidate_idle_directory(state: &State) -> u64 {
     generation
 }
 
-fn start_idle_directory_probe(ui: &AppWindow, state: &State, generation: u64) {
+fn start_idle_directory_probe(ui: &impl PumpView, state: &State, generation: u64) {
     ui.set_status("正在检查目录…".into());
-    let queue = Arc::clone(&state.idle_directory_queue);
     {
-        let mut queued = queue
+        let mut queued = state
+            .idle_directory_queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queued.pending = Some(IdleDirectoryRequest {
@@ -50,8 +38,24 @@ fn start_idle_directory_probe(ui: &AppWindow, state: &State, generation: u64) {
         }
         queued.running = true;
     }
+    ui.probe_directory(state);
+}
+
+pub(super) fn spawn_idle_directory_probe(state: &State) {
+    let queue = Arc::clone(&state.idle_directory_queue);
     let sender = state.idle_directory_sender.clone();
-    std::thread::spawn(move || loop {
+    std::thread::spawn(move || {
+        run_idle_directory_probes(&queue, &sender, idle_directory_is_dir, wake_event_loop);
+    });
+}
+
+fn run_idle_directory_probes(
+    queue: &std::sync::Mutex<IdleDirectoryQueue>,
+    sender: &mpsc::Sender<IdleDirectoryMessage>,
+    is_dir: impl Fn(&Path) -> bool,
+    notify: impl Fn(),
+) {
+    loop {
         let request = {
             let mut queued = queue
                 .lock()
@@ -64,7 +68,7 @@ fn start_idle_directory_probe(ui: &AppWindow, state: &State, generation: u64) {
             }
         };
         let exists = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            idle_directory_is_dir(Path::new(&request.directory))
+            is_dir(Path::new(&request.directory))
         }))
         .unwrap_or(false);
         if sender
@@ -73,11 +77,11 @@ fn start_idle_directory_probe(ui: &AppWindow, state: &State, generation: u64) {
         {
             return;
         }
-        wake_event_loop();
-    });
+        notify();
+    }
 }
 
-pub(super) fn apply_idle_directory_messages(ui: &AppWindow, state: &State) {
+pub(super) fn apply_idle_directory_messages(ui: &impl PumpView, state: &State) {
     for message in state.idle_directory_receiver.borrow_mut().try_iter() {
         let request = message.request;
         if ui.get_busy()
@@ -105,7 +109,7 @@ pub(super) fn apply_idle_directory_messages(ui: &AppWindow, state: &State) {
     }
 }
 
-pub(super) fn invalidate(ui: &AppWindow, state: &State) {
+pub(super) fn invalidate(ui: &impl PumpView, state: &State) {
     let generation = invalidate_idle_directory(state);
     let tool = state.tool;
     // 运行中不得改写状态文案（C-11 如实展示）：规则/目录/工具变化在任务收尾后由
@@ -195,7 +199,7 @@ pub(super) fn invalidate(ui: &AppWindow, state: &State) {
 /// （开任务库与 canonicalize 都在 worker 线程，见 `load_plan_state`），而不是一律 invalidate
 /// ——用户可能只是重新输入了同一路径或切去看了一眼另一个工具，不应清掉仍可执行的计划。
 /// 结果落地时按请求代际与「当前目录/配置」筛选，并给真实状态文案（C-11 如实展示）。
-pub(super) fn sync_ready_after_directory(ui: &AppWindow, state: &State, out: &EventSender) {
+pub(super) fn sync_ready_after_directory(ui: &impl PumpView, state: &State, out: &EventSender) {
     // 同 invalidate 的 busy 门禁：运行中的状态栏归任务事件管，目录输入与工具切换
     // 不得触发就绪重算把执行中任务改写为「已结束/可执行」。
     if ui.get_busy() {
@@ -207,7 +211,7 @@ pub(super) fn sync_ready_after_directory(ui: &AppWindow, state: &State, out: &Ev
             ui.set_ready(false);
             invalidate_idle_directory(state);
             state.readiness_status_pending.set(true);
-            load_plan_state(
+            ui.load_plan(
                 out,
                 &state.plan_load,
                 task,
@@ -220,7 +224,7 @@ pub(super) fn sync_ready_after_directory(ui: &AppWindow, state: &State, out: &Ev
     invalidate(ui, state);
 }
 
-pub(super) fn apply_theme(ui: &AppWindow, state: &State) {
+pub(super) fn apply_theme(ui: &impl PumpView, state: &State) {
     ui.set_theme(match state.config.theme.as_str() {
         "light" => 1,
         "dark" => 2,
@@ -231,7 +235,7 @@ pub(super) fn apply_theme(ui: &AppWindow, state: &State) {
 /// 「GUI 有活动」的统一判定：任务运行、转 Markdown 初始化/预检/保存收尾或
 /// 截图 OCR 初始化任一进行中即为有活动（五个界面 getter 的合取）。新增运行
 /// 阶段标志时只需在此扩展一处，关窗守卫与各空闲判定自动同步，不会漏掉阶段。
-pub(super) fn gui_activity_in_flight(ui: &AppWindow) -> bool {
+pub(super) fn gui_activity_in_flight(ui: &impl PumpView) -> bool {
     ui.get_busy()
         || ui.get_convert_initializing()
         || ui.get_convert_preparing()
@@ -244,10 +248,14 @@ pub(super) fn gui_activity_in_flight(ui: &AppWindow) -> bool {
 /// （H-02：失败收尾也要立刻画出状态，不能被磁盘/网络盘卡住）。
 /// 注意 task 必须先用普通 let 从 state 提取：edition 2021 下 if-let scrutinee 的
 /// borrow() Ref 临时存活到整个语句结束，块内 borrow_mut 会 BorrowMutError panic
-/// ——任务取消/失败且有任务时 100% 触发（回归见 gui_tests）。
-pub(super) fn reload_after_failed(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
+/// ——任务取消/失败且有任务时 100% 触发。
+pub(super) fn reload_after_failed(
+    ui: &impl PumpView,
+    state: &Rc<RefCell<State>>,
+    out: &EventSender,
+) {
     // task 先用普通 let 提取后再 if-let：scrutinee 里的 borrow() Ref 不会存活到块内，
-    // 块内的 borrow_mut 与共享借用才安全（缺陷模式见回归测试 failed_reload_*）。
+    // 块内的 borrow_mut 与共享借用才安全。
     let task = state.borrow().task.clone();
     if let Some(task) = task {
         let (start, page, filter, plan_load) = {
@@ -260,7 +268,7 @@ pub(super) fn reload_after_failed(ui: &AppWindow, state: &Rc<RefCell<State>>, ou
                 Arc::clone(&s.plan_load),
             )
         };
-        load_plan_state(
+        ui.load_plan(
             out,
             &plan_load,
             task,
@@ -276,7 +284,7 @@ const SCOPE_NOTICE_PREFIX: &str = "已缩小处理范围";
 
 /// R-03/S-04：用户主动缩小处理范围（关闭递归、排除隐藏/系统资料、填写排除规则）时，
 /// 界面必须明确提示范围缩小；Git 排除不受这些开关影响，始终生效。
-fn scope_notice(config: &Config) -> Option<String> {
+pub(super) fn scope_notice(config: &Config) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     if !config.recursive {
         parts.push("不含所选目录的子目录");
@@ -299,7 +307,7 @@ fn scope_notice(config: &Config) -> Option<String> {
 }
 
 /// 按当前配置刷新范围缩小提示：缩小就提示，恢复默认（且当前提示正是它）就清除。
-pub(super) fn refresh_scope_notice(ui: &AppWindow, config: &Config) {
+pub(super) fn refresh_scope_notice(ui: &impl PumpView, config: &Config) {
     match scope_notice(config) {
         Some(text) => ui.set_notice_text(text.into()),
         None => {
@@ -322,7 +330,7 @@ pub(super) fn push_event_log(logs: &mut VecDeque<String>, text: String) {
 /// 日志面板当前是否可见：「进度与日志」在目录整理页是 panel 2、在递归解压页是 panel 1
 /// （ui/app.slint 两处 `if root.panel == …` 的条件元素）。不可见时条件子树根本没实例化，
 /// 重建 300 行文本纯属浪费——事件循环据此只在可见时上屏（见轮询尾部的 log_dirty）。
-pub(super) fn log_panel_visible(ui: &AppWindow) -> bool {
+pub(super) fn log_panel_visible(ui: &impl PumpView) -> bool {
     match ui.get_screen() {
         0 => ui.get_panel() == 2,
         2 => ui.get_panel() == 1,
@@ -349,13 +357,13 @@ pub(super) fn log_panel_text(logs: &VecDeque<String>) -> String {
 
 /// 恢复侧栏全量工具列表并清空搜索框：从关于页返回或点选工具后调用，
 /// 避免搜索过滤残留导致侧栏只剩匹配项。
-pub(super) fn reset_tool_list(ui: &AppWindow) {
+pub(super) fn reset_tool_list(ui: &impl PumpView) {
     let tools = full_tool_rows();
     ui.set_tools(Rc::new(VecModel::from(tools)).into());
     ui.set_tool_search("".into());
 }
 
-/// 注册表全量工具行：run_gui 初始装配、无头测试装配与 reset_tool_list 同源复用，
+/// 注册表全量工具行：run_gui 初始装配与 reset_tool_list 同源复用，
 /// registry::ToolDescriptor 或 ToolRow 增删字段只需改下方 From 实现一处。
 pub(super) fn full_tool_rows() -> Vec<ToolRow> {
     registry::tools().iter().map(ToolRow::from).collect()
@@ -370,5 +378,97 @@ impl From<&registry::ToolDescriptor> for ToolRow {
             name: tool.name.into(),
             category: tool.category.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        sync::Mutex,
+    };
+
+    #[test]
+    fn worker_processes_only_latest_waiting_directory_and_handles_probe_failure() {
+        let request = |generation, directory: &str| IdleDirectoryRequest {
+            generation,
+            directory: directory.into(),
+            tool: Tool::Extract,
+        };
+        let queue = Mutex::new(IdleDirectoryQueue {
+            pending: Some(request(1, "首次请求")),
+            running: true,
+        });
+        let (sender, receiver) = mpsc::channel();
+        let checked = RefCell::new(Vec::new());
+        let notifications = Cell::new(0);
+        run_idle_directory_probes(
+            &queue,
+            &sender,
+            |path| {
+                checked.borrow_mut().push(path.to_owned());
+                if path == Path::new("首次请求") {
+                    let mut waiting = queue.lock().unwrap();
+                    waiting.pending = Some(request(2, "被替换的目录"));
+                    waiting.pending = Some(request(3, "最新目录"));
+                    true
+                } else {
+                    panic!("模拟探测模块失败");
+                }
+            },
+            || notifications.set(notifications.get() + 1),
+        );
+        assert_eq!(
+            checked.into_inner(),
+            [
+                Path::new("首次请求").to_owned(),
+                Path::new("最新目录").to_owned()
+            ]
+        );
+        let replies = receiver
+            .try_iter()
+            .map(|reply| (reply.request.generation, reply.exists))
+            .collect::<Vec<_>>();
+        assert_eq!(replies, [(1, true), (3, false)]);
+        assert_eq!(notifications.get(), 2);
+        let queue = queue.into_inner().unwrap();
+        assert!(queue.pending.is_none() && !queue.running);
+    }
+
+    #[test]
+    fn closing_receiver_stops_probe_before_scanning_waiting_path() {
+        let queue = Mutex::new(IdleDirectoryQueue {
+            pending: Some(IdleDirectoryRequest {
+                generation: 1,
+                directory: "当前目录".into(),
+                tool: Tool::Extract,
+            }),
+            running: true,
+        });
+        let (sender, receiver) = mpsc::channel();
+        let receiver = RefCell::new(Some(receiver));
+        let checked = RefCell::new(Vec::new());
+        let notifications = Cell::new(0);
+        run_idle_directory_probes(
+            &queue,
+            &sender,
+            |path| {
+                checked.borrow_mut().push(path.to_owned());
+                if path == Path::new("当前目录") {
+                    drop(receiver.borrow_mut().take());
+                    queue.lock().unwrap().pending = Some(IdleDirectoryRequest {
+                        generation: 2,
+                        directory: "尚未检查的目录".into(),
+                        tool: Tool::Extract,
+                    });
+                }
+                true
+            },
+            || notifications.set(notifications.get() + 1),
+        );
+
+        assert_eq!(checked.into_inner(), [Path::new("当前目录").to_owned()]);
+        assert_eq!(notifications.get(), 0);
     }
 }

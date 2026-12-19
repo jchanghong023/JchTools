@@ -87,6 +87,33 @@ fn release_selection_compares_all_numeric_segments_and_rejects_other_channels() 
 }
 
 #[test]
+fn oversize_index_and_initial_cancellation_are_rejected_without_fetching_package() {
+    // 清单上限 8 KiB：尾随空白使总长越限时必须在解析前拒绝。
+    let mut raw = index(NEXT, PAYLOAD).to_string().into_bytes();
+    raw.resize(8192 + 1, b' ');
+    let error = Manifest::read(raw.as_slice()).expect_err("越限清单必须拒绝");
+    assert!(error.contains("过大"), "{error}");
+
+    // 初始即取消：任何坐标都不请求。
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(true);
+    let fetches = Cell::new(0);
+    let error = check_with(
+        dir.path(),
+        &cancel,
+        |_, _| {},
+        APP_VERSION,
+        |_, _| {
+            fetches.set(fetches.get() + 1);
+            Ok(Cursor::new(Vec::new()))
+        },
+    )
+    .expect_err("预置取消必须停止");
+    assert!(error.contains("已停止"), "{error}");
+    assert_eq!(fetches.get(), 0, "取消时不得请求任何坐标");
+}
+
+#[test]
 fn valid_package_is_recovered_and_reused_but_equal_length_tampering_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let cancel = AtomicBool::new(false);
@@ -196,3 +223,95 @@ fn locked_installer_cannot_be_changed_or_replaced_before_launch() {
     fs::hard_link(&path, dir.path().join("alias.exe")).unwrap();
     assert!(verified(dir.path(), NEXT).unwrap_err().contains("硬链接"));
 }
+
+#[test]
+fn recovery_rejects_missing_truncated_and_no_longer_new_installers() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    assert!(verified(dir, NEXT).unwrap_err().contains("没有已验证"));
+    let path = cache_fixture(dir, NEXT, PAYLOAD);
+    fs::remove_file(&path).unwrap();
+    assert!(ready(dir).unwrap_err().contains("找不到已下载"));
+    fs::write(path, b"short").unwrap();
+    assert!(ready(dir).unwrap_err().contains("大小与正式版清单不符"));
+
+    cache_fixture(dir, APP_VERSION, PAYLOAD);
+    assert_eq!(ready(dir).unwrap(), None);
+    assert!(verified(dir, APP_VERSION).unwrap_err().contains("已失效"));
+}
+
+#[test]
+fn broken_installer_stream_does_not_replace_previous_ready_package() {
+    struct Interrupted;
+    impl Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    cache_fixture(dir, NEXT, PAYLOAD);
+    fs::write(dir.join("installer.part"), b"stale").unwrap();
+    let body = index("201.0.0", b"package").to_string();
+    let result = check_with(
+        dir,
+        &AtomicBool::new(false),
+        |_, _| {},
+        APP_VERSION,
+        |coordinate, _| -> Result<Box<dyn Read + '_>, String> {
+
+            if coordinate == INDEX {
+                Ok(Box::new(body.as_bytes()))
+            } else {
+                Ok(Box::new(Interrupted))
+            }
+        },
+    );
+    assert!(result.unwrap_err().contains("读取安装包失败"));
+    assert!(!dir.join("installer.part").exists());
+    assert_eq!(ready(dir).unwrap().as_deref(), Some(NEXT));
+}
+
+#[test]
+fn repository_redirect_never_replaces_verified_installer() {
+    use ureq::{http::Response, Body};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let old = cache_fixture(dir, NEXT, PAYLOAD);
+    let newer = "201.0.0";
+    let mut got_index = false;
+    let error = check_repository(
+        dir,
+        &AtomicBool::new(false),
+        |_, _| panic!("重定向正文不能作为安装包消费"),
+        &system_proxy::SystemProxy::default(),
+        &mut |download, settings, _, ensure_running| {
+            ensure_running()?;
+            let config = download.config(settings()).map_err(|error| error.to_string())?;
+            assert!(config.https_only() && config.max_redirects() == 0);
+            if !got_index {
+                assert_eq!(download.url(), format!("{REPOSITORY}/{INDEX}"));
+                got_index = true;
+                Ok(Response::new(Body::builder().data(index(newer, b"package").to_string())))
+            } else {
+                assert_eq!(
+                    download.url(),
+                    format!("{REPOSITORY}/installer/{newer}/installer-{newer}.exe")
+                );
+                Ok(Response::builder()
+                    .status(302)
+                    .header("Location", "https://other.invalid/installer.exe")
+                    .body(Body::builder().data("package"))
+                    .unwrap())
+            }
+        },
+    )
+    .expect_err("安装包只能来自清单的正式仓库坐标");
+    assert!(error.contains("发生跳转"), "{error}");
+    assert_eq!(fs::read(old).unwrap(), PAYLOAD);
+    assert_eq!(ready(dir).unwrap().as_deref(), Some(NEXT));
+    assert!(!dir.join("installer.part").exists());
+}
+
+

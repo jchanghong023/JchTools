@@ -1,3 +1,28 @@
+// C-08：两帧的 CRC 均正确，但第二帧的子帧头非法，不能据此改名。
+#[test]
+fn flac_requires_a_valid_subframe_even_with_valid_checksums() -> std::io::Result<()> {
+    use crate::control::Control;
+    use std::io::Cursor;
+
+    let mut stream = b"fLaC\x80\0\0\x22\0\x10\0\x10\0\0\x0c\0\0\x0c".to_vec();
+    stream.extend_from_slice(&0x0ac4_40f0_0000_0010_u64.to_be_bytes());
+    stream.extend_from_slice(&[0; 16]);
+    stream.extend_from_slice(&[0xff, 0xf8, 0x69, 8, 0, 15, 0x30]);
+    for (tail, expected) in [
+        ([0, 0, 0, 0x46, 0x80], true),
+        ([0xff, 0xff, 0, 0xc8, 0x83], false),
+        ([0, 0, 0, 0x46, 0x81], false),
+    ] {
+        let data = [stream.as_slice(), &tail].concat();
+        let length = data.len() as u64;
+        assert_eq!(
+            super::flac::valid_flac(&mut Cursor::new(data), length, &Control::default())?,
+            expected
+        );
+    }
+    Ok(())
+}
+
 // 输入元数据只作提前退出优化；读取端也必须有界并拒绝超预算前缀。
 #[test]
 fn pdf_probe_bounds_reads_even_when_length_metadata_is_stale() {

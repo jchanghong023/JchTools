@@ -1,12 +1,12 @@
 //! 界面事件泵的解压任务事件：ExtractCount 清点门禁与文案（X-02）、ExtractDone 一段式收尾与失败列表刷新（X-06/U-10）（自 ui_pump_events.rs 拆分）。
-use super::{extract_confirm_text, request_fail_page, AppWindow, PathBuf, Summary, UiPump};
+use super::{extract_confirm_text, ui_pump::PumpView, PathBuf, Summary, UiPump};
 
 impl UiPump {
     /// Event::ExtractCount 的处理：确认框仍开着（kind=1）且事件仍是当前代际才更新
     /// 文案；零发现不解除门禁，清点失败只留红条并关闭确认框（X-02）。
     pub(super) fn handle_extract_count(
         &self,
-        ui: &AppWindow,
+        ui: &impl PumpView,
         generation: u64,
         count: Result<u64, String>,
     ) {
@@ -50,7 +50,7 @@ impl UiPump {
 
     /// Event::ExtractDone 的处理：一段式收尾只清运行态并展示摘要，不改 ready/has_task
     /// （目录整理两段式专用）；如实报出删除与保留口径，并刷新失败列表当前页（U-10）。
-    pub(super) fn finish_extract_task(&self, ui: &AppWindow, path: PathBuf, summary: &Summary) {
+    pub(super) fn finish_extract_task(&self, ui: &impl PumpView, path: PathBuf, summary: &Summary) {
         // X-02 一段式收尾：只清运行态与展示摘要；不改 ready/has_task（目录整理两段式专用）。
         {
             let mut s = self.state.borrow_mut();
@@ -85,10 +85,10 @@ impl UiPump {
         // 此刻取数才能看到完整的失败明细（任务结束后仍可查看）。
         if !self.associate_extract_task(ui, path) {
             let page = self.state.borrow().fail_page;
-            request_fail_page(&self.state, page);
+            ui.request_fail_page(&self.state, page);
         }
         if self.close_after_if_idle(ui) {
-            let _ = slint::quit_event_loop();
+            ui.quit();
         }
     }
 }

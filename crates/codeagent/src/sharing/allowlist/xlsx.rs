@@ -4,6 +4,9 @@ use roxmltree::{Document, Node, ParsingOptions};
 use std::{borrow::Cow, fs::File, io::Read, path::Path};
 use zip::ZipArchive;
 
+#[cfg(test)]
+mod tests;
+
 const BAD: &str = "无法解析工作簿，请使用未加密的 .xlsx 文件。";
 const LIMIT: &str = "工作簿过大，请仅保留名单工作表后重试。";
 const AMBIGUOUS: &str = "找到多个「账号」列，请仅保留一张名单和一个账号列。";
@@ -137,6 +140,10 @@ fn sheet(xml: &str, strings: &[String]) -> Result<Option<Vec<String>>> {
 }
 
 pub(super) fn read(path: &Path) -> Result<Vec<String>> {
+    read_with_limits(path, 32 * 1024 * 1024, 64 * 1024 * 1024)
+}
+
+fn read_with_limits(path: &Path, file_limit: u64, xml_limit: u64) -> Result<Vec<String>> {
     if !path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("xlsx"))
@@ -144,12 +151,12 @@ pub(super) fn read(path: &Path) -> Result<Vec<String>> {
         return Err("请选择 .xlsx 文件。".into());
     }
     let file = File::open(path).map_err(|_| "无法打开文件，请检查路径和读取权限。")?;
-    if file.metadata().map_err(|_| BAD)?.len() > 32 * 1024 * 1024 {
+    if file.metadata().map_err(|_| BAD)?.len() > file_limit {
         return Err(LIMIT.into());
     }
     let mut book = Book {
         archive: ZipArchive::new(file).map_err(|_| BAD)?,
-        remaining: 64 * 1024 * 1024,
+        remaining: xml_limit,
     };
     let shared = if book
         .archive

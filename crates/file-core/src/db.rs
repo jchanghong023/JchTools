@@ -386,6 +386,39 @@ fn action_row(row: &Row<'_>) -> rusqlite::Result<Action> {
 mod tests {
     use super::{Database, SCHEMA_VERSION};
 
+    #[test]
+    fn action_pages_filter_before_limiting_and_preserve_decisions() -> anyhow::Result<()> {
+        use crate::model::{Action, ActionKind};
+
+        let temp = tempfile::tempdir()?;
+        let db = Database::create(temp.path())?;
+        db.set("status", &"ready")?;
+        let add = |kind, source: &str| db.add_action(&Action {
+            kind,
+            source: source.to_owned(),
+            ..Action::default()
+        });
+        let first = add(ActionKind::Delete, "a")?;
+        let moved = add(ActionKind::Move, "b")?;
+        let last = add(ActionKind::Delete, "c")?;
+        let page = db.actions_page_filtered(first, 1, Some("delete"))?;
+        assert_eq!(page.iter().map(|a| a.id).collect::<Vec<_>>(), [last]);
+        assert_eq!(db.actions_page(first, 1)?[0].id, moved);
+        assert!(db.actions_page_filtered(0, 1, Some("unknown")).is_err());
+        assert!(db.actions_page(last, 1)?.is_empty());
+        db.set_selected(first, false)?;
+        db.mark_action(first, "unselected")?;
+        assert!(db.set_selected(first, true).is_err());
+        assert!(db.mark_action(first, "unknown").is_err());
+        let action = db.action(first)?;
+        assert!(!action.selected);
+        assert_eq!(action.state, "unselected");
+        db.set("status", &"executing")?;
+        assert!(db.set_selected(last, false).is_err());
+        assert!(db.action(last)?.selected);
+        Ok(())
+    }
+
     // 覆盖 R-04、C-10：既有旧计划不能被普通打开或重新建库绕过版本拒绝。
     #[test]
     fn existing_database_version_is_checked() -> anyhow::Result<()> {
@@ -413,6 +446,55 @@ mod tests {
             assert_eq!(actual, version, "拒绝时保留原库版本");
         }
         Ok(())
+    }
+
+    #[test]
+    fn actions_are_paged_in_order_and_invalid_saved_rows_are_rejected() {
+        use crate::model::{Action, ActionKind};
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::create(directory.path()).unwrap();
+        let delete = db.add_action(&Action {
+            kind: ActionKind::Delete,
+            source: "delete.txt".into(),
+            ..Action::default()
+        }).unwrap();
+        let moved = db.add_action(&Action {
+            kind: ActionKind::Move,
+            source: "file.txt".into(),
+            target: Some("document/file.txt".into()),
+            ..Action::default()
+        }).unwrap();
+        let next = db.add_action(&Action {
+            kind: ActionKind::Delete,
+            source: "other.txt".into(),
+            ..Action::default()
+        }).unwrap();
+        assert_eq!(db.actions_page(delete, 1).unwrap()[0].id, moved);
+        let filtered = db.actions_page_filtered(delete, 100, Some("delete")).unwrap();
+        assert_eq!(filtered.iter().map(|row| row.id).collect::<Vec<_>>(), [next]);
+        assert!(db.actions_page_filtered(0, 10, Some("unexpected")).is_err());
+        db.conn.execute("UPDATE actions SET body='{' WHERE id=?1", [moved]).unwrap();
+        let err = db.actions_page_filtered(delete, 100, Some("move")).unwrap_err();
+        assert!(matches!(err.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::FromSqlConversionFailure(..))));
+        assert_eq!(db.action(next).unwrap().source, "other.txt");
+    }
+
+    #[test]
+    fn file_sizes_keep_full_precision_and_corrupt_negative_links_do_not_wrap() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::create(directory.path()).unwrap();
+        let snapshot = crate::model::Snapshot {
+            size: 12u64 << 40,
+            modified_ns: 1,
+            created_ns: None,
+            identity: "identity".into(),
+            links: 1,
+        };
+        db.insert_file("big.bin", "big.bin", "big.bin", &snapshot).unwrap();
+        assert_eq!(db.file(1).unwrap().snapshot, snapshot);
+        db.conn.execute("UPDATE files SET links=-1", []).unwrap();
+        let err = db.file(1).unwrap_err();
+        assert!(err.to_string().contains("负的文件大小/链接数"), "{err:#}");
     }
 
     // 覆盖 C-02、附录 B、S-01：名称键与目标预留均使用 Windows 序数忽略大小写。

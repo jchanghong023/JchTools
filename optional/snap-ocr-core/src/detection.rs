@@ -509,7 +509,10 @@ mod tests {
     // tests/test_detection.py，期望值与断言不增不减。
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 
-    use super::{consolidate_candidates, deduplicate_candidates, merge_seam_fragments};
+    use super::{
+        consolidate_candidates, deduplicate_candidates, deduplicate_candidates_with,
+        merge_seam_fragments, merge_seam_fragments_with,
+    };
     use crate::types::{DetectionCandidate, Quad, TileRegion};
 
     /// 对应 Python `_quad(left, top, right, bottom)`。
@@ -914,5 +917,140 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert!(result.contains(&duplicate2));
         assert!(result.contains(&unrelated));
+    }
+
+    #[test]
+    fn empty_inputs_stay_empty_and_single_candidate_passes_through() {
+        assert!(merge_seam_fragments(&[]).is_empty());
+        assert!(deduplicate_candidates(&[]).is_empty());
+        assert!(consolidate_candidates(&[]).is_empty());
+        let (tile0, _, _) = base_tiles();
+        let only = candidate(rect_quad(10.0, 10.0, 60.0, 30.0), 0.7, tile0, 1.0, false);
+        assert_eq!(consolidate_candidates(&[only.clone()]), vec![only]);
+    }
+
+    #[test]
+    fn seam_rejects_same_tile_height_mismatch_and_missing_edge_touch() {
+        let (tile0, tile1, _) = base_tiles();
+        // 同一瓦片来源：水平相邻关系不成立。
+        let same_tile = merge_seam_fragments(&[
+            candidate(rect_quad(1000.0, 100.0, 1216.0, 120.0), 0.8, tile0, 0.0, true),
+            candidate(rect_quad(1088.0, 101.0, 1350.0, 121.0), 0.9, tile0, 0.0, true),
+        ]);
+        assert_eq!(same_tile.len(), 2);
+        // 高度比 10/20 小于高度相似阈值。
+        let height_mismatch = merge_seam_fragments(&[
+            candidate(rect_quad(1000.0, 100.0, 1216.0, 120.0), 0.8, tile0, 0.0, true),
+            candidate(rect_quad(1088.0, 105.0, 1350.0, 115.0), 0.9, tile1, 0.0, true),
+        ]);
+        assert_eq!(height_mismatch.len(), 2);
+        // 左段右缘距接缝 216px，超出有效容差：不触及右接缝。
+        let left_away = merge_seam_fragments(&[
+            candidate(rect_quad(800.0, 100.0, 1000.0, 120.0), 0.8, tile0, 0.0, true),
+            candidate(rect_quad(1088.0, 100.0, 1350.0, 120.0), 0.9, tile1, 0.0, true),
+        ]);
+        assert_eq!(left_away.len(), 2);
+        // 右段左缘距接缝 412px：不触及左接缝。
+        let right_away = merge_seam_fragments(&[
+            candidate(rect_quad(1000.0, 100.0, 1216.0, 120.0), 0.8, tile0, 0.0, true),
+            candidate(rect_quad(1500.0, 100.0, 1800.0, 120.0), 0.9, tile1, 0.0, true),
+        ]);
+        assert_eq!(right_away.len(), 2);
+        // 零高候选：较大高度为 0，不构成接缝对。
+        let flat = merge_seam_fragments(&[
+            candidate(rect_quad(1000.0, 100.0, 1216.0, 100.0), 0.8, tile0, 0.0, true),
+            candidate(rect_quad(1088.0, 100.0, 1350.0, 100.0), 0.9, tile1, 0.0, true),
+        ]);
+        assert_eq!(flat.len(), 2);
+    }
+
+    #[test]
+    fn seam_rejects_horizontal_gap_beyond_tile_overlap_allowance() {
+        let (tile0, tile1, _) = base_tiles();
+        // 宽松容差让两段都「触及」接缝，但水平间隙 700 超出
+        // tile_overlap(128) + 2*字高(40) 的上限，最终判据拒绝合并。
+        let merged = merge_seam_fragments_with(
+            &[
+                candidate(rect_quad(600.0, 100.0, 800.0, 120.0), 0.8, tile0, 0.0, true),
+                candidate(rect_quad(1500.0, 100.0, 1800.0, 120.0), 0.9, tile1, 0.0, true),
+            ],
+            0.6,
+            0.65,
+            500.0,
+        );
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn nan_edge_tolerance_never_merges_seam_pair() {
+        let (tile0, tile1, _) = base_tiles();
+        let merged = merge_seam_fragments_with(
+            &[
+                candidate(rect_quad(1000.0, 100.0, 1216.0, 120.0), 0.8, tile0, 0.0, true),
+                candidate(rect_quad(1088.0, 101.0, 1350.0, 121.0), 0.9, tile1, 0.0, true),
+            ],
+            0.6,
+            0.65,
+            f64::NAN,
+        );
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "vertical_overlap_threshold")]
+    fn seam_threshold_out_of_range_panics() {
+        let _ = merge_seam_fragments_with(&[], 1.1, 0.65, 4.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "height_similarity")]
+    fn seam_height_similarity_nan_panics() {
+        let _ = merge_seam_fragments_with(&[], 0.6, f64::NAN, 4.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "edge_tolerance")]
+    fn seam_negative_edge_tolerance_panics() {
+        let _ = merge_seam_fragments_with(&[], 0.6, 0.65, -1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "smaller_intersection_threshold")]
+    fn dedup_threshold_out_of_range_panics() {
+        let _ = deduplicate_candidates_with(&[], 0.4, -0.1);
+    }
+
+    #[test]
+    fn dedup_output_tie_breaks_by_source_tile_index() {
+        // 零宽框面积为零、互不去重；顶部与左边并列时按源瓦片下标升序输出。
+        let tile5 = TileRegion::new(5, 0, 0, 100, 100, 100, 100).unwrap();
+        let tile2 = TileRegion::new(2, 0, 0, 100, 100, 100, 100).unwrap();
+        let flat: Quad = [(10.0, 10.0), (10.0, 10.0), (10.0, 20.0), (10.0, 20.0)];
+        let result = deduplicate_candidates(&[
+            candidate(flat, 0.8, tile5, 1.0, false),
+            candidate(flat, 0.9, tile2, 1.0, false),
+        ]);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].source_tile().index(), 2);
+        assert_eq!(result[1].source_tile().index(), 5);
+    }
+
+    #[test]
+    fn poking_equal_left_edges_fall_through_to_dedup() {
+        let (tile, _, _) = base_tiles();
+        let wide = candidate(rect_quad(20.0, 20.0, 120.0, 40.0), 0.8, tile, 1.0, false);
+        let wider = candidate(rect_quad(20.0, 20.0, 130.0, 40.0), 0.9, tile, 1.0, false);
+        // 左边相等不满足探入阶梯关系；重叠去重保留分数更高者原框（不取并集）。
+        let merged = consolidate_candidates(&[wide, wider.clone()]);
+        assert_eq!(merged, vec![wider]);
+    }
+
+    #[test]
+    fn seam_output_is_sorted_by_top_then_left() {
+        let (tile0, tile1, _) = base_tiles();
+        let lower = candidate(rect_quad(500.0, 80.0, 600.0, 100.0), 0.7, tile0, 50.0, false);
+        let upper = candidate(rect_quad(20.0, 20.0, 100.0, 40.0), 0.7, tile1, 50.0, false);
+        let merged = merge_seam_fragments(&[lower.clone(), upper.clone()]);
+        assert_eq!(merged, vec![upper, lower]);
     }
 }

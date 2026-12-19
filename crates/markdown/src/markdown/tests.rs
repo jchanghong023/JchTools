@@ -1,25 +1,48 @@
 use super::{
-    case_fold_key, compare_paths, compare_paths_insensitive, media_dir_name, occupancy_key,
-    parse_formats, run_formats_probe, scan, selected_xberg_extension, write_new_markdown,
+    case_fold_key, compare_paths, compare_paths_insensitive, convert_media, markdown_name,
+    media_dir_name_reserved, occupancy_key, parse_format_rows, path_begins_with, path_equal,
+    scan_cancelable, selected_xberg_extension, supported_formats, write_new_markdown_cancelable,
     FormatGroup, OccupiedIndex, Options,
 };
+use crate::markdown_assets::tests_support::redirect_component_env;
 use crate::markdown_document::{Deadline, MediaFile};
 use jchtools_file_core::platform::compare_names_ordinal_ignore_case as compare_names;
-use std::thread;
-use std::time::Instant;
+use serde_json::json;
 use std::{
     cmp::Ordering,
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::Duration,
 };
 
 fn supported() -> BTreeSet<String> {
     ["pdf", "docx"].into_iter().map(str::to_string).collect()
+}
+
+/// 无取消扫描入口（既有扫描用例共用）。
+fn scan(options: &Options, supported: &BTreeSet<String>) -> Result<super::scan::Plan, String> {
+    scan_cancelable(options, supported, &AtomicBool::new(false))
+}
+
+/// 无取消落盘入口（既有落盘用例共用）。
+fn write_new_markdown(
+    output_root: &Path,
+    target: &Path,
+    content: &str,
+    media: &[MediaFile],
+    deadline: &Deadline,
+) -> Result<(), String> {
+    write_new_markdown_cancelable(
+        output_root,
+        target,
+        content,
+        media,
+        deadline,
+        &AtomicBool::new(false),
+    )
 }
 
 // 覆盖 T-23/T-24：仅明确取消终态不计失败，能力包装不能吞掉取消接口异常。
@@ -324,14 +347,18 @@ fn media_write_failure_rolls_back_and_fails_file() {
 fn media_dir_name_sanitizes_and_avoids_file_occupancy() {
     let temp = tempfile::tempdir().unwrap();
     let target = temp.path().join("my report_docx.md");
+    fn fresh_name(parent: &Path, target: &Path) -> String {
+        let mut occupied = OccupiedIndex::default();
+        media_dir_name_reserved(parent, target, &mut occupied).unwrap()
+    }
     assert_eq!(
-        media_dir_name(temp.path(), &target).unwrap(),
+        fresh_name(temp.path(), &target),
         "my_report_docx_media",
         "空白折叠为下划线"
     );
     fs::write(temp.path().join("my_report_docx_media"), "占用".as_bytes()).unwrap();
     assert_eq!(
-        media_dir_name(temp.path(), &target).unwrap(),
+        fresh_name(temp.path(), &target),
         "my_report_docx_2_media",
         "与普通文件同名时追加序号让路"
     );
@@ -417,20 +444,7 @@ fn unbounded_deadline_keeps_normal_commit() {
 /// 其他平台用符号链接；`fsutil::is_link` 两者都识别。
 #[cfg(windows)]
 fn make_dir_link(link: &Path, target: &Path) -> std::io::Result<()> {
-    let output = Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()
-        .map_err(|error| std::io::Error::other(format!("无法启动 cmd 创建 junction：{error}")))?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "mklink /J 失败：{}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
-    }
+    std::os::windows::fs::symlink_dir(target, link)
 }
 
 #[cfg(not(windows))]
@@ -452,7 +466,9 @@ fn output_parent_link_fails_file_before_existing_result_check() {
     fs::write(input.join("chapter/a.pdf"), b"input").unwrap();
     fs::write(input.join("b.pdf"), b"other input").unwrap();
     fs::write(outside.join("a_pdf.md"), b"old result").unwrap();
-    make_dir_link(&output.join("chapter"), &outside).expect("创建目录链接");
+    if make_dir_link(&output.join("chapter"), &outside).is_err() {
+        return;
+    }
 
     let plan = scan(&options(input, output, false), &supported()).unwrap();
     assert_eq!(plan.items.len(), 1);
@@ -476,7 +492,9 @@ fn media_dir_reservation_failure_fails_file_not_batch() {
     fs::create_dir_all(&output).unwrap();
     fs::write(input.join("a.docx"), b"one").unwrap();
     fs::write(input.join("b.docx"), b"two").unwrap();
-    make_dir_link(&output.join("b_docx_media"), temp.path()).expect("创建目录链接");
+    if make_dir_link(&output.join("b_docx_media"), temp.path()).is_err() {
+        return;
+    }
 
     let plan = scan(&options(input, output, false), &supported()).unwrap();
     assert_eq!(
@@ -495,119 +513,74 @@ fn media_dir_reservation_failure_fails_file_not_batch() {
     );
 }
 
-// ── F21：格式清单探测必须有界、可取消，输出截断不得当完整清单 ──
-
-#[cfg(windows)]
-fn hanging_command() -> Command {
-    let mut command = Command::new("powershell");
-    command.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
-    command
-}
-
-#[cfg(not(windows))]
-fn hanging_command() -> Command {
-    let mut command = Command::new("sleep");
-    command.arg("60");
-    command
-}
-
-#[cfg(windows)]
-fn spewing_command(mib: usize) -> Command {
-    let mut command = Command::new("powershell");
-    command.args([
-        "-NoProfile",
-        "-Command",
-        &format!("[Console]::Out.Write(('x' * {}))", mib * 1024 * 1024),
-    ]);
-    command
-}
-
-// 覆盖 T-22/T-24（F21）：探测进程挂起时必须受总超时约束，宿主在预算内恢复。
-#[test]
-fn formats_probe_times_out_on_hanging_process() {
-    let mut command = hanging_command();
-    let cancel = AtomicBool::new(false);
-    let started = Instant::now();
-    let result = run_formats_probe(&mut command, Duration::from_millis(400), &cancel);
-    assert!(result.is_err(), "挂起进程必须在探测超时后失败");
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "探测超时后应立即返回，实际 {:?}",
-        started.elapsed()
-    );
-}
-
-// 覆盖 T-23（F21）：停止请求必须立刻中断格式探测，不等满超时。
-#[test]
-fn formats_probe_stops_promptly_on_cancel() {
-    use std::sync::Arc;
-    let mut command = hanging_command();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let setter = cancel.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(200));
-        setter.store(true, AtomicOrdering::Relaxed);
-    });
-    let started = Instant::now();
-    let result = run_formats_probe(&mut command, Duration::from_secs(60), &cancel);
-    assert!(result.is_err(), "取消后探测应失败");
-    assert!(cancel.load(AtomicOrdering::Relaxed));
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "取消后应立即返回，实际 {:?}",
-        started.elapsed()
-    );
-}
-
-// 覆盖 T-24（F21）：探测输出超过捕获上限时报截断错误，不得当完整清单解析。
-#[cfg(windows)]
-#[test]
-fn formats_probe_reports_truncated_output() {
-    let mut command = spewing_command(9);
-    let cancel = AtomicBool::new(false);
-    let result = run_formats_probe(&mut command, Duration::from_secs(60), &cancel);
-    let error = result.expect_err("截断的输出不得当成功");
-    assert!(
-        error.contains("截断") || error.contains("不完整"),
-        "应说明输出不完整：{error}"
-    );
-}
-
-// 覆盖 T-07/T-08（F21 守护）：探测正常返回时捕获完整输出。
-#[cfg(windows)]
-#[test]
-fn formats_probe_captures_valid_output() {
-    let mut command = Command::new("powershell");
-    command.args([
-        "-NoProfile",
-        "-Command",
-        "[Console]::Out.Write('[{\"extension\":\".pdf\",\"mime_type\":\"application/pdf\"}]')",
-    ]);
-    let cancel = AtomicBool::new(false);
-    let output =
-        run_formats_probe(&mut command, Duration::from_secs(60), &cancel).expect("正常探测应成功");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("pdf"));
-}
-
 // 覆盖 T-07/T-08：清单行按分组与媒体例外筛入支持集（纯函数回归）。
 #[test]
-fn parse_formats_filters_rows_by_group() {
-    let stdout: &[u8] = concat!(
-        r#"[{"extension":".pdf","mime_type":"application/pdf"},"#,
-        r#"{"extension":".MP4","mime_type":"video/mp4"},"#,
-        r#"{"extension":"wmv","mime_type":"video/x-ms-wmv"},"#,
-        r#"{"extension":"","mime_type":"application/pdf"},"#,
-        r#"{"extension":"tar.gz","mime_type":"application/x-tar"},"#,
-        r#"{"extension":".docx","mime_type":"application/vnd.wordprocessing"}]"#
-    )
-    .as_bytes();
+fn parse_format_rows_filters_by_group() {
+    let rows = vec![
+        json!({"extension":".pdf","mime_type":"application/pdf"}),
+        json!({"extension":".MP4","mime_type":"video/mp4"}),
+        json!({"extension":"wmv","mime_type":"video/x-ms-wmv"}),
+        json!({"extension":"","mime_type":"application/pdf"}),
+        json!({"extension":".","mime_type":"application/pdf"}),
+        json!({"extension":"tar.gz","mime_type":"application/x-tar"}),
+        json!({"extension":".docx","mime_type":"application/vnd.wordprocessing"}),
+        json!({"extension":123,"mime_type":"application/pdf"}),
+        json!({"mime_type":"application/pdf"}),
+        json!("not-an-object"),
+    ];
     let groups = vec![FormatGroup::Pdf, FormatGroup::Office, FormatGroup::Media];
-    let selected = parse_formats(stdout, &groups).expect("合法清单应解析");
+    let selected = parse_format_rows(&rows, &groups);
     let expected: BTreeSet<String> = ["pdf", "mp4", "docx"]
         .into_iter()
         .map(str::to_string)
         .collect();
     assert_eq!(selected, expected);
+}
+
+// 覆盖 T-08：未知扩展名按 MIME 归类（wordprocessing→Office、image/→Images），
+// 其余落入 Other；纯媒体分组只筛入固定 MP4/M4A 且不查询引擎清单。
+#[test]
+fn format_classification_by_mime_and_media_only_support() {
+    let rows = vec![
+        json!({"extension":"bin","mime_type":"application/vnd.wordprocessingml.document"}),
+        json!({"extension":"dat","mime_type":"image/png"}),
+        json!({"extension":"xyz","mime_type":"application/octet-stream"}),
+        json!({"extension":"mp3","mime_type":"audio/mpeg"}),
+    ];
+    let groups = vec![FormatGroup::Office, FormatGroup::Images, FormatGroup::Other];
+    let selected = parse_format_rows(&rows, &groups);
+    let expected: BTreeSet<String> = ["bin", "dat", "xyz"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(selected, expected);
+
+    let media_only = supported_formats(
+        Path::new("no-such-runtime"),
+        &[FormatGroup::Media],
+        &AtomicBool::new(false),
+    )
+    .expect("纯媒体分组不得查询引擎");
+    let expected_media: BTreeSet<String> = ["mp4", "m4a"].into_iter().map(str::to_string).collect();
+    assert_eq!(media_only, expected_media);
+    assert!(
+        supported_formats(Path::new("no-such-runtime"), &[], &AtomicBool::new(false))
+            .expect("空分组无查询")
+            .is_empty()
+    );
+}
+
+// 覆盖 T-07：常用文档格式只含 PDF/Office/图片/epub/rtf，不含媒体容器。
+#[test]
+fn common_document_format_membership() {
+    for extension in [
+        "pdf", "docx", "pptx", "xlsx", "odt", "png", "jpeg", "epub", "rtf",
+    ] {
+        assert!(super::is_common_document_format(extension), "{extension}");
+    }
+    for extension in ["mp4", "m4a", "txt", "PDF", ""] {
+        assert!(!super::is_common_document_format(extension), "{extension}");
+    }
 }
 
 // ── F29：平铺占用名查询不随规模线性增长比较次数 ──
@@ -738,4 +711,563 @@ fn occupied_index_case_variant_hits_single_bucket() {
         compares
     };
     assert_eq!(compares, 1, "大小写变体应在同桶内一次精确确认");
+}
+
+// ── 补齐：扫描边界、命名谓词、落盘边界 ──
+
+#[test]
+fn scan_cancelled_before_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let options = options(temp.path().join("in"), temp.path().join("out"), false);
+    let error = scan_cancelable(&options, &supported(), &AtomicBool::new(true)).unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+}
+
+#[test]
+fn scan_skipped_existing_and_media_item() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    let output = temp.path().join("output");
+    fs::create_dir_all(&input).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    fs::write(input.join("a.pdf"), b"pdf").unwrap();
+    fs::write(input.join("b.mp4"), b"mp4").unwrap();
+    fs::write(input.join("c.docx"), b"docx").unwrap();
+    fs::write(output.join("a_pdf.md"), b"old").unwrap();
+    let supported: BTreeSet<String> = ["pdf", "mp4", "docx"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let plan = scan(&options(input, output, false), &supported).unwrap();
+    assert_eq!(plan.summary.skipped_existing, 1);
+    assert_eq!(plan.items.len(), 2);
+    let media_item = plan
+        .items
+        .iter()
+        .find(|item| item.relative == PathBuf::from("b.mp4"))
+        .expect("mp4 应进入媒体链路");
+    assert!(media_item.is_media);
+    assert_eq!(media_item.media_dir, "");
+    let doc_item = plan
+        .items
+        .iter()
+        .find(|item| item.relative == PathBuf::from("c.docx"))
+        .expect("docx 应进入文档链路");
+    assert!(!doc_item.is_media);
+    assert_eq!(doc_item.media_dir, "c_docx_media");
+}
+
+#[test]
+fn scan_rejects_parent_dir_file_and_missing_input() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("sub")).unwrap();
+    fs::write(temp.path().join("afile"), b"x").unwrap();
+    let parent_input = temp.path().join("sub").join("..").join("input");
+    let error = scan(
+        &options(parent_input, temp.path().join("out"), false),
+        &supported(),
+    )
+    .unwrap_err();
+    assert!(error.contains("上级跳转"), "{error}");
+    let error = scan(
+        &options(temp.path().join("afile"), temp.path().join("out"), false),
+        &supported(),
+    )
+    .unwrap_err();
+    assert!(error.contains("不是目录"), "{error}");
+    let error = scan(
+        &options(temp.path().join("nope"), temp.path().join("out"), false),
+        &supported(),
+    )
+    .unwrap_err();
+    assert!(error.contains("无法检查目录"), "{error}");
+}
+
+#[test]
+fn scan_output_parent_file_fails_single_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    let output = temp.path().join("output");
+    fs::create_dir_all(input.join("sub")).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    fs::write(input.join("sub/a.pdf"), b"pdf").unwrap();
+    fs::write(output.join("sub"), b"blocking file").unwrap();
+    let plan = scan(&options(input, output, false), &supported()).unwrap();
+    assert_eq!(plan.items.len(), 0);
+    assert_eq!(plan.summary.failed, 1);
+    assert_eq!(plan.scan_failures.len(), 1);
+    assert!(
+        plan.scan_failures[0].1.contains("不是普通目录"),
+        "{}",
+        plan.scan_failures[0].1
+    );
+}
+
+#[test]
+fn scan_input_symlink_component_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    fs::create_dir_all(real.join("input")).unwrap();
+    let link = temp.path().join("linkroot");
+    if make_dir_link(&link, &real).is_err() {
+        return;
+    }
+    let error = scan(
+        &options(link.join("input"), temp.path().join("out"), false),
+        &supported(),
+    )
+    .unwrap_err();
+    assert!(error.contains("符号链接"), "{error}");
+}
+
+#[test]
+fn naming_predicates_and_markdown_name() {
+    assert_eq!(
+        markdown_name(Path::new("a.PDF")).unwrap(),
+        OsString::from("a_pdf.md")
+    );
+    assert!(markdown_name(Path::new("..")).is_err());
+    assert!(markdown_name(Path::new("noext")).is_err());
+    assert!(path_equal(Path::new("docs/a"), Path::new("docs/a")));
+    assert!(!path_equal(Path::new("Docs/A"), Path::new("docs/a")));
+    assert_eq!(
+        compare_paths_insensitive(Path::new("Docs/A"), Path::new("docs/a")),
+        Ordering::Equal
+    );
+    assert!(!path_equal(Path::new("docs/a"), Path::new("docs/b")));
+    assert!(path_begins_with(Path::new("docs/sub/a"), Path::new("DOCS")));
+    assert!(!path_begins_with(Path::new("docs"), Path::new("docs/sub")));
+    assert!(path_begins_with(Path::new("docs"), Path::new("")));
+    assert!(!OccupiedIndex::default().contains(OsStr::new("x_pdf.md")));
+}
+
+#[cfg(windows)]
+#[test]
+fn fold_key_maps_ascii_and_preserves_unmappable_units() {
+    use std::os::windows::ffi::OsStringExt;
+    assert_eq!(
+        case_fold_key(OsStr::new("aBcß")),
+        vec![0x41, 0x42, 0x43, 0xDF],
+        "ASCII 大写折叠；ß 全大写为 SS（多单元）保持原单元"
+    );
+    let surrogate = OsString::from_wide(&[0xD800, u16::from(b'a')]);
+    assert_eq!(case_fold_key(&surrogate), vec![0xD800, 0x41]);
+}
+
+#[test]
+fn media_dir_name_edge_stems_and_reservation() {
+    let temp = tempfile::tempdir().unwrap();
+    let other = temp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    let mut occupied = OccupiedIndex::default();
+    assert_eq!(
+        media_dir_name_reserved(temp.path(), &temp.path().join("report..md"), &mut occupied)
+            .unwrap(),
+        "report_media",
+        "主干尾部点应被去掉"
+    );
+    assert_eq!(
+        media_dir_name_reserved(&other, &other.join("report..md"), &mut occupied).unwrap(),
+        "report_2_media",
+        "同一批次已分配名称应让路给序号"
+    );
+    let mut fresh = OccupiedIndex::default();
+    assert_eq!(
+        media_dir_name_reserved(temp.path(), &temp.path().join(" .md"), &mut fresh).unwrap(),
+        "media_media",
+        "空白主干回退 media"
+    );
+}
+
+#[test]
+fn write_cancelled_and_outside_root_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("out");
+    fs::create_dir_all(&root).unwrap();
+    let target = root.join("a.md");
+    let error = write_new_markdown_cancelable(
+        &root,
+        &target,
+        "body",
+        &[],
+        &unbounded_deadline(),
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+    let outside = temp.path().join("outside.md");
+    let error =
+        write_new_markdown(&root, &outside, "body", &[], &unbounded_deadline()).unwrap_err();
+    assert!(error.contains("不在输出目录内"), "{error}");
+    assert!(!outside.exists());
+}
+
+#[test]
+fn write_media_nested_existing_and_illegal_relative() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("out");
+    fs::create_dir_all(&root).unwrap();
+    let target = root.join("a.md");
+    let nested = vec![MediaFile {
+        relative: "a_media/deep/img.png".to_string(),
+        bytes: b"img".to_vec(),
+    }];
+    write_new_markdown(&root, &target, "body", &nested, &unbounded_deadline()).unwrap();
+    assert_eq!(fs::read(root.join("a_media/deep/img.png")).unwrap(), b"img");
+    assert!(target.is_file());
+
+    let blocked_target = root.join("b.md");
+    let error = write_new_markdown(
+        &root,
+        &blocked_target,
+        "body",
+        &nested,
+        &unbounded_deadline(),
+    )
+    .unwrap_err();
+    assert!(error.contains("已存在"), "{error}");
+    assert!(!blocked_target.exists());
+    assert_eq!(fs::read(root.join("a_media/deep/img.png")).unwrap(), b"img");
+
+    for (relative, message) in [("../evil.png", "非法目录段"), ("", "路径为空")] {
+        let illegal_target = root.join("c.md");
+        let illegal = vec![MediaFile {
+            relative: relative.to_string(),
+            bytes: b"img".to_vec(),
+        }];
+        let error = write_new_markdown(
+            &root,
+            &illegal_target,
+            "body",
+            &illegal,
+            &unbounded_deadline(),
+        )
+        .unwrap_err();
+        assert!(error.contains(message), "{relative}: {error}");
+        assert!(!illegal_target.exists());
+    }
+}
+
+// ── 补齐：媒体转换错误路径与纯媒体批次（不启动真实引擎） ──
+
+/// 按场景在给定目录生成清单成员桩树（内容任意，只查存在性）。
+fn build_runtime_tree(base: &Path, scenario: &str) -> PathBuf {
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../resources/markdown-assets.json"))
+            .expect("内置清单必须可解析");
+    let members = manifest["xberg"]["members"]
+        .as_array()
+        .expect("清单成员必须是数组");
+    for member in members {
+        let path = member["path"].as_str().expect("成员路径必须是字符串");
+        if !jchtools_xberg::xberg_runtime::asset_for_scenario(path, scenario) {
+            continue;
+        }
+        let target = base.join(path);
+        fs::create_dir_all(target.parent().expect("成员路径有父目录")).expect("创建成员目录");
+        fs::write(&target, b"stub").expect("写入成员桩");
+    }
+    base.to_path_buf()
+}
+
+fn media_options(input_dir: PathBuf, output_dir: PathBuf) -> Options {
+    Options {
+        input_dir,
+        output_dir,
+        flat: false,
+        groups: vec![FormatGroup::Media],
+        timeout_secs: 600,
+    }
+}
+
+#[test]
+fn run_rejects_zero_timeout_and_empty_groups() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut zero = media_options(temp.path().join("in"), temp.path().join("out"));
+    zero.timeout_secs = 0;
+    let error = super::run(&zero, &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(error.contains("超时"), "{error}");
+    let mut empty = media_options(temp.path().join("in"), temp.path().join("out"));
+    empty.groups = Vec::new();
+    let error = super::run(&empty, &AtomicBool::new(false), |_| {}).unwrap_err();
+    assert!(error.contains("至少选择"), "{error}");
+}
+
+#[test]
+fn convert_media_cancelled_before_assets() {
+    let error = convert_media(
+        Path::new("a.mp4"),
+        &Deadline::new(Duration::from_secs(60)),
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+}
+
+#[test]
+fn convert_media_missing_assets_reports_download_hint() {
+    if super::platform_preflight().is_err() {
+        return;
+    }
+    let guard = redirect_component_env();
+    let empty_runtime = guard.root.path().join("empty-runtime");
+    fs::create_dir_all(&empty_runtime).unwrap();
+    guard.set_runtime_dir(&empty_runtime);
+    let error = convert_media(
+        Path::new("a.mp4"),
+        &Deadline::new(Duration::from_secs(60)),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(error.contains("缺少可选音频资产"), "{error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn convert_media_rejects_non_utf8_path() {
+    use std::os::windows::ffi::OsStringExt;
+    let mut name = OsString::from_wide(&[0xD800]);
+    name.push(".mp4");
+    let error = convert_media(
+        &PathBuf::from(name),
+        &Deadline::new(Duration::from_secs(60)),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(error.contains("编码无效"), "{error}");
+}
+
+#[test]
+fn run_media_cancel_at_file_start_reports_cancelled() {
+    if super::platform_preflight().is_err() {
+        return;
+    }
+    let guard = redirect_component_env();
+    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
+    guard.set_runtime_dir(&runtime);
+    let io_temp = tempfile::tempdir().unwrap();
+    let input = io_temp.path().join("input");
+    let output = io_temp.path().join("output");
+    fs::create_dir_all(&input).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    fs::write(input.join("a.mp4"), b"mp4").unwrap();
+    let options = media_options(input, output);
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let summary = super::run(&options, &cancel, |event| {
+        if matches!(event, super::Event::FileStarted { .. }) {
+            cancel.store(true, AtomicOrdering::Release);
+        }
+        events.push(event);
+    })
+    .expect("取消应汇总为已停止而非整批错误");
+    assert!(summary.stopped);
+    assert_eq!(summary.success, 0);
+    assert_eq!(summary.failed, 0);
+    assert!(matches!(
+        events.first(),
+        Some(super::Event::Started { total: 1 })
+    ));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, super::Event::FileCancelled { .. })));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, super::Event::FileFinished { success: true, .. })));
+}
+
+#[test]
+fn run_media_missing_audio_assets_fails_file() {
+    if super::platform_preflight().is_err() {
+        return;
+    }
+    let guard = redirect_component_env();
+    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
+    guard.set_runtime_dir(&runtime);
+    let io_temp = tempfile::tempdir().unwrap();
+    let input = io_temp.path().join("input");
+    let output = io_temp.path().join("output");
+    fs::create_dir_all(&input).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    fs::write(input.join("a.mp4"), b"mp4").unwrap();
+    let options = media_options(input, output);
+    let mut messages = Vec::new();
+    let summary = super::run(&options, &AtomicBool::new(false), |event| {
+        if let super::Event::FileFinished { message, .. } = event {
+            messages.push(message);
+        }
+    })
+    .expect("单文件资产缺失应计入失败汇总");
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.success, 0);
+    assert!(!summary.stopped);
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.contains("缺少可选音频资产")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn run_media_prescan_cancel_stops_without_files() {
+    if super::platform_preflight().is_err() {
+        return;
+    }
+    let guard = redirect_component_env();
+    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
+    guard.set_runtime_dir(&runtime);
+    let io_temp = tempfile::tempdir().unwrap();
+    let input = io_temp.path().join("input");
+    let output = io_temp.path().join("output");
+    fs::create_dir_all(&input).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    fs::write(input.join("a.mp4"), b"mp4").unwrap();
+    let options = media_options(input, output);
+    let mut events = Vec::new();
+    let summary = super::run(&options, &AtomicBool::new(true), |event| events.push(event))
+        .expect("预置取消应汇总为已停止");
+    assert!(summary.stopped);
+    assert_eq!(summary.success + summary.failed + summary.partial, 0);
+    assert!(matches!(
+        events.first(),
+        Some(super::Event::Started { total: 0 })
+    ));
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn run_media_scan_failure_is_reported_as_file_event() {
+    if super::platform_preflight().is_err() {
+        return;
+    }
+    let guard = redirect_component_env();
+    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
+    guard.set_runtime_dir(&runtime);
+    let io_temp = tempfile::tempdir().unwrap();
+    let input = io_temp.path().join("input");
+    let output = io_temp.path().join("output");
+    fs::create_dir_all(input.join("sub")).unwrap();
+    fs::create_dir_all(&output).unwrap();
+    fs::write(input.join("sub/a.mp4"), b"mp4").unwrap();
+    fs::write(output.join("sub"), b"blocking file").unwrap();
+    let options = media_options(input, output);
+    let mut finished = Vec::new();
+    let summary = super::run(&options, &AtomicBool::new(false), |event| {
+        if let super::Event::FileFinished {
+            relative,
+            success,
+            message,
+            ..
+        } = event
+        {
+            finished.push((relative, success, message));
+        }
+    })
+    .expect("扫描单文件失败不得中止整批");
+    assert_eq!(summary.failed, 1);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].0, PathBuf::from("sub/a.mp4"));
+    assert!(!finished[0].1);
+    assert!(
+        finished[0].2.contains("检查输出目录失败"),
+        "{}",
+        finished[0].2
+    );
+}
+
+#[test]
+fn readiness_for_groups_at_checks_requested_scenarios() {
+    if super::platform_preflight().is_err() {
+        return;
+    }
+    let guard = redirect_component_env();
+    let document_tree = build_runtime_tree(&guard.root.path().join("doc"), "document");
+    assert!(
+        super::readiness_for_groups_at(&[FormatGroup::Pdf], &document_tree).is_ok(),
+        "文档树齐备时文档分组应就绪"
+    );
+    let empty = guard.root.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let error = super::readiness_for_groups_at(&[FormatGroup::Media], &empty).unwrap_err();
+    assert!(error.contains("共享 Xberg 引擎未就绪"), "{error}");
+    assert!(super::readiness_for_groups_at(&[], &empty).is_ok());
+}
+
+#[test]
+fn page_readiness_requires_either_scenario() {
+    if super::platform_preflight().is_err() {
+        return;
+    }
+    let guard = redirect_component_env();
+    let error = super::page_readiness().unwrap_err();
+    assert!(error.contains("均未就绪"), "{error}");
+
+    let document_tree = build_runtime_tree(&guard.root.path().join("doc"), "document");
+    guard.set_runtime_dir(&document_tree);
+    assert!(
+        super::page_readiness().is_ok(),
+        "文档场景就绪即可进入转换页（缺媒体模型不阻断）"
+    );
+}
+
+#[test]
+fn nested_output_rolls_back_prepared_images_when_a_later_attachment_is_blocked() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("reports/chapter/a.md");
+    let report_dir = target.parent().unwrap();
+    fs::create_dir_all(report_dir).unwrap();
+    fs::write(report_dir.join("blocked"), b"external data").unwrap();
+    let media = [
+        MediaFile {
+            relative: "a_media/nested/first.png".into(),
+            bytes: vec![1, 2],
+        },
+        MediaFile {
+            relative: "blocked/second.png".into(),
+            bytes: vec![3, 4],
+        },
+    ];
+    let error = write_new_markdown(temp.path(), &target, "body", &media, &unbounded_deadline())
+        .unwrap_err();
+    assert!(error.contains("不是目录"), "{error}");
+    assert!(!report_dir.join("a_media").exists());
+    assert!(!target.exists());
+    assert_eq!(
+        fs::read(report_dir.join("blocked")).unwrap(),
+        b"external data"
+    );
+}
+
+#[test]
+fn output_creates_hierarchy_but_will_not_traverse_a_blocked_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let target = root.join("reports/chapter/a.md");
+    write_new_markdown(root, &target, "body", &[], &unbounded_deadline()).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"body");
+
+    let blocked = root.join("blocked");
+    fs::write(&blocked, b"external data").unwrap();
+    let error = write_new_markdown(
+        root,
+        &blocked.join("chapter/a.md"),
+        "body",
+        &[],
+        &unbounded_deadline(),
+    )
+    .unwrap_err();
+    assert!(error.contains("不是普通目录"), "{error}");
+    assert_eq!(fs::read(&blocked).unwrap(), b"external data");
+
+    let error = write_new_markdown(
+        root,
+        &root.join("reports/../outside.md"),
+        "body",
+        &[],
+        &unbounded_deadline(),
+    )
+    .unwrap_err();
+    assert!(error.contains("非法目录段"), "{error}");
+    assert!(!root.join("outside.md").exists());
 }

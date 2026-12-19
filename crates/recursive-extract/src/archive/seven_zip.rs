@@ -32,8 +32,18 @@ use std::{
 
 mod protocol;
 
+#[cfg(test)]
+pub(super) use protocol::{
+    check_decode_reserve, DecodeObserver, FakeArchive, FakeEngine, ListingParser,
+    VolumeHeaderParser,
+};
+
 pub struct SevenZip {
     pub(super) executable: PathBuf,
+    /// 仅测试构建注入的进程内假引擎：离线 UT 以它替代外部 7-Zip 子进程，
+    /// 生产构建不存在此字段，引擎选择与调用路径不变。
+    #[cfg(test)]
+    pub(super) fake: Option<std::sync::Arc<protocol::FakeEngine>>,
 }
 impl SevenZip {
     pub fn from_bundle() -> Result<Self> {
@@ -42,13 +52,27 @@ impl SevenZip {
         // 不再对随包路径做硬哈希 bail——那会拒绝用户自备/替换的引擎，与 LGPL 冲突。
         let executable = jchtools_file_core::engine_bundle::resolve_executable()?;
         tracing::debug!(event = "seven_zip_engine_selected", executable = %executable.display(), "已选择归档引擎");
-        Ok(Self { executable })
+        Ok(Self {
+            executable,
+            #[cfg(test)]
+            fake: None,
+        })
     }
     /// Explicit test/development injection, never inferred from the system PATH.
     pub fn with_executable(executable: &Path) -> Result<Self> {
         Ok(Self {
             executable: fs::canonicalize(executable).context("指定的测试解压引擎不存在")?,
+            #[cfg(test)]
+            fake: None,
         })
+    }
+    /// 测试构建专用：以进程内假引擎替代外部子进程，不读写真实引擎路径。
+    #[cfg(test)]
+    pub(super) fn with_fake(fake: std::sync::Arc<protocol::FakeEngine>) -> Self {
+        Self {
+            executable: PathBuf::new(),
+            fake: Some(fake),
+        }
     }
     fn command(&self) -> Command {
         let mut command = Command::new(&self.executable);
@@ -306,6 +330,25 @@ impl SevenZip {
         ensure!(opened_tar, "复合压缩流缺少完整 tar 解码结果");
         Ok(true)
     }
+}
+
+/// 解码后复核引擎自动改名成员的暂存落点确为普通文件，避免把引擎输出
+/// 与实际落盘不一致的成员合入正式位置。
+pub(super) fn verify_renamed_members(
+    output: &Path,
+    renamed: &HashMap<String, DecodedFileName>,
+    control: &jchtools_file_core::control::Control,
+) -> Result<()> {
+    for name in renamed.values() {
+        control.checkpoint()?;
+        let path = output.join(fsutil::safe_relative(&name.staged)?);
+        ensure!(
+            fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.is_file() && !fsutil::is_link(&metadata)),
+            "解码成员改名与引擎输出不一致，未合入任何成员"
+        );
+    }
+    Ok(())
 }
 
 /// decode_archive_stage 的聚合结果：合入编排所需的解码产物与校验状态。

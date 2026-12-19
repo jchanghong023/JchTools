@@ -4,14 +4,15 @@ use super::{
 };
 use crate::service_exit::Task;
 use serde_json::{json, Value};
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use wire::websocket::ConnStream;
 
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_HEAD: usize = 32 * 1024;
@@ -21,21 +22,39 @@ const REJECT_DRAIN_TIME: Duration = Duration::from_secs(1);
 const PROBE: Duration = Duration::from_secs(15);
 
 pub(super) fn listen(listener: TcpListener, rt: &Arc<Runtime>, stop: &Arc<AtomicBool>) {
+    listen_with(
+        move || listener.accept(),
+        rt,
+        stop,
+        |socket: &TcpStream| socket.set_nonblocking(false),
+        |socket| {
+            let _ = socket.set_nodelay(true);
+        },
+    );
+}
+
+fn listen_with<S: ConnStream + Send + 'static>(
+    mut accept: impl FnMut() -> io::Result<(S, SocketAddr)>,
+    rt: &Arc<Runtime>,
+    stop: &Arc<AtomicBool>,
+    make_blocking: impl Fn(&S) -> io::Result<()>,
+    set_nodelay: impl Fn(&S),
+) {
     let mut workers = Vec::new();
     while !stop.load(Ordering::Acquire) {
-        workers.retain(|(thread, _): &(thread::JoinHandle<()>, TcpStream)| !thread.is_finished());
-        match listener.accept() {
+        workers.retain(|(thread, _): &(thread::JoinHandle<()>, S)| !thread.is_finished());
+        match accept() {
             Ok((socket, addr)) => {
                 // Windows accept 继承监听套接字的非阻塞模式，HTTP 使用有超时的阻塞读写。
-                if workers.len() >= 256 || socket.set_nonblocking(false).is_err() {
+                if workers.len() >= 256 || make_blocking(&socket).is_err() {
                     continue;
                 }
-                let Ok(shutdown) = socket.try_clone() else {
+                let Ok(shutdown) = socket.clone_stream() else {
                     continue;
                 };
                 let rt = rt.clone();
                 let stop = stop.clone();
-                let _ = socket.set_nodelay(true);
+                set_nodelay(&socket);
                 let work = thread::Builder::new()
                     .name("sharing-http".into())
                     .spawn(move || {
@@ -54,21 +73,21 @@ pub(super) fn listen(listener: TcpListener, rt: &Arc<Runtime>, stop: &Arc<Atomic
             }
         }
     }
-    drop(listener);
+    drop(accept);
     stop.store(true, Ordering::Release);
     let end = Instant::now() + Duration::from_secs(1);
     while workers.iter().any(|(h, _)| !h.is_finished()) && Instant::now() < end {
         thread::sleep(Duration::from_millis(10));
     }
-    for (_, socket) in &workers {
-        let _ = socket.shutdown(Shutdown::Both);
+    for (_, socket) in &mut workers {
+        socket.shutdown_both();
     }
     for (worker, _) in workers {
         let _ = worker.join();
     }
 }
 
-fn read_head(reader: &mut TcpStream, deadline: Instant) -> io::Result<(Vec<u8>, usize)> {
+fn read_head<S: ConnStream>(reader: &mut S, deadline: Instant) -> io::Result<(Vec<u8>, usize)> {
     let mut bytes = Vec::with_capacity(4096);
     let mut buf = [0; 4096];
     loop {
@@ -107,7 +126,12 @@ fn employee<'a>(headers: &[httparse::Header<'a>]) -> Option<&'a str> {
     let id = header(headers, "authorization")?.strip_prefix("Bearer ")?;
     super::allowlist::valid(id).then_some(id)
 }
-fn serve(stream: TcpStream, rt: Arc<Runtime>, stop: Arc<AtomicBool>, ip: &str) -> io::Result<()> {
+fn serve<S: ConnStream>(
+    stream: S,
+    rt: Arc<Runtime>,
+    stop: Arc<AtomicBool>,
+    ip: &str,
+) -> io::Result<()> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let span = jchtools_foundation::logging::operation_span_with_id(
         "codeagent",
@@ -123,8 +147,8 @@ fn serve(stream: TcpStream, rt: Arc<Runtime>, stop: Arc<AtomicBool>, ip: &str) -
     result
 }
 
-fn serve_request(
-    mut stream: TcpStream,
+fn serve_request<S: ConnStream>(
+    mut stream: S,
     rt: Arc<Runtime>,
     stop: Arc<AtomicBool>,
     ip: &str,
@@ -276,14 +300,14 @@ fn serve_request(
     chat(&mut stream, &rt, &stop, &employee, &body, deadline)
 }
 
-fn finish_rejection(
-    stream: &mut TcpStream,
-    reply: impl FnOnce(&mut TcpStream) -> io::Result<()>,
+fn finish_rejection<S: ConnStream>(
+    stream: &mut S,
+    reply: impl FnOnce(&mut S) -> io::Result<()>,
 ) -> io::Result<()> {
     reply(stream)?;
     // Windows 在仍有入站数据时直接关闭可能用 RST 丢掉响应。先发送 FIN，
     // 让等待读响应的客户端立即读完，再限时限量丢弃仍在上传的数据。
-    stream.shutdown(Shutdown::Write)?;
+    stream.shutdown_write()?;
     let deadline = Instant::now() + REJECT_DRAIN_TIME;
     let mut remaining = REJECT_DRAIN_BYTES;
     let mut buf = [0; 16 * 1024];
@@ -306,8 +330,8 @@ fn finish_rejection(
     Ok(())
 }
 
-fn chat(
-    stream: &mut TcpStream,
+fn chat<S: ConnStream>(
+    stream: &mut S,
     rt: &Runtime,
     stop: &AtomicBool,
     employee: &str,
@@ -321,7 +345,7 @@ fn chat(
     let mut aggregate = gateway::Aggregator::default();
     let mut committed = false;
     let mut invalid = false;
-    let peer = stream.try_clone()?;
+    let mut peer = stream.clone_stream()?;
     peer.set_read_timeout(Some(Duration::from_millis(1)))?;
     let last = std::cell::Cell::new(Instant::now());
     let cancelled = || {
@@ -381,7 +405,7 @@ fn chat(
         },
     }
 }
-fn failure(stream: &mut TcpStream, fault: Fault) -> io::Result<()> {
+fn failure<S: ConnStream>(stream: &mut S, fault: Fault) -> io::Result<()> {
     let code = match fault.status() {
         400 => "invalid_request",
         403 => "permission_denied",
@@ -399,8 +423,8 @@ fn failure(stream: &mut TcpStream, fault: Fault) -> io::Result<()> {
         fault.retry_after(),
     )
 }
-fn error(
-    stream: &mut TcpStream,
+fn error<S: ConnStream>(
+    stream: &mut S,
     status: u16,
     message: &str,
     code: &str,
@@ -420,8 +444,8 @@ fn error(
         &json!({"error":{"type":kind,"message":message,"code":code}}),
     )
 }
-fn respond(
-    stream: &mut TcpStream,
+fn respond<S: ConnStream>(
+    stream: &mut S,
     status: u16,
     retry: Option<u64>,
     value: &impl serde::Serialize,
@@ -456,12 +480,21 @@ fn respond(
 }
 
 pub(super) fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {
+    let (host, port) = cfg.target();
+    let stream = transport::tcp(host, port, PROBE, &|| false)?;
+    query_stream(cfg, path, stream)
+}
+
+fn query_stream<T: serde::de::DeserializeOwned, S: ConnStream>(
+    cfg: &Config,
+    path: &str,
+    mut stream: S,
+) -> Result<T, Fault> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let (host, port) = cfg.target();
     tracing::debug!(event = "sharing_query_requested", %operation_id, %host, port, %path, method = "GET", "请求共享中心数据");
     let result = (|| {
         let deadline = Instant::now() + PROBE;
-        let mut stream = transport::tcp(host, port, PROBE, &|| false)?;
         let read_error = |e: io::Error| transport::network_error(&e);
         write!(
             stream,
@@ -520,6 +553,10 @@ pub fn node_report(cfg: &Config) -> Result<(String, Vec<super::NodeRow>), String
 pub(super) fn accounts() -> Result<Vec<String>, String> {
     let rows: Vec<String> = query(&Config::default(), "allowlist")
         .map_err(|_| "无法读取白名单，请检查中心连接及版本。")?;
+    valid_accounts(rows)
+}
+
+fn valid_accounts(rows: Vec<String>) -> Result<Vec<String>, String> {
     if rows.iter().any(|s| !super::allowlist::valid(s)) {
         return Err("中心返回的白名单格式无效。".into());
     }
@@ -542,6 +579,15 @@ pub fn test_center(cfg: &Config) -> Result<String, String> {
 }
 
 pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
+    test_center_with(cfg, settings::db, query::<Value>, settings::is_center)
+}
+
+fn test_center_with(
+    cfg: &Config,
+    open: impl FnOnce() -> Result<rusqlite::Connection, String>,
+    query: impl FnOnce(&Config, &str) -> Result<Value, Fault>,
+    is_center: impl FnOnce() -> bool,
+) -> (Result<String, String>, bool) {
     let span = jchtools_foundation::logging::operation_span("codeagent", "center_probe");
     let _entered = span.enter();
     let start = Instant::now();
@@ -549,10 +595,9 @@ pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
     let mut stage = "open_local_catalog_database";
     tracing::info!(event = "codeagent_center_probe_started", "开始测试共享中心");
     let result = (|| {
-        let db = settings::db()?;
+        let db = open()?;
         stage = "center_health_request";
-        let mut health =
-            query::<Value>(cfg, "health").map_err(|e| format!("中心测试失败：{}", e.message()))?;
+        let mut health = query(cfg, "health").map_err(|e| format!("中心测试失败：{}", e.message()))?;
         stage = "decode_catalog";
         let catalog: Catalog = serde_json::from_value(health["catalog"].take())
             .map_err(|_| "中心未提供有效目录，请检查中心版本")?;
@@ -567,7 +612,7 @@ pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
         {
             return Err("中心响应无效".into());
         }
-        if !settings::is_center() {
+        if !is_center() {
             stage = "save_local_catalog";
             settings::cache(&db, &catalog, false)?;
         }
@@ -615,7 +660,21 @@ pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
 }
 
 pub fn test_local(cfg: &Config) -> Result<String, String> {
-    if jchtools_foundation::app_exit::paused() {
+    test_local_with(
+        cfg,
+        jchtools_foundation::app_exit::paused(),
+        settings::manual,
+        node::probe,
+    )
+}
+
+fn test_local_with(
+    cfg: &Config,
+    paused: bool,
+    manual: impl FnOnce(&str, Uuid) -> Result<(), String>,
+    probe: impl FnOnce(&str) -> Result<(), Fault>,
+) -> Result<String, String> {
+    if paused {
         return Err("应用正在退出，暂不受理本机测试".into());
     }
     let start = Instant::now();
@@ -629,9 +688,9 @@ pub fn test_local(cfg: &Config) -> Result<String, String> {
     let result = if !cfg.models.iter().any(|id| id == model) {
         Err("请先同步并选择中心模型".to_owned())
     } else if cfg.sharing {
-        settings::manual(model, request_id)
+        manual(model, request_id)
     } else {
-        node::probe(model).map_err(|fault| fault.message().to_owned())
+        probe(model).map_err(|fault| fault.message().to_owned())
     };
     let ms = start.elapsed().as_millis();
     if let Err(fault) = &result {
@@ -649,9 +708,16 @@ pub fn test_local(cfg: &Config) -> Result<String, String> {
 }
 
 #[cfg(test)]
+#[path = "http/connection_tests.rs"]
+mod connection_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::super::test_stream::MemStream;
     use super::super::{node, scheduler, Ledger};
-    use super::{serve, Arc, AtomicBool, Config, Duration, Shutdown, TcpListener, TcpStream, Uuid};
+    use super::{
+        query_stream, selected, serve, valid_accounts, Arc, AtomicBool, Config, Duration, Uuid,
+    };
     use serde_json::Value;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::RwLock;
@@ -672,19 +738,41 @@ mod tests {
         ));
     }
 
-    fn connection() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        client.set_nodelay(true).unwrap();
-        server.set_nodelay(true).unwrap();
+    fn connection() -> (MemStream, MemStream) {
+        let (client, server) = MemStream::pair();
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        client
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
         (client, server)
+    }
+
+    pub(super) fn runtime() -> (Arc<super::Runtime>, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+        rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3"))
+            .unwrap()
+            .execute("INSERT INTO allowed_accounts VALUES ('allowed')", [])
+            .unwrap();
+        let cfg = Config::default();
+        (
+            Arc::new(super::Runtime {
+                receipts: Arc::default(),
+                local_publication: std::sync::Mutex::default(),
+                root: root.path().to_owned(),
+                catalog: RwLock::new(Arc::new(super::Catalog::default().updated(&cfg))),
+                config: RwLock::new(cfg.clone()),
+                node: Arc::new(node::Node::new(
+                    Uuid::new_v4(),
+                    ledger.clone(),
+                    cfg,
+                    crate::service_exit::Intake::default(),
+                )),
+                pool: scheduler::Pool::new(ledger.clone()),
+                ledger,
+                stopped: AtomicBool::new(false),
+            }),
+            root,
+        )
     }
 
     fn assert_error(mut client: impl Read, status: &str, code: &str) {
@@ -702,29 +790,7 @@ mod tests {
 
     #[test]
     fn early_rejections_deliver_json_while_body_is_in_flight() {
-        let root = tempfile::tempdir().unwrap();
-        let ledger = Arc::new(Ledger::open(root.path()).unwrap());
-        rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3"))
-            .unwrap()
-            .execute("INSERT INTO allowed_accounts VALUES ('allowed')", [])
-            .unwrap();
-        let cfg = Config::default();
-        let rt = Arc::new(super::Runtime {
-            receipts: Arc::default(),
-            local_publication: std::sync::Mutex::default(),
-            root: root.path().to_owned(),
-            catalog: RwLock::new(Arc::new(super::Catalog::default().updated(&cfg))),
-            config: RwLock::new(cfg.clone()),
-            node: Arc::new(node::Node::new(
-                Uuid::new_v4(),
-                ledger.clone(),
-                cfg,
-                crate::service_exit::Intake::default(),
-            )),
-            pool: scheduler::Pool::new(ledger.clone()),
-            ledger,
-            stopped: AtomicBool::new(false),
-        });
+        let (rt, _root) = runtime();
         let worker = |server, rt| {
             thread::spawn(move || serve(server, rt, Arc::new(AtomicBool::new(false)), "127.0.0.1"))
         };
@@ -775,7 +841,7 @@ mod tests {
                 client.write_all(&segment[..count]).unwrap();
                 remaining -= count;
             }
-            client.shutdown(Shutdown::Write).unwrap();
+            client.shutdown_write().unwrap();
             assert_error(client, status, code);
             worker.join().unwrap().unwrap();
         }
@@ -806,5 +872,90 @@ mod tests {
         client.get_mut().write_all(b"x").unwrap();
         assert_error(client, "400", "invalid_request");
         accepted.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn paused_intake_rejects_chat_until_cancelled() {
+        use jchtools_foundation::app_exit::Phase;
+        let (rt, _root) = runtime();
+        assert!(rt.node.intake.phase(Phase::Prepare).is_empty());
+        let (mut client, server) = connection();
+        let served = rt.clone();
+        let worker = thread::spawn(move || {
+            serve(
+                server,
+                served,
+                Arc::new(AtomicBool::new(false)),
+                "127.0.0.1",
+            )
+        });
+        write!(
+            client,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer allowed\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+        .unwrap();
+        assert_error(client, "503", "service_unavailable");
+        worker.join().unwrap().unwrap();
+
+        let _ = rt.node.intake.phase(Phase::Cancel);
+        let (mut client, server) = connection();
+        let worker =
+            thread::spawn(move || serve(server, rt, Arc::new(AtomicBool::new(false)), "127.0.0.1"));
+        write!(
+            client,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer allowed\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+        .unwrap();
+        assert_error(client, "400", "invalid_request");
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn query_stream_parses_response_and_rejects_bad_framing() {
+        use super::super::Fault;
+        fn exchange(response: &str, close: bool) -> Result<Value, Fault> {
+            let (client, mut server) = MemStream::pair();
+            server.write_all(response.as_bytes()).unwrap();
+            if close {
+                drop(server);
+                query_stream(&Config::default(), "health", client)
+            } else {
+                let result = query_stream(&Config::default(), "health", client);
+                drop(server);
+                result
+            }
+        }
+        let body = r#"{"status":"ok"}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(exchange(&ok, false).unwrap()["status"], "ok");
+        assert_eq!(
+            exchange("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", false),
+            Err(Fault::Offline)
+        );
+        assert_eq!(
+            exchange("HTTP/1.1 200 OK\r\n\r\n{}", false),
+            Err(Fault::Broken)
+        );
+        assert_eq!(exchange("garbage\r\n\r\n", false), Err(Fault::Broken));
+        assert_eq!(
+            exchange("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", true),
+            Err(Fault::Broken)
+        );
+    }
+
+    #[test]
+    fn selected_model_and_account_validation() {
+        let mut cfg = Config::default();
+        assert_eq!(selected(&cfg), cfg.model);
+        cfg.selected_model = "other".into();
+        assert_eq!(selected(&cfg), "other");
+        assert_eq!(
+            valid_accounts(vec!["demo_1".into()]).unwrap(),
+            ["demo_1".to_owned()]
+        );
+        assert!(valid_accounts(vec!["bad name".into()]).is_err());
     }
 }

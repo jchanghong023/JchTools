@@ -1,9 +1,8 @@
-//! //! 模型状态机回归：取消/超时/进程退出/资产失效等终态对模型与重试入口的影响。
-//! 从 `service.rs` 的内联测试模块原样搬移（仅调整 use 导入与自引用测试名）。
+//! 模型状态机回归：取消、超时、进程退出与资产失效对模型和重试入口的影响。
 
 use super::*;
 use crate::service::CopyState;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use std::time::Instant;
@@ -30,7 +29,7 @@ fn cancelled_recognition_triggers_model_reload() -> Result<(), Box<dyn std::erro
         ModelState::Loading,
         "取消终止子进程后必须触发重载（XB-08：旧连接已死，O-13：重载排队）"
     );
-    assert_eq!(service.status()["model"], "loading");
+    assert_eq!(status_of(&service)["model"], "loading");
     assert!(
         matches!(
             work_rx.recv_timeout(Duration::from_secs(1)),
@@ -45,51 +44,7 @@ fn cancelled_recognition_triggers_model_reload() -> Result<(), Box<dyn std::erro
 #[test]
 fn inference_failure_does_not_unload_ready_model() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
-    let (commands, _) = mpsc::channel();
-    let (work, _) = mpsc::channel();
-    let mut service = Service {
-        root: temp.path().to_path_buf(),
-        commands,
-        self_weak: std::rc::Weak::new(),
-        settings: Settings {
-            hotkey: "Ctrl+Alt+O".into(),
-            copy_hotkey: DEFAULT_COPY_HOTKEY.into(),
-            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
-            main_exe: None,
-            warning: None,
-        },
-        tray: tray::TrayHandle::for_test(),
-        updates: None,
-        work,
-        cancel: Arc::new(AtomicBool::new(false)),
-        cancel_generation: Arc::new(AtomicU64::new(0)),
-        model: ModelState::Ready,
-        model_error: None,
-        pending_image: None,
-        phase: ActivityPhase::Processing,
-        copy_task: None,
-        copy_jobs: std::collections::HashSet::new(),
-        diagnostic_task: None,
-        #[cfg(feature = "perf-tracing")]
-        perf_task: None,
-        result: None,
-        old_result_visible: false,
-        progress: None,
-        settings_window: None,
-        last_theme_sync: Instant::now(),
-        exit_pending: None,
-        exit_preparing: false,
-        exit_guard: None,
-        exit_error: None,
-        force_exit_in_progress: false,
-        exit_for_update: false,
-        exit_stop_sent: false,
-        stop_retry_needed: false,
-        pending_hotkey: None,
-        pending_copy_hotkey: None,
-        copy_settings_error: None,
-        gui_tasks: std::collections::HashMap::new(),
-    };
+    let (mut service, work) = ready_busy_service(temp.path());
     service.handle(Command::OcrFinished(
         Err(OcrError::Backend("一次性推理错误".into())),
         (0, 0, 20, 20),
@@ -97,7 +52,8 @@ fn inference_failure_does_not_unload_ready_model() -> Result<(), Box<dyn std::er
     assert_eq!(service.model, ModelState::Ready);
     assert!(service.model_error.is_none());
     assert_eq!(service.phase, ActivityPhase::Idle);
-    assert_eq!(service.status()["model"], "ready");
+    assert_eq!(status_of(&service)["model"], "ready");
+    assert!(matches!(work.try_recv(), Err(mpsc::TryRecvError::Empty)));
     Ok(())
 }
 
@@ -153,51 +109,7 @@ fn cancelled_image_arriving_late_does_not_start_recognition(
 #[test]
 fn load_failures_map_to_distinct_model_states() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
-    let (commands, _commands_rx) = mpsc::channel();
-    let (work, _work_rx) = mpsc::channel();
-    let mut service = Service {
-        root: temp.path().to_path_buf(),
-        commands,
-        self_weak: std::rc::Weak::new(),
-        settings: Settings {
-            hotkey: "Ctrl+Alt+O".into(),
-            copy_hotkey: DEFAULT_COPY_HOTKEY.into(),
-            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
-            main_exe: None,
-            warning: None,
-        },
-        tray: tray::TrayHandle::for_test(),
-        updates: None,
-        work,
-        cancel: Arc::new(AtomicBool::new(false)),
-        cancel_generation: Arc::new(AtomicU64::new(0)),
-        model: ModelState::Loading,
-        model_error: None,
-        pending_image: None,
-        phase: ActivityPhase::Idle,
-        copy_task: None,
-        copy_jobs: std::collections::HashSet::new(),
-        diagnostic_task: None,
-        #[cfg(feature = "perf-tracing")]
-        perf_task: None,
-        result: None,
-        old_result_visible: false,
-        progress: None,
-        settings_window: None,
-        last_theme_sync: Instant::now(),
-        exit_pending: None,
-        exit_preparing: false,
-        exit_guard: None,
-        exit_error: None,
-        force_exit_in_progress: false,
-        exit_for_update: false,
-        exit_stop_sent: false,
-        stop_retry_needed: false,
-        pending_hotkey: None,
-        pending_copy_hotkey: None,
-        copy_settings_error: None,
-        gui_tasks: std::collections::HashMap::new(),
-    };
+    let (mut service, _work, _commands) = crate::service::service_fixture(temp.path());
     service.handle(Command::ModelLoaded(Err(
         super::LoadFailure::NotConfigured("推理组件未配置".into()),
     )));
@@ -214,7 +126,7 @@ fn load_failures_map_to_distinct_model_states() -> Result<(), Box<dyn std::error
         "推理组件不完整：缺少 models/snapshot-ocr/rec.onnx".into(),
     ))));
     assert_eq!(service.model, ModelState::Error);
-    assert_eq!(service.status()["model"], "error");
+    assert_eq!(status_of(&service)["model"], "error");
     Ok(())
 }
 
@@ -243,7 +155,7 @@ fn process_exit_downgrades_ready_model_and_reenables_retry(
         .as_deref()
         .is_some_and(|reason| reason.contains("推理子进程已退出")));
     assert_eq!(service.phase, ActivityPhase::Idle);
-    assert_eq!(service.status()["model"], "error");
+    assert_eq!(status_of(&service)["model"], "error");
     // Error 状态下重试入口恢复可用（O-13）：retry 把状态置回加载中。
     service.handle(Command::RetryModel);
     assert_eq!(service.model, ModelState::Loading);
@@ -278,7 +190,7 @@ fn recognition_timeout_downgrades_model_and_reenables_retry(
         .model_error
         .as_deref()
         .is_some_and(|reason| reason.contains("识别超时")));
-    assert_eq!(service.status()["model"], "error");
+    assert_eq!(status_of(&service)["model"], "error");
     // 与取消的自动重载区分：超时不自动发 Work::Load（对照用例
     // cancelled_recognition_triggers_model_reload 断言取消会发）。
     assert!(
@@ -293,7 +205,9 @@ fn recognition_timeout_downgrades_model_and_reenables_retry(
 
 #[test]
 fn image_copy_dispatch_bypasses_every_model_state() -> Result<(), Box<dyn std::error::Error>> {
-    review_remediation_testing_backend(false)?;
+    // 图片复制图片在 handle_image 首行分流，不查模型状态。退出在途时
+    // 已在分流后取消收尾（不建进度窗、不起编码线程、不写剪贴板），
+    // 四种模型状态下终态一致：Idle、模型不变、无派发。
     let temp = tempfile::tempdir()?;
     for model in [
         ModelState::Uninitialized,
@@ -302,32 +216,144 @@ fn image_copy_dispatch_bypasses_every_model_state() -> Result<(), Box<dyn std::e
         ModelState::Ready,
     ] {
         let (mut service, work_rx) = ready_busy_service(temp.path());
-        let (commands, events) = mpsc::channel();
-        service.commands = commands;
         service.model = model;
         service.phase = ActivityPhase::Selecting;
+        service.exit_preparing = true;
+        service.exit_pending = Some(Instant::now());
+        let state = Arc::new(std::sync::Mutex::new(CopyState::Active));
         service.copy_task = Some(CopyTask {
             generation: 9,
-            // 正上限不可产出 PNG：证明进入真实编码分支，但绝不写系统剪贴板。
-            max_image_bytes: 1,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             sequence: 0,
-            state: Arc::new(std::sync::Mutex::new(CopyState::Active)),
+            state: Arc::clone(&state),
         });
         let image = crate::capture_win::BgrImage::from_vec(8, 8, vec![0; 8 * 8 * 3])
             .map_err(std::io::Error::other)?;
         service.handle(Command::Image(image, (0, 0, 8, 8)));
-        assert_eq!(service.status()["task"], "copying");
+        assert_eq!(service.phase, ActivityPhase::Idle);
         assert_eq!(service.model, model);
         assert!(service.pending_image.is_none());
-        assert!(matches!(work_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let event = events.recv_timeout(Duration::from_secs(5))?;
-        assert!(matches!(&event, Command::CopyFinished(9, Err(_))));
-        service.handle(event);
-        assert_eq!(service.phase, ActivityPhase::Idle);
+        assert!(service.copy_task.is_none());
         assert!(service.copy_jobs.is_empty());
-        assert_eq!(service.model, model);
+        assert!(matches!(
+            *state.lock().map_err(|_| "状态锁损坏")?,
+            CopyState::Cancelled
+        ));
+        assert!(matches!(work_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
     Ok(())
+}
+
+#[test]
+fn late_image_while_idle_is_dropped_without_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let (mut service, work_rx) = ready_busy_service(temp.path());
+    service.phase = ActivityPhase::Idle;
+    let image = crate::capture_win::BgrImage::from_vec(8, 8, vec![0; 8 * 8 * 3])
+        .map_err(std::io::Error::other)?;
+    service.handle(Command::Image(image, (0, 0, 8, 8)));
+    assert_eq!(service.phase, ActivityPhase::Idle);
+    assert!(matches!(work_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    Ok(())
+}
+
+#[test]
+fn cancelled_copy_image_ends_task_without_publishing() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let (mut service, _work_rx) = ready_busy_service(temp.path());
+    let state = Arc::new(std::sync::Mutex::new(CopyState::Active));
+    service.phase = ActivityPhase::Selecting;
+    service.copy_task = Some(CopyTask {
+        generation: 3,
+        max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+        sequence: 0,
+        state: Arc::clone(&state),
+    });
+    service.cancel.store(true, Ordering::Release);
+    let image = crate::capture_win::BgrImage::from_vec(8, 8, vec![0; 8 * 8 * 3])
+        .map_err(std::io::Error::other)?;
+    service.handle(Command::Image(image, (0, 0, 8, 8)));
+    assert_eq!(service.phase, ActivityPhase::Idle);
+    assert!(service.copy_task.is_none());
+    assert!(matches!(
+        *state.lock().map_err(|_| "状态锁损坏")?,
+        CopyState::Cancelled
+    ));
+    Ok(())
+}
+
+#[test]
+fn end_task_preserves_published_copy_state() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let (mut service, _work_rx) = ready_busy_service(temp.path());
+    let state = Arc::new(std::sync::Mutex::new(CopyState::Published));
+    service.phase = ActivityPhase::Copying;
+    service.copy_task = Some(CopyTask {
+        generation: 4,
+        max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
+        sequence: 0,
+        state: Arc::clone(&state),
+    });
+    service.end_task("success", "clipboard");
+    assert!(
+        matches!(
+            *state.lock().map_err(|_| "状态锁损坏")?,
+            CopyState::Published
+        ),
+        "已发布的复制不得被终态收尾改回取消"
+    );
+    assert_eq!(service.phase, ActivityPhase::Idle);
+    Ok(())
+}
+
+#[test]
+fn finish_task_takes_diagnostic_context_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut service, _work_rx) = ready_busy_service(temp.path());
+    service.diagnostic_task = Some((tracing::Span::none(), Instant::now()));
+    service.finish_task("failed", "infer");
+    assert!(service.diagnostic_task.is_none());
+    service.finish_task("success", "infer");
+    assert!(service.diagnostic_task.is_none());
+}
+
+#[test]
+fn ocr_error_display_and_diagnostic_kind_cover_all_classifications() {
+    assert_eq!(OcrError::Cancelled.to_string(), "用户取消识别");
+    for (error, message) in [
+        (OcrError::TimedOut("t".into()), "t"),
+        (OcrError::ProcessExited("p".into()), "p"),
+        (OcrError::Backend("b".into()), "b"),
+        (OcrError::Communication("c".into()), "c"),
+        (OcrError::ModelFailure("m".into()), "m"),
+    ] {
+        assert_eq!(error.to_string(), message);
+    }
+    assert_eq!(OcrError::Cancelled.diagnostic_kind(), "cancelled");
+    assert_eq!(OcrError::TimedOut("t".into()).diagnostic_kind(), "timeout");
+    assert_eq!(
+        OcrError::ProcessExited("p".into()).diagnostic_kind(),
+        "process_exited"
+    );
+    assert_eq!(OcrError::Backend("b".into()).diagnostic_kind(), "backend");
+    assert_eq!(
+        OcrError::Communication("c".into()).diagnostic_kind(),
+        "communication"
+    );
+    assert_eq!(
+        OcrError::ModelFailure("m".into()).diagnostic_kind(),
+        "asset_invalid"
+    );
+}
+
+#[test]
+fn load_failure_message_and_model_state_strings() {
+    assert_eq!(LoadFailure::NotConfigured("n".into()).message(), "n");
+    assert_eq!(LoadFailure::Failed("f".into()).message(), "f");
+    assert_eq!(ModelState::Uninitialized.as_str(), "uninitialized");
+    assert_eq!(ModelState::Loading.as_str(), "loading");
+    assert_eq!(ModelState::Ready.as_str(), "ready");
+    assert_eq!(ModelState::Error.as_str(), "error");
 }
 
 #[test]
@@ -358,7 +384,7 @@ fn cancelled_copy_receipt_cannot_finish_new_task() -> Result<(), Box<dyn std::er
         state: Arc::clone(&next_state),
     });
     service.handle(Command::CopyFinished(1, Ok(100_000)));
-    assert_eq!(service.status()["task"], "selecting");
+    assert_eq!(status_of(&service)["task"], "selecting");
     assert_eq!(
         service.copy_task.as_ref().map(|task| task.generation),
         Some(2)

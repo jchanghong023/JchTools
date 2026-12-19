@@ -11,14 +11,6 @@ categories.workspace = true
 description = "WeLink 黄区转发"
 publish = false
 
-[features]
-realtest = ["jchtools-foundation/realtest", "dep:url", "driver-verification"]
-driver-verification = [
-    "windows-sys/Win32_Security_Cryptography_Catalog",
-    "windows-sys/Win32_Security_Cryptography_Sip",
-    "windows-sys/Win32_Security_WinTrust",
-]
-
 [dependencies]
 serde = { workspace = true }
 
@@ -31,15 +23,14 @@ regex = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
-url = { workspace = true, optional = true }
 walkdir = { workspace = true }
 zip = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
 
-[dev-dependencies]
-jchtools-foundation = { workspace = true, features = ["test-hooks"] }
+[target.'cfg(windows)'.dev-dependencies]
 rusqlite = { workspace = true }
-uuid = { workspace = true }
+tracing-subscriber = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
 
 [lints]
 workspace = true

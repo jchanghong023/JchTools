@@ -61,62 +61,17 @@ fn xberg_component_layout_reports_missing_incomplete_and_ready() {
     assert!(super::xberg_layout_ready(&component).is_ok());
 }
 
-#[cfg(windows)]
-#[test]
-fn review_f40_pipe_name_uses_shared_token_identity_and_preserves_test_isolation() {
-    let _guard = redirect_component_env();
-    let isolated = super::pipe_name().expect("测试资产根必须有独立管道名");
-    assert!(isolated.starts_with(r"\\.\pipe\jchtools-snap-ocr-test-"));
-    std::env::remove_var("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT");
-    let identity = jchtools_foundation::process_identity::user_session_key()
-        .expect("从当前进程令牌获取用户与登录会话身份");
-    let executable = std::env::current_exe().expect("读取测试程序路径");
-    let install = executable
-        .parent()
-        .expect("测试程序有安装目录")
-        .canonicalize()
-        .expect("读取规范化安装目录");
-    let scope = [
-        identity.as_bytes(),
-        &[0],
-        install.as_os_str().as_encoded_bytes(),
-    ]
-    .concat();
-    let digest = sha256_bytes(&scope);
-    let expected = format!(r"\\.\pipe\jchtools-snap-ocr-{}", &digest[..16]);
-    assert_eq!(super::pipe_name().expect("生产管道身份查询成功"), expected);
-    assert_ne!(isolated, expected, "测试根不得触及生产用户会话管道");
-}
-
-// 覆盖 C-2（XB-09 2026-10-02 修订后的存在性口径）：设置页保存的组件目录
-// 下，推理组件成员检查必须基于 resolve_xberg_component 解析出的组件目录，
-// 而非资产根相对 install_path——否则配置目录永远无法就绪（在位校验通过后
-// 必报「推理组件包校验失败」）。
+// 覆盖 C-2（XB-09 2026-10-02 修订后的存在性口径）：
+// 对显式注入的组件目录做成员检查（不经共享目录解析/真实配置）：
 // 覆盖树内全部 snapshot 成员以桩字节（与清单摘要不同）在场：存在性口径下
-// 必须通过；删除成员后错误基于保存目录点名缺失项。
+// 必须通过；删除成员后错误基于该目录点名缺失项。
 #[test]
-fn readiness_inference_pack_honors_configured_component_dir() {
-    let guard = redirect_component_env();
-    let external = guard.root.path().join("external-component");
-    // 与 worker 一样从完整共同清单取 snapshot 成员，不能用截图下载小清单
-    // 作为就绪夹具而遗漏 sherpa-onnx 等所有场景共用运行依赖。
-    let shared: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../resources/markdown-assets.json"))
-            .expect("共享清单必须可解析");
-    for member in shared["xberg"]["members"].as_array().expect("共享成员清单") {
-        let relative = member["path"].as_str().expect("成员相对路径");
-        if !jchtools_xberg::xberg_runtime::asset_for_scenario(relative, "snapshot") {
-            continue;
-        }
-        let target = external.join(relative);
-        fs::create_dir_all(target.parent().expect("成员路径有父目录")).expect("创建覆盖树成员目录");
-        fs::write(&target, b"replaced-engine").expect("预置桩成员（字节与清单不同）");
-    }
-    fs::write(external.join("xberg.exe"), b"engine").expect("预置引擎文件供设置链校验");
-    jchtools_foundation::xberg_settings::save(&external).expect("经设置链保存组件目录");
+fn snapshot_readiness_at_explicit_component_reports_missing_member() {
+    let root = tempfile::tempdir().expect("创建测试目录");
+    let external = root.path().join("external-component");
+    super::tests_support::write_snapshot_component(&external);
 
-    super::readiness_inference_pack(guard.root.path())
-        .expect("桩字节成员应通过存在性检查（替换引擎免摘要校验）");
+    super::snapshot_readiness(&external).expect("桩字节成员应通过存在性检查（替换引擎免摘要校验）");
 
     fs::remove_file(
         external
@@ -125,10 +80,10 @@ fn readiness_inference_pack_honors_configured_component_dir() {
             .join("rec.onnx"),
     )
     .expect("删除一个截图模型");
-    let error = super::readiness_inference_pack(guard.root.path()).expect_err("缺失成员必须失败");
+    let error = super::snapshot_readiness(&external).expect_err("缺失成员必须失败");
     assert!(
         error.contains("rec.onnx") && (error.contains("缺失") || error.contains("缺少")),
-        "错误应基于保存目录点名缺失成员（在位校验与清单成员检查均为存在性口径）：{error}"
+        "错误应基于显式组件目录点名缺失成员（在位校验与清单成员检查均为存在性口径）：{error}"
     );
     assert!(
         !error.contains("推理组件包校验失败"),
@@ -140,8 +95,8 @@ fn readiness_inference_pack_honors_configured_component_dir() {
 // snapshot 所需的同一完整成员集合。这里只测存在性，不执行合成模型/EXE。
 #[test]
 fn review_f30_snapshot_readiness_rejects_every_worker_required_missing_member() {
-    let guard = redirect_component_env();
-    let component = guard.root.path().join("shared-component");
+    let root_dir = tempfile::tempdir().expect("创建测试目录");
+    let component = root_dir.path().join("shared-component");
     let worker_manifest: serde_json::Value =
         serde_json::from_str(include_str!("../../../../resources/markdown-assets.json"))
             .expect("读取 worker 使用的固定清单");
@@ -161,10 +116,9 @@ fn review_f30_snapshot_readiness_rejects_every_worker_required_missing_member() 
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(target, b"presence-only replacement").unwrap();
     }
-    jchtools_foundation::xberg_settings::save(&component).unwrap();
     jchtools_xberg::xberg_runtime::validate_assets(&component, "snapshot")
         .expect("仅截图和共同成员完整，不需要文档/音频模型或 FFmpeg");
-    super::readiness_inference_pack(guard.root.path()).expect("完整截图成员应报告就绪");
+    super::snapshot_readiness(&component).expect("完整截图成员应报告就绪");
 
     let mut wrongly_ready = Vec::new();
     for relative in required {
@@ -172,7 +126,7 @@ fn review_f30_snapshot_readiness_rejects_every_worker_required_missing_member() 
         fs::remove_file(&target).unwrap();
         let worker_error = jchtools_xberg::xberg_runtime::validate_assets(&component, "snapshot")
             .expect_err("worker 必须拒绝缺少所需成员的目录");
-        let readiness = super::readiness_inference_pack(guard.root.path());
+        let readiness = super::snapshot_readiness(&component);
         fs::write(&target, b"presence-only replacement").unwrap();
         assert!(
             worker_error.contains(relative),
@@ -196,6 +150,19 @@ fn worker_install_path_rejects_unverified_cached_worker() {
     std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let manifest = super::load_manifest().expect("内置清单必须可解析");
     let target = guard.root.path().join(&manifest.workers[0].install_path);
+
+    let component = guard.root.path().join("runtime");
+    super::tests_support::write_snapshot_component(&component);
+    let expected = if manifest.workers[0].is_pending() {
+        "工作进程尚未发布"
+    } else {
+        "工作进程校验失败"
+    };
+    for readiness in [super::readiness(), super::readiness_at(&component)] {
+        let error = readiness.expect_err("有效模型不能弥补工作进程缺失");
+        assert!(error.contains(expected), "{error}");
+        assert!(!target.exists(), "就绪检查不得初始化或下载工作进程");
+    }
 
     let missing = super::worker_install_path().expect_err("缺失缓存 worker 不得交给启动链");
     assert!(missing.contains("工作进程"), "必须点名工作进程：{missing}");
@@ -418,4 +385,198 @@ fn notice_lists_xberg_inference_license() {
         text.contains("xberg-inference"),
         "推理组件条目应指向安装目录 xberg-inference/：{text}"
     );
+}
+
+fn snap_asset(archive_type: &str) -> super::SnapAsset {
+    super::SnapAsset {
+        id: "test-asset".to_string(),
+        url: "https://fixtures.invalid/asset".to_string(),
+        archive_type: archive_type.to_string(),
+        install_path: None,
+        size_bytes: 0,
+        sha256: "00".repeat(32),
+        members: vec![],
+        license: super::SnapLicense {
+            component: "测试组件".to_string(),
+            license: "MIT".to_string(),
+            source: "https://fixtures.invalid".to_string(),
+        },
+    }
+}
+
+#[test]
+fn asset_ready_file_zip_and_unsupported_formats() {
+    let root = tempfile::tempdir().expect("创建测试目录");
+    // file 型：安装路径齐备且校验通过才就绪，缺失安装路径直接拒绝。
+    let mut file_asset = snap_asset("file");
+    file_asset.install_path = Some("data.bin".to_string());
+    let error = super::asset_ready(&file_asset, root.path()).expect_err("缺文件必须失败");
+    assert!(!error.is_empty());
+    fs::write(root.path().join("data.bin"), b"payload").expect("写入文件资产");
+    file_asset.size_bytes = 7;
+    file_asset.sha256 = sha256_bytes(b"payload");
+    super::asset_ready(&file_asset, root.path()).expect("校验通过的文件资产应就绪");
+
+    let mut no_path = snap_asset("file");
+    no_path.install_path = None;
+    let error = super::asset_ready(&no_path, root.path()).expect_err("缺安装路径必须拒绝");
+    assert!(error.contains("缺少安装路径"), "{error}");
+
+    // zip 型：无成员清单拒绝；成员全部校验通过才就绪。
+    let mut zip_asset = snap_asset("zip");
+    let error = super::asset_ready(&zip_asset, root.path()).expect_err("空成员zip必须拒绝");
+    assert!(error.contains("没有成员清单"), "{error}");
+    zip_asset.members = vec![super::SnapMember {
+        path: "inner.bin".to_string(),
+        install_path: "inner.bin".to_string(),
+        size_bytes: 7,
+        sha256: sha256_bytes(b"payload"),
+    }];
+    fs::write(root.path().join("inner.bin"), b"payload").expect("写入 zip 成员文件");
+    super::asset_ready(&zip_asset, root.path()).expect("成员校验通过的 zip 资产应就绪");
+
+    // 不支持的归档格式明确拒绝，不静默当作就绪。
+    let other = snap_asset("rar");
+    let error = super::asset_ready(&other, root.path()).expect_err("未知格式必须拒绝");
+    assert!(error.contains("不支持的资产归档格式"), "{error}");
+}
+
+#[test]
+fn worker_ready_rejects_non_file_worker() {
+    let root = tempfile::tempdir().expect("创建测试目录");
+    let worker = super::SnapWorker {
+        id: "snap-ocr-worker".to_string(),
+        status: "ok".to_string(),
+        url: "https://example.invalid/worker".to_string(),
+        archive_type: "zip".to_string(),
+        install_path: "worker.exe".to_string(),
+        size_bytes: 1,
+        sha256: "00".repeat(32),
+        members: vec![],
+        license: super::SnapLicense {
+            component: "worker".to_string(),
+            license: "MIT".to_string(),
+            source: "https://example.invalid".to_string(),
+        },
+    };
+    let error = super::worker_ready(&worker, root.path()).expect_err("非单文件 worker 必须拒绝");
+    assert!(error.contains("必须是单文件资产"), "{error}");
+}
+
+#[test]
+
+fn snapshot_readiness_accepts_complete_component_and_names_missing_member() {
+    let root = tempfile::tempdir().expect("创建测试目录");
+    let component = root.path().join("component");
+    super::tests_support::write_snapshot_component(&component);
+    super::snapshot_readiness(&component).expect("完整截图成员应就绪");
+    fs::remove_file(
+        component
+            .join("models")
+            .join("snapshot-ocr")
+            .join("rec.onnx"),
+    )
+    .expect("删除截图模型");
+    let error = super::snapshot_readiness(&component).expect_err("缺成员必须失败");
+    assert!(error.contains("rec.onnx"), "{error}");
+}
+
+#[test]
+fn service_names_separate_identity_and_installation_but_not_executable_name() {
+    use super::readiness::pipe_at;
+    let root = tempfile::tempdir().expect("隔离目录");
+    let a = root.path().join("install-a");
+    let b = root.path().join("install-b");
+    fs::create_dir(&a).expect("安装一");
+    fs::create_dir(&b).expect("安装二");
+    let name = pipe_at("synthetic-session:1", &a.join("main.exe")).expect("计算管道名");
+    assert!(name
+        .strip_prefix(r"\\.\pipe\jchtools-snap-ocr-")
+        .is_some_and(|hash| hash.len() == 16
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())));
+    assert_eq!(
+        name,
+        pipe_at("synthetic-session:1", &a.join("worker.exe")).expect("同目录共享服务")
+    );
+    assert_ne!(
+        name,
+        pipe_at("synthetic-session:2", &a.join("main.exe")).expect("不同会话服务隔离")
+    );
+    assert_ne!(
+        name,
+        pipe_at("synthetic-session:1", &b.join("main.exe")).expect("不同安装服务隔离")
+    );
+    assert!(
+        pipe_at("synthetic-session:1", &root.path().join("unknown/main.exe"))
+            .expect_err("不存在安装目录，不连接其他实例")
+            .contains("无法核实后台安装目录")
+    );
+}
+
+#[test]
+fn bundled_worker_discovery_ignores_directory_with_worker_filename() {
+    use super::readiness::worker_beside;
+    let root = tempfile::tempdir().expect("隔离目录");
+    let candidate = root.path().join("snap-ocr-worker.exe");
+    fs::create_dir(&candidate).expect("与 worker 同名的目录");
+    assert!(worker_beside(root.path()).is_none());
+    fs::remove_dir(&candidate).expect("替换为普通文件");
+    fs::write(&candidate, b"worker bytes").expect("预置随包文件");
+    assert_eq!(worker_beside(root.path()), Some(candidate));
+}
+
+#[test]
+fn valid_bundled_worker_takes_precedence_and_corrupt_bundle_cannot_use_cache() {
+    use super::readiness::worker_install_path_with;
+    let dir = tempfile::tempdir().expect("隔离目录");
+    let root = dir.path();
+    let manifest = || {
+        let mut manifest = super::load_manifest().expect("解析内置清单");
+        let worker = &mut manifest.workers[0];
+        worker.status = "ok".into();
+        worker.size_bytes = 7;
+        worker.sha256 = sha256_bytes(b"healthy");
+        Ok(manifest)
+    };
+    let candidate = root.join("snap-ocr-worker.exe");
+    let cached = root.join(&manifest().expect("有效清单").workers[0].install_path);
+    fs::create_dir_all(cached.parent().expect("缓存父目录")).expect("缓存目录");
+    fs::write(&cached, b"healthy").expect("有效缓存");
+    assert_eq!(
+        worker_install_path_with(None, || root.to_owned(), manifest)
+            .expect("无随包版时读取有效缓存"),
+        cached
+    );
+
+    fs::write(&candidate, b"healthy").expect("有效随包版本");
+    let get_path =
+        || worker_install_path_with(Some(candidate.clone()), || root.to_owned(), manifest);
+    assert_eq!(get_path().expect("选择随包版本"), candidate);
+    fs::write(&candidate, b"corrupt").expect("损坏的随包版本");
+    let error = get_path().expect_err("损坏的随包版本不得悄悄回退");
+    assert!(
+        error.contains("SHA256") && error.contains("重新安装"),
+        "{error}"
+    );
+}
+
+#[test]
+fn explicit_snapshot_runtime_bypasses_settings_but_missing_configuration_is_a_clear_error() {
+    use super::readiness::snapshot_readiness_with;
+    let dir = tempfile::tempdir().expect("隔离目录");
+    let component = dir.path().join("runtime");
+    super::tests_support::write_snapshot_component(&component);
+    snapshot_readiness_with(Some(&component), || panic!("已有生效目录时不得查询设置"))
+        .expect("显式目录可用");
+    snapshot_readiness_with(None, || Ok(component.clone())).expect("已配置目录可用");
+    assert_eq!(
+        snapshot_readiness_with(None, || Err("尚未配置 Xberg 运行目录".into())),
+        Err("尚未配置 Xberg 运行目录".into())
+    );
+    fs::remove_file(component.join("onnxruntime_providers_shared.dll")).expect("删除共享运行库");
+    assert!(snapshot_readiness_with(None, || Ok(component))
+        .expect_err("共享运行库必需")
+        .contains("onnxruntime_providers_shared.dll"));
 }

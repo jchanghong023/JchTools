@@ -6,8 +6,6 @@ use super::*;
 use std::fs;
 use std::time::UNIX_EPOCH;
 
-use super::*;
-
 // 覆盖 X-08 / S-04：名字或单独 OWNER 不是完整工作区；真实标记不授予删除权限。
 #[test]
 fn workspace_detection_requires_matching_owner_and_plain_content_directory() {

@@ -8,10 +8,18 @@ use super::*;
         let root = temp.path().join("data");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("pack.gz"), b"x").unwrap();
-        let engine = review_script_engine(
-            temp.path(),
-            "echo Path = payload.txt\r\necho Packed Size = 1\r\necho.",
-            "echo 0123456789> \"%output%\\payload.txt\"",
+        let (fake, engine) = fake_harness();
+        fake.register(
+            "pack.gz",
+            FakeArchive {
+                listing: vec![
+                    "Path = payload.txt".to_string(),
+                    "Packed Size = 1".to_string(),
+                    String::new(),
+                ],
+                files: vec![("payload.txt".to_string(), b"0123456789".to_vec())],
+                ..FakeArchive::default()
+            },
         );
         let mut job = review_job(&root, &temp.path().join("state"), 1);
         assert!(engine.extract_one(&mut job, "pack.gz", 0).is_err());
@@ -27,16 +35,24 @@ use super::*;
         let root = temp.path().join("data");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("pack.gz"), b"source archive").unwrap();
-        let engine = review_script_engine(
-            temp.path(),
-            "echo Path = pack.gz\r\necho Packed Size = 1\r\necho.",
-            "echo payload> \"%output%\\pack.gz\"",
+        let (fake, engine) = fake_harness();
+        fake.register(
+            "pack.gz",
+            FakeArchive {
+                listing: vec![
+                    "Path = pack.gz".to_string(),
+                    "Packed Size = 1".to_string(),
+                    String::new(),
+                ],
+                files: vec![("pack.gz".to_string(), b"payload\n".to_vec())],
+                ..FakeArchive::default()
+            },
         );
         let mut job = review_job(&root, &temp.path().join("state"), 0);
         assert!(engine.extract_one(&mut job, "pack.gz", 0).unwrap());
         assert_eq!(
             fs::read(root.join("pack (1).gz")).unwrap(),
-            b"payload\r\n",
+            b"payload\n",
             "成员记录的 .gz 扩展名不得因碰到源包而被剥掉"
         );
         assert!(!root.join("pack").exists());
@@ -51,10 +67,10 @@ use super::*;
         let root = temp.path().join("data");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("pack.7z"), b"x").unwrap();
-        let engine = review_script_engine(
-            temp.path(),
-            "echo Path = payload.txt\r\necho Size = 99\r\necho.",
-            "echo short> \"%output%\\payload.txt\"",
+        let (fake, engine) = fake_harness();
+        fake.register(
+            "pack.7z",
+            fake_spec(&[("payload.txt", 99)], &[("payload.txt", b"short\n")]),
         );
         let mut job = review_job(&root, &temp.path().join("state"), 0);
         assert!(engine.extract_one(&mut job, "pack.7z", 0).is_err());
@@ -66,6 +82,7 @@ use super::*;
     }
 
 // 覆盖 X-08：正常退出遇到暂存文件被占用，必须向界面报告残留位置及原因。
+#[cfg(windows)] // 平台门禁原因：共享模式句柄仅 Windows 存在
 #[test]
     #[rustfmt::skip]
     fn staging_cleanup_failure_reports_location_and_reason() {
@@ -106,11 +123,13 @@ use super::*;
         fs::create_dir(&root).unwrap();
         let archive = root.join("empty.tar");
         fs::write(&archive, b"archive").unwrap();
-        let engine = review_script_engine(temp.path(), "", "");
+        let (fake, _engine) = fake_harness();
+        fake.register("empty.tar", FakeArchive::default());
         let mut job = review_job(&root, &temp.path().join("state"), 0);
         enqueue_archive(&job, &archive, 0).unwrap();
         job.db.conn.execute("UPDATE archives SET fingerprint='queue-identity-only'", []).unwrap();
-        extract_queued(&mut job, || SevenZip::with_executable(&engine.executable)).unwrap();
+        let resolver = std::sync::Arc::clone(&fake);
+        extract_queued(&mut job, || Ok(SevenZip::with_fake(std::sync::Arc::clone(&resolver)))).unwrap();
         assert_eq!(job.summary.archives_ok, 1);
         assert_eq!(job.summary.skipped, 0);
         assert!(!archive.exists());
@@ -128,14 +147,25 @@ use super::*;
         let root = temp.path().join("data");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("pack.tar"), b"archive").unwrap();
-        let engine = review_script_engine(
-            temp.path(),
-            "echo Path = .jchtools-work/notes.txt\r\necho Packed Size = 1\r\necho.",
-            "mkdir \"%output%\\.jchtools-work\"\r\necho payload> \"%output%\\.jchtools-work\\notes.txt\"",
+        let (fake, engine) = fake_harness();
+        fake.register(
+            "pack.tar",
+            FakeArchive {
+                listing: vec![
+                    "Path = .jchtools-work/notes.txt".to_string(),
+                    "Packed Size = 1".to_string(),
+                    String::new(),
+                ],
+                files: vec![(
+                    ".jchtools-work/notes.txt".to_string(),
+                    b"payload\n".to_vec(),
+                )],
+                ..FakeArchive::default()
+            },
         );
         let mut job = review_job(&root, &temp.path().join("state"), 0);
         assert!(engine.extract_one(&mut job, "pack.tar", 0).unwrap());
-        assert_eq!(fs::read(root.join(".jchtools-work/notes.txt")).unwrap(), b"payload\r\n");
+        assert_eq!(fs::read(root.join(".jchtools-work/notes.txt")).unwrap(), b"payload\n");
         assert!(!root.join("pack.tar").exists());
     }
 
@@ -186,7 +216,7 @@ use super::*;
             mapped_entry_rel(&renames, &relative),
             Some(format!(".jchtools-work/{owner} (1)"))
         );
-        assert_eq!(crate::engine::count_archives(root.path(), &Config::default()).unwrap(), 0);
+        assert_eq!(crate::engine::count_archives_with(root.path(), &Config::default(), None).unwrap(), 0);
         assert!(git.join("OWNER").is_dir());
     }
 

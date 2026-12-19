@@ -1,8 +1,6 @@
 use super::{Item, LIMIT};
-use jchtools_file_core::process::{
-    run_with_timeout_cancel, run_with_timeout_cancel_limit, CapturedOutput,
-};
-use jchtools_git_tools::git_tools::find_git;
+use jchtools_file_core::process::CapturedOutput;
+use jchtools_foundation::system_proxy::SystemProxy;
 use std::{
     fs,
     io::{BufWriter, Write},
@@ -17,8 +15,6 @@ use std::{
 };
 use tempfile::TempDir;
 
-#[cfg(all(test, feature = "realtest"))]
-mod realtest;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -59,10 +55,6 @@ fn prepare_send(
     git.init(advertised.as_deref())?;
     if advertised.is_some() {
         let fetched = git.fetch()?;
-        #[cfg(all(test, feature = "realtest"))]
-        if git.boundary.is_some() && Some(fetched.as_str()) != advertised.as_deref() {
-            return Err("专用分支版本已改变".into());
-        }
         git.clipboard_blob(&fetched)?;
     }
     write_body(git.root.path(), items)?;
@@ -125,8 +117,6 @@ struct Session<'a> {
     url: &'a str,
     cancel: &'a AtomicBool,
     interactive: bool,
-    #[cfg(all(test, feature = "realtest"))]
-    boundary: Option<&'a jchtools_git_tools::realtest_support::GitBoundary<'a>>,
 }
 
 impl<'a> Session<'a> {
@@ -151,7 +141,7 @@ impl<'a> Session<'a> {
         {
             return Err("请输入 Git 仓库地址，而不是远端名称或相对路径。".into());
         }
-        let exe = find_git().map_err(|_| "找不到系统 Git，请安装 Git 并将其加入 PATH。")?;
+        let exe = git_executable().ok_or("找不到系统 Git，请安装 Git 并将其加入 PATH。")?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("jch-clipboard-").rand_bytes(16);
         let root = match parent {
@@ -165,8 +155,6 @@ impl<'a> Session<'a> {
             url,
             cancel,
             interactive,
-            #[cfg(all(test, feature = "realtest"))]
-            boundary: None,
         })
     }
 
@@ -234,7 +222,7 @@ impl<'a> Session<'a> {
     }
 
     fn apply_network_defaults(&self, command: &mut Command, push: bool) -> Result<(), String> {
-        let proxy = jchtools_foundation::system_proxy::read();
+        let proxy = system_proxy();
         if !proxy.is_enabled() {
             return Ok(());
         }
@@ -267,8 +255,8 @@ impl<'a> Session<'a> {
             resolve.args(["ls-remote", "--get-url", "--", self.url]);
         }
         let error = "无法确定系统 Git 的目标地址。";
-        let output = run_with_timeout_cancel(&mut resolve, Duration::from_secs(8), self.cancel)
-            .map_err(|_| {
+        let output =
+            capture_git(&mut resolve, Duration::from_secs(8), self.cancel, None).map_err(|_| {
                 if self.cancel.load(Ordering::Acquire) {
                     CANCELLED
                 } else {
@@ -311,12 +299,6 @@ impl<'a> Session<'a> {
     fn execution_command(&self, args: &[&str]) -> Result<Command, String> {
         let network = matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
         let push = args.first() == Some(&"push");
-        #[cfg(all(test, feature = "realtest"))]
-        if let Some(boundary) = self.boundary {
-            let mut command = boundary.isolated_command(self.root.path(), network, push)?;
-            command.args(args);
-            return Ok(command);
-        }
         let mut command = self.command();
         if network {
             self.apply_network_defaults(&mut command, push)?;
@@ -332,18 +314,18 @@ impl<'a> Session<'a> {
         limit: Option<usize>,
         timeout: Duration,
     ) -> Result<CapturedOutput, String> {
-        let output = match limit {
-            // 两条流共用上限；小正文失败时仍应拿到可分类的 Git 诊断。
-            Some(size) => {
-                run_with_timeout_cancel_limit(command, timeout, self.cancel, size.max(4096))
-            }
-            None => run_with_timeout_cancel(command, timeout, self.cancel),
-        };
+        // 两条流共用上限；小正文失败时仍应拿到可分类的 Git 诊断。
+        let output = capture_git(
+            command,
+            timeout,
+            self.cancel,
+            limit.map(|size| size.max(4096)),
+        );
         output.map_err(|error| {
             // 只分类，不返回 Git 诊断原文、远端地址、命令参数或路径。
             if self.cancel.load(Ordering::Acquire) {
                 CANCELLED.into()
-            } else if error.to_string().contains("已按超时处理") {
+            } else if error.contains("已按超时处理") {
                 format!("{stage}超时，请检查网络、代理或认证。")
             } else {
                 format!("{stage}失败：无法完成系统 Git 命令。")
@@ -361,19 +343,7 @@ impl<'a> Session<'a> {
             stage,
             &["ls-remote", "--refs", "--exit-code", "--", self.url, BRANCH],
         )?;
-        if output.status.code() == Some(2) && output.stdout.is_empty() && !output.stdout_truncated {
-            return Ok(None);
-        }
-        let output = checked_stdout(output, stage)?;
-        let (oid, reference) = str::from_utf8(&output)
-            .map_err(|_| BAD_REPLY)?
-            .trim_ascii_end()
-            .split_once('\t')
-            .ok_or(BAD_REPLY)?;
-        if reference != BRANCH || !is_oid(oid) {
-            return Err(BAD_REPLY.into());
-        }
-        Ok(Some(oid.into()))
+        probe_output(output)
     }
 
     fn init(&self, known_oid: Option<&str>) -> Result<(), String> {
@@ -408,18 +378,6 @@ impl<'a> Session<'a> {
 
     fn push_command(&self, new: &str, _previous: Option<&str>) -> Result<Command, String> {
         let force = "--force";
-        #[cfg(all(test, feature = "realtest"))]
-        let lease;
-        #[cfg(all(test, feature = "realtest"))]
-        let force: &str = if self.boundary.is_some() {
-            lease = format!(
-                "--force-with-lease={BRANCH}:{}",
-                _previous.unwrap_or_default()
-            );
-            &lease
-        } else {
-            force
-        };
         let refspec = format!("{new}:{BRANCH}");
         self.execution_command(&[
             "push",
@@ -483,6 +441,40 @@ impl<'a> Session<'a> {
             self.run(stage, args)
         })
     }
+}
+
+fn git_executable() -> Option<PathBuf> {
+    #[cfg(not(test))]
+    return jchtools_git_tools::git_tools::find_git().ok();
+    #[cfg(test)]
+    tests::git_executable()
+}
+
+fn system_proxy() -> SystemProxy {
+    #[cfg(not(test))]
+    return jchtools_foundation::system_proxy::read();
+    #[cfg(test)]
+    tests::system_proxy()
+}
+
+fn capture_git(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    limit: Option<usize>,
+) -> Result<CapturedOutput, String> {
+    #[cfg(not(test))]
+    {
+        use jchtools_file_core::process::{run_with_timeout_cancel, run_with_timeout_cancel_limit};
+
+        match limit {
+            Some(size) => run_with_timeout_cancel_limit(command, timeout, cancel, size),
+            None => run_with_timeout_cancel(command, timeout, cancel),
+        }
+        .map_err(|error| error.to_string())
+    }
+    #[cfg(test)]
+    tests::capture_git(command, timeout, cancel, limit)
 }
 
 fn clipboard_blob(
@@ -555,6 +547,23 @@ fn checked_stdout(output: CapturedOutput, stage: &str) -> Result<Vec<u8>, String
         return Err(format!("{stage}失败：Git 返回的信息过大或不完整。"));
     }
     Ok(output.stdout)
+}
+
+fn probe_output(output: CapturedOutput) -> Result<Option<String>, String> {
+    let stage = "检查远端专用分支";
+    if output.status.code() == Some(2) && output.stdout.is_empty() && !output.stdout_truncated {
+        return Ok(None);
+    }
+    let output = checked_stdout(output, stage)?;
+    let (oid, reference) = str::from_utf8(&output)
+        .map_err(|_| BAD_REPLY)?
+        .trim_ascii_end()
+        .split_once('\t')
+        .ok_or(BAD_REPLY)?;
+    if reference != BRANCH || !is_oid(oid) {
+        return Err(BAD_REPLY.into());
+    }
+    Ok(Some(oid.into()))
 }
 
 fn is_oid(text: &str) -> bool {

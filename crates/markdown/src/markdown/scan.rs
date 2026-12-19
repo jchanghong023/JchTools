@@ -33,24 +33,6 @@ pub(super) struct Plan {
     pub(super) scan_failures: Vec<(PathBuf, String)>,
 }
 
-#[rustfmt::skip]
-#[warn(
-    warnings,
-    unused_must_use,
-    unreachable_patterns,
-    unreachable_pub,
-    unused_variables,
-    rust_2018_idioms,
-    explicit_outlives_requirements,
-    elided_lifetimes_in_paths,
-    single_use_lifetimes
-)]
-#[cfg(test)]
-pub(super) fn scan(options: &Options, supported: &BTreeSet<String>) -> Result<Plan, String> {
-    let cancel = AtomicBool::new(false);
-    scan_cancelable(options, supported, &cancel)
-}
-
 pub(super) fn scan_cancelable(
     options: &Options,
     supported: &BTreeSet<String>,
@@ -253,30 +235,4 @@ fn check_output_parent(output_root: &Path, parent: &Path) -> Result<(), String> 
         }
     }
     Ok(())
-}
-
-#[doc(hidden)]
-pub fn test_scan_media_dirs(options: &Options) -> Result<Vec<String>, String> {
-    let supported: BTreeSet<String> = [
-        "docx", "docm", "dotx", "dotm", "pptx", "pptm", "ppsx", "potx", "potm", "xlsx", "xlsm",
-        "xlsb", "xltx", "xltm", "xlam", "odt", "ods", "odp",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    let cancel = AtomicBool::new(false);
-    Ok(scan_cancelable(options, &supported, &cancel)?
-        .items
-        .into_iter()
-        .map(|item| item.media_dir)
-        .collect())
-}
-
-#[doc(hidden)]
-pub fn test_scan_count_with_cancel(
-    options: &Options,
-    cancel: &AtomicBool,
-) -> Result<usize, String> {
-    let supported: BTreeSet<String> = ["pdf", "docx"].into_iter().map(str::to_string).collect();
-    Ok(scan_cancelable(options, &supported, cancel)?.items.len())
 }

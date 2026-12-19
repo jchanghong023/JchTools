@@ -370,3 +370,6 @@ pub fn is_fixed_container_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case(GIT_COLLECTION_DIR)
         || name.eq_ignore_ascii_case(QUARANTINE_DIR_NAME)
 }
+
+#[cfg(test)]
+mod tests;

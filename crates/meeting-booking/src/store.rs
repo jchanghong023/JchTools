@@ -20,15 +20,31 @@ fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
 
 pub(crate) const DB: &str = "无法读写会议预约状态，请检查用户目录";
 #[cfg(test)]
+thread_local! {
+    static TEST_DIR: std::cell::RefCell<Option<tempfile::TempDir>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 fn root() -> Result<PathBuf> {
-    thread_local! {
-        static DIR: std::io::Result<tempfile::TempDir> = tempfile::tempdir();
-    }
-    DIR.with(|dir| {
-        dir.as_ref()
-            .map(|d| d.path().to_owned())
-            .map_err(ToString::to_string)
+    TEST_DIR.with(|dir| {
+        let mut slot = dir.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(tempfile::tempdir().map_err(|e| e.to_string())?);
+        }
+        match slot.as_ref() {
+            Some(d) => Ok(d.path().to_owned()),
+            None => Err(DB.into()),
+        }
     })
+}
+
+/// 仅供本包离线 UT 隔离状态；每个测试线程在用例开始时调用，替换临时目录。
+#[cfg(test)]
+pub(crate) fn reset_for_test() -> Result<()> {
+    let fresh = tempfile::tempdir().map_err(|e| e.to_string())?;
+    TEST_DIR.with_borrow_mut(|dir| *dir = Some(fresh));
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -240,6 +256,10 @@ pub(crate) fn interrupted(t: &mut Task) {
     }
 }
 pub fn snapshot() -> Result<Task> {
+    snapshot_with(spawn)
+}
+
+fn snapshot_with(activate: impl FnOnce(&Task) -> Result<()>) -> Result<Task> {
     let t = read(&connect()?)?;
     if t.phase.active() && (t.launched == 0 || now().abs_diff(t.launched) > 15000) {
         let Some(_guard) = lease()? else { return Ok(t) };
@@ -253,7 +273,7 @@ pub fn snapshot() -> Result<Task> {
                     }
                     current.exe = std::env::current_exe().map_err(|_| DB)?;
                     current.launched = now();
-                    if let Err(e) = spawn(current) {
+                    if let Err(e) = activate(current) {
                         current.message = format!("{e}，稍后重试");
                         current.log(&current.message.clone());
                     }
@@ -295,6 +315,10 @@ pub(crate) fn create(mut form: Form, at: i64, epoch: &str, name: &str) -> Result
     Ok(t)
 }
 pub fn start(form: Form, epoch: &str) -> Result<()> {
+    start_with(form, epoch, spawn)
+}
+
+fn start_with(form: Form, epoch: &str, activate: impl FnOnce(&Task) -> Result<()>) -> Result<()> {
     let (name, _) = credentials(epoch)?;
     let _guard = lease()?.ok_or("已有预约正在运行")?;
     let task = create(form, now(), epoch, &name)?;
@@ -310,7 +334,7 @@ pub fn start(form: Form, epoch: &str) -> Result<()> {
             return Err("账号已变更，请重新填写".into());
         }
         *t = task;
-        spawn(t)
+        activate(t)
     })
 }
 
@@ -372,3 +396,7 @@ pub(crate) fn running(id: &str, epoch: &str) -> Result<bool> {
         && t.epoch == epoch
         && identity(&db)?.1 == epoch)
 }
+
+#[cfg(all(test, windows))]
+#[path = "tests/store_lifecycle.rs"]
+mod lifecycle_tests;

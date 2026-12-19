@@ -13,9 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Ensure Inno Setup 6
         shell: pwsh
         run: |
@@ -28,7 +25,7 @@ jobs:
       - name: Build Windows installer
         id: package
         shell: pwsh
-        run: ./scripts/package-windows.ps1 -SkipTests
+        run: ./scripts/package-windows.ps1
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:

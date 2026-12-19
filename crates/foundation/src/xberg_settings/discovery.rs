@@ -87,6 +87,25 @@ pub(super) fn discover_bundle(
     windows_apps: Option<&Path>,
     installed_directory: impl FnOnce() -> Result<Option<PathBuf>, String>,
 ) -> Result<Option<PathBuf>, String> {
+    tracing::debug!(component = "xberg_settings", event = "settings_bundle_discovery_started", executable = %executable.display(), windows_apps = ?windows_apps, "发现随包目录");
+    let result = discover_bundle_inner(executable, windows_apps, installed_directory);
+    if let Ok(path) = &result {
+        tracing::debug!(component = "xberg_settings", event = "settings_bundle_discovery_completed", path = ?path, "随包目录发现完成");
+    } else {
+        tracing::warn!(
+            component = "xberg_settings",
+            event = "settings_bundle_discovery_failed",
+            "随包目录发现失败"
+        );
+    }
+    result
+}
+
+fn discover_bundle_inner(
+    executable: &Path,
+    windows_apps: Option<&Path>,
+    installed_directory: impl FnOnce() -> Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
     let parent = executable.parent().ok_or("无法定位当前程序所在目录")?;
     let sibling = parent.join("xberg");
     if valid_runtime_directory(&sibling)? {
@@ -122,17 +141,41 @@ fn windows_apps_cli(executable: &Path, parent: &Path, windows_apps: Option<&Path
 
 #[cfg(windows)]
 pub(super) fn installed_directory() -> Result<Option<PathBuf>, String> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
-    };
+    read_installation(windows_sys::Win32::System::Registry::RegGetValueW)
+}
+
+#[cfg(windows)]
+fn read_installation(query: crate::RegistryQuery) -> Result<Option<PathBuf>, String> {
     use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+        HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
     };
-    let _scope = tracing::info_span!("install_location", request_id = %crate::logging::new_operation_id(), attempt = 1).entered();
     let key: Vec<u16> = "Software\\JchTools".encode_utf16().chain(Some(0)).collect();
     let value: Vec<u16> = "InstallDir".encode_utf16().chain(Some(0)).collect();
     let flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
+    installed_directory_with(|buffer, bytes| {
+        // SAFETY: 键名和值名均以 NUL 结尾；buffer 为空或至少有 bytes 字节容量。
+        unsafe {
+            query(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buffer.map_or(std::ptr::null_mut(), |data| data.as_mut_ptr().cast()),
+                bytes,
+            )
+        }
+    })
+}
+
+#[cfg(windows)]
+fn installed_directory_with(
+    mut query: impl FnMut(Option<&mut [u16]>, &mut u32) -> u32,
+) -> Result<Option<PathBuf>, String> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+    };
+    let _scope = tracing::info_span!("install_location", request_id = %crate::logging::new_operation_id(), attempt = 1).entered();
     tracing::debug!(
         component = "xberg_settings",
         event = "settings_registry_read_started",
@@ -144,18 +187,7 @@ pub(super) fn installed_directory() -> Result<Option<PathBuf>, String> {
         "读取安装目录注册表"
     );
     let mut bytes = 0;
-    // SAFETY: 键名和值名均以 NUL 结尾，第一次调用只读取所需缓冲区长度。
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            value.as_ptr(),
-            flags,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &raw mut bytes,
-        )
-    };
+    let status = query(None, &mut bytes);
     tracing::debug!(
         component = "xberg_settings",
         event = "settings_registry_query_result",
@@ -176,18 +208,7 @@ pub(super) fn installed_directory() -> Result<Option<PathBuf>, String> {
         return Err("秒启工具箱安装目录注册表字符串无效".into());
     }
     let mut buffer = vec![0_u16; bytes as usize / 2];
-    // SAFETY: 缓冲区按注册表返回的字节数分配，API 不会写出该容量。
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            key.as_ptr(),
-            value.as_ptr(),
-            flags,
-            std::ptr::null_mut(),
-            buffer.as_mut_ptr().cast(),
-            &raw mut bytes,
-        )
-    };
+    let status = query(Some(&mut buffer), &mut bytes);
     tracing::debug!(
         component = "xberg_settings",
         event = "settings_registry_query_result",
@@ -201,19 +222,31 @@ pub(super) fn installed_directory() -> Result<Option<PathBuf>, String> {
             "读取秒启工具箱安装目录注册表失败：系统错误 {status}"
         ));
     }
-    buffer.truncate(bytes as usize / 2);
-    while buffer.last() == Some(&0) {
-        buffer.pop();
-    }
-    if buffer.is_empty() || buffer.contains(&0) {
+    if bytes % 2 != 0 || bytes as usize / 2 > buffer.len() {
         return Err("秒启工具箱安装目录注册表字符串无效".into());
     }
-    let path = PathBuf::from(OsString::from_wide(&buffer));
+    buffer.truncate(bytes as usize / 2);
+    let path = install_dir_path(&buffer)?;
+    tracing::debug!(component = "xberg_settings", event = "settings_registry_directory_selected", path = %path.display(), "已读取安装目录");
+    Ok(Some(path))
+}
+
+/// 注册表 InstallDir 字符串校验：去尾随 NUL 后必须是非空绝对路径且无嵌入 NUL。
+#[cfg(windows)]
+fn install_dir_path(buffer: &[u16]) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    let Some(last) = buffer.iter().rposition(|&unit| unit != 0) else {
+        return Err("秒启工具箱安装目录注册表字符串无效".into());
+    };
+    let units = &buffer[..=last];
+    if units.contains(&0) {
+        return Err("秒启工具箱安装目录注册表字符串无效".into());
+    }
+    let path = PathBuf::from(OsString::from_wide(units));
     if !path.is_absolute() {
         return Err("秒启工具箱安装目录注册表不是绝对路径".into());
     }
-    tracing::debug!(component = "xberg_settings", event = "settings_registry_directory_selected", path = %path.display(), "已读取安装目录");
-    Ok(Some(path))
+    Ok(path)
 }
 
 /// 解析本安装的控制范围。安装器把 jchocr 单独放在 WindowsApps，其他入口只用自身目录。
@@ -246,6 +279,143 @@ fn resolve_application_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn install_dir_path_validates_registry_units() {
+        let units = |text: &str| text.encode_utf16().chain([0, 0]).collect::<Vec<_>>();
+        assert_eq!(
+            install_dir_path(&units(r"C:\Tools\JchTools")),
+            Ok(PathBuf::from(r"C:\Tools\JchTools"))
+        );
+        assert!(install_dir_path(&[]).is_err());
+        assert!(install_dir_path(&[0, 0]).is_err());
+        assert!(install_dir_path(&units("relative\\Tools")).is_err());
+        let embedded: Vec<u16> = "C:\\A"
+            .encode_utf16()
+            .chain([0])
+            .chain("B".encode_utf16())
+            .collect();
+        assert!(install_dir_path(&embedded).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windowsapps_uses_only_the_current_users_registered_64_bit_installation() {
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+        };
+
+        unsafe extern "system" fn query(
+            root: HKEY,
+            key: *const u16,
+            name: *const u16,
+            flags: u32,
+            _: *mut u32,
+            data: *mut std::ffi::c_void,
+            bytes: *mut u32,
+        ) -> u32 {
+            use crate::test_support::registry;
+            // SAFETY: 调用方按 RegGetValueW 约定传入 NUL 结尾的键名和值名。
+            let matches = |ptr, expected: &str| unsafe { registry::matches(ptr, expected) };
+            if root != HKEY_CURRENT_USER
+                || flags != (RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY)
+                || !matches(key, r"Software\JchTools")
+                || !matches(name, "InstallDir")
+                || bytes.is_null()
+            {
+                return 2;
+            }
+            // SAFETY: 透传调用方提供的输出缓冲区及非空容量指针。
+            unsafe { registry::return_text(r"C:\已安装\工具箱", data, &mut *bytes) }
+        }
+        assert_eq!(
+            read_installation(query),
+            Ok(Some(PathBuf::from(r"C:\已安装\工具箱")))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_registry_missing_invalid_and_changed_values_are_distinct() {
+        for status in [2, 3] {
+            assert_eq!(
+                installed_directory_with(|buffer, _| {
+                    assert!(buffer.is_none());
+                    status
+                }),
+                Ok(None)
+            );
+        }
+        assert!(installed_directory_with(|_, _| 5).is_err_and(|error| error.contains("5")));
+        for size in [0, 3] {
+            assert!(installed_directory_with(|buffer, bytes| {
+                assert!(buffer.is_none());
+                *bytes = size;
+                0
+            })
+            .is_err_and(|error| error.contains("字符串无效")));
+        }
+        assert!(installed_directory_with(|buffer, bytes| {
+            if buffer.is_none() {
+                *bytes = 8;
+                0
+            } else {
+                234
+            }
+        })
+        .is_err_and(|error| error.contains("234")));
+
+        let path = r"C:\安装\JchTools";
+        let units: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let capacity = (units.len() * 2) as u32;
+        for invalid in [capacity - 1, capacity + 2] {
+            let result = installed_directory_with(|buffer, bytes| {
+                if let Some(buffer) = buffer {
+                    buffer.copy_from_slice(&units);
+                    *bytes = invalid;
+                } else {
+                    *bytes = capacity;
+                }
+                0
+            });
+            assert!(result.is_err_and(|error| error.contains("字符串无效")));
+        }
+        let result = installed_directory_with(|buffer, bytes| {
+            let actual = (units.len() * 2) as u32;
+            if let Some(buffer) = buffer {
+                buffer[..units.len()].copy_from_slice(&units);
+                *bytes = actual;
+            } else {
+                *bytes = actual + 4;
+            }
+            0
+        });
+        assert_eq!(result, Ok(Some(PathBuf::from(path))));
+    }
+
+    #[test]
+    fn windowsapps_bundle_propagates_registry_error_and_missing_installation() -> Result<(), String>
+    {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let executable = root.path().join("jchocr.exe");
+        let alias = Some(root.path());
+        assert_eq!(
+            discover_bundle(&executable, alias, || Err("install lookup failed".into())),
+            Err("install lookup failed".into())
+        );
+        assert_eq!(discover_bundle(&executable, alias, || Ok(None)), Ok(None));
+        assert_eq!(
+            discover_bundle(&executable, alias, || Ok(Some(root.path().join("missing")))),
+            Ok(None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_application_directory_rejects_root_executable() {
+        assert!(resolve_application_directory(Path::new("/"), None, || unreachable!()).is_err());
+    }
 
     // P-18：PATH 上的 jchocr 和真正随包后台使用同一安装控制范围；不扩大其他入口。
     #[test]
@@ -294,9 +464,7 @@ fn installed_directory() -> Result<Option<PathBuf>, String> {
 /// 优先发现安装目录内的运行时；WindowsApps CLI 再读取安装器登记的目录。
 pub fn bundled_directory() -> Result<Option<PathBuf>, String> {
     if let BundleOverride::Isolated(isolated) =
-        test_bundle_override(cfg!(any(test, feature = "test-hooks")), |key| {
-            std::env::var_os(key)
-        })?
+        test_bundle_override(cfg!(test), |key| std::env::var_os(key))?
     {
         return match isolated {
             Some(path) if valid_runtime_directory(&path)? => Ok(Some(path)),
@@ -307,16 +475,5 @@ pub fn bundled_directory() -> Result<Option<PathBuf>, String> {
         std::env::current_exe().map_err(|error| format!("定位当前程序失败：{error}"))?;
     let windows_apps = directories_next::BaseDirs::new()
         .map(|dirs| dirs.data_local_dir().join("Microsoft/WindowsApps"));
-    tracing::debug!(component = "xberg_settings", event = "settings_bundle_discovery_started", executable = %executable.display(), windows_apps = ?windows_apps, "发现随包目录");
-    let result = discover_bundle(&executable, windows_apps.as_deref(), installed_directory);
-    if let Ok(path) = &result {
-        tracing::debug!(component = "xberg_settings", event = "settings_bundle_discovery_completed", path = ?path, "随包目录发现完成");
-    } else {
-        tracing::warn!(
-            component = "xberg_settings",
-            event = "settings_bundle_discovery_failed",
-            "随包目录发现失败"
-        );
-    }
-    result
+    discover_bundle(&executable, windows_apps.as_deref(), installed_directory)
 }

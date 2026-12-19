@@ -24,16 +24,6 @@ perf-tracing = [
     "jchtools-assets/perf-tracing",
     "jchtools-markdown/perf-tracing",
 ]
-test-hooks = [
-    "jchtools-foundation/test-hooks",
-    "jchtools-file-core/test-hooks",
-    "jchtools-assets/test-hooks",
-    "jchtools-xberg/test-hooks",
-    "jchtools-codeagent/test-hooks",
-    "jchtools-markdown/test-hooks",
-    "jchtools-scheduled-tasks/test-hooks",
-    "jchtools-system-pressure/test-hooks",
-]
 
 [dependencies]
 arboard = { workspace = true, optional = true }
@@ -73,15 +63,6 @@ jchtools-red-zone-clipboard = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 
 [dev-dependencies]
-i-slint-backend-testing = { workspace = true }
-jchtools-foundation = { workspace = true, features = ["test-hooks"] }
-jchtools-file-core = { workspace = true, features = ["test-hooks"] }
-jchtools-assets = { workspace = true, features = ["test-hooks"] }
-jchtools-xberg = { workspace = true, features = ["test-hooks"] }
-jchtools-codeagent = { workspace = true, features = ["test-hooks"] }
-jchtools-scheduled-tasks = { workspace = true, features = ["test-hooks"] }
-jchtools-system-pressure = { workspace = true, features = ["test-hooks"] }
-jchtools-markdown = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 
 [lints]

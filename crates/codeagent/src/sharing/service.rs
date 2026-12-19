@@ -4,6 +4,7 @@ use super::{
     Ledger, Monitor, Runtime, Uuid,
 };
 use crate::service_exit::{Intake, Task};
+use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -13,25 +14,29 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) struct Service {
     quit: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 pub(crate) fn start(root: PathBuf, intake: Intake) -> Service {
-    start_with(root, intake, settings::local_center_target)
+    start_with(root, intake, settings::local_center_target, SystemNetwork)
 }
 
 fn start_with(
     root: PathBuf,
     intake: Intake,
     center_target: impl FnMut() -> Option<(&'static str, u16)> + Send + 'static,
+    network: impl Network + Send + 'static,
 ) -> Service {
     let quit = Arc::new(AtomicBool::new(false));
     let stop = quit.clone();
     let worker = thread::Builder::new()
         .name("codeagent-sharing".into())
         .spawn(move || {
-            if let Err(reason) = run(&root, &stop, intake, center_target) {
+            if let Err(reason) = run(&root, &stop, intake, center_target, network) {
                 tracing::error!(event="sharing_unavailable",%reason,"共享后台不可用，凭据维护继续");
             }
         })
@@ -116,8 +121,11 @@ impl Role {
         self.thread.is_finished()
     }
     fn retire(self, pending: &mut Vec<JoinHandle<()>>) {
+        self.retire_with_timeout(pending, Duration::from_secs(3));
+    }
+    fn retire_with_timeout(self, pending: &mut Vec<JoinHandle<()>>, timeout: Duration) {
         self.stop.store(true, Ordering::Release);
-        let end = Instant::now() + Duration::from_secs(3);
+        let end = Instant::now() + timeout;
         while !self.ended() && Instant::now() < end {
             thread::sleep(Duration::from_millis(20));
         }
@@ -167,8 +175,41 @@ struct Center {
     role: Role,
     host: &'static str,
 }
-struct Roles {
+trait Network {
+    type Listener: Send + 'static;
+
+    fn bind(&self, target: (&str, u16)) -> io::Result<Self::Listener>;
+    fn nonblocking(&self, listener: &Self::Listener) -> io::Result<()>;
+    fn listen(listener: Self::Listener, runtime: &Arc<Runtime>, stop: &Arc<AtomicBool>);
+
+    fn join(&self, runtime: Arc<Runtime>, status: Arc<Mutex<String>>) -> Result<Role, String>;
+}
+
+struct SystemNetwork;
+
+impl Network for SystemNetwork {
+    type Listener = TcpListener;
+
+    fn bind(&self, target: (&str, u16)) -> io::Result<Self::Listener> {
+        TcpListener::bind(target)
+    }
+
+    fn nonblocking(&self, listener: &Self::Listener) -> io::Result<()> {
+        listener.set_nonblocking(true)
+    }
+
+    fn listen(listener: Self::Listener, runtime: &Arc<Runtime>, stop: &Arc<AtomicBool>) {
+        http::listen(listener, runtime, stop);
+    }
+
+    fn join(&self, runtime: Arc<Runtime>, status: Arc<Mutex<String>>) -> Result<Role, String> {
+        Role::launch(move |stop| wire::join(runtime, stop, status, settings::target()))
+    }
+}
+
+struct Roles<N: Network> {
     rt: Arc<Runtime>,
+    network: N,
     center: Option<Center>,
     remote: Option<Role>,
     local: Option<(Uuid, Uuid)>,
@@ -177,17 +218,17 @@ struct Roles {
     center_status: String,
     draining: Vec<JoinHandle<()>>,
 }
-impl Roles {
+impl<N: Network> Roles<N> {
     fn start_center(&mut self, (host, port): (&'static str, u16)) {
         let operation_id = jchtools_foundation::logging::new_operation_id();
         tracing::info!(event = "sharing_listen_requested", %operation_id, %host, port, "请求启动共享中心监听");
-        let listen = TcpListener::bind((host, port))
+        let listen = self.network.bind((host, port))
             .map_err(|error| {
                 tracing::error!(event = "sharing_listen_setup_failed", %operation_id, stage = "bind", kind = ?error.kind(), os_code = error.raw_os_error(), "共享中心监听设置失败");
                 error
             })
             .and_then(|socket| {
-                socket.set_nonblocking(true).map_err(|error| {
+                self.network.nonblocking(&socket).map_err(|error| {
                     tracing::error!(event = "sharing_listen_setup_failed", %operation_id, stage = "set_nonblocking", kind = ?error.kind(), os_code = error.raw_os_error(), "共享中心监听设置失败");
                     error
                 })?;
@@ -196,7 +237,7 @@ impl Roles {
             .map_err(|error| error.to_string())
             .and_then(|socket| {
                 let rt = self.rt.clone();
-                Role::launch(move |stop| http::listen(socket, &rt, &stop)).map_err(|error| {
+                Role::launch(move |stop| N::listen(socket, &rt, &stop)).map_err(|error| {
                     tracing::error!(event = "sharing_listen_setup_failed", %operation_id, stage = "launch", reason = "thread_spawn_failed", "共享中心监听设置失败");
                     error
                 })
@@ -240,10 +281,7 @@ impl Roles {
             let generation = Uuid::new_v4();
             let advert = self.rt.node.report(generation).advert;
             let id = advert.id;
-            // 双机集成测试共用回环监听，给中心本机单独的节点地址。
             let ip = center.host;
-            #[cfg(feature = "test-hooks")]
-            let ip = if ip == "127.0.0.1" { "127.0.0.2" } else { ip };
             if self.rt.pool.register(
                 generation,
                 advert,
@@ -267,7 +305,7 @@ impl Roles {
             let rt = self.rt.clone();
             let status = Arc::new(Mutex::new("正在连接中心".into()));
             self.node_status = status.clone();
-            match Role::launch(move |stop| wire::join(rt, stop, status, settings::target())) {
+            match self.network.join(rt, status) {
                 Ok(role) => {
                     self.remote = Some(role);
                     return;
@@ -305,13 +343,29 @@ impl Roles {
         Ok(())
     }
 
+    fn poll_address(
+        &mut self,
+        c: &rusqlite::Connection,
+        target: Option<(&'static str, u16)>,
+    ) -> bool {
+        if (target.is_none() || self.center_status.is_empty())
+            && self.center.is_some() != target.is_some()
+        {
+            if let Err(reason) = self.recheck(c, target) {
+                tracing::warn!(event="sharing_address_check_failed", %reason, "中心角色更新失败");
+            }
+            return true;
+        }
+        false
+    }
+
     fn change(
         &mut self,
         c: &rusqlite::Connection,
         config: &Config,
         section: settings::Section,
+        target: Option<(&'static str, u16)>,
     ) -> Result<(), String> {
-        let target = settings::local_center_target();
         let center = target.is_some();
         if !center {
             self.recheck(c, target)?;
@@ -397,7 +451,7 @@ impl Roles {
         }
     }
 }
-impl Drop for Roles {
+impl<N: Network> Drop for Roles<N> {
     fn drop(&mut self) {
         self.rt.stopped.store(true, Ordering::Release);
         let mut config = self.rt.config();
@@ -431,6 +485,7 @@ fn run(
     stop: &AtomicBool,
     intake: Intake,
     mut center_target: impl FnMut() -> Option<(&'static str, u16)>,
+    network: impl Network,
 ) -> Result<(), String> {
     let c = settings::open(root)?;
     let instance = settings::initialize(&c)?;
@@ -443,6 +498,7 @@ fn run(
     )?);
     let mut roles = Roles {
         rt,
+        network,
         center: None,
         remote: None,
         local: None,
@@ -468,13 +524,7 @@ fn run(
     while !stop.load(Ordering::Acquire) && !roles.rt.node.intake.stopping() {
         if Instant::now() >= address_check {
             address_check = Instant::now() + Duration::from_secs(5);
-            let target = center_target();
-            if (target.is_none() || roles.center_status.is_empty())
-                && roles.center.is_some() != target.is_some()
-            {
-                if let Err(reason) = roles.recheck(&c, target) {
-                    tracing::warn!(event="sharing_address_check_failed", %reason, "中心角色更新失败");
-                }
+            if roles.poll_address(&c, center_target()) {
                 report = Instant::now();
             }
         }
@@ -499,15 +549,15 @@ fn run(
                 };
                 let result = match action {
                     settings::Control::Save(config) => {
-                        roles.change(&c, &config, settings::Section::All)
+                        roles.change(&c, &config, settings::Section::All, center_target())
                     }
                     settings::Control::Update(config, section) => {
-                        roles.change(&c, &config, section)
+                        roles.change(&c, &config, section, center_target())
                     }
                     settings::Control::Probe(model, request_id) => {
                         if probe.is_some() {
                             Err("本机测试正在进行".into())
-                        } else if !settings::stored(&c)
+                        } else if !settings::stored_for(&c, center_target().is_some())
                             .is_ok_and(|cfg| cfg.sharing && cfg.models.contains(&model))
                         {
                             Err("共享状态或模型目录已变化，请重新测试".into())
@@ -577,161 +627,152 @@ fn run(
 
 #[cfg(test)]
 #[test]
-fn cs10_center_is_not_ready_until_background_address_check_completes() {
-    use std::net::TcpStream;
-    use std::sync::mpsc;
-
+fn run_loop_publishes_monitor_and_processes_controls_without_center() {
     let root = tempfile::tempdir().unwrap();
     let store = settings::open(root.path()).unwrap();
-    let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let target = ("127.0.0.1", reserved.local_addr().unwrap().port());
-    let (started, checking) = mpsc::channel();
-    let (finish, result) = mpsc::channel();
-    let service = start_with(root.path().to_owned(), Intake::default(), move || {
-        started.send(()).unwrap();
-        result
-            .recv_timeout(Duration::from_secs(2))
-            .ok()
-            .and_then(settings::local_target)
-    });
-    checking.recv_timeout(Duration::from_secs(2)).unwrap();
-    let monitor = || {
-        store.query_row("SELECT v FROM settings WHERE k='monitor'", [], |row| {
-            row.get::<_, String>(0)
-        })
+    let service = start_with(
+        root.path().to_owned(),
+        Intake::default(),
+        || None,
+        tests::MemoryNetwork::default(),
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    let read_monitor = |store: &rusqlite::Connection| -> Option<Monitor> {
+        let json = store
+            .query_row("SELECT v FROM settings WHERE k='monitor'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .ok()?;
+        let (_, value): (i64, Monitor) = serde_json::from_str(&json).ok()?;
+        Some(value)
     };
-    assert!(matches!(
-        monitor(),
-        Err(rusqlite::Error::QueryReturnedNoRows)
-    ));
-    drop(reserved);
-    finish.send(target).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let (_, report): (i64, Monitor) = loop {
-        if let Ok(json) = monitor() {
-            break serde_json::from_str(&json).unwrap();
+    let report = loop {
+        if let Some(report) = read_monitor(&store) {
+            break report;
         }
-        assert!(Instant::now() < deadline, "等待隔离中心启动超时");
+        assert!(Instant::now() < until, "等待监控快照超时");
         thread::sleep(Duration::from_millis(10));
     };
-    assert!(report.center, "{}", report.center_status);
+    assert!(!report.center);
     assert_eq!(report.node_status, "未共享");
-    drop(TcpStream::connect(target).unwrap());
-    drop(service);
-    assert!(TcpStream::connect(target).is_err());
-}
 
-#[cfg(test)]
-#[test]
-fn app_exit_pauses_center_intake_and_closes_incomplete_requests_only_on_stop() {
-    use jchtools_foundation::app_exit::Phase;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::{SocketAddr, TcpStream};
-
-    let root = tempfile::tempdir().unwrap();
-    Ledger::open(root.path()).unwrap();
-    rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3"))
-        .unwrap()
-        .execute("INSERT INTO allowed_accounts VALUES ('allowed')", [])
-        .unwrap();
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = ("127.0.0.1", reserved.local_addr().unwrap().port());
-    drop(reserved);
-    let address = SocketAddr::from(([127, 0, 0, 1], target.1));
-    let intake = Intake::default();
-    let service = start_with(root.path().to_owned(), intake.clone(), move || Some(target));
-    let until = Instant::now() + Duration::from_secs(2);
-    let first = loop {
-        if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(50)) {
-            break stream;
-        }
-        assert!(Instant::now() < until, "等待共享中心启动超时");
-        thread::sleep(Duration::from_millis(10));
-    };
-    let request = |mut socket: TcpStream| {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        socket.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer allowed\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n").unwrap();
-        let mut reader = BufReader::new(socket);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        (reader, line)
-    };
-
-    let (mut first, line) = request(first);
-    assert_eq!(line, "HTTP/1.1 100 Continue\r\n");
-    assert_eq!(intake.phase(Phase::Prepare), ["模型共享中心请求"]);
-    let (rejected, line) = request(TcpStream::connect(address).unwrap());
-    assert!(line.starts_with("HTTP/1.1 503 "), "{line}");
-    drop(rejected);
-
-    let _ = intake.phase(Phase::Cancel);
-    let (_second, line) = request(TcpStream::connect(address).unwrap());
-    assert_eq!(line, "HTTP/1.1 100 Continue\r\n");
-    first.get_mut().write_all(b"x").unwrap();
-    let mut line = String::new();
-    first.read_line(&mut line).unwrap();
-    assert_eq!(line, "\r\n");
-    line.clear();
-    first.read_line(&mut line).unwrap();
-    assert!(line.starts_with("HTTP/1.1 400 "), "{line}");
-
-    assert_eq!(intake.phase(Phase::Prepare), ["模型共享中心请求"]);
-    let _ = intake.phase(Phase::Stop);
-    drop(service);
-    assert!(intake.idle());
-    assert!(TcpStream::connect(address).is_err());
-}
-
-// CS-10、CS-14：在同一后台复查地址时失去中心角色，不依赖下一次保存设置。
-#[cfg(test)]
-#[test]
-fn recheck_relinquishes_center_when_address_is_lost() {
-    let root = tempfile::tempdir().unwrap();
-    let store = settings::open(root.path()).unwrap();
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
-    let target = ("127.0.0.1", reserved.local_addr().unwrap().port());
-    drop(reserved);
-    let mut address = Some(target);
-    let _service = start_with(root.path().to_owned(), Intake::default(), move || {
-        address.take()
-    });
-    let until = Instant::now() + Duration::from_secs(3);
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], target.1));
-    while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(50)).is_err() {
-        assert!(Instant::now() < until);
-    }
     let instance: String = store
         .query_row("SELECT v FROM settings WHERE k='instance'", [], |row| {
             row.get(0)
         })
         .unwrap();
-    store
-        .execute(
-            "INSERT INTO controls(instance,action,expires) VALUES(?1,?2,unixepoch()+10)",
-            rusqlite::params![
-                instance,
-                serde_json::to_string(&settings::Control::RecheckAddress).unwrap()
-            ],
-        )
-        .unwrap();
-    let id = store.last_insert_rowid();
-    while store
-        .query_row(
-            "SELECT result IS NULL FROM controls WHERE id=?1",
-            [id],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap()
-    {
-        assert!(Instant::now() < until);
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(std::net::TcpStream::connect(target).is_err());
+    let send_control = |action: &settings::Control| {
+        store
+            .execute(
+                "INSERT INTO controls(instance,action,expires) VALUES(?1,?2,unixepoch()+10)",
+                rusqlite::params![instance, serde_json::to_string(action).unwrap()],
+            )
+            .unwrap();
+        store.last_insert_rowid()
+    };
+    let wait_result = |store: &rusqlite::Connection, id: i64| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let done: bool = store
+                .query_row(
+                    "SELECT result IS NOT NULL FROM controls WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            assert!(Instant::now() < until, "等待控制回执超时");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let recheck = send_control(&settings::Control::RecheckAddress);
+    wait_result(&store, recheck);
+    drop(service);
 }
 
-// CS-02：本机中心与远端遵循相同的占用规则，退避期间不抢占已释放的地址。
+#[cfg(test)]
+#[test]
+fn recheck_relinquishes_center_role_without_listener() {
+    let root = tempfile::tempdir().unwrap();
+    let store = settings::open(root.path()).unwrap();
+    let rt = Arc::new(
+        Runtime::new(
+            root.path(),
+            Config {
+                sharing: true,
+                ..Config::default()
+            },
+            Uuid::new_v4(),
+            Intake::default(),
+        )
+        .unwrap(),
+    );
+    let fake_center = || {
+        Role::launch(|stop| {
+            while !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .unwrap()
+    };
+    let mut roles = Roles {
+        rt,
+        network: tests::MemoryNetwork::default(),
+        center: Some(Center {
+            role: fake_center(),
+            host: "127.0.0.1",
+        }),
+        remote: None,
+        local: None,
+        local_retry: None,
+        node_status: Arc::default(),
+        center_status: "正在监听 127.0.0.1:8317".into(),
+        draining: Vec::new(),
+    };
+    // 已是中心时复查同一目标直接返回，不重新绑定监听。
+    roles.recheck(&store, Some(("127.0.0.1", 8317))).unwrap();
+    assert!(roles.center.is_some());
+    roles.recheck(&store, None).unwrap();
+    assert!(roles.center.is_none());
+    let report = roles.report();
+    assert!(!report.center);
+    assert_eq!(report.node_status, "未共享");
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_receive_catalog_requires_sharing() {
+    let root = tempfile::tempdir().unwrap();
+    let config = Config {
+        sharing: true,
+        ..Config::default()
+    };
+    let rt =
+        Arc::new(Runtime::new(root.path(), config, Uuid::new_v4(), Intake::default()).unwrap());
+    let catalog = Catalog::default().updated(&Config::default());
+    rt.receive_catalog(Arc::new(catalog.clone())).unwrap();
+    let stored = settings::stored_for(&settings::open(root.path()).unwrap(), false).unwrap();
+    assert_eq!(stored.models, catalog.models);
+    let mut next = catalog.clone();
+    next.serial += 1;
+    rt.publish_catalog(next.clone());
+    assert_eq!(*rt.catalog(), next);
+
+    let closed = Arc::new(
+        Runtime::new(
+            root.path(),
+            Config::default(),
+            Uuid::new_v4(),
+            Intake::default(),
+        )
+        .unwrap(),
+    );
+    assert!(closed.receive_catalog(Arc::new(catalog)).is_err());
+}
+
 #[cfg(test)]
 #[test]
 fn local_share_waits_for_retry_after_ip_conflict() {
@@ -745,6 +786,7 @@ fn local_share_waits_for_retry_after_ip_conflict() {
     let host = "192.0.2.1";
     let mut roles = Roles {
         rt: rt.clone(),
+        network: tests::MemoryNetwork::default(),
         center: Some(Center {
             role: Role::launch(|stop| {
                 while !stop.load(Ordering::Acquire) {
@@ -807,6 +849,7 @@ fn cs01_unexpected_center_worker_exit_is_reported() {
     }
     let mut roles = Roles {
         rt,
+        network: tests::MemoryNetwork::default(),
         center: Some(Center {
             role,
             host: "127.0.0.1",

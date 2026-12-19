@@ -9,6 +9,9 @@ use std::{
 
 use jchtools_file_core::control::Control;
 
+#[cfg(test)]
+mod tests;
+
 /// 生产退避基准（第 1 次失败等待 5 秒，之后逐次翻倍，第 5 次起固定 80 秒；测试注入更小值）。
 pub const BACKOFF_UNIT: Duration = Duration::from_secs(5);
 

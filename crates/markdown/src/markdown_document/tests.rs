@@ -1,5 +1,7 @@
+use super::convert::parse_text_response;
 use super::*;
 use serde_json::json;
+use std::time::Duration;
 
 fn response(document: &Value) -> Value {
     json!({"id": 1, "ok": true, "document": document, "warnings": []})
@@ -661,4 +663,266 @@ fn review_remediation_many_images_keep_sparse_references_exact() {
         assert_eq!(output.media, expected_media);
         assert!(output.warnings.is_empty());
     }
+}
+
+// ── 补齐：预算、引擎前置错误路径与协议分支（不启动真实引擎） ──
+
+#[test]
+fn deadline_remaining_boundaries() {
+    assert_eq!(Deadline::new(Duration::ZERO).remaining(), Duration::ZERO);
+    assert_eq!(Deadline::new(Duration::MAX).remaining(), Duration::MAX);
+    let remaining = Deadline::new(Duration::from_secs(60)).remaining();
+    assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(60));
+}
+
+#[test]
+fn convert_error_paths_without_engine() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input.pdf");
+    std::fs::write(&input, b"pdf").unwrap();
+    let runtime = temp.path().join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let deadline = Deadline::new(Duration::from_secs(60));
+
+    let error = convert_cancelable(
+        &input,
+        &runtime,
+        "m",
+        &deadline,
+        &std::sync::atomic::AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+
+    let missing = temp.path().join("missing.pdf");
+    let error = convert(&missing, &runtime, "m", &deadline).unwrap_err();
+    assert!(error.contains("输入文件不存在或不可读"), "{error}");
+
+    let no_runtime = temp.path().join("no-runtime");
+    let error = convert(&input, &no_runtime, "m", &deadline).unwrap_err();
+    assert!(error.contains("Xberg 运行目录不存在"), "{error}");
+
+    let error = convert(&input, &runtime, "m", &deadline).unwrap_err();
+    assert!(error.contains("Xberg 可执行文件不存在"), "{error}");
+
+    let error = convert_text(
+        &input,
+        &runtime,
+        &deadline,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(error.contains("Xberg 可执行文件不存在"), "{error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn convert_rejects_non_utf8_path() {
+    use std::os::windows::ffi::OsStringExt;
+    let temp = tempfile::tempdir().unwrap();
+    let mut name = std::ffi::OsString::from_wide(&[0xD800]);
+    name.push(".pdf");
+    let error = convert(
+        &temp.path().join(name),
+        temp.path(),
+        "m",
+        &Deadline::new(Duration::from_secs(60)),
+    )
+    .unwrap_err();
+    assert!(error.contains("编码无效"), "{error}");
+}
+
+#[test]
+fn parse_text_response_direct_branches() {
+    let output = parse_text_response(json!({
+        "document": {"content": "正文"},
+        "warnings": [{"source": "s", "message": "m"}, {"message": "只有消息"}]
+    }))
+    .unwrap();
+    assert_eq!(output.markdown, "正文");
+    assert_eq!(
+        output.warnings,
+        vec!["s：m".to_string(), "xberg：只有消息".to_string()]
+    );
+    assert!(output.media.is_empty());
+    assert!(parse_text_response(json!({"document": {}}))
+        .unwrap_err()
+        .contains("content"));
+    assert!(parse_text_response(json!({"document": {"content": 3}}))
+        .unwrap_err()
+        .contains("content"));
+}
+
+#[test]
+fn document_non_object_type_names_are_explicit() {
+    for (document, name) in [
+        (json!(null), "null"),
+        (json!(true), "布尔值"),
+        (json!(3), "数字"),
+        (json!("x"), "字符串"),
+        (json!([]), "数组"),
+    ] {
+        let error = parse_document_response(&response(&document), "m").unwrap_err();
+        assert!(
+            error.contains("必须是对象") && error.contains(name),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn warnings_relay_defaults_and_non_array() {
+    let mut envelope = response(&json!({"content": "正文"}));
+    envelope["warnings"] = json!([
+        {"message": "只有消息"},
+        {"source": "src"},
+        "纯文本",
+        {"source": "EXIF", "message": "NO EXIF DATA FOUND"}
+    ]);
+    let output = parse_document_response(&envelope, "m").unwrap();
+    assert_eq!(
+        output.warnings,
+        vec![
+            "xberg：只有消息".to_string(),
+            "src：未提供详细信息".to_string(),
+            "xberg：未提供详细信息".to_string(),
+        ]
+    );
+
+    let mut envelope = response(&json!({"content": "正文"}));
+    envelope["warnings"] = json!(3);
+    let output = parse_document_response(&envelope, "m").unwrap();
+    assert!(output.warnings.is_empty());
+}
+
+#[test]
+fn image_metadata_invalid_entries_warn_in_order() {
+    let envelope = response(&json!({
+        "content": "![图](image_0.png)",
+        "images": [
+            {"format": "png", "data": [1]},
+            {"image_index": 0, "data": [1]},
+            {"image_index": 0, "format": "", "data": [1]},
+            {"image_index": 0, "format": "p ng", "data": [1]},
+            {"image_index": 0, "format": "png", "data_base64": "aGVsbG8="}
+        ]
+    }));
+    let output = parse_document_response(&envelope, "m").unwrap();
+    assert_eq!(output.markdown, "![图](m/image_0.png)");
+    assert_eq!(output.media.len(), 1);
+    assert_eq!(output.media[0].bytes, b"hello".to_vec());
+    assert_eq!(
+        output.warnings,
+        vec![
+            "图片资源缺少 image_index，已保留占位引用".to_string(),
+            "图片 image_0 缺少格式，已保留占位引用".to_string(),
+            "图片 image_0 的格式无效，已保留占位引用".to_string(),
+            "图片 image_0 的格式无效，已保留占位引用".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn duplicate_image_entries_first_success_wins() {
+    let envelope = response(&json!({
+        "content": "![图](image_0.png)",
+        "images": [
+            {"image_index": 0, "format": "png", "data": [1]},
+            {"image_index": 0, "format": "png", "data": [2]}
+        ]
+    }));
+    let output = parse_document_response(&envelope, "m").unwrap();
+    assert_eq!(output.media.len(), 1);
+    assert_eq!(output.media[0].bytes, vec![1]);
+    assert!(output.warnings.is_empty());
+
+    let envelope = response(&json!({
+        "content": "![图](image_0.png)",
+        "images": [
+            {"image_index": 0, "format": "png"},
+            {"image_index": 0, "format": "png", "data": [9]}
+        ]
+    }));
+    let output = parse_document_response(&envelope, "m").unwrap();
+    assert_eq!(output.markdown, "![图](m/image_0.png)");
+    assert_eq!(output.media.len(), 1);
+    assert_eq!(output.media[0].bytes, vec![9]);
+    assert_eq!(
+        output.warnings,
+        vec!["图片 image_0.png 缺少有效数据，已保留占位引用".to_string()]
+    );
+}
+
+#[test]
+fn empty_image_bytes_warn_and_keep_placeholder() {
+    let envelope = response(&json!({
+        "content": "![图](image_0.png)",
+        "images": [{"image_index": 0, "format": "png", "data": []}]
+    }));
+    let output = parse_document_response(&envelope, "m").unwrap();
+    assert_eq!(output.markdown, "![图](image_0.png)");
+    assert!(output.media.is_empty());
+    assert_eq!(
+        output.warnings,
+        vec!["图片 image_0.png 缺少有效数据，已保留占位引用".to_string()]
+    );
+}
+
+#[test]
+fn image_bytes_fallback_variants() {
+    assert_eq!(
+        image_bytes(&json!({"data_base64": 123, "data": [7]})),
+        Some(vec![7])
+    );
+    assert_eq!(image_bytes(&json!({"data_base64": ""})), None);
+    assert_eq!(image_bytes(&json!({"data": "x"})), None);
+    assert_eq!(
+        image_bytes(&json!({"data_base64": "aGVsbG8=", "data": [9]})),
+        Some(b"hello".to_vec())
+    );
+}
+
+#[test]
+fn media_directory_control_chars_are_skipped() {
+    let envelope = response(&json!({
+        "content": "![图](image_0.png)",
+        "images": [{"image_index": 0, "format": "png", "data_base64": "aGVsbG8="}]
+    }));
+    let output = parse_document_response(&envelope, "a\u{1}b(c)").unwrap();
+    assert_eq!(output.markdown, "![图](ab%28c%29/image_0.png)");
+    assert_eq!(output.media[0].relative, "a\u{1}b(c)/image_0.png");
+}
+
+#[test]
+fn malformed_link_does_not_hide_later_references_and_valid_title_stays_literal() {
+    let content = concat!(
+        "[a](<bad<target> ![图](image_0.png))\n",
+        "[b](<target>trailing ![图](image_0.png))\n",
+        "![unclosed label ![图](image_0.png)\n",
+        "![reference] ![unclosed destination](a ![图](image_0.png)\n",
+        "[valid](<target with spaces> \"escaped \\\" ![字面](image_1.png)\" )\n",
+    );
+    let output = parse_document_response(
+        &response(&json!({
+            "content": content,
+            "images": [
+                {"image_index": 0, "format": "png", "data_base64": "+/8="},
+                {"image_index": 1, "format": "png", "data": [1]},
+            ]
+        })),
+        "m",
+    )
+    .unwrap();
+    assert_eq!(
+        output.markdown,
+        content.replace("![图](image_0.png)", "![图](m/image_0.png)")
+    );
+    assert_eq!(
+        output.media,
+        [MediaFile {
+            relative: "m/image_0.png".into(),
+            bytes: vec![251, 255],
+        }]
+    );
+    assert!(output.warnings.is_empty());
 }

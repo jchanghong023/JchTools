@@ -2,10 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(test, windows))]
+mod tests;
+
 #[cfg(windows)]
 mod packet;
-#[cfg(all(test, feature = "realtest"))]
-mod realtest;
 #[cfg(windows)]
 mod schedule;
 #[cfg(windows)]
@@ -74,7 +75,19 @@ pub struct Status {
 
 #[cfg(windows)]
 pub fn request(action: Action) -> Result<Status, String> {
-    use jchtools_foundation::{app_exit::ControlEndpoint, logging};
+    use jchtools_foundation::app_exit::ControlEndpoint;
+
+    request_with(action, |command| {
+        ControlEndpoint::Background.request(command)
+    })
+}
+
+#[cfg(windows)]
+fn request_with(
+    action: Action,
+    send: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Status, String> {
+    use jchtools_foundation::logging;
 
     let (command, verb) = match action {
         Action::Start => ("red-zone-clipboard:start", "start"),
@@ -85,11 +98,9 @@ pub fn request(action: Action) -> Result<Status, String> {
     let started = std::time::Instant::now();
     let _span = logging::operation_span_with_id("red_zone_clipboard", verb, &request_id).entered();
     tracing::debug!(event = "red_clipboard_control_requested", %request_id, verb, "请求统一后台处理红区粘贴板");
-    let result = ControlEndpoint::Background
-        .request(command)
-        .and_then(|data| {
-            serde_json::from_str::<Status>(&data).map_err(|_| "无法识别红区粘贴板的后台状态".into())
-        });
+    let result = send(command).and_then(|data| {
+        serde_json::from_str::<Status>(&data).map_err(|_| "无法识别红区粘贴板的后台状态".into())
+    });
     match &result {
         Ok(status) => {
             tracing::debug!(event = "red_clipboard_control_returned", %request_id, verb, phase = ?status.phase, elapsed_ms = logging::elapsed_ms(started), "收到红区粘贴板后台状态");

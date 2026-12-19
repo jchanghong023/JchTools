@@ -407,4 +407,91 @@ mod tests {
         assert!(RecognizedSpan::new(q, "文本".into(), 0.5, 0.9, 45).is_err());
         assert!(RecognizedSpan::new(q, "文本".into(), 0.5, 1.2, 0).is_err());
     }
+
+    #[test]
+    fn domain_error_display_names_every_variant() {
+        assert!(DomainError::NotFinite("quad x")
+            .to_string()
+            .contains("quad x"));
+        assert!(DomainError::ScoreOutOfRange("detection_score")
+            .to_string()
+            .contains("detection_score"));
+        assert!(DomainError::TileOutOfBounds("tile exceeds image width")
+            .to_string()
+            .contains("tile exceeds image width"));
+        assert!(DomainError::NegativeEdgeDistance
+            .to_string()
+            .contains("internal_edge_distance"));
+        assert!(DomainError::InvalidRotation(45)
+            .to_string()
+            .contains("45"));
+    }
+
+    #[test]
+    fn tile_rejects_origin_overflow_and_zero_image_height() {
+        assert!(TileRegion::new(0, u32::MAX, 0, 1, 10, 100, 100).is_err());
+        assert!(TileRegion::new(0, 0, u32::MAX, 10, 1, 100, 100).is_err());
+        assert!(TileRegion::new(0, 0, 0, 10, 10, 100, 0).is_err());
+    }
+
+    #[test]
+    fn tile_getters_report_constructed_fields() {
+        let t = tile();
+        assert_eq!(t.index(), 3);
+        assert_eq!(t.x(), 100);
+        assert_eq!(t.y(), 200);
+        assert_eq!(t.width(), 1216);
+        assert_eq!(t.height(), 1088);
+        assert_eq!(t.image_width(), 4000);
+        assert_eq!(t.image_height(), 3000);
+        assert_eq!(t.right(), 1316);
+        assert_eq!(t.bottom(), 1288);
+    }
+
+    #[test]
+    fn candidate_getters_and_nan_edge_distance() {
+        let q = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let c = DetectionCandidate::new(q, 1.0, tile(), 3.0, true, vec![3]).unwrap();
+        assert_eq!(c.quad(), &q);
+        assert_eq!(c.detection_score().to_bits(), 1.0_f64.to_bits());
+        assert_eq!(c.source_tile(), &tile());
+        assert_eq!(c.internal_edge_distance().to_bits(), 3.0_f64.to_bits());
+        assert!(c.touches_internal_edge());
+        assert_eq!(
+            DetectionCandidate::new(q, 0.5, tile(), f64::NAN, false, vec![])
+                .unwrap_err(),
+            DomainError::NotFinite("internal_edge_distance")
+        );
+        assert_eq!(
+            DetectionCandidate::new(q, -0.5, tile(), 0.0, false, vec![]).unwrap_err(),
+            DomainError::ScoreOutOfRange("detection_score")
+        );
+        assert!(DetectionCandidate::new(q, 0.0, tile(), 0.0, false, vec![]).is_ok());
+    }
+
+    #[test]
+    fn span_getters_and_score_validation() {
+        let q = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        for rotation in [0_u16, 90, 180, 270] {
+            assert!(RecognizedSpan::new(q, "文本".into(), 0.5, 0.9, rotation).is_ok());
+        }
+        let span = RecognizedSpan::new(q, "文本".into(), 0.25, 0.75, 180).unwrap();
+        assert_eq!(span.quad(), &q);
+        assert_eq!(span.text(), "文本");
+        assert_eq!(span.detection_score().to_bits(), 0.25_f64.to_bits());
+        assert_eq!(span.recognition_score().to_bits(), 0.75_f64.to_bits());
+        assert_eq!(span.rotation_degrees(), 180);
+        assert_eq!(
+            RecognizedSpan::new(q, "文本".into(), f64::NAN, 0.9, 0).unwrap_err(),
+            DomainError::NotFinite("detection_score")
+        );
+        assert_eq!(
+            RecognizedSpan::new(q, "文本".into(), 0.5, f64::INFINITY, 0).unwrap_err(),
+            DomainError::NotFinite("recognition_score")
+        );
+        assert_eq!(
+            RecognizedSpan::new(q, "文本".into(), 0.5, 0.9, 45).unwrap_err(),
+            DomainError::InvalidRotation(45)
+        );
+    }
 }

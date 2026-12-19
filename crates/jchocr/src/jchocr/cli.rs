@@ -18,6 +18,7 @@ pub(super) enum Command {
     Recognize(Input),
 }
 
+#[derive(Debug)]
 pub(super) struct Failure {
     pub(super) code: i32,
     pub(super) kind: &'static str,
@@ -117,25 +118,27 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, Failure> {
     })
 }
 
-fn read_stdin() -> Result<Vec<u8>, Failure> {
+fn read_stdin(reader: &mut dyn Read) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
-    std::io::stdin()
-        .lock()
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            tracing::error!(
-                event = "ocr_stdin_read_failed",
-                stage = "input_read",
-                error_type = ?error.kind(),
-                error_code = error.raw_os_error(),
-                "无法从标准输入读取图片"
-            );
-            Failure::input("无法从标准输入读取图片").at("input_read", "stdin")
-        })?;
+    reader.read_to_end(&mut bytes).map_err(|error| {
+        tracing::error!(
+            event = "ocr_stdin_read_failed",
+            stage = "input_read",
+            error_type = ?error.kind(),
+            error_code = error.raw_os_error(),
+            "无法从标准输入读取图片"
+        );
+        Failure::input("无法从标准输入读取图片").at("input_read", "stdin")
+    })?;
     Ok(bytes)
 }
 
 pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
+    let mut stdin = std::io::stdin().lock();
+    local_bytes_with(input, &mut stdin)
+}
+
+pub(super) fn local_bytes_with(input: Input, stdin: &mut dyn Read) -> Result<Vec<u8>, Failure> {
     match input {
         Input::File(path) => {
             let started = std::time::Instant::now();
@@ -161,10 +164,10 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
                 .at("input_read", "local_image")
             })
         }
-        Input::Stdin => read_stdin(),
+        Input::Stdin => read_stdin(stdin),
         Input::Base64(value) => {
             let mut encoded = if value == "-" {
-                read_stdin()?
+                read_stdin(stdin)?
             } else {
                 value
                     .into_string()

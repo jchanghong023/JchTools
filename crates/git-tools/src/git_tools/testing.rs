@@ -1,0 +1,165 @@
+//! 离线 UT 的脚本化 Git 执行替身：按顺序回放预置应答并记录调用参数，
+//! 不启动任何子进程、不访问网络。`on_call` 钩子在回放前触发，用于在
+//! 调用边界模拟用户停止（如 fetch 刚完成时取消）。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::command::{GitOutput, GitRunner};
+use super::status::RepoInfo;
+use anyhow::Result;
+use jchtools_file_core::control::Control;
+use std::{cell::RefCell, collections::VecDeque, path::Path, rc::Rc};
+
+pub(super) enum Resp {
+    Out(GitOutput),
+    Err(String),
+}
+
+pub(super) type Entry = (Option<Vec<String>>, Resp);
+
+pub(super) struct FakeGit {
+    queue: RefCell<VecDeque<Entry>>,
+    calls: RefCell<Vec<Vec<String>>>,
+    hook: RefCell<Option<Rc<dyn Fn(&[String])>>>,
+}
+
+impl FakeGit {
+    pub(super) fn new(entries: Vec<Entry>) -> Self {
+        Self {
+            queue: RefCell::new(entries.into()),
+            calls: RefCell::new(Vec::new()),
+            hook: RefCell::new(None),
+        }
+    }
+
+    pub(super) fn on_call(&self, hook: impl Fn(&[String]) + 'static) {
+        *self.hook.borrow_mut() = Some(Rc::new(hook));
+    }
+
+    /// Simulate Stop while the matching Git command returns.
+    pub(super) fn stop_on_argument(&self, argument: &'static str) -> Rc<Control> {
+        let control = Rc::new(Control::default());
+        let cancel = Rc::clone(&control);
+        self.on_call(move |args| {
+            if args.iter().any(|arg| arg == argument) {
+                cancel.cancel();
+            }
+        });
+        control
+    }
+
+    pub(super) fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.borrow().clone()
+    }
+
+    pub(super) fn assert_exhausted(&self) {
+        let queue = self.queue.borrow();
+        assert!(
+            queue.is_empty(),
+            "仍有未消费的脚本应答（第 1 条参数期望：{:?}）",
+            queue.front().map(|(args, _)| args)
+        );
+    }
+}
+
+impl GitRunner for FakeGit {
+    fn run(&self, cwd: &Path, args: &[&str]) -> Result<GitOutput> {
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        self.calls.borrow_mut().push(owned.clone());
+        if let Some(hook) = self.hook.borrow().as_ref() {
+            hook(&owned);
+        }
+        let (expected, resp) = self
+            .queue
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| panic!("未脚本化的 Git 调用：{owned:?}（cwd={cwd:?}）"));
+        if let Some(expected) = &expected {
+            assert_eq!(&owned, expected, "Git 调用参数与脚本期望不符");
+        }
+        match resp {
+            Resp::Out(out) => Ok(out),
+            Resp::Err(message) => Err(anyhow::anyhow!(message)),
+        }
+    }
+}
+
+pub(super) fn output(success: bool, code: Option<i32>, stdout: &str, stderr: &str) -> GitOutput {
+    GitOutput {
+        success,
+        code,
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: stderr.as_bytes().to_vec(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    }
+}
+
+pub(super) fn expect(args: &[&str]) -> Option<Vec<String>> {
+    Some(args.iter().map(|s| s.to_string()).collect())
+}
+
+/// 命令成功（退出码 0）且参数与期望一致的条目。
+pub(super) fn ok(args: &[&str], stdout: &str) -> Entry {
+    (expect(args), Resp::Out(output(true, Some(0), stdout, "")))
+}
+
+/// 不校验参数的成功条目（仍记录于 calls 供事后断言）。
+pub(super) fn any_ok(stdout: &str) -> Entry {
+    (None, Resp::Out(output(true, Some(0), stdout, "")))
+}
+
+/// 命令以非零码失败且参数与期望一致的条目。
+pub(super) fn fail(args: &[&str], code: i32, stderr: &str) -> Entry {
+    (
+        expect(args),
+        Resp::Out(output(false, Some(code), "", stderr)),
+    )
+}
+
+pub(super) fn any_fail(code: i32, stdout: &str, stderr: &str) -> Entry {
+    (None, Resp::Out(output(false, Some(code), stdout, stderr)))
+}
+
+/// 命令执行本身失败（子进程层错误）的条目。
+pub(super) fn err(args: &[&str], message: &str) -> Entry {
+    (expect(args), Resp::Err(message.to_owned()))
+}
+
+pub(super) fn any_err(message: &str) -> Entry {
+    (None, Resp::Err(message.to_owned()))
+}
+
+/// 自定义输出（截断/无退出码等）条目。
+pub(super) fn any_out(out: GitOutput) -> Entry {
+    (None, Resp::Out(out))
+}
+
+pub(super) fn truncated_stdout(stdout: &str) -> GitOutput {
+    GitOutput {
+        stdout_truncated: true,
+        ..output(true, Some(0), stdout, "")
+    }
+}
+
+pub(super) fn repo_info(root: &Path) -> RepoInfo {
+    RepoInfo {
+        root: root.to_path_buf(),
+        branch: "main".to_owned(),
+        upstream: "origin/main".to_owned(),
+        upstream_remote: "origin".to_owned(),
+        upstream_branch: "main".to_owned(),
+    }
+}
+
+pub(super) fn collect_logs() -> Rc<RefCell<Vec<String>>> {
+    Rc::new(RefCell::new(Vec::new()))
+}
+
+pub(super) fn logs_fn(buf: &Rc<RefCell<Vec<String>>>) -> impl Fn(&str) {
+    let buf = buf.clone();
+    move |line: &str| buf.borrow_mut().push(line.to_owned())
+}
+
+pub(super) fn joined(buf: &Rc<RefCell<Vec<String>>>) -> String {
+    buf.borrow().join("\n")
+}

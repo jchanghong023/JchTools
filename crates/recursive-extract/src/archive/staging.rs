@@ -4,6 +4,10 @@ use jchtools_file_core::fsutil;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+#[path = "tests/staging_initialization.rs"]
+mod tests;
+
 pub(super) struct Staging {
     pub(super) directory: PathBuf,
     pub(super) content: PathBuf,
@@ -14,24 +18,31 @@ pub(super) struct Staging {
 }
 impl Staging {
     pub(super) fn new(root: &Path, context: &jchtools_file_core::control::Context) -> Result<Self> {
+        Self::allocate(root, context)?.initialize()
+    }
+
+    fn allocate(root: &Path, context: &jchtools_file_core::control::Context) -> Result<Self> {
         let owner = uuid::Uuid::new_v4().to_string();
         let (directory, remove_container) = Self::create_directory(root, &owner, context)?;
         // 独占创建成功即建立守卫；初始化失败尚无 OWNER，也只清理本次拥有的目录。
-        let mut stage = Self {
+        Ok(Self {
             content: directory.join("content"),
             directory,
             owner,
             context: context.clone(),
             remove_container,
             initialized: false,
-        };
-        fs::write(stage.directory.join("OWNER"), &stage.owner)
-            .with_context(|| format!("无法初始化解压所有权标记：{}", stage.directory.display()))?;
-        fs::create_dir(&stage.content)
-            .with_context(|| format!("无法初始化解压内容目录：{}", stage.directory.display()))?;
-        stage.initialized = true;
-        tracing::debug!(event = "archive_staging_created", path = %stage.directory.display(), content = %stage.content.display(), "归档暂存区已创建");
-        Ok(stage)
+        })
+    }
+
+    fn initialize(mut self) -> Result<Self> {
+        fs::write(self.directory.join("OWNER"), &self.owner)
+            .with_context(|| format!("无法初始化解压所有权标记：{}", self.directory.display()))?;
+        fs::create_dir(&self.content)
+            .with_context(|| format!("无法初始化解压内容目录：{}", self.directory.display()))?;
+        self.initialized = true;
+        tracing::debug!(event = "archive_staging_created", path = %self.directory.display(), content = %self.content.display(), "归档暂存区已创建");
+        Ok(self)
     }
 
     /// 只复用安全的固定普通容器；受占用时独占创建同卷备用容器，不进入用户 Git 树。

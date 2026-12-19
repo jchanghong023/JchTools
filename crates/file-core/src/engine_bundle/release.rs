@@ -99,8 +99,15 @@ fn keep_existing_engine_file(target: &Path, name: &str, expected: &str) {
 
 /// 把内嵌引擎释放到 `directory`，并在写入后校验每个文件的 sha256。
 pub fn release(directory: &Path) -> Result<()> {
-    let manifest: serde_json::Value =
-        serde_json::from_str(embedded::MANIFEST).context("内嵌引擎清单无效")?;
+    release_from(directory, embedded::MANIFEST, embedded::FILES)
+}
+
+pub(super) fn release_from(
+    directory: &Path,
+    manifest: &str,
+    files: &[(&str, &[u8])],
+) -> Result<()> {
+    let manifest: serde_json::Value = serde_json::from_str(manifest).context("内嵌引擎清单无效")?;
     let entries = manifest["files"]
         .as_array()
         .context("内嵌引擎清单缺少 files 数组")?;
@@ -115,7 +122,7 @@ pub fn release(directory: &Path) -> Result<()> {
             .as_str()
             .context("内嵌引擎清单缺少 sha256")?
             .to_lowercase();
-        let Some((_, compressed)) = embedded::FILES
+        let Some((_, compressed)) = files
             .iter()
             .find(|(file, _)| file.eq_ignore_ascii_case(name))
         else {

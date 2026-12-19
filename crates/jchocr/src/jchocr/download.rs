@@ -1,41 +1,26 @@
-use jchtools_foundation::download_http::{self, Download, Settings};
+use jchtools_foundation::{
+    download_http::{self, Download, Settings},
+    system_proxy::{self, SystemProxy},
+};
 use jchtools_xberg::xberg_runtime::MAX_MESSAGE_BYTES;
 use std::io::Read;
 use std::time::Duration;
+use ureq::{http, Body};
 
 use super::cli::Failure;
 
-#[cfg(all(test, feature = "realtest"))]
-mod realtest;
-
 // 为共享协议 envelope 的有界元数据预留 256 KiB，其余预算覆盖 Base64 的 4:3 扩张。
-const MAX_DOWNLOADED_IMAGE_BYTES: u64 = ((MAX_MESSAGE_BYTES - 256 * 1024) / 4) * 3;
+pub(super) const MAX_DOWNLOADED_IMAGE_BYTES: u64 = ((MAX_MESSAGE_BYTES - 256 * 1024) / 4) * 3;
 
 // 图片 URL 的路径可能包含签名或访问令牌，仅记录来源。
-fn url_origin(value: &str) -> String {
+pub(super) fn url_origin(value: &str) -> String {
     url::Url::parse(value).map_or_else(
         |_| "invalid".to_string(),
         |url| url.origin().ascii_serialization(),
     )
 }
 
-#[test]
-fn image_download_requires_system_certificate_validation() {
-    let settings = Download::new(
-        "https://example.invalid",
-        &jchtools_foundation::system_proxy::SystemProxy::default(),
-    )
-    .config(image_settings())
-    .expect("测试客户端");
-    let config = settings.tls_config();
-    assert!(matches!(
-        config.root_certs(),
-        ureq::tls::RootCerts::PlatformVerifier
-    ));
-    assert!(!config.disable_verification());
-}
-
-fn image_settings() -> Settings {
+pub(super) fn image_settings() -> Settings {
     ureq::Agent::config_builder()
         .timeout_resolve(Some(Duration::from_secs(30)))
         .timeout_connect(Some(Duration::from_secs(30)))
@@ -43,7 +28,7 @@ fn image_settings() -> Settings {
         .timeout_recv_body(Some(Duration::from_secs(30)))
 }
 
-fn image_download_over_budget(stage: &'static str) -> Failure {
+fn image_download_over_budget(stage: &'static str, limit: u64) -> Failure {
     tracing::warn!(
         component = "jchocr",
         event = "image_download_rejected",
@@ -54,15 +39,41 @@ fn image_download_over_budget(stage: &'static str) -> Failure {
     Failure::new(
         1,
         "network",
-        format!("图片超过下载上限（{MAX_DOWNLOADED_IMAGE_BYTES} 字节），请压缩图片后重试"),
+        format!("图片超过下载上限（{limit} 字节），请压缩图片后重试"),
     )
 }
 
-pub(super) fn fetch_image(url: String) -> Result<Vec<u8>, Failure> {
-    fetch_image_with_redirects(url, true)
+fn response_header<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-fn fetch_image_with_redirects(mut url: String, allow_redirects: bool) -> Result<Vec<u8>, Failure> {
+fn read_limited_image(reader: impl Read, limit: u64) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::new(1, "network", "读取图片响应失败，请检查网络后重试"))?;
+    if bytes.len() as u64 > limit {
+        return Err(image_download_over_budget("body", limit));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn fetch_image(url: String) -> Result<Vec<u8>, Failure> {
+    fetch_image_with(
+        url,
+        system_proxy::read,
+        |request, id| request.get(image_settings, id, || Ok(())),
+        MAX_DOWNLOADED_IMAGE_BYTES,
+    )
+}
+
+pub(super) fn fetch_image_with(
+    mut url: String,
+    select_proxy: impl FnOnce() -> SystemProxy,
+    mut get: impl FnMut(&mut Download<'_>, &str) -> Result<http::Response<Body>, String>,
+    limit: u64,
+) -> Result<Vec<u8>, Failure> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let started = std::time::Instant::now();
     let span = jchtools_foundation::logging::operation_span_with_id(
@@ -74,25 +85,18 @@ fn fetch_image_with_redirects(mut url: String, allow_redirects: bool) -> Result<
     let mut stage = "proxy_selection";
     tracing::debug!(component = "jchocr", event = "image_download_route_selection", stage, target = %url_origin(&url), "选择图片下载路由");
     let result = (|| {
-        let proxy = jchtools_foundation::system_proxy::read();
+        let proxy = select_proxy();
         for hop in 0..3 {
             let request_id = jchtools_foundation::logging::new_operation_id();
-            let mut request = Download::new(&url, &proxy);
             let _hop = tracing::info_span!("image_download_hop", %request_id, redirect_hop = hop, timeout_seconds = 30).entered();
+            let mut request = Download::new(&url, &proxy);
             stage = "http_request";
-            let response = request
-                .get(image_settings, &request_id, || Ok(()))
+            let response = get(&mut request, &request_id)
                 .map_err(|reason| Failure::new(1, "network", format!("图片下载失败：{reason}")))?;
             let attempt = 1 + u8::from(request.is_fallback());
             let route = request.route();
-            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                if !allow_redirects {
-                    tracing::warn!(
-                        event = "image_redirect_scope_refused",
-                        "固定图片地址不允许跳转"
-                    );
-                    return Err(Failure::new(1, "network", "固定图片地址发生跳转"));
-                }
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 stage = "redirect_limit";
                 if hop == 2 {
                     return Err(Failure::new(
@@ -102,11 +106,8 @@ fn fetch_image_with_redirects(mut url: String, allow_redirects: bool) -> Result<
                     ));
                 }
                 stage = "redirect_location";
-                let location = response
-                    .headers()
-                    .get("location")
-                    .and_then(|value| value.to_str().ok())
-                    .ok_or_else(|| {
+                let location =
+                    response_header(response.headers(), "location").ok_or_else(|| {
                         Failure::new(
                             1,
                             "network",
@@ -127,19 +128,19 @@ fn fetch_image_with_redirects(mut url: String, allow_redirects: bool) -> Result<
                         "已拒绝图片重定向，请提供不含凭据的 HTTPS 图片直链",
                     ));
                 }
-                tracing::info!(component = "jchocr", event = "image_download_redirect", %request_id, attempt, redirect_hop = hop, source = %url_origin(&url), target = %url_origin(target.as_str()), http_status = response.status().as_u16(), "图片下载跟随重定向");
+                tracing::info!(component = "jchocr", event = "image_download_redirect", %request_id, attempt, redirect_hop = hop, source = %url_origin(&url), target = %url_origin(target.as_str()), http_status = status, "图片下载跟随重定向");
                 url = target.to_string();
                 continue;
             }
             stage = "response_status";
-            if !(200..300).contains(&response.status().as_u16()) {
+            if !(200..300).contains(&status) {
                 tracing::error!(
                     component = "jchocr",
                     event = "image_download_failed",
                     target = "image_download",
                     stage = "response_status",
                     %request_id,
-                    http_status = response.status().as_u16(),
+                    http_status = status,
                     redirect_hop = hop,
                     route,
                     attempt,
@@ -148,30 +149,18 @@ fn fetch_image_with_redirects(mut url: String, allow_redirects: bool) -> Result<
                 return Err(Failure::new(
                     1,
                     "network",
-                    format!("图片下载失败：HTTP {}", response.status().as_u16()),
+                    format!("图片下载失败：HTTP {status}"),
                 ));
             }
             stage = "content_length";
-            if response
-                .headers()
-                .get("content-length")
-                .and_then(|value| value.to_str().ok())
+            if response_header(response.headers(), "content-length")
                 .and_then(|value| value.trim().parse::<u64>().ok())
-                .is_some_and(|length| length > MAX_DOWNLOADED_IMAGE_BYTES)
+                .is_some_and(|length| length > limit)
             {
-                return Err(image_download_over_budget("content_length"));
+                return Err(image_download_over_budget("content_length", limit));
             }
             stage = "body_read";
-            let mut bytes = Vec::new();
-            response
-                .into_body()
-                .into_reader()
-                .take(MAX_DOWNLOADED_IMAGE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| Failure::new(1, "network", "读取图片响应失败，请检查网络后重试"))?;
-            if bytes.len() as u64 > MAX_DOWNLOADED_IMAGE_BYTES {
-                return Err(image_download_over_budget("body"));
-            }
+            let bytes = read_limited_image(response.into_body().into_reader(), limit)?;
             tracing::info!(
                 component = "jchocr",
                 event = "image_download_completed",

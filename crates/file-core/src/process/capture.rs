@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use super::job::attach_job_or_reap;
 use super::pipe::executable_kind;
 use crate::control::Control;
 use anyhow::{bail, Result};
@@ -5,13 +7,6 @@ use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-fn job_os_error(stage: &'static str) -> std::io::Error {
-    let error = std::io::Error::last_os_error();
-    tracing::error!(event = "subprocess_job_failed", stage, error_type = ?error.kind(), error_code = error.raw_os_error(), "子进程组系统调用失败");
-    error
-}
 
 /// 单流捕获上限：nettest/proxy 等调用方的正常输出很小；
 /// 超过上限说明输出异常膨胀，截断保存并标记 truncated，避免内存无界增长。
@@ -33,16 +28,123 @@ impl CapturedOutput {
     /// 任一流超过捕获上限被截断时返回提示。截断的输出不完整，调用方不得把它
     /// 当完整结果解析（否则进程/端口列表会静默缺项），应报错或并入备注。
     pub fn truncation_note(&self) -> Option<String> {
-        let which = match (self.stdout_truncated, self.stderr_truncated) {
-            (true, true) => "stdout 与 stderr",
-            (true, false) => "stdout",
-            (false, true) => "stderr",
-            _ => return None,
-        };
-        Some(format!(
-            "子进程{which}输出不完整（超过捕获上限被截断，或子进程退出后管道未能排空、读取超时被放弃）"
-        ))
+        capture_truncation_note(self.stdout_truncated, self.stderr_truncated)
     }
+}
+
+/// 截断提示的纯逻辑：任一流被截断即输出不完整，调用方不得当完整结果解析。
+pub(super) fn capture_truncation_note(
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+) -> Option<String> {
+    let which = match (stdout_truncated, stderr_truncated) {
+        (true, true) => "stdout 与 stderr",
+        (true, false) => "stdout",
+        (false, true) => "stderr",
+        _ => return None,
+    };
+    Some(format!(
+        "子进程{which}输出不完整（超过捕获上限被截断，或子进程退出后管道未能排空、读取超时被放弃）"
+    ))
+}
+
+/// 外部进程边界的退出状态：真实子进程用 `ExitStatus`，UT 替身用内存状态，
+/// 核心流程只依赖成功与否和退出码，不直接构造 `ExitStatus`。
+pub(super) trait ChildStatus {
+    fn is_success(&self) -> bool;
+    fn exit_code(&self) -> Option<i32>;
+}
+
+impl ChildStatus for std::process::ExitStatus {
+    fn is_success(&self) -> bool {
+        std::process::ExitStatus::success(self)
+    }
+    fn exit_code(&self) -> Option<i32> {
+        std::process::ExitStatus::code(self)
+    }
+}
+
+/// 捕获与流式处理共用的子进程操作。具体管道类型由实现决定。
+pub(super) trait ChildProcess {
+    type Status: ChildStatus;
+    type Stdout: Read + Send + 'static;
+    type Stderr: Read + Send + 'static;
+    type Stdin: Write + Send + 'static;
+
+    fn id(&self) -> u32;
+    fn kill(&mut self) -> std::io::Result<()>;
+    fn wait(&mut self) -> std::io::Result<Self::Status>;
+    fn try_wait(&mut self) -> std::io::Result<Option<Self::Status>>;
+    fn take_stdout(&mut self) -> Option<Self::Stdout>;
+    fn take_stderr(&mut self) -> Option<Self::Stderr>;
+    fn take_stdin(&mut self) -> Option<Self::Stdin>;
+}
+
+impl ChildProcess for Child {
+    type Status = std::process::ExitStatus;
+    type Stdout = std::process::ChildStdout;
+    type Stderr = std::process::ChildStderr;
+    type Stdin = std::process::ChildStdin;
+
+    fn id(&self) -> u32 {
+        self.id()
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.kill()
+    }
+    fn wait(&mut self) -> std::io::Result<Self::Status> {
+        self.wait()
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<Self::Status>> {
+        self.try_wait()
+    }
+    fn take_stdout(&mut self) -> Option<Self::Stdout> {
+        self.stdout.take()
+    }
+    fn take_stderr(&mut self) -> Option<Self::Stderr> {
+        self.stderr.take()
+    }
+    fn take_stdin(&mut self) -> Option<Self::Stdin> {
+        self.stdin.take()
+    }
+}
+
+/// 非 Windows 生产路径的占位进程树守卫：`drop` 无系统副作用，仅保证
+/// “恢复执行前加入、终态回收前释放”的时序在所有平台一致。Windows 真实守卫
+/// 是 kill-on-close Job，UT 替身用自有守卫记录释放事件。
+#[cfg(not(windows))]
+pub(super) struct NoopTreeGuard;
+
+/// 核心捕获结果：与 [`CapturedOutput`] 字段相同，仅退出状态泛型化以便替身驱动。
+#[derive(Debug)]
+pub(super) struct CapturedCore<S> {
+    pub(super) status: S,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) stdout_truncated: bool,
+    pub(super) stderr_truncated: bool,
+}
+
+impl From<CapturedCore<std::process::ExitStatus>> for CapturedOutput {
+    fn from(core: CapturedCore<std::process::ExitStatus>) -> Self {
+        Self {
+            status: core.status,
+            stdout: core.stdout,
+            stderr: core.stderr,
+            stdout_truncated: core.stdout_truncated,
+            stderr_truncated: core.stderr_truncated,
+        }
+    }
+}
+
+/// 捕获核心的一次调用规格：生产路径填 [`PIPE_DRAIN_GRACE`]，UT 填短宽限。
+pub(super) struct CaptureSpec<'a> {
+    pub(super) stdin_data: Option<&'a [u8]>,
+    pub(super) timeout: Option<Duration>,
+    pub(super) cancel: Option<&'a CancelSource<'a>>,
+    pub(super) capture_limit: usize,
+    pub(super) reject_truncation: bool,
+    pub(super) drain_grace: Duration,
 }
 
 /// 子进程退出后等待管道读线程收尾的宽限：正常情况下进程退出管道随即 EOF，读线程几乎立刻结束；
@@ -97,7 +199,7 @@ impl CancelSource<'_> {
 }
 
 /// 回收子进程：kill 之后必须 wait（成对不变量，拆开执行会残留进程或句柄）。
-pub(super) fn reap(child: &mut Child) {
+pub(super) fn reap<C: ChildProcess>(child: &mut C) {
     let started = Instant::now();
     tracing::warn!(
         event = "subprocess_kill_started",
@@ -118,8 +220,8 @@ pub(super) fn reap(child: &mut Child) {
         Ok(status) => tracing::debug!(
             event = "subprocess_reap_completed",
             peer_pid = child.id(),
-            success = status.success(),
-            exit_code = status.code(),
+            success = status.is_success(),
+            exit_code = status.exit_code(),
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "子进程已回收"
         ),
@@ -199,141 +301,17 @@ pub fn run_with_timeout_control_limit(
     )
 }
 
-#[cfg(windows)]
-pub struct ProcessTreeJob(std::os::windows::io::OwnedHandle);
-
-#[cfg(windows)]
-impl ProcessTreeJob {
-    /// Terminates all processes owned by this job.
-    pub fn terminate(&self) -> std::io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        // SAFETY: the owned job handle remains valid throughout the call.
-        if unsafe { TerminateJobObject(self.0.as_raw_handle().cast(), 1) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    /// Returns the number of processes still associated with this job.
-    pub fn active_processes(&self) -> std::io::Result<u32> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::JobObjects::{
-            JobObjectBasicAccountingInformation, QueryInformationJobObject,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        };
-        // SAFETY: the Windows accounting structure is a zero-initializable POD.
-        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
-        let size = u32::try_from(std::mem::size_of_val(&info)).map_err(std::io::Error::other)?;
-        // SAFETY: the valid handle and output buffer match the information class and size.
-        if unsafe {
-            QueryInformationJobObject(
-                self.0.as_raw_handle().cast(),
-                JobObjectBasicAccountingInformation,
-                (&raw mut info).cast(),
-                size,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(info.ActiveProcesses)
-    }
-
-    pub(super) fn attach_and_resume(child: &Child) -> Result<Self> {
-        use anyhow::Context;
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::{
-            Foundation::INVALID_HANDLE_VALUE,
-            System::{
-                Diagnostics::ToolHelp::{
-                    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
-                    THREADENTRY32,
-                },
-                JobObjects::{
-                    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-                    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                },
-                Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
-            },
-        };
-        // SAFETY: 无继承的未命名 Job；成功后将唯一句柄交给 OwnedHandle 关闭。
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if handle.is_null() {
-            return Err(job_os_error("job_create")).context("无法创建查询进程组");
-        }
-        // SAFETY: 句柄有效且尚未转移所有权。
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle.cast()) });
-        let handle = job.0.as_raw_handle().cast();
-        // SAFETY: C POD 结构允许全零初始化，配置结构与尺寸配套。
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let limits_size = u32::try_from(std::mem::size_of_val(&limits))?;
-        // SAFETY: 有效 Job 句柄与配套 POD 配置指针，尺寸已经受检转换。
-        if unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                limits_size,
-            )
-        } == 0
-        {
-            return Err(job_os_error("job_configure")).context("无法配置查询进程组");
-        }
-        // SAFETY: 子进程仍处于 CREATE_SUSPENDED，尚不能创建未受 Job 管理的后代。
-        if unsafe { AssignProcessToJobObject(handle, child.as_raw_handle().cast()) } == 0 {
-            return Err(job_os_error("job_assign")).context("无法加入查询进程组");
-        }
-        // Rust 的主线程句柄接口尚不稳定；暂停创建的子进程只有一个初始线程，
-        // 用系统线程快照取得它，加入 Job 后才恢复执行。
-        // SAFETY: 只读系统线程快照，失败的 INVALID_HANDLE_VALUE 不交给 OwnedHandle。
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(job_os_error("thread_snapshot")).context("无法查询暂停进程的线程");
-        }
-        // SAFETY: 成功的快照句柄有效且尚未转移所有权。
-        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.cast()) };
-        // SAFETY: C POD 结构允许全零初始化，dwSize 声明缓冲区实际大小。
-        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-        entry.dwSize = u32::try_from(std::mem::size_of_val(&entry))?;
-        // SAFETY: 有效快照句柄及配套线程信息缓冲区。
-        let mut present = unsafe { Thread32First(snapshot.as_raw_handle().cast(), &raw mut entry) };
-        while present != 0 {
-            if entry.th32OwnerProcessID == child.id() {
-                // SAFETY: 快照中的线程属于暂停子进程，仅请求恢复权限且不继承句柄。
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if thread.is_null() {
-                    return Err(job_os_error("thread_open")).context("无法打开暂停进程的线程");
-                }
-                // SAFETY: 成功的线程句柄有效且尚未转移所有权。
-                let thread = unsafe { OwnedHandle::from_raw_handle(thread.cast()) };
-                // SAFETY: 有效初始线程句柄，子进程已加入拥有的 Job。
-                if unsafe { ResumeThread(thread.as_raw_handle().cast()) } == u32::MAX {
-                    return Err(job_os_error("thread_resume")).context("无法恢复查询进程");
-                }
-                return Ok(job);
-            }
-            entry.dwSize = u32::try_from(std::mem::size_of_val(&entry))?;
-            // SAFETY: 有效快照句柄及配套线程信息缓冲区。
-            present = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &raw mut entry) };
-        }
-        tracing::error!(
-            event = "subprocess_job_failed",
-            stage = "thread_lookup",
-            error_type = "initial_thread_missing",
-            "找不到暂停子进程的初始线程"
-        );
-        bail!("找不到暂停查询进程的初始线程");
-    }
-}
-
 /// 以隐藏窗口 + SUSPENDED 状态创建子进程：统一 spawn 失败的日志与「无法启动」
 /// 错误包装，成功后登记 peer_pid 并记录 spawn_completed。各入口的取消检查与
 /// 管道装配留在调用方（两入口时机与阶段标签不同）。
 pub fn spawn_suspended(command: &mut Command) -> Result<Child> {
+    spawn_suspended_with(command, |command| command.spawn())
+}
+
+pub(super) fn spawn_suspended_with<C: ChildProcess>(
+    command: &mut Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<C>,
+) -> Result<C> {
     // 与 run / run_with_idle_timeout 一致：GUI 下不弹控制台窗口。
     #[cfg(windows)]
     {
@@ -344,7 +322,7 @@ pub fn spawn_suspended(command: &mut Command) -> Result<Child> {
     }
     // 错误必须带上程序名与系统原因：调用方（nettest/proxy）用 `to_string()` 展示，
     // 只取最外层文本；一旦只写"无法启动子进程"，用户就无从判断是哪个程序、为何失败。
-    let child = command.spawn().map_err(|error| {
+    let child = spawn(command).map_err(|error| {
         tracing::error!(event = "spawn_failed", stage = "spawn", error_type = ?error.kind(), error_code = error.raw_os_error(), "子进程启动失败");
         anyhow::anyhow!(
             "无法启动 {}：{error}",
@@ -360,31 +338,6 @@ pub fn spawn_suspended(command: &mut Command) -> Result<Child> {
     Ok(child)
 }
 
-/// 恢复执行前把子进程加入本次拥有的 kill-on-close Job；挂接或恢复失败时回收
-/// 子进程，保证 kill-on-close 回收不变量。`report_failure` 控制是否记录
-/// subprocess_job_failed 日志：捕获入口（原路径本就记日志）传 true，
-/// 流式入口（原路径静默 reap）传 false，两处日志行为与抽取前逐字一致。
-#[cfg(windows)]
-pub fn attach_job_or_reap(child: &mut Child, report_failure: bool) -> Result<ProcessTreeJob> {
-    match ProcessTreeJob::attach_and_resume(child) {
-        Ok(job) => Ok(job),
-        Err(error) => {
-            if report_failure {
-                tracing::error!(
-                    event = "subprocess_job_failed",
-                    stage = "job_attach_resume",
-                    error_code = error
-                        .downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error),
-                    "子进程组加入或恢复失败"
-                );
-            }
-            reap(child);
-            Err(error)
-        }
-    }
-}
-
 pub(super) fn run_with_timeout_ext(
     command: &mut Command,
     stdin_data: Option<&[u8]>,
@@ -393,6 +346,33 @@ pub(super) fn run_with_timeout_ext(
     capture_limit: usize,
     reject_truncation: bool,
 ) -> Result<CapturedOutput> {
+    #[cfg(windows)]
+    let attach = |child: &mut Child| attach_job_or_reap(child, true);
+    #[cfg(not(windows))]
+    let attach = |_: &mut Child| -> Result<NoopTreeGuard> { Ok(NoopTreeGuard) };
+    let core = run_capture_logged(
+        command,
+        |command| command.spawn(),
+        attach,
+        CaptureSpec {
+            stdin_data,
+            timeout,
+            cancel,
+            capture_limit,
+            reject_truncation,
+            drain_grace: PIPE_DRAIN_GRACE,
+        },
+    )?;
+    Ok(core.into())
+}
+
+pub(super) fn run_capture_logged<C: ChildProcess, G>(
+    command: &mut Command,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<C>,
+    attach: impl FnOnce(&mut C) -> Result<G>,
+    spec: CaptureSpec<'_>,
+) -> Result<CapturedCore<C::Status>> {
+    let CaptureSpec { timeout, capture_limit, stdin_data, cancel, .. } = spec;
     let operation = jchtools_foundation::logging::operation_span("process", "capture");
     let _operation = operation.enter();
     let span = tracing::info_span!(
@@ -416,19 +396,24 @@ pub(super) fn run_with_timeout_ext(
         stdin_bytes = stdin_data.map_or(0, <[u8]>::len),
         "开始启动捕获子进程"
     );
-    let result = run_with_timeout_inner(
-        command,
-        stdin_data,
-        timeout,
-        cancel,
-        capture_limit,
-        reject_truncation,
+    let result = run_capture_core(
+        move || {
+            if stdin_data.is_some() {
+                command.stdin(Stdio::piped());
+            } else {
+                command.stdin(Stdio::null());
+            }
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            spawn_suspended_with(command, spawn)
+        },
+        attach,
+        spec,
     );
     match &result {
         Ok(output) => tracing::debug!(
             event = "subprocess_completed",
-            success = output.status.success(),
-            exit_code = output.status.code(),
+            success = output.status.is_success(),
+            exit_code = output.status.exit_code(),
             stdout_bytes = output.stdout.len(),
             stderr_bytes = output.stderr.len(),
             stdout_truncated = output.stdout_truncated,
@@ -454,14 +439,23 @@ pub(super) fn run_with_timeout_ext(
     result
 }
 
-fn run_with_timeout_inner(
-    command: &mut Command,
-    stdin_data: Option<&[u8]>,
-    timeout: Option<Duration>,
-    cancel: Option<&CancelSource<'_>>,
-    capture_limit: usize,
-    reject_truncation: bool,
-) -> Result<CapturedOutput> {
+/// 捕获核心：只依赖 [`ChildProcess`] 边界与调用方给出的进程树守卫挂接点，
+/// 真实子进程与 UT 内存替身走同一份取消、限读、超时与收尾逻辑。
+/// `attach` 失败时须已按自身契约回收子进程（如 `attach_job_or_reap`）；
+/// 成功返回的守卫在终态收尾（或取消）时由本函数 `drop` 释放。
+pub(super) fn run_capture_core<C: ChildProcess, G>(
+    spawn: impl FnOnce() -> Result<C>,
+    attach: impl FnOnce(&mut C) -> Result<G>,
+    spec: CaptureSpec<'_>,
+) -> Result<CapturedCore<C::Status>> {
+    let CaptureSpec {
+        stdin_data,
+        timeout,
+        cancel,
+        capture_limit,
+        reject_truncation,
+        drain_grace,
+    } = spec;
     if cancel.is_some_and(CancelSource::is_cancelled) {
         tracing::warn!(
             event = "subprocess_cancelled",
@@ -470,13 +464,7 @@ fn run_with_timeout_inner(
         );
         bail!("操作已取消，未启动子进程");
     }
-    if stdin_data.is_some() {
-        command.stdin(Stdio::piped());
-    } else {
-        command.stdin(Stdio::null());
-    }
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = spawn_suspended(command)?;
+    let mut child = spawn()?;
     // spawn 是同步系统调用；若取消在创建期间到达，不再启动读写线程或恢复暂停进程。
     if cancel.is_some_and(CancelSource::is_cancelled) {
         tracing::warn!(
@@ -487,8 +475,7 @@ fn run_with_timeout_inner(
         reap(&mut child);
         bail!("操作已取消，子进程已终止");
     }
-    #[cfg(windows)]
-    let job = attach_job_or_reap(&mut child, true)?;
+    let guard = attach(&mut child)?;
     if cancel.is_some_and(CancelSource::is_cancelled) {
         tracing::warn!(
             event = "subprocess_cancelled",
@@ -502,8 +489,8 @@ fn run_with_timeout_inner(
                 reason = "cancelled",
                 "关闭进程组，按既有策略回收子进程树"
             );
-            drop(job);
         }
+        drop(guard);
         reap(&mut child);
         bail!("操作已取消，子进程已终止");
     }
@@ -515,7 +502,7 @@ fn run_with_timeout_inner(
     let stdin_owned = stdin_data.map(<[u8]>::to_vec);
     let stdin_span = tracing::Span::current();
     let stdin_dispatcher = tracing::dispatcher::get_default(Clone::clone);
-    let stdin_thread = match (stdin_owned, child.stdin.take()) {
+    let stdin_thread = match (stdin_owned, child.take_stdin()) {
         (Some(data), Some(mut stdin)) => Some(thread::spawn(move || {
             let _dispatcher = tracing::dispatcher::set_default(&stdin_dispatcher);
             let _entered = stdin_span.enter();
@@ -547,7 +534,7 @@ fn run_with_timeout_inner(
     };
 
     // take 失败时必须 kill+wait 回收子进程，并等 stdin 线程结束，避免残留与悬挂。
-    let Some(stdout_pipe) = child.stdout.take() else {
+    let Some(stdout_pipe) = child.take_stdout() else {
         tracing::error!(
             event = "pipe_missing",
             stream = "stdout",
@@ -568,7 +555,7 @@ fn run_with_timeout_inner(
         }
         bail!("缺少 stdout");
     };
-    let Some(stderr_pipe) = child.stderr.take() else {
+    let Some(stderr_pipe) = child.take_stderr() else {
         tracing::error!(
             event = "pipe_missing",
             stream = "stderr",
@@ -630,8 +617,8 @@ fn run_with_timeout_inner(
             tracing::debug!(
                 event = "subprocess_exited",
                 peer_pid = child.id(),
-                success = status.success(),
-                exit_code = status.code(),
+                success = status.is_success(),
+                exit_code = status.exit_code(),
                 "子进程已退出，开始收尾管道"
             );
             // 初始进程已退出仍可能有持管道的后代；先关闭 Job 再排空输出。
@@ -642,13 +629,13 @@ fn run_with_timeout_inner(
                     reason = "root_exited",
                     "根进程已退出，关闭进程组以回收持管道后代"
                 );
-                drop(job);
             }
+            drop(guard);
             // 读线程被放弃时输出不完整：如实标记截断，不得把半截输出当成完整结果。
             let drain_abandoned = |handle: thread::JoinHandle<ReadCapture>,
                                    stream: &'static str| {
                 let _stream = tracing::info_span!("pipe_drain", stream).entered();
-                join_with_deadline(handle, PIPE_DRAIN_GRACE).unwrap_or_else(|| ReadCapture {
+                join_with_deadline(handle, drain_grace).unwrap_or_else(|| ReadCapture {
                     truncated: true,
                     ..Default::default()
                 })
@@ -669,8 +656,8 @@ fn run_with_timeout_inner(
             // 子进程未成功时上报写入错误，便于定位管道问题。
             if let Some(handle) = stdin_thread {
                 let _stream = tracing::info_span!("pipe_drain", stream = "stdin").entered();
-                if let Some(Err(error)) = join_with_deadline(handle, PIPE_DRAIN_GRACE) {
-                    if !status.success() {
+                if let Some(Err(error)) = join_with_deadline(handle, drain_grace) {
+                    if !status.is_success() {
                         tracing::error!(event = "subprocess_pipe_failed", stage = "stdin_write", error_type = ?error.kind(), error_code = error.raw_os_error(), "子进程失败且输入管道写入失败");
                         bail!("向子进程写入 stdin 失败：{error}");
                     }
@@ -701,7 +688,7 @@ fn run_with_timeout_inner(
                 );
                 bail!("读取子进程 stderr 失败：{error}");
             }
-            Ok(CapturedOutput {
+            Ok(CapturedCore {
                 status,
                 stdout: stdout.data,
                 stderr: stderr.data,
@@ -718,13 +705,13 @@ fn run_with_timeout_inner(
                     reason = "wait_failed",
                     "等待失败，关闭进程组以回收子进程树"
                 );
-                drop(job);
             }
+            drop(guard);
             reap(&mut child);
-            let _ = join_with_deadline(stdout_thread, PIPE_DRAIN_GRACE);
-            let _ = join_with_deadline(stderr_thread, PIPE_DRAIN_GRACE);
+            let _ = join_with_deadline(stdout_thread, drain_grace);
+            let _ = join_with_deadline(stderr_thread, drain_grace);
             if let Some(handle) = stdin_thread {
-                let _ = join_with_deadline(handle, PIPE_DRAIN_GRACE);
+                let _ = join_with_deadline(handle, drain_grace);
             }
             Err(error)
         }
@@ -744,7 +731,7 @@ pub(crate) fn read_all_capped<R: Read>(reader: R, limit: usize) -> ReadCapture {
     read_all_capped_ext(reader, limit, None)
 }
 
-fn read_all_capped_ext<R: Read>(
+pub(super) fn read_all_capped_ext<R: Read>(
     mut reader: R,
     limit: usize,
     exceeded: Option<&std::sync::atomic::AtomicBool>,
@@ -789,12 +776,12 @@ fn read_all_capped_ext<R: Read>(
     capture
 }
 
-pub(super) fn wait_child_with_deadline(
-    child: &mut Child,
+pub(super) fn wait_child_with_deadline<C: ChildProcess>(
+    child: &mut C,
     timeout: Duration,
     cancel: Option<&CancelSource<'_>>,
     exceeded: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<std::process::ExitStatus> {
+) -> Result<C::Status> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(source) = cancel {

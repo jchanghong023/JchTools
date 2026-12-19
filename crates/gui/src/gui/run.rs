@@ -1,14 +1,12 @@
 //! GUI 运行入口的装配主体：initial_state 与 run_gui（自 gui.rs 拆分）。
-#[cfg(test)]
-use super::ReviewRemediationHooks;
 use super::{
     apply_theme, center_window, control, markdown_assets, mpsc, registry, reset_tool_list,
     settings, sync_ready_after_directory, system_dark, wire_codeagent, wire_markdown_converter,
     wire_md_git, wire_scheduled_tasks, wire_settings, wire_snap_ocr, wire_sync,
     wire_system_pressure, wire_task_lifecycle, AppWindow, Arc, Cell, ComponentHandle, Config,
-    ConvertCounts, Duration, EngineTestOverrides, Event, EventSender, HashMap, IdleDirectoryQueue,
-    Instant, PathBuf, PlanLoadSync, Rc, RefCell, Result, RuntimeMode, State, Tool, UiPump,
-    VecDeque, EVENT_LOOP_DRAIN,
+    ConvertCounts, Duration, Event, EventSender, HashMap, IdleDirectoryQueue, Instant, PathBuf,
+    PlanLoadSync, Rc, RefCell, Result, RuntimeMode, State, Tool, UiPump, VecDeque,
+    EVENT_LOOP_DRAIN,
 };
 
 /// 启动总耗时只收尾一次；渲染结束指场景绘制完成，尚不代表系统已呈现。
@@ -46,8 +44,8 @@ impl StartupPerf {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Entry {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Entry {
     Extract,
     Snap,
     Settings,
@@ -77,6 +75,39 @@ pub(super) fn activation_message(args: impl Iterator<Item = std::ffi::OsString>)
 }
 
 #[cfg(windows)]
+struct Activation {
+    entry: Entry,
+    update: Option<String>,
+}
+
+#[cfg(windows)]
+fn parse_activation(
+    message: &str,
+    exiting: impl FnOnce() -> Result<bool, String>,
+    verify_update: impl FnOnce(&str) -> Option<String>,
+) -> Result<Activation, String> {
+    if exiting()? {
+        return Err("秒启工具箱正在退出".into());
+    }
+    let (entry, update) = match message {
+        "open" => (Entry::Extract, None),
+        "about" => (Entry::About, None),
+        "settings" => (Entry::Settings, None),
+        "snap" => (Entry::Snap, None),
+        _ => {
+            let uri = message
+                .strip_prefix("update:")
+                .ok_or("无法识别要打开的工具箱页面")?;
+            (
+                Entry::About,
+                Some(verify_update(uri).ok_or("更新通知已失效")?),
+            )
+        }
+    };
+    Ok(Activation { entry, update })
+}
+
+#[cfg(windows)]
 fn wire_activation(
     ui: &AppWindow,
     listener: jchtools_foundation::app_exit::ControlListener,
@@ -84,48 +115,108 @@ fn wire_activation(
     use slint::winit_030::WinitWindowAccessor;
     let weak = ui.as_weak();
     listener.start(move |message| {
-        if super::exit_paused() || jchtools_foundation::app_exit::exiting()? {
-            return Err("秒启工具箱正在退出".into());
-        }
-        let version = if let Some(uri) = message.strip_prefix("update:") {
-            Some(jchtools_assets::app_update::verify_activation(uri).ok_or("更新通知已失效")?)
-        } else if matches!(message.as_str(), "open" | "about" | "settings" | "snap") {
-            None
-        } else {
-            return Err("无法识别要打开的工具箱页面".into());
-        };
-        weak.upgrade_in_event_loop(move |ui| {
-            if super::exit_stopping() {
-                return;
-            }
-            match (version.as_deref(), message.as_str()) {
-                (Some(_), _) | (_, "about") => ui.invoke_navigation(1),
-                (_, "settings") => ui.invoke_navigation(7),
-                (_, "snap") => ui.invoke_select_tool("snap-ocr".into()),
-                _ => {}
-            }
-            if !ui.window().is_visible() {
-                if let Err(error) = ui.show() {
-                    tracing::warn!(%error, "无法显示已运行的主窗口");
-                    return;
-                }
-            }
-            super::cross_clipboard::restore_hidden_window(&ui);
-            ui.window().set_minimized(false);
-            let _ = ui
-                .window()
-                .with_winit_window(|window| window.focus_window());
-            if let Some(version) = version.filter(|version| !version.is_empty()) {
-                ui.invoke_update_install(version.into());
-            }
-        })
-        .map_err(|_| "工具箱主窗口已经关闭")?;
-        Ok(String::new())
+        receive_activation(
+            &message,
+            super::exit_paused,
+            jchtools_foundation::app_exit::exiting,
+            jchtools_assets::app_update::verify_activation,
+            |activation| {
+                weak.upgrade_in_event_loop(move |ui| {
+                    apply_activation(
+                        activation,
+                        super::exit_stopping(),
+                        |destination| navigate(&ui, destination),
+                        || ui.window().is_visible(),
+                        || ui.show(),
+                        || {
+                            super::cross_clipboard::restore_hidden_window(&ui);
+                            ui.window().set_minimized(false);
+                            let _ = ui
+                                .window()
+                                .with_winit_window(|window| window.focus_window());
+                        },
+                        |version| ui.invoke_update_install(version.into()),
+                    );
+                })
+                .is_ok()
+            },
+        )
     })
 }
 
+#[cfg(windows)]
+fn receive_activation(
+    message: &str,
+    paused: impl FnOnce() -> bool,
+    exiting: impl FnOnce() -> Result<bool, String>,
+    verify_update: impl FnOnce(&str) -> Option<String>,
+    dispatch: impl FnOnce(Activation) -> bool,
+) -> Result<String, String> {
+    let activation = parse_activation(
+        message,
+        || if paused() { Ok(true) } else { exiting() },
+        verify_update,
+    )?;
+    if !dispatch(activation) {
+        return Err("工具箱主窗口已经关闭".into());
+    }
+    Ok(String::new())
+}
+
+#[cfg(windows)]
+fn apply_activation<E: std::fmt::Display>(
+    activation: Activation,
+    stopping: bool,
+    navigate: impl FnOnce(Destination),
+    visible: impl FnOnce() -> bool,
+    show: impl FnOnce() -> Result<(), E>,
+    focus: impl FnOnce(),
+    install: impl FnOnce(String),
+) {
+    if stopping {
+        return;
+    }
+    if activation.entry != Entry::Extract {
+        navigate(activation.entry.destination());
+    }
+    if !visible() {
+        if let Err(error) = show() {
+            tracing::warn!(%error, "无法显示已运行的主窗口");
+            return;
+        }
+    }
+    focus();
+    if let Some(version) = activation.update.filter(|version| !version.is_empty()) {
+        install(version);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    Page(i32),
+    Tool(&'static str),
+}
+
+fn navigate(ui: &AppWindow, destination: Destination) {
+    match destination {
+        Destination::Page(index) => ui.invoke_navigation(index),
+        Destination::Tool(id) => ui.invoke_select_tool(id.into()),
+    }
+}
+
+fn startup_entry(
+    update_activation: Option<&str>,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Entry {
+    if update_activation.is_some() {
+        Entry::About
+    } else {
+        Entry::from_args(args)
+    }
+}
+
 impl Entry {
-    fn from_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Self {
+    pub(super) fn from_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Self {
         let mut entry = Self::Extract;
         let Some(first) = args.next() else {
             return entry;
@@ -145,25 +236,141 @@ impl Entry {
         entry
     }
 
-    fn open(self, ui: &AppWindow, state: &RefCell<State>) {
+    fn destination(self) -> Destination {
         match self {
-            Self::Settings | Self::About => {
-                reset_tool_list(ui);
-                apply_theme(ui, &state.borrow());
-                ui.invoke_navigation(if self == Self::About { 1 } else { 7 });
-            }
-            Self::Extract => ui.invoke_select_tool("recursive-extract".into()),
-            Self::Snap => ui.invoke_select_tool("snap-ocr".into()),
+            Self::Settings => Destination::Page(7),
+            Self::About => Destination::Page(1),
+            Self::Extract => Destination::Tool("recursive-extract"),
+            Self::Snap => Destination::Tool("snap-ocr"),
+        }
+    }
+
+    fn open(self, ui: &AppWindow, state: &RefCell<State>) {
+        let destination = self.destination();
+        if matches!(destination, Destination::Page(_)) {
+            reset_tool_list(ui);
+            apply_theme(ui, &state.borrow());
+        }
+        navigate(ui, destination);
+    }
+}
+
+fn show_startup_page(
+    ui: &AppWindow,
+    state: &RefCell<State>,
+    update_activation: Option<&str>,
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Entry {
+    ui.set_tool_count(i32::try_from(registry::tools().len()).unwrap_or(i32::MAX));
+    let entry = startup_entry(update_activation, args);
+    entry.open(ui, state);
+    entry
+}
+
+/// 只接受首个可用信号，后续重绘和最小化不重复发起服务。
+fn once_after_frame<F: FnOnce(&'static str)>(
+    start: F,
+    schedule: impl Fn(F, &'static str),
+) -> impl Fn(&'static str) {
+    let pending = Cell::new(Some(start));
+    move |endpoint| {
+        if let Some(start) = pending.take() {
+            schedule(start, endpoint);
         }
     }
 }
 
-/// 只接受首个可用信号，后续重绘和最小化不重复发起服务。
-fn once_after_frame(start: impl FnOnce(&'static str) + 'static) -> impl Fn(&'static str) {
-    let pending = Cell::new(Some(start));
-    move |endpoint| {
-        if let Some(start) = pending.take() {
-            slint::Timer::single_shot(Duration::ZERO, move || start(endpoint));
+fn first_frame_fallback(
+    event: &slint::winit_030::winit::event::WindowEvent,
+    redraw: &mut bool,
+) -> Option<&'static str> {
+    use slint::winit_030::winit::event::WindowEvent;
+    match event {
+        // Winit 的事件过滤器先于同步 draw 调用；等本次事件处理完成再交接。
+        WindowEvent::RedrawRequested if *redraw => {
+            *redraw = false;
+            Some("first_redraw_returned")
+        }
+        WindowEvent::Occluded(true) => Some("window_occluded"),
+        WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {
+            Some("window_minimized")
+        }
+        _ => None,
+    }
+}
+
+fn blocks_input_during_exit(event: &slint::winit_030::winit::event::WindowEvent) -> bool {
+    use slint::winit_030::winit::event::WindowEvent;
+    matches!(
+        event,
+        WindowEvent::KeyboardInput { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::Ime(_)
+            | WindowEvent::DroppedFile(_)
+    )
+}
+
+fn frame_window_event(
+    event: &slint::winit_030::winit::event::WindowEvent,
+    paused: bool,
+    redraw: &mut bool,
+    dispatch: impl FnOnce(&'static str),
+    drop_file: impl FnOnce(&std::path::Path),
+    refresh_theme: impl FnOnce(),
+) -> slint::winit_030::EventResult {
+    use slint::winit_030::{winit::event::WindowEvent, EventResult};
+    if paused && blocks_input_during_exit(event) {
+        return EventResult::PreventDefault;
+    }
+    if let Some(endpoint) = first_frame_fallback(event, redraw) {
+        dispatch(endpoint);
+    }
+    match event {
+        WindowEvent::DroppedFile(path) => drop_file(path),
+        WindowEvent::ThemeChanged(_) => refresh_theme(),
+        _ => {}
+    }
+    EventResult::Propagate
+}
+
+fn refresh_followed_theme(theme: i32, read: impl FnOnce() -> bool, apply: impl FnOnce(bool)) {
+    if theme == 0 {
+        apply(read());
+    }
+}
+
+fn rendered_frame(
+    state: slint::RenderingState,
+    #[cfg(feature = "perf-tracing")] startup: &StartupPerf,
+    dispatch: impl FnOnce(&'static str),
+) {
+    if matches!(state, slint::RenderingState::AfterRendering) {
+        #[cfg(feature = "perf-tracing")]
+        startup.finish("ok", "first_after_rendering");
+        dispatch("first_after_rendering");
+    }
+}
+
+fn start_deferred_services(
+    endpoint: &'static str,
+    #[cfg(feature = "perf-tracing")] startup: &StartupPerf,
+    start: impl FnOnce(),
+) {
+    #[cfg(feature = "perf-tracing")]
+    if endpoint != "first_after_rendering" {
+        startup.finish("ok", endpoint);
+    }
+    #[cfg(not(feature = "perf-tracing"))]
+    let _ = endpoint;
+    start();
+}
+
+fn when_clipboard_ready<T>(slot: &std::rc::Weak<std::cell::OnceCell<T>>, handle: impl FnOnce(&T)) {
+    if let Some(slot) = slot.upgrade() {
+        if let Some(controller) = slot.get() {
+            handle(controller);
         }
     }
 }
@@ -175,32 +382,35 @@ fn observe_first_frame(
     #[cfg(feature = "perf-tracing")] startup: &Rc<StartupPerf>,
     start: impl FnOnce() + 'static,
 ) {
-    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+    use slint::winit_030::WinitWindowAccessor;
 
-    let dispatch = Rc::new(once_after_frame({
-        #[cfg(feature = "perf-tracing")]
-        let perf = startup.clone();
-        move |endpoint| {
+    let dispatch = Rc::new(once_after_frame(
+        {
             #[cfg(feature = "perf-tracing")]
-            if endpoint != "first_after_rendering" {
-                perf.finish("ok", endpoint);
+            let perf = startup.clone();
+            move |endpoint| {
+                start_deferred_services(
+                    endpoint,
+                    #[cfg(feature = "perf-tracing")]
+                    &perf,
+                    start,
+                )
             }
-            #[cfg(not(feature = "perf-tracing"))]
-            let _ = endpoint;
-            start();
-        }
-    }));
+        },
+        |start, endpoint| slint::Timer::single_shot(Duration::ZERO, move || start(endpoint)),
+    ));
     #[cfg(feature = "perf-tracing")]
     let perf = startup.clone();
     let rendered = dispatch.clone();
     let supported = ui
         .window()
         .set_rendering_notifier(move |state, _| {
-            if matches!(state, slint::RenderingState::AfterRendering) {
+            rendered_frame(
+                state,
                 #[cfg(feature = "perf-tracing")]
-                perf.finish("ok", "first_after_rendering");
-                rendered("first_after_rendering");
-            }
+                &perf,
+                |endpoint| rendered(endpoint),
+            );
         })
         .is_ok();
     #[cfg(feature = "perf-tracing")]
@@ -209,46 +419,20 @@ fn observe_first_frame(
     let weak = ui.as_weak();
     let mut redraw = !supported;
     ui.window().on_winit_window_event(move |_, event| {
-        if super::exit_paused()
-            && matches!(
-                event,
-                WindowEvent::KeyboardInput { .. }
-                    | WindowEvent::MouseInput { .. }
-                    | WindowEvent::MouseWheel { .. }
-                    | WindowEvent::Touch(_)
-                    | WindowEvent::Ime(_)
-                    | WindowEvent::DroppedFile(_)
-            )
-        {
-            return EventResult::PreventDefault;
-        }
-        match event {
-            // Winit 的事件过滤器先于同步 draw 调用；等本次事件处理完成再交接。
-            WindowEvent::RedrawRequested if redraw => {
-                redraw = false;
-                dispatch("first_redraw_returned");
-            }
-            WindowEvent::Occluded(true) => dispatch("window_occluded"),
-            WindowEvent::DroppedFile(path) => {
-                if let Some(slot) = clipboard.upgrade() {
-                    if let Some(controller) = slot.get() {
-                        controller.drop_file(path);
-                    }
-                }
-            }
-            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {
-                dispatch("window_minimized");
-            }
-            WindowEvent::ThemeChanged(_) => {
+        frame_window_event(
+            event,
+            super::exit_paused(),
+            &mut redraw,
+            |endpoint| dispatch(endpoint),
+            |path| when_clipboard_ready(&clipboard, |controller| controller.drop_file(path)),
+            || {
                 if let Some(ui) = weak.upgrade() {
-                    if ui.get_theme() == 0 {
-                        ui.set_system_dark(system_dark());
-                    }
+                    refresh_followed_theme(ui.get_theme(), system_dark, |dark| {
+                        ui.set_system_dark(dark)
+                    });
                 }
-            }
-            _ => {}
-        }
-        EventResult::Propagate
+            },
+        )
     });
 }
 
@@ -294,11 +478,6 @@ pub(super) fn initial_state() -> State {
         convert_readiness_missed: false,
         convert_preflight_generation: 0,
         settings_generation: 0,
-        #[cfg(test)]
-        settings_download: None,
-        #[cfg(test)]
-        review_remediation: ReviewRemediationHooks::default(),
-        engine_overrides: None,
         plan_load: Arc::new(PlanLoadSync::default()),
         readiness_status_pending: Cell::new(false),
         idle_directory_generation: Cell::new(0),
@@ -324,10 +503,42 @@ pub(super) fn initial_state() -> State {
 }
 
 /// 首屏交接后恢复后台并迁移目录，再允许截图服务启动和自动预热。
-pub(super) fn spawn_startup_settings_load(
-    out: EventSender,
+fn spawn_startup_settings_load(
+    request: StartupRestore,
+    #[cfg(windows)] exit: (
+        impl FnOnce() -> Result<bool, String> + Send + 'static,
+        impl FnOnce() + Send + 'static,
+    ),
+    resume_background: impl FnOnce() -> Result<(), String> + Send + 'static,
+    migrate: impl FnOnce(&std::sync::atomic::AtomicBool, &mut dyn FnMut(String)) -> Result<(), String>
+        + Send
+        + 'static,
+    snapshot: impl FnOnce() -> Result<String, String> + Send + 'static,
+    publish: impl FnMut(Event) -> bool + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    spawn_startup_load(
+        request.generation,
+        move |progress| {
+            restore_startup_runtime(
+                request.resume,
+                #[cfg(windows)]
+                exit.0,
+                #[cfg(windows)]
+                exit.1,
+                resume_background,
+                || migrate(&request.cancel, progress),
+            )
+        },
+        snapshot,
+        publish,
+    )
+}
+
+fn spawn_startup_load(
     settings_generation: u64,
     restore_runtime: impl FnOnce(&mut dyn FnMut(String)) -> Result<(), String> + Send + 'static,
+    snapshot: impl FnOnce() -> Result<String, String> + Send + 'static,
+    publish: impl FnMut(Event) -> bool + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     #[cfg(feature = "perf-tracing")]
     let parent = tracing::Span::current();
@@ -336,115 +547,235 @@ pub(super) fn spawn_startup_settings_load(
         #[cfg(feature = "perf-tracing")]
         let _parent = parent.enter();
         jchtools_foundation::perf_span!("gui_startup_settings_load");
-        // S1-01：启动快照用独立前缀，界面侧不把它当设置操作终态（不清标志、
-        // 不消费 close_after），避免迟到快照在任务运行中提前退出或抹掉初始化状态。
-        let mut migration_status = None;
-        let migration = {
-            jchtools_foundation::perf_span!("gui_startup_runtime_migration");
-            restore_runtime(&mut |message| {
-                let _ = out.send(Event::Status(format!(
-                    "SETTINGS_PROGRESS|{settings_generation}|{message}"
-                )));
-                migration_status = Some(message);
-            })
-        };
-        // 只等迁移结束，不要求迁移或快照读取成功：托盘及截图复制不依赖 OCR。
-        let _ = out.send(Event::Notice("SETTINGS_MIGRATION_FINISHED".into()));
-        #[cfg(feature = "perf-tracing")]
-        let migration_ok = migration.is_ok();
-        let result = {
-            jchtools_foundation::perf_span!("gui_startup_settings_snapshot");
-            settings::startup_payload()
-        }
-        .and_then(|payload| {
-            let status = migration.err().or(migration_status);
-            if let Some(error) = status {
-                let mut value: serde_json::Value = serde_json::from_str(&payload)
-                    .map_err(|error| format!("无法读取设置状态：{error}"))?;
-                value["status"] = serde_json::Value::String(error);
-                return Ok(value.to_string());
-            }
-            Ok(payload)
-        });
-        #[cfg(feature = "perf-tracing")]
-        tracing::info!(
-            target: "perf",
-            event = "gui_startup_settings_checked",
-            generation = settings_generation,
-            migration_ok,
-            snapshot_ok = result.is_ok(),
-        );
-        let event = match result {
-            Ok(payload) => {
-                Event::Notice(format!("SETTINGS_LOADED|{settings_generation}|{payload}"))
-            }
-            Err(error) => Event::Error(format!("SETTINGS_LOAD_ERR|{settings_generation}|{error}")),
-        };
-        let delivered = out.send(event);
-        #[cfg(feature = "perf-tracing")]
-        tracing::info!(
-            target: "perf",
-            event = "gui_startup_settings_delivered",
-            generation = settings_generation,
-            delivered = delivered.is_ok(),
-        );
-        let _ = delivered;
+        load_startup_settings(settings_generation, restore_runtime, snapshot, publish);
     })
 }
 
-pub(super) fn run_gui(
-    hook: impl FnOnce(&AppWindow) + 'static,
-    overrides: Option<EngineTestOverrides>,
-    diagnostic: Option<std::rc::Weak<jchtools_foundation::logging::GuiGuard>>,
-    #[cfg(windows)] activation: Option<jchtools_foundation::app_exit::ControlListener>,
-    #[cfg(feature = "perf-tracing")] startup: &Rc<StartupPerf>,
-) -> Result<()> {
+fn load_startup_settings(
+    settings_generation: u64,
+    restore_runtime: impl FnOnce(&mut dyn FnMut(String)) -> Result<(), String>,
+    snapshot: impl FnOnce() -> Result<String, String>,
+    mut publish: impl FnMut(Event) -> bool,
+) {
+    // S1-01：启动快照用独立前缀，界面侧不把它当设置操作终态（不清标志、
+    // 不消费 close_after），避免迟到快照在任务运行中提前退出或抹掉初始化状态。
+    let mut migration_status = None;
+    let migration = {
+        jchtools_foundation::perf_span!("gui_startup_runtime_migration");
+        restore_runtime(&mut |message| {
+            publish(Event::Status(format!(
+                "SETTINGS_PROGRESS|{settings_generation}|{message}"
+            )));
+            migration_status = Some(message);
+        })
+    };
+    // 只等迁移结束，不要求迁移或快照读取成功：托盘及截图复制不依赖 OCR。
+    publish(Event::Notice("SETTINGS_MIGRATION_FINISHED".into()));
+    #[cfg(feature = "perf-tracing")]
+    let migration_ok = migration.is_ok();
+    let result = {
+        jchtools_foundation::perf_span!("gui_startup_settings_snapshot");
+        snapshot()
+    }
+    .and_then(|payload| {
+        let status = migration.err().or(migration_status);
+        if let Some(error) = status {
+            let mut value: serde_json::Value = serde_json::from_str(&payload)
+                .map_err(|error| format!("无法读取设置状态：{error}"))?;
+            value["status"] = serde_json::Value::String(error);
+            return Ok(value.to_string());
+        }
+        Ok(payload)
+    });
+    #[cfg(feature = "perf-tracing")]
+    tracing::info!(
+        target: "perf",
+        event = "gui_startup_settings_checked",
+        generation = settings_generation,
+        migration_ok,
+        snapshot_ok = result.is_ok(),
+    );
+    let event = match result {
+        Ok(payload) => Event::Notice(format!("SETTINGS_LOADED|{settings_generation}|{payload}")),
+        Err(error) => Event::Error(format!("SETTINGS_LOAD_ERR|{settings_generation}|{error}")),
+    };
+    let delivered = publish(event);
+    #[cfg(feature = "perf-tracing")]
+    tracing::info!(
+        target: "perf",
+        event = "gui_startup_settings_delivered",
+        generation = settings_generation,
+        delivered,
+    );
+    let _ = delivered;
+}
+
+fn restore_startup_runtime(
+    resume: bool,
+    #[cfg(windows)] register_exit: impl FnOnce() -> Result<bool, String>,
+    #[cfg(windows)] quit: impl FnOnce(),
+    resume_background: impl FnOnce() -> Result<(), String>,
+    migrate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    match register_exit() {
+        Ok(true) => (),
+        Ok(false) => {
+            quit();
+            return Err("工具箱正在退出".into());
+        }
+        Err(error) => tracing::warn!(%error, "托盘退出通道不可用，主界面仍可独立使用"),
+    }
+    if resume {
+        resume_background()?;
+    }
+    migrate()
+}
+
+fn prepare_first_frame<T>(
+    window: &slint::Weak<AppWindow>,
+    session: &std::rc::Weak<T>,
+    stopping: impl FnOnce() -> bool,
+    entry: Entry,
+    start_diagnostics: impl FnOnce(),
+    normal_window: impl FnOnce(&AppWindow) -> bool,
+    center: impl FnOnce(&AppWindow),
+) -> Option<(AppWindow, Rc<T>, bool)> {
+    let ui = window.upgrade()?;
+    let session = session.upgrade()?;
+    if stopping() {
+        return None;
+    }
+    start_diagnostics();
+    // 初次映射后 Windows 可能重置窗口位置；最小化和最大化时不应重定位。
+    if normal_window(&ui) {
+        center(&ui);
+    }
+    // 关于页必须可独立打开，不为检查或安装更新拉起常驻 OCR。
+    Some((ui, session, entry != Entry::About))
+}
+
+type StartupWorker = RefCell<Option<std::thread::JoinHandle<()>>>;
+
+struct FirstFrameServices<C, O> {
+    // 窗口与观察者均持有剪贴板槽；窗口关闭时统一释放。
+    clipboard: Rc<std::cell::OnceCell<C>>,
+    observers: std::cell::OnceCell<O>,
+    startup_worker: Rc<StartupWorker>,
+    migration_cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct FirstFrameContext<'a> {
+    ui: &'a AppWindow,
+    state: &'a Rc<RefCell<State>>,
+    out: &'a EventSender,
+    resume: bool,
+}
+
+struct StartupRestore {
+    generation: u64,
+    resume: bool,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<C, O> FirstFrameServices<C, O> {
+    fn new() -> Self {
+        Self {
+            clipboard: Rc::new(std::cell::OnceCell::new()),
+            observers: std::cell::OnceCell::new(),
+            startup_worker: Rc::new(RefCell::new(None)),
+            migration_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn start(
+        &self,
+        frame: FirstFrameContext<'_>,
+        connect_clipboard: impl FnOnce() -> C,
+        resume_snap: impl FnOnce(),
+        open_observers: impl FnOnce(&Self) -> O,
+        enable_update: impl FnOnce(&C),
+        restore: impl FnOnce(StartupRestore) -> std::thread::JoinHandle<()>,
+    ) {
+        let clipboard = self.clipboard.get_or_init(connect_clipboard);
+        if frame.resume {
+            resume_snap();
+        }
+        self.observers.get_or_init(|| open_observers(self));
+        enable_update(clipboard);
+        // 更新通知可能在启用页面时就交接；读取此刻最新设置代际，不携带首帧前的旧代际。
+        let generation = frame.state.borrow().settings_generation;
+        *self.startup_worker.borrow_mut() = Some(restore(StartupRestore {
+            generation,
+            resume: frame.resume,
+            cancel: Arc::clone(&self.migration_cancel),
+        }));
+        settings::page_changed(frame.ui, frame.state, frame.out);
+    }
+}
+
+fn choose_tool_directory(
+    tool: Tool,
+    entered: &std::path::Path,
+    exists: impl FnOnce(&std::path::Path) -> bool,
+    select: impl FnOnce(&str, Option<&std::path::Path>) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    // 两个工具页共用此回调：标题不得把「整理」文案带到解压页。
+    let title = if tool == Tool::Extract {
+        "选择需要解压的目录"
+    } else {
+        "选择需要整理的目录"
+    };
+    // 已经输入过目录时从这里开始，省掉用户重新导航一遍。
+    let start = exists(entered).then_some(entered);
+    super::logged_file_dialog("选择工具目录", start, || select(title, start))
+}
+
+fn initialize_session<W>(
+    create_window: impl FnOnce() -> Result<W>,
+    state_root: impl FnOnce() -> Result<PathBuf, String>,
+    #[cfg(feature = "perf-tracing")] startup: &StartupPerf,
+) -> Result<(W, Result<PathBuf, String>, Rc<RefCell<State>>)> {
     let ui = {
         jchtools_foundation::perf_span!("gui_window_create");
-        AppWindow::new()?
+        create_window()?
     };
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_initial_state");
-    let isolated_test = overrides.is_some();
-    let theme_root = overrides
-        .as_ref()
-        .map_or_else(super::xberg_settings::state_dir, |options| {
-            Ok(options.state_dir.clone())
-        });
+    let theme_root = state_root();
     let state = Rc::new(RefCell::new(State {
-        engine_overrides: overrides,
         asset_checks: settings::AssetChecks::startup_pending(),
         ..initial_state()
     }));
-    let (channel, receiver) = control::event_channel();
-    let out = EventSender::new(channel);
-    #[cfg(feature = "perf-tracing")]
-    startup.stage.set("gui_callback_wiring");
-    #[cfg(feature = "perf-tracing")]
-    let callback_wiring = tracing::info_span!(target: "perf", "gui_callback_wiring").entered();
+    Ok((ui, theme_root, state))
+}
+
+fn pick_native_tool_directory(tool: Tool, entered: &std::path::Path) -> Option<PathBuf> {
+    choose_tool_directory(tool, entered, std::path::Path::is_dir, |title, start| {
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        if let Some(start) = start {
+            dialog = dialog.set_directory(start);
+        }
+        dialog.pick_folder()
+    })
+}
+
+fn prepare_startup_pages(
+    ui: &AppWindow,
+    state: &Rc<RefCell<State>>,
+    out: &EventSender,
+    theme_root: Result<PathBuf, String>,
+    pick_directory: impl Fn(Tool, &std::path::Path) -> Option<PathBuf> + 'static,
+) {
     {
         let weak = ui.as_weak();
         let state = state.clone();
         let out = out.clone();
         ui.on_choose_directory(move || {
             if let Some(ui) = weak.upgrade() {
-                // 两个工具页共用此回调：标题按当前工具区分，不得把「整理」文案带到解压页。
-                let mut dialog =
-                    rfd::FileDialog::new().set_title(if state.borrow().tool == Tool::Extract {
-                        "选择需要解压的目录"
-                    } else {
-                        "选择需要整理的目录"
-                    });
-                // 已经输入过目录时从这里开始，省掉用户重新导航一遍。
                 let entered = PathBuf::from(ui.get_directory().as_str());
-                if entered.is_dir() {
-                    dialog = dialog.set_directory(&entered);
-                }
-                if let Some(path) = super::logged_file_dialog(
-                    "选择工具目录",
-                    entered.is_dir().then_some(entered.as_path()),
-                    || dialog.pick_folder(),
-                ) {
+                let tool = state.borrow().tool;
+                if let Some(path) = pick_directory(tool, &entered) {
                     ui.set_directory(path.display().to_string().into());
                     // 立即撤销旧执行权，再由后台快照恢复仍匹配的计划。
                     sync_ready_after_directory(&ui, &state.borrow(), &out);
@@ -452,13 +783,40 @@ pub(super) fn run_gui(
             }
         });
     }
-    wire_sync(&ui, &state, &out);
-    super::theme::wire(&ui, &state, theme_root.clone());
-    wire_md_git(&ui, &state, &out);
-    wire_markdown_converter(&ui, &state, &out);
-    wire_snap_ocr(&ui, &state);
-    wire_settings(&ui, &state, &out);
-    wire_codeagent(&ui, &state);
+    wire_sync(ui, state, out);
+    super::theme::wire(ui, state, theme_root);
+    wire_md_git(ui, state, out);
+    wire_markdown_converter(ui, state, out);
+    wire_snap_ocr(ui, state);
+    wire_settings(ui, state, out);
+    wire_codeagent(ui, state);
+}
+
+pub(super) fn run_gui(
+    hook: impl FnOnce(&AppWindow) + 'static,
+    diagnostic: Option<std::rc::Weak<jchtools_foundation::logging::GuiGuard>>,
+    #[cfg(windows)] activation: Option<jchtools_foundation::app_exit::ControlListener>,
+    #[cfg(feature = "perf-tracing")] startup: &Rc<StartupPerf>,
+) -> Result<()> {
+    let (ui, theme_root, state) = initialize_session(
+        || AppWindow::new().map_err(anyhow::Error::from),
+        super::xberg_settings::state_dir,
+        #[cfg(feature = "perf-tracing")]
+        startup,
+    )?;
+    let (channel, receiver) = control::event_channel();
+    let out = EventSender::new(channel);
+    #[cfg(feature = "perf-tracing")]
+    startup.stage.set("gui_callback_wiring");
+    #[cfg(feature = "perf-tracing")]
+    let callback_wiring = tracing::info_span!(target: "perf", "gui_callback_wiring").entered();
+    prepare_startup_pages(
+        &ui,
+        &state,
+        &out,
+        theme_root.clone(),
+        pick_native_tool_directory,
+    );
     let meeting = super::meeting::wire(&ui);
     wire_task_lifecycle(&ui, &state, &out);
     #[cfg(feature = "perf-tracing")]
@@ -467,14 +825,12 @@ pub(super) fn run_gui(
     startup.stage.set("gui_page_data");
     let entry = {
         jchtools_foundation::perf_span!("gui_page_data");
-        ui.set_tool_count(i32::try_from(registry::tools().len()).unwrap_or(i32::MAX));
-        let entry = if jchtools_assets::app_update::activation().is_some() {
-            Entry::About
-        } else {
-            Entry::from_args(std::env::args_os().skip(1))
-        };
-        entry.open(&ui, &state);
-        entry
+        show_startup_page(
+            &ui,
+            &state,
+            jchtools_assets::app_update::activation(),
+            std::env::args_os().skip(1),
+        )
     };
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_event_pump_setup");
@@ -487,46 +843,43 @@ pub(super) fn run_gui(
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_render_observer");
     // 持有页面观察对象到事件循环结束。回调仅持有弱窗口，关窗后不能复活它。
-    let observers = Rc::new(std::cell::OnceCell::new());
-    let target = Rc::downgrade(&observers);
+    let services = Rc::new(FirstFrameServices::new());
+    let target = Rc::downgrade(&services);
     let exit_state = Rc::clone(&state);
     let weak = ui.as_weak();
-    let clipboard = Rc::new(std::cell::OnceCell::new());
-    let clipboard_target = Rc::downgrade(&clipboard);
-    let startup_worker = Rc::new(RefCell::new(None));
-    let startup_worker_target = Rc::clone(&startup_worker);
-    let migration_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let migration_cancel_target = Arc::clone(&migration_cancel);
     #[cfg(windows)]
     let exit_meeting = Rc::clone(&meeting);
     observe_first_frame(
         &ui,
-        Rc::downgrade(&clipboard),
+        Rc::downgrade(&services.clipboard),
         #[cfg(feature = "perf-tracing")]
         startup,
         move || {
-            let (Some(ui), Some(target)) = (weak.upgrade(), target.upgrade()) else {
+            let Some((ui, services, resume)) = prepare_first_frame(
+                &weak,
+                &target,
+                super::exit_stopping,
+                entry,
+                || {
+                    if let Some(log) = diagnostic.and_then(|log| log.upgrade()) {
+                        log.start();
+                    }
+                },
+                |ui| !ui.window().is_minimized() && !ui.window().is_maximized(),
+                |ui| center_window(ui.window()),
+            ) else {
                 return;
             };
-            if super::exit_stopping() {
-                return;
-            }
-            if let Some(log) = diagnostic.and_then(|log| log.upgrade()) {
-                log.start();
-            }
-            // 初次映射后 Windows 可能重置窗口位置，仅在实际偏移时纠正。
-            if !ui.window().is_minimized() && !ui.window().is_maximized() {
-                center_window(ui.window());
-            }
-            let Some(slot) = clipboard_target.upgrade() else {
-                return;
-            };
-            let controller = slot.get_or_init(|| super::cross_clipboard::wire(&ui, theme_root));
-            if !isolated_test {
-                if entry != Entry::About {
-                    super::ensure_snap_supervisor(&state);
-                }
-                target.get_or_init(|| {
+            services.start(
+                FirstFrameContext {
+                    ui: &ui,
+                    state: &state,
+                    out: &out,
+                    resume,
+                },
+                || super::cross_clipboard::wire(&ui, theme_root),
+                || super::ensure_snap_supervisor(&state),
+                |_services| {
                     (
                         wire_scheduled_tasks(&ui),
                         wire_system_pressure(&ui),
@@ -539,76 +892,105 @@ pub(super) fn run_gui(
                         super::app_exit::install(
                             &ui,
                             &state,
-                            &slot,
+                            &_services.clipboard,
                             &exit_meeting,
-                            startup_worker,
-                            migration_cancel,
+                            Rc::clone(&_services.startup_worker),
+                            Arc::clone(&_services.migration_cancel),
                         ),
                     )
-                });
-                dispatch_center_check(jchtools_codeagent::sharing::start_center_if_local);
-                super::update::wire(&ui, &state, Rc::downgrade(controller));
-            }
-            let resume = entry != Entry::About;
-            *startup_worker_target.borrow_mut() = Some(spawn_startup_settings_load(
-                out.clone(),
-                state.borrow().settings_generation,
-                move |progress| {
-                    #[cfg(windows)]
-                    if !isolated_test {
-                        match super::app_exit::start_listener() {
-                            Ok(true) => (),
-                            Ok(false) => {
-                                let _ = slint::quit_event_loop();
-                                return Err("工具箱正在退出".into());
-                            }
-                            Err(error) => {
-                                tracing::warn!(%error, "托盘退出通道不可用，主界面仍可独立使用")
-                            }
-                        }
-                    }
-                    if resume {
-                        jchtools_xberg::xberg_runtime::resume_background()?;
-                    }
-                    markdown_assets::migrate_bundled_runtime(&migration_cancel_target, progress)
-                        .map(|_| ())
                 },
-            ));
-            settings::page_changed(&ui, &state, &out);
+                |clipboard| {
+                    dispatch_center_check(jchtools_codeagent::sharing::start_center_if_local);
+                    super::update::wire(&ui, &state, Rc::downgrade(clipboard));
+                },
+                |request| {
+                    let output = out.clone();
+                    spawn_startup_settings_load(
+                        request,
+                        #[cfg(windows)]
+                        (super::app_exit::start_listener, || {
+                            let _ = slint::quit_event_loop();
+                        }),
+                        jchtools_xberg::xberg_runtime::resume_background,
+                        |cancel, progress| {
+                            markdown_assets::migrate_bundled_runtime(cancel, progress).map(drop)
+                        },
+                        settings::startup_payload,
+                        move |event| output.send(event).is_ok(),
+                    )
+                },
+            );
         },
     );
+    reveal_window(
+        || ui.show().map_err(anyhow::Error::from),
+        || {
+            #[cfg(windows)]
+            if let Some(listener) = activation {
+                wire_activation(&ui, listener).map_err(anyhow::Error::msg)?;
+            }
+            Ok(())
+        },
+        || center_window(ui.window()),
+        #[cfg(feature = "perf-tracing")]
+        startup,
+    )?;
+    drive_event_loop(
+        move || driver.run(),
+        || hook(&ui),
+        || slint::run_event_loop().map_err(anyhow::Error::from),
+        || {
+            // CS-20：先收回测试客户端，再等待独立后台交接，避免关窗后继续消耗额度。
+            exit_state.borrow_mut().codeagent_sharing.shutdown_trial();
+            drop(meeting);
+            drop(services);
+        },
+        #[cfg(feature = "perf-tracing")]
+        startup,
+    )
+}
+
+fn reveal_window(
+    show: impl FnOnce() -> Result<()>,
+    accept_activations: impl FnOnce() -> Result<()>,
+    center: impl FnOnce(),
+    #[cfg(feature = "perf-tracing")] startup: &StartupPerf,
+) -> Result<()> {
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_window_show");
     {
         jchtools_foundation::perf_span!("gui_window_show");
-        ui.show()?;
+        show()?;
     }
     // 实例归属不依赖绘制通知；未绘制或不产生原生绘制事件时也必须能转发唤起。
-    #[cfg(windows)]
-    if let Some(listener) = activation {
-        wire_activation(&ui, listener).map_err(anyhow::Error::msg)?;
-    }
+    accept_activations()?;
     {
         jchtools_foundation::perf_span!("gui_window_center");
-        center_window(ui.window());
+        center();
     }
+    Ok(())
+}
+
+fn drive_event_loop(
+    drain: impl Fn() + 'static,
+    hook: impl FnOnce(),
+    run: impl FnOnce() -> Result<()>,
+    close: impl FnOnce(),
+    #[cfg(feature = "perf-tracing")] startup: &StartupPerf,
+) -> Result<()> {
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("gui_pre_loop_hook");
     EVENT_LOOP_DRAIN.with(|slot| {
-        *slot.borrow_mut() = Some(Rc::new(move || driver.run()));
+        *slot.borrow_mut() = Some(Rc::new(drain));
     });
     {
         jchtools_foundation::perf_span!("gui_pre_loop_hook");
-        hook(&ui);
+        hook();
     }
     #[cfg(feature = "perf-tracing")]
     startup.stage.set("event_loop_exit_before_ready");
-    let loop_result = slint::run_event_loop();
-    // CS-20：先收回测试客户端，再等待独立后台交接，避免关窗后继续消耗额度。
-    exit_state.borrow_mut().codeagent_sharing.shutdown_trial();
-    drop(meeting);
-    drop(clipboard);
-    drop(observers);
+    let loop_result = run();
+    close();
     // 退出后清掉唤醒钩子：它持有本次运行的 State 与事件通道，留着会跨运行泄漏。
     EVENT_LOOP_DRAIN.with(|slot| {
         let _ = slot.borrow_mut().take();
@@ -622,8 +1004,7 @@ pub(super) fn run_gui(
             .unwrap_or_default(),
         "图形界面退出"
     );
-    loop_result?;
-    Ok(())
+    loop_result
 }
 
 fn dispatch_center_check(check: impl FnOnce() + Send + 'static) {
@@ -635,91 +1016,972 @@ fn dispatch_center_check(check: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// H-09：首屏不能依赖异步配置完成，直达设置时也不应先进入截图或解压。
-#[test]
-fn startup_entries_work_before_settings_arrive() {
-    use slint::Model;
-    for (args, screen, id) in [
-        (vec![], 2, "recursive-extract"),
-        (vec!["--snap-ocr-settings"], 6, "snap-ocr"),
-        (vec!["--settings"], 7, ""),
-        (vec!["--settings", "--snap-ocr-settings"], 7, ""),
-        (vec!["--update-about"], 1, ""),
-        (vec!["--update-about", "0.4.0"], 2, "recursive-extract"),
-    ] {
-        super::gui_tests::with_gui(move |app| {
-            app.state.borrow_mut().asset_checks = settings::AssetChecks::startup_pending();
-            let ui = &app.ui;
-            Entry::from_args(args.into_iter().map(Into::into)).open(ui, &app.state);
-            assert_eq!(ui.get_screen(), screen);
-            assert_eq!(ui.get_active_tool_id(), id);
-            assert_eq!(ui.get_tools().row_count(), registry::tools().len());
-            assert_eq!(ui.get_theme(), 1);
-            assert!(app.state.borrow().snap_commands.is_none());
-            assert!(!ui.get_settings_loaded());
-            ui.invoke_select_tool("recursive-extract".into());
-            assert_eq!(ui.get_rules().row_count(), 0);
-            ui.invoke_toggle_advanced(true);
-            assert!(ui.get_rules().iter().any(|rule| rule.key == "max_depth"));
-            ui.invoke_select_tool("directory-organizer".into());
-            assert!(ui
-                .get_rules()
-                .iter()
-                .any(|rule| rule.key == "dedup_same_name"));
-        })
-        .unwrap();
-    }
-}
-
-/// H-09：不在绘制栈内启动；重复通知只交接一次，未显示就退出不留任务。
-#[test]
-fn startup_handoff_runs_once_outside_paint() {
-    super::gui_tests::with_gui(|_| {
-        for signal in [
-            "first_after_rendering",
-            "first_redraw_returned",
-            "window_minimized",
-            "window_occluded",
-        ] {
-            let calls = Rc::new(RefCell::new(Vec::new()));
-            let observed = calls.clone();
-            let ready = once_after_frame(move |endpoint| observed.borrow_mut().push(endpoint));
-            ready(signal);
-            ready("first_after_rendering");
-            assert!(calls.borrow().is_empty());
-            slint::platform::update_timers_and_animations();
-            ready("window_minimized");
-            slint::platform::update_timers_and_animations();
-            assert_eq!(*calls.borrow(), [signal]);
-        }
-        drop(once_after_frame(|_| panic!("未显示窗口不得触发后台")));
-        slint::platform::update_timers_and_animations();
-    })
-    .unwrap();
-}
-
-/// CS-10：把实际启动检查阻塞在可控屏障上，主窗口仍能处理工具切换。
 #[cfg(test)]
-#[test]
-fn codeagent_startup_check_does_not_block_navigation() {
-    super::gui_tests::with_gui(|app| {
-        let (started, checking) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        let (finish, finished) = mpsc::channel();
-        let timeout = Duration::from_secs(3);
-        dispatch_center_check(move || {
-            started.send(()).unwrap();
-            finish.send(wait.recv_timeout(timeout).is_ok()).unwrap();
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_native_window_creation_never_loads_account_settings_and_new_sessions_start_pending() {
+        #[cfg(feature = "perf-tracing")]
+        let startup = StartupPerf::new(Instant::now(), tracing::Span::none());
+        let result = initialize_session(
+            || -> Result<()> { anyhow::bail!("渲染环境不可用") },
+            || panic!("无法创建窗口，不定位账号状态目录"),
+            #[cfg(feature = "perf-tracing")]
+            &startup,
+        );
+        assert!(matches!(result, Err(error) if error.to_string() == "渲染环境不可用"));
+        #[cfg(feature = "perf-tracing")]
+        assert_eq!(startup.stage.get(), "gui_window_create");
+        let (_, _, first) = initialize_session(
+            || Ok(()),
+            || Ok(PathBuf::from("memory")),
+            #[cfg(feature = "perf-tracing")]
+            &startup,
+        )
+        .unwrap();
+        first
+            .borrow_mut()
+            .invalid_rule_inputs
+            .insert("容量".into(), "-1".into());
+        first.borrow_mut().asset_checks = settings::AssetChecks::default();
+        let (_, root, second) = initialize_session(
+            || Ok(()),
+            || Err("用户设置目录不可用".into()),
+            #[cfg(feature = "perf-tracing")]
+            &startup,
+        )
+        .unwrap();
+        assert_eq!(
+            root.unwrap_err(),
+            "用户设置目录不可用",
+            "主题不可读不能阻止启动主界面"
+        );
+        let current = second.borrow();
+        assert!(current.asset_checks.restoring() && current.asset_checks.migration_pending());
+        assert!(
+            current.invalid_rule_inputs.is_empty(),
+            "不能沿用上个会话的非法编辑草稿"
+        );
+    }
+
+    #[test]
+    fn starting_pages_restore_the_catalog_and_open_the_requested_view_without_enabling_assets() {
+        use slint::Model as _;
+        let ui = super::super::model_fixture::model();
+        let (output, _input) = control::event_channel();
+        let output = EventSender::new(output);
+        let state = Rc::new(RefCell::new(State {
+            asset_checks: settings::AssetChecks::startup_pending(),
+            ..initial_state()
+        }));
+        state.borrow_mut().config.theme = "dark".into();
+        prepare_startup_pages(
+            &ui,
+            &state,
+            &output,
+            Err("测试没有用户目录".into()),
+            |_, _| panic!("打开页面不应弹出系统目录选择器"),
+        );
+        let args = || [std::ffi::OsString::from("--snap-ocr-settings")].into_iter();
+        show_startup_page(&ui, &state, None, std::iter::empty());
+        assert_eq!(ui.get_active_tool_id().as_str(), "recursive-extract");
+        assert!(ui.get_status().contains("需要解压的目录"));
+        ui.invoke_search_tools("不存在的工具关键字".into());
+        assert_eq!(ui.get_tools().row_count(), 0);
+        ui.set_tool_search("用户留下的搜索词".into());
+        ui.set_active_tool_id("directory-organizer".into());
+        ui.set_error_text("旧工具的错误".into());
+
+        assert_eq!(
+            show_startup_page(&ui, &state, Some("3.4"), args()),
+            Entry::About
+        );
+        assert_eq!(ui.get_screen(), 1, "已验证的更新通知优先于工具参数");
+        assert!(ui.get_active_tool_id().is_empty() && ui.get_tool_search().is_empty());
+        assert!(ui.get_error_text().is_empty());
+        assert!(ui
+            .get_tools()
+            .iter()
+            .any(|row| row.id.as_str() == "snap-ocr"));
+        assert_eq!(ui.get_theme(), 2);
+
+        assert_eq!(show_startup_page(&ui, &state, None, args()), Entry::Snap);
+        assert_eq!(ui.get_active_tool_id().as_str(), "snap-ocr");
+        assert!(ui.get_status().contains("配置热键"));
+        assert!(!ui.get_snap_initializing() && state.borrow().snap_commands.is_none());
+        assert!(state.borrow().asset_checks.restoring());
+
+        show_startup_page(&ui, &state, None, ["--settings".into()].into_iter());
+        assert_eq!(ui.get_screen(), 7);
+        assert!(ui.get_active_tool_id().is_empty());
+        assert!(
+            !ui.get_settings_loaded(),
+            "设置快照尚未返回，不得展示已加载"
+        );
+    }
+
+    #[test]
+    fn first_frame_keeps_live_services_and_settings_cancellation_in_the_same_session() {
+        use std::sync::atomic::Ordering;
+        let ui = super::super::model_fixture::model();
+        ui.set_screen(1);
+        let state = Rc::new(RefCell::new(State {
+            asset_checks: settings::AssetChecks::startup_pending(),
+            ..initial_state()
+        }));
+        let (output, input) = control::event_channel();
+        let out = EventSender::new(output);
+        let owner = Rc::new(FirstFrameServices::new());
+        let target = Rc::downgrade(&owner);
+        let slot = Rc::downgrade(&owner.clipboard);
+        let window = ui.as_weak();
+        when_clipboard_ready(&slot, |_: &RefCell<Vec<PathBuf>>| {
+            panic!("首帧未交接时不得处理文件")
         });
-        checking.recv_timeout(timeout).unwrap();
-        app.ui.invoke_select_tool("recursive-extract".into());
-        assert_eq!(app.ui.get_active_tool_id(), "recursive-extract");
-        assert!(matches!(
-            finished.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-        release.send(()).unwrap();
-        assert!(finished.recv_timeout(timeout).unwrap());
-    })
-    .unwrap();
+        let (window_model, services, resume) = prepare_first_frame(
+            &window,
+            &target,
+            || false,
+            Entry::About,
+            || {},
+            |_| true,
+            |_| {},
+        )
+        .unwrap();
+        let (continue_tx, continue_rx) = mpsc::channel();
+        let worker_out = out.clone();
+        services.start(
+            FirstFrameContext {
+                ui: &window_model,
+                state: &state,
+                out: &out,
+                resume,
+            },
+            || RefCell::new(Vec::new()),
+            || panic!("关于页不应启动截图后台"),
+            |services| Rc::clone(&services.clipboard),
+            |_| state.borrow_mut().settings_generation = 9,
+            |request| {
+                spawn_startup_settings_load(
+                    request,
+                    #[cfg(windows)]
+                    (|| Ok(true), || panic!("关于页未发起退出")),
+                    || panic!("关于页不能恢复运行引擎"),
+                    move |cancel, progress| {
+                        progress("正在准备运行目录".into());
+                        continue_rx
+                            .recv_timeout(Duration::from_secs(3))
+                            .map_err(|e| e.to_string())?;
+                        if cancel.load(Ordering::Acquire) {
+                            return Err("运行目录迁移已取消".into());
+                        }
+                        Ok(())
+                    },
+                    || Ok(r#"{"theme":"dark"}"#.into()),
+                    move |event| worker_out.send_with_wake(event, || {}).is_ok(),
+                )
+            },
+        );
+        assert!(
+            matches!(input.recv_timeout(Duration::from_secs(3)), Ok(Event::Status(text)) if text == "SETTINGS_PROGRESS|9|正在准备运行目录")
+        );
+        when_clipboard_ready(&slot, |files| {
+            files.borrow_mut().push("筛选结果.zip".into())
+        });
+        assert_eq!(
+            services.clipboard.get().unwrap().borrow().as_slice(),
+            [PathBuf::from("筛选结果.zip")],
+        );
+        services.migration_cancel.store(true, Ordering::Release);
+        continue_tx.send(()).unwrap();
+        assert!(
+            matches!(input.recv_timeout(Duration::from_secs(3)), Ok(Event::Notice(text)) if text == "SETTINGS_MIGRATION_FINISHED")
+        );
+        let Event::Notice(result) = input.recv_timeout(Duration::from_secs(3)).unwrap() else {
+            panic!("迁移取消后仍须发布设置快照")
+        };
+        let snapshot: serde_json::Value =
+            serde_json::from_str(result.strip_prefix("SETTINGS_LOADED|9|").unwrap()).unwrap();
+        assert_eq!(
+            snapshot,
+            serde_json::json!({"theme":"dark","status":"运行目录迁移已取消"})
+        );
+        services
+            .startup_worker
+            .borrow_mut()
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        drop(owner);
+        drop(services);
+        assert!(target.upgrade().is_none());
+        when_clipboard_ready(&slot, |_| panic!("已关闭的会话不得接收拖放"));
+    }
+
+    #[test]
+    fn renderer_starts_services_after_render_stack_returns_and_never_twice() {
+        use slint::RenderingState;
+        #[cfg(feature = "perf-tracing")]
+        let startup = StartupPerf::new(Instant::now(), tracing::Span::none());
+        let started = Cell::new(0);
+        let pending = RefCell::new(None);
+        let dispatch = once_after_frame(
+            |endpoint| {
+                start_deferred_services(
+                    endpoint,
+                    #[cfg(feature = "perf-tracing")]
+                    &startup,
+                    || started.set(started.get() + 1),
+                )
+            },
+            |start, endpoint| *pending.borrow_mut() = Some((start, endpoint)),
+        );
+
+        let (_, log) = super::super::tests::record_gui_logs(|| {
+            rendered_frame(
+                RenderingState::BeforeRendering,
+                #[cfg(feature = "perf-tracing")]
+                &startup,
+                |endpoint| dispatch(endpoint),
+            );
+            assert!(pending.borrow().is_none(), "渲染尚未开始时不得移交后台任务");
+            rendered_frame(
+                RenderingState::AfterRendering,
+                #[cfg(feature = "perf-tracing")]
+                &startup,
+                |endpoint| dispatch(endpoint),
+            );
+            dispatch("window_occluded");
+            assert_eq!(started.get(), 0, "绘制栈内不得启动后台任务");
+            let (start, endpoint) = pending.borrow_mut().take().unwrap();
+            start(endpoint);
+            assert_eq!(started.get(), 1);
+            dispatch("window_minimized");
+            assert!(pending.borrow().is_none());
+        });
+        #[cfg(feature = "perf-tracing")]
+        {
+            let finishes: Vec<_> = log
+                .iter()
+                .filter(|event| {
+                    event
+                        .fields
+                        .get("event")
+                        .is_some_and(|name| name == "gui_startup_finished")
+                })
+                .collect();
+            assert_eq!(finishes.len(), 1);
+            assert_eq!(finishes[0].fields["endpoint"], "first_after_rendering");
+            assert_eq!(finishes[0].fields["outcome"], "ok");
+        }
+        #[cfg(not(feature = "perf-tracing"))]
+        let _ = log;
+    }
+
+    #[test]
+    #[cfg(feature = "perf-tracing")]
+    fn the_fallback_frame_is_reported_after_the_event_stack_returns() {
+        use slint::winit_030::winit::event::WindowEvent;
+        let startup = StartupPerf::new(Instant::now(), tracing::Span::none());
+        let action = Cell::new(false);
+        let mut redraw = true;
+        let endpoint = first_frame_fallback(&WindowEvent::RedrawRequested, &mut redraw).unwrap();
+        let (_, log) = super::super::tests::record_gui_logs(|| {
+            start_deferred_services(endpoint, &startup, || action.set(true));
+            rendered_frame(slint::RenderingState::AfterRendering, &startup, |_| {});
+        });
+        assert!(action.get());
+        let finishes: Vec<_> = log
+            .iter()
+            .filter(|event| {
+                event
+                    .fields
+                    .get("event")
+                    .is_some_and(|value| value == "gui_startup_finished")
+            })
+            .collect();
+        assert_eq!(finishes.len(), 1, "后到的渲染事件不能改写首帧记录");
+        assert_eq!(finishes[0].fields["endpoint"], "first_redraw_returned");
+        assert_eq!(finishes[0].fields["outcome"], "ok");
+    }
+
+    #[test]
+    #[cfg(feature = "perf-tracing")]
+    fn failed_or_unrendered_startup_emits_one_explanatory_lifecycle_record() {
+        for (fail, outcome, expected_endpoint) in [
+            (true, "failed", "gui_window_show"),
+            (false, "interrupted", "event_loop_exit_before_ready"),
+        ] {
+            let (result, records) = super::super::tests::record_gui_logs(|| {
+                let startup = StartupPerf::new(Instant::now(), tracing::Span::none());
+                super::super::log_gui_session(
+                    || {
+                        reveal_window(
+                            || {
+                                if fail {
+                                    Err(anyhow::anyhow!("无法显示窗口"))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            || Ok(()),
+                            || {},
+                            &startup,
+                        )?;
+                        drive_event_loop(|| {}, || {}, || Ok(()), || {}, &startup)
+                    },
+                    &startup,
+                )
+            });
+            assert_eq!(result.is_err(), fail);
+            let finished: Vec<_> = records
+                .iter()
+                .filter(|record| {
+                    record
+                        .fields
+                        .get("event")
+                        .is_some_and(|event| event == "gui_startup_finished")
+                })
+                .collect();
+            assert_eq!(finished.len(), 1, "一次启动只能报告一个终结阶段");
+            assert_eq!(finished[0].fields["outcome"], outcome);
+            assert_eq!(finished[0].fields["endpoint"], expected_endpoint);
+        }
+    }
+
+    #[test]
+    fn deferred_load_reports_migration_progress_before_background_failure_and_has_a_terminal_event()
+    {
+        let (out, input) = control::event_channel();
+        let out = EventSender::new(out);
+        let (continue_tx, continue_rx) = mpsc::channel();
+        let worker = spawn_startup_load(
+            4,
+            move |progress| {
+                progress("准备运行目录".into());
+                continue_rx
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|error| error.to_string())?;
+                Err("迁移被拒绝".into())
+            },
+            || Err("配置不可读".into()),
+            move |event| out.send_with_wake(event, || {}).is_ok(),
+        );
+        assert!(
+            matches!(input.recv_timeout(Duration::from_secs(3)), Ok(Event::Status(text)) if text == "SETTINGS_PROGRESS|4|准备运行目录")
+        );
+        assert!(
+            matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "迁移未完成不能报告终态"
+        );
+        continue_tx.send(()).unwrap();
+        assert!(
+            matches!(input.recv_timeout(Duration::from_secs(3)), Ok(Event::Notice(text)) if text == "SETTINGS_MIGRATION_FINISHED")
+        );
+        assert!(
+            matches!(input.recv_timeout(Duration::from_secs(3)), Ok(Event::Error(text)) if text == "SETTINGS_LOAD_ERR|4|配置不可读")
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn window_display_and_activation_failures_abort_before_positioning() {
+        #[cfg(feature = "perf-tracing")]
+        let startup = StartupPerf::new(Instant::now(), tracing::Span::none());
+        let centered = Cell::new(false);
+        for (show_ok, activation_ok, expected) in [
+            (false, false, "桌面拒绝显示"),
+            (true, false, "唤起通道不可用"),
+            (true, true, ""),
+        ] {
+            let shown = Cell::new(false);
+            let active = Cell::new(false);
+            let result = reveal_window(
+                || {
+                    if !show_ok {
+                        anyhow::bail!("桌面拒绝显示");
+                    }
+                    shown.set(true);
+                    Ok(())
+                },
+                || {
+                    assert!(shown.get(), "没有可见窗口时不接受唤起");
+                    if !activation_ok {
+                        anyhow::bail!("唤起通道不可用");
+                    }
+                    active.set(true);
+                    Ok(())
+                },
+                || {
+                    assert!(shown.get() && active.get(), "未就绪的窗口不能重定位");
+                    centered.set(true);
+                },
+                #[cfg(feature = "perf-tracing")]
+                &startup,
+            );
+            if activation_ok {
+                result.unwrap();
+                assert!(centered.get());
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), expected);
+                assert!(!centered.get());
+                assert!(!active.get());
+            }
+        }
+    }
+
+    #[test]
+    fn pre_loop_wakes_are_delivered_and_error_teardown_does_not_leave_an_old_pump() {
+        use std::sync::atomic::AtomicBool;
+        #[cfg(feature = "perf-tracing")]
+        let startup = StartupPerf::new(Instant::now(), tracing::Span::none());
+        let queued = AtomicBool::new(false);
+        let first_view = Rc::new(RefCell::new(Vec::new()));
+        let first_weak = Rc::downgrade(&first_view);
+        let waiting_output = Rc::new(RefCell::new(VecDeque::from([
+            "已恢复设置",
+            "最新任务已结束",
+        ])));
+        let result = drive_event_loop(
+            {
+                let view = first_view.clone();
+                let waiting_output = waiting_output.clone();
+                move || {
+                    view.borrow_mut()
+                        .extend(waiting_output.borrow_mut().drain(..))
+                }
+            },
+            || {
+                super::super::drain_events(&queued);
+                assert_eq!(
+                    *first_weak.upgrade().unwrap().borrow(),
+                    ["已恢复设置", "最新任务已结束"]
+                );
+            },
+            || anyhow::bail!("图形运行库已断开"),
+            || drop(first_view),
+            #[cfg(feature = "perf-tracing")]
+            &startup,
+        );
+        assert_eq!(result.unwrap_err().to_string(), "图形运行库已断开");
+        assert!(
+            first_weak.upgrade().is_none(),
+            "故障退出后旧页面不再被事件泵持有"
+        );
+        waiting_output
+            .borrow_mut()
+            .push_back("旧会话后来到达的结果");
+        super::super::drain_events(&queued);
+        assert_eq!(
+            waiting_output.borrow().front(),
+            Some(&"旧会话后来到达的结果")
+        );
+        let next_view = Rc::new(Cell::new(false));
+        drive_event_loop(
+            {
+                let view = next_view.clone();
+                move || view.set(true)
+            },
+            || {},
+            || {
+                super::super::drain_events(&queued);
+                assert!(next_view.get());
+                Ok(())
+            },
+            || {},
+            #[cfg(feature = "perf-tracing")]
+            &startup,
+        )
+        .unwrap();
+        assert_eq!(
+            waiting_output.borrow().front(),
+            Some(&"旧会话后来到达的结果")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_activation_never_installs_unseen_or_during_coordinated_exit() {
+        let activation = || Activation {
+            entry: Entry::About,
+            update: Some("3.4".into()),
+        };
+        let ui = super::super::model_fixture::model();
+        let (channel, _receiver) = control::event_channel();
+        let state = Rc::new(RefCell::new(State {
+            asset_checks: settings::AssetChecks::startup_pending(),
+            ..initial_state()
+        }));
+        prepare_startup_pages(
+            &ui,
+            &state,
+            &EventSender::new(channel),
+            Err("测试没有用户目录".into()),
+            |_, _| panic!("唤起通知不打开目录选择器"),
+        );
+        ui.set_screen(2);
+        ui.set_active_tool_id("recursive-extract".into());
+        let visible = Cell::new(false);
+        let focused = Cell::new(false);
+        apply_activation(
+            activation(),
+            false,
+            |destination| navigate(&ui, destination),
+            || visible.get(),
+            || Err("窗口无法显示"),
+            || panic!("不能激活不可见窗口"),
+            |_| panic!("不可见时不能开始安装"),
+        );
+        assert_eq!(ui.get_screen(), 1);
+        assert!(ui.get_active_tool_id().is_empty());
+        assert!(!visible.get());
+        apply_activation(
+            activation(),
+            true,
+            |_| panic!("退出中不能更换页面"),
+            || panic!("退出中不查询窗口"),
+            || -> Result<(), &str> { panic!("退出中不能恢复窗口") },
+            || panic!("退出中不能聚焦窗口"),
+            |_| panic!("退出中不能安装"),
+        );
+        let installed = RefCell::new(None);
+        apply_activation(
+            activation(),
+            false,
+            |destination| navigate(&ui, destination),
+            || visible.get(),
+            || {
+                visible.set(true);
+                Ok::<(), &str>(())
+            },
+            || {
+                assert!(visible.get());
+                focused.set(true);
+            },
+            |version| {
+                assert!(visible.get() && focused.get());
+                assert_eq!(ui.get_screen(), 1);
+                *installed.borrow_mut() = Some(version);
+            },
+        );
+        assert_eq!(installed.into_inner().as_deref(), Some("3.4"));
+        apply_activation(
+            Activation {
+                entry: Entry::Extract,
+                update: None,
+            },
+            false,
+            |_| panic!("普通唤起不能重置当前页面"),
+            || true,
+            || -> Result<(), &str> { panic!("已经可见") },
+            || {
+                assert_eq!(ui.get_screen(), 1);
+            },
+            |_| panic!("普通唤起不能安装"),
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn activation_before_window_use_propagates_listener_and_shutdown_failures() {
+        let result = receive_activation(
+            "update:notice",
+            || true,
+            || panic!("已暂停时无需追查退出令牌"),
+            |_| panic!("退出过程中不能接受通知"),
+            |_| panic!("退出过程中不能唤起窗口"),
+        );
+        assert_eq!(result.unwrap_err(), "秒启工具箱正在退出");
+        let result = receive_activation(
+            "open",
+            || false,
+            || Err("退出状态不可读".into()),
+            |_| panic!("不是更新通知"),
+            |_| panic!("无法核实退出状态不能调度唤起"),
+        );
+        assert_eq!(result.unwrap_err(), "退出状态不可读");
+        let result = receive_activation(
+            "update:notice",
+            || false,
+            || Ok(false),
+            |_| Some("3.4".into()),
+            |_| false,
+        );
+        assert_eq!(result.unwrap_err(), "工具箱主窗口已经关闭");
+
+        let ui = super::super::model_fixture::model();
+        let (channel, _receiver) = control::event_channel();
+        let state = Rc::new(RefCell::new(State {
+            asset_checks: settings::AssetChecks::startup_pending(),
+            ..initial_state()
+        }));
+        prepare_startup_pages(
+            &ui,
+            &state,
+            &EventSender::new(channel),
+            Err("测试没有用户目录".into()),
+            |_, _| panic!("唤起通知不打开目录选择器"),
+        );
+        ui.set_screen(1);
+        let result = receive_activation(
+            "snap",
+            || false,
+            || Ok(false),
+            |_| panic!("不是更新通知"),
+            |request| {
+                apply_activation(
+                    request,
+                    false,
+                    |destination| navigate(&ui, destination),
+                    || true,
+                    || -> Result<(), &str> { panic!("窗口已经可见") },
+                    || {},
+                    |_| panic!("打开截图页不能安装更新"),
+                );
+                true
+            },
+        );
+        assert_eq!(result, Ok(String::new()));
+        assert_eq!(ui.get_active_tool_id().as_str(), "snap-ocr");
+        assert!(
+            state.borrow().snap_commands.is_none(),
+            "仍在恢复时不能启动截图后台"
+        );
+    }
+
+    #[test]
+    fn late_first_frame_cannot_revive_a_failed_or_stopping_session() {
+        let ui = super::super::model_fixture::model();
+        let window = ui.as_weak();
+        let owner = Rc::new(FirstFrameServices::<(), ()>::new());
+        let target = Rc::downgrade(&owner);
+        assert!(prepare_first_frame(
+            &window,
+            &target,
+            || true,
+            Entry::Snap,
+            || panic!("关闭后不能启动诊断"),
+            |_| panic!("关闭后不查询窗口状态"),
+            |_| panic!("关闭后不能移动窗口"),
+        )
+        .is_none());
+        let frame = prepare_first_frame(
+            &window,
+            &target,
+            || false,
+            Entry::Snap,
+            || {},
+            |_| false,
+            |_| panic!("最小化或最大化窗口不能重定位"),
+        );
+        assert!(frame.is_some_and(|(_, _, resume)| resume));
+
+        #[cfg(feature = "perf-tracing")]
+        let startup = StartupPerf::new(Instant::now(), tracing::Span::none());
+        let failure = (move || {
+            let _owner = owner;
+            reveal_window(
+                || anyhow::bail!("无法显示窗口"),
+                || panic!("没有窗口不能接受唤起"),
+                || panic!("没有窗口不能定位"),
+                #[cfg(feature = "perf-tracing")]
+                &startup,
+            )
+        })();
+        assert_eq!(failure.unwrap_err().to_string(), "无法显示窗口");
+
+        assert!(prepare_first_frame(
+            &window,
+            &target,
+            || panic!("失败的会话不能检查退出状态"),
+            Entry::Snap,
+            || panic!("失败的会话不能重启诊断"),
+            |_| panic!("失败的会话不能查询窗口状态"),
+            |_| panic!("失败的会话不能移动窗口"),
+        )
+        .is_none());
+        assert!(
+            target.upgrade().is_none(),
+            "显示失败不能保留剪贴板与页面观察者"
+        );
+    }
+
+    #[test]
+    fn choosing_a_directory_is_cancel_safe_and_does_not_overwrite_running_task_feedback() {
+        let ui = super::super::model_fixture::model();
+        let (output, _input) = control::event_channel();
+        let state = Rc::new(RefCell::new(initial_state()));
+        state.borrow_mut().tool = Tool::Extract;
+        ui.set_directory("current".into());
+        ui.set_busy(true); // 忙碌时实际处理只失效待检结果，不启动目录 worker。
+        ui.set_status("正在解压当前批次".into());
+
+        let choices = RefCell::new([None, Some(PathBuf::from("next"))].into_iter());
+        prepare_startup_pages(
+            &ui,
+            &state,
+            &EventSender::new(output),
+            Err("测试没有用户目录".into()),
+            move |tool, entered| {
+                choose_tool_directory(
+                    tool,
+                    entered,
+                    |_| true,
+                    |title, start| {
+                        assert_eq!(title, "选择需要解压的目录");
+                        assert_eq!(start, Some(std::path::Path::new("current")));
+                        choices.borrow_mut().next().unwrap()
+                    },
+                )
+            },
+        );
+        let generation = state.borrow().idle_directory_generation.get();
+        ui.invoke_choose_directory();
+        assert_eq!(ui.get_directory().as_str(), "current");
+        assert_eq!(
+            state.borrow().idle_directory_generation.get(),
+            generation,
+            "取消不应丢弃当前目录的预检"
+        );
+        ui.invoke_choose_directory();
+        assert_eq!(ui.get_directory().as_str(), "next");
+        assert!(
+            state.borrow().idle_directory_generation.get() > generation,
+            "旧目录的预检不得更新新目录"
+        );
+        assert_eq!(ui.get_status().as_str(), "正在解压当前批次");
+    }
+
+    #[test]
+    fn frame_event_delivers_dropped_files_only_while_accepting_input() {
+        use slint::winit_030::{winit::event::WindowEvent, EventResult};
+        let mut redraw = true;
+        let path = PathBuf::from("input.zip");
+        let event = WindowEvent::DroppedFile(path.clone());
+        let accepted = RefCell::new(None);
+        for paused in [true, false] {
+            let result = frame_window_event(
+                &event,
+                paused,
+                &mut redraw,
+                |_| panic!("拖放不形成首帧"),
+                |path| *accepted.borrow_mut() = Some(path.to_owned()),
+                || panic!("拖放不改变主题"),
+            );
+            if paused {
+                assert!(matches!(result, EventResult::PreventDefault));
+                assert!(accepted.borrow().is_none());
+            } else {
+                assert!(matches!(result, EventResult::Propagate));
+                assert_eq!(accepted.borrow().as_ref(), Some(&path));
+            }
+        }
+        let theme = WindowEvent::ThemeChanged(slint::winit_030::winit::window::Theme::Dark);
+        let applied = Cell::new(None);
+        for preference in [1, 0] {
+            frame_window_event(
+                &theme,
+                true,
+                &mut redraw,
+                |_| panic!("主题事件不形成首帧"),
+                |_| panic!("不是拖放事件"),
+                || refresh_followed_theme(preference, || true, |dark| applied.set(Some(dark))),
+            );
+            assert_eq!(applied.get(), (preference == 0).then_some(true));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn activation_routes_verified_updates_and_refuses_stale_or_late_requests() {
+        for (message, entry) in [
+            ("open", Entry::Extract),
+            ("about", Entry::About),
+            ("settings", Entry::Settings),
+            ("snap", Entry::Snap),
+        ] {
+            let request =
+                parse_activation(message, || Ok(false), |_| panic!("普通唤起不应验证通知"))
+                    .unwrap();
+            assert_eq!(request.entry, entry);
+            assert!(request.update.is_none());
+        }
+        let update = parse_activation(
+            "update:welcome",
+            || Ok(false),
+            |uri| (uri == "welcome").then(|| "2.0".into()),
+        )
+        .unwrap();
+        assert_eq!(update.entry, Entry::About);
+        assert_eq!(update.update.as_deref(), Some("2.0"));
+        for (message, exiting, error) in [
+            ("update:welcome", false, "更新通知已失效"),
+            ("unknown", false, "无法识别要打开的工具箱页面"),
+            ("update:welcome", true, "秒启工具箱正在退出"),
+        ] {
+            assert_eq!(
+                parse_activation(
+                    message,
+                    || Ok(exiting),
+                    |_| {
+                        assert!(!exiting);
+                        None
+                    }
+                )
+                .err()
+                .as_deref(),
+                Some(error)
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_renderer_hands_off_once_and_exit_allows_rendering_not_input() {
+        use slint::winit_030::winit::{dpi::PhysicalSize, event::WindowEvent};
+        let scheduled = Cell::new(None);
+        let dispatch = once_after_frame(
+            |endpoint| scheduled.set(Some(endpoint)),
+            |start, endpoint| start(endpoint),
+        );
+        let mut software_redraw = true;
+        for event in [
+            WindowEvent::Resized(PhysicalSize::new(800, 600)),
+            WindowEvent::Occluded(false),
+        ] {
+            assert!(first_frame_fallback(&event, &mut software_redraw).is_none());
+        }
+        let event = WindowEvent::RedrawRequested;
+        assert!(!blocks_input_during_exit(&event));
+        dispatch(first_frame_fallback(&event, &mut software_redraw).unwrap());
+        assert!(first_frame_fallback(&event, &mut software_redraw).is_none());
+        let minimize = WindowEvent::Resized(PhysicalSize::new(800, 0));
+        dispatch(first_frame_fallback(&minimize, &mut software_redraw).unwrap());
+        dispatch(first_frame_fallback(&WindowEvent::Occluded(true), &mut software_redraw).unwrap());
+        assert_eq!(scheduled.get(), Some("first_redraw_returned"));
+        assert!(blocks_input_during_exit(&WindowEvent::DroppedFile(
+            PathBuf::from("input.txt")
+        )));
+    }
+
+    #[test]
+    fn startup_notifies_migration_end_before_snapshot_and_preserves_failure_detail() {
+        let events = RefCell::new(Vec::new());
+        load_startup_settings(
+            7,
+            |progress| {
+                progress("迁移中".into());
+                Err("迁移未完成".into())
+            },
+            || {
+                assert!(
+                    matches!(events.borrow().last(), Some(Event::Notice(text)) if text == "SETTINGS_MIGRATION_FINISHED")
+                );
+                Ok(r#"{"theme":"system"}"#.into())
+            },
+            |event| {
+                events.borrow_mut().push(event);
+                true
+            },
+        );
+        let events = events.into_inner();
+        assert!(matches!(&events[0], Event::Status(text) if text == "SETTINGS_PROGRESS|7|迁移中"));
+        let Event::Notice(loaded) = &events[2] else {
+            panic!("迁移失败不应阻止配置快照")
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(loaded.strip_prefix("SETTINGS_LOADED|7|").unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({"theme": "system", "status": "迁移未完成"})
+        );
+    }
+
+    #[test]
+    fn about_does_not_launch_the_ocr_background_and_failed_resume_does_not_migrate() {
+        assert_eq!(
+            restore_startup_runtime(
+                false,
+                #[cfg(windows)]
+                || Ok(true),
+                #[cfg(windows)]
+                || panic!("没有退出请求"),
+                || panic!("关于页不启动后台"),
+                || Err("运行目录正在迁移".into()),
+            ),
+            Err("运行目录正在迁移".into())
+        );
+        assert_eq!(
+            restore_startup_runtime(
+                true,
+                #[cfg(windows)]
+                || Err("托盘通道不可用".into()),
+                #[cfg(windows)]
+                || panic!("托盘通道不可用时仍可使用主窗口"),
+                || Err("后台无法恢复".into()),
+                || panic!("恢复失败后不启动目录迁移"),
+            ),
+            Err("后台无法恢复".into())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exit_request_before_startup_migration_quits_without_resuming_background() {
+        let quit = Cell::new(false);
+        assert_eq!(
+            restore_startup_runtime(
+                true,
+                || Ok(false),
+                || quit.set(true),
+                || panic!("退出请求可能正在收尾，不能恢复后台"),
+                || panic!("退出中不能开始迁移"),
+            ),
+            Err("工具箱正在退出".into())
+        );
+        assert!(quit.get());
+    }
+
+    #[test]
+    fn startup_snapshot_errors_do_not_leave_migration_or_settings_pending() {
+        for (snapshot, expected) in [
+            (Err("无法读取配置".to_owned()), "无法读取配置"),
+            (Ok("{".into()), "无法读取设置状态"),
+        ] {
+            let mut events = Vec::new();
+            load_startup_settings(
+                8,
+                |progress| {
+                    progress("迁移结束".into());
+                    Ok(())
+                },
+                || snapshot,
+                |event| {
+                    events.push(event);
+                    true
+                },
+            );
+            assert!(
+                matches!(&events[1], Event::Notice(text) if text == "SETTINGS_MIGRATION_FINISHED")
+            );
+            assert!(
+                matches!(&events[2], Event::Error(text) if text.starts_with("SETTINGS_LOAD_ERR|8|") && text.contains(expected))
+            );
+        }
+
+        let mut events = Vec::new();
+        load_startup_settings(
+            9,
+            |_| Ok(()),
+            || Ok(r#"{"status":"配置正常"}"#.into()),
+            |event| {
+                events.push(event);
+                true
+            },
+        );
+        assert!(
+            matches!(&events[1], Event::Notice(text) if text == r#"SETTINGS_LOADED|9|{"status":"配置正常"}"#)
+        );
+    }
 }

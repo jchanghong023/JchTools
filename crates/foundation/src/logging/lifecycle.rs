@@ -1,5 +1,6 @@
 use super::appender::{
-    open_diagnostics, summarize_record, DeferredWriter, Guard, ObservedWriter, RetentionWait,
+    fallback_directory, open_diagnostics, summarize_record, DeferredWriter, Guard, ObservedWriter,
+    RetentionWait,
 };
 use super::format::{finish_record, header, quoted, DiagnosticEvent, DiagnosticFields};
 use super::{elapsed_ms, report_stderr, safe_error, RECORD_LIMIT};
@@ -25,7 +26,10 @@ pub(super) fn selected_level(value: Option<&str>) -> LevelFilter {
 }
 
 // 启动阈值必须在安装订阅者前读取，安装后记录本次快照，避免再次查询。
-fn log_level_source(configured: &Result<String, std::env::VarError>, level: LevelFilter) {
+pub(super) fn log_level_source(
+    configured: &Result<String, std::env::VarError>,
+    level: LevelFilter,
+) {
     let state = match configured {
         Err(std::env::VarError::NotPresent) => "missing",
         Err(std::env::VarError::NotUnicode(_)) => "non_unicode",
@@ -44,15 +48,25 @@ fn log_level_source(configured: &Result<String, std::env::VarError>, level: Leve
         effective = %level, "已应用本次进程日志级别");
 }
 
-fn install_subscriber(
+fn install_subscriber(dispatch: tracing::Dispatch) -> Option<()> {
+    if tracing::dispatcher::set_global_default(dispatch).is_err() {
+        report_stderr(format_args!(
+            "event=diagnostic_init_failed stage=subscriber error_type=SubscriberConflict"
+        ));
+        return None;
+    }
+    install_panic_hook();
+    Some(())
+}
+
+/// 与全局安装共用同一诊断层构建；测试以 scoped subscriber 复用而不重复安装全局默认。
+pub(super) fn build_dispatch(
     writer: impl for<'a> MakeWriter<'a> + Send + Sync + 'static,
     dropped: ErrorCounter,
     level: LevelFilter,
-    #[cfg(feature = "perf-tracing")] perf_writer: Option<NonBlocking>,
-) -> Option<()> {
-    use tracing_subscriber::{
-        filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer,
-    };
+    perf_writer: Option<NonBlocking>,
+) -> tracing::Dispatch {
+    use tracing_subscriber::{filter::filter_fn, layer::SubscriberExt, Layer};
     // 阈值不能禁用 INFO 操作 span：WARN/ERROR 仍需关联 ID。
     // 不放宽 DEBUG/TRACE 细节阈值，不读取 RUST_LOG 或启用第三方正文。
     let filter = filter_fn(move |metadata| {
@@ -74,26 +88,22 @@ fn install_subscriber(
         .with_ansi(false)
         .with_writer(writer)
         .with_filter(filter);
-    let subscriber = tracing_subscriber::registry().with(layer);
-    let result = {
-        #[cfg(feature = "perf-tracing")]
-        {
-            match perf_writer {
-                Some(writer) => subscriber.with(crate::perf::layer(writer)).try_init(),
-                None => subscriber.try_init(),
-            }
-        }
-        #[cfg(not(feature = "perf-tracing"))]
-        subscriber.try_init()
-    };
-    if result.is_err() {
-        report_stderr(format_args!(
-            "event=diagnostic_init_failed stage=subscriber error_type=SubscriberConflict"
-        ));
-        return None;
+    #[cfg(feature = "perf-tracing")]
+    {
+        return match perf_writer {
+            Some(writer) => tracing::Dispatch::new(
+                tracing_subscriber::registry()
+                    .with(layer)
+                    .with(crate::perf::layer(writer)),
+            ),
+            None => tracing::Dispatch::new(tracing_subscriber::registry().with(layer)),
+        };
     }
-    install_panic_hook();
-    Some(())
+    #[cfg(not(feature = "perf-tracing"))]
+    {
+        let _ = perf_writer;
+        tracing::Dispatch::new(tracing_subscriber::registry().with(layer))
+    }
 }
 
 fn build_mode() -> &'static str {
@@ -113,23 +123,30 @@ pub fn init(state_dir: &Path) -> Option<Guard> {
 pub fn init_for_process() -> FlushOnDrop {
     let state = crate::xberg_settings::state_dir_unlogged();
     if let Some(guard) = init_at(state.as_deref().ok()) {
-        if state.is_err() {
-            tracing::error!(
-                component = "logging",
-                event = "state_directory_failed",
-                stage = "resolve",
-                error_type = "state_directory_unavailable",
-                "无法定位状态目录；诊断已接入备用目录"
-            );
-        }
         hold_for_process(guard);
     }
     FlushOnDrop
 }
 
 fn init_at(state_dir: Option<&Path>) -> Option<Guard> {
+    init_at_with(
+        state_dir,
+        fallback_directory,
+        || std::env::var("JCH_LOG_LEVEL"),
+        install_subscriber,
+    )
+    .map(|(guard, ())| guard)
+}
+
+pub(super) fn init_at_with<S>(
+    state_dir: Option<&Path>,
+    fallback: impl FnOnce(Option<&Path>) -> Option<PathBuf>,
+    configured_level: impl FnOnce() -> Result<String, std::env::VarError>,
+    install: impl FnOnce(tracing::Dispatch) -> Option<S>,
+) -> Option<(Guard, S)> {
     let started = Instant::now();
-    let (appender, removed, fallback_error) = open_diagnostics(state_dir, RetentionWait::Blocking)?;
+    let (appender, removed, fallback_error) =
+        open_diagnostics(state_dir, RetentionWait::Blocking, fallback)?;
     let directory = appender.directory.clone();
     let (writer, worker) = tracing_appender::non_blocking(ObservedWriter::new(appender));
     let workers = vec![worker];
@@ -142,15 +159,16 @@ fn init_at(state_dir: Option<&Path>) -> Option<Guard> {
         writer
     });
     let dropped = writer.error_counter();
-    let configured = std::env::var("JCH_LOG_LEVEL");
+    #[cfg(not(feature = "perf-tracing"))]
+    let perf_writer = None;
+    let configured = configured_level();
     let level = selected_level(configured.as_deref().ok());
-    install_subscriber(
+    let subscription = install(build_dispatch(
         BoundedRecords(writer),
         dropped.clone(),
         level,
-        #[cfg(feature = "perf-tracing")]
         perf_writer,
-    )?;
+    ))?;
     let mode = build_mode();
     tracing::info!(component = "logging", event = "application_started", application = "JchTools", role = detect_role(), version = env!("CARGO_PKG_VERSION"), log_directory = %directory.display(), %level, mode, debug_assertions = cfg!(debug_assertions), elapsed_ms = elapsed_ms(started), "应用诊断日志已启动");
     log_level_source(&configured, level);
@@ -166,11 +184,23 @@ fn init_at(state_dir: Option<&Path>) -> Option<Guard> {
             "诊断日志保留期清理完成"
         );
     }
-    Some(Guard {
-        workers,
-        dropped,
-        started,
-    })
+    if state_dir.is_none() {
+        tracing::error!(
+            component = "logging",
+            event = "state_directory_failed",
+            stage = "resolve",
+            error_type = "state_directory_unavailable",
+            "无法定位状态目录；诊断已接入备用目录"
+        );
+    }
+    Some((
+        Guard {
+            workers,
+            dropped,
+            started,
+        },
+        subscription,
+    ))
 }
 
 /// 窗口创建前的诊断接入句柄；即使窗口未绘制，析构也会启动并刷盘。
@@ -194,8 +224,21 @@ impl Drop for GuiGuard {
 
 /// 仅接入内存队列和 panic hook。目录覆盖值或默认目录只在后台 writer 打开文件时使用。
 pub fn init_gui(override_dir: Option<PathBuf>) -> Option<GuiGuard> {
+    init_gui_with(
+        override_dir,
+        || std::env::var("JCH_LOG_LEVEL"),
+        install_subscriber,
+    )
+    .map(|(guard, ())| guard)
+}
+
+pub(super) fn init_gui_with<S>(
+    override_dir: Option<PathBuf>,
+    configured_level: impl FnOnce() -> Result<String, std::env::VarError>,
+    install: impl FnOnce(tracing::Dispatch) -> Option<S>,
+) -> Option<(GuiGuard, S)> {
     let started = Instant::now();
-    let configured = std::env::var("JCH_LOG_LEVEL");
+    let configured = configured_level();
     let level = selected_level(configured.as_deref().ok());
     let ready = Arc::new(OnceLock::new());
     let directory = LazyLock::new(move || {
@@ -225,29 +268,33 @@ pub fn init_gui(override_dir: Option<PathBuf>) -> Option<GuiGuard> {
         Some(writer)
     };
     let dropped = writer.error_counter();
-    install_subscriber(
+    #[cfg(not(feature = "perf-tracing"))]
+    let perf_writer = None;
+    let subscription = install(build_dispatch(
         BoundedRecords(writer.clone()),
         dropped.clone(),
         level,
-        #[cfg(feature = "perf-tracing")]
         perf_writer,
-    )?;
+    ))?;
     log_level_source(&configured, level);
     // 即使日志阈值抑制所有启动事件，也要唤醒诊断 writer 并尝试主目录/回退。
     let write_result = writer.write(&[]);
     debug_assert!(matches!(write_result, Ok(0)));
-    Some(GuiGuard {
-        ready,
-        _guard: Guard {
-            workers,
-            dropped,
-            started,
+    Some((
+        GuiGuard {
+            ready,
+            _guard: Guard {
+                workers,
+                dropped,
+                started,
+            },
         },
-    })
+        subscription,
+    ))
 }
 
 // fmt 对每个格式化事件调用一次 write_all；超限记录在进入有界队列之前摘要。
-struct BoundedRecords(NonBlocking);
+pub(super) struct BoundedRecords(pub(super) NonBlocking);
 
 impl MakeWriter<'_> for BoundedRecords {
     type Writer = Self;
@@ -277,13 +324,13 @@ impl io::Write for BoundedRecords {
     }
 }
 
-struct GuiStartup {
+pub(super) struct GuiStartup {
     // 接入时捕获事件时间与线程；在知道实际文件路径后补齐该字段。
-    started_record: String,
+    pub(super) started_record: String,
 }
 
 impl GuiStartup {
-    fn new(started: Instant, level: LevelFilter) -> Self {
+    pub(super) fn new(started: Instant, level: LevelFilter) -> Self {
         let mut started_record = String::new();
         if level >= LevelFilter::INFO {
             let _ = header(
@@ -304,9 +351,13 @@ impl GuiStartup {
         Self { started_record }
     }
 
-    fn open(mut self, directory: Option<&Path>, level: LevelFilter) -> Option<ObservedWriter> {
+    pub(super) fn open(
+        mut self,
+        directory: Option<&Path>,
+        level: LevelFilter,
+    ) -> Option<ObservedWriter> {
         let (appender, removed, fallback_error) =
-            open_diagnostics(directory, RetentionWait::Bounded)?;
+            open_diagnostics(directory, RetentionWait::Bounded, fallback_directory)?;
         if !self.started_record.is_empty() {
             let _ = quoted(
                 &mut Writer::new(&mut self.started_record),
@@ -477,19 +528,25 @@ pub(super) fn role_for_mode(mode: Option<&std::ffi::OsStr>) -> &'static str {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let payload_kind = if info.payload().is::<&str>() || info.payload().is::<String>() {
-            "string"
-        } else {
-            "opaque"
-        };
-        let location = info
-            .location()
-            .map(|location| {
-                let file = location.file().rsplit(['/', '\\']).next().unwrap_or("?");
-                format!("{file}:{}:{}", location.line(), location.column())
-            })
-            .unwrap_or_default();
-        tracing::error!(component = "logging", event = "application_panicked", payload_kind, %location, "进程 panic");
+        record_panic(info.payload(), info.location());
         default_hook(info);
     }));
+}
+
+pub(super) fn record_panic(
+    payload: &dyn std::any::Any,
+    location: Option<&std::panic::Location<'_>>,
+) {
+    let payload_kind = if payload.is::<&str>() || payload.is::<String>() {
+        "string"
+    } else {
+        "opaque"
+    };
+    let location = location
+        .map(|location| {
+            let file = location.file().rsplit(['/', '\\']).next().unwrap_or("?");
+            format!("{file}:{}:{}", location.line(), location.column())
+        })
+        .unwrap_or_default();
+    tracing::error!(component = "logging", event = "application_panicked", payload_kind, %location, "进程 panic");
 }

@@ -4,6 +4,9 @@ use std::time::{Duration, Instant};
 
 use super::Fault;
 
+#[cfg(test)]
+mod tests;
+
 const HEADER_LIMIT: usize = 32 * 1024;
 const ERROR_LIMIT: usize = 16 * 1024;
 pub(super) const EVENT_LIMIT: usize = 8 * 1024 * 1024;

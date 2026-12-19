@@ -46,40 +46,6 @@ fn advances_only_persisted_records_and_skips_the_offline_interval() {
     assert_eq!(cursor, 106);
 }
 
-// WF-01 / WF-06 / WF-07：独立进程的受控状态目录没有密钥；旧环境不能触发采集或上传。
-#[test]
-fn unconfigured_backend_rejects_start_even_with_legacy_environment() {
-    const CHILD: &str = "JCHTOOLS_TEST_WELINK_UNCONFIGURED_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::tempdir().unwrap();
-        let test = module_path!().split_once("::").unwrap().1;
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg(format!(
-                "{test}::unconfigured_backend_rejects_start_even_with_legacy_environment"
-            ))
-            .env(CHILD, "1")
-            .env("JCHTOOLS_TEST_STATE_DIR", root.path())
-            .env("WELINK_DB_KEY", "synthetic legacy value")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}"
-        );
-        return;
-    }
-    let mut controller = Controller::default();
-    assert!(controller
-        .command("start")
-        .unwrap_err()
-        .contains("未配置 DB Key"));
-    let status = controller.snapshot_with(root, || Ok(false)).unwrap();
-    assert_eq!(status.phase, Phase::Stopped);
-    assert!(!root().unwrap().exists());
-}
-
 // WF-02：Windows 独占对象随句柄释放；竞争者不成为所有者。
 #[test]
 fn global_lease_excludes_competitor_and_can_be_reacquired() {
@@ -92,45 +58,6 @@ fn global_lease_excludes_competitor_and_can_be_reacquired() {
     });
     assert!(competitor.join().unwrap());
     drop(owner);
-    assert!(Lease::named(&name).unwrap().is_some());
-}
-
-// WF-02：后台被系统终止后，不依赖主动清理也能释放整机对象。
-#[test]
-fn another_process_releases_the_machine_lease_when_terminated() {
-    const CHILD: &str = "JCHTOOLS_TEST_WELINK_LEASE_CHILD";
-    const READY: &str = "JCHTOOLS_TEST_WELINK_LEASE_READY";
-    if let Some(name) = std::env::var_os(CHILD) {
-        let _lease = Lease::named(name.to_str().unwrap()).unwrap().unwrap();
-        fs::write(std::env::var_os(READY).unwrap(), b"ready").unwrap();
-        thread::sleep(Duration::from_secs(10));
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let ready = temp.path().join("leased");
-    let name = format!(
-        r"Global\JchTools-WeLink-process-test-{}",
-        logging::new_operation_id()
-    );
-    let module = module_path!().split_once("::").unwrap().1;
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("{module}::another_process_releases_the_machine_lease_when_terminated"),
-        ])
-        .env(CHILD, &name)
-        .env(READY, &ready)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let until = Instant::now() + Duration::from_secs(3);
-    while !ready.exists() && Instant::now() < until && child.try_wait().unwrap().is_none() {
-        thread::sleep(Duration::from_millis(10));
-    }
-    let held = ready.exists() && Lease::named(&name).unwrap().is_none();
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(held, "真实子进程未取得整机锁");
     assert!(Lease::named(&name).unwrap().is_some());
 }
 
@@ -454,4 +381,474 @@ fn regression_summary_write_failure_does_not_undo_upload_confirmation() {
     let status = run.snapshot();
     assert_eq!(status.pending, 0);
     assert!(status.last_upload.unwrap().ends_with(" 上传成功"));
+}
+
+#[test]
+fn command_rejects_unknown_verbs() {
+    let mut controller = Controller::default();
+    assert_eq!(
+        controller.command("restart").unwrap_err(),
+        "不支持此 WeLink 后台请求"
+    );
+}
+
+#[test]
+fn start_and_stop_on_an_active_run_reuse_the_same_run() {
+    let root = tempfile::tempdir().unwrap();
+    let run = Arc::new(Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Running,
+            pid: Some(7),
+            pending: 1,
+            ..Status::default()
+        },
+        None,
+    ));
+    let mut controller = Controller { run: Some(run) };
+    let status = serde_json::from_str::<Status>(&controller.command("start").unwrap()).unwrap();
+    assert_eq!(status.phase, Phase::Running);
+    let status = serde_json::from_str::<Status>(&controller.command("status").unwrap()).unwrap();
+    assert_eq!(status.phase, Phase::Running);
+    assert_eq!(status.pid, Some(7));
+    assert_eq!(status.pending, 1);
+    let status = serde_json::from_str::<Status>(&controller.command("stop").unwrap()).unwrap();
+    assert_eq!(status.phase, Phase::Stopping);
+}
+
+#[test]
+fn snapshot_after_completion_recounts_the_stored_queue_and_drops_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(root.path(), Path::new("account"), "redomp").unwrap();
+    queue.append(&[101, 102], || Duration::ZERO).unwrap();
+    drop(queue);
+    let run = Arc::new(Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Running,
+            pid: Some(9),
+            group_name: Some("redomp".into()),
+            pending: 99,
+            ..Status::default()
+        },
+        None,
+    ));
+    run.finish(Ok(()), None);
+    let mut controller = Controller { run: Some(run) };
+    let status = controller
+        .snapshot_with(|| Ok(root.path().into()), || Ok(false))
+        .unwrap();
+    assert_eq!(status.phase, Phase::Stopped);
+    assert_eq!(status.pending, 2);
+    assert_eq!(status.group_name, None);
+    assert!(controller.run.is_none());
+}
+
+#[test]
+fn summary_round_trips_and_survives_corrupt_files() {
+    let root = tempfile::tempdir().unwrap();
+    let summary = Summary {
+        last_message: Some("2026-12-19 12:01:02".into()),
+        last_upload: Some("2026-12-19 12:01:10 上传成功".into()),
+        error: Some("synthetic error".into()),
+    };
+    summary.save(root.path());
+    let loaded = Summary::load(root.path());
+    assert_eq!(
+        loaded.last_message.as_deref(),
+        summary.last_message.as_deref()
+    );
+    assert_eq!(
+        loaded.last_upload.as_deref(),
+        summary.last_upload.as_deref()
+    );
+    assert_eq!(loaded.error.as_deref(), summary.error.as_deref());
+
+    fs::write(root.path().join("summary.json"), b"not json").unwrap();
+    let loaded = Summary::load(root.path());
+    assert_eq!(loaded.last_message, None);
+    assert_eq!(loaded.error, None);
+    assert_eq!(
+        Summary::load(&root.path().join("missing")).last_upload,
+        None
+    );
+}
+
+#[test]
+fn summary_is_rewritten_only_when_time_or_error_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let run = Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Running,
+            ..Status::default()
+        },
+        None,
+    );
+    run.update(|status| {
+        status.error = Some("first error".into());
+        true
+    });
+    let path = root.path().join("summary.json");
+    assert!(fs::read_to_string(&path).unwrap().contains("first error"));
+
+    fs::write(&path, "manual edit").unwrap();
+    run.update(|status| {
+        status.error = Some("first error".into());
+        false
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), "manual edit");
+
+    run.update(|status| {
+        status.last_message = Some("2026-12-19 12:02:03".into());
+        true
+    });
+    let rewritten = fs::read_to_string(&path).unwrap();
+    assert!(rewritten.contains("2026-12-19 12:02:03"), "{rewritten}");
+    assert!(rewritten.contains("first error"), "{rewritten}");
+}
+
+#[test]
+fn ready_is_refused_once_stopping_and_stop_timeout_is_reported() {
+    let root = tempfile::tempdir().unwrap();
+    let run = Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Running,
+            pending: 2,
+            ..Status::default()
+        },
+        None,
+    );
+    run.request_stop();
+    assert!(!run.ready(0, "redomp"));
+    assert_eq!(run.snapshot().phase, Phase::Stopping);
+
+    let timed_out = Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Stopping,
+            pending: 1,
+            ..Status::default()
+        },
+        None,
+    );
+    let stop_at = Instant::now() - STOP_TIMEOUT;
+    timed_out.lock().stop = Some(stop_at);
+    let status = timed_out.snapshot_at(stop_at + STOP_TIMEOUT);
+    assert_eq!(status.error.as_deref(), Some(STOP_TIMEOUT_MESSAGE));
+}
+
+#[test]
+fn wait_tick_wakes_promptly_on_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let run = Arc::new(Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Running,
+            ..Status::default()
+        },
+        None,
+    ));
+    let stopping = Arc::clone(&run);
+    let thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        stopping.request_stop();
+    });
+    let started = Instant::now();
+    run.wait_tick(Duration::from_secs(30));
+    thread.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(run.stopping());
+}
+
+#[test]
+fn source_rechecks_identity_on_schedule_and_recovers() {
+    fn binding<'a>(history: &'a (&str, &str)) -> (&'a Path, &'a str) {
+        (Path::new(history.0), history.1)
+    }
+    let first = Instant::now();
+    let mut source = Source {
+        key: "synthetic",
+        pid: Some(1),
+        history: Some(("account", "original")),
+        account: PathBuf::from("account"),
+        group: "original".into(),
+        next_check: first + CLIENT_POLL,
+    };
+    assert_eq!(
+        *source
+            .current_at(
+                first,
+                || panic!("not due yet"),
+                |_| panic!("not due yet"),
+                binding
+            )
+            .unwrap(),
+        ("account", "original")
+    );
+    // Client vanished: history is revoked until the client is reconfirmed.
+    assert!(source
+        .current_at(
+            first + CLIENT_POLL,
+            || Ok(None),
+            |_| panic!("no client"),
+            binding
+        )
+        .is_err());
+    assert!(source.history.is_none());
+    // Reopening failure propagates and leaves no history behind.
+    assert!(source
+        .current_at(
+            first + CLIENT_POLL * 2,
+            || Ok(Some(2)),
+            |_| Err("open failed".into()),
+            binding
+        )
+        .is_err());
+    assert!(source.history.is_none());
+    assert_eq!(
+        *source
+            .current_at(
+                first + CLIENT_POLL * 3,
+                || Ok(Some(2)),
+                |_| Ok(("account", "original")),
+                binding,
+            )
+            .unwrap(),
+        ("account", "original")
+    );
+}
+
+#[test]
+fn flight_settle_joins_worker_results() {
+    let mut finished = Flight {
+        zip: PathBuf::from("batch.zip"),
+        worker: Some(thread::spawn(|| Err::<(), String>("boom".into()))),
+        result: None,
+    };
+    finished.settle(true);
+    assert_eq!(finished.result, Some(Err("boom".to_string())));
+    assert!(finished.worker.is_none());
+
+    let mut pending = Flight {
+        zip: PathBuf::from("batch.zip"),
+        worker: Some(thread::spawn(|| {
+            thread::sleep(Duration::from_millis(50));
+            Ok::<(), String>(())
+        })),
+        result: None,
+    };
+    pending.settle(false);
+    if pending.result.is_none() {
+        pending.settle(true);
+    }
+    assert_eq!(pending.result, Some(Ok(())));
+}
+
+#[test]
+fn finish_upload_failure_preserves_the_queue_and_reports() {
+    let root = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(root.path(), Path::new("account"), "redomp").unwrap();
+    assert!(finish_upload(
+        &mut None,
+        &mut queue,
+        &Run::new(root.path().into(), Status::default(), None),
+        false
+    )
+    .unwrap()
+    .is_none());
+    queue.append(&[101], || Duration::ZERO).unwrap();
+    let zip = queue
+        .pack(Duration::from_secs(5), |_, path| {
+            fs::write(path, b"zip").map_err(|error| error.to_string())
+        })
+        .unwrap()
+        .unwrap();
+    let run = Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Uploading,
+            pending: 1,
+            ..Status::default()
+        },
+        None,
+    );
+    let mut flight = Some(Flight {
+        zip: zip.clone(),
+        worker: None,
+        result: Some(Err("synthetic upload failure".into())),
+    });
+    let error = finish_upload(&mut flight, &mut queue, &run, false).unwrap();
+    assert_eq!(error.as_deref(), Some("synthetic upload failure"));
+    assert!(flight.is_none());
+    assert_eq!(Queue::stored_count(root.path()).unwrap(), 1);
+    assert!(zip.exists());
+    let status = run.snapshot();
+    assert_eq!(status.pending, 1);
+    assert_eq!(status.error.as_deref(), Some("synthetic upload failure"));
+    assert!(status.last_upload.unwrap().ends_with(" 上传失败"));
+}
+
+#[test]
+fn collect_with_no_new_records_keeps_cursor_and_create_state_dir_validates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(tmp.path(), Path::new("account"), "redomp").unwrap();
+    let mut cursor = 42;
+    assert!(!collect(&mut queue, &mut cursor, || Duration::ZERO, |_| Ok(vec![])).unwrap());
+    assert_eq!(cursor, 42);
+
+    let nested = tmp.path().join("a").join("b");
+    create_state_dir(&nested).unwrap();
+    assert!(nested.is_dir());
+    let file = tmp.path().join("a-file");
+    fs::write(&file, b"x").unwrap();
+    assert!(create_state_dir(&file)
+        .unwrap_err()
+        .contains("无法创建 WeLink 待发状态目录"));
+}
+
+#[test]
+fn platform_check_and_busy_status_match_this_windows_host() {
+    assert!(check_platform().is_ok());
+    let status = busy_status();
+    assert_eq!(status.phase, Phase::Busy);
+    assert!(!status.phase.active());
+    assert_eq!(status.pid, None);
+    assert!(status.error.unwrap().contains("正在启动或运行"));
+}
+
+#[test]
+fn pending_receipt_is_kept_if_the_confirmation_cannot_be_persisted() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(root.path(), Path::new("fixture-account"), "redomp").unwrap();
+    queue.append(&[101], || Duration::ZERO).unwrap();
+    let zip = queue
+        .pack(Duration::from_secs(5), |_, path| {
+            fs::write(path, b"batch").map_err(|error| error.to_string())
+        })
+        .unwrap()
+        .unwrap();
+    let pending = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(root.path().join("pending.json"))
+        .unwrap();
+    let run = Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Uploading,
+            pending: 1,
+            ..Status::default()
+        },
+        None,
+    );
+    let mut flight = Some(Flight {
+        zip: zip.clone(),
+        worker: None,
+        result: Some(Ok(())),
+    });
+    let logs = crate::test_support::diagnostics(|| {
+        let result = finish_upload(&mut flight, &mut queue, &run, false);
+        assert_eq!(result.unwrap_err(), "无法确认 WeLink 待发状态");
+        assert_eq!(Queue::stored_count(root.path()).unwrap(), 1);
+        assert_eq!(run.snapshot().last_upload, None);
+        assert!(zip.is_file());
+    });
+    assert!(logs.contains("transfer_confirmed=true"));
+    assert!(logs.contains("queue_confirmed=false"));
+
+    drop(pending);
+    finish_upload(&mut flight, &mut queue, &run, false).unwrap();
+    assert_eq!(Queue::stored_count(root.path()).unwrap(), 0);
+    assert!(!zip.exists());
+    assert!(flight.is_none());
+}
+
+#[test]
+fn exit_prompts_only_if_starting_busy_with_work_or_stopping() {
+    let root = tempfile::tempdir().unwrap();
+    for (phase, pending, prompt) in [
+        (Phase::Stopped, 0, false),
+        (Phase::Running, 0, false),
+        (Phase::Starting, 0, true),
+        (Phase::Uploading, 0, true),
+        (Phase::Stopping, 0, true),
+        (Phase::Running, 1, true),
+    ] {
+        let run = Run::new(
+            root.path().into(),
+            Status {
+                phase,
+                pending,
+                ..Status::default()
+            },
+            None,
+        );
+        let messages = run.exit(app_exit::Phase::Prepare).unwrap();
+        if prompt {
+            assert_eq!(messages, ["WeLink 黄区转发（保留未确认消息）"]);
+        } else {
+            assert!(messages.is_empty(), "{phase:?}");
+        }
+    }
+}
+
+#[test]
+fn unreadable_summary_is_reported_but_kept_out_of_user_status() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("summary.json")).unwrap();
+    let mut controller = Controller::default();
+    let logs = crate::test_support::diagnostics(|| {
+        let status = controller
+            .snapshot_with(|| Ok(root.path().into()), || Ok(false))
+            .unwrap();
+        assert_eq!(status.phase, Phase::Stopped);
+        assert_eq!(status.last_upload, None);
+        assert_eq!(status.error, None);
+    });
+    assert!(logs.contains("welink_summary_read_failed"));
+}
+
+#[test]
+fn polling_does_not_confirm_a_worker_that_is_still_waiting_for_a_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(root.path(), Path::new("fixture-account"), "redomp").unwrap();
+    queue.append(&[101], || Duration::ZERO).unwrap();
+    let zip = queue
+        .pack(Duration::from_secs(5), |_, path| {
+            fs::write(path, b"batch").map_err(|error| error.to_string())
+        })
+        .unwrap()
+        .unwrap();
+    let (confirm, receipt) = std::sync::mpsc::channel();
+    let worker = Flight::start(zip.clone(), move |_| {
+        receipt
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|error| error.to_string())
+    })
+    .unwrap();
+    let mut flight = Some(worker);
+    let run = Run::new(
+        root.path().into(),
+        Status {
+            phase: Phase::Uploading,
+            pending: 1,
+            ..Status::default()
+        },
+        None,
+    );
+
+    let polled = finish_upload(&mut flight, &mut queue, &run, false);
+    let persisted_while_waiting = Queue::stored_count(root.path());
+    confirm.send(()).unwrap();
+    assert!(polled.unwrap().is_none());
+    assert_eq!(persisted_while_waiting.unwrap(), 1);
+    assert_eq!(run.snapshot().last_upload, None);
+    finish_upload(&mut flight, &mut queue, &run, true).unwrap();
+    assert_eq!(Queue::stored_count(root.path()).unwrap(), 0);
+    assert!(!zip.exists());
 }

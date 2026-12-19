@@ -200,17 +200,14 @@ fn audio_download_uses_only_receipt_pin_and_reuses_complete_install() {
     let root = guard.root.path().join("bundle");
     let mut fixture = AudioFixture::new();
     fixture.prepare(&root);
-    jchtools_foundation::xberg_settings::save(&root).unwrap();
-    let original = jchtools_foundation::xberg_settings::required().unwrap();
+    guard.set_runtime_dir(&root);
+    let original = super::runtime_dir().unwrap();
     assert_eq!(fixture.install().unwrap(), original);
     assert_eq!(fixture.requests, [fixture.receipt.audio_assets.url.clone()]);
     assert_eq!(fs::read(root.join("xberg.exe")).unwrap(), b"base engine");
     fixture.install().unwrap();
     assert_eq!(fixture.requests.len(), 1, "完整音频资产不得重复联网");
-    assert_eq!(
-        jchtools_foundation::xberg_settings::required().unwrap(),
-        original
-    );
+    assert_eq!(super::runtime_dir().unwrap(), original);
     super::verify_component(
         &root,
         &fixture.receipt.audio_assets.component,
@@ -238,8 +235,8 @@ fn audio_integrity_cancel_and_hostile_archives_preserve_existing_files() {
         fs::create_dir_all(root.join("ffmpeg")).unwrap();
         fs::write(root.join("ffmpeg/LICENSE.txt"), b"audio license").unwrap();
         fs::write(root.join("ffmpeg/avcodec-63.dll"), b"old incomplete codec").unwrap();
-        jchtools_foundation::xberg_settings::save(&root).unwrap();
-        let original = jchtools_foundation::xberg_settings::required().unwrap();
+        guard.set_runtime_dir(&root);
+        let original = super::runtime_dir().unwrap();
         match failure {
             "digest" => fixture.archive[0] ^= 1,
             "size" => {
@@ -277,10 +274,7 @@ fn audio_integrity_cancel_and_hostile_archives_preserve_existing_files() {
             b"old incomplete codec",
             "{failure}"
         );
-        assert_eq!(
-            jchtools_foundation::xberg_settings::required().unwrap(),
-            original
-        );
+        assert_eq!(super::runtime_dir().unwrap(), original);
     }
 }
 
@@ -301,7 +295,7 @@ fn audio_receipt_rejects_unpinned_urls_and_base_member_aliases_before_network() 
         fixture.prepare(&root);
         fixture.receipt.audio_assets.component.members[0].path = path.into();
         fixture.write_receipt(&root);
-        jchtools_foundation::xberg_settings::save(&root).unwrap();
+        guard.set_runtime_dir(&root);
         assert!(fixture.install().is_err(), "{path}");
         assert!(fixture.requests.is_empty());
         assert_eq!(fs::read(root.join("xberg.exe")).unwrap(), b"base engine");
@@ -315,7 +309,7 @@ fn audio_receipt_rejects_unpinned_urls_and_base_member_aliases_before_network() 
         .url
         .replace("v2099.1", "latest");
     fixture.write_receipt(&root);
-    jchtools_foundation::xberg_settings::save(&root).unwrap();
+    guard.set_runtime_dir(&root);
     assert!(fixture.install().is_err());
     assert!(fixture.requests.is_empty());
 }
@@ -359,30 +353,16 @@ fn audio_member_commit_failure_restores_invalid_and_keeps_valid_members() {
 }
 
 #[test]
-fn review_f34_unsaved_legacy_migration_keeps_old_source_and_reports_warning() {
+fn unsaved_migration_warning_keeps_old_source_and_reports_warning() {
     let guard = redirect_component_env();
     let fixture = AudioFixture::new();
     let old = guard.root.path().join("old");
     let bundle = guard.root.path().join("bundle");
     fixture.prepare_migration_base(&old);
     fixture.prepare_migration_base(&bundle);
-    fs::write(
-        guard.root.path().join("xberg-runtime-path.txt"),
-        old.to_str().unwrap(),
-    )
-    .unwrap();
-    std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &bundle);
-    let database = jchtools_foundation::xberg_settings::open(
-        &jchtools_foundation::xberg_settings::state_dir().unwrap(),
-    )
-    .unwrap();
-    database
-        .execute_batch(
-            "CREATE TRIGGER reject_legacy BEFORE INSERT ON app_settings
-             WHEN NEW.key='xberg_directory'
-             BEGIN SELECT RAISE(ABORT,'injected legacy migration write failure'); END;",
-        )
-        .unwrap();
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    guard.set_migration_warning("旧配置迁入尚未保存，继续使用原有效目录");
     let mut progress = Vec::new();
     let root = super::migrate_bundled_runtime_with_activation(
         &AtomicBool::new(false),
@@ -391,22 +371,21 @@ fn review_f34_unsaved_legacy_migration_keeps_old_source_and_reports_warning() {
     )
     .unwrap();
     assert_eq!(root, old);
-    assert!(progress.iter().any(|message| message.contains("未保存")));
-    assert!(jchtools_foundation::xberg_settings::settings()
-        .unwrap()
-        .migration_warning
-        .is_some());
-    assert_eq!(
-        database
-            .query_row(
-                "SELECT COUNT(*) FROM app_settings WHERE key IN ('xberg_directory','xberg_source')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-        0
-    );
-    assert!(guard.root.path().join("xberg-runtime-path.txt").is_file());
+    assert!(progress.iter().any(|message| message.contains("尚未保存")));
+    assert_eq!(super::runtime_dir().unwrap(), old);
+}
+
+#[test]
+fn migration_warning_without_previous_dir_errors() {
+    let guard = redirect_component_env();
+    guard.set_migration_warning("旧配置迁入尚未保存");
+    let error = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |_| {},
+        |_, _| panic!("有迁移警告时不能激活新来源"),
+    )
+    .unwrap_err();
+    assert!(error.contains("没有可继续使用"), "{error}");
 }
 
 #[test]
@@ -420,22 +399,22 @@ fn bundled_migration_copies_only_compatible_members_and_preserves_source() {
     jchtools_xberg::xberg_runtime::validate_assets(&old, "media").unwrap();
     fixture.prepare_migration_base(&bundle);
     fs::write(old.join("unrelated-private.bin"), b"never copy").unwrap();
-    jchtools_foundation::xberg_settings::save(&old).unwrap();
-    std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &bundle);
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
     let result = super::migrate_bundled_runtime_with_activation(
         &AtomicBool::new(false),
         |_| {},
         |root, preserve_media| {
             assert!(preserve_media);
-            jchtools_foundation::xberg_settings::save_bundled_directory(root)
+            {
+                std::env::set_var(super::runtime::TEST_RUNTIME_DIR_ENV, root);
+                Ok(())
+            }
         },
     )
     .unwrap();
     assert_eq!(result, fs::canonicalize(&bundle).unwrap());
-    assert_eq!(
-        jchtools_foundation::xberg_settings::required().unwrap(),
-        result
-    );
+    assert_eq!(super::runtime_dir().unwrap(), result);
     super::verify_component(
         &bundle,
         &fixture.receipt.audio_assets.component,
@@ -462,34 +441,21 @@ fn bundled_migration_commit_or_cancel_failure_keeps_old_configuration_and_audio(
     fixture.write_audio(&old);
     jchtools_xberg::xberg_runtime::validate_assets(&old, "media").unwrap();
     fixture.prepare_migration_base(&bundle);
-    jchtools_foundation::xberg_settings::save(&old).unwrap();
-    let original = jchtools_foundation::xberg_settings::required().unwrap();
-    std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &bundle);
-    let db = jchtools_foundation::xberg_settings::open(
-        &jchtools_foundation::xberg_settings::state_dir().unwrap(),
-    )
-    .unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER reject_bundle BEFORE INSERT ON app_settings
-             WHEN NEW.key='xberg_source' AND NEW.value='bundled'
-             BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
-    )
-    .unwrap();
+    guard.set_runtime_dir(&old);
+    let original = super::runtime_dir().unwrap();
+    guard.set_bundled_dir(&bundle);
     let mut diagnostics = Vec::new();
     let result = super::migrate_bundled_runtime_with_activation(
         &AtomicBool::new(false),
         |message| diagnostics.push(message),
-        |root, preserve_media| {
+        |_root, preserve_media| {
             assert!(preserve_media);
-            jchtools_foundation::xberg_settings::save_bundled_directory(root)
+            Err("injected failure".to_string())
         },
     )
     .unwrap();
     assert_eq!(result, original);
-    assert_eq!(
-        jchtools_foundation::xberg_settings::required().unwrap(),
-        original
-    );
+    assert_eq!(super::runtime_dir().unwrap(), original);
     assert!(diagnostics
         .iter()
         .any(|message| message.contains("继续使用原运行目录")));
@@ -524,9 +490,9 @@ fn bundled_migration_retains_ready_old_media_until_target_is_compatible() {
     )
     .unwrap();
     jchtools_xberg::xberg_runtime::validate_assets(&old, "media").unwrap();
-    jchtools_foundation::xberg_settings::save(&old).unwrap();
-    let original = jchtools_foundation::xberg_settings::required().unwrap();
-    std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &bundle);
+    guard.set_runtime_dir(&old);
+    let original = super::runtime_dir().unwrap();
+    guard.set_bundled_dir(&bundle);
     let mut called = false;
     let result = super::migrate_bundled_runtime_with_activation(
         &AtomicBool::new(false),
@@ -539,10 +505,7 @@ fn bundled_migration_retains_ready_old_media_until_target_is_compatible() {
     .unwrap();
     assert!(!called, "已就绪旧媒体不兼容时不能切源");
     assert_eq!(result, original);
-    assert_eq!(
-        jchtools_foundation::xberg_settings::required().unwrap(),
-        original
-    );
+    assert_eq!(super::runtime_dir().unwrap(), original);
     assert!(!bundle.join("ffmpeg").exists());
     assert_eq!(
         fs::read(old.join("ffmpeg/avcodec-63.dll")).unwrap(),
@@ -554,7 +517,10 @@ fn bundled_migration_retains_ready_old_media_until_target_is_compatible() {
         |_| {},
         |root, preserve_media| {
             assert!(preserve_media);
-            jchtools_foundation::xberg_settings::save_bundled_directory(root)
+            {
+                std::env::set_var(super::runtime::TEST_RUNTIME_DIR_ENV, root);
+                Ok(())
+            }
         },
     )
     .unwrap();
@@ -572,7 +538,7 @@ fn bundled_default_closes_notice_readiness_without_manual_initialization() {
     let fixture = AudioFixture::new();
     let bundle = guard.root.path().join("bundle");
     fixture.prepare_migration_base(&bundle);
-    std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &bundle);
+    guard.set_bundled_dir(&bundle);
     assert!(!guard
         .root
         .path()
@@ -583,16 +549,17 @@ fn bundled_default_closes_notice_readiness_without_manual_initialization() {
         |_| {},
         |root, preserve_media| {
             assert!(!preserve_media);
-            jchtools_foundation::xberg_settings::save_bundled_directory(root)
+            {
+                std::env::set_var(super::runtime::TEST_RUNTIME_DIR_ENV, root);
+                Ok(())
+            }
         },
     )
     .unwrap();
     assert_eq!(root, fs::canonicalize(&bundle).unwrap());
     assert_eq!(
-        jchtools_foundation::xberg_settings::settings()
-            .unwrap()
-            .source,
-        jchtools_foundation::xberg_settings::Source::Bundled
+        super::runtime_dir().unwrap(),
+        fs::canonicalize(&bundle).unwrap()
     );
     super::readiness().unwrap();
     assert!(guard
@@ -611,4 +578,276 @@ fn bundled_default_closes_notice_readiness_without_manual_initialization() {
         ])
         .unwrap();
     }
+}
+
+#[test]
+fn audio_download_cancelled_and_receipt_missing() {
+    let guard = redirect_component_env();
+    let root = guard.root.path().join("bundle");
+    let mut fixture = AudioFixture::new();
+    fixture.prepare(&root);
+    guard.set_runtime_dir(&root);
+    let error =
+        super::download_audio_runtime_with_downloader(&AtomicBool::new(true), |_| {}, &mut fixture)
+            .unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+    assert!(fixture.requests.is_empty());
+
+    let bare = guard.root.path().join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    guard.set_runtime_dir(&bare);
+    let error = fixture.install().unwrap_err();
+    assert!(error.contains("收据"), "{error}");
+    assert!(fixture.requests.is_empty());
+}
+
+#[test]
+fn audio_receipt_validation_branches_rejected_before_network() {
+    let guard = redirect_component_env();
+    for case in [
+        "owner",
+        "source",
+        "manifest_archive",
+        "manifest_url",
+        "component_count",
+        "component_duplicate",
+        "component_requires",
+        "component_archive",
+        "base_mixed_audio",
+        "audio_duplicate",
+        "audio_base_path",
+        "audio_bad_digest",
+        "audio_archive",
+    ] {
+        let root = guard.root.path().join(case);
+        let mut fixture = AudioFixture::new();
+        fixture.prepare(&root);
+        match case {
+            "owner" => fixture.receipt.owner = "other".into(),
+            "source" => fixture.receipt.source = "https://example.invalid/latest".into(),
+            "manifest_archive" => fixture.receipt.manifest.archive = "wrong.zip".into(),
+            "manifest_url" => fixture.receipt.manifest.url = "https://example.invalid/x".into(),
+            "component_count" => {
+                fixture.receipt.components.pop();
+            }
+            "component_duplicate" => fixture.receipt.components[1].id = "document".into(),
+            "component_requires" => {
+                fixture.receipt.components[0].requires = vec!["snapshot".into()];
+            }
+            "component_archive" => fixture.receipt.components[0].archive = "wrong.zip".into(),
+            "base_mixed_audio" => {
+                fixture.receipt.components[0]
+                    .members
+                    .push(super::AssetFile {
+                        path: "ffmpeg/avcodec-63.dll".into(),
+                        size_bytes: 5,
+                        sha256: sha256_bytes(b"codec"),
+                    });
+            }
+            "audio_duplicate" => {
+                let duplicate = fixture.receipt.audio_assets.component.members[0].clone();
+                fixture
+                    .receipt
+                    .audio_assets
+                    .component
+                    .members
+                    .push(duplicate);
+            }
+            "audio_base_path" => {
+                fixture.receipt.audio_assets.component.members[0].path = "xberg.exe".into();
+            }
+            "audio_bad_digest" => {
+                fixture.receipt.audio_assets.component.members[0].sha256 = "short".into();
+            }
+            "audio_archive" => {
+                fixture.receipt.audio_assets.component.archive = "wrong.zip".into();
+            }
+            _ => unreachable!(),
+        }
+        fixture.write_receipt(&root);
+        guard.set_runtime_dir(&root);
+        assert!(fixture.install().is_err(), "{case}");
+        assert!(fixture.requests.is_empty(), "{case}");
+        assert_eq!(fs::read(root.join("xberg.exe")).unwrap(), b"base engine");
+    }
+}
+
+#[test]
+fn install_audio_members_rejects_non_optional_and_missing_source() {
+    let guard = redirect_component_env();
+    let root = guard.root.path().join("target");
+    let source = guard.root.path().join("source");
+    let staging = guard.root.path().join("staging");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&staging).unwrap();
+    let fixture = AudioFixture::new();
+    let base_member = super::AssetFile {
+        path: "xberg.exe".into(),
+        size_bytes: 1,
+        sha256: sha256_bytes(b"x"),
+    };
+    let error = super::install_audio_members(
+        &root,
+        &source,
+        std::slice::from_ref(&base_member),
+        &staging,
+        &AtomicBool::new(false),
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert!(error.contains("拒绝通过音频安装覆盖基础文件"), "{error}");
+
+    let member = fixture.receipt.audio_assets.component.members[0].clone();
+    assert!(super::install_audio_members(
+        &root,
+        &source,
+        std::slice::from_ref(&member),
+        &staging,
+        &AtomicBool::new(false),
+        || Ok(()),
+    )
+    .is_err());
+    assert!(!root.join(&member.path).exists());
+}
+
+#[test]
+fn bundled_missing_falls_back_to_old_source() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("old");
+    fixture.prepare_migration_base(&old);
+    guard.set_runtime_dir(&old);
+    let mut progress = Vec::new();
+    let result = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |message| progress.push(message),
+        |_, _| panic!("随包目录缺失时不能激活"),
+    )
+    .unwrap();
+    assert_eq!(result, old);
+    assert!(progress
+        .iter()
+        .any(|message| message.contains("继续使用原运行目录")));
+}
+
+#[test]
+fn migration_previous_equals_bundled_activates_directly() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let bundle = guard.root.path().join("bundle");
+    fixture.prepare_migration_base(&bundle);
+    let canonical = fs::canonicalize(&bundle).unwrap();
+    guard.set_runtime_dir(&canonical);
+    guard.set_bundled_dir(&bundle);
+    let mut preserve_seen = None;
+    let result = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |_| {},
+        |_root, preserve_media| {
+            preserve_seen = Some(preserve_media);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(result, canonical);
+    assert_eq!(preserve_seen, Some(false));
+}
+
+#[test]
+fn migration_activation_reply_lost_but_committed_keeps_new_source() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("old");
+    let bundle = guard.root.path().join("bundle");
+    fixture.prepare_migration_base(&old);
+    fixture.write_audio(&old);
+    fixture.prepare_migration_base(&bundle);
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    let result = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |_| {},
+        |root, _preserve_media| {
+            std::env::set_var(super::runtime::TEST_RUNTIME_DIR_ENV, root);
+            Err("reply lost".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(result, fs::canonicalize(&bundle).unwrap());
+    super::verify_component(
+        &bundle,
+        &fixture.receipt.audio_assets.component,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+}
+
+#[test]
+fn migration_activation_uncertain_keeps_installed_members() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("old");
+    let bundle = guard.root.path().join("bundle");
+    fixture.prepare_migration_base(&old);
+    fixture.write_audio(&old);
+    fixture.prepare_migration_base(&bundle);
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    let error = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |_| {},
+        |_root, _preserve_media| {
+            std::env::set_var(super::runtime::TEST_RUNTIME_DIR_ENV, "relative-runtime");
+            Err("confirm lost".to_string())
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("暂不可确认"), "{error}");
+    assert!(bundle.join("ffmpeg/avcodec-63.dll").is_file());
+    assert_eq!(fs::read(bundle.join("xberg.exe")).unwrap(), b"base engine");
+}
+
+#[test]
+fn failed_audio_rollback_preserves_backup_when_target_is_occupied() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("old");
+    let bundle = guard.root.path().join("bundle");
+    fixture.prepare_migration_base(&old);
+    fixture.write_audio(&old);
+    fixture.prepare_migration_base(&bundle);
+    let target = bundle.join("ffmpeg/avcodec-63.dll");
+    fs::create_dir(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"old incomplete codec").unwrap();
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    let mut diagnostics = Vec::new();
+    let result = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |message| diagnostics.push(message),
+        |_, _| {
+            fs::remove_file(&target).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("other"), b"outside writer").unwrap();
+            Err("代理拒绝切换".into())
+        },
+    )
+    .unwrap();
+    assert_eq!(result, old);
+    assert_eq!(fs::read(target.join("other")).unwrap(), b"outside writer");
+    assert!(!bundle.join("models/vad/silero_vad.onnx").exists());
+    assert!(diagnostics
+        .iter()
+        .any(|message| message.contains("原文件备份保留于")));
+    let staging = fs::read_dir(&bundle)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("recovery-required").is_file())
+        .expect("rollback must retain the only recoverable copy");
+    assert!(fs::read_dir(staging).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        entry.file_name().to_string_lossy().starts_with("backup-")
+            && fs::read(entry.path()).unwrap() == b"old incomplete codec"
+    }));
 }

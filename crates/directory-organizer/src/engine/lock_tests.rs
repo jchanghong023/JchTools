@@ -1,5 +1,4 @@
 use super::actions::*;
-use super::planning::*;
 use super::*;
 use crate::planner::path_is_at_or_below;
 use jchtools_file_core::{
@@ -451,39 +450,4 @@ use std::{
         apply(&task.directory, TaskContext::default()).unwrap();
         assert_eq!(fs::read(root.join("文档/keep.txt")).unwrap(), b"identical");
         assert!(!root.join("temporary.tmp").exists());
-    }
-// 覆盖 P-10/S-01：独立进程安装真实磁盘logger，目标容器被文件占用仍保留源项。
-#[test]
-    #[rustfmt::skip]
-    fn r01_failed_item_reason_is_written_to_isolated_disk_log() {
-        const CHILD_ENV: &str = "JCH_R01_DIAGNOSTIC_CHILD";
-        if std::env::var_os(CHILD_ENV).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "engine::lock_tests::r01_failed_item_reason_is_written_to_isolated_disk_log", "--nocapture"])
-                .env(CHILD_ENV, "1")
-                .output().unwrap();
-            assert!(output.status.success(), "隔离子进程失败：{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            return;
-        }
-        let (_temp, root, state) = r01_fixture();
-        let guard = jchtools_foundation::logging::init(&state).expect("独立测试进程必须初始化隔离磁盘日志");
-        fs::write(root.join("文档"), b"container occupied").unwrap();
-        fs::write(root.join("blocked.txt"), b"source preserved").unwrap();
-        let planned = prepare_at(&root, Config::default(), TaskContext::default(), &state).unwrap();
-        assert!(planned.summary.errors > 0);
-        assert_eq!(planned.summary.planned_move, 0);
-        let applied = apply(&planned.directory, TaskContext::default()).unwrap();
-        assert!(applied.summary.errors > 0);
-        assert_eq!(fs::read(root.join("blocked.txt")).unwrap(), b"source preserved");
-        assert_eq!(fs::read(root.join("文档")).unwrap(), b"container occupied");
-        drop(guard);
-        let found = fs::read_dir(state.join(jchtools_foundation::logging::LOG_DIR)).unwrap()
-            .map(|entry| entry.unwrap())
-            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("log"))
-            .any(|entry| fs::read_to_string(entry.path()).unwrap().lines().any(|line| {
-                line.contains("task_item_failed") && line.contains("blocked.txt")
-                    && line.contains("reason") && line.contains("同名文件占用")
-                    && line.contains("已保留源项")
-            }));
-        assert!(found, "实际磁盘逐文件失败日志必须包含去敏原因，不能只给source/result");
     }

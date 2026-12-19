@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::ComponentHandle;
+use slint::{fontique_012::fontique, ComponentHandle};
 
 // Slint 生成代码在内部嵌入桩发射 todo!，并在生成的属性升级路径使用
 // unwrap、生成大量对外不可达的 pub 项；与主窗口相同，仅隔离生成模块，
@@ -79,63 +79,49 @@ impl std::fmt::Display for ResultWindowError {
 
 impl std::error::Error for ResultWindowError {}
 
-/// 进程级字体注册状态（O-13）：模型常驻于服务生命周期，字体文件在服务生命
-/// 周期内不变，注册一次即可。「取消 → 后台重载」路径每次 ModelLoaded(Ok) 都
-/// 会走到这里——若每次都重新读取 16MB 字体并注册新 blob，fontique 是否去重
-/// 并无保证，存在无界的重复注册内存增长风险；第二次及以后调用直接跳过读取
-/// 与注册。
+/// 进程级字体注册状态（O-13）：后台重载模型时不重复注册同一份内置字体。
 static FONT_REGISTERED: OnceLock<()> = OnceLock::new();
 
 /// O-05/O-21：字体编入服务程序，新安装和登录自启均不依赖字体缓存。
 pub(crate) const EMBEDDED_FONT: &[u8] =
     include_bytes!("../../../resources/fonts/NotoSansMonoCJKsc-Regular.otf");
 
-/// 向 Slint 字体库注册 OCR 资产中的等宽字体；缺失或损坏均显式报错。进程级
-/// 只注册一次（见 `FONT_REGISTERED`），重复调用是幂等的。
+/// 向 Slint 字体库注册内置等宽字体，同一进程只注册一次。
 ///
 /// # Errors
-/// 字体文件缺失、损坏或 Slint 后端初始化失败。
-pub fn register_fonts(font_dir: &Path) -> Result<(), ResultWindowError> {
-    jchtools_foundation::perf_span!("screenshot_result_fonts");
-    let font = font_dir.join("NotoSansMonoCJKsc-Regular.otf");
-    ensure_font_registered(
+/// 字体损坏或 Slint 后端初始化失败。
+pub fn register_fonts(_font_dir: &Path) -> Result<(), ResultWindowError> {
+    register_fonts_with(
         &FONT_REGISTERED,
-        &font,
-        |_| Ok(EMBEDDED_FONT.to_vec()),
-        register_font_blob,
+        EMBEDDED_FONT,
+        || {
+            // 共享字体库依赖 Slint 平台上下文；先初始化后端。
+            slint::spawn_local(std::future::ready(()))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        },
+        slint::fontique_012::shared_collection,
     )
 }
 
-/// 注册字体 blob（共享字体库依赖已创建的平台上下文，spawn_local 初始化
-/// Slint 后端）。
-fn register_font_blob(bytes: Vec<u8>) -> Result<(), ResultWindowError> {
-    slint::spawn_local(std::future::ready(()))
-        .map_err(|e| ResultWindowError::FontUnavailable(format!("窗口后端不可用：{e}")))?;
-    let blob = slint::fontique_012::fontique::Blob::new(Arc::new(bytes));
-    let fonts = slint::fontique_012::shared_collection().register_fonts(blob, None);
-    if fonts.is_empty() {
-        return Err(ResultWindowError::FontUnavailable("字体文件损坏".into()));
-    }
-    Ok(())
-}
-
-/// 幂等注册核心：`registered` 已置位时跳过读取与注册；仅成功注册后才置位，
-/// 失败不置位，下次调用（如用户重试加载模型）仍会重新读取并注册。
-fn ensure_font_registered(
+fn register_fonts_with(
     registered: &OnceLock<()>,
-    font: &Path,
-    load: impl FnOnce(&Path) -> Result<Vec<u8>, ResultWindowError>,
-    register: impl FnOnce(Vec<u8>) -> Result<(), ResultWindowError>,
+    bytes: &'static [u8],
+    initialize: impl FnOnce() -> Result<(), String>,
+    collection: impl FnOnce() -> fontique::Collection,
 ) -> Result<(), ResultWindowError> {
+    jchtools_foundation::perf_span!("screenshot_result_fonts");
     if registered.get().is_some() {
         return Ok(());
     }
-    let bytes = load(font)?;
-    let outcome = register(bytes);
-    if outcome.is_ok() {
-        let _ = registered.set(());
+    initialize().map_err(|e| ResultWindowError::FontUnavailable(format!("窗口后端不可用：{e}")))?;
+    // Blob 持有静态字节的引用，避免复制内置字体。
+    let blob = fontique::Blob::new(Arc::new(bytes));
+    if collection().register_fonts(blob, None).is_empty() {
+        return Err(ResultWindowError::FontUnavailable("字体文件损坏".into()));
     }
-    outcome
+    let _ = registered.set(());
+    Ok(())
 }
 
 /// US 键盘布局 Shift+符号的反向映射表（O-14 热键录制）：Slint 录制到的
@@ -186,7 +172,35 @@ pub fn normalize_shift_key(shift: bool, key: &str) -> String {
 /// 读取 Windows 当前用户的应用主题；非 Windows 后端保持浅色默认。
 #[cfg(windows)]
 fn system_theme_is_dark() -> bool {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    use windows_sys::Win32::System::Registry::RegGetValueW;
+    system_theme_with(|root, path, name, flags, value, size| {
+        // SAFETY: 两个字符串已 NUL 结尾，value 和 size 是配套 DWORD 输出。
+        unsafe {
+            RegGetValueW(
+                root,
+                path.as_ptr(),
+                name.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::from_mut(value).cast(),
+                size,
+            )
+        }
+    })
+}
+
+#[cfg(windows)]
+fn system_theme_with(
+    read: impl FnOnce(
+        windows_sys::Win32::System::Registry::HKEY,
+        &[u16],
+        &[u16],
+        u32,
+        &mut u32,
+        &mut u32,
+    ) -> u32,
+) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let path: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -197,18 +211,15 @@ fn system_theme_is_dark() -> bool {
         .collect();
     let mut value = 1u32;
     let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(u32::MAX);
-    // SAFETY: path/name 均为 NUL 结尾的 UTF-16；value/size 是配套 DWORD 输出缓冲区。
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            name.as_ptr(),
-            RRF_RT_REG_DWORD,
-            std::ptr::null_mut(),
-            (&raw mut value).cast(),
-            &raw mut size,
-        )
-    };
+    let status = read(
+        HKEY_CURRENT_USER,
+        &path,
+        &name,
+        RRF_RT_REG_DWORD,
+        &mut value,
+        &mut size,
+    );
+    let dark = theme_is_dark(status, value);
     tracing::debug!(
         component = "system_theme",
         event = "theme_registry_read",
@@ -219,9 +230,14 @@ fn system_theme_is_dark() -> bool {
         value_type = "DWORD",
         status,
         value = if status == 0 { Some(value) } else { None },
-        effective_dark = status == 0 && value == 0,
+        effective_dark = dark,
         "读取系统主题设置"
     );
+    dark
+}
+
+/// 主题判定（纯函数）：注册表读取成功且 AppsUseLightTheme 为 0 时为深色。
+fn theme_is_dark(status: u32, value: u32) -> bool {
     status == 0 && value == 0
 }
 
@@ -245,41 +261,80 @@ pub fn apply_settings_theme(window: &SettingsWindow) {
     SnapTheme::get(window).invoke_apply_dark(system_theme_is_dark());
 }
 
-fn activate_result_window(
-    window: &ResultWindow,
-    position: slint::PhysicalPosition,
-    size: slint::PhysicalSize,
-) -> bool {
-    // 窗口首次显示后才能得到目标显示器的 DPI；此时重新指定物理尺寸，
-    // 避免首次建窗的逻辑尺寸按 150% 缩放成超出工作区的大窗口。
-    window.window().set_size(size);
-    window.window().set_position(position);
-    let handle = window.window().window_handle();
-    if let Ok(native) = handle.window_handle() {
-        if let RawWindowHandle::Win32(win) = native.as_raw() {
-            let hwnd = win.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-            return present_result(hwnd, || {
-                // SAFETY: HWND 属于当前存活的 Slint 窗口。
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) != 0
-                }
-            });
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationStep {
+    Present,
+    Unpin,
+}
+
+type ActivationResult = Result<(), ActivationStep>;
+
+fn activate_after_dpi(
+    step: ActivationStep,
+    restore_physical_geometry: impl FnOnce(),
+    handle: impl FnOnce() -> Option<RawWindowHandle>,
+    present: impl FnOnce(windows_sys::Win32::Foundation::HWND) -> ActivationResult,
+) -> ActivationResult {
+    if step == ActivationStep::Present {
+        // 首次显示后 HWND 才知道目标显示器的 DPI；重设物理几何，避免按旧 DPI 放大。
+        restore_physical_geometry();
     }
-    false
+    if let Some(RawWindowHandle::Win32(win)) = handle() {
+        return present(win.hwnd.get() as windows_sys::Win32::Foundation::HWND);
+    }
+    Err(step)
+}
+
+fn present_native_result(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    step: ActivationStep,
+) -> ActivationResult {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, SetWindowPos, ShowWindow,
+    };
+    present_result(
+        hwnd,
+        step,
+        // SAFETY: HWND 属于当前存活的结果窗。
+        |window, command| unsafe { ShowWindow(window, command) },
+        // SAFETY: 同一结果窗在本次同步展示操作期间存活。
+        |window| unsafe { SetForegroundWindow(window) },
+        // SAFETY: 同步调整当前结果窗的层级。
+        |window, order, x, y, width, height, flags| unsafe {
+            SetWindowPos(window, order, x, y, width, height, flags)
+        },
+        // SAFETY: 读取当前线程最后一个 Win32 错误码，不访问指针。
+        || unsafe { GetLastError() },
+    )
 }
 
 fn present_result(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    activate: impl FnOnce() -> bool,
-) -> bool {
+    window: windows_sys::Win32::Foundation::HWND,
+    step: ActivationStep,
+    show: impl FnOnce(windows_sys::Win32::Foundation::HWND, i32) -> i32,
+    activate: impl FnOnce(windows_sys::Win32::Foundation::HWND) -> i32,
+    mut set_order: impl FnMut(
+        windows_sys::Win32::Foundation::HWND,
+        windows_sys::Win32::Foundation::HWND,
+        i32,
+        i32,
+        i32,
+        i32,
+        u32,
+    ) -> i32,
+    last_error: impl FnOnce() -> u32,
+) -> ActivationResult {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SW_SHOW,
+        HWND_NOTOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
     };
-    // SAFETY: HWND 属于当前存活的结果窗。
-    unsafe { ShowWindow(hwnd, SW_SHOW) };
-    let activated = activate();
+    let activated = if step == ActivationStep::Present {
+        // ShowWindow 的返回值是原先的可见状态；0 不表示本次显示失败。
+        let _ = show(window, SW_SHOW);
+        activate(window) != 0
+    } else {
+        false
+    };
     if activated {
         tracing::debug!(
             component = "ocr_result_window",
@@ -291,66 +346,116 @@ fn present_result(
     // O-21：切到其他应用后系统可能拒绝激活。只提升显示层级，立即解除置顶，
     // 不模拟按键、不接管其他线程的输入，也不在用户再次切走后重复前置。
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-    for (order, stage) in [(HWND_TOPMOST, "raise"), (HWND_NOTOPMOST, "unpin")] {
-        // 上次解除置顶失败时，即使本次激活成功也要恢复普通层级。
-        if activated && order == HWND_TOPMOST {
-            continue;
-        }
-        // SAFETY: 同步调整当前窗口的层级，位置和大小均保持不变。
-        if unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) } == 0 {
-            let error = std::io::Error::last_os_error();
+    for (order, stage) in zorder_stages(activated || step == ActivationStep::Unpin) {
+        if set_order(window, order, 0, 0, 0, 0, flags) == 0 {
+            let error = last_error();
             tracing::warn!(
                 component = "ocr_result_window",
                 event = "ocr_result_raise_failed",
-                stage, %error, "截图结果窗激活被拒，调整显示层级失败"
+                stage,
+                error,
+                "截图结果窗调整显示层级失败"
             );
-            return false;
+            // 已前置的窗口只重试解除置顶，避免用户切走后再次抢前台。
+            return Err(if order == HWND_NOTOPMOST {
+                ActivationStep::Unpin
+            } else {
+                ActivationStep::Present
+            });
         }
     }
-    if !activated {
+    if step == ActivationStep::Present && !activated {
         tracing::debug!(
             component = "ocr_result_window",
             event = "ocr_result_raised_without_focus",
             "系统拒绝激活，截图结果窗已前置并解除置顶"
         );
     }
-    true
+    Ok(())
 }
 
-fn schedule_activation(
-    window: slint::Weak<ResultWindow>,
+/// 层级调整次序（纯函数）：激活成功时只需解除可能残留的置顶；
+/// 未激活时先置顶露出、再解除置顶避免永久压住其他窗口。
+fn zorder_stages(activated: bool) -> Vec<(windows_sys::Win32::Foundation::HWND, &'static str)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST};
+    if activated {
+        vec![(HWND_NOTOPMOST, "unpin")]
+    } else {
+        vec![(HWND_TOPMOST, "raise"), (HWND_NOTOPMOST, "unpin")]
+    }
+}
+
+fn activate_or_retry(
+    attempt: u8,
+    visible: bool,
+    activate: impl FnOnce() -> ActivationResult,
+    retry: impl FnOnce(u8, ActivationStep),
+    fallback: impl FnOnce(&'static str),
+) {
+    if !visible {
+        return;
+    }
+    let Err(step) = activate() else {
+        return;
+    };
+    let stage = match step {
+        ActivationStep::Present => "foreground",
+        ActivationStep::Unpin => "unpin",
+    };
+    if attempt < 2 {
+        tracing::warn!(
+            component = "ocr_result_window",
+            event = "ocr_result_activation_retried",
+            stage,
+            attempt = u32::from(attempt) + 1,
+            "截图结果窗展示尚未完成，继续既有重试"
+        );
+        retry(attempt + 1, step);
+    } else {
+        tracing::warn!(
+            component = "ocr_result_window",
+            event = "ocr_result_activation_fallback",
+            stage,
+            attempt = u32::from(attempt) + 1,
+            fallback = "taskbar",
+            "截图结果窗前台切换重试结束，提示从任务栏切换"
+        );
+        fallback("结果窗已显示，请从任务栏切换到截图 OCR 结果");
+    }
+}
+
+fn schedule_activation<P: ResultPlatform>(
+    window: &ResultWindow,
+    platform: &P,
     position: slint::PhysicalPosition,
     size: slint::PhysicalSize,
     attempt: u8,
+    step: ActivationStep,
 ) {
     let delay = if attempt == 0 { 1 } else { 16 };
-    slint::Timer::single_shot(std::time::Duration::from_millis(delay), move || {
-        if let Some(window) = window.upgrade() {
-            if !window.window().is_visible() || activate_result_window(&window, position, size) {
-                return;
-            }
-            if attempt < 2 {
-                tracing::warn!(
-                    component = "ocr_result_window",
-                    event = "ocr_result_activation_retried",
-                    stage = "foreground",
-                    attempt = u32::from(attempt) + 1,
-                    "截图结果窗尚未切换到前台，继续既有重试"
-                );
-                schedule_activation(window.as_weak(), position, size, attempt + 1);
-            } else {
-                tracing::warn!(
-                    component = "ocr_result_window",
-                    event = "ocr_result_activation_fallback",
-                    stage = "foreground",
-                    attempt = u32::from(attempt) + 1,
-                    fallback = "taskbar",
-                    "截图结果窗前台切换重试结束，提示从任务栏切换"
-                );
-                // 信息性提示保持 accent 蓝色（U-06：信息蓝、错误红）。
-                window.set_hint_error(false);
-                window.set_hint("结果窗已显示，请从任务栏切换到截图 OCR 结果".into());
-            }
+    let weak = window.as_weak();
+    let next = platform.clone();
+    platform.after_delay(std::time::Duration::from_millis(delay), move || {
+        if let Some(window) = weak.upgrade() {
+            activate_or_retry(
+                attempt,
+                next.is_visible(&window),
+                || {
+                    activate_after_dpi(
+                        step,
+                        || next.place(&window, position, size),
+                        || next.native_handle(&window),
+                        |hwnd| next.present_native(hwnd, step),
+                    )
+                },
+                |attempt, step| schedule_activation(&window, &next, position, size, attempt, step),
+                |hint| {
+                    // 延迟的前台兜底提示不能盖掉用户复制时遇到的错误。
+                    if !window.get_hint_error() {
+                        set_result_hint(&window, false, hint);
+                    }
+                },
+            );
         }
     });
 }
@@ -360,6 +465,216 @@ fn schedule_activation(
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn scaled_extent(extent: i32) -> i32 {
     ((extent as f32 * 0.8) as i32).clamp(1, extent.max(1))
+}
+
+/// 结果窗几何（纯函数）：工作区非正显式拒绝（S9-12），尺寸取 80% 并居中。
+fn result_window_geometry(
+    monitor_work_area: (i32, i32, i32, i32),
+) -> Result<(slint::PhysicalPosition, slint::PhysicalSize), ResultWindowError> {
+    let (wx, wy, ww, wh) = monitor_work_area;
+    if ww <= 0 || wh <= 0 {
+        return Err(ResultWindowError::CreateFailed(
+            "显示器工作区尺寸无效".into(),
+        ));
+    }
+    let width = scaled_extent(ww);
+    let height = scaled_extent(wh);
+    // scaled_extent 已保证两边为正。
+    let size = slint::PhysicalSize::new(width.cast_unsigned(), height.cast_unsigned());
+    let position = slint::PhysicalPosition::new(wx + (ww - width) / 2, wy + (wh - height) / 2);
+    Ok((position, size))
+}
+
+fn copy_result(
+    text: &str,
+    copy: impl FnOnce(&str) -> Result<(), String>,
+    dismiss: impl FnOnce(),
+    display_error: impl FnOnce(String),
+) {
+    match copy(text) {
+        Ok(()) => dismiss(),
+        Err(reason) => display_error(format!("复制失败：{reason}")),
+    }
+}
+
+trait ResultPlatform: Clone + 'static {
+    fn is_dark(&self) -> bool;
+    fn place(
+        &self,
+        window: &ResultWindow,
+        position: slint::PhysicalPosition,
+        size: slint::PhysicalSize,
+    );
+    fn show(&self, window: &ResultWindow) -> Result<(), String>;
+    fn hide(&self, window: &ResultWindow);
+    fn is_visible(&self, window: &ResultWindow) -> bool;
+    fn native_handle(&self, window: &ResultWindow) -> Option<RawWindowHandle>;
+    fn present_native(
+        &self,
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        step: ActivationStep,
+    ) -> ActivationResult;
+    fn after_delay(&self, delay: std::time::Duration, callback: impl FnOnce() + 'static);
+
+    #[cfg(feature = "perf-tracing")]
+    fn observe_rendering(
+        &self,
+        window: &ResultWindow,
+        observer: impl Fn(slint::RenderingState) + 'static,
+    ) -> bool;
+}
+
+#[derive(Clone, Copy)]
+struct Desktop {
+    read_theme: fn() -> bool,
+}
+
+const DESKTOP: Desktop = Desktop {
+    read_theme: system_theme_is_dark,
+};
+
+impl ResultPlatform for Desktop {
+    fn is_dark(&self) -> bool {
+        (self.read_theme)()
+    }
+    fn place(
+        &self,
+        window: &ResultWindow,
+        position: slint::PhysicalPosition,
+        size: slint::PhysicalSize,
+    ) {
+        window.window().set_size(size);
+        window.window().set_position(position);
+    }
+    fn show(&self, window: &ResultWindow) -> Result<(), String> {
+        window.show().map_err(|e| e.to_string())
+    }
+    fn hide(&self, window: &ResultWindow) {
+        let _ = window.hide();
+    }
+    fn is_visible(&self, window: &ResultWindow) -> bool {
+        window.window().is_visible()
+    }
+    fn native_handle(&self, window: &ResultWindow) -> Option<RawWindowHandle> {
+        let handle = window.window().window_handle();
+        handle.window_handle().ok().map(|handle| handle.as_raw())
+    }
+    fn present_native(
+        &self,
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        step: ActivationStep,
+    ) -> ActivationResult {
+        present_native_result(hwnd, step)
+    }
+    fn after_delay(&self, delay: std::time::Duration, callback: impl FnOnce() + 'static) {
+        slint::Timer::single_shot(delay, callback);
+    }
+    #[cfg(feature = "perf-tracing")]
+    fn observe_rendering(
+        &self,
+        window: &ResultWindow,
+        observer: impl Fn(slint::RenderingState) + 'static,
+    ) -> bool {
+        window
+            .window()
+            .set_rendering_notifier(move |state, _| observer(state))
+            .is_ok()
+    }
+}
+
+fn set_result_hint(window: &ResultWindow, error: bool, hint: &str) {
+    window.set_hint_error(error);
+    window.set_hint(hint.into());
+}
+
+fn dismiss_result(window: &ResultWindow, platform: &impl ResultPlatform) {
+    window.set_ocr_text("".into());
+    platform.hide(window);
+}
+
+fn show_result_with<P: ResultPlatform>(
+    text: &str,
+    monitor_work_area: (i32, i32, i32, i32),
+    platform: &P,
+    on_copy_all: impl Fn(&str) -> Result<(), String> + 'static,
+) -> Result<ResultWindowHandle, ResultWindowError> {
+    #[cfg(feature = "perf-tracing")]
+    let task_span = tracing::Span::current();
+    jchtools_foundation::perf_span!("screenshot_result_window");
+    let (position, size) = result_window_geometry(monitor_work_area)?;
+    let window = ResultWindow::new().map_err(|e| ResultWindowError::CreateFailed(e.to_string()))?;
+    SnapTheme::get(&window).invoke_apply_dark(platform.is_dark());
+    window.set_ocr_text(text.into());
+    platform.place(&window, position, size);
+
+    let weak = window.as_weak();
+    let copy_platform = platform.clone();
+    window.on_copy_all(move || {
+        if let Some(window) = weak.upgrade() {
+            let full = window.get_ocr_text();
+            copy_result(
+                full.as_str(),
+                &on_copy_all,
+                || dismiss_result(&window, &copy_platform),
+                // S9-02 / U-06：复制失败按错误提示展示。
+                |hint| set_result_hint(&window, true, &hint),
+            );
+        }
+    });
+    let weak = window.as_weak();
+    let close_platform = platform.clone();
+    let close = move || {
+        if let Some(window) = weak.upgrade() {
+            dismiss_result(&window, &close_platform);
+        }
+    };
+    window.on_close_requested(close.clone());
+    window.window().on_close_requested(move || {
+        close();
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+
+    #[cfg(feature = "perf-tracing")]
+    let (presentation, render_observer_supported) = {
+        let presentation = Arc::new(std::sync::Mutex::new(ResultFramePerf {
+            frame: Some(tracing::info_span!(
+                target: "perf", parent: &task_span, "screenshot_result_first_frame"
+            )),
+            task: Some(task_span),
+        }));
+        let observer = Arc::clone(&presentation);
+        let supported = platform.observe_rendering(&window, move |state| {
+            if matches!(state, slint::RenderingState::AfterRendering) {
+                observer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .finish("success", "first_after_rendering");
+            }
+        });
+        (presentation, supported)
+    };
+
+    platform
+        .show(&window)
+        .map_err(ResultWindowError::CreateFailed)?;
+    #[cfg(feature = "perf-tracing")]
+    if !render_observer_supported {
+        // 软件后端可能不支持首帧通知；show 返回并不代表已绘制。
+        presentation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish("unobserved", "show_returned");
+    }
+    // winit 首次事件循环迭代后才保证 HWND 可用。
+    schedule_activation(
+        &window,
+        platform,
+        position,
+        size,
+        0,
+        ActivationStep::Present,
+    );
+    Ok(ResultWindowHandle { inner: window })
 }
 
 impl ResultWindowHandle {
@@ -381,108 +696,21 @@ impl ResultWindowHandle {
     where
         F: Fn(&str) -> Result<(), String> + 'static,
     {
-        #[cfg(feature = "perf-tracing")]
-        let task_span = tracing::Span::current();
-        jchtools_foundation::perf_span!("screenshot_result_window");
-        let window =
-            ResultWindow::new().map_err(|e| ResultWindowError::CreateFailed(e.to_string()))?;
-        apply_system_theme(&window);
-        window.set_ocr_text(text.into());
+        show_result_with(text, monitor_work_area, &DESKTOP, on_copy_all)
+    }
 
-        // Slint 的窗口 API 使用物理像素；尺寸与位置取截图屏幕自己的工作区。
-        let (wx, wy, ww, wh) = monitor_work_area;
-        // S9-12：非正工作区（宽或高 ≤ 0）显式拒绝，不得经 scaled_extent 钳成
-        // 1×1 继续建窗（截图侧 capture() 已同步校验，此处为结果窗侧防线）。
-        if ww <= 0 || wh <= 0 {
-            return Err(ResultWindowError::CreateFailed(
-                "显示器工作区尺寸无效".into(),
-            ));
-        }
-        let width = scaled_extent(ww);
-        let height = scaled_extent(wh);
-        let size = slint::PhysicalSize::new(
-            u32::try_from(width)
-                .map_err(|_| ResultWindowError::CreateFailed("窗口宽度无效".into()))?,
-            u32::try_from(height)
-                .map_err(|_| ResultWindowError::CreateFailed("窗口高度无效".into()))?,
-        );
-        window.window().set_size(size);
-        window.window().set_position(slint::PhysicalPosition::new(
-            wx + (ww - width) / 2,
-            wy + (wh - height) / 2,
-        ));
-
-        let weak = window.as_weak();
-        window.on_copy_all(move || {
-            if let Some(w) = weak.upgrade() {
-                let full = w.get_ocr_text().to_string();
-                match on_copy_all(&full) {
-                    Ok(()) => {
-                        w.set_ocr_text("".into());
-                        let _ = w.hide();
-                    }
-                    // S9-02（U-06：错误用红色）：复制失败是错误提示，置错误态
-                    // 走 danger 令牌，不再用 accent 蓝色。
-                    Err(reason) => {
-                        w.set_hint_error(true);
-                        w.set_hint(format!("复制失败：{reason}").into());
-                    }
-                }
-            }
-        });
-        let close = window.as_weak();
-        window.on_close_requested(move || {
-            if let Some(w) = close.upgrade() {
-                w.set_ocr_text("".into());
-                let _ = w.hide();
-            }
-        });
-        let native_close = window.as_weak();
-        window.window().on_close_requested(move || {
-            if let Some(w) = native_close.upgrade() {
-                w.set_ocr_text("".into());
-                let _ = w.hide();
-            }
-            slint::CloseRequestResponse::KeepWindowShown
-        });
-
-        #[cfg(feature = "perf-tracing")]
-        let (presentation, render_observer_supported) = {
-            let presentation = Arc::new(std::sync::Mutex::new(ResultFramePerf {
-                frame: Some(tracing::info_span!(
-                    target: "perf", parent: &task_span, "screenshot_result_first_frame"
-                )),
-                task: Some(task_span),
-            }));
-            let observer = Arc::clone(&presentation);
-            let supported = window
-                .window()
-                .set_rendering_notifier(move |state, _| {
-                    if matches!(state, slint::RenderingState::AfterRendering) {
-                        observer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .finish("success", "first_after_rendering");
-                    }
-                })
-                .is_ok();
-            (presentation, supported)
-        };
-        window
-            .show()
-            .map_err(|e| ResultWindowError::CreateFailed(e.to_string()))?;
-        #[cfg(feature = "perf-tracing")]
-        if !render_observer_supported {
-            // 软件后端等可能不支持首帧通知，不能把 show 返回冒报为实际绘制完成。
-            presentation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .finish("unobserved", "show_returned");
-        }
-        let position = slint::PhysicalPosition::new(wx + (ww - width) / 2, wy + (wh - height) / 2);
-        // winit 首次事件循环迭代后才保证 HWND 可用。
-        schedule_activation(window.as_weak(), position, size, 0);
-        Ok(Self { inner: window })
+    #[cfg(test)]
+    pub(crate) fn in_memory(text: &str, area: (i32, i32, i32, i32)) -> Result<Self, String> {
+        crate::init_model_platform();
+        show_result_with(
+            text,
+            area,
+            &Desktop {
+                read_theme: || false,
+            },
+            |_| panic!("结果替换不能主动复制正文"),
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Slint 事件循环的单次驱动入口由服务消息循环集成（服务侧轮询），
@@ -495,7 +723,7 @@ impl ResultWindowHandle {
     /// 窗口是否仍可见。
     #[must_use]
     pub fn is_visible(&self) -> bool {
-        self.inner.window().is_visible()
+        DESKTOP.is_visible(&self.inner)
     }
 
     /// 刷新当前结果窗的系统主题；服务定时调用以覆盖运行期间的主题切换。
@@ -505,8 +733,7 @@ impl ResultWindowHandle {
 
     /// 主动关闭并清空（新截图前隐藏旧结果，O-20）。
     pub fn hide_and_clear(&self) {
-        self.inner.set_ocr_text("".into());
-        let _ = self.inner.hide();
+        dismiss_result(&self.inner, &DESKTOP);
     }
 }
 
@@ -524,3 +751,544 @@ impl ResultWindowHandle {
 )]
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "service/protocol/test_events.rs"]
+mod test_events;
+
+#[cfg(test)]
+mod presentation_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{
+        activate_or_retry, copy_result, present_result, ActivationResult, ActivationStep,
+        ResultWindowError,
+    };
+    use std::cell::{Cell, RefCell};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST};
+
+    #[test]
+    fn result_activation_restores_physical_geometry_even_when_handle_is_not_ready() {
+        use super::activate_after_dpi;
+        use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
+        use std::num::NonZeroIsize;
+
+        let size = Cell::new((1200, 720));
+        assert_eq!(
+            activate_after_dpi(
+                ActivationStep::Present,
+                || size.set((800, 480)),
+                || None,
+                |_| panic!("窗口句柄尚未就绪")
+            ),
+            Err(ActivationStep::Present)
+        );
+        assert_eq!(size.get(), (800, 480));
+        let ready = Cell::new(false);
+        assert_eq!(
+            activate_after_dpi(
+                ActivationStep::Present,
+                || ready.set(true),
+                || Some(RawWindowHandle::Win32(Win32WindowHandle::new(
+                    NonZeroIsize::new(42).unwrap()
+                ))),
+                |hwnd| {
+                    assert!(ready.get(), "须用目标显示器 DPI 恢复尺寸后再前置");
+                    assert_eq!(hwnd as usize, 42);
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn registry_query_requires_a_readable_light_mode_dword() {
+        use super::system_theme_with;
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+        for (status, value, dark) in [
+            (0, 0, true),
+            (0, 1, false),
+            (0, 9, false),
+            (2, 0, false),
+            (5, 0, false),
+        ] {
+            assert_eq!(
+                system_theme_with(|root, path, name, flags, out, size| {
+                    assert_eq!(root, HKEY_CURRENT_USER);
+                    assert_eq!(flags, RRF_RT_REG_DWORD);
+                    assert_eq!(*size, 4);
+                    let decode = |s: &[u16]| {
+                        assert_eq!(s.last(), Some(&0));
+                        String::from_utf16(&s[..s.len() - 1]).unwrap()
+                    };
+                    assert!(decode(path).ends_with(r"Themes\Personalize"));
+                    assert_eq!(decode(name), "AppsUseLightTheme");
+                    *out = value;
+                    status
+                }),
+                dark
+            );
+        }
+    }
+
+    use super::{show_result_with, ResultPlatform, ResultWindow};
+    use slint::{PhysicalPosition, PhysicalSize};
+    use std::rc::Rc;
+
+    #[cfg(feature = "perf-tracing")]
+    type FrameObserver = Box<dyn Fn(slint::RenderingState)>;
+
+    #[derive(Default)]
+    struct SurfaceState {
+        visible: Cell<bool>,
+        place: Cell<Option<(PhysicalPosition, PhysicalSize)>>,
+        native: Option<NativeFixture>,
+        fail: bool,
+        #[cfg(feature = "perf-tracing")]
+        accepts_frames: bool,
+        #[cfg(feature = "perf-tracing")]
+        observer: RefCell<Option<FrameObserver>>,
+    }
+
+    type Activation = Box<dyn FnOnce()>;
+
+    #[derive(Clone)]
+    struct Surface {
+        state: Rc<SurfaceState>,
+        schedule: std::sync::mpsc::Sender<Activation>,
+    }
+
+    impl Surface {
+        fn new(state: SurfaceState) -> (Self, std::sync::mpsc::Receiver<Activation>) {
+            let (schedule, pending) = std::sync::mpsc::channel();
+            (
+                Self {
+                    state: Rc::new(state),
+                    schedule,
+                },
+                pending,
+            )
+        }
+    }
+
+    impl ResultPlatform for Surface {
+        fn is_dark(&self) -> bool {
+            false
+        }
+        fn place(&self, _: &ResultWindow, position: PhysicalPosition, size: PhysicalSize) {
+            self.state.place.set(Some((position, size)));
+        }
+        fn show(&self, _: &ResultWindow) -> Result<(), String> {
+            if self.state.fail {
+                Err("显示不可用".into())
+            } else {
+                self.state.visible.set(true);
+                Ok(())
+            }
+        }
+        fn hide(&self, window: &ResultWindow) {
+            assert!(window.get_ocr_text().is_empty(), "隐藏前必须清除识别正文");
+            self.state.visible.set(false);
+        }
+        fn is_visible(&self, _: &ResultWindow) -> bool {
+            self.state.visible.get()
+        }
+        fn native_handle(&self, _: &ResultWindow) -> Option<raw_window_handle::RawWindowHandle> {
+            self.state.native.as_ref().map(|_| {
+                raw_window_handle::RawWindowHandle::Win32(
+                    raw_window_handle::Win32WindowHandle::new(
+                        std::num::NonZeroIsize::new(42).unwrap(),
+                    ),
+                )
+            })
+        }
+        fn present_native(
+            &self,
+            hwnd: windows_sys::Win32::Foundation::HWND,
+            step: ActivationStep,
+        ) -> ActivationResult {
+            assert_eq!(hwnd as usize, 42);
+            self.state.native.as_ref().unwrap().run(hwnd, step)
+        }
+        fn after_delay(&self, _: std::time::Duration, callback: impl FnOnce() + 'static) {
+            self.schedule.send(Box::new(callback)).unwrap();
+        }
+        #[cfg(feature = "perf-tracing")]
+        fn observe_rendering(
+            &self,
+            _: &ResultWindow,
+            observer: impl Fn(slint::RenderingState) + 'static,
+        ) -> bool {
+            if self.state.accepts_frames {
+                self.state.observer.replace(Some(Box::new(observer)));
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn result_lifecycle_preserves_exact_text_on_copy_failure_and_clears_it_on_copy_or_close() {
+        crate::init_model_platform();
+        let text = "年  月  日\n明细\t合计";
+        let area = (-1040, 40, 1000, 600);
+        let busy = Rc::new(Cell::new(true));
+        let clipboard = Rc::new(RefCell::new(String::new()));
+        let (platform, pending) = Surface::new(SurfaceState::default());
+        let handle = show_result_with(text, area, &platform, {
+            let busy = Rc::clone(&busy);
+            let clipboard = Rc::clone(&clipboard);
+            move |text| {
+                if busy.get() {
+                    return Err("剪贴板被占用".into());
+                }
+                clipboard.replace(text.into());
+                Ok(())
+            }
+        })
+        .unwrap();
+        let expected_geometry = (
+            PhysicalPosition::new(-940, 100),
+            PhysicalSize::new(800, 480),
+        );
+        let surface = &platform.state;
+        let window = handle.as_weak().upgrade().unwrap();
+        assert_eq!(surface.place.get(), Some(expected_geometry));
+        for _ in 0..3 {
+            surface.place.set(None);
+            pending.try_recv().unwrap()();
+            assert_eq!(surface.place.get(), Some(expected_geometry));
+        }
+        assert!(pending.try_recv().is_err());
+        assert!(!window.get_hint_error());
+        assert!(window.get_hint().contains("任务栏"));
+
+        window.invoke_copy_all();
+        assert_eq!(window.get_ocr_text().as_str(), text);
+        assert!(surface.visible.get());
+        assert!(window.get_hint_error());
+        assert_eq!(window.get_hint().as_str(), "复制失败：剪贴板被占用");
+
+        busy.set(false);
+        window.invoke_copy_all();
+        assert_eq!(&*clipboard.borrow(), text);
+        assert!(!surface.visible.get());
+        assert!(window.get_ocr_text().is_empty());
+
+        let (platform, pending) = Surface::new(SurfaceState::default());
+        let handle = show_result_with(text, area, &platform, |_| panic!("手动关闭不复制")).unwrap();
+        let weak = handle.as_weak();
+        let window = weak.upgrade().unwrap();
+        window.invoke_close_requested();
+        assert!(!platform.state.visible.get());
+        assert!(window.get_ocr_text().is_empty());
+        platform.state.place.set(None);
+        pending.try_recv().unwrap()();
+        assert!(platform.state.place.get().is_none(), "关闭后不应再次激活");
+        assert!(window.get_hint().is_empty());
+        assert!(pending.try_recv().is_err());
+        drop(window);
+        drop(handle);
+        assert!(weak.upgrade().is_none(), "交互回调不能保留已关闭的结果窗");
+    }
+
+    #[test]
+    fn delayed_focus_fallback_does_not_hide_a_copy_failure() {
+        crate::init_model_platform();
+        let text = "仍可重试复制的正文";
+        let (platform, pending) = Surface::new(SurfaceState::default());
+        let handle = show_result_with(text, (0, 0, 1000, 600), &platform, |_| {
+            Err("剪贴板被占用".into())
+        })
+        .unwrap();
+        let window = handle.as_weak().upgrade().unwrap();
+
+        window.invoke_copy_all();
+        for _ in 0..3 {
+            pending.try_recv().unwrap()();
+        }
+        assert_eq!(window.get_ocr_text().as_str(), text);
+        assert!(window.get_hint_error());
+        assert_eq!(window.get_hint().as_str(), "复制失败：剪贴板被占用");
+    }
+
+    #[test]
+    fn rejected_result_display_does_not_schedule_foreground_work() {
+        crate::init_model_platform();
+        let (platform, pending) = Surface::new(SurfaceState {
+            fail: true,
+            ..SurfaceState::default()
+        });
+        let failed = show_result_with("不应显示的正文", (0, 0, 1000, 600), &platform, |_| Ok(()));
+        assert!(
+            matches!(failed, Err(ResultWindowError::CreateFailed(reason)) if reason == "显示不可用")
+        );
+        assert!(pending.try_recv().is_err());
+    }
+
+    #[cfg(feature = "perf-tracing")]
+    #[test]
+    fn result_observation_finishes_only_after_render_and_reports_one_terminal_state() {
+        crate::init_model_platform();
+        let text = "私密正文";
+        let (_, events) = super::test_events::capture(|| {
+            for (accepts_frames, renders) in [(true, true), (false, false), (true, false)] {
+                let (platform, _pending) = Surface::new(SurfaceState {
+                    accepts_frames,
+                    ..SurfaceState::default()
+                });
+                let window =
+                    show_result_with(text, (0, 0, 1000, 600), &platform, |_| Ok(())).unwrap();
+                if accepts_frames {
+                    let observer = platform.state.observer.borrow();
+                    let observer = observer.as_ref().unwrap();
+                    observer(slint::RenderingState::BeforeRendering);
+                    if renders {
+                        observer(slint::RenderingState::AfterRendering);
+                        observer(slint::RenderingState::AfterRendering);
+                    }
+                }
+                drop(window);
+            }
+        });
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter(|event| event.field("event") == Some("screenshot_result_presentation_done"))
+            .map(|event| {
+                assert_eq!(event.level(), tracing::Level::INFO);
+                assert!(!event.contains(text), "性能日志不能包含识别正文");
+                (event.field("result"), event.field("endpoint"))
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (Some("success"), Some("first_after_rendering")),
+                (Some("unobserved"), Some("show_returned")),
+                (Some("not_rendered"), Some("window_released")),
+            ]
+        );
+    }
+
+    #[test]
+    fn clipboard_failure_keeps_exact_text_available_to_retry() {
+        let text = "列一    列二\n\t第二行";
+        let displayed = Cell::new(Some(text));
+        let hint = RefCell::new(String::new());
+        for busy in [true, false] {
+            copy_result(
+                displayed.get().unwrap_or_default(),
+                |copied| {
+                    assert_eq!(copied, text);
+                    if busy {
+                        Err("剪贴板忙".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || displayed.set(None),
+                |error| {
+                    hint.replace(error);
+                },
+            );
+            if busy {
+                assert_eq!(displayed.get(), Some(text));
+                assert_eq!(hint.borrow().as_str(), "复制失败：剪贴板忙");
+            }
+        }
+        assert_eq!(displayed.get(), None);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum NativeAction {
+        Show,
+        Focus,
+        Raise,
+        Unpin,
+    }
+
+    struct NativeFixture {
+        foreground: bool,
+        positions: RefCell<std::collections::VecDeque<i32>>,
+        actions: RefCell<Vec<NativeAction>>,
+        error_reads: Cell<u32>,
+    }
+
+    impl NativeFixture {
+        fn new(foreground: bool, positions: impl IntoIterator<Item = i32>) -> Self {
+            Self {
+                foreground,
+                positions: RefCell::new(positions.into_iter().collect()),
+                actions: RefCell::default(),
+                error_reads: Cell::new(0),
+            }
+        }
+
+        fn actions(&self) -> Vec<NativeAction> {
+            self.actions.take()
+        }
+
+        fn run(
+            &self,
+            window: windows_sys::Win32::Foundation::HWND,
+            step: ActivationStep,
+        ) -> ActivationResult {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
+            };
+
+            present_result(
+                window,
+                step,
+                |handle, command| {
+                    assert_eq!(handle, window);
+                    assert_eq!(command, SW_SHOW);
+                    self.actions.borrow_mut().push(NativeAction::Show);
+                    0 // 窗口此前不显示，不是 ShowWindow 失败。
+                },
+                |handle| {
+                    assert_eq!(handle, window);
+                    self.actions.borrow_mut().push(NativeAction::Focus);
+                    i32::from(self.foreground)
+                },
+                |handle, order, x, y, width, height, flags| {
+                    assert_eq!(handle, window);
+                    assert_eq!((x, y, width, height), (0, 0, 0, 0));
+                    assert_eq!(flags, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    let action = if order == HWND_TOPMOST {
+                        NativeAction::Raise
+                    } else {
+                        assert_eq!(order, HWND_NOTOPMOST);
+                        NativeAction::Unpin
+                    };
+                    self.actions.borrow_mut().push(action);
+                    self.positions.borrow_mut().pop_front().unwrap()
+                },
+                || {
+                    self.error_reads.set(self.error_reads.get() + 1);
+                    5
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn native_activation_only_raises_if_focus_is_denied_and_preserves_the_failure_stage() {
+        use NativeAction::{Focus, Raise, Show, Unpin};
+        for (foreground, positions, sequence, result, error_stage) in [
+            (true, &[1][..], &[Show, Focus, Unpin][..], Ok(()), None),
+            (false, &[1, 1], &[Show, Focus, Raise, Unpin], Ok(()), None),
+            (
+                false,
+                &[0],
+                &[Show, Focus, Raise],
+                Err(ActivationStep::Present),
+                Some("raise"),
+            ),
+            (
+                false,
+                &[1, 0],
+                &[Show, Focus, Raise, Unpin],
+                Err(ActivationStep::Unpin),
+                Some("unpin"),
+            ),
+        ] {
+            let native = NativeFixture::new(foreground, positions.iter().copied());
+            let (outcome, events) = super::test_events::capture(|| {
+                native.run(std::ptr::dangling_mut(), ActivationStep::Present)
+            });
+            assert_eq!(native.actions().as_slice(), sequence);
+            assert_eq!(outcome, result);
+            assert_eq!(native.error_reads.get(), u32::from(error_stage.is_some()));
+            let error = events
+                .iter()
+                .find(|event| event.level() == tracing::Level::WARN);
+            assert_eq!(error.and_then(|event| event.field("stage")), error_stage);
+            assert_eq!(
+                error.and_then(|event| event.field("error")),
+                error_stage.map(|_| "5")
+            );
+        }
+    }
+
+    #[test]
+    fn unpin_retry_does_not_move_show_raise_or_focus_the_result_again() {
+        use NativeAction::{Focus, Raise, Show, Unpin};
+
+        crate::init_model_platform();
+        let (platform, pending) = Surface::new(SurfaceState {
+            native: Some(NativeFixture::new(false, [1, 0, 1])),
+            ..SurfaceState::default()
+        });
+        let handle = show_result_with("保留窗口位置", (0, 0, 1000, 600), &platform, |_| {
+            Ok(())
+        })
+        .unwrap();
+        let window = handle.as_weak().upgrade().unwrap();
+        let native = platform.state.native.as_ref().unwrap();
+        pending.try_recv().unwrap()();
+        assert_eq!(native.actions(), [Show, Focus, Raise, Unpin]);
+
+        let moved = (PhysicalPosition::new(300, 240), PhysicalSize::new(840, 520));
+        platform.state.place.set(Some(moved));
+        pending.try_recv().unwrap()();
+        assert_eq!(native.actions(), [Unpin]);
+        assert_eq!(platform.state.place.get(), Some(moved));
+        assert_eq!(window.get_ocr_text().as_str(), "保留窗口位置");
+        assert!(window.get_hint().is_empty());
+        assert!(pending.try_recv().is_err());
+    }
+
+    #[test]
+    fn activation_retries_only_visible_windows_and_falls_back_after_third_failure() {
+        let attempt = Cell::new(0);
+        let fallback = Cell::new("");
+        let (_, events) = super::test_events::capture(|| {
+            for expected in [1, 2, 2] {
+                activate_or_retry(
+                    attempt.get(),
+                    true,
+                    || Err(ActivationStep::Present),
+                    |n, step| {
+                        assert_eq!(step, ActivationStep::Present);
+                        attempt.set(n);
+                    },
+                    |hint| fallback.set(hint),
+                );
+                assert_eq!(attempt.get(), expected);
+            }
+        });
+        let failures: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                let attempt = event.field("attempt")?;
+                assert_eq!(event.level(), tracing::Level::WARN);
+                assert!(!event.contains("success"));
+                Some((event.field("event")?, attempt))
+            })
+            .collect();
+        assert_eq!(
+            failures,
+            [
+                ("ocr_result_activation_retried", "1"),
+                ("ocr_result_activation_retried", "2"),
+                ("ocr_result_activation_fallback", "3"),
+            ]
+        );
+        assert!(fallback.get().contains("任务栏"));
+        for visible in [false, true] {
+            activate_or_retry(
+                0,
+                visible,
+                || {
+                    assert!(visible, "已关闭的窗口不能抢焦点");
+                    Ok(())
+                },
+                |_, _| panic!("不应继续重试"),
+                |_| panic!("不应显示任务栏提示"),
+            );
+        }
+    }
+}

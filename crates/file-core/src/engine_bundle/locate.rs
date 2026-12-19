@@ -320,6 +320,10 @@ fn required_engine_files(directory: &Path) -> Result<Vec<(String, String)>> {
         return Ok(files);
     }
 
+    external_required_engine_files(directory)
+}
+
+pub(super) fn external_required_engine_files(directory: &Path) -> Result<Vec<(String, String)>> {
     let manifest_path = directory.join("manifest.json");
     let manifest_text = std::fs::read_to_string(&manifest_path)
         .with_context(|| format!("读取随包引擎清单失败：{}", manifest_path.display()))?;

@@ -6,17 +6,12 @@ mod xberg;
 #[cfg(test)]
 mod tests;
 
-use cli::{parse, Command, Failure};
+use cli::{parse, Command, Failure, Input};
 use jchtools_foundation::logging;
 use serde_json::json;
 use std::ffi::OsString;
 use std::io::Write;
 use xberg::recognize;
-
-#[cfg(test)]
-use cli::Input;
-#[cfg(all(test, windows, feature = "test-hooks"))]
-use download::fetch_image;
 
 const HELP: &str = r#"jchocr - 从单张图片提取文字
 
@@ -49,8 +44,7 @@ const HELP: &str = r#"jchocr - 从单张图片提取文字
   3  xberg                          检查 OCR 引擎和所需文件
 "#;
 
-fn report(error: &Failure, json_output: bool) -> i32 {
-    let mut stderr = std::io::stderr().lock();
+fn report(stderr: &mut dyn Write, error: &Failure, json_output: bool) -> i32 {
     if json_output {
         let _ = writeln!(
             stderr,
@@ -65,12 +59,30 @@ fn report(error: &Failure, json_output: bool) -> i32 {
 
 /// 执行公开控制台合同；参数不包含程序名。
 pub fn run(args: &[OsString]) -> i32 {
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    run_inner(
+        args,
+        &recognize,
+        &logging::init_for_process,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+fn run_inner(
+    args: &[OsString],
+    recognize: &dyn Fn(Input) -> Result<String, Failure>,
+    init_diagnostics: &dyn Fn() -> logging::FlushOnDrop,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     // 即使其他参数无效，也按 --json 格式输出错误。
     let json_output = args.iter().any(|arg| arg == "--json");
     let command = match parse(args) {
         Ok(command) => command,
         Err(error) => {
-            let _diagnostics = logging::init_for_process();
+            let _diagnostics = init_diagnostics();
             let span = logging::operation_span("jchocr", "parse_arguments");
             let _entered = span.enter();
             // 解析错误提示均由本地常量产生，不能记录原始参数、路径或图片数据。
@@ -83,21 +95,33 @@ pub fn run(args: &[OsString]) -> i32 {
                 exit_code = error.code,
                 "图片 OCR 参数未通过检查"
             );
-            return report(&error, json_output);
+            return report(stderr, &error, json_output);
         }
     };
     let input = match command {
-        Command::Help => return print_stdout(HELP.as_bytes(), json_output, false),
+        Command::Help => {
+            return print_stdout_to(
+                stdout,
+                stderr,
+                init_diagnostics,
+                HELP.as_bytes(),
+                json_output,
+                false,
+            );
+        }
         Command::Version => {
-            return print_stdout(
+            return print_stdout_to(
+                stdout,
+                stderr,
+                init_diagnostics,
                 concat!("jchocr ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
                 json_output,
                 false,
-            )
+            );
         }
         Command::Recognize(input) => input,
     };
-    let _flush_on_unwind = logging::init_for_process();
+    let _flush_on_unwind = init_diagnostics();
     let span = logging::operation_span("jchocr", "ocr");
     let _entered = span.enter();
     let started = std::time::Instant::now();
@@ -108,12 +132,22 @@ pub fn run(args: &[OsString]) -> i32 {
     );
     let result = recognize(input);
     let code = match result {
-        Ok(text) if json_output => print_stdout(
+        Ok(text) if json_output => print_stdout_to(
+            stdout,
+            stderr,
+            init_diagnostics,
             format!("{}\n", json!({"ok":true,"text":text})).as_bytes(),
             true,
             true,
         ),
-        Ok(text) => print_stdout(text.as_bytes(), false, true),
+        Ok(text) => print_stdout_to(
+            stdout,
+            stderr,
+            init_diagnostics,
+            text.as_bytes(),
+            false,
+            true,
+        ),
         Err(error) => {
             tracing::error!(
                 component = "jchocr",
@@ -124,7 +158,7 @@ pub fn run(args: &[OsString]) -> i32 {
                 exit_code = error.code,
                 "图片 OCR 命令失败"
             );
-            report(&error, json_output)
+            report(stderr, &error, json_output)
         }
     };
     tracing::info!(
@@ -138,18 +172,23 @@ pub fn run(args: &[OsString]) -> i32 {
     code
 }
 
-fn print_stdout(bytes: &[u8], json_output: bool, diagnostics_started: bool) -> i32 {
-    let mut stdout = std::io::stdout().lock();
+fn print_stdout_to(
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    init_diagnostics: &dyn Fn() -> logging::FlushOnDrop,
+    bytes: &[u8],
+    json_output: bool,
+    diagnostics_started: bool,
+) -> i32 {
     let result = stdout
         .write_all(bytes)
         .map_err(|error| ("stdout_write", error))
         .and_then(|()| stdout.flush().map_err(|error| ("stdout_flush", error)));
-    drop(stdout);
     let Err((stage, error)) = result else {
         return 0;
     };
     // 正常的帮助/版本不初始化日志；只有输出失败才接入。
-    let _diagnostics = (!diagnostics_started).then(logging::init_for_process);
+    let _diagnostics = (!diagnostics_started).then(|| init_diagnostics());
     let span = logging::operation_span("jchocr", "stdout");
     let _entered = span.enter();
     tracing::error!(
@@ -162,6 +201,7 @@ fn print_stdout(bytes: &[u8], json_output: bool, diagnostics_started: bool) -> i
         "无法写入标准输出，请检查输出管道或重定向目标"
     );
     report(
+        stderr,
         &Failure::new(1, "runtime", "无法写入标准输出，请检查输出管道或重定向目标"),
         json_output,
     )

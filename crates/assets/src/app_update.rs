@@ -78,19 +78,25 @@ fn install_root(parent: &Path) -> &Path {
     parent
 }
 
-fn cache_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(io_error)?;
-    let parent = exe.parent().ok_or("无法确定应用安装目录")?;
+fn cache_key(parent: &Path) -> String {
     let mut key = Sha256::new();
     key.update(install_root(parent).as_os_str().as_encoded_bytes());
     key.update(env!("JCHTOOLS_CNB_ROOT"));
-    let state = jchtools_foundation::xberg_settings::state_dir()?;
-    Ok(state.join("updates").join(hex::encode(key.finalize())))
+    hex::encode(key.finalize())
 }
 
-pub fn directory() -> Result<PathBuf, String> {
-    static PATH: LazyLock<Result<PathBuf, String>> = LazyLock::new(cache_path);
-    let dir = PATH.as_ref().map_err(Clone::clone)?;
+fn cache_path(
+    executable: impl FnOnce() -> io::Result<PathBuf>,
+    state: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    let exe = executable().map_err(io_error)?;
+    let parent = exe.parent().ok_or("无法确定应用安装目录")?;
+    let state = state()?;
+    Ok(state.join("updates").join(cache_key(parent)))
+}
+
+/// 在给定缓存路径下确保状态/更新/缓存三级目录安全存在（离线测试直接驱动）。
+fn directory_at(dir: &Path) -> Result<PathBuf, String> {
     let updates = dir.parent().ok_or("缺少更新缓存父目录")?;
     let state = updates.parent().ok_or("缺少用户状态目录")?;
     if !state.exists() {
@@ -99,7 +105,17 @@ pub fn directory() -> Result<PathBuf, String> {
     for path in [state, updates, dir] {
         safe_dir(path)?;
     }
-    Ok(dir.clone())
+    Ok(dir.to_owned())
+}
+
+pub fn directory() -> Result<PathBuf, String> {
+    static PATH: LazyLock<Result<PathBuf, String>> = LazyLock::new(|| {
+        cache_path(
+            std::env::current_exe,
+            jchtools_foundation::xberg_settings::state_dir,
+        )
+    });
+    directory_at(PATH.as_ref().map_err(Clone::clone)?)
 }
 
 // Windows 不共享删除权限，避免校验文件后到启动安装器之间替换目录。
@@ -177,15 +193,22 @@ fn shared_status(dir: &Path) -> Status {
 
 #[cfg(windows)]
 fn installing(dir: &Path) -> bool {
+    installer_running(dir, process_running)
+}
+
+#[cfg(any(windows, test))]
+fn installer_running(dir: &Path, process_running: impl FnOnce(u32) -> bool) -> bool {
+    fs::read_to_string(dir.join("installer.pid"))
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+        .is_some_and(process_running)
+}
+
+#[cfg(windows)]
+fn process_running(pid: u32) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, WAIT_TIMEOUT},
         System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
-    };
-    let Some(pid) = fs::read_to_string(dir.join("installer.pid"))
-        .ok()
-        .and_then(|s| s.parse().ok())
-    else {
-        return false;
     };
     // SAFETY: 仅查询先前启动的安装进程，不授予终止或写入权限。
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
@@ -259,12 +282,20 @@ fn observe_install_receipt(dir: &Path) {
     }
 }
 
+type DisplayCache = std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, Status)>>;
+
 fn observe(dir: &Path) -> Result<Status, String> {
-    use std::sync::Mutex;
-    use std::time::SystemTime;
+    static LAST: DisplayCache = DisplayCache::new(None);
+    observe_with(dir, &LAST, installing)
+}
+
+fn observe_with(
+    dir: &Path,
+    cache: &DisplayCache,
+    installing: impl FnOnce(&Path) -> bool,
+) -> Result<Status, String> {
     // 观察者不占用下载锁，避免在 17:15 读状态恰好挡住当天唯一一次检查。
     // 只缓存页面显示，安装时始终重新校验。每次写入进度都会原子替换状态文件。
-    static LAST: Mutex<Option<(PathBuf, SystemTime, Status)>> = Mutex::new(None);
     observe_install_receipt(dir);
     let stamp = fs::metadata(dir.join("progress.json"))
         .and_then(|m| m.modified())
@@ -279,7 +310,7 @@ fn observe(dir: &Path) -> Result<Status, String> {
         Status::Current => return Ok(state),
         _ => (),
     }
-    if let Some((path, saved, result)) = LAST.lock().map_err(|_| "更新状态不可用")?.as_ref()
+    if let Some((path, saved, result)) = cache.lock().map_err(|_| "更新状态不可用")?.as_ref()
     {
         if path == dir && Some(*saved) == stamp {
             return Ok(result.clone());
@@ -293,7 +324,8 @@ fn observe(dir: &Path) -> Result<Status, String> {
         Status::Ready,
     );
     if let Some(time) = stamp {
-        *LAST.lock().map_err(|_| "更新状态不可用")? = Some((dir.to_owned(), time, result.clone()));
+        *cache.lock().map_err(|_| "更新状态不可用")? = Some((dir.to_owned(), time, result.clone()));
+
     }
     Ok(result)
 }
@@ -306,6 +338,22 @@ pub fn status() -> Status {
 }
 
 fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
+    run_with(
+        dir,
+        cancel,
+        installing,
+        |progress| transfer::check(dir, cancel, progress),
+        notification::notify,
+    )
+}
+
+fn run_with(
+    dir: &Path,
+    cancel: &AtomicBool,
+    installing: impl FnOnce(&Path) -> bool,
+    check: impl FnOnce(&dyn Fn(u64, u64)) -> Result<Option<String>, String>,
+    notify: impl FnOnce(&Path, &str) -> Result<(), String>,
+) -> Result<Status, String> {
     let Some(_guard) = lock(dir)? else {
         return Ok(in_progress(dir));
     };
@@ -315,7 +363,7 @@ fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
     record(dir, &Status::Checking)?;
     tracing::info!(event = "app_update_check_started", "检查 CNB 正式版");
     let last = std::cell::Cell::new(None::<std::time::Instant>);
-    let result = transfer::check(dir, cancel, |bytes, total| {
+    let result = check(&|bytes, total| {
         if last.get().is_none_or(|at| at.elapsed().as_millis() >= 250) || bytes == total {
             last.set(Some(std::time::Instant::now()));
             if let Err(error) = record(dir, &Status::Downloading(bytes, total)) {
@@ -332,7 +380,7 @@ fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
     record(dir, &state)?;
     tracing::info!(event="app_update_check_finished", result=?state);
     if let Status::Ready(version) = &state {
-        if let Err(error) = notification::notify(dir, version) {
+        if let Err(error) = notify(dir, version) {
             tracing::warn!(event="update_notification_failed", %error, "可从关于页安装");
         }
     }
@@ -340,7 +388,14 @@ fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
 }
 
 pub fn check() -> Status {
-    directory()
+    manual_check(directory(), run)
+}
+
+fn manual_check(
+    cache: Result<PathBuf, String>,
+    run: impl FnOnce(&Path, &AtomicBool) -> Result<Status, String>,
+) -> Status {
+    cache
         .inspect_err(|error| log_update_failure("manual_check", "cache_directory", error))
         .and_then(|dir| {
             run(&dir, &AtomicBool::new(false)).inspect_err(|error| {
@@ -361,6 +416,17 @@ pub fn automatic(cancel: &AtomicBool) {
 }
 
 pub fn install(version: &str, prepare: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    install_with(version, prepare, directory, |command| {
+        command.spawn().map(|child| child.id())
+    })
+}
+
+fn install_with(
+    version: &str,
+    prepare: impl FnOnce() -> Result<(), String>,
+    directory: impl FnOnce() -> Result<PathBuf, String>,
+    launch: impl FnOnce(&mut std::process::Command) -> io::Result<u32>,
+) -> Result<(), String> {
     let id = Uuid::new_v4().simple().to_string();
     let span = jchtools_foundation::logging::operation_span_with_id("app_update", "install", &id);
     let _entered = span.enter();
@@ -371,7 +437,7 @@ pub fn install(version: &str, prepare: impl FnOnce() -> Result<(), String>) -> R
     );
     let dir =
         directory().inspect_err(|error| log_update_failure("install", "cache_directory", error))?;
-    handoff(&dir, version, &id, prepare)
+    handoff(&dir, version, &id, prepare, launch)
 }
 
 fn handoff(
@@ -379,6 +445,7 @@ fn handoff(
     version: &str,
     operation_id: &str,
     prepare: impl FnOnce() -> Result<(), String>,
+    launch: impl FnOnce(&mut std::process::Command) -> io::Result<u32>,
 ) -> Result<(), String> {
     #[cfg(windows)]
     let _pins = dir
@@ -404,29 +471,32 @@ fn handoff(
         .inspect_err(|error| log_update_failure("install", "verify_installer", error))?;
     record(dir, &Status::Installing)
         .inspect_err(|error| log_update_failure("install", "persist_installing", error))?;
-    let launch = prepare().inspect_err(|error| log_update_failure("install", "prepare_handoff", error)).and_then(|()| {
-        std::process::Command::new(&path)
-            .arg("/JchUpdate")
-            .arg(format!("/JchUpdateDiagnostic={operation_id}"))
-            .spawn()
-            .map_err(|e| {
+    let process = prepare()
+        .inspect_err(|error| log_update_failure("install", "prepare_handoff", error))
+        .and_then(|()| {
+            let mut command = std::process::Command::new(&path);
+            command
+                .arg("/JchUpdate")
+                .arg(format!("/JchUpdateDiagnostic={operation_id}"));
+            launch(&mut command).map_err(|e| {
                 tracing::error!(event = "update_installer_spawn_failed", stage = "spawn", installer = %path.display(), error_type = ?e.kind(), error_code = e.raw_os_error(), launched = false, "无法启动安装程序");
                 format!("无法启动安装程序：{e}")
             })
-    });
-    match launch {
-        Ok(child) => {
+        });
+    match process {
+        Ok(pid) => {
             tracing::info!(
                 event = "update_installer_started",
                 version,
                 installer = %path.display(),
-                pid = child.id(),
+                pid,
                 result = "awaiting_installer_receipt"
             );
             if let Err(error) = store(dir, "installer.attempt", operation_id.as_bytes()) {
                 log_update_failure("install", "persist_diagnostic_attempt", &error);
             }
-            if let Err(error) = store(dir, "installer.pid", child.id().to_string().as_bytes()) {
+            if let Err(error) = store(dir, "installer.pid", pid.to_string().as_bytes()) {
+
                 tracing::error!(event="installer_state_failed", %error);
             }
             Ok(())

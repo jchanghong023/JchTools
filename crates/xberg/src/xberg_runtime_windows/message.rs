@@ -4,6 +4,7 @@ use std::io::{BufRead, Write};
 
 const MAX_RESPONSE_ID_BYTES: usize = 4096;
 
+#[derive(Debug)]
 pub(super) enum BoundedLine {
     Complete(Vec<u8>),
     Oversized { id: Option<String>, bytes: u64 },
@@ -227,7 +228,16 @@ pub(super) fn read_bounded_line(
 }
 
 pub(super) fn read_json(reader: &mut impl BufRead) -> Result<Value, String> {
-    let line = read_bounded_line(reader, MAX_MESSAGE_BYTES).inspect_err(|_| {
+    read_json_with_limit(reader, MAX_MESSAGE_BYTES)
+}
+
+// 读写两端的消息上限都约束 JSON 正文，不包括终止换行。
+fn read_json_frame(reader: &mut impl BufRead, limit: u64) -> Result<BoundedLine, String> {
+    read_bounded_line(reader, limit.saturating_add(1))
+}
+
+fn read_json_with_limit(reader: &mut impl BufRead, limit: u64) -> Result<Value, String> {
+    let line = read_json_frame(reader, limit).inspect_err(|_| {
         tracing::warn!(
             event = "xberg_message_read_failed",
             stage = "read",
@@ -256,6 +266,7 @@ pub(super) fn read_json(reader: &mut impl BufRead) -> Result<Value, String> {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum EngineResponse {
     Closed,
     Json(Value),
@@ -263,6 +274,13 @@ pub(super) enum EngineResponse {
 }
 
 pub(super) fn read_engine_response(reader: &mut impl BufRead) -> Result<EngineResponse, String> {
+    read_engine_response_with_limit(reader, MAX_MESSAGE_BYTES)
+}
+
+pub(super) fn read_engine_response_with_limit(
+    reader: &mut impl BufRead,
+    limit: u64,
+) -> Result<EngineResponse, String> {
     // 只在两条消息之间识别正常 EOF。读到半行后断开仍由行读取器报错。
     if reader
         .fill_buf()
@@ -271,7 +289,7 @@ pub(super) fn read_engine_response(reader: &mut impl BufRead) -> Result<EngineRe
     {
         return Ok(EngineResponse::Closed);
     }
-    match read_bounded_line(reader, MAX_MESSAGE_BYTES)? {
+    match read_json_frame(reader, limit)? {
         BoundedLine::Complete(bytes) => serde_json::from_slice(&bytes)
             .map(EngineResponse::Json)
             .map_err(|_| "共享 Xberg 返回了无效 JSON".into()),
@@ -279,6 +297,10 @@ pub(super) fn read_engine_response(reader: &mut impl BufRead) -> Result<EngineRe
     }
 }
 pub(super) fn write_json(writer: &mut impl Write, value: &Value) -> Result<(), String> {
+    write_json_with_limit(writer, value, MAX_MESSAGE_BYTES)
+}
+
+fn write_json_with_limit(writer: &mut impl Write, value: &Value, limit: u64) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|e| {
         tracing::warn!(
             event = "xberg_message_write_failed",
@@ -287,7 +309,7 @@ pub(super) fn write_json(writer: &mut impl Write, value: &Value) -> Result<(), S
         );
         e.to_string()
     })?;
-    if bytes.len() as u64 > MAX_MESSAGE_BYTES {
+    if bytes.len() as u64 > limit {
         tracing::warn!(
             event = "xberg_message_write_failed",
             stage = "message_limit",
@@ -309,4 +331,140 @@ pub(super) fn write_json(writer: &mut impl Write, value: &Value) -> Result<(), S
             );
             format!("共享 Xberg 写入失败：{e}")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::BufReader;
+
+    #[test]
+    fn oversized_client_response_errors_without_losing_next_response() {
+        let data = b"{\"id\":\"first\",\"payload\":\"too long\"}\n{\"ok\":true}\n";
+        let mut reader = BufReader::with_capacity(3, &data[..]);
+        let error = read_json_with_limit(&mut reader, 12).unwrap_err();
+        assert!(error.contains("超过消息上限"));
+        assert_eq!(
+            read_json_with_limit(&mut reader, 12).unwrap(),
+            json!({"ok":true})
+        );
+    }
+
+    #[test]
+    fn oversized_engine_response_retains_only_top_level_route() {
+        let data = b"{\"body\":{\"id\":\"unrelated\"},\"id\":\"job-7\"}\n{\"id\":\"job-8\"}\n";
+        let mut reader = BufReader::with_capacity(3, &data[..]);
+        let EngineResponse::Oversized { id, bytes } =
+            read_engine_response_with_limit(&mut reader, 16).unwrap()
+        else {
+            panic!("超限不得返回正文");
+        };
+        assert_eq!(id.as_deref(), Some("job-7"));
+        assert_eq!(
+            bytes as usize,
+            data.iter().position(|b| *b == b'\n').unwrap() + 1
+        );
+        let EngineResponse::Json(value) = read_engine_response_with_limit(&mut reader, 16).unwrap()
+        else {
+            panic!("下一行不得被上一行吞并");
+        };
+        assert_eq!(value["id"], "job-8");
+    }
+
+    #[test]
+    fn json_body_at_limit_round_trips_but_one_more_byte_is_refused() {
+        let exact = json!({"id":"abcd"});
+        let over = json!({"id":"abcde"});
+        let limit = serde_json::to_vec(&exact).unwrap().len() as u64;
+        let mut wire = Vec::new();
+        write_json_with_limit(&mut wire, &exact, limit).unwrap();
+        assert_eq!(wire.len() as u64, limit + 1);
+        assert_eq!(
+            read_json_with_limit(&mut wire.as_slice(), limit).unwrap(),
+            exact
+        );
+        assert!(matches!(
+            read_engine_response_with_limit(&mut wire.as_slice(), limit).unwrap(),
+            EngineResponse::Json(value) if value == exact
+        ));
+
+        assert_eq!(wire.pop(), Some(b'\n'));
+        assert!(read_json_with_limit(&mut wire.as_slice(), limit)
+            .unwrap_err()
+            .contains("缺少换行"));
+        assert!(read_engine_response_with_limit(&mut wire.as_slice(), limit)
+            .unwrap_err()
+            .contains("缺少换行"));
+
+        wire.clear();
+        assert!(write_json_with_limit(&mut wire, &over, limit)
+            .unwrap_err()
+            .contains("超过消息上限"));
+        assert!(wire.is_empty());
+        write_json_with_limit(&mut wire, &over, limit + 1).unwrap();
+        assert!(read_json_with_limit(&mut wire.as_slice(), limit)
+            .unwrap_err()
+            .contains("超过消息上限"));
+        assert!(matches!(
+            read_engine_response_with_limit(&mut wire.as_slice(), limit).unwrap(),
+            EngineResponse::Oversized { id: Some(id), .. } if id == "abcde"
+        ));
+        assert_eq!(wire.pop(), Some(b'\n'));
+        assert!(read_json_with_limit(&mut wire.as_slice(), limit).is_err());
+    }
+
+    #[test]
+    fn oversized_outbound_request_writes_no_partial_frame() {
+        let mut wire = Vec::new();
+        let error = write_json_with_limit(&mut wire, &json!({"id":"private"}), 10).unwrap_err();
+        assert!(error.contains("超过消息上限"));
+        assert!(wire.is_empty(), "不能把截断请求写入共享管道");
+        write_json_with_limit(&mut wire, &json!({"id":"ok"}), 13).unwrap();
+        assert_eq!(
+            read_json_with_limit(&mut wire.as_slice(), 13).unwrap()["id"],
+            "ok"
+        );
+    }
+
+    #[test]
+    fn protocol_errors_report_the_stage_without_raw_message_content() {
+        use super::super::super::test_diagnostics::capture;
+
+        let (_, events) = capture(|| {
+            assert!(read_json_with_limit(&mut &b"private-broken-json\n"[..], 64).is_err());
+            assert!(read_json_with_limit(&mut &b"private-no-newline"[..], 64).is_err());
+            assert!(read_json_with_limit(&mut &b"\"private-oversized\"\n"[..], 4).is_err());
+            assert!(write_json_with_limit(&mut Vec::new(), &json!("private-rejected"), 4).is_err());
+        });
+        for expected in ["read", "decode", "message_limit"] {
+            assert!(events
+                .iter()
+                .any(|fields| { fields.get("stage").is_some_and(|stage| stage == expected) }));
+        }
+        assert!(events
+            .iter()
+            .flat_map(|event| event.values())
+            .all(|field| !field.contains("private-")));
+    }
+
+    #[test]
+    fn flush_failure_is_not_reported_as_delivered() {
+        struct Buffered(Vec<u8>);
+        impl Write for Buffered {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "peer disconnected during flush",
+                ))
+            }
+        }
+        let mut io = Buffered(Vec::new());
+        let error = write_json(&mut io, &json!({"id":"flush"})).unwrap_err();
+        assert!(error.contains("peer disconnected during flush"), "{error}");
+        assert_eq!(read_json(&mut io.0.as_slice()).unwrap()["id"], "flush");
+    }
 }

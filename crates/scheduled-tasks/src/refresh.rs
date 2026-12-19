@@ -1,39 +1,53 @@
 //! 串行所有权：定时调度循环处理固定刷新动作的附加、取消、认领及进程退出。
+use crate::refresh_pipe::Pipe;
 use crate::{
     refresh_pipe::Server,
-    runner::Execution,
+    runner::{Execution, NativeProcess, Process},
     service::Worker,
     storage::{self, Start},
 };
+use std::fs::File;
 use std::path::Path;
 
-struct Active {
+struct Active<P> {
     id: u64,
-    execution: Execution,
+    execution: Execution<P>,
 }
 
-pub(crate) struct Refresh {
-    pipe: Option<Server>,
+pub(crate) struct Refresh<P = NativeProcess, T = File> {
+    pipe: Option<Server<T>>,
     next_id: u64,
-    scheduled: Option<Active>,
-    standalone: Option<Active>,
+    scheduled: Option<Active<P>>,
+    standalone: Option<Active<P>>,
 }
 
 impl Refresh {
     pub(crate) fn new(root: &Path) -> Self {
-        let pipe = storage::refresh_allowed()
-            .then(|| {
-                Server::new(root)
-                    .inspect_err(|_| {
-                        tracing::warn!(
-                            event = "scheduled_refresh_ipc_failed",
-                            category = "ipc",
-                            "CodeAgent 刷新通道不可用"
-                        );
-                    })
-                    .ok()
+        Self::with_server(Server::new(root))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_pipe_for_test() -> Self {
+        Self {
+            pipe: None,
+            next_id: 0,
+            scheduled: None,
+            standalone: None,
+        }
+    }
+}
+
+impl<P: Process, T: Pipe> Refresh<P, T> {
+    pub(crate) fn with_server(server: Result<Server<T>, String>) -> Self {
+        let pipe = server
+            .inspect_err(|_| {
+                tracing::warn!(
+                    event = "scheduled_refresh_ipc_failed",
+                    category = "ipc",
+                    "CodeAgent 刷新通道不可用"
+                );
             })
-            .flatten();
+            .ok();
         Self {
             pipe,
             next_id: 0,
@@ -158,14 +172,14 @@ impl Refresh {
 
     pub(crate) fn shutdown(mut self, workers: &mut Vec<Worker>) {
         drop(self.pipe.take());
-        poll_active(&mut self.standalone, None, true, workers);
-        poll_active(&mut self.scheduled, None, true, workers);
+        poll_active::<P, T>(&mut self.standalone, None, true, workers);
+        poll_active::<P, T>(&mut self.scheduled, None, true, workers);
     }
 }
 
-fn poll_active(
-    slot: &mut Option<Active>,
-    pipe: Option<&mut Server>,
+fn poll_active<P: Process, T: Pipe>(
+    slot: &mut Option<Active<P>>,
+    pipe: Option<&mut Server<T>>,
     cancel: bool,
     workers: &mut Vec<Worker>,
 ) {
@@ -185,3 +199,6 @@ fn poll_active(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

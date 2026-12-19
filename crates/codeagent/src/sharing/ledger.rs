@@ -54,11 +54,30 @@ struct NodeLabel {
 
 impl Ledger {
     pub(super) fn open(root: &Path) -> Result<Self, String> {
-        std::fs::create_dir_all(root).map_err(|_| "无法创建共享用量目录".to_owned())?;
-        Self::initialize(root).map_err(|error| report("打开", error))
+        Self::open_inner(root, &crate::codeagent::decrypt_token)
     }
 
-    fn initialize(root: &Path) -> Stored<Self> {
+    /// 测试替身入口：历史解密失败/成功分类在迁移层验证，不调用真实 DPAPI。
+    #[cfg(test)]
+    pub(super) fn open_with_decryptor(
+        root: &Path,
+        decrypt: impl Fn(&[u8]) -> Result<String, crate::codeagent::CheckResult>,
+    ) -> Result<Self, String> {
+        Self::open_inner(root, &decrypt)
+    }
+
+    fn open_inner(
+        root: &Path,
+        decrypt: &dyn Fn(&[u8]) -> Result<String, crate::codeagent::CheckResult>,
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(root).map_err(|_| "无法创建共享用量目录".to_owned())?;
+        Self::initialize(root, decrypt).map_err(|error| report("打开", error))
+    }
+
+    fn initialize(
+        root: &Path,
+        decrypt: &dyn Fn(&[u8]) -> Result<String, crate::codeagent::CheckResult>,
+    ) -> Stored<Self> {
         let mut db = Connection::open(root.join("sharing-usage.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -70,7 +89,7 @@ impl Ledger {
             |row| row.get(0),
         )?;
         if legacy {
-            migration::upgrade(&tx)?;
+            migration::upgrade(&tx, decrypt)?;
         } else {
             tx.execute_batch(SCHEMA)?;
         }

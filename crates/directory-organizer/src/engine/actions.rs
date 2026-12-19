@@ -644,3 +644,59 @@ fn execute_action(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{execute_move_sequential, Action, ActionKind, MoveStageGuard};
+    use crate::engine::test_support::Fixture;
+    use jchtools_file_core::config::Config;
+    use std::{collections::HashSet, fs};
+
+    #[test]
+    fn failed_staged_move_restores_original_or_retains_recoverable_payload() {
+        for original_occupied in [false, true] {
+            let fixture = Fixture::new();
+            fixture.write_now("blocked", b"existing file");
+            let mut job = fixture.job(Config::default());
+            let guard = MoveStageGuard::new(&fixture.root).unwrap();
+            let staged = guard.directory.join("content/payload");
+            fs::write(&staged, b"unique original bytes").unwrap();
+            if original_occupied {
+                fixture.write_now("original.txt", b"arrived during exchange");
+            }
+            let mut action = Action {
+                kind: ActionKind::Move,
+                source: "original.txt".into(),
+                target: Some("blocked/destination.txt".into()),
+                ..Action::default()
+            };
+            action.id = job.db.add_action(&action).unwrap();
+            assert!(!execute_move_sequential(
+                &mut job,
+                &action,
+                &staged,
+                false,
+                true,
+                &HashSet::new(),
+            )
+            .unwrap());
+            assert_eq!(job.db.action(action.id).unwrap().state, "failed");
+            let stage = guard.directory.clone();
+            drop(guard);
+            assert_eq!(fs::read(fixture.root.join("blocked")).unwrap(), b"existing file");
+            if original_occupied {
+                assert_eq!(fs::read(&staged).unwrap(), b"unique original bytes");
+                assert_eq!(fs::read(fixture.root.join("original.txt")).unwrap(), b"arrived during exchange");
+                let recovery: String = job.db.conn.query_row(
+                    "SELECT reason FROM events WHERE result='恢复失败'",
+                    [],
+                    |row| row.get(0),
+                ).unwrap();
+                assert!(recovery.contains(&staged.display().to_string()));
+            } else {
+                assert_eq!(fs::read(fixture.root.join("original.txt")).unwrap(), b"unique original bytes");
+                assert!(!stage.exists());
+            }
+        }
+    }
+}

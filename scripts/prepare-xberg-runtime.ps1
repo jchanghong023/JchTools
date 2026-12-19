@@ -271,9 +271,17 @@ $repository = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if ($ValidateOnly) {Assert-XbergPackage ([IO.Path]::GetFullPath($Destination)) $repository; return}
 if (-not $CacheDirectory) {$CacheDirectory = Join-Path $repository '.tmp/xberg-release-cache'}
 $CacheDirectory = [IO.Path]::GetFullPath($CacheDirectory)
+$cacheRoot = [IO.Path]::Combine($repository, '.tmp')
+if (-not $CacheDirectory.StartsWith($cacheRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Xberg 缓存目录必须位于仓库 .tmp 下'
+}
+for ($dir = $CacheDirectory; $dir -ne $repository; $dir = [IO.Path]::GetDirectoryName($dir)) {
+    if ((Test-Path -LiteralPath $dir) -and ((Get-Item -LiteralPath $dir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "拒绝通过重解析点写入 Xberg 缓存：$dir"
+    }
+}
 $Destination = [IO.Path]::GetFullPath($Destination)
-& python (Join-Path $repository 'scripts/make_tmp.py') workspace --destination $CacheDirectory
-if ($LASTEXITCODE -ne 0) {throw '无法创建 Xberg 构建缓存。'}
+New-Item -ItemType Directory -Path $CacheDirectory -Force | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $source = 'https://api.github.com/repos/jchanghong023/xberg/releases/latest'
@@ -313,8 +321,7 @@ foreach ($path in $audioMap.Keys) {
     if ($path -cnotmatch '^(ffmpeg/|models/(sense_voice_[^/]+|vad)/|samples/)' -or $union.ContainsKey($path)) {throw "Xberg 音频附加包含非音频或共用成员：$path"}
 }
 $workspace = Join-Path $repository ('.tmp/xberg-prepare-' + [guid]::NewGuid().ToString('N'))
-& python (Join-Path $repository 'scripts/make_tmp.py') workspace --destination $workspace
-if ($LASTEXITCODE -ne 0) {throw '无法创建 Xberg 基础资产暂存目录。'}
+New-Item -ItemType Directory -Path $workspace -Force | Out-Null
 try {
     foreach ($component in $components) {
         $record = Get-XbergReleaseAsset $release $component.archive

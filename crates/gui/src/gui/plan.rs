@@ -1,7 +1,8 @@
 //! 计划页与就绪快照：后台取数请求、快照分类与计划行显示辅助（自 gui.rs 拆分）。
+use super::ui_pump::PumpView;
 use super::{
-    invalidate, patch_rule_row, AppWindow, Arc, Config, Database, Event, EventSender, Ordering,
-    Path, PathBuf, PlanLoadSync, PlanRow, PlanSnapshot, Rc, RefCell, Result, State, Tool, VecModel,
+    invalidate, patch_rule_row, Arc, Config, Database, Event, EventSender, Ordering, Path, PathBuf,
+    PlanLoadSync, PlanRow, PlanSnapshot, Rc, RefCell, Result, State, Tool, VecModel,
 };
 use slint::Model;
 
@@ -41,12 +42,6 @@ impl PlanQuery {
     }
 }
 
-/// worker 取数结果：页面请求带回页面，只取快照的请求只带回快照；两者都带就绪快照。
-enum PlanLoaded {
-    Page(PlanSnapshot, Vec<jchtools_file_core::model::Action>),
-    State(PlanSnapshot),
-}
-
 /// 发起计划页/就绪快照加载：worker 线程开库取数，界面线程只等结果。
 /// 目录原文在界面线程读一次随请求带走：快照落地时界面据此判断是否仍对应当前输入，
 /// 因此界面线程既不打开任务库，也不做 canonicalize（H-02：网络盘与大目录不卡界面）。
@@ -57,82 +52,97 @@ pub(super) fn load_plan_state(
     directory: String,
     query: PlanQuery,
 ) {
-    let PlanQuery { page, summary } = query;
-    let (page_start, page_index, page_filter) = match page {
-        Some(request) => (Some(request.start), request.page, request.filter),
-        None => (None, 0, None),
-    };
+    let (state_gen, page_gen) = next_plan_generations(plan_load, &query);
+    let out = out.clone();
+    std::thread::spawn(move || {
+        load_plan_events(path, &directory, query, state_gen, page_gen, |event| {
+            let _ = out.send(event);
+        });
+    });
+}
+
+fn next_plan_generations(plan_load: &PlanLoadSync, query: &PlanQuery) -> (u64, u64) {
     // 两类请求各自递增代际：同一会话里筛选/翻页/工具切换会并发发起多次请求，
     // 晚到的低代际结果不得覆盖当前视图。只取快照的请求不动页面代际（否则会把在途的
     // 页面结果误判为过期，列表永远填不上）。page_gen 仅页面请求分支使用。
     let state_gen = plan_load.state.fetch_add(1, Ordering::AcqRel) + 1;
-    let page_gen = page_start
+    let page_gen = query
+        .page
+        .as_ref()
         .map(|_| plan_load.page.fetch_add(1, Ordering::AcqRel) + 1)
         .unwrap_or_default();
-    let out = out.clone();
+    (state_gen, page_gen)
+}
+
+fn read_plan<T>(
+    path: &Path,
+    directory: &str,
+    with_summary: bool,
+    read: impl FnOnce(&Database) -> Result<T>,
+) -> Result<(PlanSnapshot, T)> {
     // 打开的是引擎已生成的任务库：缺失时报错，不静默新建空库。
-    std::thread::spawn(move || {
-        // 与 async_work 一致地拦截 panic：否则失败事件缺失会让 UI 停在「加载中…」。
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let db = Database::open_existing(&path)?;
-            // 页面与就绪判定必须读取同一只读事务中的数据库选择。
-            db.conn.execute_batch("BEGIN DEFERRED")?;
-            let snapshot = plan_snapshot(&db, &directory, summary);
-            let loaded = match page_start {
-                Some(start) => PlanLoaded::Page(
-                    snapshot,
-                    db.actions_page_filtered(start, 101, page_filter.as_deref())?,
-                ),
-                None => PlanLoaded::State(snapshot),
-            };
-            db.conn.execute_batch("COMMIT")?;
-            Ok::<_, anyhow::Error>(loaded)
-        }))
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("计划加载时后台操作意外退出；请重试")));
-        let event = match result {
-            Ok(PlanLoaded::Page(snapshot, actions)) => Event::PlanPage(
-                path,
-                actions,
-                page_index,
-                page_gen,
-                page_filter,
-                state_gen,
-                Some(snapshot),
-            ),
-            Ok(PlanLoaded::State(snapshot)) => Event::PlanState(path, state_gen, Some(snapshot)),
-            Err(error) => {
-                if page_start.is_some() {
-                    if page_index == 0 {
-                        // 筛选切换/任务加载（都从第 0 页开始）失败必须回空页：否则列表残留
-                        // 上一筛选甚至上一任务的行，与已切换的胶囊不一致。快照一并缺失：
-                        // 界面按不可执行处理（fail-closed），原因由下面的红条给出。
-                        let _ = out.send(Event::PlanPage(
-                            path.clone(),
-                            Vec::new(),
-                            page_index,
-                            page_gen,
-                            page_filter.clone(),
-                            state_gen,
-                            None,
-                        ));
-                    }
-                    // 失败提示带代际/筛选归属：过期请求（用户已切走筛选/翻页）的失败
-                    // 不得把红条误报到当前正确视图上，UI 侧按 gen/filter 决定是否上屏。
-                    let _ = out.send(Event::PlanLoadFailed(
-                        format!("{error:#}"),
-                        page_gen,
-                        page_filter,
-                    ));
-                } else {
-                    // 只取就绪快照的请求失败与旧口径一致：不弹红条，按不可执行处理
-                    // （状态栏文案仍按就绪状态说明当前无法执行）。
-                    let _ = out.send(Event::PlanState(path, state_gen, None));
-                }
-                return;
+    // 拦截 panic：否则失败事件缺失会让界面停在「加载中…」。
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let db = Database::open_existing(path)?;
+        // 页面与就绪判定必须读取同一只读事务中的数据库选择。
+        db.conn.execute_batch("BEGIN DEFERRED")?;
+        let snapshot = plan_snapshot(&db, directory, with_summary);
+        let value = read(&db)?;
+        db.conn.execute_batch("COMMIT")?;
+        Ok((snapshot, value))
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("计划加载时后台操作意外退出；请重试")))
+}
+
+fn load_plan_events(
+    path: PathBuf,
+    directory: &str,
+    query: PlanQuery,
+    state_gen: u64,
+    page_gen: u64,
+    mut emit: impl FnMut(Event),
+) {
+    let Some(request) = query.page else {
+        let snapshot = read_plan(&path, directory, query.summary, |_| Ok(()))
+            .ok()
+            .map(|(snapshot, ())| snapshot);
+        // 只取快照失败时不弹红条，通过缺失快照阻止执行。
+        emit(Event::PlanState(path, state_gen, snapshot));
+        return;
+    };
+    match read_plan(&path, directory, query.summary, |db| {
+        db.actions_page_filtered(request.start, 101, request.filter.as_deref())
+    }) {
+        Ok((snapshot, actions)) => emit(Event::PlanPage(
+            path,
+            actions,
+            request.page,
+            page_gen,
+            request.filter,
+            state_gen,
+            Some(snapshot),
+        )),
+        Err(error) => {
+            if request.page == 0 {
+                // 筛选切换/换任务失败必须回空页，避免留下与筛选或任务不符的旧操作。
+                emit(Event::PlanPage(
+                    path,
+                    Vec::new(),
+                    request.page,
+                    page_gen,
+                    request.filter.clone(),
+                    state_gen,
+                    None,
+                ));
             }
-        };
-        let _ = out.send(event);
-    });
+            // 失败提示带代际/筛选归属，不把过期错误报告到当前视图。
+            emit(Event::PlanLoadFailed(
+                format!("{error:#}"),
+                page_gen,
+                request.filter,
+            ));
+        }
+    }
 }
 
 /// 任务库快照：一次开库读出就绪判定与（可选）摘要所需的全部字段。
@@ -183,7 +193,7 @@ impl PlanReadyState {
     }
     /// 勾选是否可编辑：只有已结束或读不到库才禁用——这两种情况的勾选必然写不进任务库
     /// （fail-closed：库不可访问时不允许编辑）。
-    fn editable(self) -> bool {
+    pub(super) fn editable(self) -> bool {
         matches!(self, PlanReadyState::Ready | PlanReadyState::Changed)
     }
 }
@@ -228,20 +238,34 @@ pub(super) fn classify_plan_snapshot(
 }
 
 /// 应用最新有效快照；目录/工具变化的状态反馈由界面持有，任一最新快照都能完成反馈。
-pub(super) fn apply_plan_readiness(ui: &AppWindow, state: &State, snapshot: Option<&PlanSnapshot>) {
-    let outcome = classify_plan_snapshot(snapshot, ui.get_directory().as_str(), &state.config);
-    ui.set_plan_editable(outcome.editable());
-    ui.set_ready(
-        matches!(outcome, PlanReadyState::Ready)
-            && invalid_number_error(state, Tool::Organizer).is_none()
-            && !state.plan_page_pending
-            && state.pending_selection == 0
-            && state.plan_recompute_inflight == 0
-            && !state.plan_recompute_failed,
-    );
-    if state.tool == Tool::Organizer && state.readiness_status_pending.replace(false) {
-        ui.set_status(outcome.status_text().into());
+pub(super) fn apply_plan_readiness(
+    ui: &impl PumpView,
+    state: &State,
+    snapshot: Option<&PlanSnapshot>,
+) {
+    let (editable, ready, status) = readiness_update(state, snapshot, ui.get_directory().as_str());
+    ui.set_plan_editable(editable);
+    ui.set_ready(ready);
+    if let Some(status) = status {
+        ui.set_status(status.into());
     }
+}
+
+fn readiness_update(
+    state: &State,
+    snapshot: Option<&PlanSnapshot>,
+    directory: &str,
+) -> (bool, bool, Option<&'static str>) {
+    let outcome = classify_plan_snapshot(snapshot, directory, &state.config);
+    let ready = matches!(outcome, PlanReadyState::Ready)
+        && invalid_number_error(state, Tool::Organizer).is_none()
+        && !state.plan_page_pending
+        && state.pending_selection == 0
+        && state.plan_recompute_inflight == 0
+        && !state.plan_recompute_failed;
+    let status = (state.tool == Tool::Organizer && state.readiness_status_pending.replace(false))
+        .then(|| outcome.status_text());
+    (outcome.editable(), ready, status)
 }
 
 /// 附录 D：仅当前工具实际启用的数字字段参与门禁。
@@ -291,7 +315,7 @@ pub(super) fn invalid_number_error(state: &State, tool: Tool) -> Option<String> 
 }
 
 pub(super) fn retain_invalid_number(
-    ui: &AppWindow,
+    ui: &impl PumpView,
     state: &Rc<RefCell<State>>,
     key: &str,
     value: &str,
@@ -356,8 +380,11 @@ pub(super) fn plan_row_state(selected: bool, stored: &str) -> &str {
 /// VecModel 时静默不动。id 比较只有这一处实现：按数值比较避免每行拼一次
 /// id.to_string()（分配次数与行数同阶），也避免按字符串比较时跨任务误匹配
 /// 相同 id 的行（action id 是各任务库各自的 rowid）。
-fn mutate_plan_row(ui: &AppWindow, id: i64, mutate: impl FnOnce(&mut PlanRow)) -> bool {
-    let plans = ui.get_plans();
+fn mutate_plan_model(
+    plans: &slint::ModelRc<PlanRow>,
+    id: i64,
+    mutate: impl FnOnce(&mut PlanRow),
+) -> bool {
     let Some(model) = plans.as_any().downcast_ref::<VecModel<PlanRow>>() else {
         return false;
     };
@@ -375,9 +402,238 @@ fn mutate_plan_row(ui: &AppWindow, id: i64, mutate: impl FnOnce(&mut PlanRow)) -
 
 /// 勾选切换时就地更新该行：勾选值与状态显示同时改，避免「取消勾选后仍显示待执行」
 /// 到数据库事件回来前的不一致；保存失败时由 SelectionSaved/重载恢复数据库真值。
-pub(super) fn patch_plan_row(ui: &AppWindow, id: i64, selected: bool) {
-    mutate_plan_row(ui, id, |row| {
+pub(super) fn patch_plan_row(ui: &impl PumpView, id: i64, selected: bool) {
+    patch_plan_model(&ui.get_plans(), id, selected);
+}
+
+fn patch_plan_model(plans: &slint::ModelRc<PlanRow>, id: i64, selected: bool) {
+    mutate_plan_model(plans, id, |row| {
         row.selected = selected;
         row.state = plan_row_state(selected, row.state.as_str()).into();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jchtools_file_core::{
+        config::DeleteMode,
+        model::{Action, ActionKind, Summary},
+    };
+
+    #[test]
+    fn page_snapshot_uses_current_selection_and_filter_after_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::create(dir.path()).unwrap();
+        let selected_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let input = dir.path().to_str().unwrap();
+        let config = Config::default();
+        database.set("status", &"ready").unwrap();
+        database.set("config", &config).unwrap();
+        database
+            .set("root", &selected_dir.to_str().unwrap())
+            .unwrap();
+        database
+            .set(
+                "summary",
+                &Summary {
+                    scanned: 7,
+                    ..Summary::default()
+                },
+            )
+            .unwrap();
+        let add = |source: &str, kind| {
+            database
+                .add_action(&Action {
+                    id: 0,
+                    kind,
+                    source: source.into(),
+                    target: None,
+                    reason: String::new(),
+                    expected: None,
+                    keeper: None,
+                    hash: None,
+                    mode: DeleteMode::Keep,
+                    selected: true,
+                    state: "pending".into(),
+                })
+                .unwrap()
+        };
+        let before = add("cursor", ActionKind::Delete);
+        add("move", ActionKind::Move);
+        let after = add("delete", ActionKind::Delete);
+        database.set_selected(after, false).unwrap();
+        let (sender, receiver) = crate::gui::control::event_channel();
+        let out = EventSender::new(sender);
+        let sync = Arc::new(PlanLoadSync::default());
+        for query in [
+            PlanQuery::page(before, 1, Some("delete".into()), true),
+            PlanQuery::readiness(),
+        ] {
+            load_plan_state(&out, &sync, dir.path().into(), input.to_owned(), query);
+        }
+        drop(out);
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.recv_timeout(std::time::Duration::from_secs(5)) {
+            events.push(event);
+        }
+        // 只约束快照的新旧关系，不假定两个后台读取的完成顺序。
+        events.sort_by_key(|event| matches!(event, Event::PlanState(..)));
+
+        let [Event::PlanPage(
+            task,
+            rows,
+            1,
+            loaded_page_gen,
+            Some(filter),
+            older,
+            Some(page_snapshot),
+        ), Event::PlanState(_, newer, Some(current_snapshot))] = events.as_slice()
+        else {
+            panic!("分页与独立就绪请求应各自得到快照");
+        };
+        assert_eq!(task, dir.path());
+        assert!(*older < *newer);
+        assert!(plan_page_event_accepted(
+            *loaded_page_gen,
+            sync.page.load(Ordering::Acquire),
+            Some(filter),
+            Some("delete")
+        ));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, after);
+        assert!(!rows[0].selected);
+        assert_eq!(page_snapshot.summary.as_ref().unwrap().scanned, 7);
+        assert!(current_snapshot.summary.is_none());
+        let rethemed = Config {
+            theme: "dark".into(),
+            ..config
+        };
+        assert!(matches!(
+            classify_plan_snapshot(Some(current_snapshot), input, &rethemed),
+            PlanReadyState::Ready
+        ));
+    }
+
+    #[test]
+    fn missing_database_clears_only_first_page_and_never_creates_a_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().to_str().unwrap();
+        let mut events = Vec::new();
+        for (query, page_gen) in [
+            (PlanQuery::page(0, 0, Some("move".into()), false), 7),
+            (PlanQuery::page(50, 1, Some("delete".into()), false), 8),
+            (PlanQuery::readiness(), 0),
+        ] {
+            load_plan_events(dir.path().into(), input, query, 12, page_gen, |event| {
+                events.push(event)
+            });
+        }
+        let [Event::PlanPage(_, rows, 0, 7, Some(filter), 12, None), Event::PlanLoadFailed(first_error, 7, Some(first_filter)), Event::PlanLoadFailed(next_error, 8, Some(next_filter)), Event::PlanState(_, 12, None)] =
+            events.as_slice()
+        else {
+            panic!("首页清空、后续页保留，独立快照失败不弹红条");
+        };
+        assert!(rows.is_empty());
+        assert_eq!(
+            (filter.as_str(), first_filter.as_str(), next_filter.as_str()),
+            ("move", "move", "delete")
+        );
+        assert!(first_error.contains("任务库文件不存在"));
+        assert!(next_error.contains("任务库文件不存在"));
+        assert!(!dir.path().join("task.sqlite3").exists());
+    }
+
+    #[test]
+    fn ready_snapshot_cannot_bypass_selection_or_stale_page_gates() {
+        let mut state = super::super::run::initial_state();
+        let ui = super::super::ui_pump::MemoryView::default();
+        ui.directory.replace("input".into());
+        let mut config = serde_json::to_value(&state.config).unwrap();
+        config.as_object_mut().unwrap().remove("theme");
+        let mut snapshot = PlanSnapshot {
+            status: Some("ready".into()),
+            config_json: Some(config),
+            root_matches: true,
+            requested_directory: "input".into(),
+            summary: None,
+        };
+        let publish = |state: &State, snapshot: Option<&PlanSnapshot>| {
+            apply_plan_readiness(&ui, state, snapshot);
+            (*ui.plan_editable.borrow(), ui.get_ready(), ui.get_status())
+        };
+        let ready = |state: &State| publish(state, Some(&snapshot));
+
+        state.tool = Tool::Md;
+        state.readiness_status_pending.set(true);
+        ui.set_status("正在合并 MD".into());
+        assert_eq!(ready(&state).2.as_str(), "正在合并 MD");
+        state.tool = Tool::Organizer;
+        let (editable, can_execute, status) = ready(&state);
+        assert!(editable && can_execute);
+        assert!(status.as_str().contains("可以确认执行"));
+        ui.set_status("来自较新的操作".into());
+        assert_eq!(ready(&state).2.as_str(), "来自较新的操作");
+
+        state.plan_page_pending = true;
+        assert!(!ready(&state).1);
+        state.plan_page_pending = false;
+        state.pending_selection = 1;
+        assert!(!ready(&state).1);
+        state.pending_selection = 0;
+        state.plan_recompute_inflight = 1;
+        assert!(!ready(&state).1);
+        state.plan_recompute_inflight = 0;
+        state.plan_recompute_failed = true;
+        assert!(!ready(&state).1);
+        state.plan_recompute_failed = false;
+        state
+            .invalid_rule_inputs
+            .insert("hash_workers".into(), "x".into());
+        assert!(!ready(&state).1);
+        state.invalid_rule_inputs.clear();
+        assert!(ready(&state).1);
+
+        snapshot.config_json = None;
+        state.readiness_status_pending.set(true);
+        let (editable, can_execute, status) = publish(&state, Some(&snapshot));
+        assert!(editable && !can_execute);
+        assert!(status.as_str().contains("请重新分析"));
+        snapshot.status = Some("done".into());
+        state.readiness_status_pending.set(true);
+        let (editable, can_execute, status) = publish(&state, Some(&snapshot));
+        assert!(!editable && !can_execute);
+        assert!(status.as_str().contains("上次任务已结束"));
+        state.readiness_status_pending.set(true);
+        let (editable, can_execute, status) = publish(&state, None);
+        assert!(!editable && !can_execute);
+        assert!(status.as_str().contains("无法读取任务库"));
+    }
+
+    #[test]
+    fn checkbox_edits_only_the_matching_row_and_preserves_other_states() {
+        let row = |id: &str, state: &str| PlanRow {
+            id: id.into(),
+            state: state.into(),
+            selected: true,
+            ..PlanRow::default()
+        };
+        let plans: slint::ModelRc<_> = Rc::new(VecModel::from(vec![
+            row("73", "已跳过"),
+            row("42", "待执行"),
+        ]))
+        .into();
+        patch_plan_model(&plans, 42, false);
+        assert_eq!(plans.row_data(0).unwrap().state.as_str(), "已跳过");
+        assert!(plans.row_data(0).unwrap().selected);
+        let changed = plans.row_data(1).unwrap();
+        assert!(!changed.selected);
+        assert_eq!(changed.state.as_str(), "已取消勾选");
+
+        patch_plan_model(&plans, 99, true);
+        assert!(!plans.row_data(1).unwrap().selected);
+        patch_plan_model(&plans, 42, true);
+        assert!(plans.row_data(1).unwrap().selected);
+        assert_eq!(plans.row_data(1).unwrap().state.as_str(), "待执行");
+    }
 }

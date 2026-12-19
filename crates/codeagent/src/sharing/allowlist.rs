@@ -1,7 +1,11 @@
 //! CS-11/19：中心本机直接写入同一账本，远端仅能查询账号。
 use super::settings;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[cfg(test)]
 mod tests;
@@ -16,7 +20,11 @@ pub fn is_center() -> bool {
 }
 
 pub fn require_center() -> Result<()> {
-    if is_center() {
+    check_center(is_center())
+}
+
+fn check_center(center: bool) -> Result<()> {
+    if center {
         Ok(())
     } else {
         Err(format!(
@@ -35,9 +43,13 @@ fn storage(_: rusqlite::Error) -> String {
 }
 
 fn local() -> Result<Connection> {
-    require_center()?;
+    local_with(is_center(), settings::root)
+}
+
+fn local_with(center: bool, root: impl FnOnce() -> Result<PathBuf>) -> Result<Connection> {
+    check_center(center)?;
     // 不调用 Ledger::open，避免 GUI 把服务正在执行的请求标记为已结束。
-    let db = Connection::open(settings::root()?.join("sharing-usage.sqlite3")).map_err(storage)?;
+    let db = Connection::open(root()?.join("sharing-usage.sqlite3")).map_err(storage)?;
     db.busy_timeout(Duration::from_secs(2)).map_err(storage)?;
     db.execute_batch(include_str!("allowlist.sql"))
         .map_err(storage)?;
@@ -63,15 +75,26 @@ pub(super) fn list(db: &Connection) -> Result<Vec<String>> {
 }
 
 pub fn load() -> Result<Vec<String>> {
-    if is_center() {
+    load_from(is_center(), local, super::http::accounts)
+}
+
+fn load_from(
+    center: bool,
+    local: impl FnOnce() -> Result<Connection>,
+    remote: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Vec<String>> {
+    if center {
         list(&local()?)
     } else {
-        super::http::accounts()
+        remote()
     }
 }
 
 pub fn add(name: &str) -> Result<()> {
-    let db = local()?;
+    add_to(&local()?, name)
+}
+
+fn add_to(db: &Connection, name: &str) -> Result<()> {
     let name = name.trim();
     if !valid(name) {
         return Err(INVALID.into());
@@ -90,7 +113,10 @@ pub fn add(name: &str) -> Result<()> {
 }
 
 pub fn remove(name: &str) -> Result<()> {
-    let db = local()?;
+    remove_from(&local()?, name)
+}
+
+fn remove_from(db: &Connection, name: &str) -> Result<()> {
     if db
         .execute("DELETE FROM allowed_accounts WHERE account = ?1", [name])
         .map_err(storage)?
@@ -174,6 +200,14 @@ impl Preview {
 }
 
 pub fn preview(path: &Path) -> Result<Preview> {
+    preview_from(path, require_center, local)
+}
+
+fn preview_from(
+    path: &Path,
+    require_center: impl FnOnce() -> Result<()>,
+    local: impl FnOnce() -> Result<Connection>,
+) -> Result<Preview> {
     require_center()?;
     let names = xlsx::read(path)?;
     Preview::build(list(&local()?)?, names)

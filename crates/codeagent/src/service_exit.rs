@@ -1,6 +1,9 @@
 use jchtools_foundation::app_exit::Phase;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Task {
     Credential,

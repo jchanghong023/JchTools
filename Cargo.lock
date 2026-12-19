@@ -265,15 +265,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1092,15 +1083,6 @@ name = "crossbeam-epoch"
 version = "0.9.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-queue"
-version = "0.3.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -2014,19 +1996,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "i-slint-backend-qt"
-version = "1.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3be1b378322926cc22e20b18fd7ae5f50434810a4f4da1a9311aec61076a2782"
-dependencies = [
- "const-field-offset",
- "i-slint-common",
- "i-slint-core",
- "i-slint-core-macros",
- "vtable",
-]
-
-[[package]]
 name = "i-slint-backend-selector"
 version = "1.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2034,7 +2003,6 @@ checksum = "413d6a72d11da38259d1b53c6a32b60dbf820aef6b95d73fc236bdf76bdae316"
 dependencies = [
  "cfg_aliases",
  "i-slint-backend-linuxkms",
- "i-slint-backend-qt",
  "i-slint-backend-testing",
  "i-slint-backend-winit",
  "i-slint-common",
@@ -2180,7 +2148,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8764dedbc051cd5813c320dfe91e0c5be99169f171e1385c6fc183ae7e1b90ba"
 dependencies = [
  "accesskit",
- "async-channel",
  "bitflags 2.13.2",
  "bytemuck",
  "chrono",
@@ -2193,7 +2160,6 @@ dependencies = [
  "icu_normalizer",
  "image",
  "js-sys",
- "ksni",
  "lyon_algorithms",
  "lyon_extra",
  "lyon_geom",
@@ -2647,14 +2613,12 @@ name = "jchocr"
 version = "0.3.6"
 dependencies = [
  "base64 0.23.1",
- "image",
  "jchtools-assets",
  "jchtools-foundation",
  "jchtools-xberg",
- "serde",
  "serde_json",
- "tempfile",
  "tracing",
+ "tracing-subscriber",
  "ureq",
  "url",
 ]
@@ -2663,47 +2627,16 @@ dependencies = [
 name = "jchtools"
 version = "0.3.6"
 dependencies = [
- "anyhow",
- "base64 0.23.1",
- "blake3",
- "chrono",
- "filetime",
- "flate2",
- "fs2",
- "hex",
- "i-slint-backend-testing",
- "image",
- "jchtools-assets",
  "jchtools-codeagent",
- "jchtools-directory-organizer",
- "jchtools-file-core",
  "jchtools-foundation",
- "jchtools-git-tools",
  "jchtools-gui",
- "jchtools-markdown",
- "jchtools-md-tools",
  "jchtools-meeting-booking",
- "jchtools-recursive-extract",
  "jchtools-scheduled-tasks",
  "jchtools-system-pressure",
  "jchtools-ui",
- "jchtools-xberg",
- "lopdf",
- "proptest",
  "rfd",
- "rusqlite",
- "rustls",
- "serde_json",
- "sha2",
  "slint",
- "slint-interpreter",
- "spin_on",
- "tempfile",
  "tracing",
- "uuid",
- "walkdir",
- "windows-sys 0.101.0",
- "zip",
 ]
 
 [[package]]
@@ -2714,13 +2647,11 @@ dependencies = [
  "jchtools-file-core",
  "jchtools-foundation",
  "jchtools-xberg",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "ureq",
  "url",
  "uuid",
@@ -2786,6 +2717,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2846,8 +2778,6 @@ dependencies = [
  "jchtools-foundation",
  "tempfile",
  "tracing",
- "url",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2860,7 +2790,6 @@ dependencies = [
  "blake3",
  "chrono",
  "futures-channel",
- "i-slint-backend-testing",
  "image",
  "jchtools-assets",
  "jchtools-codeagent",
@@ -2904,6 +2833,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "uuid",
  "windows-sys 0.101.0",
  "zip",
@@ -2919,6 +2849,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "walkdir",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2934,7 +2865,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
  "windows-sys 0.101.0",
@@ -2969,7 +2899,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
- "uuid",
  "windows-sys 0.101.0",
  "zip",
 ]
@@ -2984,6 +2913,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -3022,8 +2952,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
- "url",
- "uuid",
+ "tracing-subscriber",
  "walkdir",
  "windows-sys 0.101.0",
  "zip",
@@ -3040,7 +2969,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "windows-sys 0.101.0",
 ]
 
@@ -3137,26 +3065,6 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
-
-[[package]]
-name = "ksni"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a8d7f1e0780c380123b30566c46f273a42612eb54b607724ed99a6f7dedb332"
-dependencies = [
- "arc-swap",
- "async-executor",
- "async-io",
- "async-lock",
- "crossbeam-queue",
- "futures-channel",
- "futures-lite",
- "futures-util",
- "pastey",
- "serde",
- "task-local",
- "zbus",
-]
 
 [[package]]
 name = "kurbo"
@@ -4181,12 +4089,6 @@ dependencies = [
  "parley_emoji",
  "skrifa 0.44.0",
 ]
-
-[[package]]
-name = "pastey"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pbjson"
@@ -5354,33 +5256,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "slint-interpreter"
-version = "1.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4be93211f2882d435dc5db59f6708e50357dbbfaafd031ff0e1e644a88100de"
-dependencies = [
- "derive_more",
- "either",
- "hashbrown 0.16.1",
- "i-slint-backend-linuxkms",
- "i-slint-backend-selector",
- "i-slint-common",
- "i-slint-compiler",
- "i-slint-core",
- "i-slint-core-macros",
- "js-sys",
- "lyon_path",
- "num-traits",
- "once_cell",
- "smol_str 0.3.7",
- "typed-index-collections",
- "vtable",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "slint-macros"
 version = "1.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5522,7 +5397,6 @@ dependencies = [
  "chrono",
  "fs2",
  "hex",
- "i-slint-backend-testing",
  "image",
  "jchtools-assets",
  "jchtools-codeagent",
@@ -5542,7 +5416,6 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "windows-sys 0.101.0",
 ]
 
@@ -5753,15 +5626,6 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
-]
-
-[[package]]
-name = "task-local"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2972044a9e5e448a506a7ff6f0d03b566d8ef4cd6918a58fc59835a0f8666626"
-dependencies = [
- "pin-project-lite",
 ]
 
 [[package]]

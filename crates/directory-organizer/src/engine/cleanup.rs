@@ -331,3 +331,43 @@ fn sweep_entries(
     }
     (children, keep, notes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{sweep_remove, SweepFrame};
+    use crate::engine::test_support::Fixture;
+    use jchtools_file_core::config::Config;
+    use std::fs;
+
+    #[test]
+    fn directory_refilled_after_enumeration_is_not_deleted_or_reported_complete() {
+        let fixture = Fixture::new();
+        let mut job = fixture.job(Config::default());
+        let path = fixture.root.join("candidate");
+        fs::create_dir(&path).unwrap();
+        let frame = SweepFrame {
+            path: path.clone(),
+            rel: "candidate".into(),
+            children: Vec::new(),
+            next: 0,
+            keep: false,
+        };
+        let payload = path.join("arrived.txt");
+        fs::write(&payload, b"arrived after enumeration").unwrap();
+
+        assert!(!sweep_remove(&mut job, &frame).unwrap());
+        assert_eq!(job.summary.deleted, 0);
+        assert_eq!(job.summary.errors, 1);
+        let result: String = job.db.conn.query_row(
+            "SELECT result FROM events WHERE phase='清理' AND source='candidate'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(result, "失败");
+
+        job.context.control.cancel();
+        assert!(sweep_remove(&mut job, &frame).is_err());
+        assert_eq!(job.summary.errors, 1, "取消不能计成第二次清理失败");
+        assert_eq!(fs::read(payload).unwrap(), b"arrived after enumeration");
+    }
+}

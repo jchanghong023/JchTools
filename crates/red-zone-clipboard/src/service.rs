@@ -2,7 +2,6 @@ use std::{
     fs, io,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Child, Command},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
@@ -66,16 +65,22 @@ impl Controller {
     }
 
     fn start(&self) -> Result<(), String> {
+        self.start_with(
+            |run| app_exit::listen_module(Run::exit_handler(run)),
+            Run::forward,
+        )
+    }
+
+    fn start_with<L: Send + 'static>(
+        &self,
+        register: impl FnOnce(&Arc<Run>) -> Result<L, String>,
+        forward: impl FnOnce(&Arc<Run>) -> Result<End, String> + Send + 'static,
+    ) -> Result<(), String> {
         let mut state = self.run.lock();
         if state.status.phase.active() {
             return Ok(());
         }
-        let owner = Arc::downgrade(&self.run);
-        let lifetime = app_exit::listen_module(move |phase| {
-            owner
-                .upgrade()
-                .map_or_else(|| Ok(Vec::new()), |run| run.exit(phase))
-        })?;
+        let lifetime = register(&self.run)?;
         state.status.phase = Phase::Starting;
         state.status.error = None;
         state.stop_at = None;
@@ -86,9 +91,11 @@ impl Controller {
             .name("red-zone-clipboard".into())
             .spawn(move || {
                 let _entered = span.enter();
-                let result = std::panic::catch_unwind(|| run.forward()).unwrap_or_else(|_| {
-                    Err("红区粘贴板后台异常停止；无法确认的同名上传不会重发".into())
-                });
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| forward(&run)))
+                        .unwrap_or_else(|_| {
+                            Err("红区粘贴板后台异常停止；无法确认的同名上传不会重发".into())
+                        });
                 let watch = run.lock().watch.take();
                 drop(watch);
                 drop(lifetime);
@@ -160,7 +167,7 @@ enum AfterUpload {
     Suspend,
 }
 
-type Launch<'a> = dyn FnMut(&mut Command) -> io::Result<Child> + 'a;
+type Launch<'a, Child> = dyn FnMut(&mut dyn FnMut() -> io::Result<Child>) -> io::Result<Child> + 'a;
 
 impl Run {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -221,6 +228,17 @@ impl Run {
             }
         };
         self.wake.notify_all();
+    }
+
+    fn exit_handler(
+        run: &Arc<Self>,
+    ) -> impl Fn(app_exit::Phase) -> Result<Vec<String>, String> + Send + Sync + 'static {
+        let owner = Arc::downgrade(run);
+        move |phase| {
+            owner
+                .upgrade()
+                .map_or_else(|| Ok(Vec::new()), |run| run.exit(phase))
+        }
     }
 
     fn exit(&self, phase: app_exit::Phase) -> Result<Vec<String>, String> {
@@ -293,17 +311,40 @@ impl Run {
 
     fn forward(self: &Arc<Self>) -> Result<End, String> {
         let root = xberg_settings::state_dir()?.join("red-zone-clipboard");
-        let transfer = ClipboardTransfer::configured(&root)?;
+        self.forward_with(
+            &root,
+            ClipboardTransfer::configured,
+            |run| Watch::start(Self::change_handler(run)),
+            |run, staging, transfer| {
+                run.drive(staging, source::read_at, source::sequence, |zip, launch| {
+                    transfer.upload(zip, |command| launch(&mut || command.spawn()))
+                })
+            },
+        )
+    }
+
+    fn change_handler(run: &Arc<Self>) -> impl Fn(u32) + Send + 'static {
+        let owner = Arc::downgrade(run);
+        move |sequence| {
+            if let Some(run) = owner.upgrade() {
+                run.on_change(sequence);
+            }
+        }
+    }
+
+    fn forward_with<T>(
+        self: &Arc<Self>,
+        root: &Path,
+        configure: impl FnOnce(&Path) -> Result<T, String>,
+        watch: impl FnOnce(&Arc<Self>) -> Result<Watch, String>,
+        drive: impl FnOnce(&Self, &Path, T) -> End,
+    ) -> Result<End, String> {
+        let transfer = configure(root)?;
         if self.lock().stop_at.is_some() {
             return Ok(End::Stopped);
         }
-        let staging = staging_directory(&root)?;
-        let target = Arc::downgrade(self);
-        let watch = Watch::start(move |sequence| {
-            if let Some(run) = target.upgrade() {
-                run.on_change(sequence);
-            }
-        })?;
+        let staging = staging_directory(root)?;
+        let watch = watch(self)?;
         {
             let mut state = self.lock();
             if state.stop_at.is_some() {
@@ -316,20 +357,15 @@ impl Run {
             event = "red_clipboard_listening",
             "开始监听当前会话剪贴板变化"
         );
-        Ok(self.drive(
-            &staging,
-            source::read_at,
-            source::sequence,
-            |zip, launch| transfer.upload(zip, launch),
-        ))
+        Ok(drive(self, &staging, transfer))
     }
 
-    fn drive(
+    fn drive<Child>(
         &self,
         staging: &Path,
         mut read: impl FnMut(u32) -> Read,
         mut current: impl FnMut() -> u32,
-        mut upload: impl FnMut(&Path, &mut Launch<'_>) -> Result<(), ClipboardFailure>,
+        mut upload: impl FnMut(&Path, &mut Launch<'_, Child>) -> Result<(), ClipboardFailure>,
     ) -> End {
         while let Some(sequence) = self.next_due() {
             match read(sequence) {
@@ -404,12 +440,12 @@ impl Run {
         }
     }
 
-    fn send(
+    fn send<Child>(
         &self,
         sequence: u32,
         packet: &Packet,
         current: &mut impl FnMut() -> u32,
-        upload: &mut impl FnMut(&Path, &mut Launch<'_>) -> Result<(), ClipboardFailure>,
+        upload: &mut impl FnMut(&Path, &mut Launch<'_, Child>) -> Result<(), ClipboardFailure>,
     ) -> AfterUpload {
         // 上传模块在进程创建前还会重读受管授权；先丢弃已被取消或替换的临时包。
         if !self.lock().schedule.is_current(sequence) {
@@ -417,7 +453,7 @@ impl Run {
         }
         let mut attempted = false;
         let mut superseded = false;
-        let result = upload(packet.path(), &mut |cmd| {
+        let result = upload(packet.path(), &mut |spawn| {
             let mut state = self.lock();
             if state.stop_at.is_some() || app_exit::paused() {
                 superseded = true;
@@ -440,7 +476,7 @@ impl Run {
             attempted = true;
             state.record_attempt(packet);
             tracing::info!(event = "red_clipboard_upload_started", kind = ?packet.kind, bytes = packet.bytes, "提交固定名剪贴板包");
-            cmd.spawn()
+            spawn()
         });
         let mut state = self.lock();
         if superseded {

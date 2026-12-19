@@ -1,4 +1,4 @@
-use super::{settings, test_local, transport, Config};
+use super::{settings, test_local, Config};
 
 // CS-14：模拟旧版自建列表及绕过 GUI 的本地保存。
 #[test]
@@ -188,20 +188,6 @@ fn cs14_catalog_lifetime_selection_and_stale_health_response() {
 }
 
 #[test]
-fn cs10_address_probe_checks_local_ownership_not_port_availability() {
-    use std::net::TcpListener;
-
-    let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = occupied.local_addr().unwrap().port();
-    assert_eq!(
-        settings::local_target(("127.0.0.1", port)),
-        Some(("127.0.0.1", port))
-    );
-    // TEST-NET-1 is not a local interface; the probe sends no packets.
-    assert_eq!(settings::local_target(("192.0.2.1", port)), None);
-}
-
-#[test]
 fn cs18_missing_local_credentials_do_not_probe_the_gateway() {
     assert!(test_local(&Config::default())
         .unwrap_err()
@@ -209,26 +195,90 @@ fn cs18_missing_local_credentials_do_not_probe_the_gateway() {
 }
 
 #[test]
-fn cs01_cancel_stalled_tls_handshake_without_waiting_for_upstream() {
-    use std::{
-        net::TcpListener,
-        sync::atomic::{AtomicBool, Ordering},
-        time::Duration,
+fn fault_classification_covers_status_messages_and_retry() {
+    use super::{transport::ConnectFault, Fault};
+    let cases = [
+        (Fault::Invalid, 400),
+        (Fault::UnknownModel, 404),
+        (Fault::UpstreamNotFound, 404),
+        (Fault::Forbidden, 403),
+        (Fault::Auth, 503),
+        (Fault::Quota(Some(30)), 429),
+        (Fault::Rate(None), 429),
+        (Fault::Limited, 429),
+        (Fault::Busy, 503),
+        (Fault::Offline, 503),
+        (Fault::Gateway(ConnectFault::Dns), 503),
+        (Fault::Timeout, 503),
+        (Fault::Deadline, 504),
+        (Fault::Cancelled, 503),
+        (Fault::Broken, 503),
+        (Fault::NoCredential, 503),
+        (Fault::RefreshFailed, 503),
+    ];
+    for (fault, status) in cases {
+        assert_eq!(fault.status(), status, "{fault:?}");
+        assert!(!fault.message().is_empty(), "{fault:?}");
+    }
+    assert_eq!(Fault::Quota(Some(30)).retry_after(), Some(30));
+    assert_eq!(Fault::Rate(Some(7)).retry_after(), Some(7));
+    assert_eq!(Fault::Rate(None).retry_after(), None);
+    assert_eq!(Fault::Offline.retry_after(), None);
+    assert_eq!(
+        Fault::Gateway(ConnectFault::TcpTimeout).message(),
+        "上游网关 TCP 连接超时"
+    );
+}
+
+#[test]
+fn catalog_update_preserves_versions_and_validate_rejects_damage() {
+    use super::{Catalog, Uuid};
+    use std::collections::HashMap;
+    let mut cfg = Config::default();
+    cfg.models = vec!["A".into(), "B".into()];
+    cfg.model = "A".into();
+    let first = Catalog::default().updated(&cfg);
+    assert!(first.serial > 0);
+    assert!(first.validate().is_ok());
+
+    let mut next_cfg = cfg.clone();
+    next_cfg.models = vec!["B".into(), "C".into()];
+    next_cfg.model = "C".into();
+    let second = first.updated(&next_cfg);
+    assert!(second.serial > first.serial);
+    assert_eq!(second.versions["B"], first.versions["B"]);
+    assert!(!second.versions.contains_key("A"));
+    assert!(second.versions.contains_key("C"));
+    assert!(second.validate().is_ok());
+
+    let mut damaged = second.clone();
+    damaged.serial = 0;
+    assert!(damaged.validate().is_err());
+    let mut damaged = second.clone();
+    damaged.versions.remove("B");
+    assert!(damaged.validate().is_err());
+    let mut damaged = second;
+    damaged.versions.insert("B".into(), Uuid::nil());
+    assert!(damaged.validate().is_err());
+    let mut damaged = Catalog {
+        serial: 1,
+        models: vec!["A".into()],
+        model: "missing".into(),
+        versions: HashMap::from([("A".into(), Uuid::new_v4())]),
     };
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let cancel = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            transport::https("127.0.0.1", port, Duration::from_secs(5), &|| {
-                cancel.load(Ordering::Acquire)
-            })
-        });
-        let (_socket, _) = listener.accept().unwrap();
-        cancel.store(true, Ordering::Release);
-        assert!(matches!(
-            worker.join().unwrap(),
-            Err(super::Fault::Cancelled)
-        ));
-    });
+    assert!(damaged.validate().is_err());
+    damaged.model = "A".into();
+    damaged.versions.insert("extra".into(), Uuid::new_v4());
+    assert!(damaged.validate().is_err());
+}
+
+#[test]
+fn day_code_is_a_yyyymmdd_number() {
+    let value = super::day();
+    let text = value.to_string();
+    assert_eq!(text.len(), 8);
+    let month: u32 = text[4..6].parse().unwrap();
+    let day_of_month: u32 = text[6..8].parse().unwrap();
+    assert!((1..=12).contains(&month));
+    assert!((1..=31).contains(&day_of_month));
 }

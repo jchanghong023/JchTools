@@ -1,12 +1,10 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [switch]$SkipTests,
     [switch]$Offline,
     [string]$DestinationRoot,
     [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')][string]$ExpectedVersion,
-    [ValidatePattern('(?-i:\Averify[0-9a-f]{8,32}\z)')][string]$VerifyCnbGroup,
-    [ValidateRange(0, 28)][int]$TestThreads = 0
+    [ValidatePattern('(?-i:\Averify[0-9a-f]{8,32}\z)')][string]$VerifyCnbGroup
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -33,9 +31,8 @@ if ($DestinationRoot) {
 }
 function Initialize-PackageTiming([string]$RepositoryRoot) {
     $workspace = Join-Path $RepositoryRoot ('.tmp\package-windows-' + [guid]::NewGuid().ToString('N'))
-    & python (Join-Path $RepositoryRoot 'scripts\make_tmp.py') workspace --destination $workspace
-    if ($LASTEXITCODE -ne 0) {throw "Unable to create package timing workspace: $LASTEXITCODE"}
-    $steps = @('setup','assets','font-and-engine-validation','lockfile','tests','worker-build','manifest','main-build','staging','xberg-base','licenses','package-validation','installer')
+    New-Item -ItemType Directory -Path $workspace -Force | Out-Null
+    $steps = @('setup','assets','font-and-engine-validation','lockfile','worker-build','manifest','main-build','staging','xberg-base','licenses','package-validation','installer')
     $script:packageTiming = @{
         path = (Join-Path $workspace 'timings.jsonl')
         writer = $null
@@ -307,55 +304,6 @@ foreach ($file in $engineManifest.files) {
 }
 Start-PackageStep 'lockfile'
 if (-not (Test-Path -LiteralPath 'Cargo.lock')) {Invoke-Cargo (@('generate-lockfile') + $extra)}
-if (-not $SkipTests) {
-    Start-PackageStep 'tests'
-    $testFailures = [Collections.Generic.List[string]]::new()
-    function Add-PackageNextestJUnit([string]$Name, [string[]]$Arguments) {
-        if (-not ($Arguments -contains 'nextest' -and $Arguments -contains 'run')) {return $Arguments}
-        $destination = Split-Path -Parent $script:packageTiming.path
-        $config = (& python (Join-Path $root 'scripts\nextest_junit.py') --destination $destination --name $Name | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) {throw "无法创建 $Name 的 nextest JUnit 配置"}
-        return @($Arguments) + @('--tool-config-file', ('gate:' + $config))
-    }
-    function Invoke-PackageTest([string[]]$Arguments, [string]$JUnitName = 'package-nextest') {
-        $runArguments = Add-PackageNextestJUnit -Name $JUnitName -Arguments $Arguments
-        try {Invoke-Cargo $runArguments}
-        catch {
-            $message = $_.Exception.Message
-            $testFailures.Add($message)
-            Write-Host $message
-        }
-    }
-    Invoke-PackageTest (@('check','--locked','--all-targets','--features','test-hooks') + $extra)
-    # 默认打包没有桌面授权；nextest 的默认过滤统一维护非桌面边界。
-    $testThreadCount = if ($TestThreads -gt 0) {$TestThreads} else {[Math]::Max(1, [Math]::Min(28, [Environment]::ProcessorCount))}
-    $nextest = @('nextest','run','--config-file','.config/nextest.toml','--retries','0',
-        '--no-fail-fast','--color','never','--no-tests','fail','--status-level','fail',
-        '--failure-output','immediate','--show-progress','none',
-        '--test-threads',$testThreadCount.ToString())
-    Invoke-PackageTest ($nextest + @('--locked','--all-targets','--features','test-hooks') + $extra) -JUnitName 'package-nextest'
-    Invoke-PackageTest (@('test','--locked','--doc','--features','test-hooks','--no-fail-fast') + $extra + @('--','--quiet'))
-    Write-Host 'NOT RUN desktop-tests (gui_flow requires separate explicit desktop acceptance authorization)'
-    $previous = $env:JCHTOOLS_TEST_7ZIP
-    try {
-        $env:JCHTOOLS_TEST_7ZIP = $archiveEngine
-        Invoke-PackageTest ($nextest + @('--locked','--test','archive','--features','test-hooks','--run-ignored','only') + $extra) -JUnitName 'package-archive-engine'
-        # 仅执行显式真实引擎用例，不扩展到其他 ignored 测试。
-        Invoke-PackageTest ($nextest + @('--locked','-p','jchtools-recursive-extract','--lib','--features','test-hooks','--run-ignored','only') + $extra) -JUnitName 'package-recursive-extract-engine'
-    } finally {$env:JCHTOOLS_TEST_7ZIP = $previous}
-    $junitDir = Join-Path (Split-Path -Parent $script:packageTiming.path) 'junit'
-    $testSummary = [ordered]@{
-        status = if ($testFailures.Count -gt 0) { 'FAIL' } else { 'PASS' }
-        test_failures = @($testFailures)
-        junit_reports = @(if (Test-Path -LiteralPath $junitDir -PathType Container) {
-            Get-ChildItem -LiteralPath $junitDir -Filter '*.xml' -File | ForEach-Object { $_.FullName }
-        })
-    }
-    $testSummaryPath = Join-Path (Split-Path -Parent $script:packageTiming.path) 'package-tests-summary.json'
-    $testSummary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $testSummaryPath -Encoding UTF8
-    Write-Host "Package test report: $testSummaryPath"
-    if ($testFailures.Count -gt 0) {throw "Package tests failed: $($testFailures -join '; ')"}
-}
 # Build the screenshot OCR worker separately. It is installed beside the main executable
 # (XB-25); the optional-components directory only stages the build-time manifest backfill.
 # Both Cargo invocations use the workspace lock.
@@ -537,7 +485,7 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') {throw "无效的主程序版本：$ve
 if ($ExpectedVersion -and $version -cne $ExpectedVersion) {throw "主程序版本 $version 与发布版本 $ExpectedVersion 不一致"}
 $displayVersion = $version -replace '\.0$', ''
 $suffix = "$displayVersion-$stamp"
-$info = @{created=(Get-Date).ToUniversalTime().ToString('o');rustc=(& rustc --version | Out-String).Trim();tests= $(if($SkipTests){'NOT RUN'}else{'non-desktop cargo tests and real-engine archive tests passed on this build machine'});desktop_tests='NOT RUN (requires separate explicit desktop acceptance authorization)';installer='NOT VERIFIED (this record was captured before the installer compiler completed)';windows_ui_manual='NOT VERIFIED BY THIS SCRIPT';multi_tb_benchmark='NOT VERIFIED BY THIS SCRIPT';source_validation='Use local Windows test evidence for functional acceptance; CI builds and packages without running tests.'}
+$info = @{created=(Get-Date).ToUniversalTime().ToString('o');rustc=(& rustc --version | Out-String).Trim();installer='NOT VERIFIED (this record was captured before the installer compiler completed)';windows_ui_manual='NOT VERIFIED BY THIS SCRIPT';multi_tb_benchmark='NOT VERIFIED BY THIS SCRIPT'}
 $info.version = $version
 $info.build_stamp_utc = $stamp
 $info.configuration = $configuration

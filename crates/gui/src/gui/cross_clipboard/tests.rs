@@ -1,13 +1,15 @@
-use super::{address, replace, wire, ClipBridge, Item, Receipt, Settings, LIMIT};
-use crate::gui::gui_tests::with_gui;
-use slint::{ComponentHandle, Model};
-use std::time::Instant;
+//! 跨剪贴板隔离 UT：只测无窗口、无真实剪贴板依赖的纯文本与草稿准备逻辑。
+use super::*;
+use jchtools_ui::ClipPart;
+
+mod controller;
 
 // CC-01：配置不能带入密码或启动外部 Git helper。
 #[test]
 fn repository_and_credentials_are_separate() {
     for raw in [
         "https://example.org/a/b.git",
+        "http://example.org/a/b.git",
         "git@host:repo.git",
         "ssh://git@host:2222/repo",
         "",
@@ -20,9 +22,24 @@ fn repository_and_credentials_are_separate() {
         "https://token@example.org/a",
         "ssh://git:pass@host/a",
         "https://host/a\noption",
+        "file:///repo",
+        "https://host",
+        "https://host/",
+        "https:///repo",
+        "https://host/a?q=1",
+        "https://host/a#branch",
+        "some/host:repo",
+        "git@host:",
     ] {
         assert!(address(raw).is_err());
     }
+}
+
+#[test]
+fn testing_connection_requires_a_valid_non_empty_repository() {
+    assert_eq!(test_repository(" \t "), Err("请填写仓库地址".into()));
+    assert!(test_repository("https://secret@host/repo").is_err());
+    assert_eq!(test_repository(" git@host:repo "), Ok("git@host:repo"));
 }
 
 // CC-02：反向选择、多字节字符边界以及粘贴后的光标。
@@ -31,175 +48,493 @@ fn paste_replaces_only_selected_text() {
     assert_eq!(replace("一段原文", "行", 9, 3), ("一行文".to_owned(), 6));
     assert_eq!(replace("中A", "B", 3, 3), ("中BA".to_owned(), 4));
     assert_eq!(replace("中A", "## B", 3, 3), ("中## BA".to_owned(), 7));
+    assert_eq!(replace("中A", "B", 2, -1), ("B中A".to_owned(), 1));
+    assert_eq!(replace("中A", "B", i32::MAX, 3), ("中B".to_owned(), 4));
 }
 
-// CC-03：多文件标题现在由接收端生成，不能接在已有文字的行尾。
+// CC-02/03：加入文件时保留字节快照；源文件后续变化或删除不回写已准备项，
+// 且总量按 LIMIT 在准备时严格校验（超限拒绝）。不经真实剪贴板与接收端转换。
 #[test]
-fn multiple_files_start_on_a_new_line() {
-    for prefix in [
-        "混合测试：",
-        "",
-        "已有换行\n",
-        "已有换行\r\n",
-        "已有空行\n\n",
-    ] {
-        let items = vec![
-            Item::Text(prefix.into()),
-            Item::File("会议.txt".into(), "纪要".as_bytes().to_vec()),
-            Item::File("说明.md".into(), "正文".as_bytes().to_vec()),
-            Item::Text("后文".into()),
-        ];
-        let (text, errors) = super::convert::render(items, &false.into()).unwrap();
-        assert!(errors.is_empty());
-        let separator = if prefix.is_empty() { "" } else { "\n\n" };
-        assert_eq!(
-            text,
-            format!("{prefix}{separator}## 会议.txt\n\n纪要\n\n## 说明.md\n\n正文\n\n后文")
-        );
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn committed_exit_blocks_late_clipboard_write_even_with_uncancelled_token() {
-    with_gui(|app| {
-        let controller = wire(&app.ui, Err("隔离剪贴板配置".into()));
-        controller.stop_for_exit();
-        assert_eq!(
-            super::write_clipboard("迟到的转换结果", &false.into(), &controller.closed)
-                .unwrap_err(),
-            "已取消接收",
-        );
-    })
-    .unwrap();
-}
-
-// CC-02/03：保留加入时的文件字节；接收时追加标题造成的增长不受传输限额约束。
-#[test]
-fn file_snapshot_survives_source_changes_and_conversion_can_expand() {
+fn file_snapshot_survives_source_changes() {
     let root = tempfile::tempdir().unwrap();
     let first = root.path().join("首个.txt");
     let second = root.path().join("第二个.txt");
     std::fs::write(&first, vec![b'a'; LIMIT - 1]).unwrap();
     std::fs::write(&second, b"b").unwrap();
-    let files = || super::Input::Files(vec![first.clone(), second.clone()]).prepare();
+    let files = || Input::Files(vec![first.clone(), second.clone()]).prepare(|| unreachable!());
     let items = files().unwrap();
     std::fs::write(&second, b"xx").unwrap();
     assert!(files().unwrap_err().contains("1 MB"));
     std::fs::remove_file(&first).unwrap();
-    let (text, errors) = super::convert::render(items, &false.into()).unwrap();
-    assert!(errors.is_empty());
-    assert!(text.len() > LIMIT);
-    assert!(text.starts_with("## 首个.txt\n\na"));
-    assert!(text.ends_with("\n\n## 第二个.txt\n\nb"));
+    assert_eq!(items.len(), 2);
+    assert!(
+        matches!(&items[0], Item::File(name, bytes) if name == "首个.txt" && bytes.len() == LIMIT - 1)
+    );
+    assert!(matches!(&items[1], Item::File(name, bytes) if name == "第二个.txt" && bytes == b"b"));
 }
 
-// CC-02：大段粘贴不能让编辑器排版全文。
 #[test]
-fn large_paste_keeps_editor_bounded() -> Result<(), String> {
-    with_gui(|app| -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let ui = &app.ui;
-        let controller = wire(ui, Ok(root.path().to_owned()));
-        ui.invoke_select_tool("cross-clipboard".into());
-        let v = ui.global::<ClipBridge<'_>>();
-        v.invoke_replace_selection("x".repeat(10_240).into(), 0, 0);
-        assert_eq!(v.get_draft().len(), 10_240);
-        v.invoke_replace_selection("x".into(), 10_240, 10_240);
-        assert_eq!(v.get_byte_count(), 10_241);
-        assert!(v.get_draft().len() <= 10_240, "超长粘贴被送进了编辑框");
-        let row = v.get_parts().row_data(0).unwrap();
-        assert!(!row.editable && row.preview.len() <= 60);
-        assert_eq!(
-            controller.draft.borrow().snapshot(&v)[0].as_ref(),
-            &Item::Text("x".repeat(10_241))
-        );
-        v.invoke_clear();
-        v.invoke_replace_selection("开头".into(), 0, 0);
-        controller
-            .draft
-            .borrow_mut()
-            .append(&v, vec![Item::File("1.txt".into(), b"body".to_vec())]);
-        v.invoke_replace_selection("结尾".into(), 0, 0);
-        v.invoke_edit_part(0);
-        assert_eq!(v.get_draft(), "开头");
-        v.invoke_replace_selection("新".into(), 0, 0);
-        v.invoke_edit_part(0);
-        let items = controller.draft.borrow().snapshot(&v);
-        assert_eq!(*items[0], Item::Text("新开头".into()));
-        assert_eq!(*items[1], Item::File("1.txt".into(), b"body".to_vec()));
-        assert_eq!(*items[2], Item::Text("结尾".into()));
-        v.invoke_remove_part(1);
-        assert_eq!(v.get_byte_count(), 15);
-        Ok(())
-    })?
+fn changing_repository_resumes_reception_but_saving_same_address_does_not() {
+    let current = Settings {
+        repository: "git@host:old".into(),
+        paused: true,
+        ..Settings::default()
+    };
+    let same = repository_settings(&current, " git@host:old ").unwrap();
+    assert_eq!(receiver_label(&same), "已暂停自动接收");
+    let changed = repository_settings(&current, " https://host/new ").unwrap();
+    assert_eq!(changed.repository, "https://host/new");
+    assert_eq!(receiver_label(&changed), "等待新内容");
+    assert_eq!(
+        receiver_label(&repository_settings(&current, "").unwrap()),
+        "未配置仓库"
+    );
+    assert!(repository_settings(&current, "https://user:secret@host/path").is_err());
 }
 
-// CC-01/02/04：暂停时保留手动发送、切页保留草稿、严格按 UTF-8 大小判断。
 #[test]
-fn paused_editor_and_recent_history() -> Result<(), String> {
-    with_gui(|app| -> Result<(), String> {
-        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let path = root.path().join("cross-clipboard.json");
-        Settings {
-            repository: "https://example.org/private.git".into(),
-            paused: true,
-            ..Settings::default()
-        }
-        .save(&path)
-        .map_err(|e| e.to_string())?;
-        let ui = &app.ui;
-        let controller = wire(ui, Ok(root.path().to_owned()));
-        ui.invoke_select_tool("cross-clipboard".into());
-        assert_eq!(ui.get_screen(), 12);
-        let v = ui.global::<ClipBridge<'_>>();
-        assert!(!controller.poll.running());
-        v.invoke_replace_selection("草稿".into(), 0, 0);
-        ui.invoke_select_tool("git-tools".into());
-        ui.invoke_select_tool("cross-clipboard".into());
-        assert_eq!(v.get_draft(), "草稿");
-        v.invoke_replace_selection("x".repeat(LIMIT - 7).into(), 6, 6);
-        assert!(v.get_can_send());
-        v.invoke_replace_selection("x".into(), 0, 0);
-        assert!(v.get_can_send());
-        assert_eq!(v.get_byte_count(), 1_048_576);
-        assert!(!v.get_too_large());
-        v.invoke_replace_selection("x".into(), 1, 1);
-        assert!(!v.get_can_send());
-        assert_eq!(v.get_byte_count(), 1_048_577);
-        assert!(v.get_too_large());
-        v.invoke_send();
-        assert!(!controller.sending.get());
-        assert_eq!(controller.draft.borrow().snapshot(&v)[0].len(), LIMIT - 1);
-        v.invoke_remove_part(0);
-        assert!(v.get_can_send());
-        for i in 0..11 {
-            controller.record(
-                ui,
-                "接收",
-                Instant::now(),
-                Ok(Receipt::text(format!("消息{i}"))),
-            );
-        }
-        for _ in 0..2 {
-            controller.record(ui, "接收", Instant::now(), Err("离线".into()));
-        }
-        let rows = v.get_logs();
-        assert_eq!(rows.row_count(), 10);
+fn configuration_only_reads_its_selected_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, settings) = configuration(Ok(dir.path().to_path_buf()));
+    assert_eq!(settings.unwrap().repository, "");
+    let path = path.unwrap();
+    assert_eq!(path.parent(), Some(dir.path()));
+    std::fs::write(&path, b"not-json").unwrap();
+    assert!(configuration(Ok(dir.path().to_path_buf()))
+        .1
+        .err()
+        .unwrap()
+        .contains("配置无效"));
+    Settings {
+        repository: "git@host:repo".into(),
+        paused: true,
+        ..Settings::default()
+    }
+    .save_configuration(&path)
+    .unwrap();
+    let stored = configuration(Ok(dir.path().to_path_buf())).1.unwrap();
+    assert_eq!(
+        (stored.repository.as_str(), stored.paused),
+        ("git@host:repo", true)
+    );
+    assert_eq!(
+        configuration(Err("无配置目录".into())).1.err().as_deref(),
+        Some("无配置目录")
+    );
+}
+
+#[test]
+fn failed_configuration_save_leaves_current_repository_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stored) = configuration(Ok(dir.path().to_path_buf()));
+    let current = RefCell::new(stored.unwrap());
+    let new = || Settings {
+        repository: "git@host:repo".into(),
+        paused: true,
+        ..Settings::default()
+    };
+    let invalid = Ok(dir.path().join("blocked").join("settings.json"));
+    std::fs::write(dir.path().join("blocked"), b"not a directory").unwrap();
+    assert!(save_configuration(&invalid, &current, new()).is_err());
+    assert_eq!(receiver_label(&current.borrow()), "未配置仓库");
+    save_configuration(&path, &current, new()).unwrap();
+    assert_eq!(receiver_label(&current.borrow()), "已暂停自动接收");
+    assert_eq!(
+        Settings::load(&path.unwrap()).unwrap().repository,
+        "git@host:repo"
+    );
+}
+
+#[derive(Default)]
+struct Editor {
+    editing: Cell<i32>,
+    draft: RefCell<SharedString>,
+    rows: RefCell<Vec<ClipPart>>,
+}
+
+impl DraftView for Editor {
+    fn get_editing(&self) -> i32 {
+        self.editing.get()
+    }
+    fn get_draft(&self) -> SharedString {
+        self.draft.borrow().clone()
+    }
+    fn set_editing(&self, index: i32) {
+        self.editing.set(index);
+    }
+    fn set_draft(&self, text: SharedString) {
+        self.draft.replace(text);
+    }
+    fn set_parts(&self, rows: Vec<ClipPart>) {
+        self.rows.replace(rows);
+    }
+}
+
+fn editor() -> Editor {
+    Editor {
+        editing: Cell::new(-1),
+        ..Editor::default()
+    }
+}
+
+fn texts(draft: &Draft, view: &Editor) -> Vec<String> {
+    draft
+        .snapshot(view)
+        .into_iter()
+        .map(|item| match &*item {
+            Item::Text(text) => text.clone(),
+            other => panic!("期望文字，实际 {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn draft_snapshot_keeps_text_in_place_and_edits_survive_selection_changes() {
+    let mut draft = Draft::default();
+    let view = editor();
+    draft.append(
+        &view,
+        vec![Item::Text("第一段".into()), Item::Text("第二段".into())],
+    );
+    draft.edit(&view, 0);
+    assert_eq!(draft.set_text(&view, "修改".into(), 6), 6);
+    assert_eq!(texts(&draft, &view), ["修改", "第二段"]);
+    assert_eq!(draft.availability(&view, true, false, false), (15, true));
+
+    draft.edit(&view, 1);
+    assert_eq!(view.get_draft().as_str(), "第二段");
+    view.set_draft("".into());
+    assert_eq!(texts(&draft, &view), ["修改"]);
+    draft.edit(&view, 1);
+    assert_eq!(view.rows.borrow().len(), 1);
+
+    view.set_draft("未保存的文字".into());
+    assert_eq!(texts(&draft, &view), ["修改", "未保存的文字"]);
+    draft.append(&view, vec![Item::Text("末尾".into())]);
+    assert_eq!(texts(&draft, &view), ["修改", "未保存的文字", "末尾"]);
+}
+
+#[test]
+fn draft_removal_preserves_surviving_editor_and_drops_deleted_contents() {
+    let mut draft = Draft::default();
+    let view = editor();
+    draft.append(
+        &view,
+        ["甲", "乙", "丙"].map(|s| Item::Text(s.into())).into(),
+    );
+    draft.edit(&view, 1);
+    view.set_draft("更新".into());
+    draft.remove(&view, 99);
+    draft.remove(&view, 2);
+    draft.remove(&view, 0);
+    assert_eq!(texts(&draft, &view), ["更新"]);
+    assert_eq!(view.get_editing(), 0);
+    draft.remove(&view, 0);
+    assert!(draft.snapshot(&view).is_empty());
+    assert!(view.get_draft().is_empty());
+    draft.append(&view, vec![Item::Text("旧值".into())]);
+    draft.edit(&view, 0);
+    draft.clear(&view);
+    assert!(draft.snapshot(&view).is_empty() && view.rows.borrow().is_empty());
+}
+
+#[test]
+fn long_paste_replaces_selection_and_materializes_as_read_only_text() {
+    let mut draft = Draft::default();
+    let view = editor();
+    let text = "字".repeat(EDIT_LIMIT / 3 + 1);
+    assert_eq!(
+        draft
+            .complete_paste(&view, vec![Item::Text("短".into())], || unreachable!())
+            .as_deref(),
+        Some("短")
+    );
+    assert!(draft
+        .complete_paste(&view, vec![Item::Text(text.clone())], || unreachable!())
+        .is_none());
+    assert_eq!(texts(&draft, &view), [text.clone()]);
+    assert!(!view.rows.borrow()[0].editable);
+    draft.edit(&view, 0);
+    assert!(view.get_draft().is_empty());
+
+    draft.set_text(&view, "甲乙丙".into(), 9);
+    assert!(draft
+        .complete_paste(&view, vec![Item::Text(text.clone())], || (3, 6))
+        .is_none());
+    assert_eq!(texts(&draft, &view), [text.clone(), format!("甲{text}丙")]);
+
+    draft.append(&view, vec![Item::Text("待改".into())]);
+    draft.edit(&view, 2);
+    assert_eq!(draft.set_text(&view, text.clone(), 123), 0);
+    assert_eq!(
+        texts(&draft, &view),
+        [text.clone(), format!("甲{text}丙"), text]
+    );
+}
+
+#[test]
+fn binary_parts_count_toward_the_strict_limit_and_are_not_editable() {
+    let mut draft = Draft::default();
+    let view = editor();
+    view.set_draft(" \n ".into());
+    assert_eq!(draft.availability(&view, true, false, false), (3, false));
+    draft.clear(&view);
+    draft.complete_paste(
+        &view,
+        vec![
+            Item::File("附件.txt".into(), vec![42; LIMIT - 1]),
+            Item::Image(vec![42]),
+        ],
+        || unreachable!(),
+    );
+    assert_eq!(draft.availability(&view, true, false, false), (LIMIT, true));
+    for (configured, preparing, sending) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         assert_eq!(
-            rows.row_data(1).map(|r| r.summary.to_string()),
-            Some("消息10".into())
+            draft.availability(&view, configured, preparing, sending),
+            (LIMIT, false)
         );
-        assert_eq!(
-            rows.row_data(9).map(|r| r.summary.to_string()),
-            Some("消息2".into())
-        );
-        v.invoke_save_repository("".into());
-        assert!(!controller.poll.running());
-        assert_eq!(Settings::load(&path)?.repository, "");
-        assert!(!std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())?
-            .contains("消息"));
+    }
+    draft.edit(&view, 1);
+    assert!(view.get_draft().is_empty());
+    view.set_draft("x".into());
+    assert_eq!(
+        draft.availability(&view, true, false, false),
+        (LIMIT + 1, false)
+    );
+    let rows = view.rows.borrow();
+    assert_eq!(rows[0].preview.as_str(), "附件.txt");
+    assert_eq!(rows[1].kind.as_str(), "图片");
+    assert!(rows.iter().all(|row| !row.editable));
+}
+
+#[test]
+fn paste_prefers_files_then_text_then_valid_png() {
+    assert_eq!(
+        Input::Paste.prepare(|| Input::resolve_paste(
+            Err::<(), _>("系统拒绝打开剪贴板"),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        )),
+        Err("剪贴板忙，请稍后重试".into()),
+    );
+    let files = vec![PathBuf::from("selected.txt")];
+    assert!(matches!(
+        Input::resolve_paste(Ok::<_, ()>(()), |_| Some(files.clone()), |_| unreachable!(), |_| unreachable!()),
+        Ok(Input::Files(paths)) if paths == files
+    ));
+    let text = Input::Paste.prepare(|| {
+        Input::resolve_paste(
+            Ok::<_, ()>(()),
+            |_| Some(Vec::new()),
+            |_| Some("保留文本".into()),
+            |_| unreachable!(),
+        )
+    });
+    assert_eq!(text, Ok(vec![Item::Text("保留文本".into())]));
+    let png = Input::Paste
+        .prepare(|| {
+            Input::resolve_paste(
+                Ok::<_, ()>(()),
+                |_| None,
+                |_| None,
+                |_| {
+                    Some(arboard::ImageData {
+                        width: 1,
+                        height: 1,
+                        bytes: std::borrow::Cow::Borrowed(&[25, 50, 75, 255]),
+                    })
+                },
+            )
+        })
+        .unwrap();
+    let Item::Image(bytes) = &png[0] else {
+        panic!("粘贴图片必须保留图像");
+    };
+    assert_eq!(
+        image::load_from_memory(bytes)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0,
+        [25, 50, 75, 255]
+    );
+    assert_eq!(
+        Input::Paste.prepare(|| Input::resolve_paste(
+            Ok::<_, ()>(()),
+            |_| None,
+            |_| None,
+            |_| None
+        )),
+        Err("请先复制文字、图片或文件".into())
+    );
+}
+
+#[test]
+fn history_keeps_original_copy_text_and_collapses_consecutive_failures() {
+    let mut records = VecDeque::new();
+    let original = "第一段\n\t第二段";
+    let receipt = Receipt::sent(&[
+        Arc::new(Item::Text(original.into())),
+        Arc::new(Item::Text("尾".into())),
+    ]);
+    assert_eq!(receipt.bytes, original.len() + "尾".len());
+    assert_eq!(
+        push_record(&mut records, "发送", 1, "01:02:03", 3, Ok(receipt)),
+        Ok(format!(
+            "01:02:03  发送成功，{} B",
+            original.len() + "尾".len()
+        ))
+    );
+    assert_eq!(records[0].row.summary.as_str(), "第一段  第二段  尾");
+    assert_eq!(
+        copy_record(
+            records[0].clone(),
+            #[cfg(windows)]
+            |_| unreachable!(),
+            |text| {
+                assert_eq!(text, format!("{original}\n\n尾"));
+                Ok(())
+            }
+        ),
         Ok(())
-    })?
+    );
+    for i in 2..=3 {
+        assert_eq!(
+            push_record(
+                &mut records,
+                "发送",
+                i,
+                "01:02:03",
+                2,
+                Err("连接断开".into())
+            ),
+            Err("发送失败：连接断开".into())
+        );
+    }
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].at, 3);
+    assert!(!records[0].row.can_copy);
+    assert_eq!(
+        copy_record(
+            records[0].clone(),
+            #[cfg(windows)]
+            |_| unreachable!(),
+            |_| unreachable!()
+        ),
+        Err("日志正文不再可用".into())
+    );
+
+    let receipt = Receipt::sent(&[Arc::new(Item::Image(vec![1, 2]))]);
+    assert_eq!(receipt.summary, "已发送 1 项，接收端自动转文字");
+    assert!(
+        push_record(&mut records, "接收", 4, "01:02:04", 2, Ok(receipt))
+            .unwrap()
+            .ends_with("2 B，已写入剪贴板")
+    );
+    for i in 5..16 {
+        push_record(
+            &mut records,
+            "发送",
+            i,
+            "01:02:05",
+            1,
+            Ok(Receipt::text(format!("{i}"))),
+        )
+        .unwrap();
+    }
+    let entries = latest_records(records.iter().rev());
+    assert_eq!(
+        entries.iter().map(|entry| entry.at).collect::<Vec<_>>(),
+        (6..16).rev().collect::<Vec<_>>()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn receiver_retries_unread_logs_prunes_expired_rows_and_protects_local_errors() {
+    let row = |id| ReceiveLog {
+        id,
+        at: id as i64,
+        time: "12:34:56".into(),
+        result: "接收成功".into(),
+        summary: format!("第{id}条"),
+        size: "7 B".into(),
+        elapsed: "1 ms".into(),
+        can_copy: true,
+    };
+    let request = |query: &str| match query {
+        "clipboard:status" => {
+            Ok(r#"{"status":"正在接收","error":"暂不可用","entries":[1,2,3]}"#.into())
+        }
+        "clipboard:log:2" => Ok("无效条目".into()),
+        "clipboard:log:3" => serde_json::to_string(&row(3)).map_err(|err| err.to_string()),
+        _ => panic!("不应重复查询已知日志 {query}"),
+    };
+    assert_eq!(
+        receive_logs(true, &[], || Err("无法启动".into()), |_| unreachable!())
+            .err()
+            .as_deref(),
+        Some("无法启动")
+    );
+    assert!(receive_logs(false, &[], || unreachable!(), |_| Ok("invalid".into())).is_err());
+    let (status, rows) = receive_logs(false, &[1], || unreachable!(), request).unwrap();
+    let mut previous = ReceiveStatus::default();
+    let mut known = Vec::new();
+    assert_eq!(
+        reconcile_remote(&mut known, &mut previous, status, rows, ""),
+        RemoteUpdate {
+            status: Some("正在接收"),
+            error: Some("暂不可用"),
+            history_changed: true,
+        }
+    );
+    assert_eq!(previous.entries, [3]);
+    assert_eq!(known[0].row.summary.as_str(), "第3条");
+    let status = ReceiveStatus {
+        entries: vec![3, 4],
+        ..ReceiveStatus::default()
+    };
+    assert_eq!(
+        reconcile_remote(
+            &mut known,
+            &mut previous,
+            status,
+            vec![row(3), row(4)],
+            "本地发送失败"
+        ),
+        RemoteUpdate {
+            status: None,
+            error: None,
+            history_changed: true,
+        }
+    );
+    assert_eq!(previous.entries, [3, 4]);
+    assert_eq!(
+        copy_record(
+            known[1].clone(),
+            |command| {
+                assert_eq!(command, "clipboard:copy:4");
+                Err("日志已过期".into())
+            },
+            |_| unreachable!()
+        ),
+        Err("日志已过期".into())
+    );
+    let status = ReceiveStatus {
+        entries: vec![4],
+        ..ReceiveStatus::default()
+    };
+    reconcile_remote(&mut known, &mut previous, status, Vec::new(), "");
+    assert_eq!(
+        known
+            .iter()
+            .filter_map(|entry| entry.remote)
+            .collect::<Vec<_>>(),
+        [4]
+    );
 }

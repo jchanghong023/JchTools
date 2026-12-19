@@ -51,6 +51,13 @@ pub(super) fn windows_client() -> Result<Arc<ClientConfig>, ConnectFault> {
     enumerate(windows_sys::core::w!("ROOT"), |cert| {
         let _ = roots.add(cert);
     });
+    client_with_roots(roots, cached_intermediates)
+}
+
+fn client_with_roots(
+    roots: RootCertStore,
+    intermediates: fn() -> Vec<CertificateDer<'static>>,
+) -> Result<Arc<ClientConfig>, ConnectFault> {
     tracing::debug!(
         component = "codeagent",
         event = "codeagent_tls_roots",
@@ -67,7 +74,7 @@ pub(super) fn windows_client() -> Result<Arc<ClientConfig>, ConnectFault> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(WithIntermediates(
             verifier,
-            cached_intermediates,
+            intermediates,
         )))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -216,7 +223,9 @@ fn cached_issuer_still_requires_a_trusted_root_and_matching_name() {
             now,
         )
     };
-    verify(chain().remove(0), "localhost").unwrap();
+    for _ in 0..2 {
+        verify(chain().remove(0), "localhost").unwrap();
+    }
     assert!(matches!(
         verify(chain().remove(0), "other.invalid"),
         Err(Error::InvalidCertificate(
@@ -229,4 +238,35 @@ fn cached_issuer_still_requires_a_trusted_root_and_matching_name() {
         verify(other, "localhost"),
         Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
     ));
+}
+
+#[test]
+fn repeated_chain_retry_deduplicates_identical_chains() {
+    let name = ServerName::try_from("localhost").unwrap();
+    let leaf = CertificateDer::from(vec![7u8; 32]);
+    let chain = vec![CertificateDer::from(vec![9u8; 32])];
+    assert!(!repeated_chain_retry(&name, &leaf, &chain));
+    assert!(repeated_chain_retry(&name, &leaf, &chain));
+    let other_leaf = CertificateDer::from(vec![8u8; 32]);
+    assert!(!repeated_chain_retry(&name, &other_leaf, &chain));
+}
+
+#[test]
+fn gateway_client_requires_roots_and_offers_only_http_1_1() {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(include_bytes!("../../../tests/tls/ca.pem")).unwrap())
+        .unwrap();
+    assert_eq!(
+        client_with_roots(RootCertStore::empty(), Vec::new).err(),
+        Some(ConnectFault::NoRoots)
+    );
+    let config = client_with_roots(roots.clone(), Vec::new).unwrap();
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), super::ring_provider())
+        .build()
+        .unwrap();
+    let wrapped = WithIntermediates(verifier, Vec::new);
+    assert!(!wrapped.supported_verify_schemes().is_empty());
+    assert_eq!(config.alpn_protocols, [b"http/1.1".to_vec()]);
 }

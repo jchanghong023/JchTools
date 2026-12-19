@@ -5,11 +5,9 @@ const NO_GROUP: &str = "当前账号找不到 redomp 群聊记录，请检查 We
 const QUERY_FAILED: &str = "读取 WeLink 历史库失败，请检查设置中的 DB Key 和 WeLink 客户端版本";
 const INVALID_IDS: &str = "待发记录号无效";
 
-#[cfg(all(test, feature = "realtest", target_arch = "x86_64"))]
-#[path = "realtest/database.rs"]
-pub(super) mod readonly_database;
+pub(super) use native::Database as NativeDatabase;
 
-pub(super) struct History<D = native::Database> {
+pub(super) struct History<D = NativeDatabase> {
     pub(super) account: PathBuf,
     pub(super) group: String,
     pub(super) group_name: String,
@@ -31,7 +29,7 @@ pub(super) fn client_pid() -> Result<Option<u32>, String> {
 }
 
 impl<D: ReadRows> History<D> {
-    fn select(db: D, account: PathBuf) -> Result<Self, String> {
+    pub(super) fn select(db: D, account: PathBuf) -> Result<Self, String> {
         // 与原转发一致：按最新的匹配名称记录选群，不以最新一次改名筛掉旧匹配。
         let groups = db.rows::<2>(
             "select_group",
@@ -215,8 +213,10 @@ mod native {
     }
 
     const CLIENT_QUERY_FAILED: &str = "无法确认当前会话的 WeLink 客户端，请检查 Windows 会话后重试";
-    const SDK_FAILED: &str = "无法加载 WeLink x64 数据库组件，请检查 WeLink 安装及其依赖";
-    const NO_HISTORY: &str = "找不到 WeLink 历史库，请先登录当前 Windows 用户的 WeLink 客户端";
+    pub(super) const SDK_FAILED: &str =
+        "无法加载 WeLink x64 数据库组件，请检查 WeLink 安装及其依赖";
+    pub(super) const NO_HISTORY: &str =
+        "找不到 WeLink 历史库，请先登录当前 Windows 用户的 WeLink 客户端";
     const SQLITE_OPEN_READONLY: c_int = 1;
     const BUSY_TIMEOUT_MS: c_int = 1000;
     static HISTORY_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -227,17 +227,6 @@ mod native {
     type Open = unsafe extern "C" fn(*const c_char, *mut Db, c_int, *const c_char) -> c_int;
     type Key = unsafe extern "C" fn(Db, *const c_void, c_int) -> c_int;
     type BusyTimeout = unsafe extern "C" fn(Db, c_int) -> c_int;
-    #[cfg(all(test, feature = "realtest"))]
-    type Version = unsafe extern "C" fn() -> c_int;
-    #[cfg(all(test, feature = "realtest"))]
-    type Readonly = unsafe extern "C" fn(Db, *const c_char) -> c_int;
-    #[cfg(all(test, feature = "realtest"))]
-    type Progress = unsafe extern "C" fn(
-        Db,
-        c_int,
-        Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
-        *mut c_void,
-    );
     type Close = unsafe extern "C" fn(Db) -> c_int;
     type Exec = unsafe extern "C" fn(
         Db,
@@ -247,7 +236,7 @@ mod native {
         *mut *mut c_char,
     ) -> c_int;
 
-    struct Library(HMODULE);
+    pub(crate) struct Library(HMODULE);
 
     impl Drop for Library {
         fn drop(&mut self) {
@@ -256,16 +245,22 @@ mod native {
         }
     }
 
-    pub(crate) struct Database {
+    struct Sqlite {
+        open: Open,
+        set_key: Key,
+        timeout: BusyTimeout,
+        close: Close,
+        exec: Exec,
+    }
+
+    pub(crate) struct Database<L = Library> {
         handle: NonNull<c_void>,
         close: Close,
         exec: Exec,
-        #[cfg(all(test, feature = "realtest"))]
-        progress: Option<Progress>,
-        _library: Library,
+        _library: L,
     }
 
-    impl Drop for Database {
+    impl<L> Drop for Database<L> {
         fn drop(&mut self) {
             // SAFETY: 连接只由该对象持有，无未结束的语句或回调；库仍然加载。
             let code = unsafe { (self.close)(self.handle.as_ptr()) };
@@ -276,6 +271,16 @@ mod native {
     }
 
     pub(super) fn open(key: &str) -> Result<History, String> {
+        open_with(key, history_root, user_name, driver_path, Database::open)
+    }
+
+    fn open_with<D: ReadRows>(
+        key: &str,
+        history_root: impl FnOnce() -> Option<PathBuf>,
+        user_name: impl FnOnce() -> Result<String, String>,
+        driver_path: impl FnOnce() -> Option<PathBuf>,
+        connect: impl FnOnce(&Path, &Path, &str) -> Result<D, String>,
+    ) -> Result<History<D>, String> {
         interaction("open_history", || {
             if key.trim().is_empty() {
                 return Err("未配置 WeLink DB Key，请前往设置".into());
@@ -293,7 +298,7 @@ mod native {
             let account = file.parent().ok_or(NO_HISTORY)?.to_path_buf();
             let dll =
                 driver_path().ok_or("未找到已安装的 WeLink 数据库组件，请检查 WeLink 安装")?;
-            History::select(Database::open(file, &dll, key)?, account)
+            History::select(connect(file, &dll, key)?, account)
         })
     }
 
@@ -307,6 +312,10 @@ mod native {
     }
 
     pub(super) fn driver_path() -> Option<PathBuf> {
+        driver_in(local_folder)
+    }
+
+    fn driver_in(mut folder_path: impl FnMut(&GUID) -> Option<PathBuf>) -> Option<PathBuf> {
         [
             (&FOLDERID_ProgramFilesX86, None),
             (&FOLDERID_ProgramFiles, None),
@@ -314,7 +323,7 @@ mod native {
         ]
         .into_iter()
         .find_map(|(folder, subdir)| {
-            let mut base = local_folder(folder)?;
+            let mut base = folder_path(folder)?;
             if let Some(subdir) = subdir {
                 base.push(subdir);
             }
@@ -372,7 +381,7 @@ mod native {
         (unsafe { GetDriveTypeW(root.as_ptr()) }) == DRIVE_FIXED
     }
 
-    fn user_name() -> Result<String, String> {
+    pub(super) fn user_name() -> Result<String, String> {
         const USER_QUERY_FAILED: &str = "无法确认当前 Windows 用户，请检查登录后重试";
         let mut name = [0u16; 257]; // UNLEN + NUL
         let mut size = u32::try_from(name.len()).map_err(|_| USER_QUERY_FAILED)?;
@@ -395,7 +404,7 @@ mod native {
         meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
 
-    fn candidate(file: PathBuf) -> Option<(PathBuf, SystemTime)> {
+    pub(super) fn candidate(file: PathBuf) -> Option<(PathBuf, SystemTime)> {
         let meta = fs::symlink_metadata(&file).ok()?;
         if !meta.is_file() || reparse(&meta) {
             return None;
@@ -403,7 +412,7 @@ mod native {
         Some((file, meta.modified().ok()?))
     }
 
-    fn child_files(root: &Path, filename: &str) -> Vec<(PathBuf, SystemTime)> {
+    pub(super) fn child_files(root: &Path, filename: &str) -> Vec<(PathBuf, SystemTime)> {
         if plain_directory(root) {
             files_in_children(root, filename)
         } else {
@@ -411,7 +420,7 @@ mod native {
         }
     }
 
-    fn files_in_children(root: &Path, filename: &str) -> Vec<(PathBuf, SystemTime)> {
+    pub(super) fn files_in_children(root: &Path, filename: &str) -> Vec<(PathBuf, SystemTime)> {
         fs::read_dir(root)
             .into_iter()
             .flatten()
@@ -424,7 +433,9 @@ mod native {
             .collect()
     }
 
-    fn newest<'a>(files: impl Iterator<Item = &'a (PathBuf, SystemTime)>) -> Option<&'a PathBuf> {
+    pub(super) fn newest<'a>(
+        files: impl Iterator<Item = &'a (PathBuf, SystemTime)>,
+    ) -> Option<&'a PathBuf> {
         // 保留同一时间戳时原有的目录枚举顺序（正向 max_by_key 会选最后一个）。
         files
             .reduce(|first, next| if next.1 > first.1 { next } else { first })
@@ -432,26 +443,16 @@ mod native {
     }
 
     impl Database {
-        fn open(file: &Path, dll: &Path, key: &str) -> Result<Self, String> {
+        pub(super) fn open(file: &Path, dll: &Path, key: &str) -> Result<Self, String> {
             let file = CString::new(file.to_str().ok_or(NO_HISTORY)?).map_err(|_| NO_HISTORY)?;
-            Self::open_path(&file, dll, key, false)
+            Self::open_path(&file, dll, key)
         }
 
-        #[cfg(all(test, feature = "realtest"))]
-        pub(super) fn open_immutable(uri: &CStr, dll: &Path, key: &str) -> Result<Self, String> {
-            Self::open_path(uri, dll, key, true)
-        }
-
-        fn open_path(file: &CStr, dll: &Path, key: &str, immutable: bool) -> Result<Self, String> {
-            const SQLITE_OPEN_URI: c_int = 0x40;
+        fn open_path(file: &CStr, dll: &Path, key: &str) -> Result<Self, String> {
             let dll: Vec<_> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
             let key_len = c_int::try_from(key.len()).map_err(|_| "WeLink DB Key 长度无效")?;
-            // SAFETY: 路径指向已安装的库；验收只允许 System32 提供依赖。
-            let search = if immutable {
-                LOAD_LIBRARY_SEARCH_SYSTEM32
-            } else {
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-            };
+            // SAFETY: DLL 路径已验证；依赖只从 DLL 目录和 System32 加载。
+            let search = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
             let lib = unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), search) };
             if lib.is_null() {
                 // SAFETY: 读取紧接失败的 Win32 调用的线程错误码。
@@ -476,35 +477,39 @@ mod native {
                     }
                 }};
             }
-            let open = symbol!("sqlite3_open_v2", Open);
-            let set_key = symbol!("sqlite3_key", Key);
-            let timeout = symbol!("sqlite3_busy_timeout", BusyTimeout);
-            let close = symbol!("sqlite3_close", Close);
-            let exec = symbol!("sqlite3_exec", Exec);
-            #[cfg(all(test, feature = "realtest"))]
-            let immutable_api = if immutable {
-                let version = symbol!("sqlite3_libversion_number", Version);
-                // SAFETY: 无参数；需支持 immutable 和 trusted_schema。
-                if unsafe { version() } < 3_031_000 {
-                    return Err(SDK_FAILED.into());
-                }
-                Some((
-                    symbol!("sqlite3_db_readonly", Readonly),
-                    symbol!("sqlite3_progress_handler", Progress),
-                ))
-            } else {
-                None
+            let sqlite = Sqlite {
+                open: symbol!("sqlite3_open_v2", Open),
+                set_key: symbol!("sqlite3_key", Key),
+                timeout: symbol!("sqlite3_busy_timeout", BusyTimeout),
+                close: symbol!("sqlite3_close", Close),
+                exec: symbol!("sqlite3_exec", Exec),
             };
+            Self::connect(file, key, key_len, sqlite, library)
+        }
+    }
+
+    impl<L> Database<L> {
+        fn connect(
+            file: &CStr,
+            key: &str,
+            key_len: c_int,
+            Sqlite {
+                open,
+                set_key,
+                timeout,
+                close,
+                exec,
+            }: Sqlite,
+            library: L,
+        ) -> Result<Self, String> {
             let mut handle = null_mut();
-            let flags = SQLITE_OPEN_READONLY | if immutable { SQLITE_OPEN_URI } else { 0 };
+            let flags = SQLITE_OPEN_READONLY;
             // SAFETY: 路径为 UTF-8 NUL 结尾；连接输出槽可写；只请求 SQLite 的只读访问。
             let code = unsafe { open(file.as_ptr(), &raw mut handle, flags, null()) };
             let db = NonNull::new(handle).map(|handle| Self {
                 handle,
                 close,
                 exec,
-                #[cfg(all(test, feature = "realtest"))]
-                progress: immutable_api.map(|(_, progress)| progress),
                 _library: library,
             });
             if code != 0 || db.is_none() {
@@ -512,13 +517,6 @@ mod native {
                 return Err("无法只读打开 WeLink 历史库，请检查客户端和目录权限".into());
             }
             let db = db.ok_or("WeLink 数据库未返回可用的只读连接")?;
-            #[cfg(all(test, feature = "realtest"))]
-            if let Some((readonly, _)) = immutable_api {
-                // SAFETY: 连接有效；提供固定且 NUL 结尾的库名。
-                if unsafe { readonly(db.handle.as_ptr(), c"main".as_ptr()) } != 1 {
-                    return Err(QUERY_FAILED.into());
-                }
-            }
             // SAFETY: key 的指针和长度只借给制造商 SDK；连接和借用在同步调用期间均有效。
             let code = unsafe { set_key(db.handle.as_ptr(), key.as_ptr().cast(), key_len) };
             if code != 0 {
@@ -533,39 +531,9 @@ mod native {
             }
             Ok(db)
         }
-
-        #[cfg(all(test, feature = "realtest"))]
-        pub(super) fn inspect<T>(&self, operation: impl FnOnce() -> T) -> T {
-            let Some(progress) = self.progress else {
-                return operation();
-            };
-            struct Reset(Db, Progress);
-            impl Drop for Reset {
-                fn drop(&mut self) {
-                    // SAFETY: 连接仍有效；先注销回调，再结束其上下文的借用。
-                    unsafe { (self.1)(self.0, 0, None, null_mut()) };
-                }
-            }
-            unsafe extern "C" fn expired(start: *mut c_void) -> c_int {
-                // SAFETY: 同步检查期间 start 指向仍有效、只读取的 Instant。
-                c_int::from(unsafe { &*start.cast::<Instant>() }.elapsed().as_secs() >= 2)
-            }
-            let start = Instant::now();
-            // SAFETY: 查询同步执行；Reset 在 start 失效前注销回调。
-            unsafe {
-                progress(
-                    self.handle.as_ptr(),
-                    1_000,
-                    Some(expired),
-                    (&raw const start).cast_mut().cast(),
-                )
-            };
-            let _reset = Reset(self.handle.as_ptr(), progress);
-            operation()
-        }
     }
 
-    impl ReadRows for Database {
+    impl<L> ReadRows for Database<L> {
         fn rows<const N: usize>(
             &self,
             operation: &str,
@@ -621,8 +589,52 @@ mod native {
     }
 
     pub(super) fn client_pid() -> Result<Option<u32>, String> {
+        locate_client(|| {
+            let session = process_session(std::process::id())
+                .map_err(|code| client_error("ProcessIdToSessionId", code))?;
+            // SAFETY: 仅枚举进程；不打开、启动或修改 WeLink 进程。
+            let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snapshot == INVALID_HANDLE_VALUE {
+                // SAFETY: 读取紧接失败的 Win32 调用的线程错误码。
+                return Err(client_error("CreateToolhelp32Snapshot", unsafe {
+                    GetLastError()
+                }));
+            }
+            // SAFETY: 成功返回实际拥有的快照句柄，交给 OwnedHandle 关闭。
+            let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+            let mut first = true;
+            find_client_pid(
+                session,
+                |entry| {
+                    let next = if std::mem::take(&mut first) {
+                        Process32FirstW
+                    } else {
+                        Process32NextW
+                    };
+                    // SAFETY: 快照有效，entry 是正确初始化大小的可写结构。
+                    let found = unsafe { next(snapshot.as_raw_handle(), entry) };
+                    if found != 0 {
+                        Ok(true)
+                    } else {
+                        // SAFETY: 紧接终止枚举的 Win32 调用读取线程错误码。
+                        let code = unsafe { GetLastError() };
+                        if code == ERROR_NO_MORE_FILES {
+                            Ok(false)
+                        } else {
+                            Err(code)
+                        }
+                    }
+                },
+                process_session,
+            )
+        })
+    }
+
+    fn locate_client(
+        find: impl FnOnce() -> Result<Option<u32>, String>,
+    ) -> Result<Option<u32>, String> {
         interaction("locate_client", || {
-            let pid = find_client_pid(true)?;
+            let pid = find()?;
             if let Some(pid) = pid {
                 tracing::info!(peer_pid = pid, "welink_client_found");
             } else {
@@ -632,35 +644,30 @@ mod native {
         })
     }
 
-    #[cfg(all(test, feature = "realtest"))]
-    pub(super) fn client_stopped() -> Result<bool, String> {
-        find_client_pid(false).map(|pid| pid.is_none())
+    fn process_session(pid: u32) -> Result<u32, u32> {
+        let mut session = 0;
+        // SAFETY: 会话 ID 输出槽有效；仅查询当前进程或快照中返回的进程。
+        if unsafe { ProcessIdToSessionId(pid, &raw mut session) } == 0 {
+            // SAFETY: 读取紧接失败的 Win32 调用的线程错误码。
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(session)
     }
 
-    fn find_client_pid(current_session_only: bool) -> Result<Option<u32>, String> {
-        let mut session = 0;
-        // SAFETY: 会话 ID 输出槽有效；只查询当前进程所属会话。
-        if current_session_only
-            && unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) } == 0
-        {
-            return Err(last_client_error("ProcessIdToSessionId"));
-        }
-        // SAFETY: 仅枚举进程；不打开、启动或修改 WeLink 进程。
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(last_client_error("CreateToolhelp32Snapshot"));
-        }
-        // SAFETY: 成功返回实际拥有的快照句柄，交给 OwnedHandle 关闭。
-        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    fn find_client_pid(
+        session: u32,
+        mut step: impl FnMut(&mut PROCESSENTRY32W) -> Result<bool, u32>,
+        mut session_for: impl FnMut(u32) -> Result<u32, u32>,
+    ) -> Result<Option<u32>, String> {
         let mut entry = PROCESSENTRY32W {
             dwSize: u32::try_from(std::mem::size_of::<PROCESSENTRY32W>())
                 .map_err(|_| CLIENT_QUERY_FAILED)?,
             ..PROCESSENTRY32W::default()
         };
         let mut unknown_session = None;
-        // SAFETY: 快照有效，entry 是正确初始化大小的可写结构。
-        let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) };
-        while found != 0 {
+        while step(&mut entry)
+            .map_err(|code| client_error("Process32FirstW/Process32NextW", code))?
+        {
             let end = entry
                 .szExeFile
                 .iter()
@@ -673,42 +680,21 @@ mod native {
                     c == u16::from(ascii) || c == u16::from(ascii.to_ascii_uppercase())
                 })
             {
-                if !current_session_only {
-                    return Ok(Some(entry.th32ProcessID));
-                }
-                let mut candidate_session = 0;
-                // SAFETY: 会话 ID 输出槽有效；仅查询快照返回的进程 ID。
-                if unsafe { ProcessIdToSessionId(entry.th32ProcessID, &raw mut candidate_session) }
-                    != 0
-                {
-                    if candidate_session == session {
-                        return Ok(Some(entry.th32ProcessID));
-                    }
-                } else {
-                    // SAFETY: 读取紧接失败的 Win32 调用的线程错误码。
-                    let code = unsafe { GetLastError() };
-                    if code != ERROR_INVALID_PARAMETER {
-                        unknown_session = Some(code);
-                    }
+                match session_for(entry.th32ProcessID) {
+                    Ok(candidate) if candidate == session => return Ok(Some(entry.th32ProcessID)),
+                    Err(code) if code != ERROR_INVALID_PARAMETER => unknown_session = Some(code),
+                    _ => {}
                 }
             }
-            // SAFETY: 快照与完整可写的条目在整个枚举中有效。
-            found = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
-        }
-        // SAFETY: 紧接终止枚举的 Win32 调用读取线程错误码。
-        if unsafe { GetLastError() } != ERROR_NO_MORE_FILES {
-            return Err(last_client_error("Process32FirstW/Process32NextW"));
         }
         if let Some(code) = unknown_session {
-            native_failure("ProcessIdToSessionId", code);
-            return Err(CLIENT_QUERY_FAILED.into());
+            return Err(client_error("ProcessIdToSessionId", code));
         }
         Ok(None)
     }
 
-    fn last_client_error(api: &str) -> String {
-        // SAFETY: 调用者在 Win32 失败后直接读取线程错误码。
-        native_failure(api, unsafe { GetLastError() });
+    fn client_error(api: &str, code: u32) -> String {
+        native_failure(api, code);
         CLIENT_QUERY_FAILED.into()
     }
 
@@ -745,107 +731,10 @@ mod native {
     fn native_failure(api: &str, code: impl std::fmt::Display) {
         tracing::warn!(api, code = %code, "welink_native_call_failed");
     }
+
+    #[cfg(test)]
+    mod tests;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rusqlite::{types::ValueRef, Connection};
-
-    impl ReadRows for Connection {
-        fn rows<const N: usize>(&self, _: &str, sql: &str) -> Result<Vec<[String; N]>, String> {
-            let mut stmt = self.prepare(sql).map_err(|err| err.to_string())?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok(std::array::from_fn(|i| match row.get_ref(i).unwrap() {
-                        ValueRef::Null => String::new(),
-                        ValueRef::Integer(n) => n.to_string(),
-                        ValueRef::Text(text) => String::from_utf8(text.to_vec()).unwrap(),
-                        variant => panic!("unexpected fixture SQLite type: {variant:?}"),
-                    }))
-                })
-                .unwrap();
-            Ok(rows.map(Result::unwrap).collect())
-        }
-    }
-
-    fn fixture() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(
-            "CREATE TABLE RecordTab (
-                RECORD_ID INTEGER PRIMARY KEY, CONTENT VARCHAR(2500), FILELIST VARCHAR(2048),
-                GROUPID VARCHAR(32), GROUPNAME VARCHAR(64), SHOWTEXT VARCHAR(700), UTCSTAMP VARCHAR(32)
-            );",
-        ).unwrap();
-        db
-    }
-
-    #[test]
-    fn wf_03_chooses_the_newest_matching_redomp_group_and_keeps_its_renamed_rows() {
-        let db = fixture();
-        db.execute_batch(
-            "INSERT INTO RecordTab (RECORD_ID, GROUPID, GROUPNAME) VALUES
-             (108, '99', 'unrelated'), (105, '7', 'renamed'), (101, '4', 'redomp'),
-             (107, '20x', 'redomp'), (102, '7', 'ReD -_ Omp'), (106, '8', 'yellowomp'),
-             (104, '7', 'renamed'), (103, '7', ' ReD -_OmP ');",
-        )
-        .unwrap();
-        let history = History::select(db, PathBuf::from("synthetic-account")).unwrap();
-        assert_eq!(history.group, "7");
-        assert_eq!(history.group_name, " ReD -_OmP ");
-        assert_eq!(history.tail().unwrap(), 105);
-        assert_eq!(history.after(102).unwrap(), [103, 104, 105]);
-    }
-
-    #[test]
-    fn wf_03_does_not_fall_back_to_another_group() {
-        let db = fixture();
-        db.execute_batch(
-            "INSERT INTO RecordTab (RECORD_ID, GROUPID, GROUPNAME) VALUES
-             (1, '9', 'yellowomp'), (2, '', 'redomp'), (3, 'not-a-group-id', 'redomp');",
-        )
-        .unwrap();
-        assert_eq!(
-            History::select(db, PathBuf::new()).err().as_deref(),
-            Some(NO_GROUP)
-        );
-    }
-
-    #[test]
-    fn wf_03_wf_04_projects_ordered_records_with_cdata_and_raw_filelist() {
-        // 去敏的 Windows 图片 FILELIST，采集层原样传给归档层解码。
-        const IMAGE_ONLY: &str = "H4sIAAAAAAACA5WPyw7CIBRE/4W1sdb67M74SFy4Me7EENJe5UZKiWB9xX8XbWolunF5hhnmzvpGjmqv8pNiIYlJ2I5Ig2xRAjsAl8zwApjmVri3cUzpIk/2lC4hASxg5myGUsMzLaGp1a6K/hOo2tskbtUUubiwVps4COBc+lEVXGIalPGqy140OPM8e7cbvII/RfHsqXwfWm/8ZUmPB24xV6/LTpi+RpXfCsCdsG+szu445QO7DpfTyWi8mk4+5J7v6vs48HH4xPvmASFI/iGoAQAA";
-        let db = fixture();
-        db.execute_batch(
-            "INSERT INTO RecordTab VALUES
-             (104, '<msg/>', NULL, '10', 'redomp', NULL, '1700000000004'),
-             (103, '<![CDATA[first
-second]]><![CDATA[ignored]]>', NULL, '10', 'redomp', '', '1700000000003'),
-             (101, '<![CDATA[not shown]]>', NULL, '10', 'redomp', 'hello', '1700000000001'),
-             (102, 'plain content is not forwarded as text', NULL, '10', 'redomp', NULL, '1700000000002'),
-             (105, '<msg/>', NULL, '20', 'other', 'unrelated', '1700000000005');",
-        ).unwrap();
-        db.execute(
-            "UPDATE RecordTab SET FILELIST=? WHERE RECORD_ID=104",
-            [IMAGE_ONLY],
-        )
-        .unwrap();
-        let history = History::select(db, PathBuf::new()).unwrap();
-        let messages = history.messages(&[104, 102, 101, 103]).unwrap();
-        let projection: Vec<_> = messages
-            .iter()
-            .map(|m| (m.id, m.time, m.text.as_str(), m.files.as_str()))
-            .collect();
-        assert_eq!(
-            projection,
-            [
-                (101, 1_700_000_000_001, "hello", ""),
-                (102, 1_700_000_000_002, "", ""),
-                (103, 1_700_000_000_003, "first\nsecond", ""),
-                (104, 1_700_000_000_004, "", IMAGE_ONLY),
-            ]
-        );
-        assert!(history.messages(&[101, 105]).is_err());
-        assert!(history.messages(&[101, 106]).is_err());
-    }
-}
+mod tests;

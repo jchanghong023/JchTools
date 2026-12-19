@@ -10,9 +10,6 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
-[features]
-realtest = ["jchtools-foundation/realtest", "jchtools-git-tools/realtest"]
-
 [dependencies]
 arboard = { workspace = true }
 base64 = { workspace = true }

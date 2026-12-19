@@ -1,34 +1,53 @@
 //! Windows 原生凭据保护、同步 WinHTTP 和通知。每个会话独占句柄，Cookie 由上层统一管理。
 use crate::api::{Error, Reply, Response, Transport};
+#[cfg(not(test))]
+use std::thread::sleep as notification_pause;
 use std::{
     ffi::c_void,
     ptr::{null, null_mut},
 };
+#[cfg(not(test))]
 use windows_sys::Win32::{
     Foundation::{GetLastError, LocalFree},
     Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-        WinHttpSetTimeouts, ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED,
-        ERROR_WINHTTP_SECURE_CERT_CN_INVALID, ERROR_WINHTTP_SECURE_CERT_DATE_INVALID,
-        ERROR_WINHTTP_SECURE_CERT_REVOKED, ERROR_WINHTTP_SECURE_CERT_REV_FAILED,
-        ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE, ERROR_WINHTTP_SECURE_CHANNEL_ERROR,
-        ERROR_WINHTTP_SECURE_FAILURE, ERROR_WINHTTP_SECURE_FAILURE_PROXY,
-        ERROR_WINHTTP_SECURE_INVALID_CA, ERROR_WINHTTP_SECURE_INVALID_CERT,
-        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
-        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+        WinHttpQueryOption, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts,
+    },
+    Security::Cryptography::{CryptProtectData, CryptUnprotectData},
+    UI::{
+        Shell::Shell_NotifyIconW,
+        WindowsAndMessaging::{CreateWindowExW, DestroyWindow, LoadIconW},
+    },
+};
+use windows_sys::Win32::{
+    Networking::WinHttp::{
+        ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED, ERROR_WINHTTP_SECURE_CERT_CN_INVALID,
+        ERROR_WINHTTP_SECURE_CERT_DATE_INVALID, ERROR_WINHTTP_SECURE_CERT_REVOKED,
+        ERROR_WINHTTP_SECURE_CERT_REV_FAILED, ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE,
+        ERROR_WINHTTP_SECURE_CHANNEL_ERROR, ERROR_WINHTTP_SECURE_FAILURE,
+        ERROR_WINHTTP_SECURE_FAILURE_PROXY, ERROR_WINHTTP_SECURE_INVALID_CA,
+        ERROR_WINHTTP_SECURE_INVALID_CERT, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_CONNECTION_INFO,
+        WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES, WINHTTP_DISABLE_REDIRECTS,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPTION_CONNECTION_INFO, WINHTTP_OPTION_DISABLE_FEATURE,
         WINHTTP_QUERY_RAW_HEADERS_CRLF,
     },
-    Security::Cryptography::{
-        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-    },
+    Security::Cryptography::{CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB},
     UI::{
-        Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-            NOTIFYICONDATAW,
-        },
-        WindowsAndMessaging::{CreateWindowExW, DestroyWindow, LoadIconW, IDI_APPLICATION},
+        Shell::{NIF_ICON, NIF_INFO, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW},
+        WindowsAndMessaging::IDI_APPLICATION,
     },
+};
+
+#[cfg(test)]
+#[path = "tests/windows_calls.rs"]
+mod native_calls;
+#[cfg(test)]
+use native_calls::{
+    notification_pause, CreateWindowExW, CryptProtectData, CryptUnprotectData, DestroyWindow,
+    GetLastError, LoadIconW, LocalFree, Shell_NotifyIconW, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 
 pub(crate) fn protect(bytes: &[u8], encrypt: bool) -> crate::Result<Vec<u8>> {
@@ -184,9 +203,6 @@ fn connection_address(
 }
 
 fn observe_connection(handle: &Handle) {
-    use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpQueryOption, WINHTTP_CONNECTION_INFO, WINHTTP_OPTION_CONNECTION_INFO,
-    };
     let mut info = WINHTTP_CONNECTION_INFO::default();
     let mut bytes = u32::try_from(std::mem::size_of_val(&info)).unwrap_or_default();
     info.cbSize = bytes;
@@ -432,11 +448,80 @@ pub(crate) fn notify() {
         data.uFlags = NIF_INFO;
         // SAFETY: 更新已注册的同一窗口及图标。
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) } != 0 {
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            notification_pause(std::time::Duration::from_secs(5));
         }
         // SAFETY: 删除本函数创建的临时通知图标。
         unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
     }
     // SAFETY: 由创建窗口的线程销毁唯一的窗口句柄。
     unsafe { DestroyWindow(window) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_and_title_encoding() {
+        assert_eq!(wide(""), [0]);
+        assert_eq!(wide("abc"), [97, 98, 99, 0]);
+        let unicode = wide("é中");
+        assert_eq!(unicode.len(), 3);
+        assert_eq!(unicode[0], 0xe9);
+        assert_eq!(unicode[2], 0);
+        assert_eq!(title::<5>("ab"), [97, 98, 0, 0, 0]);
+        assert_eq!(title::<5>("abcdef"), [97, 98, 99, 100, 0]);
+        assert_eq!(title::<1>("abc"), [0]);
+        let emoji = title::<4>("😀x");
+        assert_eq!(emoji[3], 0);
+        assert_ne!(emoji[0], 0);
+    }
+
+    #[test]
+    fn handle_take_and_check_errors() {
+        assert!(check(1, "test").is_ok());
+        assert!(matches!(
+            check(0, "test"),
+            Err(Error::Network) | Err(Error::Certificate)
+        ));
+        assert!(matches!(
+            last_error("test"),
+            Error::Network | Error::Certificate
+        ));
+        assert!(Handle::take(null_mut(), "test").is_err());
+    }
+
+    #[test]
+    fn connection_address_decoding() {
+        use windows_sys::Win32::Networking::WinSock::{
+            AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_STORAGE,
+        };
+        // SAFETY: 零值存储满足 SOCKADDR_STORAGE 的布局要求。
+        let mut storage: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+        assert_eq!(connection_address(&storage), None);
+        storage.ss_family = AF_INET;
+        // SAFETY: storage 的地址族已声明为 IPv4，布局与 SOCKADDR_IN 一致。
+        let endpoint = unsafe { &mut *std::ptr::from_mut(&mut storage).cast::<SOCKADDR_IN>() };
+        endpoint.sin_port = 443u16.to_be();
+        endpoint.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 0, 1]);
+        assert_eq!(
+            connection_address(&storage),
+            Some(std::net::SocketAddr::from(([192, 168, 0, 1], 443)))
+        );
+
+        // SAFETY: 零值存储满足 SOCKADDR_STORAGE 的布局要求。
+        let mut storage6: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+        storage6.ss_family = AF_INET6;
+        // SAFETY: storage6 的地址族已声明为 IPv6，布局与 SOCKADDR_IN6 一致。
+        let endpoint6 = unsafe { &mut *std::ptr::from_mut(&mut storage6).cast::<SOCKADDR_IN6>() };
+        endpoint6.sin6_port = 8443u16.to_be();
+        endpoint6.sin6_addr.u.Byte = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        assert_eq!(
+            connection_address(&storage6),
+            Some(std::net::SocketAddr::from((
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                8443
+            )))
+        );
+    }
 }

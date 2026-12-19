@@ -1,7 +1,9 @@
-use crate::{collector::Collector, output_path, window::Window, Snapshot};
+use crate::{collector, output_path, window::Window, Snapshot};
 use fs2::FileExt;
 use jchtools_foundation::app_exit::{self, Phase};
 use std::fs::{File, OpenOptions};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -10,6 +12,10 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::{
+    Foundation::{WAIT_FAILED, WAIT_OBJECT_0},
+    System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+};
 
 const INTERVAL: Duration = Duration::from_secs(2);
 const SERVICE_LOCK: &str = "system-pressure-service.lock";
@@ -19,8 +25,8 @@ const ERROR: &str = "system-pressure.error";
 const STOP: &str = "system-pressure.stop";
 type Result<T> = std::result::Result<T, String>;
 
-fn root() -> Result<PathBuf> {
-    let root = jchtools_foundation::xberg_settings::state_dir()?;
+fn root(state_dir: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
+    let root = state_dir()?;
     std::fs::create_dir_all(&root)
         .map_err(|error| format!("无法创建系统压力状态目录 {}：{error}", root.display()))?;
     Ok(root)
@@ -41,13 +47,17 @@ fn contended(error: &std::io::Error) -> bool {
     error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
-fn active(root: &Path) -> Result<bool> {
+fn try_service_lock(root: &Path, failure: &str) -> Result<Option<File>> {
     let file = lock_file(root, SERVICE_LOCK)?;
     match FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(false),
-        Err(error) if contended(&error) => Ok(true),
-        Err(error) => Err(format!("无法查询系统压力后台锁：{error}")),
+        Ok(()) => Ok(Some(file)),
+        Err(error) if contended(&error) => Ok(None),
+        Err(error) => Err(format!("{failure}：{error}")),
     }
+}
+
+fn active(root: &Path) -> Result<bool> {
+    Ok(try_service_lock(root, "无法查询系统压力后台锁")?.is_none())
 }
 
 fn read_if_present(path: &Path) -> Result<Option<String>> {
@@ -88,48 +98,107 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
     Ok(Snapshot { running, error })
 }
 
-pub(crate) fn status() -> Result<Snapshot> {
-    snapshot(&root()?)
+/// 查询真实后台状态；不会启动后台或创建输出文件。
+pub fn status() -> Result<Snapshot> {
+    snapshot(&root(jchtools_foundation::xberg_settings::state_dir)?)
 }
 
-fn control_lock(root: &Path) -> Result<File> {
+const POLL: Duration = Duration::from_millis(50);
+
+trait Clock {
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration);
+}
+
+struct WallClock;
+
+impl Clock for WallClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+fn control_lock(root: &Path, clock: &impl Clock) -> Result<File> {
     let file = lock_file(root, CONTROL_LOCK)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = clock.now() + Duration::from_secs(30);
     loop {
         match FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(error) if contended(&error) && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
+            Err(error) if contended(&error) && clock.now() < deadline => {
+                clock.sleep(POLL);
             }
             Err(error) => return Err(format!("无法取得系统压力启停锁：{error}")),
         }
     }
 }
 
-struct PendingService(Option<Child>);
-impl Drop for PendingService {
+trait ServiceChild {
+    fn id(&self) -> u32;
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>>;
+    fn abort(&mut self);
+}
+
+impl ServiceChild for Child {
+    fn id(&self) -> u32 {
+        self.id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.try_wait()
+    }
+
+    fn abort(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait();
+    }
+}
+
+struct PendingService<C: ServiceChild>(Option<C>);
+impl<C: ServiceChild> Drop for PendingService<C> {
     fn drop(&mut self) {
         if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.abort();
         }
     }
 }
-impl PendingService {
+impl<C: ServiceChild> PendingService<C> {
     fn confirmed(mut self) {
         drop(self.0.take());
     }
 }
 
-pub(crate) fn start(executable: Option<PathBuf>) -> Result<Snapshot> {
-    use std::os::windows::process::CommandExt;
-    let root = root()?;
-    let _control = control_lock(&root)?;
+/// 手动启动独立后台，完成初始化后返回；running表示后台存活且已就绪，不代表CSV写入正常。
+/// 文件占用时仍返回running=true并附error告警，后台继续采样及每2秒重试，解除占用后清除告警。
+pub fn start() -> Result<Snapshot> {
+    let root = root(jchtools_foundation::xberg_settings::state_dir)?;
+    start_at(
+        &root,
+        None,
+        &WallClock,
+        app_exit::paused,
+        || app_exit::ControlEndpoint::Background.activate("system-pressure").map(drop),
+        |mut command| command.spawn(),
+    )
+}
+
+fn start_at<C: ServiceChild>(
+    root: &Path,
+    executable: Option<&Path>,
+    clock: &impl Clock,
+    paused: impl FnOnce() -> bool,
+    activate: impl FnOnce() -> Result<()>,
+    spawn: impl FnOnce(Command) -> std::io::Result<C>,
+) -> Result<Snapshot> {
+    let _control = control_lock(root, clock)?;
     let mut pending = PendingService(None);
-    let started = Instant::now();
+    let started = clock.now();
     let mut requested_hosted = false;
-    if !active(&root)? {
-        if app_exit::paused() {
+    if !active(root)? {
+        if paused() {
             return Err("正在退出秒启工具箱，不能启动系统压力记录".into());
         }
         for name in [READY, ERROR, STOP] {
@@ -137,14 +206,14 @@ pub(crate) fn start(executable: Option<PathBuf>) -> Result<Snapshot> {
         }
         if let Some(executable) = executable {
             tracing::info!(event="system_pressure_spawn_started", executable=%executable.display(), argument="--system-pressure-service", timeout_ms=20000, "启动系统压力后台");
-            let child = Command::new(&executable)
-            .arg("--system-pressure-service")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|error| {
+            let mut command = Command::new(executable);
+            command
+                .arg("--system-pressure-service")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000);
+            let child = spawn(command).map_err(|error| {
                 tracing::error!(event="system_pressure_spawn_failed", error_type=?error.kind(), error_code=?error.raw_os_error(), executable=%executable.display(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "启动系统压力后台失败");
                 format!("无法启动系统压力后台：{error}")
             })?;
@@ -156,13 +225,13 @@ pub(crate) fn start(executable: Option<PathBuf>) -> Result<Snapshot> {
             );
             pending.0 = Some(child);
         } else {
-            app_exit::ControlEndpoint::Background.activate("system-pressure")?;
+            activate()?;
             requested_hosted = true;
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = clock.now() + Duration::from_secs(20);
     loop {
-        let current = snapshot(&root)?;
+        let current = snapshot(root)?;
         if current.running {
             tracing::info!(event="system_pressure_service_ready", root=%root.display(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "系统压力后台已就绪");
             pending.confirmed();
@@ -183,8 +252,8 @@ pub(crate) fn start(executable: Option<PathBuf>) -> Result<Snapshot> {
                     false
                 }
             }
-            None if requested_hosted => current.error.is_some() && !active(&root)?,
-            None => !active(&root)?,
+            None if requested_hosted => current.error.is_some() && !active(root)?,
+            None => !active(root)?,
         };
         if exited {
             tracing::error!(
@@ -192,11 +261,11 @@ pub(crate) fn start(executable: Option<PathBuf>) -> Result<Snapshot> {
                 reason = "exited_before_ready",
                 "后台就绪前退出"
             );
-            return Err(snapshot(&root)?
+            return Err(snapshot(root)?
                 .error
                 .unwrap_or_else(|| "系统压力后台在就绪前退出".into()));
         }
-        if Instant::now() >= deadline {
+        if clock.now() >= deadline {
             tracing::error!(
                 event = "system_pressure_service_start_failed",
                 reason = "timeout",
@@ -205,7 +274,7 @@ pub(crate) fn start(executable: Option<PathBuf>) -> Result<Snapshot> {
             );
             return Err("等待系统压力后台初始化超时".into());
         }
-        thread::sleep(Duration::from_millis(50));
+        clock.sleep(POLL);
     }
 }
 
@@ -220,26 +289,40 @@ fn exit_request(phase: Phase, stopping: &AtomicBool) -> Vec<String> {
     Vec::new()
 }
 
-pub(crate) fn serve() -> Result<()> {
-    let root = root()?;
-    let lock = lock_file(&root, SERVICE_LOCK)?;
-    match FileExt::try_lock_exclusive(&lock) {
-        Ok(()) => {}
-        Err(error) if contended(&error) => return Ok(()),
-        Err(error) => return Err(format!("无法取得系统压力后台单实例锁：{error}")),
-    }
+/// 仅供主程序内部后台模式调用，不依赖 GUI 生命周期。
+pub fn serve() -> Result<()> {
+    let root = root(jchtools_foundation::xberg_settings::state_dir)?;
+    serve_at(
+        &root,
+        &output_path(),
+        |stopping| app_exit::listen_module(move |phase| Ok(exit_request(phase, &stopping))),
+        |root, path, stopping| {
+            let mut collector = collector::Collector::new(&collector::WINDOWS);
+            record_with(root, path, stopping, &WallClock, app_exit::paused, || collector.sample())
+        },
+    )
+}
+
+fn serve_at<L>(
+    root: &Path,
+    output: &Path,
+    listen: impl FnOnce(Arc<AtomicBool>) -> Result<L>,
+    record: impl FnOnce(&Path, &Path, &AtomicBool) -> Result<()>,
+) -> Result<()> {
+    let Some(lock) = try_service_lock(root, "无法取得系统压力后台单实例锁")? else {
+        return Ok(());
+    };
     remove_if_present(&root.join(READY))?;
     remove_if_present(&root.join(ERROR))?;
     let stopping = Arc::new(AtomicBool::new(false));
-    let exit_stopping = Arc::clone(&stopping);
-    let _lifetime = app_exit::listen_module(move |phase| Ok(exit_request(phase, &exit_stopping)))?;
-    let result = record(&root, &output_path(), &stopping);
+    let _lifetime = listen(Arc::clone(&stopping))?;
+    let result = record(root, output, &stopping);
     // 先撤销就绪，再发布错误；持锁到停止采样、所有输出写入和状态清理完成。
     let cleanup = remove_if_present(&root.join(READY));
     let result = result.and(cleanup);
     if let Err(error) = &result {
         tracing::error!(event = "system_pressure_failed", error = %error, "系统压力记录已停止：{error}");
-        publish(&root, ERROR, error)
+        publish(root, ERROR, error)
             .map_err(|state_error| format!("{error}；无法保存后台错误：{state_error}"))?;
     } else {
         tracing::info!(
@@ -251,10 +334,16 @@ pub(crate) fn serve() -> Result<()> {
     result
 }
 
-fn record(root: &Path, path: &Path, stopping: &AtomicBool) -> Result<()> {
-    let mut collector = Collector::new();
+fn record_with(
+    root: &Path,
+    path: &Path,
+    stopping: &AtomicBool,
+    clock: &impl Clock,
+    paused: impl Fn() -> bool,
+    mut next_sample: impl FnMut() -> crate::window::Sample,
+) -> Result<()> {
     let mut window = Window::new();
-    let origin = Instant::now();
+    let origin = clock.now();
     let mut next = origin;
     let mut ready = false;
     let mut retrying = false;
@@ -268,16 +357,16 @@ fn record(root: &Path, path: &Path, stopping: &AtomicBool) -> Result<()> {
             return Ok(());
         }
         // 首次采样完成后才发布就绪，避免启动方在退出确认期间把初始化误判为超时。
-        if ready && app_exit::paused() {
-            thread::sleep(Duration::from_millis(50));
+        if ready && paused() {
+            clock.sleep(POLL);
             continue;
         }
-        let now = Instant::now();
+        let now = clock.now();
         if now >= next {
             // 首次立即采样；后续无论写入成功或文件占用，都只按真实周期采样一次。
-            let sample = collector.sample();
+            let sample = next_sample();
             let elapsed = if ready {
-                origin.elapsed()
+                clock.now().duration_since(origin)
             } else {
                 Duration::ZERO
             };
@@ -320,54 +409,72 @@ fn record(root: &Path, path: &Path, stopping: &AtomicBool) -> Result<()> {
                 ready = true;
             }
             next += INTERVAL;
-            // 写盘或系统调度超过周期时不突发补采伪造间隔，下一次仍等待真实2秒。
-            if next <= Instant::now() {
-                next = Instant::now() + INTERVAL;
+            // 写盘或系统调度超过周期时不突发补采伪造间隔，下一次仍等待真实周期。
+            if next <= clock.now() {
+                next = clock.now() + INTERVAL;
             }
         } else {
-            thread::sleep((next - now).min(Duration::from_millis(50)));
+            clock.sleep((next - now).min(POLL));
         }
     }
 }
 
-pub(crate) fn stop() -> Result<Snapshot> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::WAIT_OBJECT_0,
-        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
-    };
-    let root = root()?;
-    let _control = control_lock(&root)?;
-    if !active(&root)? {
-        return snapshot(&root);
+/// 等待后台停止后返回；保留已输出的 CSV。
+pub fn stop() -> Result<Snapshot> {
+    let root = root(jchtools_foundation::xberg_settings::state_dir)?;
+    stop_at(
+        &root,
+        &WallClock,
+        |pid| app_exit::ControlEndpoint::Background.owns_pid(pid),
+        open_service_process,
+        |process, remaining| {
+            // SAFETY: OwnedHandle 保持有效直到等待完成；采样锁已经释放。
+            unsafe { WaitForSingleObject(process.as_raw_handle().cast(), remaining) }
+        },
+        std::io::Error::last_os_error,
+    )
+}
+
+fn open_service_process(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: 就绪状态来自持有单实例锁的后台；只申请同步等待权限，不终止进程。
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: OpenProcess 成功创建的句柄由 OwnedHandle 唯一持有并关闭。
+    Some(unsafe { OwnedHandle::from_raw_handle(handle.cast()) })
+}
+
+fn stop_at(
+    root: &Path,
+    clock: &impl Clock,
+    hosted_pid: impl FnOnce(u32) -> bool,
+    open: impl FnOnce(u32) -> Option<OwnedHandle>,
+    wait: impl FnOnce(&OwnedHandle, u32) -> u32,
+    last_error: impl FnOnce() -> std::io::Error,
+) -> Result<Snapshot> {
+    let _control = control_lock(root, clock)?;
+    if !active(root)? {
+        return snapshot(root);
     }
     let process = read_if_present(&root.join(READY))?
         .and_then(|text| text.parse::<u32>().ok())
         .filter(|pid| *pid != 0)
-        .filter(|pid| !app_exit::ControlEndpoint::Background.owns_pid(*pid))
-        .and_then(|pid| {
-            // SAFETY: 就绪状态来自持有单实例锁的后台；只申请同步等待权限，不终止进程。
-            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-            if handle.is_null() {
-                None
-            } else {
-                // SAFETY: OpenProcess成功创建的句柄由OwnedHandle唯一持有并关闭。
-                Some(unsafe { OwnedHandle::from_raw_handle(handle.cast()) })
-            }
-        });
+        .filter(|pid| !hosted_pid(*pid))
+        .and_then(open);
     tracing::info!(event="system_pressure_stop_started", path=%root.join(STOP).display(), "发送后台停止请求");
     std::fs::write(root.join(STOP), b"stop").map_err(|error| {
         tracing::error!(event = "system_pressure_stop_failed", stage = "write_stop_request", request_sent = false, error_type = ?error.kind(), error_code = error.raw_os_error(), "无法发送系统压力停止请求");
         format!("无法发送系统压力停止请求：{error}")
     })?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = clock.now() + Duration::from_secs(30);
     let still_active = || {
-        active(&root).inspect_err(|error| {
+        active(root).inspect_err(|error| {
         tracing::error!(event = "system_pressure_stop_failed", stage = "query_service_lock", request_sent = true, reason = %error, "无法判断后台是否已经停止");
     })
     };
     while still_active()? {
-        if Instant::now() >= deadline {
+        if clock.now() >= deadline {
             tracing::error!(
                 event = "system_pressure_stop_failed",
                 stage = "wait_service_lock",
@@ -377,21 +484,15 @@ pub(crate) fn stop() -> Result<Snapshot> {
             );
             return Err("等待系统压力后台停止超时".into());
         }
-        thread::sleep(Duration::from_millis(50));
+        clock.sleep(POLL);
     }
     if let Some(process) = process {
-        let remaining = u32::try_from(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis(),
-        )
-        .unwrap_or(0);
-        // SAFETY: 持有真实进程句柄直到等待结束，避免PID复用；采样锁已确认释放。
-        let status = unsafe { WaitForSingleObject(process.as_raw_handle().cast(), remaining) };
+        let remaining = u32::try_from(deadline.saturating_duration_since(clock.now()).as_millis())
+            .unwrap_or(0);
+        // 持有进程句柄直到等待结束，避免PID复用。
+        let status = wait(&process, remaining);
         if status != WAIT_OBJECT_0 {
-            let error_code = (status == windows_sys::Win32::Foundation::WAIT_FAILED)
-                .then(|| std::io::Error::last_os_error().raw_os_error())
-                .flatten();
+            let error_code = (status == WAIT_FAILED).then(|| last_error().raw_os_error()).flatten();
             tracing::error!(
                 event = "system_pressure_stop_failed",
                 stage = "wait_process_exit",
@@ -405,47 +506,8 @@ pub(crate) fn stop() -> Result<Snapshot> {
     }
     remove_if_present(&root.join(STOP))?;
     tracing::info!(event="system_pressure_stop_completed", root=%root.display(), "后台停止已确认");
-    snapshot(&root)
+    snapshot(root)
 }
 
-#[test]
-fn tray_stop_finishes_recording_and_retains_csv() -> Result<()> {
-    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let root = temp.path();
-    let path = root.join("pressure.csv");
-    let stopping = AtomicBool::new(false);
-
-    thread::scope(|scope| {
-        let prepare = exit_request(Phase::Prepare, &stopping);
-        exit_request(Phase::Cancel, &stopping);
-        let (done, result) = std::sync::mpsc::channel();
-        let (record_path, record_stopping) = (&path, &stopping);
-        let _worker = scope.spawn(move || {
-            let _ = done.send(record(root, record_path, record_stopping));
-        });
-        let before_stop: Result<String> = (|| {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while read_if_present(&root.join(READY))?.is_none() {
-                if Instant::now() >= deadline {
-                    return Err("未写入首个系统压力样本".into());
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            read_if_present(&path)?.ok_or_else(|| "未写入 CSV".into())
-        })();
-
-        exit_request(Phase::Stop, &stopping);
-        let finished = result.recv_timeout(Duration::from_secs(1));
-        if finished.is_err() {
-            // 即使协调停止回归，仍用手动停止路径释放测试线程。
-            std::fs::write(root.join(STOP), b"stop").map_err(|e| e.to_string())?;
-        }
-        finished.map_err(|e| format!("退出后记录后台没有停止：{e}"))??;
-
-        assert_eq!(prepare, ["系统压力记录"]);
-        let contents = before_stop?;
-        assert!(!contents.is_empty());
-        assert!(read_if_present(&path)?.is_some_and(|saved| saved.starts_with(&contents)));
-        Ok(())
-    })
-}
+#[cfg(test)]
+mod tests;

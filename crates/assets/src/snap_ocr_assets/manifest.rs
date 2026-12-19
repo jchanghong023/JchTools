@@ -100,6 +100,11 @@ impl SnapWorker {
 pub(super) fn load_manifest() -> Result<SnapAssetManifest, String> {
     let manifest: SnapAssetManifest = serde_json::from_str(MANIFEST)
         .map_err(|error| format!("截图 OCR 资产清单无效：{error}"))?;
+    validate_manifest(manifest)
+}
+
+/// 清单结构与约束校验（与内置清单解析分开，便于离线构造清单逐项核对拒绝口径）。
+pub(super) fn validate_manifest(manifest: SnapAssetManifest) -> Result<SnapAssetManifest, String> {
     if manifest.schema_version != 1 {
         return Err(format!("不支持的资产清单版本：{}", manifest.schema_version));
     }

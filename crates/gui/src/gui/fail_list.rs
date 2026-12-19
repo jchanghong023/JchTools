@@ -1,7 +1,8 @@
 //! U-10 解压失败列表：分页取数 worker、任务目录 watcher 与列表重置（自 gui.rs 拆分）。
+use super::ui_pump::PumpView;
 use super::{
-    mpsc, wake_event_loop, AppWindow, Database, Duration, FailRow, Instant, Path, PathBuf, Rc,
-    RefCell, Result, State, VecModel,
+    mpsc, wake_event_loop, Database, Duration, FailRow, Instant, Path, PathBuf, Rc, RefCell,
+    Result, State, VecModel,
 };
 
 /// U-10 失败列表的一行数据（worker 取数结果）：一个失败包或 X-10 卷集对应一项。
@@ -92,6 +93,10 @@ pub(super) fn watch_extract_task(
 /// 发起失败列表分页取数：worker 线程开任务库查询（界面线程不开库，H-02），
 /// 结果经专用通道由事件泵应用；请求代际递增，迟到的旧结果整体丢弃。
 pub(super) fn request_fail_page(state: &Rc<RefCell<State>>, page: usize) {
+    request_page(state, page, wake_event_loop);
+}
+
+fn request_page(state: &RefCell<State>, page: usize, wake: impl FnOnce() + Send + 'static) {
     let (task, generation, start, sender) = {
         let mut s = state.borrow_mut();
         let Some(task) = s.extract_task.clone() else {
@@ -122,9 +127,50 @@ pub(super) fn request_fail_page(state: &Rc<RefCell<State>>, page: usize) {
                 error: Some(format!("{error:#}")),
             });
         if sender.send(FailChannelMsg::Page(fail)).is_ok() {
-            wake_event_loop();
+            wake();
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn page_worker_preserves_cursor_and_distinguishes_lost_database_from_empty_page() {
+    let root = tempfile::tempdir().unwrap();
+    let state = RefCell::new(super::run::initial_state());
+    request_page(&state, 0, || panic!("无任务时不应发起分页"));
+    assert_eq!(state.borrow().fail_gen, 0);
+    let task = root.path().to_path_buf();
+    let db = Database::create(&task).unwrap();
+    db.log("解压", "first.zip", "", "失败", "损坏", 0).unwrap();
+    let first_id = db.conn.last_insert_rowid();
+    db.log("解压", "second.zip", "", "失败", "损坏", 0).unwrap();
+    drop(db);
+    {
+        let mut s = state.borrow_mut();
+        s.extract_task = Some(task);
+        s.fail_page_starts = vec![0, first_id];
+    }
+    let fetch = |page| {
+        let (tx, rx) = mpsc::channel();
+        request_page(&state, page, move || tx.send(()).unwrap());
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let s = state.borrow();
+        let msg = s.fail_receiver.borrow().try_recv().unwrap();
+        let FailChannelMsg::Page(result) = msg else {
+            panic!("应返回分页结果")
+        };
+        assert_eq!(result.page, page);
+        assert_eq!(Some(&result.task), s.extract_task.as_ref());
+        result
+    };
+    let second = fetch(1);
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].source, "second.zip");
+    assert_eq!(second.total, 2);
+    state.borrow_mut().extract_task = Some(root.path().join("missing"));
+    let failed = fetch(0);
+    assert!(failed.generation > second.generation);
+    assert!(failed.error.is_some() && failed.items.is_empty() && !failed.has_more);
 }
 
 /// 查询一页失败项（U-10）：只在 worker 线程调用。隔离后位置按事件顺序归组——
@@ -241,7 +287,7 @@ pub(super) fn query_fail_page(
 
 /// U-10：失败列表只保留「本次」解压任务的数据——启动下一次解压任务时清空上一任务的
 /// 列表与分页游标并使其在途结果过期（任务结束/取消后、切换工具时不清空）。
-pub(super) fn reset_fail_list(ui: &AppWindow, state: &mut State) {
+pub(super) fn reset_fail_list(ui: &impl PumpView, state: &mut State) {
     state.extract_task = None;
     state.fail_page = 0;
     state.fail_page_starts = vec![0];

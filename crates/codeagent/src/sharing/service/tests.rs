@@ -1,0 +1,278 @@
+use super::*;
+use jchtools_foundation::app_exit::Phase;
+use std::sync::mpsc;
+
+const TARGET: (&str, u16) = ("192.0.2.1", 8317);
+
+#[derive(Default)]
+pub(super) struct MemoryNetwork {
+    bind_error: Option<io::ErrorKind>,
+    setup_error: Option<io::ErrorKind>,
+    remote: Option<Mutex<Option<mpsc::Receiver<()>>>>,
+}
+
+impl Network for MemoryNetwork {
+    type Listener = ();
+
+    fn bind(&self, _: (&str, u16)) -> io::Result<()> {
+        self.bind_error.map_or(Ok(()), |kind| Err(kind.into()))
+    }
+
+    fn nonblocking(&self, _: &()) -> io::Result<()> {
+        self.setup_error.map_or(Ok(()), |kind| Err(kind.into()))
+    }
+
+    fn listen(_: (), _: &Arc<Runtime>, stop: &Arc<AtomicBool>) {
+        while !stop.load(Ordering::Acquire) {
+            thread::park_timeout(Duration::from_millis(5));
+        }
+    }
+
+    fn join(&self, _: Arc<Runtime>, status: Arc<Mutex<String>>) -> Result<Role, String> {
+        let done = self.remote.as_ref()
+            .and_then(|remote| remote.lock().unwrap().take())
+            .ok_or("remote unavailable")?;
+        Role::launch(move |stop| {
+            *status.lock().unwrap() = "共享连接已建立".into();
+            while !stop.load(Ordering::Acquire) {
+                if done.recv_timeout(Duration::from_millis(5)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        })
+    }
+}
+
+fn make_roles(root: &Path, config: Config, network: MemoryNetwork) -> Roles<MemoryNetwork> {
+    Roles {
+        rt: Arc::new(Runtime::new(root, config, Uuid::new_v4(), Intake::default()).unwrap()),
+        network,
+        center: None,
+        remote: None,
+        local: None,
+        local_retry: None,
+        node_status: Arc::default(),
+        center_status: String::new(),
+        draining: Vec::new(),
+    }
+}
+
+fn until<T>(mut read: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(value) = read() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "等待后台操作结果超时");
+        thread::park_timeout(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn center_requires_a_working_listener_and_advertises_local_node_after_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let c = settings::open(root.path()).unwrap();
+    let config = Config { sharing: true, ..Config::default() };
+    settings::apply(&c, &config, settings::Section::All, true).unwrap();
+    let mut roles = make_roles(root.path(), config, MemoryNetwork {
+        bind_error: Some(io::ErrorKind::AddrInUse),
+        ..MemoryNetwork::default()
+    });
+    assert!(roles.poll_address(&c, Some(TARGET)));
+    let report = roles.report();
+    assert!(!report.center);
+    assert_eq!(report.node_status, "共享连接线程启动失败");
+    assert!(report.center_status.contains("无法监听 192.0.2.1:8317"));
+    assert!(report.nodes.is_empty());
+
+    roles.network.bind_error = None;
+    roles.network.setup_error = Some(io::ErrorKind::PermissionDenied);
+    roles.recheck(&c, Some(TARGET)).unwrap();
+    assert!(!roles.report().center);
+    let error = io::Error::from(io::ErrorKind::PermissionDenied).to_string();
+    assert!(roles.report().center_status.contains(&error));
+
+    roles.network.setup_error = None;
+    assert!(!roles.poll_address(&c, Some(TARGET)));
+    assert!(!roles.report().center);
+    roles.recheck(&c, Some(TARGET)).unwrap();
+    let report = roles.report();
+    assert!(report.center);
+    assert_eq!(report.center_status, "正在监听 192.0.2.1:8317");
+    assert_eq!(report.node_status, "已接入本机中心");
+    assert_eq!(report.nodes.len(), 1);
+    assert_eq!(report.nodes[0].ip, TARGET.0);
+    assert!(report.nodes[0].online);
+
+    let mut next = roles.rt.config();
+    next.model = "Alternate".into();
+    next.models.push(next.model.clone());
+    next.capacity = 6;
+    roles.change(&c, &next, settings::Section::All, Some(TARGET)).unwrap();
+    assert_eq!(roles.rt.catalog().model, "Alternate");
+    assert_eq!(roles.report().nodes[0].capacity, 6);
+    let (id, generation) = roles.local.unwrap();
+    roles.rt.pool.disconnect(id, generation);
+    roles.tick();
+    assert!(roles.report().nodes[0].online);
+    assert_ne!(roles.local.unwrap().1, generation);
+    assert!(roles.poll_address(&c, None));
+    let report = roles.report();
+    assert!(!report.center);
+    assert!(report.center_status.is_empty());
+    assert!(report.nodes.is_empty());
+}
+
+#[test]
+fn remote_failure_is_reported_and_enabling_sharing_again_reconnects() {
+    let root = tempfile::tempdir().unwrap();
+    let c = settings::open(root.path()).unwrap();
+    let (finish, ended) = mpsc::channel();
+    let network = MemoryNetwork { remote: Some(Mutex::new(Some(ended))), ..MemoryNetwork::default() };
+    let mut roles = make_roles(root.path(), Config::default(), network);
+    let mut config = Config { sharing: true, ..Config::default() };
+    roles.change(&c, &config, settings::Section::Preferences, None).unwrap();
+    until(|| (roles.report().node_status == "共享连接已建立").then_some(()));
+    finish.send(()).unwrap();
+    until(|| {
+        roles.tick();
+        (roles.report().node_status == "共享连接已停止，请重新开启共享").then_some(())
+    });
+    config.sharing = false;
+    roles.change(&c, &config, settings::Section::Preferences, None).unwrap();
+    assert_eq!(roles.report().node_status, "未共享");
+    let (_finish, ended) = mpsc::channel();
+    roles.network.remote = Some(Mutex::new(Some(ended)));
+    config.sharing = true;
+    roles.change(&c, &config, settings::Section::Preferences, None).unwrap();
+    until(|| (roles.report().node_status == "共享连接已建立").then_some(()));
+}
+
+#[test]
+fn run_reports_settings_and_rejects_stale_probe_requests_before_using_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let store = settings::open(root.path()).unwrap();
+    let intake = Intake::default();
+    intake.phase(Phase::Prepare);
+    let service = start_with(root.path().to_owned(), intake.clone(), || Some(TARGET), MemoryNetwork::default());
+    let instance: String = until(|| store.query_row("SELECT v FROM settings WHERE k='instance'", [], |r| r.get(0)).ok());
+    let send = |action: settings::Control| {
+        store.execute(
+            "INSERT INTO controls(instance,action,expires) VALUES(?1,?2,unixepoch()+10)",
+            rusqlite::params![instance, serde_json::to_string(&action).unwrap()],
+        ).unwrap();
+        store.last_insert_rowid()
+    };
+    let receipt = |id: i64| -> Option<String> {
+        store.query_row("SELECT result FROM controls WHERE id=?1", [id], |r| r.get(0)).unwrap()
+    };
+    let monitor = || until(|| {
+        let json: String = store.query_row("SELECT v FROM settings WHERE k='monitor'", [], |r| r.get(0)).ok()?;
+        serde_json::from_str::<(i64, Monitor)>(&json).ok().map(|(_, snapshot)| snapshot)
+    });
+    let changed = Config { sharing: true, capacity: 7, ..Config::default() };
+    let saved = send(settings::Control::Save(changed.clone()));
+    assert_eq!(monitor().node_status, "未共享");
+    assert_eq!(receipt(saved), None);
+    intake.phase(Phase::Cancel);
+    assert_eq!(until(|| receipt(saved)), "");
+    let view = monitor();
+    assert!(view.center);
+    assert_eq!(view.nodes[0].capacity, 7);
+
+    let stale = send(settings::Control::Probe("unknown".into(), Uuid::new_v4()));
+    assert_eq!(until(|| receipt(stale)), "共享状态或模型目录已变化，请重新测试");
+    let probe = send(settings::Control::Probe(changed.model.clone(), Uuid::new_v4()));
+    assert_eq!(until(|| receipt(probe)), Fault::NoCredential.message());
+
+    let invalid = Config { capacity: 0, ..changed };
+    let update = send(settings::Control::Update(invalid, settings::Section::Preferences));
+    assert_eq!(until(|| receipt(update)), "并发上限应为 1～64");
+    assert_eq!(settings::stored_for(&store, true).unwrap().capacity, 7);
+    intake.phase(Phase::Stop);
+    drop(service);
+    assert!(intake.idle());
+}
+
+#[test]
+fn exit_drains_previously_retired_roles_and_waits_for_accepted_work() {
+    let root = tempfile::tempdir().unwrap();
+    let mut roles = make_roles(root.path(), Config::default(), MemoryNetwork::default());
+    let intake = roles.rt.node.intake.clone();
+    let pending = intake.start(Task::Settings).unwrap();
+    let (release, wait) = mpsc::channel();
+    let drained = Arc::new(AtomicBool::new(false));
+    let finished = drained.clone();
+    let role = Role::launch(move |_| {
+        let _ = wait.recv();
+        finished.store(true, Ordering::Release);
+    })
+    .unwrap();
+    role.retire_with_timeout(&mut roles.draining, Duration::ZERO);
+    intake.phase(Phase::Stop);
+    let (done, stopped) = mpsc::channel();
+    let rt = roles.rt.clone();
+    let exiting = intake.clone();
+    let worker = thread::spawn(move || {
+        drop(roles);
+        done.send((drained.load(Ordering::Acquire), exiting.idle())).unwrap();
+    });
+    until(|| rt.stopped.load(Ordering::Acquire).then_some(()));
+    let before_retired_role = stopped.recv_timeout(Duration::from_millis(40));
+    release.send(()).unwrap();
+    let before_accepted_work = stopped.recv_timeout(Duration::from_millis(40));
+    drop(pending);
+    worker.join().unwrap();
+    assert_eq!(before_retired_role, Err(mpsc::RecvTimeoutError::Timeout));
+    assert_eq!(before_accepted_work, Err(mpsc::RecvTimeoutError::Timeout));
+    assert_eq!(stopped.try_recv(), Ok((true, true)));
+    assert_eq!(rt.receive_catalog(rt.catalog()).unwrap_err(), "共享已关闭");
+}
+
+struct CompletingEndpoint {
+    runtime: Arc<Runtime>,
+    capacity: u32,
+    fault: Option<Fault>,
+}
+
+impl Endpoint for CompletingEndpoint {
+    fn execute(&self, _: Job, emit: &mut dyn FnMut(Event) -> bool, _: &dyn Fn() -> bool) -> Result<(), Fault> {
+        let mut config = self.runtime.config();
+        config.capacity = self.capacity;
+        self.runtime.node.update(config);
+        match self.fault {
+            None => {
+                emit(Event::Finished(super::super::Sample::default(), None));
+                Ok(())
+            }
+            Some(fault) => Err(fault),
+        }
+    }
+}
+
+#[test]
+fn local_endpoint_reports_new_capacity_before_forwarding_result_or_error() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = make_roles(root.path(), Config::default(), MemoryNetwork::default()).rt.clone();
+    let generation = Uuid::new_v4();
+    let advert = rt.node.report(generation).advert;
+    assert!(rt.pool.register(generation, advert, TARGET.0, "", rt.node.endpoint(generation)));
+    assert_eq!(rt.pool.rows().1[0].capacity, 3);
+    let job = Job { request: Uuid::new_v4(), proof: 0, attempt: Uuid::new_v4(), day: 20260101, body: serde_json::json!({}), retry: false, remaining_ms: 1000 };
+    let endpoint = |capacity, fault| LocalEndpoint {
+        endpoint: Arc::new(CompletingEndpoint { runtime: rt.clone(), capacity, fault }),
+        runtime: Arc::downgrade(&rt),
+        generation,
+    };
+    let mut delivered = None;
+    endpoint(5, None)
+        .execute(job.clone(), &mut |event| {
+            assert!(matches!(event, Event::Finished(..)));
+            delivered = Some(rt.pool.rows().1[0].capacity);
+            true
+        }, &|| false)
+        .unwrap();
+    assert_eq!(delivered, Some(5));
+    assert_eq!(endpoint(7, Some(Fault::Broken)).execute(job, &mut |_| panic!("失败无完成事件"), &|| false), Err(Fault::Broken));
+    assert_eq!(rt.pool.rows().1[0].capacity, 7);
+}

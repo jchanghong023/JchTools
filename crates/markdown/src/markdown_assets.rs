@@ -46,9 +46,9 @@ mod tests_audio;
     single_use_lifetimes
 )]
 #[cfg(test)]
-mod tests_support;
+pub(crate) mod tests_support;
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(test)]
 pub use audio::download_audio_runtime_with_downloader;
 pub use audio::{download_audio_runtime, migrate_bundled_runtime};
 pub use runtime::{
@@ -67,6 +67,8 @@ use {
         AUDIO_ARCHIVE, XBERG_ARCHIVE_PREFIX, XBERG_COMPONENT_MANIFEST, XBERG_LATEST_RELEASE_URL,
         XBERG_RELEASE_RECEIPT, XBERG_TARGET,
     },
-    manifest::{load_manifest, parse_manifest, write_notice, AssetFile, MANIFEST, XBERG_TAG},
+    manifest::{
+        asset_root, load_manifest, parse_manifest, write_notice, AssetFile, MANIFEST, XBERG_TAG,
+    },
     runtime::readiness_inference_pack,
 };
