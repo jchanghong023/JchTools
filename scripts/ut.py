@@ -8,12 +8,15 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from itertools import groupby
 from pathlib import Path
+from time import perf_counter
 from typing import TypedDict, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PERCENT = 90
+MAX_WORKERS = 8
 
 
 class Package(TypedDict):
@@ -203,6 +206,50 @@ def test_environment(sandbox: Path, profile: Path) -> dict[str, str]:
     return env
 
 
+def run_test(exe: str, raw: Path) -> subprocess.CompletedProcess[bytes]:
+    # 文件夹具必须位于 Git 工作树外，否则产品的仓库保护会拒绝整理和解压。
+    with tempfile.TemporaryDirectory(prefix="jch-ut-") as location:
+        sandbox = Path(location)
+        # 环境变量和 tracing 调用点缓存是进程全局的。只并行独立进程，不并行进程内用例。
+        return subprocess.run(
+            [exe, "--quiet", "--include-ignored", "--test-threads=1"],
+            cwd=sandbox,
+            env=test_environment(sandbox, raw),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+
+
+def run_tests(tests: list[str], work: Path) -> bool:
+    workers = min(MAX_WORKERS, os.process_cpu_count() or 1, len(tests))
+    print(f"UT：{len(tests)} 个测试程序，最多 {workers} 个并行，进程内串行", flush=True)
+    started = perf_counter()
+    success = True
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs: dict[Future[subprocess.CompletedProcess[bytes]], tuple[str, Path]] = {}
+        for index, exe in enumerate(tests):
+            raw = work / f"{index}.profraw"
+            jobs[pool.submit(run_test, exe, raw)] = (exe, raw)
+        for job in as_completed(jobs):
+            exe, raw = jobs[job]
+            print(f"UT: {Path(exe).stem}", flush=True)
+            try:
+                result = job.result()
+            except OSError as error:
+                print(f"UT 执行失败：{exe}：{error}", file=sys.stderr)
+                success = False
+                continue
+            # 由主线程整段输出，失败栈不会与其他程序交错。
+            _ = sys.stdout.buffer.write(result.stdout)
+            _ = sys.stdout.flush()
+            if result.returncode or not raw.is_file() or not raw.stat().st_size:
+                print(f"UT 失败或未产出计数：{exe} ({result.returncode})", file=sys.stderr)
+                success = False
+    print(f"UT 执行耗时：{perf_counter() - started:.2f} 秒（不含构建与覆盖率汇总）", flush=True)
+    return success
+
+
 def main() -> int:
     os.chdir(ROOT)
     os.environ["CARGO_NET_OFFLINE"] = "true"
@@ -244,22 +291,7 @@ def main() -> int:
         os.environ["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper)
         products, tests = build(packages, work)
         product = export(tools, products)
-        success = True
-        for index, exe in enumerate(tests):
-            print(f"UT: {Path(exe).stem}", flush=True)
-            raw = work / f"{index}.profraw"
-            # 文件夹具必须位于 Git 工作树外，否则产品的仓库保护会拒绝整理和解压。
-            with tempfile.TemporaryDirectory(prefix="jch-ut-") as location:
-                sandbox = Path(location)
-                env = test_environment(sandbox, raw)
-                # 环境变量和 tracing 调用点缓存是进程全局的。用例间串行，保留用例内部并发。
-                result = subprocess.run(
-                    [exe, "--quiet", "--include-ignored", "--test-threads=1"], cwd=sandbox, env=env, check=False
-                )
-            if result.returncode or not raw.is_file() or not raw.stat().st_size:
-                print(f"UT 失败或未产出计数：{exe} ({result.returncode})", file=sys.stderr)
-                success = False
-        if not success:
+        if not run_tests(tests, work):
             print("本轮 UT 未全部通过，覆盖率未验收。", file=sys.stderr)
             return 1
         profile = work / "ut.profdata"
