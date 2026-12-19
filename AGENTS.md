@@ -101,6 +101,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 - 保留编号、有效语义和验收条件。用 `### Requirement:`、SHALL/MUST 和 `#### Scenario:` 的 WHEN/THEN。优先复用现有功能域；新增能力同步本文、README 需求入口和 `scripts/static_check_impl/misc.py` 的 `requirements_registry`。入口、命令或纪律变化同步本文。
 - 共享推理按 XB 关联 T/O；CodeAgent 共享同时遵守 P-03、本机凭据维护与 ST-06。定时任务、会议预约、系统压力记录分别按 ST、MB、SPL 及适用的全局规则执行。
 - 跨机剪贴板按 CC 与 P-03 执行，独立于逐文件提交工具。
+- WeLink 黄区转发按 WF 与 P-03 执行；独立页面启停，统一「设置」配置 DB Key，统一后台运行。OMP 源码仅作迁移参考。
 - 查看 `openspec list --specs`。分别运行 `openspec validate --specs --strict --no-interactive` 和 `openspec validate --changes --strict --no-interactive`。结构通过不代表功能验收或执行授权。
 
 ## 9. 可信基隔离

@@ -85,6 +85,7 @@ _REQUIREMENT_DOCS = [
     "openspec/specs/scheduled-tasks/spec.md",
     "openspec/specs/meeting-booking/spec.md",
     "openspec/specs/system-pressure-logging/spec.md",
+    "openspec/specs/welink-forwarding/spec.md",
 ]
 
 
