@@ -1,0 +1,276 @@
+"""离线运行整个工作区的 Rust 单元测试，按包核算产品行覆盖率."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import defaultdict
+from itertools import groupby
+from pathlib import Path
+from typing import TypedDict, cast
+
+ROOT = Path(__file__).resolve().parents[1]
+MIN_PERCENT = 90
+
+
+class Package(TypedDict):
+    name: str
+    manifest_path: str
+    id: str
+
+
+class Metadata(TypedDict):
+    packages: list[Package]
+    target_directory: str
+
+
+class Profile(TypedDict):
+    test: bool
+
+
+class Target(TypedDict):
+    kind: list[str]
+
+
+class Artifact(TypedDict):
+    reason: str
+    package_id: str
+    executable: str | None
+    profile: Profile
+    target: Target
+    filenames: list[str]
+    linked_paths: list[str]
+
+
+type Lines = dict[Path, set[int]]
+
+
+def executable(name: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        sys.exit(f"找不到 {name}")
+    return path
+
+
+def link_libraries(libs: list[str], paths: set[str], work: Path) -> str:
+    # Windows 上 llvm-cov 不能直接读取 COFF 归档。完整链接所有库，保留无人调用的代码；
+    # 该映像仅用来导出产品行号，不执行，也不进入交付包。
+    image = work / "libraries.exe"
+    args = [
+        executable("rustc"),
+        "-",
+        "--edition=2021",
+        "-Cinstrument-coverage",
+        "-Ctarget-feature=+crt-static",
+        "-L",
+        f"dependency={Path(libs[0]).parent}/deps",
+        "-o",
+        str(image),
+        *(f"-L{path}" for path in sorted(paths)),
+    ]
+    source = ["fn main() {}"]
+    for index, lib in enumerate(libs):
+        args.extend(["--extern", f"product{index}={lib}", f"-Clink-arg=/WHOLEARCHIVE:{lib}"])
+        source.append(f"extern crate product{index};")
+    _ = subprocess.run(args, input=" ".join(source), text=True, check=True)
+    return str(image)
+
+
+def build(packages: set[str], work: Path) -> tuple[list[str], list[str]]:
+    command = [
+        executable("cargo"),
+        "build",
+        "--tests",
+        "--workspace",
+        "--keep-going",
+        "--lib",
+        "--bins",
+        "--frozen",
+        "--features",
+        "perf-tracing",
+        "--message-format=json-render-diagnostics",
+    ]
+    products: list[str] = []
+    libs: list[str] = []
+    paths: set[str] = set()
+    tests: list[str] = []
+    built: set[str] = set()
+    tested: set[str] = set()
+    for line in subprocess.check_output(command, encoding="utf-8").splitlines():
+        item = cast("Artifact", json.loads(line))
+        if item["reason"] == "build-script-executed":
+            paths.update(item["linked_paths"])
+            continue
+        if item["reason"] != "compiler-artifact" or item["package_id"] not in packages:
+            continue
+        if not {"lib", "bin"}.intersection(item["target"]["kind"]):
+            continue
+        exe = item["executable"]
+        files = [exe] if exe else [f for f in item["filenames"] if f.endswith(".rlib")]
+        if item["profile"]["test"] and exe:
+            tested.add(item["package_id"])
+            tests.append(exe)
+        elif files:
+            built.add(item["package_id"])
+            if exe:
+                products.append(exe)
+            else:
+                libs.extend(files)
+    if missing := packages - (built & tested):
+        sys.exit(f"缺少工作区产品或单元测试构建产物：{sorted(missing)}")
+    products.append(link_libraries(libs, paths, work))
+    return products, tests
+
+
+def export(tools: Path, objects: list[str], profile: Path | None = None) -> Lines:
+    # 分母只取非 cfg(test) 的编译结果，避免靠测试函数本身或夹具提高覆盖率。
+    command = [
+        tools / "llvm-cov.exe",
+        "export",
+        "--format=lcov",
+        "--skip-functions",
+        "--empty-profile" if profile is None else f"--instr-profile={profile}",
+        objects[0],
+        *(f"--object={obj}" for obj in objects[1:]),
+    ]
+    result: Lines = defaultdict(set)
+    current = None
+    for line in subprocess.check_output(command, encoding="utf-8").splitlines():
+        if line.startswith("SF:"):
+            path = Path(line[3:])
+            current = result[path] if path.is_relative_to(ROOT) and path.suffix == ".rs" else None
+        elif current is not None and line.startswith("DA:"):
+            number, count, *_ = line[3:].split(",")
+            if profile is None or int(count) > 0:
+                current.add(int(number))
+    return result
+
+
+def ranges(numbers: set[int]) -> str:
+    parts: list[str] = []
+    for _, group in groupby(enumerate(sorted(numbers)), lambda pair: pair[1] - pair[0]):
+        first, *rest = (line for _, line in group)
+        last = rest[-1] if rest else first
+        parts.append(str(first) if first == last else f"{first}-{last}")
+    return ",".join(parts)
+
+
+def report(packages: list[Package], product: Lines, hits: Lines, directory: Path) -> bool:
+    success = True
+    missing = directory / "uncovered.txt"
+    with missing.open("w", encoding="utf-8") as out:
+        for package in sorted(packages, key=lambda p: p["name"]):
+            name = package["name"]
+            src = Path(package["manifest_path"]).parent / "src"
+            count = missed = 0
+            for path, lines in sorted(product.items()):
+                if not path.is_relative_to(src):
+                    continue
+                count += len(lines)
+                if gap := lines - hits.get(path, set()):
+                    missed += len(gap)
+                    print(f"{path.relative_to(ROOT)}:{ranges(gap)}", file=out)
+            if not count and name == "jchtools-ui" and list(src.rglob("*.rs")) == [src / "lib.rs"]:
+                print(f"{name}: N/A（仅生成的界面代码）")
+                continue
+            covered = count - missed
+            passed = count > 0 and covered * 100 >= MIN_PERCENT * count
+            ratio = f"{covered / count:.2%}" if count else "缺少覆盖率数据"
+            print(f"{name}: {ratio} ({covered}/{count}) {'PASS' if passed else 'FAIL'}")
+            success &= passed
+    print(f"未覆盖行：{missing}")
+    return success
+
+
+def test_environment(sandbox: Path, profile: Path) -> dict[str, str]:
+    # 只传入 Windows 运行库需要的系统路径，不继承账号、令牌、代理及开发机的配置覆盖。
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE") if key in os.environ}
+    for key, name in (
+        ("USERPROFILE", "home"),
+        ("HOME", "home"),
+        ("APPDATA", "roaming"),
+        ("LOCALAPPDATA", "local"),
+        ("TEMP", "temp"),
+        ("TMP", "temp"),
+    ):
+        path = sandbox / name
+        path.mkdir(exist_ok=True)
+        env[key] = str(path)
+    env["LLVM_PROFILE_FILE"] = str(profile)
+    return env
+
+
+def main() -> int:
+    os.chdir(ROOT)
+    os.environ["CARGO_NET_OFFLINE"] = "true"
+    rustc = executable("rustc")
+    libdir = subprocess.check_output([rustc, "--print", "target-libdir"], text=True).strip()
+    tools = Path(libdir).parent / "bin"
+    if not all((tools / tool).is_file() for tool in ("llvm-cov.exe", "llvm-profdata.exe")):
+        sys.exit("缺少 Rust LLVM 工具，请先运行 rustup component add llvm-tools-preview")
+    meta = cast(
+        "Metadata",
+        json.loads(
+            subprocess.check_output([executable("cargo"), "metadata", "--no-deps", "--format-version=1", "--frozen"])
+        ),
+    )
+    packages = {p["id"] for p in meta["packages"]}
+    expected = {ROOT / "Cargo.toml", *ROOT.glob("crates/*/Cargo.toml"), *ROOT.glob("optional/*/Cargo.toml")}
+    if mismatch := expected ^ {Path(p["manifest_path"]) for p in meta["packages"]}:
+        sys.exit(f"工作区与产品包清单不一致：{sorted(mismatch)}")
+    # 与正常构建分离，禁止将插桩二进制带入发布或覆盖开发者的程序。
+    target = Path(meta["target_directory"]) / "ut"
+    target.mkdir(parents=True, exist_ok=True)
+    source = ROOT / "scripts/ut_rustc.rs"
+    wrapper = target / f"ut_rustc-{hashlib.sha256(source.read_bytes()).hexdigest()}.exe"
+    os.environ["CARGO_TARGET_DIR"] = str(target)
+    temp = ROOT / ".tmp"
+    temp.mkdir(exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="ut-", dir=temp))
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        work = Path(scratch)
+        if not wrapper.exists():
+            binary = work / "ut_rustc.exe"
+            _ = subprocess.run([rustc, "--edition=2021", source, "-o", binary], check=True)
+            try:
+                _ = binary.rename(wrapper)
+            except FileExistsError:
+                # 另一轮已经发布了相同版本的插桩工具，Windows 不允许覆盖运行中的文件。
+                if not wrapper.is_file():
+                    raise
+        os.environ["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper)
+        products, tests = build(packages, work)
+        product = export(tools, products)
+        success = True
+        for index, exe in enumerate(tests):
+            print(f"UT: {Path(exe).stem}", flush=True)
+            raw = work / f"{index}.profraw"
+            # 文件夹具必须位于 Git 工作树外，否则产品的仓库保护会拒绝整理和解压。
+            with tempfile.TemporaryDirectory(prefix="jch-ut-") as location:
+                sandbox = Path(location)
+                env = test_environment(sandbox, raw)
+                # 环境变量和 tracing 调用点缓存是进程全局的。用例间串行，保留用例内部并发。
+                result = subprocess.run(
+                    [exe, "--quiet", "--include-ignored", "--test-threads=1"], cwd=sandbox, env=env, check=False
+                )
+            if result.returncode or not raw.is_file() or not raw.stat().st_size:
+                print(f"UT 失败或未产出计数：{exe} ({result.returncode})", file=sys.stderr)
+                success = False
+        if not success:
+            print("本轮 UT 未全部通过，覆盖率未验收。", file=sys.stderr)
+            return 1
+        profile = work / "ut.profdata"
+        _ = subprocess.run(
+            [tools / "llvm-profdata.exe", "merge", "-sparse", *work.glob("*.profraw"), "-o", profile], check=True
+        )
+        return int(not report(meta["packages"], product, export(tools, tests, profile), directory))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"UT 未通过：{error}")

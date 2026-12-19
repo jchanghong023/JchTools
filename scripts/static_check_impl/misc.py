@@ -1,19 +1,11 @@
-"""static_check 杂项检查：rc 优先级、验收口径、范围交付、需求登记与管道命令同步（自 static_check.py 原样搬移）."""
+"""static_check 杂项检查：rc 优先级、范围交付、需求登记与管道命令同步（自 static_check.py 原样搬移）."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from scripts.static_check_impl.common import ROOT, read_text
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
-
-# 测试发现函数定义在入口 static_check.py（AST 回归按入口命名空间覆盖 ROOT），
-# 由入口在导入后注入本属性。
-collect_tests: Callable[[], list[dict[str, object]]]
 
 
 def build_rc_prefers_windows_kits() -> str:
@@ -32,16 +24,6 @@ def build_rc_prefers_windows_kits() -> str:
     return "rc.exe 优先从 Windows SDK 解析，PATH 仅作回退。"
 
 
-def acceptance_respects_cargo_target_dir() -> str:
-    # acceptance.ps1 的 gui-smoke exe 路径必须与 package-windows.ps1 同口径尊重
-    # CARGO_TARGET_DIR：否则自定义 target 目录的机器会误报验证失败，或冒烟陈旧 exe。
-    text = read_text(ROOT / "scripts" / "acceptance.ps1")
-    if "CARGO_TARGET_DIR" not in text:
-        detail = "acceptance.ps1 的 gui-smoke 必须尊重 CARGO_TARGET_DIR（与 package-windows.ps1 同口径）"
-        raise AssertionError(detail)
-    return "acceptance.ps1 的 gui-smoke 尊重 CARGO_TARGET_DIR。"
-
-
 def scope_and_delivery() -> str:
     required = [
         "README.md",
@@ -50,9 +32,6 @@ def scope_and_delivery() -> str:
         "openspec/config.yaml",
         "scripts/package-windows.ps1",
         "scripts/fetch-7zip.ps1",
-        "scripts/test-baseline.json",
-        "tests/core.rs",
-        "tests/archive.rs",
         ".github/workflows/check.yml",
     ]
     if not all((ROOT / p).is_file() for p in required):
@@ -63,11 +42,7 @@ def scope_and_delivery() -> str:
         text = read_text(path)
         if "todo!(" in text or "unimplemented!(" in text:
             raise AssertionError(str(path))
-    tests = len(collect_tests())  # noqa: F821  # 定义在入口 static_check.py，由入口导入后注入本模块属性。
-    return (
-        f"{tests} Rust test functions supplied, NOT executed; no todo!/unimplemented! in Rust implementation; "
-        "no prebuilt executable asserted."
-    )
+    return "no todo!/unimplemented! in Rust implementation; no prebuilt executable asserted."
 
 
 _REQUIREMENT_DOCS = [

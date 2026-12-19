@@ -27,7 +27,7 @@ from scripts.static_check_impl.common import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
 
 # 清单来源函数定义在入口 static_check.py，由入口在导入后注入本属性。
@@ -197,6 +197,30 @@ def _statement_params(raw: str) -> int:
     return params
 
 
+def _history_schema(fixture: Path) -> sqlite3.Connection:
+    # WF-03：使用单测中的合成表，不打开本机历史库。
+    ddl = re.search(r"\bCREATE TABLE RecordTab\s*\([^;]+\);", read_text(fixture))
+    if ddl is None:
+        detail = f"{fixture.relative_to(ROOT)}: 找不到 RecordTab 的合成表结构"
+        raise AssertionError(detail)
+    db = sqlite3.connect(":memory:")
+    _ = db.executescript(ddl.group())
+    return db
+
+
+def _statements(source: str, file_columns: str) -> Iterator[tuple[int, str]]:
+    for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', source):
+        raw = match.group(1)
+        if not re.match(r"^(SELECT|UPDATE|INSERT|DELETE)\b", raw):
+            continue
+        raw = raw.replace("{FILE_COLUMNS}", file_columns)
+        raw = raw.replace("{key_expr}", "name")
+        raw = raw.replace("{filter}", "active=1 AND name=?1 AND size=?2")
+        if "{" in raw or "}" in raw or ";" in raw:
+            continue
+        yield match.start(), raw.replace('\\"', '"')
+
+
 def sql_syntax() -> str:
     conn = sqlite3.connect(":memory:")
     _ = conn.executescript(read_text(ROOT / "crates/file-core/src/schema.sql"))
@@ -227,17 +251,8 @@ def sql_syntax() -> str:
     # WF-03：WeLink 是外部数据库；用现有的合成夹具校验，不打开本机历史库。
     welink_src = ROOT / "crates/welink-forwarding/src"
     history_path = welink_src / "history.rs"
-    database_path = welink_src / "realtest/database.rs"
-    history_db = sqlite3.connect(":memory:")
-    marker_db = sqlite3.connect(":memory:")
-    for path, table, fixture_db in (
-        (history_path, "RecordTab", history_db),
-        (database_path, "marker", marker_db),
-    ):
-        ddl = re.search(rf"\bCREATE TABLE {table}\s*\([^;]+\);", read_text(path))
-        if ddl is None:
-            raise AssertionError(f"{path.relative_to(ROOT)}: 找不到 {table} 的合成表结构")
-        _ = fixture_db.executescript(ddl.group())
+    fixture = welink_src / "history/tests.rs"
+    history_db = _history_schema(fixture)
     _ = conn.executescript("""CREATE TEMP TABLE duplicate_order(seq INTEGER,id INTEGER);
         CREATE TEMP TABLE empty_order(seq INTEGER,rel TEXT);
         CREATE TEMP TABLE empty_will(rel TEXT PRIMARY KEY);
@@ -267,31 +282,21 @@ def sql_syntax() -> str:
                 if path.relative_to(sharing).parts[0] in {"ledger.rs", "ledger", "allowlist.rs", "allowlist", "http.rs"}
                 else settings
             )
-        elif path in (history_path, database_path):
+        elif path in (history_path, fixture):
             database = history_db
         source = read_text(path)
-        for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', source):
-            raw = match.group(1)
-            if not re.match(r"^(SELECT|UPDATE|INSERT|DELETE)\b", raw):
-                continue
-            raw = raw.replace("{FILE_COLUMNS}", file_columns)
-            raw = raw.replace("{key_expr}", "name")
-            raw = raw.replace("{filter}", "active=1 AND name=?1 AND size=?2")
-            if "{" in raw or "}" in raw or ";" in raw:
-                continue
-            raw = raw.replace('\\"', '"')
+        for offset, raw in _statements(source, file_columns):
             params = _statement_params(raw)
             target = database
             # 同一文件里的测试可能使用另一份数据库夹具。
             if path == service and re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+allowed_accounts\b", raw):
                 target = ledger
-            elif path == database_path and re.search(r"\b(?:FROM|UPDATE)\s+marker\b", raw):
-                target = marker_db
             try:
                 _ = target.execute("EXPLAIN " + raw, [None] * params)
             except sqlite3.Error as exc:
-                line = source.count("\n", 0, match.start()) + 1
-                raise AssertionError(f"{path.relative_to(ROOT)}:{line}: {exc}") from exc
+                line = source.count("\n", 0, offset) + 1
+                detail = f"{path.relative_to(ROOT)}:{line}: {exc}"
+                raise AssertionError(detail) from exc
             statements.add(raw)
     _ = migration.executescript(read_text(ledger_dir / "migrate.sql"))
     return (

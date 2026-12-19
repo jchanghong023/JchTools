@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -63,6 +64,47 @@ def is_obj_list(value: object) -> TypeIs[list[object]]:
 
 def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+# Rust 源里的注释与字符串/字符字面量（源码检查定位时先抹除干扰；保持等长以便位置对齐）。
+# 近似实现：不处理嵌套块注释；原始字符串按开头 # 数量匹配结束分隔符。
+_RUST_TRIVIA_ALTS = (
+    r"//[^\n]*",
+    r"/\*.*?\*/",
+    r'b?r(?P<raw_hashes>#{0,})".*?"(?P=raw_hashes)',
+    r'b?"(?:\\.|[^"\\\n])*"',
+    r"b?'(?:\\.|[^'\\\n])'",
+)
+_RUST_TRIVIA = re.compile("|".join(_RUST_TRIVIA_ALTS), re.DOTALL)
+
+
+def mask_rust_comments(text: str) -> str:
+    """等长抹除 Rust 注释（含嵌套块），保留字面量及换行，供源码结构检查定位."""
+    parts: list[str] = []
+    cursor = search_at = 0
+    while match := _RUST_TRIVIA.search(text, search_at):
+        start, end = match.span()
+        if not match.group().startswith(("//", "/*")):
+            search_at = end
+            continue
+        if text.startswith("/*", start):
+            depth, end = 1, start + 2
+            while depth:
+                opening, closing = text.find("/*", end), text.find("*/", end)
+                if closing == -1:
+                    end = len(text)
+                    break
+                if opening != -1 and opening < closing:
+                    depth += 1
+                    end = opening + 2
+                else:
+                    depth -= 1
+                    end = closing + 2
+        parts.append(text[cursor:start])
+        parts.append(re.sub(r"[^\n]", " ", text[start:end]))
+        cursor = search_at = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 checks: list[dict[str, object]] = []
