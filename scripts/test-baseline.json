@@ -545,21 +545,21 @@
       "name": "model",
       "ignored": false,
       "cfg": null,
-      "body": "102b419464fa259a"
+      "body": "53901129d49c1a1d"
     },
     {
       "file": "crates/codeagent/src/sharing/gateway/realtest.rs",
       "name": "sharing",
       "ignored": false,
       "cfg": null,
-      "body": "912373baa83d5ca5"
+      "body": "329caaf2c3b9bfb8"
     },
     {
       "file": "crates/codeagent/src/sharing/gateway/realtest.rs",
       "name": "token",
       "ignored": false,
       "cfg": null,
-      "body": "db2d9393c87eca70"
+      "body": "e80f77652f8940ee"
     },
     {
       "file": "crates/codeagent/src/sharing/gateway/tests.rs",
@@ -1231,7 +1231,7 @@
       "name": "p2p",
       "ignored": false,
       "cfg": null,
-      "body": "7cbb519ee2f5da4a"
+      "body": "6208456f5e3af0e6"
     },
     {
       "file": "crates/cross-clipboard/src/transport/tests.rs",
@@ -2592,18 +2592,25 @@
       "body": "7898c8eadb534c9d"
     },
     {
+      "file": "crates/foundation/src/realtest_batch.rs",
+      "name": "run_all",
+      "ignored": false,
+      "cfg": null,
+      "body": "1e822b762d8886c9"
+    },
+    {
       "file": "crates/foundation/src/realtest_permissions.rs",
       "name": "cannot_reuse_a_grant_for_another_write_or_a_batch",
       "ignored": false,
       "cfg": null,
-      "body": "93c81faa83e3a39b"
+      "body": "f0e07db584f20cc6"
     },
     {
       "file": "crates/foundation/src/realtest_permissions.rs",
       "name": "sharing_requires_its_own_model_grant",
       "ignored": false,
       "cfg": null,
-      "body": "ef5db6fa79d01995"
+      "body": "970d366d8fc906bf"
     },
     {
       "file": "crates/foundation/src/system_proxy.rs",
@@ -2778,7 +2785,7 @@
       "name": "git",
       "ignored": false,
       "cfg": null,
-      "body": "abd78838edd3ff22"
+      "body": "94af7241fc38ac97"
     },
     {
       "file": "crates/gui/src/gui/codeagent_sharing/reports.rs",
@@ -5900,7 +5907,7 @@
       "name": "database",
       "ignored": false,
       "cfg": null,
-      "body": "90cc40fd38cc78d4"
+      "body": "aea76c1b1b8cb772"
     },
     {
       "file": "crates/welink-forwarding/src/realtest.rs",
@@ -5914,14 +5921,14 @@
       "name": "checks_complete_structure_and_latest_name_for_exact_group",
       "ignored": false,
       "cfg": null,
-      "body": "f7b4342a445ce873"
+      "body": "e9df03b42a70058e"
     },
     {
       "file": "crates/welink-forwarding/src/realtest/database.rs",
       "name": "rejects_redirected_paths_and_malformed_identifiers",
       "ignored": false,
       "cfg": null,
-      "body": "d9d1ae1260434153"
+      "body": "b82168525d03cff3"
     },
     {
       "file": "crates/welink-forwarding/src/realtest/database.rs",

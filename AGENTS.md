@@ -62,7 +62,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 
 ### 独立真实环境验收（P-19 至 P-22）
 
-`realtest` 是单独启用的原生 Rust 单元测试，不属于三级门、CI、发布或定时任务。使用 `cargo test -p <包> --lib --features realtest realtest::<项目> -- --nocapture --test-threads=1`，仅当次明确授权后按 README 选择单项执行，真实模型另行授权。命令参数、环境变量和过往同意不能代替当次许可。禁止测试私聊或用生产消息作载荷。普通 Git 只用 cppcode.git 的 test，跨机剪贴板只用经核定的私有 p2p 的 jch-clipboard。不可确认安全则不执行，未确认写入禁止重试。不得把真实测试特性引入生产构建或替换已有测试。
+`realtest` 是单独启用的原生 Rust 单元测试，不属于三级门、CI、发布或定时任务。用户主动执行 `cargo realtest` 即授权 README 列出的本轮操作（含真实模型和写入）；代理不得因实现、编译或过往许可代为实跑。自动发现真实配置，不要求测试变量或逐项确认。禁止测试私聊或用生产消息作载荷。普通 Git 只用 cppcode.git 的 test，跨机剪贴板只用经核定的私有 p2p 的 jch-clipboard。不可确认安全则跳过并报告未验证，未确认写入禁止重试。不得把真实测试特性引入生产构建或替换已有测试。
 
 ### 3.5 缓存与性能
 
