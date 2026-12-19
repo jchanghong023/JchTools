@@ -2,7 +2,25 @@ import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
 import { Label, Muted, Surface, Dot, AppButton } from "../widgets.slint";
 
-export component SystemPressurePage inherits ScrollView {
+component PressureDetailRow inherits HorizontalLayout {
+    in property <string> title;
+    padding: Design.space-md;
+    padding-left: Design.space-lg;
+    padding-right: Design.space-lg;
+    spacing: Design.space-lg;
+    cross-axis-alignment: start;
+    vertical-stretch: 0;
+
+    Label {
+        text: root.title;
+        width: 80px;
+        font-size: Design.section-size;
+        font-weight: 600;
+    }
+    @children
+}
+
+export component SystemPressurePage inherits Rectangle {
     in property <int> confirm-kind;
     in property <bool> system-pressure-running;
     in property <bool> system-pressure-pending;
@@ -12,9 +30,16 @@ export component SystemPressurePage inherits ScrollView {
     callback system-pressure-start();
     callback system-pressure-stop();
 
-    content-width: root.visible-width;
-    VerticalLayout { width: min(root.visible-width, 900px); padding-right: 12px; padding-bottom: 8px; spacing: 12px;
-        HorizontalLayout { spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+    VerticalLayout {
+        x: 0px;
+        max-width: 900px;
+        padding-right: Design.space-md;
+        spacing: Design.space-md;
+
+        HorizontalLayout {
+            spacing: Design.space-sm;
+            cross-axis-alignment: center;
+            vertical-stretch: 0;
             Dot {
                 tone: root.system-pressure-pending ? Design.warning
                     : root.system-pressure-error != "" ? Design.danger
@@ -22,7 +47,8 @@ export component SystemPressurePage inherits ScrollView {
             }
             system-pressure-status-label := Label {
                 text: (root.system-pressure-pending ? "正在处理… · " : "") + root.system-pressure-status;
-                wrap: word-wrap;
+                min-width: 0px;
+                overflow: elide;
                 font-size: Design.section-size;
                 font-weight: 600;
                 horizontal-stretch: 1;
@@ -39,42 +65,82 @@ export component SystemPressurePage inherits ScrollView {
                 clicked => { root.system-pressure-stop(); }
             }
         }
-        if root.system-pressure-error != "": system-pressure-error-label := Label {
-            text: root.system-pressure-error;
-            color: Design.danger-ink;
-            wrap: char-wrap;
-            vertical-stretch: 0;
-        }
-        Surface {
-            vertical-stretch: 0;
-            VerticalLayout {
-                HorizontalLayout { padding: 16px; spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "输出文件"; width: 88px; font-size: Design.section-size; font-weight: 600; }
-                    VerticalLayout { horizontal-stretch: 1; spacing: 4px;
-                        system-pressure-path-label := Label { text: root.system-pressure-path; wrap: char-wrap; vertical-stretch: 0; }
-                        Muted { text: "同一个 CSV 文件循环更新，只保留最近 20 分钟的数据。不足 20 分钟也可查看已有记录，停止后文件仍保留。"; vertical-stretch: 0; }
-                    }
-                }
-                Rectangle { height: 1px; background: Design.line-soft; }
-                HorizontalLayout { padding: 16px; spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "记录内容"; width: 88px; font-size: Design.section-size; font-weight: 600; }
-                    Label {
-                        text: "每 2 秒记录一次 CPU 使用率、物理内存使用率，以及每块物理磁盘的活动时间、读取速度和写入速度。";
-                        wrap: word-wrap;
-                        horizontal-stretch: 1;
-                    }
-                }
-                Rectangle { height: 1px; background: Design.line-soft; }
-                HorizontalLayout { padding: 16px; spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "后台记录"; width: 88px; font-size: Design.section-size; font-weight: 600; }
-                    Label {
-                        text: "关闭窗口后仍会继续记录。要停止记录，请重新打开秒启工具箱，点击「停止记录」。重启电脑后需手动开始。";
-                        wrap: word-wrap;
-                        horizontal-stretch: 1;
+        if root.system-pressure-error != "": Surface {
+            height: min(144px, error-content.preferred-height);
+            background: Design.danger-bg;
+            border-color: Design.danger-line;
+
+            error-scroll := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+
+                error-content := VerticalLayout {
+                    width: error-scroll.visible-width;
+                    padding: Design.space-md;
+                    padding-left: Design.space-lg;
+                    padding-right: Design.space-lg;
+                    alignment: start;
+
+                    system-pressure-error-label := Label {
+                        text: root.system-pressure-error;
+                        color: Design.danger-ink;
+                        min-width: 0px;
+                        wrap: char-wrap;
                     }
                 }
             }
         }
-        Rectangle { vertical-stretch: 1; }
+
+        details := ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                width: details.visible-width;
+                padding-bottom: Design.space-sm;
+                alignment: start;
+
+                Surface {
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        PressureDetailRow {
+                            title: "输出文件";
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: Design.space-xs;
+                                system-pressure-path-label := Label {
+                                    text: root.system-pressure-path == "" ? "尚未取得输出路径" : root.system-pressure-path;
+                                    color: root.system-pressure-path == "" ? Design.text-muted : Design.text;
+                                    min-width: 0px;
+                                    wrap: char-wrap;
+                                }
+                                Muted {
+                                    text: "同一个 CSV 文件循环更新，只保留最近 20 分钟的数据。不足 20 分钟也可查看已有记录，停止后文件仍保留。";
+                                }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Design.line-soft; }
+                        PressureDetailRow {
+                            title: "记录内容";
+                            Label {
+                                text: "每 2 秒记录一次 CPU 使用率、物理内存使用率，以及每块物理磁盘的活动时间、读取速度和写入速度。";
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        Rectangle { height: 1px; background: Design.line-soft; }
+                        PressureDetailRow {
+                            title: "后台记录";
+                            Label {
+                                text: "关闭窗口后仍会继续记录。要停止记录，请重新打开秒启工具箱，点击「停止记录」。重启电脑后需手动开始。";
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

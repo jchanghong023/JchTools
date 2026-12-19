@@ -1,6 +1,6 @@
 import { Design } from "../theme.slint";
-import { AppButton, Label, Muted, ProgressBar, Surface } from "../widgets.slint";
-import { ComboBox } from "std-widgets.slint";
+import { AppButton, CardContent, Label, Muted, ProgressBar, Surface } from "../widgets.slint";
+import { ComboBox, ScrollView } from "std-widgets.slint";
 
 export struct UpdateView {
     message: string,
@@ -8,6 +8,27 @@ export struct UpdateView {
     progress: float,
     working: bool,
     failed: bool,
+}
+
+component UpdateDetail inherits ScrollView {
+    in property <string> text;
+    in property <brush> tone: Design.text-muted;
+
+    min-width: 0px;
+    horizontal-stretch: 1;
+    height: min(120px, detail.preferred-height);
+    content-width: self.visible-width;
+    content-height: detail.height;
+
+    detail := Muted {
+        x: 0px;
+        y: 0px;
+        width: root.visible-width;
+        height: self.preferred-height;
+        text: root.text;
+        color: root.tone;
+        wrap: char-wrap;
+    }
 }
 
 export component AboutPage inherits VerticalLayout {
@@ -28,7 +49,7 @@ export component AboutPage inherits VerticalLayout {
 
     vertical-stretch: 1;
     alignment: start;
-    spacing: 12px;
+    spacing: Design.space-md;
     Label {
         text: "本项目的目标是以最少的资源占用，实现最快的启动速度。";
         wrap: word-wrap;
@@ -36,22 +57,20 @@ export component AboutPage inherits VerticalLayout {
     }
     Surface {
         vertical-stretch: 0;
-        VerticalLayout {
-            padding: 16px;
-            spacing: 10px;
+        CardContent {
             HorizontalLayout {
-                spacing: 16px;
-                cross-axis-alignment: center;
+                spacing: Design.space-lg;
+                cross-axis-alignment: start;
                 VerticalLayout {
-                    spacing: 4px;
+                    spacing: Design.space-xs;
                     horizontal-stretch: 1;
                     Label { text: "应用更新"; font-size: Design.section-size; font-weight: 600; }
-                    Muted {
+                    UpdateDetail {
                         text: root.update-handoff ? "正在验证安装包并准备打开安装器…"
                             : root.update-view.working ? root.update-view.message
                             : root.update-check-pending ? "正在检查正式版更新…"
                             : root.update-view.message;
-                        color: root.update-view.failed && !root.update-check-pending && !root.update-handoff
+                        tone: root.update-view.failed && !root.update-check-pending && !root.update-handoff
                             ? Design.danger-ink : Design.text-muted;
                     }
                 }
@@ -73,17 +92,19 @@ export component AboutPage inherits VerticalLayout {
             if !root.update-handoff && root.update-view.progress >= 0: ProgressBar {
                 progress: root.update-view.progress;
             }
-            if root.update-error != "": Muted {
+            if root.update-error != "": UpdateDetail {
                 text: root.update-error;
-                color: Design.danger-ink;
+                tone: Design.danger-ink;
             }
         }
     }
     Surface {
         vertical-stretch: 0;
         HorizontalLayout {
-            padding: 16px;
-            spacing: 16px;
+            padding: Design.space-md;
+            padding-left: Design.space-lg;
+            padding-right: Design.space-lg;
+            spacing: Design.space-lg;
             cross-axis-alignment: center;
             Label {
                 text: "外观";
@@ -94,6 +115,7 @@ export component AboutPage inherits VerticalLayout {
             ComboBox {
                 accessible-label: "外观";
                 width: 156px;
+                height: Design.control-height;
                 model: ["跟随系统", "浅色", "深色"];
                 current-index: root.theme;
                 enabled: root.confirm-kind == 0;

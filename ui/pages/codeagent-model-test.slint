@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, Field, HintTip, Label, Muted, Surface } from "../widgets.slint";
+import { AppButton, CardContent, Field, HintTip, Label, Muted, Surface } from "../widgets.slint";
 import { CodeAgentSharing as S, StateLabel } from "./codeagent-sharing.slint";
 
 component Metric inherits VerticalLayout {
@@ -40,14 +40,16 @@ component StreamText inherits Rectangle {
 
 export component ModelTestPanel inherits Surface {
     in property <int> confirm-kind;
-    VerticalLayout {
-        padding: 12px; spacing: 8px;
+    in property <bool> compact;
+    property <length> inset: root.compact ? Design.space-md : Design.space-lg;
+    CardContent {
+        padding-left: root.inset; padding-right: root.inset;
         HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
             Label { text: "并行请求数"; }
             Field { text <=> S.trial-parallel; width: 64px; height: 32px; placeholder-text: "1–32";
                 accessible-label: "并行请求数"; enabled: root.confirm-kind == 0 && !S.trial-active; }
             Label { text: "账号"; }
-            Field { text <=> S.trial-account; height: 32px; horizontal-stretch: 1; placeholder-text: "输入白名单中的公司账号";
+            Field { text <=> S.trial-account; height: 32px; horizontal-stretch: 1; min-width: 0px; placeholder-text: "输入白名单中的公司账号";
                 accessible-label: "测试账号"; enabled: root.confirm-kind == 0 && !S.trial-active; }
             AppButton { text: "开始"; primary: true; icon: 10; small: true; height: 32px;
                 enabled: root.confirm-kind == 0 && S.ready && !S.busy && !S.trial-active;
@@ -59,8 +61,15 @@ export component ModelTestPanel inherits Surface {
         Muted { text: "使用模型共享中选定的模型，持续消耗共享额度。切换页签后继续运行，关闭窗口自动停止。"; }
         if S.trial-error != "": Rectangle {
             background: Design.danger-bg; border-radius: Design.control-radius;
-            VerticalLayout { padding: 8px;
-                Label { text: S.trial-error; color: Design.danger-ink; wrap: word-wrap; }
+            VerticalLayout { padding: Design.space-sm;
+                error-view := ScrollView {
+                    height: min(96px, error-text.preferred-height);
+                    content-width: self.visible-width; content-height: error-text.height;
+                    error-text := Label {
+                        x: 0px; y: 0px; width: error-view.visible-width; height: self.preferred-height;
+                        text: S.trial-error; color: Design.danger-ink; wrap: char-wrap;
+                    }
+                }
             }
         }
         Rectangle { height: 1px; background: Design.line-soft; }
@@ -100,9 +109,9 @@ export component ModelTestPanel inherits Surface {
             vertical-stretch: 1; horizontal-alignment: center; vertical-alignment: center;
         }
         if S.trial-lines.length > 0: ListView {
-            vertical-stretch: 1; content-width: self.visible-width;
+            vertical-stretch: 1; min-height: 84px; content-width: self.visible-width;
             for line in S.trial-lines: Rectangle {
-                width: parent.width; height: 28px;
+                height: 28px;
                 HorizontalLayout { padding-left: 8px; padding-right: 8px; cross-axis-alignment: center;
                     Label { text: line; min-width: 0px; overflow: elide;
                         accessible-role: text; accessible-label: line; }

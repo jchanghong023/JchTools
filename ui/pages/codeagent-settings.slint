@@ -1,17 +1,16 @@
-import { LineEdit } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, Field, Label, Muted, Pill, Surface } from "../widgets.slint";
+import { AppButton, CardContent, Field, Label, Muted, Surface } from "../widgets.slint";
 import { CodeAgentSharing as Sharing, StateLabel } from "./codeagent-sharing.slint";
 
-component ModelAction inherits Pill {
-    in property <bool> destructive;
-    foreground: root.destructive ? Design.danger-ink : Design.accent-ink;
+component ModelAction inherits AppButton {
+    small: true;
+    subtle: true;
+    inset: Design.space-xs;
 }
 
-component ModelField inherits LineEdit {
+component ModelField inherits Field {
     min-width: 0px;
-    height: 32px;
-    font-size: Design.body-size;
+    height: Design.compact-control-height;
     horizontal-stretch: 1;
 }
 
@@ -20,36 +19,36 @@ export component SettingsPanel inherits VerticalLayout {
     property <bool> editable: Sharing.ready && !Sharing.busy;
     property <bool> limits-feedback <=> Sharing.limits-feedback;
     in property <bool> compact;
-    property <length> inset: root.compact ? 12px : 16px;
-    spacing: 12px; vertical-stretch: 0;
+    property <length> inset: root.compact ? Design.space-md : Design.space-lg;
+    spacing: Design.space-md; vertical-stretch: 0;
 
     Surface { vertical-stretch: 0;
-        VerticalLayout { padding: root.inset; spacing: 8px;
+        CardContent { padding-left: root.inset; padding-right: root.inset;
             Label { text: "共享限制"; font-size: Design.section-size; font-weight: 600; }
             HorizontalLayout { spacing: 16px; cross-axis-alignment: start;
-                VerticalLayout { spacing: 4px; horizontal-stretch: 1; preferred-width: 0px;
+                VerticalLayout { spacing: Design.space-xs; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
                     Label { text: "最大共享并发数"; }
                     Field {
-                        height: 32px; text <=> Sharing.capacity; enabled: root.confirm-kind == 0 && root.editable;
+                        height: Design.compact-control-height; text <=> Sharing.capacity; enabled: root.confirm-kind == 0 && root.editable;
                         accessible-label: "最大共享并发数"; right-align: true;
                     }
                 }
-                VerticalLayout { spacing: 4px; horizontal-stretch: 1; preferred-width: 0px;
+                VerticalLayout { spacing: Design.space-xs; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
                     Label { text: "每日共享 Token 上限"; }
                     Field {
-                        height: 32px; text <=> Sharing.limit; placeholder-text: "留空即不限额";
+                        height: Design.compact-control-height; text <=> Sharing.limit; placeholder-text: "留空即不限额";
                         enabled: root.confirm-kind == 0 && root.editable; accessible-label: "每日共享 Token 上限";
                     }
                 }
             }
             HorizontalLayout { spacing: 12px; cross-axis-alignment: start;
                 VerticalLayout { spacing: 4px; horizontal-stretch: 1; min-width: 0px;
-                    if root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; }
+                    if root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; }
                     Muted { text: "共享并发默认 3，可调低以预留直连并发。"; }
                     if Sharing.limit != "": Muted { text: "在途请求可能使当日用量超过上限。"; }
                 }
                 AppButton {
-                    text: "保存限制"; primary: true; small: true; height: 32px; inset: 12px; enabled: root.confirm-kind == 0 && root.editable;
+                    text: "保存限制"; primary: true; small: true; inset: Design.space-md; enabled: root.confirm-kind == 0 && root.editable;
                     clicked => { root.limits-feedback = true; Sharing.save-limits(); }
                 }
             }
@@ -57,12 +56,12 @@ export component SettingsPanel inherits VerticalLayout {
     }
 
     Surface { vertical-stretch: 0;
-        VerticalLayout { padding: root.inset; spacing: 8px;
+        CardContent { padding-left: root.inset; padding-right: root.inset;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 Label { text: Sharing.is-center ? "模型管理" : "模型目录";
                     font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1;
                     accessible-role: text; accessible-label: self.text; }
-                if Sharing.is-center: AppButton { text: "恢复默认列表"; small: true; height: 32px; enabled: root.confirm-kind == 0 && root.editable;
+                if Sharing.is-center: AppButton { text: "恢复默认列表"; small: true; enabled: root.confirm-kind == 0 && root.editable;
                     clicked => { root.limits-feedback = false; Sharing.restore-models(); }
                 }
             }
@@ -77,14 +76,14 @@ export component SettingsPanel inherits VerticalLayout {
                 ModelField {
                     text <=> Sharing.new-model; placeholder-text: "输入完整模型 ID"; enabled: root.confirm-kind == 0 && root.editable;
                     accessible-label: "新模型名称";
-                    accepted(_value) => { if (root.confirm-kind == 0 && root.editable) { root.limits-feedback = false; Sharing.add-model(); } }
+                    accepted => { if (root.confirm-kind == 0 && root.editable) { root.limits-feedback = false; Sharing.add-model(); } }
                 }
                 AppButton {
-                    text: "添加"; icon: 19; small: true; height: 32px; inset: 8px; enabled: root.confirm-kind == 0 && root.editable;
+                    text: "添加"; icon: 19; small: true; inset: Design.space-sm; enabled: root.confirm-kind == 0 && root.editable;
                     clicked => { root.limits-feedback = false; Sharing.add-model(); }
                 }
             }
-            if !root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; }
+            if !root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; }
             if Sharing.models.length > 0: VerticalLayout {
                 Rectangle { height: 32px; background: Design.inset; border-radius: Design.control-radius;
                     HorizontalLayout { padding-left: 8px; padding-right: 8px; cross-axis-alignment: center;
@@ -99,14 +98,14 @@ export component SettingsPanel inherits VerticalLayout {
                             text <=> Sharing.edit-model; enabled: root.confirm-kind == 0 && root.editable;
                             accessible-label: "修改模型名称";
                             init => { if (root.confirm-kind == 0 && root.editable) { self.focus(); } }
-                            accepted(_value) => { if (root.confirm-kind == 0 && root.editable) { root.limits-feedback = false; Sharing.rename-model(); } }
+                            accepted => { if (root.confirm-kind == 0 && root.editable) { root.limits-feedback = false; Sharing.rename-model(); } }
                         }
                         if Sharing.is-center && Sharing.edit-index == index: AppButton {
-                            text: "保存"; small: true; primary: true; height: 32px; enabled: root.confirm-kind == 0 && root.editable;
+                            text: "保存"; small: true; primary: true; enabled: root.confirm-kind == 0 && root.editable;
                             clicked => { root.limits-feedback = false; Sharing.rename-model(); }
                         }
                         if Sharing.is-center && Sharing.edit-index == index: AppButton {
-                            text: "取消"; small: true; height: 32px; enabled: root.confirm-kind == 0 && root.editable;
+                            text: "取消"; small: true; enabled: root.confirm-kind == 0 && root.editable;
                             clicked => { Sharing.edit-selected(-1); }
                         }
                         if !Sharing.is-center || Sharing.edit-index != index: Label {

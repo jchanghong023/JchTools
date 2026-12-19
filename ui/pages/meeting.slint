@@ -1,5 +1,5 @@
-import { ScrollView, TextEdit, ComboBox, DatePickerPopup, TimePickerPopup, LineEdit } from "std-widgets.slint";
-import { Label, Muted, Surface, AppButton, Check, Field, Ico } from "../widgets.slint";
+import { ScrollView, TextEdit, ComboBox, DatePickerPopup, TimePickerPopup } from "std-widgets.slint";
+import { Label, Muted, Surface, CardContent, AppButton, Check, Field, SettingHeader } from "../widgets.slint";
 import { Design } from "../theme.slint";
 
 export struct MeetingRoom { key: string, name: string, capacity: string, advance: string, duration: string, chosen: bool }
@@ -50,11 +50,10 @@ export component W3Settings inherits Surface {
     private property <bool> reveal;
     private property <bool> ready: Meeting.loaded && !Meeting.saving && !Meeting.pending;
     vertical-stretch: 0;
-    VerticalLayout { padding: 16px; spacing: 12px;
-        HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
-            Ico { kind: 21; width: 20px; height: 20px; }
-            Label { text: "W3 账号"; font-size: Design.section-size; font-weight: 600; }
-            Muted { text: Meeting.saved == "" ? "未配置" : "已保存 · " + Meeting.saved; min-width: 0px; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+    CardContent {
+        SettingHeader {
+            icon: 21; title: "W3 账号";
+            detail: Meeting.saved == "" ? "未配置" : "已保存 · " + Meeting.saved;
             AppButton { text: Meeting.testing ? "验证中…" : "测试登录"; small: true; subtle: true; enabled: root.confirm-kind == 0 && root.ready && !Meeting.testing; clicked => { Meeting.action("test"); } }
             AppButton { text: "清除"; small: true; subtle: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = false; Meeting.action("clear"); } }
         }
@@ -62,9 +61,9 @@ export component W3Settings inherits Surface {
             Label { text: "账号"; }
             Field { accessible-label: "W3 账号"; placeholder-text: "输入账号"; enabled: root.confirm-kind == 0 && root.ready; horizontal-stretch: 1; text <=> Meeting.account; edited(_) => { Meeting.action("credentials"); } }
             Label { text: "密码"; }
-            LineEdit { accessible-label: "W3 密码"; enabled: root.confirm-kind == 0 && root.ready; horizontal-stretch: 1; text <=> Meeting.password;
+            Field { accessible-label: "W3 密码"; enabled: root.confirm-kind == 0 && root.ready; horizontal-stretch: 1; text <=> Meeting.password;
                 placeholder-text: Meeting.saved != "" ? "已保存，修改时输入" : "输入密码";
-                input-type: root.reveal ? InputType.text : InputType.password;
+                password: !root.reveal;
                 edited(_) => { Meeting.action("credentials"); }
             }
             AppButton { text: root.reveal ? "隐藏" : "显示"; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = !root.reveal; } }
@@ -80,9 +79,10 @@ component ClockField inherits HorizontalLayout {
     in property <bool> allowed;
     in-out property <string> value;
     in property <string> caption;
-    spacing: 8px;
+    spacing: Design.space-xs;
     cross-axis-alignment: center;
-    Field { text <=> root.value; accessible-label: root.caption; enabled: root.confirm-kind == 0 && root.allowed; horizontal-stretch: 1; placeholder-text: "HH:mm"; }
+    horizontal-stretch: 0;
+    Field { text <=> root.value; accessible-label: root.caption; enabled: root.confirm-kind == 0 && root.allowed; width: 88px; placeholder-text: "HH:mm"; }
     AppButton { text: "选择"; accessible-label: "选择" + root.caption; enabled: root.confirm-kind == 0 && root.allowed; clicked => { clock.show(); }
         clock := TimePickerPopup {
             title: root.caption; use-24-hour-format: true;
@@ -99,47 +99,51 @@ export component MeetingPage inherits ScrollView {
     private property <bool> editable: root.ready && !Meeting.active;
     private property <bool> needs-account: Meeting.loaded && Meeting.saved == "";
     content-width: root.visible-width;
-    VerticalLayout { width: min(root.visible-width, 980px); padding-right: 12px; padding-bottom: 8px; spacing: 12px;
-        HorizontalLayout { vertical-stretch: 0; cross-axis-alignment: center; spacing: 8px;
+    VerticalLayout { width: min(root.visible-width, 980px); padding-right: Design.space-md; padding-bottom: Design.space-sm; spacing: Design.space-md;
+        HorizontalLayout { vertical-stretch: 0; cross-axis-alignment: center; spacing: Design.space-sm;
             Label { text: "预约信息"; font-size: Design.section-size; font-weight: 600; }
-            Muted { text: "北京时间"; horizontal-stretch: 1; }
+            Muted { text: "北京时间"; wrap: no-wrap; }
+            Rectangle { horizontal-stretch: 1; }
             Muted {
                 text: root.needs-account ? "W3 账号未配置" : Meeting.saved;
                 color: root.needs-account ? Design.warning-ink : Design.text-muted;
-                wrap: no-wrap; overflow: elide;
+                min-width: 0px; wrap: no-wrap; overflow: elide;
             }
             AppButton { text: "账号设置"; primary: root.needs-account;
                 enabled: root.confirm-kind == 0; clicked => { root.settings(); } }
         }
         Surface { vertical-stretch: 0;
-            VerticalLayout { padding: 12px; spacing: 8px;
-                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+            CardContent {
+                HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
                     Label { text: "会议地点"; width: 72px; }
                     Field { text <=> Meeting.location; accessible-label: "会议地点"; placeholder-text: "输入会议室名称关键字"; horizontal-stretch: 1; enabled: root.confirm-kind == 0 && root.editable; edited(_) => { Meeting.action("filter"); } }
-                    Label { text: "最少人数"; }
-                    Field { text <=> Meeting.people; accessible-label: "最少人数"; width: 68px; enabled: root.confirm-kind == 0 && root.editable; edited(_) => { Meeting.action("filter"); } }
+                    HorizontalLayout { horizontal-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
+                        Label { text: "最少人数"; }
+                        Field { text <=> Meeting.people; accessible-label: "最少人数"; width: 68px; right-align: true; enabled: root.confirm-kind == 0 && root.editable; edited(_) => { Meeting.action("filter"); } }
+                    }
                 }
-                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
                     Label { text: "会议时间"; width: 72px; }
-                    AppButton { text: Meeting.date == "" ? "会议日期" : Meeting.date; accessible-label: "会议日期 " + Meeting.date; enabled: root.confirm-kind == 0 && root.editable;
+                    AppButton { text: Meeting.date == "" ? "会议日期" : Meeting.date; accessible-label: "会议日期 " + Meeting.date; min-width: 112px; enabled: root.confirm-kind == 0 && root.editable;
                         clicked => { calendar.show(); }
                         calendar := DatePickerPopup { title: "会议日期"; date: {year: Meeting.year, month: Meeting.month, day: Meeting.day};
                             accepted(d) => { Meeting.set-date(d.year,d.month,d.day); }
                         }
                     }
                     Label { text: "从"; }
-                    ClockField { confirm-kind: root.confirm-kind; value <=> Meeting.start-time; caption: "开始时间"; horizontal-stretch: 1; allowed: root.editable; }
+                    ClockField { confirm-kind: root.confirm-kind; value <=> Meeting.start-time; caption: "开始时间"; allowed: root.editable; }
                     Label { text: "到"; }
-                    ClockField { confirm-kind: root.confirm-kind; value <=> Meeting.end-time; caption: "结束时间"; horizontal-stretch: 1; allowed: root.editable; }
+                    ClockField { confirm-kind: root.confirm-kind; value <=> Meeting.end-time; caption: "结束时间"; allowed: root.editable; }
+                    Rectangle { horizontal-stretch: 1; }
                 }
-                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
                     Label { text: "会议主题"; width: 72px; }
                     Field { text <=> Meeting.topic; accessible-label: "会议主题"; enabled: root.confirm-kind == 0 && root.editable; placeholder-text: "选填，留空按日期和时段生成"; horizontal-stretch: 1; }
                     Check { text: "指定会议室"; checked <=> Meeting.specific; enabled: root.confirm-kind == 0 && root.editable; toggled => { Meeting.action("filter"); } }
                 }
-                if Meeting.specific && !Meeting.active: VerticalLayout { vertical-stretch: 0; spacing: 4px;
+                if Meeting.specific && !Meeting.active: VerticalLayout { vertical-stretch: 0; spacing: Design.space-xs;
                     Rectangle { height: 1px; background: Design.line-soft; }
-                    HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                    HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
                         Check { text: "全选"; checked <=> Meeting.all-chosen; enabled: root.confirm-kind == 0 && root.editable && Meeting.rooms.length > 0 && !Meeting.querying;
                             toggled => { Meeting.choose(-1,self.checked); } }
                         Muted { text: "已选 " + Meeting.selected + " / " + Meeting.rooms.length + " 间"; horizontal-stretch: 1; }
@@ -147,32 +151,34 @@ export component MeetingPage inherits ScrollView {
                     }
                     if Meeting.rooms.length > 0: VerticalLayout { vertical-stretch: 0;
                         Rectangle {
-                            height: 28px;
+                            height: Design.compact-control-height;
                             min-width: 0px;
                             preferred-width: 0px;
+                            background: Design.inset;
                             HorizontalLayout { x: 0px; width: rooms-scroll.visible-width;
-                                padding-left: 8px; padding-right: 8px; spacing: 8px; cross-axis-alignment: center;
+                                padding-left: Design.space-sm; padding-right: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: center;
                                 Rectangle { width: 20px; }
                                 Muted { text: "会议室名称"; horizontal-stretch: 1; }
-                                Muted { text: "容量"; width: 76px; }
-                                Muted { text: "提前预约"; width: 92px; }
-                                Muted { text: "最长时长"; width: 92px; }
+                                Muted { text: "容量"; width: 76px; horizontal-alignment: center; }
+                                Muted { text: "提前预约"; width: 92px; horizontal-alignment: center; }
+                                Muted { text: "最长时长"; width: 92px; horizontal-alignment: center; }
                             }
                         }
                         rooms-scroll := ScrollView {
-                            height: min(5, Meeting.rooms.length) * 32px;
+                            height: min(5, Meeting.rooms.length) * Design.compact-control-height;
                             content-width: self.visible-width;
+                            content-height: Meeting.rooms.length * Design.compact-control-height;
                             VerticalLayout { width: rooms-scroll.visible-width;
                                 for room[i] in Meeting.rooms: Rectangle {
-                                    height: 32px;
+                                    height: Design.compact-control-height;
                                     background: room.chosen ? Design.nav-selected : transparent;
                                     Rectangle { y: 0px; height: 1px; background: Design.line-soft; }
-                                    HorizontalLayout { padding-left: 8px; padding-right: 8px; spacing: 8px; cross-axis-alignment: center;
+                                    HorizontalLayout { padding-left: Design.space-sm; padding-right: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: center;
                                         Check { width: 20px; accessible-label: room.name; checked: room.chosen; enabled: root.confirm-kind == 0 && root.editable && !Meeting.querying; toggled => { Meeting.choose(i,self.checked); } }
                                         Label { text: room.name; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
-                                        Muted { text: room.capacity; width: 76px; }
-                                        Muted { text: room.advance; width: 92px; }
-                                        Muted { text: room.duration; width: 92px; }
+                                        Muted { text: room.capacity; width: 76px; horizontal-alignment: center; wrap: no-wrap; overflow: elide; }
+                                        Muted { text: room.advance; width: 92px; horizontal-alignment: center; wrap: no-wrap; overflow: elide; }
+                                        Muted { text: room.duration; width: 92px; horizontal-alignment: center; wrap: no-wrap; overflow: elide; }
                                     }
                                 }
                             }
@@ -180,11 +186,11 @@ export component MeetingPage inherits ScrollView {
                     }
                 }
                 Rectangle { height: 1px; background: Design.line-soft; }
-                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
                     Label { text: "轮询间隔"; width: 72px; }
-                    HorizontalLayout { spacing: 4px; cross-axis-alignment: center;
+                    HorizontalLayout { spacing: Design.space-xs; cross-axis-alignment: center;
                         Field { right-align: true; text <=> Meeting.interval; accessible-label: "轮询间隔"; enabled: root.confirm-kind == 0 && root.editable; width: 68px; }
-                        ComboBox { model: ["秒","分钟"]; current-index <=> Meeting.unit; width: 84px; height: 36px; enabled: root.confirm-kind == 0 && root.editable; }
+                        ComboBox { model: ["秒","分钟"]; current-index <=> Meeting.unit; width: 84px; height: Design.control-height; enabled: root.confirm-kind == 0 && root.editable; }
                     }
                     Check { text: "启动时立即尝试一次"; checked <=> Meeting.immediate; enabled: root.confirm-kind == 0 && root.editable; }
                     Rectangle { horizontal-stretch: 1; }
@@ -192,25 +198,41 @@ export component MeetingPage inherits ScrollView {
                         clicked => { Meeting.action("start"); } }
                     AppButton { text: "停止"; width: 80px; enabled: root.confirm-kind == 0 && root.ready && Meeting.active && !Meeting.stopping; clicked => { Meeting.action("stop"); } }
                 }
-                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
-                    if root.editable && Meeting.immediate && !Meeting.success: Muted {
-                        text: "首轮不等下个定时点，可能提前提交。";
-                        wrap: char-wrap;
-                        color: Design.warning-ink;
+                if root.editable && Meeting.immediate && !Meeting.success: Muted {
+                    text: "首轮不等下个定时点，可能提前提交。";
+                    wrap: char-wrap;
+                    color: Design.warning-ink;
+                }
+                HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
+                    status-scroll := ScrollView {
+                        min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                        height: min(3 * Design.compact-control-height, status-details.height);
+                        content-width: self.visible-width;
+                        content-height: status-details.height;
+                        status-details := VerticalLayout {
+                            x: 0px; y: 0px; width: status-scroll.visible-width; height: self.preferred-height;
+                            spacing: Design.space-xs;
+                            padding-right: Design.space-sm;
+                            Label { text: Meeting.status; wrap: char-wrap; font-weight: 600; color: Meeting.success ? Design.success : Design.ink; }
+                            if Meeting.error != "": Label { text: Meeting.error; wrap: char-wrap; color: Design.danger-ink; }
+                        }
                     }
-                    Label { text: Meeting.status; wrap: char-wrap; horizontal-stretch: 1; color: Meeting.success ? Design.success : Design.ink; }
                     if root.editable && !Meeting.fresh && Meeting.task-id != "": AppButton { text: "新建预约"; small: true; enabled: root.confirm-kind == 0; clicked => { Meeting.action("new"); } }
                 }
-                if Meeting.error != "": Label { text: Meeting.error; wrap: char-wrap; color: Design.danger-ink; }
             }
         }
-        VerticalLayout { spacing: 8px;
-            HorizontalLayout { vertical-stretch: 0; cross-axis-alignment: center; spacing: 8px;
-                Label { text: "执行日志"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+        VerticalLayout { spacing: Design.space-sm;
+            HorizontalLayout { vertical-stretch: 0; cross-axis-alignment: center; spacing: Design.space-sm;
+                Label { text: "执行日志"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 0; }
+                Muted { text: "最新在上 · 最近 300 条"; min-width: 0px; wrap: no-wrap; overflow: elide; horizontal-stretch: 1; }
                 AppButton { text: "复制"; small: true; enabled: root.confirm-kind == 0 && Meeting.logs != ""; clicked => { journal.select-all(); journal.copy(); } }
                 AppButton { text: "清空"; small: true; enabled: root.confirm-kind == 0 && root.ready && Meeting.logs != ""; clicked => { Meeting.action("erase"); } }
             }
-            journal := TextEdit { text: Meeting.logs; read-only: true; placeholder-text: "暂无执行日志"; min-height: 104px; vertical-stretch: 1; }
+            journal := TextEdit {
+                text: Meeting.logs; read-only: true; placeholder-text: "暂无执行日志";
+                wrap: char-wrap; font-size: Design.subtitle-size;
+                min-width: 0px; min-height: 3 * Design.control-height; vertical-stretch: 1;
+            }
         }
     }
 }

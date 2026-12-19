@@ -1,6 +1,6 @@
 // 转 Markdown 页（screen 5）：路径、转换选项、组件状态与日志。
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, Dot, ProgressBar, AppButton, Check, Field, LogCard } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, Dot, ProgressBar, AppButton, Check, Field, LogCard } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export component ConvertPage inherits VerticalLayout {
@@ -40,72 +40,78 @@ export component ConvertPage inherits VerticalLayout {
         && !root.convert-preparing && !root.convert-runtime-saving;
     private property <bool> failed: root.convert-status == "转换部分失败"
         || root.convert-status == "已停止，转换失败" || root.convert-status == "转换失败，请查看日志";
-    spacing: 8px;
+    private property <length> form-label-width: 64px;
+    private property <length> form-indent: root.form-label-width + Design.space-sm;
+    spacing: Design.space-sm;
 
     converter-scroll := ScrollView {
         vertical-stretch: 1;
         content-width: self.visible-width;
         VerticalLayout {
             width: converter-scroll.visible-width;
-            padding-right: 4px;
-            spacing: 8px;
+            padding-right: Design.space-xs;
+            padding-bottom: Design.space-xs;
+            spacing: Design.space-sm;
 
             Surface {
-                VerticalLayout { padding: 12px; spacing: 8px;
-                    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                        Label { width: 80px; text: "输入目录"; font-weight: 600; }
-                        Field { text <=> root.convert-input-dir; placeholder-text: "选择或输入待转换的目录"; icon: 0;
-                            enabled: root.confirm-kind == 0 && root.editable; horizontal-stretch: 1; }
-                        AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-input(); } }
+                vertical-stretch: 0;
+                CardContent {
+                    VerticalLayout {
+                        spacing: Design.space-xs;
+                        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
+                            Label { width: root.form-label-width; text: "输入目录"; font-weight: 600; }
+                            Field { text <=> root.convert-input-dir; placeholder-text: "选择或输入待转换的目录"; icon: 0;
+                                enabled: root.confirm-kind == 0 && root.editable; min-width: 0px; horizontal-stretch: 1; }
+                            AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-input(); } }
+                        }
+                        HorizontalLayout { padding-left: root.form-indent;
+                            Muted { text: "只读扫描，包含 Git 项目、隐藏文件和系统文件，不跟随符号链接或目录联接。"; }
+                        }
                     }
-                    HorizontalLayout { padding-left: 88px;
-                        Muted { font-size: Design.subtitle-size; text: "只读扫描，包含 Git 项目、隐藏文件和系统文件，不跟随符号链接或目录联接。"; }
-                    }
-                    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                        Label { width: 80px; text: "输出目录"; font-weight: 600; }
-                        Field { text <=> root.convert-output-dir; placeholder-text: "选择转换结果的保存目录"; icon: 0;
-                            enabled: root.confirm-kind == 0 && root.editable; horizontal-stretch: 1; }
-                        AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-output(); } }
-                    }
-                    HorizontalLayout { padding-left: 88px; spacing: 12px; cross-axis-alignment: center;
-                        Check { text: "平铺输出"; checked <=> root.convert-flat; enabled: root.confirm-kind == 0 && root.editable; }
-                        Muted {
-                            font-size: Design.subtitle-size;
-                            text: root.convert-flat ? "所有结果放在同一目录。同名时只转换排序最靠前的一份，其余跳过。"
-                                : "保留输入目录层级；输出位于输入目录内时，自动排除输出子树。";
-                            horizontal-stretch: 1;
+                    VerticalLayout {
+                        spacing: Design.space-xs;
+                        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
+                            Label { width: root.form-label-width; text: "输出目录"; font-weight: 600; }
+                            Field { text <=> root.convert-output-dir; placeholder-text: "选择转换结果的保存目录"; icon: 0;
+                                enabled: root.confirm-kind == 0 && root.editable; min-width: 0px; horizontal-stretch: 1; }
+                            AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-output(); } }
+                        }
+                        HorizontalLayout { padding-left: root.form-indent; spacing: Design.space-md; cross-axis-alignment: center;
+                            Check { text: "平铺输出"; checked <=> root.convert-flat; enabled: root.confirm-kind == 0 && root.editable; }
+                            Muted {
+                                text: root.convert-flat ? "所有结果放在同一目录。同名时只转换排序最靠前的一份，其余跳过。"
+                                    : "保留输入目录层级；输出位于输入目录内时，自动排除输出子树。";
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
 
                     Rectangle { height: 1px; background: Design.line-soft; }
-                    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                        Label { width: 80px; text: "转换类型"; font-weight: 600; }
+                    HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
+                        Label { width: root.form-label-width; text: "转换类型"; font-weight: 600; }
                         Check { text: "PDF"; checked <=> root.convert-pdf; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "Office"; checked <=> root.convert-office; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "图片"; checked <=> root.convert-images; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "MP4/M4A"; checked <=> root.convert-media; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "其他"; checked <=> root.convert-other; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Rectangle { horizontal-stretch: 1; }
-                    }
-                    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                        Label { width: 80px; text: "单文件超时"; font-weight: 600; }
-                        Field { text <=> root.convert-timeout-secs; width: 104px; right-align: true;
+                        Label { text: "单文件超时"; font-weight: 600; }
+                        Field { text <=> root.convert-timeout-secs; width: 80px; right-align: true;
                             enabled: root.confirm-kind == 0 && root.editable; edited(value) => { root.convert-timeout-edited(); } }
                         Label { text: "秒"; color: Design.text-muted; }
-                        Rectangle { horizontal-stretch: 1; }
                     }
                     if root.convert-timeout-error != "": HorizontalLayout {
-                        padding-left: 88px;
-                        Label { text: root.convert-timeout-error; color: Design.danger-ink; wrap: word-wrap; }
+                        padding-left: root.form-indent;
+                        Label { text: root.convert-timeout-error; color: Design.danger-ink; wrap: char-wrap; horizontal-stretch: 1; }
                     }
                 }
             }
 
-            VerticalLayout { padding-left: 12px; padding-right: 12px; spacing: 4px; vertical-stretch: 0;
-                HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+            VerticalLayout { padding-left: Design.space-md; padding-right: Design.space-md; spacing: Design.space-xs; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
                     Dot { tone: root.convert-initializing ? Design.warning : root.failed ? Design.danger
                         : root.convert-ready ? Design.success : Design.muted-2; }
-                    Label { text: root.convert-status; overflow: elide; horizontal-stretch: 1; font-weight: 600; }
+                    Label { text: root.convert-status; min-width: 0px; overflow: elide; horizontal-stretch: 1; font-weight: 600; }
                     if root.convert-initializing: AppButton { text: "取消音频下载"; small: true;
                         enabled: root.confirm-kind == 0; clicked => { root.settings-action("cancel"); } }
                     if root.convert-detail-text != "": AppButton { text: root.convert-detail-open ? "收起详情" : "查看详情"; small: true;
@@ -118,7 +124,7 @@ export component ConvertPage inherits VerticalLayout {
                     convert-detail-text := Label {
                         x: 0px; y: 0px; width: convert-detail-scroll.visible-width;
                         height: self.preferred-height;
-                        text: root.convert-detail-text; wrap: word-wrap; color: Design.danger-ink;
+                        text: root.convert-detail-text; wrap: char-wrap; color: Design.danger-ink;
                     }
                 }
                 Muted { text: "截图与文档组件随包提供；音频资产在设置中按需下载，故障原因见详情。"; }
@@ -126,7 +132,7 @@ export component ConvertPage inherits VerticalLayout {
             }
 
             LogCard { min-height: 160px; vertical-stretch: 1;
-                title: root.convert-progress-note == "" ? "转换日志" : root.convert-progress-note;
+                title: "转换日志";
                 body <=> root.convert-log-text;
                 expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
         }

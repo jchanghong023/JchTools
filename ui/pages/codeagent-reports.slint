@@ -1,5 +1,5 @@
 import { Design } from "../theme.slint";
-import { AppButton, Label, Muted, Pill, HintTip, Ico, Surface } from "../widgets.slint";
+import { AppButton, CardContent, Label, Muted, Pill, HintTip, Ico, Surface } from "../widgets.slint";
 import { CodeAgentSharing, SharingNodeRow, SharingUsageRow, StateLabel } from "./codeagent-sharing.slint";
 
 component ReportMetric inherits VerticalLayout {
@@ -40,7 +40,7 @@ component ReportNotice inherits Rectangle {
     border-radius: Design.control-radius;
     background: root.failed ? Design.warning-bg : Design.inset;
     VerticalLayout { padding: 8px;
-        Muted { text: root.message; color: root.failed ? Design.warning-ink : Design.text-muted; }
+        Muted { text: root.message; color: root.failed ? Design.warning-ink : Design.text-muted; wrap: char-wrap; min-width: 0px; }
     }
 }
 
@@ -170,7 +170,7 @@ component NodeLine inherits VerticalLayout {
         VerticalLayout { padding: 8px; spacing: 4px;
             Muted { text: "节点标识：" + root.entry.id + "　·　" + root.entry.heartbeat
                     + "　·　可接收请求：" + (root.entry.ready ? "是" : "否"); wrap: char-wrap; }
-            Muted { text: root.entry.detail; }
+            Muted { text: root.entry.detail; wrap: char-wrap; min-width: 0px; }
             if CodeAgentSharing.summary != "": Muted { text: CodeAgentSharing.summary; wrap: char-wrap; }
             Muted { text: "性能按所选范围（北京时间）；成功率按上游尝试统计，生成速度为估算。"; }
         }
@@ -185,7 +185,7 @@ export component NodesPanel inherits VerticalLayout {
     spacing: 8px;
     vertical-stretch: 0;
     Surface {
-        VerticalLayout { padding: root.compact ? 12px : 16px; spacing: 8px;
+        CardContent { padding-left: root.compact ? Design.space-md : Design.space-lg; padding-right: self.padding-left;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 Label { text: "共享节点"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
                 RangeActions { nodes: true; confirm-kind: root.confirm-kind; }
@@ -256,7 +256,7 @@ export component UsagePanel inherits VerticalLayout {
     spacing: 8px;
     vertical-stretch: 0;
     Surface {
-        VerticalLayout { padding: root.compact ? 12px : 16px; spacing: 8px;
+        CardContent { padding-left: root.compact ? Design.space-md : Design.space-lg; padding-right: self.padding-left;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 Rectangle {
                     background: Design.inset; border-radius: Design.control-radius; horizontal-stretch: 0;

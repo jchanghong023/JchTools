@@ -27,7 +27,7 @@ import { ProxyManagementPage } from "./pages/proxy-management.slint";
 export { RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 export { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
-import { Label, Muted, Surface, BrandBadge, Ico, Dot, NavItem, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
+import { Label, Muted, PageTitle, Surface, BrandBadge, Ico, Dot, NavItem, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
 
 component MessageBar inherits Rectangle {
     in property <bool> error;
@@ -57,8 +57,8 @@ export component AppWindow inherits Window {
     resize-border-width: 6px;
     preferred-width: 1120px; preferred-height: 720px;
     min-width: 960px; min-height: 620px;
-    background: Design.canvas;
-    default-font-family: "Microsoft YaHei UI";
+    background: Design.window-backdrop;
+    default-font-family: Design.ui-font;
     default-font-size: Design.body-size;
     in-out property <string> directory;
     in-out property <int> screen: 0;
@@ -399,9 +399,9 @@ export component AppWindow inherits Window {
     callback window-drag-start(length,length);
     callback window-drag-move(length,length);
     property <length> caption-area: 138px;
-    property <bool> compact-rail: root.height < 680px;
     property <length> rail-width: 216px;
     property <length> page-padding: 24px;
+    private property <bool> navigation-enabled: root.confirm-kind == 0 && !root.update-handoff;
 
     // 主题：0 跟随系统，1 浅色，2 深色；自绘配色与控件配色保持一致
     function apply-theme() {
@@ -473,83 +473,77 @@ export component AppWindow inherits Window {
         moved => { root.window-drag-move(self.mouse-x, self.mouse-y); }
     }
 
-    // 工作区只画左上角和内侧两条边，不改变页面布局或滚动范围。
-    Rectangle {
-        x: root.rail-width; y: title-bar.height;
-        width: title-bar.width - self.x + 1px; height: root.height - self.y + 1px;
-        background: Design.workspace;
-        border-top-left-radius: Design.panel-radius;
-        border-width: 1px; border-color: Design.workspace-edge;
-    }
     VerticalLayout {
-        // 标题栏与导航共用底色，当前工具由选中行和页头标识。
-        title-bar := Rectangle {
+        // 标题栏、侧栏和内容背景连贯，分区由留白和内容卡片区分。
+        Rectangle {
             height: 46px;
-            background: Design.rail;
             HorizontalLayout {
                 padding-left: 16px;
                 spacing: 10px;
                 cross-axis-alignment: center;
                 BrandBadge { width: 20px; height: 20px; }
-                Text { text: "秒启工具箱"; font-size: Design.subtitle-size; color: Design.ink; vertical-alignment: center; }
+                Label { text: "秒启工具箱"; font-weight: 600; vertical-alignment: center; }
             }
         }
         HorizontalLayout {
             // 搜索固定在顶端，工具列表独立滚动，设置与关于始终可达。
             Rectangle {
                 width: root.rail-width;
-                background: Design.rail;
                 VerticalLayout {
-                    padding: 8px; padding-top: 12px; padding-bottom: 12px; spacing: 4px;
+                    padding: 12px; spacing: 4px;
                     if root.tool-count > 5: Field {
-                        height: 32px; icon: 8;
+                        icon: 8;
                         placeholder-text: "搜索工具";
                         text <=> root.tool-search;
-                        enabled: root.confirm-kind == 0 && !root.update-handoff;
+                        enabled: root.navigation-enabled;
                         edited(value) => { root.search-tools(value); }
                     }
-                    Rectangle { height: 8px; }
                     tool-scroll := ScrollView {
                         vertical-stretch: 1;
                         content-width: self.visible-width;
                         VerticalLayout {
-                            width: tool-scroll.visible-width; spacing: 4px;
-                            for tool in root.tools: NavItem {
-                                height: root.compact-rail ? 32px : 36px;
-                                text: tool.name;
-                                icon: root.tool-icon(tool.id);
-                                active: tool.id == root.active-tool-id;
-                                enabled: root.confirm-kind == 0 && !root.update-handoff;
-                                clicked => { root.select-tool(tool.id); }
+                            width: tool-scroll.visible-width; spacing: 2px;
+                            for tool[index] in root.tools: VerticalLayout {
+                                // 注册表按类别排列；过滤后只给尚有结果的类别加标题。
+                                if index == 0 || root.tools[index - 1].category != tool.category: HorizontalLayout {
+                                    height: 22px; padding-left: 12px; padding-top: 4px;
+                                    Muted { text: tool.category; font-size: Design.caption-size; color: Design.muted-2; font-weight: 600; vertical-alignment: center; }
+                                }
+                                NavItem {
+                                    height: 30px;
+                                    text: tool.name;
+                                    icon: root.tool-icon(tool.id);
+                                    icon-tint: tool.category == "文件" ? Design.nav-file
+                                        : tool.category == "文档" ? Design.nav-document : Design.nav-developer;
+                                    active: tool.id == root.active-tool-id;
+                                    enabled: root.navigation-enabled;
+                                    clicked => { root.select-tool(tool.id); }
+                                }
                             }
                             if root.tools.length == 0: VerticalLayout {
-                                padding-top: 16px; padding-left: 10px; padding-right: 10px; spacing: 4px;
-                                vertical-stretch: 0;
-                                Label { text: "未找到匹配的工具"; font-weight: 600; font-size: 12.5px; wrap: word-wrap; vertical-stretch: 0; }
-                                Muted { text: "请尝试其它关键词或清空搜索。"; color: Design.muted-2; vertical-stretch: 0; }
-                                // 额外高度只由此占位吸收，避免空态两行被均分拉开。
-                                Rectangle { vertical-stretch: 1;}
+                                padding: 12px; spacing: 4px; alignment: start;
+                                Label { text: "未找到匹配的工具"; font-weight: 600; font-size: Design.subtitle-size; }
+                                Muted { text: "换个关键词，或清空搜索。"; }
                             }
                         }
                     }
                     Rectangle { height: 1px; background: Design.line; }
-                    NavItem { text: "设置"; icon: 13; active: root.screen == 7; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(7); } }
-                    NavItem { text: "关于"; icon: 1; active: root.screen == 1; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(1); } }
+                    NavItem { height: 32px; text: "设置"; icon: 13; active: root.screen == 7; enabled: root.navigation-enabled; clicked => { root.navigation(7); } }
+                    NavItem { height: 32px; text: "关于"; icon: 1; active: root.screen == 1; enabled: root.navigation-enabled; clicked => { root.navigation(1); } }
                 }
             }
             // ===== 内容区 =====
             VerticalLayout {
                 padding-left: root.screen == 8 ? 0px : root.page-padding;
                 padding-right: root.screen == 8 ? 0px : root.page-padding;
-                padding-top: root.screen == 8 ? 0px : 12px; padding-bottom: root.screen == 8 ? 0px : 12px;
+                padding-top: root.screen == 8 ? 0px : Design.space-sm; padding-bottom: root.screen == 8 ? 0px : Design.space-md;
                 spacing: 8px;
                 // 标题与说明分层，长说明只在自己的区域省略，不挤压入口按钮。
-                if root.screen != 8 && root.screen != 9: HorizontalLayout { height: 44px; spacing: 16px; cross-axis-alignment: center;
-                    VerticalLayout { spacing: 2px; horizontal-stretch: 1;
-                        Label { text: root.screen == 1 ? "关于秒启工具箱" : root.screen-title();
-                            font-size: Design.page-title-size; font-weight: 600; vertical-alignment: center; }
-                        if root.screen != 7: Muted { font-size: Design.subtitle-size; text: root.screen == 0 ? "先预览去重、归类与清理计划，确认后再执行。不解压文件。"
-                            : root.screen == 2 ? "完整解压后永久删除原包及分卷（不可恢复）。失败或未完全解开的包会保留。"
+                if root.screen != 8 && root.screen != 9: HorizontalLayout { height: 48px; spacing: Design.space-md; cross-axis-alignment: center;
+                    VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+                        PageTitle { text: root.screen == 1 ? "关于秒启工具箱" : root.screen-title(); }
+                        Muted { text: root.screen == 0 ? "先只读分析，检查整理计划后再执行。不解压文件。"
+                            : root.screen == 2 ? "就地解开嵌套压缩包。完整解开后，原包及分卷将永久删除。"
                             : root.screen == 3 ? "合并或拆分 Markdown 文件，保留原文件。"
                             : root.screen == 4 ? "逐文件提交并推送；冲突即停，失败无限重试（可停止）。"
                             : root.screen == 12 ? "发送文字、图片和文件原件。接收端在后台转成文字，替换本机剪贴板。"
@@ -559,6 +553,8 @@ export component AppWindow inherits Window {
                             : root.screen == 10 ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
                             : root.screen == 13 ? "配置 DB Key 后手动启动，经获准的 GreeneTrans 通道单向上传。"
                             : root.screen == 14 ? "经 GreeneTrans 单向上传，不显示红区接收状态。"
+                            : root.screen == 15 ? "查看系统、环境变量和 Git 代理是否一致，也可以测试连通性。"
+                            : root.screen == 7 ? "管理后台、可选组件与各工具共用的设置。"
                             : "版本 " + root.app-version;
                             wrap: no-wrap; overflow: elide; vertical-alignment: center; }
                     }

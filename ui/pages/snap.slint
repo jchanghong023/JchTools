@@ -1,6 +1,6 @@
 // 截图 OCR 页（screen 6）：热键录制与后台服务状态呈现。
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, AppButton, Kbd, Field } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, AppButton, Kbd, Field, FieldFrame } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 component ShortcutRecorder inherits FocusScope {
@@ -8,7 +8,7 @@ component ShortcutRecorder inherits FocusScope {
     in-out property <bool> recording;
     callback recorded(string, bool, bool, bool, bool);
 
-    height: 36px;
+    height: Design.control-height;
     key-pressed(event) => {
         if (!root.recording) { return reject; }
         if (event.text == Key.Escape && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift && !event.modifiers.meta) {
@@ -19,18 +19,16 @@ component ShortcutRecorder inherits FocusScope {
         return accept;
     }
 
-    Rectangle {
-        border-radius: Design.control-radius;
-        border-width: 1px;
-        border-color: root.enabled && root.has-focus ? Design.accent : Design.line-strong;
-        background: root.enabled ? Design.control : Design.disabled-bg;
+    FieldFrame {
+        enabled: root.enabled;
+        field-focused: root.has-focus;
     }
     Text {
-        width: parent.width - 16px;
+        width: parent.width - 2 * Design.space-md;
         height: 100%;
         text: root.recording ? "请按组合键（Esc 取消）" : root.draft;
         font-size: Design.body-size;
-        color: !root.enabled ? Design.muted-2 : root.recording ? Design.accent-ink : Design.ink;
+        color: !root.enabled ? Design.disabled-ink : root.recording ? Design.accent-ink : Design.ink;
         vertical-alignment: center;
         horizontal-alignment: center;
         overflow: elide;
@@ -69,26 +67,27 @@ export component SnapPage inherits ScrollView {
 
     vertical-stretch: 1;
     content-width: root.visible-width;
-    VerticalLayout {
+    content-height: page-content.height;
+    page-content := VerticalLayout {
+        x: 0px;
+        y: 0px;
         width: min(root.visible-width, 980px);
-        padding-right: 12px;
-        padding-bottom: 12px;
+        height: self.preferred-height;
+        padding-right: Design.space-md;
+        padding-bottom: Design.space-md;
         Surface {
-            VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-
+            CardContent { spacing: Design.space-md;
                 VerticalLayout {
-                    spacing: 8px;
+                    spacing: Design.space-sm;
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Design.space-sm;
                         cross-axis-alignment: center;
                         Label { text: "截图识别文字（OCR）"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
                         Muted { text: root.snap-connected ? "当前生效热键" : "初始热键（待服务确认）"; horizontal-stretch: 0; }
                         Kbd { text: root.snap-hotkey; }
                     }
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Design.space-sm;
                         cross-axis-alignment: center;
                         Label { text: "新热键"; horizontal-stretch: 1; }
                         recording := ShortcutRecorder {
@@ -120,9 +119,9 @@ export component SnapPage inherits ScrollView {
                 Rectangle { height: 1px; background: Design.line-soft; }
 
                 VerticalLayout {
-                    spacing: 8px;
+                    spacing: Design.space-sm;
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Design.space-sm;
                         cross-axis-alignment: center;
                         Label { text: "截图并复制图片"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
                         Muted {
@@ -131,68 +130,55 @@ export component SnapPage inherits ScrollView {
                         }
                         Kbd { text: root.snap-copy-hotkey; }
                     }
-                    HorizontalLayout {
-                        spacing: 8px; cross-axis-alignment: center;
-                        VerticalLayout { spacing: 8px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                cross-axis-alignment: center;
-                                Label { text: "新热键"; horizontal-stretch: 1; }
-                                copy-recording := ShortcutRecorder {
-                                    width: 188px;
-                                    enabled: root.confirm-kind == 0 && root.editable;
-                                    draft: root.snap-copy-hotkey-draft;
-                                    recording <=> root.snap-copy-recording;
-                                    recorded(a, b, c, d, e) => { root.snap-record-key(a, b, c, d, e); }
-                                }
-                                AppButton {
-                                    text: root.snap-copy-recording ? "取消录制" : "录制热键";
-                                    width: 108px;
-                                    enabled: root.confirm-kind == 0 && root.editable;
-                                    clicked => {
-                                        root.snap-recording = false;
-                                        root.snap-copy-recording = !root.snap-copy-recording;
-                                        if (root.snap-copy-recording) { copy-recording.focus(); }
-                                    }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                cross-axis-alignment: center;
-                                Label { text: "图片上限 (KB)"; horizontal-stretch: 1; }
-                                Field {
-                                    width: 188px; right-align: true;
-                                    text <=> root.snap-max-image-kb-draft;
-                                    placeholder-text: "输入最大图片大小";
-                                    enabled: root.confirm-kind == 0 && root.editable;
-                                }
-                                Rectangle { width: 108px; }
-                            }
-                            HorizontalLayout {
-                                Rectangle { horizontal-stretch: 1; }
-                                Muted {
-                                    width: 304px;
-                                    text: (root.snap-connected ? "当前图片上限：" : "初始图片上限（待服务确认）：") + root.snap-max-image-kb + " KB";
-                                }
-                            }
+                    GridLayout {
+                        spacing: Design.space-sm;
+                        Label { text: "新热键"; vertical-alignment: center; horizontal-stretch: 1; }
+                        copy-recording := ShortcutRecorder {
+                            width: 188px;
+                            enabled: root.confirm-kind == 0 && root.editable;
+                            draft: root.snap-copy-hotkey-draft;
+                            recording <=> root.snap-copy-recording;
+                            recorded(a, b, c, d, e) => { root.snap-record-key(a, b, c, d, e); }
                         }
                         AppButton {
+                            text: root.snap-copy-recording ? "取消录制" : "录制热键";
+                            width: 108px;
+                            enabled: root.confirm-kind == 0 && root.editable;
+                            clicked => {
+                                root.snap-recording = false;
+                                root.snap-copy-recording = !root.snap-copy-recording;
+                                if (root.snap-copy-recording) { copy-recording.focus(); }
+                            }
+                        }
+                        Label { row: 1; text: "图片上限 (KB)"; vertical-alignment: center; horizontal-stretch: 1; }
+                        Field {
+                            width: 188px; right-align: true;
+                            text <=> root.snap-max-image-kb-draft;
+                            placeholder-text: "输入最大图片大小";
+                            enabled: root.confirm-kind == 0 && root.editable;
+                        }
+                        AppButton {
+                            col: 3;
                             text: "保存图片复制设置"; width: 136px;
                             primary: true;
                             enabled: root.confirm-kind == 0 && root.can-save && (root.snap-copy-hotkey-draft != root.snap-copy-hotkey
                                 || root.snap-max-image-kb-draft != root.snap-max-image-kb);
                             clicked => { root.snap-save-copy-settings(); }
                         }
+                        Muted {
+                            row: 2; col: 1; colspan: 2;
+                            text: (root.snap-connected ? "当前图片上限：" : "初始图片上限（待服务确认）：") + root.snap-max-image-kb + " KB";
+                        }
                     }
                     VerticalLayout {
-                        spacing: 4px;
+                        spacing: Design.space-xs;
                         Muted { text: "保存后，下次截图即使用新设置。按热键框选区域，再按 Ctrl+V 粘贴图片。"; }
                         Muted { text: "上限仅适用于本工具生成的 PNG（1 KB = 1000 字节）。网页重新编码后，上传大小可能变化。"; }
                         if root.snap-copy-saving: Muted {
                             text: "正在保存图片复制设置，等待后台确认；完成前保留草稿并暂停编辑。";
                         }
                         if root.snap-copy-settings-error != "": Label {
-                            text: root.snap-copy-settings-error; color: Design.danger-ink; wrap: word-wrap;
+                            text: root.snap-copy-settings-error; color: Design.danger-ink; wrap: char-wrap;
                         }
                     }
                 }
@@ -200,14 +186,17 @@ export component SnapPage inherits ScrollView {
                 Rectangle { height: 1px; background: Design.line-soft; }
 
                 VerticalLayout {
-                    spacing: 8px;
-                    VerticalLayout {
-                        spacing: 4px;
-                        Label { text: "后台服务状态"; font-size: Design.section-size; font-weight: 600; }
-                        Muted { text: root.snap-service-status; }
+                    spacing: Design.space-sm;
+                    HorizontalLayout {
+                        spacing: Design.space-md;
+                        cross-axis-alignment: center;
+                        Label { text: "后台服务状态"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 0; }
+                        Muted { text: root.snap-service-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
-                        spacing: 16px;
+                        spacing: Design.space-lg;
+                        alignment: start;
+                        cross-axis-alignment: center;
                         Label {
                             text: "图片复制：" + (root.snap-copy-available ? "可用（不依赖 OCR 模型）" : root.snap-connected ? "未就绪，请查看服务提示" : "等待后台连接");
                             wrap: word-wrap;
@@ -218,15 +207,16 @@ export component SnapPage inherits ScrollView {
                         }
                         Muted { text: "任务：" + (root.snap-task == "selecting" ? "正在框选" : root.snap-task == "copying" ? "正在处理图片" : root.snap-task == "recognizing" ? "正在识别" : "空闲"); }
                     }
-                    if root.snap-asset-detail == "" || root.snap-error != "": Muted { text: root.snap-asset-status; }
+                    if root.snap-asset-detail == "" || root.snap-error != "": Muted { text: root.snap-asset-status; wrap: char-wrap; }
                     if root.snap-error != "" || root.snap-asset-detail != "": HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Design.space-sm;
                         cross-axis-alignment: center;
                         Label {
                             text: root.snap-error != "" ? "后台服务或设置有提示，请查看详情。" : root.snap-asset-status;
                             color: Design.danger-ink;
+                            min-width: 0px;
                             horizontal-stretch: 1;
-                            wrap: word-wrap;
+                            wrap: char-wrap;
                         }
                         AppButton {
                             text: root.snap-detail-open ? "收起详情" : "查看详情";
@@ -241,17 +231,17 @@ export component SnapPage inherits ScrollView {
                         content-height: snap-page-detail-text.height;
                         snap-page-detail-text := Text {
                             x: 0px; y: 0px;
-                            width: snap-page-detail.visible-width - 12px;
+                            width: snap-page-detail.visible-width - Design.space-md;
                             height: self.preferred-height;
                             text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
                             color: Design.text-muted;
-                            wrap: word-wrap;
+                            wrap: char-wrap;
                         }
                     }
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: Design.space-sm;
                         cross-axis-alignment: center;
-                        Muted { text: "使用快捷键或托盘截图。组件配置和故障恢复请前往设置。"; horizontal-stretch: 1; }
+                        Muted { text: "使用快捷键或托盘截图。组件配置和故障恢复请前往设置。"; min-width: 0px; horizontal-stretch: 1; }
                         AppButton {
                             text: "前往设置";
                             enabled: root.confirm-kind == 0;

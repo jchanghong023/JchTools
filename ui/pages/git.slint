@@ -1,6 +1,26 @@
 // Git 工具页（G 分区）：逐文件提交推送。
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, Dot, ProgressBar, HintTip, AppButton, Field, LogCard } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, Dot, ProgressBar, HintTip, AppButton, Field, LogCard } from "../widgets.slint";
+
+component GitValue inherits Rectangle {
+    in property <string> value;
+    in property <bool> show-hint;
+    in property <int> weight: 400;
+    in property <brush> ink: Design.text;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    preferred-width: 0px;
+    min-height: value-label.preferred-height;
+
+    value-label := Label {
+        width: 100%;
+        text: root.value;
+        color: root.ink;
+        font-weight: root.weight;
+        overflow: elide;
+    }
+    if root.show-hint && root.value != "": Tooltip { HintTip { body: root.value; } }
+}
 
 export component GitPage inherits VerticalLayout {
     in property <bool> busy;
@@ -24,46 +44,53 @@ export component GitPage inherits VerticalLayout {
     callback git-stop();
 
     private property <bool> failed: root.git-state == "失败";
-    spacing: 8px;
+    private property <length> label-width: 64px;
+    spacing: Design.space-sm;
 
-    VerticalLayout { spacing: 4px; vertical-stretch: 0;
-        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-            Label { width: 64px; text: "项目目录"; font-weight: 600; }
-            Field { text <=> root.git-repo; placeholder-text: "选择或输入本地 Git 项目目录，例如 D:\\code\\my-project";
-                icon: 5; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1; }
+    VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
+        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
+            Label { width: root.label-width; text: "项目目录"; font-weight: 600; }
+            Rectangle { height: Design.control-height; min-width: 0px; horizontal-stretch: 1;
+                Field { width: 100%; text <=> root.git-repo; placeholder-text: "选择或输入本地 Git 项目目录，例如 D:\\code\\my-project";
+                    icon: 5; enabled: root.confirm-kind == 0 && !root.busy; }
+                if root.busy && root.confirm-kind == 0 && root.git-repo != "": Tooltip { HintTip { body: root.git-repo; } }
+            }
             AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.git-choose-repo(); } }
         }
-        HorizontalLayout { padding-left: 72px;
+        HorizontalLayout { padding-left: root.label-width + Design.space-sm;
             Muted { text: "当前分支需配置上游分支。每个文件单独提交并推送，提交信息固定为「update: 相对路径」。"; }
         }
     }
 
     Surface { vertical-stretch: 0;
-        VerticalLayout { padding: 12px; spacing: 8px;
-            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
-                Muted { width: 68px; font-size: Design.subtitle-size; text: "分支 · 上游"; wrap: no-wrap; }
-                Label {
-                    text: (root.git-branch == "" ? "—" : root.git-branch) + "  ·  " + (root.git-upstream == "" ? "—" : root.git-upstream);
-                    overflow: elide; font-weight: 600; horizontal-stretch: 1;
-                }
-                Muted { width: 88px; horizontal-alignment: left; text: "已完成 / 总数"; wrap: no-wrap; }
-                Label { width: 120px; horizontal-alignment: left; text: root.git-done + " / " + root.git-total; font-weight: 600; overflow: elide; }
+        CardContent { padding-top: Design.space-sm; padding-bottom: Design.space-sm;
+            HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: center;
+                Muted { width: root.label-width; text: "分支"; wrap: no-wrap; }
+                GitValue { value: root.git-branch == "" ? "—" : root.git-branch;
+                    weight: 600; show-hint: root.confirm-kind == 0 && root.git-branch != ""; }
+                Muted { text: "上游"; wrap: no-wrap; horizontal-stretch: 0; }
+                GitValue { value: root.git-upstream == "" ? "—" : root.git-upstream;
+                    weight: 600; show-hint: root.confirm-kind == 0 && root.git-upstream != ""; }
             }
             Rectangle { height: 1px; background: Design.line-soft; }
-            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
-                Muted { width: 68px; font-size: Design.subtitle-size; text: "当前文件"; wrap: no-wrap; }
-                Label { text: root.git-current == "" ? "—" : root.git-current; overflow: elide; horizontal-stretch: 1; }
-                Muted { width: 88px; horizontal-alignment: left; text: "当前阶段"; wrap: no-wrap; }
-                Label { width: 120px; horizontal-alignment: left; text: root.git-stage == "" ? "—" : root.git-stage; overflow: elide; }
+            HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: center;
+                Muted { width: root.label-width; text: "当前文件"; wrap: no-wrap; }
+                GitValue { value: root.git-current == "" ? "—" : root.git-current;
+                    show-hint: root.confirm-kind == 0 && root.git-current != ""; }
+                Muted { width: 80px; text: "当前阶段"; wrap: no-wrap; }
+                Label { width: 120px; text: root.git-stage == "" ? "—" : root.git-stage; overflow: elide; }
             }
             Rectangle { height: 1px; background: Design.line-soft; }
-            HorizontalLayout { spacing: 12px; cross-axis-alignment: center;
-                Muted { width: 68px; font-size: Design.subtitle-size; text: "总体状态"; wrap: no-wrap; }
-                Label { text: root.git-state == "" ? "—" : root.git-state; color: root.failed ? Design.danger-ink : Design.text;
-                    overflow: elide; font-weight: 600; horizontal-stretch: 1; }
-                Muted { width: 88px; horizontal-alignment: left; text: "重试 · 等待"; wrap: no-wrap; }
+            HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: center;
+                Muted { width: root.label-width; text: "总体状态"; wrap: no-wrap; }
+                GitValue { value: root.git-state == "" ? "—" : root.git-state;
+                    ink: root.failed ? Design.danger-ink : Design.text;
+                    weight: 600; show-hint: root.confirm-kind == 0 && root.git-state != ""; }
+                Muted { text: "已完成 / 总数"; wrap: no-wrap; horizontal-stretch: 0; }
+                Label { text: root.git-done + " / " + root.git-total; font-weight: 600; horizontal-stretch: 0; }
+                Muted { width: 80px; text: "重试 · 等待"; wrap: no-wrap; }
                 Label {
-                    width: 120px; horizontal-alignment: left;
+                    width: 120px;
                     text: root.git-retry + " 次 · " + (root.git-retry-wait > 0 ? root.git-retry-wait + " 秒" : "—");
                     overflow: elide;
                 }
@@ -74,17 +101,12 @@ export component GitPage inherits VerticalLayout {
     LogCard { vertical-stretch: 1; body <=> root.log-text;
         expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
 
-    VerticalLayout { spacing: 4px; vertical-stretch: 0;
+    VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
         Rectangle { height: 1px; background: Design.line; }
-        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
+        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
             Dot { tone: root.failed ? Design.danger : root.busy ? Design.accent : Design.muted-2; }
-            Rectangle { horizontal-stretch: 1; min-width: 0px;
-                Label {
-                    width: 100%; text: root.status; color: root.failed ? Design.danger-ink : Design.text;
-                    overflow: elide; font-weight: 600;
-                }
-                if root.status != "": Tooltip { HintTip { body: root.status; } }
-            }
+            GitValue { value: root.status; ink: root.failed ? Design.danger-ink : Design.text;
+                weight: 600; show-hint: root.confirm-kind == 0; }
             if root.busy: AppButton { text: "停止任务"; enabled: root.confirm-kind == 0; clicked => { root.git-stop(); } }
             if !root.busy: AppButton { text: "开始"; primary: true; icon: 10;
                 enabled: root.git-repo != "" && root.confirm-kind == 0; clicked => { root.git-start(); } }

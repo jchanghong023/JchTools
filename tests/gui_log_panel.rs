@@ -80,8 +80,14 @@ struct View {
 
 impl View {
     fn render(&mut self) {
+        self.render_after(150);
+    }
+
+    fn render_after(&mut self, elapsed_ms: u64) {
         // 推进真实动画/changed 回调，但不依赖 wall-clock 或任何 OS 事件循环。
-        self.state.time_ms.set(self.state.time_ms.get() + 150);
+        self.state
+            .time_ms
+            .set(self.state.time_ms.get() + elapsed_ms);
         slint::platform::update_timers_and_animations();
         // 首帧与可视变化由 Slint 标脏；非可视事件不强制重绘，保留 ReusedBuffer 的真实像素。
         let stride = self.pixels.width() as usize;

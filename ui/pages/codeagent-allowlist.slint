@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, Field, HintTip, Label, Muted, Surface, Pill } from "../widgets.slint";
+import { AppButton, CardContent, Field, HintTip, Label, Muted, Surface, Pill } from "../widgets.slint";
 import { CodeAgentSharing as S } from "./codeagent-sharing.slint";
 
 component ImportChoice inherits HorizontalLayout {
@@ -18,7 +18,7 @@ component ImportChoice inherits HorizontalLayout {
     }
     Label { text: root.replace ? S.account-replace : S.account-merge;
         color: root.replace ? Design.danger-ink : Design.text;
-        min-width: 0px; horizontal-stretch: 1; wrap: word-wrap; }
+        min-width: 0px; horizontal-stretch: 1; wrap: char-wrap; }
 }
 
 component AccountColumns inherits HorizontalLayout {
@@ -49,13 +49,15 @@ component AccountColumns inherits HorizontalLayout {
 
 export component AllowlistPanel inherits Surface {
     in property <int> confirm-kind;
+    in property <bool> compact;
+    property <length> inset: root.compact ? Design.space-md : Design.space-lg;
     property <bool> usable: S.ready && !S.accounts-busy;
     property <bool> idle: root.usable && S.account-mode == "";
     property <bool> replace;
     property <bool> deleting: S.account-mode == "delete";
     property <bool> overwriting: S.account-mode == "replace";
-    VerticalLayout {
-        padding: 12px; spacing: 8px;
+    CardContent {
+        padding-left: root.inset; padding-right: root.inset;
         HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
             VerticalLayout { spacing: 4px; horizontal-stretch: 1;
                 Label { text: "白名单管理"; font-weight: 600; font-size: Design.section-size; }
@@ -75,7 +77,7 @@ export component AllowlistPanel inherits Surface {
                 edited(v) => { S.filter-accounts(v); } }
             if S.account-filter != "": AppButton { text: "清空"; enabled: root.confirm-kind == 0 && root.idle; small: true;
                 clicked => { S.account-filter = ""; S.filter-accounts(""); } }
-            Muted { text: S.accounts-total == "" ? "" : "共 " + S.accounts-total + " 个  ·  匹配 " + S.accounts.length + " 个"; }
+            if S.accounts-total != "": Muted { text: "共 " + S.accounts-total + " 个  ·  匹配 " + S.accounts.length + " 个"; }
         }
         if S.account-mode != "": Rectangle {
             border-radius: Design.control-radius;
@@ -86,7 +88,7 @@ export component AllowlistPanel inherits Surface {
                         : S.account-mode == "preview" ? "导入预览" : "添加白名单账号";
                     font-size: Design.section-size; font-weight: 600;
                 }
-                if S.account-mode == "preview": Label { text: S.account-summary; wrap: word-wrap; }
+                if S.account-mode == "preview": Label { text: S.account-summary; wrap: char-wrap; min-width: 0px; }
                 if S.account-mode == "preview": ImportChoice { confirm-kind: root.confirm-kind; replace <=> root.replace; }
                 HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                     if S.account-mode == "add": Field {
@@ -112,7 +114,7 @@ export component AllowlistPanel inherits Surface {
                 }
             }
         }
-        if S.accounts-note != "": Muted { text: S.accounts-note; color: S.accounts-failed ? Design.danger-ink : Design.text-muted; }
+        if S.accounts-note != "": Muted { text: S.accounts-note; color: S.accounts-failed ? Design.danger-ink : Design.text-muted; wrap: char-wrap; min-width: 0px; }
         VerticalLayout { vertical-stretch: 1; min-height: 80px;
             Rectangle { height: 32px; background: Design.inset; border-radius: Design.control-radius;
                 AccountColumns { header: true; x: 0px; width: accounts.visible-width; }

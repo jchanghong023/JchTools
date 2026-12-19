@@ -1,69 +1,99 @@
 // 主窗口和截图服务各自控制明暗，共用 Windows 11 的中性底和蓝色强调。
 export global Design {
     in property <bool> dark: false;
+    out property <length> space-xs: 4px;
+    out property <length> space-sm: 8px;
+    out property <length> space-md: 12px;
+    out property <length> space-lg: 16px;
+    out property <length> control-height: 36px;
+    out property <length> compact-control-height: 32px;
     out property <length> control-radius: 4px;
     out property <length> panel-radius: 8px;
-    out property <length> body-size: 14px;
-    out property <length> section-size: 14px;
-    out property <length> title-size: 20px;
-    out property <length> page-title-size: 22px;
+    out property <duration> motion-quick: 100ms;
+    out property <duration> motion-selection: 150ms;
+    out property <string> ui-font: "Microsoft YaHei UI";
+    out property <string> mono-font: "Consolas";
+    out property <length> caption-size: 12px;
     out property <length> subtitle-size: 13px;
+    out property <length> body-size: 14px;
+    out property <length> section-size: 16px;
+    out property <length> title-size: 20px;
+    out property <length> page-title-size: 28px;
 
-    out property <color> accent: dark ? #60CDFF : #0067C0;
-    out property <color> accent-hover: dark ? #59BEEE : #005FB2;
-    out property <color> accent-press: dark ? #50ADD8 : #00549E;
-    out property <color> on-accent: dark ? #1A1A1A : #FFFFFF;
+    out property <color> accent: dark ? #8CC8FA : #0063B8;
+    out property <color> accent-hover: dark ? #A0D2FB : #0059A8;
+    out property <color> accent-press: dark ? #76B4E9 : #004D94;
+    out property <color> on-accent: dark ? #152330 : #FFFFFF;
     out property <color> on-close: #FFFFFF;
-    out property <color> accent-ink: dark ? #75D4FF : #005A9E;
-    out property <color> accent-soft: dark ? #193D50 : #E5F1FB;
+    out property <color> accent-ink: dark ? #9ED2FF : #00599F;
+    out property <color> accent-soft: dark ? #254767 : #DCECFB;
     out property <color> danger: dark ? #FF99A4 : #C42B1C;
     out property <color> danger-ink: dark ? #FFB3BC : #A4262C;
     out property <color> warning: dark ? #FCE100 : #9D5D00;
     out property <color> warning-ink: dark ? #FFE58A : #794900;
     out property <color> success: dark ? #6CCB5F : #0F7B0F;
-    out property <color> ink: dark ? #FFFFFF : #1A1A1A;
+    out property <color> ink: dark ? #F0F3F8 : #202631;
     out property <brush> text: ink;
-    out property <brush> text-muted: dark ? #D0D0D0 : #535353;
-    out property <color> muted-2: dark ? #BDBDBD : #606060;
+    out property <brush> text-muted: dark ? #C1CAD7 : #4F5968;
+    out property <color> muted-2: dark ? #ADB8C7 : #5D6877;
     out property <brush> bar: accent;
 
-    out property <color> canvas: dark ? #202020 : #F3F3F3;
-    out property <color> rail: canvas;
-    out property <color> workspace: dark ? #252525 : #F9F9F9;
-    out property <color> workspace-edge: dark ? #343434 : #E6E6E6;
-    out property <color> base: dark ? #2B2B2B : #FFFFFF;
+    out property <color> canvas: dark ? #1F2227 : #F2F3F5;
+    // 主窗口使用静态中性渐变，内容卡片提供分层，不依赖桌面壁纸或系统材质。
+    out property <brush> window-backdrop: dark
+        ? @linear-gradient(145deg, #242830 0%, #1E2127 56%, #202228 100%)
+        : @linear-gradient(145deg, #EDF0F5 0%, #F2F3F5 56%, #F5F4F2 100%);
+    out property <color> workspace: dark ? #242830 : #F7F8FA;
+    out property <color> base: dark ? #2B3038 : #FFFFFF;
     out property <color> card: base;
-    out property <color> sunken: dark ? #1C1C1C : #EBEBEB;
-    out property <color> inset: dark ? #252525 : #F5F5F5;
-    out property <color> soft: dark ? #303030 : #FAFAFA;
-    out property <color> line: dark ? #414141 : #E5E5E5;
-    out property <color> line-strong: dark ? #505050 : #CECECE;
-    out property <color> line-soft: dark ? #393939 : #EEEEEE;
-    out property <color> hover: dark ? #323232 : #EBEBEB;
-    out property <color> press: dark ? #373737 : #DFDFDF;
-    out property <color> nav-selected: dark ? #383838 : #E6E6E6;
-    out property <color> control: dark ? #383838 : #FFFFFF;
-    out property <color> control-line: dark ? #494949 : #DCDCDC;
-    out property <color> control-edge: dark ? #191919 : #C6C6C6;
-    out property <color> field-edge: dark ? #999999 : #858585;
-    out property <color> control-hover: dark ? #404040 : #F6F6F6;
-    out property <color> control-press: dark ? #333333 : #EFEFEF;
-    out property <color> check-line: dark ? #A3A3A3 : #797979;
-    out property <color> disabled-bg: dark ? #343434 : #E5E5E5;
+    out property <color> sunken: dark ? #1B1D22 : #EAEDF2;
+    out property <color> inset: dark ? #252930 : #F3F5F8;
+    out property <color> soft: dark ? #30353D : #F8F9FB;
+    out property <color> line: dark ? #3C434E : #DDE2EA;
+    out property <color> line-strong: dark ? #566170 : #C3CCD8;
+    out property <color> line-soft: dark ? #373E49 : #E9EDF2;
+    out property <color> hover: dark ? #323842 : #E9EEF4;
+    out property <color> press: dark ? #3A424F : #DDE5EF;
+    out property <color> nav-selected: dark ? #B2C5E725 : #304B6E19;
+    out property <color> nav-hover: dark ? #B2C5E712 : #304B6E0D;
+    out property <color> nav-press: dark ? #B2C5E731 : #304B6E24;
+    out property <color> nav-file: dark ? #E6BE86 : #855E2D;
+    out property <color> nav-document: dark ? #95C7EE : #28648D;
+    out property <color> nav-developer: dark ? #C2B4EE : #645590;
+    out property <color> control: dark ? #373D47 : #FFFFFF;
+    out property <color> control-line: dark ? #4D5663 : #D5DCE6;
+    out property <color> control-edge: dark ? #20242A : #C5CDD8;
+    out property <color> field-edge: dark ? #8F9BAA : #7C8796;
+    out property <color> control-hover: dark ? #434B57 : #F1F5FA;
+    out property <color> control-press: dark ? #303640 : #E8EEF6;
+    out property <color> check-line: dark ? #A7B3C3 : #758091;
+    out property <color> disabled-bg: dark ? #30353E : #E7EBF0;
+    out property <color> disabled-ink: dark ? #A1ACBB : #606B7A;
     out property <color> close-hover: #C42B1C;
-    out property <color> kbd-bg: dark ? #383838 : #F5F5F5;
-    out property <color> pill-active: dark ? #404040 : base;
+    out property <color> kbd-bg: inset;
+    out property <color> pill-active: dark ? #394454 : base;
 
-    out property <color> info-bg: dark ? #17364B : #E8F3FD;
-    out property <color> info-line: dark ? #28546F : #C6E2F8;
+    out property <color> info-bg: dark ? #22394E : #E9F3FD;
+    out property <color> info-line: dark ? #3E607E : #C9DEF3;
     out property <color> danger-bg: dark ? #442726 : #FDE7E9;
     out property <color> danger-line: dark ? #6E3839 : #F3C9CC;
     out property <color> warning-bg: dark ? #433519 : #FFF4CE;
     out property <color> warning-line: dark ? #735E2D : #EADBA3;
-    out property <color> tip-bg: dark ? #323232 : #FCFCFC;
+    out property <color> tip-bg: soft;
     out property <color> tip-ink: ink;
-    out property <color> tip-line: dark ? #474747 : #DCDCDC;
+    out property <color> tip-line: control-line;
     out property <color> shadow: dark ? #00000066 : #0000000D;
     out property <color> shadow-pop: dark ? #00000080 : #00000029;
     out property <color> scrim: dark ? #0000008C : #00000052;
+
+    // 实心控件按禁用 → 按下 → 悬停 → 静止的优先级取色。
+    public pure function control-fill(enabled: bool, emphasized: bool, hovered: bool, pressed: bool) -> color {
+        return !enabled ? self.disabled-bg
+            : emphasized ? (pressed ? self.accent-press : hovered ? self.accent-hover : self.accent)
+            : pressed ? self.control-press : hovered ? self.control-hover : self.control;
+    }
+
+    public pure function hover-fill(enabled: bool, hovered: bool, pressed: bool) -> color {
+        return !enabled ? transparent : pressed ? self.nav-press : hovered ? self.nav-hover : transparent;
+    }
 }

@@ -22,7 +22,7 @@ fn welink_unconfigured_page_keeps_setup_visible_and_start_disabled() {
                             [
                                 ("name".to_owned(), Value::String(tool.name.into())),
                                 ("id".to_owned(), Value::String(tool.id.into())),
-                                ("summary".to_owned(), Value::String(tool.summary.into())),
+                                ("category".to_owned(), Value::String(tool.category.into())),
                             ]
                             .into_iter()
                             .collect(),
@@ -162,7 +162,7 @@ fn red_clipboard_renders_controls_and_recent_uploads_at_supported_sizes() {
                         object([
                             ("name", text(tool.name)),
                             ("id", text(tool.id)),
-                            ("summary", text(tool.summary)),
+                            ("category", text(tool.category)),
                         ])
                     })
                     .collect(),
@@ -424,6 +424,291 @@ fn extract_empty_failure_list_keeps_intro_adjacent_and_pagination_visible() {
                     }
                 }
             }
+        }
+    });
+}
+
+fn show_registry_tools(view: &View, filter: Option<&str>) {
+    let tools = jchtools_gui::registry::tools();
+    view.set("tool-count", f64::from(u32::try_from(tools.len()).unwrap()));
+    view.set(
+        "tools",
+        Value::Model(slint::ModelRc::new(slint::VecModel::from(
+            tools
+                .iter()
+                .filter(|tool| filter.is_none_or(|category| tool.category == category))
+                .map(|tool| {
+                    Value::Struct(
+                        [
+                            ("id", tool.id),
+                            ("name", tool.name),
+                            ("category", tool.category),
+                        ]
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), Value::String(value.into())))
+                        .collect(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ))),
+    );
+}
+
+/// U-05：两档窗口的完整首屏不能因为页面布局变化而裁掉入口操作。
+#[test]
+fn every_page_keeps_its_first_action_inside_the_window() {
+    with_review_remediation_view(|view| {
+        show_registry_tools(view, None);
+
+        for (width, height, theme) in [(960, 620, 2), (1120, 720, 1)] {
+            view.window.set_size(PhysicalSize::new(width, height));
+            view.pixels = SharedPixelBuffer::new(width, height);
+            view.set("theme", theme);
+            for (screen, id, anchor) in [
+                (0, "directory-organizer", "开始分析"),
+                (1, "about", "检查更新"),
+                (2, "recursive-extract", "开始解压"),
+                (3, "md-organizer", "开始合并"),
+                (4, "git-tools", "开始"),
+                (5, "markdown-converter", "开始转换"),
+                (6, "snap-ocr", "保存快捷键"),
+                (7, "settings", "保存启动设置"),
+                (8, "codeagent", "测试连通性"),
+                (9, "scheduled-tasks", "新增任务"),
+                (10, "system-pressure", "开始记录"),
+                (11, "meeting-booking", "账号设置"),
+                (12, "cross-clipboard", "测试连接"),
+                (13, "welink-forwarding", "启动转发"),
+                (14, "red-zone-clipboard", "启动"),
+                (15, "proxy-management", "刷新"),
+            ] {
+                let active = if screen == 1 || screen == 7 { "" } else { id };
+                view.set("active-tool-id", Value::String(active.into()));
+                view.set("screen", screen);
+                view.render();
+                let context = format!("workspace-{id}-{width}x{height}");
+                view.screenshot(&context);
+                let button = view.button(anchor);
+                let point = button.absolute_position();
+                let size = button.size();
+                assert!(
+                    point.x >= 216.0
+                        && point.y >= 46.0
+                        && f64::from(point.x + size.width) <= f64::from(width)
+                        && f64::from(point.y + size.height) <= f64::from(height),
+                    "{context}：首屏操作「{anchor}」不能超出工作区：{point:?} {size:?}"
+                );
+            }
+        }
+    });
+}
+
+/// U-14：实际软件帧呈现选中和已知进度的中间态，布局和实际数据不等待动画。
+#[test]
+fn shared_motion_interpolates_pixels_without_delaying_state() {
+    with_review_remediation_view(|view| {
+        view.render();
+        let nav = view.button("设置");
+        let nav_position = nav.absolute_position();
+        let before = view.pixels_in(&nav);
+        view.set("screen", 7);
+        view.render_after(0);
+        assert!(view.has_button("保存启动设置"));
+        view.render_after(45);
+        let mid = view.pixels_in(&nav);
+        view.screenshot("motion-navigation-45ms");
+        view.render_after(180);
+        let settled = view.pixels_in(&nav);
+        view.screenshot("motion-navigation-settled");
+        assert!(before != mid && mid != settled, "选中反馈应有中间帧");
+        assert_eq!(nav.absolute_position(), nav_position);
+        view.render_after(180);
+        assert!(settled == view.pixels_in(&nav), "选中反馈结束后应保持静止");
+
+        view.set("screen", 0);
+        view.set("busy", true);
+        view.set("progress", 0.2);
+        view.render();
+        let progress = |view: &View, label: &str| {
+            ElementHandle::find_by_accessible_label(&view.ui, label)
+                .next()
+                .expect("进度应立即反映实际数据")
+        };
+        let before = view.pixels_in(&progress(view, "进度 20%"));
+        view.set("progress", 0.8);
+        view.render_after(0);
+        let bar = progress(view, "进度 80%");
+        view.render_after(45);
+        let mid = view.pixels_in(&bar);
+        view.screenshot("motion-progress-45ms");
+        view.render_after(180);
+        let settled = view.pixels_in(&bar);
+        view.screenshot("motion-progress-settled");
+        assert!(before != mid && mid != settled, "已知进度填充应有中间帧");
+        let leading = 4 * 3;
+        let center = bar.size().width as usize / 2 * 3;
+        assert_eq!(
+            &before[leading..leading + 3],
+            &settled[center..center + 3],
+            "已知进度应从左缘填充，80% 时覆盖中点"
+        );
+        assert_ne!(
+            &before[center..center + 3],
+            &settled[center..center + 3],
+            "20% 时不应填充中点"
+        );
+        view.render_after(180);
+        assert!(settled == view.pixels_in(&bar), "进度不变时应保持静止");
+    });
+}
+
+/// P-02 / U-05：默认窗口按类显示全部工具；最小窗口滚动工具不挤掉设置和关于。
+#[test]
+fn sidebar_groups_visible_tools_and_keeps_footer_fixed() {
+    with_review_remediation_view(|view| {
+        let tools = jchtools_gui::registry::tools();
+        let labels = |view: &View, label: &str| {
+            ElementHandle::find_by_accessible_label(&view.ui, label).count()
+        };
+        show_registry_tools(view, None);
+        view.render();
+        for category in ["文件", "文档", "开发"] {
+            assert_eq!(labels(view, category), 1, "每个非空分类只应显示一次");
+        }
+        let settings_y = view.button("设置").absolute_position().y;
+        for tool in tools {
+            let item = view.button(tool.name);
+            assert!(item.absolute_position().y + item.size().height < settings_y);
+        }
+        view.screenshot("organizer-sidebar-light");
+        view.set("screen", 7);
+        view.set("active-tool-id", Value::String("".into()));
+        view.set("snap-connected", true);
+        view.set("snap-ready", true);
+        view.set("snap-autostart", true);
+        view.set("snap-autostart-draft", true);
+        view.set(
+            "snap-service-status",
+            Value::String("后台服务已连接".into()),
+        );
+        view.render();
+        view.screenshot("windows-settings-light");
+
+        view.window.set_size(PhysicalSize::new(960, 620));
+        view.pixels = SharedPixelBuffer::new(960, 620);
+        view.set("theme", 2);
+        view.set("screen", 2);
+        view.set("active-tool-id", Value::String("recursive-extract".into()));
+        view.set("status", Value::String("目录已就绪".into()));
+        view.set("metrics", Value::String("尚未解压".into()));
+        view.set("directory", Value::String("D:\\Downloads".into()));
+        view.render();
+        view.screenshot("extract-sidebar-dark-960x620");
+        let footer_before = ["设置", "关于"].map(|name| view.button(name).absolute_position());
+        view.ui
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(100.0, 260.0),
+                delta_x: 0.0,
+                delta_y: -400.0,
+            });
+        view.render();
+        let last = view.button(tools.last().unwrap().name);
+        assert!(last.absolute_position().y + last.size().height < footer_before[0].y);
+        assert_eq!(
+            footer_before,
+            ["设置", "关于"].map(|name| view.button(name).absolute_position())
+        );
+
+        show_registry_tools(view, Some("文档"));
+        view.render();
+        assert_eq!(labels(view, "文件"), 0);
+        assert_eq!(labels(view, "开发"), 0);
+        assert_eq!(labels(view, "文档"), 1);
+        assert!(view.has_button("截图 OCR"));
+
+        show_registry_tools(view, Some("无匹配分类"));
+        view.render();
+        assert_eq!(labels(view, "未找到匹配的工具"), 1);
+        assert_eq!(labels(view, "文档"), 0);
+        assert!(view.has_button("设置"));
+
+        show_registry_tools(view, None);
+        view.set("screen", 7);
+        view.set("active-tool-id", Value::String("".into()));
+        view.render();
+        view.screenshot("windows-settings-dark-960x620");
+    });
+}
+
+/// U-05：默认窗口完整露出九条规则，长目录和状态不挤压操作栏。
+#[test]
+fn default_file_workspace_keeps_nine_rules_and_full_action() {
+    with_review_remediation_view(|view| {
+        view.set(
+            "rules",
+            Value::Model(slint::ModelRc::new(slint::VecModel::from(
+                (1..=9)
+                    .map(|number| {
+                        Value::Struct(
+                            [
+                                (
+                                    "key".to_owned(),
+                                    Value::String(format!("rule-{number}").into()),
+                                ),
+                                (
+                                    "title".to_owned(),
+                                    Value::String(format!("规则 {number}").into()),
+                                ),
+                                ("hint".to_owned(), Value::String("可调整的处理规则".into())),
+                                ("kind".to_owned(), Value::Number(0.0)),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ))),
+        );
+        let long_path = format!("D:\\{}", "很长的文件夹名\\".repeat(50));
+        view.set("directory", Value::String(long_path.clone().into()));
+        view.set(
+            "status",
+            Value::String(format!("将要处理：{long_path}").into()),
+        );
+        for (screen, action, callback) in [
+            (0, "开始分析", "request-start"),
+            (2, "开始解压", "request-extract-start"),
+        ] {
+            view.set("screen", screen);
+            let called = Rc::new(Cell::new(false));
+            let seen = Rc::clone(&called);
+            view.ui
+                .set_callback(callback, move |_| {
+                    seen.set(true);
+                    Value::Void
+                })
+                .unwrap();
+            view.render();
+            let list = ElementHandle::find_by_element_type_name(&view.ui, "ListView")
+                .next()
+                .unwrap();
+            let last = ElementHandle::find_by_accessible_label(&view.ui, "规则 9")
+                .next()
+                .expect("最后一条规则应在首屏");
+            let row_height = 44.0;
+            assert!(
+                list.size().height >= 9.0 * row_height,
+                "规则列表高度不足：{:?}",
+                list.size()
+            );
+            let button = view.button(action);
+            let position = button.absolute_position();
+            let size = button.size();
+            assert!(last.absolute_position().y + last.size().height < position.y);
+            assert!(position.x + size.width <= 1120.0 && position.y + size.height <= 720.0);
+            view.click(action);
+            assert!(called.get());
         }
     });
 }

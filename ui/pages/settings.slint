@@ -2,23 +2,13 @@
 import { W3Settings } from "./meeting.slint";
 import { WeLinkKeyView } from "./welink-forwarding.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, ProgressBar, AppButton, Check, Field, Ico } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
-component SettingRow inherits HorizontalLayout {
-    in property <string> title;
-    in property <int> icon;
-    spacing: 12px;
-    cross-axis-alignment: center;
+component GroupTitle inherits Label {
+    color: Design.text-muted;
+    font-weight: 600;
     vertical-stretch: 0;
-    Ico { kind: root.icon; width: 20px; height: 20px; }
-    Label { text: root.title; font-weight: 600; }
-    @children
-}
-
-component Divider inherits Rectangle {
-    height: 1px;
-    background: Design.line-soft;
 }
 
 export component SettingsPage inherits ScrollView {
@@ -83,24 +73,22 @@ export component SettingsPage inherits ScrollView {
     in property <bool> snap-ready;
     private property <bool> changed: root.snap-autostart != root.snap-autostart-draft;
     private property <bool> diagnostic: root.snap-asset-detail != "" || root.snap-error != "";
+    // 与 SettingHeader 的图标加间距一致，卡片正文对齐标题。
+    private property <length> detail-indent: Design.space-lg + Design.space-lg;
     content-width: root.visible-width;
     VerticalLayout {
         width: min(root.visible-width, 980px);
-        padding-right: 12px;
+        padding-right: Design.space-md;
         padding-bottom: 24px;
-        spacing: 12px;
+        spacing: 6px;
 
+        GroupTitle { text: "应用后台"; }
         Surface {
-            VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-                SettingRow {
+            CardContent {
+                SettingHeader {
                     icon: 20; title: "后台启动";
-                    Muted {
-                        horizontal-stretch: 1;
-                        text: root.changed ? "未保存" : "仅启动托盘服务";
-                        color: root.changed ? Design.warning-ink : Design.text-muted;
-                    }
+                    detail: root.changed ? "启动设置未保存" : "仅启动托盘服务，不打开主窗口";
+                    detail-tone: root.changed ? Design.warning-ink : Design.text-muted;
                     Check {
                         text: "登录时自动启动后台服务";
                         checked: root.snap-autostart-draft;
@@ -113,16 +101,13 @@ export component SettingsPage inherits ScrollView {
                         clicked => { root.snap-save-settings(); }
                     }
                 }
-                Divider {}
-                SettingRow {
+            }
+        }
+        Surface {
+            CardContent {
+                SettingHeader {
                     icon: 6; title: "截图识别";
-                    Rectangle { width: 8px; height: 8px; border-radius: 4px;
-                        background: root.snap-connected ? Design.success : Design.muted-2;
-                    }
-                    Muted {
-                        text: root.snap-service-status == "后台服务未连接，请查看设置页" ? "后台未连接" : root.snap-service-status;
-                        min-width: 0px; horizontal-stretch: 1; wrap: char-wrap;
-                    }
+                    detail: root.snap-service-status == "后台服务未连接，请查看设置页" ? "后台未连接" : root.snap-service-status;
                     if !root.recovery: AppButton {
                         text: root.service-open ? "收起" : "服务维护";
                         icon: root.service-open ? 23 : 9; subtle: true;
@@ -135,17 +120,17 @@ export component SettingsPage inherits ScrollView {
                     content-width: snap-settings-detail.visible-width;
                     content-height: snap-settings-detail-text.height;
                     snap-settings-detail-text := Text {
-                        x: 0px; y: 0px;
-                        width: snap-settings-detail.visible-width - 12px;
+                        x: root.detail-indent; y: 0px;
+                        width: snap-settings-detail.visible-width - self.x - Design.space-md;
                         height: self.preferred-height;
                         text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
                         color: Design.text-muted;
-                        wrap: word-wrap;
+                        wrap: char-wrap;
                     }
                 }
                 if root.recovery || root.service-open: HorizontalLayout {
-                    spacing: 8px;
-                    padding-left: 32px;
+                    spacing: Design.space-sm;
+                    padding-left: root.detail-indent;
                     cross-axis-alignment: center;
                     Muted {
                         min-width: 0px; horizontal-stretch: 1;
@@ -167,42 +152,46 @@ export component SettingsPage inherits ScrollView {
                         clicked => { root.snap-retry-load(); }
                     }
                 }
-                if root.snap-initializing: ProgressBar { progress: -1; }
-                if root.snap-initializing: HorizontalLayout {
-                    spacing: 8px;
-                    cross-axis-alignment: center;
-                    Muted { text: root.snap-progress; horizontal-stretch: 1; }
-                    AppButton {
-                        text: "取消初始化"; enabled: root.confirm-kind == 0;
-                        clicked => { root.snap-cancel-initialize(); }
+                if root.snap-initializing: VerticalLayout {
+                    padding-left: root.detail-indent;
+                    spacing: Design.space-sm;
+                    ProgressBar { progress: -1; }
+                    HorizontalLayout {
+                        spacing: Design.space-sm;
+                        cross-axis-alignment: center;
+                        Muted {
+                            text: root.snap-progress; wrap: char-wrap;
+                            min-width: 0px; horizontal-stretch: 1;
+                        }
+                        AppButton {
+                            text: "取消初始化"; enabled: root.confirm-kind == 0;
+                            clicked => { root.snap-cancel-initialize(); }
+                        }
                     }
                 }
             }
         }
 
+        GroupTitle { text: "账号与密钥"; }
         Surface {
             vertical-stretch: 0;
-            VerticalLayout {
-                padding: 16px; spacing: 8px;
-                SettingRow {
+            CardContent {
+                SettingHeader {
                     icon: 7; title: "WeLink 数据库密钥";
-                    Muted {
-                        text: root.welink-key.error != "" ? "配置状态不可用"
-                            : !root.welink-key.known ? "正在读取…"
-                            : root.welink-key.configured ? "已保存" : "未配置";
-                        color: root.welink-key.error != "" ? Design.danger-ink : Design.text-muted;
-                        horizontal-stretch: 1; min-width: 0px;
-                    }
+                    detail: root.welink-key.error != "" ? "配置状态不可用"
+                        : !root.welink-key.known ? "正在读取…"
+                        : root.welink-key.configured ? "已保存" : "未配置";
+                    detail-tone: root.welink-key.error != "" ? Design.danger-ink : Design.text-muted;
                 }
                 VerticalLayout {
-                    padding-left: 32px; spacing: 8px;
+                    padding-left: root.detail-indent; spacing: Design.space-xs;
                     HorizontalLayout {
-                        spacing: 8px; cross-axis-alignment: center;
+                        spacing: Design.space-sm; cross-axis-alignment: center;
                         welink-key-input := Field {
                             accessible-label: "WeLink 数据库密钥（DB Key）";
                             password: true;
                             enabled: root.can-edit-welink-key;
-                            horizontal-stretch: 1;
+                            min-width: 0px; horizontal-stretch: 1;
                             placeholder-text: root.welink-key.configured ? "输入新 DB Key 以替换" : "输入 DB Key";
                             accepted => { root.submit-welink-key(); }
                         }
@@ -232,13 +221,12 @@ export component SettingsPage inherits ScrollView {
 
         W3Settings { confirm-kind: root.confirm-kind; }
 
+        GroupTitle { text: "共享组件与下载"; }
         Surface {
-            VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-                SettingRow {
+            CardContent {
+                SettingHeader {
                     icon: 3; title: "文档与 OCR";
-                    Muted { text: root.settings-release == "" ? "Xberg" : root.settings-release; horizontal-stretch: 1; min-width: 0px; wrap: char-wrap; }
+                    detail: root.settings-release == "" ? "随安装包提供的文档与 OCR 组件" : root.settings-release;
                     AppButton {
                         text: "检查已安装组件";
                         enabled: root.confirm-kind == 0 && (root.settings-loaded || root.settings-load-failed)
@@ -248,11 +236,17 @@ export component SettingsPage inherits ScrollView {
                     }
                 }
                 VerticalLayout {
-                    padding-left: 32px; spacing: 6px;
+                    padding-left: root.detail-indent; spacing: Design.space-xs;
                     HorizontalLayout {
-                        spacing: 16px; cross-axis-alignment: start;
-                        Label { text: "文档转换与图片 OCR：" + root.settings-document-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
-                        Label { text: "截图 OCR：" + root.settings-snapshot-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                        spacing: Design.space-lg; cross-axis-alignment: start;
+                        Label {
+                            text: "文档转换与图片 OCR：" + root.settings-document-status; wrap: char-wrap;
+                            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                        }
+                        Label {
+                            text: "截图 OCR：" + root.settings-snapshot-status; wrap: char-wrap;
+                            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                        }
                     }
                     Muted { text: "当前共享目录：" + (root.convert-runtime-dir == "" ? "未找到，请使用安装包修复或重装" : root.convert-runtime-dir); wrap: char-wrap; }
                     if root.settings-load-failed || (root.settings-loaded && (root.convert-runtime-dir == "" || root.settings-document-status != "已安装" || root.settings-snapshot-status != "已安装")): Muted {
@@ -260,10 +254,13 @@ export component SettingsPage inherits ScrollView {
                         color: Design.warning-ink;
                     }
                 }
-                Divider {}
-                SettingRow {
+            }
+        }
+        Surface {
+            CardContent {
+                SettingHeader {
                     icon: 11; title: "音视频转写";
-                    Muted { text: "可选"; horizontal-stretch: 1; }
+                    detail: "可选组件，按需下载";
                     if root.convert-initializing: AppButton {
                         text: "取消下载"; enabled: root.confirm-kind == 0;
                         clicked => { root.settings-action("cancel"); }
@@ -275,12 +272,18 @@ export component SettingsPage inherits ScrollView {
                     }
                 }
                 VerticalLayout {
-                    padding-left: 32px; spacing: 6px;
-                    Label { text: "音视频转写：" + root.settings-media-status; wrap: word-wrap; }
+                    padding-left: root.detail-indent; spacing: Design.space-xs;
+                    Label { text: "音视频转写：" + root.settings-media-status; wrap: char-wrap; }
                     HorizontalLayout {
-                        spacing: 16px; cross-axis-alignment: start;
-                        Muted { text: "FFmpeg 及配套运行库：" + root.settings-ffmpeg-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
-                        Muted { text: "SenseVoice / VAD 音频模型：" + root.settings-audio-model-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                        spacing: Design.space-lg; cross-axis-alignment: start;
+                        Muted {
+                            text: "FFmpeg 及配套运行库：" + root.settings-ffmpeg-status; wrap: char-wrap;
+                            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                        }
+                        Muted {
+                            text: "SenseVoice / VAD 音频模型：" + root.settings-audio-model-status; wrap: char-wrap;
+                            min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                        }
                     }
                     if root.convert-initializing || root.convert-runtime-saving: ProgressBar { progress: -1; }
                     if root.settings-status != "": Label {
@@ -288,10 +291,13 @@ export component SettingsPage inherits ScrollView {
                         color: root.settings-audio-failed || root.settings-load-failed ? Design.danger-ink : Design.ink;
                     }
                 }
-                Divider {}
-                SettingRow {
+            }
+        }
+        Surface {
+            CardContent {
+                SettingHeader {
                     icon: 17; title: "下载与代理";
-                    Muted { text: "Windows 手动代理 · 不支持 PAC / WPAD"; horizontal-stretch: 1; min-width: 0px; }
+                    detail: "Windows 手动代理 · 不支持 PAC / WPAD";
                     AppButton {
                         text: root.network-open ? "收起" : "连接详情";
                         icon: root.network-open ? 23 : 9; subtle: true;
@@ -299,7 +305,7 @@ export component SettingsPage inherits ScrollView {
                     }
                 }
                 if root.network-open: VerticalLayout {
-                    padding-left: 32px; spacing: 6px;
+                    padding-left: root.detail-indent; spacing: Design.space-xs;
                     Muted { text: "组件下载：代理连接失败时直连重试一次。使用系统信任的证书，验证失败即停止下载。"; }
                     Muted { text: "Git：优先使用 Git 或环境配置，否则遵循 Windows 手动代理及例外表。代理失败不强制直连。"; }
                 }

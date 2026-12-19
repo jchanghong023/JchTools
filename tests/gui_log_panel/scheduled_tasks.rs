@@ -131,13 +131,19 @@ fn scheduled_tasks_layout_at_minimum_and_standard_sizes() {
         );
         view.set(
             "scheduled-runs",
-            model(vec![row(&[
-                ("id", Value::String("10".into())),
-                (
-                    "summary",
-                    Value::String("2026-11-03 09:00 · 手动 · 成功".into()),
-                ),
-            ])]),
+            model(
+                (10..16)
+                    .map(|id| {
+                        row(&[
+                            ("id", Value::String(id.to_string().into())),
+                            (
+                                "summary",
+                                Value::String(format!("执行记录 {id} · 手动 · 成功").into()),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
         );
         view.set("scheduled-selected-run", Value::String("10".into()));
         view.set(
@@ -146,6 +152,14 @@ fn scheduled_tasks_layout_at_minimum_and_standard_sizes() {
         );
         let saves = Rc::new(Cell::new(0));
         let exports = Rc::new(Cell::new(0));
+        let selected_run = Rc::new(RefCell::new(None));
+        let selection = Rc::clone(&selected_run);
+        view.ui
+            .set_callback("scheduled-select-run", move |args| {
+                *selection.borrow_mut() = args.first().cloned();
+                Value::Void
+            })
+            .unwrap();
         for (name, count) in [
             ("scheduled-save", saves.clone()),
             ("scheduled-export-log", exports.clone()),
@@ -252,6 +266,49 @@ fn scheduled_tasks_layout_at_minimum_and_standard_sizes() {
                 ],
             );
             visible(view, "ScheduledTasksPage::scheduled-run-summary");
+
+            reveal(view, &["ScheduledTasksPage::run-scroll"]);
+            let history = visible(view, "ScheduledTasksPage::run-scroll");
+            let position = history.absolute_position();
+            let size = history.size();
+            view.ui
+                .window()
+                .dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(
+                        position.x + size.width / 2.0,
+                        position.y + size.height / 2.0,
+                    ),
+                    delta_x: 0.0,
+                    delta_y: -400.0,
+                });
+            view.render();
+            let oldest =
+                ElementHandle::find_by_accessible_label(&view.ui, "执行记录 15 · 手动 · 成功")
+                    .find(|element| fully_inside(element, &history))
+                    .expect("历史独立滚动后应完整显示首屏之外的记录");
+            let summary = oldest.absolute_position();
+            let summary_midline = summary.y + oldest.size().height / 2.0;
+            let select = ElementHandle::find_by_accessible_label(&view.ui, "查看")
+                .find(|element| {
+                    let position = element.absolute_position();
+                    fully_inside(element, &history)
+                        && position.y <= summary_midline
+                        && position.y + element.size().height >= summary_midline
+                })
+                .expect("滚动后该记录的查看操作应与记录同行");
+            let p = select.absolute_position();
+            let s = select.size();
+            *selected_run.borrow_mut() = None;
+            view.click_at(LogicalPosition::new(
+                p.x + s.width / 2.0,
+                p.y + s.height / 2.0,
+            ));
+            assert_eq!(
+                *selected_run.borrow(),
+                Some(Value::String("15".into())),
+                "滚动后点击查看必须选中对应历史"
+            );
+
             reveal(
                 view,
                 &[

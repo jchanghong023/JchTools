@@ -6,7 +6,13 @@ import { ComboBox, TextEdit } from "std-widgets.slint";
 
 
 export component Label inherits Text { color: Design.text; font-size: Design.body-size; }
-export component Muted inherits Text { color: Design.text-muted; font-size: 12px; wrap: word-wrap; }
+export component Muted inherits Text { color: Design.text-muted; font-size: Design.subtitle-size; wrap: word-wrap; }
+export component PageTitle inherits Label {
+    font-size: Design.page-title-size;
+    font-weight: 600;
+    vertical-alignment: center;
+    overflow: elide;
+}
 
 export component Surface inherits Rectangle {
     in property <length> radius: Design.panel-radius;
@@ -18,6 +24,14 @@ export component Surface inherits Rectangle {
     drop-shadow-color: root.pop ? Design.shadow-pop : transparent;
     drop-shadow-blur: root.pop ? 12px : 0px;
     drop-shadow-offset-y: root.pop ? 4px : 0px;
+}
+
+// 普通卡片内容共用留白；表格、模态与紧凑操作栏仍可按用途布局。
+export component CardContent inherits VerticalLayout {
+    padding: Design.space-md;
+    padding-left: Design.space-lg;
+    padding-right: Design.space-lg;
+    spacing: Design.space-sm;
 }
 
 // 窗口、标题栏、关于页与托盘共用同一张带透明圆角的图标。
@@ -190,8 +204,9 @@ export component NavItem inherits Rectangle {
     in property <bool> active: false;
     in property <bool> enabled: true;
     in property <int> icon: -1;
+    in property <brush> icon-tint: Design.text-muted;
     callback clicked();
-    height: 36px;
+    height: Design.control-height;
     border-radius: Design.control-radius;
     accessible-role: button;
     accessible-label: root.text;
@@ -202,31 +217,33 @@ export component NavItem inherits Rectangle {
     border-width: root.enabled && fs.has-focus ? 2px : 0px;
     border-color: Design.accent-ink;
     background: root.active && root.enabled ? Design.nav-selected : transparent;
+    animate background { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled; }
     Rectangle {
         border-radius: Design.control-radius;
-        background: root.active || touch.pressed ? Design.press : Design.hover;
+        background: touch.pressed ? Design.nav-press : Design.nav-hover;
         opacity: root.enabled && !fs.has-focus && (touch.has-hover || touch.pressed) ? 1 : 0;
-        animate opacity { duration: 90ms; easing: ease-out; }
+        animate opacity { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled && !touch.pressed; }
     }
 
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
-    if root.active: Rectangle {
-        x: 0px; y: (root.height - self.height) / 2; width: 3px; height: touch.pressed ? 10px : 16px;
-        animate height { duration: 100ms; easing: ease-out; }
-        border-radius: 1.5px; background: root.enabled ? Design.accent : Design.muted-2;
+    Rectangle {
+        x: 4px; y: (root.height - self.height) / 2; width: 3px;
+        height: !root.active ? 0px : touch.pressed ? 10px : 16px;
+        animate height { duration: Design.motion-selection; easing: ease-out; enabled: root.active && root.enabled && !touch.pressed; }
+        border-radius: 1.5px; background: root.enabled ? Design.accent : Design.disabled-ink;
     }
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 8px;
-        spacing: 12px;
+        padding-left: Design.space-md;
+        padding-right: Design.space-sm;
+        spacing: Design.space-md;
         cross-axis-alignment: center;
         if root.icon >= 0: Ico {
             kind: root.icon; width: 20px; height: 20px;
-            tint: root.enabled ? Design.text : Design.muted-2;
+            tint: !root.enabled ? Design.disabled-ink : root.active ? Design.accent-ink : root.icon-tint;
         }
         Label {
             text: root.text; vertical-alignment: center; overflow: elide;
-            color: root.enabled ? Design.text : Design.muted-2;
+            color: root.enabled ? Design.text : Design.disabled-ink;
             font-weight: root.active ? 600 : 400;
         }
     }
@@ -249,14 +266,16 @@ export component Pill inherits Rectangle {
     fs := ActionFocus { enabled: root.enabled; activated => { root.clicked(); } }
     border-width: root.enabled && fs.has-focus ? 2px : (root.enabled && root.active ? 1px : 0px);
     border-color: root.enabled && fs.has-focus ? Design.accent-ink : Design.line;
-    background: !root.enabled ? transparent : touch.pressed ? Design.press : touch.has-hover ? Design.hover
-        : root.active ? Design.pill-active : transparent;
+    background: root.enabled && root.active
+        ? (touch.pressed ? Design.control-press : touch.has-hover ? Design.control-hover : Design.pill-active)
+        : Design.hover-fill(root.enabled, touch.has-hover, touch.pressed);
+    animate background { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled && !touch.pressed; }
 
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
     Text {
-        text: root.text; font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
+        text: root.text; font-size: Design.subtitle-size; horizontal-alignment: center; vertical-alignment: center;
         width: 100%; height: 100%; overflow: elide;
-        color: !root.enabled ? Design.muted-2 : root.foreground;
+        color: !root.enabled ? Design.disabled-ink : root.foreground;
         font-weight: root.active ? 600 : 500;
     }
 }
@@ -270,7 +289,8 @@ export component Tab inherits Rectangle {
     callback clicked();
     height: 34px;
     border-radius: Design.control-radius;
-    background: !root.enabled ? transparent : touch.pressed ? Design.press : touch.has-hover ? Design.hover : transparent;
+    background: Design.hover-fill(root.enabled, touch.has-hover, touch.pressed);
+    animate background { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled && !touch.pressed; }
     accessible-role: tab;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
@@ -285,14 +305,16 @@ export component Tab inherits Rectangle {
         x: 8px; width: root.width - 16px; height: root.height;
         text: root.text; font-size: Design.body-size;
         horizontal-alignment: center; vertical-alignment: center; overflow: elide;
-        color: !root.enabled ? Design.muted-2 : root.active ? (root.accent ? Design.accent-ink : Design.ink) : Design.text-muted;
+        color: !root.enabled ? Design.disabled-ink : root.active ? (root.accent ? Design.accent-ink : Design.ink) : Design.text-muted;
         font-weight: root.active ? 600 : 500;
     }
-    if root.active: Rectangle {
-        width: min(24px, root.width - 16px); height: root.accent ? 3px : 2px;
+    Rectangle {
+        width: root.active ? clamp(root.width - 16px, 0px, 24px) : 0px;
+        height: root.accent ? 3px : 2px;
         x: (root.width - self.width) / 2; y: root.height - self.height;
+        animate width { duration: Design.motion-selection; easing: ease-out; enabled: root.active && root.enabled; }
         border-radius: 1px;
-        background: root.enabled ? Design.accent : Design.muted-2;
+        background: root.enabled ? Design.accent : Design.disabled-ink;
     }
 }
 
@@ -305,15 +327,19 @@ export component ProgressBar inherits Rectangle {
     accessible-role: progress-indicator;
     accessible-label: root.progress >= 0 ? ("进度 " + round(root.progress * 100) + "%") : "正在处理，总量未知";
     property <bool> sweep: false;
-    // bar-width 以组件自身宽度为基准：本组件宽度完全由外层布局分配（不要改成内容自适应，
-    // 否则"填充宽度依赖自身宽度"会形成绑定环），因此这里读 root.width 是安全的。
-    property <length> bar-width: root.progress >= 0 ? root.width * min(root.progress, 1.0) : root.width / 4;
     Timer { interval: 850ms; running: root.progress < 0; triggered => { root.sweep = !root.sweep; } }
-    Rectangle {
-        width: root.bar-width; height: parent.height; border-radius: 2px;
+    if root.progress < 0: Rectangle {
+        width: root.width / 4; height: parent.height; border-radius: 2px;
         background: Design.bar;
-        x: root.progress >= 0 ? 0px : (root.sweep ? root.width - self.width : 0px);
+        x: root.sweep ? root.width - self.width : 0px;
         animate x { duration: 850ms; easing: ease-in-out; }
+    }
+    if root.progress >= 0: Rectangle {
+        // 仅缓动填充比例；窗口缩放及未知/已知状态切换不沿用旧光带位置。
+        property <float> fill: min(root.progress, 1.0);
+        animate fill { duration: Design.motion-selection; easing: ease-out; }
+        x: 0px; width: root.width * self.fill; height: parent.height; border-radius: 2px;
+        background: Design.bar;
     }
 }
 
@@ -379,7 +405,7 @@ export component HintTip inherits Rectangle {
     drop-shadow-offset-y: 4px;
 
     VerticalLayout { padding: 12px;
-        Text { text: root.body; wrap: word-wrap; color: Design.tip-ink; font-size: 12px; }
+        Text { text: root.body; wrap: word-wrap; color: Design.tip-ink; font-size: Design.subtitle-size; }
     }
 }
 
@@ -393,9 +419,9 @@ export component AppButton inherits Rectangle {
     in property <int> icon: -1;
     in property <bool> small: false;
     in property <bool> subtle: false;
-    in property <length> inset: root.icon >= 0 ? 12px : 16px;
+    in property <length> inset: root.icon >= 0 ? Design.space-md : Design.space-lg;
     callback clicked();
-    height: root.small ? 32px : 36px;
+    height: root.small ? Design.compact-control-height : Design.control-height;
     // 标签自然宽度与布局内边距决定最小宽度；长邻接状态自行省略，按钮不参与多余空间拉伸。
     horizontal-stretch: 0;
     border-radius: Design.control-radius;
@@ -413,26 +439,68 @@ export component AppButton inherits Rectangle {
         width: root.width - 2 * Design.control-radius; height: 1px;
         background: Design.control-edge;
     }
-    background: !root.enabled ? Design.disabled-bg
-        : root.subtle ? (touch.pressed ? Design.press : touch.has-hover ? Design.hover : transparent)
-        : root.primary ? (touch.pressed ? Design.accent-press : touch.has-hover ? Design.accent-hover : Design.accent)
-        : (touch.pressed ? Design.control-press : touch.has-hover ? Design.control-hover : Design.control);
-    property <brush> foreground: !root.enabled ? Design.muted-2 : root.primary ? Design.on-accent
+    background: root.subtle ? Design.hover-fill(root.enabled, touch.has-hover, touch.pressed)
+        : Design.control-fill(root.enabled, root.primary, touch.has-hover, touch.pressed);
+    animate background { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled && !touch.pressed; }
+    property <brush> foreground: !root.enabled ? Design.disabled-ink : root.primary ? Design.on-accent
         : root.destructive ? Design.danger-ink : root.subtle ? Design.accent-ink : Design.text;
 
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
     HorizontalLayout {
         padding-left: root.inset;
         padding-right: root.inset;
-        spacing: 8px; cross-axis-alignment: center;
+        spacing: Design.space-sm; cross-axis-alignment: center;
         if root.icon >= 0: Ico { kind: root.icon; tint: root.foreground; }
         Text {
-            text: root.text; font-size: root.small ? 13px : Design.body-size;
+            text: root.text; font-size: root.small ? Design.subtitle-size : Design.body-size;
             font-weight: root.primary ? 600 : 400;
             min-width: self.preferred-width;
             vertical-alignment: center; horizontal-alignment: center; overflow: elide;
             color: root.foreground;
         }
+    }
+}
+
+// 设置卡片首行：图标、标题和说明对齐；右侧插入原有操作。
+export component SettingHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> detail;
+    in property <brush> detail-tone: Design.text-muted;
+    in property <int> icon;
+    min-height: Design.control-height;
+    vertical-stretch: 0;
+    spacing: Design.space-md;
+    cross-axis-alignment: center;
+
+    Ico { kind: root.icon; width: 20px; height: 20px; tint: Design.text-muted; }
+    VerticalLayout { horizontal-stretch: 1; min-width: 0px; alignment: center;
+        Label { text: root.title; font-size: Design.section-size; font-weight: 600; overflow: elide; }
+        if root.detail != "": Muted { text: root.detail; color: root.detail-tone; wrap: char-wrap; }
+    }
+    @children
+}
+
+// 文件工具固定底部操作区，长状态和规则滚动不影响按钮。
+export component FileTaskBar inherits Surface {
+    in property <string> status;
+    in property <string> detail;
+    in property <bool> busy;
+    in property <float> progress: -1;
+    vertical-stretch: 0;
+
+    CardContent { padding-top: Design.space-sm; padding-bottom: Design.space-sm; spacing: Design.space-xs;
+        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
+            Dot { tone: root.busy ? Design.accent : Design.muted-2; }
+            VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+                Label { text: root.status; overflow: elide; font-weight: 600; }
+                Muted { text: root.detail; wrap: no-wrap; overflow: elide; }
+            }
+            if root.busy && root.progress >= 0: Label {
+                text: round(root.progress * 100) + "%"; font-weight: 600; color: Design.accent-ink;
+            }
+            @children
+        }
+        if root.busy: ProgressBar { progress: root.progress; }
     }
 }
 
@@ -447,7 +515,7 @@ export component RuleBar inherits HorizontalLayout {
     height: 32px; spacing: 4px; cross-axis-alignment: center;
     for label[index] in root.sections: Pill {
         text: label; active: root.section == index; enabled: root.enabled;
-        width: label.character-count * 13px + 24px;
+        width: label.character-count * Design.subtitle-size + 2 * Design.space-md;
         border-radius: Design.control-radius;
         foreground: self.active ? Design.accent-ink : Design.text-muted;
         clicked => { root.selected(index); }
@@ -484,18 +552,16 @@ export component Toggle inherits Rectangle {
     }
     HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
         Rectangle { width: 40px; height: 20px; border-radius: 10px;
-            background: !root.enabled ? Design.disabled-bg
-                : root.checked ? (touch.pressed ? Design.accent-press : touch.has-hover ? Design.accent-hover : Design.accent)
-                : touch.pressed ? Design.control-press : touch.has-hover ? Design.control-hover : Design.control;
+            background: Design.control-fill(root.enabled, root.checked, touch.has-hover, touch.pressed);
             border-width: focus.has-focus ? 2px : root.checked && root.enabled ? 0px : 1px;
             border-color: focus.has-focus ? Design.accent-ink : root.enabled ? Design.check-line : Design.line;
             Rectangle { y: 4px; x: root.checked ? 24px : 4px; width: 12px; height: 12px;
                 border-radius: 6px;
-                background: root.checked && root.enabled ? Design.on-accent : Design.muted-2;
-                animate x { duration: 150ms; easing: ease-out; }
+                background: root.checked && root.enabled ? Design.on-accent : root.enabled ? Design.muted-2 : Design.disabled-ink;
+                animate x { duration: Design.motion-selection; easing: ease-out; enabled: root.enabled; }
             }
         }
-        Label { text: root.caption; color: root.enabled ? Design.text : Design.muted-2; }
+        Label { text: root.caption; color: root.enabled ? Design.text : Design.disabled-ink; }
     }
     touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.toggled(); } }
 }
@@ -528,40 +594,54 @@ export component Check inherits Rectangle {
             border-color: !root.enabled ? Design.line
                 : fs.has-focus ? (root.checked ? Design.on-accent : Design.accent-ink)
                 : root.checked ? Design.accent : Design.check-line;
-            background: !root.enabled ? Design.disabled-bg : root.checked
-                ? (touch.pressed ? Design.accent-press : touch.has-hover ? Design.accent-hover : Design.accent)
-                : (touch.pressed ? Design.control-press : touch.has-hover ? Design.control-hover : Design.control);
+            background: Design.control-fill(root.enabled, root.checked, touch.has-hover, touch.pressed);
             if root.checked: Path {
                 width: 14px; height: 14px;
                 viewbox-width: 14; viewbox-height: 14;
                 commands: "M2.5 7 5.5 10l6-6";
-                stroke: root.enabled ? Design.on-accent : Design.muted-2; stroke-width: 1.5px;
+                stroke: root.enabled ? Design.on-accent : Design.disabled-ink; stroke-width: 1.5px;
             }
         }
         if root.text != "": Label {
             text: root.text; vertical-alignment: center;
-            color: root.enabled ? Design.text : Design.muted-2;
+            color: root.enabled ? Design.text : Design.disabled-ink;
         }
     }
 }
 
+// 输入外框只管外观，普通输入、热键录制和草稿编辑分别保留自己的交互。
+export component FieldFrame inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <bool> field-focused;
+    in property <bool> field-hovered;
+    height: Design.control-height;
+    border-radius: Design.control-radius;
+    border-width: 1px;
+    border-color: !root.enabled ? Design.line : root.field-hovered ? Design.line-strong : Design.control-line;
+    background: root.enabled && root.field-focused ? Design.base
+        : Design.control-fill(root.enabled, false, root.field-hovered, false);
+    animate background, border-color { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled; }
+    @children
+    if root.enabled: Rectangle {
+        x: Design.control-radius; y: root.height - self.height;
+        width: root.width - 2 * Design.control-radius; height: root.field-focused ? 2px : 1px;
+        background: root.field-focused ? Design.accent : Design.field-edge;
+        animate background { duration: Design.motion-quick; easing: ease-out; }
+    }
+}
+
 // 文本输入框：保留选择、输入法和右键菜单，焦点以底部蓝线标记。
-export component Field inherits Rectangle {
+export component Field inherits FieldFrame {
     in-out property <string> text <=> input.text;
     in property <string> placeholder-text: "";
-    in property <bool> enabled: true;
     in property <bool> right-align: false;
     in property <bool> password;
     in property <int> icon: -1;
     callback edited(string);
     callback accepted();
     forward-focus: input;
-    height: 36px;
-    border-radius: Design.control-radius;
-    border-width: 1px;
-    border-color: !root.enabled ? Design.line : ta.has-hover ? Design.line-strong : Design.control-line;
-    background: !root.enabled ? Design.disabled-bg : input.has-focus ? Design.base
-        : ta.has-hover ? Design.control-hover : Design.control;
+    field-focused: input.has-focus;
+    field-hovered: ta.has-hover;
     clip: true;
     accessible-role: text-input;
     accessible-enabled: root.enabled;
@@ -573,10 +653,10 @@ export component Field inherits Rectangle {
 
     ta := TouchArea { enabled: root.enabled; mouse-cursor: MouseCursor.text; clicked => { input.focus(); } }
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        spacing: 8px; cross-axis-alignment: center;
-        if root.icon >= 0: Ico { kind: root.icon; tint: root.enabled ? Design.text-muted : Design.muted-2; }
+        padding-left: Design.space-md;
+        padding-right: Design.space-md;
+        spacing: Design.space-sm; cross-axis-alignment: center;
+        if root.icon >= 0: Ico { kind: root.icon; tint: root.enabled ? Design.text-muted : Design.disabled-ink; }
         cma := ContextMenuArea {
             enabled: root.enabled;
             horizontal-stretch: 1;
@@ -603,7 +683,7 @@ export component Field inherits Rectangle {
                     enabled: root.enabled;
                     input-type: root.password ? InputType.password : InputType.text;
                     font-size: Design.body-size;
-                    color: root.enabled ? Design.text : Design.muted-2;
+                    color: root.enabled ? Design.text : Design.disabled-ink;
                     selection-background-color: Design.accent-soft;
                     selection-foreground-color: Design.ink;
                     horizontal-alignment: root.right-align ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
@@ -620,7 +700,7 @@ export component Field inherits Rectangle {
                 Text {
                     width: 100%; height: 100%; accessible-role: none;
                     text: root.placeholder-text; font-size: Design.body-size;
-                    color: root.enabled ? Design.text-muted : Design.muted-2;
+                    color: root.enabled ? Design.text-muted : Design.disabled-ink;
                     horizontal-alignment: input.horizontal-alignment;
                     vertical-alignment: center; overflow: elide;
                     visible: input.text == "" && input.preedit-text == "";
@@ -628,10 +708,27 @@ export component Field inherits Rectangle {
             }
         }
     }
-    if root.enabled: Rectangle {
-        x: Design.control-radius; y: root.height - self.height;
-        width: root.width - 2 * Design.control-radius; height: input.has-focus ? 2px : 1px;
-        background: input.has-focus ? Design.accent : Design.field-edge;
+}
+
+// 文件工具的目录输入和浏览按钮始终留在同一行。
+export component DirectoryPicker inherits Surface {
+    in property <string> title;
+    in property <string> hint;
+    in property <bool> enabled;
+    in-out property <string> directory <=> path-field.text;
+    callback edited();
+    callback choose();
+    vertical-stretch: 0;
+
+    HorizontalLayout { padding: Design.space-sm; padding-left: Design.space-lg; padding-right: Design.space-lg;
+        spacing: Design.space-md; cross-axis-alignment: center;
+        Ico { width: 20px; height: 20px; tint: Design.text-muted; }
+        Label { width: 64px; text: root.title; font-weight: 600; }
+        path-field := Field {
+            placeholder-text: root.hint; enabled: root.enabled; horizontal-stretch: 1;
+            edited(_) => { root.edited(); }
+        }
+        AppButton { text: "选择目录…"; enabled: root.enabled; clicked => { root.choose(); } }
     }
 }
 
@@ -646,7 +743,7 @@ export component Kbd inherits Rectangle {
     border-width: 1px;
     border-color: Design.line-strong;
     HorizontalLayout { padding-left: 8px; padding-right: 8px;
-        Text { text: root.text; font-family: "Consolas"; font-size: 12px; color: Design.text;
+        Text { text: root.text; font-family: Design.mono-font; font-size: Design.caption-size; color: Design.text;
             vertical-alignment: center; horizontal-alignment: center; }
     }
 }
@@ -695,7 +792,8 @@ export component LogCard inherits Surface {
             editor := TextEdit {
                 text <=> root.body;
                 read-only: true;
-                font-size: 13px;
+                font-family: Design.mono-font;
+                font-size: Design.subtitle-size;
                 placeholder-text: "暂无运行日志，任务开始后将在这里显示。";
                 vertical-stretch: 1;
             }

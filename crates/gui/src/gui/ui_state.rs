@@ -368,7 +368,7 @@ impl From<&registry::ToolDescriptor> for ToolRow {
         ToolRow {
             id: tool.id.into(),
             name: tool.name.into(),
-            summary: tool.summary.into(),
+            category: tool.category.into(),
         }
     }
 }

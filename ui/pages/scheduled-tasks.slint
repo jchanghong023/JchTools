@@ -1,20 +1,20 @@
 import { ScrollView, ComboBox, TextEdit, Spinner } from "std-widgets.slint";
 import { Design } from "../theme.slint";
 import { ScheduledTaskRow, ScheduledRunRow } from "../model.slint";
-import { Label, Muted, Surface, Ico, AppButton, Check, Field } from "../widgets.slint";
+import { Label, Muted, PageTitle, Surface, CardContent, Ico, AppButton, Check, Field } from "../widgets.slint";
 
 component TaskFormRow inherits HorizontalLayout {
     in property <string> title;
     in property <string> error;
     vertical-stretch: 0;
-    spacing: 12px;
+    spacing: Design.space-md;
     cross-axis-alignment: start;
-    VerticalLayout { width: 96px; padding-top: 8px;
+    VerticalLayout { width: 80px; padding-top: Design.space-sm;
         Label { text: root.title; }
     }
-    VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+    VerticalLayout { spacing: Design.space-xs; min-width: 0px; horizontal-stretch: 1;
         @children
-        if root.error != "": Muted { text: root.error; color: Design.danger-ink; }
+        if root.error != "": Muted { text: root.error; color: Design.danger-ink; wrap: char-wrap; }
     }
 }
 
@@ -67,10 +67,10 @@ export component ScheduledTasksPage inherits ScrollView {
     private property <length> period-width: 112px;
     private property <length> enabled-width: 64px;
     private property <length> state-width: 88px;
-    private property <length> next-width: 148px;
-    private property <length> table-padding: 12px;
-    private property <length> column-gap: 8px;
-    private property <length> flexible-columns: max(0px, root.visible-width - 12px - 2 * root.table-padding - 5 * root.column-gap
+    private property <length> next-width: 128px;
+    private property <length> table-padding: Design.space-md;
+    private property <length> column-gap: Design.space-sm;
+    private property <length> flexible-columns: max(0px, root.visible-width - Design.space-md - 2 * root.table-padding - 5 * root.column-gap
         - root.period-width - root.enabled-width - root.state-width - root.next-width);
     content-width: root.visible-width;
     // 字段错误只属于当前草稿，取消编辑后不带回任务列表；服务错误始终可见。
@@ -84,12 +84,12 @@ export component ScheduledTasksPage inherits ScrollView {
         : (root.scheduled-error == "超时必须是正整数" || root.scheduled-error == "超时必须是范围内的正整数"
             || root.scheduled-error == "超时时间必须为有效的正整数秒") ? "timeout"
         : "";
-    VerticalLayout { width: root.visible-width; spacing: 12px; padding-right: 12px; padding-bottom: 8px;
-        HorizontalLayout { height: 44px; spacing: 8px; cross-axis-alignment: center;
-            VerticalLayout { spacing: 2px; horizontal-stretch: 1;
-                Label { text: root.page-title; font-size: Design.page-title-size; font-weight: 600; vertical-alignment: center; }
+    VerticalLayout { width: root.visible-width; spacing: Design.space-md; padding-right: Design.space-md; padding-bottom: Design.space-sm;
+        HorizontalLayout { height: 48px; spacing: Design.space-sm; cross-axis-alignment: center;
+            VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+                PageTitle { text: root.page-title; }
                 Muted { text: "按分钟或小时定期执行本地命令，关闭窗口后仍会运行。";
-                    font-size: Design.subtitle-size; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                    wrap: no-wrap; overflow: elide; vertical-alignment: center; }
             }
             if root.busy: Spinner { width: 18px; height: 18px; }
             AppButton { text: root.show-exceed ? "收起保活" : "Exceed 保活"; enabled: root.confirm-kind == 0 && root.exceed-ready;
@@ -107,13 +107,19 @@ export component ScheduledTasksPage inherits ScrollView {
         }
         if root.scheduled-error != "" && (root.field-error == ""
             || (root.scheduled-editor-open && !root.scheduled-advanced
-                && (root.field-error == "environment" || root.field-error == "timeout"))): scheduled-error-label := Label {
-            vertical-stretch: 0; text: root.scheduled-error; color: Design.danger-ink; wrap: word-wrap;
+                && (root.field-error == "environment" || root.field-error == "timeout"))): error-scroll := ScrollView {
+            height: min(104px, scheduled-error-label.preferred-height);
+            content-width: self.visible-width;
+            content-height: scheduled-error-label.height;
+            scheduled-error-label := Label {
+                x: 0px; y: 0px; width: error-scroll.visible-width - Design.space-md; height: self.preferred-height;
+                text: root.scheduled-error; color: Design.danger-ink; wrap: char-wrap;
+            }
         }
 
         if root.show-exceed: Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 12px; spacing: 8px;
+            CardContent {
                 Label { text: "Exceed 锁屏保活试验"; font-size: Design.section-size; font-weight: 600; }
                 Muted { text: "仅限获准使用。锁屏每满 1 分钟尝试左击一次，解锁清零。远程内容变化可能导致误点，投递成功也可能断线。"; }
                 Label { wrap: word-wrap; text: root.exceed-status; }
@@ -130,7 +136,7 @@ export component ScheduledTasksPage inherits ScrollView {
         }
         if root.scheduled-editor-open: Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 12px; spacing: 8px;
+            CardContent {
                 Label { text: "任务配置"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
                 TaskFormRow { title: "任务名称"; error: root.field-error == "name" ? root.scheduled-error : "";
                     scheduled-name-field := Field { text <=> root.scheduled-name; placeholder-text: "输入任务名称"; enabled: root.confirm-kind == 0 && root.ready; }
@@ -162,19 +168,18 @@ export component ScheduledTasksPage inherits ScrollView {
                     }
                 }
                 if root.scheduled-advanced: Rectangle { height: 1px; background: Design.line-soft; }
-                if root.scheduled-advanced: TaskFormRow { title: "执行 Shell";
-                    HorizontalLayout { vertical-stretch: 0;
-                        scheduled-shell-combo := ComboBox { model: ["cmd.exe", "powershell.exe"]; current-index: root.scheduled-shell; width: 180px; enabled: root.confirm-kind == 0 && root.ready;
+                if root.scheduled-advanced: HorizontalLayout { spacing: Design.space-lg; cross-axis-alignment: start; vertical-stretch: 0;
+                    TaskFormRow { title: "执行 Shell"; width: 252px;
+                        scheduled-shell-combo := ComboBox { model: ["cmd.exe", "powershell.exe"]; current-index: root.scheduled-shell; enabled: root.confirm-kind == 0 && root.ready;
                             selected(value) => { root.scheduled-shell = self.current-index; } }
-                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    TaskFormRow { title: "超时秒数"; error: root.field-error == "timeout" ? root.scheduled-error : ""; horizontal-stretch: 1;
+                        scheduled-timeout-field := Field { text <=> root.scheduled-timeout; placeholder-text: "输入正整数，留空表示不限制"; enabled: root.confirm-kind == 0 && root.ready; }
                     }
                 }
                 if root.scheduled-advanced: TaskFormRow { title: "环境变量"; error: root.field-error == "environment" ? root.scheduled-error : "";
                     Muted { text: "每行填写一组 KEY=VALUE"; }
-                    scheduled-environment-input := TextEdit { text <=> root.scheduled-environment; height: 100px; read-only: root.scheduled-pending; enabled: root.confirm-kind == 0; }
-                }
-                if root.scheduled-advanced: TaskFormRow { title: "超时秒数"; error: root.field-error == "timeout" ? root.scheduled-error : "";
-                    scheduled-timeout-field := Field { text <=> root.scheduled-timeout; placeholder-text: "输入正整数，留空表示不限制"; enabled: root.confirm-kind == 0 && root.ready; }
+                    scheduled-environment-input := TextEdit { text <=> root.scheduled-environment; height: 84px; read-only: root.scheduled-pending; enabled: root.confirm-kind == 0; }
                 }
                 Rectangle { height: 1px; background: Design.line-soft; }
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px;
@@ -210,15 +215,18 @@ export component ScheduledTasksPage inherits ScrollView {
                     VerticalLayout { padding: root.table-padding; spacing: 4px;
                         HorizontalLayout { spacing: root.column-gap; cross-axis-alignment: start; vertical-stretch: 0;
                             scheduled-task-name := Label { text: task.name; font-weight: 600; wrap: char-wrap; width: root.flexible-columns * 0.55; }
-                            scheduled-task-period := Label { text: task.period; width: root.period-width; wrap: word-wrap; }
+                            scheduled-task-period := Label { text: task.period; width: root.period-width; wrap: char-wrap; }
                             Muted { text: task.enabled ? "已启用" : "已禁用"; width: root.enabled-width; }
                             scheduled-task-state := Label { text: task.state; width: root.state-width; wrap: char-wrap; }
                             Muted { text: task.result; wrap: char-wrap; width: root.flexible-columns * 0.45; }
                             scheduled-task-next := Muted { text: task.next-run; width: root.next-width; }
                         }
-                        if task.running: Muted { text: "任务正在运行，请先停止本次执行后再删除。"; vertical-stretch: 0; }
-                        HorizontalLayout { vertical-stretch: 0; spacing: 8px;
-                            Rectangle { horizontal-stretch: 1; }
+                        HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
+                            if task.running: Muted {
+                                text: "任务正在运行，请先停止本次执行后再删除。";
+                                min-width: 0px; horizontal-stretch: 1;
+                            }
+                            if !task.running: Rectangle { horizontal-stretch: 1; }
                             scheduled-edit-button := AppButton { text: "编辑"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-edit(task.id); } }
                             scheduled-delete-button := AppButton { text: "删除"; small: true; destructive: true; enabled: root.confirm-kind == 0 && root.ready && !task.running; clicked => { root.scheduled-delete(task.id); } }
                             scheduled-toggle-button := AppButton { text: task.enabled ? "禁用" : "启用"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-toggle(task.id); } }
@@ -233,24 +241,33 @@ export component ScheduledTasksPage inherits ScrollView {
 
         if root.scheduled-log-open: Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 12px; spacing: 8px;
+            CardContent {
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
                     Label { text: "执行历史与日志"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
                     scheduled-close-logs-button := AppButton { text: "关闭日志"; small: true; enabled: root.confirm-kind == 0; clicked => { root.scheduled-log-open = false; } }
                 }
                 if root.scheduled-runs.length == 0: Muted { text: "暂无执行记录。"; vertical-stretch: 0; }
-                if root.scheduled-runs.length > 0: VerticalLayout { vertical-stretch: 0;
-                    for run in root.scheduled-runs: Rectangle {
-                        vertical-stretch: 0;
-                        border-radius: Design.control-radius;
-                        background: run.id == root.scheduled-selected-run ? Design.nav-selected : transparent;
-                        HorizontalLayout { padding: 4px; padding-left: 8px; spacing: 8px; cross-axis-alignment: center;
-                            scheduled-run-summary := Label { text: (run.id == root.scheduled-selected-run ? "当前 · " : "") + run.summary; wrap: word-wrap; horizontal-stretch: 1; }
-                            scheduled-select-run-button := AppButton { text: "查看"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-select-run(run.id); } }
+                if root.scheduled-runs.length > 0: run-scroll := ScrollView {
+                    height: min(root.scheduled-runs.length, 3) * (Design.compact-control-height + 2 * Design.space-xs);
+                    content-width: self.visible-width;
+                    VerticalLayout { width: run-scroll.visible-width;
+                        padding-right: root.scheduled-runs.length > 3 ? Design.space-md : 0px;
+                        for run in root.scheduled-runs: Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: Design.control-radius;
+                            background: run.id == root.scheduled-selected-run ? Design.nav-selected : transparent;
+                            HorizontalLayout { padding: Design.space-xs; padding-left: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: center;
+                                scheduled-run-summary := Label { text: (run.id == root.scheduled-selected-run ? "当前 · " : "") + run.summary;
+                                    wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                                scheduled-select-run-button := AppButton { text: "查看"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-select-run(run.id); } }
+                            }
                         }
                     }
                 }
-                scheduled-log-body := TextEdit { text: root.scheduled-log-text; read-only: true; enabled: root.confirm-kind == 0; height: root.scheduled-runs.length == 0 ? 72px : 220px; }
+                scheduled-log-body := TextEdit {
+                    text: root.scheduled-log-text; read-only: true; enabled: root.confirm-kind == 0; wrap: char-wrap;
+                    height: root.log-available ? clamp(root.visible-height - 432px, 120px, 220px) : 72px;
+                }
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px;
                     Rectangle { horizontal-stretch: 1; }
                     scheduled-copy-button := AppButton { text: "复制日志"; enabled: root.confirm-kind == 0 && root.log-available; clicked => { scheduled-log-body.select-all(); scheduled-log-body.copy(); } }

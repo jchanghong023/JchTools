@@ -258,7 +258,7 @@ fn review_remediation_hotkey_save_ignores_autostart_draft_and_preserves_it() {
     });
 }
 
-/// 覆盖 U-02/U-05：搜索框与目录输入框共用 Field，图标在实际渲染布局中上下居中。
+/// 覆盖 U-02/U-05：侧栏搜索与目录选择行的图标不应偏离文字输入区中心。
 #[test]
 fn input_field_icons_are_vertically_centered() {
     with_review_remediation_view(|view| {
@@ -269,28 +269,35 @@ fn input_field_icons_are_vertically_centered() {
             view.pixels = SharedPixelBuffer::new(width, height);
             view.render();
             view.screenshot(&format!("input-icons-{width}x{height}"));
-            let fields = ElementQuery::from_root(&view.ui)
+            let sidebar_search = ElementQuery::from_root(&view.ui)
                 .match_type_name("Field")
-                .find_all();
-            for field_height in [32.0, 36.0] {
-                let (field, icon) = fields
-                    .iter()
-                    .find_map(|field| {
-                        if (field.size().height - field_height).abs() > 0.1 {
-                            return None;
-                        }
-                        field
-                            .query_descendants()
-                            .match_type_name("Ico")
-                            .find_first()
-                            .map(|icon| (field, icon))
-                    })
-                    .expect("搜索框与目录输入框都应显示前置图标");
+                .find_all()
+                .into_iter()
+                .find(|field| field.absolute_position().x < 216.0)
+                .expect("侧栏搜索框应可见");
+            let directory = ElementQuery::from_root(&view.ui)
+                .match_type_name("DirectoryPicker")
+                .find_first()
+                .expect("目录选择卡片应可见");
+            let directory_field = directory
+                .query_descendants()
+                .match_type_name("Field")
+                .find_first()
+                .expect("目录选择卡片应包含输入框");
+            for (field, container) in [
+                (&sidebar_search, &sidebar_search),
+                (&directory_field, &directory),
+            ] {
+                let icon = container
+                    .query_descendants()
+                    .match_type_name("Ico")
+                    .find_first()
+                    .expect("应保留前置图标");
                 let center = field.absolute_position().y + field.size().height / 2.0;
                 let icon_center = icon.absolute_position().y + icon.size().height / 2.0;
                 assert!(
                     (icon_center - center).abs() <= 0.5,
-                    "{width}×{height}，{field_height}px 输入框：图标中心 {icon_center}，输入框中心 {center}"
+                    "{width}×{height}：图标中心 {icon_center}，输入框中心 {center}"
                 );
                 let input = field
                     .query_descendants()
@@ -303,6 +310,103 @@ fn input_field_icons_are_vertically_centered() {
                 );
             }
         }
+    });
+}
+
+/// P-04：输入与主按钮在双主题下反馈悬停与焦点，禁用按钮不能接收真实点击。
+#[test]
+fn shared_controls_show_hover_focus_and_disabled_states() {
+    with_review_remediation_view(|view| {
+        let starts = Rc::new(Cell::new(0));
+        let calls = Rc::clone(&starts);
+        view.ui
+            .set_callback("request-start", move |_| {
+                calls.set(calls.get() + 1);
+                Value::Void
+            })
+            .unwrap();
+        let move_to = |view: &mut View, position| {
+            view.ui
+                .window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            view.render();
+        };
+        for (theme, mode) in [(1, "light"), (2, "dark")] {
+            view.set("screen", 1);
+            view.set("theme", theme);
+            view.render();
+            view.set("screen", 0);
+            view.set("directory", Value::String("D:\\Downloads".into()));
+            move_to(view, LogicalPosition::new(220.0, 50.0));
+            let field = ElementQuery::from_root(&view.ui)
+                .match_type_name("Field")
+                .find_first()
+                .unwrap();
+            let button = view.button("开始分析");
+            let field_position = field.absolute_position();
+            let button_position = button.absolute_position();
+            let idle_field = view.pixels_in(&field);
+            let idle_button = view.pixels_in(&button);
+            let field_edge = LogicalPosition::new(field_position.x + 6.0, field_position.y + 16.0);
+            move_to(view, field_edge);
+            let hovered_field = view.pixels_in(&field);
+            assert!(idle_field != hovered_field, "{mode} 输入框悬停必须可见");
+            view.click_at(field_edge);
+            assert!(
+                hovered_field != view.pixels_in(&field),
+                "{mode} 输入框焦点必须可见"
+            );
+            view.screenshot(&format!("shared-controls-focused-{mode}"));
+
+            let button_center =
+                LogicalPosition::new(button_position.x + 24.0, button_position.y + 16.0);
+            move_to(view, button_center);
+            assert!(
+                idle_button != view.pixels_in(&button),
+                "{mode} 主按钮悬停必须可见"
+            );
+            let before = starts.get();
+            view.click("开始分析");
+            assert_eq!(starts.get(), before + 1);
+            view.set("directory", Value::String("".into()));
+            view.render();
+            let disabled = view.pixels_in(&button);
+            assert!(idle_button != disabled, "{mode} 主按钮禁用必须可见");
+            view.click("开始分析");
+            assert_eq!(starts.get(), before + 1);
+            assert!(
+                disabled == view.pixels_in(&button),
+                "{mode} 禁用不产生指针反馈"
+            );
+        }
+    });
+}
+
+/// MB-06：迁移后的密码输入支持编辑和手动显示，隐藏时不会把草稿当作可读值。
+#[test]
+fn meeting_password_stays_masked_until_explicitly_shown() {
+    with_review_remediation_view(|view| {
+        view.ui
+            .set_global_property("Meeting", "loaded", Value::Bool(true))
+            .unwrap();
+        view.set("screen", 7);
+        view.render();
+        let field = ElementHandle::find_by_accessible_label(&view.ui, "W3 密码")
+            .next()
+            .unwrap();
+        let p = field.absolute_position();
+        view.click_at(LogicalPosition::new(p.x + 32.0, p.y + 18.0));
+        view.key("a");
+        view.key("b");
+        assert_eq!(
+            view.ui.get_global_property("Meeting", "password").unwrap(),
+            Value::String("ab".into())
+        );
+        assert_eq!(field.accessible_value().as_deref(), Some("已输入"));
+        view.click("显示");
+        assert_eq!(field.accessible_value().as_deref(), Some("ab"));
+        view.click("隐藏");
+        assert_eq!(field.accessible_value().as_deref(), Some("已输入"));
     });
 }
 

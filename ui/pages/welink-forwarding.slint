@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, Dot, Label, Muted, Surface } from "../widgets.slint";
+import { AppButton, CardContent, Dot, Label, Muted, Surface } from "../widgets.slint";
 
 export struct WeLinkKeyView { known: bool, configured: bool, error: string }
 export struct WeLinkForwardingView {
@@ -21,13 +21,13 @@ component StatusRow inherits HorizontalLayout {
     in property <string> caption;
     in property <string> value;
     in property <string> empty: "无";
-    spacing: 16px;
+    spacing: Design.space-md;
     vertical-stretch: 0;
-    Label { text: root.caption; width: 96px; color: Design.text-muted; }
+    Label { text: root.caption; width: 5 * Design.body-size; color: Design.text-muted; }
     Label { text: root.value == "" ? root.empty : root.value; horizontal-stretch: 1; min-width: 0px; wrap: char-wrap; }
 }
 
-export component WeLinkForwardingPage inherits ScrollView {
+export component WeLinkForwardingPage inherits Rectangle {
     in property <bool> actions-enabled;
     in property <WeLinkForwardingView> view;
     in property <WeLinkKeyView> db-key;
@@ -37,77 +37,109 @@ export component WeLinkForwardingPage inherits ScrollView {
     callback stop-forwarding();
     callback open-settings();
 
-    content-width: root.visible-width;
     VerticalLayout {
-        width: min(root.visible-width, 900px);
-        padding-right: 12px; padding-bottom: 8px;
-        spacing: 12px;
-        HorizontalLayout { spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
-            Dot {
-                tone: root.operation != "" ? Design.warning
-                    : root.view.error != "" || root.operation-error != "" ? Design.danger
-                    : root.view.running ? Design.success
-                    : root.view.key-locked ? Design.warning : Design.muted-2;
-            }
-            welink-status := Label {
-                text: root.operation != "" ? root.operation
-                    : root.view.startable && !root.view.key-locked && root.db-key.known && !root.db-key.configured ? "未配置 DB Key"
-                    : root.view.status == "" ? "正在查询实际运行状态…" : root.view.status;
-                min-width: 0px; horizontal-stretch: 1;
-                wrap: word-wrap; font-size: Design.section-size; font-weight: 600;
-            }
-            welink-start := AppButton {
-                text: "启动转发"; primary: true;
-                enabled: root.actions-enabled && root.operation == "" && root.view.startable && root.db-key.configured;
-                clicked => { root.start-forwarding(); }
-            }
-            welink-stop := AppButton {
-                text: "停止转发";
-                enabled: root.actions-enabled && root.operation == "" && root.view.stoppable;
-                clicked => { root.stop-forwarding(); }
-            }
-        }
-        HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-            Muted {
-                text: root.db-key.error != "" ? "无法读取 DB Key 配置状态，请前往设置。"
-                    : !root.db-key.known ? "正在读取 DB Key 配置状态…"
-                    : root.db-key.configured ? "DB Key 已保存。" : "尚未配置 DB Key，请在设置中保存后再启动。";
-                color: root.db-key.error != "" ? Design.danger-ink
-                    : root.db-key.known && !root.db-key.configured ? Design.warning-ink : Design.text-muted;
-                min-width: 0px; horizontal-stretch: 1;
-            }
-            AppButton {
-                text: "前往设置"; enabled: root.actions-enabled;
-                clicked => { root.open-settings(); }
-            }
-        }
-        if root.operation-error != "": Label { text: root.operation-error; color: Design.danger-ink; wrap: char-wrap; }
-        if root.view.error != "" && root.view.error != root.operation-error: Label {
-            text: root.view.error; color: Design.danger-ink; wrap: char-wrap;
-        }
-        Surface {
+        x: 0;
+        width: min(root.width, 900px);
+        spacing: Design.space-md;
+
+        VerticalLayout {
             vertical-stretch: 0;
-            VerticalLayout { padding: 16px; spacing: 8px;
-                StatusRow { caption: "匹配群名"; value: root.view.group-name; }
-                StatusRow { caption: "待发消息"; value: root.view.pending-count; empty: "不可用"; }
-                StatusRow { caption: "后台 PID"; value: root.view.pid; empty: "不可用"; }
-                StatusRow { caption: "最近消息"; value: root.view.last-message; }
-                StatusRow { caption: "最近上传"; value: root.view.last-upload; }
-            }
-        }
-        Surface {
-            vertical-stretch: 0;
-            VerticalLayout { padding: 16px; spacing: 8px;
-                Label { text: "转发说明"; font-size: Design.section-size; font-weight: 600; }
-                Label {
-                    text: "启动后转发 redomp 群所有成员的新增消息和可用附件。关闭窗口不停止转发；后台重启后需手动启动。";
-                    wrap: word-wrap;
+            padding-right: body.width - body.visible-width + Design.space-md;
+            spacing: Design.space-xs;
+
+            HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
+                Dot {
+                    tone: root.operation != "" ? Design.warning
+                        : root.view.error != "" || root.operation-error != "" ? Design.danger
+                        : root.view.running ? Design.success
+                        : root.view.key-locked ? Design.warning : Design.muted-2;
                 }
+                welink-status := Label {
+                    text: root.operation != "" ? root.operation
+                        : root.view.startable && !root.view.key-locked && root.db-key.known && !root.db-key.configured ? "未配置 DB Key"
+                        : root.view.status == "" ? "正在查询实际运行状态…" : root.view.status;
+                    min-width: 0px; horizontal-stretch: 1;
+                    overflow: elide; font-size: Design.section-size; font-weight: 600;
+                }
+                welink-start := AppButton {
+                    text: "启动转发"; primary: true;
+                    enabled: root.actions-enabled && root.operation == "" && root.view.startable && root.db-key.configured;
+                    clicked => { root.start-forwarding(); }
+                }
+                welink-stop := AppButton {
+                    text: "停止转发";
+                    enabled: root.actions-enabled && root.operation == "" && root.view.stoppable;
+                    clicked => { root.stop-forwarding(); }
+                }
+            }
+            HorizontalLayout {
+                padding-left: Design.space-lg;
+                spacing: Design.space-md; cross-axis-alignment: center;
                 Muted {
-                    text: "重新启动后继续处理未确认的待发项，不补发停机期间新增的消息。本地上传确认不代表接收端已收到。";
+                    text: root.db-key.error != "" ? "无法读取 DB Key 配置状态，请前往设置。"
+                        : !root.db-key.known ? "正在读取 DB Key 配置状态…"
+                        : root.db-key.configured ? "DB Key 已保存。" : "尚未配置 DB Key，请在设置中保存后再启动。";
+                    color: root.db-key.error != "" ? Design.danger-ink
+                        : root.db-key.known && !root.db-key.configured ? Design.warning-ink : Design.text-muted;
+                    min-width: 0px; horizontal-stretch: 1;
+                }
+                AppButton {
+                    text: "前往设置"; enabled: root.actions-enabled;
+                    clicked => { root.open-settings(); }
                 }
             }
         }
-        Rectangle { vertical-stretch: 1; }
+
+        body := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+
+            VerticalLayout {
+                width: body.visible-width;
+                padding-right: Design.space-md;
+                padding-bottom: Design.space-sm;
+                spacing: Design.space-md;
+
+                if root.operation-error != "" || root.view.error != "": Surface {
+                    vertical-stretch: 0;
+                    background: Design.danger-bg;
+                    border-color: Design.danger-line;
+                    CardContent {
+                        Label { text: "错误详情"; color: Design.danger-ink; font-weight: 600; }
+                        if root.operation-error != "": Label {
+                            text: root.operation-error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                        }
+                        if root.view.error != "" && root.view.error != root.operation-error: Label {
+                            text: root.view.error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                        }
+                    }
+                }
+                Surface {
+                    vertical-stretch: 0;
+                    CardContent {
+                        Label { text: "运行详情"; font-size: Design.section-size; font-weight: 600; }
+                        StatusRow { caption: "匹配群名"; value: root.view.group-name; }
+                        StatusRow { caption: "待发消息"; value: root.view.pending-count; empty: "不可用"; }
+                        StatusRow { caption: "后台 PID"; value: root.view.pid; empty: "不可用"; }
+                        StatusRow { caption: "最近消息"; value: root.view.last-message; }
+                        StatusRow { caption: "最近上传"; value: root.view.last-upload; }
+                    }
+                }
+                Surface {
+                    vertical-stretch: 0;
+                    CardContent {
+                        Label { text: "转发说明"; font-size: Design.section-size; font-weight: 600; }
+                        Label {
+                            text: "启动后转发 redomp 群所有成员的新增消息和可用附件。关闭窗口不停止转发；后台重启后需手动启动。";
+                            wrap: word-wrap;
+                        }
+                        Muted {
+                            text: "重新启动后继续处理未确认的待发项，不补发停机期间新增的消息。本地上传确认不代表接收端已收到。";
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
     }
 }

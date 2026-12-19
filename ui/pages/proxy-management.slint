@@ -1,6 +1,46 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, Dot, AppButton, Field } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, Dot, AppButton, Field } from "../widgets.slint";
+
+component ProxyValue inherits Label {
+    min-width: 0px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    wrap: char-wrap;
+}
+
+component EnvironmentRow inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    in property <string> source;
+    in property <string> status;
+    in property <bool> bad;
+
+    spacing: Design.space-md;
+    cross-axis-alignment: start;
+    vertical-stretch: 0;
+
+    Label { text: root.name; width: 96px; font-weight: 600; }
+    ProxyValue { text: root.value; }
+    Muted { text: root.source; width: 48px; wrap: char-wrap; }
+    Label { text: root.status; width: 96px; wrap: char-wrap; color: root.bad ? Design.danger-ink : Design.text-muted; }
+}
+
+component LatencyRow inherits HorizontalLayout {
+    in property <string> site;
+    in property <string> system;
+    in property <string> cli;
+    in property <bool> heading;
+    private property <brush> ink: root.heading ? Design.text-muted : Design.text;
+
+    spacing: Design.space-md;
+    cross-axis-alignment: start;
+    vertical-stretch: 0;
+
+    Label { text: root.site; width: 80px; font-weight: 600; color: root.ink; }
+    ProxyValue { text: root.system; font-weight: root.heading ? 600 : 400; color: root.ink; }
+    ProxyValue { text: root.cli; font-weight: root.heading ? 600 : 400; color: root.ink; }
+}
 
 export component ProxyManagementPage inherits ScrollView {
     in property <bool> proxy-pending;
@@ -55,20 +95,26 @@ export component ProxyManagementPage inherits ScrollView {
     callback proxy-test-start();
     callback proxy-test-cancel();
 
+    private property <length> page-width: root.visible-width - Design.space-md;
     content-width: root.visible-width;
-    VerticalLayout { width: min(root.visible-width, 900px); padding-top: 12px; padding-right: 12px; padding-bottom: 8px; spacing: 12px;
-        HorizontalLayout { spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+    VerticalLayout {
+        width: min(root.page-width, 900px);
+        x: (root.page-width - self.width) / 2;
+        y: 0px;
+        padding-top: Design.space-xs;
+        padding-bottom: Design.space-md;
+        spacing: Design.space-md;
+
+        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
             Dot {
                 tone: root.proxy-pending ? Design.warning
                     : root.proxy-error != "" ? Design.danger
                     : Design.success;
             }
-            Label {
+            ProxyValue {
                 text: (root.proxy-pending ? "正在读取… · " : "") + root.proxy-conclusion;
-                wrap: word-wrap;
                 font-size: Design.section-size;
                 font-weight: 600;
-                horizontal-stretch: 1;
             }
             AppButton {
                 text: "刷新";
@@ -84,72 +130,79 @@ export component ProxyManagementPage inherits ScrollView {
         }
         Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 16px; spacing: 10px;
+            CardContent {
                 Label { text: "系统代理（Windows 当前用户手动代理）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
-                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
                     Label { text: "状态"; width: 88px; font-weight: 600; }
-                    Label { text: root.proxy-system-state; wrap: char-wrap; horizontal-stretch: 1; }
+                    ProxyValue { text: root.proxy-system-state; }
                 }
-                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
                     Label { text: "http"; width: 88px; font-weight: 600; }
-                    Label { text: root.proxy-system-http; wrap: char-wrap; horizontal-stretch: 1; }
+                    ProxyValue { text: root.proxy-system-http; }
                 }
-                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
                     Label { text: "https"; width: 88px; font-weight: 600; }
-                    Label { text: root.proxy-system-https; wrap: char-wrap; horizontal-stretch: 1; }
+                    ProxyValue { text: root.proxy-system-https; }
                 }
-                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
                     Label { text: "socks"; width: 88px; font-weight: 600; }
-                    Label { text: root.proxy-system-socks; wrap: char-wrap; horizontal-stretch: 1; }
+                    ProxyValue { text: root.proxy-system-socks; }
                 }
-                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
                     Label { text: "例外列表"; width: 88px; font-weight: 600; }
-                    Label { text: root.proxy-system-bypass; wrap: char-wrap; horizontal-stretch: 1; }
+                    ProxyValue { text: root.proxy-system-bypass; }
                 }
             }
         }
         Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 16px; spacing: 10px;
+            CardContent {
                 Label { text: "代理环境变量（持久生效值）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "http_proxy"; width: 110px; font-weight: 600; }
-                    Label { text: root.proxy-env-http-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
-                    Muted { text: root.proxy-env-http-source; }
-                    Label { text: root.proxy-env-http-status; color: root.proxy-env-http-bad ? Design.danger-ink : Design.text-muted; }
+                EnvironmentRow {
+                    name: "http_proxy"; value: root.proxy-env-http-value; source: root.proxy-env-http-source;
+                    status: root.proxy-env-http-status; bad: root.proxy-env-http-bad;
                 }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "https_proxy"; width: 110px; font-weight: 600; }
-                    Label { text: root.proxy-env-https-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
-                    Muted { text: root.proxy-env-https-source; }
-                    Label { text: root.proxy-env-https-status; color: root.proxy-env-https-bad ? Design.danger-ink : Design.text-muted; }
+                EnvironmentRow {
+                    name: "https_proxy"; value: root.proxy-env-https-value; source: root.proxy-env-https-source;
+                    status: root.proxy-env-https-status; bad: root.proxy-env-https-bad;
                 }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "all_proxy"; width: 110px; font-weight: 600; }
-                    Label { text: root.proxy-env-all-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
-                    Muted { text: root.proxy-env-all-source; }
-                    Label { text: root.proxy-env-all-status; color: root.proxy-env-all-bad ? Design.danger-ink : Design.text-muted; }
+                EnvironmentRow {
+                    name: "all_proxy"; value: root.proxy-env-all-value; source: root.proxy-env-all-source;
+                    status: root.proxy-env-all-status; bad: root.proxy-env-all-bad;
                 }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "NO_PROXY"; width: 110px; font-weight: 600; }
-                    Label { text: root.proxy-env-noproxy-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
-                    Muted { text: root.proxy-env-noproxy-source; }
-                    Label { text: root.proxy-env-noproxy-status; color: root.proxy-env-noproxy-bad ? Design.danger-ink : Design.text-muted; }
+                EnvironmentRow {
+                    name: "NO_PROXY"; value: root.proxy-env-noproxy-value; source: root.proxy-env-noproxy-source;
+                    status: root.proxy-env-noproxy-status; bad: root.proxy-env-noproxy-bad;
                 }
                 if root.proxy-process-note != "": Muted {
                     text: root.proxy-process-note;
+                    wrap: char-wrap;
                     vertical-stretch: 0;
                 }
-                HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                HorizontalLayout { alignment: start; vertical-stretch: 0;
                     AppButton {
                         text: "同步系统代理到环境变量";
                         enabled: root.proxy-sync-available && !root.proxy-pending;
                         clicked => { root.proxy-sync-open(); }
                     }
                 }
-                if root.proxy-sync-confirm-text != "": VerticalLayout { spacing: 8px; vertical-stretch: 0;
-                    Muted { text: root.proxy-sync-confirm-text; vertical-stretch: 0; }
-                    HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                if root.proxy-sync-confirm-text != "": VerticalLayout { spacing: Design.space-sm; vertical-stretch: 0;
+                    Rectangle { height: 1px; background: Design.line-soft; }
+                    sync-detail := ScrollView {
+                        height: min(120px, sync-text.preferred-height);
+                        content-width: self.visible-width;
+                        content-height: sync-text.height;
+
+                        sync-text := Muted {
+                            x: 0px;
+                            y: 0px;
+                            width: sync-detail.visible-width - Design.space-sm;
+                            height: self.preferred-height;
+                            text: root.proxy-sync-confirm-text;
+                            wrap: char-wrap;
+                        }
+                    }
+                    HorizontalLayout { spacing: Design.space-sm; alignment: start; vertical-stretch: 0;
                         if root.proxy-sync-confirm-available: AppButton {
                             text: "确认同步";
                             primary: true;
@@ -167,19 +220,20 @@ export component ProxyManagementPage inherits ScrollView {
         }
         Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 16px; spacing: 10px;
+            CardContent {
                 Label { text: "Git 全局代理"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
-                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: center; vertical-stretch: 0;
                     Label { text: "代理地址"; width: 88px; font-weight: 600; }
                     Field {
                         text <=> root.proxy-git-http-input;
                         placeholder-text: "HTTP 和 HTTPS 共用；留空清除全局配置";
                         enabled: root.proxy-git-found && !root.proxy-pending;
+                        min-width: 0px;
                         horizontal-stretch: 1;
                     }
                 }
-                Muted { text: "全局生效值：" + root.proxy-git-http-effective; vertical-stretch: 0; }
-                HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                Muted { text: "全局生效值：" + root.proxy-git-http-effective; wrap: char-wrap; vertical-stretch: 0; }
+                HorizontalLayout { spacing: Design.space-sm; alignment: start; vertical-stretch: 0;
                     AppButton {
                         text: "保存 Git 代理";
                         enabled: root.proxy-git-found && !root.proxy-pending;
@@ -193,19 +247,21 @@ export component ProxyManagementPage inherits ScrollView {
                 }
                 if root.proxy-git-note != "": Muted {
                     text: root.proxy-git-note;
+                    wrap: char-wrap;
                     vertical-stretch: 0;
                 }
             }
         }
         Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 16px; spacing: 10px;
+            CardContent {
                 Label { text: "仓库诊断（可选）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
-                HorizontalLayout { spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+                HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
                     Field {
                         text <=> root.proxy-repo-path;
                         placeholder-text: "仓库文件夹路径，例如 D:\\code\\my-project（留空只看全局）";
                         enabled: root.proxy-git-found && !root.proxy-pending;
+                        min-width: 0px;
                         horizontal-stretch: 1;
                     }
                     AppButton {
@@ -216,16 +272,21 @@ export component ProxyManagementPage inherits ScrollView {
                 }
                 if root.proxy-repo-result != "": Label {
                     text: root.proxy-repo-result;
-                    wrap: word-wrap;
+                    wrap: char-wrap;
                     vertical-stretch: 0;
                 }
             }
         }
         Surface {
             vertical-stretch: 0;
-            VerticalLayout { padding: 16px; spacing: 10px;
-                Label { text: "联网延迟测试"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
-                HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+            CardContent {
+                HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label {
+                        text: "联网延迟测试";
+                        font-size: Design.section-size;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                    }
                     AppButton {
                         text: "开始测试";
                         primary: true;
@@ -238,26 +299,10 @@ export component ProxyManagementPage inherits ScrollView {
                         clicked => { root.proxy-test-cancel(); }
                     }
                 }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "站点"; width: 80px; font-weight: 600; color: Design.text-muted; }
-                    Label { text: "系统代理路径"; font-weight: 600; color: Design.text-muted; horizontal-stretch: 1; }
-                    Label { text: "命令行路径"; font-weight: 600; color: Design.text-muted; horizontal-stretch: 1; }
-                }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "Google"; width: 80px; font-weight: 600; }
-                    Label { text: root.proxy-test-google-system; wrap: char-wrap; horizontal-stretch: 1; }
-                    Label { text: root.proxy-test-google-cli; wrap: char-wrap; horizontal-stretch: 1; }
-                }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "GitHub"; width: 80px; font-weight: 600; }
-                    Label { text: root.proxy-test-github-system; wrap: char-wrap; horizontal-stretch: 1; }
-                    Label { text: root.proxy-test-github-cli; wrap: char-wrap; horizontal-stretch: 1; }
-                }
-                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "Baidu"; width: 80px; font-weight: 600; }
-                    Label { text: root.proxy-test-baidu-system; wrap: char-wrap; horizontal-stretch: 1; }
-                    Label { text: root.proxy-test-baidu-cli; wrap: char-wrap; horizontal-stretch: 1; }
-                }
+                LatencyRow { site: "站点"; system: "系统代理路径"; cli: "命令行路径"; heading: true; }
+                LatencyRow { site: "Google"; system: root.proxy-test-google-system; cli: root.proxy-test-google-cli; }
+                LatencyRow { site: "GitHub"; system: root.proxy-test-github-system; cli: root.proxy-test-github-cli; }
+                LatencyRow { site: "Baidu"; system: root.proxy-test-baidu-system; cli: root.proxy-test-baidu-cli; }
                 Muted { text: "打开页面不会自动测试。单个站点失败不代表配置错误。"; vertical-stretch: 0; }
             }
         }

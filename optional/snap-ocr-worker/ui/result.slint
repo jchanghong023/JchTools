@@ -1,7 +1,7 @@
 // 独立截图服务的进度、设置与结果窗口；结果正文只保存在内存和用户剪贴板。
-import { TextEdit, CheckBox, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { TextEdit, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import { Design } from "../../../ui/theme.slint";
-import { AppButton } from "../../../ui/widgets.slint";
+import { AppButton, CardContent, Check, Surface } from "../../../ui/widgets.slint";
 
 export global SnapTheme {
     public function apply-dark(enabled: bool) {
@@ -14,15 +14,8 @@ component SnapWindow inherits Window {
     init => { Design.dark = Palette.color-scheme == ColorScheme.dark; }
     icon: @image-url("../../../resources/app-icon.png");
     background: Design.canvas;
-    default-font-family: "Microsoft YaHei UI";
+    default-font-family: Design.ui-font;
     default-font-size: Design.body-size;
-}
-
-component SnapPanel inherits Rectangle {
-    background: Design.card;
-    border-radius: Design.panel-radius;
-    border-width: 1px;
-    border-color: Design.line;
 }
 
 component SnapHeading inherits Text {
@@ -33,13 +26,13 @@ component SnapHeading inherits Text {
 
 component SnapSection inherits Text {
     color: Design.text;
-    font-size: Design.body-size;
+    font-size: Design.section-size;
     font-weight: 600;
 }
 
 component SnapNote inherits Text {
     color: Design.text-muted;
-    font-size: 12px;
+    font-size: Design.subtitle-size;
 }
 
 component SnapDivider inherits Rectangle {
@@ -49,7 +42,7 @@ component SnapDivider inherits Rectangle {
 
 component SnapButton inherits AppButton {
     small: true;
-    inset: 12px;
+    inset: Design.space-md;
 }
 
 export component ResultWindow inherits SnapWindow {
@@ -87,7 +80,7 @@ export component ResultWindow inherits SnapWindow {
         }
 
         // 保留原生滚动、选区及右键菜单。
-        SnapPanel {
+        Surface {
             vertical-stretch: 1;
             border-width: 0px;
             FocusScope {
@@ -138,7 +131,7 @@ export component ProgressWindow inherits SnapWindow {
         }
         VerticalLayout {
             padding: 12px;
-            SnapPanel {
+            Surface {
                 VerticalLayout {
                     padding: 8px;
                     padding-left: 12px;
@@ -285,11 +278,9 @@ export component SettingsWindow inherits SnapWindow {
             SnapNote { text: "关闭主界面后，截图服务仍驻留托盘。"; }
         }
 
-        SnapPanel {
+        Surface {
             vertical-stretch: 0;
-            VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
+            CardContent { spacing: Design.space-xs;
                 HorizontalLayout {
                     spacing: 8px;
                     cross-axis-alignment: center;
@@ -313,10 +304,9 @@ export component SettingsWindow inherits SnapWindow {
                         SnapSection { text: "开机启动"; }
                         SnapNote { text: "移动或删除程序前，请先关闭开机启动。"; }
                     }
-                    CheckBox {
+                    Check {
                         text: "登录后自动启动截图服务";
                         checked <=> root.autostart-draft;
-                        font-size: Design.body-size;
                     }
                 }
                 SnapDivider {}
@@ -377,11 +367,9 @@ export component SettingsWindow inherits SnapWindow {
         }
 
         Rectangle { vertical-stretch: 1; }
-        if root.exit-waiting : SnapPanel {
+        if root.exit-waiting : Surface {
             vertical-stretch: 0;
-            VerticalLayout {
-                padding: 8px;
-                spacing: 4px;
+            CardContent { spacing: Design.space-xs;
                 Text {
                     text: root.force-exit-available ? "截图推理仍未结束，可强制退出截图推理。"
                          : root.exit-busy ? "正在等待秒启工具箱的窗口和后台任务安全结束。"

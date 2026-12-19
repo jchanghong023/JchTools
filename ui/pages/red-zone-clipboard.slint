@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, Dot, Label, Muted, Surface } from "../widgets.slint";
+import { AppButton, CardContent, Dot, Label, Muted, Surface } from "../widgets.slint";
 
 export struct RedClipboardView {
     status: string,
@@ -23,17 +23,19 @@ component UploadRow inherits HorizontalLayout {
     in property <RedClipboardRecord> record;
     in property <bool> heading;
     private property <brush> ink: root.heading ? Design.text-muted : Design.text;
-    min-height: 26px;
     vertical-stretch: 0;
-    spacing: 10px;
-    Label { text: root.record.time; width: 148px; color: root.ink; vertical-alignment: center; }
-    Label { text: root.record.kind; width: 42px; color: root.ink; vertical-alignment: center; }
-    Label { text: root.record.size; width: 100px; color: root.ink; horizontal-alignment: right; vertical-alignment: center; }
-    Label { text: root.record.outcome; width: 90px; color: root.ink; vertical-alignment: center; }
+    padding-top: Design.space-xs;
+    padding-bottom: Design.space-xs;
+    spacing: Design.space-md;
+    Label { text: root.record.time; width: 144px; color: root.ink; }
+    Label { text: root.record.kind; width: 36px; color: root.ink; }
+    Label { text: root.record.size; width: 96px; color: root.ink; horizontal-alignment: right; }
+    Label { text: root.record.outcome; width: 76px; color: root.ink; }
     Label {
         text: root.record.reason;
-        horizontal-stretch: 1; min-width: 0px;
-        color: Design.text-muted; wrap: char-wrap; vertical-alignment: center;
+        horizontal-stretch: 1;
+        color: Design.text-muted;
+        wrap: char-wrap;
     }
 }
 
@@ -47,9 +49,9 @@ export component RedZoneClipboardPage inherits VerticalLayout {
     callback start-listening();
     callback stop-listening();
 
-    spacing: 8px;
+    spacing: Design.space-sm;
     HorizontalLayout {
-        spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+        spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
         Dot {
             tone: root.operation != "" ? Design.warning
                 : root.view.error != "" || root.command-error != "" ? Design.danger
@@ -58,7 +60,7 @@ export component RedZoneClipboardPage inherits VerticalLayout {
         Label {
             text: root.operation != "" ? root.operation
                 : root.view.status == "" ? "正在查询后台状态…" : root.view.status;
-            min-width: 0px; horizontal-stretch: 1;
+            min-width: 0px; horizontal-stretch: 1; overflow: elide;
             font-size: Design.section-size; font-weight: 600;
         }
         AppButton {
@@ -77,8 +79,8 @@ export component RedZoneClipboardPage inherits VerticalLayout {
         content-width: self.visible-width;
         VerticalLayout {
             width: body.visible-width;
-            padding-right: 12px; padding-bottom: 8px;
-            spacing: 12px;
+            padding-right: Design.space-md; padding-bottom: Design.space-sm;
+            spacing: Design.space-md;
             if root.command-error != "": Label {
                 text: root.command-error; color: Design.danger-ink; wrap: char-wrap;
             }
@@ -86,7 +88,7 @@ export component RedZoneClipboardPage inherits VerticalLayout {
                 text: root.view.error; color: Design.danger-ink; wrap: char-wrap;
             }
             VerticalLayout {
-                spacing: 4px; vertical-stretch: 0;
+                spacing: Design.space-xs; vertical-stretch: 0;
                 Label {
                     text: "默认关闭。手动启动后，自动上传当前 Windows 会话中通过 Ctrl+C 等操作复制的文字或图片。";
                     wrap: char-wrap;
@@ -98,8 +100,7 @@ export component RedZoneClipboardPage inherits VerticalLayout {
             }
             Surface {
                 vertical-stretch: 0;
-                VerticalLayout {
-                    padding: 16px; spacing: 4px;
+                CardContent { spacing: Design.space-xs;
                     Label { text: "最近上传记录"; font-size: Design.section-size; font-weight: 600; }
                     if root.records.length == 0: Muted {
                         text: root.view.read-failed ? "暂时无法读取记录"

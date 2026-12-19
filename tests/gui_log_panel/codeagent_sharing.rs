@@ -68,7 +68,7 @@ fn codeagent_sharing_layout_and_clipboard() {
                         row([
                             ("name", text(tool.name)),
                             ("id", text(tool.id)),
-                            ("summary", text(tool.summary)),
+                            ("category", text(tool.category)),
                         ])
                     })
                     .collect(),

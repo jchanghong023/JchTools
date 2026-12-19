@@ -1,10 +1,22 @@
 // 目录整理页（C 分区）：目录分析、规则与执行计划。
 import { Design } from "../theme.slint";
 import { PlanRow, RuleRow } from "../model.slint";
-import { Label, Muted, Surface, Dot, Pill, RuleBar, Tab, ProgressBar, AppButton, Check, Field, LogCard, RuleRowItem } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, Pill, RuleBar, Tab, AppButton, Check, HintTip, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar } from "../widgets.slint";
 import { ListView, TextEdit } from "std-widgets.slint";
 
+component PlanDetailLine inherits Muted {
+    in property <bool> hints-enabled;
+    min-width: 0px;
+    wrap: no-wrap;
+    overflow: elide;
+    if root.hints-enabled && root.preferred-width > root.width: Tooltip {
+        HintTip { body: root.text; }
+    }
+}
+
 export component OrganizerPage inherits VerticalLayout {
+    private property <length> plan-check-width: 24px;
+    private property <length> plan-state-width: 104px;
     in property <bool> busy;
     in property <int> confirm-kind;
     in property <bool> has-task;
@@ -48,16 +60,13 @@ export component OrganizerPage inherits VerticalLayout {
     callback select-section(int);
     callback toggle-advanced(bool);
 
-    spacing: 8px;
+    spacing: Design.space-sm;
 
-    HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-        Label { width: 64px; text: "整理目录"; font-weight: 600; }
-        Field {
-            text <=> root.directory; placeholder-text: "选择或输入要整理的目录，例如 D:\\Downloads";
-            icon: 0; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1;
-            edited(value) => { root.root-edited(); }
-        }
-        AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.choose-directory(); } }
+    DirectoryPicker {
+        title: "整理目录"; hint: "选择或输入要整理的目录，例如 D:\\Downloads";
+        directory <=> root.directory; enabled: root.confirm-kind == 0 && !root.busy;
+        edited => { root.root-edited(); }
+        choose => { root.choose-directory(); }
     }
 
     Rectangle {
@@ -81,10 +90,13 @@ export component OrganizerPage inherits VerticalLayout {
     }
     if root.panel == 0 && root.rules.length == 0: Surface {
         vertical-stretch: 0;
-        VerticalLayout { padding: 16px; spacing: 8px;
+        CardContent {
+            padding-top: Design.space-sm;
+            padding-bottom: Design.space-sm;
+            spacing: Design.space-xs;
             Label { text: root.show-advanced ? "当前分区没有可配置的规则" : "基础规则已固定"; font-weight: 600; }
-            Muted { font-size: Design.subtitle-size;
-                text: root.show-advanced ? "该分区没有可调整的规则项。" : "Git 项目整体归类，跳过「解压失败」目录中的内容，最后清理空目录。";
+            if !root.show-advanced: Muted {
+                text: "Git 项目整体归类，跳过「解压失败」目录中的内容，最后清理空目录。";
             }
         }
     }
@@ -102,86 +114,105 @@ export component OrganizerPage inherits VerticalLayout {
         }
     }
 
-    if root.panel == 1: VerticalLayout { spacing: 8px; vertical-stretch: 1;
-        VerticalLayout { spacing: 4px; vertical-stretch: 0;
+    if root.panel == 1: VerticalLayout { spacing: Design.space-sm; vertical-stretch: 1;
+        if root.summary != "": VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
             Label { text: "任务摘要 · 整理计划与实际执行"; font-weight: 600; }
-            TextEdit { text: root.summary; read-only: true; height: 64px; }
-        }
-        HorizontalLayout { height: 32px; spacing: 4px; cross-axis-alignment: center;
-            Pill { text: "全部"; active: root.plan-filter == 0; width: 64px; height: 28px; enabled: root.confirm-kind == 0 && !root.busy;
-                clicked => { root.plan-filter = 0; root.filter-plan(""); } }
-            Pill { text: "删除 " + root.plan-delete-count; active: root.plan-filter == 1; width: 88px; height: 28px;
-                enabled: root.confirm-kind == 0 && !root.busy && root.plan-delete-count > 0;
-                clicked => { root.plan-filter = 1; root.filter-plan("delete"); } }
-            Pill { text: "移动 " + root.plan-move-count; active: root.plan-filter == 2; width: 88px; height: 28px;
-                enabled: root.confirm-kind == 0 && !root.busy && root.plan-move-count > 0;
-                clicked => { root.plan-filter = 2; root.filter-plan("move"); } }
-            Pill { text: "Git 项目 " + root.plan-git-count; width: 104px; height: 28px; enabled: false; }
-            Pill { text: "空目录 " + root.plan-empty-count; active: root.plan-filter == 4; width: 104px; height: 28px;
-                enabled: root.confirm-kind == 0 && !root.busy && root.plan-empty-count > 0;
-                clicked => { root.plan-filter = 4; root.filter-plan("empty_directory"); } }
-            Rectangle { horizontal-stretch: 1; }
+            TextEdit { text: root.summary; read-only: true; wrap: char-wrap; height: 56px; min-width: 0px; }
         }
         Surface { vertical-stretch: 1;
             VerticalLayout {
-                HorizontalLayout { height: 28px; padding-left: 12px; padding-right: 12px; spacing: 12px; cross-axis-alignment: center;
-                    Rectangle { width: 24px; }
-                    Muted { text: "操作与状态"; width: 104px; }
+                HorizontalLayout {
+                    height: Design.compact-control-height + Design.space-sm;
+                    padding-left: Design.space-lg; padding-right: Design.space-lg;
+                    spacing: Design.space-xs; cross-axis-alignment: center;
+                    Pill { text: "全部"; active: root.plan-filter == 0; width: 64px; enabled: root.confirm-kind == 0 && !root.busy;
+                        clicked => { root.plan-filter = 0; root.filter-plan(""); } }
+                    Pill { text: "删除 " + root.plan-delete-count; active: root.plan-filter == 1; width: 88px;
+                        enabled: root.confirm-kind == 0 && !root.busy && root.plan-delete-count > 0;
+                        clicked => { root.plan-filter = 1; root.filter-plan("delete"); } }
+                    Pill { text: "移动 " + root.plan-move-count; active: root.plan-filter == 2; width: 88px;
+                        enabled: root.confirm-kind == 0 && !root.busy && root.plan-move-count > 0;
+                        clicked => { root.plan-filter = 2; root.filter-plan("move"); } }
+                    Pill { text: "Git 项目 " + root.plan-git-count; width: 104px; enabled: false; }
+                    Pill { text: "空目录 " + root.plan-empty-count; active: root.plan-filter == 4; width: 104px;
+                        enabled: root.confirm-kind == 0 && !root.busy && root.plan-empty-count > 0;
+                        clicked => { root.plan-filter = 4; root.filter-plan("empty_directory"); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Rectangle { height: 1px; background: Design.line-soft; }
+                if root.plans.length == 0: CardContent { vertical-stretch: 1; alignment: start;
+                    Muted { text: "当前页暂无可显示的计划项。"; }
+                }
+                if root.plans.length > 0: HorizontalLayout {
+                    height: 28px;
+                    padding-left: Design.space-lg; padding-right: Design.space-lg;
+                    spacing: Design.space-md; cross-axis-alignment: center;
+                    Rectangle { width: root.plan-check-width; }
+                    Muted { text: "操作与状态"; width: root.plan-state-width; }
                     Muted { text: "原路径、目标与原因"; horizontal-stretch: 1; }
                 }
-                ListView { vertical-stretch: 1; for item in root.plans: Rectangle {
-                    height: 56px;
-                    Rectangle { x: 12px; height: 1px; width: parent.width - 24px; background: Design.line-soft; }
-                    HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 12px; cross-axis-alignment: center;
-                        HorizontalLayout { width: 24px; alignment: center; cross-axis-alignment: center;
-                            // 待保存的勾选不应锁住其他行；强制执行的空目录清理不可取消。
-                            Check { checked: item.selected;
-                                enabled: root.confirm-kind == 0 && !root.busy && (item.state == "待执行" || item.state == "已取消勾选") && item.kind != "空目录复查" && root.plan-editable;
-                                toggled => { root.plan-toggle(item.id, self.checked); } }
+                if root.plans.length > 0: ListView {
+                    vertical-stretch: 1;
+                    for item in root.plans: Rectangle {
+                        width: parent.width;
+                        height: 64px;
+                        Rectangle {
+                            x: Design.space-lg; y: 0px; height: 1px; width: parent.width - 2 * Design.space-lg;
+                            background: Design.line-soft;
                         }
-                        VerticalLayout { width: 104px;
-                            Label { text: item.kind; font-weight: 600; overflow: elide; }
-                            Muted { text: item.state; wrap: no-wrap; overflow: elide; }
-                        }
-                        VerticalLayout { horizontal-stretch: 1;
-                            Label { text: item.source; overflow: elide; }
-                            Muted {
-                                text: item.target == "" ? item.reason : "→ " + item.target + " · " + item.reason;
-                                wrap: no-wrap; overflow: elide;
+                        HorizontalLayout {
+                            padding-left: Design.space-lg; padding-right: Design.space-lg;
+                            spacing: Design.space-md; cross-axis-alignment: center;
+                            HorizontalLayout { width: root.plan-check-width; alignment: center; cross-axis-alignment: center;
+                                // 待保存的勾选不应锁住其他行；强制执行的空目录清理不可取消。
+                                Check { checked: item.selected;
+                                    enabled: root.confirm-kind == 0 && !root.busy && (item.state == "待执行" || item.state == "已取消勾选") && item.kind != "空目录复查" && root.plan-editable;
+                                    toggled => { root.plan-toggle(item.id, self.checked); } }
+                            }
+                            VerticalLayout { width: root.plan-state-width;
+                                Label { text: item.kind; font-weight: 600; overflow: elide; }
+                                Muted { text: item.state; wrap: no-wrap; overflow: elide; }
+                            }
+                            VerticalLayout { horizontal-stretch: 1; min-width: 0px;
+                                PlanDetailLine {
+                                    text: item.source; color: Design.text; font-size: Design.body-size;
+                                    hints-enabled: root.confirm-kind == 0;
+                                }
+                                if item.target != "": PlanDetailLine {
+                                    text: item.kind == "移动/重命名" ? "目标：" + item.target : item.target;
+                                    hints-enabled: root.confirm-kind == 0;
+                                }
+                                PlanDetailLine { text: "原因：" + item.reason; hints-enabled: root.confirm-kind == 0; }
                             }
                         }
                     }
-                } }
+                }
+                Rectangle { height: 1px; background: Design.line-soft; }
+                HorizontalLayout {
+                    height: Design.compact-control-height + Design.space-sm;
+                    padding-left: Design.space-lg; padding-right: Design.space-lg;
+                    spacing: Design.space-sm; cross-axis-alignment: center;
+                    AppButton { text: "上一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-prev-enabled; clicked => { root.plan-page(-1); } }
+                    Muted {
+                        text: root.plan-page-label; min-width: 0px; wrap: no-wrap; overflow: elide;
+                        horizontal-alignment: center; horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                    AppButton { text: "下一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-next-enabled; clicked => { root.plan-page(1); } }
+                }
             }
-        }
-        HorizontalLayout { height: 32px; spacing: 8px; cross-axis-alignment: center;
-            AppButton { text: "上一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-prev-enabled; clicked => { root.plan-page(-1); } }
-            Muted { text: root.plan-page-label; wrap: no-wrap; horizontal-alignment: center; horizontal-stretch: 1; vertical-alignment: center; }
-            AppButton { text: "下一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-next-enabled; clicked => { root.plan-page(1); } }
         }
     }
     if root.panel == 2: LogCard { vertical-stretch: 1; body <=> root.log-text;
         expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
 
-    VerticalLayout { spacing: 4px; vertical-stretch: 0;
-        Rectangle { height: 1px; background: Design.line; }
-        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-            Dot { tone: root.busy ? Design.accent : Design.muted-2; }
-            VerticalLayout { horizontal-stretch: 1; min-width: 0px;
-                Label { text: root.status; overflow: elide; font-weight: 600; }
-                Muted {
-                    text: root.busy && root.progress-note != "" ? root.progress-note + " · " + root.metrics : root.metrics;
-                    wrap: no-wrap; overflow: elide;
-                }
-            }
-            if root.busy && root.progress >= 0: Label { text: round(root.progress * 100) + "%"; font-weight: 600; color: Design.accent-ink; }
-            if root.busy: AppButton { text: root.paused ? "继续" : "暂停"; enabled: root.confirm-kind == 0; clicked => { root.pause-task(); } }
-            if root.busy: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
-            if !root.busy && root.ready: AppButton { text: "确认并执行整理"; primary: true; icon: 10;
-                enabled: root.confirm-kind == 0; clicked => { root.request-apply(); } }
-            if !root.busy && !root.ready: AppButton { text: "开始分析"; primary: true; icon: 10;
-                enabled: root.directory != "" && root.confirm-kind == 0; clicked => { root.request-start(); } }
-        }
-        if root.busy: ProgressBar { progress: root.progress; }
+    FileTaskBar {
+        status: root.status; busy: root.busy; progress: root.progress;
+        detail: root.busy && root.progress-note != "" ? root.progress-note + " · " + root.metrics : root.metrics;
+        if root.busy: AppButton { text: root.paused ? "继续" : "暂停"; enabled: root.confirm-kind == 0; clicked => { root.pause-task(); } }
+        if root.busy: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
+        if !root.busy && root.ready: AppButton { text: "确认并执行整理"; primary: true; icon: 10;
+            enabled: root.confirm-kind == 0; clicked => { root.request-apply(); } }
+        if !root.busy && !root.ready: AppButton { text: "开始分析"; primary: true; icon: 10;
+            enabled: root.directory != "" && root.confirm-kind == 0; clicked => { root.request-start(); } }
     }
 }

@@ -34,6 +34,12 @@ pub fn tools() -> &'static [ToolDescriptor] {
             summary: "文档、图片与媒体转换为 Markdown · 支持离线处理",
         },
         ToolDescriptor {
+            id: "snap-ocr",
+            name: "截图 OCR",
+            category: "文档",
+            summary: "热键截图识别 · 布局保真文本 · 独立后台服务",
+        },
+        ToolDescriptor {
             id: "git-tools",
             name: "Git 工具",
             category: "开发",
@@ -51,14 +57,6 @@ pub fn tools() -> &'static [ToolDescriptor] {
             name: "红区粘贴板",
             category: "开发",
             summary: "手动启停 · 上传最新复制的文字或图片 · 查看最近记录",
-        },
-        ToolDescriptor {
-            id: "snap-ocr",
-            name: "截图 OCR",
-            // O-01：类别沿用现有枚举（文件/文档/开发），「效率」类不存在，OCR 输出
-            // 文本内容，归入最贴近的「文档」。
-            category: "文档",
-            summary: "热键截图识别 · 布局保真文本 · 独立后台服务",
         },
         ToolDescriptor {
             id: "codeagent",
