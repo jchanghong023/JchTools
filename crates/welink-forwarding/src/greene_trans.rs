@@ -27,8 +27,25 @@ use windows_sys::Win32::{
 
 mod clipboard;
 pub(crate) mod local_path;
+#[cfg(feature = "realtest")]
+mod synthetic;
+#[cfg(feature = "realtest")]
+pub use synthetic::upload_synthetic_clipboard;
+#[cfg(all(test, feature = "realtest"))]
+pub(super) use synthetic::upload_synthetic_green;
+
+const CLIPBOARD_LEASE_NAME: &str = r"Global\JchTools-RedZoneClipboard-v1";
+
+#[derive(Clone, Copy)]
+enum UploadKind {
+    Forwarding,
+    Clipboard,
+    #[cfg(all(test, feature = "realtest"))]
+    SyntheticGreen,
+}
 
 pub use clipboard::{ClipboardFailure, ClipboardTransfer, CLIPBOARD_ZIP};
+pub const CLIPBOARD_UPLOAD_INTERVAL: Duration = Duration::from_secs(5);
 use local_path::{final_path, is_reparse, resolve_local_path, same_path, verified_local_file};
 
 const IO_BUFFER_BYTES: usize = 64 * 1024;
@@ -45,6 +62,8 @@ const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(180);
 const CONFIRM_POLL: Duration = Duration::from_millis(250);
 const LOG_ERROR: &str = "无法读取 GreeneTrans 日志，请检查当前用户的客户端配置";
+const CHILD_CLEANUP_UNCONFIRMED: &str =
+    "无法确认 GreeneTrans 上传工具已清理，上传可能已生效且不重发";
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 
 fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
@@ -173,7 +192,7 @@ impl Transfer {
         self.invoke_with(
             command,
             zip,
-            false,
+            UploadKind::Forwarding,
             (process_timeout, confirm_timeout),
             Command::spawn,
         )
@@ -184,13 +203,14 @@ impl Transfer {
         &self,
         mut command: Command,
         zip: &Path,
-        clipboard: bool,
+        kind: UploadKind,
         (process_timeout, confirm_timeout): (Duration, Duration),
         launch: impl FnOnce(&mut Command) -> io::Result<Child>,
     ) -> Result<(), ClipboardFailure> {
+        let strict_receipt = !matches!(kind, UploadKind::Forwarding);
         let started = Instant::now();
         let operation_id = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
-        if !clipboard {
+        if !strict_receipt {
             let process_timeout_ms = u64::try_from(process_timeout.as_millis()).unwrap_or(u64::MAX);
             tracing::info!(
                 operation_id,
@@ -207,7 +227,7 @@ impl Transfer {
         }
         macro_rules! failed {
             ($class:ident, $stage:literal, $kind:literal, $error:expr, $ ($fields:tt)*) => {{
-                if !clipboard {
+                if !strict_receipt {
                     tracing::warn!(operation_id, component = "welink_forwarding", peer = "GreeneTrans", stage = $stage, outcome = $kind, elapsed_ms = logging::elapsed_ms(started), $ ($fields)* "welink_transfer_result");
                 }
                 return Err(ClipboardFailure::$class($error.to_string()));
@@ -231,12 +251,13 @@ impl Transfer {
                 "GreeneTrans 待发包名称不可用",
             );
         };
-        if clipboard && filename != CLIPBOARD_ZIP {
+        if matches!(kind, UploadKind::Clipboard) && filename != CLIPBOARD_ZIP {
             return Err(ClipboardFailure::NotStarted(clipboard::NAME_ERROR.into()));
         }
-        let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, clipboard) {
+        let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, strict_receipt)
+        {
             Ok(receipt) => receipt,
-            Err(error) if clipboard && error.kind() == io::ErrorKind::InvalidData => {
+            Err(error) if strict_receipt && error.kind() == io::ErrorKind::InvalidData => {
                 return Err(ClipboardFailure::NotStarted(
                     "无法确定 GreeneTrans 日志起点是否无其他在途上传".into(),
                 ));
@@ -281,7 +302,7 @@ impl Transfer {
         }
         let mut child = match launch(&mut command) {
             Ok(child) => child,
-            Err(error) if clipboard && error.kind() == io::ErrorKind::Interrupted => {
+            Err(error) if strict_receipt && error.kind() == io::ErrorKind::Interrupted => {
                 return Err(ClipboardFailure::NotStarted("上传在启动前已停止".into()));
             }
             Err(error) => failed!(
@@ -293,7 +314,7 @@ impl Transfer {
             ),
         };
         let pid = child.id();
-        if !clipboard {
+        if !strict_receipt {
             tracing::info!(
                 operation_id,
                 component = "welink_forwarding",
@@ -328,7 +349,9 @@ impl Transfer {
                         Unconfirmed,
                         "exit",
                         "process_timeout",
-                        if clipboard {
+                        if strict_receipt && cleanup_os_code.is_some() {
+                            CHILD_CLEANUP_UNCONFIRMED
+                        } else if strict_receipt {
                             "GreeneTrans 上传工具超时，上传结果未知"
                         } else {
                             "GreeneTrans 上传工具超时，待发包已保留"
@@ -339,7 +362,7 @@ impl Transfer {
                 }
                 WAIT_TIMEOUT => {
                     // 仅查元数据，不用读权限句柄争抢正在写入的日志。
-                    if !clipboard {
+                    if !strict_receipt {
                         receipt.observe_empty_log(&self.log);
                     }
                 }
@@ -350,7 +373,11 @@ impl Transfer {
                         Unconfirmed,
                         "exit",
                         "wait_error",
-                        "无法确认 GreeneTrans 上传工具的退出结果",
+                        if strict_receipt && cleanup_os_code.is_some() {
+                            CHILD_CLEANUP_UNCONFIRMED
+                        } else {
+                            "无法确认 GreeneTrans 上传工具的退出结果"
+                        },
                         pid,
                         os_code,
                         cleanup_os_code,
@@ -359,7 +386,7 @@ impl Transfer {
             }
         };
         if !status.success() {
-            if clipboard {
+            if strict_receipt {
                 if let Ok(Some(Receipt::Rejected(code))) =
                     receipt.read_receipt(&self.log, Instant::now() + confirm_timeout)
                 {
@@ -375,7 +402,7 @@ impl Transfer {
                 exit_code = status.code(),
             );
         }
-        if !clipboard {
+        if !strict_receipt {
             tracing::info!(
                 operation_id,
                 component = "welink_forwarding",
@@ -391,7 +418,7 @@ impl Transfer {
         while Instant::now() < deadline {
             match receipt.read_receipt(&self.log, deadline) {
                 Ok(Some(Receipt::Confirmed)) => {
-                    if !clipboard {
+                    if !strict_receipt {
                         tracing::info!(
                             operation_id,
                             component = "welink_forwarding",
@@ -419,7 +446,7 @@ impl Transfer {
                     Unconfirmed,
                     "confirmation",
                     "log_generation_unverified",
-                    if clipboard {
+                    if strict_receipt {
                         "无法将 GreeneTrans 新日志归属到本次上传"
                     } else {
                         "无法核实轮转后的 GreeneTrans 新日志，待发包已保留"
@@ -440,7 +467,7 @@ impl Transfer {
             Unconfirmed,
             "confirmation",
             "confirmation_timeout",
-            if clipboard {
+            if strict_receipt {
                 "GreeneTrans 上传确认超时，上传结果未知"
             } else {
                 "GreeneTrans 上传确认超时，待发包已保留"

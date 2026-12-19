@@ -1,5 +1,5 @@
 //! CS-20：每轮独立持有固定数量的工作线程和有界快照，无后台历史或事件积压。
-mod client;
+pub(super) mod client;
 #[cfg(test)]
 mod tests;
 

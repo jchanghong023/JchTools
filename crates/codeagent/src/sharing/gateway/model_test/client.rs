@@ -10,20 +10,24 @@ const QUESTIONS: [&str; 2] = [
 ];
 
 pub(super) struct Request {
-    target: (&'static str, u16),
-    header: String,
+    client: Client,
     bodies: [String; 2],
 }
 
+pub(in crate::sharing::gateway) struct Client {
+    target: (&'static str, u16),
+    header: String,
+}
+
 #[derive(Debug)]
-pub(super) struct Sample {
+pub(in crate::sharing::gateway) struct Sample {
     pub first: Duration,
     pub output: Option<u64>,
     pub generation: Duration,
 }
 
 #[derive(Debug)]
-pub(super) enum Failure {
+pub(in crate::sharing::gateway) enum Failure {
     Http(u16, Option<u64>),
     Stream(Fault),
 }
@@ -33,19 +37,18 @@ impl From<Fault> for Failure {
     }
 }
 
-pub(super) type Outcome = Result<Sample, Failure>;
+pub(in crate::sharing::gateway) type Outcome = Result<Sample, Failure>;
 
 impl Request {
     pub(super) fn new(account: &str, model: &str, target: (&'static str, u16)) -> Self {
-        let (host, port) = target;
         Self {
-            target,
-            header: format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {account}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\n"),
+            client: Client::new(account, target),
             bodies: QUESTIONS.map(|q| {
                 json!({
                     "model": model, "messages": [{"role":"user","content":q}],
                     "stream": true, "stream_options": {"include_usage":true}
-                }).to_string()
+                })
+                .to_string()
             }),
         }
     }
@@ -55,19 +58,55 @@ impl Request {
         index: usize,
         started: Instant,
         cancel: &dyn Fn() -> bool,
-        preview: impl FnMut(&str, &str),
+        mut preview: impl FnMut(&str, &str),
     ) -> Outcome {
         let time = http::Time::new(started + Duration::from_secs(300), cancel, started);
+        self.client.complete(
+            &self.bodies[index],
+            started,
+            &time,
+            || {},
+            |delta| {
+                let thinking = delta["reasoning_content"].as_str().unwrap_or_default();
+                let answer = delta["content"].as_str().unwrap_or_default();
+                if !thinking.is_empty() || !answer.is_empty() {
+                    preview(thinking, answer);
+                }
+            },
+        )
+    }
+}
+
+impl Client {
+    pub(in crate::sharing::gateway) fn new(account: &str, target: (&'static str, u16)) -> Self {
+        let (host, port) = target;
+        Self {
+            target,
+            header: format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {account}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\n"),
+        }
+    }
+
+    pub(in crate::sharing::gateway) fn complete(
+        &self,
+        body: &str,
+        started: Instant,
+        time: &http::Time<'_>,
+        sending: impl FnOnce(),
+        observe: impl FnMut(&Value),
+    ) -> Outcome {
         let (host, port) = self.target;
-        let socket = transport::tcp(host, port, Duration::from_secs(2), cancel)?;
+        let timeout = time.remaining()?.min(Duration::from_secs(2));
+        let socket = transport::tcp(host, port, timeout, &|| time.check().is_err())
+            .map_err(|fault| time.check().err().unwrap_or(fault))?;
         socket
             .set_read_timeout(Some(IO_POLL))
             .map_err(|_| Fault::Offline)?;
         socket
             .set_write_timeout(Some(IO_POLL))
             .map_err(|_| Fault::Offline)?;
-        let mut io = http::Bounded(socket, &time);
-        let body = &self.bodies[index];
+        time.check()?;
+        sending();
+        let mut io = http::Bounded(socket, time);
         write!(
             io,
             "{}Content-Length: {}\r\n\r\n{body}",
@@ -75,7 +114,7 @@ impl Request {
             body.len()
         )
         .map_err(|e| time.io_fault(&e))?;
-        receive(BufReader::new(io), started, &time, preview)
+        receive(BufReader::new(io), started, time, observe)
     }
 }
 
@@ -83,7 +122,7 @@ pub(super) fn receive(
     mut reader: impl BufRead,
     started: Instant,
     time: &http::Time<'_>,
-    mut preview: impl FnMut(&str, &str),
+    mut observe: impl FnMut(&Value),
 ) -> Outcome {
     let storage = http::response_head(&mut reader, time)?;
     let mut slots = [httparse::EMPTY_HEADER; 64];
@@ -146,12 +185,7 @@ pub(super) fn receive(
         {
             first = Some(started.elapsed());
         }
-        let delta = &choice["delta"];
-        let thinking = delta["reasoning_content"].as_str().unwrap_or_default();
-        let answer = delta["content"].as_str().unwrap_or_default();
-        if !thinking.is_empty() || !answer.is_empty() {
-            preview(thinking, answer);
-        }
+        observe(&choice["delta"]);
         if let Some(reason) = choice["finish_reason"].as_str() {
             if reason != "stop" {
                 return Err(Fault::Broken.into());

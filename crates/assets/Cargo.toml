@@ -13,6 +13,7 @@ categories.workspace = true
 
 [features]
 default = []
+realtest = ["jchtools-foundation/realtest"]
 test-hooks = ["jchtools-foundation/test-hooks", "jchtools-file-core/test-hooks", "jchtools-xberg/test-hooks"]
 perf-tracing = ["jchtools-foundation/perf-tracing"]
 

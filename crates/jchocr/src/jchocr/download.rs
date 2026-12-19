@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use super::cli::Failure;
 
+#[cfg(all(test, feature = "realtest"))]
+mod realtest;
+
 // 为共享协议 envelope 的有界元数据预留 256 KiB，其余预算覆盖 Base64 的 4:3 扩张。
 const MAX_DOWNLOADED_IMAGE_BYTES: u64 = ((MAX_MESSAGE_BYTES - 256 * 1024) / 4) * 3;
 
@@ -55,7 +58,11 @@ fn image_download_over_budget(stage: &'static str) -> Failure {
     )
 }
 
-pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
+pub(super) fn fetch_image(url: String) -> Result<Vec<u8>, Failure> {
+    fetch_image_with_redirects(url, true)
+}
+
+fn fetch_image_with_redirects(mut url: String, allow_redirects: bool) -> Result<Vec<u8>, Failure> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let started = std::time::Instant::now();
     let span = jchtools_foundation::logging::operation_span_with_id(
@@ -79,6 +86,13 @@ pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
             let attempt = 1 + u8::from(request.is_fallback());
             let route = request.route();
             if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if !allow_redirects {
+                    tracing::warn!(
+                        event = "image_redirect_scope_refused",
+                        "固定图片地址不允许跳转"
+                    );
+                    return Err(Failure::new(1, "network", "固定图片地址发生跳转"));
+                }
                 stage = "redirect_limit";
                 if hop == 2 {
                     return Err(Failure::new(

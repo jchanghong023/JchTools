@@ -161,6 +161,18 @@ enum StageStep {
     Fatal(String),
 }
 
+pub(super) fn add_args(paths: &[String]) -> Vec<&str> {
+    let mut args = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    args
+}
+
+pub(super) fn commit_args<'a>(message: &'a str, paths: &'a [String]) -> Vec<&'a str> {
+    let mut args = vec!["commit", "--only", "-m", message, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    args
+}
+
 /// G-03/G-04/G-06：add 阶段——结构预检与写入索引；用户已预暂存的删除核实
 /// 后跳过 add 直接提交。返回 [`StageStep::Added`] 即等价原 added=true
 /// （add 成功或删除已完全暂存两种情况）。
@@ -188,10 +200,7 @@ fn add_stage(
         return StageStep::Fatal(text);
     }
     ctx.shared.set_stage("add");
-    let mut args: Vec<&str> = vec!["add", "--"];
-    for path in &stage_paths {
-        args.push(path.as_str());
-    }
+    let args = add_args(&stage_paths);
     (ctx.log)(&format!("git add -- {}", stage_paths.join(" ")));
     if ctx.control.is_cancelled() {
         return StageStep::Cancelled;
@@ -254,10 +263,7 @@ fn commit_stage(
         return StageStep::Cancelled;
     }
     ctx.shared.set_stage("commit");
-    let mut args: Vec<&str> = vec!["commit", "--only", "-m", message, "--"];
-    for path in commit_paths {
-        args.push(path.as_str());
-    }
+    let args = commit_args(message, commit_paths);
     (ctx.log)(&format!(
         "git commit --only -m \"{message}\" -- {}",
         commit_paths.join(" ")

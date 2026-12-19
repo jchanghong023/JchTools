@@ -9,6 +9,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 mod network;
+#[cfg(all(test, feature = "realtest"))]
+mod realtest;
 #[cfg(test)]
 mod tests;
 

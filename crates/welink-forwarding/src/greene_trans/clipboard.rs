@@ -20,13 +20,12 @@ use windows_sys::{
 
 use super::{
     local_path::{is_reparse, resolve_local_path},
-    Transfer, CONFIRM_TIMEOUT, NEXT_OPERATION, PROCESS_TIMEOUT,
+    Transfer, UploadKind, CLIPBOARD_LEASE_NAME, CONFIRM_TIMEOUT, NEXT_OPERATION, PROCESS_TIMEOUT,
 };
 use crate::service::{check_platform, Lease};
 
 /// 受管理通道中为红区粘贴板预留的唯一包名。
 pub const CLIPBOARD_ZIP: &str = "jchtools_red_clipboard_v1.zip";
-const LEASE_NAME: &str = r"Global\JchTools-RedZoneClipboard-v1";
 const PENDING_FILE: &str = ".greene-trans-clipboard.pending";
 const POLICY_ERROR: &str = "缺少 GreeneTrans 受管理通道及固定包名覆盖授权，未上传";
 const STATE_ERROR: &str = "无法核实红区粘贴板上传状态，请检查本地状态目录";
@@ -68,9 +67,20 @@ impl ClipboardTransfer {
         check_platform().map_err(|_| "红区粘贴板仅支持 Windows 11 x64")?;
         Self::configure_with(
             state_dir,
-            LEASE_NAME,
+            CLIPBOARD_LEASE_NAME,
             managed_generation,
             Transfer::discover,
+        )
+    }
+
+    #[cfg(feature = "realtest")]
+    pub(super) fn configured_synthetic(state_dir: &Path) -> Result<Self, String> {
+        Self::configure_guarded(
+            state_dir,
+            CLIPBOARD_LEASE_NAME,
+            managed_generation,
+            Transfer::discover,
+            false,
         )
     }
 
@@ -80,15 +90,33 @@ impl ClipboardTransfer {
         generation: impl FnOnce() -> Option<u32>,
         discover: impl FnOnce() -> Result<Transfer, String>,
     ) -> Result<Self, String> {
+        Self::configure_guarded(state_dir, lease_name, generation, discover, true)
+    }
+
+    fn configure_guarded(
+        state_dir: &Path,
+        lease_name: &str,
+        generation: impl FnOnce() -> Option<u32>,
+        discover: impl FnOnce() -> Result<Transfer, String>,
+        allow_advanced_generation: bool,
+    ) -> Result<Self, String> {
         let generation = generation().ok_or(POLICY_ERROR)?;
         let lease = Lease::named(lease_name)
             .map_err(|_| "无法确认红区粘贴板本机独占状态")?
             .ok_or("本机已有红区粘贴板发布者，请停止后再启动")?;
         let state_dir = resolve_local_path(state_dir, true).map_err(|_| STATE_ERROR)?;
-        fs::create_dir_all(&state_dir).map_err(|_| STATE_ERROR)?;
+        if allow_advanced_generation {
+            fs::create_dir_all(&state_dir).map_err(|_| STATE_ERROR)?;
+        }
         let pending_path = state_dir.join(PENDING_FILE);
-        let (_, pending) = open_pending(&pending_path).map_err(|_| STATE_ERROR)?;
-        if pending >= generation {
+        let pending = match open_pending(&pending_path, allow_advanced_generation) {
+            Ok((_, pending)) => pending,
+            Err(error) if !allow_advanced_generation && error.kind() == io::ErrorKind::NotFound => {
+                0
+            }
+            Err(_) => return Err(STATE_ERROR.into()),
+        };
+        if pending_blocks(pending, generation, allow_advanced_generation) {
             return Err(PENDING_ERROR.into());
         }
         Ok(Self {
@@ -121,7 +149,7 @@ impl ClipboardTransfer {
         launch: impl FnOnce(&mut Command) -> io::Result<Child>,
     ) -> Result<(), ClipboardFailure> {
         let operation_id = NEXT_OPERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let result = self.attempt(path, generation, timeouts, launch);
+        let result = self.attempt(path, generation, timeouts, true, launch);
         let (outcome, reason) = match &result {
             Ok(()) => ("confirmed", None),
             Err(ClipboardFailure::NotStarted(reason)) => ("not_started", Some(reason.as_str())),
@@ -137,21 +165,44 @@ impl ClipboardTransfer {
         result
     }
 
+    #[cfg(feature = "realtest")]
+    pub(super) fn upload_synthetic(
+        &self,
+        path: &Path,
+        launch: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> Result<(), ClipboardFailure> {
+        self.attempt(
+            path,
+            managed_generation,
+            (PROCESS_TIMEOUT, CONFIRM_TIMEOUT),
+            false,
+            launch,
+        )
+    }
+
     fn attempt(
         &self,
         path: &Path,
         generation: impl FnOnce() -> Option<u32>,
         timeouts: (Duration, Duration),
+        allow_advanced_generation: bool,
         launch: impl FnOnce(&mut Command) -> io::Result<Child>,
     ) -> Result<(), ClipboardFailure> {
         use ClipboardFailure::{NotStarted, Unconfirmed};
         if path.file_name().is_none_or(|name| name != CLIPBOARD_ZIP) {
             return Err(NotStarted(NAME_ERROR.into()));
         }
+        if !allow_advanced_generation {
+            let root = self
+                .pending_path
+                .parent()
+                .ok_or_else(|| NotStarted(STATE_ERROR.into()))?;
+            fs::create_dir_all(root).map_err(|_| NotStarted(STATE_ERROR.into()))?;
+        }
         let (mut file, pending) =
-            open_pending(&self.pending_path).map_err(|_| Unconfirmed(STATE_ERROR.into()))?;
+            open_pending(&self.pending_path, true).map_err(|_| Unconfirmed(STATE_ERROR.into()))?;
         let generation = generation().ok_or_else(|| NotStarted(POLICY_ERROR.into()))?;
-        if pending >= generation {
+        if pending_blocks(pending, generation, allow_advanced_generation) {
             return Err(Unconfirmed(PENDING_ERROR.into()));
         }
         // Hold an unshared handle through completion and flush the generation
@@ -164,7 +215,7 @@ impl ClipboardTransfer {
         let result = self.client.invoke_with(
             Command::new(&self.client.tool),
             path,
-            true,
+            UploadKind::Clipboard,
             timeouts,
             launch,
         );
@@ -177,11 +228,15 @@ impl ClipboardTransfer {
     }
 }
 
-fn open_pending(path: &Path) -> io::Result<(File, u32)> {
+fn pending_blocks(pending: u32, generation: u32, allow_advanced_generation: bool) -> bool {
+    pending >= generation || (!allow_advanced_generation && pending != 0)
+}
+
+fn open_pending(path: &Path, create: bool) -> io::Result<(File, u32)> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -227,3 +282,16 @@ fn managed_generation() -> Option<u32> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "realtest"))]
+mod overwrite_guards {
+    use super::pending_blocks;
+
+    #[test]
+    fn synthetic_upload_does_not_take_over_an_administrator_advanced_marker() {
+        assert!(!pending_blocks(2, 3, true));
+        assert!(pending_blocks(2, 3, false));
+        assert!(pending_blocks(3, 3, false));
+        assert!(!pending_blocks(0, 3, false));
+    }
+}

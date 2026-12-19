@@ -11,6 +11,9 @@ categories.workspace = true
 description = "WeLink 黄区转发"
 publish = false
 
+[features]
+realtest = ["jchtools-foundation/realtest", "dep:sha2", "dep:url"]
+
 [dependencies]
 serde = { workspace = true }
 
@@ -21,8 +24,10 @@ flate2 = { workspace = true }
 jchtools-foundation = { workspace = true }
 regex = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
 tempfile = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true, optional = true }
 walkdir = { workspace = true }
 zip = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
@@ -30,6 +35,7 @@ windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_System_
 [dev-dependencies]
 jchtools-foundation = { workspace = true, features = ["test-hooks"] }
 rusqlite = { workspace = true }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

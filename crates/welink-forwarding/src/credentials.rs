@@ -39,6 +39,11 @@ pub(super) fn load() -> Result<Secret, String> {
     load_at(&key_path()?)
 }
 
+#[cfg(all(test, feature = "realtest", target_arch = "x86_64"))]
+pub(super) fn realtest_key_path() -> Result<PathBuf, String> {
+    Ok(jchtools_foundation::xberg_settings::state_dir_unlogged()?.join(KEY_FILE))
+}
+
 fn key_path() -> Result<PathBuf, String> {
     Ok(jchtools_foundation::xberg_settings::state_dir()?.join(KEY_FILE))
 }
@@ -153,7 +158,7 @@ fn protect(bytes: &[u8]) -> Result<LocalBlob, String> {
     Ok(output)
 }
 
-fn unprotect(bytes: &[u8]) -> Result<Secret, String> {
+pub(super) fn unprotect(bytes: &[u8]) -> Result<Secret, String> {
     let input = input_blob(bytes).ok_or(READ_FAILED)?;
     let mut secret = Secret(LocalBlob::default());
     tracing::debug!(

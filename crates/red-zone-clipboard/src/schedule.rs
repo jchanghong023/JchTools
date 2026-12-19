@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-const WINDOW: Duration = Duration::from_secs(5);
+use jchtools_welink_forwarding::greene_trans::CLIPBOARD_UPLOAD_INTERVAL as WINDOW;
 const BUSY_LIMIT: Duration = Duration::from_secs(1);
 const BUSY_POLL: Duration = Duration::from_millis(100);
 

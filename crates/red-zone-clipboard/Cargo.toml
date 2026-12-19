@@ -11,6 +11,9 @@ categories.workspace = true
 description = "红区粘贴板上传"
 publish = false
 
+[features]
+realtest = ["jchtools-foundation/realtest", "jchtools-welink-forwarding/realtest"]
+
 [dependencies]
 serde = { workspace = true }
 
@@ -28,6 +31,7 @@ zip = { workspace = true }
 
 [dev-dependencies]
 jchtools-foundation = { workspace = true, features = ["test-hooks"] }
+uuid = { workspace = true }
 
 [lints]
 workspace = true

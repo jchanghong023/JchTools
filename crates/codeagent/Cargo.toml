@@ -11,6 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+realtest = ["jchtools-foundation/realtest"]
 test-hooks = ["jchtools-foundation/test-hooks", "jchtools-scheduled-tasks/test-hooks"]
 
 [target.'cfg(windows)'.dependencies]

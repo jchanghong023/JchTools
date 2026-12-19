@@ -455,7 +455,7 @@ fn respond(
     result
 }
 
-fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {
+pub(super) fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let (host, port) = cfg.target();
     tracing::debug!(event = "sharing_query_requested", %operation_id, %host, port, %path, method = "GET", "请求共享中心数据");

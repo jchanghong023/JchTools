@@ -7,6 +7,8 @@ use super::{transport, Event, Fault, Sample, Totals};
 
 mod http;
 pub mod model_test;
+#[cfg(all(test, feature = "realtest"))]
+pub(super) mod realtest;
 mod request;
 mod response;
 #[cfg(test)]
@@ -147,7 +149,7 @@ impl Call<'_> {
         let payload = serde_json::to_vec(&request::build(body)?).map_err(|_| Fault::Invalid)?;
         let remaining = time.remaining()?.min(super::CONNECT_LIMIT);
         #[cfg(test)]
-        if let Some(mut transport) = tests::mock_transport() {
+        if let Some(mut transport) = transport::isolated().then(tests::mock_transport).flatten() {
             return self.exchange(&mut transport, token, &payload, time);
         }
         let socket = transport::https(HOST, PORT, remaining, &|| time.check().is_err())

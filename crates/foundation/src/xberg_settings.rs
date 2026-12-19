@@ -75,6 +75,10 @@ pub fn state_dir_unlogged() -> Result<PathBuf, String> {
     })? {
         return Ok(path);
     }
+    default_state_dir()
+}
+
+fn default_state_dir() -> Result<PathBuf, String> {
     directories_next::ProjectDirs::from("", "", "JchTools")
         .map(|dirs| dirs.data_local_dir().to_path_buf())
         .ok_or_else(|| "无法定位秒启工具箱用户配置目录".into())
@@ -83,7 +87,11 @@ pub fn state_dir_unlogged() -> Result<PathBuf, String> {
 /// 显式测试策略只负责隔离根；生产策略不查询这些环境变量。
 // 大文件按域拆分：目录发现与 SQLite 存取在子模块；对外 API 经本入口 re-export。
 mod discovery;
+#[cfg(all(windows, feature = "realtest"))]
+mod readonly;
 mod store;
+#[cfg(all(windows, feature = "realtest"))]
+pub use readonly::{check_local_realtest_path, readonly_effective_directory};
 
 pub use discovery::{application_directory, bundled_directory};
 #[cfg(test)]
@@ -216,12 +224,13 @@ pub fn settings() -> Result<Settings, String> {
 fn settings_inner() -> Result<Settings, String> {
     let root = state_dir()?;
     let db = open(&root)?;
-    settings_from_db(&root, &db)
+    settings_from_db(&db, || read_legacy(&root), true)
 }
 
 fn migrate_legacy_for_settings(
-    root: &Path,
     db: &Connection,
+    load_legacy: impl FnOnce() -> Result<Option<String>, String>,
+    persist: bool,
 ) -> Result<(Option<PathBuf>, Option<String>), String> {
     let configured: Option<String> = db
         .query_row(
@@ -234,11 +243,12 @@ fn migrate_legacy_for_settings(
     if configured.is_some() {
         return Ok((None, None));
     }
-    let Some(value) = read_legacy(root)? else {
+    let Some(value) = load_legacy()? else {
         return Ok((None, None));
     };
     let value = value.trim();
-    let migration_warning = if !value.is_empty()
+    let migration_warning = if persist
+        && !value.is_empty()
         && Path::new(value).is_absolute()
         && !write_legacy_directory(db, value)
     {
@@ -249,9 +259,13 @@ fn migrate_legacy_for_settings(
     Ok((Some(PathBuf::from(value)), migration_warning))
 }
 
-fn settings_from_db(root: &Path, db: &Connection) -> Result<Settings, String> {
+fn settings_from_db(
+    db: &Connection,
+    load_legacy: impl FnOnce() -> Result<Option<String>, String>,
+    persist: bool,
+) -> Result<Settings, String> {
     // 旧文本迁移在读事务外完成；无效路径仍保留，不阻止随包目录发现。
-    let (legacy, migration_warning) = migrate_legacy_for_settings(root, db)?;
+    let (legacy, migration_warning) = migrate_legacy_for_settings(db, load_legacy, persist)?;
     // 来源和所有路径必须来自同一提交，不能混入另一进程刚保存的字段。
     let tx = db.unchecked_transaction().map_err(|e| {
         sqlite_failure("begin_read_sources", &e);
@@ -718,7 +732,7 @@ mod tests {
             )
         };
         assert_eq!(installed, ffi::SQLITE_OK);
-        let saved = super::settings_from_db(root.path(), &reader);
+        let saved = super::settings_from_db(&reader, || super::read_legacy(root.path()), true);
         let removed = unsafe {
             ffi::sqlite3_set_authorizer(reader.handle(), None, std::ptr::null_mut())
         };
@@ -733,7 +747,8 @@ mod tests {
             Some(PathBuf::from("C:/old-downloaded")),
             "不能混入来源切换后才提交的下载路径"
         );
-        let latest = super::settings_from_db(root.path(), &reader).unwrap();
+        let latest =
+            super::settings_from_db(&reader, || super::read_legacy(root.path()), true).unwrap();
         assert_eq!(latest.source, super::Source::Downloaded);
         assert_eq!(
             latest.downloaded,

@@ -7,6 +7,8 @@ use super::command::{output_log_entry, output_text, run_git_network, summarize};
 use super::merge::{fetch_and_merge, MergeOutcome};
 use super::shared::{Ctx, StepOutcome};
 
+pub(super) const PUSH_ARGS: &[&str] = &["push", "--porcelain", "--no-recurse-submodules"];
+
 /// push 的结果分类。
 enum PushOutcome {
     Ok,
@@ -26,13 +28,7 @@ fn try_push(
 ) -> PushOutcome {
     // P-03：子模块有各自的远端，不能借递归推送突破当前upstream边界。
     log("git push --porcelain --no-recurse-submodules");
-    let out = match run_git_network(
-        git,
-        root,
-        remote,
-        &["push", "--porcelain", "--no-recurse-submodules"],
-        control,
-    ) {
+    let out = match run_git_network(git, root, remote, PUSH_ARGS, control) {
         Ok(out) => out,
         Err(error) => return PushOutcome::Retryable(format!("{error:#}")),
     };

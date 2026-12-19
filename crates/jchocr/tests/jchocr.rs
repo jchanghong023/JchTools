@@ -283,7 +283,10 @@ fn ocr_call_logs_correlated_start_and_result_without_input_content() {
             .map(|value| value.trim_matches('"').to_owned())
             .unwrap()
     };
-    assert_eq!(field(started, "operation_id="), field(completed, "operation_id="));
+    assert_eq!(
+        field(started, "operation_id="),
+        field(completed, "operation_id=")
+    );
     assert_eq!(field(started, "run_id="), field(completed, "run_id="));
     assert!(completed.contains("exit_code=3"));
     assert!(completed.contains("elapsed_ms="));
@@ -298,7 +301,9 @@ fn ocr_call_logs_correlated_start_and_result_without_input_content() {
         );
         for header in ["timestamp=", "level=", "pid="] {
             assert!(
-                !line.split_ascii_whitespace().any(|token| token.starts_with(header)),
+                !line
+                    .split_ascii_whitespace()
+                    .any(|token| token.starts_with(header)),
                 "{line}"
             );
         }
@@ -381,7 +386,9 @@ fn engine_asset_failure_is_an_explained_xberg_error() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let ready = std::fs::read_to_string(harness.root.path().join("state/logs/info.log"))
-            .is_ok_and(|log| log.contains("[INFO]") && log.contains("event=xberg_broker_listening"));
+            .is_ok_and(|log| {
+                log.contains("[INFO]") && log.contains("event=xberg_broker_listening")
+            });
         if ready {
             break;
         }
@@ -678,7 +685,9 @@ fn main() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let ready = std::fs::read_to_string(harness.root.path().join("state/logs/info.log"))
-            .is_ok_and(|log| log.contains("[INFO]") && log.contains("event=xberg_broker_listening"));
+            .is_ok_and(|log| {
+                log.contains("[INFO]") && log.contains("event=xberg_broker_listening")
+            });
         if ready {
             break;
         }

@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver};
 use serde_json::json;
 
 use super::{
-    lock, thread, Arc, Catalog, Config, Duration, Event, Fault, Instant, Intake, Job, Ledger, Mutex,
-    NaiveDate, NaiveDateTime, Node, Sample, Services, TimeDelta, Totals, Uuid, Value,
+    lock, thread, Arc, Catalog, Config, Duration, Event, Fault, Instant, Intake, Job, Ledger,
+    Mutex, NaiveDate, NaiveDateTime, Node, Sample, Services, TimeDelta, Totals, Uuid, Value,
 };
 
 const TODAY: i32 = 20_261_215;

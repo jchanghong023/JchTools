@@ -18,7 +18,7 @@ fn receive(response: &str) -> Outcome {
         BufReader::with_capacity(3, response.as_bytes()),
         started,
         &time,
-        |_, _| {},
+        |_| {},
     )
 }
 

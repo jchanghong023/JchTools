@@ -21,6 +21,8 @@ mod metadata;
 mod readiness;
 
 pub use download::download_asset;
+#[cfg(feature = "realtest")]
+pub use download::download_audio_archive_for_realtest;
 pub use install::initialize;
 pub use metadata::fetch_release_json;
 pub use readiness::{

@@ -121,7 +121,7 @@ fn windows_apps_cli(executable: &Path, parent: &Path, windows_apps: Option<&Path
 }
 
 #[cfg(windows)]
-fn installed_directory() -> Result<Option<PathBuf>, String> {
+pub(super) fn installed_directory() -> Result<Option<PathBuf>, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,

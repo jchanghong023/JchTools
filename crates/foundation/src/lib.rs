@@ -8,6 +8,10 @@ pub mod perf;
 pub mod process_identity;
 #[cfg(windows)]
 pub mod process_job;
+#[cfg(feature = "realtest")]
+pub mod realtest;
+#[cfg(all(test, feature = "realtest"))]
+mod realtest_permissions;
 pub mod system_proxy;
 pub mod xberg_settings;
 

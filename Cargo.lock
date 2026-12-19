@@ -2845,6 +2845,7 @@ dependencies = [
  "jchtools-foundation",
  "tempfile",
  "tracing",
+ "url",
  "windows-sys 0.101.0",
 ]
 
@@ -2967,6 +2968,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "uuid",
  "windows-sys 0.101.0",
  "zip",
 ]
@@ -3017,8 +3019,11 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tracing",
+ "url",
+ "uuid",
  "walkdir",
  "windows-sys 0.101.0",
  "zip",

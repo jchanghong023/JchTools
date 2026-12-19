@@ -13,6 +13,9 @@ use uuid::Uuid;
 use super::manifest::AssetFile;
 use super::runtime::runtime_dir;
 
+#[cfg(all(test, feature = "realtest"))]
+mod realtest;
+
 pub(super) const XBERG_RELEASE_RECEIPT: &str = "jchtools-xberg-release.json";
 pub(super) const XBERG_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/jchanghong023/xberg/releases/latest";

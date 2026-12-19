@@ -155,6 +155,15 @@ pub(super) fn resolve(
     Err(Fault::Cancelled)
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn isolated() -> bool {
+    #[cfg(all(test, feature = "realtest"))]
+    if super::gateway::realtest::network_authorized() {
+        return false;
+    }
+    cfg!(test) || std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some()
+}
+
 pub(super) fn tcp(
     host: &str,
     port: u16,
@@ -165,8 +174,7 @@ pub(super) fn tcp(
     tracing::debug!(event = "sharing_tcp_requested", %operation_id, %host, port, timeout_ms = timeout.as_millis() as u64, "请求连接共享节点");
     // 隔离验收只能连接本机夹具，不得意外访问默认内网地址。
     #[cfg(any(test, feature = "test-hooks"))]
-    if (cfg!(test) || std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some()) && host != "127.0.0.1"
-    {
+    if isolated() && host != "127.0.0.1" {
         return Err(Fault::Offline);
     }
     let until = Instant::now() + timeout;
@@ -386,8 +394,7 @@ fn handshake(
 // 仅测试构建允许合成凭据和回环证书。隔离状态绝不回退到公司网关。
 #[cfg(any(test, feature = "test-hooks"))]
 fn test_target(host: &str, port: u16) -> Result<(&str, u16, Arc<ClientConfig>), Fault> {
-    let isolated = cfg!(test) || std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some();
-    if !isolated {
+    if !isolated() {
         return Ok((host, port, CLIENT.clone().map_err(Fault::Gateway)?));
     }
     let port = if host == "127.0.0.1" {

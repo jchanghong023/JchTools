@@ -10,6 +10,8 @@ pub mod greene_trans;
 mod history;
 #[cfg(windows)]
 mod queue;
+#[cfg(all(test, feature = "realtest"))]
+mod realtest;
 #[cfg(windows)]
 mod service;
 #[cfg(windows)]

@@ -676,6 +676,14 @@ pub fn check_once() -> CheckResult {
     synchronize(|| {})
 }
 
+#[cfg(all(test, feature = "realtest"))]
+mod credential_source;
+
+#[cfg(all(test, feature = "realtest"))]
+pub(crate) fn check_local_credentials() -> CheckResult {
+    synchronize_with(credential_source::read_local_credentials, || {})
+}
+
 pub(crate) fn sync_now() -> bool {
     !check_once().failed() && read_token().is_ok()
 }
@@ -764,6 +772,13 @@ pub(crate) fn read_token() -> Result<String> {
 }
 
 fn synchronize(after_read: impl FnOnce()) -> CheckResult {
+    synchronize_with(|source| std::fs::read(source), after_read)
+}
+
+fn synchronize_with(
+    read: impl FnOnce(&std::path::Path) -> std::io::Result<Vec<u8>>,
+    after_read: impl FnOnce(),
+) -> CheckResult {
     // CS-06：周期与按需使用同一把锁，从读取文件前一直持有到注册表写入完成。
     static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SYNC
@@ -776,7 +791,7 @@ fn synchronize(after_read: impl FnOnce()) -> CheckResult {
         let (source, registry) = locations().map_err(|_| CheckResult::ReadFailed)?;
         let started = Instant::now();
         tracing::debug!(event = "codeagent_source_read_requested", path = %source.display(), "读取凭据来源文件");
-        let bytes = std::fs::read(&source).map_err(|error| {
+        let bytes = read(&source).map_err(|error| {
             tracing::warn!(event = "codeagent_source_read_failed", path = %source.display(), error_kind = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = started.elapsed().as_millis() as u64, "读取凭据来源文件失败");
             CheckResult::ReadFailed
         })?;

@@ -12,6 +12,7 @@ categories.workspace = true
 default-run = "jchocr"
 
 [features]
+realtest = ["jchtools-foundation/realtest"]
 test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks", "jchtools-assets/test-hooks"]
 
 [dependencies]

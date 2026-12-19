@@ -129,19 +129,22 @@ pub(super) fn push_target_preflight(git: &Path, root: &Path, info: &RepoInfo) ->
 
 /// 验证 HEAD 提交只包含指定路径（G-05 硬性要求）。
 pub(super) fn verify_single_path_commit(git: &Path, root: &Path, paths: &[String]) -> Result<bool> {
-    let text = run_git_ok(
-        git,
-        root,
-        &[
-            "diff-tree",
-            "--no-commit-id",
-            "--name-status",
-            "-r",
-            "--root",
-            "-z",
-            "HEAD",
-        ],
-    )?;
+    verify_commit_paths(paths, |args| run_git_ok(git, root, args))
+}
+
+pub(super) fn verify_commit_paths(
+    paths: &[String],
+    run: impl FnOnce(&[&str]) -> Result<String>,
+) -> Result<bool> {
+    let text = run(&[
+        "diff-tree",
+        "--no-commit-id",
+        "--name-status",
+        "-r",
+        "--root",
+        "-z",
+        "HEAD",
+    ])?;
     let segments: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
     let mut seen: Vec<String> = Vec::new();
     let mut index = 0;

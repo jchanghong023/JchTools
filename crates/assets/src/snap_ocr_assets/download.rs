@@ -45,6 +45,26 @@ pub fn download_asset(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
 ) -> Result<(), String> {
+    download_asset_scoped(
+        url,
+        destination,
+        expected_size,
+        expected_sha256,
+        cancel,
+        progress,
+        |_| true,
+    )
+}
+
+fn download_asset_scoped(
+    url: &str,
+    destination: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    permits_redirect: impl Fn(&url::Url) -> bool,
+) -> Result<(), String> {
     let span = jchtools_foundation::logging::operation_span("snap_ocr_assets", "download_asset");
     let _entered = span.enter();
     let started = std::time::Instant::now();
@@ -64,7 +84,17 @@ pub fn download_asset(
         cleanup_download_partial(&partial, "prepare_partial");
         stage = "download_verify_install";
         let mut fetch = |partial: &Path, progress: &mut dyn FnMut(String)| {
-            download_stream(url, partial, expected_size, cancel, progress)
+            // 按每个实际目标重新匹配代理例外，每跳只允许一次直连回退。
+            let proxy = jchtools_foundation::system_proxy::read();
+            download_attempt_scoped(
+                url,
+                partial,
+                expected_size,
+                cancel,
+                progress,
+                &proxy,
+                &permits_redirect,
+            )
         };
         download_with_policy(
             destination,
@@ -261,19 +291,6 @@ where
     Err("下载资产失败".to_string())
 }
 
-fn download_stream(
-    url: &str,
-    partial: &Path,
-    expected_size: u64,
-    cancel: &AtomicBool,
-    progress: &mut dyn FnMut(String),
-) -> Result<(), (String, Retry)> {
-    // P-09 的 ProxyOverride 按每个实际请求目标匹配，不能沿用初始 URL 的代理
-    // 策略处理重定向；每跳失败时仅对该目标执行一次代理→直连回退。
-    let proxy = jchtools_foundation::system_proxy::read();
-    download_attempt(url, partial, expected_size, cancel, progress, &proxy)
-}
-
 pub(super) fn announce_tls(progress: &mut dyn FnMut(String)) {
     tracing::debug!(
         event = "asset_tls_policy",
@@ -316,6 +333,7 @@ pub(super) fn is_read_timeout(error: &std::io::Error) -> bool {
 /// 单次下载尝试：逐跳重新选择系统代理；仅代理传输失败时对当前目标直连重试一次。
 /// 重定向上限与既有 ureq 2.12.1 `.redirects(3)` 口径一致（最多跟随两跳）；
 /// ureq 3 侧以 `max_redirects(0)` 关闭自动跟随，由本函数逐跳手工处理。
+#[cfg(test)]
 pub(super) fn download_attempt(
     url: &str,
     partial: &Path,
@@ -323,6 +341,20 @@ pub(super) fn download_attempt(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(String),
     proxy: &jchtools_foundation::system_proxy::SystemProxy,
+) -> Result<(), (String, Retry)> {
+    download_attempt_scoped(url, partial, expected_size, cancel, progress, proxy, |_| {
+        true
+    })
+}
+
+fn download_attempt_scoped(
+    url: &str,
+    partial: &Path,
+    expected_size: u64,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(String),
+    proxy: &jchtools_foundation::system_proxy::SystemProxy,
+    permits_redirect: impl Fn(&url::Url) -> bool,
 ) -> Result<(), (String, Retry)> {
     let mut current_url = url.to_string();
     let mut redirects_followed = 0_u32;
@@ -396,6 +428,7 @@ pub(super) fn download_attempt(
             retry_direct,
             hop_started,
             &mut proxy_failure,
+            &permits_redirect,
         )?;
         if let Some(next_url) = next_url {
             drop(response);
@@ -473,6 +506,7 @@ fn resolve_redirect(
     retry_direct: bool,
     hop_started: std::time::Instant,
     proxy_failure: &mut Option<String>,
+    permits_redirect: impl Fn(&url::Url) -> bool,
 ) -> Result<(u16, Option<url::Url>), (String, Retry)> {
     let status = response.status().as_u16();
     // ureq checks the redirect limit before looking up Location, including
@@ -541,6 +575,13 @@ fn resolve_redirect(
                 "拒绝不安全的资产重定向，禁止 HTTPS 降级或携带凭据".into(),
                 Retry::Stop,
             ));
+        }
+        if !permits_redirect(&next_url) {
+            tracing::warn!(
+                event = "asset_redirect_scope_refused",
+                "跳转目标不在许可范围"
+            );
+            return Err(("资产跳转目标未获授权".into(), Retry::Stop));
         }
         tracing::debug!(event = "asset_redirect_followed", status, next_url = %safe_endpoint(next_url.as_str()), next_hop = redirects_followed + 1, "资产请求跟随重定向");
         if retry_direct {
@@ -774,6 +815,88 @@ pub(super) fn download_request(
             Retry::NextAttempt
         },
     ))
+}
+
+/// 只下载并校验随包收据锁定的公开归档，不解包或写入安装目录。
+#[cfg(feature = "realtest")]
+pub fn download_audio_archive_for_realtest(
+    url: &str,
+    destination: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &AtomicBool,
+) -> Result<(), &'static str> {
+    if !url::Url::parse(url).is_ok_and(|url| {
+        public_github_https(&url)
+            && url.host_str() == Some("github.com")
+            && url.query().is_none()
+            && url
+                .path()
+                .starts_with("/jchanghong023/xberg/releases/download/")
+            && url
+                .path()
+                .ends_with("/xberg-audio-assets-x86_64-pc-windows-msvc.zip")
+    }) {
+        return Err("音频组件地址未获授权");
+    }
+    if expected_size > 1024 * 1024 * 1024 {
+        return Err("音频组件超过本轮 1 GiB 下载上限");
+    }
+    download_asset_scoped(
+        url,
+        destination,
+        expected_size,
+        expected_sha256,
+        cancel,
+        &mut |_| {},
+        permits_release_cdn,
+    )
+    .map_err(|_| "音频组件下载或归档大小、SHA-256 校验失败")
+}
+
+#[cfg(feature = "realtest")]
+fn public_github_https(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+#[cfg(feature = "realtest")]
+fn permits_release_cdn(url: &url::Url) -> bool {
+    public_github_https(url)
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
+        && (url.path().starts_with("/github-production-release-asset/")
+            || url
+                .path()
+                .starts_with("/github-production-release-asset-2e65be/"))
+}
+
+#[cfg(all(test, feature = "realtest"))]
+#[test]
+fn release_redirect_scope_excludes_other_github_and_lookalike_destinations() {
+    for denied in [
+        "http://objects.githubusercontent.com/github-production-release-asset-2e65be/1",
+        "https://objects.githubusercontent.com:444/github-production-release-asset-2e65be/1",
+        "https://objects.githubusercontent.com.invalid/github-production-release-asset-2e65be/1",
+        "https://user@objects.githubusercontent.com/github-production-release-asset-2e65be/1",
+        "https://raw.githubusercontent.com/github-production-release-asset-2e65be/1",
+        "https://release-assets.githubusercontent.com/other/1",
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1#fragment",
+    ] {
+        assert!(
+            url::Url::parse(denied).is_ok_and(|url| !permits_release_cdn(&url)),
+            "{denied}"
+        );
+    }
+    assert!(url::Url::parse(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=fixed"
+    )
+    .is_ok_and(|url| permits_release_cdn(&url)));
 }
 
 pub(super) fn checked_download_total(

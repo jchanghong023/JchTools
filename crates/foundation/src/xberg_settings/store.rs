@@ -43,9 +43,12 @@ pub(super) fn read_legacy(root: &Path) -> Result<Option<String>, String> {
         None
     }
     .unwrap_or_else(|| root.join("markdown-assets"));
-    let path = legacy_root.join("xberg-runtime-path.txt");
+    read_legacy_file(&legacy_root.join("xberg-runtime-path.txt"))
+}
+
+pub(super) fn read_legacy_file(path: &Path) -> Result<Option<String>, String> {
     tracing::debug!(component = "xberg_settings", event = "settings_legacy_read_started", path = %path.display(), "读取旧配置");
-    match std::fs::read_to_string(&path) {
+    match std::fs::read_to_string(path) {
         Ok(value) => {
             tracing::debug!(component = "xberg_settings", event = "settings_legacy_read_completed", path = %path.display(), found = true, "旧配置已读取");
             Ok(Some(value))

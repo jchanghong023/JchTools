@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
 mod packet;
+#[cfg(all(test, feature = "realtest"))]
+mod realtest;
 #[cfg(windows)]
 mod schedule;
 #[cfg(windows)]

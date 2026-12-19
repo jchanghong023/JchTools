@@ -17,6 +17,8 @@ use std::{
 };
 use tempfile::TempDir;
 
+#[cfg(all(test, feature = "realtest"))]
+mod realtest;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -44,34 +46,27 @@ pub(crate) fn latest(url: &str, cancel: &AtomicBool) -> Result<Option<String>, S
 pub fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Result<(), String> {
     wire::validate(items)?;
     let git = Session::new(url, cancel, false)?;
+    let (new, previous) = prepare_send(&git, items)?;
+    let mut command = git.push_command(&new, previous.as_deref())?;
+    git.push_once(&mut command)
+}
+
+fn prepare_send(
+    git: &Session<'_>,
+    items: &[Arc<Item>],
+) -> Result<(String, Option<String>), String> {
     let advertised = git.probe()?;
     git.init(advertised.as_deref())?;
     if advertised.is_some() {
         let fetched = git.fetch()?;
+        #[cfg(all(test, feature = "realtest"))]
+        if git.boundary.is_some() && Some(fetched.as_str()) != advertised.as_deref() {
+            return Err("专用分支版本已改变".into());
+        }
         git.clipboard_blob(&fetched)?;
     }
-    let body = git.root.path().join(V2_BODY);
-    let mut writer = BufWriter::new(fs::File::create(&body).map_err(|_| TEMP_WRITE)?);
-    wire::write(&mut writer, items).map_err(|_| TEMP_WRITE)?;
-    writer.flush().map_err(|_| TEMP_WRITE)?;
-    drop(writer);
-    let new = git.make_commit(V2_BODY, V2_MARKER)?;
-    let refspec = format!("{new}:{BRANCH}");
-    git.run(
-        "发送内容",
-        &[
-            "push",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            "--no-signed",
-            "--no-verify",
-            "--force",
-            "--",
-            git.url,
-            &refspec,
-        ],
-    )?;
-    Ok(())
+    write_body(git.root.path(), items)?;
+    Ok((git.make_commit(V2_BODY, V2_MARKER)?, advertised))
 }
 
 pub(crate) fn receive(
@@ -79,21 +74,21 @@ pub(crate) fn receive(
     last: &str,
     cancel: &AtomicBool,
 ) -> Result<Option<(String, Vec<Item>)>, String> {
-    let git = Session::new(url, cancel, false)?;
-    let Some(advertised) = git.probe()? else {
-        return Ok(None);
-    };
-    if advertised == last {
-        return Ok(None);
-    }
-    git.init(Some(&advertised))?;
-    let fetched = git.fetch()?;
-    // 查询后分支可能已被替换，以本次实际取到的提交为准。
-    if fetched == last {
-        return Ok(None);
-    }
-    let (blob, version) = git.clipboard_blob(&fetched)?;
-    let size = git.run("检查内容大小", &["cat-file", "-s", &blob])?;
+    Session::new(url, cancel, false)?.receive(last, None)
+}
+
+fn write_body(root: &Path, items: &[Arc<Item>]) -> Result<(), &'static str> {
+    let mut writer = BufWriter::new(fs::File::create(root.join(V2_BODY)).map_err(|_| TEMP_WRITE)?);
+    wire::write(&mut writer, items).map_err(|_| TEMP_WRITE)?;
+    writer.flush().map_err(|_| TEMP_WRITE)
+}
+
+fn read_items(
+    blob: &str,
+    version: Version,
+    mut git: impl FnMut(&str, &[&str], Option<usize>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<Item>, String> {
+    let size = git("检查内容大小", &["cat-file", "-s", blob], None)?;
     let size = str::from_utf8(&size)
         .ok()
         .and_then(|size| size.trim_ascii().parse::<usize>().ok())
@@ -105,11 +100,7 @@ pub(crate) fn receive(
         _ => {}
     }
 
-    let stage = "读取内容";
-    let data = checked_stdout(
-        git.execute_bounded(stage, &["cat-file", "blob", &blob], Some(size))?,
-        stage,
-    )?;
+    let data = git("读取内容", &["cat-file", "blob", blob], Some(size))?;
     if data.len() != size {
         return Err(BAD_REPLY.into());
     }
@@ -120,7 +111,7 @@ pub(crate) fn receive(
         }
         Version::V2 => wire::read(&data)?,
     };
-    Ok(Some((fetched, items)))
+    Ok(items)
 }
 
 enum Version {
@@ -134,10 +125,21 @@ struct Session<'a> {
     url: &'a str,
     cancel: &'a AtomicBool,
     interactive: bool,
+    #[cfg(all(test, feature = "realtest"))]
+    boundary: Option<&'a jchtools_git_tools::realtest_support::GitBoundary<'a>>,
 }
 
 impl<'a> Session<'a> {
     fn new(url: &'a str, cancel: &'a AtomicBool, interactive: bool) -> Result<Self, String> {
+        Self::new_in(url, cancel, interactive, None)
+    }
+
+    fn new_in(
+        url: &'a str,
+        cancel: &'a AtomicBool,
+        interactive: bool,
+        parent: Option<&Path>,
+    ) -> Result<Self, String> {
         if cancel.load(Ordering::Acquire) {
             return Err(CANCELLED.into());
         }
@@ -150,17 +152,21 @@ impl<'a> Session<'a> {
             return Err("请输入 Git 仓库地址，而不是远端名称或相对路径。".into());
         }
         let exe = find_git().map_err(|_| "找不到系统 Git，请安装 Git 并将其加入 PATH。")?;
-        let root = tempfile::Builder::new()
-            .prefix("jch-clipboard-")
-            .rand_bytes(16)
-            .tempdir()
-            .map_err(|_| "无法建立跨机剪贴板的临时 Git 缓存。")?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("jch-clipboard-").rand_bytes(16);
+        let root = match parent {
+            Some(dir) => builder.tempdir_in(dir),
+            None => builder.tempdir(),
+        }
+        .map_err(|_| "无法建立跨机剪贴板的临时 Git 缓存。")?;
         Ok(Self {
             exe,
             root,
             url,
             cancel,
             interactive,
+            #[cfg(all(test, feature = "realtest"))]
+            boundary: None,
         })
     }
 
@@ -298,17 +304,40 @@ impl<'a> Session<'a> {
         limit: Option<usize>,
     ) -> Result<CapturedOutput, String> {
         let timeout = Duration::from_secs(if self.interactive { 120 } else { 20 });
+        let mut command = self.execution_command(args)?;
+        self.execute_command(&mut command, stage, limit, timeout)
+    }
+
+    fn execution_command(&self, args: &[&str]) -> Result<Command, String> {
+        let network = matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
+        let push = args.first() == Some(&"push");
+        #[cfg(all(test, feature = "realtest"))]
+        if let Some(boundary) = self.boundary {
+            let mut command = boundary.isolated_command(self.root.path(), network, push)?;
+            command.args(args);
+            return Ok(command);
+        }
         let mut command = self.command();
-        if matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push")) {
-            self.apply_network_defaults(&mut command, args[0] == "push")?;
+        if network {
+            self.apply_network_defaults(&mut command, push)?;
         }
         command.args(args);
+        Ok(command)
+    }
+
+    fn execute_command(
+        &self,
+        command: &mut Command,
+        stage: &str,
+        limit: Option<usize>,
+        timeout: Duration,
+    ) -> Result<CapturedOutput, String> {
         let output = match limit {
             // 两条流共用上限；小正文失败时仍应拿到可分类的 Git 诊断。
             Some(size) => {
-                run_with_timeout_cancel_limit(&mut command, timeout, self.cancel, size.max(4096))
+                run_with_timeout_cancel_limit(command, timeout, self.cancel, size.max(4096))
             }
-            None => run_with_timeout_cancel(&mut command, timeout, self.cancel),
+            None => run_with_timeout_cancel(command, timeout, self.cancel),
         };
         output.map_err(|error| {
             // 只分类，不返回 Git 诊断原文、远端地址、命令参数或路径。
@@ -377,66 +406,145 @@ impl<'a> Session<'a> {
         object_id(self.run("读取远端提交编号", &["rev-parse", "--verify", "FETCH_HEAD"])?)
     }
 
-    fn clipboard_blob(&self, commit: &str) -> Result<(String, Version), String> {
-        let raw = self.run("检查远端分支类型", &["cat-file", "commit", commit])?;
-        let raw = str::from_utf8(&raw).map_err(|_| BAD_BRANCH)?;
-        let (headers, message) = raw.split_once("\n\n").ok_or(BAD_BRANCH)?;
-        // 不用 rev-list 判父提交：浅克隆会隐藏普通提交的父节点。
-        if headers.lines().any(|line| line.starts_with("parent ")) {
-            return Err(BAD_BRANCH.into());
-        }
-        let (body, version) = match message.lines().next() {
-            Some(V1_MARKER) => (V1_BODY, Version::V1),
-            Some(V2_MARKER) => (V2_BODY, Version::V2),
-            _ => return Err(BAD_BRANCH.into()),
+    fn push_command(&self, new: &str, _previous: Option<&str>) -> Result<Command, String> {
+        let force = "--force";
+        #[cfg(all(test, feature = "realtest"))]
+        let lease;
+        #[cfg(all(test, feature = "realtest"))]
+        let force: &str = if self.boundary.is_some() {
+            lease = format!(
+                "--force-with-lease={BRANCH}:{}",
+                _previous.unwrap_or_default()
+            );
+            &lease
+        } else {
+            force
         };
-        let tree = self.run("检查远端内容", &["ls-tree", "-z", commit])?;
-        let (entry, name) = str::from_utf8(&tree)
-            .map_err(|_| BAD_BRANCH)?
-            .strip_suffix('\0')
-            .and_then(|tree| tree.split_once('\t'))
-            .ok_or(BAD_BRANCH)?;
-        let oid = entry.strip_prefix("100644 blob ").ok_or(BAD_BRANCH)?;
-        if name != body || !is_oid(oid) {
-            return Err(BAD_BRANCH.into());
+        let refspec = format!("{new}:{BRANCH}");
+        self.execution_command(&[
+            "push",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--no-signed",
+            "--no-verify",
+            force,
+            "--",
+            self.url,
+            &refspec,
+        ])
+    }
+
+    fn push_once(&self, command: &mut Command) -> Result<(), String> {
+        let stage = "发送内容";
+        checked_stdout(
+            self.execute_command(command, stage, None, Duration::from_secs(20))?,
+            stage,
+        )?;
+        Ok(())
+    }
+
+    fn receive(
+        &self,
+        last: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<(String, Vec<Item>)>, String> {
+        let Some(advertised) = self.probe()? else {
+            return Ok(None);
+        };
+        if advertised == last || expected.is_some_and(|id| id != advertised) {
+            return Ok(None);
         }
-        Ok((oid.into(), version))
+        self.init(Some(&advertised))?;
+        let fetched = self.fetch()?;
+        // 普通接收以实际取到的提交为准；定向回读绝不解码其他发送者的正文。
+        if fetched == last || expected.is_some_and(|id| id != fetched) {
+            return Ok(None);
+        }
+        let (blob, version) = self.clipboard_blob(&fetched)?;
+        let items = read_items(&blob, version, |stage, args, size| {
+            checked_stdout(self.execute_bounded(stage, args, size)?, stage)
+        })?;
+        Ok(Some((fetched, items)))
+    }
+
+    fn clipboard_blob(&self, commit: &str) -> Result<(String, Version), String> {
+        clipboard_blob(commit, |stage, args| self.run(stage, args))
     }
 
     fn make_commit(&self, body: &str, marker: &str) -> Result<String, String> {
-        let blob = object_id(self.run(
-            "写入 Git 内容对象",
-            &["hash-object", "-w", "--no-filters", "--", body],
-        )?)?;
-        fs::remove_file(self.root.path().join(body))
-            .map_err(|_| "无法清理跨机剪贴板的临时内容。")?;
-        let entry = format!("100644,{blob},{body}");
-        self.run(
-            "写入 Git 索引",
-            &["update-index", "--add", "--cacheinfo", &entry],
-        )?;
-        let tree = object_id(self.run("生成 Git 内容树", &["write-tree"])?)?;
-        // 同一秒重发完全相同的内容，仍须生成新编号。只使用随机目录名，不写入路径。
+        // 同一秒重发完全相同的内容，用随机目录名生成新编号。
         let nonce = self
             .root
             .path()
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(BAD_REPLY)?;
-        object_id(self.run(
-            "生成独立 Git 提交",
-            &[
-                "-c",
-                "commit.gpgSign=false",
-                "commit-tree",
-                &tree,
-                "-m",
-                marker,
-                "-m",
-                nonce,
-            ],
-        )?)
+        make_commit(self.root.path(), body, marker, nonce, |stage, args| {
+            self.run(stage, args)
+        })
     }
+}
+
+fn clipboard_blob(
+    commit: &str,
+    mut git: impl FnMut(&str, &[&str]) -> Result<Vec<u8>, String>,
+) -> Result<(String, Version), String> {
+    let raw = git("检查远端分支类型", &["cat-file", "commit", commit])?;
+    let raw = str::from_utf8(&raw).map_err(|_| BAD_BRANCH)?;
+    let (headers, message) = raw.split_once("\n\n").ok_or(BAD_BRANCH)?;
+    // 不用 rev-list 判父提交：浅克隆会隐藏普通提交的父节点。
+    if headers.lines().any(|line| line.starts_with("parent ")) {
+        return Err(BAD_BRANCH.into());
+    }
+    let (body, version) = match message.lines().next() {
+        Some(V1_MARKER) => (V1_BODY, Version::V1),
+        Some(V2_MARKER) => (V2_BODY, Version::V2),
+        _ => return Err(BAD_BRANCH.into()),
+    };
+    let tree = git("检查远端内容", &["ls-tree", "-z", commit])?;
+    let (entry, name) = str::from_utf8(&tree)
+        .map_err(|_| BAD_BRANCH)?
+        .strip_suffix('\0')
+        .and_then(|tree| tree.split_once('\t'))
+        .ok_or(BAD_BRANCH)?;
+    let oid = entry.strip_prefix("100644 blob ").ok_or(BAD_BRANCH)?;
+    if name != body || !is_oid(oid) {
+        return Err(BAD_BRANCH.into());
+    }
+    Ok((oid.into(), version))
+}
+
+fn make_commit(
+    root: &Path,
+    body: &str,
+    marker: &str,
+    nonce: &str,
+    mut git: impl FnMut(&str, &[&str]) -> Result<Vec<u8>, String>,
+) -> Result<String, String> {
+    let blob = object_id(git(
+        "写入 Git 内容对象",
+        &["hash-object", "-w", "--no-filters", "--", body],
+    )?)?;
+    fs::remove_file(root.join(body)).map_err(|_| "无法清理跨机剪贴板的临时内容。")?;
+    let entry = format!("100644,{blob},{body}");
+    git(
+        "写入 Git 索引",
+        &["update-index", "--add", "--cacheinfo", &entry],
+    )?;
+    let tree = object_id(git("生成 Git 内容树", &["write-tree"])?)?;
+    object_id(git(
+        "生成独立 Git 提交",
+        &[
+            "-c",
+            "commit.gpgSign=false",
+            "commit-tree",
+            &tree,
+            "-m",
+            marker,
+            "-m",
+            nonce,
+        ],
+    )?)
 }
 
 fn checked_stdout(output: CapturedOutput, stage: &str) -> Result<Vec<u8>, String> {

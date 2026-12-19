@@ -9,6 +9,8 @@ fn remote(cancel: &AtomicBool) -> Session<'_> {
         url: "",
         cancel,
         interactive: false,
+        #[cfg(feature = "realtest")]
+        boundary: None,
     };
     git.init(None).unwrap();
     git

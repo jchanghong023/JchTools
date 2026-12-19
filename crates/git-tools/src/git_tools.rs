@@ -11,6 +11,8 @@ mod merge;
 mod preflight;
 mod proxy;
 mod push;
+#[cfg(all(test, feature = "realtest"))]
+mod realtest;
 mod shared;
 mod status;
 mod task;

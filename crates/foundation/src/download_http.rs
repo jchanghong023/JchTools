@@ -176,7 +176,39 @@ fn agent(config: ureq::config::Config) -> Agent {
             .chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default());
     let connector = ConnectionStage(connection).chain(HandshakeStage(RustlsConnector::default()));
-    Agent::with_parts(config, connector, DefaultResolver::default())
+    #[cfg(feature = "realtest")]
+    let resolver = ObservedResolver(DefaultResolver::default());
+    #[cfg(not(feature = "realtest"))]
+    let resolver = DefaultResolver::default();
+    Agent::with_parts(config, connector, resolver)
+}
+
+#[cfg(feature = "realtest")]
+#[derive(Debug)]
+struct ObservedResolver(DefaultResolver);
+
+#[cfg(feature = "realtest")]
+impl ureq::unversioned::resolver::Resolver for ObservedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, Error> {
+        let result = self.0.resolve(uri, config, timeout);
+        tracing::debug!(
+            event = "download_dns_finished",
+            success = result.is_ok(),
+            literal = uri.host().is_some_and(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok()
+            }),
+            proxy_endpoint = config.proxy().is_some_and(|proxy| proxy.uri() == uri),
+            "系统解析阶段结束"
+        );
+        result
+    }
 }
 
 #[derive(Debug)]
@@ -236,7 +268,7 @@ impl<T: Transport> Connector<T> for HandshakeStage {
         let result = self.0.connect(details, chained);
         tracing::debug!(
             event = "download_tls_finished",
-            success = result.is_ok(),
+            success = result.as_ref().is_ok_and(Option::is_some),
             elapsed_ms = crate::logging::elapsed_ms(started),
             "TLS 握手结束"
         );
@@ -279,6 +311,13 @@ impl<C: Connector> Connector for ConnectionStage<C> {
                     "代理重连结束"
                 );
             }
+        }
+        if let Err(Error::ConnectProxyFailed(reason)) = &result {
+            tracing::warn!(
+                event = "download_proxy_connect_refused",
+                status = connect_status(reason),
+                "代理未建立 CONNECT 隧道"
+            );
         }
         let stage = if via_proxy {
             SetupStage::Tunnel

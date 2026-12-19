@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const STORE_ERROR: &str = "共享设置存储不可用";
-const MODEL: &str = "deepseek-v4.1-flash-1017";
+pub(super) const MODEL: &str = "deepseek-v4.1-flash-1017";
 const CENTER: (&str, u16) = ("10.242.201.214", 8317);
 
 pub(super) fn target() -> (&'static str, u16) {
