@@ -147,6 +147,9 @@ pub fn write_clipboard(
     if text.is_empty() || text.contains('\0') {
         return Err("没有可写入的文字或包含空字符，原剪贴板未改动".into());
     }
+    let span = jchtools_foundation::logging::operation_span("cross_clipboard", "publish_clipboard");
+    let _entered = span.enter();
+    let request_id = jchtools_foundation::logging::new_operation_id();
     for attempt in 0..4 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(100));
@@ -157,10 +160,58 @@ pub fn write_clipboard(
         if *closed || cancel.load(Ordering::Acquire) {
             return Err("已取消接收".into());
         }
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            if !cancel.load(Ordering::Acquire) && clipboard.set_text(text).is_ok() {
-                return Ok(());
+        let _attempt =
+            tracing::info_span!("clipboard_publish", %request_id, attempt = attempt + 1).entered();
+        tracing::debug!(
+            event = "cross_clipboard_publish_started",
+            bytes = text.len(),
+            "尝试写入系统剪贴板"
+        );
+        let (stage, error) = match arboard::Clipboard::new() {
+            Err(error) => ("open_clipboard", error),
+            Ok(_) if cancel.load(Ordering::Acquire) => {
+                tracing::info!(
+                    event = "cross_clipboard_publish_cancelled",
+                    stage = "before_write",
+                    "写入系统剪贴板前已取消"
+                );
+                continue;
             }
+            Ok(mut clipboard) => match clipboard.set_text(text) {
+                Ok(()) => {
+                    tracing::info!(
+                        event = "cross_clipboard_publish_completed",
+                        "已写入系统剪贴板"
+                    );
+                    return Ok(());
+                }
+                Err(error) => ("write_clipboard", error),
+            },
+        };
+        // Unknown 可能携带平台错误正文；只记录 arboard 的稳定分类。
+        let category = match error {
+            arboard::Error::ContentNotAvailable => "content_unavailable",
+            arboard::Error::ClipboardNotSupported => "unsupported",
+            arboard::Error::ClipboardOccupied => "occupied",
+            arboard::Error::ConversionFailure => "conversion_failed",
+            _ => "platform_error",
+        };
+        if attempt < 3 {
+            tracing::warn!(
+                event = "cross_clipboard_publish_retry",
+                stage,
+                error_type = category,
+                retry_ms = 100,
+                "系统剪贴板操作失败，稍后重试"
+            );
+        } else {
+            tracing::error!(
+                event = "cross_clipboard_publish_failed",
+                stage,
+                error_type = category,
+                published = false,
+                "重试耗尽，未写入系统剪贴板"
+            );
         }
     }
     Err("剪贴板被占用，请稍后重试".into())

@@ -327,9 +327,15 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
             Ok(Booking::Refresh) if !refreshed => "refresh_then_retry",
             _ => "stop_attempt",
         };
+        let rejection = match &response {
+            // Booking::Rejected 的文本仅由本地预约业务码生成，不包含对端正文。
+            Ok(Booking::Rejected(reason)) => Some(reason.as_str()),
+            _ => None,
+        };
         tracing::info!(
             event = "meeting_booking_decision",
             decision,
+            reason = rejection,
             "已保存预约结果及后续处理决定"
         );
         match response {

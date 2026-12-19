@@ -106,16 +106,37 @@ fn build_mode() -> &'static str {
 
 /// 独立服务、代理和 CLI 保留同步打开日志的生命周期。
 pub fn init(state_dir: &Path) -> Option<Guard> {
+    init_at(Some(state_dir))
+}
+
+/// 在第一次业务调用前接入诊断；解析不出主目录时也尝试备用目录。
+pub fn init_for_process() -> FlushOnDrop {
+    let state = crate::xberg_settings::state_dir_unlogged();
+    if let Some(guard) = init_at(state.as_deref().ok()) {
+        if state.is_err() {
+            tracing::error!(
+                component = "logging",
+                event = "state_directory_failed",
+                stage = "resolve",
+                error_type = "state_directory_unavailable",
+                "无法定位状态目录；诊断已接入备用目录"
+            );
+        }
+        hold_for_process(guard);
+    }
+    FlushOnDrop
+}
+
+fn init_at(state_dir: Option<&Path>) -> Option<Guard> {
     let started = Instant::now();
-    let (appender, removed, fallback_error) =
-        open_diagnostics(Some(state_dir), RetentionWait::Blocking)?;
+    let (appender, removed, fallback_error) = open_diagnostics(state_dir, RetentionWait::Blocking)?;
     let directory = appender.directory.clone();
     let (writer, worker) = tracing_appender::non_blocking(ObservedWriter::new(appender));
     let workers = vec![worker];
     #[cfg(feature = "perf-tracing")]
     let mut workers = workers;
     #[cfg(feature = "perf-tracing")]
-    let perf_writer = crate::perf::appender(state_dir).map(|appender| {
+    let perf_writer = state_dir.and_then(crate::perf::appender).map(|appender| {
         let (writer, worker) = tracing_appender::non_blocking(appender);
         workers.push(worker);
         writer

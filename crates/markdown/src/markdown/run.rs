@@ -426,10 +426,31 @@ fn convert_one_item(
         }
         Err(message) => {
             summary.failed += 1;
+            // 转换错误可能来自引擎正文；只保留本地定义的分类和阶段。
+            let category = if file_stage == "output_write" {
+                "write_rejected"
+            } else if message.starts_with("Xberg 输出协议异常") {
+                "invalid_document_response"
+            } else if message.starts_with("Xberg 转录响应的 markdown 为空") {
+                "empty_transcription"
+            } else if message.starts_with("Xberg 共享接口")
+                || message.starts_with("Xberg 媒体能力不匹配")
+                || message.starts_with("Xberg 文档能力不匹配")
+            {
+                "incompatible_engine"
+            } else if message.starts_with("输入文件不存在或不可读") {
+                "input_unavailable"
+            } else if message.starts_with("Xberg 运行目录不存在")
+                || message.starts_with("Xberg 可执行文件不存在")
+            {
+                "engine_unavailable"
+            } else {
+                "engine_request_failed"
+            };
             tracing::error!(
                 event = "markdown_file_failed",
                 stage = file_stage,
-                error_type = "conversion_boundary",
+                error_type = category,
                 elapsed_ms = jchtools_foundation::logging::elapsed_ms(file_started),
                 "转换单文件失败"
             );

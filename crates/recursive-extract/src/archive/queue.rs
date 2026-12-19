@@ -206,6 +206,12 @@ fn settle_archive_result(
             // 不隔离本包，也不继续批量隔离后续正常包。
             if stops_extraction(&error) {
                 job.summary.errors += 1;
+                tracing::error!(
+                    event = "archive_item_disposition",
+                    decision = "preserve_source_stop_batch",
+                    quarantined = false,
+                    "保留源包并停止整次解压"
+                );
                 return Err(error);
             }
             job.summary.archives_failed += 1;
@@ -216,6 +222,10 @@ fn settle_archive_result(
             if let Err(quarantine_error) =
                 quarantine(job, relative, &format!("解压失败：{error:#}"))
             {
+                let io = quarantine_error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+                tracing::error!(event = "archive_item_disposition", decision = "continue_batch", quarantined = false, error_kind = ?io.map(std::io::Error::kind), error_code = io.and_then(std::io::Error::raw_os_error), "未完成源包隔离");
                 job.log(
                     "解压",
                     relative,
@@ -224,6 +234,13 @@ fn settle_archive_result(
                     &format!("隔离未完成；源项实际位置见卷集明细：{quarantine_error:#}"),
                     0,
                 )?;
+            } else {
+                tracing::info!(
+                    event = "archive_item_disposition",
+                    decision = "continue_batch",
+                    quarantined = true,
+                    "失败源包已隔离"
+                );
             }
             job.context.control.check_cancelled()?;
         }
@@ -278,8 +295,10 @@ pub fn extract_queued(job: &mut Job, resolve_engine: impl Fn() -> Result<SevenZi
                 continue;
             }
             let result = if depth >= job.config.max_depth {
+                *boundary_stage = "nesting_depth_limit";
                 Err(anyhow::anyhow!("达到最大嵌套层数（X-08 防护上限）"))
             } else if let Err(reason) = x10_volume_precheck(&relative, &path, &named) {
+                *boundary_stage = "volume_precheck";
                 Err(reason)
             } else {
                 if engine.is_none() {
@@ -309,13 +328,27 @@ pub fn extract_queued(job: &mut Job, resolve_engine: impl Fn() -> Result<SevenZi
                     elapsed_ms = jchtools_foundation::logging::elapsed_ms(item_started),
                     "压缩包处理已取消"
                 ),
-                Err(_) => tracing::error!(
-                    event = "archive_item_failed",
-                    stage = *boundary_stage,
-                    error_type = "archive_boundary",
-                    elapsed_ms = jchtools_foundation::logging::elapsed_ms(item_started),
-                    "压缩包处理失败"
-                ),
+                Err(error) => {
+                    let io = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+                    let category = if stops_extraction(error) {
+                        "extraction_stop"
+                    } else if io.is_some() {
+                        "io"
+                    } else {
+                        *boundary_stage
+                    };
+                    tracing::error!(
+                        event = "archive_item_failed",
+                        stage = *boundary_stage,
+                        error_type = category,
+                        error_kind = ?io.map(std::io::Error::kind),
+                        error_code = io.and_then(std::io::Error::raw_os_error),
+                        elapsed_ms = jchtools_foundation::logging::elapsed_ms(item_started),
+                        "压缩包处理失败"
+                    );
+                }
             }
             *boundary_stage = "settle_or_quarantine";
             settle_archive_result(job, id, &relative, result)?;

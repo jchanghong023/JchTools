@@ -114,6 +114,61 @@ struct JsonError {
     error: String,
 }
 
+// O-33、P-10：错误参数也要留下可定位的落盘证据，绝不回显参数内容。
+#[test]
+fn diagnostic_invalid_arguments_reach_disk() {
+    let harness = Harness::new();
+    let secret = "--not-an-option-test-secret";
+    let mut command = harness.command(&[secret, "--json"], false);
+    let output = command.env_remove("JCH_LOG_LEVEL").output().unwrap();
+    let error: JsonError = serde_json::from_str(failure(&output, 2)).unwrap();
+    assert_eq!(error.error_kind, "usage");
+
+    let dir = harness.root.path().join("state/logs");
+    let diagnostic = std::fs::read_to_string(dir.join("error.log")).unwrap();
+    let entry = diagnostic
+        .lines()
+        .find(|line| line.contains("event=ocr_cli_failed"))
+        .expect("参数拒绝必须写入默认诊断文件");
+    assert!(entry.contains("stage=\"argument_parse\""), "{entry}");
+    assert!(entry.contains("error_type=\"usage\""), "{entry}");
+    assert!(entry.contains("未知选项"), "{entry}");
+    for file in ["debug.log", "info.log", "warn.log", "error.log"] {
+        let log = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(!log.contains(secret), "诊断不得回显参数：{file}");
+    }
+}
+
+// O-33、P-10：断开的 stdout 与识别失败可从默认落盘日志区分。
+#[test]
+fn diagnostic_closed_stdout_has_stage_and_native_error() {
+    let harness = Harness::new();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = harness
+        .command(&["--help"], false)
+        .env_remove("JCH_LOG_LEVEL")
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert!(failure(&output, 1).contains("无法写入标准输出"));
+    let diagnostic =
+        std::fs::read_to_string(harness.root.path().join("state/logs/error.log")).unwrap();
+    let entry = diagnostic
+        .lines()
+        .find(|line| line.contains("event=ocr_cli_failed"))
+        .expect("标准输出失败必须写入默认诊断文件");
+    assert!(
+        entry.contains("stage=\"stdout_write\"") || entry.contains("stage=\"stdout_flush\""),
+        "{entry}"
+    );
+    assert!(entry.contains("error_code="), "{entry}");
+    assert!(
+        !diagnostic.contains("从单张图片提取文字"),
+        "日志不记录标准输出正文"
+    );
+}
+
 #[test]
 fn valid_image_without_selected_xberg_is_an_explained_asset_error() {
     let harness = Harness::new();

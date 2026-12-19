@@ -22,6 +22,8 @@ pub(super) struct Failure {
     pub(super) code: i32,
     pub(super) kind: &'static str,
     pub(super) message: String,
+    pub(super) stage: &'static str,
+    pub(super) diagnostic_reason: Option<&'static str>,
 }
 
 impl Failure {
@@ -30,7 +32,15 @@ impl Failure {
             code,
             kind,
             message: message.into(),
+            stage: "recognize",
+            diagnostic_reason: None,
         }
+    }
+
+    pub(super) fn at(mut self, stage: &'static str, reason: &'static str) -> Self {
+        self.stage = stage;
+        self.diagnostic_reason = Some(reason);
+        self
     }
     fn usage(message: &str) -> Self {
         Self::new(2, "usage", format!("{message}。查看用法：jchocr --help"))
@@ -112,7 +122,16 @@ fn read_stdin() -> Result<Vec<u8>, Failure> {
     std::io::stdin()
         .lock()
         .read_to_end(&mut bytes)
-        .map_err(|_| Failure::input("无法从标准输入读取图片"))?;
+        .map_err(|error| {
+            tracing::error!(
+                event = "ocr_stdin_read_failed",
+                stage = "input_read",
+                error_type = ?error.kind(),
+                error_code = error.raw_os_error(),
+                "无法从标准输入读取图片"
+            );
+            Failure::input("无法从标准输入读取图片").at("input_read", "stdin")
+        })?;
     Ok(bytes)
 }
 
@@ -121,14 +140,14 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
         Input::File(path) => {
             let started = std::time::Instant::now();
             let operation_id = jchtools_foundation::logging::new_operation_id();
-            tracing::debug!(component = "jchocr", event = "image_file_read_started", %operation_id, path = %path.display(), "读取本地图片");
+            tracing::debug!(component = "jchocr", event = "image_file_read_started", %operation_id, "读取本地图片");
             let result = std::fs::read(&path);
             match &result {
                 Ok(bytes) => {
-                    tracing::debug!(component = "jchocr", event = "image_file_read_completed", %operation_id, path = %path.display(), bytes = bytes.len(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取完成");
+                    tracing::debug!(component = "jchocr", event = "image_file_read_completed", %operation_id, bytes = bytes.len(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取完成");
                 }
                 Err(error) => {
-                    tracing::warn!(component = "jchocr", event = "image_file_read_failed", %operation_id, path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取失败");
+                    tracing::warn!(component = "jchocr", event = "image_file_read_failed", %operation_id, error_type = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取失败");
                 }
             }
             result.map_err(|error| {
@@ -139,6 +158,7 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
                     }
                     _ => "无法读取图片文件，请检查文件是否可访问",
                 })
+                .at("input_read", "local_image")
             })
         }
         Input::Stdin => read_stdin(),
@@ -148,7 +168,10 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
             } else {
                 value
                     .into_string()
-                    .map_err(|_| Failure::input("Base64 输入必须使用 ASCII 字符"))?
+                    .map_err(|_| {
+                        Failure::input("Base64 输入必须使用 ASCII 字符")
+                            .at("input_decode", "base64_encoding")
+                    })?
                     .into_bytes()
             };
             encoded.retain(|byte| !byte.is_ascii_whitespace());
@@ -158,6 +181,7 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
                     Failure::input(
                         "Base64 无效，请传入完整的标准 Base64 文本，不要包含 data: URL 前缀",
                     )
+                    .at("input_decode", "invalid_base64")
                 })
         }
         Input::Url(_) => unreachable!("URL 输入在 Xberg 预检后下载"),

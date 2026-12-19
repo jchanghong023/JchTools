@@ -19,7 +19,7 @@ pub fn protect_child_tree() -> Result<(), String> {
     // SAFETY: 两个空指针分别请求默认安全属性和匿名 Job。
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if handle.is_null() {
-        return Err("无法创建后台进程组".into());
+        return Err(job_failure("CreateJobObjectW", "无法创建后台进程组"));
     }
     // SAFETY: 新建成功的句柄由 OwnedHandle 独占关闭。
     let job = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
@@ -38,14 +38,31 @@ pub fn protect_child_tree() -> Result<(), String> {
         )
     } == 0
     {
-        return Err("无法配置后台进程组".into());
+        return Err(job_failure("SetInformationJobObject", "无法配置后台进程组"));
     }
     // SAFETY: GetCurrentProcess 无参数，返回始终有效的当前进程伪句柄。
     let process = unsafe { GetCurrentProcess() };
     // SAFETY: 当前进程伪句柄有效，Job 已配置为关闭时终止进程树。
     if unsafe { AssignProcessToJobObject(job.as_raw_handle().cast(), process) } == 0 {
-        return Err("无法加入后台进程组".into());
+        return Err(job_failure(
+            "AssignProcessToJobObject",
+            "无法加入后台进程组",
+        ));
     }
     SERVICE_JOB.set(job).map_err(|_| "后台进程组已登记")?;
     Ok(())
+}
+
+fn job_failure(api: &'static str, message: &str) -> String {
+    let error = std::io::Error::last_os_error();
+    tracing::error!(
+        component = "process_job",
+        event = "child_tree_protection_failed",
+        stage = "protect_child_tree",
+        api,
+        error_type = ?error.kind(),
+        error_code = error.raw_os_error(),
+        "后台进程组保护初始化失败"
+    );
+    message.to_owned()
 }

@@ -4,14 +4,7 @@ fn main() {
     let code = if cfg!(feature = "test-hooks")
         && args.first().is_some_and(|arg| arg == "--xberg-broker")
     {
-        if let Some(guard) = jchtools_foundation::xberg_settings::state_dir()
-            .ok()
-            .as_deref()
-            .and_then(jchtools_foundation::logging::init)
-        {
-            jchtools_foundation::logging::hold_for_process(guard);
-        }
-        let _flush_on_unwind = jchtools_foundation::logging::FlushOnDrop;
+        let _flush_on_unwind = jchtools_foundation::logging::init_for_process();
         let result = jchtools_xberg::xberg_runtime::serve();
         if result.is_err() {
             tracing::error!(

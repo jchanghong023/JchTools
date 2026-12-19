@@ -7,6 +7,7 @@ mod xberg;
 mod tests;
 
 use cli::{parse, Command, Failure};
+use jchtools_foundation::logging;
 use serde_json::json;
 use std::ffi::OsString;
 use std::io::Write;
@@ -68,27 +69,36 @@ pub fn run(args: &[OsString]) -> i32 {
     let json_output = args.iter().any(|arg| arg == "--json");
     let command = match parse(args) {
         Ok(command) => command,
-        Err(error) => return report(&error, json_output),
+        Err(error) => {
+            let _diagnostics = logging::init_for_process();
+            let span = logging::operation_span("jchocr", "parse_arguments");
+            let _entered = span.enter();
+            // 解析错误提示均由本地常量产生，不能记录原始参数、路径或图片数据。
+            tracing::error!(
+                component = "jchocr",
+                event = "ocr_cli_failed",
+                stage = "argument_parse",
+                error_type = error.kind,
+                reason = %error.message,
+                exit_code = error.code,
+                "图片 OCR 参数未通过检查"
+            );
+            return report(&error, json_output);
+        }
     };
     let input = match command {
-        Command::Help => return print_stdout(HELP.as_bytes(), json_output),
+        Command::Help => return print_stdout(HELP.as_bytes(), json_output, false),
         Command::Version => {
             return print_stdout(
                 concat!("jchocr ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
                 json_output,
+                false,
             )
         }
         Command::Recognize(input) => input,
     };
-    if let Some(guard) = jchtools_foundation::xberg_settings::state_dir()
-        .ok()
-        .as_deref()
-        .and_then(jchtools_foundation::logging::init)
-    {
-        jchtools_foundation::logging::hold_for_process(guard);
-    }
-    let _flush_on_unwind = jchtools_foundation::logging::FlushOnDrop;
-    let span = jchtools_foundation::logging::operation_span("jchocr", "ocr");
+    let _flush_on_unwind = logging::init_for_process();
+    let span = logging::operation_span("jchocr", "ocr");
     let _entered = span.enter();
     let started = std::time::Instant::now();
     tracing::info!(
@@ -101,12 +111,15 @@ pub fn run(args: &[OsString]) -> i32 {
         Ok(text) if json_output => print_stdout(
             format!("{}\n", json!({"ok":true,"text":text})).as_bytes(),
             true,
+            true,
         ),
-        Ok(text) => print_stdout(text.as_bytes(), false),
+        Ok(text) => print_stdout(text.as_bytes(), false, true),
         Err(error) => {
             tracing::error!(
                 component = "jchocr",
                 event = "ocr_cli_failed",
+                stage = error.stage,
+                reason = error.diagnostic_reason,
                 error_type = error.kind,
                 exit_code = error.code,
                 "图片 OCR 命令失败"
@@ -125,13 +138,31 @@ pub fn run(args: &[OsString]) -> i32 {
     code
 }
 
-fn print_stdout(bytes: &[u8], json_output: bool) -> i32 {
+fn print_stdout(bytes: &[u8], json_output: bool, diagnostics_started: bool) -> i32 {
     let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        Ok(()) => 0,
-        Err(_) => report(
-            &Failure::new(1, "runtime", "无法写入标准输出，请检查输出管道或重定向目标"),
-            json_output,
-        ),
-    }
+    let result = stdout
+        .write_all(bytes)
+        .map_err(|error| ("stdout_write", error))
+        .and_then(|()| stdout.flush().map_err(|error| ("stdout_flush", error)));
+    drop(stdout);
+    let Err((stage, error)) = result else {
+        return 0;
+    };
+    // 正常的帮助/版本不初始化日志；只有输出失败才接入。
+    let _diagnostics = (!diagnostics_started).then(logging::init_for_process);
+    let span = logging::operation_span("jchocr", "stdout");
+    let _entered = span.enter();
+    tracing::error!(
+        component = "jchocr",
+        event = "ocr_cli_failed",
+        stage,
+        error_type = ?error.kind(),
+        error_code = error.raw_os_error(),
+        exit_code = 1,
+        "无法写入标准输出，请检查输出管道或重定向目标"
+    );
+    report(
+        &Failure::new(1, "runtime", "无法写入标准输出，请检查输出管道或重定向目标"),
+        json_output,
+    )
 }

@@ -254,6 +254,7 @@ fn capture_selected(state: &mpsc::Sender<Command>, task_span: &tracing::Span) {
                 event = "ocr_capture_failed",
                 stage = capture_phase,
                 error_type = "capture",
+                reason = %reason,
                 elapsed_ms = crate::logging::elapsed_ms(started),
                 "截图选区失败"
             );

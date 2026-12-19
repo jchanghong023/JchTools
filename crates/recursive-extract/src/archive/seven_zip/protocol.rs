@@ -320,10 +320,27 @@ impl SevenZip {
                 .arg(format!("-o{}", fsutil::path_string(output)?))
                 .arg("--")
                 .arg(archive);
+            let mut engine_failure = None;
             process::run(
                 &mut command,
                 &job.context.control,
                 |err, line| {
+                    if err && engine_failure.is_none() {
+                        let line = line.trim().strip_prefix("ERROR: ").unwrap_or(line.trim());
+                        engine_failure = if line.starts_with("Unsupported Method") {
+                            Some("unsupported_method")
+                        } else if line.starts_with("Wrong password") || line.starts_with("Data Error in encrypted file") {
+                            Some("encrypted_or_wrong_password")
+                        } else if line.starts_with("CRC Failed") || line.starts_with("Data Error") {
+                            Some("integrity_error")
+                        } else if line.starts_with("Can not open the file as archive") {
+                            Some("invalid_or_unsupported_archive")
+                        } else if line.starts_with("Unexpected end of archive") {
+                            Some("truncated_archive")
+                        } else {
+                            None
+                        };
+                    }
                     #[cfg(windows)]
                     if err {
                         if let Some(error) =
@@ -358,6 +375,11 @@ impl SevenZip {
                     Ok(())
                 },
             )
+            .inspect_err(|_| {
+                if let Some(reason) = engine_failure {
+                    tracing::error!(event = "seven_zip_decode_failed", stage = "extract", reason, archive = %archive.display(), "7-Zip 报告归档解码失败");
+                }
+            })
             .with_context(|| "解压失败（可能已损坏、加密或格式不受支持）")?;
             for name in names.renamed.values() {
                 job.context.control.checkpoint()?;

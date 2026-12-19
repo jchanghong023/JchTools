@@ -338,6 +338,14 @@ impl Run {
                     if state.schedule.is_current(sequence)
                         && !state.schedule.retry_busy(sequence, Instant::now())
                     {
+                        tracing::error!(
+                            event = "red_clipboard_read_exhausted",
+                            clipboard_sequence = sequence,
+                            stage = "read_clipboard",
+                            error_type = "clipboard_occupied",
+                            upload_started = false,
+                            "剪贴板读取重试耗尽，未上传本次内容"
+                        );
                         state.status.error = Some("剪贴板正在被占用，未上传本次内容".into());
                         state.reflect_pending();
                     }
@@ -353,6 +361,14 @@ impl Run {
                         }
                     }
                     state.reflect_pending();
+                    tracing::debug!(
+                        event = "red_clipboard_sequence_superseded",
+                        clipboard_sequence = sequence,
+                        observed_sequence = observed,
+                        stage = "read_clipboard",
+                        upload_started = false,
+                        "本次读取对象已失效，未开始上传"
+                    );
                 }
                 Read::Skipped(reason) => self.discard(sequence, reason),
                 Read::Payload(payload) => {

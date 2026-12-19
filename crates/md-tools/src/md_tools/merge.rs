@@ -67,6 +67,7 @@ pub fn merge_markdown_with_events(
             elapsed_ms,
             stage,
             error_type = "md_merge_boundary",
+            reason = %jchtools_foundation::logging::safe_error(&format!("{error:#}")),
             error_code = error
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<std::io::Error>())

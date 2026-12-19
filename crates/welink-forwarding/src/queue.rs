@@ -163,6 +163,14 @@ impl Queue {
             return Err(error);
         }
         self.quiet_until = now() + QUIET;
+        tracing::debug!(
+            event = "welink_messages_queued",
+            first_item = ids[0],
+            last_item = ids[ids.len() - 1],
+            count = ids.len(),
+            pending = self.count(),
+            "采集项已写入待发队列"
+        );
         Ok(())
     }
 
@@ -209,6 +217,7 @@ impl Queue {
         let exists =
             storage(&zip, "stat", || zip.try_exists()).map_err(|_| "无法检查 WeLink 待发 ZIP")?;
         if batch.ready && !exists {
+            tracing::error!(event = "welink_batch_unavailable", batch = %batch.file, stage = "locate_zip", decision = "preserve_queue", upload_started = false, "已备妥的待发包丢失，不能安全重试");
             return Err("待发 ZIP 已丢失，无法安全重试；已保留待发状态".into());
         }
         if !exists {
@@ -225,6 +234,14 @@ impl Queue {
             .map_err(|_| "无法保存 WeLink 待发 ZIP")?;
         }
         if !batch.ready {
+            tracing::info!(
+                event = "welink_batch_prepared",
+                batch = %batch.file,
+                first_item = batch.ids[0],
+                last_item = batch.ids[batch.ids.len() - 1],
+                count = batch.ids.len(),
+                "待发包已备妥，准备持久保存批次状态"
+            );
             if let Some(batch) = self.pending.current.as_mut() {
                 batch.ready = true;
             }
@@ -249,6 +266,7 @@ impl Queue {
             self.pending.current = Some(batch);
             return Err(error);
         }
+        tracing::info!(event = "welink_batch_confirmed", batch = %batch.file, pending = self.count(), "本批上传确认已持久保存，不再重发");
         if let Err(error) = storage(zip, "delete_confirmed_zip", || fs::remove_file(zip)) {
             if error.kind() != io::ErrorKind::NotFound {
                 tracing::warn!(event = "welink_zip_cleanup_failed", path = %zip.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "上传已确认，不重发；原包未能清理");

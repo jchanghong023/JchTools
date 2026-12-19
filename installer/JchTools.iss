@@ -169,6 +169,8 @@ var
   KeepOldDirectory: Boolean;
   DeniedDirectory: String;
   AppUpdate: Boolean;
+  UpdateDiagnosticId: String;
+  UpdateDiagnosticResult: String;
   ExistingInstall: Boolean;
   OwnsUpdateIdentity: Boolean;
   StartupConflict: Boolean;
@@ -293,19 +295,71 @@ begin
     RaiseException('无法保存更新安装时间：' + Marker);
 end;
 
+// 安装器只写本轮固定终态回执；应用统一将回执记入默认诊断日志。
+procedure SaveUpdateDiagnosticReceipt;
+var
+  Path: String;
+begin
+  if AppUpdate and (UpdateDiagnosticId <> '') then
+  begin
+    Path := AddBackslash(ExtractFileDir(ExpandConstant('{srcexe}'))) +
+      'installer-' + UpdateDiagnosticId + '.result';
+    if not SaveStringToFile(Path, UpdateDiagnosticResult, False) then
+      Log('无法写入应用更新诊断回执。');
+  end;
+end;
+
 function InitializeSetup: Boolean;
 var
-  I: Integer;
+  I, J: Integer;
+  Arg, Candidate, DiagnosticPrefix: String;
 begin
+  DiagnosticPrefix := '/JchUpdateDiagnostic=';
+  UpdateDiagnosticResult := 'not_started';
   for I := 1 to ParamCount do
-    if CompareText(ParamStr(I), '/JchUpdate') = 0 then
-      AppUpdate := True;
+  begin
+    Arg := ParamStr(I);
+    if CompareText(Arg, '/JchUpdate') = 0 then
+      AppUpdate := True
+    else if Copy(Arg, 1, Length(DiagnosticPrefix)) = DiagnosticPrefix then
+    begin
+      Candidate := Copy(Arg, Length(DiagnosticPrefix) + 1, 32);
+      if Length(Arg) = Length(DiagnosticPrefix) + 32 then
+      begin
+        J := 1;
+        while (J <= Length(Candidate)) and
+          (Pos(Copy(Candidate, J, 1), '0123456789abcdef') > 0) do
+          J := J + 1;
+        if J = 33 then
+          UpdateDiagnosticId := Candidate;
+      end;
+    end;
+  end;
 #ifdef ReviewRemediationRoot
   // 隔离回归可静默跑预检；生产应用内更新必须显示安装向导。
   Result := True;
 #else
   Result := not (AppUpdate and WizardSilent);
+  if not Result then
+  begin
+    UpdateDiagnosticResult := 'policy_rejected';
+    SaveUpdateDiagnosticReceipt;
+  end;
 #endif
+end;
+
+procedure DeinitializeSetup;
+begin
+  SaveUpdateDiagnosticReceipt;
+end;
+
+procedure ObserveUpdateStep(CurStep: TSetupStep);
+begin
+  case CurStep of
+    ssInstall: UpdateDiagnosticResult := 'install_incomplete';
+    ssPostInstall: UpdateDiagnosticResult := 'postinstall_incomplete';
+    ssDone: UpdateDiagnosticResult := 'completed';
+  end;
 end;
 
 function InstallCli: Boolean;
@@ -631,20 +685,33 @@ begin
   begin
     Log('更新目录不匹配：登记=' + RegisteredInstallRoot + '，目标=' +
       ExpandConstant('{app}') + '，程序=' + PreviousDir);
+    UpdateDiagnosticResult := 'install_root_mismatch';
     Result := '应用内更新只能升级当前安装；请保留原安装目录后重试。';
   end
   else if DirectoryDenied(ExpandConstant('{app}'), False) then
-    Result := '无法写入安装目录。'
+  begin
+    UpdateDiagnosticResult := 'install_directory_denied';
+    Result := '无法写入安装目录。';
+  end
   else
+  begin
+    UpdateDiagnosticResult := 'maintenance_failed';
     Result := CloseInstalledProcesses(CliPath);
+  end;
   if Result = '' then
   begin
+    UpdateDiagnosticResult := 'cli_preparation_failed';
     Result := PrepareCli(CliPath);
     if not ReuseCli and DirectoryDenied(ExtractFileDir(CliPath), False) then
       Result := '无法写入 OCR 命令目录。';
   end;
   if Result = '' then
+  begin
+    UpdateDiagnosticResult := 'program_directory_failed';
     Result := SelectProgramDir;
+  end;
+  if Result = '' then
+    UpdateDiagnosticResult := 'prepared_but_incomplete';
   if Result <> '' then
   begin
     Log(Result);
@@ -718,6 +785,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   OldGroup, NewGroup, Desktop, QuickLaunch, OldExe, NewExe: String;
 begin
+  ObserveUpdateStep(CurStep);
   if CurStep <> ssPostInstall then
     Exit;
   Desktop := ExpandConstant('{autodesktop}\');
@@ -745,6 +813,7 @@ end;
 #else
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  ObserveUpdateStep(CurStep);
   if CurStep = ssPostInstall then
     CompletePostInstall;
 end;

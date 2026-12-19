@@ -9,17 +9,7 @@ fn run_background<E>(service: impl FnOnce() -> Result<(), E>, report_failure: im
     // P-10：代理进程同样落盘诊断日志（IPC 与引擎生命周期的关键证据）。
     // 句柄登记为进程全局：停止看门狗 exit(0) 前能显式刷盘，serve 返回路径
     // 也统一经 flush_before_exit 落盘（静态量不随进程退出自动析构）。
-    if let Some(guard) = jchtools_foundation::xberg_settings::state_dir()
-        .ok()
-        .as_deref()
-        .and_then(jchtools_foundation::logging::init)
-    {
-        jchtools_foundation::logging::hold_for_process(guard);
-    }
-    // P-10：guard 存于静态量后不随 panic 展开析构；用本地 RAII 兜住
-    // serve() 的 unwind 路径（正常/错误退出路径由下方 flush_before_exit
-    // 显式覆盖，两者经同一互斥量幂等）。
-    let _flush_on_unwind = jchtools_foundation::logging::FlushOnDrop;
+    let _flush_on_unwind = jchtools_foundation::logging::init_for_process();
     let served = service();
     if let Err(error) = &served {
         report_failure(error);
@@ -84,6 +74,13 @@ fn main() {
             Ok(true) => (),
             Ok(false) => return,
             Err(error) => {
+                let _diagnostics = jchtools_foundation::logging::init_for_process();
+                tracing::error!(
+                    event = "application_failed",
+                    stage = "register_exit_channel",
+                    reason = %jchtools_foundation::logging::safe_error(&error),
+                    "无法建立安全退出通道"
+                );
                 rfd::MessageDialog::new()
                     .set_title("秒启工具箱")
                     .set_description(format!("无法建立安全退出通道：{error}"))

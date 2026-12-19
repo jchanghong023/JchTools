@@ -366,8 +366,14 @@ impl Execution {
             "定时任务进程已创建"
         );
         #[cfg(windows)]
+        let peer_pid = child.id();
+        #[cfg(windows)]
         let job = jchtools_file_core::process::attach_job_or_reap(&mut child, false)
-            .map_err(|_| fail("job"))?;
+            .map_err(|error| {
+                let cause = error.downcast_ref::<std::io::Error>();
+                tracing::error!(event = "scheduled_run_job_attach_failed", task_id = task.id, %request_id, run_id, attempt = 1, peer_pid, error_type = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "无法限制定时任务进程组");
+                fail("job");
+            })?;
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             fail("output_pipe");
             let _ = child.kill();
@@ -412,7 +418,9 @@ impl Execution {
             })?;
         }
         #[cfg(windows)]
-        let remaining = self.job.active_processes()? != 0;
+        let remaining = self.job.active_processes().inspect_err(|error| {
+            tracing::error!(event = "scheduled_run_job_query_failed", task_id = self.task_id, request_id = %self.request_id, attempt = 1, peer_pid = self.child.id(), error_type = ?error.kind(), error_code = error.raw_os_error(), "无法查询定时任务进程组活动状态");
+        })? != 0;
         #[cfg(not(windows))]
         let remaining = false;
         Ok(remaining || self.exit.is_none())

@@ -160,8 +160,8 @@ tracing::error!(
 ## 5. 进程生命周期
 
 - **GUI**：`crates/gui/src/gui.rs` 的 `run_with_startup` 在窗口创建前调用 `logging::init_gui(...)`，以有界内存队列（1,024 行）接收已格式化事件并安装 panic hook；首屏回调在 `crates/gui/src/gui/run.rs` 调用 `GuiGuard::start` 后，后台 writer 才定位普通或隔离状态目录、等待有界锁并按队列顺序续写。启用 `perf-tracing` 时首屏前事件与 span 耗时同样先入队，独占性能目录由后台建立；窗口创建失败或快速关闭时 `GuiGuard` 析构也会启动并刷盘。
-- **主程序后台**：`src/main.rs` 的 `run_background` 用于 `--meeting-booking-service`、`--scheduled-tasks-service`、`--codeagent-service`、`--system-pressure-service` 与 `--xberg-broker` 等内部模式：解析状态目录、`logging::init`、`hold_for_process`、`FlushOnDrop`，服务失败记录 `application_failed` 后统一刷盘并按退出码 1 结束。
-- **截图 worker**：`optional/snap-ocr-worker/src/main.rs` 的 `--xberg-broker`、`--service`、`--service--autostart` 分支沿用 `logging::init` / `hold_for_process` / `FlushOnDrop` / `flush_before_exit`；`--capabilities` 不初始化日志。
-- **jchocr**：`crates/jchocr/src/bin/jchocr.rs` 的 `--xberg-broker` 分支与 `crates/jchocr/src/jchocr.rs` 的识别路径初始化并刷盘；帮助、版本和参数解析错误在日志初始化之前返回。
+- **后台与截图 worker**：启动服务前解析主状态目录并接入诊断，主目录无法解析或写入时仍尝试用户级备用目录。安全退出检查、进程组保护初始化和服务启动失败分别记录；`--capabilities` 不初始化日志。
+- **jchocr**：识别、参数拒绝和标准输出错误写入默认诊断文件。正常输出帮助或版本不创建日志；日志不回显原始参数、图片数据、识别结果或用户图片路径。
+- **应用更新**：应用写明安装交接是否成功；安装器退出不能当成升级成功。新版安装器退出时留下本轮固定结果，应用下次读取更新状态时把结果写入默认诊断日志。旧安装器或非正常终止未留下结果时，不将结果猜作成功或取消。
 - 启动事件 `application_started` 记录 application、role、version、实际日志落点（`logs/` 下四分级文件的目录）、级别及 `mode`/`debug_assertions`；`mode` 描述实际 debug assertions 配置，不是 Cargo profile。主目录不可用回退时记录 `diagnostic_directory_fallback`，建档清理成功时记录 `diagnostic_retention_completed`。正常停止写 `application_stopping` / `application_stopped`，panic 写 `application_panicked`。
 - 真实用户旧日志库存不自动迁移或截断；旧版分段按原保留期自然清理，归属未确认或异常超大的既有文件不作为可覆盖的新日志。若新四文件落点本身不可写，按上述回退与 stderr 去敏报告策略退化，不终止业务。

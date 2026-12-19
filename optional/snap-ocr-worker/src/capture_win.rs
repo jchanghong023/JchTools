@@ -153,6 +153,18 @@ fn error(step: &str) -> String {
     format!("截图失败：{step}")
 }
 
+fn os_error(api: &'static str, step: &str) -> String {
+    let error = std::io::Error::last_os_error();
+    tracing::error!(
+        event = "ocr_capture_native_failed",
+        stage = api,
+        error_type = ?error.kind(),
+        error_code = error.raw_os_error(),
+        "截图系统调用失败"
+    );
+    self::error(step)
+}
+
 /// 只拒绝没有完整 BGRA 像素的缓冲；全黑画面本身是合法截图内容。
 fn capture_pixels_are_unusable(pixels: &[u8]) -> bool {
     pixels.is_empty() || !pixels.len().is_multiple_of(4)
@@ -191,7 +203,7 @@ pub fn capture() -> Result<CaptureFrame, String> {
     let mut cursor = POINT::default();
     // SAFETY: cursor 是本栈上已初始化的 POINT，本函数独占可写。
     if unsafe { GetCursorPos(&raw mut cursor) } == 0 {
-        return Err(error("无法定位鼠标"));
+        return Err(os_error("GetCursorPos", "无法定位鼠标"));
     }
     // SAFETY: 只读传入坐标定位显示器；取不到时由空句柄表达。
     let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
@@ -206,7 +218,7 @@ pub fn capture() -> Result<CaptureFrame, String> {
     // SAFETY: monitor 刚由 MonitorFromPoint 返回；info 在本栈上且已按 API 要求
     // 把 cbSize 填成结构体实际尺寸，调用期间独占可写。
     if unsafe { GetMonitorInfoW(monitor, &raw mut info) } == 0 {
-        return Err(error("无法读取显示器信息"));
+        return Err(os_error("GetMonitorInfoW", "无法读取显示器信息"));
     }
     let w = info.rcMonitor.right - info.rcMonitor.left;
     let h = info.rcMonitor.bottom - info.rcMonitor.top;
@@ -230,7 +242,15 @@ pub fn capture() -> Result<CaptureFrame, String> {
         // 等待隐藏窗口后的合成帧稳定，不把窗口保持隐藏的总时间混入等待。
         jchtools_foundation::perf::perf_span!("snap_capture_compositor_wait");
         // SAFETY: DwmFlush 无参数，仅等待桌面合成呈现一帧，失败由返回值表达。
-        if unsafe { DwmFlush() } != 0 {
+        let status = unsafe { DwmFlush() };
+        if status != 0 {
+            tracing::error!(
+                event = "ocr_capture_native_failed",
+                stage = "DwmFlush",
+                error_type = "HRESULT",
+                error_code = status,
+                "桌面合成刷新失败"
+            );
             return Err(error("桌面合成刷新失败"));
         }
     }

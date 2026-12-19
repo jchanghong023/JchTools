@@ -542,15 +542,23 @@ pub fn test_center(cfg: &Config) -> Result<String, String> {
 }
 
 pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
+    let span = jchtools_foundation::logging::operation_span("codeagent", "center_probe");
+    let _entered = span.enter();
     let start = Instant::now();
     let mut synced = false;
+    let mut stage = "open_local_catalog_database";
+    tracing::info!(event = "codeagent_center_probe_started", "开始测试共享中心");
     let result = (|| {
         let db = settings::db()?;
+        stage = "center_health_request";
         let mut health =
             query::<Value>(cfg, "health").map_err(|e| format!("中心测试失败：{}", e.message()))?;
+        stage = "decode_catalog";
         let catalog: Catalog = serde_json::from_value(health["catalog"].take())
             .map_err(|_| "中心未提供有效目录，请检查中心版本")?;
+        stage = "validate_catalog";
         catalog.validate()?;
+        stage = "validate_node_counts";
         if health["status"] != "ok"
             || !catalog
                 .models
@@ -560,9 +568,11 @@ pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
             return Err("中心响应无效".into());
         }
         if !settings::is_center() {
+            stage = "save_local_catalog";
             settings::cache(&db, &catalog, false)?;
         }
         synced = true;
+        stage = "select_model";
         let requested = selected(cfg);
         let model = if requested.is_empty() || !catalog.models.iter().any(|m| m == requested) {
             &catalog.model
@@ -575,13 +585,27 @@ pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
         } else {
             ""
         };
+        tracing::info!(
+            event = "codeagent_center_model_selected",
+            requested_model = requested,
+            effective_model = model,
+            used_default = model != requested,
+            available_nodes = count,
+            "已选择实际测试的模型"
+        );
         if count == 0 {
+            stage = "no_available_nodes";
             Err(format!("{change}中心可达，模型已配置，暂无可用节点"))
         } else {
             Ok(format!("{change}{count} 个可用节点"))
         }
     })();
     let ms = start.elapsed().as_millis();
+    if result.is_ok() {
+        tracing::info!(event = "codeagent_center_probe_completed", catalog_synced = synced, elapsed_ms = %ms, "共享中心测试成功");
+    } else {
+        tracing::error!(event = "codeagent_center_probe_failed", stage, catalog_synced = synced, elapsed_ms = %ms, "共享中心测试未通过");
+    }
     (
         result
             .map(|message| format!("{message} · {ms} ms"))

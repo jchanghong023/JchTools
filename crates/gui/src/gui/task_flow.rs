@@ -140,6 +140,7 @@ pub(super) fn start_task(
         Tool::ProxyManagement => Ok(()),
     };
     if let Err(error) = validation {
+        tracing::error!(event = "file_task_preflight_failed", tool = if matches!(tool, Tool::Organizer) { "directory_organizer" } else { "recursive_extract" }, stage = "validate_configuration", apply, task_started = false, reason = %error, "文件任务配置无效，未开始");
         ui.set_error_text(format!("{error:#}").into());
         return;
     }
@@ -243,6 +244,7 @@ pub(super) fn start_extract(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Ev
         s.config.clone()
     };
     if let Err(error) = configuration.validate_extract() {
+        tracing::error!(event = "file_task_preflight_failed", tool = "recursive_extract", stage = "validate_configuration", task_started = false, reason = %error, "解压配置无效，未开始");
         ui.set_error_text(format!("{error:#}").into());
         return;
     }

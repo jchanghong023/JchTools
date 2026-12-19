@@ -157,14 +157,21 @@ fn lock_file() -> Result<File> {
 
 fn named_lock_file(name: &str) -> Result<File> {
     let root = jchtools_foundation::xberg_settings::state_dir()?;
-    std::fs::create_dir_all(&root).map_err(|_| "创建 CodeAgent 状态目录失败")?;
+    std::fs::create_dir_all(&root).map_err(|error| {
+        tracing::error!(event = "codeagent_lock_failed", stage = "create_state_directory", path = %root.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "无法创建 CodeAgent 状态目录");
+        "创建 CodeAgent 状态目录失败"
+    })?;
+    let path = root.join(name);
     OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(root.join(name))
-        .map_err(|_| "打开 CodeAgent 单实例锁失败".into())
+        .open(&path)
+        .map_err(|error| {
+            tracing::error!(event = "codeagent_lock_failed", stage = "open_lock_file", path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "无法打开 CodeAgent 锁文件");
+            "打开 CodeAgent 单实例锁失败".into()
+        })
 }
 
 fn is_lock_contended(error: &std::io::Error) -> bool {
@@ -191,7 +198,10 @@ fn try_acquire_lock(
             );
             Ok(None)
         }
-        Err(_) => Err(failure_message.into()),
+        Err(error) => {
+            tracing::error!(event = "codeagent_lock_failed", stage = "acquire_lock", error_type = ?error.kind(), error_code = error.raw_os_error(), reason = failure_message, "无法取得 CodeAgent 锁");
+            Err(failure_message.into())
+        }
     }
 }
 
@@ -201,7 +211,10 @@ fn is_running() -> Result<bool> {
     match lock.read(&mut [0]) {
         Ok(_) => Ok(false),
         Err(error) if is_lock_contended(&error) => Ok(true),
-        Err(_) => Err("读取 CodeAgent 后台运行状态失败".into()),
+        Err(error) => {
+            tracing::error!(event = "codeagent_lock_failed", stage = "read_service_lock", error_type = ?error.kind(), error_code = error.raw_os_error(), "无法判断 CodeAgent 后台是否运行");
+            Err("读取 CodeAgent 后台运行状态失败".into())
+        }
     }
 }
 
@@ -219,7 +232,10 @@ fn control_lock() -> Result<File> {
             Err(error) if is_lock_contended(&error) && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(_) => return Err("取得 CodeAgent 维护锁失败".into()),
+            Err(error) => {
+                tracing::error!(event = "codeagent_lock_failed", stage = "acquire_control_lock", contended = is_lock_contended(&error), timed_out = Instant::now() >= deadline, error_type = ?error.kind(), error_code = error.raw_os_error(), "无法取得 CodeAgent 维护锁");
+                return Err("取得 CodeAgent 维护锁失败".into());
+            }
         }
     }
 }

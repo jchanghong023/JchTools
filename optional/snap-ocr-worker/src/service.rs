@@ -333,6 +333,7 @@ fn service_failure(error: String, stage: &'static str) -> String {
         event = "ocr_service_stage_failed",
         stage,
         error_type = "initialization",
+        reason = %crate::logging::safe_error(&error),
         "截图服务阶段失败"
     );
     error
@@ -375,13 +376,17 @@ fn run_service_inner(autostart: bool) -> Result<Option<ExitGuard>, String> {
 /// 独立 CLI 不初始化托盘、热键和调度；常驻入口可以接管现有引擎。
 pub fn run_temporary() -> Result<Option<ExitGuard>, String> {
     use std::sync::atomic::AtomicU8;
-    let Some(instance) = protocol::claim_instance()? else {
+    let Some(instance) = protocol::claim_instance()
+        .map_err(|error| service_failure(error, "temporary_claim_instance"))?
+    else {
         return Ok(None);
     };
     let mode = Arc::new(AtomicU8::new(modules::TEMPORARY));
     let maintenance = modules::Maintenance::default();
-    modules::listen(Arc::clone(&mode), maintenance.clone())?;
-    crate::xberg_runtime::start_in_host()?;
+    modules::listen(Arc::clone(&mode), maintenance.clone())
+        .map_err(|error| service_failure(error, "temporary_control_listener"))?;
+    crate::xberg_runtime::start_in_host()
+        .map_err(|error| service_failure(error, "temporary_engine_host"))?;
     let grace = Instant::now() + Duration::from_secs(3);
     loop {
         let current = mode.load(Ordering::Acquire);

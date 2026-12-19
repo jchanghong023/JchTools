@@ -302,16 +302,27 @@ fn start_markdown_conversion(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &E
     #[cfg(test)]
     let preflight_hook = state.borrow().review_remediation.preflight.clone();
     std::thread::spawn(move || {
+        let span = jchtools_foundation::logging::operation_span("markdown", "conversion_preflight");
+        let _entered = span.enter();
+        let log_directory_error = |stage, path: &std::path::Path, error: &std::io::Error| {
+            tracing::error!(event = "markdown_preflight_io_failed", generation, stage, path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), task_started = false, "无法访问转换目录");
+        };
         let check = || {
             if cancel.load(Ordering::Acquire) {
                 return Err("用户取消检查".to_string());
             }
             let input = std::fs::canonicalize(&options.input_dir)
+                .inspect_err(|error| {
+                    log_directory_error("resolve_input", &options.input_dir, error)
+                })
                 .map_err(|error| format!("无法访问输入目录：{error}"))?;
             if !input.is_dir() {
                 return Err("输入路径不是目录".to_string());
             }
             let output = std::fs::canonicalize(&options.output_dir)
+                .inspect_err(|error| {
+                    log_directory_error("resolve_output", &options.output_dir, error)
+                })
                 .map_err(|error| format!("无法访问输出目录：{error}"))?;
             if !output.is_dir() {
                 return Err("输出路径不是目录".to_string());
@@ -334,6 +345,18 @@ fn start_markdown_conversion(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &E
             .unwrap_or_else(|_| Err("转 Markdown 开始前检查意外退出，请重试".to_string()));
         let ok = result.is_ok();
         let message = result.err().unwrap_or_default();
+        if ok || message == "用户取消检查" {
+            tracing::info!(
+                event = "markdown_preflight_completed",
+                generation,
+                passed = ok,
+                cancelled = !ok,
+                "转 Markdown 开始前检查结束"
+            );
+        } else {
+            // 此边界在解析、转换正文前，只产生本地目录和组件可用性诊断。
+            tracing::error!(event = "markdown_preflight_failed", generation, input_dir = %options.input_dir.display(), output_dir = %options.output_dir.display(), reason = %jchtools_foundation::logging::safe_error(&message), task_started = false, "转 Markdown 开始前检查失败");
+        }
         let _ = out.send(Event::Status(format!(
             "CONVERTER_PREFLIGHT|{generation}|{}|{message}",
             i32::from(ok)

@@ -191,7 +191,7 @@ pub fn request(
             stage = "capabilities_handshake";
             let capabilities = self::request(
                 root,
-                json!({"command":"capabilities"}),
+                json!({"command":"capabilities","diagnostic_id":operation_id}),
                 timeout.min(Duration::from_secs(15)),
                 cancel,
             )
@@ -335,29 +335,54 @@ fn validate_capabilities(capabilities: &Value, command: &str) -> Result<(), Stri
             .as_array()
             .is_some_and(|commands| commands.iter().any(|command| command == name))
     };
-    if capabilities["protocol_version"].as_u64().unwrap_or(0) < 2
-        || capabilities["cancellation"] != "cooperative"
-        || capabilities["timeout_ms"] != true
-        || capabilities["document_snapshot_concurrent"] != true
-        || !supports("cancel")
-        || !supports(command)
-    {
+    let version = capabilities["protocol_version"].as_u64();
+    let rejection = if version.unwrap_or(0) < 2 {
+        Some("protocol_version")
+    } else if capabilities["cancellation"] != "cooperative" {
+        Some("cooperative_cancellation")
+    } else if capabilities["timeout_ms"] != true {
+        Some("request_timeout")
+    } else if capabilities["document_snapshot_concurrent"] != true {
+        Some("cross_scenario_concurrency")
+    } else if !supports("cancel") {
+        Some("cancel_command")
+    } else if !supports(command) {
+        Some("requested_command")
+    } else {
+        None
+    };
+    let log_rejected = |reason: &'static str| {
+        tracing::error!(
+            event = "xberg_capability_rejected",
+            stage = "capabilities_validate",
+            reason,
+            protocol_version = version,
+            command = diagnostic_command(Some(command)),
+            inference_submitted = false,
+            "引擎缺少所需能力，未提交推理请求"
+        );
+    };
+    if let Some(reason) = rejection {
+        log_rejected(reason);
         return Err("Xberg 共享接口阻塞：需要协议 v2、跨场景并发、请求级取消和超时；当前引擎不满足，未提交推理".into());
     }
     // 命令表也包含未编译场景的错误应答入口；显式否定不能被命令名掩盖。
     // 旧 v2 可省略后端枚举；媒体另须明确具备 T-19 的流式路径能力。
     if command == "extract" && capabilities["paddle_ocr"] == false {
+        log_rejected("paddle_ocr");
         return Err(
             "Xberg 文档能力不匹配：需要已编译的 paddle-ocr 后端；当前引擎不满足，未提交推理".into(),
         );
     }
     if command == "transcribe" && capabilities["transcription"] == false {
+        log_rejected("transcription");
         return Err(
             "Xberg 媒体能力不匹配：需要已编译的 SenseVoice 转录链路；当前引擎不满足，未提交推理"
                 .into(),
         );
     }
     if command == "transcribe" && capabilities["transcription_streaming_path"] != true {
+        log_rejected("transcription_streaming_path");
         return Err("Xberg 媒体能力不匹配：需要支持流式路径转录的新运行时；当前引擎可能整文件读取，未提交推理".into());
     }
     Ok(())

@@ -158,6 +158,11 @@ pub(super) fn open_diagnostics(
         Err(primary_error) => {
             let Some(fallback) = fallback_directory(state_dir) else {
                 report_stderr(format_args!(
+                    "event=diagnostic_init_failed stage=primary error_type={:?} error_code={:?}",
+                    primary_error.kind(),
+                    primary_error.raw_os_error()
+                ));
+                report_stderr(format_args!(
                     "event=diagnostic_init_failed stage=fallback_directory error_type=Unavailable"
                 ));
                 return None;

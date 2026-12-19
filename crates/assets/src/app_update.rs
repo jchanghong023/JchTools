@@ -213,12 +213,59 @@ fn in_progress(dir: &Path) -> Status {
     }
 }
 
+/// 安装器退出不等于成功。只消费本轮已校验安装器留下的固定枚举回执。
+fn observe_install_receipt(dir: &Path) {
+    let marker = dir.join("installer.attempt");
+    let Ok(attempt) = fs::read_to_string(&marker) else {
+        return;
+    };
+    let Ok(id) = Uuid::parse_str(attempt.trim()) else {
+        return;
+    };
+    let receipt = dir.join(format!("installer-{}.result", id.simple()));
+    let bytes = match File::open(&receipt) {
+        Ok(file) => {
+            use io::Read as _;
+            let mut bytes = Vec::new();
+            if file.take(65).read_to_end(&mut bytes).is_err() {
+                return;
+            }
+            bytes
+        }
+        Err(_) => return,
+    };
+    let result = match bytes.as_slice() {
+        b"completed" => "completed",
+        b"not_started" => "not_started",
+        b"policy_rejected" => "policy_rejected",
+        b"install_root_mismatch" => "install_root_mismatch",
+        b"install_directory_denied" => "install_directory_denied",
+        b"maintenance_failed" => "maintenance_failed",
+        b"cli_preparation_failed" => "cli_preparation_failed",
+        b"program_directory_failed" => "program_directory_failed",
+        b"prepared_but_incomplete" => "prepared_but_incomplete",
+        b"install_incomplete" => "install_incomplete",
+        b"postinstall_incomplete" => "postinstall_incomplete",
+        _ => return, // 安装器可能仍在写入，下一次状态读取继续观察。
+    };
+    // 多个观察者只消费一次；不删除正在更新的 attempt 指针。
+    if fs::remove_file(receipt).is_ok() {
+        let operation_id = id.simple().to_string();
+        if result == "completed" {
+            tracing::info!(event = "update_installer_outcome", %operation_id, result, "安装器确认升级完成");
+        } else {
+            tracing::warn!(event = "update_installer_outcome", %operation_id, result, "安装器未确认完成升级");
+        }
+    }
+}
+
 fn observe(dir: &Path) -> Result<Status, String> {
     use std::sync::Mutex;
     use std::time::SystemTime;
     // 观察者不占用下载锁，避免在 17:15 读状态恰好挡住当天唯一一次检查。
     // 只缓存页面显示，安装时始终重新校验。每次写入进度都会原子替换状态文件。
     static LAST: Mutex<Option<(PathBuf, SystemTime, Status)>> = Mutex::new(None);
+    observe_install_receipt(dir);
     let stamp = fs::metadata(dir.join("progress.json"))
         .and_then(|m| m.modified())
         .ok();
@@ -294,8 +341,17 @@ fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
 
 pub fn check() -> Status {
     directory()
-        .and_then(|dir| run(&dir, &AtomicBool::new(false)))
+        .inspect_err(|error| log_update_failure("manual_check", "cache_directory", error))
+        .and_then(|dir| {
+            run(&dir, &AtomicBool::new(false)).inspect_err(|error| {
+                log_update_failure("manual_check", "check_or_save_status", error)
+            })
+        })
         .unwrap_or_else(Status::Failed)
+}
+
+fn log_update_failure(operation: &'static str, stage: &'static str, error: &str) {
+    tracing::error!(event = "app_update_failed", operation, stage, reason = %jchtools_foundation::logging::safe_error(error), "应用更新操作未完成");
 }
 
 pub fn automatic(cancel: &AtomicBool) {
@@ -305,12 +361,23 @@ pub fn automatic(cancel: &AtomicBool) {
 }
 
 pub fn install(version: &str, prepare: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    handoff(&directory()?, version, prepare)
+    let id = Uuid::new_v4().simple().to_string();
+    let span = jchtools_foundation::logging::operation_span_with_id("app_update", "install", &id);
+    let _entered = span.enter();
+    tracing::info!(
+        event = "update_install_requested",
+        version,
+        "用户请求安装已验证的更新"
+    );
+    let dir =
+        directory().inspect_err(|error| log_update_failure("install", "cache_directory", error))?;
+    handoff(&dir, version, &id, prepare)
 }
 
 fn handoff(
     dir: &Path,
     version: &str,
+    operation_id: &str,
     prepare: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     #[cfg(windows)]
@@ -318,33 +385,60 @@ fn handoff(
         .ancestors()
         .take(3)
         .map(pin)
-        .collect::<Result<Vec<_>, _>>()?;
-    let _guard = lock(dir)?.ok_or("更新操作进行中，请稍后重试")?;
+        .collect::<Result<Vec<_>, _>>()
+        .inspect_err(|error| log_update_failure("install", "pin_cache", error))?;
+    let _guard = lock(dir)
+        .and_then(|guard| guard.ok_or_else(|| "更新操作进行中，请稍后重试".into()))
+        .inspect_err(|error| log_update_failure("install", "acquire_install_lock", error))?;
     if installing(dir) {
+        tracing::warn!(
+            event = "update_install_skipped",
+            stage = "preflight",
+            reason = "installer_running",
+            "安装器已启动，未重复发起安装"
+        );
         return Err("安装程序已启动".into());
     }
-    let (path, _verified_file) = transfer::verified(dir, version)?;
-    record(dir, &Status::Installing)?;
-    let launch = prepare().and_then(|()| {
-        std::process::Command::new(path)
+    observe_install_receipt(dir);
+    let (path, _verified_file) = transfer::verified(dir, version)
+        .inspect_err(|error| log_update_failure("install", "verify_installer", error))?;
+    record(dir, &Status::Installing)
+        .inspect_err(|error| log_update_failure("install", "persist_installing", error))?;
+    let launch = prepare().inspect_err(|error| log_update_failure("install", "prepare_handoff", error)).and_then(|()| {
+        std::process::Command::new(&path)
             .arg("/JchUpdate")
+            .arg(format!("/JchUpdateDiagnostic={operation_id}"))
             .spawn()
-            .map_err(|e| format!("无法启动安装程序：{e}"))
+            .map_err(|e| {
+                tracing::error!(event = "update_installer_spawn_failed", stage = "spawn", installer = %path.display(), error_type = ?e.kind(), error_code = e.raw_os_error(), launched = false, "无法启动安装程序");
+                format!("无法启动安装程序：{e}")
+            })
     });
     match launch {
         Ok(child) => {
             tracing::info!(
                 event = "update_installer_started",
                 version,
-                pid = child.id()
+                installer = %path.display(),
+                pid = child.id(),
+                result = "awaiting_installer_receipt"
             );
+            if let Err(error) = store(dir, "installer.attempt", operation_id.as_bytes()) {
+                log_update_failure("install", "persist_diagnostic_attempt", &error);
+            }
             if let Err(error) = store(dir, "installer.pid", child.id().to_string().as_bytes()) {
                 tracing::error!(event="installer_state_failed", %error);
             }
             Ok(())
         }
         Err(error) => {
-            record(dir, &Status::Ready(version.to_owned()))?;
+            record(dir, &Status::Ready(version.to_owned()))
+                .inspect_err(|error| log_update_failure("install", "restore_ready_state", error))?;
+            tracing::info!(
+                event = "update_install_not_started",
+                result = "ready_for_retry",
+                "安装器未启动，已保留稍后安装入口"
+            );
             Err(error)
         }
     }

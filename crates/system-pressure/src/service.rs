@@ -356,11 +356,25 @@ pub(crate) fn stop() -> Result<Snapshot> {
             }
         });
     tracing::info!(event="system_pressure_stop_started", path=%root.join(STOP).display(), "发送后台停止请求");
-    std::fs::write(root.join(STOP), b"stop")
-        .map_err(|error| format!("无法发送系统压力停止请求：{error}"))?;
+    std::fs::write(root.join(STOP), b"stop").map_err(|error| {
+        tracing::error!(event = "system_pressure_stop_failed", stage = "write_stop_request", request_sent = false, error_type = ?error.kind(), error_code = error.raw_os_error(), "无法发送系统压力停止请求");
+        format!("无法发送系统压力停止请求：{error}")
+    })?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    while active(&root)? {
+    let still_active = || {
+        active(&root).inspect_err(|error| {
+        tracing::error!(event = "system_pressure_stop_failed", stage = "query_service_lock", request_sent = true, reason = %error, "无法判断后台是否已经停止");
+    })
+    };
+    while still_active()? {
         if Instant::now() >= deadline {
+            tracing::error!(
+                event = "system_pressure_stop_failed",
+                stage = "wait_service_lock",
+                request_sent = true,
+                reason = "timeout",
+                "等待系统压力后台停止超时"
+            );
             return Err("等待系统压力后台停止超时".into());
         }
         thread::sleep(Duration::from_millis(50));
@@ -373,9 +387,19 @@ pub(crate) fn stop() -> Result<Snapshot> {
         )
         .unwrap_or(0);
         // SAFETY: 持有真实进程句柄直到等待结束，避免PID复用；采样锁已确认释放。
-        if unsafe { WaitForSingleObject(process.as_raw_handle().cast(), remaining) }
-            != WAIT_OBJECT_0
-        {
+        let status = unsafe { WaitForSingleObject(process.as_raw_handle().cast(), remaining) };
+        if status != WAIT_OBJECT_0 {
+            let error_code = (status == windows_sys::Win32::Foundation::WAIT_FAILED)
+                .then(|| std::io::Error::last_os_error().raw_os_error())
+                .flatten();
+            tracing::error!(
+                event = "system_pressure_stop_failed",
+                stage = "wait_process_exit",
+                request_sent = true,
+                wait_result = status,
+                error_code,
+                "未确认后台进程退出"
+            );
             return Err("等待系统压力后台进程退出超时".into());
         }
     }

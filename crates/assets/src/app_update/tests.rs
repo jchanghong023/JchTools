@@ -28,16 +28,43 @@ fn only_verified_idle_package_can_request_handoff() -> Result<(), String> {
         calls.set(calls.get() + 1);
         Err("有任务尚未完成".to_owned())
     };
+    let attempt = Uuid::new_v4().simple().to_string();
     let guard = lock(&dir)?.ok_or("未取得操作锁")?;
-    assert!(handoff(&dir, version, busy).is_err());
+    assert!(handoff(&dir, version, &attempt, busy).is_err());
     drop(guard);
-    assert!(handoff(&dir, "98.0.0", busy).is_err());
+    assert!(handoff(&dir, "98.0.0", &attempt, busy).is_err());
     assert_eq!(calls.get(), 0);
-    assert_eq!(handoff(&dir, version, busy), Err("有任务尚未完成".into()));
+    assert_eq!(
+        handoff(&dir, version, &attempt, busy),
+        Err("有任务尚未完成".into())
+    );
     assert_eq!(observe(&dir)?, Status::Ready(version.into()));
     fs::write(package, b"tampering").map_err(io_error)?;
-    assert!(handoff(&dir, version, busy).is_err());
+    assert!(handoff(&dir, version, &attempt, busy).is_err());
     assert_eq!(calls.get(), 1);
+    Ok(())
+}
+
+/// P-10 / P-17：只接受当前交接回执的固定终态，不错误消费旧回执或半条回执。
+#[test]
+fn diagnostic_install_receipt_is_scoped_to_current_attempt() -> Result<(), String> {
+    let temp = tempfile::tempdir().map_err(io_error)?;
+    let dir = temp.path();
+    let current = Uuid::new_v4().simple().to_string();
+    let old_receipt = dir.join(format!("installer-{}.result", Uuid::new_v4().simple()));
+    let current_receipt = dir.join(format!("installer-{current}.result"));
+    fs::write(&old_receipt, b"completed").map_err(io_error)?;
+    fs::write(&current_receipt, b"postinstall_in").map_err(io_error)?;
+    store(dir, "installer.attempt", current.as_bytes())?;
+
+    observe_install_receipt(dir);
+    assert!(old_receipt.exists());
+    assert!(current_receipt.exists());
+
+    fs::write(&current_receipt, b"postinstall_incomplete").map_err(io_error)?;
+    observe_install_receipt(dir);
+    assert!(!current_receipt.exists());
+    assert!(old_receipt.exists());
     Ok(())
 }
 

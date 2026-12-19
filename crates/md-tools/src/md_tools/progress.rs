@@ -39,6 +39,8 @@ pub(super) fn log_md_item_result(
                     "md_item_boundary"
                 },
                 error_code = io.and_then(std::io::Error::raw_os_error),
+                error_kind = ?io.map(std::io::Error::kind),
+                reason = %jchtools_foundation::logging::safe_error(&format!("{error:#}")),
                 "MD处理项失败"
             );
         }

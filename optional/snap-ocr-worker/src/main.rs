@@ -2,7 +2,7 @@
 
 //! 工具箱统一后台；托盘、后台模块与引擎控制共用宿主。
 
-use jchtools_foundation::{logging, xberg_settings};
+use jchtools_foundation::logging;
 #[cfg(feature = "test-hooks")]
 use jchtools_xberg::xberg_runtime;
 
@@ -13,7 +13,7 @@ fn main() {
         Some("--maintenance-stop") => {
             use jchtools_foundation::app_exit::ControlEndpoint;
             require_isolation();
-            let _diagnostics = init_diagnostics();
+            let _diagnostics = logging::init_for_process();
             let result = ControlEndpoint::Background
                 .request_with_timeout("maintenance", std::time::Duration::from_secs(40));
             logging::flush_before_exit();
@@ -29,10 +29,9 @@ fn main() {
         }
         #[cfg(feature = "test-hooks")]
         Some("--xberg-broker") => {
+            let _flush_on_unwind = logging::init_for_process();
             #[cfg(windows)]
             require_start_allowed();
-            // P-10：代理进程落盘诊断日志（IPC 与引擎生命周期的关键证据）。
-            let _flush_on_unwind = init_diagnostics();
             #[cfg(feature = "perf-tracing")]
             tracing::info!(
                 target: "perf",
@@ -59,11 +58,10 @@ fn main() {
         Some(flag @ ("--service" | "--service--autostart" | "--service--xberg")) => {
             require_isolation();
             jchtools_xberg::xberg_runtime::release_launcher_pipes();
+            let _flush_on_unwind = logging::init_for_process();
             #[cfg(windows)]
             require_start_allowed();
             let autostart = flag == "--service--autostart";
-            // P-10：初始化失败尝试用户级日志落点；均失败时 stderr 报告并继续服务。
-            let _flush_on_unwind = init_diagnostics();
             #[cfg(feature = "perf-tracing")]
             tracing::info!(
                 target: "perf",
@@ -72,7 +70,13 @@ fn main() {
                 elapsed_ms = entry_started.elapsed().as_secs_f64() * 1000.0,
                 "截图工作进程入口至日志初始化"
             );
+            let mut stage = "protect_child_tree";
             let served = jchtools_foundation::process_job::protect_child_tree().and_then(|()| {
+                stage = if flag == "--service--xberg" {
+                    "temporary_service"
+                } else {
+                    "resident_service"
+                };
                 if flag == "--service--xberg" {
                     snap_ocr_worker::service::run_temporary()
                 } else {
@@ -82,7 +86,7 @@ fn main() {
             if let Err(error) = &served {
                 tracing::error!(
                     event = "application_failed",
-                    stage = "serve",
+                    stage,
                     error_type = "service_failure",
                     exit_code = 1,
                     "截图服务异常退出"
@@ -101,17 +105,6 @@ fn main() {
             std::process::exit(2);
         }
     }
-}
-
-fn init_diagnostics() -> logging::FlushOnDrop {
-    if let Some(guard) = xberg_settings::state_dir()
-        .ok()
-        .as_deref()
-        .and_then(logging::init)
-    {
-        logging::hold_for_process(guard);
-    }
-    logging::FlushOnDrop
 }
 
 fn require_isolation() {
@@ -133,9 +126,20 @@ fn require_isolation() {
 fn require_start_allowed() {
     match jchtools_foundation::app_exit::exiting() {
         Ok(false) => {}
-        Ok(true) => std::process::exit(0),
+        Ok(true) => {
+            tracing::info!(
+                event = "background_launch_skipped",
+                stage = "exit_check",
+                reason = "application_exiting",
+                "应用正在退出，未启动后台"
+            );
+            logging::flush_before_exit();
+            std::process::exit(0);
+        }
         Err(error) => {
+            tracing::error!(event = "application_failed", stage = "exit_check", reason = %logging::safe_error(&error), exit_code = 1, "无法确认应用退出状态");
             eprintln!("无法确认秒启工具箱是否正在退出：{error}");
+            logging::flush_before_exit();
             std::process::exit(1);
         }
     }

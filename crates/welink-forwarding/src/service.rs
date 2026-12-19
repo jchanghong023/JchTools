@@ -606,7 +606,14 @@ struct Flight {
 impl Flight {
     fn start(transmitter: transfer::Transfer, zip: PathBuf) -> Result<Self, String> {
         let target = zip.clone();
-        let span = tracing::Span::current();
+        let operation_id = jchtools_foundation::logging::new_operation_id();
+        let span = tracing::info_span!(
+            "welink_batch_upload",
+            %operation_id,
+            batch = ?target.file_name()
+        );
+        let _entered = span.clone().entered();
+        tracing::info!(event = "welink_batch_upload_started", "开始上传本批次");
         let worker = thread::Builder::new()
             .name("welink-upload".into())
             .spawn(move || {
@@ -666,10 +673,16 @@ fn finish_upload(
     };
     let error = match result {
         Ok(()) => {
-            queue.confirm(&active.zip)?;
+            if let Err(error) = queue.confirm(&active.zip) {
+                tracing::error!(event = "welink_batch_confirmation_failed", batch = ?active.zip.file_name(), stage = "persist_confirmation", transfer_confirmed = true, queue_confirmed = false, reason = %error, "传输已确认，但未能更新待发状态");
+                return Err(error);
+            }
             None
         }
-        Err(error) => Some(error.clone()),
+        Err(error) => {
+            tracing::warn!(event = "welink_batch_not_confirmed", batch = ?active.zip.file_name(), stage = "transfer", queue_confirmed = false, decision = "preserve_queue", "未取得本批次传输确认，保留待发状态");
+            Some(error.clone())
+        }
     };
     let report = if error.is_some() {
         "上传失败"

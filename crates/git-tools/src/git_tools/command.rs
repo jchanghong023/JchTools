@@ -70,6 +70,34 @@ fn command_stage(args: &[&str]) -> &'static str {
     }
 }
 
+/// 只从固定的 Git 诊断标记推断类别，不把终端输出或远端正文写入诊断。
+fn git_failure_hint(stderr: &[u8]) -> &'static str {
+    let contains = |needle: &[u8]| {
+        stderr
+            .windows(needle.len())
+            .any(|part| part.eq_ignore_ascii_case(needle))
+    };
+    if contains(b"authentication failed") || contains(b"permission denied (publickey)") {
+        "authentication"
+    } else if contains(b"could not resolve host") || contains(b"could not resolve hostname") {
+        "dns"
+    } else if contains(b"certificate problem") || contains(b"host key verification failed") {
+        "peer_identity"
+    } else if contains(b"non-fast-forward") || contains(b"fetch first") {
+        "remote_ref_moved"
+    } else if contains(b"remote rejected") {
+        "remote_rejected"
+    } else if contains(b"index.lock") {
+        "index_lock"
+    } else if contains(b"not a git repository") {
+        "not_a_repository"
+    } else if contains(b"unable to access") || contains(b"connection timed out") {
+        "transport"
+    } else {
+        "unclassified"
+    }
+}
+
 /// 运行一条 git 命令并捕获输出（无 shell，继承用户配置与环境）。
 pub(super) fn run_git(git: &Path, cwd: &Path, args: &[&str]) -> Result<CapturedOutput> {
     run_git_with_proxy(git, cwd, args, None)
@@ -125,6 +153,7 @@ fn run_git_with_proxy(
             attempt = 1,
             stage,
             error_type = "nonzero_exit",
+            reason = git_failure_hint(&out.stderr),
             exit_code = out.status.code(),
             stdout_bytes = out.stdout.len(),
             stderr_bytes = out.stderr.len(),
@@ -193,6 +222,7 @@ pub(super) fn run_git_network(
             event = "git_network_failed",
             stage,
             error_type = "nonzero_exit",
+            reason = git_failure_hint(&out.stderr),
             exit_code = out.status.code(),
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "Git 网络操作失败"

@@ -185,7 +185,13 @@ fn snap_pipe_exchange(
     let mut stage = "connect";
     let mut peer_pid = 0_u32;
     let mut connect_error_code = None;
+    let mut io_failure = None;
+    let mut request_written = false;
+    let mut response_received = false;
     let result = (|| {
+        let mut io_error = |error: &std::io::Error| {
+            io_failure = Some((error.kind(), error.raw_os_error()));
+        };
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut stream = loop {
             match std::fs::OpenOptions::new()
@@ -201,6 +207,7 @@ fn snap_pipe_exchange(
                 }
                 Err(error) => {
                     connect_error_code = error.raw_os_error();
+                    io_error(&error);
                     return Err(format!("无法连接截图服务：{error}"));
                 }
             }
@@ -232,16 +239,20 @@ fn snap_pipe_exchange(
         stage = "send";
         stream
             .write_all(&payload)
+            .inspect_err(&mut io_error)
             .map_err(|error| format!("发送服务请求失败：{error}"))?;
+        request_written = true;
         stage = "flush";
         stream
             .flush()
+            .inspect_err(&mut io_error)
             .map_err(|error| format!("刷新服务请求失败：{error}"))?;
         stage = "clone_connection";
         // 读响应放入独立线程、主线程限时 join（jchtools_file_core::process::join_with_deadline）：
         // 超时后取消原句柄上的未决读，让读线程以错误返回并退出（防线程泄漏）。
         let mut read_stream = stream
             .try_clone()
+            .inspect_err(&mut io_error)
             .map_err(|error| format!("复制服务连接失败：{error}"))?;
         stage = "spawn_reader";
         let reader_span = tracing::Span::current();
@@ -254,11 +265,15 @@ fn snap_pipe_exchange(
                     .read_line(&mut response)
                     .map(|_| response)
             })
+            .inspect_err(&mut io_error)
             .map_err(|error| format!("启动响应读取线程失败：{error}"))?;
         stage = "receive";
         let response = match jchtools_file_core::process::join_with_deadline(reader, read_timeout) {
             Some(Ok(response)) => response,
-            Some(Err(error)) => return Err(format!("读取服务响应失败：{error}")),
+            Some(Err(error)) => {
+                io_error(&error);
+                return Err(format!("读取服务响应失败：{error}"));
+            }
             None => {
                 stage = "receive_timeout";
                 cancel_pipe_io(&stream);
@@ -268,8 +283,10 @@ fn snap_pipe_exchange(
             }
         };
         if response.is_empty() {
+            stage = "empty_response";
             return Err("截图服务未返回响应".into());
         }
+        response_received = true;
         stage = "decode";
         serde_json::from_str::<serde_json::Value>(&response)
             .map_err(|error| format!("截图服务响应格式错误：{error}"))
@@ -309,11 +326,14 @@ fn snap_pipe_exchange(
         ),
         Err(_) => tracing::warn!(
             event = "snap_control_request_failed",
-            error_code = connect_error_code,
+            error_code = io_failure.and_then(|(_, code)| code),
+            error_kind = ?io_failure.map(|(kind, _)| kind),
             command,
             stage,
             peer_pid,
             elapsed_ms,
+            request_written,
+            response_received,
             error_type = "control_ipc",
             "截图控制请求失败"
         ),

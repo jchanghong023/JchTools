@@ -95,6 +95,8 @@ impl Git {
             matched = effective == wanted,
             effective_present = effective.is_some(),
             effective_endpoint = effective.and_then(safe),
+            effective_source = after.as_ref().map(|item| item.origin.as_str()),
+            effective_scope = after.as_ref().map(|item| item.scope.as_str()),
             "已核对 Git 全局代理实际生效值"
         );
         if effective != wanted {
