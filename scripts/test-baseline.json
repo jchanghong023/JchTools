@@ -5648,28 +5648,28 @@
       "name": "missing_published_archive_keeps_pending_state",
       "ignored": false,
       "cfg": null,
-      "body": "43312c78ebd9df44"
+      "body": "58de79d57d74f8af"
     },
     {
       "file": "crates/welink-forwarding/src/queue/tests.rs",
       "name": "quiet_window_restarts_at_last_message_and_names_do_not_collide",
       "ignored": false,
       "cfg": null,
-      "body": "ae3db16e76243be1"
+      "body": "9ca683616804f228"
     },
     {
       "file": "crates/welink-forwarding/src/queue/tests.rs",
       "name": "restart_keeps_original_archive_then_sends_later_records",
       "ignored": false,
       "cfg": null,
-      "body": "76769e129da0edfe"
+      "body": "dbb60d350c1fded7"
     },
     {
       "file": "crates/welink-forwarding/src/service/tests.rs",
       "name": "advances_only_persisted_records_and_skips_the_offline_interval",
       "ignored": false,
       "cfg": null,
-      "body": "bc9f74cccdf40043"
+      "body": "24365973b17e6ed2"
     },
     {
       "file": "crates/welink-forwarding/src/service/tests.rs",
@@ -5683,7 +5683,7 @@
       "name": "exit_cancel_and_repeated_stop_preserve_pending",
       "ignored": false,
       "cfg": null,
-      "body": "f8b6502e3e06b4c0"
+      "body": "ea1b612fbd51dcdd"
     },
     {
       "file": "crates/welink-forwarding/src/service/tests.rs",
@@ -5694,17 +5694,87 @@
     },
     {
       "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "regression_failed_client_enumeration_revokes_history_until_reconfirmed",
+      "ignored": false,
+      "cfg": null,
+      "body": "f8948f16ddd6cfe5"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "regression_idle_status_tracks_the_machine_lease_without_leaking_identity",
+      "ignored": false,
+      "cfg": null,
+      "body": "8d937cfc59dd8024"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "regression_new_controller_recovers_summary_and_recounts_queue",
+      "ignored": false,
+      "cfg": null,
+      "body": "65cc1bf4f32c3858"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "regression_quiet_starts_after_discovery_and_persistence",
+      "ignored": false,
+      "cfg": null,
+      "body": "478dfea052891c82"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "regression_start_timeout_reports_stopping_until_actual_worker_exit",
+      "ignored": false,
+      "cfg": null,
+      "body": "f6e29bc0222b0943"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "regression_summary_write_failure_does_not_undo_upload_confirmation",
+      "ignored": false,
+      "cfg": null,
+      "body": "a2f90c6639d42c05"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "regression_worker_cannot_become_ready_after_the_deadline_without_a_status_query",
+      "ignored": false,
+      "cfg": null,
+      "body": "d38740f9e20db0ea"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
       "name": "timed_out_stop_is_not_a_completed_stop",
       "ignored": false,
       "cfg": null,
-      "body": "dd23b246a5f7641f"
+      "body": "a1df696d7179a4fc"
     },
     {
       "file": "crates/welink-forwarding/src/service/tests.rs",
       "name": "unconfigured_backend_rejects_start_even_with_legacy_environment",
       "ignored": false,
       "cfg": null,
-      "body": "c33b089d1aaac64f"
+      "body": "abcf6d9605644443"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/archive_tests.rs",
+      "name": "pack_budget_deflates_compressible_members_without_changing_content",
+      "ignored": false,
+      "cfg": null,
+      "body": "589ad23506135ddf"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/archive_tests.rs",
+      "name": "pack_budget_reserves_long_missing_names_after_local_members",
+      "ignored": false,
+      "cfg": null,
+      "body": "2c2f17043ba53f0f"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/archive_tests.rs",
+      "name": "pack_budget_skips_large_member_but_still_admits_small_member",
+      "ignored": false,
+      "cfg": null,
+      "body": "0be221367d158442"
     },
     {
       "file": "crates/welink-forwarding/src/transfer/tests.rs",
@@ -5722,10 +5792,31 @@
     },
     {
       "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "client_zip_uses_the_final_dos_path_of_a_local_directory_alias",
+      "ignored": false,
+      "cfg": null,
+      "body": "e8292e53f410be57"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "confirmation_accepts_receipt_after_a_proven_boundary_in_a_new_log",
+      "ignored": false,
+      "cfg": null,
+      "body": "6e6328bf5d202e99"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "confirmation_accepts_wholly_new_command_after_an_unterminated_line",
+      "ignored": false,
+      "cfg": null,
+      "body": "aa93be7f72879dae"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
       "name": "confirmation_distinguishes_old_partial_line_and_new_split_lines_beyond_two_mib",
       "ignored": false,
       "cfg": null,
-      "body": "fb19b30f611bd657"
+      "body": "f8320880e4bdac7b"
     },
     {
       "file": "crates/welink-forwarding/src/transfer/tests.rs",
@@ -5739,14 +5830,21 @@
       "name": "confirmation_rejects_replaced_and_rewritten_logs",
       "ignored": false,
       "cfg": null,
-      "body": "dcb011860af13160"
+      "body": "cc126ca1fd298e5a"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "confirmation_tracks_an_observed_empty_replacement_without_reusing_previous_stor",
+      "ignored": false,
+      "cfg": null,
+      "body": "db8ab05d2a1a4ab5"
     },
     {
       "file": "crates/welink-forwarding/src/transfer/tests.rs",
       "name": "external_child_requires_normal_exit_and_new_receipt",
       "ignored": false,
       "cfg": null,
-      "body": "d5dcb9ebbd2c4d97"
+      "body": "63419d7098a42e0f"
     },
     {
       "file": "crates/welink-forwarding/src/transfer/tests.rs",
