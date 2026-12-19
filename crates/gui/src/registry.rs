@@ -90,6 +90,14 @@ pub fn tools() -> &'static [ToolDescriptor] {
             category: "开发",
             summary: "自动匹配会议室 · 后台轮询 · 成功即停",
         },
+        // 覆盖 PM-01：代理管理仅 Windows，主规格见 openspec/specs/proxy-management。
+        #[cfg(windows)]
+        ToolDescriptor {
+            id: "proxy-management",
+            name: "代理管理",
+            category: "开发",
+            summary: "检查系统代理、环境变量与 Git 配置是否一致 · 直接配置 · 测速",
+        },
     ]
 }
 
@@ -129,5 +137,8 @@ mod tests {
         }
         let ids: std::collections::HashSet<_> = list.iter().map(|t| t.id).collect();
         assert_eq!(ids.len(), list.len(), "工具 id 必须全局唯一");
+        // 覆盖 PM-01：Windows 共 14 个工具（含代理管理）。
+        #[cfg(windows)]
+        assert_eq!(list.len(), 14, "Windows 工具总数应为 14");
     }
 }

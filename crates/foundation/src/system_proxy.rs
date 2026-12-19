@@ -83,6 +83,30 @@ impl SystemProxy {
         self.enabled && (self.http.is_some() || self.https.is_some() || self.socks.is_some())
     }
 
+    // 覆盖 PM-01：仅供代理管理页只读展示与期望值生成，不改变选路。
+    pub fn http_endpoint(&self) -> Option<&str> {
+        self.http.as_deref()
+    }
+
+    pub fn https_endpoint(&self) -> Option<&str> {
+        self.https.as_deref()
+    }
+
+    pub fn socks_endpoint(&self) -> Option<&str> {
+        self.socks.as_deref()
+    }
+
+    /// 例外表原始条目（保持注册表顺序）：`<local>`、通配模式或精确主机名。
+    pub fn bypass_entries(&self) -> Vec<String> {
+        self.bypass
+            .iter()
+            .map(|rule| match rule {
+                BypassRule::Local => "<local>".to_owned(),
+                BypassRule::Pattern(value) | BypassRule::Exact(value) => value.clone(),
+            })
+            .collect()
+    }
+
     /// 为目标 URL 选择代理端点：未启用、URL 不可解析或命中例外表时返回
     /// `None`（直连）。https 目标优先 `https=`，其次 `socks=`，再次 `http=`；
     /// http 目标优先 `http=`，其次 `socks=`，再次 `https=`。
@@ -575,6 +599,36 @@ mod tests {
             );
             assert_eq!(proxy.endpoint_for_url("https://github.com/a"), None);
         }
+    }
+
+    // 覆盖 PM-01：只读 getter 断言三种注册表形态（单端点、按协议、未启用）。
+    #[test]
+    fn endpoint_getters_reflect_registry_forms() {
+        let single = SystemProxy::from_registry_values(
+            1,
+            Some("127.0.0.1:7890"),
+            Some("<local>;*.Corp.Example;[::1]:8080"),
+        );
+        assert_eq!(single.http_endpoint(), Some("http://127.0.0.1:7890"));
+        assert_eq!(single.https_endpoint(), Some("http://127.0.0.1:7890"));
+        assert_eq!(single.socks_endpoint(), None);
+        assert_eq!(
+            single.bypass_entries(),
+            ["<local>", "*.corp.example", "::1"]
+        );
+        let per_protocol = SystemProxy::from_registry_values(
+            1,
+            Some("http=10.0.0.1:8080;https=10.0.0.2:8443;socks=10.0.0.3:1080"),
+            None,
+        );
+        assert_eq!(per_protocol.http_endpoint(), Some("http://10.0.0.1:8080"));
+        assert_eq!(per_protocol.https_endpoint(), Some("http://10.0.0.2:8443"));
+        assert_eq!(per_protocol.socks_endpoint(), Some("socks5://10.0.0.3:1080"));
+        assert!(per_protocol.bypass_entries().is_empty());
+        let disabled = SystemProxy::from_registry_values(0, Some("127.0.0.1:7890"), None);
+        assert_eq!(disabled.http_endpoint(), None);
+        assert_eq!(disabled.https_endpoint(), None);
+        assert_eq!(disabled.socks_endpoint(), None);
     }
 
     // 覆盖 P-09：例外表通配（*.suffix、前缀段）与带端口精确条目的匹配口径。

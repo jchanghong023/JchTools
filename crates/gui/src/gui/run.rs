@@ -534,6 +534,8 @@ pub(super) fn run_gui(
                         #[cfg(windows)]
                         super::red_zone_clipboard::wire(&ui),
                         #[cfg(windows)]
+                        super::proxy_management::wire_proxy_management(&ui),
+                        #[cfg(windows)]
                         super::app_exit::install(
                             &ui,
                             &state,

@@ -1,0 +1,266 @@
+import { ScrollView } from "std-widgets.slint";
+import { Design } from "../theme.slint";
+import { Label, Muted, Surface, Dot, AppButton, Field } from "../widgets.slint";
+
+export component ProxyManagementPage inherits ScrollView {
+    in property <bool> proxy-pending;
+    in property <bool> proxy-testing;
+    in property <bool> proxy-git-found;
+    in property <bool> proxy-git-system-available;
+    in property <bool> proxy-sync-available;
+    in property <bool> proxy-sync-confirm-available;
+    in property <string> proxy-conclusion;
+    in property <string> proxy-error;
+    in property <string> proxy-system-state;
+    in property <string> proxy-system-http;
+    in property <string> proxy-system-https;
+    in property <string> proxy-system-socks;
+    in property <string> proxy-system-bypass;
+    in property <string> proxy-process-note;
+    in property <string> proxy-sync-confirm-text;
+    in property <string> proxy-git-http-effective;
+    in property <string> proxy-git-note;
+    in property <string> proxy-repo-result;
+    in property <string> proxy-env-http-value;
+    in property <string> proxy-env-http-source;
+    in property <string> proxy-env-http-status;
+    in property <bool> proxy-env-http-bad;
+    in property <string> proxy-env-https-value;
+    in property <string> proxy-env-https-source;
+    in property <string> proxy-env-https-status;
+    in property <bool> proxy-env-https-bad;
+    in property <string> proxy-env-all-value;
+    in property <string> proxy-env-all-source;
+    in property <string> proxy-env-all-status;
+    in property <bool> proxy-env-all-bad;
+    in property <string> proxy-env-noproxy-value;
+    in property <string> proxy-env-noproxy-source;
+    in property <string> proxy-env-noproxy-status;
+    in property <bool> proxy-env-noproxy-bad;
+    in property <string> proxy-test-google-system;
+    in property <string> proxy-test-google-cli;
+    in property <string> proxy-test-github-system;
+    in property <string> proxy-test-github-cli;
+    in property <string> proxy-test-baidu-system;
+    in property <string> proxy-test-baidu-cli;
+    in-out property <string> proxy-git-http-input;
+    in-out property <string> proxy-repo-path;
+    callback proxy-refresh();
+    callback proxy-sync-open();
+    callback proxy-sync-confirm();
+    callback proxy-sync-cancel();
+    callback proxy-git-save();
+    callback proxy-git-apply-system();
+    callback proxy-repo-check();
+    callback proxy-test-start();
+    callback proxy-test-cancel();
+
+    content-width: root.visible-width;
+    VerticalLayout { width: min(root.visible-width, 900px); padding-top: 12px; padding-right: 12px; padding-bottom: 8px; spacing: 12px;
+        HorizontalLayout { spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+            Dot {
+                tone: root.proxy-pending ? Design.warning
+                    : root.proxy-error != "" ? Design.danger
+                    : Design.success;
+            }
+            Label {
+                text: (root.proxy-pending ? "正在读取… · " : "") + root.proxy-conclusion;
+                wrap: word-wrap;
+                font-size: Design.section-size;
+                font-weight: 600;
+                horizontal-stretch: 1;
+            }
+            AppButton {
+                text: "刷新";
+                enabled: !root.proxy-pending;
+                clicked => { root.proxy-refresh(); }
+            }
+        }
+        if root.proxy-error != "": Label {
+            text: root.proxy-error;
+            color: Design.danger-ink;
+            wrap: char-wrap;
+            vertical-stretch: 0;
+        }
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 16px; spacing: 10px;
+                Label { text: "系统代理（Windows 当前用户手动代理）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "状态"; width: 88px; font-weight: 600; }
+                    Label { text: root.proxy-system-state; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "http"; width: 88px; font-weight: 600; }
+                    Label { text: root.proxy-system-http; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "https"; width: 88px; font-weight: 600; }
+                    Label { text: root.proxy-system-https; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "socks"; width: 88px; font-weight: 600; }
+                    Label { text: root.proxy-system-socks; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "例外列表"; width: 88px; font-weight: 600; }
+                    Label { text: root.proxy-system-bypass; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+            }
+        }
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 16px; spacing: 10px;
+                Label { text: "代理环境变量（持久生效值）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "http_proxy"; width: 110px; font-weight: 600; }
+                    Label { text: root.proxy-env-http-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
+                    Muted { text: root.proxy-env-http-source; }
+                    Label { text: root.proxy-env-http-status; color: root.proxy-env-http-bad ? Design.danger-ink : Design.text-muted; }
+                }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "https_proxy"; width: 110px; font-weight: 600; }
+                    Label { text: root.proxy-env-https-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
+                    Muted { text: root.proxy-env-https-source; }
+                    Label { text: root.proxy-env-https-status; color: root.proxy-env-https-bad ? Design.danger-ink : Design.text-muted; }
+                }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "all_proxy"; width: 110px; font-weight: 600; }
+                    Label { text: root.proxy-env-all-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
+                    Muted { text: root.proxy-env-all-source; }
+                    Label { text: root.proxy-env-all-status; color: root.proxy-env-all-bad ? Design.danger-ink : Design.text-muted; }
+                }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "NO_PROXY"; width: 110px; font-weight: 600; }
+                    Label { text: root.proxy-env-noproxy-value; wrap: word-wrap; overflow: elide; horizontal-stretch: 1; }
+                    Muted { text: root.proxy-env-noproxy-source; }
+                    Label { text: root.proxy-env-noproxy-status; color: root.proxy-env-noproxy-bad ? Design.danger-ink : Design.text-muted; }
+                }
+                if root.proxy-process-note != "": Muted {
+                    text: root.proxy-process-note;
+                    vertical-stretch: 0;
+                }
+                HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                    AppButton {
+                        text: "同步系统代理到环境变量";
+                        enabled: root.proxy-sync-available && !root.proxy-pending;
+                        clicked => { root.proxy-sync-open(); }
+                    }
+                }
+                if root.proxy-sync-confirm-text != "": VerticalLayout { spacing: 8px; vertical-stretch: 0;
+                    Muted { text: root.proxy-sync-confirm-text; vertical-stretch: 0; }
+                    HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                        if root.proxy-sync-confirm-available: AppButton {
+                            text: "确认同步";
+                            primary: true;
+                            enabled: !root.proxy-pending;
+                            clicked => { root.proxy-sync-confirm(); }
+                        }
+                        AppButton {
+                            text: root.proxy-sync-confirm-available ? "取消" : "关闭";
+                            clicked => { root.proxy-sync-cancel(); }
+                        }
+                    }
+                }
+                Muted { text: "只写用户级环境变量；新开的终端才会生效，已打开的窗口不变。"; vertical-stretch: 0; }
+            }
+        }
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 16px; spacing: 10px;
+                Label { text: "Git 全局代理"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                HorizontalLayout { spacing: 16px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "代理地址"; width: 88px; font-weight: 600; }
+                    Field {
+                        text <=> root.proxy-git-http-input;
+                        placeholder-text: "HTTP 和 HTTPS 共用；留空清除全局配置";
+                        enabled: root.proxy-git-found && !root.proxy-pending;
+                        horizontal-stretch: 1;
+                    }
+                }
+                Muted { text: "全局生效值：" + root.proxy-git-http-effective; vertical-stretch: 0; }
+                HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                    AppButton {
+                        text: "保存 Git 代理";
+                        enabled: root.proxy-git-found && !root.proxy-pending;
+                        clicked => { root.proxy-git-save(); }
+                    }
+                    AppButton {
+                        text: "设为系统代理";
+                        enabled: root.proxy-git-system-available && !root.proxy-pending;
+                        clicked => { root.proxy-git-apply-system(); }
+                    }
+                }
+                if root.proxy-git-note != "": Muted {
+                    text: root.proxy-git-note;
+                    vertical-stretch: 0;
+                }
+            }
+        }
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 16px; spacing: 10px;
+                Label { text: "仓库诊断（可选）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                HorizontalLayout { spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Field {
+                        text <=> root.proxy-repo-path;
+                        placeholder-text: "仓库文件夹路径，例如 D:\\code\\my-project（留空只看全局）";
+                        enabled: root.proxy-git-found && !root.proxy-pending;
+                        horizontal-stretch: 1;
+                    }
+                    AppButton {
+                        text: "查看仓库";
+                        enabled: root.proxy-git-found && !root.proxy-pending;
+                        clicked => { root.proxy-repo-check(); }
+                    }
+                }
+                if root.proxy-repo-result != "": Label {
+                    text: root.proxy-repo-result;
+                    wrap: word-wrap;
+                    vertical-stretch: 0;
+                }
+            }
+        }
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout { padding: 16px; spacing: 10px;
+                Label { text: "联网延迟测试"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                HorizontalLayout { spacing: 8px; vertical-stretch: 0;
+                    AppButton {
+                        text: "开始测试";
+                        primary: true;
+                        enabled: !root.proxy-testing;
+                        clicked => { root.proxy-test-start(); }
+                    }
+                    AppButton {
+                        text: "取消测试";
+                        enabled: root.proxy-testing;
+                        clicked => { root.proxy-test-cancel(); }
+                    }
+                }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "站点"; width: 80px; font-weight: 600; color: Design.text-muted; }
+                    Label { text: "系统代理路径"; font-weight: 600; color: Design.text-muted; horizontal-stretch: 1; }
+                    Label { text: "命令行路径"; font-weight: 600; color: Design.text-muted; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "Google"; width: 80px; font-weight: 600; }
+                    Label { text: root.proxy-test-google-system; wrap: char-wrap; horizontal-stretch: 1; }
+                    Label { text: root.proxy-test-google-cli; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "GitHub"; width: 80px; font-weight: 600; }
+                    Label { text: root.proxy-test-github-system; wrap: char-wrap; horizontal-stretch: 1; }
+                    Label { text: root.proxy-test-github-cli; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+                HorizontalLayout { spacing: 12px; cross-axis-alignment: center; vertical-stretch: 0;
+                    Label { text: "Baidu"; width: 80px; font-weight: 600; }
+                    Label { text: root.proxy-test-baidu-system; wrap: char-wrap; horizontal-stretch: 1; }
+                    Label { text: root.proxy-test-baidu-cli; wrap: char-wrap; horizontal-stretch: 1; }
+                }
+                Muted { text: "打开页面不会自动测试。单个站点失败不代表配置错误。"; vertical-stretch: 0; }
+            }
+        }
+        Muted { text: "按 curl/Git 的小写环境变量口径检查；只看 http/https 代理，PAC/WPAD 不支持。"; vertical-stretch: 0; }
+    }
+}

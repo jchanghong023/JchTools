@@ -1,4 +1,9 @@
 //! P-09：应用自己的 HTTP 下载共用客户端。调用方负责来源、预算和取消。
+use std::{
+    io::ErrorKind,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 use ureq::tls::{TlsConfig, TlsProvider};
 use ureq::unversioned::{
     resolver::DefaultResolver,
@@ -79,7 +84,35 @@ impl<'a> Download<'a> {
         &self,
         settings: Settings,
     ) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>, Error> {
-        Ok(agent(self.config(settings)?).get(self.url))
+        Ok(agent(self.config(settings)?, true).get(self.url))
+    }
+
+    /// PM-07：复用下载的代理和平台证书策略，但不跳转、不重试、不回退。
+    pub fn latency_probe(
+        &self,
+        timeout: Duration,
+        user_agent: &str,
+    ) -> Result<LatencyProbe<'a>, ProbeFailure> {
+        let config = self
+            .config(
+                Agent::config_builder()
+                    .https_only(true)
+                    .timeout_global(Some(timeout))
+                    .timeout_resolve(Some(timeout))
+                    .timeout_connect(Some(timeout))
+                    .max_idle_connections(0)
+                    .user_agent(user_agent),
+            )
+            .map_err(|_| ProbeFailure {
+                kind: ProbeFailureKind::Other,
+                detail: "无法解析 Windows 系统代理".into(),
+            })?;
+        Ok(LatencyProbe {
+            agent: agent(config, false),
+            url: self.url,
+            via_proxy: self.endpoint.is_some(),
+            cancelled: AtomicBool::new(false),
+        })
     }
 
     /// 实际生效的配置，便于离线核对选路、超时和信任策略。
@@ -119,7 +152,7 @@ impl<'a> Download<'a> {
                 per_read_timeout = ?config.timeout_per_read(), per_write_timeout = ?config.timeout_per_write())
             .entered();
             tracing::info!(event = "download_request_started", "下载请求开始");
-            let result = agent(config).get(self.url).call();
+            let result = agent(config, true).get(self.url).call();
             let elapsed_ms = crate::logging::elapsed_ms(started);
             match result {
                 Ok(response) => {
@@ -169,13 +202,146 @@ impl<'a> Download<'a> {
     }
 }
 
-fn agent(config: ureq::config::Config) -> Agent {
+/// 一次性 HTTPS 响应头测速。关闭 Agent 会中断在途连接和握手；DNS 和正在
+/// 建立的 TCP 连接由解析、连接与全局超时共同限制。
+pub struct LatencyProbe<'a> {
+    agent: Agent,
+    url: &'a str,
+    via_proxy: bool,
+    cancelled: AtomicBool,
+}
+
+impl LatencyProbe<'_> {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.agent.clone().shutdown();
+    }
+
+    /// 以完整响应头到达计时，不下载正文；HTTP 状态码不视为网络错误。
+    pub fn head(&self) -> Result<(u16, Duration), ProbeFailure> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(ProbeFailure::cancelled());
+        }
+        let started = Instant::now();
+        let response = self.agent.head(self.url).call();
+        let elapsed = started.elapsed();
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(ProbeFailure::cancelled());
+        }
+        response
+            .map(|response| (response.status().as_u16(), elapsed))
+            .map_err(|error| ProbeFailure {
+                kind: probe_failure_kind(&error, self.via_proxy),
+                detail: failure_reason(&error),
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeFailureKind {
+    Cancelled,
+    Timeout,
+    ProxyConnection,
+    Connection,
+    Certificate,
+    Other,
+}
+
+impl ProbeFailureKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cancelled => "已取消",
+            Self::Timeout => "超时",
+            Self::ProxyConnection => "代理连接失败",
+            Self::Connection => "连接失败",
+            Self::Certificate => "证书错误",
+            Self::Other => "其他错误",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ProbeFailure {
+    pub kind: ProbeFailureKind,
+    /// 仅由结构化错误生成，不含请求、响应或代理配置原文。
+    pub detail: String,
+}
+
+impl ProbeFailure {
+    fn cancelled() -> Self {
+        Self {
+            kind: ProbeFailureKind::Cancelled,
+            detail: "已关闭测速连接".into(),
+        }
+    }
+}
+
+fn probe_failure_kind(error: &Error, via_proxy: bool) -> ProbeFailureKind {
+    let certificate = |error: &rustls::Error| {
+        matches!(
+            error,
+            rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+        )
+    };
+    match error {
+        Error::Timeout(_) => ProbeFailureKind::Timeout,
+        Error::Io(io) if matches!(io.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            ProbeFailureKind::Timeout
+        }
+        Error::Rustls(error) if certificate(error) => ProbeFailureKind::Certificate,
+        Error::Io(io)
+            if io
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<rustls::Error>())
+                .is_some_and(certificate) =>
+        {
+            ProbeFailureKind::Certificate
+        }
+        Error::ConnectProxyFailed(_) => ProbeFailureKind::ProxyConnection,
+        Error::HostNotFound | Error::ConnectionFailed if via_proxy => {
+            ProbeFailureKind::ProxyConnection
+        }
+        Error::HostNotFound | Error::ConnectionFailed => ProbeFailureKind::Connection,
+        Error::Io(io)
+            if matches!(
+                io.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+            ) =>
+        {
+            ProbeFailureKind::Connection
+        }
+        Error::Other(inner) => {
+            inner
+                .downcast_ref::<ConnectionFailure>()
+                .map_or(ProbeFailureKind::Other, |failure| match probe_failure_kind(
+                    &failure.cause,
+                    via_proxy,
+                ) {
+                    ProbeFailureKind::Other => match failure.stage {
+                        SetupStage::Socket => ProbeFailureKind::Connection,
+                        SetupStage::Tunnel => ProbeFailureKind::ProxyConnection,
+                        SetupStage::Tls => ProbeFailureKind::Other,
+                    },
+                    kind => kind,
+                })
+        }
+        _ => ProbeFailureKind::Other,
+    }
+}
+
+fn agent(config: ureq::config::Config, retry_proxy_tunnel: bool) -> Agent {
     // 仅标识 TLS 之前的连接失败。握手阶段的 I/O 故障不得触发直连回退。
     let connection =
         ().chain(SocksConnector::default())
             .chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default());
-    let connector = ConnectionStage(connection).chain(HandshakeStage(RustlsConnector::default()));
+    let connector = ConnectionStage {
+        inner: connection,
+        retry_proxy_tunnel,
+    }
+    .chain(HandshakeStage(RustlsConnector::default()));
     #[cfg(feature = "realtest")]
     let resolver = ObservedResolver(DefaultResolver::default());
     #[cfg(not(feature = "realtest"))]
@@ -212,7 +378,10 @@ impl ureq::unversioned::resolver::Resolver for ObservedResolver {
 }
 
 #[derive(Debug)]
-struct ConnectionStage<C>(C);
+struct ConnectionStage<C> {
+    inner: C,
+    retry_proxy_tunnel: bool,
+}
 
 #[derive(Debug)]
 struct ConnectionFailure {
@@ -292,25 +461,29 @@ impl<C: Connector> Connector for ConnectionStage<C> {
     ) -> Result<Option<Self::Out>, Error> {
         let started = std::time::Instant::now();
         let via_proxy = details.config.proxy().is_some();
-        let mut result = self.0.connect(details, chained);
-        if let Err(Error::ConnectProxyFailed(reason)) = &result {
-            if let Some(status @ 502..=504) = connect_status(reason) {
-                // CONNECT 尚未建隧道，未发送业务请求。复用原 details，ureq 以
-                // details.now 为起点扣除已耗时间，不能重置连接超时或递归重试。
-                tracing::warn!(
-                    event = "proxy_connect_retry",
-                    status,
-                    connect_attempt = 2,
-                    "代理网关暂时不可用，在剩余连接时间内重新建立一次隧道"
-                );
-                result = self.0.connect(details, None);
-                tracing::info!(
-                    event = "proxy_connect_retry_completed",
-                    connect_attempt = 2,
-                    connected = result.is_ok(),
-                    "代理重连结束"
-                );
+        let mut result = self.inner.connect(details, chained);
+        let retry_status = match &result {
+            Err(Error::ConnectProxyFailed(reason)) if self.retry_proxy_tunnel => {
+                connect_status(reason).filter(|status| (502..=504).contains(status))
             }
+            _ => None,
+        };
+        if let Some(status) = retry_status {
+            // CONNECT 尚未建隧道，未发送业务请求。复用原 details，ureq 以
+            // details.now 为起点扣除已耗时间，不能重置连接超时或递归重试。
+            tracing::warn!(
+                event = "proxy_connect_retry",
+                status,
+                connect_attempt = 2,
+                "代理网关暂时不可用，在剩余连接时间内重新建立一次隧道"
+            );
+            result = self.inner.connect(details, None);
+            tracing::info!(
+                event = "proxy_connect_retry_completed",
+                connect_attempt = 2,
+                connected = result.is_ok(),
+                "代理重连结束"
+            );
         }
         if let Err(Error::ConnectProxyFailed(reason)) = &result {
             tracing::warn!(
@@ -327,7 +500,9 @@ impl<C: Connector> Connector for ConnectionStage<C> {
         tracing::debug!(event = "download_connection_finished", stage = ?stage, success = result.is_ok(),
             elapsed_ms = crate::logging::elapsed_ms(started), "网络连接阶段结束");
         result.map_err(|error| {
-            if matches!(error, Error::Io(_) | Error::Timeout(_)) {
+            if matches!(error, Error::Io(_) | Error::Timeout(_))
+                || (!self.retry_proxy_tunnel && via_proxy && matches!(error, Error::Protocol(_)))
+            {
                 Error::Other(Box::new(ConnectionFailure {
                     stage,
                     cause: error,
@@ -439,4 +614,63 @@ fn tls_reason(error: &rustls::Error) -> String {
         _ => "TLS 握手失败",
     };
     format!("HTTPS 证书或握手验证失败（{cause}）")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{self, BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    // PM-07：本地代理返回 502 时，测速在第一次 CONNECT 结束，不消耗重连预算。
+    #[test]
+    fn proxy_latency_stops_after_first_connect_refusal() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let endpoint = format!("https={}", listener.local_addr()?);
+        let proxy =
+            crate::system_proxy::SystemProxy::from_registry_values(1, Some(&endpoint), None);
+        let download = Download::new("https://example.invalid/", &proxy);
+        assert!(download.endpoint().is_some());
+        let budget = Duration::from_secs(2);
+        let fixture = thread::spawn(move || -> io::Result<TcpListener> {
+            let deadline = Instant::now() + budget;
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    result => break result?,
+                }
+            };
+            stream.set_read_timeout(Some(budget))?;
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            while request.read_line(&mut line)? != 0 && line != "\r\n" {
+                line.clear();
+            }
+            stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")?;
+            Ok(listener)
+        });
+        let Ok(probe) = download.latency_probe(budget, "JchTools-Test") else {
+            panic!("本地测速客户端配置失败");
+        };
+        let result = probe.head();
+        let Ok(listener) = fixture.join() else {
+            panic!("本地代理夹具异常退出");
+        };
+        let listener = listener?;
+        let Err(failure) = result else {
+            panic!("CONNECT 拒绝不能视为收到目标响应");
+        };
+        assert_eq!(failure.kind, ProbeFailureKind::ProxyConnection);
+        assert!(failure.detail.contains("502"));
+        assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
+        Ok(())
+    }
 }

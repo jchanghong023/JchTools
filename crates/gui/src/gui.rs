@@ -72,6 +72,8 @@ mod md_git;
 mod meeting;
 mod plan;
 #[cfg(windows)]
+mod proxy_management;
+#[cfg(windows)]
 mod red_zone_clipboard;
 mod rules;
 mod run;
@@ -202,6 +204,8 @@ enum Tool {
     WeLinkForwarding,
     #[cfg(windows)]
     RedZoneClipboard,
+    #[cfg(windows)]
+    ProxyManagement,
 }
 
 impl Tool {
@@ -222,6 +226,8 @@ impl Tool {
             | Tool::WeLinkForwarding => &[],
             #[cfg(windows)]
             Tool::RedZoneClipboard => &[],
+            #[cfg(windows)]
+            Tool::ProxyManagement => &[],
         }
     }
     fn from_id(id: &str) -> Option<Self> {
@@ -240,6 +246,8 @@ impl Tool {
             "welink-forwarding" => Some(Tool::WeLinkForwarding),
             #[cfg(windows)]
             "red-zone-clipboard" => Some(Tool::RedZoneClipboard),
+            #[cfg(windows)]
+            "proxy-management" => Some(Tool::ProxyManagement),
             _ => None,
         }
     }

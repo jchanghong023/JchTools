@@ -6,6 +6,7 @@ pub mod download_http;
 pub mod logging;
 pub mod perf;
 pub mod process_identity;
+pub mod proxy_config;
 #[cfg(windows)]
 pub mod process_job;
 #[cfg(feature = "realtest")]

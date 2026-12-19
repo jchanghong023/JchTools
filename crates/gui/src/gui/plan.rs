@@ -261,6 +261,8 @@ pub(super) fn invalid_number_error(state: &State, tool: Tool) -> Option<String> 
         | Tool::WeLinkForwarding => return None,
         #[cfg(windows)]
         Tool::RedZoneClipboard => return None,
+        #[cfg(windows)]
+        Tool::ProxyManagement => return None,
     };
     if state.invalid_rule_inputs.is_empty() {
         return None;

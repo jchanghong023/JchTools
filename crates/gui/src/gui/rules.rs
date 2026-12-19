@@ -294,6 +294,8 @@ pub(super) fn changed(
                 | Tool::WeLinkForwarding => Ok(()),
                 #[cfg(windows)]
                 Tool::RedZoneClipboard => Ok(()),
+                #[cfg(windows)]
+                Tool::ProxyManagement => Ok(()),
             };
             let validation = invalid_number_error(&state, tool)
                 .map_or(validation, |error| Err(anyhow::anyhow!(error)));

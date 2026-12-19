@@ -23,6 +23,7 @@ import { SystemPressurePage } from "./pages/system-pressure.slint";
 import { WeLinkForwardingPage, WeLinkForwardingView, WeLinkKeyView } from "./pages/welink-forwarding.slint";
 export { WeLinkForwardingView, WeLinkKeyView } from "./pages/welink-forwarding.slint";
 import { RedZoneClipboardPage, RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
+import { ProxyManagementPage } from "./pages/proxy-management.slint";
 export { RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 export { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
@@ -240,6 +241,59 @@ export component AppWindow inherits Window {
     callback red-clipboard-visibility-changed();
     callback red-clipboard-start();
     callback red-clipboard-stop();
+    // PM-01～PM-08：代理管理页状态（明文显示配置，凭据不入日志）。
+    in-out property <bool> proxy-pending: false;
+    in-out property <bool> proxy-testing: false;
+    in-out property <bool> proxy-git-found: false;
+    in-out property <bool> proxy-git-system-available: false;
+    in-out property <bool> proxy-sync-available: false;
+    in-out property <bool> proxy-sync-confirm-available: false;
+    in-out property <string> proxy-conclusion: "正在读取代理配置…";
+    in-out property <string> proxy-error;
+    in-out property <string> proxy-system-state;
+    in-out property <string> proxy-system-http;
+    in-out property <string> proxy-system-https;
+    in-out property <string> proxy-system-socks;
+    in-out property <string> proxy-system-bypass;
+    in-out property <string> proxy-process-note;
+    in-out property <string> proxy-sync-confirm-text;
+    in-out property <string> proxy-git-http-effective;
+    in-out property <string> proxy-git-note;
+    in-out property <string> proxy-repo-result;
+    in-out property <string> proxy-env-http-value;
+    in-out property <string> proxy-env-http-source;
+    in-out property <string> proxy-env-http-status;
+    in-out property <bool> proxy-env-http-bad: false;
+    in-out property <string> proxy-env-https-value;
+    in-out property <string> proxy-env-https-source;
+    in-out property <string> proxy-env-https-status;
+    in-out property <bool> proxy-env-https-bad: false;
+    in-out property <string> proxy-env-all-value;
+    in-out property <string> proxy-env-all-source;
+    in-out property <string> proxy-env-all-status;
+    in-out property <bool> proxy-env-all-bad: false;
+    in-out property <string> proxy-env-noproxy-value;
+    in-out property <string> proxy-env-noproxy-source;
+    in-out property <string> proxy-env-noproxy-status;
+    in-out property <bool> proxy-env-noproxy-bad: false;
+    in-out property <string> proxy-test-google-system: "未测试";
+    in-out property <string> proxy-test-google-cli: "未测试";
+    in-out property <string> proxy-test-github-system: "未测试";
+    in-out property <string> proxy-test-github-cli: "未测试";
+    in-out property <string> proxy-test-baidu-system: "未测试";
+    in-out property <string> proxy-test-baidu-cli: "未测试";
+    in-out property <string> proxy-git-http-input;
+    in-out property <string> proxy-repo-path;
+    callback proxy-visibility-changed();
+    callback proxy-refresh();
+    callback proxy-sync-open();
+    callback proxy-sync-confirm();
+    callback proxy-sync-cancel();
+    callback proxy-git-save();
+    callback proxy-git-apply-system();
+    callback proxy-repo-check();
+    callback proxy-test-start();
+    callback proxy-test-cancel();
     in-out property <[ScheduledTaskRow]> scheduled-rows;
     in-out property <[ScheduledRunRow]> scheduled-runs;
     in-out property <string> scheduled-selected;
@@ -375,6 +429,7 @@ export component AppWindow inherits Window {
         root.pressure-visible-changed(root.screen == 10);
         root.welink-visibility-changed();
         root.red-clipboard-visibility-changed();
+        root.proxy-visibility-changed();
         root.update-visible-changed(root.screen == 1);
         root.pump-state-changed();
     }
@@ -384,7 +439,7 @@ export component AppWindow inherits Window {
     function screen-title() -> string {
         return root.screen == 0 ? "目录整理" : root.screen == 2 ? "递归解压"
             : root.screen == 3 ? "MD 整理" : root.screen == 4 ? "Git 工具" : root.screen == 5 ? "转 Markdown" : root.screen == 6 ? "截图 OCR" : root.screen == 7 ? "设置" : root.screen == 8 ? "CodeAgent" : root.screen == 9 ? "定时任务" : root.screen == 10 ? "系统压力记录" : root.screen == 11 ? "会议预约" : root.screen == 12 ? "跨机剪贴板" : root.screen == 13 ? "WeLink 黄区转发"
-            : root.screen == 14 ? "红区粘贴板" : "关于";
+            : root.screen == 14 ? "红区粘贴板" : root.screen == 15 ? "代理管理" : "关于";
     }
     // 侧栏图标按工具 id 映射（registry 中注册的 id）
     function tool-icon(id: string) -> int {
@@ -401,6 +456,7 @@ export component AppWindow inherits Window {
         if (id == "system-pressure") { return 15; }
         if (id == "welink-forwarding") { return 17; }
         if (id == "red-zone-clipboard") { return 16; }
+        if (id == "proxy-management") { return 18; }
         return 0;
     }
 
@@ -848,6 +904,59 @@ if root.screen == 4: GitPage {
                     command-error: root.red-clipboard-command-error;
                     start-listening => root.red-clipboard-start();
                     stop-listening => root.red-clipboard-stop();
+                }
+                if root.screen == 15: ProxyManagementPage {
+                    proxy-pending: root.proxy-pending;
+                    proxy-testing: root.proxy-testing;
+                    proxy-git-found: root.proxy-git-found;
+                    proxy-git-system-available: root.proxy-git-system-available;
+                    proxy-sync-available: root.proxy-sync-available;
+                    proxy-sync-confirm-available: root.proxy-sync-confirm-available;
+                    proxy-conclusion: root.proxy-conclusion;
+                    proxy-error: root.proxy-error;
+                    proxy-system-state: root.proxy-system-state;
+                    proxy-system-http: root.proxy-system-http;
+                    proxy-system-https: root.proxy-system-https;
+                    proxy-system-socks: root.proxy-system-socks;
+                    proxy-system-bypass: root.proxy-system-bypass;
+                    proxy-process-note: root.proxy-process-note;
+                    proxy-sync-confirm-text: root.proxy-sync-confirm-text;
+                    proxy-git-http-effective: root.proxy-git-http-effective;
+                    proxy-git-note: root.proxy-git-note;
+                    proxy-repo-result: root.proxy-repo-result;
+                    proxy-env-http-value: root.proxy-env-http-value;
+                    proxy-env-http-source: root.proxy-env-http-source;
+                    proxy-env-http-status: root.proxy-env-http-status;
+                    proxy-env-http-bad: root.proxy-env-http-bad;
+                    proxy-env-https-value: root.proxy-env-https-value;
+                    proxy-env-https-source: root.proxy-env-https-source;
+                    proxy-env-https-status: root.proxy-env-https-status;
+                    proxy-env-https-bad: root.proxy-env-https-bad;
+                    proxy-env-all-value: root.proxy-env-all-value;
+                    proxy-env-all-source: root.proxy-env-all-source;
+                    proxy-env-all-status: root.proxy-env-all-status;
+                    proxy-env-all-bad: root.proxy-env-all-bad;
+                    proxy-env-noproxy-value: root.proxy-env-noproxy-value;
+                    proxy-env-noproxy-source: root.proxy-env-noproxy-source;
+                    proxy-env-noproxy-status: root.proxy-env-noproxy-status;
+                    proxy-env-noproxy-bad: root.proxy-env-noproxy-bad;
+                    proxy-test-google-system: root.proxy-test-google-system;
+                    proxy-test-google-cli: root.proxy-test-google-cli;
+                    proxy-test-github-system: root.proxy-test-github-system;
+                    proxy-test-github-cli: root.proxy-test-github-cli;
+                    proxy-test-baidu-system: root.proxy-test-baidu-system;
+                    proxy-test-baidu-cli: root.proxy-test-baidu-cli;
+                    proxy-git-http-input <=> root.proxy-git-http-input;
+                    proxy-repo-path <=> root.proxy-repo-path;
+                    proxy-refresh => root.proxy-refresh();
+                    proxy-sync-open => root.proxy-sync-open();
+                    proxy-sync-confirm => root.proxy-sync-confirm();
+                    proxy-sync-cancel => root.proxy-sync-cancel();
+                    proxy-git-save => root.proxy-git-save();
+                    proxy-git-apply-system => root.proxy-git-apply-system();
+                    proxy-repo-check => root.proxy-repo-check();
+                    proxy-test-start => root.proxy-test-start();
+                    proxy-test-cancel => root.proxy-test-cancel();
                 }
                 if root.screen == 1: AboutPage {
                     confirm-kind: root.confirm-kind;

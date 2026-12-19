@@ -36,6 +36,8 @@ fn apply_tool_switch(
             Tool::WeLinkForwarding => super::welink_forwarding::SCREEN,
             #[cfg(windows)]
             Tool::RedZoneClipboard => super::red_zone_clipboard::SCREEN,
+            #[cfg(windows)]
+            Tool::ProxyManagement => super::proxy_management::SCREEN,
         };
         ui.set_screen(screen);
         ui.set_active_tool_id(id.clone());

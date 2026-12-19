@@ -136,6 +136,8 @@ pub(super) fn start_task(
         | Tool::WeLinkForwarding => Ok(()),
         #[cfg(windows)]
         Tool::RedZoneClipboard => Ok(()),
+        #[cfg(windows)]
+        Tool::ProxyManagement => Ok(()),
     };
     if let Err(error) = validation {
         ui.set_error_text(format!("{error:#}").into());

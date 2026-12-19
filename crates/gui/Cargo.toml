@@ -53,7 +53,7 @@ slint = { workspace = true, optional = true, features = ["unstable-winit-030"] }
 rfd = { workspace = true, optional = true }
 open = { workspace = true, optional = true }
 jchtools-ui = { workspace = true }
-jchtools-foundation = { workspace = true }
+jchtools-foundation = { workspace = true, features = ["download-http"] }
 jchtools-file-core = { workspace = true }
 jchtools-assets = { workspace = true }
 jchtools-xberg = { workspace = true }
