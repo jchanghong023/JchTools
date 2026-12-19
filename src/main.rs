@@ -34,10 +34,25 @@ fn main() {
     #[cfg(feature = "perf-tracing")]
     let startup_started = std::time::Instant::now();
     let mode = std::env::args_os().nth(1);
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--update-activation"))
-        && !jchtools_assets::app_update::accept_activation(std::env::args_os().skip(2))
-    {
-        return;
+    #[cfg(not(feature = "test-hooks"))]
+    if matches!(
+        mode.as_deref().and_then(std::ffi::OsStr::to_str),
+        Some(
+            "--xberg-broker"
+                | "--meeting-booking-service"
+                | "--scheduled-tasks-service"
+                | "--codeagent-service"
+                | "--system-pressure-service"
+        )
+    ) && !matches!(
+        std::env::args_os()
+            .nth(2)
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str),
+        Some("--stop" | "--stop-if-idle")
+    ) {
+        // 安装器仍可向旧版本发维护停止命令，但本版不再提供独立后台启动入口。
+        std::process::exit(2);
     }
     // 生产构建与隔离构建可能共用输出路径。隔离调用误启动生产程序时，
     // 必须在初始化日志、访问用户数据、启动预置任务之前拒绝，而不是回退到真实账户。
@@ -170,6 +185,7 @@ fn main() {
         );
         return;
     }
+    #[cfg(feature = "test-hooks")]
     if mode.as_deref() == Some(std::ffi::OsStr::new("--xberg-broker")) {
         run_background(jchtools_xberg::xberg_runtime::serve, |_| {
             tracing::error!(

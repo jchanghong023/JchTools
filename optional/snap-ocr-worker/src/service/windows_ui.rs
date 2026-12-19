@@ -1,11 +1,13 @@
 //! `Service` 的界面与窗口方法：结果窗暂存/恢复、进度窗、设置窗与状态刷新。
 
+use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use slint::ComponentHandle;
+use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
 
 use super::autostart::{autostart_value, AutostartValue};
 use super::{protocol::wide, selection_cancel_is_current};
@@ -302,6 +304,8 @@ impl Service {
         if let Some(exe) = self.settings.main_exe.as_ref().filter(|p| p.is_file()) {
             tracing::info!(event = "ocr_main_spawn_request", executable = %exe.display(), settings, "启动工具箱主程序");
             let mut command = std::process::Command::new(exe);
+            // 主窗口不是后台的工作子进程。由它启动的安装器也必须在后台退出后继续运行。
+            command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
             if settings {
                 command.arg("--settings");
             }

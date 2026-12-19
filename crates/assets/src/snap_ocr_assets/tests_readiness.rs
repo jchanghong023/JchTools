@@ -70,7 +70,19 @@ fn review_f40_pipe_name_uses_shared_token_identity_and_preserves_test_isolation(
     std::env::remove_var("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT");
     let identity = jchtools_foundation::process_identity::user_session_key()
         .expect("从当前进程令牌获取用户与登录会话身份");
-    let digest = sha256_bytes(identity.as_bytes());
+    let executable = std::env::current_exe().expect("读取测试程序路径");
+    let install = executable
+        .parent()
+        .expect("测试程序有安装目录")
+        .canonicalize()
+        .expect("读取规范化安装目录");
+    let scope = [
+        identity.as_bytes(),
+        &[0],
+        install.as_os_str().as_encoded_bytes(),
+    ]
+    .concat();
+    let digest = sha256_bytes(&scope);
     let expected = format!(r"\\.\pipe\jchtools-snap-ocr-{}", &digest[..16]);
     assert_eq!(super::pipe_name().expect("生产管道身份查询成功"), expected);
     assert_ne!(isolated, expected, "测试根不得触及生产用户会话管道");

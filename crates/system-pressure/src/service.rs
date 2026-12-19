@@ -121,12 +121,13 @@ impl PendingService {
     }
 }
 
-pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
+pub(crate) fn start(executable: Option<PathBuf>) -> Result<Snapshot> {
     use std::os::windows::process::CommandExt;
     let root = root()?;
     let _control = control_lock(&root)?;
     let mut pending = PendingService(None);
     let started = Instant::now();
+    let mut requested_hosted = false;
     if !active(&root)? {
         if app_exit::paused() {
             return Err("正在退出秒启工具箱，不能启动系统压力记录".into());
@@ -134,8 +135,9 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
         for name in [READY, ERROR, STOP] {
             remove_if_present(&root.join(name))?;
         }
-        tracing::info!(event="system_pressure_spawn_started", executable=%executable.display(), argument="--system-pressure-service", timeout_ms=20000, "启动系统压力后台");
-        let child = Command::new(&executable)
+        if let Some(executable) = executable {
+            tracing::info!(event="system_pressure_spawn_started", executable=%executable.display(), argument="--system-pressure-service", timeout_ms=20000, "启动系统压力后台");
+            let child = Command::new(&executable)
             .arg("--system-pressure-service")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -143,22 +145,26 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
             .creation_flags(0x0800_0000)
             .spawn()
             .map_err(|error| {
-                tracing::error!(event="system_pressure_spawn_failed", error_type=?error.kind(), error_code=?error.raw_os_error(), executable=%executable.display(), elapsed_ms=started.elapsed().as_millis() as u64, "启动系统压力后台失败");
+                tracing::error!(event="system_pressure_spawn_failed", error_type=?error.kind(), error_code=?error.raw_os_error(), executable=%executable.display(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "启动系统压力后台失败");
                 format!("无法启动系统压力后台：{error}")
             })?;
-        tracing::debug!(
-            event = "system_pressure_spawned",
-            peer_pid = child.id(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "系统压力后台进程已创建"
-        );
-        pending.0 = Some(child);
+            tracing::debug!(
+                event = "system_pressure_spawned",
+                peer_pid = child.id(),
+                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+                "系统压力后台进程已创建"
+            );
+            pending.0 = Some(child);
+        } else {
+            app_exit::ControlEndpoint::Background.activate("system-pressure")?;
+            requested_hosted = true;
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let current = snapshot(&root)?;
         if current.running {
-            tracing::info!(event="system_pressure_service_ready", root=%root.display(), elapsed_ms=started.elapsed().as_millis() as u64, "系统压力后台已就绪");
+            tracing::info!(event="system_pressure_service_ready", root=%root.display(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "系统压力后台已就绪");
             pending.confirmed();
             return Ok(current);
         }
@@ -167,16 +173,17 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
             Some(child) => {
                 let pid = child.id();
                 let status = child.try_wait().map_err(|error| {
-                    tracing::error!(event="system_pressure_wait_failed", peer_pid=pid, error_kind=?error.kind(), error_code=?error.raw_os_error(), elapsed_ms=started.elapsed().as_millis() as u64, "查询后台启动结果失败");
+                    tracing::error!(event="system_pressure_wait_failed", peer_pid=pid, error_kind=?error.kind(), error_code=?error.raw_os_error(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "查询后台启动结果失败");
                     format!("无法查询系统压力后台启动结果：{error}")
                 })?;
                 if let Some(status) = status {
-                    tracing::error!(event="system_pressure_child_exited", peer_pid=pid, exit_code=?status.code(), success=status.success(), elapsed_ms=started.elapsed().as_millis() as u64, "后台就绪前退出");
+                    tracing::error!(event="system_pressure_child_exited", peer_pid=pid, exit_code=?status.code(), success=status.success(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "后台就绪前退出");
                     true
                 } else {
                     false
                 }
             }
+            None if requested_hosted => current.error.is_some() && !active(&root)?,
             None => !active(&root)?,
         };
         if exited {
@@ -193,7 +200,7 @@ pub(crate) fn start(executable: PathBuf) -> Result<Snapshot> {
             tracing::error!(
                 event = "system_pressure_service_start_failed",
                 reason = "timeout",
-                elapsed_ms = started.elapsed().as_millis() as u64,
+                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
                 "等待后台就绪超时"
             );
             return Err("等待系统压力后台初始化超时".into());
@@ -225,7 +232,7 @@ pub(crate) fn serve() -> Result<()> {
     remove_if_present(&root.join(ERROR))?;
     let stopping = Arc::new(AtomicBool::new(false));
     let exit_stopping = Arc::clone(&stopping);
-    app_exit::listen(move |phase| Ok(exit_request(phase, &exit_stopping)))?;
+    let _lifetime = app_exit::listen_module(move |phase| Ok(exit_request(phase, &exit_stopping)))?;
     let result = record(&root, &output_path(), &stopping);
     // 先撤销就绪，再发布错误；持锁到停止采样、所有输出写入和状态清理完成。
     let cleanup = remove_if_present(&root.join(READY));
@@ -337,6 +344,7 @@ pub(crate) fn stop() -> Result<Snapshot> {
     let process = read_if_present(&root.join(READY))?
         .and_then(|text| text.parse::<u32>().ok())
         .filter(|pid| *pid != 0)
+        .filter(|pid| !app_exit::ControlEndpoint::Background.owns_pid(*pid))
         .and_then(|pid| {
             // SAFETY: 就绪状态来自持有单实例锁的后台；只申请同步等待权限，不终止进程。
             let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };

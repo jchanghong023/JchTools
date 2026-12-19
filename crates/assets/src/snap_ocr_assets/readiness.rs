@@ -31,7 +31,7 @@ pub fn asset_root() -> PathBuf {
 }
 
 /// 截图服务命名管道名：`\\.\pipe\jchtools-snap-ocr-<hash>`，hash 为当前进程
-/// TokenUser SID 与 TokenSessionId 共同身份 UTF-8 字节 SHA-256 的前 16 个小写字符。
+/// TokenUser SID、TokenSessionId 和实际安装目录 SHA-256 的前 16 个小写字符。
 /// 身份查询失败时拒绝连接；测试资产根覆盖仍派生测试专用名。
 pub fn pipe_name() -> Result<String, String> {
     // C'-1：同一覆盖变量驱动管道名隔离——无头 GUI 测试的监督线程只会 ping
@@ -48,7 +48,17 @@ pub fn pipe_name() -> Result<String, String> {
         return Ok(format!(r"\\.\pipe\jchtools-snap-ocr-test-{hash}"));
     }
     let identity = jchtools_foundation::process_identity::user_session_key()?;
-    let digest = Sha256::digest(identity.as_bytes());
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let install = executable
+        .parent()
+        .ok_or("无法确定后台安装目录")?
+        .canonicalize()
+        .map_err(|error| format!("无法核实后台安装目录：{error}"))?;
+    let mut digest = Sha256::new();
+    digest.update(identity.as_bytes());
+    digest.update([0]);
+    digest.update(install.as_os_str().as_encoded_bytes());
+    let digest = digest.finalize();
     let mut hash = String::with_capacity(16);
     for byte in digest.iter().take(8) {
         // 两位十六进制，无格式化失败路径。
@@ -68,9 +78,8 @@ fn bundled_worker() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute() && p.is_file());
     }
-    let path = std::env::current_exe()
+    let path = jchtools_foundation::xberg_settings::application_directory()
         .ok()?
-        .parent()?
         .join(WORKER_EXE_NAME);
     path.is_file().then_some(path)
 }

@@ -1,88 +1,29 @@
-use super::{convert, count, ClipBridge, Input, Item, LIMIT};
+use super::{count, ClipBridge, Input, Item, LIMIT};
+use jchtools_cross_clipboard::clipboard_png;
 use jchtools_ui::ClipPart;
 use slint::{ModelRc, VecModel};
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::sync::Arc;
 
 pub(super) const EDIT_LIMIT: usize = 10 * 1024;
 
-impl Item {
-    pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Text(s) => s.len(),
-            Self::Image(b) | Self::File(_, b) => b.len(),
-        }
-    }
-
-    pub(super) fn valid_name(name: &str) -> bool {
-        let stem = name
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .trim_end()
-            .to_ascii_uppercase();
-        !name.is_empty()
-            && name.len() <= 1024
-            && !name.ends_with([' ', '.'])
-            && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-            && !name.chars().any(char::is_control)
-            && !matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            )
-            && !["COM", "LPT"].iter().any(|p| {
-                stem.strip_prefix(p)
-                    .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
-            })
-    }
-
-    fn file(path: &Path, remaining: usize) -> Result<Self, String> {
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or("文件名无效")?;
-        if !Self::valid_name(name) {
-            return Err(format!("{name}：文件名无效"));
-        }
-        let failed = |_| format!("{name}：无法读取文件");
-        let meta = path.symlink_metadata().map_err(failed)?;
-        if !meta.is_file() {
-            return Err(format!("{name}：请选普通文件"));
-        }
-        let oversized = || format!("{name}：原件合计超过 1 MB，请缩减后再添加");
-        if meta.len() > remaining as u64 {
-            return Err(oversized());
-        }
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        File::open(path)
-            .map_err(failed)?
-            .take(remaining as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(failed)?;
-        if bytes.len() > remaining {
-            return Err(oversized());
-        }
-        Ok(Self::File(name.to_owned(), bytes))
-    }
-
-    fn row(&self) -> ClipPart {
-        let (kind, preview, editable) = match self {
-            Self::Text(text) => (
-                "文字",
-                text.chars()
-                    .take(60)
-                    .collect::<String>()
-                    .replace(['\r', '\n', '\t'], " "),
-                text.len() <= EDIT_LIMIT,
-            ),
-            Self::File(name, _) => ("文件", name.clone(), false),
-            Self::Image(_) => ("图片", "剪贴板图片 · PNG".to_owned(), false),
-        };
-        ClipPart {
-            kind: kind.into(),
-            preview: preview.into(),
-            editable,
-            size: format!("{} B", self.len()).into(),
-        }
+fn row(item: &Item) -> ClipPart {
+    let (kind, preview, editable) = match item {
+        Item::Text(text) => (
+            "文字",
+            text.chars()
+                .take(60)
+                .collect::<String>()
+                .replace(['\r', '\n', '\t'], " "),
+            text.len() <= EDIT_LIMIT,
+        ),
+        Item::File(name, _) => ("文件", name.clone(), false),
+        Item::Image(_) => ("图片", "剪贴板图片 · PNG".to_owned(), false),
+    };
+    ClipPart {
+        kind: kind.into(),
+        preview: preview.into(),
+        editable,
+        size: format!("{} B", item.len()).into(),
     }
 }
 
@@ -96,7 +37,7 @@ impl Input {
         match input {
             Self::Paste => unreachable!(),
             Self::Text(s) => Ok(vec![Item::Text(s)]),
-            Self::Image(image) => Ok(vec![Item::Image(convert::clipboard_png(&image)?)]),
+            Self::Image(image) => Ok(vec![Item::Image(clipboard_png(&image)?)]),
             Self::Files(paths) => {
                 let mut left = LIMIT;
                 paths
@@ -130,7 +71,7 @@ impl Draft {
     fn refresh(&mut self, v: &ClipBridge<'_>) {
         self.bytes = self.parts.iter().map(|s| s.len()).sum();
         v.set_parts(ModelRc::new(VecModel::from(
-            self.parts.iter().map(|s| s.row()).collect::<Vec<_>>(),
+            self.parts.iter().map(|item| row(item)).collect::<Vec<_>>(),
         )));
     }
 

@@ -94,18 +94,7 @@ pub(super) fn discover_bundle(
     }
     // 仅当前用户真实 WindowsApps 中的独立 jchocr 可读取安装器登记。
     // 解析目录身份，不能让任意同名目录或目录链接扩大入口范围。
-    let is_command = executable
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("jchocr.exe"));
-    let is_windows_apps = is_command
-        && windows_apps.is_some_and(|directory| {
-            match (parent.canonicalize(), directory.canonicalize()) {
-                (Ok(actual), Ok(expected)) => actual == expected,
-                _ => false,
-            }
-        });
-    if !is_windows_apps {
+    if !windows_apps_cli(executable, parent, windows_apps) {
         return Ok(None);
     }
     if let Some(installed) = installed_directory()? {
@@ -115,6 +104,20 @@ pub(super) fn discover_bundle(
         }
     }
     Ok(None)
+}
+
+fn windows_apps_cli(executable: &Path, parent: &Path, windows_apps: Option<&Path>) -> bool {
+    let is_command = executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("jchocr.exe"));
+    is_command
+        && windows_apps.is_some_and(|directory| {
+            match (parent.canonicalize(), directory.canonicalize()) {
+                (Ok(actual), Ok(expected)) => actual == expected,
+                _ => false,
+            }
+        })
 }
 
 #[cfg(windows)]
@@ -211,6 +214,76 @@ fn installed_directory() -> Result<Option<PathBuf>, String> {
     }
     tracing::debug!(component = "xberg_settings", event = "settings_registry_directory_selected", path = %path.display(), "已读取安装目录");
     Ok(Some(path))
+}
+
+/// 解析本安装的控制范围。安装器把 jchocr 单独放在 WindowsApps，其他入口只用自身目录。
+pub fn application_directory() -> Result<PathBuf, String> {
+    let executable =
+        std::env::current_exe().map_err(|error| format!("定位当前程序失败：{error}"))?;
+    let windows_apps = directories_next::BaseDirs::new()
+        .map(|dirs| dirs.data_local_dir().join("Microsoft/WindowsApps"));
+    resolve_application_directory(&executable, windows_apps.as_deref(), installed_directory)
+}
+
+fn resolve_application_directory(
+    executable: &Path,
+    windows_apps: Option<&Path>,
+    registered: impl FnOnce() -> Result<Option<PathBuf>, String>,
+) -> Result<PathBuf, String> {
+    let parent = executable.parent().ok_or("无法定位当前程序所在目录")?;
+    let installed = if windows_apps_cli(executable, parent, windows_apps) {
+        Some(registered()?.ok_or("尚未登记秒启工具箱安装目录")?)
+    } else {
+        None
+    };
+    installed
+        .as_deref()
+        .unwrap_or(parent)
+        .canonicalize()
+        .map_err(|error| format!("无法核实秒启工具箱安装目录：{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // P-18：PATH 上的 jchocr 和真正随包后台使用同一安装控制范围；不扩大其他入口。
+    #[test]
+    fn windows_apps_cli_uses_the_registered_background_installation(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let windows_apps = root.path().join("WindowsApps");
+        let installed = root.path().join("active-version");
+        let other = root.path().join("other/WindowsApps");
+        for directory in [&windows_apps, &installed, &other] {
+            std::fs::create_dir_all(directory)?;
+        }
+
+        let path = resolve_application_directory(
+            &windows_apps.join("jchocr.exe"),
+            Some(&windows_apps),
+            || Ok(Some(installed.clone())),
+        )?;
+        assert_eq!(path, installed.canonicalize()?);
+        let path =
+            resolve_application_directory(&other.join("jchocr.exe"), Some(&windows_apps), || {
+                panic!("不能读取任意同名目录的安装登记")
+            })?;
+        assert_eq!(path, other.canonicalize()?);
+        let path = resolve_application_directory(
+            &windows_apps.join("JchTools.exe"),
+            Some(&windows_apps),
+            || panic!("只有独立 CLI 可使用此安装登记"),
+        )?;
+        assert_eq!(path, windows_apps.canonicalize()?);
+        assert!(resolve_application_directory(
+            &windows_apps.join("jchocr.exe"),
+            Some(&windows_apps),
+            || Ok(None)
+        )
+        .is_err());
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]

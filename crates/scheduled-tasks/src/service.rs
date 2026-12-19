@@ -4,6 +4,7 @@ use fs2::FileExt;
 use jchtools_foundation::app_exit::{self, Phase};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+#[cfg(any(not(windows), feature = "test-hooks"))]
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::mpsc;
@@ -72,57 +73,11 @@ fn remove_if_present(path: &Path) -> Result<()> {
         Err(_) => Err("无法清理定时任务后台状态".into()),
     }
 }
-#[cfg(windows)]
-fn protect_service_process() -> Result<()> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::{
-        JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        },
-        Threading::GetCurrentProcess,
-    };
-    static SERVICE_JOB: std::sync::OnceLock<OwnedHandle> = std::sync::OnceLock::new();
-    // 子进程自创建起继承服务 Job，覆盖暂停创建到加入执行 Job 的间隙。
-    // SAFETY: 两个空指针分别请求默认安全属性和匿名 Job。
-    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if handle.is_null() {
-        return Err("无法创建定时任务后台进程组".into());
-    }
-    // SAFETY: 新建成功的句柄由 OwnedHandle 独占关闭。
-    let job = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
-    // SAFETY: Job 配置结构是可零初始化的 Windows POD。
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let size =
-        u32::try_from(std::mem::size_of_val(&limits)).map_err(|_| "无法配置定时任务后台进程组")?;
-    // SAFETY: 句柄、配置结构和长度均对应 Job 扩展限制信息。
-    if unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle().cast(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limits).cast(),
-            size,
-        )
-    } == 0
-    {
-        return Err("无法配置定时任务后台进程组".into());
-    }
-    // SAFETY: GetCurrentProcess 无参数，返回始终有效的当前进程伪句柄。
-    let process = unsafe { GetCurrentProcess() };
-    // SAFETY: 当前进程伪句柄有效，Job 已配置为关闭时终止进程树。
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle().cast(), process) } == 0 {
-        return Err("无法加入定时任务后台进程组".into());
-    }
-    SERVICE_JOB
-        .set(job)
-        .map_err(|_| "定时任务后台进程组已登记")?;
-    Ok(())
-}
 
+#[cfg(any(not(windows), feature = "test-hooks"))]
 struct PendingService(Option<std::process::Child>);
 
+#[cfg(any(not(windows), feature = "test-hooks"))]
 impl Drop for PendingService {
     fn drop(&mut self) {
         if let Some(child) = self.0.as_mut() {
@@ -132,12 +87,14 @@ impl Drop for PendingService {
     }
 }
 
+#[cfg(any(not(windows), feature = "test-hooks"))]
 impl PendingService {
     fn confirmed(mut self) {
         drop(self.0.take());
     }
 }
 
+#[cfg(any(not(windows), feature = "test-hooks"))]
 pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
     let _control = control_lock()?;
     if !status()?.0 {
@@ -192,6 +149,25 @@ pub(crate) fn ensure_started(executable: PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn ensure_hosted() -> Result<()> {
+    let _control = control_lock()?;
+    if !status()?.0 {
+        let root = root()?;
+        remove_if_present(&root.join("scheduled-tasks-service.stop"))?;
+        remove_if_present(&root.join("scheduled-tasks-service.pid"))?;
+        app_exit::ControlEndpoint::Background.activate("scheduled-tasks")?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if matches!(status()?, (true, Some(_))) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err("等待定时任务后台启动超时".into())
+}
+
 pub(crate) struct Worker {
     handle: thread::JoinHandle<()>,
     #[cfg(windows)]
@@ -227,7 +203,7 @@ fn exit_listener(
     shutdown: &Arc<AtomicBool>,
 ) -> (
     PrepareRequests,
-    impl Fn(Phase) -> Result<Vec<String>> + Send + 'static,
+    impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
 ) {
     let (request, prepare) = mpsc::channel::<mpsc::Sender<Vec<String>>>();
     let shutdown = Arc::clone(shutdown);
@@ -267,7 +243,7 @@ pub(crate) fn serve() -> Result<()> {
         Err(_) => return Err("无法取得定时任务后台单实例锁".into()),
     }
     #[cfg(windows)]
-    protect_service_process().inspect_err(|_| {
+    jchtools_foundation::process_job::protect_child_tree().inspect_err(|_| {
         tracing::error!(
             event = "scheduled_service_failed",
             stage = "process_job",
@@ -284,10 +260,9 @@ pub(crate) fn serve() -> Result<()> {
     let refresh = crate::refresh::Refresh::new(&root);
     let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
-    let prepare = {
+    let (prepare, _lifetime) = {
         let (prepare, handle) = exit_listener(&shutdown);
-        app_exit::listen(handle)?;
-        prepare
+        (prepare, app_exit::listen_module(handle)?)
     };
     std::fs::write(
         root.join("scheduled-tasks-service.pid"),
@@ -295,8 +270,16 @@ pub(crate) fn serve() -> Result<()> {
     )
     .map_err(|_| "无法发布定时任务后台进程身份")?;
     // The internal mode returns directly to main; retain the lock until process exit.
-    static PROCESS_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-    PROCESS_LOCK.set(lock).map_err(|_| "定时任务后台锁已登记")?;
+    #[cfg(windows)]
+    let _lock = if app_exit::hosting_modules() {
+        Some(lock)
+    } else {
+        static PROCESS_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
+        PROCESS_LOCK.set(lock).map_err(|_| "定时任务后台锁已登记")?;
+        None
+    };
+    #[cfg(not(windows))]
+    let _lock = lock;
     tracing::info!(
         event = "scheduled_service_started",
         category = "start",
@@ -503,7 +486,17 @@ pub(crate) fn stop_service() -> Result<()> {
             Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
         };
         // SAFETY: the owned synchronization handle remains valid for the entire wait.
-        if unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 30_000) } != WAIT_OBJECT_0 {
+        if pid.is_some_and(|pid| app_exit::ControlEndpoint::Background.owns_pid(pid)) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while status()?.0 {
+                if Instant::now() >= deadline {
+                    return Err("等待定时任务模块退出超时".into());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        } else if unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 30_000) }
+            != WAIT_OBJECT_0
+        {
             return Err("等待定时任务后台退出超时".into());
         }
     }

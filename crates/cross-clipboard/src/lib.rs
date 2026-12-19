@@ -1,0 +1,200 @@
+//! CC-01～CC-04：共用接收、转换及 Git 传输，不依赖界面。
+//! 草稿由 GUI 持有，接收状态和正文只保存在后台内存。
+mod convert;
+#[cfg(windows)]
+mod receiver;
+#[cfg(test)]
+mod tests;
+mod transport;
+
+pub use convert::{clipboard_png, render};
+#[cfg(windows)]
+pub use receiver::{ReceiveLog, ReceiveStatus, Receiver};
+pub use transport::{check, send};
+
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::Read,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+pub const LIMIT: usize = 1024 * 1024;
+const INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub repository: String,
+    pub paused: bool,
+    // 不保存曾使用过的仓库地址，只按其摘要区分接收进度。
+    pub received: BTreeMap<String, String>,
+}
+
+impl Settings {
+    pub fn key(&self) -> String {
+        blake3::hash(self.repository.as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("剪贴板配置无效：{e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("无法读取剪贴板配置：{e}")),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+        std::fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(file.as_file_mut(), self)?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    Text(String),
+    Image(Vec<u8>),
+    File(String, Vec<u8>),
+}
+
+struct Delivery {
+    oid: String,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Item {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(s) => s.len(),
+            Self::Image(b) | Self::File(_, b) => b.len(),
+        }
+    }
+
+    pub fn valid_name(name: &str) -> bool {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        !name.is_empty()
+            && name.len() <= 1024
+            && !name.ends_with([' ', '.'])
+            && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+            && !name.chars().any(char::is_control)
+            && !matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            && !["COM", "LPT"].iter().any(|p| {
+                stem.strip_prefix(p)
+                    .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+            })
+    }
+
+    pub fn file(path: &Path, remaining: usize) -> Result<Self, String> {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("文件名无效")?;
+        if !Self::valid_name(name) {
+            return Err(format!("{name}：文件名无效"));
+        }
+        let failed = |_| format!("{name}：无法读取文件");
+        let meta = path.symlink_metadata().map_err(failed)?;
+        if !meta.is_file() {
+            return Err(format!("{name}：请选普通文件"));
+        }
+        let oversized = || format!("{name}：原件合计超过 1 MB，请缩减后再添加");
+        if meta.len() > remaining as u64 {
+            return Err(oversized());
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).map_err(|_| oversized())?);
+        File::open(path)
+            .map_err(failed)?
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        if bytes.len() > remaining {
+            return Err(oversized());
+        }
+        Ok(Self::File(name.to_owned(), bytes))
+    }
+}
+
+pub fn write_clipboard(
+    text: &str,
+    cancel: &AtomicBool,
+    closed: &Mutex<bool>,
+) -> Result<(), String> {
+    if text.is_empty() || text.contains('\0') {
+        return Err("没有可写入的文字或包含空字符，原剪贴板未改动".into());
+    }
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let closed = closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *closed || cancel.load(Ordering::Acquire) {
+            return Err("已取消接收".into());
+        }
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if !cancel.load(Ordering::Acquire) && clipboard.set_text(text).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err("剪贴板被占用，请稍后重试".into())
+}
+
+impl Item {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Settings {
+    pub fn save_configuration(&self, path: &Path) -> Result<(), String> {
+        let _lock = lock_configuration(path)?;
+        // 用户明确保存时仍能修复无法解析的旧配置；合法的接收进度以最新磁盘值为准。
+        let mut merged = Self::load(path).unwrap_or_else(|_| self.clone());
+        merged.repository.clone_from(&self.repository);
+        merged.paused = self.paused;
+        merged
+            .save(path)
+            .map_err(|error| format!("保存剪贴板配置失败：{error}"))
+    }
+}
+
+fn lock_configuration(path: &Path) -> Result<File, String> {
+    let parent = path.parent().ok_or("无法确定剪贴板配置目录")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .map_err(|error| error.to_string())?;
+    FileExt::lock_exclusive(&lock).map_err(|error| error.to_string())?;
+    Ok(lock)
+}

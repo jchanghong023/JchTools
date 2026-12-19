@@ -1,20 +1,22 @@
 //! CC：首帧后装配。界面只处理短文字和摘要，原件读取、Git、转换和剪贴板写入在后台。
-mod convert;
 mod draft;
 use draft::{Draft, EDIT_LIMIT};
 #[cfg(test)]
 mod tests;
-mod transport;
 #[cfg(windows)]
 mod tray;
 
 use arboard::Clipboard;
+#[cfg(test)]
+use jchtools_cross_clipboard as convert;
+use jchtools_cross_clipboard::{self as transport, write_clipboard, Item, Settings, LIMIT};
+#[cfg(windows)]
+use jchtools_cross_clipboard::{ReceiveLog, ReceiveStatus};
 use jchtools_ui::{AppWindow, ClipBridge, ClipLogRow};
-use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -24,52 +26,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIMIT: usize = 1024 * 1024;
-const INTERVAL: Duration = Duration::from_secs(5);
-
-#[derive(Default, Clone, Serialize, Deserialize)]
-struct Settings {
-    repository: String,
-    paused: bool,
-    // 不保存曾使用过的仓库地址，只按其摘要区分接收进度。
-    received: BTreeMap<String, String>,
-}
-
-impl Settings {
-    fn key(&self) -> String {
-        blake3::hash(self.repository.as_bytes())
-            .to_hex()
-            .to_string()
-    }
-
-    fn load(path: &Path) -> Result<Self, String> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("剪贴板配置无效：{e}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(format!("无法读取剪贴板配置：{e}")),
-        }
-    }
-
-    fn save(&self, path: &Path) -> std::io::Result<()> {
-        let directory = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-        std::fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(file.as_file_mut(), self)?;
-        file.persist(path)?;
-        Ok(())
-    }
-}
-
+#[derive(Clone)]
 struct Record {
+    at: i64,
+    #[cfg(windows)]
+    remote: Option<u64>,
     row: ClipLogRow,
     body: Option<Arc<String>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Item {
-    Text(String),
-    Image(Vec<u8>),
-    File(String, Vec<u8>),
 }
 
 struct Receipt {
@@ -117,40 +80,6 @@ impl Receipt {
     }
 }
 
-fn write_clipboard(text: &str, cancel: &AtomicBool, closed: &Mutex<bool>) -> Result<(), String> {
-    if text.is_empty() || text.contains('\0') {
-        return Err("没有可写入的文字或包含空字符，原剪贴板未改动".into());
-    }
-    for attempt in 0..4 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let closed = closed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *closed || cancel.load(Ordering::Acquire) {
-            return Err("已取消接收".into());
-        }
-        if let Ok(mut clipboard) = Clipboard::new() {
-            if !cancel.load(Ordering::Acquire) && clipboard.set_text(text).is_ok() {
-                return Ok(());
-            }
-        }
-    }
-    Err("剪贴板被占用，请稍后重试".into())
-}
-
-struct Delivery {
-    oid: String,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Drop for Delivery {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-}
-
 enum Input {
     Paste,
     Files(Vec<PathBuf>),
@@ -181,17 +110,24 @@ pub(super) struct Controller {
     path: Result<PathBuf, String>,
     settings: RefCell<Settings>,
     records: RefCell<VecDeque<Record>>,
+    #[cfg(windows)]
+    received: RefCell<Vec<Record>>,
+    #[cfg(windows)]
+    last_remote: RefCell<ReceiveStatus>,
     poll: Timer,
     drop_timer: Timer,
     dropped: RefCell<Vec<PathBuf>>,
     pending: RefCell<VecDeque<Input>>,
     draft: RefCell<Draft>,
     prepare_id: Cell<u64>,
-    delivery: RefCell<Option<Delivery>>,
     sending: Cell<bool>,
+    #[cfg(windows)]
     receiving: Cell<bool>,
+    #[cfg(windows)]
+    receiver_attached: Cell<bool>,
+    #[cfg(windows)]
+    receiver_generation: Cell<u64>,
     revision: Cell<u64>,
-    cancel: RefCell<Arc<AtomicBool>>,
     request: RefCell<Arc<AtomicBool>>,
     closed: Arc<Mutex<bool>>,
     workers: Cell<usize>,
@@ -199,7 +135,6 @@ pub(super) struct Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.cancel.get_mut().store(true, Ordering::Release);
         self.request.get_mut().store(true, Ordering::Release);
     }
 }
@@ -293,7 +228,8 @@ impl Controller {
         result: Result<Receipt, String>,
     ) {
         let v = ui.global::<ClipBridge<'_>>();
-        let time = chrono::Local::now().format("%H:%M:%S").to_string();
+        let now = chrono::Local::now();
+        let time = now.format("%H:%M:%S").to_string();
         let success = result.is_ok();
         let (title, summary, body, bytes) = match result {
             Ok(receipt) => {
@@ -340,11 +276,16 @@ impl Controller {
             elapsed: format!("{elapsed} ms").into(),
             can_copy: body.is_some(),
         };
-        records.push_front(Record { row, body });
+        records.push_front(Record {
+            at: now.timestamp_millis(),
+            #[cfg(windows)]
+            remote: None,
+            row,
+            body,
+        });
         records.truncate(10);
-        v.set_logs(ModelRc::new(VecModel::from(
-            records.iter().map(|r| r.row.clone()).collect::<Vec<_>>(),
-        )));
+        drop(records);
+        self.publish_logs(&v);
     }
 
     fn ready(&self, v: &ClipBridge<'_>) {
@@ -387,7 +328,7 @@ impl Controller {
             .path
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|path| next.save(path).map_err(|e| format!("保存配置失败：{e}")));
+            .and_then(|path| next.save_configuration(path));
         if let Err(e) = result {
             v.set_error(e.into());
             return;
@@ -399,7 +340,6 @@ impl Controller {
 
     fn restart(self: &Rc<Self>, ui: &AppWindow) {
         self.poll.stop();
-        self.delivery.take();
         let old = ui.global::<ClipBridge<'_>>().get_repository();
         if old.as_str() != self.settings.borrow().repository {
             self.request
@@ -408,145 +348,150 @@ impl Controller {
             self.sending.set(false);
             ui.global::<ClipBridge<'_>>().set_can_test(true);
         }
-        self.cancel
-            .replace(Arc::default())
-            .store(true, Ordering::Release);
-        self.receiving.set(false);
         let v = ui.global::<ClipBridge<'_>>();
         let settings = self.settings.borrow();
         v.set_repository(settings.repository.as_str().into());
         v.set_paused(settings.paused);
         self.ready(&v);
-        if settings.repository.is_empty() {
-            v.set_status("未配置仓库".into());
-            return;
-        }
-        if settings.paused {
-            v.set_status("已暂停自动接收".into());
-            return;
-        }
+        let status = if settings.repository.is_empty() {
+            "未配置仓库"
+        } else if settings.paused {
+            "已暂停自动接收"
+        } else {
+            "等待新内容"
+        };
+        v.set_status(status.into());
         drop(settings);
-        v.set_status("等待新内容".into());
-        let weak = Rc::downgrade(self);
-        self.poll.start(TimerMode::Repeated, INTERVAL, move || {
-            if let Some(this) = weak.upgrade() {
-                this.receive();
-            }
-        });
-        self.receive();
+        #[cfg(windows)]
+        self.observe_receiver();
     }
 
-    fn receive(self: &Rc<Self>) {
-        if super::exit_paused() || self.receiving.replace(true) {
+    fn entries(&self) -> Vec<Record> {
+        let mut records: Vec<_> = self.records.borrow().iter().cloned().collect();
+        #[cfg(windows)]
+        records.extend(self.received.borrow().iter().cloned());
+        records.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+        records.truncate(10);
+        records
+    }
+
+    fn publish_logs(&self, view: &ClipBridge<'_>) {
+        view.set_logs(ModelRc::new(VecModel::from(
+            self.entries()
+                .into_iter()
+                .map(|entry| entry.row)
+                .collect::<Vec<_>>(),
+        )));
+    }
+
+    #[cfg(windows)]
+    fn observe_receiver(self: &Rc<Self>) {
+        if cfg!(test) {
             return;
         }
-        let started = Instant::now();
-        let settings = self.settings.borrow();
-        let repo = settings.repository.clone();
-        let last = settings
-            .received
-            .get(&settings.key())
-            .cloned()
-            .unwrap_or_default();
-        let cancel = self.cancel.borrow().clone();
-        let token = cancel.clone();
-        let active = self
-            .delivery
-            .borrow()
-            .as_ref()
-            .map(|job| (job.oid.clone(), job.cancel.clone()));
+        self.receiver_attached.set(false);
+        self.receiver_generation
+            .set(self.receiver_generation.get().wrapping_add(1));
+        let weak = Rc::downgrade(self);
+        self.poll
+            .start(TimerMode::Repeated, Duration::from_secs(1), move || {
+                if let Some(this) = weak.upgrade() {
+                    let reload = !this.receiver_attached.get();
+                    if reload
+                        || this
+                            .ui
+                            .upgrade()
+                            .is_some_and(|ui| ui.get_active_tool_id() == "cross-clipboard")
+                    {
+                        this.poll_receiver(reload);
+                    }
+                }
+            });
+        self.poll_receiver(true);
+    }
+
+    #[cfg(windows)]
+    fn poll_receiver(self: &Rc<Self>, reload: bool) {
+        use jchtools_foundation::app_exit::ControlEndpoint::Background;
+        if super::exit_paused() || self.receiving.get() {
+            return;
+        }
+        self.receiving.set(true);
+        let generation = self.receiver_generation.get();
+        let existing = self.last_remote.borrow().entries.clone();
         self.background(
             move || {
-                if let Some((oid, stale)) = active {
-                    if transport::latest(&repo, &cancel)?.as_deref() == Some(&oid) {
-                        return Ok(None);
-                    }
-                    stale.store(true, Ordering::Release);
+                if reload {
+                    Background.activate("clipboard")?;
                 }
-                transport::receive(&repo, &last, &cancel)
+                let status: ReceiveStatus =
+                    serde_json::from_str(&Background.request("clipboard:status")?)
+                        .map_err(|error| error.to_string())?;
+                let rows = status
+                    .entries
+                    .iter()
+                    .filter(|id| !existing.contains(id))
+                    .filter_map(|id| {
+                        Background
+                            .request(&format!("clipboard:log:{id}"))
+                            .ok()
+                            .and_then(|row| serde_json::from_str::<ReceiveLog>(&row).ok())
+                    })
+                    .collect::<Vec<_>>();
+                Ok((status, rows))
             },
             move |this, ui, result| {
-                if token.load(Ordering::Acquire) {
+                this.receiving.set(false);
+                if generation != this.receiver_generation.get() {
+                    this.poll_receiver(true);
                     return;
                 }
-                this.receiving.set(false);
-                let mut current = this.delivery.borrow_mut();
-                if current
-                    .as_ref()
-                    .is_some_and(|d| d.cancel.load(Ordering::Acquire))
-                {
-                    current.take();
-                    ui.global::<ClipBridge<'_>>()
-                        .set_status("等待新内容".into());
-                }
-                drop(current);
-                match result {
-                    Ok(Some((oid, items))) => this.deliver(ui, started, oid, items),
-                    Err(e) => this.record(ui, "接收", started, Err(e)),
-                    Ok(None) => {
-                        let v = ui.global::<ClipBridge<'_>>();
-                        if v.get_error().starts_with("接收失败：") {
-                            v.set_error(SharedString::default());
+                let v = ui.global::<ClipBridge<'_>>();
+                let (status, rows) = match result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        if reload && !this.settings.borrow().repository.is_empty() {
+                            v.set_error(error.into());
                         }
-                    }
-                }
-            },
-        );
-    }
-
-    fn deliver(self: &Rc<Self>, ui: &AppWindow, started: Instant, oid: String, items: Vec<Item>) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let token = cancel.clone();
-        let closed = self.closed.clone();
-        self.delivery.replace(Some(Delivery {
-            oid: oid.clone(),
-            cancel: cancel.clone(),
-        }));
-        ui.global::<ClipBridge<'_>>()
-            .set_status(format!("正在后台处理 {} 项…", items.len()).into());
-        self.background(
-            move || {
-                let (text, errors) = convert::render(items, &cancel)?;
-                if text.is_empty() && !errors.is_empty() {
-                    return Err(errors.join("；"));
-                }
-                write_clipboard(&text, &cancel, &closed)?;
-                Ok((Receipt::text(text), errors))
-            },
-            move |this, ui, result| {
-                // 即使关闭已请求取消，仍保存此前已成功写入的当前内容的接收进度。
-                if token.load(Ordering::Acquire) {
-                    let current = this.delivery.borrow();
-                    if result.is_err()
-                        || !super::exit_stopping()
-                        || !current
-                            .as_ref()
-                            .is_some_and(|job| Arc::ptr_eq(&job.cancel, &token))
-                    {
-                        return;
-                    }
-                }
-                this.delivery.take();
-                let (receipt, errors) = match result {
-                    Ok(value) => value,
-                    Err(e) => {
-                        this.record(ui, "接收", started, Err(e));
                         return;
                     }
                 };
-                this.record(ui, "接收", started, Ok(receipt));
-                let v = ui.global::<ClipBridge<'_>>();
-                if !errors.is_empty() {
-                    v.set_error(errors.join("；").into());
+                if reload {
+                    this.receiver_attached.set(true);
                 }
-                let mut settings = this.settings.borrow_mut();
-                let key = settings.key();
-                settings.received.insert(key, oid);
-                if let Ok(path) = &this.path {
-                    if let Err(e) = settings.save(path) {
-                        v.set_error(format!("已复制，无法保存接收进度：{e}").into());
+                let mut known = this.received.borrow_mut();
+                known.retain(|entry| entry.remote.is_some_and(|id| status.entries.contains(&id)));
+                for row in rows {
+                    if known.iter().any(|entry| entry.remote == Some(row.id)) {
+                        continue;
                     }
+                    known.push(Record {
+                        at: row.at,
+                        remote: Some(row.id),
+                        body: None,
+                        row: ClipLogRow {
+                            time: row.time.into(),
+                            result: row.result.into(),
+                            summary: row.summary.into(),
+                            size: row.size.into(),
+                            elapsed: row.elapsed.into(),
+                            can_copy: row.can_copy,
+                        },
+                    });
                 }
+                let mut previous = this.last_remote.borrow_mut();
+                if status.status != previous.status && !status.status.is_empty() {
+                    v.set_status(status.status.as_str().into());
+                }
+                if status.error != previous.error
+                    && (!status.error.is_empty() || v.get_error().as_str() == previous.error)
+                {
+                    v.set_error(status.error.as_str().into());
+                }
+                *previous = status;
+                previous.entries = known.iter().filter_map(|entry| entry.remote).collect();
+                drop(known);
+                this.publish_logs(&v);
             },
         );
     }
@@ -601,21 +546,12 @@ impl Controller {
             .closed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.cancel.borrow().store(true, Ordering::Release);
         self.request.borrow().store(true, Ordering::Release);
-        if let Some(job) = self.delivery.borrow().as_ref() {
-            job.cancel.store(true, Ordering::Release);
-        }
         self.drop_timer.stop();
         self.poll.stop();
         self.dropped.borrow_mut().clear();
         self.pending.borrow_mut().clear();
         self.prepare_id.set(self.prepare_id.get().wrapping_add(1));
-    }
-
-    #[cfg(windows)]
-    pub(super) fn remove_tray(ui: &AppWindow) {
-        tray::remove(ui.window());
     }
 
     pub(super) fn drop_file(self: &Rc<Self>, path: &Path) {
@@ -716,17 +652,24 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
         path,
         settings: RefCell::new(settings),
         records: RefCell::default(),
+        #[cfg(windows)]
+        received: RefCell::default(),
+        #[cfg(windows)]
+        last_remote: RefCell::default(),
         poll: Timer::default(),
         drop_timer: Timer::default(),
         dropped: RefCell::default(),
         pending: RefCell::default(),
         draft: RefCell::default(),
         prepare_id: Cell::default(),
-        delivery: RefCell::default(),
         sending: Cell::default(),
+        #[cfg(windows)]
         receiving: Cell::default(),
+        #[cfg(windows)]
+        receiver_attached: Cell::default(),
+        #[cfg(windows)]
+        receiver_generation: Cell::default(),
         revision: Cell::default(),
-        cancel: RefCell::default(),
         request: RefCell::default(),
         closed: Arc::default(),
         workers: Cell::default(),
@@ -813,19 +756,25 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
         let Some((this, _)) = get() else {
             return;
         };
-        let records = this.records.borrow();
-        let Some(text) = usize::try_from(index)
+        let Some(entry) = usize::try_from(index)
             .ok()
-            .and_then(|i| records.get(i))
-            .and_then(|r| r.body.clone())
+            .and_then(|i| this.entries().get(i).cloned())
         else {
             return;
         };
-        drop(records);
         let cancel = this.request.borrow().clone();
         let closed = this.closed.clone();
         this.background(
-            move || write_clipboard(&text, &cancel, &closed),
+            move || {
+                #[cfg(windows)]
+                if let Some(id) = entry.remote {
+                    return jchtools_foundation::app_exit::ControlEndpoint::Background
+                        .request(&format!("clipboard:copy:{id}"))
+                        .map(|_| ());
+                }
+                let text = entry.body.ok_or("日志正文不再可用")?;
+                write_clipboard(&text, &cancel, &closed)
+            },
             |_, ui, result| {
                 let v = ui.global::<ClipBridge<'_>>();
                 match result {
@@ -919,11 +868,16 @@ pub(super) fn wire(ui: &AppWindow, root: Result<PathBuf, String>) -> Rc<Controll
             if let Some((_, ui)) = get() {
                 if !tray::hide(ui.window()) {
                     ui.global::<ClipBridge<'_>>()
-                        .set_error("无法创建托盘图标，请使用普通最小化。".into());
+                        .set_error("无法隐藏主窗口，请使用普通最小化。".into());
                 }
             }
         });
     }
     controller.restart(ui);
     controller
+}
+
+#[cfg(windows)]
+pub(super) fn restore_hidden_window(ui: &AppWindow) {
+    let _ = tray::restore(ui.window());
 }

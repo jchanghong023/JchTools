@@ -61,10 +61,7 @@ pub fn status() -> Result<Snapshot, String> {
 pub fn start() -> Result<Snapshot, String> {
     #[cfg(windows)]
     {
-        service::start(
-            std::env::current_exe()
-                .map_err(|error| format!("无法取得系统压力记录程序路径：{error}"))?,
-        )
+        service::start(None)
     }
     #[cfg(not(windows))]
     {
@@ -99,5 +96,5 @@ pub fn serve() -> Result<(), String> {
 /// 产品测试使用真实主程序入口，生产启动始终使用当前程序。
 #[cfg(all(windows, feature = "test-hooks"))]
 pub fn start_for_test(executable: std::path::PathBuf) -> Result<Snapshot, String> {
-    service::start(executable)
+    service::start(Some(executable))
 }

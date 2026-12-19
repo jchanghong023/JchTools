@@ -35,8 +35,9 @@ pub(super) fn validate(items: &[Arc<Item>]) -> Result<(), &'static str> {
 
 // 生产调用者在开始 Git 操作前已验证长度、数量和文件名。
 pub(super) fn write(mut out: impl Write, items: &[Arc<Item>]) -> io::Result<()> {
+    let too_long = |error| io::Error::new(io::ErrorKind::InvalidInput, error);
     out.write_all(MAGIC)?;
-    out.write_all(&(items.len() as u16).to_le_bytes())?;
+    out.write_all(&u16::try_from(items.len()).map_err(too_long)?.to_le_bytes())?;
     for item in items {
         let (kind, bytes) = match item.as_ref() {
             Item::Text(text) => (TEXT, text.as_bytes()),
@@ -44,9 +45,9 @@ pub(super) fn write(mut out: impl Write, items: &[Arc<Item>]) -> io::Result<()> 
             Item::File(_, data) => (FILE, data.as_slice()),
         };
         out.write_all(&[kind])?;
-        out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        out.write_all(&u32::try_from(bytes.len()).map_err(too_long)?.to_le_bytes())?;
         if let Item::File(name, _) = item.as_ref() {
-            out.write_all(&(name.len() as u16).to_le_bytes())?;
+            out.write_all(&u16::try_from(name.len()).map_err(too_long)?.to_le_bytes())?;
             out.write_all(name.as_bytes())?;
         }
         out.write_all(bytes)?;

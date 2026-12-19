@@ -96,6 +96,9 @@ pub(crate) fn background_control(stop: bool) -> Result<Value, String> {
     background_command(if stop { "broker-stop" } else { "broker-state" }, false)
 }
 pub(crate) fn background_control_for_update(stop: bool) -> Result<(), String> {
+    if super::server::hosted_ownership() == Some(false) {
+        return Ok(()); // 本宿主未拥有引擎，不探测或停止其他安装的引擎。
+    }
     let pipe = match OpenOptions::new().read(true).write(true).open(pipe_name()?) {
         Ok(pipe) => pipe,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -107,7 +110,8 @@ pub(crate) fn background_control_for_update(stop: bool) -> Result<(), String> {
         }
         Err(error) => return Err(format!("无法确认共享后台是否空闲：{error}")),
     };
-    let peer = pipe_server_pid(&pipe)
+    let server_pid = pipe_server_pid(&pipe);
+    let peer = server_pid
         .and_then(|pid| maintenance_peer(pid, stop))
         .ok_or("无法确认共享后台属于本安装；未停止后台")?;
     let command = if stop {
@@ -126,9 +130,13 @@ pub(crate) fn background_control_for_update(stop: bool) -> Result<(), String> {
             return Err("共享后台没有确认退出".into());
         }
         mark_background_stopped()?;
-        // SAFETY: 已验证映像的同一进程句柄仍由 peer 持有，且具有 SYNCHRONIZE。
-        if unsafe { WaitForSingleObject(peer.as_raw_handle(), 4_000) } != WAIT_OBJECT_0 {
-            return Err("共享后台尚未退出；请稍后重试安装".into());
+        if server_pid == Some(std::process::id()) {
+            super::server::wait_for_hosted_stop(Duration::from_secs(4))?;
+        } else {
+            // SAFETY: 已验证映像的同一进程句柄仍由 peer 持有，且具有 SYNCHRONIZE。
+            if unsafe { WaitForSingleObject(peer.as_raw_handle(), 4_000) } != WAIT_OBJECT_0 {
+                return Err("共享后台尚未退出；请稍后重试安装".into());
+            }
         }
     }
     Ok(())
@@ -151,10 +159,10 @@ pub(super) fn maintenance_peer(pid: u32, wait: bool) -> Option<OwnedHandle> {
         return None;
     }
     let peer = std::fs::canonicalize(OsString::from_wide(&path[..len as usize])).ok()?;
-    let own = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let install = xberg_settings::application_directory().ok()?;
     let binary = peer.file_name()?;
     (jchtools_foundation::process_identity::same_user_session(&handle).ok()?
-        && peer.parent() == own.parent()
+        && peer.parent() == Some(install.as_path())
         && (binary.eq_ignore_ascii_case("JchTools.exe")
             || binary.eq_ignore_ascii_case("snap-ocr-worker.exe")))
     .then_some(handle)
@@ -190,6 +198,9 @@ pub(crate) fn activate_bundled_runtime(root: &Path, preserve_media: bool) -> Res
 }
 
 fn background_command(command: &str, tray: bool) -> Result<Value, String> {
+    if tray && super::server::hosted_ownership() == Some(false) {
+        return Ok(json!({"ok":true,"running":false,"active":0}));
+    }
     let operation_id = logging::new_operation_id();
     let span =
         logging::operation_span_with_id("xberg_runtime", "background_control", &operation_id);
@@ -242,9 +253,10 @@ fn background_command(command: &str, tray: bool) -> Result<Value, String> {
                 return Err(format!("后台控制连接失败：{e}"));
             }
         };
+        let server_pid = pipe_server_pid(&pipe);
         let peer = if tray {
             Some(
-                pipe_server_pid(&pipe)
+                server_pid
                     .and_then(|pid| maintenance_peer(pid, true))
                     .ok_or("无法确认共享引擎属于本安装，未停止")?,
             )
@@ -265,9 +277,15 @@ fn background_command(command: &str, tray: bool) -> Result<Value, String> {
             write_stopped_marker(&marker_for(&root, &id))?;
             if let Some(process) = peer {
                 stage = "wait_broker";
-                // SAFETY: 同一管道对端的进程句柄经安装目录、用户及会话核验，持有同步权限。
-                if unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) } != WAIT_OBJECT_0 {
-                    return Err("共享代理仍在收尾，请稍后重试".into());
+                if server_pid == Some(std::process::id()) {
+                    super::server::wait_for_hosted_stop(Duration::from_secs(5))?;
+                } else {
+                    // SAFETY: 同一管道对端已核验安装目录、用户及会话，并持有同步权限。
+                    if unsafe { WaitForSingleObject(process.as_raw_handle(), 5_000) }
+                        != WAIT_OBJECT_0
+                    {
+                        return Err("共享代理仍在收尾，请稍后重试".into());
+                    }
                 }
                 response["running"] = Value::Bool(false);
             }

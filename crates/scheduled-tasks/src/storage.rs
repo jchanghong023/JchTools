@@ -1,10 +1,10 @@
 use crate::{IntervalUnit, RunLog, RunRecord, Snapshot, Task, TaskStatus};
 use fs2::FileExt;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -126,10 +126,25 @@ fn open_with_timeout(timeout: Duration) -> Result<Connection> {
     std::fs::create_dir_all(&root).map_err(|_| "无法创建定时任务状态目录")?;
     let db = Connection::open(root.join("scheduled-tasks.sqlite3"))
         .map_err(|_| "无法打开定时任务数据库")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        db.busy_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| "无法设置定时任务数据库等待时间")?;
+        let Err(error) = db.execute_batch(include_str!("schema.sql")) else {
+            break;
+        };
+        // 切换 WAL 时锁升级可能立即报忙，不一定经过 SQLite 的 busy handler。
+        // 初始化语句可重入；只重试短时争用，沿用各入口原有的等待上限。
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || error.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) {
+            tracing::debug!(error = %error, "无法初始化定时任务数据库");
+            return Err("无法初始化定时任务数据库".into());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    // 初始化等待不消耗后续事务各自的等待预算。
     db.busy_timeout(timeout)
         .map_err(|_| "无法设置定时任务数据库等待时间")?;
-    db.execute_batch(include_str!("schema.sql"))
-        .map_err(|_| "无法初始化定时任务数据库")?;
     Ok(db)
 }
 

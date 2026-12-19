@@ -18,10 +18,7 @@ const CONVERSION_TIMEOUT: Duration = Duration::from_secs(600);
 
 type DocumentRuntime = (PathBuf, BTreeSet<String>);
 
-pub(super) fn render(
-    items: Vec<Item>,
-    cancel: &AtomicBool,
-) -> Result<(String, Vec<String>), String> {
+pub fn render(items: Vec<Item>, cancel: &AtomicBool) -> Result<(String, Vec<String>), String> {
     let multiple_files = items
         .iter()
         .filter(|item| matches!(item, Item::File(..)))
@@ -262,7 +259,7 @@ fn decode_text(bytes: Vec<u8>) -> Result<String, Vec<u8>> {
     Ok(text)
 }
 
-pub(super) fn clipboard_png(pixels: &arboard::ImageData<'_>) -> Result<Vec<u8>, String> {
+pub fn clipboard_png(pixels: &arboard::ImageData<'_>) -> Result<Vec<u8>, String> {
     let invalid = || "剪贴板图片的尺寸或像素数据无效".to_string();
     let width = u32::try_from(pixels.width).map_err(|_| invalid())?;
     let height = u32::try_from(pixels.height).map_err(|_| invalid())?;

@@ -167,7 +167,6 @@ impl WindowExit {
             return;
         }
         self.drain.stop();
-        cross_clipboard::Controller::remove_tray(&ui);
         if let Err(error) = slint::quit_event_loop() {
             tracing::warn!(%error, "无法退出主界面事件循环");
         }

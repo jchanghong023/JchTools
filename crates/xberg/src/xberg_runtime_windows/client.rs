@@ -1,4 +1,4 @@
-use super::background::{background_allowed, pipe_name};
+use super::background::{background_allowed, maintenance_peer, pipe_name};
 use super::deadline::IoDeadline;
 use super::message::{read_json, write_json};
 use super::{BROKER_PROTOCOL, QUERY_TIMEOUT};
@@ -7,12 +7,37 @@ use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "test-hooks")]
+fn start_legacy_test_broker() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_none()
+        || std::env::var_os("JCHTOOLS_TEST_BUNDLED_WORKER").is_some()
+    {
+        return Ok(());
+    }
+    let executable = std::env::var_os("JCHTOOLS_TEST_BROKER_EXE").map_or_else(
+        || std::env::current_exe().map_err(|error| error.to_string()),
+        |path| Ok(PathBuf::from(path)),
+    )?;
+    tracing::debug!(executable = %executable.display(), "启动隔离测试的旧代理");
+    let child = Command::new(executable)
+        .arg("--xberg-broker")
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("隔离测试代理启动失败：{error}"))?;
+    tracing::debug!(pid = child.id(), "隔离测试代理已启动");
+    Ok(())
+}
 
 pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
     let started = Instant::now();
@@ -44,7 +69,7 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
                     attempt,
                     "代理管道连接成功"
                 );
-                return Ok(pipe);
+                return verify_peer(pipe);
             }
             Err(error) => {
                 last_error_code = error.raw_os_error();
@@ -67,45 +92,15 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
         }
         if start {
             background_allowed()?;
-            // 代理是 JchTools/截图服务自身的内部模式；只有赢得会话锁的代理可创建引擎。
-            let executable = if cfg!(feature = "test-hooks")
-                && std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some()
-            {
-                std::env::var_os("JCHTOOLS_TEST_BROKER_EXE").map(PathBuf::from)
-            } else {
-                None
-            }
-            .map_or_else(|| std::env::current_exe().map_err(|e| e.to_string()), Ok)?;
-            tracing::info!(
-                event = "xberg_broker_spawn_started",
-                executable = %executable.display(),
-                arguments = "--xberg-broker",
-                mode = "xberg_broker",
-                "开始启动共享代理候选进程"
-            );
-            let child = Command::new(executable)
-                .arg("--xberg-broker")
-                .creation_flags(0x0800_0000)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| {
-                    tracing::warn!(
-                        event = "xberg_broker_spawn_failed",
-                        stage = "spawn",
-                        error_code = e.raw_os_error(),
-                        elapsed_ms = logging::elapsed_ms(started),
-                        "共享代理候选进程启动失败"
-                    );
-                    format!("无法启动共享 Xberg 代理：{e}")
-                })?;
-            tracing::info!(
-                event = "xberg_broker_spawn_completed",
-                peer_pid = child.id(),
-                "共享代理候选进程已启动"
-            );
+            #[cfg(feature = "test-hooks")]
+            start_legacy_test_broker()?;
         }
+        // 等待已获用户入口授权的统一后台；推理请求无权另起代理或托盘。
+        let deadline = if start {
+            deadline.min(Instant::now() + Duration::from_secs(10))
+        } else {
+            deadline
+        };
         loop {
             attempt = attempt.saturating_add(1);
             tracing::debug!(
@@ -119,7 +114,7 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
                         attempt,
                         "代理管道连接成功"
                     );
-                    return Ok(pipe);
+                    return verify_peer(pipe);
                 }
                 Err(error) => {
                     last_error_code = error.raw_os_error();
@@ -172,6 +167,27 @@ pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
         );
     }
     result
+}
+
+fn verify_peer(pipe: File) -> Result<File, String> {
+    if cfg!(feature = "test-hooks") && std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some() {
+        return Ok(pipe);
+    }
+    pipe_server_pid(&pipe)
+        .and_then(|pid| maintenance_peer(pid, false))
+        .ok_or("不能复用其他安装或会话的共享 Xberg")?;
+    Ok(pipe)
+}
+
+pub(crate) fn startup_lease(timeout: Duration) -> Result<File, String> {
+    let held = connect(false, Instant::now() + timeout)?;
+    // 只有第一条连接已经被宿主接纳，它才会创建下一条可查询状态的管道。
+    let response = super::background_control(false)?;
+    if response["running"] == true && response["stopping"] != true {
+        Ok(held)
+    } else {
+        Err("共享引擎正在退出，尚未提交识别".into())
+    }
 }
 
 pub(super) fn pipe_server_pid(pipe: &File) -> Option<u32> {

@@ -604,10 +604,10 @@ pub fn service(argument: Option<&str>) -> Result<()> {
         sleep(Duration::from_millis(50));
     };
     #[cfg(windows)]
-    {
+    let _lifetime = {
         let task_id = id.to_owned();
-        app_exit::listen(move |phase| exit_request(phase, &task_id, store::connect))?;
-    }
+        app_exit::listen_module(move |phase| exit_request(phase, &task_id, store::connect))?
+    };
     change(id, |t| {
         if t.launched == 0 || !t.phase.active() {
             return Err("任务已结束".into());

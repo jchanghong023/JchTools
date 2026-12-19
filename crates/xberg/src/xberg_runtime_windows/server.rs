@@ -14,11 +14,50 @@ use std::io::BufReader;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
 };
+
+struct HostedState {
+    ready: AtomicBool,
+    stopped: AtomicBool,
+    stopping: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+    engine: Arc<Mutex<Option<Engine>>>,
+}
+
+static HOST: OnceLock<Arc<HostedState>> = OnceLock::new();
+
+pub(crate) fn hosted_ownership() -> Option<bool> {
+    HOST.get().map(|host| host.ready.load(Ordering::Acquire))
+}
+
+/// 等待同一宿主的引擎回收，不能等待正在调用此函数的宿主进程退出。
+pub(crate) fn wait_for_hosted_stop(timeout: Duration) -> Result<(), String> {
+    let host = HOST.get().ok_or("统一后台没有登记共享引擎")?;
+    let deadline = Instant::now() + timeout;
+    while !host.stopped.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return Err("共享引擎仍在收尾，请稍后重试".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+pub(crate) fn retire_idle_host() -> bool {
+    let Some(host) = HOST.get() else { return false };
+    let Ok(_engine) = host.engine.lock() else {
+        return false;
+    };
+    if host.connections.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    host.stopping.store(true, Ordering::Release);
+    true
+}
 
 /// 引擎终态从 pending 移除后，客户端管道仍可能等待取走响应。
 /// 停止看门狗必须等已解析登记的请求处理结束，不能仅凭引擎场景已空就退出代理。
@@ -385,7 +424,10 @@ fn dispatch_inference(
         error: "共享引擎状态异常".into(),
     })?;
     stage = "stopping_gate";
-    if stopping.load(Ordering::Acquire) && request["command"] != "cancel" {
+    if (stopping.load(Ordering::Acquire)
+        || (HOST.get().is_some() && jchtools_foundation::app_exit::paused()))
+        && request["command"] != "cancel"
+    {
         return Err(StagedError {
             stage,
             error: "后台正在退出，不接受新请求".into(),
@@ -623,7 +665,7 @@ pub(super) fn handle(
 /// （回归：tests/xberg_shared_process.rs broker_does_not_hold_client_capture_pipes）。
 /// 此处仅在 serve() 最前执行：本进程尚未创建任何自有管道，std 句柄是 NUL
 /// 字符设备，能命中的只有继承来的管道。
-fn close_inherited_pipes() {
+pub(crate) fn close_inherited_pipes() {
     use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
     for value in (4usize..65536).step_by(4) {
@@ -646,13 +688,14 @@ fn close_inherited_pipes() {
     }
 }
 
-/// 停止看门狗线程：非停止期巡检 broken 引擎并立即终结（T-23）；停止后等待
-/// 在途场景任务与响应写回清空，终结引擎、刷盘诊断日志后 exit(0) 终止进程。
+/// 停止看门狗线程：非停止期巡检断开的引擎；停止后等待任务和写回完成，
+/// 通知宿主引擎已回收。不由推理线程决定整个应用何时结束。
 fn spawn_broker_watchdog(
     engine: Arc<Mutex<Option<Engine>>>,
     stopping: Arc<AtomicBool>,
     active_handlers: Arc<AtomicUsize>,
     started: Instant,
+    stopped: impl FnOnce() + Send + 'static,
 ) {
     let watch_span = tracing::Span::current();
     std::thread::spawn(move || {
@@ -732,17 +775,14 @@ fn spawn_broker_watchdog(
                         "停止看门狗已完成共享引擎终结处理（XB-23）"
                     );
                 }
-                // P-10：exit(0) 会跳过 main 栈上的日志句柄析构，非阻塞写入线程
-                // 缓冲中的关键记录（含上方终结记录与本行）会整批丢失；退出前
-                // 显式刷盘，再终止进程。
                 tracing::info!(
                     event = "xberg_broker_stopped",
-                    exit_code = 0,
                     elapsed_ms = logging::elapsed_ms(started),
-                    "共享代理退出前刷盘诊断日志"
+                    "共享引擎已回收，报告宿主"
                 );
-                logging::flush_before_exit();
-                std::process::exit(0);
+                drop(slot);
+                stopped();
+                return;
             } else if !engine_lock_failure_logged {
                 engine_lock_failure_logged = true;
                 tracing::warn!(
@@ -763,6 +803,8 @@ fn accept_loop(
     engine: &Arc<Mutex<Option<Engine>>>,
     stopping: &Arc<AtomicBool>,
     active_handlers: &Arc<AtomicUsize>,
+    mut ready: Option<mpsc::SyncSender<()>>,
+    host: Option<&HostedState>,
 ) -> Result<(), String> {
     loop {
         let pipe = match create_pipe(name) {
@@ -783,6 +825,9 @@ fn accept_loop(
                 return Err(format!("创建共享管道失败：{error}"));
             }
         };
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(());
+        }
         // SAFETY: 同步管道的有效句柄；客户端先连接的 ERROR_PIPE_CONNECTED 也有效。
         let connected = unsafe {
             windows_sys::Win32::System::Pipes::ConnectNamedPipe(
@@ -807,8 +852,17 @@ fn accept_loop(
         let stopping = Arc::clone(stopping);
         // XB-08/XB-23：停止后仍解析新连接，让已登记任务的取消可达。
         let active_handlers = Arc::clone(active_handlers);
+        let connection = host.map(|host| {
+            // 连接接纳与退休判定使用同一把锁。
+            let _gate = host
+                .engine
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ActiveHandler::new(&host.connections)
+        });
         let span = tracing::Span::current();
         std::thread::spawn(move || {
+            let _connection = connection;
             let _entered = span.enter();
             if handle(pipe, &engine, &stopping, &active_handlers).is_err() {
                 tracing::warn!(
@@ -822,17 +876,60 @@ fn accept_loop(
 }
 
 pub(crate) fn serve() -> Result<(), String> {
+    close_inherited_pipes();
+    // 独立代理兼容入口：只有此独立进程可以在引擎完成后结束整个进程。
+    if !jchtools_foundation::app_exit::register(true)? {
+        return Ok(());
+    }
+    serve_broker(None, None, || {
+        logging::flush_before_exit();
+        std::process::exit(0);
+    })
+}
+
+pub(crate) fn start_in_host() -> Result<(), String> {
+    let host = Arc::new(HostedState {
+        ready: AtomicBool::new(false),
+        stopped: AtomicBool::new(false),
+        stopping: Arc::new(AtomicBool::new(false)),
+        connections: Arc::new(AtomicUsize::new(0)),
+        engine: Arc::new(Mutex::new(None)),
+    });
+    HOST.set(Arc::clone(&host))
+        .map_err(|_| "共享引擎已登记到统一后台")?;
+    let (ready, waiting) = mpsc::sync_channel(1);
+    let span = tracing::Span::current();
+    let listener = Arc::clone(&host);
+    std::thread::Builder::new()
+        .name("xberg-host".into())
+        .spawn(move || {
+            let _entered = span.enter();
+            let done = Arc::clone(&listener);
+            if let Err(error) = serve_broker(Some(ready), Some(&listener), move || {
+                done.stopped.store(true, Ordering::Release);
+            }) {
+                tracing::error!(%error, "统一后台的共享引擎管道已停止");
+            }
+        })
+        .map_err(|error| format!("无法启动共享引擎控制线程：{error}"))?;
+    waiting
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "共享引擎控制线程未就绪；请检查是否已有其他安装在当前会话运行".to_owned())?;
+    host.ready.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn serve_broker(
+    ready: Option<mpsc::SyncSender<()>>,
+    host: Option<&HostedState>,
+    stopped: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
     let span = logging::operation_span("xberg_runtime", "broker_serve");
     let _entered = span.enter();
     let started = Instant::now();
     let mut stage = "state_directory";
     tracing::info!(event = "xberg_broker_serve_started", "共享代理初始化开始");
     let result = (|| {
-        close_inherited_pipes();
-        // 此前会清理管道句柄；本进程自己的退出通道只能在清理之后创建。
-        if !jchtools_foundation::app_exit::register(true)? {
-            return Ok(());
-        }
         let root = xberg_settings::state_dir()?;
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         stage = "session_lock";
@@ -876,17 +973,24 @@ pub(crate) fn serve() -> Result<(), String> {
             elapsed_ms = logging::elapsed_ms(started),
             "共享代理开始监听"
         );
-        let engine: Arc<Mutex<Option<Engine>>> = Arc::new(Mutex::new(None));
-        let stopping = Arc::new(AtomicBool::new(false));
+        let engine = host.map_or_else(
+            || Arc::new(Mutex::new(None)),
+            |host| Arc::clone(&host.engine),
+        );
+        let stopping = host.map_or_else(
+            || Arc::new(AtomicBool::new(false)),
+            |host| Arc::clone(&host.stopping),
+        );
         let active_handlers = Arc::new(AtomicUsize::new(0));
         spawn_broker_watchdog(
             engine.clone(),
             stopping.clone(),
             Arc::clone(&active_handlers),
             started,
+            stopped,
         );
         stage = "listener";
-        accept_loop(&name, &engine, &stopping, &active_handlers)
+        accept_loop(&name, &engine, &stopping, &active_handlers, ready, host)
     })();
     if result.is_err() {
         tracing::error!(

@@ -40,6 +40,82 @@ fn selected_xberg() -> Result<PathBuf, Failure> {
     Ok(root)
 }
 
+#[cfg(windows)]
+fn ensure_background() -> Result<Option<std::fs::File>, Failure> {
+    use jchtools_xberg::xberg_runtime::startup_lease;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    if jchtools_foundation::app_exit::exiting()
+        .map_err(|error| Failure::new(1, "runtime", error))?
+    {
+        return Err(Failure::new(1, "runtime", "秒启工具箱正在退出"));
+    }
+    jchtools_xberg::xberg_runtime::resume_background()
+        .map_err(|error| Failure::new(1, "runtime", error))?;
+    if cfg!(feature = "test-hooks")
+        && std::env::var_os("JCHTOOLS_TEST_STATE_DIR").is_some()
+        && std::env::var_os("JCHTOOLS_TEST_BUNDLED_WORKER").is_none()
+    {
+        return Ok(None);
+    }
+    if let Ok(lease) = startup_lease(Duration::from_millis(100)) {
+        return Ok(Some(lease));
+    }
+    let worker = jchtools_assets::snap_ocr_assets::worker_install_path()
+        .map_err(|error| Failure::new(3, "xberg", error))?;
+    tracing::info!(worker = %worker.display(), "启动独立 OCR 的临时后台");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut child: Option<std::process::Child> = None;
+    while Instant::now() < deadline {
+        if jchtools_foundation::app_exit::exiting()
+            .map_err(|error| Failure::new(1, "runtime", error))?
+        {
+            return Err(Failure::new(1, "runtime", "秒启工具箱正在退出"));
+        }
+        let start = match child.as_mut() {
+            None => true,
+            Some(child) => match child
+                .try_wait()
+                .map_err(|error| Failure::new(1, "runtime", error.to_string()))?
+            {
+                None => false,
+                Some(status) if status.success() => true, // 另一个候选仍持有后台实例。
+                Some(status) => {
+                    return Err(Failure::new(
+                        1,
+                        "runtime",
+                        format!("OCR 后台未能启动：{status}"),
+                    ))
+                }
+            },
+        };
+        if start {
+            let launched = Command::new(&worker)
+                .arg("--service--xberg")
+                .creation_flags(0x0800_0000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| {
+                    tracing::warn!(%error, "无法启动独立 OCR 的临时后台");
+                    Failure::new(1, "runtime", format!("无法启动 OCR 后台：{error}"))
+                })?;
+            tracing::info!(
+                peer_pid = launched.id(),
+                "独立 OCR 后台已启动，等待引擎就绪"
+            );
+            child = Some(launched);
+        }
+        // 只有准备阶段可重试；下文的识别请求只提交一次，不在响应丢失后重放。
+        if let Ok(lease) = startup_lease(Duration::from_millis(250)) {
+            return Ok(Some(lease));
+        }
+    }
+    Err(Failure::new(1, "runtime", "等待 OCR 后台就绪超时"))
+}
+
 pub(super) fn recognize(input: Input) -> Result<String, Failure> {
     let (root, bytes) = match input {
         Input::Url(url) => {
@@ -58,10 +134,8 @@ pub(super) fn recognize(input: Input) -> Result<String, Failure> {
         return Err(Failure::input("图片输入为空"));
     }
     tracing::info!(component = "jchocr", event = "ocr_image_handoff_started", runtime_dir = %root.display(), image_bytes = bytes.len(), command = "ocr_snapshot", "向共享引擎提交图片");
-    // 显式 CLI 调用可恢复托盘停止后的共享代理，但不启动托盘或 GUI，
-    // 也不改变已保存的 Xberg 选择。
-    jchtools_xberg::xberg_runtime::resume_background()
-        .map_err(|error| Failure::new(1, "runtime", error))?;
+    #[cfg(windows)]
+    let _lease = ensure_background()?;
     let mut response = jchtools_xberg::xberg_runtime::request(&root,
         json!({"command":"ocr_snapshot","image_base64":base64::engine::general_purpose::STANDARD.encode(&bytes)}),
         Duration::from_secs(600), &AtomicBool::new(false))

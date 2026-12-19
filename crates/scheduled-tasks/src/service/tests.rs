@@ -43,6 +43,46 @@ fn task(root: &Path, name: &str, command: &str) -> Task {
     }
 }
 
+// P-18 / ST-01：界面和统一后台冷启动时共用一个数据库，暂时占锁不能使首次保存失败。
+#[test]
+fn first_save_survives_concurrent_database_initialization() {
+    const PROBE: &str = "JCHTOOLS_TEST_SCHEDULED_DATABASE_CHILD";
+    if std::env::var_os(PROBE).is_none() {
+        let directory = TempRoot(std::env::temp_dir().join(format!(
+            "jchtools-scheduled-init-{}",
+            jchtools_foundation::logging::new_operation_id()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "service::tests::first_save_survives_concurrent_database_initialization",
+            ])
+            .env(PROBE, "1")
+            .env("JCHTOOLS_TEST_STATE_DIR", &directory.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let root = storage::isolated_root().unwrap();
+    let holder = rusqlite::Connection::open(root.join("scheduled-tasks.sqlite3")).unwrap();
+    holder
+        .execute_batch("CREATE TABLE startup_probe(id INTEGER); BEGIN IMMEDIATE;")
+        .unwrap();
+    let unlock = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        holder.execute_batch("COMMIT;").unwrap();
+    });
+    let saved = crate::save(&task(&root, "冷启动任务", "Write-Output 'ok'"));
+    unlock.join().unwrap();
+    assert!(saved.is_ok(), "短时初始化争用不应使保存失败：{saved:?}");
+}
+
 #[test]
 fn exit_pauses_and_reaps_process_tree() {
     if std::env::var_os(CHILD).is_none() {

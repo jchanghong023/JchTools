@@ -1,10 +1,21 @@
 //! U-09 / XB-23：用隔离子进程验证真实退出通信，不接触桌面和用户服务。
 #![allow(clippy::unwrap_used)]
-use super::{coordinate, listen, register, Phase};
+use super::{coordinate, listen, register, ControlEndpoint, Phase};
 use std::io::BufRead;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+// P-18：首个窗口还没有启动监听时，后续入口也只能转发，不能再建立一份控制端点。
+#[test]
+fn duplicate_foreground_claim_reuses_the_existing_endpoint() -> Result<(), String> {
+    let endpoint = ControlEndpoint::Foreground;
+    let first = endpoint.claim()?.expect("首个窗口已有控制端点");
+    assert!(endpoint.claim()?.is_none(), "重复启动应进入转发分支");
+    drop(first);
+    assert!(endpoint.claim()?.is_some(), "前一个窗口退出后可以重新打开");
+    Ok(())
+}
 
 #[test]
 fn tray_exit_coordinates_only_this_instance() -> Result<(), String> {

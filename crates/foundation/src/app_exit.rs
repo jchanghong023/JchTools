@@ -12,7 +12,7 @@ use std::os::windows::{
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex, Weak,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -33,7 +33,9 @@ use windows_sys::Win32::{
 };
 
 mod coordinator;
-pub use coordinator::coordinate;
+pub use coordinator::{check_idle_modules, coordinate, coordinate_checked, stop_idle_modules};
+mod control;
+pub use control::{ControlEndpoint, ControlListener};
 #[cfg(test)]
 mod tests;
 
@@ -46,25 +48,55 @@ pub enum Phase {
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static SERVER: Mutex<Option<File>> = Mutex::new(None);
+static HOSTING_MODULES: AtomicBool = AtomicBool::new(false);
+type ModuleHandler = dyn Fn(Phase) -> Reply + Send + Sync;
+static MODULES: Mutex<Vec<Weak<ModuleHandler>>> = Mutex::new(Vec::new());
 
 pub fn paused() -> bool {
     PAUSED.load(Ordering::Acquire)
 }
 
+pub fn host_modules() {
+    HOSTING_MODULES.store(true, Ordering::Release);
+}
+
+pub fn hosting_modules() -> bool {
+    HOSTING_MODULES.load(Ordering::Acquire)
+}
+
+/// 统一后台模块持有至工作、输出和资源回收全部结束。
+pub struct ModuleLifetime {
+    _handler: Option<Arc<ModuleHandler>>,
+}
+
+pub fn listen_module(
+    handler: impl Fn(Phase) -> Reply + Send + Sync + 'static,
+) -> Result<ModuleLifetime, String> {
+    if !hosting_modules() {
+        listen(handler)?;
+        return Ok(ModuleLifetime { _handler: None });
+    }
+    let mut modules = MODULES.lock().map_err(|_| "后台退出登记异常")?;
+    if paused() || exiting()? {
+        return Err("秒启工具箱正在退出".into());
+    }
+    let handler: Arc<ModuleHandler> = Arc::new(handler);
+    modules.retain(|registered| registered.strong_count() != 0);
+    modules.push(Arc::downgrade(&handler));
+    Ok(ModuleLifetime {
+        _handler: Some(handler),
+    })
+}
+
 fn key() -> Result<String, String> {
     let mut hash = DefaultHasher::new();
-    let exe = std::env::current_exe().map_err(message)?;
-    exe.parent()
-        .ok_or("无法确定安装目录")?
-        .canonicalize()
-        .map_err(message)?
-        .hash(&mut hash);
+    crate::xberg_settings::application_directory()?.hash(&mut hash);
     user_session_key()?.hash(&mut hash);
     if cfg!(any(test, feature = "test-hooks")) {
         std::env::var_os("JCHTOOLS_TEST_STATE_DIR").hash(&mut hash);
     }
     #[cfg(test)]
-    exe.hash(&mut hash);
+    std::env::current_exe().map_err(message)?.hash(&mut hash);
     Ok(format!("jchtools-exit-{:016x}", hash.finish()))
 }
 

@@ -13,7 +13,7 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-pub use notification::{accept_activation, activation};
+pub use notification::{accept_activation, activation, verify_activation};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {

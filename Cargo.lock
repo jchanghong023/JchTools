@@ -2648,6 +2648,7 @@ version = "0.3.4"
 dependencies = [
  "base64 0.23.1",
  "image",
+ "jchtools-assets",
  "jchtools-foundation",
  "jchtools-xberg",
  "serde",
@@ -2752,6 +2753,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "jchtools-cross-clipboard"
+version = "0.3.4"
+dependencies = [
+ "arboard",
+ "base64 0.23.1",
+ "blake3",
+ "chrono",
+ "fs2",
+ "image",
+ "jchtools-file-core",
+ "jchtools-foundation",
+ "jchtools-git-tools",
+ "jchtools-markdown",
+ "jchtools-xberg",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "jchtools-directory-organizer"
 version = "0.1.0"
 dependencies = [
@@ -2840,6 +2862,7 @@ dependencies = [
  "image",
  "jchtools-assets",
  "jchtools-codeagent",
+ "jchtools-cross-clipboard",
  "jchtools-directory-organizer",
  "jchtools-file-core",
  "jchtools-foundation",
@@ -5459,7 +5482,12 @@ dependencies = [
  "i-slint-backend-testing",
  "image",
  "jchtools-assets",
+ "jchtools-codeagent",
+ "jchtools-cross-clipboard",
  "jchtools-foundation",
+ "jchtools-meeting-booking",
+ "jchtools-scheduled-tasks",
+ "jchtools-system-pressure",
  "jchtools-xberg",
  "png",
  "raw-window-handle",

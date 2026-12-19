@@ -23,16 +23,16 @@ pub fn accept_activation(mut args: impl Iterator<Item = OsString>) -> bool {
     if args.next().is_some() {
         return false;
     }
-    let version = if uri == ABOUT {
-        String::new()
+    verify_activation(uri).is_some_and(|version| ACTIVATION.set(version).is_ok())
+}
+
+/// 在实际处理窗口凭票，转发端不得提前消耗安装票据。
+pub fn verify_activation(uri: &str) -> Option<String> {
+    if uri == ABOUT {
+        Some(String::new())
     } else {
-        let Ok(dir) = directory() else { return false };
-        let Some(v) = consume(&dir, uri) else {
-            return false;
-        };
-        v
-    };
-    ACTIVATION.set(version).is_ok()
+        consume(&directory().ok()?, uri)
+    }
 }
 
 fn consume(dir: &Path, uri: &str) -> Option<String> {

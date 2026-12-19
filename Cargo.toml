@@ -189,6 +189,7 @@ members = [
     "crates/system-pressure",
     "crates/meeting-booking",
     "crates/jchocr",
+    "crates/cross-clipboard",
     "crates/ui",
     "crates/gui",
     "optional/snap-ocr-core",
@@ -228,6 +229,7 @@ default-members = [
     "crates/system-pressure",
     "crates/meeting-booking",
     "crates/jchocr",
+    "crates/cross-clipboard",
     "crates/ui",
     "crates/gui",
 ]
@@ -261,6 +263,7 @@ jchocr = { path = "crates/jchocr" }
 # 禁用依赖默认特性，非 GUI workspace 维度不得隐式构建 Slint。
 jchtools-ui = { path = "crates/ui", default-features = false }
 jchtools-gui = { path = "crates/gui", default-features = false }
+jchtools-cross-clipboard = { path = "crates/cross-clipboard" }
 anyhow = "1.0"
 arboard = "=3.7.0"
 futures-channel = "0.3"

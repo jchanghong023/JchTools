@@ -8,7 +8,6 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::Command;
 
@@ -39,35 +38,8 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn hash() -> Result<String, String> {
-    use std::fmt::Write as _;
-    let isolated = if cfg!(any(test, feature = "test-hooks")) {
-        std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-    } else {
-        None
-    };
-    let digest = if let Some(root) = &isolated {
-        let mut bytes = b"test:".to_vec();
-        bytes.extend_from_slice(root.as_os_str().as_encoded_bytes());
-        Sha256::digest(bytes)
-    } else {
-        Sha256::digest(jchtools_foundation::process_identity::user_session_key()?.as_bytes())
-    };
-    let mut text = if isolated.is_some() {
-        "test-".to_string()
-    } else {
-        String::with_capacity(16)
-    };
-    for byte in digest.iter().take(8) {
-        let _ = write!(text, "{byte:02x}");
-    }
-    Ok(text)
-}
-
 pub(crate) fn pipe_name() -> Result<String, String> {
-    Ok(format!(r"\\.\pipe\jchtools-snap-ocr-{}", hash()?))
+    jchtools_assets::snap_ocr_assets::pipe_name()
 }
 
 pub(crate) struct InstanceGuard(HANDLE);
@@ -151,7 +123,9 @@ impl Drop for RequestDeadline {
 
 /// 单实例锁是 Local（登录会话隔离），相同用户的不同远程登录会话不互相阻塞。
 pub(crate) fn claim_instance() -> Result<Option<InstanceGuard>, String> {
-    let name = wide(&format!("Local\\JchToolsSnapOcr-{}", hash()?));
+    let pipe = pipe_name()?;
+    let identity = pipe.rsplit_once('-').ok_or("后台实例身份无效")?.1;
+    let name = wide(&format!("Local\\JchToolsSnapOcr-{identity}"));
     // SAFETY: name 是 NUL 结尾宽字符串且在本函数存续期间有效；返回 NULL 表示创建失败。
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {

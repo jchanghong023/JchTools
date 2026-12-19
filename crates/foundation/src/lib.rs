@@ -6,6 +6,8 @@ pub mod download_http;
 pub mod logging;
 pub mod perf;
 pub mod process_identity;
+#[cfg(windows)]
+pub mod process_job;
 pub mod system_proxy;
 pub mod xberg_settings;
 

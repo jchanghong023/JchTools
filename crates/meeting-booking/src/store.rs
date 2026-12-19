@@ -4,10 +4,11 @@ use crate::windows::protect;
 use crate::{now, Form, Phase, Result, Task};
 use fs2::FileExt;
 use rusqlite::{params, Connection, TransactionBehavior};
+#[cfg(not(windows))]
+use std::process::Command;
 use std::{
     fs::{File, OpenOptions},
     path::PathBuf,
-    process::Command,
     time::Duration,
 };
 use uuid::Uuid;
@@ -312,13 +313,18 @@ pub fn start(form: Form, epoch: &str) -> Result<()> {
 }
 
 fn spawn(t: &Task) -> Result<()> {
+    #[cfg(windows)]
+    return jchtools_foundation::app_exit::ControlEndpoint::Background
+        .activate(&format!("meeting:{}", t.id))
+        .map(|_| ());
+    #[cfg(not(windows))]
+    return spawn_standalone(t);
+}
+
+#[cfg(not(windows))]
+fn spawn_standalone(t: &Task) -> Result<()> {
     let mut cmd = Command::new(&t.exe);
     cmd.arg("--meeting-booking-service").arg(&t.id);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     // 进程必须等到事务提交并取得租约后才能读取本次任务。
     tracing::info!(event="meeting_service_spawn_started", executable=%t.exe.display(), task_id=%t.id, argument="--meeting-booking-service", "启动会议预约后台");
     let child = cmd.spawn().map_err(|e| {

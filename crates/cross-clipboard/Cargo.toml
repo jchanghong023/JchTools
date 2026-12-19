@@ -1,0 +1,31 @@
+[package]
+name = "jchtools-cross-clipboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared cross-machine clipboard transport and receiver"
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+arboard = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+chrono = { workspace = true }
+fs2 = { workspace = true }
+image = { workspace = true }
+jchtools-file-core = { workspace = true }
+jchtools-foundation = { workspace = true }
+jchtools-git-tools = { workspace = true }
+jchtools-markdown = { workspace = true }
+jchtools-xberg = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

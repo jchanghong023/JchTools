@@ -1,6 +1,7 @@
 //! `protocol` 隔离端点回归（XB-22）：测试与 GUI 使用同一隔离控制端点，不接触用户服务。
 
 use super::*;
+use sha2::{Digest, Sha256};
 // 覆盖 XB-22：真实后台测试与 GUI 使用同一隔离控制端点，不接触用户服务。
 #[test]
 fn isolated_background_pipe_matches_gui_endpoint() {

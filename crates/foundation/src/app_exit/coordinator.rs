@@ -1,4 +1,7 @@
-use super::{expected_exe, key, message, pipe_name, verified_process, ExitGuard};
+use super::{
+    expected_exe, key, message, pipe_name, verified_process, ExitGuard, ModuleHandler, Phase,
+    MODULES, PAUSED,
+};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -7,6 +10,7 @@ use std::os::windows::{
     fs::OpenOptionsExt,
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
+use std::sync::{atomic::Ordering, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -172,13 +176,140 @@ fn participants() -> Result<Vec<Peer>, String> {
     Ok(peers)
 }
 
-/// 托盘工作线程执行。所有参与方暂停接单后才询问；提交前的任何错误都通过断开管道撤销。
+struct LocalPreparation {
+    modules: Vec<Weak<ModuleHandler>>,
+    restore: bool,
+    _exclusive: MutexGuard<'static, ()>,
+}
+
+static LOCAL_TRANSACTION: Mutex<()> = Mutex::new(());
+
+static RETRY_GUARD: Mutex<Option<ExitGuard>> = Mutex::new(None);
+
+struct ExitAttempt {
+    guard: Option<ExitGuard>,
+    committed: bool,
+}
+
+impl ExitAttempt {
+    fn begin() -> Result<Self, String> {
+        let previous = RETRY_GUARD.lock().map_err(|_| "退出恢复状态异常")?.take();
+        Ok(Self {
+            committed: previous.is_some(),
+            guard: Some(match previous {
+                Some(guard) => guard,
+                None => ExitGuard::acquire()?,
+            }),
+        })
+    }
+
+    fn finish(mut self) -> Result<ExitGuard, String> {
+        self.guard.take().ok_or_else(|| "退出保护已释放".into())
+    }
+}
+
+impl Drop for ExitAttempt {
+    fn drop(&mut self) {
+        if self.committed && self.guard.is_some() {
+            *RETRY_GUARD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.guard.take();
+        }
+    }
+}
+
+impl LocalPreparation {
+    fn begin() -> Result<Self, String> {
+        let exclusive = LOCAL_TRANSACTION.lock().map_err(|_| "后台退出事务异常")?;
+        let modules = MODULES.lock().map_err(|_| "后台退出登记异常")?;
+        Ok(Self {
+            modules: modules.clone(),
+            restore: !PAUSED.swap(true, Ordering::AcqRel),
+            _exclusive: exclusive,
+        })
+    }
+
+    fn phase(&self, phase: Phase) -> Result<Vec<String>, String> {
+        let mut labels = Vec::new();
+        let mut errors = Vec::new();
+        for handler in self.modules.iter().filter_map(Weak::upgrade) {
+            match handler(phase) {
+                Ok(result) => labels.extend(result),
+                Err(error) => errors.push(error),
+            }
+        }
+        if errors.is_empty() {
+            Ok(labels)
+        } else {
+            Err(errors.join("；"))
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.modules.iter().any(|module| module.strong_count() != 0)
+    }
+}
+
+impl Drop for LocalPreparation {
+    fn drop(&mut self) {
+        if self.restore {
+            let _ = self.phase(Phase::Cancel);
+            PAUSED.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub fn check_idle_modules() -> Result<(), String> {
+    let modules = LocalPreparation::begin()?;
+    require_idle(&modules)
+}
+
+fn require_idle(modules: &LocalPreparation) -> Result<(), String> {
+    let busy = modules.phase(Phase::Prepare)?;
+    if busy.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("后台仍在执行：{}；请等待后重试", busy.join("、")))
+    }
+}
+
+/// 应用内升级保持原有前台交接；这里仅停止统一宿主内已确认空闲的模块。
+pub fn stop_idle_modules(finish: impl FnOnce() -> Result<(), String>) -> Result<ExitGuard, String> {
+    let mut attempt = ExitAttempt::begin()?;
+    let mut modules = LocalPreparation::begin()?;
+    require_idle(&modules)?;
+    modules.restore = false;
+    attempt.committed = true;
+    modules.phase(Phase::Stop)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while modules.pending() {
+        if Instant::now() >= until {
+            return Err("后台模块尚未退出，请稍后重试".into());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    finish()?;
+    attempt.finish()
+}
+
 pub fn coordinate(
-    mut local: Vec<String>,
+    local: Vec<String>,
     confirm: impl FnOnce(&[String]) -> bool,
     waiting: impl FnOnce(),
 ) -> Result<Option<ExitGuard>, String> {
-    let guard = ExitGuard::acquire()?;
+    coordinate_checked(|| Ok(local), confirm, waiting)
+}
+
+/// 托盘工作线程执行。先暂停接单再查询在途任务；未提交时恢复原来状态。
+pub fn coordinate_checked(
+    local: impl FnOnce() -> Result<Vec<String>, String>,
+    confirm: impl FnOnce(&[String]) -> bool,
+    waiting: impl FnOnce(),
+) -> Result<Option<ExitGuard>, String> {
+    let mut attempt = ExitAttempt::begin()?;
+    let mut modules = LocalPreparation::begin()?;
+    let mut local = local()?;
+    local.extend(modules.phase(Phase::Prepare)?);
     let mut peers = Vec::new();
     for mut peer in participants()? {
         let response = peer.receive();
@@ -215,7 +346,9 @@ pub fn coordinate(
         return Ok(None);
     }
     waiting();
-    let mut errors = Vec::new();
+    modules.restore = false;
+    attempt.committed = true;
+    let mut errors: Vec<_> = modules.phase(Phase::Stop).err().into_iter().collect();
     for peer in &mut peers {
         if let Err(error) = peer.decide(b'S') {
             errors.push(format!("进程 {}：{error}", peer.pid));
@@ -225,12 +358,19 @@ pub fn coordinate(
         return Err(errors.join("；"));
     }
     let deadline = Instant::now() + Duration::from_secs(30);
-    while let Some(peer) = peers.iter().find(|p| !p.exited()) {
+    loop {
+        let peer = peers.iter().find(|peer| !peer.exited());
+        if peer.is_none() && !modules.pending() {
+            break;
+        }
         if Instant::now() >= deadline {
-            return Err(format!("进程 {} 仍在收尾，请稍后重试", peer.pid));
+            return Err(peer.map_or_else(
+                || "后台模块仍在收尾，请稍后重试".into(),
+                |peer| format!("进程 {} 仍在收尾，请稍后重试", peer.pid),
+            ));
         }
         std::thread::sleep(Duration::from_millis(30));
     }
     tracing::info!("窗口和独立后台已结束");
-    Ok(Some(guard))
+    attempt.finish().map(Some)
 }

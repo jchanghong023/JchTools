@@ -85,7 +85,7 @@ pub fn state_dir_unlogged() -> Result<PathBuf, String> {
 mod discovery;
 mod store;
 
-pub use discovery::bundled_directory;
+pub use discovery::{application_directory, bundled_directory};
 #[cfg(test)]
 use discovery::{test_bundle_override, BundleOverride};
 use discovery::{test_directory_override, valid_runtime_directory};

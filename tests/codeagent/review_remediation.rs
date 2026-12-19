@@ -641,13 +641,6 @@ fn uninstaller_stops_installed_pressure_and_snap_worker_or_keeps_payload() {
     const SNAP_READY: &str = "JCHTOOLS_TEST_UNINSTALL_SNAP_READY";
     const PRESSURE_MODE: &str = "--system-pressure-service";
 
-    // 无头替身仅占用截图后台的真实安装路径，不注册托盘、热键，也不加载 OCR 模型。
-    if let Some(ready) = std::env::var_os(SNAP_READY) {
-        std::fs::write(ready, b"ready").unwrap();
-        loop {
-            std::thread::park();
-        }
-    }
     if !isolated_case(NAME) {
         return;
     }
@@ -663,14 +656,42 @@ fn uninstaller_stops_installed_pressure_and_snap_worker_or_keeps_payload() {
     let portable = installed.join("portable");
     std::fs::create_dir(&portable).unwrap();
     let portable_worker = portable.join("snap-ocr-worker.exe");
+    // 测试运行器把未知参数报成 101，不等于旧截图后台明确返回的“不支持”码 2。
+    // 使用无头可执行夹具保留真实的维护退出边界，不注册热键、不加载模型。
+    let fixture = root.join("snap-maintenance-fixture.rs");
+    let fixture_exe = root.join("snap-maintenance-fixture.exe");
+    std::fs::write(
+        &fixture,
+        r#"#![windows_subsystem = "windows"]
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--maintenance-stop") {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("JCHTOOLS_TEST_STATE_DIR").expect("isolated fixture root"),
+        );
+        std::process::exit(if root.join("snap-maintenance-busy").exists() { 1 } else { 2 });
+    }
+    let ready = std::env::var_os("JCHTOOLS_TEST_UNINSTALL_SNAP_READY").expect("ready marker");
+    std::fs::write(ready, b"ready").unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+"#,
+    )
+    .unwrap();
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = review_remediation_run(
+        Command::new(compiler)
+            .arg("--edition=2021")
+            .arg(&fixture)
+            .arg("-o")
+            .arg(&fixture_exe),
+    );
+    assert!(compiled.success(), "必须能编译无头截图维护夹具");
     let start_snap = |image: &Path, marker: &str| {
         let ready = root.join(marker);
-        std::fs::copy(std::env::current_exe().unwrap(), image).unwrap();
-        let process = ReviewRemediationProcess::spawn(
-            Command::new(image)
-                .args(["--exact", NAME])
-                .env(SNAP_READY, &ready),
-        );
+        std::fs::copy(&fixture_exe, image).unwrap();
+        let process = ReviewRemediationProcess::spawn(Command::new(image).env(SNAP_READY, &ready));
         wait_for(|| ready.is_file());
         process
     };
@@ -705,6 +726,18 @@ fn uninstaller_stops_installed_pressure_and_snap_worker_or_keeps_payload() {
     std::fs::remove_dir(control_lock).unwrap();
 
     let mut snap = start_snap(&worker, "installed-snap.ready");
+    let busy = root.join("snap-maintenance-busy");
+    std::fs::write(&busy, b"busy").unwrap();
+    assert!(
+        !installer.uninstall().success(),
+        "新版统一后台拒绝停止时不得卸载"
+    );
+    assert!(
+        snap.wait(Duration::ZERO).is_none(),
+        "不得把忙碌当成旧版强制结束"
+    );
+    assert!(main.is_file() && worker.is_file() && cli.is_file());
+    std::fs::remove_file(busy).unwrap();
     assert!(installer.uninstall().success());
     assert!(pressure
         .wait(Duration::ZERO)

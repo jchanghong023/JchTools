@@ -33,15 +33,15 @@ const BAD_BRANCH: &str = "远端 jch-clipboard 是普通分支，跨机剪贴板
 const BAD_REPLY: &str = "Git 返回的分支或对象信息无效。";
 const CANCELLED: &str = "操作已取消。";
 
-pub(super) fn check(url: &str, cancel: &AtomicBool) -> Result<(), String> {
+pub fn check(url: &str, cancel: &AtomicBool) -> Result<(), String> {
     Session::new(url, cancel, true)?.probe().map(|_| ())
 }
 
-pub(super) fn latest(url: &str, cancel: &AtomicBool) -> Result<Option<String>, String> {
+pub(crate) fn latest(url: &str, cancel: &AtomicBool) -> Result<Option<String>, String> {
     Session::new(url, cancel, false)?.probe()
 }
 
-pub(super) fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Result<(), String> {
+pub fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Result<(), String> {
     wire::validate(items)?;
     let git = Session::new(url, cancel, false)?;
     let advertised = git.probe()?;
@@ -74,7 +74,7 @@ pub(super) fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Resul
     Ok(())
 }
 
-pub(super) fn receive(
+pub(crate) fn receive(
     url: &str,
     last: &str,
     cancel: &AtomicBool,

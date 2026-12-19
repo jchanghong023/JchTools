@@ -54,6 +54,76 @@ enum Entry {
     About,
 }
 
+#[cfg(windows)]
+pub(super) fn activation_message(args: impl Iterator<Item = std::ffi::OsString>) -> Option<String> {
+    let mut args = args.peekable();
+    if args
+        .peek()
+        .is_some_and(|argument| argument == "--update-activation")
+    {
+        args.next();
+        let uri = args.next()?.into_string().ok()?;
+        return args.next().is_none().then(|| format!("update:{uri}"));
+    }
+    Some(
+        match Entry::from_args(args) {
+            Entry::Extract => "open",
+            Entry::Snap => "snap",
+            Entry::Settings => "settings",
+            Entry::About => "about",
+        }
+        .into(),
+    )
+}
+
+#[cfg(windows)]
+fn wire_activation(
+    ui: &AppWindow,
+    listener: jchtools_foundation::app_exit::ControlListener,
+) -> Result<(), String> {
+    use slint::winit_030::WinitWindowAccessor;
+    let weak = ui.as_weak();
+    listener.start(move |message| {
+        if super::exit_paused() || jchtools_foundation::app_exit::exiting()? {
+            return Err("秒启工具箱正在退出".into());
+        }
+        let version = if let Some(uri) = message.strip_prefix("update:") {
+            Some(jchtools_assets::app_update::verify_activation(uri).ok_or("更新通知已失效")?)
+        } else if matches!(message.as_str(), "open" | "about" | "settings" | "snap") {
+            None
+        } else {
+            return Err("无法识别要打开的工具箱页面".into());
+        };
+        weak.upgrade_in_event_loop(move |ui| {
+            if super::exit_stopping() {
+                return;
+            }
+            match (version.as_deref(), message.as_str()) {
+                (Some(_), _) | (_, "about") => ui.invoke_navigation(1),
+                (_, "settings") => ui.invoke_navigation(7),
+                (_, "snap") => ui.invoke_select_tool("snap-ocr".into()),
+                _ => {}
+            }
+            if !ui.window().is_visible() {
+                if let Err(error) = ui.show() {
+                    tracing::warn!(%error, "无法显示已运行的主窗口");
+                    return;
+                }
+            }
+            super::cross_clipboard::restore_hidden_window(&ui);
+            ui.window().set_minimized(false);
+            let _ = ui
+                .window()
+                .with_winit_window(|window| window.focus_window());
+            if let Some(version) = version.filter(|version| !version.is_empty()) {
+                ui.invoke_update_install(version.into());
+            }
+        })
+        .map_err(|_| "工具箱主窗口已经关闭")?;
+        Ok(String::new())
+    })
+}
+
 impl Entry {
     fn from_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Self {
         let mut entry = Self::Extract;
@@ -326,6 +396,7 @@ pub(super) fn run_gui(
     hook: impl FnOnce(&AppWindow) + 'static,
     overrides: Option<EngineTestOverrides>,
     diagnostic: Option<std::rc::Weak<jchtools_foundation::logging::GuiGuard>>,
+    #[cfg(windows)] activation: Option<jchtools_foundation::app_exit::ControlListener>,
     #[cfg(feature = "perf-tracing")] startup: &Rc<StartupPerf>,
 ) -> Result<()> {
     let ui = {
@@ -452,6 +523,9 @@ pub(super) fn run_gui(
             };
             let controller = slot.get_or_init(|| super::cross_clipboard::wire(&ui, theme_root));
             if !isolated_test {
+                if entry != Entry::About {
+                    super::ensure_snap_supervisor(&state);
+                }
                 target.get_or_init(|| {
                     (
                         wire_scheduled_tasks(&ui),
@@ -503,6 +577,11 @@ pub(super) fn run_gui(
     {
         jchtools_foundation::perf_span!("gui_window_show");
         ui.show()?;
+    }
+    // 实例归属不依赖绘制通知；未绘制或不产生原生绘制事件时也必须能转发唤起。
+    #[cfg(windows)]
+    if let Some(listener) = activation {
+        wire_activation(&ui, listener).map_err(anyhow::Error::msg)?;
     }
     {
         jchtools_foundation::perf_span!("gui_window_center");

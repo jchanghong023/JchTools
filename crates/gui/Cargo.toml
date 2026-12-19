@@ -58,6 +58,7 @@ jchtools-file-core = { workspace = true }
 jchtools-assets = { workspace = true }
 jchtools-xberg = { workspace = true }
 jchtools-codeagent = { workspace = true }
+jchtools-cross-clipboard = { workspace = true }
 jchtools-directory-organizer = { workspace = true }
 jchtools-recursive-extract = { workspace = true }
 jchtools-markdown = { workspace = true }

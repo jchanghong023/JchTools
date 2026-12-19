@@ -10,7 +10,7 @@ default = []
 # 默认关闭；显式启用时同时编译截图阶段打点与共用性能日志层。
 perf-tracing = ["jchtools-foundation/perf-tracing"]
 # 仅隔离测试显式启用；发布的后台程序不能读取测试路径覆盖。
-test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks", "jchtools-assets/test-hooks"]
+test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks", "jchtools-assets/test-hooks", "jchtools-codeagent/test-hooks", "jchtools-scheduled-tasks/test-hooks", "jchtools-system-pressure/test-hooks"]
 
 [lib]
 name = "snap_ocr_worker"
@@ -18,6 +18,11 @@ name = "snap_ocr_worker"
 [[bin]]
 name = "snap-ocr-worker"
 path = "src/main.rs"
+
+[[test]]
+name = "background_host"
+path = "tests/background_host.rs"
+required-features = ["test-hooks"]
 
 [dependencies]
 jchtools-assets = { workspace = true }
@@ -50,6 +55,11 @@ i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"
 slint-build = "=1.19.1"
 
 [target.'cfg(windows)'.dependencies]
+jchtools-codeagent = { workspace = true }
+jchtools-cross-clipboard = { workspace = true }
+jchtools-meeting-booking = { workspace = true }
+jchtools-scheduled-tasks = { workspace = true }
+jchtools-system-pressure = { workspace = true }
 # 截图后台统一使用官方 Win32 绑定；额外的桌面/诊断接口供隔离验证使用。
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp",

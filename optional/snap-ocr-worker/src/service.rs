@@ -19,6 +19,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jchtools_foundation::app_exit::ExitGuard;
+mod modules;
 use serde_json::Value;
 
 use autostart::AutostartValue;
@@ -100,9 +101,10 @@ pub(crate) enum Command {
     Pipe(Value, mpsc::SyncSender<Value>, tracing::Span),
     UpdateShutdownChecked {
         start: bool,
-        result: Result<(), String>,
+        result: Result<Option<ExitGuard>, String>,
         response: mpsc::SyncSender<Value>,
     },
+    Maintenance(mpsc::SyncSender<Result<(), String>>),
     CaptureRequested,
     CopyCaptureRequested,
     Image(BgrImage, (i32, i32, i32, i32)),
@@ -125,7 +127,7 @@ pub(crate) enum Command {
     ForceExitFinished(Result<(), String>),
     ToggleAutostart,
     ExitRequested,
-    ExitWaiting(mpsc::SyncSender<()>),
+    ExitWaiting(mpsc::SyncSender<()>, bool),
     ExitCoordinated(Result<Option<ExitGuard>, String>),
     /// 托盘热键替换的迟到回执（S8-01）：保存流程进入待确认后由等待线程派发。
     HotkeyReplaced(Result<(), String>),
@@ -336,38 +338,6 @@ fn service_failure(error: String, stage: &'static str) -> String {
     error
 }
 
-/// 已有截图服务在运行时：经其控制管道转发一次设置请求后即结束本进程。
-fn forward_settings_to_running_service() -> Result<(), String> {
-    use std::io::Write;
-    tracing::debug!(event = "ocr_service_reused", "已有截图服务，转发设置请求");
-    let pipe_name =
-        protocol::pipe_name().map_err(|error| service_failure(error, "existing_pipe_identity"))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Ok(mut pipe) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pipe_name)
-        {
-            pipe.write_all(b"{\"command\":\"open-settings\"}\n")
-                .map_err(|_| {
-                    service_failure(
-                        "已有截图服务，但无法打开其设置".to_string(),
-                        "existing_pipe_write",
-                    )
-                })?;
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(service_failure(
-                "已有截图服务，但控制管道不可用".into(),
-                "existing_pipe_connect",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// 服务事件循环的每个计时心跳：泵送控制命令并执行停止检查与界面刷新。
 fn service_timer_tick(
     rx: &mpsc::Receiver<Command>,
@@ -391,15 +361,61 @@ fn service_timer_tick(
 }
 
 fn run_service_inner(autostart: bool) -> Result<Option<ExitGuard>, String> {
-    #[cfg(feature = "perf-tracing")]
-    let startup = tracing::info_span!(target: "perf", "screenshot_service_startup");
-    #[cfg(feature = "perf-tracing")]
-    let startup_entered = startup.enter();
-    let Some(_instance) =
+    let Some(instance) =
         protocol::claim_instance().map_err(|error| service_failure(error, "claim_instance"))?
     else {
-        return forward_settings_to_running_service().map(|()| None);
+        let request = if autostart { "login" } else { "resident" };
+        return jchtools_foundation::app_exit::ControlEndpoint::Background
+            .request(request)
+            .map(|_| None);
     };
+    run_resident(autostart, instance, None)
+}
+
+/// 独立 CLI 不初始化托盘、热键和调度；常驻入口可以接管现有引擎。
+pub fn run_temporary() -> Result<Option<ExitGuard>, String> {
+    use std::sync::atomic::AtomicU8;
+    let Some(instance) = protocol::claim_instance()? else {
+        return Ok(None);
+    };
+    let mode = Arc::new(AtomicU8::new(modules::TEMPORARY));
+    let maintenance = modules::Maintenance::default();
+    modules::listen(Arc::clone(&mode), maintenance.clone())?;
+    crate::xberg_runtime::start_in_host()?;
+    let grace = Instant::now() + Duration::from_secs(3);
+    loop {
+        let current = mode.load(Ordering::Acquire);
+        if matches!(current, modules::AUTOSTART | modules::MANUAL) {
+            return run_resident(current == modules::AUTOSTART, instance, Some(maintenance));
+        }
+        if Instant::now() >= grace
+            && mode
+                .compare_exchange(
+                    modules::TEMPORARY,
+                    modules::RETIRING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            if crate::xberg_runtime::retire_idle_host()? {
+                return Ok(None);
+            }
+            mode.store(modules::TEMPORARY, Ordering::Release);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn run_resident(
+    autostart: bool,
+    _instance: protocol::InstanceGuard,
+    maintenance: Option<modules::Maintenance>,
+) -> Result<Option<ExitGuard>, String> {
+    #[cfg(feature = "perf-tracing")]
+    let startup = tracing::info_span!(target: "perf", "screenshot_resident_startup");
+    #[cfg(feature = "perf-tracing")]
+    let startup_entered = startup.enter();
     // 登录自启代表新一轮用户登录；只有取得单实例后才解除上次退出抑制。
     // 普通启动与后台保活必须继续尊重用户在本会话内的明确退出。
     if autostart {
@@ -429,6 +445,16 @@ fn run_service_inner(autostart: bool) -> Result<Option<ExitGuard>, String> {
     // 其他实例不隐藏），登记当前已知的主程序路径。
     crate::capture_win::register_main_exe(settings.main_exe.as_deref());
     let (tx, rx) = mpsc::channel::<Command>();
+    let hosted_engine = maintenance.is_some();
+    let maintenance = maintenance.unwrap_or_default();
+    *maintenance.lock().map_err(|_| "后台维护入口状态异常")? = Some(tx.clone());
+    if !hosted_engine {
+        modules::listen(
+            Arc::new(std::sync::atomic::AtomicU8::new(modules::MANUAL)),
+            maintenance,
+        )
+        .map_err(|error| service_failure(error, "module_control"))?;
+    }
     let (work_tx, work_rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_events = tx.clone();
@@ -501,6 +527,11 @@ fn run_service_inner(autostart: bool) -> Result<Option<ExitGuard>, String> {
         .map_err(|error| service_failure(error, "pipe_start"))?;
     if let (Some(updates), Some(events)) = (&service.updates, clock_events) {
         updates.start(events);
+    }
+    if !hosted_engine {
+        if let Err(error) = crate::xberg_runtime::start_in_host() {
+            tracing::warn!(%error, "共享引擎控制未就绪；保留托盘和图片复制");
+        }
     }
     service.begin_model_load();
     #[cfg(feature = "perf-tracing")]

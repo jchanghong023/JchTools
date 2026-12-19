@@ -21,8 +21,10 @@ pub(crate) use background::{
     background_control_for_update, force_background_exit, resume_background,
     tray_background_control, tray_force_background_exit,
 };
-pub(crate) use client::request;
-pub(crate) use server::serve;
+pub(crate) use client::{request, startup_lease};
+pub(crate) use server::{
+    close_inherited_pipes, retire_idle_host, serve, start_in_host, wait_for_hosted_stop,
+};
 
 use super::{
     checked, diagnostic_command, diagnostic_error_kind, diagnostic_id, startup_config,

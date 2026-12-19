@@ -35,11 +35,21 @@ fn review_f40_pipe_identity_ignores_inherited_user_environment(
     std::env::set_var("USERPROFILE", r"C:\review-f40-first-profile");
     let endpoint = super::pipe_name()?;
     let token_key = jchtools_foundation::process_identity::user_session_key()?;
-    let digest = hex::encode(sha2::Sha256::digest(token_key.as_bytes()));
+    let install = std::env::current_exe()?
+        .parent()
+        .ok_or("无法定位测试程序目录")?
+        .canonicalize()?;
+    let scope = [
+        token_key.as_bytes(),
+        &[0],
+        install.as_os_str().as_encoded_bytes(),
+    ]
+    .concat();
+    let digest = hex::encode(sha2::Sha256::digest(scope));
     assert_eq!(
         endpoint,
         format!(r"\\.\pipe\jchtools-snap-ocr-{}", &digest[..16]),
-        "生产端点必须与 GUI 使用同一令牌身份摘要"
+        "生产端点必须同时匹配令牌身份与实际安装目录"
     );
     for (username, profile) in [
         (

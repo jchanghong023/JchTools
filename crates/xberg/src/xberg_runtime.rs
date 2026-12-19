@@ -110,6 +110,34 @@ pub fn serve() -> Result<(), String> {
     }
 }
 
+/// 统一后台内运行共享引擎控制，停止引擎不会结束宿主进程。
+#[cfg(windows)]
+pub fn start_in_host() -> Result<(), String> {
+    platform::start_in_host()
+}
+
+/// Windows 后台入口在初始化自身 IPC 前，释放启动方无关的捕获管道。
+#[cfg(windows)]
+pub fn release_launcher_pipes() {
+    platform::close_inherited_pipes();
+}
+
+/// 独立 CLI 的临时宿主没有剩余连接时回收引擎；此入口不写托盘退出标记。
+#[cfg(windows)]
+pub fn retire_idle_host() -> Result<bool, String> {
+    if !platform::retire_idle_host() {
+        return Ok(false);
+    }
+    platform::wait_for_hosted_stop(Duration::from_secs(5))?;
+    Ok(true)
+}
+
+/// 临时客户端在提交前建立租约，避免刚握手的后台被误判空闲。
+#[cfg(windows)]
+pub fn startup_lease(timeout: Duration) -> Result<std::fs::File, String> {
+    platform::startup_lease(timeout)
+}
+
 /// 每次请求独立连接代理，响应使用全局唯一 ID；图像与正文仅存在于内存。
 pub fn request(
     root: &Path,

@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use jchtools_foundation::app_exit::{coordinate, ExitGuard};
+use jchtools_foundation::app_exit::{coordinate_checked, ExitGuard};
 use serde_json::{json, Value};
 use slint::ComponentHandle;
 
@@ -21,7 +21,9 @@ use crate::result_window::ResultWindowHandle;
 
 impl Service {
     pub(super) fn intake_paused(&self) -> bool {
-        self.exit_preparing || self.exit_pending.is_some()
+        self.exit_preparing
+            || self.exit_pending.is_some()
+            || jchtools_foundation::app_exit::paused()
     }
 
     fn require_intake(&self) -> Result<(), String> {
@@ -119,7 +121,14 @@ impl Service {
     }
 
     pub(super) fn request_exit(&mut self) {
+        self.request_exit_with(None);
+    }
+
+    fn request_exit_with(&mut self, maintenance: Option<mpsc::SyncSender<Result<(), String>>>) {
         if self.exit_preparing || (self.exit_for_update && !self.stop_retry_needed) {
+            if let Some(reply) = maintenance {
+                let _ = reply.send(Err("后台正在退出，请稍后维护".into()));
+            }
             return;
         }
         if self.exit_pending.is_some() {
@@ -128,6 +137,9 @@ impl Service {
                 self.stop_worker();
             }
             self.open_settings();
+            if let Some(reply) = maintenance {
+                let _ = reply.send(Err("后台正在收尾，请稍后维护".into()));
+            }
             return;
         }
         self.exit_preparing = true;
@@ -143,42 +155,70 @@ impl Service {
         }
         let commands = self.commands.clone();
         let span = tracing::Span::current();
+        let failed = maintenance.clone();
         let launched = std::thread::Builder::new()
             .name("jchtools-app-exit".into())
             .spawn(move || {
                 let _entered = span.enter();
-                let outcome = (|| {
-                    let broker = crate::xberg_runtime::tray_background_control(false)
-                        .and_then(crate::xberg_runtime::checked)
-                        .map_err(|error| format!("无法核实共享 Xberg 的任务：{error}"))?;
-                    let active = broker["active"]
-                        .as_u64()
-                        .ok_or("无法核实共享 Xberg 的任务：后台状态不完整")?;
-                    if active > 0 {
-                        local.push("共享 Xberg 推理".into());
-                    }
-                    coordinate(local, confirm_app_exit, || {
+                let show_progress = std::cell::Cell::new(false);
+                let outcome = coordinate_checked(
+                    || {
+                        let broker = crate::xberg_runtime::tray_background_control(false)
+                            .and_then(crate::xberg_runtime::checked)
+                            .map_err(|error| format!("无法核实共享 Xberg 的任务：{error}"))?;
+                        let active = broker["active"]
+                            .as_u64()
+                            .ok_or("无法核实共享 Xberg 的任务：后台状态不完整")?;
+                        if active > 0 {
+                            local.push("共享 Xberg 推理".into());
+                        }
+                        Ok(local)
+                    },
+                    |tasks| {
+                        if maintenance.is_some() {
+                            return false;
+                        }
+                        show_progress.set(true);
+                        confirm_app_exit(tasks)
+                    },
+                    || {
                         // 退出提交已确认。先在线程安全边界取消本地复制，再停止其他服务。
                         let (ready, received) = mpsc::sync_channel(1);
-                        if commands.send(Command::ExitWaiting(ready)).is_ok() {
+                        if commands
+                            .send(Command::ExitWaiting(ready, show_progress.get()))
+                            .is_ok()
+                        {
                             let _ = received.recv();
                         }
-                    })
-                })();
+                    },
+                );
+                if let Some(reply) = maintenance {
+                    let response = match &outcome {
+                        Ok(Some(_)) => Ok(()),
+                        Ok(None) => Err("仍有任务，请先安全停止再维护".into()),
+                        Err(error) => Err(error.clone()),
+                    };
+                    let _ = reply.send(response);
+                }
                 let _ = commands.send(Command::ExitCoordinated(outcome));
             });
         if let Err(error) = launched {
+            if let Some(reply) = failed {
+                let _ = reply.send(Err(error.to_string()));
+            }
             self.finish_app_exit_preparation(Err(format!("无法启动退出协调：{error}")));
         }
     }
 
-    fn begin_exit_wait(&mut self) {
+    fn begin_exit_wait(&mut self, show_progress: bool) {
         self.exit_pending = Some(Instant::now());
         self.cancel_recognition();
         if let Some(updates) = &self.updates {
             updates.cancel_active();
         }
-        self.show_local_settings();
+        if show_progress {
+            self.show_local_settings();
+        }
     }
 
     fn finish_app_exit_preparation(&mut self, result: Result<Option<ExitGuard>, String>) {
@@ -190,9 +230,11 @@ impl Service {
             }
             outcome => {
                 self.exit_pending = None;
-                let _ = self.work.send(Work::ResumeKeepalive);
-                if let Some(updates) = &self.updates {
-                    updates.resume();
+                if !jchtools_foundation::app_exit::paused() {
+                    let _ = self.work.send(Work::ResumeKeepalive);
+                    if let Some(updates) = &self.updates {
+                        updates.resume();
+                    }
                 }
                 if let Err(error) = outcome {
                     self.show_exit_error(error);
@@ -294,7 +336,19 @@ impl Service {
         let result = std::thread::Builder::new()
             .name("jchtools-update-handoff".into())
             .spawn(move || {
-                let result = crate::xberg_runtime::background_control_for_update(start);
+                let result = (|| {
+                    use jchtools_foundation::app_exit::{check_idle_modules, stop_idle_modules};
+                    crate::xberg_runtime::background_control_for_update(false)?;
+                    if start {
+                        let guard = stop_idle_modules(|| {
+                            crate::xberg_runtime::background_control_for_update(true)
+                        })?;
+                        Ok(Some(guard))
+                    } else {
+                        check_idle_modules()?;
+                        Ok(None)
+                    }
+                })();
                 let _ = commands.send(Command::UpdateShutdownChecked {
                     start,
                     result,
@@ -309,25 +363,31 @@ impl Service {
     fn finish_update_shutdown(
         &mut self,
         start: bool,
-        result: Result<(), String>,
+        result: Result<Option<ExitGuard>, String>,
         response: mpsc::SyncSender<Value>,
     ) {
-        let result = if start {
+        if start {
             self.exit_stop_sent = false;
-            if result.is_ok() {
-                self.begin_stop();
-            } else {
+            if result.is_err() {
                 self.exit_pending = None;
                 self.exit_for_update = false;
-                let _ = self.work.send(Work::ResumeKeepalive);
-                if let Some(updates) = &self.updates {
-                    updates.resume();
+                if !jchtools_foundation::app_exit::paused() {
+                    let _ = self.work.send(Work::ResumeKeepalive);
+                    if let Some(updates) = &self.updates {
+                        updates.resume();
+                    }
                 }
             }
-            result
-        } else {
-            result.and_then(|()| self.check_update_idle())
-        };
+        }
+        let result = result.and_then(|guard| {
+            if start {
+                self.exit_guard = guard;
+                self.begin_stop();
+                Ok(())
+            } else {
+                self.check_update_idle()
+            }
+        });
         let _ = response.send(match result {
             Ok(()) => self.status(),
             Err(error) => json!({"ok":false,"error":error}),
@@ -516,6 +576,12 @@ impl Service {
             } => {
                 self.finish_update_shutdown(start, result, response);
             }
+            Command::Maintenance(response) => match self.check_update_idle() {
+                Ok(()) => self.request_exit_with(Some(response)),
+                Err(error) => {
+                    let _ = response.send(Err(error));
+                }
+            },
             Command::CaptureRequested | Command::CopyCaptureRequested => {
                 let copy = matches!(command, Command::CopyCaptureRequested);
                 if let Err(error) = self.request_screenshot(copy) {
@@ -622,8 +688,8 @@ impl Service {
             Command::CopyHotkeyReplaced(outcome) => self.finish_copy_hotkey_receipt(Some(outcome)),
             Command::CopyHotkeyReceiptTimedOut => self.finish_copy_hotkey_receipt(None),
             Command::ExitRequested => self.request_exit(),
-            Command::ExitWaiting(ready) => {
-                self.begin_exit_wait();
+            Command::ExitWaiting(ready, show_progress) => {
+                self.begin_exit_wait(show_progress);
                 let _ = ready.send(());
             }
             Command::ExitCoordinated(result) => self.finish_app_exit_preparation(result),

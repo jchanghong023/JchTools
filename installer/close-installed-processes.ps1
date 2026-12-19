@@ -13,6 +13,7 @@ Set-StrictMode -Version Latest
 Import-Module CimCmdlets -ErrorAction Stop
 $installPrefix = [IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\') + '\'
 $workingDirectory = $InstallDirectory
+$maintenanceSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
 if ($Uninstall) {
     $activeMain = [IO.Path]::GetFullPath($ControllerPath)
     $workingDirectory = [IO.Path]::GetDirectoryName($activeMain)
@@ -59,6 +60,7 @@ function Close-InstalledProcess($ProcessInfo) {
         # 固定进程句柄后再次核对真实映像；不按名称、父 PID 或历史 PID 杀进程。
         $null = $process.Handle
         if ($process.HasExited) { return }
+        if ($process.SessionId -ne $maintenanceSession) { throw '其他登录会话正在使用本安装，未结束其进程。' }
         $actualImage = $process.MainModule.FileName
         if (-not (Test-InstalledImage $actualImage) -or
             ($Uninstall -and $actualImage -ine $ProcessInfo.ExecutablePath)) {
@@ -77,6 +79,34 @@ function Close-InstalledProcess($ProcessInfo) {
         }
         throw
     } finally {
+        if ($null -ne $process) { $process.Dispose() }
+    }
+}
+
+# 新版截图入口也是统一宿主，不能沿用旧版「关闭截图客户进程」的强制终止路径。
+function Stop-BackgroundHost($ProcessInfo) {
+    if ([IO.Path]::GetFileName($ProcessInfo.ExecutablePath) -ine 'snap-ocr-worker.exe') { return $false }
+    $process = $null
+    $controller = $null
+    try {
+        try { $process = [Diagnostics.Process]::GetProcessById([int]$ProcessInfo.ProcessId) }
+        catch [ArgumentException] { return $true }
+        $null = $process.Handle
+        if ($process.HasExited) { return $true }
+        if ($process.SessionId -ne $maintenanceSession) { throw '其他登录会话正在使用统一后台，未发送维护请求。' }
+        $image = $process.MainModule.FileName
+        if (-not (Test-InstalledImage $image) -or $image -ine $ProcessInfo.ExecutablePath) {
+            throw '无法核实统一后台归属，未发送维护请求。'
+        }
+        $controller = Start-Process -FilePath $image -ArgumentList '--maintenance-stop' `
+            -WorkingDirectory ([IO.Path]::GetDirectoryName($image)) -WindowStyle Hidden -Wait -PassThru
+        if ($controller.ExitCode -eq 2) { return $false } # 旧版明确不支持统一后台维护命令。
+        if ($controller.ExitCode -ne 0 -or -not $process.WaitForExit(10000)) {
+            throw '统一后台仍有任务或未能安全退出，请在工具箱中停止任务后重试。'
+        }
+        return $true
+    } finally {
+        if ($null -ne $controller) { $controller.Dispose() }
         if ($null -ne $process) { $process.Dispose() }
     }
 }
@@ -118,7 +148,7 @@ function Stop-UninstallProcesses {
             $service = Get-ManagedService $processInfo
             if ($service) { $owned[$service] = $true }
             elseif ([IO.Path]::GetFileName($processInfo.ExecutablePath) -ieq 'snap-ocr-worker.exe') {
-                Close-InstalledProcess $processInfo
+                if (-not (Stop-BackgroundHost $processInfo)) { Close-InstalledProcess $processInfo }
             }
         } elseif ($processInfo.ExecutablePath -and $processInfo.CommandLine) {
             $service = Get-ManagedService $processInfo
@@ -185,11 +215,14 @@ try {
         exit 0
     }
     $services = @{}
+    foreach ($processInfo in @(Get-InstalledProcesses)) {
+        $null = Stop-BackgroundHost $processInfo
+    }
     # 先结束 GUI 及推理/截图等客户进程，防止它们在维护期间再次启动后台。
     foreach ($processInfo in @(Get-InstalledProcesses)) {
         $service = Get-ManagedService $processInfo
         if ($service) { $services[$service] = $true }
-        else { Close-InstalledProcess $processInfo }
+        elseif (-not (Stop-BackgroundHost $processInfo)) { Close-InstalledProcess $processInfo }
     }
     foreach ($service in @('codeagent', 'scheduled-tasks', 'system-pressure', 'meeting-booking')) {
         if (-not $services.ContainsKey($service)) { continue }
@@ -200,7 +233,7 @@ try {
     # 收尾处理初次快照之后的残留客户进程；受保护服务必须已经自然退出。
     foreach ($processInfo in @(Get-InstalledProcesses)) {
         if (Get-ManagedService $processInfo) { throw '维护服务仍在运行，已停止安装，不强制覆盖旧文件。' }
-        Close-InstalledProcess $processInfo
+        if (-not (Stop-BackgroundHost $processInfo)) { Close-InstalledProcess $processInfo }
     }
     $remaining = @(Get-InstalledProcesses)
     foreach ($processInfo in $remaining) {

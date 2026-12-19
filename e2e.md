@@ -19,6 +19,8 @@
 
 在隔离安装与状态目录记录各窗口、托盘图标、热键、进程路径、PID 和子进程。另开独立副本作对照。点主窗口 × 后确认后台仍可用，重开没有重复服务。分别在主窗口打开、已关闭时右键统一托盘选择「退出」：空闲不询问；有活动任务时先取消，确认原窗口与任务仍在，再次退出并确认，核对只提示一次、等待可见。确认本安装所属窗口、热键、托盘、所有服务和子进程消失，对照副本不受影响；重开仅一套后台，原登录启动选择未变。
 
+P-18 三进程验收：等待截图引擎就绪后，按登录 → 打开 → × → 托盘退出记录 2→3→2→0 的实际 PID。独立 CLI 和必要的临时子进程不算常驻角色。另测最小化到托盘保留窗口与草稿，双入口同时打开只保留唯一主界面、实际热键可用、长文档转换期间能取得截图识别结果，两者使用相同的 Xberg PID。仅模拟或数进程不能替代这些结果。用户会话已被其他安装的 Xberg 占用时，保留该事实，不结束测试范围外的引擎。
+
 ## 二、Slint MCP 无头端到端
 
 启用根包 feature `mcp-server = ["gui", "slint/mcp", "jchtools-ui/mcp-debug-info"]` 后，JchTools 二进制内嵌 Slint MCP 服务器（`i-slint-backend-testing` 1.19.1 的 `mcp_server.rs`）。运行期由 `SLINT_MCP_PORT` 激活；首次显示窗口后 HTTP 服务监听 `127.0.0.1:<port>`。无头模式的全部交互注入进程内事件，不碰真实键鼠，但不替代真实桌面或真实窗口验收。
@@ -51,7 +53,7 @@ target\debug\JchTools.exe
 
 - `SLINT_BACKEND=headless` 需要软件渲染器，workspace 的 `slint` 依赖已启用 `renderer-software`。
 - 启动成功的标志是 stderr 出现 `Slint MCP server listening on http://127.0.0.1:8765/mcp`。
-- 结束无头 GUI 可用 Ctrl+C 或 `taskkill /PID <GUI pid>`（无头窗口没有关闭按钮）；GUI 退出不等于常驻后台退出。随后在**同一套隔离环境**中用本次受检 EXE 发送停止请求：默认启动的定时任务后台执行 `target\debug\JchTools.exe --scheduled-tasks-service --stop`；若本次触发了 CodeAgent 中心后台、会议预约或系统压力后台，再分别执行 `target\debug\JchTools.exe --codeagent-service --stop`、`--meeting-booking-service --stop`、`--system-pressure-service --stop`，等待本轮隔离后台自然退出。不要按映像名清场真实用户或其他目录的后台。
+- 结束无头 GUI 可用 Ctrl+C 或 `taskkill /PID <GUI pid>`（无头窗口没有关闭按钮）；GUI 退出不等于常驻后台退出。随后在**同一套隔离环境**中用本次受检 `snap-ocr-worker.exe --maintenance-stop` 请求空闲后台退出，确认属于本轮的 PID 已结束。后台仍忙会拒绝维护，取证后走对应任务停止流程；不要按映像名清场真实用户或其他目录的后台。
 - 端口冲突时换端口重试不算 flaky；`SLINT_MCP_PORT` 值非法时进程打印 `SLINT_MCP_PORT: invalid port number` 且不启动服务器。
 - CodeAgent 的状态目录、绝对路径缺失凭据与测试注册表三个覆盖必须成套设置；缺项、仅设状态目录、相对路径或非法注册表前缀都会拒绝回退真实凭据或注册表。上述缺失凭据路径用于观察去敏失败状态，不读取真实 Token。
 - 自动化启动使用 `scripts.gui_smoke.start_owned_process`：暂停创建 → 绑定独占 Windows Job → 恢复执行；stdout / stderr 写入 `.tmp/` 下本轮文件。业务交互前还须确认本轮 GUI PID、角色、新日志启动事件与隔离 SQLite，旧数据库存在不能证明当前程序启用了 `test-hooks`。结束时等待 GUI 自身退出、显式停止本轮后台并关闭 owner，不用输出管道 EOF 代替进程退出判定。

@@ -586,6 +586,35 @@ fn run_with_startup(
     .map(Rc::new);
     let span = jchtools_foundation::logging::operation_span("gui", "run");
     let _entered = span.enter();
+    #[cfg(windows)]
+    let activation = if overrides.is_none() && !cfg!(test) {
+        use jchtools_foundation::app_exit::{exiting, ControlEndpoint};
+        if exiting().map_err(anyhow::Error::msg)? {
+            return Ok(());
+        }
+        match ControlEndpoint::Foreground
+            .claim()
+            .map_err(anyhow::Error::msg)?
+        {
+            Some(listener) => Some(listener),
+            None => {
+                if let Some(message) = run::activation_message(std::env::args_os().skip(1)) {
+                    ControlEndpoint::Foreground
+                        .request(&message)
+                        .map_err(anyhow::Error::msg)?;
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--update-activation"))
+        && !jchtools_assets::app_update::accept_activation(args)
+    {
+        return Ok(());
+    }
     #[cfg(feature = "perf-tracing")]
     let startup = Rc::new(run::StartupPerf::new(startup_started, span.clone()));
     #[cfg(feature = "perf-tracing")]
@@ -602,6 +631,8 @@ fn run_with_startup(
         hook,
         overrides,
         diagnostic.as_ref().map(Rc::downgrade),
+        #[cfg(windows)]
+        activation,
         #[cfg(feature = "perf-tracing")]
         &startup,
     );

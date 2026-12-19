@@ -46,7 +46,7 @@ fn unified_exit_commit_invalidates_copy_and_defers_local_stop_until_peers_finish
     service.copy_jobs.insert(1);
 
     let (ready, received) = mpsc::sync_channel(1);
-    service.handle(Command::ExitWaiting(ready));
+    service.handle(Command::ExitWaiting(ready, true));
     received.try_recv()?;
     assert_eq!(
         *copy_state.lock().map_err(|_| "复制状态锁已中毒")?,
@@ -180,7 +180,7 @@ fn review_remediation_dead_tray_case(
         // 不调用会弹出原生确认框的协调器，只覆盖托盘故障后的本地安全收尾。
         service.exit_preparing = true;
         let (ready, received) = mpsc::sync_channel(1);
-        service.handle(Command::ExitWaiting(ready));
+        service.handle(Command::ExitWaiting(ready, true));
         received.try_recv()?;
         service.exit_preparing = false;
         service.exit_pending = Some(

@@ -12,9 +12,10 @@ categories.workspace = true
 default-run = "jchocr"
 
 [features]
-test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks"]
+test-hooks = ["jchtools-foundation/test-hooks", "jchtools-xberg/test-hooks", "jchtools-assets/test-hooks"]
 
 [dependencies]
+jchtools-assets = { workspace = true }
 jchtools-foundation = { workspace = true, features = ["download-http"] }
 jchtools-xberg = { workspace = true }
 base64 = { workspace = true }

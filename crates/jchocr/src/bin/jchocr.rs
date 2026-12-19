@@ -1,7 +1,9 @@
-//! 控制台入口；共享运行时以内部代理模式重新启动本程序。
+//! 控制台入口；正式构建连接统一后台中的共享运行时。
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let code = if args.first().is_some_and(|arg| arg == "--xberg-broker") {
+    let code = if cfg!(feature = "test-hooks")
+        && args.first().is_some_and(|arg| arg == "--xberg-broker")
+    {
         if let Some(guard) = jchtools_foundation::xberg_settings::state_dir()
             .ok()
             .as_deref()

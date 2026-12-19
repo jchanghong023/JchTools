@@ -4,6 +4,7 @@ use jchtools_foundation::app_exit;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::PathBuf;
+#[cfg(feature = "test-hooks")]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -268,13 +269,14 @@ pub fn stop() -> Result<()> {
     };
     std::fs::write(root.join("codeagent-service.stop"), b"stop")
         .map_err(|_| "发送 CodeAgent 维护请求失败")?;
-    if let Some(process) = process {
+    if let Some(process) = process.filter(|_| !app_exit::ControlEndpoint::Background.owns_pid(pid))
+    {
         // SAFETY: OwnedHandle 保证句柄在整个有界等待期间有效。
         if unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 15_000) } != WAIT_OBJECT_0 {
             return Err("等待 CodeAgent 后台自然退出失败".into());
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while is_running()? {
         if Instant::now() >= deadline {
             return Err("CodeAgent 后台单实例锁尚未释放".into());
@@ -337,9 +339,13 @@ fn publish(state: &Status) -> Result<()> {
 
 /// CA-05：调用方只启动并观察，不拥有服务；单实例的最终裁决在服务持有的文件锁。
 pub fn ensure_started() -> Result<Status> {
-    ensure_started_with(std::env::current_exe().map_err(|_| "定位 CodeAgent 后台程序失败")?)
+    if !is_running()? {
+        app_exit::ControlEndpoint::Background.activate("codeagent")?;
+    }
+    wait_until_service_ready()
 }
 
+#[cfg(feature = "test-hooks")]
 fn ensure_started_with(executable: PathBuf) -> Result<Status> {
     // 状态存储不可用不能阻止首次启动；先只观察独占锁，再读取安全状态。
     let running = is_running()?;
@@ -372,6 +378,10 @@ fn ensure_started_with(executable: PathBuf) -> Result<Status> {
             "CodeAgent 独立后台已启动"
         );
     }
+    wait_until_service_ready()
+}
+
+fn wait_until_service_ready() -> Result<Status> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         let current = status()?;
@@ -833,13 +843,18 @@ pub fn serve() -> Result<()> {
     .map_err(|_| "发布 CodeAgent 后台进程身份失败")?;
     // 锁保持到服务进程真正结束（包括 main 的日志刷盘），不在 serve 返回时提前释放。
     static PROCESS_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-    PROCESS_LOCK
-        .set(lock)
-        .map_err(|_| "CodeAgent 后台进程锁已登记")?;
+    let hosted_lock = if app_exit::hosting_modules() {
+        Some(lock)
+    } else {
+        PROCESS_LOCK
+            .set(lock)
+            .map_err(|_| "CodeAgent 后台进程锁已登记")?;
+        None
+    };
     drop(control);
     let intake = Intake::default();
     let listener = intake.clone();
-    app_exit::listen(move |phase| Ok(listener.phase(phase)))?;
+    let lifetime = app_exit::listen_module(move |phase| Ok(listener.phase(phase)))?;
     let connection = service_db().ok();
     let (interval_seconds, mut auto_sync) = connection
         .as_ref()
@@ -945,5 +960,7 @@ pub fn serve() -> Result<()> {
         app_exit = exiting,
         "CodeAgent 后台已停止"
     );
+    drop(hosted_lock);
+    drop(lifetime);
     Ok(())
 }

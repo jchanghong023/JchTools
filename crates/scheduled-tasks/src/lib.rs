@@ -118,6 +118,9 @@ pub fn read_log(run_id: i64) -> Result<RunLog, String> {
 }
 /// Start or reuse the independent service without querying the task list.
 pub fn ensure_started() -> Result<(), String> {
+    #[cfg(windows)]
+    return service::ensure_hosted();
+    #[cfg(not(windows))]
     service::ensure_started(std::env::current_exe().map_err(|_| "无法定位定时任务后台程序")?)
 }
 pub fn serve() -> Result<(), String> {
