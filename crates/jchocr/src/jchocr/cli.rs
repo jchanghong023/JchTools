@@ -33,7 +33,7 @@ impl Failure {
         }
     }
     fn usage(message: &str) -> Self {
-        Self::new(2, "usage", format!("{message}；用法请见 jchocr --help"))
+        Self::new(2, "usage", format!("{message}。查看用法：jchocr --help"))
     }
     pub(super) fn input(message: &str) -> Self {
         Self::new(2, "input", message)
@@ -53,7 +53,9 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, Failure> {
             }
             Some("--help" | "help" | "--version") => {
                 if information.is_some() {
-                    return Err(Failure::usage("帮助和版本命令只能选择一个"));
+                    return Err(Failure::usage(
+                        "--help、help 和 --version 只能选一个，不能重复",
+                    ));
                 }
                 information = Some(if arg == "--version" {
                     Command::Version
@@ -63,43 +65,46 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, Failure> {
                 continue;
             }
             Some("--stdin") => Input::Stdin,
-            Some("--base64") => Input::Base64(
-                args.next()
-                    .cloned()
-                    .ok_or_else(|| Failure::usage("--base64 需要 Base64 值或 '-'"))?,
-            ),
+            Some("--base64") => Input::Base64(args.next().cloned().ok_or_else(|| {
+                Failure::usage("--base64 后需要一个值；从标准输入读取请用 --base64 -")
+            })?),
+            Some("--json") => return Err(Failure::usage("--json 只需指定一次")),
             Some(value) if value.starts_with('-') => {
-                return Err(Failure::usage("未知或重复的选项"))
+                return Err(Failure::usage("未知选项，请检查选项名称"))
             }
             Some(value) if value.contains("://") => {
-                let url =
-                    url::Url::parse(value).map_err(|_| Failure::input("HTTP(S) 图片 URL 无效"))?;
+                let url = url::Url::parse(value)
+                    .map_err(|_| Failure::input("图片 URL 无效，请提供完整的 HTTP(S) 地址"))?;
                 if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-                    return Err(Failure::input("图片 URL 仅接受 HTTP 或 HTTPS"));
+                    return Err(Failure::input("请使用包含主机名的 HTTP 或 HTTPS 图片地址"));
                 }
                 Input::Url(url.to_string())
             }
             _ => {
                 let path = PathBuf::from(arg);
                 if !path.is_absolute() {
-                    return Err(Failure::input("本地图片路径必须为绝对路径"));
+                    return Err(Failure::input(
+                        "不接受相对路径，请提供图片的绝对路径，或用 --stdin 传入图片字节",
+                    ));
                 }
                 Input::File(path)
             }
         };
         if input.replace(next_input).is_some() {
-            return Err(Failure::usage("必须且只能选择一种图片输入"));
+            return Err(Failure::usage(
+                "检测到多个输入，每次只能识别一张图片，请分开调用",
+            ));
         }
     }
     if let Some(command) = information {
         if input.is_some() {
-            return Err(Failure::usage("帮助或版本命令不能与图片输入组合"));
+            return Err(Failure::usage("查看帮助或版本时请移除图片输入"));
         }
         return Ok(command);
     }
-    input
-        .map(Command::Recognize)
-        .ok_or_else(|| Failure::usage("必须提供图片输入"))
+    input.map(Command::Recognize).ok_or_else(|| {
+        Failure::usage("缺少图片，请提供绝对路径、HTTP(S) URL、--stdin 或 --base64 值")
+    })
 }
 
 fn read_stdin() -> Result<Vec<u8>, Failure> {
@@ -126,7 +131,15 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
                     tracing::warn!(component = "jchocr", event = "image_file_read_failed", %operation_id, path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "本地图片读取失败");
                 }
             }
-            result.map_err(|_| Failure::input("无法读取本地图片文件"))
+            result.map_err(|error| {
+                Failure::input(match error.kind() {
+                    std::io::ErrorKind::NotFound => "找不到图片文件，请检查路径和文件名",
+                    std::io::ErrorKind::PermissionDenied => {
+                        "无法访问图片，请确认路径指向文件且有读取权限"
+                    }
+                    _ => "无法读取图片文件，请检查文件是否可访问",
+                })
+            })
         }
         Input::Stdin => read_stdin(),
         Input::Base64(value) => {
@@ -141,7 +154,11 @@ pub(super) fn local_bytes(input: Input) -> Result<Vec<u8>, Failure> {
             encoded.retain(|byte| !byte.is_ascii_whitespace());
             base64::engine::general_purpose::STANDARD
                 .decode(encoded)
-                .map_err(|_| Failure::input("标准 Base64 图片输入无效"))
+                .map_err(|_| {
+                    Failure::input(
+                        "Base64 无效，请传入完整的标准 Base64 文本，不要包含 data: URL 前缀",
+                    )
+                })
         }
         Input::Url(_) => unreachable!("URL 输入在 Xberg 预检后下载"),
     }

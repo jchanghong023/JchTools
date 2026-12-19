@@ -17,29 +17,35 @@ use cli::Input;
 #[cfg(all(test, windows, feature = "test-hooks"))]
 use download::fetch_image;
 
-const HELP: &str = r#"jchocr - 图片 OCR
+const HELP: &str = r#"jchocr - 从单张图片提取文字
 
-用法：
+用法（每次只选一种输入）
   jchocr <图片绝对路径或HTTP(S) URL> [--json]
   jchocr --stdin [--json]
-  jchocr --base64 <Base64值或-> [--json]
-  jchocr --help | help
-  jchocr --version
+  jchocr --base64 <值或-> [--json]
+  jchocr --help | help | --version
 
-每次只选一种输入；不接受相对路径。
---stdin 读取原始图片字节；--base64 - 从 stdin 读取 Base64，忽略空白。
-URL 仅限 HTTP(S)；Base64 不接受 data: URL。
-常见格式：PNG、JPEG、BMP、GIF、TIFF、WebP，实际支持由引擎决定。
+输入
+  本地文件只接受绝对路径。网络图片只接受 HTTP(S) URL。
+  --stdin       从标准输入读取原始图片字节。
+  --base64 值   使用标准 Base64，忽略空白，不接受 data: URL。
+  --base64 -    从标准输入读取 Base64 文本，适合长输入。
+  使用标准输入时，写完后关闭输入流（EOF）。
+  常见格式：PNG、JPEG、BMP、GIF、TIFF、WebP（以引擎支持为准）。
 
-输出：
-  默认 stdout：UTF-8 OCR 原文，保留空格和换行。
+成功（退出码 0，读取 stdout）
+  默认 stdout：UTF-8 原文，保留空格和换行。
   --json stdout：{"ok":true,"text":"..."}
-  无文字：成功，text 为空。
-  失败只写 stderr；--json：{"ok":false,"error_kind":"...","error":"..."}
-  error_kind：usage、input、xberg、network、inference、runtime。
+  未识别到文字也算成功：默认无输出，JSON 中 text 为空字符串。
 
-退出码：0 成功；2 参数或输入错误；3 Xberg 或所需资产不可用；
-        1 下载、推理或运行错误。
+失败（退出码非 0，只读取 stderr）
+  默认 stderr：jchocr: 错误说明
+  --json stderr：{"ok":false,"error_kind":"...","error":"..."}
+
+退出码：0 成功。失败时按 error_kind 处理：
+  1  network / inference / runtime  下载、识别或运行失败
+  2  usage / input                  检查参数或图片输入
+  3  xberg                          检查 OCR 引擎和所需文件
 "#;
 
 fn report(error: &Failure, json_output: bool) -> i32 {
@@ -124,7 +130,7 @@ fn print_stdout(bytes: &[u8], json_output: bool) -> i32 {
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
         Ok(()) => 0,
         Err(_) => report(
-            &Failure::new(1, "runtime", "无法向标准输出写入 UTF-8 正文"),
+            &Failure::new(1, "runtime", "无法写入标准输出，请检查输出管道或重定向目标"),
             json_output,
         ),
     }

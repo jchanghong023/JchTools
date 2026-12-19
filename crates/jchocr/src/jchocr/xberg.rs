@@ -20,21 +20,23 @@ fn selected_xberg() -> Result<PathBuf, Failure> {
             Failure::new(
                 3,
                 "xberg",
-                "未找到有效的 Xberg。请在秒启工具箱设置页检查状态，并从安装包修复随包资产。",
+                "未找到 OCR 引擎 Xberg。请在秒启工具箱的「设置」中检查状态，必要时用安装包修复。",
             )
         })?;
     if !root.is_absolute() {
         return Err(Failure::new(
             3,
             "xberg",
-            "所选 Xberg 目录无效。请在秒启工具箱设置页重新配置 Xberg。",
+            "Xberg 目录无效。请在秒启工具箱的「设置」中检查引擎目录。",
         ));
     }
     jchtools_xberg::xberg_runtime::validate_assets(&root, "snapshot").map_err(|error| {
         Failure::new(
             3,
             "xberg",
-            format!("{error}。请在秒启工具箱设置页检查状态，并从安装包修复 Xberg 截图资产。"),
+            format!(
+                "{error}。请在秒启工具箱的「设置」中检查 Xberg 状态，并用安装包修复截图识别组件。"
+            ),
         )
     })?;
     Ok(root)
@@ -49,7 +51,11 @@ fn ensure_background() -> Result<Option<std::fs::File>, Failure> {
     if jchtools_foundation::app_exit::exiting()
         .map_err(|error| Failure::new(1, "runtime", error))?
     {
-        return Err(Failure::new(1, "runtime", "秒启工具箱正在退出"));
+        return Err(Failure::new(
+            1,
+            "runtime",
+            "秒启工具箱正在退出，请等待退出完成后重试",
+        ));
     }
     jchtools_xberg::xberg_runtime::resume_background()
         .map_err(|error| Failure::new(1, "runtime", error))?;
@@ -71,7 +77,11 @@ fn ensure_background() -> Result<Option<std::fs::File>, Failure> {
         if jchtools_foundation::app_exit::exiting()
             .map_err(|error| Failure::new(1, "runtime", error))?
         {
-            return Err(Failure::new(1, "runtime", "秒启工具箱正在退出"));
+            return Err(Failure::new(
+                1,
+                "runtime",
+                "秒启工具箱正在退出，请等待退出完成后重试",
+            ));
         }
         let start = match child.as_mut() {
             None => true,
@@ -113,7 +123,7 @@ fn ensure_background() -> Result<Option<std::fs::File>, Failure> {
             return Ok(Some(lease));
         }
     }
-    Err(Failure::new(1, "runtime", "等待 OCR 后台就绪超时"))
+    Err(Failure::new(1, "runtime", "OCR 后台启动超时，请稍后重试"))
 }
 
 pub(super) fn recognize(input: Input) -> Result<String, Failure> {
@@ -125,13 +135,13 @@ pub(super) fn recognize(input: Input) -> Result<String, Failure> {
         input => {
             let bytes = local_bytes(input)?;
             if bytes.is_empty() {
-                return Err(Failure::input("图片输入为空"));
+                return Err(Failure::input("图片内容为空，请检查文件或传入的图片数据"));
             }
             (selected_xberg()?, bytes)
         }
     };
     if bytes.is_empty() {
-        return Err(Failure::input("图片输入为空"));
+        return Err(Failure::input("下载内容为空，请确认 URL 直接返回图片"));
     }
     tracing::info!(component = "jchocr", event = "ocr_image_handoff_started", runtime_dir = %root.display(), image_bytes = bytes.len(), command = "ocr_snapshot", "向共享引擎提交图片");
     #[cfg(windows)]
@@ -147,8 +157,8 @@ pub(super) fn recognize(input: Input) -> Result<String, Failure> {
                     3,
                     "xberg",
                     format!(
-                        "{}。请在秒启工具箱设置页检查状态，并从安装包修复 Xberg 截图资产。",
-                        response["error"].as_str().unwrap_or("Xberg 截图资产不可用")
+                        "{}。请在秒启工具箱的「设置」中检查 Xberg 状态，并用安装包修复截图识别组件。",
+                        response["error"].as_str().unwrap_or("Xberg 截图识别组件不可用")
                     ),
                 ));
             }

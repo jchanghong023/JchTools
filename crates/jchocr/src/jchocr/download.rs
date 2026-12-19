@@ -48,7 +48,11 @@ fn image_download_over_budget(stage: &'static str) -> Failure {
         reason = "message_budget_exceeded",
         "图片下载超过共享协议容量预算"
     );
-    Failure::new(1, "network", "图片下载超过共享协议容量预算")
+    Failure::new(
+        1,
+        "network",
+        format!("图片超过下载上限（{MAX_DOWNLOADED_IMAGE_BYTES} 字节），请压缩图片后重试"),
+    )
 }
 
 pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
@@ -80,7 +84,7 @@ pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
                     return Err(Failure::new(
                         1,
                         "network",
-                        "图片下载达到 HTTP 重定向次数上限",
+                        "图片重定向次数过多，请提供图片的直接地址",
                     ));
                 }
                 stage = "redirect_location";
@@ -88,7 +92,13 @@ pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
                     .headers()
                     .get("location")
                     .and_then(|value| value.to_str().ok())
-                    .ok_or_else(|| Failure::new(1, "network", "图片重定向缺少 Location 响应头"))?;
+                    .ok_or_else(|| {
+                        Failure::new(
+                            1,
+                            "network",
+                            "服务器未返回有效的重定向地址，请提供图片的直接地址",
+                        )
+                    })?;
                 stage = "redirect_source";
                 let source = url::Url::parse(&url)
                     .map_err(|_| Failure::new(1, "network", "图片重定向源地址无效"))?;
@@ -100,7 +110,7 @@ pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
                     return Err(Failure::new(
                         1,
                         "network",
-                        "图片重定向无效，禁止 HTTPS 降级或携带凭据",
+                        "已拒绝图片重定向，请提供不含凭据的 HTTPS 图片直链",
                     ));
                 }
                 tracing::info!(component = "jchocr", event = "image_download_redirect", %request_id, attempt, redirect_hop = hop, source = %url_origin(&url), target = %url_origin(target.as_str()), http_status = response.status().as_u16(), "图片下载跟随重定向");
@@ -144,7 +154,7 @@ pub(super) fn fetch_image(mut url: String) -> Result<Vec<u8>, Failure> {
                 .into_reader()
                 .take(MAX_DOWNLOADED_IMAGE_BYTES + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|_| Failure::new(1, "network", "无法读取下载的图片"))?;
+                .map_err(|_| Failure::new(1, "network", "读取图片响应失败，请检查网络后重试"))?;
             if bytes.len() as u64 > MAX_DOWNLOADED_IMAGE_BYTES {
                 return Err(image_download_over_budget("body"));
             }
