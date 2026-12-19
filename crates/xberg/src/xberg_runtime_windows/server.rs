@@ -775,11 +775,20 @@ fn spawn_broker_watchdog(
                         "停止看门狗已完成共享引擎终结处理（XB-23）"
                     );
                 }
-                tracing::info!(
-                    event = "xberg_broker_stopped",
-                    elapsed_ms = logging::elapsed_ms(started),
-                    "共享引擎已回收，报告宿主"
-                );
+                if HOST.get().is_some() {
+                    tracing::info!(
+                        event = "xberg_broker_stopped",
+                        elapsed_ms = logging::elapsed_ms(started),
+                        "共享引擎已回收，报告宿主"
+                    );
+                } else {
+                    tracing::info!(
+                        event = "xberg_broker_stopped",
+                        exit_code = 0,
+                        elapsed_ms = logging::elapsed_ms(started),
+                        "共享代理已结束，准备退出"
+                    );
+                }
                 drop(slot);
                 stopped();
                 return;
