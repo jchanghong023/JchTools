@@ -41,6 +41,7 @@ PRODUCTION_CRATES = (
     "system-pressure",
     "jchocr",
     "cross-clipboard",
+    "welink-forwarding",
     "ui",
     "gui",
 )

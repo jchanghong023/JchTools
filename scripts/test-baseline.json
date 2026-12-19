@@ -3971,6 +3971,13 @@
       "body": "7fcecda3376bb1fe"
     },
     {
+      "file": "crates/gui/src/gui/welink_forwarding.rs",
+      "name": "welink_controls_follow_metadata_and_confirmed_service_state",
+      "ignored": false,
+      "cfg": null,
+      "body": "7f9f2afbaadbdb25"
+    },
+    {
       "file": "crates/gui/src/registry.rs",
       "name": "registry_ids_unique_and_fields_nonempty",
       "ignored": false,
@@ -5600,6 +5607,153 @@
       "ignored": false,
       "cfg": null,
       "body": "e4b0a9d90374f35f"
+    },
+    {
+      "file": "crates/welink-forwarding/src/credentials.rs",
+      "name": "wf_07_failed_atomic_replace_preserves_the_key",
+      "ignored": false,
+      "cfg": null,
+      "body": "73cfcc08e001aee6"
+    },
+    {
+      "file": "crates/welink-forwarding/src/credentials.rs",
+      "name": "wf_07_protected_key_lifecycle_never_uses_legacy_environment",
+      "ignored": false,
+      "cfg": null,
+      "body": "1266d9456ebea90c"
+    },
+    {
+      "file": "crates/welink-forwarding/src/history.rs",
+      "name": "wf_03_chooses_the_newest_matching_redomp_group_and_keeps_its_renamed_rows",
+      "ignored": false,
+      "cfg": null,
+      "body": "f81a53e2a5d932ed"
+    },
+    {
+      "file": "crates/welink-forwarding/src/history.rs",
+      "name": "wf_03_does_not_fall_back_to_another_group",
+      "ignored": false,
+      "cfg": null,
+      "body": "1b076d4e4e22b486"
+    },
+    {
+      "file": "crates/welink-forwarding/src/history.rs",
+      "name": "wf_03_wf_04_projects_ordered_records_with_cdata_and_raw_filelist",
+      "ignored": false,
+      "cfg": null,
+      "body": "a716a028584fa43a"
+    },
+    {
+      "file": "crates/welink-forwarding/src/queue/tests.rs",
+      "name": "missing_published_archive_keeps_pending_state",
+      "ignored": false,
+      "cfg": null,
+      "body": "43312c78ebd9df44"
+    },
+    {
+      "file": "crates/welink-forwarding/src/queue/tests.rs",
+      "name": "quiet_window_restarts_at_last_message_and_names_do_not_collide",
+      "ignored": false,
+      "cfg": null,
+      "body": "ae3db16e76243be1"
+    },
+    {
+      "file": "crates/welink-forwarding/src/queue/tests.rs",
+      "name": "restart_keeps_original_archive_then_sends_later_records",
+      "ignored": false,
+      "cfg": null,
+      "body": "76769e129da0edfe"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "advances_only_persisted_records_and_skips_the_offline_interval",
+      "ignored": false,
+      "cfg": null,
+      "body": "bc9f74cccdf40043"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "another_process_releases_the_machine_lease_when_terminated",
+      "ignored": false,
+      "cfg": null,
+      "body": "431c4858544c34b4"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "exit_cancel_and_repeated_stop_preserve_pending",
+      "ignored": false,
+      "cfg": null,
+      "body": "f8b6502e3e06b4c0"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "global_lease_excludes_competitor_and_can_be_reacquired",
+      "ignored": false,
+      "cfg": null,
+      "body": "070f13ade2b4622d"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "timed_out_stop_is_not_a_completed_stop",
+      "ignored": false,
+      "cfg": null,
+      "body": "dd23b246a5f7641f"
+    },
+    {
+      "file": "crates/welink-forwarding/src/service/tests.rs",
+      "name": "unconfigured_backend_rejects_start_even_with_legacy_environment",
+      "ignored": false,
+      "cfg": null,
+      "body": "c33b089d1aaac64f"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "archive_matches_receiver_transcript_and_never_reads_untrusted_paths",
+      "ignored": false,
+      "cfg": null,
+      "body": "d48e27cf3b08f7d6"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "attachment_search_does_not_follow_a_cache_junction_outside_the_account",
+      "ignored": false,
+      "cfg": null,
+      "body": "a95e83a8def63f77"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "confirmation_distinguishes_old_partial_line_and_new_split_lines_beyond_two_mib",
+      "ignored": false,
+      "cfg": null,
+      "body": "fb19b30f611bd657"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "confirmation_ignores_old_stor_other_uploads_lists_aborts_and_failures",
+      "ignored": false,
+      "cfg": null,
+      "body": "dad138576d97116b"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "confirmation_rejects_replaced_and_rewritten_logs",
+      "ignored": false,
+      "cfg": null,
+      "body": "dcb011860af13160"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "external_child_requires_normal_exit_and_new_receipt",
+      "ignored": false,
+      "cfg": null,
+      "body": "d5dcb9ebbd2c4d97"
+    },
+    {
+      "file": "crates/welink-forwarding/src/transfer/tests.rs",
+      "name": "uses_verified_original_and_preview_without_guessing_and_skips_large_files",
+      "ignored": false,
+      "cfg": null,
+      "body": "cf733adbea9aeef4"
     },
     {
       "file": "crates/xberg/src/xberg_runtime.rs",
@@ -9457,6 +9611,13 @@
       "ignored": false,
       "cfg": null,
       "body": "85b8769466729bd0"
+    },
+    {
+      "file": "tests/gui_log_panel/layout_regressions.rs",
+      "name": "welink_unconfigured_page_keeps_setup_visible_and_start_disabled",
+      "ignored": false,
+      "cfg": null,
+      "body": "66a89e8ae5d2ba0a"
     },
     {
       "file": "tests/gui_log_panel/log_expansion.rs",
