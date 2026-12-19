@@ -650,7 +650,7 @@
       "name": "early_rejections_deliver_json_while_body_is_in_flight",
       "ignored": false,
       "cfg": null,
-      "body": "2710d9916a693afe"
+      "body": "a1e3b01cf07fdb01"
     },
     {
       "file": "crates/codeagent/src/sharing/ledger/tests.rs",
@@ -706,119 +706,119 @@
       "name": "cs05_old_connections_hold_slots_until_gateway_exits",
       "ignored": false,
       "cfg": null,
-      "body": "9d5099fe1b30d448"
+      "body": "7c0d845aba1fec46"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_cancelled_waiter_does_not_abandon_another_waiters_refresh",
       "ignored": false,
       "cfg": null,
-      "body": "c5e561be82f5bb6a"
+      "body": "9d88499eca2dadab"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_late_401_reuses_same_result_even_with_unchanged_token_then_next_round_can_fail",
       "ignored": false,
       "cfg": null,
-      "body": "4df0807aa81df054"
+      "body": "e4f3520319fbf146"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_late_waiter_can_adopt_a_refresh_before_it_observes_cancellation",
       "ignored": false,
       "cfg": null,
-      "body": "6bb0e738ea424cce"
+      "body": "768b8e0d99c8e111"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_model_rejection_during_refresh_prevents_retry_with_revoked_proof",
       "ignored": false,
       "cfg": null,
-      "body": "402551f73a1e476a"
+      "body": "8d51992083a2605d"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_refused_refresh_notification_cannot_start_recovery_after_commit",
       "ignored": false,
       "cfg": null,
-      "body": "73135e1dfe5f02a7"
+      "body": "09343f2da1ac5a20"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_retry_rereads_the_token_published_by_immediate_sync",
       "ignored": false,
       "cfg": null,
-      "body": "fab4372ca964f37e"
+      "body": "06dec84ccd61fc4d"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs06_successful_refresh_keeps_slot_for_retry_before_next_probe",
       "ignored": false,
       "cfg": null,
-      "body": "282555ee0617a18e"
+      "body": "d60bbc2e6f4e53da"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs14_business_denial_revokes_only_its_proof_before_completion",
       "ignored": false,
       "cfg": null,
-      "body": "39a0d57a73a4ec1c"
+      "body": "021e9c476a528815"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs14_catalog_generations_backoff_and_account_change_keep_only_current_proofs",
       "ignored": false,
       "cfg": null,
-      "body": "caa9fd01f6287a39"
+      "body": "bc235cd334fa2945"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs14_job_queued_before_reverification_cannot_use_new_account",
       "ignored": false,
       "cfg": null,
-      "body": "a18755595c0207d3"
+      "body": "6284e149690031a1"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs14_removal_manual_supersession_and_disabling_cancel_automatic_verification",
       "ignored": false,
       "cfg": null,
-      "body": "c30569d029037f48"
+      "body": "ee68916e816e67bf"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs14_unverified_claim_never_calls_business_gateway",
       "ignored": false,
       "cfg": null,
-      "body": "5a233ee54bffe1fc"
+      "body": "c305416ac6c8dfdc"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs17_automatic_uses_one_slot_and_local_quota_but_manual_does_not_settle",
       "ignored": false,
       "cfg": null,
-      "body": "2a992d1ed01318f0"
+      "body": "21a41a65b0f89a62"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs17_inflight_usage_after_setting_limit_is_still_settled_on_attempt_day",
       "ignored": false,
       "cfg": null,
-      "body": "ca022333dc9a6f87"
+      "body": "0bac5f851ebe3b61"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs17_quota_is_rechecked_on_retry_and_survives_restart_allowing_new_day",
       "ignored": false,
       "cfg": null,
-      "body": "e23d584e2044933a"
+      "body": "2f2ce6e07f36becb"
     },
     {
       "file": "crates/codeagent/src/sharing/node/tests.rs",
       "name": "cs18_manual_can_test_cached_model_without_catalog_but_cancels_on_stop",
       "ignored": false,
       "cfg": null,
-      "body": "860bcd7b950c83d6"
+      "body": "cd8a064a5a31443a"
     },
     {
       "file": "crates/codeagent/src/sharing/scheduler/tests.rs",
@@ -997,31 +997,38 @@
     },
     {
       "file": "crates/codeagent/src/sharing/service.rs",
+      "name": "app_exit_pauses_center_intake_and_closes_incomplete_requests_only_on_stop",
+      "ignored": false,
+      "cfg": null,
+      "body": "2039b6ede244e33c"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/service.rs",
       "name": "cs01_unexpected_center_worker_exit_is_reported",
       "ignored": false,
       "cfg": null,
-      "body": "091e8e28f00ff9ec"
+      "body": "c54cd6fedb261489"
     },
     {
       "file": "crates/codeagent/src/sharing/service.rs",
       "name": "cs10_center_is_not_ready_until_background_address_check_completes",
       "ignored": false,
       "cfg": null,
-      "body": "f2391c0f6ac4ab29"
+      "body": "e7a138f61e6a3e6b"
     },
     {
       "file": "crates/codeagent/src/sharing/service.rs",
       "name": "local_share_waits_for_retry_after_ip_conflict",
       "ignored": false,
       "cfg": null,
-      "body": "1a669fd176e135f4"
+      "body": "fc58f66afd2908b3"
     },
     {
       "file": "crates/codeagent/src/sharing/service.rs",
       "name": "recheck_relinquishes_center_when_address_is_lost",
       "ignored": false,
       "cfg": null,
-      "body": "a2ef9a43db207d56"
+      "body": "65a7b1bc4f1c95fb"
     },
     {
       "file": "crates/codeagent/src/sharing/tests.rs",
@@ -1095,6 +1102,13 @@
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
+      "name": "app_exit_rejects_new_node_dispatch_without_cancelling_admitted_work",
+      "ignored": false,
+      "cfg": null,
+      "body": "670476259b21151a"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/wire/tests.rs",
       "name": "catalog_push_keeps_unchanged_models_and_ignores_late_qualification",
       "ignored": false,
       "cfg": null,
@@ -1126,7 +1140,7 @@
       "name": "node_publishes_revocation_before_rejected_completion",
       "ignored": false,
       "cfg": null,
-      "body": "1d6bf54a0e4c186e"
+      "body": "37ff24a516edd32b"
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
@@ -1161,7 +1175,7 @@
       "name": "upgraded_node_does_not_advertise_cached_models_to_legacy_center",
       "ignored": false,
       "cfg": null,
-      "body": "62494aa3b6efd57f"
+      "body": "7c91e4d4bc95777e"
     },
     {
       "file": "crates/codeagent/src/sharing/wire/tests.rs",
@@ -2368,6 +2382,20 @@
       "body": "9f35ab4920110438"
     },
     {
+      "file": "crates/foundation/src/app_exit/tests.rs",
+      "name": "tray_exit_coordinates_only_this_instance",
+      "ignored": false,
+      "cfg": null,
+      "body": "6d394153bef102da"
+    },
+    {
+      "file": "crates/foundation/src/download_http.rs",
+      "name": "proxy_latency_stops_after_first_connect_refusal",
+      "ignored": false,
+      "cfg": null,
+      "body": "062a2e67ed9aebfd"
+    },
+    {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "both_log_directories_blocked_do_not_panic",
       "ignored": false,
@@ -2379,14 +2407,14 @@
       "name": "bounded_sink_rotates_before_overflow_and_limits_owned_history",
       "ignored": false,
       "cfg": null,
-      "body": "4f21d6c661111f9d"
+      "body": "fa89ce03527992b8"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "cli_process_role_uses_executable_identity_and_preserves_broker_mode",
       "ignored": false,
       "cfg": null,
-      "body": "0b63cb74ea59184b"
+      "body": "7f7188a49417fd7a"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2394,6 +2422,13 @@
       "ignored": false,
       "cfg": null,
       "body": "ddd620c996774c8e"
+    },
+    {
+      "file": "crates/foundation/src/logging/tests.rs",
+      "name": "dated_records_expire_without_splitting_at_midnight",
+      "ignored": false,
+      "cfg": null,
+      "body": "a433b0d1b5203063"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2407,14 +2442,14 @@
       "name": "disk_records_are_single_line_correlated_and_redacted",
       "ignored": false,
       "cfg": null,
-      "body": "c7f10b1a0aa370f3"
+      "body": "7d260e6a74a614e7"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "endpoint_log_omits_credentials_and_signed_path",
       "ignored": false,
       "cfg": null,
-      "body": "7c9df9fe15eb4efa"
+      "body": "1b7807b0480e7ac9"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2449,14 +2484,14 @@
       "name": "internal_process_roles_are_identified",
       "ignored": false,
       "cfg": null,
-      "body": "46a1e19049e1cc9f"
+      "body": "6357a20c3061a0c2"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "log_level_selection_accepts_supported_values_and_defaults",
       "ignored": false,
       "cfg": null,
-      "body": "c5807f44a4f5f0c6"
+      "body": "19e77615e36df19f"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2470,14 +2505,14 @@
       "name": "oversized_record_preserves_identity_and_error_metadata",
       "ignored": false,
       "cfg": null,
-      "body": "13c76e440c66a172"
+      "body": "24f7318e1c13fe84"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "p10_configuration_trace_keeps_identity_and_omits_credentials",
       "ignored": false,
       "cfg": null,
-      "body": "704ba7d6fd59f9e6"
+      "body": "e8e762172d24feb6"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2491,7 +2526,7 @@
       "name": "reinitialized_appenders_never_share_existing_files",
       "ignored": false,
       "cfg": null,
-      "body": "fce908cf13481378"
+      "body": "752c61defc0aa492"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2512,14 +2547,14 @@
       "name": "review_f35_main_binary_error_target_reaches_disk_without_credentials",
       "ignored": false,
       "cfg": null,
-      "body": "3d2b647ae8bb3ae3"
+      "body": "57ef94f90e4b6908"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "rotation_skips_files_reserved_by_other_writers",
       "ignored": false,
       "cfg": null,
-      "body": "1f0e0c7d57f33dd9"
+      "body": "fcc287fb0060a9c1"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2533,14 +2568,21 @@
       "name": "same_pid_history_is_never_reopened_by_a_new_appender",
       "ignored": false,
       "cfg": null,
-      "body": "17d55d204bbc0d3a"
+      "body": "42780e0df8b85e8f"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
       "name": "settings_operations_are_observable_at_default_info_level",
       "ignored": false,
       "cfg": null,
-      "body": "97abfd56e146104e"
+      "body": "adbb3db9510d62aa"
+    },
+    {
+      "file": "crates/foundation/src/logging/tests.rs",
+      "name": "shared_file_rollover_keeps_concurrent_process_records",
+      "ignored": false,
+      "cfg": null,
+      "body": "1cba4369523f3aaf"
     },
     {
       "file": "crates/foundation/src/logging/tests.rs",
@@ -2561,7 +2603,7 @@
       "name": "warns_and_errors_reach_disk_file",
       "ignored": false,
       "cfg": null,
-      "body": "287abbf62647c3a8"
+      "body": "8d82afbd27b27400"
     },
     {
       "file": "crates/foundation/src/perf.rs",
@@ -2590,6 +2632,48 @@
       "ignored": false,
       "cfg": "all(test, windows)",
       "body": "7898c8eadb534c9d"
+    },
+    {
+      "file": "crates/foundation/src/proxy_config.rs",
+      "name": "desired_env_generation",
+      "ignored": false,
+      "cfg": null,
+      "body": "b071d0aeed560b20"
+    },
+    {
+      "file": "crates/foundation/src/proxy_config.rs",
+      "name": "endpoint_check_states",
+      "ignored": false,
+      "cfg": null,
+      "body": "fe9fc338df451253"
+    },
+    {
+      "file": "crates/foundation/src/proxy_config.rs",
+      "name": "no_proxy_semantic_equivalence",
+      "ignored": false,
+      "cfg": null,
+      "body": "fff0d97132fe17ee"
+    },
+    {
+      "file": "crates/foundation/src/proxy_config.rs",
+      "name": "persisted_merge_user_overrides_machine_case_insensitive",
+      "ignored": false,
+      "cfg": null,
+      "body": "386cf2cba63c7764"
+    },
+    {
+      "file": "crates/foundation/src/proxy_config.rs",
+      "name": "proxy_bypass_does_not_expand_exact_hosts",
+      "ignored": false,
+      "cfg": null,
+      "body": "f59079d9712b1cd8"
+    },
+    {
+      "file": "crates/foundation/src/proxy_config.rs",
+      "name": "proxy_bypass_preserves_all_hosts",
+      "ignored": false,
+      "cfg": null,
+      "body": "10a6c35ba8a24b31"
     },
     {
       "file": "crates/foundation/src/realtest_batch.rs",
@@ -2625,6 +2709,13 @@
       "ignored": false,
       "cfg": null,
       "body": "6701cae2738f31a5"
+    },
+    {
+      "file": "crates/foundation/src/system_proxy.rs",
+      "name": "endpoint_getters_reflect_registry_forms",
+      "ignored": false,
+      "cfg": null,
+      "body": "bfd98f0b1ca19428"
     },
     {
       "file": "crates/foundation/src/system_proxy.rs",
@@ -2736,7 +2827,7 @@
       "name": "source_paths_are_read_from_one_committed_snapshot",
       "ignored": false,
       "cfg": null,
-      "body": "a878172c2d373ad2"
+      "body": "e67a87ef2cdea635"
     },
     {
       "file": "crates/foundation/src/xberg_settings/discovery.rs",
@@ -2788,6 +2879,13 @@
       "body": "94af7241fc38ac97"
     },
     {
+      "file": "crates/gui/src/gui/app_exit.rs",
+      "name": "prepare_and_cancel_leave_the_task_and_window_confirmation_alone",
+      "ignored": false,
+      "cfg": null,
+      "body": "03ca55db2754fdd1"
+    },
+    {
       "file": "crates/gui/src/gui/codeagent_sharing/reports.rs",
       "name": "expired_or_full_nodes_are_not_available_and_history_remains_visible",
       "ignored": false,
@@ -2807,6 +2905,13 @@
       "ignored": false,
       "cfg": null,
       "body": "3d861a200de70a44"
+    },
+    {
+      "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
+      "name": "committed_exit_blocks_late_clipboard_write_even_with_uncancelled_token",
+      "ignored": false,
+      "cfg": "windows",
+      "body": "0456bf23fc80b336"
     },
     {
       "file": "crates/gui/src/gui/cross_clipboard/tests.rs",
@@ -2849,6 +2954,48 @@
       "ignored": false,
       "cfg": null,
       "body": "75a68e6a4d64c29f"
+    },
+    {
+      "file": "crates/gui/src/gui/meeting.rs",
+      "name": "mb05_new_and_restored_booking",
+      "ignored": false,
+      "cfg": null,
+      "body": "55cc05c6f9ea2d52"
+    },
+    {
+      "file": "crates/gui/src/gui/proxy_management.rs",
+      "name": "proxy_env_sync_keeps_unrepresentable_bypass",
+      "ignored": false,
+      "cfg": null,
+      "body": "c873d5dc83a85669"
+    },
+    {
+      "file": "crates/gui/src/gui/proxy_management.rs",
+      "name": "proxy_test_cancellation_fences_late_results",
+      "ignored": false,
+      "cfg": null,
+      "body": "fd0da90196114929"
+    },
+    {
+      "file": "crates/gui/src/gui/proxy_management/git.rs",
+      "name": "proxy_git_distinguishes_missing_and_duplicate_values",
+      "ignored": false,
+      "cfg": null,
+      "body": "6013c3d36c9c548a"
+    },
+    {
+      "file": "crates/gui/src/gui/proxy_management/git.rs",
+      "name": "proxy_git_does_not_flatten_different_windows_endpoints",
+      "ignored": false,
+      "cfg": null,
+      "body": "b49d5bc6c7229845"
+    },
+    {
+      "file": "crates/gui/src/gui/proxy_management/git.rs",
+      "name": "proxy_git_reads_explicit_direct_policy",
+      "ignored": false,
+      "cfg": null,
+      "body": "4788f90ecad33253"
     },
     {
       "file": "crates/gui/src/gui/red_zone_clipboard.rs",
@@ -4056,6 +4203,20 @@
     },
     {
       "file": "crates/gui/src/gui/update.rs",
+      "name": "fast_manual_check_restores_unchanged_result",
+      "ignored": false,
+      "cfg": null,
+      "body": "6ca4273bce6b76f4"
+    },
+    {
+      "file": "crates/gui/src/gui/update.rs",
+      "name": "repeated_update_result_restores_retry_or_install_after_progress",
+      "ignored": false,
+      "cfg": null,
+      "body": "a09d3c340a3af87a"
+    },
+    {
+      "file": "crates/gui/src/gui/update.rs",
       "name": "update_handoff_refuses_busy_or_duplicate_and_never_retries_automatically",
       "ignored": false,
       "cfg": null,
@@ -4073,7 +4234,7 @@
       "name": "registry_ids_unique_and_fields_nonempty",
       "ignored": false,
       "cfg": null,
-      "body": "3d33dde8ed97b525"
+      "body": "82b27a15268f4cfd"
     },
     {
       "file": "crates/jchocr/src/jchocr/download.rs",
@@ -4136,7 +4297,7 @@
       "name": "review_f44_http_failures_log_safe_status_stage_and_attempt",
       "ignored": false,
       "cfg": "all(windows, feature = \"test-hooks\")",
-      "body": "2b3d118657cc810e"
+      "body": "7e9c34ab6e02a1ab"
     },
     {
       "file": "crates/jchocr/tests/jchocr.rs",
@@ -4150,7 +4311,7 @@
       "name": "engine_asset_failure_is_an_explained_xberg_error",
       "ignored": false,
       "cfg": "all(windows, feature = \"test-hooks\")",
-      "body": "1f3d802334eca147"
+      "body": "5bfa91ae49cc3c21"
     },
     {
       "file": "crates/jchocr/tests/jchocr.rs",
@@ -4185,14 +4346,14 @@
       "name": "ocr_call_logs_correlated_start_and_result_without_input_content",
       "ignored": false,
       "cfg": "all(windows, feature = \"test-hooks\")",
-      "body": "f2530165718e4d1a"
+      "body": "72a473c656bd1b26"
     },
     {
       "file": "crates/jchocr/tests/jchocr.rs",
       "name": "review_remediation_small_url_preserves_successful_ocr_text",
       "ignored": false,
       "cfg": "all(windows, feature = \"test-hooks\")",
-      "body": "2d31786086b5bb3f"
+      "body": "38fc48f79df6d62c"
     },
     {
       "file": "crates/jchocr/tests/jchocr.rs",
@@ -5029,6 +5190,48 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb05_incomplete_empty_and_stale_candidates_never_submit",
+      "ignored": false,
+      "cfg": null,
+      "body": "2c1441e43747e056"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb05_log_distinguishes_target_from_late_submission",
+      "ignored": false,
+      "cfg": null,
+      "body": "2d745afa7a3f0688"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb05_prepare_window_and_consumed_boundary",
+      "ignored": false,
+      "cfg": null,
+      "body": "14050f7d1b43e55b"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb05_refresh_and_rate_limit_keep_original_budgets",
+      "ignored": false,
+      "cfg": null,
+      "body": "f2e7817394be0c92"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb05_registration_failure_and_cancel_prevent_submission",
+      "ignored": false,
+      "cfg": null,
+      "body": "137a6bd814431242"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb05_search_once_then_submit_at_first_allowed_millisecond",
+      "ignored": false,
+      "cfg": null,
+      "body": "3e5f4e62f2cea2cb"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb06_code_on_trusted_sso_landing_uses_fixed_callback",
       "ignored": false,
       "cfg": null,
@@ -5081,7 +5284,7 @@
       "name": "mb06_login_failures_in_default_log",
       "ignored": false,
       "cfg": null,
-      "body": "7697a20c59fb3657"
+      "body": "ba278d5629f8222d"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
@@ -5130,7 +5333,7 @@
       "name": "mb06_spans_cannot_be_opened_as_login_redirect",
       "ignored": false,
       "cfg": null,
-      "body": "9e2c61317aa4f60a"
+      "body": "672a76756d133bb6"
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
@@ -5183,6 +5386,20 @@
     },
     {
       "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_pending_approval_rechecks_without_resubmitting",
+      "ignored": false,
+      "cfg": null,
+      "body": "0cb911b7ebef70bd"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
+      "name": "mb07_span_status_excludes_only_known_invalid_meetings",
+      "ignored": false,
+      "cfg": null,
+      "body": "90691c6d205e4454"
+    },
+    {
+      "file": "crates/meeting-booking/src/tests.rs",
       "name": "mb07_stop_deadline_and_account_change_prevent_lookup",
       "ignored": false,
       "cfg": null,
@@ -5197,10 +5414,24 @@
     },
     {
       "file": "crates/meeting-booking/src/worker.rs",
+      "name": "mb07_unconfirmed_submission_survives_stop_without_retry",
+      "ignored": false,
+      "cfg": null,
+      "body": "d7fd97a3c3132764"
+    },
+    {
+      "file": "crates/meeting-booking/src/worker.rs",
       "name": "mb07_unknown_keeps_submission_active",
       "ignored": false,
       "cfg": null,
       "body": "1e6c1e03a1e71db9"
+    },
+    {
+      "file": "crates/meeting-booking/src/worker.rs",
+      "name": "tray_exit_leaves_waiting_booking_unchanged_until_stop",
+      "ignored": false,
+      "cfg": "windows",
+      "body": "04f6f5a7e3e41f1a"
     },
     {
       "file": "crates/recursive-extract/src/archive/tests/engine_cases.rs",
@@ -5792,6 +6023,13 @@
     },
     {
       "file": "crates/scheduled-tasks/src/service/tests.rs",
+      "name": "exit_pauses_and_reaps_process_tree",
+      "ignored": false,
+      "cfg": null,
+      "body": "0b3b757febaeca01"
+    },
+    {
+      "file": "crates/scheduled-tasks/src/service/tests.rs",
       "name": "first_save_survives_concurrent_database_initialization",
       "ignored": false,
       "cfg": null,
@@ -5803,6 +6041,13 @@
       "ignored": false,
       "cfg": null,
       "body": "8129233d76b4f67c"
+    },
+    {
+      "file": "crates/system-pressure/src/service.rs",
+      "name": "tray_stop_finishes_recording_and_retains_csv",
+      "ignored": false,
+      "cfg": null,
+      "body": "1c5a3bfe09b8bf78"
     },
     {
       "file": "crates/system-pressure/src/window.rs",
@@ -5837,14 +6082,14 @@
       "name": "fixed_name_overwrites_only_on_confirmed_current_attempt_and_pending_survives_restart",
       "ignored": false,
       "cfg": null,
-      "body": "cffb7a81f9dd3eb0"
+      "body": "41d868c06feb4208"
     },
     {
       "file": "crates/welink-forwarding/src/greene_trans/clipboard/tests.rs",
       "name": "missing_managed_approval_blocks_before_client_discovery",
       "ignored": false,
       "cfg": null,
-      "body": "77ad9740984be577"
+      "body": "8284ad9faf574b7e"
     },
     {
       "file": "crates/welink-forwarding/src/greene_trans/synthetic.rs",
@@ -6856,6 +7101,13 @@
     },
     {
       "file": "optional/snap-ocr-worker/src/result_window/tests.rs",
+      "name": "denied_foreground_raises_result_without_pinning",
+      "ignored": false,
+      "cfg": null,
+      "body": "43010f2f3a7ecaac"
+    },
+    {
+      "file": "optional/snap-ocr-worker/src/result_window/tests.rs",
       "name": "failed_font_registration_is_not_cached",
       "ignored": false,
       "cfg": null,
@@ -7153,7 +7405,7 @@
       "name": "stop_background_retries_are_bounded_on_error",
       "ignored": false,
       "cfg": null,
-      "body": "240a870edc45b49a"
+      "body": "ddefdbfc1346bab1"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/inference_assets.rs",
@@ -7174,7 +7426,7 @@
       "name": "review_f37_autostart_resumes_previous_session_stop",
       "ignored": false,
       "cfg": "feature = \"test-hooks\"",
-      "body": "4954f7a9a4d56cf9"
+      "body": "a4729d92c12cd422"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/lifecycle.rs",
@@ -7195,7 +7447,7 @@
       "name": "review_remediation_stop_failure_retains_safe_diagnostic_correlation",
       "ignored": false,
       "cfg": "feature = \"test-hooks\"",
-      "body": "923652b2a5ababe9"
+      "body": "d49010009b4d0352"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/model_state.rs",
@@ -7244,14 +7496,14 @@
       "name": "inference_failure_does_not_unload_ready_model",
       "ignored": false,
       "cfg": null,
-      "body": "ed9b244aaf45f0f2"
+      "body": "d10782f9b41089ed"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/model_state.rs",
       "name": "load_failures_map_to_distinct_model_states",
       "ignored": false,
       "cfg": null,
-      "body": "99c91c77a95af301"
+      "body": "0ca6c8dcd6a54607"
     },
     {
       "file": "optional/snap-ocr-worker/src/service/tests/model_state.rs",
@@ -7986,7 +8238,7 @@
       "name": "codeagent_native_registry_and_detached_service",
       "ignored": false,
       "cfg": "windows",
-      "body": "b549caa7cb6c61e3"
+      "body": "006e505bf65699a5"
     },
     {
       "file": "tests/codeagent.rs",
@@ -9107,6 +9359,13 @@
       "ignored": false,
       "cfg": null,
       "body": "aec095a3d8717322"
+    },
+    {
+      "file": "tests/core/scan_classify.rs",
+      "name": "hidden_root_directory_still_scanned",
+      "ignored": false,
+      "cfg": "windows",
+      "body": "8e4fbddaa2ed7ab4"
     },
     {
       "file": "tests/core/scan_classify.rs",
@@ -10660,7 +10919,7 @@
       "name": "scenario_entry",
       "ignored": false,
       "cfg": "windows",
-      "body": "aa035bd6d58103f3"
+      "body": "828b83e8216b944f"
     },
     {
       "file": "tests/scheduled_tasks.rs",
@@ -10682,6 +10941,13 @@
       "ignored": false,
       "cfg": "windows",
       "body": "ee4d64812330c9e8"
+    },
+    {
+      "file": "tests/scheduled_tasks.rs",
+      "name": "tray_exit_stops_detached_scheduler",
+      "ignored": false,
+      "cfg": "windows",
+      "body": "5a9c1bfb317b2275"
     },
     {
       "file": "tests/slint_gate.rs",
@@ -11101,7 +11367,7 @@
       "name": "watchdog_exit_flushes_diagnostic_log_before_process_exit",
       "ignored": false,
       "cfg": null,
-      "body": "5fdf117d2bc6a468"
+      "body": "8fb1b9da5498ea07"
     },
     {
       "file": "tests/xberg_shared_process/review_regressions.rs",

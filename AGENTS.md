@@ -106,6 +106,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 - 共享推理按 XB 关联 T/O；CodeAgent 共享同时遵守 P-03、本机凭据维护与 ST-06。定时任务、会议预约、系统压力记录分别按 ST、MB、SPL 及适用的全局规则执行。
 - 跨机剪贴板按 CC 与 P-03 执行，独立于逐文件提交工具。
 - 红区粘贴板按 RCB 与 P-03 执行，沿用 WeLink 的同一获准 GreeneTrans 出口，不接管红区收件或跨机剪贴板。
+- 代理管理按 PM 与 P-03/P-09/P-10 执行：以系统代理为准检查环境变量与 Git 全局代理，系统代理关闭时只显示不判定；直接写用户级环境变量与全局 Git 配置，不改变 G-17 的 Git 工具缺省行为。延迟测试仅用户点击后访问固定三站。
 - WeLink 黄区转发按 WF 与 P-03 执行；独立页面启停，统一「设置」配置 DB Key，统一后台运行。OMP 源码仅作迁移参考。
 - 查看 `openspec list --specs`。分别运行 `openspec validate --specs --strict --no-interactive` 和 `openspec validate --changes --strict --no-interactive`。结构通过不代表功能验收或执行授权。
 

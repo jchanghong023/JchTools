@@ -26,6 +26,7 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 | 复制截图 | 按 `Ctrl+Alt+C` 框选，再按 `Ctrl+V` 粘贴。PNG 默认上限 1000 KB，可在「截图 OCR」修改。 |
 | 整理文档 | 「转 Markdown」支持文档、图片和音视频；「MD 整理」可合并或拆分文件。 |
 | 提交代码 | 「Git 工具」逐文件提交并推送，遇到冲突停止。需安装 Git for Windows。 |
+| 检查代理配置 | 「代理管理」查看系统代理、环境变量与 Git 代理是否一致，可直接同步环境变量和设置 Git 全局代理，并测试三个站点的延迟。仅 Windows。 |
 | [跨机剪贴板](openspec/specs/cross-clipboard/spec.md) | 两端更新后填写同一可信私有 Git 仓库。粘贴文字、图片或文件，原件合计最多 1 MB，按 Ctrl+Enter 发送。超过 10 KB 的文字只显示摘要。所有启用接收的电脑（含发送端）每 5 秒检查一次，后台识图、转 Markdown 后将文字写入剪贴板，转换结果不截断。图片、文件原件和文件名不加密，专用分支 `jch-clipboard` 仅保留最新提交，服务器可能保留旧对象。 |
 
 还可以设置定时任务、预约内网会议室、记录最近 20 分钟的系统压力，或使用 [CodeAgent 凭据维护和模型共享](docs/codeagent-sharing-background.md)。
@@ -91,7 +92,7 @@ cargo realtest
 
 ## 需求与工程入口
 
-已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md) · [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md) · [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md)
+已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md) · [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md) · [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md) · [代理管理](openspec/specs/proxy-management/spec.md)
 
 [CodeAgent 模型共享](docs/codeagent-sharing-background.md#中心模型目录与节点验证)由中心统一管理模型 ID 和默认项。普通电脑点击「测试连通性」即可同步目录；开启共享后自动用本机凭据逐项验证，只为通过的模型接单。自动验证消耗计入本机每日共享限额。
 

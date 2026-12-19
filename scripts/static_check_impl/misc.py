@@ -87,6 +87,7 @@ _REQUIREMENT_DOCS = [
     "openspec/specs/system-pressure-logging/spec.md",
     "openspec/specs/welink-forwarding/spec.md",
     "openspec/specs/red-zone-clipboard/spec.md",
+    "openspec/specs/proxy-management/spec.md",
 ]
 
 
