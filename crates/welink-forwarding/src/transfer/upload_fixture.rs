@@ -3,7 +3,12 @@
 use std::{env, fs::OpenOptions, io::Write, path::PathBuf, process, time::Duration};
 
 fn main() {
-    const NAME: &str = "omp_welink_1797327076176_101_103.zip";
+    let clipboard = env::var_os("fixture_clipboard").is_some();
+    let name = if clipboard {
+        "jchtools_red_clipboard_v1.zip"
+    } else {
+        "omp_welink_1797327076176_101_103.zip"
+    };
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [verb, path, flag] = args.as_slice() else {
         process::exit(11)
@@ -12,7 +17,7 @@ fn main() {
     let cwd = env::current_dir().unwrap();
     if verb != "-r"
         || flag != "-h"
-        || path.file_name().is_none_or(|name| name != NAME)
+        || path.file_name().is_none_or(|basename| basename != name)
         || path.parent() != Some(cwd.as_path())
         || !path.is_file()
         || env::var_os("WELINK_DB_KEY").is_some()
@@ -31,9 +36,32 @@ fn main() {
         .append(true)
         .open(log)
         .unwrap();
-    write!(log, "STOR {NAME}\r\n226 Transfer complete.\r\n").unwrap();
+    match mode.as_str() {
+        "late" => write!(log, "226 Transfer complete.\r\n").unwrap(),
+        "late_after_stor" => write!(log, "STOR {name}\r\n226 Transfer complete.\r\n").unwrap(),
+        "interleaved" => {
+            write!(
+                log,
+                "STOR {name}\r\nSTOR other.zip\r\n226 Transfer complete.\r\n"
+            )
+            .unwrap();
+        }
+        "reject" => {
+            write!(log, "STOR {name}\r\n550 Overwrite denied.\r\n").unwrap();
+        }
+        _ => {
+            if clipboard {
+                let destination = PathBuf::from(env::var_os("fixture_destination").unwrap());
+                std::fs::copy(path, destination.join(name)).unwrap();
+                let prefix = "<MASK> <MASK> <MASK> ";
+                write!(log, "{prefix}STOR {name}\r\n{prefix}150 Opening data connection.\r\n{prefix}226 Transfer complete.\r\n").unwrap();
+            } else {
+                write!(log, "STOR {name}\r\n226 Transfer complete.\r\n").unwrap();
+            }
+        }
+    }
     log.flush().unwrap();
-    if mode == "nonzero" {
+    if matches!(mode.as_str(), "nonzero" | "reject") {
         process::exit(17);
     }
 }

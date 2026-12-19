@@ -1,0 +1,124 @@
+import { ScrollView } from "std-widgets.slint";
+import { Design } from "../theme.slint";
+import { AppButton, Dot, Label, Muted, Surface } from "../widgets.slint";
+
+export struct RedClipboardView {
+    status: string,
+    error: string,
+    active: bool,
+    startable: bool,
+    stoppable: bool,
+    read-failed: bool,
+}
+
+export struct RedClipboardRecord {
+    time: string,
+    kind: string,
+    size: string,
+    outcome: string,
+    reason: string,
+}
+
+component UploadRow inherits HorizontalLayout {
+    in property <RedClipboardRecord> record;
+    in property <bool> heading;
+    private property <brush> ink: root.heading ? Design.text-muted : Design.text;
+    min-height: 26px;
+    vertical-stretch: 0;
+    spacing: 10px;
+    Label { text: root.record.time; width: 148px; color: root.ink; vertical-alignment: center; }
+    Label { text: root.record.kind; width: 42px; color: root.ink; vertical-alignment: center; }
+    Label { text: root.record.size; width: 100px; color: root.ink; horizontal-alignment: right; vertical-alignment: center; }
+    Label { text: root.record.outcome; width: 90px; color: root.ink; vertical-alignment: center; }
+    Label {
+        text: root.record.reason;
+        horizontal-stretch: 1; min-width: 0px;
+        color: Design.text-muted; wrap: char-wrap; vertical-alignment: center;
+    }
+}
+
+export component RedZoneClipboardPage inherits VerticalLayout {
+    in property <int> confirm-kind;
+    in property <bool> update-handoff;
+    in property <RedClipboardView> view;
+    in property <[RedClipboardRecord]> records;
+    in property <string> operation;
+    in property <string> command-error;
+    callback start-listening();
+    callback stop-listening();
+
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 8px; cross-axis-alignment: center; vertical-stretch: 0;
+        Dot {
+            tone: root.operation != "" ? Design.warning
+                : root.view.error != "" || root.command-error != "" ? Design.danger
+                : root.view.active ? Design.success : Design.muted-2;
+        }
+        Label {
+            text: root.operation != "" ? root.operation
+                : root.view.status == "" ? "正在查询后台状态…" : root.view.status;
+            min-width: 0px; horizontal-stretch: 1;
+            font-size: Design.section-size; font-weight: 600;
+        }
+        AppButton {
+            text: "启动"; primary: true;
+            enabled: root.confirm-kind == 0 && !root.update-handoff && root.operation == "" && root.view.startable;
+            clicked => { root.start-listening(); }
+        }
+        AppButton {
+            text: "停止";
+            enabled: root.confirm-kind == 0 && !root.update-handoff && root.operation == "" && root.view.stoppable;
+            clicked => { root.stop-listening(); }
+        }
+    }
+    body := ScrollView {
+        vertical-stretch: 1;
+        content-width: self.visible-width;
+        VerticalLayout {
+            width: body.visible-width;
+            padding-right: 12px; padding-bottom: 8px;
+            spacing: 12px;
+            if root.command-error != "": Label {
+                text: root.command-error; color: Design.danger-ink; wrap: char-wrap;
+            }
+            if root.view.error != "": Label {
+                text: root.view.error; color: Design.danger-ink; wrap: char-wrap;
+            }
+            VerticalLayout {
+                spacing: 4px; vertical-stretch: 0;
+                Label {
+                    text: "默认关闭。手动启动后，自动上传当前 Windows 会话中通过 Ctrl+C 等操作复制的文字或图片。";
+                    wrap: char-wrap;
+                }
+                Muted {
+                    text: "每 5 秒最多上传一次，只保留最新一份待发内容。关窗不会停止监听，请勿复制不应发送的内容。";
+                    wrap: char-wrap;
+                }
+            }
+            Surface {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: 16px; spacing: 4px;
+                    Label { text: "最近上传记录"; font-size: Design.section-size; font-weight: 600; }
+                    if root.records.length == 0: Muted {
+                        text: root.view.read-failed ? "暂时无法读取记录"
+                            : root.view.status == "" ? "正在读取记录…" : "暂无上传记录";
+                    }
+                    if root.records.length > 0: VerticalLayout {
+                        UploadRow {
+                            heading: true;
+                            record: { time: "时间", kind: "类型", size: "大小", outcome: "结果", reason: "原因" };
+                        }
+                        for record in root.records: VerticalLayout {
+                            vertical-stretch: 0;
+                            Rectangle { height: 1px; background: Design.line; }
+                            UploadRow { record: record; }
+                        }
+                    }
+                }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+}

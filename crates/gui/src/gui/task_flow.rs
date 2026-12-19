@@ -134,6 +134,8 @@ pub(super) fn start_task(
         | Tool::CrossClipboard
         | Tool::Meeting
         | Tool::WeLinkForwarding => Ok(()),
+        #[cfg(windows)]
+        Tool::RedZoneClipboard => Ok(()),
     };
     if let Err(error) = validation {
         ui.set_error_text(format!("{error:#}").into());

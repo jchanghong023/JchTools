@@ -1,10 +1,15 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use base64::engine::general_purpose::STANDARD;
+use crate::{
+    transfer::{pack, ATTACHMENT_LIMIT},
+    Message,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{Local, TimeZone};
 use flate2::{write::GzEncoder, Compression};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::{fs, io::Write, os::windows::ffi::OsStrExt};
 use tempfile::tempdir;
 use zip::ZipArchive;
 
@@ -373,7 +378,7 @@ fn attachment_search_does_not_follow_a_cache_junction_outside_the_account() {
     );
 }
 
-fn compile_fixture(root: &Path) -> PathBuf {
+pub(super) fn compile_fixture(root: &Path) -> PathBuf {
     let source = root.join("upload_fixture.rs");
     let executable = root.join("greene-fixture.exe");
     write(&source, include_str!("upload_fixture.rs"));

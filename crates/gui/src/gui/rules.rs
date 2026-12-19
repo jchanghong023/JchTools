@@ -292,6 +292,8 @@ pub(super) fn changed(
                 | Tool::CrossClipboard
                 | Tool::Meeting
                 | Tool::WeLinkForwarding => Ok(()),
+                #[cfg(windows)]
+                Tool::RedZoneClipboard => Ok(()),
             };
             let validation = invalid_number_error(&state, tool)
                 .map_or(validation, |error| Err(anyhow::anyhow!(error)));

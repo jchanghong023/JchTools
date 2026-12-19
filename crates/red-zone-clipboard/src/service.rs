@@ -1,0 +1,515 @@
+use std::{
+    fs, io,
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
+};
+
+use chrono::Local;
+use jchtools_foundation::{app_exit, logging, xberg_settings};
+use jchtools_welink_forwarding::greene_trans::{
+    ClipboardFailure, ClipboardTransfer, CLIPBOARD_ZIP,
+};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+use crate::{
+    packet::Packet,
+    schedule::Schedule,
+    source::{self, Read, Watch},
+    Outcome, Phase, Record, Status,
+};
+
+const RECENT_LIMIT: usize = 10;
+const STOP_LIMIT: Duration = Duration::from_secs(220);
+const STOP_TIMEOUT: &str = "未能确认红区粘贴板停止，请稍后重试";
+
+#[derive(Default)]
+pub struct Controller {
+    run: Arc<Run>,
+}
+
+impl Controller {
+    /// 托盘后台只给本用户会话暴露启停和摘要，不经过管道传送剪贴板正文。
+    pub fn command(&self, verb: &str) -> Result<String, String> {
+        let request_id = logging::new_operation_id();
+        let started = Instant::now();
+        let _span =
+            logging::operation_span_with_id("red_zone_clipboard", "control", &request_id).entered();
+        tracing::debug!(
+            event = "red_clipboard_background_requested",
+            verb,
+            "处理红区粘贴板请求"
+        );
+        let result = match verb {
+            "start" => self.start(),
+            "stop" => {
+                self.run.stop();
+                Ok(())
+            }
+            "status" => Ok(()),
+            _ => Err("不支持此红区粘贴板请求".into()),
+        };
+        match result {
+            Ok(()) => {
+                let status = self.run.status();
+                tracing::debug!(event = "red_clipboard_background_returned", phase = ?status.phase, elapsed_ms = logging::elapsed_ms(started), "已返回红区粘贴板状态");
+                serde_json::to_string(&status).map_err(|_| "无法返回红区粘贴板状态".into())
+            }
+            Err(error) => {
+                tracing::warn!(event = "red_clipboard_background_failed", %error, elapsed_ms = logging::elapsed_ms(started), "红区粘贴板请求失败");
+                Err(error)
+            }
+        }
+    }
+
+    fn start(&self) -> Result<(), String> {
+        let mut state = self.run.lock();
+        if state.status.phase.active() {
+            return Ok(());
+        }
+        let owner = Arc::downgrade(&self.run);
+        let lifetime = app_exit::listen_module(move |phase| {
+            owner
+                .upgrade()
+                .map_or_else(|| Ok(Vec::new()), |run| run.exit(phase))
+        })?;
+        state.status.phase = Phase::Starting;
+        state.status.error = None;
+        state.stop_at = None;
+        state.schedule = Schedule::default();
+        let run = Arc::clone(&self.run);
+        let span = tracing::Span::current();
+        if let Err(error) = thread::Builder::new()
+            .name("red-zone-clipboard".into())
+            .spawn(move || {
+                let _entered = span.enter();
+                let result = std::panic::catch_unwind(|| run.forward()).unwrap_or_else(|_| {
+                    Err("红区粘贴板后台异常停止；无法确认的同名上传不会重发".into())
+                });
+                let watch = run.lock().watch.take();
+                drop(watch);
+                drop(lifetime);
+                run.finish(result);
+            })
+        {
+            state.status.phase = Phase::Stopped;
+            tracing::error!(
+                event = "red_clipboard_worker_spawn_failed",
+                code = error.raw_os_error(),
+                "无法启动剪贴板后台线程"
+            );
+            return Err("无法启动红区粘贴板后台".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct State {
+    status: Status,
+    schedule: Schedule,
+    stop_at: Option<Instant>,
+    watch: Option<Watch>,
+}
+
+impl State {
+    fn reflect_pending(&mut self) {
+        if self.stop_at.is_none() {
+            self.status.phase = if self.schedule.next().is_some() {
+                Phase::Waiting
+            } else {
+                Phase::Listening
+            };
+        }
+    }
+
+    fn record_attempt(&mut self, packet: &Packet) {
+        self.status.records.truncate(RECENT_LIMIT - 1);
+        self.status.records.insert(
+            0,
+            Record {
+                time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                kind: packet.kind,
+                bytes: packet.bytes,
+                outcome: Outcome::Uploading,
+                reason: None,
+            },
+        );
+        self.status.phase = Phase::Uploading;
+        self.status.error = None;
+    }
+}
+
+#[derive(Default)]
+struct Run {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+#[derive(Clone, Copy)]
+enum End {
+    Stopped,
+    Suspended,
+}
+
+enum AfterUpload {
+    Listen,
+    Suspend,
+}
+
+type Launch<'a> = dyn FnMut(&mut Command) -> io::Result<Child> + 'a;
+
+impl Run {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn status(&self) -> Status {
+        let state = self.lock();
+        let mut status = state.status.clone();
+        if state
+            .stop_at
+            .is_some_and(|stop| stop.elapsed() >= STOP_LIMIT)
+            && status.phase == Phase::Stopping
+        {
+            status.error = Some(STOP_TIMEOUT.into());
+        }
+        status
+    }
+
+    fn stop(&self) {
+        let watch = {
+            let mut state = self.lock();
+            if !state.status.phase.active() {
+                if state.status.phase == Phase::Suspended {
+                    state.status.phase = Phase::Stopped;
+                }
+                return;
+            }
+            if state.stop_at.is_none() {
+                state.stop_at = Some(Instant::now());
+                state.status.phase = Phase::Stopping;
+                state.schedule = Schedule::default();
+                tracing::info!(
+                    event = "red_clipboard_stop_requested",
+                    "停止监听并等待已发起的上传"
+                );
+            }
+            self.wake.notify_all();
+            state.watch.take()
+        };
+        // 原生窗口可能正在调用 on_change；不能持锁等待它退出。
+        drop(watch);
+    }
+
+    fn finish(&self, result: Result<End, String>) {
+        let mut state = self.lock();
+        state.schedule = Schedule::default();
+        state.status.phase = match result {
+            Ok(End::Stopped) => Phase::Stopped,
+            Ok(End::Suspended) if state.stop_at.is_some() => Phase::Stopped,
+            Ok(End::Suspended) => Phase::Suspended,
+            Err(error) => {
+                tracing::warn!(event = "red_clipboard_stopped_with_error", %error, "红区粘贴板后台停止");
+                state.status.error = Some(error);
+                Phase::Stopped
+            }
+        };
+        self.wake.notify_all();
+    }
+
+    fn exit(&self, phase: app_exit::Phase) -> Result<Vec<String>, String> {
+        match phase {
+            app_exit::Phase::Prepare => {
+                if self.lock().status.phase.active() {
+                    return Ok(vec!["红区粘贴板".into()]);
+                }
+            }
+            app_exit::Phase::Stop => {
+                self.stop();
+                let state = self.lock();
+                let remaining = state
+                    .stop_at
+                    .map_or(STOP_LIMIT, |stop| STOP_LIMIT.saturating_sub(stop.elapsed()));
+                let (state, _) = self
+                    .wake
+                    .wait_timeout_while(state, remaining, |state| state.status.phase.active())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.status.phase.active() {
+                    return Err(STOP_TIMEOUT.into());
+                }
+            }
+            app_exit::Phase::Cancel => self.wake.notify_all(),
+        }
+        Ok(Vec::new())
+    }
+
+    fn on_change(&self, sequence: u32) {
+        let mut state = self.lock();
+        if state.stop_at.is_none() && state.schedule.observe(sequence, Instant::now()) {
+            if state.status.phase == Phase::Listening {
+                state.status.phase = Phase::Waiting;
+            }
+            self.wake.notify_all();
+        }
+    }
+
+    fn next_due(&self) -> Option<u32> {
+        let mut state = self.lock();
+        loop {
+            if state.stop_at.is_some() {
+                return None;
+            }
+            if app_exit::paused() {
+                state = self.wait(state, Duration::from_millis(100));
+                continue;
+            }
+            if let Some((sequence, due)) = state.schedule.next() {
+                let delay = due.saturating_duration_since(Instant::now());
+                if delay.is_zero() {
+                    return Some(sequence);
+                }
+                state = self.wait(state, delay);
+            } else {
+                state = self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn wait<'a>(&self, state: MutexGuard<'a, State>, delay: Duration) -> MutexGuard<'a, State> {
+        self.wake
+            .wait_timeout(state, delay)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
+    }
+
+    fn forward(self: &Arc<Self>) -> Result<End, String> {
+        let root = xberg_settings::state_dir()?.join("red-zone-clipboard");
+        let transfer = ClipboardTransfer::configured(&root)?;
+        if self.lock().stop_at.is_some() {
+            return Ok(End::Stopped);
+        }
+        let staging = staging_directory(&root)?;
+        let target = Arc::downgrade(self);
+        let watch = Watch::start(move |sequence| {
+            if let Some(run) = target.upgrade() {
+                run.on_change(sequence);
+            }
+        })?;
+        {
+            let mut state = self.lock();
+            if state.stop_at.is_some() {
+                return Ok(End::Stopped);
+            }
+            state.watch = Some(watch);
+            state.reflect_pending();
+        }
+        tracing::info!(
+            event = "red_clipboard_listening",
+            "开始监听当前会话剪贴板变化"
+        );
+        Ok(self.drive(
+            &staging,
+            source::read_at,
+            source::sequence,
+            |zip, launch| transfer.upload(zip, launch),
+        ))
+    }
+
+    fn drive(
+        &self,
+        staging: &Path,
+        mut read: impl FnMut(u32) -> Read,
+        mut current: impl FnMut() -> u32,
+        mut upload: impl FnMut(&Path, &mut Launch<'_>) -> Result<(), ClipboardFailure>,
+    ) -> End {
+        while let Some(sequence) = self.next_due() {
+            match read(sequence) {
+                Read::Busy => {
+                    let mut state = self.lock();
+                    if state.schedule.is_current(sequence)
+                        && !state.schedule.retry_busy(sequence, Instant::now())
+                    {
+                        state.status.error = Some("剪贴板正在被占用，未上传本次内容".into());
+                        state.reflect_pending();
+                    }
+                }
+                Read::Stale => {
+                    let observed = current();
+                    let mut state = self.lock();
+                    if state.schedule.is_current(sequence) {
+                        if observed == sequence {
+                            state.schedule.consume(sequence);
+                        } else {
+                            state.schedule.observe(observed, Instant::now());
+                        }
+                    }
+                    state.reflect_pending();
+                }
+                Read::Skipped(reason) => self.discard(sequence, reason),
+                Read::Payload(payload) => {
+                    if !self.lock().schedule.is_current(sequence) {
+                        continue;
+                    }
+                    match Packet::pack(payload, staging) {
+                        Ok(packet) => {
+                            if let AfterUpload::Suspend =
+                                self.send(sequence, &packet, &mut current, &mut upload)
+                            {
+                                return End::Suspended;
+                            }
+                        }
+                        Err(reason) => self.discard(sequence, &reason),
+                    }
+                }
+            }
+        }
+        End::Stopped
+    }
+
+    fn discard(&self, sequence: u32, reason: &str) {
+        let mut state = self.lock();
+        if state.schedule.consume(sequence) {
+            tracing::info!(
+                event = "red_clipboard_copy_skipped",
+                reason,
+                "未上传本次剪贴板内容"
+            );
+            state.status.error = Some(reason.into());
+            state.reflect_pending();
+        }
+    }
+
+    fn send(
+        &self,
+        sequence: u32,
+        packet: &Packet,
+        current: &mut impl FnMut() -> u32,
+        upload: &mut impl FnMut(&Path, &mut Launch<'_>) -> Result<(), ClipboardFailure>,
+    ) -> AfterUpload {
+        // 上传模块在进程创建前还会重读受管授权；先丢弃已被取消或替换的临时包。
+        if !self.lock().schedule.is_current(sequence) {
+            return AfterUpload::Listen;
+        }
+        let mut attempted = false;
+        let mut superseded = false;
+        let result = upload(packet.path(), &mut |cmd| {
+            let mut state = self.lock();
+            if state.stop_at.is_some() || app_exit::paused() {
+                superseded = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let now = Instant::now();
+            let observed = current();
+            if observed != sequence {
+                if state.schedule.is_current(sequence) {
+                    state.schedule.observe(observed, now);
+                }
+                superseded = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if !state.schedule.begin_attempt(sequence, now) {
+                superseded = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            // 与停止请求同锁；一旦接受停止，就不会再创建上传进程。
+            attempted = true;
+            state.record_attempt(packet);
+            tracing::info!(event = "red_clipboard_upload_started", kind = ?packet.kind, bytes = packet.bytes, "提交固定名剪贴板包");
+            cmd.spawn()
+        });
+        let mut state = self.lock();
+        if superseded {
+            state.reflect_pending();
+            return AfterUpload::Listen;
+        }
+        let (outcome, reason, pause) = match result {
+            Ok(()) => (Outcome::Success, None, false),
+            Err(ClipboardFailure::Rejected(error)) => (Outcome::Failed, Some(error), false),
+            Err(ClipboardFailure::NotStarted(error)) => (Outcome::Failed, Some(error), !attempted),
+            Err(ClipboardFailure::Unconfirmed(error)) => (Outcome::Unconfirmed, Some(error), true),
+        };
+        tracing::info!(event = "red_clipboard_upload_finished", kind = ?packet.kind, bytes = packet.bytes, ?outcome, reason = reason.as_deref(), "本地剪贴板上传结果");
+        state.status.error.clone_from(&reason);
+        if attempted {
+            if let Some(record) = state.status.records.first_mut() {
+                record.outcome = outcome;
+                record.reason = reason;
+            }
+        }
+        if pause {
+            AfterUpload::Suspend
+        } else {
+            state.reflect_pending();
+            AfterUpload::Listen
+        }
+    }
+}
+
+fn staging_directory(root: &Path) -> Result<PathBuf, String> {
+    let staging = root.join("staging");
+    let result = (|| {
+        match fs::create_dir(&staging) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(&staging)?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        // 在独占发送者租约内清理本工具未正常退出时留下的临时包。
+        for entry in fs::read_dir(&staging)? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("clipboard-")
+            {
+                continue;
+            }
+            let info = fs::symlink_metadata(entry.path())?;
+            if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+            let packet = entry.path().join(CLIPBOARD_ZIP);
+            match fs::symlink_metadata(&packet) {
+                Ok(info)
+                    if info.is_file()
+                        && info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 =>
+                {
+                    fs::remove_file(packet)?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+                Ok(_) => continue,
+            }
+            // 只删除空目录，不扫描或删除不属于固定包的文件。
+            if let Err(error) = fs::remove_dir(entry.path()) {
+                if error.kind() != io::ErrorKind::DirectoryNotEmpty {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(staging)
+    })();
+    result.map_err(|error| {
+        tracing::warn!(
+            event = "red_clipboard_staging_failed",
+            code = error.raw_os_error(),
+            "剪贴板临时包目录不可用"
+        );
+        "剪贴板临时包目录不可用，请检查应用数据权限".into()
+    })
+}
+
+#[cfg(test)]
+mod tests;

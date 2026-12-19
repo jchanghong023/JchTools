@@ -103,6 +103,177 @@ fn welink_unconfigured_page_keeps_setup_visible_and_start_disabled() {
     });
 }
 
+/// RCB-01 / RCB-06：使用产品导航条与实际启动、停止按钮，覆盖空态和十条历史记录。
+#[cfg(windows)]
+#[test]
+fn red_clipboard_renders_controls_and_recent_uploads_at_supported_sizes() {
+    with_review_remediation_view(|view| {
+        fn text(text: &str) -> Value {
+            Value::String(text.into())
+        }
+        fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+            Value::Struct(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value))
+                    .collect(),
+            )
+        }
+        fn model(values: Vec<Value>) -> Value {
+            Value::Model(slint::ModelRc::new(slint::VecModel::from(values)))
+        }
+        fn service(label: &str, active: bool) -> Value {
+            object([
+                ("status", text(label)),
+                ("active", Value::Bool(active)),
+                ("startable", Value::Bool(!active)),
+                ("stoppable", Value::Bool(active)),
+            ])
+        }
+        fn assert_visible(view: &View, label: &str, width: u32, height: u32) {
+            assert!(
+                ElementHandle::find_by_accessible_label(&view.ui, label).any(|element| {
+                    let point = element.absolute_position();
+                    let size = element.size();
+                    size.width > 0.0
+                        && size.height > 0.0
+                        && point.x >= 0.0
+                        && point.y >= 46.0
+                        && f64::from(point.x + size.width) <= f64::from(width)
+                        && f64::from(point.y + size.height) <= f64::from(height)
+                }),
+                "{label} 在 {width}×{height} 下必须完整可见"
+            );
+        }
+
+        let tools = jchtools_gui::registry::tools();
+        let tool = tools
+            .iter()
+            .find(|tool| tool.id == "red-zone-clipboard")
+            .unwrap();
+        assert_eq!(tool.category, "开发");
+        view.set("tool-count", f64::from(u32::try_from(tools.len()).unwrap()));
+        view.set(
+            "tools",
+            model(
+                tools
+                    .iter()
+                    .map(|tool| {
+                        object([
+                            ("name", text(tool.name)),
+                            ("id", text(tool.id)),
+                            ("summary", text(tool.summary)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        );
+        let selected = Rc::new(Cell::new(false));
+        let selection = Rc::clone(&selected);
+        view.ui
+            .set_callback("select-tool", move |args| {
+                assert_eq!(args, &[text("red-zone-clipboard")]);
+                selection.set(true);
+                Value::Void
+            })
+            .unwrap();
+        view.render();
+        view.click(tool.name);
+        assert!(selected.get());
+        view.set("active-tool-id", text(tool.id));
+        view.set("screen", 14);
+
+        let starts = Rc::new(Cell::new(0));
+        let stops = Rc::new(Cell::new(0));
+        for (callback, count) in [
+            ("red-clipboard-start", Rc::clone(&starts)),
+            ("red-clipboard-stop", Rc::clone(&stops)),
+        ] {
+            view.ui
+                .set_callback(callback, move |_| {
+                    count.set(count.get() + 1);
+                    Value::Void
+                })
+                .unwrap();
+        }
+
+        for (run, (width, height)) in [(960, 620), (1120, 720)].into_iter().enumerate() {
+            view.window.set_size(PhysicalSize::new(width, height));
+            view.pixels = SharedPixelBuffer::new(width, height);
+            view.set("red-clipboard-view", service("未启动", false));
+            view.set("red-clipboard-records", model(Vec::new()));
+            view.render();
+            for label in ["启动", "停止", "未启动", "最近上传记录", "暂无上传记录"]
+            {
+                assert_visible(view, label, width, height);
+            }
+            view.screenshot(&format!("red-clipboard-empty-{width}x{height}"));
+            view.click("停止");
+            assert_eq!(stops.get(), run);
+            view.click("启动");
+            assert_eq!(starts.get(), run + 1);
+
+            view.set("red-clipboard-view", service("正在上传", true));
+            view.set(
+                "red-clipboard-records",
+                model(
+                    (1..=10)
+                        .rev()
+                        .map(|number| {
+                            let (result, reason) = match number {
+                                10 => ("上传中", ""),
+                                9 => ("上传失败", "通道拒绝覆盖同名文件"),
+                                _ => ("上传成功", ""),
+                            };
+                            object([
+                                ("time", text(&format!("2026-12-19 09:32:{number:02}"))),
+                                ("kind", text(if number % 2 == 0 { "图片" } else { "文字" })),
+                                ("size", text("10240 B")),
+                                ("outcome", text(result)),
+                                ("reason", text(reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+            view.render();
+            for label in [
+                "启动",
+                "停止",
+                "正在上传",
+                "上传中",
+                "上传失败",
+                "上传成功",
+                "通道拒绝覆盖同名文件",
+                "图片",
+                "文字",
+                "10240 B",
+            ] {
+                assert_visible(view, label, width, height);
+            }
+            for number in 1..=10 {
+                assert_visible(
+                    view,
+                    &format!("2026-12-19 09:32:{number:02}"),
+                    width,
+                    height,
+                );
+            }
+            view.screenshot(&format!("red-clipboard-records-{width}x{height}"));
+            view.click("启动");
+            assert_eq!(starts.get(), run + 1);
+            view.set("update-handoff", true);
+            view.render();
+            view.click("停止");
+            assert_eq!(stops.get(), run);
+            view.set("update-handoff", false);
+            view.render();
+            view.click("停止");
+            assert_eq!(stops.get(), run + 1);
+        }
+    });
+}
+
 /// P-01：关于页显示与本次主程序构建一致的完整版本。
 #[test]
 fn about_shows_application_version() {

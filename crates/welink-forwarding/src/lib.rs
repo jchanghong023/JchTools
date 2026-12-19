@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 mod credentials;
 #[cfg(windows)]
+pub mod greene_trans;
+#[cfg(windows)]
 mod history;
 #[cfg(windows)]
 mod queue;

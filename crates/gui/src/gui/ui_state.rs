@@ -175,6 +175,11 @@ pub(super) fn invalidate(ui: &AppWindow, state: &State) {
         ui.set_status("WeLink 黄区转发需手动启动，关闭窗口不停止转发".into());
         return;
     }
+    #[cfg(windows)]
+    if tool == Tool::RedZoneClipboard {
+        ui.set_status("红区粘贴板需手动启动，关闭窗口不停止监听".into());
+        return;
+    }
     if ui.get_has_task() {
         ui.set_status("规则或目录已改变，请重新分析后再执行".into());
         return;

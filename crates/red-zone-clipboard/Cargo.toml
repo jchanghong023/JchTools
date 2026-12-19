@@ -1,0 +1,33 @@
+[package]
+name = "jchtools-red-zone-clipboard"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "红区粘贴板上传"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+arboard = { workspace = true }
+chrono = { workspace = true }
+image = { workspace = true }
+jchtools-foundation = { workspace = true }
+jchtools-welink-forwarding = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory"] }
+zip = { workspace = true }
+
+[dev-dependencies]
+jchtools-foundation = { workspace = true, features = ["test-hooks"] }
+
+[lints]
+workspace = true

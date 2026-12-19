@@ -191,6 +191,7 @@ members = [
     "crates/jchocr",
     "crates/cross-clipboard",
     "crates/welink-forwarding",
+    "crates/red-zone-clipboard",
     "crates/ui",
     "crates/gui",
     "optional/snap-ocr-core",
@@ -232,13 +233,14 @@ default-members = [
     "crates/jchocr",
     "crates/cross-clipboard",
     "crates/welink-forwarding",
+    "crates/red-zone-clipboard",
     "crates/ui",
     "crates/gui",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 rust-version = "1.98.1"
 license = "MIT"
@@ -267,6 +269,7 @@ jchtools-ui = { path = "crates/ui", default-features = false }
 jchtools-gui = { path = "crates/gui", default-features = false }
 jchtools-cross-clipboard = { path = "crates/cross-clipboard" }
 jchtools-welink-forwarding = { path = "crates/welink-forwarding" }
+jchtools-red-zone-clipboard = { path = "crates/red-zone-clipboard" }
 anyhow = "1.0"
 arboard = "=3.7.0"
 futures-channel = "0.3"

@@ -20,6 +20,7 @@ pub(super) fn listen(mode: Arc<AtomicU8>, maintenance: Maintenance) -> Result<()
     app_exit::host_modules();
     let mut clipboard = None;
     let mut welink = None;
+    let mut red_clipboard = None;
     listener.start(move |request| {
         if request == "maintenance" {
             let sender = maintenance
@@ -61,6 +62,11 @@ pub(super) fn listen(mode: Arc<AtomicU8>, maintenance: Maintenance) -> Result<()
         if module == "welink-forwarding" {
             return welink
                 .get_or_insert_with(jchtools_welink_forwarding::Controller::default)
+                .command(argument);
+        }
+        if module == "red-zone-clipboard" {
+            return red_clipboard
+                .get_or_insert_with(jchtools_red_zone_clipboard::Controller::default)
                 .command(argument);
         }
         let worker: fn(&str) -> Result<(), String>;

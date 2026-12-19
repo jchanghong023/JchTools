@@ -2644,7 +2644,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jchocr"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-cross-clipboard"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-foundation"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "directories-next",
  "rusqlite",
@@ -2871,6 +2871,7 @@ dependencies = [
  "jchtools-md-tools",
  "jchtools-meeting-booking",
  "jchtools-recursive-extract",
+ "jchtools-red-zone-clipboard",
  "jchtools-scheduled-tasks",
  "jchtools-system-pressure",
  "jchtools-ui",
@@ -2920,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-meeting-booking"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "chrono",
  "cookie_store",
@@ -2954,8 +2955,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "jchtools-red-zone-clipboard"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "chrono",
+ "image",
+ "jchtools-foundation",
+ "jchtools-welink-forwarding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.101.0",
+ "zip",
+]
+
+[[package]]
 name = "jchtools-scheduled-tasks"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "fs2",
  "jchtools-file-core",
@@ -2969,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-system-pressure"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "chrono",
  "fs2",
@@ -5506,6 +5524,7 @@ dependencies = [
  "jchtools-cross-clipboard",
  "jchtools-foundation",
  "jchtools-meeting-booking",
+ "jchtools-red-zone-clipboard",
  "jchtools-scheduled-tasks",
  "jchtools-system-pressure",
  "jchtools-welink-forwarding",

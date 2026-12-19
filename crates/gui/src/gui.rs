@@ -71,6 +71,8 @@ mod fail_list;
 mod md_git;
 mod meeting;
 mod plan;
+#[cfg(windows)]
+mod red_zone_clipboard;
 mod rules;
 mod run;
 mod scheduled_tasks;
@@ -198,6 +200,8 @@ enum Tool {
     SystemPressure,
     Meeting,
     WeLinkForwarding,
+    #[cfg(windows)]
+    RedZoneClipboard,
 }
 
 impl Tool {
@@ -216,6 +220,8 @@ impl Tool {
             | Tool::SystemPressure
             | Tool::Meeting
             | Tool::WeLinkForwarding => &[],
+            #[cfg(windows)]
+            Tool::RedZoneClipboard => &[],
         }
     }
     fn from_id(id: &str) -> Option<Self> {
@@ -232,6 +238,8 @@ impl Tool {
             "meeting-booking" => Some(Tool::Meeting),
             "system-pressure" => Some(Tool::SystemPressure),
             "welink-forwarding" => Some(Tool::WeLinkForwarding),
+            #[cfg(windows)]
+            "red-zone-clipboard" => Some(Tool::RedZoneClipboard),
             _ => None,
         }
     }

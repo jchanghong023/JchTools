@@ -69,6 +69,7 @@ jchtools-system-pressure = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 jchtools-welink-forwarding = { workspace = true }
+jchtools-red-zone-clipboard = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 
 [dev-dependencies]

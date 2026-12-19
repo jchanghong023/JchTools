@@ -65,7 +65,7 @@ impl Lease {
         }
     }
 
-    fn named(name: &str) -> Result<Option<Self>, String> {
+    pub(crate) fn named(name: &str) -> Result<Option<Self>, String> {
         let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let start = Instant::now();
         let request_id = logging::new_operation_id();
@@ -107,7 +107,7 @@ extern "system" {
     fn rtl_get_version(info: *mut OSVERSIONINFOW) -> i32;
 }
 
-fn check_platform() -> Result<(), String> {
+pub(crate) fn check_platform() -> Result<(), String> {
     // SAFETY: 结构是纯 C 布局；RtlGetVersion 按声明的大小填充输出。
     let mut version: OSVERSIONINFOEXW = unsafe { std::mem::zeroed() };
     version.dwOSVersionInfoSize =

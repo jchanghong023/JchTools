@@ -532,6 +532,8 @@ pub(super) fn run_gui(
                         wire_system_pressure(&ui),
                         super::welink_forwarding::wire(&ui),
                         #[cfg(windows)]
+                        super::red_zone_clipboard::wire(&ui),
+                        #[cfg(windows)]
                         super::app_exit::install(
                             &ui,
                             &state,

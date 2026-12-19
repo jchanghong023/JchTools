@@ -45,6 +45,13 @@ pub fn tools() -> &'static [ToolDescriptor] {
             category: "开发",
             summary: "原件发送 · 接收端识图和转换文件 · 自动写入剪贴板",
         },
+        #[cfg(windows)]
+        ToolDescriptor {
+            id: "red-zone-clipboard",
+            name: "红区粘贴板",
+            category: "开发",
+            summary: "手动启停 · 上传最新复制的文字或图片 · 查看最近记录",
+        },
         ToolDescriptor {
             id: "snap-ocr",
             name: "截图 OCR",
