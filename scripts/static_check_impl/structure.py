@@ -208,6 +208,7 @@ def sql_syntax() -> str:
     _ = conn.executescript(read_text(ROOT / "crates/meeting-booking/src/schema.sql"))
     # CS-01、CS-12：共享服务使用两个独立的 SQLite 文件，不能与文件引擎的 metadata 表混用。
     sharing = ROOT / "crates/codeagent/src/sharing"
+    service = sharing / "service.rs"
     settings = sqlite3.connect(":memory:")
     ledger = sqlite3.connect(":memory:")
     _ = settings.executescript(read_text(sharing / "settings.sql"))
@@ -223,6 +224,20 @@ def sql_syntax() -> str:
     _ = migration.executescript(legacy_schema)
     _ = migration.executescript(read_text(ledger_dir / "migrate_prepare.sql"))
     _ = migration.executescript(schema)
+    # WF-03：WeLink 是外部数据库；用现有的合成夹具校验，不打开本机历史库。
+    welink_src = ROOT / "crates/welink-forwarding/src"
+    history_path = welink_src / "history.rs"
+    database_path = welink_src / "realtest/database.rs"
+    history_db = sqlite3.connect(":memory:")
+    marker_db = sqlite3.connect(":memory:")
+    for path, table, fixture_db in (
+        (history_path, "RecordTab", history_db),
+        (database_path, "marker", marker_db),
+    ):
+        ddl = re.search(rf"\bCREATE TABLE {table}\s*\([^;]+\);", read_text(path))
+        if ddl is None:
+            raise AssertionError(f"{path.relative_to(ROOT)}: 找不到 {table} 的合成表结构")
+        _ = fixture_db.executescript(ddl.group())
     _ = conn.executescript("""CREATE TEMP TABLE duplicate_order(seq INTEGER,id INTEGER);
         CREATE TEMP TABLE empty_order(seq INTEGER,rel TEXT);
         CREATE TEMP TABLE empty_will(rel TEXT PRIMARY KEY);
@@ -247,13 +262,15 @@ def sql_syntax() -> str:
         elif path == ledger_dir / "migration.rs":
             database = migration
         elif path.is_relative_to(sharing):
-            # http.rs 的集成测试直接向共享账本库插入白名单账号；生产代码经 Ledger 访问同一库。
             database = (
                 ledger
                 if path.relative_to(sharing).parts[0] in {"ledger.rs", "ledger", "allowlist.rs", "allowlist", "http.rs"}
                 else settings
             )
-        for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', read_text(path)):
+        elif path in (history_path, database_path):
+            database = history_db
+        source = read_text(path)
+        for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', source):
             raw = match.group(1)
             if not re.match(r"^(SELECT|UPDATE|INSERT|DELETE)\b", raw):
                 continue
@@ -264,7 +281,17 @@ def sql_syntax() -> str:
                 continue
             raw = raw.replace('\\"', '"')
             params = _statement_params(raw)
-            _ = database.execute("EXPLAIN " + raw, [None] * params)
+            target = database
+            # 同一文件里的测试可能使用另一份数据库夹具。
+            if path == service and re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+allowed_accounts\b", raw):
+                target = ledger
+            elif path == database_path and re.search(r"\b(?:FROM|UPDATE)\s+marker\b", raw):
+                target = marker_db
+            try:
+                _ = target.execute("EXPLAIN " + raw, [None] * params)
+            except sqlite3.Error as exc:
+                line = source.count("\n", 0, match.start()) + 1
+                raise AssertionError(f"{path.relative_to(ROOT)}:{line}: {exc}") from exc
             statements.add(raw)
     _ = migration.executescript(read_text(ledger_dir / "migrate.sql"))
     return (
