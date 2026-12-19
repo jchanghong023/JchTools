@@ -154,6 +154,26 @@ def _script_network_violations(unsafe_tls: re.Pattern[str]) -> list[str]:
     return violations
 
 
+def _automatic_reallytest_violations() -> list[str]:
+    violations: list[str] = []
+    automatic = [
+        ROOT / "scripts/test_gate.py",
+        ROOT / "scripts/acceptance.ps1",
+        ROOT / "scripts/package-windows.ps1",
+        *(ROOT / ".github/workflows").glob("*.y*ml"),
+        *(ROOT / "crates").glob("*/Cargo.toml"),
+        ROOT / "Cargo.toml",
+    ]
+    for path in automatic:
+        for line in read_text(path).splitlines():
+            if line.strip() == '"scripts/reallytest",' and path == ROOT / "Cargo.toml":
+                continue
+            if re.search(r"\breallytest\b", line, re.IGNORECASE) and not re.match(r"^\s*reallytest\s*=", line):
+                violations.append(f"{path.name} 不得自动调用真实验收或启用验收特性")
+                break
+    return violations
+
+
 def network_policy() -> str:
     """P-03、P-09：核对已审查的客户端构造位置，拦截常见不安全配置."""
     shared = "crates/foundation/src/download_http.rs"
@@ -187,7 +207,8 @@ def network_policy() -> str:
         re.IGNORECASE | re.VERBOSE,
     )
     violations: list[str] = []
-    for path in rust_sources():
+    # 独立验收程序也不能绕过产品的下载、代理和证书策略。
+    for path in [*rust_sources(), *(ROOT / "scripts/reallytest").rglob("*.rs")]:
         name = path.relative_to(ROOT).as_posix()
         if "tests" in path.relative_to(ROOT).parts or path.stem.startswith("tests"):
             continue
@@ -210,6 +231,7 @@ def network_policy() -> str:
             r"\bAgent::(?:new|with_parts)|\bureq::(?:Proxy::new|get|post|put|run)\s*\(", source
         ):
             violations.append(f"{name} 绕过统一下载客户端")
+    violations.extend(_automatic_reallytest_violations())
     violations.extend(_script_network_violations(unsafe_tls))
     if violations:
         raise AssertionError(violations)

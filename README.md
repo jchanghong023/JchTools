@@ -65,6 +65,12 @@ Git 工具及跨机剪贴板优先保留 Git 和环境的显式配置，缺省�
 
 联调必须另加 `--verify-group verify<8至32位小写十六进制编号>`，使用独立发布和下载地址，不将隔离构建分发给正式用户。首次获得应用内更新能力仍需手动安装一次。
 
+### 本机真实环境验收
+
+在 Windows 仓库根目录运行 `python scripts/reallytest.py` 只查看项目和影响。选择单项仍只预览，例如 `python scripts/reallytest.py git`。只有当次已授权时才加 `--authorized` 并在本机确认；模型调用还需单独授权。无需运行完整工具箱。依赖未就绪或目标不可信时不以模拟结果代替。
+
+普通 Git 仅操作 `cppcode.git` 的 `test` 分支；跨机剪贴板只用指定私有 `p2p` 的 `jch-clipboard` 分支。提交、覆盖远端文件、群消息、令牌更新和模型费用不能保证撤销。不要在命令行或测试配置中填写密码、令牌、DB Key 或业务正文。出现“可能已生效”先人工核对，禁止直接重跑。
+
 ## 需求与工程入口
 
 已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md) · [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md) · [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md)

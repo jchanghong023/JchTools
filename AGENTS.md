@@ -60,6 +60,10 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 - 选中包的适用测试每轮实跑，不复用旧成功结果。阶段失败后继续可运行部分，保留失败明细和本轮独占日志，汇总范围、数量和耗时。不清空其他记录；未运行的独立项不算通过，也不因此判门失败。
 - fulltest 固定使用 `C:\Users\jiang\Documents\xberg-test\xberg-cli-x86_64-pc-windows-msvc`。`E:\xberg` 只读参照接口，`MUST NOT` 构建或产出测试、发布物。（无执法点 · 软法）
 
+### 独立真实环境验收（P-19 至 P-22）
+
+`python scripts/reallytest.py` 默认只预览。它不属于三级门、CI、发布或定时任务。仅在当次明确授权后选择单项执行，真实模型另行授权；命令参数、本地配置和过往同意均不能代替当次许可。禁止代填交互确认、测试真实私聊或用生产消息作载荷。普通 Git 只用 cppcode.git 的 test，跨机剪贴板只用经核定的私有 p2p 的 jch-clipboard。不可确认安全则不执行，未确认写入禁止重试。不得把验收特性引入生产构建。
+
 ### 3.5 缓存与性能
 
 保留有效 `target/` 与增量缓存，不按时间或目录名判废，不用 `cargo clean` 伪造提速。单轮保持工具链、目标、profile、特性、flags、链接器及判据一致；换链接器前验证完整质量门兼容性。性能字段见 `crates/foundation/src/perf.rs`。
