@@ -423,6 +423,12 @@ pub(crate) fn round(client: &mut Client, t: &Task) -> Result<Outcome> {
     Ok(Outcome::Later(0))
 }
 
+fn wait_for_credentials(t: &mut Task, reason: &str) {
+    t.auth_blocked = true;
+    t.message = format!("{reason} · 等待重新保存原账号凭据");
+    t.log(&t.message.clone());
+}
+
 fn schedule(t: &mut Task, until: i64, reason: &str) {
     t.schedule(now(), until);
     if !reason.is_empty() {
@@ -445,15 +451,20 @@ pub(crate) fn begin(t: &mut Task, at: i64) -> bool {
     t.phase = Phase::Running;
     // 预查失败或无房时，本轮边界也已经消费。
     t.last = at.max(t.next).max(t.last);
-    t.rounds += 1;
-    t.message = if t.pending.is_some() {
+    let verifying = t.pending.is_some();
+    t.message = if verifying {
         "正在查询预约结果".into()
     } else if t.next == 0 {
         "正在查询会议室".into()
     } else {
         format!("正在查房，计划提交 {}", t.target_text())
     };
-    t.log(&format!("第 {} 轮，{}", t.rounds, t.message));
+    if verifying {
+        t.log(&t.message.clone());
+    } else {
+        t.rounds += 1;
+        t.log(&format!("第 {} 轮，{}", t.rounds, t.message));
+    }
     true
 }
 
@@ -507,7 +518,20 @@ fn run(id: &str) -> Result<bool> {
         };
         if session.is_none() {
             let epoch = &current.epoch;
-            match store::credentials(epoch).and_then(|(name, password)| api::open(name, password)) {
+            let (name, password) = match store::credentials(epoch) {
+                Ok(credentials) => credentials,
+                Err(e) if e == store::DB => return Err(e),
+                Err(e) => {
+                    change(id, |t| {
+                        if !stopped(t) && t.epoch == *epoch {
+                            wait_for_credentials(t, &e);
+                        }
+                        Ok(())
+                    })?;
+                    continue;
+                }
+            };
+            match api::open(name, password) {
                 Ok(client) => session = Some((epoch.clone(), client)),
                 Err(e) => {
                     change(id, |t| {
@@ -537,9 +561,7 @@ fn run(id: &str) -> Result<bool> {
             if !stopped(t) && t.epoch == current.epoch {
                 match event {
                     Outcome::Failed(e) if client.login_blocked(e) => {
-                        t.auth_blocked = true;
-                        t.message = format!("{} · 等待重新保存原账号凭据", e.text());
-                        t.log(&t.message.clone());
+                        wait_for_credentials(t, e.text());
                     }
                     Outcome::Later(until) => schedule(
                         t,
@@ -641,6 +663,56 @@ pub fn service(argument: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // MB-01/MB-06：凭据不可读取时保留任务等待原账号恢复，不反复发起新一轮。
+    #[test]
+    fn mb06_unavailable_saved_credentials_wait_for_account() -> Result<()> {
+        let at = 1_893_600_000_000;
+        crate::tests::CLOCK.set(Some(at));
+        store::modify(|db, t| {
+            db.execute(
+                "UPDATE meeting_state SET account='sample',epoch='current' WHERE id=1",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            *t = Task {
+                id: "booking".into(),
+                account: "sample".into(),
+                epoch: "current".into(),
+                phase: Phase::Waiting,
+                form: crate::Form {
+                    interval: 5,
+                    ..crate::Form::default()
+                },
+                next: at,
+                start: at + 60_000,
+                ..Task::default()
+            };
+            Ok(())
+        })?;
+        let db = store::connect()?;
+        // 在首次失败状态落盘后停止后台循环，避免等到真实时间或发起下一轮。
+        db.execute_batch(
+            "CREATE TRIGGER stop_after_credential_failure AFTER UPDATE OF task ON meeting_state
+             WHEN json_extract(NEW.task,'$.phase') = 'Waiting'
+               OR (json_extract(NEW.task,'$.phase') = 'Running'
+                   AND json_extract(NEW.task,'$.auth_blocked'))
+             BEGIN
+                 UPDATE meeting_state SET task=json_set(NEW.task,'$.phase','Stopping') WHERE id=1;
+             END;",
+        )
+        .map_err(|e| e.to_string())?;
+        assert!(!run("booking")?);
+        let stopped = store::read(&db)?;
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert_eq!(stopped.rounds, 1);
+        assert!(stopped.auth_blocked, "凭据不可用，应暂停而非安排下一轮");
+        assert!(stopped
+            .logs
+            .iter()
+            .any(|line| line.contains("等待重新保存原账号凭据")));
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[test]

@@ -1077,6 +1077,44 @@ fn mb05_prepare_window_and_consumed_boundary() -> Result<(), String> {
     Ok(())
 }
 
+// MB-07：核实请求临时失败或限流后，重新查询仍属于原提交轮次。
+#[test]
+fn mb07_verification_retries_do_not_start_new_rounds() -> Result<(), String> {
+    let mut t = prepared(false)?;
+    t.pending = Some("original-submit".into());
+    t.room_id = "17".into();
+    t.next = 0;
+
+    for (status, until) in [(503, 0), (429, B + 1500)] {
+        CLOCK.set(Some(B));
+        store::modify(|_, current| {
+            *current = t.clone();
+            Ok(())
+        })?;
+        let calls = Calls::default();
+        let mut client = session(vec![response(status, Value::Null)], &calls);
+        assert!(matches!(
+            super::worker::round(&mut client, &t)?,
+            super::worker::Outcome::Later(retry) if retry == until
+        ));
+        assert!(calls.borrow().last().unwrap().0.ends_with("spans:search"));
+
+        t.schedule(B, until);
+        let wake = t.wake_at();
+        assert!(super::worker::begin(&mut t, wake));
+        assert_eq!(t.rounds, 1, "核实重试不应计作新一轮");
+        assert_eq!(t.pending.as_deref(), Some("original-submit"));
+        assert!(t.summary().starts_with("正在查询预约结果"));
+    }
+
+    t.pending = None;
+    t.schedule(t.last, 0);
+    let wake = t.wake_at();
+    assert!(super::worker::begin(&mut t, wake));
+    assert_eq!(t.rounds, 2, "下一轮实际预约应正常计数");
+    Ok(())
+}
+
 fn prepared(immediate: bool) -> Result<Task, String> {
     CLOCK.set(Some(B - 5000));
     REQUEST_TIMES.with_borrow_mut(Vec::clear);

@@ -3,7 +3,7 @@
 use crate::windows::protect;
 use crate::{now, Form, Phase, Result, Task};
 use fs2::FileExt;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 #[cfg(not(windows))]
 use std::process::Command;
 use std::{
@@ -130,7 +130,9 @@ pub(crate) fn credentials(epoch: &str) -> Result<(String, String)> {
             [epoch],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .map_err(|_| "账号已变更，请重新查询")?;
+        .optional()
+        .map_err(|_| DB)?
+        .ok_or("账号已变更，请重新查询")?;
     if account.is_empty() || bytes.is_empty() {
         return Err("请先在设置页保存 W3 账号密码".into());
     }
