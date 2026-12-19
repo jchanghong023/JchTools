@@ -62,7 +62,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 
 ### 独立真实环境验收（P-19 至 P-22）
 
-`python scripts/reallytest.py` 默认只预览。它不属于三级门、CI、发布或定时任务。仅在当次明确授权后选择单项执行，真实模型另行授权；命令参数、本地配置和过往同意均不能代替当次许可。禁止代填交互确认、测试真实私聊或用生产消息作载荷。普通 Git 只用 cppcode.git 的 test，跨机剪贴板只用经核定的私有 p2p 的 jch-clipboard。不可确认安全则不执行，未确认写入禁止重试。不得把验收特性引入生产构建。
+`realtest` 是单独启用的原生 Rust 单元测试，不属于三级门、CI、发布或定时任务。使用 `cargo test -p <包> --lib --features realtest realtest::<项目> -- --nocapture --test-threads=1`，仅当次明确授权后按 README 选择单项执行，真实模型另行授权。命令参数、环境变量和过往同意不能代替当次许可。禁止测试私聊或用生产消息作载荷。普通 Git 只用 cppcode.git 的 test，跨机剪贴板只用经核定的私有 p2p 的 jch-clipboard。不可确认安全则不执行，未确认写入禁止重试。不得把真实测试特性引入生产构建或替换已有测试。
 
 ### 3.5 缓存与性能
 

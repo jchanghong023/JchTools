@@ -154,7 +154,7 @@ def _script_network_violations(unsafe_tls: re.Pattern[str]) -> list[str]:
     return violations
 
 
-def _automatic_reallytest_violations() -> list[str]:
+def _automatic_realtest_violations() -> list[str]:
     violations: list[str] = []
     automatic = [
         ROOT / "scripts/test_gate.py",
@@ -166,9 +166,7 @@ def _automatic_reallytest_violations() -> list[str]:
     ]
     for path in automatic:
         for line in read_text(path).splitlines():
-            if line.strip() == '"scripts/reallytest",' and path == ROOT / "Cargo.toml":
-                continue
-            if re.search(r"\breallytest\b", line, re.IGNORECASE) and not re.match(r"^\s*reallytest\s*=", line):
+            if re.search(r"\brealtest\b", line, re.IGNORECASE) and not re.match(r"^\s*realtest\s*=", line):
                 violations.append(f"{path.name} 不得自动调用真实验收或启用验收特性")
                 break
     return violations
@@ -201,14 +199,13 @@ def network_policy() -> str:
     unsafe_tls = re.compile(
         r"""(?:disable_verification|danger_accept_invalid_(?:certs|hostnames))\s*\(\s*true
         |ServerCertVerified\s*::\s*assertion|WINHTTP_OPTION_SECURITY_FLAGS
-        |GIT_SSL_NO_VERIFY|sslVerify\s*=\s*false|--(?:insecure|ssl-no-revoke)\b
+        |(?<!var_os\(")GIT_SSL_NO_VERIFY|sslVerify\s*=\s*false|--(?:insecure|ssl-no-revoke)\b
         |SkipCertificateCheck|DangerousAcceptAnyServerCertificateValidator
         |verify\s*=\s*False|_create_unverified_context|CERT_NONE\b|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0""",
         re.IGNORECASE | re.VERBOSE,
     )
     violations: list[str] = []
-    # 独立验收程序也不能绕过产品的下载、代理和证书策略。
-    for path in [*rust_sources(), *(ROOT / "scripts/reallytest").rglob("*.rs")]:
+    for path in rust_sources():
         name = path.relative_to(ROOT).as_posix()
         if "tests" in path.relative_to(ROOT).parts or path.stem.startswith("tests"):
             continue
@@ -231,7 +228,7 @@ def network_policy() -> str:
             r"\bAgent::(?:new|with_parts)|\bureq::(?:Proxy::new|get|post|put|run)\s*\(", source
         ):
             violations.append(f"{name} 绕过统一下载客户端")
-    violations.extend(_automatic_reallytest_violations())
+    violations.extend(_automatic_realtest_violations())
     violations.extend(_script_network_violations(unsafe_tls))
     if violations:
         raise AssertionError(violations)

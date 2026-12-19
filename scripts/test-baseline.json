@@ -93,6 +93,13 @@
       "body": "0a97f745fb75817c"
     },
     {
+      "file": "crates/assets/src/app_update/transfer/realtest.rs",
+      "name": "update",
+      "ignored": false,
+      "cfg": null,
+      "body": "c4f2c27d04c944d3"
+    },
+    {
       "file": "crates/assets/src/app_update/transfer/tests.rs",
       "name": "disk_full_during_stream_never_publishes_partial_installer",
       "ignored": false,
@@ -175,6 +182,13 @@
       "ignored": false,
       "cfg": null,
       "body": "b9d7f4f4413a03f9"
+    },
+    {
+      "file": "crates/assets/src/snap_ocr_assets/download.rs",
+      "name": "release_redirect_scope_excludes_other_github_and_lookalike_destinations",
+      "ignored": false,
+      "cfg": "all(test, feature = \"realtest\")",
+      "body": "9e3b451eb982b5d8"
     },
     {
       "file": "crates/assets/src/snap_ocr_assets/tests.rs",
@@ -485,6 +499,13 @@
       "body": "164d4f0a4191138a"
     },
     {
+      "file": "crates/codeagent/src/codeagent/credential_source.rs",
+      "name": "credentials_path_rejects_remote_redirect_or_alternate_stream_syntax",
+      "ignored": false,
+      "cfg": null,
+      "body": "deeb9b7d6e78dd0f"
+    },
+    {
       "file": "crates/codeagent/src/sharing/allowlist/tests.rs",
       "name": "account_import_is_atomic_case_insensitive_and_persistent",
       "ignored": false,
@@ -518,6 +539,27 @@
       "ignored": false,
       "cfg": null,
       "body": "d4fcf4b2f913287e"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/gateway/realtest.rs",
+      "name": "model",
+      "ignored": false,
+      "cfg": null,
+      "body": "102b419464fa259a"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/gateway/realtest.rs",
+      "name": "sharing",
+      "ignored": false,
+      "cfg": null,
+      "body": "912373baa83d5ca5"
+    },
+    {
+      "file": "crates/codeagent/src/sharing/gateway/realtest.rs",
+      "name": "token",
+      "ignored": false,
+      "cfg": null,
+      "body": "db2d9393c87eca70"
     },
     {
       "file": "crates/codeagent/src/sharing/gateway/tests.rs",
@@ -1183,6 +1225,13 @@
       "ignored": false,
       "cfg": null,
       "body": "a94f18b1d6d111cc"
+    },
+    {
+      "file": "crates/cross-clipboard/src/transport/realtest.rs",
+      "name": "p2p",
+      "ignored": false,
+      "cfg": null,
+      "body": "7cbb519ee2f5da4a"
     },
     {
       "file": "crates/cross-clipboard/src/transport/tests.rs",
@@ -2543,6 +2592,20 @@
       "body": "7898c8eadb534c9d"
     },
     {
+      "file": "crates/foundation/src/realtest_permissions.rs",
+      "name": "cannot_reuse_a_grant_for_another_write_or_a_batch",
+      "ignored": false,
+      "cfg": null,
+      "body": "93c81faa83e3a39b"
+    },
+    {
+      "file": "crates/foundation/src/realtest_permissions.rs",
+      "name": "sharing_requires_its_own_model_grant",
+      "ignored": false,
+      "cfg": null,
+      "body": "ef5db6fa79d01995"
+    },
+    {
       "file": "crates/foundation/src/system_proxy.rs",
       "name": "bypass_wildcards_match_windows_style_patterns",
       "ignored": false,
@@ -2676,6 +2739,13 @@
       "body": "db409fe48b6787e6"
     },
     {
+      "file": "crates/foundation/src/xberg_settings/readonly.rs",
+      "name": "rejects_network_devices_relative_paths_and_alternate_streams",
+      "ignored": false,
+      "cfg": null,
+      "body": "befa8e5c6ea89fc1"
+    },
+    {
       "file": "crates/git-tools/src/git_tools/command/tests.rs",
       "name": "clipboard_https_uses_system_default_without_affecting_other_protocols",
       "ignored": false,
@@ -2702,6 +2772,13 @@
       "ignored": false,
       "cfg": null,
       "body": "12805d27ccb46a49"
+    },
+    {
+      "file": "crates/git-tools/src/git_tools/realtest.rs",
+      "name": "git",
+      "ignored": false,
+      "cfg": null,
+      "body": "abd78838edd3ff22"
     },
     {
       "file": "crates/gui/src/gui/codeagent_sharing/reports.rs",
@@ -3999,6 +4076,13 @@
       "body": "5e50cca2e6cf5595"
     },
     {
+      "file": "crates/jchocr/src/jchocr/download/realtest.rs",
+      "name": "image",
+      "ignored": false,
+      "cfg": null,
+      "body": "136435c2c7f5e7c5"
+    },
+    {
       "file": "crates/jchocr/src/jchocr/tests.rs",
       "name": "base64_stdin_and_json_can_be_combined",
       "ignored": false,
@@ -4312,6 +4396,13 @@
       "ignored": false,
       "cfg": null,
       "body": "94220384cf2aa98b"
+    },
+    {
+      "file": "crates/markdown/src/markdown_assets/audio/realtest.rs",
+      "name": "component",
+      "ignored": false,
+      "cfg": null,
+      "body": "ad50b138cd613249"
     },
     {
       "file": "crates/markdown/src/markdown_assets/tests.rs",
@@ -5581,6 +5672,13 @@
       "body": "c81926626b5d9634"
     },
     {
+      "file": "crates/red-zone-clipboard/src/realtest.rs",
+      "name": "red",
+      "ignored": false,
+      "cfg": null,
+      "body": "0f9e82876879639b"
+    },
+    {
       "file": "crates/red-zone-clipboard/src/schedule.rs",
       "name": "rcb_02_rcb_03_busy_content_cannot_displace_new_copy_or_replay",
       "ignored": false,
@@ -5721,6 +5819,13 @@
       "body": "1266d9456ebea90c"
     },
     {
+      "file": "crates/welink-forwarding/src/greene_trans/clipboard.rs",
+      "name": "synthetic_upload_does_not_take_over_an_administrator_advanced_marker",
+      "ignored": false,
+      "cfg": "all(test, feature = \"realtest\")",
+      "body": "20bcad25b3790a0c"
+    },
+    {
       "file": "crates/welink-forwarding/src/greene_trans/clipboard/tests.rs",
       "name": "fixed_name_overwrites_only_on_confirmed_current_attempt_and_pending_survives_restart",
       "ignored": false,
@@ -5733,6 +5838,20 @@
       "ignored": false,
       "cfg": null,
       "body": "77ad9740984be577"
+    },
+    {
+      "file": "crates/welink-forwarding/src/greene_trans/synthetic.rs",
+      "name": "green_requires_a_new_attributable_client_receipt",
+      "ignored": false,
+      "cfg": null,
+      "body": "a1e92f276ef294a7"
+    },
+    {
+      "file": "crates/welink-forwarding/src/greene_trans/synthetic.rs",
+      "name": "upload_guard_rejects_other_content_in_a_valid_zip",
+      "ignored": false,
+      "cfg": null,
+      "body": "f599cc099846196f"
     },
     {
       "file": "crates/welink-forwarding/src/history.rs",
@@ -5775,6 +5894,41 @@
       "ignored": false,
       "cfg": null,
       "body": "dbb60d350c1fded7"
+    },
+    {
+      "file": "crates/welink-forwarding/src/realtest.rs",
+      "name": "database",
+      "ignored": false,
+      "cfg": null,
+      "body": "90cc40fd38cc78d4"
+    },
+    {
+      "file": "crates/welink-forwarding/src/realtest.rs",
+      "name": "green",
+      "ignored": false,
+      "cfg": null,
+      "body": "ee6f26c30cf4970d"
+    },
+    {
+      "file": "crates/welink-forwarding/src/realtest/database.rs",
+      "name": "checks_complete_structure_and_latest_name_for_exact_group",
+      "ignored": false,
+      "cfg": null,
+      "body": "f7b4342a445ce873"
+    },
+    {
+      "file": "crates/welink-forwarding/src/realtest/database.rs",
+      "name": "rejects_redirected_paths_and_malformed_identifiers",
+      "ignored": false,
+      "cfg": null,
+      "body": "d9d1ae1260434153"
+    },
+    {
+      "file": "crates/welink-forwarding/src/realtest/database.rs",
+      "name": "uri_opens_only_the_intended_database_without_writing_sidecars",
+      "ignored": false,
+      "cfg": null,
+      "body": "2798e7284c7dad72"
     },
     {
       "file": "crates/welink-forwarding/src/service/tests.rs",

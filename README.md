@@ -65,11 +65,39 @@ Git 工具及跨机剪贴板优先保留 Git 和环境的显式配置，缺省�
 
 联调必须另加 `--verify-group verify<8至32位小写十六进制编号>`，使用独立发布和下载地址，不将隔离构建分发给正式用户。首次获得应用内更新能力仍需手动安装一次。
 
-### 本机真实环境验收
+### realtest 真实环境单元测试
 
-在 Windows 仓库根目录运行 `python scripts/reallytest.py` 只查看项目和影响。选择单项仍只预览，例如 `python scripts/reallytest.py git`。只有当次已授权时才加 `--authorized` 并在本机确认；模型调用还需单独授权。无需运行完整工具箱。依赖未就绪或目标不可信时不以模拟结果代替。
+在公司 Windows 电脑上用 Cargo 编译，直接调用产品代码，不用 Mock。不需要启动工具箱或另装验收程序。默认测试、`test-hooks` 与三级门不启用这套用例。不要在 CI 或全局环境变量中设置授权。
 
-普通 Git 仅操作 `cppcode.git` 的 `test` 分支；跨机剪贴板只用指定私有 `p2p` 的 `jch-clipboard` 分支。提交、覆盖远端文件、群消息、令牌更新和模型费用不能保证撤销。不要在命令行或测试配置中填写密码、令牌、DB Key 或业务正文。出现“可能已生效”先人工核对，禁止直接重跑。
+以网络图片为例，先只编译、列出测试，再经当次授权运行一项（PowerShell）：
+
+```powershell
+cargo test -p jchocr --lib --features realtest --no-run
+cargo test -p jchocr --lib --features realtest realtest:: -- --list
+$env:REALTEST_AUTHORIZE = 'image'
+try {
+    cargo test -p jchocr --lib --features realtest realtest::image -- --nocapture --test-threads=1
+} finally {
+    Remove-Item Env:REALTEST_AUTHORIZE
+}
+```
+
+日常只需执行示例中从 `$env:` 开始的部分。保留 `-p`、`--lib` 和 `realtest::项目名`，只运行所选真实用例，不跑普通测试。换项目时同时替换包名、授权值和用例名。额外条件仅在核实后为本轮设置，用完移除。不要提供密码、令牌、DB Key、聊天内容或个人文件。
+
+| 包 | 用例 | 真实影响及额外条件 |
+|---|---|---|
+| `jchocr` | `image` | 下载并解码 Slint 仓库公开 PNG，核对实际网络路径 |
+| `jchtools-assets` | `update` | 查询 CNB，临时下载校验正式安装包，不安装 |
+| `jchtools-markdown` | `component` | 读取 Xberg 收据，临时下载校验 GitHub 发行组件，不替换现有组件 |
+| `jchtools-git-tools` | `git` | 在 `https://gitcode.com/jiangchanghong/cppcode.git` 创建或快进 `test` 分支，确认不触发自动化后设 `REALTEST_NO_AUTOMATION=1` |
+| `jchtools-cross-clipboard` | `p2p` | 仅覆盖私有 `p2p` 的 `jch-clipboard`，回读但不改系统剪贴板。本机接收须已暂停。设 `REALTEST_P2P_URL` 为独立核准的完整 HTTPS 地址，确认没有自动化且已隔离接收端后设 `REALTEST_NO_AUTOMATION=1` 和 `REALTEST_P2P_ISOLATED=1` |
+| `jchtools-codeagent` | `token` | 凭据变化时更新本人的 `JCH_CODEAGENT3_X_AUTH_TOKEN` |
+| `jchtools-codeagent` | `model`、`sharing` | 每项一次真实推理，消耗额度；另获授权后设 `REALTEST_MODEL_AUTHORIZE` 为本项名。共享还需 `REALTEST_SHARING_ACCOUNT` 为本人账号；中心会记账，可能切换节点、刷新节点凭据 |
+| `jchtools-welink-forwarding` | `database` | WeLink 已退出时只读核对库及群。`REALTEST_WELINK_ACCOUNT` 为账号目录名，`REALTEST_WELINK_GROUP` 为核准群数字 ID，`REALTEST_WELINK_DRIVER_SHA256` 为已核准驱动摘要 |
+| `jchtools-welink-forwarding` | `green` | 通过企业获准的 GreeneTrans 通道上传一个随机名合成包 |
+| `jchtools-red-zone-clipboard` | `red` | 仅上传并覆盖 `jchtools_red_clipboard_v1.zip`，不读取剪贴板；回执不明会保留防覆盖标记 |
+
+只复制“可转发日志开始”和“可转发日志结束”之间的内容。`0 tests` 不代表通过。外部操作可能无法撤销；结果不明先核实，不自动重试。WeLink CLI 双群发送协议未核实，不提供发送用例；数据库检查不代表消息已发出。
 
 ## 需求与工程入口
 
