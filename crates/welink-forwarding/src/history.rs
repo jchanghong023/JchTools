@@ -280,11 +280,7 @@ mod native {
             if key.trim().is_empty() {
                 return Err("未配置 WeLink DB Key，请前往设置".into());
             }
-            let root = local_folder(&FOLDERID_RoamingAppData)
-                .ok_or(NO_HISTORY)?
-                .join("WeLink_Desktop")
-                .join("appdata")
-                .join("IM");
+            let root = history_root().ok_or(NO_HISTORY)?;
             let files = child_files(&root, "history.db");
             let username = user_name()?;
             let file = newest(files.iter().filter(|(file, _)| {
@@ -299,6 +295,15 @@ mod native {
                 driver_path().ok_or("未找到已安装的 WeLink 数据库组件，请检查 WeLink 安装")?;
             History::select(Database::open(file, &dll, key)?, account)
         })
+    }
+
+    pub(super) fn history_root() -> Option<PathBuf> {
+        Some(
+            local_folder(&FOLDERID_RoamingAppData)?
+                .join("WeLink_Desktop")
+                .join("appdata")
+                .join("IM"),
+        )
     }
 
     pub(super) fn driver_path() -> Option<PathBuf> {

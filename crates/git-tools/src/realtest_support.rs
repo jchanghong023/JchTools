@@ -11,7 +11,16 @@ use std::{
 
 const REMOTE: &str = "jch-realtest";
 pub const ORDINARY_URL: &str = "https://gitcode.com/jiangchanghong/cppcode.git";
-const BOUNDARY: &str = "无法核实 Git 实际目标或安全配置；未推送";
+const BOUNDARY: &str = "未验证：无法核实 Git 实际目标或安全配置；未推送";
+
+/// 可选的独立安全声明，不是运行授权。Git 的读写地址、分支和权限均不能证明没有远端自动化。
+pub fn require_no_automation() -> Result<(), &'static str> {
+    if env::var("REALTEST_NO_AUTOMATION").as_deref() == Ok("1") {
+        Ok(())
+    } else {
+        Err("未验证：未确认专用分支的远端自动化已关闭；未推送")
+    }
+}
 
 /// 只接受明确核准的 p2p 完整 HTTPS 地址，拒绝别名和带凭据的地址。
 pub fn clipboard_url(value: &str) -> bool {
@@ -71,7 +80,11 @@ impl<'a> GitBoundary<'a> {
         {
             return Err(BOUNDARY);
         }
-        const TOOL: &str = "找不到可核实的系统 Git 或 HTTPS 组件；未推送";
+        #[cfg(windows)]
+        jchtools_foundation::xberg_settings::check_local_realtest_path(root)
+            .map_err(|_| BOUNDARY)?;
+
+        const TOOL: &str = "未验证：找不到可核实的系统 Git 或 HTTPS 组件；未推送";
         let (program_files, system_dir) = system_paths().ok_or(TOOL)?;
         let install = program_files.canonicalize().map_err(|_| TOOL)?.join("Git");
         if install.canonicalize().map_err(|_| TOOL)? != install {

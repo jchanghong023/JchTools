@@ -22,21 +22,17 @@ pub(super) fn permission(
     if matches!(action, "model" | "sharing") && model_grant != Some(action) {
         return Err("未验证：真实模型需单独授权");
     }
-    let selected = format!("realtest::{action}");
-    let mut only = false;
-    for arg in filters {
-        let arg = arg.as_ref();
-        if arg == selected.as_str() && !only {
-            only = true;
-        } else if !matches!(
-            arg.to_str(),
-            Some("--nocapture" | "--no-capture" | "--test-threads=1")
-        ) {
-            return Err("未验证：只允许单项过滤，不允许同时选择其他测试");
-        }
-    }
-    if !only {
-        return Err("未验证：缺少 realtest 单项过滤器");
+    let mut args = filters;
+    let name = args.next().ok_or("未验证：缺少真实用例名称")?;
+    let mut parts = name.as_ref().to_str().unwrap_or_default().rsplit("::");
+    if parts.next() != Some(action)
+        || parts.next() != Some("realtest")
+        || !["--exact", "--nocapture", "--test-threads=1"]
+            .into_iter()
+            .all(|expected| args.next().is_some_and(|arg| arg.as_ref() == expected))
+        || args.next().is_some()
+    {
+        return Err("未验证：只允许本轮精确选择的单项测试");
     }
     Ok(())
 }
@@ -47,8 +43,8 @@ fn check(action: &str) -> Result<(), &'static str> {
     }
     permission(
         action,
-        std::env::var("REALTEST_AUTHORIZE").ok().as_deref(),
-        std::env::var("REALTEST_MODEL_AUTHORIZE").ok().as_deref(),
+        std::env::var("JCHTOOLS_REALTEST_CASE").ok().as_deref(),
+        std::env::var("JCHTOOLS_REALTEST_MODEL").ok().as_deref(),
         std::env::args_os().skip(1),
     )?;
     if [

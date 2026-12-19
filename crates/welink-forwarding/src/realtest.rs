@@ -10,7 +10,7 @@ fn database() {
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             crate::history::readonly_database::verify()?;
-            log("已只读核对 WeLink 历史库结构和核准群身份，未采集消息");
+            log("已只读核对 WeLink 历史库结构和目标群身份，未采集消息");
             Ok(())
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]

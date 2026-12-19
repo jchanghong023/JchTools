@@ -11,7 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-realtest = ["jchtools-foundation/realtest"]
+realtest = ["jchtools-foundation/realtest", "windows-sys/Win32_Security_Authentication_Identity"]
 test-hooks = ["jchtools-foundation/test-hooks", "jchtools-scheduled-tasks/test-hooks"]
 
 [target.'cfg(windows)'.dependencies]

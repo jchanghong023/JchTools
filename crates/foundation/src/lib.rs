@@ -11,6 +11,8 @@ pub mod process_job;
 #[cfg(feature = "realtest")]
 pub mod realtest;
 #[cfg(all(test, feature = "realtest"))]
+mod realtest_batch;
+#[cfg(all(test, feature = "realtest"))]
 mod realtest_permissions;
 pub mod system_proxy;
 pub mod xberg_settings;

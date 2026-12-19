@@ -5,23 +5,20 @@ use super::{
     task::{add_args, commit_args},
     FileChange,
 };
-use crate::realtest_support::{GitBoundary, ORDINARY_URL};
+use crate::realtest_support::{require_no_automation, GitBoundary, ORDINARY_URL};
 use jchtools_file_core::process::{run_with_timeout_cancel, CapturedOutput};
 use jchtools_foundation::realtest::{log, run};
-use std::{env, fs, path::Path, sync::atomic::AtomicBool, time::Duration};
+use std::{fs, path::Path, sync::atomic::AtomicBool, time::Duration};
 
 const BRANCH: &str = "refs/heads/test";
 const LOCAL: &str = "隔离仓库的单文件提交准备失败；未推送";
-const READ: &str = "远端专用分支只读检查失败；未推送";
-const RACE: &str = "远端专用分支版本已改变；未写入，未重试";
-const UNKNOWN: &str = "普通 Git 推送可能已生效；回执或回读不足，未重试";
+const READ: &str = "未验证：远端专用分支只读检查失败；未推送";
+const RACE: &str = "未验证：远端专用分支版本已改变；未写入，未重试";
+const UNKNOWN: &str = "未验证：普通 Git 推送可能已生效；回执或回读不足，未重试";
 
 #[test]
 fn git() {
     run("git", |dir: &Path| -> Result<(), &'static str> {
-        if env::var("REALTEST_NO_AUTOMATION").as_deref() != Ok("1") {
-            return Err("未验证：未确认普通 Git 测试分支的远端自动化已关闭");
-        }
         let guard = GitBoundary::open(dir, ORDINARY_URL)?;
         let writer = dir.join("writer");
         fs::create_dir(&writer).map_err(|_| LOCAL)?;
@@ -49,6 +46,9 @@ fn git() {
             }
             Some(oid.to_owned())
         };
+        log("普通 Git：完成远端专用分支只读检查");
+        require_no_automation()?;
+
         let format = if previous.as_ref().is_some_and(|oid| oid.len() == 64) {
             "--object-format=sha256"
         } else {
@@ -76,7 +76,7 @@ fn git() {
             )?
             .is_empty()
             {
-                return Err("合成文件名在远端分支已存在；未推送");
+                return Err("未验证：合成文件名在远端分支已存在；未推送");
             }
             // 只填充索引，不检出或查看分支已有文件的正文。
             local(&guard, &writer, &["read-tree", previous])?;

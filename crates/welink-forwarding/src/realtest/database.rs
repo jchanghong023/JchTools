@@ -1,65 +1,43 @@
 use super::{is_forwarding_group_name, native, ReadRows};
 use crate::{credentials, greene_trans::local_path};
 use jchtools_foundation::realtest::log;
-use sha2::{Digest, Sha256};
 use std::{
-    env,
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read as _},
     os::windows::fs::OpenOptionsExt as _,
-    path::Path,
+    path::{Path, PathBuf},
 };
-use windows_sys::Win32::{
-    Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
-    UI::Shell::FOLDERID_RoamingAppData,
-};
+use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+#[path = "driver.rs"]
+mod driver;
 
 const NOT_QUIET: &str = "无法确认 WeLink 已退出且历史库稳定，未验证";
-const HISTORY_UNAVAILABLE: &str = "核准账号的本机 WeLink 历史库不可用，未验证";
-const DRIVER_UNAVAILABLE: &str = "无法核实本机 WeLink 数据库组件及获准摘要，未验证";
+const HISTORY_UNAVAILABLE: &str = "无法确认唯一可用的本机 WeLink 历史库，未验证";
+const DRIVER_UNAVAILABLE: &str = "无法核实已安装 WeLink 数据库组件的发布者签名，未验证";
 const KEY_UNAVAILABLE: &str = "当前用户保存的 WeLink DB Key 不可用，未验证";
-const QUERY_FAILED: &str = "WeLink 历史库只读结构或群身份检查未能完成";
+const QUERY_FAILED: &str = "WeLink 历史库只读结构或群身份检查未能完成，未验证";
+const STRUCTURE_UNAVAILABLE: &str = "WeLink 历史库缺少所需记录结构，未验证";
+const GROUP_UNAVAILABLE: &str = "无法确认唯一且当前仍匹配 redomp 的群身份，未验证";
 
 pub(crate) fn verify() -> Result<(), &'static str> {
-    const TARGET: &str = "缺少有效的 WeLink 核准账号目录或稳定群 ID，未验证";
-    let account = env::var("REALTEST_WELINK_ACCOUNT").map_err(|_| TARGET)?;
-    let group = env::var("REALTEST_WELINK_GROUP").map_err(|_| TARGET)?;
-    if !valid_account(&account) || !valid_group(&group) {
-        return Err(TARGET);
-    }
-    let expected = env::var("REALTEST_WELINK_DRIVER_SHA256").map_err(|_| DRIVER_UNAVAILABLE)?;
-    let digest = digest_bytes(&expected).ok_or(DRIVER_UNAVAILABLE)?;
-
     crate::service::check_platform().map_err(|_| "仅支持 Windows 11 x64，未验证 WeLink 历史库")?;
     let _forwarding = crate::service::Lease::try_acquire()
         .map_err(|_| NOT_QUIET)?
         .ok_or(NOT_QUIET)?;
-    let file = native::local_folder(&FOLDERID_RoamingAppData)
-        .ok_or(HISTORY_UNAVAILABLE)?
-        .join("WeLink_Desktop")
-        .join("appdata")
-        .join("IM")
-        .join(account)
-        .join("history.db");
+    require_client_stopped()?;
+    let root = native::history_root().ok_or(HISTORY_UNAVAILABLE)?;
+    let file = unique_history(&root).ok_or(HISTORY_UNAVAILABLE)?;
     // 不允许写入或替换，直到 SQLite 的只读连接关闭。
     let _history = pin_read_only(&file).ok_or(HISTORY_UNAVAILABLE)?;
     require_quiet(&file)?;
     let uri = immutable_uri(&file).ok_or(HISTORY_UNAVAILABLE)?;
 
-    log("WeLink：核对已安装数据库组件的获准摘要");
+    log("WeLink：核对已安装数据库组件的发布者签名");
     let dll = native::driver_path().ok_or(DRIVER_UNAVAILABLE)?;
-    let mut driver = pin_read_only(&dll).ok_or(DRIVER_UNAVAILABLE)?;
-    let mut sha = Sha256::new();
-    let mut buf = [0; 16_384];
-    loop {
-        let n = driver.read(&mut buf).map_err(|_| DRIVER_UNAVAILABLE)?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&buf[..n]);
-    }
-    if sha.finalize()[..] != digest[..] {
+    let driver_file = pin_read_only(&dll).ok_or(DRIVER_UNAVAILABLE)?;
+    if !driver::trusted_publisher(&dll, &driver_file) {
         return Err(DRIVER_UNAVAILABLE);
     }
 
@@ -80,20 +58,51 @@ pub(crate) fn verify() -> Result<(), &'static str> {
     let db = native::Database::open_immutable(&uri, &dll, key.as_str())
         .map_err(|_| "WeLink 组件未能以受限只读模式打开历史库，未验证")?;
     drop(key);
-    drop(driver);
 
-    log("WeLink：已只读打开，仅核对必要结构及核准群身份");
+    log("WeLink：已只读打开，仅核对必要结构及目标群身份");
     let result = db.inspect(|| {
         db.rows::<1>(
             "realtest_readonly_policy",
             "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;",
         )
         .map_err(|_| QUERY_FAILED)?;
-        verify_group(&db, &group)
+        verify_group(&db)
     });
     drop(db);
+    drop(driver_file);
     require_quiet(&file)?;
+    if unique_history(&root).as_deref() != Some(file.as_path()) {
+        return Err(HISTORY_UNAVAILABLE);
+    }
     result
+}
+
+fn unique_history(root: &Path) -> Option<PathBuf> {
+    if !native::plain_directory(root) {
+        return None;
+    }
+    let mut found = None;
+    for entry in fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let metadata = entry.metadata().ok()?;
+        if native::reparse(&metadata) {
+            return None;
+        }
+        if !metadata.is_dir() {
+            continue;
+        }
+        let history = entry.path().join("history.db");
+        match fs::symlink_metadata(&history) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() && !native::reparse(&meta) => {}
+            _ => return None,
+        }
+        if found.is_some() || !entry.file_name().to_str().is_some_and(valid_account) {
+            return None;
+        }
+        found = Some(history);
+    }
+    found
 }
 
 fn valid_account(value: &str) -> bool {
@@ -134,17 +143,6 @@ fn immutable_uri(path: &Path) -> Option<CString> {
     CString::new(uri.as_str()).ok()
 }
 
-fn digest_bytes(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut digest = [0; 32];
-    for (index, byte) in digest.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(digest)
-}
-
 fn pin_read_only(path: &Path) -> Option<File> {
     if !native::local_fixed_path(path) || !path.parent().is_some_and(native::plain_directory) {
         return None;
@@ -162,10 +160,15 @@ fn pin_read_only(path: &Path) -> Option<File> {
     .then_some(file)
 }
 
-fn require_quiet(path: &Path) -> Result<(), &'static str> {
-    if !matches!(native::client_stopped(), Ok(true)) {
-        return Err(NOT_QUIET);
+fn require_client_stopped() -> Result<(), &'static str> {
+    match native::client_stopped() {
+        Ok(true) => Ok(()),
+        _ => Err(NOT_QUIET),
     }
+}
+
+fn require_quiet(path: &Path) -> Result<(), &'static str> {
+    require_client_stopped()?;
     // immutable 不会重放 journal，也不会与 WAL 写入方同步。
     for sidecar in ["history.db-wal", "history.db-shm", "history.db-journal"] {
         if !matches!(fs::symlink_metadata(path.with_file_name(sidecar)), Err(err) if err.kind() == io::ErrorKind::NotFound)
@@ -176,27 +179,59 @@ fn require_quiet(path: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn verify_group(db: &impl ReadRows, group: &str) -> Result<(), &'static str> {
-    let schema = db.rows::<1>(
-        "realtest_history_structure",
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE name='RecordTab' COLLATE NOCASE AND type='table')
+fn verify_group(db: &impl ReadRows) -> Result<(), &'static str> {
+    let schema = db
+        .rows::<1>(
+            "realtest_history_structure",
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE name='RecordTab' COLLATE NOCASE
+                       AND type='table' AND sql LIKE 'CREATE TABLE %')
          AND (SELECT count(*) FROM pragma_table_info('RecordTab', 'main') WHERE upper(name) IN
               ('RECORD_ID','GROUPID','GROUPNAME','UTCSTAMP','SHOWTEXT','CONTENT','FILELIST'))=7",
-    ).map_err(|_| QUERY_FAILED)?;
+        )
+        .map_err(|_| QUERY_FAILED)?;
     if !matches!(schema.as_slice(), [[ok]] if ok == "1") {
-        return Err("WeLink 历史库缺少所需记录结构");
+        return Err(STRUCTURE_UNAVAILABLE);
     }
-    // group 已限制为 ASCII 数字；不查询消息正文、附件或转发游标。
+
+    // 使用产品的群名匹配规则，但不按新旧猜测多个匹配 ID；只读取群身份元数据。
+    let candidates = db
+        .rows::<3>(
+            "realtest_history_group_candidates",
+            "SELECT DISTINCT GROUPID COLLATE BINARY, GROUPNAME COLLATE BINARY,
+                    instr(GROUPID, char(0)) + instr(GROUPNAME, char(0))
+             FROM main.RecordTab WHERE lower(GROUPNAME) LIKE '%r%e%d%o%m%p%'",
+        )
+        .map_err(|_| QUERY_FAILED)?;
+    let mut group: Option<String> = None;
+    for [id, name, nul] in candidates {
+        if !is_forwarding_group_name(&name) {
+            continue;
+        }
+        if nul != "0" || !valid_group(&id) {
+            return Err(GROUP_UNAVAILABLE);
+        }
+        match group.as_deref() {
+            Some(known) if known != id.as_str() => return Err(GROUP_UNAVAILABLE),
+            Some(_) => {}
+            None => group = Some(id),
+        }
+    }
+    let group = group.ok_or(GROUP_UNAVAILABLE)?;
+
+    // group 已限制为 ASCII 数字；核对最新身份，拒绝改名和同一记录序号下的冲突名称。
     let sql = format!(
-        "SELECT GROUPID,GROUPNAME FROM main.RecordTab WHERE GROUPID='{group}' COLLATE BINARY ORDER BY RECORD_ID DESC LIMIT 1"
+        "SELECT DISTINCT GROUPNAME COLLATE BINARY, instr(GROUPNAME, char(0)) FROM main.RecordTab
+         WHERE GROUPID='{group}' COLLATE BINARY AND RECORD_ID=(
+            SELECT max(RECORD_ID) FROM main.RecordTab WHERE GROUPID='{group}' COLLATE BINARY
+         ) LIMIT 2"
     );
     let rows = db
         .rows::<2>("realtest_history_group", &sql)
         .map_err(|_| QUERY_FAILED)?;
-    if matches!(rows.as_slice(), [[id, name]] if id == group && is_forwarding_group_name(name)) {
+    if matches!(rows.as_slice(), [[name, nul]] if nul == "0" && is_forwarding_group_name(name)) {
         Ok(())
     } else {
-        Err("历史库中最新群身份与核准的 redomp 群不一致")
+        Err(GROUP_UNAVAILABLE)
     }
 }
 
@@ -222,7 +257,6 @@ mod tests {
         for group in ["", "0", "7' OR 1=1 --", "７"] {
             assert!(!valid_group(group));
         }
-        assert!(digest_bytes("not a digest").is_none());
     }
 
     #[test]
@@ -263,7 +297,7 @@ mod tests {
                (1,'7','redomp'), (2,'7','renamed'), (3,'8','ReD -_ Omp');",
         )
         .unwrap();
-        assert_eq!(verify_group(&db, "8"), Err("WeLink 历史库缺少所需记录结构"));
+        assert_eq!(verify_group(&db), Err(STRUCTURE_UNAVAILABLE));
         db.execute_batch(
             "ALTER TABLE RecordTab ADD COLUMN UTCSTAMP TEXT;
              ALTER TABLE RecordTab ADD COLUMN SHOWTEXT TEXT;
@@ -271,10 +305,15 @@ mod tests {
              ALTER TABLE RecordTab ADD COLUMN FILELIST TEXT;",
         )
         .unwrap();
-        assert_eq!(
-            verify_group(&db, "7"),
-            Err("历史库中最新群身份与核准的 redomp 群不一致")
-        );
-        assert_eq!(verify_group(&db, "8"), Ok(()));
+        assert_eq!(verify_group(&db), Err(GROUP_UNAVAILABLE));
+        db.execute("DELETE FROM RecordTab WHERE GROUPID='8'", [])
+            .unwrap();
+        assert_eq!(verify_group(&db), Err(GROUP_UNAVAILABLE));
+        db.execute(
+            "UPDATE RecordTab SET GROUPNAME='ReD -_ Omp' WHERE RECORD_ID=2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(verify_group(&db), Ok(()));
     }
 }

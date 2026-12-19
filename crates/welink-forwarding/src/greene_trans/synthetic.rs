@@ -17,8 +17,8 @@ use super::{
 use crate::service::{check_platform, Lease};
 
 const PACKAGE_ERROR: &str = "合成包准备或校验失败，未上传";
-const CHANNEL_ERROR: &str = "受管理通道或本机独占条件未确认，未上传";
-const RED_PROTECTION: &str = "红区覆盖授权、在途冲突或未确认保护未通过，未上传";
+const CHANNEL_ERROR: &str = "未验证：受管理通道或本机独占条件未确认，未上传";
+const RED_PROTECTION: &str = "未验证：红区覆盖授权、在途冲突或未确认保护未通过，未上传";
 
 /// 仅接受唯一预留名称、单个文字条目及本轮固定合成标识。不读取系统剪贴板。
 pub fn upload_synthetic_clipboard(path: &Path, batch: &str) -> Result<(), &'static str> {
@@ -74,7 +74,7 @@ pub(crate) fn upload_synthetic_green(dir: &Path) -> Result<(), &'static str> {
     let _forwarding = lock_forwarding()?;
     let _clipboard = Lease::named(CLIPBOARD_LEASE_NAME)
         .map_err(|_| CHANNEL_ERROR)?
-        .ok_or("本机已有红区发布者，未上传")?;
+        .ok_or("未验证：本机已有红区发布者，未上传")?;
     let client = Transfer::discover().map_err(|_| CHANNEL_ERROR)?;
     log("已校验绿传合成包，受管理通道已取得本机独占");
     let mut started = false;

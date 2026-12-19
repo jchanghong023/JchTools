@@ -1,3 +1,11 @@
+[alias]
+# 只选中本轮入口；业务用例由它按完整名称逐项授权。
+realtest = [
+    "test", "--locked", "--lib", "-p", "jchtools-foundation", "--features", "realtest",
+    "--config", 'env.JCHTOOLS_REALTEST_BATCH="manual"',
+    "--", "--exact", "realtest_batch::run_all", "--nocapture", "--test-threads=1",
+]
+
 [build]
 # 全目标并行编译在 32 逻辑核宿主曾于默认 jobs=32 触发 Windows 提交内存耗尽（os error 1455）。
 # 2026-10-14 实测（提交上限 94.9GB）：jobs=16 触发全量脏重建（含 --all-targets release、
