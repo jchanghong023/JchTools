@@ -14,28 +14,18 @@ from pathlib import Path
 from time import perf_counter
 from typing import TypedDict, cast
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.ut_impl.workspace import Layout, Package, Target, product_layout, workspace_metadata
+
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PERCENT = 90
 MAX_WORKERS = 8
 
 
-class Package(TypedDict):
-    name: str
-    manifest_path: str
-    id: str
-
-
-class Metadata(TypedDict):
-    packages: list[Package]
-    target_directory: str
-
-
 class Profile(TypedDict):
     test: bool
-
-
-class Target(TypedDict):
-    kind: list[str]
 
 
 class Artifact(TypedDict):
@@ -49,6 +39,11 @@ class Artifact(TypedDict):
 
 
 type Lines = dict[Path, set[int]]
+type ProductTarget = tuple[str, str, str]
+
+
+def product_kind(target: Target) -> str | None:
+    return next((kind for kind in target["kind"] if kind in {"lib", "bin"}), None)
 
 
 def executable(name: str) -> str:
@@ -82,9 +77,9 @@ def link_libraries(libs: list[str], paths: set[str], work: Path) -> str:
     return str(image)
 
 
-def build(packages: set[str], work: Path) -> tuple[list[str], list[str]]:
+def build(cargo: str, packages: list[Package], work: Path) -> tuple[list[str], list[str]]:
     command = [
-        executable("cargo"),
+        cargo,
         "build",
         "--tests",
         "--workspace",
@@ -100,30 +95,42 @@ def build(packages: set[str], work: Path) -> tuple[list[str], list[str]]:
     libs: list[str] = []
     paths: set[str] = set()
     tests: list[str] = []
-    built: set[str] = set()
-    tested: set[str] = set()
+    package_names = {package["id"]: package["name"] for package in packages}
+    expected = {
+        (package["name"], kind, target["name"])
+        for package in packages
+        for target in package["targets"]
+        if (kind := product_kind(target)) is not None
+    }
+    if missing := set(package_names.values()) - {name for name, _, _ in expected}:
+        sys.exit(f"缺少可验证的工作区产品目标：{sorted(missing)}")
+    built: set[ProductTarget] = set()
+    tested: set[ProductTarget] = set()
     for line in subprocess.check_output(command, encoding="utf-8").splitlines():
         item = cast("Artifact", json.loads(line))
         if item["reason"] == "build-script-executed":
             paths.update(item["linked_paths"])
             continue
-        if item["reason"] != "compiler-artifact" or item["package_id"] not in packages:
+        if item["reason"] != "compiler-artifact" or item["package_id"] not in package_names:
             continue
-        if not {"lib", "bin"}.intersection(item["target"]["kind"]):
+        target = item["target"]
+        kind = product_kind(target)
+        if kind is None:
             continue
+        key = package_names[item["package_id"]], kind, target["name"]
         exe = item["executable"]
-        files = [exe] if exe else [f for f in item["filenames"] if f.endswith(".rlib")]
-        if item["profile"]["test"] and exe:
-            tested.add(item["package_id"])
-            tests.append(exe)
-        elif files:
-            built.add(item["package_id"])
+        if item["profile"]["test"]:
             if exe:
-                products.append(exe)
-            else:
-                libs.extend(files)
-    if missing := packages - (built & tested):
-        sys.exit(f"缺少工作区产品或单元测试构建产物：{sorted(missing)}")
+                tested.add(key)
+                tests.append(exe)
+        elif exe:
+            built.add(key)
+            products.append(exe)
+        elif files := [f for f in item["filenames"] if f.endswith(".rlib")]:
+            built.add(key)
+            libs.extend(files)
+    if expected != built or expected != tested:
+        sys.exit(f"工作区目标产物与清单不一致：产品 {sorted(expected ^ built)}，UT {sorted(expected ^ tested)}")
     products.append(link_libraries(libs, paths, work))
     return products, tests
 
@@ -143,7 +150,7 @@ def export(tools: Path, objects: list[str], profile: Path | None = None) -> Line
     current = None
     for line in subprocess.check_output(command, encoding="utf-8").splitlines():
         if line.startswith("SF:"):
-            path = Path(line[3:])
+            path = ROOT / Path(line[3:])
             current = result[path] if path.is_relative_to(ROOT) and path.suffix == ".rs" else None
         elif current is not None and line.startswith("DA:"):
             number, count, *_ = line[3:].split(",")
@@ -161,15 +168,20 @@ def ranges(numbers: set[int]) -> str:
     return ",".join(parts)
 
 
-def report(packages: list[Package], product: Lines, hits: Lines, directory: Path) -> bool:
+def report(layout: Layout, product: Lines, hits: Lines, directory: Path) -> bool:
     success = True
     missing = directory / "uncovered.txt"
+    sources = sorted(layout.source_roots.items())
+    product_lines = sorted(product.items())
+    for binary, source in layout.bin_sources.items():
+        if not product.get(ROOT / source):
+            print(f"{binary}: 缺少入口的产品覆盖行（{source}）", file=sys.stderr)
+            success = False
     with missing.open("w", encoding="utf-8") as out:
-        for package in sorted(packages, key=lambda p: p["name"]):
-            name = package["name"]
-            src = Path(package["manifest_path"]).parent / "src"
+        for name, source in sources:
+            src = ROOT / source
             count = missed = 0
-            for path, lines in sorted(product.items()):
+            for path, lines in product_lines:
                 if not path.is_relative_to(src):
                     continue
                 count += len(lines)
@@ -253,21 +265,14 @@ def run_tests(tests: list[str], work: Path) -> bool:
 def main() -> int:
     os.chdir(ROOT)
     os.environ["CARGO_NET_OFFLINE"] = "true"
+    layout = product_layout(ROOT)
+    cargo = executable("cargo")
+    meta = workspace_metadata(cargo, ROOT, layout)
     rustc = executable("rustc")
     libdir = subprocess.check_output([rustc, "--print", "target-libdir"], text=True).strip()
     tools = Path(libdir).parent / "bin"
     if not all((tools / tool).is_file() for tool in ("llvm-cov.exe", "llvm-profdata.exe")):
         sys.exit("缺少 Rust LLVM 工具，请先运行 rustup component add llvm-tools-preview")
-    meta = cast(
-        "Metadata",
-        json.loads(
-            subprocess.check_output([executable("cargo"), "metadata", "--no-deps", "--format-version=1", "--frozen"])
-        ),
-    )
-    packages = {p["id"] for p in meta["packages"]}
-    expected = {ROOT / "Cargo.toml", *ROOT.glob("crates/*/Cargo.toml"), *ROOT.glob("optional/*/Cargo.toml")}
-    if mismatch := expected ^ {Path(p["manifest_path"]) for p in meta["packages"]}:
-        sys.exit(f"工作区与产品包清单不一致：{sorted(mismatch)}")
     # 与正常构建分离，禁止将插桩二进制带入发布或覆盖开发者的程序。
     target = Path(meta["target_directory"]) / "ut"
     target.mkdir(parents=True, exist_ok=True)
@@ -289,7 +294,7 @@ def main() -> int:
                 if not wrapper.is_file():
                     raise
         os.environ["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper)
-        products, tests = build(packages, work)
+        products, tests = build(cargo, meta["packages"], work)
         product = export(tools, products)
         if not run_tests(tests, work):
             print("本轮 UT 未全部通过，覆盖率未验收。", file=sys.stderr)
@@ -298,11 +303,11 @@ def main() -> int:
         _ = subprocess.run(
             [tools / "llvm-profdata.exe", "merge", "-sparse", *work.glob("*.profraw"), "-o", profile], check=True
         )
-        return int(not report(meta["packages"], product, export(tools, tests, profile), directory))
+        return int(not report(layout, product, export(tools, tests, profile), directory))
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"UT 未通过：{error}")

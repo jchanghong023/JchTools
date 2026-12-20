@@ -14,17 +14,19 @@ from scripts.static_check_impl.common import (
     ASCII_LIMIT,
     BASH_COMMAND_NOT_FOUND,
     MIN_CHOICE_COUNT,
-    PRODUCTION_CRATES,
     ROOT,
     SkippedError,
+    active_layout,
     is_obj_list,
     is_str,
     is_str_obj_map,
     manifest_targets,
     parse_json,
     parse_toml,
+    product_sources,
     read_text,
 )
+from scripts.ut_impl.workspace import workspace_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -35,6 +37,7 @@ project_manifests: Callable[[], list[Path]]
 
 
 def manifests() -> str:
+    layout = active_layout(ROOT)
     paths = project_manifests()  # noqa: F821  # 定义在入口 static_check.py，由入口导入后注入本模块属性。
     for path in paths:
         cargo_value: object = parse_toml(read_text(path))
@@ -50,14 +53,51 @@ def manifests() -> str:
                 detail = "Cargo.toml 的 workspace 必须是表"
                 raise AssertionError(detail)
             default_members = workspace.get("default-members")
-            expected = {".", *(f"crates/{name}" for name in PRODUCTION_CRATES)}
-            if not is_obj_list(default_members) or set(default_members) != expected:
-                detail = f"default-members 必须完整覆盖根与生产 crates，不包含 optional：{default_members}"
+            if not is_obj_list(default_members) or len(default_members) != len(layout.packages) - 2:
+                detail = f"default-members 必须完整覆盖根与生产包，仅排除后台和截图核心：{default_members}"
                 raise AssertionError(detail)
         manifest_targets(path, cargo_value)
-    _ = defusedxml.ElementTree.parse(ROOT / "resources/windows.manifest")
-    summary = f"{len(paths)} project Cargo TOML files, declared target/build paths,"
-    return f"{summary} default members and Windows XML parsed."
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        detail = "缺少 cargo，工作区实际目标和独立清单未核对"
+        raise SkippedError(detail)
+    _ = workspace_metadata(cargo, ROOT, layout)
+    return f"{len(paths)} 份产品 Cargo 清单与工作区成员、默认成员和程序目标一致；声明的源码与构建路径在场。"
+
+
+def _slint_dependency(path: str, *, workspace: bool) -> dict[str, object]:
+    config = parse_toml(read_text(ROOT / path))
+    if workspace and is_str_obj_map(config):
+        config = config.get("workspace")
+    dependencies = config.get("dependencies") if is_str_obj_map(config) else None
+    slint = dependencies.get("slint") if is_str_obj_map(dependencies) else None
+    if not is_str_obj_map(slint):
+        detail = f"{path} 缺少 Slint 依赖配置"
+        raise AssertionError(detail)
+    return slint
+
+
+def software_rendering() -> str:
+    background = f"{active_layout(ROOT).background}/Cargo.toml"
+    for path in ("Cargo.toml", background):
+        dep = _slint_dependency(path, workspace=path == "Cargo.toml")
+        features = dep.get("features")
+        if dep.get("default-features") is not False or not is_obj_list(features):
+            detail = f"{path} 的 Slint 必须关闭默认 features"
+            raise AssertionError(detail)
+        renderers = {feature for feature in features if is_str(feature) and feature.startswith("renderer-")}
+        if renderers != {"renderer-software"}:
+            detail = f"{path} 的 Slint 只能启用软件渲染器：{sorted(renderers)}"
+            raise AssertionError(detail)
+    manifest = defusedxml.ElementTree.parse(ROOT / "resources/windows.manifest")
+    dpi = manifest.find(".//{http://schemas.microsoft.com/SMI/2016/WindowsSettings}dpiAwareness")
+    if dpi is None or dpi.text != "PerMonitorV2":
+        detail = "Windows 共用 manifest 缺少 PerMonitorV2 DPI 声明"
+        raise AssertionError(detail)
+    if "SLINT_BACKEND=winit-software" not in read_text(ROOT / "scripts/launch-software.cmd"):
+        detail = "软件启动入口必须请求 winit-software"
+        raise AssertionError(detail)
+    return "前台及背景窗口声明仅使用软件渲染，共用 PerMonitorV2 DPI manifest。"
 
 
 def _rules_rows() -> list[dict[str, object]]:
@@ -153,7 +193,8 @@ def config_schema() -> str:
 def ui_callbacks() -> str:
     ui = read_text(ROOT / "ui/app.slint")
     # GUI 组装层在真实 gui crate；bin main.rs 只是薄壳入口。
-    rs = chr(10).join(read_text(path) for path in [ROOT / "src/main.rs", *sorted(ROOT.glob("crates/gui/src/**/*.rs"))])
+    desktop = ROOT / active_layout(ROOT).desktop
+    rs = "\n".join(read_text(path) for path in [desktop, *sorted(ROOT.glob("crates/gui/src/**/*.rs"))])
     # 只有导出组件（窗口）上的回调是应用级 API；组件内部的回调在 .slint 内部接线。
     text = ui[ui.index("export component AppWindow inherits Window") :]
     depth = 0
@@ -211,7 +252,8 @@ def _history_schema(fixture: Path) -> sqlite3.Connection:
 def _statements(source: str, file_columns: str) -> Iterator[tuple[int, str]]:
     for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', source):
         raw = match.group(1)
-        if not re.match(r"^(SELECT|UPDATE|INSERT|DELETE)\b", raw):
+        # 裸 INSERT / DELETE 等键名不构成 SQL，需有实际语句的后续内容。
+        if not re.match(r"^(SELECT|UPDATE|INSERT|DELETE)\s+\S", raw):
             continue
         raw = raw.replace("{FILE_COLUMNS}", file_columns)
         raw = raw.replace("{key_expr}", "name")
@@ -268,9 +310,8 @@ def sql_syntax() -> str:
             hash TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(identity,size,mtime));""")
     file_columns = "id,rel,name,normal,size,mtime,identity,links,hash,cleanable"
     statements: set[str] = set()
-    # SQL 判据保持原生产实现范围；独立 crate 的真实实现取代原 src/，
-    # 不把 optional 热键字面量 "INSERT"/"DELETE" 或测试输入误当成产品 SQL。
-    for path in sorted([*ROOT.glob("src/**/*.rs"), *ROOT.glob("crates/*/src/**/*.rs")]):
+    # 所有第一方程序与业务库的源码均纳入，仍按数据库所有者选择 schema。
+    for path in sorted(product_sources(ROOT)):
         database = conn
         if path == ledger_dir / "legacy_fixture.rs":
             database = legacy
@@ -307,7 +348,7 @@ def sql_syntax() -> str:
 
 def shell_syntax() -> str:
     # 平台范围按合同 P-07 仅 Windows：scripts/ 下可能没有 .sh；有则逐个 bash -n 校验。
-    scripts = sorted((ROOT / "scripts").glob("*.sh"))
+    scripts = sorted((ROOT / "scripts").rglob("*.sh"))
     if not scripts:
         return "no shell scripts under scripts/; nothing to check"
     bash = shutil.which("bash")
@@ -339,7 +380,7 @@ def ps1_utf8_bom() -> str:
     # CI 的 en-US/cp1252 是单字节代码页，不吞换行，故 CI 绿色掩盖了此缺陷。
     # 带 BOM 后 PowerShell 5.1 一律按 UTF-8 解码，与文件实际编码一致；
     # 纯 ASCII 文件不在此列：其字节在 ANSI 与 UTF-8 下解码结果相同，本就不受该缺陷影响。
-    scripts = sorted((ROOT / "scripts").glob("*.ps1"))
+    scripts = sorted((ROOT / "scripts").rglob("*.ps1"))
     missing: list[str] = []
     for path in scripts:
         raw = path.read_bytes()

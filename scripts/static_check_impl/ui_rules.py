@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from scripts.static_check_impl.common import ROOT, read_text
+from scripts.static_check_impl.common import ROOT, product_sources, read_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -127,23 +127,18 @@ def _check_delivery_names() -> None:
             raise AssertionError(detail)
 
 
-def _check_legacy_product_names(ui_rels: list[str]) -> str:
-    for rel in [
-        *ui_rels,
-        "crates/file-core/src/config.rs",
-        "crates/foundation/src/xberg_settings.rs",
-        "crates/gui/src/registry.rs",
-        *(path.relative_to(ROOT).as_posix() for path in project_manifests()),  # noqa: F821  # 入口注入。
-    ]:
-        if "MyTools" in read_text(ROOT / rel):
-            detail = f"{rel} 残留旧产品名 MyTools"
+def _check_legacy_product_names(ui_files: list[Path]) -> str:
+    for path in [*ui_files, *sorted(product_sources(ROOT)), *project_manifests()]:  # noqa: F821  # 入口注入。
+        if "MyTools" in read_text(path):
+            detail = f"{path.relative_to(ROOT)} 残留旧产品名 MyTools"
             raise AssertionError(detail)
     return "窗口与安装包使用秒启工具箱，保留 JchTools 用户数据目录。"
 
 
 def product_naming() -> str:
     # P-01 显示名与持久化标识分开校验，升级时继续读取原有用户数据。
-    ui = chr(10).join(read_text(path) for path in ui_slint_files())
+    ui_files = ui_slint_files()
+    ui = "\n".join(read_text(path) for path in ui_files)
     config = read_text(ROOT / "crates/file-core/src/config.rs")
     if not re.search(r'title:\s*"秒启工具箱"', ui):
         detail = "窗口标题必须是秒启工具箱"
@@ -156,10 +151,12 @@ def product_naming() -> str:
     _check_delivery_names()
     # 状态定位可由 config 委托给应用共享设置；检查实际定位方，不能要求
     # 调用方为满足字符串检查重复维护产品目录名。
-    shared_settings = read_text(ROOT / "crates/foundation/src/xberg_settings.rs")
-    locator = shared_settings if "jchtools_foundation::xberg_settings::state_dir()" in config else config
+    locator = config
+    for module in ("app_paths", "xberg_settings"):
+        if f"jchtools_foundation::{module}::state_dir()" in config:
+            locator = read_text(ROOT / f"crates/foundation/src/{module}.rs")
+            break
     if not re.search(r'ProjectDirs::from\(\s*""\s*,\s*""\s*,\s*"JchTools"\s*\)', locator):
         detail = '实际状态定位方的用户数据目录名必须是 "JchTools"'
         raise AssertionError(detail)
-    ui_rels = [path.relative_to(ROOT).as_posix() for path in ui_slint_files()]
-    return _check_legacy_product_names(ui_rels)
+    return _check_legacy_product_names(ui_files)

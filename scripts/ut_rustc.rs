@@ -1,4 +1,4 @@
-//! 只给工作区产品及单测插桩，不改变第三方库或构建脚本的编译参数。
+//! 通过 Cargo 的工作区 wrapper 按目标插桩；不依赖包目录，不改变第三方库或构建脚本的参数。
 use std::{env, process::Command};
 
 fn main() -> std::io::Result<()> {

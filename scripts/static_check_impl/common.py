@@ -5,12 +5,17 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from scripts.ut_impl.workspace import product_layout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import TypeIs
+
+    from scripts.ut_impl.workspace import Layout
 
 # 实现包比入口脚本深一层；仓库根取 parents[2]（与入口 static_check.py 的 ROOT 同值）。
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,28 +31,18 @@ MIN_CHOICE_COUNT = 2
 BASH_COMMAND_NOT_FOUND = 127
 ASCII_LIMIT = 0x80
 
-PRODUCTION_CRATES = (
-    "foundation",
-    "file-core",
-    "recursive-extract",
-    "directory-organizer",
-    "md-tools",
-    "git-tools",
-    "xberg",
-    "assets",
-    "markdown",
-    "codeagent",
-    "scheduled-tasks",
-    "meeting-booking",
-    "system-pressure",
-    "jchocr",
-    "cross-clipboard",
-    "welink-forwarding",
-    "red-zone-clipboard",
-    "ui",
-    "gui",
-)
-OPTIONAL_CRATES = ("snap-ocr-core", "snap-ocr-worker")
+
+@cache
+def active_layout(root: Path) -> Layout:
+    return product_layout(root)
+
+
+def product_sources(root: Path) -> set[Path]:
+    return {
+        path
+        for directory in active_layout(root).source_roots.values()
+        for path in (root / directory).rglob("*.rs")
+    }
 
 
 def is_str(value: object) -> TypeIs[str]:

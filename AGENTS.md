@@ -22,7 +22,7 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 
 ### 3.2 唯一测试体系：离线隔离 Rust UT
 
-- 唯一测试入口是 `python scripts/ut.py`，日常可自主运行，无需逐次授权。每次运行全部 22 个包（含根 bin 及 optional 包）的 Rust 单元测试，不选测、不按改动影响裁剪、不复用历史成功结果。失败、漏包、清单与实际包不一致或覆盖未达标均不通过（非零退出）。新增或删除包时同步 `scripts/ut.py` 清单与本节数字。
+- 唯一测试入口是 `python scripts/ut.py`，日常可自主运行，无需逐次授权。每次运行全部 22 个包（含 `apps/desktop/` 的根 bin、统一后台、`jchocr` 与截图核心）的 Rust 单元测试，不选测、不按改动影响裁剪、不复用历史成功结果。失败、漏包、多包、清单与实际包不一致或覆盖未达标均不通过（非零退出）。包变化时同时更新 `scripts/ut_impl/workspace.py` 的独立清单和本节数字。
 - 每包产品可执行行覆盖率 MUST ≥ 90%，逐包判定，不以整仓平均掩盖单包不足；覆盖只计产品代码，不计测试代码本身。仅生成代码、无产品可执行行的包报告 N/A，不计入达标判定也不得冒报满分。覆盖工具依赖 `rustup component add llvm-tools-preview`，由 `ut.py` 按需检查，不引入 nextest。
 - UT MUST 离线隔离：禁止端口与网络、子进程与外部程序、桌面窗口、注册表、真实账号与凭据、真实用户目录。外部依赖（引擎、网络、时钟、存储、剪贴板等）只以替身或夹具替换外部边界，不替换被测产品逻辑；测试不测接线与源码文本，只测生产行为。临时文件只落在 `.tmp/` 或测试临时目录，用毕清理本轮自建目录。
 - 高质量要求：断言可观察行为（返回值、状态、产物内容与不变量），覆盖成功与关键失败路径；禁止恒真、无断言、仅「不崩溃」和镜像实现逻辑的测试。修复缺陷 MUST 先写能在修复前失败的回归 UT。不得为通过删除、改名、放宽断言，或增加 `#[ignore]`、平台门禁；确需变更测试须在提交中说明理由，不存在测试基线白名单。
@@ -32,8 +32,15 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 
 ### 3.3 独立静态检查与构建交付
 
-- 静态检查独立于 UT 运行：`python scripts/static_check.py`。静态检查通过不代表 UT 通过，UT 通过不代表静态检查通过。
-- 产品构建、打包与发布保留原有流程（见 §5），不与 UT 混为同一门。CI 只编译、打包或发布，不运行 UT 或静态质量门；CI 成功不代表功能验证通过。
+- 静态检查独立于 UT 运行：`python scripts/static_check.py`。两者均以独立清单双向核对 Cargo 元数据，迁移期间仅接受完整旧布局或完整新布局，混合布局不通过。静态检查覆盖 `apps/`、`crates/` 下的程序与业务源码、构建脚本、共享构建模块和既有 UI、脚本、安装与交付检查；过渡期仅在完整旧布局扫描根 `src/` 和 `optional/`。静态通过不代表 UT 通过，UT 通过不代表静态通过。
+- 产品构建、打包与发布按 §5 独立运行，不与 UT 混为同一门。CI 只编译、打包或发布，不运行 UT 或静态质量门；CI 成功不代表功能验证通过。
+
+| 合同 | 执法与证据边界 |
+| --- | --- |
+| P-02、P-18～P-20、U-09、XB-17、XB-22/23、O-36 | `ut.py` 中的离线 UT 覆盖工具路由、启动条件、状态观察、任务归属、关窗/退出/维护选择、推理中断与终态、命令结果和退出码；`static_check.py` 核对 UI 回调与前后台控制管道字面命令一致性，不把结构检查当作协议运行证据。 |
+| P-10、P-21、XB-21、O-15 | 离线 UT 以替身、合成数据库和文件夹具核对可模拟的诊断、路径/数据归属、迁移、入口决策与失败恢复，静态核对程序/用户目录身份；真实登录、注册表与禁用状态生效、真实桌面与异机排障、实际旧版升级/卸载的最终结果须另获授权并单列。（真实系统部分：无执法点 · 软法） |
+| U-08、P-22、P-15、XB-10/27 | 静态核对软件渲染声明、DPI、程序目标与命名；`scripts/prepare-dev.ps1` / `scripts/package-windows.ps1` 的共用装配核验真实产物、载荷输入、清单、锁及开发/正式模式；正式打包额外核验最新选版、安装器及步骤结果。实际图形驱动表现须另获授权观察。（真实桌面部分：无执法点 · 软法） |
+| E-04、P-16/17 | 正式构建与发布工作流、`scripts/publish-cnb.py --release` 核验同一正式原件、版本/来源、长度、摘要、证据归属、分端结果和匿名回读；UT 核对应用只从批准的 CNB 指向更新。不以本地结构或构建结果宣称两个真实渠道完成；真实渠道操作须另获授权。（真实发布授权与人工确认：无执法点 · 软法） |
 
 ### 3.4 缓存与性能
 
@@ -42,16 +49,16 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 ## 4. 实现约定
 
 - 只实现当前需求。注释、错误和界面文案用中文；关键步骤与异常按 P-10 和 [日志规范](LOGGING.md) 记录。
-- 全部外部交互（含外部程序、API、IPC、环境变量、注册表及代理配置）强制执行 P-10。默认本地日志必须能独立还原每次请求、返回、异常、处理决定及最终结果。个人本地诊断不匿名化，保留真实身份和非秘密配置，严禁记录认证秘密和业务正文。按 [外部交互核验标准](LOGGING.md#外部交互核验标准) 逐项核验；可模拟的成功与失败在 UT 中以替身覆盖。当前为文档要求，自动执法待实现。
+- 全部外部交互（含外部程序、API、IPC、环境变量、注册表及代理配置）强制执行 P-10。诊断范围包含 `apps/` 的前台、统一后台和命令以及 `crates/` 的业务实现。默认本地日志必须能独立还原每次请求、返回、异常、处理决定及最终结果；跨进程按启动和操作标识关联。个人本地诊断不匿名化，保留真实身份和非秘密配置，严禁记录认证秘密和业务正文。按 [外部交互核验标准](LOGGING.md#外部交互核验标准) 逐项核验；可模拟的成功与失败在 UT 中以替身覆盖，未覆盖的真实外部行为单列。（无执法点 · 软法）
 - 开发机与部署机分离，重新部署成本高。新增或修改运行路径时，MUST 把[仅凭默认日志定位故障](LOGGING.md#异机部署排障标准)作为交付条件：无需登录部署机、附加调试器、提高日志级别或重新部署复现，即可定位到故障环节、可确认的原因及最终结果。缺少关键证据不得判为满足；真实部署场景未跑则单独标为未验证。（无执法点 · 软法）
-- GUI 入口 `src/main.rs` → `crates/gui/src/gui.rs`。新工具在 `crates/gui/src/registry.rs` 注册，接入 `ui/` 真实页面，保持导航通用。`crates/jchocr/` 是独立 CLI，不注册为 GUI 工具。
+- GUI 入口 `apps/desktop/main.rs` → `crates/gui/src/gui.rs`。新工具在 `crates/foundation/src/tool_catalog.rs` 登记身份、页面与策略，接入 `ui/` 真实页面，保持导航通用。`apps/background/` 持有后台能力；`apps/jchocr/` 是独立 CLI，两者不注册为 GUI 工具。
 - Slint 颜色用 `ui/theme.slint` 的 `Design`。子项自身宽度不得绑定 `root.width` 或 `parent.width`，避免绑定环。
 
 ### 4.1 联网、代理与证书（P-03、P-09、P-10）
 
 - **先确认出口。** 新增或修改联网功能时，列明发起者、触发条件、目标、凭据范围、允许的跳转、超时、取消和失败处理。覆盖元数据、文件、后台任务、脚本和子进程。未经 P-03 许可不得新增来源。用 `python scripts/static_check.py` 的 `network_policy` 检查常见客户端和绕过写法。发现新入口先审查并补回归，不能仅为通过检查扩白名单。
 - **应用 HTTP(S) 下载。** 使用 `jchtools_foundation` 的 `download-http` 特性和 [download_http::Download](crates/foundation/src/download_http.rs)。每次操作重新读取 [system_proxy::read](crates/foundation/src/system_proxy.rs)，按每个实际目标创建 `Download::new(url, &proxy)`，普通 GET 用 `get`。需连同响应体处理回退的流式下载用 `request` 和 `fallback_once`。业务层只提供超时、取消、来源与内容约束，不自行建客户端、读环境代理或覆盖证书策略。尊重 Windows 当前用户手动代理、按协议配置、通配符及 `<local>`。不固定地区、地址或端口，不依赖用户运行代理脚本，不让进程环境覆盖该选路。需要跟随跳转时逐跳检查来源、`valid_redirect`、凭据与次数上限。应用更新拒绝全部跳转。
-- **代理隧道。** 部分企业网关对分多次写入的 CONNECT 请求头不应答。保留 [ureq 的 CONNECT 修复](vendor/ureq-3.6.0/src/unversioned/transport/connect.rs)，先组装完整请求头再交给传输层。升级或替换 HTTP 库时，运行 `cargo test -p jchtools-assets --lib update_connect_submits_complete_headers_in_one_write`，核对请求内容和写入次数。TCP 可能自行分段，不能用服务端读取次数代替客户端写入次数。
+- **代理隧道。** 部分企业网关对分多次写入的 CONNECT 请求头不应答。保留 [ureq 的 CONNECT 修复](vendor/ureq-3.6.0/src/unversioned/transport/connect.rs)，先组装完整请求头再交给传输层。升级或替换 HTTP 库时，通过 `python scripts/ut.py` 运行包含 CONNECT 回归用例的全包 UT，核对请求内容和写入次数。TCP 可能自行分段，不能用服务端读取次数代替客户端写入次数。
 - **HTTPS 身份。** 使用系统信任链，验证签发者、主机名、有效期和握手签名。吊销信息暂不可用按平台尽力检查，已知吊销仍拒绝。禁止关闭验证、内置企业根证书、接受任意证书或降级到 HTTP。证书失败立即停止，不因握手或证书失败直连重试。代理 CONNECT 返回 502、503、504 时，公共层在剩余连接时间内重建一次隧道。只有 P-09 允许的代理连接或传输失败可直连一次。不得重复发送写操作。记录脱敏目标、路由、验证策略、状态、失败阶段及两次错误，不记录凭据、签名参数或正文。
 - **按协议隔离。** Git 工具和跨机剪贴板按实际重写后的 URL 共用 [system_proxy_default](crates/git-tools/src/git_tools/proxy.rs)。按 G-17 保留 Git 及环境显式设置、凭据、TLS 和 SSH 校验，仅为 HTTP(S) 子进程补缺，不强制直连。WeLink 按 MB 使用 WinHTTP 内网直连，CodeAgent 按 CS-08 保持内网 HTTP/WS 与固定 HTTPS 网关边界。内网认证头不得发给外网代理。浏览器、凭据助手、Cargo 和 CI 等外部工具保留其原生配置，不改用户全局设置。
 - **下载脚本。** 构建机 Python 复用 [windows_network.py](scripts/windows_network.py)，PowerShell 复用 [windows-download.ps1](scripts/windows-download.ps1)。认证只给许可目标。不得将令牌打印或置于命令行，离线流程不得为探测而联网。
@@ -60,7 +67,8 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 ## 5. 打包与交付
 
 - 产品名、二进制名、图标或状态目录变化时，同步 Cargo、资源、UI、注册表、脚本、CI、README 和规格。
-- [打包](README.md#从源码构建)使用 `scripts/package-windows.ps1`，默认 Release、关闭 `perf-tracing`。`-Debug` 同时切换主程序、jchocr 和截图后台并启用已有埋点与日志，不控制 Xberg 的性能开关。安装包 的 `BUILD-INFO.json` 记录模式与性能开关。Debug 耗时不代表发布版。
+- [打包](README.md#从源码构建)使用 `scripts/package-windows.ps1`，默认 Release、关闭 `perf-tracing`。`-Debug` 同时切换主程序、`jchocr` 和统一后台并启用已有埋点与日志，不控制 Xberg 的性能开关。安装包的 `BUILD-INFO.json` 记录模式与性能开关，不证明已生成或安装。调试需要完整载荷时使用 `scripts/prepare-dev.ps1`，从同一装配流程获得运行目录，不安装、不发布。
+- 正式版只由手动发布工作流生成一次；GitHub 和 CNB 分发同一安装原件。CNB 使用 `python scripts/publish-cnb.py --release --record <记录> --installer <原件>` 消费正式原件，默认 Debug 快照不更新正式索引。
 - CI 只编译、打包或发布，不运行测试或质量门；成功不代表功能验收。
 
 ## 6. 验证与提交记录
@@ -84,8 +92,8 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 
 ## 9. 可信基隔离
 
-可信基包括本文件、`openspec/` 原生需求与配置、`scripts/` 下的 `static_check` 与 `ut` 两组 `.py` 入口和对应 `_impl/` 目录。
+可信基包括本文件、`openspec/` 原生需求与配置、`scripts/ut.py`、`scripts/ut_rustc.rs`、`scripts/static_check.py` 和两组实现目录 `scripts/ut_impl/`、`scripts/static_check_impl/`。
 
-同一变更 `MUST NOT` 同时修改可信基和产品实现（`src/`、`crates/`、`optional/`、`ui/`、`resources/`）。可信基独立提交并注明理由；纯需求引注修正不算产品实现变更。保留已有无关改动。（执法待落地）
+同一提交 MUST NOT 同时修改可信基和产品实现（含 `apps/`、`crates/`、过渡期 `src/` 与 `optional/`、`ui/`、`resources/`、`installer/`、交付脚本及工作流）。可信基独立提交并注明理由；纯需求引注修正不算产品实现变更。保留已有无关改动。（无执法点 · 软法）
 
 新增 `MUST` 条款须同步落地执法脚本，否则标注「无执法点 · 软法」。`SHOULD` 每月审计软法。

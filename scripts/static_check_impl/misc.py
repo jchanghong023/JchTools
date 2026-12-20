@@ -5,14 +5,14 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from scripts.static_check_impl.common import ROOT, read_text
+from scripts.static_check_impl.common import ROOT, active_layout, mask_rust_comments, product_sources, read_text
 
 
 def build_rc_prefers_windows_kits() -> str:
     # 防 PATH 劫持口径：build.rs 解析 rc.exe 必须优先 Windows SDK 目录；PATH 只能
     # 作为回退（且回退时构建日志应有告警）。
     text = read_text(ROOT / "build_support/windows_brand.rs")
-    for script in ("build.rs", "optional/snap-ocr-worker/build.rs"):
+    for script in ("build.rs", f"{active_layout(ROOT).background}/build.rs"):
         if "windows_brand::embed(" not in read_text(ROOT / script):
             detail = f"{script} 未接入共享 Windows 图标与版本资源"
             raise AssertionError(detail)
@@ -36,13 +36,16 @@ def scope_and_delivery() -> str:
     ]
     if not all((ROOT / p).is_file() for p in required):
         raise AssertionError
-    for path in sorted(
-        [*ROOT.glob("src/**/*.rs"), *ROOT.glob("crates/*/src/**/*.rs"), *ROOT.glob("optional/*/src/**/*.rs")]
-    ):
+    for path in sorted(product_sources(ROOT)):
         text = read_text(path)
         if "todo!(" in text or "unimplemented!(" in text:
             raise AssertionError(str(path))
-    return "no todo!/unimplemented! in Rust implementation; no prebuilt executable asserted."
+    for workflow in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+        source = "\n".join(line for line in read_text(workflow).splitlines() if not line.lstrip().startswith("#"))
+        if re.search(r"\bscripts[/\\](?:ut|static_check)\.py\b|\bcargo\s+test\b", source):
+            detail = f"{workflow.relative_to(ROOT)} 不得将 UT 或静态检查接入交付流水线"
+            raise AssertionError(detail)
+    return "产品源码没有 todo!/unimplemented!；交付流水线未调用 UT 或静态入口。"
 
 
 _REQUIREMENT_DOCS = [
@@ -94,25 +97,28 @@ def requirements_registry() -> str:
 
 
 def snap_pipe_command_sync() -> str:
-    """截图服务命名管道协议双端同步执法：gui 发出的命令服务端必须可处理.
-
-    crates/gui/src/** 下任意文件构造的每个 "command" 字面量都必须在 worker 服务
-    分发表（optional/snap-ocr-worker/src/service.rs 及其 service/ 子模块）中有
-    对应处理；两端无共享类型，本检查防协议各自演进造成静默失配。扫描范围随
-    2026-10 文件拆分扩展为模块子树（原单文件判据已不能覆盖拆分后的位置）。
-    """
-    gui = chr(10).join(read_text(path) for path in [ROOT / "src/main.rs", *sorted(ROOT.glob("crates/gui/src/**/*.rs"))])
-    service_files = [
-        ROOT / "optional" / "snap-ocr-worker" / "src" / "service.rs",
-        *sorted((ROOT / "optional" / "snap-ocr-worker" / "src" / "service").glob("**/*.rs")),
-    ]
-    service = chr(10).join(read_text(path) for path in service_files if path.is_file())
-    sent: list[str] = sorted(set(re.findall(r'"command"\s*:\s*"([a-z-]+)"', gui)))
+    """前台控制管道的命令字面量须有后台处理分支；推理代理是独立协议."""
+    layout = active_layout(ROOT)
+    front = [ROOT / layout.desktop, *sorted(ROOT.glob("crates/gui/src/**/*.rs"))]
+    service = ROOT / layout.background / "src/service"
+    server = [service.with_suffix(".rs"), *sorted(service.rglob("*.rs"))]
+    sent = {
+        cmd
+        for path in front
+        for cmd in re.findall(r'"command"\s*:\s*"([a-z][a-z0-9_-]*)"', mask_rust_comments(read_text(path)))
+    }
     if not sent:
-        detail = "crates/gui/src/** 中未发现任何管道命令字面量（检查本身失效）"
+        detail = "前台源码未发现任何控制管道命令字面量（检查本身失效）"
         raise AssertionError(detail)
-    unhandled = [cmd for cmd in sent if f'"{cmd}"' not in service]
-    if unhandled:
-        detail = f"管道命令在服务端无处理：{unhandled}（gui 与 worker 服务模块双端必须同步演进）"
+    arms = re.compile(r'((?:"[a-z][a-z0-9_-]*"\s*\|\s*)*"[a-z][a-z0-9_-]*")\s*=>')
+    handled = {
+        cmd
+        for path in server
+        if "tests" not in path.parts and not path.stem.startswith("tests")
+        for arm in arms.findall(mask_rust_comments(read_text(path)))
+        for cmd in re.findall(r'"([^"]+)"', arm)
+    }
+    if unhandled := sorted(sent - handled):
+        detail = f"前台控制管道命令在后台分发表无处理：{unhandled}"
         raise AssertionError(detail)
-    return f"gui 侧发出的 {len(sent)} 个管道命令在服务端均有处理：{sent}"
+    return f"前台发出的 {len(sent)} 个控制管道命令在后台均有处理：{sorted(sent)}"

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Lightweight source-structure checks, NOT rustc, cargo check, or application tests.
 
-Uses Python stdlib; Pygments, if present, adds Rust lexical delimiter checking.
-All writes are confined to .tmp/static-check.json under this source tree.
+Uses frozen Cargo metadata without compiling; Pygments provides Rust lexical delimiter checking.
+The report is stored in a fresh .tmp/static-check-* directory under this source tree.
 
 实现拆分：检查实现位于 scripts/static_check_impl/ 包（common/structure/ui_rules/misc）；
 本模块保留模块级流程与检查注册表；manifests/product_naming 依赖入口函数，
@@ -17,6 +17,7 @@ import json
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -42,13 +43,13 @@ if not __package__:
 
 from scripts.static_check_impl import common, misc, structure, ui_rules
 from scripts.static_check_impl.common import (
-    OPTIONAL_CRATES,
-    PRODUCTION_CRATES,
     SkippedError,
+    active_layout,
     check,
     checks,
     mask_rust_comments,
     module_attr,
+    product_sources,
     read_text,
 )
 from scripts.static_check_impl.misc import (
@@ -63,10 +64,12 @@ from scripts.static_check_impl.structure import (
     manifests,
     ps1_utf8_bom,
     shell_syntax,
+    software_rendering,
     sql_syntax,
     ui_callbacks,
 )
 from scripts.static_check_impl.ui_rules import product_naming, slint_colors, slint_layout_width
+from scripts.ut_impl.workspace import LEGACY_LAYOUT
 
 ROOT = Path(__file__).resolve().parent.parent
 # 检查明细含中文；Windows CI 默认 cp1252，会把 print/写文件变成 UnicodeEncodeError。
@@ -78,45 +81,21 @@ with contextlib.suppress(AttributeError):
 
 
 def project_manifests() -> list[Path]:
-    """仅扫描本项目，不扫描 vendor 或 Cargo 输出；已登记 package 缺失即失败."""
-    required = {
-        ROOT / "Cargo.toml",
-        *(ROOT / "crates" / name / "Cargo.toml" for name in PRODUCTION_CRATES),
-        *(ROOT / "optional" / name / "Cargo.toml" for name in OPTIONAL_CRATES),
-    }
-    missing = sorted(path.relative_to(ROOT).as_posix() for path in required if not path.is_file())
-    if missing:
-        detail = f"本项目 Cargo 清单缺失：{missing}"
-        raise AssertionError(detail)
-    required_sources = {
-        *(ROOT / "crates" / name / "src/lib.rs" for name in PRODUCTION_CRATES),
-        *(ROOT / "optional" / name / "src/lib.rs" for name in OPTIONAL_CRATES),
-        ROOT / "build.rs",
-        ROOT / "crates/file-core/build.rs",
-        ROOT / "crates/assets/build.rs",
-        ROOT / "crates/ui/build.rs",
-        ROOT / "optional/snap-ocr-worker/build.rs",
-    }
-    missing_sources = sorted(path.relative_to(ROOT).as_posix() for path in required_sources if not path.is_file())
-    if missing_sources:
-        detail = f"本项目库入口或真实 build producer 缺失：{missing_sources}"
-        raise AssertionError(detail)
-    return sorted(required | set(ROOT.glob("crates/*/Cargo.toml")) | set(ROOT.glob("optional/*/Cargo.toml")))
+    """独立产品清单，不扫描 vendor 或 Cargo 输出."""
+    return sorted(ROOT / manifest for manifest in active_layout(ROOT).packages)
 
 
 def rust_sources() -> list[Path]:
     """工作区手写 Rust 源码与构建脚本."""
-    paths: set[Path] = set()
+    paths = product_sources(ROOT)
+    paths.update((ROOT / "build_support").rglob("*.rs"))
     for manifest in project_manifests():
         package_root = manifest.parent
-        if not (package_root / "src").is_dir():
-            detail = f"本项目源码目录缺失：{package_root.relative_to(ROOT) / 'src'}"
-            raise AssertionError(detail)
         build_script = package_root / "build.rs"
         if build_script.is_file():
             paths.add(build_script)
-        for directory in ("src", "tests", "examples", "benches"):
-            paths.update((package_root / directory).glob("**/*.rs"))
+        for directory in ("tests", "examples", "benches"):
+            paths.update((package_root / directory).rglob("*.rs"))
     return sorted(paths)
 
 
@@ -142,13 +121,15 @@ def _script_network_violations(unsafe_tls: re.Pattern[str]) -> list[str]:
 
 def network_policy() -> str:
     """P-03、P-09：核对已审查的客户端构造位置，拦截常见不安全配置."""
+    layout = active_layout(ROOT)
     shared = "crates/foundation/src/download_http.rs"
     downloads = {
         "crates/assets/src/app_update/transfer/network.rs",
         "crates/assets/src/snap_ocr_assets/download.rs",
-        "crates/assets/src/snap_ocr_assets/metadata.rs",
-        "crates/jchocr/src/jchocr/download.rs",
+        f"{layout.cli}/src/jchocr/download.rs",
     }
+    if layout == LEGACY_LAYOUT:
+        downloads.add("crates/assets/src/snap_ocr_assets/metadata.rs")
     internal = {
         "crates/meeting-booking/src/windows.rs",
         "crates/codeagent/src/sharing/settings.rs",  # UDP bind 检查本地接口是否可用
@@ -284,6 +265,7 @@ setattr(ui_rules, "project_manifests", project_manifests)  # noqa: B010 - 同上
 # 避免名称字符串与函数名两处同步漂移。
 for fn in [
     manifests,
+    software_rendering,
     config_schema,
     ui_callbacks,
     rust_lexical,
@@ -318,15 +300,17 @@ report = {
     "multi_tb_benchmark": "NOT RUN",
     "checks": checks,
 }
-report_dir = ROOT / ".tmp"
-report_dir.mkdir(parents=True, exist_ok=True)
-_ = (report_dir / "static-check.json").write_text(
+temp_root = ROOT / ".tmp"
+temp_root.mkdir(parents=True, exist_ok=True)
+report_path = Path(tempfile.mkdtemp(prefix="static-check-", dir=temp_root)) / "static-check.json"
+_ = report_path.write_text(
     json.dumps(report, ensure_ascii=False, indent=2) + "\n",
     newline="\n",
     encoding="utf-8",
 )
 for row in checks:
     print(row["status"], row["name"], row["details"])
+print(f"静态检查报告：{report_path}")
 if any(entry["status"] == "FAIL" for entry in checks):
     sys.exit(1)
 sys.exit(2 if any(entry["status"] == "SKIP" for entry in checks) else 0)
