@@ -66,7 +66,7 @@ jobs:
             $build = if ($env:GITHUB_RUN_ATTEMPT -ceq '1') { 'true' } else { 'false' }
           }
           @("run=$run", "attempt=$attempt", "build=$build") >> $env:GITHUB_OUTPUT
-      - name: Recheck both channels before building
+      - name: Check GitHub release history before building
         if: steps.source.outputs.build == 'true'
         id: preflight
         shell: pwsh
@@ -144,7 +144,7 @@ jobs:
           python -m scripts.release_github @arguments
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           @"
-          GitHub 已公开并核对正式原件；CNB 未执行，不是双端完成。
+          GitHub 已公开并核对正式原件。
 
           原件与记录：[$env:SOURCE_RUN / formal-release-$env:SOURCE_RUN-$env:SOURCE_ATTEMPT](https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN)
           "@ >> $env:GITHUB_STEP_SUMMARY

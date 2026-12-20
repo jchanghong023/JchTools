@@ -3,21 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from scripts.release_cnb import Index, Maven, child_environment, read_index
+from scripts.release_cnb import child_environment
 from scripts.release_record import (
     INSTALLER_PREFIX,
     RECORD_NAME,
     REPOSITORY,
-    SHA256_PATTERN,
     SUFFIX,
     VERSION_PATTERN,
     WORKFLOW,
@@ -37,6 +38,8 @@ from scripts.release_record import (
 from scripts.windows_network import https_environment
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from scripts.release_record import Record
 
 
@@ -50,6 +53,8 @@ OPERATIONS = (OSError, RuntimeError, subprocess.SubprocessError)
 HTTP_RESPONSE_PARTS = 2
 FORMAL_ARTIFACT_FILES = 2
 BUILD_INTENT_NAME = re.compile(r"formal-build-([0-9]+\.[0-9]+\.[0-9]+)-([1-9][0-9]*)-([1-9][0-9]*)")
+READBACK_DELAYS = (0, 1, 2, 3)
+READBACK_TIMEOUT = 8
 
 
 def tag_version(release: dict[str, object]) -> str | None:
@@ -81,11 +86,13 @@ class GitHub:
             _ = self._base_env.pop(key, None)
         self._base_env.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
 
-    def run(self, *args: str, output: Path | None = None) -> subprocess.CompletedProcess[bytes]:
+    def run(self, *args: str, output: Path | None = None,
+            timeout: int | None = None) -> subprocess.CompletedProcess[bytes]:
         env = https_environment("https://api.github.com", self._base_env)
         command = [self.gh, *args]
         transfer = output is not None or args[:2] in {("release", "upload"), ("run", "download")}
-        timeout = 1800 if transfer else 120
+        if timeout is None:
+            timeout = 1800 if transfer else 120
         if output is None:
             return subprocess.run(command, capture_output=True, env=env, check=False, timeout=timeout)
         with output.open("wb") as stream:
@@ -93,8 +100,9 @@ class GitHub:
                 command, stdout=stream, stderr=subprocess.PIPE, env=env, check=False, timeout=timeout
             )
 
-    def api(self, endpoint: str, *, optional: bool = False) -> dict[str, object] | None:
-        result = self.run("api", "--include", endpoint, "-H", "Cache-Control: no-cache")
+    def api(self, endpoint: str, *, optional: bool = False,
+            timeout: int | None = None) -> dict[str, object] | None:
+        result = self.run("api", "--include", endpoint, "-H", "Cache-Control: no-cache", timeout=timeout)
         split = re.split(rb"\r?\n\r?\n", result.stdout, maxsplit=1)
         status = re.match(rb"HTTP/\S+ ([0-9]{3})", split[0])
         self.journal.event("GitHub API", "返回", endpoint=endpoint, exit_code=result.returncode,
@@ -104,25 +112,26 @@ class GitHub:
         require(result.returncode == 0 and len(split) == HTTP_RESPONSE_PARTS, f"GitHub 无法读取 {endpoint}。")
         return mapping(parse_json(split[1]))
 
-    def pages(self, endpoint: str) -> list[object]:
-        result = self.run("api", "--paginate", "--slurp", endpoint, "-H", "Cache-Control: no-cache")
+    def pages(self, endpoint: str, *, timeout: int | None = None) -> list[object]:
+        result = self.run("api", "--paginate", "--slurp", endpoint, "-H", "Cache-Control: no-cache", timeout=timeout)
         self.journal.event("GitHub API", "返回", endpoint=endpoint, exit_code=result.returncode)
         require(result.returncode == 0, f"GitHub 无法读取 {endpoint}。")
         return sequence(parse_json(result.stdout))
 
-    def releases(self) -> list[dict[str, object]]:
-        return [mapping(item) for page in self.pages(f"{API}/releases?per_page=100") for item in sequence(page)]
+    def releases(self, *, timeout: int | None = None) -> list[dict[str, object]]:
+        return [mapping(item) for page in self.pages(f"{API}/releases?per_page=100", timeout=timeout)
+                for item in sequence(page)]
 
     def artifacts(self) -> list[dict[str, object]]:
         return [mapping(item) for page in self.pages(f"{API}/actions/artifacts?per_page=100")
                 for item in sequence(mapping(page).get("artifacts"))]
 
-    def latest(self) -> dict[str, object] | None:
-        return self.api(f"{API}/releases/latest", optional=True)
+    def latest(self, *, timeout: int | None = None) -> dict[str, object] | None:
+        return self.api(f"{API}/releases/latest", optional=True, timeout=timeout)
 
-    def release(self, record: Record) -> dict[str, object] | None:
+    def release(self, record: Record, *, timeout: int | None = None) -> dict[str, object] | None:
         # 通过清单读取草稿；普通 tag API 不保证返回未公开草稿。
-        matches = [item for item in self.releases() if item.get("tag_name") == record.tag]
+        matches = [item for item in self.releases(timeout=timeout) if item.get("tag_name") == record.tag]
         require(len(matches) <= 1, "同一 GitHub 标签返回多个发布，拒绝继续。")
         return matches[0] if matches else None
 
@@ -177,7 +186,8 @@ class GitHub:
             require(target.get("type") == "commit" and target.get("sha") == record.commit,
                     "GitHub 标签不是同一提交的正式标签。")
 
-    def write_and_read(self, record: Record, stage: str, *args: str) -> dict[str, object]:
+    def write_and_read(self, record: Record, stage: str, *args: str,
+                       ready: Callable[[dict[str, object]], bool]) -> dict[str, object]:
         self.journal.event(stage, "写入前", tag=record.tag)
         try:
             result = self.run("release", *args, "--repo", REPOSITORY)
@@ -185,12 +195,20 @@ class GitHub:
             self.journal.event(stage, "未知：先回读", tag=record.tag)
         else:
             self.journal.event(stage, "请求返回：先回读", tag=record.tag, exit_code=result.returncode)
-        release = self.release(record)
-        if release is None:
-            message = f"{stage} 尚未确认完成；用原运行续办，不要重编。"
-            raise RuntimeError(message)
-        self.check_identity(release, record)
-        return release
+        return self.wait_for_release(record, stage, ready)
+
+    def wait_for_release(self, record: Record, stage: str,
+                         ready: Callable[[dict[str, object]], bool]) -> dict[str, object]:
+        # 远端写入仅发送一次。等列表反映写入结果，不把暂时不可见当作未执行。
+        for delay in READBACK_DELAYS:
+            if delay:
+                time.sleep(delay)
+            release = self.release(record, timeout=READBACK_TIMEOUT)
+            if release is not None and ready(release):
+                self.check_identity(release, record)
+                return release
+        message = f"{stage} 尚未确认完成；用原运行续办，不要重编。"
+        raise RuntimeError(message)
 
     def remove_empty_asset(self, record: Record, asset: dict[str, object]) -> dict[str, object]:
         asset_id = number(asset.get("id"))
@@ -202,14 +220,12 @@ class GitHub:
             self.journal.event("清理中断的空附件", "未知：先回读", asset_id=asset_id)
         else:
             self.journal.event("清理中断的空附件", "请求返回：先回读", asset_id=asset_id, exit_code=result.returncode)
-        release = self.release(record)
-        if release is None:
-            message = "草稿不可读，停止续办。"
-            raise RuntimeError(message)
-        self.check_identity(release, record)
-        require(all(number(mapping(item).get("id")) != asset_id for item in sequence(release.get("assets"))),
-                "空附件清理尚未确认，停止续办。")
-        return release
+        return self.wait_for_release(
+            record, "清理中断的空附件",
+            lambda release: release.get("draft") is True and all(
+                number(mapping(item).get("id")) != asset_id for item in sequence(release.get("assets"))
+            ),
+        )
 
     def download(self, asset: dict[str, object], path: Path) -> None:
         asset_id = number(asset.get("id"))
@@ -230,16 +246,26 @@ class GitHub:
         self.verify_pointer(record, latest)
         return latest
 
-    def verify_pointer(self, record: Record, verified: dict[str, object]) -> None:
-        latest = self.latest()
-        require(latest is not None and latest.get("draft") is False, "GitHub 最新正式指向不可确认。")
-        current = mapping(latest)
-        self.check_identity(current, record)
-        require(current.get("id") == verified.get("id") and current.get("assets") == verified.get("assets"),
-                "已核对的 GitHub 发布或附件在操作期间发生变化。")
-        ids = [number(mapping(asset).get("id")) for asset in sequence(current.get("assets"))]
-        self.journal.event("GitHub", "已公开并核对", tag=record.tag, release_id=number(current.get("id")),
-                           asset_ids=ids, url=f"https://github.com/{REPOSITORY}/releases/tag/{record.tag}")
+    def verify_pointer(self, record: Record, verified: dict[str, object], *, wait: bool = False) -> None:
+        expected = release_bytes(verified)
+        for delay in READBACK_DELAYS if wait else (0,):
+            if delay:
+                time.sleep(delay)
+            latest = self.latest(timeout=READBACK_TIMEOUT)
+            if latest is None or latest.get("tag_name") != record.tag:
+                observed = tag_version(latest) if latest is not None else None
+                require(observed is None or version_key(observed) < version_key(record.version),
+                        "GitHub 最新正式指向已变为同版或更新版本。")
+                continue
+            require(latest.get("draft") is False and release_bytes(latest) == expected,
+                    "已核对的 GitHub 发布或附件在操作期间发生变化。")
+            self.check_identity(latest, record)
+            self.journal.event("GitHub", "已公开并核对", tag=record.tag, release_id=expected[0],
+                               asset_ids=sorted(expected[1]),
+                               url=f"https://github.com/{REPOSITORY}/releases/tag/{record.tag}")
+            return
+        message = "GitHub 最新正式指向尚未确认；用原运行续办，不要重编。"
+        raise RuntimeError(message)
 
     def verify_assets(self, release: dict[str, object], record: Record, work: Path) -> None:
         installer, checksum = assets(release, record)
@@ -270,6 +296,29 @@ class GitHub:
         path = work / "github-sums.readback"
         self.download(checksum, path)
         require(path.read_bytes() == expected, "GitHub 校验清单与实际安装包下载名或摘要不符。")
+        reported = checksum.get("digest")
+        if reported is not None:
+            require(reported == f"sha256:{hashlib.sha256(expected).hexdigest()}",
+                    "GitHub 校验附件摘要不一致。")
+
+
+def release_bytes(release: dict[str, object]) -> tuple[int, dict[int, tuple[object, ...]]]:
+    # 下载会改变计数；只比较固定的发布和附件身份，不比较读后变化的字段或顺序。
+    release_id = number(release.get("id"))
+    attachments: dict[int, tuple[object, ...]] = {}
+    for item in sequence(release.get("assets")):
+        asset = mapping(item)
+        asset_id = number(asset.get("id"))
+        require(asset_id > 0 and asset_id not in attachments, "GitHub 附件 ID 无效或重复。")
+        attachments[asset_id] = tuple(asset.get(field) for field in ("name", "label", "state", "size", "digest"))
+    require(release_id > 0, "GitHub 发布 ID 无效。")
+    return release_id, attachments
+
+
+def attached(release: dict[str, object], record: Record, *, sums: bool) -> bool:
+    require(release.get("draft") is True, "GitHub 草稿状态发生变化，停止上传。")
+    asset = assets(release, record)[int(sums)]
+    return asset is not None and asset.get("state") != "starter"
 
 
 def check_run_identity(source: dict[str, object], record: Record) -> None:
@@ -312,7 +361,7 @@ def usable_asset(gh: GitHub, release: dict[str, object], record: Record, *, sums
     return release, asset
 
 
-def confirm_lost_original(gh: GitHub, release: dict[str, object]) -> None:
+def confirm_lost_original(gh: GitHub, release: dict[str, object]) -> tuple[str, str]:
     matches = [match for line in text(release.get("body")).splitlines() if (match := MANAGED_MARKER.fullmatch(line))]
     if len(matches) != 1:
         message = "前序缺少可确认的原运行编号，不能替代。"
@@ -328,59 +377,60 @@ def confirm_lost_original(gh: GitHub, release: dict[str, object]) -> None:
             "原工件仍可从 Actions 恢复，只能续办原运行。")
     gh.journal.event("前序原工件不可用；经显式指定仅允许更高版本", "已核对", artifact=name,
                      supersede_tag=release.get("tag_name"), source_run=run_id, source_attempt=attempt)
+    return run_id, attempt
 
 
-def before_publish(gh: GitHub, version: str, work: Path, record: Record | None = None,
-                   supersede_tag: str | None = None) -> Index | None:
+@dataclass(frozen=True)
+class Predecessor:
+    published: tuple[str, int, str] | None
+    latest: tuple[int, str] | None
+    superseded_build: str | None
+
+
+def before_publish(gh: GitHub, version: str, record: Record | None = None,
+                   supersede_tag: str | None = None) -> Predecessor:
     key = version_key(version)
-    prior = read_index(Maven(journal=gh.journal), work)
-    prior_key = version_key(prior.version) if prior is not None else None
-    require(prior_key is None or key > prior_key, "版本不高于 CNB 正式指向。")
     latest = gh.latest()
-    superseded = False
-    for release in gh.releases():
-        tag = release.get("tag_name")
+    releases = gh.releases()
+    if latest is not None:
+        require(latest.get("draft") is False and latest.get("prerelease") is False,
+                "GitHub 最新指向不是已公开正式版本。")
+        require(any(item.get("id") == latest.get("id") and item.get("tag_name") == latest.get("tag_name")
+                    and item.get("draft") is False for item in releases),
+                "GitHub 最新指向和发布清单暂不一致。")
+    published: list[tuple[str, int, str]] = []
+    pending: list[tuple[str, dict[str, object]]] = []
+    for release in releases:
+        tag = text(release.get("tag_name"))
         if record is not None and tag == record.tag:
             gh.check_identity(release, record)
-            continue
-        if release.get("prerelease") is True:
+            require(release.get("draft") is True, "候选草稿已变为公开发布；请用原运行续办核对。")
             continue
         other = tag_version(release)
-        if other is None:
+        if release.get("prerelease") is True or other is None:
             continue
-        other_key = version_key(other)
-        require(key > other_key, "GitHub 已有相同或更新正式版本或草稿。")
-        if not managed(release):
-            continue
-        if prior_key is not None and other_key <= prior_key:
-            if other_key == prior_key and release.get("draft") is False:
-                require(latest_matches_index(release, prior), "GitHub 与 CNB 的同版前序原件不同，拒绝替代。")
-            continue
-        require(tag == supersede_tag and not superseded, "前序尚未完成；须以原记录续办，不允许并行推进。")
-        confirm_lost_original(gh, release)
-        superseded = True
-    require(supersede_tag is None or BUILD_INTENT_NAME.fullmatch(supersede_tag) or superseded,
-            "指定标签不是已确认遗失原件的未决正式发布。")
-    if (latest is not None and managed(latest) and latest.get("tag_name") != supersede_tag
-            and (record is None or latest.get("tag_name") != record.tag)):
-        require(prior is not None and tag_version(latest) == prior.version, "GitHub 与 CNB 前序正式指向尚未一致。")
-    gh.journal.event("正式前序", "已核对", candidate=version, cnb=prior.version if prior else None,
-                     github=latest.get("tag_name") if latest else None)
-    return prior
+        require(key > version_key(other), "GitHub 已有相同或更新正式版本或草稿。")
+        if release.get("draft") is False:
+            published.append((other, number(release.get("id")), tag))
+        elif managed(release):
+            require(release.get("draft") is True, "GitHub 正式发布状态不可确认。")
+            pending.append((other, release))
 
-
-def latest_matches_index(latest: dict[str, object], prior: Index | None) -> bool:
-    if prior is None:
-        return False
-    matches = [mapping(item) for item in sequence(latest.get("assets"))
-               if ASSET_NAME.fullmatch(text(mapping(item).get("name")))]
-    if len(matches) != 1:
-        return False
-    asset = matches[0]
-    checksum = asset.get("digest")
-    return (asset.get("state") == "uploaded" and asset.get("size") == prior.digest.size
-            and isinstance(checksum, str) and SHA256_PATTERN.fullmatch(checksum.removeprefix("sha256:")) is not None
-            and checksum == f"sha256:{prior.digest.sha256}")
+    prior = max(published, key=lambda item: (version_key(item[0]), item[1]), default=None)
+    superseded_build = None
+    for other, draft in pending:
+        if prior is not None and version_key(other) <= version_key(prior[0]):
+            continue
+        require(draft.get("tag_name") == supersede_tag and superseded_build is None,
+                "GitHub 前序草稿尚未完成；须以原记录续办，不允许并行推进。")
+        run_id, attempt = confirm_lost_original(gh, draft)
+        superseded_build = f"formal-build-{other}-{run_id}-{attempt}"
+    require(supersede_tag is None or BUILD_INTENT_NAME.fullmatch(supersede_tag) or superseded_build is not None,
+            "指定标签不是已确认遗失原件的未决 GitHub 草稿。")
+    gh.journal.event("GitHub 正式前序", "已核对", candidate=version,
+                     published=prior[2] if prior else None, latest=latest.get("tag_name") if latest else None)
+    return Predecessor(prior, (number(latest.get("id")), text(latest.get("tag_name"))) if latest else None,
+                       superseded_build)
 
 
 @dataclass(frozen=True)
@@ -389,10 +439,10 @@ class Options:
     supersede_tag: str | None
 
 
-def check_build_intents(gh: GitHub, version: str, prior: Index | None, supersede_tag: str | None) -> None:
+def check_build_intents(gh: GitHub, version: str, prior: Predecessor, supersede_tag: str | None,
+                        record: Record | None = None) -> None:
     artifacts = gh.artifacts()
     live = {text(item.get("name")) for item in artifacts if item.get("expired") is False}
-    superseded_version = suffix_version(supersede_tag[1:]) if supersede_tag and supersede_tag.startswith("v") else None
     superseded_build = False
     for item in artifacts:
         name = text(item.get("name"))
@@ -400,10 +450,12 @@ def check_build_intents(gh: GitHub, version: str, prior: Index | None, supersede
         if match is None:
             continue
         other_version, run_id, attempt = match.groups()
-        require(other_version != version,
-                f"该版本已开始正式构建，请使用原运行 {run_id} / {attempt} 续办，不得重编同版。")
-        after_prior = prior is None or version_key(other_version) > version_key(prior.version)
-        if other_version == superseded_version or not after_prior:
+        if other_version == version:
+            require(record is not None and (run_id, attempt) == (record.run_id, record.run_attempt),
+                    f"该版本已开始正式构建，请使用原运行 {run_id} / {attempt} 续办，不得重编同版。")
+            continue
+        after_prior = prior.published is None or version_key(other_version) > version_key(prior.published[0])
+        if name == prior.superseded_build or not after_prior:
             continue
         require(name == supersede_tag and version_key(version) > version_key(other_version),
                 f"运行 {run_id} / {attempt} 的正式发布仍未完成；请先续办。")
@@ -419,44 +471,56 @@ def publish(gh: GitHub, work: Path, record: Record, installer: Path, options: Op
     if release is not None and release.get("draft") is False:
         _ = gh.verify_public(record, work)
         return
-    prior = before_publish(gh, record.version, work, record, options.supersede_tag)
+    prior = before_publish(gh, record.version, record, options.supersede_tag)
+    check_build_intents(gh, record.version, prior, options.supersede_tag, record)
     if release is None:
         release = gh.write_and_read(record, "创建 GitHub 草稿", "create", record.tag, "--draft", "--title",
                                     record.title, "--generate-notes", "--notes", marker(record), "--target",
-                                    record.commit)
+                                    record.commit, ready=lambda draft: draft.get("draft") is True)
     else:
         gh.check_identity(release, record)
     require(release.get("draft") is True, "GitHub 草稿状态发生变化，停止上传。")
     release, remote = usable_asset(gh, release, record, sums=False, resume=options.resume)
     if remote is None:
         release = gh.write_and_read(record, "上传 GitHub 安装包", "upload", record.tag,
-                                    f"{installer}#{record.installer}")
+                                    f"{installer}#{record.installer}",
+                                    ready=lambda draft: attached(draft, record, sums=False))
         remote, _ = assets(release, record)
     if remote is None:
         message = "GitHub 安装包上传未确认；用原运行续办。"
         raise RuntimeError(message)
     gh.verify_installer(remote, record, work)
+    verified_installation = release_bytes(release)
     release, sums = usable_asset(gh, release, record, sums=True, resume=options.resume)
     if sums is None:
         path = work / SUMS
         _ = path.write_bytes(checksum_bytes(remote, record))
-        release = gh.write_and_read(record, "上传 GitHub 校验清单", "upload", record.tag, str(path))
+        release = gh.write_and_read(record, "上传 GitHub 校验清单", "upload", record.tag, str(path),
+                                    ready=lambda draft: attached(draft, record, sums=True))
         _, sums = assets(release, record)
     if sums is None:
         message = "GitHub 校验清单上传未确认；用原运行续办。"
         raise RuntimeError(message)
     gh.verify_checksum(sums, remote, record, work)
-    current = before_publish(gh, record.version, work, record, options.supersede_tag)
-    require(current == prior, "CNB 前序在草稿上传期间变化，停止公开。")
+    snapshot = release_bytes(release)
+    installer_id = number(remote.get("id"))
+    require(snapshot[0] == verified_installation[0]
+            and snapshot[1].get(installer_id) == verified_installation[1][installer_id],
+            "已核对的 GitHub 安装包在草稿上传期间变化，停止公开。")
+    current = before_publish(gh, record.version, record, options.supersede_tag)
+    require(current == prior, "GitHub 前序在草稿上传期间变化，停止公开。")
+    check_build_intents(gh, record.version, current, options.supersede_tag, record)
     current_draft = gh.release(record)
-    require(current_draft is not None and current_draft.get("draft") is True
-            and current_draft.get("id") == release.get("id") and current_draft.get("assets") == release.get("assets"),
-            "已核对的 GitHub 草稿发生变化，停止公开。")
-    gh.journal.event("GitHub", "草稿字节已核对，尚未公开", tag=record.tag, release_id=number(release.get("id")))
-    edited = gh.write_and_read(record, "公开 GitHub 正式版", "edit", record.tag, "--draft=false", "--latest")
-    require(edited.get("draft") is False and edited.get("assets") == release.get("assets"),
+    if current_draft is None or current_draft.get("draft") is not True or release_bytes(current_draft) != snapshot:
+        message = "已核对的 GitHub 草稿发生变化，停止公开。"
+        raise RuntimeError(message)
+    gh.check_identity(current_draft, record)
+    gh.journal.event("GitHub", "草稿字节已核对，尚未公开", tag=record.tag, release_id=snapshot[0])
+    edited = gh.write_and_read(record, "公开 GitHub 正式版", "edit", record.tag, "--draft=false", "--latest",
+                               ready=lambda published: published.get("draft") is False)
+    require(release_bytes(edited) == snapshot,
             "GitHub 公开未确认或已核对的附件变化。")
-    gh.verify_pointer(record, edited)
+    gh.verify_pointer(record, edited, wait=True)
 
 
 class Arguments(argparse.Namespace):
@@ -472,13 +536,12 @@ class Arguments(argparse.Namespace):
 def execute(args: Arguments, gh: GitHub) -> None:
     if args.stage == "preflight":
         version = text(args.version)
-        prior = before_publish(gh, version, args.work, supersede_tag=args.supersede_tag)
+        prior = before_publish(gh, version, supersede_tag=args.supersede_tag)
         check_build_intents(gh, version, prior, args.supersede_tag)
     else:
         record, installer = gh.original(args.work, identifier(args.run_id), identifier(args.run_attempt))
         gh.journal.identify(record)
         publish(gh, args.work, record, installer, Options(args.resume, args.supersede_tag))
-        gh.journal.event("CNB", "未执行；下一步须在获准的发布机使用原件")
 
 
 def main() -> None:
@@ -495,7 +558,6 @@ def main() -> None:
     journal = Journal(args.work / "delivery.jsonl")
     journal.event("GitHub", "未确认", workflow_run=os.environ.get("GITHUB_RUN_ID"),
                   workflow_attempt=os.environ.get("GITHUB_RUN_ATTEMPT"))
-    journal.event("CNB", "未执行")
     try:
         execute(args, GitHub(journal))
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:

@@ -27,6 +27,10 @@ VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9
 SUFFIX = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)-([0-9]{8}-[0-9]{6})")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
+RELEASE_ID = re.compile(r"[0-9a-f]{32}")
+CNB_LOCAL_ORIGIN = "cnb-local"
+GITHUB_IDENTITY_FIELDS = ("repository", "workflow_ref", "run_id", "run_attempt")
+CNB_IDENTITY_FIELDS = ("origin", "release_id", "cnb_previous_index")
 TARGET = "x86_64-pc-windows-msvc"
 MAX_VERSION_PART = 0xFFFFFFFF
 parse_json: Callable[[str | bytes], object] = json.loads
@@ -130,6 +134,8 @@ class Record:
     run_id: str
     run_attempt: str
     workflow_ref: str
+    release_id: str = ""
+    cnb_previous_index: str = ""
 
     @property
     def tag(self) -> str:
@@ -144,7 +150,7 @@ class Record:
         require(digest(installer) == self.expected, "原安装包的长度或 SHA-256 与发布记录不符。")
 
 
-def load_record(path: Path, installer: Path, group: str | None = None) -> Record:
+def load_record(path: Path, installer: Path, group: str | None = None, *, local_cnb: bool = False) -> Record:
     raw = path.read_bytes()
     data = mapping(parse_json(raw.decode("utf-8-sig")))
     package = mapping(data.get("installer"))
@@ -156,23 +162,48 @@ def load_record(path: Path, installer: Path, group: str | None = None) -> Record
     require(name == f"{INSTALLER_PREFIX}{suffix}.exe", "记录中的原件文件名不符。")
     require(data.get("configuration") == "Release" and data.get("perf_tracing") is False, "不是 Release 原件。")
     require(data.get("target") == TARGET, "原件并非 Windows x64 MSVC 目标。")
-    if group is None:
+    commit = run_id = attempt = workflow = release_id = previous_index = ""
+    if local_cnb:
+        require(group is None, "CNB 本机正式记录不能用于隔离发布。")
+        commit, release_id, previous_index = validate_cnb_official(data)
+    elif group is None:
         commit, run_id, attempt, workflow = validate_official(data)
     else:
-        require(data.get("verify_group") == group, "隔离组不符；禁止混用正式和隔离记录。")
-        commit, run_id, attempt, workflow = "", "", "", ""
+        require(data.get("verify_group") == group
+                and not any(key in data for key in (*CNB_IDENTITY_FIELDS, *GITHUB_IDENTITY_FIELDS)),
+                "隔离组不符；禁止混用正式和隔离记录。")
     record = Record(hashlib.sha256(raw).hexdigest(), version, suffix, name,
-                    Digest.parse(package.get("size_bytes"), package.get("sha256")), commit, run_id, attempt, workflow)
+                    Digest.parse(package.get("size_bytes"), package.get("sha256")), commit, run_id, attempt, workflow,
+                    release_id, previous_index)
     record.verify_installer(installer)
     return record
 
 
 def validate_official(data: dict[str, object]) -> tuple[str, str, str, str]:
-    require(data.get("repository") == REPOSITORY and "verify_group" not in data, "不是本仓正式发布记录。")
-    commit = text(data.get("commit"))
-    require(COMMIT.fullmatch(commit), "记录中的提交不是完整提交 SHA。")
+    require(data.get("repository") == REPOSITORY and "verify_group" not in data
+            and not any(key in data for key in CNB_IDENTITY_FIELDS),
+            "不是本仓 GitHub 正式发布记录。")
     workflow = text(data.get("workflow_ref"))
     require(workflow.startswith(f"{REPOSITORY}/{WORKFLOW}@refs/heads/"), "记录不是正式发布分支工作流生成。")
+    commit = validate_formal_build(data)
+    return commit, identifier(data.get("run_id")), identifier(data.get("run_attempt")), workflow
+
+
+def validate_cnb_official(data: dict[str, object]) -> tuple[str, str, str]:
+    require(data.get("origin") == CNB_LOCAL_ORIGIN and "verify_group" not in data
+            and not any(key in data for key in GITHUB_IDENTITY_FIELDS), "不是 CNB 本机正式发布记录。")
+    release_id = text(data.get("release_id"))
+    require(RELEASE_ID.fullmatch(release_id), "CNB 本机发布身份无效。")
+    previous_index = text(data.get("cnb_previous_index"))
+    require(previous_index == "absent" or SHA256_PATTERN.fullmatch(previous_index), "CNB 前序索引身份无效。")
+    commit = validate_formal_build(data)
+    require(mapping(data.get("verification")).get("delivery") == "NOT VERIFIED", "构建记录不能认领发布证据。")
+    return commit, release_id, previous_index
+
+
+def validate_formal_build(data: dict[str, object]) -> str:
+    commit = text(data.get("commit"))
+    require(COMMIT.fullmatch(commit), "记录中的提交不是完整提交 SHA。")
     toolchain = mapping(data.get("toolchain"))
     for key in ("rustc", "cargo", "slint", "vs", "windows_sdk", "powershell", "python", "iscc"):
         _ = text(toolchain.get(key))
@@ -184,8 +215,8 @@ def validate_official(data: dict[str, object]) -> tuple[str, str, str, str]:
     verification = mapping(data.get("verification"))
     require(verification.get("build") == "PASS", "发布记录未确认正式构建完成。")
     for key in ("ut", "static_check"):
-        require(verification.get(key) == "NOT VERIFIED", f"正式工作流不认领 {key} 证据。")
-    return commit, identifier(data.get("run_id")), identifier(data.get("run_attempt")), workflow
+        require(verification.get(key) == "NOT VERIFIED", f"正式构建不认领 {key} 证据。")
+    return commit
 
 
 @dataclass(frozen=True)
@@ -200,6 +231,8 @@ class Journal:
         print(line, flush=True)
 
     def identify(self, record: Record) -> None:
-        self.event("原件", "已核对", version=record.version, commit=record.commit, run_id=record.run_id,
-                   run_attempt=record.run_attempt, installer=record.installer, record_sha256=record.seal,
-                   size=record.expected.size, sha256=record.expected.sha256)
+        identity = ({"release_id": record.release_id} if record.release_id
+                    else {"run_id": record.run_id, "run_attempt": record.run_attempt})
+        self.event("原件", "已核对", version=record.version, commit=record.commit,
+                   installer=record.installer, record_sha256=record.seal,
+                   size=record.expected.size, sha256=record.expected.sha256, **identity)

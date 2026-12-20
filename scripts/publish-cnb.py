@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import msvcrt
 import os
@@ -30,11 +31,12 @@ from scripts.release_cnb import (
     Index,
     Maven,
     child_environment,
+    group_id,
     read_index,
     release_file,
 )
-from scripts.release_github import OPERATIONS, GitHub
 from scripts.release_record import (
+    CNB_LOCAL_ORIGIN,
     INSTALLER_PREFIX,
     RECORD_NAME,
     ROOT,
@@ -61,6 +63,7 @@ if TYPE_CHECKING:
     from scripts.release_record import Record
 
 
+OPERATIONS = (OSError, RuntimeError, subprocess.SubprocessError)
 _parse_toml: Callable[[str], object] = tomllib.loads
 
 
@@ -121,10 +124,7 @@ def app_version() -> str:
     return version
 
 
-def build(work: Path, group: str | None, *, debug: bool) -> Path:
-    options = ["-Debug"] if debug else ["-ExpectedVersion", app_version()]
-    if group is not None:
-        options.extend(("-VerifyCnbGroup", group))
+def invoke_package(destination: Path, options: list[str], *, debug: bool = False) -> None:
     environment = child_environment()
     for key in ("JCHTOOLS_CNB_VERIFY_GROUP", "GITHUB_OUTPUT"):
         _ = environment.pop(key, None)
@@ -136,14 +136,43 @@ def build(work: Path, group: str | None, *, debug: bool) -> Path:
     _ = subprocess.run(
         [shutil.which("pwsh.exe") or executable("powershell.exe"), "-NoProfile", "-NonInteractive",
          "-ExecutionPolicy", "RemoteSigned", "-File", str(ROOT / "scripts/package-windows.ps1"),
-         *options, "-DestinationRoot", str(work)],
+         *options, "-DestinationRoot", str(destination)],
         cwd=ROOT,
         env=environment,
         check=True,
     )
+
+
+def build(work: Path, group: str | None, *, debug: bool) -> Path:
+    options = ["-Debug"] if debug else ["-ExpectedVersion", app_version()]
+    if group is not None:
+        options.extend(("-VerifyCnbGroup", group))
+    invoke_package(work, options, debug=debug)
     files = list(work.glob(f"{INSTALLER_PREFIX}*.exe"))
     require(len(files) == 1 and files[0].stat().st_size > 0, "本次未生成唯一有效的安装包，已停止上传。")
     return files[0]
+
+
+def reject_retained_original(deliveries: Path, version: str) -> None:
+    # 仅拦截重编，不自动选择原件；可能上轮已构建成功但首次上传前中断。
+    for path in deliveries.glob(f"cnb-delivery-*/original/{RECORD_NAME}"):
+        data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
+        require(data.get("origin") != CNB_LOCAL_ORIGIN or data.get("version") != version,
+                f"该版本已保留正式原件，须显式续办，不重编：{path}。")
+
+
+def build_official(original: Path, version: str, before: str) -> tuple[Record, Path]:
+    invoke_package(original, ["-CnbOfficial", "-ExpectedVersion", version, "-CnbPreviousIndex", before])
+    path = original / RECORD_NAME
+    data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
+    suffix = text(data.get("suffix"))
+    require(suffix_version(suffix) == version, "本轮正式记录中的安装包版本与预检不一致。")
+    installer = original / f"{INSTALLER_PREFIX}{suffix}.exe"
+    require({file.name for file in original.iterdir()} == {RECORD_NAME, installer.name},
+            "本轮输出不是唯一 EXE 和记录。")
+    record = load_record(path, installer, local_cnb=True)
+    require(record.version == version and record.cnb_previous_index == before, "本轮记录与预检的版本或前序不一致。")
+    return record, installer
 
 
 def prepare_verification(group: str) -> None:
@@ -230,6 +259,10 @@ def publish_debug(repo: Maven, work: Path) -> None:
     print(f"CNB 调试快照已发布并验证：{repo.base}/{DEBUG_FILE}，{expected.size} B，SHA-256 {expected.sha256}")
 
 
+def previous_identity(index: Index | None) -> str:
+    return hashlib.sha256(index.raw).hexdigest() if index is not None else "absent"
+
+
 def check_current(before: Index | None, candidate: Index, *, retry: bool) -> bool:
     if before is None:
         return False
@@ -266,6 +299,18 @@ class CnbRelease:
             require(self.verify(coordinate, expected), f"{coordinate} 尚不可读；用同一原件续办。")
         self.journal.event("CNB 文件", "已匿名核对", coordinate=coordinate, sha256=expected.sha256, size=expected.size)
 
+    def preflight(self, version: str) -> str:
+        key = version_key(version)
+        before = read_index(self.repo, self.work)
+        require(before is None or key > version_key(before.version), "CNB 正式版本已登记或回退，取消构建。")
+        coordinate = release_file(version)
+        for location in (coordinate.removesuffix(".exe") + ".pom", coordinate):
+            require(not self.repo.exists(location), f"CNB 正式坐标已占用，取消构建：{location}。")
+        identity = previous_identity(before)
+        self.journal.event("CNB 正式预检", "已核对", version=version, previous_index=identity,
+                           previous_version=before.version if before else None)
+        return identity
+
     def installer(self, record: Record, installer: Path, *, retry: bool, allow_upload: bool) -> None:
         coordinate = release_file(record.version)
         present = self.verify(coordinate, record.expected)
@@ -284,17 +329,18 @@ class CnbRelease:
             record.verify_installer(installer)
             self.send(coordinate, installer, immutable=True)
             require(self.verify(coordinate, record.expected), "CNB 原件上传未确认；用同一原件续办。")
+        self.journal.event("CNB POM", "已匿名核对", coordinate=pom_coordinate, size=expected_pom.size,
+                           sha256=expected_pom.sha256)
         self.journal.event("CNB 原件", "已匿名核对", coordinate=coordinate, size=record.expected.size,
                            sha256=record.expected.sha256)
 
-    def advance(self, before: Index | None, candidate: Index, verify_github: Callable[[], None]) -> None:
+    def advance(self, before: Index | None, candidate: Index) -> None:
         if before is None:
             # 注册固定 Maven 快照，JSON 内容最后写；失败恢复不回写旧索引。
             self.ensure_file(INDEX_FILE.removesuffix(".json") + ".pom",
                              write_pom(self.work, self.repo, "stable-index", SNAPSHOT))
             self.ensure_file(f"stable-index/{SNAPSHOT}/maven-metadata.xml",
                              snapshot_metadata(self.repo, self.work, "stable-index", "json", STAMP.replace(".", "")))
-        verify_github()
         require(read_index(self.repo, self.work) == before, "CNB 前序索引在发布期间发生变化，已停止写入。")
         path = self.work / "stable-index.json"
         _ = path.write_bytes(candidate.raw)
@@ -308,30 +354,26 @@ class CnbRelease:
         require(current.raw == candidate.raw, "CNB 索引回读字节与本次提交不同。")
 
     def publish(self, record: Record, installer: Path, *, retry: bool, repair: bool) -> None:
-        def verify_github() -> None:
-            if github is not None and verified is not None:
-                github.verify_pointer(record, verified)
-
-        github = GitHub(self.journal) if self.repo.verify_group is None else None
-        verified = github.verify_public(record, self.work) if github is not None else None
         before = read_index(self.repo, self.work)
         candidate = Index.candidate(record.version, record.expected)
         indexed = check_current(before, candidate, retry=retry)
+        if self.repo.verify_group is None and not indexed:
+            require(previous_identity(before) == record.cnb_previous_index,
+                    "CNB 前序索引与本轮原记录不同；停止发布，不覆盖当前指向。")
         self.journal.event("CNB 前序索引", "已匿名核对", observed_version=before.version if before else None,
                            candidate=record.version, repair=repair, resume=retry)
         self.installer(record, installer, retry=retry, allow_upload=not (repair or indexed))
         if not indexed:
-            self.advance(before, candidate, verify_github)
+            self.advance(before, candidate)
+        final_index = read_index(self.repo, self.work)
+        require(final_index is not None and final_index.identifies(candidate), "CNB 索引已变化，不能报告发布完成。")
         index_url = f"{self.repo.base}/{INDEX_FILE}"
         self.journal.event("CNB 正式索引", "已匿名核对", version=record.version, url=index_url)
-        verify_github()
-        final_index = read_index(self.repo, self.work)
-        require(final_index is not None and final_index.identifies(candidate), "CNB 索引已变化，不能报告双端完成。")
-        if github is None:
-            self.journal.event("隔离联调", "CNB 索引及原件已核对；未操作正式指向", group=self.repo.verify_group)
+        if self.repo.verify_group is None:
+            self.journal.event("CNB 正式发布", "已完成并匿名核对", version=record.version,
+                               size=record.expected.size, sha256=record.expected.sha256, index=index_url)
         else:
-            self.journal.event("双渠道交付", "已核对", version=record.version, size=record.expected.size,
-                               sha256=record.expected.sha256, index=index_url)
+            self.journal.event("隔离联调", "CNB 索引及原件已核对；未操作正式指向", group=self.repo.verify_group)
 
 
 @contextmanager
@@ -362,11 +404,11 @@ class Arguments(argparse.Namespace):
 def parse_arguments() -> Arguments:
     parser = argparse.ArgumentParser(description="发布并匿名验证 CNB Windows 安装包。", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
-    _ = mode.add_argument("--release", action="store_true", help="消费已保存的 Release 原件和记录，不构建")
+    _ = mode.add_argument("--release", action="store_true", help="本机正式构建并发布；原件参数用于续办或仅修复索引")
     _ = mode.add_argument("--prepare-verification", action="store_true", help="仅生成隔离组使用的原件和记录")
     _ = parser.add_argument("--verify-group", help="隔离验证组 verify<8 到 32 位小写十六进制>；不写生产组")
     installer = parser.add_mutually_exclusive_group()
-    _ = installer.add_argument("--installer", type=Path, help="与 --release、--record 同用，指定原件")
+    _ = installer.add_argument("--installer", type=Path, help="指定续办或隔离联调的原安装包")
     _ = installer.add_argument("--repair-index", type=Path, help="指定已上传原件，只推进索引，不重传")
     _ = parser.add_argument("--record", type=Path, help="指定原件所在运行的 release-record.json")
     _ = parser.add_argument("--resume", action="store_true", help="用同一原件续办缺失阶段")
@@ -376,24 +418,44 @@ def parse_arguments() -> Arguments:
     if args.prepare_verification and args.verify_group is None:
         parser.error("--prepare-verification 必须指定 --verify-group")
     source = args.installer or args.repair_index
-    if args.release and (args.record is None or source is None):
-        parser.error("--release 必须指定 --record，以及 --installer 或 --repair-index")
-    if not args.release and (args.record is not None or source is not None or args.resume):
+    supplied = args.record is not None or source is not None or args.resume
+    if not args.release and supplied:
         parser.error("--record、--installer、--resume 和 --repair-index 仅用于 --release")
+    if args.release and (supplied or args.verify_group is not None):
+        if args.record is None or source is None:
+            parser.error("续办、索引修复或发布隔离原件须指定 --record，以及 --installer 或 --repair-index")
+        if args.verify_group is None and args.installer is not None and not args.resume:
+            parser.error("正式续办须用 --resume；新建正式发布只用 --release")
     return args
 
 
 def run_release(args: Arguments, work: Path, journal: Journal) -> None:
-    installer = args.installer or args.repair_index
-    if args.record is None or installer is None:
-        message = "没有提供正式原件及记录。"
-        raise RuntimeError(message)
-    record = load_record(args.record, installer, args.verify_group)
-    journal.identify(record)
-    repo = Maven(args.verify_group, credentials(), journal)
-    with publish_lock(repo.group):
+    with publish_lock(group_id(args.verify_group)):
+        installer = args.installer or args.repair_index
+        if args.record is not None:
+            if installer is None:
+                message = "没有提供原安装包。"
+                raise RuntimeError(message)
+            record = load_record(args.record, installer, args.verify_group, local_cnb=args.verify_group is None)
+            record_path = args.record
+        else:
+            record = None
+            record_path = work / "original" / RECORD_NAME
+        repo = Maven(args.verify_group, credentials(), journal)
+        release = CnbRelease(repo, work / "scratch", journal)
+        if record is None:
+            version = app_version()
+            before = release.preflight(version)
+            reject_retained_original(work.parent, version)
+            journal.event("正式构建", "开始", version=version, record=str(record_path))
+            record, installer = build_official(record_path.parent, version, before)
+        if installer is None:
+            message = "没有提供原安装包。"
+            raise RuntimeError(message)
+        journal.identify(record)
+        journal.event("原件留存", "已核对", installer=str(installer.resolve()), record=str(record_path.resolve()))
         repair = args.repair_index is not None
-        CnbRelease(repo, work, journal).publish(record, installer, retry=args.resume or repair, repair=repair)
+        release.publish(record, installer, retry=args.resume or repair, repair=repair)
 
 
 def main() -> None:
@@ -406,14 +468,13 @@ def main() -> None:
     journal = Journal(work / "delivery.jsonl")
     journal.event("发布尝试", "开始", group=args.verify_group or "正式仓库", journal=str(journal.path))
     if args.release:
-        journal.event("GitHub", "未确认" if args.verify_group is None else "隔离：不访问 GitHub 发布")
         journal.event("CNB 正式索引", "未确认")
         journal.event("CNB 原件", "未确认")
     scratch = work / "scratch"
     scratch.mkdir()
     try:
         if args.release:
-            run_release(args, scratch, journal)
+            run_release(args, work, journal)
         else:
             repo = Maven(args.verify_group, credentials(), journal)
             with publish_lock(repo.group):

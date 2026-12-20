@@ -5,7 +5,9 @@ param(
     [switch]$Official,
     [string]$DestinationRoot,
     [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')][string]$ExpectedVersion,
-    [ValidatePattern('(?-i:\Averify[0-9a-f]{8,32}\z)')][string]$VerifyCnbGroup
+    [ValidatePattern('(?-i:\Averify[0-9a-f]{8,32}\z)')][string]$VerifyCnbGroup,
+    [switch]$CnbOfficial,
+    [ValidatePattern('(?-i:\A(?:absent|[0-9a-f]{64})\z)')][string]$CnbPreviousIndex
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -23,6 +25,8 @@ trap {
 }
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $previousToolchain = $env:RUSTUP_TOOLCHAIN
+$formal = $Official -or $CnbOfficial
+$absoluteDestination = $DestinationRoot -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/])'
 if ($DestinationRoot) {
     if (-not [IO.Path]::IsPathRooted($DestinationRoot)) {$DestinationRoot = Join-Path $root $DestinationRoot}
     $DestinationRoot = [IO.Path]::GetFullPath($DestinationRoot)
@@ -139,31 +143,49 @@ function Invoke-InstallerCompiler(
         if ($null -ne $junction) {[IO.Directory]::Delete($alias, $false)}
     }
 }
-function Assert-OfficialSource {
-    $head = (& git -C $root rev-parse HEAD | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) {
-        throw '本轮源码提交与正式工作流不一致。'
+function Get-OfficialSource([string]$RepositoryRoot, [string]$ExpectedCommit) {
+    $head = (& git -C $RepositoryRoot rev-parse --verify 'HEAD^{commit}' | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $head -cnotmatch '^[0-9a-f]{40}$') {
+        throw '正式构建需要可核实的本地 Git 提交。'
     }
-    $changes = @(git -C $root status --porcelain --untracked-files=normal)
+    if ($ExpectedCommit -and $head -cne $ExpectedCommit) {
+        throw '本轮源码提交与已选正式构建提交不一致。'
+    }
+    $changes = @(git -C $RepositoryRoot status --porcelain --untracked-files=normal --ignore-submodules=none)
     if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) {
         throw '正式构建必须使用与提交一致的干净源码。'
     }
+    return $head
 }
 
 Push-Location -LiteralPath $root
 try {
     Initialize-PackageTiming -RepositoryRoot $root
     $debugBuild = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
-    if ($Official) {
-        if ($Offline -or $debugBuild -or $VerifyCnbGroup -or -not $ExpectedVersion -or
-            $env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
-            -not $env:GITHUB_REPOSITORY -or $env:GITHUB_WORKFLOW_REF -cnotlike "$env:GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/*" -or
-            $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
-            $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') {
-            throw '正式构建仅接受手动 release.yml 的在线 Release 构建、正式版本和当前运行身份。'
+    if ([bool]$CnbOfficial -ne $PSBoundParameters.ContainsKey('CnbPreviousIndex')) {
+        throw '仅本机 CNB 正式构建必须提供预检核对的 CNB 前序索引身份。'
+    }
+    if ($formal) {
+        if (($Official -and $CnbOfficial) -or $Offline -or $debugBuild -or $VerifyCnbGroup -or -not $ExpectedVersion) {
+            throw '正式构建只允许一个渠道的在线 Release、显式正式版本，不允许 Debug、离线或隔离组。'
         }
-        Assert-OfficialSource
-        $DestinationRoot = Join-Path $DestinationRoot "official-${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}"
+        if ($CnbOfficial) {
+            $DestinationRoot = $DestinationRoot.TrimEnd('\','/')
+            if (-not $absoluteDestination -or [IO.Path]::GetFileName($DestinationRoot) -ine 'original') {
+                throw 'CNB 本机正式构建需要尚未创建的绝对 original 输出目录。'
+            }
+            $sourceCommit = Get-OfficialSource -RepositoryRoot $root
+            $releaseId = [guid]::NewGuid().ToString('N')
+        } else {
+            if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+                -not $env:GITHUB_REPOSITORY -or $env:GITHUB_WORKFLOW_REF -cnotlike "$env:GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/*" -or
+                $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
+                $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') {
+                throw 'GitHub 正式构建仅接受手动 release.yml 的当前运行身份。'
+            }
+            $sourceCommit = Get-OfficialSource -RepositoryRoot $root -ExpectedCommit $env:GITHUB_SHA
+            $DestinationRoot = Join-Path $DestinationRoot "official-${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}"
+        }
         if (Test-Path -LiteralPath $DestinationRoot) {throw "本次正式运行的输出已存在：$DestinationRoot"}
     }
     $pin = Get-WindowsBuildPin $root
@@ -173,7 +195,7 @@ try {
     $toolchain = Get-WindowsBuildTools -Pin $pin -Offline:$Offline -InstallerCompiler $isccPath
     $workspace = Split-Path -Parent $script:packageTiming.path
     $payload = New-WindowsPayload -Root $root -Workspace $workspace -Target $pin.target -Toolchain $toolchain `
-        -Offline:$Offline -DebugBuild:$debugBuild -Official:$Official -VerifyCnbGroup $VerifyCnbGroup -ExpectedVersion $ExpectedVersion `
+        -Offline:$Offline -DebugBuild:$debugBuild -Official:$formal -VerifyCnbGroup $VerifyCnbGroup -ExpectedVersion $ExpectedVersion `
         -Step {param($name) Start-PackageStep $name}
 } finally {
     $env:RUSTUP_TOOLCHAIN = $previousToolchain
@@ -186,7 +208,12 @@ $setupName = "秒启工具箱-安装版-x64-$suffix.exe"
 $setup = Join-Path $DestinationRoot $setupName
 
 Start-PackageStep 'installer'
-$pendingDir = Join-Path $workspace 'installer'
+$destinationParent = Split-Path -Parent $DestinationRoot
+$pendingDir = if ($CnbOfficial) {
+    # 原件与记录在目标目录所在卷组装，最终一次成功改名才会使 original 出现。
+    [IO.Directory]::CreateDirectory($destinationParent) | Out-Null
+    Join-Path $destinationParent ".original-$releaseId"
+} else {Join-Path $workspace 'installer'}
 New-Item -ItemType Directory -Path $pendingDir | Out-Null
 try {
     Invoke-InstallerCompiler -CompilerPath $isccPath -SourceDirectory $payload.directory -OutputDirectory $pendingDir -Version $version -PackageSuffix $suffix -RepositoryRoot $root
@@ -195,13 +222,15 @@ try {
         throw "本轮编译未生成有效安装包：$setupName"
     }
     $recordPath = $null
-    if ($Official) {
+    if ($formal) {
         Start-PackageStep 'artifact-record'
-        Assert-OfficialSource
+        Get-OfficialSource -RepositoryRoot $root -ExpectedCommit $sourceCommit | Out-Null
         if ($payload.xberg.selection -cne 'online-latest') {throw '正式构建未在线确认 Xberg 最新正式版。'}
+        if (@(Get-ChildItem -LiteralPath $pendingDir -Force).Count -ne 1) {
+            throw '正式构建的独占输出目录必须只包含本次安装包。'
+        }
         $record = [ordered]@{
-            schema_version=1; repository=$env:GITHUB_REPOSITORY; workflow_ref=$env:GITHUB_WORKFLOW_REF; commit=$env:GITHUB_SHA
-            run_id=[string]$env:GITHUB_RUN_ID; run_attempt=[string]$env:GITHUB_RUN_ATTEMPT; version=$version; suffix=$suffix
+            schema_version=1; commit=$sourceCommit; version=$version; suffix=$suffix
             configuration=$payload.configuration; perf_tracing=$debugBuild; target=$pin.target; toolchain=$toolchain; xberg=$payload.xberg
             installer=[ordered]@{
                 name=$setupName; size_bytes=(Get-Item -LiteralPath $pendingSetup).Length
@@ -209,10 +238,20 @@ try {
             }
             verification=[ordered]@{ut='NOT VERIFIED';static_check='NOT VERIFIED';build='PASS';delivery='NOT VERIFIED'}
         }
+        if ($CnbOfficial) {
+            $record['origin'] = 'cnb-local'
+            $record['release_id'] = $releaseId
+            $record['cnb_previous_index'] = $CnbPreviousIndex
+        } else {
+            $record['repository'] = $env:GITHUB_REPOSITORY
+            $record['workflow_ref'] = $env:GITHUB_WORKFLOW_REF
+            $record['run_id'] = [string]$env:GITHUB_RUN_ID
+            $record['run_attempt'] = [string]$env:GITHUB_RUN_ATTEMPT
+        }
         $recordPath = Join-Path $DestinationRoot 'release-record.json'
         $recordUtf8 = New-Object Text.UTF8Encoding($false)
         [IO.File]::WriteAllText((Join-Path $pendingDir 'release-record.json'), ($record | ConvertTo-Json -Depth 10), $recordUtf8)
-        [IO.Directory]::CreateDirectory((Split-Path -Parent $DestinationRoot)) | Out-Null
+        [IO.Directory]::CreateDirectory($destinationParent) | Out-Null
         # 目录切换同时提交两个文件，不覆盖其他运行或重新编译旧版本。
         [IO.Directory]::Move($pendingDir, $DestinationRoot)
     } else {
@@ -225,7 +264,7 @@ try {
     }
 }
 Complete-PackageTiming
-if ($env:GITHUB_OUTPUT) {
+if (-not $CnbOfficial -and $env:GITHUB_OUTPUT) {
     $outputs = @("suffix=$suffix", "version=$version", "installer=$setup")
     if ($recordPath) {$outputs += "record=$recordPath"}
     [IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]$outputs, (New-Object Text.UTF8Encoding($false)))

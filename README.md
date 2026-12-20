@@ -2,7 +2,7 @@
 
 Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图和转换文档。
 
-**[下载最新版 · Windows x64 安装包](https://github.com/jchanghong023/JchTools/releases)**
+**[手动下载 · Windows x64 安装包（GitHub 可选渠道）](https://github.com/jchanghong023/JchTools/releases)**
 
 运行安装包后，从开始菜单启动秒启工具箱。无需管理员权限。
 
@@ -115,25 +115,33 @@ Git 工具及跨机剪贴板优先保留 Git 和环境的显式配置，缺省�
 
 ### CNB 安装包发布
 
-真实发布或隔离联调须单独授权。由一名发布者串行推进；上一个版本结果未决时，不并行推进下一版。现有正式版本不覆盖、不回退；新版本须高于两端现有正式版本。
+真实发布或隔离联调须单独授权。由一名发布者串行操作同一渠道；当前结果未决时不并行推进下一版。CNB 正式发布由 Windows 发布机独立完成，不等待 GitHub、`gh`、GitHub 同版安装包或两端一致。应用更新只读取 CNB 的正式索引及安装包，从不切换到 GitHub。
 
-1. 在 GitHub Actions 从默认分支手动运行 [`release.yml`](.github/workflows/release.yml)，选择 `mode=new`，不填来源参数。唯一正式构建输出 `formal-release-<run_id>-<run_attempt>`，其中有中文名安装包 EXE 和 `release-record.json`。记录绑定本次提交、运行、完整版本、工具链、Xberg 锁、安装包字节数和 SHA-256；不把构建当成安装或覆盖验证。同提交的 UT 或静态检查证据没有关联时仍是未验证。
-2. GitHub 使用该原件创建草稿、核对完整版本标签、附件与摘要，再公开。查看本次 `github-delivery-<run_id>-<run_attempt>` 日志工件。工作流摘要的「GitHub 已公开并核对正式原件」不代表已发布 CNB。GitHub 投递中断时，从默认分支运行 `mode=resume`，填写原件所在运行的 `source_run_id` 和 `source_run_attempt`；只续办，不重新构建。Actions 原件与日志保留 90 天，发布负责人应及时保存原工件 ZIP 中的 EXE 和记录。
-3. 从原构建工件下载记录和原 EXE。Windows 发布机预先执行 `gh auth login`（只读核对 GitHub），并通过 `cnb login` 或 `CNB_TOKEN` 取得 CNB 授权，不把令牌放在命令行或日志中。按情况使用下表命令，路径替换为第 1 步的文件；含空格时加引号。
+在已登录 CNB 的 Windows 发布机上执行 `python scripts/publish-cnb.py --release`。需先通过 `cnb login` 或 `CNB_TOKEN` 授权，凭证不写入脚本、命令行或日志。脚本先取得本机发布锁，核对已认证的 CNB 正式仓库、匿名索引前序及目标版本坐标未占用，再沿用共用在线 Release 组装构建一次安装包；构建前会在线确认当时最新的正式 Xberg。Xberg、7-Zip 等构建依赖仍按原批准的 GitHub 来源获取和校验，不需要 `gh`，也不表示要发布 GitHub 产品。拒绝预发布号、已占用版本和版本回退，不覆盖既有正式版或 Debug 快照。缺少 ISCC、构建失败或未生成本轮包时不会上传旧包，未执行阶段标为 `NOT RUN`。
+
+本次唯一中文名 EXE 和 `release-record.json` 保存在独占的 `.tmp/cnb-delivery-<uuid>/original/`，同级有 `delivery.jsonl`，脚本打印准确路径。记录绑定源码提交、本机发布身份、完整版本、配置、工具链、Xberg 锁和安装包长度及 SHA-256；构建成功本身不代表安装或升级已验证。请保留这组原件与日记。出现部分完成、上传结果未知或需要恢复时，先匿名回读远端，再用这组文件显式续办或修复；不要重编同版，遇到内容冲突或新版本已推进时停止。含空格路径请加引号。
 
 | CNB 操作 | 命令 |
 |---|---|
-| 正式发布 | `python scripts/publish-cnb.py --release --record <记录> --installer <原件>` |
-| 以同一原件续办 | `python scripts/publish-cnb.py --release --record <记录> --installer <原件> --resume` |
-| 包已上传，只修复正式索引 | `python scripts/publish-cnb.py --release --record <记录> --repair-index <原件>` |
+| 新正式发布（需另获授权） | `python scripts/publish-cnb.py --release` |
+| 用本次原件续办缺失阶段 | `python scripts/publish-cnb.py --release --record <记录> --installer <原件> --resume` |
+| POM、安装包已齐，仅修复正式索引 | `python scripts/publish-cnb.py --release --record <记录> --repair-index <原件>` |
 
-正式存储根为 `https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools`，安装包相对路径为 `installer/<完整版本>/installer-<完整版本>.exe`。应用更新只读 CNB 的 `stable-index` 及其指向的安装包，从不切到 GitHub。脚本核对 GitHub 已公开的同版原件，匿名回读 CNB 安装包的长度和 SHA-256 后才更新索引，再匿名核对索引。详情见每次 `.tmp/cnb-delivery-<唯一ID>/delivery.jsonl`。草稿不算公开；只有 GitHub 最新正式附件、CNB 正式索引和 CNB 安装包的完整版本、长度及 SHA-256 一致，日记才把「双渠道交付」记为「已核对」。上传结果不明先查远端；遇到不同原件、记录不可恢复或远端已推进到新版时停止，不覆盖其他内容或重编同版。修复索引不会重传安装包。
+续办和修复不构建。正式存储根为 `https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools`，安装包相对路径为 `installer/<完整版本>/installer-<完整版本>.exe`。上传后脚本匿名回读 POM 和安装包，分别核对坐标、长度与 SHA-256，再次复核远端前序后才最后更新 `stable-index`；匿名回读索引一致后才报告 CNB 发布成功。只修复索引时要求 POM 与安装包已经存在并核验相符，不重传。
 
-只有确认无法从原运行恢复原件及记录、且另获授权时，才用更高版本运行 `mode=new` 并填写 `supersede_tag`：前序已经创建 GitHub 发布时填其完整标签；前序构建已启动但尚未建立草稿时填其 `formal-build-<完整版本>-<run>-<attempt>` 留痕名。远端仍可恢复原件时应走正常续办；不重编同版，不覆盖前序附件或索引。若获准替代的新版本身需要续办 GitHub 投递，`mode=resume` 时保留同一个 `supersede_tag`。
+不带参数的 `python scripts/publish-cnb.py` 仍在已登录的 Windows 构建机独立构建 Debug 快照，覆盖 CNB 的 `latest` 固定地址并登记元数据，不改正式索引，也不通知客户端；这不是正式发布。
 
-不带参数的 `python scripts/publish-cnb.py` 仍在 Windows 构建机独立构建 Debug 并覆盖 CNB 的 `latest` 调试快照，不改正式索引，也不通知客户端。首次获得应用内更新功能仍需手动安装一次。
+隔离联调先执行 `python scripts/publish-cnb.py --prepare-verification --verify-group <隔离组>`，组名为 `verify` 加 8～32 位小写十六进制字符，生成 `.tmp/cnb-verification-<唯一ID>/` 中本次隔离原件与记录。隔离初发可执行 `python scripts/publish-cnb.py --release --verify-group <隔离组> --record <记录> --installer <原件>`，不带 `--resume`；隔离续办和仅修复索引沿用上表参数并另加同一 `--verify-group <隔离组>`。隔离的发布和下载地址在正式存储根后追加 `/<隔离组>`，不要求 GitHub 公布，也不推进正式索引。正式记录与隔离记录不可互换，不把隔离构建分发给正式用户。不带 `--release` 加同一选项时，调试快照也只覆盖隔离组。
 
-隔离联调先用 `python scripts/publish-cnb.py --prepare-verification --verify-group <隔离组>`，组名为 `verify` 加 8～32 位小写十六进制字符。使用 `.tmp/cnb-verification-<唯一ID>/` 中的安装包和记录，在上述发布、续办或修复命令另加 `--verify-group <同一隔离组>`。隔离发布不要求公开 GitHub 正式版；发布和下载地址的根在正式存储根后追加 `/<隔离组>`，不会推进正式索引。正式记录和隔离记录不可互换，不把隔离构建分发给正式用户。调试快照加同一选项也只覆盖隔离组快照。
+### GitHub 可选发布
+
+GitHub 正式发布是独立可选手动渠道，不依赖 CNB，也不阻塞 CNB；不要期待两个渠道自动具有同版或相同安装包。发布或隔离操作仍需单独授权。
+
+1. 从默认分支手动运行 [`release.yml`](.github/workflows/release.yml)，选择 `mode=new`，不填来源参数。工作流独立在线构建唯一安装包，输出 `formal-release-<run_id>-<run_attempt>`，内含中文名 EXE 和 `release-record.json`；记录构建来源、提交、版本、工具链、Xberg 锁、长度与 SHA-256，不把构建当作安装成功。未关联的 UT、静态检查或交付证据保持未验证。
+2. 工作流用该原件创建草稿、核对完整版本标签、附件和摘要后再公开，日志工件名为 `github-delivery-<run_id>-<run_attempt>`，日志与原件保留 90 天，请及时保存 ZIP 中的 EXE 和记录。投递中断时用 `mode=resume` 并填写原运行的 `source_run_id`、`source_run_attempt`，只续办，不重编。
+3. 仅确认无法从原运行恢复原件及记录、且获另行授权时，才用更高版本运行 `mode=new` 并填写 `supersede_tag`：前序已有 GitHub 发布时填其完整标签；已启动正式构建但无草稿时可填其 `formal-build-<完整版本>-<run>-<attempt>` 留痕名。远端仍可取原件时须正常续办，不碰旧附件或索引；获准替代的新版若续办 GitHub 投递，保留同一个 `supersede_tag`。
+
+GitHub 渠道的完成以本次工作流的原件、公开附件和摘要核对为准，不代表 CNB 已发布；反过来 CNB 成功也不代表 GitHub 已完成。
 
 ### 单元测试
 

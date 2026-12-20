@@ -38,7 +38,12 @@ INDEX_FIELDS = {"schema", "channel", "platform", "version", "artifact", "size", 
 
 
 def child_environment(*, keep: frozenset[str] = NO_SECRETS) -> dict[str, str]:
-    return {key: value for key, value in os.environ.items() if key.upper() not in SECRETS - keep}
+    excluded = SECRETS - keep
+    return {key: os.environ[key] for key in os.environ if key.upper() not in excluded}
+
+
+def group_id(verify_group: str | None) -> str:
+    return "com.jchtools" if verify_group is None else f"com.jchtools.{verify_group}"
 
 
 @dataclass(frozen=True)
@@ -54,12 +59,12 @@ class Maven:
 
     @property
     def group(self) -> str:
-        return "com.jchtools" if self.verify_group is None else f"com.jchtools.{self.verify_group}"
+        return group_id(self.verify_group)
 
     def request(self, coordinate: str, output: str, *options: str, auth: bytes | None = None) -> int:
         # 禁用 curl 用户配置及跳转；认证只用于固定坐标的上传。
         url = f"{self.base}/{coordinate}"
-        method = "PUT" if auth is not None else "GET"
+        method = "HEAD" if "--head" in options else "PUT" if auth is not None else "GET"
         if self.journal is not None:
             self.journal.event("CNB 请求", "发出", method=method, url=url, auth=auth is not None)
         result = subprocess.run(
@@ -87,6 +92,11 @@ class Maven:
             coordinate, os.devnull, "--config", "-", *options, "--upload-file", str(source), auth=self.auth
         )
         require(status in {200, 201, 204}, f"{coordinate} 上传失败，HTTP {status}。")
+
+    def exists(self, coordinate: str) -> bool:
+        status = self.request(coordinate, os.devnull, "--head", "--header", "Cache-Control: no-cache")
+        require(status in {HTTP_OK, HTTP_NOT_FOUND}, f"{coordinate} 正式坐标预检失败，HTTP {status}。")
+        return status == HTTP_OK
 
     def get(self, coordinate: str, output: Path, limit: int, *, headers: Path | None = None) -> bool:
         extra = ("--dump-header", str(headers)) if headers is not None else ()
