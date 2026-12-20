@@ -17,6 +17,7 @@
 ## 3. 构建与测试
 
 ### 3.1 本地环境
+
 Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。运行 `cargo run --bin JchTools`，构建 `cargo build`。
 
 ### 3.2 唯一测试体系：离线隔离 Rust UT
