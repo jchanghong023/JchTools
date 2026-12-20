@@ -11,7 +11,7 @@ use jchtools_foundation::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -53,7 +53,20 @@ struct View {
     jobs: usize,
 }
 
+const INTERRUPTED_NOTICE: &str =
+    "上次接收是否已写入剪贴板无法确认，未自动重试；如有需要，请让发送方重发";
+
 impl View {
+    fn interrupted(&mut self, started: Instant, oid: &str) {
+        tracing::warn!(
+            event = "cross_clipboard_delivery_interrupted",
+            oid,
+            "接收结果不确定，保护当前剪贴板，不自动重放"
+        );
+        self.status = "上次接收不确定，可请对方重发".into();
+        self.record(started, Err(INTERRUPTED_NOTICE.into()));
+    }
+
     fn record(&mut self, started: Instant, result: Result<Received, String>) {
         let now = chrono::Local::now();
         let action = if result.is_ok() {
@@ -113,12 +126,21 @@ struct Received {
     warnings: Vec<String>,
 }
 
+enum Receipt {
+    Written(Received),
+    Interrupted,
+    AlreadyReceived,
+}
+
+// 仅记录本进程明确未写入、但无法撤销磁盘待接收记录的消息。
+type FailedWrites = Mutex<BTreeMap<String, String>>;
+
 type Items = Option<(String, Vec<Item>)>;
 enum Event {
     Reload,
     Stop,
     Checked(u64, Instant, Result<Items, String>),
-    Delivered(u64, Instant, String, Result<Received, String>),
+    Delivered(u64, Instant, String, Result<Receipt, String>),
 }
 
 pub struct Receiver {
@@ -169,6 +191,7 @@ impl Receiver {
             closed: Arc::clone(&closed),
             path,
             settings: Settings::default(),
+            failed_writes: Arc::default(),
             reading: false,
             generation: 0,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -234,6 +257,7 @@ struct Loop {
     closed: Arc<Mutex<bool>>,
     path: PathBuf,
     settings: Settings,
+    failed_writes: Arc<FailedWrites>,
     reading: bool,
     generation: u64,
     cancel: Arc<AtomicBool>,
@@ -270,7 +294,11 @@ impl Loop {
                             Err(error) => lock(&self.view).record(started, Err(error)),
                             Ok(None) => {
                                 let mut view = lock(&self.view);
-                                if view.error.starts_with("接收失败：") {
+                                if view
+                                    .error
+                                    .strip_prefix("接收失败：")
+                                    .is_some_and(|error| error != INTERRUPTED_NOTICE)
+                                {
                                     view.error.clear();
                                 }
                             }
@@ -285,10 +313,24 @@ impl Loop {
                         })
                     {
                         self.delivery = None;
-                        if result.is_ok() {
-                            self.settings.received.insert(self.settings.key(), oid);
+                        let key = self.settings.key();
+                        let mut view = lock(&self.view);
+                        match result {
+                            Ok(Receipt::Written(received)) => {
+                                self.settings.pending.remove(&key);
+                                self.settings.received.insert(key, oid);
+                                view.record(started, Ok(received));
+                            }
+                            Ok(Receipt::Interrupted) => {
+                                view.interrupted(started, &oid);
+                                self.settings.pending.insert(key, oid);
+                            }
+                            Ok(Receipt::AlreadyReceived) => {
+                                self.settings.received.insert(key, oid);
+                                view.status = "等待新内容".into();
+                            }
+                            Err(error) => view.record(started, Err(error)),
                         }
-                        lock(&self.view).record(started, result);
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -324,6 +366,12 @@ impl Loop {
                     .then(Instant::now);
                 let mut view = lock(&self.view);
                 view.error.clear();
+                if !self.settings.paused && !self.settings.repository.is_empty() {
+                    if let Some(oid) = self.interrupted(&self.settings.key()) {
+                        view.interrupted(Instant::now(), oid);
+                        return;
+                    }
+                }
                 view.status = if self.settings.repository.is_empty() {
                     "未配置仓库"
                 } else if self.settings.paused {
@@ -338,16 +386,18 @@ impl Loop {
         }
     }
 
+    fn interrupted(&self, key: &str) -> Option<&String> {
+        let pending = self.settings.pending.get(key)?;
+        (lock(&self.failed_writes).get(key) != Some(pending)).then_some(pending)
+    }
+
     fn check(&mut self) {
         self.reading = true;
         let started = Instant::now();
         let repository = self.settings.repository.clone();
-        let last = self
-            .settings
-            .received
-            .get(&self.settings.key())
-            .cloned()
-            .unwrap_or_default();
+        let key = self.settings.key();
+        let last = self.settings.received.get(&key).cloned();
+        let interrupted = self.interrupted(&key).cloned();
         let cancel = Arc::clone(&self.cancel);
         let active = self
             .delivery
@@ -358,7 +408,13 @@ impl Loop {
             let result = check_items(
                 active,
                 || transport::latest(&repository, &cancel),
-                || transport::receive(&repository, &last, &cancel),
+                || {
+                    transport::receive(
+                        &repository,
+                        |id| last.as_deref() == Some(id) || interrupted.as_deref() == Some(id),
+                        &cancel,
+                    )
+                },
             );
             Event::Checked(generation, started, result)
         });
@@ -375,9 +431,18 @@ impl Loop {
         let path = self.path.clone();
         let repository = self.settings.repository.clone();
         let closed = Arc::clone(&self.closed);
+        let failed_writes = Arc::clone(&self.failed_writes);
         let generation = self.generation;
         self.dispatch(move || {
-            let result = deliver(&path, &repository, &oid, items, &cancel, &closed);
+            let result = deliver(
+                &path,
+                &repository,
+                &oid,
+                items,
+                &cancel,
+                &closed,
+                &failed_writes,
+            );
             Event::Delivered(generation, started, oid, result)
         });
     }
@@ -414,22 +479,76 @@ fn deliver(
     items: Vec<Item>,
     cancel: &AtomicBool,
     closed: &Mutex<bool>,
-) -> Result<Received, String> {
+    failed_writes: &FailedWrites,
+) -> Result<Receipt, String> {
     let (text, mut warnings) = render(items, cancel)?;
     if text.is_empty() && !warnings.is_empty() {
         return Err(warnings.join("；"));
     }
     let _guard = lock_configuration(path)?;
     let mut current = Settings::load(path)?;
-    if current.repository != repository || current.paused {
+    if current.repository != repository
+        || current.paused
+        || cancel.load(Ordering::Acquire)
+        || *lock(closed)
+    {
         return Err("已取消接收".into());
     }
-    write_clipboard(&text, cancel, closed)?;
-    current.received.insert(current.key(), id.to_owned());
-    if let Err(error) = current.save(path) {
-        warnings.push(format!("已复制，无法保存接收进度：{error}"));
+
+    let key = current.key();
+    if current.received.get(&key).is_some_and(|seen| seen == id) {
+        return Ok(Receipt::AlreadyReceived);
     }
-    Ok(Received { text, warnings })
+    if current.pending.get(&key).is_some_and(|pending| pending == id)
+        && !lock(failed_writes).get(&key).is_some_and(|failed| failed == id)
+    {
+        return Ok(Receipt::Interrupted);
+    }
+
+    let previous = current.pending.insert(key.clone(), id.into());
+    save_progress(&current, path, id, "prepare")
+        .map_err(|error| format!("暂时无法记录待接收消息，保持剪贴板不变，稍后重试：{error}"))?;
+
+    let result = write_clipboard(&text, cancel, closed);
+    current.pending.remove(&key);
+    lock(failed_writes).remove(&key);
+    match result {
+        Ok(()) => {
+            current.received.insert(key, id.into());
+            if let Err(error) = save_progress(&current, path, id, "confirm") {
+                warnings.push(format!("已复制，无法保存接收结果；重启后不会自动重试：{error}"));
+            }
+            Ok(Receipt::Written(Received { text, warnings }))
+        }
+        Err(error) => {
+            if let Some(previous) = previous.filter(|pending| pending != id) {
+                current.pending.insert(key.clone(), previous);
+            }
+            if save_progress(&current, path, id, "rollback").is_err() {
+                lock(failed_writes).insert(key, id.into());
+            }
+            Err(error)
+        }
+    }
+}
+
+fn save_progress(settings: &Settings, path: &Path, oid: &str, stage: &str) -> std::io::Result<()> {
+    let start = Instant::now();
+    tracing::info!(event = "cross_clipboard_progress_started", %oid, stage, "开始保存剪贴板接收进度");
+    let result = settings.save(path);
+    let elapsed_ms = start.elapsed().as_millis();
+    match &result {
+        Ok(()) => tracing::info!(
+            event = "cross_clipboard_progress_saved", %oid, stage, %elapsed_ms,
+            "接收进度已保存"
+        ),
+        Err(error) => tracing::warn!(
+            event = "cross_clipboard_progress_save_failed", %oid, stage, %elapsed_ms,
+            error_type = ?error.kind(), error_code = ?error.raw_os_error(),
+            "无法保存剪贴板接收进度"
+        ),
+    }
+    result
 }
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {

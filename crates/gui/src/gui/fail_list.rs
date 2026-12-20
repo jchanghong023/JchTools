@@ -1,8 +1,8 @@
-//! U-10 解压失败列表：分页取数 worker、任务目录 watcher 与列表重置（自 gui.rs 拆分）。
+//! U-10 解压失败列表：分页取数 worker、任务库就绪通知与列表重置（自 gui.rs 拆分）。
 use super::ui_pump::PumpView;
 use super::{
-    mpsc, wake_event_loop, Database, Duration, FailRow, Instant, Path, PathBuf, Rc, RefCell,
-    Result, State, VecModel,
+    mpsc, wake_event_loop, Database, Duration, FailRow, Path, PathBuf, Rc, RefCell, Result, State,
+    VecModel,
 };
 
 /// U-10 失败列表的一行数据（worker 取数结果）：一个失败包或 X-10 卷集对应一项。
@@ -37,8 +37,7 @@ pub(super) struct FailPage {
 /// 与计划页 worker 同一「界面线程不开库、后台分页取数」架构（H-02）。
 #[derive(Debug)]
 pub(super) enum FailChannelMsg {
-    /// watcher 发现当前解压任务的任务库目录（引擎在状态目录下创建，界面事先不知道路径；
-    /// 首项为发起解压时的清点请求代际，迟到的发现按代际整体丢弃）。
+    /// 当前解压任务的任务库已就绪；迟到的通知按发起解压时的请求代际丢弃。
     TaskFound(PathBuf, u64),
     /// 分页取数结果。
     Page(FailPage),
@@ -55,38 +54,17 @@ const FAIL_ITEM_PREDICATE: &str =
 /// 运行中失败列表的自动刷新间隔（U-10「运行中可查看已经发生的失败」）。
 pub(super) const FAIL_REFRESH_MIN: Duration = Duration::from_secs(2);
 
-/// watcher 等待任务库目录出现的超时：引擎在解压开始的最初几步内建库；超时即放弃，
-/// 任务收尾（ExtractDone/Failed）会按事件自带的路径刷新，失败列表不会因此缺数据。
-pub(super) const EXTRACT_TASK_WATCH_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// 轮询状态目录的 tasks/ 子目录，发现快照之外的新任务目录即回传（U-10）。
-/// 任务库目录由引擎在 extract worker 内部创建、路径随结果事件返回时任务已结束，
-/// 运行中查看失败列表必须先发现目录：启动解压前快照既有目录，本函数只做只读
-/// 文件系统访问，与分页 worker 一样不进界面线程。
-pub(super) fn watch_extract_task(
-    tasks_root: &std::path::Path,
-    known: &[PathBuf],
+/// 引擎初始化本次任务库后立即通知界面，不等待解压结束，也不猜测目录归属。
+pub(super) fn notify_extract_task(
+    path: &Path,
     generation: u64,
     sender: &mpsc::Sender<FailChannelMsg>,
-    timeout: Duration,
 ) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(entries) = std::fs::read_dir(tasks_root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() && !known.contains(&path) {
-                    if sender
-                        .send(FailChannelMsg::TaskFound(path, generation))
-                        .is_ok()
-                    {
-                        wake_event_loop();
-                    }
-                    return;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    if sender
+        .send(FailChannelMsg::TaskFound(path.to_path_buf(), generation))
+        .is_ok()
+    {
+        wake_event_loop();
     }
 }
 

@@ -272,6 +272,9 @@ fn clipboard_command_with<R: ClipboardReceiver>(
         }
         return Ok(String::new());
     }
+    if action == "attached" {
+        return Ok(clipboard.is_some().to_string());
+    }
     if action == "status" {
         let mut status = clipboard
             .as_ref()
@@ -581,6 +584,10 @@ mod tests {
 
         let mut inbox = None;
         clipboard_command_with(&mut inbox, "", || Ok(None)).unwrap();
+        assert_eq!(
+            clipboard_command_with(&mut inbox, "attached", || panic!("查询不可启动接收")),
+            Ok("false".into())
+        );
         assert!(
             clipboard_command_with(&mut inbox, "copy:42", || panic!("查询不可启动接收"))
                 .unwrap_err()
@@ -596,6 +603,7 @@ mod tests {
         let dispatch = |inbox: &mut Option<Inbox>, action| {
             clipboard_command_with(inbox, action, || panic!("接收器已运行"))
         };
+        assert_eq!(dispatch(&mut inbox, "attached"), Ok("true".into()));
         dispatch(&mut inbox, "").unwrap();
         let status: Value = serde_json::from_str(&dispatch(&mut inbox, "status").unwrap()).unwrap();
         assert_eq!(status["status"], "暂停");

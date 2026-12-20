@@ -530,10 +530,14 @@ fn run_task_early_exits() {
     let logs = collect_logs();
     let log = logs_fn(&logs);
 
-    let git = FakeGit::new(vec![any_fail(128, "", "not a repo")]);
+    let git = FakeGit::new(vec![any_fail(
+        128,
+        "",
+        "fatal: not a git repository (or any of the parent directories): .git",
+    )]);
     let text = run_with(&git, root, &control, &log, &shared);
     assert!(
-        text.starts_with("无法开始：不是有效的 Git repository"),
+        text.starts_with("无法开始：所选目录不是 Git 仓库，请重新选择项目目录"),
         "{text}"
     );
     assert_eq!(shared.state(), "失败");

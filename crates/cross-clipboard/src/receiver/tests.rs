@@ -2,6 +2,10 @@
 
 use super::*;
 use std::{
+    cell::RefCell,
+    fs::{File, OpenOptions},
+    os::windows::fs::OpenOptionsExt,
+    rc::Rc,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -90,6 +94,17 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
     }
 }
 
+fn deliver(
+    path: &Path,
+    repository: &str,
+    id: &str,
+    items: Vec<Item>,
+    cancel: &AtomicBool,
+    closed: &Mutex<bool>,
+) -> Result<Receipt, String> {
+    super::deliver(path, repository, id, items, cancel, closed, &Mutex::default())
+}
+
 fn loop_with(path: PathBuf, view: Arc<Mutex<View>>) -> (Loop, mpsc::Sender<Event>) {
     let (events, _queue) = mpsc::channel();
     let sender = events.clone();
@@ -100,6 +115,7 @@ fn loop_with(path: PathBuf, view: Arc<Mutex<View>>) -> (Loop, mpsc::Sender<Event
             closed: Arc::new(Mutex::new(false)),
             path,
             settings: Settings::default(),
+            failed_writes: Arc::default(),
             reading: false,
             generation: 0,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -249,14 +265,13 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
     let path = dir.path().join("cross.json");
     let settings = Settings {
         repository: "repo-x".into(),
-        paused: false,
-        received: Default::default(),
+        ..Settings::default()
     };
     settings.save(&path).unwrap();
     let closed = Mutex::new(false);
 
     crate::script_clipboard(vec![crate::ClipboardScript::Written]);
-    let received = deliver(
+    let Receipt::Written(received) = deliver(
         &path,
         "repo-x",
         "oid-7",
@@ -264,7 +279,9 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
         &AtomicBool::new(false),
         &closed,
     )
-    .unwrap();
+    .unwrap() else {
+        panic!("最新消息未写入剪贴板");
+    };
     assert_eq!(received.text, "你好");
     assert!(received.warnings.is_empty());
     let saved = Settings::load(&path).unwrap();
@@ -275,6 +292,169 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
     assert_eq!(crate::clipboard_last_text(), "你好");
 }
 
+fn deny_progress_replacement(path: &Path) -> File {
+    // 允许读取配置，但禁止原子替换，模拟接收进度暂时无法保存。
+    OpenOptions::new()
+        .read(true)
+        .share_mode(0x3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn deliver_waits_for_progress_storage_before_touching_clipboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross.json");
+    let settings = Settings {
+        repository: "repo-x".into(),
+        ..Settings::default()
+    };
+    settings.save(&path).unwrap();
+    let busy = deny_progress_replacement(&path);
+    let closed = Mutex::new(false);
+    let deliver_latest = || {
+        deliver(
+            &path,
+            "repo-x",
+            "oid-new",
+            vec![Item::Text("最新消息".into())],
+            &AtomicBool::new(false),
+            &closed,
+        )
+    };
+
+    crate::script_clipboard(vec![crate::ClipboardScript::Written]);
+    assert!(deliver_latest().is_err());
+    assert_eq!(crate::clipboard_calls(), 0);
+
+    drop(busy);
+    assert!(matches!(deliver_latest(), Ok(Receipt::Written(_))));
+    assert_eq!(crate::clipboard_calls(), 1);
+    assert_eq!(crate::clipboard_last_text(), "最新消息");
+}
+
+#[test]
+fn deliver_does_not_replay_when_clipboard_write_succeeds_but_confirmation_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross.json");
+    let mut settings = Settings {
+        repository: "repo-x".into(),
+        ..Settings::default()
+    };
+    let key = settings.key();
+    settings.received.insert(key.clone(), "old".into());
+    settings.save(&path).unwrap();
+    let closed = Mutex::new(false);
+    let receive = |id: &str| {
+        deliver(
+            &path,
+            "repo-x",
+            id,
+            vec![Item::Text(id.into())],
+            &AtomicBool::new(false),
+            &closed,
+        )
+    };
+
+    let busy = Rc::new(RefCell::new(None));
+    let hold = Rc::clone(&busy);
+    let progress = path.clone();
+    crate::script_clipboard(vec![crate::ClipboardScript::Callback(Box::new(move || {
+        let prepared = Settings::load(&progress).unwrap();
+        assert_eq!(prepared.pending.get(&key).map(String::as_str), Some("unknown"));
+        assert_eq!(prepared.received.get(&key).map(String::as_str), Some("old"));
+        hold.replace(Some(deny_progress_replacement(&progress)));
+        crate::ClipboardAttempt::Written
+    }))]);
+
+    let Ok(Receipt::Written(received)) = receive("unknown") else {
+        panic!("剪贴板已写入，应报告复制成功");
+    };
+    assert!(received.warnings[0].contains("无法保存接收结果"));
+    drop(busy);
+
+    // 重启后既跳过结果不明的消息，也保留旧版配置里的已接收进度。
+    crate::script_clipboard(vec![crate::ClipboardScript::Written]);
+    assert!(matches!(receive("unknown"), Ok(Receipt::Interrupted)));
+    assert!(matches!(receive("old"), Ok(Receipt::AlreadyReceived)));
+    assert_eq!(crate::clipboard_calls(), 0);
+    assert!(matches!(receive("resend"), Ok(Receipt::Written(_))));
+    assert_eq!(crate::clipboard_last_text(), "resend");
+}
+
+#[test]
+fn deliver_retries_known_failure_even_when_rollback_cannot_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross.json");
+    Settings {
+        repository: "repo-x".into(),
+        ..Settings::default()
+    }
+    .save(&path)
+    .unwrap();
+    let closed = Mutex::new(false);
+    let failed = FailedWrites::default();
+    let receive = || {
+        super::deliver(
+            &path,
+            "repo-x",
+            "retry",
+            vec![Item::Text("重试的正文".into())],
+            &AtomicBool::new(false),
+            &closed,
+            &failed,
+        )
+    };
+
+    let busy = Rc::new(RefCell::new(None));
+    let hold = Rc::clone(&busy);
+    let progress = path.clone();
+    let mut script = vec![];
+    for _ in 0..3 {
+        script.push(crate::ClipboardScript::WriteFailed(arboard::Error::ClipboardOccupied, false));
+    }
+    script.push(crate::ClipboardScript::Callback(Box::new(move || {
+        hold.replace(Some(deny_progress_replacement(&progress)));
+        crate::ClipboardAttempt::Failed("write_clipboard", arboard::Error::ClipboardOccupied)
+    })));
+    crate::script_clipboard(script);
+    assert_eq!(receive().err().as_deref(), Some("剪贴板被占用，请稍后重试"));
+    assert_eq!(crate::clipboard_calls(), 4);
+
+    drop(busy);
+    crate::script_clipboard(vec![crate::ClipboardScript::Written]);
+    assert!(matches!(receive(), Ok(Receipt::Written(_))));
+    assert_eq!(crate::clipboard_last_text(), "重试的正文");
+}
+
+#[test]
+fn deliver_cancellation_before_write_leaves_same_message_eligible_after_resuming() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross.json");
+    Settings {
+        repository: "repo-x".into(),
+        ..Settings::default()
+    }
+    .save(&path)
+    .unwrap();
+    let closed = Mutex::new(false);
+    let receive = |cancel: &AtomicBool| {
+        deliver(
+            &path,
+            "repo-x",
+            "retry",
+            vec![Item::Text("取消后仍可接收".into())],
+            cancel,
+            &closed,
+        )
+    };
+    crate::script_clipboard(vec![crate::ClipboardScript::BeforeWriteCancelled]);
+    assert_eq!(receive(&AtomicBool::new(false)).err().as_deref(), Some("已取消接收"));
+    crate::script_clipboard(vec![crate::ClipboardScript::Written]);
+    assert!(matches!(receive(&AtomicBool::new(false)), Ok(Receipt::Written(_))));
+    assert_eq!(crate::clipboard_last_text(), "取消后仍可接收");
+}
+
 #[test]
 fn deliver_rejects_cancelled_warnings_only_paused_and_mismatched_receipts() {
     let dir = tempfile::tempdir().unwrap();
@@ -282,8 +462,7 @@ fn deliver_rejects_cancelled_warnings_only_paused_and_mismatched_receipts() {
     let closed = Mutex::new(false);
     Settings {
         repository: "repo-x".into(),
-        paused: false,
-        received: Default::default(),
+        ..Settings::default()
     }
     .save(&path)
     .unwrap();
@@ -378,6 +557,28 @@ fn deliver_propagates_unreadable_configuration() {
 }
 
 #[test]
+fn refresh_warns_to_resend_after_interrupted_clipboard_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross.json");
+    let settings = Settings {
+        repository: "repo-x".into(),
+        ..Settings::default()
+    };
+    let key = settings.key();
+    let mut on_disk = serde_json::to_value(settings).unwrap();
+    on_disk["received"] = serde_json::json!({(&key): "confirmed"});
+    on_disk["pending"] = serde_json::json!({(&key): "interrupted"});
+    std::fs::write(&path, serde_json::to_vec(&on_disk).unwrap()).unwrap();
+
+    let view = Arc::new(Mutex::new(View::default()));
+    let (mut lp, _sender) = loop_with(path, Arc::clone(&view));
+    lp.refresh();
+    let view = lock(&view);
+    assert!(view.status.contains("重发"));
+    assert!(view.error.contains("未自动重试"));
+}
+
+#[test]
 fn refresh_adopts_repository_changes_and_reports_load_errors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cross.json");
@@ -392,8 +593,7 @@ fn refresh_adopts_repository_changes_and_reports_load_errors() {
 
     Settings {
         repository: "repo-x".into(),
-        paused: false,
-        received: Default::default(),
+        ..Settings::default()
     }
     .save(&path)
     .unwrap();
@@ -430,8 +630,7 @@ fn refresh_adopts_repository_changes_and_reports_load_errors() {
     *lock(&lp.closed) = true;
     Settings {
         repository: "repo-y".into(),
-        paused: false,
-        received: Default::default(),
+        ..Settings::default()
     }
     .save(&path)
     .unwrap();
@@ -495,10 +694,10 @@ fn run_loop_records_checked_and_delivered_events_then_stops() {
             0,
             Instant::now(),
             "oid-1".into(),
-            Ok(Received {
+            Ok(Receipt::Written(Received {
                 text: "hi".into(),
                 warnings: Vec::new(),
-            }),
+            })),
         ))
         .unwrap();
     wait_until(|| lock(&view).records.len() == 2);
@@ -536,10 +735,10 @@ fn run_loop_ignores_delivered_for_a_different_oid() {
             0,
             Instant::now(),
             "other".into(),
-            Ok(Received {
+            Ok(Receipt::Written(Received {
                 text: "late".into(),
                 warnings: Vec::new(),
-            }),
+            })),
         ))
         .unwrap();
     wait_until(|| lock(&view).jobs == 0);
@@ -571,8 +770,7 @@ fn run_loop_reload_adopts_repository_and_checks_it() {
     let (events, view, closed, handle) = spawn_loop(lp);
     Settings {
         repository: "r".into(),
-        paused: false,
-        received: Default::default(),
+        ..Settings::default()
     }
     .save(&path)
     .unwrap();
@@ -601,8 +799,7 @@ fn run_loop_checked_payload_is_delivered_in_background() {
     let path = dir.path().join("cross.json");
     Settings {
         repository: "repo-x".into(),
-        paused: false,
-        received: Default::default(),
+        ..Settings::default()
     }
     .save(&path)
     .unwrap();
@@ -610,8 +807,7 @@ fn run_loop_checked_payload_is_delivered_in_background() {
     let (mut lp, _sender) = loop_with(path, Arc::clone(&view));
     lp.settings = Settings {
         repository: "repo-x".into(),
-        paused: false,
-        received: Default::default(),
+        ..Settings::default()
     };
     let (events, view, closed, handle) = spawn_loop(lp);
     lock(&view).jobs = 1;

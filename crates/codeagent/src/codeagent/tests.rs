@@ -686,36 +686,62 @@ fn startup_waits_for_live_pid_and_reports_start_failure_or_timeout() {
 }
 
 #[test]
-fn manual_request_distinguishes_duplicates_completion_stop_and_timeout() {
+fn manual_request_distinguishes_duplicates_stop_and_timeout() {
     let root = tempfile::tempdir().unwrap();
-    let request = root.path().join(SYNC_REQUEST);
-    create_sync_request(&request).unwrap();
+    let request = sync_request_path(root.path(), 42);
+    let client = create_sync_request(&request).unwrap();
     assert_eq!(create_sync_request(&request).unwrap_err(), "CodeAgent 凭据同步正在进行");
     assert_eq!(
-        create_sync_request(&root.path().join("missing").join(SYNC_REQUEST)).unwrap_err(),
+        create_sync_request(&sync_request_path(&root.path().join("missing"), 42)).unwrap_err(),
         "发送 CodeAgent 凭据同步请求失败"
     );
     assert_eq!(
-        wait_for_sync(&request, || Ok(false), || true, || panic!("service stopped")).unwrap_err(),
+        wait_for_sync(client, || Ok(false), || true, || panic!("service stopped")).unwrap_err(),
         "CodeAgent 后台已停止，未完成凭据同步"
     );
+    let client = create_sync_request(&request).unwrap();
     let budget = Cell::new(1);
     assert_eq!(
-        wait_for_sync(&request, || Ok(true), || budget.get() != 0, || budget.set(0)).unwrap_err(),
+        wait_for_sync(client, || Ok(true), || budget.get() != 0, || budget.set(0)).unwrap_err(),
         "等待 CodeAgent 凭据同步结果超时"
     );
-    let alive = Cell::new(true);
-    wait_for_sync(&request, || Ok(alive.get()), || true, || {
-        std::fs::remove_file(&request).unwrap();
-        alive.set(false);
-    }).unwrap();
+}
+
+#[test]
+fn manual_client_can_retry_a_timed_out_check_while_background_recovers() {
+    let root = tempfile::tempdir().unwrap();
+    let request = sync_request_path(root.path(), 42);
+    let db = memory_db();
+    save_auto_sync_to(&db, false).unwrap();
+    let publish = |state: &Status| publish_to(&db, state);
+    let mut service = ServicePoll::new(Some(&db), 42, publish);
+    let intake = Intake::default();
+    let client = create_sync_request(&request).unwrap();
+    service.tick(
+        &intake, &request, Ok((60, false)),
+        || (CheckResult::ReadFailed, "first attempt".into(), Instant::now()),
+        |_| Err("SQLite write failed".into()),
+    );
+    assert_eq!(
+        wait_for_sync(client, || Ok(true), || false, || panic!("deadline")).unwrap_err(),
+        "等待 CodeAgent 凭据同步结果超时"
+    );
+
+    let client = create_sync_request(&request).unwrap();
+    service.tick(
+        &intake, &request, Ok((60, false)),
+        || (CheckResult::Updated, "second attempt".into(), Instant::now()),
+        publish,
+    );
+    wait_for_sync(client, || Ok(true), || true, || panic!("second attempt already published")).unwrap();
+    assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("second attempt"));
 }
 
 #[test]
 fn manual_client_waits_until_the_started_service_publishes_its_check() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
-    let request = root.join(SYNC_REQUEST);
+    let request = sync_request_path(root, 42);
     let service_lock = Cell::new(None);
     let db = open_db(root).unwrap();
     let publish_state = |state: &Status| publish(root, state);
@@ -747,12 +773,112 @@ fn manual_client_waits_until_the_started_service_publishes_its_check() {
     assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("updated manually"));
     assert!(!request.exists());
 
-    create_sync_request(&request).unwrap();
+    let _client = create_sync_request(&request).unwrap();
     assert_eq!(
         sync_local_now_with(false, || Ok(root.to_owned()), || panic!("service is already running"), || panic!("existing request cannot be replaced")).unwrap_err(),
         "CodeAgent 凭据同步正在进行"
     );
     assert!(request.is_file());
+}
+
+#[test]
+fn manual_client_can_retry_after_background_stops_before_publishing() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let request = sync_request_path(root, 42);
+    let (control, lock) = prepare_service(root, 42).unwrap().unwrap();
+    drop(control);
+    let lock = Cell::new(Some(lock));
+    let db = service_db(root).unwrap();
+    save_auto_sync_to(&db, false).unwrap();
+    let mut service = ServicePoll::new(Some(&db), 42, |state| publish(root, state));
+
+    let result = sync_local_now_with(
+        false,
+        || Ok(root.to_owned()),
+        || panic!("background already running"),
+        || {
+            service.tick(
+                &Intake::default(), &request, Ok((60, false)),
+                || (CheckResult::Unchanged, "old result".into(), Instant::now()),
+                |_| Err("SQLite write failed".into()),
+            );
+            drop(lock.take().unwrap());
+        },
+    );
+    assert_eq!(result.unwrap_err(), "CodeAgent 后台已停止，未完成凭据同步");
+    assert!(!request.exists());
+
+    let request = sync_request_path(root, 43);
+    let (control, _lock) = prepare_service(root, 43).unwrap().unwrap();
+    drop(control);
+    let mut service = ServicePoll::new(Some(&db), 43, |state| publish(root, state));
+    sync_local_now_with(
+        false,
+        || Ok(root.to_owned()),
+        || panic!("background already running"),
+        || service.tick(
+            &Intake::default(), &request, Ok((60, false)),
+            || (CheckResult::Updated, "new result".into(), Instant::now()),
+            |state| publish(root, state),
+        ),
+    ).unwrap();
+    assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("new result"));
+}
+
+#[test]
+fn manual_client_targets_the_live_backend_when_initial_status_is_stale() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let db = service_db(root).unwrap();
+    save_auto_sync_to(&db, false).unwrap();
+    publish_to(&db, &Status { running: true, pid: Some(42), ..Status::default() }).unwrap();
+    let (control, _service) = prepare_service(root, 43).unwrap().unwrap();
+    drop(control);
+    let mut service = ServicePoll::new(Some(&db), 43, |_| Err("SQLite write failed".into()));
+    let request = sync_request_path(root, 43);
+
+    sync_local_now_with(
+        false,
+        || Ok(root.to_owned()),
+        || panic!("the replacement backend already owns the service lock"),
+        || {
+            assert!(!sync_request_path(root, 42).exists(), "request sent to a dead backend");
+            service.tick(
+                &Intake::default(), &request, read_schedule(&db),
+                || (CheckResult::Updated, "replacement backend".into(), Instant::now()),
+                |state| publish(root, state),
+            );
+        },
+    ).unwrap();
+    assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("replacement backend"));
+}
+
+#[test]
+fn a_slow_admitted_check_does_not_hold_a_timed_out_request_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let request = sync_request_path(root.path(), 42);
+    let db = memory_db();
+    save_auto_sync_to(&db, false).unwrap();
+    let publish = |state: &Status| publish_to(&db, state);
+    let mut service = ServicePoll::new(Some(&db), 42, publish);
+    let intake = Intake::default();
+    let client = create_sync_request(&request).unwrap();
+    let next_client = Cell::new(None);
+
+    service.tick(&intake, &request, read_schedule(&db), || {
+        assert_eq!(
+            wait_for_sync(client, || Ok(true), || false, || panic!("deadline")).unwrap_err(),
+            "等待 CodeAgent 凭据同步结果超时"
+        );
+        next_client.set(Some(create_sync_request(&request).unwrap()));
+        (CheckResult::ReadFailed, "expired request".into(), Instant::now())
+    }, publish);
+    service.tick(&intake, &request, read_schedule(&db), || {
+        (CheckResult::Updated, "new request".into(), Instant::now())
+    }, publish);
+    wait_for_sync(next_client.take().unwrap(), || Ok(true), || true, || panic!("new result already published")).unwrap();
+    assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("new request"));
 }
 
 #[test]
@@ -777,19 +903,19 @@ fn manual_client_does_not_submit_during_exit_or_after_failed_start() {
         ).unwrap_err(),
         "后台无法启动"
     );
-    assert!(!root.path().join(SYNC_REQUEST).exists());
+    assert!(!sync_request_path(root.path(), 42).exists());
 }
 
 #[test]
 fn manual_check_retries_publication_without_rechecking_and_honors_exit_pause() {
     let root = tempfile::tempdir().unwrap();
-    let request = root.path().join(SYNC_REQUEST);
+    let request = sync_request_path(root.path(), 42);
     let connection = memory_db();
     save_auto_sync_to(&connection, false).unwrap();
     let publish = |state: &Status| publish_to(&connection, state);
     let intake = Intake::default();
     let mut poll = ServicePoll::new(Some(&connection), 42, publish);
-    create_sync_request(&request).unwrap();
+    let client = create_sync_request(&request).unwrap();
     intake.phase(Phase::Prepare);
     poll.tick(
         &intake, &request, Ok((DEFAULT_INTERVAL, false)),
@@ -819,15 +945,14 @@ fn manual_check_retries_publication_without_rechecking_and_honors_exit_pause() {
             publish(state)
         },
     );
+    wait_for_sync(client, || Ok(true), || true, || panic!("result already published")).unwrap();
     assert!(!request.exists());
     let recorded = read_record(&connection).unwrap();
     assert_eq!(recorded.result, CheckResult::DecryptFailed);
     assert_eq!(recorded.last_check.as_deref(), Some("check timestamp"));
     assert_eq!(recorded.interval_seconds, 90);
 
-    create_sync_request(&request).unwrap();
-    poll.finish(true, &request, publish);
-    assert!(!request.exists());
+    poll.finish(publish);
     let stopped = read_record(&connection).unwrap();
     assert!(!stopped.running);
     assert_eq!(stopped.pid, None);
@@ -844,8 +969,9 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
         publish_to(&db, &Status { result: CheckResult::Updated, ..Status::default() }).unwrap();
         let lock = std::sync::OnceLock::new();
         let command_intake = RefCell::new(None);
-        let request = root.join(SYNC_REQUEST);
+        let request = sync_request_path(root, 42);
         let timestamp = Instant::now();
+        let mut client = None;
         let mut polls = 0;
         let checks = Cell::new(0);
 
@@ -872,7 +998,7 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
                         assert_eq!(checks.get(), 0);
                         assert_eq!(status.result, CheckResult::Updated);
                         db.execute_batch("BEGIN IMMEDIATE").unwrap();
-                        create_sync_request(&request).unwrap();
+                        client = Some(create_sync_request(&request).unwrap());
                     }
                     2 => {
                         assert_eq!(checks.get(), 1);
@@ -883,8 +1009,9 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
                     3 => {
                         assert_eq!(checks.get(), 1);
                         assert_eq!(status.result, CheckResult::Unchanged);
+                        wait_for_sync(client.take().unwrap(), || Ok(true), || true, || panic!("result already published")).unwrap();
                         assert!(!request.exists());
-                        create_sync_request(&request).unwrap();
+                        client = Some(create_sync_request(&request).unwrap());
                         std::fs::write(root.join("codeagent-service.stop"), "stop").unwrap();
                         if hosted {
                             command_intake.borrow().as_ref().unwrap().phase(Phase::Stop);
@@ -895,7 +1022,11 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
             },
         ).unwrap();
         assert_eq!(polls, 3);
-        assert_eq!(request.exists(), !hosted);
+        assert_eq!(
+            wait_for_sync(client.unwrap(), || Ok(false), || true, || panic!("background stopped")).unwrap_err(),
+            "CodeAgent 后台已停止，未完成凭据同步"
+        );
+        assert!(!request.exists());
         let status = read_record(&db).unwrap();
         assert!(!status.running);
         assert_eq!(status.pid, None);
@@ -907,23 +1038,35 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
 }
 
 #[test]
-fn service_recovers_from_initial_storage_failure_and_keeps_periodic_check_result() {
+fn service_recovers_from_initial_storage_failure_without_overriding_saved_pause() {
     let root = tempfile::tempdir().unwrap();
-    let request = root.path().join(SYNC_REQUEST);
+    let request = sync_request_path(root.path(), 42);
     let broken = Connection::open_in_memory().unwrap();
     let mut poll = ServicePoll::new(Some(&broken), 42, |state| publish_to(&broken, state));
     let intake = Intake::default();
     let db = memory_db();
+    save_auto_sync_to(&db, false).unwrap();
     let publish = |state: &Status| publish_to(&db, state);
     poll.tick(
         &intake, &request, Err("storage unavailable".into()),
-        || (CheckResult::Updated, "first check".into(), Instant::now()),
+        || panic!("unreadable storage must not override a possible saved pause"),
+        |_| Err("storage unavailable".into()),
+    );
+    poll.tick(
+        &intake, &request, read_schedule(&db),
+        || panic!("recovered settings have automatic sync paused"),
         publish,
     );
     let record = read_record(&db).unwrap();
     assert_eq!(record.interval_seconds, DEFAULT_INTERVAL);
-    assert_eq!(record.result, CheckResult::Updated);
+    assert_eq!(record.result, CheckResult::Waiting);
     assert_eq!(record.pid, Some(42));
+
+    poll.tick(
+        &intake, &request, Ok((60, true)),
+        || (CheckResult::Updated, "first check".into(), Instant::now()),
+        publish,
+    );
     poll.tick(
         &intake, &request, Ok((u64::MAX, true)),
         || panic!("next periodic check is not due"),
@@ -931,7 +1074,5 @@ fn service_recovers_from_initial_storage_failure_and_keeps_periodic_check_result
     );
     assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("first check"));
 
-    create_sync_request(&request).unwrap();
-    poll.finish(false, &request, publish);
-    assert!(request.is_file(), "maintenance leaves the request for the next service");
+    poll.finish(publish);
 }

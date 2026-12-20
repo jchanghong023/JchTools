@@ -298,7 +298,7 @@ pub fn serve() -> Result<()> {
         |stopping| app_exit::listen_module(move |phase| Ok(exit_request(phase, &stopping))),
         |root, path, stopping| {
             let mut collector = collector::Collector::new(&collector::WINDOWS);
-            record_with(root, path, stopping, &WallClock, app_exit::paused, || collector.sample())
+            record_with(root, path, stopping, &WallClock, || collector.sample())
         },
     )
 }
@@ -339,7 +339,6 @@ fn record_with(
     path: &Path,
     stopping: &AtomicBool,
     clock: &impl Clock,
-    paused: impl Fn() -> bool,
     mut next_sample: impl FnMut() -> crate::window::Sample,
 ) -> Result<()> {
     let mut window = Window::new();
@@ -355,11 +354,6 @@ fn record_with(
                 .map_err(|error| format!("无法读取系统压力停止请求：{error}"))?
         {
             return Ok(());
-        }
-        // 首次采样完成后才发布就绪，避免启动方在退出确认期间把初始化误判为超时。
-        if ready && paused() {
-            clock.sleep(POLL);
-            continue;
         }
         let now = clock.now();
         if now >= next {

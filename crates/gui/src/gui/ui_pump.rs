@@ -376,7 +376,7 @@ impl UiPump {
         }
     }
 
-    /// watcher 与任务终态使用同一关联入口；迟到的同任务发现不重置当前页。
+    /// 任务库就绪通知与任务终态共用入口；同一任务的迟到通知不重置当前页。
     pub(super) fn associate_extract_task(&self, ui: &impl PumpView, path: PathBuf) -> bool {
         {
             let mut state = self.state.borrow_mut();
@@ -398,7 +398,7 @@ impl UiPump {
         true
     }
 
-    /// 排空失败列表专用通道：任务目录发现与分页结果（U-10）。
+    /// 排空失败列表专用通道：任务库就绪通知与分页结果（U-10）。
     /// 迟到的结果按请求代际与当前解压任务整体丢弃，与计划页事件同一口径。
     pub(super) fn apply_fail_messages(&self, ui: &impl PumpView) {
         let messages: Vec<FailChannelMsg> = self
@@ -411,7 +411,7 @@ impl UiPump {
         for message in messages {
             match message {
                 FailChannelMsg::TaskFound(path, generation) => {
-                    // 过期发现：用户已发起新的解压任务（清点代际已前进）或流程已结束。
+                    // 用户已发起新任务或流程已结束，丢弃过期通知。
                     if self.state.borrow().extract_generation != generation {
                         continue;
                     }

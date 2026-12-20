@@ -142,8 +142,9 @@ pump_properties! {
     convert_runtime_dir: (SharedString) _ set_convert_runtime_dir;
     convert_runtime_saving: (bool) get_convert_runtime_saving set_convert_runtime_saving;
     convert_status: (SharedString) _ set_convert_status;
-    directory: (SharedString) get_directory _;
+    directory: (SharedString) get_directory set_directory;
     error_text: (SharedString) get_error_text set_error_text;
+    extract_directory_draft: (SharedString) get_extract_directory_draft set_extract_directory_draft;
     fail_next_enabled: (bool) _ set_fail_next_enabled;
     fail_page_label: (SharedString) _ set_fail_page_label;
     fail_prev_enabled: (bool) _ set_fail_prev_enabled;
@@ -164,10 +165,11 @@ pump_properties! {
     md_subpage: (i32) _ set_md_subpage;
     metrics: (SharedString) _ set_metrics;
     notice_text: (SharedString) get_notice_text set_notice_text;
+    organizer_directory_draft: (SharedString) get_organizer_directory_draft set_organizer_directory_draft;
     panel: (i32) get_panel set_panel;
     paused: (bool) get_paused set_paused;
     plan_delete_count: (i32) _ set_plan_delete_count;
-    plan_editable: (bool) _ set_plan_editable;
+    plan_editable: (bool) get_plan_editable set_plan_editable;
     plan_empty_count: (i32) _ set_plan_empty_count;
     plan_filter: (i32) _ set_plan_filter;
     plan_git_count: (i32) _ set_plan_git_count;

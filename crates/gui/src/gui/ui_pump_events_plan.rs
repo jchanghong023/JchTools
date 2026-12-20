@@ -123,7 +123,7 @@ impl UiPump {
                 s.page_starts.get(s.page).copied().unwrap_or(0),
                 s.page,
                 s.plan_filter.clone(),
-                false,
+                true,
             ),
         );
     }
@@ -201,9 +201,15 @@ impl UiPump {
             .collect::<Vec<_>>();
         ui.set_plans(Rc::new(VecModel::from(rows)).into());
         s.plan_page_pending = snapshot.is_none();
-        // 失败收尾的请求顺带取回摘要：与页面同一次开库，界面线程不再自己开库。
-        if let Some(summary) = snapshot.and_then(|snapshot| snapshot.summary.as_ref()) {
-            apply_summary(ui, &mut s, summary);
+        // 摘要与页面同一次开库。待确认时只更新计划摘要，不覆盖其他工具的实时指标。
+        if let Some(snapshot) = snapshot {
+            if let Some(summary) = &snapshot.summary {
+                if snapshot.status.as_deref() == Some("ready") {
+                    ui.set_summary(summary.description().into());
+                } else {
+                    apply_summary(ui, &mut s, summary);
+                }
+            }
         }
         // 页面重建后同步一次就绪：勾选保存失败触发重载时，不能让「开始执行」
         // 因为一次瞬时数据库失败而一直禁用。快照按当前配置/目录纯比较判定。

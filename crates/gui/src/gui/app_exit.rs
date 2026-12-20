@@ -3,7 +3,7 @@ use super::{
     cross_clipboard, meeting, AppWindow, ComponentHandle, Rc, RefCell, RuntimeMode, State,
 };
 use jchtools_foundation::app_exit::{listen, Phase};
-use jchtools_ui::{CodeAgentSharing, Meeting};
+use jchtools_ui::{ClipBridge, CodeAgentSharing, Meeting};
 use slint::{Timer, TimerMode};
 use std::{
     cell::{Cell, OnceCell},
@@ -145,6 +145,44 @@ pub(super) fn stopping() -> bool {
     WINDOW.with(ExitSlot::stopping)
 }
 
+pub(super) fn can_update(ui: &AppWindow, state: &State, clipboard_sending: bool) -> bool {
+    let background = WINDOW
+        .with(|slot| slot.0.borrow().upgrade())
+        .map_or_else(BackgroundActivity::default, |window| window.platform.background_activity());
+    update_labels(ui, state, background, clipboard_sending).next().is_none()
+}
+
+pub(super) fn approve_update() -> Result<(), String> {
+    tracing::info!(event = "update_window_check_requested", timeout_ms = 3_000, "启动安装器前再次核实主界面任务");
+    let labels = request_window(Duration::from_secs(3), |reply| {
+        slint::invoke_from_event_loop(move || {
+            let result = WINDOW.with(|slot| {
+                let window = slot.0.borrow().upgrade().ok_or("主界面已关闭")?;
+                window.prepare_update()
+            });
+            let _ = reply.send(result);
+        })
+    })?;
+    if !labels.is_empty() {
+        return Err(format!("以下操作仍在进行：{}。请完成后再次点击「立即安装」。", labels.join("、")));
+    }
+    tracing::info!(event = "update_window_check_approved", "主界面当前可安全退出");
+    Ok(())
+}
+
+pub(super) fn restart_snap_after_update() -> Result<(), String> {
+    slint::invoke_from_event_loop(|| {
+        WINDOW.with(|slot| {
+            if let Some(window) = slot.0.borrow().upgrade() {
+                if !window.stopping.get() && !super::exit_paused() {
+                    super::ensure_snap_supervisor(&window.state);
+                }
+            }
+        });
+    })
+    .map_err(|error| format!("无法通知主界面恢复截图后台：{error}"))
+}
+
 pub(super) trait ExitPlatform: 'static {
     type QuitError: std::fmt::Display;
 
@@ -196,6 +234,39 @@ struct Activities {
 }
 
 impl Activities {
+    fn capture(ui: &AppWindow, state: &State, background: BackgroundActivity) -> Self {
+        let meeting = ui.global::<Meeting<'_>>();
+        let sharing = ui.global::<CodeAgentSharing<'_>>();
+        Self {
+            runtime: state.runtime,
+            engine_busy: ui.get_busy(),
+            engine_controlled: state.control.is_some(),
+            convert_preparing: ui.get_convert_preparing(),
+            convert_initializing: ui.get_convert_initializing(),
+            convert_runtime_saving: ui.get_convert_runtime_saving(),
+            snap_initializing: ui.get_snap_initializing(),
+            snap_copy_saving: ui.get_snap_copy_saving(),
+            pending_selection: state.pending_selection,
+            plan_recompute_inflight: state.plan_recompute_inflight,
+            meeting_active: background.meeting,
+            meeting_pending: meeting.get_pending(),
+            meeting_saving: meeting.get_saving(),
+            clipboard_active: background.clipboard,
+            trial_active: sharing.get_trial_active(),
+            sharing_busy: sharing.get_busy(),
+            accounts_busy: sharing.get_accounts_busy(),
+            center_test_busy: sharing.get_center_test_busy(),
+            local_test_busy: sharing.get_local_test_busy(),
+            codeagent_pending: ui.get_codeagent_pending(),
+            scheduled_pending: ui.get_scheduled_pending(),
+            exceed_busy: ui.get_exceed_busy(),
+            system_pressure_pending: ui.get_system_pressure_pending(),
+            update_handoff: ui.get_update_handoff(),
+            update_check_pending: ui.get_update_check_pending(),
+            migration: background.migration,
+        }
+    }
+
     fn labels(self) -> impl Iterator<Item = &'static str> {
         [
             (self.engine_busy || self.engine_controlled).then(|| match self.runtime {
@@ -230,6 +301,24 @@ impl Activities {
         .into_iter()
         .flatten()
     }
+}
+
+fn update_labels(
+    ui: &AppWindow,
+    state: &State,
+    background: BackgroundActivity,
+    clipboard_sending: bool,
+) -> impl Iterator<Item = &'static str> {
+    let mut activities = Activities::capture(ui, state, background);
+    // 本次交接本身不是在途任务；仍阻止其他更新操作与等待确认的操作。
+    activities.update_handoff = false;
+    let clipboard = ui.global::<ClipBridge<'_>>();
+    activities.clipboard_active |= clipboard_sending || clipboard.get_preparing() || !clipboard.get_can_test();
+    activities
+        .labels()
+        .chain((ui.get_confirm_kind() != 0 || state.close_after).then_some("确认或关闭操作"))
+        .chain((!ui.get_welink_operation().is_empty()).then_some("WeLink 黄区转发操作"))
+        .chain((!ui.get_red_clipboard_operation().is_empty()).then_some("红区粘贴板操作"))
 }
 
 fn respond_to_phase(
@@ -269,38 +358,17 @@ fn finish_when_idle<E: std::fmt::Display>(
 
 impl<P: ExitPlatform> WindowExit<P> {
     fn activities(&self, ui: &AppWindow) -> Activities {
-        let state = self.state.borrow();
-        let background = self.platform.background_activity();
-        let meeting = ui.global::<Meeting<'_>>();
-        let sharing = ui.global::<CodeAgentSharing<'_>>();
-        Activities {
-            runtime: state.runtime,
-            engine_busy: ui.get_busy(),
-            engine_controlled: state.control.is_some(),
-            convert_preparing: ui.get_convert_preparing(),
-            convert_initializing: ui.get_convert_initializing(),
-            convert_runtime_saving: ui.get_convert_runtime_saving(),
-            snap_initializing: ui.get_snap_initializing(),
-            snap_copy_saving: ui.get_snap_copy_saving(),
-            pending_selection: state.pending_selection,
-            plan_recompute_inflight: state.plan_recompute_inflight,
-            meeting_active: background.meeting,
-            meeting_pending: meeting.get_pending(),
-            meeting_saving: meeting.get_saving(),
-            clipboard_active: background.clipboard,
-            trial_active: sharing.get_trial_active(),
-            sharing_busy: sharing.get_busy(),
-            accounts_busy: sharing.get_accounts_busy(),
-            center_test_busy: sharing.get_center_test_busy(),
-            local_test_busy: sharing.get_local_test_busy(),
-            codeagent_pending: ui.get_codeagent_pending(),
-            scheduled_pending: ui.get_scheduled_pending(),
-            exceed_busy: ui.get_exceed_busy(),
-            system_pressure_pending: ui.get_system_pressure_pending(),
-            update_handoff: ui.get_update_handoff(),
-            update_check_pending: ui.get_update_check_pending(),
-            migration: background.migration,
+        Activities::capture(ui, &self.state.borrow(), self.platform.background_activity())
+    }
+
+    fn prepare_update(&self) -> PhaseReply {
+        let ui = self.platform.view().ok_or("主界面已关闭")?;
+        if super::exit_paused() || self.stopping.get() || !ui.get_update_handoff() {
+            return Err("工具箱正在退出或更新交接已结束，请稍后重试".into());
         }
+        Ok(update_labels(&ui, &self.state.borrow(), self.platform.background_activity(), false)
+            .map(str::to_owned)
+            .collect())
     }
 
     fn handle_phase(self: &Rc<Self>, phase: Phase) -> Vec<String> {

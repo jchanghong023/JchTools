@@ -231,28 +231,37 @@ fn exit_request_phases() {
 }
 
 #[test]
-fn ready_sample_precedes_pause_then_tray_stop_retains_csv() {
+fn tray_confirmation_and_cancel_keep_recording_until_confirmed_stop() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let path = root.join("pressure.csv");
     let stopping = AtomicBool::new(false);
-    let mut samples = 0;
     let clock = ManualClock::new(|elapsed| {
-        assert!(root.join(READY).exists());
-        if elapsed == POLL {
+        if elapsed == POLL || elapsed == INTERVAL * 3 + POLL {
+            assert!(root.join(READY).exists());
             assert_eq!(exit_request(Phase::Prepare, &stopping), ["系统压力记录"]);
         }
-        if elapsed == INTERVAL * 2 {
+        if elapsed == INTERVAL * 2 + POLL {
+            assert!(exit_request(Phase::Cancel, &stopping).is_empty());
+        }
+        if elapsed == INTERVAL * 4 {
             exit_request(Phase::Stop, &stopping);
         }
     });
-    record_with(root, &path, &stopping, &clock, || true, || {
-        samples += 1;
-        fake_sample()
+    let mut samples = Vec::new();
+    record_with(root, &path, &stopping, &clock, || {
+        samples.push(clock.elapsed.get());
+        let mut sample = fake_sample();
+        sample.at += chrono::TimeDelta::from_std(clock.elapsed.get()).unwrap();
+        sample
     })
     .unwrap();
-    assert_eq!(samples, 1, "退出确认期间不采样，但首次采样不等待确认");
+    assert_eq!(
+        samples,
+        [Duration::ZERO, INTERVAL, INTERVAL * 2, INTERVAL * 3]
+    );
     let contents = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(contents.lines().count(), 5, "{contents}");
     assert!(contents.contains("1.000,2.000,0,3.000,4.000,5.000"));
 }
 
@@ -264,7 +273,7 @@ fn record_skips_missed_ticks_and_honors_stop_file() {
     let clock = clock();
     let stopping = AtomicBool::new(false);
     let mut sample_times = Vec::new();
-    record_with(root, &path, &stopping, &clock, || false, || {
+    record_with(root, &path, &stopping, &clock, || {
         sample_times.push(clock.elapsed.get());
         if sample_times.len() == 1 {
             clock.advance(Duration::from_secs(7));
@@ -305,7 +314,7 @@ fn record_occupied_csv_warns_before_ready_and_recovers_all_samples() {
     });
     let mut tick = 0;
     let (result, events) = events(|| {
-        record_with(root, &path, &stopping, &clock, || false, || {
+        record_with(root, &path, &stopping, &clock, || {
             let mut sample = fake_sample();
             sample.at += chrono::TimeDelta::seconds(tick);
             tick += 2;
@@ -349,7 +358,6 @@ fn record_rejects_unreadable_stop_request_before_touching_csv() {
         &path,
         &AtomicBool::new(false),
         &clock(),
-        || false,
         fake_sample,
     );
     assert!(result.unwrap_err().contains("无法读取系统压力停止请求"));
@@ -609,7 +617,7 @@ fn serve_releases_lock_and_preserves_csv_after_manual_stop() {
     serve_at(root, &path, |_| Ok(()), |root, path, stopping| {
         assert!(active(root).unwrap());
         assert!(!root.join(READY).exists() && !root.join(ERROR).exists());
-        record_with(root, path, stopping, &ticker, || false, fake_sample)
+        record_with(root, path, stopping, &ticker, fake_sample)
     }).unwrap();
     assert_eq!(snapshot(root).unwrap(), Snapshot { running: false, error: None });
     assert!(!root.join(READY).exists());
@@ -626,7 +634,7 @@ fn serve_publishes_fatal_write_failure_and_does_not_leave_readiness() {
         }
         publish(root, READY, "旧就绪").unwrap();
         let error = serve_at(root, root, |_| Ok(()), |root, path, stopping| {
-            record_with(root, path, stopping, &WallClock, || false, fake_sample)
+            record_with(root, path, stopping, &WallClock, fake_sample)
         }).unwrap_err();
         assert!(error.contains("无法写入系统压力文件"));
         assert!(!active(root).unwrap() && !root.join(READY).exists());

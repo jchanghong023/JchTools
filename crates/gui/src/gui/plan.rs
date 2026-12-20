@@ -4,6 +4,7 @@ use super::{
     invalidate, patch_rule_row, Arc, Config, Database, Event, EventSender, Ordering, Path, PathBuf,
     PlanLoadSync, PlanRow, PlanSnapshot, Rc, RefCell, Result, State, Tool, VecModel,
 };
+use anyhow::Context;
 use slint::Model;
 
 /// 计划页请求参数：起始 action id、页码与筛选（`None`=全部）。
@@ -17,7 +18,7 @@ pub(super) struct PlanPageRequest {
 pub(super) struct PlanQuery {
     /// `None`=只取就绪快照，不重载计划页（切工具、目录编辑、勾选保存后重算就绪）
     pub(super) page: Option<PlanPageRequest>,
-    /// 连摘要一起取：失败收尾复用同一次开库，界面线程不再自己开库读摘要
+    /// 连摘要一起取：勾选重算和失败收尾复用同一次开库，界面线程不再自己开库读摘要
     pub(super) summary: bool,
 }
 
@@ -29,7 +30,7 @@ impl PlanQuery {
             summary: false,
         }
     }
-    /// 取指定页 + 就绪快照；`summary` 为真时同一次开库带回摘要（失败收尾用）。
+    /// 取指定页 + 就绪快照；`summary` 为真时同一次开库带回摘要。
     pub(super) fn page(start: i64, page: usize, filter: Option<String>, summary: bool) -> Self {
         Self {
             page: Some(PlanPageRequest {
@@ -86,7 +87,7 @@ fn read_plan<T>(
         let db = Database::open_existing(path)?;
         // 页面与就绪判定必须读取同一只读事务中的数据库选择。
         db.conn.execute_batch("BEGIN DEFERRED")?;
-        let snapshot = plan_snapshot(&db, directory, with_summary);
+        let snapshot = plan_snapshot(&db, directory, with_summary)?;
         let value = read(&db)?;
         db.conn.execute_batch("COMMIT")?;
         Ok((snapshot, value))
@@ -147,14 +148,14 @@ fn load_plan_events(
 
 /// 任务库快照：一次开库读出就绪判定与（可选）摘要所需的全部字段。
 /// `canonicalize` 与配置序列化都在 worker 线程完成，界面线程只拿纯数据比较（H-02）。
-pub(super) fn plan_snapshot(db: &Database, directory: &str, with_summary: bool) -> PlanSnapshot {
+fn plan_snapshot(db: &Database, directory: &str, with_summary: bool) -> Result<PlanSnapshot> {
     // theme 是纯外观设置，不改变计划内容，比较时剔除（界面侧同样剔除后再比较）。
     let config_json = db.config().ok().and_then(|config| {
         let mut value = serde_json::to_value(config).ok()?;
         value.as_object_mut()?.remove("theme");
         Some(value)
     });
-    PlanSnapshot {
+    Ok(PlanSnapshot {
         status: db.get::<String>("status").ok(),
         config_json,
         root_matches: db.get::<String>("root").is_ok_and(|root| {
@@ -163,11 +164,11 @@ pub(super) fn plan_snapshot(db: &Database, directory: &str, with_summary: bool) 
         }),
         requested_directory: directory.to_string(),
         summary: if with_summary {
-            db.summary().ok()
+            Some(db.summary().context("无法读取整理计划摘要")?)
         } else {
             None
         },
-    }
+    })
 }
 
 /// 计划就绪四态：Ready=任务在就绪态且配置/目录一致；Changed=规则或目录与计划不一致；
@@ -542,6 +543,34 @@ mod tests {
         assert!(first_error.contains("任务库文件不存在"));
         assert!(next_error.contains("任务库文件不存在"));
         assert!(!dir.path().join("task.sqlite3").exists());
+    }
+
+    #[test]
+    fn required_summary_failure_never_returns_a_ready_plan_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        db.set("status", &"ready").unwrap();
+        db.set("root", &root.to_str().unwrap()).unwrap();
+        db.set("config", &Config::default()).unwrap();
+        db.set("summary", &"不可解析的摘要").unwrap();
+
+        let mut events = Vec::new();
+        load_plan_events(
+            dir.path().into(),
+            dir.path().to_str().unwrap(),
+            PlanQuery::page(0, 0, Some("git_project".into()), true),
+            4,
+            3,
+            |event| events.push(event),
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [Event::PlanPage(_, rows, 0, 3, Some(filter), 4, None),
+             Event::PlanLoadFailed(error, 3, Some(failed_filter))]
+                if rows.is_empty() && filter == "git_project" && failed_filter == filter
+                    && error.contains("摘要")
+        ), "缺少必需摘要时不得发出可用于确认的计划页");
     }
 
     #[test]

@@ -252,9 +252,9 @@ fn git_progress_and_early_terminal_keep_diagnostics_and_final_fields() {
     assert_eq!(ui.get_status(), "已推送 topic");
     assert_eq!(effects(&ui), [Effect::Quit]);
 
-    let failure = "无法开始：不是有效的 Git repository：fatal: not a git repository";
+    let failure = "无法开始：检查 Git 仓库目录「C:/repo」（git rev-parse --show-toplevel）失败（退出码 128）：fatal: bad config line 1 in file C:/not a git repository/.gitconfig";
     dispatch(&pump, &ui, Event::GitDone(failure.into()));
-    assert!(ui.get_status().contains("请重新选择项目目录"));
+    assert_eq!(ui.get_status(), failure);
     assert_eq!(pump.state.borrow().logs.back().unwrap(), failure);
 }
 

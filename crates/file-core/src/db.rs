@@ -261,7 +261,8 @@ impl Database {
     pub fn actions_page(&self, after: i64, limit: usize) -> Result<Vec<Action>> {
         self.actions_page_filtered(after, limit, None)
     }
-    /// kind_filter: None=全部；Some("delete"/"move"/"empty_directory")（serde snake_case）。
+    /// kind_filter: None=全部；"delete"/"move"/"empty_directory" 为动作类型，
+    /// "git_project" 仅列出整体移动到集合的项目。
     /// kind 白名单外的取值视为调用错误，直接报错，避免拼接出意外 SQL 语义。
     pub fn actions_page_filtered(
         &self,
@@ -270,7 +271,22 @@ impl Database {
         kind_filter: Option<&str>,
     ) -> Result<Vec<Action>> {
         let limit = convert::usize_as_i64(limit.min(1000));
-        let rows = if let Some(kind) = kind_filter {
+        let rows = if kind_filter == Some("git_project") {
+            // 整体项目移动没有普通文件快照，其目标是集合的直接子项。
+            let collection = crate::task::GIT_COLLECTION_DIR;
+            let direct_or_nested = format!("{collection}/?*");
+            let nested = format!("{collection}/*/*");
+            let mut statement = self.conn.prepare_cached(
+                "SELECT id,body,selected,state FROM actions WHERE id>?1 AND kind=?2
+                    AND target GLOB ?3 AND target NOT GLOB ?4
+                    AND json_type(body, '$.expected') = 'null'
+                    ORDER BY id LIMIT ?5",
+            )?;
+            let rows = statement
+                .query_map(params![after, "\"move\"", direct_or_nested, nested, limit], action_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        } else if let Some(kind) = kind_filter {
             anyhow::ensure!(
                 matches!(kind, "delete" | "move" | "empty_directory"),
                 "未知的行动类型筛选：{kind}"
@@ -416,6 +432,34 @@ mod tests {
         db.set("status", &"executing")?;
         assert!(db.set_selected(last, false).is_err());
         assert!(db.action(last)?.selected);
+        Ok(())
+    }
+
+    #[test]
+    fn git_project_filter_pages_only_whole_project_moves() -> anyhow::Result<()> {
+        use crate::model::{Action, ActionKind, Snapshot};
+
+        let temp = tempfile::tempdir()?;
+        let db = Database::create(temp.path())?;
+        let add = |kind, source: &str, target: &str, expected| db.add_action(&Action {
+            kind,
+            source: source.into(),
+            target: Some(target.into()),
+            expected,
+            ..Action::default()
+        });
+
+        let first = add(ActionKind::Move, "old/one", "Git项目集合/one", None)?;
+        add(ActionKind::Move, "old/report.txt", "Git项目集合/report.txt", Some(Snapshot {
+            size: 1, modified_ns: 1, created_ns: None, identity: "report".into(), links: 1,
+        }))?;
+        add(ActionKind::Move, "other/file.txt", "文档/file.txt", None)?;
+        add(ActionKind::Move, "other/folder", "Git项目集合/nested/folder", None)?;
+        let second = add(ActionKind::Move, "old/two", "Git项目集合/two", None)?;
+
+        let page = db.actions_page_filtered(first, 1, Some("git_project"))?;
+        assert_eq!(page.iter().map(|action| action.id).collect::<Vec<_>>(), [second]);
+        assert!(db.actions_page_filtered(second, 1, Some("git_project"))?.is_empty());
         Ok(())
     }
 

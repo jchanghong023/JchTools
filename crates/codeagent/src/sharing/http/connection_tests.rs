@@ -93,6 +93,32 @@ fn center_query_routes_keep_operational_data_and_models_distinct() {
 }
 
 #[test]
+fn bearer_scheme_accepts_http_case_insensitivity_without_weakening_account_checks() {
+    let (rt, _root) = tests::runtime();
+    let get_models = |authorization: &str| {
+        let request =
+            format!("GET /v1/models HTTP/1.1\r\nAuthorization: {authorization}\r\n\r\n");
+        exchange(&rt, &request, false, true)
+    };
+    for authorization in ["bearer ALLOWED", "bEaReR allowed", "BEARER  allowed"] {
+        assert_eq!(
+            response(&get_models(authorization), "200")["data"][0]["id"],
+            rt.catalog().model,
+        );
+    }
+    assert_eq!(
+        response(&get_models("bearer unknown"), "403")["error"]["code"],
+        "account_not_allowed",
+    );
+    for authorization in ["Basic allowed", "Bearer\tallowed", "bearer invalid.id"] {
+        assert_eq!(
+            response(&get_models(authorization), "401")["error"]["code"],
+            "invalid_api_key",
+        );
+    }
+}
+
+#[test]
 fn node_upgrade_is_exclusive_and_respects_maintenance() {
     let (rt, _root) = tests::runtime();
     let upgrade = "GET /internal/nodes HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";

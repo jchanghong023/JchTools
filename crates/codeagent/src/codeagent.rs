@@ -2,7 +2,8 @@
 use crate::service_exit::{Intake, Task};
 use jchtools_foundation::app_exit;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::windows::fs::{FileExt as _, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,9 @@ const VALUE_NAME: &str = "JCH_CODEAGENT3_X_AUTH_TOKEN";
 const DEFAULT_INTERVAL: u64 = 60;
 const SERVICE_LOCK: &str = "codeagent-service.lock";
 const CONTROL_LOCK: &str = "codeagent-service-control.lock";
-const SYNC_REQUEST: &str = "codeagent-service.sync";
+const SYNC_QUEUED: u8 = 0;
+const SYNC_ACCEPTED: u8 = 1;
+const SYNC_PUBLISHED: u8 = 2;
 type Result<T, E = String> = std::result::Result<T, E>;
 
 /// 仅这些静态分类可以进入数据库、GUI 与日志，绝不传递凭据解析器错误正文。
@@ -293,17 +296,20 @@ where
     if !running()? {
         return remove_stop_request(root);
     }
-    let pid = std::fs::read_to_string(root.join("codeagent-service.pid"))
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|pid| *pid != 0)
-        .ok_or("读取 CodeAgent 后台进程身份失败")?;
-    let wait_for_exit = open_exit_wait(pid)?;
+    let wait_for_exit = open_exit_wait(read_service_pid(root)?)?;
     std::fs::write(root.join("codeagent-service.stop"), b"stop")
         .map_err(|_| "发送 CodeAgent 维护请求失败")?;
     wait_for_exit()?;
     wait_for_release(&mut running)?;
     remove_stop_request(root)
+}
+
+fn read_service_pid(root: &Path) -> Result<u32> {
+    std::fs::read_to_string(root.join("codeagent-service.pid"))
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| "读取 CodeAgent 后台进程身份失败".into())
 }
 
 fn open_exit_wait(pid: u32) -> Result<impl FnOnce() -> Result<()>> {
@@ -826,7 +832,7 @@ fn sync_and_confirm(check: impl FnOnce() -> CheckResult, read: impl FnOnce() -> 
     !check().failed() && read().is_ok()
 }
 
-/// 由 GUI 工作线程请求一次本地检查。请求文件在后台发布检查结果后移除。
+/// 由 GUI 工作线程请求一次本地检查，并等待后台发布检查结果。
 pub fn sync_local_now() -> Result<()> {
     sync_local_now_with(
         app_exit::paused(),
@@ -847,39 +853,99 @@ fn sync_local_now_with(
     }
     let root = root()?;
     ensure_started_at(&root, activate, &mut pause)?;
-    let request = root.join(SYNC_REQUEST);
-    create_sync_request(&request)?;
+    let (pid, request) = {
+        // 启动在同一把锁下登记实际进程；SQLite 状态可能属于上一个后台。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _control = acquire_control_lock(
+            open_lock_file(&root, CONTROL_LOCK)?,
+            || Instant::now() >= deadline,
+            &mut pause,
+        )?;
+        if !running_at(&root)? {
+            return Err("CodeAgent 后台已停止，未完成凭据同步".into());
+        }
+        let pid = read_service_pid(&root)?;
+        (pid, create_sync_request(&sync_request_path(&root, pid))?)
+    };
     let deadline = Instant::now() + Duration::from_secs(5);
-    wait_for_sync(
-        &request,
-        || running_at(&root),
+    let result = wait_for_sync(
+        request,
+        || Ok(running_at(&root)? && read_service_pid(&root)? == pid),
         || Instant::now() < deadline,
         pause,
-    )
+    );
+    match &result {
+        Ok(()) => tracing::info!(event = "codeagent_manual_sync_published", "已发布本地凭据检查结果"),
+        Err(error) => tracing::warn!(event = "codeagent_manual_sync_wait_failed", %error, "未得到本次凭据检查结果"),
+    }
+    result
 }
 
-fn create_sync_request(request: &Path) -> Result<()> {
-    File::create_new(request).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            "CodeAgent 凭据同步正在进行"
-        } else {
-            "发送 CodeAgent 凭据同步请求失败"
+fn sync_request_path(root: &Path, pid: u32) -> PathBuf {
+    // 新后台不接管旧后台未完成的手动请求。
+    root.join(format!("codeagent-service-{pid}.sync-request"))
+}
+
+fn create_sync_request(request: &Path) -> Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+    // 请求由调用方的句柄拥有。成功、超时或进程退出均释放请求，后台只在本轮持有同一文件。
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(request)
+        .map_err(|error| {
+            tracing::warn!(event = "codeagent_manual_sync_request_failed", path = %request.display(), error_code = error.raw_os_error(), "发送本地凭据检查请求失败");
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                "CodeAgent 凭据同步正在进行".into()
+            } else {
+                "发送 CodeAgent 凭据同步请求失败".into()
+            }
+        })
+}
+
+fn sync_progress(request: &File) -> io::Result<u8> {
+    let mut byte = [SYNC_QUEUED];
+    request.seek_read(&mut byte, 0)?;
+    Ok(byte[0])
+}
+
+fn mark_sync_progress(request: &File, progress: u8) -> bool {
+    match request.seek_write(&[progress], 0) {
+        Ok(1) => true,
+        result => {
+            tracing::warn!(event = "codeagent_manual_sync_ack_failed", ?result, "回报本地凭据检查进度失败");
+            false
         }
-    })?;
-    Ok(())
+    }
+}
+
+fn pending_sync(path: &Path) -> Option<(File, u8)> {
+    let request = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .and_then(|file| sync_progress(&file).map(|progress| (file, progress)));
+    match request {
+        Ok(request) => Some(request),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(event = "codeagent_manual_sync_read_failed", path = %path.display(), error_code = error.raw_os_error(), "读取本地凭据检查请求失败");
+            None
+        }
+    }
 }
 
 fn wait_for_sync(
-    request: &Path,
+    request: File,
     mut running: impl FnMut() -> Result<bool>,
     mut time_left: impl FnMut() -> bool,
     mut pause: impl FnMut(),
 ) -> Result<()> {
     while time_left() {
-        if !request
-            .try_exists()
-            .map_err(|_| "读取 CodeAgent 同步进度失败")?
-        {
+        if sync_progress(&request).map_err(|_| "读取 CodeAgent 同步进度失败")? == SYNC_PUBLISHED {
             return Ok(());
         }
         if !running()? {
@@ -1038,7 +1104,7 @@ fn serve_at<'a, L, S>(
         return Ok(());
     };
     let stop_request = root.join("codeagent-service.stop");
-    let sync_request = root.join(SYNC_REQUEST);
+    let sync_request = sync_request_path(root, pid);
     let hosted_lock = if let Some(process_lock) = process_lock() {
         process_lock
             .set(lock)
@@ -1078,7 +1144,7 @@ fn serve_at<'a, L, S>(
     };
 
     drop(sharing);
-    service.finish(exiting, &sync_request, publish_state);
+    service.finish(publish_state);
     tracing::info!(
         component = "codeagent",
         event = "codeagent_service_stopped",
@@ -1095,7 +1161,6 @@ struct ServicePoll {
     auto_sync: bool,
     publish_pending: bool,
     last_check: Option<Instant>,
-    sync_pending: bool,
 }
 
 impl ServicePoll {
@@ -1110,9 +1175,9 @@ impl ServicePoll {
                 tracing::warn!(
                     component = "codeagent",
                     event = "codeagent_schedule_read_failed",
-                    "读取初始 CodeAgent 同步设置失败，暂时使用默认设置"
+                    "读取初始 CodeAgent 同步设置失败，暂不执行周期检查"
                 );
-                (DEFAULT_INTERVAL, true)
+                (0, false)
             });
         let state = Status {
             running: true,
@@ -1133,7 +1198,6 @@ impl ServicePoll {
             auto_sync,
             publish_pending,
             last_check: None,
-            sync_pending: false,
         }
     }
 
@@ -1151,15 +1215,19 @@ impl ServicePoll {
                 self.state.interval_seconds = interval;
                 self.auto_sync = enabled;
             }
-            Err(_) => {
+            Err(error) => {
                 tracing::warn!(
                     component = "codeagent",
                     event = "codeagent_schedule_read_failed",
-                    "读取 CodeAgent 同步设置失败，继续使用上次有效设置"
+                    %error,
+                    has_previous_schedule = self.state.interval_seconds != 0,
+                    "读取 CodeAgent 同步设置失败，保留现有周期检查安排"
                 );
             }
         }
-        let manual = !self.sync_pending && sync_request.exists();
+        let progress = pending_sync(sync_request).map(|(_, progress)| progress);
+        let manual = progress == Some(SYNC_QUEUED);
+        let mut acknowledge = progress == Some(SYNC_ACCEPTED);
         let due = self.auto_sync
             && self.last_check
                 .is_none_or(|last| last.elapsed().as_secs() >= self.state.interval_seconds);
@@ -1167,12 +1235,20 @@ impl ServicePoll {
             .then(|| intake.start(Task::Credential))
             .flatten()
         {
-            self.sync_pending |= manual;
-            let (result, timestamp, finished) = check();
-            self.state.result = result;
-            self.state.last_check = Some(timestamp);
-            self.last_check = Some(finished);
-            self.publish_pending = true;
+            // 获准后重新打开并受理；若调用方已超时关闭，旧请求已经消失。
+            // 不跨检查或发布持有文件，避免旧请求因长时间操作占用请求槽。
+            let accepted = manual && matches!(
+                pending_sync(sync_request),
+                Some((file, SYNC_QUEUED)) if mark_sync_progress(&file, SYNC_ACCEPTED)
+            );
+            acknowledge |= accepted;
+            if due || accepted {
+                let (result, timestamp, finished) = check();
+                self.state.result = result;
+                self.state.last_check = Some(timestamp);
+                self.last_check = Some(finished);
+                self.publish_pending = true;
+            }
         }
         // 状态写入失败不取消凭据维护；正常轮询恢复后发布最新安全状态。
         if self.publish_pending {
@@ -1186,16 +1262,14 @@ impl ServicePoll {
                 );
             }
         }
-        if self.sync_pending && !self.publish_pending && std::fs::remove_file(sync_request).is_ok() {
-            self.sync_pending = false;
+        if acknowledge && !self.publish_pending {
+            if let Some((file, SYNC_ACCEPTED)) = pending_sync(sync_request) {
+                mark_sync_progress(&file, SYNC_PUBLISHED);
+            }
         }
     }
 
-    fn finish(self, exiting: bool, sync_request: &Path, publish: impl FnOnce(&Status) -> Result<()>) {
-        if exiting {
-            // 未受理的手动同步不应在下一轮正常启动时补做。
-            let _ = std::fs::remove_file(sync_request);
-        }
+    fn finish(self, publish: impl FnOnce(&Status) -> Result<()>) {
         let mut state = self.state;
         state.running = false;
         state.pid = None;

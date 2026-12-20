@@ -200,17 +200,17 @@ use super::*;
 #[test]
     #[rustfmt::skip]
     fn review_f11_disk_full_publish_stops_fake_queue() {
-        review_f11_fake_queue_publish_failure(112, true);
+        review_f11_fake_queue_publish_failure(112);
     }
 
 #[test]
     #[rustfmt::skip]
     fn review_f11_handle_disk_full_publish_stops_fake_queue() {
-        review_f11_fake_queue_publish_failure(39, true);
+        review_f11_fake_queue_publish_failure(39);
     }
 
 #[test]
     #[rustfmt::skip]
-    fn review_f11_access_denied_publish_continues_fake_queue() {
-        review_f11_fake_queue_publish_failure(5, false);
+    fn review_f11_access_denied_publish_stops_fake_queue() {
+        review_f11_fake_queue_publish_failure(5);
     }

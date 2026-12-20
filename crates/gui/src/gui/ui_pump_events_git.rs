@@ -47,15 +47,7 @@ impl UiPump {
         ui.set_paused(false);
         ui.set_progress(-1.0);
         ui.set_progress_note("".into());
-        // 日志已保留完整命令及诊断。只精简明确的非仓库错误，避免掩盖配置故障。
-        let status = if text.starts_with("无法开始：不是有效的 Git repository")
-            && text.contains("not a git repository")
-        {
-            "所选目录不是 Git 仓库，请重新选择项目目录。详情见运行日志。".to_owned()
-        } else {
-            text
-        };
-        ui.set_status(status.into());
+        ui.set_status(text.into());
         if self.close_after_if_idle(ui) {
             ui.quit();
         }

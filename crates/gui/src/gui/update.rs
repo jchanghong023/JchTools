@@ -1,9 +1,13 @@
-use super::{gui_activity_in_flight, AppWindow, ComponentHandle, Rc, RefCell, State};
+#[cfg(not(windows))]
+use super::gui_activity_in_flight;
+use super::{AppWindow, ComponentHandle, Rc, RefCell, State};
 use jchtools_assets::app_update::{self, Status};
-use jchtools_ui::{ClipBridge, CodeAgentSharing, Meeting, UpdateView};
+#[cfg(any(test, not(windows)))]
+use jchtools_ui::{ClipBridge, CodeAgentSharing, Meeting};
+use jchtools_ui::UpdateView;
 use std::{
     rc::Weak,
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 
@@ -151,9 +155,27 @@ fn manual_check() -> Result<Status, String> {
     Ok(app_update::check())
 }
 
-fn start_installer(version: &str) -> Result<(), String> {
+// 停止前等现有启动流程结束；更新交接期间不允许监督线程再次拉起后台。
+static SNAP_START_PAUSED: Mutex<bool> = Mutex::new(false);
+
+pub(super) fn start_snap_background<T>(
+    start: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let paused = SNAP_START_PAUSED.lock().map_err(|_| "截图后台启动状态异常")?;
+    if *paused {
+        return Err("正在交接安装，暂不启动截图后台".into());
+    }
+    start()
+}
+
+#[cfg(windows)]
+type NativeRecovery = Option<StoppedBackground<ReconnectPlan>>;
+#[cfg(not(windows))]
+type NativeRecovery = ();
+
+fn start_installer(version: &str) -> Result<NativeRecovery, String> {
     #[cfg(windows)]
-    return take_over(&WindowsUpdate, version);
+    return take_over(&WindowsUpdate, version, super::app_exit::approve_update);
     #[cfg(not(windows))]
     app_update::install(version, || Ok(()))
 }
@@ -169,10 +191,16 @@ enum SnapUpdate {
 #[cfg(windows)]
 trait UpdateBackend {
     type SnapProcess;
+    type Reconnect;
 
     fn snap(&self, request: SnapUpdate) -> Result<Option<Self::SnapProcess>, String>;
     fn xberg(&self, stop: bool) -> Result<(), String>;
     fn wait_for_snap(&self, process: Self::SnapProcess) -> Result<(), String>;
+    fn pause_reconnect(
+        &self,
+        resident: Option<&Self::SnapProcess>,
+    ) -> Result<Self::Reconnect, String>;
+    fn recover_background(&self, reconnect: Self::Reconnect, restart_snap: bool) -> Result<(), String>;
     fn status(&self) -> Status;
     fn check(&self) -> Status;
     fn install(
@@ -192,28 +220,116 @@ fn check_updates(backend: &impl UpdateBackend) -> Result<Status, String> {
 }
 
 #[cfg(windows)]
-fn take_over(backend: &impl UpdateBackend, version: &str) -> Result<(), String> {
-    backend.install(version, || {
-        if backend.snap(SnapUpdate::CanShutdown)?.is_none() {
+struct StoppedBackground<R> {
+    reconnect: R,
+    restart_snap: bool,
+}
+
+#[cfg(windows)]
+fn take_over<B: UpdateBackend>(
+    backend: &B,
+    version: &str,
+    mut approve_window: impl FnMut() -> Result<(), String>,
+) -> Result<Option<StoppedBackground<B::Reconnect>>, String> {
+    let mut reconnect = None;
+    let mut restart_snap = false;
+    let result = backend.install(version, || {
+        let resident = backend.snap(SnapUpdate::CanShutdown)?;
+        if resident.is_none() {
             backend.xberg(false)?;
         }
-        Ok(())
-    })?;
+        approve_window()?;
+        reconnect = Some(backend.pause_reconnect(resident.as_ref())?);
+        // 不是只询问瞬时状态：安装器只能在已确认后台退出后启动。
+        match backend.snap(SnapUpdate::Shutdown)? {
+            Some(process) => {
+                restart_snap = true;
+                backend.wait_for_snap(process)?;
+            }
+            None => backend.xberg(true)?,
+        }
+        // 包校验和等待退出均由工作线程执行，真正启动前再核实前台没有进入收尾。
+        approve_window()
+    });
 
-    // 安装器启动前只询问授权；启动后才实际停止后台，且只在截图后台不存在时回退。
-    let stop = || match backend.snap(SnapUpdate::Shutdown)? {
-        Some(process) => backend.wait_for_snap(process),
-        None => backend.xberg(true),
-    };
-    stop().map_err(|error| format!("安装器已打开，但无法安全退出：{error}。请关闭安装器后重试。"))
+    match (result, reconnect) {
+        (Err(error), Some(reconnect)) => {
+            if let Err(recover) = backend.recover_background(reconnect, restart_snap) {
+                tracing::warn!(event = "update_background_recovery_failed", error = %recover, "安装器未启动，恢复后台失败");
+                return Err(format!("{error}。无法恢复后台：{recover}"));
+            }
+            Err(error)
+        }
+        (Err(error), None) => Err(error),
+        (Ok(()), reconnect) => Ok(reconnect.map(|reconnect| StoppedBackground {
+            reconnect,
+            restart_snap,
+        })),
+    }
 }
 
 #[cfg(windows)]
 struct WindowsUpdate;
 
 #[cfg(windows)]
+struct ReconnectPlan {
+    was_allowed: bool,
+    modules: RunningModules,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RunningModules {
+    scheduled: bool,
+    codeagent: bool,
+    clipboard: bool,
+}
+
+#[cfg(windows)]
+impl RunningModules {
+    fn capture(
+        pid: u32,
+        status: impl FnOnce() -> Result<jchtools_welink_forwarding::Status, String>,
+        scheduled_pid: impl FnOnce() -> Result<Option<u32>, String>,
+        codeagent_pid: impl FnOnce() -> Result<Option<u32>, String>,
+        clipboard_attached: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Self, String> {
+        // 用户显式开启的采集不能由更新停止后自行重开。
+        if status()?.phase.active() {
+            return Err("WeLink 黄区转发仍在运行。请先停止转发，再点击「立即安装」。".into());
+        }
+        Ok(Self {
+            scheduled: scheduled_pid()? == Some(pid),
+            codeagent: codeagent_pid()? == Some(pid),
+            clipboard: clipboard_attached()?,
+        })
+    }
+
+    fn restore(self, mut activate: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for (enabled, module, label) in [
+            (self.scheduled, "scheduled-tasks", "定时任务"),
+            (self.codeagent, "codeagent", "CodeAgent"),
+            (self.clipboard, "clipboard", "跨机剪贴板接收"),
+        ] {
+            if enabled {
+                if let Err(error) = activate(module) {
+                    errors.push(format!("{label}：{error}"));
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
+    }
+}
+
+#[cfg(windows)]
 impl UpdateBackend for WindowsUpdate {
     type SnapProcess = std::os::windows::io::OwnedHandle;
+    type Reconnect = ReconnectPlan;
 
     fn snap(&self, request: SnapUpdate) -> Result<Option<Self::SnapProcess>, String> {
         super::snap_ocr::snap_update_request(match request {
@@ -233,6 +349,57 @@ impl UpdateBackend for WindowsUpdate {
         // SAFETY: 持有已核实的进程句柄；只等待它正常退出，不终止进程。
         let result = unsafe { WaitForSingleObject(process.as_raw_handle().cast(), 5_000) };
         snap_wait_result(result, std::io::Error::last_os_error)
+    }
+
+    fn pause_reconnect(&self, resident: Option<&Self::SnapProcess>) -> Result<ReconnectPlan, String> {
+        use jchtools_foundation::app_exit::ControlEndpoint::Background;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::GetProcessId;
+
+        let mut paused = SNAP_START_PAUSED.lock().map_err(|_| "截图后台启动状态异常")?;
+        let was_allowed = jchtools_xberg::xberg_runtime::background_allowed().is_ok();
+        // 首次询问时还在启动的后台，也必须在阻止重连后纳入状态快照。
+        let started = if resident.is_none() {
+            self.snap(SnapUpdate::CanShutdown)?
+        } else {
+            None
+        };
+        let modules = if let Some(process) = resident.or(started.as_ref()) {
+            // SAFETY: 句柄由截图状态请求核验并在此借用，用于匹配本安装托管的模块。
+            let pid = unsafe { GetProcessId(process.as_raw_handle().cast()) };
+            if pid == 0 {
+                return Err(format!("无法确认截图后台进程：{}", std::io::Error::last_os_error()));
+            }
+            RunningModules::capture(
+                pid,
+                || jchtools_welink_forwarding::request(jchtools_welink_forwarding::Action::Status),
+                || jchtools_scheduled_tasks::list().map(|state| state.pid.filter(|_| state.running)),
+                || jchtools_codeagent::codeagent::status().map(|state| state.pid.filter(|_| state.running)),
+                || Background.request("clipboard:attached")?.parse::<bool>()
+                    .map_err(|error| format!("无法读取剪贴板接收状态：{error}")),
+            )?
+        } else {
+            RunningModules::default()
+        };
+        *paused = true;
+        Ok(ReconnectPlan { was_allowed, modules })
+    }
+
+    fn recover_background(&self, reconnect: ReconnectPlan, restart_snap: bool) -> Result<(), String> {
+        {
+            let mut paused = SNAP_START_PAUSED.lock().map_err(|_| "截图后台启动状态异常")?;
+            *paused = false;
+            if reconnect.was_allowed {
+                jchtools_xberg::xberg_runtime::resume_background()?;
+            }
+        }
+        if reconnect.was_allowed && restart_snap {
+            super::app_exit::restart_snap_after_update()?;
+            reconnect.modules.restore(|module| {
+                jchtools_foundation::app_exit::ControlEndpoint::Background.activate(module).map(drop)
+            })?;
+        }
+        Ok(())
     }
 
     fn status(&self) -> Status {
@@ -265,7 +432,8 @@ fn snap_wait_result(
     }
 }
 
-fn can_close(ui: &AppWindow, clipboard_sending: bool, closing_after_task: bool) -> bool {
+#[cfg(not(windows))]
+fn can_close(ui: &AppWindow, state: &State, clipboard_sending: bool) -> bool {
     let meeting = ui.global::<Meeting<'_>>();
     let clipboard = ui.global::<ClipBridge<'_>>();
     !(gui_activity_in_flight(ui)
@@ -276,7 +444,7 @@ fn can_close(ui: &AppWindow, clipboard_sending: bool, closing_after_task: bool) 
         || clipboard.get_preparing()
         || !clipboard.get_can_test()
         || ui.get_confirm_kind() != 0
-        || closing_after_task)
+        || state.close_after)
 }
 
 fn request_install(
@@ -305,9 +473,9 @@ fn request_install(
     }
 }
 
-fn install_finished(ui: &AppWindow, result: Result<(), String>, started: impl FnOnce()) {
+fn install_finished<T>(ui: &AppWindow, result: Result<T, String>, started: impl FnOnce(T)) {
     match result {
-        Ok(()) => started(),
+        Ok(recovery) => started(recovery),
         Err(error) => install_error(ui, error),
     }
 }
@@ -347,6 +515,8 @@ fn finish_install(
 }
 
 trait UpdateRuntime: Clone + Send + 'static {
+    type Recovery: Send + 'static;
+
     fn spawn(&self, name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()>;
     fn post(
         &self,
@@ -356,7 +526,12 @@ trait UpdateRuntime: Clone + Send + 'static {
     fn wait(&self, stopped: &mpsc::Receiver<()>, interval: Duration) -> bool;
     fn status(&self) -> Status;
     fn check(&self) -> Result<Status, String>;
-    fn install(&self, version: &str) -> Result<(), String>;
+    fn install(&self, version: &str) -> Result<Self::Recovery, String>;
+    fn restore_install(&self, recovery: Self::Recovery) -> Result<(), String>;
+    // 在原安装线程等待界面退回恢复计划，不阻塞界面，也不再申请新线程。
+    fn continue_install(&self, resume: impl FnOnce() + Send + 'static) {
+        resume();
+    }
     fn paused(&self) -> bool;
     fn stopping(&self) -> bool;
     fn quit(&self, state: &RefCell<State>) -> Result<(), String>;
@@ -366,6 +541,8 @@ trait UpdateRuntime: Clone + Send + 'static {
 struct NativeRuntime;
 
 impl UpdateRuntime for NativeRuntime {
+    type Recovery = NativeRecovery;
+
     fn spawn(&self, name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         std::thread::Builder::new().name(name.into()).spawn(work).map(drop)
     }
@@ -390,8 +567,18 @@ impl UpdateRuntime for NativeRuntime {
         manual_check()
     }
 
-    fn install(&self, version: &str) -> Result<(), String> {
+    fn install(&self, version: &str) -> Result<Self::Recovery, String> {
         start_installer(version)
+    }
+
+    fn restore_install(&self, recovery: Self::Recovery) -> Result<(), String> {
+        #[cfg(windows)]
+        if let Some(recovery) = recovery {
+            WindowsUpdate.recover_background(recovery.reconnect, recovery.restart_snap)?;
+        }
+        #[cfg(not(windows))]
+        let () = recovery;
+        Ok(())
     }
 
     fn paused(&self) -> bool {
@@ -405,6 +592,40 @@ impl UpdateRuntime for NativeRuntime {
     fn quit(&self, state: &RefCell<State>) -> Result<(), String> {
         super::wiring::quit_window(state).map_err(|error| error.to_string())
     }
+}
+
+fn complete_install<R: UpdateRuntime>(
+    ui: slint::Weak<AppWindow>,
+    runtime: R,
+    result: Result<R::Recovery, String>,
+) {
+    let (reply, decision) = mpsc::channel();
+    let window = runtime.clone();
+    runtime.post(&ui, move |ui| {
+        install_finished(&ui, result, |recovery| {
+            ui.invoke_update_installer_started();
+            // 正常退出和整应用退出都不恢复。前台拒绝退出时保持交接门禁直到恢复结束。
+            if !ui.get_update_handoff() && !window.stopping() {
+                ui.set_update_handoff(true);
+                let _ = reply.send(recovery);
+            }
+        });
+    });
+    let worker = runtime.clone();
+    runtime.continue_install(move || {
+        // 回调没有请求恢复（包括窗口已销毁）时，发送端随回调释放。
+        let Ok(recovery) = decision.recv() else { return };
+        let result = worker.restore_install(recovery);
+        if let Err(error) = &result {
+            tracing::warn!(event = "update_background_recovery_failed", error = %error, "前台未关闭，恢复后台失败");
+        }
+        worker.post(&ui, move |ui| {
+            ui.set_update_handoff(false);
+            if let Err(error) = result {
+                install_error(&ui, format!("{} 无法恢复后台：{error}", ui.get_update_error()));
+            }
+        });
+    });
 }
 
 #[derive(Clone)]
@@ -449,9 +670,7 @@ impl<R: UpdateRuntime> WindowUpdate<R> {
         let runtime = self.runtime.clone();
         self.runtime.spawn("app-update-install", move || {
             let result = runtime.install(&version);
-            runtime.post(&ui, move |ui| {
-                install_finished(&ui, result, || ui.invoke_update_installer_started());
-            });
+            complete_install(ui, runtime, result);
         })
     }
 
@@ -460,8 +679,11 @@ impl<R: UpdateRuntime> WindowUpdate<R> {
             .clipboard
             .upgrade()
             .is_some_and(|clipboard| clipboard.sending());
-        let closing_after_task = self.state.borrow().close_after;
-        can_close(ui, clipboard_sending, closing_after_task)
+        let state = self.state.borrow();
+        #[cfg(windows)]
+        return super::app_exit::can_update(ui, &state, clipboard_sending);
+        #[cfg(not(windows))]
+        can_close(ui, &state, clipboard_sending)
     }
 }
 
@@ -560,6 +782,9 @@ mod tests {
         check: Option<Result<Status, String>>,
         installed_version: Option<String>,
         install_failure: Option<String>,
+        background_running: bool,
+        restore_failure: Option<String>,
+        quit_failure: Option<String>,
         paused: bool,
         stopping: bool,
         quit_requests: u32,
@@ -572,6 +797,8 @@ mod tests {
     }
 
     impl UpdateRuntime for LocalRuntime {
+        type Recovery = bool;
+
         fn spawn(&self, _: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
             if let Some(error) = self.inputs.lock().unwrap().spawn_error.take() {
                 return Err(std::io::Error::other(error));
@@ -608,10 +835,27 @@ mod tests {
             self.inputs.lock().unwrap().check.take().expect("不应额外发起检查")
         }
 
-        fn install(&self, version: &str) -> Result<(), String> {
+        fn install(&self, version: &str) -> Result<Self::Recovery, String> {
             let mut inputs = self.inputs.lock().unwrap();
             inputs.installed_version = Some(version.to_owned());
-            inputs.install_failure.take().map_or(Ok(()), Err)
+            if let Some(error) = inputs.install_failure.take() {
+                return Err(error);
+            }
+            Ok(std::mem::take(&mut inputs.background_running))
+        }
+
+        fn restore_install(&self, recovery: Self::Recovery) -> Result<(), String> {
+            let mut inputs = self.inputs.lock().unwrap();
+            if let Some(error) = inputs.restore_failure.take() {
+                return Err(error);
+            }
+            inputs.background_running = recovery;
+            Ok(())
+        }
+
+        fn continue_install(&self, resume: impl FnOnce() + Send + 'static) {
+            // 隔离用例在单线程按顺序推进，先投递界面回调，再唤醒原安装任务。
+            self.queue.upgrade().unwrap().lock().unwrap().delivery.push_back(Box::new(resume));
         }
 
         fn paused(&self) -> bool {
@@ -623,8 +867,9 @@ mod tests {
         }
 
         fn quit(&self, _: &RefCell<State>) -> Result<(), String> {
-            self.inputs.lock().unwrap().quit_requests += 1;
-            Ok(())
+            let mut inputs = self.inputs.lock().unwrap();
+            inputs.quit_requests += 1;
+            inputs.quit_failure.take().map_or(Ok(()), Err)
         }
     }
 
@@ -828,7 +1073,12 @@ mod tests {
         fixture.update.state.borrow_mut().close_after = true;
         assert_blocked();
         fixture.update.state.borrow_mut().close_after = false;
-        assert!(!can_close(&page, true, false), "发送剪贴板文件时不能退出");
+        let state = fixture.update.state.borrow();
+        #[cfg(windows)]
+        assert!(!super::super::app_exit::can_update(&page, &state, true), "发送剪贴板文件时不能退出");
+        #[cfg(not(windows))]
+        assert!(!can_close(&page, &state, true), "发送剪贴板文件时不能退出");
+        drop(state);
 
         fixture.inputs().spawn_error = Some("开启失败");
         page.invoke_update_install("2".into());
@@ -848,6 +1098,7 @@ mod tests {
         fixture.run_workers();
         page.global::<Meeting<'_>>().set_pending(true);
         fixture.deliver_next();
+        fixture.settle();
         assert!(
             !page.get_update_handoff() && page.get_update_error().as_str().contains("工具箱未关闭")
         );
@@ -859,6 +1110,114 @@ mod tests {
         fixture.settle();
         assert!(!page.get_update_handoff() && page.get_update_error().is_empty());
         assert_eq!(fixture.inputs().quit_requests, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_waits_for_frontend_operations_after_switching_to_about() {
+        let page = about();
+        let fixture = Fixture::new();
+        fixture.bind(&page, None);
+        fixture.settle();
+
+        let operations: [fn(&AppWindow, bool); 3] = [
+            |ui, busy| ui.global::<CodeAgentSharing<'_>>().set_center_test_busy(busy),
+            AppWindow::set_scheduled_pending,
+            |ui, busy| ui.set_welink_operation(if busy { "正在启动".into() } else { "".into() }),
+        ];
+        for set_busy in operations {
+            set_busy(&page, true);
+            page.invoke_update_install("2.1".into());
+            fixture.settle();
+            assert!(page.get_update_error().as_str().contains("仍在进行"));
+            assert!(!page.get_update_handoff());
+            assert!(fixture.inputs().installed_version.is_none());
+            assert_eq!(fixture.inputs().quit_requests, 0);
+            set_busy(&page, false);
+        }
+
+        page.invoke_update_install("2.1".into());
+        fixture.settle();
+        assert_eq!(fixture.inputs().installed_version.as_deref(), Some("2.1"));
+        assert_eq!(fixture.inputs().quit_requests, 1);
+    }
+
+    #[test]
+    fn an_open_installer_does_not_leave_background_stopped_when_the_window_cannot_exit() {
+        for busy in [true, false] {
+            let page = about();
+            let fixture = Fixture::new();
+            fixture.inputs().background_running = true;
+            fixture.bind(&page, None);
+            fixture.settle();
+
+            page.invoke_update_install("2.1".into());
+            fixture.run_workers();
+            assert!(!fixture.inputs().background_running);
+            if busy {
+                page.global::<Meeting<'_>>().set_pending(true);
+            } else {
+                fixture.inputs().quit_failure = Some("前台关闭失败".into());
+            }
+            fixture.deliver_next();
+            assert!(!fixture.inputs().background_running, "恢复不能阻塞主界面");
+            fixture.settle();
+            assert!(fixture.inputs().background_running);
+            assert!(!page.get_update_handoff());
+            assert!(page.get_update_error().as_str().contains(if busy {
+                "仍有任务"
+            } else {
+                "前台关闭失败"
+            }));
+            assert_eq!(fixture.inputs().quit_requests, u32::from(!busy));
+        }
+    }
+
+    #[test]
+    fn failed_exit_restores_background_even_when_no_new_worker_can_start() {
+        let page = about();
+        let fixture = Fixture::new();
+        fixture.inputs().background_running = true;
+        fixture.bind(&page, None);
+        fixture.settle();
+
+        page.invoke_update_install("2.1".into());
+        fixture.run_workers();
+        assert!(!fixture.inputs().background_running);
+        fixture.inputs().quit_failure = Some("前台无法退出".into());
+        fixture.inputs().spawn_error = Some("系统线程资源不足");
+        assert!(fixture.deliver_next());
+        assert!(!fixture.inputs().background_running, "不能在界面线程恢复后台");
+        fixture.settle();
+        assert!(fixture.inputs().background_running);
+        assert!(!page.get_update_handoff());
+        assert!(page.get_update_error().as_str().contains("前台无法退出"));
+
+        fixture.inputs().spawn_error = None;
+        page.invoke_update_install("2.1".into());
+        fixture.settle();
+        assert_eq!(fixture.inputs().quit_requests, 2);
+        assert!(!fixture.inputs().background_running);
+        assert!(page.get_update_error().is_empty());
+    }
+
+    #[test]
+    fn recovery_failure_preserves_both_errors_and_releases_install_controls() {
+        let page = about();
+        let fixture = Fixture::new();
+        fixture.inputs().background_running = true;
+        fixture.inputs().quit_failure = Some("前台关闭失败".into());
+        fixture.inputs().restore_failure = Some("后台连接失败".into());
+        fixture.bind(&page, Some("2.1"));
+        fixture.run_workers();
+        assert!(fixture.deliver_next());
+        assert!(page.get_update_handoff());
+        fixture.settle();
+        let error = page.get_update_error();
+        assert!(error.as_str().contains("前台关闭失败"));
+        assert!(error.as_str().contains("后台连接失败"));
+        assert!(!page.get_update_handoff());
+        assert!(!fixture.inputs().background_running);
     }
 
     #[test]
@@ -875,11 +1234,13 @@ mod tests {
 
         let page = about();
         let fixture = Fixture::new();
+        fixture.inputs().background_running = true;
         fixture.bind(&page, Some("2.1"));
         assert!(page.get_update_handoff());
         fixture.settle();
         assert_eq!(fixture.inputs().installed_version.as_deref(), Some("2.1"));
         assert_eq!(fixture.inputs().quit_requests, 1);
+        assert!(!fixture.inputs().background_running, "正常退出时不能重新启动后台");
     }
 
     #[test]
@@ -997,6 +1358,8 @@ mod tests {
             DirectCheck(Status),
             Launch(Result<(), &'static str>),
             Wait(u32, u32),
+            PauseReconnect(bool),
+            RecoverBackground(bool, bool),
         }
 
         struct Backend(RefCell<VecDeque<Step>>);
@@ -1017,6 +1380,7 @@ mod tests {
 
         impl UpdateBackend for Backend {
             type SnapProcess = u32;
+            type Reconnect = bool;
 
             fn snap(&self, request: SnapUpdate) -> Result<Option<u32>, String> {
                 match self.next() {
@@ -1031,6 +1395,23 @@ mod tests {
                 match self.next() {
                     Step::Xberg(expected, reply) if stop == expected => reply.map_err(str::to_owned),
                     step => panic!("不能在 {step:?} 时请求共享后台"),
+                }
+            }
+
+            fn pause_reconnect(&self, _: Option<&u32>) -> Result<bool, String> {
+                match self.next() {
+                    Step::PauseReconnect(was_allowed) => Ok(was_allowed),
+                    step => panic!("不能在 {step:?} 时暂停重连"),
+                }
+            }
+
+            fn recover_background(&self, was_allowed: bool, restart_snap: bool) -> Result<(), String> {
+                match self.next() {
+                    Step::RecoverBackground(expected_allowed, expected_snap) => {
+                        assert_eq!((was_allowed, restart_snap), (expected_allowed, expected_snap));
+                        Ok(())
+                    }
+                    step => panic!("不能在 {step:?} 时恢复后台"),
                 }
             }
 
@@ -1105,7 +1486,7 @@ mod tests {
         #[test]
         fn install_authorization_cannot_be_bypassed_and_denial_allows_retry() {
             use SnapUpdate::{CanShutdown, Shutdown};
-            use Step::{Launch, Snap, Wait, Xberg};
+            use Step::{Launch, PauseReconnect, RecoverBackground, Snap, Wait, Xberg};
 
             let page = about();
             present(&page, Status::Ready("2.1".into()));
@@ -1125,7 +1506,11 @@ mod tests {
                     vec![
                         Snap(CanShutdown, Ok(None)),
                         Xberg(false, Ok(())),
+                        PauseReconnect(false),
+                        Snap(Shutdown, Ok(None)),
+                        Xberg(true, Ok(())),
                         Launch(Err("无法打开安装器")),
+                        RecoverBackground(false, false),
                     ],
                     "无法打开安装器",
                 ),
@@ -1134,7 +1519,7 @@ mod tests {
                 let version = page.get_update_view().version;
                 request_install(&page, version.as_str(), false, || true, |_| Ok(()));
                 assert!(page.get_update_handoff() && page.get_update_error().is_empty());
-                install_finished(&page, take_over(&backend, "2.1"), || {
+                install_finished(&page, take_over(&backend, "2.1", || Ok(())), |_| {
                     panic!("安装器未打开，不能关闭工具箱")
                 });
                 backend.assert_finished();
@@ -1146,13 +1531,14 @@ mod tests {
 
             let backend = Backend::new([
                 Snap(CanShutdown, Ok(Some(10))),
-                Launch(Ok(())),
+                PauseReconnect(true),
                 Snap(Shutdown, Ok(Some(11))),
                 Wait(11, windows_sys::Win32::Foundation::WAIT_OBJECT_0),
+                Launch(Ok(())),
             ]);
             request_install(&page, "2.1", false, || true, |_| Ok(()));
             let quit = Cell::new(false);
-            install_finished(&page, take_over(&backend, "2.1"), || {
+            install_finished(&page, take_over(&backend, "2.1", || Ok(())), |_| {
                 installer_started(&page, false, || true, || {
                     quit.set(true);
                     Ok(())
@@ -1163,57 +1549,185 @@ mod tests {
         }
 
         #[test]
+        fn late_frontend_activity_blocks_launch_after_the_background_has_approved() {
+            let page = about();
+            present(&page, Status::Ready("2.1".into()));
+            request_install(&page, "2.1", false, || true, |_| Ok(()));
+            let backend = Backend::new([
+                Step::Snap(SnapUpdate::CanShutdown, Ok(Some(10))),
+                Step::PauseReconnect(true),
+                Step::Snap(SnapUpdate::Shutdown, Ok(Some(10))),
+                Step::Wait(10, windows_sys::Win32::Foundation::WAIT_OBJECT_0),
+                Step::RecoverBackground(true, true),
+            ]);
+            let approved = Cell::new(false);
+            install_finished(
+                &page,
+                take_over(&backend, "2.1", || {
+                    if approved.replace(true) {
+                        Err("主界面开始收尾，请稍后重试".into())
+                    } else {
+                        Ok(())
+                    }
+                }),
+                |_| panic!("前台尚未安全退出，不能打开安装器"),
+            );
+            backend.assert_finished();
+            assert!(!page.get_update_handoff());
+            assert_eq!(page.get_update_view().version.as_str(), "2.1");
+            assert!(page.get_update_error().as_str().contains("主界面开始收尾"));
+        }
+
+        #[test]
+        fn refusing_to_stop_background_leaves_the_installer_unopened() {
+            let page = about();
+            present(&page, Status::Ready("2.1".into()));
+            request_install(&page, "2.1", false, || true, |_| Ok(()));
+            let backend = Backend::new([
+                Step::Snap(SnapUpdate::CanShutdown, Ok(Some(11))),
+                Step::PauseReconnect(true),
+                Step::Snap(SnapUpdate::Shutdown, Err("截图后台刚开始处理任务")),
+                Step::RecoverBackground(true, false),
+            ]);
+            install_finished(&page, take_over(&backend, "2.1", || Ok(())), |_| {
+                panic!("后台拒绝退出时不能交接安装");
+            });
+            backend.assert_finished();
+            assert!(!page.get_update_handoff());
+            assert_eq!(page.get_update_view().version.as_str(), "2.1");
+            let error = page.get_update_error();
+            assert!(error.as_str().contains("截图后台刚开始处理任务"));
+            assert!(!error.as_str().contains("安装器已打开"));
+        }
+
+        #[test]
+        fn only_the_owned_previous_automatic_modules_are_restored() {
+            let running = RunningModules::capture(
+                12,
+                || Ok(jchtools_welink_forwarding::Status::default()),
+                || Ok(Some(12)),
+                || Ok(Some(21)),
+                || Ok(true),
+            ).unwrap();
+            let mut restored = Vec::new();
+            let error = running.restore(|module| {
+                restored.push(module.to_owned());
+                if module == "scheduled-tasks" {
+                    Err("服务启动失败".into())
+                } else {
+                    Ok(())
+                }
+            }).unwrap_err();
+            assert_eq!(restored, ["scheduled-tasks", "clipboard"]);
+            assert!(error.contains("定时任务：服务启动失败"));
+        }
+
+        #[test]
+        fn manually_started_welink_collection_is_not_stopped_for_update() {
+            let error = RunningModules::capture(
+                12,
+                || Ok(jchtools_welink_forwarding::Status {
+                    phase: jchtools_welink_forwarding::Phase::Running,
+                    ..Default::default()
+                }),
+                || panic!("采集期间不能准备关停"),
+                || panic!("采集期间不能准备关停"),
+                || panic!("采集期间不能准备关停"),
+            ).err().expect("手动开启的采集不能随更新退出");
+            assert!(error.contains("请先停止转发"));
+        }
+
+        #[test]
+        fn failed_installer_launch_restores_the_previous_resident_and_allows_retry() {
+            use SnapUpdate::{CanShutdown, Shutdown};
+            use Step::{Launch, PauseReconnect, RecoverBackground, Snap, Wait};
+
+            let page = about();
+            present(&page, Status::Ready("2.1".into()));
+            let stopped = || [
+                Snap(CanShutdown, Ok(Some(10))),
+                PauseReconnect(true),
+                Snap(Shutdown, Ok(Some(10))),
+                Wait(10, windows_sys::Win32::Foundation::WAIT_OBJECT_0),
+            ];
+            let failed = Backend::new(stopped().into_iter().chain([
+                Launch(Err("启动被拒绝")),
+                RecoverBackground(true, true),
+            ]));
+            request_install(&page, "2.1", false, || true, |_| Ok(()));
+            install_finished(&page, take_over(&failed, "2.1", || Ok(())), |_| {
+                panic!("未启动安装器，不能退出工具箱")
+            });
+            failed.assert_finished();
+            assert!(!page.get_update_handoff());
+            assert_eq!(page.get_update_view().version.as_str(), "2.1");
+            assert!(page.get_update_error().as_str().contains("启动被拒绝"));
+
+            let retry = Backend::new(stopped().into_iter().chain([Launch(Ok(()))]));
+            request_install(&page, "2.1", false, || true, |_| Ok(()));
+            let installed = Cell::new(false);
+            install_finished(&page, take_over(&retry, "2.1", || Ok(())), |_| installed.set(true));
+            retry.assert_finished();
+            assert!(installed.get() && page.get_update_error().is_empty());
+        }
+
+        #[test]
         fn failed_background_shutdown_releases_handoff_without_quitting_the_gui() {
             use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_TIMEOUT};
             use SnapUpdate::{CanShutdown, Shutdown};
-            use Step::{Launch, Snap, Wait, Xberg};
+            use Step::{Launch, PauseReconnect, RecoverBackground, Snap, Wait, Xberg};
 
             let page = about();
-            for (shutdown, reason) in [
+            for (shutdown, restart_snap, reason) in [
                 (
                     vec![Snap(Shutdown, Err("截图后台拒绝退出"))],
+                    false,
                     "截图后台拒绝退出",
                 ),
                 (
                     vec![Snap(Shutdown, Ok(Some(22))), Wait(22, WAIT_TIMEOUT)],
+                    true,
                     "未在等待时间内退出",
                 ),
                 (
                     vec![Snap(Shutdown, Ok(Some(22))), Wait(22, WAIT_FAILED)],
+                    true,
                     "无法等待截图后台退出：句柄等待失败",
                 ),
                 (
                     vec![Snap(Shutdown, Ok(None)), Xberg(true, Err("共享后台拒绝退出"))],
+                    false,
                     "共享后台拒绝退出",
                 ),
             ] {
                 let backend = Backend::new(
-                    [Snap(CanShutdown, Ok(Some(11))), Launch(Ok(()))]
+                    [Snap(CanShutdown, Ok(Some(11))), PauseReconnect(true)]
                         .into_iter()
-                        .chain(shutdown),
+                        .chain(shutdown)
+                        .chain([RecoverBackground(true, restart_snap)]),
                 );
                 request_install(&page, "2.1", false, || true, |_| Ok(()));
                 assert!(page.get_update_handoff());
-                install_finished(&page, take_over(&backend, "2.1"), || {
+                install_finished(&page, take_over(&backend, "2.1", || Ok(())), |_| {
                     panic!("后台尚未安全退出，不能关闭工具箱")
                 });
                 backend.assert_finished();
                 assert!(!page.get_update_handoff());
                 let error = page.get_update_error();
-                assert!(
-                    error.as_str().contains(reason) && error.as_str().contains("请关闭安装器后重试")
-                );
+                assert!(error.as_str().contains(reason));
+                assert!(!error.as_str().contains("关闭安装器"));
             }
 
             let backend = Backend::new([
                 Snap(CanShutdown, Ok(None)),
                 Xberg(false, Ok(())),
-                Launch(Ok(())),
+                PauseReconnect(true),
                 Snap(Shutdown, Ok(None)),
                 Xberg(true, Ok(())),
+                Launch(Ok(())),
             ]);
             request_install(&page, "2.1", false, || true, |_| Ok(()));
-            install_finished(&page, take_over(&backend, "2.1"), || {
+            install_finished(&page, take_over(&backend, "2.1", || Ok(())), |_| {
                 installer_started(&page, false, || true, || Err("事件循环已失效".into()));
             });
             backend.assert_finished();

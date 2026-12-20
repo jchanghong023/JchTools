@@ -384,7 +384,6 @@ fn apply_messages(
                 }
             }
             PollUpdate::Unavailable(error) => {
-                window.set_codeagent_running(false);
                 window.set_codeagent_status("后台状态未知".into());
                 sharing.set_poll_error(error.into());
             }
@@ -523,7 +522,7 @@ mod tests {
         );
         assert!(!window.get_codeagent_pending());
         assert!(!view.get_schedule_ready());
-        assert!(!window.get_codeagent_running());
+        assert!(window.get_codeagent_running(), "a failed poll does not establish that the backend stopped");
         assert_eq!(window.get_codeagent_status().as_str(), "后台状态未知");
         assert_eq!(view.get_poll_error().as_str(), "后台离线");
         assert_eq!(window.get_codeagent_error().as_str(), "保存失败");

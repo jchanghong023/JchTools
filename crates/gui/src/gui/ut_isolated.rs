@@ -2,7 +2,7 @@
 //! 只断言无窗口依赖的纯函数与临时任务库查询；外部 crate 的行为不在此重复测试。
 use super::codeagent::format_last_check;
 use super::convert::parse_validate_timeout_secs;
-use super::fail_list::{query_fail_page, watch_extract_task, FailChannelMsg};
+use super::fail_list::query_fail_page;
 use super::plan::{classify_plan_snapshot, PlanReadyState};
 use super::rules::{hint_for, parse_capacity, rule_visible, specs};
 use super::run::Entry;
@@ -585,33 +585,6 @@ fn fail_page_paginates_beyond_single_page_limit() {
 fn fail_page_on_missing_directory_is_error_not_empty_page() {
     let dir = tempfile::tempdir().unwrap();
     assert!(query_fail_page(&dir.path().join("missing"), 0, 0, 1).is_err());
-}
-
-// watcher 在调用前已有新目录：首次轮询即可发现，无需线程等待。
-#[test]
-fn extract_task_watcher_discovers_preexisting_new_task_dir() {
-    let dir = tempfile::tempdir().unwrap();
-    let tasks_root = dir.path().join("tasks");
-    std::fs::create_dir_all(tasks_root.join("old-task")).unwrap();
-    std::fs::create_dir_all(tasks_root.join("new-task")).unwrap();
-    let known = vec![tasks_root.join("old-task")];
-    let (sender, receiver) = std::sync::mpsc::channel();
-    watch_extract_task(&tasks_root, &known, 7, &sender, Duration::from_millis(500));
-    assert!(matches!(
-        receiver.recv_timeout(Duration::from_secs(2)),
-        Ok(FailChannelMsg::TaskFound(path, 7)) if path.ends_with("new-task")
-    ));
-}
-
-#[test]
-fn extract_task_watcher_times_out_without_new_dir() {
-    let dir = tempfile::tempdir().unwrap();
-    let tasks_root = dir.path().join("tasks");
-    std::fs::create_dir_all(tasks_root.join("old-task")).unwrap();
-    let known = vec![tasks_root.join("old-task")];
-    let (sender, receiver) = std::sync::mpsc::channel();
-    watch_extract_task(&tasks_root, &known, 3, &sender, Duration::from_millis(120));
-    assert!(receiver.try_recv().is_err());
 }
 
 // 覆盖 S-07, U-10：日志环形缓冲 300 条上限与面板文本顺序。

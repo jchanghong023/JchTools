@@ -133,7 +133,9 @@ export component OrganizerPage inherits VerticalLayout {
                     Pill { text: "移动 " + root.plan-move-count; active: root.plan-filter == 2; width: 88px;
                         enabled: root.confirm-kind == 0 && !root.busy && root.plan-move-count > 0;
                         clicked => { root.plan-filter = 2; root.filter-plan("move"); } }
-                    Pill { text: "Git 项目 " + root.plan-git-count; width: 104px; enabled: false; }
+                    Pill { text: "Git 项目 " + root.plan-git-count; active: root.plan-filter == 3; width: 104px;
+                        enabled: root.confirm-kind == 0 && !root.busy && root.plan-git-count > 0;
+                        clicked => { root.plan-filter = 3; root.filter-plan("git_project"); } }
                     Pill { text: "空目录 " + root.plan-empty-count; active: root.plan-filter == 4; width: 104px;
                         enabled: root.confirm-kind == 0 && !root.busy && root.plan-empty-count > 0;
                         clicked => { root.plan-filter = 4; root.filter-plan("empty_directory"); } }

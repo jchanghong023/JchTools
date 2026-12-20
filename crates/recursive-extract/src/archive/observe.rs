@@ -60,10 +60,8 @@ pub(super) fn member_rejected(code: &'static str, member: &str) {
         member = %jchtools_foundation::logging::safe_error(member), "归档成员安全校验拒绝");
 }
 
-/// 任务级中止信号（X-05/X-06/X-08）：空间不足、以及成功原包/分卷删除失败都不是包
-/// 损坏——保留当前源包（含未删除的分卷）、报错并停止整个解压任务，不隔离本包，也不
-/// 继续处理后续包。错误在解压回调里会被 `with_context` 包装，判定走错误链而不是顶层
-/// downcast（见 [`stops_extraction`]）。
+/// 任务级中止信号（X-05/X-06/X-08）：空间不足、发布中断或源包清理失败都不是包损坏。
+/// 保留已落盘结果与尚未删除的源项，停止整个任务，不隔离本包。
 #[derive(Debug)]
 pub(super) struct StopExtraction(pub(super) String);
 
@@ -75,13 +73,13 @@ impl std::fmt::Display for StopExtraction {
 
 impl std::error::Error for StopExtraction {}
 
-/// 错误链里是否带「停止任务」信号（空间不足无法继续）：命中即整次解压中止，
-/// 不做隔离处置。
+/// 任务级中止也可作为 anyhow 上下文，以保留底层 I/O 错误及原生错误码。
 pub(super) fn stops_extraction(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause.downcast_ref::<StopExtraction>().is_some()
-            || cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| matches!(error.raw_os_error(), Some(112 | 39)))
-    })
+    error.is::<StopExtraction>()
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<StopExtraction>().is_some()
+                || cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| matches!(error.raw_os_error(), Some(112 | 39)))
+        })
 }

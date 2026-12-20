@@ -21,9 +21,21 @@ use jchtools_file_core::{db::Database, model::Summary, task::Job};
 
 /// 「递归解压」工具的一段式执行（X-02）：确认后连续运行到结束——扫描登记压缩包、
 /// 就地解压（X-03）、成功原包按处置策略处理（X-05 默认永久删除）、失败原包移入
-/// 「解压失败」子目录（X-06）。没有计划审核环节，也不生成整理计划。
-pub fn extract_run(root: &Path, config: Config, context: TaskContext) -> Result<TaskResult> {
-    extract_run_at(root, config, context, &config::state_dir()?, None)
+/// 「解压失败」子目录（X-06）。任务库初始化完成后、扫描之前向调用方通知其路径（U-10）。
+pub fn extract_run(
+    root: &Path,
+    config: Config,
+    context: TaskContext,
+    task_created: &dyn Fn(&Path),
+) -> Result<TaskResult> {
+    extract_run_at_notifying(
+        root,
+        config,
+        context,
+        &config::state_dir()?,
+        None,
+        task_created,
+    )
 }
 /// 测试注入变体：独立状态目录 + 显式引擎路径（与 prepare_at 同口径，E-02 不向用户提供）。
 pub fn extract_run_at(
@@ -32,6 +44,17 @@ pub fn extract_run_at(
     context: TaskContext,
     state: &Path,
     engine_path: Option<&Path>,
+) -> Result<TaskResult> {
+    extract_run_at_notifying(root, config, context, state, engine_path, |_| {})
+}
+
+fn extract_run_at_notifying(
+    root: &Path,
+    config: Config,
+    context: TaskContext,
+    state: &Path,
+    engine_path: Option<&Path>,
+    task_created: impl FnOnce(&Path),
 ) -> Result<TaskResult> {
     let control = context.control.clone();
     observe("extract_preflight", Some(&control), |stage| {
@@ -44,6 +67,7 @@ pub fn extract_run_at(
             state,
             engine_path,
             protected.as_deref(),
+            task_created,
         )
     })
 }
@@ -58,6 +82,7 @@ fn extract_run_with(
     state: &Path,
     engine_path: Option<&Path>,
     protected: Option<&Path>,
+    task_created: impl FnOnce(&Path),
 ) -> Result<TaskResult> {
     let control = context.control.clone();
     observe("archive_extract", Some(&control), |stage| {
@@ -65,6 +90,7 @@ fn extract_run_with(
         *stage = "task_database";
         let (_guard, mut job) = create_task_db(state, &root, config, context, "executing")?;
         let directory = job.db.directory.clone();
+        task_created(&directory);
         let task_span = tracing::info_span!("file_task", task_id = %directory.file_name().unwrap_or_default().to_string_lossy());
         let _task_entered = task_span.enter();
         tracing::info!(
@@ -457,7 +483,22 @@ mod lock_tests {
         let (_temp, root, state) = r01_fixture();
         fs::write(root.join("bad.part02.rar"), b"missing-first-volume").unwrap();
         fs::write(root.join("解压失败"), b"container occupied").unwrap();
-        let task = extract_run_at(&root, Config::default(), TaskContext::default(), &state, None).unwrap();
+        let mut ready = None;
+        let task = extract_run_with(
+            &root,
+            Config::default(),
+            TaskContext::default(),
+            &state,
+            None,
+            None,
+            |path| {
+                let db = Database::open_existing(path).unwrap();
+                assert_eq!(db.get::<String>("status").unwrap(), "executing");
+                ready = Some(path.to_path_buf());
+            },
+        )
+        .unwrap();
+        assert_eq!(ready.as_ref(), Some(&task.directory));
         assert_eq!(task.summary.archives_failed, 1);
         assert_eq!(task.summary.archives_quarantined, 0);
         let db = Database::open_existing(&task.directory).unwrap();

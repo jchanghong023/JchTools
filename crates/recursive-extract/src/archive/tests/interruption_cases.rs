@@ -66,12 +66,11 @@ fn nested_registration_failure_preserves_both_published_member_and_outer_source(
         "outer.zip",
         fake_spec(&[("nested.zip", 5)], &[("nested.zip", b"inner")]),
     );
-    run_queue(&mut job, &fake).unwrap();
+    let error = run_queue(&mut job, &fake).unwrap_err();
+    assert!(format!("{error:#}").contains("test queue write failure"));
     assert_eq!(fs::read(root.join("nested.zip")).unwrap(), b"inner");
-    assert_eq!(
-        fs::read(root.join(QUARANTINE_DIR_NAME).join("outer.zip")).unwrap(),
-        b"outer"
-    );
+    assert_eq!(fs::read(root.join("outer.zip")).unwrap(), b"outer");
+    assert!(!root.join(QUARANTINE_DIR_NAME).exists());
     assert_eq!(archive_state(&job, "outer.zip"), "failed");
     assert_eq!(job.summary.archives_ok, 0);
     assert_eq!(job.summary.deleted, 0);

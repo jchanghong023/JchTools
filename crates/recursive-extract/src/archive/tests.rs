@@ -166,7 +166,7 @@ pub(super) fn review_f11_publish_fault(source: &Path, target: &Path) -> Option<a
 }
 
 #[rustfmt::skip]
-fn review_f11_fake_queue_publish_failure(code: i32, must_stop: bool) {
+fn review_f11_fake_queue_publish_failure(code: i32) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     fs::create_dir(&root).unwrap();
@@ -214,31 +214,20 @@ fn review_f11_fake_queue_publish_failure(code: i32, must_stop: bool) {
         "SELECT state FROM archives WHERE rel='later.zip'",
         [], |row| row.get(0),
     ).unwrap();
-    if must_stop {
-        assert!(
-            result.is_err(),
-            "原生输出 I/O 错误 {code} 必须停止队列；后续状态={later_state}，隔离数={}",
-            job.summary.archives_quarantined,
-        );
-        let error = result.unwrap_err();
-        assert!(error.chain().any(|cause| cause.downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.raw_os_error() == Some(code))), "{error:#}");
-        assert!(stops_extraction(&error), "{error:#}");
-        assert_eq!(fs::read(root.join("first.zip")).unwrap(), first_bytes);
-        assert_eq!(fs::read(root.join("later.zip")).unwrap(), later_bytes);
-        assert_eq!(later_state, "pending", "后续包不得开始列清单或解码");
-        assert!(!root.join("later.txt").exists());
-        assert!(!root.join(QUARANTINE_DIR_NAME).exists());
-        assert_eq!(job.summary.archives_quarantined, 0);
-        assert_eq!(job.summary.deleted, 0);
-    } else {
-        result.expect("权限拒绝不可被吞成任务级空间停止");
-        assert_eq!(fs::read(root.join(QUARANTINE_DIR_NAME).join("first.zip")).unwrap(), first_bytes);
-        assert_eq!(job.summary.archives_quarantined, 1);
-        assert_eq!(job.summary.archives_failed, 1);
-        assert_eq!(job.summary.archives_ok, 1);
-        assert_eq!(later_state, "done");
-        assert_eq!(fs::read(root.join("later.txt")).unwrap(), b"later archive payload");
-        assert!(!root.join("later.zip").exists());
-    }
+    assert!(
+        result.is_err(),
+        "原生输出 I/O 错误 {code} 必须停止队列；后续状态={later_state}，隔离数={}",
+        job.summary.archives_quarantined,
+    );
+    let error = result.unwrap_err();
+    assert!(error.chain().any(|cause| cause.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.raw_os_error() == Some(code))), "{error:#}");
+    assert!(stops_extraction(&error), "{error:#}");
+    assert_eq!(fs::read(root.join("first.zip")).unwrap(), first_bytes);
+    assert_eq!(fs::read(root.join("later.zip")).unwrap(), later_bytes);
+    assert_eq!(later_state, "pending", "后续包不得开始列清单或解码");
+    assert!(!root.join("later.txt").exists());
+    assert!(!root.join(QUARANTINE_DIR_NAME).exists());
+    assert_eq!(job.summary.archives_quarantined, 0);
+    assert_eq!(job.summary.deleted, 0);
 }

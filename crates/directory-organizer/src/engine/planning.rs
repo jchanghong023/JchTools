@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use jchtools_file_core::{
     db::Database,
     fsutil,
-    model::ActionKind,
+    model::{ActionKind, SelectedFileActions},
     task::{observe, GIT_COLLECTION_DIR},
 };
 use rusqlite::{params, OptionalExtension};
@@ -86,6 +86,7 @@ pub fn recompute_plan(directory: &Path) -> Result<usize> {
         let result: Result<usize> = (|| {
             // open_existing：任务库文件消失时不静默创建空库（apply 同口径）。
             let db = Database::open_existing(directory)?;
+            let transaction = db.conn.unchecked_transaction()?;
             let status: String = db.get("status")?;
             anyhow::ensure!(
                 status == "ready",
@@ -183,6 +184,23 @@ pub fn recompute_plan(directory: &Path) -> Result<usize> {
                     cancelled += 1;
                 }
             }
+            // 勾选与摘要口径一起提交；不改原计划的分类总数与候选大小。
+            let (deletes, moves): (i64, i64) = transaction.query_row(
+                "SELECT COUNT(*) FILTER (WHERE kind=?1), COUNT(*) FILTER (WHERE kind=?2)
+                 FROM actions WHERE selected=1 AND state='pending' AND kind IN (?1, ?2)",
+                params![delete_kind, move_kind],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let selected = SelectedFileActions {
+                delete: u64::try_from(deletes)?,
+                move_count: u64::try_from(moves)?,
+            };
+            let mut summary = db.summary()?;
+            if summary.selected_file_actions != Some(selected) {
+                summary.selected_file_actions = Some(selected);
+                db.set("summary", &summary)?;
+            }
+            transaction.commit()?;
             Ok(cancelled)
         })();
         if let Ok(count) = &result {

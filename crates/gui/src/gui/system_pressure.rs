@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Weak,
     },
 };
 
@@ -88,7 +88,6 @@ pub(super) struct PressureObserver {
 #[derive(Default)]
 struct ActionState {
     revision: AtomicU64,
-    error: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -244,9 +243,7 @@ impl ActionState {
                 view.set_path(path);
             }
         }
-        let mut error = self.error.lock().unwrap_or_else(PoisonError::into_inner);
-        *error = result.as_ref().err().cloned();
-        apply_status(view, result, error.as_deref());
+        apply_status(view, result);
     }
 
     fn apply(&self, view: &impl PressureView, visible: &Weak<()>, sample: &Sample) {
@@ -257,17 +254,12 @@ impl ActionState {
             view.set_path(path);
         }
         if !view.pending() && self.revision.load(Ordering::Relaxed) == sample.revision {
-            let error = self.error.lock().unwrap_or_else(PoisonError::into_inner);
-            apply_status(view, &sample.result, error.as_deref());
+            apply_status(view, &sample.result);
         }
     }
 }
 
-fn apply_status(
-    view: &impl PressureView,
-    result: &Result<Snapshot, String>,
-    action_error: Option<&str>,
-) {
+fn apply_status(view: &impl PressureView, result: &Result<Snapshot, String>) {
     let path = view.path();
     match result {
         Ok(snapshot) => {
@@ -277,11 +269,13 @@ fn apply_status(
                 (false, false) => "未运行 · 记录已停止",
                 (false, true) => "记录已停止 · 请查看错误",
             };
-            let error = snapshot.error.as_deref().or(action_error);
             view.show(
                 Some(snapshot.running),
                 status,
-                error.map_or_else(String::new, |error| format!("{path}：{error}")),
+                snapshot
+                    .error
+                    .as_deref()
+                    .map_or_else(String::new, |error| format!("{path}：{error}")),
             );
         }
         Err(error) => view.show(None, "无法确认实际运行状态", format!("{path}：{error}")),
@@ -458,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_command_survives_polling_until_superseded() {
+    fn fresh_health_observation_replaces_failed_command_without_another_action() {
         let view = model();
         view.set_screen(SCREEN);
         let state = ActionState::default();
@@ -498,10 +492,7 @@ mod tests {
         observe(snapshot(true, None));
         assert_eq!(
             feedback(&view),
-            (
-                "正在记录 · 独立后台运行中".into(),
-                "pressure.csv：不能停止".into()
-            )
+            ("正在记录 · 独立后台运行中".into(), String::new())
         );
         observe(snapshot(true, Some("文件占用")));
         assert_eq!(
@@ -521,9 +512,6 @@ mod tests {
             )
         );
 
-        assert_eq!(state.begin(&view), Some(false));
-        assert!(view.get_system_pressure_error().is_empty());
-        state.finish(&view, None, &snapshot(false, None));
         observe(snapshot(false, None));
         assert_eq!(
             feedback(&view),

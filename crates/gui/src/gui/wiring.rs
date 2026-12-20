@@ -62,6 +62,19 @@ fn apply_tool_switch(
     // 点回工具时恢复全量列表：搜索过滤不得在切页后残留。
     reset_tool_list(ui);
     if let Some(tool) = Tool::from_id(id.as_str()) {
+        let previous = state.borrow().tool;
+        if previous != tool {
+            match previous {
+                Tool::Organizer => ui.set_organizer_directory_draft(ui.get_directory()),
+                Tool::Extract => ui.set_extract_directory_draft(ui.get_directory()),
+                _ => {}
+            }
+            match tool {
+                Tool::Organizer => ui.set_directory(ui.get_organizer_directory_draft()),
+                Tool::Extract => ui.set_directory(ui.get_extract_directory_draft()),
+                _ => {}
+            }
+        }
         ui.set_screen(tool_screen(tool));
         ui.set_active_tool_id(id);
         // 全局提示属于当前页面；切换工具时不得把转换组件缺失详情
@@ -367,7 +380,7 @@ fn next_fail_page(state: &State, direction: i32) -> Option<usize> {
 
 fn organizer_confirmation(directory: &str, summary: &str, config: &Config) -> String {
     format!(
-        "目标目录：{directory}\n只执行「整理计划」中已勾选的操作。以下为分析时的总数，包含已取消勾选的项目。\n{summary}\n\n处理规则\n{}",
+        "目标目录：{directory}\n只执行「整理计划」中已勾选的文件和项目操作，并清理实际空目录。原计划包含已取消勾选的项目。\n{summary}\n\n处理规则\n{}",
         config.destructive_warning()
     )
 }
@@ -781,6 +794,9 @@ fn toggle_plan_selection(
     id: &str,
     selected: bool,
 ) -> Option<Event> {
+    if ui.is_some_and(|ui| !ui.get_plan_editable()) {
+        return None;
+    }
     queue_plan_selection(
         state,
         writer,
@@ -801,11 +817,12 @@ fn turn_plan_page(state: &mut State, direction: i32) -> Option<(PathBuf, PlanQue
     let next = next_page(state.page, direction);
     let start = *state.page_starts.get(next)?;
     let task = state.task.clone()?;
-    state.plan_page_pending = true;
+    // 新请求可以顶替重算后尚未显示的页，届时也必须取回摘要。
+    let with_summary = std::mem::replace(&mut state.plan_page_pending, true);
     // 等成功事件才提交页码，失败时维持旧列表和按钮状态。
     Some((
         task,
-        PlanQuery::page(start, next, state.plan_filter.clone(), false),
+        PlanQuery::page(start, next, state.plan_filter.clone(), with_summary),
     ))
 }
 
@@ -815,10 +832,10 @@ fn filter_plan_page(state: &mut State, kind: &str) -> Option<(PathBuf, PlanQuery
     state.plan_filter = (!kind.is_empty()).then(|| kind.to_string());
     state.page = 0;
     state.page_starts = vec![0];
-    state.plan_page_pending = true;
+    let with_summary = std::mem::replace(&mut state.plan_page_pending, true);
     Some((
         task,
-        PlanQuery::page(0, 0, state.plan_filter.clone(), false),
+        PlanQuery::page(0, 0, state.plan_filter.clone(), with_summary),
     ))
 }
 
@@ -831,6 +848,7 @@ fn request_plan_page(
     let directory = ui.get_directory().to_string();
     if let Some((task, query)) = turn_plan_page(state, direction) {
         ui.set_ready(false);
+        ui.set_plan_editable(false);
         load(&state.plan_load, task, directory, query);
     }
 }
@@ -846,6 +864,7 @@ fn request_plan_filter(
         return;
     };
     ui.set_ready(false);
+    ui.set_plan_editable(false);
     ui.set_plan_prev_enabled(false);
     ui.set_plan_next_enabled(false);
     ui.set_plan_page_label("加载中…".into());
@@ -1330,6 +1349,27 @@ mod tests {
     }
 
     #[test]
+    fn file_tools_restore_their_own_directory_after_navigation() {
+        let ui = MemoryView::default();
+        let state = Rc::new(RefCell::new(initial_state()));
+        let (sender, _) = control::event_channel();
+        let out = EventSender::new(sender);
+        let choose = |id: &str| {
+            apply_tool_switch(&ui, &state, &out, id.into(), || {}, || unreachable!());
+        };
+
+        ui.directory.replace("整理草稿".into());
+        choose("recursive-extract");
+        assert!(ui.get_directory().is_empty(), "解压不能沿用整理目录");
+        ui.directory.replace("解压草稿".into());
+        choose("md-organizer");
+        choose("directory-organizer");
+        assert_eq!(ui.get_directory().as_str(), "整理草稿");
+        choose("recursive-extract");
+        assert_eq!(ui.get_directory().as_str(), "解压草稿");
+    }
+
+    #[test]
     fn navigation_during_update_handoff_leaves_current_page_and_feedback_unchanged() {
         let state = Rc::new(RefCell::new(initial_state()));
         let ui = sync_model(&state, |action| {
@@ -1782,6 +1822,7 @@ mod tests {
             .into(),
         );
         ui.set_ready(true);
+        ui.set_plan_editable(true);
         ui.invoke_plan_toggle("21".into(), false);
         assert!(!ui.get_ready());
         let row = ui.get_plans().row_data(0).unwrap();
@@ -1800,6 +1841,88 @@ mod tests {
             [Event::SelectionSaved(task, None, Some(error))]
                 if task == Path::new("plan") && error.contains("保存勾选时后台操作意外退出")
         ));
+    }
+
+    #[test]
+    fn cancelling_delete_before_git_filter_uses_selected_confirmation_counts() {
+        use super::super::{load_plan_state, organizer_engine, Summary, UiPump};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let state = Rc::new(RefCell::new(initial_state()));
+        db.set("root", &canonical.to_str().unwrap()).unwrap();
+        db.set("config", &state.borrow().config).unwrap();
+        db.set("status", &"ready").unwrap();
+        let summary = Summary {
+            planned_delete: 1,
+            planned_move: 1,
+            planned_git: 1,
+            ..Summary::default()
+        };
+        db.set("summary", &summary).unwrap();
+        let delete = db.add_action(&Action {
+            source: "old/duplicate.txt".into(),
+            ..Action::default()
+        }).unwrap();
+        db.add_action(&Action {
+            source: "old/repo".into(),
+            target: Some("Git项目集合/repo".into()),
+            kind: ActionKind::Move,
+            ..Action::default()
+        }).unwrap();
+
+        let host = MemoryLifecycle::default();
+        let (ui, pending) = lifecycle_model(&state, &host);
+        let (sender, receiver) = control::event_channel();
+        let out = EventSender::new(sender);
+        let pump = UiPump::new(receiver, state.clone(), out.clone());
+        wire_sync_with(&ui, &state, &out, |_, _, _| panic!("不能启动无关工作"));
+        state.borrow_mut().task = Some(dir.path().into());
+        ui.set_directory(dir.path().to_str().unwrap().into());
+        ui.set_summary(summary.description().into());
+        ui.set_ready(true);
+        ui.set_plan_editable(true);
+        ui.set_plans(Rc::new(VecModel::from(vec![PlanRow {
+            id: delete.to_string().into(),
+            selected: true,
+            state: "待执行".into(),
+            ..PlanRow::default()
+        }])).into());
+
+        ui.invoke_plan_toggle(delete.to_string().into(), false);
+        let (task, id, selected) = pending.try_recv().unwrap();
+        assert!(matches!(save_plan_selection(task, id, selected), Event::SelectionSaved(_, Some(_), None)));
+        organizer_engine::recompute_plan(dir.path()).unwrap();
+        state.borrow_mut().pending_selection = 0;
+        // 依赖重算已提交，但带新摘要的旧筛选结果尚未显示。
+        ui.invoke_filter_plan("git_project".into());
+        ui.invoke_request_apply();
+        assert_eq!(ui.get_confirm_kind(), 0);
+        assert!(!ui.get_plan_editable(), "新筛选加载时旧删除行不能再勾选");
+        ui.invoke_plan_toggle(delete.to_string().into(), true);
+        assert!(pending.try_recv().is_err());
+        assert!(!ui.get_plans().row_data(0).unwrap().selected);
+
+        let (task, input, query) = host.0.pages.borrow_mut().pop().unwrap();
+        let (sender, receiver) = control::event_channel();
+        let sync = Arc::clone(&state.borrow().plan_load);
+        load_plan_state(&EventSender::new(sender), &sync, task, input, query);
+        let Event::PlanPage(task, rows, page, generation, filter, state_generation, snapshot) =
+            receiver.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("应收到 Git 项目的计划页");
+        };
+        pump.handle_plan_page(&ui, task, rows, page, generation, filter.as_deref(),
+                              state_generation, snapshot.as_ref());
+        assert!(ui.get_ready());
+        assert_eq!(ui.get_plans().row_count(), 1);
+        assert_eq!(ui.get_plans().row_data(0).unwrap().source.as_str(), "old/repo");
+        ui.invoke_request_apply();
+        assert_eq!(ui.get_confirm_kind(), 2);
+        let text = ui.get_confirm_text();
+        assert!(text.contains("原计划：删除 1 项 · 移动 1 项"));
+        assert!(text.contains("当前勾选：删除 0 项 · 移动 1 项"));
     }
 
     #[test]

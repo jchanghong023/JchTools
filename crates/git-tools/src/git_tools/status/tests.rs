@@ -182,11 +182,11 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
     let git = FakeGit::new(vec![fail(
         &["rev-parse", "--show-toplevel"],
         128,
-        "not a repo",
+        "fatal: not a git repository (or any of the parent directories): .git",
     )]);
     let error = inspect_with(&git, root).unwrap_err();
     assert!(
-        format!("{error:#}").contains("不是有效的 Git repository"),
+        format!("{error:#}").contains("请重新选择项目目录"),
         "{error:#}"
     );
 
@@ -232,6 +232,31 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
         format!("{error:#}").contains("branch.main.merge"),
         "{error:#}"
     );
+    git.assert_exhausted();
+}
+
+#[test]
+fn inspect_reports_actual_repository_probe_failure() {
+    let root = Path::new(r"C:\repo");
+    for stderr in [
+        "fatal: detected dubious ownership in repository at 'C:/repo'",
+        "fatal: bad config line 1 in file C:/not a git repository/.gitconfig",
+    ] {
+        let git = FakeGit::new(vec![fail(&["rev-parse", "--show-toplevel"], 128, stderr)]);
+        let error = format!("{:#}", inspect_with(&git, root).unwrap_err());
+        assert!(error.contains(stderr) && error.contains("128"), "{error}");
+        assert!(error.contains("检查 Git 仓库目录"), "{error}");
+        assert!(!error.contains("不是有效的 Git repository"), "{error}");
+        git.assert_exhausted();
+    }
+
+    let git = FakeGit::new(vec![err(
+        &["rev-parse", "--show-toplevel"],
+        "启动被系统拒绝",
+    )]);
+    let error = format!("{:#}", inspect_with(&git, root).unwrap_err());
+    assert!(error.contains("启动被系统拒绝"), "{error}");
+    assert!(error.contains("检查 Git 仓库目录"), "{error}");
     git.assert_exhausted();
 }
 

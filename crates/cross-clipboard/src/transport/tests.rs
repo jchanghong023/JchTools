@@ -252,7 +252,7 @@ fn receiver_ignores_missing_and_already_received_snapshots() {
     with_git(git, || {
         assert!(check(url, &false.into()).is_ok());
         assert_eq!(latest(url, &false.into()).unwrap(), None);
-        assert_eq!(receive(url, "", &false.into()).unwrap(), None);
+        assert_eq!(receive(url, |_| false, &false.into()).unwrap(), None);
     });
 
     let already_seen = oid.clone();
@@ -261,7 +261,7 @@ fn receiver_ignores_missing_and_already_received_snapshots() {
         Ok(reply(&format!("{oid}\t{BRANCH}\n")))
     });
     with_git(git, || {
-        assert_eq!(receive(url, &already_seen, &false.into()).unwrap(), None)
+        assert_eq!(receive(url, |id| id == already_seen, &false.into()).unwrap(), None)
     });
 }
 
@@ -303,7 +303,7 @@ fn receive_uses_fetched_revision_and_bounds_the_blob_read() {
     });
     with_git(git, || {
         assert_eq!(
-            receive(url, "", &false.into()).unwrap(),
+            receive(url, |_| false, &false.into()).unwrap(),
             Some((expected, vec![Item::Text(text.into())]))
         );
     });
@@ -323,7 +323,7 @@ fn receive_does_not_replay_last_snapshot_after_branch_changes_during_fetch() {
     });
     with_git(git, || {
         assert_eq!(
-            receive("https://example.invalid/repo.git", &last, &false.into()).unwrap(),
+            receive("https://example.invalid/repo.git", |id| id == last, &false.into()).unwrap(),
             None
         )
     });
@@ -544,7 +544,7 @@ fn public_entry_points_validate_before_any_git_lookup() {
         CANCELLED
     );
     assert_eq!(
-        receive("https://example.invalid/repo.git", "", &cancelled)
+        receive("https://example.invalid/repo.git", |_| false, &cancelled)
             .err()
             .unwrap(),
         CANCELLED

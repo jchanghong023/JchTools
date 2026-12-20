@@ -97,10 +97,7 @@ use codeagent::{
     CodeAgentObserver,
 };
 use convert::{launch_markdown_conversion, start_markdown_readiness, wire_markdown_converter};
-use fail_list::{
-    request_fail_page, reset_fail_list, watch_extract_task, FailChannelMsg,
-    EXTRACT_TASK_WATCH_TIMEOUT, FAIL_REFRESH_MIN,
-};
+use fail_list::{request_fail_page, reset_fail_list, FailChannelMsg, FAIL_REFRESH_MIN};
 use md_git::{confirm_md_override, wire_md_git};
 use plan::{
     apply_plan_readiness, count_selected_pending, invalid_number_error, load_plan_state,
@@ -396,14 +393,13 @@ struct State {
     idle_directory_queue: Arc<std::sync::Mutex<IdleDirectoryQueue>>,
     idle_directory_sender: mpsc::Sender<IdleDirectoryMessage>,
     idle_directory_receiver: RefCell<mpsc::Receiver<IdleDirectoryMessage>>,
-    /// U-10 失败列表：当前解压任务的任务库目录。引擎在状态目录下创建任务库，启动时
-    /// 界面只知状态目录，由 watcher（`watch_extract_task`）发现新目录后回传。
+    /// U-10 失败列表：当前解压任务的任务库目录，引擎初始化后通知界面。
     extract_task: Option<PathBuf>,
     /// 失败列表分页游标（每页首项的事件 id）与请求代际（丢弃迟到的旧结果）。
     fail_page: usize,
     fail_page_starts: Vec<i64>,
     fail_gen: u64,
-    /// 失败列表专用通道：Sender 克隆给 watcher/分页 worker，Receiver 由事件泵排空
+    /// 失败列表专用通道：Sender 由解压/分页 worker 使用，Receiver 由事件泵排空
     /// （Event 枚举属引擎事件协议，不扩展；见 FailChannelMsg）。
     fail_sender: mpsc::Sender<FailChannelMsg>,
     fail_receiver: RefCell<mpsc::Receiver<FailChannelMsg>>,
@@ -769,19 +765,21 @@ fn ensure_snap_connection(
 }
 
 fn launch_snap_service(ping: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let mut child = launch_snap_worker(
-        jchtools_xberg::xberg_runtime::background_allowed,
-        snap_ocr_assets::worker_install_path,
-        jchtools_file_core::process::run_with_timeout,
-        std::env::current_exe,
-        |command| command.spawn(),
-    )?;
-    wait_for_snap_service(
-        std::thread::sleep,
-        || snap_pipe_request(ping),
-        snap_attach_main_exe,
-        || Ok(snap_child_exit(child.try_wait()?, &mut child.stderr)),
-    )
+    update::start_snap_background(|| {
+        let mut child = launch_snap_worker(
+            jchtools_xberg::xberg_runtime::background_allowed,
+            snap_ocr_assets::worker_install_path,
+            jchtools_file_core::process::run_with_timeout,
+            std::env::current_exe,
+            |command| command.spawn(),
+        )?;
+        wait_for_snap_service(
+            std::thread::sleep,
+            || snap_pipe_request(ping),
+            snap_attach_main_exe,
+            || Ok(snap_child_exit(child.try_wait()?, &mut child.stderr)),
+        )
+    })
 }
 
 fn snap_child_exit(

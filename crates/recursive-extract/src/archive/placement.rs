@@ -1,6 +1,6 @@
 use super::boundaries::{excluded_destination, member_excluded, DestinationParents, GitBoundaries};
 use super::names::DecodedFileName;
-use super::observe::{observe_archive, stops_extraction};
+use super::observe::observe_archive;
 use super::space::volume_scope_allowed;
 use super::volumes::{numbered_entry, rar_part_stem, volume_set};
 use anyhow::{bail, ensure, Context, Result};
@@ -567,17 +567,17 @@ pub(super) fn merge_with_rename(
                 return Ok(MergeOutcome::Placed(target.to_path_buf()));
             }
             Err(error) => {
-                // TOCTOU：目标在 try_exists 与 rename 之间出现。与既有冲突同一处置：
-                // 改用唯一名落盘，而不是整包失败（P-08 不要求防御外部改动，但这里
-                // 本来就有不覆盖的安全落点）。
-                tracing::warn!(event = "archive_member_publish_retry", source = %source.display(), target = %target.display(), error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "成员发布失败，按错误分类决定是否改名重试");
-                if stops_extraction(&error) {
-                    return Err(error);
+                let io = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+                let error_code = io.and_then(std::io::Error::raw_os_error);
+                // 只有目标在规划后被抢占才走普通冲突改名；权限、空间等发布中断不重试。
+                if !io.is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) {
+                    tracing::error!(event = "archive_member_publish_failed", source = %source.display(), target = %target.display(), error_code, "解压成员发布失败");
+                    return Err(error)
+                        .with_context(|| format!("无法发布解压成员：{}", target.display()));
                 }
-                let emergency = member_unique_target(root, target, &parents.reserved_directories)?;
-                rename(source, &emergency)?;
-                tracing::debug!(event = "archive_member_publish_completed", source = %source.display(), target = %emergency.display(), renamed = true, "解压成员改名发布完成");
-                return Ok(MergeOutcome::Renamed(emergency));
+                tracing::warn!(event = "archive_member_publish_retry", source = %source.display(), target = %target.display(), error_code, "目标刚被占用，改用未占用的名称");
             }
         }
     }

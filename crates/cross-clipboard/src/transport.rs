@@ -63,10 +63,10 @@ fn prepare_send(
 
 pub(crate) fn receive(
     url: &str,
-    last: &str,
+    skip: impl Fn(&str) -> bool,
     cancel: &AtomicBool,
 ) -> Result<Option<(String, Vec<Item>)>, String> {
-    Session::new(url, cancel, false)?.receive(last, None)
+    Session::new(url, cancel, false)?.receive(skip)
 }
 
 fn write_body(root: &Path, items: &[Arc<Item>]) -> Result<(), &'static str> {
@@ -403,19 +403,18 @@ impl<'a> Session<'a> {
 
     fn receive(
         &self,
-        last: &str,
-        expected: Option<&str>,
+        skip: impl Fn(&str) -> bool,
     ) -> Result<Option<(String, Vec<Item>)>, String> {
         let Some(advertised) = self.probe()? else {
             return Ok(None);
         };
-        if advertised == last || expected.is_some_and(|id| id != advertised) {
+        if skip(&advertised) {
             return Ok(None);
         }
         self.init(Some(&advertised))?;
         let fetched = self.fetch()?;
-        // 普通接收以实际取到的提交为准；定向回读绝不解码其他发送者的正文。
-        if fetched == last || expected.is_some_and(|id| id != fetched) {
+        // 分支在探测和抓取间可能改变，仍须过滤已处理的实际提交。
+        if skip(&fetched) {
             return Ok(None);
         }
         let (blob, version) = self.clipboard_blob(&fetched)?;

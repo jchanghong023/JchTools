@@ -35,6 +35,9 @@ pub struct Settings {
     pub paused: bool,
     // 不保存曾使用过的仓库地址，只按其摘要区分接收进度。
     pub received: BTreeMap<String, String>,
+    // 剪贴板写入前登记；若写入中断，重启后不自动重放。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending: BTreeMap<String, String>,
 }
 
 impl Settings {
@@ -167,6 +170,7 @@ enum ClipboardScript {
     OpenFailed(arboard::Error),
     BeforeWriteCancelled,
     WriteFailed(arboard::Error, bool),
+    Callback(Box<dyn FnOnce() -> ClipboardAttempt>),
 }
 
 #[cfg(test)]
@@ -188,6 +192,7 @@ fn clipboard_attempt(text: &str, cancel: &AtomicBool) -> ClipboardAttempt {
         Some(ClipboardScript::OpenFailed(error)) => {
             ClipboardAttempt::Failed("open_clipboard", error)
         }
+        Some(ClipboardScript::Callback(callback)) => callback(),
         Some(ClipboardScript::BeforeWriteCancelled) => {
             cancel.store(true, Ordering::Release);
             ClipboardAttempt::CancelledBeforeWrite

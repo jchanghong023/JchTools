@@ -1,11 +1,11 @@
 //! 目录整理/递归解压任务启动与输入解析、目录选择对话框（自 gui.rs 拆分）。
+use super::fail_list::notify_extract_task;
 use super::rules::validate_tool_config;
 use super::ui_pump::PumpView;
 use super::{
     control, count_selected_pending, extract_engine, invalid_number_error, mpsc, organizer_engine,
-    reset_fail_list, watch_extract_task, AppWindow, Arc, Config, Context, Control, Event,
-    EventSender, FailChannelMsg, Instant, Path, PathBuf, Rc, RefCell, Result, RuntimeMode, State,
-    Tool, EXTRACT_TASK_WATCH_TIMEOUT,
+    reset_fail_list, AppWindow, Arc, Config, Context, Control, Event, EventSender, FailChannelMsg,
+    Instant, Path, PathBuf, Rc, RefCell, Result, RuntimeMode, State, Tool,
 };
 use jchtools_file_core::task::TaskResult;
 
@@ -219,30 +219,18 @@ pub(super) fn start_extract(
     }
 }
 
+type ExtractRunner = fn(&Path, Config, Context, &dyn Fn(&Path)) -> Result<TaskResult>;
+
 struct FileTaskIo {
     analyze: fn(&Path, Config, Context) -> Result<TaskResult>,
     apply: fn(&Path, Context) -> Result<TaskResult>,
-    extract: fn(&Path, Config, Context) -> Result<TaskResult>,
-    state_dir: fn() -> Option<PathBuf>,
-    watch: fn(ExtractWatch),
+    extract: ExtractRunner,
 }
 
 const NATIVE_FILE_TASK_IO: FileTaskIo = FileTaskIo {
     analyze: organizer_engine::prepare,
     apply: organizer_engine::apply,
     extract: extract_engine::extract_run,
-    state_dir: || jchtools_file_core::config::state_dir().ok(),
-    watch: |watch| {
-        std::thread::spawn(move || {
-            watch_extract_task(
-                &watch.tasks_root,
-                &watch.known,
-                watch.generation,
-                &watch.fail_sender,
-                EXTRACT_TASK_WATCH_TIMEOUT,
-            );
-        });
-    },
 };
 
 impl FileTaskLaunch {
@@ -259,9 +247,7 @@ impl FileTaskLaunch {
             FileTaskWork::Organizer(job, control) => {
                 spawn_organizer_job(events, control, job, io.analyze, io.apply)
             }
-            FileTaskWork::Extract(job) => {
-                spawn_extract_job(events, job, io.state_dir, io.watch, io.extract)
-            }
+            FileTaskWork::Extract(job) => spawn_extract_job(events, job, io.extract),
         }
     }
 }
@@ -333,19 +319,10 @@ struct ExtractJob {
     fail_sender: mpsc::Sender<FailChannelMsg>,
 }
 
-struct ExtractWatch {
-    tasks_root: PathBuf,
-    known: Vec<PathBuf>,
-    generation: u64,
-    fail_sender: mpsc::Sender<FailChannelMsg>,
-}
-
 fn spawn_extract_job(
     events: TaskEvents<impl FnOnce(Event) -> bool + Send + 'static>,
     job: ExtractJob,
-    state_root: impl FnOnce() -> Option<PathBuf> + Send + 'static,
-    watch: impl FnOnce(ExtractWatch) + Send + 'static,
-    run: impl FnOnce(&Path, Config, Context) -> Result<TaskResult> + Send + 'static,
+    run: impl FnOnce(&Path, Config, Context, &dyn Fn(&Path)) -> Result<TaskResult> + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let ExtractJob {
         directory,
@@ -359,23 +336,12 @@ fn spawn_extract_job(
         control,
         "解压线程意外退出；未执行的步骤不会继续",
         move |context| {
-            // 启动请求排队期间可能已经取消；不要再打开状态目录、启动监听或建立任务库。
+            // 启动请求排队期间可能已经取消；不要再打开状态目录或建立任务库。
             context.control.check_cancelled()?;
-            run_extract_job(
-                state_root(),
-                &directory,
-                configuration,
-                context,
-                |tasks_root, known| {
-                    watch(ExtractWatch {
-                        tasks_root,
-                        known,
-                        generation,
-                        fail_sender,
-                    })
-                },
-                run,
-            )
+            run(&directory, configuration, context, &|path| {
+                notify_extract_task(path, generation, &fail_sender);
+            })
+            .map(|result| Event::ExtractDone(result.directory, result.summary))
         },
     )
 }
@@ -423,26 +389,6 @@ fn reset_extract_progress(state: &mut State) {
     state.applying = false;
     state.extracting = true;
     state.planned = 0;
-}
-
-fn run_extract_job(
-    state_root: Option<PathBuf>,
-    directory: &Path,
-    configuration: Config,
-    context: Context,
-    watch: impl FnOnce(PathBuf, Vec<PathBuf>),
-    run: impl FnOnce(&Path, Config, Context) -> Result<TaskResult>,
-) -> Result<Event> {
-    // 必须在引擎创建任务库前记录旧目录，否则失败列表可能认不出本次任务。
-    if let Some(state_root) = state_root {
-        let tasks_root = state_root.join("tasks");
-        let known = std::fs::read_dir(&tasks_root)
-            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-            .unwrap_or_default();
-        watch(tasks_root, known);
-    }
-    run(directory, configuration, context)
-        .map(|result| Event::ExtractDone(result.directory, result.summary))
 }
 
 fn extract_preflight(state: &State) -> Result<Config> {
@@ -610,9 +556,7 @@ mod tests {
     const DENY_FILE_IO: FileTaskIo = FileTaskIo {
         analyze: |_, _, _| panic!("不得启动真实分析引擎"),
         apply: |_, _| panic!("不得启动真实整理引擎"),
-        extract: |_, _, _| panic!("不得启动真实解压引擎"),
-        state_dir: || panic!("不得打开真实状态目录"),
-        watch: |_| panic!("不得启动真实失败监听"),
+        extract: |_, _, _, _| panic!("不得启动真实解压引擎"),
     };
 
     #[test]
@@ -903,74 +847,56 @@ mod tests {
     }
 
     #[test]
-    fn extraction_watches_for_new_task_after_capturing_existing_directories() {
+    fn extract_failure_page_is_available_before_delayed_task_finishes() {
         let dir = tempfile::tempdir().unwrap();
-        let tasks = dir.path().join("tasks");
-        std::fs::create_dir_all(tasks.join("previous")).unwrap();
-        for root in [
-            Some(dir.path().to_path_buf()),
-            Some(dir.path().join("missing")),
-            None,
-        ] {
-            let state = Rc::new(RefCell::new(initial_state()));
-            let ui = model();
-            ui.set_directory(dir.path().to_str().unwrap().into());
-            state.borrow_mut().extract_generation = 5;
-            let job = prepare_extract_start(&ui, &state, false).unwrap();
-            state.borrow_mut().extract_generation = 6;
-            let (live, live_in) = control::event_channel();
-            let (done, terminal) = mpsc::channel();
-            let (seen, watched) = mpsc::channel();
-            let expected_snapshot = root.as_ref().map(|root| root.join("tasks"));
-            let previous = tasks.join("previous");
-            let current = tasks.join("current");
-            let expected_current = current.clone();
-            spawn_extract_job(
-                TaskEvents {
-                    live,
-                    finish: move |event| done.send(event).is_ok(),
-                },
-                job,
-                move || root,
-                move |watch| assert!(seen.send(watch).is_ok()),
-                move |input, _, context| {
-                    match expected_snapshot {
-                        Some(expected) => {
-                            let watch = watched.try_recv().expect("监听快照必须先于创建任务");
-                            assert_eq!(watch.tasks_root, expected);
-                            assert_eq!(watch.generation, 5, "运行中的旧任务不能标记为新清点");
-                            if previous.starts_with(&expected) {
-                                assert_eq!(watch.known, vec![previous]);
-                            } else {
-                                assert!(watch.known.is_empty());
-                            }
-                        }
-                        None => assert!(watched.try_recv().is_err()),
-                    }
-                    std::fs::create_dir_all(&current)?;
-                    assert_eq!(input, current.parent().unwrap().parent().unwrap());
-                    context.status("解压中");
-                    Ok(TaskResult {
-                        directory: current,
-                        summary: Summary {
-                            archives_ok: 1,
-                            ..Summary::default()
-                        },
-                    })
-                },
-            )
-            .join()
-            .unwrap();
-            assert!(matches!(live_in.try_recv(), Ok(Event::Status(text)) if text == "解压中"));
-            assert!(matches!(
-                terminal.try_recv(),
-                Ok(Event::ExtractDone(task, summary)) if task == expected_current && summary.archives_ok == 1
-            ));
-        }
+        let ui = model();
+        let state = Rc::new(RefCell::new(initial_state()));
+        ui.set_directory(dir.path().to_str().unwrap().into());
+        state.borrow_mut().extract_generation = 5;
+        let job = prepare_extract_start(&ui, &state, false).unwrap();
+        let (fail_sender, fail_receiver) = mpsc::channel();
+        let job = ExtractJob { fail_sender, ..job };
+        let (live, _) = control::event_channel();
+        let (done, terminal) = mpsc::channel();
+        let (start, wait_for_start) = mpsc::channel();
+        let (finish, wait_for_finish) = mpsc::channel();
+        let (logged, wait_for_log) = mpsc::channel();
+        let bound = std::time::Duration::from_secs(2);
+        let worker = spawn_extract_job(
+            TaskEvents {
+                live,
+                finish: move |event| done.send(event).is_ok(),
+            },
+            job,
+            move |input, _, _, task_created| {
+                wait_for_start.recv_timeout(bound)?;
+                let task = input.join("task");
+                let db = Database::create(&task)?;
+                task_created(&task);
+                db.log("解压", "bad.zip", "", "失败", "无法读取压缩包", 0)?;
+                logged.send(())?;
+                wait_for_finish.recv_timeout(bound)?;
+                anyhow::bail!("解压任务已停止")
+            },
+        );
+        assert!(fail_receiver.try_recv().is_err());
+        start.send(()).unwrap();
+        let FailChannelMsg::TaskFound(path, 5) = fail_receiver.recv_timeout(bound).unwrap() else {
+            panic!("任务库就绪后必须立即通知本次解压的失败列表")
+        };
+        assert_eq!(path, dir.path().join("task"));
+        wait_for_log.recv_timeout(bound).unwrap();
+        let page = super::super::fail_list::query_fail_page(&path, 0, 0, 5).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].source, "bad.zip");
+        assert!(terminal.try_recv().is_err(), "运行中就应可查看失败明细");
+        finish.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(matches!(terminal.try_recv(), Ok(Event::Failed(error)) if error == "解压任务已停止"));
     }
 
     #[test]
-    fn cancelled_extract_does_not_open_state_or_start_a_failure_watcher() {
+    fn cancelled_extract_does_not_open_state_or_start_engine() {
         let ui = model();
         let state = Rc::new(RefCell::new(initial_state()));
         ui.set_directory("archives".into());

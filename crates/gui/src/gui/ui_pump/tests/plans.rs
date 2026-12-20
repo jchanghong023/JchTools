@@ -48,7 +48,7 @@ fn choice_recompute_waits_for_current_batch_and_failure_blocks_old_plan() {
             path: task.clone(),
             directory: String::new(),
             page: Some((100, 1, Some("move".into()))),
-            summary: false
+            summary: true
         }]
     );
 

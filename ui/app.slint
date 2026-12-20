@@ -60,7 +60,10 @@ export component AppWindow inherits Window {
     background: Design.window-backdrop;
     default-font-family: Design.ui-font;
     default-font-size: Design.body-size;
+    // 当前文件页的编辑值，切换时由 Rust 存取各工具自己的草稿。
     in-out property <string> directory;
+    in-out property <string> organizer-directory-draft;
+    in-out property <string> extract-directory-draft;
     in-out property <int> screen: 0;
     in-out property <int> panel: 0;
     in-out property <int> section: 0;

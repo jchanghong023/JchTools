@@ -1,5 +1,5 @@
 //! 仓库检查、upstream 解析与未提交变更扫描（G-02/G-04/G-06/G-12）。
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use std::path::{Path, PathBuf};
 
 use super::command::{output_text, summarize, GitRunner, ProcessGit};
@@ -153,10 +153,29 @@ pub fn inspect(git: &Path, repo: &Path) -> Result<RepoInfo> {
 }
 
 pub(super) fn inspect_with(git: &dyn GitRunner, repo: &Path) -> Result<RepoInfo> {
-    let top = git
-        .run_ok(repo, &["rev-parse", "--show-toplevel"])
-        .map_err(|error| anyhow::anyhow!("不是有效的 Git repository：{error:#}"))?;
-    let root = PathBuf::from(top.trim());
+    let operation = || format!("检查 Git 仓库目录「{}」（git rev-parse --show-toplevel）", repo.display());
+    let out = git
+        .run(repo, &["rev-parse", "--show-toplevel"])
+        .with_context(operation)?;
+    if !out.success {
+        let stderr = output_text(&out.stderr);
+        let stdout = output_text(&out.stdout);
+        let detail = summarize(&stderr, &stdout);
+        let code = out.code.unwrap_or(-1);
+        // 退出码 128 也用于所有权、配置等错误；仅明确的 Git 诊断才判定为非仓库。
+        // 未知或本地化输出保留 Git 的原始诊断，不推断为选错目录。
+        if stderr.lines().any(|line| {
+            line.strip_prefix("fatal: not a git repository")
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with([' ', ':']))
+        }) {
+            bail!("所选目录不是 Git 仓库，请重新选择项目目录（{}，退出码 {code}）：{detail}", operation());
+        }
+        bail!("{}失败（退出码 {code}）：{detail}", operation());
+    }
+    if let Some(note) = out.truncation_note() {
+        bail!("{}输出不完整：{note}；拒绝解析", operation());
+    }
+    let root = PathBuf::from(output_text(&out.stdout).trim());
     let branch = git
         .run_ok(repo, &["symbolic-ref", "--short", "HEAD"])
         .map_err(|_| {

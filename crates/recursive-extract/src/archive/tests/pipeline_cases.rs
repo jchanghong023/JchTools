@@ -358,16 +358,18 @@ fn file_collision_reserves_incoming_empty_directory_name() {
 }
 
 #[test]
-fn merge_failure_still_processes_published_nested_archive() {
-    // 重复成员的改名成员在暂存遍历的延后阶段合入，其发布失败发生在
-    // 内层包已发布之后；已发布的内层包仍须在同次任务内入队处理，
-    // 外层按失败隔离。
+fn merge_failure_preserves_published_members_and_source_volumes_without_continuing() {
+    // 改名成员延后发布，故障触发时普通成员和内层包已落盘。
     let (temp, root) = temp_root();
-    fs::write(root.join("outer.zip"), b"outer-bytes").unwrap();
+    let sources = ["outer.rar", "outer.r00", "outer.r01", "later.zip"];
+    for name in sources {
+        fs::write(root.join(name), name).unwrap();
+    }
     let (fake, _engine) = fake_harness();
     fake.register(
-        "outer.zip",
+        "outer.rar",
         FakeArchive {
+            header: ["--", "Type = rar", "Volumes = 3"].map(str::to_owned).into(),
             listing: listing_of(&[("inner.zip", 19), ("dup.txt", 5), ("dup.txt", 6)]),
             files: vec![
                 ("inner.zip".to_string(), b"inner-archive-bytes".to_vec()),
@@ -388,7 +390,9 @@ fn merge_failure_still_processes_published_nested_archive() {
         fake_spec(&[("payload.txt", 5)], &[("payload.txt", b"hello")]),
     );
     let mut job = review_job(&root, &temp.path().join("state"), 0);
-    enqueue_archive(&job, &root.join("outer.zip"), 0).unwrap();
+    for name in ["outer.rar", "later.zip"] {
+        enqueue_archive(&job, &root.join(name), 0).unwrap();
+    }
     REVIEW_F11_PUBLISH_FAULT.with(|slot| {
         assert!(slot.borrow().is_none());
         *slot.borrow_mut() = Some(ReviewF11PublishFault {
@@ -398,17 +402,24 @@ fn merge_failure_still_processes_published_nested_archive() {
         });
     });
     let _guard = ReviewF11PublishGuard;
-    extract_queued(&mut job, fake_resolver(&fake)).unwrap();
-    assert_eq!(fs::read(root.join("payload.txt")).unwrap(), b"hello");
-    assert!(!root.join("inner.zip").exists());
+    let error = extract_queued(&mut job, fake_resolver(&fake)).unwrap_err();
+    assert!(format!("{error:#}").contains("dup (1).txt"), "{error:#}");
+    assert_eq!(
+        fs::read(root.join("inner.zip")).unwrap(),
+        b"inner-archive-bytes"
+    );
     assert_eq!(fs::read(root.join("dup.txt")).unwrap(), b"first");
     assert!(!root.join("dup (1).txt").exists(), "故障成员不得落盘");
-    assert_eq!(
-        fs::read(root.join(QUARANTINE_DIR_NAME).join("outer.zip")).unwrap(),
-        b"outer-bytes"
-    );
-    assert_eq!(job.summary.archives_ok, 1);
+    assert!(!root.join("payload.txt").exists());
+    assert!(!root.join(QUARANTINE_DIR_NAME).exists());
+    for name in sources {
+        assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
+    }
+    assert_eq!(fake.call_count("list", "inner.zip"), 0);
+    assert_eq!(fake.call_count("list", "later.zip"), 0);
+    assert_eq!(job.summary.archives_ok, 0);
     assert_eq!(job.summary.archives_failed, 1);
+    assert_eq!(job.summary.deleted, 0);
 }
 
 #[test]

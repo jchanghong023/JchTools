@@ -140,7 +140,7 @@ fn set_archive_state(job: &mut Job, id: i64, state: &'static str) -> Result<()> 
 
 /// 解压结果的三分支处置（DB 状态 → 取消检查 → 隔离 → 计数，顺序原样保留）：
 /// Ok(true) 计成功并记「已完全解开」；Ok(false) 计失败并隔离原包；Err 先标 failed，
-/// 取消错误直接上抛；任务级中止（空间不足 / 删源失败）以 Err 返回，交主循环用
+/// 取消错误直接上抛；任务级中止（空间不足、发布中断或删源失败）以 Err 返回，交主循环用
 /// ? 传播——与原内联 return 一致，同样跳过尾部结果日志与 completed 计数。
 fn settle_archive_result(
     job: &mut Job,
@@ -202,8 +202,8 @@ fn settle_archive_result(
             if job.context.control.is_cancelled() {
                 job.context.control.check_cancelled()?;
             }
-            // X-06/X-08：空间不足不是包损坏——保留源包并停止整个解压任务，
-            // 不隔离本包，也不继续批量隔离后续正常包。
+            // X-06/X-08：空间不足、发布中断与删源失败不是包损坏；源项原位保留，
+            // 不隔离本包、不继续处理后续包。
             if stops_extraction(&error) {
                 job.summary.errors += 1;
                 tracing::error!(

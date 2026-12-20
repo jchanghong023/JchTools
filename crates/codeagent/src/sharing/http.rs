@@ -123,8 +123,9 @@ fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Option<&'a str> {
     std::str::from_utf8(value).ok()
 }
 fn employee<'a>(headers: &[httparse::Header<'a>]) -> Option<&'a str> {
-    let id = header(headers, "authorization")?.strip_prefix("Bearer ")?;
-    super::allowlist::valid(id).then_some(id)
+    let (scheme, id) = header(headers, "authorization")?.split_once(' ')?;
+    let id = id.trim_start_matches(' ');
+    (scheme.eq_ignore_ascii_case("Bearer") && super::allowlist::valid(id)).then_some(id)
 }
 fn serve<S: ConnStream>(
     stream: S,

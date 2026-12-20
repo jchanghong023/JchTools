@@ -30,6 +30,34 @@ fn publish_race_never_overwrites_the_late_occupant() {
 }
 
 #[test]
+fn access_denied_at_unoccupied_destination_does_not_retry_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("staged");
+    let target = root.join("note.txt");
+    fs::write(&source, b"staged bytes").unwrap();
+    let result = merge_with_rename(
+        root,
+        &source,
+        &target,
+        &mut DestinationParents::default(),
+        |from, to| {
+            if to == target {
+                return Err(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "测试拒绝").into(),
+                );
+            }
+            fsutil::rename_noreplace(from, to)
+        },
+    );
+    let error = result.err().expect("权限错误不能被改名发布掩盖");
+    assert!(format!("{error:#}").contains("测试拒绝"));
+    assert_eq!(fs::read(&source).unwrap(), b"staged bytes");
+    assert!(!target.exists());
+    assert!(!root.join("note (1).txt").exists());
+}
+
+#[test]
 fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

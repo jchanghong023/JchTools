@@ -101,6 +101,12 @@ impl Default for Action {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedFileActions {
+    pub delete: u64,
+    pub move_count: u64,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Summary {
@@ -116,6 +122,9 @@ pub struct Summary {
     /// 计划整体移入「Git项目集合」的项目数（C-14；含在计划中的移动项，未执行不计）。
     pub planned_git: u64,
     pub planned_empty: u64,
+    /// 重算后的勾选数；未编辑的计划沿用分析时的文件和项目操作总数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_file_actions: Option<SelectedFileActions>,
     pub candidate_bytes: u64,
     pub deleted: u64,
     pub moved: u64,
@@ -127,10 +136,15 @@ impl Summary {
     /// 目录整理（两段式）的任务摘要：只描述扫描与计划/执行口径，不含解压字段。
     /// S-06：只按逻辑大小报告已永久删除的项，`MUST NOT` 声称等于文件系统实际释放量。
     pub fn description(&self) -> String {
-        format!("扫描 {} 个文件 / {}\n原计划：删除 {} 项 · 移动 {} 项（含 Git 项目 {} 项）· 空目录复查 {} 项\n候选逻辑大小 {}\n实际：已永久删除 {} 项 / {}（不经回收站，不可由本软件恢复）\n已移动 {} 项 · 跳过 {} 项 · 错误 {} 项",
+        let selected = self.selected_file_actions.unwrap_or(SelectedFileActions {
+            delete: self.planned_delete,
+            move_count: self.planned_move,
+        });
+        format!("扫描 {} 个文件 / {}\n原计划：删除 {} 项 · 移动 {} 项（含 Git 项目 {} 项）· 空目录复查 {} 项\n当前勾选：删除 {} 项 · 移动 {} 项\n候选逻辑大小 {}\n实际：已永久删除 {} 项 / {}（不经回收站，不可由本软件恢复）\n已移动 {} 项 · 跳过 {} 项 · 错误 {} 项",
             self.scanned, bytes(self.scanned_bytes),
             self.planned_delete, self.planned_move, self.planned_git,
-            self.planned_empty, bytes(self.candidate_bytes), self.deleted,
+            self.planned_empty, selected.delete, selected.move_count,
+            bytes(self.candidate_bytes), self.deleted,
             bytes(self.permanent_bytes),
             self.moved, self.skipped, self.errors)
     }

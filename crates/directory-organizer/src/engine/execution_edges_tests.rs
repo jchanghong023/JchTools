@@ -101,6 +101,12 @@ fn legacy_task_recompute_keeps_git_tree_when_cancelled_move_blocks_collection() 
     let fixture = Fixture::new();
     let job = fixture.job(Config::default());
     job.db.set("status", &"ready").unwrap();
+    job.db.set("summary", &jchtools_file_core::model::Summary {
+        planned_move: 4,
+        planned_git: 1,
+        planned_empty: 1,
+        ..Default::default()
+    }).unwrap();
     let blocker = add(&job, ActionKind::Move, "Git项目集合/repo", Some("backup/repo"), DeleteMode::Keep);
     let project = add(&job, ActionKind::Move, "old/repo", Some("Git项目集合/repo"), DeleteMode::Keep);
     let inbound = add(&job, ActionKind::Move, "note.txt", Some("old/repo/note.txt"), DeleteMode::Keep);
@@ -116,5 +122,12 @@ fn legacy_task_recompute_keeps_git_tree_when_cancelled_move_blocks_collection() 
         assert!(!db.action(action.id).unwrap().selected, "{}", action.source);
     }
     assert!(db.action(unrelated.id).unwrap().selected);
+    let summary = db.summary().unwrap().description();
+    assert!(summary.contains("原计划：删除 0 项 · 移动 4 项"), "{summary}");
+    assert!(summary.contains("当前勾选：删除 0 项 · 移动 1 项"), "{summary}");
+
+    db.set_selected(unrelated.id, false).unwrap();
     assert_eq!(recompute_plan(&task_dir).unwrap(), 0);
+    let summary = db.summary().unwrap().description();
+    assert!(summary.contains("当前勾选：删除 0 项 · 移动 0 项"), "{summary}");
 }

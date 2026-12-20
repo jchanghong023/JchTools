@@ -4,7 +4,7 @@ use super::boundaries::{
     excluded_destination, inside_git_subtree, member_excluded, DestinationParents, GitBoundaries,
 };
 use super::names::{staged_files, DecodedFileName, Listing};
-use super::observe::{observe_archive, stops_extraction};
+use super::observe::{observe_archive, StopExtraction};
 use super::placement::{
     mapped_entry_rel, member_unique_target, merge_extracted, plan_directory_renames,
     plan_volume_renames, MergeOutcome,
@@ -101,70 +101,67 @@ impl SevenZip {
                 git_subtrees,
                 ..
             } = decoded;
-            *boundary_stage = "destination_plan";
-            let exclusions = rules::build_exclusions(&job.config.exclusions)?;
-            let mut git = GitBoundaries::default();
-            let mut parents = DestinationParents::default();
-            let base = archive.parent().context("压缩包缺少父目录")?;
-            // X-04：目录落盘名规划。压缩包目录的默认落盘名被普通文件、链接或 junction
-            // 占用时，为新目录选最小未占用序号（`目录 (1)`、`目录 (2)`），该目录及全部
-            // 后代成员整体映射到新目录；既有文件一律不动，与既有普通目录同名则合入。
-            // 规划必须在成员合入前完成：文件成员的父链与空目录条目共用这一映射。
-            let dir_renames = plan_directory_renames(
-                &job.context.control,
-                &stage.content,
-                base,
-                &mut parents.reserved_directories,
-            )?;
-            let volume_renames = plan_volume_renames(
-                job,
-                &stage.content,
-                base,
-                &dir_renames,
-                &decoded_names,
-                &exclusions,
-                &mut git,
-            )?;
-            // One archive is decoded once, including solid archives. Final placement is rename, never copy.
-            *boundary_stage = "member_output";
-            let mut merge = MergeContext {
-                base,
-                decoded_names,
-                dir_renames,
-                volume_renames,
-                exclusions,
-                git,
-                parents,
-                git_subtrees,
-                nested_members: BTreeMap::new(),
-                complete: true,
-                stage,
-            };
-            // 文件成员合入失败即短路：不再创建空目录（原立即执行闭包内的 ? 直接传出）。
-            let merge_result: Result<()> = (|| {
+            // 解码校验已经完成。目标规划、正式合入或已落盘嵌套包的登记中断都不是坏包；
+            // 不再发布后续成员、隔离或删除该源包，也不继续处理队列。
+            let publication: Result<bool> = (|| {
+                *boundary_stage = "destination_plan";
+                let exclusions = rules::build_exclusions(&job.config.exclusions)?;
+                let mut git = GitBoundaries::default();
+                let mut parents = DestinationParents::default();
+                let base = archive.parent().context("压缩包缺少父目录")?;
+                let dir_renames = plan_directory_renames(
+                    &job.context.control,
+                    &stage.content,
+                    base,
+                    &mut parents.reserved_directories,
+                )?;
+                let volume_renames = plan_volume_renames(
+                    job,
+                    &stage.content,
+                    base,
+                    &dir_renames,
+                    &decoded_names,
+                    &exclusions,
+                    &mut git,
+                )?;
+                *boundary_stage = "member_output";
+                let mut merge = MergeContext {
+                    base,
+                    decoded_names,
+                    dir_renames,
+                    volume_renames,
+                    exclusions,
+                    git,
+                    parents,
+                    git_subtrees,
+                    nested_members: BTreeMap::new(),
+                    complete: true,
+                    stage,
+                };
                 merge_file_members(job, &mut merge, archive_rel, &archive)?;
-                create_empty_directories(job, &mut merge, archive_rel)
-            })();
-            // 已发布集合跨越合入错误存活；取消/空间故障不启动后续嵌套包。
-            if !job.context.control.is_cancelled()
-                && !merge_result.as_ref().is_err_and(stops_extraction)
-            {
+                create_empty_directories(job, &mut merge, archive_rel)?;
+                job.context.control.check_cancelled()?;
                 *boundary_stage = "nested_queue";
-                if let Err(queue_error) =
-                    enqueue_nested_groups(job, merge.nested_members, depth + 1)
-                {
-                    return match merge_result {
-                        Ok(()) => Err(queue_error),
-                        Err(error) => {
-                            Err(error.context(format!("已发布嵌套包登记失败：{queue_error:#}")))
-                        }
-                    };
+                enqueue_nested_groups(job, merge.nested_members, depth + 1)
+                    .context("已落盘的嵌套包登记失败")?;
+                Ok(merge.complete)
+            })();
+            let complete = match publication {
+                Ok(complete) => complete,
+                Err(error) if job.context.control.is_cancelled() => return Err(error),
+                Err(error) => {
+                    let stop = error.context(StopExtraction(format!(
+                        "解压结果处理未完成（{archive_rel}）；已落盘的结果与源包原位保留，停止整次解压"
+                    )));
+                    job.summary.archives_failed += 1;
+                    // 失败项与任务终态分开记录；日志写入错误不能掩盖导致中止的原因。
+                    let _ = job.log("解压", archive_rel, "", "失败", &format!("{stop:#}"), 0);
+                    return Err(stop);
                 }
-            }
-            merge_result?;
+            };
             // X-05：只有整包解码与校验成功、全部成员（含空目录）完整落盘后，才永久删除
             // 原包及其实际分卷；失败、部分解开或取消都不启动删除，也不删除仅同主干的文件。
-            if merge.complete {
+            if complete {
                 *boundary_stage = "source_delete";
                 delete_successful_source(job, archive_rel, &volumes)?;
             }
@@ -172,12 +169,12 @@ impl SevenZip {
             // 并移入「解压失败」（X-06），不得在解压层无条件先记一次成功。
             tracing::debug!(
                 event = "archive_extract_result",
-                complete = merge.complete,
+                complete,
                 volume_count = volumes.len(),
                 decoded_bytes = decoded,
                 "归档解压结果"
             );
-            Ok(merge.complete)
+            Ok(complete)
         })
     }
 
@@ -564,7 +561,7 @@ fn merge_file_members(
 }
 
 /// 空目录创建：文件成员全部合入后，为暂存树中的目录条目补建落盘目录。
-/// 任一目录出错即上抛；已落盘的成员与已创建的目录保留，原包按未完全解开处置。
+/// 任一目录出错即停止合入；已落盘的成员、已创建的目录与原包原位保留。
 fn create_empty_directories(
     job: &mut Job,
     merge: &mut MergeContext<'_>,

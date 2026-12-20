@@ -62,6 +62,7 @@ fn settings_save_load_round_trips_and_merges_received_progress() {
         repository: "https://example.invalid/repo.git".into(),
         paused: true,
         received,
+        ..Settings::default()
     };
     settings.save(&path).unwrap();
     // 临时文件已原子落盘，目录里只应留下目标与后续锁文件之外的持久文件。
@@ -75,11 +76,11 @@ fn settings_save_load_round_trips_and_merges_received_progress() {
     let mut disk = Settings::load(&path).unwrap();
     disk.received
         .insert("other-key".to_string(), "oid-2".to_string());
+    disk.pending.insert("repo-key".into(), "pending-oid".into());
     disk.save(&path).unwrap();
     let edit = Settings {
         repository: "https://example.invalid/other.git".into(),
-        paused: false,
-        received: BTreeMap::new(),
+        ..Settings::default()
     };
     edit.save_configuration(&path).unwrap();
     let merged = Settings::load(&path).unwrap();
@@ -92,6 +93,10 @@ fn settings_save_load_round_trips_and_merges_received_progress() {
     assert_eq!(
         merged.received.get("other-key").map(String::as_str),
         Some("oid-2")
+    );
+    assert_eq!(
+        merged.pending.get("repo-key").map(String::as_str),
+        Some("pending-oid")
     );
     assert!(path.with_extension("lock").exists());
 }
@@ -107,8 +112,7 @@ fn settings_repairs_unparseable_disk_config_on_explicit_save() {
         .contains("剪贴板配置无效"));
     let settings = Settings {
         repository: "https://example.invalid/fixed.git".into(),
-        paused: false,
-        received: BTreeMap::new(),
+        ..Settings::default()
     };
     settings.save_configuration(&path).unwrap();
     assert_eq!(
