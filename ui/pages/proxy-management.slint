@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, CardContent, Dot, AppButton, Field } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, Dot, AppButton, Field, Ico } from "../widgets.slint";
 
 component ProxyValue inherits Label {
     min-width: 0px;
@@ -51,6 +51,7 @@ export component ProxyManagementPage inherits ScrollView {
     in property <bool> proxy-git-system-available;
     in property <bool> proxy-sync-available;
     in property <bool> proxy-sync-confirm-available;
+    in property <bool> proxy-has-issues;
     in property <string> proxy-conclusion;
     in property <string> proxy-error;
     in property <string> proxy-system-state;
@@ -98,6 +99,12 @@ export component ProxyManagementPage inherits ScrollView {
     callback proxy-test-cancel();
 
     private property <length> page-width: root.visible-width - Design.space-md;
+    // 0 其他/刷新，1 环境变量同步，2 Git 代理，3 仓库诊断；错误就近归属到最近一次操作。
+    private property <int> action-target: 0;
+    private property <bool> error-env: root.proxy-error != "" && root.action-target == 1;
+    private property <bool> error-git: root.proxy-error != "" && root.action-target == 2;
+    private property <bool> error-repo: root.proxy-error != "" && root.action-target == 3;
+    private property <bool> error-other: root.proxy-error != "" && root.action-target == 0;
     content-width: root.visible-width;
     VerticalLayout {
         width: min(root.page-width, 900px);
@@ -111,6 +118,8 @@ export component ProxyManagementPage inherits ScrollView {
             Dot {
                 tone: root.proxy-pending ? Design.warning
                     : root.proxy-error != "" ? Design.danger
+                    : !root.proxy-sync-available ? Design.muted-2
+                    : root.proxy-has-issues ? Design.warning
                     : Design.success;
             }
             ProxyValue {
@@ -121,14 +130,8 @@ export component ProxyManagementPage inherits ScrollView {
             AppButton {
                 text: "刷新";
                 enabled: root.confirm-kind == 0 && !root.update-handoff && !root.proxy-pending;
-                clicked => { root.proxy-refresh(); }
+                clicked => { root.action-target = 0; root.proxy-refresh(); }
             }
-        }
-        if root.proxy-error != "": Label {
-            text: root.proxy-error;
-            color: Design.danger-ink;
-            wrap: char-wrap;
-            vertical-stretch: 0;
         }
         Surface {
             vertical-stretch: 0;
@@ -185,38 +188,12 @@ export component ProxyManagementPage inherits ScrollView {
                     AppButton {
                         text: "同步系统代理到环境变量";
                         enabled: root.confirm-kind == 0 && !root.update-handoff && root.proxy-sync-available && !root.proxy-pending;
-                        clicked => { root.proxy-sync-open(); }
+                        clicked => { root.action-target = 1; root.proxy-sync-open(); }
                     }
                 }
-                if root.proxy-sync-confirm-text != "": VerticalLayout { spacing: Design.space-sm; vertical-stretch: 0;
-                    Rectangle { height: 1px; background: Design.line-soft; }
-                    sync-detail := ScrollView {
-                        height: min(120px, sync-text.preferred-height);
-                        content-width: self.visible-width;
-                        content-height: sync-text.height;
-
-                        sync-text := Muted {
-                            x: 0px;
-                            y: 0px;
-                            width: sync-detail.visible-width - Design.space-sm;
-                            height: self.preferred-height;
-                            text: root.proxy-sync-confirm-text;
-                            wrap: char-wrap;
-                        }
-                    }
-                    HorizontalLayout { spacing: Design.space-sm; alignment: start; vertical-stretch: 0;
-                        if root.proxy-sync-confirm-available: AppButton {
-                            text: "确认同步";
-                            primary: true;
-                            enabled: root.confirm-kind == 0 && !root.update-handoff && !root.proxy-pending;
-                            clicked => { root.proxy-sync-confirm(); }
-                        }
-                        AppButton {
-                            text: root.proxy-sync-confirm-available ? "取消" : "关闭";
-                            enabled: root.confirm-kind == 0 && !root.update-handoff;
-                            clicked => { root.proxy-sync-cancel(); }
-                        }
-                    }
+                if root.error-env: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
+                    Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
+                    Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                 }
                 Muted { text: "只写用户级环境变量；新开的终端才会生效，已打开的窗口不变。"; vertical-stretch: 0; }
             }
@@ -235,17 +212,21 @@ export component ProxyManagementPage inherits ScrollView {
                         horizontal-stretch: 1;
                     }
                 }
+                if root.error-git: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
+                    Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
+                    Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                }
                 Muted { text: "全局生效值：" + root.proxy-git-http-effective; wrap: char-wrap; vertical-stretch: 0; }
                 HorizontalLayout { spacing: Design.space-sm; alignment: start; vertical-stretch: 0;
                     AppButton {
                         text: "保存 Git 代理";
                         enabled: root.confirm-kind == 0 && !root.update-handoff && root.proxy-git-found && !root.proxy-pending;
-                        clicked => { root.proxy-git-save(); }
+                        clicked => { root.action-target = 2; root.proxy-git-save(); }
                     }
                     AppButton {
                         text: "设为系统代理";
                         enabled: root.confirm-kind == 0 && !root.update-handoff && root.proxy-git-system-available && !root.proxy-pending;
-                        clicked => { root.proxy-git-apply-system(); }
+                        clicked => { root.action-target = 2; root.proxy-git-apply-system(); }
                     }
                 }
                 if root.proxy-git-note != "": Muted {
@@ -270,8 +251,12 @@ export component ProxyManagementPage inherits ScrollView {
                     AppButton {
                         text: "查看仓库";
                         enabled: root.confirm-kind == 0 && !root.update-handoff && root.proxy-git-found && !root.proxy-pending;
-                        clicked => { root.proxy-repo-check(); }
+                        clicked => { root.action-target = 3; root.proxy-repo-check(); }
                     }
+                }
+                if root.error-repo: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
+                    Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
+                    Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                 }
                 if root.proxy-repo-result != "": Label {
                     text: root.proxy-repo-result;
@@ -294,12 +279,12 @@ export component ProxyManagementPage inherits ScrollView {
                         text: "开始测试";
                         primary: true;
                         enabled: root.confirm-kind == 0 && !root.update-handoff && !root.proxy-testing;
-                        clicked => { root.proxy-test-start(); }
+                        clicked => { root.action-target = 0; root.proxy-test-start(); }
                     }
                     AppButton {
                         text: "取消测试";
                         enabled: root.confirm-kind == 0 && !root.update-handoff && root.proxy-testing;
-                        clicked => { root.proxy-test-cancel(); }
+                        clicked => { root.action-target = 0; root.proxy-test-cancel(); }
                     }
                 }
                 LatencyRow { site: "站点"; system: "系统代理路径"; cli: "命令行路径"; heading: true; }
@@ -310,5 +295,80 @@ export component ProxyManagementPage inherits ScrollView {
             }
         }
         Muted { text: "按 curl/Git 的小写环境变量口径检查；只看 http/https 代理，PAC/WPAD 不支持。"; vertical-stretch: 0; }
+    }
+    if root.error-other: error-banner := Rectangle {
+        x: (root.page-width - self.width) / 2;
+        y: Design.space-xs - root.content-y;
+        width: min(root.page-width, 900px);
+        height: error-banner-row.preferred-height + 2 * Design.space-sm;
+        background: Design.danger-bg;
+        border-radius: Design.control-radius;
+        border-width: 1px;
+        border-color: Design.danger-line;
+        drop-shadow-color: Design.shadow-pop;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 2px;
+        error-banner-row := HorizontalLayout {
+            x: Design.space-sm;
+            y: Design.space-sm;
+            width: parent.width - 2 * Design.space-sm;
+            height: self.preferred-height;
+            spacing: Design.space-sm;
+            cross-axis-alignment: start;
+            Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
+            Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+        }
+    }
+    if root.proxy-sync-confirm-text != "": confirm-panel := Rectangle {
+        x: (root.page-width - self.width) / 2;
+        y: root.visible-height - self.height - Design.space-md - root.content-y;
+        width: min(root.page-width, 900px);
+        height: confirm-body.preferred-height + 2 * Design.space-md;
+        background: Design.info-bg;
+        border-radius: Design.panel-radius;
+        border-width: 1px;
+        border-color: Design.info-line;
+        drop-shadow-color: Design.shadow-pop;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 4px;
+
+        confirm-body := VerticalLayout {
+            x: Design.space-md;
+            y: Design.space-md;
+            width: parent.width - 2 * Design.space-md;
+            height: self.preferred-height;
+            spacing: Design.space-sm;
+            HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
+                Ico { kind: 1; tint: Design.accent; width: 16px; height: 16px; }
+                Label { text: "同步确认"; font-weight: 600; }
+            }
+            sync-detail := ScrollView {
+                height: min(120px, sync-text.preferred-height);
+                content-width: self.visible-width;
+                content-height: sync-text.height;
+
+                sync-text := Label {
+                    x: 0px;
+                    y: 0px;
+                    width: sync-detail.visible-width - Design.space-sm;
+                    height: self.preferred-height;
+                    text: root.proxy-sync-confirm-text;
+                    wrap: char-wrap;
+                }
+            }
+            HorizontalLayout { spacing: Design.space-sm; alignment: start; vertical-stretch: 0;
+                if root.proxy-sync-confirm-available: AppButton {
+                    text: "确认同步";
+                    primary: true;
+                    enabled: root.confirm-kind == 0 && !root.update-handoff && !root.proxy-pending;
+                    clicked => { root.action-target = 1; root.proxy-sync-confirm(); }
+                }
+                AppButton {
+                    text: root.proxy-sync-confirm-available ? "取消" : "关闭";
+                    enabled: root.confirm-kind == 0 && !root.update-handoff;
+                    clicked => { root.proxy-sync-cancel(); }
+                }
+            }
+        }
     }
 }

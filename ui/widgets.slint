@@ -318,11 +318,26 @@ export component Tab inherits Rectangle {
     }
 }
 
+// 深色主题下为滚动内容留白区补充位置标记，不接管原生滚动操作。
+export component ScrollMark inherits Rectangle {
+    in property <length> view-width;
+    in property <length> view-height;
+    in property <length> total;
+    in property <length> offset;
+    visible: Design.dark && root.total > root.view-height;
+    width: 4px;
+    height: min(root.view-height, max(24px, root.view-height / max(1px, root.total) * root.view-height));
+    x: root.view-width - 6px;
+    y: -root.offset - root.offset / max(1px, root.total - root.view-height) * (root.view-height - self.height);
+    border-radius: 2px;
+    background: Design.muted-2;
+}
+
 // 进度条：已知总量用品牌蓝填充，未知总量（扫描/哈希）用往返扫动的光带
 export component ProgressBar inherits Rectangle {
     in property <float> progress: -1;
     height: 4px; border-radius: 2px;
-    background: Design.sunken;
+    background: Design.line-strong;
     clip: true;
     accessible-role: progress-indicator;
     accessible-label: root.progress >= 0 ? ("进度 " + round(root.progress * 100) + "%") : "正在处理，总量未知";
@@ -433,7 +448,13 @@ export component AppButton inherits Rectangle {
     fs := ActionFocus { enabled: root.enabled; activated => { root.clicked(); } }
     border-width: root.enabled && fs.has-focus ? 2px : (root.primary || root.subtle ? 0px : 1px);
     border-color: !root.enabled ? Design.line : fs.has-focus
-        ? (root.primary ? Design.on-accent : Design.accent-ink) : Design.control-line;
+        ? (root.primary ? Design.ink : Design.accent-ink) : Design.control-line;
+    if root.enabled && root.primary && fs.has-focus: Rectangle {
+        x: 2px; y: 2px;
+        width: root.width - 4px; height: root.height - 4px;
+        border-radius: Design.control-radius - 2px;
+        border-width: 1px; border-color: Design.on-accent;
+    }
     if root.enabled && !root.primary && !root.subtle && !fs.has-focus && !touch.pressed: Rectangle {
         x: Design.control-radius; y: root.height - 1px;
         width: root.width - 2 * Design.control-radius; height: 1px;

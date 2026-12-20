@@ -124,6 +124,44 @@ fn directory_reply_needs_current_generation_path_tool_and_idle_workflow() {
 }
 
 #[test]
+fn invalid_organizer_rules_replace_ready_status_until_corrected() {
+    let (pump, ui) = fixture();
+    let mut state = pump.state.borrow_mut();
+    state.tool = Tool::Organizer;
+    state
+        .invalid_rule_inputs
+        .insert("hash_workers".into(), "abc".into());
+    *ui.directory.borrow_mut() = "资料目录".into();
+    invalidate(&ui, &state);
+    assert!(
+        ui.get_status().starts_with("规则需修正"),
+        "{}",
+        ui.get_status()
+    );
+    assert!(ui.get_status().contains("哈希并行线程"));
+    assert!(!ui.get_status().contains("随时可以开始"));
+    assert!(!*ui.ready.borrow());
+    assert!(effects(&ui).is_empty(), "规则非法时不得发起目录就绪检查");
+    state.invalid_rule_inputs.clear();
+    invalidate(&ui, &state);
+    let generation = state.idle_directory_generation.get();
+    state
+        .idle_directory_sender
+        .send(IdleDirectoryMessage {
+            request: IdleDirectoryRequest {
+                generation,
+                directory: "资料目录".into(),
+                tool: Tool::Organizer,
+            },
+            exists: true,
+        })
+        .unwrap();
+    apply_idle_directory_messages(&ui, &state);
+    assert!(ui.get_status().contains("分析」只读"));
+    assert!(!ui.get_status().contains("规则需修正"));
+}
+
+#[test]
 fn existing_organizer_plan_rechecks_readiness_instead_of_clearing_it() {
     let (pump, ui) = fixture();
     let mut state = pump.state.borrow_mut();

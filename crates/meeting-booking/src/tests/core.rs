@@ -49,11 +49,8 @@ fn form_prepare_normalizes() -> Result<()> {
 #[test]
 fn form_prepare_rejects() -> Result<()> {
     let cases: Vec<(Box<dyn Fn(&mut Form)>, &str)> = vec![
-        (
-            Box::new(|f| f.keyword = "  ".into()),
-            "请填写会议地点和最少人数",
-        ),
-        (Box::new(|f| f.capacity = 0), "请填写会议地点和最少人数"),
+        (Box::new(|f| f.keyword = "  ".into()), "请填写会议地点"),
+        (Box::new(|f| f.capacity = 0), "最少人数须为正整数"),
         (Box::new(|f| f.interval = 0), "轮询间隔须为正整数"),
         (
             Box::new(|f| f.selection = Some(std::collections::BTreeSet::new())),
@@ -290,8 +287,12 @@ fn login_and_query_validation_without_network() -> Result<()> {
         Ok(_) => panic!("expected error"),
         Err(e) => e,
     };
-    assert!(e.contains("请输入会议地点和最少人数"), "{e}");
-    assert!(crate::query("U8", 0, "epoch", &|| false).is_err());
+    assert!(e.contains("请填写会议地点"), "{e}");
+    let e = match crate::query("U8", 0, "epoch", &|| false) {
+        Ok(_) => panic!("expected error"),
+        Err(e) => e,
+    };
+    assert!(e.contains("最少人数须为正整数"), "{e}");
     let e = match crate::query("U8", 10, "missing-epoch", &|| false) {
         Ok(_) => panic!("expected error"),
         Err(e) => e,

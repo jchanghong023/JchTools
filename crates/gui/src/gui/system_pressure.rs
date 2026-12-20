@@ -6,10 +6,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Weak,
+        Arc, Mutex, Weak,
     },
 };
-
 
 struct Observation {
     _visible: Arc<()>,
@@ -87,6 +86,7 @@ pub(super) struct PressureObserver {
 #[derive(Default)]
 struct ActionState {
     revision: AtomicU64,
+    command_error: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -224,6 +224,10 @@ impl ActionState {
         }
         view.set_error(String::new());
         view.set_pending(true);
+        *self
+            .command_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.revision.fetch_add(1, Ordering::Relaxed);
         Some(view.path().is_empty())
     }
@@ -242,7 +246,20 @@ impl ActionState {
                 view.set_path(path);
             }
         }
-        apply_status(view, result);
+        if let Err(error) = result {
+            let text = format!("{}：{}", view.path(), error);
+            *self
+                .command_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text.clone());
+            view.set_error(text);
+        } else {
+            *self
+                .command_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            apply_status(view, result, None);
+        }
     }
 
     fn apply(&self, view: &impl PressureView, visible: &Weak<()>, sample: &Sample) {
@@ -253,13 +270,26 @@ impl ActionState {
             view.set_path(path);
         }
         if !view.pending() && self.revision.load(Ordering::Relaxed) == sample.revision {
-            apply_status(view, &sample.result);
+            let error = self
+                .command_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            apply_status(view, &sample.result, error.as_deref());
         }
     }
 }
 
-fn apply_status(view: &impl PressureView, result: &Result<Snapshot, String>) {
-    let path = view.path();
+fn apply_status(
+    view: &impl PressureView,
+    result: &Result<Snapshot, String>,
+    command_error: Option<&str>,
+) {
+    let feedback = |current: Option<&str>| match (command_error, current) {
+        (Some(previous), Some(reason)) => format!("{previous}\n当前状态：{reason}"),
+        (Some(previous), None) => previous.to_owned(),
+        (None, Some(reason)) => format!("{}：{reason}", view.path()),
+        (None, None) => String::new(),
+    };
     match result {
         Ok(snapshot) => {
             let status = match (snapshot.running, snapshot.error.is_some()) {
@@ -271,13 +301,10 @@ fn apply_status(view: &impl PressureView, result: &Result<Snapshot, String>) {
             view.show(
                 Some(snapshot.running),
                 status,
-                snapshot
-                    .error
-                    .as_deref()
-                    .map_or_else(String::new, |error| format!("{path}：{error}")),
+                feedback(snapshot.error.as_deref()),
             );
         }
-        Err(error) => view.show(None, "无法确认实际运行状态", format!("{path}：{error}")),
+        Err(error) => view.show(None, "无法确认实际运行状态", feedback(Some(error))),
     }
 }
 
@@ -451,30 +478,30 @@ mod tests {
     }
 
     #[test]
-    fn fresh_health_observation_replaces_failed_command_without_another_action() {
+    fn failed_command_keeps_error_while_actual_status_remains_live() {
         let view = model();
         view.set_active_page(PageKey::SystemPressure);
         let state = ActionState::default();
         let active = Arc::new(());
         let visible = Arc::downgrade(&active);
-        view.set_system_pressure_running(true);
+        view.set_system_pressure_running(false);
+        view.set_system_pressure_status("未运行 · 记录已停止".into());
 
         assert_eq!(state.begin(&view), Some(true));
         state.finish(
             &view,
             Some(Path::new("pressure.csv")),
-            &Err("不能停止".into()),
+            &Err("退出通信失败".into()),
         );
-        assert!(
-            view.get_system_pressure_running(),
-            "未知状态下保持最近确认的启停状态"
-        );
+        assert!(!view.pending());
+        assert!(!view.get_system_pressure_running());
         assert_eq!(
             feedback(&view),
             (
-                "无法确认实际运行状态".into(),
-                "pressure.csv：不能停止".into()
-            )
+                "未运行 · 记录已停止".into(),
+                "pressure.csv：退出通信失败".into()
+            ),
+            "命令失败只保留错误文案，实际状态不被改写"
         );
 
         let observe = |result| {
@@ -489,28 +516,51 @@ mod tests {
             )
         };
         observe(snapshot(true, None));
-        assert_eq!(
-            feedback(&view),
-            ("正在记录 · 独立后台运行中".into(), String::new())
-        );
-        observe(snapshot(true, Some("文件占用")));
+        assert!(view.get_system_pressure_running(), "实际已启动时按钮可停止");
         assert_eq!(
             feedback(&view),
             (
-                "记录异常 · 独立后台仍在运行".into(),
-                "pressure.csv：文件占用".into()
-            )
+                "正在记录 · 独立后台运行中".into(),
+                "pressure.csv：退出通信失败".into()
+            ),
+            "后续观察更新实际状态但保留命令错误"
         );
-        observe(snapshot(false, Some("异常退出")));
+        observe(snapshot(false, Some("文件占用")));
         assert!(!view.get_system_pressure_running());
         assert_eq!(
             feedback(&view),
             (
                 "记录已停止 · 请查看错误".into(),
-                "pressure.csv：异常退出".into()
+                "pressure.csv：退出通信失败\n当前状态：文件占用".into()
             )
         );
 
+        assert_eq!(
+            state.begin(&view),
+            Some(false),
+            "已知输出路径，无需重新获取"
+        );
+        assert!(view.pending());
+        assert_eq!(
+            view.get_system_pressure_error().as_str(),
+            "",
+            "下一次操作清除上次命令错误"
+        );
+        state.finish(&view, None, &snapshot(false, None));
+        assert_eq!(
+            feedback(&view),
+            ("未运行 · 记录已停止".into(), String::new())
+        );
+        observe(snapshot(true, Some("异常退出")));
+        assert!(view.get_system_pressure_running());
+        assert_eq!(
+            feedback(&view),
+            (
+                "记录异常 · 独立后台仍在运行".into(),
+                "pressure.csv：异常退出".into()
+            ),
+            "命令成功后观察到的实际错误正常显示"
+        );
         observe(snapshot(false, None));
         assert_eq!(
             feedback(&view),
@@ -566,7 +616,11 @@ mod tests {
         let observer = PressureObserver::default();
         let runtime = MemoryRuntime::default();
         let set_visible = |visible, path, sample| {
-            view.set_active_page(if visible { PageKey::SystemPressure } else { PageKey::Organizer });
+            view.set_active_page(if visible {
+                PageKey::SystemPressure
+            } else {
+                PageKey::Organizer
+            });
             observer
                 .update_visibility(&view, visible, &runtime, Source { path, sample }, |_| false);
         };

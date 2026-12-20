@@ -417,9 +417,11 @@ fn configure_account<'a>(
     read_snapshot: impl FnOnce() -> mb::Result<Snapshot>,
 ) -> (mb::Result<Snapshot>, Option<&'static str>) {
     let result = configure(entered).and_then(|()| read_snapshot());
-    let notice = result
-        .is_ok()
-        .then_some(if entered.is_some() { "已保存" } else { "已清除" });
+    let notice = result.is_ok().then_some(if entered.is_some() {
+        "已保存"
+    } else {
+        "已清除"
+    });
     (result, notice)
 }
 
@@ -428,11 +430,7 @@ enum CredentialWork {
     Configure { clear: bool },
 }
 
-fn prepare_credentials(
-    v: &Meeting<'_>,
-    rev: &Revisions,
-    action: &str,
-) -> Option<CredentialWork> {
+fn prepare_credentials(v: &Meeting<'_>, rev: &Revisions, action: &str) -> Option<CredentialWork> {
     let serial = rev.login.fetch_add(1, Ordering::Relaxed) + 1;
     v.set_feedback("".into());
     v.set_testing(false);
@@ -574,13 +572,41 @@ fn change_page(v: &Meeting<'_>, rev: &Revisions, screen: PageKey) -> PollMode {
     }
 }
 
-fn prepare_search(v: &Meeting<'_>, rev: &Revisions, filter_changed: bool) -> Option<u64> {
+fn search_error(v: &Meeting<'_>) -> Option<&'static str> {
+    if v.get_location().trim().is_empty() {
+        Some("请填写会议地点")
+    } else if v
+        .get_people()
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .is_none_or(|capacity| capacity == 0)
+    {
+        Some("最少人数须为正整数")
+    } else {
+        None
+    }
+}
+
+fn prepare_search(
+    v: &Meeting<'_>,
+    rev: &Revisions,
+    filter_changed: bool,
+    report_invalid: bool,
+) -> Option<u64> {
     let version = rev.search.fetch_add(1, Ordering::Relaxed) + 1;
     if filter_changed {
         rows(v, Vec::new());
     }
     v.set_error("".into());
     let specific = v.get_specific();
+    if let Some(error) = search_error(v) {
+        v.set_querying(false);
+        if report_invalid {
+            v.set_error(error.into());
+        }
+        return None;
+    }
     v.set_querying(specific);
     specific.then_some(version)
 }
@@ -655,8 +681,11 @@ impl Job {
     }
 
     fn foreground(&self, rev: &Arc<Revisions>) -> Option<Foreground> {
-        matches!(self, Self::Search(..) | Self::TestLogin(..) | Self::Configure(..))
-            .then(|| Foreground::new(rev))
+        matches!(
+            self,
+            Self::Search(..) | Self::TestLogin(..) | Self::Configure(..)
+        )
+        .then(|| Foreground::new(rev))
     }
 
     fn run(self, rev: &Revisions, backend: &impl BookingBackend) -> Completion {
@@ -669,7 +698,8 @@ impl Job {
                 Completion::Search(version, input.selected, result)
             }
             Self::TestLogin(serial, user, password) => {
-                let result = backend.test_login(&user, &password, &|| !rev.login_is_current(serial));
+                let result =
+                    backend.test_login(&user, &password, &|| !rev.login_is_current(serial));
                 Completion::TestLogin(serial, result)
             }
             Self::Configure(entered) => {
@@ -741,7 +771,9 @@ fn route_action(
     if action == "page" {
         let mode = change_page(v, rev, screen);
         return Some(Effect::Page {
-            first: (mode != PollMode::None).then(|| Job::poll(v, rev)).flatten(),
+            first: (mode != PollMode::None)
+                .then(|| Job::poll(v, rev))
+                .flatten(),
             repeat: mode == PollMode::Repeat,
         });
     }
@@ -756,7 +788,12 @@ fn route_action(
     }
     let booking = match action {
         "filter" | "query" => {
-            return Some(Effect::Search(prepare_search(v, rev, action == "filter")));
+            return Some(Effect::Search(prepare_search(
+                v,
+                rev,
+                action == "filter",
+                action == "query",
+            )));
         }
         "new" => {
             new_draft(v, rev, tomorrow);
@@ -1114,7 +1151,9 @@ mod tests {
         backend.0.borrow_mut().0 = "新账号".into();
         ui.set_active_page(PageKey::Settings);
         observer.action(&ui, "page", || false, |_| panic!("旧读取尚未结束"));
-        let retry = old.apply(&view, rev, ui.get_active_page(), tomorrow).unwrap();
+        let retry = old
+            .apply(&view, rev, ui.get_active_page(), tomorrow)
+            .unwrap();
         assert!(!view.get_loaded(), "导航后不能显示旧请求的结果");
         let _ = retry
             .run(rev, &backend)
@@ -1143,10 +1182,12 @@ mod tests {
         let rev = &observer.rev;
         let backend = Offline::with_account("甲");
         ui.set_active_page(PageKey::Meeting);
-        let _ = Job::poll(&view, rev)
-            .unwrap()
-            .run(rev, &backend)
-            .apply(&view, rev, PageKey::Meeting, tomorrow);
+        let _ = Job::poll(&view, rev).unwrap().run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Meeting,
+            tomorrow,
+        );
         view.set_specific(true);
         view.set_location(" 主楼 ".into());
         view.set_people("12".into());
@@ -1166,9 +1207,7 @@ mod tests {
         change_selection(&view, 1, true);
 
         let version = search_version(&view, rev, "query");
-        let refresh = Job::search(&view, rev, version)
-            .unwrap()
-            .run(rev, &backend);
+        let refresh = Job::search(&view, rev, version).unwrap().run(rev, &backend);
         let _ = refresh.apply(&view, rev, PageKey::Meeting, tomorrow);
         assert_eq!(
             choices(view.get_rooms().iter()),
@@ -1176,9 +1215,7 @@ mod tests {
         );
 
         let version = search_version(&view, rev, "query");
-        let stale = Job::search(&view, rev, version)
-            .unwrap()
-            .run(rev, &backend);
+        let stale = Job::search(&view, rev, version).unwrap().run(rev, &backend);
         observer.action(&ui, "new", || false, |_| panic!("新草稿不提交任务"));
         let _ = stale.apply(&view, rev, PageKey::Meeting, tomorrow);
         assert!(view.get_fresh() && !view.get_querying());
@@ -1201,9 +1238,12 @@ mod tests {
         let rev = observer.rev.as_ref();
         let backend = Offline::with_account("旧账号");
         ui.set_active_page(PageKey::Settings);
-        let _ = submitted(&ui, &observer, "page")
-            .run(rev, &backend)
-            .apply(&view, rev, PageKey::Settings, tomorrow);
+        let _ = submitted(&ui, &observer, "page").run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Settings,
+            tomorrow,
+        );
         view.set_account("甲".into());
         view.set_password("示例密钥".into());
         let test = submitted(&ui, &observer, "test").run(rev, &backend);
@@ -1212,22 +1252,30 @@ mod tests {
         let _ = test.apply(&view, rev, PageKey::Settings, tomorrow);
         assert!(!view.get_testing() && view.get_feedback().is_empty());
 
-        let _ = submitted(&ui, &observer, "test")
-            .run(rev, &backend)
-            .apply(&view, rev, PageKey::Settings, tomorrow);
+        let _ = submitted(&ui, &observer, "test").run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Settings,
+            tomorrow,
+        );
         assert_eq!(view.get_feedback().as_str(), "凭据不正确");
         view.set_password("示例密钥".into());
         let save = submitted(&ui, &observer, "save");
         assert!(Job::poll(&view, rev).is_none(), "保存时不能读旧凭据");
-        let _ = save.run(rev, &backend).apply(&view, rev, PageKey::Settings, tomorrow);
+        let _ = save
+            .run(rev, &backend)
+            .apply(&view, rev, PageKey::Settings, tomorrow);
         assert_eq!(view.get_saved().as_str(), "甲");
         assert_eq!(view.get_feedback().as_str(), "已保存");
         assert!(view.get_password().is_empty() && !view.get_saving());
 
         view.set_password("草稿密码".into());
-        let _ = submitted(&ui, &observer, "clear")
-            .run(rev, &backend)
-            .apply(&view, rev, PageKey::Settings, tomorrow);
+        let _ = submitted(&ui, &observer, "clear").run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Settings,
+            tomorrow,
+        );
         assert!(view.get_saved().is_empty() && view.get_password().is_empty());
         assert_eq!(view.get_feedback().as_str(), "已清除");
     }
@@ -1240,42 +1288,64 @@ mod tests {
         let rev = observer.rev.as_ref();
         let backend = Offline::with_account("甲");
         ui.set_active_page(PageKey::Meeting);
-        let _ = Job::poll(&view, rev)
-            .unwrap()
-            .run(rev, &backend)
-            .apply(&view, rev, PageKey::Meeting, tomorrow);
+        let _ = Job::poll(&view, rev).unwrap().run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Meeting,
+            tomorrow,
+        );
         view.set_people("8".into());
         view.set_interval("3".into());
         view.set_topic("评审".into());
         ui.set_confirm_kind(1);
-        observer.action(&ui, "start", || false, |_| panic!("确认框打开时不能启动预约"));
+        observer.action(
+            &ui,
+            "start",
+            || false,
+            |_| panic!("确认框打开时不能启动预约"),
+        );
         assert!(!view.get_pending());
         assert_eq!(view.get_topic().as_str(), "评审");
 
         ui.set_confirm_kind(0);
         let start = submitted(&ui, &observer, "start");
         view.set_topic("未提交的编辑".into());
-        observer.action(&ui, "erase", || false, |_| panic!("启动未完成时不得清空历史"));
-        let _ = start.run(rev, &backend).apply(&view, rev, PageKey::Meeting, tomorrow);
+        observer.action(
+            &ui,
+            "erase",
+            || false,
+            |_| panic!("启动未完成时不得清空历史"),
+        );
+        let _ = start
+            .run(rev, &backend)
+            .apply(&view, rev, PageKey::Meeting, tomorrow);
         assert!(view.get_active() && !view.get_pending());
         assert_eq!(view.get_topic().as_str(), "评审");
         assert_eq!(view.get_logs().as_str(), "已启动");
 
         let obsolete = submitted(&ui, &observer, "erase");
         backend.0.borrow_mut().2.id = "replacement".into();
-        let _ = obsolete.run(rev, &backend).apply(&view, rev, PageKey::Meeting, tomorrow);
+        let _ = obsolete
+            .run(rev, &backend)
+            .apply(&view, rev, PageKey::Meeting, tomorrow);
         assert_eq!(view.get_task_id().as_str(), "replacement");
         assert_eq!(view.get_logs().as_str(), "已启动");
         assert_eq!(view.get_error().as_str(), "任务已切换");
 
-        let _ = submitted(&ui, &observer, "stop")
-            .run(rev, &backend)
-            .apply(&view, rev, PageKey::Meeting, tomorrow);
+        let _ = submitted(&ui, &observer, "stop").run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Meeting,
+            tomorrow,
+        );
         assert!(!view.get_active() && !view.get_pending());
         assert_eq!(view.get_logs().as_str(), "已启动");
-        let _ = submitted(&ui, &observer, "erase")
-            .run(rev, &backend)
-            .apply(&view, rev, PageKey::Meeting, tomorrow);
+        let _ = submitted(&ui, &observer, "erase").run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Meeting,
+            tomorrow,
+        );
         assert!(view.get_logs().is_empty() && view.get_error().is_empty());
     }
 
@@ -1379,7 +1449,7 @@ mod tests {
         view.set_location("  主楼 ".into());
         view.set_people(" 12 ".into());
         view.set_epoch("e".into());
-        let first = prepare_search(&view, &rev, false).unwrap();
+        let first = prepare_search(&view, &rev, false, false).unwrap();
         finish_search(
             &view,
             &rev,
@@ -1401,7 +1471,7 @@ mod tests {
         );
         assert_eq!(request.selected, BTreeSet::from(["B".into()]));
 
-        let latest = prepare_search(&view, &rev, true).unwrap();
+        let latest = prepare_search(&view, &rev, true, false).unwrap();
         assert_eq!(view.get_rooms().row_count(), 0);
         finish_search(
             &view,
@@ -1430,7 +1500,82 @@ mod tests {
         assert!(view.get_error().is_empty() && view.get_topic().is_empty());
         assert_eq!(view.get_date().as_str(), "2028-06-12");
         assert_eq!(view.get_location().as_str(), "  主楼 ");
-        assert!(prepare_search(&view, &rev, false).is_none());
+        assert!(prepare_search(&view, &rev, false, false).is_none());
+    }
+
+    #[test]
+    fn invalid_room_conditions_wait_for_valid_input_before_querying() {
+        let ui = model();
+        let view = ui.global::<Meeting<'_>>();
+        let observer = Observer::default();
+        let rev = &observer.rev;
+        ui.set_active_page(PageKey::Meeting);
+        view.set_specific(true);
+        view.set_location("  ".into());
+        view.set_people("10".into());
+        view.set_epoch("e".into());
+
+        observer.action(
+            &ui,
+            "filter",
+            || false,
+            |_| panic!("无效条件不应提交筛选查询"),
+        );
+        assert!(!view.get_querying());
+        assert!(view.get_error().is_empty(), "只勾选指定会议室不应立即报错");
+        observer.action(
+            &ui,
+            "query",
+            || false,
+            |_| panic!("无效条件不应提交手动查询"),
+        );
+        assert_eq!(view.get_error().as_str(), "请填写会议地点");
+        assert!(!view.get_querying());
+
+        view.set_location("主楼".into());
+        view.set_people("0".into());
+        observer.action(
+            &ui,
+            "filter",
+            || false,
+            |_| panic!("无效人数不应提交筛选查询"),
+        );
+        assert!(!view.get_querying());
+        assert!(view.get_error().is_empty());
+        observer.action(
+            &ui,
+            "query",
+            || false,
+            |_| panic!("无效人数不应提交手动查询"),
+        );
+        assert_eq!(view.get_error().as_str(), "最少人数须为正整数");
+
+        view.set_people(" 12 ".into());
+        let version = search_version(&view, rev, "filter");
+        assert!(view.get_querying());
+        finish_search(
+            &view,
+            rev,
+            version,
+            PageKey::Meeting,
+            &BTreeSet::new(),
+            Ok(vec![room("A")]),
+        );
+        assert_eq!(view.get_rooms().row_count(), 1);
+        change_selection(&view, 0, true);
+        assert_eq!(view.get_selected(), 1);
+
+        view.set_location("".into());
+        observer.action(
+            &ui,
+            "filter",
+            || false,
+            |_| panic!("无效条件不应提交筛选查询"),
+        );
+        assert!(!view.get_querying());
+        assert!(view.get_error().is_empty());
+        assert_eq!(view.get_rooms().row_count(), 0);
+        assert_eq!(view.get_selected(), 0);
     }
 
     #[test]
@@ -1770,12 +1915,21 @@ mod tests {
         let first = rev.begin_poll(false, false).unwrap();
         assert!(rev.begin_poll(false, false).is_none());
         rev.invalidate_status();
-        assert!(matches!(rev.finish_poll(first, PageKey::Settings), PollResult::Retry));
+        assert!(matches!(
+            rev.finish_poll(first, PageKey::Settings),
+            PollResult::Retry
+        ));
         let second = rev.begin_poll(false, false).unwrap();
-        assert!(matches!(rev.finish_poll(second, PageKey::Meeting), PollResult::Apply));
+        assert!(matches!(
+            rev.finish_poll(second, PageKey::Meeting),
+            PollResult::Apply
+        ));
         let third = rev.begin_poll(false, false).unwrap();
         rev.invalidate_status();
-        assert!(matches!(rev.finish_poll(third, PageKey::Organizer), PollResult::Ignore));
+        assert!(matches!(
+            rev.finish_poll(third, PageKey::Organizer),
+            PollResult::Ignore
+        ));
     }
 
     #[test]
@@ -1894,6 +2048,9 @@ mod tests {
         let _ = response.apply(&view, &observer.rev, PageKey::Meeting, tomorrow);
         assert_eq!(view.get_rooms().row_count(), 0);
         drop(worker);
-        assert!(!observer.active(), "防抖必须取消，最后一个工作结束后可以退出");
+        assert!(
+            !observer.active(),
+            "防抖必须取消，最后一个工作结束后可以退出"
+        );
     }
 }

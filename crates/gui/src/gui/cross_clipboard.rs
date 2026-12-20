@@ -547,7 +547,10 @@ impl<R: Runtime> ClipboardController<R> {
                 v.set_status(status.into());
                 v.set_error(SharedString::default());
             }
-            Err(error) => v.set_error(error.into()),
+            Err(error) => {
+                v.set_status("发送失败".into());
+                v.set_error(error.into());
+            }
         }
         self.publish_logs(&v);
     }

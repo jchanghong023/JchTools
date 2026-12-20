@@ -17,7 +17,6 @@ use std::{
 mod git;
 mod latency;
 
-
 const TEST_RUNNING: &str = "测试中…";
 
 #[derive(Clone, Default)]
@@ -45,6 +44,7 @@ struct EnvPlan {
 struct Snapshot {
     conclusion: String,
     system_enabled: bool,
+    has_issues: bool,
     system_http: String,
     system_https: String,
     system_socks: String,
@@ -325,6 +325,7 @@ fn snapshot_from<G>(
             (Some("Git 不可用".to_owned()), false)
         }
     };
+    let git_has_issue = git_problem.is_some();
     let conclusion = if enabled {
         let problems: Vec<_> = PROXY_ENV_NAMES
             .into_iter()
@@ -351,6 +352,7 @@ fn snapshot_from<G>(
     Snapshot {
         conclusion,
         system_enabled: enabled,
+        has_issues: enabled && (env_rows.iter().any(|row| row.bad) || git_has_issue),
         system_http: display_value(proxy.http_endpoint()),
         system_https: display_value(proxy.https_endpoint()),
         system_socks: display_value(proxy.socks_endpoint()),
@@ -468,6 +470,7 @@ fn apply_snapshot(ui: &AppWindow, snapshot: &Snapshot) {
     }
     ui.set_proxy_process_note(snapshot.process_note.as_str().into());
     ui.set_proxy_sync_available(snapshot.system_enabled);
+    ui.set_proxy_has_issues(snapshot.has_issues);
     ui.set_proxy_git_found(snapshot.git_found);
     ui.set_proxy_git_system_available(snapshot.git_system_available);
     ui.set_proxy_git_http_effective(snapshot.git_effective.as_str().into());
@@ -493,16 +496,27 @@ struct SnapshotRequest {
 
 struct SnapshotResult {
     action_error: Option<String>,
+    preserved_git_input: Option<String>,
     snapshot: Snapshot,
 }
 
 impl SnapshotRequest {
     fn run(self, source: &impl ProxySource) -> SnapshotResult {
         let _operation = logging::operation_span("proxy_management", "配置操作").entered();
+        let git_draft = match &self.work {
+            SnapshotWork::SaveGit(value) => Some(value.clone()),
+            _ => None,
+        };
         let action_error = self.work.run(source).err();
+        let preserved_git_input = if action_error.is_some() {
+            git_draft
+        } else {
+            None
+        };
         let snapshot = build_snapshot(source, self.repo_path);
         SnapshotResult {
             action_error,
+            preserved_git_input,
             snapshot,
         }
     }
@@ -513,6 +527,9 @@ impl SnapshotResult {
         clear_confirm(ui);
         ui.set_proxy_error(self.action_error.unwrap_or_default().into());
         apply_snapshot(ui, &self.snapshot);
+        if let Some(draft) = self.preserved_git_input {
+            ui.set_proxy_git_http_input(draft.into());
+        }
         *shared.last_plan.lock().unwrap() = self.snapshot.env_plan;
     }
 }
@@ -1200,6 +1217,7 @@ mod tests {
                 "{}",
                 snapshot.conclusion
             );
+            assert_eq!(snapshot.has_issues, expected != "均与系统配置一致");
             assert!(snapshot.process_note.contains("stale:8080"));
             assert_eq!(snapshot.repo_result, "不是仓库：repo");
             assert_eq!(snapshot.git_input, value);
@@ -1228,6 +1246,7 @@ mod tests {
         );
         assert_eq!(snapshot.git_note, "未安装 Git");
         assert!(snapshot.conclusion.contains("只显示配置"));
+        assert!(!snapshot.has_issues);
         assert!(snapshot.process_note.is_empty());
     }
 
@@ -1424,6 +1443,7 @@ mod tests {
         pending.complete_config(&ui, &source);
         assert!(!ui.get_proxy_pending());
         assert_eq!(ui.get_proxy_system_state().as_str(), "已开启");
+        assert!(ui.get_proxy_has_issues());
 
         ui.invoke_proxy_sync_open();
         assert!(ui.get_proxy_sync_confirm_text().is_empty());
@@ -1573,6 +1593,7 @@ mod tests {
         pending.complete_config(&ui, &source);
         assert_eq!(ui.get_proxy_system_state().as_str(), "未开启（直连）");
         assert!(!ui.get_proxy_sync_available());
+        assert!(!ui.get_proxy_has_issues());
         assert_eq!(ui.get_proxy_git_http_input().as_str(), "http://shared:8080");
         assert!(ui.get_proxy_repo_result().contains("http://shared:8080"));
 
@@ -1582,7 +1603,7 @@ mod tests {
         pending.complete_config(&ui, &source);
         assert!(ui.get_proxy_error().contains("包含文件覆盖"));
         assert!(ui.get_proxy_git_http_effective().contains("included.cfg"));
-        assert_eq!(ui.get_proxy_git_http_input().as_str(), "override:9090");
+        assert_eq!(ui.get_proxy_git_http_input().as_str(), " ");
         assert!(ui.get_proxy_repo_result().contains("override:9090"));
 
         source.git_included.take();
@@ -1591,6 +1612,30 @@ mod tests {
         assert!(ui.get_proxy_error().is_empty());
         assert!(ui.get_proxy_git_http_input().is_empty());
         assert!(ui.get_proxy_repo_result().contains("无 Git 专用代理"));
+    }
+
+    #[test]
+    fn failed_git_save_keeps_invalid_draft_for_correction() {
+        let ui = crate::gui::model_fixture::model();
+        let pending = PendingProxyWork::wire(&ui);
+        let source = MemorySource::new(SystemProxy::default());
+        source.git_value.replace(Some("old:8080".into()));
+        ui.set_proxy_git_http_input("not a proxy address".into());
+        ui.invoke_proxy_git_save();
+        pending.complete_config(&ui, &source);
+        assert!(ui.get_proxy_error().contains("Git 代理地址不正确"));
+        assert_eq!(
+            ui.get_proxy_git_http_input().as_str(),
+            "not a proxy address"
+        );
+        assert!(ui.get_proxy_git_http_effective().contains("old:8080"));
+
+        ui.set_proxy_git_http_input("fixed:9090".into());
+        ui.invoke_proxy_git_save();
+        pending.complete_config(&ui, &source);
+        assert!(ui.get_proxy_error().is_empty());
+        assert_eq!(ui.get_proxy_git_http_input().as_str(), "fixed:9090");
+        assert!(ui.get_proxy_git_http_effective().contains("fixed:9090"));
     }
 
     #[test]

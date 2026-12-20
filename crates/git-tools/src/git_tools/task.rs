@@ -581,6 +581,8 @@ fn run_task(
         result = "allowed",
         "Git 推送目标策略验证通过"
     );
+    // 预检通过后进入实际处理：总体状态不再停留在「检查仓库」，直到出现终态。
+    shared.set_state("运行中");
     // 中间态处理（G-06/G-11）；任务级公共上下文在此构造，供中间态续接与
     // 后续逐文件处理复用。
     let ctx = Ctx {
@@ -683,6 +685,10 @@ fn run_task(
             break;
         }
         shared.set_current(&change.display_path());
+        status(&format!(
+            "正在处理 {}（{done} / {total}）",
+            change.display_path()
+        ));
         log(&format!("开始处理：{}", change.display_path()));
         match process_change(
             git,

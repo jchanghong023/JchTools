@@ -149,6 +149,10 @@ export component MeetingPage inherits ScrollView {
                         Muted { text: "已选 " + Meeting.selected + " / " + Meeting.rooms.length + " 间"; horizontal-stretch: 1; }
                         AppButton { text: Meeting.querying ? "查询中…" : "查询会议室"; small: true; enabled: root.confirm-kind == 0 && root.editable && !Meeting.querying; clicked => { Meeting.action("query"); } }
                     }
+                    if Meeting.rooms.length == 0 && !Meeting.querying: Muted {
+                        text: "暂无可选会议室；填写会议地点与最少人数后点击「查询会议室」。";
+                        min-width: 0px;
+                    }
                     if Meeting.rooms.length > 0: VerticalLayout { vertical-stretch: 0;
                         Rectangle {
                             height: Design.compact-control-height;

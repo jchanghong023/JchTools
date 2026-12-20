@@ -99,7 +99,8 @@ use fail_list::{request_fail_page, reset_fail_list, FailChannelMsg, FAIL_REFRESH
 use md_git::{confirm_md_override, wire_md_git};
 use plan::{
     apply_plan_readiness, count_selected_pending, invalid_number_error, load_plan_state,
-    patch_plan_row, plan_page_event_accepted, plan_row_state, retain_invalid_number, PlanQuery,
+    organizer_summary, patch_plan_row, plan_page_event_accepted, plan_row_state,
+    retain_invalid_number, rule_error_status, rule_validation_error, PlanQuery,
 };
 use rules::{changed, hint_for, parse_capacity, patch_rule_row, refresh, sync_rules};
 use run::run_gui;

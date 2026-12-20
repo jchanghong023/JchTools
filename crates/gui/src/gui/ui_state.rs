@@ -1,10 +1,10 @@
 //! 界面状态同步：目录 probe、invalidate、主题、范围提示与日志面板（自 gui.rs 拆分）。
-use jchtools_foundation::tool_catalog::tools;
 use super::{
-    registry, ui_pump::PumpView, wake_event_loop, Arc, Config, EventSender, IdleDirectoryMessage,
-    IdleDirectoryQueue, IdleDirectoryRequest, PageKey, Path, PlanQuery, Rc, RefCell, State, Tool, ToolRow,
-    VecDeque, VecModel,
+    registry, rule_error_status, rule_validation_error, ui_pump::PumpView, wake_event_loop, Arc,
+    Config, EventSender, IdleDirectoryMessage, IdleDirectoryQueue, IdleDirectoryRequest, PageKey,
+    Path, PlanQuery, Rc, RefCell, State, Tool, ToolRow, VecDeque, VecModel,
 };
+use jchtools_foundation::tool_catalog::tools;
 use std::sync::mpsc;
 
 fn idle_directory_is_dir(path: &Path) -> bool {
@@ -93,6 +93,12 @@ pub(super) fn apply_idle_directory_messages(ui: &impl PumpView, state: &State) {
             || (state.tool == Tool::Organizer && ui.get_has_task())
         {
             continue;
+        }
+        if message.exists && request.tool == Tool::Organizer {
+            if let Some(error) = rule_validation_error(state, Tool::Organizer) {
+                ui.set_status(rule_error_status(&error).into());
+                continue;
+            }
         }
         ui.set_status(
             if message.exists {
@@ -185,6 +191,10 @@ pub(super) fn invalidate(ui: &impl PumpView, state: &State) {
         ui.set_status("红区粘贴板需手动启动，关闭窗口不停止监听".into());
         return;
     }
+    if let Some(error) = rule_validation_error(state, Tool::Organizer) {
+        ui.set_status(rule_error_status(&error).into());
+        return;
+    }
     if ui.get_has_task() {
         ui.set_status("规则或目录已改变，请重新分析后再执行".into());
         return;
@@ -206,6 +216,14 @@ pub(super) fn sync_ready_after_directory(ui: &impl PumpView, state: &State, out:
     if ui.get_busy() {
         invalidate_idle_directory(state);
         return;
+    }
+    if state.tool == Tool::Organizer {
+        if let Some(error) = rule_validation_error(state, Tool::Organizer) {
+            ui.set_ready(false);
+            invalidate_idle_directory(state);
+            ui.set_status(rule_error_status(&error).into());
+            return;
+        }
     }
     if ui.get_has_task() && state.tool == Tool::Organizer {
         if let Some(task) = state.task.clone() {

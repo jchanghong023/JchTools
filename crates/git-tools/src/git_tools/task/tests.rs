@@ -692,6 +692,36 @@ fn run_task_processes_files_and_stops_honestly() {
 }
 
 #[test]
+fn run_task_reports_running_state_while_processing_files() {
+    let dir = temp_repo();
+    let root = dir.path();
+    let control = Control::default();
+    let shared = Arc::new(GitShared::new());
+    let observed = std::cell::Cell::new(String::new());
+    let log = |line: &str| {
+        if line.starts_with("git add -- a.txt") {
+            observed.set(shared.state());
+        }
+    };
+    let status = |_: &str| {};
+    let mut entries = inspect_ok(root);
+    entries.extend(preflight_ok());
+    entries.extend(clean_middle());
+    entries.push(any_ok("?? a.txt\0"));
+    entries.extend([
+        any_ok(""),
+        any_ok(""),
+        any_ok(""),
+        any_ok("A\0a.txt\0"),
+        any_ok(""),
+    ]);
+    let git = FakeGit::new(entries);
+    let text = run_task(&git, root, &control, &shared, &log, &status, Duration::ZERO);
+    assert!(text.contains("全部完成：1 / 1"), "{text}");
+    assert_eq!(observed.take(), "运行中");
+}
+
+#[test]
 fn run_task_cancelled_during_first_file_reports_partial_progress() {
     let dir = temp_repo();
     let root = dir.path();

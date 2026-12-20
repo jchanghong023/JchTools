@@ -5,6 +5,7 @@ use super::{
     PlanLoadSync, PlanRow, PlanSnapshot, Rc, RefCell, Result, State, Tool, VecModel,
 };
 use anyhow::Context;
+use jchtools_file_core::model::{bytes, SelectedFileActions, Summary};
 use slint::Model;
 
 /// 计划页请求参数：起始 action id、页码与筛选（`None`=全部）。
@@ -256,16 +257,20 @@ fn readiness_update(
     state: &State,
     snapshot: Option<&PlanSnapshot>,
     directory: &str,
-) -> (bool, bool, Option<&'static str>) {
+) -> (bool, bool, Option<String>) {
     let outcome = classify_plan_snapshot(snapshot, directory, &state.config);
+    let rule_error = rule_validation_error(state, Tool::Organizer);
     let ready = matches!(outcome, PlanReadyState::Ready)
-        && invalid_number_error(state, Tool::Organizer).is_none()
+        && rule_error.is_none()
         && !state.plan_page_pending
         && state.pending_selection == 0
         && state.plan_recompute_inflight == 0
         && !state.plan_recompute_failed;
     let status = (state.tool == Tool::Organizer && state.readiness_status_pending.replace(false))
-        .then(|| outcome.status_text());
+        .then(|| match &rule_error {
+            Some(error) => rule_error_status(error),
+            None => outcome.status_text().to_string(),
+        });
     (outcome.editable(), ready, status)
 }
 
@@ -313,6 +318,43 @@ pub(super) fn invalid_number_error(state: &State, tool: Tool) -> Option<String> 
             }
         ))
     })
+}
+
+/// 当前工具实际启用的规则校验错误：非法数字草稿优先，其次配置本身校验失败。
+/// 目录整理页与状态栏共用这一口径，避免规则非法时仍显示「可以开始」。
+pub(super) fn rule_validation_error(state: &State, tool: Tool) -> Option<String> {
+    invalid_number_error(state, tool).or_else(|| {
+        super::rules::validate_tool_config(&state.config, tool)
+            .err()
+            .map(|error| format!("{error:#}"))
+    })
+}
+
+/// 规则校验失败时的底部状态前缀；目录整理页据此禁用主按钮。
+pub(super) const RULE_ERROR_STATUS_PREFIX: &str = "规则需修正";
+
+pub(super) fn rule_error_status(error: &str) -> String {
+    format!("{RULE_ERROR_STATUS_PREFIX}：{error}")
+}
+
+/// 目录整理页与确认框共用的任务摘要：压缩为四行，页面无需滚动即可看到实际
+/// 执行结果，同时保留原计划、当前勾选与永久删除口径（C-01/C-11/S-06）。
+pub(super) fn organizer_summary(summary: &Summary) -> String {
+    let selected = summary
+        .selected_file_actions
+        .unwrap_or(SelectedFileActions {
+            delete: summary.planned_delete,
+            move_count: summary.planned_move,
+        });
+    format!(
+        "扫描 {} 个文件 / {} · 候选逻辑大小 {}\n原计划：删除 {} 项 · 移动 {} 项（含 Git 项目 {} 项）· 空目录复查 {} 项\n当前勾选：删除 {} 项 · 移动 {} 项\n实际：已永久删除 {} 项 / {}（不经回收站，不可由本软件恢复）· 已移动 {} 项 · 跳过 {} 项 · 错误 {} 项",
+        summary.scanned, bytes(summary.scanned_bytes),
+        bytes(summary.candidate_bytes),
+        summary.planned_delete, summary.planned_move, summary.planned_git,
+        summary.planned_empty, selected.delete, selected.move_count,
+        summary.deleted, bytes(summary.permanent_bytes),
+        summary.moved, summary.skipped, summary.errors
+    )
 }
 
 pub(super) fn retain_invalid_number(
@@ -564,13 +606,16 @@ mod tests {
             3,
             |event| events.push(event),
         );
-        assert!(matches!(
-            events.as_slice(),
-            [Event::PlanPage(_, rows, 0, 3, Some(filter), 4, None),
-             Event::PlanLoadFailed(error, 3, Some(failed_filter))]
-                if rows.is_empty() && filter == "git_project" && failed_filter == filter
-                    && error.contains("摘要")
-        ), "缺少必需摘要时不得发出可用于确认的计划页");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::PlanPage(_, rows, 0, 3, Some(filter), 4, None),
+                 Event::PlanLoadFailed(error, 3, Some(failed_filter))]
+                    if rows.is_empty() && filter == "git_project" && failed_filter == filter
+                        && error.contains("摘要")
+            ),
+            "缺少必需摘要时不得发出可用于确认的计划页"
+        );
     }
 
     #[test]
@@ -664,5 +709,71 @@ mod tests {
         patch_plan_model(&plans, 42, true);
         assert!(plans.row_data(1).unwrap().selected);
         assert_eq!(plans.row_data(1).unwrap().state.as_str(), "待执行");
+    }
+
+    #[test]
+    fn organizer_summary_keeps_actual_results_within_four_lines() {
+        let summary = Summary {
+            scanned: 3,
+            scanned_bytes: 2048,
+            planned_delete: 1,
+            planned_move: 2,
+            planned_git: 1,
+            planned_empty: 4,
+            selected_file_actions: Some(jchtools_file_core::model::SelectedFileActions {
+                delete: 0,
+                move_count: 1,
+            }),
+            candidate_bytes: 1024,
+            deleted: 1,
+            permanent_bytes: 1024,
+            moved: 2,
+            skipped: 5,
+            errors: 6,
+            ..Summary::default()
+        };
+        let text = organizer_summary(&summary);
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(text.contains("扫描 3 个文件 / 2.00 KiB"), "{text}");
+        assert!(
+            text.contains("原计划：删除 1 项 · 移动 2 项（含 Git 项目 1 项）· 空目录复查 4 项"),
+            "{text}"
+        );
+        assert!(text.contains("当前勾选：删除 0 项 · 移动 1 项"), "{text}");
+        assert!(
+            text.contains(
+                "实际：已永久删除 1 项 / 1.00 KiB（不经回收站，不可由本软件恢复）· 已移动 2 项 · 跳过 5 项 · 错误 6 项"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn invalid_rule_status_overrides_ready_plan_announcement() {
+        let mut state = super::super::run::initial_state();
+        let ui = super::super::ui_pump::MemoryView::default();
+        ui.directory.replace("input".into());
+        let mut config = serde_json::to_value(&state.config).unwrap();
+        config.as_object_mut().unwrap().remove("theme");
+        let snapshot = PlanSnapshot {
+            status: Some("ready".into()),
+            config_json: Some(config),
+            root_matches: true,
+            requested_directory: "input".into(),
+            summary: None,
+        };
+        state
+            .invalid_rule_inputs
+            .insert("hash_workers".into(), "abc".into());
+        state.readiness_status_pending.set(true);
+        apply_plan_readiness(&ui, &state, Some(&snapshot));
+        assert!(!*ui.ready.borrow());
+        assert!(
+            ui.get_status().starts_with(RULE_ERROR_STATUS_PREFIX),
+            "{}",
+            ui.get_status()
+        );
+        assert!(ui.get_status().contains("哈希并行线程"));
     }
 }

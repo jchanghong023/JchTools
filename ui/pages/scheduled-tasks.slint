@@ -1,7 +1,7 @@
-import { ScrollView, ComboBox, TextEdit, Spinner } from "std-widgets.slint";
+import { ScrollView, ComboBox, TextEdit } from "std-widgets.slint";
 import { Design } from "../theme.slint";
 import { ScheduledTaskRow, ScheduledRunRow } from "../model.slint";
-import { Label, Muted, PageTitle, Surface, CardContent, Ico, AppButton, Check, Field } from "../widgets.slint";
+import { Label, Muted, PageTitle, Surface, CardContent, Ico, AppButton, Check, Field, ProgressBar } from "../widgets.slint";
 
 component TaskFormRow inherits HorizontalLayout {
     in property <string> title;
@@ -72,7 +72,10 @@ export component ScheduledTasksPage inherits ScrollView {
     private property <length> column-gap: Design.space-sm;
     private property <length> flexible-columns: max(0px, root.visible-width - Design.space-md - 2 * root.table-padding - 5 * root.column-gap
         - root.period-width - root.enabled-width - root.state-width - root.next-width);
+    private property <bool> compact: root.visible-width < 820px;
+    private property <string> log-task-name;
     content-width: root.visible-width;
+    changed scheduled-log-open => { if root.scheduled-log-open { root.content-y = 0px; } }
     // 字段错误只属于当前草稿，取消编辑后不带回任务列表；服务错误始终可见。
     private property <string> field-error:
           root.scheduled-error == "任务名称不能为空" ? "name"
@@ -97,7 +100,7 @@ export component ScheduledTasksPage inherits ScrollView {
                 Muted { text: "按分钟或小时定期执行本地命令，关闭窗口后仍会运行。";
                     wrap: no-wrap; overflow: elide; vertical-alignment: center; }
             }
-            if root.busy: Spinner { width: 18px; height: 18px; }
+            if root.busy: ProgressBar { width: 48px; progress: -1; }
             AppButton { text: root.show-exceed ? "收起保活" : "Exceed 保活"; enabled: root.confirm-kind == 0 && root.exceed-ready;
                 clicked => {
                     root.show-exceed = !root.show-exceed;
@@ -120,6 +123,47 @@ export component ScheduledTasksPage inherits ScrollView {
             scheduled-error-label := Label {
                 x: 0px; y: 0px; width: error-scroll.visible-width - Design.space-md; height: self.preferred-height;
                 text: root.scheduled-error; color: Design.danger-ink; wrap: char-wrap;
+            }
+        }
+
+        if root.scheduled-log-open: Surface {
+            vertical-stretch: 0;
+            CardContent {
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
+                    Label {
+                        text: root.log-task-name == "" ? "执行历史与日志" : "执行历史与日志 · " + root.log-task-name;
+                        font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1;
+                        min-width: 0px; wrap: no-wrap; overflow: elide;
+                    }
+                    scheduled-close-logs-button := AppButton { text: "关闭日志"; small: true; enabled: root.confirm-kind == 0; clicked => { root.scheduled-log-open = false; root.log-task-name = ""; } }
+                }
+                if root.scheduled-runs.length == 0: Muted { text: "暂无执行记录。"; vertical-stretch: 0; }
+                if root.scheduled-runs.length > 0: run-scroll := ScrollView {
+                    height: min(root.scheduled-runs.length, 3) * (Design.compact-control-height + 2 * Design.space-xs);
+                    content-width: self.visible-width;
+                    VerticalLayout { width: run-scroll.visible-width;
+                        padding-right: root.scheduled-runs.length > 3 ? Design.space-md : 0px;
+                        for run in root.scheduled-runs: Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: Design.control-radius;
+                            background: run.id == root.scheduled-selected-run ? Design.nav-selected : transparent;
+                            HorizontalLayout { padding: Design.space-xs; padding-left: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: center;
+                                scheduled-run-summary := Label { text: (run.id == root.scheduled-selected-run ? "当前 · " : "") + run.summary;
+                                    wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                                scheduled-select-run-button := AppButton { text: "查看"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-select-run(run.id); } }
+                            }
+                        }
+                    }
+                }
+                scheduled-log-body := TextEdit {
+                    text: root.scheduled-log-text; read-only: true; enabled: root.confirm-kind == 0; wrap: char-wrap;
+                    height: root.log-available ? clamp(root.visible-height - 432px, 120px, 220px) : 72px;
+                }
+                HorizontalLayout { vertical-stretch: 0; spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    scheduled-copy-button := AppButton { text: "复制日志"; enabled: root.confirm-kind == 0 && root.log-available; clicked => { scheduled-log-body.select-all(); scheduled-log-body.copy(); } }
+                    scheduled-export-button := AppButton { text: "导出日志"; enabled: root.confirm-kind == 0 && root.log-available && !root.scheduled-pending; clicked => { root.scheduled-export-log(); } }
+                }
             }
         }
 
@@ -207,7 +251,7 @@ export component ScheduledTasksPage inherits ScrollView {
         if root.scheduled-rows.length > 0: Surface {
             vertical-stretch: 0;
             VerticalLayout {
-                HorizontalLayout { padding: root.table-padding; spacing: root.column-gap; vertical-stretch: 0;
+                if !root.compact: HorizontalLayout { padding: root.table-padding; spacing: root.column-gap; vertical-stretch: 0;
                     Muted { text: "任务名称"; width: root.flexible-columns * 0.55; }
                     Muted { text: "执行周期"; width: root.period-width; }
                     Muted { text: "调度"; width: root.enabled-width; }
@@ -219,13 +263,27 @@ export component ScheduledTasksPage inherits ScrollView {
                     vertical-stretch: 0;
                     Rectangle { height: 1px; background: Design.line-soft; }
                     VerticalLayout { padding: root.table-padding; spacing: 4px;
-                        HorizontalLayout { spacing: root.column-gap; cross-axis-alignment: start; vertical-stretch: 0;
-                            scheduled-task-name := Label { text: task.name; font-weight: 600; wrap: char-wrap; width: root.flexible-columns * 0.55; }
-                            scheduled-task-period := Label { text: task.period; width: root.period-width; wrap: char-wrap; }
+                        if root.compact: VerticalLayout { spacing: 4px;
+                            Label { text: task.name; font-weight: 600; wrap: word-wrap; min-width: 0px; }
+                            HorizontalLayout { vertical-stretch: 0; spacing: Design.space-md; cross-axis-alignment: start;
+                                Muted { text: "周期 " + task.period; wrap: no-wrap; }
+                                Muted { text: task.enabled ? "已启用" : "已禁用"; wrap: no-wrap; }
+                                Label { text: task.state; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px;
+                                    color: task.running ? Design.accent-ink : Design.text; }
+                            }
+                            HorizontalLayout { vertical-stretch: 0; spacing: Design.space-md; cross-axis-alignment: start;
+                                Label { text: "上次结果：" + (task.result == "" ? "—" : task.result); wrap: word-wrap; min-width: 0px; horizontal-stretch: 1;
+                                    color: root.result-ink(task.result); }
+                                Muted { text: "下次执行：" + task.next-run; wrap: no-wrap; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                            }
+                        }
+                        if !root.compact: HorizontalLayout { spacing: root.column-gap; cross-axis-alignment: start; vertical-stretch: 0;
+                            scheduled-task-name := Label { text: task.name; font-weight: 600; wrap: word-wrap; width: root.flexible-columns * 0.55; }
+                            scheduled-task-period := Label { text: task.period; width: root.period-width; wrap: word-wrap; }
                             Muted { text: task.enabled ? "已启用" : "已禁用"; width: root.enabled-width; }
-                            scheduled-task-state := Label { text: task.state; width: root.state-width; wrap: char-wrap;
+                            scheduled-task-state := Label { text: task.state; width: root.state-width; wrap: word-wrap;
                                 color: task.running ? Design.accent-ink : Design.text; }
-                            scheduled-task-result := Label { text: task.result; wrap: char-wrap; width: root.flexible-columns * 0.45;
+                            scheduled-task-result := Label { text: task.result; wrap: word-wrap; width: root.flexible-columns * 0.45;
                                 color: root.result-ink(task.result); }
                             scheduled-task-next := Muted { text: task.next-run; width: root.next-width; wrap: no-wrap; overflow: elide; }
                         }
@@ -240,46 +298,15 @@ export component ScheduledTasksPage inherits ScrollView {
                             scheduled-toggle-button := AppButton { text: task.enabled ? "禁用" : "启用"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-toggle(task.id); } }
                             scheduled-run-button := AppButton { text: "立即执行"; small: true; enabled: root.confirm-kind == 0 && root.ready && !task.running; clicked => { root.scheduled-run(task.id); } }
                             scheduled-stop-button := AppButton { text: "停止本次"; small: true; enabled: root.confirm-kind == 0 && root.ready && task.running; clicked => { root.scheduled-stop(task.id); } }
-                            scheduled-logs-button := AppButton { text: "查看日志"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-show-logs(task.id); } }
-                        }
-                    }
-                }
-            }
-        }
-
-        if root.scheduled-log-open: Surface {
-            vertical-stretch: 0;
-            CardContent {
-                HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
-                    Label { text: "执行历史与日志"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
-                    scheduled-close-logs-button := AppButton { text: "关闭日志"; small: true; enabled: root.confirm-kind == 0; clicked => { root.scheduled-log-open = false; } }
-                }
-                if root.scheduled-runs.length == 0: Muted { text: "暂无执行记录。"; vertical-stretch: 0; }
-                if root.scheduled-runs.length > 0: run-scroll := ScrollView {
-                    height: min(root.scheduled-runs.length, 3) * (Design.compact-control-height + 2 * Design.space-xs);
-                    content-width: self.visible-width;
-                    VerticalLayout { width: run-scroll.visible-width;
-                        padding-right: root.scheduled-runs.length > 3 ? Design.space-md : 0px;
-                        for run in root.scheduled-runs: Rectangle {
-                            vertical-stretch: 0;
-                            border-radius: Design.control-radius;
-                            background: run.id == root.scheduled-selected-run ? Design.nav-selected : transparent;
-                            HorizontalLayout { padding: Design.space-xs; padding-left: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: center;
-                                scheduled-run-summary := Label { text: (run.id == root.scheduled-selected-run ? "当前 · " : "") + run.summary;
-                                    wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
-                                scheduled-select-run-button := AppButton { text: "查看"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-select-run(run.id); } }
+                            scheduled-logs-button := AppButton { text: "查看日志"; small: true; enabled: root.confirm-kind == 0 && root.ready;
+                                clicked => {
+                                    root.log-task-name = task.name;
+                                    root.content-y = 0px;
+                                    root.scheduled-show-logs(task.id);
+                                }
                             }
                         }
                     }
-                }
-                scheduled-log-body := TextEdit {
-                    text: root.scheduled-log-text; read-only: true; enabled: root.confirm-kind == 0; wrap: char-wrap;
-                    height: root.log-available ? clamp(root.visible-height - 432px, 120px, 220px) : 72px;
-                }
-                HorizontalLayout { vertical-stretch: 0; spacing: 8px;
-                    Rectangle { horizontal-stretch: 1; }
-                    scheduled-copy-button := AppButton { text: "复制日志"; enabled: root.confirm-kind == 0 && root.log-available; clicked => { scheduled-log-body.select-all(); scheduled-log-body.copy(); } }
-                    scheduled-export-button := AppButton { text: "导出日志"; enabled: root.confirm-kind == 0 && root.log-available && !root.scheduled-pending; clicked => { root.scheduled-export-log(); } }
                 }
             }
         }

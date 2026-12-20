@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Dot, Label, Muted, Surface } from "../widgets.slint";
+import { AppButton, CardContent, Dot, Label, Muted, ScrollMark, Surface } from "../widgets.slint";
 
 export struct RedClipboardView {
     status: string,
@@ -74,6 +74,29 @@ export component RedZoneClipboardPage inherits VerticalLayout {
             clicked => { root.stop-listening(); }
         }
     }
+    if root.command-error != "" || root.view.error != "": Surface {
+        vertical-stretch: 0;
+        background: Design.danger-bg;
+        border-color: Design.danger-line;
+        error-scroll := ScrollView {
+            height: min(160px, error-content.preferred-height);
+            content-width: self.visible-width;
+            error-content := VerticalLayout {
+                width: error-scroll.visible-width;
+                padding: Design.space-md;
+                padding-left: Design.space-lg; padding-right: Design.space-lg;
+                spacing: Design.space-xs;
+                alignment: start;
+                Label { text: "错误详情"; color: Design.danger-ink; font-weight: 600; }
+                if root.command-error != "": Label {
+                    text: root.command-error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                }
+                if root.view.error != "": Label {
+                    text: root.view.error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                }
+            }
+        }
+    }
     body := ScrollView {
         vertical-stretch: 1;
         content-width: self.visible-width;
@@ -81,12 +104,6 @@ export component RedZoneClipboardPage inherits VerticalLayout {
             width: body.visible-width;
             padding-right: Design.space-md; padding-bottom: Design.space-sm;
             spacing: Design.space-md;
-            if root.command-error != "": Label {
-                text: root.command-error; color: Design.danger-ink; wrap: char-wrap;
-            }
-            if root.view.error != "": Label {
-                text: root.view.error; color: Design.danger-ink; wrap: char-wrap;
-            }
             VerticalLayout {
                 spacing: Design.space-xs; vertical-stretch: 0;
                 Label {
@@ -120,6 +137,12 @@ export component RedZoneClipboardPage inherits VerticalLayout {
                 }
             }
             Rectangle { vertical-stretch: 1; }
+        }
+        ScrollMark {
+            view-width: body.visible-width;
+            view-height: body.visible-height;
+            total: body.content-height;
+            offset: body.content-y;
         }
     }
 }

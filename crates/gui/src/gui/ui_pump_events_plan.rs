@@ -1,8 +1,8 @@
 //! 界面事件泵的计划页事件处理器：勾选保存回执、依赖重算、计划分页与就绪快照的代际门禁及上屏（自 ui_pump_events.rs 拆分）。
 use super::{
-    apply_summary, organizer_engine, plan_page_event_accepted, plan_row_state, ui_pump::PumpView,
-    ActionKind, Event, EventSender, Ordering, Path, PathBuf, PlanQuery, PlanRow, PlanSnapshot, Rc,
-    UiPump, VecModel,
+    apply_summary, organizer_engine, organizer_summary, plan_page_event_accepted, plan_row_state,
+    ui_pump::PumpView, ActionKind, Event, EventSender, Ordering, Path, PathBuf, PlanQuery, PlanRow,
+    PlanSnapshot, Rc, UiPump, VecModel,
 };
 use jchtools_file_core::model::Action;
 
@@ -205,7 +205,7 @@ impl UiPump {
         if let Some(snapshot) = snapshot {
             if let Some(summary) = &snapshot.summary {
                 if snapshot.status.as_deref() == Some("ready") {
-                    ui.set_summary(summary.description().into());
+                    ui.set_summary(organizer_summary(summary).into());
                 } else {
                     apply_summary(ui, &mut s, summary);
                 }

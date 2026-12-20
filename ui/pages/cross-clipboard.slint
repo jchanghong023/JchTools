@@ -170,6 +170,14 @@ export component CrossClipboardPage inherits ScrollView {
     private property <bool> log-open;
     private property <length> attachment-row-height: Design.compact-control-height + 2 * Design.space-xs;
     private property <bool> send-enabled: ClipBridge.can-send && root.confirm-kind == 0;
+    private property <bool> has-draft: ClipBridge.draft != "" || ClipBridge.parts.length > 0 || ClipBridge.preparing;
+    private property <bool> clear-armed: false;
+    changed has-draft => {
+        if (!root.has-draft) { root.clear-armed = false; }
+    }
+    changed confirm-kind => {
+        if (root.confirm-kind != 0) { root.clear-armed = false; }
+    }
     changed saved-address => {
         root.address = root.saved-address;
         root.configuration-open = root.saved-address == "";
@@ -310,15 +318,28 @@ export component CrossClipboardPage inherits ScrollView {
                         }
                         if !ClipBridge.too-large: Muted { text: "原件不加密，仅发到可信私有仓库。接收端自动转文字。"; }
                     }
+                    if root.clear-armed: AppButton {
+                        text: "取消"; subtle: true;
+                        enabled: root.confirm-kind == 0;
+                        clicked => { root.clear-armed = false; }
+                    }
                     AppButton {
-                        text: "清空草稿";
-                        enabled: root.confirm-kind == 0 && (ClipBridge.draft != "" || ClipBridge.parts.length > 0 || ClipBridge.preparing);
-                        clicked => { ClipBridge.clear(); }
+                        text: root.clear-armed ? "确认清空" : "清空草稿";
+                        destructive: true;
+                        enabled: root.confirm-kind == 0 && root.has-draft;
+                        clicked => {
+                            if (root.clear-armed) {
+                                root.clear-armed = false;
+                                ClipBridge.clear();
+                            } else {
+                                root.clear-armed = true;
+                            }
+                        }
                     }
                     AppButton {
                         text: "发送"; primary: true;
                         enabled: root.confirm-kind == 0 && root.send-enabled;
-                        clicked => { ClipBridge.send(); }
+                        clicked => { root.clear-armed = false; ClipBridge.send(); }
                     }
                 }
             }

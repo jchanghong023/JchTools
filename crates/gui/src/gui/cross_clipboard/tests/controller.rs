@@ -283,6 +283,7 @@ fn send_completion_keeps_new_work_and_logs_original_sent_text() {
     ui.clip().invoke_send();
     c.runtime.run();
     assert_eq!(ui.clip().get_error().as_str(), "发送失败：远端拒收");
+    assert_eq!(ui.clip().get_status().as_str(), "发送失败");
     assert_eq!(ui.clip().get_draft().as_str(), "甲新");
     ui.clip().invoke_send();
     c.runtime.run();
@@ -438,7 +439,8 @@ fn changing_configuration_cancels_old_connection_probe_and_pause_is_persisted() 
     #[cfg(windows)]
     assert!(c.runtime.run());
     assert!(ui.clip().get_paused());
-    let settings = Settings::load(&jchtools_cross_clipboard::settings_path(dir.path()).unwrap()).unwrap();
+    let settings =
+        Settings::load(&jchtools_cross_clipboard::settings_path(dir.path()).unwrap()).unwrap();
     assert!(settings.paused);
     c.runtime.paused.set(true);
     ui.clip().invoke_pause_changed(false);

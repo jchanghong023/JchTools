@@ -39,7 +39,27 @@ export component ConvertPage inherits VerticalLayout {
     private property <bool> editable: !root.busy && !root.convert-initializing
         && !root.convert-preparing && !root.convert-runtime-saving;
     private property <bool> failed: root.convert-status == "转换部分失败"
-        || root.convert-status == "已停止，转换失败" || root.convert-status == "转换失败，请查看日志";
+        || root.convert-status == "已停止，转换失败" || root.convert-status == "转换失败，请查看日志"
+        || root.convert-status == "开始前检查失败，请修正后重试";
+    private property <bool> checking: root.convert-status == "正在检查已安装组件…";
+    private property <bool> has-types: root.convert-pdf || root.convert-office || root.convert-images
+        || root.convert-media || root.convert-other;
+    // 顶部与底部共用同一状态色调，避免运行中/失败/准备中互相矛盾。
+    private property <brush> status-tone: root.failed ? Design.danger
+        : root.convert-initializing ? Design.warning
+        : root.busy || root.convert-preparing || root.checking ? Design.accent
+        : root.convert-ready && (root.convert-status == "已安装组件就绪，可离线使用" || root.convert-status == "转换完成")
+            ? Design.success : Design.muted-2;
+    // 准备与组件检查阶段底栏显示当前阶段，不沿用任务尚未开始的旧指标。
+    private property <string> bottom-status: root.convert-preparing || root.checking
+        || root.convert-status == "开始前检查失败，请修正后重试" ? root.convert-status : root.convert-metrics;
+    // 就绪但开始按钮被禁用时，在按钮旁说明可直接修正的原因。
+    private property <string> start-disabled-reason:
+        !root.editable || root.confirm-kind != 0 || !root.convert-ready ? ""
+        : root.convert-input-dir == "" ? "请先选择输入目录"
+        : root.convert-output-dir == "" ? "请先选择输出目录"
+        : !root.has-types ? "至少选择一种转换类型"
+        : root.convert-timeout-error != "" ? "请修正单文件超时" : "";
     private property <length> form-label-width: 64px;
     private property <length> form-indent: root.form-label-width + Design.space-sm;
     spacing: Design.space-sm;
@@ -109,8 +129,7 @@ export component ConvertPage inherits VerticalLayout {
 
             VerticalLayout { padding-left: Design.space-md; padding-right: Design.space-md; spacing: Design.space-xs; vertical-stretch: 0;
                 HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                    Dot { tone: root.convert-initializing ? Design.warning : root.failed ? Design.danger
-                        : root.convert-ready ? Design.success : Design.muted-2; }
+                    Dot { tone: root.status-tone; }
                     Label { text: root.convert-status; min-width: 0px; overflow: elide; horizontal-stretch: 1; font-weight: 600; }
                     if root.convert-initializing: AppButton { text: "取消音频下载"; small: true;
                         enabled: root.confirm-kind == 0; clicked => { root.settings-action("cancel"); } }
@@ -141,16 +160,21 @@ export component ConvertPage inherits VerticalLayout {
     VerticalLayout { spacing: 4px; vertical-stretch: 0;
         Rectangle { height: 1px; background: Design.line; }
         HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-            Dot { tone: root.busy || root.convert-preparing ? Design.accent : Design.muted-2; }
+            Dot { tone: root.status-tone; }
             VerticalLayout { horizontal-stretch: 1; min-width: 0px;
-                Label { text: root.convert-metrics; overflow: elide; font-weight: 600; }
+                Label { text: root.bottom-status; overflow: elide; font-weight: 600; }
                 if root.busy: Muted { text: root.convert-progress-note; wrap: no-wrap; overflow: elide; }
             }
             if root.busy || root.convert-preparing: AppButton { text: root.convert-preparing ? "取消检查" : "停止任务";
                 enabled: root.confirm-kind == 0; clicked => { root.convert-stop(); } }
+            if root.start-disabled-reason != "": Muted {
+                text: root.start-disabled-reason;
+                wrap: no-wrap;
+                overflow: elide;
+            }
             if !root.busy: AppButton { text: "开始转换"; primary: true; icon: 10;
                 enabled: root.confirm-kind == 0 && root.editable && root.convert-ready
-                    && (root.convert-pdf || root.convert-office || root.convert-images || root.convert-media || root.convert-other)
+                    && root.has-types
                     && root.convert-timeout-error == "" && root.convert-input-dir != "" && root.convert-output-dir != "";
                 clicked => { root.convert-start(); } }
         }

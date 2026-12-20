@@ -1,9 +1,10 @@
 //! 界面事件泵：排空回包、上屏日志并按需刷新运行指标。
 use super::{
     apply_idle_directory_messages, control, gui_activity_in_flight, log_panel_text,
-    log_panel_visible, push_event_log, wake_event_loop, AppWindow, Cell, ComponentHandle,
-    ConvertCounts, Duration, EventSender, FailChannelMsg, FailRow, Instant, PageKey, PathBuf, Rc,
-    RefCell, RuntimeMode, SnapMessage, State, Summary, VecModel, FAIL_REFRESH_MIN,
+    log_panel_visible, organizer_summary, push_event_log, wake_event_loop, AppWindow, Cell,
+    ComponentHandle, ConvertCounts, Duration, EventSender, FailChannelMsg, FailRow, Instant,
+    PageKey, PathBuf, Rc, RefCell, RuntimeMode, SnapMessage, State, Summary, VecModel,
+    FAIL_REFRESH_MIN,
 };
 use slint::{Timer, TimerMode};
 
@@ -857,7 +858,7 @@ impl UiPump {
 
 /// 摘要上屏：任务收尾与失败重载共用（失败重载的摘要与计划页取自同一次后台开库）。
 pub(super) fn apply_summary(ui: &impl PumpView, state: &mut State, summary: &Summary) {
-    ui.set_summary(summary.description().into());
+    ui.set_summary(organizer_summary(summary).into());
     // 计数为显示用途，超出 i32 的极端值饱和显示即可。
     ui.set_plan_delete_count(i32::try_from(summary.planned_delete).unwrap_or(i32::MAX));
     ui.set_plan_move_count(i32::try_from(summary.planned_move).unwrap_or(i32::MAX));

@@ -58,8 +58,11 @@ fn clock(s: &str) -> Result<NaiveTime> {
 impl Form {
     fn prepare(&mut self, at: i64) -> Result<(i64, i64)> {
         self.keyword = self.keyword.trim().to_owned();
-        if self.keyword.is_empty() || self.capacity == 0 {
-            return Err("请填写会议地点和最少人数".into());
+        if self.keyword.is_empty() {
+            return Err("请填写会议地点".into());
+        }
+        if self.capacity == 0 {
+            return Err("最少人数须为正整数".into());
         }
         if self.interval == 0 {
             return Err("轮询间隔须为正整数".into());
@@ -274,8 +277,11 @@ pub fn query(
     epoch: &str,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Vec<Room>> {
-    if keyword.trim().is_empty() || capacity == 0 {
-        return Err("请输入会议地点和最少人数".into());
+    if keyword.trim().is_empty() {
+        return Err("请填写会议地点".into());
+    }
+    if capacity == 0 {
+        return Err("最少人数须为正整数".into());
     }
     let (name, secret) = store::credentials(epoch)?;
     let mut client = api::open(name, secret)?;

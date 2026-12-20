@@ -101,8 +101,7 @@ export component SnapPage inherits ScrollView {
                             recorded(a, b, c, d, e) => { root.snap-record-key(a, b, c, d, e); }
                         }
                         AppButton {
-                            text: root.snap-recording ? "取消录制" : "录制热键";
-                            width: 108px;
+                            text: root.snap-recording ? "取消录制" : "录制识别热键";
                             enabled: root.confirm-kind == 0 && root.editable;
                             clicked => {
                                 root.snap-copy-recording = false;
@@ -147,8 +146,7 @@ export component SnapPage inherits ScrollView {
                             recorded(a, b, c, d, e) => { root.snap-record-key(a, b, c, d, e); }
                         }
                         AppButton {
-                            text: root.snap-copy-recording ? "取消录制" : "录制热键";
-                            width: 108px;
+                            text: root.snap-copy-recording ? "取消录制" : "录制复制热键";
                             enabled: root.confirm-kind == 0 && root.editable;
                             clicked => {
                                 root.snap-recording = false;

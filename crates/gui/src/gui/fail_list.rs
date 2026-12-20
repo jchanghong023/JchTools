@@ -151,6 +151,89 @@ fn page_worker_preserves_cursor_and_distinguishes_lost_database_from_empty_page(
     assert!(failed.error.is_some() && failed.items.is_empty() && !failed.has_more);
 }
 
+#[cfg(test)]
+#[test]
+fn failure_list_summarizes_raw_engine_error_and_keeps_full_detail_in_database() {
+    let root = tempfile::tempdir().unwrap();
+    let task = root.path().join("task");
+    let db = Database::create(&task).unwrap();
+    let raw =
+        "解压失败（可能已损坏、加密或格式不受支持）: 7-Zip 退出码 2（警告也不视为完整成功）：\
+        ERROR: C:\\Users\\demo\\many\\fail_001_corrupt_archive.zip : \
+        C:\\Users\\demo\\many\\fail_001_corrupt_archive.zip | \
+        Open ERROR: Cannot open the file as [zip] archive | ERRORS: Is not archive";
+    db.log(
+        "解压",
+        "many/fail_001_corrupt_archive.zip",
+        "",
+        "失败",
+        raw,
+        0,
+    )
+    .unwrap();
+    db.log("解压", "other.zip", "", "失败", "自定义阶段错误", 0)
+        .unwrap();
+    drop(db);
+
+    let page = query_fail_page(&task, 0, 0, 9).unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(
+        page.items[0].reason,
+        "不是有效的压缩包或已损坏（详情见「进度与日志」）"
+    );
+    assert!(
+        !page.items[0].reason.contains("C:\\Users\\demo")
+            && !page.items[0].reason.contains("ERROR:"),
+        "{}",
+        page.items[0].reason
+    );
+    assert_eq!(page.items[1].reason, "自定义阶段错误");
+
+    // 完整原文仍保留在任务库中，界面通过「进度与日志」展示原始输出。
+    let db = Database::open_existing(&task).unwrap();
+    let stored: String = db
+        .conn
+        .query_row(
+            "SELECT reason FROM events WHERE source='many/fail_001_corrupt_archive.zip'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, raw);
+}
+
+/// 失败列表的展示摘要：7-Zip 原始 stderr 会重复完整路径并夹带英文报错，直接换行
+/// 会把单行撑高。这里只把可识别的引擎原始错误收成中文短句，任务库与「进度与日志」
+/// 仍保留完整原文。
+fn concise_failure_reason(reason: &str) -> String {
+    let summary = if reason.contains("Unsupported Method") {
+        "压缩包使用了不支持的压缩算法"
+    } else if reason.contains("Wrong password") || reason.contains("Data Error in encrypted file") {
+        "压缩包已加密或密码错误"
+    } else if reason.contains("CRC Failed") || reason.contains("Data Error") {
+        "压缩包数据损坏（校验失败）"
+    } else if reason.contains("Open ERROR: Cannot open the file as")
+        || reason.contains("Can not open the file as archive")
+        || reason.contains("Is not archive")
+    {
+        "不是有效的压缩包或已损坏"
+    } else if reason.contains("Unexpected end of archive") {
+        "压缩包不完整或已截断"
+    } else if let Some(rest) = reason.split_once("7-Zip 退出码 ").map(|(_, rest)| rest) {
+        let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        return if code.is_empty() {
+            "压缩包无法解开（7-Zip 解压失败；详情见「进度与日志」）".to_string()
+        } else {
+            format!("压缩包无法解开（7-Zip 退出码 {code}；详情见「进度与日志」）")
+        };
+    } else if reason.contains("解压失败（可能已损坏、加密或格式不受支持）") {
+        "解压失败：可能已损坏、加密或格式不受支持"
+    } else {
+        return reason.to_string();
+    };
+    format!("{summary}（详情见「进度与日志」）")
+}
+
 /// 查询一页失败项（U-10）：只在 worker 线程调用。隔离后位置按事件顺序归组——
 /// 一个失败包的「移入解压失败」记录紧跟该包的失败记录、且先于下一个失败记录
 /// （解压按包串行处理），据此把整组卷的隔离位置合并进同一项。
@@ -219,7 +302,7 @@ pub(super) fn query_fail_page(
                 .get(index + 1)
                 .map_or(upper_bound, |(next_id, ..)| *next_id);
             let mut moved = Vec::new();
-            let mut reason = reason.clone();
+            let mut reason = concise_failure_reason(reason);
             while quarantines.peek().is_some_and(|(qid, ..)| *qid < bound) {
                 let Some((_, target, result, detail)) = quarantines.next() else {
                     break;

@@ -1,7 +1,7 @@
 //! 规则面板行构建与联动：RuleSpec 解析、行可见性、容量解析与变更应用（自 gui.rs 拆分）。
 use super::ui_pump::PumpView;
 use super::{
-    apply_theme, default_tools, invalid_number_error, invalidate, refresh_scope_notice, Config,
+    apply_theme, default_tools, invalidate, refresh_scope_notice, rule_validation_error, Config,
     DeleteChoice, ModelRc, Rc, RefCell, Result, RuleRow, SharedString, State, Tier, Tool, VecModel,
 };
 use serde::Deserialize;
@@ -269,9 +269,7 @@ fn commit_rule(state: &mut State, key: &str, value: &serde_json::Value) -> Resul
     // Config 同步维护合并开关的影子键 detect_type。
     state.config.set_json(key, value.clone())?;
     // 立即反馈配置错误，包括已经保留的非法数字草稿，不等用户点击开始。
-    let validation = validate_tool_config(&state.config, state.tool);
-    let error = invalid_number_error(state, state.tool)
-        .or_else(|| validation.err().map(|error| format!("{error:#}")));
+    let error = rule_validation_error(state, state.tool);
     state.extract_generation += 1;
     Ok(error)
 }

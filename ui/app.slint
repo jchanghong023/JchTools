@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { ComboBox, ListView, TextEdit, Spinner, Palette } from "std-widgets.slint";
+import { ComboBox, ListView, TextEdit, Palette } from "std-widgets.slint";
 
 import { Design } from "./theme.slint";
 import { OrganizerPage } from "./pages/organizer.slint";
@@ -252,6 +252,7 @@ export component AppWindow inherits Window {
     in-out property <bool> proxy-sync-confirm-available: false;
     in-out property <string> proxy-conclusion: "正在读取代理配置…";
     in-out property <string> proxy-error;
+    in-out property <bool> proxy-has-issues: false;
     in-out property <string> proxy-system-state;
     in-out property <string> proxy-system-http;
     in-out property <string> proxy-system-https;
@@ -413,6 +414,7 @@ export component AppWindow inherits Window {
     callback window-drag-move(length,length);
     property <length> caption-area: 138px;
     property <length> rail-width: 216px;
+    private property <bool> open-welink-key;
     property <length> page-padding: 24px;
     // 普通页面共用 1120px 内容列宽；CodeAgent 按原型保持整幅工作区。
     property <length> content-max-width: root.active-page == PageKey.code-agent
@@ -437,6 +439,7 @@ export component AppWindow inherits Window {
     changed convert-runtime-saving => { root.pump-state-changed(); }
     changed snap-initializing => { root.pump-state-changed(); }
     changed active-page => {
+        if root.active-page != PageKey.settings { root.open-welink-key = false; }
         root.log-expanded = false;
         Meeting.action("page");
         root.scheduled-visible-changed(root.active-page == PageKey.scheduled-tasks);
@@ -509,15 +512,17 @@ export component AppWindow inherits Window {
                         vertical-stretch: 1;
                         content-width: self.visible-width;
                         VerticalLayout {
-                            width: tool-scroll.visible-width; spacing: 2px;
+                            width: tool-scroll.visible-width;
+                            spacing: root.height < 700px ? 0px : 2px;
                             for tool[index] in root.tools: VerticalLayout {
                                 // 注册表按类别排列；过滤后只给尚有结果的类别加标题。
                                 if index == 0 || root.tools[index - 1].category != tool.category: HorizontalLayout {
-                                    height: 22px; padding-left: 12px; padding-top: 4px;
+                                    height: root.height < 700px ? 20px : 22px;
+                                    padding-left: 12px; padding-top: root.height < 700px ? 0px : 4px;
                                     Muted { text: tool.category-name; font-size: Design.caption-size; color: Design.muted-2; font-weight: 600; vertical-alignment: center; }
                                 }
                                 NavItem {
-                                    height: 30px;
+                                    height: min(30px, 26px + floor((root.height - 620px) / 14px) * 1px);
                                     text: tool.name;
                                     icon: root.tool-icon(tool.page);
                                     icon-tint: tool.category == ToolCategory.files ? Design.nav-file
@@ -566,7 +571,7 @@ export component AppWindow inherits Window {
                             : "版本 " + root.app-version;
                             wrap: no-wrap; overflow: elide; vertical-alignment: center; }
                     }
-                    if root.busy: Spinner { width: 18px; height: 18px; }
+                    if root.busy: ProgressBar { width: 48px; progress: -1; }
                     if root.active-page == PageKey.markdown-converter: AppButton { text: "前往设置"; small: true;
                         enabled: root.confirm-kind == 0; clicked => { root.navigation(PageKey.settings); } }
                 }
@@ -709,6 +714,7 @@ if root.active-page == PageKey.git: GitPage {
         git-stop => root.git-stop();
     }
                 if root.active-page == PageKey.settings: settings-scroll := SettingsPage {
+                    open-welink-key: root.open-welink-key;
                     busy: root.busy;
                     confirm-kind: root.confirm-kind;
                     convert-initializing: root.convert-initializing;
@@ -898,7 +904,10 @@ if root.active-page == PageKey.git: GitPage {
                     operation-error: root.welink-operation-error;
                     start-forwarding => root.welink-start();
                     stop-forwarding => root.welink-stop();
-                    open-settings => root.navigation(PageKey.settings);
+                    open-settings => {
+                        root.open-welink-key = true;
+                        root.navigation(PageKey.settings);
+                    }
                 }
                 if root.active-page == PageKey.red-zone-clipboard: RedZoneClipboardPage {
                     confirm-kind: root.confirm-kind;
@@ -921,6 +930,7 @@ if root.active-page == PageKey.git: GitPage {
                     proxy-sync-confirm-available: root.proxy-sync-confirm-available;
                     proxy-conclusion: root.proxy-conclusion;
                     proxy-error: root.proxy-error;
+                    proxy-has-issues: root.proxy-has-issues;
                     proxy-system-state: root.proxy-system-state;
                     proxy-system-http: root.proxy-system-http;
                     proxy-system-https: root.proxy-system-https;
@@ -1008,7 +1018,14 @@ if root.active-page == PageKey.git: GitPage {
         background: Design.scrim;
         TouchArea { }
         // 风险提示紧邻确认操作，不随详情滚动。停止任务不需要勾选，使用紧凑布局。
-        Surface { width: 620px; height: root.confirm-kind == 3 ? 256px : 335px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; pop: true;
+        Surface {
+            width: root.confirm-kind == 2 ? 740px : 620px;
+            height: root.confirm-kind == 3 ? 256px : root.confirm-kind == 2
+                ? min(root.height - 64px, max(335px, summary-size.preferred-height + 252px)) : 335px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; pop: true;
+            summary-size := Label {
+                visible: false; width: 656px; text: root.confirm-text; wrap: word-wrap;
+            }
             background: Design.card;
             Rectangle {
                 y: parent.height - self.height; height: 76px; width: 100%;
@@ -1020,7 +1037,10 @@ if root.active-page == PageKey.git: GitPage {
             VerticalLayout { padding-left: 24px; padding-right: 24px; padding-top: 20px; padding-bottom: 24px; spacing: 12px;
                 VerticalLayout { vertical-stretch: 1; spacing: 8px;
                     Label { vertical-stretch: 0; text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; font-size: Design.title-size; font-weight: 600; vertical-alignment: center; }
-                    TextEdit { text: root.confirm-text; read-only: true; vertical-stretch: 1; }
+                    TextEdit {
+                        text: root.confirm-text; read-only: true; vertical-stretch: 1;
+                        font-size: Design.body-size; wrap: word-wrap;
+                    }
                     // 清点中及零发现都不允许执行，不把未发现的压缩包误报为待删除。
                     if root.confirm-kind != 1 || !root.confirm-pending: Label {
                         text: root.confirm-kind == 1 ? "完整解压后将永久删除原包及分卷"

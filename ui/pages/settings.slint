@@ -39,15 +39,15 @@ component BackgroundStatusRow inherits HorizontalLayout {
     cross-axis-alignment: start;
 
     Label {
-        text: root.value.name; font-weight: 600; wrap: char-wrap;
+        text: root.value.name; font-weight: 600; wrap: word-wrap;
         width: 176px;
     }
     VerticalLayout {
         spacing: Design.space-xs;
         min-width: 0px; horizontal-stretch: 1;
-        Muted { text: root.value.context; wrap: char-wrap; }
+        Muted { text: root.value.context; }
         if root.value.detail != "": Muted {
-            text: root.value.detail; wrap: char-wrap;
+            text: root.value.detail;
             color: root.value.failed ? Design.danger-ink : Design.text-muted;
         }
     }
@@ -77,6 +77,8 @@ component GroupTitle inherits Label {
 }
 
 export component SettingsPage inherits ScrollView {
+    in property <bool> open-welink-key;
+    content-y: root.open-welink-key ? min(0px, max(-key-heading.y, root.visible-height - root.content-height)) : 0px;
     in property <BackgroundView> background-view;
     in property <bool> busy;
     in property <int> confirm-kind;
@@ -267,7 +269,7 @@ export component SettingsPage inherits ScrollView {
             }
         }
 
-        GroupTitle { text: "账号与密钥"; }
+        key-heading := GroupTitle { text: "账号与密钥"; }
         Surface {
             vertical-stretch: 0;
             CardContent {
@@ -296,7 +298,7 @@ export component SettingsPage inherits ScrollView {
                             clicked => { root.submit-welink-key(); }
                         }
                         welink-key-clear-button := AppButton {
-                            text: "清除";
+                            text: "清除密钥"; destructive: true;
                             enabled: root.confirm-kind == 0 && root.can-edit-welink-key && root.welink-key.configured;
                             clicked => {
                                 welink-key-input.text = "";
@@ -335,11 +337,11 @@ export component SettingsPage inherits ScrollView {
                     HorizontalLayout {
                         spacing: Design.space-lg; cross-axis-alignment: start;
                         Label {
-                            text: "文档转换与图片 OCR：" + root.settings-document-status; wrap: char-wrap;
+                            text: "文档转换与图片 OCR：" + root.settings-document-status; wrap: word-wrap;
                             min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                         }
                         Label {
-                            text: "截图 OCR：" + root.settings-snapshot-status; wrap: char-wrap;
+                            text: "截图 OCR：" + root.settings-snapshot-status; wrap: word-wrap;
                             min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                         }
                     }
@@ -350,6 +352,11 @@ export component SettingsPage inherits ScrollView {
                     }
                 }
             }
+        }
+        if root.convert-initializing || root.convert-runtime-saving: ProgressBar { progress: -1; }
+        if root.settings-status != "": Label {
+            text: root.settings-status; wrap: word-wrap;
+            color: root.settings-audio-failed || root.settings-load-failed ? Design.danger-ink : Design.ink;
         }
         Surface {
             CardContent {
@@ -372,18 +379,13 @@ export component SettingsPage inherits ScrollView {
                     HorizontalLayout {
                         spacing: Design.space-lg; cross-axis-alignment: start;
                         Muted {
-                            text: "FFmpeg 及配套运行库：" + root.settings-ffmpeg-status; wrap: char-wrap;
+                            text: "FFmpeg 及配套运行库：" + root.settings-ffmpeg-status;
                             min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                         }
                         Muted {
-                            text: "SenseVoice / VAD 音频模型：" + root.settings-audio-model-status; wrap: char-wrap;
+                            text: "SenseVoice / VAD 音频模型：" + root.settings-audio-model-status;
                             min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                         }
-                    }
-                    if root.convert-initializing || root.convert-runtime-saving: ProgressBar { progress: -1; }
-                    if root.settings-status != "": Label {
-                        text: root.settings-status; wrap: char-wrap;
-                        color: root.settings-audio-failed || root.settings-load-failed ? Design.danger-ink : Design.ink;
                     }
                 }
             }

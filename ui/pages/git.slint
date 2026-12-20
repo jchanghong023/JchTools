@@ -43,7 +43,7 @@ export component GitPage inherits VerticalLayout {
     callback git-start();
     callback git-stop();
 
-    private property <bool> failed: root.git-state == "失败";
+    private property <bool> danger: root.git-state == "失败" || root.git-state == "冲突";
     private property <length> label-width: 64px;
     spacing: Design.space-sm;
 
@@ -84,7 +84,7 @@ export component GitPage inherits VerticalLayout {
             HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: center;
                 Muted { width: root.label-width; text: "总体状态"; wrap: no-wrap; }
                 GitValue { value: root.git-state == "" ? "—" : root.git-state;
-                    ink: root.failed ? Design.danger-ink : Design.text;
+                    ink: root.danger ? Design.danger-ink : Design.text;
                     weight: 600; show-hint: root.confirm-kind == 0 && root.git-state != ""; }
                 Muted { text: "已完成 / 总数"; wrap: no-wrap; horizontal-stretch: 0; }
                 Label { text: root.git-done + " / " + root.git-total; font-weight: 600; horizontal-stretch: 0; }
@@ -104,8 +104,8 @@ export component GitPage inherits VerticalLayout {
     VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
         Rectangle { height: 1px; background: Design.line; }
         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-            Dot { tone: root.failed ? Design.danger : root.busy ? Design.accent : Design.muted-2; }
-            GitValue { value: root.status; ink: root.failed ? Design.danger-ink : Design.text;
+            Dot { tone: root.danger ? Design.danger : root.busy ? Design.accent : Design.muted-2; }
+            GitValue { value: root.status; ink: root.danger ? Design.danger-ink : Design.text;
                 weight: 600; show-hint: root.confirm-kind == 0; }
             if root.busy: AppButton { text: "停止任务"; enabled: root.confirm-kind == 0; clicked => { root.git-stop(); } }
             if !root.busy: AppButton { text: "开始"; primary: true; icon: 10;

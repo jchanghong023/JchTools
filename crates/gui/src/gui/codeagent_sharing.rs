@@ -1,10 +1,10 @@
 //! 模型共享页面：已保存的接入配置、独立查询及本机管理。
-use jchtools_ui::PageKey;
 use super::{
     mpsc, wake_event_loop, AppWindow, ComponentHandle, Duration, Instant, Rc, RefCell,
     SharedString, VecModel,
 };
 use jchtools_codeagent::sharing::{self, Config, Monitor, Snapshot};
+use jchtools_ui::PageKey;
 use jchtools_ui::{CodeAgentSharing, SharingNodeRow, SharingUsageRow};
 use slint::{Model, ModelRc};
 
@@ -112,7 +112,7 @@ sharing_properties! {
     local_test_failed: bool => set_local_test_failed;
     node_range: i32 => set_node_range, get_node_range;
     nodes_busy: bool => set_nodes_busy, get_nodes_busy;
-    nodes_failed: bool => set_nodes_failed;
+    nodes_failed: bool => set_nodes_failed, get_nodes_failed;
     nodes_status: SharedString => set_nodes_status;
     nodes_at: SharedString => set_nodes_at;
     summary: SharedString => set_summary;
@@ -277,6 +277,7 @@ pub(super) struct SharingUi {
     config: Option<Config>,
     tab: i32,
     nodes_polled: Option<Instant>,
+    nodes_inflight: bool,
     nodes_time: fn() -> chrono::NaiveTime,
     remote: Option<NodeReport>,
     report_revision: u64,
@@ -307,6 +308,7 @@ impl Default for SharingUi {
             config: None,
             tab: 0,
             nodes_polled: None,
+            nodes_inflight: false,
             nodes_time: || chrono::Local::now().time(),
             report_revision: 0,
             remote: None,
@@ -364,15 +366,21 @@ impl SharingUi {
             return;
         };
         let version = match query {
-            Query::Nodes if self.tab == 1 && !view.get_nodes_busy() => {
+            Query::Nodes if self.tab == 1 && !self.nodes_inflight => {
                 if let Some(m) = &self.monitor {
                     if m.center || !m.center_status.is_empty() {
+                        self.nodes_polled = None;
                         self.show_local_nodes(view, m);
                         return;
                     }
                 }
                 self.nodes_polled = Some(Instant::now());
-                view.set_nodes_busy(true);
+                self.nodes_inflight = true;
+                // 后台重试期间保留上次错误和手动重试入口。
+                if !view.get_nodes_failed() {
+                    view.set_nodes_busy(true);
+                    view.set_nodes_status("".into());
+                }
                 self.report_revision
             }
             Query::Usage if self.tab == 2 && !view.get_usage_busy() => {
@@ -633,8 +641,9 @@ impl SharingUi {
                     Ok(m) => {
                         view.set_catalog_changed(m.catalog_changed);
                         if self.tab == 1 && (m.center || !m.center_status.is_empty()) {
-                            if view.get_nodes_busy() {
+                            if view.get_nodes_busy() || self.nodes_inflight {
                                 self.report_revision += 1;
+                                self.nodes_inflight = false;
                                 view.set_nodes_busy(false);
                             }
                             self.remote = None;
@@ -646,6 +655,10 @@ impl SharingUi {
                     }
                     Err(err) => {
                         if self.tab == 1 && self.monitor.as_ref().is_some_and(|m| m.center) {
+                            if view.get_nodes_busy() || self.nodes_inflight {
+                                self.report_revision += 1;
+                                self.nodes_inflight = false;
+                            }
                             nodes_error(view, &err);
                         }
                         self.monitor = None;
@@ -654,6 +667,7 @@ impl SharingUi {
                 }
             }
             Reply::Nodes(version, result) if version == self.report_revision => {
+                self.nodes_inflight = false;
                 view.set_nodes_busy(false);
                 if self
                     .monitor
@@ -741,7 +755,7 @@ impl SharingUi {
         }
         [
             self.nodes_polled
-                .filter(|_| self.tab == 1 && !view.get_nodes_busy())
+                .filter(|_| self.tab == 1 && !self.nodes_inflight)
                 .map(|last| last + NODES_POLL),
             (!view.get_busy() && !self.pending_monitor)
                 .then(|| self.polled.map_or(now, |last| last + MONITOR_POLL)),
@@ -784,6 +798,7 @@ impl SharingUi {
         self.report_revision += 1;
         self.remote = None;
         self.nodes_polled = None;
+        self.nodes_inflight = false;
         view.set_nodes_busy(false);
         view.set_usage_busy(false);
         if tab == 1 {
@@ -842,6 +857,7 @@ impl SharingUi {
 
 fn nodes_error(view: &impl SharingView, message: &str) {
     present_nodes(view, &[], "");
+    view.set_nodes_busy(false);
     view.set_nodes_failed(true);
     view.set_nodes_status(message.into());
 }
@@ -907,6 +923,11 @@ impl SharingUi {
         {
             self.polled = None;
         } else {
+            if self.nodes_inflight && view.get_nodes_failed() {
+                self.nodes_inflight = false;
+                self.report_revision += 1;
+            }
+            view.set_nodes_failed(false);
             self.request(view, Query::Nodes);
         }
     }
@@ -1578,6 +1599,111 @@ mod tests {
             Reply::Nodes(revision, Ok(("不应覆盖".into(), vec![]))),
         );
         assert_eq!(view.nodes_status.borrow().as_str(), "启动失败");
+    }
+
+    #[test]
+    fn failed_node_refresh_keeps_error_while_background_poll_continues() {
+        let (mut state, view) = isolated();
+        let message = "中心节点状态不可用：服务不可用，请检查地址和网络连接";
+        state.active = true;
+        state.config = Some(config());
+        view.set_tab(1);
+        state.sync_tab(&view);
+        let revision = state.report_revision;
+        assert!(view.get_nodes_busy());
+        assert!(matches!(
+            take_commands(&state).as_slice(),
+            [Command::Query(Query::Nodes, version, _)] if *version == revision
+        ));
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Err(message.into())),
+        );
+        assert!(!view.get_nodes_busy(), "错误态不能继续显示刷新中");
+        assert!(*view.nodes_failed.borrow());
+        assert_eq!(view.nodes_status.borrow().as_str(), message);
+        assert!(state.nodes_polled.is_some(), "失败后仍保留后台刷新期限");
+
+        let now = Instant::now();
+        state.nodes_polled = Some(now);
+        state.pending_monitor = true;
+        state.pump_view(&view, true, || now + NODES_POLL);
+        let commands = take_commands(&state);
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Query(Query::Nodes, version, _)] if *version == revision
+            ),
+            "后台刷新仍按期限发起"
+        );
+        assert!(!view.get_nodes_busy(), "后台刷新不能显示刷新中");
+        assert!(*view.nodes_failed.borrow(), "后台刷新不能提前清除错误");
+        assert_eq!(view.nodes_status.borrow().as_str(), message);
+
+        state.refresh_nodes(&view);
+        assert!(view.get_nodes_busy());
+        assert!(!*view.nodes_failed.borrow(), "重新检测时进入加载态");
+        assert_eq!(view.nodes_status.borrow().as_str(), "");
+        let retry = state.report_revision;
+        assert!(retry > revision, "手动重试替换在途的后台查询");
+        let commands = take_commands(&state);
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Query(Query::Nodes, version, _)] if *version == retry
+            ),
+            "后台在途不能阻碍手动重试"
+        );
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Err("旧错误".into())),
+        );
+        assert!(view.get_nodes_busy(), "旧回包不能结束新的加载态");
+        assert!(!*view.nodes_failed.borrow());
+        assert_eq!(view.nodes_status.borrow().as_str(), "");
+
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(retry, Err("仍不可用".into())),
+        );
+        assert!(!view.get_nodes_busy());
+        assert!(*view.nodes_failed.borrow());
+        assert_eq!(view.nodes_status.borrow().as_str(), "仍不可用");
+        assert!(state.nodes_polled.is_some(), "再次失败仍继续后台刷新");
+    }
+
+    #[test]
+    fn background_node_refresh_recovers_from_error_without_flashing_loading() {
+        let (mut state, view) = isolated();
+        state.active = true;
+        state.config = Some(config());
+        view.set_tab(1);
+        state.sync_tab(&view);
+        let revision = state.report_revision;
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Err("中心不可用".into())),
+        );
+        let now = Instant::now();
+        state.nodes_polled = Some(now);
+        state.pending_monitor = true;
+        state.pump_view(&view, true, || now + NODES_POLL);
+
+        assert!(!view.get_nodes_busy());
+        assert!(*view.nodes_failed.borrow());
+        attempt(
+            &mut state,
+            &view,
+            Reply::Nodes(revision, Ok(("恢复".into(), vec![]))),
+        );
+        assert!(!view.get_nodes_busy());
+        assert!(!*view.nodes_failed.borrow());
+        assert_eq!(view.nodes_status.borrow().as_str(), "");
+        assert_eq!(view.summary.borrow().as_str(), "恢复");
     }
 
     #[test]
