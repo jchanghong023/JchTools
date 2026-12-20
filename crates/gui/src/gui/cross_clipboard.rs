@@ -1,4 +1,6 @@
 //! CC：首帧后装配。界面只处理短文字和摘要，原件读取、Git、转换和剪贴板写入在后台。
+use jchtools_ui::PageKey;
+
 mod draft;
 mod runtime;
 use draft::{Draft, DraftView, EDIT_LIMIT};
@@ -342,7 +344,7 @@ pub(super) struct ClipboardController<R> {
     #[cfg(windows)]
     receiving: Cell<bool>,
     #[cfg(windows)]
-    receiver_attached: Cell<bool>,
+    receiver_reload: Cell<bool>,
     #[cfg(windows)]
     receiver_generation: Cell<u64>,
     revision: Cell<u64>,
@@ -470,7 +472,7 @@ fn copy_record(
 fn configuration(
     root: Result<PathBuf, String>,
 ) -> (Result<PathBuf, String>, Result<Settings, String>) {
-    let path = root.map(|dir| dir.join("cross-clipboard.json"));
+    let path = root.and_then(|dir| jchtools_cross_clipboard::settings_path(&dir));
     let settings = path
         .as_ref()
         .map_err(Clone::clone)
@@ -500,7 +502,7 @@ impl<R: Runtime> ClipboardController<R> {
             #[cfg(windows)]
             receiving: Cell::default(),
             #[cfg(windows)]
-            receiver_attached: Cell::default(),
+            receiver_reload: Cell::default(),
             #[cfg(windows)]
             receiver_generation: Cell::default(),
             revision: Cell::default(),
@@ -583,10 +585,12 @@ impl<R: Runtime> ClipboardController<R> {
             return;
         }
         v.set_error(SharedString::default());
-        self.restart(ui);
+        self.restart(ui, true);
     }
 
-    fn restart(self: &Rc<Self>, ui: &R::Ui) {
+    fn restart(self: &Rc<Self>, ui: &R::Ui, reload: bool) {
+        #[cfg(not(windows))]
+        let _ = reload;
         self.runtime.stop(Slot::Receive);
         let v = ui.clip();
         let old = v.get_repository();
@@ -603,7 +607,7 @@ impl<R: Runtime> ClipboardController<R> {
         v.set_status(receiver_label(&settings).into());
         drop(settings);
         #[cfg(windows)]
-        self.observe_receiver();
+        self.observe_receiver(reload);
     }
 
     fn entries(&self) -> Vec<Record> {
@@ -622,8 +626,8 @@ impl<R: Runtime> ClipboardController<R> {
     }
 
     #[cfg(windows)]
-    fn observe_receiver(self: &Rc<Self>) {
-        self.receiver_attached.set(false);
+    fn observe_receiver(self: &Rc<Self>, reload: bool) {
+        self.receiver_reload.set(reload);
         self.receiver_generation
             .set(self.receiver_generation.get().wrapping_add(1));
         let weak = Rc::downgrade(self);
@@ -633,19 +637,19 @@ impl<R: Runtime> ClipboardController<R> {
             Duration::from_secs(1),
             move || {
                 if let Some(this) = weak.upgrade() {
-                    let reload = !this.receiver_attached.get();
+                    let reload = this.receiver_reload.get();
                     if reload
                         || this
                             .runtime
                             .ui()
-                            .is_some_and(|ui| ui.active_tool() == "cross-clipboard")
+                            .is_some_and(|ui| ui.screen() == PageKey::CrossClipboard)
                     {
                         this.poll_receiver(reload);
                     }
                 }
             },
         );
-        self.poll_receiver(true);
+        self.poll_receiver(reload);
     }
 
     #[cfg(windows)]
@@ -654,6 +658,9 @@ impl<R: Runtime> ClipboardController<R> {
             return;
         }
         self.receiving.set(true);
+        if reload {
+            self.receiver_reload.set(false);
+        }
         let generation = self.receiver_generation.get();
         let existing = self.last_remote.borrow().entries.clone();
         let io = self.runtime.io();
@@ -669,22 +676,23 @@ impl<R: Runtime> ClipboardController<R> {
             move |this, ui, result| {
                 this.receiving.set(false);
                 if generation != this.receiver_generation.get() {
-                    this.poll_receiver(true);
+                    this.poll_receiver(this.receiver_reload.get());
                     return;
                 }
                 let v = ui.clip();
                 let (status, rows) = match result {
                     Ok(result) => result,
                     Err(error) => {
-                        if reload && !this.settings.borrow().repository.is_empty() {
-                            v.set_error(error.into());
+                        // 初次观察只读；只有用户保存触发的重载失败才等待下次重试。
+                        if reload {
+                            this.receiver_reload.set(true);
+                            if !this.settings.borrow().repository.is_empty() {
+                                v.set_error(error.into());
+                            }
                         }
                         return;
                     }
                 };
-                if reload {
-                    this.receiver_attached.set(true);
-                }
                 let mut previous = this.last_remote.borrow_mut();
                 let RemoteUpdate {
                     status,
@@ -773,7 +781,7 @@ impl<R: Runtime> ClipboardController<R> {
             || self
                 .runtime
                 .ui()
-                .is_none_or(|ui| ui.screen() != 12 || ui.confirm_open())
+                .is_none_or(|ui| ui.screen() != PageKey::CrossClipboard || ui.confirm_open())
         {
             return;
         }
@@ -1029,7 +1037,7 @@ fn wire_with_runtime<R: Runtime<Ui = AppWindow>>(
     on!(on_test_connection(raw) => |this, ui| this.test_connection(&ui, &raw));
     #[cfg(windows)]
     on!(on_to_tray() => |this, ui| this.to_tray(&ui));
-    controller.restart(ui);
+    controller.restart(ui, false);
     controller
 }
 

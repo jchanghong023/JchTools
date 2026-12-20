@@ -4,7 +4,7 @@ use super::settings::AssetChecks;
 use super::BufReader;
 use super::{
     ensure_snap_supervisor, snap_ocr_assets, snap_send_command, wake_event_loop, AppWindow, Arc,
-    ComponentHandle, Duration, Instant, Ordering, Path, Rc, RefCell, Result, SnapCommand,
+    ComponentHandle, Duration, Instant, Ordering, PageKey, Path, Rc, RefCell, Result, SnapCommand,
     SnapMessage, State,
 };
 #[cfg(all(test, not(windows)))]
@@ -204,11 +204,42 @@ pub(super) fn missing_snap_probe_pipe(command: &str, stage: &str, error_code: Op
 /// 每条请求打开独立管道连接；服务重启时无需保存失效句柄。
 #[cfg(windows)]
 pub(super) fn snap_pipe_request(request: &serde_json::Value) -> Result<serde_json::Value, String> {
-    snap_pipe_request_on(
+    snap_service_exchange(request)?.0
+}
+
+/// 只有未创建管道可启动宿主；对端异常或归属不明时保留其原状态。
+pub(super) fn snap_service_probe(
+    request: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, String> {
+    #[cfg(windows)]
+    {
+        let (result, connect_error) = snap_service_exchange(request)?;
+        if missing_snap_probe_pipe("ping", "connect", connect_error) {
+            return Ok(None);
+        }
+        result.map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        snap_pipe_request(request).map(Some)
+    }
+}
+
+#[cfg(windows)]
+fn snap_service_exchange(request: &serde_json::Value) -> Result<PipeResult, String> {
+    use jchtools_foundation::app_exit::ControlEndpoint;
+    Ok(snap_pipe_exchange(
         &snap_ocr_assets::pipe_name()?,
         request,
         SNAP_PIPE_READ_TIMEOUT,
-    )
+        |pid| {
+            if ControlEndpoint::Background.owns_pid(pid) {
+                Ok(())
+            } else {
+                Err("无法确认当前安装与会话的后台；若旧版仍在运行，请先退出旧版或完成安装维护".into())
+            }
+        },
+    ))
 }
 
 /// 截图服务读响应的 deadline（C-1）：监督线程是全部管道命令的唯一串行执行者，
@@ -223,16 +254,6 @@ const SNAP_PIPE_CONNECT_WINDOW: Duration = Duration::from_secs(2);
 #[cfg(any(windows, test))]
 type PipeResult = (Result<serde_json::Value, String>, Option<i32>);
 
-/// 在指定命名管道上执行一次读响应带 deadline 的单连接请求。
-#[cfg(windows)]
-pub(super) fn snap_pipe_request_on(
-    pipe: &str,
-    request: &serde_json::Value,
-    read_timeout: Duration,
-) -> Result<serde_json::Value, String> {
-    snap_pipe_exchange(pipe, request, read_timeout, |_| Ok(())).0
-}
-
 #[cfg(windows)]
 fn snap_pipe_exchange(
     pipe: &str,
@@ -245,8 +266,14 @@ fn snap_pipe_exchange(
         request,
         read_timeout,
         || {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
             let mut options = std::fs::OpenOptions::new();
-            options.read(true).write(true);
+            options
+                .read(true)
+                .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION);
             connect_snap_pipe(|| options.open(pipe), Instant::now, std::thread::sleep)
         },
         authorize,
@@ -386,8 +413,6 @@ fn snap_pipe_exchange_with<P: SnapPipe>(
                     | "save-settings"
                     | "save-copy-settings"
                     | "check-updates"
-                    | "can-shutdown-for-update"
-                    | "shutdown-for-update"
             )
         })
         .unwrap_or("other");
@@ -563,7 +588,7 @@ fn identify_snap_worker(
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    identify_snap_worker_with(
+    let (process, image) = identify_snap_worker_with(
         pid,
         |pid| {
             // SAFETY: 仅查询映像及等待已连接的管道进程，不继承句柄，不请求终止权限。
@@ -587,7 +612,11 @@ fn identify_snap_worker(
             };
             queried != 0
         },
-    )
+    )?;
+    if !jchtools_foundation::process_identity::same_user_session(&process)? {
+        return Err("截图后台不属于当前登录会话，未发送更新请求".into());
+    }
+    Ok((process, image))
 }
 
 #[cfg(windows)]
@@ -639,7 +668,7 @@ fn is_snap_worker_of_install(
 ) -> Result<bool, String> {
     let worker = resolve_main_exe()
         .map_err(|error| format!("无法定位当前安装：{error}"))?
-        .with_file_name("snap-ocr-worker.exe");
+        .with_file_name(jchtools_foundation::app_identity::BACKGROUND_EXE);
     let image = image
         .canonicalize()
         .map_err(|error| format!("无法核实截图后台路径：{error}"))?;
@@ -688,7 +717,7 @@ pub(super) fn snap_pipe_request(_request: &serde_json::Value) -> Result<serde_js
 
 /// 热键录制时 Shift+数字行/标点在 US 布局下的反向映射表（E-4）：带 Shift 的按键
 /// 事件文本是布局映射后的符号（如 Shift+7 → "&"），录制必须还原回基础键。
-/// 本表必须与 optional/snap-ocr-worker 侧录制逻辑的同一映射逐对保持一致
+/// 本表必须与 apps/background 侧录制逻辑的同一映射逐对保持一致
 /// （US 布局主键区 Shift 符号共 21 对：数字行 10 对 + 标点 11 对）。
 pub(super) const SNAP_SHIFT_SYMBOL_BASE: [(char, char); 21] = [
     ('!', '1'),
@@ -846,7 +875,7 @@ pub(super) fn format_copy_kb(bytes: usize) -> String {
 }
 
 fn snap_settings_request(
-    screen: i32,
+    screen: PageKey,
     hotkey: &str,
     hotkey_draft: &str,
     autostart: bool,
@@ -855,8 +884,8 @@ fn snap_settings_request(
     // 两个页面分别编辑一个字段；另一个字段保留已生效的值。
     serde_json::json!({
         "command": "save-settings",
-        "hotkey": if screen == 7 { hotkey } else { hotkey_draft },
-        "autostart": if screen == 6 { autostart } else { autostart_draft },
+        "hotkey": if screen == PageKey::Settings { hotkey } else { hotkey_draft },
+        "autostart": if screen == PageKey::SnapOcr { autostart } else { autostart_draft },
     })
 }
 
@@ -930,7 +959,7 @@ fn apply_recorded_hotkey(
 fn prepare_snap_settings(ui: &AppWindow) -> serde_json::Value {
     ui.set_snap_request_pending(true);
     snap_settings_request(
-        ui.get_screen(),
+        ui.get_active_page(),
         ui.get_snap_hotkey().as_str(),
         ui.get_snap_hotkey_draft().as_str(),
         ui.get_snap_autostart(),
@@ -1293,7 +1322,7 @@ mod tests {
         ui.invoke_snap_draft_autostart(true);
         assert!(!ui.get_snap_autostart());
 
-        ui.set_screen(6);
+        ui.set_active_page(PageKey::SnapOcr);
         ui.invoke_snap_save_settings();
         assert!(ui.get_snap_request_pending());
         assert_eq!(fixture.request(), json!({
@@ -1307,7 +1336,7 @@ mod tests {
         assert_eq!(ui.get_snap_hotkey(), "Alt+C");
         assert_eq!(ui.get_snap_hotkey_draft(), "Ctrl+C");
 
-        ui.set_screen(7);
+        ui.set_active_page(PageKey::Settings);
         ui.invoke_snap_save_settings();
         assert_eq!(fixture.request(), json!({
             "command": "save-settings", "hotkey": "Alt+C", "autostart": true,
@@ -1660,8 +1689,8 @@ mod tests {
         let install = current.path().join("当前安装");
         std::fs::create_dir(&install).unwrap();
         let current_exe = install.canonicalize().unwrap().join("app.exe");
-        let worker = install.join("snap-ocr-worker.exe");
-        let other_worker = sibling.path().join("snap-ocr-worker.exe");
+        let worker = install.join("JchTools.Background.exe");
+        let other_worker = sibling.path().join("JchTools.Background.exe");
         std::fs::write(&worker, []).unwrap();
         std::fs::write(&other_worker, []).unwrap();
 
@@ -1671,7 +1700,7 @@ mod tests {
         let send_update = |can_open: bool, image: Option<&Path>, response: &'static [u8], connect_error| {
             writes.borrow_mut().clear();
             snap_update_request_with(
-                "shutdown-for-update",
+                "check-updates",
                 |request, authorize| snap_pipe_exchange_with(
                     "memory",
                     request,
@@ -1744,7 +1773,7 @@ mod tests {
         assert!(Rc::ptr_eq(&peer, &opened.borrow().upgrade().unwrap()));
         assert_eq!(*peer, 48);
         let request: serde_json::Value = serde_json::from_slice(&writes.borrow()).unwrap();
-        assert_eq!(request["command"], "shutdown-for-update");
+        assert_eq!(request["command"], "check-updates");
     }
 
     #[derive(Default)]
@@ -1861,13 +1890,16 @@ mod tests {
     fn update_verifies_install_directory_not_just_worker_name() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let image = first.path().join("snap-ocr-worker.exe");
-        let other = second.path().join("snap-ocr-worker.exe");
+        let image = first.path().join("JchTools.Background.exe");
+        let other = second.path().join("JchTools.Background.exe");
+        let legacy = first.path().join("snap-ocr-worker.exe");
         std::fs::write(&image, "").unwrap();
         std::fs::write(&other, "").unwrap();
+        std::fs::write(&legacy, "").unwrap();
         let locate = || Ok(first.path().canonicalize()?.join("app.exe"));
         assert_eq!(is_snap_worker_of_install(&image, locate), Ok(true));
         assert_eq!(is_snap_worker_of_install(&other, locate), Ok(false));
+        assert_eq!(is_snap_worker_of_install(&legacy, locate), Ok(false));
         assert!(
             is_snap_worker_of_install(&first.path().join("missing.exe"), locate)
                 .unwrap_err()

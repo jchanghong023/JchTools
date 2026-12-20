@@ -1,7 +1,7 @@
 //! 会议预约界面。网络、凭据和状态读写都由工作线程执行。
 use chrono::{Datelike, NaiveDate};
 use jchtools_meeting_booking::{self as mb, Form, Phase, Task};
-use jchtools_ui::{AppWindow, Meeting, MeetingRoom};
+use jchtools_ui::{AppWindow, Meeting, MeetingRoom, PageKey};
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel};
 use std::{
     collections::BTreeSet,
@@ -37,11 +37,11 @@ impl Revisions {
         Some(self.status.load(Ordering::Relaxed))
     }
 
-    fn finish_poll(&self, version: u64, screen: i32) -> PollResult {
+    fn finish_poll(&self, version: u64, screen: PageKey) -> PollResult {
         self.reading.store(false, Ordering::Relaxed);
         if self.status.load(Ordering::Relaxed) == version {
             PollResult::Apply
-        } else if matches!(screen, 7 | 11) {
+        } else if matches!(screen, PageKey::Settings | PageKey::Meeting) {
             PollResult::Retry
         } else {
             PollResult::Ignore
@@ -61,8 +61,8 @@ impl Revisions {
         self.search.load(Ordering::Relaxed) == version
     }
 
-    fn accepts_search(&self, version: u64, screen: i32) -> bool {
-        screen == 11 && self.search_is_current(version)
+    fn accepts_search(&self, version: u64, screen: PageKey) -> bool {
+        screen == PageKey::Meeting && self.search_is_current(version)
     }
 
     fn login_is_current(&self, serial: u64) -> bool {
@@ -391,7 +391,7 @@ fn finish_search(
     v: &Meeting<'_>,
     rev: &Revisions,
     version: u64,
-    screen: i32,
+    screen: PageKey,
     selected: &BTreeSet<String>,
     result: mb::Result<Vec<mb::Room>>,
 ) {
@@ -557,19 +557,19 @@ enum PollMode {
     Repeat,
 }
 
-fn change_page(v: &Meeting<'_>, rev: &Revisions, screen: i32) -> PollMode {
+fn change_page(v: &Meeting<'_>, rev: &Revisions, screen: PageKey) -> PollMode {
     rev.invalidate_interactive_requests();
     rev.invalidate_status();
     v.set_testing(false);
     v.set_querying(false);
-    if screen != 7 {
+    if screen != PageKey::Settings {
         v.set_password("".into());
         v.set_feedback("".into());
         v.set_account(v.get_saved());
     }
     match screen {
-        7 => PollMode::Once,
-        11 => PollMode::Repeat,
+        PageKey::Settings => PollMode::Once,
+        PageKey::Meeting => PollMode::Repeat,
         _ => PollMode::None,
     }
 }
@@ -702,7 +702,7 @@ impl Completion {
         self,
         v: &Meeting<'_>,
         rev: &Revisions,
-        screen: i32,
+        screen: PageKey,
         tomorrow: impl FnOnce() -> NaiveDate,
     ) -> Option<Job> {
         match self {
@@ -734,7 +734,7 @@ fn route_action(
     v: &Meeting<'_>,
     rev: &Revisions,
     action: &str,
-    screen: i32,
+    screen: PageKey,
     blocked: impl FnOnce() -> bool,
     tomorrow: impl FnOnce() -> NaiveDate,
 ) -> Option<Effect> {
@@ -748,10 +748,10 @@ fn route_action(
     if blocked() {
         return None;
     }
-    if screen == 7 {
+    if screen == PageKey::Settings {
         return Job::credentials(v, rev, action).map(Effect::Run);
     }
-    if screen != 11 {
+    if screen != PageKey::Meeting {
         return None;
     }
     let booking = match action {
@@ -819,7 +819,7 @@ fn spawn(ui: &AppWindow, rev: &Arc<Revisions>, job: Job) {
             if let Some(job) = completion.apply(
                 &ui.global::<Meeting<'_>>(),
                 &rev,
-                ui.get_screen(),
+                ui.get_active_page(),
                 mb::tomorrow,
             ) {
                 spawn(&ui, &rev, job);
@@ -873,7 +873,7 @@ impl Observer {
             &v,
             rev,
             action,
-            ui.get_screen(),
+            ui.get_active_page(),
             || exit_paused() || ui.get_confirm_kind() != 0,
             mb::tomorrow,
         );
@@ -1093,7 +1093,7 @@ mod tests {
 
     fn search_version(view: &Meeting<'_>, rev: &Revisions, action: &str) -> u64 {
         let Some(Effect::Search(Some(version))) =
-            route_action(view, rev, action, 11, || false, tomorrow)
+            route_action(view, rev, action, PageKey::Meeting, || false, tomorrow)
         else {
             panic!("未受理查询：{action}");
         };
@@ -1108,17 +1108,17 @@ mod tests {
         let rev = observer.rev.as_ref();
         let backend = Offline::with_account("旧账号");
 
-        ui.set_screen(11);
+        ui.set_active_page(PageKey::Meeting);
         ui.set_confirm_kind(1);
         let old = submitted(&ui, &observer, "page").run(rev, &backend);
         backend.0.borrow_mut().0 = "新账号".into();
-        ui.set_screen(7);
+        ui.set_active_page(PageKey::Settings);
         observer.action(&ui, "page", || false, |_| panic!("旧读取尚未结束"));
-        let retry = old.apply(&view, rev, ui.get_screen(), tomorrow).unwrap();
+        let retry = old.apply(&view, rev, ui.get_active_page(), tomorrow).unwrap();
         assert!(!view.get_loaded(), "导航后不能显示旧请求的结果");
         let _ = retry
             .run(rev, &backend)
-            .apply(&view, rev, ui.get_screen(), tomorrow);
+            .apply(&view, rev, ui.get_active_page(), tomorrow);
         assert_eq!(view.get_saved().as_str(), "新账号");
 
         {
@@ -1127,10 +1127,10 @@ mod tests {
             state.1 = "replacement".into();
         }
         let before_leaving = Job::poll(&view, rev).unwrap().run(rev, &backend);
-        ui.set_screen(0);
+        ui.set_active_page(PageKey::Organizer);
         observer.action(&ui, "page", || false, |_| panic!("无关页面不读账号"));
         assert!(before_leaving
-            .apply(&view, rev, ui.get_screen(), tomorrow)
+            .apply(&view, rev, ui.get_active_page(), tomorrow)
             .is_none());
         assert_eq!(view.get_saved().as_str(), "新账号");
     }
@@ -1142,11 +1142,11 @@ mod tests {
         let observer = Observer::default();
         let rev = &observer.rev;
         let backend = Offline::with_account("甲");
-        ui.set_screen(11);
+        ui.set_active_page(PageKey::Meeting);
         let _ = Job::poll(&view, rev)
             .unwrap()
             .run(rev, &backend)
-            .apply(&view, rev, 11, tomorrow);
+            .apply(&view, rev, PageKey::Meeting, tomorrow);
         view.set_specific(true);
         view.set_location(" 主楼 ".into());
         view.set_people("12".into());
@@ -1161,7 +1161,7 @@ mod tests {
         let completion = query.run(rev, &backend);
         assert!(rev.has_worker(), "退出仍须等待已发出的查询");
         drop(outstanding);
-        let _ = completion.apply(&view, rev, 11, tomorrow);
+        let _ = completion.apply(&view, rev, PageKey::Meeting, tomorrow);
         assert_eq!(view.get_rooms().row_count(), 2);
         change_selection(&view, 1, true);
 
@@ -1169,7 +1169,7 @@ mod tests {
         let refresh = Job::search(&view, rev, version)
             .unwrap()
             .run(rev, &backend);
-        let _ = refresh.apply(&view, rev, 11, tomorrow);
+        let _ = refresh.apply(&view, rev, PageKey::Meeting, tomorrow);
         assert_eq!(
             choices(view.get_rooms().iter()),
             BTreeSet::from(["B".into()])
@@ -1180,7 +1180,7 @@ mod tests {
             .unwrap()
             .run(rev, &backend);
         observer.action(&ui, "new", || false, |_| panic!("新草稿不提交任务"));
-        let _ = stale.apply(&view, rev, 11, tomorrow);
+        let _ = stale.apply(&view, rev, PageKey::Meeting, tomorrow);
         assert!(view.get_fresh() && !view.get_querying());
         assert_eq!(view.get_rooms().row_count(), 0);
         #[cfg(windows)]
@@ -1188,7 +1188,7 @@ mod tests {
 
         observer.action(&ui, "query", || true, |_| panic!("暂停时不提交查询"));
         observer.action(&ui, "unknown", || false, |_| panic!("忽略未知操作"));
-        ui.set_screen(0);
+        ui.set_active_page(PageKey::Organizer);
         observer.action(&ui, "start", || false, |_| panic!("无关页面不能提交预约"));
         assert!(!view.get_pending() && !view.get_querying());
     }
@@ -1200,26 +1200,26 @@ mod tests {
         let observer = Observer::default();
         let rev = observer.rev.as_ref();
         let backend = Offline::with_account("旧账号");
-        ui.set_screen(7);
+        ui.set_active_page(PageKey::Settings);
         let _ = submitted(&ui, &observer, "page")
             .run(rev, &backend)
-            .apply(&view, rev, 7, tomorrow);
+            .apply(&view, rev, PageKey::Settings, tomorrow);
         view.set_account("甲".into());
         view.set_password("示例密钥".into());
         let test = submitted(&ui, &observer, "test").run(rev, &backend);
         view.set_password("错误密码".into());
         observer.action(&ui, "credentials", || false, |_| panic!("编辑不应提交凭据"));
-        let _ = test.apply(&view, rev, 7, tomorrow);
+        let _ = test.apply(&view, rev, PageKey::Settings, tomorrow);
         assert!(!view.get_testing() && view.get_feedback().is_empty());
 
         let _ = submitted(&ui, &observer, "test")
             .run(rev, &backend)
-            .apply(&view, rev, 7, tomorrow);
+            .apply(&view, rev, PageKey::Settings, tomorrow);
         assert_eq!(view.get_feedback().as_str(), "凭据不正确");
         view.set_password("示例密钥".into());
         let save = submitted(&ui, &observer, "save");
         assert!(Job::poll(&view, rev).is_none(), "保存时不能读旧凭据");
-        let _ = save.run(rev, &backend).apply(&view, rev, 7, tomorrow);
+        let _ = save.run(rev, &backend).apply(&view, rev, PageKey::Settings, tomorrow);
         assert_eq!(view.get_saved().as_str(), "甲");
         assert_eq!(view.get_feedback().as_str(), "已保存");
         assert!(view.get_password().is_empty() && !view.get_saving());
@@ -1227,7 +1227,7 @@ mod tests {
         view.set_password("草稿密码".into());
         let _ = submitted(&ui, &observer, "clear")
             .run(rev, &backend)
-            .apply(&view, rev, 7, tomorrow);
+            .apply(&view, rev, PageKey::Settings, tomorrow);
         assert!(view.get_saved().is_empty() && view.get_password().is_empty());
         assert_eq!(view.get_feedback().as_str(), "已清除");
     }
@@ -1239,11 +1239,11 @@ mod tests {
         let observer = Observer::default();
         let rev = observer.rev.as_ref();
         let backend = Offline::with_account("甲");
-        ui.set_screen(11);
+        ui.set_active_page(PageKey::Meeting);
         let _ = Job::poll(&view, rev)
             .unwrap()
             .run(rev, &backend)
-            .apply(&view, rev, 11, tomorrow);
+            .apply(&view, rev, PageKey::Meeting, tomorrow);
         view.set_people("8".into());
         view.set_interval("3".into());
         view.set_topic("评审".into());
@@ -1256,26 +1256,26 @@ mod tests {
         let start = submitted(&ui, &observer, "start");
         view.set_topic("未提交的编辑".into());
         observer.action(&ui, "erase", || false, |_| panic!("启动未完成时不得清空历史"));
-        let _ = start.run(rev, &backend).apply(&view, rev, 11, tomorrow);
+        let _ = start.run(rev, &backend).apply(&view, rev, PageKey::Meeting, tomorrow);
         assert!(view.get_active() && !view.get_pending());
         assert_eq!(view.get_topic().as_str(), "评审");
         assert_eq!(view.get_logs().as_str(), "已启动");
 
         let obsolete = submitted(&ui, &observer, "erase");
         backend.0.borrow_mut().2.id = "replacement".into();
-        let _ = obsolete.run(rev, &backend).apply(&view, rev, 11, tomorrow);
+        let _ = obsolete.run(rev, &backend).apply(&view, rev, PageKey::Meeting, tomorrow);
         assert_eq!(view.get_task_id().as_str(), "replacement");
         assert_eq!(view.get_logs().as_str(), "已启动");
         assert_eq!(view.get_error().as_str(), "任务已切换");
 
         let _ = submitted(&ui, &observer, "stop")
             .run(rev, &backend)
-            .apply(&view, rev, 11, tomorrow);
+            .apply(&view, rev, PageKey::Meeting, tomorrow);
         assert!(!view.get_active() && !view.get_pending());
         assert_eq!(view.get_logs().as_str(), "已启动");
         let _ = submitted(&ui, &observer, "erase")
             .run(rev, &backend)
-            .apply(&view, rev, 11, tomorrow);
+            .apply(&view, rev, PageKey::Meeting, tomorrow);
         assert!(view.get_logs().is_empty() && view.get_error().is_empty());
     }
 
@@ -1384,7 +1384,7 @@ mod tests {
             &view,
             &rev,
             first,
-            11,
+            PageKey::Meeting,
             &BTreeSet::new(),
             Ok(vec![room("A"), room("B")]),
         );
@@ -1407,7 +1407,7 @@ mod tests {
             &view,
             &rev,
             first,
-            11,
+            PageKey::Meeting,
             &BTreeSet::new(),
             Ok(vec![room("A")]),
         );
@@ -1416,7 +1416,7 @@ mod tests {
             &view,
             &rev,
             latest,
-            11,
+            PageKey::Meeting,
             &BTreeSet::new(),
             Err("网络不可用".into()),
         );
@@ -1770,12 +1770,12 @@ mod tests {
         let first = rev.begin_poll(false, false).unwrap();
         assert!(rev.begin_poll(false, false).is_none());
         rev.invalidate_status();
-        assert!(matches!(rev.finish_poll(first, 7), PollResult::Retry));
+        assert!(matches!(rev.finish_poll(first, PageKey::Settings), PollResult::Retry));
         let second = rev.begin_poll(false, false).unwrap();
-        assert!(matches!(rev.finish_poll(second, 11), PollResult::Apply));
+        assert!(matches!(rev.finish_poll(second, PageKey::Meeting), PollResult::Apply));
         let third = rev.begin_poll(false, false).unwrap();
         rev.invalidate_status();
-        assert!(matches!(rev.finish_poll(third, 0), PollResult::Ignore));
+        assert!(matches!(rev.finish_poll(third, PageKey::Organizer), PollResult::Ignore));
     }
 
     #[test]
@@ -1850,8 +1850,8 @@ mod tests {
         let login = Foreground::new(&rev);
         let query_version = rev.search.load(Ordering::Relaxed);
         let login_version = rev.login.load(Ordering::Relaxed);
-        assert!(rev.accepts_search(query_version, 11));
-        assert!(!rev.accepts_search(query_version, 7));
+        assert!(rev.accepts_search(query_version, PageKey::Meeting));
+        assert!(!rev.accepts_search(query_version, PageKey::Settings));
         assert_eq!(
             rev.login_feedback(login_version, Ok(())).as_deref(),
             Some("验证成功")
@@ -1862,7 +1862,7 @@ mod tests {
             Some("过期")
         );
         drop(observer);
-        assert!(!rev.accepts_search(query_version, 11));
+        assert!(!rev.accepts_search(query_version, PageKey::Meeting));
         assert!(rev.login_feedback(login_version, Ok(())).is_none());
         drop(search);
         assert!(rev.has_worker(), "退出仍须等待另一个前台操作");
@@ -1876,7 +1876,7 @@ mod tests {
         let ui = model();
         let observer = Observer::default();
         let view = ui.global::<Meeting<'_>>();
-        ui.set_screen(11);
+        ui.set_active_page(PageKey::Meeting);
         view.set_specific(true);
         view.set_location("主楼".into());
         view.set_people("8".into());
@@ -1891,7 +1891,7 @@ mod tests {
         observer.stop_for_exit();
         assert!(observer.active(), "关闭仍等待已经启动的工作");
         assert!(Job::search(&view, &observer.rev, queued).is_none());
-        let _ = response.apply(&view, &observer.rev, 11, tomorrow);
+        let _ = response.apply(&view, &observer.rev, PageKey::Meeting, tomorrow);
         assert_eq!(view.get_rooms().row_count(), 0);
         drop(worker);
         assert!(!observer.active(), "防抖必须取消，最后一个工作结束后可以退出");

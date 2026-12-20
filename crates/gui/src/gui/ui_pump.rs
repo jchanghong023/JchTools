@@ -2,7 +2,7 @@
 use super::{
     apply_idle_directory_messages, control, gui_activity_in_flight, log_panel_text,
     log_panel_visible, push_event_log, wake_event_loop, AppWindow, Cell, ComponentHandle,
-    ConvertCounts, Duration, EventSender, FailChannelMsg, FailRow, Instant, Ordering, PathBuf, Rc,
+    ConvertCounts, Duration, EventSender, FailChannelMsg, FailRow, Instant, PageKey, PathBuf, Rc,
     RefCell, RuntimeMode, SnapMessage, State, Summary, VecModel, FAIL_REFRESH_MIN,
 };
 use slint::{Timer, TimerMode};
@@ -151,7 +151,7 @@ impl UiPump {
         progress_running: impl FnOnce() -> bool,
         mut update_timer: impl FnMut(TimerChange),
     ) {
-        let observing = ui.get_active_tool_id() == "codeagent";
+        let observing = ui.get_active_page() == PageKey::CodeAgent;
         if schedule.codeagent_observing.replace(observing) != observing {
             ui.observe_codeagent(&self.state, observing);
         }
@@ -175,10 +175,6 @@ impl UiPump {
 
     /// 一次刷新：排空事件 → 日志上屏 → 失败列表 → 实时指标。
     fn run_with_clock(&self, ui: &impl PumpView, now: impl Fn() -> Instant) {
-        self.state
-            .borrow()
-            .snap_foreground_busy
-            .store(gui_activity_in_flight(ui), Ordering::Release);
         let closing = self.state.borrow().close_after;
         let terminal = self.drain(ui);
         // 所有工具终态及初始化/保存收尾共用空闲补查边界；仍忙时保留意图。
@@ -212,7 +208,7 @@ impl UiPump {
         }
         // 转换日志同口径（S1-03）：面板只在转 Markdown 页实例化，离开页面时整段
         // 重建纯属浪费；置脏后在页面可见的下一次刷新按环形缓冲补齐。
-        if self.convert_log_dirty.get() && ui.get_screen() == 5 {
+        if self.convert_log_dirty.get() && ui.get_active_page() == PageKey::MarkdownConverter {
             self.convert_log_dirty.set(false);
             ui.set_convert_log_text(log_panel_text(&self.state.borrow().convert_logs).into());
         }
@@ -468,7 +464,7 @@ impl UiPump {
     /// 运行中自动刷新失败列表当前页（U-10「运行中可查看已经发生的失败」）：
     /// 只在解压任务运行且失败列表面板可见时按低频节流发起；空闲与其他页面不取数。
     fn refresh_fail_list(&self, ui: &impl PumpView, now: impl FnOnce() -> Instant) {
-        if ui.get_screen() != 2 || ui.get_panel() != 2 || !ui.get_busy() {
+        if ui.get_active_page() != PageKey::Extract || ui.get_panel() != 2 || !ui.get_busy() {
             return;
         }
         let (extracting, has_task) = {
@@ -619,7 +615,7 @@ impl UiPump {
                     ui.set_convert_status("检查已取消，可稍后重试".into());
                 } else {
                     ui.set_convert_status("开始前检查失败，请修正后重试".into());
-                    if ui.get_screen() == 5 {
+                    if ui.get_active_page() == PageKey::MarkdownConverter {
                         ui.set_error_text(message.into());
                     } else {
                         ui.set_convert_detail_text(message.into());

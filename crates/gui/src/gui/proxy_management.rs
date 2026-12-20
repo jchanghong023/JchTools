@@ -1,6 +1,6 @@
 //! 代理管理（PM-01～PM-08）：三处配置查看、系统代理开启时的一致性判定、
 //! 用户级环境变量与全局 Git 代理的直接配置、双路径延迟测试。仅 Windows 注册。
-use super::{AppWindow, ComponentHandle};
+use super::{AppWindow, ComponentHandle, PageKey};
 use jchtools_foundation::{
     logging,
     proxy_config::{self, PersistedEnv, ProxyCheck, PROXY_ENV_NAMES},
@@ -17,7 +17,6 @@ use std::{
 mod git;
 mod latency;
 
-pub(super) const SCREEN: i32 = 15;
 
 const TEST_RUNNING: &str = "测试中…";
 
@@ -571,10 +570,10 @@ enum SnapshotAction {
 }
 
 impl SnapshotAction {
-    fn allowed(self, screen: i32, pending: bool, confirmed: bool) -> bool {
+    fn allowed(self, screen: PageKey, pending: bool, confirmed: bool) -> bool {
         !pending
             && match self {
-                Self::Visible => screen == SCREEN,
+                Self::Visible => screen == PageKey::ProxyManagement,
                 Self::Sync => confirmed,
                 _ => true,
             }
@@ -606,7 +605,7 @@ fn begin_snapshot(
 ) -> Option<SnapshotRequest> {
     if !proxy_commands_allowed(ui)
         || !action.allowed(
-            ui.get_screen(),
+            ui.get_active_page(),
             ui.get_proxy_pending(),
             ui.get_proxy_sync_confirm_available(),
         )
@@ -1401,7 +1400,7 @@ mod tests {
     #[test]
     fn modal_blocks_proxy_commands_without_blocking_existing_worker_results() {
         let ui = crate::gui::model_fixture::model();
-        ui.set_screen(SCREEN);
+        ui.set_active_page(PageKey::ProxyManagement);
         let pending = PendingProxyWork::wire(&ui);
         ui.invoke_proxy_test_start();
         let (shared, batch) = pending.running_test();
@@ -1481,7 +1480,7 @@ mod tests {
     #[test]
     fn stale_proxy_sync_refreshes_preview_and_releases_pending_before_retry() {
         let ui = crate::gui::model_fixture::model();
-        ui.set_screen(SCREEN);
+        ui.set_active_page(PageKey::ProxyManagement);
         let pending = PendingProxyWork::wire(&ui);
         let source = MemorySource::new(SystemProxy::from_registry_values(
             1,
@@ -1603,12 +1602,12 @@ mod tests {
             SnapshotAction::SaveGit,
             SnapshotAction::UseSystemGit,
         ] {
-            assert!(!action.allowed(SCREEN, true, true));
-            assert!(action.allowed(SCREEN, false, true));
+            assert!(!action.allowed(PageKey::ProxyManagement, true, true));
+            assert!(action.allowed(PageKey::ProxyManagement, false, true));
         }
-        assert!(!SnapshotAction::Visible.allowed(0, false, true));
-        assert!(!SnapshotAction::Sync.allowed(SCREEN, false, false));
-        assert!(SnapshotAction::Refresh.allowed(SCREEN, false, false));
+        assert!(!SnapshotAction::Visible.allowed(PageKey::Organizer, false, true));
+        assert!(!SnapshotAction::Sync.allowed(PageKey::ProxyManagement, false, false));
+        assert!(SnapshotAction::Refresh.allowed(PageKey::ProxyManagement, false, false));
         assert_eq!(current_repo_path("  ".into()), None);
         assert_eq!(
             current_repo_path(" repo ".into()).as_deref(),

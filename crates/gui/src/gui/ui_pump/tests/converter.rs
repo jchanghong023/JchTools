@@ -1,7 +1,7 @@
-use super::super::super::{markdown, RuntimeMode};
+use super::super::super::{markdown, PageKey, RuntimeMode};
 use super::*;
 use std::sync::{
-    atomic::{AtomicBool, Ordering::Acquire},
+    atomic::AtomicBool,
     Arc,
 };
 
@@ -12,7 +12,7 @@ fn status(pump: &UiPump, ui: &MemoryView, message: &str) {
 #[test]
 fn converter_protocol_keeps_real_batch_count_and_logs_only_relevant_results() {
     let (pump, ui) = fixture();
-    *ui.screen.borrow_mut() = 5;
+    ui.set_active_page(PageKey::MarkdownConverter);
     status(&pump, &ui, "CONVERTER_STARTED|6");
     assert_eq!(ui.convert_progress_note.borrow().as_str(), "0 / 6");
     status(&pump, &ui, "CONVERTER_STARTED|bad");
@@ -56,7 +56,7 @@ fn converter_protocol_keeps_real_batch_count_and_logs_only_relevant_results() {
 #[test]
 fn readiness_accepts_only_latest_matching_check_and_defers_during_task() {
     let (pump, ui) = fixture();
-    *ui.screen.borrow_mut() = 5;
+    ui.set_active_page(PageKey::MarkdownConverter);
     {
         let mut state = pump.state.borrow_mut();
         state.asset_checks.convert_pending = [Some(1), Some(2)];
@@ -75,7 +75,6 @@ fn readiness_accepts_only_latest_matching_check_and_defers_during_task() {
     ui.set_snap_initializing(true);
     pump.run_with_clock(&ui, std::time::Instant::now);
     assert_eq!(effects(&ui), [Effect::CheckMarkdown]);
-    assert!(pump.state.borrow().snap_foreground_busy.load(Acquire));
     pump.run_with_clock(&ui, std::time::Instant::now);
     assert!(effects(&ui).is_empty());
 
@@ -161,7 +160,7 @@ fn preflight_distinguishes_cancel_from_failure_on_and_off_converter_page() {
     );
     assert!(ui.error_text.borrow().is_empty());
     preflight(&pump, &ui, true);
-    *ui.screen.borrow_mut() = 5;
+    ui.set_active_page(PageKey::MarkdownConverter);
     status(&pump, &ui, "CONVERTER_PREFLIGHT|3|0|输出不可写");
     assert_eq!(ui.error_text.borrow().as_str(), "输出不可写");
     assert!(!ui.get_convert_preparing());
@@ -181,7 +180,7 @@ fn converter_terminal_classifies_stopping_and_results_independently() {
         ("4|0|0|2|1|1", "已停止", "已停止；已完成的输出保留", -1.0),
     ] {
         let (pump, ui) = fixture();
-        *ui.screen.borrow_mut() = 5;
+        ui.set_active_page(PageKey::MarkdownConverter);
         ui.set_busy(true);
         pump.state.borrow_mut().close_after = true;
         assert!(!dispatch(
@@ -201,7 +200,7 @@ fn converter_terminal_classifies_stopping_and_results_independently() {
     }
 
     let (pump, ui) = fixture();
-    *ui.screen.borrow_mut() = 5;
+    ui.set_active_page(PageKey::MarkdownConverter);
     pump.state.borrow_mut().close_after = true;
     assert!(!dispatch(
         &pump,
@@ -224,7 +223,7 @@ fn converter_runtime_and_logs_only_refresh_when_needed() {
     assert!(ui.convert_metrics.borrow().starts_with("已运行"));
     assert!(ui.convert_log_text.borrow().is_empty());
     assert!(ui.progress_note.borrow().contains("见转 Markdown 页"));
-    *ui.screen.borrow_mut() = 5;
+    ui.set_active_page(PageKey::MarkdownConverter);
     send(
         &pump,
         Event::Status("CONVERTER_FILE_STARTED|1|2|合同.pdf".into()),
@@ -240,7 +239,7 @@ fn converter_runtime_and_logs_only_refresh_when_needed() {
 #[test]
 fn background_converter_terminal_preserves_current_tools_status_but_saves_result() {
     let (pump, ui) = fixture();
-    ui.set_screen(4);
+    ui.set_active_page(PageKey::Git);
     ui.set_status("Git 仓库已就绪".into());
     ui.set_busy(true);
     assert!(!dispatch(

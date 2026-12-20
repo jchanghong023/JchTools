@@ -80,6 +80,11 @@ struct Script {
     opening: Cell<Opening>,
     preflight: Result<&'static [u8], io::ErrorKind>,
     ack: Result<&'static [u8], io::ErrorKind>,
+    refreshed: Option<&'static [u8]>,
+    later_refresh: Option<&'static [u8]>,
+    rechecks: Cell<usize>,
+    parent_pid: u32,
+    identity_error: Option<&'static str>,
     exit_at: ExitAt,
     sent: Cell<Option<u8>>,
     opened_at: Cell<Option<Instant>>,
@@ -95,6 +100,11 @@ impl Script {
             opening: Cell::new(Opening::Ready),
             preflight: Ok(preflight),
             ack: Ok(b"S\n"),
+            refreshed: None,
+            later_refresh: None,
+            rechecks: Cell::new(0),
+            parent_pid: 0,
+            identity_error: None,
             exit_at: ExitAt::Never,
             sent: Cell::new(None),
             opened_at: Cell::new(None),
@@ -109,10 +119,17 @@ struct MemoryPipe {
 
 impl MemoryPipe {
     fn remaining(&self) -> io::Result<&[u8]> {
-        let bytes = if self.script.sent.get().is_some() {
-            self.script.ack
-        } else {
-            self.script.preflight
+        let bytes = match self.script.sent.get() {
+            Some(b'R') => {
+                let refreshed = if self.script.rechecks.get() > 1 {
+                    self.script.later_refresh.or(self.script.refreshed)
+                } else {
+                    self.script.refreshed
+                };
+                refreshed.map(Ok).unwrap_or(self.script.preflight)
+            }
+            Some(_) => self.script.ack,
+            None => self.script.preflight,
         };
         Ok(&bytes.map_err(io::Error::from)?[self.offset..])
     }
@@ -128,6 +145,9 @@ impl Read for MemoryPipe {
 
 impl Write for MemoryPipe {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() == 1 && bytes[0] == b'R' {
+            self.script.rechecks.set(self.script.rechecks.get() + 1);
+        }
         let [decision] = bytes else {
             panic!("无效的退出指令：{bytes:?}");
         };
@@ -215,6 +235,7 @@ impl ProcessSnapshot for MemorySnapshot<'_> {
         };
         self.next += 1;
         entry.th32ProcessID = peer.pid;
+        entry.th32ParentProcessID = peer.parent_pid;
         for (slot, unit) in entry
             .szExeFile
             .iter_mut()
@@ -247,6 +268,18 @@ impl ExitSystem for Fixture<'_> {
             Ok(Rc::clone(script))
         } else {
             Err("different installation".into())
+        }
+    }
+
+    fn verified_in(&self, pid: u32, _directory: &Path) -> Result<Option<Self::Process>, String> {
+        let script = self.peers.iter().find(|peer| peer.pid == pid).unwrap();
+        if let Some(error) = script.identity_error {
+            return Err(error.to_owned());
+        }
+        if script.verified {
+            Ok(Some(Rc::clone(script)))
+        } else {
+            Ok(None)
         }
     }
 
@@ -615,10 +648,11 @@ fn busy_modules_prevent_idle_stop_and_join_the_confirmation() {
     });
     let clock = ManualClock::new(&|| panic!("忙碌时不应等待"));
     let expected = "后台仍在执行：模块任务；请等待后重试";
-    assert_eq!(check_idle_modules().unwrap_err(), expected);
     assert_eq!(
-        stop_idle_modules_with(&clock, || panic!("忙碌时不能交接")).unwrap_err(),
-        expected
+        settle_idle_modules_with(&clock, ExitGuard::acquire().unwrap(),
+            || panic!("忙碌时不可捕获恢复计划"),
+            || panic!("忙碌时不能停止共享引擎")
+        ).unwrap_err(), expected
     );
     assert!(!crate::app_exit::exiting().unwrap());
 
@@ -636,7 +670,7 @@ fn busy_modules_prevent_idle_stop_and_join_the_confirmation() {
     assert!(cancelled.is_none());
     assert_eq!(
         *phases.lock().unwrap(),
-        [Phase::Prepare, Phase::Cancel].repeat(3)
+        [Phase::Prepare, Phase::Cancel].repeat(2)
     );
     assert!(!crate::app_exit::paused());
 }
@@ -652,16 +686,15 @@ fn idle_stop_waits_for_module_lifetime_before_handoff() {
         drop(lifetime.borrow_mut().take());
     };
     let clock = ManualClock::new(&release);
-    let guard = stop_idle_modules_with(&clock, || {
-        assert!(lifetime.borrow().is_none(), "模块完成资源回收后才能交接");
+    let guard = settle_idle_modules_with(&clock, ExitGuard::acquire().unwrap(), || {
+        assert_eq!(*phases.lock().unwrap(), [Phase::Prepare]);
         Ok(())
-    })
-    .unwrap();
+    }, || {
+        assert!(lifetime.borrow().is_some(), "先确认共享引擎退出再停止模块");
+        Ok(())
+    }).unwrap();
+    assert!(lifetime.borrow().is_none(), "模块完成资源回收后才能交接");
     assert!(crate::app_exit::exiting().unwrap());
-    assert_eq!(
-        stop_idle_modules(|| panic!("已有守卫时不得再次交接")).unwrap_err(),
-        "秒启工具箱正在退出"
-    );
     assert!(crate::app_exit::listen_module(|_| Ok(Vec::new())).is_err());
     assert!(ExitGuard::acquire().is_err());
     drop(guard);
@@ -675,8 +708,8 @@ fn idle_stop_timeout_and_handoff_failure_keep_exit_gate_until_retry() {
     let (phases, lifetime) = record_module(|_| Ok(Vec::new()));
     let clock = ManualClock::new(&|| {});
     let start = clock.now();
-    let error = stop_idle_modules_with(&clock, || panic!("模块未退出不能交接")).unwrap_err();
-    assert_eq!(error, "后台模块尚未退出，请稍后重试");
+    let error = settle_idle_modules_with(&clock, ExitGuard::acquire().unwrap(), || Ok(()), || Ok(())).unwrap_err();
+    assert!(error.contains("后台模块尚未退出"));
     assert!((Duration::from_secs(10)..=Duration::from_millis(10_030))
         .contains(&clock.now().duration_since(start)));
     assert_eq!(*phases.lock().unwrap(), [Phase::Prepare, Phase::Stop]);
@@ -684,12 +717,35 @@ fn idle_stop_timeout_and_handoff_failure_keep_exit_gate_until_retry() {
     assert!(crate::app_exit::exiting().unwrap());
     drop(lifetime);
 
-    let error = stop_idle_modules_with(&clock, || Err("升级交接失败".into())).unwrap_err();
-    assert_eq!(error, "升级交接失败");
-    assert!(crate::app_exit::exiting().unwrap());
-    let guard = stop_idle_modules_with(&clock, || Ok(())).unwrap();
+    let fixture = Fixture::new([], &|| {});
+    let guard = fixture.run(no_local_tasks, no_confirmation, || {}).unwrap().unwrap();
     drop(guard);
     assert!(!crate::app_exit::exiting().unwrap());
+}
+
+#[test]
+fn a_retry_does_not_run_a_committed_module_stop_twice() {
+    let _state = TestState::begin();
+    crate::app_exit::host_modules();
+    let (stopped, stopped_life) = record_module(|_| Ok(Vec::new()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = calls.clone();
+    let (failed, failed_life) = record_module(move |phase| {
+        if phase == Phase::Stop && attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+            return Err("正在收尾".into());
+        }
+        Ok(Vec::new())
+    });
+    let clock = ManualClock::new(&|| panic!("部分失败立即保留退出门"));
+    let reason = settle_idle_modules_with(&clock, ExitGuard::acquire().unwrap(), || Ok(()), || Ok(())).unwrap_err();
+    assert!(reason.contains("正在收尾"));
+    let lifetimes = RefCell::new(Some((stopped_life, failed_life)));
+    let release = || drop(lifetimes.borrow_mut().take());
+    let fixture = Fixture::new([], &release);
+    let guard = fixture.run(no_local_tasks, no_confirmation, || {}).unwrap().unwrap();
+    assert_eq!(*stopped.lock().unwrap(), [Phase::Prepare, Phase::Stop, Phase::Prepare]);
+    assert_eq!(*failed.lock().unwrap(), [Phase::Prepare, Phase::Stop, Phase::Prepare, Phase::Stop]);
+    drop(guard);
 }
 
 #[test]
@@ -720,12 +776,64 @@ fn committed_coordinate_waits_for_module_and_peer_before_returning_guard() {
         .unwrap()
         .unwrap();
     assert!(waiting.get());
-    assert_eq!(*phases.lock().unwrap(), [Phase::Prepare, Phase::Stop]);
+    assert_eq!(*phases.lock().unwrap(), [Phase::Prepare, Phase::Prepare, Phase::Stop]);
     assert!(fixture.now() >= start + Duration::from_millis(60));
     assert!(lifetime.borrow().is_none());
     drop(guard);
 }
 
+#[test]
+fn maintenance_without_approved_idle_windows_never_stops_the_background() {
+    for preflight in [b"Pconversion\n".as_slice(), b"Eunknown\n"] {
+        let fixture = Fixture::new([Script::new(7, preflight)], &|| {});
+        let error = idle_windows_with(&fixture, 1, "test-install", Path::new("JchTools.exe"),
+            || panic!("未确认空闲不能提交"),
+            || panic!("不能代替用户确认或停止任务"),
+        ).unwrap_err();
+        assert!(error.contains("尚未确认空闲"));
+        assert_eq!(fixture.peers[0].sent.get(), None);
+    }
+}
+
+#[test]
+fn maintenance_release_during_host_stop_never_closes_a_frontend() {
+    let fixture = Fixture::new([Script::new(7, b"P\n")], &|| {});
+    let cancelled = Cell::new(false);
+    let error = idle_windows_with(&fixture, 1, "test-install", Path::new("JchTools.exe"),
+        || if cancelled.get() { Err("撤销".into()) } else { Ok(()) },
+        || { cancelled.set(true); Ok(()) },
+    ).unwrap_err();
+    assert_eq!(error, "撤销");
+    assert_ne!(fixture.peers[0].sent.get(), Some(b'S'));
+}
+
+#[test]
+fn maintenance_requires_terminal_exit_even_after_stop_signaled() {
+    for (exit, confirmed) in [(ExitAt::Never, false), (ExitAt::AfterStop(Duration::from_millis(90)), true)] {
+        let fixture = Fixture::new([Script { exit_at: exit, ..Script::new(7, b"P\n") }], &|| {});
+        let result = idle_windows_with(&fixture, 1, "test-install", Path::new("JchTools.exe"),
+            || Ok(()), || Ok(()));
+        assert_eq!(fixture.peers[0].sent.get(), Some(b'S'));
+        if confirmed { assert!(result.is_ok()); }
+        else { assert!(result.unwrap_err().contains("尚未确认退出")); }
+    }
+}
+
+#[test]
+fn tray_declines_to_stop_a_new_task_not_in_the_confirmed_snapshot() {
+    let _state = TestState::begin();
+    let fixture = Fixture::new([Script {
+        refreshed: Some(b"Pconversion\tlate clipboard\n"),
+        ..Script::new(7, b"Pconversion\n")
+    }], &|| {});
+    let error = fixture.run(no_local_tasks, |labels| {
+        assert_eq!(labels, ["conversion"]);
+        true
+    }, no_commit).unwrap_err();
+    assert!(error.contains("新的任务"));
+    assert_ne!(fixture.peers[0].sent.get(), Some(b'S'));
+    assert!(!crate::app_exit::paused());
+}
 #[test]
 fn coordinate_reports_local_module_timeout_and_can_retry_without_tasks() {
     let _state = TestState::begin();
@@ -754,6 +862,310 @@ fn local_preparation_error_skips_discovery_and_restores_accepting_work() {
     assert_eq!(error, "本地准备失败");
     assert!(!crate::app_exit::paused());
     assert!(!crate::app_exit::exiting().unwrap());
-    check_idle_modules().unwrap();
+    let guard = ExitGuard::acquire().unwrap();
+    assert!(settle_idle_modules_with(&ManualClock::new(&|| {}), guard, || Ok(()),
+        || Err("引擎终态未知".into())).unwrap_err().contains("引擎终态未知"));
     assert!(!crate::app_exit::paused());
+    assert!(!crate::app_exit::exiting().unwrap());
+}
+
+#[test]
+fn peer_without_response_times_out_before_confirmation() {
+    let _state = TestState::begin();
+    let fixture = Fixture::new([Script::new(5, b"")], &|| {});
+    let error = fixture
+        .run(no_local_tasks, no_confirmation, no_commit)
+        .unwrap_err();
+    assert_eq!(error, "进程 5：等待退出响应超时");
+    assert!(!crate::app_exit::paused());
+    assert!(!crate::app_exit::exiting().unwrap());
+    assert_eq!(fixture.peers[0].sent.get(), None);
+}
+
+#[test]
+fn settle_idle_modules_wrapper_commits_guard_without_local_modules() {
+    let _state = TestState::begin();
+    let guard =
+        settle_idle_modules(ExitGuard::acquire().unwrap(), || Ok(()), || Ok(())).unwrap();
+    assert!(crate::app_exit::exiting().unwrap());
+    assert!(crate::app_exit::paused());
+    drop(guard);
+    assert!(!crate::app_exit::exiting().unwrap());
+}
+
+#[test]
+fn idle_windows_skips_peers_that_already_exited_before_handoff() {
+    let fixture = Fixture::new(
+        [Script { exit_at: ExitAt::Already, ..Script::new(7, b"P\n") }],
+        &|| {},
+    );
+    let active = Cell::new(0);
+    let stopped = Cell::new(false);
+    idle_windows_with(
+        &fixture,
+        1,
+        "test-install",
+        Path::new("JchTools.exe"),
+        || {
+            active.set(active.get() + 1);
+            Ok(())
+        },
+        || {
+            stopped.set(true);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(active.get(), 2);
+    assert!(stopped.get());
+    assert_eq!(fixture.peers[0].sent.get(), None);
+}
+
+#[test]
+fn idle_windows_rejects_new_tasks_before_handoff_and_after_stop() {
+    {
+        let fixture = Fixture::new(
+            [Script {
+                refreshed: Some(b"Pdownload\n"),
+                ..Script::new(7, b"P\n")
+            }],
+            &|| {},
+        );
+        let stopped = Cell::new(false);
+        let error = idle_windows_with(
+            &fixture,
+            1,
+            "test-install",
+            Path::new("JchTools.exe"),
+            || panic!("新增任务时不能确认仍空闲"),
+            || {
+                stopped.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "主窗口 7 新增任务；停止后请手动重试安装");
+        assert!(!stopped.get());
+        assert_eq!(fixture.peers[0].sent.get(), Some(b'R'));
+    }
+    {
+        let fixture = Fixture::new(
+            [Script {
+                refreshed: Some(b"P\n"),
+                later_refresh: Some(b"Pupload\n"),
+                ..Script::new(7, b"P\n")
+            }],
+            &|| {},
+        );
+        let stopped = Cell::new(false);
+        let error = idle_windows_with(
+            &fixture,
+            1,
+            "test-install",
+            Path::new("JchTools.exe"),
+            || Ok(()),
+            || {
+                stopped.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "主窗口 7 新增任务；停止后请手动重试安装");
+        assert!(stopped.get());
+        assert_eq!(fixture.peers[0].sent.get(), Some(b'R'));
+    }
+}
+
+#[test]
+fn settle_idle_modules_wrapper_releases_gate_on_snapshot_failure() {
+    let _state = TestState::begin();
+    let error = settle_idle_modules(
+        ExitGuard::acquire().unwrap(),
+        || Err("无法冻结窗口".into()),
+        || panic!("快照失败后不得停止引擎"),
+    )
+    .unwrap_err();
+    assert_eq!(error, "无法冻结窗口");
+    assert!(!crate::app_exit::paused());
+    assert!(!crate::app_exit::exiting().unwrap());
+}
+
+#[test]
+fn participant_identity_access_error_prevents_handoff_without_contacting_peer() {
+    let _state = TestState::begin();
+    let fixture = Fixture::new(
+        [Script {
+            identity_error: Some("退出通信失败：拒绝访问"),
+            ..Script::new(5, b"P\n")
+        }],
+        &|| {},
+    );
+    let error = fixture
+        .run(no_local_tasks, no_confirmation, no_commit)
+        .unwrap_err();
+    assert_eq!(error, "退出通信失败：拒绝访问");
+    assert_eq!(fixture.peers[0].sent.get(), None);
+    assert!(!crate::app_exit::paused());
+    assert!(!crate::app_exit::exiting().unwrap());
+}
+
+#[test]
+fn foreign_participant_identity_is_ignored_during_idle_handoff() {
+    let fixture = Fixture::new(
+        [Script {
+            verified: false,
+            ..Script::new(5, b"P\n")
+        }],
+        &|| {},
+    );
+    let stopped = Cell::new(false);
+    idle_windows_with(
+        &fixture,
+        1,
+        "test-install",
+        Path::new("JchTools.exe"),
+        || Ok(()),
+        || {
+            stopped.set(true);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(stopped.get());
+    assert_eq!(fixture.peers[0].sent.get(), None);
+}
+
+#[test]
+fn snapshot_entries_and_parent_chain_use_injected_process_list() {
+    let fixture = Fixture::new(
+        [
+            Script { file: "Helper.exe", ..Script::new(100, b"") },
+            Script { parent_pid: 100, ..Script::new(50, b"") },
+            Script { parent_pid: 50, ..Script::new(20, b"") },
+            Script { parent_pid: 20, ..Script::new(4, b"") },
+        ],
+        &|| {},
+    );
+    let mut entries = Vec::new();
+    process_entries_with(&fixture, |entry, name| {
+        entries.push((
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+            name.to_string_lossy().into_owned(),
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        entries,
+        [
+            (100, 0, "Helper.exe".to_owned()),
+            (50, 100, "JchTools.exe".to_owned()),
+            (20, 50, "JchTools.exe".to_owned()),
+            (4, 20, "JchTools.exe".to_owned()),
+        ]
+    );
+    assert_eq!(parent_process_with(&fixture, 50).unwrap(), 100);
+    assert_eq!(
+        parent_process_with(&fixture, 999).unwrap_err(),
+        "无法确认维护进程的父进程"
+    );
+    assert!(descends_from_with(&fixture, 20, 20).unwrap());
+    assert!(descends_from_with(&fixture, 20, 100).unwrap());
+    assert!(!descends_from_with(&fixture, 20, 999).unwrap());
+    assert!(descends_from_with(&fixture, 999, 20).is_err());
+}
+
+#[test]
+fn snapshot_adapter_errors_and_early_visit_stop_block_handoff() {
+    let mut fixture = Fixture::new([Script::new(5, b"")], &|| {});
+    fixture.snapshot_error = Some("snapshot denied");
+    assert_eq!(
+        process_entries_with(&fixture, |_, _| panic!("失败后不应访问条目")).unwrap_err(),
+        "退出通信失败：snapshot denied"
+    );
+
+    let calls = Cell::new(0);
+    fixture.snapshot_error = None;
+    fixture.entry_error = Some("process listing interrupted");
+    assert_eq!(
+        process_entries_with(&fixture, |_, _| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap_err(),
+        "退出通信失败：process listing interrupted"
+    );
+    assert_eq!(calls.get(), 1);
+
+    let fixture = Fixture::new([Script::new(5, b"")], &|| {});
+    let calls = Cell::new(0);
+    assert_eq!(
+        process_entries_with(&fixture, |_, _| {
+            calls.set(calls.get() + 1);
+            Err("停止进程遍历".into())
+        })
+        .unwrap_err(),
+        "停止进程遍历"
+    );
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn native_snapshot_and_wait_results_map_only_success_and_signaled() {
+    let denied = || io::Error::from_raw_os_error(5);
+    let error = snapshot_handle(INVALID_HANDLE_VALUE, denied).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
+    let raw = snapshot_handle(std::ptr::null_mut(), || panic!("有效句柄不应读取错误")).unwrap();
+    assert!(raw.is_null());
+
+    let seen = Cell::new(None);
+    let error = advance_process(
+        true,
+        |first| {
+            seen.set(Some(first));
+            0
+        },
+        denied,
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
+    assert_eq!(seen.get(), Some(true));
+    seen.set(None);
+    advance_process(
+        false,
+        |first| {
+            seen.set(Some(first));
+            1
+        },
+        || panic!("成功不应读取错误"),
+    )
+    .unwrap();
+    assert_eq!(seen.get(), Some(false));
+
+    let timeout = Cell::new(None);
+    assert!(wait_exited(
+        |ms| {
+            timeout.set(Some(ms));
+            WAIT_OBJECT_0
+        },
+        25,
+    ));
+    assert_eq!(timeout.get(), Some(25));
+    assert!(!wait_exited(|_| 1, 25));
+}
+
+#[test]
+fn pipe_server_identity_rejects_query_failure_and_preserves_pid() {
+    let error = pipe_server_pid(|_| 0, || io::Error::from_raw_os_error(5)).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
+    let pid = pipe_server_pid(
+        |server| {
+            *server = 42;
+            1
+        },
+        || panic!("成功不应读取错误"),
+    )
+    .unwrap();
+    assert_eq!(pid, 42);
 }

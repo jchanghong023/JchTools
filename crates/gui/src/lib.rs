@@ -3,4 +3,5 @@
 
 #[cfg(feature = "gui")]
 pub mod gui;
-pub mod registry;
+#[cfg(feature = "gui")]
+mod registry;

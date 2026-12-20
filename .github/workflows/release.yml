@@ -1,62 +1,159 @@
 name: Release
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 新建正式发布，或仅用原运行工件续办 GitHub
+        type: choice
+        options: [new, resume]
+        default: new
+      source_run_id:
+        description: 续办时填写原构建的 Actions 运行编号
+        type: string
+      source_run_attempt:
+        description: 续办时填写原构建尝试编号（通常为 1）
+        type: string
+      supersede_tag:
+        description: 仅另行获准后，填写原件不可恢复的前序未决标签或构建留痕名，再走更高版本
+        type: string
 permissions:
+  actions: read
   contents: write
 concurrency:
   group: release
   cancel-in-progress: false
 jobs:
   windows-release:
+    if: github.repository == 'jchanghong023/JchTools' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: windows-2022
     env:
       CARGO_BUILD_JOBS: 4
-      GH_TOKEN: ${{ github.token }}
-      GITHUB_TOKEN: ${{ github.token }}
+      PYTHONUTF8: 1
+      PYTHONDONTWRITEBYTECODE: 1
+      DELIVERY_WORK: .tmp/github-delivery-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
-      # 工具链固定：与 Cargo.toml 的 rust-version 同步更新。
-      - uses: dtolnay/rust-toolchain@1.98.1
-      # P-05/E-04：runner 镜像自带 Inno Setup 6；缺失时兜底安装，
-      # 保证 package-windows.ps1 能编译出安装包（免 UAC + 桌面快捷方式 + 卸载项）。
-      - name: Ensure Inno Setup 6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Select original run or new build
+        id: source
         shell: pwsh
-        # E-04：安装失败立即终止；读取编译器版本，不调用正常返回退出码 1 的 ISCC /?。
+        env:
+          RELEASE_MODE: ${{ inputs.mode }}
+          SOURCE_RUN: ${{ inputs.source_run_id }}
+          SOURCE_ATTEMPT: ${{ inputs.source_run_attempt }}
+          SUPERSEDE_TAG: ${{ inputs.supersede_tag }}
         run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" -PathType Leaf)) {
-            choco install innosetup -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
+          if ($env:SUPERSEDE_TAG -and $env:SUPERSEDE_TAG -cnotmatch '^(?:v[0-9]+\.[0-9]+(?:\.[0-9]+)?-[0-9]{8}-[0-9]{6}|formal-build-[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*-[1-9][0-9]*)$') {
+            throw '无效的前序标签或构建留痕名。'
           }
-          $iscc = Get-Item "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" -ErrorAction Stop
-          Write-Host "Inno Setup compiler: $($iscc.FullName), version $($iscc.VersionInfo.FileVersion)"
-      # 构建入口实时解析 Xberg 正式 latest，只获取 document/snapshot/manifest 并校验来源与字节。
-      # 不下载可选音频附加包。
-      - name: Build installer with verified Xberg base
-        shell: pwsh
-        id: package
-        run: ./scripts/package-windows.ps1
-      - name: Publish installer to GitHub Releases
+          if ($env:RELEASE_MODE -ceq 'resume') {
+            if ($env:SOURCE_RUN -cnotmatch '^[1-9][0-9]{0,19}$' -or $env:SOURCE_ATTEMPT -cnotmatch '^[1-9][0-9]{0,19}$') {
+              throw '续办必须指定原构建的运行编号及尝试编号。'
+            }
+            $run = $env:SOURCE_RUN
+            $attempt = $env:SOURCE_ATTEMPT
+            $build = 'false'
+          } else {
+            if ($env:RELEASE_MODE -cne 'new' -or $env:SOURCE_RUN -or $env:SOURCE_ATTEMPT) {
+              throw '新建正式发布不接收源运行参数。'
+            }
+            $run = $env:GITHUB_RUN_ID
+            $attempt = '1'
+            $build = if ($env:GITHUB_RUN_ATTEMPT -ceq '1') { 'true' } else { 'false' }
+          }
+          @("run=$run", "attempt=$attempt", "build=$build") >> $env:GITHUB_OUTPUT
+      - name: Recheck both channels before building
+        if: steps.source.outputs.build == 'true'
+        id: preflight
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          SUPERSEDE_TAG: ${{ inputs.supersede_tag }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $suffix = '${{ steps.package.outputs.suffix }}'
-          $tag = "v$suffix"
-          $name = "秒启工具箱 $suffix"
-          $setup = Get-Item -LiteralPath "dist/秒启工具箱-安装版-x64-$suffix.exe"
-          # 中文显示名随文件上传，校验清单使用 GitHub 实际保存的下载名。
-          gh release create $tag "$($setup.FullName)#$($setup.Name)" --draft --title $name --generate-notes --target ${{ github.sha }}
+          $version = python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $release = gh release view $tag --json assets
+          $arguments = @('preflight', '--work', "$env:DELIVERY_WORK/preflight", '--version', $version)
+          if ($env:SUPERSEDE_TAG) { $arguments += @('--supersede-tag', $env:SUPERSEDE_TAG) }
+          python -m scripts.release_github @arguments
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $assets = ($release | ConvertFrom-Json).assets
-          $asset = @($assets | Where-Object { $_.name.EndsWith($setup.Extension) })
-          if ($asset.Count -ne 1) { throw "无法确定下载文件名 $($setup.Name)" }
-          $sums = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
-          # 显式写 LF，便于 Git Bash 的 sha256sum -c 校验。
-          "$((Get-FileHash -Algorithm SHA256 -LiteralPath $setup.FullName).Hash.ToLowerInvariant()) *$($asset[0].name)`n" |
-            Set-Content -LiteralPath $sums -NoNewline
-          gh release upload $tag $sums
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: ./.github/actions/prepare-windows
+        if: steps.source.outputs.build == 'true'
+      - name: Reserve this version before the single formal build
+        if: steps.source.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: formal-build-${{ steps.preflight.outputs.version }}-${{ steps.source.outputs.run }}-${{ steps.source.outputs.attempt }}
+          path: ${{ env.DELIVERY_WORK }}/preflight/delivery.jsonl
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 90
+      - name: Build one official installer with verified Xberg base
+        if: steps.source.outputs.build == 'true'
+        shell: pwsh
+        id: package
+        env:
+          EXPECTED_VERSION: ${{ steps.preflight.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/package-windows.ps1 -Official -ExpectedVersion $env:EXPECTED_VERSION
+      - name: Check official artifact names
+        if: steps.source.outputs.build == 'true'
+        shell: pwsh
+        env:
+          PACKAGE_SUFFIX: ${{ steps.package.outputs.suffix }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+          EXPECTED_VERSION: ${{ steps.preflight.outputs.version }}
+          PACKAGE_INSTALLER: ${{ steps.package.outputs.installer }}
+          PACKAGE_RECORD: ${{ steps.package.outputs.record }}
+        run: |
+          $suffix = $env:PACKAGE_SUFFIX
+          $installer = Get-Item -LiteralPath $env:PACKAGE_INSTALLER
+          $record = Get-Item -LiteralPath $env:PACKAGE_RECORD
+          if ($installer.PSIsContainer -or $record.PSIsContainer -or $installer.Length -le 0 -or $record.Length -le 0 -or
+              $installer.Name -cne "秒启工具箱-安装版-x64-$suffix.exe" -or $record.Name -cne 'release-record.json' -or
+              $installer.DirectoryName -cne $record.DirectoryName -or $env:PACKAGE_VERSION -cne $env:EXPECTED_VERSION) {
+            throw '本轮正式构建未产生匹配的唯一原件与发布记录。'
+          }
+      - name: Preserve immutable installer and release record
+        if: steps.source.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: formal-release-${{ steps.source.outputs.run }}-${{ steps.source.outputs.attempt }}
+          path: |
+            ${{ steps.package.outputs.installer }}
+            ${{ steps.package.outputs.record }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 90
+      - name: Verify original and publish or resume GitHub only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ steps.source.outputs.run }}
+          SOURCE_ATTEMPT: ${{ steps.source.outputs.attempt }}
+          BUILD_NEW: ${{ steps.source.outputs.build }}
+          SUPERSEDE_TAG: ${{ inputs.supersede_tag }}
+        run: |
+          $arguments = @('publish', '--work', "$env:DELIVERY_WORK/publish", '--run-id', $env:SOURCE_RUN, '--run-attempt', $env:SOURCE_ATTEMPT)
+          if ($env:BUILD_NEW -ceq 'false') { $arguments += '--resume' }
+          if ($env:SUPERSEDE_TAG) { $arguments += @('--supersede-tag', $env:SUPERSEDE_TAG) }
+          python -m scripts.release_github @arguments
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          gh release edit $tag --draft=false
+          @"
+          GitHub 已公开并核对正式原件；CNB 未执行，不是双端完成。
+
+          原件与记录：[$env:SOURCE_RUN / formal-release-$env:SOURCE_RUN-$env:SOURCE_ATTEMPT](https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:SOURCE_RUN)
+          "@ >> $env:GITHUB_STEP_SUMMARY
+      - name: Preserve GitHub delivery journal
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: github-delivery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.DELIVERY_WORK }}/**/delivery.jsonl
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 90

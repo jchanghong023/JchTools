@@ -2,6 +2,27 @@
 
 use super::*;
 
+#[test]
+fn migrated_pending_batch_reuses_the_original_zip_and_receipt_identity() {
+    let state = tempfile::tempdir().unwrap();
+    let old = state.path().join("welink-forwarding");
+    fs::create_dir(&old).unwrap();
+    let name = "omp_welink_1797753600000_101_102.zip";
+    let pending = format!(
+        r#"{{"account":"account","group":"redomp","current":{{"ids":[101,102],"file":"{name}","ready":true}},"next":[103]}}"#
+    );
+    fs::write(old.join("pending.json"), &pending).unwrap();
+    fs::write(old.join(name), b"already packed").unwrap();
+    assert_eq!(queue_directory(state.path(), app_paths::read_group_dir).unwrap(), old);
+    let directory = queue_directory(state.path(), app_paths::group_dir).unwrap();
+    let mut queue = Queue::open(&directory, Path::new("account"), "redomp").unwrap();
+    assert_eq!(queue.count(), 3);
+    let original = queue.pack(Duration::ZERO, |_, _| panic!("不允许重新打包既有待发批次")).unwrap().unwrap();
+    assert_eq!(original.file_name().unwrap(), std::ffi::OsStr::new(name));
+    assert_eq!(fs::read(original).unwrap(), b"already packed");
+    assert_eq!(fs::read_to_string(old.join("pending.json")).unwrap(), pending);
+}
+
 // WF-03：采集失败不前进，恢复时从本次库尾采集而不是补扫停机期间。
 #[test]
 fn advances_only_persisted_records_and_skips_the_offline_interval() {

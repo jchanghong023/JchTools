@@ -1,4 +1,5 @@
 //! 主线程视图、定时器与后台系统接口；控制器不直接依赖窗口或系统剪贴板。
+use jchtools_ui::PageKey;
 use super::draft::DraftView;
 use super::{
     transport, AppWindow, Arc, AtomicBool, ClipBridge, ClipLogRow, ComponentHandle, Duration,
@@ -57,10 +58,8 @@ pub(in crate::gui) trait Window {
     where
         Self: 'a;
     fn clip(&self) -> Self::View<'_>;
-    fn screen(&self) -> i32;
+    fn screen(&self) -> PageKey;
     fn confirm_open(&self) -> bool;
-    #[cfg(windows)]
-    fn active_tool(&self) -> SharedString;
 }
 
 impl Window for AppWindow {
@@ -68,15 +67,11 @@ impl Window for AppWindow {
     fn clip(&self) -> ClipBridge<'_> {
         self.global()
     }
-    fn screen(&self) -> i32 {
-        self.get_screen()
+    fn screen(&self) -> PageKey {
+        self.get_active_page()
     }
     fn confirm_open(&self) -> bool {
         self.get_confirm_kind() != 0
-    }
-    #[cfg(windows)]
-    fn active_tool(&self) -> SharedString {
-        self.get_active_tool_id()
     }
 }
 

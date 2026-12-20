@@ -24,34 +24,14 @@ fn spec_by_key(key: &str) -> &'static super::rules::RuleSpec {
 }
 
 #[test]
-fn every_registry_id_routes_to_a_tool() {
-    for tool in crate::registry::tools() {
-        assert!(
-            Tool::from_id(tool.id).is_some(),
-            "注册表 id {} 必须能路由到 Tool",
-            tool.id
+fn only_file_tools_expose_rule_sections() {
+    for tool in jchtools_foundation::tool_catalog::tools() {
+        assert_eq!(
+            tool.key.sections().is_empty(),
+            !matches!(tool.key, Tool::Extract | Tool::Organizer),
+            "{} 的规则分区不正确",
+            tool.name
         );
-    }
-    assert_eq!(Tool::from_id("recursive-extract"), Some(Tool::Extract));
-    assert_eq!(Tool::from_id("directory-organizer"), Some(Tool::Organizer));
-    assert_eq!(Tool::from_id("md-organizer"), Some(Tool::Md));
-    assert_eq!(Tool::from_id("nope"), None);
-    assert_eq!(Tool::from_id(""), None);
-    assert!(!Tool::Extract.sections().is_empty());
-    assert!(!Tool::Organizer.sections().is_empty());
-    for tool in [
-        Tool::Md,
-        Tool::Git,
-        Tool::CrossClipboard,
-        Tool::MarkdownConverter,
-        Tool::SnapOcr,
-        Tool::CodeAgent,
-        Tool::ScheduledTasks,
-        Tool::SystemPressure,
-        Tool::Meeting,
-        Tool::WeLinkForwarding,
-    ] {
-        assert!(tool.sections().is_empty(), "{tool:?} 不应有规则分区");
     }
 }
 
@@ -746,10 +726,13 @@ fn snap_attach_main_exe_rejects_before_any_pipe_request() {
     let err = snap_attach_main_exe(serde_json::json!({"ok": false})).unwrap_err();
     assert!(err.contains("截图服务心跳失败"), "{err}");
     let err = snap_attach_main_exe(serde_json::json!({
-        "ok": true, "shared_xberg_protocol": 1, "background_service_protocol": 1
+        "ok": true, "shared_xberg_protocol": 2, "background_service_protocol": 1
     }))
     .unwrap_err();
-    assert!(err.contains("不支持共享 Xberg"), "{err}");
+    assert_eq!(
+        err,
+        "当前后台协议不兼容，请退出旧版或完成安装维护；未启动第二个引擎"
+    );
 }
 
 #[test]

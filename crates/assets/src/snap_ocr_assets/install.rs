@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 /// 下载、校验并原子安装清单中的非内置可选资产（O-06）。
 ///
-/// 标准清单的结果窗字体与许可证已内置于随包 worker，不会触发下载；构建环境
+/// 标准清单的结果窗字体与许可证已内置于随包后台，不会触发下载；构建环境
 /// 增补的非内置条目仍按清单校验/补缺安装。取消会终止当前下载或解包阶段并
 /// 删除本轮 staging 目录；最终位置已校验的资产跨重试复用、不重下；失败不覆盖
 /// 已经校验的完整资产。下载接缝共用 `crate::asset_util::AssetDownloader`。
@@ -269,21 +269,9 @@ pub(super) fn initialize_staged_with(
         // XB-10：只校验共享目录，不下载、复制或改写用户的 Xberg。
         stage = "inference_readiness";
         check_inference(root)?;
-        stage = "worker_manifest";
-        let worker = manifest
-            .workers
-            .first()
-            .ok_or_else(|| "截图 OCR 工作进程清单缺失".to_string())?;
-        if worker.is_pending() {
-            // 诚实收尾：构建期占位未回填时整体不得标就绪，打包回填后重新检查即可。
-            return Err(format!(
-                "截图 OCR 工作进程尚未发布（清单条目 {} 为构建期占位）；打包阶段回填后重新检查即可",
-                worker.id
-            ));
-        }
         ensure_not_cancelled(cancel)?;
         stage = "worker_readiness";
-        worker_readiness(worker, root)?;
+        worker_readiness(&manifest.workers[0])?;
         progress("复用已校验的工作进程".to_string());
         let notice_stage = staging.join("licenses");
         stage = "notice_create";

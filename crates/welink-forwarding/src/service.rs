@@ -5,7 +5,7 @@ use crate::{
     queue::{replace_json, Queue},
     transfer, Phase, Status,
 };
-use jchtools_foundation::{app_exit, logging, xberg_settings};
+use jchtools_foundation::{app_exit, app_paths, logging};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -133,7 +133,19 @@ pub(crate) fn check_platform() -> Result<(), String> {
 }
 
 fn root() -> Result<PathBuf, String> {
-    Ok(xberg_settings::state_dir()?.join("welink-forwarding"))
+    queue_directory(&app_paths::state_dir()?, app_paths::read_group_dir)
+}
+
+// 调用时转发自身已经取得旧版兼容的整机独占租约，提交前不能有活动写者。
+fn writable_root() -> Result<PathBuf, String> {
+    queue_directory(&app_paths::state_dir()?, app_paths::group_dir)
+}
+
+fn queue_directory(
+    state: &Path,
+    select: impl FnOnce(&Path, app_paths::Group) -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    Ok(select(state, app_paths::Group::WeLink)?.join("welink-forwarding"))
 }
 
 /// 由统一后台控制管道独占，不工作时不启动线程、不探测依赖。
@@ -182,6 +194,21 @@ impl Summary {
             );
         }
     }
+}
+
+fn publish_status(phase: Phase, has_error: bool) {
+    use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
+    let (status, reason) = match (phase, has_error) {
+        (Phase::Stopped, true) => (Status::Failed, Some("WeLink 转发已异常停止")),
+        (Phase::Stopped, false) => (Status::Pending, None),
+        (Phase::Starting, _) => (Status::Starting, None),
+        (Phase::Running, _) => (Status::Ready, None),
+        (Phase::Batching | Phase::Uploading, _) => (Status::Working, None),
+        (Phase::Retrying, _) => (Status::Ready, Some("有待发送内容，等待重试")),
+        (Phase::Stopping, _) => (Status::Stopping, None),
+        (Phase::Busy, _) => (Status::Unknown, Some("WeLink 已由本机其他会话持有")),
+    };
+    publish(CapabilityKey::WeLinkForwarding, status, reason);
 }
 
 fn busy_status() -> Status {
@@ -281,7 +308,7 @@ impl Controller {
             check_platform,
             credentials::configured,
             Lease::try_acquire,
-            root,
+            writable_root,
             |run| forward(run, &WindowsForwarding),
         )
     }
@@ -305,6 +332,7 @@ impl Controller {
             return Err("未配置 DB Key，请先在设置中保存 WeLink 数据库密钥".into());
         }
         let Some(lease) = acquire()? else {
+            publish_status(Phase::Busy, false);
             return Ok(busy_status());
         };
         let root = root()?;
@@ -320,6 +348,7 @@ impl Controller {
             };
             run.exit(phase)
         })?;
+        publish_status(Phase::Starting, false);
         let worker = Arc::clone(&run);
         let span = tracing::Span::current();
         thread::Builder::new()
@@ -359,6 +388,7 @@ impl RunState {
             self.stop = Some(deadline);
             self.status.phase = Phase::Stopping;
             self.status.error = Some(START_TIMEOUT_MESSAGE.into());
+            publish_status(Phase::Stopping, true);
         }
     }
 
@@ -424,6 +454,7 @@ impl Run {
             state.start_deadline = None;
             state.stop = Some(now);
             state.status.phase = Phase::Stopping;
+            publish_status(Phase::Stopping, false);
             tracing::info!(
                 event = "welink_stop_requested",
                 pending = state.status.pending,
@@ -453,6 +484,7 @@ impl Run {
         };
         state.status.pending = pending;
         state.status.group_name = Some(group_name.into());
+        publish_status(state.status.phase, false);
         true
     }
 
@@ -471,6 +503,7 @@ impl Run {
             if state.stop.is_some() {
                 state.status.phase = Phase::Stopping;
             }
+            publish_status(state.status.phase, state.status.error.is_some());
             state.changed_summary(time_changed)
         };
         if let Some(summary) = summary {
@@ -479,6 +512,7 @@ impl Run {
     }
 
     fn finish(&self, result: Result<(), String>, lease: Option<Lease>) {
+        let failed = result.is_err();
         let summary = {
             let mut state = self.lock();
             state.expire_start(Instant::now());
@@ -499,6 +533,7 @@ impl Run {
         let state = &mut *state;
         state.status.phase = Phase::Stopped;
         state.status.pid = None;
+        publish_status(Phase::Stopped, failed || state.status.error.is_some());
         if state.status.error.is_none() {
             state.status.error.clone_from(&state.last_error);
         }

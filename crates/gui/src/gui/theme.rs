@@ -6,7 +6,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 // 首帧只读已有偏好，不建库、不迁移，也不等待其他进程释放写锁。
 pub(super) fn load(root: &std::path::Path) -> anyhow::Result<Option<String>> {
-    let path = root.join("config.sqlite3");
+    let path = xberg_settings::config_path(root).map_err(anyhow::Error::msg)?;
     if !path.try_exists()? {
         return Ok(None);
     }

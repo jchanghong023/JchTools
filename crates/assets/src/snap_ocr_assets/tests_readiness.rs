@@ -1,27 +1,13 @@
-use super::tests_support::{redirect_component_env, sha256_bytes};
+use super::tests_support::{redirect_component_env, sha256_bytes, write_background};
 use std::fs;
 
-#[test]
-fn missing_worker_reports_repair_without_downloading_another_version() {
-    let worker = super::SnapWorker {
-        id: "snap-ocr-worker".to_string(),
-        status: "ok".to_string(),
-        url: "https://example.invalid/snap-ocr-worker.exe".to_string(),
-        archive_type: "file".to_string(),
-        install_path: "worker/v0.1.2/snap-ocr-worker.exe".to_string(),
-        size_bytes: 1,
-        sha256: "00".repeat(32),
-        members: vec![],
-        license: super::SnapLicense {
-            component: "worker".to_string(),
-            license: "MIT".to_string(),
-            source: "https://example.invalid".to_string(),
-        },
-    };
-
-    let message = super::worker_repair_message(&worker);
-    assert!(message.contains("重新安装当前版本的秒启工具箱"));
-    assert!(message.contains("不会下载其他版本"));
+fn worker_for(bytes: &[u8]) -> super::SnapWorker {
+    let mut manifest = super::load_manifest().expect("解析内置清单");
+    let mut worker = manifest.workers.remove(0);
+    worker.status = "ok".into();
+    worker.size_bytes = bytes.len() as u64;
+    worker.sha256 = sha256_bytes(bytes);
+    worker
 }
 
 // 覆盖 O-11/O-13：推理组件的在位校验——缺失、不完整与齐备分别得到明确的
@@ -143,78 +129,43 @@ fn review_f30_snapshot_readiness_rejects_every_worker_required_missing_member() 
 }
 
 // ── S7-02/S7-05：就绪检查的完整性校验与失败原因透传 ──
-// 覆盖 O-09：自动启动直接取得 worker 路径，缓存副本必须先通过完整性校验。
+// 覆盖 O-09：真实入口遇到占位或随包后台缺失，不会初始化资产或返回旧路径。
 #[test]
-fn worker_install_path_rejects_unverified_cached_worker() {
+fn worker_install_path_requires_current_bundle() {
     let guard = redirect_component_env();
-    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let manifest = super::load_manifest().expect("内置清单必须可解析");
-    let target = guard.root.path().join(&manifest.workers[0].install_path);
-
-    let component = guard.root.path().join("runtime");
+    let root = guard.root.path();
+    let component = root.join("runtime");
     super::tests_support::write_snapshot_component(&component);
     let expected = if manifest.workers[0].is_pending() {
-        "工作进程尚未发布"
+        "构建期占位"
     } else {
-        "工作进程校验失败"
+        "后台程序校验失败"
     };
-    for readiness in [super::readiness(), super::readiness_at(&component)] {
-        let error = readiness.expect_err("有效模型不能弥补工作进程缺失");
+    let cached = root.join("worker/v0.1.2/snap-ocr-worker.exe");
+    fs::create_dir_all(cached.parent().expect("旧缓存父目录")).expect("创建旧缓存目录");
+    fs::write(&cached, b"historic-worker").expect("预置旧缓存");
+    for result in [
+        super::readiness(),
+        super::readiness_at(&component),
+        super::worker_install_path().map(|_| ()),
+    ] {
+        let error = result.expect_err("有效模型与旧缓存不能弥补随包后台缺失");
         assert!(error.contains(expected), "{error}");
-        assert!(!target.exists(), "就绪检查不得初始化或下载工作进程");
+        assert!(error.contains("重新安装当前版本的秒启工具箱"), "{error}");
     }
-
-    let missing = super::worker_install_path().expect_err("缺失缓存 worker 不得交给启动链");
-    assert!(missing.contains("工作进程"), "必须点名工作进程：{missing}");
-
-    fs::create_dir_all(target.parent().expect("worker 路径有父目录"))
-        .expect("创建缓存 worker 目录");
-    fs::write(&target, b"unverified-worker").expect("预置未校验缓存 worker");
-    let corrupted = super::worker_install_path().expect_err("损坏缓存 worker 不得交给启动链");
-    assert!(
-        corrupted.contains("校验失败"),
-        "必须说明缓存 worker 校验失败：{corrupted}"
-    );
-    assert!(
-        missing.contains("重新安装当前版本的秒启工具箱")
-            && corrupted.contains("重新安装当前版本的秒启工具箱"),
-        "缺失或损坏 worker 的启动提示必须指引修复：{missing}；{corrupted}"
-    );
+    assert_eq!(fs::read(cached).expect("历史缓存保留"), b"historic-worker");
+    assert!(!root.join("install").exists(), "只读校验不得创建运行目录");
 }
 
-// 覆盖 O-09（S7-02）：bundled worker 文件在场但损坏（与清单大小/摘要不符）时，
-// 就绪检查的工作进程段必须与启动链同口径报「未就绪」并携带具体原因——修复前
-// 该分支只检查 path.is_file()，损坏 worker 在 readiness 报已就绪、启动链才失败。
-// 内置清单当前为 pending-build，readiness() 会在更早的占位检查处短路，无法端到
-// 端触达 bundled 分支；本用例以合成 worker 直接驱动工作进程段，与启动链共用
-// verify_bundled_worker 判据保证同口径。
 #[test]
 fn worker_readiness_rejects_corrupted_bundled_worker() {
     let guard = redirect_component_env();
-    let worker_dir = tempfile::tempdir().expect("创建 bundled worker 目录");
-    let worker_path = worker_dir.path().join("snap-ocr-worker.exe");
-    fs::write(&worker_path, b"corrupted-worker").expect("写入损坏的 worker");
-    std::env::set_var("JCHTOOLS_TEST_BUNDLED_WORKER", &worker_path);
-
-    let worker = super::SnapWorker {
-        id: "snap-ocr-worker".to_string(),
-        status: "ok".to_string(),
-        url: "https://example.invalid/snap-ocr-worker.exe".to_string(),
-        archive_type: "file".to_string(),
-        install_path: "worker/v0.1.2/snap-ocr-worker.exe".to_string(),
-        // 大小与摘要均为「正确内容」的期望值：实际文件是另一种字节（损坏）。
-        size_bytes: b"healthy-worker".len() as u64,
-        sha256: sha256_bytes(b"healthy-worker"),
-        members: vec![],
-        license: super::SnapLicense {
-            component: "worker".to_string(),
-            license: "MIT".to_string(),
-            source: "https://example.invalid".to_string(),
-        },
-    };
+    let worker_path = write_background(guard.root.path(), b"corrupted-worker");
+    let worker = worker_for(b"healthy-worker");
 
     // 大小不符：必须报未就绪，且错误点名大小差异。
-    let error = super::worker_readiness(&worker, guard.root.path())
+    let error = super::worker_readiness(&worker)
         .expect_err("损坏的 bundled worker 必须在就绪检查报未就绪");
     assert!(
         error.contains("校验失败") || error.contains("未就绪"),
@@ -231,7 +182,7 @@ fn worker_readiness_rejects_corrupted_bundled_worker() {
 
     // 大小正确、摘要不符：错误改为点名摘要差异（两种失败可区分）。
     fs::write(&worker_path, b"healthy-workXr").expect("写入摘要不符的 worker");
-    let error = super::worker_readiness(&worker, guard.root.path())
+    let error = super::worker_readiness(&worker)
         .expect_err("摘要不符的 bundled worker 必须报未就绪");
     assert!(
         error.contains("SHA256") && error.contains("预期"),
@@ -240,7 +191,7 @@ fn worker_readiness_rejects_corrupted_bundled_worker() {
 
     // 内容正确的 bundled worker：通过（就绪判定不得误伤完好文件）。
     fs::write(&worker_path, b"healthy-worker").expect("写入完好的 worker");
-    super::worker_readiness(&worker, guard.root.path())
+    super::worker_readiness(&worker)
         .expect("完好的 bundled worker 必须通过就绪检查");
 }
 
@@ -255,19 +206,16 @@ fn review_f31_release_worker_integrity_is_not_bypassed_by_target_debug_directory
         .join("target")
         .join("debug");
     fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("snap-ocr-worker.exe");
-    let mut manifest = super::load_manifest().expect("内置清单可解析");
-    let worker = manifest.workers.first_mut().expect("清单包含 worker");
-    worker.status = "ok".to_string();
-    worker.size_bytes = b"healthy-worker".len() as u64;
-    worker.sha256 = sha256_bytes(b"healthy-worker");
+    let path = directory.join("JchTools.Background.exe");
+    let worker = worker_for(b"healthy-worker");
+    let get_path = || super::worker_install_path_in(&worker, || Ok(directory.clone()));
 
     fs::write(&path, b"healthy-worker").unwrap();
-    super::verify_bundled_worker(&path, worker).expect("正确字节不应因目录名被拒绝");
+    assert_eq!(get_path().expect("正确字节不应因目录名被拒绝"), path);
     let mut accepted_corruption = Vec::new();
     for bytes in [b"short".as_slice(), b"healthy-workXr".as_slice()] {
         fs::write(&path, bytes).unwrap();
-        if super::verify_bundled_worker(&path, worker).is_ok() {
+        if get_path().is_ok() {
             accepted_corruption.push(bytes);
         }
     }
@@ -352,7 +300,7 @@ fn local_readiness_needs_no_external_font_cache() {
 #[test]
 fn notice_lists_xberg_inference_license() {
     let manifest = super::SnapAssetManifest {
-        schema_version: 1,
+        schema_version: 2,
         assets: vec![],
         workers: vec![],
         xberg_inference: Some(super::SnapInferencePack {
@@ -442,29 +390,6 @@ fn asset_ready_file_zip_and_unsupported_formats() {
 }
 
 #[test]
-fn worker_ready_rejects_non_file_worker() {
-    let root = tempfile::tempdir().expect("创建测试目录");
-    let worker = super::SnapWorker {
-        id: "snap-ocr-worker".to_string(),
-        status: "ok".to_string(),
-        url: "https://example.invalid/worker".to_string(),
-        archive_type: "zip".to_string(),
-        install_path: "worker.exe".to_string(),
-        size_bytes: 1,
-        sha256: "00".repeat(32),
-        members: vec![],
-        license: super::SnapLicense {
-            component: "worker".to_string(),
-            license: "MIT".to_string(),
-            source: "https://example.invalid".to_string(),
-        },
-    };
-    let error = super::worker_ready(&worker, root.path()).expect_err("非单文件 worker 必须拒绝");
-    assert!(error.contains("必须是单文件资产"), "{error}");
-}
-
-#[test]
-
 fn snapshot_readiness_accepts_complete_component_and_names_missing_member() {
     let root = tempfile::tempdir().expect("创建测试目录");
     let component = root.path().join("component");
@@ -516,50 +441,40 @@ fn service_names_separate_identity_and_installation_but_not_executable_name() {
 }
 
 #[test]
-fn bundled_worker_discovery_ignores_directory_with_worker_filename() {
-    use super::readiness::worker_beside;
+fn bundled_worker_discovery_rejects_directory_instead_of_binary() {
     let root = tempfile::tempdir().expect("隔离目录");
-    let candidate = root.path().join("snap-ocr-worker.exe");
-    fs::create_dir(&candidate).expect("与 worker 同名的目录");
-    assert!(worker_beside(root.path()).is_none());
+    let worker = worker_for(b"worker bytes");
+    let candidate = root.path().join("JchTools.Background.exe");
+    fs::create_dir(&candidate).expect("与后台同名的目录");
+    let resolve = || super::worker_install_path_in(&worker, || Ok(root.path().to_path_buf()));
+    let reason = resolve().expect_err("不能将目录作为后台启动");
+    assert!(reason.contains("不是普通文件"), "{reason}");
     fs::remove_dir(&candidate).expect("替换为普通文件");
     fs::write(&candidate, b"worker bytes").expect("预置随包文件");
-    assert_eq!(worker_beside(root.path()), Some(candidate));
+    assert_eq!(resolve().expect("接受已校验文件"), candidate);
 }
 
 #[test]
-fn valid_bundled_worker_takes_precedence_and_corrupt_bundle_cannot_use_cache() {
-    use super::readiness::worker_install_path_with;
+fn background_launch_rejects_missing_or_mismatched_bundle_despite_valid_old_cache() {
     let dir = tempfile::tempdir().expect("隔离目录");
     let root = dir.path();
-    let manifest = || {
-        let mut manifest = super::load_manifest().expect("解析内置清单");
-        let worker = &mut manifest.workers[0];
-        worker.status = "ok".into();
-        worker.size_bytes = 7;
-        worker.sha256 = sha256_bytes(b"healthy");
-        Ok(manifest)
-    };
-    let candidate = root.join("snap-ocr-worker.exe");
-    let cached = root.join(&manifest().expect("有效清单").workers[0].install_path);
-    fs::create_dir_all(cached.parent().expect("缓存父目录")).expect("缓存目录");
-    fs::write(&cached, b"healthy").expect("有效缓存");
-    assert_eq!(
-        worker_install_path_with(None, || root.to_owned(), manifest)
-            .expect("无随包版时读取有效缓存"),
-        cached
-    );
+    let worker = worker_for(b"healthy");
+    let cached = root.join("worker/v0.1.2/snap-ocr-worker.exe");
+    fs::create_dir_all(cached.parent().expect("旧缓存父目录")).expect("旧缓存目录");
+    fs::write(&cached, b"healthy").expect("有效旧缓存");
+    let other_install = root.join("external/JchTools.Background.exe");
+    fs::create_dir_all(other_install.parent().expect("其他安装父目录")).expect("其他安装目录");
+    fs::write(&other_install, b"healthy").expect("其他安装的同名后台");
+    let get_path = || super::worker_install_path_in(&worker, || Ok(root.join("install")));
+    let error = get_path().expect_err("其他安装与旧缓存不能替代本安装的随包后台");
+    assert!(error.contains("重新安装当前版本的秒启工具箱"), "{error}");
+    assert!(error.contains("不会下载其他版本"), "{error}");
 
-    fs::write(&candidate, b"healthy").expect("有效随包版本");
-    let get_path =
-        || worker_install_path_with(Some(candidate.clone()), || root.to_owned(), manifest);
-    assert_eq!(get_path().expect("选择随包版本"), candidate);
-    fs::write(&candidate, b"corrupt").expect("损坏的随包版本");
-    let error = get_path().expect_err("损坏的随包版本不得悄悄回退");
-    assert!(
-        error.contains("SHA256") && error.contains("重新安装"),
-        "{error}"
-    );
+    let candidate = write_background(root, b"healthy");
+    assert_eq!(get_path().expect("选择本安装的随包后台"), candidate);
+    fs::write(&candidate, b"corrupt").expect("模拟等长但过期的后台");
+    let error = get_path().expect_err("与本批清单不符的后台不得悄悄回退");
+    assert!(error.contains("SHA256") && error.contains("重新安装"), "{error}");
 }
 
 #[test]

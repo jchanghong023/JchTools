@@ -42,57 +42,19 @@ fn sqlite_failure(stage: &'static str, error: &rusqlite::Error) {
         "配置数据库调用失败");
 }
 
-pub fn state_dir() -> Result<PathBuf, String> {
-    let id = crate::logging::new_operation_id();
-    let _scope =
-        tracing::info_span!("state_directory", operation_id = %id, request_id = %id, attempt = 1)
-            .entered();
-    let started = std::time::Instant::now();
-    tracing::debug!(
-        event = "state_directory_requested",
-        source = "ProjectDirs",
-        "定位用户状态目录"
-    );
-    let result = state_dir_unlogged();
-    let elapsed_ms = crate::logging::elapsed_ms(started);
-    if let Ok(path) = &result {
-        tracing::debug!(event = "state_directory_resolved", path = %path.display(), elapsed_ms, "状态目录已定位");
-    } else {
-        tracing::error!(
-            event = "state_directory_failed",
-            stage = "resolve",
-            elapsed_ms,
-            "无法定位状态目录"
-        );
-    }
-    result
-}
-
-/// 日志写入线程及后台停止诊断使用：避免递归入队或在停止事件中附带完整本机路径。
-pub fn state_dir_unlogged() -> Result<PathBuf, String> {
-    if let Some(path) = test_directory_override(cfg!(test), |key| std::env::var_os(key))? {
-        return Ok(path);
-    }
-    default_state_dir()
-}
-
-fn default_state_dir() -> Result<PathBuf, String> {
-    directories_next::ProjectDirs::from("", "", "JchTools")
-        .map(|dirs| dirs.data_local_dir().to_path_buf())
-        .ok_or_else(|| "无法定位秒启工具箱用户配置目录".into())
-}
-
-/// 显式测试策略只负责隔离根；生产策略不查询这些环境变量。
+use crate::app_paths::state_dir;
+#[cfg(test)]
+use crate::app_paths::test_directory_override;
 // 大文件按域拆分：目录发现与 SQLite 存取在子模块；对外 API 经本入口 re-export。
 mod discovery;
 mod store;
 
-pub use discovery::{application_directory, bundled_directory};
+pub use discovery::bundled_directory;
 #[cfg(test)]
 use discovery::{test_bundle_override, BundleOverride};
-use discovery::{test_directory_override, valid_runtime_directory};
+use discovery::valid_runtime_directory;
 use store::{legacy_directory_value, read_legacy, write_legacy_directory};
-pub use store::{open, open_with_timeout};
+pub use store::{config_path, open, open_with_timeout};
 
 /// 仅首次迁移旧文本。SQLite 有值时不读取旧文本，迁移失败不删除原件。
 pub fn load() -> Result<Option<PathBuf>, String> {
@@ -241,10 +203,9 @@ fn migrate_legacy_for_settings(
         return Ok((None, None));
     };
     let value = value.trim();
-    let migration_warning = if persist
-        && !value.is_empty()
+    let migration_warning = if !value.is_empty()
         && Path::new(value).is_absolute()
-        && !write_legacy_directory(db, value)
+        && (!persist || !write_legacy_directory(db, value))
     {
         Some("旧配置迁入尚未保存，继续使用原有效目录；请检查配置存储后重试".into())
     } else {
@@ -381,9 +342,7 @@ fn save_directory(source: Source, path: &Path, preserve_valid: bool) -> Result<P
     let current = active_directory_in_transaction(&tx)?;
     if preserve_valid {
         if let Some(current) = current {
-            if valid_runtime_directory(&current)? {
-                return Ok(current);
-            }
+            return Ok(current);
         }
     }
     // 切换来源前保留旧版唯一目录；迁移失败时整个事务回滚。
@@ -433,25 +392,49 @@ pub fn save(path: &Path) -> Result<(), String> {
     save_source(Source::Custom, path)
 }
 
-/// 有效旧来源优先；仅在其失效或不存在时建立随包默认配置。
+/// 只读选择；独立命令或登录预热不能写入设置或迁移用户数据。
 pub fn effective_directory() -> Result<Option<PathBuf>, String> {
     effective_directory_with_warning().map(|(directory, _)| directory)
 }
 
 /// 目录和迁移警告来自同一次配置读取。
 pub fn effective_directory_with_warning() -> Result<(Option<PathBuf>, Option<String>), String> {
-    let config = settings()?;
-    let directory = match config.directory() {
-        Some(path) if valid_runtime_directory(path)? => Some(path.to_path_buf()),
-        _ => bundled_directory()?
-            .map(|bundled| {
-                observe("save_source", || {
-                    save_directory(Source::Bundled, &bundled, true)
-                })
-            })
-            .transpose()?,
+    let root = state_dir()?;
+    let config = if let Some(db) = store::open_read_only(&root)? {
+        settings_from_db(&db, || read_legacy(&root), false)?
+    } else {
+        let custom = read_legacy(&root)?.map(|value| PathBuf::from(value.trim()));
+        Settings {
+            source: Source::Custom,
+            migration_warning: custom.as_deref().filter(|path| path.is_absolute())
+                .map(|_| "旧配置尚未保存；当前只读取原配置".into()),
+            custom,
+            downloaded: None,
+            bundled: None,
+        }
     };
-    Ok((directory, config.migration_warning))
+    let directory = match config.directory() {
+        Some(path) if valid_runtime_directory(path)? => return Ok((Some(path.to_path_buf()), config.migration_warning)),
+        _ => bundled_directory()?.map(|path| path.canonicalize()
+            .map_err(|error| format!("无法核实随包 Xberg 目录：{error}"))).transpose()?,
+    };
+    let warning = if config.directory().is_some() {
+        Some("已保存的 Xberg 目录不可用；未改写原配置，请在设置页检查".into())
+    } else {
+        config.migration_warning
+    };
+    Ok((directory, warning))
+}
+
+/// 仅普通前台首帧之后：迁移共享配置并为未配置用户记录随包默认值。
+pub fn initialize() -> Result<(), String> {
+    let config = settings()?;
+    if config.directory().is_none() {
+        if let Some(bundled) = bundled_directory()? {
+            observe("save_source", || save_directory(Source::Bundled, &bundled, true))?;
+        }
+    }
+    Ok(())
 }
 
 /// 在代理确认安全切换后保存随包来源；旧用户/下载来源不被删除。
@@ -604,13 +587,14 @@ mod tests {
         }
     }
 
-    // XB-18：WindowsApps 中的独立命令没有同目录引擎，仍允许定位安装器登记的目录。
+    // XB-18：WindowsApps 中的独立命令只用登记的安装载荷。
     #[test]
     fn review_f33_windowsapps_command_directory_can_discover_registered_installation() {
         let root = tempfile::tempdir().unwrap();
         let aliases = root.path().join("Microsoft/WindowsApps");
         let installed = root.path().join("installed");
-        std::fs::create_dir_all(&aliases).unwrap();
+        std::fs::create_dir_all(aliases.join("xberg")).unwrap();
+        std::fs::write(aliases.join("xberg/xberg.exe"), b"not part of the registered installation").unwrap();
         std::fs::create_dir_all(installed.join("xberg")).unwrap();
         std::fs::write(installed.join("xberg/xberg.exe"), b"directory discovery fixture").unwrap();
         assert_eq!(
@@ -845,7 +829,7 @@ mod tests {
         let saved = super::settings_from_db(&db, || Ok(Some(legacy_text.clone())), false).unwrap();
         assert_eq!(saved.source, super::Source::Custom);
         assert_eq!(saved.custom, Some(legacy.clone()));
-        assert_eq!(saved.migration_warning, None);
+        assert!(saved.migration_warning.as_deref().is_some_and(|text| text.contains("尚未保存")));
         let rows: i64 = db
             .query_row("SELECT COUNT(*) FROM app_settings", [], |row| row.get(0))
             .unwrap();
@@ -900,8 +884,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path().join("state");
         let _guard = IsolatedState::new(&state);
-        assert_eq!(super::state_dir().unwrap(), state);
-        assert_eq!(super::state_dir_unlogged().unwrap(), state);
+        assert_eq!(crate::app_paths::state_dir().unwrap(), state);
+        assert_eq!(crate::app_paths::state_dir_unlogged().unwrap(), state);
 
         let custom_runtime = runtime_dir(temp.path(), "custom-runtime");
         let downloaded_runtime = runtime_dir(temp.path(), "downloaded-runtime");
@@ -1002,13 +986,39 @@ mod tests {
         let canonical = std::fs::canonicalize(&bundled_runtime).unwrap();
         assert_eq!(directory, Some(canonical.clone()));
         assert_eq!(warning, None);
-        assert_eq!(super::settings().unwrap().source, super::Source::Bundled);
+        assert!(!state.exists(), "只读命令路径不得创建或迁移配置");
         assert_eq!(super::required().unwrap(), canonical);
+        super::initialize().unwrap();
+        assert_eq!(super::settings().unwrap().source, super::Source::Bundled);
 
         let invalid = temp.path().join("invalid-runtime");
         std::fs::create_dir_all(&invalid).unwrap();
         std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &invalid);
         assert_eq!(super::bundled_directory().unwrap(), None);
+    }
+
+    #[test]
+    fn read_only_fallback_leaves_invalid_saved_directory_and_legacy_db_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let _guard = IsolatedState::new(&state);
+        let bundled = runtime_dir(temp.path(), "package");
+        std::env::set_var("JCHTOOLS_TEST_BUNDLED_XBERG_DIR", &bundled);
+        let db = rusqlite::Connection::open(state.join("config.sqlite3")).unwrap();
+        db.execute_batch(super::APP_SETTINGS_SCHEMA).unwrap();
+        db.execute_batch("INSERT INTO app_settings VALUES('xberg_directory','relative/invalid');").unwrap();
+        let (directory, warning) = super::effective_directory_with_warning().unwrap();
+        assert_eq!(directory, Some(bundled.canonicalize().unwrap()));
+        assert!(warning.as_deref().is_some_and(|text| text.contains("未改写")));
+        assert!(!state.join("config").exists());
+        super::initialize().unwrap();
+        let configured = super::settings().unwrap();
+        assert_eq!(configured.source, super::Source::Custom);
+        assert_eq!(configured.directory(), Some(std::path::Path::new("relative/invalid")));
+        assert_eq!(db.query_row(
+            "SELECT value FROM app_settings WHERE key='xberg_directory'", [], |row| row.get::<_, String>(0)
+        ).unwrap(), "relative/invalid");
     }
 
     #[test]
@@ -1151,7 +1161,7 @@ mod tests {
         assert!(super::load_from_db(temp.path(), &db).is_err_and(|error| error.contains("读取 Xberg 配置失败")));
 
         drop(db);
-        std::fs::write(temp.path().join("config.sqlite3"), b"invalid database file with a broken header").unwrap();
+        std::fs::write(super::config_path(temp.path()).unwrap(), b"invalid database file with a broken header").unwrap();
         assert!(super::open(temp.path()).is_err_and(|error| error.contains("初始化应用配置 SQLite 失败")));
     }
 
@@ -1233,6 +1243,6 @@ mod tests {
             .unwrap()
             .canonicalize()
             .unwrap();
-        assert_eq!(super::application_directory().unwrap(), expected);
+        assert_eq!(crate::app_paths::application_directory().unwrap(), expected);
     }
 }

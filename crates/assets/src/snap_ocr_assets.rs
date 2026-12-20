@@ -1,7 +1,8 @@
 //! 截图 OCR（O 分区）的随包资产校验与就绪检查。
 //!
 //! 资产清单（resources/snap-ocr-assets.json）编译进主程序：结果窗专用字体和
-//! OFL 许可证直接内置于随包 worker，按清单固定大小与 SHA-256 校验（O-05/O-09）；
+//! OFL 许可证内置于随包后台（O-05）；仅从本次安装目录加载经过大小与 SHA-256
+//! 校验的映像（O-09），不下载或启动历史缓存。
 //! 识别用的模型、推理运行库与 `xberg.exe` 从应用级 SQLite 保存的共享目录读取，
 //! 按截图场景固定清单检查成员存在性。标准清单中的后台程序、字体与共享组件
 //! 均随主包交付，初始化和检查默认不联网、不下载或更新截图组件（O-06/O-10）；
@@ -17,12 +18,10 @@
 mod download;
 mod install;
 mod manifest;
-mod metadata;
 mod readiness;
 
 pub use download::download_asset;
 pub use install::initialize;
-pub use metadata::fetch_release_json;
 pub use readiness::{
     asset_root, pipe_name, readiness, readiness_at, worker_install_path, xberg_inference_ready,
     xberg_inference_root,
@@ -47,10 +46,9 @@ use {
         load_manifest, validate_manifest, write_notice, SnapAsset, SnapAssetManifest,
         SnapInferencePack, SnapLicense, SnapMember, SnapWorker,
     },
-    metadata::{fetch_release_json_with_proxy, read_release_body},
     readiness::{
-        asset_ready, local_asset_readiness, snapshot_readiness, verify_bundled_worker,
-        worker_readiness, worker_ready, worker_repair_message, xberg_layout_ready,
+        asset_ready, local_asset_readiness, snapshot_readiness, worker_install_path_in,
+        worker_readiness, xberg_layout_ready,
     },
 };
 

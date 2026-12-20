@@ -96,7 +96,7 @@ impl Engine {
         Self::spawn_with(
             root,
             reject_existing_engine,
-            xberg_settings::state_dir,
+            jchtools_foundation::app_paths::state_dir,
             Command::spawn,
         )
     }
@@ -272,6 +272,60 @@ impl<P: EngineProcess> Engine<P> {
             request,
         )
     }
+
+    pub(super) fn submit_cli(&self, request: Value) -> Result<mpsc::Receiver<Value>, String> {
+        register_submission_with_lane(
+            &self.pending,
+            &self.broken,
+            &self.outgoing,
+            self.child.id(),
+            request,
+            Some("cli"),
+        )
+    }
+
+    pub(super) fn needs_reap(&self) -> bool {
+        self.broken.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire)
+    }
+
+    /// 只取消本代已登记的 CLI 工作。取消响应不移除原请求。
+    pub(super) fn cancel_abandoned_cli(&self, target: &str) -> bool {
+        let Ok(mut pending) = self.pending.lock() else {
+            return false;
+        };
+        if self.broken.load(Ordering::Acquire) {
+            return true; // 通信断裂只能等待本代引擎退出。
+        }
+        if pending.get(target).is_none_or(|entry| entry.lane != Some("cli")) {
+            return true;
+        }
+        let id = logging::new_operation_id();
+        let span = tracing::Span::current();
+        let request = json!({"id":id,"command":"cancel","target_id":target});
+        // 与 stdout 交付共用请求表锁，原终态和取消 ACK 都不能抢先结算。
+        if self.outgoing.try_send((request, span.clone())).is_err() {
+            return false;
+        }
+        tracing::info!(
+            event = "xberg_cli_disconnect_cancel",
+            request_id = %id,
+            target_request_id = target,
+            engine_pid = self.child.id(),
+            "独立 OCR 客户端已离开，仅取消原请求"
+        );
+        pending.insert(
+            id,
+            PendingRequest {
+                sender: None,
+                lane: None,
+                span,
+                started: Instant::now(),
+                command: "cancel",
+                cancel_requested: false,
+            },
+        );
+        true
+    }
 }
 
 pub(super) fn register_submission(
@@ -280,6 +334,22 @@ pub(super) fn register_submission(
     outgoing: &mpsc::SyncSender<(Value, tracing::Span)>,
     engine_pid: u32,
     request: Value,
+) -> Result<mpsc::Receiver<Value>, String> {
+    let lane = match request["command"].as_str() {
+        Some("extract" | "transcribe") => Some("document"),
+        Some("ocr_snapshot") => Some("snapshot"),
+        _ => None,
+    };
+    register_submission_with_lane(pending, broken, outgoing, engine_pid, request, lane)
+}
+
+fn register_submission_with_lane(
+    pending: &Pending,
+    broken: &AtomicBool,
+    outgoing: &mpsc::SyncSender<(Value, tracing::Span)>,
+    engine_pid: u32,
+    request: Value,
+    lane: Option<&'static str>,
 ) -> Result<mpsc::Receiver<Value>, String> {
     let started = Instant::now();
     tracing::debug!(
@@ -325,12 +395,9 @@ pub(super) fn register_submission(
         );
         return Err("共享 Xberg 请求队列已满或 ID 重复".into());
     }
-    let lane = match request["command"].as_str() {
-        Some("extract" | "transcribe") => Some("document"),
-        Some("ocr_snapshot") => Some("snapshot"),
-        _ => None,
-    };
-    if lane.is_some() && pending.values().any(|entry| entry.lane == lane) {
+    if matches!(lane, Some("document" | "snapshot"))
+        && pending.values().any(|entry| entry.lane == lane)
+    {
         tracing::warn!(
             event = "xberg_engine_submit_failed",
             stage = "lane_busy",
@@ -342,7 +409,7 @@ pub(super) fn register_submission(
     pending.insert(
         id.clone(),
         PendingRequest {
-            sender: send,
+            sender: Some(send),
             lane,
             span: tracing::Span::current(),
             started,
@@ -538,7 +605,7 @@ fn spawn_engine_reader_with<R: Read + Send + 'static>(
                 sender.started,
                 Some(engine_pid),
             );
-            if sender.sender.send(response).is_err() {
+            if sender.sender.is_some_and(|send| send.send(response).is_err()) {
                 tracing::warn!(
                     event = "xberg_engine_response_delivery_failed",
                     stage = "broker_receiver_closed",
@@ -586,16 +653,15 @@ pub(super) fn deliver_oversized_failure(
                 elapsed_ms = logging::elapsed_ms(sender.started),
                 "共享引擎响应超限，该请求按失败终态交付"
             );
-            if sender
-                .sender
-                .send(json!({
+            if sender.sender.is_some_and(|send| {
+                send.send(json!({
                     "id": id,
                     "ok": false,
                     "error_kind": "response_too_large",
                     "error": format!("共享 Xberg 响应超过消息上限（{bytes} 字节）")
                 }))
                 .is_err()
-            {
+            }) {
                 tracing::warn!(
                     event = "xberg_engine_response_delivery_failed",
                     stage = "broker_receiver_closed",
@@ -723,7 +789,7 @@ pub(super) fn fail_pending(pending: &Pending, broken: &AtomicBool) {
                 elapsed_ms = logging::elapsed_ms(send.started),
                 "共享引擎在途请求按失败终态交付"
             );
-            if send.sender.send(json!({"id":id,"ok":false,"error_kind":"process_exited","error":"共享 Xberg 通信中断或进程退出"})).is_err() {
+            if send.sender.is_some_and(|sender| sender.send(json!({"id":id,"ok":false,"error_kind":"process_exited","error":"共享 Xberg 通信中断或进程退出"})).is_err()) {
                 tracing::warn!(event = "xberg_engine_response_delivery_failed", stage = "broker_receiver_closed", "通信断裂失败终态已生成，但代理等待端已离开");
             }
         }
@@ -952,6 +1018,31 @@ pub(super) fn stop_owned_engine<P: EngineProcess>(
     Ok(())
 }
 
+/// 持有代理闸门时只能探测原引擎退出，不能无限等待。
+pub(super) fn poll_engine_stop<P: EngineProcess>(
+    slot: &mut Option<Engine<P>>,
+    reason: &'static str,
+) -> Result<(), String> {
+    let Some(current) = slot.as_mut() else {
+        return Ok(());
+    };
+    let probe = |current: &mut Engine<P>| {
+        current.child.try_wait().map_err(|error| format!("查询旧引擎退出失败：{error}"))
+    };
+    let status = match probe(current)? {
+        Some(status) => Some(status),
+        None if current.stopping.load(Ordering::Acquire) => None,
+        None => {
+            kill_engine(current, reason).map_err(|error| format!("停止旧共享引擎失败：{error}"))?;
+            probe(current)?
+        }
+    }.ok_or("旧共享引擎仍在结束，请稍后重试")?;
+    log_engine_exit(current, status, reason);
+    fail_pending(&current.pending, &current.broken);
+    slot.take();
+    Ok(())
+}
+
 /// 在 submit/取消/生命周期共用的槽锁内完成迁移，关闭检查与提交之间的竞态窗口。
 pub(super) fn activate_runtime(
     slot: &mut Option<Engine>,
@@ -1000,7 +1091,7 @@ pub(super) fn activate_runtime_with<P: EngineProcess>(
     // 同根保留常驻模型，但仍校验调用者要求的媒体成员及编译能力后才提交来源。
     let same_root_alive = if let Some(current) = slot.as_mut().filter(|engine| engine.root == root)
     {
-        !current.broken.load(Ordering::Acquire)
+        !current.needs_reap()
             && current
                 .child
                 .try_wait()

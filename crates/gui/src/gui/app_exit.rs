@@ -145,6 +145,16 @@ pub(super) fn stopping() -> bool {
     WINDOW.with(ExitSlot::stopping)
 }
 
+/// The X button cancels only work owned by this window; the controller does not stop the
+/// host-side appointment or clipboard receivers.
+pub(super) fn cancel_foreground_callbacks() {
+    WINDOW.with(|slot| {
+        if let Some(window) = slot.0.borrow().upgrade() {
+            window.stop_foreground_callbacks();
+        }
+    });
+}
+
 pub(super) fn can_update(ui: &AppWindow, state: &State, clipboard_sending: bool) -> bool {
     let background = WINDOW
         .with(|slot| slot.0.borrow().upgrade())
@@ -166,21 +176,8 @@ pub(super) fn approve_update() -> Result<(), String> {
     if !labels.is_empty() {
         return Err(format!("以下操作仍在进行：{}。请完成后再次点击「立即安装」。", labels.join("、")));
     }
-    tracing::info!(event = "update_window_check_approved", "主界面当前可安全退出");
+    tracing::info!(event = "update_window_check_approved", "主界面当前空闲");
     Ok(())
-}
-
-pub(super) fn restart_snap_after_update() -> Result<(), String> {
-    slint::invoke_from_event_loop(|| {
-        WINDOW.with(|slot| {
-            if let Some(window) = slot.0.borrow().upgrade() {
-                if !window.stopping.get() && !super::exit_paused() {
-                    super::ensure_snap_supervisor(&window.state);
-                }
-            }
-        });
-    })
-    .map_err(|error| format!("无法通知主界面恢复截图后台：{error}"))
 }
 
 pub(super) trait ExitPlatform: 'static {
@@ -231,6 +228,8 @@ struct Activities {
     update_handoff: bool,
     update_check_pending: bool,
     migration: bool,
+    welink_pending: bool,
+    red_clipboard_pending: bool,
 }
 
 impl Activities {
@@ -264,6 +263,8 @@ impl Activities {
             update_handoff: ui.get_update_handoff(),
             update_check_pending: ui.get_update_check_pending(),
             migration: background.migration,
+            welink_pending: !ui.get_welink_operation().is_empty(),
+            red_clipboard_pending: !ui.get_red_clipboard_operation().is_empty(),
         }
     }
 
@@ -297,6 +298,8 @@ impl Activities {
             self.system_pressure_pending.then_some("系统压力记录操作"),
             (self.update_handoff || self.update_check_pending).then_some("应用更新操作"),
             self.migration.then_some("运行目录启动迁移"),
+            self.welink_pending.then_some("WeLink 黄区转发操作"),
+            self.red_clipboard_pending.then_some("红区粘贴板操作"),
         ]
         .into_iter()
         .flatten()
@@ -314,11 +317,11 @@ fn update_labels(
     activities.update_handoff = false;
     let clipboard = ui.global::<ClipBridge<'_>>();
     activities.clipboard_active |= clipboard_sending || clipboard.get_preparing() || !clipboard.get_can_test();
+    // An open dialog or an existing close decision blocks a new in-window installation
+    // request, but neither is a separate task to stop or wait for during a tray exit.
     activities
         .labels()
         .chain((ui.get_confirm_kind() != 0 || state.close_after).then_some("确认或关闭操作"))
-        .chain((!ui.get_welink_operation().is_empty()).then_some("WeLink 黄区转发操作"))
-        .chain((!ui.get_red_clipboard_operation().is_empty()).then_some("红区粘贴板操作"))
 }
 
 fn respond_to_phase(
@@ -363,7 +366,7 @@ impl<P: ExitPlatform> WindowExit<P> {
 
     fn prepare_update(&self) -> PhaseReply {
         let ui = self.platform.view().ok_or("主界面已关闭")?;
-        if super::exit_paused() || self.stopping.get() || !ui.get_update_handoff() {
+        if self.stopping.get() || !ui.get_update_handoff() {
             return Err("工具箱正在退出或更新交接已结束，请稍后重试".into());
         }
         Ok(update_labels(&ui, &self.state.borrow(), self.platform.background_activity(), false)
@@ -411,10 +414,14 @@ impl<P: ExitPlatform> WindowExit<P> {
             state.codeagent_sharing.stop_trial();
         }
         self.migration_cancel.store(true, Ordering::Release);
-        self.platform.stop_meeting();
-        self.platform.stop_clipboard();
+        self.stop_foreground_callbacks();
         ui.set_confirm_kind(0);
         ui.set_status("正在停止任务，完成当前安全操作后退出".into());
+    }
+
+    fn stop_foreground_callbacks(&self) {
+        self.platform.stop_meeting();
+        self.platform.stop_clipboard();
     }
 }
 

@@ -1,5 +1,6 @@
 //! 同步回调总接线：wire_sync 与任务生命周期 wire_task_lifecycle（自 gui.rs 拆分）。
 use super::task_flow::FileTaskLaunch;
+use jchtools_foundation::tool_catalog::tools;
 use super::ui_pump::PumpView;
 use super::{
     changed, confirm_md_override, extract_confirm_text, extract_engine, gui_activity_in_flight,
@@ -8,30 +9,9 @@ use super::{
     request_codeagent, request_fail_page, reset_tool_list, retain_invalid_number, show_error,
     start_extract, start_markdown_readiness, start_task, sync_ready_after_directory, sync_rules,
     AppWindow, Arc, CodeAgentCommand, ComponentHandle, Config, Database, Duration, Event,
-    EventSender, Ordering, Path, PathBuf, PlanLoadSync, PlanQuery, Rc, RefCell, Result,
-    RuntimeMode, SharedString, State, Tool, ToolRow, VecModel, WindowDrag,
+    EventSender, Ordering, PageKey, Path, PathBuf, PlanLoadSync, PlanQuery, Rc, RefCell, Result,
+    RuntimeMode, State, Tool, ToolRow, VecModel, WindowDrag,
 };
-
-fn tool_screen(tool: Tool) -> i32 {
-    match tool {
-        Tool::Extract => 2,
-        Tool::Organizer => 0,
-        Tool::Md => 3,
-        Tool::Git => 4,
-        Tool::MarkdownConverter => 5,
-        Tool::SnapOcr => 6,
-        Tool::CodeAgent => 8,
-        Tool::ScheduledTasks => 9,
-        Tool::SystemPressure => 10,
-        Tool::Meeting => 11,
-        Tool::CrossClipboard => 12,
-        Tool::WeLinkForwarding => super::welink_forwarding::SCREEN,
-        #[cfg(windows)]
-        Tool::RedZoneClipboard => super::red_zone_clipboard::SCREEN,
-        #[cfg(windows)]
-        Tool::ProxyManagement => super::proxy_management::SCREEN,
-    }
-}
 
 fn switch_tool_state(state: &mut State, tool: Tool, busy: bool) -> bool {
     // 运行中保留任务上下文；已结束任务的共享日志不属于另一个工具。
@@ -52,72 +32,67 @@ fn apply_tool_switch(
     ui: &impl PumpView,
     state: &Rc<RefCell<State>>,
     out: &EventSender,
-    id: SharedString,
+    tool: Tool,
     page_changed: impl FnOnce(),
     connect_codeagent: impl FnOnce(),
 ) {
-    if ui.get_update_handoff() {
-        return;
-    }
     // 点回工具时恢复全量列表：搜索过滤不得在切页后残留。
     reset_tool_list(ui);
-    if let Some(tool) = Tool::from_id(id.as_str()) {
-        let previous = state.borrow().tool;
-        if previous != tool {
-            match previous {
-                Tool::Organizer => ui.set_organizer_directory_draft(ui.get_directory()),
-                Tool::Extract => ui.set_extract_directory_draft(ui.get_directory()),
-                _ => {}
-            }
-            match tool {
-                Tool::Organizer => ui.set_directory(ui.get_organizer_directory_draft()),
-                Tool::Extract => ui.set_directory(ui.get_extract_directory_draft()),
-                _ => {}
-            }
+    let previous = state.borrow().tool;
+    if previous != tool {
+        match previous {
+            Tool::Organizer => ui.set_organizer_directory_draft(ui.get_directory()),
+            Tool::Extract => ui.set_extract_directory_draft(ui.get_directory()),
+            _ => {}
         }
-        ui.set_screen(tool_screen(tool));
-        ui.set_active_tool_id(id);
-        // 全局提示属于当前页面；切换工具时不得把转换组件缺失详情
-        // 残留到截图或旧工具页面。
-        ui.set_error_text("".into());
-        ui.set_notice_text("".into());
-        ui.set_convert_detail_text("".into());
-        ui.set_convert_detail_open(false);
-        if switch_tool_state(&mut state.borrow_mut(), tool, ui.get_busy()) {
-            ui.set_log_text("".into());
-            ui.set_metrics("尚未开始".into());
-            ui.set_progress(-1.0);
-            ui.set_progress_note("".into());
+        match tool {
+            Tool::Organizer => ui.set_directory(ui.get_organizer_directory_draft()),
+            Tool::Extract => ui.set_directory(ui.get_extract_directory_draft()),
+            _ => {}
         }
-        ui.set_section(0);
-        // 面板页签集合同样随工具变化（目录整理 0–2、递归解压 0–1）：
-        // 共享索引不重置会停在另一工具才有的面板，内容区整块空白（U-11）。
-        ui.set_panel(0);
-        // U-11：MD 整理回到默认子页「合并 MD」，不得停留在拆分子页。
-        ui.set_md_subpage(0);
-        // 转换任务运行中切页再切回时保留实时进度：无条件重置会让长任务
-        // 期间离开再回来的进度条到下一个 CONVERTER_FILE_STARTED 前
-        // 保持不确定。运行判定与 refresh_runtime 同口径（busy 且
-        // runtime=MarkdownConverter）；非运行态保持原重置口径，上次
-        // 任务的残留进度不得带到新会话。
-        if !(ui.get_busy() && state.borrow().runtime == RuntimeMode::MarkdownConverter) {
-            ui.set_convert_progress(-1.0);
-            ui.set_convert_progress_note("".into());
-        }
-        if tool == Tool::MarkdownConverter {
-            ui.set_convert_log_text(log_panel_text(&state.borrow().convert_logs).into());
-        }
-        page_changed();
-        if tool == Tool::CodeAgent {
-            ui.set_codeagent_status("正在连接独立后台…".into());
-            ui.set_codeagent_error("".into());
-            connect_codeagent();
-        }
-        refresh(ui, &state.borrow());
-        // 切工具不是规则或目录改动（C-10/R-04）：就绪计划按「任务+配置+目录」
-        // 重算保持可执行，与目录重输同口径，而不是一律失效。
-        sync_ready_after_directory(ui, &state.borrow(), out);
     }
+    ui.set_active_page_title(tool.descriptor().name.into());
+    ui.set_active_page(registry::page_key(tool));
+    // 全局提示属于当前页面；切换工具时不得把转换组件缺失详情
+    // 残留到截图或旧工具页面。
+    ui.set_error_text("".into());
+    ui.set_notice_text("".into());
+    ui.set_convert_detail_text("".into());
+    ui.set_convert_detail_open(false);
+    if switch_tool_state(&mut state.borrow_mut(), tool, ui.get_busy()) {
+        ui.set_log_text("".into());
+        ui.set_metrics("尚未开始".into());
+        ui.set_progress(-1.0);
+        ui.set_progress_note("".into());
+    }
+    ui.set_section(0);
+    // 面板页签集合同样随工具变化（目录整理 0–2、递归解压 0–1）：
+    // 共享索引不重置会停在另一工具才有的面板，内容区整块空白（U-11）。
+    ui.set_panel(0);
+    // U-11：MD 整理回到默认子页「合并 MD」，不得停留在拆分子页。
+    ui.set_md_subpage(0);
+    // 转换任务运行中切页再切回时保留实时进度：无条件重置会让长任务
+    // 期间离开再回来的进度条到下一个 CONVERTER_FILE_STARTED 前
+    // 保持不确定。运行判定与 refresh_runtime 同口径（busy 且
+    // runtime=MarkdownConverter）；非运行态保持原重置口径，上次
+    // 任务的残留进度不得带到新会话。
+    if !(ui.get_busy() && state.borrow().runtime == RuntimeMode::MarkdownConverter) {
+        ui.set_convert_progress(-1.0);
+        ui.set_convert_progress_note("".into());
+    }
+    if tool == Tool::MarkdownConverter {
+        ui.set_convert_log_text(log_panel_text(&state.borrow().convert_logs).into());
+    }
+    page_changed();
+    if tool == Tool::CodeAgent {
+        ui.set_codeagent_status("正在连接独立后台…".into());
+        ui.set_codeagent_error("".into());
+        connect_codeagent();
+    }
+    refresh(ui, &state.borrow());
+    // 切工具不是规则或目录改动（C-10/R-04）：就绪计划按「任务+配置+目录」
+    // 重算保持可执行，与目录重输同口径，而不是一律失效。
+    sync_ready_after_directory(ui, &state.borrow(), out);
 }
 
 /// request_extract_start 回调主体（自 wire_sync 抽出）：校验 + 确认框占位 +
@@ -287,7 +262,7 @@ fn set_advanced_rules(ui: &impl PumpView, state: &Rc<RefCell<State>>, show: bool
 
 fn search_tool_rows(query: &str) -> Vec<ToolRow> {
     let query = query.to_lowercase();
-    registry::tools()
+    tools()
         .iter()
         .filter(|tool| {
             query.is_empty()
@@ -295,7 +270,7 @@ fn search_tool_rows(query: &str) -> Vec<ToolRow> {
                     .to_lowercase()
                     .contains(&query)
         })
-        .map(ToolRow::from)
+        .map(registry::row)
         .collect()
 }
 
@@ -351,17 +326,30 @@ fn revalidate_edited_directory(
     }
 }
 
-fn navigate(ui: &impl PumpView, screen: i32, page_changed: impl FnOnce()) {
+fn apply_navigation(
+    ui: &impl PumpView,
+    state: &Rc<RefCell<State>>,
+    out: &EventSender,
+    page: PageKey,
+    page_changed: impl FnOnce(),
+    connect_codeagent: impl FnOnce(),
+) {
     if ui.get_update_handoff() {
         return;
     }
-    ui.set_screen(screen);
+    if let Some(tool) = registry::page_tool(page) {
+        apply_tool_switch(ui, state, out, tool, page_changed, connect_codeagent);
+        return;
+    }
+    let title = match page {
+        PageKey::Settings => "设置",
+        PageKey::About => "关于",
+        _ => return,
+    };
+    ui.set_active_page_title(title.into());
+    ui.set_active_page(page);
     ui.set_error_text("".into());
     ui.set_notice_text("".into());
-    // 关于与设置不是工具，不应高亮上个工具。
-    if screen == 1 || screen == 7 {
-        ui.set_active_tool_id("".into());
-    }
     page_changed();
 }
 
@@ -480,24 +468,6 @@ fn wire_sync_with(
     {
         let weak = ui.as_weak();
         let state = state.clone();
-        let out = out.clone();
-        let dispatch = dispatch.clone();
-        ui.on_select_tool(move |id| {
-            if let Some(ui) = weak.upgrade() {
-                apply_tool_switch(
-                    &ui,
-                    &state,
-                    &out,
-                    id,
-                    || dispatch(&ui, &state, SyncAction::SettingsPage),
-                    || dispatch(&ui, &state, SyncAction::ConnectCodeAgent),
-                );
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
         let dispatch = dispatch.clone();
         ui.on_convert_selection_changed(move || {
             if let Some(ui) = weak.upgrade() {
@@ -518,11 +488,17 @@ fn wire_sync_with(
         let weak = ui.as_weak();
         let state = state.clone();
         let dispatch = dispatch.clone();
-        ui.on_navigation(move |screen| {
+        let out = out.clone();
+        ui.on_navigation(move |page| {
             if let Some(ui) = weak.upgrade() {
-                navigate(&ui, screen, || {
-                    dispatch(&ui, &state, SyncAction::SettingsPage)
-                });
+                apply_navigation(
+                    &ui,
+                    &state,
+                    &out,
+                    page,
+                    || dispatch(&ui, &state, SyncAction::SettingsPage),
+                    || dispatch(&ui, &state, SyncAction::ConnectCodeAgent),
+                );
             }
         });
     }
@@ -616,6 +592,8 @@ fn wire_sync_with(
 }
 
 fn cancel_before_close(state: &RefCell<State>, gui_active: impl FnOnce() -> bool) -> bool {
+    #[cfg(windows)]
+    super::app_exit::cancel_foreground_callbacks();
     state.borrow_mut().close_after = true;
     let state = state.borrow();
     state.codeagent_sharing.stop_trial();
@@ -649,7 +627,7 @@ fn handle_confirmed(
             host.submit_file_task(job)
         }),
         // 未清点、未勾选、确认框已关闭时都不能启动。
-        1 if ui.get_screen() == 2
+        1 if ui.get_active_page() == PageKey::Extract
             && ui.get_confirm_kind() == 1
             && !ui.get_confirm_pending()
             && ui.get_acknowledge() =>
@@ -686,6 +664,8 @@ fn handle_window_close(
 }
 
 fn cancel_for_exit(state: &RefCell<State>) {
+    #[cfg(windows)]
+    super::app_exit::cancel_foreground_callbacks();
     let state = state.borrow();
     state.codeagent_sharing.stop_trial();
     state.cancel_all_running();
@@ -1320,9 +1300,9 @@ mod tests {
         assert!(!ui
             .get_tools()
             .iter()
-            .any(|row| row.id == "recursive-extract"));
-        ui.invoke_select_tool("md-organizer".into());
-        assert_eq!(ui.get_screen(), 3);
+            .any(|row| row.page == PageKey::Extract));
+        ui.invoke_navigation(PageKey::Md);
+        assert_eq!(ui.get_active_page(), PageKey::Md);
         assert_eq!(ui.get_panel(), 0);
         assert_eq!(ui.get_md_subpage(), 0);
         assert!(!ui.get_convert_detail_open() && ui.get_convert_detail_text().is_empty());
@@ -1331,16 +1311,16 @@ mod tests {
         assert!(ui
             .get_tools()
             .iter()
-            .any(|row| row.id == "recursive-extract"));
+            .any(|row| row.page == PageKey::Extract));
         assert_eq!(state.borrow().logs.front().unwrap(), "旧工具正在收尾");
-        ui.invoke_select_tool("markdown-converter".into());
+        ui.invoke_navigation(PageKey::MarkdownConverter);
         assert_eq!(ui.get_convert_progress_note().as_str(), "1 / 2");
         assert_eq!(ui.get_convert_log_text().as_str(), "文件转换完成");
 
         ui.set_busy(false);
         ui.set_codeagent_error("旧连接异常".into());
-        ui.invoke_select_tool("codeagent".into());
-        assert_eq!(ui.get_active_tool_id().as_str(), "codeagent");
+        ui.invoke_navigation(PageKey::CodeAgent);
+        assert_eq!(ui.get_active_page(), PageKey::CodeAgent);
         assert!(ui.get_codeagent_status().as_str().contains("正在连接"));
         assert!(ui.get_codeagent_error().is_empty());
         assert!(state.borrow().logs.is_empty());
@@ -1349,23 +1329,63 @@ mod tests {
     }
 
     #[test]
+    fn every_sidebar_row_opens_its_tool_and_system_pages_do_not_select_one() {
+        let ui = MemoryView::default();
+        let state = Rc::new(RefCell::new(initial_state()));
+        let (sender, _receiver) = control::event_channel();
+        let out = EventSender::new(sender);
+        let choose = |page| apply_navigation(&ui, &state, &out, page, || {}, || {});
+        let expected = [
+            (PageKey::Extract, Tool::Extract),
+            (PageKey::Organizer, Tool::Organizer),
+            (PageKey::Md, Tool::Md),
+            (PageKey::MarkdownConverter, Tool::MarkdownConverter),
+            (PageKey::SnapOcr, Tool::SnapOcr),
+            (PageKey::Git, Tool::Git),
+            (PageKey::CrossClipboard, Tool::CrossClipboard),
+            #[cfg(windows)]
+            (PageKey::RedZoneClipboard, Tool::RedZoneClipboard),
+            (PageKey::CodeAgent, Tool::CodeAgent),
+            (PageKey::ScheduledTasks, Tool::ScheduledTasks),
+            (PageKey::SystemPressure, Tool::SystemPressure),
+            (PageKey::WeLinkForwarding, Tool::WeLinkForwarding),
+            (PageKey::Meeting, Tool::Meeting),
+            #[cfg(windows)]
+            (PageKey::ProxyManagement, Tool::ProxyManagement),
+        ];
+        let rows = search_tool_rows("");
+        assert_eq!(rows.len(), expected.len());
+        for (row, (page, tool)) in rows.into_iter().zip(expected) {
+            choose(row.page);
+            assert_eq!(ui.get_active_page(), page);
+            assert_eq!(*ui.active_page_title.borrow(), row.name);
+            assert_eq!(state.borrow().tool, tool);
+        }
+        let last_tool = state.borrow().tool;
+        choose(PageKey::Settings);
+        assert_eq!(ui.get_active_page(), PageKey::Settings);
+        assert_eq!(*ui.active_page_title.borrow(), "设置");
+        assert_eq!(state.borrow().tool, last_tool);
+    }
+
+    #[test]
     fn file_tools_restore_their_own_directory_after_navigation() {
         let ui = MemoryView::default();
         let state = Rc::new(RefCell::new(initial_state()));
         let (sender, _) = control::event_channel();
         let out = EventSender::new(sender);
-        let choose = |id: &str| {
-            apply_tool_switch(&ui, &state, &out, id.into(), || {}, || unreachable!());
+        let choose = |tool| {
+            apply_tool_switch(&ui, &state, &out, tool, || {}, || unreachable!());
         };
 
         ui.directory.replace("整理草稿".into());
-        choose("recursive-extract");
+        choose(Tool::Extract);
         assert!(ui.get_directory().is_empty(), "解压不能沿用整理目录");
         ui.directory.replace("解压草稿".into());
-        choose("md-organizer");
-        choose("directory-organizer");
+        choose(Tool::Md);
+        choose(Tool::Organizer);
         assert_eq!(ui.get_directory().as_str(), "整理草稿");
-        choose("recursive-extract");
+        choose(Tool::Extract);
         assert_eq!(ui.get_directory().as_str(), "解压草稿");
     }
 
@@ -1375,20 +1395,18 @@ mod tests {
         let ui = sync_model(&state, |action| {
             assert!(matches!(action, SyncAction::SettingsPage))
         });
-        ui.set_screen(0);
-        ui.set_active_tool_id("directory-organizer".into());
+        ui.set_active_page(PageKey::Organizer);
         ui.set_notice_text("等待更新".into());
         ui.set_update_handoff(true);
-        ui.invoke_select_tool("recursive-extract".into());
-        ui.invoke_navigation(1);
-        assert_eq!(ui.get_screen(), 0);
-        assert_eq!(ui.get_active_tool_id().as_str(), "directory-organizer");
+        ui.invoke_navigation(PageKey::Extract);
+        ui.invoke_navigation(PageKey::About);
+        assert_eq!(ui.get_active_page(), PageKey::Organizer);
         assert_eq!(ui.get_notice_text().as_str(), "等待更新");
 
         ui.set_update_handoff(false);
-        ui.invoke_navigation(1);
-        assert_eq!(ui.get_screen(), 1);
-        assert!(ui.get_active_tool_id().is_empty() && ui.get_notice_text().is_empty());
+        ui.invoke_navigation(PageKey::About);
+        assert_eq!(ui.get_active_page(), PageKey::About);
+        assert!(ui.get_notice_text().is_empty());
     }
 
     #[test]
@@ -1426,7 +1444,7 @@ mod tests {
         assert!(ui.get_confirm_text().as_str().contains("正在清点压缩包"));
         assert!(ui.get_confirm_text().as_str().contains("永久删除"));
         let generation = state.borrow().extract_generation;
-        ui.set_screen(2);
+        ui.set_active_page(PageKey::Extract);
         ui.set_directory("".into());
         ui.invoke_root_edited();
         assert_eq!(ui.get_confirm_kind(), 0);
@@ -1550,7 +1568,7 @@ mod tests {
             &ui,
             &state,
             &out,
-            "md-organizer".into(),
+            Tool::Md,
             || {},
             || unreachable!(),
         );
@@ -1558,7 +1576,7 @@ mod tests {
             &ui,
             &state,
             &out,
-            "directory-organizer".into(),
+            Tool::Organizer,
             || {},
             || unreachable!(),
         );
@@ -1716,7 +1734,7 @@ mod tests {
         let (ui, _pending) = lifecycle_model(&state, &host);
         state.borrow_mut().task = Some("ready-plan".into());
         ui.set_ready(true);
-        ui.set_screen(0);
+        ui.set_active_page(PageKey::Organizer);
         ui.invoke_confirmed(1);
         host.0.paused.set(true);
         ui.invoke_confirmed(2);
@@ -1749,7 +1767,7 @@ mod tests {
         state.borrow_mut().tool = Tool::Extract;
         state.borrow_mut().config.max_entries = 0;
         ui.set_busy(false);
-        ui.set_screen(2);
+        ui.set_active_page(PageKey::Extract);
         ui.set_directory("archives".into());
         ui.set_confirm_kind(1);
         ui.set_acknowledge(true);
@@ -1954,8 +1972,8 @@ mod tests {
     #[test]
     fn search_uses_localized_name_and_case_insensitive_summary() {
         let rows = search_tool_rows("递归解压");
-        assert!(rows.iter().any(|row| row.id == "recursive-extract"));
-        assert!(!rows.iter().any(|row| row.id == "directory-organizer"));
+        assert!(rows.iter().any(|row| row.page == PageKey::Extract));
+        assert!(!rows.iter().any(|row| row.page == PageKey::Organizer));
         let rows = search_tool_rows("mArKdOwN");
         assert!(rows
             .iter()
@@ -1963,7 +1981,7 @@ mod tests {
         assert!(search_tool_rows("not-a-tool-or-description").is_empty());
         assert!(search_tool_rows("")
             .iter()
-            .any(|row| row.id == "directory-organizer"));
+            .any(|row| row.page == PageKey::Organizer));
     }
 
     #[test]

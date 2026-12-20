@@ -7,7 +7,7 @@
 //! 助手，并统一 re-export 全部对外条目，`crate::asset_util::X` 与外部
 //! `jchtools_assets::asset_util::X` 引用路径保持不变。
 //!
-//! 转 Markdown（`markdown_assets`）与截图 OCR（`snap_ocr_assets`）各自维护
+//! 共享运行资产（`runtime_assets`）与截图宿主资产（`snap_ocr_assets`）各自维护
 //! 清单与就绪口径，但路径安全、校验与原子落位语义必须同源（XB-09/XB-10）；
 //! 标准截图的嵌入/共享资产默认只校验，构建环境增补的非内置条目仍按清单补缺
 //! 安装；共享落位/校验实现也服务于转 Markdown 的许可 notice 与主动音频可选
@@ -118,7 +118,7 @@ pub fn ensure_not_cancelled(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 // ── 两资产模块共享的初始化骨架 ─────────────────────────────────────────
-// markdown_assets 与 snap_ocr_assets 对同一安装语义（组件解析、staging 收尾、
+// runtime_assets 与 snap_ocr_assets 对同一安装语义（组件解析、staging 收尾、
 // 残留兜底、成员校验）此前各留一份相同实现，仅靠注释约定同步；收敛到本模块
 // 后一处修改即可同时生效（XB-09/XB-16 同口径），模块只保留各自的清单与文案。
 

@@ -182,6 +182,70 @@ fn check_with<R: Read>(
     Ok(Some(manifest.version))
 }
 
+/// 调用方持有更新锁并确认安装交接不再占用本安装目录。
+pub(super) fn reclaim(dir: &Path) {
+    let result = (|| {
+        #[cfg(windows)]
+        let _pins = dir
+            .ancestors()
+            .take(3)
+            .map(super::pin)
+            .collect::<Result<Vec<_>, _>>()?;
+        let installed = version(APP_VERSION).ok_or("当前程序的正式版版本号无效")?;
+        for entry in fs::read_dir(dir).map_err(cache_open_error)? {
+            let entry = entry.map_err(cache_open_error)?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let path = entry.path();
+            let result = match name {
+                "installer.part" | "stable-index.part" => remove_owned_file(&path),
+                READY_INDEX => cached_index(dir).and_then(|index| {
+                    if let Some((manifest, _)) = index {
+                        if !manifest.is_newer(APP_VERSION)? {
+                            remove_owned_file(&path)?;
+                        }
+                    }
+                    Ok(())
+                }),
+                _ if installer_version(name).is_some_and(|version| version <= installed) => {
+                    remove_owned_file(&path)
+                }
+                _ => continue,
+            };
+            if let Err(error) = result {
+                tracing::warn!(event = "update_cleanup_failed", %name, %error, "更新清理未完成");
+            }
+        }
+        Ok::<_, String>(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!(event = "update_cleanup_failed", %error, "无法枚举本安装更新目录");
+    }
+}
+
+fn installer_version(name: &str) -> Option<[u64; 3]> {
+    let (release, digest) = name
+        .strip_prefix("installer-")?
+        .strip_suffix(".exe")?
+        .split_once('-')?;
+    if digest.len() != 64
+        || !digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    version(release)
+}
+
+fn remove_owned_file(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(cache_open_error)?;
+    if !meta.is_file() || super::is_link(&meta) {
+        return Err("不是应用拥有的普通更新文件".into());
+    }
+    fs::remove_file(path).map_err(cache_write_error)
+}
+
 // 仅在恢复缓存时验包，页面轮询不重复计算摘要。
 pub(super) fn ready(dir: &Path) -> Result<Option<String>, String> {
     let Some((manifest, _)) = cached_index(dir)? else {

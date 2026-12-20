@@ -1,6 +1,28 @@
 use super::*;
 use std::io::Write;
 
+#[test]
+fn sharing_settings_and_ledger_select_one_complete_generation() {
+    use jchtools_foundation::app_paths::{group_dir, read_group_dir, Group};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let old_settings = settings::open(root).unwrap();
+    let old_node = settings::node_id(&old_settings).unwrap();
+    let old_ledger = local_with(true, || Ok(root.to_path_buf())).unwrap();
+    add_to(&old_ledger, "existing_account").unwrap();
+
+    let selected = group_dir(root, Group::CodeAgentSharing).unwrap();
+    assert_ne!(selected, root);
+    remove_from(&old_ledger, "existing_account").unwrap();
+
+    let selected = read_group_dir(root, Group::CodeAgentSharing).unwrap();
+    let current_settings = settings::open(&selected).unwrap();
+    assert_eq!(settings::node_id(&current_settings).unwrap(), old_node);
+    let current_ledger = local_with(true, || Ok(selected)).unwrap();
+    assert_eq!(list(&current_ledger).unwrap(), ["existing_account"]);
+}
+
 // CS-11/19：保留文本前导零，默认增量，校验过期预览与事务回滚。
 #[test]
 fn account_import_is_atomic_case_insensitive_and_persistent() {

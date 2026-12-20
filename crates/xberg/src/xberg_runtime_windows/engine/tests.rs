@@ -86,6 +86,7 @@ struct ProcessState {
     exit_code: Option<u32>,
     probe_error: bool,
     kill_error: bool,
+    defer_exit: bool,
     wait_error: bool,
     operations: Vec<&'static str>,
 }
@@ -196,7 +197,9 @@ impl EngineProcess for FakeProcess {
         if state.kill_error {
             return Err(io::Error::from_raw_os_error(5));
         }
-        state.exit(1);
+        if !state.defer_exit {
+            state.exit(1);
+        }
         Ok(())
     }
 
@@ -229,12 +232,20 @@ impl FakeWorker {
         self.state.lock().expect("进程状态锁").exit(code);
     }
 
+    pub(in super::super) fn mark_exited_before_eof(&self) {
+        self.state.lock().expect("进程状态锁").exit_code = Some(1);
+    }
+
     pub(in super::super) fn fail_probe(&self) {
         self.state.lock().expect("进程状态锁").probe_error = true;
     }
 
     pub(in super::super) fn fail_kill(&self) {
         self.state.lock().expect("进程状态锁").kill_error = true;
+    }
+
+    pub(in super::super) fn defer_exit(&self) {
+        self.state.lock().expect("进程状态锁").defer_exit = true;
     }
 
     pub(in super::super) fn fail_wait(&self) {
@@ -830,6 +841,33 @@ fn concurrent_document_claims_share_one_lane_without_blocking_snapshot() {
         "xberg_engine_pending_failed",
         &[("error_kind", "process_exited")],
     );
+}
+
+#[test]
+fn abandoned_cli_retries_after_backpressure_without_preempting_snapshot_or_original_terminal() {
+    let (mut engine, worker) = fake_engine(Path::new("isolated"), 83);
+    let (outgoing, queue) = mpsc::sync_channel(1);
+    engine.outgoing = outgoing;
+    let cli = engine.submit_cli(json!({"id":"cli","command":"ocr_snapshot"})).unwrap();
+    assert!(!engine.cancel_abandoned_cli("cli"), "原任务占满队列时须保留取消意图");
+    assert_eq!(queue.try_recv().unwrap().0["id"], "cli");
+    assert!(engine.cancel_abandoned_cli("cli"));
+    let cancellation = queue.try_recv().unwrap().0;
+    assert_eq!(cancellation["target_id"], "cli");
+    worker.respond(json!({"id":cancellation["id"],"ok":true,"accepted":true}));
+
+    let screenshot = engine.submit(json!({"id":"snap","command":"ocr_snapshot"})).unwrap();
+    assert!(engine.cancel_abandoned_cli("snap"), "关闭 CLI 连接不能取消截图");
+    assert_eq!(queue.try_recv().unwrap().0["id"], "snap");
+    assert!(queue.try_recv().is_err(), "没有针对截图的额外取消");
+    worker.respond(json!({"id":"snap","ok":true,"text":"截图结果"}));
+    assert_eq!(receive(&screenshot)["text"], "截图结果");
+    assert_eq!(cli.try_recv(), Err(mpsc::TryRecvError::Empty), "取消回执不结束原请求");
+
+    fail_pending(&engine.pending, &engine.broken);
+    assert_eq!(receive(&cli)["error_kind"], "process_exited");
+    assert!(engine.cancel_abandoned_cli("cli"));
+    assert!(queue.try_recv().is_err(), "通信断裂后不再向原引擎发取消");
 }
 
 #[test]

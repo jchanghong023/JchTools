@@ -474,6 +474,12 @@ pub(crate) fn begin(t: &mut Task, at: i64) -> bool {
     true
 }
 
+fn publish_status(status: jchtools_foundation::background_runtime::Status, reason: Option<&'static str>) {
+    jchtools_foundation::background_runtime::publish(
+        jchtools_foundation::tool_catalog::CapabilityKey::MeetingBooking, status, reason,
+    );
+}
+
 fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool> {
     let mut session: Option<(String, Client)> = None;
     let reader = store::connect()?;
@@ -481,6 +487,12 @@ fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool
         let task = store::read(&reader)?;
         if task.id != id || !task.phase.active() {
             return Ok(false);
+        }
+        use jchtools_foundation::background_runtime::Status;
+        if task.phase == Phase::Stopping {
+            publish_status(Status::Stopping, None);
+        } else {
+            publish_status(Status::Ready, None);
         }
         let at = now();
         if task.phase != Phase::Stopping && at < task.start {
@@ -491,6 +503,7 @@ fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool
             let (user, epoch) = store::identity(&reader)?;
             if task.epoch != epoch || task.account != user || task.auth_blocked {
                 session = None;
+                publish_status(Status::Ready, Some("等待原预约账号或凭据恢复"));
                 sleep(POLL);
                 continue;
             }
@@ -522,6 +535,7 @@ fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool
         else {
             continue;
         };
+        publish_status(Status::Working, None);
         if session.is_none() {
             let epoch = &current.epoch;
             let (name, password) = match store::credentials(epoch) {
@@ -645,7 +659,9 @@ fn serve<T>(argument: Option<&str>, listen: impl FnOnce(&str) -> Result<T>) -> R
         }
         sleep(Duration::from_millis(50));
     };
+    use jchtools_foundation::background_runtime::Status;
     let _lifetime = listen(id)?;
+    publish_status(Status::Starting, None);
     change(id, |t| {
         if t.launched == 0 || !t.phase.active() {
             return Err("任务已结束".into());
@@ -667,6 +683,7 @@ fn serve<T>(argument: Option<&str>, listen: impl FnOnce(&str) -> Result<T>) -> R
             Err(reason) => return Err(reason),
         }
     };
+    publish_status(Status::Pending, None);
     drop(guard);
     tracing::info!(event = "meeting_end", task = id, success, "会议预约结束");
     #[cfg(windows)]

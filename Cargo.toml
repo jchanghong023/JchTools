@@ -3,8 +3,7 @@ name = "jchtools"
 version.workspace = true
 edition = "2021"
 default-run = "JchTools"
-# 最低支持工具链（MSRV）：CI 用 dtolnay/rust-toolchain@1.98.1 固定精确版本，
-# 与本字段同步更新；本仓库不固定本地工具链，由 Cargo rust-version 拒绝过旧工具链。
+# 最低支持工具链（MSRV）；实际开发与正式构建版本由 rust-toolchain.toml 指定。
 rust-version = "1.98.1"
 license = "MIT"
 description = "秒启工具箱 · Windows 文件管理与桌面工具"
@@ -43,19 +42,25 @@ slint = { workspace = true, optional = true }
 rfd = { workspace = true, optional = true }
 tracing = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 jchtools-codeagent = { workspace = true }
 jchtools-scheduled-tasks = { workspace = true }
 jchtools-system-pressure = { workspace = true }
+jchtools-xberg = { workspace = true }
 
 [[bin]]
 name = "JchTools"
-path = "src/main.rs"
+path = "apps/desktop/main.rs"
 required-features = ["gui"]
 
 [workspace]
-# 默认构建不含可选组件；UT 使用 --workspace 覆盖所有包。
+# 轻量默认构建不另行构建后台程序或截图规格核心；UT 覆盖所有包。
 members = [
+    "apps/background",
+    "apps/jchocr",
     "crates/foundation",
     "crates/file-core",
     "crates/recursive-extract",
@@ -69,14 +74,12 @@ members = [
     "crates/scheduled-tasks",
     "crates/system-pressure",
     "crates/meeting-booking",
-    "crates/jchocr",
     "crates/cross-clipboard",
     "crates/welink-forwarding",
     "crates/red-zone-clipboard",
     "crates/ui",
     "crates/gui",
-    "optional/snap-ocr-core",
-    "optional/snap-ocr-worker",
+    "crates/screenshot",
 ]
 # 本地修复 crate 作为普通 path 依赖追踪源码变化，不加入 workspace 的测试/构建目标矩阵。
 exclude = [
@@ -98,6 +101,7 @@ exclude = [
 ]
 default-members = [
     ".",
+    "apps/jchocr",
     "crates/foundation",
     "crates/file-core",
     "crates/recursive-extract",
@@ -111,7 +115,6 @@ default-members = [
     "crates/scheduled-tasks",
     "crates/system-pressure",
     "crates/meeting-booking",
-    "crates/jchocr",
     "crates/cross-clipboard",
     "crates/welink-forwarding",
     "crates/red-zone-clipboard",
@@ -144,7 +147,7 @@ jchtools-codeagent = { path = "crates/codeagent" }
 jchtools-scheduled-tasks = { path = "crates/scheduled-tasks" }
 jchtools-system-pressure = { path = "crates/system-pressure" }
 jchtools-meeting-booking = { path = "crates/meeting-booking" }
-jchocr = { path = "crates/jchocr" }
+jchocr = { path = "apps/jchocr" }
 # 禁用依赖默认特性，非 GUI workspace 维度不得隐式构建 Slint。
 jchtools-ui = { path = "crates/ui", default-features = false }
 jchtools-gui = { path = "crates/gui", default-features = false }

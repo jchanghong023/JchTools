@@ -2,25 +2,27 @@
 [CmdletBinding()]
 param(
     [switch]$Offline,
+    [switch]$Official,
     [string]$DestinationRoot,
     [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')][string]$ExpectedVersion,
     [ValidatePattern('(?-i:\Averify[0-9a-f]{8,32}\z)')][string]$VerifyCnbGroup
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-. ([IO.Path]::Combine($PSScriptRoot, 'windows-paths.ps1'))
+. (Join-Path $PSScriptRoot 'windows-build-tools.ps1')
+. (Join-Path $PSScriptRoot 'windows-payload.ps1')
 $script:packageTiming = $null
 $script:packageTotalWatch = [Diagnostics.Stopwatch]::StartNew()
 trap {
     $packageFailure = $_
-    if ($script:packageTiming) {
+    if ($script:packageTiming -and $script:packageTiming.writer) {
         try {Complete-PackageTiming -Failure $packageFailure.Exception.Message}
         catch {Write-Warning "Unable to finalize package timing: $($_.Exception.Message)"}
     }
     throw $packageFailure
 }
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-Set-Location -LiteralPath $root
+$previousToolchain = $env:RUSTUP_TOOLCHAIN
 if ($DestinationRoot) {
     if (-not [IO.Path]::IsPathRooted($DestinationRoot)) {$DestinationRoot = Join-Path $root $DestinationRoot}
     $DestinationRoot = [IO.Path]::GetFullPath($DestinationRoot)
@@ -32,14 +34,14 @@ if ($DestinationRoot) {
 function Initialize-PackageTiming([string]$RepositoryRoot) {
     $workspace = Join-Path $RepositoryRoot ('.tmp\package-windows-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $workspace -Force | Out-Null
-    $steps = @('setup','assets','font-and-engine-validation','lockfile','worker-build','manifest','main-build','staging','xberg-base','licenses','package-validation','installer')
+    $steps = @('setup') + $WindowsPayloadSteps + @('installer','artifact-record')
     $script:packageTiming = @{
         path = (Join-Path $workspace 'timings.jsonl')
         writer = $null
         active = $null
         watch = $null
         records = @($steps | ForEach-Object {
-            [pscustomobject]@{step=$_;status='NOT_RUN';elapsed_seconds=0.0;started_utc=$null;finished_utc=$null;detail=$null}
+            [pscustomobject]@{step=$_;status='NOT RUN';elapsed_seconds=0.0;started_utc=$null;finished_utc=$null;detail=$null}
         })
         total = [pscustomobject]@{step='total';status='RUNNING';elapsed_seconds=0.0;detail=$null}
     }
@@ -81,7 +83,7 @@ function Stop-PackageStep([string]$Status = 'PASS', [string]$Detail) {
 function Start-PackageStep([string]$Name) {
     Stop-PackageStep
     $entries = @($script:packageTiming.records | Where-Object {$_.step -ceq $Name})
-    if ($entries.Count -ne 1 -or $entries[0].status -cne 'NOT_RUN') {throw "Invalid package step transition: $Name"}
+    if ($entries.Count -ne 1 -or $entries[0].status -cne 'NOT RUN') {throw "无效的组装阶段切换：$Name"}
     $script:packageTiming.active = $entries[0]
     $script:packageTiming.active.status = 'RUNNING'
     $script:packageTiming.active.started_utc = [datetime]::UtcNow.ToString('o')
@@ -101,7 +103,10 @@ function Complete-PackageTiming([string]$Failure) {
         Save-PackageTiming
         Write-Host ("Package total: {0} ({1:F3}s); record: {2}" -f $script:packageTiming.total.status, $script:packageTiming.total.elapsed_seconds, $script:packageTiming.path)
     } finally {
-        if ($script:packageTiming.writer) {$script:packageTiming.writer.Dispose()}
+        if ($script:packageTiming.writer) {
+            $script:packageTiming.writer.Dispose()
+            $script:packageTiming.writer = $null
+        }
     }
 }
 function Invoke-InstallerCompiler(
@@ -134,383 +139,97 @@ function Invoke-InstallerCompiler(
         if ($null -ne $junction) {[IO.Directory]::Delete($alias, $false)}
     }
 }
-function Assert-PackageAudioExclusion([string]$Directory) {
-    $nativeDirectory = ConvertTo-WindowsFileSystemPath $Directory
-    # FullName 与枚举根必须使用同一种 native 表示，避免把 extended 前缀计入相对路径。
-    $nativeRoot = (Get-Item -LiteralPath $nativeDirectory -Force -ErrorAction Stop).FullName.TrimEnd('\','/')
-    foreach ($item in (Get-ChildItem -LiteralPath $nativeRoot -Recurse -Force)) {
-        $relative = $item.FullName.Substring($nativeRoot.Length + 1).Replace('\','/')
-        if ($relative -match '(?i)(^|/)(ffmpeg|sense_voice_[^/]+|vad)(/|$)' -or
-            $item.Name -match '(?i)^(avcodec|avformat|avutil|swresample|swscale|avfilter|avdevice)(-[0-9]+)?\.dll$' -or
-            $item.Name -match '(?i)^((silero[^/]*|sensevoice[^/]*|whisper[^/]*)\.(onnx|bin|gguf)|model\.int8\.onnx|tokens\.txt|silence-1s\.wav)$') {
-            throw "默认安装包不得携带音频专属资产：$relative"
-        }
+function Assert-OfficialSource {
+    $head = (& git -C $root rev-parse HEAD | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) {
+        throw '本轮源码提交与正式工作流不一致。'
+    }
+    $changes = @(git -C $root status --porcelain --untracked-files=normal)
+    if ($LASTEXITCODE -ne 0 -or $changes.Count -ne 0) {
+        throw '正式构建必须使用与提交一致的干净源码。'
     }
 }
-Initialize-PackageTiming -RepositoryRoot $root
-if ($env:OS -ne 'Windows_NT') {throw 'Use Windows 11 / Windows build CI for the Windows release.'}
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {throw 'Developer prerequisite: Rust stable MSVC toolchain, Visual Studio C++ Build Tools, Windows SDK. End users do not need these.'}
-$isccCmd = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
-$isccPath = if ($isccCmd) { $isccCmd.Source } else {
-    @(
-        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-        "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-}
-if (-not $isccPath) {throw '构建安装包需要 Inno Setup 6，请先安装并确认 ISCC.exe 可用。'}
-$hostInfo = & rustc -vV | Out-String
-if ($LASTEXITCODE -ne 0 -or $hostInfo -notmatch 'host: x86_64-pc-windows-msvc') {throw 'Select the x86_64-pc-windows-msvc Rust toolchain before packaging this x64 build.'}
-function Invoke-Cargo([string[]]$Arguments, [switch]$CaptureBuildMetadata) {
-    $previousOutputEncoding = [Console]::OutputEncoding
-    $previousCnbGroup = $env:JCHTOOLS_CNB_VERIFY_GROUP
-    try {
-        # 验证组只能显式指定，且不能与普通打包并发覆盖同一路径的 EXE。
-        $env:JCHTOOLS_CNB_VERIFY_GROUP = if ($VerifyCnbGroup) {$VerifyCnbGroup} else {$null}
-        if ($VerifyCnbGroup) {$Arguments += @('--target-dir', (Join-Path $root "target\cnb-verify\$VerifyCnbGroup"))}
-        if ($CaptureBuildMetadata) {
-            # 原生命令 stdout 按 UTF-8 解码，保留含中文的实际 Cargo 产物路径。
-            [Console]::OutputEncoding = [Text.Encoding]::UTF8
-            & cargo @Arguments '--message-format=json,json-render-diagnostics' | ForEach-Object {
-                if ($_.TrimStart().StartsWith('{')) {
-                    $message = $_ | ConvertFrom-Json
-                    if ($message.reason -eq 'build-script-executed' -or
-                        $message.reason -eq 'compiler-artifact') {
-                        $message
-                    }
-                } else {
-                    Write-Host $_
-                }
-            }
-        } else {
-            & cargo @Arguments
-        }
-        if ($LASTEXITCODE -ne 0) {throw "cargo $($Arguments -join ' ') failed: $LASTEXITCODE"}
-    } finally {
-        $env:JCHTOOLS_CNB_VERIFY_GROUP = $previousCnbGroup
-        if ($CaptureBuildMetadata) {[Console]::OutputEncoding = $previousOutputEncoding}
-    }
-}
-function Get-CargoArtifact([object[]]$Messages, [string]$BinaryName, [string]$ManifestPath) {
-    $manifest = [IO.Path]::GetFullPath($ManifestPath)
-    # PS 5.1 的 ConvertFrom-Json 可能把 JSON 数组作为一个管道对象返回；展开后逐条判定。
-    $artifacts = @($Messages | ForEach-Object { $_ } | Where-Object {
-        $reason = $_.PSObject.Properties['reason']
-        if (-not $reason -or $reason.Value -ne 'compiler-artifact') {return $false}
-        $target = $_.PSObject.Properties['target']
-        $executable = $_.PSObject.Properties['executable']
-        $packageManifest = $_.PSObject.Properties['manifest_path']
-        if (-not $target -or -not $target.Value -or -not $executable -or
-            -not $executable.Value -or -not $packageManifest -or -not $packageManifest.Value) {return $false}
-        $name = $target.Value.PSObject.Properties['name']
-        $kind = $target.Value.PSObject.Properties['kind']
-        if (-not $name -or -not $kind) {return $false}
-        $name.Value -ceq $BinaryName -and $kind.Value -contains 'bin' -and
-        [IO.Path]::GetFullPath($packageManifest.Value).Equals($manifest, [StringComparison]::OrdinalIgnoreCase)
-    })
-    if ($artifacts.Count -ne 1) {throw "无法唯一确定本次 Cargo 构建的 $BinaryName 可执行文件（找到 $($artifacts.Count) 项）。"}
-    return $artifacts[0]
-}
-function Get-CargoLibraryArtifact([object[]]$Messages, [string]$LibraryName, [string]$ManifestPath) {
-    $manifest = [IO.Path]::GetFullPath($ManifestPath)
-    $artifacts = @($Messages | ForEach-Object { $_ } | Where-Object {
-        $reason = $_.PSObject.Properties['reason']
-        $target = $_.PSObject.Properties['target']
-        $packageManifest = $_.PSObject.Properties['manifest_path']
-        if (-not $reason -or $reason.Value -ne 'compiler-artifact' -or
-            -not $target -or -not $target.Value -or -not $packageManifest -or -not $packageManifest.Value) {return $false}
-        $name = $target.Value.PSObject.Properties['name']
-        $kind = $target.Value.PSObject.Properties['kind']
-        if (-not $name -or -not $kind) {return $false}
-        $name.Value -ceq $LibraryName -and $kind.Value -contains 'lib' -and
-        [IO.Path]::GetFullPath($packageManifest.Value).Equals($manifest, [StringComparison]::OrdinalIgnoreCase)
-    })
-    if ($artifacts.Count -ne 1) {throw "无法唯一确定本次 Cargo 构建的 $LibraryName 库产物（找到 $($artifacts.Count) 项）。"}
-    return $artifacts[0]
-}
-function Assert-EmbeddedEngine([object[]]$Messages, [object]$Artifact) {
-    # 缓存命中的构建也由 Cargo 返回当前 OUT_DIR；不能按历史缓存时间猜测。
-    $buildScripts = @($Messages | ForEach-Object { $_ } | Where-Object {
-        $reason = $_.PSObject.Properties['reason']
-        if (-not $reason -or $reason.Value -ne 'build-script-executed') {return $false}
-        $packageId = $_.PSObject.Properties['package_id']
-        $outDir = $_.PSObject.Properties['out_dir']
-        $packageId -and $outDir -and $outDir.Value -and $packageId.Value -ceq $Artifact.package_id
-    })
-    if ($buildScripts.Count -ne 1) {throw '无法唯一确定本次 file-core 库构建的 OUT_DIR，拒绝打包。'}
-    $statusPath = Join-Path $buildScripts[0].out_dir 'engine_embed_status.txt'
-    if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) {throw '本次 file-core 库构建缺少 engine_embed_status.txt，拒绝打包。'}
-    $status = (Get-Content -LiteralPath $statusPath -Raw -Encoding UTF8).Trim()
-    if ($status -cne 'ok') {throw "本次 file-core 库的引擎内嵌状态为 '$status'（应为 'ok'），拒绝打包未完整内嵌 7-Zip 的产物。"}
-}
-function Copy-PackageLicenseMaterials([object]$Package, [object]$SourcePackage, [string]$Destination) {
-    $packageRoot = [IO.Path]::GetDirectoryName((ConvertTo-WindowsFileSystemPath $Package.manifest_path))
-    $Destination = ConvertTo-WindowsFileSystemPath $Destination
-    $materials = @(Get-ChildItem -LiteralPath $packageRoot -File |
-        Where-Object {$_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE|COPYRIGHT)'} |
-        ForEach-Object {$_.Name})
-    if ($Package.license_file) {$materials += [string]$Package.license_file}
-    if ($SourcePackage) {$materials += @($SourcePackage.license_and_notice_materials)}
-    $materials = @($materials | Sort-Object -Unique)
-    [IO.Directory]::CreateDirectory($Destination) | Out-Null
-    foreach ($relative in $materials) {
-        $source = [IO.Path]::Combine($packageRoot, $relative.Replace('/','\'))
-        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {throw "来源清单登记的许可证材料缺失：$source"}
-        # 保留包内相对路径：不同子目录下的同名许可证不得覆盖或被漏掉。
-        $destinationPath = [IO.Path]::Combine($Destination, $relative.Replace('/','\'))
-        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destinationPath)) | Out-Null
-        Copy-Item -LiteralPath $source -Destination $destinationPath -Force
-    }
-    return $materials.Count
-}
-Start-PackageStep 'assets'
-$archiveEngine = Join-Path $root 'resources\7zip\7z.exe'
-$archiveDll = Join-Path $root 'resources\7zip\7z.dll'
-if (-not $Offline) {& (Join-Path $PSScriptRoot 'fetch-7zip.ps1')}
-if (-not (Test-Path -LiteralPath $archiveEngine) -or -not (Test-Path -LiteralPath $archiveDll) -or -not (Test-Path -LiteralPath 'resources\7zip\manifest.json')) {throw 'The verified bundled engine is missing (need 7z.exe, 7z.dll and manifest.json). Run fetch-7zip.ps1 on a connected build machine first.'}
-$extra = @()
-if ($Offline) {$extra += '--offline'}
-# 复用 PowerShell 公共 -Debug 开关，同时选择调试构建和性能日志。
-$debugBuild = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
-$configuration = if ($debugBuild) {'Debug'} else {'Release'}
-$buildProfile = @()
-if (-not $debugBuild) {$buildProfile += '--release'}
-$workerFeatures = @()
-$mainFeatures = @()
-if ($debugBuild) {
-    $workerFeatures = @('--features','snap-ocr-worker/perf-tracing')
-    $mainFeatures = @('--features','jchtools/perf-tracing')
-}
-Write-Host "构建配置：$configuration；perf-tracing：$debugBuild"
-Start-PackageStep 'font-and-engine-validation'
-# O-05/O-09: verify the exact font and license embedded in the shipped worker.
-$fontManifest = Get-Content -LiteralPath 'resources\snap-ocr-assets.json' -Raw -Encoding UTF8 | ConvertFrom-Json
-$fontMember = @($fontManifest.assets | Where-Object {$_.id -ceq 'noto-sans-mono-cjk-sc'})[0].members[0]
-$fontLicense = @($fontManifest.assets | Where-Object {$_.id -ceq 'noto-cjk-ofl-license'})[0]
-foreach ($entry in @(
-    @{name='NotoSansMonoCJKsc-Regular.otf';size=$fontMember.size_bytes;sha256=$fontMember.sha256},
-    @{name='LICENSE-noto-ofl.txt';size=$fontLicense.size_bytes;sha256=$fontLicense.sha256}
-)) {
-    $fontPath = Join-Path 'resources\fonts' $entry.name
-    if (-not (Test-Path -LiteralPath $fontPath -PathType Leaf) -or
-        (Get-Item -LiteralPath $fontPath).Length -ne $entry.size -or
-        (Get-FileHash -LiteralPath $fontPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.sha256) {
-        throw "Embedded screenshot font/license differs from the fixed manifest: $($entry.name)"
-    }
-}
-$engineManifest = Get-Content -LiteralPath 'resources\7zip\manifest.json' -Raw | ConvertFrom-Json
-foreach ($file in $engineManifest.files) {
-    $path = Join-Path 'resources\7zip' $file.name
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $file.sha256) {throw "Bundled engine hash mismatch: $($file.name)"}
-}
-Start-PackageStep 'lockfile'
-if (-not (Test-Path -LiteralPath 'Cargo.lock')) {Invoke-Cargo (@('generate-lockfile') + $extra)}
-# Build the screenshot OCR worker separately. It is installed beside the main executable
-# (XB-25); the optional-components directory only stages the build-time manifest backfill.
-# Both Cargo invocations use the workspace lock.
-Start-PackageStep 'worker-build'
-$workerBuildMessages = @(Invoke-Cargo -Arguments (@('build','--locked','--target','x86_64-pc-windows-msvc','--manifest-path','optional/snap-ocr-worker/Cargo.toml','--bin','snap-ocr-worker') + $buildProfile + $workerFeatures + $extra) -CaptureBuildMetadata)
-$workerArtifact = Get-CargoArtifact -Messages $workerBuildMessages -BinaryName 'snap-ocr-worker' -ManifestPath (Join-Path $root 'optional\snap-ocr-worker\Cargo.toml')
-$workerExe = $workerArtifact.executable
-if (-not (Test-Path -LiteralPath $workerExe -PathType Leaf)) {throw "Optional OCR worker build did not produce $workerExe"}
-$builtWorkerBytes = (Get-Item -LiteralPath $workerExe).Length
-if ($builtWorkerBytes -le 0) {throw 'Optional OCR worker executable is empty.'}
-$builtWorkerSha = (Get-FileHash -LiteralPath $workerExe -Algorithm SHA256).Hash.ToLowerInvariant()
-Start-PackageStep 'manifest'
-$workspace = Split-Path -Parent $script:packageTiming.path
-$optionalStage = Join-Path $workspace 'optional-components-v0.1.2'
-New-Item -ItemType Directory -Path $optionalStage -Force | Out-Null
-$stagedWorker = Join-Path $optionalStage 'snap-ocr-worker.exe'
-Copy-Item -LiteralPath $workerExe -Destination $stagedWorker -Force
-# 构建期占位回填（设计见 crates/assets/src/snap_ocr_assets.rs 的 pending-build 状态）：仓库清单的
-# worker 条目保持 pending-build 占位，打包阶段用本次构建的真实字节生成 staged 清单
-# ——assets/build.rs 把它嵌入 JchTools.exe，发布目录的 resources/ 也用同一份。嵌入清单与
-# 随包交付的 worker 因此逐字节一致（XB-25：worker 随主包交付，运行期安装按清单
-# 校验大小与 SHA-256）；不再要求本地构建与某个已发布 release 字节相同（Rust/COFF
-# 工具链版本不同会失配，旧口径在源码演进后离线打包必失败、在线打包则嵌入旧清单
-# 交付新 worker，运行期校验拒绝服务）。
-$manifest = Get-Content -LiteralPath 'resources\snap-ocr-assets.json' -Raw -Encoding UTF8 | ConvertFrom-Json
-$workers = @($manifest.workers)
-if ($workers.Count -ne 1 -or $workers[0].id -cne 'snap-ocr-worker' -or
-    $workers[0].url -cne 'https://github.com/jchanghong023/JchTools/releases/download/optional-components-v0.1.2/snap-ocr-worker.exe' -or
-    $workers[0].archive_type -cne 'file' -or
-    $workers[0].install_path -cne 'worker/v0.1.2/snap-ocr-worker.exe' -or
-    (@($workers[0].members)).Count -ne 0) {
-    throw 'Optional OCR worker manifest does not contain the pinned release URL and destination.'
-}
-if ($workers[0].status -cne 'pending-build') {
-    throw 'Optional OCR worker manifest must stay pending-build in the repository; packaging backfills the real size and SHA-256.'
-}
-$workers[0].status = 'ok'
-$workers[0].size_bytes = [long]$builtWorkerBytes
-$workers[0].sha256 = $builtWorkerSha
-$utf8NoBom = New-Object Text.UTF8Encoding($false)
-$manifestBytes = $utf8NoBom.GetBytes(($manifest | ConvertTo-Json -Depth 20))
-$sha = [Security.Cryptography.SHA256]::Create()
-try {$manifestSha = ([BitConverter]::ToString($sha.ComputeHash($manifestBytes))).Replace('-', '').ToLowerInvariant()}
-finally {$sha.Dispose()}
-# Content-addressed input lives beside the actual worker artifact, never under DestinationRoot.
-$buildManifest = Join-Path (Split-Path -Parent $workerExe) "snap-ocr-assets-$manifestSha.json"
-if (-not (Test-Path -LiteralPath $buildManifest -PathType Leaf) -or
-    (Get-Item -LiteralPath $buildManifest).Length -ne $manifestBytes.Length -or
-    (Get-FileHash -LiteralPath $buildManifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifestSha) {
-    [IO.File]::WriteAllBytes($buildManifest, $manifestBytes)
-}
-if ((Get-Item -LiteralPath $buildManifest).Length -ne $manifestBytes.Length -or
-    (Get-FileHash -LiteralPath $buildManifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifestSha) {
-    throw 'Build-time screenshot manifest does not match its content-addressed input.'
-}
-$stagedManifest = Join-Path $optionalStage 'snap-ocr-assets.json'
-Copy-Item -LiteralPath $buildManifest -Destination $stagedManifest -Force
-if ((Get-Item -LiteralPath $stagedWorker).Length -ne $builtWorkerBytes -or
-    (Get-FileHash -LiteralPath $stagedWorker -Algorithm SHA256).Hash.ToLowerInvariant() -cne $builtWorkerSha) {
-    throw 'Optional OCR worker staging changed the built executable bytes.'
-}
-$utf8 = New-Object Text.UTF8Encoding($false)
-# assets/build.rs embeds the exact stable manifest; restore the caller's environment
-# even if compilation fails.
-Start-PackageStep 'main-build'
-$previousManifest = $env:JCHTOOLS_SNAP_OCR_MANIFEST
+
+Push-Location -LiteralPath $root
 try {
-    $env:JCHTOOLS_SNAP_OCR_MANIFEST = $buildManifest
-    $mainBuildMessages = @(Invoke-Cargo -Arguments (@('build','--locked','--target','x86_64-pc-windows-msvc','-p','jchtools','-p','jchocr','--bins') + $buildProfile + $mainFeatures + $extra) -CaptureBuildMetadata)
-} finally {
-    $env:JCHTOOLS_SNAP_OCR_MANIFEST = $previousManifest
-}
-# fail-closed：本次可执行文件和内嵌状态都绑定 Cargo 的实际产物，不使用无关缓存。
-$mainArtifact = Get-CargoArtifact -Messages $mainBuildMessages -BinaryName 'JchTools' -ManifestPath (Join-Path $root 'Cargo.toml')
-$engineArtifact = Get-CargoLibraryArtifact -Messages $mainBuildMessages -LibraryName 'jchtools_file_core' -ManifestPath (Join-Path $root 'crates\file-core\Cargo.toml')
-Assert-EmbeddedEngine -Messages $mainBuildMessages -Artifact $engineArtifact
-$cliArtifact = Get-CargoArtifact -Messages $mainBuildMessages -BinaryName 'jchocr' -ManifestPath (Join-Path $root 'crates\jchocr\Cargo.toml')
-foreach ($artifact in @($mainArtifact, $cliArtifact)) {
-    if (-not (Test-Path -LiteralPath $artifact.executable -PathType Leaf)) {throw "本次构建未生成必需的可执行文件：$($artifact.executable)"}
-    if ((Get-Item -LiteralPath $artifact.executable).Length -le 0) {throw "必需的可执行文件为空：$($artifact.executable)"}
-}
-Start-PackageStep 'staging'
-$stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)
-$folder = Join-Path $workspace 'payload'
-New-Item -ItemType Directory -Path $folder | Out-Null
-Copy-Item -LiteralPath $mainArtifact.executable -Destination $folder
-Copy-Item -LiteralPath $cliArtifact.executable -Destination (Join-Path $folder 'jchocr.exe')
-# 安装包只随附 7-Zip 的许可证、NOTICE 和上游源码；运行期从主 EXE 释放引擎并校验 SHA-256。
-$resources = Join-Path $folder 'resources'
-New-Item -ItemType Directory -Path $resources | Out-Null
-Copy-Item -LiteralPath $stagedManifest -Destination (Join-Path $resources 'snap-ocr-assets.json')
-$fontNotices = Join-Path $resources 'fonts'
-New-Item -ItemType Directory -Path $fontNotices | Out-Null
-Copy-Item -LiteralPath 'resources\fonts\LICENSE-noto-ofl.txt' -Destination $fontNotices
-$engineDir = Join-Path $resources '7zip'
-New-Item -ItemType Directory -Path $engineDir | Out-Null
-foreach ($item in @('manifest.json','NOTICE.txt','licenses')) {
-    $source = Join-Path 'resources\7zip' $item
-    if (-not (Test-Path -LiteralPath $source)) {throw "Bundled engine license material is missing from resources\7zip: $item. Run fetch-7zip.ps1 on a connected build machine."}
-    Copy-Item -LiteralPath $source -Destination $engineDir -Recurse
-}
-$sourceEntry = $engineManifest.source
-if ($null -eq $sourceEntry -or
-    [string]$sourceEntry.name -notmatch '^7z\d{4}-src\.tar\.xz$' -or
-    [string]$sourceEntry.sha256 -notmatch '^[0-9a-fA-F]{64}$') {
-    throw 'The 7-Zip manifest is missing a valid source archive name or SHA-256.'
-}
-$sourceArchive = Join-Path 'resources\7zip' $sourceEntry.name
-if (-not (Test-Path -LiteralPath $sourceArchive -PathType Leaf) -or
-    (Get-FileHash -LiteralPath $sourceArchive -Algorithm SHA256).Hash.ToLowerInvariant() -cne ([string]$sourceEntry.sha256).ToLowerInvariant()) {
-    throw 'The 7-Zip source archive does not match the SHA-256 recorded in the manifest.'
-}
-Copy-Item -LiteralPath $sourceArchive -Destination $engineDir
-Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY_NOTICES.md','Cargo.lock' -Destination $folder
-Copy-Item -LiteralPath 'docs' -Destination $folder -Recurse
-Copy-Item -LiteralPath 'scripts\launch-software.cmd' -Destination $folder
-Start-PackageStep 'xberg-base'
-# 仅构建辅助脚本联网准备安装包基础树，build.rs 不获取资产。
-& (Join-Path $PSScriptRoot 'prepare-xberg-runtime.ps1') -Destination (Join-Path $folder 'xberg') -Offline:$Offline
-Start-PackageStep 'licenses'
-# Collect license texts from the exact resolved dependency graph, not a guessed static list.
-# cargo 的 stdout 是 UTF-8；中文 Windows 默认用 ANSI 代码页解码会破坏
-# 非 ASCII 的 crate 描述，进而让 ConvertFrom-Json 在半截字符上失败。
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$metadataRaw = & cargo metadata --locked --format-version 1 @extra
-if ($LASTEXITCODE -ne 0) {throw 'Unable to enumerate dependency notices.'}
-$metadata = ($metadataRaw | Out-String) | ConvertFrom-Json
-$noticeRoot = Join-Path $folder 'third-party-rust'
-New-Item -ItemType Directory -Path $noticeRoot | Out-Null
-$licenseIndex = @()
-# 源码归属清单补齐发布 crate 归档中遗漏的上游许可证。
-$sourceManifest = Get-Content -LiteralPath 'vendor\SOURCES.json' -Raw -Encoding UTF8 | ConvertFrom-Json
-$sourceIndex = @{}
-foreach ($sourcePackage in $sourceManifest.packages) {
-    $sourceIndex["$($sourcePackage.name)@$($sourcePackage.version)"] = $sourcePackage
-}
-Copy-Item -LiteralPath 'vendor\SOURCES.json' -Destination (Join-Path $noticeRoot 'SOURCES.json')
-foreach ($package in $metadata.packages) {
-    if ($metadata.workspace_members -contains $package.id) {continue}
-    $dest = Join-Path $noticeRoot "$($package.name)-$($package.version)"
-    $sourcePackage = $sourceIndex["$($package.name)@$($package.version)"]
-    $licenseFileCount = Copy-PackageLicenseMaterials -Package $package -SourcePackage $sourcePackage -Destination $dest
-    $supplements = @()
-    if ($sourcePackage) {
-        $supplements = @($sourcePackage.supplemental_materials)
-        $supplementNumber = 0
-        foreach ($relative in $supplements) {
-            $supplementNumber += 1
-            $source = Join-Path $root $relative
-            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {throw "Missing recorded upstream license: $relative"}
-            # 完整来源由 SOURCES.json 保留；随包短名按清单顺序编号，避免 MAX_PATH 与重名覆盖。
-            $shortName = "{0:D3}-{1}" -f $supplementNumber, (Split-Path -Path $relative -Leaf)
-            $destination = Join-Path (Join-Path $dest 'supplemental') $shortName
-            New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
-            Copy-Item -LiteralPath $source -Destination $destination
+    Initialize-PackageTiming -RepositoryRoot $root
+    $debugBuild = $PSBoundParameters.ContainsKey('Debug') -and [bool]$PSBoundParameters['Debug']
+    if ($Official) {
+        if ($Offline -or $debugBuild -or $VerifyCnbGroup -or -not $ExpectedVersion -or
+            $env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+            -not $env:GITHUB_REPOSITORY -or $env:GITHUB_WORKFLOW_REF -cnotlike "$env:GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/*" -or
+            $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
+            $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') {
+            throw '正式构建仅接受手动 release.yml 的在线 Release 构建、正式版本和当前运行身份。'
         }
+        Assert-OfficialSource
+        $DestinationRoot = Join-Path $DestinationRoot "official-${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}"
+        if (Test-Path -LiteralPath $DestinationRoot) {throw "本次正式运行的输出已存在：$DestinationRoot"}
     }
-    $licenseIndex += @{name=$package.name;version=$package.version;license=$package.license;repository=$package.repository;license_files=$licenseFileCount;supplemental_files=$supplements}
+    $pin = Get-WindowsBuildPin $root
+    $isccPath = Find-WindowsInstallerCompiler
+    if (-not $isccPath) {throw '构建安装包需要 Inno Setup 6，请安装后确认 ISCC.exe 可用。'}
+    if ($Offline) {$env:RUSTUP_TOOLCHAIN = "$($pin.channel)-$($pin.target)"}
+    $toolchain = Get-WindowsBuildTools -Pin $pin -Offline:$Offline -InstallerCompiler $isccPath
+    $workspace = Split-Path -Parent $script:packageTiming.path
+    $payload = New-WindowsPayload -Root $root -Workspace $workspace -Target $pin.target -Toolchain $toolchain `
+        -Offline:$Offline -DebugBuild:$debugBuild -Official:$Official -VerifyCnbGroup $VerifyCnbGroup -ExpectedVersion $ExpectedVersion `
+        -Step {param($name) Start-PackageStep $name}
+} finally {
+    $env:RUSTUP_TOOLCHAIN = $previousToolchain
+    Pop-Location
 }
-$utf8 = New-Object Text.UTF8Encoding($false)
-[IO.File]::WriteAllText((Join-Path $noticeRoot 'index.json'),($licenseIndex | ConvertTo-Json -Depth 5),$utf8)
-Start-PackageStep 'package-validation'
-# 发布目录不应出现引擎可执行文件：它们必须在 EXE 内部。
-foreach ($name in @('7z.exe','7z.dll')) {
-    if (Test-Path -LiteralPath (Join-Path $folder "resources\7zip\$name")) {throw "Engine executable leaked into the package: $name"}
-}
-if (-not (Test-Path -LiteralPath (Join-Path $folder 'resources\7zip\manifest.json'))) {throw 'Engine manifest is missing from the package.'}
-# XB-27：后台服务/字体仍由本次构建提供，文档与截图推理资产统一随基础树交付。
-Copy-Item -LiteralPath $workerExe -Destination (Join-Path $folder 'snap-ocr-worker.exe')
-if ((Get-FileHash -LiteralPath (Join-Path $folder 'snap-ocr-worker.exe') -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $workerExe -Algorithm SHA256).Hash) {throw 'Bundled background service hash mismatch.'}
-# 正向核对基础成员、模型身份、来源记录与实际字节；同时拒绝 FFmpeg/语音模型和未登记成员。
-& (Join-Path $PSScriptRoot 'prepare-xberg-runtime.ps1') -Destination (Join-Path $folder 'xberg') -ValidateOnly
-# 音频专属负载也不得散落到 Xberg 目录以外；7-Zip 内嵌与许可证校验保留。
-Assert-PackageAudioExclusion -Directory $folder
-# 安装包内的构建记录只能记录编译前的事实，不能预报成功。
-Start-PackageStep 'installer'
-$version = ($metadata.packages | Where-Object { $_.id -eq $mainArtifact.package_id }).version
-if ($version -notmatch '^\d+\.\d+\.\d+$') {throw "无效的主程序版本：$version"}
-if ($ExpectedVersion -and $version -cne $ExpectedVersion) {throw "主程序版本 $version 与发布版本 $ExpectedVersion 不一致"}
+$version = $payload.version
 $displayVersion = $version -replace '\.0$', ''
-$suffix = "$displayVersion-$stamp"
-$info = @{created=(Get-Date).ToUniversalTime().ToString('o');rustc=(& rustc --version | Out-String).Trim();installer='NOT VERIFIED (this record was captured before the installer compiler completed)';windows_ui_manual='NOT VERIFIED BY THIS SCRIPT';multi_tb_benchmark='NOT VERIFIED BY THIS SCRIPT'}
-$info.version = $version
-$info.build_stamp_utc = $stamp
-$info.configuration = $configuration
-$info.perf_tracing = $debugBuild
-[IO.File]::WriteAllText((Join-Path $folder 'BUILD-INFO.json'),($info | ConvertTo-Json -Depth 5),$utf8)
+$suffix = "$displayVersion-$($payload.stamp)"
 $setupName = "秒启工具箱-安装版-x64-$suffix.exe"
 $setup = Join-Path $DestinationRoot $setupName
-New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
-# 编译到本轮独占目录；仅在成功且生成非空 EXE 后移入输出目录，绝不覆盖历史文件。
-$pendingDir = Join-Path $DestinationRoot ('pending-' + [guid]::NewGuid().ToString('N'))
+
+Start-PackageStep 'installer'
+$pendingDir = Join-Path $workspace 'installer'
 New-Item -ItemType Directory -Path $pendingDir | Out-Null
 try {
-    Invoke-InstallerCompiler -CompilerPath $isccPath -SourceDirectory $folder -OutputDirectory $pendingDir -Version $version -PackageSuffix $suffix -RepositoryRoot $root
+    Invoke-InstallerCompiler -CompilerPath $isccPath -SourceDirectory $payload.directory -OutputDirectory $pendingDir -Version $version -PackageSuffix $suffix -RepositoryRoot $root
     $pendingSetup = Join-Path $pendingDir $setupName
     if (-not (Test-Path -LiteralPath $pendingSetup -PathType Leaf) -or (Get-Item -LiteralPath $pendingSetup).Length -le 0) {
         throw "本轮编译未生成有效安装包：$setupName"
     }
-    [IO.File]::Move($pendingSetup, $setup)
+    $recordPath = $null
+    if ($Official) {
+        Start-PackageStep 'artifact-record'
+        Assert-OfficialSource
+        if ($payload.xberg.selection -cne 'online-latest') {throw '正式构建未在线确认 Xberg 最新正式版。'}
+        $record = [ordered]@{
+            schema_version=1; repository=$env:GITHUB_REPOSITORY; workflow_ref=$env:GITHUB_WORKFLOW_REF; commit=$env:GITHUB_SHA
+            run_id=[string]$env:GITHUB_RUN_ID; run_attempt=[string]$env:GITHUB_RUN_ATTEMPT; version=$version; suffix=$suffix
+            configuration=$payload.configuration; perf_tracing=$debugBuild; target=$pin.target; toolchain=$toolchain; xberg=$payload.xberg
+            installer=[ordered]@{
+                name=$setupName; size_bytes=(Get-Item -LiteralPath $pendingSetup).Length
+                sha256=(Get-FileHash -LiteralPath $pendingSetup -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            verification=[ordered]@{ut='NOT VERIFIED';static_check='NOT VERIFIED';build='PASS';delivery='NOT VERIFIED'}
+        }
+        $recordPath = Join-Path $DestinationRoot 'release-record.json'
+        $recordUtf8 = New-Object Text.UTF8Encoding($false)
+        [IO.File]::WriteAllText((Join-Path $pendingDir 'release-record.json'), ($record | ConvertTo-Json -Depth 10), $recordUtf8)
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $DestinationRoot)) | Out-Null
+        # 目录切换同时提交两个文件，不覆盖其他运行或重新编译旧版本。
+        [IO.Directory]::Move($pendingDir, $DestinationRoot)
+    } else {
+        [IO.Directory]::CreateDirectory($DestinationRoot) | Out-Null
+        [IO.File]::Move($pendingSetup, $setup)
+    }
 } finally {
-    Remove-Item -LiteralPath $pendingDir -Recurse
+    if (Test-Path -LiteralPath $pendingDir -PathType Container) {
+        Remove-Item -LiteralPath $pendingDir -Recurse
+    }
 }
-Write-Host "Created: $setup"
-if ($env:GITHUB_OUTPUT) {
-    Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "suffix=$suffix" -Encoding UTF8
-}
-Write-Host "Staged optional OCR worker and pinned manifest locally: $optionalStage (NOT UPLOADED; asset release requires separate authorization)"
-Write-Host '安装包将 jchocr.exe 复制到用户已有 PATH 的 WindowsApps 目录，不修改 PATH，无需重启终端。'
 Complete-PackageTiming
+if ($env:GITHUB_OUTPUT) {
+    $outputs = @("suffix=$suffix", "version=$version", "installer=$setup")
+    if ($recordPath) {$outputs += "record=$recordPath"}
+    [IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]$outputs, (New-Object Text.UTF8Encoding($false)))
+}
+Write-Host "本轮安装包：$setup"
+if ($recordPath) {Write-Host "正式构建记录：$recordPath（未发布）"}
+Write-Host '安装后 jchocr.exe 使用已有的 WindowsApps 命令入口，不修改 PATH。'

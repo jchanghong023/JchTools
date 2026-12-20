@@ -300,6 +300,13 @@ impl ServiceHost for NativeHost {
     }
 }
 
+#[cfg(windows)]
+fn publish_status(status: jchtools_foundation::background_runtime::Status, reason: Option<&'static str>) {
+    jchtools_foundation::background_runtime::publish(
+        jchtools_foundation::tool_catalog::CapabilityKey::ScheduledTasks, status, reason,
+    );
+}
+
 pub(crate) fn serve() -> Result<()> {
     serve_with(
         #[cfg(windows)]
@@ -308,10 +315,15 @@ pub(crate) fn serve() -> Result<()> {
 }
 
 fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
+    storage::data_dir()?;
     let lock = lock_file("scheduled-tasks-service.lock")?;
     match FileExt::try_lock_exclusive(&lock) {
         Ok(()) => {}
-        Err(error) if contended(&error) => return Ok(()),
+        Err(error) if contended(&error) => {
+            #[cfg(windows)]
+            publish_status(jchtools_foundation::background_runtime::Status::Unknown, Some("当前用户的调度已由其他会话持有"));
+            return Ok(());
+        }
         Err(_) => return Err("无法取得定时任务后台单实例锁".into()),
     }
     #[cfg(windows)]
@@ -325,6 +337,12 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
     })?;
     let root = root()?;
     remove_if_present(&root.join("scheduled-tasks-service.pid"))?;
+    #[cfg(windows)]
+    {
+        publish_status(jchtools_foundation::background_runtime::Status::Starting, None);
+        // 统一后台直接取得业务租约，不经 GUI 的旧启动准备。
+        remove_if_present(&root.join("scheduled-tasks-service.stop"))?;
+    }
     storage::recover()?;
     let update = update_request(&root, std::process::id());
     remove_if_present(&update)?;
@@ -356,6 +374,12 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
         category = "start",
         "定时任务后台开始运行"
     );
+    #[cfg(windows)]
+    let _attached = jchtools_foundation::background_runtime::attach(
+        jchtools_foundation::tool_catalog::CapabilityKey::ScheduledTasks,
+    );
+    #[cfg(windows)]
+    publish_status(jchtools_foundation::background_runtime::Status::Ready, None);
     run(
         &root,
         &update,
@@ -373,6 +397,8 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
         category = "stopped",
         "定时任务后台已停止"
     );
+    #[cfg(windows)]
+    publish_status(jchtools_foundation::background_runtime::Status::Pending, None);
     Ok(())
 }
 
@@ -441,6 +467,7 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
             let starts = storage::poll(|| None);
             match starts {
                 Ok(starts) => {
+                    last_poll_error = None;
                     for start in starts {
                         #[cfg(windows)]
                         if start.merge_eligible {
@@ -474,8 +501,22 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
                 index += 1;
             }
         }
+        #[cfg(windows)]
+        {
+            use jchtools_foundation::background_runtime::Status;
+            let (status, reason) = if !workers.is_empty() || refresh.busy() {
+                (Status::Working, None)
+            } else if last_poll_error.is_some() {
+                (Status::Failed, Some("无法读取定时任务调度"))
+            } else {
+                (Status::Ready, None)
+            };
+            publish_status(status, reason);
+        }
         thread::sleep(Duration::from_millis(50));
     }
+    #[cfg(windows)]
+    publish_status(jchtools_foundation::background_runtime::Status::Stopping, None);
     shutdown.store(true, Ordering::Relaxed);
     #[cfg(windows)]
     {

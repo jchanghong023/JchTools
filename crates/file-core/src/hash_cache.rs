@@ -10,6 +10,8 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
+const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
+
 pub struct HashCache {
     conn: Connection,
 }
@@ -58,7 +60,26 @@ impl HashCache {
                  hash TEXT NOT NULL, updated INTEGER NOT NULL,
                  PRIMARY KEY(identity,size,mtime))",
         )?;
+        if let Err(error) = Self::reclaim_expired(&conn) {
+            // 清理不是打开缓存的前置条件；查找、写入仍各自报告真实失败阶段。
+            tracing::warn!(event = "hash_cache_cleanup_failed", error_type = ?error.sqlite_error_code(), "哈希缓存清理未完成");
+        }
         Ok(Self { conn })
+    }
+
+    fn reclaim_expired(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS hash_cache_updated ON hash_cache(updated)")?;
+        let cutoff = chrono::Utc::now().timestamp() - RETENTION_SECONDS;
+        let expired: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM hash_cache WHERE updated < ?1)",
+            [cutoff],
+            |row| row.get(0),
+        )?;
+        if expired {
+            // 回收可重算的行；不移动数据库或其活动 WAL，不触碰业务库。
+            conn.execute("DELETE FROM hash_cache WHERE updated < ?1", [cutoff])?;
+        }
+        Ok(())
     }
 
     /// 查缓存哈希；键与 C-13 一致（文件标识、大小、修改时间三者必须全等）。
@@ -188,6 +209,31 @@ mod tests {
             cache.lookup("123:4:567", 1, 2)?.as_deref(),
             Some("reliable")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_reclaims_only_expired_entries_without_resetting_database() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let reader = HashCache::open(directory.path())?;
+        reader.store(&[
+            ("123:4:567".into(), 1, 2, "expired".into()),
+            ("123:4:568".into(), 1, 2, "recent".into()),
+        ])?;
+        reader.conn.execute_batch(
+            "UPDATE hash_cache SET updated=0 WHERE identity='123:4:567';
+             CREATE TABLE unknown_data (body TEXT);
+             INSERT INTO unknown_data VALUES ('keep');",
+        )?;
+        let db = HashCache::open(directory.path())?;
+        assert_eq!(reader.lookup("123:4:567", 1, 2)?, None);
+        assert_eq!(db.lookup("123:4:568", 1, 2)?.as_deref(), Some("recent"));
+        let untouched: String = reader.conn.query_row(
+            "SELECT body FROM unknown_data",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(untouched, "keep");
         Ok(())
     }
 

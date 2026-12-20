@@ -1,4 +1,4 @@
-use super::super::super::{Control, GitShared, RuntimeMode, Summary, Tool};
+use super::super::super::{Control, GitShared, PageKey, RuntimeMode, Summary, Tool};
 use super::*;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
@@ -154,7 +154,7 @@ fn failed_cancelled_and_read_only_outcomes_never_claim_files_were_restored() {
 #[test]
 fn extract_count_replies_cannot_unlock_a_stale_or_empty_confirmation() {
     let (pump, ui) = fixture();
-    *ui.screen.borrow_mut() = 2;
+    ui.set_active_page(PageKey::Extract);
     *ui.directory.borrow_mut() = "归档".into();
     ui.set_confirm_kind(1);
     ui.set_confirm_pending(true);
@@ -384,7 +384,7 @@ fn visible_log_displays_latest_three_hundred_records_with_failure_at_top() {
     let (pump, _) = fixture();
     let pump = Rc::new(pump);
     let ui = crate::gui::model_fixture::model();
-    ui.set_screen(4);
+    ui.set_active_page(PageKey::Git);
     ui.set_busy(true);
     for i in 0..300 {
         send(&pump, Event::Log(format!("运行记录 {i}")));
@@ -412,7 +412,7 @@ fn driver_polls_while_busy_and_stops_after_processing_terminal_in_same_turn() {
     let schedule = PumpSchedule::default();
     let now = Instant::now();
     let mut timers = Vec::new();
-    ui.set_active_tool_id("codeagent".into());
+    ui.set_active_page(PageKey::CodeAgent);
     ui.set_busy(true);
     ui.sharing_deadline.set(Some(now + Duration::from_secs(2)));
     pump.run_scheduled(
@@ -442,7 +442,7 @@ fn driver_polls_while_busy_and_stops_after_processing_terminal_in_same_turn() {
     assert!(timers.is_empty());
     assert!(effects(&ui).is_empty());
 
-    ui.set_active_tool_id("git".into());
+    ui.set_active_page(PageKey::Git);
     ui.sharing_deadline.set(None);
     send(&pump, Event::Failed("当前任务已结束".into()));
     pump.run_scheduled(
@@ -504,17 +504,17 @@ fn extract_log_waits_for_visible_panel_even_if_its_refresh_budget_has_elapsed() 
     let (pump, ui) = fixture();
     let now = Instant::now();
     pump.log_refreshed.set(now);
-    ui.set_screen(2);
+    ui.set_active_page(PageKey::Extract);
     ui.set_panel(2);
     send(&pump, Event::Log("解压已处理第一个包".into()));
     pump.run_with_clock(&ui, || now + LOG_REFRESH_MIN);
     assert!(ui.log_text.borrow().is_empty());
 
-    ui.set_screen(1);
+    ui.set_active_page(PageKey::About);
     pump.run_with_clock(&ui, || now + LOG_REFRESH_MIN);
     assert!(ui.log_text.borrow().is_empty());
 
-    ui.set_screen(2);
+    ui.set_active_page(PageKey::Extract);
     ui.set_panel(1);
     pump.run_with_clock(&ui, || now + LOG_REFRESH_MIN);
     assert_eq!(ui.log_text.borrow().as_str(), "解压已处理第一个包");
@@ -527,7 +527,7 @@ fn background_analysis_completion_does_not_switch_current_tool_or_show_stale_pla
 
     let (pump, ui) = fixture();
     pump.state.borrow_mut().tool = Tool::Md;
-    ui.set_screen(3);
+    ui.set_active_page(PageKey::Md);
     ui.set_panel(0);
     ui.set_status("请选择要合并或拆分的目录".into());
     ui.set_plans(
@@ -544,7 +544,7 @@ fn background_analysis_completion_does_not_switch_current_tool_or_show_stale_pla
         &ui,
         Event::Ready("后台整理计划".into(), Summary::default()),
     ));
-    assert_eq!(ui.get_screen(), 3);
+    assert_eq!(ui.get_active_page(), PageKey::Md);
     assert_eq!(ui.get_panel(), 0);
     assert_eq!(ui.get_status(), "请选择要合并或拆分的目录");
     assert!(!ui.get_ready());

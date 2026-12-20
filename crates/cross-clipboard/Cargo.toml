@@ -17,6 +17,7 @@ blake3 = { workspace = true }
 chrono = { workspace = true }
 fs2 = { workspace = true }
 image = { workspace = true }
+jchtools-assets = { workspace = true }
 jchtools-file-core = { workspace = true }
 jchtools-foundation = { workspace = true }
 jchtools-git-tools = { workspace = true }

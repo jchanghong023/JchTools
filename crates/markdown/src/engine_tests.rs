@@ -1,5 +1,4 @@
 use crate::markdown::{self, Event, FormatGroup, Options, Summary};
-use crate::markdown_assets::tests_support::redirect_component_env;
 use crate::markdown_document::{self, Deadline};
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -14,8 +13,60 @@ use std::time::Duration;
 // Replace only the broker I/O. Request interpretation, validation, scanning and disk
 // commits still use production code. No test can accidentally start a real broker.
 type Broker = dyn FnMut(Value, &AtomicBool) -> Result<Value, String>;
+
+struct TestAssets {
+    notice_root: PathBuf,
+    runtime: Option<PathBuf>,
+}
+
 thread_local! {
     static BROKER: RefCell<Option<Box<Broker>>> = RefCell::new(None);
+    static ASSETS: RefCell<Option<TestAssets>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct ComponentGuard {
+    pub(crate) root: tempfile::TempDir,
+}
+
+pub(crate) fn isolate_assets() -> ComponentGuard {
+    let root = tempfile::tempdir().unwrap();
+    ASSETS.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(TestAssets {
+            notice_root: root.path().join("assets"),
+            runtime: None,
+        });
+    });
+    ComponentGuard { root }
+}
+
+impl ComponentGuard {
+    pub(crate) fn set_runtime_dir(&self, root: &Path) {
+        ASSETS.with_borrow_mut(|slot| slot.as_mut().unwrap().runtime = Some(root.to_path_buf()));
+    }
+}
+
+impl Drop for ComponentGuard {
+    fn drop(&mut self) {
+        ASSETS.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+pub(crate) fn runtime_dir() -> Result<PathBuf, String> {
+    ASSETS.with_borrow(|slot| {
+        slot.as_ref()
+            .expect("runtime selection requires an isolated fixture")
+            .runtime
+            .clone()
+            .ok_or_else(|| "未找到 Xberg 运行目录，请检查安装包或设置页的共享目录".to_string())
+    })
+}
+
+pub(crate) fn ensure_document_notice() -> Result<(), String> {
+    ASSETS.with_borrow(|slot| {
+        let fixture = slot.as_ref().expect("notice requires an isolated fixture");
+        jchtools_assets::runtime_assets::ensure_document_notice_in(&fixture.notice_root)
+    })
 }
 
 pub(crate) fn request(
@@ -115,14 +166,14 @@ fn document_format_capabilities_require_the_base_extensions_and_exclude_audio() 
 }
 
 struct Batch {
-    _component: crate::markdown_assets::tests_support::ComponentGuard,
+    _component: ComponentGuard,
     _workspace: tempfile::TempDir,
     options: Options,
 }
 
 impl Batch {
     fn new(groups: Vec<FormatGroup>) -> Self {
-        let component = redirect_component_env();
+        let component = isolate_assets();
         let workspace = tempfile::tempdir().unwrap();
         let input_dir = workspace.path().join("input");
         let output_dir = workspace.path().join("output");

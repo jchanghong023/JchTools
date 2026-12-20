@@ -1,6 +1,9 @@
 //! 无业务依赖的共享基础设施：诊断日志、性能打点、应用配置与系统代理。
 #[cfg(windows)]
 pub mod app_exit;
+pub mod app_identity;
+pub mod app_paths;
+pub mod background_runtime;
 #[cfg(feature = "download-http")]
 pub mod download_http;
 pub mod logging;
@@ -10,6 +13,7 @@ pub mod process_identity;
 pub mod process_job;
 pub mod proxy_config;
 pub mod system_proxy;
+pub mod tool_catalog;
 pub mod xberg_settings;
 
 /// RegGetValueW 的原生边界；系统代理和安装目录查询使用各自的根键和视图。

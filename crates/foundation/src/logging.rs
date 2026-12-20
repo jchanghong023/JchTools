@@ -84,6 +84,24 @@ pub use lifecycle::{
     flush_before_exit, hold_for_process, init, init_for_process, init_gui, FlushOnDrop, GuiGuard,
 };
 pub use sanitize::{safe_endpoint, safe_error, safe_url};
+
+#[cfg(test)]
+pub(crate) fn with_isolated_default_log<T>(
+    state_dir: &std::path::Path,
+    run: impl FnOnce() -> T,
+) -> Option<T> {
+    let (appender, _, _) = appender::open_diagnostics(
+        Some(state_dir), appender::RetentionWait::Blocking, |_| None,
+    )?;
+    let (writer, worker) = tracing_appender::non_blocking(appender::ObservedWriter::new(appender));
+    let dropped = writer.error_counter();
+    let dispatch = lifecycle::build_dispatch(
+        lifecycle::BoundedRecords(writer), dropped, lifecycle::selected_level(None), None,
+    );
+    let result = tracing::dispatcher::with_default(&dispatch, run);
+    drop(worker);
+    Some(result)
+}
 #[rustfmt::skip]
 #[warn(
     warnings,

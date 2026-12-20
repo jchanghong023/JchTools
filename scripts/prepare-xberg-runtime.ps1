@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Destination,
     [switch]$Offline,
     [switch]$ValidateOnly,
+    [switch]$FreshDestination,
     [string]$CacheDirectory
 )
 $ErrorActionPreference = 'Stop'
@@ -45,13 +46,17 @@ function Get-XbergReleaseAsset([object]$Release, [string]$Name) {
     }
     return [pscustomobject]@{archive=$Name;url=$url;size_bytes=[long]$asset.size;sha256=$asset.digest.Substring(7)}
 }
-function Save-XbergDownload([string]$Url, [string]$Path, [hashtable]$Headers) {
-    $part = "$Path.$([guid]::NewGuid().ToString('N')).part"
+function Save-XbergCacheLock([string]$SelectedRelease, [string]$CacheLock) {
+    $next = "$CacheLock.$([guid]::NewGuid().ToString('N')).part"
     try {
-        Invoke-JchHttpsDownload -Uri $Url -Headers $Headers -OutFile $part | Out-Null
-        Move-Item -LiteralPath $part -Destination $Path -Force
+        [IO.File]::Copy($SelectedRelease, $next)
+        if (-not [IO.File]::Exists($CacheLock)) {
+            try {[IO.File]::Move($next, $CacheLock); return}
+            catch [IO.IOException] {if (-not [IO.File]::Exists($CacheLock)) {throw}}
+        }
+        [IO.File]::Replace($next, $CacheLock, [NullString]::Value)
     } finally {
-        if (Test-Path -LiteralPath $part) {Remove-Item -LiteralPath $part -Force}
+        if ([IO.File]::Exists($next)) {[IO.File]::Delete($next)}
     }
 }
 function Get-XbergCachedAsset([object]$Record, [string]$Cache, [switch]$OfflineMode) {
@@ -62,8 +67,18 @@ function Get-XbergCachedAsset([object]$Record, [string]$Cache, [switch]$OfflineM
         Write-Host "复用已重新校验的 Xberg 构建缓存：$($Record.archive)"
     } else {
         if ($OfflineMode) {throw "离线构建缺少已锁定的 Xberg 资产缓存：$($Record.archive)"}
-        Save-XbergDownload $Record.url $path @{'User-Agent'='JchTools-release-builder'}
-        Assert-XbergFile $path $Record
+        $part = "$path.$([guid]::NewGuid().ToString('N')).part"
+        try {
+            Invoke-JchHttpsDownload -Uri $Record.url -Headers @{'User-Agent'='JchTools-release-builder'} -OutFile $part | Out-Null
+            Assert-XbergFile $part $Record
+            try {[IO.File]::Move($part, $path)}
+            catch [IO.IOException] {
+                if (-not [IO.File]::Exists($path)) {throw}
+                Assert-XbergFile $path $Record
+            }
+        } finally {
+            if ([IO.File]::Exists($part)) {[IO.File]::Delete($part)}
+        }
     }
     return $path
 }
@@ -162,8 +177,8 @@ function Assert-XbergBaseMembers([object[]]$Components, [string]$RepositoryRoot)
     }
     return ,$union
 }
+# 归档在进入展开前已按 API 与组件清单共同锁定的大小及摘要校验。
 function Expand-XbergComponent([string]$Archive, [object]$Component, [string]$Stage) {
-    Assert-XbergFile $Archive $Component
     $members = Get-XbergMemberMap $Component
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
@@ -177,17 +192,22 @@ function Expand-XbergComponent([string]$Archive, [object]$Component, [string]$St
                 $members[$path].path -cne $path -or $entry.Length -ne $members[$path].size_bytes -or
                 (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000 -or
                 ($entry.ExternalAttributes -band 0x400) -ne 0) {throw "Xberg ZIP 成员重复、不安全或与清单不同：$path"}
-            $source = $entry.Open()
-            $hash = [Security.Cryptography.SHA256]::Create()
-            try {$digest = ([BitConverter]::ToString($hash.ComputeHash($source))).Replace('-','').ToLowerInvariant()}
-            finally {$source.Dispose(); $hash.Dispose()}
-            if ($digest -cne $members[$path].sha256) {throw "Xberg ZIP 成员 SHA-256 不匹配：$path"}
             $target = Join-Path $Stage $path
-            if (Test-Path -LiteralPath $target) {Assert-XbergFile $target $members[$path]; continue}
+            if (Test-Path -LiteralPath $target) {
+                # 共享成员只提取一次，但两个归档均须各自与锁定摘要匹配。
+                $source = $entry.Open()
+                $hash = [Security.Cryptography.SHA256]::Create()
+                try {$digest = ([BitConverter]::ToString($hash.ComputeHash($source))).Replace('-','').ToLowerInvariant()}
+                finally {$source.Dispose(); $hash.Dispose()}
+                if ($digest -cne $members[$path].sha256) {throw "Xberg ZIP 共用成员 SHA-256 不匹配：$path"}
+                continue
+            }
             New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
             $source = $entry.Open()
-            $output = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-            try {$source.CopyTo($output)} finally {$source.Dispose(); $output.Dispose()}
+            try {
+                $output = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                try {$source.CopyTo($output)} finally {$output.Dispose()}
+            } finally {$source.Dispose()}
             Assert-XbergFile $target $members[$path]
         }
         if ($seen.Count -ne $members.Count) {throw "Xberg ZIP 缺少清单成员：$($Component.id)"}
@@ -285,55 +305,63 @@ New-Item -ItemType Directory -Path $CacheDirectory -Force | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $source = 'https://api.github.com/repos/jchanghong023/xberg/releases/latest'
-$releaseFile = Join-Path $CacheDirectory 'locked-release.json'
-if ($Offline) {
-    if (-not (Test-Path -LiteralPath $releaseFile -PathType Leaf)) {throw '离线构建需要先联网获取正式发布元数据与已校验基础资产；不能离线解析 latest。'}
-    Write-Host '离线构建复用缓存的固定发布来源记录；不声称它仍是最新版本。'
-} else {
-    $headers = @{'User-Agent'='JchTools-release-builder';'Accept'='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
-    if ($env:GITHUB_TOKEN) {$headers['Authorization'] = "Bearer $env:GITHUB_TOKEN"}
-    Save-XbergDownload $source $releaseFile $headers
-}
-$release = Get-Content -LiteralPath $releaseFile -Raw -Encoding UTF8 | ConvertFrom-Json
-$manifestRecord = Get-XbergReleaseAsset $release 'xberg-components-x86_64-pc-windows-msvc.json'
-$manifestPath = Get-XbergCachedAsset $manifestRecord $CacheDirectory -OfflineMode:$Offline
-$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-if ($manifest.schema_version -ne 1 -or $manifest.target -cne 'x86_64-pc-windows-msvc' -or @($manifest.components).Count -ne 3) {
-    throw 'Xberg 功能组件 manifest schema、target 或组件数量无效。'
-}
-$components = @()
-foreach ($id in @('document','snapshot','media')) {
-    $matches = @($manifest.components | Where-Object {$_.id -ceq $id})
-    if ($matches.Count -ne 1 -or $matches[0].archive -cne "xberg-$id-x86_64-pc-windows-msvc.zip") {throw "Xberg 功能组件标识或归档名无效：$id"}
-    if ($id -cne 'media') {
-        $record = Get-XbergReleaseAsset $release $matches[0].archive
-        if ($record.size_bytes -ne $matches[0].size_bytes -or $record.sha256 -cne $matches[0].sha256) {throw "Xberg manifest 与发布 API 摘要不符：$id"}
-        $components += $matches[0]
-    }
-}
-$union = Assert-XbergBaseMembers $components $repository
-$audio = $manifest.audio_assets
-if ($audio.id -cne 'audio-assets' -or $audio.archive -cne 'xberg-audio-assets-x86_64-pc-windows-msvc.zip') {throw 'Xberg 发布缺少专用音频附加资产记录。'}
-$audioRecord = Get-XbergReleaseAsset $release $audio.archive
-if ($audioRecord.size_bytes -ne $audio.size_bytes -or $audioRecord.sha256 -cne $audio.sha256) {throw 'Xberg 音频清单与发布 API 摘要不一致。'}
-$audioMap = Get-XbergMemberMap $audio
-foreach ($path in $audioMap.Keys) {
-    if ($path -cnotmatch '^(ffmpeg/|models/(sense_voice_[^/]+|vad)/|samples/)' -or $union.ContainsKey($path)) {throw "Xberg 音频附加包含非音频或共用成员：$path"}
-}
+$cacheLock = Join-Path $CacheDirectory 'locked-release.json'
 $workspace = Join-Path $repository ('.tmp/xberg-prepare-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $workspace -Force | Out-Null
+$stage = Join-Path $workspace 'runtime'
+New-Item -ItemType Directory -Path $stage | Out-Null
 try {
+    $selectedRelease = if ($Offline) {$cacheLock} else {Join-Path $workspace 'selected-release.json'}
+    if ($Offline) {
+        if (-not (Test-Path -LiteralPath $cacheLock -PathType Leaf)) {throw '离线组装需要先联网获取正式发布元数据与已校验基础资产；不能离线解析 latest。'}
+        Write-Host '离线组装复用已有 Xberg 锁，不声称它仍是最新版本。'
+    } else {
+        $headers = @{'User-Agent'='JchTools-release-builder';'Accept'='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+        if ($env:GITHUB_TOKEN) {$headers['Authorization'] = "Bearer $env:GITHUB_TOKEN"}
+        # 本次只读取自己的在线响应；即使其他构建更新共享缓存，也不会改变已选输入。
+        Invoke-JchHttpsDownload -Uri $source -Headers $headers -OutFile $selectedRelease | Out-Null
+    }
+    $release = Get-Content -LiteralPath $selectedRelease -Raw -Encoding UTF8 | ConvertFrom-Json
+    $manifestRecord = Get-XbergReleaseAsset $release 'xberg-components-x86_64-pc-windows-msvc.json'
+    $manifestPath = Get-XbergCachedAsset $manifestRecord $CacheDirectory -OfflineMode:$Offline
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($manifest.schema_version -ne 1 -or $manifest.target -cne 'x86_64-pc-windows-msvc' -or @($manifest.components).Count -ne 3) {
+        throw 'Xberg 功能组件 manifest schema、target 或组件数量无效。'
+    }
+    $components = @()
+    foreach ($id in @('document','snapshot','media')) {
+        $matches = @($manifest.components | Where-Object {$_.id -ceq $id})
+        if ($matches.Count -ne 1 -or $matches[0].archive -cne "xberg-$id-x86_64-pc-windows-msvc.zip") {throw "Xberg 功能组件标识或归档名无效：$id"}
+        if ($id -cne 'media') {
+            $record = Get-XbergReleaseAsset $release $matches[0].archive
+            if ($record.size_bytes -ne $matches[0].size_bytes -or $record.sha256 -cne $matches[0].sha256) {throw "Xberg manifest 与发布 API 摘要不符：$id"}
+            $components += $matches[0]
+        }
+    }
+    $union = Assert-XbergBaseMembers $components $repository
+    $audio = $manifest.audio_assets
+    if ($audio.id -cne 'audio-assets' -or $audio.archive -cne 'xberg-audio-assets-x86_64-pc-windows-msvc.zip') {throw 'Xberg 发布缺少专用音频附加资产记录。'}
+    $audioRecord = Get-XbergReleaseAsset $release $audio.archive
+    if ($audioRecord.size_bytes -ne $audio.size_bytes -or $audioRecord.sha256 -cne $audio.sha256) {throw 'Xberg 音频清单与发布 API 摘要不一致。'}
+    foreach ($path in (Get-XbergMemberMap $audio).Keys) {
+        if ($path -cnotmatch '^(ffmpeg/|models/(sense_voice_[^/]+|vad)/|samples/)' -or $union.ContainsKey($path)) {throw "Xberg 音频附加包含非音频或共用成员：$path"}
+    }
     foreach ($component in $components) {
         $record = Get-XbergReleaseAsset $release $component.archive
         $archive = Get-XbergCachedAsset $record $CacheDirectory -OfflineMode:$Offline
-        Expand-XbergComponent $archive $component $workspace
+        Expand-XbergComponent $archive $component $stage
     }
     $audioReceipt = [ordered]@{}
     foreach ($property in $audio.PSObject.Properties) {$audioReceipt[$property.Name] = $property.Value}
     $audioReceipt['url'] = $audioRecord.url
     $receipt = [ordered]@{owner='JchTools-bundled-xberg-v1';tag=$release.tag_name;source=$source;manifest=$manifestRecord;components=$components;audio_assets=$audioReceipt}
-    [IO.File]::WriteAllText((Join-Path $workspace 'jchtools-xberg-release.json'), ($receipt | ConvertTo-Json -Depth 12) + "`n", (New-Object Text.UTF8Encoding($false)))
-    Install-XbergBaseFiles $workspace $Destination $repository
+    [IO.File]::WriteAllText((Join-Path $stage 'jchtools-xberg-release.json'), ($receipt | ConvertTo-Json -Depth 12) + "`n", (New-Object Text.UTF8Encoding($false)))
+    if ($FreshDestination) {
+        # 只提交本次严格按成员清单展开的新目录；组装器在最终载荷位置复验。
+        [IO.Directory]::Move($stage, $Destination)
+    } else {
+        Install-XbergBaseFiles $stage $Destination $repository
+    }
+    if (-not $Offline) {Save-XbergCacheLock $selectedRelease $cacheLock}
     Write-Host "已准备 Xberg 基础运行资产：$($release.tag_name)（document + snapshot，不下载 media/audio ZIP）"
 } finally {
     Remove-Item -LiteralPath $workspace -Recurse -Force

@@ -13,6 +13,10 @@ use tracing::{span, Event, Metadata, Subscriber};
 #[path = "tests_service.rs"]
 mod service;
 
+fn retire_idle(host: Option<&Arc<HostedState>>, paused: impl FnOnce() -> bool) -> bool {
+    retire_idle_with(host, paused, || true)
+}
+
 const ROOT: &str = "saved-runtime";
 type TestEngine = Engine<FakeProcess>;
 
@@ -110,6 +114,8 @@ struct MemoryPipe<'a> {
     fail_delivery: bool,
     on_write: Option<&'a dyn Fn()>,
     on_delivery: Option<&'a dyn Fn()>,
+    exited: bool,
+    disconnected: Option<&'a AtomicBool>,
 }
 
 impl MemoryPipe<'_> {
@@ -170,6 +176,19 @@ impl BrokerPipe for &mut MemoryPipe<'_> {
 
     fn maintenance_allowed(&self) -> bool {
         self.trusted
+    }
+
+    fn client_process(&self) -> Caller {
+        if self.exited {
+            Caller::Gone
+        } else {
+            Caller::Unconfirmed
+        }
+    }
+
+    fn client_gone(&self, caller: &Caller) -> bool {
+        matches!(caller, Caller::Gone)
+            || self.disconnected.is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -606,7 +625,7 @@ fn canceled_request_does_not_restart_exited_engine_but_broken_engine_is_rebuilt(
     let rebuild = event_named(&events, "xberg_engine_rebuild_started");
     assert_eq!(rebuild.get("old_pid"), Some("51"));
     assert_eq!(rebuild.get("reason"), Some("communication_broken"));
-    assert_eq!(worker.operations(), ["probe", "kill", "wait"]);
+    assert_eq!(worker.operations(), ["probe", "kill", "probe"]);
     assert_eq!(slot.unwrap().child.id(), 52);
 }
 
@@ -721,6 +740,300 @@ fn acknowledgement_io_errors_leave_original_scene_registered_for_cancellation() 
         assert_eq!(state["original_pending"], true);
         assert_eq!(state["active"], 1);
     }
+}
+
+#[test]
+fn cli_disconnect_and_lost_ack_cancel_only_the_original_until_its_terminal() {
+    for lose_ack in [false, true] {
+        let (engine, worker) = fake_engine(Path::new(ROOT), 75);
+        let conversion = engine.submit(json!({"id":"doc","command":"extract"})).unwrap();
+        let screenshot = engine.submit(json!({"id":"snap","command":"ocr_snapshot"})).unwrap();
+        assert_eq!(worker.recv_request()["id"], "doc");
+        assert_eq!(worker.recv_request()["id"], "snap");
+        let engine = Mutex::new(Some(engine));
+        let stopping = AtomicBool::new(false);
+        let handlers = Arc::new(AtomicUsize::new(0));
+        let disconnected = AtomicBool::new(false);
+        let call = |pipe: &mut MemoryPipe<'_>| {
+            exchange(
+                pipe,
+                json!({"runtime_dir":ROOT,"acknowledge_submission":true,
+                       "cancel_on_disconnect":true,"request":{"id":"same","command":"ocr_snapshot"}}),
+                &engine,
+                &stopping,
+                &handlers,
+                &MemoryRuntime::default(),
+            )
+        };
+        std::thread::scope(|scope| {
+            // A failed assertion closes the fake stdout before scoped joins.
+            struct EndWorker<'a>(&'a FakeWorker);
+            impl Drop for EndWorker<'_> {
+                fn drop(&mut self) {
+                    self.0.exit(0);
+                }
+            }
+            let _end_worker = EndWorker(&worker);
+            let original = scope.spawn(|| {
+                let mut pipe = MemoryPipe {
+                    disconnected: Some(&disconnected),
+                    fail_deadline_at: lose_ack.then_some(2),
+                    ..Default::default()
+                };
+                let result = call(&mut pipe);
+                (result, pipe.lines())
+            });
+            let first = worker.recv_request();
+            assert_eq!(first["command"], "ocr_snapshot");
+            let surviving = scope.spawn(|| {
+                let mut pipe = MemoryPipe::default();
+                let result = call(&mut pipe);
+                (result, pipe.lines())
+            });
+            if !lose_ack {
+                disconnected.store(true, Ordering::Release);
+            }
+            // The second client and the cancellation can arrive in either order.
+            let one = worker.recv_request();
+            let two = worker.recv_request();
+            let (cancel, second) = if one["command"] == "cancel" { (one, two) } else { (two, one) };
+            assert_eq!(second["command"], "ocr_snapshot");
+            assert_ne!(first["id"], second["id"]);
+            assert_eq!(cancel["command"], "cancel");
+            assert_eq!(cancel["target_id"], first["id"]);
+
+            worker.respond(json!({"id":cancel["id"],"ok":true,"accepted":true}));
+            worker.respond(json!({"id":"doc","ok":true,"text":"conversion"}));
+            worker.respond(json!({"id":"snap","ok":true,"text":"screenshot"}));
+            worker.respond(json!({"id":second["id"],"ok":true,"text":"surviving CLI"}));
+            assert_eq!(terminal(conversion)["text"], "conversion");
+            assert_eq!(terminal(screenshot)["text"], "screenshot");
+            let (response, frames) = surviving.join().unwrap();
+            response.unwrap();
+            assert_eq!(frames[1]["id"], "same");
+            assert_eq!(frames[1]["text"], "surviving CLI");
+
+            let id = first["id"].as_str().unwrap();
+            let state = control(&engine, &stopping, 1, "broker-state", id);
+            assert_eq!(state["original_pending"], true);
+            assert_eq!(state["active"], 1);
+            assert!(!original.is_finished());
+            assert_eq!(control(&engine, &stopping, 1, "broker-update-stop", id)["ok"], false);
+            worker.respond(json!({"id":id,"ok":true,"text":"discarded late result"}));
+            let (response, frames) = original.join().unwrap();
+            assert!(response.unwrap_err().contains("客户端已离开"));
+            assert_eq!(frames.len(), if lose_ack { 0 } else { 1 });
+            assert_eq!(control(&engine, &stopping, 1, "broker-update-stop", id)["ok"], true);
+            assert!(!worker.operations().contains(&"kill"));
+        });
+    }
+}
+
+#[test]
+fn native_dispatch_checks_all_bundled_assets_before_touching_the_engine_slot() {
+    let root = tempfile::tempdir().unwrap();
+    let slot = Mutex::new(None);
+    let command = json!({"id":"activate","command":"broker-activate-bundled"});
+    let mut pipe = MemoryPipe::default();
+    let error = dispatch_inference(
+        &slot,
+        &AtomicBool::new(false),
+        &mut &mut pipe,
+        &json!({}),
+        &command,
+        root.path(),
+        Instant::now(),
+    ).unwrap_err();
+    assert_eq!(error.stage, "bundled_activation");
+    assert!(error.error.contains("Xberg 资产") && error.error.contains("缺失"), "{error:?}");
+    assert!(slot.lock().unwrap().is_none(), "随包目录不完整时不得创建共享进程");
+}
+
+#[test]
+fn disconnect_requires_a_confirmed_exit_or_pipe_close() {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+
+    let no_pid = Caller::<u32>::observe(None, |_| panic!("没有 PID 不应打开进程"));
+    assert!(!no_pid.disconnected(|_| panic!("没有进程"), || Ok(())));
+
+    let absent = Caller::<u32>::observe(Some(11), |_| Err(io::Error::from_raw_os_error(i32::try_from(ERROR_INVALID_PARAMETER).unwrap())));
+    assert!(absent.disconnected(|_| panic!("进程已经退出"), || panic!("已确认退出不必再查管道")));
+
+    let denied = i32::try_from(ERROR_ACCESS_DENIED).unwrap();
+    let inaccessible = Caller::<u32>::observe(Some(11), |_| Err(io::Error::from_raw_os_error(denied)));
+    assert!(!inaccessible.disconnected(|_| panic!("没有已确认进程"), || Err(io::Error::from_raw_os_error(denied))));
+    for close in [ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, ERROR_NO_DATA] {
+        assert!(inaccessible.disconnected(|_| panic!("没有已确认进程"), || Err(io::Error::from_raw_os_error(i32::try_from(close).unwrap()))));
+    }
+
+    let observed = Caller::observe(Some(11), |pid| Ok(pid * 2));
+    assert!(!observed.disconnected(|process| *process != 22, || Ok(())));
+    assert!(observed.disconnected(|process| *process == 22, || panic!("不能在原进程退出后查询其他 PID")));
+}
+
+#[test]
+fn regular_file_cannot_pass_broker_pipe_or_peer_validation() {
+    let file = tempfile::tempfile().unwrap();
+    assert!(super::super::client::pipe_server_pid(&file).is_none());
+    assert!(!file.maintenance_allowed());
+    let caller = file.client_process();
+    assert!(matches!(caller, Caller::Unconfirmed));
+    assert!(!file.client_gone(&caller), "错误句柄不是已经证实的管道断连");
+    assert!(connect_pipe_instance(&file).is_err());
+}
+
+#[test]
+fn queued_cli_terminal_is_discarded_if_caller_is_already_gone() {
+    let (end, terminal) = mpsc::channel();
+    end.send(json!({"id":"original","ok":true,"text":"late body"})).unwrap();
+    let error = wait_cli_terminal(
+        &terminal, || true, || panic!("真实终态已到，不得补发取消"),
+        false, Duration::from_secs(1),
+    ).unwrap_err();
+    assert_eq!(error.stage, "client_gone");
+    assert!(!error.error.contains("late body"));
+}
+
+#[test]
+fn cli_timeout_retries_targeted_cancellation_and_discards_the_late_terminal() {
+    let (end, terminal) = mpsc::channel();
+    let mut attempts = 0;
+    let error = wait_cli_terminal(
+        &terminal,
+        || false,
+        || {
+            attempts += 1;
+            if attempts == 1 {
+                return false;
+            }
+            end.send(json!({"id":"timed-out","ok":true,"text":"late result"})).unwrap();
+            true
+        },
+        false,
+        Duration::ZERO,
+    ).unwrap_err();
+    assert_eq!(attempts, 2, "一次排队不成功不能遗失请求取消");
+    assert_eq!(error.stage, "client_gone");
+    assert!(!error.error.contains("late result"));
+}
+
+#[test]
+fn missing_cli_terminal_distinguishes_abandonment_from_engine_failure() {
+    let (end, terminal) = mpsc::channel();
+    drop(end);
+    for (abandoned, stage) in [(false, "engine_terminal_wait"), (true, "client_gone")] {
+        let error = wait_cli_terminal(
+            &terminal,
+            || panic!("无引擎终态通道时无需查客户端"),
+            || panic!("无引擎终态通道时不得取消未来任务"),
+            abandoned,
+            Duration::from_secs(1),
+        ).unwrap_err();
+        assert_eq!(error.stage, stage);
+    }
+}
+
+#[test]
+fn caller_already_gone_does_not_start_or_submit_inference() {
+    let (replacement, _worker) = fake_engine(Path::new(ROOT), 79);
+    let runtime = MemoryRuntime { next: RefCell::new(Some(replacement)), ..Default::default() };
+    let slot = Mutex::new(None);
+    let error = dispatch(
+        &slot,
+        &AtomicBool::new(false),
+        &mut &mut MemoryPipe { exited: true, ..Default::default() },
+        &json!({"cancel_on_disconnect":true}),
+        &json!({"id":"preflight","command":"ocr_snapshot"}),
+        Path::new(ROOT),
+        Instant::now(),
+        &runtime,
+    ).unwrap_err();
+    assert_eq!(error.stage, "client_gone");
+    assert!(runtime.next.borrow().is_some());
+    assert!(slot.lock().unwrap().is_none());
+}
+
+#[test]
+fn expired_ownership_never_cancels_reused_ids_in_replacement_generation() {
+    let root = Path::new(ROOT);
+    let (previous, old_worker) = fake_engine(root, 76);
+    let original = previous.submit_cli(json!({"id":"reused","command":"ocr_snapshot"})).unwrap();
+    let generation = Arc::clone(&previous.pending);
+    assert_eq!(old_worker.recv_request()["id"], "reused");
+    old_worker.respond(json!({"id":"reused","ok":true}));
+    assert_eq!(terminal(original)["ok"], true);
+
+    let slot = Mutex::new(Some(previous));
+    assert!(cancel_original_cli(&slot, &generation, "reused"));
+    let check = slot.lock().unwrap().as_ref().unwrap().submit(json!({"id":"marker","command":"capabilities"})).unwrap();
+    assert_eq!(old_worker.recv_request()["id"], "marker");
+    old_worker.respond(json!({"id":"marker","ok":true}));
+    assert_eq!(terminal(check)["ok"], true);
+
+    stop_owned_engine(&mut slot.lock().unwrap(), "test_recovery").unwrap();
+    let (replacement, worker) = fake_engine(root, 76); // PID alone is not a generation.
+    let new = replacement.submit_cli(json!({"id":"reused","command":"ocr_snapshot"})).unwrap();
+    *slot.lock().unwrap() = Some(replacement);
+    assert!(cancel_original_cli(&slot, &generation, "reused"));
+    let check = slot.lock().unwrap().as_ref().unwrap().submit(json!({"id":"marker","command":"capabilities"})).unwrap();
+    assert_eq!(worker.recv_request()["id"], "reused");
+    assert_eq!(worker.recv_request()["id"], "marker");
+    worker.respond(json!({"id":"marker","ok":true}));
+    worker.respond(json!({"id":"reused","ok":true,"text":"new generation"}));
+    assert_eq!(terminal(check)["ok"], true);
+    assert_eq!(terminal(new)["text"], "new generation");
+}
+
+#[test]
+fn confirmed_exit_fails_all_original_requests_even_if_stdout_has_not_closed() {
+    let root = Path::new(ROOT);
+    let (engine, worker) = fake_engine(root, 80);
+    let old = engine.submit_cli(json!({"id":"original","command":"ocr_snapshot"})).unwrap();
+    assert_eq!(worker.recv_request()["id"], "original");
+    worker.mark_exited_before_eof();
+    let (replacement, new_worker) = fake_engine(root, 81);
+    let runtime = MemoryRuntime { next: RefCell::new(Some(replacement)), ..Default::default() };
+    let mut slot = Some(engine);
+    assert!(acquire_engine_for_request(
+        &mut slot, root, &json!({"id":"next","command":"keepalive"}), &runtime,
+    ).unwrap().is_none());
+    assert_eq!(terminal(old)["error_kind"], "process_exited");
+    assert_eq!(worker.operations(), ["probe"], "已知退出不需要再终结");
+    let replacement = slot.unwrap();
+    let new = replacement.submit_cli(json!({"id":"next","command":"ocr_snapshot"})).unwrap();
+    assert_eq!(new_worker.recv_request()["id"], "next");
+    new_worker.respond(json!({"id":"next","ok":true,"text":"new generation"}));
+    assert_eq!(terminal(new)["text"], "new generation");
+}
+
+#[test]
+fn broken_engine_blocks_maintenance_and_replacement_until_original_exit_is_confirmed() {
+    let root = Path::new(ROOT);
+    let (engine, worker) = fake_engine(root, 77);
+    break_communication(&engine, &worker);
+    worker.fail_kill();
+    let slot = Mutex::new(Some(engine));
+    let stopping = AtomicBool::new(false);
+    let next_request = json!({"id":"next","command":"ocr_snapshot"});
+    let (next, _new_worker) = fake_engine(root, 78);
+    let runtime = MemoryRuntime { next: RefCell::new(Some(next)), ..Default::default() };
+    let mut watchdog = Watchdog::default();
+    assert!(!watchdog.poll(&slot, false, &AtomicUsize::new(0), Instant::now(), || true));
+    let state = control(&slot, &stopping, 1, "broker-state", "original");
+    assert!(state["active"].is_null());
+    assert_eq!(state["original_pending"], true);
+    assert_eq!(control(&slot, &stopping, 1, "broker-update-stop", "original")["ok"], false);
+    {
+        let mut slot = slot.lock().unwrap();
+        assert_eq!(acquire_engine_for_request(&mut slot, root, &next_request, &runtime).unwrap_err().stage, "engine_reap");
+        assert_eq!(slot.as_ref().unwrap().child.id(), 77);
+    }
+    assert!(runtime.next.borrow().is_some());
+
+    worker.exit(1);
+    let mut slot = slot.lock().unwrap();
+    assert!(acquire_engine_for_request(&mut slot, root, &next_request, &runtime).unwrap().is_none());
+    assert_eq!(slot.as_ref().unwrap().child.id(), 78);
 }
 
 #[test]
@@ -911,9 +1224,11 @@ fn watchdog_waits_for_terminal_and_delivery_then_retries_failed_engine_reap() {
     assert!(!watchdog.poll(&engine, true, &handlers, started, || true));
     assert!(worker.operations().is_empty());
     drop(handler);
-    worker.fail_wait();
+    worker.defer_exit();
     assert!(!watchdog.poll(&engine, true, &handlers, started, || true));
     assert!(engine.lock().unwrap().is_some());
+    assert!(!watchdog.poll(&engine, true, &handlers, started, || true));
+    assert_eq!(worker.operations(), ["probe", "kill", "probe", "probe"]);
     worker.exit(0);
     assert!(watchdog.poll(&engine, true, &handlers, started, || true));
     assert!(engine.lock().unwrap().is_none());
@@ -932,10 +1247,8 @@ fn watchdog_reaps_broken_idle_worker_and_never_signals_stop_with_poisoned_state(
     });
     let cleanup = event_named(&events, "xberg_engine_watchdog_terminated");
     assert_eq!(cleanup.get("engine_pid"), Some("59"));
-    assert_eq!(cleanup.get("kill_ok"), Some("true"));
-    assert_eq!(cleanup.get("wait_ok"), Some("true"));
     assert!(engine.lock().unwrap().is_none());
-    assert_eq!(worker.operations(), ["kill", "wait"]);
+    assert_eq!(worker.operations(), ["probe", "kill", "probe"]);
     let (poisoned, worker) = fake_engine(Path::new(ROOT), 60);
     poison(&poisoned.pending);
     *engine.lock().unwrap() = Some(poisoned);
@@ -957,31 +1270,38 @@ fn hosted_stop_only_retires_after_last_connection_and_reports_reaped_state() {
     let registration = OnceLock::new();
     start_host(&registration, Duration::ZERO, |host, ready| {
         assert_eq!(ownership(Some(&host)), Some(false));
+        assert_eq!(engine_activity(&host), None);
         ready.send(()).unwrap();
         Ok(())
     })
     .unwrap();
     let host = registration.get().unwrap();
     assert_eq!(ownership(Some(host)), Some(true));
+    assert_eq!(engine_activity(host), Some(false));
     assert!(
         start_host(&registration, Duration::ZERO, |_, _| panic!("不得重复启动"))
             .unwrap_err()
             .contains("已登记")
     );
     let connection = register_connection(host);
-    assert!(!retire_idle(Some(host)));
+    assert!(!retire_idle(Some(host), || false));
     assert!(!host.stopping.load(Ordering::Acquire));
     drop(connection);
-    assert!(retire_idle(Some(host)));
+    assert!(!retire_idle(Some(host), || true), "已准备维护时不得抢占退休决定");
+    assert!(!retire_idle_with(Some(host), || false, || false), "常驻入口已接管");
+    assert!(!host.stopping.load(Ordering::Acquire));
+    assert!(retire_idle(Some(host), || false));
+    assert!(retire_idle(Some(host), || panic!("重复退休只等待已保留的决定")));
     assert!(host.stopping.load(Ordering::Acquire));
     assert!(wait_for_stop(Some(host), Duration::ZERO)
         .unwrap_err()
         .contains("仍在收尾"));
     BrokerOwner::<fn(i32)>::Hosted(Arc::clone(host)).finish();
     wait_for_stop(Some(host), Duration::ZERO).unwrap();
+    assert_eq!(engine_activity(host), None);
     poison(&host.engine);
     let _connection = register_connection(host);
-    assert!(!retire_idle(Some(host)));
+    assert!(!retire_idle(Some(host), || false));
 }
 
 #[test]

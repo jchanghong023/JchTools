@@ -74,6 +74,13 @@ pub fn background_control_for_update(stop: bool) -> Result<(), String> {
     }
 }
 
+/// Caller holds the verified installation's cross-process gate. Unlike leaving through the tray,
+/// this does not suppress later normal launches.
+#[cfg(windows)]
+pub fn stop_idle_for_maintenance() -> Result<(), String> {
+    platform::background_control_for_update(true)
+}
+
 /// O-16/XB-23：仅用户显式强退且没有其他场景任务时终结本应用引擎。
 pub fn force_background_exit() -> Result<Value, String> {
     #[cfg(windows)]
@@ -116,16 +123,25 @@ pub fn start_in_host() -> Result<(), String> {
     platform::start_in_host()
 }
 
+/// 内存中的本宿主推理活动；通信失败、未就绪或无法读取时不声称空闲。
+#[cfg(windows)]
+pub fn hosted_engine_active() -> Option<bool> {
+    platform::hosted_engine_active()
+}
+
 /// Windows 后台入口在初始化自身 IPC 前，释放启动方无关的捕获管道。
 #[cfg(windows)]
 pub fn release_launcher_pipes() {
     platform::close_inherited_pipes();
 }
 
-/// 独立 CLI 的临时宿主没有剩余连接时回收引擎；此入口不写托盘退出标记。
+/// 在引擎空闲门内提交临时退役；常驻接管先获准时不停止引擎，也不写托盘退出标记。
 #[cfg(windows)]
-pub fn retire_idle_host() -> Result<bool, String> {
-    retire_when_idle(platform::retire_idle_host, platform::wait_for_hosted_stop)
+pub fn retire_idle_host_if(reserve: impl FnOnce() -> bool) -> Result<bool, String> {
+    retire_when_idle(
+        || platform::retire_idle_host_if(reserve),
+        platform::wait_for_hosted_stop,
+    )
 }
 
 #[cfg(windows)]
@@ -142,8 +158,11 @@ fn retire_when_idle(
 
 /// 临时客户端在提交前建立租约，避免刚握手的后台被误判空闲。
 #[cfg(windows)]
-pub fn startup_lease(timeout: Duration) -> Result<std::fs::File, String> {
-    platform::startup_lease(timeout)
+pub fn startup_lease_cancellable(
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<std::fs::File, String> {
+    platform::startup_lease_cancellable(timeout, cancel)
 }
 
 /// 每次请求独立连接代理，响应使用全局唯一 ID；图像与正文仅存在于内存。
@@ -160,6 +179,30 @@ pub fn request(
         Err("共享 Xberg 仅支持 Windows".into())
     };
     request_with(root, request, timeout, cancel, &transport, &Instant::now)
+}
+
+/// 独立 OCR：原连接结束即撤销该次工作的所有权，代理负责等待引擎终态。
+pub fn request_cli(
+    root: &Path,
+    request: Value,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        request_with(
+            root,
+            request,
+            timeout,
+            cancel,
+            &platform::request_cli,
+            &Instant::now,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        self::request(root, request, timeout, cancel)
+    }
 }
 
 type RequestTransport<'a> =
@@ -236,6 +279,9 @@ fn request_with(
             )?;
         }
         stage = "request_budget";
+        if cancel.load(Ordering::Acquire) {
+            return Err("请求已取消".into());
+        }
         let timeout = timeout.saturating_sub(now().saturating_duration_since(budget_started));
         if timeout.is_zero() {
             return Err("Xberg 请求已超时（能力查询占用预算）".into());
@@ -329,6 +375,7 @@ pub(super) fn diagnostic_command(command: Option<&str>) -> &'static str {
         Some("snapshot_state") => "snapshot_state",
         Some("cancel") => "cancel",
         Some("broker-state") => "broker_state",
+        Some("broker-lease") => "broker_lease",
         Some("broker-stop") => "broker_stop",
         Some("broker-update-state") => "broker_update_state",
         Some("broker-update-stop") => "broker_update_stop",
@@ -833,6 +880,33 @@ mod dispatch_tests {
             .iter()
             .flat_map(|event| event.values())
             .any(|value| value.contains("private-")));
+    }
+
+    #[test]
+    fn cancellation_after_capabilities_prevents_submitting_inference() {
+        let start = Instant::now();
+        let cancel = AtomicBool::new(false);
+        let calls = std::cell::Cell::new(0);
+        let error = request_with(
+            Path::new("synthetic-runtime"),
+            json!({"command":"ocr_snapshot"}),
+            Duration::from_secs(5),
+            &cancel,
+            &|_, message, _, _, _| {
+                calls.set(calls.get() + 1);
+                assert_eq!(message["command"], "capabilities");
+                cancel.store(true, Ordering::Release);
+                Ok(json!({
+                    "ok":true,"commands":["cancel","ocr_snapshot"],"protocol_version":2,
+                    "cancellation":"cooperative","timeout_ms":true,
+                    "document_snapshot_concurrent":true
+                }))
+            },
+            &|| start,
+        )
+        .unwrap_err();
+        assert!(error.contains("请求已取消"), "{error}");
+        assert_eq!(calls.get(), 1, "能力握手后已取消不得提交推理");
     }
 
     #[cfg(not(windows))]

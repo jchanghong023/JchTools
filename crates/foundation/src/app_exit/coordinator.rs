@@ -17,7 +17,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    Foundation::{
+        ERROR_NO_MORE_FILES, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    },
     Storage::FileSystem::SECURITY_IDENTIFICATION,
     System::{Pipes::GetNamedPipeServerProcessId, Threading::WaitForSingleObject},
 };
@@ -42,6 +44,9 @@ trait ExitSystem: Clock {
 
     fn snapshot(&self) -> io::Result<impl ProcessSnapshot>;
     fn verified(&self, pid: u32) -> Result<Self::Process, String>;
+    fn verified_in(&self, pid: u32, _directory: &Path) -> Result<Option<Self::Process>, String> {
+        Ok(self.verified(pid).ok())
+    }
     fn open_pipe(&self, name: &str) -> io::Result<Self::Pipe>;
     fn exited(&self, process: &Self::Process, timeout_ms: u32) -> bool;
 }
@@ -60,12 +65,13 @@ impl Clock for Windows {
 
 impl ExitPipe for File {
     fn server_pid(&self) -> io::Result<u32> {
-        let mut server = 0;
-        // SAFETY: 已连接的管道和有效的输出地址。
-        if unsafe { GetNamedPipeServerProcessId(self.as_raw_handle(), &raw mut server) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(server)
+        pipe_server_pid(
+            |server| {
+                // SAFETY: 已连接的管道和有效的输出地址。
+                unsafe { GetNamedPipeServerProcessId(self.as_raw_handle(), std::ptr::from_mut(server)) }
+            },
+            io::Error::last_os_error,
+        )
     }
 
     fn available(&self) -> io::Result<usize> {
@@ -73,21 +79,45 @@ impl ExitPipe for File {
     }
 }
 
+fn pipe_server_pid(
+    query: impl FnOnce(&mut u32) -> i32,
+    last_error: impl FnOnce() -> io::Error,
+) -> io::Result<u32> {
+    let mut server = 0;
+    if query(&mut server) == 0 {
+        return Err(last_error());
+    }
+    Ok(server)
+}
+
 impl ProcessSnapshot for OwnedHandle {
     fn advance(&mut self, first: bool, entry: &mut PROCESSENTRY32W) -> io::Result<()> {
-        // SAFETY: 输出结构有效，快照句柄在调用期间保持打开。
-        let found = unsafe {
-            if first {
-                Process32FirstW(self.as_raw_handle(), entry)
-            } else {
-                Process32NextW(self.as_raw_handle(), entry)
-            }
-        };
-        if found == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        advance_process(
+            first,
+            |first| {
+                // SAFETY: 输出结构有效，快照句柄在调用期间保持打开。
+                unsafe {
+                    if first {
+                        Process32FirstW(self.as_raw_handle(), entry)
+                    } else {
+                        Process32NextW(self.as_raw_handle(), entry)
+                    }
+                }
+            },
+            io::Error::last_os_error,
+        )
     }
+}
+
+fn advance_process(
+    first: bool,
+    call: impl FnOnce(bool) -> i32,
+    last_error: impl FnOnce() -> io::Error,
+) -> io::Result<()> {
+    if call(first) == 0 {
+        return Err(last_error());
+    }
+    Ok(())
 }
 
 impl ExitSystem for Windows {
@@ -97,15 +127,17 @@ impl ExitSystem for Windows {
     fn snapshot(&self) -> io::Result<impl ProcessSnapshot> {
         // SAFETY: 只读进程快照，不获取终止权限。
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if raw == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
+        let raw = snapshot_handle(raw, io::Error::last_os_error)?;
         // SAFETY: 快照句柄只关闭一次。
         Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 
     fn verified(&self, pid: u32) -> Result<Self::Process, String> {
         verified_process(pid, false)
+    }
+
+    fn verified_in(&self, pid: u32, directory: &Path) -> Result<Option<Self::Process>, String> {
+        super::maintenance::foreground_at(pid, directory)
     }
 
     fn open_pipe(&self, name: &str) -> io::Result<Self::Pipe> {
@@ -117,9 +149,28 @@ impl ExitSystem for Windows {
     }
 
     fn exited(&self, process: &Self::Process, timeout_ms: u32) -> bool {
-        // SAFETY: 持有已核验身份且具备同步权限的句柄。
-        unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) == WAIT_OBJECT_0 }
+        wait_exited(
+            |timeout_ms| {
+                // SAFETY: 持有已核验身份且具备同步权限的句柄。
+                unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) }
+            },
+            timeout_ms,
+        )
     }
+}
+
+fn snapshot_handle(
+    raw: HANDLE,
+    last_error: impl FnOnce() -> io::Error,
+) -> io::Result<HANDLE> {
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(last_error());
+    }
+    Ok(raw)
+}
+
+fn wait_exited(wait: impl FnOnce(u32) -> u32, timeout_ms: u32) -> bool {
+    wait(timeout_ms) == WAIT_OBJECT_0
 }
 
 struct Peer<'a, S: ExitSystem> {
@@ -147,6 +198,12 @@ impl<S: ExitSystem> Peer<'_, S> {
         )
     }
 
+    fn recheck(&mut self) -> Result<Vec<String>, String> {
+        let result = self.pipe.write_all(b"R").map_err(message).and_then(|()| self.receive());
+        if self.exited() { return Ok(Vec::new()); }
+        labels(&result?).map_err(|error| format!("进程 {}：{error}", self.pid))
+    }
+
     fn decide(&mut self, decision: u8) -> Result<(), String> {
         let reply = self
             .pipe
@@ -155,6 +212,12 @@ impl<S: ExitSystem> Peer<'_, S> {
             .and_then(|()| self.receive());
         check_decision(decision, reply, self.exited())
     }
+}
+
+fn labels(reply: &str) -> Result<Vec<String>, String> {
+    reply.strip_prefix('P')
+        .map(|labels| labels.split('\t').filter(|label| !label.is_empty()).map(str::to_owned).collect())
+        .ok_or_else(|| reply.trim_start_matches('E').to_owned())
 }
 
 fn receive_with(
@@ -197,8 +260,9 @@ fn connect<'a, S: ExitSystem>(
     system: &'a S,
     pid: u32,
     key: &str,
+    directory: &Path,
 ) -> Result<Option<Peer<'a, S>>, String> {
-    let Ok(process) = system.verified(pid) else {
+    let Some(process) = system.verified_in(pid, directory)? else {
         return Ok(None);
     };
     let name = pipe_name(key, pid);
@@ -238,6 +302,7 @@ fn participants<'a, S: ExitSystem>(
     exe: &Path,
 ) -> Result<Vec<Peer<'a, S>>, String> {
     let name = exe.file_name().ok_or("找不到主程序")?;
+    let directory = exe.parent().ok_or("找不到程序目录")?;
     let mut snapshot = system.snapshot().map_err(message)?;
     // SAFETY: 此结构仅含整数及固定数组，按 API 要求设置长度。
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
@@ -262,11 +327,62 @@ fn participants<'a, S: ExitSystem>(
             .position(|c| *c == 0)
             .unwrap_or(entry.szExeFile.len());
         if OsString::from_wide(&entry.szExeFile[..len]).eq_ignore_ascii_case(name) {
-            if let Some(peer) = connect(system, pid, key)? {
+            if let Some(peer) = connect(system, pid, key, directory)? {
                 peers.push(peer);
             }
         }
     }
+}
+
+pub(super) fn process_entries(visit: impl FnMut(&PROCESSENTRY32W, &OsString) -> Result<(), String>) -> Result<(), String> {
+    process_entries_with(&Windows, visit)
+}
+
+fn process_entries_with<S: ExitSystem>(
+    system: &S,
+    mut visit: impl FnMut(&PROCESSENTRY32W, &OsString) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut snapshot = system.snapshot().map_err(message)?;
+    // SAFETY: The snapshot API requires a zeroed structure with its length set.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of_val(&entry) as u32;
+    let mut first = true;
+    loop {
+        match snapshot.advance(std::mem::replace(&mut first, false), &mut entry) {
+            Ok(()) => {
+                let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                visit(&entry, &OsString::from_wide(&entry.szExeFile[..len]))?;
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) => return Ok(()),
+            Err(error) => return Err(message(error)),
+        }
+    }
+}
+
+pub(super) fn parent_process(pid: u32) -> Result<u32, String> {
+    parent_process_with(&Windows, pid)
+}
+
+fn parent_process_with<S: ExitSystem>(system: &S, pid: u32) -> Result<u32, String> {
+    let mut parent = None;
+    process_entries_with(system, |entry, _| {
+        if entry.th32ProcessID == pid { parent = Some(entry.th32ParentProcessID); }
+        Ok(())
+    })?;
+    parent.ok_or_else(|| "无法确认维护进程的父进程".into())
+}
+
+pub(super) fn descends_from(pid: u32, expected: u32) -> Result<bool, String> {
+    descends_from_with(&Windows, pid, expected)
+}
+
+fn descends_from_with<S: ExitSystem>(system: &S, mut pid: u32, expected: u32) -> Result<bool, String> {
+    for _ in 0..4 {
+        if pid == expected { return Ok(true); }
+        pid = parent_process_with(system, pid)?;
+        if pid == 0 { break; }
+    }
+    Ok(false)
 }
 
 struct LocalPreparation {
@@ -352,9 +468,95 @@ impl Drop for LocalPreparation {
     }
 }
 
-pub fn check_idle_modules() -> Result<(), String> {
-    let modules = LocalPreparation::begin()?;
-    require_idle(&modules)
+/// Maintenance is already protected by a gate held by the initiating process.
+pub(super) fn settle_idle_modules(
+    guard: ExitGuard,
+    snapshot: impl FnOnce() -> Result<(), String>,
+    engine: impl FnOnce() -> Result<(), String>,
+) -> Result<ExitGuard, String> {
+    settle_idle_modules_with(&Windows, guard, snapshot, engine)
+}
+
+fn settle_idle_modules_with(
+    clock: &impl Clock,
+    guard: ExitGuard,
+    snapshot: impl FnOnce() -> Result<(), String>,
+    engine: impl FnOnce() -> Result<(), String>,
+) -> Result<ExitGuard, String> {
+    let mut modules = LocalPreparation::begin()?;
+    require_idle(&modules)?;
+    snapshot()?;
+    // Stop the verified idle engine first. A rejected engine request must not stop modules.
+    engine()?;
+    modules.restore = false;
+    let result = modules.phase(Phase::Stop).and_then(|_| wait_modules(clock, &modules));
+    if let Err(reason) = result {
+        *RETRY_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+        return Err(format!("{reason}；未交付维护权限，请从托盘重新退出"));
+    }
+    Ok(guard)
+}
+
+fn wait_modules(clock: &impl Clock, modules: &LocalPreparation) -> Result<(), String> {
+    let deadline = clock.now() + Duration::from_secs(10);
+    while modules.pending() {
+        if clock.now() >= deadline { return Err("后台模块尚未退出".into()); }
+        clock.sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+/// Freeze the other foreground windows during the same idle decision.
+pub(super) fn idle_windows(
+    directory: &Path,
+    verify_active: impl Fn() -> Result<(), String>,
+    stop_background: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    idle_windows_with(&Windows, std::process::id(), &super::key_at(directory)?,
+        &directory.join(crate::app_identity::DESKTOP_EXE), verify_active, stop_background)
+}
+
+fn idle_windows_with(
+    system: &impl ExitSystem,
+    own_pid: u32,
+    key: &str,
+    executable: &Path,
+    verify_active: impl Fn() -> Result<(), String>,
+    stop_background: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut peers = participants(system, own_pid, key, executable)?;
+    for peer in &mut peers {
+        let response = peer.receive();
+        if peer.exited() {
+            continue;
+        }
+        let response = response?;
+        if response != "P" {
+            return Err(format!("主窗口 {} 尚未确认空闲：{}", peer.pid, response.trim_start_matches(['P', 'E'])));
+        }
+    }
+    for peer in &mut peers {
+        if !peer.exited() && !peer.recheck()?.is_empty() {
+            return Err(format!("主窗口 {} 新增任务；停止后请手动重试安装", peer.pid));
+        }
+    }
+    verify_active()?;
+    stop_background()?;
+    verify_active()?;
+    for peer in &mut peers {
+        if !peer.exited() {
+            if !peer.recheck()?.is_empty() {
+                return Err(format!("主窗口 {} 新增任务；停止后请手动重试安装", peer.pid));
+            }
+            peer.decide(b'S')?;
+        }
+    }
+    let deadline = system.now() + Duration::from_secs(10);
+    while let Some(peer) = peers.iter().find(|peer| !peer.exited()) {
+        if system.now() >= deadline { return Err(format!("主窗口 {} 尚未确认退出", peer.pid)); }
+        system.sleep(Duration::from_millis(30));
+    }
+    Ok(())
 }
 
 fn require_idle(modules: &LocalPreparation) -> Result<(), String> {
@@ -364,32 +566,6 @@ fn require_idle(modules: &LocalPreparation) -> Result<(), String> {
     } else {
         Err(format!("后台仍在执行：{}；请等待后重试", busy.join("、")))
     }
-}
-
-/// 应用内升级保持原有前台交接；这里仅停止统一宿主内已确认空闲的模块。
-pub fn stop_idle_modules(finish: impl FnOnce() -> Result<(), String>) -> Result<ExitGuard, String> {
-    stop_idle_modules_with(&Windows, finish)
-}
-
-fn stop_idle_modules_with(
-    clock: &impl Clock,
-    finish: impl FnOnce() -> Result<(), String>,
-) -> Result<ExitGuard, String> {
-    let mut attempt = ExitAttempt::begin()?;
-    let mut modules = LocalPreparation::begin()?;
-    require_idle(&modules)?;
-    modules.restore = false;
-    attempt.committed = true;
-    modules.phase(Phase::Stop)?;
-    let until = clock.now() + Duration::from_secs(10);
-    while modules.pending() {
-        if clock.now() >= until {
-            return Err("后台模块尚未退出，请稍后重试".into());
-        }
-        clock.sleep(Duration::from_millis(30));
-    }
-    finish()?;
-    attempt.finish()
 }
 
 pub fn coordinate(
@@ -437,15 +613,7 @@ fn coordinate_with(
         if reply == "B" {
             continue;
         }
-        let labels = reply
-            .strip_prefix('P')
-            .ok_or_else(|| format!("进程 {}：{}", peer.pid, reply.trim_start_matches('E')))?;
-        local.extend(
-            labels
-                .split('\t')
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        );
+        local.extend(labels(&reply).map_err(|error| format!("进程 {}：{error}", peer.pid))?);
         peers.push(peer);
     }
     local.sort_unstable();
@@ -461,6 +629,16 @@ fn coordinate_with(
         }
         tracing::info!("用户取消退出");
         return Ok(None);
+    }
+    if !local.is_empty() {
+        let mut refreshed = modules.phase(Phase::Prepare)?;
+        for peer in &mut peers {
+            if !peer.exited() { refreshed.extend(peer.recheck()?); }
+        }
+        if refreshed.iter().any(|label| local.binary_search(label).is_err()) {
+            tracing::warn!(event = "app_exit_activity_changed", "确认期间出现未授权停止的任务");
+            return Err("确认期间出现新的任务；未停止任务，请从托盘重新发起退出".into());
+        }
     }
     waiting();
     modules.restore = false;

@@ -1,4 +1,68 @@
 use super::*;
+use super::installation::{handoff, InstallFailure};
+
+#[derive(Clone)]
+struct CaptureEvents(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct EventFields<'a>(&'a mut String);
+
+impl tracing::field::Visit for EventFields<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={}", field.name(), value);
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {}={:?}", field.name(), value);
+    }
+}
+
+impl tracing::Subscriber for CaptureEvents {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut EventFields(&mut line));
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line.trim_start().to_owned());
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// 捕获当前线程的诊断事件，用注入的替身驱动器还原操作结果。
+pub(super) fn capture_events<T>(action: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let dispatch = tracing::Dispatch::new(CaptureEvents(captured.clone()));
+    let outcome = tracing::dispatcher::with_default(&dispatch, action);
+    let events = captured
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    (outcome, events)
+}
+
+/// 安装交接和接单暂停是进程级状态；触及它们的用例串行执行。
+pub(super) fn native_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// P-16：手动检查和托盘检查争用时，第二个入口读取真实下载进度，不再建立连接。
 #[test]
@@ -15,6 +79,100 @@ fn concurrent_request_observes_the_existing_transfer() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn reclaim_waits_for_updates_and_retains_schedule_receipts_and_other_installations() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let state = tmp.path();
+    let root = state.join("install");
+    let replacement = root.join("JchTools-update-42");
+    fs::create_dir_all(&replacement).map_err(io_error)?;
+    fs::write(replacement.join("update-installed"), b"").map_err(io_error)?;
+    let old = cache_path(|| Ok(root.join("app.exe")), || Ok(state.to_path_buf()))?;
+    let dir = directory_at(&cache_path(
+        || Ok(replacement.join("app.exe")),
+        || Ok(state.to_path_buf()),
+    )?)?;
+    assert_eq!(old, dir, "编号版必须继续使用原安装的去重状态和回执");
+    let other = directory_at(&cache_path(
+        || Ok(state.join("other/app.exe")),
+        || Ok(state.to_path_buf()),
+    )?)?;
+    let protected = [
+        ("logs/background.log", "diagnostic"),
+        ("assets/xberg/ffmpeg/avcodec-63.dll", "reusable media"),
+        ("data/work/result.md", "work product"),
+    ];
+    for (path, data) in protected {
+        let path = state.join(path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(io_error)?;
+        }
+        fs::write(path, data).map_err(io_error)?;
+    }
+    let version = jchtools_foundation::APP_VERSION;
+    let other_package = transfer::cache_fixture(&other, version, b"other installer");
+    let stale_package = transfer::cache_fixture(&dir, version, b"installed version");
+    let future_package = transfer::cache_fixture(&dir, "999.0.0", b"future installer");
+    for (name, contents) in [
+        ("schedule", "last-automatic-date"),
+        ("installer.attempt", "pending attempt"),
+        ("installer-51d0f89a45984a999b8913434aa29ae4.result", "partial receipt"),
+        ("installer.part", "interrupted download"),
+        ("stable-index.part", "interrupted index"),
+        ("unowned.exe", "user output"),
+        ("installer-0.0.0-not-a-digest.exe", "unknown file"),
+    ] {
+        fs::write(dir.join(name), contents).map_err(io_error)?;
+    }
+    #[cfg(windows)]
+    let occupied_file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let occupied = dir.join(format!("installer-0.0.0-{}.exe", "f".repeat(64)));
+        fs::write(&occupied, b"opened").map_err(io_error)?;
+        let file = OpenOptions::new().read(true).share_mode(3).open(&occupied).map_err(io_error)?;
+        (occupied, file)
+    };
+
+    let cancel = AtomicBool::new(false);
+    let guard = lock(&dir)?.ok_or("未取得下载锁")?;
+    assert_eq!(run_with(&dir, &cancel, |_| false, |_| panic!("另一更新仍占用"), |_, _| Ok(()))?, Status::Checking);
+    drop(guard);
+    assert_eq!(run_with(&dir, &cancel, |_| true, |_| panic!("交接尚未确认"), |_, _| Ok(()))?, Status::Installing);
+    assert!(stale_package.exists());
+    assert!(dir.join("installer.part").exists());
+
+    run_with(
+        &dir,
+        &cancel,
+        |_| false,
+        |_| {
+            assert!(!stale_package.exists());
+            assert!(!dir.join("installer.part").exists());
+            assert!(!dir.join("stable-index.part").exists());
+            Ok(None)
+        },
+        |_, _| Ok(()),
+    )?;
+    #[cfg(windows)]
+    assert_eq!(fs::read(occupied_file.0).map_err(io_error)?, b"opened");
+    assert_eq!(transfer::ready(&dir)?.as_deref(), Some("999.0.0"));
+    assert!(future_package.is_file());
+    assert!(other_package.is_file());
+    for (path, contents) in protected {
+        assert_eq!(fs::read_to_string(state.join(path)).map_err(io_error)?, contents);
+    }
+    for (name, contents) in [
+        ("schedule", "last-automatic-date"),
+        ("installer.attempt", "pending attempt"),
+        ("installer-51d0f89a45984a999b8913434aa29ae4.result", "partial receipt"),
+        ("unowned.exe", "user output"),
+        ("installer-0.0.0-not-a-digest.exe", "unknown file"),
+    ] {
+        assert_eq!(fs::read_to_string(dir.join(name)).map_err(io_error)?, contents);
+    }
+    Ok(())
+}
+
 /// P-17：过期通知、并发点击、缓存被替换不能让正在工作的应用开始退出。
 #[test]
 fn only_verified_idle_package_can_request_handoff() -> Result<(), String> {
@@ -24,24 +182,22 @@ fn only_verified_idle_package_can_request_handoff() -> Result<(), String> {
     let version = "99.0.0";
     let package = transfer::cache_fixture(&dir, version, b"installer");
     let calls = std::cell::Cell::new(0);
-    let busy = || {
-        calls.set(calls.get() + 1);
-        Err("有任务尚未完成".to_owned())
-    };
     let attempt = Uuid::new_v4().simple().to_string();
-    let no_launch = |_: &mut std::process::Command| panic!("未通过预检时禁止启动");
     let guard = lock(&dir)?.ok_or("未取得操作锁")?;
-    assert!(handoff(&dir, version, &attempt, busy, no_launch).is_err());
+    assert!(handoff(&dir, version, &attempt, |_| -> Result<(), InstallFailure> { panic!("操作锁忙时不可停任务") }).is_err());
     drop(guard);
-    assert!(handoff(&dir, "98.0.0", &attempt, busy, no_launch).is_err());
+    assert!(handoff(&dir, "98.0.0", &attempt, |_| -> Result<(), InstallFailure> { panic!("旧通知不可停任务") }).is_err());
     assert_eq!(calls.get(), 0);
     assert_eq!(
-        handoff(&dir, version, &attempt, busy, no_launch),
+        handoff(&dir, version, &attempt, |_| -> Result<(), InstallFailure> {
+            calls.set(calls.get() + 1);
+            Err(InstallFailure::NotStarted("有任务尚未完成".into()))
+        }),
         Err("有任务尚未完成".into())
     );
     assert_eq!(observe(&dir)?, Status::Ready(version.into()));
     fs::write(package, b"tampering").map_err(io_error)?;
-    assert!(handoff(&dir, version, &attempt, busy, no_launch).is_err());
+    assert!(handoff(&dir, version, &attempt, |_| -> Result<(), InstallFailure> { panic!("损坏的包不可停任务") }).is_err());
     assert_eq!(calls.get(), 1);
     Ok(())
 }
@@ -140,11 +296,11 @@ fn directory_at_builds_three_levels_and_rejects_file_state() -> Result<(), Strin
 
 #[test]
 fn cache_key_is_stable_and_scoped_to_install_root() {
-    let entry = cache_key(Path::new(r"C:\Tools\JchTools"));
+    let entry = cache_key(Path::new(r"C:\Tools\JchTools"), "stable");
     assert_eq!(entry.len(), 64);
     assert!(entry.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(entry, cache_key(Path::new(r"C:\Tools\JchTools")));
-    assert_ne!(entry, cache_key(Path::new(r"D:\Tools\JchTools")));
+    assert_eq!(entry, cache_key(Path::new(r"C:\Tools\JchTools"), "stable"));
+    assert_ne!(entry, cache_key(Path::new(r"D:\Tools\JchTools"), "stable"));
 }
 
 #[test]
@@ -253,8 +409,7 @@ fn progress_replacement_invalidates_display_cache_but_handoff_always_revalidates
         &dir,
         version,
         "current-attempt",
-        || panic!("篡改后不可停任务"),
-        |_| panic!("篡改后不可启动")
+        |_| -> Result<(), InstallFailure> { panic!("篡改后不可停任务或启动安装器") }
     )
     .expect_err("安装前必须独立复验")
     .contains("SHA-256"));
@@ -348,45 +503,29 @@ fn cancelled_failed_and_current_updates_persist_distinct_outcomes() -> Result<()
 }
 
 #[test]
-fn installer_handoff_records_attempt_only_after_successful_launch() -> Result<(), String> {
+fn installer_handoff_cannot_retry_unknown_and_preserves_a_verified_package_after_spawn_failure() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(io_error)?;
-    let dir = tmp.path().join("updates/cache");
-    fs::create_dir_all(&dir).map_err(io_error)?;
+    let dir = tmp.path();
     let version = "99.0.0";
-    let package = transfer::cache_fixture(&dir, version, b"verified installer");
+    transfer::cache_fixture(dir, version, b"verified installer");
     let id = Uuid::new_v4().simple().to_string();
-    let prepared = std::cell::Cell::new(false);
-    let prepare = || {
-        assert_eq!(shared_status(&dir), Status::Installing);
-        prepared.set(true);
-        Ok(())
-    };
-    let error = handoff(&dir, version, &id, prepare, |_| {
-        assert!(prepared.get());
-        Err(io::Error::from(io::ErrorKind::PermissionDenied))
-    })
-    .expect_err("安装器启动失败");
-    assert!(error.contains("无法启动安装程序"), "{error}");
-    assert_eq!(shared_status(&dir), Status::Ready(version.into()));
-    assert!(!dir.join("installer.pid").exists());
-    assert!(!dir.join("installer.attempt").exists());
+    let failure = handoff(dir, version, &id, |attempt| -> Result<(), InstallFailure> {
+        attempt.record_launch_intent()?;
+        Err(InstallFailure::NotStarted("无法启动安装程序".into()))
+    });
+    assert_eq!(failure, Err("无法启动安装程序".into()));
+    assert_eq!(observe(dir)?, Status::Ready(version.into()));
 
-    prepared.set(false);
-    handoff(&dir, version, &id, prepare, |command| {
-        assert!(prepared.get());
-        assert_eq!(Path::new(command.get_program()), package);
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            [
-                std::ffi::OsStr::new("/JchUpdate"),
-                std::ffi::OsStr::new(&format!("/JchUpdateDiagnostic={id}")),
-            ]
-        );
-        Ok(4178)
-    })?;
-    assert_eq!(shared_status(&dir), Status::Installing);
-    assert_eq!(fs::read_to_string(dir.join("installer.attempt")).map_err(io_error)?, id);
-    assert_eq!(fs::read_to_string(dir.join("installer.pid")).map_err(io_error)?, "4178");
+    let id = Uuid::new_v4().simple().to_string();
+    let unknown = handoff(dir, version, &id, |attempt| -> Result<(), InstallFailure> {
+        attempt.record_launch_intent()?;
+        Err(InstallFailure::Unknown("启动结果未知".into()))
+    });
+    assert_eq!(unknown, Err("启动结果未知".into()));
+    assert_eq!(observe(dir)?, Status::Installing);
+    assert!(handoff(dir, version, "later-attempt", |_| -> Result<(), InstallFailure> { panic!("未确认结果不能重复安装") }).is_err());
+    store(dir, &format!("installer-{id}.result"), b"maintenance_failed")?;
+    assert_eq!(observe(dir)?, Status::Ready(version.into()));
     Ok(())
 }
 
@@ -411,15 +550,16 @@ fn recovery_does_not_overwrite_cache_locked_for_installation() -> Result<(), Str
 }
 
 #[test]
-fn handoff_remains_installing_if_attempt_or_pid_cannot_be_persisted() -> Result<(), String> {
+fn an_unreadable_existing_install_attempt_refuses_a_second_launch() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(io_error)?;
-    let dir = tmp.path().join("updates/cache");
-    fs::create_dir_all(dir.join("installer.attempt")).map_err(io_error)?;
-    fs::create_dir(dir.join("installer.pid")).map_err(io_error)?;
-    transfer::cache_fixture(&dir, "99.0.0", b"installer");
-    handoff(&dir, "99.0.0", "attempt", || Ok(()), |_| Ok(4178))?;
-    assert_eq!(shared_status(&dir), Status::Installing);
-    assert!(dir.join("installer.attempt").is_dir() && dir.join("installer.pid").is_dir());
+    let dir = tmp.path();
+    fs::create_dir(dir.join("installer.attempt")).map_err(io_error)?;
+    transfer::cache_fixture(dir, "99.0.0", b"installer");
+    let result = handoff(dir, "99.0.0", "attempt", |_| -> Result<(), InstallFailure> {
+        panic!("不能覆盖无法核实的旧安装交接");
+    });
+    assert!(result.expect_err("旧尝试必须得到终态才允许再次启动").contains("上次安装"));
+    assert_eq!(observe(dir)?, Status::Ready("99.0.0".into()));
     Ok(())
 }
 
@@ -445,29 +585,27 @@ fn manual_check_reports_cache_and_persistence_errors_without_starting_download(
 }
 
 #[test]
-fn a_running_installer_blocks_a_second_check_and_stale_pid_does_not_hide_ready_installer(
-) -> Result<(), String> {
+fn accepted_receipt_and_terminal_result_do_not_permit_retry_until_the_gate_releases() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(io_error)?;
     let dir = tmp.path();
-    fs::write(dir.join("installer.pid"), "12345").map_err(io_error)?;
+    let id = Uuid::new_v4().simple().to_string();
+    let lease = dir.join(format!("handoff-{id}"));
+    fs::create_dir(&lease).map_err(io_error)?;
+    store(&lease, "accepted", b"72")?;
+    store(dir, "installer.attempt", id.as_bytes())?;
+    store(dir, &format!("installer-{id}.result"), b"maintenance_failed")?;
     let version = "99.0.0";
     transfer::cache_fixture(dir, version, b"installer");
     record(dir, &Status::Installing)?;
-    let probe = |dir: &Path| installer_running(dir, |pid| pid == 12345);
-    let cache = DisplayCache::new(None);
+    assert_eq!(observe(dir)?, Status::Installing);
 
-    assert_eq!(observe_with(dir, &cache, probe)?, Status::Installing);
-    let status = run_with(
-        dir,
-        &AtomicBool::new(false),
-        probe,
-        |_| panic!("正在安装不应下载"),
-        |_, _| panic!("正在安装不应重复通知"),
-    )?;
+    let status = run_with(dir, &AtomicBool::new(false), installing,
+        |_| panic!("正在安装不应下载"), |_, _| panic!("正在安装不应重复通知"))?;
     assert_eq!(status, Status::Installing);
-    fs::write(dir.join("installer.pid"), "incomplete").map_err(io_error)?;
-    let stale = |dir: &Path| installer_running(dir, |_| panic!("不应查询无效 PID"));
-    assert_eq!(observe_with(dir, &cache, stale)?, Status::Ready(version.into()));
+    store(&lease, "released", b"73")?;
+    assert_eq!(observe(dir)?, Status::Installing);
+    store(&lease, "released", b"72")?;
+    assert_eq!(observe(dir)?, Status::Ready(version.into()));
     Ok(())
 }
 
@@ -483,38 +621,15 @@ fn numbered_installation_uses_original_cache_only_after_completed_migration() ->
     assert_ne!(original()?, replacement()?);
     fs::write(migrated.join("update-installed"), b"").map_err(io_error)?;
     assert_eq!(original()?, replacement()?);
+    let other = tmp.path().join("another-installation");
+    assert!(cache_path(|| Ok(PathBuf::from("JchTools.exe")), || panic!("不得查询工作目录下的另一安装")).is_err());
+    assert_ne!(cache_key(&root, "stable"), cache_key(&other, "stable"));
+    assert_ne!(cache_key(&root, "stable"), cache_key(&root, "snapshot"));
+    assert_eq!(cache_key(&root, "stable"), cache_key(&migrated, "stable"));
     assert_eq!(
         cache_path(|| Ok(root.join("app.exe")), || Err("状态目录不可读".into())),
         Err("状态目录不可读".into())
     );
-    Ok(())
-}
-
-#[test]
-fn install_entry_uses_a_fresh_receipt_id_and_aborts_if_cache_is_unavailable(
-) -> Result<(), String> {
-    let blocked = install_with(
-        "99.0.0",
-        || panic!("缓存不可用时不得停止正在执行的任务"),
-        || Err("缓存不可用".into()),
-        |_| panic!("缓存不可用时不得启动"),
-    );
-    assert_eq!(blocked, Err("缓存不可用".into()));
-
-    let tmp = tempfile::tempdir().map_err(io_error)?;
-    let dir = tmp.path().join("updates/cache");
-    fs::create_dir_all(&dir).map_err(io_error)?;
-    let package = transfer::cache_fixture(&dir, "99.0.0", b"installer");
-    let launch_args = std::cell::RefCell::new(None);
-    install_with("99.0.0", || Ok(()), || Ok(dir.clone()), |command| {
-        assert_eq!(Path::new(command.get_program()), package);
-        *launch_args.borrow_mut() = command.get_args().nth(1).map(std::ffi::OsStr::to_owned);
-        Ok(12345)
-    })?;
-    let id = fs::read_to_string(dir.join("installer.attempt")).map_err(io_error)?;
-    assert!(Uuid::parse_str(&id).is_ok());
-    let diagnostic = format!("/JchUpdateDiagnostic={id}");
-    assert_eq!(launch_args.into_inner().as_deref(), Some(std::ffi::OsStr::new(&diagnostic)));
     Ok(())
 }
 
@@ -545,6 +660,98 @@ fn completed_download_remains_available_after_temporary_progress_write_failure(
     assert_eq!(result, Status::Ready("99.0.0".into()));
     assert_eq!(observe(dir)?, result);
     assert_eq!(fs::read_dir(dir).map_err(io_error)?.count(), 4, "无旧进度临时文件");
+    Ok(())
+}
+
+/// 终态回执落位被占用时不得丢失；落位后诊断事件可还原操作编号与终态。
+#[test]
+fn blocked_outcome_keeps_receipt_and_records_terminal_result_once() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    let id = Uuid::new_v4().simple().to_string();
+    store(dir, "installer.attempt", id.as_bytes())?;
+    let receipt = dir.join(format!("installer-{id}.result"));
+    let outcome = dir.join(format!("installer-{id}.outcome"));
+    fs::write(&receipt, b"completed").map_err(io_error)?;
+    fs::create_dir(&outcome).map_err(io_error)?;
+
+    observe_install_receipt(dir);
+    assert_eq!(
+        fs::read(&receipt).map_err(io_error)?,
+        b"completed",
+        "终态回执不得因落位失败而丢失"
+    );
+    assert!(outcome.is_dir(), "被占用的落位路径不得被删除");
+
+    fs::remove_dir(&outcome).map_err(io_error)?;
+    let ((), events) = capture_events(|| observe_install_receipt(dir));
+    assert!(!receipt.exists());
+    assert_eq!(
+        fs::read(dir.join(format!("installer-{id}.outcome"))).map_err(io_error)?,
+        b"completed"
+    );
+    assert!(
+        events.iter().any(|event| event.contains("event=update_installer_outcome")
+            && event.contains(id.as_str())
+            && event.contains("result=completed")),
+        "诊断事件必须还原终态结果：{events:?}"
+    );
+
+    let ((), repeated) = capture_events(|| observe_install_receipt(dir));
+    assert!(repeated.is_empty(), "同一终态不得被重复消费或重复记录：{repeated:?}");
+    Ok(())
+}
+
+/// 安装交接在启动意图之后失败时留下可核实终态，诊断事件可还原失败操作与阶段。
+#[test]
+fn failed_handoff_logs_operation_and_retains_not_started_receipt() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    let version = "99.0.0";
+    transfer::cache_fixture(dir, version, b"verified installer");
+    let id = Uuid::new_v4().simple().to_string();
+    let (outcome, events) = capture_events(|| {
+        handoff(dir, version, &id, |attempt| -> Result<(), InstallFailure> {
+            attempt.record_launch_intent()?;
+            Err(InstallFailure::NotStarted("启动器被安全策略阻止".into()))
+        })
+    });
+    assert_eq!(outcome, Err("启动器被安全策略阻止".into()));
+    assert_eq!(
+        fs::read(dir.join(format!("installer-{id}.outcome"))).map_err(io_error)?,
+        b"not_started"
+    );
+    assert_eq!(observe(dir)?, Status::Ready(version.into()));
+    assert!(
+        events.iter().any(|event| event.contains("event=app_update_failed")
+            && event.contains("operation=install")
+            && event.contains("stage=not_started")
+            && event.contains("启动器被安全策略阻止")),
+        "诊断事件必须还原失败操作、阶段与原因：{events:?}"
+    );
+    Ok(())
+}
+
+/// 原件保护：更新目录被普通文件冒充时，pin 拒绝锁定。
+#[cfg(windows)]
+#[test]
+fn pin_rejects_regular_file_standing_in_for_cache_directory() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let file = tmp.path().join("plain.file");
+    fs::write(&file, b"x").map_err(io_error)?;
+    let error = pin(&file).expect_err("普通文件不得固定为缓存目录");
+    assert!(error.contains("已被替换"), "{error}");
+    let _held = pin(tmp.path())?;
+    Ok(())
+}
+
+/// 清理不存在的更新目录时只记录失败，不创建目录或触碰其它路径。
+#[test]
+fn reclaim_ignores_missing_update_directory_without_creating_it() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let missing = tmp.path().join("absent-updates");
+    transfer::reclaim(&missing);
+    assert!(!missing.exists(), "清理不得创建不存在的更新目录");
     Ok(())
 }
 

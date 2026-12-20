@@ -14,7 +14,7 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 
 /// 状态目录下已创建的任务库数量（0 = 未创建任何计划）。
 fn count_task_dirs(state: &Path) -> usize {
-    let entries = match fs::read_dir(state.join("tasks")) {
+    let entries = match fs::read_dir(jchtools_file_core::task::task_directories(state).unwrap()) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return 0,
         Err(error) => panic!("读取任务目录失败，不能据此认定未创建计划：{error}"),

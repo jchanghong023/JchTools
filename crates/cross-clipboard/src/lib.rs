@@ -40,6 +40,12 @@ pub struct Settings {
     pub pending: BTreeMap<String, String>,
 }
 
+/// 仅在首帧后的用户入口或显式接收操作中解析持久配置与已收确认。
+pub fn settings_path(root: &Path) -> Result<std::path::PathBuf, String> {
+    use jchtools_foundation::app_paths::{group_dir, Group};
+    Ok(group_dir(root, Group::CrossClipboard)?.join("cross-clipboard.json"))
+}
+
 impl Settings {
     pub fn key(&self) -> String {
         blake3::hash(self.repository.as_bytes())

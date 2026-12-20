@@ -73,7 +73,6 @@ pub(super) fn build_dispatch(
         (metadata.target().starts_with("jchtools")
             || metadata.target() == "JchTools"
             || metadata.target().starts_with("JchTools::")
-            || metadata.target().starts_with("snap_ocr_worker")
             || metadata.target() == "jchocr"
             || metadata.target().starts_with("jchocr::"))
             && (*metadata.level() <= level
@@ -121,7 +120,7 @@ pub fn init(state_dir: &Path) -> Option<Guard> {
 
 /// 在第一次业务调用前接入诊断；解析不出主目录时也尝试备用目录。
 pub fn init_for_process() -> FlushOnDrop {
-    let state = crate::xberg_settings::state_dir_unlogged();
+    let state = crate::app_paths::state_dir_unlogged();
     if let Some(guard) = init_at(state.as_deref().ok()) {
         hold_for_process(guard);
     }
@@ -242,7 +241,7 @@ pub(super) fn init_gui_with<S>(
     let level = selected_level(configured.as_deref().ok());
     let ready = Arc::new(OnceLock::new());
     let directory = LazyLock::new(move || {
-        override_dir.or_else(|| crate::xberg_settings::state_dir_unlogged().ok())
+        override_dir.or_else(|| crate::app_paths::state_dir_unlogged().ok())
     });
     #[cfg(feature = "perf-tracing")]
     let directory = Arc::new(directory);
@@ -475,10 +474,12 @@ pub(super) fn service_name() -> &'static str {
     });
     match detect_role() {
         "gui" => "主界面",
+        "desktop-maintenance" => "工具箱安装维护",
         "codeagent-service" => "CodeAgent 服务",
         "xberg-broker" => "Xberg 代理",
-        "snap-ocr-service" => "截图服务",
-        "snap-ocr-worker" => "截图工作进程",
+        "background" => "工具箱后台",
+        "background-temporary" => "工具箱临时后台",
+        "background-maintenance" => "工具箱后台维护",
         "jchocr" => "jchocr",
         "meeting-booking-service" => "会议预约服务",
         "scheduled-tasks-service" => "定时任务服务",
@@ -491,17 +492,34 @@ pub(super) fn role_for_process(
     executable: Option<&Path>,
     mode: Option<&std::ffi::OsStr>,
 ) -> &'static str {
+    if executable
+        .and_then(Path::file_name)
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case(crate::app_identity::BACKGROUND_EXE)
+                || name.eq_ignore_ascii_case("jchtools-background.exe")
+                || name.eq_ignore_ascii_case("jchtools-background")
+        })
+    {
+        return match mode {
+            Some(flag) if flag == "--service--xberg" => "background-temporary",
+            Some(flag) if flag == "--maintenance-autostart" => "background-maintenance",
+            Some(flag) if flag == "--xberg-broker" => "xberg-broker",
+            _ => "background",
+        };
+    }
     let role = role_for_mode(mode);
-    // jchocr 也会以内部代理模式重启自身；明确的后台角色优先于程序名。
+    // jchocr 也会以内部代理模式重启自身；明确的代理角色优先于程序名。
     if role != "gui" {
         return role;
     }
-    match executable
-        .and_then(Path::file_stem)
-        .and_then(std::ffi::OsStr::to_str)
-    {
+    match executable.and_then(Path::file_stem) {
         Some(name) if name.eq_ignore_ascii_case("jchocr") => "jchocr",
-        Some(name) if name.eq_ignore_ascii_case("snap-ocr-worker") => "snap-ocr-worker",
+        Some(name)
+            if name.eq_ignore_ascii_case("JchTools")
+                && mode.is_some_and(|flag| flag == "--maintenance-stop") =>
+        {
+            "desktop-maintenance"
+        }
         Some(name) if name.eq_ignore_ascii_case("JchTools") => "gui",
         _ => "unknown",
     }
@@ -514,13 +532,6 @@ pub(super) fn role_for_mode(mode: Option<&std::ffi::OsStr>) -> &'static str {
         Some(flag) if flag == "--system-pressure-service" => "system-pressure-service",
         Some(flag) if flag == std::ffi::OsStr::new("--codeagent-service") => "codeagent-service",
         Some(flag) if flag == std::ffi::OsStr::new("--xberg-broker") => "xberg-broker",
-        Some(flag)
-            if flag
-                .to_str()
-                .is_some_and(|flag| flag.starts_with("--service")) =>
-        {
-            "snap-ocr-service"
-        }
         _ => "gui",
     }
 }

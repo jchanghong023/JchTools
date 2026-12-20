@@ -1,4 +1,7 @@
-use jchtools_foundation::logging::{elapsed_ms, operation_span};
+use jchtools_foundation::{
+    app_paths::{self, Group},
+    logging::{elapsed_ms, operation_span},
+};
 use std::{
     fs,
     io::{self, ErrorKind, Write},
@@ -28,11 +31,11 @@ pub(super) fn configured() -> Result<bool, String> {
 }
 
 pub(super) fn save(key: &str) -> Result<(), String> {
-    save_at(&key_path()?, key, &DPAPI)
+    save_at(&writable_key_path()?, key, &DPAPI)
 }
 
 pub(super) fn clear() -> Result<(), String> {
-    clear_at(&key_path()?)
+    clear_at(&writable_key_path()?)
 }
 
 pub(super) fn load() -> Result<Secret, String> {
@@ -40,7 +43,15 @@ pub(super) fn load() -> Result<Secret, String> {
 }
 
 fn key_path() -> Result<PathBuf, String> {
-    Ok(jchtools_foundation::xberg_settings::state_dir()?.join(KEY_FILE))
+    let root = app_paths::read_group_dir(&app_paths::state_dir()?, Group::WeLink)?;
+    Ok(root.join(KEY_FILE))
+}
+
+fn writable_key_path() -> Result<PathBuf, String> {
+    let root = app_paths::group_dir_with(&app_paths::state_dir()?, Group::WeLink, || {
+        super::service::Lease::try_acquire()?.ok_or_else(|| "WeLink 转发正在运行，请停止后重试迁移".into())
+    })?;
+    Ok(root.join(KEY_FILE))
 }
 
 fn configured_at(path: &Path) -> Result<bool, String> {

@@ -1,6 +1,7 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_TERMINATE};
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
@@ -46,6 +47,63 @@ impl IoDeadline {
         })
     }
 }
+/// 调用方持有原连接；中断同步 I/O 后释放连接，不另开可能失效的取消通道。
+pub(super) fn with_interruptible_io<T>(
+    deadline: Instant,
+    cancel: &AtomicBool,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    interruptible_io_with(
+        deadline,
+        cancel,
+        open_current_thread,
+        |handle| {
+            // SAFETY: I/O 线程在此作用域内存活，句柄由看门狗独占。
+            unsafe { CancelSynchronousIo(handle.as_raw_handle()) };
+        },
+        run,
+    )
+}
+
+fn interruptible_io_with<T, H: Send>(
+    deadline: Instant,
+    cancel: &AtomicBool,
+    open: impl FnOnce() -> std::io::Result<H>,
+    mut cancel_io: impl FnMut(&H) + Send,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    check_budget(deadline, cancel)?;
+    let handle = open().map_err(|e| format!("无法观察共享管道取消：{e}"))?;
+    let result = std::thread::scope(|scope| {
+        let (done, receiver) = mpsc::channel();
+        scope.spawn(move || {
+            while check_budget(deadline, cancel).is_ok() {
+                let poll = Duration::from_millis(10)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                if receiver.recv_timeout(poll) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+            cancel_until_done(&receiver, || cancel_io(&handle));
+        });
+        let result = check_budget(deadline, cancel).and_then(|()| run());
+        drop(done);
+        result
+    });
+    check_budget(deadline, cancel)?;
+    result
+}
+
+pub(super) fn check_budget(deadline: Instant, cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("请求已取消".into())
+    } else if Instant::now() >= deadline {
+        Err("共享 Xberg 请求期限已到".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn open_current_thread() -> std::io::Result<OwnedHandle> {
     // SAFETY: 打开当前线程的真实句柄，供看门狗取消同步 I/O；不继承句柄。
     let id = unsafe { GetCurrentThreadId() };
@@ -57,7 +115,7 @@ fn open_current_thread() -> std::io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn watch_deadline(receiver: &mpsc::Receiver<()>, timeout: Duration, mut cancel_io: impl FnMut()) {
+fn watch_deadline(receiver: &mpsc::Receiver<()>, timeout: Duration, cancel_io: impl FnMut()) {
     if !matches!(
         receiver.recv_timeout(timeout),
         Err(mpsc::RecvTimeoutError::Timeout)
@@ -71,7 +129,11 @@ fn watch_deadline(receiver: &mpsc::Receiver<()>, timeout: Duration, mut cancel_i
         timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         "共享管道同步通信期限已到，开始取消阻塞调用"
     );
-    loop {
+    cancel_until_done(receiver, cancel_io);
+}
+
+fn cancel_until_done(receiver: &mpsc::Receiver<()>, mut cancel_io: impl FnMut()) {
+    while receiver.try_recv() == Err(mpsc::TryRecvError::Empty) {
         cancel_io();
         if !matches!(
             receiver.recv_timeout(Duration::from_millis(5)),
@@ -119,6 +181,41 @@ mod tests {
                 .is_some_and(|event| event == "xberg_io_deadline_failed")
                 && event["stage"] == "thread_handle"
         }));
+    }
+
+    #[test]
+    fn signal_interrupts_a_blocked_exchange_and_cannot_start_another() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let cancel = AtomicBool::new(false);
+        let (interrupt, interrupted) = mpsc::channel();
+        let outcome = interruptible_io_with(
+            deadline,
+            &cancel,
+            || Ok(()),
+            |_| { let _ = interrupt.send(()); },
+            || {
+                cancel.store(true, Ordering::Release);
+                interrupted.recv_timeout(Duration::from_secs(1)).expect("取消须唤醒等待中的通信");
+                Ok("不得报告为成功")
+            },
+        );
+        assert_eq!(outcome.unwrap_err(), "请求已取消");
+        let outcome = interruptible_io_with(
+            deadline,
+            &cancel,
+            || panic!("已取消不应开始通信"),
+            |_: &()| panic!("已取消不应建立观察"),
+            || Ok("不得报告为成功"),
+        );
+        assert_eq!(outcome.unwrap_err(), "请求已取消");
+
+        cancel.store(false, Ordering::Release);
+        let terminal = interruptible_io_with(
+            deadline, &cancel, || Ok(()),
+            |_| panic!("已收到终态不应尝试中断"),
+            || Ok("合法终态"),
+        );
+        assert_eq!(terminal.unwrap(), "合法终态");
     }
 
     #[test]

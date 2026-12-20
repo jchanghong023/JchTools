@@ -12,13 +12,11 @@ use jchtools_file_core::{
 };
 use jchtools_foundation::xberg_settings;
 use jchtools_git_tools::git_tools::{self, GitShared, BACKOFF_UNIT};
-use jchtools_markdown::{
-    markdown::{self, FormatGroup},
-    markdown_assets,
-};
+use jchtools_markdown::markdown::{self, FormatGroup};
 use jchtools_md_tools::md_tools;
 use jchtools_recursive_extract::engine as extract_engine;
-use jchtools_ui::{AppWindow, FailRow, PlanRow, RuleRow, ToolRow};
+use jchtools_foundation::tool_catalog::Tool;
+use jchtools_ui::{AppWindow, FailRow, PageKey, PlanRow, RuleRow, ToolRow};
 use serde::Deserialize;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 #[cfg(windows)]
@@ -146,6 +144,8 @@ mod model_fixture;
 /// OCR 命令由单个后台线程串行执行；心跳和主动操作共享同一连接语义。
 enum SnapCommand {
     Ensure,
+    #[cfg(windows)]
+    Observe(Result<(), String>),
     Request(serde_json::Value),
 }
 
@@ -154,73 +154,6 @@ enum SnapMessage {
     Progress(u64, String),
     Initialized(u64, Result<(), String>),
     Service(Result<serde_json::Value, String>, bool),
-}
-
-/// 当前注册工具：决定规则分区集合、流程与状态文案。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Tool {
-    Extract,
-    Organizer,
-    Md,
-    Git,
-    CrossClipboard,
-    MarkdownConverter,
-    /// 截图 OCR（O-01）：第六个注册工具，独立后台服务 + 热键截图。
-    SnapOcr,
-    CodeAgent,
-    ScheduledTasks,
-    SystemPressure,
-    Meeting,
-    WeLinkForwarding,
-    #[cfg(windows)]
-    RedZoneClipboard,
-    #[cfg(windows)]
-    ProxyManagement,
-}
-
-impl Tool {
-    fn sections(self) -> &'static [&'static str] {
-        match self {
-            Tool::Extract => &["解压", "安全与性能"],
-            Tool::Organizer => &["去重", "归类", "清理", "安全与性能"],
-            // R-01：MD 整理与 Git 工具不设规则面板，分区集合为空。
-            Tool::Md
-            | Tool::Git
-            | Tool::CrossClipboard
-            | Tool::MarkdownConverter
-            | Tool::SnapOcr
-            | Tool::CodeAgent
-            | Tool::ScheduledTasks
-            | Tool::SystemPressure
-            | Tool::Meeting
-            | Tool::WeLinkForwarding => &[],
-            #[cfg(windows)]
-            Tool::RedZoneClipboard => &[],
-            #[cfg(windows)]
-            Tool::ProxyManagement => &[],
-        }
-    }
-    fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "recursive-extract" => Some(Tool::Extract),
-            "directory-organizer" => Some(Tool::Organizer),
-            "md-organizer" => Some(Tool::Md),
-            "git-tools" => Some(Tool::Git),
-            "cross-clipboard" => Some(Tool::CrossClipboard),
-            "markdown-converter" => Some(Tool::MarkdownConverter),
-            "snap-ocr" => Some(Tool::SnapOcr),
-            "codeagent" => Some(Tool::CodeAgent),
-            "scheduled-tasks" => Some(Tool::ScheduledTasks),
-            "meeting-booking" => Some(Tool::Meeting),
-            "system-pressure" => Some(Tool::SystemPressure),
-            "welink-forwarding" => Some(Tool::WeLinkForwarding),
-            #[cfg(windows)]
-            "red-zone-clipboard" => Some(Tool::RedZoneClipboard),
-            #[cfg(windows)]
-            "proxy-management" => Some(Tool::ProxyManagement),
-            _ => None,
-        }
-    }
 }
 
 /// 当前运行中的任务种类：实时指标与进度口径随工具区分（U-03/U-12）。
@@ -378,7 +311,6 @@ struct State {
     snap_generation: u64,
     /// 截图 OCR 服务监督线程的命令端（O-11：GUI 只连接/请求，窗口关闭不停止服务）。
     snap_commands: Option<mpsc::Sender<SnapCommand>>,
-    snap_foreground_busy: Arc<std::sync::atomic::AtomicBool>,
     snap_sender: mpsc::Sender<SnapMessage>,
     snap_receiver: RefCell<mpsc::Receiver<SnapMessage>>,
     codeagent_observer: Option<CodeAgentObserver>,
@@ -709,9 +641,9 @@ fn attach_main_exe(
             .unwrap_or("截图服务心跳失败")
             .to_owned());
     }
-    if !shared_snap_protocol(&ping_response) {
+    if !jchtools_foundation::app_identity::background_supports(&ping_response) {
         return Err(
-            "当前截图服务不支持共享 Xberg，请退出旧服务并更新截图组件；未启动第二个引擎".into(),
+            "当前后台协议不兼容，请退出旧版或完成安装维护；未启动第二个引擎".into(),
         );
     }
     let path = main_exe().map_err(|error| format!("无法定位主程序：{error}"))?;
@@ -728,10 +660,6 @@ fn attach_main_exe(
     Ok(ping_response)
 }
 
-fn shared_snap_protocol(response: &serde_json::Value) -> bool {
-    response["shared_xberg_protocol"] == 2 && response["background_service_protocol"] == 1
-}
-
 fn validate_snap_capabilities(
     output: &jchtools_file_core::process::CapturedOutput,
     request_id: impl std::fmt::Display,
@@ -739,28 +667,74 @@ fn validate_snap_capabilities(
     let capabilities: serde_json::Value =
         serde_json::from_slice(&output.stdout).unwrap_or_default();
     tracing::info!(component = "snap_supervisor", event = "snap_capabilities_completed", operation_id = %request_id, request_id = %request_id, attempt = 1, exit_code = ?output.status.code(), stdout_bytes = output.stdout.len(), stdout_truncated = output.stdout_truncated, shared_xberg_protocol = ?capabilities["shared_xberg_protocol"].as_u64(), background_service_protocol = ?capabilities["background_service_protocol"].as_u64(), "截图服务能力检查完成");
-    if !output.status.success() || output.stdout_truncated || !shared_snap_protocol(&capabilities) {
+    if !output.status.success()
+        || output.stdout_truncated
+        || !jchtools_foundation::app_identity::background_supports(&capabilities)
+    {
         tracing::error!(component = "snap_supervisor", event = "snap_capabilities_rejected", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "validation", "截图服务能力不兼容");
         return Err(
-            "截图工作进程尚未支持共享 Xberg，需更新可选组件发布物；不会启动旧版独占引擎".into(),
+            "随包后台协议不兼容，请修复安装；不会启动旧版独占引擎".into(),
         );
     }
     Ok(())
 }
 
+#[cfg(windows)]
+fn activate_background() -> Result<(), String> {
+    use jchtools_foundation::{app_exit::ControlEndpoint, background_runtime};
+    update::start_snap_background(|| {
+        jchtools_xberg::xberg_runtime::background_allowed()?;
+        activate_background_with(
+            || ControlEndpoint::Background.request_if_present(
+                background_runtime::ACTIVATE_REQUEST, Duration::from_secs(3),
+            ),
+            || snap_ocr::snap_service_probe(&serde_json::json!({"command":"ping"})).map(|peer| peer.is_some()),
+            || launch_snap_worker(
+                jchtools_xberg::xberg_runtime::background_allowed,
+                snap_ocr_assets::worker_install_path,
+                jchtools_file_core::process::run_with_timeout,
+                std::env::current_exe,
+                |command| command.spawn(),
+            ).map(drop),
+            || ControlEndpoint::Background.activate(background_runtime::ACTIVATE_REQUEST).map(drop),
+        )
+    })
+}
+
+#[cfg(any(windows, test))]
+fn activate_background_with(
+    existing: impl FnOnce() -> Result<Option<String>, String>,
+    existing_screenshot: impl FnOnce() -> Result<bool, String>,
+    launch: impl FnOnce() -> Result<(), String>,
+    activate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if existing()?.is_some() {
+        return Ok(());
+    }
+    if existing_screenshot()? {
+        return Err("现有后台尚未确认支持统一控制，请退出旧版或完成安装维护".into());
+    }
+    launch()?;
+    activate()
+}
+
 fn snap_supervisor_ensure() -> Result<serde_json::Value, String> {
-    ensure_snap_connection(snap_pipe_request, snap_attach_main_exe, launch_snap_service)
+    ensure_snap_connection(
+        snap_ocr::snap_service_probe,
+        snap_attach_main_exe,
+        launch_snap_service,
+    )
 }
 
 fn ensure_snap_connection(
-    request: impl FnOnce(&serde_json::Value) -> Result<serde_json::Value, String>,
+    request: impl FnOnce(&serde_json::Value) -> Result<Option<serde_json::Value>, String>,
     attach: impl FnOnce(serde_json::Value) -> Result<serde_json::Value, String>,
     launch: impl FnOnce(&serde_json::Value) -> Result<serde_json::Value, String>,
 ) -> Result<serde_json::Value, String> {
     let ping = serde_json::json!({"command": "ping"});
-    match request(&ping) {
-        Ok(response) => attach(response),
-        Err(_) => launch(&ping),
+    match request(&ping)? {
+        Some(response) => attach(response),
+        None => launch(&ping),
     }
 }
 
@@ -813,7 +787,7 @@ fn launch_snap_worker<C: SpawnedSnap>(
     let output = probe(&mut command, Duration::from_secs(10))
     .map_err(|error| {
         tracing::error!(component = "snap_supervisor", event = "snap_capabilities_failed", operation_id = %request_id, request_id = %request_id, attempt = 1, stage = "execute", "截图服务能力检查失败");
-        format!("截图工作进程能力检查失败：{error}")
+        format!("工具箱后台能力检查失败：{error}")
     })?;
     validate_snap_capabilities(&output, &request_id)?;
     // 能力探测期间可能收到托盘退出或升级请求。
@@ -893,32 +867,32 @@ fn wait_for_snap_service(
     Err("截图服务启动后未响应；请检查托盘及服务状态，再点击重连".into())
 }
 
-fn snap_idle_command(
-    connected: bool,
-    foreground: impl FnOnce() -> (u32, bool),
-    allowed: impl FnOnce() -> Result<(), String>,
-) -> Option<SnapCommand> {
-    if connected {
-        let (pid, busy) = foreground();
-        Some(SnapCommand::Request(serde_json::json!({
-            "command": "get-state",
-            "gui_pid": pid,
-            "gui_busy": busy,
-        })))
-    } else {
-        // 图片复制不依赖 OCR/Xberg 就绪，但仍遵守托盘退出 marker，不另起共享引擎。
-        allowed().is_ok().then_some(SnapCommand::Ensure)
-    }
+fn snap_idle_command(connected: bool) -> Option<SnapCommand> {
+    // 失联不是新启动授权。显式重开或工具重连才会再次发出 Ensure。
+    connected.then(|| SnapCommand::Request(serde_json::json!({"command": "get-state"})))
 }
 
 fn run_snap_command(
     command: SnapCommand,
     ensure: impl FnOnce() -> Result<serde_json::Value, String>,
-    request: impl FnOnce(&serde_json::Value) -> Result<serde_json::Value, String>,
+    mut request: impl FnMut(&serde_json::Value) -> Result<serde_json::Value, String>,
     allowed: impl FnOnce() -> Result<(), String>,
 ) -> (Result<serde_json::Value, String>, bool) {
     let (mut result, requested) = match command {
         SnapCommand::Ensure => (ensure(), true),
+        #[cfg(windows)]
+        SnapCommand::Observe(activation) => {
+            let result = activation.and_then(|()| {
+                let ping = serde_json::json!({"command": "ping"});
+                wait_for_snap_service(
+                    std::thread::sleep,
+                    || request(&ping),
+                    snap_attach_main_exe,
+                    || Ok(None),
+                )
+            });
+            (result, false)
+        }
         SnapCommand::Request(command) => (request(&command), command["command"] != "get-state"),
     };
     if result.is_err() {
@@ -930,14 +904,17 @@ fn run_snap_command(
 }
 
 fn ensure_snap_supervisor(state: &Rc<RefCell<State>>) {
-    ensure_snap_receiver(state, |receiver, output, foreground_busy| {
+    prepare_snap_supervisor(state);
+    snap_send_command(state, SnapCommand::Ensure);
+}
+
+fn prepare_snap_supervisor(state: &Rc<RefCell<State>>) {
+    prepare_snap_receiver(state, |receiver, output| {
         #[cfg(feature = "perf-tracing")]
         let parent = Some(tracing::Span::current());
         std::thread::spawn(move || {
             supervise_snap(
                 |timeout| receiver.recv_timeout(timeout),
-                || (std::process::id(), foreground_busy.load(Ordering::Acquire)),
-                jchtools_xberg::xberg_runtime::background_allowed,
                 |command| {
                     run_snap_command(
                         command,
@@ -960,24 +937,20 @@ fn ensure_snap_supervisor(state: &Rc<RefCell<State>>) {
     });
 }
 
-fn ensure_snap_receiver(
+fn prepare_snap_receiver(
     state: &Rc<RefCell<State>>,
-    start: impl FnOnce(mpsc::Receiver<SnapCommand>, mpsc::Sender<SnapMessage>, Arc<AtomicBool>),
+    start: impl FnOnce(mpsc::Receiver<SnapCommand>, mpsc::Sender<SnapMessage>),
 ) {
     if state.borrow().snap_commands.is_none() {
         let (sender, receiver) = mpsc::channel();
         let output = state.borrow().snap_sender.clone();
-        let foreground_busy = state.borrow().snap_foreground_busy.clone();
-        start(receiver, output, foreground_busy);
+        start(receiver, output);
         state.borrow_mut().snap_commands = Some(sender);
     }
-    snap_send_command(state, SnapCommand::Ensure);
 }
 
 fn supervise_snap(
     mut recv: impl FnMut(Duration) -> Result<SnapCommand, mpsc::RecvTimeoutError>,
-    foreground: impl Fn() -> (u32, bool),
-    allowed: impl Fn() -> Result<(), String>,
     mut check: impl FnMut(SnapCommand) -> (Result<serde_json::Value, String>, bool),
     mut publish: impl FnMut(SnapMessage) -> bool,
     #[cfg(feature = "perf-tracing")] mut parent: Option<tracing::Span>,
@@ -988,7 +961,7 @@ fn supervise_snap(
         let command = match recv(Duration::from_millis(500)) {
             Ok(command) => command,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let Some(command) = snap_idle_command(connected, &foreground, &allowed) else {
+                let Some(command) = snap_idle_command(connected) else {
                     continue;
                 };
                 command
@@ -1210,31 +1183,21 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_reconnects_after_failed_heartbeat_only_when_background_is_allowed() {
+    fn supervisor_reports_lost_host_without_restarting_until_explicit_activation() {
         use mpsc::RecvTimeoutError::{Disconnected, Timeout};
         let mut commands = [
             Ok(SnapCommand::Ensure),
             Err(Timeout),
             Err(Timeout),
             Err(Timeout),
+            Ok(SnapCommand::Ensure),
             Err(Disconnected),
         ]
         .into_iter();
-        let background_checks = Cell::new(0);
         let connections = Cell::new(0);
         let mut outcomes = Vec::new();
         supervise_snap(
             |_| commands.next().expect("通道关闭必须结束循环"),
-            || (4, true),
-            || {
-                let attempt = background_checks.get();
-                background_checks.set(attempt + 1);
-                if attempt == 0 {
-                    Err("托盘正在退出".into())
-                } else {
-                    Ok(())
-                }
-            },
             |command| {
                 run_snap_command(
                     command,
@@ -1246,7 +1209,7 @@ mod tests {
                     |request| {
                         assert_eq!(
                             request,
-                            &json!({"command":"get-state","gui_pid":4,"gui_busy":true})
+                            &json!({"command":"get-state"})
                         );
                         Err("管道断开".into())
                     },
@@ -1271,7 +1234,7 @@ mod tests {
                 (Ok(json!({"ok":true, "connection":2})), true),
             ]
         );
-        assert_eq!(background_checks.get(), 2);
+        assert_eq!(connections.get(), 2);
     }
 
     #[test]
@@ -1279,8 +1242,6 @@ mod tests {
         let mut commands = [Ok(SnapCommand::Ensure)].into_iter();
         supervise_snap(
             |_| commands.next().expect("窗口不再收结果后不能重连"),
-            || panic!("尚未有心跳"),
-            || panic!("这是显式连接请求"),
             |_| (Err("服务启动失败".into()), true),
             |message| {
                 assert!(
@@ -1294,13 +1255,32 @@ mod tests {
     }
 
     #[test]
+    fn explicit_normal_background_activation_only_launches_when_both_endpoints_are_absent() {
+        let no_probe = || panic!("已有共享控制响应，无需查看旧端点");
+        let no_launch = || panic!("未证实后台缺席，不能另启");
+        assert!(activate_background_with(|| Ok(Some(String::new())), no_probe, no_launch, no_launch).is_ok());
+        assert_eq!(activate_background_with(|| Err("旧后台或连接忙".into()), no_probe, no_launch, no_launch), Err("旧后台或连接忙".into()));
+        assert!(activate_background_with(|| Ok(None), || Ok(true), no_launch, no_launch)
+            .unwrap_err().contains("现有后台"));
+        let steps = RefCell::new(Vec::new());
+        assert!(activate_background_with(
+            || Ok(None), || Ok(false),
+            || { steps.borrow_mut().push("启动"); Ok(()) },
+            || { steps.borrow_mut().push("激活"); Ok(()) },
+        ).is_ok());
+        assert_eq!(steps.into_inner(), ["启动", "激活"]);
+    }
+
+    #[test]
     fn repeated_foreground_ensure_reconnects_without_starting_a_second_supervisor() {
         let state = Rc::new(RefCell::new(run::initial_state()));
         let commands = RefCell::new(None);
-        ensure_snap_receiver(&state, |receiver, _, _| {
+        prepare_snap_receiver(&state, |receiver, _| {
             *commands.borrow_mut() = Some(receiver)
         });
-        ensure_snap_receiver(&state, |_, _, _| panic!("不能为同一窗口创建第二个后台监督"));
+        prepare_snap_receiver(&state, |_, _| panic!("不能为同一窗口创建第二个后台监督"));
+        ensure_snap_supervisor(&state);
+        ensure_snap_supervisor(&state);
         snap_send_command(&state, SnapCommand::Request(json!({"command":"capture"})));
         let commands = commands.into_inner().unwrap();
         assert!(matches!(commands.try_recv(), Ok(SnapCommand::Ensure)));
@@ -1343,7 +1323,7 @@ mod tests {
     fn valid_capabilities() -> jchtools_file_core::process::CapturedOutput {
         jchtools_file_core::process::CapturedOutput {
             status: exit_status(0),
-            stdout: br#"{"shared_xberg_protocol":2,"background_service_protocol":1}"#.to_vec(),
+            stdout: br#"{"shared_xberg_protocol":3,"background_service_protocol":2}"#.to_vec(),
             stderr: Vec::new(),
             stdout_truncated: false,
             stderr_truncated: false,
@@ -1362,7 +1342,7 @@ mod tests {
             main,
             |_| -> std::io::Result<WorkerPid> { panic!("能力未通过不能启动") },
         );
-        assert!(matches!(bad_probe, Err(error) if error == "截图工作进程能力检查失败：进程超时"));
+        assert!(matches!(bad_probe, Err(error) if error == "工具箱后台能力检查失败：进程超时"));
         let bad_path = launch_snap_worker(
             || Ok(()),
             located,
@@ -1636,11 +1616,11 @@ mod tests {
     fn a_responding_snap_worker_is_not_replaced_after_failed_attachment() {
         let result = ensure_snap_connection(
             |request| {
-                // 旧服务仍能应答心跳，只是没有共享运行时能力。
+                // 旧服务即使支持共享 Xberg，也不满足新宿主控制协议。
                 match request["command"].as_str() {
-                    Some("ping") => Ok(
-                        json!({"ok":true,"shared_xberg_protocol":1,"background_service_protocol":1}),
-                    ),
+                    Some("ping") => Ok(Some(
+                        json!({"ok":true,"shared_xberg_protocol":3,"background_service_protocol":1}),
+                    )),
                     _ => Err("老版本未识别该命令".into()),
                 }
             },
@@ -1656,7 +1636,14 @@ mod tests {
         assert!(result.unwrap_err().contains("未启动第二个引擎"));
 
         let result = ensure_snap_connection(
-            |_| Err("管道不存在".into()),
+            |_| Err("无法确认管道对端归属".into()),
+            |_| panic!("禁止向不明宿主发命令"),
+            |_| panic!("无法确认时不能另起后台"),
+        );
+        assert_eq!(result.unwrap_err(), "无法确认管道对端归属");
+
+        let result = ensure_snap_connection(
+            |_| Ok(None),
             |_| panic!("尚无可连接的工作进程"),
             |_| Err("退出中".into()),
         );
@@ -1665,7 +1652,7 @@ mod tests {
 
     #[test]
     fn snap_attachment_only_succeeds_after_worker_accepts_the_main_executable() {
-        let ping = json!({"ok":true,"shared_xberg_protocol":2,"background_service_protocol":1,"ready":false});
+        let ping = json!({"ok":true,"shared_xberg_protocol":3,"background_service_protocol":2,"ready":false});
         let main_path = PathBuf::from("test dir").join("JchTools.exe");
         let attached = attach_main_exe(
             ping.clone(),
@@ -1716,17 +1703,23 @@ mod tests {
     #[test]
     fn refuses_invalid_truncated_or_failed_worker_capability_probes() {
         use jchtools_file_core::process::CapturedOutput;
-        let valid = r#"{"shared_xberg_protocol":2,"background_service_protocol":1}"#;
+        let valid = r#"{"shared_xberg_protocol":3,"background_service_protocol":2}"#;
         for (code, truncated, stdout, compatible) in [
             (0, false, valid, true),
             (1, false, valid, false),
             (0, true, valid, false),
             (0, false, "{", false),
-            (0, false, r#"{"shared_xberg_protocol":2}"#, false),
+            (0, false, r#"{"shared_xberg_protocol":3}"#, false),
             (
                 0,
                 false,
-                r#"{"shared_xberg_protocol":1,"background_service_protocol":1}"#,
+                r#"{"shared_xberg_protocol":2,"background_service_protocol":2}"#,
+                false,
+            ),
+            (
+                0,
+                false,
+                r#"{"shared_xberg_protocol":3,"background_service_protocol":1}"#,
                 false,
             ),
         ] {
@@ -1798,16 +1791,15 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_heartbeat_reports_busy_and_preserves_exit_gate_on_failed_requests() {
-        let command =
-            snap_idle_command(true, || (12, true), || panic!("常驻连接只发送心跳")).unwrap();
+    fn supervisor_heartbeat_is_read_only_and_preserves_exit_gate_on_failed_requests() {
+        let command = snap_idle_command(true).unwrap();
         let (response, requested) = run_snap_command(
             command,
             || panic!("不能为心跳拉起新进程"),
             |request| {
                 assert_eq!(
                     request,
-                    &json!({"command":"get-state","gui_pid":12,"gui_busy":true})
+                    &json!({"command":"get-state"})
                 );
                 Err("连接断开".into())
             },
@@ -1815,14 +1807,9 @@ mod tests {
         );
         assert!(!requested);
         assert_eq!(response.unwrap_err(), "托盘请求退出");
-        assert!(snap_idle_command(
-            false,
-            || panic!("未连接不能发心跳"),
-            || Err("退出中".into())
-        )
-        .is_none());
+        assert!(snap_idle_command(false).is_none());
 
-        let command = snap_idle_command(false, || panic!("未连接不能发心跳"), || Ok(())).unwrap();
+        let command = SnapCommand::Ensure;
         let (response, requested) = run_snap_command(
             command,
             || Ok(json!({"ok":true})),

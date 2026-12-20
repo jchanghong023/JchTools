@@ -1,10 +1,11 @@
 //! GUI 运行入口的装配主体：initial_state 与 run_gui（自 gui.rs 拆分）。
+use jchtools_foundation::tool_catalog::tools;
 use super::{
-    apply_theme, center_window, control, markdown_assets, mpsc, registry, reset_tool_list,
+    apply_theme, center_window, control, mpsc, reset_tool_list,
     settings, sync_ready_after_directory, system_dark, wire_codeagent, wire_markdown_converter,
     wire_md_git, wire_scheduled_tasks, wire_settings, wire_snap_ocr, wire_sync,
     wire_system_pressure, wire_task_lifecycle, AppWindow, Arc, Cell, ComponentHandle, Config,
-    ConvertCounts, Duration, Event, EventSender, HashMap, IdleDirectoryQueue, Instant, PathBuf,
+    ConvertCounts, Duration, Event, EventSender, HashMap, IdleDirectoryQueue, Instant, PageKey, PathBuf,
     PlanLoadSync, Rc, RefCell, Result, RuntimeMode, State, Tool, UiPump, VecDeque,
     EVENT_LOOP_DRAIN,
 };
@@ -111,9 +112,11 @@ fn parse_activation(
 fn wire_activation(
     ui: &AppWindow,
     listener: jchtools_foundation::app_exit::ControlListener,
+    background: &ForegroundBackground,
 ) -> Result<(), String> {
     use slint::winit_030::WinitWindowAccessor;
     let weak = ui.as_weak();
+    let background = background.clone();
     listener.start(move |message| {
         receive_activation(
             &message,
@@ -121,11 +124,13 @@ fn wire_activation(
             jchtools_foundation::app_exit::exiting,
             jchtools_assets::app_update::verify_activation,
             |activation| {
+                let background = background.clone();
                 weak.upgrade_in_event_loop(move |ui| {
+                    let destination_activates_background = activation.entry != Entry::About;
                     apply_activation(
                         activation,
                         super::exit_stopping(),
-                        |destination| navigate(&ui, destination),
+                        |page| ui.invoke_navigation(page),
                         || ui.window().is_visible(),
                         || ui.show(),
                         || {
@@ -137,6 +142,9 @@ fn wire_activation(
                         },
                         |version| ui.invoke_update_install(version.into()),
                     );
+                    if destination_activates_background && !super::exit_stopping() {
+                        background.normal_open();
+                    }
                 })
                 .is_ok()
             },
@@ -167,7 +175,7 @@ fn receive_activation(
 fn apply_activation<E: std::fmt::Display>(
     activation: Activation,
     stopping: bool,
-    navigate: impl FnOnce(Destination),
+    navigate: impl FnOnce(PageKey),
     visible: impl FnOnce() -> bool,
     show: impl FnOnce() -> Result<(), E>,
     focus: impl FnOnce(),
@@ -177,7 +185,7 @@ fn apply_activation<E: std::fmt::Display>(
         return;
     }
     if activation.entry != Entry::Extract {
-        navigate(activation.entry.destination());
+        navigate(activation.entry.page());
     }
     if !visible() {
         if let Err(error) = show() {
@@ -188,19 +196,6 @@ fn apply_activation<E: std::fmt::Display>(
     focus();
     if let Some(version) = activation.update.filter(|version| !version.is_empty()) {
         install(version);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Destination {
-    Page(i32),
-    Tool(&'static str),
-}
-
-fn navigate(ui: &AppWindow, destination: Destination) {
-    match destination {
-        Destination::Page(index) => ui.invoke_navigation(index),
-        Destination::Tool(id) => ui.invoke_select_tool(id.into()),
     }
 }
 
@@ -236,22 +231,22 @@ impl Entry {
         entry
     }
 
-    fn destination(self) -> Destination {
+    fn page(self) -> PageKey {
         match self {
-            Self::Settings => Destination::Page(7),
-            Self::About => Destination::Page(1),
-            Self::Extract => Destination::Tool("recursive-extract"),
-            Self::Snap => Destination::Tool("snap-ocr"),
+            Self::Settings => PageKey::Settings,
+            Self::About => PageKey::About,
+            Self::Extract => PageKey::Extract,
+            Self::Snap => PageKey::SnapOcr,
         }
     }
 
     fn open(self, ui: &AppWindow, state: &RefCell<State>) {
-        let destination = self.destination();
-        if matches!(destination, Destination::Page(_)) {
+        let page = self.page();
+        if matches!(page, PageKey::Settings | PageKey::About) {
             reset_tool_list(ui);
             apply_theme(ui, &state.borrow());
         }
-        navigate(ui, destination);
+        ui.invoke_navigation(page);
     }
 }
 
@@ -261,7 +256,7 @@ fn show_startup_page(
     update_activation: Option<&str>,
     args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Entry {
-    ui.set_tool_count(i32::try_from(registry::tools().len()).unwrap_or(i32::MAX));
+    ui.set_tool_count(i32::try_from(tools().len()).unwrap_or(i32::MAX));
     let entry = startup_entry(update_activation, args);
     entry.open(ui, state);
     entry
@@ -494,7 +489,6 @@ pub(super) fn initial_state() -> State {
         snap_init_cancel: None,
         snap_generation: 0,
         snap_commands: None,
-        snap_foreground_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         snap_sender,
         snap_receiver: RefCell::new(snap_receiver),
         codeagent_observer: None,
@@ -800,7 +794,7 @@ pub(super) fn run_gui(
 ) -> Result<()> {
     let (ui, theme_root, state) = initialize_session(
         || AppWindow::new().map_err(anyhow::Error::from),
-        super::xberg_settings::state_dir,
+        jchtools_foundation::app_paths::state_dir,
         #[cfg(feature = "perf-tracing")]
         startup,
     )?;
@@ -849,6 +843,10 @@ pub(super) fn run_gui(
     let weak = ui.as_weak();
     #[cfg(windows)]
     let exit_meeting = Rc::clone(&meeting);
+    #[cfg(windows)]
+    let background = ForegroundBackground::new(&state);
+    #[cfg(windows)]
+    let first_frame_background = background.clone();
     observe_first_frame(
         &ui,
         Rc::downgrade(&services.clipboard),
@@ -870,6 +868,8 @@ pub(super) fn run_gui(
             ) else {
                 return;
             };
+            #[cfg(windows)]
+            let resume = first_frame_background.first_frame(resume);
             services.start(
                 FirstFrameContext {
                     ui: &ui,
@@ -878,7 +878,10 @@ pub(super) fn run_gui(
                     resume,
                 },
                 || super::cross_clipboard::wire(&ui, theme_root),
-                || super::ensure_snap_supervisor(&state),
+                || {
+                    #[cfg(not(windows))]
+                    super::ensure_snap_supervisor(&state);
+                },
                 |_services| {
                     (
                         wire_scheduled_tasks(&ui),
@@ -900,11 +903,12 @@ pub(super) fn run_gui(
                     )
                 },
                 |clipboard| {
-                    dispatch_center_check(jchtools_codeagent::sharing::start_center_if_local);
                     super::update::wire(&ui, &state, Rc::downgrade(clipboard));
                 },
                 |request| {
                     let output = out.clone();
+                    #[cfg(windows)]
+                    let background = first_frame_background.clone();
                     spawn_startup_settings_load(
                         request,
                         #[cfg(windows)]
@@ -912,8 +916,17 @@ pub(super) fn run_gui(
                             let _ = slint::quit_event_loop();
                         }),
                         jchtools_xberg::xberg_runtime::resume_background,
-                        |cancel, progress| {
-                            markdown_assets::migrate_bundled_runtime(cancel, progress).map(drop)
+                        move |cancel, progress| {
+                            let migrated = super::xberg_settings::initialize().and_then(|()| {
+                                jchtools_assets::runtime_assets::migrate_bundled_runtime(cancel, progress).map(drop)
+                            });
+                            #[cfg(windows)]
+                            if background.finish_migration()
+                                && !cancel.load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                report_background_activation(&background.snap);
+                            }
+                            migrated
                         },
                         settings::startup_payload,
                         move |event| output.send(event).is_ok(),
@@ -927,7 +940,7 @@ pub(super) fn run_gui(
         || {
             #[cfg(windows)]
             if let Some(listener) = activation {
-                wire_activation(&ui, listener).map_err(anyhow::Error::msg)?;
+                wire_activation(&ui, listener, &background).map_err(anyhow::Error::msg)?;
             }
             Ok(())
         },
@@ -1007,18 +1020,97 @@ fn drive_event_loop(
     loop_result
 }
 
-fn dispatch_center_check(check: impl FnOnce() + Send + 'static) {
-    if let Err(error) = std::thread::Builder::new()
-        .name("codeagent-startup".into())
-        .spawn(check)
-    {
-        tracing::warn!(%error, "无法启动中心地址检查线程");
+#[cfg(windows)]
+#[derive(Clone)]
+struct ForegroundBackground {
+    frame: Arc<std::sync::atomic::AtomicU8>,
+    snap: mpsc::Sender<super::SnapCommand>,
+}
+
+#[cfg(windows)]
+impl ForegroundBackground {
+    const FIRST_FRAME_PENDING: u8 = 0;
+    const NORMAL_OPEN_PENDING: u8 = 1;
+    const MIGRATION_DONE: u8 = 2;
+
+    fn new(state: &Rc<RefCell<State>>) -> Self {
+        use super::SnapCommand;
+        super::prepare_snap_supervisor(state);
+        let Some(snap): Option<mpsc::Sender<SnapCommand>> = state.borrow().snap_commands.clone() else {
+            unreachable!("截图观察通道已创建");
+        };
+        Self { frame: Arc::new(std::sync::atomic::AtomicU8::new(Self::FIRST_FRAME_PENDING)), snap }
     }
+
+    fn first_frame(&self, normal: bool) -> bool {
+        if normal {
+            let _ = self.ready_for_normal_open();
+        }
+        self.frame.load(std::sync::atomic::Ordering::Acquire) == Self::NORMAL_OPEN_PENDING
+    }
+
+    fn finish_migration(&self) -> bool {
+        self.frame.swap(Self::MIGRATION_DONE, std::sync::atomic::Ordering::AcqRel)
+            == Self::NORMAL_OPEN_PENDING
+    }
+
+    fn ready_for_normal_open(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.frame.compare_exchange(
+            Self::FIRST_FRAME_PENDING,
+            Self::NORMAL_OPEN_PENDING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) == Err(Self::MIGRATION_DONE)
+    }
+
+    fn normal_open(&self) {
+        if !self.ready_for_normal_open() {
+            return;
+        }
+        let snap = self.snap.clone();
+        if let Err(error) = std::thread::Builder::new().name("background-activation".into())
+            .spawn(move || report_background_activation(&snap))
+        {
+            tracing::warn!(%error, "无法向统一后台提交前台激活");
+        }
+    }
+}
+
+#[cfg(windows)]
+fn report_background_activation(snap: &mpsc::Sender<super::SnapCommand>) {
+    let result = super::activate_background().inspect_err(|error| {
+        tracing::warn!(reason = %jchtools_foundation::logging::safe_error(error), "正常前台激活未完成");
+    });
+    let _ = snap.send(super::SnapCommand::Observe(result));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn forwarded_normal_open_waits_for_the_first_frame_even_on_an_about_start() {
+        let (snap, _receiver) = mpsc::channel();
+        let background = ForegroundBackground {
+            frame: Arc::new(std::sync::atomic::AtomicU8::new(ForegroundBackground::FIRST_FRAME_PENDING)),
+            snap,
+        };
+        assert!(!background.ready_for_normal_open());
+        assert!(!background.ready_for_normal_open());
+        assert!(background.first_frame(false));
+        assert!(!background.ready_for_normal_open());
+        assert!(background.finish_migration());
+        assert!(background.ready_for_normal_open());
+
+        let about = ForegroundBackground {
+            frame: Arc::new(std::sync::atomic::AtomicU8::new(ForegroundBackground::FIRST_FRAME_PENDING)),
+            snap: background.snap,
+        };
+        assert!(!about.first_frame(false));
+        assert!(!about.finish_migration());
+    }
 
     #[test]
     fn failed_native_window_creation_never_loads_account_settings_and_new_sessions_start_pending() {
@@ -1085,36 +1177,35 @@ mod tests {
         );
         let args = || [std::ffi::OsString::from("--snap-ocr-settings")].into_iter();
         show_startup_page(&ui, &state, None, std::iter::empty());
-        assert_eq!(ui.get_active_tool_id().as_str(), "recursive-extract");
+        assert_eq!(ui.get_active_page(), PageKey::Extract);
         assert!(ui.get_status().contains("需要解压的目录"));
         ui.invoke_search_tools("不存在的工具关键字".into());
         assert_eq!(ui.get_tools().row_count(), 0);
         ui.set_tool_search("用户留下的搜索词".into());
-        ui.set_active_tool_id("directory-organizer".into());
+        ui.set_active_page(PageKey::Organizer);
         ui.set_error_text("旧工具的错误".into());
 
         assert_eq!(
             show_startup_page(&ui, &state, Some("3.4"), args()),
             Entry::About
         );
-        assert_eq!(ui.get_screen(), 1, "已验证的更新通知优先于工具参数");
-        assert!(ui.get_active_tool_id().is_empty() && ui.get_tool_search().is_empty());
+        assert_eq!(ui.get_active_page(), PageKey::About, "已验证的更新通知优先于工具参数");
+        assert!(ui.get_tool_search().is_empty());
         assert!(ui.get_error_text().is_empty());
         assert!(ui
             .get_tools()
             .iter()
-            .any(|row| row.id.as_str() == "snap-ocr"));
+            .any(|row| row.page == PageKey::SnapOcr));
         assert_eq!(ui.get_theme(), 2);
 
         assert_eq!(show_startup_page(&ui, &state, None, args()), Entry::Snap);
-        assert_eq!(ui.get_active_tool_id().as_str(), "snap-ocr");
+        assert_eq!(ui.get_active_page(), PageKey::SnapOcr);
         assert!(ui.get_status().contains("配置热键"));
         assert!(!ui.get_snap_initializing() && state.borrow().snap_commands.is_none());
         assert!(state.borrow().asset_checks.restoring());
 
         show_startup_page(&ui, &state, None, ["--settings".into()].into_iter());
-        assert_eq!(ui.get_screen(), 7);
-        assert!(ui.get_active_tool_id().is_empty());
+        assert_eq!(ui.get_active_page(), PageKey::Settings);
         assert!(
             !ui.get_settings_loaded(),
             "设置快照尚未返回，不得展示已加载"
@@ -1125,7 +1216,7 @@ mod tests {
     fn first_frame_keeps_live_services_and_settings_cancellation_in_the_same_session() {
         use std::sync::atomic::Ordering;
         let ui = super::super::model_fixture::model();
-        ui.set_screen(1);
+        ui.set_active_page(PageKey::About);
         let state = Rc::new(RefCell::new(State {
             asset_checks: settings::AssetChecks::startup_pending(),
             ..initial_state()
@@ -1521,21 +1612,19 @@ mod tests {
             Err("测试没有用户目录".into()),
             |_, _| panic!("唤起通知不打开目录选择器"),
         );
-        ui.set_screen(2);
-        ui.set_active_tool_id("recursive-extract".into());
+        ui.set_active_page(PageKey::Extract);
         let visible = Cell::new(false);
         let focused = Cell::new(false);
         apply_activation(
             activation(),
             false,
-            |destination| navigate(&ui, destination),
+            |page| ui.invoke_navigation(page),
             || visible.get(),
             || Err("窗口无法显示"),
             || panic!("不能激活不可见窗口"),
             |_| panic!("不可见时不能开始安装"),
         );
-        assert_eq!(ui.get_screen(), 1);
-        assert!(ui.get_active_tool_id().is_empty());
+        assert_eq!(ui.get_active_page(), PageKey::About);
         assert!(!visible.get());
         apply_activation(
             activation(),
@@ -1550,7 +1639,7 @@ mod tests {
         apply_activation(
             activation(),
             false,
-            |destination| navigate(&ui, destination),
+            |page| ui.invoke_navigation(page),
             || visible.get(),
             || {
                 visible.set(true);
@@ -1562,7 +1651,7 @@ mod tests {
             },
             |version| {
                 assert!(visible.get() && focused.get());
-                assert_eq!(ui.get_screen(), 1);
+                assert_eq!(ui.get_active_page(), PageKey::About);
                 *installed.borrow_mut() = Some(version);
             },
         );
@@ -1577,7 +1666,7 @@ mod tests {
             || true,
             || -> Result<(), &str> { panic!("已经可见") },
             || {
-                assert_eq!(ui.get_screen(), 1);
+                assert_eq!(ui.get_active_page(), PageKey::About);
             },
             |_| panic!("普通唤起不能安装"),
         );
@@ -1624,7 +1713,7 @@ mod tests {
             Err("测试没有用户目录".into()),
             |_, _| panic!("唤起通知不打开目录选择器"),
         );
-        ui.set_screen(1);
+        ui.set_active_page(PageKey::About);
         let result = receive_activation(
             "snap",
             || false,
@@ -1634,7 +1723,7 @@ mod tests {
                 apply_activation(
                     request,
                     false,
-                    |destination| navigate(&ui, destination),
+                    |page| ui.invoke_navigation(page),
                     || true,
                     || -> Result<(), &str> { panic!("窗口已经可见") },
                     || {},
@@ -1644,7 +1733,7 @@ mod tests {
             },
         );
         assert_eq!(result, Ok(String::new()));
-        assert_eq!(ui.get_active_tool_id().as_str(), "snap-ocr");
+        assert_eq!(ui.get_active_page(), PageKey::SnapOcr);
         assert!(
             state.borrow().snap_commands.is_none(),
             "仍在恢复时不能启动截图后台"

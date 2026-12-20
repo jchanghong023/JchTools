@@ -1,5 +1,5 @@
 //! 界面事件泵的 MD 与转 Markdown 事件：MdNeedsConfirm 冲突确认（M-07/M-11/U-09）、MdDone 终态与 CONVERTER_DONE/FAIL 子协议收尾（T-22/S1-03）（自 ui_pump_events.rs 拆分）。
-use super::{log_panel_text, push_event_log, ui_pump::PumpView, RuntimeMode, UiPump};
+use super::{log_panel_text, push_event_log, ui_pump::PumpView, PageKey, RuntimeMode, UiPump};
 
 impl UiPump {
     /// Event::MdNeedsConfirm 的处理：输出/分片冲突转确认框（kind=4）；挂起操作保存在
@@ -80,7 +80,7 @@ impl UiPump {
             ui.set_convert_log_text(log_panel_text(&self.state.borrow().convert_logs).into());
             // 收尾日志直接上屏（S1-03 的例外路径），并清掉脏标记。
             self.convert_log_dirty.set(false);
-            if ui.get_screen() == 5 {
+            if ui.get_active_page() == PageKey::MarkdownConverter {
                 ui.set_status(
                     if stopped && failed != "0" {
                         "转 Markdown 已停止，但存在转换失败，详情见进度与日志"
@@ -121,7 +121,7 @@ impl UiPump {
             ui.set_convert_metrics(format!("转换失败 · 总耗时 {total_elapsed:.1}s").into());
             ui.set_convert_status("转换失败，请查看日志".into());
             ui.set_error_text(error.into());
-            if ui.get_screen() == 5 {
+            if ui.get_active_page() == PageKey::MarkdownConverter {
                 ui.set_status("转 Markdown 失败，详情见进度与日志".into());
             }
             ui.set_convert_log_text(log_panel_text(&self.state.borrow().convert_logs).into());

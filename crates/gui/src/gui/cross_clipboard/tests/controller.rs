@@ -4,7 +4,7 @@ use slint::Model;
 #[test]
 fn unavailable_tray_leaves_draft_recoverable_and_exit_cancels_deferred_drop() {
     let ui = crate::gui::model_fixture::model();
-    ui.set_screen(12);
+    ui.set_active_page(PageKey::CrossClipboard);
     let controller =
         ClipboardController::new(&ui, Err("配置目录不可用".into()), SlintRuntime::new(&ui));
     let clip = ui.clip();
@@ -200,7 +200,6 @@ fn controller(
     #[cfg(windows)]
     {
         let mut io = runtime.io.lock().unwrap();
-        io.attach.push_back(Ok("已装配".into()));
         io.endpoint.push_back((
             "clipboard:status",
             Ok(serde_json::to_string(&ReceiveStatus::default()).unwrap()),
@@ -363,7 +362,7 @@ fn drop_groups_real_file_snapshots_and_does_not_consume_another_pages_drop() {
     c.drop_file(&first);
     c.runtime.fire(Slot::Drop);
     assert!(!c.runtime.run());
-    ui.set_screen(12);
+    ui.set_active_page(PageKey::CrossClipboard);
     ui.set_confirm_kind(1);
     c.drop_file(&dir.path().join("弹窗期间.txt"));
     c.runtime.fire(Slot::Drop);
@@ -439,7 +438,7 @@ fn changing_configuration_cancels_old_connection_probe_and_pause_is_persisted() 
     #[cfg(windows)]
     assert!(c.runtime.run());
     assert!(ui.clip().get_paused());
-    let settings = Settings::load(&dir.path().join("cross-clipboard.json")).unwrap();
+    let settings = Settings::load(&jchtools_cross_clipboard::settings_path(dir.path()).unwrap()).unwrap();
     assert!(settings.paused);
     c.runtime.paused.set(true);
     ui.clip().invoke_pause_changed(false);
@@ -530,7 +529,7 @@ fn receiver_retries_restarts_and_never_applies_an_old_generation() {
     );
     c.runtime.fire(Slot::Receive);
     assert!(!c.runtime.run());
-    ui.set_active_tool_id("cross-clipboard".into());
+    ui.set_active_page(PageKey::CrossClipboard);
     let history = ui.clip().get_logs();
     receiver(&c, "当前没有新内容", "", vec![9]);
     c.runtime.paused.set(true);
@@ -656,7 +655,7 @@ fn exiting_discards_drop_batches_cancels_transport_and_preserves_tray_feedback()
     assert!(ui.clip().get_error().contains("普通最小化"));
     c.runtime.hidden.set(true);
     ui.clip().invoke_to_tray();
-    ui.set_screen(12);
+    ui.set_active_page(PageKey::CrossClipboard);
     c.replace_selection(&ui, "尚未发送", 0, 0);
     ui.clip().invoke_send();
     c.drop_file(&dir.path().join("不存在.txt"));

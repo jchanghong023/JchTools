@@ -1,9 +1,62 @@
-// 设置页（screen 7）：共享 Xberg 组件状态、截图后台组件与音频资产下载入口。
+// 统一设置：后台能力状态、共享组件与持久配置。
 import { W3Settings } from "./meeting.slint";
 import { WeLinkKeyView } from "./welink-forwarding.slint";
 import { Design } from "../theme.slint";
 import { Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
+
+export struct BackgroundRow {
+    name: string,
+    context: string,
+    status: string,
+    detail: string,
+    failed: bool,
+    uncertain: bool,
+}
+
+export struct BackgroundGroup {
+    title: string,
+    rows: [BackgroundRow],
+}
+
+export struct BackgroundView {
+    headline: string,
+    guidance: string,
+    attention: bool,
+    login-label: string,
+    login-guidance: string,
+    login-attention: bool,
+    groups: [BackgroundGroup],
+}
+
+component BackgroundStatusRow inherits HorizontalLayout {
+    in property <BackgroundRow> value;
+    spacing: Design.space-sm;
+    padding-top: Design.space-xs;
+    padding-bottom: Design.space-xs;
+    cross-axis-alignment: start;
+
+    Label {
+        text: root.value.name; font-weight: 600; wrap: char-wrap;
+        width: 176px;
+    }
+    VerticalLayout {
+        spacing: Design.space-xs;
+        min-width: 0px; horizontal-stretch: 1;
+        Muted { text: root.value.context; wrap: char-wrap; }
+        if root.value.detail != "": Muted {
+            text: root.value.detail; wrap: char-wrap;
+            color: root.value.failed ? Design.danger-ink : Design.text-muted;
+        }
+    }
+    Label {
+        text: root.value.status;
+        color: root.value.failed ? Design.danger-ink
+            : root.value.uncertain ? Design.warning-ink : Design.ink;
+        width: 84px;
+        horizontal-alignment: right;
+    }
+}
 
 component GroupTitle inherits Label {
     color: Design.text-muted;
@@ -12,6 +65,7 @@ component GroupTitle inherits Label {
 }
 
 export component SettingsPage inherits ScrollView {
+    in property <BackgroundView> background-view;
     in property <bool> busy;
     in property <int> confirm-kind;
     in property <bool> convert-initializing;
@@ -87,8 +141,9 @@ export component SettingsPage inherits ScrollView {
             CardContent {
                 SettingHeader {
                     icon: 20; title: "后台启动";
-                    detail: root.changed ? "启动设置未保存" : "仅启动托盘服务，不打开主窗口";
-                    detail-tone: root.changed ? Design.warning-ink : Design.text-muted;
+                    detail: root.changed ? root.background-view.login-label + " · 启动设置未保存"
+                        : root.background-view.login-label;
+                    detail-tone: root.changed || root.background-view.login-attention ? Design.warning-ink : Design.text-muted;
                     Check {
                         text: "登录时自动启动后台服务";
                         checked: root.snap-autostart-draft;
@@ -100,6 +155,10 @@ export component SettingsPage inherits ScrollView {
                         enabled: root.confirm-kind == 0 && root.can-save-autostart;
                         clicked => { root.snap-save-settings(); }
                     }
+                }
+                if root.background-view.login-guidance != "": VerticalLayout {
+                    padding-left: root.detail-indent;
+                    Muted { text: root.background-view.login-guidance; wrap: char-wrap; }
                 }
             }
         }
@@ -167,6 +226,30 @@ export component SettingsPage inherits ScrollView {
                             text: "取消初始化"; enabled: root.confirm-kind == 0;
                             clicked => { root.snap-cancel-initialize(); }
                         }
+                    }
+                }
+            }
+        }
+
+        Surface {
+            CardContent {
+                SettingHeader {
+                    icon: 1; title: "后台状态"; detail: root.background-view.headline;
+                    detail-tone: root.background-view.attention ? Design.warning-ink : Design.text-muted;
+                }
+                VerticalLayout {
+                    padding-left: root.detail-indent;
+                    spacing: Design.space-sm;
+                    if root.background-view.guidance != "": Muted {
+                        text: root.background-view.guidance; wrap: char-wrap;
+                    }
+                    for group in root.background-view.groups: VerticalLayout {
+                        spacing: Design.space-xs;
+                        Rectangle { height: 1px; background: Design.line; }
+                        GroupTitle {
+                            text: group.title; font-size: Design.subtitle-size;
+                        }
+                        for row in group.rows: BackgroundStatusRow { value: row; }
                     }
                 }
             }

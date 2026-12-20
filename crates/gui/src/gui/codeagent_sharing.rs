@@ -1,4 +1,5 @@
 //! 模型共享页面：已保存的接入配置、独立查询及本机管理。
+use jchtools_ui::PageKey;
 use super::{
     mpsc, wake_event_loop, AppWindow, ComponentHandle, Duration, Instant, Rc, RefCell,
     SharedString, VecModel,
@@ -801,7 +802,7 @@ impl SharingUi {
     pub(super) fn pump(&mut self, ui: &AppWindow) {
         self.pump_view(
             &ui.global::<CodeAgentSharing<'_>>(),
-            ui.get_active_tool_id() == "codeagent",
+            ui.get_active_page() == PageKey::CodeAgent,
             Instant::now,
         );
     }
@@ -856,11 +857,11 @@ fn model_of<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
 // 模态确认、工具切换和退出优先于后台操作；旧页面事件不得再写设置。
 fn with_sharing_action(
     state: &RefCell<super::State>,
-    active_tool: &str,
+    page: PageKey,
     confirm_kind: i32,
     action: impl FnOnce(&mut SharingUi),
 ) {
-    if confirm_kind != 0 || active_tool != "codeagent" {
+    if confirm_kind != 0 || page != PageKey::CodeAgent {
         return;
     }
     let mut state = state.borrow_mut();
@@ -880,7 +881,7 @@ fn guarded<T: 'static>(
         if let Some(ui) = weak.upgrade() {
             with_sharing_action(
                 &state,
-                &ui.get_active_tool_id(),
+                ui.get_active_page(),
                 ui.get_confirm_kind(),
                 |sharing| {
                     action(ui.global(), sharing, arg);
@@ -1006,7 +1007,7 @@ mod tests {
 
     pub(super) fn controller_model() -> (AppWindow, Rc<RefCell<crate::gui::State>>) {
         let model = crate::gui::model_fixture::model();
-        model.set_active_tool_id("codeagent".into());
+        model.set_active_page(PageKey::CodeAgent);
         let mut state = super::super::run::initial_state();
         state.codeagent_sharing = isolated_sharing();
         (model, Rc::new(RefCell::new(state)))
@@ -1123,9 +1124,9 @@ mod tests {
             .codeagent_sharing
             .saved(&view, Ok(config()), None, false);
         wire_sharing(&model, &state);
-        model.set_active_tool_id("organizer".into());
+        model.set_active_page(PageKey::Organizer);
         view.invoke_toggle_sharing();
-        model.set_active_tool_id("codeagent".into());
+        model.set_active_page(PageKey::CodeAgent);
         model.set_confirm_kind(2);
         view.invoke_toggle_sharing();
         model.set_confirm_kind(0);

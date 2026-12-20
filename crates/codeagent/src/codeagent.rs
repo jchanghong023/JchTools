@@ -70,7 +70,7 @@ pub struct Status {
 }
 
 fn db() -> Result<rusqlite::Connection> {
-    open_db(&jchtools_foundation::xberg_settings::state_dir()?)
+    open_db(&jchtools_foundation::app_paths::state_dir()?)
 }
 
 fn open_db(root: &Path) -> Result<rusqlite::Connection> {
@@ -213,7 +213,7 @@ fn try_acquire_lock(
 }
 
 fn is_running() -> Result<bool> {
-    running_at(&jchtools_foundation::xberg_settings::state_dir()?)
+    running_at(&jchtools_foundation::app_paths::state_dir()?)
 }
 
 fn running_at(root: &Path) -> Result<bool> {
@@ -272,7 +272,7 @@ fn remove_stop_request(root: &Path) -> Result<()> {
 /// 返回成功前等待持锁进程退出及单实例锁释放，安装器随后才可替换/删除镜像。
 pub fn stop() -> Result<()> {
     stop_at(
-        &jchtools_foundation::xberg_settings::state_dir()?,
+        &jchtools_foundation::app_paths::state_dir()?,
         open_exit_wait,
         |running| {
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -442,7 +442,7 @@ fn publish_to(connection: &rusqlite::Connection, state: &Status) -> Result<()> {
 /// CA-05：调用方只启动并观察，不拥有服务；单实例的最终裁决在服务持有的文件锁。
 pub fn ensure_started() -> Result<Status> {
     ensure_started_at(
-        &jchtools_foundation::xberg_settings::state_dir()?,
+        &jchtools_foundation::app_paths::state_dir()?,
         activate_background,
         pause_status_poll,
     )
@@ -836,7 +836,7 @@ fn sync_and_confirm(check: impl FnOnce() -> CheckResult, read: impl FnOnce() -> 
 pub fn sync_local_now() -> Result<()> {
     sync_local_now_with(
         app_exit::paused(),
-        jchtools_foundation::xberg_settings::state_dir,
+        jchtools_foundation::app_paths::state_dir,
         activate_background,
         pause_status_poll,
     )
@@ -1077,12 +1077,25 @@ fn prepare_service(root: &Path, pid: u32) -> Result<Option<(File, File)>> {
 pub fn serve() -> Result<()> {
     // 锁保持到服务进程真正结束（包括 main 的日志刷盘），不在 serve 返回时提前释放。
     static PROCESS_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
+    use jchtools_foundation::app_paths::{self, Group};
+    let root = app_paths::state_dir()?;
+    let settings = app_paths::group_dir(&root, Group::Config);
+    let sharing = app_paths::group_dir(&root, Group::CodeAgentSharing);
+    if let Err(error) = settings {
+        tracing::warn!(event = "codeagent_settings_unavailable", %error, "无法选择配置存储");
+    }
     serve_at(
-        &jchtools_foundation::xberg_settings::state_dir()?,
+        &root,
         std::process::id(),
         || (!app_exit::hosting_modules()).then_some(&PROCESS_LOCK),
         |intake| app_exit::listen_module(move |phase| Ok(intake.phase(phase))),
-        |root, intake| crate::sharing::start(root.to_owned(), intake),
+        |_, intake| match sharing {
+            Ok(directory) => Some(crate::sharing::start(directory, intake)),
+            Err(error) => {
+                tracing::error!(event = "sharing_unavailable", %error, "共享后台不可用，凭据维护继续");
+                None
+            }
+        },
         || {
             let result = check_once();
             (result, chrono::Local::now().to_rfc3339(), Instant::now())
@@ -1100,9 +1113,12 @@ fn serve_at<'a, L, S>(
     mut check: impl FnMut() -> (CheckResult, String, Instant),
     mut pause: impl FnMut(),
 ) -> Result<()> {
+    use jchtools_foundation::background_runtime::Status as RuntimeStatus;
     let Some((control, lock)) = prepare_service(root, pid)? else {
+        publish_runtime(RuntimeStatus::Unknown, Some("当前用户的凭据维护已由其他会话持有"));
         return Ok(());
     };
+    publish_runtime(RuntimeStatus::Starting, None);
     let stop_request = root.join("codeagent-service.stop");
     let sync_request = sync_request_path(root, pid);
     let hosted_lock = if let Some(process_lock) = process_lock() {
@@ -1116,6 +1132,9 @@ fn serve_at<'a, L, S>(
     drop(control);
     let intake = Intake::default();
     let lifetime = listen(intake.clone())?;
+    let _attached = jchtools_foundation::background_runtime::attach(
+        jchtools_foundation::tool_catalog::CapabilityKey::CodeAgentToken,
+    );
     let connection = service_db(root).ok();
     let publish_state = |state: &Status| publish(root, state);
     let mut service = ServicePoll::new(connection.as_ref(), pid, publish_state);
@@ -1143,8 +1162,10 @@ fn serve_at<'a, L, S>(
         pause();
     };
 
+    publish_runtime(RuntimeStatus::Stopping, None);
     drop(sharing);
     service.finish(publish_state);
+    publish_runtime(RuntimeStatus::Pending, None);
     tracing::info!(
         component = "codeagent",
         event = "codeagent_service_stopped",
@@ -1154,6 +1175,12 @@ fn serve_at<'a, L, S>(
     drop(hosted_lock);
     drop(lifetime);
     Ok(())
+}
+
+fn publish_runtime(status: jchtools_foundation::background_runtime::Status, reason: Option<&'static str>) {
+    jchtools_foundation::background_runtime::publish(
+        jchtools_foundation::tool_catalog::CapabilityKey::CodeAgentToken, status, reason,
+    );
 }
 
 struct ServicePoll {
@@ -1243,6 +1270,7 @@ impl ServicePoll {
             );
             acknowledge |= accepted;
             if due || accepted {
+                publish_runtime(jchtools_foundation::background_runtime::Status::Working, None);
                 let (result, timestamp, finished) = check();
                 self.state.result = result;
                 self.state.last_check = Some(timestamp);
@@ -1250,6 +1278,16 @@ impl ServicePoll {
                 self.publish_pending = true;
             }
         }
+        use jchtools_foundation::background_runtime::Status as RuntimeStatus;
+        let (runtime, reason) = if self.state.result.failed() {
+            (RuntimeStatus::Failed, Some(self.state.result.text()))
+        } else if self.auto_sync {
+            (RuntimeStatus::Ready, None)
+        } else {
+            (RuntimeStatus::Disabled, Some("已关闭自动同步，可按需手动同步"))
+        };
+        publish_runtime(runtime, reason);
+
         // 状态写入失败不取消凭据维护；正常轮询恢复后发布最新安全状态。
         if self.publish_pending {
             if publish(&self.state).is_ok() {

@@ -1,6 +1,6 @@
 use super::client::{connect, exchange, log_response, pipe_server_pid};
 use super::{ProcessIdToSessionId, QUERY_TIMEOUT};
-use jchtools_foundation::{logging, xberg_settings};
+use jchtools_foundation::logging;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -17,11 +17,18 @@ use windows_sys::Win32::System::Threading::{
 };
 
 pub(super) fn identity() -> Result<String, String> {
-    identity_for(&xberg_settings::state_dir()?)
+    identity_on(jchtools_foundation::app_paths::state_dir, current_session)
 }
 
 pub(super) fn identity_for(root: &Path) -> Result<String, String> {
     identity_in(root, current_session)
+}
+
+fn identity_on(
+    root: impl FnOnce() -> Result<PathBuf, String>,
+    session: impl FnOnce() -> Option<u32>,
+) -> Result<String, String> {
+    identity_in(&root()?, session)
 }
 
 fn current_session() -> Option<u32> {
@@ -40,7 +47,14 @@ fn identity_in(root: &Path, session: impl FnOnce() -> Option<u32>) -> Result<Str
 }
 
 pub(super) fn pipe_name() -> Result<String, String> {
-    Ok(pipe_for(&identity()?))
+    pipe_name_on(jchtools_foundation::app_paths::state_dir, current_session)
+}
+
+fn pipe_name_on(
+    root: impl FnOnce() -> Result<PathBuf, String>,
+    session: impl FnOnce() -> Option<u32>,
+) -> Result<String, String> {
+    Ok(pipe_for(&identity_on(root, session)?))
 }
 
 pub(super) fn pipe_for(id: &str) -> String {
@@ -48,7 +62,15 @@ pub(super) fn pipe_for(id: &str) -> String {
 }
 
 fn background_gate(resume: bool) -> Result<(), String> {
-    gate_in(resume, xberg_settings::state_dir, identity_for)
+    background_gate_on(resume, jchtools_foundation::app_paths::state_dir, current_session)
+}
+
+fn background_gate_on(
+    resume: bool,
+    root: impl FnOnce() -> Result<PathBuf, String>,
+    session: impl FnOnce() -> Option<u32>,
+) -> Result<(), String> {
+    gate_in(resume, root, |path| identity_in(path, session))
 }
 
 fn gate_in(
@@ -130,14 +152,42 @@ pub(crate) fn background_control(stop: bool) -> Result<Value, String> {
     background_command(BackgroundAction::Graceful { stop }, false)
 }
 pub(crate) fn background_control_for_update(stop: bool) -> Result<(), String> {
-    update_in(
+    background_control_for_update_with(
         stop,
         super::server::hosted_ownership(),
-        || location(xberg_settings::state_dir, identity_for),
-        |stop, root, id| {
-            background_control_for_update_at(stop, root, id, &open_pipe, &maintenance_peer)
-        },
+        || location(jchtools_foundation::app_paths::state_dir, identity_for),
+        open_pipe, pipe_server_pid, maintenance_peer, exchange,
+        |root, id| absent_start_lock(root, id).map(drop),
+        super::server::wait_for_hosted_stop, process_wait,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn background_control_for_update_with<T, P>(
+    stop: bool,
+    owned: Option<bool>,
+    location: impl FnOnce() -> Result<(PathBuf, String), String>,
+    open_pipe: impl FnOnce(&str) -> std::io::Result<T>,
+    server_pid: impl FnOnce(&T) -> Option<u32>,
+    verify_peer: impl FnOnce(u32, bool) -> Option<P>,
+    exchange: impl FnOnce(T, &Value, Duration) -> Result<Value, String>,
+    verify_absent: impl FnOnce(&Path, &str) -> Result<(), String>,
+    wait_hosted: impl FnOnce(Duration) -> Result<(), String>,
+    process_wait: impl FnOnce(&P, u32) -> u32,
+) -> Result<(), String> {
+    update_in(stop, owned, location, |stop, root, id| {
+        update_at(
+            stop,
+            id,
+            open_pipe,
+            server_pid,
+            verify_peer,
+            exchange,
+            || verify_absent(root, id),
+            wait_hosted,
+            process_wait,
+        )
+    })
 }
 
 fn location(
@@ -166,6 +216,7 @@ fn open_pipe(name: &str) -> std::io::Result<File> {
     OpenOptions::new().read(true).write(true).open(name)
 }
 
+#[cfg(test)]
 pub(super) fn background_control_for_update_at(
     stop: bool,
     root: &Path,
@@ -173,19 +224,44 @@ pub(super) fn background_control_for_update_at(
     open_pipe: &dyn Fn(&str) -> std::io::Result<File>,
     verify_peer: &dyn Fn(u32, bool) -> Option<OwnedHandle>,
 ) -> Result<(), String> {
-    update_endpoint(
+    update_at(
         stop,
-        root,
         id,
         open_pipe,
         pipe_server_pid,
         verify_peer,
         exchange,
+        || absent_start_lock(root, id).map(drop),
+        super::server::wait_for_hosted_stop,
+        process_wait,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_at<T, P>(
+    stop: bool,
+    id: &str,
+    open_pipe: impl FnOnce(&str) -> std::io::Result<T>,
+    server_pid: impl FnOnce(&T) -> Option<u32>,
+    verify_peer: impl FnOnce(u32, bool) -> Option<P>,
+    exchange: impl FnOnce(T, &Value, Duration) -> Result<Value, String>,
+    verify_absent: impl FnOnce() -> Result<(), String>,
+    wait_hosted: impl FnOnce(Duration) -> Result<(), String>,
+    process_wait: impl FnOnce(&P, u32) -> u32,
+) -> Result<(), String> {
+    update_endpoint(
+        stop,
+        id,
+        open_pipe,
+        server_pid,
+        verify_peer,
+        exchange,
+        verify_absent,
         |pid, peer| {
             wait_peer(
                 pid,
                 StopWait::Maintenance,
-                super::server::wait_for_hosted_stop,
+                wait_hosted,
                 |millis| process_wait(&peer, millis),
             )
         },
@@ -195,23 +271,17 @@ pub(super) fn background_control_for_update_at(
 #[allow(clippy::too_many_arguments)]
 fn update_endpoint<T, P>(
     stop: bool,
-    root: &Path,
     id: &str,
     open_pipe: impl FnOnce(&str) -> std::io::Result<T>,
     server_pid: impl FnOnce(&T) -> Option<u32>,
     verify_peer: impl FnOnce(u32, bool) -> Option<P>,
     exchange: impl FnOnce(T, &Value, Duration) -> Result<Value, String>,
+    verify_absent: impl FnOnce() -> Result<(), String>,
     wait: impl FnOnce(u32, P) -> Result<(), String>,
 ) -> Result<(), String> {
     let pipe = match open_pipe(&pipe_for(id)) {
         Ok(pipe) => pipe,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return if stop {
-                write_stopped_marker(&marker_for(root, id))
-            } else {
-                Ok(())
-            };
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return verify_absent(),
         Err(error) => return Err(format!("无法确认共享后台是否空闲：{error}")),
     };
     let (pid, peer) = server_pid(&pipe)
@@ -219,7 +289,6 @@ fn update_endpoint<T, P>(
         .ok_or("无法确认共享后台属于本安装；未停止后台")?;
     update_exchange(
         stop,
-        &marker_for(root, id),
         |envelope, timeout| exchange(pipe, envelope, timeout),
         || wait(pid, peer),
     )
@@ -227,7 +296,6 @@ fn update_endpoint<T, P>(
 
 fn update_exchange(
     stop: bool,
-    marker: &Path,
     exchange: impl FnOnce(&Value, Duration) -> Result<Value, String>,
     wait: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
@@ -245,7 +313,6 @@ fn update_exchange(
         if response["stopping"] != true {
             return Err("共享后台没有确认退出".into());
         }
-        write_stopped_marker(marker)?;
         wait()?;
     }
     Ok(())
@@ -291,7 +358,7 @@ pub(super) fn maintenance_peer(pid: u32, wait: bool) -> Option<OwnedHandle> {
         wait,
         open_peer,
         peer_image,
-        || xberg_settings::application_directory().ok(),
+        || jchtools_foundation::app_paths::application_directory().ok(),
         |handle| jchtools_foundation::process_identity::same_user_session(handle).ok(),
     )
 }
@@ -339,12 +406,14 @@ fn canonical_peer_image(query: impl FnOnce(&mut [u16], &mut u32) -> bool) -> Opt
 }
 
 pub(super) fn peer_image_accepted(peer: &Path, install: &Path) -> bool {
+    use jchtools_foundation::app_identity::{BACKGROUND_EXE, DESKTOP_EXE};
+
     let Some(binary) = peer.file_name() else {
         return false;
     };
+
     peer.parent() == Some(install)
-        && (binary.eq_ignore_ascii_case("JchTools.exe")
-            || binary.eq_ignore_ascii_case("snap-ocr-worker.exe"))
+        && (binary.eq_ignore_ascii_case(DESKTOP_EXE) || binary.eq_ignore_ascii_case(BACKGROUND_EXE))
 }
 
 enum BackgroundAction {
@@ -388,16 +457,48 @@ fn activate_with<T>(
 }
 
 fn background_command(action: BackgroundAction, tray: bool) -> Result<Value, String> {
+    background_command_with(
+        action,
+        tray,
+        if tray { super::server::hosted_ownership() } else { None },
+        || location(jchtools_foundation::app_paths::state_dir_unlogged, identity_for),
+        open_pipe, pipe_server_pid, maintenance_peer, exchange,
+        super::server::wait_for_hosted_stop, process_wait,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn background_command_with<T, P>(
+    action: BackgroundAction,
+    tray: bool,
+    owned: Option<bool>,
+    location: impl FnOnce() -> Result<(PathBuf, String), String>,
+    open_pipe: impl FnOnce(&str) -> std::io::Result<T>,
+    server_pid: impl FnOnce(&T) -> Option<u32>,
+    verify_peer: impl FnOnce(u32, bool) -> Option<P>,
+    exchange: impl FnOnce(T, &Value, Duration) -> Result<Value, String>,
+    wait_hosted: impl FnOnce(Duration) -> Result<(), String>,
+    process_wait: impl FnOnce(&P, u32) -> u32,
+) -> Result<Value, String> {
     control_in(
         action,
         tray,
-        if tray {
-            super::server::hosted_ownership()
-        } else {
-            None
+        owned,
+        location,
+        |command, tray, root, id| {
+            control_at(
+                command,
+                tray,
+                root,
+                id,
+                open_pipe,
+                server_pid,
+                verify_peer,
+                exchange,
+                wait_hosted,
+                process_wait,
+            )
         },
-        || location(xberg_settings::state_dir_unlogged, identity_for),
-        |command, tray, root, id| background_command_at(command, tray, root, id, &open_pipe),
     )
 }
 
@@ -420,6 +521,7 @@ fn control_in(
     control(command, tray, &root, &id)
 }
 
+#[cfg(test)]
 pub(super) fn background_command_at(
     command: &str,
     tray: bool,
@@ -427,7 +529,7 @@ pub(super) fn background_command_at(
     id: &str,
     open_pipe: &dyn Fn(&str) -> std::io::Result<File>,
 ) -> Result<Value, String> {
-    control_endpoint(
+    control_at(
         command,
         tray,
         root,
@@ -436,15 +538,55 @@ pub(super) fn background_command_at(
         pipe_server_pid,
         maintenance_peer,
         exchange,
+        super::server::wait_for_hosted_stop,
+        process_wait,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control_at<T, P>(
+    command: &str,
+    tray: bool,
+    root: &Path,
+    id: &str,
+    open_pipe: impl FnOnce(&str) -> std::io::Result<T>,
+    server_pid: impl FnOnce(&T) -> Option<u32>,
+    verify_peer: impl FnOnce(u32, bool) -> Option<P>,
+    exchange: impl FnOnce(T, &Value, Duration) -> Result<Value, String>,
+    wait_hosted: impl FnOnce(Duration) -> Result<(), String>,
+    process_wait: impl FnOnce(&P, u32) -> u32,
+) -> Result<Value, String> {
+    control_endpoint(
+        command,
+        tray,
+        root,
+        id,
+        open_pipe,
+        server_pid,
+        verify_peer,
+        exchange,
         |pid, peer| {
             wait_peer(
                 pid,
                 StopWait::Tray,
-                super::server::wait_for_hosted_stop,
+                wait_hosted,
                 |millis| process_wait(&peer, millis),
             )
         },
     )
+}
+
+fn absent_start_lock(root: &Path, id: &str) -> Result<Option<File>, String> {
+    let path = root.join(format!("xberg-{id}.lock"));
+    match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(lock) => {
+            fs2::FileExt::try_lock_exclusive(&lock)
+                .map_err(|_| "共享代理正在启动或收尾，请稍后重试")?;
+            Ok(Some(lock))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("无法确认共享代理状态：{error}")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,20 +617,7 @@ fn control_endpoint<T, P>(
             Ok(pipe) => pipe,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // 代理在创建管道前已取得独占锁；此时不能把尚未就绪误报成已退出。
-                let _idle = if tray {
-                    let path = root.join(format!("xberg-{id}.lock"));
-                    match OpenOptions::new().read(true).write(true).open(path) {
-                        Ok(lock) => {
-                            fs2::FileExt::try_lock_exclusive(&lock)
-                                .map_err(|_| "共享代理正在启动或收尾，请稍后重试")?;
-                            Some(lock)
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(e) => return Err(format!("无法确认共享代理状态：{e}")),
-                    }
-                } else {
-                    None
-                };
+                let _idle = if tray { absent_start_lock(root, id)? } else { None };
                 let response = json!({"ok":true,"running":false,"active":0});
                 if command != "broker-state" {
                     stage = "stopped_marker";
@@ -694,17 +823,17 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_external_exit_timeout_retains_stop_marker_but_blocks_update() {
+    fn maintenance_external_exit_timeout_blocks_update_without_a_tray_exit_marker() {
         let root = tempfile::tempdir().unwrap();
         let pid = std::process::id().wrapping_add(1);
         let result = update_endpoint(
             true,
-            root.path(),
             "maintenance",
             |_| Ok(()),
             |_| Some(pid),
             |_, wait| wait.then_some(()),
             |(), _, _| Ok(json!({"ok":true,"stopping":true})),
+            || panic!("已连接不探测启动锁"),
             |observed, ()| {
                 wait_peer(
                     observed,
@@ -715,7 +844,7 @@ mod tests {
             },
         );
         assert!(result.unwrap_err().contains("请稍后重试安装"));
-        assert!(allowed_at(&marker_for(root.path(), "maintenance")).is_err());
+        assert!(allowed_at(&marker_for(root.path(), "maintenance")).is_ok());
     }
 
     #[test]
@@ -765,15 +894,15 @@ mod tests {
                 |path| identity_in(path, || Some(17)),
             )
         };
-        update_in(true, Some(true), local, |stop, root, id| {
+        update_in(true, Some(true), local, |stop, _, id| {
             update_endpoint(
                 stop,
-                root,
                 id,
                 |_| Err::<(), _>(std::io::ErrorKind::NotFound.into()),
                 |_| panic!("无管道不能核验进程"),
                 |_, _| None::<()>,
                 |_, _, _| panic!("无管道不能发布维护命令"),
+                || Ok(()),
                 |_, _| panic!("无后台不能等待"),
             )
         })
@@ -782,7 +911,7 @@ mod tests {
             root.path(),
             &identity_in(root.path(), || Some(17)).unwrap()
         ))
-        .is_err());
+        .is_ok());
     }
 
     #[test]
@@ -834,8 +963,22 @@ mod tests {
                 true,
                 true,
                 Some(true),
-                install.join("snap-ocr-worker.exe"),
+                install.join("JchTools.Background.exe"),
                 true,
+            ),
+            (
+                true,
+                true,
+                Some(true),
+                Path::new("other").join("JchTools.Background.exe"),
+                false,
+            ),
+            (
+                true,
+                true,
+                Some(true),
+                install.join("snap-ocr-worker.exe"),
+                false,
             ),
         ] {
             let peer = verified_peer(
@@ -918,7 +1061,6 @@ mod tests {
         for (verified, stop) in [(false, true), (true, false), (true, true)] {
             let result = update_endpoint(
                 stop,
-                root.path(),
                 "update",
                 |_| Ok(pid),
                 |pipe| Some(*pipe),
@@ -936,10 +1078,11 @@ mod tests {
                         Ok(json!({"ok":true,"active":0}))
                     }
                 },
+                || panic!("已连接不探测启动锁"),
                 |id, handle| {
                     assert!(stop && verified, "查询或失败后不得等待后台退出");
                     assert_eq!(handle, id);
-                    assert!(allowed_at(&marker).is_err());
+                    assert!(allowed_at(&marker).is_ok());
                     wait_peer(
                         id,
                         StopWait::Maintenance,
@@ -949,7 +1092,7 @@ mod tests {
                 },
             );
             assert_eq!(result.is_ok(), verified);
-            assert_eq!(allowed_at(&marker).is_err(), verified && stop);
+            assert!(allowed_at(&marker).is_ok());
         }
     }
 
@@ -1020,7 +1163,6 @@ mod tests {
         let marker = root.path().join("maintenance-stop");
         update_exchange(
             false,
-            &marker,
             |envelope, _| {
                 assert_eq!(envelope["request"]["command"], "broker-update-state");
                 Ok(json!({"ok":true,"stopping":true}))
@@ -1039,7 +1181,6 @@ mod tests {
         ] {
             let error = update_exchange(
                 true,
-                &marker,
                 |envelope, _| {
                     assert_eq!(envelope["request"]["command"], "broker-update-stop");
                     Ok(response)
@@ -1054,16 +1195,11 @@ mod tests {
         for stop_result in [Err("退出超时".into()), Ok(())] {
             let result = update_exchange(
                 true,
-                &marker,
                 |_, _| Ok(json!({"ok":true,"stopping":true})),
-                || {
-                    assert!(allowed_at(&marker).is_err());
-                    stop_result.clone()
-                },
+                || stop_result.clone(),
             );
             assert_eq!(result, stop_result);
-            assert!(allowed_at(&marker).is_err());
-            resume_at(&marker).unwrap();
+            assert!(allowed_at(&marker).is_ok());
         }
     }
 
@@ -1193,6 +1329,285 @@ mod tests {
             } else {
                 assert!(result.unwrap_err().contains("active document"));
             }
+        }
+    }
+
+    #[test]
+    fn identity_and_gate_injected_boundaries_report_directory_and_session_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let state_root = root.path().to_path_buf();
+        let error = identity_on(
+            || -> Result<PathBuf, String> { Err("状态目录不可读".into()) },
+            || -> Option<u32> { panic!("目录失败后不得查询登录会话") },
+        )
+        .unwrap_err();
+        assert_eq!(error, "状态目录不可读");
+        let error = pipe_name_on(
+            || -> Result<PathBuf, String> { Err("状态目录不可读".into()) },
+            || -> Option<u32> { panic!("目录失败后不得查询登录会话") },
+        )
+        .unwrap_err();
+        assert_eq!(error, "状态目录不可读");
+        let error = background_gate_on(
+            true,
+            || -> Result<PathBuf, String> { Err("状态目录不可读".into()) },
+            || -> Option<u32> { panic!("目录失败后不得查询登录会话") },
+        )
+        .unwrap_err();
+        assert_eq!(error, "状态目录不可读");
+
+        let pipe = |session: Option<u32>| -> Result<String, String> {
+            pipe_name_on(
+                || -> Result<PathBuf, String> { Ok(state_root.clone()) },
+                || session,
+            )
+        };
+        let first = pipe(Some(11)).unwrap();
+        assert_eq!(first, pipe(Some(11)).unwrap());
+        assert_ne!(
+            first,
+            pipe(Some(12)).unwrap(),
+            "不同登录会话不能复用同一管道名"
+        );
+        assert!(first.starts_with(r"\\.\pipe\jchtools-xberg-"));
+        assert!(pipe(None)
+            .unwrap_err()
+            .contains("无法查询 Windows 登录会话"));
+
+        let gate = |resume: bool, session: Option<u32>| -> Result<(), String> {
+            background_gate_on(
+                resume,
+                || -> Result<PathBuf, String> { Ok(state_root.clone()) },
+                || session,
+            )
+        };
+        assert!(gate(false, None)
+            .unwrap_err()
+            .contains("无法查询 Windows 登录会话"));
+        gate(false, Some(11)).expect("无停止标记且会话明确时允许启动");
+    }
+
+    #[test]
+    fn maintenance_boundaries_report_location_identity_and_exit_decisions() {
+        let root = tempfile::tempdir().unwrap();
+        let error = background_control_for_update_with(
+            true,
+            Some(true),
+            || -> Result<(PathBuf, String), String> { Err("维护状态目录不可读".into()) },
+            |_| -> std::io::Result<()> { panic!("目录失败不得打开管道") },
+            |_| -> Option<u32> { panic!("目录失败不得查询进程") },
+            |_, _| -> Option<()> { panic!("目录失败不得核验对端") },
+            |(), _, _| -> Result<Value, String> { panic!("目录失败不得发送维护命令") },
+            |_, _| -> Result<(), String> { panic!("目录失败不得探测启动锁") },
+            |_| -> Result<(), String> { panic!("目录失败不得等待宿主") },
+            |_, _| -> u32 { panic!("目录失败不得等待进程") },
+        )
+        .unwrap_err();
+        assert_eq!(error, "维护状态目录不可读");
+
+        let install = root.path().join("install");
+        let wrong_install = root.path().join("other-install");
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&wrong_install).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let remote_pid = std::process::id().wrapping_add(1);
+        let wrong_image = wrong_install.join("JchTools.exe");
+        let error = background_control_for_update_with(
+            true,
+            Some(true),
+            || -> Result<(PathBuf, String), String> {
+                Ok((state.clone(), "maintenance".into()))
+            },
+            |name| {
+                assert!(name.ends_with("maintenance"), "{name}");
+                Ok("pipe-handle")
+            },
+            |_| Some(remote_pid),
+            move |pid, wait| {
+                assert_eq!(pid, remote_pid);
+                assert!(wait, "维护停止必须取得可等待的核验句柄");
+                verified_peer(
+                    pid,
+                    wait,
+                    |_, access| {
+                        assert_ne!(access & SYNCHRONIZE, 0);
+                        Some("peer-handle")
+                    },
+                    |_| Some(wrong_image.clone()),
+                    || Some(install.clone()),
+                    |_| Some(true),
+                )
+            },
+            |_, _, _| -> Result<Value, String> { panic!("对端身份不匹配不得发送命令") },
+            |_, _| -> Result<(), String> { panic!("已连接不得探测启动锁") },
+            |_| -> Result<(), String> { panic!("身份不匹配不得等待宿主") },
+            |_, _| -> u32 { panic!("身份不匹配不得等待进程") },
+        )
+        .unwrap_err();
+        assert!(error.contains("无法确认共享后台属于本安装"), "{error}");
+
+        for (wait_result, expected_ok) in [(WAIT_OBJECT_0, true), (u32::MAX, false)] {
+            let result = background_control_for_update_with(
+                true,
+                Some(true),
+                || -> Result<(PathBuf, String), String> {
+                    Ok((state.clone(), "maintenance".into()))
+                },
+                |_| Ok("pipe-handle"),
+                |_| Some(remote_pid),
+                |_, wait| {
+                    assert!(wait);
+                    Some("peer-handle")
+                },
+                |pipe, envelope, timeout| {
+                    assert_eq!(pipe, "pipe-handle");
+                    assert_eq!(timeout, Duration::from_secs(3));
+                    assert_eq!(envelope["request"]["command"], "broker-update-stop");
+                    Ok(json!({"ok":true,"stopping":true}))
+                },
+                |_, _| -> Result<(), String> { panic!("已连接不得探测启动锁") },
+                |_| -> Result<(), String> { panic!("远端进程不得等待本宿主") },
+                |peer, millis| {
+                    assert_eq!(*peer, "peer-handle");
+                    assert_eq!(millis, 4_000);
+                    wait_result
+                },
+            );
+            if expected_ok {
+                result.expect("进程退出码为零才报告维护停止成功");
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("请稍后重试安装"), "{error}");
+            }
+        }
+
+        let self_pid = std::process::id();
+        let error = background_control_for_update_with(
+            true,
+            Some(true),
+            || -> Result<(PathBuf, String), String> {
+                Ok((state.clone(), "maintenance".into()))
+            },
+            |_| Ok("pipe-handle"),
+            |_| Some(self_pid),
+            |_, wait| {
+                assert!(wait);
+                Some("peer-handle")
+            },
+            |_, envelope, _| {
+                assert_eq!(envelope["request"]["command"], "broker-update-stop");
+                Ok(json!({"ok":true,"stopping":true}))
+            },
+            |_, _| -> Result<(), String> { panic!("已连接不得探测启动锁") },
+            |timeout| {
+                assert_eq!(timeout, Duration::from_secs(4));
+                Err("共享宿主仍在收尾".into())
+            },
+            |_, _| -> u32 { panic!("本宿主退出不得等待自身进程") },
+        )
+        .unwrap_err();
+        assert_eq!(error, "共享宿主仍在收尾");
+    }
+
+    #[test]
+    fn tray_boundaries_verify_peer_and_wait_for_process_exit_before_reporting_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let error = background_command_with(
+            BackgroundAction::Graceful { stop: true },
+            true,
+            Some(true),
+            || -> Result<(PathBuf, String), String> { Err("托盘状态目录不可读".into()) },
+            |_| -> std::io::Result<()> { panic!("目录失败不得打开管道") },
+            |_| -> Option<u32> { panic!("目录失败不得查询进程") },
+            |_, _| -> Option<()> { panic!("目录失败不得核验对端") },
+            |(), _, _| -> Result<Value, String> { panic!("目录失败不得发送托盘命令") },
+            |_| -> Result<(), String> { panic!("目录失败不得等待宿主") },
+            |_, _| -> u32 { panic!("目录失败不得等待进程") },
+        )
+        .unwrap_err();
+        assert_eq!(error, "托盘状态目录不可读");
+
+        let install = root.path().join("install");
+        let other = root.path().join("other-install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let remote_pid = std::process::id().wrapping_add(1);
+        let marker = marker_for(root.path(), "tray-boundary");
+        let error = background_command_with(
+            BackgroundAction::Graceful { stop: true },
+            true,
+            Some(true),
+            || -> Result<(PathBuf, String), String> {
+                Ok((root.path().to_path_buf(), "tray-boundary".into()))
+            },
+            |_| Ok("pipe-handle"),
+            |_| Some(remote_pid),
+            move |pid, wait| {
+                assert_eq!(pid, remote_pid);
+                assert!(wait, "托盘停止必须核验可等待句柄");
+                verified_peer(
+                    pid,
+                    wait,
+                    |_, access| {
+                        assert_ne!(access & SYNCHRONIZE, 0);
+                        Some("peer-handle")
+                    },
+                    |_| Some(other.join("JchTools.exe")),
+                    || Some(install.clone()),
+                    |_| Some(true),
+                )
+            },
+            |_, _, _| -> Result<Value, String> { panic!("身份不匹配不得发送托盘命令") },
+            |_| -> Result<(), String> { panic!("身份不匹配不得等待宿主") },
+            |_, _| -> u32 { panic!("身份不匹配不得等待进程") },
+        )
+        .unwrap_err();
+        assert!(error.contains("无法确认共享引擎属于本安装"), "{error}");
+        assert!(!marker.exists(), "未核验对端不得写入停止标记");
+
+        for (wait_result, expected_ok) in [(WAIT_OBJECT_0, true), (u32::MAX, false)] {
+            resume_at(&marker).unwrap();
+            let result = background_command_with(
+                BackgroundAction::Graceful { stop: true },
+                true,
+                Some(true),
+                || -> Result<(PathBuf, String), String> {
+                    Ok((root.path().to_path_buf(), "tray-boundary".into()))
+                },
+                |name| {
+                    assert!(name.ends_with("tray-boundary"), "{name}");
+                    Ok("pipe-handle")
+                },
+                |_| Some(remote_pid),
+                |pid, wait| {
+                    assert_eq!(pid, remote_pid);
+                    assert!(wait);
+                    Some("peer-handle")
+                },
+                |pipe, envelope, timeout| {
+                    assert_eq!(pipe, "pipe-handle");
+                    assert_eq!(timeout, QUERY_TIMEOUT);
+                    assert_eq!(envelope["request"]["command"], "broker-stop");
+                    assert!(envelope["diagnostic"]["operation_id"].is_string());
+                    Ok(json!({"ok":true,"running":true,"stopping":true}))
+                },
+                |_| -> Result<(), String> { panic!("远端进程不得等待本宿主") },
+                |peer, millis| {
+                    assert_eq!(*peer, "peer-handle");
+                    assert_eq!(millis, 5_000);
+                    assert!(marker.exists(), "等待进程退出前必须已记录停止意图");
+                    wait_result
+                },
+            );
+            if expected_ok {
+                let response = result.expect("进程退出后托盘停止应成功");
+                assert_eq!(response["running"], false);
+            } else {
+                let error = result.unwrap_err();
+                assert!(error.contains("仍在收尾"), "{error}");
+            }
+            assert!(marker.exists(), "停止意图在等待前后均保留");
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::{
 use anyhow::Result;
 use rusqlite::{params, Connection, Params, Row};
 use serde::{de::DeserializeOwned, Serialize};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub const SCHEMA: &str = include_str!("schema.sql");
@@ -56,6 +57,36 @@ fn observe<T>(operation: &'static str, body: impl FnOnce() -> Result<T>) -> Resu
     result
 }
 
+// 已发给用户、仍可能被再次打开的旧任务路径映射到已提交任务库。
+// 外部或显式隔离目录不属于实际状态根，永远按原路径打开。
+fn selected_directory(
+    directory: &Path,
+    app_state: impl FnOnce() -> std::result::Result<PathBuf, String>,
+) -> Result<Cow<'_, Path>> {
+    use jchtools_foundation::app_paths::{group_dir, Group};
+    let root = directory.parent()
+        .filter(|path| path.ends_with("tasks"))
+        .and_then(Path::parent)
+        .filter(|root| root.is_absolute());
+    if let (Some(root), Some(name)) = (root, directory.file_name()) {
+        if app_state().is_ok_and(|state| same_state_root(&state, root)) {
+            let selected = group_dir(root, Group::FileTasks).map_err(anyhow::Error::msg)?;
+            if selected != root {
+                return Ok(Cow::Owned(selected.join("tasks").join(name)));
+            }
+        }
+    }
+    Ok(Cow::Borrowed(directory))
+}
+
+fn same_state_root(expected: &Path, actual: &Path) -> bool {
+    #[cfg(windows)]
+    if let (Some(expected), Some(actual)) = (expected.to_str(), actual.to_str()) {
+        return expected.eq_ignore_ascii_case(actual.strip_prefix(r"\\?\").unwrap_or(actual));
+    }
+    expected == actual
+}
+
 impl Database {
     pub fn create(directory: &Path) -> Result<Self> {
         observe("create", || Self::create_inner(directory))
@@ -83,9 +114,10 @@ impl Database {
     }
 
     fn open_unlogged(directory: &Path, existing_only: bool) -> Result<Self> {
-        let path = directory.join("task.sqlite3");
+        let selected = selected_directory(directory, jchtools_foundation::app_paths::state_dir_unlogged)?;
+        let path = selected.join("task.sqlite3");
         let existed = path.is_file();
-        if existing_only {
+        if existing_only || selected.as_ref() != directory {
             anyhow::ensure!(existed, "任务库文件不存在：{}", path.display());
         }
         let conn = Connection::open(path)?;
@@ -102,7 +134,7 @@ impl Database {
         }
         Ok(Self {
             conn,
-            directory: directory.to_path_buf(),
+            directory: selected.into_owned(),
         })
     }
     pub fn set<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
@@ -401,6 +433,24 @@ fn action_row(row: &Row<'_>) -> rusqlite::Result<Action> {
 #[cfg(test)]
 mod tests {
     use super::{Database, SCHEMA_VERSION};
+
+    #[test]
+    fn old_task_location_uses_current_plan_without_reopening_legacy_record_for_write() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let state = temp.path().join("user-state");
+        let old = state.join("tasks/plan-1");
+        let original = Database::create(&old)?;
+        original.set("status", &"ready")?;
+        let selected = super::selected_directory(&old, || Ok(state.clone()))?;
+        assert_ne!(selected.as_ref(), old);
+        let moved = Database::open_existing(&selected)?;
+        moved.set("status", &"done")?;
+        let reopened = super::selected_directory(&old, || Ok(state.clone()))?;
+        assert_eq!(Database::open_existing(&reopened)?.get::<String>("status")?, "done");
+        assert_eq!(original.get::<String>("status")?, "ready");
+        assert_eq!(super::selected_directory(&old, || Ok(temp.path().join("another-state")))?.as_ref(), old);
+        Ok(())
+    }
 
     #[test]
     fn action_pages_filter_before_limiting_and_preserve_decisions() -> anyhow::Result<()> {

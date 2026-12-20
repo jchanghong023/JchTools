@@ -12,16 +12,7 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Ensure Inno Setup 6
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" -PathType Leaf)) {
-            choco install innosetup -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
-          }
-          $iscc = Get-Item "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" -ErrorAction Stop
-          Write-Host "Inno Setup compiler: $($iscc.FullName), version $($iscc.VersionInfo.FileVersion)"
+      - uses: ./.github/actions/prepare-windows
       - name: Build Windows installer
         id: package
         shell: pwsh

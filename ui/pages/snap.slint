@@ -1,4 +1,4 @@
-// 截图 OCR 页（screen 6）：热键录制与后台服务状态呈现。
+// 截图 OCR 页：热键录制与后台服务状态呈现。
 import { Design } from "../theme.slint";
 import { Label, Muted, Surface, CardContent, AppButton, Kbd, Field, FieldFrame } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
@@ -58,7 +58,7 @@ export component SnapPage inherits ScrollView {
     in property <string> snap-task;
     in-out property <bool> snap-detail-open;
     in-out property <bool> snap-recording;
-    callback navigation(int);
+    callback open-settings();
     callback snap-record-key(string, bool, bool, bool, bool);
     callback snap-save-settings();
     callback snap-save-copy-settings();
@@ -248,7 +248,7 @@ export component SnapPage inherits ScrollView {
                         AppButton {
                             text: "前往设置";
                             enabled: root.confirm-kind == 0;
-                            clicked => { root.navigation(7); }
+                            clicked => { root.open-settings(); }
                         }
                     }
                 }

@@ -1,12 +1,14 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$Version = '26.06',
+    [string]$Version,
     [string]$Destination = (Join-Path $PSScriptRoot '..\resources\7zip')
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'windows-download.ps1')
+. (Join-Path $PSScriptRoot 'windows-build-tools.ps1')
+if (-not $Version) {$Version = Get-Windows7ZipVersion}
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 if ($env:OS -ne 'Windows_NT') { throw 'This packaging helper requires Windows.' }
 if ($Version -notmatch '^\d{2}\.\d{2}$') { throw 'Invalid 7-Zip release version.' }
@@ -19,23 +21,45 @@ if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
 $releaseUrl = "https://api.github.com/repos/ip7z/7zip/releases/tags/$Version"
 Write-Host "Reading official 7-Zip release $Version..."
 $release = Invoke-JchHttpsDownload -Uri $releaseUrl -Headers $headers
+if ($release.tag_name -cne $Version -or $release.draft -ne $false -or $release.prerelease -ne $false) {
+    throw "7-Zip 正式发布身份不符：$Version"
+}
+function Assert-ArchiveAsset([string]$Path, [long]$Size, [string]$Digest) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        $item.Length -ne $Size -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Digest) {
+        throw "7-Zip 文件大小或 SHA-256 不符：$Path"
+    }
+}
 function Get-VerifiedAsset([string]$Name) {
     $asset = @($release.assets | Where-Object { $_.name -ceq $Name })
     if ($asset.Count -ne 1) { throw "Official release asset is missing: $Name. No mirror fallback." }
     $asset = $asset[0]
-    if ($asset.browser_download_url -notlike 'https://github.com/ip7z/7zip/releases/download/*') { throw 'Unexpected download host.' }
+    if ($asset.browser_download_url -cne "https://github.com/ip7z/7zip/releases/download/$Version/$Name" -or
+        $asset.state -cne 'uploaded' -or $asset.size -le 0) {throw "7-Zip 发布文件身份无效：$Name"}
     if (-not $asset.PSObject.Properties['digest']) {throw "Upstream digest is missing: $Name"}
     $digestMatch = [regex]::Match([string]$asset.digest, '^sha256:([0-9a-fA-F]{64})$')
     if (-not $digestMatch.Success) {
         throw "No upstream SHA-256 digest for $Name. Refusing an unverified download."
     }
     $expected = $digestMatch.Groups[1].Value.ToLowerInvariant()
-    $path = Join-Path $cache $Name
-    if (-not (Test-Path -LiteralPath $path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
-        Write-Host "Downloading $Name..."
-        Invoke-JchHttpsDownload -Uri $asset.browser_download_url -Headers @{'User-Agent'='JchTools-Builder'} -OutFile "$path.download"
-        if ((Get-FileHash -LiteralPath "$path.download" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw "SHA-256 mismatch: $Name" }
-        Move-Item -LiteralPath "$path.download" -Destination $path -Force
+    $path = Join-Path $cache "$expected-$Name"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $part = "$path.$([guid]::NewGuid().ToString('N')).part"
+        try {
+            Write-Host "下载 7-Zip 发布文件：$Name"
+            Invoke-JchHttpsDownload -Uri $asset.browser_download_url -Headers @{'User-Agent'='JchTools-Builder'} -OutFile $part
+            Assert-ArchiveAsset $part $asset.size $expected
+            try {[IO.File]::Move($part, $path)}
+            catch [IO.IOException] {
+                if (-not [IO.File]::Exists($path)) {throw}
+                Assert-ArchiveAsset $path $asset.size $expected
+            }
+        } finally {
+            if ([IO.File]::Exists($part)) {[IO.File]::Delete($part)}
+        }
+    } else {
+        Assert-ArchiveAsset $path $asset.size $expected
     }
     [PSCustomObject]@{Path=$path; Name=$Name; Sha256=$expected; Url=$asset.browser_download_url}
 }
@@ -62,12 +86,13 @@ $msi = Get-VerifiedAsset "7z$digits-x64.msi"
 $source = Get-VerifiedAsset "7z$digits-src.tar.xz"
 # Administrative image extraction: does not register/install 7-Zip on the end user's machine.
 # This step runs only on the developer's build machine, never in JchTools at runtime.
-$staging = Join-Path $cache ([Guid]::NewGuid().ToString())
+$attempt = [Guid]::NewGuid().ToString('N')
+$staging = Join-Path $cache $attempt
 New-Item -ItemType Directory -Path $staging | Out-Null
-$log = Join-Path $cache 'administrative-extraction.log'
+$log = Join-Path $cache "administrative-extraction-$attempt.log"
 try {
     Write-Host 'Extracting the full official 7z.exe + 7z.dll from its administrative MSI image...'
-    $arguments = "/a `"$($msi.Path)`" /qn TARGETDIR=`"$staging`" /L*v `"$log`""
+    $arguments = "/a `"$($msi.Path)`" /qn /norestart TARGETDIR=`"$staging`" /L*v `"$log`""
     $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $arguments -Wait -PassThru
     if ($process.ExitCode -notin @(0,3010)) { throw "MSI extraction failed ($($process.ExitCode)); see $log" }
     $manifestFiles = @()

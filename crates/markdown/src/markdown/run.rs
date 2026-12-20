@@ -6,7 +6,13 @@ use super::formats::{supported_formats, FormatGroup};
 use super::media::convert_media;
 use super::output::write_new_markdown_cancelable;
 use super::scan::{scan_cancelable, Item};
-use crate::{markdown_assets, markdown_document};
+use crate::markdown_document;
+use jchtools_assets::runtime_assets;
+
+#[cfg(not(test))]
+use runtime_assets::{ensure_document_notice, runtime_dir};
+#[cfg(test)]
+use crate::engine_tests::{ensure_document_notice, runtime_dir};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -52,17 +58,23 @@ pub struct Summary {
 
 pub fn readiness() -> Result<(), String> {
     platform_preflight()?;
-    markdown_assets::readiness()
+    document_ready(&runtime_dir()?)
+}
+
+fn document_ready(root: &Path) -> Result<(), String> {
+    runtime_assets::validate_runtime_dir(root).and_then(|()| ensure_document_notice())
 }
 
 /// 默认格式筛选包含 Media；缺少可选音频不能阻断文档/图片批次。
 /// 媒体资产在逐文件转录边界检查并明确报错，不触发联网。
 pub fn readiness_for_groups(groups: &[FormatGroup]) -> Result<(), String> {
+    platform_preflight()?;
     check_readiness_for_groups(groups, None)
 }
 
 /// 使用 GUI 已恢复的生效目录，不再读取或迁移来源配置。
 pub fn readiness_for_groups_at(groups: &[FormatGroup], runtime: &Path) -> Result<(), String> {
+    platform_preflight()?;
     check_readiness_for_groups(groups, Some(runtime))
 }
 
@@ -70,7 +82,6 @@ fn check_readiness_for_groups(
     groups: &[FormatGroup],
     runtime: Option<&Path>,
 ) -> Result<(), String> {
-    platform_preflight()?;
     let needs_document = groups
         .iter()
         .any(|group| !matches!(group, FormatGroup::Media));
@@ -78,9 +89,8 @@ fn check_readiness_for_groups(
     let mut problems = Vec::new();
     if needs_document {
         let result = match runtime {
-            Some(root) => markdown_assets::validate_runtime_dir(root)
-                .and_then(|()| markdown_assets::ensure_document_notice()),
-            None => markdown_assets::readiness(),
+            Some(root) => document_ready(root),
+            None => runtime_dir().and_then(|root| document_ready(&root)),
         };
         if let Err(error) = result {
             problems.push(format!("文档转换组件未就绪：{error}"));
@@ -90,7 +100,7 @@ fn check_readiness_for_groups(
         let check = |root: &Path| jchtools_xberg::xberg_runtime::validate_assets(root, "engine");
         let result = match runtime {
             Some(root) => check(root),
-            None => markdown_assets::runtime_dir().and_then(|root| check(&root)),
+            None => runtime_dir().and_then(|root| check(&root)),
         };
         if let Err(error) = result {
             problems.push(format!("共享 Xberg 引擎未就绪：{error}"));
@@ -107,14 +117,14 @@ fn check_readiness_for_groups(
 /// 让纯媒体环境（缺文档模型）与纯文档环境（缺媒体模型）都能进入转换页；
 /// 本次任务所选分组的精确检查在 [`run`] 启动前执行。
 pub fn page_readiness() -> Result<(), String> {
-    let document = readiness();
-    let media = markdown_assets::validate_media();
-    match (&document, &media) {
-        (Ok(()), _) | (_, Ok(())) => Ok(()),
-        (Err(document_error), Err(media_error)) => Err(format!(
-            "文档与媒体组件均未就绪：{document_error}；{media_error}"
-        )),
-    }
+    platform_preflight()?;
+    let root = runtime_dir().map_err(|error| format!("文档与媒体组件均未就绪：{error}"))?;
+    let Err(document_error) = document_ready(&root) else {
+        return Ok(());
+    };
+    runtime_assets::validate_media_at(&root).map_err(|media_error| {
+        format!("文档与媒体组件均未就绪：{document_error}；{media_error}")
+    })
 }
 
 pub fn run(
@@ -140,8 +150,9 @@ pub fn run(
             return Err("至少选择一组文件类型".to_string());
         }
         stage = "runtime_assets";
-        readiness_for_groups(&options.groups)?;
-        let runtime_dir = markdown_assets::runtime_dir()?;
+        platform_preflight()?;
+        let runtime_dir = runtime_dir()?;
+        check_readiness_for_groups(&options.groups, Some(&runtime_dir))?;
         if cancel.load(AtomicOrdering::Acquire) {
             events(Event::Started { total: 0 });
             return Ok(Summary {
@@ -347,7 +358,7 @@ fn convert_one_item(
     let deadline = markdown_document::Deadline::new(Duration::from_secs(options.timeout_secs));
     let media_dir = &item.media_dir;
     let outcome = if item.is_media {
-        convert_media(&item.source, &deadline, cancel).map(|markdown| {
+        convert_media(&item.source, runtime_dir, &deadline, cancel).map(|markdown| {
             markdown_document::DocumentOutput {
                 markdown,
                 warnings: Vec::new(),

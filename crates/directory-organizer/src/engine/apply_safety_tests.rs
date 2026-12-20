@@ -72,16 +72,9 @@ fn prepare_writes_no_standalone_settings_file() {
     let f = Fixture::new();
     f.write("a.txt", b"payload", 10);
     let _ = f.plan(base());
-    let entries: Vec<String> = fs::read_dir(&f.state)
-        .unwrap()
-        .map(|entry| entry.expect("无法读取状态目录项"))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
     assert!(
-        entries
-            .iter()
-            .all(|name| name == "tasks" || name == "organizer.lock" || name == "hash-cache.sqlite3"),
-        "状态目录只应含任务库、锁文件与跨运行哈希缓存（C-13），不得出现独立设置文件（不落盘/无导入导出）：{entries:?}"
+        !f.state.join("config").exists() && !f.state.join("config.sqlite3").exists(),
+        "本次任务规则不得写入共享偏好；只有任务快照可以保存本次规则"
     );
 }
 

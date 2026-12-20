@@ -1,0 +1,212 @@
+use super::*;
+use std::{sync::{Arc, Barrier}, thread};
+
+fn sqlite(root: &Path, name: &str, schema: &str) -> Connection {
+    let db = Connection::open(root.join(name)).unwrap();
+    db.execute_batch(schema).unwrap();
+    db
+}
+
+fn value(directory: &Path, name: &str, query: &str) -> String {
+    Connection::open_with_flags(directory.join(name), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .unwrap().query_row(query, [], |row| row.get(0)).unwrap()
+}
+
+fn end_legacy_session(root: &Path, name: &str) {
+    let removed = LEGACY.lock().unwrap().remove(&root.join(format!(".legacy-{name}.lock")));
+    assert!(removed.is_some());
+}
+
+#[test]
+fn simultaneous_first_access_commits_wal_history_and_its_numbered_log_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let old = sqlite(
+        root,
+        "scheduled-tasks.sqlite3",
+        include_str!("../../../../scheduled-tasks/src/schema.sql"),
+    );
+    old.execute_batch("PRAGMA user_version=7;").unwrap();
+    old.execute("INSERT INTO tasks(id, config, enabled) VALUES(9, ?1, 0)", ["{}"]).unwrap();
+    old.execute("INSERT INTO codeagent_refresh(singleton, task_id) VALUES(1, 9)", []).unwrap();
+    old.execute(
+        "INSERT INTO runs(id, task_id, started, trigger, status, command, directory, config)
+         VALUES(31, 9, 0, 'manual', 'success', '南区第六次', 'fixture', ?1)",
+        ["{}"],
+    ).unwrap();
+    fs::create_dir(root.join("scheduled-tasks-logs")).unwrap();
+    fs::write(root.join("scheduled-tasks-logs/31.log"), b"original\0log").unwrap();
+    fs::write(root.join("scheduled-tasks-logs/mine.txt"), b"outside group").unwrap();
+    let gate = Arc::new(Barrier::new(2));
+    let pair = thread::scope(|scope| {
+        let workers = [(), ()].map(|()| {
+            let gate = gate.clone();
+            scope.spawn(move || {
+                gate.wait();
+                group_dir(root, Group::ScheduledTasks).unwrap()
+            })
+        });
+        workers.map(|w| w.join().unwrap())
+    });
+    let target = &pair[0];
+    assert_eq!(target, &pair[1]);
+    assert_ne!(target, root);
+    assert_eq!(read_group_dir(root, Group::ScheduledTasks).unwrap(), *target);
+    assert_eq!(
+        value(target, "scheduled-tasks.sqlite3",
+            "SELECT codeagent_refresh.singleton || ':' || tasks.enabled || ':' || runs.command
+             FROM runs JOIN tasks ON tasks.id=runs.task_id
+             JOIN codeagent_refresh ON codeagent_refresh.task_id=tasks.id WHERE runs.id=31"),
+        "1:0:南区第六次"
+    );
+    assert_eq!(value(target, "scheduled-tasks.sqlite3", "SELECT CAST(user_version AS TEXT) FROM pragma_user_version"), "7");
+    assert_eq!(fs::read(target.join("scheduled-tasks-logs/31.log")).unwrap(), b"original\0log");
+    assert!(!target.join("scheduled-tasks-logs/mine.txt").exists());
+    assert!(root.join("scheduled-tasks-logs/mine.txt").is_file());
+    old.execute("UPDATE runs SET command='obsolete' WHERE id=31", []).unwrap();
+    assert_eq!(
+        value(&group_dir(root, Group::ScheduledTasks).unwrap(), "scheduled-tasks.sqlite3",
+            "SELECT command FROM runs WHERE id=31"),
+        "南区第六次"
+    );
+    fs::remove_file(target.join("scheduled-tasks.sqlite3")).unwrap();
+    assert!(group_dir(root, Group::ScheduledTasks).unwrap_err().contains("未创建空库"));
+}
+
+#[test]
+fn old_active_writer_and_interrupted_publish_preserve_original_and_retry_after_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let old = sqlite(
+        root,
+        "meeting.sqlite3",
+        include_str!("../../../../meeting-booking/src/schema.sql"),
+    );
+    old.execute("UPDATE meeting_state SET task='pending' WHERE id=1", []).unwrap();
+    old.execute_batch("BEGIN IMMEDIATE").unwrap();
+    old.execute("UPDATE meeting_state SET task='submitted' WHERE id=1", []).unwrap();
+    let group = Group::Meeting;
+    assert_eq!(read_group_dir(root, group).unwrap(), root);
+    assert!(!root.join("data").exists());
+    assert_eq!(group_dir(root, group).unwrap(), root);
+    assert_eq!(value(root, "meeting.sqlite3", "SELECT task FROM meeting_state"), "pending");
+    old.execute_batch("COMMIT").unwrap();
+    assert_eq!(group_dir(root, group).unwrap(), root, "仍有旧位置的使用者，不得切换写入");
+    end_legacy_session(root, "meeting-booking");
+    let target = root.join(group.destination());
+    assert_eq!(select(root, group, || Ok(()), |stage, destination| {
+        assert!(!destination.exists());
+        assert_eq!(value(stage, "meeting.sqlite3", "SELECT task FROM meeting_state"), "submitted");
+        assert!(stage.join(MARKER).is_file());
+        Err(io::Error::from(io::ErrorKind::StorageFull))
+    }).unwrap(), root);
+    assert!(!target.exists());
+    assert_eq!(value(root, "meeting.sqlite3", "SELECT task FROM meeting_state"), "submitted");
+    end_legacy_session(root, "meeting-booking");
+
+    // 模拟进程在提交前中断，OS 已释放锁但同卷暂存目录还在。
+    let stage = target.parent().unwrap().join(".migrate-meeting-booking-v1");
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join(MARKER), marker_header(group).replace("state=committed", "state=preparing")).unwrap();
+    fs::write(stage.join("meeting.sqlite3"), b"partial copy").unwrap();
+    assert_eq!(read_group_dir(root, group).unwrap(), root);
+    assert_eq!(group_dir(root, group).unwrap(), target);
+    assert_eq!(value(&target, "meeting.sqlite3", "SELECT task FROM meeting_state"), "submitted");
+    assert!(!stage.exists());
+}
+
+#[test]
+fn groups_do_not_select_uncommitted_targets_or_missing_sqlite_with_wal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("config")).unwrap();
+    assert!(read_group_dir(root, Group::Config).is_err());
+    assert!(group_dir(root, Group::Config).is_err());
+    fs::remove_dir(root.join("config")).unwrap();
+    fs::write(root.join("config.sqlite3-wal"), b"orphan transaction").unwrap();
+    assert!(group_dir(root, Group::Config).is_err());
+    assert!(!root.join("config.sqlite3").exists());
+    assert!(!root.join("config").exists());
+    assert!(read_group_dir(root, Group::Config).is_err());
+    let new_group = group_dir(root, Group::CrossClipboard).unwrap();
+    assert_ne!(new_group, root);
+    assert!(!new_group.join("cross-clipboard.json").exists());
+}
+
+#[test]
+fn config_copies_preferences_but_not_a_launcher_or_non_business_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let prefs = root.join("snap-ocr");
+    fs::create_dir(&prefs).unwrap();
+    fs::write(prefs.join("settings.json"), br#"{"hotkey":"Ctrl+Shift+O"}"#).unwrap();
+    fs::write(prefs.join("launcher.json"), b"existing installation pointer").unwrap();
+    let configuration = sqlite(root, "config.sqlite3", crate::xberg_settings::APP_SETTINGS_SCHEMA);
+    configuration.execute("INSERT INTO app_settings VALUES('theme','dark')", []).unwrap();
+    assert_eq!(read_group_dir(root, Group::Config).unwrap(), root);
+    let selected = group_dir(root, Group::Config).unwrap();
+    assert_eq!(value(&selected, "config.sqlite3", "SELECT value FROM app_settings WHERE key='theme'"), "dark");
+    assert_eq!(fs::read(selected.join("snap-ocr/settings.json")).unwrap(), br#"{"hotkey":"Ctrl+Shift+O"}"#);
+    assert!(!selected.join("snap-ocr/launcher.json").exists());
+    assert!(prefs.join("launcher.json").exists());
+}
+
+#[test]
+fn unknown_staging_and_invalid_business_inputs_are_not_overwritten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let group = Group::Config;
+    let stage = root.join(".migrate-config-v1");
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("user.txt"), b"keep").unwrap();
+    assert!(group_dir(root, group).unwrap_err().contains("归属不明"));
+    assert_eq!(fs::read(stage.join("user.txt")).unwrap(), b"keep");
+    fs::remove_dir_all(&stage).unwrap();
+    let _wrong_database = sqlite(root, "config.sqlite3", "CREATE TABLE unrelated(text_value TEXT);");
+    assert!(group_dir(root, group).unwrap_err().contains("缺少已知业务表"));
+    assert!(!root.join(group.destination()).exists());
+    fs::create_dir(root.join("scheduled-tasks-logs")).unwrap();
+    assert!(group_dir(root, Group::ScheduledTasks).unwrap_err().contains("缺少业务数据库"));
+}
+
+#[test]
+fn legacy_file_writer_delays_copy_until_all_fallback_users_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let group = Group::CrossClipboard;
+    fs::write(root.join("cross-clipboard.json"), b"last-ack").unwrap();
+    let writer = lock_file(&root.join("cross-clipboard.lock"), true).unwrap();
+    writer.lock().unwrap();
+    assert_eq!(group_dir(root, group).unwrap(), root);
+    fs::write(root.join("cross-clipboard.json"), b"new-ack").unwrap();
+    drop(writer);
+    assert_eq!(group_dir(root, group).unwrap(), root);
+    end_legacy_session(root, "cross-clipboard");
+    let selected = group_dir(root, group).unwrap();
+    assert_ne!(selected, root);
+    assert_eq!(fs::read(selected.join("cross-clipboard.json")).unwrap(), b"new-ack");
+}
+
+#[test]
+fn file_task_snapshot_preserves_plan_ids_and_does_not_move_user_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let task = root.join("tasks/20261220T142001-2b19ee06-ad01-43a0-aa5c-efa77fd934c0");
+    fs::create_dir_all(&task).unwrap();
+    let old = sqlite(
+        &task,
+        "task.sqlite3",
+        include_str!("../../../../file-core/src/schema.sql"),
+    );
+    old.execute(
+        "INSERT INTO actions(id,kind,source,body,selected,state)
+         VALUES(23,'move','input.txt','verified plan',1,'unconfirmed')",
+        [],
+    ).unwrap();
+    fs::write(task.join("notes.txt"), b"user file").unwrap();
+    let target = group_dir(root, Group::FileTasks).unwrap();
+    let moved = target.join("tasks").join(task.file_name().unwrap());
+    assert_eq!(value(&moved, "task.sqlite3", "SELECT state FROM actions WHERE id=23"), "unconfirmed");
+    assert!(!moved.join("notes.txt").exists());
+    assert_eq!(fs::read(task.join("notes.txt")).unwrap(), b"user file");
+}

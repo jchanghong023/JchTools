@@ -3,7 +3,7 @@ use super::super::{
     apply_codeagent_messages, apply_plan_readiness, ensure_snap_supervisor, exit_stopping,
     launch_markdown_conversion, load_plan_state, markdown, request_fail_page, settings,
     start_markdown_readiness, wake_event_loop, AppWindow, Arc, EventSender, FailRow, Instant,
-    ModelRc, PathBuf, PlanLoadSync, PlanQuery, PlanRow, PlanSnapshot, Rc, RefCell, RuleRow,
+    ModelRc, PageKey, PathBuf, PlanLoadSync, PlanQuery, PlanRow, PlanSnapshot, Rc, RefCell, RuleRow,
     SharedString, State, ToolRow,
 };
 use super::super::{
@@ -122,7 +122,8 @@ macro_rules! pump_properties {
 
 pump_properties! {
     acknowledge: (bool) _ set_acknowledge;
-    active_tool_id: (SharedString) get_active_tool_id set_active_tool_id;
+    active_page: (PageKey) get_active_page set_active_page;
+    active_page_title: (SharedString) _ set_active_page_title;
     busy: (bool) get_busy set_busy;
     codeagent_error: (SharedString) _ set_codeagent_error;
     codeagent_status: (SharedString) _ set_codeagent_status;
@@ -183,7 +184,6 @@ pump_properties! {
     quarantined_count: (i32) _ set_quarantined_count;
     ready: (bool) get_ready set_ready;
     rules: (ModelRc<RuleRow>) get_rules set_rules;
-    screen: (i32) get_screen set_screen;
     section: (i32) _ set_section;
     settings_audio_failed: (bool) _ set_settings_audio_failed;
     settings_audio_model_status: (SharedString) _ set_settings_audio_model_status;

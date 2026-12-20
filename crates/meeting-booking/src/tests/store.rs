@@ -24,6 +24,28 @@ fn task_with(phase: Phase, account: &str, epoch: &str) -> Task {
 }
 
 #[test]
+fn reopening_legacy_store_preserves_unconfirmed_submission() -> Result<()> {
+    fresh();
+    let root = store::root()?;
+    let old = rusqlite::Connection::open(root.join("meeting.sqlite3")).unwrap();
+    old.execute_batch(include_str!("../schema.sql")).unwrap();
+    let mut task = task_with(Phase::Review, "old-account", "old-epoch");
+    task.pending = Some("unconfirmed-id".into());
+    let json = serde_json::to_string(&task).unwrap();
+    old.execute("UPDATE meeting_state SET task=?1 WHERE id=1", [&json]).unwrap();
+    let before = read_task()?;
+    assert_eq!((before.id.as_str(), before.phase, before.account.as_str()), ("job", Phase::Review, "old-account"));
+    assert_eq!(before.pending.as_deref(), Some("unconfirmed-id"));
+    store::modify(|_, current| {
+        current.message = "等待核实".into();
+        Ok(())
+    })?;
+    assert_eq!(read_task()?.message, "等待核实");
+    assert_eq!(old.query_row("SELECT task FROM meeting_state WHERE id=1", [], |row| row.get::<_, String>(0)).unwrap(), json);
+    Ok(())
+}
+
+#[test]
 fn connect_read_identity_defaults() -> Result<()> {
     fresh();
     let db = store::connect()?;

@@ -104,7 +104,12 @@ pub(super) fn unix_time(secs: i64) -> SystemTime {
 
 /// 设定文件修改时间（替代已弃用的 filetime::set_file_mtime）。
 pub(super) fn set_mtime(path: &Path, time: SystemTime) {
-    fs::set_times(path, FileTimes::default().set_modified(time)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(FileTimes::default().set_modified(time))
+        .unwrap();
 }
 
 /// 多数计划类用例的基底配置：永久删除、开启不同名去重、关副本名清理。

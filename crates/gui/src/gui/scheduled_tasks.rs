@@ -5,7 +5,7 @@ use super::{mpsc, AppWindow, Cell, ComponentHandle, Duration, Rc, VecModel};
 use jchtools_scheduled_tasks::{
     self as scheduled, IntervalUnit, RunLog, RunRecord, Snapshot, Task,
 };
-use jchtools_ui::{ScheduledRunRow, ScheduledTaskRow};
+use jchtools_ui::{PageKey, ScheduledRunRow, ScheduledTaskRow};
 use slint::{Model, SharedString};
 use std::{
     collections::BTreeMap,
@@ -16,7 +16,6 @@ use std::{
     },
 };
 
-const SCREEN: i32 = 9;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(600);
 type Selection = (Option<i64>, Option<i64>);
 
@@ -47,8 +46,8 @@ enum VisibilityChange {
     Enter(ObservationWorker),
 }
 
-fn change_visibility(active: &ActiveObservation, screen: i32, visible: bool) -> VisibilityChange {
-    if visible != (screen == SCREEN) {
+fn change_visibility(active: &ActiveObservation, screen: PageKey, visible: bool) -> VisibilityChange {
+    if visible != (screen == PageKey::ScheduledTasks) {
         return VisibilityChange::Ignore;
     }
     if visible {
@@ -134,7 +133,7 @@ fn selection(ui: &AppWindow) -> Selection {
 }
 
 fn refresh(ui: &AppWindow, active: &ActiveObservation, revision: &AtomicU64) {
-    if ui.get_screen() != SCREEN || ui.get_scheduled_pending() {
+    if ui.get_active_page() != PageKey::ScheduledTasks || ui.get_scheduled_pending() {
         return;
     }
     if let Some(session) = lock(active).as_ref() {
@@ -231,6 +230,7 @@ fn observe<Db: TaskSource>(
     }
 }
 
+#[cfg(not(windows))]
 fn start_service(ui: &AppWindow, data: Arc<Mutex<PageData>>) -> std::thread::JoinHandle<()> {
     jchtools_foundation::perf_span!("gui_startup_scheduled_tasks_dispatch");
     let weak = ui.as_weak();
@@ -245,6 +245,7 @@ fn start_service(ui: &AppWindow, data: Arc<Mutex<PageData>>) -> std::thread::Joi
     })
 }
 
+#[cfg(any(test, not(windows)))]
 fn check_startup(ensure: impl FnOnce() -> Result<(), String>, report_error: impl FnOnce(String)) {
     jchtools_foundation::perf_span!("gui_startup_scheduled_tasks_check");
     let result = ensure();
@@ -518,6 +519,7 @@ fn status_error(ui: &AppWindow, data: &Mutex<PageData>, error: Option<String>) {
     }
 }
 
+#[cfg(any(test, not(windows)))]
 fn report_start_failure(ui: &AppWindow, data: &Mutex<PageData>, error: String) {
     if !ui.get_scheduled_pending() && ui.get_scheduled_error().is_empty() {
         status_error(ui, data, Some(error));
@@ -874,6 +876,12 @@ impl Runtime for Desktop {
         ui: &AppWindow,
         data: Arc<Mutex<PageData>>,
     ) -> Option<std::thread::JoinHandle<()>> {
+        #[cfg(windows)]
+        {
+            let _ = (ui, data);
+            None
+        }
+        #[cfg(not(windows))]
         Some(start_service(ui, data))
     }
 
@@ -988,7 +996,7 @@ fn wire_with(ui: &AppWindow, runtime: impl Runtime) -> Rc<ScheduledObserver> {
             let (Some(ui), Some(observer)) = (weak.upgrade(), observer.upgrade()) else {
                 return;
             };
-            let worker = match change_visibility(&observer.active, ui.get_screen(), visible) {
+            let worker = match change_visibility(&observer.active, ui.get_active_page(), visible) {
                 VisibilityChange::Ignore => return,
                 VisibilityChange::Leave => {
                     observer.timer.stop();
@@ -1016,7 +1024,7 @@ fn wire_with(ui: &AppWindow, runtime: impl Runtime) -> Rc<ScheduledObserver> {
                 });
         }
     };
-    visibility(ui.get_screen() == SCREEN);
+    visibility(ui.get_active_page() == PageKey::ScheduledTasks);
     ui.on_scheduled_visible_changed(visibility);
     observer
 }
@@ -1029,7 +1037,7 @@ fn apply_observation(
     observed_revision: u64,
     message: Message,
 ) {
-    if ui.get_screen() != SCREEN
+    if ui.get_active_page() != PageKey::ScheduledTasks
         || visible.strong_count() == 0
         || revision.load(Ordering::Relaxed) != observed_revision
     {
@@ -1347,7 +1355,7 @@ mod tests {
 
     fn controller() -> (AppWindow, Rc<ControlledRuntime>, Rc<ScheduledObserver>) {
         let view = super::super::model_fixture::model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         let runtime = Rc::new(ControlledRuntime::default());
         let observer = wire_with(&view, Rc::clone(&runtime));
         (view, runtime, observer)
@@ -1431,7 +1439,7 @@ mod tests {
     #[test]
     fn changing_log_selection_blocks_export_until_matching_log_is_ready() {
         let view = super::super::model_fixture::model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         view.set_scheduled_directory("work".into());
         let data = Mutex::new(PageData::default());
         let revision = AtomicU64::new(0);
@@ -1470,7 +1478,7 @@ mod tests {
     #[test]
     fn export_writes_the_log_requested_before_the_dialog_was_opened() {
         let view = super::super::model_fixture::model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         let data = Mutex::new(PageData::default());
         let active = Arc::new(());
         let visible = Arc::downgrade(&active);
@@ -1507,7 +1515,7 @@ mod tests {
     #[test]
     fn observation_recovers_without_overwriting_an_editor_error() {
         let view = super::super::model_fixture::model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         let data = Mutex::new(PageData::default());
         let active = Arc::new(());
         let visible = Arc::downgrade(&active);
@@ -1544,7 +1552,7 @@ mod tests {
     #[test]
     fn pending_action_defers_observation_and_failed_save_keeps_the_editor_open() {
         let view = super::super::model_fixture::model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         view.set_scheduled_log_open(true);
         view.set_scheduled_editor_open(true);
         let revision = AtomicU64::new(0);
@@ -1590,7 +1598,7 @@ mod tests {
         assert!(begin_action(&view, &data, &revision));
         finish_action(&view, &data, Ok(()), true);
         assert!(!view.get_scheduled_editor_open());
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         refresh(&view, &observation, &revision);
         assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
         *lock(&observation) = None;
@@ -1774,9 +1782,9 @@ mod tests {
 
         view.invoke_scheduled_select_run("10".into());
         let queued = collect(0);
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         view.invoke_scheduled_visible_changed(false);
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         view.invoke_scheduled_visible_changed(true);
         for reply in queued {
             reply.apply(&view);
@@ -1807,7 +1815,7 @@ mod tests {
     #[test]
     fn snapshot_controls_task_actions_and_failed_poll_keeps_last_known_tasks() {
         let view = super::super::model_fixture::model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         let data = Mutex::new(PageData::default());
         let revision = AtomicU64::new(1);
         let active = Arc::new(());
@@ -1886,7 +1894,7 @@ mod tests {
     #[test]
     fn log_results_must_match_the_current_page_selection_and_revision() {
         let view = super::super::model_fixture::model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         view.set_scheduled_log_open(true);
         view.set_scheduled_selected("7".into());
         view.set_scheduled_selected_run("10".into());
@@ -1914,9 +1922,9 @@ mod tests {
 
         apply(2, Message::Log(10, Ok(log.clone())));
         apply(3, Message::Log(9, Ok(run_log(9))));
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         apply(3, Message::Log(10, Ok(log.clone())));
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::ScheduledTasks);
         view.set_scheduled_log_open(false);
         apply(3, Message::History(7, Err("已关闭的面板不弹错".into())));
         apply(3, Message::Log(10, Ok(log.clone())));

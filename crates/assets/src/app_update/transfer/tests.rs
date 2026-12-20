@@ -241,6 +241,21 @@ fn recovery_rejects_missing_truncated_and_no_longer_new_installers() {
 }
 
 #[test]
+fn reclaim_removes_stale_index_without_removing_unknown_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let package = cache_fixture(dir, APP_VERSION, PAYLOAD);
+    fs::create_dir(dir.join("installer.part")).unwrap();
+    let kept = dir.join("installer.part/user-data");
+    fs::write(&kept, b"keep").unwrap();
+    reclaim(dir);
+    assert_eq!(ready(dir).unwrap(), None);
+    assert!(!package.exists());
+    assert!(!dir.join(READY_INDEX).exists());
+    assert_eq!(fs::read(kept).unwrap(), b"keep");
+}
+
+#[test]
 fn broken_installer_stream_does_not_replace_previous_ready_package() {
     struct Interrupted;
     impl Read for Interrupted {

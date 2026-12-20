@@ -98,7 +98,7 @@ fn configuration_only_reads_its_selected_directory() {
     let (path, settings) = configuration(Ok(dir.path().to_path_buf()));
     assert_eq!(settings.unwrap().repository, "");
     let path = path.unwrap();
-    assert_eq!(path.parent(), Some(dir.path()));
+    assert_eq!(path, dir.path().join("data/cross-clipboard/cross-clipboard.json"));
     std::fs::write(&path, b"not-json").unwrap();
     assert!(configuration(Ok(dir.path().to_path_buf()))
         .1
@@ -121,6 +121,27 @@ fn configuration_only_reads_its_selected_directory() {
         configuration(Err("无配置目录".into())).1.err().as_deref(),
         Some("无配置目录")
     );
+}
+
+#[test]
+fn configuration_loads_legacy_repository_and_receipts_after_relocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("cross-clipboard.json");
+    let fixture = Settings {
+        repository: "git@host:legacy".into(),
+        paused: true,
+        received: [("repo".into(), "confirmed".into())].into(),
+        pending: [("repo".into(), "unconfirmed".into())].into(),
+    };
+    fixture.save(&legacy).unwrap();
+    let (path, loaded) = configuration(Ok(dir.path().to_owned()));
+    assert_eq!(path.unwrap(), dir.path().join("data/cross-clipboard/cross-clipboard.json"));
+    let loaded = loaded.unwrap();
+    assert_eq!(loaded.repository, fixture.repository);
+    assert!(loaded.paused);
+    assert_eq!(loaded.received, fixture.received);
+    assert_eq!(loaded.pending, fixture.pending);
+    assert_eq!(Settings::load(&legacy).unwrap().pending, fixture.pending);
 }
 
 #[test]

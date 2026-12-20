@@ -726,6 +726,11 @@ fn scoped_main_binary_targets_reach_disk_without_credentials() {
             exit_code = 1,
             "主程序子模块异常退出"
         );
+        tracing::info!(
+            target: "jchtools_background::service",
+            event = "background_ready",
+            "统一后台已就绪"
+        );
         tracing::error!(
             target: "third_party_engine",
             event = "review_f35_foreign_body",
@@ -742,6 +747,7 @@ fn scoped_main_binary_targets_reach_disk_without_credentials() {
         captured.contains("event=review_f35_control"),
         "必须实际启用默认 INFO 诊断"
     );
+    assert!(captured.contains("event=background_ready"));
     let failure = captured
         .lines()
         .find(|line| line.contains("event=review_f35_application_failed"))
@@ -1232,8 +1238,6 @@ fn internal_process_roles_are_identified() {
         ("--system-pressure-service", "system-pressure-service"),
         ("--codeagent-service", "codeagent-service"),
         ("--xberg-broker", "xberg-broker"),
-        ("--service", "snap-ocr-service"),
-        ("--service--autostart", "snap-ocr-service"),
     ] {
         assert_eq!(role_for_mode(Some(OsStr::new(flag))), expected);
     }
@@ -1261,9 +1265,47 @@ fn cli_process_role_uses_executable_identity_and_preserves_broker_mode() {
         "gui"
     );
     assert_eq!(role_for_process(None, None), "unknown");
+}
+
+#[test]
+fn background_roles_follow_the_distributed_or_cargo_image_and_exact_modes() {
+    use std::ffi::OsStr;
+
+    for image in ["JchTools.Background.exe", "JCHTOOLS-BACKGROUND.EXE"] {
+        for (mode, role) in [
+            (None, "background"),
+            (Some("--service"), "background"),
+            (Some("--service--autostart"), "background"),
+            (Some("--service--xberg"), "background-temporary"),
+            (Some("--maintenance-autostart"), "background-maintenance"),
+            (Some("--xberg-broker"), "xberg-broker"),
+        ] {
+            assert_eq!(
+                role_for_process(Some(Path::new(image)), mode.map(OsStr::new)),
+                role
+            );
+        }
+    }
     assert_eq!(
-        role_for_process(Some(Path::new("snap-ocr-worker.exe")), None),
-        "snap-ocr-worker"
+        role_for_process(
+            Some(Path::new("snap-ocr-worker.exe")),
+            Some(OsStr::new("--service"))
+        ),
+        "unknown"
+    );
+    assert_eq!(
+        role_for_process(
+            Some(Path::new("JchTools.exe")),
+            Some(OsStr::new("--service--xberg"))
+        ),
+        "gui"
+    );
+    assert_eq!(
+        role_for_process(
+            Some(Path::new("JchTools.exe")),
+            Some(OsStr::new("--maintenance-stop"))
+        ),
+        "desktop-maintenance"
     );
 }
 

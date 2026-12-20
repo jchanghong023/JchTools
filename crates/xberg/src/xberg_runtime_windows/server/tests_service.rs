@@ -1,4 +1,5 @@
 use super::super::*;
+use super::retire_idle;
 use std::cell::Cell;
 use std::io::Cursor;
 
@@ -60,6 +61,14 @@ struct MemoryConnection {
     output: Vec<u8>,
     response: mpsc::Sender<Vec<u8>>,
     wait_for_drain: Option<mpsc::Receiver<()>>,
+    gone: Arc<AtomicBool>,
+    closed: mpsc::Sender<()>,
+}
+
+impl Drop for MemoryConnection {
+    fn drop(&mut self) {
+        let _ = self.closed.send(());
+    }
 }
 
 impl Read for MemoryConnection {
@@ -104,7 +113,23 @@ impl BrokerPipe for MemoryConnection {
     }
 
     fn maintenance_allowed(&self) -> bool {
-        false
+        true
+    }
+
+    fn client_process(&self) -> Caller {
+        Caller::Unconfirmed
+    }
+
+    fn client_gone(&self, _: &Caller) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+}
+
+struct ClientLifetime(Arc<AtomicBool>);
+
+impl Drop for ClientLifetime {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -113,6 +138,8 @@ struct MemoryClient {
     response: mpsc::Receiver<Vec<u8>>,
     begin: Option<mpsc::Sender<()>>,
     drain: Option<mpsc::Sender<()>>,
+    gone: ClientLifetime,
+    closed: mpsc::Receiver<()>,
 }
 
 impl MemoryClient {
@@ -133,6 +160,8 @@ fn queue_client(
     let (response_tx, response) = mpsc::channel();
     let (begin, wait_for_read) = mpsc::channel();
     let (drain, wait_for_drain) = mpsc::channel();
+    let (closed, closing) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
     queue
         .send(MemoryConnection {
             input: Cursor::new(input),
@@ -141,6 +170,8 @@ fn queue_client(
             output: Vec::new(),
             response: response_tx,
             wait_for_drain: pause_drain.then_some(wait_for_drain),
+            gone: Arc::clone(&gone),
+            closed,
         })
         .unwrap();
     MemoryClient {
@@ -148,6 +179,8 @@ fn queue_client(
         response,
         begin: pause_read.then_some(begin),
         drain: pause_drain.then_some(drain),
+        gone: ClientLifetime(gone),
+        closed: closing,
     }
 }
 
@@ -198,7 +231,7 @@ fn hosted_listener_isolates_bad_clients_and_waits_for_stopping_response_to_drain
     let stop = queue_client(&queue, request("s1", "broker-stop"), true, true);
     stop.entered.recv_timeout(WAIT).unwrap();
     assert!(
-        !retire_idle(Some(host)),
+        !retire_idle(Some(host), || false),
         "仍未读完整的本地连接阻止宿主空闲退休"
     );
     assert!(!host.stopping.load(Ordering::Acquire));
@@ -219,6 +252,61 @@ fn hosted_listener_isolates_bad_clients_and_waits_for_stopping_response_to_drain
     drop(queue);
     stopped_listening.recv_timeout(WAIT).unwrap();
     FileExt::try_lock_exclusive(&contender).expect("监听结束后必须交还会话锁");
+}
+
+#[test]
+fn explicit_leases_hold_the_host_until_the_last_client_leaves() {
+    struct StopOnDrop<'a>(&'a OnceLock<Arc<HostedState>>);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            if let Some(host) = self.0.get() {
+                host.stopping.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (queue, incoming) = mpsc::channel();
+    // MemoryBroker creates its first pipe from a queued connection, before
+    // notifying the launcher that the listener is ready.
+    let first = queue_client(&queue, request("one", "broker-lease"), false, false);
+    let host = OnceLock::new();
+    let _stop_on_drop = StopOnDrop(&host);
+    let (stopped, stopped_listening) = mpsc::channel();
+    launch_host(
+        &host,
+        WAIT,
+        MemoryBroker {
+            root: root.path().to_owned(),
+            incoming,
+            saturated: Cell::new(false),
+            stopped_listening: Some(stopped),
+        },
+    )
+    .unwrap();
+    let host = host.get().unwrap();
+    let second = queue_client(&queue, request("two", "broker-lease"), false, false);
+    assert_eq!(first.response()["ok"], true);
+    assert_eq!(second.response()["ok"], true);
+    first.gone.0.store(true, Ordering::Release);
+    first.closed.recv_timeout(WAIT).unwrap();
+    assert!(!retire_idle_with(Some(host), || false, || panic!("另一个租约有效时不得抢占接管")));
+    let maintenance = queue_client(&queue, request("update", "broker-update-stop"), false, false);
+    assert_eq!(maintenance.response()["ok"], false);
+    assert!(!host.stopping.load(Ordering::Acquire));
+    // Explicit stop reserves the same gate, but cannot claim completion while
+    // the surviving connection is alive.
+    let stop = queue_client(&queue, request("stop", "broker-stop"), false, false);
+    assert_eq!(stop.response()["stopping"], true);
+    assert!(wait_for_stop(Some(host), Duration::ZERO).is_err());
+    assert!(!retire_idle(Some(host), || false));
+    let new = queue_client(&queue, request("late", "broker-lease"), false, false);
+    assert_eq!(new.response()["ok"], false);
+    second.gone.0.store(true, Ordering::Release);
+    second.closed.recv_timeout(WAIT).unwrap();
+    wait_for_stop(Some(host), WAIT).unwrap();
+    drop(queue);
+    stopped_listening.recv_timeout(WAIT).unwrap();
 }
 
 #[test]

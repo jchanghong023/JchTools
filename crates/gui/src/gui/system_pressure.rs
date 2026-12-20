@@ -1,6 +1,6 @@
 //! 系统压力记录：仅在页面可见时观察，手动操作独立于观察生命周期。
 use super::welink_forwarding::{PageDelivery, PageRuntime, SlintPage};
-use super::{mpsc, AppWindow, ComponentHandle, Duration, Rc, RefCell};
+use super::{mpsc, AppWindow, ComponentHandle, Duration, PageKey, Rc, RefCell};
 use jchtools_system_pressure::{self as pressure, Snapshot};
 use std::{
     path::{Path, PathBuf},
@@ -10,7 +10,6 @@ use std::{
     },
 };
 
-const SCREEN: i32 = 10;
 
 struct Observation {
     _visible: Arc<()>,
@@ -23,7 +22,7 @@ impl PressureObserver {
         view: &impl PressureView,
         visible: bool,
     ) -> Option<(Weak<()>, mpsc::Receiver<()>)> {
-        if visible != (view.screen() == SCREEN) {
+        if visible != (view.screen() == PageKey::SystemPressure) {
             return None;
         }
         let mut observation = self.observation.borrow_mut();
@@ -166,7 +165,7 @@ fn observe(
 }
 
 trait PressureView {
-    fn screen(&self) -> i32;
+    fn screen(&self) -> PageKey;
     fn path(&self) -> slint::SharedString;
     fn set_path(&self, path: &Path);
     fn pending(&self) -> bool;
@@ -185,8 +184,8 @@ trait PressureView {
 }
 
 impl PressureView for AppWindow {
-    fn screen(&self) -> i32 {
-        self.get_screen()
+    fn screen(&self) -> PageKey {
+        self.get_active_page()
     }
 
     fn path(&self) -> slint::SharedString {
@@ -247,7 +246,7 @@ impl ActionState {
     }
 
     fn apply(&self, view: &impl PressureView, visible: &Weak<()>, sample: &Sample) {
-        if view.screen() != SCREEN || visible.strong_count() == 0 {
+        if view.screen() != PageKey::SystemPressure || visible.strong_count() == 0 {
             return;
         }
         if let Some(path) = &sample.path {
@@ -345,7 +344,7 @@ where
             });
         }
     };
-    visibility(ui.get_screen() == SCREEN);
+    visibility(ui.get_active_page() == PageKey::SystemPressure);
     ui.on_pressure_visible_changed(visibility);
     observer
 }
@@ -404,7 +403,7 @@ mod tests {
     #[test]
     fn polling_cannot_overwrite_command_progress_or_publish_an_old_sample() {
         let view = model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         let state = ActionState::default();
         let active = Arc::new(());
         let visible = Arc::downgrade(&active);
@@ -425,12 +424,12 @@ mod tests {
             "只更新路径，不覆盖命令状态"
         );
 
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         state.finish(&view, Some(Path::new("other.csv")), &snapshot(true, None));
         assert!(!view.pending());
         assert!(view.get_system_pressure_running(), "切页也应接收命令终态");
         assert_eq!(view.path().as_str(), "pressure.csv");
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         state.apply(&view, &visible, &old);
         assert!(
             view.get_system_pressure_running(),
@@ -439,10 +438,10 @@ mod tests {
 
         old.revision = state.revision.load(Ordering::Relaxed);
         old.path = None;
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         state.apply(&view, &visible, &old);
         assert!(view.get_system_pressure_running(), "切页后不消费观察结果");
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         drop(active);
         state.apply(&view, &visible, &old);
         assert!(
@@ -454,7 +453,7 @@ mod tests {
     #[test]
     fn fresh_health_observation_replaces_failed_command_without_another_action() {
         let view = model();
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         let state = ActionState::default();
         let active = Arc::new(());
         let visible = Arc::downgrade(&active);
@@ -532,10 +531,10 @@ mod tests {
             },
         );
         assert!(!runtime.run_one(), "普通启动不查询或启动记录");
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         view.invoke_system_pressure_start();
         view.invoke_system_pressure_stop();
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         assert!(runtime.run_one());
         assert!(!runtime.run_one(), "挂起的启动请求不能被重复操作打断");
         assert!(view.pending() && !view.get_system_pressure_running());
@@ -548,9 +547,9 @@ mod tests {
             "pressure.csv：文件占用"
         );
 
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         view.invoke_system_pressure_stop();
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         assert!(runtime.run_one());
         assert!(runtime.display_one(&view));
         assert!(!view.pending() && !view.get_system_pressure_running());
@@ -567,7 +566,7 @@ mod tests {
         let observer = PressureObserver::default();
         let runtime = MemoryRuntime::default();
         let set_visible = |visible, path, sample| {
-            view.set_screen(if visible { SCREEN } else { 0 });
+            view.set_active_page(if visible { PageKey::SystemPressure } else { PageKey::Organizer });
             observer
                 .update_visibility(&view, visible, &runtime, Source { path, sample }, |_| false);
         };
@@ -598,7 +597,7 @@ mod tests {
         let observer = PressureObserver::default();
         let view = model();
         assert!(observer.visibility(&view, true).is_none());
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         let (active, stop) = observer.visibility(&view, true).unwrap();
         assert_eq!(
             view.get_system_pressure_status().as_str(),
@@ -626,11 +625,11 @@ mod tests {
         assert!(active.upgrade().is_some(), "过期通知不能停止当前观察");
         assert_eq!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
 
-        view.set_screen(0);
+        view.set_active_page(PageKey::Organizer);
         assert!(observer.visibility(&view, false).is_none());
         assert!(active.upgrade().is_none());
         assert_eq!(stop.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-        view.set_screen(SCREEN);
+        view.set_active_page(PageKey::SystemPressure);
         let (returned, _) = observer.visibility(&view, true).unwrap();
         assert!(returned.upgrade().is_some());
         assert!(active.upgrade().is_none());

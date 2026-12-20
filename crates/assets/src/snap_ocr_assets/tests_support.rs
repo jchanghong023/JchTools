@@ -12,9 +12,6 @@ pub(super) struct ComponentGuard {
     /// 进入用例前的覆盖变量旧值：drop 时恢复而不是无条件删除——隔离根必须
     /// 在本用例结束后仍然生效（监督线程常驻，任意时刻可能读资产根）。
     previous: Option<std::ffi::OsString>,
-    /// bundled worker 覆盖旧值（S7-02 用例设置）：drop 时同样恢复，避免
-    /// 泄漏到同进程其他用例的 bundled_worker() 读取。
-    previous_worker: Option<std::ffi::OsString>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -23,13 +20,11 @@ pub(super) fn redirect_component_env() -> ComponentGuard {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let previous = std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT");
-    let previous_worker = std::env::var_os("JCHTOOLS_TEST_BUNDLED_WORKER");
     let root = tempfile::tempdir().expect("创建资产根目录");
     std::env::set_var("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT", root.path());
     ComponentGuard {
         root,
         previous,
-        previous_worker,
         _lock: lock,
     }
 }
@@ -42,13 +37,15 @@ impl Drop for ComponentGuard {
             }
             None => std::env::remove_var("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT"),
         }
-        match self.previous_worker.clone() {
-            Some(value) => {
-                std::env::set_var("JCHTOOLS_TEST_BUNDLED_WORKER", value);
-            }
-            None => std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER"),
-        }
     }
+}
+
+pub(super) fn write_background(root: &std::path::Path, bytes: &[u8]) -> std::path::PathBuf {
+    let directory = root.join("install");
+    std::fs::create_dir_all(&directory).expect("创建隔离的安装目录");
+    let target = directory.join(jchtools_foundation::app_identity::BACKGROUND_EXE);
+    std::fs::write(&target, bytes).expect("预置随包后台");
+    target
 }
 
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {

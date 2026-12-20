@@ -243,6 +243,12 @@ pub fn preflight_root(
     fsutil::root_inside_git_project(&root)?;
     Ok((root, protected))
 }
+/// 只读取同一状态根下已提交的任务库位置；未迁移时仍能查看旧计划。
+pub fn task_directories(state: &Path) -> Result<PathBuf> {
+    use jchtools_foundation::app_paths::{read_group_dir, Group};
+    Ok(read_group_dir(state, Group::FileTasks).map_err(anyhow::Error::msg)?.join("tasks"))
+}
+
 /// prepare 与 extract 共用的任务库创建：持全局锁 → 任务目录命名 → 建库 →
 /// 初始化事务写入 root/config/status/summary/created/state_dir → 提交。
 /// 返回的锁守卫必须由调用方持有到任务结束（drop 即释放互斥）。
@@ -253,8 +259,10 @@ pub fn create_task_db(
     context: TaskContext,
     status: &str,
 ) -> Result<(fsutil::RootGuard, Job)> {
+    use jchtools_foundation::app_paths::{group_dir, Group};
+    let data = group_dir(state, Group::FileTasks).map_err(anyhow::Error::msg)?;
     let guard = fsutil::RootGuard::acquire(state)?;
-    let directory = state.join("tasks").join(format!(
+    let directory = data.join("tasks").join(format!(
         "{}-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%S"),
         uuid::Uuid::new_v4()

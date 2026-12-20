@@ -4,7 +4,7 @@ use super::{
     scan_cancelable, selected_xberg_extension, supported_formats, write_new_markdown_cancelable,
     FormatGroup, OccupiedIndex, Options,
 };
-use crate::markdown_assets::tests_support::redirect_component_env;
+use crate::engine_tests::isolate_assets;
 use crate::markdown_document::{Deadline, MediaFile};
 use jchtools_file_core::platform::compare_names_ordinal_ignore_case as compare_names;
 use serde_json::json;
@@ -997,6 +997,7 @@ fn run_rejects_zero_timeout_and_empty_groups() {
 fn convert_media_cancelled_before_assets() {
     let error = convert_media(
         Path::new("a.mp4"),
+        Path::new("unused"),
         &Deadline::new(Duration::from_secs(60)),
         &AtomicBool::new(true),
     )
@@ -1009,12 +1010,12 @@ fn convert_media_missing_assets_reports_download_hint() {
     if super::platform_preflight().is_err() {
         return;
     }
-    let guard = redirect_component_env();
+    let guard = isolate_assets();
     let empty_runtime = guard.root.path().join("empty-runtime");
     fs::create_dir_all(&empty_runtime).unwrap();
-    guard.set_runtime_dir(&empty_runtime);
     let error = convert_media(
         Path::new("a.mp4"),
+        &empty_runtime,
         &Deadline::new(Duration::from_secs(60)),
         &AtomicBool::new(false),
     )
@@ -1030,6 +1031,7 @@ fn convert_media_rejects_non_utf8_path() {
     name.push(".mp4");
     let error = convert_media(
         &PathBuf::from(name),
+        Path::new("unused"),
         &Deadline::new(Duration::from_secs(60)),
         &AtomicBool::new(false),
     )
@@ -1042,7 +1044,7 @@ fn run_media_cancel_at_file_start_reports_cancelled() {
     if super::platform_preflight().is_err() {
         return;
     }
-    let guard = redirect_component_env();
+    let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
     guard.set_runtime_dir(&runtime);
     let io_temp = tempfile::tempdir().unwrap();
@@ -1081,7 +1083,7 @@ fn run_media_missing_audio_assets_fails_file() {
     if super::platform_preflight().is_err() {
         return;
     }
-    let guard = redirect_component_env();
+    let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
     guard.set_runtime_dir(&runtime);
     let io_temp = tempfile::tempdir().unwrap();
@@ -1114,7 +1116,7 @@ fn run_media_prescan_cancel_stops_without_files() {
     if super::platform_preflight().is_err() {
         return;
     }
-    let guard = redirect_component_env();
+    let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
     guard.set_runtime_dir(&runtime);
     let io_temp = tempfile::tempdir().unwrap();
@@ -1141,7 +1143,7 @@ fn run_media_scan_failure_is_reported_as_file_event() {
     if super::platform_preflight().is_err() {
         return;
     }
-    let guard = redirect_component_env();
+    let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
     guard.set_runtime_dir(&runtime);
     let io_temp = tempfile::tempdir().unwrap();
@@ -1181,7 +1183,7 @@ fn readiness_for_groups_at_checks_requested_scenarios() {
     if super::platform_preflight().is_err() {
         return;
     }
-    let guard = redirect_component_env();
+    let guard = isolate_assets();
     let document_tree = build_runtime_tree(&guard.root.path().join("doc"), "document");
     assert!(
         super::readiness_for_groups_at(&[FormatGroup::Pdf], &document_tree).is_ok(),
@@ -1195,16 +1197,38 @@ fn readiness_for_groups_at_checks_requested_scenarios() {
 }
 
 #[test]
+fn media_only_enables_the_page_without_enabling_document_conversion() {
+    if super::platform_preflight().is_err() {
+        assert!(super::readiness_for_groups(&[FormatGroup::Media])
+            .unwrap_err()
+            .contains("Windows 11"));
+        return;
+    }
+    let guard = isolate_assets();
+    let media_tree = build_runtime_tree(&guard.root.path().join("media"), "media");
+    guard.set_runtime_dir(&media_tree);
+    assert!(super::page_readiness().is_ok());
+    assert!(super::readiness_for_groups(&[FormatGroup::Media]).is_ok());
+    for groups in [vec![FormatGroup::Pdf], vec![FormatGroup::Pdf, FormatGroup::Media]] {
+        assert!(super::readiness_for_groups(&groups)
+            .unwrap_err()
+            .contains("文档转换组件未就绪"));
+    }
+}
+
+#[test]
 fn page_readiness_requires_either_scenario() {
     if super::platform_preflight().is_err() {
         return;
     }
-    let guard = redirect_component_env();
+    let guard = isolate_assets();
     let error = super::page_readiness().unwrap_err();
     assert!(error.contains("均未就绪"), "{error}");
 
     let document_tree = build_runtime_tree(&guard.root.path().join("doc"), "document");
     guard.set_runtime_dir(&document_tree);
+    super::readiness_for_groups(&[FormatGroup::Pdf, FormatGroup::Images, FormatGroup::Media])
+        .expect("缺少音频组件不能阻止包含文档的默认批次");
     assert!(
         super::page_readiness().is_ok(),
         "文档场景就绪即可进入转换页（缺媒体模型不阻断）"

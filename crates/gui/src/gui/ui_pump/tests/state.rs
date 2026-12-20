@@ -4,9 +4,10 @@ use super::super::super::{
         apply_idle_directory_messages, apply_theme, invalidate, refresh_scope_notice,
         reset_tool_list, sync_ready_after_directory,
     },
-    Config, FailChannelMsg, IdleDirectoryMessage, IdleDirectoryRequest, RuntimeMode, Tool,
+    Config, FailChannelMsg, IdleDirectoryMessage, IdleDirectoryRequest, PageKey, RuntimeMode, Tool,
 };
 use super::*;
+use jchtools_ui::ToolCategory;
 use slint::Model;
 
 #[test]
@@ -196,10 +197,10 @@ fn theme_uses_system_for_unknown_setting_and_tool_reset_restores_searchable_cata
     let tools = ui.tools.borrow();
     assert!(tools
         .iter()
-        .any(|row| row.id == "directory-organizer" && !row.name.is_empty()));
+        .any(|row| row.page == PageKey::Organizer && row.name == "目录整理"));
     assert!(tools
         .iter()
-        .any(|row| row.id == "recursive-extract" && !row.category.is_empty()));
+        .any(|row| row.page == PageKey::Extract && row.category == ToolCategory::Files));
 }
 
 fn fail_page(
@@ -280,7 +281,7 @@ fn failure_page_keeps_current_cursor_and_ignores_stale_task_results() {
 #[test]
 fn refresh_only_fetches_visible_current_page_during_extract() {
     let (pump, ui) = fixture();
-    *ui.screen.borrow_mut() = 2;
+    ui.set_active_page(PageKey::Extract);
     ui.set_panel(2);
     let now = std::time::Instant::now() + super::super::FAIL_REFRESH_MIN;
     pump.refresh_fail_list(&ui, || now);

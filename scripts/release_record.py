@@ -1,0 +1,205 @@
+"""正式发布原件、身份与状态记录的公共合同."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, TypeIs
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = "jchanghong023/JchTools"
+WORKFLOW = ".github/workflows/release.yml"
+XBERG_SOURCE = "https://api.github.com/repos/jchanghong023/xberg/releases/latest"
+RECORD_NAME = "release-record.json"
+INSTALLER_PREFIX = "秒启工具箱-安装版-x64-"
+VERIFY_GROUP = re.compile(r"verify[0-9a-f]{8,32}")
+DECIMAL_ID = re.compile(r"[1-9][0-9]{0,19}")
+VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})")
+SUFFIX = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)-([0-9]{8}-[0-9]{6})")
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+TARGET = "x86_64-pc-windows-msvc"
+MAX_VERSION_PART = 0xFFFFFFFF
+parse_json: Callable[[str | bytes], object] = json.loads
+
+
+def object_map(value: object) -> TypeIs[dict[str, object]]:
+    return isinstance(value, dict)
+
+
+def object_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
+def require(condition: object, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def mapping(value: object) -> dict[str, object]:
+    if not object_map(value):
+        message = "发布记录或服务器返回数据不是 JSON 对象。"
+        raise TypeError(message)
+    return value
+
+
+def sequence(value: object) -> list[object]:
+    if not object_list(value):
+        message = "服务器返回的数据不是 JSON 数组。"
+        raise TypeError(message)
+    return value
+
+
+def text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        message = "发布记录或服务器返回数据缺少字符串字段。"
+        raise TypeError(message)
+    return value
+
+
+def number(value: object) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        message = "发布记录或服务器返回数据缺少整数字段。"
+        raise TypeError(message)
+    return value
+
+
+def identifier(value: object) -> str:
+    result = text(value)
+    require(DECIMAL_ID.fullmatch(result), "发布运行编号和尝试编号必须为正整数。")
+    return result
+
+
+def version_key(version: str) -> tuple[int, int, int]:
+    match = VERSION_PATTERN.fullmatch(version)
+    if match is not None:
+        major, minor, patch = (int(part) for part in match.groups())
+        if max(major, minor, patch) <= MAX_VERSION_PART:
+            return major, minor, patch
+    message = f"必须使用完整三段数字正式版本号：{version!r}。"
+    raise RuntimeError(message)
+
+
+def suffix_version(suffix: str) -> str:
+    match = SUFFIX.fullmatch(suffix)
+    if match is None:
+        message = "安装包后缀缺少显示版本或 UTC 时间戳。"
+        raise RuntimeError(message)
+    display, stamp = match.groups()
+    _ = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=UTC)
+    version = f"{display}.0" if display.count(".") == 1 else display
+    _ = version_key(version)
+    require(display == version.removesuffix(".0"), "显示版本只允许省略为零的末位补丁号。")
+    return version
+
+
+@dataclass(frozen=True)
+class Digest:
+    size: int
+    sha256: str
+
+    @classmethod
+    def parse(cls, size: object, sha256: object) -> Digest:
+        result = cls(number(size), text(sha256))
+        require(result.size > 0 and SHA256_PATTERN.fullmatch(result.sha256), "记录中的大小或 SHA-256 无效。")
+        return result
+
+
+def digest(path: Path) -> Digest:
+    with path.open("rb") as stream:
+        return Digest(os.fstat(stream.fileno()).st_size, hashlib.file_digest(stream, "sha256").hexdigest())
+
+
+@dataclass(frozen=True)
+class Record:
+    seal: str
+    version: str
+    suffix: str
+    installer: str
+    expected: Digest
+    commit: str
+    run_id: str
+    run_attempt: str
+    workflow_ref: str
+
+    @property
+    def tag(self) -> str:
+        return f"v{self.suffix}"
+
+    @property
+    def title(self) -> str:
+        return f"秒启工具箱 {self.suffix}"
+
+    def verify_installer(self, installer: Path) -> None:
+        require(installer.name == self.installer, f"原件文件名不符，预期 {self.installer}。")
+        require(digest(installer) == self.expected, "原安装包的长度或 SHA-256 与发布记录不符。")
+
+
+def load_record(path: Path, installer: Path, group: str | None = None) -> Record:
+    raw = path.read_bytes()
+    data = mapping(parse_json(raw.decode("utf-8-sig")))
+    package = mapping(data.get("installer"))
+    suffix = text(data.get("suffix"))
+    version = text(data.get("version"))
+    name = text(package.get("name"))
+    require(number(data.get("schema_version")) == 1, "不支持的发布记录格式。")
+    require(suffix_version(suffix) == version, "完整版本与显示后缀不一致。")
+    require(name == f"{INSTALLER_PREFIX}{suffix}.exe", "记录中的原件文件名不符。")
+    require(data.get("configuration") == "Release" and data.get("perf_tracing") is False, "不是 Release 原件。")
+    require(data.get("target") == TARGET, "原件并非 Windows x64 MSVC 目标。")
+    if group is None:
+        commit, run_id, attempt, workflow = validate_official(data)
+    else:
+        require(data.get("verify_group") == group, "隔离组不符；禁止混用正式和隔离记录。")
+        commit, run_id, attempt, workflow = "", "", "", ""
+    record = Record(hashlib.sha256(raw).hexdigest(), version, suffix, name,
+                    Digest.parse(package.get("size_bytes"), package.get("sha256")), commit, run_id, attempt, workflow)
+    record.verify_installer(installer)
+    return record
+
+
+def validate_official(data: dict[str, object]) -> tuple[str, str, str, str]:
+    require(data.get("repository") == REPOSITORY and "verify_group" not in data, "不是本仓正式发布记录。")
+    commit = text(data.get("commit"))
+    require(COMMIT.fullmatch(commit), "记录中的提交不是完整提交 SHA。")
+    workflow = text(data.get("workflow_ref"))
+    require(workflow.startswith(f"{REPOSITORY}/{WORKFLOW}@refs/heads/"), "记录不是正式发布分支工作流生成。")
+    toolchain = mapping(data.get("toolchain"))
+    for key in ("rustc", "cargo", "slint", "vs", "windows_sdk", "powershell", "python", "iscc"):
+        _ = text(toolchain.get(key))
+    xberg = mapping(data.get("xberg"))
+    require(xberg.get("source") == XBERG_SOURCE and xberg.get("selection") == "online-latest", "Xberg 来源未在线确认。")
+    _ = text(xberg.get("tag"))
+    for key in ("manifest_sha256", "lock_sha256"):
+        require(SHA256_PATTERN.fullmatch(text(xberg.get(key))), f"Xberg {key} 记录不完整。")
+    verification = mapping(data.get("verification"))
+    require(verification.get("build") == "PASS", "发布记录未确认正式构建完成。")
+    for key in ("ut", "static_check"):
+        require(verification.get(key) == "NOT VERIFIED", f"正式工作流不认领 {key} 证据。")
+    return commit, identifier(data.get("run_id")), identifier(data.get("run_attempt")), workflow
+
+
+@dataclass(frozen=True)
+class Journal:
+    path: Path
+
+    def event(self, stage: str, state: str, **evidence: object) -> None:
+        entry = {"utc": datetime.now(UTC).isoformat(), "stage": stage, "state": state, **evidence}
+        line = json.dumps(entry, ensure_ascii=False)
+        with self.path.open("a", encoding="utf-8") as stream:
+            _ = stream.write(f"{line}\n")
+        print(line, flush=True)
+
+    def identify(self, record: Record) -> None:
+        self.event("原件", "已核对", version=record.version, commit=record.commit, run_id=record.run_id,
+                   run_attempt=record.run_attempt, installer=record.installer, record_sha256=record.seal,
+                   size=record.expected.size, sha256=record.expected.sha256)

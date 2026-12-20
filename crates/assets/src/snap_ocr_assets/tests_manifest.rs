@@ -32,21 +32,18 @@ fn asset(archive_type: &str) -> super::SnapAsset {
 
 fn pending_worker() -> super::SnapWorker {
     super::SnapWorker {
-        id: "snap-ocr-worker".to_string(),
+        id: "jchtools-background".to_string(),
         status: "pending-build".to_string(),
-        url: "https://fixtures.invalid/worker.exe".to_string(),
-        archive_type: "file".to_string(),
-        install_path: "worker/v0.1.2/snap-ocr-worker.exe".to_string(),
+        install_path: "JchTools.Background.exe".to_string(),
         size_bytes: 0,
         sha256: "PENDING-BUILD".to_string(),
-        members: vec![],
         license: license(),
     }
 }
 
 fn valid_manifest() -> super::SnapAssetManifest {
     super::SnapAssetManifest {
-        schema_version: 1,
+        schema_version: 2,
         assets: vec![asset("file")],
         workers: vec![pending_worker()],
         xberg_inference: None,
@@ -79,7 +76,7 @@ fn validate_manifest_accepts_pending_and_filled_worker_forms() {
 
 #[test]
 fn validate_manifest_rejects_schema_and_worker_cardinality() {
-    assert_invalid(|m| m.schema_version = 2, "不支持的资产清单版本");
+    assert_invalid(|m| m.schema_version = 1, "不支持的资产清单版本");
     assert_invalid(|m| m.workers.clear(), "必须且只能有一个条目");
     assert_invalid(|m| m.workers.push(pending_worker()), "必须且只能有一个条目");
 }
@@ -139,13 +136,18 @@ fn validate_manifest_rejects_incomplete_assets_and_members() {
 
 #[test]
 fn validate_manifest_rejects_bad_worker_entries() {
-    assert_invalid(|m| m.workers[0].id.clear(), "条目不完整");
-    assert_invalid(|m| m.workers[0].url.clear(), "条目不完整");
-    assert_invalid(|m| m.workers[0].install_path.clear(), "条目不完整");
+    assert_invalid(
+        |m| m.workers[0].id = "snap-ocr-worker".to_string(),
+        "无效的后台程序标识",
+    );
+    assert_invalid(
+        |m| m.workers[0].install_path = "worker/v0.1.2/snap-ocr-worker.exe".to_string(),
+        "安装路径必须是",
+    );
     // 占位条目必须保持 size=0 / sha256=PENDING-BUILD。
     assert_invalid(|m| m.workers[0].size_bytes = 1, "占位条目");
     assert_invalid(|m| m.workers[0].sha256 = "ab".repeat(32), "占位条目");
-    // 回填形态：状态、大小、摘要、归档类型与固定安装路径逐项强制。
+    // 回填形态：状态、非空文件、十六进制摘要与固定安装路径逐项检查。
     assert_invalid(
         |m| {
             m.workers[0].status = "beta".to_string();
@@ -164,8 +166,7 @@ fn validate_manifest_rejects_bad_worker_entries() {
         |m| {
             m.workers[0].status = "ok".to_string();
             m.workers[0].size_bytes = 1;
-            m.workers[0].sha256 = "ab".repeat(32);
-            m.workers[0].archive_type = "zip".to_string();
+            m.workers[0].sha256 = "g".repeat(64);
         },
         "清单不完整",
     );

@@ -1,3 +1,14 @@
+/// Windows 图形程序共用用户权限、PerMonitorV2、高 DPI 与长路径声明。
+pub(crate) fn embed_dpi_manifest(repo: &std::path::Path, binary: &str) {
+    let manifest = repo.join("resources/windows.manifest");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rustc-link-arg-bin={binary}=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg-bin={binary}=/MANIFESTINPUT:{}",
+        manifest.display()
+    );
+}
+
 /// 把 resources/app.ico 作为 Windows 资源编译进 EXE：资源管理器、任务栏和图钉快捷键都用到它。
 /// rc.exe 来自 Windows SDK；找不到时只警告（运行时窗口图标仍由 Slint 的 icon 属性设置），不中断构建。
 pub(crate) fn embed(repo: &std::path::Path, binary: &str, description: &str) {

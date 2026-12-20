@@ -781,12 +781,13 @@ fn ordinary_work_directory_is_processed_but_owned_workspace_is_preserved() {
     assert_eq!(again.summary.planned_empty, 0);
     // 直接选择已标记工作区及其后代时，入口拒绝，不能绕过整树保护。
     let selected = f.root.join(&workspace);
-    let tasks_before = fs::read_dir(f.state.join("tasks")).unwrap().count();
+    let tasks = jchtools_file_core::task::task_directories(&f.state).unwrap();
+    let tasks_before = fs::read_dir(&tasks).unwrap().count();
     for root in [selected.clone(), selected.join("content/empty")] {
         assert!(prepare_at(&root, Config::default(), Context::default(), &f.state,).is_err());
     }
     assert_eq!(
-        fs::read_dir(f.state.join("tasks")).unwrap().count(),
+        fs::read_dir(&tasks).unwrap().count(),
         tasks_before
     );
     assert_eq!(fs::read(selected.join("OWNER")).unwrap(), owner.as_bytes());

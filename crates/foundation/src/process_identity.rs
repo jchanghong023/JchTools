@@ -37,8 +37,7 @@ fn query_user_session_key() -> Result<String, String> {
 }
 
 #[cfg(windows)]
-pub fn same_user_session(process: &std::os::windows::io::OwnedHandle) -> Result<bool, String> {
-    use std::os::windows::io::AsRawHandle;
+pub fn same_user_session(process: &impl std::os::windows::io::AsRawHandle) -> Result<bool, String> {
     WINDOWS.same_user_session(process.as_raw_handle(), &KEY)
 }
 

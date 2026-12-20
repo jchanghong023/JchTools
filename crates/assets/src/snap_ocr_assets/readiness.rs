@@ -1,25 +1,24 @@
-use super::manifest::{load_manifest, SnapAsset, SnapWorker, DATA_DIRECTORY, WORKER_EXE_NAME};
+use super::manifest::{load_manifest, SnapAsset, SnapWorker, DATA_DIRECTORY};
 use crate::asset_util::{
     require_component_members, resolve_xberg_component, state_dir_asset_root, verify_file,
 };
+use jchtools_foundation::{app_identity::BACKGROUND_EXE, app_paths};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
 
 /// 仅单元测试从隔离夹具读取截图资产，不回退到安装目录。
+#[cfg(test)]
 fn test_asset_root_override() -> Option<PathBuf> {
-    if !cfg!(test) {
-        return None;
-    }
     std::env::var_os("JCHTOOLS_SNAP_OCR_TEST_ASSET_ROOT")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
 }
 
-/// 本功能资产根目录：用户状态目录下的 snap-ocr/（保存许可 notice、初始化 staging
-/// 与历史缓存 worker 的校验位置；字体内置于随包 worker，识别组件位于共享目录）。
+/// 用户状态目录下的 snap-ocr/ 仅保存许可证 notice、暂存和清单声明的扩展资产。
 /// 回退链共用 `asset_util::state_dir_asset_root`（包内私有助手）。
 pub fn asset_root() -> PathBuf {
+    #[cfg(test)]
     if let Some(path) = test_asset_root_override() {
         return path;
     }
@@ -54,79 +53,70 @@ pub(super) fn pipe_at(identity: &str, executable: &Path) -> Result<String, Strin
     Ok(format!(r"\\.\pipe\jchtools-snap-ocr-{hash}"))
 }
 
-/// 只读检查所有已安装资产：不联网、不创建目录、不修改文件（O-09 加载前离线
-/// 检查所需资产存在）。worker 条目仍为构建期占位时按未就绪报告，并说明原因
-/// （不冒称就绪，O-11）。Xberg 推理组件按「在位校验 + 清单成员存在性」检查；
-/// 缺失时如实报告，不冒称就绪。
-/// XB-25：主包同目录的后台程序；测试资产隔离时不误用生产程序。
-fn bundled_worker() -> Option<PathBuf> {
-    if test_asset_root_override().is_some() {
-        return std::env::var_os("JCHTOOLS_TEST_BUNDLED_WORKER")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_file());
+fn background_directory() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(root) = test_asset_root_override() {
+        return Ok(root.join("install"));
     }
-    worker_beside(&jchtools_foundation::xberg_settings::application_directory().ok()?)
-}
-
-pub(super) fn worker_beside(application: &Path) -> Option<PathBuf> {
-    let path = application.join(WORKER_EXE_NAME);
-    path.is_file().then_some(path)
+    app_paths::application_directory()
 }
 
 pub fn worker_install_path() -> Result<PathBuf, String> {
-    worker_install_path_with(bundled_worker(), asset_root, load_manifest)
+    let manifest = load_manifest()?;
+    worker_install_path_in(&manifest.workers[0], background_directory)
 }
 
-pub(super) fn worker_install_path_with(
-    bundled: Option<PathBuf>,
-    root: impl FnOnce() -> PathBuf,
-    manifest: impl FnOnce() -> Result<super::manifest::SnapAssetManifest, String>,
+/// 就绪检查、初始化与启动链统一校验唯一随包映像。旧缓存不参与判定。
+pub(super) fn worker_install_path_in(
+    worker: &SnapWorker,
+    application: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<PathBuf, String> {
-    if let Some(path) = bundled {
-        let manifest = manifest()?;
-        let worker = manifest.workers.first().ok_or("后台服务清单缺失")?;
-        verify_bundled_worker(&path, worker)?;
-        return Ok(path);
-    }
-    let manifest = manifest()?;
-    let worker = manifest
-        .workers
-        .first()
-        .ok_or_else(|| "截图 OCR 工作进程清单缺失".to_string())?;
-    let root = root();
-    worker_ready(worker, &root).map_err(|error| format!("截图 OCR 工作进程校验失败：{error}"))?;
-    Ok(root.join(&worker.install_path))
-}
-
-/// bundled worker 必须匹配构建/打包时回填的 size/SHA-256；目录名与
-/// debug_assertions 不能作为执行自有后台程序的完整性豁免凭据。
-/// 就绪检查与启动链（`worker_install_path`）共用本判据。
-pub(super) fn verify_bundled_worker(path: &Path, worker: &SnapWorker) -> Result<(), String> {
-    verify_file(path, worker.size_bytes, &worker.sha256)
-        .map_err(|error| format!("{error}；{}", worker_repair_message(worker)))
-}
-
-/// 就绪检查的工作进程段：bundled 在场时走启动链同口径校验（S7-02：损坏的
-/// worker 必须在 readiness 阶段即报未就绪并携带原因，不得拖到启动链才失败，
-/// O-09「自有可选资产不完整必须阻止使用并明确提示」）；缓存安装按清单校验。
-pub(super) fn worker_readiness(worker: &SnapWorker, root: &Path) -> Result<(), String> {
-    if let Some(path) = bundled_worker() {
-        return verify_bundled_worker(&path, worker)
-            .map_err(|error| format!("截图 OCR 工作进程校验失败：{error}"));
-    }
-    if let Err(error) = worker_ready(worker, root) {
-        tracing::error!(
-            component = "snap_ocr_assets",
-            event = "asset_worker_readiness_failed",
-            stage = "cached_worker_verify",
-            result = "not_ready",
-            "截图 OCR 工作进程就绪检查失败"
+    if worker.is_pending() {
+        tracing::debug!(
+            event = "asset_worker_unavailable",
+            reason = "pending_build",
+            "轻量构建没有回填随包后台摘要"
         );
-        return Err(format!("截图 OCR 工作进程校验失败：{error}"));
+        return Err(format!(
+            "后台程序清单仍为构建期占位（{}）；请使用完整开发组装，或{}",
+            worker.id,
+            worker_repair_message(worker)
+        ));
     }
-    Ok(())
+    let location = application().inspect_err(|_| {
+        tracing::warn!(
+            event = "asset_worker_directory_unavailable",
+            "无法定位后台程序目录"
+        );
+    });
+    location
+        .and_then(|directory| {
+            let path = directory.join(BACKGROUND_EXE);
+            // 摘要相同的链接也不是随包映像。
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+                tracing::warn!(
+                    event = "asset_worker_file_unavailable",
+                    error_kind = ?error.kind(),
+                    error_code = error.raw_os_error(),
+                    "无法读取随包后台文件"
+                );
+                error.to_string()
+            })?;
+            if metadata.file_type().is_symlink() {
+                tracing::warn!(event = "asset_worker_link_rejected", "拒绝以链接替代随包后台");
+                return Err("随包后台程序不能是符号链接".to_string());
+            }
+            verify_file(&path, worker.size_bytes, &worker.sha256)?;
+            Ok(path)
+        })
+        .map_err(|error| format!("后台程序校验失败：{error}；{}", worker_repair_message(worker)))
 }
 
+pub(super) fn worker_readiness(worker: &SnapWorker) -> Result<(), String> {
+    worker_install_path_in(worker, background_directory).map(|_| ())
+}
+
+/// 离线检查资产，不创建目录、不修改文件。
 pub fn readiness() -> Result<(), String> {
     check_readiness(None)
 }
@@ -150,17 +140,7 @@ pub(super) fn check_readiness_for(
     check_inference: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     local_asset_readiness(&manifest.assets, root)?;
-    let worker = manifest
-        .workers
-        .first()
-        .ok_or_else(|| "截图 OCR 工作进程清单缺失".to_string())?;
-    if worker.is_pending() {
-        return Err(format!(
-            "截图 OCR 工作进程尚未发布（清单条目 {} 为构建期占位）；打包阶段回填后重新检查即可",
-            worker.id
-        ));
-    }
-    worker_readiness(worker, root)?;
+    worker_readiness(&manifest.workers[0])?;
     check_inference()
 }
 
@@ -250,9 +230,9 @@ pub(super) fn xberg_layout_ready(component: &Path) -> Result<(), String> {
     require_component_members(component, &required)
 }
 
-pub(super) fn worker_repair_message(worker: &SnapWorker) -> String {
+fn worker_repair_message(worker: &SnapWorker) -> String {
     format!(
-        "截图 OCR 工作进程未安装或与当前清单摘要不匹配（{}）；请重新安装当前版本的秒启工具箱以修复截图服务，不会下载其他版本",
+        "重新安装当前版本的秒启工具箱以修复随包后台（{}）；不会下载其他版本",
         worker.install_path
     )
 }
@@ -284,14 +264,3 @@ pub(super) fn asset_ready(asset: &SnapAsset, root: &Path) -> Result<(), String> 
     }
 }
 
-pub(super) fn worker_ready(worker: &SnapWorker, root: &Path) -> Result<(), String> {
-    if worker.archive_type != "file" {
-        return Err(format!("工作进程 {} 必须是单文件资产", worker.id));
-    }
-    verify_file(
-        &root.join(&worker.install_path),
-        worker.size_bytes,
-        &worker.sha256,
-    )
-    .map_err(|error| format!("{error}；{}", worker_repair_message(worker)))
-}

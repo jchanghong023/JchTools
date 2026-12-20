@@ -1,4 +1,4 @@
-use super::tests_support::{redirect_component_env, sha256_bytes};
+use super::tests_support::{redirect_component_env, sha256_bytes, write_background};
 use crate::asset_util::AssetDownloader;
 use std::collections::HashMap;
 use std::fs;
@@ -12,30 +12,23 @@ fn review_remediation_initialize_worker_failure(
     bundled_bytes: Option<&[u8]>,
 ) -> (String, String) {
     let guard = redirect_component_env();
-    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let root = guard.root.path();
     let mut manifest = super::load_manifest().expect("解析内置清单");
     let worker = &mut manifest.workers[0];
     worker.status = "ok".into();
     worker.size_bytes = b"healthy-worker".len() as u64;
     worker.sha256 = sha256_bytes(b"healthy-worker");
-    let cached_path = root.join(&worker.install_path);
-    fs::create_dir_all(cached_path.parent().expect("worker 有父目录"))
-        .expect("创建缓存 worker 目录");
-    let missing_reason = fs::metadata(&cached_path)
-        .expect_err("新建隔离目录中 worker 尚不存在")
+    let missing_reason = fs::symlink_metadata(root.join("install").join(&worker.install_path))
+        .expect_err("新建隔离目录中随包后台不存在")
         .to_string();
     if let Some(bytes) = cached_bytes {
-        fs::write(&cached_path, bytes).expect("预置缓存 worker");
+        let cached_path = root.join("worker/v0.1.2/snap-ocr-worker.exe");
+        fs::create_dir_all(cached_path.parent().expect("旧缓存有父目录"))
+            .expect("创建旧缓存目录");
+        fs::write(cached_path, bytes).expect("预置旧缓存副本");
     }
     if let Some(bytes) = bundled_bytes {
-        // 随包损坏用例始终带一份有效缓存，防止修复错误地回退到缓存副本。
-        super::worker_ready(worker, root).expect("随包损坏场景的缓存 worker 必须完好");
-        let bundled_path = root.join("bundle").join("snap-ocr-worker.exe");
-        fs::create_dir_all(bundled_path.parent().expect("随包 worker 有父目录"))
-            .expect("创建随包目录");
-        fs::write(&bundled_path, bytes).expect("预置随包 worker");
-        std::env::set_var("JCHTOOLS_TEST_BUNDLED_WORKER", &bundled_path);
+        write_background(root, bytes);
     }
 
     let component = root.join("component");
@@ -73,7 +66,8 @@ fn review_remediation_initialize_worker_failure(
 // P3-18：缺失错误必须保留文件系统的具体原因，不能只剩通用修复文案。
 #[test]
 fn review_remediation_initialize_reports_missing_worker_reason() {
-    let (error, missing_reason) = review_remediation_initialize_worker_failure(None, None);
+    let (error, missing_reason) =
+        review_remediation_initialize_worker_failure(Some(b"healthy-worker"), None);
     assert!(
         error.contains(&missing_reason),
         "初始化必须保留缺失 worker 的具体原因：{error}"
@@ -83,7 +77,7 @@ fn review_remediation_initialize_reports_missing_worker_reason() {
 // P3-18：大小错误与缺失、摘要错误必须可区分。
 #[test]
 fn review_remediation_initialize_reports_worker_size_mismatch() {
-    let (error, _) = review_remediation_initialize_worker_failure(Some(b"short"), None);
+    let (error, _) = review_remediation_initialize_worker_failure(None, Some(b"short"));
     assert!(
         error.contains("大小 5，预期 14"),
         "初始化必须说明 worker 的实际大小与预期大小：{error}"
@@ -93,7 +87,7 @@ fn review_remediation_initialize_reports_worker_size_mismatch() {
 // P3-18：等长损坏必须落到摘要原因，而不是大小错误或通用文案。
 #[test]
 fn review_remediation_initialize_reports_worker_digest_mismatch() {
-    let (error, _) = review_remediation_initialize_worker_failure(Some(b"healthy-workXr"), None);
+    let (error, _) = review_remediation_initialize_worker_failure(None, Some(b"healthy-workXr"));
     assert!(
         error.contains("SHA256") && error.contains("预期"),
         "初始化必须说明 worker 摘要不匹配：{error}"
@@ -128,7 +122,6 @@ fn review_remediation_initialize_reports_bundled_worker_digest_without_fallback(
 #[test]
 fn initialize_cancellation_before_notice_install_preserves_existing_notice() {
     let guard = redirect_component_env();
-    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let root = guard.root.path();
     let mut manifest = super::load_manifest().expect("解析内置清单");
     let worker = &mut manifest.workers[0];
@@ -136,10 +129,7 @@ fn initialize_cancellation_before_notice_install_preserves_existing_notice() {
     worker.status = "ok".into();
     worker.size_bytes = bytes.len() as u64;
     worker.sha256 = sha256_bytes(bytes);
-    let worker_path = root.join(&worker.install_path);
-    fs::create_dir_all(worker_path.parent().expect("worker 有父目录"))
-        .expect("创建缓存 worker 目录");
-    fs::write(worker_path, bytes).expect("预置可校验的 worker");
+    write_background(root, bytes);
 
     let component = root.join("component");
     let shared: serde_json::Value =
@@ -418,17 +408,14 @@ fn zip_bytes(members: &[(&str, &[u8])]) -> Vec<u8> {
 fn install_manifest(assets: Vec<super::SnapAsset>) -> super::SnapAssetManifest {
     let worker_bytes = b"worker-bytes";
     super::SnapAssetManifest {
-        schema_version: 1,
+        schema_version: 2,
         assets,
         workers: vec![super::SnapWorker {
-            id: "snap-ocr-worker".to_string(),
+            id: "jchtools-background".to_string(),
             status: "ok".to_string(),
-            url: "https://fixtures.invalid/worker.exe".to_string(),
-            archive_type: "file".to_string(),
-            install_path: "worker/v0.1.2/snap-ocr-worker.exe".to_string(),
+            install_path: "JchTools.Background.exe".to_string(),
             size_bytes: worker_bytes.len() as u64,
             sha256: sha256_bytes(worker_bytes),
-            members: vec![],
             license: super::SnapLicense {
                 component: "worker".to_string(),
                 license: "MIT".to_string(),
@@ -442,14 +429,11 @@ fn install_manifest(assets: Vec<super::SnapAsset>) -> super::SnapAssetManifest {
 #[test]
 fn initialize_staged_installs_file_and_zip_assets_then_notice() {
     let guard = redirect_component_env();
-    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let root = guard.root.path();
     let component = root.join("component");
     super::tests_support::write_snapshot_component(&component);
 
-    let worker_path = root.join("worker/v0.1.2/snap-ocr-worker.exe");
-    fs::create_dir_all(worker_path.parent().expect("worker 父目录")).expect("创建 worker 目录");
-    fs::write(&worker_path, b"worker-bytes").expect("预置 worker");
+    write_background(root, b"worker-bytes");
 
     let file_payload = b"file-payload".to_vec();
     let archive = zip_bytes(&[("a.txt", b"member-a"), ("dir/b.txt", b"member-b")]);
@@ -533,7 +517,6 @@ fn initialize_staged_installs_file_and_zip_assets_then_notice() {
 #[test]
 fn initialize_staged_rejects_unsupported_archive_type_after_download() {
     let guard = redirect_component_env();
-    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let root = guard.root.path();
     let payload = b"rar-payload".to_vec();
     let manifest = install_manifest(vec![install_test_asset(
@@ -568,13 +551,10 @@ fn initialize_staged_rejects_unsupported_archive_type_after_download() {
 #[test]
 fn initialize_staged_reuses_verified_assets_without_download() {
     let guard = redirect_component_env();
-    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let root = guard.root.path();
     let component = root.join("component");
     super::tests_support::write_snapshot_component(&component);
-    let worker_path = root.join("worker/v0.1.2/snap-ocr-worker.exe");
-    fs::create_dir_all(worker_path.parent().expect("worker 父目录")).expect("创建 worker 目录");
-    fs::write(&worker_path, b"worker-bytes").expect("预置 worker");
+    write_background(root, b"worker-bytes");
     let payload = b"ready-payload".to_vec();
     fs::write(root.join("data.bin"), &payload).expect("预置已校验文件资产");
     let manifest = install_manifest(vec![install_test_asset(
@@ -607,13 +587,10 @@ fn initialize_staged_reuses_verified_assets_without_download() {
 #[test]
 fn initialization_cleans_staging_after_success_and_reuses_completed_install() {
     let guard = redirect_component_env();
-    std::env::remove_var("JCHTOOLS_TEST_BUNDLED_WORKER");
     let root = guard.root.path();
     let component = root.join("component");
     super::tests_support::write_snapshot_component(&component);
-    let worker_path = root.join("worker/v0.1.2/snap-ocr-worker.exe");
-    fs::create_dir_all(worker_path.parent().expect("worker 父目录")).expect("创建 worker 目录");
-    fs::write(&worker_path, b"worker-bytes").expect("预置 worker");
+    write_background(root, b"worker-bytes");
     let url = "https://fixtures.invalid/file.bin";
     let payload = b"asset bytes";
     let manifest = || install_manifest(vec![install_test_asset(
@@ -705,9 +682,9 @@ fn manifest_placeholders_block_readiness_and_never_publish_installation_notice()
     manifest.workers[0].sha256 = "PENDING-BUILD".into();
 
     let not_ready = check_readiness_for(&manifest, dir, || {
-        panic!("随包工作进程尚未发布，应优先返回占位错误")
+        panic!("随包后台清单仍为占位，应优先返回占位错误")
     });
-    assert!(not_ready.expect_err("占位不得标记就绪").contains("尚未发布"));
+    assert!(not_ready.expect_err("占位不得标记就绪").contains("构建期占位"));
     let staging = dir.join(".staging");
     let result = super::initialize_staged_at_component(
         &manifest,
@@ -718,7 +695,7 @@ fn manifest_placeholders_block_readiness_and_never_publish_installation_notice()
         &component,
         &mut no_download(),
     );
-    assert!(result.expect_err("不可初始化未发布工作进程").contains("尚未发布"));
+    assert!(result.expect_err("不可初始化占位后台").contains("构建期占位"));
     assert!(!dir.join("licenses/THIRD_PARTY_NOTICES.md").exists());
 }
 

@@ -1,4 +1,5 @@
 use crate::asset_util::{valid_component_tag, validate_relative_path};
+use jchtools_foundation::app_identity::BACKGROUND_EXE;
 use serde::Deserialize;
 use std::fmt::Write;
 use std::fs;
@@ -6,11 +7,8 @@ use std::path::Path;
 
 const MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/snap-ocr-assets.json"));
 pub(super) const DATA_DIRECTORY: &str = "snap-ocr";
-/// 清单 worker 条目的固定安装路径前缀；打包与外部验收脚本按此路径校验
-/// 随包 worker 的缓存副本（正常启动优先直接使用随主程序同目录的 worker）。
-const WORKER_VERSION: &str = "v0.1.2";
-pub(super) const WORKER_EXE_NAME: &str = "snap-ocr-worker.exe";
-/// 构建期占位标记：打包阶段按本次 worker 字节回填 size/sha256 并改为 ok。
+const BACKGROUND_ID: &str = "jchtools-background";
+/// 轻量开发的构建期占位标记，完整组装回填随包后台的长度与摘要。
 const WORKER_STATUS_PENDING: &str = "pending-build";
 
 #[derive(Debug, Deserialize)]
@@ -48,7 +46,7 @@ pub(super) struct SnapAsset {
 }
 
 impl SnapAsset {
-    /// O-05/XB-25：字体和许可证编入随包 worker，不再依赖用户字体缓存。
+    /// O-05/XB-25：字体和许可证编入随包后台，不依赖用户字体缓存。
     pub(super) fn is_embedded(&self) -> bool {
         matches!(
             self.id.as_str(),
@@ -73,23 +71,18 @@ pub(super) struct SnapLicense {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SnapWorker {
     pub(super) id: String,
-    #[serde(default)]
     pub(super) status: String,
-    pub(super) url: String,
-    pub(super) archive_type: String,
     pub(super) install_path: String,
     pub(super) size_bytes: u64,
     pub(super) sha256: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) members: Vec<SnapMember>,
     pub(super) license: SnapLicense,
 }
 
 impl SnapWorker {
-    /// 构建期占位条目：摘要与大小尚未回填，不得宣称随包 worker 就绪（O-09）。
+    /// 轻量构建没有回填随包后台的长度及摘要，不能报告可启动（O-09）。
     pub(super) fn is_pending(&self) -> bool {
         self.status == WORKER_STATUS_PENDING
     }
@@ -105,7 +98,7 @@ pub(super) fn load_manifest() -> Result<SnapAssetManifest, String> {
 
 /// 清单结构与约束校验（与内置清单解析分开，便于离线构造清单逐项核对拒绝口径）。
 pub(super) fn validate_manifest(manifest: SnapAssetManifest) -> Result<SnapAssetManifest, String> {
-    if manifest.schema_version != 1 {
+    if manifest.schema_version != 2 {
         return Err(format!("不支持的资产清单版本：{}", manifest.schema_version));
     }
     if manifest.workers.len() != 1 {
@@ -115,8 +108,14 @@ pub(super) fn validate_manifest(manifest: SnapAssetManifest) -> Result<SnapAsset
         validate_asset(asset)?;
     }
     let worker = &manifest.workers[0];
-    if worker.id.is_empty() || worker.url.is_empty() || worker.install_path.is_empty() {
-        return Err("截图 OCR 工作进程清单条目不完整".to_string());
+    if worker.id != BACKGROUND_ID {
+        return Err(format!("无效的后台程序标识：{}", worker.id));
+    }
+    if worker.install_path != BACKGROUND_EXE {
+        return Err(format!(
+            "后台程序安装路径必须是 {BACKGROUND_EXE}，实际为 {}",
+            worker.install_path
+        ));
     }
     if worker.is_pending() {
         // 构建期占位：允许加载并如实显示未就绪，但必须保持未回填标记。
@@ -133,18 +132,15 @@ pub(super) fn validate_manifest(manifest: SnapAssetManifest) -> Result<SnapAsset
                 worker.id, worker.status
             ));
         }
-        if worker.size_bytes == 0 || worker.sha256.len() != 64 || worker.archive_type != "file" {
-            return Err(format!("工作进程 {} 的清单不完整", worker.id));
+        if worker.size_bytes == 0
+            || worker.sha256.len() != 64
+            || !worker
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(format!("后台程序 {} 的清单不完整", worker.id));
         }
-        let expected = format!("worker/{WORKER_VERSION}/{WORKER_EXE_NAME}").replace('\\', "/");
-        let normalized = worker.install_path.replace('\\', "/");
-        if normalized != expected {
-            return Err(format!(
-                "工作进程 {} 的安装路径必须是 {expected}，实际为 {normalized}",
-                worker.id
-            ));
-        }
-        validate_relative_path(&worker.install_path)?;
     }
     if let Some(pack) = &manifest.xberg_inference {
         if !valid_component_tag(&pack.tag) {

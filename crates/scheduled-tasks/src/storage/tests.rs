@@ -607,11 +607,43 @@ fn merge_eligible_requires_every_fixed_field() {
 }
 
 #[test]
+fn opens_legacy_preset_and_history_with_their_original_log() {
+    let root = TestStateRoot::new();
+    let old = Connection::open(root.path().join("scheduled-tasks.sqlite3")).unwrap();
+    old.execute_batch(include_str!("../schema.sql")).unwrap();
+    let task = task_at(root.path(), "旧预置");
+    let json = serde_json::to_string(&task).unwrap();
+    old.execute(
+        "INSERT INTO tasks(id,config,enabled) VALUES(7,?1,0)",
+        [&json],
+    ).unwrap();
+    old.execute("INSERT INTO codeagent_refresh(singleton,task_id) VALUES(1,7)", []).unwrap();
+    old.execute(
+        "INSERT INTO runs(id,task_id,started,trigger,status,command,directory,config)
+         VALUES(42,7,0,'手动','成功','old command','old folder',?1)",
+        [&json],
+    ).unwrap();
+    let logs = root.path().join("scheduled-tasks-logs");
+    std::fs::create_dir(&logs).unwrap();
+    let mut bytes = 3_u64.to_le_bytes().to_vec();
+    bytes.extend_from_slice(b"oldstderr");
+    std::fs::write(logs.join("42.log"), &bytes).unwrap();
+    assert!(!crate::list().unwrap().tasks.into_iter().find(|status| status.task.id == 7).unwrap().task.enabled);
+    assert_eq!(crate::history(7).unwrap()[0].id, 42);
+    let log = crate::read_log(42).unwrap();
+    assert_eq!((log.stdout.as_str(), log.stderr.as_str()), ("old", "stderr"));
+    assert_eq!(open().unwrap().query_row(
+        "SELECT task_id FROM codeagent_refresh WHERE singleton=1", [], |row| row.get::<_, i64>(0)
+    ).unwrap(), 7);
+    assert_eq!(std::fs::read(logs.join("42.log")).unwrap(), bytes);
+}
+
+#[test]
 fn first_save_survives_concurrent_database_initialization() {
     // Start with a rollback-journal database to exercise the cold WAL transition under contention.
     let root = TestStateRoot::new();
     let task = task_at(root.path(), "并发初始化");
-    let holder = Connection::open(root.path().join("scheduled-tasks.sqlite3")).unwrap();
+    let holder = Connection::open(data_dir().unwrap().join("scheduled-tasks.sqlite3")).unwrap();
     holder
         .execute_batch("CREATE TABLE startup_probe(id INTEGER); BEGIN IMMEDIATE;")
         .unwrap();
@@ -638,7 +670,7 @@ fn refresh_codeagent_cancelled_or_unreachable_is_false() {
 #[test]
 fn unreadable_database_and_log_paths_are_reported_without_losing_committed_history() {
     let root = TestStateRoot::new();
-    let db_path = root.path().join("scheduled-tasks.sqlite3");
+    let db_path = data_dir().unwrap().join("scheduled-tasks.sqlite3");
     std::fs::write(&db_path, b"not sqlite").unwrap();
     assert!(matches!(crate::list(), Err(error) if error == "无法初始化定时任务数据库"));
     std::fs::remove_file(&db_path).unwrap();

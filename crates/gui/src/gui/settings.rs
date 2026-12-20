@@ -1,8 +1,9 @@
 //! 设置页：设置快照生成、操作门禁与回包接线（自 gui.rs 拆分）。
+mod background_status;
 use super::{
-    ensure_snap_supervisor, gui_activity_in_flight, markdown_assets, start_markdown_readiness,
+    ensure_snap_supervisor, gui_activity_in_flight, start_markdown_readiness,
     start_snap_readiness, xberg_settings, AppWindow, Arc, ComponentHandle, Event, EventSender,
-    Ordering, Rc, RefCell, Result, State,
+    Ordering, PageKey, Rc, RefCell, Result, State,
 };
 use std::{
     path::{Path, PathBuf},
@@ -91,14 +92,14 @@ enum Readiness {
     Settings,
 }
 
-fn readiness(screen: i32, restoring: bool) -> Readiness {
+fn readiness(screen: PageKey, restoring: bool) -> Readiness {
     if restoring {
         return Readiness::None;
     }
     match screen {
-        5 => Readiness::Markdown,
-        6 => Readiness::Snap,
-        7 => Readiness::Settings,
+        PageKey::MarkdownConverter => Readiness::Markdown,
+        PageKey::SnapOcr => Readiness::Snap,
+        PageKey::Settings => Readiness::Settings,
         _ => Readiness::None,
     }
 }
@@ -152,7 +153,7 @@ fn restore_finished_with(
     let retry_snap_action = {
         let mut state = state.borrow_mut();
         let closing = state.close_after;
-        let convert_busy = ui.get_screen() == 5 && (ui.get_busy() || ui.get_convert_preparing());
+        let convert_busy = ui.get_active_page() == PageKey::MarkdownConverter && (ui.get_busy() || ui.get_convert_preparing());
         let Some(restored) = state.asset_checks.finish_restore(closing, convert_busy) else {
             return;
         };
@@ -199,8 +200,8 @@ fn page_changed_with(
     state: &RefCell<State>,
     mut request: impl FnMut(ReadinessRequest),
 ) {
-    let screen = ui.get_screen();
-    if screen == 6 && should_connect_snap(state) {
+    let screen = ui.get_active_page();
+    if screen == PageKey::SnapOcr && should_connect_snap(state) {
         request(ReadinessRequest::ConnectSnap);
     }
     let restoring = state.borrow().asset_checks.restoring();
@@ -477,6 +478,7 @@ fn begin_settings(state: &mut State, work: SettingsWork) -> (u64, SettingsJob) {
 }
 
 pub(super) fn wire_settings(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
+    background_status::wire(ui);
     let out = out.clone();
     wire_settings_with(ui, state, super::exit_paused, move |request| {
         let out = out.clone();
@@ -484,8 +486,8 @@ pub(super) fn wire_settings(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &Ev
             execute_settings(
                 request,
                 xberg_settings::required,
-                markdown_assets::ensure_document_notice,
-                |cancel, progress| markdown_assets::download_audio_runtime(cancel, progress),
+                jchtools_assets::runtime_assets::ensure_document_notice,
+                |cancel, progress| jchtools_assets::runtime_assets::download_audio_runtime(cancel, progress),
                 xberg_settings::effective_directory_with_warning,
                 xberg_settings::effective_directory,
                 |event| {
@@ -615,7 +617,7 @@ mod tests {
     #[test]
     fn restoring_settings_defers_feature_query_then_reads_only_the_active_root() {
         let ui = crate::gui::model_fixture::model();
-        ui.set_screen(7);
+        ui.set_active_page(PageKey::Settings);
         ui.set_settings_loaded(true);
         let root = tempfile::tempdir().unwrap();
         file(root.path(), VAD, "合成占位资产");
@@ -660,7 +662,7 @@ mod tests {
         let ui = crate::gui::model_fixture::model();
         let state = RefCell::new(super::super::run::initial_state());
         state.borrow_mut().asset_checks = AssetChecks::startup_pending();
-        ui.set_screen(6);
+        ui.set_active_page(PageKey::SnapOcr);
         page_changed_with(&ui, &state, |_| panic!("迁移尚未完成"));
 
         ui.set_update_handoff(true);
@@ -676,7 +678,7 @@ mod tests {
         page_changed_with(&ui, &state, |request| live.borrow_mut().push(request));
         assert_eq!(*live.borrow(), [ReadinessRequest::ConnectSnap]);
 
-        ui.set_screen(5);
+        ui.set_active_page(PageKey::MarkdownConverter);
         ui.set_convert_preparing(true);
         live.borrow_mut().clear();
         restore_finished_with(&ui, &state, |request| live.borrow_mut().push(request));
@@ -715,7 +717,7 @@ mod tests {
     #[test]
     fn download_ui_reports_progress_cancellation_and_keeps_existing_asset_status() {
         let ui = crate::gui::model_fixture::model();
-        ui.set_screen(0);
+        ui.set_active_page(PageKey::Organizer);
         let state = Rc::new(RefCell::new(super::super::run::initial_state()));
         let pending = settings_requests(&ui, &state);
         ui.set_settings_loaded(true);
@@ -794,7 +796,7 @@ mod tests {
     #[test]
     fn check_button_reloads_failed_settings_without_requesting_engine_or_download() {
         let ui = crate::gui::model_fixture::model();
-        ui.set_screen(0);
+        ui.set_active_page(PageKey::Organizer);
         let state = Rc::new(RefCell::new(super::super::run::initial_state()));
         let pending = settings_requests(&ui, &state);
         let status = ui.get_settings_status();
@@ -940,7 +942,7 @@ mod tests {
         checks.snap_action_pending = true;
         assert!(checks.migration_pending());
         assert!(!checks.should_connect_snap(false));
-        assert_eq!(readiness(5, checks.restoring()), Readiness::None);
+        assert_eq!(readiness(PageKey::MarkdownConverter, checks.restoring()), Readiness::None);
         assert!(checks.finish_restore(true, true).is_none());
         assert!(checks.snap_action_pending);
         let restored = checks.finish_restore(false, true).unwrap();
@@ -951,10 +953,10 @@ mod tests {
                 .unwrap()
                 .retry_snap_action
         );
-        assert_eq!(readiness(5, checks.restoring()), Readiness::Markdown);
-        assert_eq!(readiness(6, checks.restoring()), Readiness::Snap);
-        assert_eq!(readiness(7, checks.restoring()), Readiness::Settings);
-        assert_eq!(readiness(0, checks.restoring()), Readiness::None);
+        assert_eq!(readiness(PageKey::MarkdownConverter, checks.restoring()), Readiness::Markdown);
+        assert_eq!(readiness(PageKey::SnapOcr, checks.restoring()), Readiness::Snap);
+        assert_eq!(readiness(PageKey::Settings, checks.restoring()), Readiness::Settings);
+        assert_eq!(readiness(PageKey::Organizer, checks.restoring()), Readiness::None);
         checks.migration_pending = false;
         assert!(checks.should_connect_snap(false));
         assert!(!checks.should_connect_snap(true));

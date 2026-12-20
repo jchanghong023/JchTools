@@ -1,7 +1,7 @@
 {
- "schema_version": 1,
+ "schema_version": 2,
  "component": "snap-ocr-assets",
- "note": "截图 OCR（O 分区）随包资产清单（O-05/O-06/O-09/O-21）。结果窗专用字体与 OFL 许可证直接内置于随包 snap-ocr-worker.exe，assets 记录其固定来源、大小与 SHA-256，运行时不解压、不下载或要求外部字体缓存。worker 条目在仓库中保持 pending-build 占位，由打包脚本按本次构建的 snap-ocr-worker.exe 回填真实 size_bytes 与 SHA-256 并改为 ok（XB-25）。xberg_inference 记录固定 Xberg 发布物的精确版本、归档来源、模型/字典/运行库成员摘要与 xberg-inference/<tag>/ 发布布局，供打包校验、许可 notice 与外部清单核对；识别组件由应用共享目录配置解析并检查成员存在性，当前清单运行时不下载或安装截图组件（XB-09/XB-10）；构建期增补的非内置条目仍按清单校验并补缺安装。",
+ "note": "截图字体与 OFL 许可证内置于随包后台。仓库后台条目是构建期占位，共用组装按本批 Cargo 产物回填实际长度与 SHA-256。启动仅校验同批随包后台，不下载，不复用旧缓存。Xberg 实际随包来源以运行树的 jchtools-xberg-release.json 为准。",
  "assets": [
   {
    "id": "noto-sans-mono-cjk-sc",
@@ -41,16 +41,13 @@
  ],
  "workers": [
   {
-   "id": "snap-ocr-worker",
+   "id": "jchtools-background",
    "status": "pending-build",
-   "url": "https://github.com/jchanghong023/JchTools/releases/download/optional-components-v0.1.2/snap-ocr-worker.exe",
-   "archive_type": "file",
-   "install_path": "worker/v0.1.2/snap-ocr-worker.exe",
+   "install_path": "JchTools.Background.exe",
    "size_bytes": 0,
    "sha256": "PENDING-BUILD",
-   "members": [],
    "license": {
-    "component": "秒启工具箱 snap-ocr-worker（截图 OCR 后台服务进程）",
+    "component": "秒启工具箱统一后台",
     "license": "MIT",
     "source": "https://github.com/jchanghong023/JchTools"
    }

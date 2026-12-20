@@ -53,6 +53,30 @@ fn settings_key_distinguishes_repositories_and_loads_missing_as_default() {
 }
 
 #[test]
+fn relocated_settings_keep_deduplication_and_unconfirmed_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("cross-clipboard.json");
+    let fixture = Settings {
+        repository: "https://example.invalid/team.git".into(),
+        received: [("repo".into(), "acknowledged".into())].into(),
+        pending: [("repo".into(), "possibly-written".into())].into(),
+        ..Settings::default()
+    };
+    fixture.save(&old).unwrap();
+    let path = super::settings_path(dir.path()).unwrap();
+    let mut state = Settings::load(&path).unwrap();
+    assert_eq!(state.received, fixture.received);
+    assert_eq!(state.pending, fixture.pending);
+    state.paused = true;
+    state.save_configuration(&path).unwrap();
+    let latest = Settings::load(&super::settings_path(dir.path()).unwrap()).unwrap();
+    assert!(latest.paused);
+    assert_eq!(latest.received, fixture.received);
+    assert_eq!(latest.pending, fixture.pending);
+    assert!(!Settings::load(&old).unwrap().paused);
+}
+
+#[test]
 fn settings_save_load_round_trips_and_merges_received_progress() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("sub").join("cross.json");

@@ -254,7 +254,7 @@ impl Config {
 
 pub fn state_dir() -> Result<PathBuf> {
     // 任务库、哈希缓存与应用配置共用状态定位。
-    jchtools_foundation::xberg_settings::state_dir().map_err(anyhow::Error::msg)
+    jchtools_foundation::app_paths::state_dir().map_err(anyhow::Error::msg)
 }
 #[rustfmt::skip]
 #[warn(

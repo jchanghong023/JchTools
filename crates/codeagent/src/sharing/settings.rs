@@ -38,9 +38,16 @@ fn target_if_local(
     owns_address(host).then_some((host, port))
 }
 
-/// 仅由正常启动的 GUI 在后台线程调用。
+/// 由统一后台在正常前台激活后调用；非中心机器不启动凭据维护。
 pub fn start_center_if_local() {
-    if let Err(reason) = start_local(is_center(), codeagent::ensure_started, db, send) {
+    use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
+    let center = is_center();
+    if !center {
+        publish(CapabilityKey::CodeAgentCenter, Status::Disabled, Some("当前机器不持有固定中心地址"));
+        return;
+    }
+    if let Err(reason) = start_local(center, codeagent::ensure_started, db, send) {
+        publish(CapabilityKey::CodeAgentCenter, Status::Failed, Some("固定中心启动失败"));
         tracing::warn!(event = "sharing_startup_failed", %reason, "无法启动共享中心后台");
     }
 }
@@ -156,7 +163,8 @@ pub(super) fn root() -> Result<PathBuf, String> {
     }
     #[cfg(not(test))]
     {
-        jchtools_foundation::xberg_settings::state_dir()
+        use jchtools_foundation::app_paths::{group_dir, state_dir, Group};
+        group_dir(&state_dir()?, Group::CodeAgentSharing)
     }
 }
 pub(super) fn db() -> Result<Connection, String> {

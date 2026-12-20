@@ -1,6 +1,6 @@
 use super::background::{background_allowed, maintenance_peer, pipe_name};
-use super::deadline::IoDeadline;
-use super::message::{read_json, write_json};
+use super::deadline::{check_budget, with_interruptible_io, IoDeadline};
+use super::message::{read_json, write_json, write_json_checked};
 use super::{BROKER_PROTOCOL, QUERY_TIMEOUT};
 use jchtools_foundation::logging;
 use serde_json::{json, Value};
@@ -175,10 +175,11 @@ fn connect_pipe_with<T>(
                 attempt,
                 "共享代理尚未可连接，继续既有轮询"
             );
-            if now() >= deadline {
+            let remaining = deadline.saturating_duration_since(now());
+            if remaining.is_zero() {
                 return Err("共享 Xberg 代理连接超时".into());
             }
-            wait(Duration::from_millis(20).min(deadline.saturating_duration_since(now())));
+            wait(Duration::from_millis(20).min(remaining));
         }
     })();
     (result, attempt, last_error_code)
@@ -199,23 +200,111 @@ fn verify_peer_in<T, Peer>(
     Ok(pipe)
 }
 
-pub(crate) fn startup_lease(timeout: Duration) -> Result<File, String> {
-    lease_with(timeout, connect, || super::background_control(false))
+fn connect_cli(deadline: Instant, cancel: &AtomicBool) -> Result<File, String> {
+    connect_cli_with(
+        deadline,
+        cancel,
+        pipe_name,
+        |name| OpenOptions::new().read(true).write(true).open(name),
+        verify_peer,
+        std::thread::sleep,
+    )
 }
 
-fn lease_with<T>(
-    timeout: Duration,
-    connect: impl FnOnce(bool, Instant) -> Result<T, String>,
-    query_state: impl FnOnce() -> Result<Value, String>,
-) -> Result<T, String> {
-    let held = connect(false, Instant::now() + timeout)?;
-    // 只有第一条连接已经被宿主接纳，它才会创建下一条可查询状态的管道。
-    let response = query_state()?;
-    if response["running"] == true && response["stopping"] != true {
-        Ok(held)
-    } else {
-        Err("共享引擎正在退出，尚未提交识别".into())
+fn connect_cli_with<P>(
+    deadline: Instant,
+    cancel: &AtomicBool,
+    name: impl FnOnce() -> Result<String, String>,
+    mut open: impl FnMut(&str) -> std::io::Result<P>,
+    qualify: impl FnOnce(P) -> Result<P, String>,
+    wait: impl Fn(Duration),
+) -> Result<P, String> {
+    check_budget(deadline, cancel)?;
+    let pipe = connect_with(false, deadline, name, |name, start, deadline| {
+        connect_pipe_with(
+            name,
+            start,
+            deadline,
+            || {
+                if cancel.load(Ordering::Acquire) {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                } else {
+                    open(name)
+                }
+            },
+            qualify,
+            background_allowed,
+            || {
+                if cancel.load(Ordering::Acquire) {
+                    deadline
+                } else {
+                    Instant::now()
+                }
+            },
+            wait,
+        )
+    });
+    check_budget(deadline, cancel)?;
+    pipe
+}
+
+trait CliTransport {
+    type Pipe: Read + Write;
+
+    fn connect(&self, deadline: Instant, cancel: &AtomicBool) -> Result<Self::Pipe, String>;
+    fn interruptible<T>(
+        &self,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        run: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String>;
+}
+
+struct WindowsCli;
+
+impl CliTransport for WindowsCli {
+    type Pipe = File;
+
+    fn connect(&self, deadline: Instant, cancel: &AtomicBool) -> Result<File, String> {
+        connect_cli(deadline, cancel)
     }
+
+    fn interruptible<T>(
+        &self,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        run: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        with_interruptible_io(deadline, cancel, run)
+    }
+}
+
+pub(crate) fn startup_lease_cancellable(
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<File, String> {
+    startup_lease_on(&WindowsCli, timeout, cancel)
+}
+
+fn startup_lease_on<I: CliTransport>(
+    io: &I,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<I::Pipe, String> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("共享后台租约期限无效")?;
+    let mut pipe = io.connect(deadline, cancel)?;
+    io.interruptible(deadline, cancel, || acquire_lease(&mut pipe))?;
+    Ok(pipe)
+}
+
+fn acquire_lease(pipe: &mut (impl Read + Write)) -> Result<(), String> {
+    let id = json!(logging::new_operation_id());
+    write_json(pipe, &json!({"request":{"id":id,"command":"broker-lease"}}))?;
+    read_broker_terminal(&mut BufReader::new(pipe), &id, None, None)
+        .and_then(super::checked)
+        .map(|_| ())
 }
 
 pub(super) fn pipe_server_pid(pipe: &File) -> Option<u32> {
@@ -228,6 +317,26 @@ pub(super) fn pipe_server_pid(pipe: &File) -> Option<u32> {
         )
     };
     (ok != 0).then_some(pid)
+}
+
+pub(super) fn observe_process(pid: u32) -> std::io::Result<File> {
+    // SAFETY: 只请求 SYNCHRONIZE；持有句柄观察原进程，不依靠后续 PID 查询。
+    let handle = unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, pid) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: 将新打开的有效进程句柄交给 File 独占。
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
+}
+
+pub(super) fn process_exited(process: &File) -> bool {
+    // SAFETY: process 持有进程句柄；只读取状态，不终止进程。
+    (unsafe {
+        windows_sys::Win32::System::Threading::WaitForSingleObject(
+            process.as_raw_handle().cast(),
+            0,
+        )
+    }) == 0
 }
 
 /// XB-08/T-23：登记确认只属于原请求；它不代替终态，也不改变引擎的一行响应协议。
@@ -447,6 +556,79 @@ pub(crate) fn request(
     )
 }
 
+pub(crate) fn request_cli(
+    root: &Path,
+    value: &Value,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    parent_operation_id: &str,
+) -> Result<Value, String> {
+    request_cli_on(&WindowsCli, root, value, timeout, cancel, parent_operation_id)
+}
+
+#[derive(serde::Serialize)]
+struct CliEnvelope<'a> {
+    runtime_dir: &'a Path,
+    request: &'a Value,
+    acknowledge_submission: bool,
+    cancel_on_disconnect: bool,
+    diagnostic: CliDiagnostic<'a>,
+}
+
+#[derive(serde::Serialize)]
+struct CliDiagnostic<'a> {
+    parent_operation_id: &'a str,
+    caller_pid: u32,
+}
+
+fn request_cli_on(
+    io: &impl CliTransport,
+    root: &Path,
+    value: &Value,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    parent_operation_id: &str,
+) -> Result<Value, String> {
+    request_with(root, value, timeout, cancel, parent_operation_id, |root, value, timeout, cancel, parent| {
+        let (deadline, root) = preflight_deadline_and_root(root, timeout)?;
+        let pipe = io.connect(deadline, cancel)?;
+        io.interruptible(deadline, cancel, || {
+            exchange_cli(pipe, &root, value, parent, || check_budget(deadline, cancel))
+        })
+    })
+}
+
+fn exchange_cli(
+    mut pipe: impl Read + Write,
+    root: &Path,
+    request: &Value,
+    parent_operation_id: &str,
+    before_write: impl FnOnce() -> Result<(), String>,
+) -> Result<Value, String> {
+    let snapshot = request["command"] == "ocr_snapshot";
+    let submitted = AtomicBool::new(false);
+    write_json_checked(
+        &mut pipe,
+        &CliEnvelope {
+            runtime_dir: root,
+            request,
+            acknowledge_submission: snapshot,
+            cancel_on_disconnect: snapshot,
+            diagnostic: CliDiagnostic {
+                parent_operation_id,
+                caller_pid: std::process::id(),
+            },
+        },
+        before_write,
+    )?;
+    read_broker_terminal(
+        &mut BufReader::new(pipe),
+        &request["id"],
+        snapshot.then_some(&submitted),
+        None,
+    )
+}
+
 fn request_with(
     root: &Path,
     value: &Value,
@@ -549,6 +731,14 @@ pub(super) fn preflight_deadline_and_root(
     root: &Path,
     timeout: Duration,
 ) -> Result<(Instant, PathBuf), String> {
+    preflight_on(root, timeout, Instant::now())
+}
+
+fn preflight_on(
+    root: &Path,
+    timeout: Duration,
+    started: Instant,
+) -> Result<(Instant, PathBuf), String> {
     if timeout.is_zero() {
         tracing::warn!(
             event = "xberg_client_preflight_failed",
@@ -566,7 +756,7 @@ pub(super) fn preflight_deadline_and_root(
         );
         "Xberg 请求期限过大，未启动共享代理"
     })?;
-    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+    let deadline = started.checked_add(timeout).ok_or_else(|| {
         tracing::warn!(
             event = "xberg_client_preflight_failed",
             stage = "deadline_range",
@@ -751,21 +941,11 @@ impl RequestIo for WindowsRequestIo {
     }
 
     fn observe_exit(&self, pid: u32) -> Option<File> {
-        // SAFETY: 仅请求 SYNCHRONIZE，提交前持有句柄以防 PID 复用；无终结权限。
-        let handle =
-            unsafe { windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, pid) };
-        // SAFETY: 唯一拥有上方新句柄，File 析构调用 CloseHandle。
-        (!handle.is_null()).then(|| unsafe { File::from_raw_handle(handle.cast()) })
+        observe_process(pid).ok()
     }
 
     fn exited(&self, process: &File) -> bool {
-        // SAFETY: 本次提交前持有的代理进程句柄，仅查询退出，不终结任何进程。
-        (unsafe {
-            windows_sys::Win32::System::Threading::WaitForSingleObject(
-                process.as_raw_handle().cast(),
-                0,
-            )
-        }) == 0
+        process_exited(process)
     }
 
     fn exchange(
@@ -1641,51 +1821,221 @@ mod tests {
     }
 
     #[test]
-    fn state_query_will_not_grant_a_lease_to_a_stopping_or_absent_broker() {
-        struct Held<'a>(&'a Cell<bool>);
-        impl Drop for Held<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
+    fn inference_budget_fails_before_io_when_absolute_deadline_overflows() {
+        use super::super::super::test_diagnostics::capture;
+        let started = Instant::now() + QUERY_TIMEOUT * 2;
+        let timeout = Duration::MAX - QUERY_TIMEOUT;
+        let (result, events) = capture(|| preflight_on(Path::new("no-read-needed"), timeout, started));
+        assert!(result.unwrap_err().contains("期限过大"));
+        assert!(events.iter().any(|event| event["stage"] == "deadline_range"));
+    }
+
+    #[test]
+    fn cli_connect_retries_busy_but_stops_opening_as_soon_as_it_is_cancelled() {
+        for interrupt in [false, true] {
+            let opens = Cell::new(0);
+            let cancel = AtomicBool::new(false);
+            let outcome = connect_cli_with(
+                Instant::now() + Duration::from_secs(2),
+                &cancel,
+                || Ok("local-host".into()),
+                |name| {
+                    assert_eq!(name, "local-host");
+                    let attempt = opens.get();
+                    opens.set(attempt + 1);
+                    match attempt {
+                        0 | 1 => Err(std::io::Error::from_raw_os_error(231)),
+                        2 if !interrupt => Ok(String::from("original connection")),
+                        _ => panic!("不能在取消后继续打开连接"),
+                    }
+                },
+                |peer| Ok(format!("{peer}: verified")),
+                |_| { cancel.store(interrupt, Ordering::Release); },
+            );
+            if interrupt {
+                assert_eq!(outcome.unwrap_err(), "请求已取消");
+                assert_eq!(opens.get(), 2);
+            } else {
+                assert_eq!(outcome.unwrap(), "original connection: verified");
+                assert_eq!(opens.get(), 3);
             }
         }
+    }
 
-        let open = Cell::new(false);
-        let timeout = Duration::from_secs(2);
-        let connect = |start: bool, _| {
-            assert!(!start, "握手租约不能触发额外后台启动");
-            open.set(true);
-            Ok(Held(&open))
-        };
-        for response in [
-            json!({"ok":true,"running":false}),
-            json!({"ok":true,"running":true,"stopping":true}),
-        ] {
-            assert!(lease_with(timeout, connect, || {
-                assert!(open.get(), "查询期间握手连接必须保持未关闭");
-                Ok(response)
-            })
-            .err()
-            .unwrap()
-            .contains("尚未提交识别"));
-            assert!(!open.get(), "拒绝后释放未完成的租约");
+    struct CliFixture<P> {
+        opened: std::cell::RefCell<Option<P>>,
+        cancel_after_connect: bool,
+    }
+
+    impl<P: Read + Write> CliTransport for CliFixture<P> {
+        type Pipe = P;
+
+        fn connect(&self, deadline: Instant, cancel: &AtomicBool) -> Result<P, String> {
+            check_budget(deadline, cancel)?;
+            let pipe = self.opened.borrow_mut().take().expect("只允许一次连接");
+            if self.cancel_after_connect {
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(pipe)
         }
-        let held = lease_with(timeout, connect, || {
-            assert!(open.get());
-            Ok(json!({"ok":true,"running":true}))
-        })
-        .unwrap();
-        assert!(open.get(), "交还调用方后租约仍有效");
-        drop(held);
-        assert!(!open.get());
-        assert_eq!(
-            lease_with::<()>(
-                timeout,
-                |_, _| Err("pipe absent".into()),
-                || panic!("无法租约时不得再查询")
-            )
-            .unwrap_err(),
-            "pipe absent"
-        );
+
+        fn interruptible<T>(
+            &self,
+            deadline: Instant,
+            cancel: &AtomicBool,
+            run: impl FnOnce() -> Result<T, String>,
+        ) -> Result<T, String> {
+            check_budget(deadline, cancel)?;
+            let result = run();
+            check_budget(deadline, cancel)?;
+            result
+        }
+    }
+
+    #[test]
+    fn granted_cli_lease_keeps_its_connection_and_revokes_on_cancel_before_handshake() {
+        for cancel_after_connect in [false, true] {
+            let reads = Cell::new(0);
+            let pipe = ScriptedConnection::new(|request: &Value| {
+                reads.set(reads.get() + 1);
+                vec![json!({"id":request["id"],"ok":true,"jchtools_broker_protocol":BROKER_PROTOCOL})]
+            });
+            let io = CliFixture { opened: std::cell::RefCell::new(Some(pipe)), cancel_after_connect };
+            let cancel = AtomicBool::new(false);
+            let outcome = startup_lease_on(&io, Duration::from_secs(2), &cancel);
+            if cancel_after_connect {
+                assert!(matches!(outcome, Err(error) if error == "请求已取消"));
+                assert_eq!(reads.get(), 0);
+            } else {
+                let held = outcome.ok().expect("须把应答所在的租约连接交还给客户端");
+                assert_eq!(held.envelope["request"]["command"], "broker-lease");
+                assert_eq!(reads.get(), 1);
+            }
+        }
+        let io = CliFixture::<Cursor<Vec<u8>>> {
+            opened: std::cell::RefCell::new(None), cancel_after_connect: false,
+        };
+        let invalid = startup_lease_on(&io, Duration::MAX, &AtomicBool::new(false));
+        assert!(matches!(invalid, Err(error) if error.contains("租约期限无效")));
+    }
+
+    #[test]
+    fn cli_inference_distinguishes_ack_from_terminal_on_its_original_connection() {
+        for lose_terminal in [false, true] {
+            let submissions = Cell::new(0);
+            let pipe = ScriptedConnection::new(|request: &Value| {
+                assert_eq!(request["id"], "ocr");
+                submissions.set(submissions.get() + 1);
+                let mut replies = vec![submission_acknowledgement(request, 4)];
+                if !lose_terminal {
+                    replies.push(json!({
+                        "id":"ocr","ok":true,"text":"original result",
+                        "jchtools_broker_protocol":BROKER_PROTOCOL
+                    }));
+                }
+                replies
+            });
+            let io = CliFixture { opened: std::cell::RefCell::new(Some(pipe)), cancel_after_connect: false };
+            let root = tempfile::tempdir().unwrap();
+            let response = request_cli_on(
+                &io,
+                root.path(),
+                &json!({"id":"ocr","command":"ocr_snapshot"}),
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+                "cli-operation",
+            );
+            if lose_terminal {
+                assert!(response.is_err(), "受理确认绝不是成功的识别结果");
+            } else {
+                assert_eq!(response.unwrap()["text"], "original result");
+            }
+            assert_eq!(submissions.get(), 1);
+        }
+    }
+
+    #[test]
+    fn original_broker_observation_rejects_nonpeer_files_and_missing_processes() {
+        let observer = WindowsRequestIo;
+        let file = tempfile::tempfile().unwrap();
+        assert!(observer.server_pid(&file).is_none(), "普通文件不是已验证的原代理");
+        let current = observer.observe_exit(std::process::id()).expect("可观察自己的进程");
+        assert!(!observer.exited(&current));
+        assert!(observer.observe_exit(0).is_none(), "PID 未知时不能建立观察句柄");
+    }
+
+    #[test]
+    fn lease_requires_explicit_acceptance_on_its_own_connection() {
+        for (protocol, accepted) in [(BROKER_PROTOCOL, true), (BROKER_PROTOCOL, false), (3, true)] {
+            let mut pipe = ScriptedConnection::new(move |request: &Value| {
+                assert_eq!(request["command"], "broker-lease");
+                vec![json!({
+                    "id": request["id"], "ok": accepted,
+                    "error":"共享后台正在收尾，尚未提交识别",
+                    "jchtools_broker_protocol":protocol
+                })]
+            });
+            let result = acquire_lease(&mut pipe);
+            match (protocol, accepted) {
+                (BROKER_PROTOCOL, true) => result.unwrap(),
+                (BROKER_PROTOCOL, false) => assert!(result.unwrap_err().contains("尚未提交识别")),
+                _ => assert!(result.unwrap_err().contains("协议不兼容")),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_connection_never_resends_after_lost_ack_and_cannot_write_after_cancel() {
+        let request = json!({"id":"cli","command":"ocr_snapshot","image_base64":"fixture"});
+        let mut attempts = 0;
+        {
+            let mut pipe = ScriptedConnection::new(|request: &Value| {
+                attempts += 1;
+                assert_eq!(request["id"], "cli");
+                Vec::new()
+            });
+            let root = Path::new("test-assets");
+            assert!(exchange_cli(&mut pipe, root, &request, "parent", || Err("请求已取消".into()))
+                .unwrap_err().contains("取消"));
+            assert!(exchange_cli(&mut pipe, root, &request, "parent", || Ok(())).is_err());
+            assert_eq!(pipe.envelope["cancel_on_disconnect"], true);
+            assert_eq!(pipe.envelope["acknowledge_submission"], true);
+        }
+        assert_eq!(attempts, 1);
+    }
+
+    struct ScriptedConnection<F> {
+        input: Cursor<Vec<u8>>,
+        envelope: Value,
+        reply: F,
+    }
+
+    impl<F> ScriptedConnection<F> {
+        fn new(reply: F) -> Self {
+            Self { input: Cursor::new(Vec::new()), envelope: Value::Null, reply }
+        }
+    }
+
+    impl<F> Read for ScriptedConnection<F> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl<F: FnMut(&Value) -> Vec<Value>> Write for ScriptedConnection<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(self.envelope.is_null(), "不能重发原请求");
+            self.envelope = serde_json::from_slice(bytes)?;
+            for reply in (self.reply)(&self.envelope["request"]) {
+                serde_json::to_writer(self.input.get_mut(), &reply)?;
+                self.input.get_mut().push(b'\n');
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

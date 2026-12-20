@@ -17,10 +17,11 @@ mod tests;
 use tests::engine;
 #[cfg(not(test))]
 mod engine {
+    pub(super) use jchtools_assets::runtime_assets::{
+        ensure_document_notice, runtime_dir, validate_runtime_dir,
+    };
     pub(super) use jchtools_markdown::{
-        markdown::supported_document_formats,
-        markdown_assets::{ensure_document_notice, runtime_dir, validate_runtime_dir},
-        markdown_document::convert_text,
+        markdown::supported_document_formats, markdown_document::convert_text,
     };
     pub(super) use jchtools_xberg::xberg_runtime::{request, validate_assets};
 }

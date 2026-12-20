@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use ureq::http::Response;
@@ -450,86 +450,12 @@ fn network_downloader_cancelled_makes_no_request() {
     assert!(!destination.exists());
 }
 
-// ── 发布元数据：fetch 包裹层（取消）与 read_release_body（内存读取器）──
-
-#[test]
-fn fetch_release_json_cancelled_makes_no_request() {
-    let proxy = jchtools_foundation::system_proxy::SystemProxy::default();
-    let error = super::fetch_release_json_with_proxy(
-        "https://example.invalid/release.json",
-        &AtomicBool::new(true),
-        &mut |_| {},
-        &proxy,
-        &mut |_, _| panic!("取消后不得发送请求"),
-    )
-    .expect_err("预置取消必须在请求前停止");
-    assert!(error.contains("取消"), "{error}");
-}
-
 struct FailingReader;
 
 impl Read for FailingReader {
     fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
         Err(io::Error::new(io::ErrorKind::ConnectionReset, "模拟读失败"))
     }
-}
-
-#[test]
-fn read_release_body_parses_valid_json_and_reports_bytes() {
-    let body = Cursor::new(br#"{"tag_name":"v1","n":2}"#.to_vec());
-    let parsed = super::read_release_body(
-        body,
-        &AtomicBool::new(false),
-        std::time::Instant::now(),
-        1024,
-    )
-    .expect("有效 JSON 应解析");
-    assert_eq!(parsed.value["tag_name"], "v1");
-    assert_eq!(parsed.bytes, 23);
-}
-
-#[test]
-fn read_release_body_rejects_invalid_json_oversize_cancel_and_read_error() {
-    let started = std::time::Instant::now();
-    let (message, retryable, stage) = super::read_release_body(
-        Cursor::new(b"not json".to_vec()),
-        &AtomicBool::new(false),
-        started,
-        1024,
-    )
-    .expect_err("非法 JSON 必须拒绝");
-    assert!(message.contains("不是有效 JSON"), "{message}");
-    assert!(!retryable);
-    assert_eq!(stage, "json_parse");
-
-    let (message, retryable, stage) = super::read_release_body(
-        Cursor::new(vec![b'x'; 16]),
-        &AtomicBool::new(false),
-        started,
-        8,
-    )
-    .expect_err("超过上限必须拒绝");
-    assert!(message.contains("超过大小上限"), "{message}");
-    assert!(!retryable);
-    assert_eq!(stage, "size_limit");
-
-    let (message, retryable, stage) = super::read_release_body(
-        Cursor::new(b"{}".to_vec()),
-        &AtomicBool::new(true),
-        started,
-        1024,
-    )
-    .expect_err("预置取消必须在读取前停止");
-    assert!(message.contains("取消"), "{message}");
-    assert!(!retryable);
-    assert_eq!(stage, "body_read");
-
-    let (message, retryable, stage) =
-        super::read_release_body(FailingReader, &AtomicBool::new(false), started, 1024)
-            .expect_err("读错误必须透传");
-    assert!(message.contains("读取发布元数据失败"), "{message}");
-    assert!(retryable, "读错误按既有口径可回退/重试");
-    assert_eq!(stage, "body_read");
 }
 
 const SOURCE: &str = "https://origin.example.test/releases/asset.zip";
@@ -727,70 +653,6 @@ fn download_attempt_recovers_from_proxy_body_interruption() {
     .expect("直连正文可恢复下载");
     assert_eq!(fs::read(partial).expect("已下载"), b"new");
     assert!(replies.next().is_none());
-}
-
-#[test]
-fn metadata_retries_transport_failures_without_following_redirects() {
-    let proxy = proxy_with_mirror_bypass();
-    for failure in [Err(ureq::Error::HostNotFound), Ok(broken_body())] {
-        let mut replies = [
-            ("proxy", failure),
-            (
-                "direct_fallback",
-                Ok(response(302, Some(CDN), br#"{"tag_name":"v2"}"#)),
-            ),
-        ]
-        .into_iter();
-        let mut messages = Vec::new();
-        let result = super::fetch_release_json_with_proxy(
-            SOURCE,
-            &AtomicBool::new(false),
-            &mut |message| messages.push(message),
-            &proxy,
-            &mut |request, _| {
-                let (route, reply) = replies.next().expect("不得跟随302的地址");
-                assert_eq!(request.url(), SOURCE);
-                assert_eq!(request.route(), route);
-                reply
-            },
-        )
-        .expect("只解析元数据响应自己的正文");
-        assert_eq!(result["tag_name"], "v2");
-        assert!(replies.next().is_none());
-        assert_eq!(messages.iter().filter(|m| m.contains("直连重试一次")).count(), 1);
-    }
-}
-
-#[test]
-fn metadata_preserves_proxy_and_direct_failure_but_cancellation_wins() {
-    let proxy = proxy_with_mirror_bypass();
-    for stop_after_proxy in [false, true] {
-        let cancel = AtomicBool::new(false);
-        let error = super::fetch_release_json_with_proxy(
-            SOURCE,
-            &cancel,
-            &mut |message| {
-                if stop_after_proxy && message.contains("直连重试") {
-                    cancel.store(true, std::sync::atomic::Ordering::Release);
-                }
-            },
-            &proxy,
-            &mut |request, _| {
-                if request.is_fallback() {
-                    assert!(!stop_after_proxy, "取消时不得发送直连请求");
-                    Ok(response(200, None, b"not json"))
-                } else {
-                    Ok(response(407, None, b""))
-                }
-            },
-        )
-        .expect_err("不得返回错误的元数据");
-        if stop_after_proxy {
-            assert!(error.contains("取消") && !error.contains("407"), "{error}");
-        } else {
-            assert!(error.contains("407") && error.contains("不是有效 JSON"), "{error}");
-        }
-    }
 }
 
 #[test]

@@ -26,7 +26,7 @@ fn make_pending(
         pending.lock().expect("登记表锁应可用").insert(
             id.to_owned(),
             PendingRequest {
-                sender,
+                sender: Some(sender),
                 lane,
                 span: tracing::Span::current(),
                 started: Instant::now(),
@@ -544,7 +544,7 @@ fn register_submission_rejects_broken_full_poisoned_and_closed_outgoing() {
             entries.insert(
                 id.clone(),
                 PendingRequest {
-                    sender,
+                    sender: Some(sender),
                     lane: None,
                     span: tracing::Span::current(),
                     started: Instant::now(),
@@ -1279,6 +1279,14 @@ fn peer_image_accepted_only_for_bundled_hosts_in_install_dir() {
         install
     ));
     assert!(peer_image_accepted(
+        Path::new(r"C:\install\JchTools.Background.exe"),
+        install
+    ));
+    assert!(!peer_image_accepted(
+        Path::new(r"C:\elsewhere\JchTools.Background.exe"),
+        install
+    ));
+    assert!(!peer_image_accepted(
         Path::new(r"C:\install\snap-ocr-worker.exe"),
         install
     ));
@@ -1408,7 +1416,7 @@ fn background_command_regular_file_never_becomes_a_broker() {
 }
 
 #[test]
-fn update_control_without_broker_only_marks_when_stopping() {
+fn update_control_without_broker_does_not_disable_later_launches() {
     let root = tempfile::tempdir().expect("创建隔离状态目录");
     let no_peer = &|_pid: u32, _wait: bool| None;
     background_control_for_update_at(
@@ -1428,7 +1436,7 @@ fn update_control_without_broker_only_marks_when_stopping() {
         no_peer,
     )
     .expect("无代理维护停止应成功");
-    assert!(marker_for(root.path(), "test-id").exists());
+    assert!(!marker_for(root.path(), "test-id").exists());
 
     let denied = background_control_for_update_at(
         false,
@@ -1454,6 +1462,14 @@ fn update_control_without_broker_only_marks_when_stopping() {
     )
     .expect_err("无法核验对端时不得停止");
     assert!(unverified.contains("属于本安装"), "{unverified}");
+
+    let lock = OpenOptions::new().create_new(true).read(true).write(true)
+        .open(root.path().join("xberg-test-id.lock")).expect("隔离启动锁");
+    fs2::FileExt::try_lock_exclusive(&lock).expect("夹具保持原进程启动权");
+    let unconfirmed = background_control_for_update_at(
+        true, root.path(), "test-id", &background_opener_not_found(), no_peer,
+    ).expect_err("没有管道不代表持锁代理已退");
+    assert!(unconfirmed.contains("正在启动或收尾"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1463,9 +1479,10 @@ fn update_control_without_broker_only_marks_when_stopping() {
 #[test]
 fn hosted_state_is_absent_until_a_host_registers() {
     assert_eq!(hosted_ownership(), None);
+    assert_eq!(hosted_engine_active(), None, "没有宿主时不能报告引擎空闲");
     let error = wait_for_hosted_stop(Duration::from_millis(1)).expect_err("未登记宿主时等待应失败");
     assert!(error.contains("没有登记"), "{error}");
-    assert!(!retire_idle_host());
+    assert!(!retire_idle_host_if(|| panic!("尚未登记宿主，不能提交退休")));
 }
 
 #[test]
@@ -1782,6 +1799,7 @@ fn watchdog_stopping_with_no_engine_reports_stopped() {
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicUsize::new(0)),
         Instant::now(),
+        true,
         move || {
             let _ = sender.send(());
         },

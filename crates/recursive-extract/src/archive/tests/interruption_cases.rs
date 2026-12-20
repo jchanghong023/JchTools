@@ -26,7 +26,7 @@ fn missing_explicit_engine_leaves_sources_and_records_task_failure() {
     );
     assert_eq!(fs::read(root.join("pack.zip")).unwrap(), b"keep");
     assert!(!root.join(QUARANTINE_DIR_NAME).exists());
-    let directory = fs::read_dir(state.join("tasks"))
+    let directory = fs::read_dir(jchtools_file_core::task::task_directories(&state).unwrap())
         .unwrap()
         .next()
         .expect("失败任务也必须保留状态库")

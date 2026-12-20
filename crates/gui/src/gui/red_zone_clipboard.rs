@@ -4,11 +4,10 @@ use super::{
     AppWindow, Cell, ComponentHandle, Duration, Rc,
 };
 use jchtools_red_zone_clipboard::{request, Action, ContentKind, Outcome, Phase, Status};
-use jchtools_ui::{RedClipboardRecord, RedClipboardView};
+use jchtools_ui::{PageKey, RedClipboardRecord, RedClipboardView};
 use slint::{Model, ModelRc, VecModel};
 use std::sync::Arc;
 
-pub(super) const SCREEN: i32 = 14;
 
 trait Runtime: PageRuntime<AppWindow> {
     fn visible(&self, ui: &AppWindow) -> bool;
@@ -26,7 +25,7 @@ impl Runtime for SlintPage {
 }
 
 fn observing(ui: &AppWindow, runtime: &impl Runtime) -> bool {
-    ui.get_screen() == SCREEN
+    ui.get_active_page() == PageKey::RedZoneClipboard
         && runtime.visible(ui)
         && !ui.get_update_handoff()
         && !runtime.exit_blocked()
@@ -227,7 +226,7 @@ fn observe_page(
     page_changed(
         state,
         current,
-        (ui.get_screen() == SCREEN).then_some(()),
+        (ui.get_active_page() == PageKey::RedZoneClipboard).then_some(()),
         stop_polling,
         || {
             ui.set_red_clipboard_view(RedClipboardView::default());
@@ -361,7 +360,7 @@ mod tests {
         };
         let state = Arc::new(Refresh::default());
         let timer = wire_with_runtime(&ui, state.clone(), runtime.clone(), request);
-        ui.set_screen(SCREEN);
+        ui.set_active_page(PageKey::RedZoneClipboard);
         ui.invoke_red_clipboard_visibility_changed();
         (ui, runtime, state, timer)
     }
@@ -439,10 +438,10 @@ mod tests {
         ui.invoke_red_clipboard_visibility_changed();
         assert!(ui.get_red_clipboard_view().read_failed);
         assert_eq!(ui.get_red_clipboard_records().row_count(), 1);
-        ui.set_screen(0);
+        ui.set_active_page(PageKey::Organizer);
         ui.invoke_red_clipboard_visibility_changed();
         assert_eq!(ui.get_red_clipboard_records().row_count(), 1);
-        ui.set_screen(SCREEN);
+        ui.set_active_page(PageKey::RedZoneClipboard);
         ui.invoke_red_clipboard_visibility_changed();
         assert_eq!(ui.get_red_clipboard_records().row_count(), 0);
         present(&runtime, &ui);

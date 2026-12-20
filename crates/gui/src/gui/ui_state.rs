@@ -1,7 +1,8 @@
 //! 界面状态同步：目录 probe、invalidate、主题、范围提示与日志面板（自 gui.rs 拆分）。
+use jchtools_foundation::tool_catalog::tools;
 use super::{
     registry, ui_pump::PumpView, wake_event_loop, Arc, Config, EventSender, IdleDirectoryMessage,
-    IdleDirectoryQueue, IdleDirectoryRequest, Path, PlanQuery, Rc, RefCell, State, Tool, ToolRow,
+    IdleDirectoryQueue, IdleDirectoryRequest, PageKey, Path, PlanQuery, Rc, RefCell, State, Tool, ToolRow,
     VecDeque, VecModel,
 };
 use std::sync::mpsc;
@@ -331,11 +332,10 @@ pub(super) fn push_event_log(logs: &mut VecDeque<String>, text: String) {
 /// （ui/app.slint 两处 `if root.panel == …` 的条件元素）。不可见时条件子树根本没实例化，
 /// 重建 300 行文本纯属浪费——事件循环据此只在可见时上屏（见轮询尾部的 log_dirty）。
 pub(super) fn log_panel_visible(ui: &impl PumpView) -> bool {
-    match ui.get_screen() {
-        0 => ui.get_panel() == 2,
-        2 => ui.get_panel() == 1,
-        // MD 整理与 Git 工具页的日志区常驻显示（无面板切换）。
-        3..=5 => true,
+    match ui.get_active_page() {
+        PageKey::Organizer => ui.get_panel() == 2,
+        PageKey::Extract => ui.get_panel() == 1,
+        PageKey::Md | PageKey::Git | PageKey::MarkdownConverter => true,
         _ => false,
     }
 }
@@ -363,22 +363,8 @@ pub(super) fn reset_tool_list(ui: &impl PumpView) {
     ui.set_tool_search("".into());
 }
 
-/// 注册表全量工具行：run_gui 初始装配与 reset_tool_list 同源复用，
-/// registry::ToolDescriptor 或 ToolRow 增删字段只需改下方 From 实现一处。
-pub(super) fn full_tool_rows() -> Vec<ToolRow> {
-    registry::tools().iter().map(ToolRow::from).collect()
-}
-
-// ToolRow 来自 jchtools_ui（外部类型），&registry::ToolDescriptor 是本地类型的
-// fundamental 引用包裹，孤儿规则允许本 crate 为其实现 From。
-impl From<&registry::ToolDescriptor> for ToolRow {
-    fn from(tool: &registry::ToolDescriptor) -> Self {
-        ToolRow {
-            id: tool.id.into(),
-            name: tool.name.into(),
-            category: tool.category.into(),
-        }
-    }
+fn full_tool_rows() -> Vec<ToolRow> {
+    tools().iter().map(registry::row).collect()
 }
 
 #[cfg(test)]

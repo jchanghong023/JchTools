@@ -100,7 +100,7 @@ fn snapshot(root: &Path) -> Result<Snapshot> {
 
 /// 查询真实后台状态；不会启动后台或创建输出文件。
 pub fn status() -> Result<Snapshot> {
-    snapshot(&root(jchtools_foundation::xberg_settings::state_dir)?)
+    snapshot(&root(jchtools_foundation::app_paths::state_dir)?)
 }
 
 const POLL: Duration = Duration::from_millis(50);
@@ -174,7 +174,7 @@ impl<C: ServiceChild> PendingService<C> {
 /// 手动启动独立后台，完成初始化后返回；running表示后台存活且已就绪，不代表CSV写入正常。
 /// 文件占用时仍返回running=true并附error告警，后台继续采样及每2秒重试，解除占用后清除告警。
 pub fn start() -> Result<Snapshot> {
-    let root = root(jchtools_foundation::xberg_settings::state_dir)?;
+    let root = root(jchtools_foundation::app_paths::state_dir)?;
     start_at(
         &root,
         None,
@@ -291,7 +291,7 @@ fn exit_request(phase: Phase, stopping: &AtomicBool) -> Vec<String> {
 
 /// 仅供主程序内部后台模式调用，不依赖 GUI 生命周期。
 pub fn serve() -> Result<()> {
-    let root = root(jchtools_foundation::xberg_settings::state_dir)?;
+    let root = root(jchtools_foundation::app_paths::state_dir)?;
     serve_at(
         &root,
         &output_path(),
@@ -309,9 +309,12 @@ fn serve_at<L>(
     listen: impl FnOnce(Arc<AtomicBool>) -> Result<L>,
     record: impl FnOnce(&Path, &Path, &AtomicBool) -> Result<()>,
 ) -> Result<()> {
+    use jchtools_foundation::background_runtime::Status;
     let Some(lock) = try_service_lock(root, "无法取得系统压力后台单实例锁")? else {
+        publish_status(Status::Unknown, Some("当前用户的压力记录已由其他会话持有"));
         return Ok(());
     };
+    publish_status(Status::Starting, None);
     remove_if_present(&root.join(READY))?;
     remove_if_present(&root.join(ERROR))?;
     let stopping = Arc::new(AtomicBool::new(false));
@@ -325,6 +328,7 @@ fn serve_at<L>(
         publish(root, ERROR, error)
             .map_err(|state_error| format!("{error}；无法保存后台错误：{state_error}"))?;
     } else {
+        publish_status(Status::Pending, None);
         tracing::info!(
             event = "system_pressure_stopped",
             "系统压力记录已停止，保留已有CSV"
@@ -332,6 +336,12 @@ fn serve_at<L>(
     }
     drop(lock);
     result
+}
+
+fn publish_status(status: jchtools_foundation::background_runtime::Status, reason: Option<&'static str>) {
+    jchtools_foundation::background_runtime::publish(
+        jchtools_foundation::tool_catalog::CapabilityKey::SystemPressure, status, reason,
+    );
 }
 
 fn record_with(
@@ -366,6 +376,7 @@ fn record_with(
             };
             match window.record(elapsed, &sample, path) {
                 Ok(()) => {
+                    publish_status(jchtools_foundation::background_runtime::Status::Working, None);
                     if retrying {
                         remove_if_present(&root.join(ERROR))?;
                         tracing::info!(
@@ -377,6 +388,7 @@ fn record_with(
                     }
                 }
                 Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                    publish_status(jchtools_foundation::background_runtime::Status::Working, Some("输出文件被占用，仍在采样并等待补写"));
                     if !retrying {
                         let warning = format!(
                             "系统压力文件 {} 被占用或锁定：{error}；后台继续采样，每2秒自动重试，直到文件释放或手动停止",
@@ -415,7 +427,7 @@ fn record_with(
 
 /// 等待后台停止后返回；保留已输出的 CSV。
 pub fn stop() -> Result<Snapshot> {
-    let root = root(jchtools_foundation::xberg_settings::state_dir)?;
+    let root = root(jchtools_foundation::app_paths::state_dir)?;
     stop_at(
         &root,
         &WallClock,

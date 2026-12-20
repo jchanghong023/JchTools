@@ -21,9 +21,10 @@ pub(crate) use background::{
     background_control_for_update, force_background_exit, resume_background,
     tray_background_control, tray_force_background_exit,
 };
-pub(crate) use client::{request, startup_lease};
+pub(crate) use client::{request, request_cli, startup_lease_cancellable};
 pub(crate) use server::{
-    close_inherited_pipes, retire_idle_host, serve, start_in_host, wait_for_hosted_stop,
+    close_inherited_pipes, hosted_engine_active, retire_idle_host_if, serve, start_in_host,
+    wait_for_hosted_stop,
 };
 
 use super::{
@@ -42,7 +43,7 @@ extern "system" {
 }
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 struct PendingRequest {
-    sender: mpsc::Sender<Value>,
+    sender: Option<mpsc::Sender<Value>>,
     lane: Option<&'static str>,
     span: tracing::Span,
     started: Instant,
@@ -50,7 +51,7 @@ struct PendingRequest {
     cancel_requested: bool,
 }
 type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
-const BROKER_PROTOCOL: u64 = 3;
+const BROKER_PROTOCOL: u64 = 4;
 
 #[rustfmt::skip]
 #[warn(

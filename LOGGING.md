@@ -4,8 +4,8 @@
 
 ## 1. 范围与边界
 
-- 适用于主包及 `crates/`、`optional/snap-ocr-worker/` 中接入 `jchtools-foundation` 的 GUI、后台服务、共享代理、截图 worker 与 `jchocr`。不适用于 `vendor/`、生成物、测试夹具、`scripts/`，以及独立的性能日志目录和 GUI 内存运行日志（S-07/U-10）。
-- 主程序与 worker 共用同一日志基础设施，不另建日志框架或 sink；日志只观察现有业务结果，不为补日志改变返回结果、重试次数、超时、协议或取消语义。
+- 适用于 `apps/`、`crates/` 中接入 `jchtools-foundation` 的前台、统一后台、共享代理和 `jchocr`。截图是统一后台中的功能，不另设日志进程。不适用于 `vendor/`、生成物、测试夹具、`scripts/`，以及独立的性能日志目录和 GUI 内存运行日志（S-07/U-10）。
+- 各入口共用同一日志基础设施，不另建日志框架或 sink；日志只观察现有业务结果，不为补日志改变返回结果、重试次数、超时、协议或取消语义。安装器的固定交接回执由应用读取后记入诊断日志；发布脚本的交付日记是单独的发布记录。
 - 诊断日志用于运行期问题定位，不是报告导出。系统压力记录 CSV、定时任务执行日志导出与 GUI 运行日志分别属于对应功能。
 
 ## 外部交互核验标准
@@ -106,14 +106,14 @@ tracing::error!(
 ## 3. 配置、格式与去敏
 
 - `JCH_LOG_LEVEL` 去除首尾空白后按大小写无关的 `debug` / `info` / `warning` / `error` 选择阈值；未设置、非 Unicode、空或非法值（含 `warn`、`trace`）均为 DEBUG。默认放行 DEBUG/INFO/WARN/ERROR 四级且不采样（不含 TRACE）；显式有效的 INFO/WARN/ERROR 阈值仍按级别抑制低级事件。
-- 放行目标：`jchtools` 与 `snap_ocr_worker` 按前缀匹配（`starts_with`），`JchTools` 与 `jchocr` 按精确匹配或 `::` 子模块边界匹配；其他第三方 target 不放行。`RUST_LOG` 不接管诊断配置，性能层不读 `RUST_LOG`。阈值只过滤事件，INFO 操作 span 仍保留用于关联。
-- 每条事件一行，行首为 UTC 微秒时间、具体服务名和级别，如 `2026-12-18T09:15:23.456789Z [截图服务] [INFO] thread_id=<线程> component=<组件> event=<事件名>`，随后是 span 链（`span_id`、`span` 及字段）和结构化字段，末尾为 `run_id=<不含 PID 的唯一启动标识>`。同一启动实例的 `run_id` 一致，靠它区分同服务不同实例、重启与 PID 复用；不再使用 `timestamp=` / `level=` / `pid=` 公共头，本进程 PID 不输出（IPC 等事件已有的对端 PID 字段不受影响）。服务名按实际角色区分主界面、CodeAgent 服务、会议预约服务、定时任务服务、系统压力服务、Xberg 代理、截图服务、截图工作进程与 `jchocr`，内部服务模式优先于可执行文件名，无法识别时用实际进程名且不冒充主界面。没有显式 `component` 时回退 metadata target 作为 `component`。
+- 放行目标：`jchtools` 按前缀匹配（`starts_with`，含后台二进制和库的 `jchtools_background`），`JchTools` 与 `jchocr` 按精确匹配或 `::` 子模块边界匹配；其他第三方 target 不放行。`RUST_LOG` 不接管诊断配置，性能层不读 `RUST_LOG`。阈值只过滤事件，INFO 操作 span 仍保留用于关联。
+- 每条事件一行，行首为 UTC 微秒时间、实际角色名和级别，如 `2026-12-18T09:15:23.456789Z [工具箱后台] [INFO] thread_id=<线程> component=<组件> event=<事件名>`，随后是 span 链（`span_id`、`span` 及字段）和结构化字段，末尾为 `run_id=<不含 PID 的唯一启动标识>`。同一启动实例的 `run_id` 一致，靠它区分同角色不同实例、重启与 PID 复用；不再使用 `timestamp=` / `level=` / `pid=` 公共头，本进程 PID 不输出（IPC 等事件已有的对端 PID 字段不受影响）。主程序、统一后台、共享代理和 `jchocr` 按实际模式区分；无法识别时用实际进程名且不冒充主界面。截图、CodeAgent、定时任务、会议预约等按 `component` / `event` 定位，不能据组件名称推断另有进程。没有显式 `component` 时回退 metadata target 作为 `component`。
 - 文本字段经去敏、有界（2,048 字节）并转义引号、反斜杠和控制字符；数值/布尔字段保持结构化。字段名命中密码、令牌、授权头、Cookie、session、credential 等敏感名时替换为 `[redacted]`。
 - 不记录请求/响应/配置对象、无限 stdout/stderr、截图、OCR/提示/文件正文、认证头、密码/令牌/Cookie/私钥。除 ID、类型、长度、数量、状态、耗时和截断标记外，按 P-10 记录实际身份、目标、配置及非秘密请求和返回字段。URL 用 `safe_url` 后仍须剔除路径中携带的秘密。
 
 ## 4. 文件、容量与保留
 
-主落点为 `<state_dir>/logs/`。主目录不可用时，生产回退到当前用户 LocalAppData 下的 `JchTools/Logs`；测试构建（`cfg(test)`）或库测试只回退至 `<state_dir>/logs-fallback/`。两处均不可用时只向 stderr 报告去敏类型及必要错误码，不终止业务；`init` 返回 `None` 或 `init_gui` 的 `Some` 仅表示已接入早期记录/队列，不代表已取得磁盘写入能力。
+主落点为 `<state_dir>/logs/`：`state_dir` 是应用原有的当前用户状态根，不是安装目录、进程工作目录或 Xberg 资产目录。主目录不可用时，生产回退到 `%LOCALAPPDATA%\JchTools\Logs`；测试构建（`cfg(test)`）或库测试只回退至 `<state_dir>/logs-fallback/`。两处均不可用时只向 stderr 报告去敏类型及必要错误码，不终止业务；`init` 返回 `None` 或 `init_gui` 的 `Some` 仅表示已接入早期记录/队列，不代表已取得磁盘写入能力。
 
 每个落点只创建和续写四个固定诊断文件，所有来源进程、重启和跨日共用同一组文件并继续追加，不生成日期、进程、分段或备份日志：
 
@@ -145,7 +145,7 @@ tracing::error!(
 ### 运行读取方法
 
 - 排障默认合读四份文件，不要只看单个级别下结论：`debug.log` 含逐次请求、返回与常规细节，`info.log` 是关键起止与结果，`warn.log` / `error.log` 给出重试、回退与最终失败；空文件表示该级别无事件，不是缺失。
-- 按行首 UTC 时间合并排序还原时序；用行尾 `run_id` 区分启动实例（同服务多实例、重启与 PID 复用不靠 PID 区分），用 `operation_id` / `request_id` / `attempt` 串联同一操作、请求与重试，`component` / `event` 定位阶段。记录级别以所在文件与行首 `[级别]` 一致为准。
+- 按行首 UTC 时间合并排序还原时序；用行尾 `run_id` 区分启动实例（同角色多实例、重启与 PID 复用不靠 PID 区分），用 `operation_id` / `request_id` / `attempt` 串联同一操作、请求与重试，`component` / `event` 定位阶段。跨进程交接用操作及请求关联，不把不同进程的 `run_id` 当成同一实例。记录级别以所在文件与行首 `[级别]` 一致为准。
 - 各文件按自身容量独立淘汰最旧完整行，保留时间窗可能不同且高频 `debug.log` 的旧行可能更早消失，缺失早期 DEBUG 不等于未发生；显式设置 `JCH_LOG_LEVEL` 阈值过滤掉的低级事件也不会出现，复盘默认行为应以默认配置的合读结果为准。
 - 旧版按日期/PID 分段文件是历史格式（`timestamp=` / `level=` / `pid=` 公共头），仅回溯既有库存时按旧格式读取；新事件只写四文件，不再生成旧格式。
 
@@ -159,9 +159,9 @@ tracing::error!(
 
 ## 5. 进程生命周期
 
-- **GUI**：`crates/gui/src/gui.rs` 的 `run_with_startup` 在窗口创建前调用 `logging::init_gui(...)`，以有界内存队列（1,024 行）接收已格式化事件并安装 panic hook；首屏回调在 `crates/gui/src/gui/run.rs` 调用 `GuiGuard::start` 后，后台 writer 才定位普通或隔离状态目录、等待有界锁并按队列顺序续写。启用 `perf-tracing` 时首屏前事件与 span 耗时同样先入队，独占性能目录由后台建立；窗口创建失败或快速关闭时 `GuiGuard` 析构也会启动并刷盘。
-- **后台与截图 worker**：启动服务前解析主状态目录并接入诊断，主目录无法解析或写入时仍尝试用户级备用目录。安全退出检查、进程组保护初始化和服务启动失败分别记录；`--capabilities` 不初始化日志。
-- **jchocr**：识别、参数拒绝和标准输出错误写入默认诊断文件。正常输出帮助或版本不创建日志；日志不回显原始参数、图片数据、识别结果或用户图片路径。
-- **应用更新**：应用写明安装交接是否成功；安装器退出不能当成升级成功。新版安装器退出时留下本轮固定结果，应用下次读取更新状态时把结果写入默认诊断日志。旧安装器或非正常终止未留下结果时，不将结果猜作成功或取消。
+- **主界面**：`apps/desktop/main.rs` 进入 `crates/gui/src/gui.rs` 的 `run_with_startup`，在窗口创建前调用 `logging::init_gui(...)`，以有界内存队列（1,024 行）接收已格式化事件并安装 panic hook；首屏回调在 `crates/gui/src/gui/run.rs` 调用 `GuiGuard::start` 后，后台 writer 才定位普通或隔离状态目录、等待有界锁并按队列顺序续写。启用 `perf-tracing` 时首屏前事件与 span 耗时同样先入队，独占性能目录由后台建立；窗口创建失败或快速关闭时 `GuiGuard` 析构也会启动并刷盘。安装器通过主程序内部 `--maintenance-stop` 发起交接时，以「工具箱安装维护」（`desktop-maintenance`）身份记录，不归为主窗口。
+- **统一后台**：`apps/background/src/main.rs` 的 Cargo 目标 `jchtools-background` 随包以 `JchTools.Background.exe` 交付。区分「工具箱后台」（`background`）、「工具箱临时后台」（`background-temporary`）、内部「工具箱后台维护」（`background-maintenance`，`--maintenance-autostart`）及「Xberg 代理」（`xberg-broker`）；旧 `snap-ocr-worker.exe` 只在安装迁移及历史中识别。启动服务前解析主状态目录并接入诊断，不可用时仍尝试用户级备用目录。安全退出检查、进程组保护初始化和服务启动失败分别记录；`--capabilities` 不初始化日志。
+- **jchocr**：`apps/jchocr/src/bin/jchocr.rs` 是独立命令入口。识别、参数拒绝和标准输出错误写入默认诊断文件。正常输出帮助或版本不创建日志；日志不回显原始参数、图片数据、识别结果或用户图片路径。
+- **退出与维护排障**：从发起方的操作、目标版本和启动实例追到宿主的忙闲判断、拒绝原因、等待、超时、撤销或恢复，再看终态。安装器启动或退出不是升级成功的证据；新版应用内更新由安装器留下本轮固定回执，应用下次读取更新状态时将回执写入默认诊断日志。旧安装器或非正常终止未留下回执时，记为无法确认，不推断成功、取消或可以重试。手动安装或卸载还可参照 Inno 安装日志；真实安装、升级及卸载效果需另行核验。
 - 启动事件 `application_started` 记录 application、role、version、实际日志落点（`logs/` 下四分级文件的目录）、级别及 `mode`/`debug_assertions`；`mode` 描述实际 debug assertions 配置，不是 Cargo profile。主目录不可用回退时记录 `diagnostic_directory_fallback`，建档清理成功时记录 `diagnostic_retention_completed`。正常停止写 `application_stopping` / `application_stopped`，panic 写 `application_panicked`。
 - 真实用户旧日志库存不自动迁移或截断；旧版分段按原保留期自然清理，归属未确认或异常超大的既有文件不作为可覆盖的新日志。若新四文件落点本身不可写，按上述回退与 stderr 去敏报告策略退化，不终止业务。

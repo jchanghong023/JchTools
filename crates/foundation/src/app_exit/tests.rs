@@ -304,7 +304,7 @@ pub(super) const PROCESS_FIXTURE: ProcessSystem<FakeProcess> = ProcessSystem {
     image: |process, buffer| {
         let image = match process.0 {
             GUI_PID => "C:/alias/JchTools.exe",
-            WORKER_PID => "C:/install/snap-ocr-worker.exe",
+            WORKER_PID => "C:/install/JchTools.Background.exe",
             OTHER_INSTALL_PID => "C:/other/JchTools.exe",
             UNKNOWN_IMAGE_PID => return Err(io::Error::other("image query failed")),
             MISSING_IMAGE_PID => "C:/gone/JchTools.exe",

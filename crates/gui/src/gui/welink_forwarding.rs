@@ -1,5 +1,5 @@
 //! WeLink 页与设置页共享只读状态查询，启停和密钥写入只来自显式操作。
-use super::{AppWindow, Cell, ComponentHandle, Duration, Rc};
+use super::{AppWindow, Cell, ComponentHandle, Duration, PageKey, Rc};
 use jchtools_ui::{WeLinkForwardingView, WeLinkKeyView};
 use jchtools_welink_forwarding::{self as forwarding, Action, Phase, Status};
 use slint::SharedString;
@@ -8,8 +8,6 @@ use std::sync::{
     Arc,
 };
 
-const SETTINGS: i32 = 7;
-pub(super) const SCREEN: i32 = 13;
 
 #[derive(Default)]
 pub(super) struct Refresh {
@@ -46,7 +44,7 @@ impl Refresh {
 }
 
 pub(super) trait PageContext {
-    fn screen(&self) -> i32;
+    fn screen(&self) -> PageKey;
     fn visible(&self) -> bool;
     fn minimized(&self) -> bool;
     fn confirm_open(&self) -> bool;
@@ -56,8 +54,8 @@ pub(super) trait PageContext {
 }
 
 impl PageContext for AppWindow {
-    fn screen(&self) -> i32 {
-        self.get_screen()
+    fn screen(&self) -> PageKey {
+        self.get_active_page()
     }
     fn visible(&self) -> bool {
         self.window().is_visible()
@@ -185,11 +183,11 @@ impl Backend for System {
     }
 }
 
-fn is_observed_screen(screen: i32) -> bool {
-    matches!(screen, SCREEN | SETTINGS)
+fn is_observed_screen(screen: PageKey) -> bool {
+    matches!(screen, PageKey::WeLinkForwarding | PageKey::Settings)
 }
 
-fn visible_screen(ui: &impl PageContext) -> Option<i32> {
+fn visible_screen(ui: &impl PageContext) -> Option<PageKey> {
     let screen = ui.screen();
     (is_observed_screen(screen) && ui.visible() && !ui.minimized()).then_some(screen)
 }
@@ -304,14 +302,14 @@ enum CommandOutput {
 }
 
 impl Command {
-    fn allowed(&self, screen: i32, service: &WeLinkForwardingView, key: &WeLinkKeyView) -> bool {
+    fn allowed(&self, screen: PageKey, service: &WeLinkForwardingView, key: &WeLinkKeyView) -> bool {
         match self {
-            Self::Start => screen == SCREEN && service.startable && key.configured,
-            Self::Stop => screen == SCREEN && service.stoppable,
+            Self::Start => screen == PageKey::WeLinkForwarding && service.startable && key.configured,
+            Self::Stop => screen == PageKey::WeLinkForwarding && service.stoppable,
             Self::Save(value) => {
-                screen == SETTINGS && key.known && !service.key_locked && !value.is_empty()
+                screen == PageKey::Settings && key.known && !service.key_locked && !value.is_empty()
             }
-            Self::Clear => screen == SETTINGS && key.configured && !service.key_locked,
+            Self::Clear => screen == PageKey::Settings && key.configured && !service.key_locked,
         }
     }
 
@@ -348,8 +346,8 @@ struct CommandFeedback {
 }
 
 fn command_feedback(
-    current_screen: i32,
-    requested_screen: i32,
+    current_screen: PageKey,
+    requested_screen: PageKey,
     previous_key_lock: impl FnOnce() -> bool,
     result: Result<CommandOutput, String>,
 ) -> CommandFeedback {
@@ -372,7 +370,7 @@ fn command_feedback(
         },
         Err(error) => {
             // 请求失败不代表后台一定停止；等待下一次真实状态查询。
-            let service = (requested_screen == SCREEN)
+            let service = (requested_screen == PageKey::WeLinkForwarding)
                 .then(|| status_view(Err(error.clone()), previous_key_lock()));
             CommandFeedback {
                 key: service.as_ref().map(|_| WeLinkKeyView::default()),
@@ -452,7 +450,7 @@ fn enter_page<V: WeLinkView>(
 
 #[derive(Default)]
 struct Page {
-    current: Cell<Option<i32>>,
+    current: Cell<Option<PageKey>>,
     refresh: Arc<Refresh>,
 }
 
@@ -632,9 +630,9 @@ mod tests {
     }
 
     impl View {
-        fn new(screen: i32) -> Self {
+        fn new(screen: PageKey) -> Self {
             let model = super::super::model_fixture::model();
-            model.set_screen(screen);
+            model.set_active_page(screen);
             Self {
                 model,
                 visible: Cell::new(Some(true)),
@@ -646,7 +644,7 @@ mod tests {
     }
 
     impl PageContext for View {
-        fn screen(&self) -> i32 {
+        fn screen(&self) -> PageKey {
             self.model.screen()
         }
         fn visible(&self) -> bool {
@@ -715,14 +713,14 @@ mod tests {
         assert!(!runtime.run_one(), "普通启动不得触发转发查询");
         ui.show_key(key_view(Ok(true)));
         ui.key_notice("上次保存完成".into());
-        ui.set_screen(SETTINGS);
+        ui.set_active_page(PageKey::Settings);
         ui.invoke_welink_visibility_changed();
         assert!(!ui.key().known);
         assert!(ui.get_welink_key_notice().is_empty());
         ui.show_key(key_view(Ok(true)));
         ui.invoke_welink_key_clear();
         ui.invoke_welink_key_save("新草稿".into());
-        ui.set_screen(SCREEN);
+        ui.set_active_page(PageKey::WeLinkForwarding);
         ui.invoke_welink_visibility_changed();
         ui.show_service(status_view(Ok(Status::default()), false));
         ui.show_key(key_view(Ok(true)));
@@ -737,7 +735,7 @@ mod tests {
 
     #[test]
     fn observation_publishes_key_first_and_discards_results_for_departed_page() {
-        let ui = View::new(SETTINGS);
+        let ui = View::new(PageKey::Settings);
         let runtime = MemoryRuntime::default();
         let page = Page::default();
         let source = Arc::new(Mutex::new(Requests {
@@ -769,7 +767,7 @@ mod tests {
         refresh(&ui, &page.refresh, &runtime, source.clone());
         assert!(runtime.run_one());
 
-        ui.model.set_screen(SCREEN);
+        ui.model.set_active_page(PageKey::WeLinkForwarding);
         transition();
         assert!(runtime.display_one(&ui));
         assert!(!ui.service().running && !ui.key().known);
@@ -780,7 +778,7 @@ mod tests {
         assert!(runtime.display_one(&ui));
         assert_eq!(ui.service().error.as_str(), "连接断开");
 
-        ui.model.set_screen(0);
+        ui.model.set_active_page(PageKey::Organizer);
         transition();
         refresh(&ui, &page.refresh, &runtime, source);
         assert!(!runtime.run_one());
@@ -788,7 +786,7 @@ mod tests {
 
     #[test]
     fn returning_to_same_page_does_not_publish_old_key_or_service_status() {
-        let ui = View::new(SETTINGS);
+        let ui = View::new(PageKey::Settings);
         let runtime = MemoryRuntime::default();
         let page = Page::default();
         let obsolete = Arc::new(Mutex::new(Requests {
@@ -809,9 +807,9 @@ mod tests {
         page.screen_changed(&ui, &runtime, obsolete, || {}, || {});
         assert!(runtime.run_one());
 
-        ui.model.set_screen(0);
+        ui.model.set_active_page(PageKey::Organizer);
         page.screen_changed(&ui, &runtime, current.clone(), || {}, || {});
-        ui.model.set_screen(SETTINGS);
+        ui.model.set_active_page(PageKey::Settings);
         page.screen_changed(&ui, &runtime, current.clone(), || {}, || {});
         assert!(runtime.display_one(&ui));
         assert!(!ui.key().known, "不能从上一次访问恢复旧密钥状态");
@@ -828,7 +826,7 @@ mod tests {
 
     #[test]
     fn navigating_before_worker_runs_skips_obsolete_reads_and_allows_new_page_to_refresh() {
-        let ui = View::new(SETTINGS);
+        let ui = View::new(PageKey::Settings);
         let runtime = MemoryRuntime::default();
         let page = Page::default();
         let obsolete = Arc::new(Mutex::new(Requests::default()));
@@ -843,7 +841,7 @@ mod tests {
         }));
 
         page.screen_changed(&ui, &runtime, obsolete, || {}, || {});
-        ui.model.set_screen(SCREEN);
+        ui.model.set_active_page(PageKey::WeLinkForwarding);
         page.screen_changed(&ui, &runtime, current.clone(), || {}, || {});
         assert!(runtime.run_one());
         assert!(runtime.display_one(&ui));
@@ -858,7 +856,7 @@ mod tests {
 
     #[test]
     fn command_clears_busy_on_error_and_refreshes_without_fabricating_stopped_state() {
-        let ui = View::new(SCREEN);
+        let ui = View::new(PageKey::WeLinkForwarding);
         let runtime = MemoryRuntime::default();
         let state = Arc::new(Refresh::default());
         let source = Arc::new(Mutex::new(Requests {
@@ -912,7 +910,7 @@ mod tests {
 
     #[test]
     fn stop_discards_a_running_snapshot_queued_before_the_operation() {
-        let ui = View::new(SCREEN);
+        let ui = View::new(PageKey::WeLinkForwarding);
         let runtime = MemoryRuntime::default();
         let state = Arc::new(Refresh::default());
         let running = |pid| Status {
@@ -946,7 +944,7 @@ mod tests {
 
     #[test]
     fn minimizing_discards_in_flight_results_and_restoring_allows_fresh_data() {
-        let ui = View::new(SETTINGS);
+        let ui = View::new(PageKey::Settings);
         let runtime = MemoryRuntime::default();
         let state = Arc::new(Refresh::default());
         let source = Arc::new(Mutex::new(Requests {
@@ -996,7 +994,7 @@ mod tests {
 
     #[test]
     fn settings_write_updates_notice_without_leaking_it_to_another_page() {
-        let ui = View::new(SETTINGS);
+        let ui = View::new(PageKey::Settings);
         let runtime = MemoryRuntime::default();
         let state = Arc::new(Refresh::default());
         let source = Arc::new(Mutex::new(Requests {
@@ -1020,7 +1018,7 @@ mod tests {
         runtime.display_one(&ui);
 
         send_command(&ui, &state, Command::Clear, &runtime, source.clone());
-        ui.model.set_screen(0);
+        ui.model.set_active_page(PageKey::Organizer);
         runtime.run_one();
         runtime.display_one(&ui);
         assert!(source.lock().unwrap().value.is_none());
@@ -1056,25 +1054,25 @@ mod tests {
                 if phase == Phase::Busy { "" } else { "7" }
             );
             assert_eq!(
-                Command::Start.allowed(SCREEN, &view, &configured),
+                Command::Start.allowed(PageKey::WeLinkForwarding, &view, &configured),
                 allows_start
             );
             assert_eq!(
-                Command::Stop.allowed(SCREEN, &view, &configured),
+                Command::Stop.allowed(PageKey::WeLinkForwarding, &view, &configured),
                 allows_stop
             );
             assert_eq!(
-                Command::Save("新值".into()).allowed(SETTINGS, &view, &configured),
+                Command::Save("新值".into()).allowed(PageKey::Settings, &view, &configured),
                 !locked
             );
             assert_eq!(
-                Command::Clear.allowed(SETTINGS, &view, &configured),
+                Command::Clear.allowed(PageKey::Settings, &view, &configured),
                 !locked
             );
-            assert!(!Command::Start.allowed(SETTINGS, &view, &configured));
-            assert!(!Command::Stop.allowed(SETTINGS, &view, &configured));
-            assert!(!Command::Save("新值".into()).allowed(SCREEN, &view, &configured));
-            assert!(!Command::Clear.allowed(SCREEN, &view, &configured));
+            assert!(!Command::Start.allowed(PageKey::Settings, &view, &configured));
+            assert!(!Command::Stop.allowed(PageKey::Settings, &view, &configured));
+            assert!(!Command::Save("新值".into()).allowed(PageKey::WeLinkForwarding, &view, &configured));
+            assert!(!Command::Clear.allowed(PageKey::WeLinkForwarding, &view, &configured));
         }
     }
 
@@ -1087,18 +1085,18 @@ mod tests {
         assert_eq!(failed.error.as_str(), "无法读取");
         assert!(!failed.known && !failed.configured);
         assert!(empty.known && !empty.configured);
-        assert!(!Command::Start.allowed(SCREEN, &service, &empty));
-        assert!(!Command::Save("新值".into()).allowed(SETTINGS, &service, &failed));
-        assert!(Command::Save("新值".into()).allowed(SETTINGS, &service, &empty));
-        assert!(!Command::Save(String::new()).allowed(SETTINGS, &service, &configured));
-        assert!(!Command::Clear.allowed(SETTINGS, &service, &empty));
+        assert!(!Command::Start.allowed(PageKey::WeLinkForwarding, &service, &empty));
+        assert!(!Command::Save("新值".into()).allowed(PageKey::Settings, &service, &failed));
+        assert!(Command::Save("新值".into()).allowed(PageKey::Settings, &service, &empty));
+        assert!(!Command::Save(String::new()).allowed(PageKey::Settings, &service, &configured));
+        assert!(!Command::Clear.allowed(PageKey::Settings, &service, &empty));
     }
 
     #[test]
     fn refresh_ignores_invalidated_and_hidden_page_results_without_blocking_next_read() {
         let state = Refresh::default();
-        assert!(!is_observed_screen(0));
-        assert!(is_observed_screen(SCREEN) && is_observed_screen(SETTINGS));
+        assert!(!is_observed_screen(PageKey::Organizer));
+        assert!(is_observed_screen(PageKey::WeLinkForwarding) && is_observed_screen(PageKey::Settings));
         assert_eq!(state.begin(true), None);
         let old = state.begin(false).unwrap();
         assert_eq!(state.begin(false), None);
@@ -1135,7 +1133,7 @@ mod tests {
             |_| unreachable!(),
             || unreachable!(),
         );
-        let start = command_feedback(SCREEN, SCREEN, || unreachable!(), result)
+        let start = command_feedback(PageKey::WeLinkForwarding, PageKey::WeLinkForwarding, || unreachable!(), result)
             .service
             .unwrap();
         assert!(start.key_locked && start.stoppable && !start.running);
@@ -1155,7 +1153,7 @@ mod tests {
             |_| unreachable!(),
             || unreachable!(),
         );
-        let failed = command_feedback(SCREEN, SCREEN, || start.key_locked, result);
+        let failed = command_feedback(PageKey::WeLinkForwarding, PageKey::WeLinkForwarding, || start.key_locked, result);
         let service = failed.service.unwrap();
         assert!(service.key_locked && !service.startable);
         assert_eq!(service.status.as_str(), "无法确认实际运行状态");
@@ -1176,7 +1174,7 @@ mod tests {
             },
             || unreachable!(),
         );
-        let feedback = command_feedback(SETTINGS, SETTINGS, || unreachable!(), result);
+        let feedback = command_feedback(PageKey::Settings, PageKey::Settings, || unreachable!(), result);
         assert_eq!(feedback.notice, Some("DB Key 已保存。"));
         assert!(feedback.key.unwrap().configured);
 
@@ -1189,19 +1187,19 @@ mod tests {
                 Ok(())
             },
         );
-        let feedback = command_feedback(SETTINGS, SETTINGS, || unreachable!(), result);
+        let feedback = command_feedback(PageKey::Settings, PageKey::Settings, || unreachable!(), result);
         assert_eq!(feedback.notice, Some("DB Key 已清除。"));
         assert!(!feedback.key.unwrap().configured);
         let obsolete = command_feedback(
-            SCREEN,
-            SETTINGS,
+            PageKey::WeLinkForwarding,
+            PageKey::Settings,
             || unreachable!(),
             Ok(CommandOutput::Key(false)),
         );
         assert!(obsolete.key.is_none() && obsolete.notice.is_none());
         let failed = command_feedback(
-            SETTINGS,
-            SETTINGS,
+            PageKey::Settings,
+            PageKey::Settings,
             || unreachable!(),
             Err("文件不可写".into()),
         );

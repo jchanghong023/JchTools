@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::Local;
-use jchtools_foundation::{app_exit, logging, xberg_settings};
+use jchtools_foundation::{app_exit, app_paths, logging};
 use jchtools_welink_forwarding::greene_trans::{
     ClipboardFailure, ClipboardTransfer, CLIPBOARD_ZIP,
 };
@@ -83,6 +83,7 @@ impl Controller {
         let lifetime = register(&self.run)?;
         state.status.phase = Phase::Starting;
         state.status.error = None;
+        state.publish_status();
         state.stop_at = None;
         state.schedule = Schedule::default();
         let run = Arc::clone(&self.run);
@@ -123,6 +124,20 @@ struct State {
 }
 
 impl State {
+    fn publish_status(&self) {
+        use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
+        let (status, reason) = match self.status.phase {
+            Phase::Stopped if self.status.error.is_some() => (Status::Failed, Some("红区监听已异常停止")),
+            Phase::Stopped => (Status::Pending, None),
+            Phase::Starting => (Status::Starting, None),
+            Phase::Listening | Phase::Waiting => (Status::Ready, None),
+            Phase::Uploading => (Status::Working, None),
+            Phase::Stopping => (Status::Stopping, None),
+            Phase::Suspended => (Status::Failed, Some("上次上传结果无法确认，监听已暂停")),
+        };
+        publish(CapabilityKey::RedZoneClipboard, status, reason);
+    }
+
     fn reflect_pending(&mut self) {
         if self.stop_at.is_none() {
             self.status.phase = if self.schedule.next().is_some() {
@@ -131,6 +146,7 @@ impl State {
                 Phase::Listening
             };
         }
+        self.publish_status();
     }
 
     fn record_attempt(&mut self, packet: &Packet) {
@@ -147,6 +163,7 @@ impl State {
         );
         self.status.phase = Phase::Uploading;
         self.status.error = None;
+        self.publish_status();
     }
 }
 
@@ -195,6 +212,7 @@ impl Run {
             if !state.status.phase.active() {
                 if state.status.phase == Phase::Suspended {
                     state.status.phase = Phase::Stopped;
+                    state.publish_status();
                 }
                 return;
             }
@@ -202,6 +220,7 @@ impl Run {
                 state.stop_at = Some(Instant::now());
                 state.status.phase = Phase::Stopping;
                 state.schedule = Schedule::default();
+                state.publish_status();
                 tracing::info!(
                     event = "red_clipboard_stop_requested",
                     "停止监听并等待已发起的上传"
@@ -227,6 +246,7 @@ impl Run {
                 Phase::Stopped
             }
         };
+        state.publish_status();
         self.wake.notify_all();
     }
 
@@ -310,7 +330,7 @@ impl Run {
     }
 
     fn forward(self: &Arc<Self>) -> Result<End, String> {
-        let root = xberg_settings::state_dir()?.join("red-zone-clipboard");
+        let root = app_paths::state_dir()?.join("red-zone-clipboard");
         self.forward_with(
             &root,
             ClipboardTransfer::configured,

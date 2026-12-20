@@ -19,7 +19,6 @@ export component ExtractPage inherits VerticalLayout {
     in property <string> progress-note;
     in property <int> quarantined-count;
     in property <[RuleRow]> rules;
-    in property <int> screen;
     in property <int> section;
     in property <bool> show-advanced;
     in property <string> status;
@@ -135,7 +134,7 @@ export component ExtractPage inherits VerticalLayout {
     }
 
     // 任务结束或取消后仍可查阅，切换工具不清空。
-    if root.screen == 2 && root.panel == 2: Surface {
+    if root.panel == 2: Surface {
         vertical-stretch: 1;
         VerticalLayout { padding: Design.space-md; spacing: Design.space-sm;
             VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;

@@ -296,11 +296,32 @@ pub(super) fn read_engine_response_with_limit(
         BoundedLine::Oversized { id, bytes } => Ok(EngineResponse::Oversized { id, bytes }),
     }
 }
-pub(super) fn write_json(writer: &mut impl Write, value: &Value) -> Result<(), String> {
+pub(super) fn write_json(writer: &mut impl Write, value: &impl serde::Serialize) -> Result<(), String> {
     write_json_with_limit(writer, value, MAX_MESSAGE_BYTES)
 }
 
-fn write_json_with_limit(writer: &mut impl Write, value: &Value, limit: u64) -> Result<(), String> {
+pub(super) fn write_json_checked(
+    writer: &mut impl Write,
+    value: &impl serde::Serialize,
+    before_write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    write_json_frame(writer, value, MAX_MESSAGE_BYTES, before_write)
+}
+
+fn write_json_with_limit(
+    writer: &mut impl Write,
+    value: &impl serde::Serialize,
+    limit: u64,
+) -> Result<(), String> {
+    write_json_frame(writer, value, limit, || Ok(()))
+}
+
+fn write_json_frame(
+    writer: &mut impl Write,
+    value: &impl serde::Serialize,
+    limit: u64,
+    before_write: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let mut bytes = serde_json::to_vec(value).map_err(|e| {
         tracing::warn!(
             event = "xberg_message_write_failed",
@@ -319,6 +340,7 @@ fn write_json_with_limit(writer: &mut impl Write, value: &Value, limit: u64) -> 
         return Err("Xberg 请求超过消息上限".into());
     }
     bytes.push(b'\n');
+    before_write()?;
     writer
         .write_all(&bytes)
         .and_then(|()| writer.flush())

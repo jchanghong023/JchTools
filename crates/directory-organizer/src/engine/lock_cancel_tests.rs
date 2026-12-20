@@ -59,7 +59,7 @@ fn user_cancelled_analysis_records_cancelled_status() {
     let context = Context::default();
     context.control.cancel();
     assert!(prepare_at(&f.root, base(), context, &f.state).is_err());
-    let directory = fs::read_dir(f.state.join("tasks"))
+    let directory = fs::read_dir(jchtools_file_core::task::task_directories(&f.state).unwrap())
         .unwrap()
         .next()
         .unwrap()

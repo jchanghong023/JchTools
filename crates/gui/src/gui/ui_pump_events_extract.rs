@@ -1,5 +1,5 @@
 //! 界面事件泵的解压任务事件：ExtractCount 清点门禁与文案（X-02）、ExtractDone 一段式收尾与失败列表刷新（X-06/U-10）（自 ui_pump_events.rs 拆分）。
-use super::{extract_confirm_text, ui_pump::PumpView, PathBuf, Summary, UiPump};
+use super::{extract_confirm_text, ui_pump::PumpView, PageKey, PathBuf, Summary, UiPump};
 
 impl UiPump {
     /// Event::ExtractCount 的处理：确认框仍开着（kind=1）且事件仍是当前代际才更新
@@ -13,7 +13,7 @@ impl UiPump {
         let current = self.state.borrow().extract_generation;
         // 确认框仍开着（kind=1）且事件仍是当前代际才更新文案；用户已确认/返回、
         // 或已改目录重新发起清点时，过期事件整体丢弃，不打扰运行中状态（X-02）。
-        if ui.get_confirm_kind() == 1 && ui.get_screen() == 2 && generation == current {
+        if ui.get_confirm_kind() == 1 && ui.get_active_page() == PageKey::Extract && generation == current {
             match count {
                 Ok(0) => {
                     // X-02：发现数为零时提示无可处理包，不启动空解压任务——

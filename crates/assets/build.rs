@@ -3,13 +3,28 @@ fn cargo_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|error| panic!("cargo 构建环境缺少 {key}：{error}"))
 }
 
-/// 默认嵌入仓库清单；打包脚本先构建可选 worker，随后生成回填
-/// size/SHA-256 的清单并通过构建环境覆盖。绝不把 worker 本体放进主程序。
+/// 轻量开发嵌入仓库占位清单；完整组装为主程序和 CLI 提供本批后台的内容寻址清单。
+/// 后台本体不嵌入，启动前用清单核实随包映像。
 fn embed_snap_ocr_manifest(repository_root: &std::path::Path) {
-    let source = std::env::var_os("JCHTOOLS_SNAP_OCR_MANIFEST").map_or_else(
-        || repository_root.join("resources/snap-ocr-assets.json"),
-        std::path::PathBuf::from,
-    );
+    let source = if let Some(override_path) = std::env::var_os("JCHTOOLS_SNAP_OCR_MANIFEST") {
+        let path = std::path::PathBuf::from(override_path);
+        let digest = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("snap-ocr-assets-"))
+            .and_then(|name| name.strip_suffix(".json"));
+        assert!(
+            path.is_absolute()
+                && digest.is_some_and(|hash| {
+                    hash.len() == 64
+                        && hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                }),
+            "完整组装必须传入内容寻址的截图 OCR 资产清单"
+        );
+        path
+    } else {
+        repository_root.join("resources/snap-ocr-assets.json")
+    };
     println!("cargo:rerun-if-env-changed=JCHTOOLS_SNAP_OCR_MANIFEST");
     println!("cargo:rerun-if-changed={}", source.display());
     let output = std::path::PathBuf::from(cargo_env("OUT_DIR")).join("snap-ocr-assets.json");

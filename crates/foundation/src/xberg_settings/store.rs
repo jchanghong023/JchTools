@@ -1,6 +1,7 @@
 // SQLite 连接与旧文本配置迁移：打开、busy 超时与 legacy 读写。
 use super::{sqlite_failure, APP_SETTINGS_SCHEMA};
-use rusqlite::Connection;
+use crate::app_paths::{group_dir, read_group_dir, Group};
+use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,9 +15,10 @@ pub fn open(root: &Path) -> Result<Connection, String> {
 pub fn open_with_timeout(root: &Path, timeout: Duration) -> Result<Connection, String> {
     let _scope = tracing::info_span!("settings_database", request_id = %crate::logging::new_operation_id(), attempt = 1).entered();
     let started = std::time::Instant::now();
+    let root = group_dir(root, Group::Config)?;
     let db_path = root.join("config.sqlite3");
     tracing::debug!(component = "xberg_settings", event = "settings_database_open_started", path = %db_path.display(), timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX), "打开配置数据库");
-    std::fs::create_dir_all(root).map_err(|e| {
+    std::fs::create_dir_all(&root).map_err(|e| {
         tracing::error!(event = "settings_storage_failed", stage = "create_directory", error_type = ?e.kind(), error_code = ?e.raw_os_error(), "创建配置目录失败");
         format!("创建应用配置目录失败：{e}")
     })?;
@@ -34,6 +36,22 @@ pub fn open_with_timeout(root: &Path, timeout: Duration) -> Result<Connection, S
     })?;
     tracing::debug!(component = "xberg_settings", event = "settings_database_open_completed", elapsed_ms = crate::logging::elapsed_ms(started), path = %db_path.display(), "配置数据库已就绪");
     Ok(db)
+}
+
+/// 仅查询当前可读配置。不能借查询创建数据库或升级旧布局。
+pub(super) fn open_read_only(root: &Path) -> Result<Option<Connection>, String> {
+    let path = config_path(root)?;
+    if !path.try_exists().map_err(|error| format!("检查应用配置失败：{error}"))? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("打开应用配置失败：{error}"))?;
+    Ok(Some(db))
+}
+
+/// 首帧外观与共享设置使用同一个已提交位置。
+pub fn config_path(root: &Path) -> Result<PathBuf, String> {
+    Ok(read_group_dir(root, Group::Config)?.join("config.sqlite3"))
 }
 
 pub(super) fn read_legacy(root: &Path) -> Result<Option<String>, String> {

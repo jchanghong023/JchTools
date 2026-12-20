@@ -315,7 +315,7 @@ fn history_flush_persists_tail_and_tolerates_missing_writer() {
     assert_eq!(log.stdout, "first second");
 
     // 日志目录不可创建时 writer 为空，flush 直接返回而不 panic。
-    let blocked = root.path().join("scheduled-tasks-logs");
+    let blocked = storage::data_dir().unwrap().join("scheduled-tasks-logs");
     std::fs::remove_dir_all(&blocked).unwrap();
     std::fs::write(&blocked, b"file not dir").unwrap();
     let orphan = fabricated_start(dummy_task(root.path(), "cmd.exe", "echo ok"), 888_888);
@@ -750,7 +750,7 @@ pub(crate) mod simulated {
         assert_eq!(log.record.exit_code, Some(0));
         assert_eq!(log.stderr, "stderr\n", "另一输出流仍须保存");
 
-        let dir = root.path().join("scheduled-tasks-logs");
+        let dir = storage::data_dir().unwrap().join("scheduled-tasks-logs");
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::write(&dir, b"cannot create log inside this file").unwrap();
         let start = claimed(&root, None);

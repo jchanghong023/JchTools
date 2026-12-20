@@ -266,9 +266,33 @@ struct Loop {
 }
 
 impl Loop {
+    fn publish_status(&self) {
+        use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
+        let closed = *lock(&self.closed);
+        let view = lock(&self.view);
+        let (status, reason) = if closed {
+            (Status::Stopping, None)
+        } else if view.jobs > 0 {
+            (Status::Working, None)
+        } else if !view.error.is_empty() {
+            (Status::Failed, Some("接收检查或交付存在异常"))
+        } else if self.settings.repository.is_empty() {
+            (Status::Disabled, Some("未配置接收仓库"))
+        } else if self.settings.paused {
+            (Status::Disabled, Some("已暂停自动接收"))
+        } else {
+            (Status::Ready, None)
+        };
+        publish(CapabilityKey::CrossClipboardReceive, status, reason);
+    }
+
     fn run(mut self, queue: &mpsc::Receiver<Event>) {
+        let _attached = jchtools_foundation::background_runtime::attach(
+            jchtools_foundation::tool_catalog::CapabilityKey::CrossClipboardReceive,
+        );
         self.refresh();
         loop {
+            self.publish_status();
             if *lock(&self.closed) && lock(&self.view).jobs == 0 {
                 return;
             }

@@ -8,7 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY},
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE},
     Storage::FileSystem::SECURITY_IDENTIFICATION,
     System::Pipes::GetNamedPipeServerProcessId,
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
@@ -33,13 +33,30 @@ impl ControlEndpoint {
     }
 
     pub fn owns_pid(self, pid: u32) -> bool {
-        verified_process(pid, matches!(self, Self::Background)).is_ok()
+        self.owns_pid_with(pid, verified_process)
+    }
+
+    fn owns_pid_with<P>(
+        self,
+        pid: u32,
+        verify: impl FnOnce(u32, bool) -> Result<P, String>,
+    ) -> bool {
+        verify(pid, matches!(self, Self::Background)).is_ok()
     }
 
     /// 发布唯一实例；无所有权的入口只能向现有实例发请求。
     pub fn claim(self) -> Result<Option<ControlListener>, String> {
+        self.claim_with(key, |name, inbound| create_single_pipe(name, inbound))
+            .map(|pipe| pipe.map(ControlListener))
+    }
+
+    fn claim_with<P>(
+        self,
+        key: impl FnOnce() -> Result<String, String>,
+        create: impl FnOnce(&[u16], u32) -> io::Result<P>,
+    ) -> Result<Option<P>, String> {
         let name = wide(&self.pipe_name(&key()?));
-        claim_pipe(create_single_pipe(&name, 8192)).map(|pipe| pipe.map(ControlListener))
+        claim_pipe(create(&name, 8192))
     }
 
     pub fn request(self, request: &str) -> Result<String, String> {
@@ -52,6 +69,95 @@ impl ControlEndpoint {
     }
 
     pub fn request_with_timeout(self, request: &str, timeout: Duration) -> Result<String, String> {
+        self.request_at_with(
+            request,
+            timeout,
+            super::key,
+            open_control,
+            server_pid,
+            verified_process,
+            allow_foreground,
+        )
+    }
+
+    /// `None` means the endpoint was absent before anything was sent. Busy, unrelated
+    /// or incompatible peers are errors and never permission to launch a replacement.
+    pub fn request_if_present(self, request: &str, timeout: Duration) -> Result<Option<String>, String> {
+        self.request_if_present_with(
+            request,
+            timeout,
+            super::key,
+            open_control,
+            server_pid,
+            verified_process,
+            allow_foreground,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_if_present_with<P, Q: ControlPipe>(
+        self,
+        request: &str,
+        timeout: Duration,
+        key: impl FnOnce() -> Result<String, String>,
+        mut open: impl FnMut(&str) -> io::Result<Q>,
+        server_pid: impl FnOnce(&Q) -> io::Result<u32>,
+        verify: impl FnOnce(u32, bool) -> Result<P, String>,
+        allow_foreground: impl FnOnce(u32),
+    ) -> Result<Option<String>, String> {
+        let name = self.pipe_name(&key()?);
+        let deadline = Instant::now() + timeout;
+        let first = open(&name);
+        let mut pipe = match first {
+            Ok(pipe) => pipe,
+            Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) => return Ok(None),
+            // 在原监听器处理短请求时等待；已见到同名端点后，连接失败仍不是启动授权。
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) => {
+                self.open_with(deadline, || open(&name))?
+            }
+            Err(error) => return Err(message(error)),
+        };
+        self.send_connected_with(&mut pipe, request, deadline, server_pid, verify, allow_foreground)
+            .map(Some)
+    }
+
+    pub(super) fn maintenance_at(
+        self, running: &std::path::Path, expected_pid: u32, request: &str, timeout: Duration,
+    ) -> Result<String, String> {
+        self.request_at(request, timeout, || super::key_at(running), |pid, _| {
+            maintenance_verifier(pid, expected_pid, |pid| {
+                super::maintenance::background_at(pid, running)
+            })
+        })
+    }
+
+    fn request_at(
+        self, request: &str, timeout: Duration,
+        key: impl FnOnce() -> Result<String, String>,
+        verify: impl FnOnce(u32, bool) -> Result<std::os::windows::io::OwnedHandle, String>,
+    ) -> Result<String, String> {
+        self.request_at_with(
+            request,
+            timeout,
+            key,
+            open_control,
+            server_pid,
+            verify,
+            allow_foreground,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_at_with<P, Q: ControlPipe>(
+        self,
+        request: &str,
+        timeout: Duration,
+        key: impl FnOnce() -> Result<String, String>,
+        mut open: impl FnMut(&str) -> io::Result<Q>,
+        server_pid: impl FnOnce(&Q) -> io::Result<u32>,
+        verify: impl FnOnce(u32, bool) -> Result<P, String>,
+        allow_foreground: impl FnOnce(u32),
+    ) -> Result<String, String> {
         let span =
             tracing::info_span!("local_control", request_id = %crate::logging::new_operation_id());
         let _entered = span.enter();
@@ -59,24 +165,28 @@ impl ControlEndpoint {
         let result = (|| {
             let deadline = Instant::now() + timeout;
             let name = self.pipe_name(&key()?);
-            let mut pipe = self.open_with(deadline, || {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .security_qos_flags(SECURITY_IDENTIFICATION)
-                    .open(&name)
-            })?;
-            let pid = server_pid(&pipe);
-            self.request_connected(&mut pipe, request, deadline, pid, verified_process, |pid| {
-                // SAFETY: PID 已通过实际连接与安装身份核验；只有系统允许时授予前台切换权。
-                unsafe { AllowSetForegroundWindow(pid) };
-            })
+            let mut pipe = self.open_with(deadline, || open(&name))?;
+            self.send_connected_with(&mut pipe, request, deadline, server_pid, verify, allow_foreground)
         })();
         match &result {
             Ok(_) => tracing::debug!("本地控制请求完成"),
             Err(error) => tracing::warn!(%error, "本地控制请求失败"),
         }
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_connected_with<P, Q: ControlPipe>(
+        self,
+        pipe: &mut Q,
+        request: &str,
+        deadline: Instant,
+        server_pid: impl FnOnce(&Q) -> io::Result<u32>,
+        verify: impl FnOnce(u32, bool) -> Result<P, String>,
+        allow_foreground: impl FnOnce(u32),
+    ) -> Result<String, String> {
+        let pid = server_pid(pipe);
+        self.request_connected(pipe, request, deadline, pid, verify, allow_foreground)
     }
 
     fn request_connected<P>(
@@ -112,6 +222,16 @@ impl ControlEndpoint {
     fn open_with<P>(
         self,
         deadline: Instant,
+        open: impl FnMut() -> io::Result<P>,
+    ) -> Result<P, String> {
+        self.open_with_clock(deadline, Instant::now, std::thread::sleep, open)
+    }
+
+    fn open_with_clock<P>(
+        self,
+        deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        mut wait: impl FnMut(Duration),
         mut open: impl FnMut() -> io::Result<P>,
     ) -> Result<P, String> {
         loop {
@@ -122,14 +242,38 @@ impl ControlEndpoint {
                         || (matches!(self, Self::Background)
                             && error.raw_os_error()
                                 == Some(ERROR_FILE_NOT_FOUND.cast_signed())))
-                        && Instant::now() < deadline =>
+                        && now() < deadline =>
                 {
-                    std::thread::sleep(Duration::from_millis(15));
+                    wait(Duration::from_millis(15));
                 }
                 Err(error) => return Err(message(error)),
             }
         }
     }
+}
+
+fn open_control(name: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)
+}
+
+fn allow_foreground(pid: u32) {
+    // SAFETY: PID 已通过实际连接与安装身份核验。
+    unsafe { AllowSetForegroundWindow(pid) };
+}
+
+fn maintenance_verifier<P>(
+    pid: u32,
+    expected_pid: u32,
+    verify: impl FnOnce(u32) -> Result<P, String>,
+) -> Result<P, String> {
+    if pid != expected_pid {
+        return Err("后台代次已经改变；未提交维护请求".into());
+    }
+    verify(pid)
 }
 
 fn claim_pipe<P>(created: io::Result<P>) -> Result<Option<P>, String> {
@@ -149,12 +293,38 @@ fn claim_pipe<P>(created: io::Result<P>) -> Result<Option<P>, String> {
 }
 
 fn server_pid(pipe: &File) -> io::Result<u32> {
+    server_pid_query(
+        pipe.as_raw_handle(),
+        |handle, pid| {
+            // SAFETY: 客户端管道有效，pid 是可写 DWORD。
+            unsafe { GetNamedPipeServerProcessId(handle, pid) != 0 }
+        },
+        io::Error::last_os_error,
+    )
+}
+
+fn server_pid_query(
+    handle: HANDLE,
+    query: impl FnOnce(HANDLE, *mut u32) -> bool,
+    last_error: impl FnOnce() -> io::Error,
+) -> io::Result<u32> {
     let mut pid = 0;
-    // SAFETY: 客户端管道有效，pid 是可写 DWORD。
-    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
+    if !query(handle, &raw mut pid) {
+        return Err(last_error());
     }
     Ok(pid)
+}
+
+fn verify_control_process<P>(
+    pid: u32,
+    client: bool,
+    verify: impl FnOnce(u32, bool) -> Result<P, String>,
+    helper: impl FnOnce(u32) -> Result<P, String>,
+) -> Result<P, String> {
+    verify(pid, client).or_else(|error| {
+        // The verified maintenance copy is eligible only as a foreground requester.
+        if client { Err(error) } else { helper(pid) }
+    })
 }
 
 pub struct ControlListener(File);
@@ -165,7 +335,14 @@ impl ControlListener {
         mut handle: impl FnMut(String) -> Result<String, String> + Send + 'static,
     ) -> Result<(), String> {
         start_pipe_listener(self.0, "local-control", move |pipe, pid| {
-            serve_peer(pipe, pid, verified_process, &mut handle);
+            serve_peer(pipe, pid, |pid, client| {
+                verify_control_process(
+                    pid,
+                    client,
+                    verified_process,
+                    |pid| super::maintenance::helper_process(pid),
+                )
+            }, &mut handle);
         })
     }
 }
@@ -207,12 +384,20 @@ trait ControlPipe: Write {
 impl ControlPipe for File {
     fn read_available(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
         let available = available_bytes(self)?;
-        if available == 0 {
-            return Ok(None);
-        }
-        let limit = buffer.len().min(available);
-        self.read(&mut buffer[..limit]).map(Some)
+        read_available_bytes(self, buffer, available)
     }
+}
+
+fn read_available_bytes(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    available: usize,
+) -> io::Result<Option<usize>> {
+    if available == 0 {
+        return Ok(None);
+    }
+    let limit = buffer.len().min(available);
+    reader.read(&mut buffer[..limit]).map(Some)
 }
 
 fn read_frame(pipe: &mut impl ControlPipe, deadline: Instant) -> Result<String, String> {
@@ -257,6 +442,8 @@ mod tests {
         tests::{PipeBytes, GUI_PID, PROCESS_FIXTURE, WORKER_PID, WRONG_SESSION_PID},
         INVALID_HANDLE_VALUE,
     };
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     impl ControlPipe for PipeBytes<'_> {
         fn read_available(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
@@ -327,7 +514,10 @@ mod tests {
         let not_found = ERROR_FILE_NOT_FOUND.cast_signed();
         let busy = ERROR_PIPE_BUSY.cast_signed();
         let denied = ERROR_ACCESS_DENIED.cast_signed();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(3);
+        let now = Cell::new(base);
+        let waits = RefCell::new(Vec::new());
         let mut background = [
             Err(io::Error::from_raw_os_error(not_found)),
             Err(io::Error::from_raw_os_error(busy)),
@@ -335,8 +525,20 @@ mod tests {
         ]
         .into_iter();
         assert_eq!(
-            ControlEndpoint::Background.open_with(deadline, || background.next().unwrap()),
+            ControlEndpoint::Background.open_with_clock(
+                deadline,
+                || now.get(),
+                |duration| {
+                    waits.borrow_mut().push(duration);
+                    now.set(now.get() + duration);
+                },
+                || background.next().unwrap(),
+            ),
             Ok("connected"),
+        );
+        assert_eq!(
+            *waits.borrow(),
+            [Duration::from_millis(15), Duration::from_millis(15)]
         );
 
         for (endpoint, status) in [
@@ -344,10 +546,15 @@ mod tests {
             (ControlEndpoint::Background, denied),
         ] {
             let mut first = Some(io::Error::from_raw_os_error(status));
-            let result = endpoint.open_with(deadline, || {
-                Err::<&str, _>(first.take().expect("不可重试的错误必须直接返回"))
-            });
+            let waited = Cell::new(false);
+            let result = endpoint.open_with_clock(
+                deadline,
+                || now.get(),
+                |_| waited.set(true),
+                || Err::<&str, _>(first.take().expect("不可重试的错误必须直接返回")),
+            );
             assert_eq!(result, Err(message(io::Error::from_raw_os_error(status))));
+            assert!(!waited.get(), "不可重试的错误不能等待");
         }
 
         let mut first = Some(io::Error::from_raw_os_error(busy));
@@ -532,5 +739,451 @@ mod tests {
             assert_eq!(result, Err(expected.into()));
             assert_eq!(pipe.outbound, sent);
         }
+    }
+
+    struct RecordingPipe<'a> {
+        inbound: io::Cursor<&'a [u8]>,
+        outbound: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl<'a> RecordingPipe<'a> {
+        fn new(input: &'a [u8], outbound: Rc<RefCell<Vec<u8>>>) -> Self {
+            Self {
+                inbound: io::Cursor::new(input),
+                outbound,
+            }
+        }
+    }
+
+    impl Read for RecordingPipe<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.inbound.read(buffer)
+        }
+    }
+
+    impl Write for RecordingPipe<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.outbound.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ControlPipe for RecordingPipe<'_> {
+        fn read_available(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+            self.read(buffer).map(Some)
+        }
+    }
+
+    struct HeldProcess(Rc<Cell<bool>>);
+
+    impl Drop for HeldProcess {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn ownership_and_claims_use_the_requested_role_and_key() {
+        let calls = RefCell::new(Vec::new());
+        assert!(ControlEndpoint::Background.owns_pid_with(GUI_PID, |pid, role| {
+            calls.borrow_mut().push((pid, role));
+            Ok(())
+        }));
+        assert!(!ControlEndpoint::Foreground.owns_pid_with(
+            WORKER_PID,
+            |pid, role| -> Result<(), String> {
+                calls.borrow_mut().push((pid, role));
+                Err("not owned".into())
+            }
+        ));
+        assert_eq!(*calls.borrow(), [(GUI_PID, true), (WORKER_PID, false)]);
+
+        let seen = RefCell::new(Vec::new());
+        let first = ControlEndpoint::Foreground
+            .claim_with(
+                || {
+                    seen.borrow_mut().push("key");
+                    Ok("key-1".into())
+                },
+                |name, inbound| {
+                    seen.borrow_mut().push("create");
+                    assert_eq!(name, wide(r"\\.\pipe\key-1-foreground").as_slice());
+                    assert_eq!(inbound, 8192);
+                    Ok("created")
+                },
+            )
+            .unwrap();
+        assert_eq!(first, Some("created"));
+        assert_eq!(*seen.borrow(), ["key", "create"]);
+
+        let error = ControlEndpoint::Foreground
+            .claim_with::<&str>(
+                || Err("no key".into()),
+                |_, _| panic!("密钥失败不得创建管道"),
+            )
+            .unwrap_err();
+        assert_eq!(error, "no key");
+        let error = ControlEndpoint::Background
+            .claim_with::<&str>(
+                || Ok("key-1".into()),
+                |_, _| Err(io::Error::other("create failed")),
+            )
+            .unwrap_err();
+        assert_eq!(error, message("create failed"));
+        let duplicate = ControlEndpoint::Background
+            .claim_with::<&str>(
+                || Ok("key-1".into()),
+                |_, _| Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.cast_signed())),
+            )
+            .unwrap();
+        assert_eq!(duplicate, None);
+    }
+
+    #[test]
+    fn request_at_verifies_identity_and_timeout_before_or_after_writing() {
+        let outbound = Rc::new(RefCell::new(Vec::new()));
+        let opened = RefCell::new(String::new());
+        let allowed: Cell<Option<u32>> = Cell::new(None);
+        let owner = Rc::new(Cell::new(false));
+        let owner_for_verify = Rc::clone(&owner);
+        let result = ControlEndpoint::Foreground.request_at_with(
+            "activate",
+            Duration::from_secs(3),
+            || Ok("k".into()),
+            |name| {
+                *opened.borrow_mut() = name.to_owned();
+                Ok(RecordingPipe::new(b"+ready\n", Rc::clone(&outbound)))
+            },
+            |_| Ok(GUI_PID),
+            |pid, role| -> Result<HeldProcess, String> {
+                assert_eq!((pid, role), (GUI_PID, false));
+                Ok(HeldProcess(owner_for_verify))
+            },
+            |pid| allowed.set(Some(pid)),
+        );
+        assert_eq!(result, Ok("ready".into()));
+        assert_eq!(opened.borrow().as_str(), r"\\.\pipe\k-foreground");
+        assert_eq!(allowed.get(), Some(GUI_PID));
+        assert_eq!(*outbound.borrow(), b"activate\n");
+        assert!(owner.get(), "核验句柄在请求结束后释放");
+
+        let outbound = Rc::new(RefCell::new(Vec::new()));
+        let result = ControlEndpoint::Background.request_at_with(
+            "launch",
+            Duration::from_secs(3),
+            || Ok("k".into()),
+            |name| {
+                assert_eq!(name, r"\\.\pipe\k-background");
+                Ok(RecordingPipe::new(b"+ok\n", Rc::clone(&outbound)))
+            },
+            |_| Ok(WORKER_PID),
+            |pid, role| -> Result<(), String> {
+                assert_eq!((pid, role), (WORKER_PID, true));
+                Ok(())
+            },
+            |_| panic!("后台不得授予前台切换权"),
+        );
+        assert_eq!(result, Ok("ok".into()));
+        assert_eq!(*outbound.borrow(), b"launch\n");
+
+        let outbound = Rc::new(RefCell::new(Vec::new()));
+        let allowed = Cell::new(false);
+        let result = ControlEndpoint::Foreground.request_at_with(
+            "activate",
+            Duration::from_secs(3),
+            || Ok("k".into()),
+            |_| Ok(RecordingPipe::new(b"+bad\n", Rc::clone(&outbound))),
+            |_| Ok(GUI_PID),
+            |pid, role| -> Result<(), String> {
+                assert_eq!((pid, role), (GUI_PID, false));
+                Err("不属于当前安装或登录用户".into())
+            },
+            |_| allowed.set(true),
+        );
+        assert_eq!(result, Err("不属于当前安装或登录用户".into()));
+        assert!(outbound.borrow().is_empty());
+        assert!(!allowed.get());
+
+        let outbound = Rc::new(RefCell::new(Vec::new()));
+        let verified = Cell::new(false);
+        let error = ControlEndpoint::Background.request_at_with(
+            "status",
+            Duration::from_secs(3),
+            || Ok("k".into()),
+            |_| Ok(RecordingPipe::new(b"+ok\n", Rc::clone(&outbound))),
+            |_| Err(io::Error::other("unknown peer")),
+            |_, _| -> Result<(), String> {
+                verified.set(true);
+                Ok(())
+            },
+            |_| panic!("未核验不得授予切换权"),
+        )
+        .unwrap_err();
+        assert_eq!(error, message("unknown peer"));
+        assert!(!verified.get());
+        assert!(outbound.borrow().is_empty());
+
+        let called = Cell::new(false);
+        let error = ControlEndpoint::Foreground
+            .request_at_with(
+                "activate",
+                Duration::from_secs(3),
+                || Err("no key".into()),
+                |_| {
+                    called.set(true);
+                    Ok(RecordingPipe::new(
+                        b"+ok\n",
+                        Rc::new(RefCell::new(Vec::new())),
+                    ))
+                },
+                |_| Ok(GUI_PID),
+                |_, _| -> Result<(), String> { Ok(()) },
+                |_| panic!("未连接不得授予切换权"),
+            )
+            .unwrap_err();
+        assert_eq!(error, "no key");
+        assert!(!called.get());
+
+        let outbound = Rc::new(RefCell::new(Vec::new()));
+        let result = ControlEndpoint::Background.request_at_with(
+            "ping",
+            Duration::ZERO,
+            || Ok("k".into()),
+            |_| Ok(RecordingPipe::new(b"", Rc::clone(&outbound))),
+            |_| Ok(WORKER_PID),
+            |pid, role| -> Result<(), String> {
+                assert_eq!((pid, role), (WORKER_PID, true));
+                Ok(())
+            },
+            |_| panic!("后台不得授予前台切换权"),
+        );
+        assert_eq!(result, Err("等待本地控制响应超时".into()));
+        assert_eq!(*outbound.borrow(), b"ping\n");
+    }
+
+    #[test]
+    fn request_if_present_distinguishes_absent_busy_denied_and_bad_peers() {
+        let opened = Cell::new(0);
+        let queried = Cell::new(false);
+        let result = ControlEndpoint::Foreground
+            .request_if_present_with::<(), RecordingPipe<'static>>(
+                "activate",
+                Duration::from_millis(10),
+                || Ok("k".into()),
+                |name| {
+                    assert_eq!(name, r"\\.\pipe\k-foreground");
+                    opened.set(opened.get() + 1);
+                    Err(io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.cast_signed()))
+                },
+                |_| {
+                    queried.set(true);
+                    Ok(GUI_PID)
+                },
+                |_, _| {
+                    queried.set(true);
+                    Ok(())
+                },
+                |_| panic!("缺失端点不得授予切换权"),
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(opened.get(), 1);
+        assert!(!queried.get());
+
+        let result = ControlEndpoint::Background
+            .request_if_present_with::<(), RecordingPipe<'static>>(
+                "status",
+                Duration::from_millis(10),
+                || Ok("k".into()),
+                |_| Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.cast_signed())),
+                |_| panic!("拒绝访问不得查询 PID"),
+                |_, _| panic!("拒绝访问不得核验"),
+                |_| panic!("拒绝访问不得授权"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            result,
+            message(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED.cast_signed()))
+        );
+
+        let opened = Cell::new(0);
+        let result = ControlEndpoint::Background
+            .request_if_present_with::<(), RecordingPipe<'static>>(
+                "status",
+                Duration::ZERO,
+                || Ok("k".into()),
+                |_| {
+                    opened.set(opened.get() + 1);
+                    Err(io::Error::from_raw_os_error(ERROR_PIPE_BUSY.cast_signed()))
+                },
+                |_| panic!("忙碌端点不得查询 PID"),
+                |_, _| panic!("忙碌端点不得核验"),
+                |_| panic!("忙碌端点不得授权"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            result,
+            message(io::Error::from_raw_os_error(ERROR_PIPE_BUSY.cast_signed()))
+        );
+        assert_eq!(opened.get(), 2);
+
+        let outbound = Rc::new(RefCell::new(Vec::new()));
+        let result = ControlEndpoint::Background
+            .request_if_present_with(
+                "status",
+                Duration::from_millis(100),
+                || Ok("k".into()),
+                |name| {
+                    assert_eq!(name, r"\\.\pipe\k-background");
+                    Ok(RecordingPipe::new(b"+running\n", Rc::clone(&outbound)))
+                },
+                |_| Ok(WORKER_PID),
+                |pid, role| -> Result<(), String> {
+                    assert_eq!((pid, role), (WORKER_PID, true));
+                    Ok(())
+                },
+                |_| panic!("后台请求不得授予前台切换权"),
+            )
+            .unwrap();
+        assert_eq!(result, Some("running".into()));
+        assert_eq!(*outbound.borrow(), b"status\n");
+
+        let outbound = Rc::new(RefCell::new(Vec::new()));
+        let result = ControlEndpoint::Foreground
+            .request_if_present_with(
+                "activate",
+                Duration::from_millis(100),
+                || Ok("k".into()),
+                |_| Ok(RecordingPipe::new(b"+ok\n", Rc::clone(&outbound))),
+                |_| Ok(GUI_PID),
+                |pid, role| -> Result<(), String> {
+                    assert_eq!((pid, role), (GUI_PID, false));
+                    Err("不属于当前安装或登录用户".into())
+                },
+                |_| panic!("未核验不得授予切换权"),
+            )
+            .unwrap_err();
+        assert_eq!(result, "不属于当前安装或登录用户");
+        assert!(outbound.borrow().is_empty());
+    }
+
+    #[test]
+    fn control_verifier_only_falls_back_to_maintenance_for_foreground() {
+        assert_eq!(
+            verify_control_process(
+                44,
+                true,
+                |pid, role| {
+                    assert_eq!((pid, role), (44, true));
+                    Ok(7)
+                },
+                |_| panic!("后台客户端不得回退维护程序"),
+            ),
+            Ok(7)
+        );
+        assert_eq!(
+            verify_control_process(
+                44,
+                true,
+                |pid, role| {
+                    assert_eq!((pid, role), (44, true));
+                    Err::<i32, String>("not verified".into())
+                },
+                |_| panic!("后台客户端不得回退维护程序"),
+            ),
+            Err("not verified".into())
+        );
+        assert_eq!(
+            verify_control_process(
+                44,
+                false,
+                |pid, role| -> Result<i32, String> {
+                    assert_eq!((pid, role), (44, false));
+                    Err("not verified".into())
+                },
+                |pid| {
+                    assert_eq!(pid, 44);
+                    Ok(9)
+                },
+            ),
+            Ok(9)
+        );
+        assert_eq!(
+            verify_control_process::<i32>(
+                44,
+                false,
+                |_, _| Err("first".into()),
+                |_| Err("helper".into()),
+            ),
+            Err("helper".into())
+        );
+        assert_eq!(
+            maintenance_verifier::<()>(42, 43, |_| panic!("代次不符不得核验进程")).unwrap_err(),
+            "后台代次已经改变；未提交维护请求"
+        );
+        assert_eq!(
+            maintenance_verifier(43, 43, |pid| {
+                assert_eq!(pid, 43);
+                Ok("owner")
+            }),
+            Ok("owner")
+        );
+    }
+
+    #[test]
+    fn native_pid_query_and_frame_helpers_preserve_bounds_and_errors() {
+        let seen = Cell::new(None::<windows_sys::Win32::Foundation::HANDLE>);
+        let pid = server_pid_query(
+            std::ptr::dangling_mut(),
+            |handle, output| {
+                seen.set(Some(handle));
+                assert!(!output.is_null());
+                // SAFETY: server_pid_query 传入有效的栈上输出指针。
+                unsafe { output.write(987) };
+                true
+            },
+            || panic!("查询成功不得读取系统错误"),
+        )
+        .unwrap();
+        assert_eq!(pid, 987);
+        assert_eq!(
+            seen.get(),
+            Some(std::ptr::dangling_mut::<std::ffi::c_void>())
+        );
+        let error = server_pid_query(
+            std::ptr::dangling_mut(),
+            |_, _| false,
+            || io::Error::from_raw_os_error(5),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+
+        let mut reader = io::Cursor::new(&b"abcdef"[..]);
+        let mut buffer = [0_u8; 4];
+        assert_eq!(
+            read_available_bytes(&mut reader, &mut buffer, 0).unwrap(),
+            None
+        );
+        assert_eq!(reader.position(), 0);
+        assert_eq!(
+            read_available_bytes(&mut reader, &mut buffer, 2).unwrap(),
+            Some(2)
+        );
+        assert_eq!(&buffer[..2], b"ab");
+        assert_eq!(
+            read_available_bytes(&mut reader, &mut buffer, 8).unwrap(),
+            Some(4)
+        );
+        assert_eq!(&buffer[..4], b"cdef");
+
+        let mut pipe = PipeBytes::new(b"hello\n");
+        assert_eq!(
+            read_frame(&mut pipe, Instant::now() + Duration::from_secs(3)),
+            Ok("hello".into())
+        );
     }
 }

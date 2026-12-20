@@ -4,6 +4,7 @@ use super::{
     Ledger, Monitor, Runtime, Uuid,
 };
 use crate::service_exit::{Intake, Task};
+use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey as Key};
 use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -36,8 +37,16 @@ fn start_with(
     let worker = thread::Builder::new()
         .name("codeagent-sharing".into())
         .spawn(move || {
-            if let Err(reason) = run(&root, &stop, intake, center_target, network) {
-                tracing::error!(event="sharing_unavailable",%reason,"共享后台不可用，凭据维护继续");
+            match run(&root, &stop, intake, center_target, network) {
+                Err(reason) => {
+                    publish(Key::CodeAgentSharing, Status::Failed, Some("共享后台未就绪"));
+                    publish(Key::CodeAgentCenter, Status::Failed, Some("共享后台未就绪"));
+                    tracing::error!(event="sharing_unavailable",%reason,"共享后台不可用，凭据维护继续");
+                }
+                Ok(()) => {
+                    publish(Key::CodeAgentSharing, Status::Pending, None);
+                    publish(Key::CodeAgentCenter, Status::Pending, None);
+                }
             }
         })
         .map_err(|_| tracing::error!(event = "sharing_thread_failed", "无法启动共享后台"))
@@ -419,6 +428,30 @@ impl<N: Network> Roles<N> {
             }
         }
     }
+    fn publish_runtime(&self, snapshot: &Monitor) {
+        let (center, center_reason) = if snapshot.center {
+            if snapshot.nodes.iter().any(|node| node.active > 0) { (Status::Working, None) } else { (Status::Ready, None) }
+        } else if self.center_status.is_empty() {
+            (Status::Disabled, Some("当前机器不持有固定中心地址"))
+        } else {
+            (Status::Failed, Some("固定中心监听未就绪"))
+        };
+        publish(Key::CodeAgentCenter, center, center_reason);
+
+        let (node, node_reason) = if snapshot.active > 0 || snapshot.refreshing {
+            (Status::Working, None)
+        } else if !self.rt.config().sharing {
+            (Status::Disabled, Some("未开启共享节点"))
+        } else if self.local.is_some() || snapshot.node_status == "已连接中心" {
+            (Status::Ready, None)
+        } else if self.remote.is_some() || self.local_retry.is_some() {
+            (Status::Starting, Some("等待共享中心连接"))
+        } else {
+            (Status::Failed, Some("共享节点未能接入中心"))
+        };
+        publish(Key::CodeAgentSharing, node, node_reason);
+    }
+
     fn report(&self) -> Monitor {
         let (summary, nodes) = if self.center.is_some() {
             self.rt.pool.rows()
@@ -595,6 +628,7 @@ fn run(
         }
         if Instant::now() >= report {
             let mut snapshot = roles.report();
+            roles.publish_runtime(&snapshot);
             snapshot.catalog_changed = settings::changed(&c);
             snapshot.catalog_ws_revision = settings::ws_revision(&c);
             if settings::publish(&c, &snapshot).is_err() {

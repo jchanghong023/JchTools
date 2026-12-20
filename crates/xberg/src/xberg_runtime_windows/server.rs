@@ -2,11 +2,11 @@ use super::background::{background_allowed, identity, maintenance_peer, pipe_nam
 use super::client::{log_response, submission_acknowledgement};
 use super::deadline::IoDeadline;
 use super::engine::{
-    activate_runtime, kill_engine, log_engine_exit, stop_owned_engine, wait_engine, Engine,
-    EngineProcess,
+    activate_runtime, fail_pending, kill_engine, log_engine_exit, poll_engine_stop, stop_owned_engine,
+    wait_engine, Engine, EngineProcess,
 };
 use super::message::{read_json, write_json};
-use super::{diagnostic_id, BROKER_PROTOCOL, QUERY_TIMEOUT};
+use super::{diagnostic_id, Pending, BROKER_PROTOCOL, QUERY_TIMEOUT};
 use fs2::FileExt;
 use jchtools_foundation::{logging, xberg_settings};
 use serde_json::{json, Value};
@@ -18,12 +18,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    CloseHandle, LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_NOT_CONNECTED, INVALID_HANDLE_VALUE,
 };
 
 struct HostedState {
     ready: AtomicBool,
     stopped: AtomicBool,
+    retiring: AtomicBool,
     stopping: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     engine: Arc<Mutex<Option<Engine>>>,
@@ -33,6 +35,18 @@ static HOST: OnceLock<Arc<HostedState>> = OnceLock::new();
 
 pub(crate) fn hosted_ownership() -> Option<bool> {
     ownership(HOST.get())
+}
+
+pub(crate) fn hosted_engine_active() -> Option<bool> {
+    engine_activity(HOST.get()?)
+}
+
+fn engine_activity(host: &HostedState) -> Option<bool> {
+    if !host.ready.load(Ordering::Acquire) || host.stopped.load(Ordering::Acquire) {
+        return None;
+    }
+    let slot = host.engine.try_lock().ok()?;
+    active_scene_count(&slot).map(|active| active != 0)
 }
 
 fn ownership(host: Option<&Arc<HostedState>>) -> Option<bool> {
@@ -56,20 +70,45 @@ fn wait_for_stop(host: Option<&Arc<HostedState>>, timeout: Duration) -> Result<(
     Ok(())
 }
 
-pub(crate) fn retire_idle_host() -> bool {
-    retire_idle(HOST.get())
+pub(crate) fn retire_idle_host_if(reserve: impl FnOnce() -> bool) -> bool {
+    retire_idle_with(HOST.get(), jchtools_foundation::app_exit::paused, reserve)
 }
 
-fn retire_idle(host: Option<&Arc<HostedState>>) -> bool {
+fn retire_idle_with(
+    host: Option<&Arc<HostedState>>,
+    paused: impl FnOnce() -> bool,
+    reserve: impl FnOnce() -> bool,
+) -> bool {
     let Some(host) = host else { return false };
-    let Ok(_engine) = host.engine.lock() else {
+    let Ok(engine) = host.engine.lock() else {
         return false;
     };
-    if host.connections.load(Ordering::Acquire) != 0 {
+    if host.retiring.load(Ordering::Acquire) {
+        return true;
+    }
+    if !host.ready.load(Ordering::Acquire)
+        || host.stopping.load(Ordering::Acquire)
+        || paused()
+        || host.connections.load(Ordering::Acquire) != 0
+        || active_scene_count(&engine) != Some(0)
+    {
         return false;
     }
+    // 在接单和维护共用的闸门内提交临时退休；常驻入口仍可优先取得宿主。
+    if !reserve() {
+        return false;
+    }
+    host.retiring.store(true, Ordering::Release);
     host.stopping.store(true, Ordering::Release);
     true
+}
+
+fn active_scene_count<P: EngineProcess>(slot: &Option<Engine<P>>) -> Option<usize> {
+    let Some(engine) = slot else { return Some(0) };
+    // EOF 或无效响应可以报告失败，但不是进程已经退出的证据。
+    let pending = engine.pending.lock().ok()?;
+    (!engine.needs_reap())
+        .then(|| pending.values().filter(|entry| entry.lane.is_some()).count())
 }
 
 /// 引擎终态从 pending 移除后，客户端管道仍可能等待取走响应。
@@ -184,6 +223,48 @@ pub(super) trait BrokerPipe: Read + Write {
     fn deadline(&self) -> Result<Self::Deadline, String>;
     fn flush_delivery(&self) -> io::Result<()>;
     fn maintenance_allowed(&self) -> bool;
+    fn client_process(&self) -> Caller;
+    fn client_gone(&self, process: &Caller) -> bool;
+}
+
+pub(super) enum Caller<P = File> {
+    Process(P),
+    Gone,
+    Unconfirmed,
+}
+
+impl<P> Caller<P> {
+    fn observe(pid: Option<u32>, open: impl FnOnce(u32) -> io::Result<P>) -> Self {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
+        match pid.map(open) {
+            Some(Ok(process)) => Self::Process(process),
+            Some(Err(error))
+                if error.raw_os_error().and_then(|code| u32::try_from(code).ok())
+                    == Some(ERROR_INVALID_PARAMETER) =>
+            {
+                Self::Gone
+            }
+            _ => Self::Unconfirmed,
+        }
+    }
+
+    fn disconnected(
+        &self,
+        exited: impl FnOnce(&P) -> bool,
+        pipe_status: impl FnOnce() -> io::Result<()>,
+    ) -> bool {
+        match self {
+            Self::Gone => return true,
+            Self::Process(process) if exited(process) => return true,
+            _ => {}
+        }
+        pipe_status().is_err_and(|error| {
+            matches!(
+                error.raw_os_error().and_then(|code| u32::try_from(code).ok()),
+                Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA)
+            )
+        })
+    }
 }
 
 impl BrokerPipe for File {
@@ -206,16 +287,45 @@ impl BrokerPipe for File {
     }
 
     fn maintenance_allowed(&self) -> bool {
-        let mut pid = 0;
-        // SAFETY: self 是已连接的服务器端点，pid 是有效的 DWORD 输出缓冲。
-        let known = unsafe {
-            windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
-                self.as_raw_handle(),
-                &raw mut pid,
-            )
-        };
-        known != 0 && maintenance_peer(pid, false).is_some()
+        client_pid(self).and_then(|pid| maintenance_peer(pid, false)).is_some()
     }
+
+    fn client_process(&self) -> Caller {
+        Caller::observe(client_pid(self), super::client::observe_process)
+    }
+
+    fn client_gone(&self, process: &Caller) -> bool {
+        process.disconnected(super::client::process_exited, || {
+            // SAFETY: self 持有服务端句柄；仅查询连接状态，不读取缓冲区。
+            let connected = unsafe {
+                windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                    self.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if connected == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+fn client_pid(pipe: &File) -> Option<u32> {
+    let mut pid = 0;
+    // SAFETY: pipe 是已连接的服务器端点，pid 是可写的 DWORD。
+    let known = unsafe {
+        windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
+            pipe.as_raw_handle(),
+            &raw mut pid,
+        )
+    };
+    (known != 0).then_some(pid)
 }
 
 /// 命名管道响应须等客户端读走后才关闭；控制确认也不能绕过这一收尾。
@@ -342,7 +452,7 @@ pub(super) fn handle_control_request<P: EngineProcess>(
         if request["command"] == "broker-force-stop" {
             let task_active = slot.as_ref().is_some_and(|e| {
                 e.pending.lock().map_or(true, |p| {
-                    p.values().any(|v| match v.lane {
+                    e.needs_reap() || p.values().any(|v| match v.lane {
                         Some("snapshot") => !v.cancel_requested,
                         Some(_) => true,
                         None => false,
@@ -371,12 +481,7 @@ pub(super) fn handle_control_request<P: EngineProcess>(
                 error,
             })?;
         }
-        let active = slot.as_ref().map_or(Some(0), |e| {
-            e.pending
-                .lock()
-                .ok()
-                .map(|p| p.values().filter(|v| v.lane.is_some()).count())
-        });
+        let active = active_scene_count(&slot);
         if maintenance {
             if stopping.load(Ordering::Acquire)
                 || active != Some(0)
@@ -397,13 +502,12 @@ pub(super) fn handle_control_request<P: EngineProcess>(
         }
         let original_pending = request["target_id"].as_str().map(|target_id| {
             slot.as_ref().is_some_and(|current| {
-                current
-                    .pending
-                    .lock()
-                    .map_or(true, |pending| pending.contains_key(target_id))
+                current.pending.lock().map_or(true, |pending| {
+                    current.needs_reap() || pending.contains_key(target_id)
+                })
             })
         });
-        let response = json!({"id":request["id"],"ok":true,"running":true,"active":active.unwrap_or_default(),"original_pending":original_pending,"stopping":stopping.load(Ordering::Acquire),"jchtools_broker_protocol":BROKER_PROTOCOL});
+        let response = json!({"id":request["id"],"ok":true,"running":true,"active":active,"original_pending":original_pending,"stopping":stopping.load(Ordering::Acquire),"jchtools_broker_protocol":BROKER_PROTOCOL});
         drop(slot); // 控制客户端未读响应不能阻塞其他请求或停止回收。
         log_response("broker", command, &response, started, None);
         write_pipe_response(pipe, &response, caller_pid, started).map_err(|error| StagedError {
@@ -423,27 +527,27 @@ fn acquire_engine_for_request<P: EngineProcess>(
     runtime: &impl Runtime<P>,
 ) -> Result<Option<Value>, StagedError> {
     let mut stage = "engine_exit_probe";
-    if let Some(current) = slot.as_mut() {
-        if let Some(status) = current.child.try_wait().map_err(|e| StagedError {
-            stage,
-            error: e.to_string(),
-        })? {
-            log_engine_exit(current, status, "observed_exit");
-            slot.take();
-        }
-    }
-    // T-23：通信断裂（响应超限/非法行/流中断）不终止引擎进程时，broken 永不
-    // 复位会让后续所有请求连坐失败。终结断裂引擎并重建，让批次继续；在途
-    // 请求已由 fail_pending 逐个交付失败终态，此处不存在并发在途项。
-    if let Some(mut dead) = take_broken(slot) {
+    // 通信失败可以先向客户端报错，但只有确认退出才允许替换原代次。
+    if let Some(dead) = slot.as_ref().filter(|engine| engine.needs_reap()) {
         tracing::warn!(
             event = "xberg_engine_rebuild_started",
             reason = "communication_broken",
             old_pid = dead.child.id(),
             "共享引擎通信断裂：终结旧引擎并重建（T-23）"
         );
-        let _ = kill_engine(&mut dead, "broken_rebuild");
-        let _ = wait_engine(&mut dead, "broken_rebuild");
+        poll_engine_stop(slot, "broken_rebuild").map_err(|error| StagedError {
+            stage: "engine_reap",
+            error: format!("旧共享引擎退出未确认，请稍后重试：{error}"),
+        })?;
+    } else if let Some(current) = slot.as_mut() {
+        if let Some(status) = current.child.try_wait().map_err(|e| StagedError {
+            stage,
+            error: e.to_string(),
+        })? {
+            log_engine_exit(current, status, "observed_exit");
+            fail_pending(&current.pending, &current.broken);
+            slot.take();
+        }
     }
     if let Some(current) = slot.as_mut() {
         if current.root != root {
@@ -484,6 +588,7 @@ fn acquire_engine_for_request<P: EngineProcess>(
                 stage,
                 error: e.to_string(),
             })?;
+            fail_pending(&current.pending, &current.broken);
             slot.take();
         }
     }
@@ -524,17 +629,6 @@ fn acquire_engine_for_request<P: EngineProcess>(
     Ok(None)
 }
 
-fn take_broken<P: EngineProcess>(slot: &mut Option<Engine<P>>) -> Option<Engine<P>> {
-    if slot
-        .as_ref()
-        .is_some_and(|engine| engine.broken.load(Ordering::Acquire))
-    {
-        slot.take()
-    } else {
-        None
-    }
-}
-
 /// 推理请求调度：停止闸门与随包激活在引擎锁内完成，随后经引擎获取（退出
 /// 探测、broken 重建、目录切换、按需 spawn）进入提交、可选登记 ACK 与终态
 /// 等待；等待响应前显式释放引擎锁。失败携带出错阶段供外层日志还原。
@@ -570,6 +664,16 @@ fn dispatch<P: EngineProcess>(
     started: Instant,
     runtime: &impl Runtime<P>,
 ) -> Result<Value, StagedError> {
+    let cli = envelope["cancel_on_disconnect"] == true && request["command"] == "ocr_snapshot";
+    let process = if cli {
+        let caller = pipe.client_process();
+        if pipe.client_gone(&caller) {
+            return Err(client_gone());
+        }
+        Some(caller)
+    } else {
+        None
+    };
     let mut stage = "engine_lock";
     let mut slot = engine.lock().map_err(|_| StagedError {
         stage,
@@ -617,26 +721,54 @@ fn dispatch<P: EngineProcess>(
         return Ok(json!({"id":request["id"],"ok":true,"jchtools_xberg_pid":current.child.id()}));
     }
     stage = "engine_submit";
-    let receive = current
-        .submit(request.clone())
-        .map_err(|error| StagedError { stage, error })?;
+    let (receive, owned) = if let Some(caller) = process {
+        if pipe.client_gone(&caller) {
+            return Err(client_gone());
+        }
+        let mut wire = request.clone();
+        // 即使同一引擎的两条连接复用了外部 ID，也不会继承前一连接的引擎请求。
+        let wire_id = logging::new_operation_id();
+        tracing::debug!(
+            event = "xberg_cli_request_owned",
+            request_id = diagnostic_id(request["id"].as_str()),
+            engine_request_id = %wire_id,
+            engine_pid = current.child.id(),
+            "独立 OCR 请求绑定原连接和引擎"
+        );
+        wire["id"] = json!(wire_id);
+        (
+            current.submit_cli(wire),
+            Some((Arc::clone(&current.pending), wire_id, caller)),
+        )
+    } else {
+        (current.submit(request.clone()), None)
+    };
+    let receive = receive.map_err(|error| StagedError { stage, error })?;
     let timeout =
         Duration::from_millis(request["timeout_ms"].as_u64().unwrap_or(15_000)) + QUERY_TIMEOUT;
     let pid = current.child.id();
     drop(slot); // 等待响应时不持有引擎锁；截图、取消和查询可立即提交。
-    if envelope["acknowledge_submission"] == true {
-        stage = "submission_acknowledgement";
-        let _guard = pipe
-            .deadline()
-            .map_err(|error| StagedError { stage, error })?;
-        write_json(pipe, &submission_acknowledgement(request, pid))
-            .map_err(|error| StagedError { stage, error })?;
-        tracing::debug!(
-            event = "xberg_broker_submission_acknowledged",
-            engine_pid = pid,
-            "原请求已登记排队，向原连接交付确认"
-        );
+    let ack = if envelope["acknowledge_submission"] == true {
+        acknowledge(pipe, request, pid)
+    } else {
+        Ok(())
+    };
+    if let Some((generation, wire_id, caller)) = owned {
+        if ack.is_err() {
+            tracing::warn!(engine_pid = pid, stage = "submission_acknowledgement", "独立 OCR 受理回执未交付，继续追踪原请求");
+        }
+        let mut response = wait_cli_terminal(
+            &receive,
+            || pipe.client_gone(&caller),
+            || cancel_original_cli(engine, &generation, &wire_id),
+            ack.is_err(),
+            timeout,
+        )?;
+        response["id"] = request["id"].clone();
+        response["jchtools_xberg_pid"] = json!(pid);
+        return Ok(response);
     }
+    ack?;
     wait_for_terminal(
         receive,
         request["command"] == "ocr_snapshot",
@@ -644,6 +776,77 @@ fn dispatch<P: EngineProcess>(
         pid,
         started,
     )
+}
+
+fn acknowledge(pipe: &mut impl BrokerPipe, request: &Value, pid: u32) -> Result<(), StagedError> {
+    let stage = "submission_acknowledgement";
+    let _guard = pipe.deadline().map_err(|error| StagedError { stage, error })?;
+    write_json(pipe, &submission_acknowledgement(request, pid))
+        .map_err(|error| StagedError { stage, error })?;
+    tracing::debug!(
+        event = "xberg_broker_submission_acknowledged",
+        engine_pid = pid,
+        "原请求已登记排队，向原连接交付确认"
+    );
+    Ok(())
+}
+
+const CLIENT_POLL: Duration = Duration::from_millis(20);
+
+fn client_gone() -> StagedError {
+    StagedError {
+        stage: "client_gone",
+        error: "独立 OCR 客户端已离开；未转交原请求结果".into(),
+    }
+}
+
+fn cancel_original_cli<P: EngineProcess>(
+    engine: &Mutex<Option<Engine<P>>>,
+    generation: &Pending,
+    wire_id: &str,
+) -> bool {
+    let Ok(slot) = engine.lock() else { return false };
+    let Some(current) = slot
+        .as_ref()
+        .filter(|current| Arc::ptr_eq(&current.pending, generation))
+    else {
+        return true; // 更换代次前必须确认原进程已经退出。
+    };
+    current.cancel_abandoned_cli(wire_id)
+}
+
+fn wait_cli_terminal(
+    receive: &mpsc::Receiver<Value>,
+    mut gone: impl FnMut() -> bool,
+    mut cancel_original: impl FnMut() -> bool,
+    mut abandon: bool,
+    timeout: Duration,
+) -> Result<Value, StagedError> {
+    let started = Instant::now();
+    loop {
+        match receive.recv_timeout(CLIENT_POLL) {
+            Ok(response) if !abandon && !gone() => return Ok(response),
+            Ok(_) => return Err(client_gone()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(if abandon {
+                    client_gone()
+                } else {
+                    StagedError {
+                        stage: "engine_terminal_wait",
+                        error: "共享 Xberg 未返回请求终态；未终止其他任务".into(),
+                    }
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        abandon |= gone() || started.elapsed() >= timeout;
+        if abandon && cancel_original() {
+            // 取消 ACK 不代表模型已停。保留原请求等待和交付屏障直到终态；
+            // 通信失败单独由引擎槽阻止维护，直到确认原进程退出。
+            let _ = receive.recv();
+            return Err(client_gone());
+        }
+    }
 }
 
 fn wait_for_terminal(
@@ -676,7 +879,7 @@ fn wait_for_terminal(
             error: "共享 Xberg 未返回请求终态；未终止其他任务".to_string(),
         }
     });
-    // 超时/客户端离开不删除在途项；只有引擎终态或通信失效才能解除场景占用。
+    // 超时/客户端离开不删除在途项；仅真实终态或原进程已退出才能解除占用。
     result.map(|mut response| {
         response["jchtools_xberg_pid"] = json!(pid);
         response["jchtools_broker_pid"] = json!(std::process::id());
@@ -724,7 +927,7 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
             Some(ActiveHandler::new(active_handlers))
         }
     };
-    let request = envelope["request"].clone();
+    let request = &envelope["request"];
     let fallback_id;
     let operation_id = if let Some(id) =
         diagnostic_id(envelope["diagnostic"]["operation_id"].as_str())
@@ -767,10 +970,32 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
     }
     let mut stage = "dispatch";
     let result = (|| {
+        if request["command"] == "broker-lease" {
+            let pipe = reader.get_mut();
+            let client = pipe.client_process();
+            let leased = {
+                let _slot = engine.lock().map_err(|_| "后台状态异常")?;
+                !stopping.load(Ordering::Acquire)
+                    && !WindowsRuntime.paused()
+                    && !pipe.client_gone(&client)
+            };
+            let response = json!({
+                "id": request["id"], "ok": leased,
+                "error": if leased { None } else { Some("共享后台正在收尾，尚未提交识别") },
+                "jchtools_broker_protocol": BROKER_PROTOCOL,
+            });
+            write_pipe_response(pipe, &response, caller_pid, started)?;
+            if leased {
+                while !pipe.client_gone(&client) {
+                    std::thread::sleep(CLIENT_POLL);
+                }
+            }
+            return Ok(());
+        }
         if let Some(outcome) = handle_control_request(
             engine,
             stopping,
-            &request,
+            request,
             reader.get_mut(),
             command,
             (caller_pid, started),
@@ -788,10 +1013,14 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
             stopping,
             reader.get_mut(),
             &envelope,
-            &request,
+            request,
             &root,
             started,
         );
+        if response.as_ref().is_err_and(|error| error.stage == "client_gone") {
+            stage = "client_gone";
+            return response.map(|_| ()).map_err(|error| error.error);
+        }
         let mut response = response.unwrap_or_else(|staged: StagedError| {
             stage = staged.stage;
             tracing::warn!(
@@ -888,6 +1117,7 @@ pub(super) fn spawn_broker_watchdog(
     stopping: Arc<AtomicBool>,
     active_handlers: Arc<AtomicUsize>,
     started: Instant,
+    hosted: bool,
     stopped: impl FnOnce() + Send + 'static,
 ) {
     let watch_span = tracing::Span::current();
@@ -901,7 +1131,7 @@ pub(super) fn spawn_broker_watchdog(
                 stopping.load(Ordering::Acquire),
                 &active_handlers,
                 started,
-                || HOST.get().is_some(),
+                || hosted,
             ) {
                 stopped();
                 return;
@@ -944,16 +1174,17 @@ impl Watchdog {
         };
         if !stopping {
             // 即使没有下一个请求，也回收因通信断裂而残留的引擎；槽锁保护替换。
-            if let Some(mut dead) = take_broken(&mut slot) {
-                let kill_ok = kill_engine(&mut dead, "broken_watchdog").is_ok();
-                let wait_ok = wait_engine(&mut dead, "broken_watchdog").is_ok();
-                tracing::info!(
-                    event = "xberg_engine_watchdog_terminated",
-                    kill_ok,
-                    wait_ok,
-                    engine_pid = dead.child.id(),
-                    "看门狗已完成通信断裂引擎的终结处理（T-23）"
-                );
+            if let Some(dead) = slot.as_ref().filter(|engine| engine.needs_reap()) {
+                let engine_pid = dead.child.id();
+                if let Err(error) = poll_engine_stop(&mut slot, "broken_watchdog") {
+                    tracing::warn!(engine_pid, %error, "通信断裂的引擎仍未确认退出，保留原引擎槽");
+                } else {
+                    tracing::info!(
+                        event = "xberg_engine_watchdog_terminated",
+                        engine_pid,
+                        "看门狗已完成通信断裂引擎的终结处理（T-23）"
+                    );
+                }
             }
             return false;
         }
@@ -979,7 +1210,7 @@ impl Watchdog {
             return false;
         }
         if let Some(engine_pid) = slot.as_ref().map(|current| current.child.id()) {
-            if let Err(error) = stop_owned_engine(&mut slot, "stop_watchdog") {
+            if let Err(error) = poll_engine_stop(&mut slot, "stop_watchdog") {
                 tracing::warn!(engine_pid, %error, "未确认引擎退出，保留句柄等待回收");
                 return false;
             }
@@ -1181,6 +1412,7 @@ fn start_host(
     let host = Arc::new(HostedState {
         ready: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
+        retiring: AtomicBool::new(false),
         stopping: Arc::new(AtomicBool::new(false)),
         connections: Arc::new(AtomicUsize::new(0)),
         engine: Arc::new(Mutex::new(None)),
@@ -1215,7 +1447,7 @@ impl BrokerEnvironment for WindowsBroker {
     type Pipe = File;
 
     fn state_dir(&self) -> Result<PathBuf, String> {
-        xberg_settings::state_dir()
+        jchtools_foundation::app_paths::state_dir()
     }
 
     fn identity(&self) -> Result<String, String> {
@@ -1287,6 +1519,7 @@ fn serve_broker(
                 Arc::clone(&stopping),
                 Arc::clone(&active_handlers),
                 started,
+                host.is_some(),
                 move || owner.finish(),
             );
             accept_loop(

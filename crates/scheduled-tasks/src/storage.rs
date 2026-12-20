@@ -24,7 +24,7 @@ pub(crate) const REFRESH_COMMAND: &str = "codeagent -p hello";
 /// `JCHTOOLS_TEST_STATE_DIR` 绝对路径覆盖（见 TestStateRoot），不读写真实状态。
 #[cfg(not(test))]
 pub(crate) fn state_dir() -> Result<PathBuf> {
-    jchtools_foundation::xberg_settings::state_dir()
+    jchtools_foundation::app_paths::state_dir()
 }
 
 #[cfg(test)]
@@ -111,6 +111,11 @@ fn period(task: &Task) -> Result<i64> {
         .ok_or_else(|| "执行周期必须为有效的正整数".into())
 }
 
+pub(crate) fn data_dir() -> Result<PathBuf> {
+    use jchtools_foundation::app_paths::{group_dir, Group};
+    group_dir(&state_dir()?, Group::ScheduledTasks)
+}
+
 pub(crate) fn open() -> Result<Connection> {
     open_with_timeout(Duration::from_secs(5))
 }
@@ -121,7 +126,7 @@ pub(crate) fn open_poll() -> Result<Connection> {
 }
 
 fn open_with_timeout(timeout: Duration) -> Result<Connection> {
-    let root = state_dir()?;
+    let root = data_dir()?;
     std::fs::create_dir_all(&root).map_err(|_| "无法创建定时任务状态目录")?;
     let db = Connection::open(root.join("scheduled-tasks.sqlite3"))
         .map_err(|_| "无法打开定时任务数据库")?;
@@ -438,7 +443,7 @@ fn history(db: &Connection, id: i64) -> Result<Vec<RunRecord>> {
 }
 
 fn log_path(run_id: i64) -> Result<PathBuf> {
-    Ok(state_dir()?
+    Ok(data_dir()?
         .join("scheduled-tasks-logs")
         .join(format!("{run_id}.log")))
 }

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use super::naming::OccupiedIndex;
-use crate::{markdown_assets, markdown_document};
+use crate::markdown_document;
 use jchtools_file_core::fsutil;
 
 /// T-14：媒体目录名 = 产物主干（空白折叠为下划线，去掉尾部点/空格）+ `_media`。
@@ -55,6 +55,7 @@ pub(super) fn media_dir_name_reserved(
 /// 转换一个媒体文件：无损验证请求路径编码，验证媒体资产后请求 transcribe。
 pub(super) fn convert_media(
     path: &Path,
+    runtime: &Path,
     deadline: &markdown_document::Deadline,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
@@ -70,14 +71,11 @@ pub(super) fn convert_media(
             .to_str()
             .ok_or_else(|| "输入路径编码无效：Xberg 请求要求有效 UTF-8 路径".to_string())?;
         stage = "media_assets";
-        markdown_assets::validate_media()?;
-        let component = markdown_assets::media_component_dir().map_err(|error| {
-            format!("缺少可选音频资产，请在设置页主动下载；不会自动联网：{error}")
-        })?;
-        tracing::debug!(event = "media_engine_selected", runtime_dir = %component.display(), input_path = %path.display(), command = "transcribe", "向共享引擎提交媒体");
+        jchtools_assets::runtime_assets::validate_media_at(runtime)?;
+        tracing::debug!(event = "media_engine_selected", runtime_dir = %runtime.display(), input_path = %path.display(), command = "transcribe", "向共享引擎提交媒体");
         stage = "transcribe_request_boundary";
         let response = crate::engine::request(
-            &component,
+            runtime,
             serde_json::json!({"command":"transcribe","path":request_path}),
             deadline.remaining(),
             cancel,

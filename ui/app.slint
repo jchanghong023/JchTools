@@ -15,7 +15,8 @@ import { AboutPage, UpdateView } from "./pages/about.slint";
 export { UpdateView } from "./pages/about.slint";
 import { Meeting, MeetingPage } from "./pages/meeting.slint";
 export { Meeting, MeetingRoom } from "./pages/meeting.slint";
-import { SettingsPage } from "./pages/settings.slint";
+import { SettingsPage, BackgroundView } from "./pages/settings.slint";
+export { BackgroundView, BackgroundGroup, BackgroundRow } from "./pages/settings.slint";
 import { ConvertPage } from "./pages/convert.slint";
 import { SnapPage } from "./pages/snap.slint";
 import { ScheduledTasksPage } from "./pages/scheduled-tasks.slint";
@@ -25,8 +26,8 @@ export { WeLinkForwardingView, WeLinkKeyView } from "./pages/welink-forwarding.s
 import { RedZoneClipboardPage, RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { ProxyManagementPage } from "./pages/proxy-management.slint";
 export { RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
-import { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
-export { FailRow, PlanRow, RuleRow, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
+import { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
+export { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 import { Label, Muted, PageTitle, Surface, BrandBadge, Ico, Dot, NavItem, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
 
 component MessageBar inherits Rectangle {
@@ -64,7 +65,8 @@ export component AppWindow inherits Window {
     in-out property <string> directory;
     in-out property <string> organizer-directory-draft;
     in-out property <string> extract-directory-draft;
-    in-out property <int> screen: 0;
+    in property <PageKey> active-page: PageKey.organizer;
+    in property <string> active-page-title;
     in-out property <int> panel: 0;
     in-out property <int> section: 0;
     in-out property <bool> show-advanced: false;
@@ -82,7 +84,7 @@ export component AppWindow inherits Window {
     in-out property <string> log-text;
     // U-10：只切换日志呈现面积，不复制日志或更改任务状态。
     in-out property <bool> log-expanded: false;
-    out property <string> expanded-log-text: root.screen == 5 ? root.convert-log-text : root.log-text;
+    out property <string> expanded-log-text: root.active-page == PageKey.markdown-converter ? root.convert-log-text : root.log-text;
     in-out property <string> error-text;
     in-out property <string> notice-text;
     in-out property <string> plan-page-label: "未生成计划";
@@ -104,9 +106,6 @@ export component AppWindow inherits Window {
     in-out property <[RuleRow]> rules;
     in-out property <[PlanRow]> plans;
     in-out property <[ToolRow]> tools;
-    // 当前选中的工具 id：侧栏高亮跟随它，而不是写死“screen==0 就全亮”，
-    // 以后注册第二个工具时不会互相串高亮。
-    in-out property <string> active-tool-id: "directory-organizer";
     in-out property <int> tool-count: 1;
     in-out property <string> tool-search;
     in-out property <int> confirm-kind: 0;
@@ -345,9 +344,8 @@ export component AppWindow inherits Window {
     callback snap-capture();
     callback choose-directory();
     callback root-edited();
-    callback select-tool(string);
     callback search-tools(string);
-    callback navigation(int);
+    callback navigation(PageKey);
     callback select-section(int);
     callback select-theme(int);
     callback toggle-advanced(bool);
@@ -383,6 +381,18 @@ export component AppWindow inherits Window {
     callback convert-choose-input();
     callback convert-choose-output();
     callback settings-action(string);
+    callback background-observe(bool);
+    in property <BackgroundView> background-view: {
+        headline: "正在读取后台状态…", login-label: "正在确认登录启动状态…"
+    };
+    out property <bool> background-observing: root.active-page == PageKey.settings
+        && !root.minimized && !root.update-handoff;
+    changed background-observing => { root.background-observe(true); }
+    Timer {
+        interval: 1s;
+        running: root.background-observing;
+        triggered => { root.background-observe(true); }
+    }
     in-out property <bool> settings-loaded: false;
     in-out property <bool> settings-load-failed: false;
     in-out property <string> settings-document-status: "正在检查…";
@@ -423,42 +433,34 @@ export component AppWindow inherits Window {
     changed convert-preparing => { root.pump-state-changed(); }
     changed convert-runtime-saving => { root.pump-state-changed(); }
     changed snap-initializing => { root.pump-state-changed(); }
-    changed active-tool-id => { root.pump-state-changed(); }
-    changed screen => {
+    changed active-page => {
         root.log-expanded = false;
         Meeting.action("page");
-        root.scheduled-visible-changed(root.screen == 9);
-        root.pressure-visible-changed(root.screen == 10);
+        root.scheduled-visible-changed(root.active-page == PageKey.scheduled-tasks);
+        root.pressure-visible-changed(root.active-page == PageKey.system-pressure);
         root.welink-visibility-changed();
         root.red-clipboard-visibility-changed();
         root.proxy-visibility-changed();
-        root.update-visible-changed(root.screen == 1);
+        root.update-visible-changed(root.active-page == PageKey.about);
         root.pump-state-changed();
     }
     changed panel => { root.log-expanded = false; root.pump-state-changed(); }
 
-    // 页头与展开日志共用标题。
-    function screen-title() -> string {
-        return root.screen == 0 ? "目录整理" : root.screen == 2 ? "递归解压"
-            : root.screen == 3 ? "MD 整理" : root.screen == 4 ? "Git 工具" : root.screen == 5 ? "转 Markdown" : root.screen == 6 ? "截图 OCR" : root.screen == 7 ? "设置" : root.screen == 8 ? "CodeAgent" : root.screen == 9 ? "定时任务" : root.screen == 10 ? "系统压力记录" : root.screen == 11 ? "会议预约" : root.screen == 12 ? "跨机剪贴板" : root.screen == 13 ? "WeLink 黄区转发"
-            : root.screen == 14 ? "红区粘贴板" : root.screen == 15 ? "代理管理" : "关于";
-    }
-    // 侧栏图标按工具 id 映射（registry 中注册的 id）
-    function tool-icon(id: string) -> int {
-        if (id == "recursive-extract") { return 2; }
-        if (id == "directory-organizer") { return 0; }
-        if (id == "md-organizer") { return 3; }
-        if (id == "markdown-converter") { return 4; }
-        if (id == "git-tools") { return 5; }
-        if (id == "cross-clipboard") { return 24; }
-        if (id == "snap-ocr") { return 6; }
-        if (id == "codeagent") { return 7; }
-        if (id == "scheduled-tasks") { return 14; }
-        if (id == "meeting-booking") { return 21; }
-        if (id == "system-pressure") { return 15; }
-        if (id == "welink-forwarding") { return 17; }
-        if (id == "red-zone-clipboard") { return 16; }
-        if (id == "proxy-management") { return 18; }
+    // 图标编号是显示资源，不参与工具身份或页面路由。
+    function tool-icon(page: PageKey) -> int {
+        if (page == PageKey.extract) { return 2; }
+        if (page == PageKey.md) { return 3; }
+        if (page == PageKey.markdown-converter) { return 4; }
+        if (page == PageKey.git) { return 5; }
+        if (page == PageKey.cross-clipboard) { return 24; }
+        if (page == PageKey.snap-ocr) { return 6; }
+        if (page == PageKey.code-agent) { return 7; }
+        if (page == PageKey.scheduled-tasks) { return 14; }
+        if (page == PageKey.meeting) { return 21; }
+        if (page == PageKey.system-pressure) { return 15; }
+        if (page == PageKey.we-link-forwarding) { return 17; }
+        if (page == PageKey.red-zone-clipboard) { return 16; }
+        if (page == PageKey.proxy-management) { return 18; }
         return 0;
     }
 
@@ -509,17 +511,17 @@ export component AppWindow inherits Window {
                                 // 注册表按类别排列；过滤后只给尚有结果的类别加标题。
                                 if index == 0 || root.tools[index - 1].category != tool.category: HorizontalLayout {
                                     height: 22px; padding-left: 12px; padding-top: 4px;
-                                    Muted { text: tool.category; font-size: Design.caption-size; color: Design.muted-2; font-weight: 600; vertical-alignment: center; }
+                                    Muted { text: tool.category-name; font-size: Design.caption-size; color: Design.muted-2; font-weight: 600; vertical-alignment: center; }
                                 }
                                 NavItem {
                                     height: 30px;
                                     text: tool.name;
-                                    icon: root.tool-icon(tool.id);
-                                    icon-tint: tool.category == "文件" ? Design.nav-file
-                                        : tool.category == "文档" ? Design.nav-document : Design.nav-developer;
-                                    active: tool.id == root.active-tool-id;
+                                    icon: root.tool-icon(tool.page);
+                                    icon-tint: tool.category == ToolCategory.files ? Design.nav-file
+                                        : tool.category == ToolCategory.documents ? Design.nav-document : Design.nav-developer;
+                                    active: tool.page == root.active-page;
                                     enabled: root.confirm-kind == 0 && !root.update-handoff;
-                                    clicked => { root.select-tool(tool.id); }
+                                    clicked => { root.navigation(tool.page); }
                                 }
                             }
                             if root.tools.length == 0: VerticalLayout {
@@ -530,39 +532,39 @@ export component AppWindow inherits Window {
                         }
                     }
                     Rectangle { height: 1px; background: Design.line; }
-                    NavItem { height: 32px; text: "设置"; icon: 13; active: root.screen == 7; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(7); } }
-                    NavItem { height: 32px; text: "关于"; icon: 1; active: root.screen == 1; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(1); } }
+                    NavItem { height: 32px; text: "设置"; icon: 13; active: root.active-page == PageKey.settings; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.settings); } }
+                    NavItem { height: 32px; text: "关于"; icon: 1; active: root.active-page == PageKey.about; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.about); } }
                 }
             }
             // ===== 内容区 =====
             VerticalLayout {
-                padding-left: root.screen == 8 ? 0px : root.page-padding;
-                padding-right: root.screen == 8 ? 0px : root.page-padding;
-                padding-top: root.screen == 8 ? 0px : Design.space-sm; padding-bottom: root.screen == 8 ? 0px : Design.space-md;
+                padding-left: root.active-page == PageKey.code-agent ? 0px : root.page-padding;
+                padding-right: root.active-page == PageKey.code-agent ? 0px : root.page-padding;
+                padding-top: root.active-page == PageKey.code-agent ? 0px : Design.space-sm; padding-bottom: root.active-page == PageKey.code-agent ? 0px : Design.space-md;
                 spacing: 8px;
                 // 标题与说明分层，长说明只在自己的区域省略，不挤压入口按钮。
-                if root.screen != 8 && root.screen != 9: HorizontalLayout { height: 48px; spacing: Design.space-md; cross-axis-alignment: center;
+                if root.active-page != PageKey.code-agent && root.active-page != PageKey.scheduled-tasks: HorizontalLayout { height: 48px; spacing: Design.space-md; cross-axis-alignment: center;
                     VerticalLayout { horizontal-stretch: 1; min-width: 0px;
-                        PageTitle { text: root.screen == 1 ? "关于秒启工具箱" : root.screen-title(); }
-                        Muted { text: root.screen == 0 ? "先只读分析，检查整理计划后再执行。不解压文件。"
-                            : root.screen == 2 ? "就地解开嵌套压缩包。完整解开后，原包及分卷将永久删除。"
-                            : root.screen == 3 ? "合并或拆分 Markdown 文件，保留原文件。"
-                            : root.screen == 4 ? "逐文件提交并推送；冲突即停，失败无限重试（可停止）。"
-                            : root.screen == 12 ? "发送文字、图片和文件原件。接收端在后台转成文字，替换本机剪贴板。"
-                            : root.screen == 5 ? "将文档、图片和媒体转为 Markdown，保留目录层级或平铺输出。"
-                            : root.screen == 6 ? "热键截图与识别由独立后台运行，关闭窗口不影响托盘和热键。"
-                            : root.screen == 11 ? "按时寻找会议室，预约成功后自动停止。关闭窗口不影响已启动的预约。"
-                            : root.screen == 10 ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
-                            : root.screen == 13 ? "配置 DB Key 后手动启动，经获准的 GreeneTrans 通道单向上传。"
-                            : root.screen == 14 ? "经 GreeneTrans 单向上传，不显示红区接收状态。"
-                            : root.screen == 15 ? "查看系统、环境变量和 Git 代理是否一致，也可以测试连通性。"
-                            : root.screen == 7 ? "管理后台、可选组件与各工具共用的设置。"
+                        PageTitle { text: root.active-page == PageKey.about ? "关于秒启工具箱" : root.active-page-title; }
+                        Muted { text: root.active-page == PageKey.organizer ? "先只读分析，检查整理计划后再执行。不解压文件。"
+                            : root.active-page == PageKey.extract ? "就地解开嵌套压缩包。完整解开后，原包及分卷将永久删除。"
+                            : root.active-page == PageKey.md ? "合并或拆分 Markdown 文件，保留原文件。"
+                            : root.active-page == PageKey.git ? "逐文件提交并推送；冲突即停，失败无限重试（可停止）。"
+                            : root.active-page == PageKey.cross-clipboard ? "发送文字、图片和文件原件。接收端在后台转成文字，替换本机剪贴板。"
+                            : root.active-page == PageKey.markdown-converter ? "将文档、图片和媒体转为 Markdown，保留目录层级或平铺输出。"
+                            : root.active-page == PageKey.snap-ocr ? "热键截图与识别由独立后台运行，关闭窗口不影响托盘和热键。"
+                            : root.active-page == PageKey.meeting ? "按时寻找会议室，预约成功后自动停止。关闭窗口不影响已启动的预约。"
+                            : root.active-page == PageKey.system-pressure ? "手动启停 · 每 2 秒记录整机压力 · 独立后台持续运行。"
+                            : root.active-page == PageKey.we-link-forwarding ? "配置 DB Key 后手动启动，经获准的 GreeneTrans 通道单向上传。"
+                            : root.active-page == PageKey.red-zone-clipboard ? "经 GreeneTrans 单向上传，不显示红区接收状态。"
+                            : root.active-page == PageKey.proxy-management ? "查看系统、环境变量和 Git 代理是否一致，也可以测试连通性。"
+                            : root.active-page == PageKey.settings ? "管理后台、可选组件与各工具共用的设置。"
                             : "版本 " + root.app-version;
                             wrap: no-wrap; overflow: elide; vertical-alignment: center; }
                     }
                     if root.busy: Spinner { width: 18px; height: 18px; }
-                    if root.screen == 5: AppButton { text: "前往设置"; small: true;
-                        enabled: root.confirm-kind == 0; clicked => { root.navigation(7); } }
+                    if root.active-page == PageKey.markdown-converter: AppButton { text: "前往设置"; small: true;
+                        enabled: root.confirm-kind == 0; clicked => { root.navigation(PageKey.settings); } }
                 }
                 if root.error-text != "": MessageBar {
                     error: true; message: root.error-text; enabled: root.confirm-kind == 0;
@@ -573,7 +575,7 @@ export component AppWindow inherits Window {
                     dismissed => { root.notice-text = ""; }
                 }
                 // ============ 目录整理 ============
-if root.screen == 0: OrganizerPage {
+if root.active-page == PageKey.organizer: OrganizerPage {
         busy: root.busy;
         confirm-kind: root.confirm-kind;
         has-task: root.has-task;
@@ -618,7 +620,7 @@ if root.screen == 0: OrganizerPage {
         toggle-advanced(a) => root.toggle-advanced(a);
     }
                 // ============ 递归解压 ============
-if root.screen == 2: ExtractPage {
+if root.active-page == PageKey.extract: ExtractPage {
         busy: root.busy;
         confirm-kind: root.confirm-kind;
         fail-next-enabled: root.fail-next-enabled;
@@ -633,7 +635,6 @@ if root.screen == 2: ExtractPage {
         progress-note: root.progress-note;
         quarantined-count: root.quarantined-count;
         rules: root.rules;
-        screen: root.screen;
         section: root.section;
         show-advanced: root.show-advanced;
         status: root.status;
@@ -654,7 +655,7 @@ if root.screen == 2: ExtractPage {
         toggle-advanced(a) => root.toggle-advanced(a);
     }
                 // ============ MD 整理 ============
-if root.screen == 3: MdPage {
+if root.active-page == PageKey.md: MdPage {
         busy: root.busy;
         confirm-kind: root.confirm-kind;
         md-split-error: root.md-split-error;
@@ -682,7 +683,7 @@ if root.screen == 3: MdPage {
         md-split-start => root.md-split-start();
     }
                 // ============ Git 工具 ============
-if root.screen == 4: GitPage {
+if root.active-page == PageKey.git: GitPage {
         busy: root.busy;
         confirm-kind: root.confirm-kind;
         git-branch: root.git-branch;
@@ -703,13 +704,14 @@ if root.screen == 4: GitPage {
         git-start => root.git-start();
         git-stop => root.git-stop();
     }
-                if root.screen == 7: settings-scroll := SettingsPage {
+                if root.active-page == PageKey.settings: settings-scroll := SettingsPage {
                     busy: root.busy;
                     confirm-kind: root.confirm-kind;
                     convert-initializing: root.convert-initializing;
                     convert-preparing: root.convert-preparing;
                     convert-runtime-dir: root.convert-runtime-dir;
                     convert-runtime-saving: root.convert-runtime-saving;
+                    background-view: root.background-view;
                     settings-audio-failed: root.settings-audio-failed;
                     settings-audio-model-status: root.settings-audio-model-status;
                     settings-document-status: root.settings-document-status;
@@ -750,7 +752,7 @@ if root.screen == 4: GitPage {
                     welink-key-clear => root.welink-key-clear();
                 }
                 // ============ 转 Markdown ============
-                if root.screen == 5: ConvertPage {
+                if root.active-page == PageKey.markdown-converter: ConvertPage {
                     busy: root.busy;
                     confirm-kind: root.confirm-kind;
                     convert-detail-text: root.convert-detail-text;
@@ -785,7 +787,7 @@ if root.screen == 4: GitPage {
                 }
                 // ============ 截图 OCR：仅快捷键及后台状态 ============
                 // U-05：展开诊断详情时滚动整页，避免最小窗口裁掉状态卡片底部。
-                if root.screen == 6: snap-page-scroll := SnapPage {
+                if root.active-page == PageKey.snap-ocr: snap-page-scroll := SnapPage {
                     confirm-kind: root.confirm-kind;
                     snap-asset-detail: root.snap-asset-detail;
                     snap-asset-status: root.snap-asset-status;
@@ -807,13 +809,13 @@ if root.screen == 4: GitPage {
                     snap-task: root.snap-task;
                     snap-detail-open <=> root.snap-detail-open;
                     snap-recording <=> root.snap-recording;
-                    navigation(a) => root.navigation(a);
+                    open-settings => root.navigation(PageKey.settings);
                     snap-record-key(a, b, c, d, e) => root.snap-record-key(a, b, c, d, e);
                     snap-save-settings => root.snap-save-settings();
                     snap-save-copy-settings => root.snap-save-copy-settings();
                 }
                 // ============ CodeAgent ============
-                if root.screen == 8: CodeAgentPage {
+                if root.active-page == PageKey.code-agent: CodeAgentPage {
                     compact: root.width - root.rail-width <= 784px;
                     codeagent-check-failed: root.codeagent-check-failed;
                     codeagent-effective-interval: root.codeagent-effective-interval;
@@ -830,8 +832,8 @@ if root.screen == 4: GitPage {
                     codeagent-save-interval => root.codeagent-save-interval();
                 }
                 // ============ 定时任务 ============
-                if root.screen == 9: ScheduledTasksPage {
-                    page-title: root.screen-title();
+                if root.active-page == PageKey.scheduled-tasks: ScheduledTasksPage {
+                    page-title: root.active-page-title;
                     busy: root.busy;
                     confirm-kind: root.confirm-kind;
                     scheduled-rows: root.scheduled-rows;
@@ -870,10 +872,10 @@ if root.screen == 4: GitPage {
                     scheduled-browse => root.scheduled-browse();
                     scheduled-export-log => root.scheduled-export-log();
                 }
-                if root.screen == 12: CrossClipboardPage { confirm-kind: root.confirm-kind; }
+                if root.active-page == PageKey.cross-clipboard: CrossClipboardPage { confirm-kind: root.confirm-kind; }
                 // ============ 系统压力记录 ============
-                if root.screen == 11: MeetingPage { confirm-kind: root.confirm-kind; settings => { root.navigation(7); } }
-                if root.screen == 10: SystemPressurePage {
+                if root.active-page == PageKey.meeting: MeetingPage { confirm-kind: root.confirm-kind; settings => { root.navigation(PageKey.settings); } }
+                if root.active-page == PageKey.system-pressure: SystemPressurePage {
                     confirm-kind: root.confirm-kind;
                     system-pressure-running: root.system-pressure-running;
                     system-pressure-pending: root.system-pressure-pending;
@@ -883,7 +885,7 @@ if root.screen == 4: GitPage {
                     system-pressure-start => root.system-pressure-start();
                     system-pressure-stop => root.system-pressure-stop();
                 }
-                if root.screen == 13: WeLinkForwardingPage {
+                if root.active-page == PageKey.we-link-forwarding: WeLinkForwardingPage {
                     confirm-kind: root.confirm-kind;
                     update-handoff: root.update-handoff;
                     view: root.welink-view;
@@ -892,9 +894,9 @@ if root.screen == 4: GitPage {
                     operation-error: root.welink-operation-error;
                     start-forwarding => root.welink-start();
                     stop-forwarding => root.welink-stop();
-                    open-settings => root.navigation(7);
+                    open-settings => root.navigation(PageKey.settings);
                 }
-                if root.screen == 14: RedZoneClipboardPage {
+                if root.active-page == PageKey.red-zone-clipboard: RedZoneClipboardPage {
                     confirm-kind: root.confirm-kind;
                     update-handoff: root.update-handoff;
                     view: root.red-clipboard-view;
@@ -904,7 +906,7 @@ if root.screen == 4: GitPage {
                     start-listening => root.red-clipboard-start();
                     stop-listening => root.red-clipboard-stop();
                 }
-                if root.screen == 15: ProxyManagementPage {
+                if root.active-page == PageKey.proxy-management: ProxyManagementPage {
                     confirm-kind: root.confirm-kind;
                     update-handoff: root.update-handoff;
                     proxy-pending: root.proxy-pending;
@@ -959,7 +961,7 @@ if root.screen == 4: GitPage {
                     proxy-test-start => root.proxy-test-start();
                     proxy-test-cancel => root.proxy-test-cancel();
                 }
-                if root.screen == 1: AboutPage {
+                if root.active-page == PageKey.about: AboutPage {
                     confirm-kind: root.confirm-kind;
                     theme: root.theme;
                     update-view: root.update-view;
@@ -981,7 +983,7 @@ if root.screen == 4: GitPage {
         TouchArea { }
         VerticalLayout { padding: 16px;
             LogCard {
-                title: root.screen-title() + " · 运行日志";
+                title: root.active-page-title + " · 运行日志";
                 body: root.expanded-log-text;
                 expanded: true;
                 expansion-enabled: root.confirm-kind == 0;

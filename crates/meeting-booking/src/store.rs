@@ -26,7 +26,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn root() -> Result<PathBuf> {
+pub(crate) fn root() -> Result<PathBuf> {
     TEST_DIR.with(|dir| {
         let mut slot = dir.borrow_mut();
         if slot.is_none() {
@@ -49,12 +49,17 @@ pub(crate) fn reset_for_test() -> Result<()> {
 
 #[cfg(not(test))]
 fn root() -> Result<PathBuf> {
-    let root = jchtools_foundation::xberg_settings::state_dir()?;
+    let root = jchtools_foundation::app_paths::state_dir()?;
     std::fs::create_dir_all(&root).map_err(|_| DB)?;
     Ok(root)
 }
+fn data_dir() -> Result<PathBuf> {
+    use jchtools_foundation::app_paths::{group_dir, Group};
+    group_dir(&root()?, Group::Meeting)
+}
+
 pub(crate) fn connect() -> Result<Connection> {
-    let path = root()?.join("meeting.sqlite3");
+    let path = data_dir()?.join("meeting.sqlite3");
     let db = Connection::open(path).map_err(|_| DB)?;
     db.busy_timeout(Duration::from_secs(4)).map_err(|_| DB)?;
     db.execute_batch("PRAGMA synchronous=FULL;")
@@ -71,6 +76,7 @@ pub(crate) fn connect() -> Result<Connection> {
 }
 
 pub(crate) fn lease() -> Result<Option<File>> {
+    data_dir()?;
     let path = root()?.join("meeting.lock");
     tracing::debug!(event="meeting_lease_started", path=%path.display(), "申请会议后台租约");
     let lock = OpenOptions::new()
