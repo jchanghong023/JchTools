@@ -1,37 +1,37 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Field, HintTip, Label, Muted, Surface } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, AppButton, CardContent, Field, HintTip, Label, Muted, Surface } from "../widgets.slint";
 import { CodeAgentSharing as S, StateLabel } from "./codeagent-sharing.slint";
 
 component Metric inherits VerticalLayout {
     in property <string> caption;
     in property <string> value;
-    in property <brush> ink: Design.text;
+    in property <Tone> content-tone: Tone.normal;
     horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
     alignment: center; spacing: 4px;
     Muted { text: root.caption; }
-    Label { text: root.value; font-size: Design.title-size; font-weight: 600; color: root.ink; overflow: elide; min-width: 0px; }
+    Label { text: root.value; typography: TextRole.title; tone: root.content-tone; overflow: elide; min-width: 0px; }
 }
 
-component MetricDivider inherits Rectangle {
-    width: 1px; background: Design.line-soft;
+component MetricDivider inherits Panel {
+    width: 1px; appearance: PanelStyle.subtle-divider;
 }
 
-component StreamText inherits Rectangle {
+component StreamText inherits Panel {
     in property <string> caption;
     in property <string> body;
     horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
-    background: Design.inset; border-radius: Design.control-radius;
+    appearance: PanelStyle.inset; border-radius: Design.control-radius;
     VerticalLayout { padding: 8px; spacing: 4px;
-        Label { text: root.caption; font-size: Design.section-size; font-weight: 600; }
+        Label { text: root.caption; typography: TextRole.section; }
         scroll := ScrollView {
             content-width: self.visible-width;
             content-height: output.height;
             content-y: min(0px, self.visible-height - self.content-height);
-            output := Text {
+            output := Label {
                 x: 0px; y: 0px; width: scroll.visible-width;
                 height: self.preferred-height;
-                text: root.body; wrap: char-wrap; color: Design.text; font-size: Design.body-size;
+                text: root.body; wrap: char-wrap;
                 accessible-role: text; accessible-label: root.caption;
             }
         }
@@ -59,26 +59,26 @@ export component ModelTestPanel inherits Surface {
                 clicked => { S.stop-trial(); } }
         }
         Muted { text: "使用模型共享中选定的模型，持续消耗共享额度。切换页签后继续运行，关闭窗口自动停止。"; }
-        if S.trial-error != "": Rectangle {
-            background: Design.danger-bg; border-radius: Design.control-radius;
+        if S.trial-error != "": Panel {
+            appearance: PanelStyle.error; border-radius: Design.control-radius;
             VerticalLayout { padding: Design.space-sm;
                 error-view := ScrollView {
                     height: min(96px, error-text.preferred-height);
                     content-width: self.visible-width; content-height: error-text.height;
                     error-text := Label {
                         x: 0px; y: 0px; width: error-view.visible-width; height: self.preferred-height;
-                        text: S.trial-error; color: Design.danger-ink; wrap: char-wrap;
+                        text: S.trial-error; tone: Tone.error; wrap: char-wrap;
                     }
                 }
             }
         }
-        Rectangle { height: 1px; background: Design.line-soft; }
+        Divider { }
         HorizontalLayout { min-height: 48px; spacing: 16px;
             Metric { caption: "请求总数"; value: S.trial-total; }
             MetricDivider { }
-            Metric { caption: "成功"; value: S.trial-ok; ink: Design.success; }
+            Metric { caption: "成功"; value: S.trial-ok; content-tone: Tone.success; }
             MetricDivider { }
-            Metric { caption: "失败"; value: S.trial-failed; ink: S.trial-failed == "0" ? Design.text : Design.danger-ink; }
+            Metric { caption: "失败"; value: S.trial-failed; content-tone: S.trial-failed == "0" ? Tone.normal : Tone.error; }
             MetricDivider { }
             Metric { caption: "成功率"; value: S.trial-rate; }
         }
@@ -86,7 +86,7 @@ export component ModelTestPanel inherits Surface {
         if S.trial-thinking != "" || S.trial-answer != "": VerticalLayout {
             spacing: 8px; min-height: 140px; vertical-stretch: 2;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                Label { text: "输出预览"; font-weight: 600; font-size: Design.section-size; }
+                Label { text: "输出预览"; typography: TextRole.section; }
                 Muted { text: S.trial-progress; }
                 Rectangle { horizontal-stretch: 1; }
                 Muted { text: "仅显示单条请求的最近内容"; }
@@ -96,9 +96,9 @@ export component ModelTestPanel inherits Surface {
                 if S.trial-answer != "": StreamText { caption: "回答"; body: S.trial-answer; }
             }
         }
-        Rectangle { height: 1px; background: Design.line-soft; }
+        Divider { }
         HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-            Label { text: "测试日志"; font-size: Design.section-size; font-weight: 600; }
+            Label { text: "测试日志"; typography: TextRole.section; }
             StateLabel { caption: S.trial-stopping ? "停止中" : S.trial-active ? "运行中" : S.trial-total == "0" ? "未开始" : "已停止";
                 good: S.trial-active && !S.trial-stopping; }
             Rectangle { horizontal-stretch: 1; }
@@ -116,7 +116,7 @@ export component ModelTestPanel inherits Surface {
                     Label { text: line; min-width: 0px; overflow: elide;
                         accessible-role: text; accessible-label: line; }
                 }
-                Rectangle { y: parent.height - 1px; height: 1px; background: Design.line-soft; }
+                Panel { y: parent.height - 1px; height: 1px; appearance: PanelStyle.subtle-divider; }
                 if root.confirm-kind == 0: Tooltip { HintTip { body: line; } }
             }
         }

@@ -128,6 +128,9 @@ function New-WindowsPayload {
     $configuration = if ($DebugBuild) {'Debug'} else {'Release'}
     $cargoBuild = @('build','--locked','--target',$Target)
     if (-not $DebugBuild) {$cargoBuild += '--release'}
+    # 只有 Release 安装包使用原生界面；本地组装与 Debug 快照均使用解释器。
+    $nativeUi = -not $DebugBuild -and ($Official -or $Toolchain.iscc)
+    if ($nativeUi) {$cargoBuild += '--no-default-features'}
     $offlineArgs = @()
     if ($Offline) {$offlineArgs += '--offline'; $cargoBuild += $offlineArgs}
     $folder = Join-Path $Workspace 'payload'
@@ -234,6 +237,7 @@ function New-WindowsPayload {
         $env:JCHTOOLS_SNAP_OCR_MANIFEST = $buildManifest
         $arguments = $cargoBuild + @('-p','jchtools','-p','jchocr','--bins')
         if ($DebugBuild) {$arguments += @('--features','jchtools/perf-tracing')}
+        if ($nativeUi) {$arguments += @('--features','jchtools/gui')}
         $mainMessages = @(Invoke-PayloadCargo -Arguments $arguments -Root $root -VerifyCnbGroup $VerifyCnbGroup)
     } finally {$env:JCHTOOLS_SNAP_OCR_MANIFEST = $previousManifest}
     $mainArtifact = Get-CargoArtifact -Messages $mainMessages -BinaryName 'JchTools' -ManifestPath $desktopManifest

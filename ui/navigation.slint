@@ -1,0 +1,51 @@
+import { Design } from "./theme.slint";
+import { ActionFocus, Label } from "./widgets.slint";
+import { NavIcon } from "./nav-icons.slint";
+
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <int> icon;
+    in property <bool> active;
+    in property <bool> window-active;
+    in property <bool> selection-focused;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: Design.compact-control-height;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { fs.focus(); root.clicked(); } }
+
+    fs := ActionFocus { enabled: root.enabled; activated => { root.clicked(); } }
+    private property <bool> focused: root.window-active && (fs.has-focus || root.selection-focused);
+    border-radius: 2px;
+    border-width: root.enabled && fs.has-focus && root.window-active && !touch.has-hover ? 1px : 0px;
+    border-color: Design.accent-ink;
+    background: !root.enabled ? transparent
+        : root.active ? (root.focused ? Design.rail-selected : Design.rail-inactive)
+        : touch.pressed ? Design.nav-press : touch.has-hover ? Design.rail-hover : transparent;
+    animate background { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled; }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { fs.focus(); root.clicked(); }
+    }
+    Rectangle {
+        x: 4px; y: (root.height - self.height) / 2; width: 3px;
+        height: !root.active ? 0px : touch.pressed ? 10px : 16px;
+        animate height { duration: Design.motion-selection; easing: ease-out; enabled: root.active && root.enabled && !touch.pressed; }
+        border-radius: 1.5px; background: root.enabled ? Design.accent : Design.disabled-ink;
+    }
+    HorizontalLayout {
+        padding-left: 22px;
+        padding-right: Design.space-sm;
+        spacing: Design.space-xs;
+        cross-axis-alignment: center;
+        NavIcon { kind: root.icon; opacity: root.enabled ? 1 : 0.4; }
+        Label {
+            text: root.text; vertical-alignment: center; overflow: elide;
+            color: !root.enabled ? Design.disabled-ink : root.active ? Design.selected-ink : Design.ink;
+        }
+    }
+}

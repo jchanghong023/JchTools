@@ -1,0 +1,258 @@
+import { Design } from "theme.slint";
+
+component IconLayer inherits Path {
+    width: 100%; height: 100%;
+    viewbox-width: 16; viewbox-height: 16;
+}
+
+// kind 与主窗口的导航编号一致，不用于内容区的单色操作图标。
+export component NavIcon inherits Rectangle {
+    in property <int> kind: 0;
+    width: 16px; height: 16px;
+
+    // 文件夹
+    if kind == 0: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-gold-depth;
+            commands: "M.5 2a1.5 1.5 0 0 1 1.5-1.5h4l2 2h5.5A1.5 1.5 0 0 1 15 4v9.5H.5Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gold-fold;
+            commands: "M2 4.5h10v3H2z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gold;
+            commands: "M2.5 5.5H14a1.5 1.5 0 0 1 1.5 1.75l-1.25 7A1.5 1.5 0 0 1 12.75 15.5h-11a1.25 1.25 0 0 1-1.2-1.5L1.3 7a1.5 1.5 0 0 1 1.2-1.5Z";
+        }
+    }
+
+    // 关于
+    if kind == 1: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-gray;
+            commands: "M8 .5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gray-depth;
+            commands: "M1.3 11.2a7.5 7.5 0 0 0 13.8-.9C11 14.5 5.5 14.5 1.3 11.2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gray-light;
+            commands: "M8 3.5a1.1 1.1 0 1 0 0 2.2a1.1 1.1 0 1 0 0-2.2Z M7.4 7h1a.6.6 0 0 1 .6.6v3.1h.55a.65.65 0 0 1 0 1.3h-2.9a.65.65 0 0 1 0-1.3h.55V8.3h-.35A.65.65 0 0 1 6.85 7Z";
+        }
+    }
+
+    // 递归解压
+    if kind == 2: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-gold;
+            commands: "M1 4h14v10a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 14Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gold-depth;
+            commands: "M1 5h14v2H1Z M8 8l3 2.9h-1.9V13H6.9v-2.1H5Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gold-fold;
+            commands: "M2 .5h12A1.5 1.5 0 0 1 15.5 2v2.4A1.1 1.1 0 0 1 14.4 5.5H1.6A1.1 1.1 0 0 1 .5 4.4V2A1.5 1.5 0 0 1 2 .5Z";
+        }
+    }
+
+    // MD 整理 / 转 Markdown：同一文档底，按操作换前景符号。
+    if kind == 3 || kind == 4: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-blue;
+            commands: "M2 .5h8.5L15.5 5v9A1.5 1.5 0 0 1 14 15.5H2A1.5 1.5 0 0 1 .5 14V2A1.5 1.5 0 0 1 2 .5Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-blue-fold;
+            commands: "M10.5 .5l5 4.5h-3.75c-.8 0-1.25-.65-1.25-1.25Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: root.kind == 3
+                ? "M3.1 7.2h1.5l1.65 1.9 1.65-1.9h1.5v5.55H7.9V9.5l-1.65 1.75L4.6 9.5v3.25H3.1Z M10.25 8h2.65v1.3h-2.65z M10.25 11.2h2.65v1.3h-2.65z"
+                : "M7.05 6.45h1.9v3.95l1.75-1.65 1.25 1.25L8 13.75 4.05 10 5.3 8.75l1.75 1.65Z";
+        }
+    }
+
+    // Git 分支
+    if kind == 5: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-orange;
+            commands: "M6.95 .95a1.5 1.5 0 0 1 2.1 0l6 6a1.5 1.5 0 0 1 0 2.1l-6 6a1.5 1.5 0 0 1-2.1 0l-6-6a1.5 1.5 0 0 1 0-2.1Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: "M5.5 3.2a1.35 1.35 0 0 1 1.22 1.92l1.5 1.5c.25-.1.54-.1.78 0l.94-.94a1.3 1.3 0 1 1 .92.92l-.94.94a1.35 1.35 0 0 1-.58 1.67v1.45a1.35 1.35 0 1 1-1.3 0V9.2a1.35 1.35 0 0 1-.74-1.68l-1.5-1.5A1.35 1.35 0 1 1 5.5 3.2Z";
+        }
+    }
+
+    // 截图 OCR
+    if kind == 6: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-teal;
+            commands: "M2.5 .5h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-teal-depth;
+            commands: "M4 5h8v6H4Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: "M2 2h4v1.4H3.4V6H2Z M10 2h4v4h-1.4V3.4H10Z M2 10h1.4v2.6H6V14H2Z M12.6 10H14v4h-4v-1.4h2.6Z M5.1 6h5.8v1.2H5.1Z M5.1 8.8h4v1.2h-4Z";
+        }
+    }
+
+    // CodeAgent
+    if kind == 7: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-violet;
+            commands: "M2.5 .5h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-violet-fold;
+            commands: "M11.75 1.8l.65 1.75 1.75.65-1.75.65-.65 1.75-.65-1.75-1.75-.65 1.75-.65Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: "M5.55 6.1l1.1 1.1-2.3 2.3 2.3 2.3-1.1 1.1-3.4-3.4Z M10.45 6.1l3.4 3.4-3.4 3.4-1.1-1.1 2.3-2.3-2.3-2.3Z";
+        }
+    }
+
+    // 设置
+    if kind == 13: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-gray;
+            commands: "M6.45 .55h3.1l.45 1.85 1.7.96 1.95-.55 1.6 2.68-1.53 1.35v2.32l1.53 1.35-1.6 2.68-1.95-.55-1.7.96-.45 1.85h-3.1L6 13.6l-1.7-.96-1.95.55-1.6-2.68 1.53-1.35V6.84L.75 5.49l1.6-2.68 1.95.55L6 2.4Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gray-depth;
+            commands: "M8 4.15a3.85 3.85 0 1 0 0 7.7a3.85 3.85 0 1 0 0-7.7Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-gray-light;
+            commands: "M8 5.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 1 0 0-5Z";
+        }
+    }
+
+    // 定时任务
+    if kind == 14: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-blue;
+            commands: "M8 .5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-blue-fold;
+            commands: "M8 2.2a5.8 5.8 0 1 0 0 11.6a5.8 5.8 0 1 0 0-11.6Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-blue-depth;
+            commands: "M7.2 4.1a.8.8 0 0 1 1.6 0v3.45l2.28 1.5a.8.8 0 0 1-.88 1.34L7.55 8.64a.8.8 0 0 1-.35-.67Z";
+        }
+    }
+
+    // 系统压力
+    if kind == 15: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-green;
+            commands: "M2.5 .5h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-green-depth;
+            commands: "M2 8h1.5v5.5H2Z M5.5 4.5H7v9H5.5Z M9 9.5h1.5v4H9Z M12.5 6H14v7.5h-1.5Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: "M1.75 7.2h2.1L6.3 3.4a.7.7 0 0 1 1.24.14L9.7 9.15l1.55-1.95h3v1.4h-2.3l-1.92 2.42a.7.7 0 0 1-1.2-.18L6.73 5.32 4.62 8.6H1.75Z";
+        }
+    }
+
+    // 红区剪贴板
+    if kind == 16: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-red;
+            commands: "M2 .5h7.5A1.5 1.5 0 0 1 11 2v10A1.5 1.5 0 0 1 9.5 13.5H2A1.5 1.5 0 0 1 .5 12V2A1.5 1.5 0 0 1 2 .5Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-red-depth;
+            commands: "M5.5 3.65h5.25L15.5 8v6A1.5 1.5 0 0 1 14 15.5H5.5A1.5 1.5 0 0 1 4 14V5.15a1.5 1.5 0 0 1 1.5-1.5Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-red-paper;
+            commands: "M6.2 4.75h4.2l4 3.55v5.25a.85.85 0 0 1-.85.85H6.2a.85.85 0 0 1-.85-.85V5.6a.85.85 0 0 1 .85-.85Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-red;
+            commands: "M10.4 4.75l4 3.55h-3.15a.85.85 0 0 1-.85-.85Z M7.1 9.6h5.7v1.1H7.1Z M7.1 11.8h4.15v1.1H7.1Z";
+        }
+    }
+
+    // WeLink 接入
+    if kind == 17: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-blue;
+            commands: "M1.84 8.45l2.55-2.55a3.75 3.75 0 0 1 5.3 0l.62.62-1.55 1.56-.63-.63a1.55 1.55 0 0 0-2.18 0L3.4 10a1.55 1.55 0 0 0 2.19 2.2l1.22-1.23 1.55 1.55-1.22 1.23a3.75 3.75 0 0 1-5.3-5.3Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-teal;
+            commands: "M14.16 7.55l-2.55 2.55a3.75 3.75 0 0 1-5.3 0l-.62-.62 1.55-1.56.63.63a1.55 1.55 0 0 0 2.18 0L12.6 6a1.55 1.55 0 0 0-2.19-2.2L9.19 5.03 7.64 3.48l1.22-1.23a3.75 3.75 0 0 1 5.3 5.3Z M3.5 1.1l.7 1.45 1.46.7-1.46.7-.7 1.45-.7-1.45-1.45-.7 1.45-.7Z M12.7 11.8l.6 1.3 1.3.6-1.3.6-.6 1.3-.6-1.3-1.3-.6 1.3-.6Z";
+        }
+    }
+
+    // 代理管理
+    if kind == 18: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-blue;
+            commands: "M2.5 .5h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-green;
+            commands: "M.5 8h15v5.5a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: "M2.65 4.5h7.15V2.75l3.5 2.55-3.5 2.55V6.1H2.65Z M13.35 11.5H6.2v1.75L2.7 10.7l3.5-2.55V9.9h7.15Z";
+        }
+    }
+
+    // 会议日历
+    if kind == 21: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-violet;
+            commands: "M2.5 2h11a2 2 0 0 1 2 2v9.5a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-blue;
+            commands: "M.5 6h15v7.5a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-violet-fold;
+            commands: "M3.45 1.4a.9.9 0 0 1 1.8 0v2.1a.9.9 0 0 1-1.8 0Z M10.75 1.4a.9.9 0 0 1 1.8 0v2.1a.9.9 0 0 1-1.8 0Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: "M4.35 8.15h4.6a1.1 1.1 0 0 1 1.1 1.1v.4l2.1-1.25v4.35l-2.1-1.25v.4a1.1 1.1 0 0 1-1.1 1.1h-4.6a1.1 1.1 0 0 1-1.1-1.1V9.25a1.1 1.1 0 0 1 1.1-1.1Z";
+        }
+    }
+
+    // 跨机剪贴板
+    if kind == 24: Rectangle {
+        IconLayer {
+            fill: Design.nav-icon-blue;
+            commands: "M2.5 2h11a2 2 0 0 1 2 2v9.5a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-blue-depth;
+            commands: "M2.5 5h11v8.5h-11Z M4 1.65h8v3.4H4Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-blue-fold;
+            commands: "M5 .5h6a1 1 0 0 1 1 1v2.6H4V1.5a1 1 0 0 1 1-1Z";
+        }
+        IconLayer {
+            fill: Design.nav-icon-highlight;
+            commands: "M3.85 8.55h5.7V6.7L12.2 9.35l-2.65 2.65v-1.85h-5.7Z";
+        }
+    }
+}

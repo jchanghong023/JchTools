@@ -16,10 +16,14 @@ use slint::{fontique_012::fontique, ComponentHandle};
     unreachable_pub,
     single_use_lifetimes
 )]
+#[cfg(not(feature = "live"))]
 mod generated_ui {
     slint::include_modules!();
 }
+#[cfg(not(feature = "live"))]
 pub use generated_ui::*;
+#[cfg(feature = "live")]
+pub use jchtools_ui::{ProgressWindow, ResultWindow, SettingsWindow, SnapTheme};
 
 /// 结果窗句柄：持有 Slint 组件，Drop 时自动释放（清文本即清引用）。
 pub struct ResultWindowHandle {

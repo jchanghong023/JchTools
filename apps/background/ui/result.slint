@@ -1,7 +1,7 @@
 // 独立截图服务的进度、设置与结果窗口；结果正文只保存在内存和用户剪贴板。
-import { TextEdit, Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { Palette, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import { Design } from "../../../ui/theme.slint";
-import { AppButton, CardContent, Check, Surface } from "../../../ui/widgets.slint";
+import { Tone, PanelStyle, Panel, StyledWindow, OcrEditor, TextRole, Label, Muted, AppButton, CardContent, Check, Surface } from "../../../ui/widgets.slint";
 
 export global SnapTheme {
     public function apply-dark(enabled: bool) {
@@ -10,34 +10,15 @@ export global SnapTheme {
     }
 }
 
-component SnapWindow inherits Window {
+component SnapWindow inherits StyledWindow {
     init => { Design.dark = Palette.color-scheme == ColorScheme.dark; }
     icon: @image-url("../../../resources/app-icon.png");
-    background: Design.canvas;
-    default-font-family: Design.ui-font;
-    default-font-size: Design.body-size;
+    canvas-window: true;
 }
 
-component SnapHeading inherits Text {
-    color: Design.text;
-    font-size: Design.title-size;
-    font-weight: 600;
-}
-
-component SnapSection inherits Text {
-    color: Design.text;
-    font-size: Design.section-size;
-    font-weight: 600;
-}
-
-component SnapNote inherits Text {
-    color: Design.text-muted;
-    font-size: Design.subtitle-size;
-}
-
-component SnapDivider inherits Rectangle {
+component SnapDivider inherits Panel {
     height: 1px;
-    background: Design.line;
+    appearance: PanelStyle.divider;
 }
 
 component SnapButton inherits AppButton {
@@ -64,7 +45,7 @@ export component ResultWindow inherits SnapWindow {
             height: 36px;
             spacing: 8px;
             cross-axis-alignment: center;
-            SnapHeading {
+            Label { typography: TextRole.title;
                 text: "截图 OCR 结果";
                 min-width: 0px;
                 horizontal-stretch: 1;
@@ -86,25 +67,23 @@ export component ResultWindow inherits SnapWindow {
             FocusScope {
                 KeyBinding { keys: @keys(Control + C); activated => { editor.copy(); } }
                 KeyBinding { keys: @keys(Control + A); activated => { editor.select-all(); } }
-                editor := TextEdit {
+                editor := OcrEditor {
                     width: 100%;
                     height: 100%;
                     text: root.ocr-text;
                     read-only: true;
                     wrap: TextWrap.no-wrap;
-                    font-family: "Noto Sans Mono CJK SC";
-                    font-size: 16px;
                 }
             }
         }
 
         SnapDivider { }
-        if root.hint != "" : SnapNote {
+        if root.hint != "" : Muted {
             text: root.hint;
-            color: root.hint-error ? Design.danger-ink : Design.accent-ink;
+            tone: root.hint-error ? Tone.error : Tone.link;
             wrap: word-wrap;
         }
-        SnapNote {
+        Muted { wrap: no-wrap;
             text: "Ctrl+A 全选 · Ctrl+C/右键复制所选 · 复制全部后关闭";
             overflow: elide;
         }
@@ -137,10 +116,10 @@ export component ProgressWindow inherits SnapWindow {
                     padding-left: 12px;
                     padding-right: 12px;
                     spacing: 4px;
-                    SnapHeading { text: "截图 OCR"; }
-                    Text {
+                    Label { typography: TextRole.title; text: "截图 OCR"; }
+                    Label {
                         text: root.cancelling ? "正在取消…" : root.stage;
-                        color: Design.text-muted;
+                        tone: Tone.secondary;
                         overflow: elide;
                     }
                     ProgressIndicator { indeterminate: true; height: 3px; }
@@ -274,8 +253,8 @@ export component SettingsWindow inherits SnapWindow {
         spacing: 8px;
         VerticalLayout {
             spacing: 4px;
-            SnapHeading { text: "截图 OCR 设置"; }
-            SnapNote { text: "关闭主界面后，截图服务仍驻留托盘。"; }
+            Label { typography: TextRole.title; text: "截图 OCR 设置"; }
+            Muted { wrap: no-wrap; text: "关闭主界面后，截图服务仍驻留托盘。"; }
         }
 
         Surface {
@@ -286,8 +265,8 @@ export component SettingsWindow inherits SnapWindow {
                     cross-axis-alignment: center;
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        SnapSection { text: "当前热键"; }
-                        SnapNote { text: root.hotkey-label; }
+                        Label { typography: TextRole.section; text: "当前热键"; }
+                        Muted { wrap: no-wrap; text: root.hotkey-label; }
                     }
                     SnapButton {
                         text: root.recording ? "请按下新热键（Esc 取消）"
@@ -301,8 +280,8 @@ export component SettingsWindow inherits SnapWindow {
                     cross-axis-alignment: center;
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        SnapSection { text: "开机启动"; }
-                        SnapNote { text: "移动或删除程序前，请先关闭开机启动。"; }
+                        Label { typography: TextRole.section; text: "开机启动"; }
+                        Muted { wrap: no-wrap; text: "移动或删除程序前，请先关闭开机启动。"; }
                     }
                     Check {
                         text: "登录后自动启动截图服务";
@@ -315,10 +294,10 @@ export component SettingsWindow inherits SnapWindow {
                     cross-axis-alignment: center;
                     VerticalLayout {
                         horizontal-stretch: 1;
-                        SnapSection { text: "模型状态"; }
-                        SnapNote {
+                        Label { typography: TextRole.section; text: "模型状态"; }
+                        Muted { wrap: no-wrap;
                             text: root.model-status;
-                            color: root.model-failed ? Design.danger-ink : Design.text-muted;
+                            tone: root.model-failed ? Tone.error : Tone.secondary;
                             overflow: elide;
                         }
                     }
@@ -339,9 +318,9 @@ export component SettingsWindow inherits SnapWindow {
                 if root.status-message != "" : SnapDivider {}
                 if root.status-message != "" : HorizontalLayout {
                     spacing: 8px;
-                    SnapNote {
+                    Muted { wrap: no-wrap;
                         text: root.status-message;
-                        color: root.status-error ? Design.danger-ink : Design.accent-ink;
+                        tone: root.status-error ? Tone.error : Tone.link;
                         overflow: elide;
                         min-width: 0px;
                         vertical-alignment: center;
@@ -355,11 +334,11 @@ export component SettingsWindow inherits SnapWindow {
                 if root.status-message != "" && root.status-detail-open : status-details := ScrollView {
                     height: 80px;
                     content-width: status-details.visible-width;
-                    SnapNote {
+                    Muted {
                         x: 0px; y: 0px; width: status-details.visible-width;
                         height: self.preferred-height;
                         text: root.status-message;
-                        color: root.status-error ? Design.danger-ink : Design.accent-ink;
+                        tone: root.status-error ? Tone.error : Tone.link;
                         wrap: word-wrap;
                     }
                 }
@@ -370,11 +349,10 @@ export component SettingsWindow inherits SnapWindow {
         if root.exit-waiting : Surface {
             vertical-stretch: 0;
             CardContent { spacing: Design.space-xs;
-                Text {
+                Label {
                     text: root.force-exit-available ? "截图推理仍未结束，可强制退出截图推理。"
                          : root.exit-busy ? "正在等待秒启工具箱的窗口和后台任务安全结束。"
                                           : "退出未完成，请查看详情并重试。";
-                    color: Design.text;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {

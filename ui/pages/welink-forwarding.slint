@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Dot, Label, Muted, Surface } from "../widgets.slint";
+import { Tone, PanelStyle, TextRole, AppButton, CardContent, Dot, Label, Muted, Surface } from "../widgets.slint";
 
 export struct WeLinkKeyView { known: bool, configured: bool, error: string }
 export struct WeLinkForwardingView {
@@ -23,7 +23,7 @@ component StatusRow inherits HorizontalLayout {
     in property <string> empty: "无";
     spacing: Design.space-md;
     vertical-stretch: 0;
-    Label { text: root.caption; width: 5 * Design.body-size; color: Design.text-muted; }
+    Label { text: root.caption; width: 5 * self.font-size; tone: Tone.secondary; }
     Label { text: root.value == "" ? root.empty : root.value; horizontal-stretch: 1; min-width: 0px; wrap: char-wrap; }
 }
 
@@ -50,17 +50,17 @@ export component WeLinkForwardingPage inherits Rectangle {
 
             HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
                 Dot {
-                    tone: root.operation != "" ? Design.warning
-                        : root.view.error != "" || root.operation-error != "" ? Design.danger
-                        : root.view.running ? Design.success
-                        : root.view.key-locked ? Design.warning : Design.muted-2;
+                    tone: root.operation != "" ? Tone.caution
+                        : root.view.error != "" || root.operation-error != "" ? Tone.failure
+                        : root.view.running ? Tone.success
+                        : root.view.key-locked ? Tone.caution : Tone.quiet;
                 }
                 welink-status := Label {
                     text: root.operation != "" ? root.operation
                         : root.view.startable && !root.view.key-locked && root.db-key.known && !root.db-key.configured ? "未配置 DB Key"
                         : root.view.status == "" ? "正在查询实际运行状态…" : root.view.status;
                     min-width: 0px; horizontal-stretch: 1;
-                    overflow: elide; font-size: Design.section-size; font-weight: 600;
+                    overflow: elide; typography: TextRole.section;
                 }
                 welink-start := AppButton {
                     text: "启动转发"; primary: true;
@@ -80,8 +80,8 @@ export component WeLinkForwardingPage inherits Rectangle {
                     text: root.db-key.error != "" ? "无法读取 DB Key 配置状态，请前往设置。"
                         : !root.db-key.known ? "正在读取 DB Key 配置状态…"
                         : root.db-key.configured ? "DB Key 已保存。" : "尚未配置 DB Key，请在设置中保存后再启动。";
-                    color: root.db-key.error != "" ? Design.danger-ink
-                        : root.db-key.known && !root.db-key.configured ? Design.warning-ink : Design.text-muted;
+                    tone: root.db-key.error != "" ? Tone.error
+                        : root.db-key.known && !root.db-key.configured ? Tone.warning : Tone.secondary;
                     min-width: 0px; horizontal-stretch: 1;
                 }
                 AppButton {
@@ -103,22 +103,21 @@ export component WeLinkForwardingPage inherits Rectangle {
 
                 if root.operation-error != "" || root.view.error != "": Surface {
                     vertical-stretch: 0;
-                    background: Design.danger-bg;
-                    border-color: Design.danger-line;
+                    appearance: PanelStyle.error;
                     CardContent {
-                        Label { text: "错误详情"; color: Design.danger-ink; font-weight: 600; }
+                        Label { text: "错误详情"; tone: Tone.error; emphasized: true; }
                         if root.operation-error != "": Label {
-                            text: root.operation-error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                            text: root.operation-error; tone: Tone.error; min-width: 0px; wrap: char-wrap;
                         }
                         if root.view.error != "" && root.view.error != root.operation-error: Label {
-                            text: root.view.error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                            text: root.view.error; tone: Tone.error; min-width: 0px; wrap: char-wrap;
                         }
                     }
                 }
                 Surface {
                     vertical-stretch: 0;
                     CardContent {
-                        Label { text: "运行详情"; font-size: Design.section-size; font-weight: 600; }
+                        Label { text: "运行详情"; typography: TextRole.section; }
                         StatusRow { caption: "匹配群名"; value: root.view.group-name; }
                         StatusRow { caption: "待发消息"; value: root.view.pending-count; empty: "不可用"; }
                         StatusRow { caption: "后台 PID"; value: root.view.pid; empty: "不可用"; }
@@ -129,7 +128,7 @@ export component WeLinkForwardingPage inherits Rectangle {
                 Surface {
                     vertical-stretch: 0;
                     CardContent {
-                        Label { text: "转发说明"; font-size: Design.section-size; font-weight: 600; }
+                        Label { text: "转发说明"; typography: TextRole.section; }
                         Label {
                             text: "启动后转发 redomp 群所有成员的新增消息和可用附件。关闭窗口不停止转发；后台重启后需手动启动。";
                             wrap: word-wrap;

@@ -1,37 +1,72 @@
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "live", feature = "live-background"))]
+mod dev_bindings;
+
 fn main() {
-    let manifest_dir = std::path::PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR")
-            .unwrap_or_else(|error| panic!("cargo 构建环境缺少 CARGO_MANIFEST_DIR：{error}")),
-    );
-    let repository = manifest_dir
-        .ancestors()
-        .find(|path| {
-            path.join("ui/app.slint").is_file() && path.join("resources/app-icon.png").is_file()
-        })
-        .unwrap_or_else(|| panic!("Slint UI 编译需要仓库根目录"));
-    let source = repository.join("ui/app.slint");
-    // UI 源已拆分为 ui/ 下 theme/model/widgets/pages 多个 .slint 文件；
-    // 对整个 ui/ 目录声明变化监听，任一文件改动都重新编译。
-    println!("cargo:rerun-if-changed={}", repository.join("ui").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        repository.join("resources/app-icon.png").display()
-    );
-    let mut config = slint_build::CompilerConfiguration::new()
-        .with_style("fluent".into())
-        .with_edition((1, 19));
-    if cfg!(feature = "mcp-debug-info") {
-        // MCP 调试构建注入元素级调试信息：运行期元素树查询与交互依赖这些数据。
-        config = config.with_debug_info(true);
-    }
-    if let Err(error) = slint_build::compile_with_config(source, config) {
-        panic!("Slint UI 编译失败：{error}");
+    println!("cargo:rerun-if-changed=build.rs");
+    #[cfg(any(feature = "gui", feature = "live-background"))]
+    {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("界面包必须位于仓库的 crates/ui 下");
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join("resources/app-icon.png").display()
+        );
+        #[cfg(any(feature = "live", feature = "live-background"))]
+        embed(root);
+        #[cfg(all(feature = "gui", not(feature = "live")))]
+        {
+            let config = slint_build::CompilerConfiguration::new()
+                .with_style("fluent".into())
+                .with_edition((1, 19))
+                .with_debug_info(cfg!(feature = "mcp-debug-info"));
+            slint_build::compile_with_config(root.join("ui/app.slint"), config)
+                .unwrap_or_else(|error| panic!("Slint UI 编译失败：{error}"));
+        }
     }
 }
 
-#[cfg(not(feature = "gui"))]
-fn main() {
-    // Opting out of GUI must not run code generation or require Slint dependencies.
-    println!("cargo:rerun-if-changed=build.rs");
+#[cfg(any(feature = "live", feature = "live-background"))]
+fn embed(root: &std::path::Path) {
+    use std::{fmt::Write, fs, path::PathBuf};
+    println!("cargo:rerun-if-changed=dev_bindings.rs");
+    println!("cargo:rustc-env=JCH_LIVE_ROOT={}", root.display());
+    let mut files = Vec::new();
+    let mut code = String::new();
+    if cfg!(feature = "live") {
+        code.push_str(&dev_bindings::generate(&root.join("ui")));
+        for dir in ["ui", "ui/pages"] {
+            for entry in fs::read_dir(root.join(dir)).expect("读取界面目录") {
+                let path = entry.expect("读取界面文件").path();
+                if path.extension().is_some_and(|ext| ext == "slint") {
+                    files.push(path);
+                }
+            }
+        }
+    } else {
+        files
+            .extend(["ui/theme.slint", "ui/widgets.slint", "ui/model.slint"].map(|p| root.join(p)));
+    }
+    if cfg!(feature = "live-background") {
+        let path = root.join("apps/background/ui/result.slint");
+        code.push_str(&dev_bindings::generate_background(&path));
+        files.push(path);
+    }
+    files.sort();
+    code.push_str(
+        "fn embedded_source(relative: &str) -> Option<&'static str> { match relative {\n",
+    );
+    for file in files {
+        println!("cargo:rerun-if-changed={}", file.display());
+        let relative = file
+            .strip_prefix(root)
+            .expect("界面文件不在仓库内")
+            .to_string_lossy()
+            .replace('\\', "/");
+        writeln!(code, "{relative:?} => Some(include_str!({file:?})),").expect("生成内嵌资源表");
+    }
+    code.push_str("_ => None, } }\n");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("构建输出目录"));
+    fs::write(out.join("bindings.rs"), code).expect("写入界面绑定");
 }

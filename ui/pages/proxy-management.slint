@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, CardContent, Dot, AppButton, Field, Ico } from "../widgets.slint";
+import { Tone, PanelStyle, FloatingPanel, TextRole, Label, Muted, Surface, CardContent, Dot, AppButton, Field, Ico } from "../widgets.slint";
 
 component ProxyValue inherits Label {
     min-width: 0px;
@@ -20,10 +20,10 @@ component EnvironmentRow inherits HorizontalLayout {
     cross-axis-alignment: start;
     vertical-stretch: 0;
 
-    Label { text: root.name; width: 96px; font-weight: 600; }
+    Label { text: root.name; width: 96px; emphasized: true; }
     ProxyValue { text: root.value; }
     Muted { text: root.source; width: 48px; wrap: char-wrap; }
-    Label { text: root.status; width: 96px; wrap: char-wrap; color: root.bad ? Design.danger-ink : Design.text-muted; }
+    Label { text: root.status; width: 96px; wrap: char-wrap; tone: root.bad ? Tone.error : Tone.secondary; }
 }
 
 component LatencyRow inherits HorizontalLayout {
@@ -31,15 +31,15 @@ component LatencyRow inherits HorizontalLayout {
     in property <string> system;
     in property <string> cli;
     in property <bool> heading;
-    private property <brush> ink: root.heading ? Design.text-muted : Design.text;
+    private property <Tone> content-tone: root.heading ? Tone.secondary : Tone.normal;
 
     spacing: Design.space-md;
     cross-axis-alignment: start;
     vertical-stretch: 0;
 
-    Label { text: root.site; width: 80px; font-weight: 600; color: root.ink; }
-    ProxyValue { text: root.system; font-weight: root.heading ? 600 : 400; color: root.ink; }
-    ProxyValue { text: root.cli; font-weight: root.heading ? 600 : 400; color: root.ink; }
+    Label { text: root.site; width: 80px; emphasized: true; tone: root.content-tone; }
+    ProxyValue { text: root.system; emphasized: root.heading; tone: root.content-tone; }
+    ProxyValue { text: root.cli; emphasized: root.heading; tone: root.content-tone; }
 }
 
 export component ProxyManagementPage inherits ScrollView {
@@ -116,16 +116,15 @@ export component ProxyManagementPage inherits ScrollView {
 
         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
             Dot {
-                tone: root.proxy-pending ? Design.warning
-                    : root.proxy-error != "" ? Design.danger
-                    : !root.proxy-sync-available ? Design.muted-2
-                    : root.proxy-has-issues ? Design.warning
-                    : Design.success;
+                tone: root.proxy-pending ? Tone.caution
+                    : root.proxy-error != "" ? Tone.failure
+                    : !root.proxy-sync-available ? Tone.quiet
+                    : root.proxy-has-issues ? Tone.caution
+                    : Tone.success;
             }
             ProxyValue {
                 text: (root.proxy-pending ? "正在读取… · " : "") + root.proxy-conclusion;
-                font-size: Design.section-size;
-                font-weight: 600;
+                typography: TextRole.section;
             }
             AppButton {
                 text: "刷新";
@@ -136,25 +135,25 @@ export component ProxyManagementPage inherits ScrollView {
         Surface {
             vertical-stretch: 0;
             CardContent {
-                Label { text: "系统代理（Windows 当前用户手动代理）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                Label { text: "系统代理（Windows 当前用户手动代理）"; typography: TextRole.section; vertical-stretch: 0; }
                 HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
-                    Label { text: "状态"; width: 88px; font-weight: 600; }
+                    Label { text: "状态"; width: 88px; emphasized: true; }
                     ProxyValue { text: root.proxy-system-state; }
                 }
                 HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
-                    Label { text: "http"; width: 88px; font-weight: 600; }
+                    Label { text: "http"; width: 88px; emphasized: true; }
                     ProxyValue { text: root.proxy-system-http; }
                 }
                 HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
-                    Label { text: "https"; width: 88px; font-weight: 600; }
+                    Label { text: "https"; width: 88px; emphasized: true; }
                     ProxyValue { text: root.proxy-system-https; }
                 }
                 HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
-                    Label { text: "socks"; width: 88px; font-weight: 600; }
+                    Label { text: "socks"; width: 88px; emphasized: true; }
                     ProxyValue { text: root.proxy-system-socks; }
                 }
                 HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: start; vertical-stretch: 0;
-                    Label { text: "例外列表"; width: 88px; font-weight: 600; }
+                    Label { text: "例外列表"; width: 88px; emphasized: true; }
                     ProxyValue { text: root.proxy-system-bypass; }
                 }
             }
@@ -162,7 +161,7 @@ export component ProxyManagementPage inherits ScrollView {
         Surface {
             vertical-stretch: 0;
             CardContent {
-                Label { text: "代理环境变量（持久生效值）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                Label { text: "代理环境变量（持久生效值）"; typography: TextRole.section; vertical-stretch: 0; }
                 EnvironmentRow {
                     name: "http_proxy"; value: root.proxy-env-http-value; source: root.proxy-env-http-source;
                     status: root.proxy-env-http-status; bad: root.proxy-env-http-bad;
@@ -192,8 +191,8 @@ export component ProxyManagementPage inherits ScrollView {
                     }
                 }
                 if root.error-env: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
-                    Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
-                    Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                    Ico { kind: 22; tone: Tone.failure; width: 16px; height: 16px; }
+                    Label { text: root.proxy-error; tone: Tone.error; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                 }
                 Muted { text: "只写用户级环境变量；新开的终端才会生效，已打开的窗口不变。"; vertical-stretch: 0; }
             }
@@ -201,9 +200,9 @@ export component ProxyManagementPage inherits ScrollView {
         Surface {
             vertical-stretch: 0;
             CardContent {
-                Label { text: "Git 全局代理"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                Label { text: "Git 全局代理"; typography: TextRole.section; vertical-stretch: 0; }
                 HorizontalLayout { spacing: Design.space-md; cross-axis-alignment: center; vertical-stretch: 0;
-                    Label { text: "代理地址"; width: 88px; font-weight: 600; }
+                    Label { text: "代理地址"; width: 88px; emphasized: true; }
                     Field {
                         text <=> root.proxy-git-http-input;
                         placeholder-text: "HTTP 和 HTTPS 共用；留空清除全局配置";
@@ -213,8 +212,8 @@ export component ProxyManagementPage inherits ScrollView {
                     }
                 }
                 if root.error-git: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
-                    Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
-                    Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                    Ico { kind: 22; tone: Tone.failure; width: 16px; height: 16px; }
+                    Label { text: root.proxy-error; tone: Tone.error; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                 }
                 Muted { text: "全局生效值：" + root.proxy-git-http-effective; wrap: char-wrap; vertical-stretch: 0; }
                 HorizontalLayout { spacing: Design.space-sm; alignment: start; vertical-stretch: 0;
@@ -239,7 +238,7 @@ export component ProxyManagementPage inherits ScrollView {
         Surface {
             vertical-stretch: 0;
             CardContent {
-                Label { text: "仓库诊断（可选）"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                Label { text: "仓库诊断（可选）"; typography: TextRole.section; vertical-stretch: 0; }
                 HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
                     Field {
                         text <=> root.proxy-repo-path;
@@ -255,8 +254,8 @@ export component ProxyManagementPage inherits ScrollView {
                     }
                 }
                 if root.error-repo: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
-                    Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
-                    Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                    Ico { kind: 22; tone: Tone.failure; width: 16px; height: 16px; }
+                    Label { text: root.proxy-error; tone: Tone.error; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                 }
                 if root.proxy-repo-result != "": Label {
                     text: root.proxy-repo-result;
@@ -271,8 +270,7 @@ export component ProxyManagementPage inherits ScrollView {
                 HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
                     Label {
                         text: "联网延迟测试";
-                        font-size: Design.section-size;
-                        font-weight: 600;
+                        typography: TextRole.section;
                         horizontal-stretch: 1;
                     }
                     AppButton {
@@ -296,18 +294,12 @@ export component ProxyManagementPage inherits ScrollView {
         }
         Muted { text: "按 curl/Git 的小写环境变量口径检查；只看 http/https 代理，PAC/WPAD 不支持。"; vertical-stretch: 0; }
     }
-    if root.error-other: error-banner := Rectangle {
+    if root.error-other: error-banner := FloatingPanel {
         x: (root.page-width - self.width) / 2;
         y: Design.space-xs - root.content-y;
         width: min(root.page-width, 900px);
         height: error-banner-row.preferred-height + 2 * Design.space-sm;
-        background: Design.danger-bg;
-        border-radius: Design.control-radius;
-        border-width: 1px;
-        border-color: Design.danger-line;
-        drop-shadow-color: Design.shadow-pop;
-        drop-shadow-blur: 12px;
-        drop-shadow-offset-y: 2px;
+        appearance: PanelStyle.error;
         error-banner-row := HorizontalLayout {
             x: Design.space-sm;
             y: Design.space-sm;
@@ -315,22 +307,16 @@ export component ProxyManagementPage inherits ScrollView {
             height: self.preferred-height;
             spacing: Design.space-sm;
             cross-axis-alignment: start;
-            Ico { kind: 22; tint: Design.danger; width: 16px; height: 16px; }
-            Label { text: root.proxy-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+            Ico { kind: 22; tone: Tone.failure; width: 16px; height: 16px; }
+            Label { text: root.proxy-error; tone: Tone.error; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
         }
     }
-    if root.proxy-sync-confirm-text != "": confirm-panel := Rectangle {
+    if root.proxy-sync-confirm-text != "": confirm-panel := FloatingPanel {
         x: (root.page-width - self.width) / 2;
         y: root.visible-height - self.height - Design.space-md - root.content-y;
         width: min(root.page-width, 900px);
         height: confirm-body.preferred-height + 2 * Design.space-md;
-        background: Design.info-bg;
-        border-radius: Design.panel-radius;
-        border-width: 1px;
-        border-color: Design.info-line;
-        drop-shadow-color: Design.shadow-pop;
-        drop-shadow-blur: 12px;
-        drop-shadow-offset-y: 4px;
+        appearance: PanelStyle.info;
 
         confirm-body := VerticalLayout {
             x: Design.space-md;
@@ -339,8 +325,8 @@ export component ProxyManagementPage inherits ScrollView {
             height: self.preferred-height;
             spacing: Design.space-sm;
             HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
-                Ico { kind: 1; tint: Design.accent; width: 16px; height: 16px; }
-                Label { text: "同步确认"; font-weight: 600; }
+                Ico { kind: 1; tone: Tone.accent; width: 16px; height: 16px; }
+                Label { text: "同步确认"; emphasized: true; }
             }
             sync-detail := ScrollView {
                 height: min(120px, sync-text.preferred-height);

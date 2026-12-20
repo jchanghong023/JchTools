@@ -1,6 +1,6 @@
 // 转 Markdown 页（screen 5）：路径、转换选项、组件状态与日志。
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, CardContent, Dot, ProgressBar, AppButton, Check, Field, LogCard } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, Label, Muted, Surface, CardContent, Dot, ProgressBar, AppButton, Check, Field, LogCard } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export component ConvertPage inherits VerticalLayout {
@@ -45,11 +45,11 @@ export component ConvertPage inherits VerticalLayout {
     private property <bool> has-types: root.convert-pdf || root.convert-office || root.convert-images
         || root.convert-media || root.convert-other;
     // 顶部与底部共用同一状态色调，避免运行中/失败/准备中互相矛盾。
-    private property <brush> status-tone: root.failed ? Design.danger
-        : root.convert-initializing ? Design.warning
-        : root.busy || root.convert-preparing || root.checking ? Design.accent
+    private property <Tone> status-tone: root.failed ? Tone.failure
+        : root.convert-initializing ? Tone.caution
+        : root.busy || root.convert-preparing || root.checking ? Tone.accent
         : root.convert-ready && (root.convert-status == "已安装组件就绪，可离线使用" || root.convert-status == "转换完成")
-            ? Design.success : Design.muted-2;
+            ? Tone.success : Tone.quiet;
     // 准备与组件检查阶段底栏显示当前阶段，不沿用任务尚未开始的旧指标。
     private property <string> bottom-status: root.convert-preparing || root.checking
         || root.convert-status == "开始前检查失败，请修正后重试" ? root.convert-status : root.convert-metrics;
@@ -79,7 +79,7 @@ export component ConvertPage inherits VerticalLayout {
                     VerticalLayout {
                         spacing: Design.space-xs;
                         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                            Label { width: root.form-label-width; text: "输入目录"; font-weight: 600; }
+                            Label { width: root.form-label-width; text: "输入目录"; emphasized: true; }
                             Field { text <=> root.convert-input-dir; placeholder-text: "选择或输入待转换的目录"; icon: 0;
                                 enabled: root.confirm-kind == 0 && root.editable; min-width: 0px; horizontal-stretch: 1; }
                             AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-input(); } }
@@ -91,7 +91,7 @@ export component ConvertPage inherits VerticalLayout {
                     VerticalLayout {
                         spacing: Design.space-xs;
                         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                            Label { width: root.form-label-width; text: "输出目录"; font-weight: 600; }
+                            Label { width: root.form-label-width; text: "输出目录"; emphasized: true; }
                             Field { text <=> root.convert-output-dir; placeholder-text: "选择转换结果的保存目录"; icon: 0;
                                 enabled: root.confirm-kind == 0 && root.editable; min-width: 0px; horizontal-stretch: 1; }
                             AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-output(); } }
@@ -106,23 +106,23 @@ export component ConvertPage inherits VerticalLayout {
                         }
                     }
 
-                    Rectangle { height: 1px; background: Design.line-soft; }
+                    Divider { }
                     HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                        Label { width: root.form-label-width; text: "转换类型"; font-weight: 600; }
+                        Label { width: root.form-label-width; text: "转换类型"; emphasized: true; }
                         Check { text: "PDF"; checked <=> root.convert-pdf; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "Office"; checked <=> root.convert-office; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "图片"; checked <=> root.convert-images; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "MP4/M4A"; checked <=> root.convert-media; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Check { text: "其他"; checked <=> root.convert-other; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
                         Rectangle { horizontal-stretch: 1; }
-                        Label { text: "单文件超时"; font-weight: 600; }
+                        Label { text: "单文件超时"; emphasized: true; }
                         Field { text <=> root.convert-timeout-secs; width: 80px; right-align: true;
                             enabled: root.confirm-kind == 0 && root.editable; edited(value) => { root.convert-timeout-edited(); } }
-                        Label { text: "秒"; color: Design.text-muted; }
+                        Label { text: "秒"; tone: Tone.secondary; }
                     }
                     if root.convert-timeout-error != "": HorizontalLayout {
                         padding-left: root.form-indent;
-                        Label { text: root.convert-timeout-error; color: Design.danger-ink; wrap: char-wrap; horizontal-stretch: 1; }
+                        Label { text: root.convert-timeout-error; tone: Tone.error; wrap: char-wrap; horizontal-stretch: 1; }
                     }
                 }
             }
@@ -130,7 +130,7 @@ export component ConvertPage inherits VerticalLayout {
             VerticalLayout { padding-left: Design.space-md; padding-right: Design.space-md; spacing: Design.space-xs; vertical-stretch: 0;
                 HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
                     Dot { tone: root.status-tone; }
-                    Label { text: root.convert-status; min-width: 0px; overflow: elide; horizontal-stretch: 1; font-weight: 600; }
+                    Label { text: root.convert-status; min-width: 0px; overflow: elide; horizontal-stretch: 1; emphasized: true; }
                     if root.convert-initializing: AppButton { text: "取消音频下载"; small: true;
                         enabled: root.confirm-kind == 0; clicked => { root.settings-action("cancel"); } }
                     if root.convert-detail-text != "": AppButton { text: root.convert-detail-open ? "收起详情" : "查看详情"; small: true;
@@ -143,7 +143,7 @@ export component ConvertPage inherits VerticalLayout {
                     convert-detail-text := Label {
                         x: 0px; y: 0px; width: convert-detail-scroll.visible-width;
                         height: self.preferred-height;
-                        text: root.convert-detail-text; wrap: char-wrap; color: Design.danger-ink;
+                        text: root.convert-detail-text; wrap: char-wrap; tone: Tone.error;
                     }
                 }
                 Muted { text: "截图与文档组件随包提供；音频资产在设置中按需下载，故障原因见详情。"; }
@@ -158,11 +158,11 @@ export component ConvertPage inherits VerticalLayout {
     }
 
     VerticalLayout { spacing: 4px; vertical-stretch: 0;
-        Rectangle { height: 1px; background: Design.line; }
+        Panel { height: 1px; appearance: PanelStyle.divider; }
         HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
             Dot { tone: root.status-tone; }
             VerticalLayout { horizontal-stretch: 1; min-width: 0px;
-                Label { text: root.bottom-status; overflow: elide; font-weight: 600; }
+                Label { text: root.bottom-status; overflow: elide; emphasized: true; }
                 if root.busy: Muted { text: root.convert-progress-note; wrap: no-wrap; overflow: elide; }
             }
             if root.busy || root.convert-preparing: AppButton { text: root.convert-preparing ? "取消检查" : "停止任务";

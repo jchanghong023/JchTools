@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, Dot, AppButton } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, TextRole, Label, Muted, Surface, Dot, AppButton } from "../widgets.slint";
 
 component PressureDetailRow inherits HorizontalLayout {
     in property <string> title;
@@ -14,8 +14,7 @@ component PressureDetailRow inherits HorizontalLayout {
     Label {
         text: root.title;
         width: 80px;
-        font-size: Design.section-size;
-        font-weight: 600;
+        typography: TextRole.section;
     }
     @children
 }
@@ -41,16 +40,15 @@ export component SystemPressurePage inherits Rectangle {
             cross-axis-alignment: center;
             vertical-stretch: 0;
             Dot {
-                tone: root.system-pressure-pending ? Design.warning
-                    : root.system-pressure-error != "" ? Design.danger
-                    : root.system-pressure-running ? Design.success : Design.muted-2;
+                tone: root.system-pressure-pending ? Tone.caution
+                    : root.system-pressure-error != "" ? Tone.failure
+                    : root.system-pressure-running ? Tone.success : Tone.quiet;
             }
             system-pressure-status-label := Label {
                 text: (root.system-pressure-pending ? "正在处理… · " : "") + root.system-pressure-status;
                 min-width: 0px;
                 overflow: elide;
-                font-size: Design.section-size;
-                font-weight: 600;
+                typography: TextRole.section;
                 horizontal-stretch: 1;
             }
             system-pressure-start-button := AppButton {
@@ -67,8 +65,7 @@ export component SystemPressurePage inherits Rectangle {
         }
         if root.system-pressure-error != "": Surface {
             height: min(144px, error-content.preferred-height);
-            background: Design.danger-bg;
-            border-color: Design.danger-line;
+            appearance: PanelStyle.error;
 
             error-scroll := ScrollView {
                 horizontal-scrollbar-policy: always-off;
@@ -83,7 +80,7 @@ export component SystemPressurePage inherits Rectangle {
 
                     system-pressure-error-label := Label {
                         text: root.system-pressure-error;
-                        color: Design.danger-ink;
+                        tone: Tone.error;
                         min-width: 0px;
                         wrap: char-wrap;
                     }
@@ -111,7 +108,7 @@ export component SystemPressurePage inherits Rectangle {
                                 spacing: Design.space-xs;
                                 system-pressure-path-label := Label {
                                     text: root.system-pressure-path == "" ? "尚未取得输出路径" : root.system-pressure-path;
-                                    color: root.system-pressure-path == "" ? Design.text-muted : Design.text;
+                                    tone: root.system-pressure-path == "" ? Tone.secondary : Tone.normal;
                                     min-width: 0px;
                                     wrap: char-wrap;
                                 }
@@ -120,7 +117,7 @@ export component SystemPressurePage inherits Rectangle {
                                 }
                             }
                         }
-                        Rectangle { height: 1px; background: Design.line-soft; }
+                        Divider { }
                         PressureDetailRow {
                             title: "记录内容";
                             Label {
@@ -129,7 +126,7 @@ export component SystemPressurePage inherits Rectangle {
                                 horizontal-stretch: 1;
                             }
                         }
-                        Rectangle { height: 1px; background: Design.line-soft; }
+                        Divider { }
                         PressureDetailRow {
                             title: "后台记录";
                             Label {

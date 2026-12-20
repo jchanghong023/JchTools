@@ -1,13 +1,13 @@
 // 目录整理页（C 分区）：目录分析、规则与执行计划。
 import { Design } from "../theme.slint";
 import { PlanRow, RuleRow } from "../model.slint";
-import { Label, Muted, Surface, CardContent, Pill, RuleBar, Tab, AppButton, Check, HintTip, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, Label, Muted, Surface, CardContent, Pill, RuleBar, Tab, AppButton, Check, HintTip, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar } from "../widgets.slint";
 import { ListView } from "std-widgets.slint";
 
 component PlanDetailLine inherits Muted {
     in property <bool> hints-enabled;
     min-width: 0px;
-    font-size: Design.caption-size;
+    typography: TextRole.caption;
     wrap: no-wrap;
     overflow: elide;
     if root.hints-enabled && root.preferred-width > root.width: Tooltip {
@@ -74,7 +74,7 @@ export component OrganizerPage inherits VerticalLayout {
 
     Rectangle {
         height: 34px;
-        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Design.line; }
+        Panel { y: parent.height - 1px; height: 1px; width: 100%; appearance: PanelStyle.divider; }
         HorizontalLayout { spacing: 4px; cross-axis-alignment: center;
             Tab { text: "处理规则"; active: root.panel == 0; width: 96px; enabled: root.confirm-kind == 0; clicked => { root.panel = 0; } }
             Tab { text: "整理计划"; active: root.panel == 1; width: 96px; enabled: root.has-task && root.confirm-kind == 0; clicked => { root.panel = 1; } }
@@ -97,7 +97,7 @@ export component OrganizerPage inherits VerticalLayout {
             padding-top: Design.space-sm;
             padding-bottom: Design.space-sm;
             spacing: Design.space-xs;
-            Label { text: root.show-advanced ? "当前分区没有可配置的规则" : "基础规则已固定"; font-weight: 600; }
+            Label { text: root.show-advanced ? "当前分区没有可配置的规则" : "基础规则已固定"; emphasized: true; }
             if !root.show-advanced: Muted {
                 text: "Git 项目整体归类，跳过「解压失败」目录中的内容，最后清理空目录。";
             }
@@ -126,15 +126,15 @@ export component OrganizerPage inherits VerticalLayout {
                 padding-top: 4px; padding-bottom: 4px;
                 spacing: Design.space-sm; cross-axis-alignment: start;
                 Label {
-                    text: "任务摘要"; font-size: Design.caption-size; font-weight: 600;
+                    text: "任务摘要"; typography: TextRole.caption; emphasized: true;
                     width: 52px;
                 }
-                Text {
-                    text: root.summary; wrap: char-wrap; color: Design.text-muted;
-                    font-size: Design.caption-size; horizontal-stretch: 1; min-width: 0px;
+                Label {
+                    text: root.summary; wrap: char-wrap; tone: Tone.secondary;
+                    typography: TextRole.caption; horizontal-stretch: 1; min-width: 0px;
                 }
             }
-            if root.summary != "": Rectangle { height: 1px; background: Design.line-soft; }
+            if root.summary != "": Divider { }
             HorizontalLayout {
                 height: 32px;
                 padding-left: Design.space-lg; padding-right: Design.space-lg;
@@ -155,7 +155,7 @@ export component OrganizerPage inherits VerticalLayout {
                     clicked => { root.plan-filter = 4; root.filter-plan("empty_directory"); } }
                 Rectangle { horizontal-stretch: 1; }
             }
-            Rectangle { height: 1px; background: Design.line-soft; }
+            Divider { }
             // 表头与分页合并为一行，给计划列表腾出完整可视行。
             HorizontalLayout {
                 height: 36px;
@@ -174,7 +174,7 @@ export component OrganizerPage inherits VerticalLayout {
                 }
                 AppButton { text: "下一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-next-enabled; clicked => { root.plan-page(1); } }
             }
-            Rectangle { height: 1px; background: Design.line-soft; }
+            Divider { }
             if root.plans.length == 0: CardContent { vertical-stretch: 1; alignment: start;
                 Muted { text: "当前页暂无可显示的计划项。"; }
             }
@@ -183,9 +183,9 @@ export component OrganizerPage inherits VerticalLayout {
                 for item in root.plans: Rectangle {
                     width: parent.width;
                     height: 48px;
-                    Rectangle {
+                    Panel {
                         x: Design.space-lg; y: 0px; height: 1px; width: parent.width - 2 * Design.space-lg;
-                        background: Design.line-soft;
+                        appearance: PanelStyle.subtle-divider;
                     }
                     HorizontalLayout {
                         padding-left: Design.space-lg; padding-right: Design.space-lg;
@@ -197,12 +197,12 @@ export component OrganizerPage inherits VerticalLayout {
                                 toggled => { root.plan-toggle(item.id, self.checked); } }
                         }
                         VerticalLayout { width: root.plan-state-width;
-                            Label { text: item.kind; font-weight: 600; overflow: elide; }
+                            Label { text: item.kind; emphasized: true; overflow: elide; }
                             Muted { text: item.state; wrap: no-wrap; overflow: elide; }
                         }
                         VerticalLayout { horizontal-stretch: 1; min-width: 0px;
                             PlanDetailLine {
-                                text: item.source; color: Design.text;
+                                text: item.source; tone: Tone.normal;
                                 hints-enabled: root.confirm-kind == 0;
                             }
                             if item.target != "": PlanDetailLine {

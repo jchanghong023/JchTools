@@ -6,7 +6,8 @@ publish = false
 license = "MIT"
 
 [features]
-default = []
+default = ["live"]
+live = ["dep:jchtools-ui", "jchtools-ui/live-background"]
 # 默认关闭；显式启用时同时编译截图阶段打点与共用性能日志层。
 perf-tracing = ["jchtools-foundation/perf-tracing"]
 
@@ -18,6 +19,7 @@ name = "jchtools-background"
 path = "src/main.rs"
 
 [dependencies]
+jchtools-ui = { workspace = true, optional = true }
 jchtools-assets = { workspace = true }
 chrono = { workspace = true }
 fs2 = { workspace = true }

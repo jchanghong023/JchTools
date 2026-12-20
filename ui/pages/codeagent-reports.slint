@@ -1,5 +1,5 @@
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Label, Muted, Pill, HintTip, Ico, Surface } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, AppButton, CardContent, Label, Muted, Pill, HintTip, Ico, Surface } from "../widgets.slint";
 import { CodeAgentSharing, SharingNodeRow, SharingUsageRow, StateLabel } from "./codeagent-sharing.slint";
 
 component ReportMetric inherits VerticalLayout {
@@ -13,15 +13,14 @@ component ReportMetric inherits VerticalLayout {
     Muted { text: root.caption; }
     HorizontalLayout { spacing: 4px; cross-axis-alignment: end;
         Label { text: root.value == "" ? "—" : root.value;
-            font-size: root.value.character-count > 14 ? Design.body-size : Design.title-size;
-            font-weight: 600; min-width: 0px; wrap: char-wrap; }
+            typography: root.value.character-count > 14 ? TextRole.body : TextRole.title; emphasized: true; min-width: 0px; wrap: char-wrap; }
         if root.value != "" && root.value != "—" && root.unit != "": Muted { text: root.unit; }
         Rectangle { horizontal-stretch: 1; }
     }
 }
 
-component MetricDivider inherits Rectangle {
-    width: 1px; background: Design.line-soft;
+component MetricDivider inherits Panel {
+    width: 1px; appearance: PanelStyle.subtle-divider;
 }
 
 component ReportHeading inherits HorizontalLayout {
@@ -30,22 +29,22 @@ component ReportHeading inherits HorizontalLayout {
     in property <string> at;
     spacing: 8px; min-height: 24px;
     cross-axis-alignment: center;
-    Label { text: root.title; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+    Label { text: root.title; typography: TextRole.section; horizontal-stretch: 1; }
     Muted { text: root.caption + (root.at == "" ? "未刷新" : root.at); horizontal-alignment: right; }
 }
 
-component ReportNotice inherits Rectangle {
+component ReportNotice inherits Panel {
     in property <string> message;
     in property <bool> failed;
     border-radius: Design.control-radius;
-    background: root.failed ? Design.warning-bg : Design.inset;
+    appearance: root.failed ? PanelStyle.warning : PanelStyle.inset;
     VerticalLayout { padding: 8px;
-        Muted { text: root.message; color: root.failed ? Design.warning-ink : Design.text-muted; wrap: char-wrap; min-width: 0px; }
+        Muted { text: root.message; tone: root.failed ? Tone.warning : Tone.secondary; wrap: char-wrap; min-width: 0px; }
     }
 }
 
 component Period inherits Pill {
-    foreground: self.active ? Design.accent-ink : Design.text-muted;
+    tone: self.active ? Tone.link : Tone.secondary;
 }
 
 component RangeActions inherits HorizontalLayout {
@@ -55,8 +54,8 @@ component RangeActions inherits HorizontalLayout {
     spacing: 8px;
     cross-axis-alignment: center;
     horizontal-stretch: 0;
-    Rectangle {
-        background: Design.inset; border-radius: Design.control-radius;
+    Panel {
+        appearance: PanelStyle.inset; border-radius: Design.control-radius;
         HorizontalLayout { padding: 2px; spacing: 2px;
             for caption[i] in ["今日", "本月", "累计"]: Period {
                 text: caption;
@@ -86,8 +85,8 @@ component RangeActions inherits HorizontalLayout {
 component ReportCell inherits Label {
     in property <bool> header;
     in property <bool> numeric;
-    color: root.header ? Design.text-muted : Design.text;
-    font-weight: root.header ? 600 : 400;
+    tone: root.header ? Tone.secondary : Tone.normal;
+    emphasized: root.header;
     horizontal-alignment: root.numeric ? right : left;
     min-width: 0px;
     preferred-width: 0px;
@@ -124,9 +123,9 @@ component NodeColumns inherits HorizontalLayout {
         ReportCell { text: root.header ? "并发" : root.entry.load; header: root.header; }
         if !root.header && root.entry.ratio >= 0: Rectangle {
             height: 4px; min-width: 0px;
-            Rectangle { x: 0px; width: 45px; border-radius: 2px; background: Design.sunken;
-                Rectangle { x: 0px; y: 0px; width: root.entry.ratio * 45px; height: 100%;
-                    border-radius: 2px; background: Design.bar; }
+            Panel { x: 0px; width: 45px; border-radius: 2px; appearance: PanelStyle.track;
+                Panel { x: 0px; y: 0px; width: root.entry.ratio * 45px; height: 100%;
+                    border-radius: 2px; appearance: PanelStyle.progress; }
             }
         }
     }
@@ -134,7 +133,7 @@ component NodeColumns inherits HorizontalLayout {
     ReportCell { text: root.header ? "首 Token" : root.entry.first; header: root.header; numeric: true; horizontal-stretch: 1; }
     ReportCell { text: root.header ? "生成速度" : root.entry.speed; header: root.header; numeric: true; horizontal-stretch: 1; }
     Ico { kind: 9; visible: !root.header;
-        tint: root.expanded ? Design.accent-ink : Design.text-muted; }
+        tone: root.expanded ? Tone.link : Tone.secondary; }
 }
 
 component NodeLine inherits VerticalLayout {
@@ -142,7 +141,7 @@ component NodeLine inherits VerticalLayout {
     in property <bool> open;
     in property <int> confirm-kind;
     callback toggled();
-    Rectangle {
+    Panel {
         min-height: 40px;
         accessible-role: button;
         accessible-label: root.entry.ip + " · 登录用户 " + root.entry.login + " · " + root.entry.state + (root.open ? "，收起节点详情" : "，展开节点详情");
@@ -151,8 +150,8 @@ component NodeLine inherits VerticalLayout {
         accessible-action-default => { if root.confirm-kind == 0 { root.toggled(); } }
         border-radius: Design.control-radius;
         border-width: keys.has-focus ? 1.5px : 0px;
-        border-color: Design.accent-ink;
-        background: touch.pressed ? Design.control-press : touch.has-hover ? Design.control-hover : root.open ? Design.nav-selected : transparent;
+        focus-outline: true;
+        appearance: touch.pressed ? PanelStyle.pressed : touch.has-hover ? PanelStyle.hover : root.open ? PanelStyle.selected : PanelStyle.plain;
         NodeColumns { entry: root.entry; expanded: root.open; }
         keys := FocusScope {
             enabled: root.confirm-kind == 0;
@@ -165,8 +164,8 @@ component NodeLine inherits VerticalLayout {
         }
         touch := TouchArea { enabled: root.confirm-kind == 0; mouse-cursor: pointer; clicked => { root.toggled(); } }
     }
-    if root.open: Rectangle {
-        background: Design.inset;
+    if root.open: Panel {
+        appearance: PanelStyle.inset;
         VerticalLayout { padding: 8px; spacing: 4px;
             Muted { text: "节点标识：" + root.entry.id + "　·　" + root.entry.heartbeat
                     + "　·　可接收请求：" + (root.entry.ready ? "是" : "否"); wrap: char-wrap; }
@@ -175,7 +174,7 @@ component NodeLine inherits VerticalLayout {
             Muted { text: "性能按所选范围（北京时间）；成功率按上游尝试统计，生成速度为估算。"; }
         }
     }
-    Rectangle { height: 1px; background: Design.line-soft; }
+    Divider { }
 }
 
 export component NodesPanel inherits VerticalLayout {
@@ -187,10 +186,10 @@ export component NodesPanel inherits VerticalLayout {
     Surface {
         CardContent { padding-left: root.compact ? Design.space-md : Design.space-lg; padding-right: self.padding-left;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                Label { text: "共享节点"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+                Label { text: "共享节点"; typography: TextRole.section; horizontal-stretch: 1; }
                 RangeActions { nodes: true; confirm-kind: root.confirm-kind; }
             }
-            Rectangle { height: 1px; background: Design.line-soft; }
+            Divider { }
             HorizontalLayout { spacing: 16px;
                 ReportMetric { caption: "在线节点"; value: CodeAgentSharing.online; unit: "台"; }
                 MetricDivider { }
@@ -198,11 +197,11 @@ export component NodesPanel inherits VerticalLayout {
                 MetricDivider { }
                 ReportMetric { caption: "并发负载"; value: CodeAgentSharing.used; unit: "/ " + CodeAgentSharing.slots; }
             }
-            Rectangle { height: 1px; background: Design.line-soft; }
+            Divider { }
             ReportHeading { title: "节点运行情况"; caption: "更新时间："; at: CodeAgentSharing.nodes-at; }
             if CodeAgentSharing.nodes-status != "": ReportNotice { message: CodeAgentSharing.nodes-status; failed: CodeAgentSharing.nodes-failed; }
             if CodeAgentSharing.nodes.length == 0: VerticalLayout { padding: 12px; spacing: 8px; cross-axis-alignment: center;
-                Label { font-weight: 600; text: CodeAgentSharing.nodes-failed ? "节点状态不可用"
+                Label { emphasized: true; text: CodeAgentSharing.nodes-failed ? "节点状态不可用"
                     : CodeAgentSharing.nodes-busy ? "正在读取节点状态…"
                     : CodeAgentSharing.online == "0" ? "暂无共享节点" : "尚未获取节点状态"; }
                 if !CodeAgentSharing.nodes-busy: Muted { text: CodeAgentSharing.nodes-failed
@@ -212,7 +211,7 @@ export component NodesPanel inherits VerticalLayout {
             }
             if CodeAgentSharing.nodes.length > 0 && CodeAgentSharing.available == "0" && CodeAgentSharing.nodes-status == "": ReportNotice { message: "暂无可用共享节点。"; }
             if CodeAgentSharing.nodes.length > 0: VerticalLayout {
-                Rectangle { height: 32px; background: Design.inset; border-radius: Design.control-radius;
+                Panel { height: 32px; appearance: PanelStyle.inset; border-radius: Design.control-radius;
                     NodeColumns { header: true; }
                 }
                 for node in CodeAgentSharing.nodes: NodeLine {
@@ -225,12 +224,12 @@ export component NodesPanel inherits VerticalLayout {
     }
 }
 
-component UsageLine inherits Rectangle {
+component UsageLine inherits Panel {
     in property <SharingUsageRow> entry;
     in property <bool> heading;
     in property <bool> contribution;
     min-height: root.heading ? 32px : 36px;
-    background: root.heading ? Design.inset : transparent;
+    appearance: root.heading ? PanelStyle.inset : PanelStyle.plain;
     border-radius: root.heading ? Design.control-radius : 0px;
     VerticalLayout {
         HorizontalLayout { padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
@@ -243,9 +242,9 @@ component UsageLine inherits Rectangle {
             ReportCell { text: root.entry.input; header: root.heading; numeric: true; horizontal-stretch: 1.1; }
             ReportCell { text: root.entry.output; header: root.heading; numeric: true; horizontal-stretch: 1.1; }
             ReportCell { text: root.entry.total; header: root.heading; numeric: true; horizontal-stretch: 0.9;
-                font-weight: 600; }
+                emphasized: true; }
         }
-        if !root.heading: Rectangle { height: 1px; background: Design.line-soft; }
+        if !root.heading: Divider { }
     }
 }
 
@@ -258,8 +257,8 @@ export component UsagePanel inherits VerticalLayout {
     Surface {
         CardContent { padding-left: root.compact ? Design.space-md : Design.space-lg; padding-right: self.padding-left;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                Rectangle {
-                    background: Design.inset; border-radius: Design.control-radius; horizontal-stretch: 0;
+                Panel {
+                    appearance: PanelStyle.inset; border-radius: Design.control-radius; horizontal-stretch: 0;
                     HorizontalLayout { padding: 2px; spacing: 2px;
                         Period { text: "按账号消耗"; width: 88px; active: !root.contribution; enabled: root.confirm-kind == 0;
                             clicked => { CodeAgentSharing.view-usage(false); } }
@@ -270,7 +269,7 @@ export component UsagePanel inherits VerticalLayout {
                 Rectangle { horizontal-stretch: 1; }
                 RangeActions { confirm-kind: root.confirm-kind; }
             }
-            Rectangle { height: 1px; background: Design.line-soft; }
+            Divider { }
             HorizontalLayout { spacing: 16px;
                 ReportMetric { caption: "总 Token"; value: CodeAgentSharing.usage-total; }
                 MetricDivider { }
@@ -278,7 +277,7 @@ export component UsagePanel inherits VerticalLayout {
                 MetricDivider { }
                 ReportMetric { caption: "输出 Token"; value: CodeAgentSharing.usage-output; }
             }
-            Rectangle { height: 1px; background: Design.line-soft; }
+            Divider { }
             ReportHeading { title: root.contribution ? "共享节点贡献明细" : "账号消耗明细";
                 caption: "统计更新时间："; at: CodeAgentSharing.usage-at; }
             if CodeAgentSharing.usage-status != "": ReportNotice { message: CodeAgentSharing.usage-status; failed: CodeAgentSharing.usage-failed; }

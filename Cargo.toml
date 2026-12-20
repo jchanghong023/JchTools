@@ -13,13 +13,13 @@ categories = ["command-line-utilities", "gui", "filesystem"]
 build = "build.rs"
 
 [features]
-default = ["gui"]
+default = ["gui", "jchtools-ui/live"]
 # GUI 启用路径沿用下游默认入口，避免独立选包与工作区构建产生不同特性指纹。
 gui = [
     "dep:jchtools-gui",
-    "jchtools-gui/default",
+    "jchtools-gui/gui",
     "dep:jchtools-ui",
-    "jchtools-ui/default",
+    "jchtools-ui/gui",
     "dep:slint",
     "dep:rfd",
 ]
@@ -192,6 +192,10 @@ tracing-appender = "0.2"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 libc = "0.2"
 slint-build = "=1.19.1"
+slint-interpreter = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "internal"] }
+i-slint-core = { version = "=1.19.1", default-features = false }
+i-slint-compiler = "=1.19.1"
+spin_on = "0.1"
 tempfile = "3.19"
 filetime = "0.2"
 proptest = "1.12.0"
@@ -230,6 +234,11 @@ debug-assertions = true
 
 [profile.dev]
 debug = 1
+
+# 调试时界面由解释器反复解析；仅优化编译器本身，不改变业务代码的调试信息。
+[profile.dev.package.i-slint-compiler]
+opt-level = 2
+debug = 0
 
 # Debug 保留业务代码、断言与性能日志；定向优化图像、首屏文字与组件摘要依赖。
 # 不改变 Release、编码参数、图片字节上限或资产完整性校验。

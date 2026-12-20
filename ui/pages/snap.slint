@@ -1,6 +1,6 @@
 // 截图 OCR 页：热键录制与后台服务状态呈现。
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, CardContent, AppButton, Kbd, Field, FieldFrame } from "../widgets.slint";
+import { Divider, Tone, TextRole, Label, Muted, Surface, CardContent, AppButton, Kbd, Field, FieldFrame } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 component ShortcutRecorder inherits FocusScope {
@@ -24,12 +24,11 @@ component ShortcutRecorder inherits FocusScope {
         enabled: root.confirm-kind == 0 && root.enabled;
         field-focused: root.has-focus;
     }
-    Text {
+    Label {
         width: parent.width - 2 * Design.space-md;
         height: 100%;
         text: root.recording ? "请按组合键（Esc 取消）" : root.draft;
-        font-size: Design.body-size;
-        color: !root.enabled ? Design.disabled-ink : root.recording ? Design.accent-ink : Design.ink;
+        tone: !root.enabled ? Tone.disabled : root.recording ? Tone.link : Tone.normal;
         vertical-alignment: center;
         horizontal-alignment: center;
         overflow: elide;
@@ -84,7 +83,7 @@ export component SnapPage inherits ScrollView {
                     HorizontalLayout {
                         spacing: Design.space-sm;
                         cross-axis-alignment: center;
-                        Label { text: "截图识别文字（OCR）"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+                        Label { text: "截图识别文字（OCR）"; typography: TextRole.section; horizontal-stretch: 1; }
                         Muted { text: root.snap-connected ? "当前生效热键" : "初始热键（待服务确认）"; horizontal-stretch: 0; }
                         Kbd { text: root.snap-hotkey; }
                     }
@@ -119,14 +118,14 @@ export component SnapPage inherits ScrollView {
                     }
                 }
 
-                Rectangle { height: 1px; background: Design.line-soft; }
+                Divider { }
 
                 VerticalLayout {
                     spacing: Design.space-sm;
                     HorizontalLayout {
                         spacing: Design.space-sm;
                         cross-axis-alignment: center;
-                        Label { text: "截图并复制图片"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1; }
+                        Label { text: "截图并复制图片"; typography: TextRole.section; horizontal-stretch: 1; }
                         Muted {
                             text: !root.snap-connected ? "初始热键（待服务确认）" : root.snap-copy-available ? "当前生效热键" : "已保存热键（未注册，不可用）";
                             horizontal-stretch: 0;
@@ -186,19 +185,19 @@ export component SnapPage inherits ScrollView {
                             text: "正在保存图片复制设置，等待后台确认；完成前保留草稿并暂停编辑。";
                         }
                         if root.snap-copy-settings-error != "": Label {
-                            text: root.snap-copy-settings-error; color: Design.danger-ink; wrap: char-wrap;
+                            text: root.snap-copy-settings-error; tone: Tone.error; wrap: char-wrap;
                         }
                     }
                 }
 
-                Rectangle { height: 1px; background: Design.line-soft; }
+                Divider { }
 
                 VerticalLayout {
                     spacing: Design.space-sm;
                     HorizontalLayout {
                         spacing: Design.space-md;
                         cross-axis-alignment: center;
-                        Label { text: "后台服务状态"; font-size: Design.section-size; font-weight: 600; horizontal-stretch: 0; }
+                        Label { text: "后台服务状态"; typography: TextRole.section; horizontal-stretch: 0; }
                         Muted { text: root.snap-service-status; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
@@ -221,7 +220,7 @@ export component SnapPage inherits ScrollView {
                         cross-axis-alignment: center;
                         Label {
                             text: root.snap-error != "" ? "后台服务或设置有提示，请查看详情。" : root.snap-asset-status;
-                            color: Design.danger-ink;
+                            tone: Tone.error;
                             min-width: 0px;
                             horizontal-stretch: 1;
                             wrap: char-wrap;
@@ -237,12 +236,12 @@ export component SnapPage inherits ScrollView {
                         height: min(120px, snap-page-detail-text.preferred-height);
                         content-width: snap-page-detail.visible-width;
                         content-height: snap-page-detail-text.height;
-                        snap-page-detail-text := Text {
+                        snap-page-detail-text := Label {
                             x: 0px; y: 0px;
                             width: snap-page-detail.visible-width - Design.space-md;
                             height: self.preferred-height;
                             text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
-                            color: Design.text-muted;
+                            tone: Tone.secondary;
                             wrap: char-wrap;
                         }
                     }

@@ -2,7 +2,7 @@
 import { W3Settings } from "./meeting.slint";
 import { WeLinkKeyView } from "./welink-forwarding.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader, Dot } from "../widgets.slint";
+import { Tone, PanelStyle, Panel, Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader, Dot } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export struct BackgroundRow {
@@ -39,7 +39,7 @@ component BackgroundStatusRow inherits HorizontalLayout {
     cross-axis-alignment: start;
 
     Label {
-        text: root.value.name; font-weight: 600; wrap: word-wrap;
+        text: root.value.name; emphasized: true; wrap: word-wrap;
         width: 176px;
     }
     VerticalLayout {
@@ -48,7 +48,7 @@ component BackgroundStatusRow inherits HorizontalLayout {
         Muted { text: root.value.context; }
         if root.value.detail != "": Muted {
             text: root.value.detail;
-            color: root.value.failed ? Design.danger-ink : Design.text-muted;
+            tone: root.value.failed ? Tone.error : Tone.secondary;
         }
     }
     HorizontalLayout {
@@ -57,22 +57,22 @@ component BackgroundStatusRow inherits HorizontalLayout {
         alignment: end;
         cross-axis-alignment: center;
         Dot {
-            tone: root.value.tone == 1 ? Design.success
-                : root.value.tone == 2 ? Design.accent
-                : root.value.tone == 3 ? Design.warning
-                : root.value.tone == 4 ? Design.danger : Design.muted-2;
+            tone: root.value.tone == 1 ? Tone.success
+                : root.value.tone == 2 ? Tone.accent
+                : root.value.tone == 3 ? Tone.caution
+                : root.value.tone == 4 ? Tone.failure : Tone.quiet;
         }
         Label {
             text: root.value.status;
-            color: root.value.failed ? Design.danger-ink
-                : root.value.uncertain ? Design.warning-ink : Design.ink;
+            tone: root.value.failed ? Tone.error
+                : root.value.uncertain ? Tone.warning : Tone.normal;
         }
     }
 }
 
 component GroupTitle inherits Label {
-    color: Design.text-muted;
-    font-weight: 600;
+    tone: Tone.secondary;
+    emphasized: true;
     vertical-stretch: 0;
 }
 
@@ -157,7 +157,7 @@ export component SettingsPage inherits ScrollView {
                     icon: 20; title: "后台启动";
                     detail: root.changed ? root.background-view.login-label + " · 启动设置未保存"
                         : root.background-view.login-label;
-                    detail-tone: root.changed || root.background-view.login-attention ? Design.warning-ink : Design.text-muted;
+                    detail-tone: root.changed || root.background-view.login-attention ? Tone.warning : Tone.secondary;
                     Check {
                         text: "登录时自动启动后台服务";
                         checked: root.snap-autostart-draft;
@@ -192,12 +192,12 @@ export component SettingsPage inherits ScrollView {
                     height: min(120px, snap-settings-detail-text.preferred-height);
                     content-width: snap-settings-detail.visible-width;
                     content-height: snap-settings-detail-text.height;
-                    snap-settings-detail-text := Text {
+                    snap-settings-detail-text := Label {
                         x: root.detail-indent; y: 0px;
                         width: snap-settings-detail.visible-width - self.x - Design.space-md;
                         height: self.preferred-height;
                         text: root.snap-error != "" ? root.snap-error : root.snap-asset-detail;
-                        color: Design.text-muted;
+                        tone: Tone.secondary;
                         wrap: char-wrap;
                     }
                 }
@@ -208,7 +208,7 @@ export component SettingsPage inherits ScrollView {
                     Muted {
                         min-width: 0px; horizontal-stretch: 1;
                         text: root.snap-asset-status == "OCR 组件未就绪，请前往设置修复" ? "组件未就绪，请检查或修复" : root.snap-asset-status;
-                        color: root.snap-asset-detail != "" ? Design.danger-ink : Design.text-muted;
+                        tone: root.snap-asset-detail != "" ? Tone.error : Tone.secondary;
                         wrap: char-wrap;
                     }
                     AppButton {
@@ -249,7 +249,7 @@ export component SettingsPage inherits ScrollView {
             CardContent {
                 SettingHeader {
                     icon: 1; title: "后台状态"; detail: root.background-view.headline;
-                    detail-tone: root.background-view.attention ? Design.warning-ink : Design.text-muted;
+                    detail-tone: root.background-view.attention ? Tone.warning : Tone.secondary;
                 }
                 VerticalLayout {
                     padding-left: root.detail-indent;
@@ -259,9 +259,9 @@ export component SettingsPage inherits ScrollView {
                     }
                     for group in root.background-view.groups: VerticalLayout {
                         spacing: Design.space-xs;
-                        Rectangle { height: 1px; background: Design.line; }
+                        Panel { height: 1px; appearance: PanelStyle.divider; }
                         GroupTitle {
-                            text: group.title; font-size: Design.subtitle-size;
+                            text: group.title;
                         }
                         for row in group.rows: BackgroundStatusRow { value: row; }
                     }
@@ -278,7 +278,7 @@ export component SettingsPage inherits ScrollView {
                     detail: root.welink-key.error != "" ? "配置状态不可用"
                         : !root.welink-key.known ? "正在读取…"
                         : root.welink-key.configured ? "已保存" : "未配置";
-                    detail-tone: root.welink-key.error != "" ? Design.danger-ink : Design.text-muted;
+                    detail-tone: root.welink-key.error != "" ? Tone.error : Tone.secondary;
                 }
                 VerticalLayout {
                     padding-left: root.detail-indent; spacing: Design.space-xs;
@@ -307,10 +307,10 @@ export component SettingsPage inherits ScrollView {
                         }
                     }
                     Muted { text: "密钥由 Windows 按当前用户保护。保存不验证密钥，也不会启动转发。"; }
-                    if root.welink-key-locked: Muted { text: "请先停止转发，再替换或清除密钥。"; color: Design.warning-ink; }
-                    if root.welink-key.error != "": Label { text: root.welink-key.error; color: Design.danger-ink; wrap: char-wrap; }
+                    if root.welink-key-locked: Muted { text: "请先停止转发，再替换或清除密钥。"; tone: Tone.warning; }
+                    if root.welink-key.error != "": Label { text: root.welink-key.error; tone: Tone.error; wrap: char-wrap; }
                     if root.welink-operation != "": Label { text: root.welink-operation; wrap: char-wrap; }
-                    if root.welink-operation-error != "": Label { text: root.welink-operation-error; color: Design.danger-ink; wrap: char-wrap; }
+                    if root.welink-operation-error != "": Label { text: root.welink-operation-error; tone: Tone.error; wrap: char-wrap; }
                     if root.welink-key-notice != "": Label { text: root.welink-key-notice; wrap: char-wrap; }
                 }
             }
@@ -348,7 +348,7 @@ export component SettingsPage inherits ScrollView {
                     Muted { text: "当前共享目录：" + (root.convert-runtime-dir == "" ? "未找到，请使用安装包修复或重装" : root.convert-runtime-dir); wrap: char-wrap; }
                     if root.settings-load-failed || (root.settings-loaded && (root.convert-runtime-dir == "" || root.settings-document-status != "已安装" || root.settings-snapshot-status != "已安装")): Muted {
                         text: "组件缺失或不兼容时，请使用安装包修复或重装。";
-                        color: Design.warning-ink;
+                        tone: Tone.warning;
                     }
                 }
             }
@@ -356,7 +356,7 @@ export component SettingsPage inherits ScrollView {
         if root.convert-initializing || root.convert-runtime-saving: ProgressBar { progress: -1; }
         if root.settings-status != "": Label {
             text: root.settings-status; wrap: word-wrap;
-            color: root.settings-audio-failed || root.settings-load-failed ? Design.danger-ink : Design.ink;
+            tone: root.settings-audio-failed || root.settings-load-failed ? Tone.error : Tone.normal;
         }
         Surface {
             CardContent {

@@ -11,9 +11,9 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["gui"]
+default = ["gui", "jchtools-ui/live"]
 # 与 UI 独立构建使用相同默认入口；无 GUI 路径仍关闭依赖默认特性。
-gui = ["dep:slint", "dep:rfd", "dep:open", "jchtools-ui/default", "dep:arboard", "dep:futures-channel", "dep:base64", "dep:image", "dep:tempfile"]
+gui = ["dep:slint", "dep:rfd", "dep:open", "jchtools-ui/gui", "dep:arboard", "dep:futures-channel", "dep:base64", "dep:image", "dep:tempfile"]
 perf-tracing = [
     "jchtools-foundation/perf-tracing",
     "jchtools-file-core/perf-tracing",

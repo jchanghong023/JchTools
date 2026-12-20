@@ -1,5 +1,5 @@
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Label, Muted, ProgressBar, Surface } from "../widgets.slint";
+import { Tone, TextRole, AppButton, CardContent, Label, Muted, ProgressBar, Surface } from "../widgets.slint";
 import { ComboBox, ScrollView } from "std-widgets.slint";
 
 export struct UpdateView {
@@ -12,11 +12,8 @@ export struct UpdateView {
 
 // 详情按内容自然换行展开，不截断行内字形；页面自身滚动兜底超长内容。
 component UpdateDetail inherits Muted {
-    in property <brush> tone: Design.text-muted;
-
     min-width: 0px;
     horizontal-stretch: 1;
-    color: root.tone;
     wrap: word-wrap;
 }
 
@@ -68,14 +65,14 @@ export component AboutPage inherits ScrollView {
                     VerticalLayout {
                         spacing: Design.space-xs;
                         horizontal-stretch: 1;
-                        Label { text: "应用更新"; font-size: Design.section-size; font-weight: 600; }
+                        Label { text: "应用更新"; typography: TextRole.section; }
                         UpdateDetail {
                             text: root.update-handoff ? "正在验证安装包并准备打开安装器…"
                                 : root.update-view.working ? root.update-view.message
                                 : root.update-check-pending ? "正在检查正式版更新…"
                                 : root.update-view.message;
                             tone: root.update-view.failed && !root.update-check-pending && !root.update-handoff
-                                ? Design.danger-ink : Design.text-muted;
+                                ? Tone.error : Tone.secondary;
                         }
                     }
                     AppButton {
@@ -102,7 +99,7 @@ export component AboutPage inherits ScrollView {
                 }
                 if root.update-error != "": UpdateDetail {
                     text: root.update-error;
-                    tone: Design.danger-ink;
+                    tone: Tone.error;
                 }
             }
         }
@@ -116,8 +113,7 @@ export component AboutPage inherits ScrollView {
                 cross-axis-alignment: center;
                 Label {
                     text: "外观";
-                    font-size: Design.section-size;
-                    font-weight: 600;
+                    typography: TextRole.section;
                     horizontal-stretch: 1;
                 }
                 ComboBox {

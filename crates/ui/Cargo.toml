@@ -11,17 +11,28 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["gui"]
+default = ["gui", "live"]
 gui = ["dep:slint", "dep:slint-build"]
+live = ["gui", "interpreter"]
+live-background = ["interpreter"]
+interpreter = ["dep:slint", "dep:slint-interpreter", "dep:i-slint-core", "dep:i-slint-compiler", "dep:spin_on", "dep:tracing"]
 # 仅供根包 mcp-server 调试构建：保留 MCP 调试能力，编译期向生成的 UI 代码
 # 注入元素调试信息，供内嵌 Slint MCP 服务器的元素树查询与交互使用。
 mcp-debug-info = ["gui"]
 
 [dependencies]
 slint = { workspace = true, optional = true }
+slint-interpreter = { workspace = true, optional = true }
+i-slint-core = { workspace = true, optional = true }
+spin_on = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [build-dependencies]
 slint-build = { workspace = true, optional = true }
+i-slint-compiler = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

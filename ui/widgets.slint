@@ -5,22 +5,125 @@ import { RuleRow } from "./model.slint";
 import { ComboBox, TextEdit } from "std-widgets.slint";
 
 
-export component Label inherits Text { color: Design.text; font-size: Design.body-size; }
-export component Muted inherits Text { color: Design.text-muted; font-size: Design.subtitle-size; wrap: word-wrap; }
+export enum Tone { normal, secondary, quiet, selected, disabled, link, accent, success, warning, caution, error, failure }
+export enum PanelStyle { plain, canvas, workspace, card, inset, divider, subtle-divider, strong-divider,
+    progress, track, scrim, info, warning, error, success, editing, selected, pressed, hover }
+
+// 页面只描述用途；文字、图标和状态点共用同一套语义颜色。
+global Styles {
+    public pure function foreground(tone: Tone) -> brush {
+        return tone == Tone.secondary ? Design.text-muted
+            : tone == Tone.quiet ? Design.muted-2
+            : tone == Tone.selected ? Design.selected-ink
+            : tone == Tone.disabled ? Design.disabled-ink
+            : tone == Tone.link ? Design.accent-ink
+            : tone == Tone.accent ? Design.accent
+            : tone == Tone.success ? Design.success
+            : tone == Tone.warning ? Design.warning-ink
+            : tone == Tone.caution ? Design.warning
+            : tone == Tone.error ? Design.danger-ink
+            : tone == Tone.failure ? Design.danger : Design.text;
+    }
+}
+
+export component StyledWindow inherits Window {
+    in property <bool> canvas-window;
+    default-font-family: Design.ui-font;
+    default-font-size: Design.body-size;
+    background: canvas-window ? Design.canvas : Design.workspace;
+}
+
+export component Panel inherits Rectangle {
+    in property <PanelStyle> appearance: PanelStyle.plain;
+    in property <bool> focus-outline;
+    in property <bool> input-focus;
+    background: appearance == PanelStyle.canvas ? Design.canvas
+        : appearance == PanelStyle.workspace ? Design.workspace
+        : appearance == PanelStyle.card ? Design.card
+        : appearance == PanelStyle.inset ? Design.inset
+        : appearance == PanelStyle.divider ? Design.line
+        : appearance == PanelStyle.subtle-divider ? Design.line-soft
+        : appearance == PanelStyle.strong-divider ? Design.line-strong
+        : appearance == PanelStyle.progress ? Design.bar
+        : appearance == PanelStyle.track ? Design.sunken
+        : appearance == PanelStyle.scrim ? Design.scrim
+        : appearance == PanelStyle.info ? Design.info-bg
+        : appearance == PanelStyle.warning ? Design.warning-bg
+        : appearance == PanelStyle.error ? Design.danger-bg
+        : appearance == PanelStyle.success ? Design.success.transparentize(0.90)
+        : appearance == PanelStyle.editing ? Design.accent-soft
+        : appearance == PanelStyle.selected ? Design.nav-selected
+        : appearance == PanelStyle.pressed ? Design.control-press
+        : appearance == PanelStyle.hover ? Design.control-hover : transparent;
+    border-color: focus-outline ? Design.accent-ink : input-focus ? Design.accent
+        : appearance == PanelStyle.error ? Design.danger-line
+        : appearance == PanelStyle.info ? Design.info-line : Design.line;
+}
+
+export component Divider inherits Panel {
+    height: 1px;
+    appearance: PanelStyle.subtle-divider;
+}
+
+export component FloatingPanel inherits Panel {
+    border-radius: self.appearance == PanelStyle.error ? Design.control-radius : Design.panel-radius;
+    border-width: 1px;
+    drop-shadow-color: Design.shadow-pop;
+    drop-shadow-blur: 12px;
+    drop-shadow-offset-y: self.appearance == PanelStyle.error ? 2px : 4px;
+}
+
+export component BodyInput inherits TextInput {
+    font-size: Design.body-size;
+    color: self.enabled ? Design.text : Design.disabled-ink;
+    selection-background-color: Design.accent-soft;
+    selection-foreground-color: Design.selected-ink;
+}
+
+export component WarningIcon inherits Path {
+    width: 18px; height: 18px; viewbox-width: 20; viewbox-height: 20;
+    commands: "M8.7 3.1a1.5 1.5 0 0 1 2.6 0l7 12a1.5 1.5 0 0 1-1.3 2.3H3a1.5 1.5 0 0 1-1.3-2.3Z M10 7v5 M10 13.5V15";
+    stroke: Design.warning-ink; stroke-width: 1.5px;
+}
+
+export enum TextRole { body, note, caption, section, title, page }
+
+export component Label inherits Text {
+    in property <TextRole> typography: TextRole.body;
+    in property <bool> emphasized: typography == TextRole.section
+        || typography == TextRole.title || typography == TextRole.page;
+    in property <Tone> tone: Tone.normal;
+    color: Styles.foreground(tone);
+    font-size: typography == TextRole.page ? Design.page-title-size
+        : typography == TextRole.title ? Design.title-size
+        : typography == TextRole.section ? Design.section-size
+        : typography == TextRole.caption ? Design.caption-size
+        : typography == TextRole.note ? Design.subtitle-size : Design.body-size;
+    font-weight: emphasized ? Design.strong-weight : Design.regular-weight;
+}
+export component Muted inherits Label {
+    typography: TextRole.note;
+    tone: Tone.secondary;
+    wrap: word-wrap;
+}
 export component PageTitle inherits Label {
-    font-size: Design.page-title-size;
-    font-weight: 600;
+    typography: TextRole.page;
     vertical-alignment: center;
     overflow: elide;
 }
 
-export component Surface inherits Rectangle {
+// OCR 输出按字符对齐，不跟随普通日志的西文等宽字体。
+export component OcrEditor inherits TextEdit {
+    font-family: Design.ocr-font;
+    font-size: Design.ocr-size;
+}
+
+export component Surface inherits Panel {
     in property <length> radius: Design.panel-radius;
     in property <bool> pop: false;
-    background: Design.card;
+    appearance: PanelStyle.card;
     border-radius: root.radius;
     border-width: 1px;
-    border-color: Design.line;
     drop-shadow-color: root.pop ? Design.shadow-pop : transparent;
     drop-shadow-blur: root.pop ? 12px : 0px;
     drop-shadow-offset-y: root.pop ? 4px : 0px;
@@ -49,7 +152,8 @@ export component BrandBadge inherits Image {
 //      16 复制，17 双向接入，18 共享，19 添加，20 闪电，21 会议日历，22 错误，23 收起箭头，24 跨机剪贴板
 export component Ico inherits Rectangle {
     in property <int> kind: 0;
-    in property <brush> tint: Design.text;
+    in property <Tone> tone: Tone.normal;
+    in property <brush> tint: Styles.foreground(tone);
     width: 16px; height: 16px;
     if kind == 0: Path {
         viewbox-width: 24; viewbox-height: 24;
@@ -61,19 +165,9 @@ export component Ico inherits Rectangle {
         commands: "M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0 M12 11v5 M11 8a1 1 0 1 1 2 0a1 1 0 1 1-2 0";
         stroke: root.tint; stroke-width: 1.75px;
     }
-    if kind == 2: Path {
-        viewbox-width: 24; viewbox-height: 24;
-        commands: "M4 8h16v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8Z M3 4h18v4H3Z M9 12h6";
-        stroke: root.tint; stroke-width: 1.75px;
-    }
     if kind == 3: Path {
         viewbox-width: 24; viewbox-height: 24;
         commands: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z M14 3v5h5 M9 13h6 M9 17h6";
-        stroke: root.tint; stroke-width: 1.75px;
-    }
-    if kind == 4: Path {
-        viewbox-width: 24; viewbox-height: 24;
-        commands: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z M14 3v5h5 M12 12v6 M9 15l3 3 3-3";
         stroke: root.tint; stroke-width: 1.75px;
     }
     if kind == 5: Path {
@@ -121,19 +215,9 @@ export component Ico inherits Rectangle {
         commands: "M21 12a9 9 0 1 1-2.64-6.36 M21 3v6h-6";
         stroke: root.tint; stroke-width: 1.75px;
     }
-    if kind == 13: Path {
-        viewbox-width: 24; viewbox-height: 24;
-        commands: "M10 2h4l.7 2.7 2.1 1.2 2.7-.7 2 3.5-2 2V13l2 2-2 3.5-2.7-.7-2.1 1.2-.7 2.8h-4L9.3 19l-2.1-1.2-2.7.7-2-3.5 2-2v-2.3l-2-2 2-3.5 2.7.7 2.1-1.2Z M8.4 12a3.6 3.6 0 1 1 7.2 0a3.6 3.6 0 1 1-7.2 0";
-        stroke: root.tint; stroke-width: 1.75px;
-    }
     if kind == 14: Path {
         viewbox-width: 24; viewbox-height: 24;
         commands: "M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0 M12 7v5l3 2";
-        stroke: root.tint; stroke-width: 1.75px;
-    }
-    if kind == 15: Path {
-        viewbox-width: 24; viewbox-height: 24;
-        commands: "M3 12h4l3-7 4 14 3-7h4";
         stroke: root.tint; stroke-width: 1.75px;
     }
     if kind == 16: Path {
@@ -144,11 +228,6 @@ export component Ico inherits Rectangle {
     if kind == 17: Path {
         viewbox-width: 24; viewbox-height: 24;
         commands: "M3 12h18 M8 7l-5 5 5 5 M16 7l5 5-5 5";
-        stroke: root.tint; stroke-width: 1.75px;
-    }
-    if kind == 18: Path {
-        viewbox-width: 24; viewbox-height: 24;
-        commands: "M3 7h17l-4-4 M20 7l-4 4 M21 17H4l4-4 M4 17l4 4";
         stroke: root.tint; stroke-width: 1.75px;
     }
     if kind == 19: Path {
@@ -171,22 +250,17 @@ export component Ico inherits Rectangle {
         commands: "M3 12a9 9 0 1 1 18 0a9 9 0 1 1-18 0 M9 9l6 6 M15 9l-6 6";
         stroke: root.tint; stroke-width: 1.75px;
     }
-    if kind == 24: Path {
-        viewbox-width: 24; viewbox-height: 24;
-        commands: "M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-12a2 2 0 0 0-2-2h-2 M8 4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v3H8Z M8 14h8 M13 11l3 3-3 3";
-        stroke: root.tint; stroke-width: 1.75px;
-    }
 }
 
 // 状态小圆点：灰为空闲，琥珀为进行中，绿为就绪
 export component Dot inherits Rectangle {
-    in property <brush> tone: Design.muted-2;
+    in property <Tone> tone: Tone.quiet;
     width: 8px; height: 8px; border-radius: 4px;
-    background: root.tone;
+    background: Styles.foreground(root.tone);
 }
 
 // 自绘按钮的 Tab 焦点与键盘激活；禁用项不参与焦点导航。
-component ActionFocus inherits FocusScope {
+export component ActionFocus inherits FocusScope {
     callback activated();
     key-pressed(event) => {
         if (!self.enabled) { return reject; }
@@ -198,63 +272,12 @@ component ActionFocus inherits FocusScope {
     }
 }
 
-// 侧栏当前项用中性选中底和短蓝标，不改变其它行的布局。
-export component NavItem inherits Rectangle {
-    in property <string> text;
-    in property <bool> active: false;
-    in property <bool> enabled: true;
-    in property <int> icon: -1;
-    in property <brush> icon-tint: Design.text-muted;
-    callback clicked();
-    height: Design.control-height;
-    border-radius: Design.control-radius;
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if (root.enabled) { root.clicked(); } }
-
-    fs := ActionFocus { enabled: root.enabled; activated => { root.clicked(); } }
-    border-width: root.enabled && fs.has-focus ? 2px : 0px;
-    border-color: Design.accent-ink;
-    background: root.active && root.enabled ? Design.nav-selected : transparent;
-    animate background { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled; }
-    Rectangle {
-        border-radius: Design.control-radius;
-        background: touch.pressed ? Design.nav-press : Design.nav-hover;
-        opacity: root.enabled && !fs.has-focus && (touch.has-hover || touch.pressed) ? 1 : 0;
-        animate opacity { duration: Design.motion-quick; easing: ease-out; enabled: root.enabled && !touch.pressed; }
-    }
-
-    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
-    Rectangle {
-        x: 4px; y: (root.height - self.height) / 2; width: 3px;
-        height: !root.active ? 0px : touch.pressed ? 10px : 16px;
-        animate height { duration: Design.motion-selection; easing: ease-out; enabled: root.active && root.enabled && !touch.pressed; }
-        border-radius: 1.5px; background: root.enabled ? Design.accent : Design.disabled-ink;
-    }
-    HorizontalLayout {
-        padding-left: Design.space-md;
-        padding-right: Design.space-sm;
-        spacing: Design.space-md;
-        cross-axis-alignment: center;
-        if root.icon >= 0: Ico {
-            kind: root.icon; width: 20px; height: 20px;
-            tint: !root.enabled ? Design.disabled-ink : root.active ? Design.accent-ink : root.icon-tint;
-        }
-        Label {
-            text: root.text; vertical-alignment: center; overflow: elide;
-            color: root.enabled ? Design.text : Design.disabled-ink;
-            font-weight: root.active ? 600 : 400;
-        }
-    }
-}
-
 // 分段式标签：用实色和字重标记选中态，不给每一段加阴影。
 export component Pill inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
     in property <bool> enabled: true;
-    in property <brush> foreground: root.active ? Design.ink : Design.text-muted;
+    in property <Tone> tone: root.active ? Tone.selected : Tone.secondary;
     callback clicked();
     height: 28px;
     border-radius: root.height / 2;
@@ -275,8 +298,8 @@ export component Pill inherits Rectangle {
     Text {
         text: root.text; font-size: Design.subtitle-size; horizontal-alignment: center; vertical-alignment: center;
         width: 100%; height: 100%; overflow: elide;
-        color: !root.enabled ? Design.disabled-ink : root.foreground;
-        font-weight: root.active ? 600 : 500;
+        color: !root.enabled ? Design.disabled-ink : Styles.foreground(root.tone);
+        font-weight: root.active ? Design.strong-weight : Design.medium-weight;
     }
 }
 
@@ -305,8 +328,8 @@ export component Tab inherits Rectangle {
         x: 8px; width: root.width - 16px; height: root.height;
         text: root.text; font-size: Design.body-size;
         horizontal-alignment: center; vertical-alignment: center; overflow: elide;
-        color: !root.enabled ? Design.disabled-ink : root.active ? (root.accent ? Design.accent-ink : Design.ink) : Design.text-muted;
-        font-weight: root.active ? 600 : 500;
+        color: !root.enabled ? Design.disabled-ink : root.active ? (root.accent ? Design.accent-ink : Design.selected-ink) : Design.text-muted;
+        font-weight: root.active ? Design.strong-weight : Design.medium-weight;
     }
     Rectangle {
         width: root.active ? clamp(root.width - 16px, 0px, 24px) : 0px;
@@ -474,7 +497,7 @@ export component AppButton inherits Rectangle {
         if root.icon >= 0: Ico { kind: root.icon; tint: root.foreground; }
         Text {
             text: root.text; font-size: root.small ? Design.subtitle-size : Design.body-size;
-            font-weight: root.primary ? 600 : 400;
+            font-weight: root.primary ? Design.strong-weight : Design.regular-weight;
             min-width: self.preferred-width;
             vertical-alignment: center; horizontal-alignment: center; overflow: elide;
             color: root.foreground;
@@ -486,7 +509,7 @@ export component AppButton inherits Rectangle {
 export component SettingHeader inherits HorizontalLayout {
     in property <string> title;
     in property <string> detail;
-    in property <brush> detail-tone: Design.text-muted;
+    in property <Tone> detail-tone: Tone.secondary;
     in property <int> icon;
     min-height: Design.control-height;
     vertical-stretch: 0;
@@ -495,8 +518,8 @@ export component SettingHeader inherits HorizontalLayout {
 
     Ico { kind: root.icon; width: 20px; height: 20px; tint: Design.text-muted; }
     VerticalLayout { horizontal-stretch: 1; min-width: 0px; alignment: center;
-        Label { text: root.title; font-size: Design.section-size; font-weight: 600; overflow: elide; }
-        if root.detail != "": Muted { text: root.detail; color: root.detail-tone; wrap: char-wrap; }
+        Label { text: root.title; typography: TextRole.section; overflow: elide; }
+        if root.detail != "": Muted { text: root.detail; tone: root.detail-tone; wrap: char-wrap; }
     }
     @children
 }
@@ -511,13 +534,13 @@ export component FileTaskBar inherits Surface {
 
     CardContent { padding-top: Design.space-sm; padding-bottom: Design.space-sm; spacing: Design.space-xs;
         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-            Dot { tone: root.busy ? Design.accent : Design.muted-2; }
+            Dot { tone: root.busy ? Tone.accent : Tone.quiet; }
             VerticalLayout { horizontal-stretch: 1; min-width: 0px;
-                Label { text: root.status; overflow: elide; font-weight: 600; }
+                Label { text: root.status; overflow: elide; emphasized: true; }
                 Muted { text: root.detail; wrap: no-wrap; overflow: elide; }
             }
             if root.busy && root.progress >= 0: Label {
-                text: round(root.progress * 100) + "%"; font-weight: 600; color: Design.accent-ink;
+                text: round(root.progress * 100) + "%"; emphasized: true; color: Design.accent-ink;
             }
             @children
         }
@@ -538,7 +561,7 @@ export component RuleBar inherits HorizontalLayout {
         text: label; active: root.section == index; enabled: root.enabled;
         width: label.character-count * Design.subtitle-size + 2 * Design.space-md;
         border-radius: Design.control-radius;
-        foreground: self.active ? Design.accent-ink : Design.text-muted;
+        tone: self.active ? Tone.link : Tone.secondary;
         clicked => { root.selected(index); }
     }
     Rectangle { horizontal-stretch: 1; }
@@ -706,7 +729,7 @@ export component Field inherits FieldFrame {
                     font-size: Design.body-size;
                     color: root.enabled ? Design.text : Design.disabled-ink;
                     selection-background-color: Design.accent-soft;
-                    selection-foreground-color: Design.ink;
+                    selection-foreground-color: Design.selected-ink;
                     horizontal-alignment: root.right-align ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
                     cursor-position-changed(cursor-position) => {
                         if (cursor-position.x + self.computed-x < 0px) {
@@ -744,7 +767,7 @@ export component DirectoryPicker inherits Surface {
     HorizontalLayout { padding: Design.space-sm; padding-left: Design.space-lg; padding-right: Design.space-lg;
         spacing: Design.space-md; cross-axis-alignment: center;
         Ico { width: 20px; height: 20px; tint: Design.text-muted; }
-        Label { width: 64px; text: root.title; font-weight: 600; }
+        Label { width: 64px; text: root.title; emphasized: true; }
         path-field := Field {
             placeholder-text: root.hint; enabled: root.enabled; horizontal-stretch: 1;
             edited(_) => { root.edited(); }
@@ -798,7 +821,7 @@ export component LogCard inherits Surface {
                 min-height: 36px;
                 vertical-stretch: 0;
                 Label {
-                    text: root.title; font-size: Design.section-size; font-weight: 600;
+                    text: root.title; typography: TextRole.section;
                     vertical-alignment: center; overflow: elide; horizontal-stretch: 0;
                 }
                 Muted {
@@ -838,7 +861,7 @@ export component RuleRowItem inherits Rectangle {
     HorizontalLayout { padding-left: 16px; padding-right: 16px; spacing: 16px; cross-axis-alignment: center;
         Rectangle { horizontal-stretch: 1;
             VerticalLayout { alignment: center;
-                Label { text: root.rule.title; font-weight: 600; overflow: elide; }
+                Label { text: root.rule.title; emphasized: true; overflow: elide; }
                 Muted { text: root.rule.hint; wrap: no-wrap; overflow: elide; }
             }
             if root.show-hint: Tooltip { HintTip { body: root.rule.hint; } }

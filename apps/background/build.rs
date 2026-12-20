@@ -18,6 +18,7 @@ fn main() {
         windows_brand::embed_dpi_manifest(&repo, binary);
         windows_brand::embed(&repo, binary, "秒启工具箱后台");
     }
+    #[cfg(not(feature = "live"))]
     std::thread::Builder::new()
         .name("slint-compiler".into())
         .stack_size(16 * 1024 * 1024)

@@ -13,15 +13,20 @@ export global Design {
     out property <duration> motion-selection: 150ms;
     out property <string> ui-font: "Microsoft YaHei UI";
     out property <string> mono-font: "Consolas";
+    out property <string> ocr-font: "Noto Sans Mono CJK SC";
+    out property <length> ocr-size: 16px;
+    out property <int> regular-weight: 400;
+    out property <int> medium-weight: 500;
+    out property <int> strong-weight: 600;
     out property <length> caption-size: 12px;
-    out property <length> subtitle-size: 13px;
-    out property <length> body-size: 14px;
-    out property <length> section-size: 16px;
+    out property <length> subtitle-size: 12px;
+    out property <length> body-size: 12px;
+    out property <length> section-size: 14px;
     out property <length> title-size: 20px;
-    out property <length> page-title-size: 28px;
+    out property <length> page-title-size: 20px;
     out property <length> content-max-width: 1120px;
 
-    out property <color> accent: dark ? #8CC8FA : #0063B8;
+    out property <color> accent: dark ? #8CC8FA : #0067C0;
     out property <color> accent-hover: dark ? #A0D2FB : #0059A8;
     out property <color> accent-press: dark ? #76B4E9 : #004D94;
     out property <color> on-accent: dark ? #152330 : #FFFFFF;
@@ -33,46 +38,44 @@ export global Design {
     out property <color> warning: dark ? #FCE100 : #9D5D00;
     out property <color> warning-ink: dark ? #FFE58A : #794900;
     out property <color> success: dark ? #6CCB5F : #0F7B0F;
-    out property <color> ink: dark ? #F0F3F8 : #202631;
+    // 两种主题都降低普通笔画与底色的反差，选中项保留最高对比度。
+    out property <color> ink: dark ? #E4E4E4 : #202020;
+    out property <color> selected-ink: dark ? #FFFFFF : #000000;
     out property <brush> text: ink;
-    out property <brush> text-muted: dark ? #C1CAD7 : #4F5968;
-    out property <color> muted-2: dark ? #ADB8C7 : #5D6877;
+    out property <brush> text-muted: dark ? #BDBDBD : #5F5F5F;
+    out property <color> muted-2: dark ? #B2B2B2 : #666666;
     out property <brush> bar: accent;
 
-    out property <color> canvas: dark ? #1F2227 : #F2F3F5;
-    // 主窗口使用静态中性渐变，内容卡片提供分层，不依赖桌面壁纸或系统材质。
-    out property <brush> window-backdrop: dark
-        ? @linear-gradient(145deg, #242830 0%, #1E2127 56%, #202228 100%)
-        : @linear-gradient(145deg, #EDF0F5 0%, #F2F3F5 56%, #F5F4F2 100%);
-    out property <color> workspace: dark ? #242830 : #F7F8FA;
-    out property <color> base: dark ? #2B3038 : #FFFFFF;
+    out property <color> canvas: dark ? #1C1C1C : #F3F3F3;
+    out property <color> workspace: dark ? #202020 : #FFFFFF;
+    out property <color> base: dark ? #2B2B2B : #FFFFFF;
     out property <color> card: base;
-    out property <color> sunken: dark ? #1B1D22 : #EAEDF2;
-    out property <color> inset: dark ? #252930 : #F3F5F8;
-    out property <color> soft: dark ? #30353D : #F8F9FB;
-    out property <color> line: dark ? #3C434E : #DDE2EA;
-    out property <color> line-strong: dark ? #566170 : #C3CCD8;
-    out property <color> line-soft: dark ? #373E49 : #E9EDF2;
-    out property <color> hover: dark ? #323842 : #E9EEF4;
-    out property <color> press: dark ? #3A424F : #DDE5EF;
+    out property <color> sunken: dark ? #191919 : #EBEBEB;
+    out property <color> inset: dark ? #252525 : #F5F5F5;
+    out property <color> soft: dark ? #303030 : #F9F9F9;
+    out property <color> line: dark ? #404040 : #E5E5E5;
+    out property <color> line-strong: dark ? #565656 : #D2D2D2;
+    out property <color> line-soft: dark ? #383838 : #EEEEEE;
+    out property <color> hover: dark ? #363636 : #EDEDED;
+    out property <color> press: dark ? #414141 : #E1E1E1;
     out property <color> nav-selected: dark ? #B2C5E725 : #304B6E19;
-    out property <color> nav-hover: dark ? #B2C5E712 : #304B6E0D;
-    out property <color> nav-press: dark ? #B2C5E731 : #304B6E24;
-    out property <color> nav-file: dark ? #E6BE86 : #855E2D;
-    out property <color> nav-document: dark ? #95C7EE : #28648D;
-    out property <color> nav-developer: dark ? #C2B4EE : #645590;
-    out property <color> control: dark ? #373D47 : #FFFFFF;
-    out property <color> control-line: dark ? #4D5663 : #D5DCE6;
-    out property <color> control-edge: dark ? #20242A : #C5CDD8;
-    out property <color> field-edge: dark ? #8F9BAA : #7C8796;
-    out property <color> control-hover: dark ? #434B57 : #F1F5FA;
-    out property <color> control-press: dark ? #303640 : #E8EEF6;
-    out property <color> check-line: dark ? #A7B3C3 : #758091;
-    out property <color> disabled-bg: dark ? #30353E : #E7EBF0;
-    out property <color> disabled-ink: dark ? #A1ACBB : #606B7A;
+    out property <color> rail-selected: dark ? #244B68 : #CCE8FF;
+    out property <color> nav-hover: dark ? #B2C5E712 : #0000000D;
+    out property <color> nav-press: dark ? #B2C5E731 : #00000019;
+    out property <color> rail-inactive: dark ? #414141 : #D9D9D9;
+    out property <color> rail-hover: dark ? #303D47 : #E5F3FF;
+    out property <color> control: dark ? #373737 : #FFFFFF;
+    out property <color> control-line: dark ? #505050 : #D5DCE6;
+    out property <color> control-edge: dark ? #202020 : #C5CDD8;
+    out property <color> field-edge: dark ? #999999 : #7C8796;
+    out property <color> control-hover: dark ? #424242 : #F1F5FA;
+    out property <color> control-press: dark ? #303030 : #E8EEF6;
+    out property <color> check-line: dark ? #B0B0B0 : #758091;
+    out property <color> disabled-bg: dark ? #303030 : #E7EBF0;
+    out property <color> disabled-ink: dark ? #A0A0A0 : #606B7A;
     out property <color> close-hover: #C42B1C;
     out property <color> kbd-bg: inset;
-    out property <color> pill-active: dark ? #394454 : base;
+    out property <color> pill-active: dark ? #414141 : base;
 
     out property <color> info-bg: dark ? #22394E : #E9F3FD;
     out property <color> info-line: dark ? #3E607E : #C9DEF3;
@@ -86,6 +89,27 @@ export global Design {
     out property <color> shadow: dark ? #00000066 : #0000000D;
     out property <color> shadow-pop: dark ? #00000080 : #00000029;
     out property <color> scrim: dark ? #0000008C : #00000052;
+
+    out property <brush> nav-icon-gold: @linear-gradient(155deg, #FFE176 0%, #FFBF38 52%, #E28814 100%);
+    out property <color> nav-icon-gold-depth: #B96C12;
+    out property <color> nav-icon-gold-fold: #FFF1B3;
+    out property <brush> nav-icon-blue: @linear-gradient(145deg, #65BBFF 0%, #2589EC 48%, #1760CE 100%);
+    out property <color> nav-icon-blue-depth: #2051A6;
+    out property <color> nav-icon-blue-fold: #BAE4FF;
+    out property <brush> nav-icon-teal: @linear-gradient(145deg, #65E1DA 0%, #239FAE 54%, #167B91 100%);
+    out property <color> nav-icon-teal-depth: #0D6779;
+    out property <brush> nav-icon-orange: @linear-gradient(145deg, #FF965D 0%, #F56236 48%, #CF3E2E 100%);
+    out property <brush> nav-icon-red: @linear-gradient(145deg, #FF9BA3 0%, #EC585F 50%, #BB233F 100%);
+    out property <color> nav-icon-red-depth: #981F37;
+    out property <color> nav-icon-red-paper: #FFD9DC;
+    out property <brush> nav-icon-violet: @linear-gradient(145deg, #838CFF 0%, #6562E7 50%, #5938C6 100%);
+    out property <color> nav-icon-violet-fold: #CDD2FF;
+    out property <brush> nav-icon-green: @linear-gradient(145deg, #70CE8D 0%, #29A764 48%, #137C49 100%);
+    out property <color> nav-icon-green-depth: #19613F;
+    out property <brush> nav-icon-gray: @linear-gradient(145deg, #ACB5C1 0%, #84909E 46%, #596577 100%);
+    out property <color> nav-icon-gray-depth: #4F5B6A;
+    out property <color> nav-icon-gray-light: #D9E0E8;
+    out property <color> nav-icon-highlight: #F7FBFF;
 
     // 实心控件按禁用 → 按下 → 悬停 → 静止的优先级取色。
     public pure function control-fill(enabled: bool, emphasized: bool, hovered: bool, pressed: bool) -> color {

@@ -1,14 +1,14 @@
 import { ListView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Field, HintTip, Label, Muted, Surface, Pill } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, AppButton, CardContent, Field, HintTip, Label, Muted, Surface, Pill } from "../widgets.slint";
 import { CodeAgentSharing as S } from "./codeagent-sharing.slint";
 
 component ImportChoice inherits HorizontalLayout {
     in property <int> confirm-kind;
     in-out property <bool> replace;
     spacing: 8px; cross-axis-alignment: center;
-    Rectangle {
-        background: Design.inset; border-radius: Design.control-radius; horizontal-stretch: 0;
+    Panel {
+        appearance: PanelStyle.inset; border-radius: Design.control-radius; horizontal-stretch: 0;
         HorizontalLayout { padding: 2px; spacing: 2px;
             Pill { text: "增量导入"; width: 76px; active: !root.replace; enabled: root.confirm-kind == 0 && S.ready && !S.accounts-busy;
                 clicked => { root.replace = false; } }
@@ -17,7 +17,7 @@ component ImportChoice inherits HorizontalLayout {
         }
     }
     Label { text: root.replace ? S.account-replace : S.account-merge;
-        color: root.replace ? Design.danger-ink : Design.text;
+        tone: root.replace ? Tone.error : Tone.normal;
         min-width: 0px; horizontal-stretch: 1; wrap: char-wrap; }
 }
 
@@ -28,20 +28,20 @@ component AccountColumns inherits HorizontalLayout {
     in property <bool> editable;
     in property <int> confirm-kind;
     padding-left: 8px; padding-right: 8px; spacing: 8px; cross-axis-alignment: center;
-    Label { text: root.header ? "序号" : root.position; color: Design.text-muted; width: 48px;
-        font-weight: root.header ? 600 : 400; }
+    Label { text: root.header ? "序号" : root.position; tone: Tone.secondary; width: 48px;
+        emphasized: root.header; }
     Label {
-        text: root.header ? "账号" : root.account; color: root.header ? Design.text-muted : Design.text;
-        font-weight: root.header ? 600 : 400;
+        text: root.header ? "账号" : root.account; tone: root.header ? Tone.secondary : Tone.normal;
+        emphasized: root.header;
         horizontal-stretch: 1; min-width: 0px; overflow: elide;
         accessible-role: text; accessible-label: self.text;
         if root.confirm-kind == 0 && !root.header: Tooltip { HintTip { body: root.account; } }
     }
     if root.header: Label {
-        text: "操作"; width: 56px; color: Design.text-muted; font-weight: 600; horizontal-alignment: center;
+        text: "操作"; width: 56px; tone: Tone.secondary; emphasized: true; horizontal-alignment: center;
     }
     if !root.header: Pill {
-        text: "删除"; foreground: Design.danger-ink; width: 56px; height: 28px;
+        text: "删除"; tone: Tone.error; width: 56px; height: 28px;
         accessible-description: root.account;
         enabled: root.confirm-kind == 0 && root.editable; clicked => { S.delete-account(root.account); }
     }
@@ -60,7 +60,7 @@ export component AllowlistPanel inherits Surface {
         padding-left: root.inset; padding-right: root.inset;
         HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
             VerticalLayout { spacing: 4px; horizontal-stretch: 1;
-                Label { text: "白名单管理"; font-weight: 600; font-size: Design.section-size; }
+                Label { text: "白名单管理"; typography: TextRole.section; }
                 if S.accounts-role != "": Muted { text: S.accounts-role; }
             }
             AppButton { text: "刷新"; icon: 12; small: true; enabled: root.confirm-kind == 0 && root.idle;
@@ -70,7 +70,7 @@ export component AllowlistPanel inherits Surface {
             AppButton { text: "导入 Excel"; primary: true; small: true; enabled: root.confirm-kind == 0 && root.idle;
                 clicked => { root.replace = false; S.account-action("import"); } }
         }
-        Rectangle { height: 1px; background: Design.line-soft; }
+        Divider { }
         if S.account-mode == "": HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
             Field { placeholder-text: "搜索账号"; icon: 8; text <=> S.account-filter;
                 height: 32px; horizontal-stretch: 1; enabled: root.confirm-kind == 0 && root.idle;
@@ -79,14 +79,14 @@ export component AllowlistPanel inherits Surface {
                 clicked => { S.account-filter = ""; S.filter-accounts(""); } }
             if S.accounts-total != "": Muted { text: "共 " + S.accounts-total + " 个  ·  匹配 " + S.accounts.length + " 个"; }
         }
-        if S.account-mode != "": Rectangle {
+        if S.account-mode != "": Panel {
             border-radius: Design.control-radius;
-            background: root.deleting || root.overwriting ? Design.danger-bg : Design.inset;
+            appearance: root.deleting || root.overwriting ? PanelStyle.error : PanelStyle.inset;
             VerticalLayout { padding: 8px; spacing: 8px;
                 Label {
                     text: root.deleting ? "删除白名单账号" : root.overwriting ? "全量覆盖白名单"
                         : S.account-mode == "preview" ? "导入预览" : "添加白名单账号";
-                    font-size: Design.section-size; font-weight: 600;
+                    typography: TextRole.section;
                 }
                 if S.account-mode == "preview": Label { text: S.account-summary; wrap: char-wrap; min-width: 0px; }
                 if S.account-mode == "preview": ImportChoice { confirm-kind: root.confirm-kind; replace <=> root.replace; }
@@ -98,7 +98,7 @@ export component AllowlistPanel inherits Surface {
                     }
                     if root.deleting || root.overwriting: Label {
                         text: root.deleting ? "确认从白名单删除 " + S.account-draft + "？" : "确认全量覆盖？" + S.account-replace;
-                        color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1;
+                        tone: Tone.error; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1;
                     }
                     if S.account-mode == "preview": Muted {
                         text: root.replace ? "移除文件中没有的账号" : "保留现有账号，自动跳过重复项";
@@ -114,9 +114,9 @@ export component AllowlistPanel inherits Surface {
                 }
             }
         }
-        if S.accounts-note != "": Muted { text: S.accounts-note; color: S.accounts-failed ? Design.danger-ink : Design.text-muted; wrap: char-wrap; min-width: 0px; }
+        if S.accounts-note != "": Muted { text: S.accounts-note; tone: S.accounts-failed ? Tone.error : Tone.secondary; wrap: char-wrap; min-width: 0px; }
         VerticalLayout { vertical-stretch: 1; min-height: 80px;
-            Rectangle { height: 32px; background: Design.inset; border-radius: Design.control-radius;
+            Panel { height: 32px; appearance: PanelStyle.inset; border-radius: Design.control-radius;
                 AccountColumns { header: true; x: 0px; width: accounts.visible-width; }
             }
             Rectangle { vertical-stretch: 1;
@@ -128,7 +128,7 @@ export component AllowlistPanel inherits Surface {
                             position: i + 1; account: account; confirm-kind: root.confirm-kind;
                             editable: root.idle;
                         }
-                        Rectangle { y: parent.height - 1px; height: 1px; background: Design.line-soft; }
+                        Panel { y: parent.height - 1px; height: 1px; appearance: PanelStyle.subtle-divider; }
                     }
                 }
                 if S.accounts.length == 0: Muted {

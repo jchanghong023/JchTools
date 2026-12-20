@@ -1,6 +1,6 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Dot, Field, FieldFrame, Ico, Label, Muted, Surface } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, BodyInput, TextRole, AppButton, CardContent, Dot, Field, FieldFrame, Ico, Label, Muted, Surface } from "../widgets.slint";
 
 export struct ClipLogRow {
     time: string,
@@ -109,7 +109,7 @@ component DraftEditor inherits FieldFrame {
             width: max(0px, parent.width - 2 * Design.space-md); height: max(0px, parent.height - 2 * Design.space-sm);
             content-width: self.visible-width;
             content-height: max(self.visible-height, input.preferred-height + 4px);
-            input := TextInput {
+            input := BodyInput {
                 x: 0px; y: 0px;
                 width: max(0px, draft-scroll.visible-width - Design.space-lg);
                 height: draft-scroll.content-height;
@@ -119,10 +119,6 @@ component DraftEditor inherits FieldFrame {
                 single-line: false;
                 wrap: word-wrap;
                 page-height: draft-scroll.visible-height;
-                font-size: Design.body-size;
-                color: root.enabled ? Design.text : Design.disabled-ink;
-                selection-background-color: Design.accent-soft;
-                selection-foreground-color: Design.ink;
                 accessible-label: "剪贴板草稿";
                 accessible-placeholder-text: "输入文字、粘贴剪贴板内容，或将文件拖到此窗口";
                 edited => { root.track-selection(); ClipBridge.edited(self.text); }
@@ -155,7 +151,6 @@ component DraftEditor inherits FieldFrame {
             if input.text == "" && !input.has-focus: Muted {
                 x: 0px; y: 0px;
                 width: input.width;
-                font-size: Design.body-size;
                 text: input.accessible-placeholder-text;
             }
         }
@@ -199,7 +194,7 @@ export component CrossClipboardPage inherits ScrollView {
                     spacing: 8px; cross-axis-alignment: center;
                     VerticalLayout {
                         horizontal-stretch: 1; spacing: 2px;
-                        Label { text: "仓库配置"; font-weight: 600; }
+                        Label { text: "仓库配置"; emphasized: true; }
                         Muted {
                             text: root.saved-address == "" ? "尚未设置仓库地址" : root.configuration-open ? "已设置仓库地址" : "已保存仓库地址";
                         }
@@ -260,19 +255,19 @@ export component CrossClipboardPage inherits ScrollView {
                 HorizontalLayout {
                     vertical-stretch: 0;
                     spacing: Design.space-sm; cross-axis-alignment: center;
-                    Label { text: "发送草稿"; font-weight: 600; horizontal-stretch: 1; }
+                    Label { text: "发送草稿"; emphasized: true; horizontal-stretch: 1; }
                     Muted { text: "回车换行  ·  Ctrl+Enter 发送"; wrap: no-wrap; }
                 }
                 if ClipBridge.parts.length > 0: ListView {
                     height: min(3, ClipBridge.parts.length) * root.attachment-row-height;
-                    for part[i] in ClipBridge.parts: Rectangle {
+                    for part[i] in ClipBridge.parts: Panel {
                         height: root.attachment-row-height;
-                        background: i == ClipBridge.editing ? Design.accent-soft : Design.base;
+                        appearance: i == ClipBridge.editing ? PanelStyle.editing : PanelStyle.card;
                         HorizontalLayout {
                             spacing: Design.space-sm;
                             padding-left: Design.space-sm; padding-right: Design.space-lg;
                             cross-axis-alignment: center;
-                            Label { text: part.kind; font-weight: 600; }
+                            Label { text: part.kind; emphasized: true; }
                             Label {
                                 horizontal-stretch: 1; min-width: 0px;
                                 text: i == ClipBridge.editing ? "正在下方编辑" : part.preview;
@@ -308,12 +303,12 @@ export component CrossClipboardPage inherits ScrollView {
                     VerticalLayout {
                         horizontal-stretch: 1; spacing: 2px;
                         Label {
-                            font-size: Design.subtitle-size;
+                            typography: TextRole.note;
                             text: ClipBridge.preparing ? "正在读取原件…" : "合计 " + ClipBridge.byte-count + " 字节  ·  最多 1 MB";
                         }
                         if ClipBridge.too-large: Label {
                             text: "合计超过 1 MB，请移除部分内容后再发。";
-                            font-size: Design.subtitle-size; color: Design.danger-ink;
+                            typography: TextRole.note; tone: Tone.error;
                             wrap: word-wrap;
                         }
                         if !ClipBridge.too-large: Muted { text: "原件不加密，仅发到可信私有仓库。接收端自动转文字。"; }
@@ -349,7 +344,7 @@ export component CrossClipboardPage inherits ScrollView {
             vertical-stretch: 0;
             padding-left: Design.space-xs; padding-right: Design.space-xs;
             spacing: Design.space-sm; cross-axis-alignment: center;
-            Dot { tone: ClipBridge.paused || root.saved-address == "" ? Design.muted-2 : Design.accent; }
+            Dot { tone: ClipBridge.paused || root.saved-address == "" ? Tone.quiet : Tone.accent; }
             Muted {
                 min-width: 0px; horizontal-stretch: 1;
                 wrap: no-wrap; max-lines: 1; overflow: elide;
@@ -358,12 +353,11 @@ export component CrossClipboardPage inherits ScrollView {
         }
         if ClipBridge.error != "": Surface {
             vertical-stretch: 0;
-            background: Design.danger-bg;
-            border-color: Design.danger-line;
+            appearance: PanelStyle.error;
             HorizontalLayout {
                 padding: Design.space-sm; padding-left: Design.space-md; spacing: Design.space-sm;
                 cross-axis-alignment: start;
-                Ico { kind: 22; tint: Design.danger; }
+                Ico { kind: 22; tone: Tone.failure; }
                 error-scroll := ScrollView {
                     height: min(120px, error-text.preferred-height);
                     min-width: 0px; horizontal-stretch: 1;
@@ -373,7 +367,7 @@ export component CrossClipboardPage inherits ScrollView {
                         x: 0px; y: 0px;
                         width: max(0px, error-scroll.visible-width - Design.space-lg);
                         height: self.preferred-height;
-                        text: ClipBridge.error; color: Design.danger-ink;
+                        text: ClipBridge.error; tone: Tone.error;
                         wrap: char-wrap;
                     }
                 }
@@ -386,7 +380,7 @@ export component CrossClipboardPage inherits ScrollView {
                 padding-top: Design.space-sm; padding-bottom: Design.space-sm;
                 HorizontalLayout {
                     spacing: 8px; cross-axis-alignment: center;
-                    Label { text: "收发日志"; font-weight: 600; }
+                    Label { text: "收发日志"; emphasized: true; }
                     Muted { text: "仅保留本次运行的最近 10 条"; horizontal-stretch: 1; }
                     AppButton {
                         small: true; subtle: true;
@@ -401,12 +395,12 @@ export component CrossClipboardPage inherits ScrollView {
                     spacing: 8px;
                     for row[i] in ClipBridge.logs: VerticalLayout {
                         spacing: 4px;
-                        Rectangle { height: 1px; background: Design.line-soft; }
+                        Divider { }
                         HorizontalLayout {
                             spacing: 12px; cross-axis-alignment: center;
                             VerticalLayout {
                                 spacing: 2px; horizontal-stretch: 1;
-                                Label { text: row.result; font-weight: 600; min-width: 0px; wrap: char-wrap; }
+                                Label { text: row.result; emphasized: true; min-width: 0px; wrap: char-wrap; }
                                 Muted { text: row.time + "  ·  " + (row.size != "" ? row.size + "  ·  " : "") + row.elapsed; }
                                 if row.summary != "": Muted { text: row.summary; min-width: 0px; wrap: char-wrap; }
                             }

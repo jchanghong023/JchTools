@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Dot, Label, Muted, ScrollMark, Surface } from "../widgets.slint";
+import { Tone, PanelStyle, Panel, TextRole, AppButton, CardContent, Dot, Label, Muted, ScrollMark, Surface } from "../widgets.slint";
 
 export struct RedClipboardView {
     status: string,
@@ -22,19 +22,19 @@ export struct RedClipboardRecord {
 component UploadRow inherits HorizontalLayout {
     in property <RedClipboardRecord> record;
     in property <bool> heading;
-    private property <brush> ink: root.heading ? Design.text-muted : Design.text;
+    private property <Tone> content-tone: root.heading ? Tone.secondary : Tone.normal;
     vertical-stretch: 0;
     padding-top: Design.space-xs;
     padding-bottom: Design.space-xs;
     spacing: Design.space-md;
-    Label { text: root.record.time; width: 144px; color: root.ink; }
-    Label { text: root.record.kind; width: 36px; color: root.ink; }
-    Label { text: root.record.size; width: 96px; color: root.ink; horizontal-alignment: right; }
-    Label { text: root.record.outcome; width: 76px; color: root.ink; }
+    Label { text: root.record.time; width: 144px; tone: root.content-tone; }
+    Label { text: root.record.kind; width: 36px; tone: root.content-tone; }
+    Label { text: root.record.size; width: 96px; tone: root.content-tone; horizontal-alignment: right; }
+    Label { text: root.record.outcome; width: 76px; tone: root.content-tone; }
     Label {
         text: root.record.reason;
         horizontal-stretch: 1;
-        color: Design.text-muted;
+        tone: Tone.secondary;
         wrap: char-wrap;
     }
 }
@@ -53,15 +53,15 @@ export component RedZoneClipboardPage inherits VerticalLayout {
     HorizontalLayout {
         spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
         Dot {
-            tone: root.operation != "" ? Design.warning
-                : root.view.error != "" || root.command-error != "" ? Design.danger
-                : root.view.active ? Design.success : Design.muted-2;
+            tone: root.operation != "" ? Tone.caution
+                : root.view.error != "" || root.command-error != "" ? Tone.failure
+                : root.view.active ? Tone.success : Tone.quiet;
         }
         Label {
             text: root.operation != "" ? root.operation
                 : root.view.status == "" ? "正在查询后台状态…" : root.view.status;
             min-width: 0px; horizontal-stretch: 1; overflow: elide;
-            font-size: Design.section-size; font-weight: 600;
+            typography: TextRole.section;
         }
         AppButton {
             text: "启动"; primary: true;
@@ -76,8 +76,7 @@ export component RedZoneClipboardPage inherits VerticalLayout {
     }
     if root.command-error != "" || root.view.error != "": Surface {
         vertical-stretch: 0;
-        background: Design.danger-bg;
-        border-color: Design.danger-line;
+        appearance: PanelStyle.error;
         error-scroll := ScrollView {
             height: min(160px, error-content.preferred-height);
             content-width: self.visible-width;
@@ -87,12 +86,12 @@ export component RedZoneClipboardPage inherits VerticalLayout {
                 padding-left: Design.space-lg; padding-right: Design.space-lg;
                 spacing: Design.space-xs;
                 alignment: start;
-                Label { text: "错误详情"; color: Design.danger-ink; font-weight: 600; }
+                Label { text: "错误详情"; tone: Tone.error; emphasized: true; }
                 if root.command-error != "": Label {
-                    text: root.command-error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                    text: root.command-error; tone: Tone.error; min-width: 0px; wrap: char-wrap;
                 }
                 if root.view.error != "": Label {
-                    text: root.view.error; color: Design.danger-ink; min-width: 0px; wrap: char-wrap;
+                    text: root.view.error; tone: Tone.error; min-width: 0px; wrap: char-wrap;
                 }
             }
         }
@@ -118,7 +117,7 @@ export component RedZoneClipboardPage inherits VerticalLayout {
             Surface {
                 vertical-stretch: 0;
                 CardContent { spacing: Design.space-xs;
-                    Label { text: "最近上传记录"; font-size: Design.section-size; font-weight: 600; }
+                    Label { text: "最近上传记录"; typography: TextRole.section; }
                     if root.records.length == 0: Muted {
                         text: root.view.read-failed ? "暂时无法读取记录"
                             : root.view.status == "" ? "正在读取记录…" : "暂无上传记录";
@@ -130,7 +129,7 @@ export component RedZoneClipboardPage inherits VerticalLayout {
                         }
                         for record in root.records: VerticalLayout {
                             vertical-stretch: 0;
-                            Rectangle { height: 1px; background: Design.line; }
+                            Panel { height: 1px; appearance: PanelStyle.divider; }
                             UploadRow { record: record; }
                         }
                     }

@@ -1,16 +1,16 @@
 import { Design } from "../theme.slint";
-import { Dot, Label } from "../widgets.slint";
+import { Tone, Dot, Label } from "../widgets.slint";
 
 export component StateLabel inherits Rectangle {
     in property <string> caption;
     in property <bool> good;
     in property <bool> caution;
     in property <bool> failed;
-    property <brush> tone: root.failed ? Design.danger-ink : root.good ? Design.success : root.caution ? Design.warning-ink : Design.text-muted;
+    property <Tone> tone: root.failed ? Tone.error : root.good ? Tone.success : root.caution ? Tone.warning : Tone.secondary;
     min-height: 24px; min-width: 0px; horizontal-stretch: 0;
     HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
         Dot { tone: root.tone; width: 6px; height: 6px; }
-        Label { text: root.caption; color: root.tone; wrap: word-wrap; min-width: 0px; }
+        Label { text: root.caption; tone: root.tone; wrap: word-wrap; min-width: 0px; }
     }
 }
 

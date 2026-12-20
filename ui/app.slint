@@ -28,9 +28,10 @@ import { ProxyManagementPage } from "./pages/proxy-management.slint";
 export { RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 export { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
-import { Label, Muted, PageTitle, Surface, BrandBadge, Ico, Dot, NavItem, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
+import { Tone, PanelStyle, Panel, StyledWindow, TextRole, Label, Muted, PageTitle, Surface, BrandBadge, Ico, Dot, Pill, Tab, ProgressBar, CaptionButton, HintTip, AppButton, Check, Field, Kbd, LogCard, RuleRowItem } from "./widgets.slint";
+import { NavItem } from "./navigation.slint";
 
-component MessageBar inherits Rectangle {
+component MessageBar inherits Panel {
     in property <bool> error;
     in property <string> message;
     in property <bool> enabled;
@@ -38,33 +39,30 @@ component MessageBar inherits Rectangle {
     min-height: 40px;
     vertical-stretch: 0;
     border-radius: Design.control-radius;
-    background: root.error ? Design.danger-bg : Design.info-bg;
+    appearance: root.error ? PanelStyle.error : PanelStyle.info;
     border-width: 1px;
-    border-color: root.error ? Design.danger-line : Design.info-line;
     HorizontalLayout {
         padding: 8px; padding-left: 12px; padding-right: 10px;
         spacing: 12px; cross-axis-alignment: center;
-        Ico { kind: root.error ? 22 : 1; tint: root.error ? Design.danger : Design.accent; width: 18px; height: 18px; }
-        Text { text: root.message; wrap: word-wrap; color: root.error ? Design.danger-ink : Design.accent-ink;
+        Ico { kind: root.error ? 22 : 1; tone: root.error ? Tone.failure : Tone.accent; width: 18px; height: 18px; }
+        Label { text: root.message; wrap: word-wrap; tone: root.error ? Tone.error : Tone.link;
             horizontal-stretch: 1; vertical-alignment: center; }
         AppButton { text: "关闭"; small: true; enabled: root.enabled; clicked => { root.dismissed(); } }
     }
 }
 
-export component AppWindow inherits Window {
+export component AppWindow inherits StyledWindow {
     title: "秒启工具箱";
     icon: @image-url("../resources/app-icon.png");
     no-frame: true;
     resize-border-width: 6px;
     preferred-width: 1120px; preferred-height: 720px;
     min-width: 960px; min-height: 620px;
-    background: Design.window-backdrop;
-    default-font-family: Design.ui-font;
-    default-font-size: Design.body-size;
     // 当前文件页的编辑值，切换时由 Rust 存取各工具自己的草稿。
     in-out property <string> directory;
     in-out property <string> organizer-directory-draft;
     in-out property <string> extract-directory-draft;
+    in property <bool> window-active: false;
     in property <PageKey> active-page: PageKey.organizer;
     in property <string> active-page-title;
     in-out property <int> panel: 0;
@@ -413,7 +411,7 @@ export component AppWindow inherits Window {
     callback window-drag-start(length,length);
     callback window-drag-move(length,length);
     property <length> caption-area: 138px;
-    property <length> rail-width: 216px;
+    property <length> rail-width: 180px;
     private property <bool> open-welink-key;
     property <length> page-padding: 24px;
     // 普通页面共用 1120px 内容列宽；CodeAgent 按原型保持整幅工作区。
@@ -484,21 +482,27 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
-        // 标题栏、侧栏和内容背景连贯，分区由留白和内容卡片区分。
-        Rectangle {
+        Panel {
             height: 46px;
+            appearance: PanelStyle.canvas;
             HorizontalLayout {
                 padding-left: 16px;
                 spacing: 10px;
                 cross-axis-alignment: center;
                 BrandBadge { width: 20px; height: 20px; }
-                Label { text: "秒启工具箱"; font-weight: 600; vertical-alignment: center; }
+                Label { text: "秒启工具箱"; emphasized: true; vertical-alignment: center; }
             }
         }
         HorizontalLayout {
             // 搜索固定在顶端，工具列表独立滚动，设置与关于始终可达。
             Rectangle {
                 width: root.rail-width;
+                // 切换工具会重建搜索结果，选择焦点不能只保存在被替换的行上。
+                rail-focus := FocusScope {
+                    focus-on-tab-navigation: false;
+                    focus-on-click: false;
+                }
+                Panel { x: parent.width - 1px; width: 1px; appearance: PanelStyle.divider; }
                 VerticalLayout {
                     padding: 12px; spacing: 4px;
                     if root.tool-count > 5: Field {
@@ -513,35 +517,36 @@ export component AppWindow inherits Window {
                         content-width: self.visible-width;
                         VerticalLayout {
                             width: tool-scroll.visible-width;
-                            spacing: root.height < 700px ? 0px : 2px;
+                            spacing: 0px;
                             for tool[index] in root.tools: VerticalLayout {
                                 // 注册表按类别排列；过滤后只给尚有结果的类别加标题。
                                 if index == 0 || root.tools[index - 1].category != tool.category: HorizontalLayout {
-                                    height: root.height < 700px ? 20px : 22px;
+                                    height: root.height < 700px ? 20px : 26px;
                                     padding-left: 12px; padding-top: root.height < 700px ? 0px : 4px;
-                                    Muted { text: tool.category-name; font-size: Design.caption-size; color: Design.muted-2; font-weight: 600; vertical-alignment: center; }
+                                    padding-bottom: root.height < 700px ? 0px : 4px;
+                                    Muted { text: tool.category-name; typography: TextRole.caption; tone: Tone.quiet; vertical-alignment: center; }
                                 }
                                 NavItem {
-                                    height: min(30px, 26px + floor((root.height - 620px) / 14px) * 1px);
+                                    height: root.height < 700px ? min(30px, 26px + floor((root.height - 620px) / 14px) * 1px) : Design.compact-control-height;
                                     text: tool.name;
                                     icon: root.tool-icon(tool.page);
-                                    icon-tint: tool.category == ToolCategory.files ? Design.nav-file
-                                        : tool.category == ToolCategory.documents ? Design.nav-document : Design.nav-developer;
+                                    window-active: root.window-active;
+                                    selection-focused: rail-focus.has-focus;
                                     active: tool.page == root.active-page;
                                     enabled: root.confirm-kind == 0 && !root.update-handoff;
-                                    clicked => { root.navigation(tool.page); }
+                                    clicked => { rail-focus.focus(); root.navigation(tool.page); }
                                 }
                             }
                             if root.tools.length == 0: VerticalLayout {
                                 padding: 12px; spacing: 4px; alignment: start;
-                                Label { text: "未找到匹配的工具"; font-weight: 600; font-size: Design.subtitle-size; }
+                                Label { text: "未找到匹配的工具"; emphasized: true; typography: TextRole.note; }
                                 Muted { text: "换个关键词，或清空搜索。"; }
                             }
                         }
                     }
-                    Rectangle { height: 1px; background: Design.line; }
-                    NavItem { height: 32px; text: "设置"; icon: 13; active: root.active-page == PageKey.settings; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.settings); } }
-                    NavItem { height: 32px; text: "关于"; icon: 1; active: root.active-page == PageKey.about; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.about); } }
+                    Panel { height: 1px; appearance: PanelStyle.strong-divider; }
+                    NavItem { window-active: root.window-active; text: "设置"; icon: 13; active: root.active-page == PageKey.settings; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.settings); } }
+                    NavItem { window-active: root.window-active; text: "关于"; icon: 1; active: root.active-page == PageKey.about; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.about); } }
                 }
             }
             // ===== 内容区 =====
@@ -991,9 +996,9 @@ if root.active-page == PageKey.git: GitPage {
         }
     }
     // U-10：窗口内展开覆盖内容区；标题栏保留，关闭任务的确认层仍在最上方。
-    if root.log-expanded: Rectangle {
+    if root.log-expanded: Panel {
         y: 46px; width: 100%; height: parent.height - 46px;
-        background: Design.canvas;
+        appearance: PanelStyle.canvas;
         TouchArea { }
         VerticalLayout { padding: 16px;
             LogCard {
@@ -1014,8 +1019,8 @@ if root.active-page == PageKey.git: GitPage {
         }
     }
     // 确认层是唯一的模态层：任务运行中收到关闭请求时（confirm-kind=3）显示在最上层。
-    if root.confirm-kind != 0: Rectangle {
-        background: Design.scrim;
+    if root.confirm-kind != 0: Panel {
+        appearance: PanelStyle.scrim;
         TouchArea { }
         // 风险提示紧邻确认操作，不随详情滚动。停止任务不需要勾选，使用紧凑布局。
         Surface {
@@ -1026,20 +1031,19 @@ if root.active-page == PageKey.git: GitPage {
             summary-size := Label {
                 visible: false; width: 656px; text: root.confirm-text; wrap: word-wrap;
             }
-            background: Design.card;
-            Rectangle {
+            Panel {
                 y: parent.height - self.height; height: 76px; width: 100%;
-                background: Design.canvas;
+                appearance: PanelStyle.canvas;
                 border-bottom-left-radius: Design.panel-radius;
                 border-bottom-right-radius: Design.panel-radius;
-                Rectangle { y: 0px; height: 1px; background: Design.line; }
+                Panel { y: 0px; height: 1px; appearance: PanelStyle.divider; }
             }
             VerticalLayout { padding-left: 24px; padding-right: 24px; padding-top: 20px; padding-bottom: 24px; spacing: 12px;
                 VerticalLayout { vertical-stretch: 1; spacing: 8px;
-                    Label { vertical-stretch: 0; text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; font-size: Design.title-size; font-weight: 600; vertical-alignment: center; }
+                    Label { vertical-stretch: 0; text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; typography: TextRole.title; vertical-alignment: center; }
                     TextEdit {
                         text: root.confirm-text; read-only: true; vertical-stretch: 1;
-                        font-size: Design.body-size; wrap: word-wrap;
+                        wrap: word-wrap;
                     }
                     // 清点中及零发现都不允许执行，不把未发现的压缩包误报为待删除。
                     if root.confirm-kind != 1 || !root.confirm-pending: Label {
@@ -1047,7 +1051,7 @@ if root.active-page == PageKey.git: GitPage {
                             : root.confirm-kind == 2 ? "删除不经回收站，无法恢复"
                             : root.confirm-kind == 3 ? "已完成的操作不会自动回滚"
                             : "覆盖后无法恢复原内容";
-                        color: Design.danger-ink; font-weight: 600; vertical-stretch: 0;
+                        tone: Tone.error; emphasized: true; vertical-stretch: 0;
                     }
                 }
                 // 关闭确认不处理目录文件，不需要确认勾选；解压按 X-05 只删完整成功的原包及分卷，

@@ -98,12 +98,14 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 | 完整本地调试 | `./scripts/prepare-dev.ps1`。默认 Debug（含性能埋点），使用 `-Debug:$false` 可组装 Release。脚本打印本次独占的 `.tmp/prepare-dev-<唯一ID>/payload/` 和三个程序入口路径，从该目录运行 `JchTools.exe` 或 `jchocr.exe`。不需要 ISCC，不安装、不写启动项或 WindowsApps，不是便携交付。 |
 | 生成本地安装包 | 另装 Inno Setup 6（`ISCC.exe`），运行 `./scripts/package-windows.ps1`。默认 Release，输出 `dist/秒启工具箱-安装版-x64-<版本>-<UTC时间戳>.exe`；可加 `-Debug`，或用 `-DestinationRoot` 指定独占输出目录。本地打包与 `check.yml` 的构建均不是正式发布。 |
 
+只有 Release 安装包使用原生编译的界面。直接运行、`cargo build --release`、本地调试组装和 Debug 快照均动态解释主窗口和截图窗口。在源码仓库内运行时，保存界面文件后直接在原窗口预览，不需要截图或重启；语法错误会保留上一次可用的界面。修改 Rust 代码或改变与 Rust 交互的属性、回调和数据类型后需要重新构建。脱离源码目录的调试程序使用构建时内嵌的界面。
+
 两种组装使用相同的基础组件、清单和校验。`-Offline` 仅复用匹配并通过校验的 Xberg 锁与下载、7-Zip 输入及 Rust/Cargo 缓存；缺输入即失败，不确认引擎最新。正式发布必须在线锁定当时最新的正式 Xberg，不能用离线或 Debug 构建替代。
 
 | 工程入口 | 职责 |
 |---|---|
-| [`apps/desktop/main.rs`](apps/desktop/main.rs) → [`crates/gui/`](crates/gui/) | 根包的 `JchTools` 入口和前台装配。[`ui/app.slint`](ui/app.slint) 由独立的 [`crates/ui/`](crates/ui/) 生成 Rust 界面代码，仅输出到构建目录。 |
-| [`apps/background/`](apps/background/) → [`crates/screenshot/`](crates/screenshot/) | 后台 Cargo 目标 `jchtools-background` 的实际产物在完整组装时命名为 `JchTools.Background.exe`，承载托盘、更新、后台能力和共享引擎。截图热键、捕获和结果窗属于截图功能；结果窗由后台构建脚本从 [`apps/background/ui/result.slint`](apps/background/ui/result.slint) 生成。旧 `snap-ocr-worker.exe` 仅用于识别和迁移，不是另一个可运行入口。 |
+| [`apps/desktop/main.rs`](apps/desktop/main.rs) → [`crates/gui/`](crates/gui/) | 根包的 `JchTools` 入口和前台装配。[`ui/app.slint`](ui/app.slint) 由独立的 [`crates/ui/`](crates/ui/) 提供开发预览和发布界面。 |
+| [`apps/background/`](apps/background/) → [`crates/screenshot/`](crates/screenshot/) | 后台 Cargo 目标 `jchtools-background` 的实际产物在完整组装时命名为 `JchTools.Background.exe`，承载托盘、更新、后台能力和共享引擎。截图热键、捕获和结果窗属于截图功能；结果窗使用 [`apps/background/ui/result.slint`](apps/background/ui/result.slint)，与主窗口按相同模式构建。旧 `snap-ocr-worker.exe` 仅用于识别和迁移，不是另一个可运行入口。 |
 | [`apps/jchocr/`](apps/jchocr/) | 独立控制台入口 `jchocr.exe`，与前台共用同一安装的后台和推理资产。 |
 | [`crates/foundation/`](crates/foundation/) · [`crates/assets/`](crates/assets/) · [`crates/xberg/`](crates/xberg/) | 分别维护应用身份、路径和工具运行合同、共享资产及更新、推理相关代码。侧栏和后台共用[工具与能力目录](crates/foundation/src/tool_catalog.rs)；托盘、更新等非工具能力不进入工具列表。 |
 

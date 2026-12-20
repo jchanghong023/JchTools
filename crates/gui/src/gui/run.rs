@@ -414,6 +414,11 @@ fn observe_first_frame(
     let weak = ui.as_weak();
     let mut redraw = !supported;
     ui.window().on_winit_window_event(move |_, event| {
+        if let slint::winit_030::winit::event::WindowEvent::Focused(active) = event {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_window_active(*active);
+            }
+        }
         frame_window_event(
             event,
             super::exit_paused(),

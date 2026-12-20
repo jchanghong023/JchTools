@@ -1,5 +1,5 @@
 import { Design } from "../theme.slint";
-import { AppButton, CardContent, Field, Label, Muted, Surface } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, AppButton, CardContent, Field, Label, Muted, Surface } from "../widgets.slint";
 import { CodeAgentSharing as Sharing, StateLabel } from "./codeagent-sharing.slint";
 
 component ModelAction inherits AppButton {
@@ -24,7 +24,7 @@ export component SettingsPanel inherits VerticalLayout {
 
     Surface { vertical-stretch: 0;
         CardContent { padding-left: root.inset; padding-right: root.inset;
-            Label { text: "共享限制"; font-size: Design.section-size; font-weight: 600; }
+            Label { text: "共享限制"; typography: TextRole.section; }
             HorizontalLayout { spacing: 16px; cross-axis-alignment: start;
                 VerticalLayout { spacing: Design.space-xs; horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
                     Label { text: "最大共享并发数"; }
@@ -43,7 +43,7 @@ export component SettingsPanel inherits VerticalLayout {
             }
             HorizontalLayout { spacing: 12px; cross-axis-alignment: start;
                 VerticalLayout { spacing: 4px; horizontal-stretch: 1; min-width: 0px;
-                    if root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; }
+                    if root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; tone: Tone.error; wrap: char-wrap; min-width: 0px; }
                     Muted { text: "共享并发默认 3，可调低以预留直连并发。"; }
                     if Sharing.limit != "": Muted { text: "在途请求可能使当日用量超过上限。"; }
                 }
@@ -59,7 +59,7 @@ export component SettingsPanel inherits VerticalLayout {
         CardContent { padding-left: root.inset; padding-right: root.inset;
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 Label { text: Sharing.is-center ? "模型管理" : "模型目录";
-                    font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1;
+                    typography: TextRole.section; horizontal-stretch: 1;
                     accessible-role: text; accessible-label: self.text; }
                 if Sharing.is-center: AppButton { text: "恢复默认列表"; small: true; enabled: root.confirm-kind == 0 && root.editable;
                     clicked => { root.limits-feedback = false; Sharing.restore-models(); }
@@ -70,7 +70,7 @@ export component SettingsPanel inherits VerticalLayout {
                     : "尚未同步，请到「模型共享」点击「测试连通性」获取目录。";
             }
             if Sharing.model != "" && Sharing.catalog-stale: Muted {
-                text: "本次未能更新目录，仍显示上次同步的模型。"; color: Design.warning-ink;
+                text: "本次未能更新目录，仍显示上次同步的模型。"; tone: Tone.warning;
             }
             if Sharing.is-center: HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
                 ModelField {
@@ -83,12 +83,12 @@ export component SettingsPanel inherits VerticalLayout {
                     clicked => { root.limits-feedback = false; Sharing.add-model(); }
                 }
             }
-            if !root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; }
+            if !root.limits-feedback && Sharing.failed: Muted { text: Sharing.status; tone: Tone.error; wrap: char-wrap; min-width: 0px; }
             if Sharing.models.length > 0: VerticalLayout {
-                Rectangle { height: 32px; background: Design.inset; border-radius: Design.control-radius;
+                Panel { height: 32px; appearance: PanelStyle.inset; border-radius: Design.control-radius;
                     HorizontalLayout { padding-left: 8px; padding-right: 8px; cross-axis-alignment: center;
-                        Label { text: "模型 ID"; color: Design.text-muted; font-weight: 600; horizontal-stretch: 1; }
-                        if Sharing.is-center: Label { text: "操作"; color: Design.text-muted; font-weight: 600; width: 164px; horizontal-alignment: center; }
+                        Label { text: "模型 ID"; tone: Tone.secondary; emphasized: true; horizontal-stretch: 1; }
+                        if Sharing.is-center: Label { text: "操作"; tone: Tone.secondary; emphasized: true; width: 164px; horizontal-alignment: center; }
                     }
                 }
                 for name[index] in Sharing.models: VerticalLayout {
@@ -112,7 +112,7 @@ export component SettingsPanel inherits VerticalLayout {
                             text: name; min-width: 0px; horizontal-stretch: 1; wrap: char-wrap;
                         }
                         if (!Sharing.is-center || Sharing.edit-index != index) && Sharing.default-index == index: Label {
-                            text: "默认"; color: Design.text-muted; width: 68px; horizontal-alignment: center;
+                            text: "默认"; tone: Tone.secondary; width: 68px; horizontal-alignment: center;
                         }
                         if Sharing.is-center && Sharing.edit-index != index && Sharing.default-index != index: ModelAction {
                             text: "设为默认"; width: 68px; enabled: root.confirm-kind == 0 && root.editable;
@@ -135,7 +135,7 @@ export component SettingsPanel inherits VerticalLayout {
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    Rectangle { height: 1px; background: Design.line-soft; }
+                    Divider { }
                 }
             }
         }

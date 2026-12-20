@@ -1,6 +1,6 @@
 // MD 整理页（M 分区）：合并与拆分子页。
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, CardContent, Dot, Tab, ProgressBar, AppButton, Check, Field, LogCard } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, Label, Muted, Surface, CardContent, Dot, Tab, ProgressBar, AppButton, Check, Field, LogCard } from "../widgets.slint";
 import { ComboBox } from "std-widgets.slint";
 
 export component MdPage inherits VerticalLayout {
@@ -36,7 +36,7 @@ export component MdPage inherits VerticalLayout {
 
     Rectangle {
         height: 34px;
-        Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: Design.line; }
+        Panel { y: parent.height - 1px; height: 1px; width: 100%; appearance: PanelStyle.divider; }
         HorizontalLayout { spacing: Design.space-xs;
             Tab { text: "合并 MD"; active: root.md-subpage == 0; width: 96px; enabled: root.confirm-kind == 0; clicked => { root.md-select-subpage(0); } }
             Tab { text: "拆分 MD"; active: root.md-subpage == 1; width: 96px; enabled: root.confirm-kind == 0; clicked => { root.md-select-subpage(1); } }
@@ -47,13 +47,13 @@ export component MdPage inherits VerticalLayout {
     Surface { vertical-stretch: 0;
         CardContent {
             if root.md-subpage == 0: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                Label { width: root.form-label-width; text: "输入目录"; font-weight: 600; }
+                Label { width: root.form-label-width; text: "输入目录"; emphasized: true; }
                 Field { text <=> root.md-input-dir; placeholder-text: "选择或输入包含 Markdown 文件的目录，例如 D:\\Docs";
                     icon: 0; min-width: 0px; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1; }
                 AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.md-choose-input(); } }
             }
             if root.md-subpage == 1: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                Label { width: root.form-label-width; text: "输入文件"; font-weight: 600; }
+                Label { width: root.form-label-width; text: "输入文件"; emphasized: true; }
                 Field { text <=> root.md-split-file; placeholder-text: "选择要拆分的 .md 文件";
                     icon: 3; min-width: 0px; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1; }
                 AppButton { text: "选择文件…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.md-split-choose-file(); } }
@@ -63,34 +63,34 @@ export component MdPage inherits VerticalLayout {
                 Muted { text: "按创建时间从早到晚合并，同一时间按相对路径自然排序（2.md 在 10.md 前）。"; min-width: 0px; horizontal-stretch: 1; }
             }
 
-            Rectangle { height: 1px; background: Design.line-soft; }
+            Divider { }
             if root.md-subpage == 0: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                Label { width: root.form-label-width; text: "输出目录"; font-weight: 600; }
+                Label { width: root.form-label-width; text: "输出目录"; emphasized: true; }
                 Field { text <=> root.md-output-dir; placeholder-text: "合并结果保存位置";
                     icon: 0; min-width: 0px; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1; }
                 AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.md-choose-output(); } }
             }
             if root.md-subpage == 1: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                Label { width: root.form-label-width; text: "输出目录"; font-weight: 600; }
+                Label { width: root.form-label-width; text: "输出目录"; emphasized: true; }
                 Field { text <=> root.md-split-dir; placeholder-text: "分片保存位置";
                     icon: 0; min-width: 0px; enabled: root.confirm-kind == 0 && !root.busy; horizontal-stretch: 1; }
                 AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && !root.busy; clicked => { root.md-split-choose-dir(); } }
             }
             if root.md-subpage == 0: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                Label { width: root.form-label-width; text: "文件名"; font-weight: 600; }
+                Label { width: root.form-label-width; text: "文件名"; emphasized: true; }
                 Field { text <=> root.md-output-name; width: 200px; enabled: root.confirm-kind == 0 && !root.busy; }
                 Rectangle { horizontal-stretch: 1; }
             }
             if root.md-subpage == 1: VerticalLayout { spacing: Design.space-xs;
                 HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                    Label { width: root.form-label-width; text: "单文件上限"; font-weight: 600; }
+                    Label { width: root.form-label-width; text: "单文件上限"; emphasized: true; }
                     Field { text <=> root.md-split-size; width: 104px; right-align: true; enabled: root.confirm-kind == 0 && !root.busy; }
                     ComboBox { model: ["KB", "MB"]; current-index: root.md-split-unit; width: 88px; height: Design.control-height;
                         enabled: root.confirm-kind == 0 && !root.busy; selected(value) => { root.md-split-unit = self.current-index; } }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if root.md-split-error != "": HorizontalLayout { padding-left: root.form-field-inset;
-                    Label { text: root.md-split-error; color: Design.danger-ink; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
+                    Label { text: root.md-split-error; tone: Tone.error; wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
                 }
             }
             HorizontalLayout { padding-left: root.form-field-inset;
@@ -109,11 +109,11 @@ export component MdPage inherits VerticalLayout {
         expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
 
     VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
-        Rectangle { height: 1px; background: Design.line; }
+        Panel { height: 1px; appearance: PanelStyle.divider; }
         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-            Dot { tone: root.busy ? Design.accent : Design.muted-2; }
+            Dot { tone: root.busy ? Tone.accent : Tone.quiet; }
             VerticalLayout { horizontal-stretch: 1; min-width: 0px;
-                Label { text: root.status; overflow: elide; font-weight: 600; }
+                Label { text: root.status; overflow: elide; emphasized: true; }
                 Muted { text: root.metrics; wrap: no-wrap; overflow: elide; }
             }
             if root.busy: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }

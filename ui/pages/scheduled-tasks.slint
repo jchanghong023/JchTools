@@ -1,7 +1,7 @@
 import { ScrollView, ComboBox, TextEdit } from "std-widgets.slint";
 import { Design } from "../theme.slint";
 import { ScheduledTaskRow, ScheduledRunRow } from "../model.slint";
-import { Label, Muted, PageTitle, Surface, CardContent, Ico, AppButton, Check, Field, ProgressBar } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, Label, Muted, PageTitle, Surface, CardContent, Ico, AppButton, Check, Field, ProgressBar } from "../widgets.slint";
 
 component TaskFormRow inherits HorizontalLayout {
     in property <string> title;
@@ -14,7 +14,7 @@ component TaskFormRow inherits HorizontalLayout {
     }
     VerticalLayout { spacing: Design.space-xs; min-width: 0px; horizontal-stretch: 1;
         @children
-        if root.error != "": Muted { text: root.error; color: Design.danger-ink; wrap: char-wrap; }
+        if root.error != "": Muted { text: root.error; tone: Tone.error; wrap: char-wrap; }
     }
 }
 
@@ -87,11 +87,11 @@ export component ScheduledTasksPage inherits ScrollView {
         : (root.scheduled-error == "超时必须是正整数" || root.scheduled-error == "超时必须是范围内的正整数"
             || root.scheduled-error == "超时时间必须为有效的正整数秒") ? "timeout"
         : "";
-    function result-ink(value: string) -> color {
-        return value == "成功" ? Design.success
-            : value == "失败" ? Design.danger-ink
-            : value == "超时" ? Design.warning-ink
-            : Design.text-muted;
+    function result-tone(value: string) -> Tone {
+        return value == "成功" ? Tone.success
+            : value == "失败" ? Tone.error
+            : value == "超时" ? Tone.warning
+            : Tone.secondary;
     }
     VerticalLayout { width: root.visible-width; spacing: Design.space-md; padding-right: Design.space-md; padding-bottom: Design.space-sm;
         HorizontalLayout { height: 48px; spacing: Design.space-sm; cross-axis-alignment: center;
@@ -122,7 +122,7 @@ export component ScheduledTasksPage inherits ScrollView {
             content-height: scheduled-error-label.height;
             scheduled-error-label := Label {
                 x: 0px; y: 0px; width: error-scroll.visible-width - Design.space-md; height: self.preferred-height;
-                text: root.scheduled-error; color: Design.danger-ink; wrap: char-wrap;
+                text: root.scheduled-error; tone: Tone.error; wrap: char-wrap;
             }
         }
 
@@ -132,7 +132,7 @@ export component ScheduledTasksPage inherits ScrollView {
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
                     Label {
                         text: root.log-task-name == "" ? "执行历史与日志" : "执行历史与日志 · " + root.log-task-name;
-                        font-size: Design.section-size; font-weight: 600; horizontal-stretch: 1;
+                        typography: TextRole.section; horizontal-stretch: 1;
                         min-width: 0px; wrap: no-wrap; overflow: elide;
                     }
                     scheduled-close-logs-button := AppButton { text: "关闭日志"; small: true; enabled: root.confirm-kind == 0; clicked => { root.scheduled-log-open = false; root.log-task-name = ""; } }
@@ -143,10 +143,10 @@ export component ScheduledTasksPage inherits ScrollView {
                     content-width: self.visible-width;
                     VerticalLayout { width: run-scroll.visible-width;
                         padding-right: root.scheduled-runs.length > 3 ? Design.space-md : 0px;
-                        for run in root.scheduled-runs: Rectangle {
+                        for run in root.scheduled-runs: Panel {
                             vertical-stretch: 0;
                             border-radius: Design.control-radius;
-                            background: run.id == root.scheduled-selected-run ? Design.nav-selected : transparent;
+                            appearance: run.id == root.scheduled-selected-run ? PanelStyle.selected : PanelStyle.plain;
                             HorizontalLayout { padding: Design.space-xs; padding-left: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: center;
                                 scheduled-run-summary := Label { text: (run.id == root.scheduled-selected-run ? "当前 · " : "") + run.summary;
                                     wrap: char-wrap; min-width: 0px; horizontal-stretch: 1; }
@@ -170,7 +170,7 @@ export component ScheduledTasksPage inherits ScrollView {
         if root.show-exceed: Surface {
             vertical-stretch: 0;
             CardContent {
-                Label { text: "Exceed 锁屏保活试验"; font-size: Design.section-size; font-weight: 600; }
+                Label { text: "Exceed 锁屏保活试验"; typography: TextRole.section; }
                 Muted { text: "仅限获准使用。锁屏每满 1 分钟尝试左击一次，解锁清零。远程内容变化可能导致误点，投递成功也可能断线。"; }
                 Label { wrap: word-wrap; text: root.exceed-status; }
                 if root.exceed-selection != "": Muted { text: "待启用 · " + root.exceed-selection; }
@@ -187,7 +187,7 @@ export component ScheduledTasksPage inherits ScrollView {
         if root.scheduled-editor-open: Surface {
             vertical-stretch: 0;
             CardContent {
-                Label { text: "任务配置"; font-size: Design.section-size; font-weight: 600; vertical-stretch: 0; }
+                Label { text: "任务配置"; typography: TextRole.section; vertical-stretch: 0; }
                 TaskFormRow { title: "任务名称"; error: root.field-error == "name" ? root.scheduled-error : "";
                     scheduled-name-field := Field { text <=> root.scheduled-name; placeholder-text: "输入任务名称"; enabled: root.confirm-kind == 0 && root.ready; }
                 }
@@ -217,7 +217,7 @@ export component ScheduledTasksPage inherits ScrollView {
                             clicked => { root.scheduled-advanced = !root.scheduled-advanced; } }
                     }
                 }
-                if root.scheduled-advanced: Rectangle { height: 1px; background: Design.line-soft; }
+                if root.scheduled-advanced: Divider { }
                 if root.scheduled-advanced: HorizontalLayout { spacing: Design.space-lg; cross-axis-alignment: start; vertical-stretch: 0;
                     TaskFormRow { title: "执行 Shell"; width: 252px;
                         scheduled-shell-combo := ComboBox { model: ["cmd.exe", "powershell.exe"]; current-index: root.scheduled-shell; enabled: root.confirm-kind == 0 && root.ready;
@@ -231,7 +231,7 @@ export component ScheduledTasksPage inherits ScrollView {
                     Muted { text: "每行填写一组 KEY=VALUE"; }
                     scheduled-environment-input := TextEdit { text <=> root.scheduled-environment; height: 84px; read-only: root.scheduled-pending; enabled: root.confirm-kind == 0; }
                 }
-                Rectangle { height: 1px; background: Design.line-soft; }
+                Divider { }
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px;
                     Rectangle { horizontal-stretch: 1; }
                     scheduled-save-button := AppButton { text: "保存任务"; primary: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-save(); } }
@@ -243,9 +243,9 @@ export component ScheduledTasksPage inherits ScrollView {
         if root.scheduled-rows.length == 0 && !root.scheduled-editor-open: Surface {
             vertical-stretch: 0;
             VerticalLayout { padding: 32px; spacing: 8px; cross-axis-alignment: center;
-                Ico { kind: 14; width: 28px; height: 28px; tint: Design.text-muted; }
-                Label { text: "暂无任务"; font-size: Design.section-size; font-weight: 600; }
-                Muted { text: "选择「新增任务」，填写命令并设置执行周期。"; font-size: Design.subtitle-size; }
+                Ico { kind: 14; width: 28px; height: 28px; tone: Tone.secondary; }
+                Label { text: "暂无任务"; typography: TextRole.section; }
+                Muted { text: "选择「新增任务」，填写命令并设置执行周期。"; }
             }
         }
         if root.scheduled-rows.length > 0: Surface {
@@ -261,30 +261,30 @@ export component ScheduledTasksPage inherits ScrollView {
                 }
                 for task in root.scheduled-rows: scheduled-task-card := VerticalLayout {
                     vertical-stretch: 0;
-                    Rectangle { height: 1px; background: Design.line-soft; }
+                    Divider { }
                     VerticalLayout { padding: root.table-padding; spacing: 4px;
                         if root.compact: VerticalLayout { spacing: 4px;
-                            Label { text: task.name; font-weight: 600; wrap: word-wrap; min-width: 0px; }
+                            Label { text: task.name; emphasized: true; wrap: word-wrap; min-width: 0px; }
                             HorizontalLayout { vertical-stretch: 0; spacing: Design.space-md; cross-axis-alignment: start;
                                 Muted { text: "周期 " + task.period; wrap: no-wrap; }
                                 Muted { text: task.enabled ? "已启用" : "已禁用"; wrap: no-wrap; }
                                 Label { text: task.state; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px;
-                                    color: task.running ? Design.accent-ink : Design.text; }
+                                    tone: task.running ? Tone.link : Tone.normal; }
                             }
                             HorizontalLayout { vertical-stretch: 0; spacing: Design.space-md; cross-axis-alignment: start;
                                 Label { text: "上次结果：" + (task.result == "" ? "—" : task.result); wrap: word-wrap; min-width: 0px; horizontal-stretch: 1;
-                                    color: root.result-ink(task.result); }
+                                    tone: root.result-tone(task.result); }
                                 Muted { text: "下次执行：" + task.next-run; wrap: no-wrap; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
                             }
                         }
                         if !root.compact: HorizontalLayout { spacing: root.column-gap; cross-axis-alignment: start; vertical-stretch: 0;
-                            scheduled-task-name := Label { text: task.name; font-weight: 600; wrap: word-wrap; width: root.flexible-columns * 0.55; }
+                            scheduled-task-name := Label { text: task.name; emphasized: true; wrap: word-wrap; width: root.flexible-columns * 0.55; }
                             scheduled-task-period := Label { text: task.period; width: root.period-width; wrap: word-wrap; }
                             Muted { text: task.enabled ? "已启用" : "已禁用"; width: root.enabled-width; }
                             scheduled-task-state := Label { text: task.state; width: root.state-width; wrap: word-wrap;
-                                color: task.running ? Design.accent-ink : Design.text; }
+                                tone: task.running ? Tone.link : Tone.normal; }
                             scheduled-task-result := Label { text: task.result; wrap: word-wrap; width: root.flexible-columns * 0.45;
-                                color: root.result-ink(task.result); }
+                                tone: root.result-tone(task.result); }
                             scheduled-task-next := Muted { text: task.next-run; width: root.next-width; wrap: no-wrap; overflow: elide; }
                         }
                         HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
