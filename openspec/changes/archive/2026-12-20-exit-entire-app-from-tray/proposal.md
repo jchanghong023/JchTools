@@ -1,6 +1,6 @@
 # Proposal
 
-退出行为已由[三进程生命周期变更](../archive/2026-12-19-unify-three-process-lifecycle/proposal.md)定稿。本条目保留原提议及待验收项，重叠规格与已批准要求对齐，不再另行变更退出行为。
+退出行为已由[三进程生命周期变更](../2026-12-19-unify-three-process-lifecycle/proposal.md)定稿。本条目保留原提议及待验收项，重叠规格与已批准要求对齐，不再另行变更退出行为。
 
 ## Why
 
