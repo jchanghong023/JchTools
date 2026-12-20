@@ -467,6 +467,7 @@ fn update_progress_persists_and_notification_failure_does_not_discard_ready_inst
             assert_eq!(notified_dir, dir);
             assert_eq!(notified_version, version);
             assert_eq!(shared_status(dir), Status::Ready(version.into()));
+            assert_eq!(observe(dir)?, Status::Checking, "锁释放前不允许立即安装");
             Err("通知不可用".into())
         },
     )?;

@@ -13,6 +13,8 @@ categories.workspace = true
 
 [features]
 default = []
+# 将前台和命令内嵌的本批清单与不嵌入自身摘要的宿主分开缓存。
+bundled-host = []
 perf-tracing = ["jchtools-foundation/perf-tracing"]
 
 [dependencies]

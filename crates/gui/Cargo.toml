@@ -45,7 +45,7 @@ open = { workspace = true, optional = true }
 jchtools-ui = { workspace = true }
 jchtools-foundation = { workspace = true, features = ["download-http"] }
 jchtools-file-core = { workspace = true }
-jchtools-assets = { workspace = true }
+jchtools-assets = { workspace = true, features = ["bundled-host"] }
 jchtools-xberg = { workspace = true }
 jchtools-codeagent = { workspace = true }
 jchtools-cross-clipboard = { workspace = true }

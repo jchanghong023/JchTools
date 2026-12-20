@@ -32,6 +32,8 @@ struct Fixture {
     installer_exit: RefCell<Option<Box<ExitObserver>>>,
     keeper_exited: Cell<bool>,
     host_exited: Cell<bool>,
+    allow_termination: Cell<bool>,
+    terminated: Cell<Option<u32>>,
     host_reply: RefCell<Option<String>>,
     host_requests: RefCell<Vec<(u32, String)>>,
     foreground_busy: Cell<bool>,
@@ -52,6 +54,7 @@ impl Fixture {
             gate: Rc::new(Cell::new(0)), parent: Cell::new(INSTALLER), launcher: Cell::new(LAUNCHER),
             clock: Cell::new(Instant::now()), on_wait: RefCell::new(None), installer_exit: RefCell::new(None),
             keeper_exited: Cell::new(false), host_exited: Cell::new(false), host_reply: RefCell::new(None),
+            allow_termination: Cell::new(false), terminated: Cell::new(None),
             host_requests: RefCell::new(Vec::new()), foreground_busy: Cell::new(false),
         };
         fixture.process(DESKTOP, fixture.running.join(DESKTOP_EXE), true);
@@ -112,6 +115,13 @@ impl MaintenanceSystem for Fixture {
             HOST => { assert_eq!(timeout, Duration::from_secs(5)); Ok(self.host_exited.get()) }
             _ => panic!("cannot wait for another process"),
         }
+    }
+    fn terminate_idle_host(&self, pid: u32, original: &Process) -> Result<(), String> {
+        assert_eq!(original.id, pid);
+        self.terminated.set(Some(pid));
+        if !self.allow_termination.get() { return Err("无法释放".into()); }
+        self.host_exited.set(true);
+        Ok(())
     }
     fn processes(&self, mut visit: impl FnMut(u32, &OsStr) -> Result<(), String>) -> Result<(), String> {
         for entry in self.processes.borrow().iter() {
@@ -289,6 +299,26 @@ fn default_logs_reconstruct_host_refusal_timeout_exit_and_single_use_recovery() 
     }
     assert_eq!(info.matches("event=maintenance_host_exited").count(), 1);
     assert_eq!(info.matches("event=maintenance_recovery_consumed").count(), 1);
+}
+
+#[test]
+fn only_a_committed_idle_host_of_this_attempt_can_be_reaped() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("handoff-first");
+    let attempt = fixture.update(&path);
+    fixture.allow_termination.set(true);
+    fixture.process(HOST, fixture.running.join(BACKGROUND_EXE), true);
+    assert!(attempt.stop_idle_with(&fixture, || unreachable!()).is_err());
+    assert_eq!(fixture.terminated.get(), None);
+    mark(&path, "host-committed", b"first").unwrap();
+    save(&path, PLAN, &StoppedHost { pid: HOST + 1, recovery: recovery() }).unwrap();
+    assert!(attempt.stop_idle_with(&fixture, || unreachable!()).is_err());
+    assert_eq!(fixture.terminated.get(), None);
+    fs::remove_file(path.join(PLAN)).unwrap();
+    save(&path, PLAN, &StoppedHost { pid: HOST, recovery: recovery() }).unwrap();
+    attempt.stop_idle_with(&fixture, || unreachable!()).unwrap();
+    assert_eq!(fixture.terminated.get(), Some(HOST));
+    assert_eq!(fs::read(path.join("host-exited")).unwrap(), b"first");
 }
 
 fn exercise_host_stop_and_recovery() {

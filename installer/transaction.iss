@@ -208,7 +208,7 @@ end;
 
 procedure BuildValuePlan;
 var
-  Protocol, Icon, Command: String;
+  Protocol: String;
 begin
   SetArrayLength(Values, 0);
   Protocol := '{#UpdateProtocolKey}\shell\open\command';
@@ -249,7 +249,7 @@ begin
     (ExistingValue('{#InstallLocationKey}', 'InstallDir') = '') then Exit;
   LogFile := ChangeFileExt(OldUninstaller, '.dat');
   ControllerParams := '--installer-legacy-cli ' + AddQuotes(LogFile) + ' ' +
-    AddQuotes('{#AppIdentifier}') + ' ' + AddQuotes(Cli);
+    AddQuotes('{#AppIdentifier}') + ' ' + AddQuotes(Cli) + ' ' + AddQuotes(ActiveDir);
   if not Exec(BundledController, ControllerParams, ExpandConstant('{tmp}'), SW_HIDE,
     ewWaitUntilTerminated, Code) then RaiseException('无法核实旧版 OCR 命令归属：' + SysErrorMessage(Code));
   Log(Format('旧卸载清单核实：尝试=%s 文件=%s 命令=%s 结果=%d', [Attempt, LogFile, Cli, Code]));

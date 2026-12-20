@@ -269,6 +269,8 @@ fn observe_with(
                 return Ok(state);
             }
         }
+        // 安装包已落盘，但生成系统通知仍持有更新锁，不能提前展示可点击的安装按钮。
+        Status::Ready(_) if lock(dir)?.is_none() => return Ok(Status::Checking),
         Status::Current => return Ok(state),
         _ => (),
     }

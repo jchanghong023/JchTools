@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tomllib
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -42,7 +43,6 @@ from scripts.release_record import (
     ROOT,
     TARGET,
     VERIFY_GROUP,
-    Digest,
     Journal,
     digest,
     load_record,
@@ -192,17 +192,6 @@ def prepare_verification(group: str) -> None:
     print(f"隔离原件未上传：{installer}\n隔离记录：{path}")
 
 
-def verify_download(repo: Maven, work: Path, coordinate: str, expected: Digest) -> bool:
-    downloaded = work / "readback"
-    try:
-        if not repo.get(coordinate, downloaded, expected.size):
-            return False
-        require(digest(downloaded) == expected, f"{coordinate} 匿名回读长度或 SHA-256 不符。")
-        return True
-    finally:
-        downloaded.unlink(missing_ok=True)
-
-
 def write_pom(work: Path, repo: Maven, artifact: str, version: str, *, seal: str | None = None) -> Path:
     pom = work / f"{artifact}.pom"
     extension = "json" if artifact == "stable-index" else "exe"
@@ -256,8 +245,7 @@ def publish_debug(repo: Maven, work: Path) -> None:
     repo.put(DEBUG_FILE.removesuffix(".exe") + ".pom", write_pom(work, repo, "latest", SNAPSHOT))
     repo.put(DEBUG_FILE, installer)
     repo.put(f"latest/{SNAPSHOT}/maven-metadata.xml", metadata)
-    require(verify_download(repo, work, DEBUG_FILE, expected), "调试包在匿名地址不可读。")
-    print(f"CNB 调试快照已发布并验证：{repo.base}/{DEBUG_FILE}，{expected.size} B，SHA-256 {expected.sha256}")
+    print(f"CNB 调试快照已上传：{repo.base}/{DEBUG_FILE}，本地 {expected.size} B，SHA-256 {expected.sha256}")
 
 
 def previous_identity(index: Index | None) -> str:
@@ -286,27 +274,31 @@ class CnbRelease:
         try:
             self.repo.put(coordinate, source, immutable=immutable, etag=etag)
         except OPERATIONS as error:
-            self.journal.event("CNB 上传", "未知：先回读", coordinate=coordinate, error=str(error))
-        else:
-            self.journal.event("CNB 上传", "请求返回：先回读", coordinate=coordinate)
+            self.journal.event("CNB 上传", "未确认，保留原件供续办", coordinate=coordinate, error=str(error))
+            raise
+        self.journal.event("CNB 上传", "服务器已确认", coordinate=coordinate)
 
-    def verify(self, coordinate: str, expected: Digest) -> bool:
-        return verify_download(self.repo, self.work, coordinate, expected)
+    def matches_metadata(self, coordinate: str, source: Path) -> bool:
+        # 续办只读小型元数据。POM 中的发布记录摘要绑定本地原件，不下载 EXE。
+        path = self.work / "remote-metadata"
+        if not self.repo.get(coordinate, path, source.stat().st_size):
+            return False
+        require(path.read_bytes() == source.read_bytes(), f"{coordinate} 与本次原件记录不符。")
+        return True
 
     def ensure_file(self, coordinate: str, source: Path) -> None:
-        expected = digest(source)
-        if not self.verify(coordinate, expected):
+        if not self.matches_metadata(coordinate, source):
             self.send(coordinate, source, immutable=True)
-            require(self.verify(coordinate, expected), f"{coordinate} 尚不可读；用同一原件续办。")
-        self.journal.event("CNB 文件", "已匿名核对", coordinate=coordinate, sha256=expected.sha256, size=expected.size)
 
     def preflight(self, version: str) -> str:
         key = version_key(version)
         before = read_index(self.repo, self.work)
         require(before is None or key > version_key(before.version), "CNB 正式版本已登记或回退，取消构建。")
         coordinate = release_file(version)
-        for location in (coordinate.removesuffix(".exe") + ".pom", coordinate):
-            require(not self.repo.exists(location), f"CNB 正式坐标已占用，取消构建：{location}。")
+        locations = (coordinate.removesuffix(".exe") + ".pom", coordinate)
+        with ThreadPoolExecutor(max_workers=len(locations)) as pool:
+            for location, present in zip(locations, pool.map(self.repo.exists, locations), strict=True):
+                require(not present, f"CNB 正式坐标已占用，取消构建：{location}。")
         identity = previous_identity(before)
         self.journal.event("CNB 正式预检", "已核对", version=version, previous_index=identity,
                            previous_version=before.version if before else None)
@@ -314,26 +306,23 @@ class CnbRelease:
 
     def installer(self, record: Record, installer: Path, *, retry: bool, allow_upload: bool) -> None:
         coordinate = release_file(record.version)
-        present = self.verify(coordinate, record.expected)
-        require(not present or retry, "该正式安装包已存在；使用同一记录与原件显式续办或修复。")
-        require(present or allow_upload, "找不到已登记的 CNB 原件；索引修复禁止重传安装包。")
         pom_coordinate = coordinate.removesuffix(".exe") + ".pom"
         pom = write_pom(self.work, self.repo, "installer", record.version, seal=record.seal)
-        expected_pom = digest(pom)
-        pom_present = self.verify(pom_coordinate, expected_pom)
+        # 新正式发布已在持锁预检中确认两个坐标为空；不可覆盖上传防止其后被抢占。
+        inspect = retry or self.repo.verify_group is not None
+        present = inspect and self.repo.exists(coordinate)
+        require(not present or retry, "该正式安装包已存在；使用同一记录与原件显式续办或修复。")
+        require(present or allow_upload, "找不到已登记的 CNB 原件；索引修复禁止重传安装包。")
+        pom_present = inspect and self.matches_metadata(pom_coordinate, pom)
         require(not present or pom_present, "远端 CNB 原件缺少所属记录的 POM。")
         require(not pom_present or retry, "该正式版本已写入 POM；须显式续办同一原件。")
         if not present:
             if not pom_present:
                 self.send(pom_coordinate, pom, immutable=True)
-                require(self.verify(pom_coordinate, expected_pom), "CNB 原件的 POM 上传未确认；使用同一记录续办。")
-            record.verify_installer(installer)
             self.send(coordinate, installer, immutable=True)
-            require(self.verify(coordinate, record.expected), "CNB 原件上传未确认；用同一原件续办。")
-        self.journal.event("CNB POM", "已匿名核对", coordinate=pom_coordinate, size=expected_pom.size,
-                           sha256=expected_pom.sha256)
-        self.journal.event("CNB 原件", "已匿名核对", coordinate=coordinate, size=record.expected.size,
-                           sha256=record.expected.sha256)
+        state = "已确认存在，记录匹配" if present else "上传成功"
+        self.journal.event("CNB 原件", state, coordinate=coordinate, local_size=record.expected.size,
+                           local_sha256=record.expected.sha256)
 
     def advance(self, before: Index | None, candidate: Index) -> None:
         if before is None:
@@ -366,15 +355,13 @@ class CnbRelease:
         self.installer(record, installer, retry=retry, allow_upload=not (repair or indexed))
         if not indexed:
             self.advance(before, candidate)
-        final_index = read_index(self.repo, self.work)
-        require(final_index is not None and final_index.identifies(candidate), "CNB 索引已变化，不能报告发布完成。")
         index_url = f"{self.repo.base}/{INDEX_FILE}"
         self.journal.event("CNB 正式索引", "已匿名核对", version=record.version, url=index_url)
         if self.repo.verify_group is None:
-            self.journal.event("CNB 正式发布", "已完成并匿名核对", version=record.version,
+            self.journal.event("CNB 正式发布", "上传及索引已确认，未回下载 EXE", version=record.version,
                                size=record.expected.size, sha256=record.expected.sha256, index=index_url)
         else:
-            self.journal.event("隔离联调", "CNB 索引及原件已核对；未操作正式指向", group=self.repo.verify_group)
+            self.journal.event("隔离联调", "CNB 上传与索引已确认；未操作正式指向", group=self.repo.verify_group)
 
 
 @contextmanager

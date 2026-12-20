@@ -112,11 +112,13 @@ fn run<G, E: std::fmt::Display>(
     if mode.as_deref().is_some_and(|mode| mode == "--installer-legacy-cli") {
         let app_id = args.next();
         let cli = args.next();
-        return match (isolated, argument, app_id, cli, args.next()) {
-            (false, Some(ledger), Some(app_id), Some(cli), None) => app_id.to_str().map_or(
+        let installed = args.next();
+        return match (isolated, argument, app_id, cli, installed, args.next()) {
+            (false, Some(ledger), Some(app_id), Some(cli), Some(directory), None) => app_id.to_str().map_or(
                 ExitCode::FAILURE,
                 |app_id| ExitCode::from(transaction_policy::legacy_cli(
                     std::path::Path::new(&ledger), app_id, std::path::Path::new(&cli),
+                    std::path::Path::new(&directory),
                 )),
             ),
             _ => ExitCode::FAILURE,

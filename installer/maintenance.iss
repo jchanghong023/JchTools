@@ -214,21 +214,29 @@ end;
 procedure CheckWritableFile(const Path: String);
 var
   Attributes: Cardinal;
-  Handle, ErrorCode: Integer;
+  Handle, ErrorCode, Retry: Integer;
 begin
   CheckPathAncestors(ExtractFileDir(Path));
   Attributes := PayloadAttributes(Path);
   if (Attributes <> $FFFFFFFF) and ((Attributes and $411) <> 0) then
     RaiseException('目标是只读文件、目录或链接，未替换：' + Path);
-  // 不创建、截断或标记删除；权限错误或共享占用一律停止。
-  Handle := OpenForReplacement(Path, $00010002, 7, 0, 3, 0, 0);
-  if Handle <> -1 then
-    ReleaseFileHandle(Handle)
-  else
+  // 仅等待短暂共享冲突和文件锁；不创建、截断或标记删除。
+  for Retry := 0 to 20 do
   begin
+    Handle := OpenForReplacement(Path, $00010002, 7, 0, 3, 0, 0);
+    if Handle <> -1 then
+    begin
+      ReleaseFileHandle(Handle);
+      Exit;
+    end;
     ErrorCode := DLLGetLastError;
-    if (ErrorCode <> 2) and (ErrorCode <> 3) then
-      RaiseException(Format('无法替换 %s（Windows %d：%s）', [Path, ErrorCode, SysErrorMessage(ErrorCode)]));
+    if (ErrorCode = 2) or (ErrorCode = 3) then Exit;
+    if ((ErrorCode <> 32) and (ErrorCode <> 33)) or (Retry = 20) then
+    begin
+      Log(Format('无法替换 %s（Windows %d：%s）', [Path, ErrorCode, SysErrorMessage(ErrorCode)]));
+      RaiseException('文件仍被占用或无法写入，原程序已保留。请稍后重试。');
+    end;
+    Sleep(100);
   end;
 end;
 

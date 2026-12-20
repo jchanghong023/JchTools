@@ -12,7 +12,7 @@ categories.workspace = true
 default-run = "jchocr"
 
 [dependencies]
-jchtools-assets = { workspace = true }
+jchtools-assets = { workspace = true, features = ["bundled-host"] }
 jchtools-foundation = { workspace = true, features = ["download-http"] }
 jchtools-xberg = { workspace = true }
 base64 = { workspace = true }

@@ -6,7 +6,11 @@ fn cargo_env(key: &str) -> String {
 /// 轻量开发嵌入仓库占位清单；完整组装为主程序和 CLI 提供本批后台的内容寻址清单。
 /// 后台本体不嵌入，启动前用清单核实随包映像。
 fn embed_snap_ocr_manifest(repository_root: &std::path::Path) {
-    let source = if let Some(override_path) = std::env::var_os("JCHTOOLS_SNAP_OCR_MANIFEST") {
+    let override_path = std::env::var_os("CARGO_FEATURE_BUNDLED_HOST").and_then(|_| {
+        println!("cargo:rerun-if-env-changed=JCHTOOLS_SNAP_OCR_MANIFEST");
+        std::env::var_os("JCHTOOLS_SNAP_OCR_MANIFEST")
+    });
+    let source = if let Some(override_path) = override_path {
         let path = std::path::PathBuf::from(override_path);
         let digest = path
             .file_name()
@@ -25,7 +29,6 @@ fn embed_snap_ocr_manifest(repository_root: &std::path::Path) {
     } else {
         repository_root.join("resources/snap-ocr-assets.json")
     };
-    println!("cargo:rerun-if-env-changed=JCHTOOLS_SNAP_OCR_MANIFEST");
     println!("cargo:rerun-if-changed={}", source.display());
     let output = std::path::PathBuf::from(cargo_env("OUT_DIR")).join("snap-ocr-assets.json");
     std::fs::copy(&source, &output)

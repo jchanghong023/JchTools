@@ -102,11 +102,12 @@ const INNO_BLOCK_HEADER: usize = 12;
 const INNO_RECORD_HEADER: usize = 10;
 const INNO_DELETE_FILE: u16 = 0x82;
 const INNO_EXISTED: u32 = 1;
-const LEDGER_LIMIT: u64 = 8 * 1024 * 1024;
+// 旧版每次升级都向同一卸载日志追加文件记录和完整安装脚本。
+const LEDGER_LIMIT: u64 = 128 * 1024 * 1024;
 const LEGACY_HELP: &str = "jchocr - 从单张图片提取文字";
 const IMAGE_LIMIT: u64 = 128 * 1024 * 1024;
 
-pub(super) fn legacy_cli(ledger: &Path, app_id: &str, cli: &Path) -> u8 {
+pub(super) fn legacy_cli(ledger: &Path, app_id: &str, cli: &Path, installed: &Path) -> u8 {
     let owned = (|| {
         let target = cli.to_str()?.replace('/', "\\");
         if !target.rsplit('\\').next()?.eq_ignore_ascii_case("jchocr.exe") {
@@ -128,9 +129,27 @@ pub(super) fn legacy_cli(ledger: &Path, app_id: &str, cli: &Path) -> u8 {
         if u64::try_from(bytes.len()).ok()? > LEDGER_LIMIT {
             return None;
         }
-        native_ledger_owns(&bytes, app_id, &target)
+        let created = native_ledger_owns(&mut bytes, app_id, &target)?;
+        // 旧版多次覆盖安装时可能只剩“原已存在”的记录，不能单凭同名文件认领。
+        Some(created || same_release(installed, cli))
     })() == Some(true);
     u8::from(!owned)
+}
+
+fn same_release(installed: &Path, cli: &Path) -> bool {
+    let manifest = installed.join("resources/snap-ocr-assets.json");
+    let Ok(meta) = fs::symlink_metadata(&manifest) else { return false };
+    if !meta.is_file() || reparse(&meta) || meta.len() > 64 * 1024 { return false; }
+    let Ok(bytes) = fs::read(manifest) else { return false };
+    if !bytes.windows(b"snap-ocr-worker".len()).any(|part| part == b"snap-ocr-worker") {
+        return false;
+    }
+    // 使用双方内嵌的整份清单（含本批后台摘要），不运行命令或读取用户配置。
+    [cli, &installed.join("JchTools.exe")].into_iter().all(|file| {
+        let Ok(meta) = fs::symlink_metadata(file) else { return false };
+        if !meta.is_file() || reparse(&meta) || meta.len() > IMAGE_LIMIT { return false; }
+        fs::read(file).is_ok_and(|image| image.windows(bytes.len()).any(|slice| slice == bytes))
+    })
 }
 
 fn looks_like_legacy_cli(mut image: File) -> io::Result<bool> {
@@ -160,7 +179,8 @@ fn looks_like_legacy_cli(mut image: File) -> io::Result<bool> {
     }
 }
 
-fn native_ledger_owns(bytes: &[u8], app_id: &str, target: &str) -> Option<bool> {
+// None 表示日志无效或没有目标记录；Some(false) 表示文件在安装前已存在。
+fn native_ledger_owns(bytes: &mut [u8], app_id: &str, target: &str) -> Option<bool> {
     let header = bytes.get(..INNO_HEADER)?;
     if !header.starts_with(b"Inno Setup Uninstall Log (b)")
         || header[64..192].split(|&byte| byte == 0).next()? != app_id.as_bytes()
@@ -170,35 +190,36 @@ fn native_ledger_owns(bytes: &[u8], app_id: &str, target: &str) -> Option<bool> 
     }
     let count = usize::try_from(word(header, 324)?).ok()?;
     let end = usize::try_from(word(header, 328)?).ok()?;
-    let mut blocks = bytes.get(INNO_HEADER..end)?;
-    let mut records = Vec::with_capacity(blocks.len());
-    while !blocks.is_empty() {
-        let size = word(blocks, 0)?;
-        if size == 0 || size > 4096 || size != !word(blocks, 4)? {
+    let blocks = bytes.get_mut(INNO_HEADER..end)?;
+    let (mut offset, mut written) = (0, 0);
+    while offset < blocks.len() {
+        let size = word(blocks, offset)?;
+        if size == 0 || size > 4096 || size != !word(blocks, offset + 4)? {
             return None;
         }
-        let next = INNO_BLOCK_HEADER + usize::try_from(size).ok()?;
-        let block = blocks.get(INNO_BLOCK_HEADER..next)?;
-        if crc(block) != word(blocks, 8)? {
+        let start = offset + INNO_BLOCK_HEADER;
+        let next = start + usize::try_from(size).ok()?;
+        if crc(blocks.get(start..next)?) != word(blocks, offset + 8)? {
             return None;
         }
-        records.extend_from_slice(block);
-        blocks = blocks.get(next..)?;
+        blocks.copy_within(start..next, written);
+        written += next - start;
+        offset = next;
     }
 
-    let mut remaining = records.as_slice();
-    let mut owned = false;
+    let mut remaining = &blocks[..written];
+    let mut owned = None;
     for _ in 0..count {
         let kind = u16::from_le_bytes(remaining.get(..2)?.try_into().ok()?);
         let flags = word(remaining, 2)?;
         let size = usize::try_from(word(remaining, 6)?).ok()?;
         let data = remaining.get(INNO_RECORD_HEADER..INNO_RECORD_HEADER.checked_add(size)?)?;
         remaining = remaining.get(INNO_RECORD_HEADER + size..)?;
-        if kind == INNO_DELETE_FILE && flags & INNO_EXISTED == 0 {
-            owned |= ledger_path(data).is_some_and(|name| paths_match(&name, target));
+        if kind == INNO_DELETE_FILE && ledger_path(data).is_some_and(|name| paths_match(&name, target)) {
+            owned = Some(owned.unwrap_or(false) || flags & INNO_EXISTED == 0);
         }
     }
-    remaining.is_empty().then_some(owned)
+    remaining.is_empty().then_some(owned).flatten()
 }
 
 fn ledger_path(data: &[u8]) -> Option<String> {
@@ -359,14 +380,14 @@ mod tests {
         let path = cli.to_string_lossy().replace('/', "\\");
         fs::write(&ledger, uninstall_fixture("app", &path, 0))?;
         fs::write(&different, format!("MZ{LEGACY_HELP}"))?;
-        assert_eq!(legacy_cli(&ledger, "app", &different), 1);
+        assert_eq!(legacy_cli(&ledger, "app", &different, ledger.parent().unwrap_or(Path::new(""))), 1);
         fs::create_dir(&cli)?;
-        assert_eq!(legacy_cli(&ledger, "app", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         fs::remove_dir(&cli)?;
         fs::write(&cli, format!("XX{LEGACY_HELP}"))?;
-        assert_eq!(legacy_cli(&ledger, "app", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         fs::write(&cli, format!("MZ{LEGACY_HELP}"))?;
-        assert_eq!(legacy_cli(temp.path(), "app", &cli), 1);
+        assert_eq!(legacy_cli(temp.path(), "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         Ok(())
     }
 
@@ -393,7 +414,7 @@ mod tests {
             uninstall_fixture_data("app", 0, &[0xfe, 0, 0, 0, 0, 0xff]),
         ] {
             fs::write(&ledger, damaged)?;
-            assert_eq!(legacy_cli(&ledger, "app", &cli), 1);
+            assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         }
         Ok(())
     }
@@ -416,6 +437,7 @@ mod tests {
                 ledger.clone().into_os_string(),
                 app_id,
                 cli.clone().into_os_string(),
+                temp.path().as_os_str().to_owned(),
             ];
             if extra {
                 args.push("unexpected".into());
@@ -437,6 +459,54 @@ mod tests {
     }
 
     #[test]
+    fn upgraded_command_requires_matching_installed_build_when_first_creation_is_missing() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let cli = root.join("jchocr.exe");
+        let path = cli.to_string_lossy().replace('/', "\\");
+        let ledger = root.join("unins000.dat");
+        let manifest = r#"{"workers":[{"id":"snap-ocr-worker","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#;
+        fs::create_dir(root.join("resources"))?;
+        fs::write(root.join("resources/snap-ocr-assets.json"), manifest)?;
+        fs::write(root.join("JchTools.exe"), format!("MZ{manifest}"))?;
+        fs::write(&ledger, uninstall_fixture("app", &path, 0x801))?;
+        fs::write(&cli, format!("MZ{LEGACY_HELP}另一个安装"))?;
+        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+        fs::write(&cli, format!("MZ{LEGACY_HELP}{manifest}"))?;
+        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
+        fs::write(root.join("JchTools.exe"), b"MZother")?;
+        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn accumulated_uninstall_history_does_not_block_owned_command() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cli = temp.path().join("jchocr.exe");
+        let ledger = temp.path().join("unins000.dat");
+        fs::write(&cli, format!("MZ{LEGACY_HELP}"))?;
+        let mut data = uninstall_fixture("app", &cli.to_string_lossy().replace('/', "\\"), 0);
+        let mut entry = vec![0; 4096];
+        entry[0] = 0x20;
+        entry[6..10].copy_from_slice(&4086u32.to_le_bytes());
+        let checksum = crc(&entry);
+        for _ in 0..2048 {
+            data.extend(4096u32.to_le_bytes());
+            data.extend((!4096u32).to_le_bytes());
+            data.extend(checksum.to_le_bytes());
+            data.extend(&entry);
+        }
+        let size = data.len() as u32;
+        data[324..328].copy_from_slice(&2049u32.to_le_bytes());
+        data[328..332].copy_from_slice(&size.to_le_bytes());
+        let check = crc(&data[..444]);
+        data[444..448].copy_from_slice(&check.to_le_bytes());
+        fs::write(&ledger, data)?;
+        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
+        Ok(())
+    }
+
+    #[test]
     fn legacy_cli_requires_exact_creation_record_and_valid_container() -> io::Result<()> {
         let sandbox = tempfile::tempdir()?;
         let ledger = sandbox.path().join("unins000.dat");
@@ -444,24 +514,24 @@ mod tests {
         let Some(path) = cli.to_str() else { return Err(io::Error::other("夹具路径不是 Unicode")) };
         let path = path.replace('/', "\\");
         fs::write(&ledger, uninstall_fixture("app-id", &path, 0))?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         fs::write(&cli, b"MZ another application")?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         // 标识跨读取块时仍能识别原程序。
         let mut image = vec![0; 8190];
         image[..2].copy_from_slice(b"MZ");
         image.extend_from_slice(LEGACY_HELP.as_bytes());
         fs::write(&cli, image)?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli), 0);
-        assert_eq!(legacy_cli(&ledger, "other-app", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
+        assert_eq!(legacy_cli(&ledger, "other-app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         fs::write(&ledger, uninstall_fixture("app-id", &path, 1))?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         fs::write(&ledger, uninstall_fixture("app-id", &format!("{path}.another"), 0))?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         let mut damaged = uninstall_fixture("app-id", &path, 0);
         damaged.pop();
         fs::write(&ledger, damaged)?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         Ok(())
     }
 }

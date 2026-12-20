@@ -81,6 +81,7 @@ trait MaintenanceSystem {
     fn parent(&self, pid: u32) -> Result<u32, String>;
     fn descends(&self, pid: u32, ancestor: u32) -> Result<bool, String>;
     fn exited(&self, process: &Self::Process, timeout: Duration) -> Result<bool, String>;
+    fn terminate_idle_host(&self, pid: u32, original: &Self::Process) -> Result<(), String>;
     fn processes(&self, visit: impl FnMut(u32, &std::ffi::OsStr) -> Result<(), String>) -> Result<(), String>;
     fn cli_image(&self) -> Result<PathBuf, String>;
     fn now(&self) -> std::time::Instant;
@@ -117,6 +118,21 @@ impl MaintenanceSystem for Windows {
     fn parent(&self, pid: u32) -> Result<u32, String> { coordinator::parent_process(pid) }
     fn descends(&self, pid: u32, ancestor: u32) -> Result<bool, String> { coordinator::descends_from(pid, ancestor) }
     fn exited(&self, process: &Self::Process, timeout: Duration) -> Result<bool, String> { exited(process, timeout) }
+    fn terminate_idle_host(&self, pid: u32, original: &OwnedHandle) -> Result<(), String> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        // SAFETY: 原进程句柄持续持有；取得终止权后再确认原进程仍在，排除 PID 复用。
+        let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if raw.is_null() { return Err(error(io::Error::last_os_error())); }
+        // SAFETY: 成功打开的句柄只交给一个所有者。
+        let target = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if exited(original, Duration::ZERO)? { return Ok(()); }
+        // SAFETY: 仅对已提交空闲退出且身份已核实的同一后台使用此句柄。
+        if unsafe { TerminateProcess(target.as_raw_handle(), 0) } == 0 {
+            return Err(error(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
     fn processes(&self, mut visit: impl FnMut(u32, &std::ffi::OsStr) -> Result<(), String>) -> Result<(), String> {
         coordinator::process_entries(|entry, name| visit(entry.th32ProcessID, name))
     }
@@ -230,7 +246,18 @@ impl<G> Attempt<G> {
                 tracing::info!(event = "maintenance_host_exit_waiting", peer_pid = *pid, timeout_ms = 5_000);
                 if !system.exited(handle, Duration::from_secs(5))? {
                     tracing::warn!(event = "maintenance_host_exit_timeout", peer_pid = *pid, timeout_ms = 5_000);
-                    return Err("统一后台尚未确认退出；未启动安装器".into());
+                    let confirmed = self.intent.target.is_some()
+                        && optional_file(&self.path, "host-committed")?.as_deref() == Some(self.intent.id.as_bytes())
+                        && read::<StoppedHost>(&self.path, PLAN)?.pid == *pid
+                        && same_session_image(system, handle)? == *image;
+                    if !confirmed { return Err("统一后台尚未确认退出；未启动安装器".into()); }
+                    verify_active(&self.path)?;
+                    tracing::warn!(event = "maintenance_idle_host_terminate", peer_pid = *pid, "后台已完成收尾，正在释放残留进程");
+                    let stopped = system.terminate_idle_host(*pid, handle);
+                    if !system.exited(handle, Duration::from_secs(5))? {
+                        tracing::error!(event = "maintenance_idle_host_still_running", peer_pid = *pid, result = ?stopped);
+                        return Err("统一后台尚未确认退出；未启动安装器".into());
+                    }
                 }
                 mark(&self.path, "host-exited", self.intent.id.as_bytes())?;
                 tracing::info!(event = "maintenance_host_exited", operation_id = %self.intent.id, peer_pid = *pid);
