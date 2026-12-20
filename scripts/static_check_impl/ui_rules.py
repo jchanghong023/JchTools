@@ -149,13 +149,15 @@ def product_naming() -> str:
     installer = read_text(ROOT / "installer/JchTools.iss")
     _check_installer_brand(installer)
     _check_delivery_names()
-    # 状态定位可由 config 委托给应用共享设置；检查实际定位方，不能要求
-    # 调用方为满足字符串检查重复维护产品目录名。
-    locator = config
-    for module in ("app_paths", "xberg_settings"):
-        if f"jchtools_foundation::{module}::state_dir()" in config:
-            locator = read_text(ROOT / f"crates/foundation/src/{module}.rs")
-            break
+    background = "JchTools.Background.exe"
+    payload = read_text(ROOT / "scripts/windows-payload.ps1")
+    if f"'{background}'" not in payload or f'"\\{background}"' not in installer:
+        detail = f"共用载荷与安装器必须使用统一后台交付文件名 {background}"
+        raise AssertionError(detail)
+    if "jchtools_foundation::app_paths::state_dir()" not in config:
+        detail = "文件功能必须使用应用共享用户目录定位"
+        raise AssertionError(detail)
+    locator = read_text(ROOT / "crates/foundation/src/app_paths.rs")
     if not re.search(r'ProjectDirs::from\(\s*""\s*,\s*""\s*,\s*"JchTools"\s*\)', locator):
         detail = '实际状态定位方的用户数据目录名必须是 "JchTools"'
         raise AssertionError(detail)

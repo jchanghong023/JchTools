@@ -5,14 +5,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from scripts.static_check_impl.common import ROOT, active_layout, mask_rust_comments, product_sources, read_text
+from scripts.static_check_impl.common import ROOT, mask_rust_comments, product_sources, read_text
+from scripts.ut_impl.workspace import BACKGROUND, DESKTOP_MAIN
 
 
 def build_rc_prefers_windows_kits() -> str:
     # 防 PATH 劫持口径：build.rs 解析 rc.exe 必须优先 Windows SDK 目录；PATH 只能
     # 作为回退（且回退时构建日志应有告警）。
     text = read_text(ROOT / "build_support/windows_brand.rs")
-    for script in ("build.rs", f"{active_layout(ROOT).background}/build.rs"):
+    for script in (Path("build.rs"), BACKGROUND / "build.rs"):
         if "windows_brand::embed(" not in read_text(ROOT / script):
             detail = f"{script} 未接入共享 Windows 图标与版本资源"
             raise AssertionError(detail)
@@ -30,12 +31,20 @@ def scope_and_delivery() -> str:
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
         "openspec/config.yaml",
+        "rust-toolchain.toml",
         "scripts/package-windows.ps1",
+        "scripts/prepare-dev.ps1",
+        "scripts/windows-payload.ps1",
         "scripts/fetch-7zip.ps1",
+        "installer/JchTools.iss",
+        "resources/markdown-assets.json",
+        "resources/snap-ocr-assets.json",
         ".github/workflows/check.yml",
+        ".github/workflows/release.yml",
     ]
-    if not all((ROOT / p).is_file() for p in required):
-        raise AssertionError
+    if missing := [path for path in required if not (ROOT / path).is_file()]:
+        detail = f"交付输入、入口或工作流缺失：{missing}"
+        raise AssertionError(detail)
     for path in sorted(product_sources(ROOT)):
         text = read_text(path)
         if "todo!(" in text or "unimplemented!(" in text:
@@ -98,9 +107,8 @@ def requirements_registry() -> str:
 
 def snap_pipe_command_sync() -> str:
     """前台控制管道的命令字面量须有后台处理分支；推理代理是独立协议."""
-    layout = active_layout(ROOT)
-    front = [ROOT / layout.desktop, *sorted(ROOT.glob("crates/gui/src/**/*.rs"))]
-    service = ROOT / layout.background / "src/service"
+    front = [ROOT / DESKTOP_MAIN, *sorted(ROOT.glob("crates/gui/src/**/*.rs"))]
+    service = ROOT / BACKGROUND / "src/service"
     server = [service.with_suffix(".rs"), *sorted(service.rglob("*.rs"))]
     sent = {
         cmd
@@ -110,11 +118,12 @@ def snap_pipe_command_sync() -> str:
     if not sent:
         detail = "前台源码未发现任何控制管道命令字面量（检查本身失效）"
         raise AssertionError(detail)
-    arms = re.compile(r'((?:"[a-z][a-z0-9_-]*"\s*\|\s*)*"[a-z][a-z0-9_-]*")\s*=>')
+    pattern = r'(?:Some\("[a-z][a-z0-9_-]*"\)|"[a-z][a-z0-9_-]*")'
+    arms = re.compile(rf"({pattern}(?:\s*\|\s*{pattern})*)\s*=>")
     handled = {
         cmd
         for path in server
-        if "tests" not in path.parts and not path.stem.startswith("tests")
+        if "tests" not in path.relative_to(ROOT).parts and not path.stem.startswith("tests")
         for arm in arms.findall(mask_rust_comments(read_text(path)))
         for cmd in re.findall(r'"([^"]+)"', arm)
     }

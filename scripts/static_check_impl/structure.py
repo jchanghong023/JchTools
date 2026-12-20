@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from collections import Counter
 from typing import TYPE_CHECKING
 
 import defusedxml.ElementTree
@@ -16,17 +17,17 @@ from scripts.static_check_impl.common import (
     MIN_CHOICE_COUNT,
     ROOT,
     SkippedError,
-    active_layout,
     is_obj_list,
     is_str,
     is_str_obj_map,
     manifest_targets,
+    mask_rust_comments,
     parse_json,
     parse_toml,
     product_sources,
     read_text,
 )
-from scripts.ut_impl.workspace import workspace_metadata
+from scripts.ut_impl.workspace import BACKGROUND, DESKTOP_MAIN, PACKAGES, workspace_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -37,7 +38,6 @@ project_manifests: Callable[[], list[Path]]
 
 
 def manifests() -> str:
-    layout = active_layout(ROOT)
     paths = project_manifests()  # noqa: F821  # 定义在入口 static_check.py，由入口导入后注入本模块属性。
     for path in paths:
         cargo_value: object = parse_toml(read_text(path))
@@ -53,7 +53,7 @@ def manifests() -> str:
                 detail = "Cargo.toml 的 workspace 必须是表"
                 raise AssertionError(detail)
             default_members = workspace.get("default-members")
-            if not is_obj_list(default_members) or len(default_members) != len(layout.packages) - 2:
+            if not is_obj_list(default_members) or len(default_members) != len(PACKAGES) - 2:
                 detail = f"default-members 必须完整覆盖根与生产包，仅排除后台和截图核心：{default_members}"
                 raise AssertionError(detail)
         manifest_targets(path, cargo_value)
@@ -61,7 +61,7 @@ def manifests() -> str:
     if cargo is None:
         detail = "缺少 cargo，工作区实际目标和独立清单未核对"
         raise SkippedError(detail)
-    _ = workspace_metadata(cargo, ROOT, layout)
+    _ = workspace_metadata(cargo, ROOT)
     return f"{len(paths)} 份产品 Cargo 清单与工作区成员、默认成员和程序目标一致；声明的源码与构建路径在场。"
 
 
@@ -78,7 +78,7 @@ def _slint_dependency(path: str, *, workspace: bool) -> dict[str, object]:
 
 
 def software_rendering() -> str:
-    background = f"{active_layout(ROOT).background}/Cargo.toml"
+    background = (BACKGROUND / "Cargo.toml").as_posix()
     for path in ("Cargo.toml", background):
         dep = _slint_dependency(path, workspace=path == "Cargo.toml")
         features = dep.get("features")
@@ -193,7 +193,7 @@ def config_schema() -> str:
 def ui_callbacks() -> str:
     ui = read_text(ROOT / "ui/app.slint")
     # GUI 组装层在真实 gui crate；bin main.rs 只是薄壳入口。
-    desktop = ROOT / active_layout(ROOT).desktop
+    desktop = ROOT / DESKTOP_MAIN
     rs = "\n".join(read_text(path) for path in [desktop, *sorted(ROOT.glob("crates/gui/src/**/*.rs"))])
     # 只有导出组件（窗口）上的回调是应用级 API；组件内部的回调在 .slint 内部接线。
     text = ui[ui.index("export component AppWindow inherits Window") :]
@@ -214,6 +214,29 @@ def ui_callbacks() -> str:
     if declared != wired:
         raise AssertionError({"missing_handlers": sorted(declared - wired), "extra_handlers": sorted(wired - declared)})
     return f"{len(declared)} declared window callbacks have Rust handlers."
+
+
+def tool_page_routes() -> str:
+    # Rust 的穷尽匹配保证每个 Tool 有映射；这里核对映射未合并或悬空。
+    registry = mask_rust_comments(read_text(ROOT / "crates/gui/src/registry.rs"))
+    page_keys = re.findall(r"\bTool::\w+\s*=>\s*PageKey::(\w+)", registry)
+    tool_pages = [re.sub(r"(?<!^)(?=[A-Z])", "-", key).lower() for key in page_keys]
+    app = read_text(ROOT / "ui/app.slint")
+    installed = Counter(
+        re.findall(
+            r"\bif\s+root\.active-page\s*==\s*PageKey\.([\w-]+)\s*:\s*(?:[\w-]+\s*:=\s*)?\w+Page\s*\{",
+            app,
+        )
+    )
+    expected = Counter({key: 1 for key in (*tool_pages, "settings", "about")})
+    duplicates = sorted(key for key, count in Counter(tool_pages).items() if count != 1 or key in {"settings", "about"})
+    if not tool_pages or duplicates or expected != installed:
+        detail = (
+            f"Slint 页面路由必须与工具映射一一对应：重复映射 {duplicates}，"
+            f"挂载缺少 {dict(expected - installed)}，多出 {dict(installed - expected)}"
+        )
+        raise AssertionError(detail)
+    return f"{len(tool_pages)} 个工具各挂载一个页面，设置与关于独立于工具导航。"
 
 
 def check_delimiters(path: Path, text: str, stack: list[str]) -> None:

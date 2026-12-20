@@ -44,7 +44,6 @@ if not __package__:
 from scripts.static_check_impl import common, misc, structure, ui_rules
 from scripts.static_check_impl.common import (
     SkippedError,
-    active_layout,
     check,
     checks,
     mask_rust_comments,
@@ -66,10 +65,12 @@ from scripts.static_check_impl.structure import (
     shell_syntax,
     software_rendering,
     sql_syntax,
+    tool_page_routes,
     ui_callbacks,
 )
 from scripts.static_check_impl.ui_rules import product_naming, slint_colors, slint_layout_width
-from scripts.ut_impl.workspace import LEGACY_LAYOUT
+from scripts.ut_impl.workspace import CLI
+from scripts.ut_impl.workspace import project_manifests as workspace_manifests
 
 ROOT = Path(__file__).resolve().parent.parent
 # 检查明细含中文；Windows CI 默认 cp1252，会把 print/写文件变成 UnicodeEncodeError。
@@ -82,7 +83,7 @@ with contextlib.suppress(AttributeError):
 
 def project_manifests() -> list[Path]:
     """独立产品清单，不扫描 vendor 或 Cargo 输出."""
-    return sorted(ROOT / manifest for manifest in active_layout(ROOT).packages)
+    return workspace_manifests(ROOT)
 
 
 def rust_sources() -> list[Path]:
@@ -121,15 +122,12 @@ def _script_network_violations(unsafe_tls: re.Pattern[str]) -> list[str]:
 
 def network_policy() -> str:
     """P-03、P-09：核对已审查的客户端构造位置，拦截常见不安全配置."""
-    layout = active_layout(ROOT)
     shared = "crates/foundation/src/download_http.rs"
     downloads = {
         "crates/assets/src/app_update/transfer/network.rs",
         "crates/assets/src/snap_ocr_assets/download.rs",
-        f"{layout.cli}/src/jchocr/download.rs",
+        (CLI / "src/jchocr/download.rs").as_posix(),
     }
-    if layout == LEGACY_LAYOUT:
-        downloads.add("crates/assets/src/snap_ocr_assets/metadata.rs")
     internal = {
         "crates/meeting-booking/src/windows.rs",
         "crates/codeagent/src/sharing/settings.rs",  # UDP bind 检查本地接口是否可用
@@ -268,6 +266,7 @@ for fn in [
     software_rendering,
     config_schema,
     ui_callbacks,
+    tool_page_routes,
     rust_lexical,
     sql_syntax,
     shell_syntax,

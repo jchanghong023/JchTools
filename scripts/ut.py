@@ -17,7 +17,7 @@ from typing import TypedDict, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scripts.ut_impl.workspace import Layout, Package, Target, product_layout, workspace_metadata
+from scripts.ut_impl.workspace import BIN_SOURCES, SOURCE_ROOTS, Package, Target, project_manifests, workspace_metadata
 
 ROOT = Path(__file__).resolve().parents[1]
 MIN_PERCENT = 90
@@ -168,12 +168,25 @@ def ranges(numbers: set[int]) -> str:
     return ",".join(parts)
 
 
-def report(layout: Layout, product: Lines, hits: Lines, directory: Path) -> bool:
+def generated_ui_only(src: Path) -> bool:
+    entry = src / "lib.rs"
+    if any(path != entry for path in src.rglob("*.rs")):
+        return False
+    code: list[str] = []
+    for line in entry.read_text(encoding="utf-8").splitlines():
+        text = line.strip()
+        if not text or text.startswith("//") or (text.startswith(("#[", "#![")) and text.endswith("]")):
+            continue
+        code.append(text)
+    return code == ["slint::include_modules!();"]
+
+
+def report(product: Lines, hits: Lines, directory: Path) -> bool:
     success = True
     missing = directory / "uncovered.txt"
-    sources = sorted(layout.source_roots.items())
+    sources = sorted(SOURCE_ROOTS.items())
     product_lines = sorted(product.items())
-    for binary, source in layout.bin_sources.items():
+    for binary, source in BIN_SOURCES.items():
         if not product.get(ROOT / source):
             print(f"{binary}: 缺少入口的产品覆盖行（{source}）", file=sys.stderr)
             success = False
@@ -188,7 +201,7 @@ def report(layout: Layout, product: Lines, hits: Lines, directory: Path) -> bool
                 if gap := lines - hits.get(path, set()):
                     missed += len(gap)
                     print(f"{path.relative_to(ROOT)}:{ranges(gap)}", file=out)
-            if not count and name == "jchtools-ui" and list(src.rglob("*.rs")) == [src / "lib.rs"]:
+            if not count and name == "jchtools-ui" and generated_ui_only(src):
                 print(f"{name}: N/A（仅生成的界面代码）")
                 continue
             covered = count - missed
@@ -265,9 +278,9 @@ def run_tests(tests: list[str], work: Path) -> bool:
 def main() -> int:
     os.chdir(ROOT)
     os.environ["CARGO_NET_OFFLINE"] = "true"
-    layout = product_layout(ROOT)
+    _ = project_manifests(ROOT)
     cargo = executable("cargo")
-    meta = workspace_metadata(cargo, ROOT, layout)
+    meta = workspace_metadata(cargo, ROOT)
     rustc = executable("rustc")
     libdir = subprocess.check_output([rustc, "--print", "target-libdir"], text=True).strip()
     tools = Path(libdir).parent / "bin"
@@ -303,7 +316,7 @@ def main() -> int:
         _ = subprocess.run(
             [tools / "llvm-profdata.exe", "merge", "-sparse", *work.glob("*.profraw"), "-o", profile], check=True
         )
-        return int(not report(layout, product, export(tools, tests, profile), directory))
+        return int(not report(product, export(tools, tests, profile), directory))
 
 
 if __name__ == "__main__":
