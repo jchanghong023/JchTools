@@ -414,6 +414,9 @@ export component AppWindow inherits Window {
     property <length> caption-area: 138px;
     property <length> rail-width: 216px;
     property <length> page-padding: 24px;
+    // 普通页面共用 1120px 内容列宽；CodeAgent 按原型保持整幅工作区。
+    property <length> content-max-width: root.active-page == PageKey.code-agent
+        ? 100000px : Design.content-max-width + 2 * root.page-padding;
 
     // 主题：0 跟随系统，1 浅色，2 深色；自绘配色与控件配色保持一致
     function apply-theme() {
@@ -538,6 +541,7 @@ export component AppWindow inherits Window {
             }
             // ===== 内容区 =====
             VerticalLayout {
+                max-width: root.content-max-width;
                 padding-left: root.active-page == PageKey.code-agent ? 0px : root.page-padding;
                 padding-right: root.active-page == PageKey.code-agent ? 0px : root.page-padding;
                 padding-top: root.active-page == PageKey.code-agent ? 0px : Design.space-sm; padding-bottom: root.active-page == PageKey.code-agent ? 0px : Design.space-md;

@@ -2,7 +2,7 @@
 import { W3Settings } from "./meeting.slint";
 import { WeLinkKeyView } from "./welink-forwarding.slint";
 import { Design } from "../theme.slint";
-import { Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader } from "../widgets.slint";
+import { Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader, Dot } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export struct BackgroundRow {
@@ -12,6 +12,8 @@ export struct BackgroundRow {
     detail: string,
     failed: bool,
     uncertain: bool,
+    // 0 中性，1 就绪，2 进行中，3 需确认，4 异常。
+    tone: int,
 }
 
 export struct BackgroundGroup {
@@ -49,12 +51,22 @@ component BackgroundStatusRow inherits HorizontalLayout {
             color: root.value.failed ? Design.danger-ink : Design.text-muted;
         }
     }
-    Label {
-        text: root.value.status;
-        color: root.value.failed ? Design.danger-ink
-            : root.value.uncertain ? Design.warning-ink : Design.ink;
-        width: 84px;
-        horizontal-alignment: right;
+    HorizontalLayout {
+        width: 104px;
+        spacing: 6px;
+        alignment: end;
+        cross-axis-alignment: center;
+        Dot {
+            tone: root.value.tone == 1 ? Design.success
+                : root.value.tone == 2 ? Design.accent
+                : root.value.tone == 3 ? Design.warning
+                : root.value.tone == 4 ? Design.danger : Design.muted-2;
+        }
+        Label {
+            text: root.value.status;
+            color: root.value.failed ? Design.danger-ink
+                : root.value.uncertain ? Design.warning-ink : Design.ink;
+        }
     }
 }
 
@@ -131,7 +143,7 @@ export component SettingsPage inherits ScrollView {
     private property <length> detail-indent: Design.space-lg + Design.space-lg;
     content-width: root.visible-width;
     VerticalLayout {
-        width: min(root.visible-width, 980px);
+        width: min(root.visible-width, Design.content-max-width);
         padding-right: Design.space-md;
         padding-bottom: 24px;
         spacing: 6px;

@@ -65,6 +65,7 @@ export component SnapPage inherits ScrollView {
 
     private property <bool> editable: root.snap-connected && !root.snap-request-pending;
     private property <bool> can-save: root.editable && !root.snap-recording && !root.snap-copy-recording;
+    private property <length> form-label-width: 112px;
 
     vertical-stretch: 1;
     content-width: root.visible-width;
@@ -72,7 +73,7 @@ export component SnapPage inherits ScrollView {
     page-content := VerticalLayout {
         x: 0px;
         y: 0px;
-        width: min(root.visible-width, 980px);
+        width: min(root.visible-width, Design.content-max-width);
         height: self.preferred-height;
         padding-right: Design.space-md;
         padding-bottom: Design.space-md;
@@ -90,7 +91,7 @@ export component SnapPage inherits ScrollView {
                     HorizontalLayout {
                         spacing: Design.space-sm;
                         cross-axis-alignment: center;
-                        Label { text: "新热键"; horizontal-stretch: 1; }
+                        Label { width: root.form-label-width; text: "新热键"; vertical-alignment: center; }
                         recording := ShortcutRecorder {
                             confirm-kind: root.confirm-kind;
                             width: 188px;
@@ -109,6 +110,7 @@ export component SnapPage inherits ScrollView {
                                 if (root.snap-recording) { recording.focus(); }
                             }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                         AppButton {
                             text: "保存快捷键"; width: 136px;
                             primary: true;
@@ -132,9 +134,10 @@ export component SnapPage inherits ScrollView {
                         }
                         Kbd { text: root.snap-copy-hotkey; }
                     }
-                    GridLayout {
+                    HorizontalLayout {
                         spacing: Design.space-sm;
-                        Label { text: "新热键"; vertical-alignment: center; horizontal-stretch: 1; }
+                        cross-axis-alignment: center;
+                        Label { width: root.form-label-width; text: "新热键"; vertical-alignment: center; }
                         copy-recording := ShortcutRecorder {
                             confirm-kind: root.confirm-kind;
                             width: 188px;
@@ -153,24 +156,28 @@ export component SnapPage inherits ScrollView {
                                 if (root.snap-copy-recording) { copy-recording.focus(); }
                             }
                         }
-                        Label { row: 1; text: "图片上限 (KB)"; vertical-alignment: center; horizontal-stretch: 1; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: Design.space-sm;
+                        cross-axis-alignment: center;
+                        Label { width: root.form-label-width; text: "图片上限 (KB)"; vertical-alignment: center; }
                         Field {
                             width: 188px; right-align: true;
                             text <=> root.snap-max-image-kb-draft;
                             placeholder-text: "输入最大图片大小";
                             enabled: root.confirm-kind == 0 && root.editable;
                         }
+                        Muted {
+                            horizontal-stretch: 1; min-width: 0px; vertical-alignment: center;
+                            text: (root.snap-connected ? "当前图片上限：" : "初始图片上限（待服务确认）：") + root.snap-max-image-kb + " KB";
+                        }
                         AppButton {
-                            col: 3;
                             text: "保存图片复制设置"; width: 136px;
                             primary: true;
                             enabled: root.confirm-kind == 0 && root.can-save && (root.snap-copy-hotkey-draft != root.snap-copy-hotkey
                                 || root.snap-max-image-kb-draft != root.snap-max-image-kb);
                             clicked => { root.snap-save-copy-settings(); }
-                        }
-                        Muted {
-                            row: 2; col: 1; colspan: 2;
-                            text: (root.snap-connected ? "当前图片上限：" : "初始图片上限（待服务确认）：") + root.snap-max-image-kb + " KB";
                         }
                     }
                     VerticalLayout {

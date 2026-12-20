@@ -279,6 +279,13 @@ fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>
         detail,
         failed: phase == Status::Failed,
         uncertain: snapshot.is_some() && phase == Status::Unknown,
+        tone: match phase {
+            Status::Ready => 1,
+            Status::Starting | Status::Working | Status::Stopping => 2,
+            Status::Failed => 4,
+            Status::Unknown if snapshot.is_some() => 3,
+            Status::Pending | Status::Disabled | Status::Unknown => 0,
+        },
     }
 }
 
@@ -507,6 +514,13 @@ mod tests {
         assert_eq!(row(&view, CapabilityKey::MeetingBooking).status, "启动中");
         assert_eq!(row(&view, CapabilityKey::SystemPressure).status, "收尾中");
         assert_eq!(row(&view, CapabilityKey::CrossClipboardReceive).status, "无法确认");
+        assert_eq!(
+            [model.tone, row(&view, CapabilityKey::ScreenshotCopy).tone, row(&view, CapabilityKey::Updates).tone,
+                row(&view, CapabilityKey::CodeAgentToken).tone, row(&view, CapabilityKey::ScheduledTasks).tone,
+                row(&view, CapabilityKey::MeetingBooking).tone, row(&view, CapabilityKey::SystemPressure).tone,
+                row(&view, CapabilityKey::CrossClipboardReceive).tone],
+            [4, 1, 2, 0, 0, 2, 2, 3]
+        );
     }
 
     #[test]

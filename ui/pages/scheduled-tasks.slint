@@ -67,7 +67,7 @@ export component ScheduledTasksPage inherits ScrollView {
     private property <length> period-width: 112px;
     private property <length> enabled-width: 64px;
     private property <length> state-width: 88px;
-    private property <length> next-width: 128px;
+    private property <length> next-width: 172px;
     private property <length> table-padding: Design.space-md;
     private property <length> column-gap: Design.space-sm;
     private property <length> flexible-columns: max(0px, root.visible-width - Design.space-md - 2 * root.table-padding - 5 * root.column-gap
@@ -84,6 +84,12 @@ export component ScheduledTasksPage inherits ScrollView {
         : (root.scheduled-error == "超时必须是正整数" || root.scheduled-error == "超时必须是范围内的正整数"
             || root.scheduled-error == "超时时间必须为有效的正整数秒") ? "timeout"
         : "";
+    function result-ink(value: string) -> color {
+        return value == "成功" ? Design.success
+            : value == "失败" ? Design.danger-ink
+            : value == "超时" ? Design.warning-ink
+            : Design.text-muted;
+    }
     VerticalLayout { width: root.visible-width; spacing: Design.space-md; padding-right: Design.space-md; padding-bottom: Design.space-sm;
         HorizontalLayout { height: 48px; spacing: Design.space-sm; cross-axis-alignment: center;
             VerticalLayout { horizontal-stretch: 1; min-width: 0px;
@@ -217,9 +223,11 @@ export component ScheduledTasksPage inherits ScrollView {
                             scheduled-task-name := Label { text: task.name; font-weight: 600; wrap: char-wrap; width: root.flexible-columns * 0.55; }
                             scheduled-task-period := Label { text: task.period; width: root.period-width; wrap: char-wrap; }
                             Muted { text: task.enabled ? "已启用" : "已禁用"; width: root.enabled-width; }
-                            scheduled-task-state := Label { text: task.state; width: root.state-width; wrap: char-wrap; }
-                            Muted { text: task.result; wrap: char-wrap; width: root.flexible-columns * 0.45; }
-                            scheduled-task-next := Muted { text: task.next-run; width: root.next-width; }
+                            scheduled-task-state := Label { text: task.state; width: root.state-width; wrap: char-wrap;
+                                color: task.running ? Design.accent-ink : Design.text; }
+                            scheduled-task-result := Label { text: task.result; wrap: char-wrap; width: root.flexible-columns * 0.45;
+                                color: root.result-ink(task.result); }
+                            scheduled-task-next := Muted { text: task.next-run; width: root.next-width; wrap: no-wrap; overflow: elide; }
                         }
                         HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
                             if task.running: Muted {

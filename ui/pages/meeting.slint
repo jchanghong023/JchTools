@@ -99,7 +99,7 @@ export component MeetingPage inherits ScrollView {
     private property <bool> editable: root.ready && !Meeting.active;
     private property <bool> needs-account: Meeting.loaded && Meeting.saved == "";
     content-width: root.visible-width;
-    VerticalLayout { width: min(root.visible-width, 980px); padding-right: Design.space-md; padding-bottom: Design.space-sm; spacing: Design.space-md;
+    VerticalLayout { width: min(root.visible-width, Design.content-max-width); padding-right: Design.space-md; padding-bottom: Design.space-sm; spacing: Design.space-md;
         HorizontalLayout { vertical-stretch: 0; cross-axis-alignment: center; spacing: Design.space-sm;
             Label { text: "预约信息"; font-size: Design.section-size; font-weight: 600; }
             Muted { text: "北京时间"; wrap: no-wrap; }
