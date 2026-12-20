@@ -1,7 +1,7 @@
 // 递归解压页（X 分区）：目录选择、卷宗清点与失败列表。
 import { Design } from "../theme.slint";
 import { FailRow, RuleRow } from "../model.slint";
-import { Divider, Tone, PanelStyle, Panel, WarningIcon, Label, Muted, Surface, RuleBar, Tab, AppButton, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar } from "../widgets.slint";
+import { Divider, TextRole, Tone, PanelStyle, Panel, WarningIcon, Label, Muted, Surface, RuleBar, Tab, AppButton, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar } from "../widgets.slint";
 import { ListView } from "std-widgets.slint";
 
 export component ExtractPage inherits VerticalLayout {
@@ -87,15 +87,15 @@ export component ExtractPage inherits VerticalLayout {
             }
             VerticalLayout { padding: Design.space-lg; spacing: Design.space-md;
                 VerticalLayout { spacing: Design.space-xs;
-                    Label { text: "解压位置与同名文件"; emphasized: true; }
+                    Label { text: "解压位置与同名文件"; typography: TextRole.section; }
                     Muted { text: "嵌套压缩包也在原目录解开。遇到同名文件，保留已有文件，只为新文件改名，不改扩展名。"; }
                 }
                 VerticalLayout { spacing: Design.space-xs;
-                    Label { text: "失败与取消"; emphasized: true; }
+                    Label { text: "失败与取消"; typography: TextRole.section; }
                     Muted { text: "失败的包不会删除，工具会尝试移入「解压失败」，位置和原因见失败列表。取消时保留当前原包。"; }
                 }
                 VerticalLayout { spacing: Design.space-xs;
-                    Label { text: "解压限制"; emphasized: true; }
+                    Label { text: "解压限制"; typography: TextRole.section; }
                     Muted { text: "高级选项可调整嵌套层数、单包条目数、展开比例和磁盘预留空间。"; }
                 }
             }
@@ -136,7 +136,7 @@ export component ExtractPage inherits VerticalLayout {
             VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
                 Label {
                     text: "本次解压失败项（共 " + root.fail-total + " 项）";
-                    emphasized: true;
+                    typography: TextRole.section;
                 }
                 Muted {
                     text: !root.fail-ready ? "尚无本次解压结果；开始任务后会自动显示失败明细。"

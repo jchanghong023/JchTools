@@ -326,7 +326,7 @@ export component ProxyManagementPage inherits ScrollView {
             spacing: Design.space-sm;
             HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center; vertical-stretch: 0;
                 Ico { kind: 1; tone: Tone.accent; width: 16px; height: 16px; }
-                Label { text: "同步确认"; emphasized: true; }
+                Label { text: "同步确认"; typography: TextRole.section; }
             }
             sync-detail := ScrollView {
                 height: min(120px, sync-text.preferred-height);

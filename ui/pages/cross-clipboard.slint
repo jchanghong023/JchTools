@@ -194,7 +194,7 @@ export component CrossClipboardPage inherits ScrollView {
                     spacing: 8px; cross-axis-alignment: center;
                     VerticalLayout {
                         horizontal-stretch: 1; spacing: 2px;
-                        Label { text: "仓库配置"; emphasized: true; }
+                        Label { text: "仓库配置"; typography: TextRole.section; }
                         Muted {
                             text: root.saved-address == "" ? "尚未设置仓库地址" : root.configuration-open ? "已设置仓库地址" : "已保存仓库地址";
                         }
@@ -255,7 +255,7 @@ export component CrossClipboardPage inherits ScrollView {
                 HorizontalLayout {
                     vertical-stretch: 0;
                     spacing: Design.space-sm; cross-axis-alignment: center;
-                    Label { text: "发送草稿"; emphasized: true; horizontal-stretch: 1; }
+                    Label { text: "发送草稿"; typography: TextRole.section; horizontal-stretch: 1; }
                     Muted { text: "回车换行  ·  Ctrl+Enter 发送"; wrap: no-wrap; }
                 }
                 if ClipBridge.parts.length > 0: ListView {
@@ -380,7 +380,7 @@ export component CrossClipboardPage inherits ScrollView {
                 padding-top: Design.space-sm; padding-bottom: Design.space-sm;
                 HorizontalLayout {
                     spacing: 8px; cross-axis-alignment: center;
-                    Label { text: "收发日志"; emphasized: true; }
+                    Label { text: "收发日志"; typography: TextRole.section; }
                     Muted { text: "仅保留本次运行的最近 10 条"; horizontal-stretch: 1; }
                     AppButton {
                         small: true; subtle: true;

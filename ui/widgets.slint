@@ -86,20 +86,21 @@ export component WarningIcon inherits Path {
     stroke: Design.warning-ink; stroke-width: 1.5px;
 }
 
-export enum TextRole { body, note, caption, section, title, page }
+export enum TextRole { body, note, caption, window-title, section, page, metric }
 
 export component Label inherits Text {
     in property <TextRole> typography: TextRole.body;
-    in property <bool> emphasized: typography == TextRole.section
-        || typography == TextRole.title || typography == TextRole.page;
+    in property <bool> emphasized: typography == TextRole.metric;
     in property <Tone> tone: Tone.normal;
-    color: Styles.foreground(tone);
+    private property <bool> heading: typography == TextRole.section || typography == TextRole.page;
+    color: tone == Tone.normal && (heading || typography == TextRole.window-title)
+        ? Design.heading-ink : Styles.foreground(tone);
     font-size: typography == TextRole.page ? Design.page-title-size
-        : typography == TextRole.title ? Design.title-size
+        : typography == TextRole.metric ? Design.metric-size
         : typography == TextRole.section ? Design.section-size
         : typography == TextRole.caption ? Design.caption-size
         : typography == TextRole.note ? Design.subtitle-size : Design.body-size;
-    font-weight: emphasized ? Design.strong-weight : Design.regular-weight;
+    font-weight: emphasized ? Design.strong-weight : heading ? Design.medium-weight : Design.regular-weight;
 }
 export component Muted inherits Label {
     typography: TextRole.note;

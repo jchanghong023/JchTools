@@ -13,7 +13,7 @@ component ReportMetric inherits VerticalLayout {
     Muted { text: root.caption; }
     HorizontalLayout { spacing: 4px; cross-axis-alignment: end;
         Label { text: root.value == "" ? "—" : root.value;
-            typography: root.value.character-count > 14 ? TextRole.body : TextRole.title; emphasized: true; min-width: 0px; wrap: char-wrap; }
+            typography: root.value.character-count > 14 ? TextRole.body : TextRole.metric; emphasized: true; min-width: 0px; wrap: char-wrap; }
         if root.value != "" && root.value != "—" && root.unit != "": Muted { text: root.unit; }
         Rectangle { horizontal-stretch: 1; }
     }

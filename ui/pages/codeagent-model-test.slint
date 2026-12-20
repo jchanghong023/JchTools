@@ -10,7 +10,7 @@ component Metric inherits VerticalLayout {
     horizontal-stretch: 1; min-width: 0px; preferred-width: 0px;
     alignment: center; spacing: 4px;
     Muted { text: root.caption; }
-    Label { text: root.value; typography: TextRole.title; tone: root.content-tone; overflow: elide; min-width: 0px; }
+    Label { text: root.value; typography: TextRole.metric; tone: root.content-tone; overflow: elide; min-width: 0px; }
 }
 
 component MetricDivider inherits Panel {

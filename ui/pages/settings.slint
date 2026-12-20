@@ -2,7 +2,7 @@
 import { W3Settings } from "./meeting.slint";
 import { WeLinkKeyView } from "./welink-forwarding.slint";
 import { Design } from "../theme.slint";
-import { Tone, PanelStyle, Panel, Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader, Dot } from "../widgets.slint";
+import { TextRole, Tone, PanelStyle, Panel, Label, Muted, Surface, CardContent, ProgressBar, AppButton, Check, Field, SettingHeader, Dot } from "../widgets.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export struct BackgroundRow {
@@ -71,8 +71,7 @@ component BackgroundStatusRow inherits HorizontalLayout {
 }
 
 component GroupTitle inherits Label {
-    tone: Tone.secondary;
-    emphasized: true;
+    typography: TextRole.section;
     vertical-stretch: 0;
 }
 

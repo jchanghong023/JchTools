@@ -88,7 +88,7 @@ component Metric inherits VerticalLayout {
     horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; spacing: 4px;
     Muted { text: root.caption; }
     HorizontalLayout { spacing: 4px; cross-axis-alignment: end;
-        Label { text: root.amount; typography: root.amount.character-count > 13 ? TextRole.body : TextRole.title; emphasized: true; wrap: char-wrap; min-width: 0px; }
+        Label { text: root.amount; typography: root.amount.character-count > 13 ? TextRole.body : TextRole.metric; emphasized: true; wrap: char-wrap; min-width: 0px; }
         if root.unit != "": Muted { text: root.unit; wrap: no-wrap; }
         Rectangle { horizontal-stretch: 1; }
     }

@@ -45,7 +45,7 @@ export component ResultWindow inherits SnapWindow {
             height: 36px;
             spacing: 8px;
             cross-axis-alignment: center;
-            Label { typography: TextRole.title;
+            Label { typography: TextRole.page;
                 text: "截图 OCR 结果";
                 min-width: 0px;
                 horizontal-stretch: 1;
@@ -116,7 +116,7 @@ export component ProgressWindow inherits SnapWindow {
                     padding-left: 12px;
                     padding-right: 12px;
                     spacing: 4px;
-                    Label { typography: TextRole.title; text: "截图 OCR"; }
+                    Label { typography: TextRole.page; text: "截图 OCR"; }
                     Label {
                         text: root.cancelling ? "正在取消…" : root.stage;
                         tone: Tone.secondary;
@@ -253,7 +253,7 @@ export component SettingsWindow inherits SnapWindow {
         spacing: 8px;
         VerticalLayout {
             spacing: 4px;
-            Label { typography: TextRole.title; text: "截图 OCR 设置"; }
+            Label { typography: TextRole.page; text: "截图 OCR 设置"; }
             Muted { wrap: no-wrap; text: "关闭主界面后，截图服务仍驻留托盘。"; }
         }
 

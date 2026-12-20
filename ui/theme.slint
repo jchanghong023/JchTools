@@ -22,8 +22,8 @@ export global Design {
     out property <length> subtitle-size: 12px;
     out property <length> body-size: 12px;
     out property <length> section-size: 14px;
-    out property <length> title-size: 20px;
-    out property <length> page-title-size: 20px;
+    out property <length> metric-size: 20px;
+    out property <length> page-title-size: 18px;
     out property <length> content-max-width: 1120px;
 
     out property <color> accent: dark ? #8CC8FA : #0067C0;
@@ -40,6 +40,7 @@ export global Design {
     out property <color> success: dark ? #6CCB5F : #0F7B0F;
     // 两种主题都降低普通笔画与底色的反差，选中项保留最高对比度。
     out property <color> ink: dark ? #E4E4E4 : #202020;
+    out property <color> heading-ink: dark ? #DEDEDE : #282828;
     out property <color> selected-ink: dark ? #FFFFFF : #000000;
     out property <brush> text: ink;
     out property <brush> text-muted: dark ? #BDBDBD : #5F5F5F;

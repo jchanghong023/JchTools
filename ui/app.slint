@@ -490,7 +490,7 @@ export component AppWindow inherits StyledWindow {
                 spacing: 10px;
                 cross-axis-alignment: center;
                 BrandBadge { width: 20px; height: 20px; }
-                Label { text: "秒启工具箱"; emphasized: true; vertical-alignment: center; }
+                Label { text: "秒启工具箱"; typography: TextRole.window-title; vertical-alignment: center; }
             }
         }
         HorizontalLayout {
@@ -1040,7 +1040,7 @@ if root.active-page == PageKey.git: GitPage {
             }
             VerticalLayout { padding-left: 24px; padding-right: 24px; padding-top: 20px; padding-bottom: 24px; spacing: 12px;
                 VerticalLayout { vertical-stretch: 1; spacing: 8px;
-                    Label { vertical-stretch: 0; text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; typography: TextRole.title; vertical-alignment: center; }
+                    Label { vertical-stretch: 0; text: root.confirm-kind == 3 ? "停止任务并关闭" : root.confirm-kind == 4 ? "确认覆盖输出文件" : "确认文件处理范围"; typography: TextRole.page; vertical-alignment: center; }
                     TextEdit {
                         text: root.confirm-text; read-only: true; vertical-stretch: 1;
                         wrap: word-wrap;
