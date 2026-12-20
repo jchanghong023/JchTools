@@ -125,7 +125,8 @@ def app_version() -> str:
 
 
 def invoke_package(destination: Path, options: list[str], *, debug: bool = False) -> None:
-    environment = child_environment()
+    # 仅供构建脚本查询上游依赖的发布元数据；匿名配额充足时无需提供。
+    environment = child_environment(keep=frozenset({"GITHUB_TOKEN"}))
     for key in ("JCHTOOLS_CNB_VERIFY_GROUP", "GITHUB_OUTPUT"):
         _ = environment.pop(key, None)
     if debug:

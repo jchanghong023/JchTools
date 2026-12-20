@@ -141,6 +141,8 @@ function New-WindowsPayload {
     & $Step 'xberg-base'
     $runtime = Join-Path $folder 'xberg'
     & (Join-Path $PSScriptRoot 'prepare-xberg-runtime.ps1') -Destination $runtime -Offline:$Offline -FreshDestination
+    # 上游元数据查询已结束，不把下载凭据传给 Cargo、构建脚本或安装器编译器。
+    if ($Official) { $env:GITHUB_TOKEN = $null }
 
     & $Step 'font-and-engine-validation'
     $manifest = Get-Content -LiteralPath 'resources\snap-ocr-assets.json' -Raw -Encoding UTF8 | ConvertFrom-Json
