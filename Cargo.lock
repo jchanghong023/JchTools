@@ -2610,7 +2610,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jchocr"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.23.1",
  "jchtools-assets",
@@ -2626,7 +2626,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "jchtools-codeagent",
  "jchtools-foundation",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-background"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2718,7 +2718,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-cross-clipboard"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2787,7 +2787,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-foundation"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "directories-next",
  "rusqlite",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-meeting-booking"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "cookie_store",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-scheduled-tasks"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "fs2",
  "jchtools-file-core",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-system-pressure"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "chrono",
  "fs2",
