@@ -130,8 +130,8 @@ fn refresh(view: &impl SharingView, trial: &mut Option<Active>, clock: impl FnOn
 }
 
 impl SharingUi {
-    pub(in crate::gui) fn stop_trial(&self) {
-        stop(self.trial.as_ref());
+    pub(in crate::gui) fn stop_trial(&self) -> bool {
+        stop(self.trial.as_ref())
     }
 
     pub(in crate::gui) fn shutdown_trial(&mut self) {
@@ -140,6 +140,15 @@ impl SharingUi {
 
     pub(super) fn refresh_trial(&mut self, view: &impl SharingView) {
         refresh(view, &mut self.trial, Instant::now);
+    }
+
+    #[cfg(test)]
+    pub(in crate::gui) fn install_test_trial(&mut self) {
+        self.trial = Some(Active {
+            run: TrialRun::InMemory(tests::RunState::default()),
+            painted: None,
+            displayed: None,
+        });
     }
 }
 
@@ -163,6 +172,7 @@ fn start(
                 painted: None,
                 displayed: None,
             });
+            view.set_trial_error("".into());
             view.set_trial_active(true);
             refresh(view, trial, clock);
             true
@@ -309,6 +319,34 @@ mod tests {
             ["第一个请求成功"]
         );
         assert_eq!(view.get_trial_answer().as_str(), "正文");
+    }
+
+    #[test]
+    fn successful_trial_start_clears_previous_error() {
+        let (model, state) = controller_model();
+        let view = model.global::<CodeAgentSharing<'_>>();
+        let reject = Cell::new(true);
+        wire_with(
+            &model,
+            &state,
+            move |_, _, _| {
+                if reject.replace(false) {
+                    Err("并行数无效".into())
+                } else {
+                    Ok(TrialRun::InMemory(RunState::default()))
+                }
+            },
+            Instant::now,
+            || {},
+        );
+        view.set_tab(TAB);
+        view.set_ready(true);
+        view.invoke_start_trial();
+        assert_eq!(view.get_trial_error().as_str(), "并行数无效");
+        assert!(!view.get_trial_active());
+        view.invoke_start_trial();
+        assert!(view.get_trial_error().is_empty());
+        assert!(view.get_trial_active());
     }
 
     #[test]

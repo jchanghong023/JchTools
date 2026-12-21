@@ -93,6 +93,93 @@ fn center_query_routes_keep_operational_data_and_models_distinct() {
 }
 
 #[test]
+fn body_upload_obeys_total_deadline_stop_and_io_errors() {
+    let (mut client, mut peer) = MemStream::pair();
+    peer.write_all(b"ab").unwrap();
+    let mut body = [0u8; 2];
+    read_body(
+        &mut client,
+        &mut body,
+        Instant::now() + Duration::from_secs(2),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(&body, b"ab");
+    let mut pending = [0u8; 1];
+    let error = read_body(
+        &mut client,
+        &mut pending,
+        Instant::now() + Duration::from_millis(30),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let stopped = AtomicBool::new(true);
+    let error = read_body(
+        &mut peer,
+        &mut pending,
+        Instant::now() + Duration::from_secs(1),
+        &stopped,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    drop(peer);
+    let error = read_body(
+        &mut client,
+        &mut pending,
+        Instant::now() + Duration::from_secs(1),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+    #[derive(Clone, Copy)]
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl super::super::wire::websocket::ConnStream for Broken {
+        fn prepare(&mut self) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn shutdown_both(&mut self) {}
+        fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_write_timeout(&mut self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn shutdown_write(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn clone_stream(&self) -> io::Result<Self> {
+            Ok(*self)
+        }
+        fn peek(&self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+    let error = read_body(
+        &mut Broken,
+        &mut pending,
+        Instant::now() + Duration::from_secs(1),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn bearer_scheme_accepts_http_case_insensitivity_without_weakening_account_checks() {
     let (rt, _root) = tests::runtime();
     let get_models = |authorization: &str| {

@@ -20,6 +20,7 @@ const MAX_HEAD: usize = 32 * 1024;
 const REJECT_DRAIN_BYTES: usize = MAX_BODY + 32 * 1024;
 const REJECT_DRAIN_TIME: Duration = Duration::from_secs(1);
 const PROBE: Duration = Duration::from_secs(15);
+const BODY_POLL: Duration = Duration::from_millis(200);
 
 pub(super) fn listen(listener: TcpListener, rt: &Arc<Runtime>, stop: &Arc<AtomicBool>) {
     listen_with(
@@ -113,6 +114,37 @@ fn read_head<S: ConnStream>(reader: &mut S, deadline: Instant) -> io::Result<(Ve
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
+}
+fn read_body<S: ConnStream>(
+    stream: &mut S,
+    body: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < body.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        stream.set_read_timeout(Some(left.min(BODY_POLL).max(Duration::from_millis(1))))?;
+        match stream.read(&mut body[filled..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => filled += count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Option<&'a str> {
     let mut matches = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
@@ -291,7 +323,7 @@ fn serve_request<S: ConnStream>(
     let mut body = vec![0; size];
     let prefix = bytes.len() - end;
     body[..prefix].copy_from_slice(&bytes[end..]);
-    stream.read_exact(&mut body[prefix..])?;
+    read_body(&mut stream, &mut body[prefix..], deadline, &stop)?;
     let Ok(mut body) = serde_json::from_slice::<Value>(&body) else {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
     };

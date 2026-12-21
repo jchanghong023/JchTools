@@ -366,7 +366,7 @@ impl Node {
     fn acquire(
         &self,
         generation: Uuid,
-        today: i32,
+        day: i32,
         job: &Job,
         model: &str,
         services: &impl Services,
@@ -381,7 +381,7 @@ impl Node {
         } else {
             None
         };
-        self.check_limit(&state, today)?;
+        self.check_limit(&state, day)?;
         if state.recovery.refreshing() || state.load(None) >= state.config.capacity {
             return Err(Fault::Busy);
         }
@@ -469,7 +469,7 @@ impl Node {
             .get("model")
             .and_then(Value::as_str)
             .ok_or(Fault::Invalid)?;
-        let (mut permit, token) = self.acquire(generation, today, job, model, services)?;
+        let (mut permit, token) = self.acquire(generation, job.day, job, model, services)?;
         let epoch = permit.epoch;
         let stop = || cancel() || !self.enabled(epoch);
         if let Some(fault) = interrupted(&stop, deadline) {

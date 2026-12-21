@@ -1297,6 +1297,45 @@ fn auth_cancellation_and_undelivered_handoff_never_leak_a_retry_slot() {
 }
 
 #[test]
+fn cs17_midnight_crossing_uses_the_same_attempt_day_for_quota_and_settlement() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(Ledger::open(root.path()).unwrap());
+    let config = config(Some(10));
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::clone(&ledger),
+        config.clone(),
+        Intake::default(),
+    ));
+    let generation = Uuid::new_v4();
+    let mut fake = Fake::new();
+    fake.now += TimeDelta::hours(12) + TimeDelta::minutes(2);
+    verify(&node, &config, &fake);
+    ledger
+        .local(
+            Uuid::new_v4(),
+            TODAY,
+            Some(Totals {
+                input: 6,
+                output: 4,
+                total: 10,
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        run(
+            &node,
+            generation,
+            &job(&config, TODAY, false),
+            &fake,
+            &|| false
+        ),
+        Err(Fault::Limited)
+    );
+    assert_eq!(ledger.today(TODAY).unwrap(), (10, false));
+}
+
+#[test]
 fn ledger_write_failure_blocks_quota_limited_node_until_next_day() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Arc::new(Ledger::open(root.path()).unwrap());

@@ -351,12 +351,19 @@ impl<P: ExitPlatform> WindowExit<P> {
     }
 
     fn begin_stop(&self, ui: &AppWindow) {
-        {
+        let trial = {
             // 普通关窗的终态可能在剪贴板等独立任务收尾前退出循环。
             let mut state = self.state.borrow_mut();
             state.close_after = false;
             state.cancel_all_running();
-            state.codeagent_sharing.stop_trial();
+            state.codeagent_sharing.stop_trial()
+        };
+        if trial {
+            // 模型测试不在页面时没有定时泵，停止后必须解除界面活动状态，
+            // 实际线程由退出收尾统一停止并回收。
+            let sharing = ui.global::<CodeAgentSharing<'_>>();
+            sharing.set_trial_active(false);
+            sharing.set_trial_stopping(false);
         }
         self.migration_cancel.store(true, Ordering::Release);
         self.stop_foreground_callbacks();
@@ -578,6 +585,32 @@ mod tests {
         assert!(!slot.stopping());
         poll();
         assert_eq!(effects.quits.get(), 1, "已销毁窗口的过期回调不得退出循环");
+    }
+
+    #[test]
+    fn tray_stop_clears_model_trial_activity_before_waiting_for_idle() {
+        let ui = model();
+        let effects = ExitHarness::new(&ui);
+        let slot = ExitSlot::new();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        state.borrow_mut().codeagent_sharing.install_test_trial();
+        let coordinator = slot.install(
+            effects.clone(),
+            state,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let sharing = ui.global::<CodeAgentSharing<'_>>();
+        sharing.set_trial_active(true);
+        sharing.set_trial_stopping(true);
+        assert_eq!(send_phase(&slot, Phase::Prepare).unwrap(), ["模型试用"]);
+        assert!(send_phase(&slot, Phase::Cancel).unwrap().is_empty());
+        assert!(send_phase(&slot, Phase::Stop).unwrap().is_empty());
+        assert!(!sharing.get_trial_active());
+        assert!(!sharing.get_trial_stopping());
+        let poll = effects.poll.borrow().as_ref().unwrap().clone();
+        poll();
+        assert_eq!(effects.quits.get(), 1);
+        drop(coordinator);
     }
 
     #[test]
