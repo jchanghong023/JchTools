@@ -448,6 +448,10 @@ fn curl_command(executable: &Path, cwd: &Path, url: &str) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // Winsock 解析服务需要系统根目录；从已定位的系统目录恢复，不继承旧代理或证书配置。
+    if let Some(root) = cwd.parent() {
+        command.env("SystemRoot", root);
+    }
     command
 }
 
@@ -495,12 +499,17 @@ fn collect_curl(mut child: impl CurlProcess, failure: Option<Outcome>, has_proxy
         .and_then(|value| Duration::try_from_secs_f64(value).ok());
     let code = output.status.code();
     let via_proxy = match lines.next() {
+        _ if connect.is_some() || matches!(code, Some(5 | 97)) => Some(true),
         Some("1") => Some(true),
         Some("0") => Some(false),
-        _ if connect.is_some() || matches!(code, Some(5 | 97)) => Some(true),
         _ if !has_proxy => Some(false),
         // 旧版系统 curl 未提供 proxy_used，不能猜测是 SOCKS 还是直连。
         _ => None,
+    };
+    let route = match via_proxy {
+        Some(true) => "proxy",
+        Some(false) => "direct",
+        None => "unknown",
     };
     tracing::info!(
         event = "proxy_latency_curl_reaped",
@@ -508,11 +517,7 @@ fn collect_curl(mut child: impl CurlProcess, failure: Option<Outcome>, has_proxy
         exit_code = code,
         connect_status = connect,
         stdout_bytes = output.stdout.len(),
-        route = match via_proxy {
-            Some(true) => "proxy",
-            Some(false) => "direct",
-            None => "unknown",
-        },
+        route,
         "系统 curl 已退出并回收"
     );
     if output.status.success() {
@@ -520,26 +525,31 @@ fn collect_curl(mut child: impl CurlProcess, failure: Option<Outcome>, has_proxy
             return Outcome::Http(status, elapsed);
         }
     }
-    Outcome::Failed(
-        curl_failure(code, connect, via_proxy),
-        "系统 curl 未成功收到完整响应头".into(),
-    )
-}
-
-fn curl_failure(
-    code: Option<i32>,
-    connect: Option<u16>,
-    via_proxy: Option<bool>,
-) -> ProbeFailureKind {
     use ProbeFailureKind::{Certificate, Connection, Other, ProxyConnection, Timeout};
-    match code {
-        Some(28) => Timeout,
-        Some(51 | 58 | 60 | 77 | 83 | 91) => Certificate,
-        _ if connect.is_some_and(|status| !(200..300).contains(&status)) => ProxyConnection,
-        Some(5 | 97) => ProxyConnection,
-        Some(7) if via_proxy == Some(true) => ProxyConnection,
-        Some(6 | 7) => Connection,
-        _ => Other,
+    let (kind, stage) = match code {
+        Some(28) => (Timeout, "请求超时"),
+        Some(51 | 58 | 60 | 77 | 83 | 91) => (Certificate, "证书校验失败"),
+        _ if connect.is_some_and(|status| !(200..300).contains(&status)) => {
+            (ProxyConnection, "代理隧道建立失败")
+        }
+        Some(5) => (ProxyConnection, "代理名称解析失败"),
+        Some(6) => (Connection, "目标名称解析失败"),
+        Some(7) => match via_proxy {
+            Some(true) => (ProxyConnection, "代理连接建立失败"),
+            Some(false) => (Connection, "目标连接建立失败"),
+            None => (Connection, "连接建立失败，无法确认连接对象"),
+        },
+        Some(97) => (ProxyConnection, "代理握手失败"),
+        Some(35) => (Other, "TLS 握手失败"),
+        Some(0) => (Other, "测速数据不完整"),
+        _ => (Other, "系统 curl 请求失败，阶段未知"),
+    };
+    Outcome::CurlFailed {
+        kind,
+        stage,
+        code,
+        connect,
+        route,
     }
 }
 
@@ -551,6 +561,13 @@ fn process_error(stage: &str, error: &io::Error) {
 enum Outcome {
     Http(u16, Duration),
     Failed(ProbeFailureKind, Cow<'static, str>),
+    CurlFailed {
+        kind: ProbeFailureKind,
+        stage: &'static str,
+        code: Option<i32>,
+        connect: Option<u16>,
+        route: &'static str,
+    },
     Unavailable(&'static str),
     Cancelled,
 }
@@ -576,6 +593,30 @@ impl Outcome {
                     "测速已取消"
                 );
                 "已取消".into()
+            }
+            Self::CurlFailed {
+                kind,
+                stage,
+                code,
+                connect,
+                route,
+            } => {
+                let elapsed_ms = logging::elapsed_ms(started);
+                let exit_code = code.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                let connect_status =
+                    connect.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+                tracing::error!(
+                    event = "proxy_latency_test_completed",
+                    success = false,
+                    reason = kind.label(),
+                    stage,
+                    exit_code,
+                    route,
+                    connect_status,
+                    elapsed_ms,
+                    "测速失败"
+                );
+                format!("失败：{stage}（{elapsed_ms} ms）")
             }
             Self::Failed(kind, detail) => {
                 let reason = kind.label();
@@ -686,7 +727,7 @@ mod tests {
         (
             system_proxy::SystemProxy::default(),
             PersistedEnv::default(),
-            Ok(PathBuf::from("synthetic-system-directory")),
+            Ok(PathBuf::from(r"D:\测试系统\System32")),
         )
     }
 
@@ -755,6 +796,9 @@ mod tests {
                         .find(|(name, _)| name.to_str() == Some(key))
                         .and_then(|(_, value)| value.and_then(|text| text.to_str()))
                 };
+                if var("SystemRoot") != Some(r"D:\测试系统") {
+                    return Ok(Curl::metrics(6, b"000\n000\n0.001\n0\n"));
+                }
                 let url = command.get_args().last().and_then(|url| url.to_str());
                 Ok(match (url, var("https_proxy"), var("no_proxy")) {
                     (Some("https://www.google.com/generate_204"), Some("http://user:8080"), _) => {
@@ -922,6 +966,40 @@ mod tests {
     }
 
     #[test]
+    fn final_error_identifies_curl_stage_and_observed_route() {
+        for (code, metrics, stage, route, connect) in [
+            (5, "000\n000\n0.01\n", "代理名称解析", "proxy", "unknown"),
+            (
+                6,
+                "000\n000\n0.01\n0\n",
+                "目标名称解析",
+                "direct",
+                "unknown",
+            ),
+            (7, "000\n000\n0.01\n", "连接建立", "unknown", "unknown"),
+            (7, "000\n000\n0.01\n1\n", "连接建立", "proxy", "unknown"),
+            (56, "000\n407\n0.01\n", "代理隧道", "proxy", "407"),
+        ] {
+            let (_, events) = super::super::audit::capture(|| {
+                let output = format!("{metrics}\nproxy-password");
+                collect_curl(Curl::metrics(code, output.as_bytes()), None, true)
+                    .display(Instant::now())
+            });
+            let error = events
+                .iter()
+                .find(|event| event.get("event") == Some("proxy_latency_test_completed"))
+                .unwrap();
+            assert_eq!(error.get("exit_code"), Some(code.to_string().as_str()));
+            assert_eq!(error.get("route"), Some(route));
+            assert_eq!(error.get("connect_status"), Some(connect));
+            assert!(error.contains_value(stage));
+            assert!(!events
+                .iter()
+                .any(|event| event.contains_value("proxy-password")));
+        }
+    }
+
+    #[test]
     fn curl_requires_complete_metrics_and_does_not_assume_proxy_use_when_bypassed() {
         for (code, metrics, configured, kind) in [
             (
@@ -961,7 +1039,7 @@ mod tests {
             (0, b"\xff", false, ProbeFailureKind::Other),
         ] {
             let actual = collect_curl(Curl::metrics(code, metrics), None, configured);
-            assert!(matches!(actual, Outcome::Failed(result, _) if result == kind));
+            assert!(matches!(actual, Outcome::CurlFailed { kind: result, .. } if result == kind));
         }
         let mut process = Curl::metrics(0, b"200\n000\n0.010\n");
         process.output = Err(io::ErrorKind::BrokenPipe.into());
@@ -1073,7 +1151,7 @@ mod tests {
                     [None, Some(env), None, Some("sensitive-exclusion.invalid")],
                     |_| Ok(Curl::metrics(7, metrics)),
                 );
-                assert!(matches!(outcome, Outcome::Failed(kind, _) if kind == error));
+                assert!(matches!(outcome, Outcome::CurlFailed { kind, .. } if kind == error));
             }
         });
         let started: Vec<_> = events

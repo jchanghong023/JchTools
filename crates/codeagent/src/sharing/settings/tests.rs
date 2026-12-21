@@ -170,11 +170,11 @@ fn center_start_rechecks_only_a_registered_current_instance() {
     let open = || open(root.path());
     let c = open().unwrap();
     let inactive = |_: &Connection, _: &str, _: &Control| panic!("未登记的实例不应收到复查");
-    start_local(target_if_local(CENTER, |_| false).is_some(), || panic!("非中心不启动服务"), open, inactive).unwrap();
+    start_local(target_if_local(target(), |_| false).is_some(), || panic!("非中心不启动服务"), open, inactive).unwrap();
     let status = || running(Some(std::process::id()));
     start_local(true, status, open, inactive).unwrap();
     initialize(&c).unwrap();
-    let result = start_local(target_if_local(CENTER, |_| true).is_some(), status, open, |c, instance, action| {
+    let result = start_local(target_if_local(target(), |_| true).is_some(), status, open, |c, instance, action| {
         send_with(c, instance, action, false, Instant::now, |_| {
             let (id, action) = pending(c, instance).unwrap().unwrap();
             assert!(matches!(action, Control::RecheckAddress));

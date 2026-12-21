@@ -36,6 +36,7 @@ pub use http::{node_report, test_center, test_center_with_sync, test_local, usag
 pub(crate) use service::start;
 pub use settings::{
     is_center, load, monitor, save, save_catalog, save_preferences, start_center_if_local, Config,
+    CENTER_IP,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]

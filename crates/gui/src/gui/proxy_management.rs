@@ -38,7 +38,7 @@ struct SyncChange {
 #[derive(Clone, Default, PartialEq, Eq)]
 struct EnvPlan {
     changes: Vec<SyncChange>,
-    blocked: Vec<String>,
+    notes: Vec<String>,
 }
 
 struct Snapshot {
@@ -159,12 +159,11 @@ impl ProxySource for WindowsProxySource {
 /// PM-02 / PM-04：诊断针对生效值；预览只使用用户级可写且不会改变不相关配置的变更。
 fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvPlan) {
     let enabled = proxy.is_enabled();
-    let bypass = proxy_config::no_proxy_syntax(proxy);
-    let expected = [
+    let mut expected = [
         proxy_config::endpoint_for_scheme(proxy, "http"),
         proxy_config::endpoint_for_scheme(proxy, "https"),
         proxy.socks_endpoint().map(ToOwned::to_owned),
-        bypass.as_ref().ok().cloned().flatten(),
+        None,
     ];
     let mut rows: [EnvRow; 4] = Default::default();
     let mut plan = EnvPlan::default();
@@ -172,7 +171,6 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         let old_user = persisted.user[i];
         let machine = persisted.machine[i];
         let actual = persisted.effective(i);
-        let desired = expected[i].as_deref();
         let row = &mut rows[i];
         row.value = display_value(actual);
         row.source = match actual {
@@ -187,16 +185,19 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         }
         row.bad = true;
         let check = if name == "no_proxy" {
-            if let Err(reason) = &bypass {
-                row.status = "无法等价转换".into();
-                plan.blocked.push(reason.clone());
-                continue;
-            }
-            proxy_config::check_no_proxy(proxy, actual)
+            let bypass = proxy_config::plan_no_proxy(
+                proxy,
+                actual,
+                Some(jchtools_codeagent::sharing::CENTER_IP.into()),
+            );
+            plan.notes.extend(bypass.notes);
+            expected[i] = bypass.replacement;
+            bypass.check
         } else {
+            let desired = expected[i].as_deref();
             if desired.is_some_and(|value| proxy_config::normalize_proxy(value).is_none()) {
                 row.status = "系统端点无效".into();
-                plan.blocked
+                plan.notes
                     .push(format!("{name} 对应的 Windows 代理地址无效，保留原值。"));
                 continue;
             }
@@ -204,11 +205,12 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         };
         row.status = check.label().to_owned();
         row.bad = check != ProxyCheck::Ok;
-        if !row.bad {
+        if !row.bad || (name == "no_proxy" && expected[i].is_none()) {
             continue;
         }
+        let desired = expected[i].as_deref();
         if desired.is_none() && machine.is_some() {
-            plan.blocked
+            plan.notes
                 .push(format!("{name} 有系统级配置，本页不能清除；保留现状。"));
             continue;
         }
@@ -217,7 +219,7 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
                 name,
                 old_user: old_user.map(ToOwned::to_owned),
                 machine_value: machine.map(ToOwned::to_owned),
-                new_value: expected[i].clone(),
+                new_value: expected[i].take(),
             });
         }
     }
@@ -342,7 +344,14 @@ fn snapshot_from<G>(
     } else {
         "系统代理未开启。只显示配置，不判断是否一致。".to_owned()
     };
-    let system_bypass = proxy.bypass_entries().join("；");
+    let system_bypass = proxy.bypass_entries().collect::<Vec<_>>().join(";");
+    let mut process_note = process_note(persisted, process);
+    for note in &env_plan.notes {
+        if !process_note.is_empty() {
+            process_note.push('\n');
+        }
+        process_note.push_str(note);
+    }
     let repo_result = match (repo_path, &git) {
         (Some(path), Ok(git)) => {
             repo_result(git, Path::new(path.trim())).unwrap_or_else(|error| error)
@@ -362,7 +371,7 @@ fn snapshot_from<G>(
             system_bypass
         },
         env_rows,
-        process_note: process_note(persisted, process),
+        process_note,
         env_plan,
         git_found: git_writable,
         git_effective,
@@ -395,10 +404,10 @@ fn sync_confirm_text(plan: &EnvPlan) -> String {
             ));
         }
     }
-    if lines.is_empty() && plan.blocked.is_empty() {
+    if lines.is_empty() && plan.notes.is_empty() {
         return "环境变量已与系统代理一致，无需同步。".to_owned();
     }
-    lines.extend(plan.blocked.iter().cloned());
+    lines.extend(plan.notes.iter().cloned());
     lines.join("\n")
 }
 
@@ -1117,6 +1126,64 @@ mod tests {
     }
 
     #[test]
+    fn mixed_bypass_preview_preserves_machine_rules_and_skips_only_unsupported_entries() {
+        let entries = "*.corp.example;127.0.0.1;<local>;host.example;192.0.2.1:443;192.168.*";
+        let source = MemorySource::new(SystemProxy::from_registry_values(
+            1,
+            Some("shared:8080"),
+            Some(entries),
+        ));
+        source.environment.borrow_mut().machine[3] = Some(".existing.example".into());
+        let ui = crate::gui::model_fixture::model();
+        let pending = PendingProxyWork::wire(&ui);
+        ui.invoke_proxy_refresh();
+        pending.complete_config(&ui, &source);
+        assert_eq!(ui.get_proxy_system_bypass().as_str(), entries);
+        ui.invoke_proxy_sync_open();
+        let preview = ui.get_proxy_sync_confirm_text();
+        let expected = ".existing.example,.corp.example,127.0.0.1,192.168.0.0/16,10.242.201.214";
+        for text in [
+            expected,
+            "<local>",
+            "host.example",
+            "192.0.2.1:443",
+            "所有端口",
+        ] {
+            assert!(preview.contains(text), "{preview}");
+        }
+        ui.invoke_proxy_sync_cancel();
+        assert!(source.environment.borrow().user.iter().all(Option::is_none));
+        ui.invoke_proxy_sync_open();
+        ui.invoke_proxy_sync_confirm();
+        pending.complete_config(&ui, &source);
+        assert_eq!(ui.get_proxy_env_noproxy_value().as_str(), expected);
+        assert_eq!(
+            source.environment.borrow().machine[3].as_deref(),
+            Some(".existing.example")
+        );
+        assert!(ui.get_proxy_env_noproxy_bad());
+        assert!(ui.get_proxy_process_note().contains("<local>"));
+        ui.invoke_proxy_sync_open();
+        assert!(!ui.get_proxy_sync_confirm_available());
+    }
+
+    #[test]
+    fn invalid_cli_list_blocks_only_unsafe_partial_merge() {
+        let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("<local>"));
+        let input = env([None, None, None, Some("*.example;localhost")], [None; 4]);
+        let (rows, plan) = plan_env(&proxy, input);
+        assert_eq!(rows[3].status, "格式错误");
+        assert!(sync_confirm_text(&plan).contains("无法确认"));
+        let mut writes = Vec::new();
+        apply_env_plan_with(&plan, &proxy, input, |name, _| {
+            writes.push(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, ["http_proxy", "https_proxy"]);
+    }
+
+    #[test]
     fn proxy_sync_keeps_machine_only_variables_and_clears_only_user_overrides() {
         let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), None);
         let persisted = env(
@@ -1135,7 +1202,7 @@ mod tests {
         assert!(!rows[1].bad);
         assert_eq!(rows[3].source, "系统级");
         let text = sync_confirm_text(&plan);
-        assert!(text.contains("no_proxy 有系统级配置"));
+        assert!(text.contains("example.invalid → example.invalid,10.242.201.214"));
         assert!(text.contains("all_proxy：用户级 localhost:9090 → 清除"));
         let mut writes = Vec::new();
         apply_env_plan_with(&plan, &proxy, persisted, |name, value| {
@@ -1151,6 +1218,10 @@ mod tests {
                     Some("http://shared:8080".to_owned())
                 ),
                 ("all_proxy".to_owned(), None),
+                (
+                    "no_proxy".to_owned(),
+                    Some("example.invalid,10.242.201.214".to_owned())
+                ),
             ]
         );
     }
@@ -1192,7 +1263,7 @@ mod tests {
                 Some("http://shared:8080"),
                 Some("http://shared:8080"),
                 None,
-                None,
+                Some("10.242.201.214"),
             ],
             [None; 4],
         );
@@ -1660,7 +1731,7 @@ mod tests {
         );
     }
 
-    // PM-02 / PM-04：不可等价转换的例外不会覆盖持久 NO_PROXY；其余仍可同步。
+    // PM-02 / PM-04：不可等价转换的例外单列，不阻止补入中心。
     #[test]
     fn proxy_env_sync_keeps_unrepresentable_bypass() {
         let persisted = PersistedEnv::default();
@@ -1672,9 +1743,10 @@ mod tests {
         let enabled = SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), Some("<local>"));
         let (rows, plan) = plan_env(&enabled, (&persisted).into());
         assert_eq!(rows[0].status, "未配置");
-        assert_eq!(rows[3].status, "无法等价转换");
+        assert_eq!(rows[3].status, "无法等价表示");
         let names: Vec<_> = plan.changes.iter().map(|change| change.name).collect();
-        assert_eq!(names, ["http_proxy", "https_proxy"]);
+        assert_eq!(names, ["http_proxy", "https_proxy", "no_proxy"]);
+        assert_eq!(plan.changes[2].new_value.as_deref(), Some("10.242.201.214"));
         assert!(sync_confirm_text(&plan).contains("NO_PROXY"));
     }
 
@@ -1691,7 +1763,7 @@ mod tests {
                 .iter()
                 .map(|change| change.name)
                 .collect::<Vec<_>>(),
-            ["https_proxy"]
+            ["https_proxy", "no_proxy"]
         );
         assert!(sync_confirm_text(&plan).contains("Windows 代理地址无效，保留原值"));
         let snapshot = offline_snapshot(sys, persisted, None);
@@ -1715,7 +1787,7 @@ mod tests {
                 machine_value: Some("127.0.0.1:1".into()),
                 new_value: Some("127.0.0.1:7890".into()),
             }],
-            blocked: vec!["no_proxy 无法等价转换".into()],
+            notes: vec!["no_proxy 无法等价转换".into()],
         };
         let text = sync_confirm_text(&plan);
         assert!(text.contains("http_proxy"), "{text}");

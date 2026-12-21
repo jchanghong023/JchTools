@@ -12,10 +12,11 @@ mod tests;
 
 const STORE_ERROR: &str = "共享设置存储不可用";
 pub(super) const MODEL: &str = "deepseek-v4.1-flash-1017";
-const CENTER: (&str, u16) = ("10.242.201.214", 8317);
+pub const CENTER_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 242, 201, 214);
 
 pub(super) fn target() -> (&'static str, u16) {
-    CENTER
+    static HOST: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| CENTER_IP.to_string());
+    (&HOST, 8317)
 }
 
 pub fn is_center() -> bool {

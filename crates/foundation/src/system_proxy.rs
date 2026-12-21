@@ -97,14 +97,11 @@ impl SystemProxy {
     }
 
     /// 例外表原始条目（保持注册表顺序）：`<local>`、通配模式或精确主机名。
-    pub fn bypass_entries(&self) -> Vec<String> {
-        self.bypass
-            .iter()
-            .map(|rule| match rule {
-                BypassRule::Local => "<local>".to_owned(),
-                BypassRule::Pattern(value) | BypassRule::Exact(value) => value.clone(),
-            })
-            .collect()
+    pub fn bypass_entries(&self) -> impl Iterator<Item = &str> {
+        self.bypass.iter().map(|rule| match rule {
+            BypassRule::Local => "<local>",
+            BypassRule::Pattern(value) | BypassRule::Exact(value) => value.as_str(),
+        })
     }
 
     /// 为目标 URL 选择代理端点：未启用、URL 不可解析或命中例外表时返回
@@ -247,8 +244,7 @@ fn normalize_host_port(target: &str, socks: bool) -> Option<String> {
 }
 
 /// 解析 `ProxyOverride` 例外表；`<-loopback>` 是「不例外回环」的否定标记，
-/// 与默认行为一致，直接忽略。精确条目经 [`override_host`] 做方括号与端口
-/// 规范化后存储，与 URL 侧 [`split_scheme_host`] 输出的裸主机口径统一。
+/// 与默认行为一致，直接忽略。保留端口限定供命令行转换判断，只在系统选路时取主机。
 fn parse_override(override_list: Option<&str>) -> Vec<BypassRule> {
     let Some(list) = override_list else {
         return Vec::new();
@@ -264,7 +260,7 @@ fn parse_override(override_list: Option<&str>) -> Vec<BypassRule> {
             } else if lowered.contains('*') {
                 BypassRule::Pattern(lowered)
             } else {
-                BypassRule::Exact(override_host(&lowered).to_string())
+                BypassRule::Exact(lowered)
             }
         })
         .collect()
@@ -311,12 +307,7 @@ fn rule_matches(rule: &BypassRule, host: &str) -> bool {
                 wildcard_match(pattern, host)
             }
         }
-        BypassRule::Exact(entry) => {
-            // 条目在 parse_override 已规范化；此处再过一遍 [`override_host`]
-            // 保证任何来源构造的规则都与 URL 侧裸主机口径一致（含方括号 IPv6）。
-            let host_part = override_host(entry);
-            host_part == host
-        }
+        BypassRule::Exact(entry) => override_host(entry) == host,
     }
 }
 
@@ -638,8 +629,8 @@ mod tests {
         assert_eq!(single.https_endpoint(), Some("http://127.0.0.1:7890"));
         assert_eq!(single.socks_endpoint(), None);
         assert_eq!(
-            single.bypass_entries(),
-            ["<local>", "*.corp.example", "::1"]
+            single.bypass_entries().collect::<Vec<_>>(),
+            ["<local>", "*.corp.example", "[::1]:8080"]
         );
         let per_protocol = SystemProxy::from_registry_values(
             1,
@@ -649,7 +640,7 @@ mod tests {
         assert_eq!(per_protocol.http_endpoint(), Some("http://10.0.0.1:8080"));
         assert_eq!(per_protocol.https_endpoint(), Some("http://10.0.0.2:8443"));
         assert_eq!(per_protocol.socks_endpoint(), Some("socks5://10.0.0.3:1080"));
-        assert!(per_protocol.bypass_entries().is_empty());
+        assert!(per_protocol.bypass_entries().next().is_none());
         let disabled = SystemProxy::from_registry_values(0, Some("127.0.0.1:7890"), None);
         assert_eq!(disabled.http_endpoint(), None);
         assert_eq!(disabled.https_endpoint(), None);
@@ -810,8 +801,8 @@ mod tests {
             Some("[::1;host:80x;host:;:80;ok.example:443"),
         );
         assert_eq!(
-            proxy.bypass_entries(),
-            ["[::1", "host:80x", "host:", ":80", "ok.example"]
+            proxy.bypass_entries().collect::<Vec<_>>(),
+            ["[::1", "host:80x", "host:", ":80", "ok.example:443"]
         );
         assert_eq!(proxy.endpoint_for_url("https://ok.example/a"), None);
     }
