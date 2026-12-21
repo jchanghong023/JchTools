@@ -174,6 +174,21 @@ fn response_maps_statuses_and_error_bodies() {
         parse("HTTP/1.1 401 X\r\nContent-Length: 0\r\n\r\n"),
         Err(Fault::Auth)
     );
+    for body in [
+        r#"{"error":{"message":"input too long, exceed max input length, max input length: 344064, current input length: 344623, need_model_switch: false"}}"#,
+        r#"{"max_input_length":344064,"current_input_length":344623}"#,
+    ] {
+        assert_eq!(
+            parse(&format!("HTTP/1.1 413 X\r\nContent-Length: {}\r\n\r\n{body}", body.len())),
+            Err(Fault::TooLarge(InputLimit::Tokens { max: 344064, current: 344623 }))
+        );
+    }
+    for body in ["not JSON", r#"{"error":{"max_input_length":20,"current_input_length":10}}"#] {
+        assert_eq!(
+            parse(&format!("HTTP/1.1 413 X\r\nContent-Length: {}\r\n\r\n{body}", body.len())),
+            Err(Fault::TooLarge(InputLimit::Unknown))
+        );
+    }
     assert_eq!(
         parse("HTTP/1.1 403 X\r\nContent-Length: 0\r\n\r\n"),
         Err(Fault::Forbidden)

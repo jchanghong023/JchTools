@@ -494,6 +494,64 @@ fn cs14_business_denial_revokes_only_its_proof_before_completion() {
 }
 
 #[test]
+fn automatic_auth_reloads_credentials_but_manual_auth_never_refreshes() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config(None),
+        Intake::default(),
+    ));
+    node.catalog(catalog(&["A"]));
+    let mut fake = Fake::new();
+    fake.probe = Arc::new(|_, token, _, _| {
+        if token == "renewed" { Ok(()) } else { Err(Fault::Auth) }
+    });
+    assert_eq!(node.manual_with("A", &fake), Err(Fault::Auth));
+    let replacement = catalog(&["B"]);
+    node.catalog(replacement);
+    let token = Arc::clone(&fake.token);
+    fake.refresh = Arc::new(move |_| {
+        *lock(&token) = "renewed".into();
+        true
+    });
+    for _ in 0..2 {
+        let (task, token, today) = node.prepare_probe(Instant::now(), &fake).unwrap();
+        task.run(&token, today, &fake);
+    }
+    assert_eq!(node.report_with(Uuid::new_v4(), &fake).advert.models, ["B"]);
+}
+
+#[test]
+fn failed_refresh_and_repeated_automatic_auth_back_off_without_a_command_loop() {
+    for refreshed in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let node = Arc::new(Node::new(
+            Uuid::new_v4(),
+            Arc::new(Ledger::open(root.path()).unwrap()),
+            config(None),
+            Intake::default(),
+        ));
+        node.catalog(catalog(&["A"]));
+        let mut fake = Fake::new();
+        fake.probe = Arc::new(|_, _, _, _| Err(Fault::Auth));
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&count);
+        fake.refresh = Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            refreshed
+        });
+        for _ in 0..=usize::from(refreshed) {
+            let (task, token, today) = node.prepare_probe(Instant::now(), &fake).unwrap();
+            task.run(&token, today, &fake);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+        assert!(node.prepare_probe(Instant::now() + Duration::from_secs(61), &fake).is_some());
+    }
+}
+
+#[test]
 fn cs17_automatic_uses_one_slot_and_local_quota_but_manual_does_not_settle() {
     let root = tempfile::tempdir().unwrap();
     let config = Config {

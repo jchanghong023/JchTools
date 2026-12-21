@@ -60,6 +60,8 @@ enum ToCenter<'a> {
         event: Event,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway: Option<transport::ConnectFault>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_limit: Option<super::InputLimit>,
     },
     Rejected {
         attempt: Uuid,
@@ -71,20 +73,29 @@ enum ToCenter<'a> {
     },
 }
 
-// 旧中心仍能识别 Offline，新中心从可选字段恢复具体原因。
+// 旧中心仍能识别 Offline 和 Invalid，新中心从可选字段恢复具体原因。
 impl ToCenter<'_> {
     fn reply(attempt: Uuid, mut event: Event) -> Self {
         let mut gateway = None;
+        let mut input_limit = None;
         if let Event::Finished(_, Some(fault)) = &mut event {
-            if let Fault::Gateway(detail) = *fault {
-                gateway = Some(detail);
-                *fault = Fault::Offline;
+            match *fault {
+                Fault::Gateway(detail) => {
+                    gateway = Some(detail);
+                    *fault = Fault::Offline;
+                }
+                Fault::TooLarge(limit) => {
+                    input_limit = Some(limit);
+                    *fault = Fault::Invalid;
+                }
+                _ => (),
             }
         }
         Self::Reply {
             attempt,
             event,
             gateway,
+            input_limit,
         }
     }
 }
@@ -502,7 +513,13 @@ fn center_session<S: ConnStream>(
                     attempt,
                     mut event,
                     gateway,
+                    input_limit,
                 } => {
+                    if let (Event::Finished(_, Some(fault @ Fault::Invalid)), Some(limit)) =
+                        (&mut event, input_limit)
+                    {
+                        *fault = Fault::TooLarge(limit);
+                    }
                     if let (Event::Finished(_, Some(fault @ Fault::Offline)), Some(detail)) =
                         (&mut event, gateway)
                     {

@@ -105,6 +105,14 @@ impl Validation {
         })
     }
 
+    pub(super) fn retry_auth(&mut self, ticket: &Ticket, fault: Fault, at: Instant) {
+        if let Some(model) = self.models.get_mut(&ticket.model).filter(|m| m.stamp == ticket.stamp) {
+            self.revision += 1;
+            model.stamp = self.revision;
+            model.phase = Phase::Retry(fault, at);
+        }
+    }
+
     pub(super) fn end(&mut self, ticket: &Ticket, result: Result<(), Fault>, now: Instant) {
         let Some(model) = self
             .models

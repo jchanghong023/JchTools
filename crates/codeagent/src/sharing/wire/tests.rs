@@ -117,7 +117,8 @@ fn node_distinguishes_preflight_failure_after_start_failure_and_missing_terminal
         ToCenter::Reply {
             attempt,
             event: Event::Finished(_, Some(Fault::Offline)),
-            gateway: Some(transport::ConnectFault::UnknownIssuer)
+            gateway: Some(transport::ConnectFault::UnknownIssuer),
+            ..
         } if attempt == after
     ));
 
@@ -1259,6 +1260,7 @@ fn ws_backpressure_cancel_and_rejoin() {
         .send(ToCenter::Reply {
             attempt: cancelled_attempt,
             gateway: None,
+            input_limit: None,
             event: Event::Finished(Sample::default(), None),
         })
         .unwrap();

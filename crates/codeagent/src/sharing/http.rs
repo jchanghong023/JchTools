@@ -407,9 +407,23 @@ fn chat<S: ConnStream>(
     }
 }
 fn failure<S: ConnStream>(stream: &mut S, fault: Fault) -> io::Result<()> {
+    if let Fault::TooLarge(super::InputLimit::Tokens { max, current }) = fault {
+        if max > 0 && current > max {
+            let excess = current - max;
+            return respond(stream, 413, None, &json!({"error":{
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+                "message": format!("输入过长：最多 {max} 个 Token，当前 {current} 个，超出 {excess} 个。请缩短上下文。"),
+                "max_input_length": max,
+                "current_input_length": current,
+                "excess_tokens": excess
+            }}));
+        }
+    }
     let code = match fault.status() {
         400 => "invalid_request",
         403 => "permission_denied",
+        413 => "request_too_large",
         404 if fault == Fault::UpstreamNotFound => "upstream_not_found",
         404 => "model_not_found",
         429 => "rate_limit",

@@ -15,6 +15,7 @@ mod validation;
 use validation::{Proof, Ticket, Validation};
 
 const REFRESH_LIMIT: Duration = Duration::from_secs(60);
+const PROBE_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 const CREDENTIAL_POLL: Duration = Duration::from_secs(1);
 const RETRY_HANDOFF: Duration = Duration::from_secs(2);
@@ -36,6 +37,7 @@ struct State {
     storage_failed_day: Option<i32>,
     validation: Validation,
     credential_check: Option<Instant>,
+    probe_refresh_after: Option<Instant>,
     automatic: bool,
     manual_active: usize,
 }
@@ -106,6 +108,7 @@ impl Node {
                 storage_failed_day: None,
                 validation: Validation::default(),
                 credential_check: None,
+                probe_refresh_after: None,
                 automatic: false,
                 manual_active: 0,
             }),
@@ -118,6 +121,7 @@ impl Node {
             state.epoch += 1;
             state.retries.clear();
             state.credential_check = None;
+            state.probe_refresh_after = None;
             state.validation.catalog(Arc::default());
             state.validation.observe(None);
         }
@@ -238,6 +242,8 @@ impl Node {
             Automatic {
                 node: Arc::clone(self),
                 ticket,
+                recovery: state.probe_refresh_after.is_none_or(|due| now >= due)
+                    .then(|| Arc::clone(&state.recovery)),
                 _work: work,
             },
             token,
@@ -553,6 +559,7 @@ impl Drop for Manual<'_> {
 struct Automatic {
     node: Arc<Node>,
     ticket: Ticket,
+    recovery: Option<Arc<Recovery>>,
     _work: Work,
 }
 
@@ -574,7 +581,55 @@ impl Automatic {
             },
             &|| !lock(&self.node.state).validation.checking(&self.ticket),
         );
-        Node::apply_probe(&mut lock(&self.node.state), &self.ticket, result, services);
+        if result == Err(Fault::Auth) {
+            self.recover_auth(services);
+        } else {
+            Node::apply_probe(&mut lock(&self.node.state), &self.ticket, result, services);
+        }
+    }
+
+    fn recover_auth(&self, services: &impl Services) {
+        let (recovery, epoch, identity) = {
+            let mut state = lock(&self.node.state);
+            if !state.validation.checking(&self.ticket) {
+                return;
+            }
+            let Some(recovery) = &self.recovery else {
+                let due = Instant::now() + PROBE_AUTH_COOLDOWN;
+                state.validation.retry_auth(&self.ticket, Fault::Auth, due);
+                tracing::warn!(event = "codeagent_validation_auth_cooldown", model = %self.ticket.model,
+                    "自动验证认证仍被拒绝，冷却后复验");
+                return;
+            };
+            (recovery, state.epoch, state.validation.identity)
+        };
+        let cancel = || {
+            let state = lock(&self.node.state);
+            state.epoch != epoch
+                || (state.validation.identity == identity && !state.validation.checking(&self.ticket))
+        };
+        let restored = recovery
+            .join(&self.node, epoch, identity, services)
+            .and_then(|waiter| waiter.wait(&cancel, Instant::now() + REFRESH_LIMIT));
+        let mut state = lock(&self.node.state);
+        if state.epoch != epoch {
+            return;
+        }
+        let now = Instant::now();
+        let due = now + PROBE_AUTH_COOLDOWN;
+        state.probe_refresh_after = Some(due);
+        // 新凭据会重置全部模型；仅原票仍有效时才需显式安排复验。
+        if state.validation.checking(&self.ticket) {
+            let (fault, at) = if restored.is_ok() {
+                (Fault::Auth, now)
+            } else {
+                (Fault::RefreshFailed, due)
+            };
+            state.validation.retry_auth(&self.ticket, fault, at);
+        }
+        tracing::info!(event = "codeagent_validation_auth_recovery", model = %self.ticket.model,
+            result = ?restored, credential_changed = state.validation.identity != identity,
+            "自动验证凭据恢复结束");
     }
 }
 

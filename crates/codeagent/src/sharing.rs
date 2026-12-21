@@ -137,8 +137,15 @@ fn refresh(cancel: &dyn Fn() -> bool) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+enum InputLimit {
+    Unknown,
+    Tokens { max: u64, current: u64 },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum Fault {
     Invalid,
+    TooLarge(InputLimit),
     UnknownModel,
     UpstreamNotFound,
     Forbidden,
@@ -160,6 +167,7 @@ impl Fault {
     fn message(self) -> &'static str {
         match self {
             Self::Invalid => "请求参数不受支持或格式错误",
+            Self::TooLarge(_) => "上游拒绝过大的请求，请缩短输入",
             Self::UnknownModel => "模型未配置或不可用",
             Self::UpstreamNotFound => "上游未找到请求的资源",
             Self::Forbidden => "上游拒绝该模型请求",
@@ -181,6 +189,7 @@ impl Fault {
     fn status(self) -> u16 {
         match self {
             Self::Invalid => 400,
+            Self::TooLarge(_) => 413,
             Self::UnknownModel | Self::UpstreamNotFound => 404,
             Self::Forbidden => 403,
             Self::Quota(_) | Self::Rate(_) | Self::Limited => 429,

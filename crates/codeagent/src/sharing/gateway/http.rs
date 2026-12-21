@@ -3,6 +3,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::time::{Duration, Instant};
 
 use super::Fault;
+use super::super::InputLimit;
 
 #[cfg(test)]
 mod tests;
@@ -243,7 +244,7 @@ pub(super) fn model_missing(error: &serde_json::Value) -> bool {
     error["code"].as_str() == Some("model_not_found")
 }
 
-fn error_body(reader: &mut impl Read, time: &Time<'_>) -> Option<serde_json::Value> {
+fn error_body(reader: &mut impl Read, time: &Time<'_>) -> Option<Vec<u8>> {
     let until = time.event.replace(
         time.event
             .get()
@@ -255,7 +256,36 @@ fn error_body(reader: &mut impl Read, time: &Time<'_>) -> Option<serde_json::Val
     if read.is_err() || body.len() > ERROR_LIMIT {
         return None;
     }
-    serde_json::from_slice(&body).ok()
+    Some(body)
+}
+
+// 只提取带明确标签的计数，不把上游消息、请求片段或标识带给客户端。
+fn input_limit(body: &serde_json::Value) -> InputLimit {
+    fn count(text: &str, label: &str) -> Option<u64> {
+        text.split(label).skip(1).find_map(|tail| {
+            let value = tail.trim_start_matches([' ', '\t', ':', '=', '"', '[', '(']);
+            let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+            let rest = &value[digits..];
+            if rest.starts_with(['.', ',']) && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            value[..digits].parse().ok()
+        })
+    }
+    for item in [&body["error"], body] {
+        let message = item.as_str()
+            .or_else(|| item["message"].as_str())
+            .or_else(|| item["error_msg"].as_str())
+            .unwrap_or_default();
+        let max = item["max_input_length"].as_u64().or_else(|| count(message, "max input length"));
+        let current = item["current_input_length"].as_u64().or_else(|| count(message, "current input length"));
+        if let (Some(max), Some(current)) = (max, current) {
+            if max > 0 && current > max {
+                return InputLimit::Tokens { max, current };
+            }
+        }
+    }
+    InputLimit::Unknown
 }
 
 fn rate(error: &serde_json::Value, retry: Option<u64>) -> Fault {
@@ -350,9 +380,17 @@ pub(super) fn response<R: BufRead>(mut reader: R, time: &Time<'_>) -> Result<imp
                 )
             });
             time.check()?;
-            let error = body
-                .as_ref()
-                .map_or(&serde_json::Value::Null, |body| &body["error"]);
+            let bytes = body.as_deref().unwrap_or_default();
+            let parsed = serde_json::from_slice::<serde_json::Value>(bytes);
+            if code == 413 {
+                let detail = match parsed {
+                    Ok(value) => input_limit(&value),
+                    Err(_) => String::from_utf8(body.unwrap_or_default())
+                        .map_or(InputLimit::Unknown, |text| input_limit(&serde_json::Value::String(text))),
+                };
+                return Err(Fault::TooLarge(detail));
+            }
+            let error = &parsed.unwrap_or_default()["error"];
             Err(if model_missing(error) {
                 Fault::UnknownModel
             } else if code == 404 {

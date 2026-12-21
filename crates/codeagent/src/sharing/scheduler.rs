@@ -326,7 +326,8 @@ impl Slot<'_> {
                     node.reason = None;
                 }
             }
-            Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel) => (),
+            Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel
+                | Fault::TooLarge(_)) => (),
             Err(fault) => node.fail(fault, now),
         }
     }

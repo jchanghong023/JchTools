@@ -188,6 +188,9 @@ impl Endpoint for Upstream {
         match mode {
             "rate" => return Err(Fault::Rate(Some(7))),
             "denied" => return Err(Fault::Forbidden),
+            "too long" => return Err(Fault::TooLarge(crate::sharing::InputLimit::Tokens {
+                max: 344064, current: 344623,
+            })),
             "missing" => return Err(Fault::UpstreamNotFound),
             "deadline" => return Err(Fault::Deadline),
             _ => (),
@@ -268,6 +271,13 @@ fn chat_keeps_aggregate_json_and_stream_commit_semantics() {
     let limited = request("rate", false);
     assert!(limited.contains("Retry-After: 7\r\n"));
     assert_eq!(response(&limited, "429")["error"]["type"], "rate_limit_error");
+    for stream in [true, false] {
+        let result = response(&request("too long", stream), "413");
+        assert_eq!(result["error"]["code"], "context_length_exceeded");
+        assert_eq!(result["error"]["max_input_length"], 344064);
+        assert_eq!(result["error"]["current_input_length"], 344623);
+        assert_eq!(result["error"]["excess_tokens"], 559);
+    }
     assert_eq!(response(&request("denied", false), "403")["error"]["code"], "permission_denied");
     let body = json!({"model":"not configured","messages":[{"role":"user","content":"hello"}]});
     let body = body.to_string();
