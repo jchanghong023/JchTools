@@ -903,6 +903,21 @@ fn message_loop_failure_reports_unavailable_after_removing_icon_and_keys() {
 }
 
 #[test]
+fn primary_click_and_open_menu_item_both_activate_the_main_window() {
+    let platform = InMemoryTray::default();
+    let (_handle, commands) = platform.setup();
+    platform.dispatch(WM_APP_TRAY, 1, WM_LBUTTONUP as LPARAM);
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenMain)));
+    assert!(commands.try_recv().is_err());
+    assert_eq!(platform.menus.get(), 0);
+    platform.dispatch(WM_APP_TRAY, 1, WM_RBUTTONUP as LPARAM);
+    assert_eq!(platform.menus.get(), 1);
+    platform.dispatch(WM_COMMAND, 5, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::OpenMain)));
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn tray_routes_menu_hotkey_and_power_messages_to_correct_consumers() {
     let platform = InMemoryTray::default();
     let (mut config, commands) = config(OCR, COPY, true);

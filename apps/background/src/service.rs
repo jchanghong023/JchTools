@@ -496,6 +496,7 @@ trait ResidentHost {
     fn enable_dpi(&self) -> Result<(), String>;
     fn state_root(&self) -> Result<PathBuf, String>;
     fn init_runtime(&self, _autostart: bool) {}
+    fn program_directory(&self) -> Option<PathBuf>;
     fn register_launcher(&self, launcher: Option<&std::path::Path>);
     fn start_control(&self, autostart: bool, maintenance: modules::Maintenance) -> Result<(), String>;
     fn inference(
@@ -540,6 +541,10 @@ impl ResidentHost for NativeResident {
     fn init_runtime(&self, autostart: bool) {
         runtime::init(if autostart { runtime::HostMode::Login } else { runtime::HostMode::Manual });
         let _ = runtime::autostart_value();
+    }
+
+    fn program_directory(&self) -> Option<PathBuf> {
+        std::env::current_exe().ok()?.parent().map(PathBuf::from)
     }
 
     fn register_launcher(&self, launcher: Option<&std::path::Path>) {
@@ -635,7 +640,7 @@ fn run_resident_with(
         .state_root()
         .map_err(|error| service_failure(error, "state_root"))?;
     let mut settings = Settings::load(&root);
-    configure_launcher(&root, &mut settings, args)?;
+    configure_launcher(&root, &mut settings, args, host.program_directory().as_deref())?;
     host.register_launcher(settings.main_exe.as_deref());
     host.init_runtime(autostart);
     let (tx, rx) = mpsc::channel::<Command>();
@@ -712,7 +717,15 @@ fn configure_launcher(
     root: &std::path::Path,
     settings: &mut Settings,
     args: impl IntoIterator<Item = String>,
+    program_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
+    // 登录时未必打开过前台。整套换位后原目录可能仍在，不能让旧缓存把托盘带回旧版。
+    if let Some(directory) = program_dir {
+        let main = directory.join(jchtools_foundation::app_identity::DESKTOP_EXE);
+        tracing::info!(event = "tray_launcher_selected", executable = %main.display(), source = "background_directory");
+        settings.main_exe = Some(main);
+        return Ok(());
+    }
     let mut args = args.into_iter();
     if args.any(|arg| arg == "--main-exe") {
         if let Some(path) = args
@@ -1132,6 +1145,25 @@ mod startup_tests {
     }
 
     #[test]
+    fn login_tray_opens_its_own_main_executable_without_a_launcher_or_with_an_old_copy() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let active = root.join("JchTools-update-131");
+        std::fs::create_dir(&active)?;
+        let old = root.join("JchTools.exe");
+        let main = active.join("JchTools.exe");
+        std::fs::write(&main, b"new")?;
+        std::fs::write(&old, b"old")?;
+        for saved in [false, true] {
+            if saved { save_launcher(root, &old).unwrap(); }
+            let mut settings = Settings::load(root);
+            configure_launcher(root, &mut settings, [], Some(&active)).unwrap();
+            assert_eq!(settings.main_exe.as_ref(), Some(&main));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn launcher_handoff_does_not_overwrite_saved_path_with_invalid_arguments() -> std::io::Result<()>
     {
         let temp = tempfile::tempdir()?;
@@ -1145,6 +1177,7 @@ mod startup_tests {
             temp.path(),
             &mut settings,
             ["--main-exe".into(), "new.exe".into()],
+            None,
         )
         .unwrap();
         assert_eq!(settings.main_exe, Some(old.clone()));
@@ -1153,7 +1186,7 @@ mod startup_tests {
         let staging = temp.path().join("launcher.json.new");
         std::fs::create_dir(&staging)?;
         let (result, logs) =
-            record_test_logs(|| configure_launcher(temp.path(), &mut settings, args.clone()));
+            record_test_logs(|| configure_launcher(temp.path(), &mut settings, args.clone(), None));
         assert!(result.is_err());
         assert!(logs.iter().any(|fields| fields
             .get("stage")
@@ -1161,7 +1194,7 @@ mod startup_tests {
         assert_eq!(settings.main_exe, Some(old.clone()));
         assert_eq!(Settings::load(temp.path()).main_exe, Some(old));
         std::fs::remove_dir(staging)?;
-        configure_launcher(temp.path(), &mut settings, args).unwrap();
+        configure_launcher(temp.path(), &mut settings, args, None).unwrap();
         assert_eq!(settings.main_exe, Some(new.clone()));
         assert_eq!(Settings::load(temp.path()).main_exe, Some(new));
         Ok(())
@@ -1266,6 +1299,8 @@ mod startup_tests {
             self.stage("state_root")?;
             Ok(self.root.clone())
         }
+
+        fn program_directory(&self) -> Option<PathBuf> { Some(self.root.clone()) }
 
         fn register_launcher(&self, _: Option<&std::path::Path>) {}
 

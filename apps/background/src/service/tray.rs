@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
     TranslateMessage, HICON, HMENU, MF_CHECKED, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
     PBT_APMSUSPEND, TIMERPROC, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
     WNDCLASSW,
 };
 
@@ -655,10 +655,15 @@ fn dispatch(
             }
             0
         }
-        WM_APP_TRAY
-            if u32::try_from(l)
-                .is_ok_and(|message| message == WM_RBUTTONUP || message == WM_RBUTTONDOWN) =>
-        {
+        WM_APP_TRAY if l == WM_LBUTTONUP as LPARAM => {
+            STATE.with(|slot| {
+                if let Some(state) = slot.borrow().as_ref() {
+                    let _ = state.commands.send(Command::OpenMain);
+                }
+            });
+            0
+        }
+        WM_APP_TRAY if l == WM_RBUTTONUP as LPARAM => {
             platform.menu(hwnd);
             0
         }
