@@ -501,21 +501,22 @@ fn await_response(
     now: impl Fn() -> Instant,
     mut wait: impl FnMut(Duration),
 ) -> Result<(), String> {
-    let until = now()
-        + Duration::from_secs(if matches!(action, Control::Probe(..)) {
-            27
-        } else {
-            11
-        });
+    // 只给已领取的测试延长等待时间，后台未响应时仍快速结束。
+    let claim_by = now() + Duration::from_secs(11);
+    let until = if matches!(action, Control::Probe(..)) {
+        claim_by + super::REQUEST_LIMIT + Duration::from_secs(6)
+    } else {
+        claim_by
+    };
     while now() < until {
-        let result: Option<Option<String>> = c
-            .query_row("SELECT result FROM controls WHERE id=?1", [id], |r| {
-                r.get(0)
+        let result: Option<(Option<String>, bool)> = c
+            .query_row("SELECT result,expires=0 FROM controls WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })
             .optional()
             .map_err(|_| STORE_ERROR)?;
         match result {
-            Some(Some(message)) => {
+            Some((Some(message), _)) => {
                 let _ = c.execute("DELETE FROM controls WHERE id=?1", [id]);
                 return if message.is_empty() {
                     Ok(())
@@ -523,8 +524,8 @@ fn await_response(
                     Err(message)
                 };
             }
-            None => break,
-            Some(None) => wait(Duration::from_millis(40)),
+            Some((None, claimed)) if claimed || now() < claim_by => wait(Duration::from_millis(40)),
+            _ => break,
         }
     }
     Err("共享后台未确认操作，请检查运行状态".into())

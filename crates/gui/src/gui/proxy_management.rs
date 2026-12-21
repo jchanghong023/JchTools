@@ -204,8 +204,8 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
             proxy_config::check_endpoint(desired, actual)
         };
         row.status = check.label().to_owned();
-        row.bad = check != ProxyCheck::Ok;
-        if !row.bad || (name == "no_proxy" && expected[i].is_none()) {
+        row.bad = !matches!(check, ProxyCheck::Ok | ProxyCheck::Adapted);
+        if !row.bad {
             continue;
         }
         if name == "no_proxy" {
@@ -346,10 +346,12 @@ fn snapshot_from<G>(
             .map(|(name, row)| format!("{name} {}", row.status))
             .chain(git_problem)
             .collect();
-        if problems.is_empty() {
-            "环境变量与 Git 通用代理均与系统配置一致；实际连通性可用下方测试确认。".to_owned()
-        } else {
+        if !problems.is_empty() {
             format!("系统代理已开启；{}。", problems.join("；"))
+        } else if !env_plan.notes.is_empty() {
+            "代理地址一致，命令行例外已适配。部分地址的访问路径可能与 Windows 不同。".to_owned()
+        } else {
+            "环境变量与 Git 通用代理均与系统配置一致；实际连通性可用下方测试确认。".to_owned()
         }
     } else {
         "系统代理未开启。只显示配置，不判断是否一致。".to_owned()
@@ -414,8 +416,11 @@ fn sync_confirm_text(plan: &EnvPlan) -> String {
             ));
         }
     }
-    if lines.is_empty() && plan.notes.is_empty() {
-        return "环境变量已与系统代理一致，无需同步。".to_owned();
+    if lines.is_empty() {
+        if plan.notes.is_empty() {
+            return "环境变量已与系统代理一致，无需同步。".to_owned();
+        }
+        lines.push("当前没有需要写入的变更。".into());
     }
     lines.extend(plan.notes.iter().cloned());
     lines.join("\n")
@@ -1151,7 +1156,8 @@ mod tests {
         assert_eq!(ui.get_proxy_system_bypass().as_str(), entries);
         ui.invoke_proxy_sync_open();
         let preview = ui.get_proxy_sync_confirm_text();
-        let expected = ".corp.example,127.0.0.1,192.168.0.0/16";
+        let expected =
+            ".corp.example,.host.example,localhost,loopback,127.0.0.1,192.168.0.0/16,::1";
         for text in [expected, "<local>", "host.example", "192.0.2.1:443", "覆盖"] {
             assert!(preview.contains(text), "{preview}");
         }
@@ -1165,7 +1171,8 @@ mod tests {
             source.environment.borrow().machine[3].as_deref(),
             Some(".existing.example")
         );
-        assert!(ui.get_proxy_env_noproxy_bad());
+        assert!(!ui.get_proxy_env_noproxy_bad());
+        assert_eq!(ui.get_proxy_env_noproxy_status().as_str(), "已适配");
         assert!(ui.get_proxy_process_note().contains("<local>"));
         ui.invoke_proxy_sync_open();
         assert!(!ui.get_proxy_sync_confirm_available());
@@ -1184,6 +1191,7 @@ mod tests {
             )),
         );
         let source = MemorySource::new(proxy);
+        source.git_value.replace(Some("http://proxy:8080".into()));
         let original = concat!(
             "*-dev.cloud.example,*.CORP.example,*.chip.*,*paper.example,",
             "10.*,100.10*,100.11*,100.120.*,100.7*,127.0.0.1,127.0.0.1*,",
@@ -1202,7 +1210,7 @@ mod tests {
         assert!(!snapshot.process_note.contains("无法确认"));
         let preview = sync_confirm_text(&snapshot.env_plan);
         assert!(preview.contains(original));
-        assert!(preview.contains("100.10*"));
+        assert!(preview.contains("100.100.0.0/14"));
         source.environment.borrow_mut().user[3] = Some("changed.example".into());
         assert!(apply_env_plan(&source, &snapshot.env_plan)
             .unwrap_err()
@@ -1215,14 +1223,39 @@ mod tests {
         apply_env_plan(&source, &snapshot.env_plan).unwrap();
         let refreshed = build_snapshot(&source, None);
         let value = &refreshed.env_rows[3].value;
-        assert_eq!(value, ".corp.example,7.0.0.0/8,10.0.0.0/8,10.242.201.214,100.120.0.0/16,127.0.0.1,172.16.0.0/16");
-        assert_eq!(refreshed.env_rows[3].status, "无法等价表示");
+        for token in [
+            ".corp.example",
+            ".his.example",
+            ".paper.example",
+            "10.242.201.214",
+            "7.0.0.0/8",
+            "10.0.0.0/8",
+            "100.120.0.0/16",
+            "172.16.0.0/16",
+            "localhost",
+            "::1",
+        ] {
+            assert_eq!(
+                value.split(',').filter(|s| *s == token).count(),
+                1,
+                "{value}"
+            );
+        }
+        assert!(!value.contains("custom.example"));
+        assert!(!value.contains('*'));
+        assert_eq!(refreshed.env_rows[3].status, "已适配");
+        assert!(!refreshed.has_issues, "{}", refreshed.conclusion);
+        assert!(!refreshed.conclusion.contains("均与系统配置一致"));
         assert!(refreshed.env_plan.changes.is_empty());
+        source.git_value.replace(Some("http://other:8080".into()));
+        let changed = build_snapshot(&source, None);
+        assert!(changed.has_issues);
+        assert!(changed.conclusion.contains("Git 全局代理不一致"));
     }
 
     #[test]
     fn no_representable_windows_entries_clear_the_old_user_list() {
-        let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("<local>"));
+        let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("*.chip.*"));
         let input = env([None, None, None, Some("*.example;localhost")], [None; 4]);
         let (rows, plan) = plan_env(&proxy, input);
         assert_eq!(rows[3].status, "格式错误");
@@ -1790,10 +1823,12 @@ mod tests {
         assert!(rows.iter().all(|row| row.status == "只显示" && !row.bad));
         assert!(plan.changes.is_empty());
 
-        let enabled = SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), Some("<local>"));
+        let enabled =
+            SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), Some("*.chip.*"));
         let (rows, plan) = plan_env(&enabled, (&persisted).into());
         assert_eq!(rows[0].status, "未配置");
-        assert_eq!(rows[3].status, "无法等价表示");
+        assert_eq!(rows[3].status, "已适配");
+        assert!(!rows[3].bad);
         let names: Vec<_> = plan.changes.iter().map(|change| change.name).collect();
         assert_eq!(names, ["http_proxy", "https_proxy"]);
         assert!(sync_confirm_text(&plan).contains("NO_PROXY"));

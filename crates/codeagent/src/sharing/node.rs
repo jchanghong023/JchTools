@@ -16,7 +16,6 @@ use validation::{Proof, Ticket, Validation};
 
 const REFRESH_LIMIT: Duration = Duration::from_secs(60);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
-const PROBE_LIMIT: Duration = Duration::from_secs(10);
 const CREDENTIAL_POLL: Duration = Duration::from_secs(1);
 const RETRY_HANDOFF: Duration = Duration::from_secs(2);
 
@@ -278,7 +277,7 @@ impl Node {
         let result = services.probe(
             model,
             &token,
-            Instant::now() + PROBE_LIMIT,
+            Instant::now() + super::REQUEST_LIMIT,
             &mut |_| true,
             &cancel,
         );
@@ -529,7 +528,7 @@ pub(super) fn probe(model: &str) -> Result<(), Fault> {
     System.probe(
         model,
         &token,
-        Instant::now() + PROBE_LIMIT,
+        Instant::now() + super::REQUEST_LIMIT,
         &mut |_| true,
         &|| false,
     )
@@ -564,7 +563,7 @@ impl Automatic {
         let result = services.probe(
             &self.ticket.model,
             token,
-            Instant::now() + PROBE_LIMIT,
+            Instant::now() + super::REQUEST_LIMIT,
             &mut |event| {
                 match event {
                     Event::Started => self.node.settle(attempt, today, None),

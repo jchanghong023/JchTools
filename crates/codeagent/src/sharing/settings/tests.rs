@@ -99,14 +99,22 @@ fn restart_drops_old_request_and_probe_gets_a_longer_acknowledgment_window() {
     let instance = initialize(&c).unwrap();
     now.set(start);
     let probe = Control::Probe("demo".into(), Uuid::new_v4());
+    let claimed = Cell::new(None);
     send_with(&c, &instance, &probe, false, || now.get(), |_| {
-        if now.get() == start {
-            now.set(start + Duration::from_secs(26));
+        if let Some(id) = claimed.get() {
+            respond(&c, id, "").unwrap();
         } else {
             let (id, _) = pending(&c, &instance).unwrap().unwrap();
-            respond(&c, id, "").unwrap();
+            claim_probe(&c, id).unwrap();
+            claimed.set(Some(id));
+            now.set(start + Duration::from_secs(900));
         }
     }).unwrap();
+    now.set(start);
+    assert_eq!(send_with(&c, &instance, &probe, false, || now.get(), |_| {
+        assert_eq!(now.get(), start);
+        now.set(start + Duration::from_secs(11));
+    }).unwrap_err(), timeout);
     assert_eq!(send_with(&c, &instance, &update, false, || start, |_| {
         initialize(&c).unwrap();
     }).unwrap_err(), timeout);
@@ -158,7 +166,8 @@ fn manual_test_propagates_failure_without_reissuing_after_a_backend_timeout() {
             let (id, action) = pending(c, instance).unwrap().unwrap();
             assert!(matches!(action, Control::Probe(model, key) if model == "demo" && key == request));
             claim_probe(c, id).unwrap();
-            now.set(now.get() + Duration::from_secs(28));
+            // 已领取但始终没有回执，跨过完整的模型请求和后台确认时限。
+            now.set(now.get() + Duration::from_secs(918));
         })
     });
     assert_eq!(result.unwrap_err(), "共享后台未确认操作，请检查运行状态");

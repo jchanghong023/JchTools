@@ -50,7 +50,11 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 | 检查代理配置 | 「代理管理」查看系统代理、环境变量与 Git 代理是否一致，可同步用户环境变量、设置 Git 全局代理，并测试三个站点的延迟。仅 Windows。 |
 | [跨机剪贴板](openspec/specs/cross-clipboard/spec.md) | 两端更新后填写同一可信私有 Git 仓库。粘贴文字、图片或文件，原件合计最多 1 MB，按 Ctrl+Enter 发送。超过 10 KB 的文字只显示摘要。所有启用接收的电脑（含发送端）每 5 秒检查一次，后台识图、转 Markdown 后将文字写入剪贴板，转换结果不截断。图片、文件原件和文件名不加密，专用分支 `jch-clipboard` 仅保留最新提交，服务器可能保留旧对象。 |
 
-同步代理时，以 Windows 例外列表为准，确认后**覆盖用户级 `NO_PROXY`，不合并旧值**。例如 `*.corp.example;127.0.0.1;192.168.*` 会转为 `.corp.example,127.0.0.1,192.168.0.0/16`（网段写法需 curl 7.86.0 或更新版本）。无法等价转换的规则（如 `<local>`）会逐项列出并跳过。只有 Windows 例外列表为空时，才默认使用 CodeAgent 中心 `10.242.201.214`。新开的终端生效，不改 Windows 过滤列表。
+同步代理时，以 [Windows 例外列表](https://learn.microsoft.com/en-us/windows/win32/wininet/enabling-internet-functionality#listing-the-proxy-bypass)为准，确认后**覆盖用户级 `NO_PROXY`，不合并旧值**。例如 `*.corp.example;127.0.0.1;192.168.*` 会转为 `.corp.example,127.0.0.1,192.168.0.0/16`。`100.10*` 这类数字前缀会拆成多个网段（需 [curl 7.86.0 或更新版本](https://curl.se/libcurl/c/CURLOPT_NOPROXY.html)）。只有 Windows 例外列表为空时，才默认使用 CodeAgent 中心 `10.242.201.214`。新开的终端生效，不改 Windows 过滤列表。
+
+「已适配」表示命令行已采用可表达的规则，不必重复同步。curl 会同时匹配域名及其子域；`<local>` 只补入常用回环名称和地址，`<-loopback>` 禁止自动补入。不能安全转换的模式（如 `*-dev.example.com`）仅在 Windows 生效，不会让整个父域绕过代理。
+
+[Git 的 HTTP/HTTPS](https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpproxy) 使用 libcurl，代理地址还受 Git 配置影响，SSH 不适用。[Bun 的当前实现](https://github.com/oven-sh/bun/blob/main/src/dotenv/no_proxy.rs)也支持 `*.example.com` 和端口限定，但这些不是 curl 的通用写法。同步使用两者都支持的域名、IP 和网段语法；旧版程序可能不支持网段。
 
 还可以设置定时任务、预约内网会议室、记录最近 20 分钟的系统压力，或使用 [CodeAgent 凭据维护和模型共享](docs/codeagent-sharing-background.md)。
 

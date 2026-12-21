@@ -28,6 +28,7 @@ struct Fake {
     token: Arc<Mutex<String>>,
     call: Arc<Call>,
     probe: Arc<Probe>,
+    probe_duration: Duration,
     refresh: Arc<Refresh>,
 }
 
@@ -55,6 +56,7 @@ impl Fake {
                 )
             }),
             probe: Arc::new(|_, _, _, _| Ok(())),
+            probe_duration: Duration::from_secs(45),
             refresh: Arc::new(|_| panic!("该路径不应刷新凭据")),
         }
     }
@@ -77,10 +79,13 @@ impl Services for Fake {
         &self,
         model: &str,
         token: &str,
-        _deadline: Instant,
+        deadline: Instant,
         emit: &mut dyn FnMut(Event) -> bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(), Fault> {
+        if Instant::now() + self.probe_duration >= deadline {
+            return Err(Fault::Deadline);
+        }
         (self.probe)(model, token, emit, cancel)
     }
 

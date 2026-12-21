@@ -11,6 +11,8 @@
 enum BypassRule {
     /// `<local>`：不含点的主机名（内网裸名）不走代理，IPv6 字面量不算主机名。
     Local,
+    /// 仅禁止同步时自动补入回环地址，不作为目标主机匹配。
+    NoLoopback,
     /// 含 `*` 通配的模式，按大小写不敏感的通配匹配。
     Pattern(String),
     /// 精确主机名（可能带 `:端口`）。
@@ -100,6 +102,7 @@ impl SystemProxy {
     pub fn bypass_entries(&self) -> impl Iterator<Item = &str> {
         self.bypass.iter().map(|rule| match rule {
             BypassRule::Local => "<local>",
+            BypassRule::NoLoopback => "<-loopback>",
             BypassRule::Pattern(value) | BypassRule::Exact(value) => value.as_str(),
         })
     }
@@ -142,6 +145,7 @@ impl SystemProxy {
         };
         let rule = matched.map(|entry| match entry {
             BypassRule::Local => "<local>".to_owned(),
+            BypassRule::NoLoopback => "<-loopback>".to_owned(),
             BypassRule::Pattern(value) | BypassRule::Exact(value) => {
                 crate::logging::proxy_authority(value)
             }
@@ -243,8 +247,7 @@ fn normalize_host_port(target: &str, socks: bool) -> Option<String> {
     Some(authority.to_owned())
 }
 
-/// 解析 `ProxyOverride` 例外表；`<-loopback>` 是「不例外回环」的否定标记，
-/// 与默认行为一致，直接忽略。保留端口限定供命令行转换判断，只在系统选路时取主机。
+/// 解析 `ProxyOverride`，保留回环否定标记和端口限定供命令行转换判断。
 fn parse_override(override_list: Option<&str>) -> Vec<BypassRule> {
     let Some(list) = override_list else {
         return Vec::new();
@@ -252,11 +255,12 @@ fn parse_override(override_list: Option<&str>) -> Vec<BypassRule> {
     list.split([';', ' ', '\t'])
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .filter(|entry| *entry != "<-loopback>")
         .map(|entry| {
             let lowered = entry.to_ascii_lowercase();
             if lowered == "<local>" {
                 BypassRule::Local
+            } else if lowered == "<-loopback>" {
+                BypassRule::NoLoopback
             } else if lowered.contains('*') {
                 BypassRule::Pattern(lowered)
             } else {
@@ -296,6 +300,7 @@ fn override_host(entry: &str) -> &str {
 fn rule_matches(rule: &BypassRule, host: &str) -> bool {
     match rule {
         BypassRule::Local => !host.contains(['.', ':']),
+        BypassRule::NoLoopback => false,
         BypassRule::Pattern(pattern) => {
             if let Some(suffix) = pattern
                 .strip_prefix("*.")

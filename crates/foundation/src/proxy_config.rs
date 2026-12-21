@@ -370,7 +370,7 @@ pub enum ProxyCheck {
     Mismatch,
     Empty,
     Malformed,
-    Unsupported,
+    Adapted,
 }
 
 impl ProxyCheck {
@@ -383,7 +383,7 @@ impl ProxyCheck {
             Self::Mismatch => "不一致",
             Self::Empty => "空值",
             Self::Malformed => "格式错误",
-            Self::Unsupported => "无法等价表示",
+            Self::Adapted => "已适配",
         }
     }
 }
@@ -540,7 +540,10 @@ impl NoProxyRules {
         let mut tokens = Vec::new();
         for host in &self.suffixes {
             if !self.covers_subdomain(host) {
-                tokens.push(format!(".{host}"));
+                tokens.push(match host.as_str() {
+                    "localhost" | "loopback" => host.clone(),
+                    _ => format!(".{host}"),
+                });
             }
         }
         for &(ip, bits) in &self.networks {
@@ -615,31 +618,76 @@ fn curl_no_proxy_rules(value: &str) -> Option<NoProxyRules> {
     Some(rules)
 }
 
-// 仅转换按完整字节划分的 IPv4 范围；10.2*、10.*.1.* 等不能用单一网段表达。
-fn ipv4_range(entry: &str) -> Option<(IpAddr, u8)> {
-    let (prefix, tail) = entry.split_once(".*")?;
+fn decimal_octet(part: &str) -> Option<u8> {
+    if (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+// 先按十进制文本前缀分出区间，再把每段拆成对齐的 CIDR。
+// 例如 100.10* 命中第二段 10 和 100～109，不含 11 或 110。
+fn insert_ipv4_pattern(rules: &mut NoProxyRules, entry: &str) -> Option<()> {
+    let (prefix, tail) = entry.split_once('*')?;
+    let (fixed, digits) = prefix.rsplit_once('.')?;
     if !matches!(tail, "" | ".*" | ".*.*") || entry.split('.').count() > 4 {
         return None;
     }
-    let mut bytes = [0; 4];
-    let mut bits = 0;
-    for (index, part) in prefix.split('.').enumerate() {
-        if part.starts_with(['+', '-']) || (part.len() > 1 && part.starts_with('0')) {
-            return None;
-        }
-        bytes[index] = part.parse().ok()?;
-        bits += 8;
+    let mut bytes = [0_u8; 4];
+    let mut index = 0;
+    for part in fixed.split('.') {
+        bytes[index] = decimal_octet(part)?;
+        index += 1;
     }
-    Some((IpAddr::from(bytes), bits))
+    let bits = u8::try_from(index * 8).ok()?;
+    if digits.is_empty() {
+        rules.networks.insert((IpAddr::from(bytes), bits));
+        return Some(());
+    }
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut first = u16::from(decimal_octet(digits)?);
+    let mut last = first;
+    while first <= 255 {
+        let mut start = first;
+        let end = last.min(255);
+        while start <= end {
+            let shift = start.trailing_zeros().min((end - start + 1).ilog2());
+            bytes[index] = u8::try_from(start).ok()?;
+            rules
+                .networks
+                .insert((IpAddr::from(bytes), bits + 8 - u8::try_from(shift).ok()?));
+            start += 1 << shift;
+        }
+        if first == 0 {
+            break;
+        }
+        first *= 10;
+        last = last * 10 + 9;
+    }
+    Some(())
 }
 
-fn windows_no_proxy_rules(proxy: &SystemProxy) -> (NoProxyRules, Vec<&str>) {
+fn windows_no_proxy_rules(proxy: &SystemProxy) -> (NoProxyRules, Vec<String>) {
     let mut rules = NoProxyRules::default();
-    let mut skipped = Vec::new();
+    let mut notes = Vec::new();
+    let mut approximated = Vec::new();
+    let mut windows_only = Vec::new();
+    let mut local = false;
+    let mut no_loopback = false;
     for entry in proxy.bypass_entries() {
         if entry == "*" {
             rules.all = true;
             return (rules, Vec::new());
+        }
+        if entry == "<local>" {
+            local = true;
+            continue;
+        }
+        if entry == "<-loopback>" {
+            no_loopback = true;
+            continue;
         }
         let host = entry
             .strip_prefix('[')
@@ -649,26 +697,57 @@ fn windows_no_proxy_rules(proxy: &SystemProxy) -> (NoProxyRules, Vec<&str>) {
             rules.networks.insert((address, address_bits(address)));
             continue;
         }
-        if let Some(range) = ipv4_range(entry) {
-            rules.networks.insert(range);
+        if insert_ipv4_pattern(&mut rules, entry).is_some() {
             continue;
         }
-        let suffix = entry
-            .strip_prefix("*.")
-            .map(|host| host.trim_end_matches('.'));
-        if let Some(suffix) = suffix.filter(|host| {
-            valid_dns_name(host)
-                && host
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|label| label.bytes().any(|byte| !byte.is_ascii_digit()))
-        }) {
-            rules.suffixes.insert(suffix.to_owned());
+        // 仅保留完整域名边界。不能把 *-dev.example.com 放宽为整个 example.com。
+        let standard = entry.strip_prefix("*.");
+        let host = standard
+            .or_else(|| entry.strip_prefix('*'))
+            .unwrap_or(entry)
+            .trim_end_matches('.');
+        if valid_dns_name(host)
+            && (standard.is_some()
+                || host.contains('.')
+                || matches!(host, "localhost" | "loopback"))
+            && host
+                .rsplit('.')
+                .next()
+                .is_some_and(|s| s.bytes().any(|b| b.is_ascii_alphabetic()))
+        {
+            rules.suffixes.insert(host.to_owned());
+            if standard.is_none() {
+                approximated.push(entry);
+            }
         } else {
-            skipped.push(entry);
+            windows_only.push(entry);
         }
     }
-    (rules, skipped)
+    if no_loopback {
+        notes.push("Windows 指定了 <-loopback>，NO_PROXY 不自动补入回环地址。".into());
+    } else if local {
+        rules
+            .suffixes
+            .extend(["localhost".into(), "loopback".into()]);
+        rules.networks.insert((IpAddr::from([127, 0, 0, 1]), 32));
+        rules
+            .networks
+            .insert((IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 128));
+        notes.push("NO_PROXY 将 <local> 适配为 localhost、loopback、127.0.0.1 和 ::1，不能涵盖所有内网短主机名。".into());
+    }
+    if !approximated.is_empty() {
+        notes.push(format!(
+            "命令行按完整域名及其子域匹配，不匹配同名片段：{}",
+            approximated.join(";")
+        ));
+    }
+    if !windows_only.is_empty() {
+        notes.push(format!(
+            "以下规则仅在 Windows 中生效，未写入 NO_PROXY：{}",
+            windows_only.join(";")
+        ));
+    }
+    (rules, notes)
 }
 
 pub struct NoProxyPlan {
@@ -685,9 +764,8 @@ pub fn plan_no_proxy(
     actual: Option<&str>,
     center: Option<IpAddr>,
 ) -> NoProxyPlan {
-    let (mut wanted, skipped) = windows_no_proxy_rules(proxy);
-    let mut notes = Vec::new();
-    let fallback = center.filter(|_| wanted.is_empty() && skipped.is_empty());
+    let (mut wanted, mut notes) = windows_no_proxy_rules(proxy);
+    let fallback = center.filter(|_| wanted.is_empty() && notes.is_empty());
     if let Some(ip) = fallback {
         wanted.networks.insert((ip, address_bits(ip)));
     }
@@ -698,8 +776,8 @@ pub fn plan_no_proxy(
         .is_some_and(|rules| rules.covers(&wanted) && wanted.covers(rules));
     let check = if current.is_none() {
         ProxyCheck::Malformed
-    } else if !skipped.is_empty() {
-        ProxyCheck::Unsupported
+    } else if equivalent && !notes.is_empty() {
+        ProxyCheck::Adapted
     } else if equivalent {
         ProxyCheck::Ok
     } else if actual.is_none() {
@@ -712,12 +790,6 @@ pub fn plan_no_proxy(
     if let Some(ip) = fallback.filter(|_| !equivalent) {
         notes.push(format!(
             "Windows 例外列表为空，默认直连 CodeAgent 中心 {ip}（所有端口）。"
-        ));
-    }
-    if !skipped.is_empty() {
-        notes.push(format!(
-            "NO_PROXY 无法等价转换以下 Windows 规则，已跳过：{}",
-            skipped.join(";")
         ));
     }
     NoProxyPlan {
@@ -744,6 +816,52 @@ mod tests {
     }
 
     #[test]
+    fn explicit_loopback_opt_out_prevents_automatic_local_exceptions() {
+        for list in ["<local>;<-loopback>;10.*", "<-loopback>;10.*;<local>"] {
+            let proxy = system("proxy:80", Some(list));
+            let plan = plan_no_proxy(&proxy, Some("localhost,::1"), None);
+            assert_eq!(plan.replacement.as_deref(), Some("10.0.0.0/8"));
+            assert_eq!(
+                proxy.endpoint_for_url("https://127.0.0.1/").as_deref(),
+                Some("http://proxy:80")
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_prefix_ranges_match_windows_routes_including_neighboring_addresses() {
+        for (pattern, prefix, tail) in [
+            ("100.10*", "100.", ".1.2"),
+            ("100.11*", "100.", ".1.2"),
+            ("100.7*", "100.", ".1.2"),
+            ("100.8*", "100.", ".1.2"),
+            ("100.9*", "100.", ".1.2"),
+            ("127.0.0.1*", "127.0.0.", ""),
+            ("172.16.25*", "172.16.", ".1"),
+            ("10.0*", "10.", ".1.2"),
+        ] {
+            let proxy = system("proxy:80", Some(pattern));
+            let value = plan_no_proxy(&proxy, None, None).replacement.unwrap();
+            let cli = curl_no_proxy_rules(&value).unwrap();
+            for octet in 0..=255 {
+                let host = format!("{prefix}{octet}{tail}");
+                let address = host.parse().unwrap();
+                assert_eq!(
+                    cli.covers_network((address, 32)),
+                    proxy
+                        .endpoint_for_url(&format!("https://{host}/"))
+                        .is_none(),
+                    "{pattern} -> {value}：{host}"
+                );
+            }
+            assert!(!cli.covers_network((IpAddr::from([101, 100, 1, 2]), 32)));
+            assert!(plan_no_proxy(&proxy, Some(&value), None)
+                .replacement
+                .is_none());
+        }
+    }
+
+    #[test]
     fn windows_list_replaces_invalid_values_and_out_of_scope_bypasses() {
         let proxy = system("proxy:80", Some("*.corp.example;100.10*;127.0.0.1;<local>"));
         let center = Some(IpAddr::from([10, 242, 201, 214]));
@@ -759,12 +877,12 @@ mod tests {
             let plan = plan_no_proxy(&proxy, Some(value), center);
             assert_eq!(
                 plan.replacement.as_deref(),
-                Some(".corp.example,127.0.0.1"),
+                Some(".corp.example,localhost,loopback,100.10.0.0/16,100.100.0.0/14,100.104.0.0/14,100.108.0.0/15,127.0.0.1,::1"),
                 "{value}"
             );
-            assert!(plan.notes.iter().any(|s| s.contains("100.10*")));
+            assert!(plan.notes.iter().any(|s| s.contains("<local>")));
             let refreshed = plan_no_proxy(&proxy, plan.replacement.as_deref(), center);
-            assert_eq!(refreshed.check, ProxyCheck::Unsupported);
+            assert_eq!(refreshed.check, ProxyCheck::Adapted);
             assert!(refreshed.replacement.is_none());
         }
     }
@@ -804,10 +922,10 @@ mod tests {
             Some("10.*;172.16.*.*;192.168.2.*;100.10*;10.*.3.*"),
         );
         let partial = plan_no_proxy(&ranges, Some("::1"), center);
-        assert_eq!(partial.check, ProxyCheck::Unsupported);
+        assert_eq!(partial.check, ProxyCheck::Mismatch);
         assert_eq!(
             partial.replacement.as_deref(),
-            Some("10.0.0.0/8,172.16.0.0/16,192.168.2.0/24")
+            Some("10.0.0.0/8,100.10.0.0/16,100.100.0.0/14,100.104.0.0/14,100.108.0.0/15,172.16.0.0/16,192.168.2.0/24")
         );
         assert!(
             plan_no_proxy(&ranges, partial.replacement.as_deref(), center)
@@ -911,21 +1029,55 @@ mod tests {
         assert!(plan_no_proxy(&bare, None, None).replacement.is_none());
     }
 
-    // PM-02/PM-04：curl 的域后缀不等于 Windows 的精确主机；不能替用户扩大直连范围。
     #[test]
-    fn proxy_bypass_does_not_expand_exact_hosts() {
-        for (rule, curl) in [
-            ("corp.example", "corp.example"),
-            ("<local>", "localhost"),
-            ("*zhihu.com", ".zhihu.com"),
-            ("a*b.corp.example", ".corp.example"),
+    fn approximations_keep_dns_boundaries_and_do_not_bypass_a_parent_domain() {
+        let proxy = system(
+            "proxy:80",
+            Some(concat!(
+                "his.example;*paper.corp.example;*.exact.example;*-dev.cloud.example;",
+                "*.chip.*;wo-dr*.dbank.example;test.*.console.example;host.example:443;<local>"
+            )),
+        );
+        let plan = plan_no_proxy(&proxy, None, None);
+        let value = plan.replacement.unwrap();
+        let cli = curl_no_proxy_rules(&value).unwrap();
+        for host in [
+            "his.example",
+            "paper.corp.example",
+            "sub.paper.corp.example",
+            "site.exact.example",
+            "localhost",
+            "loopback",
         ] {
-            let proxy = system("127.0.0.1:7890", Some(rule));
-            assert_eq!(check_no_proxy(&proxy, Some(curl)), ProxyCheck::Unsupported);
-            let plan = plan_no_proxy(&proxy, Some(curl), None);
-            assert_eq!(plan.replacement.as_deref(), Some(""));
-            assert!(plan.notes.iter().any(|note| note.contains(rule)));
+            assert!(cli.covers_suffix(host), "{host}");
+            assert!(proxy
+                .endpoint_for_url(&format!("https://{host}/"))
+                .is_none());
         }
+        for host in [
+            "other.cloud.example",
+            "dbank.example",
+            "test.console.example",
+            "notpaper.corp.example",
+            "host.example",
+            "corp.example",
+        ] {
+            assert!(!cli.covers_suffix(host), "{host}");
+        }
+        assert!(cli.covers_network((IpAddr::from([127, 0, 0, 1]), 32)));
+        assert!(cli.covers_network(("::1".parse().unwrap(), 128)));
+        let synced = plan_no_proxy(&proxy, Some(&value), None);
+        assert_eq!(synced.check, ProxyCheck::Adapted);
+        assert!(synced.replacement.is_none());
+        assert!(synced.notes.iter().any(|note| note.contains("*.chip.*")));
+        assert_eq!(
+            check_no_proxy(&proxy, Some("*.old.example")),
+            ProxyCheck::Malformed
+        );
+        assert_eq!(
+            check_no_proxy(&proxy, Some("localhost")),
+            ProxyCheck::Mismatch
+        );
     }
 
     // PM-04：Windows 全通配覆盖其他规则，curl 只把独立的 `*` 识别为全通配。
@@ -973,7 +1125,7 @@ mod tests {
         assert_eq!(ProxyCheck::Mismatch.label(), "不一致");
         assert_eq!(ProxyCheck::Empty.label(), "空值");
         assert_eq!(ProxyCheck::Malformed.label(), "格式错误");
-        assert_eq!(ProxyCheck::Unsupported.label(), "无法等价表示");
+        assert_eq!(ProxyCheck::Adapted.label(), "已适配");
     }
 
     #[test]
@@ -1159,7 +1311,7 @@ mod tests {
         let numeric_tail = system("127.0.0.1:7890", Some("*.example.123"));
         assert_eq!(
             check_no_proxy(&numeric_tail, Some(".example.123")),
-            ProxyCheck::Unsupported
+            ProxyCheck::Mismatch
         );
         let nested = system("127.0.0.1:7890", Some("*.example;*.corp.example"));
         assert_eq!(
