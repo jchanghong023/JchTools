@@ -166,20 +166,18 @@ fn restore_finished_with(
     page_changed_with(ui, state, request);
 }
 
-pub(super) fn startup_migration_finished(ui: &AppWindow, state: &Rc<RefCell<State>>) {
-    if migration_allows_snap(ui, state, super::exit_stopping) {
+pub(super) fn startup_migration_finished(state: &Rc<RefCell<State>>) {
+    if migration_allows_snap(state, super::exit_stopping) {
         ensure_snap_supervisor(state);
     }
 }
 
 fn migration_allows_snap(
-    ui: &AppWindow,
     state: &RefCell<State>,
     stopping: impl FnOnce() -> bool,
 ) -> bool {
     state.borrow_mut().asset_checks.migration_pending = false;
-    // 通知直接进入安装时，后台可能已正常退出，不能在交接期间将它重新拉起。
-    !ui.get_update_handoff() && !stopping() && should_connect_snap(state)
+    !stopping() && should_connect_snap(state)
 }
 
 fn should_connect_snap(state: &RefCell<State>) -> bool {
@@ -665,14 +663,9 @@ mod tests {
         ui.set_active_page(PageKey::SnapOcr);
         page_changed_with(&ui, &state, |_| panic!("迁移尚未完成"));
 
-        ui.set_update_handoff(true);
-        assert!(!migration_allows_snap(&ui, &state, || panic!(
-            "已交接给安装器"
-        )));
+        assert!(!migration_allows_snap(&state, || true));
         assert!(!state.borrow().asset_checks.migration_pending());
-        ui.set_update_handoff(false);
-        assert!(!migration_allows_snap(&ui, &state, || true));
-        assert!(migration_allows_snap(&ui, &state, || false));
+        assert!(migration_allows_snap(&state, || false));
 
         let live = RefCell::new(Vec::new());
         page_changed_with(&ui, &state, |request| live.borrow_mut().push(request));

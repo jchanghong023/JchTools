@@ -1,0 +1,268 @@
+//! 确认安装后的停止策略：唯一短期限，以原进程句柄而不是空闲回执为准。
+use super::{canonical_dir, error, optional_file, MaintenanceSystem, OwnedHandle, BACKGROUND_EXE};
+use std::ffi::{OsStr, OsString};
+use std::{fs, io};
+use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::{
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME},
+    System::{
+        Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY},
+        Threading::GetProcessTimes,
+    },
+};
+
+pub(super) const PREVIOUS: &str = ".jchtools-previous-runtime";
+const LEGACY: &str = "snap-ocr-worker.exe";
+const ENGINE: &str = "xberg.exe";
+const GRACE: Duration = Duration::from_secs(2);
+const REAP: Duration = Duration::from_secs(2);
+const TICK: Duration = Duration::from_millis(20);
+
+pub(super) fn verify_registration(system: &impl MaintenanceSystem, root: &Path, running: &Path) -> Result<(), String> {
+    let matches_root = || -> Result<bool, String> {
+        Ok(system.registered_install_root()?.is_some_and(|registered| canonical_dir(&registered).is_ok_and(|path| path == root)))
+    };
+    let registered = match system.registered_directory()? {
+        Some(registered) => canonical_dir(&registered)? == running && (root == running || matches_root()?),
+        None => root == running && matches_root()?,
+    };
+    if !registered { return Err("无法确认待停止后台属于当前用户已登记的安装".into()); }
+    Ok(())
+}
+
+/// 整套换位不抢占仍在运行的旧后台。标记只读取和消费，不为后台取得任何终止权。
+pub(super) fn require_previous_exited<S: MaintenanceSystem>(system: &S, running: &Path) -> Result<(), String> {
+    let Some(mut previous) = optional_file(running, PREVIOUS)? else { return Ok(()) };
+    let mut directories = Vec::new();
+    loop {
+        let text = std::str::from_utf8(&previous).map_err(error)?.trim_end_matches(['\r', '\n']);
+        let prior = Path::new(text);
+        if !prior.is_absolute() { return Err("前一程序目录标记无效".into()); }
+        match fs::symlink_metadata(prior) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(error(e)),
+            Ok(_) => (),
+        }
+        let prior = canonical_dir(prior)?;
+        if prior == running || directories.contains(&prior) { break; }
+        let next = optional_file(&prior, PREVIOUS)?;
+        directories.push(prior);
+        let Some(next) = next else { break };
+        previous = next;
+    }
+
+    if !directories.is_empty() {
+        system.processes(|pid, name| {
+            if !named(name, BACKGROUND_EXE) && !named(name, LEGACY) && !named(name, ENGINE) { return Ok(()); }
+            let Some(process) = system.open(pid)? else { return Ok(()) };
+            if system.exited(&process, Duration::ZERO)? { return Ok(()); }
+            let image = system.image(&process)?;
+            let prior = image.parent().is_some_and(|parent| {
+                directories.iter().any(|dir| if named(name, ENGINE) {
+                    parent.parent() == Some(dir) && parent.file_name().is_some_and(|part| named(part, "xberg"))
+                } else {
+                    parent == dir
+                })
+            });
+            if prior && image.file_name().is_some_and(|actual| actual.eq_ignore_ascii_case(name))
+                && system.process_session(&process)? == system.session()? {
+                tracing::info!(event = "maintenance_previous_runtime_still_running", peer_pid = pid, program = %image.display());
+                return Err("前一版本后台尚未退出，未启动第二个后台".into());
+            }
+            Ok(())
+        })?;
+    }
+    if let Err(reason) = fs::remove_file(running.join(PREVIOUS)) {
+        if reason.kind() != io::ErrorKind::NotFound {
+            tracing::warn!(event = "maintenance_previous_runtime_marker_retained", %reason);
+        }
+    }
+    Ok(())
+}
+
+/// 早期版本只有 Inno 的当前用户卸载登记，没有独立的活动目录记录。
+pub(super) fn registered_install_root() -> Result<Option<PathBuf>, String> {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F4A2B9C-8D3E-4C71-9A5B-0E2D7C8F1A34}_is1";
+    let mut path = vec![0_u16; 32_768];
+    let mut bytes = u32::try_from(std::mem::size_of_val(path.as_slice())).map_err(error)?;
+    // SAFETY: 键和值名以 NUL 结尾；输出缓冲与声明容量相符。
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, super::wide(KEY).as_ptr(), super::wide("InstallLocation").as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, std::ptr::null_mut(), path.as_mut_ptr().cast(), &raw mut bytes)
+    };
+    match status {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
+        ERROR_SUCCESS => {
+            let len = path.iter().position(|unit| *unit == 0).ok_or("安装登记路径无效")?;
+            Ok(Some(PathBuf::from(OsString::from_wide(&path[..len]))))
+        }
+        _ => Err(error(std::io::Error::from_raw_os_error(status.cast_signed()))),
+    }
+}
+
+pub(super) fn birth(process: &OwnedHandle) -> Result<u64, String> {
+    let empty = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (empty, empty, empty, empty);
+    // SAFETY: 进程句柄仍有效，四个时间输出各自可写。
+    if unsafe { GetProcessTimes(process.as_raw_handle(), &raw mut created, &raw mut exited, &raw mut kernel, &raw mut user) } == 0 {
+        return Err(error(std::io::Error::last_os_error()));
+    }
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+struct Target<P> {
+    pid: u32,
+    image: PathBuf,
+    handle: P,
+}
+
+fn named(name: &OsStr, expected: &str) -> bool { name.eq_ignore_ascii_case(expected) }
+
+fn log_unverified(pid: u32, reason: &str) {
+    tracing::warn!(event = "maintenance_install_process_unverified", peer_pid = pid,
+        reason = %crate::logging::safe_error(reason));
+}
+
+struct Scan<P> {
+    hosts: Vec<Target<P>>,
+    engines: Vec<Target<P>>,
+    unresolved: bool,
+}
+
+fn scan<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path, known_hosts: Option<&[Target<S::Process>]>)
+    -> Result<Scan<S::Process>, String> {
+    let mut entries = Vec::new();
+    system.processes(|pid, name| {
+        if named(name, BACKGROUND_EXE) || named(name, LEGACY) || named(name, ENGINE) {
+            entries.push((pid, name.to_owned()));
+        }
+        Ok(())
+    })?;
+    let mut scan = Scan { hosts: Vec::new(), engines: Vec::new(), unresolved: false };
+    let mut engines = Vec::new();
+    for (pid, name) in entries {
+        let inspected = (|| -> Result<Option<(bool, Target<S::Process>)>, String> {
+            let Some(handle) = system.open(pid)? else { return Ok(None) };
+            if system.exited(&handle, Duration::ZERO)? { return Ok(None); }
+            let image = system.image(&handle)?;
+            if image.file_name().is_none_or(|actual| !actual.eq_ignore_ascii_case(&name)) {
+                return Ok(None);
+            }
+            let target = Target { pid, image, handle };
+            if named(&name, ENGINE) {
+                return Ok(Some((true, target)));
+            }
+            if !matches!(target.image.parent(), Some(dir) if dir == root || dir == running) {
+                return Ok(None);
+            }
+            if system.process_session(&target.handle)? != system.session()? {
+                return Err("该安装的后台映像仍被其他用户或会话使用".into());
+            }
+            Ok(Some((false, target)))
+        })();
+        match inspected {
+            Ok(Some((true, engine))) => engines.push(engine),
+            Ok(Some((false, host))) => scan.hosts.push(host),
+            Ok(None) => (),
+            Err(reason) => { log_unverified(pid, &reason); scan.unresolved = true; }
+        }
+    }
+    for engine in engines {
+        match engine_owned(system, root, running, &engine, known_hosts.unwrap_or(&scan.hosts)) {
+            Ok(true) => scan.engines.push(engine),
+            Ok(false) => (),
+            Err(reason) => { log_unverified(engine.pid, &reason); scan.unresolved = true; }
+        }
+    }
+    Ok(scan)
+}
+
+fn engine_owned<'a, S: MaintenanceSystem>(system: &S, root: &Path, running: &Path, engine: &Target<S::Process>,
+    hosts: &'a [Target<S::Process>]) -> Result<bool, String>
+where S::Process: 'a {
+    let bundled = engine.image.parent().is_some_and(|dir| {
+        dir.file_name().is_some_and(|name| named(name, "xberg"))
+            && matches!(dir.parent(), Some(parent) if parent == root || parent == running)
+    });
+    let parent = system.parent(engine.pid);
+    if system.exited(&engine.handle, Duration::ZERO)? { return Ok(false); }
+    let parent = parent?;
+    if let Some(host) = hosts.iter().find(|host| host.pid == parent) {
+        // 快照中的父 PID 可能已复用；原宿主必须仍在，且早于本次引擎、同属维护会话。
+        if !system.exited(&host.handle, Duration::ZERO)?
+            && system.birth(&host.handle)? < system.birth(&engine.handle)?
+            && system.process_session(&engine.handle)? == system.session()? {
+            return Ok(true);
+        }
+        return Err("无法确认 Xberg 与原后台进程的归属关系".into());
+    }
+    if bundled || (system.open(parent)?.is_none() && system.process_session(&engine.handle)? == system.session()?) {
+        return Err("Xberg 仍在运行但没有可核实的后台宿主".into());
+    }
+    Ok(false)
+}
+
+fn all_exited<'a, S: MaintenanceSystem>(system: &S, targets: impl Iterator<Item = &'a Target<S::Process>> + Clone,
+    deadline: Instant) -> bool
+where S::Process: 'a {
+    // 所有目标共享一个期限；不为每个进程分别等待，也不把读取失败算作退出。
+    loop {
+        if targets.clone().all(|target| system.exited(&target.handle, Duration::ZERO) == Ok(true)) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(system.now());
+        if remaining.is_zero() { return false; }
+        system.wait(TICK.min(remaining));
+    }
+}
+
+pub(super) fn stop<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path, path: &Path,
+    active: impl Fn() -> Result<(), String>) -> Result<(), String> {
+    let grace = system.now() + GRACE;
+    let first = scan(system, root, running, None)?;
+    let mut requests = Vec::new();
+    for host in &first.hosts {
+        active()?;
+        let Some(directory) = host.image.parent() else { continue };
+        match system.request_install_stop(directory, host.pid, &host.handle, path) {
+            Ok(request) => {
+                tracing::info!(event = "maintenance_install_grace_requested", peer_pid = host.pid, program = %host.image.display());
+                requests.push(request);
+            }
+            Err(reason) => tracing::info!(event = "maintenance_install_grace_unavailable", peer_pid = host.pid,
+                reason = %crate::logging::safe_error(&reason)),
+        }
+    }
+    let _ = all_exited(system, first.hosts.iter().chain(&first.engines), grace);
+    // 收尾期间可能已有正在创建的引擎；重扫，但仍保留原宿主句柄核验引擎。
+    let latest = scan(system, root, running, Some(&first.hosts))?;
+    let newly_observed_engines = latest.engines.iter().filter(|engine| {
+        !first.engines.iter().chain(&first.hosts).any(|original| original.pid == engine.pid)
+    });
+    let targets = first.hosts.iter().chain(&first.engines).chain(newly_observed_engines);
+    let force_deadline = grace + REAP;
+    verify_registration(system, root, running)?;
+    for target in targets.clone() {
+        active()?;
+        let terminal = (|| {
+            if !system.exited(&target.handle, Duration::ZERO)? && system.now() < force_deadline {
+                if super::same_session_image(system, &target.handle)? != target.image {
+                    return Err("安装停止前进程映像已变化".into());
+                }
+                tracing::warn!(event = "maintenance_install_terminate", peer_pid = target.pid, program = %target.image.display());
+                system.terminate(target.pid, &target.handle)?;
+            }
+            Ok::<_, String>(())
+        })();
+        if let Err(reason) = terminal { log_unverified(target.pid, &reason); }
+    }
+    drop(requests);
+    let exited = all_exited(system, targets, force_deadline);
+    let remaining = scan(system, root, running, Some(&first.hosts))?;
+    if !exited || remaining.unresolved || !remaining.hosts.is_empty() || !remaining.engines.is_empty() {
+        return Err("无法确认本安装原后台和引擎全部退出，需隔离部署".into());
+    }
+    Ok(())
+}

@@ -84,7 +84,7 @@ fn notify_with(
     let ticket = format!("{version}/{}", Uuid::new_v4());
     store(dir, TICKET, ticket.as_bytes())?;
     let xml = format!(
-        r#"<toast activationType="protocol" launch="{ABOUT}"><visual><binding template="ToastGeneric"><text>秒启工具箱新版本已下载</text><text>版本 {version} 已就绪，可在工作结束后安装。</text></binding></visual><actions><action content="立即安装" activationType="protocol" arguments="{INSTALL}{ticket}"/><action content="稍后再说" activationType="system" arguments="dismiss"/></actions></toast>"#
+        r#"<toast activationType="protocol" launch="{ABOUT}"><visual><binding template="ToastGeneric"><text>秒启工具箱新版本已下载</text><text>版本 {version} 已就绪。确认安装后，工具箱后台和运行中的任务可能停止。</text></binding></visual><actions><action content="立即安装" activationType="protocol" arguments="{INSTALL}{ticket}"/><action content="稍后再说" activationType="system" arguments="dismiss"/></actions></toast>"#
     );
     if let Err(error) = send(&xml) {
         store(dir, TICKET, version.as_bytes())?;

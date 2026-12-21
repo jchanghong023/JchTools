@@ -113,36 +113,6 @@ function Complete-PackageTiming([string]$Failure) {
         }
     }
 }
-function Invoke-InstallerCompiler(
-    [string]$CompilerPath,
-    [string]$SourceDirectory,
-    [string]$OutputDirectory,
-    [string]$Version,
-    [string]$PackageSuffix,
-    [string]$RepositoryRoot,
-    [string]$InstallerScript = (Join-Path $RepositoryRoot 'installer\JchTools.iss')
-) {
-    if (-not (Test-Path -LiteralPath $CompilerPath -PathType Leaf)) {throw "安装包编译器不存在：$CompilerPath"}
-    if (-not (Test-Path -LiteralPath $InstallerScript -PathType Leaf)) {throw "安装脚本不存在：$InstallerScript"}
-    if (-not (Test-Path -LiteralPath $SourceDirectory -PathType Container)) {throw "已校验的安装源目录不存在：$SourceDirectory"}
-    if (-not (Test-Path -LiteralPath $OutputDirectory -PathType Container)) {throw "安装包输出目录不存在：$OutputDirectory"}
-    if (-not (Test-Path -LiteralPath $RepositoryRoot -PathType Container)) {throw "仓库目录不存在：$RepositoryRoot"}
-    $source = [IO.Path]::GetFullPath($SourceDirectory)
-    $temporaryRoot = Join-Path ([IO.Path]::GetFullPath($RepositoryRoot)) '.tmp'
-    New-Item -ItemType Directory -Path $temporaryRoot -Force | Out-Null
-    # Inno 6 不接受 \\?\ 前缀；短 junction 只缩短编译器输入路径，不复制或改写已校验资产。
-    $alias = Join-Path $temporaryRoot ('i-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
-    $junction = $null
-    try {
-        # 不用 -Force：绝不接管已有目录或其他调用创建的链接。
-        $junction = New-Item -ItemType Junction -Path $alias -Value $source -ErrorAction Stop
-        & $CompilerPath "/DSourceDir=$alias" "/DOutputDir=$OutputDirectory" "/DVersion=$Version" "/DPackageSuffix=$PackageSuffix" $InstallerScript
-        if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed: $LASTEXITCODE" }
-    } finally {
-        # 仅删除本次拥有的目录链接；非递归 Delete 绝不进入源树。
-        if ($null -ne $junction) {[IO.Directory]::Delete($alias, $false)}
-    }
-}
 function Get-OfficialSource([string]$RepositoryRoot, [string]$ExpectedCommit) {
     $head = (& git -C $RepositoryRoot rev-parse --verify 'HEAD^{commit}' | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $head -cnotmatch '^[0-9a-f]{40}$') {
@@ -189,11 +159,10 @@ try {
         if (Test-Path -LiteralPath $DestinationRoot) {throw "本次正式运行的输出已存在：$DestinationRoot"}
     }
     $pin = Get-WindowsBuildPin $root
-    $isccPath = Find-WindowsInstallerCompiler
-    if (-not $isccPath) {throw '构建安装包需要 Inno Setup 6，请安装后确认 ISCC.exe 可用。'}
-    if ($Offline) {$env:RUSTUP_TOOLCHAIN = "$($pin.channel)-$($pin.target)"}
-    $toolchain = Get-WindowsBuildTools -Pin $pin -Offline:$Offline -InstallerCompiler $isccPath
     $workspace = Split-Path -Parent $script:packageTiming.path
+    $inno = New-PinnedInnoCompiler -RepositoryRoot $root -Workspace $workspace -Offline:$Offline
+    if ($Offline) {$env:RUSTUP_TOOLCHAIN = "$($pin.channel)-$($pin.target)"}
+    $toolchain = Get-WindowsBuildTools -Pin $pin -Offline:$Offline -InnoCompiler $inno
     $payload = New-WindowsPayload -Root $root -Workspace $workspace -Target $pin.target -Toolchain $toolchain `
         -Offline:$Offline -DebugBuild:$debugBuild -Official:$formal -VerifyCnbGroup $VerifyCnbGroup -ExpectedVersion $ExpectedVersion `
         -Step {param($name) Start-PackageStep $name}
@@ -216,8 +185,16 @@ $pendingDir = if ($CnbOfficial) {
 } else {Join-Path $workspace 'installer'}
 New-Item -ItemType Directory -Path $pendingDir | Out-Null
 try {
-    Invoke-InstallerCompiler -CompilerPath $isccPath -SourceDirectory $payload.directory -OutputDirectory $pendingDir -Version $version -PackageSuffix $suffix -RepositoryRoot $root
+    $workerDir = Join-Path $workspace 'installer-worker'
+    New-Item -ItemType Directory -Path $workerDir | Out-Null
+    Invoke-InstallerCompiler -CompilerPath $inno.path -SourceDirectory $payload.directory -OutputDirectory $workerDir -Version $version -PackageSuffix $suffix -RepositoryRoot $root
+    $worker = Join-Path $workerDir $setupName
     $pendingSetup = Join-Path $pendingDir $setupName
+    try {
+        Invoke-InstallerHostBuild -RepositoryRoot $root -Workspace $workerDir -Worker $worker -OutputPath $pendingSetup -Version $version
+    } finally {
+        Remove-Item -LiteralPath $workerDir -Recurse
+    }
     if (-not (Test-Path -LiteralPath $pendingSetup -PathType Leaf) -or (Get-Item -LiteralPath $pendingSetup).Length -le 0) {
         throw "本轮编译未生成有效安装包：$setupName"
     }

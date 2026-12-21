@@ -60,7 +60,7 @@ macro_rules! pump_properties {
             fn restore_settings(&self, state: &Rc<RefCell<State>>, out: &EventSender) {
                 settings::restore_finished(self, state, out);
             }
-            fn migration_finished(&self, state: &Rc<RefCell<State>>) { settings::startup_migration_finished(self, state); }
+            fn migration_finished(&self, state: &Rc<RefCell<State>>) { settings::startup_migration_finished(state); }
             fn apply_plan_readiness(&self, state: &State, snapshot: Option<&PlanSnapshot>) {
                 apply_plan_readiness(self, state, snapshot);
             }
@@ -227,7 +227,6 @@ pump_properties! {
     theme: (i32) _ set_theme;
     tool_search: (SharedString) _ set_tool_search;
     tools: (ModelRc<ToolRow>) _ set_tools;
-    update_handoff: (bool) get_update_handoff _;
 }
 
 #[cfg(test)]

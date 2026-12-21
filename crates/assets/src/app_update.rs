@@ -1,10 +1,8 @@
-//! P-16 / P-17：主窗口和托盘共用同一份安装缓存。只有持锁者能下载或交接安装。
+//! P-16 / P-17：主窗口和托盘共用同一份安装缓存。只有持锁者能下载或启动安装器。
 mod installation;
 mod notification;
 mod transfer;
 pub use installation::install;
-#[cfg(windows)]
-pub use installation::AcceptedUpdate;
 
 use jchtools_foundation::app_paths::{install_root, state_dir};
 use serde::{Deserialize, Serialize};
@@ -195,55 +193,6 @@ fn in_progress(dir: &Path) -> Status {
     }
 }
 
-/// 安装器退出不等于成功。只消费本轮已校验安装器留下的固定枚举回执。
-fn observe_install_receipt(dir: &Path) {
-    let marker = dir.join("installer.attempt");
-    let Ok(attempt) = fs::read_to_string(&marker) else {
-        return;
-    };
-    let Ok(id) = Uuid::parse_str(attempt.trim()) else {
-        return;
-    };
-    let operation_id = id.simple().to_string();
-    let Some(result) = terminal_receipt(dir, &operation_id, "result") else { return; };
-    // Retain the terminal result. Multiple observers cannot consume a matching receipt twice.
-    let receipt = dir.join(format!("installer-{operation_id}.result"));
-    if fs::rename(receipt, dir.join(format!("installer-{operation_id}.outcome"))).is_ok() {
-        if result == "completed" {
-            tracing::info!(event = "update_installer_outcome", %operation_id, result, "安装器确认升级完成");
-        } else {
-            tracing::warn!(event = "update_installer_outcome", %operation_id, result, "安装器未确认完成升级");
-        }
-    }
-}
-
-fn terminal_receipt(dir: &Path, id: &str, suffix: &str) -> Option<&'static str> {
-    let receipt = dir.join(format!("installer-{id}.{suffix}"));
-    let bytes = match File::open(&receipt) {
-        Ok(file) => {
-            use io::Read as _;
-            let mut bytes = Vec::new();
-            file.take(65).read_to_end(&mut bytes).ok()?;
-            bytes
-        }
-        Err(_) => return None,
-    };
-    Some(match bytes.as_slice() {
-        b"completed" => "completed",
-        b"not_started" => "not_started",
-        b"policy_rejected" => "policy_rejected",
-        b"install_root_mismatch" => "install_root_mismatch",
-        b"install_directory_denied" => "install_directory_denied",
-        b"maintenance_failed" => "maintenance_failed",
-        b"cli_preparation_failed" => "cli_preparation_failed",
-        b"program_directory_failed" => "program_directory_failed",
-        b"prepared_but_incomplete" => "prepared_but_incomplete",
-        b"install_incomplete" => "install_incomplete",
-        b"postinstall_incomplete" => "postinstall_incomplete",
-        _ => return None, // 安装器可能仍在写入，下一次状态读取继续观察。
-    })
-}
-
 type DisplayCache = std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, Status)>>;
 
 fn observe(dir: &Path) -> Result<Status, String> {
@@ -256,24 +205,25 @@ fn observe_with(
     cache: &DisplayCache,
     installing: impl FnOnce(&Path) -> bool,
 ) -> Result<Status, String> {
-    // 观察者不占用下载锁，避免在 17:15 读状态恰好挡住当天唯一一次检查。
     // 只缓存页面显示，安装时始终重新校验。每次写入进度都会原子替换状态文件。
-    observe_install_receipt(dir);
-    let stamp = fs::metadata(dir.join("progress.json"))
-        .and_then(|m| m.modified())
-        .ok();
     let state = shared_status(dir);
     match state {
-        Status::Checking | Status::Downloading(..) | Status::Installing => {
-            if lock(dir)?.is_none() || installing(dir) {
+        Status::Installing => {
+            // 结算和下一次启动使用同一把锁，不能误清理另一进程刚记录的新尝试。
+            let Some(_guard) = lock(dir)? else { return Ok(state) };
+            if installing(dir) {
                 return Ok(state);
             }
         }
+        Status::Checking | Status::Downloading(..) if lock(dir)?.is_none() => return Ok(state),
         // 安装包已落盘，但生成系统通知仍持有更新锁，不能提前展示可点击的安装按钮。
         Status::Ready(_) if lock(dir)?.is_none() => return Ok(Status::Checking),
         Status::Current => return Ok(state),
         _ => (),
     }
+    let stamp = fs::metadata(dir.join("progress.json"))
+        .and_then(|m| m.modified())
+        .ok();
     if let Some((path, saved, result)) = cache.lock().map_err(|_| "更新状态不可用")?.as_ref()
     {
         if path == dir && Some(*saved) == stamp {

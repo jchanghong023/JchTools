@@ -757,6 +757,7 @@ impl<R: Runtime> ClipboardController<R> {
         );
     }
 
+    #[cfg(test)]
     pub(super) fn sending(&self) -> bool {
         self.sending.get()
     }

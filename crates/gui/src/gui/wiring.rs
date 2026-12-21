@@ -334,9 +334,6 @@ fn apply_navigation(
     page_changed: impl FnOnce(),
     connect_codeagent: impl FnOnce(),
 ) {
-    if ui.get_update_handoff() {
-        return;
-    }
     if let Some(tool) = registry::page_tool(page) {
         apply_tool_switch(ui, state, out, tool, page_changed, connect_codeagent);
         return;
@@ -648,7 +645,7 @@ fn handle_window_close(
     exit_loop: impl FnOnce(),
 ) -> slint::CloseRequestResponse {
     if let Some(ui) = ui {
-        if ui.get_update_handoff() || paused_for_exit {
+        if paused_for_exit {
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         if gui_activity_in_flight(ui) {
@@ -669,12 +666,6 @@ fn cancel_for_exit(state: &RefCell<State>) {
     let state = state.borrow();
     state.codeagent_sharing.stop_trial();
     state.cancel_all_running();
-}
-
-pub(super) fn quit_window(state: &RefCell<State>) -> Result<(), slint::EventLoopError> {
-    cancel_for_exit(state);
-    // HideWindow 只隐藏窗口；GUI 进程仍需通过正常事件循环退出。
-    slint::quit_event_loop()
 }
 
 fn toggle_pause(state: &State) -> Option<bool> {
@@ -1390,20 +1381,14 @@ mod tests {
     }
 
     #[test]
-    fn navigation_during_update_handoff_leaves_current_page_and_feedback_unchanged() {
+    fn navigation_remains_usable_while_opening_the_install_wizard() {
         let state = Rc::new(RefCell::new(initial_state()));
         let ui = sync_model(&state, |action| {
             assert!(matches!(action, SyncAction::SettingsPage))
         });
         ui.set_active_page(PageKey::Organizer);
         ui.set_notice_text("等待更新".into());
-        ui.set_update_handoff(true);
-        ui.invoke_navigation(PageKey::Extract);
-        ui.invoke_navigation(PageKey::About);
-        assert_eq!(ui.get_active_page(), PageKey::Organizer);
-        assert_eq!(ui.get_notice_text().as_str(), "等待更新");
-
-        ui.set_update_handoff(false);
+        ui.set_update_install_pending(true);
         ui.invoke_navigation(PageKey::About);
         assert_eq!(ui.get_active_page(), PageKey::About);
         assert!(ui.get_notice_text().is_empty());
@@ -1686,13 +1671,6 @@ mod tests {
 
         ui.set_convert_initializing(true);
         ui.set_acknowledge(true);
-        ui.set_update_handoff(true);
-        assert!(matches!(
-            handle_window_close(Some(&ui), &state, false, || unreachable!()),
-            slint::CloseRequestResponse::KeepWindowShown
-        ));
-        assert_eq!(ui.get_confirm_kind(), 0);
-        ui.set_update_handoff(false);
         assert!(matches!(
             handle_window_close(Some(&ui), &state, true, || unreachable!()),
             slint::CloseRequestResponse::KeepWindowShown

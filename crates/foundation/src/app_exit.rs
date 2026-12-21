@@ -56,7 +56,7 @@ type ModuleHandler = dyn Fn(Phase) -> Reply + Send + Sync;
 static MODULES: Mutex<Vec<Weak<ModuleHandler>>> = Mutex::new(Vec::new());
 
 pub fn paused() -> bool {
-    PAUSED.load(Ordering::Acquire) || maintenance::intake_paused()
+    PAUSED.load(Ordering::Acquire)
 }
 
 pub fn host_modules() {

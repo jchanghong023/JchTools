@@ -94,12 +94,11 @@ export component AppWindow inherits StyledWindow {
     };
     in-out property <bool> update-enabled: false;
     in-out property <bool> update-check-pending: false;
-    in-out property <bool> update-handoff: false;
+    in-out property <bool> update-install-pending: false;
     in-out property <string> update-error;
     callback update-visible-changed(bool);
     callback update-check();
     callback update-install(string);
-    callback update-installer-started();
     in-out property <int> theme: 1;
     in-out property <[RuleRow]> rules;
     in-out property <[PlanRow]> plans;
@@ -385,7 +384,7 @@ export component AppWindow inherits StyledWindow {
         headline: "正在读取后台状态…", login-label: "正在确认登录启动状态…"
     };
     out property <bool> background-observing: root.active-page == PageKey.settings
-        && !root.minimized && !root.update-handoff;
+        && !root.minimized;
     changed background-observing => { root.background-observe(true); }
     Timer {
         interval: 1s;
@@ -509,7 +508,7 @@ export component AppWindow inherits StyledWindow {
                         icon: 8;
                         placeholder-text: "搜索工具";
                         text <=> root.tool-search;
-                        enabled: root.confirm-kind == 0 && !root.update-handoff;
+                        enabled: root.confirm-kind == 0;
                         edited(value) => { root.search-tools(value); }
                     }
                     tool-scroll := ScrollView {
@@ -533,7 +532,7 @@ export component AppWindow inherits StyledWindow {
                                     window-active: root.window-active;
                                     selection-focused: rail-focus.has-focus;
                                     active: tool.page == root.active-page;
-                                    enabled: root.confirm-kind == 0 && !root.update-handoff;
+                                    enabled: root.confirm-kind == 0;
                                     clicked => { rail-focus.focus(); root.navigation(tool.page); }
                                 }
                             }
@@ -545,8 +544,8 @@ export component AppWindow inherits StyledWindow {
                         }
                     }
                     Panel { height: 1px; appearance: PanelStyle.strong-divider; }
-                    NavItem { window-active: root.window-active; text: "设置"; icon: 13; active: root.active-page == PageKey.settings; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.settings); } }
-                    NavItem { window-active: root.window-active; text: "关于"; icon: 1; active: root.active-page == PageKey.about; enabled: root.confirm-kind == 0 && !root.update-handoff; clicked => { root.navigation(PageKey.about); } }
+                    NavItem { window-active: root.window-active; text: "设置"; icon: 13; active: root.active-page == PageKey.settings; enabled: root.confirm-kind == 0; clicked => { root.navigation(PageKey.settings); } }
+                    NavItem { window-active: root.window-active; text: "关于"; icon: 1; active: root.active-page == PageKey.about; enabled: root.confirm-kind == 0; clicked => { root.navigation(PageKey.about); } }
                 }
             }
             // ===== 内容区 =====
@@ -759,7 +758,7 @@ if root.active-page == PageKey.git: GitPage {
                     snap-save-settings => root.snap-save-settings();
                     welink-key: root.welink-key;
                     welink-key-locked: root.welink-view.key-locked;
-                    welink-enabled: root.confirm-kind == 0 && !root.update-handoff;
+                    welink-enabled: root.confirm-kind == 0;
                     welink-operation: root.welink-operation;
                     welink-operation-error: root.welink-operation-error;
                     welink-key-notice: root.welink-key-notice;
@@ -902,7 +901,6 @@ if root.active-page == PageKey.git: GitPage {
                 }
                 if root.active-page == PageKey.we-link-forwarding: WeLinkForwardingPage {
                     confirm-kind: root.confirm-kind;
-                    update-handoff: root.update-handoff;
                     view: root.welink-view;
                     db-key: root.welink-key;
                     operation: root.welink-operation;
@@ -916,7 +914,6 @@ if root.active-page == PageKey.git: GitPage {
                 }
                 if root.active-page == PageKey.red-zone-clipboard: RedZoneClipboardPage {
                     confirm-kind: root.confirm-kind;
-                    update-handoff: root.update-handoff;
                     view: root.red-clipboard-view;
                     records: root.red-clipboard-records;
                     operation: root.red-clipboard-operation;
@@ -926,7 +923,6 @@ if root.active-page == PageKey.git: GitPage {
                 }
                 if root.active-page == PageKey.proxy-management: ProxyManagementPage {
                     confirm-kind: root.confirm-kind;
-                    update-handoff: root.update-handoff;
                     proxy-pending: root.proxy-pending;
                     proxy-testing: root.proxy-testing;
                     proxy-git-found: root.proxy-git-found;
@@ -986,7 +982,7 @@ if root.active-page == PageKey.git: GitPage {
                     update-view: root.update-view;
                     update-enabled: root.update-enabled;
                     update-check-pending: root.update-check-pending;
-                    update-handoff: root.update-handoff;
+                    update-install-pending: root.update-install-pending;
                     update-error: root.update-error;
                     select-theme(a) => root.select-theme(a);
                     update-check => root.update-check();
@@ -1015,7 +1011,7 @@ if root.active-page == PageKey.git: GitPage {
         HorizontalLayout {
             CaptionButton {enabled: root.confirm-kind == 0; activated => { root.minimized = true; } }
             CaptionButton { kind: 1; enabled: root.confirm-kind == 0; maximized: root.maximized; activated => { root.maximized = !root.maximized; } }
-            CaptionButton { kind: 2; enabled: root.confirm-kind == 0 && !root.update-handoff; activated => { root.close(); } }
+            CaptionButton { kind: 2; enabled: root.confirm-kind == 0; activated => { root.close(); } }
         }
     }
     // 确认层是唯一的模态层：任务运行中收到关闭请求时（confirm-kind=3）显示在最上层。

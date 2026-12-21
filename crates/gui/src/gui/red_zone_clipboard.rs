@@ -27,7 +27,6 @@ impl Runtime for SlintPage {
 fn observing(ui: &AppWindow, runtime: &impl Runtime) -> bool {
     ui.get_active_page() == PageKey::RedZoneClipboard
         && runtime.visible(ui)
-        && !ui.get_update_handoff()
         && !runtime.exit_blocked()
 }
 
@@ -457,9 +456,6 @@ mod tests {
         ]);
         let (ui, runtime, state, _timer) = controller(request.clone());
         present(&runtime, &ui);
-        ui.set_update_handoff(true);
-        ui.invoke_red_clipboard_stop();
-        ui.set_update_handoff(false);
         ui.set_confirm_kind(1);
         ui.invoke_red_clipboard_stop();
         ui.set_confirm_kind(0);

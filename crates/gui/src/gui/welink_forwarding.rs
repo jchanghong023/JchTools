@@ -48,7 +48,6 @@ pub(super) trait PageContext {
     fn visible(&self) -> bool;
     fn minimized(&self) -> bool;
     fn confirm_open(&self) -> bool;
-    fn handing_off(&self) -> bool;
     fn exit_paused(&self) -> bool;
     fn exit_stopping(&self) -> bool;
 }
@@ -65,9 +64,6 @@ impl PageContext for AppWindow {
     }
     fn confirm_open(&self) -> bool {
         self.get_confirm_kind() != 0
-    }
-    fn handing_off(&self) -> bool {
-        self.get_update_handoff()
     }
     fn exit_paused(&self) -> bool {
         super::exit_paused()
@@ -393,7 +389,6 @@ fn send_command<V: WeLinkView>(
         return;
     };
     if ui.confirm_open()
-        || ui.handing_off()
         || ui.busy()
         || ui.exit_paused()
         || ui.exit_stopping()
@@ -656,9 +651,6 @@ mod tests {
         fn confirm_open(&self) -> bool {
             self.model.confirm_open()
         }
-        fn handing_off(&self) -> bool {
-            self.model.handing_off()
-        }
         fn exit_paused(&self) -> bool {
             self.paused.get()
         }
@@ -877,11 +869,10 @@ mod tests {
             false,
         ));
         ui.show_key(key_view(Ok(true)));
-        let gates: [fn(&View, bool); 6] = [
+        let gates: [fn(&View, bool); 5] = [
             |view, gated| view.visible.set((!gated).then_some(true)),
             |view, value| view.minimized.set(value),
             |view, value| view.model.set_confirm_kind(i32::from(value)),
-            |view, value| view.model.set_update_handoff(value),
             |view, value| view.paused.set(value),
             |view, value| view.stopping.set(value),
         ];

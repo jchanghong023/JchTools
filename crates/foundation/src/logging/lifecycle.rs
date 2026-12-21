@@ -515,8 +515,9 @@ pub(super) fn role_for_process(
     match executable.and_then(Path::file_stem) {
         Some(name) if name.eq_ignore_ascii_case("jchocr") => "jchocr",
         Some(name)
-            if name.eq_ignore_ascii_case("JchTools")
-                && mode.is_some_and(|flag| flag == "--maintenance-stop") =>
+            if (name.eq_ignore_ascii_case("JchTools") || name.eq_ignore_ascii_case("JchTools-maintenance"))
+                && matches!(mode.and_then(std::ffi::OsStr::to_str),
+                    Some("--maintenance-stop" | "--installer-deploy" | "--installer-cli")) =>
         {
             "desktop-maintenance"
         }

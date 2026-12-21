@@ -25,17 +25,17 @@ export component AboutPage inherits ScrollView {
     };
     in property <bool> update-enabled;
     in property <bool> update-check-pending;
-    in property <bool> update-handoff;
+    in property <bool> update-install-pending;
     in property <string> update-error;
     callback select-theme(int);
     callback update-check();
     callback update-install(string);
 
     private property <bool> can-install: root.update-view.version != "" && !root.update-check-pending;
-    private property <bool> update-working: root.update-handoff || root.update-check-pending || root.update-view.working;
+    private property <bool> update-working: root.update-install-pending || root.update-check-pending || root.update-view.working;
     private property <string> action-label:
         root.update-check-pending ? "正在检查…"
-        : root.update-handoff ? "正在安装…"
+        : root.update-install-pending ? "正在打开…"
         : root.update-view.working && root.update-view.progress >= 0 ? "正在下载…"
         : root.update-view.working && root.update-view.message == "正在检查正式版更新…" ? "正在检查…"
         : root.update-view.working ? "正在安装…"
@@ -67,11 +67,11 @@ export component AboutPage inherits ScrollView {
                         horizontal-stretch: 1;
                         Label { text: "应用更新"; typography: TextRole.section; }
                         UpdateDetail {
-                            text: root.update-handoff ? "正在验证安装包并准备打开安装器…"
+                            text: root.update-install-pending ? "正在验证安装包并准备打开安装器…"
                                 : root.update-view.working ? root.update-view.message
                                 : root.update-check-pending ? "正在检查正式版更新…"
                                 : root.update-view.message;
-                            tone: root.update-view.failed && !root.update-check-pending && !root.update-handoff
+                            tone: root.update-view.failed && !root.update-check-pending && !root.update-install-pending
                                 ? Tone.error : Tone.secondary;
                         }
                     }
@@ -79,7 +79,7 @@ export component AboutPage inherits ScrollView {
                         text: root.action-label;
                         width: 112px;
                         primary: root.can-install;
-                        enabled: root.confirm-kind == 0 && root.update-enabled && !root.update-handoff
+                        enabled: root.confirm-kind == 0 && root.update-enabled && !root.update-install-pending
                             && !root.update-view.working && !root.update-check-pending;
                         clicked => {
                             if root.can-install {
@@ -91,7 +91,7 @@ export component AboutPage inherits ScrollView {
                     }
                 }
                 // 已有确定进度时只显示该进度条；检查、下载起步与安装等待用不确定态反馈活动。
-                if !root.update-handoff && root.update-view.progress >= 0: ProgressBar {
+                if !root.update-install-pending && root.update-view.progress >= 0: ProgressBar {
                     progress: root.update-view.progress;
                 }
                 if root.update-working && root.update-view.progress < 0: ProgressBar {

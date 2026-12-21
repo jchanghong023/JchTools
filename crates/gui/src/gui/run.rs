@@ -140,7 +140,7 @@ fn wire_activation(
                                 .window()
                                 .with_winit_window(|window| window.focus_window());
                         },
-                        |version| ui.invoke_update_install(version.into()),
+                        |version| super::update::install_notification(&ui, &version),
                     );
                     if destination_activates_background && !super::exit_stopping() {
                         background.normal_open();
@@ -184,6 +184,11 @@ fn apply_activation<E: std::fmt::Display>(
     if stopping {
         return;
     }
+    if let Some(version) = activation.update.filter(|version| !version.is_empty()) {
+        // 通知明确授权的是打开安装向导，不切换主窗口页面，也不要求主窗口可见。
+        install(version);
+        return;
+    }
     if activation.entry != Entry::Extract {
         navigate(activation.entry.page());
     }
@@ -194,9 +199,6 @@ fn apply_activation<E: std::fmt::Display>(
         }
     }
     focus();
-    if let Some(version) = activation.update.filter(|version| !version.is_empty()) {
-        install(version);
-    }
 }
 
 fn startup_entry(
@@ -693,16 +695,15 @@ impl<C, O> FirstFrameServices<C, O> {
         connect_clipboard: impl FnOnce() -> C,
         resume_snap: impl FnOnce(),
         open_observers: impl FnOnce(&Self) -> O,
-        enable_update: impl FnOnce(&C),
+        enable_update: impl FnOnce(),
         restore: impl FnOnce(StartupRestore) -> std::thread::JoinHandle<()>,
     ) {
-        let clipboard = self.clipboard.get_or_init(connect_clipboard);
+        self.clipboard.get_or_init(connect_clipboard);
         if frame.resume {
             resume_snap();
         }
         self.observers.get_or_init(|| open_observers(self));
-        enable_update(clipboard);
-        // 更新通知可能在启用页面时就交接；读取此刻最新设置代际，不携带首帧前的旧代际。
+        enable_update();
         let generation = frame.state.borrow().settings_generation;
         *self.startup_worker.borrow_mut() = Some(restore(StartupRestore {
             generation,
@@ -907,9 +908,7 @@ pub(super) fn run_gui(
                         ),
                     )
                 },
-                |clipboard| {
-                    super::update::wire(&ui, &state, Rc::downgrade(clipboard));
-                },
+                || super::update::wire(&ui),
                 |request| {
                     let output = out.clone();
                     #[cfg(windows)]
@@ -1257,7 +1256,7 @@ mod tests {
             || RefCell::new(Vec::new()),
             || panic!("关于页不应启动截图后台"),
             |services| Rc::clone(&services.clipboard),
-            |_| state.borrow_mut().settings_generation = 9,
+            || state.borrow_mut().settings_generation = 9,
             |request| {
                 spawn_startup_settings_load(
                     request,
@@ -1599,7 +1598,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn an_activation_never_installs_unseen_or_during_coordinated_exit() {
+    fn notification_opens_the_wizard_without_changing_window_visibility_or_page() {
         let activation = || Activation {
             entry: Entry::About,
             update: Some("3.4".into()),
@@ -1618,19 +1617,18 @@ mod tests {
             |_, _| panic!("唤起通知不打开目录选择器"),
         );
         ui.set_active_page(PageKey::Extract);
-        let visible = Cell::new(false);
-        let focused = Cell::new(false);
+        let installed = RefCell::new(None);
         apply_activation(
             activation(),
             false,
-            |page| ui.invoke_navigation(page),
-            || visible.get(),
-            || Err("窗口无法显示"),
-            || panic!("不能激活不可见窗口"),
-            |_| panic!("不可见时不能开始安装"),
+            |_| panic!("安装通知不切换当前页面"),
+            || panic!("无需查询主窗口可见性"),
+            || -> Result<(), &str> { panic!("无需显示主窗口") },
+            || panic!("无需聚焦主窗口"),
+            |version| *installed.borrow_mut() = Some(version),
         );
-        assert_eq!(ui.get_active_page(), PageKey::About);
-        assert!(!visible.get());
+        assert_eq!(installed.into_inner().as_deref(), Some("3.4"));
+        assert_eq!(ui.get_active_page(), PageKey::Extract);
         apply_activation(
             activation(),
             true,
@@ -1640,27 +1638,7 @@ mod tests {
             || panic!("退出中不能聚焦窗口"),
             |_| panic!("退出中不能安装"),
         );
-        let installed = RefCell::new(None);
-        apply_activation(
-            activation(),
-            false,
-            |page| ui.invoke_navigation(page),
-            || visible.get(),
-            || {
-                visible.set(true);
-                Ok::<(), &str>(())
-            },
-            || {
-                assert!(visible.get());
-                focused.set(true);
-            },
-            |version| {
-                assert!(visible.get() && focused.get());
-                assert_eq!(ui.get_active_page(), PageKey::About);
-                *installed.borrow_mut() = Some(version);
-            },
-        );
-        assert_eq!(installed.into_inner().as_deref(), Some("3.4"));
+        ui.set_active_page(PageKey::About);
         apply_activation(
             Activation {
                 entry: Entry::Extract,

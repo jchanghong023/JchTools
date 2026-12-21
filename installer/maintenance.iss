@@ -6,10 +6,10 @@ const
   CliOwnerValue = 'CliSha256';
   TxDirName = '.jchtools-install-rollback';
 var
-  InstallRoot, ActiveDir, Cli, OldUninstaller, Attempt: String;
-  ExistingInstall, AppUpdate, ReuseCli: Boolean;
+  InstallRoot, ActiveDir, PreviousDir, StageDir, Cli, OldUninstaller, Attempt: String;
+  ExistingInstall, IsolatedInstall: Boolean;
   LauncherPid, InstallerPid, KeeperHandle: LongInt;
-  HandoffDir, ReceiptId, ReceiptResult, InspectionFailure: String;
+  HandoffDir, InspectionFailure: String;
   LeaseStarted, LeaseAccepted, CanLaunch, BundledControllerExtracted: Boolean;
 
 function GetInstallerPid: LongInt;
@@ -46,6 +46,11 @@ begin
   if Result = '' then Result := ExpandConstant('{app}');
 end;
 
+function StagingDir(Param: String): String;
+begin
+  Result := StageDir;
+end;
+
 function ReadStringValue(const Key, Name: String; var Exists: Boolean; var Value: String): Boolean;
 var
   Handle: Cardinal;
@@ -59,7 +64,7 @@ begin
   end;
   Exists := Status = 0;
   Value := '';
-  Result := (Status = 2) or (Exists and RegQueryStringValue(HKCU, Key, Name, Value));
+  Result := (Status = 2) or (Status = 3) or (Exists and RegQueryStringValue(HKCU, Key, Name, Value));
   if not Result then Log(Format('注册登记不可读取：%s / %s（Windows %d）', [Key, Name, Status]));
 end;
 
@@ -78,9 +83,9 @@ var
 begin
   Status := OpenRegistryKey($80000001, Name, 0, 1, Key);
   if Status = 0 then CloseRegistryKey(Key);
-  if (Status <> 0) and (Status <> 2) then
+  if (Status <> 0) and (Status <> 2) and (Status <> 3) then
     RaiseException('无法核实当前登记：' + Name + '。' + SysErrorMessage(Status));
-  Result := Status = 2;
+  Result := (Status = 2) or (Status = 3);
 end;
 
 function ValueMatches(const Key, Name, Expected: String): Boolean;
@@ -197,16 +202,16 @@ begin
     ExistingInstall := True;
   end;
   CheckPathAncestors(ActiveDir);
-  if (not ExistingInstall) and FileExists(InstallRoot + '\' + DesktopExe) then
+  if Uninstalling and (not ExistingInstall) and FileExists(InstallRoot + '\' + DesktopExe) then
     RaiseException('目标中已有未登记的副本，未接管其文件和入口。');
-  if (AppUpdate or Uninstalling) and not ExistingInstall then
+  if Uninstalling and not ExistingInstall then
     RaiseException('未找到本安装原有登记，无法继续维护。');
 #ifdef ReviewRemediationRoot
   Cli := ExpandConstant('{#ReviewRemediationRoot}\WindowsApps\jchocr.exe');
 #else
   Cli := ExpandConstant('{localappdata}\Microsoft\WindowsApps\jchocr.exe');
 #endif
-  CheckPathAncestors(ExtractFileDir(Cli));
+  if Uninstalling then CheckPathAncestors(ExtractFileDir(Cli));
   Log(Format('维护定位：尝试=%s 安装根=%s 程序目录=%s 命令=%s 原版本=%s', [Attempt,
     InstallRoot, ActiveDir, Cli, ExistingValue('{#UninstallKey}', 'DisplayVersion')]));
 end;
@@ -240,16 +245,6 @@ begin
   end;
 end;
 
-function InstallCli: Boolean;
-begin
-  Result := not ReuseCli;
-end;
-
-function LeaseReleased: Boolean;
-begin
-  Result := CanLaunch;
-end;
-
 function WriteMarker(const Path, Value: String): Boolean;
 var
   Temp: String;
@@ -271,16 +266,6 @@ begin
   if ((PayloadAttributes(Path) and $410) = 0) and FileSize64(Path, Size) and
     (Size > 0) and (Size <= 4096) and LoadStringFromFile(Path, Raw) then
     Result := Trim(Utf8Decode(Raw));
-end;
-
-procedure WriteReceipt;
-var
-  Path: String;
-begin
-  Log(Format('安装终态：尝试=%s 版本={#Version} 结果=%s', [Attempt, ReceiptResult]));
-  if not AppUpdate or (ReceiptId = '') then Exit;
-  Path := AddBackslash(ExtractFileDir(ExpandConstant('{srcexe}'))) + 'installer-' + ReceiptId + '.result';
-  if not WriteMarker(Path, ReceiptResult) then Log('无法写入本轮安装回执：' + Path);
 end;
 
 function BundledController: String;
@@ -310,18 +295,19 @@ begin
     Exit;
   end;
   try
+    // 应用内更新的诊断编号可能包含十六进制字母；本地维护凭据始终以实际安装 PID 开头。
     if LauncherPid = 0 then
-      HandoffDir := ExpandConstant('{tmp}\maintenance-' + Attempt);
+      HandoffDir := ExpandConstant('{tmp}\maintenance-') + IntToStr(InstallerPid) + '-' +
+        IntToStr(Random(1000000000));
     CheckPathAncestors(HandoffDir);
     if not ForceDirectories(HandoffDir) then RaiseException('无法建立维护交接目录。');
     Controller := HandoffDir + '\JchTools-maintenance.exe';
     // 新版手动交接由与本机登记原映像完全相同的临时副本发出，不把原文件占用到替换之后。
-    if Uninstalling or ((LauncherPid = 0) and FileExists(ActiveDir + '\' + BackgroundHost) and
-      not FileExists(InstallRoot + '\' + TxDirName + '\unfinished')) then
+    if Uninstalling then
       Source := ActiveDir + '\' + DesktopExe
     else
       Source := BundledController;
-    if LauncherPid <> 0 then
+    if not Uninstalling and (LauncherPid <> 0) then
       Controller := Source
     else
     begin
@@ -336,13 +322,15 @@ begin
     Parameters := '--maintenance-stop ' + AddQuotes(InstallRoot) + ' ' + AddQuotes(ActiveDir) +
       ' ' + AddQuotes(CliArgument) + ' ' + PidText + ' ' + AddQuotes(HandoffDir);
     if LauncherPid <> 0 then Parameters := Parameters + ' ' + IntToStr(LauncherPid);
-    Log(Format('启动空闲交接：尝试=%s 安装进程=%d 发起进程=%d 控制器=%s', [Attempt,
+    if not Uninstalling then Parameters := Parameters + ' install';
+    Log(Format('启动维护交接：尝试=%s 安装进程=%d 发起进程=%d 控制器=%s', [Attempt,
       InstallerPid, LauncherPid, Source]));
     if not Exec(Controller, Parameters, HandoffDir, SW_HIDE, ewNoWait, Code) then
       RaiseException('无法启动维护控制器：' + SysErrorMessage(Code));
     LeaseStarted := True;
     for I := 0 to 450 do
     begin
+      if not Uninstalling and (I = 100) then Break;
       Rejection := ReadMarker(HandoffDir + '\rejected');
       if Rejection <> '' then RaiseException(Rejection);
       if ReadMarker(HandoffDir + '\accepted') = PidText then
@@ -352,7 +340,7 @@ begin
         KeeperHandle := OpenKeeper($00100000, 0, KeeperPid);
         LeaseAccepted := True;
         RequireLiveLease;
-        Log(Format('本轮空闲交接已核实并接受：尝试=%s 维护进程=%d', [Attempt, KeeperPid]));
+        Log(Format('本轮维护交接已核实并接受：尝试=%s 维护进程=%d', [Attempt, KeeperPid]));
         Exit;
       end;
       if I < 450 then Sleep(100);
@@ -403,30 +391,19 @@ begin
   Log(Line);
 end;
 
-procedure VerifyReleasedProcesses(Uninstalling, CliOwned: Boolean);
+procedure VerifyUninstallProcesses(CliOwned: Boolean);
 var
   Shell, Script, Params, CliArgument: String;
   ExitCode: Integer;
 begin
   Script := ActiveDir + '\close-installed-processes.ps1';
-  if not Uninstalling then
-  begin
-    ExtractTemporaryFile('close-installed-processes.ps1');
-    Script := ExpandConstant('{tmp}\close-installed-processes.ps1');
-  end
-  else if not SameText(GetSHA256OfFile(Script), '{#GetSHA256OfFile("close-installed-processes.ps1")}') then
+  if not SameText(GetSHA256OfFile(Script), '{#GetSHA256OfFile("close-installed-processes.ps1")}') then
     RaiseException('维护检查脚本已变更，无法确认进程归属，请先修复安装。');
   CliArgument := '-';
   if CliOwned then CliArgument := Cli;
   Params := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + AddQuotes(Script) +
     ' -InstallDirectory ' + AddQuotes(InstallRoot) + ' -ProgramDirectory ' + AddQuotes(ActiveDir) +
     ' -CliPath ' + AddQuotes(CliArgument);
-  if LauncherPid <> 0 then
-  begin
-    if FileOrDirExists(HandoffDir + '\parent-declined') then
-      RaiseException('更新发起方已拒绝退出；请返回程序重新发起。');
-    Params := Params + ' -WaitParentId ' + IntToStr(LauncherPid);
-  end;
   Shell := ExpandConstant('{sysnative}\WindowsPowerShell\v1.0\powershell.exe');
   if not FileExists(Shell) then Shell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   InspectionFailure := '';
@@ -438,8 +415,6 @@ begin
     if InspectionFailure = '' then InspectionFailure := Format('进程检查未通过（退出码 %d）。', [ExitCode]);
     RaiseException(InspectionFailure);
   end;
-  if (LauncherPid <> 0) and FileOrDirExists(HandoffDir + '\parent-declined') then
-    RaiseException('更新发起方未确认安全退出；本次不替换程序。');
   RequireLiveLease;
   Log('进程复核通过：' + Attempt);
 end;

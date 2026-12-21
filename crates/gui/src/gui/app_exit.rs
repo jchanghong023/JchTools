@@ -3,7 +3,7 @@ use super::{
     cross_clipboard, meeting, AppWindow, ComponentHandle, Rc, RefCell, RuntimeMode, State,
 };
 use jchtools_foundation::app_exit::{listen, Phase};
-use jchtools_ui::{ClipBridge, CodeAgentSharing, Meeting};
+use jchtools_ui::{CodeAgentSharing, Meeting};
 use slint::{Timer, TimerMode};
 use std::{
     cell::{Cell, OnceCell},
@@ -155,31 +155,6 @@ pub(super) fn cancel_foreground_callbacks() {
     });
 }
 
-pub(super) fn can_update(ui: &AppWindow, state: &State, clipboard_sending: bool) -> bool {
-    let background = WINDOW
-        .with(|slot| slot.0.borrow().upgrade())
-        .map_or_else(BackgroundActivity::default, |window| window.platform.background_activity());
-    update_labels(ui, state, background, clipboard_sending).next().is_none()
-}
-
-pub(super) fn approve_update() -> Result<(), String> {
-    tracing::info!(event = "update_window_check_requested", timeout_ms = 3_000, "启动安装器前再次核实主界面任务");
-    let labels = request_window(Duration::from_secs(3), |reply| {
-        slint::invoke_from_event_loop(move || {
-            let result = WINDOW.with(|slot| {
-                let window = slot.0.borrow().upgrade().ok_or("主界面已关闭")?;
-                window.prepare_update()
-            });
-            let _ = reply.send(result);
-        })
-    })?;
-    if !labels.is_empty() {
-        return Err(format!("以下操作仍在进行：{}。请完成后再次点击「立即安装」。", labels.join("、")));
-    }
-    tracing::info!(event = "update_window_check_approved", "主界面当前空闲");
-    Ok(())
-}
-
 pub(super) trait ExitPlatform: 'static {
     type QuitError: std::fmt::Display;
 
@@ -225,7 +200,6 @@ struct Activities {
     scheduled_pending: bool,
     exceed_busy: bool,
     system_pressure_pending: bool,
-    update_handoff: bool,
     update_check_pending: bool,
     migration: bool,
     welink_pending: bool,
@@ -260,7 +234,6 @@ impl Activities {
             scheduled_pending: ui.get_scheduled_pending(),
             exceed_busy: ui.get_exceed_busy(),
             system_pressure_pending: ui.get_system_pressure_pending(),
-            update_handoff: ui.get_update_handoff(),
             update_check_pending: ui.get_update_check_pending(),
             migration: background.migration,
             welink_pending: !ui.get_welink_operation().is_empty(),
@@ -296,7 +269,7 @@ impl Activities {
             self.codeagent_pending.then_some("CodeAgent 操作"),
             (self.scheduled_pending || self.exceed_busy).then_some("定时任务管理"),
             self.system_pressure_pending.then_some("系统压力记录操作"),
-            (self.update_handoff || self.update_check_pending).then_some("应用更新操作"),
+            self.update_check_pending.then_some("应用更新操作"),
             self.migration.then_some("运行目录启动迁移"),
             self.welink_pending.then_some("WeLink 黄区转发操作"),
             self.red_clipboard_pending.then_some("红区粘贴板操作"),
@@ -304,24 +277,6 @@ impl Activities {
         .into_iter()
         .flatten()
     }
-}
-
-fn update_labels(
-    ui: &AppWindow,
-    state: &State,
-    background: BackgroundActivity,
-    clipboard_sending: bool,
-) -> impl Iterator<Item = &'static str> {
-    let mut activities = Activities::capture(ui, state, background);
-    // 本次交接本身不是在途任务；仍阻止其他更新操作与等待确认的操作。
-    activities.update_handoff = false;
-    let clipboard = ui.global::<ClipBridge<'_>>();
-    activities.clipboard_active |= clipboard_sending || clipboard.get_preparing() || !clipboard.get_can_test();
-    // An open dialog or an existing close decision blocks a new in-window installation
-    // request, but neither is a separate task to stop or wait for during a tray exit.
-    activities
-        .labels()
-        .chain((ui.get_confirm_kind() != 0 || state.close_after).then_some("确认或关闭操作"))
 }
 
 fn respond_to_phase(
@@ -362,16 +317,6 @@ fn finish_when_idle<E: std::fmt::Display>(
 impl<P: ExitPlatform> WindowExit<P> {
     fn activities(&self, ui: &AppWindow) -> Activities {
         Activities::capture(ui, &self.state.borrow(), self.platform.background_activity())
-    }
-
-    fn prepare_update(&self) -> PhaseReply {
-        let ui = self.platform.view().ok_or("主界面已关闭")?;
-        if self.stopping.get() || !ui.get_update_handoff() {
-            return Err("工具箱正在退出或更新交接已结束，请稍后重试".into());
-        }
-        Ok(update_labels(&ui, &self.state.borrow(), self.platform.background_activity(), false)
-            .map(str::to_owned)
-            .collect())
     }
 
     fn handle_phase(self: &Rc<Self>, phase: Phase) -> Vec<String> {
@@ -730,7 +675,7 @@ mod tests {
     #[test]
     fn each_live_operation_blocks_quit_until_its_property_clears() {
         type SetActivity = fn(&AppWindow, bool);
-        let activities: [(SetActivity, &str); 19] = [
+        let activities: [(SetActivity, &str); 18] = [
             (AppWindow::set_busy, "目录整理"),
             (AppWindow::set_convert_preparing, "文件转 Markdown 启动检查"),
             (AppWindow::set_convert_initializing, "可选组件或运行设置"),
@@ -769,7 +714,6 @@ mod tests {
             (AppWindow::set_scheduled_pending, "定时任务管理"),
             (AppWindow::set_exceed_busy, "定时任务管理"),
             (AppWindow::set_system_pressure_pending, "系统压力记录操作"),
-            (AppWindow::set_update_handoff, "应用更新操作"),
             (AppWindow::set_update_check_pending, "应用更新操作"),
         ];
         let ui = model();

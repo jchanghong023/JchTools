@@ -613,7 +613,13 @@ fn claim_or_forward<T>(
     let listener = claim()?;
     if listener.is_none() {
         if let Some(message) = activation() {
-            forward(&message)?;
+            if let Err(error) = forward(&message) {
+                if !message.starts_with("update:") {
+                    return Err(error);
+                }
+                tracing::warn!(event = "update_notification_not_forwarded",
+                    reason = %jchtools_foundation::logging::safe_error(&error));
+            }
         }
     }
     Ok(listener)
@@ -1485,6 +1491,15 @@ mod tests {
             },
         );
         assert_eq!(result, Err("原窗口无法显示".into()));
+        assert_eq!(
+            claim_or_forward(
+                || Ok(false),
+                || Ok(None::<()>),
+                || Some("update:notice".into()),
+                |_| Err("更新通知已失效".into()),
+            ),
+            Ok(None),
+        );
         assert_eq!(
             claim_or_forward(
                 || Ok(false),

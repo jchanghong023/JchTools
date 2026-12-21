@@ -1,12 +1,7 @@
-#[cfg(not(windows))]
-use super::gui_activity_in_flight;
-use super::{AppWindow, ComponentHandle, PageKey, Rc, RefCell, State};
+use super::{AppWindow, ComponentHandle, PageKey, RefCell};
 use jchtools_assets::app_update::{self, Status};
-#[cfg(any(test, not(windows)))]
-use jchtools_ui::{ClipBridge, CodeAgentSharing, Meeting};
 use jchtools_ui::UpdateView;
 use std::{
-    rc::Weak,
     sync::{mpsc, Arc},
     time::Duration,
 };
@@ -32,7 +27,7 @@ fn update_view(status: Status) -> UpdateView {
             format!("正在下载正式版 · {percent}%").into()
         }
         Status::Ready(version) => {
-            let message = format!("版本 {version} 已下载并验证。安装只在所有任务空闲时开始；安装器确认接管后，工具箱才会关闭。");
+            let message = format!("版本 {version} 已下载并验证。确认安装后，工具箱后台将自动停止，正在运行的任务可能中断。");
             view.version = version.into();
             message.into()
         }
@@ -43,7 +38,7 @@ fn update_view(status: Status) -> UpdateView {
         Status::Current => "当前已是最新正式版。".into(),
         Status::Installing => {
             view.working = true;
-            "正在等待安装交接或结果确认。在确认前请勿重复运行安装程序。".into()
+            "安装向导已打开。你可以继续使用工具箱。".into()
         }
     };
     view
@@ -128,7 +123,7 @@ fn request_check(ui: &AppWindow, paused: bool, launch: impl FnOnce() -> std::io:
         || ui.get_confirm_kind() != 0
         || ui.get_update_view().working
         || ui.get_update_check_pending()
-        || ui.get_update_handoff()
+        || ui.get_update_install_pending()
     {
         return;
     }
@@ -159,109 +154,29 @@ fn manual_check() -> Result<Status, String> {
 pub(super) fn start_snap_background<T>(start: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     #[cfg(windows)]
     if jchtools_foundation::app_exit::exiting()? {
-        return Err("正在退出或交接安装，暂不启动后台".into());
+        return Err("正在退出或维护，暂不启动后台".into());
     }
     start()
-}
-
-#[cfg(windows)]
-type NativeAccepted = app_update::AcceptedUpdate;
-#[cfg(not(windows))]
-type NativeAccepted = ();
-
-fn start_installer(version: &str) -> Result<NativeAccepted, String> {
-    #[cfg(windows)]
-    return app_update::install(version, super::app_exit::approve_update, |path, _autostart| {
-        if jchtools_foundation::app_exit::exiting()? {
-            return Err("已有更新或退出决定，未恢复后台".into());
-        }
-        jchtools_xberg::xberg_runtime::background_allowed()?;
-        super::snap_supervisor_ensure()?;
-        let path = path.to_str().ok_or("恢复凭据路径无效")?;
-        jchtools_foundation::app_exit::ControlEndpoint::Background
-            .activate(&format!("recover:{path}")).map(drop)
-    });
-    #[cfg(not(windows))]
-    app_update::install(version, || Ok(()), |_, _| Ok(()))
-}
-
-#[cfg(not(windows))]
-fn can_close(ui: &AppWindow, state: &State, clipboard_sending: bool) -> bool {
-    let meeting = ui.global::<Meeting<'_>>();
-    let clipboard = ui.global::<ClipBridge<'_>>();
-    !(gui_activity_in_flight(ui)
-        || ui.global::<CodeAgentSharing<'_>>().get_trial_active()
-        || meeting.get_pending()
-        || meeting.get_saving()
-        || clipboard_sending
-        || clipboard.get_preparing()
-        || !clipboard.get_can_test()
-        || ui.get_confirm_kind() != 0
-        || state.close_after)
 }
 
 fn request_install(
     ui: &AppWindow,
     version: &str,
-    paused: bool,
-    can_close: impl FnOnce() -> bool,
     launch: impl FnOnce(&str) -> std::io::Result<()>,
 ) {
-    if !about_visible(ui)
-        || version.is_empty()
-        || paused
-        || ui.get_update_handoff()
-        || ui.get_update_check_pending()
-    {
-        return;
-    }
-    if !can_close() {
-        ui.set_update_error("任务或确认操作仍在进行。请完成后再次点击「立即安装」。".into());
+    // 同一回调也处理经过一次性票据验证的通知，不依赖关于页是否成功显示。
+    if version.is_empty() || ui.get_update_install_pending() {
         return;
     }
     ui.set_update_error("".into());
-    ui.set_update_handoff(true);
+    ui.set_update_install_pending(true);
     if let Err(error) = launch(version) {
-        install_error(ui, format!("无法准备安装：{error}"));
+        ui.set_update_install_pending(false);
+        tracing::warn!(event = "update_installer_submission_failed", %error);
     }
-}
-
-fn install_error(ui: &AppWindow, error: String) {
-    ui.set_update_handoff(false);
-    ui.set_update_error(error.into());
-}
-
-fn installer_started(
-    ui: &AppWindow,
-    stopping: bool,
-    can_close: impl FnOnce() -> bool,
-    quit: impl FnOnce() -> Result<(), String>,
-) {
-    if stopping {
-        // 整应用协调负责退出；安装回调不能跳过仍在收尾的窗口任务。
-        ui.set_update_handoff(false);
-        return;
-    }
-    if let Err(error) = finish_install(can_close(), quit) {
-        install_error(ui, error);
-    }
-}
-
-fn finish_install(
-    can_close: bool,
-    quit: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    // 不使用会弹出「取消任务后退出」的确认路径；安装意图不是取消任务的授权。
-    if !can_close {
-        return Err(
-            "安装器已打开，但仍有任务或确认操作，工具箱未关闭。请关闭安装器后重试。".into(),
-        );
-    }
-    quit().map_err(|error| format!("安装器已打开，但工具箱无法关闭：{error}。请关闭安装器后重试。"))
 }
 
 trait UpdateRuntime: Clone + Send + 'static {
-    type Accepted: Send + 'static;
     fn spawn(&self, name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()>;
     fn post(
         &self,
@@ -271,19 +186,14 @@ trait UpdateRuntime: Clone + Send + 'static {
     fn wait(&self, stopped: &mpsc::Receiver<()>, interval: Duration) -> bool;
     fn status(&self) -> Status;
     fn check(&self) -> Result<Status, String>;
-    fn install(&self, version: &str) -> Result<Self::Accepted, String>;
-    fn complete(&self, accepted: Self::Accepted, leave: bool) -> Result<(), String>;
-    fn await_window(&self, decision: impl FnOnce() + Send + 'static) { decision(); }
+    fn install(&self, version: &str) -> Result<(), String>;
     fn paused(&self) -> bool;
-    fn stopping(&self) -> bool;
-    fn quit(&self, state: &RefCell<State>) -> Result<(), String>;
 }
 
 #[derive(Clone, Copy)]
 struct NativeRuntime;
 
 impl UpdateRuntime for NativeRuntime {
-    type Accepted = NativeAccepted;
     fn spawn(&self, name: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         std::thread::Builder::new().name(name.into()).spawn(work).map(drop)
     }
@@ -308,39 +218,17 @@ impl UpdateRuntime for NativeRuntime {
         manual_check()
     }
 
-    fn install(&self, version: &str) -> Result<Self::Accepted, String> {
-        start_installer(version)
-    }
-
-    fn complete(&self, accepted: Self::Accepted, leave: bool) -> Result<(), String> {
-        #[cfg(windows)]
-        if leave {
-            accepted.leave();
-        } else {
-            return accepted.decline();
-        }
-        #[cfg(not(windows))]
-        let _ = (accepted, leave);
-        Ok(())
+    fn install(&self, version: &str) -> Result<(), String> {
+        app_update::install(version)
     }
 
     fn paused(&self) -> bool {
         super::exit_paused()
     }
-
-    fn stopping(&self) -> bool {
-        super::exit_stopping()
-    }
-
-    fn quit(&self, state: &RefCell<State>) -> Result<(), String> {
-        super::wiring::quit_window(state).map_err(|error| error.to_string())
-    }
 }
 
 #[derive(Clone)]
 struct WindowUpdate<R> {
-    state: Rc<RefCell<State>>,
-    clipboard: Weak<super::cross_clipboard::Controller>,
     runtime: R,
 }
 
@@ -378,39 +266,10 @@ impl<R: UpdateRuntime> WindowUpdate<R> {
         let ui = ui.as_weak();
         let runtime = self.runtime.clone();
         self.runtime.spawn("app-update-install", move || {
-            let accepted = match runtime.install(&version) {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    runtime.post(&ui, move |ui| install_error(&ui, error));
-                    return;
-                }
-            };
-            let (reply, decision) = mpsc::sync_channel(1);
-            runtime.post(&ui, move |ui| {
-                ui.invoke_update_installer_started();
-                let _ = reply.send(ui.get_update_handoff());
-            });
-            let worker = runtime.clone();
-            runtime.await_window(move || {
-                let leave = decision.recv_timeout(Duration::from_secs(3)) == Ok(true);
-                if let Err(reason) = worker.complete(accepted, leave) {
-                    tracing::warn!(event = "update_parent_decision_failed", reason = %jchtools_foundation::logging::safe_error(&reason));
-                    worker.post(&ui, move |ui| install_error(&ui, format!("{} 无法通知安装器取消，请关闭安装器：{reason}", ui.get_update_error())));
-                }
-            });
+            // 安装详情只记日志；关于页从共享状态读取实际进程是否仍在运行。
+            let _ = runtime.install(&version);
+            runtime.post(&ui, |ui| ui.set_update_install_pending(false));
         })
-    }
-
-    fn can_close(&self, ui: &AppWindow) -> bool {
-        let clipboard_sending = self
-            .clipboard
-            .upgrade()
-            .is_some_and(|clipboard| clipboard.sending());
-        let state = self.state.borrow();
-        #[cfg(windows)]
-        return super::app_exit::can_update(ui, &state, clipboard_sending);
-        #[cfg(not(windows))]
-        can_close(ui, &state, clipboard_sending)
     }
 }
 
@@ -436,29 +295,9 @@ fn bind_update(ui: &AppWindow, environment: WindowUpdate<impl UpdateRuntime>, ac
     }
     {
         let weak = ui.as_weak();
-        let environment = environment.clone();
         ui.on_update_install(move |version| {
             let Some(ui) = weak.upgrade() else { return };
-            request_install(
-                &ui,
-                version.as_str(),
-                environment.runtime.paused(),
-                || environment.can_close(&ui),
-                |version| environment.install(&ui, version),
-            );
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_update_installer_started(move || {
-            if let Some(ui) = weak.upgrade() {
-                installer_started(
-                    &ui,
-                    environment.runtime.stopping(),
-                    || environment.can_close(&ui),
-                    || environment.runtime.quit(&environment.state),
-                );
-            }
+            request_install(&ui, version.as_str(), |version| environment.install(&ui, version));
         });
     }
     ui.set_update_enabled(true);
@@ -468,20 +307,14 @@ fn bind_update(ui: &AppWindow, environment: WindowUpdate<impl UpdateRuntime>, ac
     ui.invoke_update_visible_changed(about_visible(ui));
 }
 
-pub(super) fn wire(
-    ui: &AppWindow,
-    state: &Rc<RefCell<State>>,
-    clipboard: Weak<super::cross_clipboard::Controller>,
-) {
-    bind_update(
-        ui,
-        WindowUpdate {
-            state: Rc::clone(state),
-            clipboard,
-            runtime: NativeRuntime,
-        },
-        app_update::activation(),
-    );
+pub(super) fn wire(ui: &AppWindow) {
+    bind_update(ui, WindowUpdate { runtime: NativeRuntime }, app_update::activation());
+}
+
+#[cfg(windows)]
+pub(super) fn install_notification(ui: &AppWindow, version: &str) {
+    let update = WindowUpdate { runtime: NativeRuntime };
+    request_install(ui, version, |version| update.install(ui, version));
 }
 
 #[cfg(test)]
@@ -506,13 +339,9 @@ mod tests {
         spawn_error: Option<&'static str>,
         statuses: VecDeque<Status>,
         check: Option<Result<Status, String>>,
-        installed_version: Option<String>,
-        completed_update: Option<bool>,
+        installed_versions: Vec<String>,
         install_failure: Option<String>,
-        quit_failure: Option<String>,
         paused: bool,
-        stopping: bool,
-        quit_requests: u32,
     }
 
     #[derive(Clone)]
@@ -522,7 +351,6 @@ mod tests {
     }
 
     impl UpdateRuntime for LocalRuntime {
-        type Accepted = ();
         fn spawn(&self, _: &str, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
             if let Some(error) = self.inputs.lock().unwrap().spawn_error.take() {
                 return Err(std::io::Error::other(error));
@@ -559,33 +387,14 @@ mod tests {
             self.inputs.lock().unwrap().check.take().expect("不应额外发起检查")
         }
 
-        fn install(&self, version: &str) -> Result<Self::Accepted, String> {
+        fn install(&self, version: &str) -> Result<(), String> {
             let mut inputs = self.inputs.lock().unwrap();
-            inputs.installed_version = Some(version.to_owned());
+            inputs.installed_versions.push(version.to_owned());
             inputs.install_failure.take().map_or(Ok(()), Err)
-        }
-
-        fn complete(&self, (): Self::Accepted, leave: bool) -> Result<(), String> {
-            self.inputs.lock().unwrap().completed_update = Some(leave);
-            Ok(())
-        }
-
-        fn await_window(&self, decision: impl FnOnce() + Send + 'static) {
-            self.queue.upgrade().unwrap().lock().unwrap().delivery.push_back(Box::new(decision));
         }
 
         fn paused(&self) -> bool {
             self.inputs.lock().unwrap().paused
-        }
-
-        fn stopping(&self) -> bool {
-            self.inputs.lock().unwrap().stopping
-        }
-
-        fn quit(&self, _: &RefCell<State>) -> Result<(), String> {
-            let mut inputs = self.inputs.lock().unwrap();
-            inputs.quit_requests += 1;
-            inputs.quit_failure.take().map_or(Ok(()), Err)
         }
     }
 
@@ -598,8 +407,6 @@ mod tests {
         fn new() -> Self {
             let queue = Arc::new(Mutex::new(Queue::default()));
             let update = WindowUpdate {
-                state: Rc::new(RefCell::new(super::super::run::initial_state())),
-                clipboard: Weak::new(),
                 runtime: LocalRuntime {
                     queue: Arc::downgrade(&queue),
                     inputs: Arc::new(Mutex::new(Inputs::default())),
@@ -659,9 +466,9 @@ mod tests {
         present(&page, Status::Downloading(3, 4));
         page.invoke_update_check();
         present(&page, Status::Current);
-        page.set_update_handoff(true);
+        page.set_update_install_pending(true);
         page.invoke_update_check();
-        page.set_update_handoff(false);
+        page.set_update_install_pending(false);
         fixture.settle();
         assert!(!page.get_update_check_pending());
 
@@ -758,144 +565,67 @@ mod tests {
     }
 
     #[test]
-    fn installer_revalidates_all_work_and_does_not_short_circuit_coordinated_exit() {
+    fn busy_tools_are_left_running_when_the_wizard_opens() {
+        use jchtools_ui::Meeting;
+
         let page = about();
         let fixture = Fixture::new();
         fixture.bind(&page, None);
         fixture.settle();
-
-        let assert_blocked = || {
-            page.set_update_error("".into());
-            page.invoke_update_install("2".into());
-            fixture.settle();
-            assert!(
-                !page.get_update_handoff() && page.get_update_error().as_str().contains("仍在进行")
-            );
-            assert!(fixture.inputs().installed_version.is_none());
-        };
-        for set_blocker in [
-            AppWindow::set_busy as fn(&AppWindow, bool),
-            |ui, busy| ui.global::<CodeAgentSharing<'_>>().set_trial_active(busy),
-            |ui, busy| ui.global::<Meeting<'_>>().set_pending(busy),
-            |ui, busy| ui.global::<Meeting<'_>>().set_saving(busy),
-            |ui, busy| ui.global::<ClipBridge<'_>>().set_preparing(busy),
-            |ui, busy| ui.global::<ClipBridge<'_>>().set_can_test(!busy),
-            |ui, busy| ui.set_confirm_kind(if busy { 1 } else { 0 }),
-        ] {
-            set_blocker(&page, true);
-            assert_blocked();
-            set_blocker(&page, false);
-        }
-        fixture.update.state.borrow_mut().close_after = true;
-        assert_blocked();
-        fixture.update.state.borrow_mut().close_after = false;
-        let state = fixture.update.state.borrow();
-        #[cfg(windows)]
-        assert!(!super::super::app_exit::can_update(&page, &state, true), "发送剪贴板文件时不能退出");
-        #[cfg(not(windows))]
-        assert!(!can_close(&page, &state, true), "发送剪贴板文件时不能退出");
-        drop(state);
-
-        fixture.inputs().spawn_error = Some("开启失败");
-        page.invoke_update_install("2".into());
-        assert!(
-            !page.get_update_handoff() && page.get_update_error().as_str().contains("无法准备安装")
-        );
-
-        fixture.inputs().install_failure = Some("后台拒绝接管".into());
-        page.invoke_update_install("2".into());
-        fixture.settle();
-        assert!(!page.get_update_handoff());
-        assert!(page.get_update_error().as_str().contains("后台拒绝接管"));
-        assert_eq!(fixture.inputs().quit_requests, 0);
-
-        page.invoke_update_install("2".into());
-        assert!(page.get_update_handoff() && page.get_update_error().is_empty());
-        fixture.run_workers();
+        page.set_busy(true);
         page.global::<Meeting<'_>>().set_pending(true);
-        fixture.deliver_next();
-        fixture.settle();
-        assert!(
-            !page.get_update_handoff() && page.get_update_error().as_str().contains("工具箱未关闭")
-        );
-        assert_eq!(fixture.inputs().quit_requests, 0);
-
-        page.global::<Meeting<'_>>().set_pending(false);
-        page.invoke_update_install("2".into());
-        fixture.inputs().stopping = true;
-        fixture.settle();
-        assert!(!page.get_update_handoff() && page.get_update_error().is_empty());
-        assert_eq!(fixture.inputs().quit_requests, 0);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn installer_waits_for_frontend_operations_after_switching_to_about() {
-        let page = about();
-        let fixture = Fixture::new();
-        fixture.bind(&page, None);
-        fixture.settle();
-
-        let operations: [fn(&AppWindow, bool); 3] = [
-            |ui, busy| ui.global::<CodeAgentSharing<'_>>().set_center_test_busy(busy),
-            AppWindow::set_scheduled_pending,
-            |ui, busy| ui.set_welink_operation(if busy { "正在启动".into() } else { "".into() }),
-        ];
-        for set_busy in operations {
-            set_busy(&page, true);
-            page.invoke_update_install("2.1".into());
-            fixture.settle();
-            assert!(page.get_update_error().as_str().contains("仍在进行"));
-            assert!(!page.get_update_handoff());
-            assert!(fixture.inputs().installed_version.is_none());
-            assert_eq!(fixture.inputs().quit_requests, 0);
-            set_busy(&page, false);
-        }
 
         page.invoke_update_install("2.1".into());
+        page.invoke_update_install("2.1".into());
+        assert!(page.get_update_install_pending());
         fixture.settle();
-        assert_eq!(fixture.inputs().installed_version.as_deref(), Some("2.1"));
-        assert_eq!(fixture.inputs().quit_requests, 1);
+        assert_eq!(fixture.inputs().installed_versions.as_slice(), ["2.1"]);
+        assert!(page.get_busy() && page.global::<Meeting<'_>>().get_pending());
+        assert!(!page.get_update_install_pending());
+        assert!(!page.get_update_view().failed);
+        assert!(page.get_update_error().is_empty());
     }
 
     #[test]
-    fn accepted_update_reports_a_late_window_blocker_without_retrying_install() {
+    fn failed_install_submissions_leave_the_ready_package_without_feedback_or_replay() {
         let page = about();
         let fixture = Fixture::new();
+        fixture.inputs().statuses.push_back(Status::Ready("2.1".into()));
         fixture.bind(&page, None);
         fixture.settle();
+
+        fixture.inputs().spawn_error = Some("工作线程无法启动");
         page.invoke_update_install("2.1".into());
-        fixture.run_workers();
-        fixture.inputs().paused = true;
-        page.global::<Meeting<'_>>().set_pending(true);
         fixture.settle();
-        assert!(page.get_update_error().as_str().contains("仍有任务"));
-        assert_eq!(fixture.inputs().quit_requests, 0);
-        assert_eq!(fixture.inputs().completed_update, Some(false));
-        page.invoke_update_install("2.2".into());
+        assert!(fixture.inputs().installed_versions.is_empty());
+        assert!(!page.get_update_install_pending());
+        assert!(page.get_update_error().is_empty());
+
+        fixture.inputs().install_failure = Some("启动被系统阻止".into());
+        page.invoke_update_install("2.1".into());
         fixture.settle();
-        assert_eq!(fixture.inputs().installed_version.as_deref(), Some("2.1"));
+        assert_eq!(fixture.inputs().installed_versions.as_slice(), ["2.1"]);
+        assert_eq!(page.get_update_view().version.as_str(), "2.1");
+        assert!(!page.get_update_install_pending());
+        assert!(page.get_update_error().is_empty());
     }
 
     #[test]
-    fn notification_only_begins_installation_for_an_authorized_version_on_the_about_page() {
-        for (screen, activation) in [(PageKey::About, None), (PageKey::About, Some("")), (PageKey::Organizer, Some("2.1"))] {
-            let page = model();
-            page.set_active_page(screen);
-            let fixture = Fixture::new();
-            fixture.bind(&page, activation);
-            fixture.settle();
-            assert!(fixture.inputs().installed_version.is_none());
-            assert!(!page.get_update_handoff());
-        }
-
-        let page = about();
+    fn authorized_notification_can_launch_without_navigating_away_from_a_tool() {
+        let page = model();
+        page.set_active_page(PageKey::Organizer);
+        page.set_confirm_kind(1);
         let fixture = Fixture::new();
+        fixture.bind(&page, Some(""));
+        fixture.settle();
+        assert!(fixture.inputs().installed_versions.is_empty());
+
         fixture.bind(&page, Some("2.1"));
-        assert!(page.get_update_handoff());
         fixture.settle();
-        assert_eq!(fixture.inputs().installed_version.as_deref(), Some("2.1"));
-        assert_eq!(fixture.inputs().quit_requests, 1);
+        assert_eq!(fixture.inputs().installed_versions.as_slice(), ["2.1"]);
+        assert_eq!(page.get_active_page(), PageKey::Organizer);
+        assert_eq!(page.get_confirm_kind(), 1);
+        assert!(!page.get_update_install_pending());
     }
 
     #[test]
@@ -961,43 +691,6 @@ mod tests {
             |state| matches!(state, Status::Current),
             |_| false,
         );
-    }
-
-    #[test]
-    fn unauthorized_install_leaves_an_existing_error_and_handoff_untouched() {
-        for (about, version, paused, handing_off, checking) in [
-            (false, "1", false, false, false),
-            (true, "", false, false, false),
-            (true, "1", true, false, false),
-            (true, "1", false, true, false),
-            (true, "1", false, false, true),
-        ] {
-            let page = model();
-            page.set_active_page(if about { PageKey::About } else { PageKey::Organizer });
-            page.set_update_handoff(handing_off);
-            page.set_update_check_pending(checking);
-            page.set_update_error("先前的失败详情".into());
-
-            request_install(
-                &page,
-                version,
-                paused,
-                || panic!("不应为无效请求检查退出条件"),
-                |_| panic!("无效请求不能启动安装器"),
-            );
-
-            assert_eq!(page.get_update_error().as_str(), "先前的失败详情");
-            assert_eq!(page.get_update_handoff(), handing_off);
-        }
-    }
-
-    #[test]
-    fn installer_completion_does_not_cancel_late_tasks_and_reports_quit_failure() {
-        let busy = finish_install(false, || panic!("安装意图不能取消后来开始的任务")).unwrap_err();
-        assert!(busy.contains("仍有任务或确认操作") && busy.contains("请关闭安装器后重试"));
-        let failure = finish_install(true, || Err("事件循环已失效".into())).unwrap_err();
-        assert!(failure.contains("事件循环已失效") && failure.contains("请关闭安装器后重试"));
-        assert_eq!(finish_install(true, || Ok(())), Ok(()));
     }
 
 }

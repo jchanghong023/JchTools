@@ -182,7 +182,7 @@ fn check_with<R: Read>(
     Ok(Some(manifest.version))
 }
 
-/// 调用方持有更新锁并确认安装交接不再占用本安装目录。
+/// 调用方持有更新锁，并确认安装器已退出。
 pub(super) fn reclaim(dir: &Path) {
     let result = (|| {
         #[cfg(windows)]

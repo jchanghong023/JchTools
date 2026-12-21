@@ -2,6 +2,6 @@ name: Prepare Windows build tools
 runs:
   using: composite
   steps:
-    - name: Prepare Rust and Inno Setup
+    - name: Prepare Rust and verified Inno Setup archive
       shell: pwsh
       run: ./scripts/prepare-windows-build.ps1

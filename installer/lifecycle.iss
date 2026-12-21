@@ -2,15 +2,16 @@ const
   ReceiptPrefix = '/JchUpdateDiagnostic=';
   ParentPrefix = '/JchUpdateParent=';
   LeasePrefix = '/JchUpdateLease=';
+  SourcePrefix = '/JchUpdateSource=';
 var
-  PostInstallFailed, PrepareFailed: Boolean;
+  PublicSource, WorkerDir, ShortVolume, OldRuntime: String;
+  Installed, Extracting, RootReady, PriorVerified: Boolean;
 
 procedure StartAttempt;
 begin
   InstallerPid := GetInstallerPid;
   Attempt := IntToStr(InstallerPid) + '-' + GetDateTimeString('yyyymmddhhnnss', '-', ':') +
     '-' + IntToStr(Random(1000000000));
-  ReceiptResult := 'not_started';
 end;
 
 function HexAttempt(const Value: String): Boolean;
@@ -26,214 +27,261 @@ end;
 function InitializeSetup: Boolean;
 var
   I: Integer;
-  Arg, Parent: String;
+  Arg, Parent, Receipt: String;
 begin
   StartAttempt;
   Result := False;
+  WorkerDir := AddBackslash(ExtractFileDir(ExpandConstant('{srcexe}')));
   for I := 1 to ParamCount do
   begin
     Arg := ParamStr(I);
-    if SameText(Arg, '/JchUpdate') then AppUpdate := True
-    else if Pos(ReceiptPrefix, Arg) = 1 then
-      ReceiptId := Copy(Arg, Length(ReceiptPrefix) + 1, Length(Arg))
-    else if Pos(ParentPrefix, Arg) = 1 then
-      Parent := Copy(Arg, Length(ParentPrefix) + 1, Length(Arg))
-    else if Pos(LeasePrefix, Arg) = 1 then
-      HandoffDir := Copy(Arg, Length(LeasePrefix) + 1, Length(Arg))
-    // 不准经原生选项或响应文件重新打开 Restart Manager 的强制关闭路径。
+    if Pos(ReceiptPrefix, Arg) = 1 then Receipt := Copy(Arg, Length(ReceiptPrefix) + 1, Length(Arg))
+    else if Pos(ParentPrefix, Arg) = 1 then Parent := Copy(Arg, Length(ParentPrefix) + 1, Length(Arg))
+    else if Pos(LeasePrefix, Arg) = 1 then HandoffDir := Copy(Arg, Length(LeasePrefix) + 1, Length(Arg))
+    else if Pos(SourcePrefix, Arg) = 1 then PublicSource := Copy(Arg, Length(SourcePrefix) + 1, Length(Arg))
     else if SameText(Arg, '/FORCECLOSEAPPLICATIONS') or SameText(Arg, '/CLOSEAPPLICATIONS') or
-      SameText(Arg, '/RESTARTAPPLICATIONS') or (Pos('/LOADINF=', Uppercase(Arg)) = 1) then
+      SameText(Arg, '/RESTARTAPPLICATIONS') or (Pos('/LOADINF=', Uppercase(Arg)) = 1) then Exit;
+  end;
+  if HexAttempt(Receipt) then
+  begin
+    Attempt := Receipt;
+    if (PublicSource <> '') and DirExists(HandoffDir) and
+      SameInstallPath(ExtractFileDir(HandoffDir), ExtractFileDir(PublicSource)) and
+      (ExtractFileName(HandoffDir) = 'handoff-' + Receipt) then
+      LauncherPid := StrToIntDef(Parent, 0);
+  end;
+  Result := True;
+end;
+
+function SpaceShort(const Path: String; Required: Int64): Boolean;
+var
+  FreeBytes, TotalBytes: Int64;
+begin
+  Result := GetSpaceOnDisk64(Path, FreeBytes, TotalBytes) and (FreeBytes < Required);
+  if Result then
+  begin
+    ShortVolume := ExtractFileDrive(Path) + '\';
+    Log(Format('空间不足：位置=%s 可用=%d 需要=%d', [Path, FreeBytes, Required]));
+  end;
+end;
+
+function SelectRoot(const Target: String): Boolean;
+var
+  Probe: String;
+  Reason: Integer;
+begin
+  Result := False;
+  try
+    InstallRoot := RequirePath(Target);
+    if SameInstallPath(InstallRoot, ExtractFileDrive(InstallRoot) + '\') then Exit;
+    CheckPathAncestors(InstallRoot);
+    if not ForceDirectories(InstallRoot) then
     begin
-      Log('拒绝由命令行切换维护策略。');
+      Reason := DLLGetLastError;
+      if (Reason = 112) or (Reason = 39) then ShortVolume := ExtractFileDrive(InstallRoot) + '\';
       Exit;
     end;
+    if SpaceShort(InstallRoot, ExpectedBytes) then Exit;
+    Probe := InstallRoot + '\JchTools-update-' + IntToStr(InstallerPid) + IntToStr(Random(1000000000));
+    if not CreateDir(Probe) then
+    begin
+      Reason := DLLGetLastError;
+      if (Reason = 112) or (Reason = 39) then ShortVolume := ExtractFileDrive(InstallRoot) + '\';
+      Exit;
+    end;
+    StageDir := Probe;
+    ShortVolume := '';
+    Result := True;
+  except
+    Log('更换安装位置：' + GetExceptionMessage);
   end;
-  if HexAttempt(ReceiptId) then Attempt := ReceiptId else ReceiptId := '';
-  LauncherPid := StrToIntDef(Parent, 0);
-  if ((Parent <> '') or (HandoffDir <> '')) and
-    ((not AppUpdate) or (ReceiptId = '') or (LauncherPid <= 0) or (HandoffDir = '')) then
-  begin
-    ReceiptResult := 'policy_rejected';
-    WriteReceipt;
-    Exit;
-  end;
-#ifndef ReviewRemediationRoot
-  if AppUpdate and WizardSilent then
-  begin
-    ReceiptResult := 'policy_rejected';
-    WriteReceipt;
-    Exit;
-  end;
-#endif
-  Result := True;
 end;
 
 procedure InitializeWizard;
 var
-  Failure: String;
+  Target, Fallback: String;
 begin
-  // 新前台等待安装器接受本次交接，接受以前不能等待 GUI 先退出。
-  if LauncherPid = 0 then Exit;
-  ReceiptResult := 'install_root_mismatch';
-  ResolveInstall(WizardDirValue, False);
-  ReceiptResult := 'maintenance_failed';
-  HandoffDir := RequirePath(HandoffDir);
-  if not DirExists(HandoffDir) or
-    not SameInstallPath(ExtractFileDir(HandoffDir), ExtractFileDir(RequirePath(ExpandConstant('{srcexe}')))) or
-    (ExtractFileName(HandoffDir) <> 'handoff-' + ReceiptId) then
-    RaiseException('本轮更新的交接目录不匹配，请返回程序重新发起。');
-  CliOwned := CheckCliOwnership(True);
-  Failure := BeginLease(False, CliOwned);
-  if Failure <> '' then RaiseException(Failure);
-  ReceiptResult := 'not_started';
+  // 在原生空间检查和文件批次之前选择本轮独占的实际解包位置。
+  Target := WizardDirValue;
+  if RegQueryStringValue(HKCU, '{#InstallLocationKey}', 'InstallDir', OldRuntime) then
+    try
+      OldRuntime := RequirePath(OldRuntime);
+      CheckPathAncestors(OldRuntime);
+    except
+      OldRuntime := '';
+    end;
+  ActiveDir := Target;
+  BuildFilePlan;
+  RootReady := SelectRoot(Target);
+#ifdef ReviewRemediationRoot
+  Fallback := ExpandConstant('{#ReviewRemediationRoot}\alternative');
+#else
+  Fallback := ExpandConstant('{localappdata}\Programs\秒启工具箱');
+#endif
+  if not RootReady and not SameInstallPath(Target, Fallback) then RootReady := SelectRoot(Fallback);
+  if not RootReady then RootReady := SelectRoot(Fallback + '-' + IntToStr(InstallerPid));
+  if not RootReady then Exit;
+  WizardForm.DirEdit.Text := InstallRoot;
+  try
+    ResolveInstall(InstallRoot, False);
+    PriorVerified := ExistingInstall;
+  except
+    Log('不改写来源不明的旧目录：' + GetExceptionMessage);
+    IsolatedInstall := True;
+    ActiveDir := InstallRoot;
+    OldUninstaller := '';
+    ExistingInstall := True;
+#ifdef ReviewRemediationRoot
+    Cli := ExpandConstant('{#ReviewRemediationRoot}\WindowsApps\jchocr.exe');
+#else
+    Cli := ExpandConstant('{localappdata}\Microsoft\WindowsApps\jchocr.exe');
+#endif
+  end;
+  PreviousDir := ActiveDir;
+  if PriorVerified then OldRuntime := PreviousDir;
+  RememberCli;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  I: Integer;
-  AcceptedRoot, AcceptedProgramDir: String;
+  Failure: String;
 begin
   Result := '';
   NeedsRestart := False;
-  if PrepareFailed then
+  if not RootReady then Abort;
+  SelectedDesktop := WizardIsTaskSelected('desktopicon');
+  SelectedQuickLaunch := WizardIsTaskSelected('quicklaunchicon');
+  if not ExistingInstall then
   begin
-    Result := '上一次预检未通过。请关闭向导，处理阻塞原因后重新发起安装。';
+    // 无需替换旧文件的新装及重装不启动进程扫描或旧版维护控制器。
+    CanLaunch := True;
     Exit;
   end;
-  try
-    AcceptedRoot := InstallRoot;
-    AcceptedProgramDir := ActiveDir;
-    ReceiptResult := 'install_root_mismatch';
-    ResolveInstall(ExpandConstant('{app}'), False);
-    if LeaseAccepted and (not SameInstallPath(InstallRoot, AcceptedRoot) or not SameInstallPath(ActiveDir, AcceptedProgramDir)) then
-      RaiseException('定位与本轮已接手的安装不一致，请返回程序重新发起。');
-    ReceiptResult := 'install_directory_denied';
-    if not ForceDirectories(ActiveDir) then RaiseException('无法建立本次程序目录：' + ActiveDir);
-    ReceiptResult := 'cli_preparation_failed';
-    Journal := InstallRoot + '\' + TxDirName;
-    // 中断后的 CLI 可能已经写新文件但尚未登记，恢复原快照后再确认所有入口。
-    if not FileExists(Journal + '\unfinished') then CliOwned := CheckCliOwnership(True)
-    else CliOwned := FileExists(Cli);
-    ReceiptResult := 'maintenance_failed';
-    Result := BeginLease(False, CliOwned);
-    if Result <> '' then RaiseException(Result);
-    VerifyReleasedProcesses(False, CliOwned);
-    ReceiptResult := 'program_directory_failed';
-    BuildFilePlan(False);
-    BuildValuePlan;
-    RecoverJournal;
-    ResolveInstall(ExpandConstant('{app}'), False);
-    BuildFilePlan(False);
-    BuildValuePlan;
-    GuardActivationIdentity;
-    CliOwned := CheckCliOwnership(True);
-    SelectedDesktop := WizardIsTaskSelected('desktopicon');
-    SelectedQuickLaunch := WizardIsTaskSelected('quicklaunchicon');
-    for I := 0 to GetArrayLength(Files) - 1 do
-    begin
-      if not ExistingInstall and (Files[I].Kind <> ShortcutFile) and FileExists(Files[I].Path) then
-        RaiseException('安装目标已有未登记的文件，未覆盖：' + Files[I].Path);
-      if not ((Files[I].Kind = ExternalCli) and ReuseCli) then CheckWritableFile(Files[I].Path);
-    end;
-    CreateJournal;
-    ReceiptResult := 'prepared_but_incomplete';
-  except
-    Result := '本次未确认安装。' + #13#10 + GetExceptionMessage + #13#10 +
-      '如仍有任务，请等待结束并从托盘正常退出后重试。安装日志：' + ExpandConstant('{log}');
-    Log(Result);
-    PrepareFailed := True;
-    if SnapshotStaged and not SnapshotActive then CleanJournal;
+  if not PriorVerified then Exit;
+  Failure := BeginLease(False, False);
+  if (Failure <> '') and (LauncherPid <> 0) then
+  begin
+    Log('原更新交接已结束，改用安装包控制器：' + Failure);
     ReleaseLease;
+    LauncherPid := 0;
+    Failure := BeginLease(False, False);
+  end;
+  if (Failure <> '') or FileOrDirExists(HandoffDir + '\isolated') then
+  begin
+    Log('无法核实旧文件已释放，整套切换：' + Failure);
+    IsolatedInstall := True;
   end;
 end;
 
-procedure ReportInstallFailure(const Failure: String);
-var MessageText: String;
+procedure PreservePriorJournal;
+var
+  Journal, Suffix, Saved: String;
+  Decision: Integer;
 begin
-  PostInstallFailed := True;
-  ReceiptResult := 'postinstall_incomplete';
-  CanLaunch := False;
-  MessageText := '本次安装未确认完成：' + Failure;
-  try
-    if SnapshotActive then
-      if RestoreJournal then MessageText := MessageText + #13#10 + '已恢复原程序与入口。'
-      else MessageText := MessageText + #13#10 + '原安装恢复未完成，请保留回退目录，用同一安装包重试。';
-  except
-    MessageText := MessageText + #13#10 + '回退未确认：' + GetExceptionMessage;
+  Journal := InstallRoot + '\' + TxDirName;
+  if not FileOrDirExists(Journal + '\unfinished') then Exit;
+  CheckPathAncestors(Journal);
+  Suffix := ReadMarker(Journal + '\staging');
+  if (Suffix = '') or (Pos('"', Suffix) <> 0) or (Pos(#10, Suffix) <> 0) or (Pos(#13, Suffix) <> 0) then Exit;
+  if not Exec(BundledController, '--installer-transaction ' + AddQuotes(Journal) + ' ' + AddQuotes(Suffix),
+    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Decision) then Exit;
+  // 完整新版已经核验；保留旧版回退材料，绝不把旧清单套在新版文件上。
+  if (Decision = 10) or (Decision = 11) then
+  begin
+    Saved := Journal + '-' + Attempt;
+    if RenameFile(Journal, Saved) then Log('旧回退材料保存在：' + Saved);
   end;
-  ReleaseLease;
-  CanLaunch := False;
-  MessageText := MessageText + #13#10 + '安装日志：' + ExpandConstant('{log}');
-  Log(MessageText);
-  SuppressibleMsgBox(MessageText, mbError, MB_OK, IDOK);
+end;
+
+procedure ActivatePackage;
+var
+  Reply, Candidate, Params, Mode: String;
+  Code: Integer;
+begin
+  ActiveDir := StageDir;
+  BuildFilePlan;
+  VerifyPackage;
+  if ExistingInstall and LeaseAccepted then
+    try
+      RequireLiveLease;
+    except
+      IsolatedInstall := True;
+      Log('维护控制器已退出，保留旧程序：' + GetExceptionMessage);
+    end;
+  if IsolatedInstall or FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then Mode := 'isolate'
+  else if ExistingInstall then Mode := 'replace'
+  else Mode := 'fresh';
+  Reply := ExpandConstant('{tmp}\deployed');
+  try
+    SavePlan(Reply + '.files');
+    Params := '--installer-deploy ' + AddQuotes(StageDir) + ' ' + AddQuotes(InstallRoot) + ' ' +
+      AddQuotes(PreviousDir) + ' ' + Mode + ' ' + AddQuotes(Reply);
+    if Exec(BundledController, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+    begin
+      Candidate := ReadMarker(Reply);
+      if (Candidate <> '') and (SameInstallPath(Candidate, PreviousDir) or SameInstallPath(Candidate, StageDir)) then
+        ActiveDir := Candidate;
+      Log(Format('整包发布：尝试=%s 模式=%s 实际位置=%s 结果=%d', [Attempt, Mode, ActiveDir, Code]));
+    end;
+  except
+    Log('保留已核验的整套编号目录：' + GetExceptionMessage);
+  end;
+  if Candidate = 'invalid_manifest' then RaiseException('本次文件清单与实际解包内容不符。');
+  // 辅助程序未能回写时绝不能把已被移动或不完整的目录当成成功。
+  BuildFilePlan;
+  VerifyPackage;
+  if IsolatedInstall and (OldRuntime <> '') and not SameInstallPath(OldRuntime, ActiveDir) and
+    not WriteMarker(ActiveDir + '\.jchtools-previous-runtime', OldRuntime) then
+    RaiseException('没有写入旧后台归属记录，未启动第二个后台。');
+  PreservePriorJournal;
+  if FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then
+    RaiseException('旧版维护记录仍在使用，未切换启动入口。');
+  PublishEntries;
+  Installed := FileExists(ActiveDir + '\' + DesktopExe) and
+    (ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir) or ShortcutHasTarget(MainLink, ActiveDir + '\' + DesktopExe));
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  RootRecord, NativeUninstaller: String;
 begin
-  if CurStep = ssInstall then
-  begin
-    RequireLiveLease;
-    ReceiptResult := 'install_incomplete';
-  end;
+  if CurStep = ssInstall then Extracting := True;
   if CurStep <> ssPostInstall then Exit;
-  // Inno 先完成文件批次和原生卸载项，再核实实际结果并发布自有入口。
-  // 不能以 Inno 的跳过按钮或异常被向导捕获当作提交成功。
-  ReceiptResult := 'postinstall_incomplete';
+  Extracting := False;
   try
-    RequireLiveLease;
-    RootRecord := ExistingValue('{#UninstallKey}', 'InstallLocation');
-    NativeUninstaller := ExpandConstant('{uninstallexe}');
-    if (RootRecord = '') or not SameInstallPath(RequirePath(RootRecord), InstallRoot) or
-      not ValueMatches('{#UninstallKey}', 'DisplayVersion', '{#Version}') or
-      not SameInstallPath(UnquotedExecutable(ExistingValue('{#UninstallKey}', 'UninstallString')), NativeUninstaller) or
-      not FileExists(NativeUninstaller) then RaiseException('未核实系统卸载入口指向本次安装。');
-    PublishEntries;
-    if not WriteMarker(Journal + '\committed', '{#PackageSuffix}') then
-      RaiseException('无法确认提交终态。');
-    InstallCommitted := True;
-    SnapshotActive := False;
-    CleanJournal;
-    if FileExists(Journal + '\unfinished') then
-    begin
-      PostInstallFailed := True;
-      Log('新版本已提交但启动屏障仍存在；下次运行同一安装包只清理已提交记录。');
-      SuppressibleMsgBox('新版本文件已就绪，但无法解除维护限制。请关闭当前向导并使用同一安装包重试。' + #13#10 +
-        '安装日志：' + ExpandConstant('{log}'), mbError, MB_OK, IDOK);
-    end
-    else
-      ReceiptResult := 'completed';
-    ReleaseLease;
-    if PostInstallFailed then CanLaunch := False;
+    ActivatePackage;
   except
-    ReportInstallFailure(GetExceptionMessage);
+    Log('本轮未核实新版入口：' + GetExceptionMessage);
   end;
-end;
-
-procedure CurPageChanged(CurPageID: Integer);
-begin
-  if AppUpdate and (CurPageID = wpReady) then
-    WizardForm.PageDescriptionLabel.Caption := '请确认安装；如仍有工作或无法核实，安装不会继续。';
-  if (CurPageID = wpFinished) and PostInstallFailed then
+  ReleaseLease;
+  if Installed then
   begin
-    WizardForm.FinishedHeadingLabel.Caption := '安装未完成';
-    WizardForm.FinishedLabel.Caption := '请查看错误提示和安装日志；若原安装未恢复，请使用同一安装包恢复。';
+    if IsolatedInstall or not CanLaunch then WriteMarker(WorkerDir + 'no-launch', Attempt);
+    WriteMarker(WorkerDir + 'installed.result', ActiveDir + '\' + DesktopExe);
   end;
-end;
-
-function GetCustomSetupExitCode: Integer;
-begin
-  Result := 0;
-  if PostInstallFailed or not InstallCommitted then Result := 4;
 end;
 
 procedure DeinitializeSetup;
+var
+  I: Integer;
+  Remaining, Written: Int64;
 begin
-  if SnapshotActive and not InstallCommitted and not PostInstallFailed then
-    ReportInstallFailure('安装未到达提交终态。');
   ReleaseLease;
-  WriteReceipt;
+  if Extracting and (StageDir <> '') then
+  begin
+    ActiveDir := StageDir;
+    BuildFilePlan;
+    Remaining := ExpectedBytes;
+    for I := 0 to GetArrayLength(Files) - 1 do
+      if (Files[I].Kind = PayloadFile) and FileSize64(Files[I].Path, Written) then
+        Remaining := Remaining - Written;
+    if Remaining > 0 then SpaceShort(StageDir, Remaining);
+  end;
+  if not Installed and (ShortVolume <> '') then
+  begin
+    WriteMarker(WorkerDir + 'disk-volume', ShortVolume);
+    WriteMarker(WorkerDir + 'installed.result', 'disk_full');
+  end;
+  if (StageDir <> '') and not SameInstallPath(StageDir, ActiveDir) then RemoveDir(StageDir);
+  Log(Format('安装终态：尝试=%s 版本={#Version} 实际目录=%s', [Attempt, ActiveDir]));
 end;
 
 procedure RemoveOwnedValue(const Key, Name, Data: String);
@@ -325,7 +373,11 @@ begin
       Parent := ExtractFileDir(Files[I].Path);
       while not SameInstallPath(Parent, ActiveDir) and RemoveDir(Parent) do Parent := ExtractFileDir(Parent);
     end;
-  RemoveOwnedValue('{#InstallLocationKey}', CliOwnerValue, '{#CliDigest}');
+  if CliOwned then
+  begin
+    Target := ExistingValue('{#InstallLocationKey}', CliOwnerValue);
+    if SameText(Target, '{#CliDigest}') then RemoveOwnedValue('{#InstallLocationKey}', CliOwnerValue, Target);
+  end;
   RemoveOwnedValue('{#InstallLocationKey}', 'InstallDir', ActiveDir);
   RegDeleteKeyIfEmpty(HKCU, '{#InstallLocationKey}');
   RemoveDir(ActiveDir);
@@ -346,11 +398,12 @@ begin
     ResolveInstall(ExpandConstant('{app}'), True);
     if FileExists(InstallRoot + '\' + TxDirName + '\unfinished') then
       RaiseException('安装还未恢复完整，请先用同一安装包修复，再重新卸载。');
+    PreviousDir := ActiveDir;
     CliOwned := CheckCliOwnership(False);
     Failure := BeginLease(True, CliOwned);
     if Failure <> '' then RaiseException(Failure);
-    VerifyReleasedProcesses(True, CliOwned);
-    BuildFilePlan(True);
+    VerifyUninstallProcesses(CliOwned);
+    BuildFilePlan;
     RemoveInstalledFiles;
   except
     Failure := '卸载未完成。请等待任务结束，从托盘正常退出并关闭 OCR 调用后重试。' + #13#10 +

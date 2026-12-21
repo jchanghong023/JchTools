@@ -47,7 +47,11 @@ IFileOperation flags: https://learn.microsoft.com/en-us/windows/win32/api/shobji
 Administrative MSI extraction: https://learn.microsoft.com/en-us/windows/win32/msi/administrative-installation
 
 
-## Inno Setup Chinese Simplified language file
+## Inno Setup 6.5.4
+
+The single JchTools installer embeds a silent worker built with the official Inno Setup 6.5.4 compiler, loader, and installer engine. The JchTools wizard is built separately from this repository's C++ source; it does not patch the Inno binaries. Windows builds verify each compiler component against the repository's `installer/host/inno-setup.json` manifest and verify the immutable upstream archive when extracting it. The corresponding upstream source and Delphi build instructions are available at [the pinned source commit](https://github.com/jrsoftware/issrc/tree/cb2be638e0108929fa8a0e914be26b4f2f5f4fb5). The upstream [Inno Setup license](https://github.com/jrsoftware/issrc/blob/cb2be638e0108929fa8a0e914be26b4f2f5f4fb5/license.txt) is also embedded in the installer.
+
+### Chinese Simplified language file
 
 installer/ChineseSimplified.isl is vendored from the official Inno Setup repository (jrsoftware/issrc, main branch, Files/Languages/ChineseSimplified.isl; messages for Inno Setup 6.5.0+). It is redistributed here so the installer builds reproducibly on machines whose Inno Setup installation does not ship this file. The file remains subject to the Inno Setup license: https://jrsoftware.org/files/is/license.txt
 

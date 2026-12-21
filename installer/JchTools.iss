@@ -28,7 +28,6 @@
 #if FileExists(SourceDir + "\snap-ocr-worker.exe")
 #error "旧截图宿主只用于安装迁移，不得进入载荷"
 #endif
-#define PayloadExclude "jchocr.exe"
 #define CliDigest GetSHA256OfFile(SourceDir + "\jchocr.exe")
 ; P3-29：真实安装/卸载回归专用预处理隔离；普通构建完全保留生产目标。
 #ifdef ReviewRemediationRoot
@@ -83,7 +82,7 @@ SetupMutex=Local\JchTools.Setup.{#ReviewRemediationAppId}
 SetupMutex=Local\JchTools.Setup
 #endif
 ChangesAssociations=yes
-; 由产品的空闲交接持有维护租约；禁用 Restart Manager 的全局关闭和重启。
+; 仅由产品控制器结束本安装后台；禁用 Restart Manager 的全局关闭和重启。
 CloseApplications=no
 RestartApplications=no
 SetupLogging=yes
@@ -113,10 +112,6 @@ UninstallDisplayIcon={code:ProgramDir}\JchTools.exe
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
-[Messages]
-ReadyLabel1=请先保存工作。程序和后台均确认空闲后才会安装。如果还有任务，请等待任务结束并正常退出，再重新安装。
-ErrorReplacingExistingFile=无法替换文件。请关闭占用该文件的程序后重试。若仍失败，请取消安装，切勿跳过，以免混用新旧版本。%n
-
 [Tasks]
 ; P-05：桌面快捷方式默认创建（用户可取消勾选）。
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -125,19 +120,10 @@ Name: "quicklaunchicon"; Description: "添加到快速启动栏"; GroupDescripti
 [Files]
 ; 此入口只由安装器在临时目录执行，不额外交付。
 Source: "{#SourceDir}\JchTools.exe"; DestDir: "{tmp}"; DestName: "JchTools-maintenance.exe"; Flags: dontcopy
-Source: "close-installed-processes.ps1"; DestDir: "{tmp}"; Flags: dontcopy
-; 以包内清单和文件摘要判断卸载归属，不删除用户后来放入的文件。
-Source: "close-installed-processes.ps1"; DestDir: "{code:ProgramDir}"; Flags: ignoreversion uninsneveruninstall
-Source: "{#SourceDir}\*"; DestDir: "{code:ProgramDir}"; Excludes: "{#PayloadExclude}"; Flags: ignoreversion uninsneveruninstall recursesubdirs
-Source: "..\resources\app.ico"; DestDir: "{code:ProgramDir}"; DestName: "app-{#PackageSuffix}.ico"; Flags: ignoreversion uninsneveruninstall
-#ifdef ReviewRemediationRoot
-Source: "{#SourceDir}\jchocr.exe"; DestDir: "{#ReviewRemediationRoot}\WindowsApps"; Flags: ignoreversion uninsneveruninstall; Check: InstallCli
-#else
-Source: "{#SourceDir}\jchocr.exe"; DestDir: "{localappdata}\Microsoft\WindowsApps"; Flags: ignoreversion uninsneveruninstall; Check: InstallCli
-#endif
-
-[Run]
-Filename: "{code:ProgramDir}\JchTools.exe"; Description: "立即运行秒启工具箱"; Flags: nowait postinstall skipifsilent; Check: LeaseReleased
+; 仅向独占的编号目录解包，整套核验后再发布，不把正在使用的文件交给原生逐文件交互。
+Source: "close-installed-processes.ps1"; DestDir: "{code:StagingDir}"; Flags: ignoreversion uninsneveruninstall
+Source: "{#SourceDir}\*"; DestDir: "{code:StagingDir}"; Flags: ignoreversion uninsneveruninstall recursesubdirs
+Source: "..\resources\app.ico"; DestDir: "{code:StagingDir}"; DestName: "app-{#PackageSuffix}.ico"; Flags: ignoreversion uninsneveruninstall
 
 [Code]
 #include "maintenance.iss"

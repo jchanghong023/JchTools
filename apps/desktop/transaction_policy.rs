@@ -1,4 +1,4 @@
-//! 安装器只在持有维护租约时读取回退决策；文件替换与恢复仍由 Inno 事务执行。
+//! 识别旧版安装的回退记录及命令归属；新包的文件发布由 deployment 负责。
 
 use std::fs::{self, File};
 use std::io::{self, Read};

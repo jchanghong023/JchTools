@@ -124,6 +124,8 @@ impl Host for ProcessHost {
     }
 
     fn serve_resident(&mut self, autostart: bool) -> Result<Option<Self::ExitGuard>, String> {
+        #[cfg(windows)]
+        jchtools_foundation::app_paths::repair_cli();
         jchtools_background::service::run_service(autostart)
     }
 

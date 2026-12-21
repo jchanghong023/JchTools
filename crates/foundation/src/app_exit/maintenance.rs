@@ -7,9 +7,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::windows::{ffi::OsStringExt, fs::MetadataExt, io::{AsRawHandle, OwnedHandle}};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::{Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT}, Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT, System::Threading::WaitForSingleObject};
+
+mod install;
 
 const INTENT: &str = "intent.json";
 const PLAN: &str = "stopped-host.json";
@@ -39,32 +40,6 @@ struct Intent {
     accepts_background: bool,
 }
 
-static WINDOW_INTAKE: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn intake_paused() -> bool {
-    WINDOW_INTAKE.load(Ordering::Acquire)
-}
-
-pub struct IntakePause;
-
-impl IntakePause {
-    pub fn acquire() -> Result<Self, String> {
-        if super::PAUSED.load(Ordering::Acquire) {
-            return Err("当前已有退出决定".into());
-        }
-        WINDOW_INTAKE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| "当前已有退出或维护决定".into())
-    }
-
-    /// Installer is already responsible for the disposition; the sender is leaving.
-    pub fn commit(self) { std::mem::forget(self); }
-}
-
-impl Drop for IntakePause {
-    fn drop(&mut self) { WINDOW_INTAKE.store(false, Ordering::Release); }
-}
-
 trait MaintenanceSystem {
     type Process;
     type Gate;
@@ -81,8 +56,13 @@ trait MaintenanceSystem {
     fn parent(&self, pid: u32) -> Result<u32, String>;
     fn descends(&self, pid: u32, ancestor: u32) -> Result<bool, String>;
     fn exited(&self, process: &Self::Process, timeout: Duration) -> Result<bool, String>;
-    fn terminate_idle_host(&self, pid: u32, original: &Self::Process) -> Result<(), String>;
+    fn terminate(&self, pid: u32, original: &Self::Process) -> Result<(), String>;
     fn processes(&self, visit: impl FnMut(u32, &std::ffi::OsStr) -> Result<(), String>) -> Result<(), String>;
+    fn registered_install_root(&self) -> Result<Option<PathBuf>, String>;
+    fn birth(&self, process: &Self::Process) -> Result<u64, String>;
+    type StopRequest;
+    fn request_install_stop(&self, running: &Path, pid: u32, original: &Self::Process, path: &Path)
+        -> Result<Self::StopRequest, String>;
     fn cli_image(&self) -> Result<PathBuf, String>;
     fn now(&self) -> std::time::Instant;
     fn wait(&self, duration: Duration);
@@ -118,7 +98,7 @@ impl MaintenanceSystem for Windows {
     fn parent(&self, pid: u32) -> Result<u32, String> { coordinator::parent_process(pid) }
     fn descends(&self, pid: u32, ancestor: u32) -> Result<bool, String> { coordinator::descends_from(pid, ancestor) }
     fn exited(&self, process: &Self::Process, timeout: Duration) -> Result<bool, String> { exited(process, timeout) }
-    fn terminate_idle_host(&self, pid: u32, original: &OwnedHandle) -> Result<(), String> {
+    fn terminate(&self, pid: u32, original: &OwnedHandle) -> Result<(), String> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
         // SAFETY: 原进程句柄持续持有；取得终止权后再确认原进程仍在，排除 PID 复用。
@@ -127,11 +107,22 @@ impl MaintenanceSystem for Windows {
         // SAFETY: 成功打开的句柄只交给一个所有者。
         let target = unsafe { OwnedHandle::from_raw_handle(raw) };
         if exited(original, Duration::ZERO)? { return Ok(()); }
-        // SAFETY: 仅对已提交空闲退出且身份已核实的同一后台使用此句柄。
-        if unsafe { TerminateProcess(target.as_raw_handle(), 0) } == 0 {
+        // SAFETY: 仅对安装已核实归属的后台/引擎使用此句柄。
+        if unsafe { TerminateProcess(target.as_raw_handle(), 1) } == 0 {
             return Err(error(io::Error::last_os_error()));
         }
         Ok(())
+    }
+    fn registered_install_root(&self) -> Result<Option<PathBuf>, String> {
+        install::registered_install_root()
+    }
+    fn birth(&self, process: &OwnedHandle) -> Result<u64, String> {
+        install::birth(process)
+    }
+    type StopRequest = File;
+    fn request_install_stop(&self, running: &Path, pid: u32, original: &OwnedHandle, path: &Path)
+        -> Result<File, String> {
+        ControlEndpoint::request_install_stop(running, pid, || Ok(!exited(original, Duration::ZERO)?), path)
     }
     fn processes(&self, mut visit: impl FnMut(u32, &std::ffi::OsStr) -> Result<(), String>) -> Result<(), String> {
         coordinator::process_entries(|entry, name| visit(entry.th32ProcessID, name))
@@ -159,53 +150,19 @@ impl MaintenanceSystem for Windows {
     }
 }
 
-pub struct Attempt<G = ExitGuard> {
+struct Attempt<G> {
     path: PathBuf,
     intent: Intent,
     _gate: G,
 }
 
-impl Attempt {
-    pub fn for_update(path: &Path, id: &str, target: &str, installer: &Path, accepts_background: bool) -> Result<Self, String> {
-        Self::for_update_with(&Windows, path, id, target, installer, accepts_background)
-    }
-
-    pub fn stop_idle(&self, inspect_engine: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        self.stop_idle_with(&Windows, inspect_engine)
-    }
-}
-
 impl<G> Attempt<G> {
-    fn for_update_with(
-        system: &impl MaintenanceSystem<Gate = G>, path: &Path, id: &str, target: &str,
-        installer: &Path, accepts_background: bool,
-    ) -> Result<Self, String> {
-        let running = system.directory()?;
-        let root = gate_root_with(&running, || system.registered_directory())?.to_owned();
-        let path = canonical_dir(path)?;
-        let intent = Intent {
-            id: id.to_owned(), target: Some(target.to_owned()), owner: system.pid(),
-            session: system.session()?.to_owned(), root, running,
-            installer: Some(installer.canonicalize().map_err(error)?), accepts_background,
-        };
-        Self::begin(system, path, intent)
-    }
-
     fn begin(system: &impl MaintenanceSystem<Gate = G>, path: PathBuf, intent: Intent) -> Result<Self, String> {
         let gate = system.gate(&intent.root, false)?;
         save(&path, INTENT, &intent)?;
         tracing::info!(event = "maintenance_gate_acquired", operation_id = %intent.id, target = ?intent.target,
             installation = %intent.root.display(), program_directory = %intent.running.display());
         Ok(Self { path, intent, _gate: gate })
-    }
-
-    pub fn path(&self) -> &Path { &self.path }
-
-    pub fn decline(&self) -> Result<(), String> {
-        mark(&self.path, "parent-declined", self.intent.id.as_bytes())?;
-        tracing::warn!(event = "maintenance_parent_declined", operation_id = %self.intent.id,
-            "前台未确认退出；要求安装器停止本次替换");
-        Ok(())
     }
 
     fn stop_idle_with(
@@ -216,7 +173,7 @@ impl<G> Attempt<G> {
         tracing::info!(event = "maintenance_preflight_requested", installation = %self.intent.root.display(),
             program_directory = %self.intent.running.display(), target = ?self.intent.target);
         let result = system.idle_windows(
-            &self.intent.running, || verify_active(self.path()), || self.stop_host(system, inspect_engine),
+            &self.intent.running, || verify_active(&self.path), || self.stop_host(system, inspect_engine),
         );
         match &result {
             Ok(()) => tracing::info!(event = "maintenance_preflight_idle", elapsed_ms = crate::logging::elapsed_ms(started)),
@@ -246,18 +203,7 @@ impl<G> Attempt<G> {
                 tracing::info!(event = "maintenance_host_exit_waiting", peer_pid = *pid, timeout_ms = 5_000);
                 if !system.exited(handle, Duration::from_secs(5))? {
                     tracing::warn!(event = "maintenance_host_exit_timeout", peer_pid = *pid, timeout_ms = 5_000);
-                    let confirmed = self.intent.target.is_some()
-                        && optional_file(&self.path, "host-committed")?.as_deref() == Some(self.intent.id.as_bytes())
-                        && read::<StoppedHost>(&self.path, PLAN)?.pid == *pid
-                        && same_session_image(system, handle)? == *image;
-                    if !confirmed { return Err("统一后台尚未确认退出；未启动安装器".into()); }
-                    verify_active(&self.path)?;
-                    tracing::warn!(event = "maintenance_idle_host_terminate", peer_pid = *pid, "后台已完成收尾，正在释放残留进程");
-                    let stopped = system.terminate_idle_host(*pid, handle);
-                    if !system.exited(handle, Duration::from_secs(5))? {
-                        tracing::error!(event = "maintenance_idle_host_still_running", peer_pid = *pid, result = ?stopped);
-                        return Err("统一后台尚未确认退出；未启动安装器".into());
-                    }
+                    return Err("统一后台尚未确认退出；未启动安装器".into());
                 }
                 mark(&self.path, "host-exited", self.intent.id.as_bytes())?;
                 tracing::info!(event = "maintenance_host_exited", operation_id = %self.intent.id, peer_pid = *pid);
@@ -265,17 +211,6 @@ impl<G> Attempt<G> {
             }
             _ => Err("无法确认原版后台已安全停止；请从原版托盘退出后重试".into()),
         }
-    }
-
-    /// Never called after a successful spawn whose ownership is still unknown.
-    pub fn authorize_recovery(self) -> Result<Option<(PathBuf, bool)>, String> {
-        let result = recovery_candidate(&self.path, &self.intent)?;
-        if let Some(autostart) = result {
-            mark(&self.path, RECOVER, self.intent.id.as_bytes())?;
-            tracing::info!(event = "maintenance_recovery_authorized", operation_id = %self.intent.id);
-            return Ok(Some((self.path.clone(), autostart)));
-        }
-        Ok(None)
     }
 }
 
@@ -402,7 +337,9 @@ fn check_identity(intent: &Intent, running: &Path, session: &str) -> Result<(), 
 }
 
 pub fn require_install_ready() -> Result<(), String> {
-    require_ready_at(gate_root(&crate::app_paths::application_directory()?)?)
+    let running = crate::app_paths::application_directory()?;
+    require_ready_at(gate_root(&running)?)?;
+    install::require_previous_exited(&Windows, &running)
 }
 
 fn require_ready_at(root: &Path) -> Result<(), String> {
@@ -468,7 +405,17 @@ fn run_installer_helper_with(
     let [Some(root), Some(running), Some(cli), Some(pid), Some(path)] = std::array::from_fn(|_| args.next()) else {
         return Err("安装器维护参数不完整".into());
     };
-    let parent = args.next().map(|arg| parse_pid(&arg)).transpose()?;
+    let first = args.next();
+    let (parent, install) = if first.as_deref() == Some(std::ffi::OsStr::new("install")) {
+        (None, true)
+    } else {
+        let parent = first.as_ref().map(parse_pid).transpose()?;
+        let mode = args.next();
+        if mode.as_deref().is_some_and(|arg| arg != "install") {
+            return Err("安装器维护参数无效".into());
+        }
+        (parent, mode.is_some())
+    };
     if args.next().is_some() { return Err("安装器维护参数无效".into()); }
     let pid = parse_pid(&pid)?;
     let path = canonical_dir(Path::new(&path))?;
@@ -476,9 +423,9 @@ fn run_installer_helper_with(
         .and_then(|name| name.strip_prefix("handoff-").or_else(|| name.strip_prefix("maintenance-")))
         .unwrap_or("unverified");
     let _entered = crate::logging::operation_span_with_id("installer", "maintenance", operation_id).entered();
-    tracing::info!(event = "maintenance_helper_received", installer_pid = pid, parent_pid = ?parent,
+    tracing::info!(event = "maintenance_helper_received", installer_pid = pid, parent_pid = ?parent, install,
         install_root = %Path::new(&root).display(), program_directory = %Path::new(&running).display());
-    let result = installer_helper(system, Path::new(&root), Path::new(&running), &cli, pid, &path, parent, inspect_engine);
+    let result = installer_helper(system, Path::new(&root), Path::new(&running), &cli, pid, &path, parent, install, inspect_engine);
     if let Err(reason) = &result {
         let _ = mark(&path, "rejected", reason.as_bytes());
         tracing::warn!(event = "maintenance_helper_rejected", installer_pid = pid, reason = %crate::logging::safe_error(reason));
@@ -489,13 +436,25 @@ fn run_installer_helper_with(
 #[allow(clippy::too_many_arguments)]
 fn installer_helper(
     system: &impl MaintenanceSystem, root: &Path, running: &Path, cli: &OsString, pid: u32, path: &Path, parent: Option<u32>,
-    inspect_engine: impl FnOnce() -> Result<(), String>,
+    install: bool, inspect_engine: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let (root, running) = installation(system, root, running)?;
+    if install {
+        install::verify_registration(system, &root, &running)?;
+    }
     let process = system.open(pid)?.ok_or("安装程序已经退出")?;
     let _ = same_session_image(system, &process)?;
     if system.parent(system.pid())? != pid { return Err("维护工具不是本次安装器的子进程".into()); }
-    let cli = (cli != "-" && !cli.is_empty()).then(|| owned_cli(system, Path::new(cli))).transpose()?;
+    if install {
+        let controller = system.open(system.pid())?.ok_or("无法核实安装维护工具")?;
+        let image = same_session_image(system, &controller)?;
+        let expected = std::ffi::OsStr::new("JchTools-maintenance.exe");
+        if system.birth(&process)? > system.birth(&controller)?
+            || image.file_name() != Some(expected) || (parent.is_none() && image.parent() != Some(path)) {
+            return Err("无法核实安装进程与维护工具的归属".into());
+        }
+    }
+    let cli = (!install && cli != "-" && !cli.is_empty()).then(|| owned_cli(system, Path::new(cli))).transpose()?;
     let verify_cli_idle = || -> Result<(), String> {
         if let Some(path) = cli.as_deref() {
             let parent = path.parent().ok_or("无法确认命令目录")?;
@@ -534,7 +493,7 @@ fn installer_helper(
             return Err("安装器工作进程不属于已验证的更新包".into());
         }
         let guard = system.gate(&root, true)?;
-        verify_cli_idle()?;
+        if !install { verify_cli_idle()?; }
         (intent.id, guard)
     } else {
         let id = path.file_name().and_then(|name| name.to_str())
@@ -543,16 +502,30 @@ fn installer_helper(
             .ok_or("安装器维护尝试标识无效")?;
         let intent = Intent {
             id: id.to_owned(), target: None, owner: system.pid(),
-            session: system.session()?.to_owned(), root, running,
+            session: system.session()?.to_owned(), root: root.clone(), running: running.clone(),
             installer: None, accepts_background: false,
         };
         let attempt = Attempt::begin(system, path.to_owned(), intent)?;
-        verify_cli_idle()?;
-        attempt.stop_idle_with(system, inspect_engine)?;
+        if !install {
+            verify_cli_idle()?;
+            attempt.stop_idle_with(system, inspect_engine)?;
+        }
         (attempt.intent.id, attempt._gate)
     };
-    if system.exited(&process, Duration::ZERO)? || optional_file(path, "release")?.is_some() {
-        return Err("交接前安装进程已经退出或撤销维护".into());
+    let active = || {
+        if system.exited(&process, Duration::ZERO)? || optional_file(path, "release")?.is_some() {
+            return Err("交接前安装进程已经退出或撤销维护".into());
+        }
+        Ok(())
+    };
+    active()?;
+    if install {
+        if let Err(reason) = install::stop(system, &root, &running, path, &active) {
+            active()?;
+            tracing::warn!(event = "maintenance_install_switch_required", reason = %crate::logging::safe_error(&reason));
+            mark(path, "isolated", reason.as_bytes())?;
+        }
+        active()?;
     }
     acknowledge_installer(path, &operation_id, pid, system.pid())?;
     while !system.exited(&process, Duration::from_millis(100))? {
@@ -575,47 +548,9 @@ fn release_installer(path: &Path, operation_id: &str, pid: u32) -> Result<(), St
     Ok(())
 }
 
-pub fn record_launcher(path: &Path, pid: u32) -> Result<(), String> { save(path, "launcher.json", &pid) }
-
+#[cfg(test)]
 fn accepted(path: &Path) -> Result<Option<u32>, String> {
     optional_file(path, ACCEPTED)?.map(|bytes| receipt_pid(&bytes).ok_or_else(|| "安装器交接回执无效".into())).transpose()
-}
-
-/// Only the original installer's controller can grant the foreground permission to leave.
-pub fn verified_acceptance(path: &Path, launcher: u32) -> Result<Option<u32>, String> {
-    verify_acceptance(&Windows, path, launcher)
-}
-
-fn verify_acceptance(system: &impl MaintenanceSystem, path: &Path, launcher: u32) -> Result<Option<u32>, String> {
-    verified_acceptance_with(path, launcher, |keeper, installer, launcher| {
-        let controller = system.open(keeper)?.ok_or("维护控制器已退出，交接结果未确认")?;
-        let image = same_session_image(system, &controller)?;
-        let expected = std::ffi::OsStr::new("JchTools-maintenance.exe");
-        Ok(image.file_name() == Some(expected)
-            && system.parent(keeper)? == installer
-            && system.descends(installer, launcher)?
-            && !system.exited(&controller, Duration::ZERO)?)
-    })
-}
-
-fn verified_acceptance_with(
-    path: &Path, launcher: u32,
-    live_controller: impl FnOnce(u32, u32, u32) -> Result<bool, String>,
-) -> Result<Option<u32>, String> {
-    let Some(installer) = accepted(path)? else { return Ok(None) };
-    if optional_file(path, "released")?.is_some_and(|bytes| receipt_pid(&bytes) == Some(installer)) {
-        return Err("安装器已释放本次维护；无需退出工具箱".into());
-    }
-    let keeper_bytes = optional_file(path, "keeper")?.ok_or("安装器交接缺少维护控制器回执")?;
-    let keeper = receipt_pid(&keeper_bytes).ok_or("维护控制器回执无效")?;
-    if !live_controller(keeper, installer, launcher)? {
-        return Err("安装器交接回执与本次启动的维护控制器不匹配".into());
-    }
-    Ok(Some(installer))
-}
-
-pub fn rejection(path: &Path) -> Result<Option<String>, String> {
-    optional_file(path, "rejected")?.map(|bytes| String::from_utf8(bytes).map_err(error)).transpose()
 }
 
 fn receipt_pid(bytes: &[u8]) -> Option<u32> {
@@ -821,34 +756,6 @@ mod tests {
     }
 
     #[test]
-    fn canceling_a_pre_gate_window_pause_cannot_undo_committed_tray_exit() {
-        let _serial = crate::test_support::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let window = IntakePause::acquire().unwrap();
-        assert!(IntakePause::acquire().is_err());
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) { super::super::PAUSED.store(false, Ordering::Release); }
-        }
-        let _restore = Restore;
-        super::super::PAUSED.store(true, Ordering::Release);
-        drop(window);
-        assert!(super::super::paused());
-    }
-
-    #[test]
-    fn committed_window_pause_cannot_be_replaced_before_foreground_exits() {
-        let _serial = crate::test_support::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) { WINDOW_INTAKE.store(false, Ordering::Release); }
-        }
-        let _restore = Restore;
-        IntakePause::acquire().unwrap().commit();
-        assert!(intake_paused());
-        assert!(IntakePause::acquire().is_err());
-    }
-
-    #[test]
     fn gate_handoff_is_continuous_until_the_keeper_releases() {
         let _serial = crate::test_support::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let gate = super::super::gate_name().unwrap();
@@ -884,19 +791,6 @@ mod tests {
         // The observer must not inspect, or fail on, any pre-stop recovery state after acceptance.
         mark(root.path(), PLAN, b"bad").unwrap();
         assert_eq!(recovery_candidate(root.path(), &sample_intent(root.path())), Ok(None));
-    }
-
-    #[test]
-    fn an_acceptance_from_the_wrong_installer_cannot_release_the_foreground() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        let check = |keeper, installer, launcher| Ok((keeper, installer, launcher) == (9, 8, 7));
-        assert_eq!(verified_acceptance_with(path, 7, |_, _, _| panic!("还没有接受回执")), Ok(None));
-        acknowledge_installer(path, "matching-attempt", 8, 9).unwrap();
-        assert_eq!(verified_acceptance_with(path, 7, check), Ok(Some(8)));
-        assert!(verified_acceptance_with(path, 6, check).unwrap_err().contains("不匹配"));
-        fs::remove_file(path.join("keeper")).unwrap();
-        assert!(verified_acceptance_with(path, 7, check).unwrap_err().contains("缺少"));
     }
 
     #[test]

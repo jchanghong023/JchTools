@@ -1,0 +1,15 @@
+#define ID_APP_ICON 101
+#define ID_WORKER 102
+#define ID_LICENSE 103
+#define ID_WIZARD 104
+#define ID_HEADING 1000
+#define ID_COPY 1001
+#define ID_PATH_LABEL 1002
+#define ID_PATH 1003
+#define ID_BROWSE 1004
+#define ID_DESKTOP 1005
+#define ID_QUICK_LAUNCH 1006
+#define ID_RUN 1007
+#define ID_PROGRESS 1008
+#define ID_BACK 1009
+#define ID_BRAND 1010

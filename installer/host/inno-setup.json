@@ -1,0 +1,26 @@
+{
+  "version": "6.5.4",
+  "source_commit": "cb2be638e0108929fa8a0e914be26b4f2f5f4fb5",
+  "url": "https://github.com/jrsoftware/issrc/releases/download/is-6_5_4/innosetup-6.5.4.exe",
+  "sha256": "fa73bf47a4da250d185d07561c2bfda387e5e20db77e4570004cf6a133cc10b1",
+  "files": {
+    "ISCC.exe": "876b87e1f4261448bb682e597f5e62201594dd4b43e6779bc91fc1687f74d840",
+    "ISCmplr.dll": "560e88cad3e2bbc3a5d1cb99947cd49f7d1e5f756d7007d5e332f3471b656d3c",
+    "ISCmplr.dll.issig": "2be7d8b110dbee961d0ac0c96b8cb624b3748775a08023cbc78e244fdaa04702",
+    "ISPP.dll": "796a0931cadde727e4cabb284de33cf712f7e0e13bcca89239b7ca8d0bac29b2",
+    "ISPP.dll.issig": "187d881b9cbad29c0612bf11bbb26e167ac088761554d23b2e247c00f2fe6e20",
+    "ISPPBuiltins.iss": "f0465c1d780a30c27819dca21dbd63a6defd629d846da64ade803ef40f056d26",
+    "Setup.e32": "b43034e2913bb65e00c6be9d0283f246c5eb35af4160960e4ed9990366fc1dba",
+    "Setup.e32.issig": "655135bcb809e17a11264c59ea579f8e09de4fd322bc8fac56db2658d3cf43b3",
+    "SetupLdr.e32": "4695dbf31f95e9a75e885123a822eb835e04a7277f7e89c220cb82dfb98897bf",
+    "SetupLdr.e32.issig": "4057fa5016ed84d19a784f9d01ed41ea94eb13f55421637a86d458041b663e92",
+    "Default.isl": "6b540d65b8cec7a74ba7959ea30db30da7076a25b3a5e4176f53c6985f89f2b0",
+    "islzma.dll": "8af307ce3738ab1d37cc7e76b2f76615e2045597d4367c3e40d52b5f2fbd353d",
+    "islzma.dll.issig": "c49d4b2cc6499846118dc376c9c66081744531edc932ffa979698d68ec0662b2",
+    "islzma32.exe": "fd977c3ac44c56997d2b4fd6647e97e2457c43991a6ae26a4b2252c0eabdfebb",
+    "islzma32.exe.issig": "81039bd05963f8b02e1396a6fb5f3f7df7fd1ce1655f7a960f6c0b549489c562",
+    "islzma64.exe": "87a50495aff580b78cad57906a765d3cf28ca508cfa95c24c1247c286ddf71b2",
+    "islzma64.exe.issig": "e74ea022afb90bbff710d9952a1069767c970484b1be596771ae7d109932f716",
+    "license.txt": "a7f97b166be34fc8bf04e79617b9f56b2aa7903a2808f94155e449c80bdfdcc2"
+  }
+}

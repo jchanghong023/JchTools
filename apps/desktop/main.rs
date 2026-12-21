@@ -4,6 +4,8 @@
 use std::{ffi::OsString, process::ExitCode};
 
 #[cfg(windows)]
+mod deployment;
+#[cfg(windows)]
 mod transaction_policy;
 
 type ServiceResult = Result<(), String>;
@@ -95,6 +97,23 @@ fn run<G, E: std::fmt::Display>(
     show_error: impl FnOnce(rfd::MessageDialog),
 ) -> ExitCode {
     let mode = args.next();
+    #[cfg(windows)]
+    if let Some(command @ ("--installer-deploy" | "--installer-cli")) =
+        mode.as_deref().and_then(std::ffi::OsStr::to_str)
+    {
+        if isolated {
+            return ExitCode::SUCCESS;
+        }
+        let _flush = (services.init)();
+        let code = if command == "--installer-deploy" {
+            deployment::deploy(args)
+        } else {
+            jchtools_foundation::app_paths::repair_cli();
+            0
+        };
+        (services.flush)();
+        return ExitCode::from(code);
+    }
     let argument = args.next();
     let action = argument.as_deref().and_then(std::ffi::OsStr::to_str);
     #[cfg(windows)]
