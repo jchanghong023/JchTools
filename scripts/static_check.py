@@ -224,7 +224,7 @@ def slint_modal_gating() -> str:
     # 必须引用转发进来的 confirm-kind 属性；控件库文件不重复接线，规则不扫描。
     bad: list[tuple[str, int, str]] = []
     app = read_text(ROOT / "ui" / "app.slint")
-    start = app.index("export component AppWindow inherits Window")
+    start = app.index("export component AppWindow inherits StyledWindow")
     overlay = app.index("if root.confirm-kind != 0:", start)
     background = app[start:overlay]
     # enabled 绑定到分号才结束；换行不能截断后续的确认门禁。

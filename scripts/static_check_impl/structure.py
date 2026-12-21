@@ -196,7 +196,7 @@ def ui_callbacks() -> str:
     desktop = ROOT / DESKTOP_MAIN
     rs = "\n".join(read_text(path) for path in [desktop, *sorted(ROOT.glob("crates/gui/src/**/*.rs"))])
     # 只有导出组件（窗口）上的回调是应用级 API；组件内部的回调在 .slint 内部接线。
-    text = ui[ui.index("export component AppWindow inherits Window") :]
+    text = ui[ui.index("export component AppWindow inherits StyledWindow") :]
     depth = 0
     end = len(text)
     for index, char in enumerate(text):

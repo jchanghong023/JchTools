@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import TYPE_CHECKING
 
@@ -114,6 +115,58 @@ def _check_installer_brand(installer: str) -> None:
             raise AssertionError(detail)
 
 
+def _check_installer_delivery(worker: str) -> None:
+    host = ROOT / "installer/host"
+    pin = json.loads(read_text(host / "inno-setup.json"))
+    version = pin.get("version", "")
+    tag = "is-" + version.replace(".", "_")
+    release = f"https://github.com/jrsoftware/issrc/releases/download/{tag}/innosetup-{version}.exe"
+    digest = re.compile(r"[0-9a-f]{64}").fullmatch
+    files = pin.get("files", {})
+    components = {"ISCC.exe", "ISCmplr.dll", "ISPP.dll", "Setup.e32", "SetupLdr.e32", "license.txt"}
+    if not (
+        re.fullmatch(r"6\.\d+\.\d+", version)
+        and pin.get("url") == release
+        and re.fullmatch(r"[0-9a-f]{40}", pin.get("source_commit", ""))
+        and digest(pin.get("sha256", ""))
+        and components <= files.keys()
+        and all(digest(sha) and re.fullmatch(r"[A-Za-z0-9.]+", name) for name, sha in files.items())
+    ):
+        detail = "Inno Setup 来源、固定版本或加载器/引擎摘要缺失"
+        raise AssertionError(detail)
+    package = read_text(ROOT / "scripts/package-windows.ps1")
+    tools = read_text(ROOT / "scripts/windows-build-tools.ps1")
+    ci = read_text(ROOT / "scripts/prepare-windows-build.ps1")
+    native = read_text(host / "worker.cpp")
+    resources = read_text(host / "host.rc")
+    manifest = read_text(host / "host.manifest")
+    if (
+        "New-PinnedInnoCompiler" not in package
+        or not re.search(r"Invoke-InstallerCompiler\s+-CompilerPath \$inno\.path\b", package)
+        or not re.search(r"Invoke-InstallerHostBuild\b[^\n]+-Worker \$worker\b[^\n]+-OutputPath \$pendingSetup\b", package)
+        or "Get-PinnedInnoArchive" not in ci
+        or "choco install innosetup" in ci.lower()
+        or "Assert-PinnedInnoFile $archive $pin.sha256" not in tools
+        or "Assert-PinnedInnoFile (Join-Path $compilerDirectory $entry.Name) $entry.Value" not in tools
+    ):
+        detail = "打包必须校验固定 Inno 构件，并仅交付封入工作进程的外层 EXE"
+        raise AssertionError(detail)
+    if (
+        re.search(r"(?im)^\s*\[Run\]\s*$", worker)
+        or 'level="asInvoker"' not in manifest
+        or 'ID_APP_ICON ICON "app.ico"' not in resources
+        or 'ID_WORKER RCDATA "worker.exe"' not in resources
+        or 'ID_LICENSE RCDATA "LICENSE-Inno-Setup.txt"' not in resources
+        or not all(token in native for token in (
+            "CreateDesktopW(", "startup.lpDesktop", "CREATE_SUSPENDED", "AssignProcessToJobObject(",
+            "EnumDesktopWindows(", "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-",
+        ))
+        or re.search(r"\b(?:SwitchDesktop|SetWindowsHookEx[AW]?)\s*\(", native)
+    ):
+        detail = "安装向导必须自带品牌与许可，无法隔离时不能启动工作进程，也不得由工作进程托管运行选项"
+        raise AssertionError(detail)
+
+
 def _check_delivery_names() -> None:
     for rel in ("scripts/package-windows.ps1", ".github/workflows/check.yml", ".github/workflows/release.yml"):
         source = read_text(ROOT / rel)
@@ -148,6 +201,7 @@ def product_naming() -> str:
         raise AssertionError(detail)
     installer = read_text(ROOT / "installer/JchTools.iss")
     _check_installer_brand(installer)
+    _check_installer_delivery(installer)
     _check_delivery_names()
     background = "JchTools.Background.exe"
     payload = read_text(ROOT / "scripts/windows-payload.ps1")
