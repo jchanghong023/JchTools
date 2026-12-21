@@ -240,8 +240,9 @@ unsafe extern "system" fn next_message(message: *mut MSG, _: HWND, _: u32, _: u3
     // SAFETY: run_tray 传入由调用者独占的消息缓冲。
     unsafe {
         message.write(MSG {
-            message: WM_COMMAND,
-            wParam: 2,
+            message: WM_APP_TRAY,
+            wParam: 1,
+            lParam: WM_RBUTTONUP as LPARAM,
             ..MSG::default()
         })
     };
@@ -391,6 +392,7 @@ fn tray_start_reports_native_setup_failure_without_leaving_hotkeys_or_icon() {
 
 #[test]
 fn pump_dispatches_ui_commands_before_quit_and_invalidates_published_handle() {
+    SHELL_MENU.with(|shell| shell.selection.set(2));
     let (ready, commands) = run_fake_tray(OCR);
     let tray = ready.unwrap();
     assert!(matches!(commands.try_recv(), Ok(Command::OpenSettings)));
@@ -408,6 +410,7 @@ fn pump_dispatches_ui_commands_before_quit_and_invalidates_published_handle() {
 
 #[derive(Default)]
 struct ShellMenu {
+    selection: Cell<i32>,
     fail_create: Cell<bool>,
     autostart: Cell<bool>,
     waiting_for_foreground_restore: Cell<bool>,
@@ -449,7 +452,7 @@ unsafe extern "system" fn menu_foreground(_: HWND) -> i32 {
 
 unsafe extern "system" fn show_native_menu(
     _: HMENU,
-    _: u32,
+    flags: u32,
     x: i32,
     y: i32,
     _: i32,
@@ -462,7 +465,9 @@ unsafe extern "system" fn show_native_menu(
             return 0;
         }
         shell.shows.borrow_mut().push(shell.previous_items.take());
-        1
+        // 原生菜单只有在返回命令模式下才直接返回所选项；取消返回零。
+        let selection = shell.selection.take();
+        if flags & TPM_RETURNCMD != 0 { selection } else { i32::from(selection != 0) }
     })
 }
 
@@ -619,8 +624,9 @@ impl TrayPlatform for InMemoryTray {
         self.quit.set(true);
     }
 
-    fn menu(&self, _: HWND) {
+    fn menu(&self, hwnd: HWND) -> i32 {
         self.menus.set(self.menus.get() + 1);
+        show_menu(hwnd, &MENU)
     }
 }
 
@@ -910,10 +916,13 @@ fn primary_click_and_open_menu_item_both_activate_the_main_window() {
     assert!(matches!(commands.try_recv(), Ok(Command::OpenMain)));
     assert!(commands.try_recv().is_err());
     assert_eq!(platform.menus.get(), 0);
+    SHELL_MENU.with(|shell| shell.selection.set(5));
     platform.dispatch(WM_APP_TRAY, 1, WM_RBUTTONUP as LPARAM);
     assert_eq!(platform.menus.get(), 1);
-    platform.dispatch(WM_COMMAND, 5, 0);
     assert!(matches!(commands.try_recv(), Ok(Command::OpenMain)));
+    // 菜单已同步结算；迟到的系统通知或下一次取消都不能再次唤起。
+    platform.dispatch(windows_sys::Win32::UI::WindowsAndMessaging::WM_COMMAND, 5, 0);
+    platform.dispatch(WM_APP_TRAY, 1, WM_RBUTTONUP as LPARAM);
     assert!(commands.try_recv().is_err());
 }
 
@@ -933,10 +942,12 @@ fn tray_routes_menu_hotkey_and_power_messages_to_correct_consumers() {
     assert_eq!(platform.menus.get(), 1);
     for (id, _, flags) in menu_items(true) {
         assert_eq!(flags & MF_CHECKED != 0, id == 3);
-        platform.dispatch(WM_COMMAND, 0x1234_0000 | id, 0);
+        SHELL_MENU.with(|shell| shell.selection.set(i32::try_from(id).unwrap()));
+        platform.dispatch(WM_APP_TRAY, 1, WM_RBUTTONUP as LPARAM);
     }
     assert!(menu_items(false).all(|(_, _, flags)| flags & MF_CHECKED == 0));
-    platform.dispatch(WM_COMMAND, 99, 0);
+    SHELL_MENU.with(|shell| shell.selection.set(99));
+    platform.dispatch(WM_APP_TRAY, 1, WM_RBUTTONUP as LPARAM);
     assert!(matches!(commands.try_recv(), Ok(Command::OpenMain)));
     assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
     assert!(matches!(commands.try_recv(), Ok(Command::OpenSettings)));

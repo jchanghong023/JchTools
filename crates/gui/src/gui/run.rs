@@ -199,6 +199,7 @@ fn apply_activation<E: std::fmt::Display>(
         }
     }
     focus();
+    tracing::info!(event = "gui_activation_applied", "已在界面线程处理窗口显示与聚焦请求");
 }
 
 fn startup_entry(
@@ -1653,6 +1654,35 @@ mod tests {
             },
             |_| panic!("普通唤起不能安装"),
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn tray_open_restores_hidden_window_before_focusing_without_changing_page() {
+        let actions = RefCell::new(Vec::new());
+        let response = receive_activation(
+            "open",
+            || false,
+            || Ok(false),
+            |_| panic!("托盘打开主界面不触发更新"),
+            |activation| {
+                apply_activation(
+                    activation,
+                    false,
+                    |_| panic!("恢复主界面应保留当前页面和草稿"),
+                    || false,
+                    || {
+                        actions.borrow_mut().push("show");
+                        Ok::<_, &str>(())
+                    },
+                    || actions.borrow_mut().push("focus"),
+                    |_| panic!("打开主界面不得安装"),
+                );
+                true
+            },
+        );
+        assert_eq!(response, Ok(String::new()));
+        assert_eq!(actions.into_inner(), ["show", "focus"]);
     }
 
     #[test]

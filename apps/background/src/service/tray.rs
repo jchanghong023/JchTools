@@ -18,7 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
     TranslateMessage, HICON, HMENU, MF_CHECKED, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMSUSPEND, TIMERPROC, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_NULL,
+    PBT_APMSUSPEND, TIMERPROC, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_HOTKEY, WM_NULL,
     WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
     WNDCLASSW,
 };
@@ -79,7 +80,7 @@ trait TrayPlatform {
     fn cancel_selection(&self);
     fn destroy(&self, hwnd: HWND) -> bool;
     fn quit(&self);
-    fn menu(&self, hwnd: HWND);
+    fn menu(&self, hwnd: HWND) -> i32;
 }
 
 struct WindowsTray {
@@ -160,8 +161,8 @@ impl TrayPlatform for WindowsTray {
         unsafe { PostQuitMessage(0) };
     }
 
-    fn menu(&self, hwnd: HWND) {
-        show_menu(hwnd, &SYSTEM_MENU);
+    fn menu(&self, hwnd: HWND) -> i32 {
+        show_menu(hwnd, &SYSTEM_MENU)
     }
 }
 
@@ -655,34 +656,21 @@ fn dispatch(
             }
             0
         }
-        WM_APP_TRAY if l == WM_LBUTTONUP as LPARAM => {
-            STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref() {
-                    let _ = state.commands.send(Command::OpenMain);
-                }
-            });
-            0
-        }
-        WM_APP_TRAY if l == WM_RBUTTONUP as LPARAM => {
-            platform.menu(hwnd);
-            0
-        }
-        WM_COMMAND => {
-            STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref() {
-                    let command = match w & 0xffff {
-                        5 => Some(Command::OpenMain),
-                        1 => Some(Command::CaptureRequested),
-                        2 => Some(Command::OpenSettings),
-                        3 => Some(Command::ToggleAutostart),
-                        4 => Some(Command::ExitRequested),
-                        _ => None,
-                    };
-                    if let Some(cmd) = command {
-                        let _ = state.commands.send(cmd);
-                    }
-                }
-            });
+        WM_APP_TRAY if l == WM_LBUTTONUP as LPARAM || l == WM_RBUTTONUP as LPARAM => {
+            // 菜单会运行嵌套消息循环；返回后才借用托盘状态，直接处理选择，不再等 WM_COMMAND。
+            let selected = if l == WM_LBUTTONUP as LPARAM { 5 } else { platform.menu(hwnd) };
+            let command = match selected {
+                5 => Command::OpenMain,
+                1 => Command::CaptureRequested,
+                2 => Command::OpenSettings,
+                3 => Command::ToggleAutostart,
+                4 => Command::ExitRequested,
+                _ => return Some(0),
+            };
+            let delivered = STATE.with(|slot| slot.borrow().as_ref()
+                .is_some_and(|state| state.commands.send(command).is_ok()));
+            tracing::info!(event = "tray_action_selected", selected, delivered,
+                source = if l == WM_LBUTTONUP as LPARAM { "click" } else { "menu" });
             0
         }
         WM_APP_CONTROL => {
@@ -800,11 +788,12 @@ const SYSTEM_MENU: MenuApi = MenuApi {
     autostart: super::runtime::autostart_enabled,
 };
 
-fn show_menu(hwnd: HWND, api: &MenuApi) {
+fn show_menu(hwnd: HWND, api: &MenuApi) -> i32 {
     // SAFETY: 无参数调用，仅返回菜单句柄，失败时为 null。
     let menu = unsafe { (api.create)() };
     if menu.is_null() {
-        return;
+        tracing::warn!(event = "tray_menu_create_failed", error = %std::io::Error::last_os_error());
+        return 0;
     }
     // 每次打开菜单读取当前用户 Run 值，避免设置窗口或外部更改后的旧状态。
     let autostart = (api.autostart)();
@@ -818,13 +807,15 @@ fn show_menu(hwnd: HWND, api: &MenuApi) {
     unsafe { (api.cursor)(&raw mut point) };
     // SAFETY: 仅按值传递窗口句柄。
     unsafe { (api.foreground)(hwnd) };
-    // SAFETY: menu 非空，rect 可为 null。
-    unsafe { (api.track)(menu, 0, point.x, point.y, 0, hwnd, null()) };
+    let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+    // SAFETY: menu 非空，rect 可为 null。同步返回所选命令，取消不发送任何动作。
+    let selected = unsafe { (api.track)(menu, flags, point.x, point.y, 0, hwnd, null()) };
     // 菜单关闭后按 Win32 要求投递 WM_NULL；否则再次打开会立即消失。
     // SAFETY: 消息不携带指针或资源。
     unsafe { (api.post)(hwnd, WM_NULL, 0, 0) };
     // SAFETY: menu 为本次打开的有效句柄。
     unsafe { (api.destroy)(menu) };
+    selected
 }
 
 fn menu_items(autostart: bool) -> impl Iterator<Item = (usize, &'static str, u32)> {
@@ -1595,7 +1586,7 @@ mod lifecycle_tests {
 
         fn quit(&self) {}
 
-        fn menu(&self, _: HWND) {}
+        fn menu(&self, _: HWND) -> i32 { 0 }
     }
 
     unsafe extern "system" fn register_message(_: *const u16) -> u32 {

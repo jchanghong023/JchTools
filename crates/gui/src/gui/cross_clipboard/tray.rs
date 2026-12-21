@@ -5,7 +5,7 @@ use slint::winit_030::{
 };
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW},
+    UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW},
 };
 
 fn with_native_handle(
@@ -25,7 +25,14 @@ fn show_native(window: &slint::Window, command: i32) -> bool {
             with_native_handle(
                 window.window_handle().ok().map(|handle| handle.as_raw()),
                 |hwnd| {
-                    // SAFETY: 正在窗口消息线程，经 winit 取得有效窗口；Slint 仍持有窗口及页面状态。
+                    // SW_SHOW 会保留最小化状态。只有最小化窗口需要 SW_RESTORE，不能把最大化窗口变小。
+                    // SAFETY: 经 winit 取得的句柄在本次主线程回调内有效。
+                    let command = if command == SW_SHOW && unsafe { IsIconic(hwnd) } != 0 {
+                        SW_RESTORE
+                    } else {
+                        command
+                    };
+                    // SAFETY: 窗口仍由 Slint 持有，在窗口线程同步切换显示状态。
                     unsafe { ShowWindow(hwnd, command) };
                 },
             )

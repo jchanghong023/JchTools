@@ -116,11 +116,17 @@ fn retry_selection_cancel(
     );
 }
 
+fn activate_main(request: &str) -> Result<Option<String>, String> {
+    jchtools_foundation::app_exit::ControlEndpoint::Foreground
+        .request_if_present(request, Duration::from_secs(1))
+}
+
 fn open_main_with(
     paused: bool,
     exe: Option<&Path>,
     settings: bool,
     exists: impl FnOnce(&Path) -> bool,
+    activate: impl FnOnce(&str) -> Result<Option<String>, String>,
     spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<u32>,
     notice: impl FnOnce(&str),
 ) {
@@ -136,11 +142,33 @@ fn open_main_with(
         "请求打开工具箱主界面"
     );
     if let Some(exe) = exe.filter(|exe| exists(exe)) {
+        let request = if settings { "settings" } else { "open" };
+        tracing::info!(event = "tray_activation_requested", request, executable = %exe.display(), timeout_ms = 1000);
+        match activate(request) {
+            Ok(Some(_)) => {
+                tracing::info!(event = "tray_activation_accepted", request, elapsed_ms = crate::logging::elapsed_ms(started));
+                return;
+            }
+            Ok(None) => tracing::info!(event = "tray_foreground_absent", request),
+            Err(reason) => {
+                tracing::warn!(event = "tray_activation_failed", request,
+                    reason = %crate::logging::safe_error(&reason), elapsed_ms = crate::logging::elapsed_ms(started));
+                notice("主窗口暂时没有响应，请稍后重试");
+                return;
+            }
+        }
         let request_id = crate::logging::new_operation_id();
         tracing::info!(event = "ocr_main_spawn_request", operation_id = %request_id, request_id = %request_id, attempt = 1, executable = %exe.display(), settings, arguments = if settings { "--settings" } else { "" }, "启动工具箱主程序");
         let mut command = std::process::Command::new(exe);
-        // 主界面和它启动的安装器必须在后台服务退出后继续运行。
-        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
+        // 常驻后台已关闭继承来的管道，不能让新前台再复制相应的标准句柄。
+        // 主界面及其安装器仍须能在后台服务退出后继续运行。
+        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(directory) = exe.parent() {
+            command.current_dir(directory);
+        }
         if settings {
             command.arg("--settings");
         }
@@ -618,6 +646,7 @@ impl Service {
             self.settings.main_exe.as_deref(),
             settings,
             Path::is_file,
+            activate_main,
             |command| command.spawn().map(|child| child.id()),
             |notice| self.tray.notice(notice),
         );
@@ -625,6 +654,7 @@ impl Service {
     pub(super) fn open_settings(&mut self) {
         self.open_settings_on(
             Path::is_file,
+            activate_main,
             |command| command.spawn().map(|child| child.id()),
             |service, notice| service.tray.notice(notice),
             Self::show_local_settings,
@@ -634,6 +664,7 @@ impl Service {
     fn open_settings_on(
         &mut self,
         exists: impl Fn(&Path) -> bool,
+        activate: impl FnOnce(&str) -> Result<Option<String>, String>,
         spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<u32>,
         notice: impl FnOnce(&Self, &str),
         fallback: impl FnOnce(&mut Self),
@@ -642,7 +673,7 @@ impl Service {
         let paused = self.intake_paused();
         let exe = self.settings.main_exe.as_deref();
         if !paused && exe.is_some_and(&exists) {
-            open_main_with(paused, exe, true, exists, spawn, |message| {
+            open_main_with(paused, exe, true, exists, activate, spawn, |message| {
                 notice(self, message);
             });
         } else {
@@ -1393,6 +1424,10 @@ mod tests {
                     assert!(!paused, "退出时不得查找主程序");
                     exists
                 },
+                |request| {
+                    assert_eq!(request, "settings");
+                    Ok(None)
+                },
                 |command| {
                     assert_eq!(command.get_program(), executable.as_os_str());
                     child_settings.set(command.get_args().eq([OsStr::new("--settings")]));
@@ -1446,18 +1481,53 @@ mod tests {
     }
 
     #[test]
+    fn tray_wakes_the_owned_window_without_spawning_a_forwarding_process() {
+        for (settings, message) in [(false, "open"), (true, "settings")] {
+            let delivered = Cell::new(false);
+            open_main_with(
+                false, Some(Path::new(r"C:\应用\JchTools.exe")), settings, |_| true,
+                |request| {
+                    assert_eq!(request, message);
+                    delivered.set(true);
+                    Ok(Some(String::new()))
+                },
+                |_| panic!("已有主窗口，不能另启进程"),
+                |_| panic!("已唤醒当前窗口"),
+            );
+            assert!(delivered.get());
+        }
+    }
+
+    #[test]
+    fn uncertain_window_ownership_never_launches_a_second_instance() {
+        let notice = Cell::new(false);
+        open_main_with(
+            false, Some(Path::new(r"C:\应用\JchTools.exe")), false, |_| true,
+            |_| Err("归属未确认".into()),
+            |_| panic!("不能绕过单实例校验"),
+            |_| notice.set(true),
+        );
+        assert!(notice.get());
+    }
+
+    #[test]
     fn main_launch_uses_settings_argument_and_reports_missing_vs_failed_executable() {
         let path = Path::new(r"C:\toolbox\toolbox.exe");
         let notice = Cell::new(None);
-        for (settings, fail) in [(true, false), (false, true), (true, true)] {
+        for (settings, fail) in [(false, false), (true, false), (false, true), (true, true)] {
             let (_, logs) = crate::service::record_test_logs(|| {
                 open_main_with(
                     false,
                     Some(path),
                     settings,
                     |_| true,
+                    |request| {
+                        assert_eq!(request, if settings { "settings" } else { "open" });
+                        Ok(None)
+                    },
                     |command| {
                         assert_eq!(command.get_program(), path.as_os_str());
+                        assert_eq!(command.get_current_dir(), path.parent());
                         let args = command.get_args().collect::<Vec<_>>();
                         if settings {
                             assert_eq!(args, [OsStr::new("--settings")]);
@@ -1512,6 +1582,7 @@ mod tests {
             Some(path),
             false,
             |_| false,
+            |_| panic!("无效路径不能请求其他安装"),
             |_| panic!("不存在的主程序不能启动"),
             |text| notice.set(Some(text.to_owned())),
         );
@@ -1524,6 +1595,7 @@ mod tests {
             Some(path),
             false,
             |_| panic!("准备退出时不解析路径"),
+            |_| panic!("准备退出时不激活窗口"),
             |_| panic!("准备退出时不启动主界面"),
             |_| panic!("准备退出不应报告主程序位置异常"),
         );
