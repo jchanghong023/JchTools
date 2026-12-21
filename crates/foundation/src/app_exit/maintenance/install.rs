@@ -1,22 +1,18 @@
 //! 确认安装后的停止策略：唯一短期限，以原进程句柄而不是空闲回执为准。
 use super::{canonical_dir, error, optional_file, MaintenanceSystem, OwnedHandle, BACKGROUND_EXE};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::{fs, io};
-use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME},
-    System::{
-        Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY},
-        Threading::GetProcessTimes,
-    },
+    Foundation::FILETIME,
+    System::{Registry::RegGetValueW, Threading::GetProcessTimes},
 };
 
 pub(super) const PREVIOUS: &str = ".jchtools-previous-runtime";
 const LEGACY: &str = "snap-ocr-worker.exe";
 const ENGINE: &str = "xberg.exe";
-const GRACE: Duration = Duration::from_secs(2);
 const REAP: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(20);
 
@@ -25,8 +21,14 @@ pub(super) fn verify_registration(system: &impl MaintenanceSystem, root: &Path, 
         Ok(system.registered_install_root()?.is_some_and(|registered| canonical_dir(&registered).is_ok_and(|path| path == root)))
     };
     let registered = match system.registered_directory()? {
-        Some(registered) => canonical_dir(&registered)? == running && (root == running || matches_root()?),
-        None => root == running && matches_root()?,
+        Some(registered) => canonical_dir(&registered)? == running
+            && (root == running || (running.parent() == Some(root) && super::numbered_directory(running))),
+        None => {
+            // 旧安装可能只有原生卸载登记，也可能只剩一对同目录的产品映像。
+            let plain = |name: &str| fs::symlink_metadata(running.join(name))
+                .is_ok_and(|meta| meta.is_file() && !super::reparse(&meta));
+            root == running && (matches_root()? || (plain(super::DESKTOP_EXE) && (plain(LEGACY) || plain(BACKGROUND_EXE))))
+        }
     };
     if !registered { return Err("无法确认待停止后台属于当前用户已登记的安装".into()); }
     Ok(())
@@ -85,21 +87,7 @@ pub(super) fn require_previous_exited<S: MaintenanceSystem>(system: &S, running:
 /// 早期版本只有 Inno 的当前用户卸载登记，没有独立的活动目录记录。
 pub(super) fn registered_install_root() -> Result<Option<PathBuf>, String> {
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F4A2B9C-8D3E-4C71-9A5B-0E2D7C8F1A34}_is1";
-    let mut path = vec![0_u16; 32_768];
-    let mut bytes = u32::try_from(std::mem::size_of_val(path.as_slice())).map_err(error)?;
-    // SAFETY: 键和值名以 NUL 结尾；输出缓冲与声明容量相符。
-    let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, super::wide(KEY).as_ptr(), super::wide("InstallLocation").as_ptr(),
-            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, std::ptr::null_mut(), path.as_mut_ptr().cast(), &raw mut bytes)
-    };
-    match status {
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
-        ERROR_SUCCESS => {
-            let len = path.iter().position(|unit| *unit == 0).ok_or("安装登记路径无效")?;
-            Ok(Some(PathBuf::from(OsString::from_wide(&path[..len]))))
-        }
-        _ => Err(error(std::io::Error::from_raw_os_error(status.cast_signed()))),
-    }
+    crate::app_paths::installation_value(RegGetValueW, KEY, "InstallLocation")
 }
 
 pub(super) fn birth(process: &OwnedHandle) -> Result<u64, String> {
@@ -218,31 +206,12 @@ where S::Process: 'a {
     }
 }
 
-pub(super) fn stop<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path, path: &Path,
+pub(super) fn stop<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path,
     active: impl Fn() -> Result<(), String>) -> Result<(), String> {
-    let grace = system.now() + GRACE;
+    // 安装确认即授权结束本安装后台。一次快照绑定原进程句柄，不等待任何版本的控制协议。
     let first = scan(system, root, running, None)?;
-    let mut requests = Vec::new();
-    for host in &first.hosts {
-        active()?;
-        let Some(directory) = host.image.parent() else { continue };
-        match system.request_install_stop(directory, host.pid, &host.handle, path) {
-            Ok(request) => {
-                tracing::info!(event = "maintenance_install_grace_requested", peer_pid = host.pid, program = %host.image.display());
-                requests.push(request);
-            }
-            Err(reason) => tracing::info!(event = "maintenance_install_grace_unavailable", peer_pid = host.pid,
-                reason = %crate::logging::safe_error(&reason)),
-        }
-    }
-    let _ = all_exited(system, first.hosts.iter().chain(&first.engines), grace);
-    // 收尾期间可能已有正在创建的引擎；重扫，但仍保留原宿主句柄核验引擎。
-    let latest = scan(system, root, running, Some(&first.hosts))?;
-    let newly_observed_engines = latest.engines.iter().filter(|engine| {
-        !first.engines.iter().chain(&first.hosts).any(|original| original.pid == engine.pid)
-    });
-    let targets = first.hosts.iter().chain(&first.engines).chain(newly_observed_engines);
-    let force_deadline = grace + REAP;
+    let targets = first.hosts.iter().chain(&first.engines);
+    let force_deadline = system.now() + REAP;
     verify_registration(system, root, running)?;
     for target in targets.clone() {
         active()?;
@@ -258,7 +227,6 @@ pub(super) fn stop<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path
         })();
         if let Err(reason) = terminal { log_unverified(target.pid, &reason); }
     }
-    drop(requests);
     let exited = all_exited(system, targets, force_deadline);
     let remaining = scan(system, root, running, Some(&first.hosts))?;
     if !exited || remaining.unresolved || !remaining.hosts.is_empty() || !remaining.engines.is_empty() {

@@ -38,7 +38,26 @@ bool hasTask(std::wstring_view tasks, std::wstring_view name) {
 std::wstring defaultDirectory(const Options& options) {
     const auto registered = absoluteDirectory(registryString(uninstallKey, L"InstallLocation"));
     if (!registered.empty()) return registered;
-    return options.local.empty() ? std::wstring{} : options.local + L"\\Programs\\" + product;
+    const auto active = absoluteDirectory(registryString(L"Software\\JchTools", L"InstallDir"));
+    if (!active.empty()) {
+        const auto name = active.substr(active.find_last_of(L'\\') + 1);
+        for (std::wstring_view prefix : {L"JchTools-update-", L"秒启工具箱-update-"}) {
+            if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0 &&
+                name.find_first_not_of(L"0123456789", prefix.size()) == std::wstring::npos)
+                return parentDirectory(active);
+        }
+        return active;
+    }
+    if (options.local.empty()) return {};
+    const auto programs = options.local + L"\\Programs\\";
+    const auto current = programs + product;
+    const auto legacy = programs + L"JchTools";
+    if (GetFileAttributesW((current + L"\\JchTools.exe").c_str()) == INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW((legacy + L"\\JchTools.exe").c_str()) != INVALID_FILE_ATTRIBUTES &&
+        (GetFileAttributesW((legacy + L"\\snap-ocr-worker.exe").c_str()) != INVALID_FILE_ATTRIBUTES ||
+         GetFileAttributesW((legacy + L"\\JchTools.Background.exe").c_str()) != INVALID_FILE_ATTRIBUTES))
+        return legacy;
+    return current;
 }
 
 bool hasPrefix(std::wstring_view value, std::wstring_view prefix) {

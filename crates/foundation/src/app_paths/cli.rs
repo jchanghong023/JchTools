@@ -18,23 +18,34 @@ pub fn repair_cli() {
     let Ok(dir) = super::application_directory() else { return };
     if !dir.join(PENDING).is_file() { return; }
     let Some(windows_apps) = super::windows_apps_directory() else { return };
+    repair_at(&dir, &windows_apps, super::installed_directory, RegSetKeyValueW);
+}
+
+type SetValue = unsafe extern "system" fn(
+    windows_sys::Win32::System::Registry::HKEY, *const u16, *const u16, u32, *const std::ffi::c_void, u32,
+) -> u32;
+
+fn repair_at(
+    dir: &Path, windows_apps: &Path,
+    registered: impl Fn() -> Result<Option<std::path::PathBuf>, String>, set: SetValue,
+) {
     let _span = tracing::info_span!("installer_cli", directory = %dir.display(), target = %windows_apps.display()).entered();
     tracing::info!(event = "installer_cli_requested", "核实待更新命令及安装身份");
-    let current = || super::installed_directory().ok().flatten()
+    let current = || registered().ok().flatten()
         .and_then(|p| p.canonicalize().ok()).is_some_and(|path| path == dir);
-    match apply(&dir, &windows_apps, current, register) {
+    match apply(dir, windows_apps, current, |digest| register(digest, set)) {
         Ok(()) => tracing::info!(event = "installer_cli_published", "命令和登记已更新"),
         Err(error) => tracing::warn!(event = "installer_cli_pending", %error, "保留待处理记录"),
     }
 }
 
-fn register(digest: &str) -> io::Result<()> {
+fn register(digest: &str, set: SetValue) -> io::Result<()> {
     let key: Vec<_> = r"Software\JchTools".encode_utf16().chain([0]).collect();
     let name: Vec<_> = "CliSha256".encode_utf16().chain([0]).collect();
     let value: Vec<_> = digest.encode_utf16().chain([0]).collect();
     // SAFETY: 三个缓冲区均已补终止符，摘要为 64 位 ASCII，字节长度包含尾零。
     let status = unsafe {
-        RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ,
+        set(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ,
             value.as_ptr().cast(), u32::try_from(value.len() * 2).map_err(io::Error::other)?)
     };
     tracing::info!(event = "installer_cli_registry_result", key = "HKCU\\Software\\JchTools", value = "CliSha256",
@@ -144,6 +155,40 @@ mod tests {
         assert_eq!(fs::read(&target)?, b"old");
         apply(bin, &apps, || true, |sha| { assert_eq!(sha, new); Ok(()) })?;
         assert_eq!(fs::read(&target)?, b"new");
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn installation_switch_or_denied_registration_preserves_a_repairable_command() -> io::Result<()> {
+        use windows_sys::Win32::System::Registry::HKEY;
+        unsafe extern "system" fn registry(
+            root: HKEY, key: *const u16, name: *const u16, ty: u32, data: *const std::ffi::c_void, bytes: u32,
+        ) -> u32 {
+            let digest = hex::encode(Sha256::digest(b"new"));
+            // SAFETY: register 提供完整的宽字符串缓冲，字节数包含结尾零。
+            let matches = |ptr, text| unsafe { crate::test_support::registry::matches(ptr, text) };
+            if root == HKEY_CURRENT_USER && matches(key, r"Software\JchTools") && matches(name, "CliSha256")
+                && ty == REG_SZ && bytes == 130 && matches(data.cast(), &digest) { 0 } else { 5 }
+        }
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let source = dir.join(COMMAND);
+        let marker = dir.join(PENDING);
+        let apps = dir.join("WindowsApps");
+        fs::write(&source, b"previous")?;
+        let old = digest(&source)?;
+        fs::write(&marker, format!("missing:{old}"))?;
+        repair_at(&dir, &apps, || Ok(Some(apps.clone())), registry);
+        assert!(!apps.exists(), "旧安装不能抢占命令");
+        let current = || Ok(Some(dir.clone()));
+        repair_at(&dir, &apps, current, registry);
+        assert!(marker.is_file(), "登记未写入时不报告完成");
+        assert_eq!(fs::read(apps.join(COMMAND))?, b"previous");
+        fs::write(&source, b"new")?;
+        fs::write(&marker, format!("{old}:{}", digest(&source)?))?;
+        repair_at(&dir, &apps, current, registry);
+        assert_eq!(fs::read(apps.join(COMMAND))?, b"new");
         assert!(!marker.exists());
         Ok(())
     }

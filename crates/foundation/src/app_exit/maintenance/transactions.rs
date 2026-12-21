@@ -193,11 +193,6 @@ impl MaintenanceSystem for Fixture {
         self.host_requests.borrow_mut().push((pid, request.to_owned()));
         self.host_reply.borrow().clone().map_or(Ok(()), Err)
     }
-    type StopRequest = ();
-    fn request_install_stop(&self, running: &Path, pid: u32, original: &Process, path: &Path) -> Result<(), String> {
-        assert!(!original.exited.get() && original.id == pid && original.image.parent() == Some(running));
-        self.stop_host(running, pid, &format!("maintenance-stop:{}", path.display()))
-    }
     fn stop_modules(&self, gate: Lease, snapshot: impl FnOnce() -> Result<(), String>, engine: impl FnOnce() -> Result<(), String>) -> Result<Lease, String> {
         snapshot()?;
         engine()?;
@@ -315,6 +310,71 @@ fn uninstall_does_not_terminate_a_background_without_a_safe_exit() {
 }
 
 #[test]
+fn legacy_recovery_requires_the_same_initiator_and_a_single_confirmed_exit() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("handoff-first");
+    let attempt = fixture.old_update(&path).unwrap();
+    fixture.current.set(HOST);
+    fixture.process(HOST, fixture.running.join(BACKGROUND_EXE), true);
+    let host = HostStop::verify_with(&fixture, &path).unwrap();
+    let gate = host.stop_with(&fixture, || Ok(recovery()), || Ok(())).unwrap();
+    assert_eq!(fs::read(path.join("host-committed")).unwrap(), b"first");
+    assert_eq!(read::<StoppedHost>(&path, PLAN).unwrap().pid, HOST);
+    assert!(take_recovery_with(&fixture, &path).unwrap_err().contains("退出决定"));
+    drop(gate);
+    drop(attempt);
+    assert!(take_recovery_with(&fixture, &path).unwrap_err().contains("不存在允许恢复"));
+    mark(&path, "host-exited", b"other").unwrap();
+    assert!(take_recovery_with(&fixture, &path).unwrap_err().contains("退出回执"));
+    fs::write(path.join("host-exited"), b"first").unwrap();
+    mark(&path, RECOVER, b"different").unwrap();
+    assert!(take_recovery_with(&fixture, &path).unwrap_err().contains("凭据不匹配"));
+    fs::write(path.join(RECOVER), b"first").unwrap();
+    fixture.process(DESKTOP, fixture.running.join("other.exe"), true);
+    assert!(take_recovery_with(&fixture, &path).unwrap_err().contains("前台已经变更"));
+    fixture.process(DESKTOP, fixture.running.join(DESKTOP_EXE), true);
+    assert_eq!(take_recovery_with(&fixture, &path), Ok(recovery()));
+    assert!(take_recovery_with(&fixture, &path).unwrap_err().contains("已使用"));
+}
+
+#[test]
+fn legacy_lost_stop_reply_requires_both_commit_and_actual_exit() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("handoff-first");
+    let attempt = fixture.old_update(&path).unwrap();
+    fixture.process(HOST, fixture.running.join(BACKGROUND_EXE), true);
+    *fixture.host_reply.borrow_mut() = Some("管道断开".into());
+    let stop = || attempt.stop_idle_with(&fixture, || panic!("仍有后台，不能当作无宿主"));
+    assert_eq!(stop(), Err("管道断开".into()));
+    mark(&path, "host-committed", b"first").unwrap();
+    assert!(stop().unwrap_err().contains("尚未确认退出"));
+    assert!(!path.join("host-exited").exists());
+    fixture.open(HOST).unwrap().unwrap().exited.set(true);
+    stop().unwrap();
+    assert_eq!(fs::read(path.join("host-exited")).unwrap(), b"first");
+    assert!(fixture.terminated.borrow().is_empty());
+}
+
+#[test]
+fn numbered_registration_and_previous_host_must_belong_to_the_selected_installation() {
+    let fixture = Fixture::new();
+    let active = fixture.attempt_dir("秒启工具箱-update-81");
+    let unrelated = fixture.attempt_dir("elsewhere");
+    assert_eq!(gate_root_with(&active, || Ok(Some(active.clone()))), Ok(fixture.running.as_path()));
+    assert_eq!(gate_root_with(&active, || Ok(Some(unrelated.clone()))), Ok(active.as_path()));
+    assert!(install::verify_registration(&fixture, &fixture.running, &unrelated).is_err());
+    fs::write(active.join(install::PREVIOUS), "relative").unwrap();
+    assert!(install::require_previous_exited(&fixture, &active).is_err());
+    fs::write(active.join(install::PREVIOUS), fixture.running.to_str().unwrap()).unwrap();
+    fixture.process(86, fixture.running.join("xberg/xberg.exe"), true);
+    assert!(install::require_previous_exited(&fixture, &active).is_err());
+    assert!(active.join(install::PREVIOUS).exists());
+    fixture.open(86).unwrap().unwrap().exited.set(true);
+    install::require_previous_exited(&fixture, &active).unwrap();
+    assert!(!active.join(install::PREVIOUS).exists());
+}
+
+#[test]
 fn cancellation_and_unknown_engine_terminal_do_not_commit_host_or_allow_recovery() {
     let fixture = Fixture::new();
     let path = fixture.attempt_dir("handoff-first");
@@ -402,9 +462,9 @@ fn confirmed_install_reaps_busy_and_unresponsive_hosts_and_their_engines_without
     assert!(warnings.contains("maintenance_install_terminate") && warnings.contains(BACKGROUND_EXE));
     assert!(info.contains("maintenance_installer_released") && info.contains("21-004"));
 
-    assert_eq!(fixture.now() - started, Duration::from_secs(2));
+    assert_eq!(fixture.now(), started);
     assert_eq!(&*fixture.terminated.borrow(), &[HOST, LEGACY, ENGINE, LEGACY_ENGINE]);
-    assert!(fixture.host_requests.borrow().iter().map(|(pid, _)| *pid).eq([HOST, LEGACY]));
+    assert!(fixture.host_requests.borrow().is_empty(), "不要求旧后台实现新版维护协议");
     assert!(!fixture.open(CLI).unwrap().unwrap().exited.get());
     assert!(!fixture.open(DESKTOP).unwrap().unwrap().exited.get());
     assert!(!path.join("host-committed").exists());
@@ -420,7 +480,7 @@ fn lease_survives_a_bounded_termination_failure_until_installer_release() {
     fixture.release_when_ready(&path, true);
     let started = fixture.now();
     fixture.install(&path, None).unwrap();
-    assert_eq!(fixture.now() - started, Duration::from_secs(4));
+    assert_eq!(fixture.now() - started, Duration::from_secs(2));
     assert_eq!(&*fixture.terminated.borrow(), &[HOST]);
     assert!(!fixture.open(HOST).unwrap().unwrap().exited.get());
     assert!(!path.join("rejected").exists());
@@ -428,27 +488,39 @@ fn lease_survives_a_bounded_termination_failure_until_installer_release() {
 }
 
 #[test]
-fn a_graceful_exit_does_not_require_a_receipt_and_pid_reuse_does_not_permit_killing_the_replacement() {
+fn exit_between_snapshot_and_termination_never_kills_a_reused_pid() {
     for reused in [false, true] {
         let fixture = Fixture::new();
-        let path = fixture.attempt_dir("maintenance-21-006");
         fixture.process(HOST, fixture.running.join(BACKGROUND_EXE), true);
         let original = fixture.open(HOST).unwrap().unwrap();
-        let processes = fixture.processes.clone();
-        *fixture.on_wait.borrow_mut() = Some(Box::new(move || {
+        let stopped = install::stop(&fixture, &fixture.running, &fixture.running, || {
             original.exited.set(true);
-            if reused {
-                let mut processes = processes.borrow_mut();
-                processes.retain(|process| process.id != HOST);
-                processes.push(Process { started: original.started + 10, exited: Rc::default(), ..original });
-            }
-        }));
-        fixture.allow_termination.set(true);
-        fixture.release_when_ready(&path, reused);
-        fixture.install(&path, None).unwrap();
+            if reused { fixture.process(HOST, fixture.running.join(BACKGROUND_EXE), true); }
+            Ok(())
+        });
+        assert_eq!(stopped.is_err(), reused);
         assert!(fixture.terminated.borrow().is_empty());
         assert_eq!(fixture.open(HOST).unwrap().unwrap().exited.get(), !reused);
-        assert!(!path.join("host-committed").exists());
+    }
+}
+
+#[test]
+fn unregistered_old_release_with_paired_binaries_is_stopped_without_an_ipc_handshake() {
+    for name in ["snap-ocr-worker.exe", BACKGROUND_EXE] {
+        let fixture = Fixture::new();
+        let path = fixture.attempt_dir("maintenance-21-006");
+        fixture.registered.set(false);
+        let host = fixture.running.join(name);
+        fs::write(&host, b"old release").unwrap();
+        fixture.process(HOST, host, true);
+        fixture.process(31, fixture.running.join("other").join(name), true);
+        fixture.allow_termination.set(true);
+        fixture.release_when_ready(&path, false);
+        fixture.install(&path, None).unwrap();
+        assert_eq!(&*fixture.terminated.borrow(), &[HOST]);
+        assert!(fixture.host_requests.borrow().is_empty());
+        assert!(!fixture.open(31).unwrap().unwrap().exited.get());
+        assert_eq!(accepted(&path), Ok(Some(INSTALLER)));
     }
 }
 
@@ -503,6 +575,45 @@ fn old_intent_authentication_failure_does_not_inherit_the_gate_and_manual_retry_
 }
 
 #[test]
+fn opening_after_reinstall_consumes_only_a_released_previous_runtime() {
+    let fixture = Fixture::new();
+    let prior = fixture.attempt_dir("old-release");
+    let marker = fixture.running.join(install::PREVIOUS);
+    fs::write(&marker, prior.to_str().unwrap()).unwrap();
+    let rollback = fixture.attempt_dir(".jchtools-install-rollback");
+    fs::write(rollback.join("unfinished"), "previous").unwrap();
+    assert!(require_install_ready_with(&fixture).unwrap_err().contains("未完成"));
+    assert!(marker.exists());
+    fs::remove_file(rollback.join("unfinished")).unwrap();
+    fixture.process(HOST, prior.join(BACKGROUND_EXE), true);
+    assert!(require_install_ready_with(&fixture).unwrap_err().contains("第二个后台"));
+    fixture.open(HOST).unwrap().unwrap().exited.set(true);
+    require_install_ready_with(&fixture).unwrap();
+    assert!(!marker.exists());
+    assert!(fixture.terminated.borrow().is_empty());
+}
+
+#[test]
+fn old_engine_pid_parent_reuse_and_invalid_install_controller_do_not_grant_termination() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("maintenance-21-014");
+    fixture.add_process(91, fixture.running.join("xberg/xberg.exe"), "isolated-session", HOST);
+    fixture.process(HOST, fixture.running.join(BACKGROUND_EXE), true);
+    fixture.allow_termination.set(true);
+    fixture.release_when_ready(&path, true);
+    fixture.install(&path, None).unwrap();
+    assert_eq!(&*fixture.terminated.borrow(), &[HOST]);
+    assert!(!fixture.open(91).unwrap().unwrap().exited.get());
+    let next = fixture.attempt_dir("maintenance-21-015");
+    fixture.process(KEEPER, fixture.running.join("untrusted.exe"), true);
+    let args = [fixture.running.as_os_str().to_owned(), fixture.running.as_os_str().to_owned(),
+        "-".into(), INSTALLER.to_string().into(), next.as_os_str().to_owned(), "install".into()];
+    let error = run_installer_helper_with(&fixture, args.into_iter(), || unreachable!()).unwrap_err();
+    assert!(error.contains("维护工具的归属"));
+    assert_eq!(accepted(&next), Ok(None));
+}
+
+#[test]
 fn switched_background_cannot_start_until_the_inherited_previous_runtime_releases() {
     let fixture = Fixture::new();
     let previous = fixture.attempt_dir("old-root");
@@ -525,6 +636,23 @@ fn switched_background_cannot_start_until_the_inherited_previous_runtime_release
     fs::write(next.join(marker), removed.to_str().unwrap()).unwrap();
     install::require_previous_exited(&fixture, &next).unwrap();
     assert!(!next.join(marker).exists());
+}
+
+#[test]
+fn interrupted_legacy_authorization_cannot_replay_work_or_accept_a_substituted_parent() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("handoff-first");
+    let _attempt = fixture.old_update(&path).unwrap();
+    let host = HostStop::verify_with(&fixture, &path).unwrap();
+    let result = host.stop_with(&fixture, || Err("无法保存恢复计划".into()), || panic!("不得开始停机"));
+    assert!(result.err().unwrap().contains("无法保存恢复计划"));
+    assert!(!path.join(PLAN).exists());
+    assert!(!path.join("host-committed").exists());
+    save(&path, "launcher.json", &LAUNCHER).unwrap();
+    fixture.process(LAUNCHER, fixture.running.join("untrusted.exe"), true);
+    assert!(fixture.install(&path, Some(DESKTOP)).unwrap_err().contains("不属于已验证"));
+    assert!(!path.join(ACCEPTED).exists());
+    assert!(fixture.terminated.borrow().is_empty());
 }
 
 #[test]

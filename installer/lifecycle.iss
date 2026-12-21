@@ -126,9 +126,12 @@ begin
     ResolveInstall(InstallRoot, False);
     PriorVerified := ExistingInstall;
   except
-    Log('不改写来源不明的旧目录：' + GetExceptionMessage);
-    IsolatedInstall := True;
+    Log('旧版登记不可用，按实际程序目录核实归属：' + GetExceptionMessage);
     ActiveDir := InstallRoot;
+    if (OldRuntime <> '') and NumberedDir(OldRuntime) and LegacyProgramPair(OldRuntime) then
+      ActiveDir := OldRuntime;
+    PriorVerified := LegacyProgramPair(ActiveDir);
+    IsolatedInstall := not PriorVerified;
     OldUninstaller := '';
     ExistingInstall := True;
 #ifdef ReviewRemediationRoot

@@ -98,11 +98,20 @@ pub(crate) fn installed_directory() -> Result<Option<PathBuf>, String> {
 
 #[cfg(windows)]
 fn read_installation(query: crate::RegistryQuery) -> Result<Option<PathBuf>, String> {
+    installation_value(query, r"Software\JchTools", "InstallDir")
+}
+
+#[cfg(windows)]
+pub(crate) fn installation_value(
+    query: crate::RegistryQuery, key: &str, name: &str,
+) -> Result<Option<PathBuf>, String> {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
     };
-    let key: Vec<u16> = "Software\\JchTools".encode_utf16().chain(Some(0)).collect();
-    let value: Vec<u16> = "InstallDir".encode_utf16().chain(Some(0)).collect();
+    let _span = tracing::info_span!("install_location", request_id = %crate::logging::new_operation_id(),
+        attempt = 1, root = "HKEY_CURRENT_USER", subkey = key, value_name = name, view = "64", value_type = "REG_SZ").entered();
+    let key: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+    let value: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let flags = RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY;
     installed_directory_with(|buffer, bytes| {
         // SAFETY: 键名和值名均以 NUL 结尾；buffer 为空或至少有 bytes 字节容量。
@@ -127,17 +136,7 @@ fn installed_directory_with(
     use windows_sys::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
     };
-    let _scope = tracing::info_span!("install_location", request_id = %crate::logging::new_operation_id(), attempt = 1).entered();
-    tracing::debug!(
-        component = "xberg_settings",
-        event = "settings_registry_read_started",
-        root = "HKEY_CURRENT_USER",
-        subkey = "Software\\JchTools",
-        value_name = "InstallDir",
-        view = "64",
-        value_type = "REG_SZ",
-        "读取安装目录注册表"
-    );
+    tracing::debug!(event = "settings_registry_read_started", "读取安装目录注册表");
     let mut bytes = 0;
     let status = query(None, &mut bytes);
     tracing::debug!(

@@ -60,9 +60,6 @@ trait MaintenanceSystem {
     fn processes(&self, visit: impl FnMut(u32, &std::ffi::OsStr) -> Result<(), String>) -> Result<(), String>;
     fn registered_install_root(&self) -> Result<Option<PathBuf>, String>;
     fn birth(&self, process: &Self::Process) -> Result<u64, String>;
-    type StopRequest;
-    fn request_install_stop(&self, running: &Path, pid: u32, original: &Self::Process, path: &Path)
-        -> Result<Self::StopRequest, String>;
     fn cli_image(&self) -> Result<PathBuf, String>;
     fn now(&self) -> std::time::Instant;
     fn wait(&self, duration: Duration);
@@ -118,11 +115,6 @@ impl MaintenanceSystem for Windows {
     }
     fn birth(&self, process: &OwnedHandle) -> Result<u64, String> {
         install::birth(process)
-    }
-    type StopRequest = File;
-    fn request_install_stop(&self, running: &Path, pid: u32, original: &OwnedHandle, path: &Path)
-        -> Result<File, String> {
-        ControlEndpoint::request_install_stop(running, pid, || Ok(!exited(original, Duration::ZERO)?), path)
     }
     fn processes(&self, mut visit: impl FnMut(u32, &std::ffi::OsStr) -> Result<(), String>) -> Result<(), String> {
         coordinator::process_entries(|entry, name| visit(entry.th32ProcessID, name))
@@ -337,9 +329,13 @@ fn check_identity(intent: &Intent, running: &Path, session: &str) -> Result<(), 
 }
 
 pub fn require_install_ready() -> Result<(), String> {
-    let running = crate::app_paths::application_directory()?;
-    require_ready_at(gate_root(&running)?)?;
-    install::require_previous_exited(&Windows, &running)
+    require_install_ready_with(&Windows)
+}
+
+fn require_install_ready_with(system: &impl MaintenanceSystem) -> Result<(), String> {
+    let running = system.directory()?;
+    require_ready_at(gate_root_with(&running, || system.registered_directory())?)?;
+    install::require_previous_exited(system, &running)
 }
 
 fn require_ready_at(root: &Path) -> Result<(), String> {
@@ -520,7 +516,7 @@ fn installer_helper(
     };
     active()?;
     if install {
-        if let Err(reason) = install::stop(system, &root, &running, path, &active) {
+        if let Err(reason) = install::stop(system, &root, &running, &active) {
             active()?;
             tracing::warn!(event = "maintenance_install_switch_required", reason = %crate::logging::safe_error(&reason));
             mark(path, "isolated", reason.as_bytes())?;
@@ -845,8 +841,8 @@ mod tests {
         assert!(require_ready_at(gate_root_with(&running, || Ok(None)).unwrap()).is_ok());
         assert!(require_ready_at(gate_root_with(&running, || Ok(Some(running.clone()))).unwrap()).is_err());
         fs::write(running.join("update-installed"), "").unwrap();
-        assert!(require_ready_at(crate::app_paths::install_root(&running)).is_err());
+        assert!(require_ready_at(gate_root(&running).unwrap()).is_err());
         fs::remove_file(rollback.join("unfinished")).unwrap();
-        assert!(require_ready_at(crate::app_paths::install_root(&running)).is_ok());
+        assert!(require_ready_at(gate_root(&running).unwrap()).is_ok());
     }
 }

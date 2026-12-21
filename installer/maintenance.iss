@@ -161,6 +161,15 @@ begin
   else if CompareText(ExtractFileExt(Command), '.exe') = 0 then Result := Command;
 end;
 
+function LegacyProgramPair(const Directory: String): Boolean;
+var Prefix: String;
+begin
+  Prefix := AddBackslash(Directory);
+  Result := ((PayloadAttributes(Prefix + DesktopExe) and $410) = 0) and
+    (((PayloadAttributes(Prefix + LegacyHost) and $410) = 0) or
+     ((PayloadAttributes(Prefix + BackgroundHost) and $410) = 0));
+end;
+
 procedure ResolveInstall(const Target: String; Uninstalling: Boolean);
 var
   RootRecord, ActiveRecord, UninstallerName, UninstallerId: String;
@@ -190,6 +199,11 @@ begin
       for I := 1 to Length(UninstallerId) do
         if Pos(UninstallerId[I], '0123456789') = 0 then RaiseException('原卸载程序位置不符合登记。');
     end;
+  end;
+  if not Uninstalling and (ActiveRecord = '') and LegacyProgramPair(InstallRoot) then
+  begin
+    ExistingInstall := True;
+    ActiveRecord := InstallRoot;
   end;
   if ExistingInstall and (RootRecord = '') and (ActiveRecord = '') then
     RaiseException('原安装位置登记不完整，无法确认维护归属。');

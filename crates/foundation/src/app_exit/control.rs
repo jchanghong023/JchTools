@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE},
     Storage::FileSystem::SECURITY_IDENTIFICATION,
-    System::Pipes::{GetNamedPipeServerProcessId, SetNamedPipeHandleState, PIPE_NOWAIT},
+    System::Pipes::GetNamedPipeServerProcessId,
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
@@ -129,28 +129,6 @@ impl ControlEndpoint {
                 super::maintenance::background_at(pid, running)
             })
         })
-    }
-
-    /// 安装停止不等待回执，也不允许已失去响应的管道拖住整轮退出。
-    pub(super) fn request_install_stop(
-        running: &std::path::Path,
-        pid: u32,
-        alive: impl FnOnce() -> Result<bool, String>,
-        path: &std::path::Path,
-    ) -> Result<File, String> {
-        let request = path.to_str().ok_or("维护目录不能以 UTF-8 表示")?;
-        let mut pipe = open_control(&Self::Background.pipe_name(&super::key_at(running)?))
-            .map_err(message)?;
-        maintenance_verifier(server_pid(&pipe).map_err(message)?, pid, |_| {
-            if alive()? { Ok(()) } else { Err("后台代次已经改变；未提交安装停止".into()) }
-        })?;
-        // SAFETY: 已连接的管道在写入期间保持打开；设为非等待模式后只写一个短帧。
-        if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &PIPE_NOWAIT, std::ptr::null(), std::ptr::null()) } == 0 {
-            return Err(message(io::Error::last_os_error()));
-        }
-        write_frame(&mut pipe, &format!("maintenance-stop:{request}"))?;
-        // 等待原进程终态期间保留连接，让兼容后台能读完请求。
-        Ok(pipe)
     }
 
     fn request_at(
