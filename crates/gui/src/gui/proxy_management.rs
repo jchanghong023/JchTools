@@ -208,6 +208,16 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         if !row.bad || (name == "no_proxy" && expected[i].is_none()) {
             continue;
         }
+        if name == "no_proxy" {
+            if expected[i].as_deref() == Some("") {
+                expected[i] = None;
+            } else if actual.is_some() {
+                plan.notes.insert(
+                    0,
+                    "确认同步后将覆盖 NO_PROXY，不保留旧列表中的额外例外。".into(),
+                );
+            }
+        }
         let desired = expected[i].as_deref();
         if desired.is_none() && machine.is_some() {
             plan.notes
@@ -1126,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_bypass_preview_preserves_machine_rules_and_skips_only_unsupported_entries() {
+    fn mixed_bypass_preview_overrides_machine_rules_without_modifying_them() {
         let entries = "*.corp.example;127.0.0.1;<local>;host.example;192.0.2.1:443;192.168.*";
         let source = MemorySource::new(SystemProxy::from_registry_values(
             1,
@@ -1141,14 +1151,8 @@ mod tests {
         assert_eq!(ui.get_proxy_system_bypass().as_str(), entries);
         ui.invoke_proxy_sync_open();
         let preview = ui.get_proxy_sync_confirm_text();
-        let expected = ".existing.example,.corp.example,127.0.0.1,192.168.0.0/16,10.242.201.214";
-        for text in [
-            expected,
-            "<local>",
-            "host.example",
-            "192.0.2.1:443",
-            "所有端口",
-        ] {
+        let expected = ".corp.example,127.0.0.1,192.168.0.0/16";
+        for text in [expected, "<local>", "host.example", "192.0.2.1:443", "覆盖"] {
             assert!(preview.contains(text), "{preview}");
         }
         ui.invoke_proxy_sync_cancel();
@@ -1168,19 +1172,68 @@ mod tests {
     }
 
     #[test]
-    fn invalid_cli_list_blocks_only_unsafe_partial_merge() {
+    fn legacy_windows_tokens_and_custom_hosts_are_replaced_from_system_only() {
+        let proxy = SystemProxy::from_registry_values(
+            1,
+            Some("proxy:8080"),
+            Some(concat!(
+                "*-dev.cloud.example;*.corp.example;*.chip.*;*paper.example;",
+                "10.*;100.10*;100.11*;100.120.*;100.7*;127.0.0.1;127.0.0.1*;",
+                "172.16.*;7.*;test.*.console.example;his.example;wo-dr*.example;",
+                "10.242.201.214;<local>"
+            )),
+        );
+        let source = MemorySource::new(proxy);
+        let original = concat!(
+            "*-dev.cloud.example,*.CORP.example,*.chip.*,*paper.example,",
+            "10.*,100.10*,100.11*,100.120.*,100.7*,127.0.0.1,127.0.0.1*,",
+            "172.16.*,7.*,test.*.console.example,his.example,wo-dr*.example,",
+            "custom.example,localhost,::1,10.242.201.214"
+        );
+        source.environment.borrow_mut().user = [
+            Some("http://proxy:8080".into()),
+            Some("http://proxy:8080".into()),
+            None,
+            Some(original.into()),
+        ];
+        let snapshot = build_snapshot(&source, None);
+        assert_eq!(snapshot.env_rows[3].status, "格式错误");
+        assert!(snapshot.process_note.contains("覆盖"));
+        assert!(!snapshot.process_note.contains("无法确认"));
+        let preview = sync_confirm_text(&snapshot.env_plan);
+        assert!(preview.contains(original));
+        assert!(preview.contains("100.10*"));
+        source.environment.borrow_mut().user[3] = Some("changed.example".into());
+        assert!(apply_env_plan(&source, &snapshot.env_plan)
+            .unwrap_err()
+            .contains("重新确认"));
+        assert_eq!(
+            source.environment.borrow().user[3].as_deref(),
+            Some("changed.example")
+        );
+        source.environment.borrow_mut().user[3] = Some(original.into());
+        apply_env_plan(&source, &snapshot.env_plan).unwrap();
+        let refreshed = build_snapshot(&source, None);
+        let value = &refreshed.env_rows[3].value;
+        assert_eq!(value, ".corp.example,7.0.0.0/8,10.0.0.0/8,10.242.201.214,100.120.0.0/16,127.0.0.1,172.16.0.0/16");
+        assert_eq!(refreshed.env_rows[3].status, "无法等价表示");
+        assert!(refreshed.env_plan.changes.is_empty());
+    }
+
+    #[test]
+    fn no_representable_windows_entries_clear_the_old_user_list() {
         let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("<local>"));
         let input = env([None, None, None, Some("*.example;localhost")], [None; 4]);
         let (rows, plan) = plan_env(&proxy, input);
         assert_eq!(rows[3].status, "格式错误");
-        assert!(sync_confirm_text(&plan).contains("无法确认"));
+        assert!(sync_confirm_text(&plan).contains("*.example;localhost → 清除"));
         let mut writes = Vec::new();
-        apply_env_plan_with(&plan, &proxy, input, |name, _| {
-            writes.push(name.to_owned());
+        apply_env_plan_with(&plan, &proxy, input, |name, value| {
+            writes.push((name.to_owned(), value.map(str::to_owned)));
             Ok(())
         })
         .unwrap();
-        assert_eq!(writes, ["http_proxy", "https_proxy"]);
+        assert_eq!(writes.last(), Some(&("no_proxy".to_owned(), None)));
     }
 
     #[test]
@@ -1202,7 +1255,7 @@ mod tests {
         assert!(!rows[1].bad);
         assert_eq!(rows[3].source, "系统级");
         let text = sync_confirm_text(&plan);
-        assert!(text.contains("example.invalid → example.invalid,10.242.201.214"));
+        assert!(text.contains("example.invalid → 10.242.201.214"));
         assert!(text.contains("all_proxy：用户级 localhost:9090 → 清除"));
         let mut writes = Vec::new();
         apply_env_plan_with(&plan, &proxy, persisted, |name, value| {
@@ -1218,10 +1271,7 @@ mod tests {
                     Some("http://shared:8080".to_owned())
                 ),
                 ("all_proxy".to_owned(), None),
-                (
-                    "no_proxy".to_owned(),
-                    Some("example.invalid,10.242.201.214".to_owned())
-                ),
+                ("no_proxy".to_owned(), Some("10.242.201.214".to_owned())),
             ]
         );
     }
@@ -1731,7 +1781,7 @@ mod tests {
         );
     }
 
-    // PM-02 / PM-04：不可等价转换的例外单列，不阻止补入中心。
+    // PM-02 / PM-04：系统只列出无法转换的例外时，不额外扩大直连范围。
     #[test]
     fn proxy_env_sync_keeps_unrepresentable_bypass() {
         let persisted = PersistedEnv::default();
@@ -1745,8 +1795,7 @@ mod tests {
         assert_eq!(rows[0].status, "未配置");
         assert_eq!(rows[3].status, "无法等价表示");
         let names: Vec<_> = plan.changes.iter().map(|change| change.name).collect();
-        assert_eq!(names, ["http_proxy", "https_proxy", "no_proxy"]);
-        assert_eq!(plan.changes[2].new_value.as_deref(), Some("10.242.201.214"));
+        assert_eq!(names, ["http_proxy", "https_proxy"]);
         assert!(sync_confirm_text(&plan).contains("NO_PROXY"));
     }
 
