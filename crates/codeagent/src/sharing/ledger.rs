@@ -218,7 +218,7 @@ impl Ledger {
         day: i32,
         tokens: Option<Totals>,
     ) -> Result<(), String> {
-        let accepted = self.access(&self.center_failed, "记录恢复探测用量", |db| {
+        let accepted = self.center_write(attempt, "记录恢复探测用量", |db| {
             let changed = db.execute(
                 "INSERT INTO probe_usage(id, node, day, input, output, total)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
