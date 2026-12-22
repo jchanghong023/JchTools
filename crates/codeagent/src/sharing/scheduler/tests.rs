@@ -9,6 +9,8 @@ use serde_json::json;
 use super::*;
 use crate::sharing::Totals;
 
+mod recovery;
+
 const EMPLOYEE: &str = "00000001";
 const MODEL: &str = "test-model";
 const DAY: i32 = 20_261_231;
@@ -1365,7 +1367,7 @@ fn pre_send_failure_is_not_capacity_exhaustion() {
     let (summary, rows) = f.pool.rows();
     assert!(summary.contains("请求 2｜分发 1｜上游尝试 0"));
     assert_eq!(rows[0].reason, Fault::Offline.message());
-    assert_eq!(rows[0].cooldown, 30);
+    assert_eq!(rows[0].cooldown, 5);
 }
 
 #[test]

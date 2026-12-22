@@ -480,3 +480,121 @@ fn poisoned_store_reports_unavailable_instead_of_returning_empty_data() {
     assert_eq!(ledger.snapshot(JAN).err().as_deref(), Some("读取统计失败，共享用量可能不完整"));
     assert_eq!(ledger.today(JAN).unwrap_err(), "读取本机共享用量失败，共享用量可能不完整");
 }
+
+#[test]
+fn center_probe_usage_counts_only_node_tokens_without_employee_missing_or_metrics() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    ledger.register(B, "192.0.2.11", "demo001").unwrap();
+    let customer = Uuid::from_u128(1);
+    ledger.begin(customer, A, EMPLOYEE, JAN).unwrap();
+    ledger.settle(customer, A, amount(6, 4, 10)).unwrap();
+    ledger
+        .finish(
+            customer,
+            A,
+            Sample {
+                success: true,
+                cancelled: false,
+                first_ms: Some(100),
+                generation_ms: 20,
+            },
+        )
+        .unwrap();
+
+    let first = Uuid::from_u128(2);
+    let second = Uuid::from_u128(3);
+    let pending = Uuid::from_u128(4);
+    ledger.probe(first, A, JAN, None).unwrap();
+    ledger.probe(first, A, JAN, Some(amount(6, 4, 10))).unwrap();
+    // 重复探测帧和迟到补报都只结算一次。
+    ledger.probe(first, A, JAN, Some(amount(99, 99, 198))).unwrap();
+    ledger.settle(first, A, amount(99, 99, 198)).unwrap();
+    ledger.probe(second, B, JAN, Some(amount(3, 2, 5))).unwrap();
+    ledger.probe(pending, A, JAN, None).unwrap();
+    ledger.settle(pending, A, amount(1, 1, 2)).unwrap();
+    ledger.settle(pending, A, amount(99, 99, 198)).unwrap();
+    assert_eq!(
+        ledger.probe(first, B, JAN, None).unwrap_err(),
+        "用量报告不属于该节点的已知探测"
+    );
+    assert_eq!(
+        ledger.probe(second, A, JAN, Some(amount(1, 1, 2))).unwrap_err(),
+        "用量报告不属于该节点的已知探测"
+    );
+    assert_eq!(
+        ledger.settle(second, A, amount(1, 1, 2)).unwrap_err(),
+        "用量报告不属于该节点的已知尝试"
+    );
+    assert_eq!(
+        ledger.settle(Uuid::from_u128(0xdead), A, amount(1, 1, 2)).unwrap_err(),
+        "用量报告不属于该节点的已知尝试"
+    );
+
+    let snapshot = ledger.snapshot(JAN).unwrap();
+    assert!(!snapshot.incomplete);
+    for range in &snapshot.ranges {
+        assert_eq!(range.missing, 0);
+        assert_eq!(sum(&range.employees), amount(6, 4, 10));
+        assert_eq!(range.employees.len(), 1);
+        assert_eq!(range.employees[0].id, EMPLOYEE);
+        assert_eq!(range.nodes.len(), 2);
+        assert_eq!(range.nodes[0].ip, "192.0.2.10");
+        assert_eq!(range.nodes[0].tokens, amount(13, 9, 22));
+        assert_eq!(range.nodes[1].ip, "192.0.2.11");
+        assert_eq!(range.nodes[1].tokens, amount(3, 2, 5));
+        assert_eq!(sum(&range.nodes), amount(16, 11, 27));
+    }
+    let metrics = ledger.metrics(JAN).unwrap();
+    let a = &metrics[&A][0];
+    assert_eq!(
+        (&*a.success, &*a.first, &*a.speed),
+        ("100.0%", "100 ms", "200.0 Token/s")
+    );
+    let b = &metrics[&B][0];
+    assert_eq!(
+        (&*b.success, &*b.first, &*b.speed),
+        ("—", "—", "—")
+    );
+    // 探测不参与本机每日限额；节点执行路径仍通过 local 记录实际用量。
+    assert_eq!(ledger.today(JAN).unwrap(), (0, false));
+
+    drop(ledger);
+    let ledger = Ledger::open(root.path()).unwrap();
+    let recovered = ledger.snapshot(JAN).unwrap();
+    assert!(!recovered.incomplete);
+    assert_eq!(sum(&recovered.ranges[2].employees), amount(6, 4, 10));
+    assert_eq!(recovered.ranges[2].nodes[0].tokens, amount(13, 9, 22));
+    assert_eq!(recovered.ranges[2].nodes[1].tokens, amount(3, 2, 5));
+    let a = &ledger.metrics(JAN).unwrap()[&A][0];
+    assert_eq!(
+        (&*a.success, &*a.first, &*a.speed),
+        ("100.0%", "100 ms", "200.0 Token/s")
+    );
+}
+
+#[test]
+fn existing_usage_database_gains_probe_usage_on_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    let customer = Uuid::from_u128(1);
+    ledger.begin(customer, A, EMPLOYEE, JAN).unwrap();
+    ledger.settle(customer, A, amount(2, 3, 5)).unwrap();
+    drop(ledger);
+
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute("DROP TABLE probe_usage", []).unwrap();
+    drop(db);
+
+    let ledger = Ledger::open(root.path()).unwrap();
+    let probe = Uuid::from_u128(2);
+    ledger
+        .probe(probe, A, JAN, Some(amount(4, 1, 5)))
+        .unwrap();
+    let snapshot = ledger.snapshot(JAN).unwrap();
+    let range = &snapshot.ranges[0];
+    assert_eq!(sum(&range.employees), amount(2, 3, 5));
+    assert_eq!(range.nodes[0].tokens, amount(6, 4, 10));
+}

@@ -42,7 +42,14 @@ fn listen_with<S: ConnStream + Send + 'static>(
     set_nodelay: impl Fn(&S),
 ) {
     let mut workers = Vec::new();
+    let mut probes = Vec::new();
+    let mut next_recovery = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        if Instant::now() >= next_recovery {
+            probes.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
+            probes.extend(rt.pool.recover_due(stop));
+            next_recovery = Instant::now() + Duration::from_millis(200);
+        }
         workers.retain(|(thread, _): &(thread::JoinHandle<()>, S)| !thread.is_finished());
         match accept() {
             Ok((socket, addr)) => {
@@ -76,6 +83,9 @@ fn listen_with<S: ConnStream + Send + 'static>(
     }
     drop(accept);
     stop.store(true, Ordering::Release);
+    for probe in probes {
+        let _ = probe.join();
+    }
     let end = Instant::now() + Duration::from_secs(1);
     while workers.iter().any(|(h, _)| !h.is_finished()) && Instant::now() < end {
         thread::sleep(Duration::from_millis(10));

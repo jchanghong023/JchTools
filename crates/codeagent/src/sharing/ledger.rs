@@ -174,8 +174,30 @@ impl Ledger {
             if changed != 0 {
                 return Ok(true);
             }
-            Ok(db.query_row(
+            if db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM attempts WHERE id = ?1 AND node = ?2)",
+                params![bytes(&attempt), bytes(&id)],
+                |row| row.get(0),
+            )? {
+                return Ok(true);
+            }
+            // 节点离线后补报的探测用量只补结算到原探测，重复帧不累加。
+            let changed = db.execute(
+                "UPDATE probe_usage SET input = ?3, output = ?4, total = ?5
+                 WHERE id = ?1 AND node = ?2 AND total IS NULL",
+                params![
+                    bytes(&attempt),
+                    bytes(&id),
+                    tokens.input,
+                    tokens.output,
+                    tokens.total
+                ],
+            )?;
+            if changed != 0 {
+                return Ok(true);
+            }
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM probe_usage WHERE id = ?1 AND node = ?2)",
                 params![bytes(&attempt), bytes(&id)],
                 |row| row.get(0),
             )?)
@@ -184,6 +206,42 @@ impl Ledger {
             Ok(())
         } else {
             Err("用量报告不属于该节点的已知尝试".to_owned())
+        }
+    }
+
+    /// 中心恢复探测的用量只保留节点实际消耗，不计工号、客户调用、缺失或性能样本。
+    pub(super) fn probe(
+        &self,
+        attempt: Uuid,
+        id: Uuid,
+        day: i32,
+        tokens: Option<Totals>,
+    ) -> Result<(), String> {
+        let accepted = self.access(&self.center_failed, "记录恢复探测用量", |db| {
+            let changed = db.execute(
+                "INSERT INTO probe_usage(id, node, day, input, output, total)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET input = excluded.input,
+                    output = excluded.output, total = excluded.total
+                 WHERE node = excluded.node AND total IS NULL AND excluded.total IS NOT NULL",
+                params![
+                    bytes(&attempt), bytes(&id), day,
+                    tokens.map(|t| t.input), tokens.map(|t| t.output), tokens.map(|t| t.total)
+                ],
+            )?;
+            if changed != 0 {
+                return Ok(true);
+            }
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM probe_usage WHERE id = ?1 AND node = ?2)",
+                params![bytes(&attempt), bytes(&id)],
+                |row| row.get(0),
+            )?)
+        })?;
+        if accepted {
+            Ok(())
+        } else {
+            Err("用量报告不属于该节点的已知探测".to_owned())
         }
     }
 
@@ -366,8 +424,11 @@ fn read_range(db: &Connection, (from, to): (i32, i32), labels: &[NodeLabel]) -> 
     }
     sort_usage(&mut employees);
     let mut stmt = db.prepare(
-        "SELECT node, SUM(input), SUM(output), SUM(total) FROM node_stats
-         WHERE day BETWEEN ?1 AND ?2 AND total IS NOT NULL GROUP BY node ORDER BY node",
+        "SELECT node, SUM(input), SUM(output), SUM(total) FROM (
+             SELECT node, day, input, output, total FROM node_stats
+             UNION ALL
+             SELECT node, day, input, output, total FROM probe_usage
+         ) WHERE day BETWEEN ?1 AND ?2 AND total IS NOT NULL GROUP BY node ORDER BY node",
     )?;
     let mut rows = stmt.query(params![from, to])?;
     let mut summed = rows.next()?.map(node_totals).transpose()?;
