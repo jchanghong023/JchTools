@@ -1,5 +1,6 @@
 //! 界面事件泵的解压任务事件：ExtractCount 清点门禁与文案（X-02）、ExtractDone 一段式收尾与失败列表刷新（X-06/U-10）（自 ui_pump_events.rs 拆分）。
 use super::{extract_confirm_text, ui_pump::PumpView, PageKey, PathBuf, Summary, UiPump};
+use jchtools_file_core::control::ArchiveCount;
 
 impl UiPump {
     /// Event::ExtractCount 的处理：确认框仍开着（kind=1）且事件仍是当前代际才更新
@@ -8,34 +9,36 @@ impl UiPump {
         &self,
         ui: &impl PumpView,
         generation: u64,
-        count: Result<u64, String>,
+        count: Result<ArchiveCount, String>,
     ) {
         let current = self.state.borrow().extract_generation;
         // 确认框仍开着（kind=1）且事件仍是当前代际才更新文案；用户已确认/返回、
         // 或已改目录重新发起清点时，过期事件整体丢弃，不打扰运行中状态（X-02）。
         if ui.get_confirm_kind() == 1 && ui.get_active_page() == PageKey::Extract && generation == current {
             match count {
-                Ok(0) => {
-                    // X-02：发现数为零时提示无可处理包，不启动空解压任务——
-                    // 清点门禁保持（确认按钮保持禁用），用户点「返回检查」
-                    // 重新选择目录或调整规则。
-                    ui.set_confirm_text(
-                        "未发现可处理的压缩包（按当前扫描范围，已排除「解压失败」目录），本次不会解压任何文件；不启动空解压任务。点「返回检查」可重新选择目录或调整规则。"
-                            .into(),
+                Ok(ArchiveCount {
+                    archives,
+                    git_directories,
+                    quarantine_directories,
+                    excluded_directories,
+                    excluded_files,
+                }) => {
+                    let skipped = format!(
+                        "清点时跳过：Git 目录 {git_directories} 个、隔离目录 {quarantine_directories} 个；用户排除：目录 {excluded_directories} 个、文件 {excluded_files} 个。\n未清点跳过的目录内部。"
                     );
-                }
-                Ok(n) => {
-                    ui.set_confirm_text(
+                    let text = if archives == 0 {
+                        format!(
+                            "按当前范围未发现可处理的压缩包，不启动空解压任务。\n{skipped}\n\n请选择「返回检查」，重新选择目录或调整规则。"
+                        )
+                    } else {
                         extract_confirm_text(
-                            &format!(
-                                "清点到 {n} 个压缩包（按当前扫描范围，已排除「解压失败」目录）。"
-                            ),
+                            &format!("按当前范围清点到 {archives} 个压缩包。\n{skipped}"),
                             ui.get_directory().as_str(),
                         )
-                        .into(),
-                    );
-                    // 数量已知：解除清点门禁，勾选后即可确认（X-02）。
-                    ui.set_confirm_pending(false);
+                    };
+                    ui.set_confirm_text(text.into());
+                    // 仅发现可处理的包时解除门禁；零发现只能返回检查。
+                    ui.set_confirm_pending(archives == 0);
                 }
                 Err(error) => {
                     // 清点失败：关闭确认框只留红条——占位文案下继续允许确认

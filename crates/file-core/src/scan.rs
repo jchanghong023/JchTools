@@ -7,6 +7,7 @@ mod walk;
 pub use run::scan;
 pub use scope::{
     ensure_git_boundary_checked, program_self_directory_hint, special_prefixes, ScopeFilter,
+    ScopePrune,
 };
 pub use walk::io_pool;
 

@@ -53,6 +53,13 @@ window!(
     "apps/background/ui/result.slint",
     PROGRESS_INPUTS
 );
+#[cfg(feature = "live-background")]
+window!(
+    UpdatePromptWindow,
+    UpdatePromptSpec,
+    "apps/background/ui/result.slint",
+    UPDATE_PROMPT_INPUTS
+);
 
 #[cfg(feature = "live-background")]
 pub struct SnapTheme<'a, T: LiveSpec>(&'a LiveWindow<T>);

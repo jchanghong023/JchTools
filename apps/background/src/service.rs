@@ -4,6 +4,7 @@
 mod autostart;
 mod clipboard;
 mod inference;
+mod power;
 mod protocol;
 mod runtime;
 mod settings;
@@ -11,6 +12,7 @@ mod settings_flow;
 mod tasks;
 mod tray;
 mod update;
+mod update_prompt;
 mod windows_ui;
 
 use std::path::PathBuf;
@@ -614,7 +616,8 @@ impl ResidentHost for NativeResident {
             move || service_timer_tick(&events, &service, &span),
         );
         // 无可见窗时仍继续驻留：只由托盘「退出」显式退出。
-        slint::run_event_loop_until_quit().map_err(|_| "截图服务窗口事件循环失败".to_string())
+        power::while_resident(slint::run_event_loop_until_quit)
+            .map_err(|_| "截图服务窗口事件循环失败".to_string())
     }
 }
 

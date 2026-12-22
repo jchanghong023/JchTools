@@ -683,7 +683,7 @@ fn startup_waits_for_live_pid_and_reports_start_failure_or_timeout() {
                 || budget.set(0),
             ),
         ).unwrap_err(),
-        "CodeAgent 后台尚未就绪，请重新打开页面"
+        "CodeAgent 后台尚未就绪，请稍后重试"
     );
 }
 
@@ -699,13 +699,13 @@ fn manual_request_distinguishes_duplicates_stop_and_timeout() {
     );
     assert_eq!(
         wait_for_sync(client, || Ok(false), || true, || panic!("service stopped")).unwrap_err(),
-        "CodeAgent 后台已停止，未完成凭据同步"
+        "CodeAgent 后台已停止，未确认凭据同步结果"
     );
     let client = create_sync_request(&request).unwrap();
     let budget = Cell::new(1);
     assert_eq!(
         wait_for_sync(client, || Ok(true), || budget.get() != 0, || budget.set(0)).unwrap_err(),
-        "等待 CodeAgent 凭据同步结果超时"
+        "等待 CodeAgent 凭据同步结果超时，结果未确认"
     );
 }
 
@@ -726,7 +726,7 @@ fn manual_client_can_retry_a_timed_out_check_while_background_recovers() {
     );
     assert_eq!(
         wait_for_sync(client, || Ok(true), || false, || panic!("deadline")).unwrap_err(),
-        "等待 CodeAgent 凭据同步结果超时"
+        "等待 CodeAgent 凭据同步结果超时，结果未确认"
     );
 
     let client = create_sync_request(&request).unwrap();
@@ -737,6 +737,33 @@ fn manual_client_can_retry_a_timed_out_check_while_background_recovers() {
     );
     wait_for_sync(client, || Ok(true), || true, || panic!("second attempt already published")).unwrap();
     assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("second attempt"));
+}
+
+#[test]
+fn manual_receipt_reports_its_own_failure_even_after_a_new_periodic_check() {
+    let root = tempfile::tempdir().unwrap();
+    let request = sync_request_path(root.path(), 42);
+    let db = memory_db();
+    let publish = |state: &Status| publish_to(&db, state);
+    let mut service = ServicePoll::new(Some(&db), 42, publish);
+    let intake = Intake::default();
+    let client = create_sync_request(&request).unwrap();
+
+    service.tick(
+        &intake, &request, Ok((1, true)),
+        || (CheckResult::DecryptFailed, "manual check".into(), Instant::now() - Duration::from_secs(1)),
+        |_| Err("SQLite write failed".into()),
+    );
+    service.tick(
+        &intake, &request, Ok((1, true)),
+        || (CheckResult::Updated, "periodic check".into(), Instant::now()),
+        publish,
+    );
+    assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("periodic check"));
+    assert_eq!(
+        wait_for_sync(client, || Ok(true), || true, || panic!("expected this request's receipt")).unwrap_err(),
+        CheckResult::DecryptFailed.text()
+    );
 }
 
 #[test]
@@ -808,7 +835,7 @@ fn manual_client_can_retry_after_background_stops_before_publishing() {
             drop(lock.take().unwrap());
         },
     );
-    assert_eq!(result.unwrap_err(), "CodeAgent 后台已停止，未完成凭据同步");
+    assert_eq!(result.unwrap_err(), "CodeAgent 后台已停止，未确认凭据同步结果");
     assert!(!request.exists());
 
     let request = sync_request_path(root, 43);
@@ -871,7 +898,7 @@ fn a_slow_admitted_check_does_not_hold_a_timed_out_request_slot() {
     service.tick(&intake, &request, read_schedule(&db), || {
         assert_eq!(
             wait_for_sync(client, || Ok(true), || false, || panic!("deadline")).unwrap_err(),
-            "等待 CodeAgent 凭据同步结果超时"
+            "等待 CodeAgent 凭据同步结果超时，结果未确认"
         );
         next_client.set(Some(create_sync_request(&request).unwrap()));
         (CheckResult::ReadFailed, "expired request".into(), Instant::now())
@@ -947,7 +974,10 @@ fn manual_check_retries_publication_without_rechecking_and_honors_exit_pause() {
             publish(state)
         },
     );
-    wait_for_sync(client, || Ok(true), || true, || panic!("result already published")).unwrap();
+    assert_eq!(
+        wait_for_sync(client, || Ok(true), || true, || panic!("result already published")).unwrap_err(),
+        CheckResult::DecryptFailed.text()
+    );
     assert!(!request.exists());
     let recorded = read_record(&connection).unwrap();
     assert_eq!(recorded.result, CheckResult::DecryptFailed);
@@ -1026,7 +1056,7 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
         assert_eq!(polls, 3);
         assert_eq!(
             wait_for_sync(client.unwrap(), || Ok(false), || true, || panic!("background stopped")).unwrap_err(),
-            "CodeAgent 后台已停止，未完成凭据同步"
+            "CodeAgent 后台已停止，未确认凭据同步结果"
         );
         assert!(!request.exists());
         let status = read_record(&db).unwrap();

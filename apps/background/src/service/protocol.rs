@@ -797,6 +797,7 @@ fn handle_request(
                 event = "ocr_control_request_completed", request_id = %diagnostic_id, attempt = 1,
                 command = command_kind,
                 peer_pid,
+                hotkey_available = response["hotkey_available"].as_bool(),
                 elapsed_ms = crate::logging::elapsed_ms(started),
                 "截图控制请求完成"
             );
@@ -805,6 +806,7 @@ fn handle_request(
                 event = "ocr_control_request_completed", request_id = %diagnostic_id, attempt = 1,
                 command = command_kind,
                 peer_pid,
+                hotkey_available = response["hotkey_available"].as_bool(),
                 elapsed_ms = crate::logging::elapsed_ms(started),
                 "截图控制请求完成"
             );

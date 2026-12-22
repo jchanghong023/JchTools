@@ -271,13 +271,14 @@ pub(super) fn timestamp(milliseconds: i64) -> String {
 
 pub(super) fn log_text(log: &RunLog) -> String {
     let record = &log.record;
+    let missing_time = if record.status == "运行中" { "尚未结束" } else { "未知" };
     format!(
         "命令：{}\n工作目录：{}\n开始时间：{}\n结束时间：{}\n耗时：{}\n触发方式：{}\n状态：{}\n退出码：{}\n{}\n--- 标准输出 stdout ---\n{}\n--- 错误输出 stderr ---\n{}",
         record.command,
         record.working_directory,
         timestamp(record.started_at),
-        record.ended_at.map_or_else(|| "尚未结束".into(), timestamp),
-        record.duration_ms.map_or_else(|| "尚未结束".into(), |value| format!("{value} 毫秒")),
+        record.ended_at.map_or_else(|| missing_time.into(), timestamp),
+        record.duration_ms.map_or_else(|| missing_time.into(), |value| format!("{value} 毫秒")),
         record.trigger,
         record.status,
         record.exit_code.map_or_else(|| "不可用".into(), |value| value.to_string()),
@@ -1173,6 +1174,19 @@ mod tests {
             stdout: "截止这里".into(),
             stderr: "退出".into(),
         }
+    }
+
+    #[test]
+    fn interrupted_log_does_not_imply_the_command_is_still_running() {
+        let mut log = run_log(1);
+        log.record.status = "中断".into();
+        log.record.ended_at = None;
+        log.record.duration_ms = None;
+        log.record.exit_code = None;
+        let text = log_text(&log);
+        assert!(text.contains("结束时间：未知\n耗时：未知"));
+        assert!(text.contains("状态：中断\n退出码：不可用"));
+        assert!(!text.contains("尚未结束"));
     }
 
     #[test]

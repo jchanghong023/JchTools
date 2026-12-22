@@ -137,7 +137,7 @@ fn valid_package_is_recovered_and_reused_but_equal_length_tampering_is_rejected(
 
     fs::write(path, vec![0; PAYLOAD.len()]).unwrap();
     assert!(ready(dir.path()).unwrap_err().contains("SHA-256"));
-    assert!(verified(dir.path(), NEXT).unwrap_err().contains("SHA-256"));
+    assert!(verified(dir.path(), NEXT).unwrap_err().message.contains("SHA-256"));
     assert_eq!(check().unwrap().as_deref(), Some(NEXT));
     assert_eq!(package_requests.get(), 2);
 }
@@ -221,14 +221,14 @@ fn locked_installer_cannot_be_changed_or_replaced_before_launch() {
     assert!(fs::remove_file(&path).is_err());
     drop(guard);
     fs::hard_link(&path, dir.path().join("alias.exe")).unwrap();
-    assert!(verified(dir.path(), NEXT).unwrap_err().contains("硬链接"));
+    assert!(verified(dir.path(), NEXT).unwrap_err().message.contains("硬链接"));
 }
 
 #[test]
 fn recovery_rejects_missing_truncated_and_no_longer_new_installers() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    assert!(verified(dir, NEXT).unwrap_err().contains("没有已验证"));
+    assert!(verified(dir, NEXT).unwrap_err().message.contains("没有已验证"));
     let path = cache_fixture(dir, NEXT, PAYLOAD);
     fs::remove_file(&path).unwrap();
     assert!(ready(dir).unwrap_err().contains("找不到已下载"));
@@ -237,7 +237,7 @@ fn recovery_rejects_missing_truncated_and_no_longer_new_installers() {
 
     cache_fixture(dir, APP_VERSION, PAYLOAD);
     assert_eq!(ready(dir).unwrap(), None);
-    assert!(verified(dir, APP_VERSION).unwrap_err().contains("已失效"));
+    assert!(verified(dir, APP_VERSION).unwrap_err().message.contains("已失效"));
 }
 
 #[test]

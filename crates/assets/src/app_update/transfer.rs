@@ -258,23 +258,39 @@ pub(super) fn ready(dir: &Path) -> Result<Option<String>, String> {
     Ok(Some(manifest.version))
 }
 
-pub(super) fn verified(dir: &Path, version: &str) -> Result<(PathBuf, File), String> {
-    let (manifest, _) = cached_index(dir)?.ok_or("没有已验证的安装包，请重新检查更新")?;
-    if manifest.version != version || !manifest.is_newer(APP_VERSION)? {
-        return Err("所选更新已失效，请重新检查更新".into());
+/// 保留失败是否来自短暂共享冲突，供启动路径有限等待后重新核实。
+pub(super) fn verified(dir: &Path, version: &str) -> Result<(PathBuf, File), CacheError> {
+    let (manifest, _) = cached_index_typed(dir)?
+        .ok_or_else(|| CacheError::permanent("没有已验证的安装包，请重新检查更新"))?;
+    if manifest.version != version
+        || !manifest
+            .is_newer(APP_VERSION)
+            .map_err(|error| CacheError::permanent(error))?
+    {
+        return Err(CacheError::permanent("所选更新已失效，请重新检查更新"));
     }
-    verified_package(dir, &manifest)
+    verified_package_typed(dir, &manifest)
 }
 
 fn cached_index(dir: &Path) -> Result<Option<(Manifest, Vec<u8>)>, String> {
-    open_cache(&dir.join(READY_INDEX))?
+    cached_index_typed(dir).map_err(String::from)
+}
+
+fn cached_index_typed(dir: &Path) -> Result<Option<(Manifest, Vec<u8>)>, CacheError> {
+    Ok(open_cache(&dir.join(READY_INDEX))?
         .map(Manifest::read)
         .transpose()
+        .map_err(|error| CacheError::permanent(error))?)
 }
 
 fn verified_package(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, File), String> {
+    verified_package_typed(dir, manifest).map_err(String::from)
+}
+
+fn verified_package_typed(dir: &Path, manifest: &Manifest) -> Result<(PathBuf, File), CacheError> {
     let path = manifest.package(dir);
-    let mut file = open_cache(&path)?.ok_or("找不到已下载的安装包，请重新检查更新")?;
+    let mut file = open_cache(&path)?
+        .ok_or_else(|| CacheError::permanent("找不到已下载的安装包，请重新检查更新"))?;
     verify_package(&mut file, manifest, |_| Ok(()))?;
     Ok((path, file))
 }
@@ -283,11 +299,12 @@ fn verify_package(
     file: &mut File,
     manifest: &Manifest,
     report: impl FnMut(u64) -> Result<(), String>,
-) -> Result<(), String> {
-    if file.metadata().map_err(cache_open_error)?.len() != manifest.size {
-        return Err("缓存安装包大小与正式版清单不符".into());
+) -> Result<(), CacheError> {
+    if file.metadata().map_err(CacheError::io)?.len() != manifest.size {
+        return Err(CacheError::permanent("缓存安装包大小与正式版清单不符"));
     }
     copy_verified(file, io::sink(), manifest, report)
+        .map_err(|error| CacheError::permanent(error))
 }
 
 fn copy_verified(
@@ -342,6 +359,51 @@ fn cache_open_error(error: impl std::fmt::Display) -> String {
     format!("无法安全打开更新缓存：{error}")
 }
 
+/// 打开缓存文件的失败；短暂共享冲突可在持锁的启动路径有限重试。
+#[derive(Debug)]
+pub(super) struct CacheError {
+    pub(super) message: String,
+    pub(super) transient: bool,
+}
+
+impl CacheError {
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: false,
+        }
+    }
+
+    fn io(error: io::Error) -> Self {
+        Self {
+            message: cache_open_error(&error),
+            transient: sharing_conflict(&error),
+        }
+    }
+}
+
+impl From<CacheError> for String {
+    fn from(error: CacheError) -> Self {
+        error.message
+    }
+}
+
+/// 其他进程扫描或收尾时的短暂共享/锁冲突，可有限等待后重试。
+pub(super) fn sharing_conflict(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        let code = error.raw_os_error();
+        code == Some(ERROR_SHARING_VIOLATION.cast_signed())
+            || code == Some(ERROR_LOCK_VIOLATION.cast_signed())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 // 两个名称都是持锁的本安装缓存目录中的固定文件。
 fn publish(
     temp: PathBuf,
@@ -385,7 +447,7 @@ fn publish(
     Ok(())
 }
 
-fn open_cache(path: &Path) -> Result<Option<File>, String> {
+fn open_cache(path: &Path) -> Result<Option<File>, CacheError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -394,7 +456,8 @@ fn open_cache(path: &Path) -> Result<Option<File>, String> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
         };
-        // 直到创建安装进程返回前，禁止写入、重命名和删除。
+        // 直到创建安装进程返回前，禁止写入、重命名和删除。只读共享仍允许
+        // CreateProcess 打开已校验映像，安装器读取自身也不会被自身启动阻止。
         options
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ);
@@ -402,18 +465,18 @@ fn open_cache(path: &Path) -> Result<Option<File>, String> {
     #[cfg(not(windows))]
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err("更新缓存不是普通文件".into()),
+        Ok(_) => return Err(CacheError::permanent("更新缓存不是普通文件")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(cache_open_error(error)),
+        Err(error) => return Err(CacheError::io(error)),
     }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(cache_open_error(error)),
+        Err(error) => return Err(CacheError::io(error)),
     };
-    let metadata = file.metadata().map_err(cache_open_error)?;
+    let metadata = file.metadata().map_err(CacheError::io)?;
     if !metadata.is_file() {
-        return Err("更新缓存不是普通文件".into());
+        return Err(CacheError::permanent("更新缓存不是普通文件"));
     }
     #[cfg(windows)]
     {
@@ -422,16 +485,16 @@ fn open_cache(path: &Path) -> Result<Option<File>, String> {
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
         };
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("更新缓存不能使用重解析点".into());
+            return Err(CacheError::permanent("更新缓存不能使用重解析点"));
         }
         // SAFETY: Windows 文件信息结构可安全清零。
         let mut identity: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: 文件句柄仍有效，输出缓冲区可写。
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut identity) } == 0 {
-            return Err(cache_open_error(io::Error::last_os_error()));
+            return Err(CacheError::io(io::Error::last_os_error()));
         }
         if identity.nNumberOfLinks != 1 {
-            return Err("更新缓存不能使用硬链接".into());
+            return Err(CacheError::permanent("更新缓存不能使用硬链接"));
         }
     }
     Ok(Some(file))

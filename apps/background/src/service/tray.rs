@@ -314,7 +314,7 @@ impl Drop for CopySuccessNotice {
 struct ControlQueue {
     pending: VecDeque<Control>,
     registered_copy_hotkey: Option<(u32, u32)>,
-    registered_ocr_hotkey: bool,
+    registered_ocr_hotkey: Option<(u32, u32)>,
 }
 
 type SharedQueue = Arc<Mutex<Option<ControlQueue>>>;
@@ -455,9 +455,14 @@ fn replace_hotkey(
                     modifiers = mods,
                     key,
                     error_code,
-                    "热键注册失败，保留原热键"
+                    previous_registered = active != 0,
+                    "热键注册失败，设置未更改"
                 );
-                return Err("快捷键冲突；原快捷键保持有效".into());
+                return Err(if !copy && active == 0 {
+                    "截图识别快捷键注册失败；请尝试其他组合".into()
+                } else {
+                    "快捷键冲突；原快捷键保持有效".into()
+                });
             }
             let unregister = if active == 0 {
                 Ok(())
@@ -495,7 +500,7 @@ fn replace_hotkey(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_mut()
                 {
-                    queue.registered_ocr_hotkey = true;
+                    queue.registered_ocr_hotkey = Some((mods, key));
                 }
             }
             notify(platform, hwnd, None, &state.hotkey, NIM_MODIFY);
@@ -935,7 +940,7 @@ impl TrayHandle {
     pub(super) fn registered_hotkeys(&self) -> (bool, bool) {
         self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref().map_or((false, false), |queue| {
-                (queue.registered_ocr_hotkey, queue.registered_copy_hotkey.is_some())
+                (queue.registered_ocr_hotkey.is_some(), queue.registered_copy_hotkey.is_some())
             })
     }
 
@@ -947,8 +952,20 @@ impl TrayHandle {
         }
     }
 
-    /// 只有已保存的组合与实际注册组合一致时，才显示复制可用。
     pub(super) fn copy_available(&self, hotkey: &str) -> bool {
+        self.matches_registration(hotkey, |queue| queue.registered_copy_hotkey)
+    }
+
+    pub(super) fn ocr_available(&self, hotkey: &str) -> bool {
+        self.matches_registration(hotkey, |queue| queue.registered_ocr_hotkey)
+    }
+
+    /// 设置值与实际注册组合一致时，才确认热键已生效。
+    fn matches_registration(
+        &self,
+        hotkey: &str,
+        registered: impl FnOnce(&ControlQueue) -> Option<(u32, u32)>,
+    ) -> bool {
         let Ok(keys) = parse_hotkey(hotkey) else {
             return false;
         };
@@ -956,7 +973,7 @@ impl TrayHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(|queue| queue.registered_copy_hotkey == Some(keys))
+            .is_some_and(|queue| registered(queue) == Some(keys))
     }
     #[cfg(test)]
     pub(super) fn is_available(&self) -> bool {
@@ -1259,18 +1276,31 @@ fn initialize_tray(
             "托盘热键配置无效"
         );
     })?;
-    let hotkey_registered = platform.register(hwnd, ID_ACTIVE, modifiers, key).is_ok();
-    if !hotkey_registered {
+    tracing::info!(
+        event = "ocr_hotkey_initial_registration_started",
+        hotkey,
+        modifiers,
+        key,
+        "开始注册截图识别快捷键"
+    );
+    let registration = platform.register(hwnd, ID_ACTIVE, modifiers, key);
+    if let Err(error) = &registration {
         tracing::warn!(
             event = "ocr_hotkey_unavailable",
             stage = "initial_registration",
             error_type = "registration",
-            "截图热键不可用，后台仍运行"
+            error_code = error.raw_os_error(),
+            hotkey,
+            modifiers,
+            key,
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            "截图识别热键注册失败，后台仍运行"
         );
         let _ = sender.send(Command::HotkeyUnavailable(
-            "快捷键被占用，请在截图 OCR 页设置其他组合；后台服务仍在运行".into(),
+            "截图识别快捷键注册失败，请在截图 OCR 页设置其他组合；后台服务仍在运行".into(),
         ));
     }
+    let hotkey_registered = registration.is_ok();
     let copy_keys = parse_hotkey(&copy_hotkey)
         .ok()
         .filter(|keys| *keys != (modifiers, key));
@@ -1283,7 +1313,7 @@ fn initialize_tray(
     }
     let queue = Arc::new(Mutex::new(Some(ControlQueue {
         registered_copy_hotkey: copy_keys.filter(|_| copy_hotkey_registered),
-        registered_ocr_hotkey: hotkey_registered,
+        registered_ocr_hotkey: hotkey_registered.then_some((modifiers, key)),
         ..ControlQueue::default()
     })));
     STATE.with(|slot| {
@@ -1334,6 +1364,7 @@ fn initialize_tray(
     }
     tracing::info!(
         event = "ocr_tray_ready",
+        hotkey,
         hotkey_registered,
         elapsed_ms = crate::logging::elapsed_ms(started),
         "截图托盘就绪"

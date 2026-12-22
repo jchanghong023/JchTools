@@ -525,6 +525,7 @@ fn snap_pipe_exchange_with<P: SnapPipe>(
                     peer_pid,
                     elapsed_ms,
                     ok = response["ok"].as_bool(),
+                    hotkey_available = response["hotkey_available"].as_bool(),
                     diagnostic_id_received = response["diagnostic_id"] == operation_id,
                     "截图控制请求完成"
                 );
@@ -535,6 +536,7 @@ fn snap_pipe_exchange_with<P: SnapPipe>(
                     peer_pid,
                     elapsed_ms,
                     ok = response["ok"].as_bool(),
+                    hotkey_available = response["hotkey_available"].as_bool(),
                     diagnostic_id_received = response["diagnostic_id"] == operation_id,
                     "截图控制请求完成"
                 );

@@ -1,5 +1,6 @@
 //! 同步回调总接线：wire_sync 与任务生命周期 wire_task_lifecycle（自 gui.rs 拆分）。
 use super::task_flow::FileTaskLaunch;
+use jchtools_file_core::control::ArchiveCount;
 use jchtools_foundation::tool_catalog::tools;
 use super::ui_pump::PumpView;
 use super::{
@@ -123,7 +124,7 @@ fn begin_extract_count(
 
 fn spawn_extract_count(
     request: ExtractCountRequest,
-    count: impl FnOnce(&Path, &Config) -> Result<u64> + Send + 'static,
+    count: impl FnOnce(&Path, &Config) -> Result<ArchiveCount> + Send + 'static,
     deliver: impl FnOnce(Event) + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let ExtractCountRequest {
@@ -170,7 +171,10 @@ fn extract_count_request(
     }))
 }
 
-fn extract_count_event(generation: u64, count: impl FnOnce() -> anyhow::Result<u64>) -> Event {
+fn extract_count_event(
+    generation: u64,
+    count: impl FnOnce() -> Result<ArchiveCount>,
+) -> Event {
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(count)) {
         Ok(Ok(count)) => Ok(count),
         Ok(Err(error)) => Err(format!("{error:#}")),
@@ -1422,7 +1426,7 @@ mod tests {
             count_rx.try_recv().unwrap(),
             |input, _| {
                 assert_eq!(input, Path::new("archives"));
-                Ok(2)
+                Ok(ArchiveCount { archives: 2, ..ArchiveCount::default() })
             },
             move |event| assert!(completed.send(event).is_ok()),
         );
@@ -1450,7 +1454,7 @@ mod tests {
         pump.handle_extract_count(&ui, counted, count);
         assert!(ui.get_confirm_pending());
         assert!(ui.get_confirm_text().as_str().contains("正在清点"));
-        pump.handle_extract_count(&ui, current, Ok(0));
+        pump.handle_extract_count(&ui, current, Ok(ArchiveCount::default()));
         assert!(ui.get_confirm_pending());
         assert!(ui.get_confirm_text().as_str().contains("未发现可处理"));
         pump.handle_extract_count(&ui, current, Err("无法读取压缩包目录".into()));
@@ -1999,9 +2003,11 @@ mod tests {
             .unwrap();
         assert_eq!(latest.directory, Path::new("new"));
         assert!(first.generation < latest.generation);
-        assert!(
-            matches!(extract_count_event(latest.generation, || Ok(0)), Event::ExtractCount(gen, Ok(0)) if gen == state.extract_generation)
-        );
+        assert!(matches!(
+            extract_count_event(latest.generation, || Ok(ArchiveCount::default())),
+            Event::ExtractCount(gen, Ok(ArchiveCount { archives: 0, .. }))
+                if gen == state.extract_generation
+        ));
         assert!(matches!(
             extract_count_event(first.generation, || Err(anyhow::anyhow!("无权读取目录"))),
             Event::ExtractCount(gen, Err(error)) if gen != state.extract_generation && error.contains("无权读取")

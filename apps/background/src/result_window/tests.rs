@@ -4,11 +4,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::{
-    fontique, normalize_shift_key, register_fonts_with, result_window_geometry, scaled_extent,
-    theme_is_dark, zorder_stages, ResultWindowError, EMBEDDED_FONT,
+    fontique, normalize_shift_key, present_prompt_native, register_fonts_with,
+    result_window_geometry, scaled_extent, theme_is_dark, zorder_stages, ResultWindowError,
+    EMBEDDED_FONT,
 };
 use std::sync::OnceLock;
-use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+};
 
 #[test]
 fn failed_font_registration_can_be_retried_but_success_survives_model_reload() {
@@ -144,6 +147,55 @@ fn zorder_stages_raise_then_unpin_only_when_activation_denied() {
         vec![(HWND_TOPMOST, "raise"), (HWND_NOTOPMOST, "unpin")]
     );
     assert_eq!(zorder_stages(true), vec![(HWND_NOTOPMOST, "unpin")]);
+}
+
+#[test]
+fn prompt_presentation_only_raises_without_activating_or_taking_focus() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Action {
+        Show(i32),
+        Order(usize, u32),
+    }
+    let actions = std::cell::RefCell::new(Vec::new());
+    present_prompt_native(
+        std::ptr::dangling_mut(),
+        |_, command| {
+            actions.borrow_mut().push(Action::Show(command));
+            0
+        },
+        |_, order, x, y, width, height, flags| {
+            assert_eq!((x, y, width, height), (0, 0, 0, 0));
+            actions.borrow_mut().push(Action::Order(order as usize, flags));
+            1
+        },
+        || panic!("成功时不读取错误码"),
+    );
+    assert_eq!(
+        actions.borrow().as_slice(),
+        [
+            Action::Show(SW_SHOWNOACTIVATE),
+            Action::Order(HWND_TOPMOST as usize, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE),
+            Action::Order(HWND_NOTOPMOST as usize, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE),
+        ]
+    );
+
+    let ((), events) = super::test_events::capture(|| {
+        present_prompt_native(
+            std::ptr::dangling_mut(),
+            |_, command| {
+                assert_eq!(command, SW_SHOWNOACTIVATE);
+                0
+            },
+            |_, order, _, _, _, _, _| i32::from(order != HWND_TOPMOST),
+            || 5,
+        );
+    });
+    assert!(events.iter().any(|event| {
+        event.level() == tracing::Level::WARN
+            && event.field("event") == Some("update_prompt_raise_failed")
+            && event.field("stage") == Some("raise")
+            && event.field("error") == Some("5")
+    }));
 }
 
 #[test]

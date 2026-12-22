@@ -97,6 +97,16 @@ pub struct PlanSnapshot {
     /// 任务库摘要；只有失败收尾的请求读取（信息与计划页取自同一次开库）
     pub summary: Option<crate::model::Summary>,
 }
+/// X-02：按范围识别的待处理包数，以及扫描时直接遇到的排除项；不统计被剪枝的后代。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArchiveCount {
+    pub archives: u64,
+    pub git_directories: u64,
+    pub quarantine_directories: u64,
+    pub excluded_directories: u64,
+    pub excluded_files: u64,
+}
+
 #[derive(Debug)]
 pub enum Event {
     Status(String),
@@ -133,7 +143,7 @@ pub enum Event {
     /// 「开始解压」确认框的压缩包清点结果（X-02）：Err 为清点失败原因。首项是请求
     /// 代际：用户返回检查后改目录再次发起清点时，迟到的低代际事件不得刷新文案或
     /// 解除 confirm-pending 门禁（与 PlanPage/PlanLoadFailed 的 gen 同一口径）。
-    ExtractCount(u64, Result<u64, String>),
+    ExtractCount(u64, Result<ArchiveCount, String>),
     /// 「递归解压」一段式运行结束（X-02）：不生成计划、无 ready 态，界面只收尾摘要。
     ExtractDone(std::path::PathBuf, crate::model::Summary),
     /// MD 整理：输出/分片冲突需要用户确认覆盖（M-07/M-11）。文本为确认框文案；

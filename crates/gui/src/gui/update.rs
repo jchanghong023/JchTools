@@ -38,7 +38,7 @@ fn update_view(status: Status) -> UpdateView {
         Status::Current => "当前已是最新正式版。".into(),
         Status::Installing => {
             view.working = true;
-            "安装向导已打开。你可以继续使用工具箱。".into()
+            "正在处理安装请求。你可以继续使用工具箱。".into()
         }
     };
     view
@@ -650,7 +650,9 @@ mod tests {
         assert_eq!(view.message.as_str(), "更新未完成：磁盘写入失败");
         assert_eq!(view.progress, -1.0);
         assert!(update_view(Status::Checking).working);
-        assert!(update_view(Status::Installing).working);
+        let installing = update_view(Status::Installing);
+        assert!(installing.working);
+        assert!(!installing.message.as_str().contains("已打开"));
         assert!(update_view(Status::Current)
             .message
             .as_str()

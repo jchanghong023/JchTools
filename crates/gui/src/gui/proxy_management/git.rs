@@ -207,8 +207,16 @@ pub(super) fn normalized(value: &str) -> Option<String> {
 }
 
 pub(super) fn system_endpoint(proxy: &SystemProxy) -> Result<String, &'static str> {
-    let http = proxy_config::endpoint_for_scheme(proxy, "http").ok_or("系统代理未开启")?;
-    let https = proxy_config::endpoint_for_scheme(proxy, "https").ok_or("系统代理未开启")?;
+    let unavailable = if proxy.manual_proxy_enabled() {
+        super::SYSTEM_PROXY_NO_ENDPOINT
+    } else {
+        "系统代理未开启"
+    };
+    if !super::has_sync_endpoint(proxy) {
+        return Err(unavailable);
+    }
+    let http = proxy_config::endpoint_for_scheme(proxy, "http").ok_or(unavailable)?;
+    let https = proxy_config::endpoint_for_scheme(proxy, "https").ok_or(unavailable)?;
     let http_key = normalized(&http).ok_or("Windows 系统代理地址不正确")?;
     if Some(http_key.as_str()) != normalized(&https).as_deref() {
         return Err("Windows 对 HTTP 和 HTTPS 使用不同的代理；请为 Git 手动选择一个。");

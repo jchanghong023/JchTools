@@ -389,12 +389,12 @@ fn start_without_credentials_rejected() {
     set_clock(B);
     let result = store::start(sample(), "");
     assert!(
-        matches!(&result, Err(e) if e.contains("请先在设置页保存")),
+        matches!(&result, Err(crate::StartError::Operation(e)) if e.contains("请先在设置页保存")),
         "{result:?}"
     );
     let wrong = store::start(sample(), "missing");
     assert!(
-        matches!(&wrong, Err(e) if e.contains("账号已变更")),
+        matches!(&wrong, Err(crate::StartError::Operation(e)) if e.contains("账号已变更")),
         "{wrong:?}"
     );
 }
@@ -414,7 +414,7 @@ fn start_rejects_invalid_form_and_active_task() -> Result<()> {
     stored(task_with(Phase::Waiting, "alice", &epoch))?;
     let active = store::start(sample(), &epoch);
     assert!(
-        matches!(&active, Err(e) if e.contains("当前任务尚未结束")),
+        matches!(&active, Err(crate::StartError::Operation(e)) if e.contains("当前任务尚未结束")),
         "{active:?}"
     );
     assert_eq!(read_task()?.id, "job");
@@ -431,7 +431,7 @@ fn start_rejected_while_leased() -> Result<()> {
     let _lease = store::lease()?.ok_or("lease expected")?;
     let result = store::start(sample(), &epoch);
     assert!(
-        matches!(&result, Err(e) if e.contains("已有预约正在运行")),
+        matches!(&result, Err(crate::StartError::Operation(e)) if e.contains("已有预约正在运行")),
         "{result:?}"
     );
     Ok(())

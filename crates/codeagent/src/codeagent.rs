@@ -26,7 +26,17 @@ const SERVICE_LOCK: &str = "codeagent-service.lock";
 const CONTROL_LOCK: &str = "codeagent-service-control.lock";
 const SYNC_QUEUED: u8 = 0;
 const SYNC_ACCEPTED: u8 = 1;
-const SYNC_PUBLISHED: u8 = 2;
+// 2 是旧版不包含结果的回执，不能当作同步成功。
+const SYNC_RESULTS_START: u8 = 3;
+const SYNC_RESULTS: [CheckResult; 7] = [
+    CheckResult::Updated,
+    CheckResult::Unchanged,
+    CheckResult::ReadFailed,
+    CheckResult::DecodeFailed,
+    CheckResult::DecryptFailed,
+    CheckResult::InvalidUtf8,
+    CheckResult::RegistryFailed,
+];
 type Result<T, E = String> = std::result::Result<T, E>;
 
 /// 仅这些静态分类可以进入数据库、GUI 与日志，绝不传递凭据解析器错误正文。
@@ -109,7 +119,15 @@ fn read_auto_sync(connection: &rusqlite::Connection) -> Result<bool> {
 }
 
 pub fn save_auto_sync(enabled: bool) -> Result<()> {
-    save_auto_sync_to(&db()?, enabled)
+    let span = jchtools_foundation::logging::operation_span("codeagent", "save_auto_sync");
+    let _entered = span.enter();
+    tracing::info!(event = "codeagent_auto_sync_save_requested", enabled, "请求保存自动同步设置");
+    let result = db().and_then(|db| save_auto_sync_to(&db, enabled));
+    match &result {
+        Ok(()) => tracing::info!(event = "codeagent_auto_sync_saved", enabled, "已保存自动同步设置"),
+        Err(error) => tracing::warn!(event = "codeagent_auto_sync_save_failed", enabled, %error, "未能保存自动同步设置"),
+    }
+    result
 }
 
 fn save_auto_sync_to(connection: &rusqlite::Connection, enabled: bool) -> Result<()> {
@@ -444,9 +462,13 @@ fn publish_to(connection: &rusqlite::Connection, state: &Status) -> Result<()> {
 
 /// CA-05：调用方只启动并观察，不拥有服务；单实例的最终裁决在服务持有的文件锁。
 pub fn ensure_started() -> Result<Status> {
+    ensure_started_with_host(|| Ok(()))
+}
+
+pub fn ensure_started_with_host(start_host: impl FnOnce() -> Result<()>) -> Result<Status> {
     ensure_started_at(
         &jchtools_foundation::app_paths::state_dir()?,
-        activate_background,
+        || start_host().and_then(|()| activate_background()),
         pause_status_poll,
     )
 }
@@ -501,7 +523,7 @@ fn wait_until_service_ready(
         }
         pause();
     }
-    Err("CodeAgent 后台尚未就绪，请重新打开页面".into())
+    Err("CodeAgent 后台尚未就绪，请稍后重试".into())
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -836,11 +858,11 @@ fn sync_and_confirm(check: impl FnOnce() -> CheckResult, read: impl FnOnce() -> 
 }
 
 /// 由 GUI 工作线程请求一次本地检查，并等待后台发布检查结果。
-pub fn sync_local_now() -> Result<()> {
+pub fn sync_local_now(start_host: impl FnOnce() -> Result<()>) -> Result<()> {
     sync_local_now_with(
         app_exit::paused(),
         jchtools_foundation::app_paths::state_dir,
-        activate_background,
+        || start_host().and_then(|()| activate_background()),
         pause_status_poll,
     )
 }
@@ -854,9 +876,11 @@ fn sync_local_now_with(
     if paused {
         return Err("应用正在退出，暂不受理 CodeAgent 凭据同步".into());
     }
+    let span = jchtools_foundation::logging::operation_span("codeagent", "manual_sync");
+    let _entered = span.enter();
     let root = root()?;
     ensure_started_at(&root, activate, &mut pause)?;
-    let (pid, request) = {
+    let (pid, path, request) = {
         // 启动在同一把锁下登记实际进程；SQLite 状态可能属于上一个后台。
         let deadline = Instant::now() + Duration::from_secs(5);
         let _control = acquire_control_lock(
@@ -868,7 +892,10 @@ fn sync_local_now_with(
             return Err("CodeAgent 后台已停止，未完成凭据同步".into());
         }
         let pid = read_service_pid(&root)?;
-        (pid, create_sync_request(&sync_request_path(&root, pid))?)
+        let path = sync_request_path(&root, pid);
+        let request = create_sync_request(&path)?;
+        tracing::info!(event = "codeagent_manual_sync_requested", peer_pid = pid, path = %path.display(), "已提交本地凭据检查请求");
+        (pid, path, request)
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     let result = wait_for_sync(
@@ -878,8 +905,8 @@ fn sync_local_now_with(
         pause,
     );
     match &result {
-        Ok(()) => tracing::info!(event = "codeagent_manual_sync_published", "已发布本地凭据检查结果"),
-        Err(error) => tracing::warn!(event = "codeagent_manual_sync_wait_failed", %error, "未得到本次凭据检查结果"),
+        Ok(()) => tracing::info!(event = "codeagent_manual_sync_published", peer_pid = pid, path = %path.display(), "收到本次凭据检查的成功回执"),
+        Err(error) => tracing::warn!(event = "codeagent_manual_sync_wait_failed", peer_pid = pid, path = %path.display(), %error, "本次凭据检查未确认成功，不自动重试"),
     }
     result
 }
@@ -948,15 +975,22 @@ fn wait_for_sync(
     mut pause: impl FnMut(),
 ) -> Result<()> {
     while time_left() {
-        if sync_progress(&request).map_err(|_| "读取 CodeAgent 同步进度失败")? == SYNC_PUBLISHED {
-            return Ok(());
+        match sync_progress(&request).map_err(|_| "读取 CodeAgent 同步回执失败，结果未确认")? {
+            SYNC_QUEUED | SYNC_ACCEPTED => (),
+            receipt => {
+                let result = receipt.checked_sub(SYNC_RESULTS_START)
+                    .and_then(|index| SYNC_RESULTS.get(usize::from(index)))
+                    .ok_or("CodeAgent 同步回执无有效结果，未确认凭据同步")?;
+                return if result.failed() { Err(result.text().into()) } else { Ok(()) };
+            }
         }
-        if !running()? {
-            return Err("CodeAgent 后台已停止，未完成凭据同步".into());
+        match running() {
+            Ok(true) => pause(),
+            Ok(false) => return Err("CodeAgent 后台已停止，未确认凭据同步结果".into()),
+            Err(error) => return Err(format!("未确认凭据同步结果：{error}")),
         }
-        pause();
     }
-    Err("等待 CodeAgent 凭据同步结果超时".into())
+    Err("等待 CodeAgent 凭据同步结果超时，结果未确认".into())
 }
 
 pub(crate) fn read_token() -> Result<String> {
@@ -1191,6 +1225,7 @@ struct ServicePoll {
     auto_sync: bool,
     publish_pending: bool,
     last_check: Option<Instant>,
+    manual_result: Option<CheckResult>,
 }
 
 impl ServicePoll {
@@ -1232,6 +1267,7 @@ impl ServicePoll {
             auto_sync,
             publish_pending,
             last_check: None,
+            manual_result: None,
         }
     }
 
@@ -1259,9 +1295,7 @@ impl ServicePoll {
                 );
             }
         }
-        let progress = pending_sync(sync_request).map(|(_, progress)| progress);
-        let manual = progress == Some(SYNC_QUEUED);
-        let mut acknowledge = progress == Some(SYNC_ACCEPTED);
+        let manual = pending_sync(sync_request).is_some_and(|(_, progress)| progress == SYNC_QUEUED);
         let due = self.auto_sync
             && self.last_check
                 .is_none_or(|last| last.elapsed().as_secs() >= self.state.interval_seconds);
@@ -1275,10 +1309,15 @@ impl ServicePoll {
                 pending_sync(sync_request),
                 Some((file, SYNC_QUEUED)) if mark_sync_progress(&file, SYNC_ACCEPTED)
             );
-            acknowledge |= accepted;
             if due || accepted {
+                if accepted {
+                    tracing::info!(event = "codeagent_manual_sync_accepted", path = %sync_request.display(), "后台受理本地凭据检查");
+                }
                 publish_runtime(jchtools_foundation::background_runtime::Status::Working, None);
                 let (result, timestamp, finished) = check();
+                if accepted {
+                    self.manual_result = Some(result);
+                }
                 self.state.result = result;
                 self.state.last_check = Some(timestamp);
                 self.last_check = Some(finished);
@@ -1308,9 +1347,22 @@ impl ServicePoll {
                 self.publish_pending = false;
             }
         }
-        if acknowledge && !self.publish_pending {
-            if let Some((file, SYNC_ACCEPTED)) = pending_sync(sync_request) {
-                mark_sync_progress(&file, SYNC_PUBLISHED);
+        if !self.publish_pending {
+            if let Some(result) = self.manual_result {
+                self.acknowledge_manual(sync_request, result);
+            }
+        }
+    }
+
+    fn acknowledge_manual(&mut self, path: &Path, result: CheckResult) {
+        if let Some((file, SYNC_ACCEPTED)) = pending_sync(path) {
+            let receipt = SYNC_RESULTS.into_iter().zip(SYNC_RESULTS_START..)
+                .find_map(|(outcome, code)| (outcome == result).then_some(code));
+            if let Some(receipt) = receipt {
+                if mark_sync_progress(&file, receipt) {
+                    tracing::info!(event = "codeagent_manual_sync_acknowledged", path = %path.display(), ?result, "已回报本次本地凭据检查结果");
+                    self.manual_result = None;
+                }
             }
         }
     }

@@ -688,12 +688,17 @@ fn validate_snap_capabilities(
 
 #[cfg(windows)]
 fn activate_background() -> Result<(), String> {
-    use jchtools_foundation::{app_exit::ControlEndpoint, background_runtime};
+    activate_background_for(jchtools_foundation::background_runtime::ACTIVATE_REQUEST)
+}
+
+#[cfg(windows)]
+fn activate_background_for(request: &str) -> Result<(), String> {
+    use jchtools_foundation::app_exit::ControlEndpoint;
     update::start_snap_background(|| {
         jchtools_xberg::xberg_runtime::background_allowed()?;
         activate_background_with(
             || ControlEndpoint::Background.request_if_present(
-                background_runtime::ACTIVATE_REQUEST, Duration::from_secs(3),
+                request, Duration::from_secs(3),
             ),
             || snap_ocr::snap_service_probe(&serde_json::json!({"command":"ping"})).map(|peer| peer.is_some()),
             || launch_snap_worker(
@@ -703,7 +708,7 @@ fn activate_background() -> Result<(), String> {
                 std::env::current_exe,
                 |command| command.spawn(),
             ).map(drop),
-            || ControlEndpoint::Background.activate(background_runtime::ACTIVATE_REQUEST).map(drop),
+            || ControlEndpoint::Background.activate(request).map(drop),
         )
     })
 }

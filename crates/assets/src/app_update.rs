@@ -2,7 +2,7 @@
 mod installation;
 mod notification;
 mod transfer;
-pub use installation::install;
+pub use installation::{install, install_detached};
 
 use jchtools_foundation::app_paths::{install_root, state_dir};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-pub use notification::{accept_activation, activation, verify_activation};
+pub use notification::{accept_activation, activation, mark_prompt_shown, prompt_shown, verify_activation};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -216,7 +216,7 @@ fn observe_with(
             }
         }
         Status::Checking | Status::Downloading(..) if lock(dir)?.is_none() => return Ok(state),
-        // 安装包已落盘，但生成系统通知仍持有更新锁，不能提前展示可点击的安装按钮。
+        // 就绪状态写入后，等待更新锁释放再展示安装按钮。
         Status::Ready(_) if lock(dir)?.is_none() => return Ok(Status::Checking),
         Status::Current => return Ok(state),
         _ => (),
@@ -257,7 +257,6 @@ fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
         cancel,
         installing,
         |progress| transfer::check(dir, cancel, progress),
-        notification::notify,
     )
 }
 
@@ -266,7 +265,6 @@ fn run_with(
     cancel: &AtomicBool,
     installing: impl FnOnce(&Path) -> bool,
     check: impl FnOnce(&dyn Fn(u64, u64)) -> Result<Option<String>, String>,
-    notify: impl FnOnce(&Path, &str) -> Result<(), String>,
 ) -> Result<Status, String> {
     let Some(_guard) = lock(dir)? else {
         return Ok(in_progress(dir));
@@ -294,11 +292,6 @@ fn run_with(
     };
     record(dir, &state)?;
     tracing::info!(event="app_update_check_finished", result=?state);
-    if let Status::Ready(version) = &state {
-        if let Err(error) = notify(dir, version) {
-            tracing::warn!(event="update_notification_failed", %error, "可从关于页安装");
-        }
-    }
     Ok(state)
 }
 
@@ -324,19 +317,22 @@ fn log_update_failure(operation: &'static str, stage: &'static str, error: &str)
     tracing::error!(event = "app_update_failed", operation, stage, reason = %jchtools_foundation::logging::safe_error(error), "应用更新操作未完成");
 }
 
-pub fn automatic(cancel: &AtomicBool) {
+/// 仅返回已释放更新锁的就绪版本。是否展示窗口由常驻后台决定。
+pub fn automatic(cancel: &AtomicBool) -> Option<String> {
     use jchtools_foundation::{background_runtime::{publish, Status as RuntimeStatus}, tool_catalog::CapabilityKey};
     publish(CapabilityKey::Updates, RuntimeStatus::Working, None);
-    let (state, reason) = match directory().and_then(|dir| run(&dir, cancel)) {
-        Err(error) => {
+    let result = directory().and_then(|dir| run(&dir, cancel));
+    let (state, reason, version) = match result {
+        Err(error) | Ok(Status::Failed(error)) => {
             tracing::warn!(event="app_update_unavailable", %error);
-            (RuntimeStatus::Failed, Some("无法完成自动更新检查"))
+            (RuntimeStatus::Failed, Some("无法完成自动更新检查"), None)
         }
-        Ok(Status::Failed(_)) => (RuntimeStatus::Failed, Some("无法完成自动更新检查")),
-        Ok(_) if cancel.load(Ordering::Acquire) => (RuntimeStatus::Stopping, None),
-        Ok(_) => (RuntimeStatus::Ready, None),
+        Ok(_) if cancel.load(Ordering::Acquire) => (RuntimeStatus::Stopping, None, None),
+        Ok(Status::Ready(version)) => (RuntimeStatus::Ready, None, Some(version)),
+        Ok(_) => (RuntimeStatus::Ready, None, None),
     };
     publish(CapabilityKey::Updates, state, reason);
+    version
 }
 
 #[cfg(test)]

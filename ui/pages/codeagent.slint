@@ -265,7 +265,7 @@ export component CodeAgentPage inherits Rectangle {
                                 caution: !Sharing.schedule-ready;
                             }
                             Toggle { caption: "自动同步凭证"; checked: Sharing.auto-sync;
-                                enabled: root.confirm-kind == 0 && !root.codeagent-pending && root.maintenance-running;
+                                enabled: root.confirm-kind == 0 && !root.codeagent-pending && Sharing.schedule-ready;
                                 toggled => { Sharing.toggle-sync(); } }
                         }
                         Divider { }
@@ -317,7 +317,7 @@ export component CodeAgentPage inherits Rectangle {
                             }
                             LocalTest { confirm-kind: root.confirm-kind; }
                             AppButton { text: root.codeagent-pending ? "处理中…" : "立即同步凭证"; primary: true; small: true; height: 32px; inset: 12px;
-                                enabled: root.confirm-kind == 0 && !root.codeagent-pending && root.maintenance-running;
+                                enabled: root.confirm-kind == 0 && !root.codeagent-pending;
                                 clicked => { Sharing.sync-now(); } }
                         }
                         if Sharing.local-test-failed && Sharing.local-test != "": TestNote { }

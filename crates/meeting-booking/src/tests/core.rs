@@ -6,22 +6,21 @@ use serde_json::json;
 fn prepare_err(f: &mut Form, at: i64) -> String {
     match f.prepare(at) {
         Ok(_) => panic!("expected prepare error"),
-        Err(e) => e,
+        Err(e) => e.into(),
     }
 }
 
 #[test]
-fn clock_parsing() -> Result<()> {
-    assert_eq!(crate::clock("9")?.to_string(), "09:00:00");
-    assert_eq!(crate::clock(" 9:5 ")?.to_string(), "09:05:00");
-    assert_eq!(crate::clock("14:30")?.to_string(), "14:30:00");
-    assert_eq!(crate::clock("0:0")?.to_string(), "00:00:00");
+fn clock_parsing() {
+    assert_eq!(crate::clock("9").unwrap().to_string(), "09:00:00");
+    assert_eq!(crate::clock(" 9:5 ").unwrap().to_string(), "09:05:00");
+    assert_eq!(crate::clock("14:30").unwrap().to_string(), "14:30:00");
+    assert_eq!(crate::clock("0:0").unwrap().to_string(), "00:00:00");
     for bad in [
         "", ":", "9:", ":30", "24:00", "9:60", "abc", "9:5:1", "-1:00",
     ] {
-        assert!(crate::clock(bad).is_err(), "expected error for {bad:?}");
+        assert!(crate::clock(bad).is_none(), "expected error for {bad:?}");
     }
-    Ok(())
 }
 
 #[test]
@@ -78,6 +77,24 @@ fn form_prepare_rejects() -> Result<()> {
     let e = prepare_err(&mut past, B + 86_400_000);
     assert!(e.contains("会议开始时间已到"), "{e}");
     Ok(())
+}
+
+#[test]
+fn preparing_at_the_start_boundary_returns_a_field_error_without_normalizing_times() {
+    let mut f = sample();
+    f.from = " 9:0 ".into();
+    let at = NaiveDate::from_ymd_opt(2030, 1, 2)
+        .unwrap()
+        .and_hms_opt(1, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let Err(crate::StartError::Schedule(errors)) = f.prepare(at) else {
+        panic!("会议开始时刻已到，启动必须被拒绝");
+    };
+    assert_eq!(errors.start_time, "会议开始时间已到，请重新选择");
+    assert!(errors.date.is_empty() && errors.end_time.is_empty());
+    assert_eq!(f.from, " 9:0 ");
 }
 
 #[test]

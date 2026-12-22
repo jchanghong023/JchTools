@@ -7,7 +7,7 @@ fn launch_failure_rolls_back_new_task_and_allows_retry() -> Result<()> {
     configure(Some(("sample", "fixture-password")))?;
     let (_, epoch) = account()?;
     let submitted = start_with(sample(), &epoch, |_| Err("后台暂不可用".into()));
-    assert_eq!(submitted, Err("后台暂不可用".into()));
+    assert!(matches!(submitted, Err(StartError::Operation(error)) if error == "后台暂不可用"));
     assert_eq!(read(&connect()?)?.phase, Phase::Idle);
 
     start_with(sample(), &epoch, |_| Ok(()))?;

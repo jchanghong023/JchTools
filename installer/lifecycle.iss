@@ -4,8 +4,8 @@ const
   LeasePrefix = '/JchUpdateLease=';
   SourcePrefix = '/JchUpdateSource=';
 var
-  PublicSource, WorkerDir, ShortVolume, OldRuntime: String;
-  Installed, RootReady, PriorVerified, DeployDiskFull: Boolean;
+  PublicSource, WorkerDir, ShortVolume: String;
+  Installed, RootReady, DeployDiskFull: Boolean;
 
 procedure StartAttempt;
 begin
@@ -105,13 +105,6 @@ var
 begin
   // 在原生空间检查和文件批次之前选择本轮独占的实际解包位置。
   Target := WizardDirValue;
-  if RegQueryStringValue(HKCU, '{#InstallLocationKey}', 'InstallDir', OldRuntime) then
-    try
-      OldRuntime := RequirePath(OldRuntime);
-      CheckPathAncestors(OldRuntime);
-    except
-      OldRuntime := '';
-    end;
   ActiveDir := Target;
   BuildFilePlan;
   RootReady := SelectRoot(Target);
@@ -129,36 +122,37 @@ begin
 #endif
   if not RootReady then Exit;
   WizardForm.DirEdit.Text := InstallRoot;
-  try
-    ResolveInstall(InstallRoot, False);
-    PriorVerified := ExistingInstall;
-  except
-    Log('旧版登记不可用，按实际程序目录核实归属：' + GetExceptionMessage);
-    ActiveDir := InstallRoot;
-    if (OldRuntime <> '') and NumberedDir(OldRuntime) and LegacyProgramPair(OldRuntime) then
-      ActiveDir := OldRuntime;
-    PriorVerified := LegacyProgramPair(ActiveDir);
-    IsolatedInstall := not PriorVerified;
-    OldUninstaller := '';
-    ExistingInstall := True;
+  ResolveUpgradeSource(Target);
 #ifdef ReviewRemediationRoot
-    Cli := ExpandConstant('{#ReviewRemediationRoot}\WindowsApps\jchocr.exe');
+  Cli := ExpandConstant('{#ReviewRemediationRoot}\WindowsApps\jchocr.exe');
 #else
-    Cli := ExpandConstant('{localappdata}\Microsoft\WindowsApps\jchocr.exe');
+  Cli := ExpandConstant('{localappdata}\Microsoft\WindowsApps\jchocr.exe');
 #endif
-  end;
-  PreviousDir := ActiveDir;
-  if PriorVerified then OldRuntime := PreviousDir;
   RememberCli;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Failure: String;
+  Failure, Requested, PreparedRoot, PreparedStage: String;
 begin
   Result := '';
   NeedsRestart := False;
   if not RootReady then Abort;
+  Requested := WizardDirValue;
+  if not SameInstallPath(Requested, InstallRoot) then
+  begin
+    PreparedRoot := InstallRoot;
+    PreparedStage := StageDir;
+    if SelectRoot(Requested) then RemoveDir(PreparedStage)
+    else
+    begin
+      InstallRoot := PreparedRoot;
+      StageDir := PreparedStage;
+    end;
+    WizardForm.DirEdit.Text := InstallRoot;
+    ResolveUpgradeSource(Requested);
+    RememberCli;
+  end;
   SelectedDesktop := WizardIsTaskSelected('desktopicon');
   SelectedQuickLaunch := WizardIsTaskSelected('quicklaunchicon');
   if not ExistingInstall then
@@ -167,7 +161,7 @@ begin
     CanLaunch := True;
     Exit;
   end;
-  if not PriorVerified then Exit;
+  if PreviousDir = '' then Exit;
   Failure := BeginLease(False, False);
   if (Failure <> '') and (LauncherPid <> 0) then
   begin
@@ -212,28 +206,36 @@ end;
 
 procedure ActivatePackage;
 var
-  Reply, Candidate, Params, Mode: String;
+  Reply, Candidate, Destination, Params, Mode: String;
+  SameRoot: Boolean;
   Code: Integer;
 begin
   ActiveDir := StageDir;
   DeployDiskFull := False;
   BuildFilePlan;
   VerifyPackage;
-  if ExistingInstall and LeaseAccepted then
+  SameRoot := (PreviousRoot <> '') and SameInstallPath(PreviousRoot, InstallRoot);
+  if ExistingInstall and not IsolatedInstall then
     try
       RequireLiveLease;
     except
       IsolatedInstall := True;
       Log('维护控制器已退出，保留旧程序：' + GetExceptionMessage);
     end;
-  if IsolatedInstall or FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then Mode := 'isolate'
-  else if ExistingInstall then Mode := 'replace'
+  Destination := InstallRoot;
+  if IsolatedInstall or (ExistingInstall and not SameRoot) or
+    FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then Mode := 'isolate'
+  else if ExistingInstall then
+  begin
+    Mode := 'replace';
+    Destination := PreviousDir;
+  end
   else Mode := 'fresh';
   Reply := ExpandConstant('{tmp}\deployed');
   try
     SavePlan(Reply + '.files');
     Params := '--installer-deploy ' + AddQuotes(StageDir) + ' ' + AddQuotes(InstallRoot) + ' ' +
-      AddQuotes(PreviousDir) + ' ' + Mode + ' ' + AddQuotes(Reply);
+      AddQuotes(Destination) + ' ' + Mode + ' ' + AddQuotes(Reply);
     if Exec(BundledController, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
     begin
       Candidate := ReadMarker(Reply);
@@ -243,7 +245,8 @@ begin
         Candidate := '';
         Log(Format('整包发布报告磁盘空间不足：尝试=%s 模式=%s 结果=%d', [Attempt, Mode, Code]));
       end;
-      if (Candidate <> '') and (SameInstallPath(Candidate, PreviousDir) or SameInstallPath(Candidate, StageDir)) then
+      if SameInstallPath(Candidate, StageDir) or
+        ((Mode <> 'isolate') and SameInstallPath(Candidate, Destination)) then
         ActiveDir := Candidate;
       Log(Format('整包发布：尝试=%s 模式=%s 实际位置=%s 结果=%d', [Attempt, Mode, ActiveDir, Code]));
     end;
@@ -258,13 +261,13 @@ begin
   // 辅助程序未能回写时绝不能把已被移动或不完整的目录当成成功。
   BuildFilePlan;
   VerifyPackage;
-  if IsolatedInstall and (OldRuntime <> '') and not SameInstallPath(OldRuntime, ActiveDir) then
+  if (PreviousDir <> '') and not SameInstallPath(PreviousDir, ActiveDir) then
   begin
-    if not WriteMarker(ActiveDir + '\.jchtools-previous-runtime', OldRuntime) then
-      if not WriteMarker(InstallRoot + '\.jchtools-previous-runtime', OldRuntime) then
+    if not WriteMarker(ActiveDir + '\.jchtools-previous-runtime', PreviousDir) then
+      if not SameRoot or not WriteMarker(InstallRoot + '\.jchtools-previous-runtime', PreviousDir) then
         Log('未写入旧后台归属记录，安装继续：' + ActiveDir);
   end;
-  PreservePriorJournal;
+  if SameRoot then PreservePriorJournal;
   if FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then
     Log('旧版维护记录仍保留在原处，继续使用已核实的新版目录。');
   PublishEntries;
@@ -357,20 +360,34 @@ end;
 
 function OwnsInstalledFile(I: Integer): Boolean;
 begin
-  Result := FileExists(Files[I].Path) and ((PayloadAttributes(Files[I].Path) and $410) = 0) and
-    ((((Files[I].Kind = PayloadFile) or (Files[I].Kind = InstallMarker)) and
-      (DigestOf(Files[I].Path) = Files[I].Digest)) or
-      ((Files[I].Kind = ExternalCli) and CliOwned));
+  if Files[I].Kind = ExternalCli then
+    Result := (Files[I].Digest <> '') and CheckCliOwnership(False) and (CliMatchedDigest = Files[I].Digest)
+  else
+    Result := FileExists(Files[I].Path) and ((PayloadAttributes(Files[I].Path) and $410) = 0) and
+      (DigestOf(Files[I].Path) = Files[I].Digest);
 end;
 
 procedure RemoveInstalledFiles;
 var
   I: Integer;
-  Path, Parent, Target, Uninstaller: String;
+  Size: Int64;
+  Path, Parent, Target, Uninstaller, Marker, PreflightPending: String;
+  CliWritable: Boolean;
 begin
+  CliWritable := False;
+  Marker := ActiveDir + '\.jchtools-cli-pending';
   // 先核实全部文件占用，再改变任何入口或删除文件。
   for I := 0 to GetArrayLength(Files) - 1 do
-    if OwnsInstalledFile(I) then CheckWritableFile(Files[I].Path);
+    if OwnsInstalledFile(I) then
+    begin
+      CheckWritableFile(Files[I].Path);
+      if Files[I].Kind = ExternalCli then
+      begin
+        PreflightPending := CliMatchedPending;
+        if PreflightPending <> '' then CheckWritableFile(Marker);
+        CliWritable := True;
+      end;
+    end;
   ApplyAutostart('uninstall');
   RemoveActivation;
 #ifndef ReviewRemediationRoot
@@ -390,10 +407,22 @@ begin
   for I := 0 to GetArrayLength(Files) - 1 do
   begin
     Path := Files[I].Path;
-    if OwnsInstalledFile(I) then
+    if ((Files[I].Kind <> ExternalCli) or CliWritable) and OwnsInstalledFile(I) then
     begin
       if not DeleteFile(Path) then RaiseException('无法移除本安装文件：' + Path);
       Log('已移除本安装文件：' + Path);
+      if (Files[I].Kind = ExternalCli) and
+        SameInstallPath(ExistingValue('{#InstallLocationKey}', 'InstallDir'), ActiveDir) then
+      begin
+        if (PreflightPending <> '') and (CliMatchedPending = PreflightPending) and
+          FileSize64(Marker, Size) and (Size = Length(PreflightPending)) and (ReadMarker(Marker) = PreflightPending) then
+        begin
+          if not DeleteFile(Marker) then RaiseException('无法移除本安装命令待处理记录：' + Marker);
+          Log('已移除本安装命令待处理记录：' + Marker);
+        end;
+        if PayloadAttributes(Cli) = $FFFFFFFF then
+          RemoveOwnedValue('{#InstallLocationKey}', CliOwnerValue, CliMatchedOwner);
+      end;
     end
     else if ((Files[I].Kind = PayloadFile) or (Files[I].Kind = ExternalCli) or (Files[I].Kind = InstallMarker)) and FileExists(Path) then
       Log('保留内容已变更或来源不明的文件：' + Path);
@@ -404,11 +433,6 @@ begin
       Parent := ExtractFileDir(Files[I].Path);
       while not SameInstallPath(Parent, ActiveDir) and RemoveDir(Parent) do Parent := ExtractFileDir(Parent);
     end;
-  if CliOwned then
-  begin
-    Target := ExistingValue('{#InstallLocationKey}', CliOwnerValue);
-    if SameText(Target, '{#CliDigest}') then RemoveOwnedValue('{#InstallLocationKey}', CliOwnerValue, Target);
-  end;
   RemoveOwnedValue('{#InstallLocationKey}', 'InstallDir', ActiveDir);
   RegDeleteKeyIfEmpty(HKCU, '{#InstallLocationKey}');
   RemoveDir(ActiveDir);
@@ -421,7 +445,9 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var Failure: String;
+var
+  Failure: String;
+  CliOwned: Boolean;
 begin
   if CurUninstallStep = usDone then Log('卸载完成：' + Attempt);
   if CurUninstallStep <> usUninstall then Exit;
@@ -431,6 +457,7 @@ begin
       RaiseException('安装还未恢复完整，请先用同一安装包修复，再重新卸载。');
     PreviousDir := ActiveDir;
     CliOwned := CheckCliOwnership(False);
+    CliRemovalDigest := CliMatchedDigest;
     Failure := BeginLease(True, CliOwned);
     if Failure <> '' then RaiseException(Failure);
     VerifyUninstallProcesses(CliOwned);

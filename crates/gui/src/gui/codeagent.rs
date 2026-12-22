@@ -137,6 +137,24 @@ fn observe(
     }
 }
 
+fn start_resident_host() -> Result<(), String> {
+    // 只恢复宿主，不重放首次开窗后触发的定时任务或其他模块。
+    super::activate_background_for(jchtools_foundation::background_runtime::RESIDENT_REQUEST)
+}
+
+fn ensure_maintenance() -> Result<(), String> {
+    codeagent::ensure_started_with_host(start_resident_host).map(drop)
+}
+
+fn set_auto_sync(enabled: bool) -> Result<(), String> {
+    // 停止周期检查只需保存用户选择；没有后台时也不为暂停而启动。
+    codeagent::save_auto_sync(enabled)?;
+    if enabled {
+        ensure_maintenance().map_err(|error| format!("已保存自动同步开关，但无法确认后台运行：{error}"))?;
+    }
+    Ok(())
+}
+
 fn receive(
     receiver: &mpsc::Receiver<CodeAgentCommand>,
     observing: bool,
@@ -157,10 +175,10 @@ pub(super) fn request_codeagent(state: &Rc<RefCell<State>>, command: CodeAgentCo
         std::thread::spawn(move || {
             worker.run(
                 Maintenance {
-                    ensure: || codeagent::ensure_started().map(|_| ()),
+                    ensure: ensure_maintenance,
                     save_interval: codeagent::save_interval,
-                    save_auto_sync: codeagent::save_auto_sync,
-                    sync: codeagent::sync_local_now,
+                    save_auto_sync: set_auto_sync,
+                    sync: || codeagent::sync_local_now(start_resident_host),
                     poll: codeagent::status_with_settings,
                 },
                 wake_event_loop,
@@ -213,7 +231,7 @@ fn service_status(status: &Status) -> String {
                 .map_or_else(|| "正在启动".into(), |pid| pid.to_string())
         )
     } else {
-        "独立后台未运行；重新打开页面可启动".into()
+        "凭据维护后台未运行；仍可修改自动同步设置或立即同步".into()
     }
 }
 
@@ -276,14 +294,11 @@ fn complete(
     tab: i32,
 ) -> Completion {
     let reset_draft = result.is_ok() && matches!(action, CodeAgentAction::SaveInterval);
-    let toast = match (&result, status, tab) {
-        (Ok(()), Ok((status, _, auto)), 4) => Some(match action {
-            CodeAgentAction::SaveInterval => "检查间隔已保存",
-            CodeAgentAction::SetAutoSync if *auto => "已启用自动同步凭证",
-            CodeAgentAction::SetAutoSync => "自动同步凭证已暂停",
-            CodeAgentAction::SyncNow if status.result.failed() => "凭证同步失败",
-            CodeAgentAction::SyncNow => "凭证同步完成",
-        }),
+    let toast = match (&result, action, status, tab) {
+        (Ok(()), CodeAgentAction::SyncNow, _, 4) => Some("凭证同步完成"),
+        (Ok(()), CodeAgentAction::SaveInterval, Ok(_), 4) => Some("检查间隔已保存"),
+        (Ok(()), CodeAgentAction::SetAutoSync, Ok((_, _, true)), 4) => Some("已启用自动同步凭证"),
+        (Ok(()), CodeAgentAction::SetAutoSync, Ok((_, _, false)), 4) => Some("自动同步凭证已暂停"),
         _ => None,
     };
     Completion {
@@ -401,12 +416,13 @@ fn submit(
 ) {
     let window = ui.window;
     if window.get_codeagent_pending()
-        || (matches!(action, CodeAgentAction::SaveInterval) && !ui.sharing.get_schedule_ready())
+        || (!matches!(action, CodeAgentAction::SyncNow) && !ui.sharing.get_schedule_ready())
     {
         return;
     }
     window.set_codeagent_pending(true);
     window.set_codeagent_error("".into());
+    ui.sharing.set_toast("".into());
     let command = match action {
         CodeAgentAction::SaveInterval => {
             CodeAgentCommand::Save(window.get_codeagent_interval().to_string())
@@ -781,6 +797,78 @@ mod tests {
     }
 
     #[test]
+    fn can_pause_a_saved_schedule_without_a_running_background_but_not_guess_the_setting() {
+        let window = model();
+        let ui = ScheduleWindow::new(&window);
+        ui.sharing.set_tab(4);
+        submit(&ui, CodeAgentAction::SetAutoSync, |_| {
+            panic!("unknown setting must not be inverted")
+        });
+
+        drain(&ui, [CodeAgentMessage {
+            completed: None,
+            status: Ok((Status::default(), 60, true)),
+        }]);
+        assert!(!window.get_codeagent_running());
+        submit(&ui, CodeAgentAction::SetAutoSync, |command| {
+            matches!(command, CodeAgentCommand::SetAutoSync(false))
+        });
+        assert!(window.get_codeagent_pending());
+        drain(&ui, [CodeAgentMessage {
+            completed: Some((CodeAgentAction::SetAutoSync, Ok(()))),
+            status: Ok((Status::default(), 60, false)),
+        }]);
+        assert!(!ui.sharing.get_auto_sync());
+        assert_eq!(ui.sharing.get_toast().as_str(), "自动同步凭证已暂停");
+    }
+
+    #[test]
+    fn confirmed_manual_completion_does_not_use_the_next_background_snapshot_as_its_receipt() {
+        let window = model();
+        let ui = ScheduleWindow::new(&window);
+        ui.sharing.set_tab(4);
+
+        submit(&ui, CodeAgentAction::SyncNow, |command| {
+            matches!(command, CodeAgentCommand::SyncNow)
+        });
+        assert!(window.get_codeagent_pending());
+        drain(&ui, [CodeAgentMessage {
+            completed: Some((CodeAgentAction::SyncNow, Ok(()))),
+            status: ready(CheckResult::ReadFailed, 60, false),
+        }]);
+        assert!(!window.get_codeagent_pending());
+        assert_eq!(ui.sharing.get_toast().as_str(), "凭证同步完成");
+        assert!(window.get_codeagent_check_failed(), "最近状态仍独立显示");
+    }
+
+    #[test]
+    fn lost_manual_receipt_is_not_replaced_by_an_old_success_or_retried() {
+        let window = model();
+        let ui = ScheduleWindow::new(&window);
+        ui.sharing.set_tab(4);
+        let requests = Cell::new(0);
+        ui.sharing.set_toast("凭证同步完成".into());
+        submit(&ui, CodeAgentAction::SyncNow, |command| {
+            requests.set(requests.get() + 1);
+            matches!(command, CodeAgentCommand::SyncNow)
+        });
+        drain(&ui, [
+            CodeAgentMessage {
+                completed: Some((CodeAgentAction::SyncNow, Err("未确认凭据同步结果".into()))),
+                status: Err("后台离线".into()),
+            },
+            CodeAgentMessage {
+                completed: None,
+                status: ready(CheckResult::Updated, 60, false),
+            },
+        ]);
+        assert_eq!(requests.get(), 1);
+        assert!(!window.get_codeagent_pending());
+        assert!(ui.sharing.get_toast().is_empty());
+        assert_eq!(window.get_codeagent_error().as_str(), "未确认凭据同步结果");
+    }
+
+    #[test]
     fn completed_actions_keep_failed_interval_drafts_and_only_toast_in_schedule_tab() {
         let mut status = Ok((Status::default(), 35, true));
         let result = complete(CodeAgentAction::SaveInterval, Ok(()), &status, 4);
@@ -802,31 +890,16 @@ mod tests {
             complete(CodeAgentAction::SetAutoSync, Ok(()), &status, 4).toast,
             Some("已启用自动同步凭证")
         );
-        if let Ok((snapshot, _, auto)) = &mut status {
+        if let Ok((_, _, auto)) = &mut status {
             *auto = false;
-            snapshot.result = CheckResult::ReadFailed;
         }
         assert_eq!(
             complete(CodeAgentAction::SetAutoSync, Ok(()), &status, 4).toast,
             Some("自动同步凭证已暂停")
         );
         assert_eq!(
-            complete(CodeAgentAction::SyncNow, Ok(()), &status, 4).toast,
-            Some("凭证同步失败")
-        );
-        assert_eq!(
-            complete(
-                CodeAgentAction::SyncNow,
-                Ok(()),
-                &Ok((Status::default(), 60, false)),
-                4
-            )
-            .toast,
-            Some("凭证同步完成")
-        );
-        assert_eq!(
             complete(CodeAgentAction::SyncNow, Ok(()), &Err("状态未知".into()), 4).toast,
-            None
+            Some("凭证同步完成")
         );
     }
 
@@ -894,7 +967,7 @@ mod tests {
         let stopped = Status::default();
         assert_eq!(
             service_status(&stopped),
-            "独立后台未运行；重新打开页面可启动"
+            "凭据维护后台未运行；仍可修改自动同步设置或立即同步"
         );
         let starting = Status {
             running: true,

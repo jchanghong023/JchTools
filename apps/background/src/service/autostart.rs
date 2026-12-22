@@ -878,7 +878,10 @@ mod tests {
             &install::Request {
                 mode,
                 root: Path::new(INSTALL),
-                previous_dir: Path::new(previous_dir),
+                previous: (!matches!(mode, install::Mode::Fresh)).then_some(install::PreviousInstall {
+                    root: Path::new(INSTALL),
+                    dir: Path::new(previous_dir),
+                }),
                 run_key: RUN_KEY,
                 approval_key: APPROVAL_KEY,
             },
@@ -890,7 +893,9 @@ mod tests {
     fn only_a_fresh_install_defaults_a_missing_login_entry_to_on() {
         let run = |mode: &'static str| {
             install::run(
-                [mode, INSTALL, INSTALL, "install-483"].into_iter().map(str::to_owned),
+                [mode, INSTALL, INSTALL, "install-483"].into_iter()
+                    .chain((mode == "upgrade").then_some(INSTALL))
+                    .map(str::to_owned),
                 &REGISTRY,
                 || Ok(BACKGROUND.into()),
             )
@@ -988,6 +993,65 @@ mod tests {
             registry_value(&registry, RUN_KEY, Path::new(current)),
             Ok(AutostartValue::SystemDisabled)
         );
+    }
+
+    #[test]
+    fn relocating_an_install_preserves_the_windows_veto_and_other_copies() {
+        let registry = MemoryRegistry::default();
+        let old_dir = r"C:\Program Files\秒启\秒启工具箱-update-123";
+        let new_root = r"D:\Fallback";
+        let current = r"D:\Fallback\JchTools-update-456\JchTools.Background.exe";
+        let run = |previous: &str, previous_root: &str| {
+            install::run(
+                ["upgrade", new_root, previous, "upgrade-456", previous_root]
+                    .into_iter()
+                    .map(str::to_owned),
+                &registry,
+                || Ok(current.into()),
+            )
+        };
+        let approval = vec![7, 0, 0, 0, 147, 234, 82, 35, 194, 199, 220, 1];
+        registry.put(APPROVAL_KEY, REG_BINARY, approval.clone());
+        assert_eq!(run(old_dir, INSTALL), 0);
+        assert_eq!(read_autostart_value(&registry, RUN_KEY), Ok(StoredAutostartValue::Absent));
+
+        for foreign in [
+            r"D:\Fallback\snap-ocr-worker.exe",
+            r"C:\Program Files\秒启\JchTools.Background.exe",
+            r"C:\Program Files\秒启\JchTools-update-124\JchTools.Background.exe",
+        ] {
+            let original = login_command(Path::new(foreign));
+            registry.run_command(&original);
+            assert_eq!(run(old_dir, INSTALL), 3);
+            assert_eq!(
+                read_autostart_value(&registry, RUN_KEY),
+                Ok(StoredAutostartValue::Command(original))
+            );
+        }
+
+        let old_host = login_command(&Path::new(old_dir).join("JchTools.Background.exe"));
+        registry.run_command(&old_host);
+        assert_eq!(run(old_dir, new_root), 1, "旧程序目录不属于提供的旧根");
+        assert_eq!(run(old_dir, "-"), 2, "不能省略旧根却声明有已核实的旧目录");
+        assert_eq!(run("-", "-"), 3, "未核实的来源不能接管已存在的启动项");
+        assert_eq!(
+            read_autostart_value(&registry, RUN_KEY),
+            Ok(StoredAutostartValue::Command(old_host.clone()))
+        );
+
+        for (source, original) in [
+            (old_dir, old_host),
+            (old_dir, login_command(Path::new(LEGACY_BACKGROUND))),
+            (INSTALL, login_command(Path::new(BACKGROUND))),
+        ] {
+            registry.run_command(&original);
+            assert_eq!(run(source, INSTALL), 0);
+            assert_eq!(
+                read_autostart_value(&registry, RUN_KEY),
+                Ok(StoredAutostartValue::Command(login_command(Path::new(current))))
+            );
+            assert_eq!(registry.values.borrow()[APPROVAL_KEY], Some((REG_BINARY, approval.clone())));
+        }
     }
 
     #[test]
@@ -1098,7 +1162,7 @@ mod tests {
             registry.approve(7);
             registry.on_write.set(Some(OnWrite::DenyRollback));
             let exit = install::run(
-                ["upgrade", INSTALL, INSTALL, "upgrade-42"]
+                ["upgrade", INSTALL, INSTALL, "upgrade-42", INSTALL]
                     .into_iter()
                     .map(str::to_owned),
                 &registry,

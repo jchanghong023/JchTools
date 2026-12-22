@@ -1,5 +1,6 @@
 use super::super::super::{Control, GitShared, PageKey, RuntimeMode, Summary, Tool};
 use super::*;
+use jchtools_file_core::control::ArchiveCount;
 use std::sync::{atomic::Ordering::Relaxed, Arc};
 
 #[test]
@@ -160,19 +161,46 @@ fn extract_count_replies_cannot_unlock_a_stale_or_empty_confirmation() {
     ui.set_confirm_pending(true);
     ui.set_confirm_text("清点中".into());
     pump.state.borrow_mut().extract_generation = 7;
-    dispatch(&pump, &ui, Event::ExtractCount(6, Ok(99)));
+    dispatch(
+        &pump,
+        &ui,
+        Event::ExtractCount(6, Ok(ArchiveCount { archives: 99, ..ArchiveCount::default() })),
+    );
     assert_eq!(ui.confirm_text.borrow().as_str(), "清点中");
-    dispatch(&pump, &ui, Event::ExtractCount(7, Ok(0)));
-    assert!(*ui.confirm_pending.borrow());
-    assert!(ui.confirm_text.borrow().contains("不启动空解压任务"));
-    dispatch(&pump, &ui, Event::ExtractCount(7, Ok(2)));
-    assert!(!*ui.confirm_pending.borrow());
-    assert!(ui.confirm_text.borrow().contains("清点到 2 个压缩包"));
-    assert!(ui.confirm_text.borrow().contains("归档"));
+    let skipped = ArchiveCount {
+        archives: 0,
+        git_directories: 1,
+        quarantine_directories: 2,
+        excluded_directories: 3,
+        excluded_files: 4,
+    };
+    for archives in [0, 2] {
+        dispatch(
+            &pump,
+            &ui,
+            Event::ExtractCount(7, Ok(ArchiveCount { archives, ..skipped })),
+        );
+        let text = ui.confirm_text.borrow();
+        assert!(text.contains("Git 目录 1 个"));
+        assert!(text.contains("隔离目录 2 个"));
+        assert!(text.contains("用户排除：目录 3 个、文件 4 个"));
+        if archives == 0 {
+            assert!(*ui.confirm_pending.borrow());
+            assert!(text.contains("不启动空解压任务"));
+        } else {
+            assert!(!*ui.confirm_pending.borrow());
+            assert!(text.contains("清点到 2 个压缩包"));
+            assert!(text.contains("归档"));
+        }
+    }
     dispatch(&pump, &ui, Event::ExtractCount(7, Err("目录失效".into())));
     assert_eq!(ui.get_confirm_kind(), 0);
     assert_eq!(ui.error_text.borrow().as_str(), "目录失效");
-    dispatch(&pump, &ui, Event::ExtractCount(7, Ok(1)));
+    dispatch(
+        &pump,
+        &ui,
+        Event::ExtractCount(7, Ok(ArchiveCount { archives: 1, ..ArchiveCount::default() })),
+    );
     assert_eq!(ui.get_confirm_kind(), 0);
 }
 

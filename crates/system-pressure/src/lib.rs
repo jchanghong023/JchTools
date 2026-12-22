@@ -8,10 +8,12 @@ mod service;
 mod window;
 
 /// D盘存在时固定输出到其根目录，否则使用系统临时目录；写入失败不切换目录。
-pub fn output_path() -> std::path::PathBuf {
+#[cfg(windows)]
+fn output_path() -> std::path::PathBuf {
     output_path_for(std::path::Path::new(r"D:\"))
 }
 
+#[cfg(any(windows, test))]
 fn output_path_for(root: &std::path::Path) -> std::path::PathBuf {
     if root.is_dir() {
         root.join("秒启工具箱-performance.csv")
@@ -38,6 +40,8 @@ fn pressure_path_uses_existing_drive_or_temp_without_starting_capture() -> std::
 pub struct Snapshot {
     pub running: bool,
     pub error: Option<String>,
+    /// 后台选择的输出位置；尚未开始过时，状态查询提供预计位置。
+    pub output_path: Option<String>,
 }
 
 #[cfg(windows)]

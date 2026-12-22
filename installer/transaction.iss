@@ -9,7 +9,8 @@ type
   end;
 var
   Files: array of TTrackedFile;
-  CliOwned, SelectedDesktop, SelectedQuickLaunch: Boolean;
+  SelectedDesktop, SelectedQuickLaunch: Boolean;
+  CliRemovalDigest, CliMatchedDigest, CliMatchedOwner, CliMatchedPending: String;
   UninstallLink, MainLink, DesktopLink, QuickLink: String;
   OldUninstallLink, OldMainLink, OldDesktopLink, OldQuickLink: String;
   ExpectedBytes: Int64;
@@ -66,12 +67,13 @@ var
   Root, Group, OldGroup, Desktop, QuickLaunch: String;
 begin
   SetArrayLength(Files, 0);
+  // 先处理外部命令，删除前仍需核对程序目录中的命令和待处理记录。
+  AddFile(Cli, CliRemovalDigest, ExternalCli);
   Root := AddBackslash(ActiveDir);
   ExpectedBytes := {#FileSize("..\resources\app.ico")} + {#FileSize("close-installed-processes.ps1")};
   #call EmitPayloadFiles
   AddFile(Root + 'app-{#PackageSuffix}.ico', '{#GetSHA256OfFile("..\resources\app.ico")}', PayloadFile);
   AddFile(Root + 'close-installed-processes.ps1', '{#GetSHA256OfFile("close-installed-processes.ps1")}', PayloadFile);
-  AddFile(Cli, '{#CliDigest}', ExternalCli);
   AddFile(Root + 'update-installed', '{#GetSHA256OfString("")}', InstallMarker);
 #ifndef ReviewRemediationRoot
   Group := ExpandConstant('{userprograms}\秒启工具箱\');
@@ -106,20 +108,30 @@ begin
 end;
 
 function OwnsShortcut(const Path, Target: String): Boolean;
+var
+  EntryRoot: String;
 begin
   Result := ShortcutHasTarget(Path, Target);
-  if not Result and (PreviousDir <> '') and (ExtractFileName(Target) = DesktopExe) then
-    Result := ShortcutHasTarget(Path, AddBackslash(PreviousDir) + DesktopExe);
-  if not Result and not SameInstallPath(InstallRoot, ActiveDir) and (ExtractFileName(Target) = DesktopExe) then
-    Result := ShortcutHasTarget(Path, InstallRoot + '\' + DesktopExe);
+  if Result or (PreviousDir = '') then Exit;
+  if not SameText(ExtractFileName(Target), DesktopExe) then
+  begin
+    if (PreviousRoot <> '') and (OldUninstaller <> '') then
+      Result := ShortcutHasTarget(Path, OldUninstaller);
+    Exit;
+  end;
+  Result := ShortcutHasTarget(Path, PreviousDir + '\' + DesktopExe);
+  EntryRoot := PreviousRoot;
+  // 卸载路径继续使用其已核实的安装根。
+  if EntryRoot = '' then EntryRoot := InstallRoot;
+  if not Result and not SameInstallPath(EntryRoot, PreviousDir) then
+    Result := ShortcutHasTarget(Path, EntryRoot + '\' + DesktopExe);
 end;
 
 procedure UpdateShortcut(const Path, Target, Icon: String);
 var
   Created, Parameters: String;
 begin
-  if FileExists(Path) and not OwnsShortcut(Path, Target) and
-    not ((OldUninstaller <> '') and OwnsShortcut(Path, OldUninstaller)) then
+  if FileExists(Path) and not OwnsShortcut(Path, Target) then
     RaiseException('快捷方式已被其他程序占用：' + Path);
   if not ForceDirectories(ExtractFileDir(Path)) then RaiseException('无法创建快捷方式目录：' + Path);
   Parameters := '';
@@ -169,20 +181,25 @@ begin
   Result := '"' + Dir + '\' + DesktopExe + '" --update-activation "%1"';
 end;
 
-procedure GuardActivationIdentity;
+procedure GuardActivationIdentity(Protocol: Boolean);
 var
-  Command, Icon: String;
+  Target: String;
 begin
-  Command := ExistingValue('{#UpdateProtocolKey}\shell\open\command', '');
-  Icon := ExistingValue('{#UpdateAppIdKey}', 'IconUri');
-  if (not RegistryKeyMissing('{#UpdateProtocolKey}')) and
-    not (SameText(Command, ActivationCommand(PreviousDir)) or
-      (ExistingInstall and SameText(Command, ActivationCommand(InstallRoot)))) then
+  if Protocol then
+  begin
+    if RegistryKeyMissing('{#UpdateProtocolKey}') then Exit;
+    Target := ExistingValue('{#UpdateProtocolKey}\shell\open\command', '');
+    if SameText(Target, ActivationCommand(ActiveDir)) then Exit;
+    if (PreviousDir <> '') and (SameText(Target, ActivationCommand(PreviousDir)) or
+      SameText(Target, ActivationCommand(PreviousRoot))) then Exit;
     RaiseException('更新通知协议已有其他归属，未接管现有入口。');
-  if (not RegistryKeyMissing('{#UpdateAppIdKey}')) and
-    not (SameText(Icon, PreviousDir + '\' + DesktopExe) or
-      (ExistingInstall and SameText(Icon, InstallRoot + '\' + DesktopExe))) then
-    RaiseException('更新通知标识已有其他归属，未接管现有入口。');
+  end;
+  if RegistryKeyMissing('{#UpdateAppIdKey}') then Exit;
+  Target := ExistingValue('{#UpdateAppIdKey}', 'IconUri');
+  if SameText(Target, ActiveDir + '\' + DesktopExe) then Exit;
+  if (PreviousDir <> '') and (SameText(Target, PreviousDir + '\' + DesktopExe) or
+    SameText(Target, PreviousRoot + '\' + DesktopExe)) then Exit;
+  RaiseException('更新通知标识已有其他归属，未接管现有入口。');
 end;
 
 function LegacyCliOwnership: Boolean;
@@ -204,26 +221,53 @@ end;
 
 function CheckCliOwnership(Installing: Boolean): Boolean;
 var
-  Sha, RegisteredDigest: String;
+  Sha, Registered, RegisteredDigest, NewDigest, Source, Marker, Pending: String;
+  Size: Int64;
 begin
   Result := False;
+  CliMatchedDigest := '';
+  CliMatchedOwner := '';
+  CliMatchedPending := '';
   if not FileExists(Cli) then
   begin
-    if FileOrDirExists(Cli) or (PayloadAttributes(Cli) <> $FFFFFFFF) then
+    if Installing and (FileOrDirExists(Cli) or (PayloadAttributes(Cli) <> $FFFFFFFF)) then
       RaiseException('WindowsApps 中存在无法确认归属的 OCR 命令。');
     Exit;
   end;
   if (PayloadAttributes(Cli) and $410) = 0 then
   begin
-    Sha := DigestOf(Cli);
-    RegisteredDigest := Lowercase(ExistingValue('{#InstallLocationKey}', CliOwnerValue));
-    Result := ExistingInstall and (Sha <> '') and (Sha = RegisteredDigest) and
-      (Installing or (Sha = Lowercase('{#CliDigest}')));
+    Registered := ExistingValue('{#InstallLocationKey}', CliOwnerValue);
+    RegisteredDigest := Lowercase(Registered);
     if Installing then
     begin
+      Sha := DigestOf(Cli);
+      Result := ExistingInstall and (Sha <> '') and (Sha = RegisteredDigest);
       // 没有摘要的旧版只认可其 AppId 的旧卸载清单确认由原安装创建的固定入口。
       // 不运行未知命令，不覆盖别名、未经登记的副本或已与摘要失配的命令。
       if ExistingInstall and (RegisteredDigest = '') then Result := LegacyCliOwnership;
+    end
+    else
+    begin
+      if not ExistingInstall or (Length(RegisteredDigest) <> 64) or
+        not SameInstallPath(ExistingValue('{#InstallLocationKey}', 'InstallDir'), ActiveDir) then Exit;
+      CheckPathAncestors(ExtractFileDir(Cli));
+      NewDigest := Lowercase('{#CliDigest}');
+      Pending := '';
+      if RegisteredDigest <> NewDigest then
+      begin
+        // 升级尚未替换命令：旧摘要必须有登记，新摘要必须与本卸载器的包及实际载荷一致。
+        CheckPathAncestors(ActiveDir);
+        Source := ActiveDir + '\jchocr.exe';
+        Marker := ActiveDir + '\.jchtools-cli-pending';
+        Pending := RegisteredDigest + ':' + NewDigest;
+        if not FileSize64(Marker, Size) or (Size <> Length(Pending)) or (ReadMarker(Marker) <> Pending) or
+          ((PayloadAttributes(Source) and $410) <> 0) or (DigestOf(Source) <> NewDigest) then Exit;
+      end;
+      if ((PayloadAttributes(Cli) and $410) <> 0) or (DigestOf(Cli) <> RegisteredDigest) then Exit;
+      CliMatchedDigest := RegisteredDigest;
+      CliMatchedOwner := Registered;
+      CliMatchedPending := Pending;
+      Result := True;
     end;
   end;
   if Installing and not Result then RaiseException('WindowsApps 的 jchocr.exe 不是本安装的已知命令，未覆盖。');
@@ -231,11 +275,16 @@ end;
 
 procedure ApplyAutostart(const Mode: String);
 var
-  Params: String;
+  Params, SourceDir, SourceRoot: String;
   Code: Integer;
 begin
+  SourceDir := PreviousDir;
+  SourceRoot := PreviousRoot;
+  if SourceDir = '' then SourceDir := '-';
+  if SourceRoot = '' then SourceRoot := '-';
   Params := '--maintenance-autostart ' + Mode + ' ' + AddQuotes(InstallRoot) + ' ' +
-    AddQuotes(PreviousDir) + ' ' + Attempt;
+    AddQuotes(SourceDir) + ' ' + Attempt;
+  if Mode = 'upgrade' then Params := Params + ' ' + AddQuotes(SourceRoot);
 #ifdef ReviewRemediationRoot
   Params := Params + ' ' + AddQuotes('{#SnapRunKey}') + ' ' + AddQuotes('{#SnapApprovalKey}');
 #endif
@@ -342,14 +391,19 @@ begin
   RegisterValue('{#UninstallKey}', 'DisplayIcon', Target);
   UpdateShortcuts;
   try
-    GuardActivationIdentity;
+    GuardActivationIdentity(False);
     RegisterValue('{#UpdateAppIdKey}', 'DisplayName', '秒启工具箱');
     RegisterValue('{#UpdateAppIdKey}', 'IconUri', Target);
+  except
+    Log('通知标识保持不变：' + GetExceptionMessage);
+  end;
+  try
+    GuardActivationIdentity(True);
     RegisterValue('{#UpdateProtocolKey}', '', 'URL:秒启工具箱更新');
     RegisterValue('{#UpdateProtocolKey}', 'URL Protocol', '');
     RegisterValue('{#UpdateProtocolKey}\shell\open\command', '', ActivationCommand(ActiveDir));
   except
-    Log('通知入口保持不变：' + GetExceptionMessage);
+    Log('通知协议保持不变：' + GetExceptionMessage);
   end;
   if ExistingInstall then Mode := 'upgrade' else Mode := 'fresh';
   try

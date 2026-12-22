@@ -23,7 +23,9 @@ mod generated_ui {
 #[cfg(not(feature = "live"))]
 pub use generated_ui::*;
 #[cfg(feature = "live")]
-pub use jchtools_ui::{ProgressWindow, ResultWindow, SettingsWindow, SnapTheme};
+pub use jchtools_ui::{
+    ProgressWindow, ResultWindow, SettingsWindow, SnapTheme, UpdatePromptWindow,
+};
 
 /// 结果窗句柄：持有 Slint 组件，Drop 时自动释放（清文本即清引用）。
 pub struct ResultWindowHandle {
@@ -263,6 +265,91 @@ pub fn apply_progress_theme(window: &ProgressWindow) {
 /// 将 worker 设置窗主题同步到当前用户系统主题，供服务接线使用。
 pub fn apply_settings_theme(window: &SettingsWindow) {
     SnapTheme::get(window).invoke_apply_dark(system_theme_is_dark());
+}
+
+/// 将更新提示窗主题同步到当前用户系统主题，供服务接线使用。
+pub(crate) fn apply_update_prompt_theme(window: &UpdatePromptWindow) {
+    SnapTheme::get(window).invoke_apply_dark(system_theme_is_dark());
+}
+
+/// P-17：非激活显示更新提示窗，不打开主窗口或接管用户焦点。
+pub(crate) fn show_update_prompt(window: &UpdatePromptWindow) -> Result<(), String> {
+    window.show().map_err(|error| error.to_string())?;
+    let handle = window.window().window_handle();
+    if let Ok(handle) = handle.window_handle() {
+        if let RawWindowHandle::Win32(win) = handle.as_raw() {
+            ensure_prompt_visible_without_activation(
+                win.hwnd.get() as windows_sys::Win32::Foundation::HWND,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 隐藏更新提示窗并释放 Slint 对窗口的内部引用。
+pub(crate) fn hide_update_prompt(window: &UpdatePromptWindow) {
+    let _ = window.hide();
+}
+
+/// 更新提示窗当前是否可见，用于确认显示后才写入已提醒记录。
+pub(crate) fn update_prompt_visible(window: &UpdatePromptWindow) -> bool {
+    window.window().is_visible()
+}
+
+fn ensure_prompt_visible_without_activation(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow};
+    present_prompt_native(
+        hwnd,
+        // SAFETY: HWND 属于当前存活的更新提示窗。
+        |window, command| unsafe { ShowWindow(window, command) },
+        // SAFETY: 同步调整当前更新提示窗的层级。
+        |window, order, x, y, width, height, flags| unsafe {
+            SetWindowPos(window, order, x, y, width, height, flags)
+        },
+        // SAFETY: 读取当前线程最后一个 Win32 错误码，不访问指针。
+        || unsafe { GetLastError() },
+    );
+}
+
+fn present_prompt_native(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    show: impl FnOnce(windows_sys::Win32::Foundation::HWND, i32) -> i32,
+    mut set_order: impl FnMut(
+        windows_sys::Win32::Foundation::HWND,
+        windows_sys::Win32::Foundation::HWND,
+        i32,
+        i32,
+        i32,
+        i32,
+        u32,
+    ) -> i32,
+    last_error: impl FnOnce() -> u32,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    };
+    // 只显示与提升层级，不调用 SetForegroundWindow；提升后立即解除置顶。
+    let _ = show(hwnd, SW_SHOWNOACTIVATE);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    for (order, stage) in [(HWND_TOPMOST, "raise"), (HWND_NOTOPMOST, "unpin")] {
+        if set_order(hwnd, order, 0, 0, 0, 0, flags) == 0 {
+            let error = last_error();
+            tracing::warn!(
+                component = "update_prompt",
+                event = "update_prompt_raise_failed",
+                stage,
+                error,
+                "更新提示窗口调整显示层级失败"
+            );
+            return;
+        }
+    }
+    tracing::debug!(
+        component = "update_prompt",
+        event = "update_prompt_presented_without_activation",
+        "更新提示窗口已非激活显示"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

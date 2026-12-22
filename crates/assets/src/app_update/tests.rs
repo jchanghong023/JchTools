@@ -128,9 +128,9 @@ fn reclaim_waits_for_updates_and_retains_schedule_receipts_and_other_installatio
 
     let cancel = AtomicBool::new(false);
     let guard = lock(&dir)?.ok_or("未取得下载锁")?;
-    assert_eq!(run_with(&dir, &cancel, |_| false, |_| panic!("另一更新仍占用"), |_, _| Ok(()))?, Status::Checking);
+    assert_eq!(run_with(&dir, &cancel, |_| false, |_| panic!("另一更新仍占用"))?, Status::Checking);
     drop(guard);
-    assert_eq!(run_with(&dir, &cancel, |_| true, |_| panic!("交接尚未确认"), |_, _| Ok(()))?, Status::Installing);
+    assert_eq!(run_with(&dir, &cancel, |_| true, |_| panic!("交接尚未确认"))?, Status::Installing);
     assert!(stale_package.exists());
     assert!(dir.join("installer.part").exists());
 
@@ -144,7 +144,6 @@ fn reclaim_waits_for_updates_and_retains_schedule_receipts_and_other_installatio
             assert!(!dir.join("stable-index.part").exists());
             Ok(None)
         },
-        |_, _| Ok(()),
     )?;
     #[cfg(windows)]
     assert_eq!(fs::read(occupied_file.0).map_err(io_error)?, b"opened");
@@ -397,8 +396,7 @@ fn progress_replacement_invalidates_display_cache_but_launch_always_revalidates(
 }
 
 #[test]
-fn update_progress_persists_and_notification_failure_does_not_discard_ready_installer(
-) -> Result<(), String> {
+fn ready_result_releases_install_lock_without_spending_prompt_or_legacy_ticket() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(io_error)?;
     let dir = tmp.path();
     let version = "99.0.0";
@@ -416,16 +414,14 @@ fn update_progress_persists_and_notification_failure_does_not_discard_ready_inst
             transfer::cache_fixture(dir, version, b"installer");
             Ok(Some(version.into()))
         },
-        |notified_dir, notified_version| {
-            assert_eq!(notified_dir, dir);
-            assert_eq!(notified_version, version);
-            assert_eq!(shared_status(dir), Status::Ready(version.into()));
-            assert_eq!(observe(dir)?, Status::Checking, "锁释放前不允许立即安装");
-            Err("通知不可用".into())
-        },
     )?;
     assert_eq!(actual, Status::Ready(version.into()));
-    assert_eq!(observe(dir)?, Status::Ready(version.into()));
+    assert_eq!(shared_status(dir), actual);
+    assert_eq!(observe(dir)?, actual);
+    assert!(!dir.join("notification").exists());
+    assert!(!notification::shown_at(dir, version)?);
+    launch(dir, version, Uuid::new_v4(), |_| Ok(false), |_, _| Ok(42))?;
+    assert_eq!(shared_status(dir), Status::Installing);
     Ok(())
 }
 
@@ -448,7 +444,6 @@ fn cancelled_failed_and_current_updates_persist_distinct_outcomes() -> Result<()
                 cancel.store(cancelled, Ordering::Release);
                 fetch
             },
-            |_, _| panic!("未就绪的版本不得弹出安装通知"),
         )?;
         assert_eq!(actual, expected);
         assert_eq!(observe(dir)?, expected);
@@ -515,9 +510,7 @@ fn manual_check_reports_cache_and_persistence_errors_without_starting_download(
     let dir = tmp.path();
     fs::create_dir(dir.join("progress.json")).map_err(io_error)?;
     let failed = manual_check(Ok(dir.to_owned()), |cache, cancel| {
-        run_with(cache, cancel, |_| false, |_| panic!("无法保存状态时不可下载"), |_, _| {
-            panic!("无可用更新")
-        })
+        run_with(cache, cancel, |_| false, |_| panic!("无法保存状态时不可下载"))
     });
     assert!(matches!(failed, Status::Failed(reason) if reason.contains("无法访问更新缓存")));
     assert_eq!(fs::read_dir(dir).map_err(io_error)?.count(), 2, "只保留原目录和更新锁");
@@ -539,7 +532,7 @@ fn a_live_installer_blocks_duplicate_clicks_and_downloads_even_with_a_receipt() 
     let receipt = dir.join(format!("installer-{}.result", id.simple()));
     fs::write(&receipt, "cancelled").map_err(io_error)?;
     let status = run_with(dir, &AtomicBool::new(false), |dir| settle(dir, running),
-        |_| panic!("正在安装不应下载"), |_, _| panic!("正在安装不应重复通知"))?;
+        |_| panic!("正在安装不应下载"))?;
     assert_eq!(status, Status::Installing);
     assert!(launch(dir, version, Uuid::new_v4(), running, |_, _| {
         panic!("原安装器未退出，不得启动第二个")
@@ -643,7 +636,6 @@ fn completed_download_remains_available_after_temporary_progress_write_failure(
             transfer::cache_fixture(dir, "99.0.0", b"installer");
             Ok(Some("99.0.0".into()))
         },
-        |_, _| Ok(()),
     )?;
     assert_eq!(result, Status::Ready("99.0.0".into()));
     assert_eq!(observe(dir)?, result);

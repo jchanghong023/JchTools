@@ -1,7 +1,7 @@
 //! 会议预约界面。网络、凭据和状态读写都由工作线程执行。
 use chrono::{Datelike, NaiveDate};
 use jchtools_meeting_booking::{self as mb, Form, Phase, Task};
-use jchtools_ui::{AppWindow, Meeting, MeetingRoom, PageKey};
+use jchtools_ui::{AppWindow, Meeting, MeetingFormErrors, MeetingRoom, PageKey};
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel};
 use std::{
     collections::BTreeSet,
@@ -146,34 +146,93 @@ struct FormInput<'a> {
     immediate: bool,
 }
 
+const LOCATION_REQUIRED: &str = "请填写会议地点";
+const PEOPLE_POSITIVE: &str = "最少人数须为正整数";
+const INTERVAL_POSITIVE: &str = "轮询间隔须为正整数";
+
+fn positive_number(input: &str) -> Option<u32> {
+    input.trim().parse().ok().filter(|&number| number > 0)
+}
+
+fn set_schedule_errors(errors: &mut MeetingFormErrors, schedule: mb::ScheduleErrors) {
+    errors.date = schedule.date.into();
+    errors.start_time = schedule.start_time.into();
+    errors.end_time = schedule.end_time.into();
+}
+
+fn refresh_appointment_errors(v: &Meeting<'_>, at: i64) {
+    let mut errors = v.get_form_errors();
+    if !errors.date.is_empty() || !errors.start_time.is_empty() || !errors.end_time.is_empty() {
+        let schedule = mb::schedule_errors(
+            v.get_date().as_str(),
+            v.get_start_time().as_str(),
+            v.get_end_time().as_str(),
+            at,
+        );
+        if !errors.date.is_empty() {
+            errors.date = schedule.date.into();
+        }
+        if !errors.start_time.is_empty() {
+            errors.start_time = schedule.start_time.into();
+        }
+        if !errors.end_time.is_empty() {
+            errors.end_time = schedule.end_time.into();
+        }
+    }
+    if !errors.interval.is_empty() && positive_number(v.get_interval().as_str()).is_some() {
+        errors.interval = "".into();
+    }
+    v.set_form_errors(errors);
+}
+
 impl FormInput<'_> {
-    fn parse(self, selection: impl FnOnce() -> Option<BTreeSet<String>>) -> mb::Result<Form> {
-        let capacity = self
-            .people
-            .trim()
-            .parse()
-            .map_err(|_| "最少人数须为正整数")?;
-        let interval = self
-            .interval
-            .trim()
-            .parse()
-            .map_err(|_| "轮询间隔须为正整数")?;
-        Ok(Form {
-            keyword: self.location.trim().to_owned(),
-            capacity,
-            date: self.date.to_owned(),
-            from: self.start_time.to_owned(),
-            to: self.end_time.to_owned(),
-            topic: self.topic.to_owned(),
-            interval,
-            minutes: self.unit == 1,
-            immediate: self.immediate,
-            selection: selection(),
-        })
+    fn parse(
+        self,
+        at: i64,
+        selection: impl FnOnce() -> Option<BTreeSet<String>>,
+    ) -> Result<Form, MeetingFormErrors> {
+        let location = self.location.trim();
+        let capacity = positive_number(self.people);
+        let interval = positive_number(self.interval);
+        let schedule = mb::schedule_errors(self.date, self.start_time, self.end_time, at);
+        match (capacity, interval) {
+            (Some(capacity), Some(interval))
+                if !location.is_empty()
+                    && schedule.date.is_empty()
+                    && schedule.start_time.is_empty()
+                    && schedule.end_time.is_empty() =>
+            {
+                return Ok(Form {
+                    keyword: location.to_owned(),
+                    capacity,
+                    date: self.date.to_owned(),
+                    from: self.start_time.to_owned(),
+                    to: self.end_time.to_owned(),
+                    topic: self.topic.to_owned(),
+                    interval,
+                    minutes: self.unit == 1,
+                    immediate: self.immediate,
+                    selection: selection(),
+                });
+            }
+            _ => {}
+        }
+        let mut errors = MeetingFormErrors {
+            location: match location.is_empty() {
+                true => LOCATION_REQUIRED,
+                false => "",
+            }
+            .into(),
+            people: if capacity.is_none() { PEOPLE_POSITIVE } else { "" }.into(),
+            interval: if interval.is_none() { INTERVAL_POSITIVE } else { "" }.into(),
+            ..Default::default()
+        };
+        set_schedule_errors(&mut errors, schedule);
+        Err(errors)
     }
 }
 
-fn form(v: &Meeting<'_>) -> mb::Result<Form> {
+fn form(v: &Meeting<'_>, at: i64) -> Result<Form, MeetingFormErrors> {
     FormInput {
         location: v.get_location().as_str(),
         people: v.get_people().as_str(),
@@ -185,7 +244,7 @@ fn form(v: &Meeting<'_>) -> mb::Result<Form> {
         unit: v.get_unit(),
         immediate: v.get_immediate(),
     }
-    .parse(|| v.get_specific().then(|| choices(v.get_rooms().iter())))
+    .parse(at, || v.get_specific().then(|| choices(v.get_rooms().iter())))
 }
 fn reset(v: &Meeting<'_>, tomorrow: impl FnOnce() -> NaiveDate) {
     v.set_fresh(true);
@@ -197,6 +256,7 @@ fn reset(v: &Meeting<'_>, tomorrow: impl FnOnce() -> NaiveDate) {
     rows(v, Vec::new());
     v.set_status("尚未启动".into());
     v.set_error("".into());
+    v.set_form_errors(MeetingFormErrors::default());
 }
 
 struct ShownTask<'a> {
@@ -270,6 +330,7 @@ fn present(v: &Meeting<'_>, t: &Task, rev: &Revisions, tomorrow: impl FnOnce() -
         v.set_task_id(t.id.as_str().into());
         v.set_fresh(false);
         if let Some((f, date_value)) = update.restore {
+            v.set_form_errors(MeetingFormErrors::default());
             v.set_location(f.keyword.as_str().into());
             v.set_people(f.capacity.to_string().into());
             if let Some(d) = date_value {
@@ -487,8 +548,8 @@ fn prepare_booking(
     action: BookingAction,
     pending: bool,
     saving: bool,
-    form: impl FnOnce() -> mb::Result<Form>,
-) -> mb::Result<Option<BookingRequest>> {
+    form: impl FnOnce() -> Result<Form, MeetingFormErrors>,
+) -> Result<Option<BookingRequest>, MeetingFormErrors> {
     if pending || saving {
         return Ok(None);
     }
@@ -503,15 +564,20 @@ fn begin_booking(
     v: &Meeting<'_>,
     rev: &Revisions,
     action: BookingAction,
+    now: impl FnOnce() -> i64,
 ) -> Option<BookingRequest> {
-    let request = match prepare_booking(action, v.get_pending(), v.get_saving(), || form(v)) {
+    let request = match prepare_booking(action, v.get_pending(), v.get_saving(), || form(v, now())) {
         Ok(Some(request)) => request,
         Ok(None) => return None,
-        Err(error) => {
-            v.set_error(error.into());
+        Err(errors) => {
+            v.set_error("".into());
+            v.set_form_errors(errors);
             return None;
         }
     };
+    if matches!(request, BookingRequest::Start(_)) {
+        v.set_form_errors(MeetingFormErrors::default());
+    }
     v.set_error("".into());
     v.set_pending(true);
     rev.invalidate_status();
@@ -522,28 +588,34 @@ fn finish_booking(
     v: &Meeting<'_>,
     rev: &Revisions,
     snapshot: mb::Result<Snapshot>,
-    outcome: mb::Result<()>,
+    outcome: Result<(), mb::StartError>,
     tomorrow: impl FnOnce() -> NaiveDate,
 ) {
     v.set_pending(false);
     apply(v, rev, snapshot, tomorrow);
-    if let Err(error) = outcome {
-        v.set_error(error.into());
+    match outcome {
+        Ok(()) => {}
+        Err(mb::StartError::Operation(error)) => v.set_error(error.into()),
+        Err(mb::StartError::Schedule(schedule)) => {
+            let mut errors = v.get_form_errors();
+            set_schedule_errors(&mut errors, schedule);
+            v.set_form_errors(errors);
+        }
     }
 }
 
 fn execute_booking(
     request: BookingRequest,
     target: &str,
-    start: impl FnOnce(Form, &str) -> mb::Result<()>,
+    start: impl FnOnce(Form, &str) -> Result<(), mb::StartError>,
     stop: impl FnOnce(&str) -> mb::Result<()>,
     erase: impl FnOnce(&str) -> mb::Result<()>,
     refresh: impl FnOnce() -> mb::Result<Snapshot>,
-) -> (mb::Result<()>, mb::Result<Snapshot>) {
+) -> (Result<(), mb::StartError>, mb::Result<Snapshot>) {
     let outcome = match request {
         BookingRequest::Start(form) => start(form, target),
-        BookingRequest::Stop => stop(target),
-        BookingRequest::Erase => erase(target),
+        BookingRequest::Stop => stop(target).map_err(mb::StartError::Operation),
+        BookingRequest::Erase => erase(target).map_err(mb::StartError::Operation),
     };
     (outcome, refresh())
 }
@@ -572,20 +644,18 @@ fn change_page(v: &Meeting<'_>, rev: &Revisions, screen: PageKey) -> PollMode {
     }
 }
 
-fn search_error(v: &Meeting<'_>) -> Option<&'static str> {
-    if v.get_location().trim().is_empty() {
-        Some("请填写会议地点")
-    } else if v
-        .get_people()
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .is_none_or(|capacity| capacity == 0)
-    {
-        Some("最少人数须为正整数")
-    } else {
-        None
+fn update_search_errors(v: &Meeting<'_>, report_invalid: bool) -> bool {
+    let has_location = !v.get_location().trim().is_empty();
+    let has_capacity = positive_number(v.get_people().as_str()).is_some();
+    let mut errors = v.get_form_errors();
+    if report_invalid || !errors.location.is_empty() {
+        errors.location = if has_location { "" } else { LOCATION_REQUIRED }.into();
     }
+    if report_invalid || !errors.people.is_empty() {
+        errors.people = if has_capacity { "" } else { PEOPLE_POSITIVE }.into();
+    }
+    v.set_form_errors(errors);
+    has_location && has_capacity
 }
 
 fn prepare_search(
@@ -599,16 +669,10 @@ fn prepare_search(
         rows(v, Vec::new());
     }
     v.set_error("".into());
-    let specific = v.get_specific();
-    if let Some(error) = search_error(v) {
-        v.set_querying(false);
-        if report_invalid {
-            v.set_error(error.into());
-        }
-        return None;
-    }
-    v.set_querying(specific);
-    specific.then_some(version)
+    let valid = update_search_errors(v, report_invalid);
+    let query = valid && v.get_specific() && !v.get_saved().is_empty();
+    v.set_querying(query);
+    query.then_some(version)
 }
 
 fn new_draft(v: &Meeting<'_>, rev: &Revisions, tomorrow: impl FnOnce() -> NaiveDate) {
@@ -630,7 +694,7 @@ enum Completion {
     Search(u64, BTreeSet<String>, mb::Result<Vec<mb::Room>>),
     TestLogin(u64, mb::Result<()>),
     Configure(mb::Result<Snapshot>, Option<&'static str>),
-    Booking(mb::Result<()>, mb::Result<Snapshot>),
+    Booking(Result<(), mb::StartError>, mb::Result<Snapshot>),
 }
 
 trait BookingBackend {
@@ -644,7 +708,7 @@ trait BookingBackend {
     ) -> mb::Result<Vec<mb::Room>>;
     fn test_login(&self, user: &str, password: &str, cancel: &dyn Fn() -> bool) -> mb::Result<()>;
     fn configure(&self, pair: Option<(&str, &str)>) -> mb::Result<()>;
-    fn start(&self, form: Form, epoch: &str) -> mb::Result<()>;
+    fn start(&self, form: Form, epoch: &str) -> Result<(), mb::StartError>;
     fn stop(&self, id: &str) -> mb::Result<()>;
     fn clear_logs(&self, id: &str) -> mb::Result<()>;
 }
@@ -672,7 +736,7 @@ impl Job {
     }
 
     fn booking(v: &Meeting<'_>, rev: &Revisions, action: BookingAction) -> Option<Self> {
-        let request = begin_booking(v, rev, action)?;
+        let request = begin_booking(v, rev, action, mb::now)?;
         let target = match request {
             BookingRequest::Start(_) => v.get_epoch(),
             BookingRequest::Stop | BookingRequest::Erase => v.get_task_id(),
@@ -795,6 +859,10 @@ fn route_action(
                 action == "query",
             )));
         }
+        "schedule" => {
+            refresh_appointment_errors(v, mb::now());
+            return None;
+        }
         "new" => {
             new_draft(v, rev, tomorrow);
             return Some(Effect::Search(None));
@@ -832,7 +900,7 @@ impl BookingBackend for SystemBackend {
         mb::configure(pair)
     }
 
-    fn start(&self, form: Form, epoch: &str) -> mb::Result<()> {
+    fn start(&self, form: Form, epoch: &str) -> Result<(), mb::StartError> {
         mb::start(form, epoch)
     }
 
@@ -997,7 +1065,9 @@ pub(super) fn wire(ui: &AppWindow) -> Rc<Observer> {
     let weak = ui.as_weak();
     v.on_set_date(move |year, month, day| {
         if let Some(ui) = weak.upgrade() {
-            pick_date(&ui.global::<Meeting<'_>>(), year, month, day);
+            let v = ui.global::<Meeting<'_>>();
+            pick_date(&v, year, month, day);
+            refresh_appointment_errors(&v, mb::now());
         }
     });
     v.on_part(|s, i| time_part(s.as_str(), i));
@@ -1089,7 +1159,7 @@ mod tests {
             Ok(())
         }
 
-        fn start(&self, form: Form, epoch: &str) -> mb::Result<()> {
+        fn start(&self, form: Form, epoch: &str) -> Result<(), mb::StartError> {
             let mut state = self.0.borrow_mut();
             if epoch != state.1 {
                 return Err("账号已切换".into());
@@ -1294,6 +1364,8 @@ mod tests {
             PageKey::Meeting,
             tomorrow,
         );
+        date(&view, mb::tomorrow());
+        view.set_location("主楼".into());
         view.set_people("8".into());
         view.set_interval("3".into());
         view.set_topic("评审".into());
@@ -1363,7 +1435,7 @@ mod tests {
         task.id = "a".into();
         task.phase = Phase::Stopping;
         task.form = input()
-            .parse(|| Some(BTreeSet::from(["旧房间".into()])))
+            .parse(0, || Some(BTreeSet::from(["旧房间".into()])))
             .unwrap();
         task.logs = ["正在停止".into()].into();
         let snapshot = read_snapshot(
@@ -1382,12 +1454,13 @@ mod tests {
             (view.get_year(), view.get_month(), view.get_day()),
             (2028, 2, 29)
         );
+        let restored = form(&view, 0).unwrap();
         assert_eq!(
-            form(&view).unwrap().selection,
+            restored.selection,
             Some(BTreeSet::new()),
             "旧任务的房间须重新查询"
         );
-        assert_eq!(form(&view).unwrap().from, "09:05");
+        assert_eq!(restored.from, "09:05");
 
         view.set_password("正在编辑".into());
         view.set_location("新地点".into());
@@ -1449,6 +1522,7 @@ mod tests {
         view.set_location("  主楼 ".into());
         view.set_people(" 12 ".into());
         view.set_epoch("e".into());
+        view.set_saved("甲".into());
         let first = prepare_search(&view, &rev, false, false).unwrap();
         finish_search(
             &view,
@@ -1514,6 +1588,7 @@ mod tests {
         view.set_location("  ".into());
         view.set_people("10".into());
         view.set_epoch("e".into());
+        view.set_saved("甲".into());
 
         observer.action(
             &ui,
@@ -1529,7 +1604,9 @@ mod tests {
             || false,
             |_| panic!("无效条件不应提交手动查询"),
         );
-        assert_eq!(view.get_error().as_str(), "请填写会议地点");
+        assert_eq!(view.get_form_errors().location.as_str(), "请填写会议地点");
+        assert!(view.get_error().is_empty());
+        assert_eq!(view.get_location().as_str(), "  ");
         assert!(!view.get_querying());
 
         view.set_location("主楼".into());
@@ -1548,11 +1625,15 @@ mod tests {
             || false,
             |_| panic!("无效人数不应提交手动查询"),
         );
-        assert_eq!(view.get_error().as_str(), "最少人数须为正整数");
+        assert_eq!(view.get_form_errors().people.as_str(), "最少人数须为正整数");
+        assert!(view.get_form_errors().location.is_empty());
 
         view.set_people(" 12 ".into());
+        view.set_start_time("无效".into());
+        view.set_interval("-1".into());
         let version = search_version(&view, rev, "filter");
-        assert!(view.get_querying());
+        assert!(view.get_querying(), "查房不校验预约时间和间隔");
+        assert_eq!(view.get_form_errors(), Default::default());
         finish_search(
             &view,
             rev,
@@ -1579,18 +1660,145 @@ mod tests {
     }
 
     #[test]
+    fn room_queries_without_an_account_do_not_launch() {
+        let ui = model();
+        let view = ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        view.set_specific(true);
+        view.set_location("主楼".into());
+
+        assert!(prepare_search(&view, &rev, true, false).is_none());
+        assert!(prepare_search(&view, &rev, false, true).is_none());
+        assert!(!view.get_querying());
+        assert_eq!(view.get_form_errors(), Default::default());
+    }
+
+    #[test]
+    fn appointment_errors_stay_with_the_draft_until_their_fields_are_corrected() {
+        let ui = model();
+        let view = ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        let at = tomorrow()
+            .pred_opt()
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        view.set_location(" ".into());
+        view.set_people("0".into());
+        view.set_date("2028-02-30".into());
+        view.set_start_time("24:00".into());
+        view.set_end_time("9:60".into());
+        view.set_interval("-1".into());
+        view.set_topic("草稿主题".into());
+
+        assert!(begin_booking(&view, &rev, BookingAction::Start, || at).is_none());
+        let errors = view.get_form_errors();
+        assert_eq!(errors.location.as_str(), "请填写会议地点");
+        assert_eq!(errors.people.as_str(), "最少人数须为正整数");
+        assert_eq!(errors.date.as_str(), "会议日期无效");
+        assert!(errors.start_time.as_str().starts_with("开始时间"));
+        assert!(errors.end_time.as_str().starts_with("结束时间"));
+        assert_eq!(errors.interval.as_str(), "轮询间隔须为正整数");
+        assert!(view.get_error().is_empty() && !view.get_pending());
+        assert_eq!(view.get_date().as_str(), "2028-02-30");
+        assert_eq!(view.get_end_time().as_str(), "9:60");
+
+        view.set_start_time("25:00".into());
+        refresh_appointment_errors(&view, at);
+        assert_eq!(view.get_form_errors(), errors);
+        pick_date(&view, 2028, 6, 12);
+        view.set_start_time("11:00".into());
+        view.set_end_time("10:00".into());
+        view.set_interval("5".into());
+        refresh_appointment_errors(&view, at);
+
+        let errors = view.get_form_errors();
+        assert!(errors.date.is_empty() && errors.start_time.is_empty() && errors.interval.is_empty());
+        assert_eq!(errors.end_time.as_str(), "结束时间须晚于当天的开始时间");
+        assert_eq!(errors.people.as_str(), "最少人数须为正整数");
+
+        view.set_start_time("9".into());
+        refresh_appointment_errors(&view, at);
+        assert!(view.get_form_errors().end_time.is_empty());
+        view.set_location(" 主楼 ".into());
+        view.set_people("12".into());
+        prepare_search(&view, &rev, true, false);
+        let Some(BookingRequest::Start(form)) =
+            begin_booking(&view, &rev, BookingAction::Start, || at)
+        else {
+            panic!("更正字段后应允许启动");
+        };
+        assert_eq!(view.get_form_errors(), Default::default());
+        assert_eq!(form.topic, "草稿主题");
+        assert_eq!(form.keyword, "主楼");
+        assert_eq!(view.get_location().as_str(), " 主楼 ");
+        assert_eq!(view.get_start_time().as_str(), "9");
+    }
+
+    #[test]
+    fn an_elapsed_appointment_start_is_reported_on_start_time_only() {
+        let ui = model();
+        let view = ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        apply(
+            &view,
+            &rev,
+            Ok(("甲".into(), "epoch".into(), Task::default())),
+            tomorrow,
+        );
+        let at = tomorrow()
+            .and_hms_opt(1, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        view.set_location("主楼".into());
+        view.set_topic("保留我".into());
+        let request = begin_booking(&view, &rev, BookingAction::Start, || at - 1).unwrap();
+        let (outcome, snapshot) = execute_booking(
+            request,
+            "epoch",
+            |form, _| {
+                Err(mb::StartError::Schedule(mb::schedule_errors(
+                    &form.date, &form.from, &form.to, at,
+                )))
+            },
+            |_| panic!("启动不会停止预约"),
+            |_| panic!("启动不会清除历史"),
+            || Ok(("甲".into(), "epoch".into(), Task::default())),
+        );
+        finish_booking(&view, &rev, snapshot, outcome, tomorrow);
+        assert_eq!(view.get_topic().as_str(), "保留我");
+        assert!(view.get_error().is_empty());
+        assert_eq!(
+            view.get_form_errors().start_time.as_str(),
+            "会议开始时间已到，请重新选择"
+        );
+        assert!(begin_booking(&view, &rev, BookingAction::Start, || at).is_none());
+        assert_eq!(
+            view.get_form_errors().start_time.as_str(),
+            "会议开始时间已到，请重新选择"
+        );
+        assert!(view.get_form_errors().date.is_empty() && !view.get_pending());
+        pick_date(&view, 2028, 6, 13);
+        refresh_appointment_errors(&view, at);
+        assert!(view.get_form_errors().start_time.is_empty());
+    }
+
+    #[test]
     fn failed_command_refreshes_task_state_without_hiding_operation_error() {
         let ui = model();
         let view = ui.global::<Meeting<'_>>();
         let rev = Revisions::default();
         view.set_people("-1".into());
-        assert!(begin_booking(&view, &rev, BookingAction::Start).is_none());
-        assert_eq!(view.get_error().as_str(), "最少人数须为正整数");
+        assert!(begin_booking(&view, &rev, BookingAction::Start, || 0).is_none());
+        assert_eq!(view.get_form_errors().people.as_str(), "最少人数须为正整数");
         assert!(!view.get_pending());
 
-        let request = begin_booking(&view, &rev, BookingAction::Stop).unwrap();
+        let request = begin_booking(&view, &rev, BookingAction::Stop, || 0).unwrap();
         assert!(view.get_pending());
-        assert!(begin_booking(&view, &rev, BookingAction::Erase).is_none());
+        assert!(begin_booking(&view, &rev, BookingAction::Erase, || 0).is_none());
         let stop_attempted = std::cell::Cell::new(false);
         let (outcome, snapshot) = execute_booking(
             request,
@@ -1620,14 +1828,14 @@ mod tests {
         let rev = Revisions::default();
         let mut task = Task::default();
         task.id = "draft".into();
-        task.form = input().parse(|| None).unwrap();
+        task.form = input().parse(0, || None).unwrap();
         apply(
             &view,
             &rev,
             Ok(("账号".into(), "epoch".into(), task.clone())),
             tomorrow,
         );
-        let request = begin_booking(&view, &rev, BookingAction::Start).unwrap();
+        let request = begin_booking(&view, &rev, BookingAction::Start, || 0).unwrap();
         let (outcome, snapshot) = execute_booking(
             request,
             "epoch",
@@ -1654,7 +1862,7 @@ mod tests {
         let rev = Revisions::default();
         let mut task = Task::default();
         task.id = "booked".into();
-        task.form = input().parse(|| None).unwrap();
+        task.form = input().parse(0, || None).unwrap();
         task.phase = Phase::Running;
         task.logs = ["旧历史".into()].into();
         apply(
@@ -1663,7 +1871,7 @@ mod tests {
             Ok(("账号".into(), "epoch".into(), task.clone())),
             tomorrow,
         );
-        let request = begin_booking(&view, &rev, BookingAction::Erase).unwrap();
+        let request = begin_booking(&view, &rev, BookingAction::Erase, || 0).unwrap();
         let erased = std::cell::Cell::new(false);
         let (outcome, snapshot) = execute_booking(
             request,
@@ -1715,7 +1923,7 @@ mod tests {
 
     #[test]
     fn appointment_form_does_not_erase_the_distinction_between_any_and_no_rooms() {
-        let mut form = input().parse(|| Some(BTreeSet::new())).unwrap();
+        let mut form = input().parse(0, || Some(BTreeSet::new())).unwrap();
         assert_eq!(form.keyword, "研发中心");
         assert_eq!((form.capacity, form.interval), (8, 3));
         assert!(form.minutes && form.immediate);
@@ -1728,7 +1936,7 @@ mod tests {
 
         let selected = BTreeSet::from(["room-2".into()]);
         assert_eq!(
-            input().parse(|| Some(selected.clone())).unwrap().selection,
+            input().parse(0, || Some(selected.clone())).unwrap().selection,
             Some(selected)
         );
         let form = FormInput {
@@ -1736,7 +1944,7 @@ mod tests {
             immediate: false,
             ..input()
         }
-        .parse(|| None)
+        .parse(0, || None)
         .unwrap();
         assert!(form.selection.is_none());
         assert!(!form.minutes && !form.immediate);
@@ -1746,15 +1954,15 @@ mod tests {
     fn editable_number_errors_do_not_start_an_appointment() {
         for people in ["", "-1", "1.5", "4294967296"] {
             let result =
-                FormInput { people, ..input() }.parse(|| panic!("人数错误时不取选中的会议室"));
-            assert_eq!(result.err().as_deref(), Some("最少人数须为正整数"));
+                FormInput { people, ..input() }.parse(0, || panic!("人数错误时不取选中的会议室"));
+            assert_eq!(result.err().unwrap().people.as_str(), "最少人数须为正整数");
         }
         let result = FormInput {
             interval: "-2",
             ..input()
         }
-        .parse(|| panic!("间隔错误时不取选中的会议室"));
-        assert_eq!(result.err().as_deref(), Some("轮询间隔须为正整数"));
+        .parse(0, || panic!("间隔错误时不取选中的会议室"));
+        assert_eq!(result.err().unwrap().interval.as_str(), "轮询间隔须为正整数");
     }
 
     #[test]
@@ -1818,7 +2026,7 @@ mod tests {
         let mut task = Task::default();
         task.id = "a".into();
         task.form = input()
-            .parse(|| Some(BTreeSet::from(["old".into()])))
+            .parse(0, || Some(BTreeSet::from(["old".into()])))
             .unwrap();
         task.logs = ["最新结果".into(), "之前结果".into()].into();
         task.phase = Phase::Failed;
@@ -1941,11 +2149,14 @@ mod tests {
             assert!(matches!(request, Ok(None)));
         }
         let request = prepare_booking(BookingAction::Start, false, false, || {
-            Err("最少人数须为正整数".into())
+            Err(MeetingFormErrors {
+                people: "最少人数须为正整数".into(),
+                ..Default::default()
+            })
         });
-        assert!(matches!(request, Err(error) if error == "最少人数须为正整数"));
+        assert!(matches!(request, Err(error) if error.people.as_str() == "最少人数须为正整数"));
         let request = prepare_booking(BookingAction::Start, false, false, || {
-            input().parse(|| None)
+            input().parse(0, || None)
         });
         assert!(matches!(request, Ok(Some(BookingRequest::Start(form))) if form.capacity == 8));
         let request = prepare_booking(BookingAction::Stop, false, false, || {
@@ -2035,6 +2246,7 @@ mod tests {
         view.set_location("主楼".into());
         view.set_people("8".into());
         view.set_epoch("epoch".into());
+        view.set_saved("甲".into());
         let version = search_version(&view, &observer.rev, "query");
         let job = Job::search(&view, &observer.rev, version).unwrap();
         let worker = job.foreground(&observer.rev);

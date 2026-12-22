@@ -1,6 +1,83 @@
 use super::*;
+#[cfg(any(windows, test))]
+use std::time::Duration;
 
 const ATTEMPT: &str = "installer.attempt";
+/// 收尾中的更新锁、扫描或并发读取造成的短暂占用：有限次数退避等待。
+#[cfg(any(windows, test))]
+const RETRY_ATTEMPTS: u32 = 8;
+#[cfg(any(windows, test))]
+const RETRY_INITIAL: Duration = Duration::from_millis(50);
+#[cfg(any(windows, test))]
+const RETRY_MAX: Duration = Duration::from_millis(400);
+/// 启动成功不等于向导可见：有界等待安装器进程实际显示窗口。
+#[cfg(any(windows, test))]
+const WIZARD_ATTEMPTS: u32 = 100;
+#[cfg(any(windows, test))]
+const WIZARD_INTERVAL: Duration = Duration::from_millis(100);
+
+#[cfg(any(windows, test))]
+fn retry_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(3);
+    RETRY_INITIAL
+        .saturating_mul(1 << shift)
+        .min(RETRY_MAX)
+}
+
+#[cfg(any(windows, test))]
+enum Retry<T> {
+    Ready(T),
+    Transient(String),
+    Permanent(String),
+}
+
+#[cfg(any(windows, test))]
+fn retry_transient<T>(
+    stage: &'static str,
+    mut action: impl FnMut() -> Retry<T>,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<T, String> {
+    let mut attempt = 1;
+    loop {
+        match action() {
+            Retry::Ready(value) => {
+                if attempt > 1 {
+                    tracing::info!(
+                        event = "update_installer_retry_recovered",
+                        stage,
+                        attempts = attempt,
+                        "短暂占用已解除"
+                    );
+                }
+                return Ok(value);
+            }
+            Retry::Permanent(error) => return Err(error),
+            Retry::Transient(error) if attempt < RETRY_ATTEMPTS => {
+                let delay = retry_delay(attempt);
+                tracing::warn!(
+                    event = "update_installer_retry_wait",
+                    stage,
+                    attempt,
+                    wait_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    %error,
+                    "更新缓存短暂占用，等待后重试"
+                );
+                sleep(delay);
+                attempt += 1;
+            }
+            Retry::Transient(error) => {
+                tracing::warn!(
+                    event = "update_installer_retry_exhausted",
+                    stage,
+                    attempts = attempt,
+                    %error,
+                    "短暂占用等待超时"
+                );
+                return Err(error);
+            }
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Attempt {
@@ -114,20 +191,49 @@ pub(super) fn launch(
     running: impl FnOnce(&Path) -> io::Result<bool>,
     spawn: impl FnOnce(&Path, [&str; 2]) -> io::Result<u32>,
 ) -> Result<(), String> {
+    launch_with(dir, version, id, running, spawn, std::thread::sleep)
+}
+
+#[cfg(any(windows, test))]
+fn launch_with(
+    dir: &Path,
+    version: &str,
+    id: Uuid,
+    running: impl FnOnce(&Path) -> io::Result<bool>,
+    spawn: impl FnOnce(&Path, [&str; 2]) -> io::Result<u32>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), String> {
     let operation_id = id.simple().to_string();
     let _entered = jchtools_foundation::logging::operation_span_with_id("app_update", "install", &operation_id).entered();
     tracing::info!(event = "update_install_requested", version);
     #[cfg(windows)]
     let _pins = dir.ancestors().take(3).map(pin).collect::<Result<Vec<_>, _>>()
         .inspect_err(|reason| log_update_failure("install", "pin_cache", reason))?;
-    let _guard = lock(dir).and_then(|guard| guard.ok_or_else(|| "更新缓存正被使用".into()))
-        .inspect_err(|reason| log_update_failure("install", "acquire_install_lock", reason))?;
+    let _guard = retry_transient(
+        "acquire_install_lock",
+        || match lock(dir) {
+            Ok(Some(guard)) => Retry::Ready(guard),
+            Ok(None) => Retry::Transient("更新缓存正被使用".into()),
+            Err(error) => Retry::Permanent(error),
+        },
+        &mut sleep,
+    )
+    .inspect_err(|reason| log_update_failure("install", "acquire_install_lock", reason))?;
     if settle(dir, running) {
         tracing::info!(event = "update_installer_already_running");
         return Err("安装器仍在运行".into());
     }
-    let (package, _verified_file) = transfer::verified(dir, version)
-        .inspect_err(|reason| log_update_failure("install", "verify_installer", reason))?;
+    // 每次重试都重新打开并校验版本、大小和 SHA-256，不沿用上一次失败前的判断。
+    let (package, _verified_file) = retry_transient(
+        "verify_installer",
+        || match transfer::verified(dir, version) {
+            Ok(value) => Retry::Ready(value),
+            Err(error) if error.transient => Retry::Transient(error.message),
+            Err(error) => Retry::Permanent(error.message),
+        },
+        &mut sleep,
+    )
+    .inspect_err(|reason| log_update_failure("install", "verify_installer", reason))?;
     record(dir, &Status::Installing)
         .inspect_err(|reason| log_update_failure("install", "persist_installing", reason))?;
     let attempt = Attempt { id, package: package.file_name().ok_or("缺少安装包文件名")?.into() };
@@ -151,16 +257,189 @@ pub(super) fn launch(
     }
 }
 
+/// 短暂共享冲突有限等待；权限等其他失败不重试。
+#[cfg(any(windows, test))]
+fn spawn_with_retries(
+    package: &Path,
+    args: [&str; 2],
+    mut spawn: impl FnMut(&Path, [&str; 2]) -> io::Result<u32>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<u32> {
+    let mut attempt = 1;
+    loop {
+        match spawn(package, args) {
+            Ok(pid) => {
+                if attempt > 1 {
+                    tracing::info!(
+                        event = "update_installer_retry_recovered",
+                        stage = "spawn_installer",
+                        attempts = attempt,
+                        launcher_pid = pid,
+                        "安装器短暂占用已解除"
+                    );
+                }
+                return Ok(pid);
+            }
+            Err(error) if transfer::sharing_conflict(&error) && attempt < RETRY_ATTEMPTS => {
+                let delay = retry_delay(attempt);
+                tracing::warn!(
+                    event = "update_installer_retry_wait",
+                    stage = "spawn_installer",
+                    attempt,
+                    wait_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    error_type = ?error.kind(),
+                    error_code = error.raw_os_error(),
+                    "安装器文件被短暂占用，等待后重试"
+                );
+                sleep(delay);
+                attempt += 1;
+            }
+            Err(error) => {
+                if transfer::sharing_conflict(&error) {
+                    tracing::warn!(
+                        event = "update_installer_retry_exhausted",
+                        stage = "spawn_installer",
+                        attempts = attempt,
+                        error_type = ?error.kind(),
+                        error_code = error.raw_os_error(),
+                        "安装器文件占用等待超时"
+                    );
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// 独立确认安装器向导窗口，调用时已释放更新锁；超时和提前退出都视为未确认。
+#[cfg(any(windows, test))]
+fn confirm(
+    pid: u32,
+    mut visible: impl FnMut(u32) -> io::Result<bool>,
+    mut alive: impl FnMut(u32) -> io::Result<bool>,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let mut probe_reported = false;
+    for attempt in 1..=WIZARD_ATTEMPTS {
+        match visible(pid) {
+            Ok(true) => {
+                tracing::info!(
+                    event = "update_installer_wizard_visible",
+                    launcher_pid = pid,
+                    attempts = attempt
+                );
+                return true;
+            }
+            Ok(false) => (),
+            Err(error) => {
+                if !probe_reported {
+                    probe_reported = true;
+                    tracing::warn!(
+                        event = "update_installer_window_probe_failed",
+                        launcher_pid = pid,
+                        stage = "visible_window",
+                        error_type = ?error.kind(),
+                        error_code = error.raw_os_error()
+                    );
+                }
+            }
+        }
+        match alive(pid) {
+            Ok(true) => (),
+            Ok(false) => {
+                tracing::warn!(
+                    event = "update_installer_exited_before_wizard",
+                    launcher_pid = pid,
+                    attempts = attempt,
+                    disposition = "retain_install_entry",
+                    "安装器在向导显示前退出"
+                );
+                return false;
+            }
+            Err(error) => {
+                if !probe_reported {
+                    probe_reported = true;
+                    tracing::warn!(
+                        event = "update_installer_window_probe_failed",
+                        launcher_pid = pid,
+                        stage = "process_alive",
+                        error_type = ?error.kind(),
+                        error_code = error.raw_os_error()
+                    );
+                }
+            }
+        }
+        if attempt < WIZARD_ATTEMPTS {
+            sleep(WIZARD_INTERVAL);
+        }
+    }
+    tracing::warn!(
+        event = "update_installer_wizard_unconfirmed",
+        launcher_pid = pid,
+        attempts = WIZARD_ATTEMPTS,
+        reason = "timeout",
+        disposition = "retain_install_entry"
+    );
+    false
+}
+
+#[cfg(windows)]
+fn command(package: &Path, args: [&str; 2], detached: bool) -> io::Result<u32> {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(package);
+    command.args(args);
+    if detached {
+        // 后台自身位于关闭即终止的作业；脱离后停止后台不会连带结束安装向导。
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB);
+    }
+    command.spawn().map(|child| child.id())
+}
+
+#[cfg(windows)]
+fn install_with(version: &str, detached: bool) -> Result<(), String> {
+    let dir = directory().inspect_err(|reason| log_update_failure("install", "cache_directory", reason))?;
+    let id = Uuid::new_v4();
+    let operation_id = id.simple().to_string();
+    let mut launcher_pid = None;
+    launch(&dir, version, id, process::running, |package, args| {
+        let pid = spawn_with_retries(
+            package,
+            args,
+            |package, args| command(package, args, detached),
+            std::thread::sleep,
+        )?;
+        launcher_pid = Some(pid);
+        Ok(pid)
+    })?;
+    let Some(pid) = launcher_pid else {
+        return Err("安装器未返回进程标识".into());
+    };
+    let _entered = jchtools_foundation::logging::operation_span_with_id("app_update", "install_confirm", &operation_id).entered();
+    if confirm(pid, process::visible_window, process::alive, std::thread::sleep) {
+        Ok(())
+    } else {
+        Err("未确认安装向导已显示，可重新点击安装".into())
+    }
+}
+
 #[cfg(windows)]
 pub fn install(version: &str) -> Result<(), String> {
-    let dir = directory().inspect_err(|reason| log_update_failure("install", "cache_directory", reason))?;
-    launch(&dir, version, Uuid::new_v4(), process::running, |package, args| {
-        std::process::Command::new(package).args(args).spawn().map(|child| child.id())
-    })
+    install_with(version, false)
+}
+
+/// 常驻后台位于关闭即终止的作业中，必须用脱离作业的方式启动安装器。
+#[cfg(windows)]
+pub fn install_detached(version: &str) -> Result<(), String> {
+    install_with(version, true)
 }
 
 #[cfg(not(windows))]
 pub fn install(_: &str) -> Result<(), String> {
+    Err("当前平台不支持自动安装".into())
+}
+
+#[cfg(not(windows))]
+pub fn install_detached(_: &str) -> Result<(), String> {
     Err("当前平台不支持自动安装".into())
 }
 
@@ -169,11 +448,21 @@ mod process {
     use super::*;
     use std::ffi::{OsStr, OsString};
     use std::os::windows::{ffi::OsStringExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}};
-    use windows_sys::Win32::{
-        Foundation::{ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE},
-        System::{
-            Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
-            Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
+    use windows_sys::{
+        core::BOOL,
+        Win32::{
+            Foundation::{
+                ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, HANDLE, HWND, INVALID_HANDLE_VALUE,
+                LPARAM, STILL_ACTIVE,
+            },
+            System::{
+                Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
+                Threading::{
+                    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW,
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                },
+            },
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
         },
     };
 
@@ -232,5 +521,448 @@ mod process {
             return Err(io::Error::last_os_error());
         }
         Ok(OsString::from_wide(&path[..len as usize]).into())
+    }
+
+    /// 启动成功但向导可能因互斥量冲突或对话框创建失败立即退出。
+    pub(super) fn alive(pid: u32) -> io::Result<bool> {
+        // SAFETY: 仅查询受限信息，不请求终止权限。
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: 成功打开的句柄只交给一个所有者。
+        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut code = 0_u32;
+        // SAFETY: 句柄及输出缓冲区均有效。
+        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(code == u32::try_from(STILL_ACTIVE).unwrap_or(u32::MAX))
+    }
+
+    /// 仅统计属于该安装器进程的可见顶层窗口；归还向导的真实界面才算启动成功。
+    pub(super) fn visible_window(pid: u32) -> io::Result<bool> {
+        struct Search {
+            pid: u32,
+            found: bool,
+        }
+        unsafe extern "system" fn collect(window: HWND, param: LPARAM) -> BOOL {
+            // SAFETY: param 指向本次调用栈上的 Search，EnumWindows 同步回调期间有效。
+            let search = unsafe { &mut *(param as *mut Search) };
+            let mut owner = 0_u32;
+            // SAFETY: 窗口句柄由系统传入，输出缓冲区有效。
+            unsafe { GetWindowThreadProcessId(window, &raw mut owner) };
+            // SAFETY: 窗口句柄有效，可见性查询无副作用。
+            if owner == search.pid && unsafe { IsWindowVisible(window) } != 0 {
+                search.found = true;
+                return 0;
+            }
+            1
+        }
+        let mut search = Search { pid, found: false };
+        // SAFETY: 回调与参数在同步枚举期间有效。
+        let completed = unsafe { EnumWindows(Some(collect), std::ptr::from_mut(&mut search) as LPARAM) };
+        if completed == 0 && !search.found {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().is_some_and(|code| code != 0) {
+                return Err(error);
+            }
+        }
+        Ok(search.found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::capture_events;
+    use super::*;
+    use std::cell::RefCell;
+
+    fn package(dir: &Path, version: &str) -> PathBuf {
+        transfer::cache_fixture(dir, version, b"verified installer")
+    }
+
+    #[test]
+    fn launch_waits_for_the_update_lock_to_finish_and_then_spawns() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        let package = package(dir, version);
+        let id = Uuid::new_v4();
+        let expected_diagnostic = format!("/JchUpdateDiagnostic={}", id.simple());
+        let holder = RefCell::new(Some(lock(dir)?.ok_or("未取得更新锁")?));
+        let mut waits = 0_u32;
+        let (result, events) = capture_events(|| {
+            launch_with(
+                dir,
+                version,
+                id,
+                |_| Ok(false),
+                |spawned, args| {
+                    assert_eq!(spawned, package.as_path());
+                    assert_eq!(args[0], "/JchUpdate");
+                    assert_eq!(args[1], expected_diagnostic.as_str());
+                    Ok(4242)
+                },
+                |_| {
+                    waits += 1;
+                    holder.borrow_mut().take();
+                },
+            )
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(waits, 1, "锁释放后应立即继续，无需耗尽等待");
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_wait")
+                && event.contains("stage=acquire_install_lock")
+                && event.contains("attempt=1")),
+            "必须记录锁等待次数与阶段：{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_recovered")
+                && event.contains("stage=acquire_install_lock")
+                && event.contains("attempts=2")),
+            "必须记录等待后恢复：{events:?}"
+        );
+        assert_eq!(shared_status(dir), Status::Installing);
+        assert!(dir.join(ATTEMPT).is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn launch_gives_up_after_bounded_lock_wait_and_keeps_package() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        let package = package(dir, version);
+        let guard = lock(dir)?.ok_or("未取得更新锁")?;
+        let mut waits = 0_u32;
+        let (result, events) = capture_events(|| {
+            launch_with(
+                dir,
+                version,
+                Uuid::new_v4(),
+                |_| Ok(false),
+                |_, _| panic!("锁被占用时不得启动安装器"),
+                |_| waits += 1,
+            )
+        });
+        drop(guard);
+        assert_eq!(result.unwrap_err(), "更新缓存正被使用");
+        assert_eq!(waits, RETRY_ATTEMPTS - 1);
+        assert!(!dir.join(ATTEMPT).exists());
+        assert!(package.is_file(), "等待失败不得删除已验证安装包");
+        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_exhausted")
+                && event.contains("stage=acquire_install_lock")
+                && event.contains(&format!("attempts={RETRY_ATTEMPTS}"))),
+            "必须记录等待超时：{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.contains("event=app_update_failed")
+                && event.contains("stage=acquire_install_lock")),
+            "最终失败必须可定位阶段：{events:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_waits_for_brief_package_conflict_and_keeps_spawn_readable() -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        let package = package(dir, version);
+        let holding = RefCell::new(Some(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&package)
+                .map_err(io_error)?,
+        ));
+        let mut waits = 0_u32;
+        let (result, events) = capture_events(|| {
+            launch_with(
+                dir,
+                version,
+                Uuid::new_v4(),
+                |_| Ok(false),
+                |spawned, _| {
+                    assert_eq!(spawned, package.as_path());
+                    // 真实 CreateProcess 只需只读打开映像；只读共享不得阻止自身启动，
+                    // 同时仍禁止在启动前替换或删除已校验文件。
+                    assert!(File::open(spawned).is_ok(), "安装器启动必须能读取安装包");
+                    assert!(
+                        OpenOptions::new().write(true).open(spawned).is_err(),
+                        "启动前不得替换已验证安装包"
+                    );
+                    Ok(7)
+                },
+                |_| {
+                    waits += 1;
+                    holding.borrow_mut().take();
+                },
+            )
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(waits, 1);
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_wait")
+                && event.contains("stage=verify_installer")
+                && event.contains("attempt=1")),
+            "必须记录校验阶段的共享冲突等待：{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_recovered")
+                && event.contains("stage=verify_installer")),
+            "必须记录重新校验恢复：{events:?}"
+        );
+        assert!(dir.join(ATTEMPT).is_file());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shared_package_blocks_launch_after_bounded_waits_without_spawning() -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        let package = package(dir, version);
+        let holding = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&package)
+            .map_err(io_error)?;
+        let mut waits = 0_u32;
+        let (result, events) = capture_events(|| {
+            launch_with(
+                dir,
+                version,
+                Uuid::new_v4(),
+                |_| Ok(false),
+                |_, _| panic!("安装包被占用时不得启动安装器"),
+                |_| waits += 1,
+            )
+        });
+        drop(holding);
+        assert!(result.unwrap_err().contains("无法安全打开更新缓存"));
+        assert_eq!(waits, RETRY_ATTEMPTS - 1);
+        assert!(!dir.join(ATTEMPT).exists());
+        assert!(package.is_file(), "占用失败不得删除已验证安装包");
+        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_exhausted")
+                && event.contains("stage=verify_installer")),
+            "必须记录校验等待超时：{events:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_retries_short_sharing_conflict_but_not_permanent_failure() {
+        let package = Path::new("installer.exe");
+        let args = ["/JchUpdate", "/JchUpdateDiagnostic=test"];
+        let mut attempts = 0_u32;
+        let mut sleeps = 0_u32;
+        let mut busy = |_: &Path, _: [&str; 2]| -> io::Result<u32> {
+            attempts += 1;
+            if attempts <= 2 {
+                Err(io::Error::from_raw_os_error(32))
+            } else {
+                Ok(77)
+            }
+        };
+        let (result, events) = capture_events(|| {
+            spawn_with_retries(package, args, &mut busy, |_| sleeps += 1)
+        });
+        assert_eq!(result.map_err(|error| error.raw_os_error()), Ok(77));
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, 2);
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_wait")
+                && event.contains("stage=spawn_installer")
+                && event.contains("attempt=1")
+                && event.contains("error_code=32")),
+            "必须记录启动共享冲突与尝试次数：{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_recovered")
+                && event.contains("stage=spawn_installer")
+                && event.contains("attempts=3")),
+            "必须记录恢复：{events:?}"
+        );
+
+        let mut attempts = 0_u32;
+        let mut sleeps = 0_u32;
+        let mut denied = |_: &Path, _: [&str; 2]| -> io::Result<u32> {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(5))
+        };
+        let (result, events) = capture_events(|| {
+            spawn_with_retries(package, args, &mut denied, |_| sleeps += 1)
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(attempts, 1, "非共享冲突不得重试");
+        assert_eq!(sleeps, 0);
+        assert!(
+            !events.iter().any(|event| event.contains("update_installer_retry")),
+            "永久失败不得伪装成重试：{events:?}"
+        );
+
+        let mut attempts = 0_u32;
+        let mut sleeps = 0_u32;
+        let mut occupied = |_: &Path, _: [&str; 2]| -> io::Result<u32> {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(32))
+        };
+        let (result, events) = capture_events(|| {
+            spawn_with_retries(package, args, &mut occupied, |_| sleeps += 1)
+        });
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(attempts, RETRY_ATTEMPTS);
+        assert_eq!(sleeps, RETRY_ATTEMPTS - 1);
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_retry_exhausted")
+                && event.contains("stage=spawn_installer")),
+            "必须记录等待耗尽：{events:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_waits_for_visible_wizard_of_installer_pid() {
+        let mut polls = 0_u32;
+        let visible = |pid: u32| -> io::Result<bool> {
+            assert_eq!(pid, 42);
+            polls += 1;
+            Ok(polls >= 3)
+        };
+        let alive = |pid: u32| -> io::Result<bool> {
+            assert_eq!(pid, 42);
+            Ok(true)
+        };
+        let mut sleeps = 0_u32;
+        let (seen, events) = capture_events(|| confirm(42, visible, alive, |_| sleeps += 1));
+        assert!(seen);
+        assert_eq!(polls, 3);
+        assert_eq!(sleeps, 2);
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_wizard_visible")
+                && event.contains("launcher_pid=42")
+                && event.contains("attempts=3")),
+            "必须记录向导确认结果：{events:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_treats_early_exit_as_unconfirmed_and_stops_waiting() {
+        let mut checks = 0_u32;
+        let visible = |_pid: u32| -> io::Result<bool> { Ok(false) };
+        let alive = |_pid: u32| -> io::Result<bool> {
+            checks += 1;
+            Ok(checks < 2)
+        };
+        let mut sleeps = 0_u32;
+        let (seen, events) = capture_events(|| confirm(7, visible, alive, |_| sleeps += 1));
+        assert!(!seen);
+        assert_eq!(checks, 2, "提前退出后不得继续等待");
+        assert_eq!(sleeps, 1);
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_exited_before_wizard")
+                && event.contains("launcher_pid=7")
+                && event.contains("disposition=retain_install_entry")),
+            "必须记录提前退出并保留安装入口：{events:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_times_out_without_visible_wizard_and_keeps_entry() {
+        let mut polls = 0_u32;
+        let visible = |_pid: u32| -> io::Result<bool> {
+            polls += 1;
+            Ok(false)
+        };
+        let alive = |_pid: u32| -> io::Result<bool> { Ok(true) };
+        let mut sleeps = 0_u32;
+        let (seen, events) = capture_events(|| confirm(9, visible, alive, |_| sleeps += 1));
+        assert!(!seen);
+        assert_eq!(polls, WIZARD_ATTEMPTS);
+        assert_eq!(sleeps, WIZARD_ATTEMPTS - 1);
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_wizard_unconfirmed")
+                && event.contains("reason=timeout")
+                && event.contains("disposition=retain_install_entry")),
+            "必须记录超时未确认并保留安装入口：{events:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_survives_window_probe_error_until_window_appears() {
+        let mut polls = 0_u32;
+        let visible = |_pid: u32| -> io::Result<bool> {
+            polls += 1;
+            if polls == 1 {
+                Err(io::Error::other("窗口枚举失败"))
+            } else {
+                Ok(true)
+            }
+        };
+        let alive = |_pid: u32| -> io::Result<bool> { Ok(true) };
+        let (seen, events) = capture_events(|| confirm(11, visible, alive, |_| {}));
+        assert!(seen);
+        assert!(
+            events.iter().any(|event| event.contains("event=update_installer_window_probe_failed")
+                && event.contains("stage=visible_window")
+                && event.contains("launcher_pid=11")),
+            "必须记录探测失败并继续等待：{events:?}"
+        );
+    }
+
+    #[test]
+    fn failed_spawn_clears_tracking_and_allows_immediate_retry() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        let package = package(dir, version);
+        let first = Uuid::new_v4();
+        let failed = launch_with(
+            dir,
+            version,
+            first,
+            |_| Ok(false),
+            |_, _| Err(io::Error::other("启动被系统阻止")),
+            |_| {},
+        );
+        assert!(failed.is_err());
+        assert!(!dir.join(ATTEMPT).exists());
+        assert!(package.is_file());
+        assert_eq!(shared_status(dir), Status::Idle);
+
+        let second = Uuid::new_v4();
+        let mut spawned = None;
+        launch_with(
+            dir,
+            version,
+            second,
+            |_| Ok(false),
+            |spawned_package, _| {
+                spawned = Some(spawned_package.to_owned());
+                Ok(9)
+            },
+            |_| {},
+        )?;
+        assert_eq!(spawned.as_deref(), Some(package.as_path()));
+        let attempt = read_attempt(dir).ok_or("缺少启动尝试记录")?;
+        assert_eq!(attempt.id, second);
+        assert_eq!(shared_status(dir), Status::Installing);
+        Ok(())
     }
 }

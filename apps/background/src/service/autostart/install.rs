@@ -18,10 +18,15 @@ pub(super) enum Mode {
     Uninstall,
 }
 
+pub(super) struct PreviousInstall<'a> {
+    pub(super) root: &'a Path,
+    pub(super) dir: &'a Path,
+}
+
 pub(super) struct Request<'a> {
     pub(super) mode: Mode,
     pub(super) root: &'a Path,
-    pub(super) previous_dir: &'a Path,
+    pub(super) previous: Option<PreviousInstall<'a>>,
     pub(super) run_key: &'a str,
     pub(super) approval_key: &'a str,
 }
@@ -68,6 +73,27 @@ pub(super) fn run(
             return 2;
         }
     };
+    // 旧根由安装器在 Inno 改写卸载登记前核实并传入；不能拿新部署根推断旧启动项归属。
+    let previous_root = if matches!(mode, Mode::Upgrade) {
+        let Some(path) = args.next() else {
+            log_invalid_request();
+            return 2;
+        };
+        Some(path)
+    } else {
+        None
+    };
+    let previous = match (mode, previous_root.as_deref().unwrap_or(&root), previous.as_str()) {
+        (Mode::Fresh, _, _) | (Mode::Upgrade, "-", "-") => None,
+        (Mode::Upgrade, "-", _) | (Mode::Upgrade, _, "-") => {
+            log_invalid_request();
+            return 2;
+        }
+        (_, root, dir) => Some(PreviousInstall {
+            root: Path::new(root),
+            dir: Path::new(dir),
+        }),
+    };
     let keys = (args.next(), args.next());
     let (run_key, approval_key) = match (&keys.0, &keys.1) {
         (None, None) => (RUN_KEY, APPROVAL_KEY),
@@ -96,11 +122,14 @@ pub(super) fn run(
     let request = Request {
         mode,
         root: Path::new(&root),
-        previous_dir: Path::new(&previous),
+        previous,
         run_key,
         approval_key,
     };
-    tracing::info!(event = "install_autostart_started", stage = "preflight", mode = ?mode, root = %request.root.display(), previous_dir = %request.previous_dir.display(), image = %current.display(), run_key, approval_key);
+    tracing::info!(event = "install_autostart_started", stage = "preflight", mode = ?mode,
+        root = %request.root.display(), previous_root = ?request.previous.as_ref().map(|source| source.root),
+        previous_dir = ?request.previous.as_ref().map(|source| source.dir), image = %current.display(),
+        run_key, approval_key);
     match apply(registry, &request, &current) {
         Ok(Outcome::Conflict) => {
             tracing::warn!(event = "install_autostart_completed", stage = "ownership", outcome = "conflict_preserved", elapsed_ms = crate::logging::elapsed_ms(started), "保留其他副本或无法确认归属的启动项");
@@ -191,8 +220,13 @@ pub(super) fn apply(
         .parent()
         .is_some_and(|dir| install_dir(dir, request.root));
     if !absolute_without_parent(request.root)
+        || request.root.parent().is_none()
         || !valid_current_path
-        || !install_dir(request.previous_dir, request.root)
+        || request.previous.as_ref().is_some_and(|source| {
+            !absolute_without_parent(source.root)
+                || source.root.parent().is_none()
+                || !install_dir(source.dir, source.root)
+        })
     {
         return Err(("ownership", "程序目录与已登记的安装位置不符".into()));
     }
@@ -211,15 +245,16 @@ pub(super) fn apply(
                 return Ok(Outcome::Conflict);
             }
             let already_current = same_path(path, current);
-            let owned_previous = !matches!(request.mode, Mode::Fresh)
-                && path.parent().zip(path.file_name()).is_some_and(|(dir, name)| {
+            let owned_previous = request.previous.as_ref().is_some_and(|source| {
+                path.parent().zip(path.file_name()).is_some_and(|(dir, name)| {
                     let name = name.as_encoded_bytes();
                     let legacy = name.eq_ignore_ascii_case(LEGACY_EXE.as_bytes());
-                    // 旧版曾切换到同一 AppId 登记的编号目录，Run 值仍可能指向安装根。
-                    (legacy && same_path(dir, request.root))
-                        || (same_path(dir, request.previous_dir)
+                    // 旧版曾切换到同一 AppId 登记的编号目录，Run 值仍可能指向旧安装根。
+                    (legacy && same_path(dir, source.root))
+                        || (same_path(dir, source.dir)
                             && (legacy || name.eq_ignore_ascii_case(BACKGROUND_EXE.as_bytes())))
-                });
+                })
+            });
             if !already_current && !owned_previous {
                 return Ok(Outcome::Conflict);
             }

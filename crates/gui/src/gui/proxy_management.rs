@@ -18,13 +18,38 @@ mod git;
 mod latency;
 
 const TEST_RUNNING: &str = "测试中…";
+const SYSTEM_PROXY_NO_ENDPOINT: &str = "系统代理已开启，但没有有效的代理地址";
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct EnvRow {
     value: String,
     source: String,
-    status: String,
-    bad: bool,
+    status: EnvStatus,
+}
+
+#[derive(Clone, Copy, Default)]
+enum EnvStatus {
+    #[default]
+    DisplayOnly,
+    InvalidSystemEndpoint,
+    Checked(ProxyCheck),
+}
+
+impl EnvStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DisplayOnly => "只显示",
+            Self::InvalidSystemEndpoint => "系统端点无效",
+            Self::Checked(check) => check.label(),
+        }
+    }
+
+    fn bad(self) -> bool {
+        !matches!(
+            self,
+            Self::DisplayOnly | Self::Checked(ProxyCheck::Ok | ProxyCheck::Adapted)
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -37,13 +62,15 @@ struct SyncChange {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct EnvPlan {
+    sync_available: bool,
     changes: Vec<SyncChange>,
     notes: Vec<String>,
 }
 
 struct Snapshot {
     conclusion: String,
-    system_enabled: bool,
+    system_state: &'static str,
+    sync_available: bool,
     has_issues: bool,
     system_http: String,
     system_https: String,
@@ -156,9 +183,18 @@ impl ProxySource for WindowsProxySource {
     }
 }
 
+// 系统选路保留的地址不一定能转换成命令行代理，例如端口不是数字。
+fn has_sync_endpoint(proxy: &SystemProxy) -> bool {
+    proxy.is_enabled()
+        && [proxy.http_endpoint(), proxy.https_endpoint(), proxy.socks_endpoint()]
+            .into_iter()
+            .flatten()
+            .any(|value| proxy_config::normalize_proxy(value).is_some())
+}
+
 /// PM-02 / PM-04：诊断针对生效值；预览只使用用户级可写且不会改变不相关配置的变更。
 fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvPlan) {
-    let enabled = proxy.is_enabled();
+    let enabled = has_sync_endpoint(proxy);
     let mut expected = [
         proxy_config::endpoint_for_scheme(proxy, "http"),
         proxy_config::endpoint_for_scheme(proxy, "https"),
@@ -166,7 +202,10 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         None,
     ];
     let mut rows: [EnvRow; 4] = Default::default();
-    let mut plan = EnvPlan::default();
+    let mut plan = EnvPlan {
+        sync_available: enabled,
+        ..Default::default()
+    };
     for (i, name) in PROXY_ENV_NAMES.into_iter().enumerate() {
         let old_user = persisted.user[i];
         let machine = persisted.machine[i];
@@ -179,11 +218,9 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
             Some(_) => "系统级",
         }
         .to_owned();
-        row.status = if enabled { "无法比较" } else { "只显示" }.to_owned();
         if !enabled {
             continue;
         }
-        row.bad = true;
         let check = if name == "no_proxy" {
             let bypass = proxy_config::plan_no_proxy(
                 proxy,
@@ -196,16 +233,15 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         } else {
             let desired = expected[i].as_deref();
             if desired.is_some_and(|value| proxy_config::normalize_proxy(value).is_none()) {
-                row.status = "系统端点无效".into();
+                row.status = EnvStatus::InvalidSystemEndpoint;
                 plan.notes
                     .push(format!("{name} 对应的 Windows 代理地址无效，保留原值。"));
                 continue;
             }
             proxy_config::check_endpoint(desired, actual)
         };
-        row.status = check.label().to_owned();
-        row.bad = !matches!(check, ProxyCheck::Ok | ProxyCheck::Adapted);
-        if !row.bad {
+        row.status = EnvStatus::Checked(check);
+        if !row.status.bad() {
             continue;
         }
         if name == "no_proxy" {
@@ -293,7 +329,8 @@ fn snapshot_from<G>(
     process: impl FnMut(&str) -> Option<String>,
 ) -> Snapshot {
     let (env_rows, env_plan) = plan_env(proxy, persisted);
-    let enabled = proxy.is_enabled();
+    let sync_available = env_plan.sync_available;
+    let no_system_endpoint = proxy.manual_proxy_enabled() && !sync_available;
     let desired_git = git::system_endpoint(proxy);
     let mut git_effective = "—".to_owned();
     let mut git_input = String::new();
@@ -325,7 +362,7 @@ fn snapshot_from<G>(
                     }
                     Err(reason) => Some((*reason).to_owned()),
                 };
-                if enabled {
+                if sync_available {
                     if let Err(reason) = &desired_git {
                         git_note = format!("{reason} {git_note}");
                     }
@@ -343,16 +380,23 @@ fn snapshot_from<G>(
         }
     };
     let git_has_issue = git_problem.is_some();
-    let conclusion = if enabled {
+    let conclusion = if sync_available {
         let problems: Vec<_> = PROXY_ENV_NAMES
             .into_iter()
             .zip(&env_rows)
-            .filter(|(_, row)| row.bad)
-            .map(|(name, row)| format!("{name} {}", row.status))
+            .filter(|(_, row)| row.status.bad())
+            .map(|(name, row)| format!("{name} {}", row.status.label()))
             .chain(git_problem)
             .collect();
         if !problems.is_empty() {
-            let mut text = format!("系统代理已开启；{}", problems.join("；"));
+            let mut text = "系统代理已开启；".to_owned();
+            if env_rows
+                .iter()
+                .any(|row| matches!(row.status, EnvStatus::Checked(ProxyCheck::Missing)))
+            {
+                text.push_str("部分代理环境变量未配置，命令行可能无法联网；");
+            }
+            text.push_str(&problems.join("；"));
             if let Some(label) = git_unavailable {
                 text.push_str(&format!("；{label}（未检查 Git 全局代理）"));
             }
@@ -369,6 +413,8 @@ fn snapshot_from<G>(
         } else {
             "环境变量与 Git 通用代理均与系统配置一致；实际连通性可用下方测试确认。".to_owned()
         }
+    } else if no_system_endpoint {
+        format!("{SYSTEM_PROXY_NO_ENDPOINT}，无法比较或同步；请先检查 Windows 代理设置。")
     } else {
         "系统代理未开启。只显示配置，不判断是否一致。".to_owned()
     };
@@ -388,8 +434,16 @@ fn snapshot_from<G>(
     };
     Snapshot {
         conclusion,
-        system_enabled: enabled,
-        has_issues: enabled && (env_rows.iter().any(|row| row.bad) || git_has_issue),
+        system_state: if sync_available {
+            "已开启"
+        } else if no_system_endpoint {
+            "已开启，无有效地址"
+        } else {
+            "未开启（直连）"
+        },
+        sync_available,
+        has_issues: no_system_endpoint
+            || (sync_available && (env_rows.iter().any(|row| row.status.bad()) || git_has_issue)),
         system_http: display_value(proxy.http_endpoint()),
         system_https: display_value(proxy.https_endpoint()),
         system_socks: display_value(proxy.socks_endpoint()),
@@ -449,7 +503,7 @@ fn proxy_commands_allowed(ui: &AppWindow) -> bool {
 }
 
 fn open_confirm(ui: &AppWindow, shared: &Shared) {
-    if !proxy_commands_allowed(ui) {
+    if !proxy_commands_allowed(ui) || !ui.get_proxy_sync_available() || ui.get_proxy_pending() {
         return;
     }
     let plan = shared.last_plan.lock().unwrap();
@@ -465,11 +519,7 @@ fn clear_confirm(ui: &AppWindow) {
 fn apply_snapshot(ui: &AppWindow, snapshot: &Snapshot) {
     ui.set_proxy_pending(false);
     ui.set_proxy_conclusion(snapshot.conclusion.as_str().into());
-    ui.set_proxy_system_state(if snapshot.system_enabled {
-        "已开启".into()
-    } else {
-        "未开启（直连）".into()
-    });
+    ui.set_proxy_system_state(snapshot.system_state.into());
     ui.set_proxy_system_http(snapshot.system_http.as_str().into());
     ui.set_proxy_system_https(snapshot.system_https.as_str().into());
     ui.set_proxy_system_socks(snapshot.system_socks.as_str().into());
@@ -505,11 +555,11 @@ fn apply_snapshot(ui: &AppWindow, snapshot: &Snapshot) {
     for (row, (value, source, status, bad)) in snapshot.env_rows.iter().zip(setters) {
         value(ui, row.value.as_str().into());
         source(ui, row.source.as_str().into());
-        status(ui, row.status.as_str().into());
-        bad(ui, row.bad);
+        status(ui, row.status.label().into());
+        bad(ui, row.status.bad());
     }
     ui.set_proxy_process_note(snapshot.process_note.as_str().into());
-    ui.set_proxy_sync_available(snapshot.system_enabled);
+    ui.set_proxy_sync_available(snapshot.sync_available);
     ui.set_proxy_has_issues(snapshot.has_issues);
     ui.set_proxy_git_found(snapshot.git_found);
     ui.set_proxy_git_system_available(snapshot.git_system_available);
@@ -594,8 +644,13 @@ fn apply_env_plan_with(
     mut write_user: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<(), String> {
     let (_, current) = plan_env(proxy, persisted);
-    if !proxy.is_enabled() || &current != expected {
-        tracing::warn!(event = "proxy_sync_stale", "配置已变化，未写入代理环境变量");
+    if !current.sync_available || &current != expected {
+        tracing::warn!(
+            event = "proxy_sync_stale",
+            manual_enabled = proxy.manual_proxy_enabled(),
+            usable_proxy = current.sync_available,
+            "配置已变化，未写入代理环境变量"
+        );
         return Err("系统代理或环境变量已变化，未写入。请查看刷新结果并重新确认。".to_owned());
     }
     let mut applied = 0;
@@ -1262,7 +1317,7 @@ mod tests {
             Some(original.into()),
         ];
         let snapshot = build_snapshot(&source, None);
-        assert_eq!(snapshot.env_rows[3].status, "格式错误");
+        assert_eq!(snapshot.env_rows[3].status.label(), "格式错误");
         assert!(snapshot.process_note.contains("覆盖"));
         assert!(!snapshot.process_note.contains("无法确认"));
         let preview = sync_confirm_text(&snapshot.env_plan);
@@ -1300,7 +1355,7 @@ mod tests {
         }
         assert!(!value.contains("custom.example"));
         assert!(!value.contains('*'));
-        assert_eq!(refreshed.env_rows[3].status, "已适配");
+        assert_eq!(refreshed.env_rows[3].status.label(), "已适配");
         assert!(!refreshed.has_issues, "{}", refreshed.conclusion);
         assert!(!refreshed.conclusion.contains("均与系统配置一致"));
         assert!(refreshed.env_plan.changes.is_empty());
@@ -1315,7 +1370,7 @@ mod tests {
         let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("*.chip.*"));
         let input = env([None, None, None, Some("*.example;localhost")], [None; 4]);
         let (rows, plan) = plan_env(&proxy, input);
-        assert_eq!(rows[3].status, "格式错误");
+        assert_eq!(rows[3].status.label(), "格式错误");
         assert!(sync_confirm_text(&plan).contains("*.example;localhost → 清除"));
         let mut writes = Vec::new();
         apply_env_plan_with(&plan, &proxy, input, |name, value| {
@@ -1339,10 +1394,10 @@ mod tests {
             [Some("machine:8010"), None, None, Some("example.invalid")],
         );
         let (rows, plan) = plan_env(&proxy, persisted);
-        assert!(rows[0].bad);
+        assert!(rows[0].status.bad());
         assert_eq!(rows[0].source, "用户级");
         assert_eq!(rows[0].value, "（已设置为空）");
-        assert!(!rows[1].bad);
+        assert!(!rows[1].status.bad());
         assert_eq!(rows[3].source, "系统级");
         let text = sync_confirm_text(&plan);
         assert!(text.contains("example.invalid → 10.242.201.214"));
@@ -1881,15 +1936,17 @@ mod tests {
         let persisted = PersistedEnv::default();
         let disabled = SystemProxy::from_registry_values(0, Some("127.0.0.1:7890"), None);
         let (rows, plan) = plan_env(&disabled, (&persisted).into());
-        assert!(rows.iter().all(|row| row.status == "只显示" && !row.bad));
+        assert!(rows
+            .iter()
+            .all(|row| row.status.label() == "只显示" && !row.status.bad()));
         assert!(plan.changes.is_empty());
 
         let enabled =
             SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), Some("*.chip.*"));
         let (rows, plan) = plan_env(&enabled, (&persisted).into());
-        assert_eq!(rows[0].status, "未配置");
-        assert_eq!(rows[3].status, "已适配");
-        assert!(!rows[3].bad);
+        assert_eq!(rows[0].status.label(), "未配置");
+        assert_eq!(rows[3].status.label(), "已适配");
+        assert!(!rows[3].status.bad());
         let names: Vec<_> = plan.changes.iter().map(|change| change.name).collect();
         assert_eq!(names, ["http_proxy", "https_proxy"]);
         assert!(sync_confirm_text(&plan).contains("NO_PROXY"));
@@ -1901,7 +1958,7 @@ mod tests {
             SystemProxy::from_registry_values(1, Some("http=proxy:invalid;https=valid:8080"), None);
         let persisted = env([Some("http://user:8080"), None, None, None], [None; 4]);
         let (rows, plan) = plan_env(&sys, persisted);
-        assert_eq!(rows[0].status, "系统端点无效");
+        assert_eq!(rows[0].status.label(), "系统端点无效");
         assert_eq!(rows[0].value, "http://user:8080");
         assert_eq!(
             plan.changes
@@ -1926,6 +1983,7 @@ mod tests {
             "环境变量已与系统代理一致，无需同步。"
         );
         let plan = EnvPlan {
+            sync_available: true,
             changes: vec![SyncChange {
                 name: "http_proxy",
                 old_user: None,
@@ -1958,7 +2016,7 @@ mod tests {
             ],
         );
         let (rows, plan) = plan_env(&proxy, persisted);
-        assert!(rows[2].bad && rows[3].bad);
+        assert!(rows[2].status.bad() && rows[3].status.bad());
         let names: Vec<_> = plan.changes.iter().map(|change| change.name).collect();
         assert_eq!(names, ["all_proxy", "no_proxy"]);
         assert!(plan.changes.iter().all(|change| change.new_value.is_none()));
@@ -1993,6 +2051,93 @@ mod tests {
         let (_, plan) = plan_env(&proxy, machine_only);
         assert!(plan.changes.is_empty());
         assert!(plan.notes.iter().any(|note| note.contains("保留现状")));
+    }
+
+    #[test]
+    fn missing_persisted_proxy_variable_warns_at_top_even_if_process_has_a_value() {
+        let mut source = MemorySource::new(SystemProxy::from_registry_values(
+            1,
+            Some("shared:8080"),
+            Some("*.corp.example"),
+        ));
+        source.environment.borrow_mut().user = [
+            None,
+            Some("http://shared:8080".into()),
+            None,
+            Some(".corp.example".into()),
+        ];
+        source.process[0] = Some("http://old:8080".into());
+        source.git_value.replace(Some("http://shared:8080".into()));
+        let ui = crate::gui::model_fixture::model();
+        let pending = PendingProxyWork::wire(&ui);
+
+        ui.invoke_proxy_refresh();
+        pending.complete_config(&ui, &source);
+        assert_eq!(ui.get_proxy_env_http_status().as_str(), "未配置");
+        assert_eq!(ui.get_proxy_env_all_status().as_str(), "正常");
+        assert!(ui.get_proxy_conclusion().contains("命令行可能无法联网"));
+        assert!(ui.get_proxy_sync_available());
+
+        source.environment.borrow_mut().user[0] = Some("http://shared:8080".into());
+        ui.invoke_proxy_refresh();
+        pending.complete_config(&ui, &source);
+        assert!(!ui.get_proxy_conclusion().contains("命令行可能无法联网"));
+        assert!(!ui.get_proxy_has_issues());
+    }
+
+    #[test]
+    fn enabled_proxy_without_a_usable_address_is_not_off_and_does_not_sync() {
+        let ui = crate::gui::model_fixture::model();
+        let pending = PendingProxyWork::wire(&ui);
+        let source = MemorySource::new(SystemProxy::from_registry_values(
+            1,
+            Some("shared:8080"),
+            None,
+        ));
+        source.environment.borrow_mut().user[0] = Some("http://old:8080".into());
+        source.git_value.replace(Some("http://old:8080".into()));
+        ui.invoke_proxy_refresh();
+        pending.complete_config(&ui, &source);
+        ui.invoke_proxy_sync_open();
+        assert!(ui.get_proxy_sync_confirm_available());
+
+        // 确认前 Windows 仍开启手动代理，但有效地址已被清除。
+        source
+            .proxy
+            .replace(SystemProxy::from_registry_values(1, None, None));
+        ui.invoke_proxy_sync_confirm();
+        pending.complete_config(&ui, &source);
+        assert!(ui.get_proxy_error().contains("未写入"));
+        assert_eq!(
+            source.environment.borrow().user[0].as_deref(),
+            Some("http://old:8080")
+        );
+        assert!(source.environment.borrow().user[3].is_none());
+
+        for address in [None, Some(""), Some("http=bad:port;socks=wrong:port")] {
+            source
+                .proxy
+                .replace(SystemProxy::from_registry_values(1, address, None));
+            ui.invoke_proxy_refresh();
+            pending.complete_config(&ui, &source);
+            let state = ui.get_proxy_system_state();
+            assert!(
+                state.contains("已开启") && state.contains("无有效地址"),
+                "{state}"
+            );
+            assert!(ui.get_proxy_conclusion().contains("没有有效的代理地址"));
+            assert!(ui.get_proxy_has_issues());
+            assert_eq!(ui.get_proxy_env_http_status().as_str(), "只显示");
+            assert!(!ui.get_proxy_sync_available());
+            assert!(!ui.get_proxy_git_system_available());
+
+            ui.invoke_proxy_sync_open();
+            assert!(ui.get_proxy_sync_confirm_text().is_empty());
+            ui.invoke_proxy_git_apply_system();
+            pending.complete_config(&ui, &source);
+            assert!(ui.get_proxy_error().contains("没有有效的代理地址"));
+            assert_eq!(source.git_value.borrow().as_deref(), Some("http://old:8080"));
+        }
     }
 
     #[test]

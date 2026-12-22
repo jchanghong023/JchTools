@@ -216,7 +216,9 @@ use super::*;
             mapped_entry_rel(&renames, &relative),
             Some(format!(".jchtools-work/{owner} (1)"))
         );
-        assert_eq!(crate::engine::count_archives_with(root.path(), &Config::default(), None).unwrap(), 0);
+        let count = crate::engine::count_archives_with(root.path(), &Config::default(), None).unwrap();
+        assert_eq!(count.archives, 0);
+        assert_eq!(count.git_directories, 1);
         assert!(git.join("OWNER").is_dir());
     }
 

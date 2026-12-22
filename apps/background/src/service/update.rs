@@ -7,14 +7,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, LocalResult, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, TimeZone, Utc};
 use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 
 const CATCH_UP: Duration = Duration::from_mins(5);
+/// 时钟回拨或异常远期记录时避免单次等待溢出 Instant；到期后重新按当前时间判定。
+const MAX_WAIT: Duration = Duration::from_hours(24);
 
 pub(super) enum ClockEvent {
     Suspended,
@@ -109,7 +112,15 @@ impl Updates {
             std::env::current_exe,
             jchtools_assets::app_update::directory,
             || (Local::now(), Instant::now()),
-            |check| check.launch(jchtools_assets::app_update::automatic),
+            |check| {
+                check.launch(|cancel| {
+                    run_automatic(
+                        cancel,
+                        jchtools_assets::app_update::automatic,
+                        super::update_prompt::show,
+                    );
+                })
+            },
         );
     }
 
@@ -146,7 +157,9 @@ impl Updates {
     }
 
     pub(super) fn check_now(&self) -> Result<(), String> {
-        self.check_now_with(|check| check.launch(jchtools_assets::app_update::automatic))
+        self.check_now_with(|check| {
+            check.launch(|cancel| run_manual(cancel, jchtools_assets::app_update::automatic))
+        })
     }
 
     fn check_now_with(
@@ -193,6 +206,23 @@ impl Drop for Updates {
     }
 }
 
+/// 自动检查就绪后交给后台提醒窗口；未就绪不弹窗。
+fn run_automatic(
+    cancel: &AtomicBool,
+    check: impl FnOnce(&AtomicBool) -> Option<String>,
+    show: impl FnOnce(String),
+) {
+    if let Some(version) = check(cancel) {
+        tracing::info!(event = "update_auto_ready", version = %version, "自动更新已就绪，交由后台提醒");
+        show(version);
+    }
+}
+
+/// 手动检查只在「关于」反馈，不占用后台提醒机会。
+fn run_manual(cancel: &AtomicBool, check: impl FnOnce(&AtomicBool) -> Option<String>) {
+    let _ = check(cancel);
+}
+
 fn run_schedule<Z: TimeZone>(
     events: mpsc::Receiver<ClockEvent>,
     started: Instant,
@@ -218,16 +248,18 @@ fn schedule_installation<Z: TimeZone>(
     launch: impl FnMut() -> Result<bool, String>,
 ) -> Result<(), String> {
     let exe = executable.map_err(|error| error.to_string())?;
-    let Some(installed) = installed_at(&exe.with_file_name("update-installed"))? else {
+    if installed_at(&exe.with_file_name("update-installed"))?.is_none() {
         publish(CapabilityKey::Updates, Status::Disabled, Some("当前运行目录不属于正式安装"));
+        tracing::info!(event = "update_schedule_disabled", reason = "not_installed", "自动更新调度未启用");
         return Ok(());
-    };
+    }
     let dir = directory()?;
     publish(CapabilityKey::Updates, Status::Ready, None);
+    tracing::info!(event = "update_schedule_started", "自动更新调度已启动");
     dispatch_schedule(
         events,
         started,
-        |wake| claim(&dir, wake, installed, &mut clock).map_err(|error| error.to_string()),
+        |wake| claim(&dir, wake, || clock()).map_err(|error| error.to_string()),
         launch,
     )
 }
@@ -284,6 +316,7 @@ fn dispatch_schedule(
                 Ok(true) => deferred = false,
                 Ok(false) => {
                     deferred = true;
+                    tracing::debug!(event = "update_check_deferred", "自动更新检查因退出或暂停暂缓");
                     let Ok(event) = events.recv() else {
                         return Ok(());
                     };
@@ -337,82 +370,45 @@ impl Wake {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Schedule {
-    handled: Option<NaiveDate>,
-    attempted: Option<NaiveDate>,
+    /// 最近一次实际发起自动检查的时间；缺失表示首次启动或旧记录只有日期。
+    #[serde(default)]
+    last: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Current(Schedule),
+    Legacy((NaiveDate, Option<NaiveDate>)),
 }
 
 impl Schedule {
-    fn plan<Z: TimeZone>(
-        &mut self,
-        wake: &mut Wake,
-        now: DateTime<Z>,
-        monotonic: Instant,
-        installed: DateTime<Utc>,
-    ) -> Plan {
-        let zone = now.timezone();
-        let today = now.date_naive();
-        let (latest, next) = match point(&zone, today) {
-            Some(point) if point <= now => (Some(point), None),
-            next => (
-                std::iter::successors(today.pred_opt(), |date| date.pred_opt())
-                    .find_map(|date| point(&zone, date)),
-                next,
-            ),
-        };
+    fn plan(&mut self, wake: &mut Wake, now: DateTime<Utc>, monotonic: Instant) -> Plan {
         let refresh = wake.refresh.take();
-        if let Some(slot) = latest.filter(|slot| {
-            slot.with_timezone(&Utc) >= installed
-                && self
-                    .handled
-                    .is_none_or(|handled| slot.date_naive() > handled)
-        }) {
-            let date = slot.date_naive();
-            if self.attempted.is_some_and(|attempted| attempted >= date) {
-                // 之前已在此次计划日尝试（可能是更早时点的补查）。
-                self.handled = Some(date);
-            } else {
-                if let Some(deadline) = wake.pending.or_else(|| refresh.map(|at| at + CATCH_UP)) {
-                    if deadline > monotonic {
-                        wake.pending = Some(deadline);
-                        return Plan::Wait(deadline.duration_since(monotonic));
-                    }
-                }
-                self.handled = Some(date);
-                self.attempted = Some(today);
-                wake.pending = None;
-                return Plan::Check;
-            }
+        let due = self.last.map(|last| last + TimeDelta::minutes(60));
+        if let Some(due) = due.filter(|due| now < *due) {
+            // 未到期沿用剩余间隔；回拨后的等待同样受 due 约束，不立即补查。
+            wake.pending = None;
+            return Plan::Wait(
+                (due - now)
+                    .to_std()
+                    .unwrap_or_default()
+                    .min(MAX_WAIT),
+            );
+        }
+        let deadline = match wake.pending {
+            Some(pending) => Some(pending),
+            None => refresh.map(|at| at + CATCH_UP),
+        };
+        if let Some(deadline) = deadline.filter(|deadline| *deadline > monotonic) {
+            wake.pending = Some(deadline);
+            return Plan::Wait(deadline.duration_since(monotonic));
         }
         wake.pending = None;
-        let next = next.or_else(|| {
-            std::iter::successors(today.succ_opt(), |date| date.succ_opt())
-                .find_map(|date| point(&zone, date))
-        });
-        Plan::Wait(next.map_or(Duration::MAX, |time| {
-            time.signed_duration_since(now).to_std().unwrap_or_default()
-        }))
+        Plan::Check
     }
-}
-
-fn point<Z: TimeZone>(zone: &Z, date: NaiveDate) -> Option<DateTime<Z>> {
-    point_with(date, |local| zone.from_local_datetime(local))
-}
-
-fn point_with<Z: TimeZone>(
-    date: NaiveDate,
-    resolve: impl Fn(&NaiveDateTime) -> LocalResult<DateTime<Z>>,
-) -> Option<DateTime<Z>> {
-    let mut local = date.and_hms_opt(17, 15, 0)?;
-    while local.date() == date {
-        // 时间回拨导致的重叠只取首次；跳过的本地时间顺延至当日首个有效点。
-        if let Some(time) = resolve(&local).earliest() {
-            return Some(time);
-        }
-        local = local.checked_add_signed(TimeDelta::minutes(1))?;
-    }
-    None
 }
 
 fn safe_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
@@ -429,11 +425,15 @@ fn safe_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
 fn load(path: &Path) -> io::Result<Schedule> {
     match safe_file(OpenOptions::new().read(true), path) {
         Ok(file) => {
-            let (handled, attempted) =
-                serde_json::from_reader::<_, (NaiveDate, Option<NaiveDate>)>(file)?;
-            Ok(Schedule {
-                handled: Some(handled),
-                attempted,
+            let stored: Stored = serde_json::from_reader(file)?;
+            Ok(match stored {
+                Stored::Current(schedule) => schedule,
+                // 旧记录只有日期，保留原文件不改写；首次按无精确发起时间处理。
+                Stored::Legacy((handled, attempted)) => {
+                    tracing::info!(event = "update_schedule_legacy", %handled, ?attempted,
+                        "旧检查记录没有准确时刻，按首次启动延迟检查");
+                    Schedule::default()
+                }
             })
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Schedule::default()),
@@ -441,7 +441,7 @@ fn load(path: &Path) -> io::Result<Schedule> {
     }
 }
 
-fn save(path: &Path, handled: NaiveDate, attempted: Option<NaiveDate>) -> io::Result<()> {
+fn save(path: &Path, schedule: &Schedule) -> io::Result<()> {
     let staging = path.with_extension("new");
     match fs::remove_file(&staging) {
         Ok(()) => {}
@@ -452,7 +452,7 @@ fn save(path: &Path, handled: NaiveDate, attempted: Option<NaiveDate>) -> io::Re
         .write(true)
         .create_new(true)
         .open(&staging)?;
-    file.write_all(&serde_json::to_vec(&(handled, attempted))?)?;
+    file.write_all(&serde_json::to_vec(schedule)?)?;
     file.sync_all()?;
     drop(file);
     let wide = |path: &Path| {
@@ -480,7 +480,6 @@ fn save(path: &Path, handled: NaiveDate, attempted: Option<NaiveDate>) -> io::Re
 fn claim<Z: TimeZone>(
     dir: &Path,
     wake: &mut Wake,
-    installed: DateTime<Utc>,
     clock: impl FnOnce() -> (DateTime<Z>, Instant),
 ) -> io::Result<Plan> {
     let lock = safe_file(
@@ -493,13 +492,24 @@ fn claim<Z: TimeZone>(
     )?;
     fs2::FileExt::lock_exclusive(&lock)?;
     let path = dir.join("schedule");
-    let previous = load(&path)?;
-    let mut next = previous;
+    let mut schedule = load(&path)?;
     // 读取与实际领取之间的时钟、日期和状态均在同一把跨进程锁下判定。
     let (now, monotonic) = clock();
-    let plan = next.plan(wake, now, monotonic, installed);
-    if let Some(handled) = next.handled.filter(|_| next != previous) {
-        save(&path, handled, next.attempted)?;
+    let now = now.with_timezone(&Utc);
+    if let Some(last) = schedule.last.filter(|last| now < *last) {
+        tracing::warn!(event = "update_schedule_clock_rollback", last = %last, now = %now, "检测到时钟回拨，等待满一个间隔");
+    }
+    let plan = schedule.plan(wake, now, monotonic);
+    match plan {
+        Plan::Check => {
+            // 先持久化再派发：失败、退出或崩溃都计入本周期。
+            schedule.last = Some(now);
+            save(&path, &schedule)?;
+            tracing::info!(event = "update_schedule_check_claimed", at = %now, "已领取自动更新检查");
+        }
+        Plan::Wait(delay) => {
+            tracing::debug!(event = "update_schedule_wait", wait_ms = delay.as_millis() as u64, at = %now, "等待下一次自动更新检查");
+        }
     }
     Ok(plan)
 }
@@ -520,162 +530,304 @@ mod tests {
     }
 
     #[test]
-    fn first_install_waits_for_local_17_15() -> io::Result<()> {
-        let zone = FixedOffset::east_opt(8 * 3_600).ok_or_else(|| io::Error::other("无效时区"))?;
-        let installed = time(17, 8, 0)?;
+    fn first_start_waits_five_minutes_before_first_check() -> io::Result<()> {
+        let now = time(22, 10, 0)?;
         let start = Instant::now();
         let mut wake = Wake {
             refresh: Some(start),
             ..Wake::default()
         };
-        let mut state = Schedule::default();
-        assert_eq!(
-            state.plan(&mut wake, installed.with_timezone(&zone), start, installed),
-            Plan::Wait(Duration::from_mins(75))
-        );
-        assert_eq!(
-            state.plan(
-                &mut wake,
-                time(17, 9, 15)?.with_timezone(&zone),
-                start + Duration::from_mins(75),
-                installed,
-            ),
-            Plan::Check
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn resume_after_old_catchup_deadline_gets_full_grace_again() -> io::Result<()> {
-        let installed = time(17, 9, 0)?;
-        let due = time(17, 20, 0)?;
-        let started = Instant::now();
-        let mut wake = Wake {
-            refresh: Some(started),
-            ..Wake::default()
-        };
         let mut schedule = Schedule::default();
+        assert_eq!(schedule.plan(&mut wake, now, start), Plan::Wait(CATCH_UP));
         assert_eq!(
-            schedule.plan(&mut wake, due, started, installed),
-            Plan::Wait(CATCH_UP)
-        );
-        wake.handle(ClockEvent::Suspended);
-        let resumed = started + CATCH_UP + Duration::from_secs(1);
-        wake.handle(ClockEvent::Resumed(resumed));
-        assert_eq!(
-            schedule.plan(&mut wake, due, resumed, installed),
-            Plan::Wait(CATCH_UP)
+            schedule.plan(&mut wake, now, start + CATCH_UP - Duration::from_millis(1)),
+            Plan::Wait(Duration::from_millis(1))
         );
         assert_eq!(
-            schedule.plan(&mut wake, due, resumed + CATCH_UP, installed),
+            schedule.plan(&mut wake, now, start + CATCH_UP),
             Plan::Check
         );
         Ok(())
     }
 
     #[test]
-    fn resume_waits_five_minutes_and_merges_next_point() -> io::Result<()> {
-        let installed = time(10, 0, 0)?;
-        let resume = Instant::now();
-        let mut state = Schedule::default();
+    fn sixty_minute_boundary_allows_check_only_when_full_interval_elapsed() -> io::Result<()> {
+        let last = time(22, 10, 0)?;
+        let due = last + TimeDelta::minutes(60);
+        let mut schedule = Schedule { last: Some(last) };
         let mut wake = Wake::default();
-        wake.handle(ClockEvent::Suspended);
-        wake.handle(ClockEvent::Resumed(resume));
+        let start = Instant::now();
         assert_eq!(
-            state.plan(&mut wake, time(17, 17, 13)?, resume, installed),
-            Plan::Wait(CATCH_UP)
-        );
-        let elapsed = Duration::from_mins(2);
-        wake.handle(ClockEvent::Changed(resume + elapsed));
-        assert_eq!(
-            state.plan(&mut wake, time(17, 17, 15)?, resume + elapsed, installed),
-            Plan::Wait(CATCH_UP - elapsed)
+            schedule.plan(&mut wake, due - TimeDelta::seconds(1), start),
+            Plan::Wait(Duration::from_secs(1))
         );
         assert_eq!(
-            state.plan(&mut wake, time(17, 17, 18)?, resume + CATCH_UP, installed),
-            Plan::Check
+            schedule.plan(&mut wake, due - TimeDelta::milliseconds(1), start + Duration::from_secs(1)),
+            Plan::Wait(Duration::from_millis(1))
         );
-        assert_eq!(state.handled, Some(time(17, 17, 15)?.date_naive()));
-        assert_eq!(state.attempted, state.handled);
+        assert_eq!(schedule.plan(&mut wake, due, start + Duration::from_secs(1)), Plan::Check);
         Ok(())
     }
 
     #[test]
-    fn restart_after_unsuccessful_cross_midnight_attempt_does_not_retry() -> io::Result<()> {
+    fn claim_persists_last_initiation_and_concurrent_claimants_launch_once() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let installed = time(10, 0, 0)?;
-        let startup = Instant::now();
+        let last = time(22, 10, 0)?;
+        let due = last + TimeDelta::minutes(60);
+        save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
+        let barrier = std::sync::Barrier::new(3);
+        let plans: Vec<Plan> = std::thread::scope(|scope| -> io::Result<Vec<Plan>> {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = dir.path();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        claim(path, &mut Wake::default(), || (due, Instant::now()))
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let mut plans = Vec::new();
+            for handle in handles {
+                let result = handle
+                    .join()
+                    .map_err(|_| io::Error::other("并发领取线程崩溃"))?;
+                plans.push(result?);
+            }
+            Ok(plans)
+        })?;
+        assert_eq!(
+            plans.iter().filter(|plan| matches!(plan, Plan::Check)).count(),
+            1,
+            "并发入口同一周期只能发起一次"
+        );
+        assert_eq!(
+            plans.iter().filter(|plan| matches!(plan, Plan::Wait(_))).count(),
+            1
+        );
+        assert_eq!(load(&dir.path().join("schedule"))?.last, Some(due));
+        let mut wake = Wake::default();
+        assert_eq!(
+            claim(dir.path(), &mut wake, || (
+                due + TimeDelta::seconds(1),
+                Instant::now()
+            ))?,
+            Plan::Wait(Duration::from_secs(3599))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_date_only_record_is_kept_and_first_run_waits_for_precise_baseline() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("schedule");
+        let date = time(17, 0, 0)?.date_naive();
+        let legacy = serde_json::to_vec(&(date, Some(date)))?;
+        fs::write(&path, &legacy)?;
+        assert_eq!(load(&path)?, Schedule::default());
+        let now = time(18, 10, 0)?;
+        let start = Instant::now();
         let mut wake = Wake {
-            refresh: Some(startup),
+            refresh: Some(start),
             ..Wake::default()
         };
-        let first = time(17, 23, 58)?;
-        let attempt = time(18, 0, 3)?;
         assert_eq!(
-            claim(dir.path(), &mut wake, installed, || (first, startup))?,
+            claim(dir.path(), &mut wake, || (now, start))?,
             Plan::Wait(CATCH_UP)
         );
+        assert_eq!(fs::read(&path)?, legacy, "首次只按无精确时间等待，不改写旧记录");
         assert_eq!(
-            claim(dir.path(), &mut wake, installed, || (
-                attempt,
-                startup + CATCH_UP
+            claim(dir.path(), &mut wake, || (now, start + CATCH_UP))?,
+            Plan::Check
+        );
+        assert_eq!(load(&path)?, Schedule { last: Some(now) });
+        Ok(())
+    }
+
+    #[test]
+    fn restart_across_midnight_keeps_remaining_and_missed_rounds_merge_once() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("schedule");
+        let last = time(22, 23, 30)?;
+        save(&path, &Schedule { last: Some(last) })?;
+        let now = time(23, 0, 10)?;
+        let start = Instant::now();
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        assert_eq!(
+            claim(dir.path(), &mut wake, || (now, start))?,
+            Plan::Wait(Duration::from_mins(20))
+        );
+        let due = now + TimeDelta::minutes(20);
+        assert_eq!(
+            claim(dir.path(), &mut wake, || (
+                due,
+                start + Duration::from_mins(20)
             ))?,
             Plan::Check
         );
-        // 进程尚未发出请求便退出也已经计次；重启后读取真实调度文件。
-        let persisted = load(&dir.path().join("schedule"))?;
-        assert_eq!(persisted.handled, Some(first.date_naive()));
-        assert_eq!(persisted.attempted, Some(attempt.date_naive()));
+        assert_eq!(load(&path)?.last, Some(due));
 
-        // 当日 17:15 若在关机中，下次启动也不为已用额度的日期补查。
-        let restart = startup + Duration::from_hours(26);
+        let later = time(24, 15, 0)?;
+        let restart = Instant::now();
         let mut wake = Wake {
             refresh: Some(restart),
             ..Wake::default()
         };
-        let next = time(19, 1, 58)?;
         assert_eq!(
-            claim(dir.path(), &mut wake, installed, || (next, restart))?,
-            Plan::Wait(Duration::from_mins(15 * 60 + 17))
-        );
-        let rolled_back = time(17, 20, 0)?;
-        wake.handle(ClockEvent::Changed(restart));
-        assert_eq!(
-            claim(dir.path(), &mut wake, installed, || (rolled_back, restart))?,
-            Plan::Wait(Duration::from_mins(21 * 60 + 15))
+            claim(dir.path(), &mut wake, || (later, restart))?,
+            Plan::Wait(CATCH_UP)
         );
         assert_eq!(
-            load(&dir.path().join("schedule"))?.handled,
-            Some(attempt.date_naive())
+            claim(dir.path(), &mut wake, || (later, restart + CATCH_UP))?,
+            Plan::Check
+        );
+        assert_eq!(load(&path)?.last, Some(later));
+        let mut wake = Wake::default();
+        assert_eq!(
+            claim(dir.path(), &mut wake, || (
+                later + TimeDelta::seconds(1),
+                restart + CATCH_UP
+            ))?,
+            Plan::Wait(Duration::from_secs(3599))
         );
         Ok(())
     }
 
     #[test]
-    fn failed_schedule_write_leaves_the_slot_available_after_repair() -> io::Result<()> {
+    fn clock_rollback_waits_for_due_and_drops_catch_up_grace() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("schedule");
+        let last = time(23, 10, 0)?;
+        save(&path, &Schedule { last: Some(last) })?;
+        let rolled = time(23, 8, 0)?;
+        let start = Instant::now();
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        let (result, logs) =
+            crate::service::record_test_logs(|| claim(dir.path(), &mut wake, || (rolled, start)));
+        assert_eq!(result?, Plan::Wait(Duration::from_hours(3)));
+        assert!(logs.iter().any(|log| {
+            log.get("event").map(String::as_str) == Some("update_schedule_clock_rollback")
+        }));
+
+        let mut schedule = Schedule { last: Some(last) };
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        let missed = time(23, 11, 20)?;
+        assert_eq!(
+            schedule.plan(&mut wake, missed, start),
+            Plan::Wait(CATCH_UP)
+        );
+        let rollback_at = start + Duration::from_mins(1);
+        wake.handle(ClockEvent::Changed(rollback_at));
+        assert_eq!(
+            schedule.plan(&mut wake, rolled, rollback_at),
+            Plan::Wait(Duration::from_hours(3))
+        );
+        assert_eq!(
+            schedule.plan(&mut wake, rolled, start + CATCH_UP),
+            Plan::Wait(Duration::from_hours(3))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resume_after_sleep_merges_missed_rounds_and_keeps_live_grace() -> io::Result<()> {
+        let last = time(22, 10, 0)?;
+        let start = Instant::now();
+        let mut schedule = Schedule { last: Some(last) };
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        let resume = start + Duration::from_hours(4);
+        wake.handle(ClockEvent::Suspended);
+        wake.handle(ClockEvent::Resumed(resume));
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 14, 0)?, resume),
+            Plan::Wait(CATCH_UP)
+        );
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 14, 0)?, resume + CATCH_UP),
+            Plan::Check
+        );
+
+        let mut schedule = Schedule { last: Some(last) };
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 11, 20)?, start),
+            Plan::Wait(CATCH_UP)
+        );
+        wake.handle(ClockEvent::Suspended);
+        let resume = start + Duration::from_mins(2);
+        wake.handle(ClockEvent::Resumed(resume));
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 11, 22)?, resume),
+            Plan::Wait(Duration::from_mins(3))
+        );
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 11, 25)?, start + CATCH_UP),
+            Plan::Check
+        );
+
+        let mut schedule = Schedule { last: Some(last) };
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 11, 20)?, start),
+            Plan::Wait(CATCH_UP)
+        );
+        wake.handle(ClockEvent::Suspended);
+        let resume = start + CATCH_UP + Duration::from_secs(1);
+        wake.handle(ClockEvent::Resumed(resume));
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 14, 0)?, resume),
+            Plan::Wait(CATCH_UP)
+        );
+        assert_eq!(
+            schedule.plan(&mut wake, time(22, 14, 0)?, resume + CATCH_UP),
+            Plan::Check
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_schedule_write_leaves_cycle_available_after_repair() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let staging = dir.path().join("schedule.new");
         let path = dir.path().join("schedule");
+        let last = time(22, 10, 0)?;
+        save(&path, &Schedule { last: Some(last) })?;
+        // 先建立可恢复的旧记录，再阻塞本轮领取时的临时文件写入。
         fs::create_dir(&staging)?;
-        let installed = time(17, 16, 0)?;
-        let due = time(17, 17, 15)?;
-        let now = Instant::now();
-        let mut wake = Wake::default();
-        assert!(claim(dir.path(), &mut wake, installed, || (due, now)).is_err());
-        assert_eq!(load(&path)?, Schedule::default());
+        let due = last + TimeDelta::minutes(60);
+        let start = Instant::now();
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        assert!(claim(dir.path(), &mut wake, || (due, start + CATCH_UP)).is_err());
+        assert_eq!(load(&path)?.last, Some(last));
 
         fs::remove_dir(staging)?;
         assert_eq!(
-            claim(dir.path(), &mut wake, installed, || (due, now))?,
+            claim(dir.path(), &mut wake, || (due, start + CATCH_UP))?,
             Plan::Check
         );
-        assert_eq!(
-            load(&path)?,
-            Schedule {
-                handled: Some(due.date_naive()),
-                attempted: Some(due.date_naive()),
-            }
-        );
+        assert_eq!(load(&path)?.last, Some(due));
         Ok(())
     }
 
@@ -693,44 +845,28 @@ mod tests {
     }
 
     #[test]
-    fn plan_settles_attempted_slot_without_rechecking() -> io::Result<()> {
-        let installed = time(10, 0, 0)?;
-        let mut state = Schedule {
-            handled: Some(time(16, 0, 0)?.date_naive()),
-            attempted: Some(time(17, 0, 0)?.date_naive()),
-        };
-        let now = time(17, 18, 0)?;
-        let plan = state.plan(&mut Wake::default(), now, Instant::now(), installed);
-        // 今日槽位此前已尝试（额度已用）：只结算 handled，等明日 17:15。
-        assert_eq!(plan, Plan::Wait(Duration::from_mins(23 * 60 + 15)));
-        assert_eq!(state.handled, Some(time(17, 17, 15)?.date_naive()));
-        assert_eq!(state.attempted, Some(time(17, 0, 0)?.date_naive()));
-        Ok(())
-    }
-
-    #[test]
     fn schedule_file_load_save_round_trip_and_corruption() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("schedule");
         assert_eq!(load(&path)?, Schedule::default());
-        let handled = time(17, 0, 0)?.date_naive();
-        let attempted = time(18, 0, 0)?.date_naive();
-        save(&path, handled, Some(attempted))?;
-        assert_eq!(
-            load(&path)?,
-            Schedule {
-                handled: Some(handled),
-                attempted: Some(attempted),
-            }
-        );
-        // 覆盖写：staging 被替换目标吸收，不残留 .new。
-        let later = time(19, 0, 0)?.date_naive();
-        save(&path, later, None)?;
-        assert_eq!(load(&path)?.handled, Some(later));
+        let first = time(22, 10, 0)?;
+        save(&path, &Schedule { last: Some(first) })?;
+        assert_eq!(load(&path)?, Schedule { last: Some(first) });
+        let later = time(22, 11, 0)?;
+        save(&path, &Schedule { last: Some(later) })?;
+        assert_eq!(load(&path)?.last, Some(later));
         assert!(!dir.path().join("schedule.new").exists());
-        // 损坏内容是真实 I/O 错误，不吞成默认。
+
+        fs::write(
+            &path,
+            serde_json::to_vec(&(first.date_naive(), None::<NaiveDate>))?,
+        )?;
+        assert_eq!(load(&path)?, Schedule::default());
         fs::write(&path, b"not json")?;
         assert!(load(&path).is_err());
+        let directory = dir.path().join("schedule-dir");
+        fs::create_dir(&directory)?;
+        assert!(load(&directory).is_err());
         Ok(())
     }
 
@@ -759,6 +895,35 @@ mod tests {
             events.recv_timeout(Duration::from_secs(5)).unwrap(),
             ClockEvent::Stop
         ));
+    }
+
+    #[test]
+    fn automatic_ready_hands_version_to_background_prompt_and_manual_never_prompts() {
+        let cancel = AtomicBool::new(false);
+        let mut shown = None;
+        let ((), logs) = crate::service::record_test_logs(|| {
+            run_automatic(
+                &cancel,
+                |flag| {
+                    assert!(!flag.load(Ordering::Acquire));
+                    Some("1.2.3".into())
+                },
+                |version| shown = Some(version),
+            );
+        });
+        assert_eq!(shown.as_deref(), Some("1.2.3"));
+        assert!(logs.iter().any(|log| {
+            log.get("event").map(String::as_str) == Some("update_auto_ready")
+                && log.get("version").map(String::as_str) == Some("1.2.3")
+        }));
+        run_automatic(&cancel, |_| None, |_| panic!("未就绪不能弹窗"));
+        let mut called = false;
+        run_manual(&cancel, |flag| {
+            called = true;
+            assert!(!flag.load(Ordering::Acquire));
+            Some("9.9.9".into())
+        });
+        assert!(called, "手动入口保留检查但不触发后台提醒");
     }
 
     #[test]
@@ -896,9 +1061,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let exe = dir.path().join("worker.exe");
         let (_, events) = mpsc::channel();
-        let due = time(17, 17, 15)?;
+        let due = time(22, 10, 0)?;
         let started = Instant::now();
-        assert_eq!(
+        let (result, logs) = crate::service::record_test_logs(|| {
             schedule_installation(
                 Ok(exe.clone()),
                 || panic!("未安装时不能访问更新目录"),
@@ -906,9 +1071,12 @@ mod tests {
                 started,
                 || (due, started),
                 || panic!("未安装时禁止更新检查"),
-            ),
-            Ok(())
-        );
+            )
+        });
+        assert_eq!(result, Ok(()));
+        assert!(logs.iter().any(|log| {
+            log.get("event").map(String::as_str) == Some("update_schedule_disabled")
+        }));
         fs::write(dir.path().join("update-installed"), b"")?;
         let schedule = dir.path().join("schedule");
         fs::write(&schedule, b"!")?;
@@ -928,8 +1096,9 @@ mod tests {
     #[test]
     fn deferred_slot_is_dispatched_on_resume_without_claiming_again() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let installed = time(17, 10, 0)?;
-        let due = time(17, 17, 15)?;
+        let last = time(22, 10, 0)?;
+        save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
+        let due = last + TimeDelta::minutes(60);
         let started = Instant::now();
         let (send, receive) = mpsc::channel();
         let mut launched = 0;
@@ -938,9 +1107,9 @@ mod tests {
             &receive,
             started,
             |wake| {
-                assert!(!claimed, "恢复时应再次派发既有槽位，而不是重新领取");
+                assert!(!claimed, "恢复时应再次派发既有周期，而不是重新领取");
                 claimed = true;
-                claim(dir.path(), wake, installed, || (due, started + CATCH_UP))
+                claim(dir.path(), wake, || (due, started + CATCH_UP))
                     .map_err(|error| error.to_string())
             },
             || {
@@ -958,19 +1127,16 @@ mod tests {
         )
         .map_err(io::Error::other)?;
         assert_eq!(launched, 2);
-        assert_eq!(
-            load(&dir.path().join("schedule"))?.attempted,
-            Some(due.date_naive())
-        );
+        assert_eq!(load(&dir.path().join("schedule"))?.last, Some(due));
         Ok(())
     }
 
     #[test]
-    fn failed_spawn_releases_deferred_dispatch_and_does_not_repeat_consumed_slot() -> io::Result<()>
-    {
+    fn failed_launch_still_consumes_the_cycle_and_waits_an_hour() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let installed = time(17, 10, 0)?;
-        let due = time(17, 17, 15)?;
+        let last = time(22, 10, 0)?;
+        save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
+        let due = last + TimeDelta::minutes(60);
         let started = Instant::now();
         let (send, receive) = mpsc::channel();
         let mut launches = 0;
@@ -979,8 +1145,8 @@ mod tests {
             &receive,
             started,
             |wake| {
-                assert!(plans.len() < 2, "已结算的槽位不可重复派发");
-                let plan = claim(dir.path(), wake, installed, || (due, started + CATCH_UP))
+                assert!(plans.len() < 2, "已结算的周期不可重复派发");
+                let plan = claim(dir.path(), wake, || (due, started + CATCH_UP))
                     .map_err(|error| error.to_string())?;
                 let waiting = matches!(plan, Plan::Wait(_));
                 plans.push(plan);
@@ -1001,20 +1167,14 @@ mod tests {
                         Ok(false)
                     }
                     2 => Err("无法创建线程".into()),
-                    _ => panic!("失败的派发已消耗本次额度"),
+                    _ => panic!("失败的派发已消耗本周期"),
                 }
             },
         )
         .map_err(io::Error::other)?;
         assert_eq!(launches, 2);
-        assert_eq!(plans, [Plan::Check, Plan::Wait(Duration::from_hours(24))]);
-        assert_eq!(
-            load(&dir.path().join("schedule"))?,
-            Schedule {
-                handled: Some(due.date_naive()),
-                attempted: Some(due.date_naive()),
-            }
-        );
+        assert_eq!(plans, [Plan::Check, Plan::Wait(Duration::from_hours(1))]);
+        assert_eq!(load(&dir.path().join("schedule"))?.last, Some(due));
         Ok(())
     }
 
@@ -1023,15 +1183,16 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let (send, receive) = mpsc::channel::<ClockEvent>();
         drop(send);
-        let installed = time(17, 9, 0)?;
-        let now = time(17, 18, 0)?;
+        let last = time(22, 9, 0)?;
+        let now = last + TimeDelta::minutes(60);
         let started = Instant::now();
+        save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
         let mut launches = 0;
         dispatch_schedule(
             &receive,
             started,
             |wake| {
-                claim(dir.path(), wake, installed, || (now, started + CATCH_UP))
+                claim(dir.path(), wake, || (now, started + CATCH_UP))
                     .map_err(|error| error.to_string())
             },
             || {
@@ -1041,10 +1202,7 @@ mod tests {
         )
         .map_err(io::Error::other)?;
         assert_eq!(launches, 1);
-        assert_eq!(
-            load(&dir.path().join("schedule"))?.attempted,
-            Some(now.date_naive())
-        );
+        assert_eq!(load(&dir.path().join("schedule"))?.last, Some(now));
         Ok(())
     }
 
@@ -1055,9 +1213,7 @@ mod tests {
         let exe = dir.path().join("worker.exe");
         let marker = dir.path().join("update-installed");
         fs::write(&marker, b"")?;
-        let installed = installed_at(&marker).map_err(io::Error::other)?.unwrap();
-        let tomorrow = installed.date_naive().succ_opt().unwrap();
-        let due = point(&Utc, tomorrow).unwrap();
+        let due = time(22, 10, 0)?;
         let start = Instant::now();
         let (updates, events) = Updates::accepting();
         assert!(!updates.pause());
@@ -1073,7 +1229,7 @@ mod tests {
                 || (due, start + CATCH_UP),
                 || {
                     launches += 1;
-                    assert!(launches <= 2, "只能补派发一次既有槽位");
+                    assert!(launches <= 2, "只能补派发一次既有周期");
                     let accepted = check.launch_with(|job| {
                         running = Some(job);
                         Ok(())
@@ -1094,10 +1250,7 @@ mod tests {
             Ok(())
         });
         assert_eq!(launches, 2);
-        assert_eq!(
-            load(&dir.path().join("schedule"))?.attempted,
-            Some(tomorrow)
-        );
+        assert_eq!(load(&dir.path().join("schedule"))?.last, Some(due));
         updates
             .check_now_with(|check| check.launch_with(|_| panic!("已有自动检查，不能重复启动")))
             .map_err(io::Error::other)?;
@@ -1116,9 +1269,7 @@ mod tests {
         let exe = dir.path().join("worker.exe");
         let marker = dir.path().join("update-installed");
         fs::write(&marker, b"")?;
-        let installed = installed_at(&marker).map_err(io::Error::other)?.unwrap();
-        let tomorrow = installed.date_naive().succ_opt().unwrap();
-        let due = point(&Utc, tomorrow).unwrap();
+        let due = time(22, 10, 0)?;
         let directory = dir.path().to_path_buf();
         let (updates, events) = Updates::new().unwrap();
         let clock = updates.clock();
@@ -1133,7 +1284,7 @@ mod tests {
             move || Ok(directory),
             move || (due, Instant::now() + CATCH_UP),
             move |check| {
-                let (entered, released, observed) = work.take().expect("槽位不能重复启动更新检查");
+                let (entered, released, observed) = work.take().expect("周期不能重复启动更新检查");
                 let persisted = load(&dir.path().join("schedule")).map_err(|e| e.to_string())?;
                 clock.send(ClockEvent::Stop).map_err(|e| e.to_string())?;
                 check.launch(move |cancel| {
@@ -1146,10 +1297,7 @@ mod tests {
 
         assert_eq!(
             entry.recv_timeout(Duration::from_secs(3)).unwrap(),
-            Schedule {
-                handled: Some(tomorrow),
-                attempted: Some(tomorrow),
-            }
+            Schedule { last: Some(due) }
         );
         assert!(updates.pause(), "运行中的后台检查必须出现在暂停状态里");
         updates.cancel_active();
@@ -1172,7 +1320,7 @@ mod tests {
                 match claimed {
                     1 => Ok(Plan::Wait(Duration::ZERO)),
                     2 => Ok(Plan::Check),
-                    3 => Ok(Plan::Wait(Duration::from_hours(24))),
+                    3 => Ok(Plan::Wait(Duration::from_hours(1))),
                     _ => panic!("关闭接收通道后不可再访问状态"),
                 }
             },
@@ -1187,25 +1335,21 @@ mod tests {
     }
 
     #[test]
-    fn local_check_skips_nonexistent_times_and_uses_first_overlapping_instant() -> io::Result<()> {
-        let date = time(17, 0, 0)?.date_naive();
-        let earliest = FixedOffset::east_opt(3_600).unwrap();
-        let latest = FixedOffset::east_opt(0).unwrap();
-        let first_available = date.and_hms_opt(17, 30, 0).unwrap();
+    fn timezone_clock_is_persisted_as_utc() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let zone = FixedOffset::east_opt(8 * 3_600).ok_or_else(|| io::Error::other("无效时区"))?;
+        let instant = time(22, 10, 0)?;
+        let start = Instant::now();
+        let mut wake = Wake {
+            refresh: Some(start),
+            ..Wake::default()
+        };
+        let local = instant.with_timezone(&zone);
         assert_eq!(
-            point_with(date, |local| {
-                if *local < first_available {
-                    LocalResult::None
-                } else {
-                    LocalResult::Ambiguous(
-                        earliest.from_local_datetime(local).single().unwrap(),
-                        latest.from_local_datetime(local).single().unwrap(),
-                    )
-                }
-            }),
-            earliest.from_local_datetime(&first_available).single()
+            claim(dir.path(), &mut wake, || (local, start + CATCH_UP))?,
+            Plan::Check
         );
-        assert_eq!(point_with::<Utc>(date, |_| LocalResult::None), None);
+        assert_eq!(load(&dir.path().join("schedule"))?.last, Some(instant));
         Ok(())
     }
 
@@ -1213,15 +1357,15 @@ mod tests {
     fn refusing_atomic_replacement_keeps_previous_schedule_and_allows_retry() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("schedule");
-        let old = time(17, 0, 0)?.date_naive();
-        let next = time(18, 0, 0)?.date_naive();
-        save(&path, old, Some(old))?;
+        let old = time(22, 10, 0)?;
+        let next = time(22, 11, 0)?;
+        save(&path, &Schedule { last: Some(old) })?;
         let in_use = OpenOptions::new().read(true).share_mode(0).open(&path)?;
-        assert!(save(&path, next, Some(next)).is_err());
+        assert!(save(&path, &Schedule { last: Some(next) }).is_err());
         drop(in_use);
-        assert_eq!(load(&path)?.attempted, Some(old));
-        save(&path, next, Some(next))?;
-        assert_eq!(load(&path)?.attempted, Some(next));
+        assert_eq!(load(&path)?.last, Some(old));
+        save(&path, &Schedule { last: Some(next) })?;
+        assert_eq!(load(&path)?.last, Some(next));
         Ok(())
     }
 
@@ -1279,7 +1423,7 @@ mod tests {
             || panic!("找不到程序时不能访问目录"),
             &events,
             Instant::now(),
-            || panic!("找不到程序时不能领取槽位"),
+            || panic!("找不到程序时不能领取周期"),
             || panic!("找不到程序时不能检查更新"),
         );
         assert_eq!(invalid_location, Err("找不到服务路径".into()));
@@ -1289,7 +1433,7 @@ mod tests {
             || Err("无法初始化更新目录".into()),
             &events,
             Instant::now(),
-            || panic!("目录不可用时不能领取槽位"),
+            || panic!("目录不可用时不能领取周期"),
             || panic!("目录不可用时不能检查更新"),
         );
         assert_eq!(read_only_directory, Err("无法初始化更新目录".into()));
@@ -1312,8 +1456,8 @@ mod tests {
 
         let path = dir.path().join("schedule");
         fs::write(&path, b"[")?;
-        let due = time(17, 17, 15)?;
-        assert!(claim(dir.path(), &mut Wake::default(), due, || (
+        let due = time(22, 10, 0)?;
+        assert!(claim(dir.path(), &mut Wake::default(), || (
             due,
             Instant::now()
         ))

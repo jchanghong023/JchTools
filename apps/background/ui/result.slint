@@ -90,6 +90,55 @@ export component ResultWindow inherits SnapWindow {
     }
 }
 
+// P-17：后台独立更新提示。主操作立即安装，关闭等同稍后再说；不自动消失。
+export component UpdatePromptWindow inherits SnapWindow {
+    callback install-requested();
+    callback close-requested();
+
+    in property <string> version;
+    in property <bool> installing: false;
+    in property <string> error-message: "";
+
+    title: "新版本 · 秒启工具箱";
+    width: 460px;
+    height: 230px;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 8px;
+        Label { typography: TextRole.page; text: "新版本已就绪"; }
+        Label {
+            text: "版本 " + root.version + " 已下载并验证完成。";
+            wrap: word-wrap;
+        }
+        Muted {
+            text: "确认安装后，秒启工具箱后台和正在运行的任务可能停止或中断。";
+            wrap: word-wrap;
+        }
+        if root.error-message != "" : Muted {
+            text: root.error-message;
+            tone: Tone.error;
+            wrap: word-wrap;
+        }
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            SnapButton {
+                text: "稍后再说";
+                enabled: !root.installing;
+                clicked => { root.close-requested(); }
+            }
+            SnapButton {
+                text: root.installing ? "正在启动安装…" : "立即安装";
+                primary: true;
+                enabled: !root.installing;
+                clicked => { root.install-requested(); }
+            }
+        }
+    }
+}
+
 export component ProgressWindow inherits SnapWindow {
     callback cancel-requested();
     in property <string> stage: "正在识别…";

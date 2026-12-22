@@ -847,17 +847,54 @@ fn failed_primary_registration_still_allows_copy_to_start() {
         reject_register: Cell::new(Some(ID_ACTIVE)),
         ..InMemoryTray::default()
     };
-    let (handle, commands) = platform.setup();
+    let ((handle, commands), events) = crate::service::record_test_logs(|| platform.setup());
+    assert!(events.iter().any(|event| {
+        event.get("event").is_some_and(|name| name == "ocr_hotkey_unavailable")
+            && event.get("error_code").is_some_and(|code| code == "1409")
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, _, _) = crate::service::service_fixture(root.path());
+    service.tray = handle;
+    let status = |service: &crate::service::Service| {
+        service.status_with_autostart(&Ok(crate::service::AutostartValue::Absent))
+    };
     assert!(
         matches!(commands.try_recv(), Ok(Command::HotkeyUnavailable(reason)) if reason.contains("后台服务仍在运行"))
     );
-    assert!(handle.copy_available(COPY));
+    let failed = status(&service);
+    assert_eq!(failed["hotkey"], OCR);
+    assert_eq!(failed["hotkey_available"], false);
+    assert_eq!(failed["copy_available"], true);
     assert!(platform.notices.borrow().is_empty());
     platform.dispatch(WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
     assert!(matches!(
         commands.try_recv(),
         Ok(Command::CopyCaptureRequested)
     ));
+
+    platform.reject_register.set(None);
+    let replacement = "Ctrl+Alt+Q";
+    let HotkeyReceipt::Late(receipt) =
+        service.tray.replace_with(replacement.into(), false, Duration::ZERO)
+    else {
+        panic!("未分发的热键请求不能有终态");
+    };
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert_eq!(receipt.try_recv().unwrap(), Ok(()));
+    assert_eq!(status(&service)["hotkey_available"], false);
+    service.settings.hotkey = replacement.into();
+    let restored = status(&service);
+    assert_eq!(restored["hotkey"], replacement);
+    assert_eq!(restored["hotkey_available"], true);
+    assert_eq!(restored["copy_available"], true);
+    platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+
+    service.exit_preparing = true;
+    assert_eq!(status(&service)["hotkey_available"], false);
+    service.exit_preparing = false;
+    platform.destroy(null_mut());
+    assert_eq!(status(&service)["hotkey_available"], false);
 }
 
 #[test]

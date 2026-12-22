@@ -1,3 +1,6 @@
+#[path = "../../build_support/cnb_group.rs"]
+mod cnb_group;
+
 /// 读取 Cargo 保证提供的构建环境；缺失意味着构建环境损坏。
 fn cargo_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|error| panic!("cargo 构建环境缺少 {key}：{error}"))
@@ -41,12 +44,7 @@ fn main() {
     let mut root = String::from("https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools");
     if let Some(value) = std::env::var_os("JCHTOOLS_CNB_VERIFY_GROUP") {
         let group = value.to_string_lossy();
-        assert!(
-            group.strip_prefix("verify").is_some_and(|id| {
-                (8..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
-            }),
-            "CNB 隔离分组无效"
-        );
+        assert!(cnb_group::valid(&group), "CNB 隔离分组无效");
         root.push('/');
         root.push_str(&group);
     }

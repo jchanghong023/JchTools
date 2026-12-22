@@ -16,7 +16,7 @@ pub use store::{account, clear_logs, configure, snapshot, start, stop};
 pub use worker::service;
 
 pub type Result<T> = std::result::Result<T, String>;
-pub(crate) fn now() -> i64 {
+pub fn now() -> i64 {
     #[cfg(test)]
     if let Some(at) = tests::CLOCK.get() {
         return at;
@@ -47,16 +47,102 @@ pub struct Form {
     pub selection: Option<BTreeSet<String>>,
 }
 
-fn clock(s: &str) -> Result<NaiveTime> {
-    let (h, m) = s.trim().split_once(':').unwrap_or((s.trim(), "0"));
-    h.parse()
-        .ok()
-        .and_then(|hour| NaiveTime::from_hms_opt(hour, m.parse().ok()?, 0))
-        .ok_or_else(|| "时间请填写小时或 HH:mm".to_owned())
+fn clock(s: &str) -> Option<NaiveTime> {
+    let s = s.trim();
+    let (h, m) = s.split_once(':').unwrap_or((s, "0"));
+    NaiveTime::from_hms_opt(h.parse().ok()?, m.parse().ok()?, 0)
+}
+
+#[derive(Debug, Default)]
+pub struct ScheduleErrors {
+    pub date: &'static str,
+    pub start_time: &'static str,
+    pub end_time: &'static str,
+}
+
+#[derive(Debug)]
+pub enum StartError {
+    Schedule(ScheduleErrors),
+    Operation(String),
+}
+
+impl From<String> for StartError {
+    fn from(error: String) -> Self {
+        Self::Operation(error)
+    }
+}
+
+impl From<&str> for StartError {
+    fn from(error: &str) -> Self {
+        Self::Operation(error.into())
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Schedule(errors) => f.write_str(
+                [errors.date, errors.start_time, errors.end_time]
+                    .into_iter()
+                    .find(|reason| !reason.is_empty())
+                    .unwrap_or_default(),
+            ),
+            Self::Operation(error) => f.write_str(error),
+        }
+    }
+}
+
+impl From<StartError> for String {
+    fn from(error: StartError) -> Self {
+        match error {
+            StartError::Operation(error) => error,
+            StartError::Schedule(_) => error.to_string(),
+        }
+    }
+}
+
+fn schedule(
+    date: &str,
+    from: &str,
+    to: &str,
+    at: i64,
+) -> std::result::Result<(NaiveDate, NaiveTime, NaiveTime, i64), ScheduleErrors> {
+    let date = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok();
+    let begin = clock(from);
+    let end = clock(to);
+    let start = date
+        .zip(begin)
+        .map(|(d, b)| d.and_time(b).and_utc().timestamp_millis() - 28_800_000);
+    let mut errors = ScheduleErrors::default();
+    if date.is_none() {
+        errors.date = "会议日期无效";
+    }
+    if begin.is_none() {
+        errors.start_time = "开始时间请填写小时或 HH:mm";
+    } else if start.is_some_and(|ms| ms <= at) {
+        errors.start_time = "会议开始时间已到，请重新选择";
+    }
+    if end.is_none() {
+        errors.end_time = "结束时间请填写小时或 HH:mm";
+    } else if begin.zip(end).is_some_and(|(b, e)| b >= e) {
+        errors.end_time = "结束时间须晚于当天的开始时间";
+    }
+    match (date, begin, end, start) {
+        (Some(d), Some(b), Some(e), Some(ms))
+            if errors.start_time.is_empty() && errors.end_time.is_empty() =>
+        {
+            Ok((d, b, e, ms))
+        }
+        _ => Err(errors),
+    }
+}
+
+pub fn schedule_errors(date: &str, from: &str, to: &str, at: i64) -> ScheduleErrors {
+    schedule(date, from, to, at).err().unwrap_or_default()
 }
 
 impl Form {
-    fn prepare(&mut self, at: i64) -> Result<(i64, i64)> {
+    fn prepare(&mut self, at: i64) -> std::result::Result<(i64, i64), StartError> {
         self.keyword = self.keyword.trim().to_owned();
         if self.keyword.is_empty() {
             return Err("请填写会议地点".into());
@@ -70,16 +156,8 @@ impl Form {
         if self.selection.as_ref().is_some_and(BTreeSet::is_empty) {
             return Err("请至少选择一间会议室".into());
         }
-        let date = NaiveDate::parse_from_str(&self.date, "%Y-%m-%d").map_err(|_| "会议日期无效")?;
-        let begin = clock(&self.from).map_err(|e| format!("开始{e}"))?;
-        let end = clock(&self.to).map_err(|e| format!("结束{e}"))?;
-        let start = date.and_time(begin).and_utc().timestamp_millis() - 28_800_000;
-        if start <= at {
-            return Err("会议开始时间已到，请重新选择".into());
-        }
-        if begin >= end {
-            return Err("结束时间须晚于当天的开始时间".into());
-        }
+        let (date, begin, end, start) =
+            schedule(&self.date, &self.from, &self.to, at).map_err(StartError::Schedule)?;
         self.from = begin.format("%H:%M").to_string();
         self.to = end.format("%H:%M").to_string();
         if self.topic.trim().is_empty() {

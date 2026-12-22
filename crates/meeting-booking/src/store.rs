@@ -1,7 +1,7 @@
 //! 单用户数据库。使用立即事务串行化启动、凭据变更、停止和每笔提交的确认。
 #[cfg(windows)]
 use crate::windows::protect;
-use crate::{now, Form, Phase, Result, Task};
+use crate::{now, Form, Phase, Result, StartError, Task};
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 #[cfg(not(windows))]
@@ -290,7 +290,12 @@ fn snapshot_with(activate: impl FnOnce(&Task) -> Result<()>) -> Result<Task> {
     }
     Ok(t)
 }
-pub(crate) fn create(mut form: Form, at: i64, epoch: &str, name: &str) -> Result<Task> {
+pub(crate) fn create(
+    mut form: Form,
+    at: i64,
+    epoch: &str,
+    name: &str,
+) -> std::result::Result<Task, StartError> {
     let (start, duration) = form.prepare(at)?;
     let anchor = at - (at + 28_800_000).rem_euclid(86_400_000);
     let mut t = Task {
@@ -320,11 +325,15 @@ pub(crate) fn create(mut form: Form, at: i64, epoch: &str, name: &str) -> Result
     t.log("预约任务已启动");
     Ok(t)
 }
-pub fn start(form: Form, epoch: &str) -> Result<()> {
+pub fn start(form: Form, epoch: &str) -> std::result::Result<(), StartError> {
     start_with(form, epoch, spawn)
 }
 
-fn start_with(form: Form, epoch: &str, activate: impl FnOnce(&Task) -> Result<()>) -> Result<()> {
+fn start_with(
+    form: Form,
+    epoch: &str,
+    activate: impl FnOnce(&Task) -> Result<()>,
+) -> std::result::Result<(), StartError> {
     let (name, _) = credentials(epoch)?;
     let _guard = lease()?.ok_or("已有预约正在运行")?;
     let task = create(form, now(), epoch, &name)?;
@@ -342,6 +351,7 @@ fn start_with(form: Form, epoch: &str, activate: impl FnOnce(&Task) -> Result<()
         *t = task;
         activate(t)
     })
+    .map_err(StartError::Operation)
 }
 
 fn spawn(t: &Task) -> Result<()> {

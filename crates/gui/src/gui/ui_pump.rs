@@ -297,6 +297,7 @@ impl UiPump {
                     match result {
                         Err(error) => {
                             ui.set_snap_connected(false);
+                            ui.set_snap_hotkey_status("热键（待后台确认）".into());
                             ui.set_snap_copy_available(false);
                             if ui.get_snap_copy_saving() {
                                 ui.set_snap_copy_confirming(false);
@@ -510,7 +511,7 @@ impl UiPump {
             if exiting {
                 "正在等待任务安全结束，随后退出后台"
             } else {
-                "后台已连接 · 托盘和热键独立运行"
+                "后台已连接 · 托盘独立运行"
             }
             .into(),
         );
@@ -539,7 +540,19 @@ impl UiPump {
             }
             ui.set_snap_max_image_kb(kb.into());
         }
-        if let Some(hotkey) = value["hotkey"].as_str() {
+        let hotkey = value["hotkey"].as_str();
+        let hotkey_status = if exiting {
+            "热键（后台退出中）"
+        } else {
+            match (hotkey, value["hotkey_available"].as_bool()) {
+                (Some(_), Some(true)) => "当前生效热键",
+                (Some(_), Some(false)) => "已配置热键（当前不可用）",
+                // 旧版协议只返回设置值，不能确认是否注册。
+                _ => "热键（注册状态未知）",
+            }
+        };
+        ui.set_snap_hotkey_status(hotkey_status.into());
+        if let Some(hotkey) = hotkey {
             if !ui.get_snap_recording() && ui.get_snap_hotkey_draft() == ui.get_snap_hotkey() {
                 ui.set_snap_hotkey_draft(hotkey.into());
             }

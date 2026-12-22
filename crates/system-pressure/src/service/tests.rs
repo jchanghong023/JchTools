@@ -189,6 +189,26 @@ fn control_lock_waits_for_existing_operation_or_times_out_without_modifying_stat
 }
 
 #[test]
+fn preview_is_only_used_before_the_first_recording() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let initial = status_at(root, || root.join("preview.csv")).unwrap();
+    assert_eq!(initial.output_path.as_deref(), root.join("preview.csv").to_str());
+
+    let held = hold_service_lock(root);
+    publish(root, READY, "123").unwrap();
+    let live = status_at(root, || panic!("运行中不能用预览路径代替实际路径")).unwrap();
+    assert!(live.running);
+    assert_eq!(live.output_path, None);
+
+    publish(root, OUTPUT, "actual.csv").unwrap();
+    drop(held);
+    let stopped = status_at(root, || panic!("停止后保留实际文件位置")).unwrap();
+    assert!(!stopped.running);
+    assert_eq!(stopped.output_path.as_deref(), Some("actual.csv"));
+}
+
+#[test]
 fn snapshot_requires_lock_and_ready_and_reports_error_file() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -196,7 +216,8 @@ fn snapshot_requires_lock_and_ready_and_reports_error_file() {
         snapshot(root).unwrap(),
         Snapshot {
             running: false,
-            error: None
+            error: None,
+            output_path: None,
         }
     );
     publish(root, READY, "123").unwrap();
@@ -425,13 +446,23 @@ fn start_hosted_cleans_stale_markers_and_does_not_treat_warning_as_exit() {
     publish(root, ERROR, "旧错误").unwrap();
     publish(root, STOP, "旧停止请求").unwrap();
     let held = RefCell::new(None);
+    let output = root.join("秒启工具箱-performance.csv");
     let ticking = ManualClock::new(|_| publish(root, READY, "42").unwrap());
+    let warning = format!("{} 被占用", output.display());
     let result = start_at(root, None, &ticking, || false, || {
         assert!([READY, ERROR, STOP].iter().all(|name| !root.join(name).exists()));
         held.replace(Some(hold_service_lock(root)));
-        publish(root, ERROR, "CSV 被占用")
+        publish(root, OUTPUT, output.to_str().unwrap())?;
+        publish(root, ERROR, &warning)
     }, no_spawn).unwrap();
-    assert_eq!(result, Snapshot {running: true, error: Some("CSV 被占用".into())});
+    assert_eq!(
+        result,
+        Snapshot {
+            running: true,
+            error: Some(warning),
+            output_path: Some(output.display().to_string()),
+        }
+    );
     assert_eq!(ticking.elapsed.get(), POLL);
 }
 
@@ -601,6 +632,36 @@ fn stop_distinguishes_request_failure_lock_failure_and_timeout() {
 }
 
 #[test]
+fn status_returns_the_written_path_when_drive_appears_after_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let appearing_drive = root.join("D-drive");
+    let fallback = root.join("临时目录");
+    std::fs::create_dir(&fallback).unwrap();
+    let name = "秒启工具箱-performance.csv";
+    let output = fallback.join(name);
+    publish(root, OUTPUT, appearing_drive.join(name).to_str().unwrap()).unwrap();
+    assert!(!appearing_drive.exists());
+
+    let ticker = ManualClock::new(|_| {
+        std::fs::create_dir(&appearing_drive).unwrap();
+        let live = snapshot(root).unwrap();
+        assert!(live.running);
+        assert_eq!(live.output_path.as_deref(), output.to_str());
+        assert!(std::fs::read_to_string(&output).unwrap().contains("1.000,2.000"));
+        assert!(!appearing_drive.join(name).exists());
+        std::fs::write(root.join(STOP), b"stop").unwrap();
+    });
+    serve_at(root, &output, |_| Ok(()), |root, path, stopping| {
+        record_with(root, path, stopping, &ticker, fake_sample)
+    })
+    .unwrap();
+    let stopped = snapshot(root).unwrap();
+    assert!(!stopped.running);
+    assert_eq!(stopped.output_path.as_deref(), output.to_str());
+}
+
+#[test]
 fn serve_releases_lock_and_preserves_csv_after_manual_stop() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -619,7 +680,11 @@ fn serve_releases_lock_and_preserves_csv_after_manual_stop() {
         assert!(!root.join(READY).exists() && !root.join(ERROR).exists());
         record_with(root, path, stopping, &ticker, fake_sample)
     }).unwrap();
-    assert_eq!(snapshot(root).unwrap(), Snapshot { running: false, error: None });
+    assert_eq!(snapshot(root).unwrap(), Snapshot {
+        running: false,
+        error: None,
+        output_path: Some(path.display().to_string()),
+    });
     assert!(!root.join(READY).exists());
     assert!(std::fs::read_to_string(path).unwrap().contains("1.000,2.000,0,3.000,4.000,5.000"));
 }
@@ -639,7 +704,9 @@ fn serve_publishes_fatal_write_failure_and_does_not_leave_readiness() {
         assert!(error.contains("无法写入系统压力文件"));
         assert!(!active(root).unwrap() && !root.join(READY).exists());
         if can_publish {
-            assert_eq!(snapshot(root).unwrap().error.as_deref(), Some(error.as_str()));
+            let state = snapshot(root).unwrap();
+            assert_eq!(state.error.as_deref(), Some(error.as_str()));
+            assert_eq!(state.output_path.as_deref(), root.to_str());
         } else {
             assert!(error.contains("无法保存后台错误"));
         }

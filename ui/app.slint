@@ -14,7 +14,7 @@ export { CodeAgentSharing, SharingUsageRow, SharingNodeRow } from "./pages/codea
 import { AboutPage, UpdateView } from "./pages/about.slint";
 export { UpdateView } from "./pages/about.slint";
 import { Meeting, MeetingPage } from "./pages/meeting.slint";
-export { Meeting, MeetingRoom } from "./pages/meeting.slint";
+export { Meeting, MeetingFormErrors, MeetingRoom } from "./pages/meeting.slint";
 import { SettingsPage, BackgroundView } from "./pages/settings.slint";
 export { BackgroundView, BackgroundGroup, BackgroundRow } from "./pages/settings.slint";
 import { ConvertPage } from "./pages/convert.slint";
@@ -187,6 +187,7 @@ export component AppWindow inherits StyledWindow {
     in-out property <string> snap-task: "idle";
     in-out property <string> snap-hotkey: "Ctrl+Alt+O";
     in-out property <string> snap-hotkey-draft: "Ctrl+Alt+O";
+    in-out property <string> snap-hotkey-status: "热键（待后台确认）";
     in-out property <bool> snap-recording: false;
     in-out property <string> snap-copy-hotkey: "Ctrl+Alt+C";
     in-out property <string> snap-copy-hotkey-draft: "Ctrl+Alt+C";
@@ -809,6 +810,7 @@ if root.active-page == PageKey.git: GitPage {
                     snap-error: root.snap-error;
                     snap-hotkey: root.snap-hotkey;
                     snap-hotkey-draft: root.snap-hotkey-draft;
+                    snap-hotkey-status: root.snap-hotkey-status;
                     snap-copy-hotkey: root.snap-copy-hotkey;
                     snap-copy-hotkey-draft: root.snap-copy-hotkey-draft;
                     snap-max-image-kb: root.snap-max-image-kb;

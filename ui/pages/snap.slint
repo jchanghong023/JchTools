@@ -43,6 +43,7 @@ export component SnapPage inherits ScrollView {
     in property <string> snap-error;
     in property <string> snap-hotkey;
     in property <string> snap-hotkey-draft;
+    in property <string> snap-hotkey-status;
     in property <string> snap-copy-hotkey;
     in property <string> snap-copy-hotkey-draft;
     in property <string> snap-max-image-kb;
@@ -84,7 +85,7 @@ export component SnapPage inherits ScrollView {
                         spacing: Design.space-sm;
                         cross-axis-alignment: center;
                         Label { text: "截图识别文字（OCR）"; typography: TextRole.section; horizontal-stretch: 1; }
-                        Muted { text: root.snap-connected ? "当前生效热键" : "初始热键（待服务确认）"; horizontal-stretch: 0; }
+                        Muted { text: root.snap-hotkey-status; horizontal-stretch: 0; }
                         Kbd { text: root.snap-hotkey; }
                     }
                     HorizontalLayout {

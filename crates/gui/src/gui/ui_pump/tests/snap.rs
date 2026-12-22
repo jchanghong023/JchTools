@@ -179,6 +179,42 @@ fn settings_errors_preserve_drafts_and_only_connection_errors_disconnect() {
 }
 
 #[test]
+fn ocr_hotkey_label_requires_registration_confirmation_without_affecting_copy() {
+    let (pump, ui) = fixture();
+    let status = |value| message(&pump, &ui, SnapMessage::Service(Ok(value), false));
+    ui.set_snap_hotkey_draft("用户新草稿".into());
+
+    status(json!({"ok":true,"hotkey":"Ctrl+Alt+O","hotkey_available":false,
+        "copy_available":true}));
+    assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "已配置热键（当前不可用）");
+    assert_eq!(ui.get_snap_hotkey(), "Ctrl+Alt+O");
+    assert_eq!(ui.get_snap_hotkey_draft(), "用户新草稿");
+    assert!(*ui.snap_copy_available.borrow());
+
+    status(json!({"ok":true,"hotkey":"Ctrl+Alt+Q","hotkey_available":true,
+        "copy_available":true}));
+    assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "当前生效热键");
+    assert_eq!(ui.get_snap_hotkey(), "Ctrl+Alt+Q");
+    status(json!({"ok":false,"error":"保存被拒绝"}));
+    assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "当前生效热键");
+
+    // 旧后台只确认设置，不确认注册；不能沿用上一次确认。
+    status(json!({"ok":true,"hotkey":"Ctrl+Alt+Q","copy_available":true}));
+    assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "热键（注册状态未知）");
+    assert!(*ui.snap_copy_available.borrow());
+
+    status(json!({"ok":true,"hotkey":"Ctrl+Alt+Q","hotkey_available":true,
+        "copy_available":true,"exiting":true}));
+    assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "热键（后台退出中）");
+    assert!(!*ui.snap_copy_available.borrow());
+
+    message(&pump, &ui, SnapMessage::Service(Err("连接中断".into()), false));
+    assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "热键（待后台确认）");
+    assert_eq!(ui.get_snap_hotkey(), "Ctrl+Alt+Q");
+    assert_eq!(ui.get_snap_hotkey_draft(), "用户新草稿");
+}
+
+#[test]
 fn service_poll_tracks_effective_values_without_discarding_edits_and_exit_cancels_all_work() {
     let (pump, ui) = fixture();
     ui.set_snap_error("上次失败".into());

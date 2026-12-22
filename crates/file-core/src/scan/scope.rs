@@ -39,13 +39,29 @@ pub struct ScopeFilter<'a> {
     /// 选定根本身位于状态目录或程序目录内：整棵树按旧口径全部剪枝。
     pub root_under_special: bool,
 }
+/// X-02 单列隔离容器与用户规则；其余固定及属性保护仍按原范围剪枝。
+pub enum ScopePrune {
+    Quarantine,
+    UserExclusion,
+    Other,
+}
+
 impl ScopeFilter<'_> {
+    pub fn prunes(&self, child_rel: &str, name: &str, metadata: &fs::Metadata) -> bool {
+        self.prune_reason(child_rel, name, metadata).is_some()
+    }
+
     /// `name` 仅非 Windows 的点开头隐藏判定使用（P-07：产品仅在 Windows 构建）。
     // [quality-baseline approved 2026-10-03] 平台口径参数，经用户裁定保留
     #[cfg_attr(windows, allow(unused_variables))]
-    pub fn prunes(&self, child_rel: &str, name: &str, metadata: &fs::Metadata) -> bool {
+    pub fn prune_reason(
+        &self,
+        child_rel: &str,
+        name: &str,
+        metadata: &fs::Metadata,
+    ) -> Option<ScopePrune> {
         if self.root_under_special || fsutil::is_link(metadata) {
-            return true;
+            return Some(ScopePrune::Other);
         }
         for prefix in [
             self.state_prefix.as_deref(),
@@ -53,7 +69,7 @@ impl ScopeFilter<'_> {
             self.protected_prefix.as_deref(),
         ] {
             if prefix.is_some_and(|p| child_rel == p || child_rel.starts_with(&format!("{p}/"))) {
-                return true;
+                return Some(ScopePrune::Other);
             }
         }
         if let Some(quarantine) = self.quarantine {
@@ -65,28 +81,28 @@ impl ScopeFilter<'_> {
                 .split('/')
                 .any(|component| component.eq_ignore_ascii_case(quarantine))
             {
-                return true;
+                return Some(ScopePrune::Quarantine);
             }
         }
         // 附录 C：匹配对象没有末尾分隔符，不虚构目录形态扩大排除范围。
         if self.excluded.is_match(child_rel) {
-            return true;
+            return Some(ScopePrune::UserExclusion);
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             if !self.include_hidden && metadata.file_attributes() & 2 != 0 {
-                return true;
+                return Some(ScopePrune::Other);
             }
             if !self.include_system && metadata.file_attributes() & 4 != 0 {
-                return true;
+                return Some(ScopePrune::Other);
             }
         }
         #[cfg(not(windows))]
         if !self.include_hidden && name.starts_with('.') {
-            return true;
+            return Some(ScopePrune::Other);
         }
-        false
+        None
     }
 }
 

@@ -211,6 +211,7 @@ pump_properties! {
     snap_error: (SharedString) get_snap_error set_snap_error;
     snap_hotkey: (SharedString) get_snap_hotkey set_snap_hotkey;
     snap_hotkey_draft: (SharedString) get_snap_hotkey_draft set_snap_hotkey_draft;
+    snap_hotkey_status: (SharedString) _ set_snap_hotkey_status;
     snap_initializing: (bool) get_snap_initializing set_snap_initializing;
     snap_max_image_kb: (SharedString) get_snap_max_image_kb set_snap_max_image_kb;
     snap_max_image_kb_draft: (SharedString) get_snap_max_image_kb_draft set_snap_max_image_kb_draft;

@@ -485,10 +485,12 @@ impl Service {
             '\n',
         );
         let error = (!error.is_empty()).then_some(error);
+        let accepting = !self.intake_paused();
         json!({"ok":true,"exiting":self.exit_pending.is_some(),"shared_xberg_protocol":SHARED_XBERG_PROTOCOL,"background_service_protocol":BACKGROUND_SERVICE_PROTOCOL,"model":self.model.as_str(),
             "task":match self.phase {ActivityPhase::Idle => "idle", ActivityPhase::Selecting => "selecting", ActivityPhase::Copying => "copying", ActivityPhase::Processing => "recognizing"},
             "hotkey":self.settings.hotkey,"copy_hotkey":self.settings.copy_hotkey,"max_image_bytes":self.settings.max_image_bytes,
-            "copy_available":self.tray.copy_available(&self.settings.copy_hotkey) && !self.intake_paused(),
+            "hotkey_available":accepting && self.tray.ocr_available(&self.settings.hotkey),
+            "copy_available":accepting && self.tray.copy_available(&self.settings.copy_hotkey),
             "autostart":matches!(autostart, Ok(AutostartValue::Current)),
             "autostart_corrupt":matches!(autostart, Ok(AutostartValue::Corrupt)),
             "settings_pending":self.pending_hotkey.is_some() || self.pending_copy_hotkey.is_some(),

@@ -23,6 +23,7 @@ const CONTROL_LOCK: &str = "system-pressure-control.lock";
 const READY: &str = "system-pressure.ready";
 const ERROR: &str = "system-pressure.error";
 const STOP: &str = "system-pressure.stop";
+const OUTPUT: &str = "system-pressure.output";
 type Result<T> = std::result::Result<T, String>;
 
 fn root(state_dir: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
@@ -61,10 +62,20 @@ fn active(root: &Path) -> Result<bool> {
 }
 
 fn read_if_present(path: &Path) -> Result<Option<String>> {
+    tracing::debug!(event = "system_pressure_ipc_read_started", path = %path.display(), "读取后台状态");
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("无法读取系统压力状态 {}：{error}", path.display())),
+        Ok(text) => {
+            tracing::debug!(event = "system_pressure_ipc_read", path = %path.display(), bytes = text.len(), "已读取后台状态");
+            Ok(Some(text))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(event = "system_pressure_ipc_absent", path = %path.display(), "后台状态文件不存在");
+            Ok(None)
+        }
+        Err(error) => {
+            tracing::warn!(event = "system_pressure_ipc_read_failed", path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "无法读取后台状态");
+            Err(format!("无法读取系统压力状态 {}：{error}", path.display()))
+        }
     }
 }
 
@@ -93,14 +104,29 @@ fn publish(root: &Path, name: &str, text: &str) -> Result<()> {
 
 fn snapshot(root: &Path) -> Result<Snapshot> {
     let running = active(root)? && read_if_present(&root.join(READY))?.is_some();
-    // READY在首次写入结果之后发布，先读READY再读ERROR，避免漏掉初始占用告警。
+    // READY在首次写入结果之后发布，先读READY再读错误和输出路径。
     let error = read_if_present(&root.join(ERROR))?.filter(|text| !text.is_empty());
-    Ok(Snapshot { running, error })
+    let output_path = read_if_present(&root.join(OUTPUT))?;
+    Ok(Snapshot {
+        running,
+        error,
+        output_path,
+    })
 }
 
 /// 查询真实后台状态；不会启动后台或创建输出文件。
 pub fn status() -> Result<Snapshot> {
-    snapshot(&root(jchtools_foundation::app_paths::state_dir)?)
+    status_at(&root(jchtools_foundation::app_paths::state_dir)?, output_path)
+}
+
+fn status_at(root: &Path, preview: impl FnOnce() -> PathBuf) -> Result<Snapshot> {
+    let mut state = snapshot(root)?;
+    if !state.running {
+        state
+            .output_path
+            .get_or_insert_with(|| preview().display().to_string());
+    }
+    Ok(state)
 }
 
 const POLL: Duration = Duration::from_millis(50);
@@ -233,7 +259,7 @@ fn start_at<C: ServiceChild>(
     loop {
         let current = snapshot(root)?;
         if current.running {
-            tracing::info!(event="system_pressure_service_ready", root=%root.display(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "系统压力后台已就绪");
+            tracing::info!(event="system_pressure_service_ready", root=%root.display(), output=?current.output_path.as_deref(), elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "系统压力后台已就绪");
             pending.confirmed();
             return Ok(current);
         }
@@ -319,7 +345,10 @@ fn serve_at<L>(
     remove_if_present(&root.join(ERROR))?;
     let stopping = Arc::new(AtomicBool::new(false));
     let _lifetime = listen(Arc::clone(&stopping))?;
-    let result = record(root, output, &stopping);
+    tracing::info!(event = "system_pressure_output_selected", output = %output.display(), "已选定系统压力记录文件");
+    // 先回传选定路径，首次写入失败时也能在页面上显示；停止后仍指向保留的 CSV。
+    let result = publish(root, OUTPUT, &output.to_string_lossy())
+        .and_then(|()| record(root, output, &stopping));
     // 先撤销就绪，再发布错误；持锁到停止采样、所有输出写入和状态清理完成。
     let cleanup = remove_if_present(&root.join(READY));
     let result = result.and(cleanup);

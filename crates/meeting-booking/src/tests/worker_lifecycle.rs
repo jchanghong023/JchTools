@@ -83,7 +83,7 @@ fn next_task() -> Result<Task> {
     let (_, epoch) = store::account()?;
     let mut form = sample();
     form.immediate = true;
-    store::create(form, B, &epoch, "sample")
+    Ok(store::create(form, B, &epoch, "sample")?)
 }
 
 #[cfg(windows)]

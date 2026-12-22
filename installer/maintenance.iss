@@ -6,7 +6,7 @@ const
   CliOwnerValue = 'CliSha256';
   TxDirName = '.jchtools-install-rollback';
 var
-  InstallRoot, ActiveDir, PreviousDir, StageDir, Cli, OldUninstaller, Attempt: String;
+  InstallRoot, ActiveDir, PreviousRoot, PreviousDir, StageDir, Cli, OldUninstaller, Attempt: String;
   ExistingInstall, IsolatedInstall: Boolean;
   LauncherPid, InstallerPid, KeeperHandle: LongInt;
   HandoffDir, InspectionFailure: String;
@@ -129,13 +129,13 @@ begin
   end;
 end;
 
-function NumberedDir(const Dir: String): Boolean;
+function NumberedDirUnder(const Dir, Root: String): Boolean;
 var
   Name: String;
   I: Integer;
 begin
   Result := False;
-  if not SameInstallPath(ExtractFileDir(Dir), InstallRoot) then Exit;
+  if not SameInstallPath(ExtractFileDir(Dir), Root) then Exit;
   Name := ExtractFileName(Dir);
   if Pos('JchTools-update-', Name) = 1 then Delete(Name, 1, Length('JchTools-update-'))
   else if Pos('秒启工具箱-update-', Name) = 1 then Delete(Name, 1, Length('秒启工具箱-update-'))
@@ -144,6 +144,11 @@ begin
   for I := 1 to Length(Name) do
     if Pos(Name[I], '0123456789') = 0 then Exit;
   Result := True;
+end;
+
+function NumberedDir(const Dir: String): Boolean;
+begin
+  Result := NumberedDirUnder(Dir, InstallRoot);
 end;
 
 function UnquotedExecutable(const Command: String): String;
@@ -230,6 +235,65 @@ begin
     InstallRoot, ActiveDir, Cli, ExistingValue('{#UninstallKey}', 'DisplayVersion')]));
 end;
 
+procedure VerifyUpgradeSource(const Target: String);
+var
+  RecordedRoot, RecordedDir, SourceRoot, SourceDir, DeploymentRoot: String;
+begin
+  PreviousRoot := '';
+  PreviousDir := '';
+  OldUninstaller := '';
+  ExistingInstall := True;
+  RecordedRoot := ExistingValue('{#UninstallKey}', 'InstallLocation');
+  RecordedDir := ExistingValue('{#InstallLocationKey}', 'InstallDir');
+  ExistingInstall := not RegistryKeyMissing('{#UninstallKey}') or (RecordedDir <> '');
+  if RecordedRoot <> '' then SourceRoot := RequirePath(RecordedRoot)
+  else SourceRoot := RequirePath(Target);
+  if SameInstallPath(SourceRoot, ExtractFileDrive(SourceRoot) + '\') then
+    RaiseException('旧版登记指向磁盘根目录，未确认归属。');
+  if RecordedDir <> '' then SourceDir := RequirePath(RecordedDir)
+  else SourceDir := SourceRoot;
+  if not SameInstallPath(SourceDir, SourceRoot) and
+    ((RecordedRoot = '') or not NumberedDirUnder(SourceDir, SourceRoot)) then
+    RaiseException('实际程序目录不属于已登记的旧根：' + SourceDir);
+  CheckPathAncestors(SourceDir);
+  // 完整且相符的根与实际目录登记允许修复缺文件的安装；登记不完整时用程序映像对佐证。
+  if ((RecordedRoot = '') or (RecordedDir = '')) and not LegacyProgramPair(SourceDir) then Exit;
+
+  PreviousRoot := SourceRoot;
+  PreviousDir := SourceDir;
+  ExistingInstall := True;
+  Log(Format('核实旧程序归属：尝试=%s 旧根=%s 程序=%s 新根=%s', [Attempt,
+    PreviousRoot, PreviousDir, InstallRoot]));
+
+  // 原卸载程序单独核实；过期或损坏的卸载命令不妨碍迁移已核实的程序入口。
+  if RecordedRoot = '' then Exit;
+  DeploymentRoot := InstallRoot;
+  try
+    try
+      ResolveInstall(PreviousRoot, False);
+      if not SameInstallPath(ActiveDir, PreviousDir) then OldUninstaller := '';
+    except
+      OldUninstaller := '';
+      Log('保留旧卸载程序：' + GetExceptionMessage);
+    end;
+  finally
+    InstallRoot := DeploymentRoot;
+    ExistingInstall := True;
+  end;
+end;
+
+procedure ResolveUpgradeSource(const Target: String);
+begin
+  try
+    VerifyUpgradeSource(Target);
+  except
+    Log('保留未核实归属的旧版：' + GetExceptionMessage);
+  end;
+  IsolatedInstall := ExistingInstall and (PreviousDir = '');
+  ActiveDir := PreviousDir;
+  if ActiveDir = '' then ActiveDir := InstallRoot;
+end;
+
 procedure CheckWritableFile(const Path: String);
 var
   Attributes: Cardinal;
@@ -298,7 +362,7 @@ end;
 
 function BeginLease(Uninstalling: Boolean; CliOwned: Boolean): String;
 var
-  Source, Controller, CliArgument, Parameters, PidText, Rejection: String;
+  Source, Controller, CliArgument, MaintenanceRoot, Parameters, PidText, Rejection: String;
   I, Code, KeeperPid: Integer;
 begin
   Result := '';
@@ -337,7 +401,9 @@ begin
     if CliOwned then CliArgument := Cli;
 #endif
     PidText := IntToStr(InstallerPid);
-    Parameters := '--maintenance-stop ' + AddQuotes(InstallRoot) + ' ' + AddQuotes(ActiveDir) +
+    MaintenanceRoot := InstallRoot;
+    if not Uninstalling then MaintenanceRoot := PreviousRoot;
+    Parameters := '--maintenance-stop ' + AddQuotes(MaintenanceRoot) + ' ' + AddQuotes(ActiveDir) +
       ' ' + AddQuotes(CliArgument) + ' ' + PidText + ' ' + AddQuotes(HandoffDir);
     if LauncherPid <> 0 then Parameters := Parameters + ' ' + IntToStr(LauncherPid);
     if not Uninstalling then Parameters := Parameters + ' install';

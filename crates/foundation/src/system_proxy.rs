@@ -124,7 +124,12 @@ impl SystemProxy {
         proxy
     }
 
-    /// 系统代理是否开启且解析到至少一个可用端点。
+    /// Windows 的手动代理开关，不表示已配置可用地址。
+    pub fn manual_proxy_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// 手动代理已开启且至少有一个可用端点，可用于选路。
     pub fn is_enabled(&self) -> bool {
         self.enabled && (self.http.is_some() || self.https.is_some() || self.socks.is_some())
     }
@@ -177,7 +182,8 @@ impl SystemProxy {
                 })
         });
         let (reason, endpoint) = match target {
-            _ if !self.is_enabled() => ("disabled", None),
+            _ if !self.manual_proxy_enabled() => ("disabled", None),
+            _ if !self.is_enabled() => ("no_usable_endpoint", None),
             None => ("invalid_target", None),
             Some(_) if matched.is_some() => ("bypass", None),
             Some((scheme, _)) if scheme == "https" => (
@@ -756,6 +762,9 @@ mod tests {
             ["*.corp.example"]
         );
         assert!(!invalid.is_enabled());
+        assert!(invalid.manual_proxy_enabled());
+        assert_eq!(invalid.endpoint_for_url("https://github.com/"), None);
+        assert_eq!(invalid.endpoint_for_url("http://github.com/"), None);
     }
 
     // 覆盖 P-09：例外表通配（*.suffix、前缀段）与带端口精确条目的匹配口径。

@@ -117,8 +117,8 @@ export component ProxyManagementPage inherits ScrollView {
             Dot {
                 tone: root.proxy-pending ? Tone.caution
                     : root.proxy-error != "" ? Tone.failure
-                    : !root.proxy-sync-available ? Tone.quiet
                     : root.proxy-has-issues ? Tone.caution
+                    : !root.proxy-sync-available ? Tone.quiet
                     : Tone.success;
             }
             ProxyValue {

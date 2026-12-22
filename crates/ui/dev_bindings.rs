@@ -51,6 +51,7 @@ pub(crate) fn generate_background(file: &Path) -> String {
         ("ResultWindow", "RESULT"),
         ("ProgressWindow", "PROGRESS"),
         ("SettingsWindow", "SETTINGS"),
+        ("UpdatePromptWindow", "UPDATE_PROMPT"),
     ] {
         let Some(Item::Component(node)) = exports.get(ty) else {
             panic!("截图界面缺少导出的 Slint 窗口：{ty}");
