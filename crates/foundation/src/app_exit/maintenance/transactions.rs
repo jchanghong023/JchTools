@@ -46,6 +46,7 @@ struct Fixture {
     host_reply: RefCell<Option<String>>,
     host_requests: RefCell<Vec<(u32, String)>>,
     foreground_busy: Cell<bool>,
+    active: RefCell<Option<PathBuf>>,
 }
 
 impl Fixture {
@@ -65,6 +66,7 @@ impl Fixture {
             clock: Cell::new(Instant::now()), on_wait: RefCell::new(None), installer_exit: RefCell::new(None),
             host_reply: RefCell::new(None), allow_termination: Cell::new(false), terminated: RefCell::default(),
             host_requests: RefCell::new(Vec::new()), foreground_busy: Cell::new(false),
+            active: RefCell::new(None),
         };
         fixture.process(DESKTOP, fixture.running.join(DESKTOP_EXE), true);
         fixture.process(LAUNCHER, fixture.package.clone(), true);
@@ -131,7 +133,9 @@ impl MaintenanceSystem for Fixture {
     type Gate = Lease;
     fn pid(&self) -> u32 { self.current.get() }
     fn session(&self) -> Result<&str, String> { Ok("isolated-session") }
-    fn directory(&self) -> Result<PathBuf, String> { Ok(self.running.clone()) }
+    fn directory(&self) -> Result<PathBuf, String> {
+        Ok(self.active.borrow().clone().unwrap_or_else(|| self.running.clone()))
+    }
     fn registered_directory(&self) -> Result<Option<PathBuf>, String> { Ok(self.registered.get().then(|| self.running.clone())) }
     fn registered_install_root(&self) -> Result<Option<PathBuf>, String> {
         Ok(self.legacy_registered.get().then(|| self.running.clone()))
@@ -591,6 +595,27 @@ fn opening_after_reinstall_consumes_only_a_released_previous_runtime() {
     require_install_ready_with(&fixture).unwrap();
     assert!(!marker.exists());
     assert!(fixture.terminated.borrow().is_empty());
+}
+
+#[test]
+fn numbered_install_ignores_root_legacy_journal_and_reads_root_runtime_marker() {
+    let fixture = Fixture::new();
+    let numbered = fixture.running.join("秒启工具箱-update-77");
+    fs::create_dir(&numbered).unwrap();
+    fs::write(numbered.join("update-installed"), b"").unwrap();
+    *fixture.active.borrow_mut() = Some(numbered);
+    let rollback = fixture.running.join(".jchtools-install-rollback");
+    fs::create_dir_all(&rollback).unwrap();
+    fs::write(rollback.join("unfinished"), b"previous").unwrap();
+    let prior = fixture.attempt_dir("old-release-2");
+    let marker = fixture.running.join(install::PREVIOUS);
+    fs::write(&marker, prior.to_str().unwrap()).unwrap();
+    fixture.process(HOST, prior.join(BACKGROUND_EXE), true);
+    assert!(require_install_ready_with(&fixture).unwrap_err().contains("第二个后台"));
+    fixture.open(HOST).unwrap().unwrap().exited.set(true);
+    require_install_ready_with(&fixture).unwrap();
+    assert!(!marker.exists());
+    assert!(rollback.join("unfinished").exists());
 }
 
 #[test]

@@ -5,7 +5,7 @@ const
   SourcePrefix = '/JchUpdateSource=';
 var
   PublicSource, WorkerDir, ShortVolume, OldRuntime: String;
-  Installed, Extracting, RootReady, PriorVerified: Boolean;
+  Installed, RootReady, PriorVerified, DeployDiskFull: Boolean;
 
 procedure StartAttempt;
 begin
@@ -78,6 +78,7 @@ begin
     if not ForceDirectories(InstallRoot) then
     begin
       Reason := DLLGetLastError;
+      Log(Format('安装位置不可用：位置=%s Windows=%d：%s', [InstallRoot, Reason, SysErrorMessage(Reason)]));
       if (Reason = 112) or (Reason = 39) then ShortVolume := ExtractFileDrive(InstallRoot) + '\';
       Exit;
     end;
@@ -86,6 +87,7 @@ begin
     if not CreateDir(Probe) then
     begin
       Reason := DLLGetLastError;
+      Log(Format('无法创建暂存目录：位置=%s Windows=%d：%s', [Probe, Reason, SysErrorMessage(Reason)]));
       if (Reason = 112) or (Reason = 39) then ShortVolume := ExtractFileDrive(InstallRoot) + '\';
       Exit;
     end;
@@ -120,6 +122,11 @@ begin
 #endif
   if not RootReady and not SameInstallPath(Target, Fallback) then RootReady := SelectRoot(Fallback);
   if not RootReady then RootReady := SelectRoot(Fallback + '-' + IntToStr(InstallerPid));
+#ifndef ReviewRemediationRoot
+  if not RootReady then RootReady := SelectRoot(ExpandConstant('{localappdata}\秒启工具箱-') + IntToStr(InstallerPid));
+  if not RootReady then RootReady := SelectRoot(ExpandConstant('{userappdata}\秒启工具箱-') + IntToStr(InstallerPid));
+  if not RootReady then RootReady := SelectRoot(ExpandConstant('{userpf}\秒启工具箱-') + IntToStr(InstallerPid));
+#endif
   if not RootReady then Exit;
   WizardForm.DirEdit.Text := InstallRoot;
   try
@@ -183,16 +190,23 @@ var
 begin
   Journal := InstallRoot + '\' + TxDirName;
   if not FileOrDirExists(Journal + '\unfinished') then Exit;
-  CheckPathAncestors(Journal);
-  Suffix := ReadMarker(Journal + '\staging');
-  if (Suffix = '') or (Pos('"', Suffix) <> 0) or (Pos(#10, Suffix) <> 0) or (Pos(#13, Suffix) <> 0) then Exit;
-  if not Exec(BundledController, '--installer-transaction ' + AddQuotes(Journal) + ' ' + AddQuotes(Suffix),
-    ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Decision) then Exit;
-  // 完整新版已经核验；保留旧版回退材料，绝不把旧清单套在新版文件上。
-  if (Decision = 10) or (Decision = 11) then
-  begin
+  try
+    CheckPathAncestors(Journal);
+    Suffix := ReadMarker(Journal + '\staging');
+    if (Suffix <> '') and (Pos('"', Suffix) = 0) and (Pos(#10, Suffix) = 0) and (Pos(#13, Suffix) = 0) then
+      try
+        if Exec(BundledController, '--installer-transaction ' + AddQuotes(Journal) + ' ' + AddQuotes(Suffix),
+          ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Decision) then
+          Log(Format('旧回退材料判定：尝试=%s 结果=%d', [Attempt, Decision]));
+      except
+        Log('无法判定旧回退材料：' + GetExceptionMessage);
+      end;
+    // 完整新版已经核验；把旧回退材料移开创用原位置，绝不把旧清单套在新版文件上。
     Saved := Journal + '-' + Attempt;
-    if RenameFile(Journal, Saved) then Log('旧回退材料保存在：' + Saved);
+    if RenameFile(Journal, Saved) then Log('旧回退材料保存在：' + Saved)
+    else Log('旧回退材料无法移开，保留在：' + Journal);
+  except
+    Log('保留旧回退材料：' + GetExceptionMessage);
   end;
 end;
 
@@ -202,6 +216,7 @@ var
   Code: Integer;
 begin
   ActiveDir := StageDir;
+  DeployDiskFull := False;
   BuildFilePlan;
   VerifyPackage;
   if ExistingInstall and LeaseAccepted then
@@ -222,6 +237,12 @@ begin
     if Exec(BundledController, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
     begin
       Candidate := ReadMarker(Reply);
+      if (Code = 112) or (Candidate = 'disk_full') then
+      begin
+        DeployDiskFull := True;
+        Candidate := '';
+        Log(Format('整包发布报告磁盘空间不足：尝试=%s 模式=%s 结果=%d', [Attempt, Mode, Code]));
+      end;
       if (Candidate <> '') and (SameInstallPath(Candidate, PreviousDir) or SameInstallPath(Candidate, StageDir)) then
         ActiveDir := Candidate;
       Log(Format('整包发布：尝试=%s 模式=%s 实际位置=%s 结果=%d', [Attempt, Mode, ActiveDir, Code]));
@@ -229,16 +250,23 @@ begin
   except
     Log('保留已核验的整套编号目录：' + GetExceptionMessage);
   end;
-  if Candidate = 'invalid_manifest' then RaiseException('本次文件清单与实际解包内容不符。');
+  if Candidate = 'invalid_manifest' then
+  begin
+    Log('整包发布清单未通过，保留已核实暂存目录：' + StageDir);
+    Candidate := '';
+  end;
   // 辅助程序未能回写时绝不能把已被移动或不完整的目录当成成功。
   BuildFilePlan;
   VerifyPackage;
-  if IsolatedInstall and (OldRuntime <> '') and not SameInstallPath(OldRuntime, ActiveDir) and
-    not WriteMarker(ActiveDir + '\.jchtools-previous-runtime', OldRuntime) then
-    RaiseException('没有写入旧后台归属记录，未启动第二个后台。');
+  if IsolatedInstall and (OldRuntime <> '') and not SameInstallPath(OldRuntime, ActiveDir) then
+  begin
+    if not WriteMarker(ActiveDir + '\.jchtools-previous-runtime', OldRuntime) then
+      if not WriteMarker(InstallRoot + '\.jchtools-previous-runtime', OldRuntime) then
+        Log('未写入旧后台归属记录，安装继续：' + ActiveDir);
+  end;
   PreservePriorJournal;
   if FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then
-    RaiseException('旧版维护记录仍在使用，未切换启动入口。');
+    Log('旧版维护记录仍保留在原处，继续使用已核实的新版目录。');
   PublishEntries;
   Installed := FileExists(ActiveDir + '\' + DesktopExe) and
     (ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir) or ShortcutHasTarget(MainLink, ActiveDir + '\' + DesktopExe));
@@ -246,9 +274,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssInstall then Extracting := True;
   if CurStep <> ssPostInstall then Exit;
-  Extracting := False;
   try
     ActivatePackage;
   except
@@ -268,7 +294,7 @@ var
   Remaining, Written: Int64;
 begin
   ReleaseLease;
-  if Extracting and (StageDir <> '') then
+  if (not Installed) and (StageDir <> '') then
   begin
     ActiveDir := StageDir;
     BuildFilePlan;
@@ -276,8 +302,10 @@ begin
     for I := 0 to GetArrayLength(Files) - 1 do
       if (Files[I].Kind = PayloadFile) and FileSize64(Files[I].Path, Written) then
         Remaining := Remaining - Written;
-    if Remaining > 0 then SpaceShort(StageDir, Remaining);
+    if (Remaining > 0) then SpaceShort(StageDir, Remaining);
   end;
+  if (not Installed) and (ShortVolume = '') and DeployDiskFull then
+    ShortVolume := ExtractFileDrive(ExpandConstant('{tmp}')) + '\';
   if not Installed and (ShortVolume <> '') then
   begin
     WriteMarker(WorkerDir + 'disk-volume', ShortVolume);

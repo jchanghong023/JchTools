@@ -334,7 +334,11 @@ pub fn require_install_ready() -> Result<(), String> {
 
 fn require_install_ready_with(system: &impl MaintenanceSystem) -> Result<(), String> {
     let running = system.directory()?;
-    require_ready_at(gate_root_with(&running, || system.registered_directory())?)?;
+    let root = gate_root_with(&running, || system.registered_directory())?;
+    // 已核实并登记的编号目录独立于原安装根；原安装根的旧回退记录不影响新版后台启动。
+    if root == running {
+        require_ready_at(root)?;
+    }
     install::require_previous_exited(system, &running)
 }
 

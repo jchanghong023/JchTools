@@ -9,7 +9,8 @@
 /// `ProxyOverride` 例外表的单条规则。
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum BypassRule {
-    /// `<local>`：不含点的主机名（内网裸名）不走代理，IPv6 字面量不算主机名。
+    /// `<local>`：不含点的主机名（内网裸名）不走代理；页面转换口径还近似覆盖
+    /// 本机回环地址，`<-loopback>` 可关闭该近似。
     Local,
     /// 仅禁止同步时自动补入回环地址，不作为目标主机匹配。
     NoLoopback,
@@ -23,59 +24,102 @@ enum BypassRule {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SystemProxy {
     enabled: bool,
-    /// 各协议代理端点，统一为 `http://host:port`（HTTP 代理，含 CONNECT）
-    /// 或 `socks5://host:port`（SOCKS 条目）。
+    /// 各协议实际可用的代理端点，统一为 `http://host:port`（HTTP 代理，含
+    /// CONNECT）或 `socks5://host:port`（SOCKS 条目）；只用于本模块选路。
     http: Option<String>,
     https: Option<String>,
     socks: Option<String>,
+    /// 注册表保存的端点文本，包含停用或无效条目，供代理管理页展示。
+    display_http: Option<String>,
+    display_https: Option<String>,
+    display_socks: Option<String>,
     bypass: Vec<BypassRule>,
+    local: bool,
+    no_loopback: bool,
 }
 
 impl SystemProxy {
-    /// 由注册表值构造（纯函数，便于测试）：`ProxyEnable` 为 0、`ProxyServer`
-    /// 缺失或整体不可解析时视为未启用（直连）。
+    /// 由注册表值构造（纯函数，便于测试）。`ProxyEnable` 为 0、`ProxyServer`
+    /// 缺失或没有可用端点时 `is_enabled()` 为 false（直连）；展示 getter 仍保留
+    /// 注册表保存的端点和例外，供代理管理页显示。
     pub fn from_registry_values(
         enable: u32,
         server: Option<&str>,
         override_list: Option<&str>,
     ) -> SystemProxy {
-        let Some(server) = server.map(str::trim).filter(|value| !value.is_empty()) else {
-            return SystemProxy::default();
-        };
-        if enable == 0 {
-            return SystemProxy::default();
-        }
+        let bypass = parse_override(override_list);
+        let local = bypass
+            .iter()
+            .any(|rule| matches!(rule, BypassRule::Local));
+        let no_loopback = bypass
+            .iter()
+            .any(|rule| matches!(rule, BypassRule::NoLoopback));
         let mut proxy = SystemProxy {
-            enabled: true,
-            bypass: parse_override(override_list),
+            enabled: enable != 0,
+            bypass,
+            local,
+            no_loopback,
             ..SystemProxy::default()
+        };
+        let Some(server) = server.map(str::trim).filter(|value| !value.is_empty()) else {
+            return proxy;
         };
         if server.contains('=') {
             // 按协议形式：`http=h:p;https=h:p;socks=h:p`（分隔符为分号或空白）。
             for entry in server.split([';', ' ', '\t']) {
-                let Some((protocol, target)) = entry.trim().split_once('=') else {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                let Some((protocol, target)) = entry.split_once('=') else {
                     continue;
                 };
-                let Some(endpoint) =
-                    normalize_host_port(target, protocol.eq_ignore_ascii_case("socks"))
-                else {
-                    continue;
-                };
-                match protocol.trim().to_ascii_lowercase().as_str() {
-                    // registry 的 http=/https= 条目本身都是 HTTP 代理；
-                    // ftp 条目本应用没有出口（P-03），忽略。
-                    "http" => proxy.http = Some(format!("http://{endpoint}")),
-                    "https" => proxy.https = Some(format!("http://{endpoint}")),
-                    "socks" => proxy.socks = Some(format!("socks5://{endpoint}")),
+                let protocol = protocol.trim().to_ascii_lowercase();
+                let socks = protocol == "socks";
+                let endpoint = normalize_host_port(target, socks);
+                // registry 的 http=/https= 条目本身都是 HTTP 代理；
+                // ftp 条目本应用没有出口（P-03），忽略。
+                match (protocol.as_str(), endpoint) {
+                    ("http", Some(endpoint)) => {
+                        let value = format!("http://{endpoint}");
+                        proxy.http = Some(value.clone());
+                        proxy.display_http = Some(value);
+                    }
+                    ("https", Some(endpoint)) => {
+                        let value = format!("http://{endpoint}");
+                        proxy.https = Some(value.clone());
+                        proxy.display_https = Some(value);
+                    }
+                    ("socks", Some(endpoint)) => {
+                        let value = format!("socks5://{endpoint}");
+                        proxy.socks = Some(value.clone());
+                        proxy.display_socks = Some(value);
+                    }
+                    ("http", None) => {
+                        proxy.http = None;
+                        proxy.display_http = Some(entry.to_owned());
+                    }
+                    ("https", None) => {
+                        proxy.https = None;
+                        proxy.display_https = Some(entry.to_owned());
+                    }
+                    ("socks", None) => {
+                        proxy.socks = None;
+                        proxy.display_socks = Some(entry.to_owned());
+                    }
                     _ => {}
                 }
             }
+        } else if let Some(endpoint) = normalize_host_port(server, false) {
+            let value = format!("http://{endpoint}");
+            proxy.http = Some(value.clone());
+            proxy.https = Some(value.clone());
+            proxy.display_http = Some(value.clone());
+            proxy.display_https = Some(value);
         } else {
-            let Some(endpoint) = normalize_host_port(server, false) else {
-                return SystemProxy::default();
-            };
-            proxy.http = Some(format!("http://{endpoint}"));
-            proxy.https = Some(format!("http://{endpoint}"));
+            // 保留注册表原文供展示，不参与选路。
+            proxy.display_http = Some(server.to_owned());
+            proxy.display_https = Some(server.to_owned());
         }
         proxy
     }
@@ -85,17 +129,18 @@ impl SystemProxy {
         self.enabled && (self.http.is_some() || self.https.is_some() || self.socks.is_some())
     }
 
-    // 覆盖 PM-01：仅供代理管理页只读展示与期望值生成，不改变选路。
+    // 覆盖 PM-01：仅供代理管理页只读展示与期望值生成；停用或无效的注册表条目
+    // 也返回保存的文本，选路始终使用内部已解析的有效端点。
     pub fn http_endpoint(&self) -> Option<&str> {
-        self.http.as_deref()
+        self.display_http.as_deref()
     }
 
     pub fn https_endpoint(&self) -> Option<&str> {
-        self.https.as_deref()
+        self.display_https.as_deref()
     }
 
     pub fn socks_endpoint(&self) -> Option<&str> {
-        self.socks.as_deref()
+        self.display_socks.as_deref()
     }
 
     /// 例外表原始条目（保持注册表顺序）：`<local>`、通配模式或精确主机名。
@@ -121,9 +166,16 @@ impl SystemProxy {
             "选择手动代理"
         );
         let target = split_scheme_host(url);
-        let matched = target
-            .as_ref()
-            .and_then(|(_, host)| self.bypass.iter().find(|rule| rule_matches(rule, host)));
+        let matched = target.as_ref().and_then(|(_, host)| {
+            self.bypass
+                .iter()
+                .find(|rule| rule_matches(rule, host))
+                .map(rule_log_value)
+                .or_else(|| {
+                    (self.local && !self.no_loopback && is_loopback_host(host))
+                        .then(|| host.clone())
+                })
+        });
         let (reason, endpoint) = match target {
             _ if !self.is_enabled() => ("disabled", None),
             None => ("invalid_target", None),
@@ -143,13 +195,7 @@ impl SystemProxy {
                     .or(self.https.as_ref()),
             ),
         };
-        let rule = matched.map(|entry| match entry {
-            BypassRule::Local => "<local>".to_owned(),
-            BypassRule::NoLoopback => "<-loopback>".to_owned(),
-            BypassRule::Pattern(value) | BypassRule::Exact(value) => {
-                crate::logging::proxy_authority(value)
-            }
-        });
+        let rule = matched;
         tracing::info!(
             event = "proxy_selection_completed",
             reason,
@@ -190,9 +236,18 @@ fn read_values(query: RegistryQuery) -> SystemProxy {
         event = "proxy_settings_loaded",
         enable,
         effective = result.is_enabled(),
-        http = result.http.as_deref().map(crate::logging::proxy_authority),
-        https = result.https.as_deref().map(crate::logging::proxy_authority),
-        socks = result.socks.as_deref().map(crate::logging::proxy_authority),
+        http = result
+            .display_http
+            .as_deref()
+            .map(crate::logging::proxy_authority),
+        https = result
+            .display_https
+            .as_deref()
+            .map(crate::logging::proxy_authority),
+        socks = result
+            .display_socks
+            .as_deref()
+            .map(crate::logging::proxy_authority),
         bypass_count = result.bypass.len(),
         "已解析手动代理配置"
     );
@@ -313,6 +368,21 @@ fn rule_matches(rule: &BypassRule, host: &str) -> bool {
             }
         }
         BypassRule::Exact(entry) => override_host(entry) == host,
+    }
+}
+
+/// `<local>` 模式下按页面转换口径近似覆盖本机回环地址；`<-loopback>` 明确关闭。
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "loopback" | "127.0.0.1" | "::1")
+}
+
+fn rule_log_value(rule: &BypassRule) -> String {
+    match rule {
+        BypassRule::Local => "<local>".to_owned(),
+        BypassRule::NoLoopback => "<-loopback>".to_owned(),
+        BypassRule::Pattern(value) | BypassRule::Exact(value) => {
+            crate::logging::proxy_authority(value)
+        }
     }
 }
 
@@ -646,10 +716,46 @@ mod tests {
         assert_eq!(per_protocol.https_endpoint(), Some("http://10.0.0.2:8443"));
         assert_eq!(per_protocol.socks_endpoint(), Some("socks5://10.0.0.3:1080"));
         assert!(per_protocol.bypass_entries().next().is_none());
-        let disabled = SystemProxy::from_registry_values(0, Some("127.0.0.1:7890"), None);
-        assert_eq!(disabled.http_endpoint(), None);
-        assert_eq!(disabled.https_endpoint(), None);
+        let disabled = SystemProxy::from_registry_values(
+            0,
+            Some("127.0.0.1:7890"),
+            Some("*.corp.example;<local>"),
+        );
+        assert_eq!(disabled.http_endpoint(), Some("http://127.0.0.1:7890"));
+        assert_eq!(disabled.https_endpoint(), Some("http://127.0.0.1:7890"));
         assert_eq!(disabled.socks_endpoint(), None);
+        assert_eq!(
+            disabled.bypass_entries().collect::<Vec<_>>(),
+            ["*.corp.example", "<local>"]
+        );
+        assert!(!disabled.is_enabled());
+    }
+
+    #[test]
+    fn invalid_registry_entries_remain_visible_without_entering_routing() {
+        let proxy = SystemProxy::from_registry_values(
+            1,
+            Some("http=ok:8080;https=https://bad:443;socks=http://bad:1080"),
+            None,
+        );
+        assert_eq!(proxy.http_endpoint(), Some("http://ok:8080"));
+        assert_eq!(proxy.https_endpoint(), Some("https=https://bad:443"));
+        assert_eq!(proxy.socks_endpoint(), Some("socks=http://bad:1080"));
+        assert_eq!(
+            proxy.endpoint_for_url("https://github.com/"),
+            Some("http://ok:8080".to_string())
+        );
+
+        let invalid =
+            SystemProxy::from_registry_values(1, Some("bad value/with path"), Some("*.corp.example"));
+        assert_eq!(invalid.http_endpoint(), Some("bad value/with path"));
+        assert_eq!(invalid.https_endpoint(), Some("bad value/with path"));
+        assert_eq!(invalid.socks_endpoint(), None);
+        assert_eq!(
+            invalid.bypass_entries().collect::<Vec<_>>(),
+            ["*.corp.example"]
+        );
+        assert!(!invalid.is_enabled());
     }
 
     // 覆盖 P-09：例外表通配（*.suffix、前缀段）与带端口精确条目的匹配口径。
@@ -745,18 +851,40 @@ mod tests {
         }
     }
 
-    // 覆盖 P-09：<local> 仅匹配无点主机名，不把所有 IPv6 字面量当作本地主机。
+    // 覆盖 PM-02/PM-04：<local> 的近似回环范围与转换目标一致，<-loopback> 仅去掉地址。
     #[test]
-    fn local_bypass_does_not_match_ipv6_addresses() {
+    fn local_bypass_covers_approximate_loopback_unless_loopback_opted_out() {
         let proxy = SystemProxy::from_registry_values(1, Some("p:1"), Some("<local>"));
-        assert_eq!(proxy.endpoint_for_url("http://intranet/wiki"), None);
-        for url in ["https://[2001:db8::1]/repo", "https://[::1]/repo"] {
+        for url in [
+            "http://intranet/wiki",
+            "http://localhost/wiki",
+            "http://loopback/wiki",
+            "https://127.0.0.1/repo",
+            "https://[::1]/repo",
+        ] {
+            assert_eq!(proxy.endpoint_for_url(url), None, "{url}");
+        }
+        assert_eq!(
+            proxy.endpoint_for_url("https://[2001:db8::1]/repo"),
+            Some("http://p:1".to_string()),
+            "<local> 不扩大到非回环 IPv6"
+        );
+
+        let opted_out =
+            SystemProxy::from_registry_values(1, Some("p:1"), Some("<local>;<-loopback>"));
+        for url in [
+            "https://127.0.0.1/repo",
+            "https://[::1]/repo",
+            "https://[2001:db8::1]/repo",
+        ] {
             assert_eq!(
-                proxy.endpoint_for_url(url),
+                opted_out.endpoint_for_url(url),
                 Some("http://p:1".to_string()),
-                "<local> 不能替代显式 IP 例外：{url}"
+                "{url}"
             );
         }
+        assert_eq!(opted_out.endpoint_for_url("http://localhost/wiki"), None);
+        assert_eq!(opted_out.endpoint_for_url("http://loopback/wiki"), None);
     }
 
     #[test]

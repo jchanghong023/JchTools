@@ -70,12 +70,7 @@ pub fn run(args: &[OsString]) -> i32 {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     #[cfg(windows)]
-    let ready = || {
-        require_recognition_ready(
-            jchtools_foundation::app_exit::maintenance::require_install_ready,
-            jchtools_foundation::app_exit::exiting,
-        )
-    };
+    let ready = || require_recognition_ready(jchtools_foundation::app_exit::exiting);
     #[cfg(not(windows))]
     let ready = || Ok(());
     run_inner(
@@ -89,11 +84,7 @@ pub fn run(args: &[OsString]) -> i32 {
 }
 
 #[cfg(any(windows, test))]
-fn require_recognition_ready(
-    install_ready: impl FnOnce() -> Result<(), String>,
-    exiting: impl FnOnce() -> Result<bool, String>,
-) -> Result<(), String> {
-    install_ready()?;
+fn require_recognition_ready(exiting: impl FnOnce() -> Result<bool, String>) -> Result<(), String> {
     if exiting()? {
         return Err("秒启工具箱正在退出，请等待退出完成后重试".into());
     }
@@ -107,9 +98,9 @@ fn recognize_when_ready(
     recognize: impl FnOnce(Input, &AtomicBool) -> Result<String, Failure>,
 ) -> Result<String, Failure> {
     let readiness = ready();
-    cancel::check(cancelled, "install_readiness")?;
+    cancel::check(cancelled, "exit_readiness")?;
     readiness.map_err(|error| {
-        Failure::new(1, "runtime", error).at("install_readiness", "installation_not_ready")
+        Failure::new(1, "runtime", error).at("exit_readiness", "application_exiting")
     })?;
     recognize(input, cancelled)
 }

@@ -259,18 +259,6 @@ begin
   end;
 end;
 
-function WriteMarker(const Path, Value: String): Boolean;
-var
-  Temp: String;
-begin
-  Result := False;
-  if FileOrDirExists(Path) then Exit;
-  Temp := GenerateUniqueName(ExtractFileDir(Path), '.tmp');
-  if not SaveStringToFile(Temp, Utf8Encode(Value), False) then Exit;
-  Result := RenameFile(Temp, Path);
-  if not Result then DeleteFile(Temp);
-end;
-
 function ReadMarker(const Path: String): String;
 var
   Raw: AnsiString;
@@ -280,6 +268,22 @@ begin
   if ((PayloadAttributes(Path) and $410) = 0) and FileSize64(Path, Size) and
     (Size > 0) and (Size <= 4096) and LoadStringFromFile(Path, Raw) then
     Result := Trim(Utf8Decode(Raw));
+end;
+
+function WriteMarker(const Path, Value: String): Boolean;
+var
+  Temp: String;
+begin
+  Result := False;
+  if FileOrDirExists(Path) then
+  begin
+    Result := FileExists(Path) and (ReadMarker(Path) = Value);
+    Exit;
+  end;
+  Temp := GenerateUniqueName(ExtractFileDir(Path), '.tmp');
+  if not SaveStringToFile(Temp, Utf8Encode(Value), False) then Exit;
+  Result := RenameFile(Temp, Path);
+  if not Result then DeleteFile(Temp);
 end;
 
 function BundledController: String;

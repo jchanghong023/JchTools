@@ -199,23 +199,50 @@ BOOL CALLBACK findUnexpectedDialog(HWND window, LPARAM raw) {
     return FALSE;
 }
 
-BOOL CALLBACK findLoaderDiskError(HWND child, LPARAM raw) {
+struct DialogEvidence {
+    bool diskFull = false;
+};
+
+bool containsDiskFullError(std::wstring_view message) {
+    return message.find(L"错误 112:") != std::wstring_view::npos ||
+        message.find(L"错误 39:") != std::wstring_view::npos ||
+        message.find(L"错误 112：") != std::wstring_view::npos ||
+        message.find(L"错误 39：") != std::wstring_view::npos ||
+        message.find(L"磁盘空间不足") != std::wstring_view::npos;
+}
+
+BOOL CALLBACK collectDialogEvidence(HWND child, LPARAM raw) {
     wchar_t kind[16]{};
     if (!GetClassNameW(child, kind, ARRAYSIZE(kind)) || _wcsicmp(kind, L"Static") != 0) return TRUE;
-    wchar_t text[512]{};
-    // 只读取本轮隔离桌面上的固定引导器消息，绝不向对话框发送选择或关闭指令。
+    wchar_t text[2048]{};
+    // 只读取本轮隔离桌面上的静态文本，绝不向对话框发送选择或关闭指令。
     if (!SendMessageTimeoutW(child, WM_GETTEXT, ARRAYSIZE(text), reinterpret_cast<LPARAM>(text),
         SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, nullptr)) return TRUE;
-    constexpr std::wstring_view prefix = L"无法创建临时文件。安装程序已中止。";
     const std::wstring_view message(text);
-    if (message.substr(0, prefix.size()) != prefix) return TRUE;
-    const auto tail = message.substr(prefix.size());
-    const auto start = tail.find_first_not_of(L"\r\n");
-    if (start == tail.npos) return TRUE;
-    const auto error = tail.substr(start);
-    if (error.substr(0, 8) != L"错误 112: " && error.substr(0, 7) != L"错误 39: ") return TRUE;
-    *reinterpret_cast<bool*>(raw) = true;
-    return FALSE;
+    auto& evidence = *reinterpret_cast<DialogEvidence*>(raw);
+    constexpr std::wstring_view prefix = L"无法创建临时文件。安装程序已中止。";
+    if (message.substr(0, prefix.size()) == prefix) {
+        const auto tail = message.substr(prefix.size());
+        const auto start = tail.find_first_not_of(L"\r\n");
+        if (start != tail.npos) {
+            const auto error = tail.substr(start);
+            if (error.substr(0, 8) == L"错误 112: " || error.substr(0, 7) == L"错误 39: ") {
+                evidence.diskFull = true;
+                return FALSE;
+            }
+        }
+    }
+    if (containsDiskFullError(message)) {
+        evidence.diskFull = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+bool dialogTitleIndicatesDiskFull(HWND window) {
+    wchar_t title[512]{};
+    if (!GetWindowTextW(window, title, ARRAYSIZE(title))) return false;
+    return containsDiskFullError(title);
 }
 
 // 如 pinned 6.5.4 Shared.Struct.pas 所定义，仅读取引导器实际要解压的程序字节数。
@@ -295,14 +322,19 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
             seen = current;
             deadline = now + 8000;
         } else if (now >= deadline) {
-            // 原生引导器可能停在消息框。只检查此轮的私有桌面并收回此轮作业。
-            bool loaderNoSpace = false;
-            if (current.pid == started.dwProcessId)
-                EnumChildWindows(current.window, findLoaderDiskError, reinterpret_cast<LPARAM>(&loaderNoSpace));
-            logFact(options, L"worker_modal_timeout pid=" + std::to_wstring(current.pid));
+            // 原生引导器或安装引擎可能停在消息框。只检查此轮的私有桌面并收回此轮作业。
+            DialogEvidence evidence;
+            EnumChildWindows(current.window, collectDialogEvidence, reinterpret_cast<LPARAM>(&evidence));
+            if (dialogTitleIndicatesDiskFull(current.window)) evidence.diskFull = true;
+            logFact(options, L"worker_modal_timeout pid=" + std::to_wstring(current.pid) +
+                (evidence.diskFull ? L" disk_full=1" : L" disk_full=0"));
             TerminateJobObject(job.get(), 0);
             WaitForSingleObject(process.get(), 5000);
-            if (loaderNoSpace) return diskResult(directory);
+            if (evidence.diskFull) {
+                const bool tempShortage = current.pid == started.dwProcessId;
+                logFact(options, L"worker_modal_disk_full volume_path=" + (tempShortage ? directory : options.directory));
+                return diskResult(tempShortage ? directory : options.directory);
+            }
             break;
         }
     }
@@ -413,15 +445,23 @@ Result runWorker(HINSTANCE instance, const Options& options) {
         return {};
     }
     SECURITY_ATTRIBUTES attributes{sizeof attributes, access.get(), FALSE};
-    Result result;
+    Result spaceFailure;
+    bool hasSpaceFailure = false;
     for (size_t i = 0; i < ARRAYSIZE(candidates); ++i) {
         const auto& base = candidates[i];
         if (base.empty() || (i != 0 && _wcsicmp(base.c_str(), candidates[0].c_str()) == 0)) continue;
-        if (lacksBytes(options, base, size)) { result = diskResult(base); continue; }
+        if (lacksBytes(options, base, size)) {
+            spaceFailure = diskResult(base);
+            hasSpaceFailure = true;
+            continue;
+        }
         const auto dir = base + (base.back() == L'\\' ? L"" : L"\\") + name;
         if (!CreateDirectoryW(dir.c_str(), &attributes)) {
             const DWORD error = GetLastError();
-            if (diskFull(error)) result = diskResult(base);
+            if (diskFull(error)) {
+                spaceFailure = diskResult(base);
+                hasSpaceFailure = true;
+            }
             logFact(options, L"worker_temp_create_failed error=" + std::to_wstring(error) + L" path=" + dir);
             continue;
         }
@@ -433,19 +473,36 @@ Result runWorker(HINSTANCE instance, const Options& options) {
             error = file ? writeAll(file.get(), payload, size) : GetLastError();
         }
         if (error != ERROR_SUCCESS) {
-            if (diskFull(error)) result = diskResult(base);
+            if (diskFull(error)) {
+                spaceFailure = diskResult(base);
+                hasSpaceFailure = true;
+            }
             logFact(options, L"worker_extract_failed error=" + std::to_wstring(error) + L" path=" + executable);
             continue;
         }
         const DWORD required = loaderBytes(executable);
-        if (!required) { logFact(options, L"worker_loader_resource_invalid"); result = {}; break; }
-        if (lacksBytes(options, dir, required)) { result = diskResult(base); continue; }
-        result = executeWorker(options, dir, executable);
+        if (!required) {
+            logFact(options, L"worker_loader_resource_invalid");
+            publishReceipt(options, Outcome::closed);
+            return {};
+        }
+        if (lacksBytes(options, dir, required)) {
+            spaceFailure = diskResult(base);
+            hasSpaceFailure = true;
+            continue;
+        }
+        const Result result = executeWorker(options, dir, executable);
         publishReceipt(options, result.outcome);
         return result;
     }
-    publishReceipt(options, result.outcome);
-    return result;
+    if (hasSpaceFailure) {
+        logFact(options, L"worker_fallback_exhausted disk_full=1 volume=" + spaceFailure.volume);
+        publishReceipt(options, Outcome::diskFull);
+        return spaceFailure;
+    }
+    logFact(options, L"worker_fallback_exhausted disk_full=0");
+    publishReceipt(options, Outcome::closed);
+    return {};
 }
 
 void launchInstalled(const Options& options, const std::wstring& executable) {

@@ -257,22 +257,11 @@ fn launch<G, E: std::fmt::Display, I: Iterator<Item = OsString>, R>(
     )
 }
 
-fn open_ready_gui<E>(
-    ready: impl FnOnce() -> ServiceResult,
-    open: impl FnOnce() -> Result<(), E>,
-) -> std::io::Result<()>
+fn open_product_gui<E>(open: impl FnOnce() -> Result<(), E>) -> std::io::Result<()>
 where
     E: std::fmt::Display,
 {
-    ready().map_err(std::io::Error::other)?;
     open().map_err(|error| std::io::Error::other(error.to_string()))
-}
-
-#[cfg(windows)]
-use jchtools_foundation::app_exit::maintenance::require_install_ready as install_ready;
-#[cfg(not(windows))]
-fn install_ready() -> ServiceResult {
-    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -280,9 +269,9 @@ fn main() -> ExitCode {
         std::env::args_os,
         &SYSTEM,
         #[cfg(not(feature = "perf-tracing"))]
-        || open_ready_gui(install_ready, open_gui),
+        || open_product_gui(open_gui),
         #[cfg(feature = "perf-tracing")]
-        |started| open_ready_gui(install_ready, || open_gui(started)),
+        |started| open_product_gui(|| open_gui(started)),
         rfd::MessageDialog::show,
     )
 }
@@ -360,33 +349,17 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_installation_never_enters_the_product_gui() {
-        let mut blocked = false;
-        let code = run(
+    fn opening_the_product_gui_no_longer_consults_installation_readiness() {
+        let opened = run(
             std::iter::empty(),
             false,
             &OFFLINE,
-            || {
-                open_ready_gui(
-                    || Err("上次安装尚未完成".into()),
-                    || -> ServiceResult { panic!("程序与入口尚未回退，不能创建前台") },
-                )
-            },
-            |_| blocked = true,
+            || open_product_gui(|| -> ServiceResult { Ok(()) }),
+            |_| panic!("正常启动不应弹窗"),
         );
-        assert_eq!(code, ExitCode::FAILURE);
-        assert!(blocked);
+        assert_eq!(opened, ExitCode::SUCCESS);
 
-        let admitted = run(
-            std::iter::empty(),
-            false,
-            &OFFLINE,
-            || open_ready_gui(|| Ok(()), || -> ServiceResult { Ok(()) }),
-            |_| panic!("已提交的安装应可正常打开"),
-        );
-        assert_eq!(admitted, ExitCode::SUCCESS);
-
-        let error = open_ready_gui(|| Ok(()), || Err("当前窗口启动失败"));
+        let error = open_product_gui(|| Err("当前窗口启动失败"));
         assert_eq!(
             error.err().map(|error| error.to_string()).as_deref(),
             Some("当前窗口启动失败"),

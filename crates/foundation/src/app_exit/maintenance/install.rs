@@ -36,7 +36,7 @@ pub(super) fn verify_registration(system: &impl MaintenanceSystem, root: &Path, 
 
 /// 整套换位不抢占仍在运行的旧后台。标记只读取和消费，不为后台取得任何终止权。
 pub(super) fn require_previous_exited<S: MaintenanceSystem>(system: &S, running: &Path) -> Result<(), String> {
-    let Some(mut previous) = optional_file(running, PREVIOUS)? else { return Ok(()) };
+    let Some((marker, mut previous)) = previous_marker(running)? else { return Ok(()) };
     let mut directories = Vec::new();
     loop {
         let text = std::str::from_utf8(&previous).map_err(error)?.trim_end_matches(['\r', '\n']);
@@ -76,12 +76,24 @@ pub(super) fn require_previous_exited<S: MaintenanceSystem>(system: &S, running:
             Ok(())
         })?;
     }
-    if let Err(reason) = fs::remove_file(running.join(PREVIOUS)) {
+    if let Err(reason) = fs::remove_file(&marker) {
         if reason.kind() != io::ErrorKind::NotFound {
             tracing::warn!(event = "maintenance_previous_runtime_marker_retained", %reason);
         }
     }
     Ok(())
+}
+
+fn previous_marker(running: &Path) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+    if let Some(value) = optional_file(running, PREVIOUS)? {
+        return Ok(Some((running.join(PREVIOUS), value)));
+    }
+    // 编号目录由安装器切换到新位置；根目录标记覆盖新版目录不可写时的同卷记录。
+    if !super::numbered_directory(running) {
+        return Ok(None);
+    }
+    let Some(parent) = running.parent() else { return Ok(None) };
+    Ok(optional_file(parent, PREVIOUS)?.map(|value| (parent.join(PREVIOUS), value)))
 }
 
 /// 早期版本只有 Inno 的当前用户卸载登记，没有独立的活动目录记录。

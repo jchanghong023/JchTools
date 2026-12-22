@@ -3,7 +3,7 @@ use super::EnvSnapshot;
 use jchtools_foundation::{
     download_http::{Download, LatencyProbe, ProbeFailure, ProbeFailureKind},
     logging,
-    proxy_config::{PersistedEnv, PROXY_ENV_NAMES},
+    proxy_config::{self, PersistedEnv, PROXY_ENV_NAMES},
     system_proxy,
 };
 use std::{
@@ -260,7 +260,7 @@ impl<P: SystemRequest, C: CurlProcess> ProbeBatch<P, C> {
             &mut command,
             directory,
             candidate,
-            env[3].is_some(),
+            env[3],
             spawn,
         ) {
             Ok(deadline) => deadline,
@@ -281,7 +281,7 @@ impl<P: SystemRequest, C: CurlProcess> ProbeBatch<P, C> {
         command: &mut Command,
         directory: &Path,
         candidate: Option<&str>,
-        no_proxy_set: bool,
+        no_proxy: Option<&str>,
         spawn: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<Instant, Outcome> {
         // 此锁将启动与取消排序；取消前启动的子进程会被终止，由后台回收。
@@ -291,7 +291,8 @@ impl<P: SystemRequest, C: CurlProcess> ProbeBatch<P, C> {
         }
         tracing::info!(event = "proxy_latency_test_started", executable = %Path::new(command.get_program()).display(),
             cwd = %directory.display(), inherit_environment = false, read_curl_config = false,
-            proxy_endpoint = candidate.map(safe_proxy_endpoint), no_proxy_set,
+            proxy_endpoint = candidate.map(safe_proxy_endpoint), no_proxy_set = no_proxy.is_some(),
+            no_proxy = no_proxy.map(|value| proxy_config::sanitized_value("no_proxy", value)),
             "启动系统 curl 测速");
         let started = Instant::now();
         match spawn(command) {
@@ -1110,7 +1111,7 @@ mod tests {
         let mut command = curl_command(&directory.join("curl.exe"), directory, TARGETS[0]);
         batch.cancel();
         assert!(matches!(
-            batch.start_curl(0, &mut command, directory, None, false, |_| {
+            batch.start_curl(0, &mut command, directory, None, None, |_| {
                 panic!("命令已准备，但取消后的请求不能启动子进程")
             }),
             Err(Outcome::Cancelled)
@@ -1170,6 +1171,9 @@ mod tests {
                 .unwrap_or("")
                 .contains("http://cli:8888")
                 && fields.get("no_proxy_set") == Some("true")
+                && fields
+                    .get("no_proxy")
+                    .is_some_and(|value| value.contains("sensitive-exclusion.invalid"))
         }));
         let routes: Vec<_> = events
             .iter()
@@ -1177,7 +1181,7 @@ mod tests {
             .filter_map(|fields| fields.get("route"))
             .collect();
         assert_eq!(routes, ["proxy", "direct", "unknown"]);
-        for private in ["cli-password", "auth-query", "sensitive-exclusion.invalid"] {
+        for private in ["cli-password", "auth-query"] {
             assert!(!events.iter().any(|fields| fields.contains_value(private)));
         }
     }

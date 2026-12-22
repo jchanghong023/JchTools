@@ -241,36 +241,6 @@ fn interrupted_stdout_is_retried_when_the_command_was_not_cancelled() {
 }
 
 #[test]
-fn unfinished_installation_blocks_work_but_leaves_help_and_version_available() {
-    let recognize = |input, cancel: &AtomicBool| {
-        super::recognize_when_ready(
-            input,
-            cancel,
-            || {
-                super::require_recognition_ready(
-                    || Err("安装尚未完成".into()),
-                    || panic!("unfinished installation must fail before querying the exit gate"),
-                )
-            },
-            |_, _| panic!("must not read input or start an engine in an unfinished installation"),
-        )
-    };
-    let (code, stdout, stderr) = run_with(&["--stdin", "--json"], &recognize);
-    assert_eq!(code, 1);
-    assert!(stdout.is_empty());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&stderr).expect("JSON error"),
-        serde_json::json!({"ok": false, "error_kind": "runtime", "error": "安装尚未完成"})
-    );
-
-    for arg in ["--help", "--version"] {
-        let (code, stdout, stderr) = run_with(&[arg], &recognize);
-        assert_eq!(code, 0);
-        assert!(!stdout.is_empty() && stderr.is_empty());
-    }
-}
-
-#[test]
 fn active_or_unconfirmed_exit_blocks_recognition_before_reading_input() {
     for (gate, message) in [
         (Ok(true), "秒启工具箱正在退出，请等待退出完成后重试"),
@@ -280,7 +250,7 @@ fn active_or_unconfirmed_exit_blocks_recognition_before_reading_input() {
             super::recognize_when_ready(
                 input,
                 cancel,
-                || super::require_recognition_ready(|| Ok(()), || gate.clone()),
+                || super::require_recognition_ready(|| gate.clone()),
                 |_, _| panic!("must not read input while the live exit state blocks work"),
             )
         };
@@ -295,12 +265,12 @@ fn active_or_unconfirmed_exit_blocks_recognition_before_reading_input() {
 }
 
 #[test]
-fn inactive_exit_gate_allows_recognition_after_install_readiness() {
+fn inactive_exit_gate_allows_recognition() {
     let recognize = |input, cancel: &AtomicBool| {
         super::recognize_when_ready(
             input,
             cancel,
-            || super::require_recognition_ready(|| Ok(()), || Ok(false)),
+            || super::require_recognition_ready(|| Ok(false)),
             ok_recognize("recognized"),
         )
     };

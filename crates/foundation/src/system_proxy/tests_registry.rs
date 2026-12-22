@@ -65,14 +65,9 @@ fn registry_snapshot_routes_by_scheme_and_treats_missing_enable_as_disabled() {
                 && logs.contains(&format!("effective={enabled}")),
             "{logs}"
         );
-        assert_eq!(
-            proxy.https_endpoint(),
-            enabled.then_some("http://secure.invalid:443")
-        );
-        assert_eq!(
-            proxy.socks_endpoint(),
-            enabled.then_some("socks5://socks.invalid:1080")
-        );
+        assert_eq!(proxy.http_endpoint(), Some("http://proxy.invalid:80"));
+        assert_eq!(proxy.https_endpoint(), Some("http://secure.invalid:443"));
+        assert_eq!(proxy.socks_endpoint(), Some("socks5://socks.invalid:1080"));
         assert_eq!(
             proxy.endpoint_for_url("https://host.internal.invalid/"),
             None

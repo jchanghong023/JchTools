@@ -32,7 +32,12 @@ impl Value {
         } else {
             &self.text
         };
-        format!("{value}（{scope} {}）", self.origin)
+        let source = if self.origin.is_empty() {
+            scope.to_owned()
+        } else {
+            format!("{scope} {}", self.origin)
+        };
+        format!("{value}（{source}）")
     }
 }
 
@@ -139,16 +144,12 @@ impl<R: Fn(&mut Command) -> std::io::Result<Output>> Git<R> {
             }
         };
         let scheme = remote_scheme(url);
-        let summary = format!("远程 origin：{url}（{scheme}）");
-        if scheme == "SSH" {
-            return Ok(format!("{summary}\nHTTP 代理配置对 SSH 不生效。"));
-        }
-        if !matches!(scheme, "HTTP" | "HTTPS") {
-            return Ok(format!("{summary}\n不按 HTTP(S) 代理配置判断。"));
-        }
+        let summary = format!("远程 origin：{}（{scheme}）", display_remote(url));
+        let http_scheme = matches!(scheme, "HTTP" | "HTTPS");
         let value = match self.read(path, &[], "remote.origin.proxy", None)? {
             Some(value) => Some(value),
-            None => self.read(path, &[], PROXY_KEY, Some(url))?,
+            None if http_scheme => self.read(path, &[], PROXY_KEY, Some(url))?,
+            None => self.read(path, &[], PROXY_KEY, None)?,
         };
         let proxy = value.as_ref().map_or_else(
             || "无 Git 专用代理；由命令行环境变量决定。".to_owned(),
@@ -159,7 +160,12 @@ impl<R: Fn(&mut Command) -> std::io::Result<Output>> Git<R> {
                 )
             },
         );
-        Ok(format!("{summary}\n{proxy}"))
+        let notice = match scheme {
+            "SSH" => "\nHTTP 代理配置对 SSH 不生效。",
+            "HTTP" | "HTTPS" => "",
+            _ => "\n不按 HTTP(S) 代理配置判断。",
+        };
+        Ok(format!("{summary}\n{proxy}{notice}"))
     }
 
     fn read(
@@ -169,13 +175,16 @@ impl<R: Fn(&mut Command) -> std::io::Result<Output>> Git<R> {
         key: &str,
         url: Option<&str>,
     ) -> Result<Option<Value>, String> {
+        if let Some(url) = url {
+            let mut args = vec!["config"];
+            args.extend_from_slice(scope);
+            args.extend(["--show-scope", "--get-urlmatch", key, url]);
+            let output = self.run(cwd, &args, "config_get")?;
+            return parse_urlmatch_value(&output);
+        }
         let mut args = vec!["config"];
         args.extend_from_slice(scope);
-        args.extend(["--show-origin", "--show-scope"]);
-        match url {
-            Some(url) => args.extend(["--get-urlmatch", key, url]),
-            None => args.extend(["--get", key]),
-        }
+        args.extend(["--show-origin", "--show-scope", "--get", key]);
         let output = self.run(cwd, &args, "config_get")?;
         parse_scoped_value(&output)
     }
@@ -277,6 +286,35 @@ pub(super) fn parse_scoped_value(output: &str) -> Result<Option<Value>, String> 
             text: text.into(),
         })),
         _ => Err("无法读取 Git 配置值的来源".to_owned()),
+    }
+}
+
+/// `--show-scope --get-urlmatch` 在真实 Git 中只输出 `scope<TAB>value`；`--show-origin`
+/// 不支持与 `--get-urlmatch` 组合（Git 会直接以 129 退出），因此这里不承诺来源文件。
+pub(super) fn parse_urlmatch_value(output: &str) -> Result<Option<Value>, String> {
+    if output.is_empty() {
+        return Ok(None);
+    }
+    let record = output
+        .strip_suffix("\r\n")
+        .or_else(|| output.strip_suffix('\n'))
+        .unwrap_or(output);
+    match record.split_once('\t') {
+        Some((scope, text)) if !scope.is_empty() => Ok(Some(Value {
+            scope: scope.into(),
+            origin: String::new(),
+            text: text.into(),
+        })),
+        _ => Err("无法读取 Git 配置值的来源".to_owned()),
+    }
+}
+
+fn display_remote(url: &str) -> String {
+    if url.contains("://") {
+        logging::safe_url(url)
+    } else {
+        let without_user = url.rsplit_once('@').map_or(url, |(_, rest)| rest);
+        logging::safe_error(without_user)
     }
 }
 
@@ -451,7 +489,6 @@ mod tests {
         let url = "https://example.invalid/repo";
         let url_match: &[&str] = &[
             "config",
-            "--show-origin",
             "--show-scope",
             "--get-urlmatch",
             "http.proxy",
@@ -475,14 +512,11 @@ mod tests {
                 (ROOT, output(0, ".git\n")),
                 (ORIGIN, output(0, url)),
                 (GET_REMOTE, output(1, [])),
-                (
-                    url_match,
-                    output(0, "worktree\tfile:config.worktree\tlocalhost:8080\n"),
-                ),
+                (url_match, output(0, "worktree\tlocalhost:8080\n")),
             ],
         );
         let result = git.repo_result(home.path()).unwrap();
-        assert!(result.contains("localhost:8080（工作区 file:config.worktree）"));
+        assert!(result.contains("localhost:8080（工作区）"));
 
         let git = scripted_git(
             home.path(),
@@ -524,16 +558,48 @@ mod tests {
         assert!(result.contains("未读取到远程 origin"));
         assert!(result.contains("localhost:8080（系统 file:system.cfg）"));
 
+        const REPO_GET_REMOTE: &[&str] = &[
+            "config",
+            "--show-origin",
+            "--show-scope",
+            "--get",
+            "remote.origin.proxy",
+        ];
         for (url, expected) in [
             ("git@example.invalid:repo", "HTTP 代理配置对 SSH 不生效"),
             ("file:///repo", "不按 HTTP(S) 代理配置判断"),
         ] {
             let git = scripted_git(
                 home.path(),
-                [(ROOT, output(0, ".git\n")), (ORIGIN, output(0, url))],
+                [
+                    (ROOT, output(0, ".git\n")),
+                    (ORIGIN, output(0, url)),
+                    (REPO_GET_REMOTE, output(1, [])),
+                    (
+                        common,
+                        output(0, "local\tfile:.git/config\tlocalhost:9090\n"),
+                    ),
+                ],
             );
-            assert!(git.repo_result(home.path()).unwrap().contains(expected));
+            let result = git.repo_result(home.path()).unwrap();
+            assert!(result.contains(expected), "{result}");
+            assert!(result.contains("localhost:9090（仓库本地 file:.git/config）"));
         }
+
+        let git = scripted_git(
+            home.path(),
+            [
+                (ROOT, output(0, ".git\n")),
+                (ORIGIN, output(0, "git@example.invalid:repo")),
+                (
+                    REPO_GET_REMOTE,
+                    output(0, "local\tfile:.git/config\tproxy.example:8888\n"),
+                ),
+            ],
+        );
+        let result = git.repo_result(home.path()).unwrap();
+        assert!(result.contains("proxy.example:8888（仓库本地 file:.git/config）"));
+        assert!(result.contains("HTTP 代理配置对 SSH 不生效"));
 
         let git = scripted_git(home.path(), []);
         assert!(git
@@ -597,6 +663,50 @@ mod tests {
         assert!(!events
             .iter()
             .any(|fields| fields.get("event") == Some("git_proxy_save_verified")));
+    }
+
+    #[test]
+    fn repository_hides_remote_credentials_and_url_match_parses_scope_only() {
+        let home = tempfile::tempdir().unwrap();
+        let secret_url = "https://user:remote-secret@example.invalid/repo?token=query-secret";
+        let url_match: &[&str] = &[
+            "config",
+            "--show-scope",
+            "--get-urlmatch",
+            "http.proxy",
+            secret_url,
+        ];
+        let git = scripted_git(
+            home.path(),
+            [
+                (ROOT, output(0, ".git\n")),
+                (ORIGIN, output(0, secret_url)),
+                (GET_REMOTE, output(1, [])),
+                (url_match, output(0, "global\tlocalhost:8080\n")),
+            ],
+        );
+        let result = git.repo_result(home.path()).unwrap();
+        assert!(result.contains("https://example.invalid/repo（HTTPS）"), "{result}");
+        assert!(result.contains("localhost:8080（全局）"), "{result}");
+        for secret in ["user", "remote-secret", "query-secret"] {
+            assert!(!result.contains(secret), "{result}");
+        }
+        assert_eq!(
+            parse_urlmatch_value("")
+                .unwrap()
+                .map(|value| value.shown()),
+            None
+        );
+        assert_eq!(
+            parse_urlmatch_value("worktree\tvalue:8080\n")
+                .unwrap()
+                .map(|value| value.shown())
+                .as_deref(),
+            Some("value:8080（工作区）")
+        );
+        for malformed in ["only-one-field", "\tmissing-scope"] {
+            assert!(parse_urlmatch_value(malformed).is_err());
+        }
     }
 
     #[test]

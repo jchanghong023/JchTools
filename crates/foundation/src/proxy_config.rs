@@ -63,14 +63,31 @@ impl PersistedEnv {
 
     #[cfg(windows)]
     fn read_with(registry: &RegistryApi) -> Self {
+        let started = std::time::Instant::now();
         let snapshot = Self {
             machine: read_scope(registry, true),
             user: read_scope(registry, false),
+        };
+        let value =
+            |name: &str| snapshot.effective(name).map(|item| sanitized_value(name, item.value));
+        let source = |name: &str| {
+            snapshot
+                .effective(name)
+                .map(|item| if item.from_user { "user" } else { "machine" })
         };
         tracing::info!(
             event = "persisted_env_loaded",
             machine_present = present_names(&snapshot.machine),
             user_present = present_names(&snapshot.user),
+            http_proxy = value("http_proxy"),
+            http_proxy_source = source("http_proxy"),
+            https_proxy = value("https_proxy"),
+            https_proxy_source = source("https_proxy"),
+            all_proxy = value("all_proxy"),
+            all_proxy_source = source("all_proxy"),
+            no_proxy = value("no_proxy"),
+            no_proxy_source = source("no_proxy"),
+            elapsed_ms = crate::logging::elapsed_ms(started),
             "已读取持久环境变量"
         );
         snapshot
@@ -245,7 +262,7 @@ fn write_user_with(registry: &RegistryApi, name: &str, value: Option<&str>) -> R
         event = "persisted_env_write_completed",
         value_name = name,
         action = if value.is_some() { "set" } else { "remove" },
-        safe_value = value.map(safe_proxy_log_value),
+        safe_value = value.map(|value| sanitized_value(name, value)),
         status,
         elapsed_ms = crate::logging::elapsed_ms(started),
         "用户环境变量写入完成"
@@ -257,7 +274,39 @@ fn write_user_with(registry: &RegistryApi, name: &str, value: Option<&str>) -> R
     Ok(())
 }
 
-#[cfg(windows)]
+/// 把代理环境变量值整理为可写诊断日志的非秘密文本；密码、令牌、查询参数不入日志。
+#[must_use]
+pub fn sanitized_value(name: &str, value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    if name.eq_ignore_ascii_case("no_proxy") {
+        let joined = value
+            .split(',')
+            .map(|item| {
+                let token = item.trim();
+                if token.is_empty() {
+                    return String::new();
+                }
+                let host_side = token.rsplit_once('@').map_or(token, |(_, host)| host);
+                if host_side.contains("://") {
+                    crate::logging::safe_endpoint(host_side)
+                } else {
+                    crate::logging::safe_error(host_side)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        return crate::logging::safe_error(&joined);
+    }
+    let candidate = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("http://{}", value.trim())
+    };
+    safe_proxy_log_value(&candidate)
+}
+
 fn safe_proxy_log_value(value: &str) -> String {
     // 畸形 userinfo 中未转义的分隔符可能让密码前缀被误判为主机。
     if value
@@ -723,17 +772,23 @@ fn windows_no_proxy_rules(proxy: &SystemProxy) -> (NoProxyRules, Vec<String>) {
             windows_only.push(entry);
         }
     }
-    if no_loopback {
-        notes.push("Windows 指定了 <-loopback>，NO_PROXY 不自动补入回环地址。".into());
-    } else if local {
+    if local {
         rules
             .suffixes
             .extend(["localhost".into(), "loopback".into()]);
-        rules.networks.insert((IpAddr::from([127, 0, 0, 1]), 32));
-        rules
-            .networks
-            .insert((IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 128));
-        notes.push("NO_PROXY 将 <local> 适配为 localhost、loopback、127.0.0.1 和 ::1，不能涵盖所有内网短主机名。".into());
+        if no_loopback {
+            notes.push(
+                "Windows 指定了 <-loopback>，NO_PROXY 不为 <local> 补入回环地址，保留简单主机名 localhost、loopback。".into(),
+            );
+        } else {
+            rules.networks.insert((IpAddr::from([127, 0, 0, 1]), 32));
+            rules
+                .networks
+                .insert((IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 128));
+            notes.push("NO_PROXY 将 <local> 适配为 localhost、loopback、127.0.0.1 和 ::1，不能涵盖所有内网短主机名。".into());
+        }
+    } else if no_loopback {
+        notes.push("Windows 指定了 <-loopback>，NO_PROXY 不自动补入回环地址。".into());
     }
     if !approximated.is_empty() {
         notes.push(format!(
@@ -816,16 +871,81 @@ mod tests {
     }
 
     #[test]
-    fn explicit_loopback_opt_out_prevents_automatic_local_exceptions() {
+    fn explicit_loopback_opt_out_only_removes_loopback_addresses() {
         for list in ["<local>;<-loopback>;10.*", "<-loopback>;10.*;<local>"] {
             let proxy = system("proxy:80", Some(list));
             let plan = plan_no_proxy(&proxy, Some("localhost,::1"), None);
-            assert_eq!(plan.replacement.as_deref(), Some("10.0.0.0/8"));
+            assert_eq!(
+                plan.replacement.as_deref(),
+                Some("localhost,loopback,10.0.0.0/8")
+            );
+            assert!(plan.notes.iter().any(|note| note.contains("<-loopback>")));
             assert_eq!(
                 proxy.endpoint_for_url("https://127.0.0.1/").as_deref(),
                 Some("http://proxy:80")
             );
+            assert_eq!(proxy.endpoint_for_url("http://localhost/"), None);
+            assert_eq!(proxy.endpoint_for_url("http://loopback/"), None);
         }
+        let loopback_only = system("proxy:80", Some("<-loopback>;10.*"));
+        let plan = plan_no_proxy(&loopback_only, None, None);
+        assert_eq!(plan.replacement.as_deref(), Some("10.0.0.0/8"));
+        assert!(plan.notes.iter().any(|note| note.contains("不自动补入")));
+        assert_eq!(
+            loopback_only.endpoint_for_url("https://127.0.0.1/").as_deref(),
+            Some("http://proxy:80")
+        );
+    }
+
+    #[test]
+    fn local_only_conversion_matches_system_proxy_loopback_routes() {
+        let proxy = system("proxy:80", Some("<local>"));
+        let value = plan_no_proxy(&proxy, None, None).replacement.unwrap();
+        assert_eq!(value, "localhost,loopback,127.0.0.1,::1");
+        for url in [
+            "http://localhost/",
+            "http://loopback/",
+            "http://127.0.0.1/",
+            "https://[::1]/",
+        ] {
+            assert_eq!(proxy.endpoint_for_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_values_preserve_non_secret_proxy_and_no_proxy_configuration() {
+        assert_eq!(
+            sanitized_value("no_proxy", ".corp.example, 127.0.0.1, 10.0.0.0/8"),
+            ".corp.example,127.0.0.1,10.0.0.0/8"
+        );
+        assert_eq!(
+            sanitized_value(
+                "http_proxy",
+                "http://user:password@proxy.example:8080/?token=secret"
+            ),
+            "http://proxy.example:8080"
+        );
+        assert_eq!(
+            sanitized_value("http_proxy", "proxy.example:8080"),
+            "http://proxy.example:8080"
+        );
+        assert_eq!(sanitized_value("https_proxy", ""), "");
+        let no_proxy = sanitized_value(
+            "no_proxy",
+            "user:password@proxy.example,*.corp.example,password=value",
+        );
+        for secret in ["user", "password", "value"] {
+            assert!(!no_proxy.contains(secret), "{no_proxy}");
+        }
+        assert!(no_proxy.contains("proxy.example"));
+        assert!(no_proxy.contains("*.corp.example"));
+        assert_eq!(
+            sanitized_value(
+                "http_proxy",
+                "http://bad-user:bad-password/continued@proxy.invalid:8080"
+            ),
+            "[invalid_endpoint]"
+        );
     }
 
     #[test]

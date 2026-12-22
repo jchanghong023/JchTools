@@ -239,10 +239,14 @@ fn requests_unsupported_isolation(host: &impl Host) -> bool {
 
 #[cfg(windows)]
 fn startup_denied(host: &mut impl Host) -> Option<i32> {
-    if let Err(error) = host.install_ready() {
-        tracing::warn!(stage = "installation_recovery", "安装尚未完成，未启动后台");
-        Output::Stderr.print(host, format_args!("{error}"));
-        return Some(1);
+    if let Err(reason) = host.install_ready() {
+        tracing::warn!(
+            event = "background_launch_skipped",
+            stage = "install_readiness",
+            reason = %logging::safe_error(&reason),
+            "安装尚未完成，未启动后台"
+        );
+        return Some(0);
     }
     match host.exiting() {
         Ok(false) => None,
@@ -554,11 +558,11 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn incomplete_installation_blocks_all_product_host_modes_without_touching_children() {
+    fn incomplete_installation_skips_all_product_host_modes_silently() {
         for flag in ["--xberg-broker", "--service", "--service--autostart", "--service--xberg"] {
             let mut host = MemoryHost { unfinished_install: true, ..allowed_host() };
-            assert!(matches!(launch(Some(flag), &mut host), Outcome::Exit(1)));
-            assert!(String::from_utf8_lossy(&host.stderr).contains("安装替换尚未完成"));
+            assert!(matches!(launch(Some(flag), &mut host), Outcome::Exit(0)));
+            assert!(host.stderr.is_empty());
             assert!(host.launches.is_empty());
             assert!(!host.actions.iter().any(|action| matches!(*action, "exiting" | "protect" | "broker" | "service")));
         }
