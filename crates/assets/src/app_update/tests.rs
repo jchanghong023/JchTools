@@ -57,6 +57,63 @@ pub(super) fn capture_events<T>(action: impl FnOnce() -> T) -> (T, Vec<String>) 
     (outcome, events)
 }
 
+#[test]
+fn automatic_check_only_offers_a_ready_version_after_unlock_and_before_cancellation() -> Result<(), String> {
+    use jchtools_foundation::background_runtime::Status as Runtime;
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    let cancel = AtomicBool::new(false);
+    for (result, cancelled, expected, offered) in [
+        (Ok(Some("99.0.0".into())), false, Runtime::Ready, Some("99.0.0")),
+        (Ok(None), false, Runtime::Ready, None),
+        (Err("下载失败".into()), false, Runtime::Failed, None),
+        (Ok(Some("99.0.0".into())), true, Runtime::Stopping, None),
+    ] {
+        let mut changes = Vec::new();
+        let version = automatic_with(
+            &cancel,
+            || {
+                let status = run_with(dir, &cancel, |_| false, |_| result);
+                cancel.store(cancelled, Ordering::Release);
+                status
+            },
+            |state, reason| {
+                assert!(lock(dir).unwrap().is_some(), "不能持锁发布可安装状态");
+                changes.push((state, reason));
+            },
+        );
+        let reason = (expected == Runtime::Failed).then_some("无法完成自动更新检查");
+        assert_eq!(changes, [(Runtime::Working, None), (expected, reason)]);
+        assert_eq!(version.as_deref(), offered);
+    }
+    Ok(())
+}
+
+#[test]
+fn observation_keeps_a_live_install_and_recovers_the_package_after_exit() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    let version = "99.0.0";
+    transfer::cache_fixture(dir, version, b"installer");
+    launch(dir, version, Uuid::new_v4(), |_| Ok(false), |_, _| Ok(42))?;
+    let cache = DisplayCache::new(None);
+    let guard = lock(dir)?.ok_or("未取得更新锁")?;
+    assert_eq!(
+        observe_with(dir, &cache, |_| panic!("不能在其他入口持锁时结算"))?,
+        Status::Installing
+    );
+    drop(guard);
+    assert_eq!(
+        observe_with(dir, &cache, |dir| settle(dir, |_| Ok(true)))?,
+        Status::Installing
+    );
+    assert_eq!(
+        observe_with(dir, &cache, |dir| settle(dir, |_| Ok(false)))?,
+        Status::Ready(version.into())
+    );
+    Ok(())
+}
+
 /// P-16：手动检查和托盘检查争用时，第二个入口读取真实下载进度，不再建立连接。
 #[test]
 fn concurrent_request_observes_the_existing_transfer() -> Result<(), String> {
@@ -343,13 +400,20 @@ fn installer_receipts_reopen_the_ready_package_without_claiming_success() -> Res
     let dir = tmp.path();
     let version = "99.0.0";
     let package = transfer::cache_fixture(dir, version, b"verified installer");
-    for result in ["cancelled", "closed", "disk_full", "maintenance_failed"] {
+    for result in [
+        "cancelled", "closed", "disk_full", "maintenance_failed", "not_started",
+        "policy_rejected", "install_root_mismatch", "install_directory_denied",
+        "cli_preparation_failed", "program_directory_failed", "prepared_but_incomplete",
+        "install_incomplete", "postinstall_incomplete",
+    ] {
         let id = Uuid::new_v4();
         launch(dir, version, id, |_| Ok(false), |_, _| Ok(42))?;
         let receipt = dir.join(format!("installer-{}.result", id.simple()));
         fs::write(&receipt, result).map_err(io_error)?;
         let (active, events) = capture_events(|| settle(dir, |_| Ok(false)));
         assert!(!active && !receipt.exists());
+        let archived = dir.join(format!("installer-{}.outcome", id.simple()));
+        assert_eq!(fs::read_to_string(archived).map_err(io_error)?, result);
         assert!(events.iter().all(|event| !event.contains("result=completed")));
         assert_eq!(observe(dir)?, Status::Ready(version.into()));
         assert_eq!(fs::read(&package).map_err(io_error)?, b"verified installer");
@@ -422,6 +486,26 @@ fn ready_result_releases_install_lock_without_spending_prompt_or_legacy_ticket()
     assert!(!notification::shown_at(dir, version)?);
     launch(dir, version, Uuid::new_v4(), |_| Ok(false), |_, _| Ok(42))?;
     assert_eq!(shared_status(dir), Status::Installing);
+    Ok(())
+}
+
+#[test]
+fn progress_write_failure_does_not_discard_the_final_check_result() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    let path = dir.join("progress.json");
+    let (result, events) = capture_events(|| {
+        run_with(dir, &AtomicBool::new(false), |_| false, |progress| {
+            fs::remove_file(&path).map_err(io_error)?;
+            fs::create_dir(&path).map_err(io_error)?;
+            progress(1, 2);
+            fs::remove_dir(&path).map_err(io_error)?;
+            Ok(None)
+        })
+    });
+    assert_eq!(result?, Status::Current);
+    assert_eq!(observe(dir)?, Status::Current);
+    assert!(events.iter().any(|event| event.contains("event=update_progress_failed")));
     Ok(())
 }
 

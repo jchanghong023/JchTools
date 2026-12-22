@@ -190,7 +190,7 @@ pub(super) fn launch(
     id: Uuid,
     running: impl FnOnce(&Path) -> io::Result<bool>,
     spawn: impl FnOnce(&Path, [&str; 2]) -> io::Result<u32>,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     launch_with(dir, version, id, running, spawn, std::thread::sleep)
 }
 
@@ -202,7 +202,7 @@ fn launch_with(
     running: impl FnOnce(&Path) -> io::Result<bool>,
     spawn: impl FnOnce(&Path, [&str; 2]) -> io::Result<u32>,
     mut sleep: impl FnMut(Duration),
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let operation_id = id.simple().to_string();
     let _entered = jchtools_foundation::logging::operation_span_with_id("app_update", "install", &operation_id).entered();
     tracing::info!(event = "update_install_requested", version);
@@ -246,7 +246,7 @@ fn launch_with(
     match spawn(&package, ["/JchUpdate", &diagnostic]) {
         Ok(pid) => {
             tracing::info!(event = "update_installer_launched", launcher_pid = pid);
-            Ok(())
+            Ok(pid)
         }
         Err(error) => {
             tracing::warn!(event = "update_installer_not_started", %error, disposition = "retain_package");
@@ -398,24 +398,34 @@ fn command(package: &Path, args: [&str; 2], detached: bool) -> io::Result<u32> {
 #[cfg(windows)]
 fn install_with(version: &str, detached: bool) -> Result<(), String> {
     let dir = directory().inspect_err(|reason| log_update_failure("install", "cache_directory", reason))?;
+    launch_and_confirm(
+        &dir,
+        version,
+        process::running,
+        |package, args| command(package, args, detached),
+        process::visible_window,
+        process::alive,
+        std::thread::sleep,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn launch_and_confirm(
+    dir: &Path,
+    version: &str,
+    running: impl FnOnce(&Path) -> io::Result<bool>,
+    spawn: impl FnMut(&Path, [&str; 2]) -> io::Result<u32>,
+    visible: impl FnMut(u32) -> io::Result<bool>,
+    alive: impl FnMut(u32) -> io::Result<bool>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), String> {
     let id = Uuid::new_v4();
     let operation_id = id.simple().to_string();
-    let mut launcher_pid = None;
-    launch(&dir, version, id, process::running, |package, args| {
-        let pid = spawn_with_retries(
-            package,
-            args,
-            |package, args| command(package, args, detached),
-            std::thread::sleep,
-        )?;
-        launcher_pid = Some(pid);
-        Ok(pid)
+    let pid = launch(dir, version, id, running, |package, args| {
+        spawn_with_retries(package, args, spawn, &mut sleep)
     })?;
-    let Some(pid) = launcher_pid else {
-        return Err("安装器未返回进程标识".into());
-    };
     let _entered = jchtools_foundation::logging::operation_span_with_id("app_update", "install_confirm", &operation_id).entered();
-    if confirm(pid, process::visible_window, process::alive, std::thread::sleep) {
+    if confirm(pid, visible, alive, sleep) {
         Ok(())
     } else {
         Err("未确认安装向导已显示，可重新点击安装".into())
@@ -473,22 +483,35 @@ mod process {
         if raw == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()) }
         // SAFETY: 此处接管唯一的有效句柄。
         let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut next: unsafe extern "system" fn(HANDLE, *mut PROCESSENTRY32W) -> i32 = Process32FirstW;
+        matches_installer(package, name, |entry| {
+            // SAFETY: 条目大小已设置，快照及输出缓冲区在调用期间有效。
+            if unsafe { next(snapshot.as_raw_handle(), entry) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            next = Process32NextW;
+            Ok(())
+        }, image)
+    }
+
+    fn matches_installer(
+        package: &Path,
+        name: &str,
+        mut next: impl FnMut(&mut PROCESSENTRY32W) -> io::Result<()>,
+        mut image: impl FnMut(u32) -> io::Result<PathBuf>,
+    ) -> io::Result<bool> {
         // SAFETY: Microsoft 要求先初始化结构体并设置大小。
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = u32::try_from(std::mem::size_of_val(&entry)).map_err(io::Error::other)?;
-        let mut next: unsafe extern "system" fn(HANDLE, *mut PROCESSENTRY32W) -> i32 = Process32FirstW;
         let mut unknown = None;
         loop {
-            // SAFETY: 条目大小已设置，快照及输出缓冲区在调用期间有效。
-            if unsafe { next(snapshot.as_raw_handle(), &raw mut entry) } == 0 {
-                let error = io::Error::last_os_error();
+            if let Err(error) = next(&mut entry) {
                 return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES.cast_signed()) {
                     unknown.map_or(Ok(false), Err)
                 } else {
                     Err(error)
                 };
             }
-            next = Process32NextW;
             // 缓存安装包文件名由 ASCII 正式版本和摘要组成，无需为其它进程分配路径。
             if entry.szExeFile.get(name.len()) != Some(&0)
                 || !entry.szExeFile.iter().zip(name.bytes()).all(|(&wide, ascii)| {
@@ -505,6 +528,45 @@ mod process {
                 Err(error) => unknown = Some(error),
             }
         }
+    }
+
+    #[test]
+    fn only_the_cached_installer_blocks_a_second_launch() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let package = tmp.path().join("setup.exe");
+        let other = tmp.path().join("other").join("setup.exe");
+        fs::create_dir(tmp.path().join("other"))?;
+        fs::write(&package, b"installer")?;
+        fs::write(&other, b"other")?;
+        let probe = |ids: &[u32], end: i32| {
+            let mut entries = ids.iter();
+            matches_installer(
+                &package,
+                "setup.exe",
+                |entry| {
+                    let &pid = entries.next().ok_or_else(|| io::Error::from_raw_os_error(end))?;
+                    entry.th32ProcessID = pid;
+                    let name = if pid == 1 { "other.exe" } else { "SETUP.EXE" };
+                    for (slot, ch) in entry.szExeFile.iter_mut().zip(name.encode_utf16().chain([0])) {
+                        *slot = ch;
+                    }
+                    Ok(())
+                },
+                |pid| match pid {
+                    2 => Ok(other.clone()),
+                    3 => Err(io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER.cast_signed())),
+                    4 => Err(io::Error::from_raw_os_error(5)),
+                    5 => Ok(package.clone()),
+                    _ => panic!("不同名称的进程不应查询映像"),
+                },
+            )
+        };
+        let end = ERROR_NO_MORE_FILES.cast_signed();
+        assert!(!probe(&[1, 2, 3], end)?);
+        assert_eq!(probe(&[4, 2], end).unwrap_err().raw_os_error(), Some(5));
+        assert!(probe(&[4, 5], end)?);
+        assert_eq!(probe(&[2], 6).unwrap_err().raw_os_error(), Some(6));
+        Ok(())
     }
 
     fn image(pid: u32) -> io::Result<PathBuf> {
@@ -615,7 +677,7 @@ mod tests {
                 },
             )
         });
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(4242));
         assert_eq!(waits, 1, "锁释放后应立即继续，无需耗尽等待");
         assert!(
             events.iter().any(|event| event.contains("event=update_installer_retry_wait")
@@ -711,7 +773,7 @@ mod tests {
                 },
             )
         });
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(7));
         assert_eq!(waits, 1);
         assert!(
             events.iter().any(|event| event.contains("event=update_installer_retry_wait")
@@ -924,6 +986,91 @@ mod tests {
                 && event.contains("launcher_pid=11")),
             "必须记录探测失败并继续等待：{events:?}"
         );
+    }
+
+    #[test]
+    fn installation_requires_a_visible_wizard_and_releases_the_cache_before_waiting() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        let path = package(dir, version);
+        for visible in [false, true] {
+            let mut probes = 0;
+            let mut first_alive_probe = true;
+            let mut waits = Vec::new();
+            let (result, events) = capture_events(|| {
+                launch_and_confirm(
+                    dir,
+                    version,
+                    |_| Ok(false),
+                    |installer, args| {
+                        assert_eq!(installer, path);
+                        assert_eq!(args[0], "/JchUpdate");
+                        Ok(42)
+                    },
+                    |pid| {
+                        assert_eq!(pid, 42);
+                        assert!(lock(dir).unwrap().is_some());
+                        probes += 1;
+                        Ok(probes > 1 && visible)
+                    },
+                    |_| {
+                        if std::mem::take(&mut first_alive_probe) {
+                            Err(io::Error::from_raw_os_error(5))
+                        } else {
+                            Ok(false)
+                        }
+                    },
+                    |delay| waits.push(delay),
+                )
+            });
+            assert_eq!(waits, [WIZARD_INTERVAL]);
+            assert_eq!(result.is_ok(), visible);
+            if !visible {
+                assert!(result.unwrap_err().contains("重新点击安装"));
+            }
+            assert!(events.iter().any(|event| event.contains("stage=process_alive")));
+            assert!(path.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installation_does_not_poll_for_a_wizard_after_spawn_failure() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        package(dir, version);
+        let error = launch_and_confirm(
+            dir,
+            version,
+            |_| Ok(false),
+            |_, _| Err(io::Error::other("拒绝启动")),
+            |_| panic!("未启动不能确认窗口"),
+            |_| panic!("未启动不能查询进程"),
+            |_| panic!("永久错误不等待"),
+        ).unwrap_err();
+        assert!(error.contains("拒绝启动"));
+        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_receipt_is_not_archived_as_a_completed_install() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        package(dir, version);
+        let id = Uuid::new_v4();
+        launch(dir, version, id, |_| Ok(false), |_, _| Ok(42))?;
+        let receipt = dir.join(format!("installer-{}.result", id.simple()));
+        let data = format!("completed{}", " ".repeat(64));
+        fs::write(&receipt, &data).map_err(io_error)?;
+        assert!(!settle(dir, |_| Ok(false)));
+        assert_eq!(fs::read_to_string(receipt).map_err(io_error)?, data);
+        assert!(!dir.join(format!("installer-{}.outcome", id.simple())).exists());
+        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        Ok(())
     }
 
     #[test]

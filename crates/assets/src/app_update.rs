@@ -319,9 +319,22 @@ fn log_update_failure(operation: &'static str, stage: &'static str, error: &str)
 
 /// 仅返回已释放更新锁的就绪版本。是否展示窗口由常驻后台决定。
 pub fn automatic(cancel: &AtomicBool) -> Option<String> {
-    use jchtools_foundation::{background_runtime::{publish, Status as RuntimeStatus}, tool_catalog::CapabilityKey};
-    publish(CapabilityKey::Updates, RuntimeStatus::Working, None);
-    let result = directory().and_then(|dir| run(&dir, cancel));
+    use jchtools_foundation::{background_runtime::publish, tool_catalog::CapabilityKey};
+    automatic_with(
+        cancel,
+        || directory().and_then(|dir| run(&dir, cancel)),
+        |state, reason| publish(CapabilityKey::Updates, state, reason),
+    )
+}
+
+fn automatic_with(
+    cancel: &AtomicBool,
+    check: impl FnOnce() -> Result<Status, String>,
+    mut publish: impl FnMut(jchtools_foundation::background_runtime::Status, Option<&'static str>),
+) -> Option<String> {
+    use jchtools_foundation::background_runtime::Status as RuntimeStatus;
+    publish(RuntimeStatus::Working, None);
+    let result = check();
     let (state, reason, version) = match result {
         Err(error) | Ok(Status::Failed(error)) => {
             tracing::warn!(event="app_update_unavailable", %error);
@@ -331,7 +344,7 @@ pub fn automatic(cancel: &AtomicBool) -> Option<String> {
         Ok(Status::Ready(version)) => (RuntimeStatus::Ready, None, Some(version)),
         Ok(_) => (RuntimeStatus::Ready, None, None),
     };
-    publish(CapabilityKey::Updates, state, reason);
+    publish(state, reason);
     version
 }
 
