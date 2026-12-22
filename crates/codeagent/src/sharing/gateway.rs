@@ -54,6 +54,19 @@ pub(super) fn probe(
     probe_with(connect_gateway, model, token, deadline, emit, cancel)
 }
 
+pub(super) fn probe_body(model: &str) -> Value {
+    json!({
+        "model":model,"messages":[{"role":"user","content":"请回复 OK。"}],
+        "max_tokens":16,"thinking":{"type":"disabled"},
+    })
+}
+
+pub(super) fn probe_text(chunk: &Value) -> bool {
+    chunk["choices"][0]["delta"]["content"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 fn probe_with<S: Read + Write>(
     connect: impl FnOnce(&http::Time<'_>, Duration) -> Result<S, Fault>,
     model: &str,
@@ -62,10 +75,7 @@ fn probe_with<S: Read + Write>(
     emit: &mut dyn FnMut(Event) -> bool,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), Fault> {
-    let body = json!({
-        "model":model,"messages":[{"role":"user","content":"请回复 OK。"}],
-        "max_tokens":16,"thinking":{"type":"disabled"},
-    });
+    let body = probe_body(model);
     let mut text = false;
     let (_, fault) = call_with(
         connect,
@@ -74,9 +84,7 @@ fn probe_with<S: Read + Write>(
         deadline,
         &mut |event| {
             if let Event::Chunk(chunk) = &event {
-                text |= chunk["choices"][0]["delta"]["content"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty());
+                text |= probe_text(chunk);
             }
             emit(event)
         },

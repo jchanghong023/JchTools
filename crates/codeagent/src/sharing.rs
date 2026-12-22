@@ -314,7 +314,7 @@ struct Runtime {
     catalog: RwLock<Arc<Catalog>>,
     config: RwLock<Config>,
     ledger: Arc<Ledger>,
-    pool: scheduler::Pool,
+    pool: Arc<scheduler::Pool>,
     node: Arc<node::Node>,
     stopped: AtomicBool,
 }

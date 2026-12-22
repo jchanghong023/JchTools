@@ -11,6 +11,8 @@ use super::{
     Sample,
 };
 
+mod recovery;
+
 const ROUTING_WINDOW: Duration = Duration::from_secs(60);
 const RENT: Duration = Duration::from_secs(30);
 const PHASE: Duration = Duration::from_secs(60);
@@ -45,6 +47,7 @@ struct State {
     nodes: BTreeMap<Uuid, Member>,
     routes: BTreeMap<String, ModelRoute>,
     stats: Counts,
+    accelerated: bool,
 }
 
 #[derive(Default)]
@@ -73,6 +76,7 @@ struct Member {
     last_seen: Instant,
     connection: Option<Connection>,
     cooldown: Option<Cooldown>,
+    round: u64,
     reason: Option<Fault>,
 }
 
@@ -109,15 +113,10 @@ struct Grant {
 }
 
 struct Cooldown {
+    model: String,
     until: Instant,
     strikes: u32,
     fault: Fault,
-}
-
-struct CooldownStart {
-    fault: Fault,
-    strikes: u32,
-    seconds: u64,
 }
 
 impl Member {
@@ -135,14 +134,18 @@ impl Member {
         self.advert.refreshing || self.connection.as_ref().is_some_and(|c| c.refreshing != 0)
     }
 
-    fn selectable(&self, now: Instant) -> bool {
+    fn ready(&self, now: Instant) -> bool {
         self.online(now)
             && self.advert.ready
             && !self.advert.limited
             && !self.refreshing()
             && self.load() < self.advert.capacity
-            && self.cooldown.as_ref().is_none_or(|c| c.until <= now)
             && self.connection.as_ref().is_some_and(|c| !c.probe)
+    }
+
+    fn selectable(&self, now: Instant) -> bool {
+        self.ready(now)
+            && self.cooldown.as_ref().is_none_or(|c| !c.temporary() && c.until <= now)
     }
 
     fn grant(&self, model: &str) -> Option<Grant> {
@@ -158,7 +161,7 @@ impl Member {
         self.last_seen = now;
     }
 
-    fn fail(&mut self, fault: Fault, now: Instant) -> Option<CooldownStart> {
+    fn fail(&mut self, fault: Fault, now: Instant, model: &str) {
         self.reason = Some(fault);
         if fault == Fault::Limited {
             self.advert.limited = true;
@@ -176,11 +179,22 @@ impl Member {
                     | Fault::NoCredential
             ))
         {
-            return None;
+            return;
         }
+        self.cool(fault, now, model);
+    }
+
+    fn cool(&mut self, fault: Fault, now: Instant, model: &str) {
+        if fault == Fault::Limited {
+            self.advert.limited = true;
+            self.cooldown = None;
+            self.reason = Some(fault);
+            return;
+        }
+        let quota = matches!(fault, Fault::Quota(_));
         let strikes = if let Some(prior) = &self.cooldown {
             if prior.until > now && matches!(prior.fault, Fault::Quota(_)) && !quota {
-                return None;
+                return;
             }
             if matches!(prior.fault, Fault::Quota(_)) == quota {
                 prior.strikes.saturating_add(1)
@@ -193,26 +207,26 @@ impl Member {
         let default = if quota {
             300 * (1_u64 << strikes.min(4))
         } else {
-            30 * (1_u64 << strikes.min(4))
+            [5, 10, 20, 30, 60][strikes.min(4) as usize]
         };
-        let seconds = if let Fault::Quota(Some(seconds)) = fault {
-            seconds.max(1)
-        } else {
-            default
+        let seconds = match fault {
+            Fault::Quota(Some(seconds)) => seconds.max(1),
+            Fault::Rate(Some(seconds)) => seconds.max(default),
+            _ => default,
         };
+        self.reason = Some(fault);
         let until = now
             .checked_add(Duration::from_secs(seconds))
             .unwrap_or(now + Duration::from_secs(default));
+        self.round += 1;
+        tracing::warn!(event = "codeagent_cooldown_started", node = %self.advert.id,
+            model, ?fault, round = self.round, strikes, seconds, "节点进入冷却");
         self.cooldown = Some(Cooldown {
+            model: model.to_owned(),
             until,
             strikes,
             fault,
         });
-        Some(CooldownStart {
-            fault,
-            strikes,
-            seconds,
-        })
     }
 }
 
@@ -224,6 +238,8 @@ struct Slot<'a> {
     generation: Uuid,
     endpoint: Arc<dyn Endpoint>,
     probe: bool,
+    recovery: bool,
+    round: u64,
     refreshing: Cell<bool>,
 }
 
@@ -269,8 +285,10 @@ impl Slot<'_> {
             {
                 return Err(Fault::Busy);
             }
-            state.stats.dispatched += 1;
-            state.stats.retries += 1;
+            if !self.recovery {
+                state.stats.dispatched += 1;
+                state.stats.retries += 1;
+            }
         } else if *version.ok_or(Fault::UnknownModel)? != self.grant.version
             || node.grant(self.model) != Some(self.grant)
         {
@@ -325,37 +343,24 @@ impl Slot<'_> {
     fn record(&self, result: Result<(), Fault>) {
         let now = self.pool.clock.now();
         let mut state = self.pool.lock();
-        let started = {
-            let Some(node) = self.member(&mut state) else {
-                return;
-            };
-            match result {
-                Ok(()) => {
-                    if self.probe && node.cooldown.as_ref().is_some_and(|c| c.until <= now) {
-                        node.cooldown = None;
-                    }
-                    if node.cooldown.is_none() && !node.advert.limited {
-                        node.reason = None;
-                    }
-                    None
-                }
-                Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel
-                    | Fault::TooLarge(_)) => None,
-                Err(fault) => node.fail(fault, now),
-            }
+        let Some(node) = self.member(&mut state) else {
+            return;
         };
-        drop(state);
-        if let Some(started) = started {
-            tracing::warn!(
-                component = "codeagent",
-                event = "codeagent_cooldown_started",
-                node = %self.id,
-                model = %self.model,
-                fault = ?started.fault,
-                strikes = started.strikes,
-                seconds = started.seconds,
-                "节点进入冷却"
-            );
+        if node.round != self.round && !matches!(result, Err(Fault::Quota(_) | Fault::Limited)) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                if self.probe && node.cooldown.as_ref().is_some_and(|c| c.until <= now) {
+                    node.cooldown = None;
+                }
+                if node.cooldown.is_none() && !node.advert.limited {
+                    node.reason = None;
+                }
+            }
+            Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel
+                | Fault::TooLarge(_)) => (),
+            Err(fault) => node.fail(fault, now, self.model),
         }
     }
 }
@@ -383,8 +388,8 @@ impl Drop for Slot<'_> {
 }
 
 impl Pool {
-    pub(super) fn new(ledger: Arc<Ledger>) -> Self {
-        Self::with_clock(ledger, Arc::new(SystemClock))
+    pub(super) fn new(ledger: Arc<Ledger>) -> Arc<Self> {
+        Arc::new(Self::with_clock(ledger, Arc::new(SystemClock)))
     }
 
     fn with_clock(ledger: Arc<Ledger>, clock: Arc<dyn Clock>) -> Self {
@@ -496,6 +501,7 @@ impl Pool {
                     last_seen: now,
                     connection: Some(Connection::new(generation, endpoint)),
                     cooldown: None,
+                    round: 0,
                     reason: None,
                 },
             );
@@ -688,6 +694,8 @@ impl Pool {
                     "未就绪"
                 } else if !qualified {
                     "暂无可贡献模型"
+                } else if node.cooldown.as_ref().is_some_and(Cooldown::temporary) {
+                    "等待恢复试探"
                 } else if active >= node.advert.capacity {
                     "已满载"
                 } else {
@@ -818,6 +826,8 @@ impl Pool {
             generation: connection.generation,
             endpoint: Arc::clone(&connection.endpoint),
             probe,
+            recovery: false,
+            round: node.round,
             refreshing: Cell::new(false),
         };
         route.active += 1;
@@ -937,6 +947,11 @@ impl Pool {
                 .unwrap_or(u64::MAX)
                 .max(1),
         };
+        if slot.recovery {
+            tracing::info!(event = "codeagent_recovery_attempt", request_id = %input.request,
+                attempt = %id, node = %slot.id, model = slot.model, retry,
+                remaining_ms = job.remaining_ms, "分发恢复试探");
+        }
         let phase = Cell::new(now + PHASE);
         let stopped = Cell::new(None);
         let rejected = Cell::new(None);
@@ -972,12 +987,20 @@ impl Pool {
                             stopped.set(Some(fault));
                         }
                         started = true;
-                        Self::persist(&self.ledger.begin(id, slot.id, input.employee, day));
-                        self.lock().stats.started += 1;
+                        if slot.recovery {
+                            Self::persist(&self.ledger.probe(id, slot.id, day, None));
+                        } else {
+                            Self::persist(&self.ledger.begin(id, slot.id, input.employee, day));
+                            self.lock().stats.started += 1;
+                        }
                         phase.set(self.clock.now() + super::FIRST_OUTPUT_LIMIT);
                     }
                     Event::Usage(tokens) if started => {
-                        Self::persist(&self.ledger.settle(id, slot.id, tokens));
+                        if slot.recovery {
+                            Self::persist(&self.ledger.probe(id, slot.id, day, Some(tokens)));
+                        } else {
+                            Self::persist(&self.ledger.settle(id, slot.id, tokens));
+                        }
                     }
                     Event::Finished(sample, fault) if finished.is_none() => {
                         if let Some(denial @ (Fault::Forbidden | Fault::UnknownModel)) = fault {
@@ -1047,6 +1070,7 @@ impl Pool {
                     })
                 }
                 (Some((_, Some(fault))), _) => Err(fault),
+                (Some((sample, None)), _) if slot.recovery && (!sample.success || sample.cancelled) => Err(Fault::Broken),
                 (Some((_, None)), _) if started => Ok(()),
                 (_, Err(fault @ (Fault::Forbidden | Fault::UnknownModel))) => {
                     slot.reject(fault);
@@ -1061,7 +1085,7 @@ impl Pool {
             },
             Err,
         );
-        if started {
+        if started && !slot.recovery {
             let mut sample = finished.map_or(
                 Sample {
                     success: false,
@@ -1205,6 +1229,7 @@ fn seconds_left(until: Instant, now: Instant) -> u64 {
 }
 
 fn no_candidate(state: &State, model: &str, now: Instant) -> Fault {
+    recovery::log_unavailable(state, model, now);
     // 冷却期没有新尝试。仅当唯一匹配节点确实因上次故障冷却时才返回该原因。
     let mut matching = state
         .nodes

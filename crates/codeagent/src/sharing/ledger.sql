@@ -50,6 +50,13 @@ CREATE VIEW IF NOT EXISTS node_stats
     SELECT day, node, input, output, total, ended, succeeded, first_count, first_ms, speed_tokens, speed_ms
     FROM historical_node_day;
 
+-- 中心恢复探测只计节点实际用量，不归属工号，也不产生成功率和缺失统计。
+CREATE TABLE IF NOT EXISTS probe_usage (
+    id BLOB PRIMARY KEY, node BLOB NOT NULL REFERENCES nodes(id),
+    day INTEGER NOT NULL, input INTEGER, output INTEGER, total INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS probe_usage_by_day ON probe_usage(day);
+
 CREATE TABLE IF NOT EXISTS local_attempts (
     id BLOB PRIMARY KEY, day INTEGER NOT NULL, total INTEGER
 ) STRICT;
