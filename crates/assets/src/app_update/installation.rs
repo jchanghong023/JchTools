@@ -249,10 +249,17 @@ fn launch_with(
             Ok(pid)
         }
         Err(error) => {
-            tracing::warn!(event = "update_installer_not_started", %error, disposition = "retain_package");
+            tracing::warn!(
+                event = "update_installer_not_started",
+                stage = "spawn_installer",
+                installer = %package.display(),
+                error_code = error.raw_os_error(),
+                %error,
+                disposition = "retain_package"
+            );
             // 没有暂停接单或停止任务，无需重启后台；下次必须由用户重新点击。
             clear_attempt(dir, &operation_id);
-            Err(io_error(error))
+            Err(error.to_string())
         }
     }
 }
@@ -386,12 +393,18 @@ fn confirm(
 #[cfg(windows)]
 fn command(package: &Path, args: [&str; 2], detached: bool) -> io::Result<u32> {
     use std::os::windows::process::CommandExt;
-    let mut command = std::process::Command::new(package);
-    command.args(args);
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(package);
+    // 安装向导不使用标准流，不能复制常驻后台已经关闭的管道句柄。
+    command.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if detached {
         // 后台自身位于关闭即终止的作业；脱离后停止后台不会连带结束安装向导。
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB);
     }
+    tracing::info!(event = "update_installer_create_process", detached, stdio = "null");
     command.spawn().map(|child| child.id())
 }
 
@@ -1032,6 +1045,27 @@ mod tests {
             assert!(events.iter().any(|event| event.contains("stage=process_alive")));
             assert!(path.is_file());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_spawn_keeps_verified_package_and_reports_launch_not_cache_failure() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(io_error)?;
+        let dir = tmp.path();
+        let version = "99.0.0";
+        package(dir, version);
+        let error = launch_and_confirm(
+            dir,
+            version,
+            |_| Ok(false),
+            |_, _| Err(io::Error::from_raw_os_error(50)),
+            |_| panic!("未启动不能确认窗口"),
+            |_| panic!("未启动不能查询进程"),
+            |_| panic!("不支持的操作不能自动重试"),
+        ).unwrap_err();
+        assert!(error.contains("os error 50"), "{error}");
+        assert!(!error.contains("更新缓存"), "{error}");
+        assert_eq!(observe(dir)?, Status::Ready(version.into()));
         Ok(())
     }
 
