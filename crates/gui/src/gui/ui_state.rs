@@ -260,6 +260,7 @@ pub(super) fn gui_activity_in_flight(ui: &impl PumpView) -> bool {
         || ui.get_convert_preparing()
         || ui.get_convert_runtime_saving()
         || ui.get_snap_initializing()
+        || ui.get_update_install_pending()
 }
 
 /// Event::Failed 收尾：任务库仍在时重载摘要与计划页，避免界面停留在失败前的旧数据。

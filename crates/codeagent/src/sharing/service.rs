@@ -520,15 +520,42 @@ fn run(
     mut center_target: impl FnMut() -> Option<(&'static str, u16)>,
     network: impl Network,
 ) -> Result<(), String> {
-    let c = settings::open(root)?;
-    let instance = settings::initialize(&c)?;
-    let center = center_target();
-    let rt = Arc::new(Runtime::new(
-        root,
-        settings::stored_for(&c, center.is_some())?,
-        settings::node_id(&c)?,
-        intake,
-    )?);
+    let (c, instance, center, rt) = loop {
+        if stop.load(Ordering::Acquire) || intake.stopping() {
+            return Ok(());
+        }
+        let attempt = (|| -> Result<_, String> {
+            let c = settings::open(root)?;
+            let instance = settings::initialize(&c)?;
+            let center = center_target();
+            let rt = Arc::new(Runtime::new(
+                root,
+                settings::stored_for(&c, center.is_some())?,
+                settings::node_id(&c)?,
+                intake.clone(),
+            )?);
+            if let Some(target) = center {
+                rt.publish_catalog(settings::center_catalog(&c, &rt.config())?);
+                return Ok((c, instance, Some(target), rt));
+            }
+            Ok((c, instance, None, rt))
+        })();
+        match attempt {
+            Ok(value) => break value,
+            Err(reason) => {
+                publish(Key::CodeAgentSharing, Status::Failed, Some("共享后台未就绪"));
+                publish(Key::CodeAgentCenter, Status::Failed, Some("共享后台未就绪"));
+                tracing::error!(event = "sharing_unavailable", %reason,
+                    retry_ms = 5000, "共享后台初始化失败，稍后重试");
+                for _ in 0..50 {
+                    if stop.load(Ordering::Acquire) || intake.stopping() {
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    };
     let mut roles = Roles {
         rt,
         network,
@@ -544,9 +571,6 @@ fn run(
         return Ok(());
     }
     if let Some(target) = center {
-        roles
-            .rt
-            .publish_catalog(settings::center_catalog(&c, &roles.rt.config())?);
         roles.start_center(target);
     }
     roles.share();

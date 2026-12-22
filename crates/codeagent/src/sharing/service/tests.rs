@@ -302,3 +302,16 @@ fn local_endpoint_reports_new_capacity_before_forwarding_result_or_error() {
     assert_eq!(endpoint(7, Some(Fault::Broken)).execute(job, &mut |_| panic!("失败无完成事件"), &|| false), Err(Fault::Broken));
     assert_eq!(rt.pool.rows().1[0].capacity, 7);
 }
+
+#[test]
+fn sharing_startup_failure_retries_until_stopped_and_publishes_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("not-a-directory");
+    std::fs::write(&file, b"x").unwrap();
+    let intake = Intake::default();
+    let service = start_with(file, intake.clone(), || None, MemoryNetwork::default());
+    std::thread::sleep(Duration::from_millis(120));
+    intake.phase(Phase::Stop);
+    drop(service);
+    assert!(intake.idle());
+}

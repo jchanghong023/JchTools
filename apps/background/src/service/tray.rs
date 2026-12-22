@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, HICON, HMENU, MF_CHECKED, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
     PBT_APMSUSPEND, TIMERPROC, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_HOTKEY, WM_NULL,
-    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMECHANGE, WM_TIMER,
+    WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMECHANGE, WM_TIMER,
     WNDCLASSW,
 };
 
@@ -589,14 +589,14 @@ fn dispatch(
         return Some(0);
     }
     Some(match msg {
-        WM_POWERBROADCAST | WM_TIMECHANGE | WM_SETTINGCHANGE => {
+        WM_POWERBROADCAST | WM_TIMECHANGE => {
             // 此窗口是普通顶层窗口（不是 HWND_MESSAGE），可接收系统广播。
             let event = match (msg, u32::try_from(w).ok()) {
                 (WM_POWERBROADCAST, Some(PBT_APMSUSPEND)) => Some(ClockEvent::Suspended),
                 (WM_POWERBROADCAST, Some(PBT_APMRESUMEAUTOMATIC)) => {
                     Some(ClockEvent::Resumed(std::time::Instant::now()))
                 }
-                (WM_TIMECHANGE | WM_SETTINGCHANGE, _) => {
+                (WM_TIMECHANGE, _) => {
                     Some(ClockEvent::Changed(std::time::Instant::now()))
                 }
                 _ => None,

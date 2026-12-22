@@ -998,11 +998,9 @@ fn tray_routes_menu_hotkey_and_power_messages_to_correct_consumers() {
     );
     platform.dispatch(WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize, 0);
     platform.dispatch(WM_TIMECHANGE, 0, 0);
-    platform.dispatch(WM_SETTINGCHANGE, 0, 0);
     platform.dispatch(WM_POWERBROADCAST, usize::MAX, 0);
     assert!(matches!(clock.try_recv(), Ok(ClockEvent::Suspended)));
     assert!(matches!(clock.try_recv(), Ok(ClockEvent::Resumed(_))));
-    assert!(matches!(clock.try_recv(), Ok(ClockEvent::Changed(_))));
     assert!(matches!(clock.try_recv(), Ok(ClockEvent::Changed(_))));
     assert!(clock.try_recv().is_err());
     platform.dispatch(WM_CLOSE, 0, 0);

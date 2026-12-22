@@ -64,6 +64,8 @@ try {
         $id = $item.ProcessId
         if (-not $item.ExecutablePath) {
             if ($item.Name -ieq '7z.exe') { continue } # 非本产品专属映像；另行核对实际文件是否占用。
+            # 其他登录会话中无权限读取路径的同名进程无法证明属于本安装，不据此阻塞本会话维护。
+            if ($item.SessionId -ne $session) { continue }
             $blockers.Add("无法核实 $($item.Name) PID=$id 会话=$($item.SessionId) 的实际映像")
             continue
         }

@@ -186,21 +186,38 @@ struct PrivateDesktop {
     ~PrivateDesktop() { if (handle) CloseDesktop(handle); }
 };
 
-struct Modal { HWND window = nullptr; DWORD pid = 0; };
+struct Modal { HWND window = nullptr; DWORD pid = 0; std::wstring kind, title; };
 BOOL CALLBACK findUnexpectedDialog(HWND window, LPARAM raw) {
     if (!IsWindowVisible(window) || !IsWindowEnabled(window)) return TRUE;
     wchar_t kind[64]{};
     GetClassNameW(window, kind, ARRAYSIZE(kind));
-    const HWND owner = GetWindow(window, GW_OWNER);
-    if (wcscmp(kind, L"#32770") != 0 && !(owner && !IsWindowEnabled(owner))) return TRUE;
+    // 只认 Win32 消息框；Inno 在 Exec 等阶段会创建 TWindowDisabler-Window 等辅助窗口。
+    if (wcscmp(kind, L"#32770") != 0) return TRUE;
     auto& modal = *reinterpret_cast<Modal*>(raw);
     modal.window = window;
+    modal.kind = kind;
+    wchar_t title[512]{};
+    GetWindowTextW(window, title, ARRAYSIZE(title));
+    modal.title = title;
     GetWindowThreadProcessId(window, &modal.pid);
     return FALSE;
 }
 
+std::wstring oneLine(const std::wstring& value, size_t limit = 240) {
+    std::wstring result;
+    result.reserve((std::min)(value.size(), limit));
+    for (const wchar_t c : value) {
+        if (result.size() >= limit) break;
+        result.push_back(c < 0x20 || c == 0x7f ? L' ' : c);
+    }
+    return result;
+}
+
 struct DialogEvidence {
     bool diskFull = false;
+    bool tempFailure = false;
+    bool hasStatic = false;
+    std::wstring text;
 };
 
 bool containsDiskFullError(std::wstring_view message) {
@@ -220,8 +237,11 @@ BOOL CALLBACK collectDialogEvidence(HWND child, LPARAM raw) {
         SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, nullptr)) return TRUE;
     const std::wstring_view message(text);
     auto& evidence = *reinterpret_cast<DialogEvidence*>(raw);
+    evidence.hasStatic = true;
+    if (evidence.text.empty()) evidence.text = oneLine(std::wstring(message));
     constexpr std::wstring_view prefix = L"无法创建临时文件。安装程序已中止。";
     if (message.substr(0, prefix.size()) == prefix) {
+        evidence.tempFailure = true;
         const auto tail = message.substr(prefix.size());
         const auto start = tail.find_first_not_of(L"\r\n");
         if (start != tail.npos) {
@@ -232,6 +252,7 @@ BOOL CALLBACK collectDialogEvidence(HWND child, LPARAM raw) {
             }
         }
     }
+    if (message.find(L"无法创建临时文件") != std::wstring_view::npos) evidence.tempFailure = true;
     if (containsDiskFullError(message)) {
         evidence.diskFull = true;
         return FALSE;
@@ -311,6 +332,7 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
     logFact(options, L"worker_started pid=" + std::to_wstring(started.dwProcessId) + L" temp=" + directory + L" target=" + options.directory);
     Modal seen{};
     ULONGLONG deadline = 0;
+    bool terminated = false;
     for (;;) {
         const DWORD status = WaitForSingleObject(process.get(), 250);
         if (status == WAIT_OBJECT_0) break;
@@ -326,12 +348,17 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
             DialogEvidence evidence;
             EnumChildWindows(current.window, collectDialogEvidence, reinterpret_cast<LPARAM>(&evidence));
             if (dialogTitleIndicatesDiskFull(current.window)) evidence.diskFull = true;
+            const bool ownLoader = current.pid == started.dwProcessId;
             logFact(options, L"worker_modal_timeout pid=" + std::to_wstring(current.pid) +
+                L" class=" + oneLine(current.kind) + L" title=" + oneLine(current.title) +
+                L" text=" + oneLine(evidence.text) + L" static=" + (evidence.hasStatic ? L"1" : L"0") +
+                L" loader=" + (ownLoader ? L"1" : L"0") +
                 (evidence.diskFull ? L" disk_full=1" : L" disk_full=0"));
             TerminateJobObject(job.get(), 0);
             WaitForSingleObject(process.get(), 5000);
+            terminated = true;
             if (evidence.diskFull) {
-                const bool tempShortage = current.pid == started.dwProcessId;
+                const bool tempShortage = evidence.tempFailure || ownLoader;
                 logFact(options, L"worker_modal_disk_full volume_path=" + (tempShortage ? directory : options.directory));
                 return diskResult(tempShortage ? directory : options.directory);
             }
@@ -339,7 +366,12 @@ Result executeWorker(const Options& options, const std::wstring& directory, cons
         }
     }
     DWORD exit = 0;
-    if (GetExitCodeProcess(process.get(), &exit)) logFact(options, L"worker_exited internal=" + std::to_wstring(exit));
+    if (terminated) {
+        if (GetExitCodeProcess(process.get(), &exit))
+            logFact(options, L"worker_terminated reason=modal_timeout internal=" + std::to_wstring(exit));
+    } else if (GetExitCodeProcess(process.get(), &exit)) {
+        logFact(options, L"worker_exited internal=" + std::to_wstring(exit));
+    }
     const auto fact = readMarker(directory + L"\\installed.result");
     if (fact == L"disk_full") {
         const auto reported = absoluteDirectory(readMarker(directory + L"\\disk-volume"));
@@ -492,6 +524,14 @@ Result runWorker(HINSTANCE instance, const Options& options) {
             continue;
         }
         const Result result = executeWorker(options, dir, executable);
+        if (result.outcome == Outcome::diskFull && !result.volume.empty() &&
+            _wcsicmp(result.volume.c_str(), volumeOf(base).c_str()) == 0) {
+            // 临时卷在解包后写入时耗尽，仍可换用其他探查过的临时位置。
+            logFact(options, L"worker_temp_space_exhausted volume=" + result.volume + L" retry_next=1");
+            spaceFailure = result;
+            hasSpaceFailure = true;
+            continue;
+        }
         publishReceipt(options, result.outcome);
         return result;
     }
@@ -517,4 +557,29 @@ void launchInstalled(const Options& options, const std::wstring& executable) {
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
     } else logFact(options, L"app_launch_skipped error=" + std::to_wstring(GetLastError()) + L" path=" + executable);
+}
+
+void launchBackground(const Options& options, const std::wstring& executable) {
+    if (!verifiedExecutable(executable)) {
+        logFact(options, L"background_launch_skipped reason=install_unverified");
+        return;
+    }
+    const auto workDir = parentDirectory(executable);
+    const auto background = workDir + L"\\JchTools.Background.exe";
+    if (!regularExecutable(background)) {
+        logFact(options, L"background_launch_skipped reason=missing_image path=" + background);
+        return;
+    }
+    auto command = quoted(background) + L" --service";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(background.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_DEFAULT_ERROR_MODE, nullptr,
+        workDir.c_str(), &startup, &process)) {
+        logFact(options, L"background_launched pid=" + std::to_wstring(process.dwProcessId) + L" path=" + background);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    } else {
+        logFact(options, L"background_launch_skipped error=" + std::to_wstring(GetLastError()) + L" path=" + background);
+    }
 }

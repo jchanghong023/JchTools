@@ -255,8 +255,10 @@ begin
   end;
   if Candidate = 'invalid_manifest' then
   begin
-    Log('整包发布清单未通过，保留已核实暂存目录：' + StageDir);
+    Log('整包发布清单未通过，拒绝发布暂存目录：' + StageDir);
     Candidate := '';
+    ActiveDir := '';
+    Exit;
   end;
   // 辅助程序未能回写时绝不能把已被移动或不完整的目录当成成功。
   BuildFilePlan;
@@ -292,23 +294,11 @@ begin
 end;
 
 procedure DeinitializeSetup;
-var
-  I: Integer;
-  Remaining, Written: Int64;
 begin
   ReleaseLease;
-  if (not Installed) and (StageDir <> '') then
-  begin
-    ActiveDir := StageDir;
-    BuildFilePlan;
-    Remaining := ExpectedBytes;
-    for I := 0 to GetArrayLength(Files) - 1 do
-      if (Files[I].Kind = PayloadFile) and FileSize64(Files[I].Path, Written) then
-        Remaining := Remaining - Written;
-    if (Remaining > 0) then SpaceShort(StageDir, Remaining);
-  end;
+  // 只有明确的磁盘空间不足证据才写入空间错误；其他失败不据此推断。
   if (not Installed) and (ShortVolume = '') and DeployDiskFull then
-    ShortVolume := ExtractFileDrive(ExpandConstant('{tmp}')) + '\';
+    ShortVolume := ExtractFileDrive(InstallRoot) + '\';
   if not Installed and (ShortVolume <> '') then
   begin
     WriteMarker(WorkerDir + 'disk-volume', ShortVolume);

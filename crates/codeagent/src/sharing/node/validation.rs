@@ -166,13 +166,17 @@ impl Validation {
         let Some(model) = self.models.get_mut(id) else {
             return;
         };
-        if model
-            .proof()
-            .is_some_and(|current| current.revision == proof.revision)
-        {
+        let invalidate = match &model.phase {
+            Phase::Passed(current) => current.revision == proof.revision,
+            // 正在进行的复验也不能覆盖刚收到的上游拒绝；其迟到成功必须作废。
+            Phase::Checking | Phase::Retry(..) => true,
+            Phase::Pending | Phase::Refused(_) => false,
+        };
+        if invalidate {
+            self.revision += 1;
+            model.stamp = self.revision;
             model.blocked = true;
             model.phase = Phase::Refused(fault);
-            self.revision += 1;
         }
     }
 }
@@ -207,4 +211,52 @@ fn transient(fault: Fault) -> bool {
             | Fault::Quota(_)
             | Fault::Offline
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sharing::Catalog;
+
+    fn catalog(models: &[&str]) -> Arc<Catalog> {
+        Arc::new(Catalog {
+            serial: 1,
+            models: models.iter().map(|id| (*id).into()).collect(),
+            model: models[0].into(),
+            versions: models
+                .iter()
+                .map(|id| ((*id).into(), Uuid::new_v4()))
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn revoke_during_checking_discards_late_success_and_stays_refused() {
+        let mut validation = Validation::default();
+        validation.catalog(catalog(&["A"]));
+        let first = validation.begin("A".into()).unwrap();
+        validation.end(&first, Ok(()), Instant::now());
+        let proof = validation.models["A"].proof().unwrap().clone();
+        let checking = validation.begin("A".into()).unwrap();
+        validation.revoke("A", &proof, Fault::Forbidden);
+        assert!(!validation.checking(&checking));
+        assert!(validation.models["A"].proof().is_none());
+        assert!(validation.models["A"].blocked);
+        assert!(!validation.allows_retry("A", &proof));
+        validation.end(&checking, Ok(()), Instant::now());
+        assert!(validation.models["A"].proof().is_none());
+        validation.revoke("A", &proof, Fault::Forbidden);
+    }
+
+    #[test]
+    fn revoke_before_revalidation_keeps_pending_state() {
+        let mut validation = Validation::default();
+        validation.catalog(catalog(&["A"]));
+        let first = validation.begin("A".into()).unwrap();
+        validation.end(&first, Ok(()), Instant::now());
+        let proof = validation.models["A"].proof().unwrap().clone();
+        validation.observe(Some("another refreshed credential"));
+        validation.revoke("A", &proof, Fault::Forbidden);
+        assert!(matches!(validation.models["A"].phase, Phase::Pending));
+    }
 }

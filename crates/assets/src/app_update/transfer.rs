@@ -122,7 +122,7 @@ pub(super) fn check(
         dir,
         cancel,
         progress,
-        &system_proxy::read(),
+        system_proxy::read,
         &mut network::send_http,
     )
 }
@@ -131,13 +131,34 @@ fn check_repository(
     dir: &Path,
     cancel: &AtomicBool,
     progress: impl Fn(u64, u64),
-    proxy: &system_proxy::SystemProxy,
+    mut proxy: impl FnMut() -> system_proxy::SystemProxy,
     send: &mut network::Sender<'_>,
 ) -> Result<Option<String>, String> {
-    check_with(dir, cancel, progress, APP_VERSION, |coordinate, budget| {
-        let url = format!("{REPOSITORY}/{coordinate}");
-        network::receive(&url, proxy, budget, cancel, send).map(ureq::Body::into_reader)
-    })
+    let used_proxy = std::cell::Cell::new(false);
+    let mut run = |proxy: &mut dyn FnMut() -> system_proxy::SystemProxy| {
+        check_with(dir, cancel, &progress, APP_VERSION, |coordinate, budget| {
+            let url = format!("{REPOSITORY}/{coordinate}");
+            let current = proxy();
+            used_proxy.set(current.endpoint_for_url(&url).is_some());
+            network::receive(&url, &current, budget, cancel, send).map(ureq::Body::into_reader)
+        })
+    };
+    let result = run(&mut proxy);
+    // 代理已建立隧道后响应体传输中断时，允许直连重试同一轮检查一次。
+    if let Err(error) = &result {
+        if used_proxy.get()
+            && (error.contains("读取安装包失败") || error.contains("读取正式版清单失败"))
+        {
+            tracing::warn!(event = "update_proxy_body_retry", decision = "direct", %error,
+                "代理传输安装包中断，直连重试一次");
+            let mut direct = || system_proxy::SystemProxy::default();
+            return match run(&mut direct) {
+                Ok(value) => Ok(value),
+                Err(retry) => Err(format!("{error}；直连重试失败：{retry}")),
+            };
+        }
+    }
+    result
 }
 
 
@@ -148,9 +169,15 @@ fn check_with<R: Read>(
     installed: &str,
     mut fetch: impl FnMut(&str, Duration) -> Result<R, String>,
 ) -> Result<Option<String>, String> {
-    ensure_running(cancel)?;
+    let ensure = |cancel: &AtomicBool| -> Result<(), String> {
+        if install_waiting(dir) {
+            return Err(super::INSTALL_YIELD.into());
+        }
+        ensure_running(cancel)
+    };
+    ensure(cancel)?;
     let (manifest, bytes) = Manifest::read(fetch(INDEX, Duration::from_secs(30))?)?;
-    ensure_running(cancel)?;
+    ensure(cancel)?;
     if !manifest.is_newer(installed)? {
         return Ok(None);
     }
@@ -160,20 +187,20 @@ fn check_with<R: Read>(
         .is_some_and(|(_, previous)| previous == bytes);
     let package = manifest.package(dir);
     let matched = match open_cache(&package)? {
-        Some(mut file) => verify_package(&mut file, &manifest, |_| ensure_running(cancel)).is_ok(),
+        Some(mut file) => verify_package(&mut file, &manifest, |_| ensure(cancel)).is_ok(),
         None => false,
     };
-    ensure_running(cancel)?;
+    ensure(cancel)?;
     if !matched {
         publish(dir.join("installer.part"), &package, |file| {
-            let body = fetch(&manifest.artifact, Duration::from_mins(30))?;
+            let body = fetch(&manifest.artifact, body_budget(manifest.size))?;
             copy_verified(body, file, &manifest, |written| {
                 progress(written, manifest.size);
-                ensure_running(cancel)
+                ensure(cancel)
             })
         })?;
     }
-    ensure_running(cancel)?;
+    ensure(cancel)?;
     if !index_matched {
         publish(dir.join("stable-index.part"), &index_path, |file| {
             file.write_all(&bytes).map_err(cache_write_error)
@@ -338,6 +365,19 @@ fn copy_verified(
         return Err("安装包 SHA-256 与正式版清单不符".into());
     }
     Ok(())
+}
+
+fn install_waiting(dir: &Path) -> bool {
+    fs::metadata(dir.join(super::INSTALL_WAIT))
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_mins(5))
+}
+
+/// 总时长至少 30 分钟，并按不低于 32 KiB/s 的平均速率放宽，避免慢链路误判失败。
+fn body_budget(size: u64) -> Duration {
+    Duration::from_secs(size / (32 * 1024) + 60).max(Duration::from_mins(30))
 }
 
 fn ensure_running(cancel: &AtomicBool) -> Result<(), String> {

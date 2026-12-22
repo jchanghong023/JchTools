@@ -75,8 +75,18 @@ fn listen_with<S: ConnStream + Send + 'static>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
-                tracing::error!(event = "sharing_accept_failed", "中心监听中止");
+            Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted
+                | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::TimedOut) => {
+                // Windows 的 accept 会在客户端建立后立即取消时返回连接重置等瞬态错误，
+                // 监听套接字仍然有效，不能因此永久停止中心服务。
+                tracing::warn!(event = "sharing_accept_retry", kind = ?e.kind(),
+                    os_code = e.raw_os_error(), "中心监听遇到瞬态连接错误，继续监听");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                tracing::error!(event = "sharing_accept_failed", kind = ?e.kind(),
+                    os_code = e.raw_os_error(), "中心监听中止");
                 break;
             }
         }

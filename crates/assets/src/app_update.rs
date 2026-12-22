@@ -16,6 +16,10 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+/// 用户点击安装后由安装入口放置；运行中的检查在下一安全点让位并释放更新锁。
+pub(super) const INSTALL_WAIT: &str = "install.wait";
+pub(super) const INSTALL_YIELD: &str = "更新检查已让位给用户安装";
+
 pub use notification::{accept_activation, activation, mark_prompt_shown, prompt_shown, verify_activation};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +292,7 @@ fn run_with(
         _ if cancel.load(Ordering::Acquire) => Status::Idle,
         Ok(Some(version)) => Status::Ready(version),
         Ok(None) => Status::Current,
+        Err(error) if error == INSTALL_YIELD => Status::Idle,
         Err(error) => Status::Failed(error),
     };
     record(dir, &state)?;

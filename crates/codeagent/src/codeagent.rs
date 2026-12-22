@@ -1188,8 +1188,15 @@ publish_pending,
             );
             let accepted = manual && accept();
             let round = intake.refresh();
-            let cancelled = || intake.stopping()
-                || (!due && !accepted && std::sync::Arc::strong_count(&round) == 1);
+            let cancel_seen = std::cell::Cell::new(false);
+            let cancelled = || {
+                let stop = intake.stopping()
+                    || (!due && !accepted && std::sync::Arc::strong_count(&round) == 1);
+                if stop {
+                    cancel_seen.set(true);
+                }
+                stop
+            };
             if !cancelled() {
                 if due {
                     // 按计划开始时间计时，不把命令耗时或手动刷新累加到周期。
@@ -1198,19 +1205,30 @@ publish_pending,
                 }
                 publish_runtime(RuntimeStatus::Working, None);
                 let (outcome, timestamp) = check(&cancelled);
-                let _ = round.set(outcome.is_ok());
-                let (result, detail) = match outcome {
-                    Ok(result) => (result, None),
-                    Err(failure) => (failure.result, Some(failure.detail)),
-                };
-                // 周期或按需执行期间到达的手动请求也复用本轮结果。
-                if accepted || accept() {
-                    self.manual_result = Some((result, detail.clone()));
+                // 用户关闭共享、启动停止或退出导致的取消不是业务测试失败：
+                // 不推进最近检查时间、不覆盖上次有效状态，也不向手动请求回传失败。
+                let cancelled_during_check = cancel_seen.get()
+                    || intake.stopping()
+                    || matches!(&outcome, Err(failure)
+                        if failure.result == CheckResult::TestFailed
+                            && failure.detail.contains("CodeAgent 刷新已取消"));
+                if cancelled_during_check {
+                    let _ = round.set(false);
+                } else {
+                    let _ = round.set(outcome.is_ok());
+                    let (result, detail) = match outcome {
+                        Ok(result) => (result, None),
+                        Err(failure) => (failure.result, Some(failure.detail)),
+                    };
+                    // 周期或按需执行期间到达的手动请求也复用本轮结果。
+                    if accepted || accept() {
+                        self.manual_result = Some((result, detail.clone()));
+                    }
+                    self.state.result = result;
+                    self.state.detail = detail;
+                    self.state.last_check = Some(timestamp);
+                    self.publish_pending = true;
                 }
-                self.state.result = result;
-                self.state.detail = detail;
-                self.state.last_check = Some(timestamp);
-                self.publish_pending = true;
             }
         }
         let (runtime, reason) = if self.state.result.failed() {

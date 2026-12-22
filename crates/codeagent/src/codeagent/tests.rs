@@ -451,7 +451,8 @@ fn on_demand_refresh_joins_periodic_work_and_cancels_only_without_waiters() {
         assert!(cancel());
         (refresh_credentials(|| Err("已取消".into()), || panic!("不得同步")), "cancelled".into())
     }, |_| Ok(()));
-    assert_eq!(poll.state.result, CheckResult::TestFailed);
+    assert_eq!(poll.state.result, CheckResult::Updated);
+    assert_eq!(poll.state.last_check.as_deref(), Some("periodic"));
 }
 
 #[test]
@@ -1162,4 +1163,24 @@ fn service_recovers_from_initial_storage_failure_without_skipping_maintenance() 
     assert_eq!(record.result, CheckResult::Updated);
     assert_eq!(record.pid, Some(42));
     assert_eq!(record.last_check.as_deref(), Some("first check"));
+}
+
+#[test]
+fn cancelled_refresh_from_stop_keeps_previous_result_and_check_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sync_request_path(dir.path(), 42);
+    let mut poll = ServicePoll::new(None, 42, |_| Ok(()));
+    let intake = Intake::default();
+    let now = Instant::now();
+    poll.tick(&intake, &path, now, |_| (Ok(CheckResult::Updated), "first".into()), |_| Ok(()));
+    poll.tick(
+        &intake, &path, now,
+        |_| (Err(Failure {
+            result: CheckResult::TestFailed,
+            detail: "业务测试失败：codeagent -p hello：CodeAgent 刷新已取消；未同步凭证".into(),
+        }), "cancelled".into()),
+        |_| Ok(()),
+    );
+    assert_eq!(poll.state.result, CheckResult::Updated);
+    assert_eq!(poll.state.last_check.as_deref(), Some("first"));
 }

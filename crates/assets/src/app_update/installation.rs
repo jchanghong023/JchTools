@@ -5,16 +5,32 @@ use std::time::Duration;
 const ATTEMPT: &str = "installer.attempt";
 /// 收尾中的更新锁、扫描或并发读取造成的短暂占用：有限次数退避等待。
 #[cfg(any(windows, test))]
-const RETRY_ATTEMPTS: u32 = 8;
+const RETRY_ATTEMPTS: u32 = 20;
 #[cfg(any(windows, test))]
 const RETRY_INITIAL: Duration = Duration::from_millis(50);
 #[cfg(any(windows, test))]
-const RETRY_MAX: Duration = Duration::from_millis(400);
+const RETRY_MAX: Duration = Duration::from_secs(4);
 /// 启动成功不等于向导可见：有界等待安装器进程实际显示窗口。
 #[cfg(any(windows, test))]
-const WIZARD_ATTEMPTS: u32 = 100;
+const WIZARD_ATTEMPTS: u32 = 300;
 #[cfg(any(windows, test))]
 const WIZARD_INTERVAL: Duration = Duration::from_millis(100);
+
+struct InstallWait(PathBuf);
+
+impl InstallWait {
+    fn begin(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(super::INSTALL_WAIT);
+        OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for InstallWait {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 #[cfg(any(windows, test))]
 fn retry_delay(attempt: u32) -> Duration {
@@ -209,6 +225,8 @@ fn launch_with(
     #[cfg(windows)]
     let _pins = dir.ancestors().take(3).map(pin).collect::<Result<Vec<_>, _>>()
         .inspect_err(|reason| log_update_failure("install", "pin_cache", reason))?;
+    // 在途自动检查在安全点看到该标记后会尽快结束并释放更新锁。
+    let _install_wait = InstallWait::begin(dir).ok();
     let _guard = retry_transient(
         "acquire_install_lock",
         || match lock(dir) {

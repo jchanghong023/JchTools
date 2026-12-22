@@ -120,6 +120,11 @@ pub(super) fn legacy_cli(ledger: &Path, app_id: &str, cli: &Path, installed: &Pa
         if metadata.len() > IMAGE_LIMIT || !looks_like_legacy_cli(File::open(cli).ok()?).ok()? {
             return None;
         }
+        // 旧卸载日志可能已被覆盖、缺失或损坏；与安装目录主程序内嵌清单完全一致时
+        // 仍可确认同一发布，不必因记录不可读让命令永久停在旧版。
+        if same_release(installed, cli) {
+            return Some(true);
+        }
         let metadata = ledger.symlink_metadata().ok()?;
         if !metadata.is_file() || reparse(&metadata) || metadata.len() > LEDGER_LIMIT {
             return None;
@@ -129,9 +134,7 @@ pub(super) fn legacy_cli(ledger: &Path, app_id: &str, cli: &Path, installed: &Pa
         if u64::try_from(bytes.len()).ok()? > LEDGER_LIMIT {
             return None;
         }
-        let created = native_ledger_owns(&mut bytes, app_id, &target)?;
-        // 旧版多次覆盖安装时可能只剩“原已存在”的记录，不能单凭同名文件认领。
-        Some(created || same_release(installed, cli))
+        Some(native_ledger_owns(&mut bytes, app_id, &target)?)
     })() == Some(true);
     u8::from(!owned)
 }
@@ -473,6 +476,8 @@ mod tests {
         fs::write(&cli, format!("MZ{LEGACY_HELP}另一个安装"))?;
         assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
         fs::write(&cli, format!("MZ{LEGACY_HELP}{manifest}"))?;
+        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
+        fs::remove_file(&ledger)?;
         assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
         fs::write(root.join("JchTools.exe"), b"MZother")?;
         assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);

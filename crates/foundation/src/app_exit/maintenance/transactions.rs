@@ -598,6 +598,23 @@ fn opening_after_reinstall_consumes_only_a_released_previous_runtime() {
 }
 
 #[test]
+fn numbered_install_with_only_uninstall_root_registration_is_owned() {
+    let fixture = Fixture::new();
+    let numbered = fixture.running.join("JchTools-update-55");
+    fs::create_dir(&numbered).unwrap();
+    fs::write(numbered.join(DESKTOP_EXE), b"app").unwrap();
+    fs::write(numbered.join(BACKGROUND_EXE), b"background").unwrap();
+    fixture.registered.set(false);
+    fixture.legacy_registered.set(true);
+    *fixture.active.borrow_mut() = Some(numbered.clone());
+    assert!(install::verify_registration(&fixture, &fixture.running, &numbered).is_ok());
+    fixture.legacy_registered.set(false);
+    assert!(install::verify_registration(&fixture, &fixture.running, &numbered).is_ok());
+    fs::remove_file(numbered.join(DESKTOP_EXE)).unwrap();
+    assert!(install::verify_registration(&fixture, &fixture.running, &numbered).is_err());
+}
+
+#[test]
 fn numbered_install_ignores_root_legacy_journal_and_reads_root_runtime_marker() {
     let fixture = Fixture::new();
     let numbered = fixture.running.join("秒启工具箱-update-77");

@@ -221,3 +221,80 @@ fn storage_errors_do_not_confuse_access_or_check_failures_with_disk_full() {
         assert!(!disk_full(&io::Error::from_raw_os_error(win32)));
     }
 }
+
+#[test]
+fn committed_backup_leftovers_are_cleaned_before_the_next_deploy() {
+    let fixture = Fixture::new();
+    let backup = fixture.root.join("JchTools-deployment-9");
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("0"), b"old executable").unwrap();
+    fs::write(backup.join("cleanup"), b"").unwrap();
+    assert_eq!(fixture.deploy(&fixture.root, "fresh"), 0);
+    fixture.assert_activated(&fixture.root);
+    assert!(!backup.exists(), "已提交部署遗留的旧文件备份应在后续安装清理");
+}
+
+#[test]
+fn committed_cleanup_retains_unindexed_content_for_a_later_attempt() {
+    let fixture = Fixture::new();
+    let backup = fixture.root.join("JchTools-deployment-7");
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("0"), b"old").unwrap();
+    fs::write(backup.join("keep-user-file"), b"unknown").unwrap();
+    fs::write(backup.join("cleanup"), b"").unwrap();
+    assert_eq!(fixture.deploy(&fixture.root, "fresh"), 0);
+    fixture.assert_activated(&fixture.root);
+    assert!(backup.join("cleanup").is_file());
+    assert!(backup.join("keep-user-file").is_file());
+    assert!(!backup.join("0").exists());
+}
+
+#[test]
+fn commit_keeps_cleanup_marker_when_backup_cannot_be_removed() {
+    let fixture = Fixture::new();
+    let journal = fixture.root.join("JchTools-deployment-18002");
+    let mut swap = Swap::begin(journal.clone()).unwrap();
+    let saved = journal.join("0");
+    fs::write(&saved, b"old").unwrap();
+    let hold = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&saved)
+        .unwrap();
+    swap.files.push(Change {
+        target: fixture.root.join("unused-target"),
+        saved: Some(saved.clone()),
+        installed: false,
+    });
+    swap.finish(true);
+    assert!(journal.join(CLEANUP).is_file());
+    assert!(!journal.join(PENDING).exists());
+    assert!(saved.is_file());
+    drop(hold);
+    assert_eq!(fixture.deploy(&fixture.root, "fresh"), 0);
+    fixture.assert_activated(&fixture.root);
+    assert!(!journal.exists(), "下次部署应清理已提交的旧备份");
+}
+
+#[test]
+fn rollback_failure_keeps_pending_journal() {
+    let fixture = Fixture::new();
+    let journal = fixture.root.join("JchTools-deployment-18003");
+    let mut swap = Swap::begin(journal.clone()).unwrap();
+    let saved = journal.join("0");
+    fs::write(&saved, b"old").unwrap();
+    let hold = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&saved)
+        .unwrap();
+    swap.files.push(Change {
+        target: fixture.root.join("blocked-target"),
+        saved: Some(saved.clone()),
+        installed: false,
+    });
+    swap.finish(false);
+    assert!(journal.join(PENDING).is_file());
+    assert!(saved.is_file());
+    drop(hold);
+}

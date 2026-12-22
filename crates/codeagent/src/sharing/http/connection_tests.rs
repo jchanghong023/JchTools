@@ -37,6 +37,8 @@ fn listener_continues_after_would_block_and_closes_after_fatal_accept_error() {
 
     let mut requests = [
         Err(io::ErrorKind::WouldBlock.into()),
+        Err(io::ErrorKind::ConnectionReset.into()),
+        Err(io::ErrorKind::Interrupted.into()),
         Ok((socket, SocketAddr::from(([192, 0, 2, 1], 1000)))),
     ].into_iter();
     let mut raw = String::new();
@@ -61,7 +63,7 @@ fn listener_continues_after_would_block_and_closes_after_fatal_accept_error() {
                 let mut body = vec![0; size];
                 reader.read_exact(&mut body).unwrap();
                 raw.push_str(std::str::from_utf8(&body).unwrap());
-                Err(io::ErrorKind::ConnectionAborted.into())
+                Err(io::ErrorKind::InvalidInput.into())
             })
         },
         &rt,

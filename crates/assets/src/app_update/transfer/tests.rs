@@ -300,7 +300,7 @@ fn repository_redirect_never_replaces_verified_installer() {
         dir,
         &AtomicBool::new(false),
         |_, _| panic!("重定向正文不能作为安装包消费"),
-        &system_proxy::SystemProxy::default(),
+        &|| system_proxy::SystemProxy::default(),
         &mut |download, settings, _, ensure_running| {
             ensure_running()?;
             let config = download.config(settings()).map_err(|error| error.to_string())?;
@@ -330,3 +330,90 @@ fn repository_redirect_never_replaces_verified_installer() {
 }
 
 
+
+#[test]
+fn install_wait_marker_yields_and_body_budget_scales_with_size() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(super::super::INSTALL_WAIT), b"").unwrap();
+    let fetches = Cell::new(0);
+    let error = check_with(
+        dir.path(),
+        &AtomicBool::new(false),
+        |_, _| {},
+        APP_VERSION,
+        |_, _| {
+            fetches.set(fetches.get() + 1);
+            Ok(Cursor::new(Vec::new()))
+        },
+    )
+    .expect_err("安装请求应让更新检查退出");
+    assert_eq!(error, super::super::INSTALL_YIELD);
+    assert_eq!(fetches.get(), 0);
+    assert!(body_budget(1024) >= Duration::from_mins(30));
+    assert!(body_budget(1024 * 1024 * 1024) > Duration::from_mins(30));
+}
+
+#[cfg(windows)]
+#[test]
+fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
+    use ureq::Body;
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+    type ProxyFn = dyn FnMut() -> system_proxy::SystemProxy;
+    type Download<'a> = jchtools_foundation::download_http::Download<'a>;
+    type Settings = jchtools_foundation::download_http::Settings;
+    fn run(
+        dir: &Path,
+        payload: &'static [u8],
+        newer: &'static str,
+        direct_ok: bool,
+    ) -> (Result<Option<String>, String>, Vec<bool>) {
+        let mut routes = Vec::new();
+        let proxy: &mut ProxyFn = &mut || {
+            system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None)
+        };
+        let mut send = |download: &mut Download<'_>,
+                        _settings: &dyn Fn() -> Settings,
+                        _request_id: &str,
+                        ensure_running: &dyn Fn() -> Result<(), String>|
+         -> Result<ureq::http::Response<Body>, String> {
+            ensure_running()?;
+            let via_proxy = download.endpoint().is_some();
+            routes.push(via_proxy);
+            let body = if download.url().ends_with(".json") {
+                Body::builder().data(index(newer, payload).to_string())
+            } else if via_proxy || !direct_ok {
+                Body::builder().reader(Broken)
+            } else {
+                Body::builder().data(payload.to_vec())
+            };
+            Ok(ureq::http::Response::builder().status(200).body(body).unwrap())
+        };
+        let result = check_repository(
+            dir,
+            &AtomicBool::new(false),
+            |_, _| {},
+            proxy,
+            &mut send,
+        );
+        (result, routes)
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let newer = "201.0.0";
+    let (result, routes) = run(dir, PAYLOAD, newer, true);
+    assert_eq!(result.unwrap().as_deref(), Some(newer));
+    assert_eq!(routes, [true, true, false, false], "代理正文失败后应直连重跑一次");
+    assert_eq!(ready(dir).unwrap().as_deref(), Some(newer));
+
+    let clean = tempfile::tempdir().unwrap();
+    let (result, routes) = run(clean.path(), PAYLOAD, newer, false);
+    let error = result.unwrap_err();
+    assert!(error.contains("读取安装包失败"), "{error}");
+    assert!(error.contains("直连重试失败"), "{error}");
+    assert_eq!(routes, [true, true, false, false]);
+}

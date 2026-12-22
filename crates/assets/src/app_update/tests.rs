@@ -817,3 +817,14 @@ fn reclaim_ignores_missing_update_directory_without_creating_it() -> Result<(), 
 }
 
 
+
+#[test]
+fn yield_to_install_leaves_update_idle_instead_of_failed() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    let cancel = AtomicBool::new(false);
+    let status = run_with(dir, &cancel, |_| false, |_| Err(INSTALL_YIELD.into()))?;
+    assert_eq!(status, Status::Idle);
+    assert_eq!(shared_status(dir), Status::Idle);
+    Ok(())
+}

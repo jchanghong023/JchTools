@@ -24,10 +24,15 @@ pub(super) fn verify_registration(system: &impl MaintenanceSystem, root: &Path, 
         Some(registered) => canonical_dir(&registered)? == running
             && (root == running || (running.parent() == Some(root) && super::numbered_directory(running))),
         None => {
-            // 旧安装可能只有原生卸载登记，也可能只剩一对同目录的产品映像。
+            // 旧安装可能只有原生卸载登记，也可能只剩一对同目录的产品映像；
+            // 实际程序目录还可能是原安装根下经核实的编号目录。
             let plain = |name: &str| fs::symlink_metadata(running.join(name))
                 .is_ok_and(|meta| meta.is_file() && !super::reparse(&meta));
-            root == running && (matches_root()? || (plain(super::DESKTOP_EXE) && (plain(LEGACY) || plain(BACKGROUND_EXE))))
+            let layout = root == running
+                || (running.parent() == Some(root) && super::numbered_directory(running));
+            layout
+                && (matches_root()?
+                    || (plain(super::DESKTOP_EXE) && (plain(LEGACY) || plain(BACKGROUND_EXE))))
         }
     };
     if !registered { return Err("无法确认待停止后台属于当前用户已登记的安装".into()); }

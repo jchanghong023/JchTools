@@ -455,10 +455,8 @@ fn install_finished(
         }
         slot.installing = false;
         slot.window.set_installing(false);
-        if let Err(error) = &result {
-            slot.window
-                .set_error_message(format!("无法启动安装程序：{error}，请重试").into());
-        }
+        // P-17：安装入口只允许磁盘空间不足一种错误；未启动时保留入口，不另设错误提示。
+        slot.window.set_error_message("".into());
         true
     });
     if !matched {
@@ -893,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn install_failure_keeps_prompt_and_restores_button_for_retry() {
+    fn install_failure_keeps_prompt_and_restores_button_without_new_error_ui() {
         let _ui = UiGuard::new();
         let runtime = FakeRuntime::new();
         show_with(runtime.clone(), "7.0.0".into());
@@ -904,8 +902,7 @@ mod tests {
         assert_eq!(runtime.state.installs.lock().unwrap()[0], "7.0.0");
         let kept = current_window().unwrap();
         assert!(!kept.get_installing());
-        assert!(kept.get_error_message().contains("安装器仍在运行"));
-        assert!(kept.get_error_message().contains("重试"));
+        assert!(kept.get_error_message().is_empty());
         runtime.push_install(Ok(()));
         kept.invoke_install_requested();
         assert!(kept.get_installing());
@@ -966,7 +963,7 @@ mod tests {
         *runtime.state.spawn_error.lock().unwrap() = Some("线程不足".into());
         let (_, events) = test_events::capture(|| window.invoke_install_requested());
         assert!(!window.get_installing());
-        assert!(window.get_error_message().contains("线程不足"));
+        assert!(window.get_error_message().is_empty());
         assert!(events.iter().any(|event| {
             event.field("event") == Some("update_prompt_failed")
                 && event.field("stage") == Some("spawn_install_worker")

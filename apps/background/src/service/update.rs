@@ -18,7 +18,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 const CATCH_UP: Duration = Duration::from_mins(5);
 /// 时钟回拨或异常远期记录时避免单次等待溢出 Instant；到期后重新按当前时间判定。
 const MAX_WAIT: Duration = Duration::from_hours(24);
+const SCHEDULE_CORRUPT: &str = "更新调度状态损坏";
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum ClockEvent {
     Suspended,
     Resumed(Instant),
@@ -309,7 +311,19 @@ fn dispatch_schedule(
         let plan = if deferred {
             Plan::Check
         } else {
-            claim(&mut wake)?
+            match claim(&mut wake) {
+                Ok(plan) => plan,
+                Err(error) if error == SCHEDULE_CORRUPT => return Err(error),
+                Err(error) => {
+                    tracing::warn!(event = "update_schedule_claim_failed", %error,
+                        retry_ms = 60_000, "自动更新调度状态暂时不可用，稍后重试");
+                    match wait_schedule_retry(events, Duration::from_secs(60)) {
+                        RetryWait::Event(event) => { wake.handle(event); continue; }
+                        RetryWait::Timeout => continue,
+                        RetryWait::Closed => return Ok(()),
+                    }
+                }
+            }
         };
         match plan {
             Plan::Check => match launch() {
@@ -334,6 +348,21 @@ fn dispatch_schedule(
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             },
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RetryWait {
+    Event(ClockEvent),
+    Timeout,
+    Closed,
+}
+
+fn wait_schedule_retry(events: &mpsc::Receiver<ClockEvent>, retry: Duration) -> RetryWait {
+    match events.recv_timeout(retry) {
+        Ok(event) => RetryWait::Event(event),
+        Err(mpsc::RecvTimeoutError::Timeout) => RetryWait::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => RetryWait::Closed,
     }
 }
 
@@ -425,7 +454,8 @@ fn safe_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
 fn load(path: &Path) -> io::Result<Schedule> {
     match safe_file(OpenOptions::new().read(true), path) {
         Ok(file) => {
-            let stored: Stored = serde_json::from_reader(file)?;
+            let stored: Stored = serde_json::from_reader(file)
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, SCHEDULE_CORRUPT))?;
             Ok(match stored {
                 Stored::Current(schedule) => schedule,
                 // 旧记录只有日期，保留原文件不改写；首次按无精确发起时间处理。
@@ -548,6 +578,36 @@ mod tests {
             Plan::Check
         );
         Ok(())
+    }
+
+    #[test]
+    fn transient_schedule_error_waits_instead_of_stopping_scheduler() -> io::Result<()> {
+        let (send, receive) = mpsc::channel();
+        let started = Instant::now();
+        dispatch_schedule(
+            &receive,
+            started,
+            |_| {
+                let wake = send.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = wake.send(ClockEvent::Stop);
+                });
+                Err("schedule lock busy".into())
+            },
+            || panic!("瞬态状态错误后不能立即开始检查"),
+        ).map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_retry_wait_distinguishes_timeout_event_and_close() {
+        let (send, receive) = mpsc::channel();
+        assert_eq!(wait_schedule_retry(&receive, Duration::from_millis(1)), RetryWait::Timeout);
+        send.send(ClockEvent::IntakeResumed).unwrap();
+        assert_eq!(wait_schedule_retry(&receive, Duration::from_secs(1)), RetryWait::Event(ClockEvent::IntakeResumed));
+        drop(send);
+        assert_eq!(wait_schedule_retry(&receive, Duration::from_secs(1)), RetryWait::Closed);
     }
 
     #[test]

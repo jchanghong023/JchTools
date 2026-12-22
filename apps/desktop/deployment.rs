@@ -16,6 +16,7 @@ const STAGE_PREFIX: &str = "JchTools-update-";
 const LEGACY_PREFIX: &str = "秒启工具箱-update-";
 const BACKUP_PREFIX: &str = "JchTools-deployment-";
 const PENDING: &str = "unfinished";
+const CLEANUP: &str = "cleanup";
 const DISK_FULL: u8 = 112;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,7 @@ pub(super) fn deploy(mut args: impl Iterator<Item = OsString>) -> u8 {
             return 0;
         }
     };
+    cleanup_committed(&root);
     match prepare(Path::new(&stage), &root, &result) {
         Ok(plan) => match plan.install(Path::new(&active), mode, &result) {
             Ok(()) => 0,
@@ -62,6 +64,51 @@ pub(super) fn deploy(mut args: impl Iterator<Item = OsString>) -> u8 {
             tracing::warn!(stage = %Path::new(&stage).display(), %error, "未能核实暂存目录");
             report(&result, b"invalid_manifest");
             0
+        }
+    }
+}
+
+fn cleanup_committed(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        if numbered(&entry.file_name(), BACKUP_PREFIX).is_none() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lock) = lock_directory(&path) else { continue };
+        let pending = existing(&path.join(PENDING)).ok().flatten().is_some();
+        let marker = path.join(CLEANUP);
+        let marked = existing(&marker)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| plain(&meta) && meta.is_file());
+        if pending || !marked {
+            continue;
+        }
+        let mut retained = false;
+        let Ok(items) = fs::read_dir(&path) else { continue };
+        {
+            for item in items.flatten() {
+                let name = item.file_name();
+                if name == OsStr::new(CLEANUP) {
+                    continue;
+                }
+                let indexed = name
+                    .to_str()
+                    .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()));
+                let file = item.path();
+                let ok = indexed
+                    && existing(&file).ok().flatten().is_some_and(|meta| plain(&meta) && meta.is_file())
+                    && native::remove_file(&file).is_ok();
+                if !ok {
+                    tracing::warn!(path = %file.display(), "未能清理已提交部署的旧文件备份");
+                    retained = true;
+                }
+            }
+        }
+        if !retained && fs::remove_file(&marker).is_ok() {
+            drop(lock);
+            let _ = fs::remove_dir(&path);
         }
     }
 }
@@ -403,6 +450,7 @@ impl Swap {
 
     fn finish(self, commit: bool) {
         let mut restored = true;
+        let mut cleanup_pending = false;
         for change in self.files.into_iter().rev() {
             if !commit && change.installed {
                 if let Err(error) = native::remove_file(&change.target) {
@@ -415,7 +463,11 @@ impl Swap {
                 let outcome = if commit { native::remove_file(&saved) } else { native::move_file(&saved, &change.target) };
                 if let Err(error) = outcome {
                     tracing::warn!(path = %saved.display(), %error, "未能处理原文件备份，保留备份");
-                    restored &= commit;
+                    if commit {
+                        cleanup_pending = true;
+                    } else {
+                        restored = false;
+                    }
                 }
             }
         }
@@ -425,10 +477,17 @@ impl Swap {
                 let _ = fs::remove_dir(path);
             }
         }
+        if restored && commit && cleanup_pending {
+            // 旧程序仍被前台占用时删除备份失败；保留可重试的清理标记，不阻断新版生效。
+            let _ = new_result(&self.journal.join(CLEANUP)).and_then(|file| file.sync_all());
+            let _ = fs::remove_file(self.journal.join(PENDING));
+            drop(self.journal_lock);
+            return;
+        }
         if restored {
             let _ = fs::remove_file(self.journal.join(PENDING));
             drop(self.journal_lock);
-            let _ = fs::remove_dir(self.journal);
+            let _ = fs::remove_dir(&self.journal);
         }
     }
 }

@@ -237,6 +237,7 @@ INT_PTR CALLBACK wizardProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             closeWizard(window, *wizard, Outcome::diskFull);
             break;
         case Outcome::completed:
+            if (wizard->result.canLaunch) launchBackground(wizard->options, wizard->result.executable);
             wizard->page = Page::finished;
             renderPage(window, *wizard);
             break;
@@ -317,7 +318,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         }
         int status = 0;
         if (options.silent) {
-            status = runWorker(instance, options).outcome == Outcome::diskFull ? 112 : 0;
+            const auto result = runWorker(instance, options);
+            if (result.outcome == Outcome::completed && result.canLaunch)
+                launchBackground(options, result.executable);
+            status = result.outcome == Outcome::diskFull ? 112 : 0;
         } else {
             const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             INITCOMMONCONTROLSEX common{sizeof common, ICC_PROGRESS_CLASS};
