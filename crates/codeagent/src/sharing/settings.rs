@@ -39,7 +39,7 @@ fn target_if_local(
     owns_address(host).then_some((host, port))
 }
 
-/// 由统一后台在正常前台激活后调用；非中心机器不启动凭据维护。
+/// 由统一后台在正常前台激活后调用；非中心机器跳过中心监听，凭据维护独立启动。
 pub fn start_center_if_local() {
     use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
     let center = is_center();

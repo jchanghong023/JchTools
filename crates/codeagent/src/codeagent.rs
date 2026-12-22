@@ -1,4 +1,4 @@
-//! CA-02～CA-08：独立本地凭据维护；SQLite 仅保存设置和去敏状态。
+//! CA-02～CA-08：统一凭据维护；SQLite 仅保存去敏状态。
 use crate::service_exit::{Intake, Task};
 use jchtools_foundation::app_exit;
 use std::fs::{File, OpenOptions};
@@ -21,14 +21,14 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const VALUE_NAME: &str = "JCH_CODEAGENT3_X_AUTH_TOKEN";
-const DEFAULT_INTERVAL: u64 = 60;
+const PERIOD: Duration = Duration::from_secs(30 * 60);
 const SERVICE_LOCK: &str = "codeagent-service.lock";
 const CONTROL_LOCK: &str = "codeagent-service-control.lock";
 const SYNC_QUEUED: u8 = 0;
 const SYNC_ACCEPTED: u8 = 1;
 // 2 是旧版不包含结果的回执，不能当作同步成功。
 const SYNC_RESULTS_START: u8 = 3;
-const SYNC_RESULTS: [CheckResult; 7] = [
+const SYNC_RESULTS: [CheckResult; 8] = [
     CheckResult::Updated,
     CheckResult::Unchanged,
     CheckResult::ReadFailed,
@@ -36,10 +36,11 @@ const SYNC_RESULTS: [CheckResult; 7] = [
     CheckResult::DecryptFailed,
     CheckResult::InvalidUtf8,
     CheckResult::RegistryFailed,
+    CheckResult::TestFailed,
 ];
 type Result<T, E = String> = std::result::Result<T, E>;
 
-/// 仅这些静态分类可以进入数据库、GUI 与日志，绝不传递凭据解析器错误正文。
+/// 安全结果分类，详情不得传递凭据解析器错误正文。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum CheckResult {
     #[default]
@@ -51,10 +52,12 @@ pub enum CheckResult {
     DecryptFailed,
     InvalidUtf8,
     RegistryFailed,
+    TestFailed,
 }
 impl CheckResult {
     pub fn text(self) -> &'static str {
         match self {
+            Self::TestFailed => "业务测试失败，未同步凭证",
             Self::Waiting => "等待首次检查",
             Self::Updated => "已更新注册表 Token",
             Self::Unchanged => "Token 未变化，无需写入",
@@ -77,6 +80,8 @@ pub struct Status {
     pub interval_seconds: u64,
     pub last_check: Option<String>,
     pub result: CheckResult,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 fn db() -> Result<rusqlite::Connection> {
@@ -92,93 +97,6 @@ fn open_db(root: &Path) -> Result<rusqlite::Connection> {
 fn service_db(root: &Path) -> Result<rusqlite::Connection> {
     jchtools_foundation::xberg_settings::open_with_timeout(root, Duration::ZERO)
         .map_err(|_| "CodeAgent 配置数据库不可用".into())
-}
-
-pub fn load_interval() -> Result<u64> {
-    read_interval(&db()?)
-}
-
-fn read_schedule(connection: &rusqlite::Connection) -> Result<(u64, bool)> {
-    Ok((read_interval(connection)?, read_auto_sync(connection)?))
-}
-
-fn read_auto_sync(connection: &rusqlite::Connection) -> Result<bool> {
-    let value: Option<String> = connection
-        .query_row(
-            "SELECT value FROM app_settings WHERE key='codeagent_auto_sync'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| "读取 CodeAgent 自动同步开关失败")?;
-    match value.as_deref() {
-        None | Some("1") => Ok(true),
-        Some("0") => Ok(false),
-        Some(_) => Err("CodeAgent 自动同步开关无效".into()),
-    }
-}
-
-pub fn save_auto_sync(enabled: bool) -> Result<()> {
-    let span = jchtools_foundation::logging::operation_span("codeagent", "save_auto_sync");
-    let _entered = span.enter();
-    tracing::info!(event = "codeagent_auto_sync_save_requested", enabled, "请求保存自动同步设置");
-    let result = db().and_then(|db| save_auto_sync_to(&db, enabled));
-    match &result {
-        Ok(()) => tracing::info!(event = "codeagent_auto_sync_saved", enabled, "已保存自动同步设置"),
-        Err(error) => tracing::warn!(event = "codeagent_auto_sync_save_failed", enabled, %error, "未能保存自动同步设置"),
-    }
-    result
-}
-
-fn save_auto_sync_to(connection: &rusqlite::Connection, enabled: bool) -> Result<()> {
-    connection.execute(
-        "INSERT INTO app_settings(key,value) VALUES('codeagent_auto_sync',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [if enabled { "1" } else { "0" }],
-    ).map_err(|_| "保存 CodeAgent 自动同步开关失败")?;
-    Ok(())
-}
-
-fn read_interval(connection: &rusqlite::Connection) -> Result<u64> {
-    let value: Option<String> = connection
-        .query_row(
-            "SELECT value FROM app_settings WHERE key='codeagent_interval_seconds'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| "读取 CodeAgent 检查间隔失败")?;
-    value.map_or(Ok(DEFAULT_INTERVAL), |value| parse_interval(&value))
-}
-
-pub fn parse_interval(value: &str) -> Result<u64> {
-    let value = value.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("检查间隔必须为正整数秒".into());
-    }
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|seconds| *seconds > 0)
-        .ok_or_else(|| "检查间隔必须为有效的正整数秒".into())
-}
-
-pub fn save_interval(value: &str) -> Result<()> {
-    let seconds = parse_interval(value)?;
-    save_interval_to(&db()?, seconds)
-}
-
-fn save_interval_to(connection: &rusqlite::Connection, seconds: u64) -> Result<()> {
-    connection.execute(
-        "INSERT INTO app_settings(key,value) VALUES('codeagent_interval_seconds',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [seconds.to_string()],
-    ).map_err(|_| "保存 CodeAgent 检查间隔失败")?;
-    tracing::info!(
-        component = "codeagent",
-        event = "codeagent_interval_saved",
-        seconds,
-        "检查间隔已保存"
-    );
-    Ok(())
 }
 
 fn open_lock_file(root: &Path, name: &str) -> Result<File> {
@@ -388,35 +306,7 @@ fn wait_for_lock_release(
 }
 
 pub fn status() -> Result<Status> {
-    status_from(&db()?, is_running)
-}
-
-fn status_from(
-    connection: &rusqlite::Connection,
-    running: impl FnOnce() -> Result<bool>,
-) -> Result<Status> {
-    let mut state = read_status(connection, running)?;
-    if state.interval_seconds == 0 {
-        state.interval_seconds = read_interval(connection)?;
-    }
-    Ok(state)
-}
-
-/// 同一连接读取后台有效状态、已保存间隔和开关；有效间隔非零时不覆盖它。
-pub fn status_with_settings() -> Result<(Status, u64, bool)> {
-    status_with_settings_from(&db()?, is_running)
-}
-
-fn status_with_settings_from(
-    connection: &rusqlite::Connection,
-    running: impl FnOnce() -> Result<bool>,
-) -> Result<(Status, u64, bool)> {
-    let mut state = read_status(connection, running)?;
-    let (saved, auto_sync) = read_schedule(connection)?;
-    if state.interval_seconds == 0 {
-        state.interval_seconds = saved;
-    }
-    Ok((state, saved, auto_sync))
+    read_status(&db()?, is_running)
 }
 
 fn read_status(
@@ -424,6 +314,7 @@ fn read_status(
     running: impl FnOnce() -> Result<bool>,
 ) -> Result<Status> {
     let mut state = read_record(connection)?;
+    state.interval_seconds = PERIOD.as_secs();
     state.running = running()?;
     if !state.running {
         state.pid = None;
@@ -492,7 +383,7 @@ fn ensure_started_at(
         || {
             let deadline = Instant::now() + Duration::from_secs(5);
             wait_until_service_ready(
-                || status_from(&open_db(root)?, || running_at(root)),
+                || read_status(&open_db(root)?, || running_at(root)),
                 || Instant::now() < deadline,
                 pause,
             )
@@ -586,20 +477,22 @@ fn decode_base64(value: &str) -> std::result::Result<Vec<u8>, CheckResult> {
 
 /// CA-02：只使用 CurrentUser、NULL 熵及禁止交互的 DPAPI，错误不含密文或明文。
 pub fn decrypt_token(ciphertext: &[u8]) -> std::result::Result<String, CheckResult> {
-    decrypt_token_with(ciphertext, dpapi_unprotect)
+    decrypt_token_with(ciphertext, dpapi_unprotect).map_err(|error| error.result)
 }
 
 fn decrypt_token_with(
     ciphertext: &[u8],
-    unprotect: impl Fn(&[u8]) -> std::result::Result<Vec<u8>, CheckResult>,
-) -> std::result::Result<String, CheckResult> {
-    let bytes = unprotect(ciphertext)?;
-    String::from_utf8(bytes).map_err(|_| CheckResult::InvalidUtf8)
+    unprotect: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+) -> Result<String, Failure> {
+    let bytes = unprotect(ciphertext).map_err(|error| {
+        Failure::sync(CheckResult::DecryptFailed, format_args!("当前用户 DPAPI 解密失败：{error}"))
+    })?;
+    String::from_utf8(bytes).map_err(|_| Failure::sync(CheckResult::InvalidUtf8, "解密结果不是有效 UTF-8"))
 }
 
-fn dpapi_unprotect(ciphertext: &[u8]) -> std::result::Result<Vec<u8>, CheckResult> {
+fn dpapi_unprotect(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(ciphertext.len()).map_err(|_| CheckResult::DecryptFailed)?,
+        cbData: u32::try_from(ciphertext.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
         pbData: ciphertext.as_ptr().cast_mut(),
     };
     let mut output = CRYPT_INTEGER_BLOB {
@@ -619,10 +512,10 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> std::result::Result<Vec<u8>, CheckResul
         )
     } == 0
     {
-        return Err(CheckResult::DecryptFailed);
+        return Err(io::Error::last_os_error());
     }
     if output.pbData.is_null() {
-        return Err(CheckResult::DecryptFailed);
+        return Err(io::ErrorKind::InvalidData.into());
     }
     // SAFETY: DPAPI 输出是 cbData 字节的有效分配；复制后清除本机明文缓冲区并只释放一次。
     let bytes = unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
@@ -648,17 +541,17 @@ pub(crate) fn fake_protect(plaintext: &[u8]) -> Vec<u8> {
 
 /// 测试替身的“解保护”：缺少标记即解密失败，与真实 DPAPI 的失败分类一致。
 #[cfg(test)]
-pub(crate) fn fake_unprotect(ciphertext: &[u8]) -> std::result::Result<Vec<u8>, CheckResult> {
+fn fake_unprotect(ciphertext: &[u8]) -> io::Result<Vec<u8>> {
     ciphertext
         .strip_prefix(FAKE_PROTECT_PREFIX)
         .map(<[u8]>::to_vec)
-        .ok_or(CheckResult::DecryptFailed)
+        .ok_or_else(|| io::Error::from_raw_os_error(13))
 }
 
 /// 测试替身的完整解密：与生产共用 UTF-8 分类逻辑。
 #[cfg(test)]
 pub(crate) fn fake_decrypt_token(ciphertext: &[u8]) -> std::result::Result<String, CheckResult> {
-    decrypt_token_with(ciphertext, fake_unprotect)
+    decrypt_token_with(ciphertext, fake_unprotect).map_err(|failure| failure.result)
 }
 
 struct RegistryKey(HKEY);
@@ -737,7 +630,25 @@ impl RegistryValue for WinRegistryValue {
     }
 }
 
-fn update_registry(subkey: &str, token: &str) -> Result<CheckResult, CheckResult> {
+#[derive(Debug, PartialEq, Eq)]
+struct Failure {
+    result: CheckResult,
+    detail: String,
+}
+
+type Outcome = Result<CheckResult, Failure>;
+
+impl Failure {
+    fn sync(result: CheckResult, reason: impl std::fmt::Display) -> Self {
+        Self { result, detail: format!("业务测试成功，凭证同步失败：{reason}") }
+    }
+
+    fn registry(stage: &str, code: u32) -> Self {
+        Self::sync(CheckResult::RegistryFailed, format_args!("{stage} HKCU\\Environment\\{VALUE_NAME} 失败（Windows 错误码 {code}）"))
+    }
+}
+
+fn update_registry(subkey: &str, token: &str) -> Outcome {
     update_registry_with(subkey, token, WinRegistryValue::open)
 }
 
@@ -745,7 +656,7 @@ fn update_registry_with<V: RegistryValue>(
     subkey: &str,
     token: &str,
     open: impl FnOnce(&str) -> Result<V, u32>,
-) -> Result<CheckResult, CheckResult> {
+) -> Outcome {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     tracing::debug!(event = "codeagent_registry_update_requested", %operation_id, key = %subkey, value_name = VALUE_NAME, "请求更新注册表凭据");
     let span = jchtools_foundation::logging::operation_span_with_id(
@@ -757,7 +668,7 @@ fn update_registry_with<V: RegistryValue>(
     let started = Instant::now();
     let result = (|| {
         if token.is_empty() || token.contains('\0') {
-            return Err(CheckResult::RegistryFailed);
+            return Err(Failure::sync(CheckResult::RegistryFailed, "解密后的凭证为空或含有空字符，未写入注册表"));
         }
         let value = wide(token);
         let key = open(subkey);
@@ -771,7 +682,7 @@ fn update_registry_with<V: RegistryValue>(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "注册表操作完成"
         );
-        let key = key.map_err(|_| CheckResult::RegistryFailed)?;
+        let key = key.map_err(|code| Failure::registry("打开", code))?;
         let mut kind = 0;
         let mut size = 0;
         let queried = key.query(&mut kind, &mut size, None);
@@ -786,7 +697,7 @@ fn update_registry_with<V: RegistryValue>(
             "注册表操作完成"
         );
         if queried != ERROR_SUCCESS && queried != ERROR_FILE_NOT_FOUND {
-            return Err(CheckResult::RegistryFailed);
+            return Err(Failure::registry("查询长度", queried));
         }
         if queried == ERROR_SUCCESS && kind == REG_SZ && size as usize == value.len() * 2 {
             let mut current = vec![0u16; value.len()];
@@ -802,13 +713,13 @@ fn update_registry_with<V: RegistryValue>(
                 "注册表操作完成"
             );
             if code != ERROR_SUCCESS {
-                return Err(CheckResult::RegistryFailed);
+                return Err(Failure::registry("读取", code));
             }
             if kind == REG_SZ && current == value {
                 return Ok(CheckResult::Unchanged);
             }
         }
-        let size = u32::try_from(value.len() * 2).map_err(|_| CheckResult::RegistryFailed)?;
+        let size = u32::try_from(value.len() * 2).map_err(|_| Failure::sync(CheckResult::RegistryFailed, "凭证长度超出注册表限制"))?;
         let code = key.set(&value, size);
         tracing::debug!(
             event = "codeagent_registry_stage",
@@ -821,7 +732,7 @@ fn update_registry_with<V: RegistryValue>(
             "注册表操作完成"
         );
         if code != ERROR_SUCCESS {
-            return Err(CheckResult::RegistryFailed);
+            return Err(Failure::registry("写入", code));
         }
         Ok(CheckResult::Updated)
     })();
@@ -836,28 +747,29 @@ fn update_registry_with<V: RegistryValue>(
     result
 }
 
-/// CA-03 / CA-07：全部读取与解密完成后才可能写注册表；失败不触碰已有值。
-pub fn check_once() -> CheckResult {
-    synchronize(
-        |source| std::fs::read(source),
-        decrypt_token,
-        locations(),
-        update_registry,
-    )
+// CA-04：只有固定命令成功后才允许读取文件和更新注册表。
+fn refresh_credentials(
+    test: impl FnOnce() -> Result<()>,
+    sync: impl FnOnce() -> Outcome,
+) -> Outcome {
+    let span = jchtools_foundation::logging::operation_span("codeagent", "refresh");
+    let _entered = span.enter();
+    tracing::info!(event = "codeagent_refresh_started", "开始 CodeAgent 业务测试");
+    let outcome = test().map_err(|reason| Failure {
+        result: CheckResult::TestFailed,
+        detail: format!("业务测试失败：codeagent -p hello：{reason}；未同步凭证"),
+    }).and_then(|()| sync());
+    match &outcome {
+        Err(failure) => tracing::warn!(event = "codeagent_refresh_failed", ?failure, "凭据刷新失败"),
+        Ok(result) => tracing::info!(event = "codeagent_refresh_completed", ?result, "凭据刷新完成"),
+    }
+    outcome
 }
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn sync_now() -> bool {
-    sync_and_confirm(check_once, read_token)
-}
-
-fn sync_and_confirm(check: impl FnOnce() -> CheckResult, read: impl FnOnce() -> Result<String>) -> bool {
-    !check().failed() && read().is_ok()
-}
-
-/// 由 GUI 工作线程请求一次本地检查，并等待后台发布检查结果。
+/// 由 GUI 工作线程请求一次测试和同步，并等待后台发布检查结果。
 pub fn sync_local_now(start_host: impl FnOnce() -> Result<()>) -> Result<()> {
     sync_local_now_with(
         app_exit::paused(),
@@ -897,7 +809,7 @@ fn sync_local_now_with(
         tracing::info!(event = "codeagent_manual_sync_requested", peer_pid = pid, path = %path.display(), "已提交本地凭据检查请求");
         (pid, path, request)
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(75);
     let result = wait_for_sync(
         request,
         || Ok(running_at(&root)? && read_service_pid(&root)? == pid),
@@ -981,7 +893,15 @@ fn wait_for_sync(
                 let result = receipt.checked_sub(SYNC_RESULTS_START)
                     .and_then(|index| SYNC_RESULTS.get(usize::from(index)))
                     .ok_or("CodeAgent 同步回执无有效结果，未确认凭据同步")?;
-                return if result.failed() { Err(result.text().into()) } else { Ok(()) };
+                if !result.failed() {
+                    return Ok(());
+                }
+                let mut detail = String::new();
+                let mut payload = &request;
+                use std::io::{Seek, SeekFrom};
+                payload.seek(SeekFrom::Start(1)).and_then(|_| payload.read_to_string(&mut detail))
+                    .map_err(|_| "无法读取本次凭证刷新错误详情")?;
+                return Err(if detail.is_empty() { result.text().into() } else { detail });
             }
         }
         match running() {
@@ -993,6 +913,7 @@ fn wait_for_sync(
     Err("等待 CodeAgent 凭据同步结果超时，结果未确认".into())
 }
 
+#[cfg(not(test))]
 pub(crate) fn read_token() -> Result<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     let (_, registry) = locations()?;
@@ -1040,49 +961,31 @@ fn read_registry_token(
 
 fn synchronize(
     read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
-    decrypt: impl Fn(&[u8]) -> Result<String, CheckResult>,
+    unprotect: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
     locations: Result<(PathBuf, String)>,
-    update: impl FnOnce(&str, &str) -> Result<CheckResult, CheckResult>,
-) -> CheckResult {
-    // CS-06：周期与按需使用同一把锁，从读取文件前一直持有到注册表写入完成。
-    static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = SYNC
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let span = jchtools_foundation::logging::operation_span("codeagent", "check");
-    let _entered = span.enter();
-    tracing::info!(event = "codeagent_check_started", "CodeAgent 检查开始");
-    let result = (|| {
-        let (source, registry) = locations.map_err(|_| CheckResult::ReadFailed)?;
-        let started = Instant::now();
-        tracing::debug!(event = "codeagent_source_read_requested", path = %source.display(), "读取凭据来源文件");
-        let bytes = read(&source).map_err(|error| {
-            tracing::warn!(event = "codeagent_source_read_failed", path = %source.display(), error_kind = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = started.elapsed().as_millis() as u64, "读取凭据来源文件失败");
-            CheckResult::ReadFailed
-        })?;
-        tracing::debug!(event = "codeagent_source_read_completed", path = %source.display(), bytes = bytes.len(), elapsed_ms = started.elapsed().as_millis() as u64, "凭据来源文件读取完成");
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| CheckResult::DecodeFailed)?;
-        let encoded = value
-            .get("idaasOAuth")
-            .and_then(|oauth| oauth.get("xAuthToken"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or(CheckResult::DecodeFailed)?;
-        let decrypt_started = Instant::now();
-        tracing::debug!(event = "codeagent_decrypt_requested", path = %source.display(), "开始解码和解密凭据");
-        let token = decode_base64(encoded).and_then(|bytes| decrypt(&bytes)).inspect_err(|result| {
-            tracing::warn!(event = "codeagent_decrypt_failed", path = %source.display(), ?result, elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解码或解密失败");
-        })?;
-        tracing::debug!(event = "codeagent_decrypt_completed", path = %source.display(), elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解密完成");
-        update(&registry, &token)
-    })()
-    .unwrap_or_else(|result| result);
-    if result.failed() {
-        tracing::warn!(event = "codeagent_check_failed", result = ?result, "CodeAgent 检查失败，保留已有 Token");
-    } else {
-        tracing::info!(event = "codeagent_check_completed", result = ?result, "CodeAgent 检查完成");
-    }
-    result
+update: impl FnOnce(&str, &str) -> Outcome,
+) -> Outcome {
+    let (source, registry) = locations.map_err(|reason| Failure::sync(CheckResult::ReadFailed, reason))?;
+    let started = Instant::now();
+    tracing::debug!(event = "codeagent_source_read_requested", path = %source.display(), "读取凭据来源文件");
+    let bytes = read(&source).map_err(|error| {
+        tracing::warn!(event = "codeagent_source_read_failed", path = %source.display(), error_kind = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = started.elapsed().as_millis() as u64, "读取凭据来源文件失败");
+        let reason = error.raw_os_error().map_or_else(|| error.kind().to_string(), |code| io::Error::from_raw_os_error(code).to_string());
+        Failure::sync(CheckResult::ReadFailed, format_args!("无法读取 {}：{reason}", source.display()))
+    })?;
+    tracing::debug!(event = "codeagent_source_read_completed", path = %source.display(), bytes = bytes.len(), elapsed_ms = started.elapsed().as_millis() as u64, "凭据来源文件读取完成");
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        Failure::sync(CheckResult::DecodeFailed, format_args!("凭据文件 JSON 无效（第 {} 行，第 {} 列）", error.line(), error.column()))
+    })?;
+    let encoded = value.get("idaasOAuth").and_then(|oauth| oauth.get("xAuthToken"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| Failure::sync(CheckResult::DecodeFailed, "凭据文件缺少 idaasOAuth.xAuthToken 字符串"))?;
+    let decrypt_started = Instant::now();
+    tracing::debug!(event = "codeagent_decrypt_requested", path = %source.display(), "开始解码和解密凭据");
+    let bytes = decode_base64(encoded).map_err(|result| Failure::sync(result, "xAuthToken 为空或 Base64 编码无效"))?;
+    let token = decrypt_token_with(&bytes, unprotect)?;
+    tracing::debug!(event = "codeagent_decrypt_completed", path = %source.display(), elapsed_ms = decrypt_started.elapsed().as_millis() as u64, "凭据解密完成");
+    update(&registry, &token)
 }
 
 fn prepare_service(root: &Path, pid: u32) -> Result<Option<(File, File)>> {
@@ -1133,9 +1036,12 @@ pub fn serve() -> Result<()> {
                 None
             }
         },
-        || {
-            let result = check_once();
-            (result, chrono::Local::now().to_rfc3339(), Instant::now())
+        |cancel| {
+            let result = refresh_credentials(
+                || jchtools_scheduled_tasks::refresh_codeagent(cancel),
+                || synchronize(|source| std::fs::read(source), dpapi_unprotect, locations(), update_registry),
+            );
+            (result, chrono::Local::now().to_rfc3339())
         },
         || std::thread::sleep(Duration::from_secs(1)),
     )
@@ -1147,7 +1053,7 @@ fn serve_at<'a, L, S>(
     process_lock: impl FnOnce() -> Option<&'a std::sync::OnceLock<File>>,
     listen: impl FnOnce(Intake) -> Result<L>,
     start_sharing: impl FnOnce(&Path, Intake) -> S,
-    mut check: impl FnMut() -> (CheckResult, String, Instant),
+    mut check: impl FnMut(&dyn Fn() -> bool) -> (Outcome, String),
     mut pause: impl FnMut(),
 ) -> Result<()> {
     use jchtools_foundation::background_runtime::Status as RuntimeStatus;
@@ -1191,11 +1097,11 @@ fn serve_at<'a, L, S>(
         service.tick(
             &intake,
             &sync_request,
-            service_db(root).and_then(|db| read_schedule(&db)),
-            &mut check,
+            Instant::now(),
+            |cancel| check(&|| cancel() || stop_request.exists()),
             publish_state,
         );
-        // 每秒读取设置及请求；未到期且没有手动请求时不读取凭据。
+        // 没有请求且未到期时不读取凭据或数据库。
         pause();
     };
 
@@ -1222,10 +1128,9 @@ fn publish_runtime(status: jchtools_foundation::background_runtime::Status, reas
 
 struct ServicePoll {
     state: Status,
-    auto_sync: bool,
-    publish_pending: bool,
-    last_check: Option<Instant>,
-    manual_result: Option<CheckResult>,
+publish_pending: bool,
+    next_due: Option<Instant>,
+    manual_result: Option<(CheckResult, Option<String>)>,
 }
 
 impl ServicePoll {
@@ -1234,22 +1139,13 @@ impl ServicePoll {
         pid: u32,
         publish: impl FnOnce(&Status) -> Result<()>,
     ) -> Self {
-        let (interval_seconds, auto_sync) = connection
-            .and_then(|db| read_schedule(db).ok())
-            .unwrap_or_else(|| {
-                tracing::warn!(
-                    component = "codeagent",
-                    event = "codeagent_schedule_read_failed",
-                    "读取初始 CodeAgent 同步设置失败，暂不执行周期检查"
-                );
-                (0, false)
-            });
         let state = Status {
             running: true,
             pid: Some(pid),
-            interval_seconds,
+            interval_seconds: PERIOD.as_secs(),
             ..connection.and_then(|db| read_record(db).ok()).unwrap_or_default()
         };
+
         let publish_pending = match publish(&state) {
             Ok(()) => false,
             Err(error) => {
@@ -1264,9 +1160,8 @@ impl ServicePoll {
         };
         Self {
             state,
-            auto_sync,
-            publish_pending,
-            last_check: None,
+publish_pending,
+            next_due: None,
             manual_result: None,
         }
     }
@@ -1275,62 +1170,53 @@ impl ServicePoll {
         &mut self,
         intake: &Intake,
         sync_request: &Path,
-        schedule: Result<(u64, bool)>,
-        check: impl FnOnce() -> (CheckResult, String, Instant),
+        now: Instant,
+        check: impl FnOnce(&dyn Fn() -> bool) -> (Outcome, String),
         publish: impl FnOnce(&Status) -> Result<()>,
     ) {
-        match schedule {
-            Ok((interval, enabled)) => {
-                self.publish_pending |= self.state.interval_seconds != interval;
-                self.state.interval_seconds = interval;
-                self.auto_sync = enabled;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    component = "codeagent",
-                    event = "codeagent_schedule_read_failed",
-                    %error,
-                    has_previous_schedule = self.state.interval_seconds != 0,
-                    "读取 CodeAgent 同步设置失败，保留现有周期检查安排"
-                );
-            }
-        }
+        use jchtools_foundation::background_runtime::Status as RuntimeStatus;
+        let due = self.next_due.is_none_or(|next| now >= next);
         let manual = pending_sync(sync_request).is_some_and(|(_, progress)| progress == SYNC_QUEUED);
-        let due = self.auto_sync
-            && self.last_check
-                .is_none_or(|last| last.elapsed().as_secs() >= self.state.interval_seconds);
-        if let Some(_work) = (manual || due)
+        if let Some(_work) = (manual || due || intake.refresh_requested())
             .then(|| intake.start(Task::Credential))
             .flatten()
         {
-            // 获准后重新打开并受理；若调用方已超时关闭，旧请求已经消失。
-            // 不跨检查或发布持有文件，避免旧请求因长时间操作占用请求槽。
-            let accepted = manual && matches!(
+            // 受理时重新打开，避免超时的旧请求占用请求槽。
+            let accept = || matches!(
                 pending_sync(sync_request),
                 Some((file, SYNC_QUEUED)) if mark_sync_progress(&file, SYNC_ACCEPTED)
             );
-            if due || accepted {
-                if accepted {
-                    tracing::info!(event = "codeagent_manual_sync_accepted", path = %sync_request.display(), "后台受理本地凭据检查");
+            let accepted = manual && accept();
+            let round = intake.refresh();
+            let cancelled = || intake.stopping()
+                || (!due && !accepted && std::sync::Arc::strong_count(&round) == 1);
+            if !cancelled() {
+                if due {
+                    // 按计划开始时间计时，不把命令耗时或手动刷新累加到周期。
+                    let next = self.next_due.unwrap_or(now) + PERIOD;
+                    self.next_due = Some(if next > now { next } else { now + PERIOD });
                 }
-                publish_runtime(jchtools_foundation::background_runtime::Status::Working, None);
-                let (result, timestamp, finished) = check();
-                if accepted {
-                    self.manual_result = Some(result);
+                publish_runtime(RuntimeStatus::Working, None);
+                let (outcome, timestamp) = check(&cancelled);
+                let _ = round.set(outcome.is_ok());
+                let (result, detail) = match outcome {
+                    Ok(result) => (result, None),
+                    Err(failure) => (failure.result, Some(failure.detail)),
+                };
+                // 周期或按需执行期间到达的手动请求也复用本轮结果。
+                if accepted || accept() {
+                    self.manual_result = Some((result, detail.clone()));
                 }
                 self.state.result = result;
+                self.state.detail = detail;
                 self.state.last_check = Some(timestamp);
-                self.last_check = Some(finished);
                 self.publish_pending = true;
             }
         }
-        use jchtools_foundation::background_runtime::Status as RuntimeStatus;
         let (runtime, reason) = if self.state.result.failed() {
             (RuntimeStatus::Failed, Some(self.state.result.text()))
-        } else if self.auto_sync {
-            (RuntimeStatus::Ready, None)
         } else {
-            (RuntimeStatus::Disabled, Some("已关闭自动同步，可按需手动同步"))
+            (RuntimeStatus::Ready, None)
         };
         publish_runtime(runtime, reason);
 
@@ -1348,23 +1234,28 @@ impl ServicePoll {
             }
         }
         if !self.publish_pending {
-            if let Some(result) = self.manual_result {
-                self.acknowledge_manual(sync_request, result);
-            }
-        }
-    }
-
-    fn acknowledge_manual(&mut self, path: &Path, result: CheckResult) {
-        if let Some((file, SYNC_ACCEPTED)) = pending_sync(path) {
-            let receipt = SYNC_RESULTS.into_iter().zip(SYNC_RESULTS_START..)
-                .find_map(|(outcome, code)| (outcome == result).then_some(code));
-            if let Some(receipt) = receipt {
-                if mark_sync_progress(&file, receipt) {
-                    tracing::info!(event = "codeagent_manual_sync_acknowledged", path = %path.display(), ?result, "已回报本次本地凭据检查结果");
+            if let Some((result, detail)) = &self.manual_result {
+                if Self::acknowledge_manual(sync_request, *result, detail.as_deref()) {
                     self.manual_result = None;
                 }
             }
         }
+    }
+
+fn acknowledge_manual(path: &Path, result: CheckResult, detail: Option<&str>) -> bool {
+        let Some((file, SYNC_ACCEPTED)) = pending_sync(path) else {
+            return false;
+        };
+        // 详情先写完再提交结果字节，调用方不会读到其他轮次或半条错误。
+        if let Some(message) = detail {
+            if !matches!(file.seek_write(message.as_bytes(), 1), Ok(n) if n == message.len()) {
+                tracing::warn!(event = "codeagent_manual_detail_failed", "无法写入凭证刷新错误详情");
+                return false;
+            }
+        }
+        let receipt = SYNC_RESULTS.into_iter().zip(SYNC_RESULTS_START..)
+            .find_map(|(outcome, code)| (outcome == result).then_some(code));
+        receipt.is_some_and(|code| mark_sync_progress(&file, code))
     }
 
     fn finish(self, publish: impl FnOnce(&Status) -> Result<()>) {

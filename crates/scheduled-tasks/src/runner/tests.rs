@@ -26,11 +26,6 @@ fn fabricated_start(task: Task, run_id: i64) -> Start {
         task,
         run_id,
         started: storage::now(),
-        prepare_directory: false,
-        #[cfg(windows)]
-        merge_eligible: false,
-        #[cfg(windows)]
-        adopted: false,
     }
 }
 
@@ -197,8 +192,8 @@ fn command_builds_cmd_and_powershell_without_spawning() {
     let root = TestStateRoot::new();
     let work = root.path().join("work");
     let mut task = dummy_task(&work, "cmd.exe", "echo ok");
-    let command = command(&task, true).unwrap();
-    assert!(work.is_dir(), "prepare_directory 创建工作目录");
+    let command = command(&task);
+    assert!(!work.exists(), "普通任务不创建工作目录");
     assert!(command.get_program().to_string_lossy().ends_with("cmd.exe"));
     let args: Vec<String> = command
         .get_args()
@@ -209,15 +204,10 @@ fn command_builds_cmd_and_powershell_without_spawning() {
     assert!(args.contains(&"/C".to_string()));
     assert!(args.iter().any(|arg| arg.contains("echo ok")));
     assert_eq!(command.get_current_dir(), Some(work.as_path()));
-    let prepared: Vec<_> = command.get_envs().collect();
-    assert!(prepared.iter().any(|(key, value)| {
-        key.to_string_lossy() == "NoDefaultCurrentDirectoryInExePath"
-            && value.is_some_and(|value| value.to_string_lossy() == "1")
-    }));
 
     task.shell = "powershell.exe".into();
     task.command = "Write-Output ok".into();
-    let command = super::command(&task, false).unwrap();
+    let command = super::command(&task);
     let args: Vec<String> = command
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -229,63 +219,45 @@ fn command_builds_cmd_and_powershell_without_spawning() {
         .any(|arg| arg.contains("[Console]::OutputEncoding")));
     assert!(args.iter().any(|arg| arg.contains("Write-Output ok")));
 
-    // 用户环境变量原样带入；固定命令但有自定义环境时不走安全 PATH 查找。
     task.environment.insert("FOO".into(), "bar".into());
-    let command = super::command(&task, false).unwrap();
+    let command = super::command(&task);
     assert!(command.get_envs().any(|(key, value)| {
         key.to_string_lossy() == "FOO"
             && value.is_some_and(|value| value.to_string_lossy() == "bar")
     }));
 
     task.working_directory = String::new();
-    let command = super::command(&task, false).unwrap();
+    let command = super::command(&task);
     assert_eq!(command.get_current_dir(), None);
 }
 
+#[cfg(windows)]
 #[test]
-fn command_fixed_refresh_uses_system_cmd_only_for_safe_lookup() {
-    let root = TestStateRoot::new();
-    let mut task = dummy_task(root.path(), "cmd.exe", storage::REFRESH_COMMAND);
-    #[cfg(windows)]
-    {
-        let command = command(&task, true).unwrap();
-        assert_eq!(
-            std::path::Path::new(command.get_program()),
-            super::system_cmd().unwrap().as_path()
-        );
-        assert!(
-            command
-                .get_envs()
-                .any(|(key, _)| key.to_string_lossy() == "PATH"),
-            "安全查找带入仅绝对目录的 PATH"
-        );
-        task.environment.insert("X".into(), "1".into());
-        let command = super::command(&task, true).unwrap();
-        assert_eq!(
-            command.get_program(),
-            "cmd.exe",
-            "有自定义环境时不走安全查找"
-        );
-    }
-    #[cfg(not(windows))]
-    {
-        let command = command(&task, true).unwrap();
-        assert_eq!(command.get_program(), "cmd.exe");
-    }
-    let _ = &mut task;
-}
+fn fixed_refresh_uses_system_shell_and_excludes_the_current_directory_from_lookup() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    let search = std::env::join_paths([Path::new("."), root.path(), Path::new("bin")]).unwrap();
+    let refresh = refresh_command(&work, &search).unwrap();
+    assert_eq!(Path::new(refresh.get_program()), system_cmd().unwrap());
+    assert_eq!(refresh.get_current_dir(), Some(work.as_path()));
+    assert!(refresh.get_envs().any(|(key, value)| {
+        key == "NoDefaultCurrentDirectoryInExePath" && value == Some(std::ffi::OsStr::new("1"))
+    }));
+    let path = refresh
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(std::env::split_paths(path).collect::<Vec<_>>(), [root.path()]);
+    let empty = refresh_command(&work, std::ffi::OsStr::new("")).unwrap();
+    let path = empty.get_envs().find(|(key, _)| *key == "PATH").unwrap().1.unwrap();
+    assert_eq!(Path::new(path), system_cmd().unwrap().parent().unwrap());
 
-#[test]
-fn command_prepare_directory_failure_is_typed_error() {
-    let root = TestStateRoot::new();
-    let file = root.path().join("blocker");
-    std::fs::write(&file, b"x").unwrap();
-    let task = dummy_task(&file.join("child"), "cmd.exe", "echo ok");
-    match command(&task, true) {
-        Err(error) => assert_eq!(error, "directory"),
-        Ok(_) => panic!("工作目录不可创建必须失败"),
-    }
-    assert!(command(&task, false).is_ok(), "不准备目录时不访问该路径");
+    let task = dummy_task(&work, "cmd.exe", REFRESH_COMMAND);
+    let user = command(&task);
+    assert_eq!(user.get_program(), "cmd.exe");
+    assert!(!user.get_envs().any(|(key, _)| key == "PATH"));
 }
 
 #[test]
@@ -294,7 +266,7 @@ fn history_flush_persists_tail_and_tolerates_missing_writer() {
     let task = dummy_task(root.path(), "cmd.exe", "echo ok");
     let id = storage::save(&task).unwrap();
     storage::request_run(id).unwrap();
-    let starts = storage::poll(|| None).unwrap();
+    let starts = storage::poll().unwrap();
     let start = starts.into_iter().next().unwrap();
     let (output, tail) = output_with(b"first", b"err1");
     let mut history = History::new(start);
@@ -330,7 +302,7 @@ fn completion_unstarted_and_save_persist_outcomes() {
     let task = dummy_task(root.path(), "cmd.exe", "echo ok");
     let id = storage::save(&task).unwrap();
     storage::request_run(id).unwrap();
-    let starts = storage::poll(|| None).unwrap();
+    let starts = storage::poll().unwrap();
     let start = starts.into_iter().next().unwrap();
     let completion = Completion::unstarted(&start, "成功");
     assert_eq!(completion.task_id, id);
@@ -350,12 +322,12 @@ fn completion_unstarted_and_save_persist_outcomes() {
 }
 
 #[test]
-fn execute_with_shutdown_preset_saves_stopped_without_launching() {
+fn execute_with_shutdown_pending_saves_stopped_without_launching() {
     let root = TestStateRoot::new();
     let task = dummy_task(root.path(), "cmd.exe", "echo ok");
     let id = storage::save(&task).unwrap();
     storage::request_run(id).unwrap();
-    let starts = storage::poll(|| None).unwrap();
+    let starts = storage::poll().unwrap();
     let start = starts.into_iter().next().unwrap();
     let shutdown = AtomicBool::new(true);
     execute(start, &shutdown);
@@ -368,7 +340,7 @@ fn completion_retries_rejected_storage_write_without_regressing_run_state() {
     let root = TestStateRoot::new();
     let id = crate::save(&dummy_task(root.path(), "cmd.exe", "echo ok")).unwrap();
     crate::run_now(id).unwrap();
-    let start = storage::poll(|| None).unwrap().pop().unwrap();
+    let start = storage::poll().unwrap().pop().unwrap();
     let db = storage::open().unwrap();
     db.execute_batch(
         "CREATE TRIGGER refuse_result BEFORE UPDATE OF ended ON runs \
@@ -413,7 +385,7 @@ fn refused_truncation_bit_marks_capture_failed_instead_of_silently_reporting_suc
     let root = TestStateRoot::new();
     let id = crate::save(&dummy_task(root.path(), "cmd.exe", "echo ok")).unwrap();
     crate::run_now(id).unwrap();
-    let start = storage::poll(|| None).unwrap().pop().unwrap();
+    let start = storage::poll().unwrap().pop().unwrap();
     let db = storage::open().unwrap();
     db.execute_batch(
         "CREATE TRIGGER refuse_truncate BEFORE UPDATE OF truncated ON runs \
@@ -440,18 +412,18 @@ fn refused_truncation_bit_marks_capture_failed_instead_of_silently_reporting_suc
 }
 
 #[cfg(windows)]
-pub(crate) mod simulated {
+mod simulated {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::os::windows::process::ExitStatusExt;
     use std::rc::Rc;
 
     #[derive(Default)]
-    pub(crate) struct ChildState {
-        pub(crate) exit: Cell<Option<u32>>,
-        pub(crate) descendants: Cell<u32>,
-        pub(crate) killed: Cell<bool>,
-        pub(crate) closed: Cell<bool>,
+    struct ChildState {
+        exit: Cell<Option<u32>>,
+        descendants: Cell<u32>,
+        killed: Cell<bool>,
+        closed: Cell<bool>,
         wait_fails: Cell<bool>,
         query_fails: Cell<bool>,
         missing_output: bool,
@@ -461,25 +433,19 @@ pub(crate) mod simulated {
         polls_before_exit: Cell<u32>,
     }
 
-    impl ChildState {
-        pub(crate) fn fail_wait(&self) {
-            self.wait_fails.set(true);
-        }
-    }
-
-    pub(crate) struct FakeChild(Rc<ChildState>);
+    struct FakeChild(Rc<ChildState>);
 
     thread_local! {
         static CHILDREN: RefCell<VecDeque<Rc<ChildState>>> = const { RefCell::new(VecDeque::new()) };
     }
 
-    pub(crate) fn spawn_next(state: ChildState) -> Rc<ChildState> {
+    fn spawn_next(state: ChildState) -> Rc<ChildState> {
         let child = Rc::new(state);
         CHILDREN.with_borrow_mut(|queue| queue.push_back(Rc::clone(&child)));
         child
     }
 
-    pub(crate) struct Captured {
+    struct Captured {
         bytes: Cursor<&'static [u8]>,
         panics: bool,
     }
@@ -499,13 +465,13 @@ pub(crate) mod simulated {
             CHILDREN
                 .with_borrow_mut(|queue| queue.pop_front())
                 .map(Self)
-                .ok_or_else(|| Some(ErrorKind::NotFound.into()))
+                .ok_or_else(|| Some(std::io::Error::from_raw_os_error(2)))
         }
 
         fn attach(&mut self) -> Result<(), Option<std::io::Error>> {
             if self.0.attach_fails {
                 self.0.killed.set(true);
-                return Err(Some(ErrorKind::PermissionDenied.into()));
+                return Err(Some(std::io::Error::from_raw_os_error(5)));
             }
             Ok(())
         }
@@ -522,14 +488,9 @@ pub(crate) mod simulated {
             (stdout, Some(Cursor::new(b"stderr\n".as_slice())))
         }
 
-        fn kill(&mut self) -> std::io::Result<()> {
-            self.0.killed.set(true);
-            Ok(())
-        }
-
         fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
             if self.0.wait_fails.get() {
-                return Err(ErrorKind::NotFound.into());
+                return Err(std::io::Error::from_raw_os_error(6));
             }
             if let Some(left) = self.0.polls_before_exit.get().checked_sub(1) {
                 self.0.polls_before_exit.set(left);
@@ -571,7 +532,7 @@ pub(crate) mod simulated {
         task.timeout_seconds = seconds;
         let id = crate::save(&task).unwrap();
         crate::run_now(id).unwrap();
-        storage::poll(|| None).unwrap().pop().unwrap()
+        storage::poll().unwrap().pop().unwrap()
     }
 
     #[test]
@@ -585,14 +546,11 @@ pub(crate) mod simulated {
             ..ChildState::default()
         });
         let mut execution = Execution::<FakeChild>::scheduled(start).ok().unwrap();
-        assert_eq!(execution.task_id(), Some(id));
-        assert_eq!(execution.task_name(), Some("测试任务"));
         assert_eq!(execution.poll(false), None, "主进程退出时仍等待整个 Job");
         state.descendants.set(0);
         let result = execution.poll(false).unwrap();
-        let (ok, completion) = execution.finish(result);
-        assert!(ok);
-        completion.unwrap().save();
+        execution.finish(result).save();
+        assert_eq!(crate::history(id).unwrap()[0].id, run_id);
         let log = crate::read_log(run_id).unwrap();
         assert_eq!(log.stdout, "stdout\n");
         assert_eq!(log.stderr, "stderr\n");
@@ -604,12 +562,12 @@ pub(crate) mod simulated {
     #[test]
     fn execution_records_stops_timeouts_and_failed_kernel_queries() {
         let root = TestStateRoot::new();
-        for (action, expected, kill_fails) in [
-            ("manual", "已停止", false),
-            ("deadline", "超时", false),
-            ("wait", "失败", true),
-            ("job", "失败", false),
-            ("shutdown", "已停止", false),
+        for (action, expected, kill_fails, close_job) in [
+            ("manual", "已停止", false, false),
+            ("deadline", "超时", false, false),
+            ("wait", "失败", true, true),
+            ("job", "失败", false, true),
+            ("shutdown", "已停止", false, false),
         ] {
             let start = claimed(&root, Some(60));
             let id = start.task.id;
@@ -619,7 +577,7 @@ pub(crate) mod simulated {
                 ..ChildState::default()
             });
             let mut execution = Execution::<FakeChild>::scheduled(start).ok().unwrap();
-            execution.history.as_mut().unwrap().last_flush -= Duration::from_secs(1);
+            execution.history.last_flush -= Duration::from_secs(1);
             assert_eq!(execution.poll(false), None);
             match action {
                 "manual" => crate::stop_run(id).unwrap(),
@@ -629,11 +587,9 @@ pub(crate) mod simulated {
                 _ => {}
             }
             let outcome = execution.poll(action == "shutdown").unwrap();
-            let (success, completion) = execution.finish(outcome);
-            assert!(!success);
-            completion.unwrap().save();
+            execution.finish(outcome).save();
             assert_eq!(crate::history(id).unwrap()[0].status, expected);
-            assert_eq!(state.closed.get(), kill_fails);
+            assert_eq!(state.closed.get(), close_job);
             assert_eq!(state.killed.get(), !kill_fails);
         }
     }
@@ -642,7 +598,7 @@ pub(crate) mod simulated {
     fn launch_failures_attach_failures_and_child_error_are_saved_without_retrying_command() {
         let root = TestStateRoot::new();
         let shutdown = AtomicBool::new(false);
-        for mode in 0..5 {
+        for mode in 0..4 {
             let start = claimed(&root, None);
             let id = start.task.id;
             let state = match mode {
@@ -660,16 +616,7 @@ pub(crate) mod simulated {
                 })),
                 _ => None,
             };
-            if mode == 4 {
-                let file = root.path().join("logs");
-                std::fs::write(&file, "block directory").unwrap();
-                let mut start = start;
-                start.task.working_directory = file.join("cwd").to_string_lossy().into_owned();
-                start.prepare_directory = true;
-                execute_with::<FakeChild>(start, &shutdown);
-            } else {
-                execute_with::<FakeChild>(start, &shutdown);
-            }
+            execute_with::<FakeChild>(start, &shutdown);
             let result = &crate::history(id).unwrap()[0];
             assert_eq!(result.status, "失败");
             assert_eq!(result.exit_code, (mode == 3).then_some(9));
@@ -680,18 +627,144 @@ pub(crate) mod simulated {
     }
 
     #[test]
-    fn standalone_demand_expires_even_without_scheduled_timeout() {
-        let _root = TestStateRoot::new();
-        let state = spawn_next(ChildState::default());
-        let mut execution = Execution::<FakeChild>::on_demand().unwrap();
-        assert!(execution.demand_active());
-        execution.began -= crate::REFRESH_LIMIT + Duration::from_secs(1);
-        assert!(!execution.demand_active());
-        let result = execution.poll(false).unwrap();
-        assert_eq!(result, "超时");
-        let (ok, completion) = execution.finish(result);
-        assert!(!ok && completion.is_none());
-        assert!(state.killed.get());
+    fn refresh_does_not_start_after_cancellation_or_accept_a_missing_command() {
+        let root = tempfile::tempdir().unwrap();
+        let child = spawn_next(ChildState {
+            exit: Cell::new(Some(9009)),
+            polls_before_exit: Cell::new(1),
+            ..ChildState::default()
+        });
+        assert!(crate::refresh_codeagent(&|| true).unwrap_err().contains("取消"));
+        let run = |cancel| refresh_at::<FakeChild>(root.path(), &|| cancel);
+        assert!(run(true).unwrap_err().contains("取消"));
+        let events = crate::trace_fixture::events(|| {
+            let error = run(false).unwrap_err();
+            assert!(error.contains("9009") && error.contains("PATH"));
+        });
+        assert!(events.iter().any(|event| event.get("event") == Some("codeagent_test_spawned")
+            && event.get("peer_pid") == Some("17")));
+        assert!(events.iter().any(|event| event.get("event") == Some("codeagent_test_failed")
+            && event.get("reason").is_some_and(|reason| reason.contains("9009"))));
+        assert_eq!(child.polls_before_exit.get(), 0);
+        assert!(root.path().join("JchTools/codeagent-refresh").is_dir());
+        spawn_next(ChildState { exit: Cell::new(Some(0)), ..ChildState::default() });
+        run(false).unwrap();
+    }
+
+    #[test]
+    fn refresh_reports_both_the_interruption_and_failed_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let child = spawn_next(ChildState {
+            terminate_fails: true,
+            ..ChildState::default()
+        });
+        let events = crate::trace_fixture::events(|| {
+            let error = refresh_with::<FakeChild>(root.path(), Duration::ZERO, &|| false).unwrap_err();
+            assert!(error.contains("超时") && error.contains("终止进程组"), "{error}");
+        });
+        let cleanup = events.iter().find(|event|
+            event.get("event") == Some("codeagent_test_cleanup_failed")).unwrap();
+        assert_eq!(cleanup.get("stage"), Some("终止进程组"));
+        assert_eq!(cleanup.get("error_kind"), Some("PermissionDenied"));
+        assert_eq!(cleanup.get("peer_pid"), Some("17"));
+        assert!(child.closed.get(), "终止失败后应关闭进程组");
+        let error = std::io::Error::new(ErrorKind::PermissionDenied, "missing-refresh-executable");
+        let message = refresh_error("创建刷新进程", Some(&error));
+        assert!(message.contains("创建刷新进程"));
+        assert!(!message.contains("missing-refresh-executable"));
+    }
+
+    #[test]
+    fn standalone_refresh_reports_safe_launch_exit_and_wait_failures_without_task_records() {
+        let root = TestStateRoot::new();
+        let work = root.path().join("refresh-work");
+        let refresh = || refresh_with::<FakeChild>(&work, REFRESH_LIMIT, &|| false);
+        let message = refresh().unwrap_err();
+        assert!(message.contains("创建刷新进程") && message.contains("系统错误码 2"));
+
+        let attached = spawn_next(ChildState {
+            attach_fails: true,
+            ..ChildState::default()
+        });
+        let message = refresh().unwrap_err();
+        assert!(message.contains("挂接进程组") && message.contains("系统错误码 5"));
+        assert!(attached.killed.get());
+
+        spawn_next(ChildState {
+            exit: Cell::new(Some(9)),
+            ..ChildState::default()
+        });
+        assert_eq!(
+            refresh().unwrap_err(),
+            "CodeAgent 刷新失败：命令执行未成功（退出码 9）"
+        );
+
+        let waiting = spawn_next(ChildState {
+            wait_fails: Cell::new(true),
+            ..ChildState::default()
+        });
+        let message = refresh().unwrap_err();
+        assert!(message.contains("查询进程退出状态") && message.contains("系统错误码 6"));
+        assert!(waiting.killed.get());
+
+        spawn_next(ChildState {
+            exit: Cell::new(Some(0)),
+            ..ChildState::default()
+        });
+        refresh().unwrap();
+
+        let blocker = root.path().join("hidden-directory-name");
+        std::fs::write(&blocker, b"blocker").unwrap();
+        let message =
+            refresh_with::<FakeChild>(&blocker.join("child"), REFRESH_LIMIT, &|| false).unwrap_err();
+        assert!(message.contains("创建刷新工作目录") && message.contains("系统错误码"));
+        assert!(!message.contains("hidden-directory-name"));
+
+        assert!(!storage::data_dir()
+            .unwrap()
+            .join("scheduled-tasks.sqlite3")
+            .exists());
+    }
+
+    #[test]
+    fn standalone_refresh_cancels_and_times_out_the_process_tree() {
+        let root = tempfile::tempdir().unwrap();
+        for (cancel, expected) in [(true, "已取消"), (false, "超时")] {
+            let child = spawn_next(ChildState {
+                exit: Cell::new(Some(0)),
+                descendants: Cell::new(1),
+                ..ChildState::default()
+            });
+            let calls = Cell::new(0);
+            let error = refresh_with::<FakeChild>(root.path(), Duration::ZERO, &|| {
+                calls.set(calls.get() + 1);
+                cancel && calls.get() > 1
+            })
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(child.killed.get());
+            assert_eq!(child.descendants.get(), 0);
+        }
+    }
+
+    #[test]
+    fn user_task_still_records_process_query_failure_after_builtin_retirement() {
+        let root = TestStateRoot::new();
+        let start = claimed(&root, None);
+        let id = start.task.id;
+        let child = spawn_next(ChildState {
+            wait_fails: Cell::new(true),
+            ..ChildState::default()
+        });
+        let events = crate::trace_fixture::events(|| {
+            execute_with::<FakeChild>(start, &AtomicBool::new(false));
+        });
+        let failure = events.iter().find(|event|
+            event.get("event") == Some("scheduled_run_wait_failed")).unwrap();
+        assert_eq!(failure.get("step"), Some("查询进程退出状态"));
+        assert_eq!(failure.get("peer_pid"), Some("17"));
+        assert!(child.killed.get());
+        assert_eq!(crate::history(id).unwrap()[0].status, "失败");
     }
 
     #[test]
@@ -717,7 +790,7 @@ pub(crate) mod simulated {
             }
             crate::stop_run(id).unwrap();
             let outcome = execution.poll(false).unwrap();
-            execution.finish(outcome).1.unwrap().save();
+            execution.finish(outcome).save();
         });
         let failures: Vec<_> = diagnostics
             .iter()
@@ -765,8 +838,11 @@ pub(crate) mod simulated {
 
     #[test]
     fn fixed_refresh_refuses_missing_or_truncated_system_shell_directory() {
-        for len in [0, 260, 261] {
-            assert_eq!(system_cmd_from(|_| len), Err("system_directory"));
+        assert!(system_cmd_from(|_| 0)
+            .unwrap_err()
+            .contains("读取系统命令解释器目录"));
+        for len in [260, 261] {
+            assert!(system_cmd_from(|_| len).unwrap_err().contains("目录过长"));
         }
         assert_eq!(
             system_cmd_from(|buffer| {

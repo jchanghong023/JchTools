@@ -142,10 +142,8 @@ export global CodeAgentSharing {
     callback page-usage(int);
 
     in-out property <bool> credential-checked;
-    in-out property <bool> schedule-ready;
+    in-out property <string> maintenance-start-error;
     in-out property <string> poll-error;
-    in-out property <bool> auto-sync: true;
     in-out property <string> registry-status: "—";
-    callback toggle-sync();
     callback sync-now();
 }

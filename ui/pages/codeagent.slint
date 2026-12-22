@@ -1,6 +1,6 @@
 import { ScrollView, ComboBox } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { Divider, Tone, PanelStyle, Panel, BodyInput, TextRole, Label, Muted, PageTitle, HintTip, Surface, AppButton, CardContent, Field, Tab, Dot, Toggle } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, BodyInput, TextRole, Label, Muted, PageTitle, HintTip, Surface, AppButton, CardContent, Tab, Dot, Toggle } from "../widgets.slint";
 import { CodeAgentSharing as Sharing, StateLabel } from "./codeagent-sharing.slint";
 import { ModelTestPanel } from "./codeagent-model-test.slint";
 import { AllowlistPanel } from "./codeagent-allowlist.slint";
@@ -50,7 +50,8 @@ component AccessRow inherits HorizontalLayout {
 
 component LocalTest inherits AppButton {
     in property <int> confirm-kind;
-    text: Sharing.local-test-busy ? "测试中…" : "测试本机 CodeAgent";
+    in property <string> action-name: "测试本机 CodeAgent";
+    text: Sharing.local-test-busy ? "测试中…" : root.action-name;
     small: true; inset: 12px; height: 32px;
     accessible-description: Sharing.model == "" ? "先在「模型共享」同步模型目录。"
         : "用本机凭据复验所选模型，可能消耗少量本机额度。";
@@ -60,16 +61,12 @@ component LocalTest inherits AppButton {
     clicked => { Sharing.test-local(); }
 }
 
-component MaintenanceDetail inherits ScrollView {
+component MaintenanceDetail inherits VerticalLayout {
+    in property <string> heading;
     in property <string> message;
-    in property <Tone> content-tone: Tone.error;
-    horizontal-stretch: 1; min-width: 0px;
-    height: min(80px, detail.preferred-height);
-    content-width: self.visible-width; content-height: detail.height;
-    detail := Label {
-        x: 0px; y: 0px; width: root.visible-width; height: self.preferred-height;
-        text: root.message; tone: root.content-tone; wrap: char-wrap;
-    }
+    spacing: Design.space-xs; min-width: 0px;
+    Label { text: root.heading; tone: Tone.error; emphasized: true; wrap: char-wrap; min-width: 0px; }
+    Label { text: root.message; wrap: char-wrap; min-width: 0px; }
 }
 
 component TestNote inherits Panel {
@@ -194,20 +191,15 @@ component StatusRow inherits HorizontalLayout {
 
 export component CodeAgentPage inherits Rectangle {
     in property <bool> codeagent-check-failed;
-    in property <string> codeagent-effective-interval;
-    in-out property <string> codeagent-interval;
+    in property <string> codeagent-detail;
     in property <string> codeagent-last-check;
     in property <string> codeagent-last-check-display: "";
     in property <bool> codeagent-pending;
     in property <string> codeagent-result;
-    in property <bool> codeagent-running;
     in property <string> codeagent-status;
     in property <int> confirm-kind;
-    in-out property <bool> codeagent-draft-edited;
-    in-out property <string> codeagent-error;
-    callback codeagent-save-interval();
+    in property <string> codeagent-error;
     in property <bool> compact;
-    private property <bool> maintenance-running: Sharing.schedule-ready && root.codeagent-running;
     property <length> gutter: root.compact ? Design.space-lg : Design.space-lg + Design.space-sm;
     property <length> content-padding: root.compact ? Design.space-md : Design.space-lg;
     property <[string]> tab-titles: ["模型共享", "节点监控", "用量统计", "白名单", "凭据维护", "高级设置", "模型测试"];
@@ -253,81 +245,51 @@ export component CodeAgentPage inherits Rectangle {
                 }
                 if Sharing.tab == 4: Surface { vertical-stretch: 0;
                     CardContent { padding-left: root.content-padding; padding-right: root.content-padding;
-                        HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                            VerticalLayout { spacing: 4px; horizontal-stretch: 1;
-                                Label { typography: TextRole.section; horizontal-stretch: 1; text: "本机凭据维护"; }
-                                Muted { text: "为本机 OMP 同步 Windows 注册表凭据，无需开启模型共享。"; }
-                            }
-                            StateLabel {
-                                caption: !Sharing.schedule-ready ? "状态未知"
-                                    : !root.codeagent-running ? "未运行" : Sharing.auto-sync ? "后台运行" : "已暂停";
-                                good: root.maintenance-running && Sharing.auto-sync;
-                                caution: !Sharing.schedule-ready;
-                            }
-                            Toggle { caption: "自动同步凭证"; checked: Sharing.auto-sync;
-                                enabled: root.confirm-kind == 0 && !root.codeagent-pending && Sharing.schedule-ready;
-                                toggled => { Sharing.toggle-sync(); } }
+                        Label { typography: TextRole.section; text: "本机凭据维护"; }
+                        Muted {
+                            text: "先测试本机 CodeAgent，成功后才同步 Windows 注册表凭据供本机 OMP 使用。无需开启模型共享。";
+                            wrap: char-wrap; min-width: 0px;
                         }
                         Divider { }
                         VerticalLayout { spacing: 4px;
-                            StatusRow { caption: "最近检查"; value: root.codeagent-last-check-display != "" ? root.codeagent-last-check-display : root.codeagent-last-check; }
+                            StatusRow { caption: "维护间隔"; value: "固定每 30 分钟"; }
+                            StatusRow { caption: "后台状态"; value: root.codeagent-status; }
+                            StatusRow { caption: "最近维护"; value: root.codeagent-last-check-display != "" ? root.codeagent-last-check-display : root.codeagent-last-check; }
                             HorizontalLayout { spacing: 8px; cross-axis-alignment: center; min-height: 24px;
                                 Label { text: "最近结果"; width: 88px; tone: Tone.secondary; }
                                 StateLabel {
-                                    caption: root.codeagent-check-failed ? "检查失败" : Sharing.credential-checked ? "凭据有效" : "等待首次检查";
+                                    caption: root.codeagent-result;
                                     good: Sharing.credential-checked; failed: root.codeagent-check-failed;
-                                    accessible-role: text; accessible-label: self.caption; accessible-description: root.codeagent-result;
-                                    if root.confirm-kind == 0 && root.codeagent-result != "": Tooltip {
-                                        HintTip { body: root.codeagent-result; }
-                                    }
+                                    accessible-role: text; accessible-label: self.caption;
                                 }
                                 Rectangle { horizontal-stretch: 1; }
                             }
                             StatusRow { caption: "注册表更新"; value: Sharing.registry-status; }
-                            HorizontalLayout {
-                                spacing: Design.space-sm; cross-axis-alignment: start;
-                                height: max(24px, anomaly.height);
-                                Label { text: "异常信息"; width: 88px; height: 24px; tone: Tone.secondary; }
-                                anomaly := MaintenanceDetail {
-                                    message: root.codeagent-check-failed ? root.codeagent-result : !root.maintenance-running ? root.codeagent-status : "—";
-                                    content-tone: root.codeagent-check-failed ? Tone.error : Tone.normal;
-                                }
-                            }
-                            if root.codeagent-check-failed && root.maintenance-running: HorizontalLayout {
-                                padding-left: 96px;
-                                Muted { text: "点击「立即同步凭证」可重新检查一次，不会改变自动同步设置。"; }
-                            }
                         }
                         Divider { }
-                        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start;
-                            VerticalLayout { spacing: Design.space-xs; horizontal-stretch: 1; min-width: 0px; alignment: start;
-                                HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                                    Label { text: "检查间隔"; }
-                                    Field { width: 88px; height: Design.compact-control-height; text <=> root.codeagent-interval; placeholder-text: Sharing.schedule-ready ? "默认 60" : "—";
-                                        accessible-label: "检查间隔";
-                                        enabled: Sharing.schedule-ready && root.confirm-kind == 0 && !root.codeagent-pending;
-                                        edited(value) => { root.codeagent-draft-edited = true; } }
-                                    Label { text: "秒"; tone: Tone.secondary; }
-                                    AppButton { text: "保存"; small: true; inset: Design.space-md;
-                                        enabled: Sharing.schedule-ready && root.confirm-kind == 0 && !root.codeagent-pending;
-                                        clicked => { root.codeagent-save-interval(); } }
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-                                if root.codeagent-draft-edited: Muted { text: root.codeagent-effective-interval; wrap: char-wrap; min-width: 0px; }
-                            }
-                            LocalTest { confirm-kind: root.confirm-kind; }
-                            AppButton { text: root.codeagent-pending ? "处理中…" : "立即同步凭证"; primary: true; small: true; height: 32px; inset: 12px;
+                        HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
+                            Rectangle { horizontal-stretch: 1; }
+                            LocalTest { confirm-kind: root.confirm-kind; action-name: "测试所选模型"; }
+                            AppButton {
+                                text: root.codeagent-pending ? "测试并同步中…" : "立即同步凭据";
+                                accessible-description: "先测试本机 CodeAgent，成功后才同步凭据。";
+                                primary: true; small: true; height: 32px; inset: 12px;
                                 enabled: root.confirm-kind == 0 && !root.codeagent-pending;
-                                clicked => { Sharing.sync-now(); } }
-                        }
-                        if Sharing.local-test-failed && Sharing.local-test != "": TestNote { }
-                        if root.codeagent-error != "" || Sharing.poll-error != "": Panel {
-                            appearance: PanelStyle.error; border-radius: Design.control-radius;
-                            HorizontalLayout { padding: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: start;
-                                MaintenanceDetail { message: root.codeagent-error != "" ? root.codeagent-error : Sharing.poll-error; }
-                                AppButton { text: "关闭提示"; small: true; enabled: root.confirm-kind == 0;
-                                    clicked => { root.codeagent-error = ""; Sharing.poll-error = ""; } }
+                                clicked => { Sharing.sync-now(); }
                             }
+                        }
+                        if !Sharing.local-test-busy && Sharing.local-test != "": TestNote { }
+                        if root.codeagent-error != "": MaintenanceDetail {
+                            heading: "本次手动同步未完成"; message: root.codeagent-error;
+                        }
+                        if root.codeagent-detail != "" && root.codeagent-detail != root.codeagent-error: MaintenanceDetail {
+                            heading: "最近维护失败详情"; message: root.codeagent-detail;
+                        }
+                        if Sharing.maintenance-start-error != "": MaintenanceDetail {
+                            heading: "凭据维护后台启动失败"; message: Sharing.maintenance-start-error;
+                        }
+                        if Sharing.poll-error != "": MaintenanceDetail {
+                            heading: "无法读取凭据维护状态"; message: Sharing.poll-error;
                         }
                     }
                 }

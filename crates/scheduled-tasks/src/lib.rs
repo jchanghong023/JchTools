@@ -1,10 +1,6 @@
 //! Persistent, per-user scheduled command service.
 #[cfg(any(windows, test))]
 pub mod exceed;
-#[cfg(windows)]
-mod refresh;
-#[cfg(windows)]
-mod refresh_pipe;
 mod runner;
 mod service;
 mod storage;
@@ -13,34 +9,17 @@ pub use storage::Observer;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
-const REFRESH_LIMIT: Duration = Duration::from_secs(60);
-
-/// 等待本机定时后台的固定 CodeAgent 刷新动作；取消只解除当前等待。
-/// 后台不可达时返回失败，不启动后台或另一份命令。
-pub fn refresh_codeagent(cancel: &dyn Fn() -> bool) -> bool {
-    #[cfg(windows)]
-    return refresh_codeagent_with(cancel, refresh_pipe::request);
-    #[cfg(not(windows))]
-    {
-        let _ = cancel;
-        false
-    }
-}
-
-#[cfg(windows)]
-fn refresh_codeagent_with(
-    cancel: &dyn Fn() -> bool,
-    request: impl FnOnce(&std::path::Path, u32, &dyn Fn() -> bool) -> bool,
-) -> bool {
+/// 在当前进程直接执行固定的 CodeAgent 刷新；不访问定时任务服务或记录。
+/// 取消或执行超时时终止刷新进程树。调用方负责协调并发刷新。
+pub fn refresh_codeagent(cancel: &dyn Fn() -> bool) -> Result<(), String> {
     if cancel() {
-        return false;
+        return Err("CodeAgent 刷新已取消".into());
     }
-    if let (Ok(root), Ok((true, Some(pid)))) = (service::root(), service::status()) {
-        return request(&root, pid, cancel);
-    }
-    false
+    #[cfg(windows)]
+    return runner::refresh_codeagent(cancel);
+    #[cfg(not(windows))]
+    Err("当前系统不支持 CodeAgent 刷新".into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +28,7 @@ pub enum IntervalUnit {
     Hours,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
     pub id: i64,
     pub name: String,

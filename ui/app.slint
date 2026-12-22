@@ -202,19 +202,16 @@ export component AppWindow inherits StyledWindow {
     in-out property <bool> snap-autostart-draft: false;
     in-out property <string> snap-error;
     in-out property <bool> snap-request-pending: false;
-    // CA-01～CA-07：只呈现去敏状态，不接收或显示凭据。
-    in-out property <string> codeagent-interval;
-    in-out property <bool> codeagent-draft-edited: false;
+    // 只呈现去敏状态，不接收或显示凭据。
     in-out property <bool> codeagent-pending: false;
-    in-out property <bool> codeagent-running: false;
     in-out property <bool> codeagent-check-failed: false;
-    in-out property <string> codeagent-status: "打开页面后连接独立后台";
+    in-out property <string> codeagent-status: "等待后台状态";
     in-out property <string> codeagent-last-check: "尚未检查";
     // 仅用于界面展示的格式化时间；codeagent-last-check 保留 Rust 原始值透传契约。
     // 默认空串：未设置展示值时由页面回退到原始值（兼容只注入 raw 的测试夹具）。
     in-out property <string> codeagent-last-check-display: "";
-    in-out property <string> codeagent-result: "等待首次检查";
-    in-out property <string> codeagent-effective-interval: "默认检查间隔：60 秒";
+    in-out property <string> codeagent-result: "等待首次维护";
+    in-out property <string> codeagent-detail;
     in-out property <string> codeagent-error;
     in-out property <bool> system-pressure-running: false;
     in-out property <bool> system-pressure-pending: false;
@@ -331,7 +328,6 @@ export component AppWindow inherits StyledWindow {
     callback scheduled-save();
     callback scheduled-browse();
     callback scheduled-export-log();
-    callback codeagent-save-interval();
     callback snap-initialize();
     callback snap-cancel-initialize();
     callback snap-connect();
@@ -834,18 +830,14 @@ if root.active-page == PageKey.git: GitPage {
                 if root.active-page == PageKey.code-agent: CodeAgentPage {
                     compact: root.width - root.rail-width <= 784px;
                     codeagent-check-failed: root.codeagent-check-failed;
-                    codeagent-effective-interval: root.codeagent-effective-interval;
-                    codeagent-interval <=> root.codeagent-interval;
+                    codeagent-detail: root.codeagent-detail;
                     codeagent-last-check: root.codeagent-last-check;
                     codeagent-last-check-display: root.codeagent-last-check-display;
                     codeagent-pending: root.codeagent-pending;
                     codeagent-result: root.codeagent-result;
-                    codeagent-running: root.codeagent-running;
                     codeagent-status: root.codeagent-status;
                     confirm-kind: root.confirm-kind;
-                    codeagent-draft-edited <=> root.codeagent-draft-edited;
-                    codeagent-error <=> root.codeagent-error;
-                    codeagent-save-interval => root.codeagent-save-interval();
+                    codeagent-error: root.codeagent-error;
                 }
                 // ============ 定时任务 ============
                 if root.active-page == PageKey.scheduled-tasks: ScheduledTasksPage {

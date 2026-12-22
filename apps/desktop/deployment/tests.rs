@@ -50,6 +50,17 @@ impl Fixture {
             assert_eq!(fs::read(path.join(relative)).unwrap(), data);
         }
     }
+
+    fn assert_rejected_manifest(&self, mode: &str) {
+        assert_eq!(self.deploy(&self.root, mode), 0, "{mode}");
+        assert_eq!(fs::read(&self.output).unwrap(), b"invalid_manifest", "{mode}");
+        for (relative, _) in PAYLOAD {
+            assert!(
+                !self.root.join(relative).exists(),
+                "{mode}: 无效清单的载荷 {relative} 不得发布"
+            );
+        }
+    }
 }
 
 #[test]
@@ -178,21 +189,25 @@ fn target_junction_is_isolated_and_stage_junction_is_not_published() {
 
 #[test]
 fn extra_missing_duplicate_or_escaping_manifest_members_never_publish() {
-    let fixture = Fixture::new();
-    let injected = fixture.stage.join("injected.exe");
-    fs::write(&injected, b"unknown executable").unwrap();
-    assert_eq!(fixture.deploy(&fixture.root, "replace"), 0);
-    assert_eq!(fs::read(&fixture.output).unwrap(), b"invalid_manifest");
-    fs::remove_file(&fixture.output).unwrap();
-    fs::remove_file(injected).unwrap();
-
-    let manifest = fixture.home.path().join("active.files");
-    for extra in ["JchTools.exe", "missing.exe", "../outside", "x:stream", "x//a"] {
-        fs::write(&manifest, format!("{MANIFEST}{extra}\n")).unwrap();
-        assert_eq!(fixture.deploy(&fixture.root, "replace"), 0);
-        assert_eq!(fs::read(&fixture.output).unwrap(), b"invalid_manifest");
+    for mode in ["replace", "isolate"] {
+        let fixture = Fixture::new();
+        let injected = fixture.stage.join("injected.exe");
+        fs::write(&injected, b"unknown executable").unwrap();
+        fixture.assert_rejected_manifest(mode);
+        assert!(!fixture.root.join("injected.exe").exists());
         fs::remove_file(&fixture.output).unwrap();
-        assert!(!fixture.root.join("JchTools.exe").exists());
+        fs::remove_file(injected).unwrap();
+
+        let manifest = fixture.home.path().join("active.files");
+        for extra in ["JchTools.exe", "missing.exe", "../outside", "x:stream", "x//a"] {
+            fs::write(&manifest, format!("{MANIFEST}{extra}\n")).unwrap();
+            fixture.assert_rejected_manifest(mode);
+            fs::remove_file(&fixture.output).unwrap();
+        }
+
+        fs::write(&manifest, MANIFEST).unwrap();
+        fs::remove_file(fixture.stage.join("jchocr.exe")).unwrap();
+        fixture.assert_rejected_manifest(mode);
     }
 }
 

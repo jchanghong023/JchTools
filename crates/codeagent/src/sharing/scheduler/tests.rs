@@ -637,42 +637,58 @@ fn least_loaded_node_wins_before_rotation() {
     assert_eq!(worker.join().unwrap(), Ok(()));
 }
 
-// CS-05：第 59 秒仍参与比较，第 60 秒只淘汰到期记录；重连和其他模型不干扰。
+// CS-02/CS-05：同址重连和在线换址都保留窗口，满 60 秒才淘汰到期记录。
 #[test]
 fn routing_window_expires_each_assignment_after_sixty_seconds() {
-    let f = Fixture::new();
-    let register = |id| {
-        let mut node = advert(id, 2);
-        node.models.push(OTHER.into());
-        f.register(
-            node,
-            |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| unreachable!(),
-        )
-    };
-    let a = register(A);
-    let b = register(B);
-    let pick = |ids, model: &str| {
-        let version = if model == MODEL {
-            MODEL_VERSION
-        } else {
-            OTHER_VERSION
+    for reconnect in [true, false] {
+        let f = Fixture::new();
+        let register = |id, ip| {
+            let mut node = advert(id, 2);
+            node.models.push(OTHER.into());
+            let generation = Uuid::new_v4();
+            register_verified(
+                &f.pool,
+                generation,
+                node,
+                ip,
+                "",
+                |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| unreachable!(),
+            );
+            assert!(f.pool.current(id, generation));
+            generation
         };
-        f.pool.reserve(&ids, model, version, false).unwrap().id
-    };
-    let both = || BTreeSet::from([A, B]);
-    assert_eq!(pick(both(), MODEL), A);
-    assert_eq!(pick(both(), OTHER), A);
-    assert_eq!(pick(BTreeSet::from([A]), MODEL), A);
-    advance(&f.clock, &f.pool, a, b, 1);
-    assert_eq!(pick(both(), MODEL), B);
-    advance(&f.clock, &f.pool, a, b, 58);
-    f.pool.disconnect(A, a);
-    let a = register(A);
-    assert_eq!(pick(both(), MODEL), B);
-    assert_eq!(pick(both(), MODEL), A);
-    advance(&f.clock, &f.pool, a, b, 1);
-    // A 在第 0 秒的两次分配已过期，剩 A 一次、B 两次，优先 A。
-    assert_eq!(pick(both(), MODEL), A);
+        let old = register(A, "192.0.2.1");
+        let b = register(B, "192.0.2.2");
+        let pick = |ids, model: &str| {
+            let version = if model == MODEL {
+                MODEL_VERSION
+            } else {
+                OTHER_VERSION
+            };
+            f.pool.reserve(&ids, model, version, false).unwrap().id
+        };
+        let both = || BTreeSet::from([A, B]);
+        assert_eq!(pick(both(), MODEL), A);
+        assert_eq!(pick(both(), OTHER), A);
+        assert_eq!(pick(BTreeSet::from([A]), MODEL), A);
+        advance(&f.clock, &f.pool, old, b, 1);
+        assert_eq!(pick(both(), MODEL), B);
+        advance(&f.clock, &f.pool, old, b, 58);
+        let ip = if reconnect {
+            f.pool.disconnect(A, old);
+            "192.0.2.1"
+        } else {
+            "192.0.2.3"
+        };
+        let a = register(A, ip);
+        assert!(!f.pool.current(A, old));
+        // 若 A 的历史被清空，它会凭零次分配抢在已有一次的 B 前面。
+        assert_eq!(pick(both(), MODEL), B);
+        assert_eq!(pick(both(), MODEL), A);
+        advance(&f.clock, &f.pool, a, b, 1);
+        // A 在第 0 秒的两次分配已过期，剩 A 一次、B 两次，优先 A。
+        assert_eq!(pick(both(), MODEL), A);
+    }
 }
 
 // CS-05：单节点配置三路时，第四路不能进入上游；这不包含绕过中心的直连。
@@ -968,6 +984,39 @@ fn quota_cooling_and_request_faults_have_distinct_scope() {
         });
         assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(fault));
     }
+}
+
+// CS-02：同一 UUID 在线换址不清除或重置已生效的冷却。
+#[test]
+fn moving_to_a_new_ip_preserves_the_original_cooldown_deadline() {
+    let f = Fixture::new();
+    let old = f.register(
+        advert(A, 1),
+        |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            finish(emit, Some(Fault::Quota(Some(20))));
+            Ok(())
+        },
+    );
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(20)))
+    );
+    f.clock.seconds.store(7, Relaxed);
+    let new = register_at(&f.pool, A, "192.0.2.3", "moved");
+    assert!(f.pool.current(A, new));
+    assert!(!f.pool.current(A, old));
+    let (_, rows) = f.pool.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ip, "192.0.2.3");
+    assert_eq!(rows[0].cooldown, 13);
+    f.clock.seconds.store(19, Relaxed);
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(1)))
+    );
+    f.clock.seconds.store(20, Relaxed);
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
 }
 
 // CS-07/CS-16：过期冷却仅放一个真实请求；成功后恢复整个容量，30 秒无续约剔除。

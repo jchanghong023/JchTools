@@ -186,6 +186,15 @@ fn cs12_cs13_settlement_failure_keeps_both_views_and_deduplication_unchanged() {
     assert_eq!(failed.ranges[2].nodes[0].tokens, Totals::default());
 
     db.execute_batch("DROP TRIGGER fail_settlement").unwrap();
+    drop(ledger);
+    let ledger = Ledger::open(root.path()).unwrap();
+    let reopened = ledger.snapshot(JAN).unwrap();
+    reconcile(&reopened);
+    assert!(reopened.incomplete);
+    assert_eq!(reopened.ranges.each_ref().map(|r| r.missing), [1, 1, 1]);
+    assert!(reopened.ranges[2].employees.is_empty());
+    assert_eq!(reopened.ranges[2].nodes[0].tokens, Totals::default());
+
     ledger.settle(attempt, A, tokens).unwrap();
     ledger.settle(attempt, A, tokens).unwrap();
     drop(ledger);
@@ -477,7 +486,15 @@ fn cs17_transient_local_failure_recovers_today_completeness() {
     );
     assert_eq!(ledger.today(JAN).unwrap(), (0, true));
     db.execute_batch("DROP TRIGGER fail_pending_local").unwrap();
+    drop(ledger);
+    let ledger = Ledger::open(root.path()).unwrap();
+    // 首次已持久化的缺失尝试不能因结算失败或重启被当作完整。
+    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
+    assert_eq!(ledger.today(FEB).unwrap(), (0, false));
     ledger.local(attempt, JAN, Some(usage)).unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (7, false));
+    drop(ledger);
+    let ledger = Ledger::open(root.path()).unwrap();
     assert_eq!(ledger.today(JAN).unwrap(), (7, false));
 }
 
@@ -493,7 +510,9 @@ fn cs17_unrecorded_local_failure_keeps_only_its_day_incomplete() {
     .unwrap();
     let lost = Uuid::from_u128(1);
     assert!(ledger.local(lost, JAN, Some(amount(2, 3, 5))).is_err());
+    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
     db.execute_batch("DROP TRIGGER reject_local").unwrap();
+    // 首次入账即失败，未留下待结算记录；这里只验证当前进程可见的缺失提示。
     // 后续成功结算不能掩盖先前未补录的真实丢样。
     ledger
         .local(Uuid::from_u128(2), JAN, Some(amount(1, 1, 2)))

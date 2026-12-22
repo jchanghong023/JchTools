@@ -71,7 +71,7 @@ impl Services for Fake {
         Ok(lock(&self.token).clone())
     }
 
-    fn refresh(&self, cancel: &dyn Fn() -> bool) -> bool {
+    fn refresh(&self, _: &Intake, cancel: &dyn Fn() -> bool) -> bool {
         (self.refresh)(cancel)
     }
 
@@ -172,6 +172,49 @@ fn run(
         fake,
     )?;
     Ok(result.expect("成功执行的传输必须收到结束事件"))
+}
+
+#[test]
+fn cs04_cs10_startup_with_credentials_only_validates_when_sharing_is_enabled() {
+    let root = tempfile::tempdir().unwrap();
+    let disabled = Config::default();
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        disabled.clone(),
+        Intake::default(),
+    ));
+    let mut fake = Fake::new();
+    let probes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&probes);
+    fake.probe = Arc::new(move |model, token, _, _| {
+        lock(&seen).push((model.to_owned(), token.to_owned()));
+        Ok(())
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    fake.call = Arc::new(move |_, _, _| {
+        count.fetch_add(1, Ordering::Relaxed);
+        (Sample::default(), Some(Fault::Forbidden))
+    });
+    let models = catalog(&["A"]);
+    let now = Instant::now();
+    let generation = Uuid::new_v4();
+
+    node.catalog(Arc::clone(&models));
+    assert!(node.prepare_probe(now, &fake).is_none());
+    assert!(node.report_with(generation, &fake).advert.models.is_empty());
+    assert!(lock(&probes).is_empty());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    node.update(Config { sharing: true, ..disabled });
+    node.catalog(models);
+    let (task, token, today) = node.prepare_probe(Instant::now(), &fake).unwrap();
+    task.run(&token, today, &fake);
+    drop(task);
+    assert_eq!(*lock(&probes), [("A".to_owned(), "synthetic-token".to_owned())]);
+    assert_eq!(node.report_with(generation, &fake).advert.models, ["A"]);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]

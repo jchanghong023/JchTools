@@ -70,62 +70,6 @@ fn check_result_texts_and_failure_classification() {
 }
 
 #[test]
-fn parse_interval_accepts_positive_integers_and_trims() {
-    assert_eq!(parse_interval("60").unwrap(), 60);
-    assert_eq!(parse_interval(" 45 ").unwrap(), 45);
-    assert_eq!(parse_interval("001").unwrap(), 1);
-    assert_eq!(parse_interval(&u64::MAX.to_string()).unwrap(), u64::MAX);
-}
-
-#[test]
-fn parse_interval_rejects_invalid_values() {
-    for value in [
-        "",
-        "   ",
-        "0",
-        "00",
-        "-1",
-        "+1",
-        "1.5",
-        "abc",
-        "1a",
-        "1 2",
-        "99999999999999999999999999",
-    ] {
-        assert!(parse_interval(value).is_err(), "{value:?}");
-    }
-}
-
-#[test]
-fn stored_interval_and_auto_sync_reads() {
-    let connection = memory_db();
-    assert_eq!(read_interval(&connection).unwrap(), DEFAULT_INTERVAL);
-    assert!(read_auto_sync(&connection).unwrap());
-    save_interval_to(&connection, 45).unwrap();
-    save_auto_sync_to(&connection, false).unwrap();
-    assert_eq!(read_interval(&connection).unwrap(), 45);
-    assert!(!read_auto_sync(&connection).unwrap());
-    assert_eq!(read_schedule(&connection).unwrap(), (45, false));
-    save_auto_sync_to(&connection, true).unwrap();
-    save_interval_to(&connection, 90).unwrap();
-    assert_eq!(read_schedule(&connection).unwrap(), (90, true));
-    assert!(read_auto_sync(&connection).unwrap());
-    set(&connection, "codeagent_auto_sync", "yes");
-    assert!(read_auto_sync(&connection).unwrap_err().contains("无效"));
-    set(&connection, "codeagent_interval_seconds", "0");
-    assert!(read_interval(&connection).is_err());
-    set(&connection, "codeagent_interval_seconds", "later");
-    assert!(read_interval(&connection).is_err());
-    assert!(read_schedule(&connection).is_err());
-
-    let broken = Connection::open_in_memory().unwrap();
-    assert_eq!(read_auto_sync(&broken).unwrap_err(), "读取 CodeAgent 自动同步开关失败");
-    assert_eq!(read_interval(&broken).unwrap_err(), "读取 CodeAgent 检查间隔失败");
-    assert_eq!(save_auto_sync_to(&broken, true).unwrap_err(), "保存 CodeAgent 自动同步开关失败");
-    assert_eq!(save_interval_to(&broken, 10).unwrap_err(), "保存 CodeAgent 检查间隔失败");
-}
-
-#[test]
 fn status_record_round_trip_and_publish() {
     let connection = memory_db();
     let state = read_record(&connection).unwrap();
@@ -134,6 +78,7 @@ fn status_record_round_trip_and_publish() {
     let published = Status {
         running: true,
         pid: Some(42),
+        detail: None,
         interval_seconds: 30,
         last_check: Some("2026-12-19T00:00:00+08:00".into()),
         result: CheckResult::Updated,
@@ -161,23 +106,49 @@ fn status_record_round_trip_and_publish() {
 }
 
 #[test]
-fn status_keeps_effective_interval_distinct_from_saved_settings() {
-    let connection = memory_db();
-    save_interval_to(&connection, 90).unwrap();
-    save_auto_sync_to(&connection, false).unwrap();
-    let (waiting, saved, enabled) = status_with_settings_from(&connection, || Ok(false)).unwrap();
-    assert_eq!((waiting.interval_seconds, saved, enabled), (90, 90, false));
-    assert_eq!(status_from(&connection, || Ok(false)).unwrap().interval_seconds, 90);
-
-    publish_to(&connection, &Status {
-        interval_seconds: 30,
-        ..Status::default()
-    }).unwrap();
-    let (active, saved, enabled) = status_with_settings_from(&connection, || Ok(true)).unwrap();
-    assert_eq!((active.interval_seconds, saved, enabled), (30, 90, false));
-    set(&connection, "codeagent_interval_seconds", "invalid");
-    assert_eq!(status_from(&connection, || Ok(true)).unwrap().interval_seconds, 30);
-    assert!(status_with_settings_from(&connection, || Ok(true)).is_err());
+fn startup_refreshes_once_without_catching_up_or_honoring_obsolete_settings() {
+    let now = chrono::Utc::now();
+    let recent = (now - chrono::TimeDelta::minutes(10)).to_rfc3339();
+    let old = (now - chrono::TimeDelta::days(3)).to_rfc3339();
+    for (last_check, result) in [
+        (None, "Waiting"),
+        (Some(recent.as_str()), "Unchanged"),
+        (Some(recent.as_str()), "DecryptFailed"),
+        (Some(old.as_str()), "Updated"),
+    ] {
+        let db = memory_db();
+        set(&db, "codeagent_auto_sync", "false");
+        set(&db, "codeagent_interval_seconds", "1");
+        set(&db, "codeagent_status", &serde_json::json!({
+            "running": false, "pid": null, "interval_seconds": 1,
+            "last_check": last_check, "result": result,
+        }).to_string());
+        let state = read_status(&db, || Ok(false)).unwrap();
+        assert_eq!(state.interval_seconds, 1800);
+        assert_eq!(state.last_check.as_deref(), last_check);
+        assert_eq!(state.detail, None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = sync_request_path(dir.path(), 42);
+        let publish = |state: &Status| publish_to(&db, state);
+        let mut poll = ServicePoll::new(Some(&db), 42, publish);
+        let intake = Intake::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let checks = Cell::new(0);
+        poll.tick(&intake, &path, start, |_| {
+            checks.set(checks.get() + 1);
+            (Ok(CheckResult::Updated), "startup".into())
+        }, publish);
+        assert_eq!(checks.get(), 1);
+        assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("startup"));
+        poll.tick(&intake, &path, start, |_| panic!("不得补跑停机期间的周期"), publish);
+        let client = create_sync_request(&path).unwrap();
+        poll.tick(&intake, &path, at(600), |_| (Ok(CheckResult::Unchanged), "manual".into()), publish);
+        wait_for_sync(client, || Ok(true), || true, || panic!("未回执")).unwrap();
+        poll.tick(&intake, &path, at(1799), |_| panic!("周期提前"), publish);
+        poll.tick(&intake, &path, at(1800), |_| (Ok(CheckResult::Updated), "scheduled".into()), publish);
+        assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("scheduled"));
+    }
 }
 
 #[test]
@@ -211,11 +182,11 @@ fn credential_json(encoded_token: &str) -> Vec<u8> {
 fn synchronize_rejects_bad_sources_before_touching_registry() {
     let result = synchronize(
         |_| panic!("missing location must not be read"),
-        fake_decrypt_token,
+        fake_unprotect,
         locations_for(None),
         |_, _| panic!("failed check must not update the token"),
     );
-    assert_eq!(result, CheckResult::ReadFailed);
+    assert_eq!(result.unwrap_err().result, CheckResult::ReadFailed);
 
     let cases: Vec<(io::Result<Vec<u8>>, CheckResult)> = vec![
         (Err(io::ErrorKind::NotFound.into()), CheckResult::ReadFailed),
@@ -234,11 +205,11 @@ fn synchronize_rejects_bad_sources_before_touching_registry() {
     for (bytes, expected) in cases {
         let result = synchronize(
             |_| bytes,
-            fake_decrypt_token,
+            fake_unprotect,
             locations_for(Some("synthetic-profile".into())),
             |_, _| panic!("failed check must not update the token"),
         );
-        assert_eq!(result, expected);
+        assert_eq!(result.unwrap_err().result, expected);
     }
 }
 
@@ -313,8 +284,9 @@ impl RegistryValue for RegistryProbe<'_> {
 fn credential_sync_writes_only_when_registry_value_needs_replacement() {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_MORE_DATA};
     const TOKEN: &str = "新😀";
+    const PREVIOUS_TOKEN: &str = "旧😀";
     let token = wide(TOKEN);
-    let other = wide("旧😀");
+    let other = wide(PREVIOUS_TOKEN);
     let short = wide("旧");
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(".cac").join(".credentials.json");
@@ -346,41 +318,140 @@ fn credential_sync_writes_only_when_registry_value_needs_replacement() {
     for (entry, expected) in cases {
         let outcome = synchronize(
             |source| std::fs::read(source),
-            fake_decrypt_token,
+            fake_unprotect,
             locations_for(Some(root.path().as_os_str().to_owned())),
             |subkey, token| update_registry_with(subkey, token, |key| {
                 assert_eq!(key, "Environment");
                 entry
             }),
         );
-        assert_eq!(outcome, expected);
+        if expected == RegistryFailed {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.result, expected);
+            assert!(error.detail.contains("Windows 错误码"));
+            assert!(!error.detail.contains(TOKEN) && !error.detail.contains(PREVIOUS_TOKEN));
+        } else {
+            assert_eq!(outcome.unwrap(), expected);
+        }
         let expected_write = if expected == Updated { token.as_slice() } else { &[] };
         assert_eq!(written.take(), expected_write);
     }
 }
 
 #[test]
-fn recovery_requires_a_readable_token_after_synchronizing() {
-    let credential = [u16::from(b'A'), 0];
-    for (query_code, recovered) in [(ERROR_SUCCESS, true), (ERROR_FILE_NOT_FOUND, false)] {
-        assert_eq!(
-            sync_and_confirm(
-                || CheckResult::Unchanged,
-                || read_registry_token("Environment", |buffer, size| {
-                    *size = 4;
-                    if let Some(buffer) = buffer {
-                        buffer.copy_from_slice(&credential);
-                    }
-                    query_code
-                })
-            ),
-            recovered
-        );
+fn business_failure_skips_sync_and_preserves_its_own_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sync_request_path(dir.path(), 42);
+    let db = memory_db();
+    let publish = |state: &Status| publish_to(&db, state);
+    let mut poll = ServicePoll::new(Some(&db), 42, publish);
+    let intake = Intake::default();
+    let client = create_sync_request(&path).unwrap();
+    let recovery = intake.refresh();
+    poll.tick(&intake, &path, Instant::now(), |cancel| {
+        assert!(!cancel());
+        let outcome = refresh_credentials(|| Err("退出码 17".into()), || panic!("测试失败不能触碰凭据"));
+        (outcome, "failed".into())
+    }, publish);
+    assert_eq!(recovery.get(), Some(&false));
+    let state = read_record(&db).unwrap();
+    assert_eq!(state.result, CheckResult::TestFailed);
+    let error = wait_for_sync(client, || Ok(true), || true, || panic!("未回执")).unwrap_err();
+    assert_eq!(state.detail.as_deref(), Some(error.as_str()));
+    assert!(error.contains("业务测试失败") && error.contains("退出码 17") && error.contains("未同步"));
+}
+
+#[test]
+fn test_precedes_sync_and_failure_details_never_include_source_content() {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    const SOURCE: &str = "sentinel-invalid-json";
+    const CIPHERTEXT: &str = "sentinel-ciphertext";
+    const DECRYPT_ERROR: &str = "访问被拒绝";
+    const TOKEN: &str = "sentinel-plaintext";
+    let encoded = STANDARD.encode(CIPHERTEXT);
+    for (expected, stage) in [
+        (CheckResult::DecodeFailed, "JSON"),
+        (CheckResult::DecryptFailed, "DPAPI"),
+        (CheckResult::RegistryFailed, "HKCU\\Environment"),
+    ] {
+        let db = memory_db();
+        let dir = tempfile::tempdir().unwrap();
+        let path = sync_request_path(dir.path(), 42);
+        let client = create_sync_request(&path).unwrap();
+        let intake = Intake::default();
+        let publish = |state: &Status| publish_to(&db, state);
+        let mut poll = ServicePoll::new(Some(&db), 42, publish);
+        let tested = Cell::new(false);
+        poll.tick(&intake, &path, Instant::now(), |_| {
+            let outcome = refresh_credentials(|| {
+                tested.set(true);
+                Ok(())
+            }, || {
+                assert!(tested.get());
+                synchronize(
+                    |_| Ok(if expected == CheckResult::DecodeFailed {
+                        SOURCE.as_bytes().to_vec()
+                    } else {
+                        credential_json(&encoded)
+                    }),
+                    |ciphertext| {
+                        assert_eq!(ciphertext, CIPHERTEXT.as_bytes());
+                        match expected {
+                            CheckResult::DecryptFailed => Err(io::Error::other(DECRYPT_ERROR)),
+                            CheckResult::RegistryFailed => Ok(TOKEN.as_bytes().to_vec()),
+                            _ => panic!("JSON 无效不能解密"),
+                        }
+                    },
+                    locations_for(Some("fixture".into())),
+                    |subkey, token| {
+                        assert_eq!(expected, CheckResult::RegistryFailed, "源凭据失败不能访问注册表");
+                        assert_eq!(token, TOKEN);
+                        update_registry_with::<RegistryProbe<'_>>(subkey, token, |_| {
+                            Err(ERROR_ACCESS_DENIED)
+                        })
+                    },
+                )
+            });
+            (outcome, "failed".into())
+        }, publish);
+        let status = read_record(&db).unwrap();
+        assert_eq!(status.result, expected);
+        let error = wait_for_sync(client, || Ok(true), || true, || panic!("未回执")).unwrap_err();
+        assert_eq!(status.detail.as_deref(), Some(error.as_str()));
+        assert!(error.contains("凭证同步失败") && error.contains(stage));
+        if expected == CheckResult::RegistryFailed {
+            assert!(error.contains("Windows 错误码"));
+        }
+        for secret in [SOURCE, CIPHERTEXT, encoded.as_str(), TOKEN] {
+            assert!(!error.contains(secret), "状态或回执泄露凭据相关内容：{secret}");
+        }
     }
-    assert!(!sync_and_confirm(
-        || CheckResult::DecryptFailed,
-        || panic!("failure must not use the old registry token as a successful refresh"),
-    ));
+}
+
+#[test]
+fn on_demand_refresh_joins_periodic_work_and_cancels_only_without_waiters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sync_request_path(dir.path(), 42);
+    let mut poll = ServicePoll::new(None, 42, |_| Ok(()));
+    let intake = Intake::default();
+    let now = Instant::now();
+    let mut joined = None;
+    poll.tick(&intake, &path, now, |cancel| {
+        joined = Some(intake.refresh());
+        assert!(!cancel());
+        (refresh_credentials(|| Ok(()), || Ok(CheckResult::Updated)), "periodic".into())
+    }, |_| Ok(()));
+    assert_eq!(joined.unwrap().get(), Some(&true));
+    poll.tick(&intake, &path, now, |_| panic!("不能重复执行"), |_| Ok(()));
+    let recovery = intake.refresh();
+    poll.tick(&intake, &path, now, |cancel| {
+        assert!(!cancel());
+        drop(recovery);
+        assert!(cancel());
+        (refresh_credentials(|| Err("已取消".into()), || panic!("不得同步")), "cancelled".into())
+    }, |_| Ok(()));
+    assert_eq!(poll.state.result, CheckResult::TestFailed);
 }
 
 #[test]
@@ -389,8 +460,8 @@ fn invalid_plaintext_never_opens_the_registry() {
         assert_eq!(
             update_registry_with::<RegistryProbe<'_>>("Environment", token, |_| {
                 panic!("invalid plaintext must not open the registry")
-            }),
-            Err(CheckResult::RegistryFailed)
+            }).unwrap_err().result,
+            CheckResult::RegistryFailed
         );
     }
 }
@@ -572,6 +643,14 @@ fn control_lock_retries_contention_but_never_sleeps_after_deadline() {
         acquire_control_lock(open(), || true, || panic!("expired")).unwrap_err(),
         "取得 CodeAgent 维护锁失败"
     );
+    let expired = Cell::new(false);
+    assert_eq!(
+        acquire_control_lock(open(), || expired.get(), || {
+            assert!(!expired.replace(true), "截止时间到达后不得继续等待");
+        }).unwrap_err(),
+        "取得 CodeAgent 维护锁失败"
+    );
+    assert!(expired.get(), "截止时间必须在争锁等待期间到达");
     let held = Cell::new(Some(held));
     let acquired = acquire_control_lock(open(), || false, || {
         drop(held.take().expect("exactly one retry before release"));
@@ -714,14 +793,13 @@ fn manual_client_can_retry_a_timed_out_check_while_background_recovers() {
     let root = tempfile::tempdir().unwrap();
     let request = sync_request_path(root.path(), 42);
     let db = memory_db();
-    save_auto_sync_to(&db, false).unwrap();
     let publish = |state: &Status| publish_to(&db, state);
     let mut service = ServicePoll::new(Some(&db), 42, publish);
     let intake = Intake::default();
     let client = create_sync_request(&request).unwrap();
     service.tick(
-        &intake, &request, Ok((60, false)),
-        || (CheckResult::ReadFailed, "first attempt".into(), Instant::now()),
+        &intake, &request, Instant::now(),
+        |_| (Err(Failure::sync(CheckResult::ReadFailed, "测试详情")), "first attempt".into()),
         |_| Err("SQLite write failed".into()),
     );
     assert_eq!(
@@ -731,8 +809,8 @@ fn manual_client_can_retry_a_timed_out_check_while_background_recovers() {
 
     let client = create_sync_request(&request).unwrap();
     service.tick(
-        &intake, &request, Ok((60, false)),
-        || (CheckResult::Updated, "second attempt".into(), Instant::now()),
+        &intake, &request, Instant::now(),
+        |_| (Ok(CheckResult::Updated), "second attempt".into()),
         publish,
     );
     wait_for_sync(client, || Ok(true), || true, || panic!("second attempt already published")).unwrap();
@@ -750,19 +828,19 @@ fn manual_receipt_reports_its_own_failure_even_after_a_new_periodic_check() {
     let client = create_sync_request(&request).unwrap();
 
     service.tick(
-        &intake, &request, Ok((1, true)),
-        || (CheckResult::DecryptFailed, "manual check".into(), Instant::now() - Duration::from_secs(1)),
+        &intake, &request, Instant::now(),
+        |_| (Err(Failure::sync(CheckResult::DecryptFailed, "测试详情")), "manual check".into()),
         |_| Err("SQLite write failed".into()),
     );
     service.tick(
-        &intake, &request, Ok((1, true)),
-        || (CheckResult::Updated, "periodic check".into(), Instant::now()),
+        &intake, &request, Instant::now() + PERIOD,
+        |_| (Ok(CheckResult::Updated), "periodic check".into()),
         publish,
     );
     assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("periodic check"));
     assert_eq!(
         wait_for_sync(client, || Ok(true), || true, || panic!("expected this request's receipt")).unwrap_err(),
-        CheckResult::DecryptFailed.text()
+        "业务测试成功，凭证同步失败：测试详情"
     );
 }
 
@@ -790,8 +868,8 @@ fn manual_client_waits_until_the_started_service_publishes_its_check() {
             if let Some(service) = &mut service {
                 let service: &mut ServicePoll = service;
                 assert!(request.exists());
-                service.tick(&Intake::default(), &request, Ok((60, false)), || {
-                    (CheckResult::Updated, "updated manually".into(), Instant::now())
+                service.tick(&Intake::default(), &request, Instant::now(), |_| {
+                    (Ok(CheckResult::Updated), "updated manually".into())
                 }, publish_state);
             } else {
                 assert!(!request.exists(), "no sync request before the service is ready");
@@ -819,7 +897,6 @@ fn manual_client_can_retry_after_background_stops_before_publishing() {
     drop(control);
     let lock = Cell::new(Some(lock));
     let db = service_db(root).unwrap();
-    save_auto_sync_to(&db, false).unwrap();
     let mut service = ServicePoll::new(Some(&db), 42, |state| publish(root, state));
 
     let result = sync_local_now_with(
@@ -828,8 +905,8 @@ fn manual_client_can_retry_after_background_stops_before_publishing() {
         || panic!("background already running"),
         || {
             service.tick(
-                &Intake::default(), &request, Ok((60, false)),
-                || (CheckResult::Unchanged, "old result".into(), Instant::now()),
+                &Intake::default(), &request, Instant::now(),
+                |_| (Ok(CheckResult::Unchanged), "old result".into()),
                 |_| Err("SQLite write failed".into()),
             );
             drop(lock.take().unwrap());
@@ -847,8 +924,8 @@ fn manual_client_can_retry_after_background_stops_before_publishing() {
         || Ok(root.to_owned()),
         || panic!("background already running"),
         || service.tick(
-            &Intake::default(), &request, Ok((60, false)),
-            || (CheckResult::Updated, "new result".into(), Instant::now()),
+            &Intake::default(), &request, Instant::now(),
+            |_| (Ok(CheckResult::Updated), "new result".into()),
             |state| publish(root, state),
         ),
     ).unwrap();
@@ -860,7 +937,6 @@ fn manual_client_targets_the_live_backend_when_initial_status_is_stale() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let db = service_db(root).unwrap();
-    save_auto_sync_to(&db, false).unwrap();
     publish_to(&db, &Status { running: true, pid: Some(42), ..Status::default() }).unwrap();
     let (control, _service) = prepare_service(root, 43).unwrap().unwrap();
     drop(control);
@@ -874,8 +950,8 @@ fn manual_client_targets_the_live_backend_when_initial_status_is_stale() {
         || {
             assert!(!sync_request_path(root, 42).exists(), "request sent to a dead backend");
             service.tick(
-                &Intake::default(), &request, read_schedule(&db),
-                || (CheckResult::Updated, "replacement backend".into(), Instant::now()),
+                &Intake::default(), &request, Instant::now(),
+                |_| (Ok(CheckResult::Updated), "replacement backend".into()),
                 |state| publish(root, state),
             );
         },
@@ -888,23 +964,22 @@ fn a_slow_admitted_check_does_not_hold_a_timed_out_request_slot() {
     let root = tempfile::tempdir().unwrap();
     let request = sync_request_path(root.path(), 42);
     let db = memory_db();
-    save_auto_sync_to(&db, false).unwrap();
     let publish = |state: &Status| publish_to(&db, state);
     let mut service = ServicePoll::new(Some(&db), 42, publish);
     let intake = Intake::default();
     let client = create_sync_request(&request).unwrap();
     let next_client = Cell::new(None);
 
-    service.tick(&intake, &request, read_schedule(&db), || {
+    service.tick(&intake, &request, Instant::now(), |_| {
         assert_eq!(
             wait_for_sync(client, || Ok(true), || false, || panic!("deadline")).unwrap_err(),
             "等待 CodeAgent 凭据同步结果超时，结果未确认"
         );
         next_client.set(Some(create_sync_request(&request).unwrap()));
-        (CheckResult::ReadFailed, "expired request".into(), Instant::now())
+        (Err(Failure::sync(CheckResult::ReadFailed, "测试详情")), "expired request".into())
     }, publish);
-    service.tick(&intake, &request, read_schedule(&db), || {
-        (CheckResult::Updated, "new request".into(), Instant::now())
+    service.tick(&intake, &request, Instant::now(), |_| {
+        (Ok(CheckResult::Updated), "new request".into())
     }, publish);
     wait_for_sync(next_client.take().unwrap(), || Ok(true), || true, || panic!("new result already published")).unwrap();
     assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("new request"));
@@ -940,26 +1015,25 @@ fn manual_check_retries_publication_without_rechecking_and_honors_exit_pause() {
     let root = tempfile::tempdir().unwrap();
     let request = sync_request_path(root.path(), 42);
     let connection = memory_db();
-    save_auto_sync_to(&connection, false).unwrap();
     let publish = |state: &Status| publish_to(&connection, state);
     let intake = Intake::default();
     let mut poll = ServicePoll::new(Some(&connection), 42, publish);
     let client = create_sync_request(&request).unwrap();
     intake.phase(Phase::Prepare);
     poll.tick(
-        &intake, &request, Ok((DEFAULT_INTERVAL, false)),
-        || panic!("credential admission paused"),
+        &intake, &request, Instant::now(),
+        |_| panic!("credential admission paused"),
         |_| panic!("no state change while paused"),
     );
     assert!(request.is_file());
     intake.phase(Phase::Cancel);
     let broken_db = Connection::open_in_memory().unwrap();
     poll.tick(
-        &intake, &request, Err("settings database unavailable".into()),
-        || {
+        &intake, &request, Instant::now(),
+        |_| {
             assert_eq!(intake.phase(Phase::Prepare), ["CodeAgent 凭据维护"]);
             intake.phase(Phase::Cancel);
-            (CheckResult::DecryptFailed, "check timestamp".into(), Instant::now())
+            (Err(Failure::sync(CheckResult::DecryptFailed, "测试详情")), "check timestamp".into())
         },
         |state| publish_to(&broken_db, state),
     );
@@ -967,8 +1041,8 @@ fn manual_check_retries_publication_without_rechecking_and_honors_exit_pause() {
     assert_eq!(read_record(&connection).unwrap().result, CheckResult::Waiting);
 
     poll.tick(
-        &intake, &request, Ok((90, false)),
-        || panic!("pending publication must not re-check a manual request"),
+        &intake, &request, Instant::now(),
+        |_| panic!("pending publication must not re-check a manual request"),
         |state| {
             assert!(request.is_file(), "request remains until status is published");
             publish(state)
@@ -976,13 +1050,13 @@ fn manual_check_retries_publication_without_rechecking_and_honors_exit_pause() {
     );
     assert_eq!(
         wait_for_sync(client, || Ok(true), || true, || panic!("result already published")).unwrap_err(),
-        CheckResult::DecryptFailed.text()
+        "业务测试成功，凭证同步失败：测试详情"
     );
     assert!(!request.exists());
     let recorded = read_record(&connection).unwrap();
     assert_eq!(recorded.result, CheckResult::DecryptFailed);
     assert_eq!(recorded.last_check.as_deref(), Some("check timestamp"));
-    assert_eq!(recorded.interval_seconds, 90);
+    assert_eq!(recorded.interval_seconds, 1800);
 
     poll.finish(publish);
     let stopped = read_record(&connection).unwrap();
@@ -997,12 +1071,10 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let db = service_db(root).unwrap();
-        save_auto_sync_to(&db, false).unwrap();
         publish_to(&db, &Status { result: CheckResult::Updated, ..Status::default() }).unwrap();
         let lock = std::sync::OnceLock::new();
         let command_intake = RefCell::new(None);
         let request = sync_request_path(root, 42);
-        let timestamp = Instant::now();
         let mut client = None;
         let mut polls = 0;
         let checks = Cell::new(0);
@@ -1016,9 +1088,10 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
                 Ok(())
             },
             |_, _| (),
-            || {
+            |_| {
                 checks.set(checks.get() + 1);
-                (CheckResult::Unchanged, "manual check".into(), timestamp)
+                let result = if checks.get() == 1 { CheckResult::Updated } else { CheckResult::Unchanged };
+                (Ok(result), "manual check".into())
             },
             || {
                 polls += 1;
@@ -1027,19 +1100,19 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
                 assert!(running_at(root).unwrap());
                 match polls {
                     1 => {
-                        assert_eq!(checks.get(), 0);
+                        assert_eq!(checks.get(), 1);
                         assert_eq!(status.result, CheckResult::Updated);
                         db.execute_batch("BEGIN IMMEDIATE").unwrap();
                         client = Some(create_sync_request(&request).unwrap());
                     }
                     2 => {
-                        assert_eq!(checks.get(), 1);
+                        assert_eq!(checks.get(), 2);
                         assert_eq!(status.result, CheckResult::Updated);
                         assert!(request.is_file());
                         db.execute_batch("COMMIT").unwrap();
                     }
                     3 => {
-                        assert_eq!(checks.get(), 1);
+                        assert_eq!(checks.get(), 2);
                         assert_eq!(status.result, CheckResult::Unchanged);
                         wait_for_sync(client.take().unwrap(), || Ok(true), || true, || panic!("result already published")).unwrap();
                         assert!(!request.exists());
@@ -1070,41 +1143,23 @@ fn service_cycle_retries_locked_status_then_observes_both_shutdown_modes() {
 }
 
 #[test]
-fn service_recovers_from_initial_storage_failure_without_overriding_saved_pause() {
+fn service_recovers_from_initial_storage_failure_without_skipping_maintenance() {
     let root = tempfile::tempdir().unwrap();
     let request = sync_request_path(root.path(), 42);
     let broken = Connection::open_in_memory().unwrap();
     let mut poll = ServicePoll::new(Some(&broken), 42, |state| publish_to(&broken, state));
     let intake = Intake::default();
     let db = memory_db();
-    save_auto_sync_to(&db, false).unwrap();
-    let publish = |state: &Status| publish_to(&db, state);
-    poll.tick(
-        &intake, &request, Err("storage unavailable".into()),
-        || panic!("unreadable storage must not override a possible saved pause"),
+    let now = Instant::now();
+    poll.tick(&intake, &request, now,
+        |_| (Ok(CheckResult::Updated), "first check".into()),
         |_| Err("storage unavailable".into()),
     );
-    poll.tick(
-        &intake, &request, read_schedule(&db),
-        || panic!("recovered settings have automatic sync paused"),
-        publish,
-    );
+    poll.tick(&intake, &request, now,
+        |_| panic!("不能为了补写状态重复执行命令"), |state| publish_to(&db, state));
     let record = read_record(&db).unwrap();
-    assert_eq!(record.interval_seconds, DEFAULT_INTERVAL);
-    assert_eq!(record.result, CheckResult::Waiting);
+    assert_eq!(record.interval_seconds, 1800);
+    assert_eq!(record.result, CheckResult::Updated);
     assert_eq!(record.pid, Some(42));
-
-    poll.tick(
-        &intake, &request, Ok((60, true)),
-        || (CheckResult::Updated, "first check".into(), Instant::now()),
-        publish,
-    );
-    poll.tick(
-        &intake, &request, Ok((u64::MAX, true)),
-        || panic!("next periodic check is not due"),
-        publish,
-    );
-    assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("first check"));
-
-    poll.finish(publish);
+    assert_eq!(record.last_check.as_deref(), Some("first check"));
 }

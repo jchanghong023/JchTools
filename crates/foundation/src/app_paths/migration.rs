@@ -455,7 +455,7 @@ fn verify(source: &Connection, snapshot: &Connection) -> Result<(), String> {
     let mut tables = source.prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name").map_err(failed)?;
     let mut rows = tables.query([]).map_err(failed)?;
     let mut any_table = false;
-    // 与备份页一起保留版本、主键、预置标记及查询关系；逐表确认记录数量。
+    // 快照保留原库结构、主键和迁移所需的旧字段；逐表确认记录数量。
     while let Some(row) = rows.next().map_err(failed)? {
         any_table = true;
         let table: String = row.get(0).map_err(failed)?;

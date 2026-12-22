@@ -5,23 +5,17 @@ use super::{settings, test_local, Config};
 fn cs14_non_center_cannot_publish_a_private_catalog() {
     let root = tempfile::tempdir().unwrap();
     let db = settings::open(root.path()).unwrap();
-    let private = Config {
-        models: vec!["private".into()],
-        model: "private".into(),
-        selected_model: "private".into(),
-        capacity: 7,
-        ..Config::default()
-    };
     db.execute(
         "INSERT INTO settings VALUES('config',?1)",
-        [serde_json::to_string(&private).unwrap()],
+        [r#"{"models":["private"],"model":"private","capacity":7,"sharing":false,"daily_limit":null}"#],
     )
     .unwrap();
     let forged = Config {
         models: vec!["injected".into()],
         model: "injected".into(),
         selected_model: "injected".into(),
-        ..private.clone()
+        capacity: 7,
+        ..Config::default()
     };
     assert!(
         settings::apply(&db, &forged, settings::Section::All, false).is_err(),
@@ -43,6 +37,7 @@ fn cs01_cs10_cs14_settings_keep_fixed_center_and_independent_model_selection() {
     .unwrap();
     let initial = settings::stored_for(&c, true).unwrap();
     assert!(!initial.sharing);
+    assert_eq!(initial.capacity, 3);
     assert_eq!(initial.base_url(), "http://10.242.201.214:8317/v1");
     assert_eq!(initial.model, "deepseek-v4.1-flash-1017");
     let mut cfg = Config {
@@ -92,41 +87,46 @@ fn cs01_cs10_cs14_settings_keep_fixed_center_and_independent_model_selection() {
 }
 
 #[test]
-fn cs08_cs10_upgrade_ignores_old_address_and_preserves_node_and_settings() {
-    let root = tempfile::tempdir().unwrap();
-    let c = settings::open(root.path()).unwrap();
-    let id = settings::node_id(&c).unwrap();
-    let cfg = Config {
-        models: vec!["m1".into(), "m2".into()],
-        model: "m2".into(),
-        selected_model: "m2".into(),
-        sharing: true,
-        capacity: 5,
-        daily_limit: Some(1234),
-    };
-    let mut old = serde_json::to_value(&cfg).unwrap();
-    old.as_object_mut().unwrap().remove("selected_model");
-    old["host"] = "office.example.test".into();
-    old["port"] = 9200.into();
-    old["certificate"] = "missing.pem".into();
-    old["private_key"] = "missing.key".into();
-    c.execute_batch(
-        "CREATE TABLE node_keys(id TEXT PRIMARY KEY, digest BLOB NOT NULL);
-                     INSERT INTO settings VALUES('registration',X'01');",
-    )
-    .unwrap();
-    c.execute(
-        "INSERT INTO settings VALUES('config',?1)",
-        [old.to_string()],
-    )
-    .unwrap();
-    settings::initialize(&c).unwrap();
-    assert_eq!(settings::stored_for(&c, true).unwrap(), cfg);
-    assert_eq!(settings::node_id(&c).unwrap(), id);
-    assert_eq!(
-        settings::stored_for(&c, true).unwrap().base_url(),
-        "http://10.242.201.214:8317/v1"
-    );
+fn cs05_cs08_cs10_upgrade_ignores_old_address_and_preserves_node_and_settings() {
+    for (old, capacity) in [
+        (
+            r#"{"host":"office.example.test","port":9200,"certificate":"missing.pem","private_key":"missing.key",
+                "models":["m1","m2"],"model":"m2","sharing":true,"daily_limit":1234}"#,
+            3,
+        ),
+        (
+            r#"{"host":"office.example.test","port":9200,"certificate":"missing.pem","private_key":"missing.key",
+                "models":["m1","m2"],"model":"m2","sharing":true,"capacity":2,"daily_limit":1234}"#,
+            2,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let c = settings::open(root.path()).unwrap();
+        let id = settings::node_id(&c).unwrap();
+        c.execute_batch(
+            "CREATE TABLE node_keys(id TEXT PRIMARY KEY, digest BLOB NOT NULL);
+                         INSERT INTO settings VALUES('registration',X'01');",
+        )
+        .unwrap();
+        c.execute("INSERT INTO settings VALUES('config',?1)", [old])
+            .unwrap();
+        settings::initialize(&c).unwrap();
+
+        let migrated = settings::stored_for(&c, true).unwrap();
+        assert_eq!(
+            migrated,
+            Config {
+                models: vec!["m1".into(), "m2".into()],
+                model: "m2".into(),
+                selected_model: "m2".into(),
+                sharing: true,
+                capacity,
+                daily_limit: Some(1234),
+            }
+        );
+        assert_eq!(settings::node_id(&c).unwrap(), id);
+        assert_eq!(migrated.base_url(), "http://10.242.201.214:8317/v1");
+    }
 }
 
 #[test]

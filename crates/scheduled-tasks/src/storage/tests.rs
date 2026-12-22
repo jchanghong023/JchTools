@@ -202,7 +202,7 @@ fn history_finish_and_read_log_roundtrip() {
     let task = task_at(root.path(), "历史任务");
     let id = save(&task).unwrap();
     request_run(id).unwrap();
-    let starts = poll(|| None).unwrap();
+    let starts = poll().unwrap();
     assert_eq!(starts.len(), 1);
     let start = &starts[0];
     assert_eq!(start.task.id, id);
@@ -296,7 +296,7 @@ fn decode_log_utf8_lossy() {
 }
 
 #[test]
-fn recover_interrupts_and_advances_and_presets_once() {
+fn recover_interrupts_and_advances_without_creating_a_preset() {
     let root = TestStateRoot::new();
     let task = task_at(root.path(), "恢复任务");
     let id = save(&task).unwrap();
@@ -335,55 +335,9 @@ fn recover_interrupts_and_advances_and_presets_once() {
     assert!(!recovered.running);
     assert!(recovered.next_run.unwrap() > before, "漏跑周期被推进到未来");
 
-    let presets: Vec<_> = snapshot
-        .tasks
-        .iter()
-        .filter(|entry| entry.task.name == "codeagent")
-        .collect();
-    assert_eq!(presets.len(), 1, "CodeAgent 预置任务恰好一个");
-    assert_eq!(presets[0].task.command, REFRESH_COMMAND);
-    assert!(presets[0].next_run.is_some());
-
-    recover().unwrap();
-    let again = Observer::open().unwrap().list().unwrap();
-    assert_eq!(
-        again
-            .tasks
-            .iter()
-            .filter(|entry| entry.task.name == "codeagent")
-            .count(),
-        1,
-        "重复恢复不重复建预置任务"
-    );
-}
-
-#[test]
-fn recover_duplicate_name_blocks_preset_creation() {
-    let root = TestStateRoot::new();
-    let mine = task_at(root.path(), "CodeAgent");
-    let id = save(&mine).unwrap();
-    recover().unwrap();
-    recover().unwrap();
-    let db = open().unwrap();
-    let null_preset: i64 = db
-        .query_row(
-            "SELECT count(*) FROM codeagent_refresh WHERE task_id IS NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(null_preset, 1);
-    drop(db);
-    let snapshot = Observer::open().unwrap().list().unwrap();
     assert_eq!(snapshot.tasks.len(), 1);
-    assert_eq!(snapshot.tasks[0].task.id, id);
-    assert!(
-        snapshot
-            .tasks
-            .iter()
-            .all(|entry| entry.task.command != REFRESH_COMMAND),
-        "已有同名任务时不创建刷新预置任务"
-    );
+    recover().unwrap();
+    assert_eq!(crate::list().unwrap().tasks.len(), 1);
 }
 
 #[test]
@@ -413,21 +367,13 @@ fn poll_manual_periodic_running_and_disabled() {
         .unwrap();
     }
 
-    let starts = poll(|| None).unwrap();
+    let starts = poll().unwrap();
     let ids: Vec<i64> = starts.iter().map(|start| start.task.id).collect();
     assert!(ids.contains(&manual_id));
     assert!(ids.contains(&periodic_id));
     assert!(!ids.contains(&running_id), "运行中任务不重复启动");
-    assert!(
-        starts
-            .iter()
-            .find(|start| start.task.id == manual_id)
-            .map(|start| start.prepare_directory)
-            == Some(false),
-        "非预置任务不准备目录"
-    );
 
-    assert!(poll(|| None).unwrap().is_empty(), "下一轮无到期任务");
+    assert!(poll().unwrap().is_empty(), "下一轮无到期任务");
     let db = open().unwrap();
     assert_eq!(
         raw_one(&db, "SELECT manual FROM tasks WHERE id=?1", manual_id),
@@ -444,44 +390,6 @@ fn poll_manual_periodic_running_and_disabled() {
     assert!(triggers.contains(&"周期".to_string()));
     let running_next = raw_one(&db, "SELECT next_run FROM tasks WHERE id=?1", running_id).unwrap();
     assert!(running_next > now(), "运行中任务到期仍推进下次运行");
-}
-
-#[test]
-fn poll_adopts_merge_eligible_refresh() {
-    let _root = TestStateRoot::new();
-    recover().unwrap();
-    let preset_id = Observer::open()
-        .unwrap()
-        .list()
-        .unwrap()
-        .tasks
-        .into_iter()
-        .find(|entry| entry.task.name == "codeagent")
-        .unwrap()
-        .task
-        .id;
-    {
-        let db = open().unwrap();
-        db.execute(
-            "UPDATE tasks SET next_run=?1 WHERE id=?2",
-            rusqlite::params![now() - 1_000, preset_id],
-        )
-        .unwrap();
-    }
-    let starts = poll(|| Some(42_424)).unwrap();
-    assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0].task.id, preset_id);
-    assert_eq!(starts[0].started, 42_424, "认领执行沿用原开始时间");
-    assert!(starts[0].prepare_directory);
-    #[cfg(windows)]
-    {
-        assert!(starts[0].merge_eligible);
-        assert!(starts[0].adopted);
-        assert!(still_merge_eligible(preset_id).unwrap());
-        assert!(!still_merge_eligible(999_999).unwrap());
-        set_enabled(preset_id, false).unwrap();
-        assert!(!still_merge_eligible(preset_id).unwrap());
-    }
 }
 
 #[test]
@@ -511,7 +419,7 @@ fn poll_retention_keeps_latest_hundred_runs() {
 
     request_run(id).unwrap();
     let trace = crate::trace_fixture::events(|| {
-        assert_eq!(poll(|| None).unwrap().len(), 1);
+        assert_eq!(poll().unwrap().len(), 1);
     });
     let db = open().unwrap();
     let count: i64 = db
@@ -546,7 +454,7 @@ fn stop_requested_matches_running_pair() {
     let task = task_at(root.path(), "停止查询");
     let id = save(&task).unwrap();
     request_run(id).unwrap();
-    let starts = poll(|| None).unwrap();
+    let starts = poll().unwrap();
     let run_id = starts[0].run_id;
     assert!(!stop_requested(id, run_id).unwrap());
     assert!(
@@ -567,7 +475,7 @@ fn finish_only_clears_matching_run() {
     let task = task_at(root.path(), "完成清理");
     let id = save(&task).unwrap();
     request_run(id).unwrap();
-    let starts = poll(|| None).unwrap();
+    let starts = poll().unwrap();
     let run_id = starts[0].run_id;
     finish(id, run_id + 999, starts[0].started, now(), "成功", Some(0)).unwrap();
     assert!(
@@ -580,62 +488,165 @@ fn finish_only_clears_matching_run() {
     assert_eq!(snapshot.tasks[0].last_result, "失败");
 }
 
-#[test]
-fn merge_eligible_requires_every_fixed_field() {
-    let _root = TestStateRoot::new();
-    let mut task = refresh_task().unwrap();
-    let directory = task.working_directory.clone();
-    assert!(merge_eligible(&task, Some(&directory)));
-    assert!(!merge_eligible(&task, None));
-    assert!(!merge_eligible(&task, Some("elsewhere")));
-    task.enabled = false;
-    assert!(!merge_eligible(&task, Some(&directory)));
-    task.enabled = true;
-    task.environment.insert("A".into(), "1".into());
-    assert!(!merge_eligible(&task, Some(&directory)));
-    task.environment.clear();
-    task.timeout_seconds = Some(5);
-    assert!(!merge_eligible(&task, Some(&directory)));
-    task.timeout_seconds = None;
-    task.shell = "powershell.exe".into();
-    assert!(!merge_eligible(&task, Some(&directory)));
-    task.shell = "CMD.EXE".into();
-    assert!(
-        merge_eligible(&task, Some(&directory)),
-        "shell 大小写不敏感"
-    );
+const LEGACY_PRESET_COMMAND: &str = "codeagent -p hello";
+
+fn legacy_database() -> Connection {
+    let db = Connection::open(data_dir().unwrap().join("scheduled-tasks.sqlite3")).unwrap();
+    db.execute_batch(include_str!("fixtures/legacy_schema.sql")).unwrap();
+    db
+}
+
+fn legacy_config(id: i64, name: &str, command: &str, directory: &str) -> String {
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "command": command,
+        "working_directory": directory,
+        "interval": 5,
+        "unit": "Minutes",
+        "enabled": true,
+        "shell": "cmd.exe",
+        "environment": {},
+        "timeout_seconds": null,
+    })
+    .to_string()
+}
+
+fn insert_legacy_task(db: &Connection, id: i64, name: &str, command: &str, dir: &Path) {
+    let config = legacy_config(id, name, command, &dir.to_string_lossy());
+    db.execute(
+        "INSERT INTO tasks(id,config,enabled,next_run,manual) VALUES(?1,?2,1,1,1)",
+        params![id, config],
+    )
+    .unwrap();
+}
+
+fn mark_legacy_builtin(db: &Connection, id: i64, dir: &Path) {
+    db.execute(
+        "INSERT INTO codeagent_refresh(singleton,task_id,directory) VALUES(1,?1,?2)",
+        params![id, dir.to_string_lossy().as_ref()],
+    )
+    .unwrap();
+}
+
+fn insert_legacy_run(
+    db: &Connection,
+    task_id: i64,
+    run_id: i64,
+    name: &str,
+    stdout: &str,
+    stderr: &str,
+) -> PathBuf {
+    let config = legacy_config(task_id, name, "old command", "old folder");
+    db.execute(
+        "INSERT INTO runs(id,task_id,started,ended,duration,trigger,status,exit_code,command,directory,config)
+         VALUES(?1,?2,1000,1250,250,'手动','成功',0,'old command','old folder',?3)",
+        params![run_id, task_id, config],
+    )
+    .unwrap();
+    let logs = data_dir().unwrap().join("scheduled-tasks-logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut bytes = (stdout.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(stdout.as_bytes());
+    bytes.extend_from_slice(stderr.as_bytes());
+    let log = logs.join(format!("{run_id}.log"));
+    std::fs::write(&log, &bytes).unwrap();
+    log
+}
+
+fn assert_legacy_history(task_id: i64, run_id: i64, stdout: &str, stderr: &str) {
+    let history = crate::history(task_id).unwrap();
+    let run = history.iter().find(|run| run.id == run_id).unwrap();
+    assert_eq!(run.task_id, task_id);
+    assert_eq!((run.started_at, run.ended_at, run.duration_ms), (1000, Some(1250), Some(250)));
+    assert_eq!((run.trigger.as_str(), run.status.as_str(), run.exit_code), ("手动", "成功", Some(0)));
+    assert_eq!((run.command.as_str(), run.working_directory.as_str()), ("old command", "old folder"));
+    let log = crate::read_log(run_id).unwrap();
+    assert_eq!((log.stdout.as_str(), log.stderr.as_str()), (stdout, stderr));
 }
 
 #[test]
-fn opens_legacy_preset_and_history_with_their_original_log() {
+fn upgrade_retires_only_the_registered_builtin_before_dispatch() {
     let root = TestStateRoot::new();
-    let old = Connection::open(root.path().join("scheduled-tasks.sqlite3")).unwrap();
-    old.execute_batch(include_str!("../schema.sql")).unwrap();
-    let task = task_at(root.path(), "旧预置");
-    let json = serde_json::to_string(&task).unwrap();
-    old.execute(
-        "INSERT INTO tasks(id,config,enabled) VALUES(7,?1,0)",
-        [&json],
-    ).unwrap();
-    old.execute("INSERT INTO codeagent_refresh(singleton,task_id) VALUES(1,7)", []).unwrap();
-    old.execute(
-        "INSERT INTO runs(id,task_id,started,trigger,status,command,directory,config)
-         VALUES(42,7,0,'手动','成功','old command','old folder',?1)",
-        [&json],
-    ).unwrap();
-    let logs = root.path().join("scheduled-tasks-logs");
-    std::fs::create_dir(&logs).unwrap();
-    let mut bytes = 3_u64.to_le_bytes().to_vec();
-    bytes.extend_from_slice(b"oldstderr");
-    std::fs::write(logs.join("42.log"), &bytes).unwrap();
-    assert!(!crate::list().unwrap().tasks.into_iter().find(|status| status.task.id == 7).unwrap().task.enabled);
+    let old = legacy_database();
+    insert_legacy_task(&old, 7, "codeagent", LEGACY_PRESET_COMMAND, root.path());
+    mark_legacy_builtin(&old, 7, root.path());
+    let retired_log = insert_legacy_run(&old, 7, 42, "codeagent", "builtin out", "builtin err");
+    let users = [
+        (8, 43, "codeagent", "echo ok", "same name out", "same name err"),
+        (9, 44, "我的刷新", LEGACY_PRESET_COMMAND, "same command out", "same command err"),
+        (10, 45, "codeagent", LEGACY_PRESET_COMMAND, "identical out", "identical err"),
+    ];
+    for (id, run_id, name, command, stdout, stderr) in users {
+        insert_legacy_task(&old, id, name, command, root.path());
+        insert_legacy_run(&old, id, run_id, name, stdout, stderr);
+    }
+    drop(old);
+
+    let mut claimed: Vec<_> = poll()
+        .unwrap()
+        .into_iter()
+        .map(|start| (start.task.id, start.task.name, start.task.command))
+        .collect();
+    claimed.sort_unstable_by_key(|task| task.0);
+    let expected = users.map(|(id, _, name, command, _, _)| {
+        (id, name.to_owned(), command.to_owned())
+    });
+    assert_eq!(claimed, expected, "不能认领旧内置，用户任务仍按原命令执行");
+    let visible: Vec<_> = crate::list()
+        .unwrap()
+        .tasks
+        .into_iter()
+        .map(|status| status.task.id)
+        .collect();
+    assert_eq!(visible, [8, 9, 10]);
+    assert!(crate::history(7).unwrap().is_empty());
+    assert!(!retired_log.exists());
+    assert!(crate::run_now(7).is_err());
+    for (id, run_id, _, _, stdout, stderr) in users {
+        assert_legacy_history(id, run_id, stdout, stderr);
+    }
+}
+
+#[test]
+fn upgrade_retires_builtin_even_when_an_old_log_cannot_be_removed() {
+    let root = TestStateRoot::new();
+    let old = legacy_database();
+    insert_legacy_task(&old, 7, "codeagent", LEGACY_PRESET_COMMAND, root.path());
+    mark_legacy_builtin(&old, 7, root.path());
+    let log = insert_legacy_run(&old, 7, 42, "codeagent", "old", "stderr");
+    drop(old);
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let events = crate::trace_fixture::events(|| {
+        assert!(crate::list().unwrap().tasks.is_empty());
+    });
+    assert!(events.iter().any(|event| event.get("event") == Some("scheduled_log_cleanup_failed")
+        && event.get("stage") == Some("retire") && event.get("run_id") == Some("42")));
+    assert!(log.is_dir(), "不能递归删除碰巧同名的目录");
+    assert!(poll().unwrap().is_empty());
+}
+
+#[test]
+fn upgrade_preserves_the_builtin_edited_into_a_different_command_and_its_history() {
+    let root = TestStateRoot::new();
+    let old = legacy_database();
+    insert_legacy_task(&old, 7, "codeagent", "echo owned", root.path());
+    mark_legacy_builtin(&old, 7, root.path());
+    let log_path = insert_legacy_run(&old, 7, 42, "codeagent", "old", "stderr");
+    drop(old);
+
+    let edited = Task {
+        id: 7,
+        command: "echo owned".into(),
+        ..task_at(root.path(), "codeagent")
+    };
+    let visible = crate::list().unwrap().tasks;
+    assert_eq!(visible[0].task, edited);
     assert_eq!(crate::history(7).unwrap()[0].id, 42);
-    let log = crate::read_log(42).unwrap();
-    assert_eq!((log.stdout.as_str(), log.stderr.as_str()), ("old", "stderr"));
-    assert_eq!(open().unwrap().query_row(
-        "SELECT task_id FROM codeagent_refresh WHERE singleton=1", [], |row| row.get::<_, i64>(0)
-    ).unwrap(), 7);
-    assert_eq!(std::fs::read(logs.join("42.log")).unwrap(), bytes);
+    assert_legacy_history(7, 42, "old", "stderr");
+    assert!(log_path.is_file());
+    assert_eq!(poll().unwrap()[0].task, edited);
 }
 
 #[test]
@@ -658,12 +669,10 @@ fn first_save_survives_concurrent_database_initialization() {
 }
 
 #[test]
-fn refresh_codeagent_cancelled_or_unreachable_is_false() {
-    let _root = TestStateRoot::new();
-    assert!(!crate::refresh_codeagent(&|| true));
-    assert!(
-        !crate::refresh_codeagent(&|| false),
-        "后台未运行时不连接、不启动任何东西"
+fn refresh_codeagent_reports_cancellation_before_starting() {
+    assert_eq!(
+        crate::refresh_codeagent(&|| true).unwrap_err(),
+        "CodeAgent 刷新已取消"
     );
 }
 
@@ -676,7 +685,7 @@ fn unreadable_database_and_log_paths_are_reported_without_losing_committed_histo
     std::fs::remove_file(&db_path).unwrap();
     let id = crate::save(&task_at(root.path(), "日志故障")).unwrap();
     crate::run_now(id).unwrap();
-    let start = poll(|| None).unwrap().pop().unwrap();
+    let start = poll().unwrap().pop().unwrap();
     finish(
         id,
         start.run_id,
@@ -736,7 +745,7 @@ fn disabling_an_existing_task_through_save_clears_its_due_plan() {
     assert_eq!(crate::save(&task).unwrap(), task.id);
     assert_eq!(crate::list().unwrap().tasks[0].next_run, None);
     assert!(
-        poll(|| None).unwrap().is_empty(),
+        poll().unwrap().is_empty(),
         "停用保存后不再认领已到期计划"
     );
 }
@@ -746,7 +755,7 @@ fn a_created_but_empty_log_is_readable_while_capture_has_not_flushed() {
     let root = TestStateRoot::new();
     let id = crate::save(&task_at(root.path(), "空日志")).unwrap();
     crate::run_now(id).unwrap();
-    let start = poll(|| None).unwrap().pop().unwrap();
+    let start = poll().unwrap().pop().unwrap();
     let writer = LogWriter::new(start.run_id).unwrap();
     let log = crate::read_log(start.run_id).unwrap();
     assert!(log.stdout.is_empty() && log.stderr.is_empty());

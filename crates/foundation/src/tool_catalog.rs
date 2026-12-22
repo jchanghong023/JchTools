@@ -119,7 +119,7 @@ catalog! { Tool, ToolDescriptor, TOOLS;
     RedZoneClipboard { id: "red-zone-clipboard", name: "红区粘贴板", category: Developer, owner: Background, close: KeepRunning, sections: &[],
         summary: "手动启停 · 上传最新复制的文字或图片 · 查看最近记录" },
     CodeAgent { id: "codeagent", name: "CodeAgent", category: Developer, owner: Mixed, close: ForegroundOnly, sections: &[],
-        summary: "本地 Token 自动维护 · 内网模型共享与用量统计" },
+        summary: "本机凭据自动维护 · 内网模型共享与用量统计" },
     ScheduledTasks { id: "scheduled-tasks", name: "定时任务", category: Developer, owner: Background, close: KeepRunning, sections: &[],
         summary: "按周期执行命令 · 独立后台 · 执行日志" },
     SystemPressure { id: "system-pressure", name: "系统压力记录", category: Developer, owner: Background, close: KeepRunning, sections: &[],
@@ -154,8 +154,8 @@ catalog! { CapabilityKey, CapabilityDescriptor, CAPABILITIES;
         trigger: "主窗口首屏后接入，按任务配置触发", location: "定时任务", owner: Background, close: KeepRunning },
     CrossClipboardReceive { id: "cross-clipboard-receive", tool: Some(Tool::CrossClipboard), name: "跨机接收", activation: Foreground,
         trigger: "主窗口首屏后按接收设置启动", location: "跨机剪贴板", owner: Background, close: KeepRunning },
-    CodeAgentToken { id: "codeagent-token", tool: Some(Tool::CodeAgent), name: "CodeAgent Token 维护", activation: Manual,
-        trigger: "按本机 Token 维护设置和凭据条件运行", location: "CodeAgent · Token 维护", owner: Background, close: KeepRunning },
+    CodeAgentToken { id: "codeagent-token", tool: Some(Tool::CodeAgent), name: "CodeAgent 凭据维护", activation: Foreground,
+        trigger: "主窗口首屏后自动启动，不依赖模型共享或定时任务", location: "CodeAgent · 凭据维护", owner: Background, close: KeepRunning },
     CodeAgentSharing { id: "codeagent-sharing", tool: Some(Tool::CodeAgent), name: "CodeAgent 本机模型共享", activation: Manual,
         trigger: "明确开启本机共享后连接中心", location: "CodeAgent · 模型共享", owner: Background, close: KeepRunning },
     CodeAgentCenter { id: "codeagent-center", tool: Some(Tool::CodeAgent), name: "CodeAgent 固定中心", activation: Foreground,
@@ -220,6 +220,8 @@ mod tests {
         assert_eq!((copy.tool, copy.activation), (Some(Tool::SnapOcr), Resident));
         let scheduled = CapabilityKey::ScheduledTasks.descriptor();
         assert_eq!((scheduled.activation, scheduled.close), (Foreground, KeepRunning));
+        let credentials = CapabilityKey::CodeAgentToken.descriptor();
+        assert_eq!((credentials.activation, credentials.close), (Foreground, KeepRunning));
         assert_eq!(CapabilityKey::SystemPressure.descriptor().activation, Manual);
         let inference = CapabilityKey::SharedInference.descriptor();
         assert_eq!((inference.tool, inference.owner, inference.activation), (None, SharedEngine, Temporary));

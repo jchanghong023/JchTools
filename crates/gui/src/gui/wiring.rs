@@ -87,7 +87,6 @@ fn apply_tool_switch(
     page_changed();
     if tool == Tool::CodeAgent {
         ui.set_codeagent_status("正在连接独立后台…".into());
-        ui.set_codeagent_error("".into());
         connect_codeagent();
     }
     refresh(ui, &state.borrow());
@@ -1313,11 +1312,11 @@ mod tests {
         assert_eq!(ui.get_convert_log_text().as_str(), "文件转换完成");
 
         ui.set_busy(false);
-        ui.set_codeagent_error("旧连接异常".into());
+        ui.set_codeagent_error("未确认本次同步结果".into());
         ui.invoke_navigation(PageKey::CodeAgent);
         assert_eq!(ui.get_active_page(), PageKey::CodeAgent);
         assert!(ui.get_codeagent_status().as_str().contains("正在连接"));
-        assert!(ui.get_codeagent_error().is_empty());
+        assert_eq!(ui.get_codeagent_error().as_str(), "未确认本次同步结果");
         assert!(state.borrow().logs.is_empty());
         assert!(ui.get_convert_progress_note().is_empty());
         assert_eq!(ui.get_metrics().as_str(), "尚未开始");

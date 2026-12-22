@@ -24,18 +24,22 @@ fn simultaneous_first_access_commits_wal_history_and_its_numbered_log_once() {
     let old = sqlite(
         root,
         "scheduled-tasks.sqlite3",
-        include_str!("../../../../scheduled-tasks/src/schema.sql"),
+        include_str!("../../../../scheduled-tasks/src/storage/fixtures/legacy_schema.sql"),
     );
-    old.execute_batch("PRAGMA user_version=7;").unwrap();
-    old.execute("INSERT INTO tasks(id, config, enabled) VALUES(9, ?1, 0)", ["{}"]).unwrap();
-    old.execute("INSERT INTO codeagent_refresh(singleton, task_id) VALUES(1, 9)", []).unwrap();
+    old.execute_batch("PRAGMA user_version=7; PRAGMA wal_autocheckpoint=0;").unwrap();
+    let preset = r#"{"id":9,"name":"codeagent","command":"codeagent -p hello","working_directory":"fixture","interval":5,"unit":"Minutes","enabled":false,"shell":"cmd.exe","environment":{},"timeout_seconds":null}"#;
+    let user = r#"{"id":10,"name":"codeagent","command":"codeagent -p hello","working_directory":"fixture","interval":2,"unit":"Hours","enabled":true,"shell":"cmd.exe","environment":{},"timeout_seconds":60}"#;
+    old.execute("INSERT INTO tasks(id, config, enabled) VALUES(9, ?1, 0), (10, ?2, 1)", [preset, user]).unwrap();
+    old.execute("INSERT INTO codeagent_refresh(singleton, task_id, directory) VALUES(1, 9, 'fixture')", []).unwrap();
     old.execute(
-        "INSERT INTO runs(id, task_id, started, trigger, status, command, directory, config)
-         VALUES(31, 9, 0, 'manual', 'success', '南区第六次', 'fixture', ?1)",
-        ["{}"],
+        "INSERT INTO runs(id, task_id, started, ended, duration, trigger, status, exit_code, command, directory, config)
+         VALUES(31, 9, 1000, 1250, 250, '手动', '成功', 0, '南区第六次', 'fixture', ?1),
+               (32, 10, 2000, 2500, 500, '周期', '失败', 1, 'codeagent -p hello', 'fixture', ?2)",
+        [preset, user],
     ).unwrap();
     fs::create_dir(root.join("scheduled-tasks-logs")).unwrap();
-    fs::write(root.join("scheduled-tasks-logs/31.log"), b"original\0log").unwrap();
+    fs::write(root.join("scheduled-tasks-logs/31.log"), b"\x08\0\0\0\0\0\0\0originallog").unwrap();
+    fs::write(root.join("scheduled-tasks-logs/32.log"), b"\x04\0\0\0\0\0\0\0userfailed").unwrap();
     fs::write(root.join("scheduled-tasks-logs/mine.txt"), b"outside group").unwrap();
     let gate = Arc::new(Barrier::new(2));
     let pair = thread::scope(|scope| {
@@ -60,7 +64,15 @@ fn simultaneous_first_access_commits_wal_history_and_its_numbered_log_once() {
         "1:0:南区第六次"
     );
     assert_eq!(value(target, "scheduled-tasks.sqlite3", "SELECT CAST(user_version AS TEXT) FROM pragma_user_version"), "7");
-    assert_eq!(fs::read(target.join("scheduled-tasks-logs/31.log")).unwrap(), b"original\0log");
+    assert_eq!(
+        value(target, "scheduled-tasks.sqlite3",
+            "SELECT tasks.enabled || ':' || runs.trigger || ':' || runs.status || ':' || runs.exit_code || ':' || runs.command
+             FROM runs JOIN tasks ON tasks.id=runs.task_id WHERE runs.id=32 AND tasks.id=10"),
+        "1:周期:失败:1:codeagent -p hello"
+    );
+    assert_eq!(value(target, "scheduled-tasks.sqlite3", "SELECT config FROM tasks WHERE id=10"), user);
+    assert_eq!(fs::read(target.join("scheduled-tasks-logs/31.log")).unwrap(), b"\x08\0\0\0\0\0\0\0originallog");
+    assert_eq!(fs::read(target.join("scheduled-tasks-logs/32.log")).unwrap(), b"\x04\0\0\0\0\0\0\0userfailed");
     assert!(!target.join("scheduled-tasks-logs/mine.txt").exists());
     assert!(root.join("scheduled-tasks-logs/mine.txt").is_file());
     old.execute("UPDATE runs SET command='obsolete' WHERE id=31", []).unwrap();

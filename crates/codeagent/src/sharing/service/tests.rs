@@ -8,13 +8,15 @@ const TARGET: (&str, u16) = ("192.0.2.1", 8317);
 pub(super) struct MemoryNetwork {
     bind_error: Option<io::ErrorKind>,
     setup_error: Option<io::ErrorKind>,
+    bind_attempts: Mutex<Vec<(String, u16)>>,
     remote: Option<Mutex<Option<mpsc::Receiver<()>>>>,
 }
 
 impl Network for MemoryNetwork {
     type Listener = ();
 
-    fn bind(&self, _: (&str, u16)) -> io::Result<()> {
+    fn bind(&self, (ip, port): (&str, u16)) -> io::Result<()> {
+        self.bind_attempts.lock().unwrap().push((ip.to_owned(), port));
         self.bind_error.map_or(Ok(()), |kind| Err(kind.into()))
     }
 
@@ -78,12 +80,18 @@ fn center_requires_a_working_listener_and_advertises_local_node_after_recovery()
         bind_error: Some(io::ErrorKind::AddrInUse),
         ..MemoryNetwork::default()
     });
+    let assert_binds = |roles: &Roles<MemoryNetwork>, count| {
+        assert_eq!(*roles.network.bind_attempts.lock().unwrap(), vec![(TARGET.0.to_owned(), TARGET.1); count]);
+    };
     assert!(roles.poll_address(&c, Some(TARGET)));
     let report = roles.report();
     assert!(!report.center);
     assert_eq!(report.node_status, "共享连接线程启动失败");
     assert!(report.center_status.contains("无法监听 192.0.2.1:8317"));
     assert!(report.nodes.is_empty());
+    assert_binds(&roles, 1);
+    assert!(!roles.poll_address(&c, Some(TARGET)));
+    assert_binds(&roles, 1);
 
     roles.network.bind_error = None;
     roles.network.setup_error = Some(io::ErrorKind::PermissionDenied);
@@ -91,11 +99,14 @@ fn center_requires_a_working_listener_and_advertises_local_node_after_recovery()
     assert!(!roles.report().center);
     let error = io::Error::from(io::ErrorKind::PermissionDenied).to_string();
     assert!(roles.report().center_status.contains(&error));
+    assert_binds(&roles, 2);
 
     roles.network.setup_error = None;
     assert!(!roles.poll_address(&c, Some(TARGET)));
     assert!(!roles.report().center);
+    assert_binds(&roles, 2);
     roles.recheck(&c, Some(TARGET)).unwrap();
+    assert_binds(&roles, 3);
     let report = roles.report();
     assert!(report.center);
     assert_eq!(report.center_status, "正在监听 192.0.2.1:8317");
@@ -103,6 +114,8 @@ fn center_requires_a_working_listener_and_advertises_local_node_after_recovery()
     assert_eq!(report.nodes.len(), 1);
     assert_eq!(report.nodes[0].ip, TARGET.0);
     assert!(report.nodes[0].online);
+    assert!(!roles.poll_address(&c, Some(TARGET)));
+    assert_binds(&roles, 3);
 
     let mut next = roles.rt.config();
     next.model = "Alternate".into();
@@ -116,11 +129,24 @@ fn center_requires_a_working_listener_and_advertises_local_node_after_recovery()
     roles.tick();
     assert!(roles.report().nodes[0].online);
     assert_ne!(roles.local.unwrap().1, generation);
+    let binds_before_loss = roles.network.bind_attempts.lock().unwrap().len();
     assert!(roles.poll_address(&c, None));
     let report = roles.report();
     assert!(!report.center);
     assert!(report.center_status.is_empty());
     assert!(report.nodes.is_empty());
+    assert!(!roles.poll_address(&c, None));
+    assert_binds(&roles, binds_before_loss);
+
+    assert!(roles.poll_address(&c, Some(TARGET)));
+    let report = roles.report();
+    assert!(report.center);
+    assert_eq!(report.center_status, "正在监听 192.0.2.1:8317");
+    assert_eq!(report.nodes.len(), 1);
+    assert_eq!(report.nodes[0].ip, TARGET.0);
+    assert!(report.nodes[0].online);
+    assert!(!roles.poll_address(&c, Some(TARGET)));
+    assert_binds(&roles, binds_before_loss + 1);
 }
 
 #[test]

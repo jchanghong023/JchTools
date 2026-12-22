@@ -355,6 +355,8 @@ fn node_status_clears_cooldown_and_leaves_cleanly_after_maintenance() {
 
 #[test]
 fn reconnect_status_distinguishes_occupied_ip_from_a_bad_upgrade() {
+    use std::cell::Cell;
+
     let root = tempfile::tempdir().unwrap();
     let center = runtime(root.path());
     let center_stop = Arc::new(AtomicBool::new(false));
@@ -363,25 +365,36 @@ fn reconnect_status_distinguishes_occupied_ip_from_a_bad_upgrade() {
     heartbeat_ack(&mut owner);
 
     let (client, server) = mem_pair();
-    let worker = thread::spawn({
+    let worker = {
         let center = Arc::clone(&center);
         let stop = Arc::clone(&center_stop);
-        move || serve_socket(center, stop, server, "192.0.2.1")
-    });
+        thread::spawn(move || serve_socket(center, stop, server, "192.0.2.1"))
+    };
     let stop = AtomicBool::new(false);
     let status = Mutex::default();
+    let attempts = Cell::new(0);
+    let waited = Cell::new(false);
     join_with(
         &center,
         &stop,
         &status,
         ("center.invalid", 8317),
-        |_, _, _, _| Ok(client.clone()),
+        |_, _, _, _| {
+            attempts.set(attempts.get() + 1);
+            Ok(client.clone())
+        },
         String::new,
-        |_| {
+        |delay| {
             assert_eq!(lock(&status).as_str(), IP_OCCUPIED);
+            assert!(!stop.load(Relaxed), "关闭共享后不应继续等待");
+            assert!(delay > Duration::ZERO && delay <= Duration::from_secs(30));
+            waited.set(true);
             stop.store(true, Relaxed);
         },
     );
+    assert_eq!(attempts.get(), 1, "关闭共享后不应再次拨号");
+    assert!(waited.get());
+    drop(client);
     worker.join().unwrap();
     assert_eq!(lock(&status).as_str(), "未共享");
     assert!(center.pool.rows().1[0].online);
@@ -1160,10 +1173,16 @@ fn occupied_node_session_returns_ip_occupied_without_waiting() {
 
 #[test]
 fn backoff_and_occupied_delay_stay_within_bounds() {
-    for level in 0..=8 {
+    for (level, min_ms, max_ms) in [
+        (0, 1_000, 1_250),
+        (1, 2_000, 2_500),
+        (2, 4_000, 5_000),
+        (3, 4_000, 5_000),
+        (u32::MAX, 4_000, 5_000),
+    ] {
         let delay = backoff(level);
-        assert!(delay >= Duration::from_millis(1_000), "{level}: {delay:?}");
-        assert!(delay <= Duration::from_millis(32_000), "{level}: {delay:?}");
+        assert!(delay >= Duration::from_millis(min_ms), "{level}: {delay:?}");
+        assert!(delay <= Duration::from_millis(max_ms), "{level}: {delay:?}");
     }
     let occupied = occupied_delay();
     assert!(occupied >= Duration::from_secs(24));

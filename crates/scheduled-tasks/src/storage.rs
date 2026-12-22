@@ -18,8 +18,6 @@ pub(crate) fn now() -> i64 {
     .unwrap_or(i64::MAX)
 }
 
-pub(crate) const REFRESH_COMMAND: &str = "codeagent -p hello";
-
 /// 状态根目录：生产使用 foundation 的用户状态目录；本包 UT 以进程级
 /// `JCHTOOLS_TEST_STATE_DIR` 绝对路径覆盖（见 TestStateRoot），不读写真实状态。
 #[cfg(not(test))]
@@ -71,33 +69,6 @@ impl Drop for TestStateRoot {
     }
 }
 
-pub(crate) fn refresh_directory() -> Result<String> {
-    #[cfg(test)]
-    let base = state_dir()?;
-    #[cfg(not(test))]
-    let base = std::env::temp_dir();
-    base.join("JchTools")
-        .join("codeagent-refresh")
-        .into_os_string()
-        .into_string()
-        .map_err(|_| "无法解析临时目录".into())
-}
-
-pub(crate) fn refresh_task() -> Result<Task> {
-    Ok(Task {
-        id: 0,
-        name: "codeagent".into(),
-        command: REFRESH_COMMAND.into(),
-        working_directory: refresh_directory()?,
-        interval: 30,
-        unit: IntervalUnit::Minutes,
-        enabled: true,
-        shell: "cmd.exe".into(),
-        environment: std::collections::BTreeMap::default(),
-        timeout_seconds: None,
-    })
-}
-
 fn period(task: &Task) -> Result<i64> {
     let unit = match task.unit {
         IntervalUnit::Minutes => 1,
@@ -134,7 +105,10 @@ fn open_with_timeout(timeout: Duration) -> Result<Connection> {
     loop {
         db.busy_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "无法设置定时任务数据库等待时间")?;
-        let Err(error) = db.execute_batch(include_str!("schema.sql")) else {
+        let Err(error) = db
+            .execute_batch(include_str!("schema.sql"))
+            .and_then(|()| retire_legacy_refresh(&db))
+        else {
             break;
         };
         // 切换 WAL 时锁升级可能立即报忙，不一定经过 SQLite 的 busy handler。
@@ -150,6 +124,55 @@ fn open_with_timeout(timeout: Duration) -> Result<Connection> {
     db.busy_timeout(timeout)
         .map_err(|_| "无法设置定时任务数据库等待时间")?;
     Ok(db)
+}
+
+fn has_legacy_refresh(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='codeagent_refresh')",
+        [],
+        |row| row.get(0),
+    )
+}
+
+fn retire_legacy_refresh(db: &Connection) -> rusqlite::Result<()> {
+    if !has_legacy_refresh(db)? {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    // 另一个进程可能已经在我们等待写锁时完成迁移。
+    if !has_legacy_refresh(&tx)? {
+        return tx.commit();
+    }
+    // 只有旧版本实际登记为内置且仍使用原固定命令的任务才退役。
+    let retired: Option<i64> = tx
+        .query_row(
+            "SELECT t.id FROM codeagent_refresh c JOIN tasks t ON t.id=c.task_id
+             WHERE c.singleton=1 AND json_extract(t.config,'$.command')='codeagent -p hello'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut logs = Vec::new();
+    if let Some(id) = retired {
+        let mut stmt = tx.prepare("SELECT id FROM runs WHERE task_id=?1")?;
+        logs = stmt
+            .query_map([id], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute("DELETE FROM tasks WHERE id=?1", [id])?;
+    }
+    tx.execute_batch("DROP TABLE codeagent_refresh")?;
+    tx.commit()?;
+    for run_id in logs {
+        if remove_log(run_id).is_err() {
+            tracing::warn!(
+                event = "scheduled_log_cleanup_failed",
+                run_id,
+                stage = "retire",
+                "清理旧内置任务日志失败"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn decode(config: &str, id: i64, enabled: bool) -> Result<Task> {
@@ -612,56 +635,7 @@ pub(crate) fn recover() -> Result<()> {
             .map_err(|_| "无法恢复执行计划")?;
         }
     }
-    // 先跳过普通任务的停机漏跑，再设置预置任务的启动触发时间。
-    schedule_codeagent(&tx)?;
     tx.commit().map_err(|_| "无法提交任务恢复".into())
-}
-
-fn schedule_codeagent(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    const ERROR: &str = "无法初始化 CodeAgent 定时任务";
-    // 记录即使在任务删除后也保留，避免重建或误认复用的任务编号。
-    let existing: Option<Option<i64>> = tx
-        .query_row(
-            "SELECT task_id FROM codeagent_refresh WHERE singleton=1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|_| ERROR)?;
-    if let Some(task_id) = existing {
-        if let Some(id) = task_id {
-            tx.execute(
-                "UPDATE tasks SET next_run=?1 WHERE id=?2 AND enabled=1 AND json_extract(config,'$.command')=?3",
-                params![now(), id, REFRESH_COMMAND],
-            ).map_err(|_| ERROR)?;
-        }
-        return Ok(());
-    }
-
-    let duplicate: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE trim(json_extract(config,'$.name'))='codeagent' COLLATE NOCASE OR trim(json_extract(config,'$.command'))=?1 COLLATE NOCASE)",
-        [REFRESH_COMMAND], |r| r.get(0),
-    ).map_err(|_| ERROR)?;
-    if duplicate {
-        tx.execute("INSERT INTO codeagent_refresh(singleton) VALUES(1)", [])
-            .map_err(|_| ERROR)?;
-        return Ok(());
-    }
-
-    let task = refresh_task()?;
-    validate(&task)?;
-    let config = serde_json::to_string(&task).map_err(|_| ERROR)?;
-    tx.execute(
-        "INSERT INTO tasks(config,enabled,next_run) VALUES(?1,1,?2)",
-        params![config, now()],
-    )
-    .map_err(|_| ERROR)?;
-    tx.execute(
-        "INSERT INTO codeagent_refresh(singleton,task_id,directory) VALUES(1,?1,?2)",
-        params![tx.last_insert_rowid(), task.working_directory],
-    )
-    .map_err(|_| ERROR)?;
-    Ok(())
 }
 
 fn advance(next: i64, period: i64, current: i64) -> i64 {
@@ -669,48 +643,13 @@ fn advance(next: i64, period: i64, current: i64) -> i64 {
     next.saturating_add(period.saturating_mul(count))
 }
 
-fn merge_eligible(task: &Task, directory: Option<&str>) -> bool {
-    task.enabled
-        && task.command == REFRESH_COMMAND
-        && task.shell.eq_ignore_ascii_case("cmd.exe")
-        && task.environment.is_empty()
-        && task.timeout_seconds.is_none()
-        && directory == Some(task.working_directory.as_str())
-        && refresh_directory().is_ok_and(|default| default == task.working_directory)
-}
-
-#[cfg(windows)]
-pub(crate) fn still_merge_eligible(id: i64) -> Result<bool> {
-    let db = open_poll()?;
-    let row: Option<(String, Option<String>)> = db
-        .query_row(
-            "SELECT t.config,c.directory FROM codeagent_refresh c JOIN tasks t ON t.id=c.task_id WHERE t.id=?1 AND t.enabled=1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| "无法核对 CodeAgent 定时任务")?;
-    let Some((config, directory)) = row else {
-        return Ok(false);
-    };
-    Ok(merge_eligible(
-        &decode(&config, id, true)?,
-        directory.as_deref(),
-    ))
-}
-
 pub(crate) struct Start {
     pub task: Task,
     pub run_id: i64,
     pub started: i64,
-    pub prepare_directory: bool,
-    #[cfg(windows)]
-    pub merge_eligible: bool,
-    #[cfg(windows)]
-    pub adopted: bool,
 }
 
-pub(crate) fn poll(mut adopt: impl FnMut() -> Option<i64>) -> Result<Vec<Start>> {
+pub(crate) fn poll() -> Result<Vec<Start>> {
     let mut db = open_poll()?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -719,7 +658,7 @@ pub(crate) fn poll(mut adopt: impl FnMut() -> Option<i64>) -> Result<Vec<Start>>
     let mut starts = Vec::new();
     let mut expired = Vec::new();
     {
-        let mut stmt = tx.prepare("SELECT id,config,enabled,next_run,running_run,manual,(SELECT directory FROM codeagent_refresh WHERE task_id=tasks.id) FROM tasks WHERE manual=1 OR (enabled=1 AND next_run<=?1)").map_err(|_| "无法读取执行计划")?;
+        let mut stmt = tx.prepare("SELECT id,config,enabled,next_run,running_run,manual FROM tasks WHERE manual=1 OR (enabled=1 AND next_run<=?1)").map_err(|_| "无法读取执行计划")?;
         let rows = stmt
             .query_map([current], |r| {
                 Ok((
@@ -729,12 +668,11 @@ pub(crate) fn poll(mut adopt: impl FnMut() -> Option<i64>) -> Result<Vec<Start>>
                     r.get::<_, Option<i64>>(3)?,
                     r.get::<_, Option<i64>>(4)?,
                     r.get::<_, bool>(5)?,
-                    r.get::<_, Option<String>>(6)?,
                 ))
             })
             .map_err(|_| "无法读取执行计划")?;
         for row in rows {
-            let (id, config, enabled, next, running, manual, directory) =
+            let (id, config, enabled, next, running, manual) =
                 row.map_err(|_| "无法读取执行计划")?;
             let task = decode(&config, id, enabled)?;
             let due = enabled && next.is_some_and(|value| value <= current);
@@ -754,11 +692,8 @@ pub(crate) fn poll(mut adopt: impl FnMut() -> Option<i64>) -> Result<Vec<Start>>
                 continue;
             }
             let trigger = if manual { "手动" } else { "周期" };
-            let merge_eligible = merge_eligible(&task, directory.as_deref());
-            let adopted = if merge_eligible { adopt() } else { None };
-            let started = adopted.unwrap_or(current);
             let snapshot = serde_json::to_string(&task).map_err(|_| "无法保存执行配置快照")?;
-            tx.execute("INSERT INTO runs(task_id,started,trigger,status,command,directory,config) VALUES(?1,?2,?3,'运行中',?4,?5,?6)", params![id,started,trigger,task.command,task.working_directory,snapshot]).map_err(|_| "无法创建执行记录")?;
+            tx.execute("INSERT INTO runs(task_id,started,trigger,status,command,directory,config) VALUES(?1,?2,?3,'运行中',?4,?5,?6)", params![id,current,trigger,task.command,task.working_directory,snapshot]).map_err(|_| "无法创建执行记录")?;
             let run_id = tx.last_insert_rowid();
             tx.execute(
                 "UPDATE tasks SET running_run=?1,stop=0 WHERE id=?2",
@@ -780,14 +715,9 @@ pub(crate) fn poll(mut adopt: impl FnMut() -> Option<i64>) -> Result<Vec<Start>>
             }
             tx.execute("DELETE FROM runs WHERE task_id=?1 AND id NOT IN (SELECT id FROM runs WHERE task_id=?1 ORDER BY id DESC LIMIT 100)",[id]).map_err(|_| "无法清理过期执行记录")?;
             starts.push(Start {
-                prepare_directory: directory.as_ref() == Some(&task.working_directory),
                 task,
                 run_id,
-                started,
-                #[cfg(windows)]
-                merge_eligible,
-                #[cfg(windows)]
-                adopted: adopted.is_some(),
+                started: current,
             });
         }
     }

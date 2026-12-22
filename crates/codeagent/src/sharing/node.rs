@@ -7,7 +7,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{gateway, ledger::Ledger, refresh, token};
+use super::{gateway, ledger::Ledger, token};
 use super::{Advert, Catalog, Config, Endpoint, Event, Fault, Job, Report, Sample, Totals};
 use crate::service_exit::{Intake, Task, Work};
 
@@ -808,7 +808,7 @@ impl Completion {
                 || !self.node.enabled(epoch)
                 || matches!(*lock(&self.recovery.phase), Phase::Running { waiters: 0 })
         };
-        if !stop() && services.refresh(&stop) && !stop() {
+        if !stop() && services.refresh(&self.node.intake, &stop) && !stop() {
             let mut state = lock(&self.node.state);
             if state.epoch == epoch && state.credential(services).is_ok() {
                 self.identity = Some(state.validation.identity);
@@ -893,7 +893,7 @@ fn date_code(date: NaiveDate) -> i32 {
 trait Services: Clone + Send + 'static {
     fn now(&self) -> NaiveDateTime;
     fn token(&self) -> Result<String, String>;
-    fn refresh(&self, cancel: &dyn Fn() -> bool) -> bool;
+    fn refresh(&self, intake: &Intake, cancel: &dyn Fn() -> bool) -> bool;
     fn probe(
         &self,
         model: &str,
@@ -924,8 +924,15 @@ impl Services for System {
         token()
     }
 
-    fn refresh(&self, cancel: &dyn Fn() -> bool) -> bool {
-        refresh(cancel)
+    fn refresh(&self, intake: &Intake, cancel: &dyn Fn() -> bool) -> bool {
+        let request = intake.refresh();
+        while !cancel() && !intake.stopping() {
+            if let Some(success) = request.get() {
+                return *success;
+            }
+            thread::sleep(CANCEL_POLL);
+        }
+        false
     }
 
     fn probe(

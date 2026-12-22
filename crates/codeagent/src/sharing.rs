@@ -132,10 +132,6 @@ fn token() -> Result<String, String> {
     }
 }
 
-fn refresh(cancel: &dyn Fn() -> bool) -> bool {
-    jchtools_scheduled_tasks::refresh_codeagent(cancel) && !cancel() && crate::codeagent::sync_now()
-}
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 enum InputLimit {
     Unknown,

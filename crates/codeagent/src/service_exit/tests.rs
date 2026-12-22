@@ -96,6 +96,9 @@ fn continuation_keeps_shutdown_busy_after_original_work_completes() {
     assert!(!intake.idle());
 
     intake.phase(Phase::Stop);
+    assert!(intake.stopping());
+    assert!(!intake.idle(), "停止接单不等于在途工作已收尾");
+    assert!(intake.start(Task::Center).is_none());
     drop(recovery);
     assert!(intake.idle());
     assert!(intake.phase(Phase::Prepare).is_empty());

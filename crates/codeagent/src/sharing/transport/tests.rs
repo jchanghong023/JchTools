@@ -233,6 +233,44 @@ fn silent_gateway_expires_during_tls_before_any_http_can_be_sent() {
     assert_eq!(records.first(), Some(&22), "missing TLS handshake record");
 }
 
+#[test]
+fn https_resolves_and_dials_the_requested_target_and_sends_its_tls_name() {
+    use super::super::test_stream::MemStream;
+    use std::io::Read;
+
+    let host = "gateway.invalid";
+    let port = 8443;
+    let address = SocketAddr::from(([192, 0, 2, 10], port));
+    let (client, mut peer) = MemStream::pair();
+    peer.set_read_timeout(Some(LIMIT)).unwrap();
+    // 只收集真实 TLS ClientHello，不模拟 TLS，也不访问网络。
+    peer.shutdown_write().unwrap();
+    let result = https_with(
+        host,
+        port,
+        LIMIT,
+        &|| false,
+        || Ok(client_config()),
+        |name, service, _, _| {
+            assert_eq!((name, service), (host, port));
+            Ok(vec![address])
+        },
+        |target, _| {
+            assert_eq!(*target, address);
+            Ok(client.clone())
+        },
+    );
+    assert!(result.is_err(), "对端未完成 TLS 握手");
+    drop(client);
+
+    let mut records = Vec::new();
+    peer.read_to_end(&mut records).unwrap();
+    let mut acceptor = rustls::server::Acceptor::default();
+    acceptor.read_tls(&mut records.as_slice()).unwrap();
+    let accepted = acceptor.accept().unwrap_or_else(|_| panic!("ClientHello 无效"));
+    assert_eq!(accepted.unwrap().client_hello().server_name(), Some(host));
+}
+
 fn client_config() -> Arc<ClientConfig> {
     Arc::new(
         ClientConfig::builder_with_provider(ring_provider())

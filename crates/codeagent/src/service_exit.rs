@@ -1,5 +1,5 @@
 use jchtools_foundation::app_exit::Phase;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +24,7 @@ struct State {
     paused: bool,
     stopping: bool,
     active: [usize; LABELS.len()],
+    refresh: Weak<OnceLock<bool>>,
 }
 
 #[derive(Clone, Default)]
@@ -32,6 +33,21 @@ pub(crate) struct Intake(Arc<Mutex<State>>);
 impl Intake {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // 只有维护循环执行命令；恢复请求持有本轮结果，最后一位等待者退出即撤销纯按需请求。
+    pub(crate) fn refresh(&self) -> Arc<OnceLock<bool>> {
+        let mut state = self.lock();
+        if let Some(active) = state.refresh.upgrade().filter(|r| r.get().is_none()) {
+            return active;
+        }
+        let next = Arc::new(OnceLock::new());
+        state.refresh = Arc::downgrade(&next);
+        next
+    }
+
+    pub(crate) fn refresh_requested(&self) -> bool {
+        self.lock().refresh.upgrade().is_some_and(|r| r.get().is_none())
     }
 
     pub(crate) fn start(&self, task: Task) -> Option<Work> {

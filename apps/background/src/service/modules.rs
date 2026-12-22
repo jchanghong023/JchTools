@@ -253,6 +253,7 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
         let result = initial_actions(&mut activated, |key| match key {
             Key::ScheduledTasks => start_role(modules, Role::Scheduled, ""),
             Key::CrossClipboardReceive => self.attach_clipboard(modules),
+            Key::CodeAgentToken => start_role(modules, Role::Codeagent, ""),
             Key::CodeAgentCenter => start_role(modules, Role::Center, ""),
             _ => unreachable!("非首屏能力"),
         });
@@ -607,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn login_and_status_are_not_first_frame_and_reopening_never_repeats_scheduled_work() {
+    fn login_and_status_are_not_first_frame_and_reopening_never_repeats_initial_work() {
         let mode = AtomicU8::new(TEMPORARY);
         assert_eq!(route(&mode, "status-v2:old:9", || panic!("只读状态不触发退出检查")), Ok(Route::Status("old:9")));
         assert_eq!(route(&mode, background_runtime::LOGIN_REQUEST, || Ok(false)), Ok(Route::Promoted));
@@ -621,7 +622,9 @@ mod tests {
         });
         assert!(result.unwrap_err().contains(Key::CrossClipboardReceive.descriptor().name));
         initial_actions(&mut activated, |_| panic!("重开不得重启任何首帧模块")).unwrap();
-        assert_eq!(ran, [Key::ScheduledTasks, Key::CrossClipboardReceive, Key::CodeAgentCenter]);
+        assert_eq!(ran, [
+            Key::ScheduledTasks, Key::CrossClipboardReceive, Key::CodeAgentToken, Key::CodeAgentCenter,
+        ]);
         assert_eq!(mode.load(Ordering::Acquire), AUTOSTART);
     }
 
@@ -652,12 +655,16 @@ mod tests {
         assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
         control.dispatch(background_runtime::ACTIVATE_REQUEST, || Ok(false), &mut modules).unwrap();
-        control.dispatch(background_runtime::ACTIVATE_REQUEST, || Ok(false), &mut modules).unwrap();
-        control.dispatch(Key::ScheduledTasks.as_str(), || Ok(false), &mut modules).unwrap();
         let mut keys = [started.recv_timeout(Duration::from_secs(2)).unwrap(),
+            started.recv_timeout(Duration::from_secs(2)).unwrap(),
             started.recv_timeout(Duration::from_secs(2)).unwrap()];
         keys.sort_unstable_by_key(|key| key.as_str());
-        assert_eq!(keys, [Key::CodeAgentCenter, Key::ScheduledTasks]);
+        assert_eq!(keys, [Key::CodeAgentCenter, Key::CodeAgentToken, Key::ScheduledTasks]);
+        modules.codeagent.take().unwrap().join().unwrap();
+
+        control.dispatch(background_runtime::ACTIVATE_REQUEST, || Ok(false), &mut modules).unwrap();
+        control.dispatch(Key::ScheduledTasks.as_str(), || Ok(false), &mut modules).unwrap();
+        assert!(modules.codeagent.is_none(), "重开不会重新提交已激活的凭据维护");
         assert_eq!(host.root_reads.get(), 1);
         assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
         let live = view(&mut modules, background_runtime::STATUS_REQUEST);

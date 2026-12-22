@@ -6,29 +6,20 @@ use jchtools_ui::CodeAgentSharing;
 pub(super) enum CodeAgentCommand {
     Ensure,
     Observe(bool),
-    Save(String),
-    SetAutoSync(bool),
     SyncNow,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum CodeAgentAction {
-    SaveInterval,
-    SetAutoSync,
-    SyncNow,
-}
-
-pub(super) struct CodeAgentMessage {
-    pub(super) completed: Option<(CodeAgentAction, Result<(), String>)>,
-    pub(super) status: Result<(Status, u64, bool), String>,
+struct CodeAgentMessage {
+    startup_error: Option<String>,
+    completed: Option<Result<(), String>>,
+    status: Result<Status, String>,
 }
 
 pub(super) struct CodeAgentObserver {
-    pub(super) commands: mpsc::Sender<CodeAgentCommand>,
-    pub(super) messages: mpsc::Receiver<CodeAgentMessage>,
+    commands: mpsc::Sender<CodeAgentCommand>,
+    messages: mpsc::Receiver<CodeAgentMessage>,
 }
 
-type Poll = Result<(Status, u64, bool), String>;
 const OBSERVER_POLL: Duration = Duration::from_millis(500);
 
 struct Worker {
@@ -88,10 +79,8 @@ impl CodeAgentObserver {
 
 struct Maintenance {
     ensure: fn() -> Result<(), String>,
-    save_interval: fn(&str) -> Result<(), String>,
-    save_auto_sync: fn(bool) -> Result<(), String>,
     sync: fn() -> Result<(), String>,
-    poll: fn() -> Poll,
+    poll: fn() -> Result<Status, String>,
 }
 
 fn observe(
@@ -102,35 +91,22 @@ fn observe(
 ) {
     let mut observing = false;
     while let Ok(command) = receive(observing) {
+        let mut startup_error = None;
         let mut completed = None;
-        let ensure = match command {
-            Some(CodeAgentCommand::Ensure) => (service.ensure)(),
+        match command {
+            Some(CodeAgentCommand::Ensure) => startup_error = (service.ensure)().err(),
             Some(CodeAgentCommand::Observe(active)) => {
                 observing = active;
                 continue;
             }
-            Some(CodeAgentCommand::Save(value)) => {
-                completed = Some((
-                    CodeAgentAction::SaveInterval,
-                    (service.save_interval)(&value),
-                ));
-                Ok(())
-            }
-            Some(CodeAgentCommand::SetAutoSync(enabled)) => {
-                completed = Some((
-                    CodeAgentAction::SetAutoSync,
-                    (service.save_auto_sync)(enabled),
-                ));
-                Ok(())
-            }
-            Some(CodeAgentCommand::SyncNow) => {
-                completed = Some((CodeAgentAction::SyncNow, (service.sync)()));
-                Ok(())
-            }
-            None => Ok(()),
-        };
-        let status = ensure.and_then(|()| (service.poll)());
-        if !send(CodeAgentMessage { completed, status }) {
+            Some(CodeAgentCommand::SyncNow) => completed = Some((service.sync)()),
+            None => {}
+        }
+        if !send(CodeAgentMessage {
+            startup_error,
+            completed,
+            status: (service.poll)(),
+        }) {
             return;
         }
         wake();
@@ -144,15 +120,6 @@ fn start_resident_host() -> Result<(), String> {
 
 fn ensure_maintenance() -> Result<(), String> {
     codeagent::ensure_started_with_host(start_resident_host).map(drop)
-}
-
-fn set_auto_sync(enabled: bool) -> Result<(), String> {
-    // 停止周期检查只需保存用户选择；没有后台时也不为暂停而启动。
-    codeagent::save_auto_sync(enabled)?;
-    if enabled {
-        ensure_maintenance().map_err(|error| format!("已保存自动同步开关，但无法确认后台运行：{error}"))?;
-    }
-    Ok(())
 }
 
 fn receive(
@@ -176,10 +143,8 @@ pub(super) fn request_codeagent(state: &Rc<RefCell<State>>, command: CodeAgentCo
             worker.run(
                 Maintenance {
                     ensure: ensure_maintenance,
-                    save_interval: codeagent::save_interval,
-                    save_auto_sync: set_auto_sync,
                     sync: || codeagent::sync_local_now(start_resident_host),
-                    poll: codeagent::status_with_settings,
+                    poll: codeagent::status,
                 },
                 wake_event_loop,
             );
@@ -222,34 +187,12 @@ where
     )
 }
 
-fn service_status(status: &Status) -> String {
-    if status.running {
-        format!(
-            "独立后台运行中 · PID {}",
-            status
-                .pid
-                .map_or_else(|| "正在启动".into(), |pid| pid.to_string())
-        )
-    } else {
-        "凭据维护后台未运行；仍可修改自动同步设置或立即同步".into()
-    }
-}
-
-fn registry_status(result: CheckResult) -> &'static str {
-    match result {
-        CheckResult::Waiting => "尚未更新",
-        CheckResult::Updated => "已更新",
-        CheckResult::Unchanged => "无需更新",
-        _ => "保留原值",
-    }
-}
-
-struct ScheduleWindow<'a> {
+struct MaintenanceWindow<'a> {
     window: &'a AppWindow,
     sharing: CodeAgentSharing<'a>,
 }
 
-impl<'a> ScheduleWindow<'a> {
+impl<'a> MaintenanceWindow<'a> {
     fn new(window: &'a AppWindow) -> Self {
         Self {
             window,
@@ -259,92 +202,55 @@ impl<'a> ScheduleWindow<'a> {
 }
 
 fn apply_codeagent_status(
-    ui: &ScheduleWindow<'_>,
+    ui: &MaintenanceWindow<'_>,
     status: &Status,
     display_time: &impl Fn(Option<&str>) -> String,
 ) {
     let window = ui.window;
-    window.set_codeagent_running(status.running);
-    window.set_codeagent_status(service_status(status).into());
+    window.set_codeagent_status(
+        if status.running {
+            ui.sharing.set_maintenance_start_error("".into());
+            "运行中"
+        } else {
+            "未运行；可点击「立即同步凭据」重试"
+        }
+        .into(),
+    );
     window.set_codeagent_last_check(status.last_check.as_deref().unwrap_or("尚未检查").into());
     window.set_codeagent_last_check_display(display_time(status.last_check.as_deref()).into());
-    window.set_codeagent_result(status.result.text().into());
-    window.set_codeagent_check_failed(status.result.failed());
+    let (result, registry) = match status.result {
+        CheckResult::Waiting => ("等待首次维护", "尚未更新"),
+        CheckResult::Updated => ("凭据已同步", "已更新"),
+        CheckResult::Unchanged => ("凭据无需更新", "无需更新"),
+        CheckResult::TestFailed => ("业务测试失败，未同步", "未执行"),
+        CheckResult::RegistryFailed => ("凭据同步失败", "未完成"),
+        CheckResult::ReadFailed
+        | CheckResult::DecodeFailed
+        | CheckResult::DecryptFailed
+        | CheckResult::InvalidUtf8 => ("凭据同步失败", "保留原值"),
+    };
+    let failed = status.result.failed();
+    window.set_codeagent_result(result.into());
+    window.set_codeagent_check_failed(failed);
     ui.sharing.set_credential_checked(matches!(
         status.result,
         CheckResult::Updated | CheckResult::Unchanged
     ));
-    ui.sharing
-        .set_registry_status(registry_status(status.result).into());
-    window.set_codeagent_effective_interval(
-        format!("后台当前检查间隔：{} 秒", status.interval_seconds).into(),
-    );
-}
-
-struct Completion {
-    reset_draft: bool,
-    toast: Option<&'static str>,
-    error: Option<String>,
-}
-
-fn complete(
-    action: CodeAgentAction,
-    result: Result<(), String>,
-    status: &Poll,
-    tab: i32,
-) -> Completion {
-    let reset_draft = result.is_ok() && matches!(action, CodeAgentAction::SaveInterval);
-    let toast = match (&result, action, status, tab) {
-        (Ok(()), CodeAgentAction::SyncNow, _, 4) => Some("凭证同步完成"),
-        (Ok(()), CodeAgentAction::SaveInterval, Ok(_), 4) => Some("检查间隔已保存"),
-        (Ok(()), CodeAgentAction::SetAutoSync, Ok((_, _, true)), 4) => Some("已启用自动同步凭证"),
-        (Ok(()), CodeAgentAction::SetAutoSync, Ok((_, _, false)), 4) => Some("自动同步凭证已暂停"),
-        _ => None,
-    };
-    Completion {
-        reset_draft,
-        toast,
-        error: result.err(),
-    }
-}
-
-enum PollUpdate {
-    Ready {
-        status: Status,
-        interval: Option<u64>,
-        auto_sync: bool,
-    },
-    Unavailable(String),
-}
-
-fn schedule_update(
-    message: CodeAgentMessage,
-    tab: i32,
-    draft_edited: bool,
-) -> (Option<Completion>, PollUpdate) {
-    let completion = message
-        .completed
-        .map(|(action, result)| complete(action, result, &message.status, tab));
-    let update = match message.status {
-        Ok((status, interval, auto_sync)) => {
-            let keep_draft = draft_edited && !completion.as_ref().is_some_and(|c| c.reset_draft);
-            PollUpdate::Ready {
-                status,
-                interval: (!keep_draft).then_some(interval),
-                auto_sync,
-            }
-        }
-        Err(error) => PollUpdate::Unavailable(error),
-    };
-    (completion, update)
+    ui.sharing.set_registry_status(registry.into());
+    // 后台只发布脱敏原因；升级前的失败记录可能只有结果代码。
+    let detail = status
+        .detail
+        .as_deref()
+        .unwrap_or_else(|| if failed { status.result.text() } else { "" });
+    window.set_codeagent_detail(detail.into());
 }
 
 pub(super) fn apply_codeagent_messages(ui: &AppWindow, state: &Rc<RefCell<State>>) {
-    drain_observer(&ScheduleWindow::new(ui), state, format_last_check);
+    drain_observer(&MaintenanceWindow::new(ui), state, format_last_check);
 }
 
 fn drain_observer(
-    ui: &ScheduleWindow<'_>,
+    ui: &MaintenanceWindow<'_>,
     state: &RefCell<State>,
     display_time: impl Fn(Option<&str>) -> String,
 ) {
@@ -362,102 +268,64 @@ fn drain_observer(
 }
 
 fn apply_messages(
-    ui: &ScheduleWindow<'_>,
+    ui: &MaintenanceWindow<'_>,
     mut receive: impl FnMut() -> Option<CodeAgentMessage>,
     display_time: impl Fn(Option<&str>) -> String,
 ) {
     let window = ui.window;
     let sharing = &ui.sharing;
     while let Some(message) = receive() {
-        let (completion, update) = schedule_update(
-            message,
-            sharing.get_tab(),
-            window.get_codeagent_draft_edited(),
-        );
-        let action_error = completion.and_then(|completion| {
-            window.set_codeagent_pending(false);
-            if completion.reset_draft {
-                window.set_codeagent_draft_edited(false);
-            }
-            if let Some(toast) = completion.toast {
-                sharing.set_toast(toast.into());
-            }
-            completion.error
-        });
-        sharing.set_schedule_ready(matches!(update, PollUpdate::Ready { .. }));
-        match update {
-            PollUpdate::Ready {
-                status,
-                interval,
-                auto_sync,
-            } => {
+        if let Some(error) = message.startup_error {
+            sharing.set_maintenance_start_error(error.into());
+        }
+        match message.status {
+            Ok(status) => {
                 sharing.set_poll_error("".into());
-                sharing.set_auto_sync(auto_sync);
                 apply_codeagent_status(ui, &status, &display_time);
-                if let Some(interval) = interval {
-                    window.set_codeagent_interval(interval.to_string().into());
-                }
             }
-            PollUpdate::Unavailable(error) => {
-                window.set_codeagent_status("后台状态未知".into());
+            Err(error) => {
+                window.set_codeagent_status("未知".into());
                 sharing.set_poll_error(error.into());
             }
         }
-        if let Some(error) = action_error {
-            window.set_codeagent_error(error.into());
+        if let Some(completed) = message.completed {
+            window.set_codeagent_pending(false);
+            match completed {
+                Ok(()) if sharing.get_tab() == 4 => {
+                    sharing.set_toast("测试通过，凭据同步完成".into());
+                }
+                Ok(()) => {}
+                Err(error) => window.set_codeagent_error(error.into()),
+            }
         }
     }
 }
 
-fn submit(
-    ui: &ScheduleWindow<'_>,
-    action: CodeAgentAction,
-    request: impl FnOnce(CodeAgentCommand) -> bool,
-) {
+fn submit(ui: &MaintenanceWindow<'_>, request: impl FnOnce(CodeAgentCommand) -> bool) {
     let window = ui.window;
-    if window.get_codeagent_pending()
-        || (!matches!(action, CodeAgentAction::SyncNow) && !ui.sharing.get_schedule_ready())
-    {
+    if window.get_codeagent_pending() {
         return;
     }
     window.set_codeagent_pending(true);
     window.set_codeagent_error("".into());
     ui.sharing.set_toast("".into());
-    let command = match action {
-        CodeAgentAction::SaveInterval => {
-            CodeAgentCommand::Save(window.get_codeagent_interval().to_string())
-        }
-        CodeAgentAction::SetAutoSync => CodeAgentCommand::SetAutoSync(!ui.sharing.get_auto_sync()),
-        CodeAgentAction::SyncNow => CodeAgentCommand::SyncNow,
-    };
-    if !request(command) {
+    if !request(CodeAgentCommand::SyncNow) {
         window.set_codeagent_pending(false);
-        window.set_codeagent_error("CodeAgent 操作线程不可用".into());
-    }
-}
-
-fn action_callback(
-    ui: &AppWindow,
-    state: &Rc<RefCell<State>>,
-    action: CodeAgentAction,
-) -> impl Fn() + 'static {
-    let weak = ui.as_weak();
-    let state = Rc::clone(state);
-    move || {
-        if let Some(ui) = weak.upgrade() {
-            submit(&ScheduleWindow::new(&ui), action, |cmd| {
-                request_codeagent(&state, cmd)
-            });
-        }
+        window.set_codeagent_error("无法发送同步请求：CodeAgent 界面工作线程不可用".into());
     }
 }
 
 pub(super) fn wire_codeagent(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     super::codeagent_sharing::wire_sharing(ui, state);
-    ui.on_codeagent_save_interval(action_callback(ui, state, CodeAgentAction::SaveInterval));
-    let sharing = ui.global::<CodeAgentSharing<'_>>();
-    sharing.on_toggle_sync(action_callback(ui, state, CodeAgentAction::SetAutoSync));
-    sharing.on_sync_now(action_callback(ui, state, CodeAgentAction::SyncNow));
+    let weak = ui.as_weak();
+    let state = Rc::clone(state);
+    ui.global::<CodeAgentSharing<'_>>().on_sync_now(move || {
+        if let Some(ui) = weak.upgrade() {
+            submit(&MaintenanceWindow::new(&ui), |command| {
+                request_codeagent(&state, command)
+            });
+        }
+    });
 }
 
 #[cfg(test)]
@@ -466,7 +334,7 @@ mod tests {
     use crate::gui::{model_fixture::model, run::initial_state};
     use std::cell::Cell;
 
-    fn drain(ui: &ScheduleWindow<'_>, messages: impl IntoIterator<Item = CodeAgentMessage>) {
+    fn drain(ui: &MaintenanceWindow<'_>, messages: impl IntoIterator<Item = CodeAgentMessage>) {
         let mut messages = messages.into_iter();
         apply_messages(
             ui,
@@ -475,95 +343,56 @@ mod tests {
         );
     }
 
-    fn ready(result: CheckResult, interval: u64, auto_sync: bool) -> Poll {
-        Ok((
-            Status {
+    fn snapshot(result: CheckResult, detail: Option<String>) -> CodeAgentMessage {
+        CodeAgentMessage {
+            startup_error: None,
+            completed: None,
+            status: Ok(Status {
                 running: true,
-                pid: Some(42),
-                interval_seconds: 15,
                 last_check: Some("2026-01-01T00:35:40+02:00".into()),
                 result,
-            },
-            interval,
-            auto_sync,
-        ))
+                detail,
+                ..Status::default()
+            }),
+        }
     }
 
     #[test]
-    fn periodic_status_displays_last_success_but_does_not_finish_pending_edit() {
+    fn automatic_test_failure_is_not_reported_as_registry_failure_and_keeps_full_detail() {
         let window = model();
-        let ui = ScheduleWindow::new(&window);
-        let view = &ui.sharing;
-        view.set_tab(4);
+        let ui = MaintenanceWindow::new(&window);
+        let detail = format!("本机模型测试：\n{}", "测试服务暂不可用。".repeat(150));
         window.set_codeagent_pending(true);
-        window.set_codeagent_draft_edited(true);
-        window.set_codeagent_interval("91".into());
         drain(
             &ui,
-            [CodeAgentMessage {
-                completed: None,
-                status: ready(CheckResult::Updated, 30, true),
-            }],
+            [snapshot(CheckResult::TestFailed, Some(detail.clone()))],
         );
-        assert!(window.get_codeagent_pending());
-        assert_eq!(window.get_codeagent_interval().as_str(), "91");
-        assert!(view.get_schedule_ready());
-        assert!(view.get_auto_sync());
-        assert!(window.get_codeagent_running());
-        assert!(view.get_credential_checked());
-        assert_eq!(
-            window.get_codeagent_status().as_str(),
-            "独立后台运行中 · PID 42"
-        );
-        assert_eq!(view.get_registry_status().as_str(), "已更新");
-        assert_eq!(
-            window.get_codeagent_last_check().as_str(),
-            "2026-01-01T00:35:40+02:00"
-        );
+        assert!(window.get_codeagent_pending(), "周期状态不是手动回执");
+        assert_eq!(window.get_codeagent_result().as_str(), "业务测试失败，未同步");
+        assert_eq!(ui.sharing.get_registry_status().as_str(), "未执行");
+        assert_eq!(window.get_codeagent_detail().as_str(), detail.as_str());
         assert_eq!(
             window.get_codeagent_last_check_display().as_str(),
             "2025-12-31 22:35:40"
         );
-        assert_eq!(
-            window.get_codeagent_effective_interval().as_str(),
-            "后台当前检查间隔：15 秒"
-        );
 
+        let detail = "写入注册表：没有写入权限";
         drain(
             &ui,
-            [CodeAgentMessage {
-                completed: Some((CodeAgentAction::SaveInterval, Err("保存失败".into()))),
-                status: Err("后台离线".into()),
-            }],
+            [snapshot(CheckResult::RegistryFailed, Some(detail.into()))],
         );
-        assert!(!window.get_codeagent_pending());
-        assert!(!view.get_schedule_ready());
-        assert!(window.get_codeagent_running(), "a failed poll does not establish that the backend stopped");
-        assert_eq!(window.get_codeagent_status().as_str(), "后台状态未知");
-        assert_eq!(view.get_poll_error().as_str(), "后台离线");
-        assert_eq!(window.get_codeagent_error().as_str(), "保存失败");
-        assert!(window.get_codeagent_draft_edited());
-        assert_eq!(window.get_codeagent_interval().as_str(), "91");
-        assert!(view.get_toast().is_empty());
+        assert_eq!(window.get_codeagent_result().as_str(), "凭据同步失败");
+        assert_eq!(ui.sharing.get_registry_status().as_str(), "未完成");
+        assert_eq!(window.get_codeagent_detail().as_str(), detail);
 
-        drain(
-            &ui,
-            [CodeAgentMessage {
-                completed: Some((CodeAgentAction::SaveInterval, Ok(()))),
-                status: ready(CheckResult::ReadFailed, 91, false),
-            }],
-        );
-        assert!(view.get_schedule_ready());
-        assert!(!window.get_codeagent_draft_edited());
-        assert!(view.get_poll_error().is_empty());
-        assert!(!view.get_credential_checked());
-        assert!(window.get_codeagent_check_failed());
-        assert_eq!(view.get_registry_status().as_str(), "保留原值");
-        assert_eq!(view.get_toast().as_str(), "检查间隔已保存");
+        drain(&ui, [snapshot(CheckResult::Unchanged, None)]);
+        assert!(ui.sharing.get_credential_checked());
+        assert_eq!(ui.sharing.get_registry_status().as_str(), "无需更新");
+        assert!(window.get_codeagent_detail().is_empty());
     }
 
     #[test]
-    fn pending_action_blocks_duplicate_requests_and_a_dead_worker_does_not_lock_the_ui() {
+    fn duplicate_clicks_do_not_repeat_sync_and_a_disconnected_worker_does_not_lock_the_ui() {
         let window = model();
         let view = window.global::<CodeAgentSharing<'_>>();
         let state = Rc::new(RefCell::new(initial_state()));
@@ -574,198 +403,84 @@ mod tests {
             commands: work,
             replies,
         };
-        // 注册不启动服务；已有观察者将请求留在本地内存通道。
         wire_codeagent(&window, &state);
         view.set_tab(4);
-        window.set_codeagent_interval("75".into());
-        window.invoke_codeagent_save_interval();
-        assert!(!window.get_codeagent_pending());
-
-        view.set_schedule_ready(true);
-        window.invoke_codeagent_save_interval();
+        view.invoke_sync_now();
         assert!(window.get_codeagent_pending());
         view.invoke_sync_now();
-        let service = || Maintenance {
-            save_interval: |value| {
-                if value == "75" {
-                    Ok(())
-                } else {
-                    Err("间隔错误".into())
-                }
-            },
-            save_auto_sync: |enabled| {
-                if enabled {
-                    Err("应停用自动同步".into())
-                } else {
-                    Ok(())
-                }
-            },
-            sync: || panic!("保存期间不能同步"),
-            poll: || {
-                Ok((
-                    Status {
-                        result: CheckResult::Unchanged,
+        let replied = Cell::new(false);
+        worker.run_with(
+            Maintenance {
+                ensure: || panic!("手动同步不应另发启动请求"),
+                sync: || Ok(()),
+                poll: || {
+                    Ok(Status {
+                        result: CheckResult::ReadFailed,
                         ..Status::default()
-                    },
-                    75,
-                    false,
-                ))
+                    })
+                },
             },
-            ..maintenance()
-        };
-        let run = || {
-            worker.run_with(
-                service(),
-                || apply_codeagent_messages(&window, &state),
-                |commands, _| commands.try_recv().map(Some).map_err(|_| ()),
-            );
-        };
-        run();
+            || {
+                assert!(!replied.replace(true), "重复点击不得重复同步");
+                apply_codeagent_messages(&window, &state);
+            },
+            |commands, _| commands.try_recv().map(Some).map_err(|_| ()),
+        );
         assert!(!window.get_codeagent_pending());
-        assert_eq!(window.get_codeagent_interval().as_str(), "75");
-        assert_eq!(view.get_toast().as_str(), "检查间隔已保存");
+        assert_eq!(view.get_toast().as_str(), "测试通过，凭据同步完成");
+        assert_eq!(
+            window.get_codeagent_result().as_str(),
+            "凭据同步失败",
+            "最近状态独立于本次回执"
+        );
 
-        view.set_auto_sync(true);
-        view.invoke_toggle_sync();
-        run();
-        assert!(!view.get_auto_sync());
-        assert_eq!(view.get_toast().as_str(), "自动同步凭证已暂停");
         drop(worker);
         view.invoke_sync_now();
         assert!(!window.get_codeagent_pending());
-        assert_eq!(
-            window.get_codeagent_error().as_str(),
-            "CodeAgent 操作线程不可用"
-        );
-    }
-
-    fn maintenance() -> Maintenance {
-        Maintenance {
-            ensure: || Err("无法启动后台".into()),
-            save_interval: |value| {
-                if value == "0" {
-                    Err("间隔必须大于零".into())
-                } else {
-                    Ok(())
-                }
-            },
-            save_auto_sync: |_| Ok(()),
-            sync: || Ok(()),
-            poll: || {
-                Ok((
-                    Status {
-                        running: true,
-                        ..Status::default()
-                    },
-                    60,
-                    false,
-                ))
-            },
-        }
+        assert!(view.get_toast().is_empty());
+        assert!(window
+            .get_codeagent_error()
+            .as_str()
+            .contains("无法发送同步请求"));
     }
 
     #[test]
-    fn entering_schedule_recovers_from_failed_startup_via_periodic_background_status() {
-        let state = Rc::new(RefCell::new(initial_state()));
+    fn start_failure_survives_a_stopped_snapshot_and_clears_when_maintenance_recovers() {
         let window = model();
-        let ui = ScheduleWindow::new(&window);
-        let view = &ui.sharing;
-        fn render(raw: Option<&str>) -> String {
-            format_check_in(raw, &chrono::Utc)
-        }
-        set_codeagent_observing(&state, true);
-        drain_observer(&ui, &state, render);
-        assert!(!view.get_schedule_ready());
-
-        let mut launched = None;
-        assert!(request_with(&state, CodeAgentCommand::Ensure, |worker| {
-            launched = Some(worker)
-        }));
-        set_codeagent_observing(&state, true);
-        let Some(worker) = launched else {
-            panic!("应安排维护工作");
-        };
-        let errors = RefCell::new(Vec::new());
-        let elapsed = Cell::new(false);
-        worker.run_with(
-            Maintenance {
-                ensure: || Err("服务启动被拒绝".into()),
-                poll: || ready(CheckResult::Updated, 75, true),
-                ..maintenance()
-            },
-            || {
-                drain_observer(&ui, &state, render);
-                errors.borrow_mut().push(view.get_poll_error().to_string());
-                if view.get_schedule_ready() {
-                    set_codeagent_observing(&state, false);
-                }
-            },
-            |commands, observing| {
-                if observing {
-                    match receive(commands, true, Duration::ZERO) {
-                        Ok(None) if elapsed.replace(true) => Err(()),
-                        next => next,
-                    }
-                } else {
-                    commands.try_recv().map(Some).map_err(|_| ())
-                }
-            },
-        );
-        assert_eq!(errors.into_inner(), ["服务启动被拒绝", ""]);
-        assert!(view.get_schedule_ready());
-        assert!(window.get_codeagent_running());
-        assert!(view.get_auto_sync());
-        assert_eq!(window.get_codeagent_interval().as_str(), "75");
-        assert_eq!(view.get_registry_status().as_str(), "已更新");
-    }
-
-    #[test]
-    fn observer_switches_periodic_polling_and_reports_operation_failure_separately() {
-        let pending = [
-            (false, Some(CodeAgentCommand::Ensure)),
-            (false, Some(CodeAgentCommand::Observe(true))),
-            (true, None),
-            (true, Some(CodeAgentCommand::Save("0".into()))),
-            (true, Some(CodeAgentCommand::Observe(false))),
-            (false, Some(CodeAgentCommand::SetAutoSync(false))),
-            (false, Some(CodeAgentCommand::SyncNow)),
-        ];
-        let mut commands = pending.into_iter();
-        let messages = RefCell::new(Vec::new());
+        let ui = MaintenanceWindow::new(&window);
+        let mut inputs = [
+            Some(CodeAgentCommand::Ensure),
+            Some(CodeAgentCommand::Observe(true)),
+            None,
+        ]
+        .into_iter();
         observe(
             |observing| {
-                commands.next().map_or(Err(()), |(expected, command)| {
-                    assert_eq!(observing, expected);
-                    Ok(command)
-                })
+                let command = inputs.next().ok_or(())?;
+                if command.is_none() {
+                    assert!(observing);
+                }
+                Ok(command)
             },
             |message| {
-                messages.borrow_mut().push(message);
+                drain(&ui, [message]);
                 true
             },
             || {},
-            maintenance(),
+            Maintenance {
+                ensure: || Err("服务启动被拒绝".into()),
+                sync: || panic!("观察状态不应发起同步"),
+                poll: || Ok(Status::default()),
+            },
         );
-        let messages = messages.into_inner();
-        assert_eq!(messages.len(), 5);
-        assert!(matches!(&messages[0].status, Err(err) if err == "无法启动后台"));
-        assert!(matches!(
-            &messages[1].status,
-            Ok((Status { running: true, .. }, 60, false))
-        ));
-        assert!(messages[1].completed.is_none());
-        assert!(
-            matches!(&messages[2].completed, Some((CodeAgentAction::SaveInterval, Err(e))) if e == "间隔必须大于零")
+        assert_eq!(
+            ui.sharing.get_maintenance_start_error().as_str(),
+            "服务启动被拒绝"
         );
-        assert!(messages[2].status.is_ok(), "保存失败仍需更新后台状态");
-        assert!(matches!(
-            &messages[3].completed,
-            Some((CodeAgentAction::SetAutoSync, Ok(())))
-        ));
-        assert!(matches!(
-            &messages[4].completed,
-            Some((CodeAgentAction::SyncNow, Ok(())))
-        ));
+        drain(&ui, [snapshot(CheckResult::Updated, None)]);
+        assert_eq!(window.get_codeagent_status().as_str(), "运行中");
+        assert!(ui.sharing.get_maintenance_start_error().is_empty());
+        assert_eq!(ui.sharing.get_registry_status().as_str(), "已更新");
     }
 
     #[test]
@@ -778,7 +493,11 @@ mod tests {
             },
             |_| false,
             || panic!("没有结果接收者时不能唤醒界面"),
-            maintenance(),
+            Maintenance {
+                ensure: || Ok(()),
+                sync: || Ok(()),
+                poll: || Ok(Status::default()),
+            },
         );
         let (commands, queue) = mpsc::channel();
         assert!(commands.send(CodeAgentCommand::Observe(true)).is_ok());
@@ -797,198 +516,38 @@ mod tests {
     }
 
     #[test]
-    fn can_pause_a_saved_schedule_without_a_running_background_but_not_guess_the_setting() {
-        let window = model();
-        let ui = ScheduleWindow::new(&window);
-        ui.sharing.set_tab(4);
-        submit(&ui, CodeAgentAction::SetAutoSync, |_| {
-            panic!("unknown setting must not be inverted")
-        });
-
-        drain(&ui, [CodeAgentMessage {
-            completed: None,
-            status: Ok((Status::default(), 60, true)),
-        }]);
-        assert!(!window.get_codeagent_running());
-        submit(&ui, CodeAgentAction::SetAutoSync, |command| {
-            matches!(command, CodeAgentCommand::SetAutoSync(false))
-        });
-        assert!(window.get_codeagent_pending());
-        drain(&ui, [CodeAgentMessage {
-            completed: Some((CodeAgentAction::SetAutoSync, Ok(()))),
-            status: Ok((Status::default(), 60, false)),
-        }]);
-        assert!(!ui.sharing.get_auto_sync());
-        assert_eq!(ui.sharing.get_toast().as_str(), "自动同步凭证已暂停");
-    }
-
-    #[test]
-    fn confirmed_manual_completion_does_not_use_the_next_background_snapshot_as_its_receipt() {
-        let window = model();
-        let ui = ScheduleWindow::new(&window);
-        ui.sharing.set_tab(4);
-
-        submit(&ui, CodeAgentAction::SyncNow, |command| {
-            matches!(command, CodeAgentCommand::SyncNow)
-        });
-        assert!(window.get_codeagent_pending());
-        drain(&ui, [CodeAgentMessage {
-            completed: Some((CodeAgentAction::SyncNow, Ok(()))),
-            status: ready(CheckResult::ReadFailed, 60, false),
-        }]);
-        assert!(!window.get_codeagent_pending());
-        assert_eq!(ui.sharing.get_toast().as_str(), "凭证同步完成");
-        assert!(window.get_codeagent_check_failed(), "最近状态仍独立显示");
-    }
-
-    #[test]
     fn lost_manual_receipt_is_not_replaced_by_an_old_success_or_retried() {
         let window = model();
-        let ui = ScheduleWindow::new(&window);
+        let ui = MaintenanceWindow::new(&window);
         ui.sharing.set_tab(4);
         let requests = Cell::new(0);
-        ui.sharing.set_toast("凭证同步完成".into());
-        submit(&ui, CodeAgentAction::SyncNow, |command| {
+        submit(&ui, |command| {
             requests.set(requests.get() + 1);
             matches!(command, CodeAgentCommand::SyncNow)
         });
-        drain(&ui, [
-            CodeAgentMessage {
-                completed: Some((CodeAgentAction::SyncNow, Err("未确认凭据同步结果".into()))),
-                status: Err("后台离线".into()),
-            },
-            CodeAgentMessage {
-                completed: None,
-                status: ready(CheckResult::Updated, 60, false),
-            },
-        ]);
-        assert_eq!(requests.get(), 1);
+        drain(
+            &ui,
+            [CodeAgentMessage {
+                startup_error: None,
+                completed: Some(Err("等待回执：未确认凭据同步结果".into())),
+                status: Err("无法打开状态数据库".into()),
+            }],
+        );
         assert!(!window.get_codeagent_pending());
         assert!(ui.sharing.get_toast().is_empty());
-        assert_eq!(window.get_codeagent_error().as_str(), "未确认凭据同步结果");
-    }
-
-    #[test]
-    fn completed_actions_keep_failed_interval_drafts_and_only_toast_in_schedule_tab() {
-        let mut status = Ok((Status::default(), 35, true));
-        let result = complete(CodeAgentAction::SaveInterval, Ok(()), &status, 4);
-        assert!(result.reset_draft);
-        assert_eq!(result.toast, Some("检查间隔已保存"));
-        let result = complete(
-            CodeAgentAction::SaveInterval,
-            Err("无法保存".into()),
-            &status,
-            4,
-        );
-        assert!(!result.reset_draft);
-        assert_eq!(result.toast, None);
-        assert_eq!(result.error.as_deref(), Some("无法保存"));
-        let result = complete(CodeAgentAction::SaveInterval, Ok(()), &status, 0);
-        assert!(result.reset_draft);
-        assert_eq!(result.toast, None);
+        assert_eq!(ui.sharing.get_poll_error().as_str(), "无法打开状态数据库");
         assert_eq!(
-            complete(CodeAgentAction::SetAutoSync, Ok(()), &status, 4).toast,
-            Some("已启用自动同步凭证")
+            window.get_codeagent_error().as_str(),
+            "等待回执：未确认凭据同步结果"
         );
-        if let Ok((_, _, auto)) = &mut status {
-            *auto = false;
-        }
-        assert_eq!(
-            complete(CodeAgentAction::SetAutoSync, Ok(()), &status, 4).toast,
-            Some("自动同步凭证已暂停")
-        );
-        assert_eq!(
-            complete(CodeAgentAction::SyncNow, Ok(()), &Err("状态未知".into()), 4).toast,
-            Some("凭证同步完成")
-        );
-    }
 
-    #[test]
-    fn poll_updates_preserve_edits_until_interval_save_succeeds() {
-        let status = || {
-            Ok((
-                Status {
-                    running: true,
-                    ..Status::default()
-                },
-                30,
-                true,
-            ))
-        };
-        let (_, update) = schedule_update(
-            CodeAgentMessage {
-                completed: None,
-                status: status(),
-            },
-            4,
-            true,
-        );
-        assert!(matches!(
-            update,
-            PollUpdate::Ready {
-                interval: None,
-                auto_sync: true,
-                ..
-            }
-        ));
-        let failed = CodeAgentMessage {
-            completed: Some((CodeAgentAction::SaveInterval, Err("写入失败".into()))),
-            status: status(),
-        };
-        let (completion, update) = schedule_update(failed, 4, true);
-        assert!(
-            matches!(completion, Some(Completion { reset_draft: false, error: Some(err), .. }) if err == "写入失败")
-        );
-        assert!(matches!(update, PollUpdate::Ready { interval: None, .. }));
-
-        let saved = CodeAgentMessage {
-            completed: Some((CodeAgentAction::SaveInterval, Ok(()))),
-            status: status(),
-        };
-        let (_, update) = schedule_update(saved, 4, true);
-        assert!(matches!(
-            update,
-            PollUpdate::Ready {
-                interval: Some(30),
-                ..
-            }
-        ));
-
-        let failed_poll = CodeAgentMessage {
-            completed: None,
-            status: Err("后台不可用".into()),
-        };
-        let (_, update) = schedule_update(failed_poll, 4, false);
-        assert!(matches!(update, PollUpdate::Unavailable(err) if err == "后台不可用"));
-    }
-
-    #[test]
-    fn schedule_status_distinguishes_startup_from_unavailable_and_preserves_unknown_timestamp() {
-        let stopped = Status::default();
+        drain(&ui, [snapshot(CheckResult::Updated, None)]);
+        assert_eq!(requests.get(), 1);
+        assert!(ui.sharing.get_poll_error().is_empty());
+        assert!(ui.sharing.get_toast().is_empty());
         assert_eq!(
-            service_status(&stopped),
-            "凭据维护后台未运行；仍可修改自动同步设置或立即同步"
-        );
-        let starting = Status {
-            running: true,
-            ..stopped
-        };
-        assert_eq!(service_status(&starting), "独立后台运行中 · PID 正在启动");
-        let running = Status {
-            pid: Some(42),
-            ..starting
-        };
-        assert_eq!(service_status(&running), "独立后台运行中 · PID 42");
-        assert_eq!(registry_status(CheckResult::Waiting), "尚未更新");
-        assert_eq!(registry_status(CheckResult::Updated), "已更新");
-        assert_eq!(registry_status(CheckResult::Unchanged), "无需更新");
-        assert_eq!(registry_status(CheckResult::RegistryFailed), "保留原值");
-        assert_eq!(format_last_check(None), "尚未检查");
-        assert_eq!(format_last_check(Some("")), "");
-        assert_eq!(format_last_check(Some("未知值")), "未知值");
-        assert_eq!(
-            format_check_in(Some("2026-01-01T00:35:40+02:00"), &chrono::Utc),
-            "2025-12-31 22:35:40",
+            window.get_codeagent_error().as_str(),
+            "等待回执：未确认凭据同步结果"
         );
     }
 }

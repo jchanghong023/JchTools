@@ -125,7 +125,6 @@ pump_properties! {
     active_page: (PageKey) get_active_page set_active_page;
     active_page_title: (SharedString) _ set_active_page_title;
     busy: (bool) get_busy set_busy;
-    codeagent_error: (SharedString) _ set_codeagent_error;
     codeagent_status: (SharedString) _ set_codeagent_status;
     confirm_kind: (i32) get_confirm_kind set_confirm_kind;
     confirm_pending: (bool) _ set_confirm_pending;

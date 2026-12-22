@@ -179,11 +179,24 @@ fn center_start_rechecks_only_a_registered_current_instance() {
     let open = || open(root.path());
     let c = open().unwrap();
     let inactive = |_: &Connection, _: &str, _: &Control| panic!("未登记的实例不应收到复查");
-    start_local(target_if_local(target(), |_| false).is_some(), || panic!("非中心不启动服务"), open, inactive).unwrap();
+    let neighbors = ["10.242.201.213", "10.242.201.215"];
+    let non_center = target_if_local(target(), |host| {
+        assert_eq!(host, "10.242.201.214");
+        neighbors.contains(&host)
+    });
+    assert_eq!(non_center, None);
+    start_local(non_center.is_some(), || panic!("非中心不启动服务"), open, inactive).unwrap();
+
+    let addresses = [neighbors[0], "10.242.201.214", neighbors[1]];
+    let center = target_if_local(target(), |host| {
+        assert_eq!(host, "10.242.201.214");
+        addresses.contains(&host)
+    });
+    assert_eq!(center, Some(("10.242.201.214", 8317)));
     let status = || running(Some(std::process::id()));
-    start_local(true, status, open, inactive).unwrap();
+    start_local(center.is_some(), status, open, inactive).unwrap();
     initialize(&c).unwrap();
-    let result = start_local(target_if_local(target(), |_| true).is_some(), status, open, |c, instance, action| {
+    let result = start_local(center.is_some(), status, open, |c, instance, action| {
         send_with(c, instance, action, false, Instant::now, |_| {
             let (id, action) = pending(c, instance).unwrap().unwrap();
             assert!(matches!(action, Control::RecheckAddress));

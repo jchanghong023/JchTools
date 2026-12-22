@@ -655,6 +655,8 @@ fn busy_modules_prevent_idle_stop_and_join_the_confirmation() {
         ).unwrap_err(), expected
     );
     assert!(!crate::app_exit::exiting().unwrap());
+    assert!(!crate::app_exit::paused());
+    assert_eq!(*phases.lock().unwrap(), [Phase::Prepare, Phase::Cancel]);
 
     let fixture = Fixture::new([], &|| {});
     let cancelled = fixture

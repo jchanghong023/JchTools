@@ -26,11 +26,6 @@ fn fabricated_start(dir: &Path, name: &str, run_id: i64) -> Start {
         task: dummy_task(dir, name),
         run_id,
         started: storage::now(),
-        prepare_directory: false,
-        #[cfg(windows)]
-        merge_eligible: false,
-        #[cfg(windows)]
-        adopted: false,
     }
 }
 
@@ -225,7 +220,7 @@ fn exit_listener_prepare_cancel_stop_phases() {
 }
 
 #[test]
-fn worker_dispatch_joins_shutdown_preset_execution() {
+fn worker_dispatch_joins_shutdown_execution() {
     let root = TestStateRoot::new();
     let shutdown = Arc::new(AtomicBool::new(true));
     let worker = Worker::dispatch(
@@ -233,14 +228,13 @@ fn worker_dispatch_joins_shutdown_preset_execution() {
         &shutdown,
     );
     #[cfg(windows)]
-    assert_eq!(worker.name.as_deref(), Some("派发任务"));
+    assert_eq!(worker.name, "派发任务");
     worker.handle.join().unwrap();
 }
 
 #[cfg(windows)]
 #[test]
 fn run_loop_exits_on_update_request_and_stop_file() {
-    use crate::refresh::Refresh;
     let root = TestStateRoot::new();
     let root_path = root.path().to_path_buf();
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -251,7 +245,6 @@ fn run_loop_exits_on_update_request_and_stop_file() {
         &root_path,
         &update,
         &shutdown,
-        Refresh::without_pipe_for_test(),
         prepare,
         || false,
         Worker::dispatch,
@@ -273,7 +266,6 @@ fn run_loop_exits_on_update_request_and_stop_file() {
         &root_path,
         &update,
         &shutdown,
-        Refresh::without_pipe_for_test(),
         prepare,
         || false,
         Worker::dispatch,
@@ -337,9 +329,6 @@ impl ServiceHost for OfflineHost {
     ) -> Result<()> {
         handler(Phase::Stop).map(|_| ())
     }
-    fn refresh(&self, _: &Path) -> crate::refresh::Refresh {
-        crate::refresh::Refresh::without_pipe_for_test()
-    }
     fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>> {
         self.lifetime.as_ref()
     }
@@ -356,7 +345,7 @@ fn service_recovers_pending_run_before_publishing_ready_and_releases_the_right_l
     task.id = 0;
     let id = crate::save(&task).unwrap();
     crate::run_now(id).unwrap();
-    assert_eq!(storage::poll(|| None).unwrap().len(), 1);
+    assert_eq!(storage::poll().unwrap().len(), 1);
     let old_update = update_request(state.path(), std::process::id());
     std::fs::write(&old_update, b"update").unwrap();
     assert!(serve_with(&OfflineHost {
@@ -502,13 +491,12 @@ fn active_worker_refuses_idle_update_and_pause_keeps_new_requests_unclaimed() {
             root,
             &update,
             shutdown,
-            crate::refresh::Refresh::without_pipe_for_test(),
             prepare,
             || paused.load(Ordering::Relaxed),
             |start, shutdown| {
                 assert_eq!(start.task.id, running_id);
                 let shutdown = Arc::clone(shutdown);
-                let name = Some(start.task.name);
+                let name = start.task.name;
                 let worker = Worker {
                     handle: thread::spawn(move || {
                         while !shutdown.load(Ordering::Relaxed) {
@@ -553,7 +541,6 @@ fn loop_retries_locked_database_without_losing_queued_run() {
         state.path(),
         &update_request(state.path(), 99),
         &shutdown,
-        crate::refresh::Refresh::without_pipe_for_test(),
         prepare,
         || {
             calls.set(calls.get() + 1);
@@ -574,29 +561,6 @@ fn loop_retries_locked_database_without_losing_queued_run() {
     let history = crate::history(id).unwrap();
     assert_eq!(history.len(), 1, "写锁解除后恰好认领一次");
     assert_eq!(history[0].status, "已停止", "退出前仍保存已认领执行的结算");
-}
-
-#[cfg(windows)]
-#[test]
-fn refresh_only_uses_a_ready_service_pid_from_its_active_lock() {
-    let state = TestStateRoot::new();
-    let pid = state.path().join("scheduled-tasks-service.pid");
-    std::fs::write(&pid, "707").unwrap();
-    assert!(!crate::refresh_codeagent_with(&|| false, |_, _, _| panic!(
-        "无活锁时不可投递"
-    )));
-    let _held = hold_service_lock();
-    assert!(crate::refresh_codeagent_with(
-        &|| false,
-        |root, actual, cancel| {
-            assert_eq!(root, state.path());
-            assert_eq!(actual, 707);
-            !cancel()
-        }
-    ));
-    assert!(!crate::refresh_codeagent_with(&|| true, |_, _, _| panic!(
-        "已取消时不可投递"
-    )));
 }
 
 #[cfg(windows)]
@@ -631,53 +595,3 @@ fn stop_does_not_wait_for_an_exited_identity_and_keeps_an_unconfirmed_module_sto
     assert!(!stop.exists(), "打开进程前已退出时清除残留停止请求");
 }
 
-#[cfg(windows)]
-#[test]
-fn dispatch_loop_keeps_preset_queued_while_paused_and_saves_its_output_on_resume() {
-    use crate::{
-        refresh::Refresh,
-        refresh_pipe::tests::MemPipe,
-        runner::tests::simulated::{spawn_next, ChildState, FakeChild},
-    };
-    let state = TestStateRoot::new();
-    storage::recover().unwrap();
-    let preset = crate::list().unwrap().tasks[0].task.clone();
-    let child = spawn_next(ChildState::default());
-    let mut refresh = None;
-    let startup = crate::trace_fixture::events(|| {
-        refresh = Some(Refresh::<FakeChild, MemPipe>::with_server(Err(
-            "刷新通道不可用".into(),
-        )));
-    });
-    assert!(startup
-        .iter()
-        .any(|event| event.get("event") == Some("scheduled_refresh_ipc_failed")));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let (_, prepare) = mpsc::channel();
-    let turn = std::cell::Cell::new(0);
-    run(
-        state.path(),
-        &update_request(state.path(), 909),
-        &shutdown,
-        refresh.unwrap(),
-        prepare,
-        || {
-            turn.set(turn.get() + 1);
-            match turn.get() {
-                1 => return true,
-                2 => assert!(crate::history(preset.id).unwrap().is_empty()),
-                3 => {
-                    assert_eq!(crate::history(preset.id).unwrap()[0].status, "运行中");
-                    child.exit.set(Some(0));
-                }
-                _ => shutdown.store(true, Ordering::Relaxed),
-            }
-            false
-        },
-        |_, _| panic!("预置任务不得进入普通任务的进程槽"),
-    );
-    let history = crate::history(preset.id).unwrap();
-    assert_eq!(history.len(), 1);
-    assert_eq!(history[0].status, "成功");
-    assert_eq!(crate::read_log(history[0].id).unwrap().stdout, "stdout\n");
-}

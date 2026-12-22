@@ -977,11 +977,14 @@ fn node_session<S: ConnStream>(
 }
 
 pub(super) fn occupied_delay() -> Duration {
-    backoff(5)
+    jittered_delay(24_000)
 }
 
 fn backoff(level: u32) -> Duration {
-    let base = (1_000u64 << level.min(5)).min(24_000);
+    jittered_delay(1_000 << level.min(2))
+}
+
+fn jittered_delay(base: u64) -> Duration {
     let mut noise = [0; 4];
     let _ = websocket::random(&mut noise);
     let noise = u64::from(u32::from_be_bytes(noise));

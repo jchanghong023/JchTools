@@ -184,17 +184,17 @@ fn ensure_hosted_with(activate: impl FnOnce() -> Result<()>, wait: Duration) -> 
     Err("等待定时任务后台启动超时".into())
 }
 
-pub(crate) struct Worker {
+struct Worker {
     handle: thread::JoinHandle<()>,
     #[cfg(windows)]
-    name: Option<String>,
+    name: String,
 }
 
 impl Worker {
     fn dispatch(start: storage::Start, shutdown: &Arc<AtomicBool>) -> Self {
         let shutdown = Arc::clone(shutdown);
         #[cfg(windows)]
-        let name = Some(start.task.name.clone());
+        let name = start.task.name.clone();
         Self {
             handle: thread::spawn(move || runner::execute(start, &shutdown)),
             #[cfg(windows)]
@@ -202,16 +202,8 @@ impl Worker {
         }
     }
 
-    pub(crate) fn join(self) {
+    fn join(self) {
         let _ = self.handle.join();
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn save(completion: runner::Completion) -> Self {
-        Self {
-            handle: thread::spawn(move || completion.save()),
-            name: None,
-        }
     }
 }
 
@@ -263,7 +255,6 @@ trait ServiceHost {
         &self,
         handler: impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
     ) -> Result<Self::Subscription>;
-    fn refresh(&self, root: &Path) -> crate::refresh::Refresh;
     fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>>;
     fn paused(&self) -> bool;
 }
@@ -284,10 +275,6 @@ impl ServiceHost for NativeHost {
         handler: impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
     ) -> Result<Self::Subscription> {
         app_exit::listen_module(handler)
-    }
-
-    fn refresh(&self, root: &Path) -> crate::refresh::Refresh {
-        crate::refresh::Refresh::new(root)
     }
 
     fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>> {
@@ -346,8 +333,6 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
     storage::recover()?;
     let update = update_request(&root, std::process::id());
     remove_if_present(&update)?;
-    #[cfg(windows)]
-    let refresh = host.refresh(&root);
     let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     let (prepare, _lifetime) = {
@@ -385,8 +370,6 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
         &update,
         &shutdown,
         #[cfg(windows)]
-        refresh,
-        #[cfg(windows)]
         prepare,
         #[cfg(windows)]
         || host.paused(),
@@ -402,11 +385,10 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
     Ok(())
 }
 
-fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pipe::Pipe>(
+fn run(
     root: &Path,
     update: &Path,
     shutdown: &Arc<AtomicBool>,
-    #[cfg(windows)] mut refresh: crate::refresh::Refresh<P, T>,
     #[cfg(windows)] prepare: PrepareRequests,
     #[cfg(windows)] paused: impl Fn() -> bool,
     start_worker: impl Fn(storage::Start, &Arc<AtomicBool>) -> Worker,
@@ -420,13 +402,11 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
     while !shutdown.load(Ordering::Relaxed) && !stop.exists() {
         #[cfg(windows)]
         if let Ok(reply) = prepare.try_recv() {
-            let mut labels: Vec<_> = workers
+            let labels = workers
                 .iter()
                 .filter(|worker| !worker.handle.is_finished())
-                .filter_map(|worker| worker.name.as_ref())
-                .map(|name| format!("定时任务：{name}"))
+                .map(|worker| format!("定时任务：{}", worker.name))
                 .collect();
-            refresh.append_active_labels(&mut labels);
             let _ = reply.send(labels);
         }
 
@@ -435,8 +415,6 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
             check_update = Instant::now() + Duration::from_millis(500);
             if update.exists() {
                 let busy = workers.iter().any(|worker| !worker.handle.is_finished());
-                #[cfg(windows)]
-                let busy = busy || refresh.busy();
                 if !busy {
                     break;
                 }
@@ -453,27 +431,13 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
         #[cfg(not(windows))]
         let dispatch = true;
 
-        #[cfg(windows)]
-        {
-            if dispatch {
-                exceed.poll();
-            }
-            refresh.poll(&mut workers, dispatch);
-        }
         if dispatch {
             #[cfg(windows)]
-            let starts = storage::poll(|| refresh.adopt_started_at());
-            #[cfg(not(windows))]
-            let starts = storage::poll(|| None);
-            match starts {
+            exceed.poll();
+            match storage::poll() {
                 Ok(starts) => {
                     last_poll_error = None;
                     for start in starts {
-                        #[cfg(windows)]
-                        if start.merge_eligible {
-                            refresh.start_scheduled(start, &mut workers);
-                            continue;
-                        }
                         workers.push(start_worker(start, shutdown));
                     }
                 }
@@ -489,8 +453,6 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
                     }
                 }
             }
-            #[cfg(windows)]
-            refresh.attach_waiters();
         }
         let mut index = 0;
         while index < workers.len() {
@@ -504,7 +466,7 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
         #[cfg(windows)]
         {
             use jchtools_foundation::background_runtime::Status;
-            let (status, reason) = if !workers.is_empty() || refresh.busy() {
+            let (status, reason) = if !workers.is_empty() {
                 (Status::Working, None)
             } else if last_poll_error.is_some() {
                 (Status::Failed, Some("无法读取定时任务调度"))
@@ -519,10 +481,7 @@ fn run<#[cfg(windows)] P: runner::Process, #[cfg(windows)] T: crate::refresh_pip
     publish_status(jchtools_foundation::background_runtime::Status::Stopping, None);
     shutdown.store(true, Ordering::Relaxed);
     #[cfg(windows)]
-    {
-        drop(prepare);
-        refresh.shutdown(&mut workers);
-    }
+    drop(prepare);
     for worker in workers {
         worker.join();
     }
