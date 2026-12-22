@@ -18,6 +18,8 @@ trait SettingsEffects {
         hotkey: String,
         copy: bool,
     ) -> tray::HotkeyReceipt;
+    /// 托盘当前是否持有该用途的成功注册（对应 `registered_hotkeys`）。
+    fn hotkey_registered(&self, tray: &tray::TrayHandle, copy: bool) -> bool;
     fn autostart(&mut self) -> Result<AutostartValue, String>;
     fn set_autostart(&mut self, enabled: bool) -> Result<(), String>;
 }
@@ -35,6 +37,15 @@ impl SettingsEffects for SystemSettings {
             tray.replace_copy(hotkey)
         } else {
             tray.replace(hotkey)
+        }
+    }
+
+    fn hotkey_registered(&self, tray: &tray::TrayHandle, copy: bool) -> bool {
+        let (ocr, copy_registered) = tray.registered_hotkeys();
+        if copy {
+            copy_registered
+        } else {
+            ocr
         }
     }
 
@@ -234,8 +245,28 @@ impl Service {
         let old_hotkey = self.settings.hotkey.clone();
         let old_autostart = system.autostart()?;
         let hotkey_changed = old_hotkey != hotkey;
-        // 每次保存都取得托盘的真实注册回执：同值且已生效由托盘幂等确认，
-        // 同值但启动时注册失败则重试；确认前不写文件、不清除现有警告。
+        if !hotkey_changed && !system.hotkey_registered(&self.tray, false) {
+            // 已保存组合未变化且当前未注册（例如启动时被其他程序占用）：
+            // 保存自启等无关设置不重试注册，也不把外部占用算作本次保存的
+            // 冲突，照常落盘（O-14 / O-15）。
+            tracing::info!(
+                component = "snap_ocr_service",
+                event = "ocr_hotkey_update_skipped",
+                stage = "hotkey_replace",
+                reason = "unchanged_unregistered",
+                "已保存截图热键未变化且当前未注册，跳过替换"
+            );
+            return self.commit_settings_with(
+                hotkey,
+                &old_hotkey,
+                false,
+                old_autostart,
+                enabled,
+                system,
+            );
+        }
+        // 热键真正变化时取得托盘的真实注册回执：同值且已生效由托盘幂等确认，
+        // 确认前不写文件、不清除现有警告。
         match system.replace(&self.tray, hotkey.to_owned(), false) {
             tray::HotkeyReceipt::Done(Ok(())) => {
                 hotkey.clone_into(&mut self.settings.hotkey);
@@ -506,6 +537,18 @@ impl Service {
         }
         self.copy_settings_error = None;
         let old_hotkey = self.settings.copy_hotkey.clone();
+        if hotkey == old_hotkey && !system.hotkey_registered(&self.tray, true) {
+            // 图片复制热键未变化且未注册：只保存图片上限，不重试注册，
+            // 避免把外部占用误报为本次保存的冲突（O-14 / O-15）。
+            tracing::info!(
+                component = "snap_ocr_service",
+                event = "copy_hotkey_update_skipped",
+                stage = "hotkey_replace",
+                reason = "unchanged_unregistered",
+                "已保存图片复制热键未变化且当前未注册，跳过替换"
+            );
+            return self.commit_copy_settings(hotkey, &old_hotkey, max_image_bytes, system);
+        }
         match system.replace(&self.tray, hotkey.to_owned(), true) {
             tray::HotkeyReceipt::Done(Ok(())) => {
                 self.commit_copy_settings(hotkey, &old_hotkey, max_image_bytes, system)
@@ -689,6 +732,8 @@ mod tests {
         receipts: VecDeque<tray::HotkeyReceipt>,
         active: String,
         copy_active: String,
+        ocr_registered: bool,
+        copy_registered: bool,
         autostart: Result<AutostartValue, String>,
         set_result: Result<(), String>,
         writes: Vec<bool>,
@@ -701,6 +746,8 @@ mod tests {
                 receipts: receipts.into_iter().collect(),
                 active: "Ctrl+Alt+O".into(),
                 copy_active: "Ctrl+Alt+C".into(),
+                ocr_registered: true,
+                copy_registered: true,
                 autostart: Ok(AutostartValue::Absent),
                 set_result: Ok(()),
                 writes: Vec::new(),
@@ -720,11 +767,21 @@ mod tests {
             if matches!(receipt, tray::HotkeyReceipt::Done(Ok(()))) {
                 if copy {
                     self.copy_active = hotkey;
+                    self.copy_registered = true;
                 } else {
                     self.active = hotkey;
+                    self.ocr_registered = true;
                 }
             }
             receipt
+        }
+
+        fn hotkey_registered(&self, _: &tray::TrayHandle, copy: bool) -> bool {
+            if copy {
+                self.copy_registered
+            } else {
+                self.ocr_registered
+            }
         }
 
         fn autostart(&mut self) -> Result<AutostartValue, String> {
@@ -847,6 +904,51 @@ mod tests {
         let saved = Settings::load(dir.path());
         assert_eq!(saved.copy_hotkey, "Ctrl+Alt+C");
         assert_ne!(saved.max_image_bytes, 900);
+        Ok(())
+    }
+
+    /// O-14 / O-15：已保存的 OCR 热键未变化但当前未注册（启动时被其他
+    /// 程序占用）时，保存开机启动不得被重试注册的冲突拖累成整单失败。
+    #[test]
+    fn unchanged_unregistered_ocr_hotkey_still_saves_autostart() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut service, _, _) = service_fixture(dir.path());
+        service.settings.save(dir.path()).unwrap();
+        let saved_hotkey = service.settings.hotkey.clone();
+        let mut desktop = Desktop::new([tray::HotkeyReceipt::Done(Err("快捷键冲突".into()))]);
+        desktop.ocr_registered = false;
+
+        service
+            .save_settings_with(&saved_hotkey, true, &mut desktop)
+            .unwrap();
+        assert_eq!(desktop.writes, [true]);
+        assert_eq!(service.settings.hotkey, saved_hotkey);
+        assert_eq!(Settings::load(dir.path()).hotkey, saved_hotkey);
+        assert!(service.pending_hotkey.is_none());
+        Ok(())
+    }
+
+    /// O-14 / O-15：已保存的图片复制热键未变化但当前未注册时，只改最大
+    /// 图片大小必须照常落盘，不被重试注册的冲突拒绝。
+    #[test]
+    fn unchanged_unregistered_copy_hotkey_still_saves_image_limit() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut service, _, _) = service_fixture(dir.path());
+        service.settings.save(dir.path()).unwrap();
+        let saved_hotkey = service.settings.copy_hotkey.clone();
+        let mut desktop = Desktop::new([tray::HotkeyReceipt::Done(Err("快捷键冲突".into()))]);
+        desktop.copy_registered = false;
+
+        service
+            .save_copy_settings_with(&saved_hotkey, 321_000, &mut desktop)
+            .unwrap();
+        assert_eq!(service.settings.copy_hotkey, saved_hotkey);
+        assert_eq!(service.settings.max_image_bytes, 321_000);
+        let stored = Settings::load(dir.path());
+        assert_eq!(stored.copy_hotkey, saved_hotkey);
+        assert_eq!(stored.max_image_bytes, 321_000);
+        assert!(service.copy_settings_error.is_none());
+        assert!(service.pending_copy_hotkey.is_none());
         Ok(())
     }
 

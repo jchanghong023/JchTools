@@ -112,6 +112,14 @@ fn confirmed(receipt: &mut UploadConfirmation<'_>, path: &Path) -> bool {
         .unwrap()
 }
 
+/// 未确认包含两种结果：继续等待，或日志无法归属本次上传。
+fn not_confirmed(receipt: &mut UploadConfirmation<'_>, path: &Path) -> bool {
+    !matches!(
+        receipt.read(path, Instant::now() + Duration::from_secs(2)),
+        Ok(true)
+    )
+}
+
 fn packed(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut archive = ZipArchive::new(File::open(path).unwrap()).unwrap();
     (0..archive.len())
@@ -249,51 +257,105 @@ fn uses_verified_original_and_preview_without_guessing_and_skips_large_files() {
 }
 
 #[test]
-fn confirmation_ignores_old_stor_other_uploads_lists_aborts_and_failures() {
+fn forwarding_confirmation_requires_the_batch_stor_data_connection_and_226() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
     let target = format!("STOR {BATCH}\r\n");
-    write(&log, &target);
-    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
-    append(
+    // 快照之前的其他上传事务属于旧日志。
+    write(
         &log,
-        format!("{DONE}{target}STOR other.zip\r\n{DONE}{target}ML"),
+        format!("STOR other.zip\r\n150 Opening data connection.\r\n{DONE}"),
     );
-    assert!(!confirmed(&mut receipt, &log));
-    append(&log, format!("SD\r\n150 Opening data connection.\r\n{DONE}{target}ABOR\r\n{DONE}{target}451 Local error.\r\n{DONE}"));
-    assert!(!confirmed(&mut receipt, &log));
-    append(&log, format!("{target}226 Data connection closed.\r\n"));
-    assert!(!confirmed(&mut receipt, &log));
-    append(&log, DONE);
-    assert!(confirmed(&mut receipt, &log));
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(&log, format!("{target}150 Opening data connection.\r\n{DONE}"));
+    assert_eq!(
+        receipt
+            .read_receipt(&log, Instant::now() + Duration::from_secs(2))
+            .unwrap(),
+        Some(Receipt::Confirmed)
+    );
 }
 
 #[test]
-fn confirmation_distinguishes_old_partial_line_and_new_split_lines_beyond_two_mib() {
+fn forwarding_confirmation_rejects_other_files_failures_and_incomplete_transfers() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    let target = format!("STOR {BATCH}\r\n");
+    write(&log, "old\n");
+    // 其他文件的完整事务与本批无关。
+    let mut other = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(
+        &log,
+        format!("STOR other.zip\r\n150 Opening data connection.\r\n{DONE}"),
+    );
+    assert!(not_confirmed(&mut other, &log));
+
+    // 本批 STOR 之后的失败回执不确认。
+    let mut failed = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(&log, format!("{target}451 Local error.\r\n"));
+    assert!(not_confirmed(&mut failed, &log));
+
+    // 数据连接之后的非确认回执不确认。
+    let mut closed = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(
+        &log,
+        format!("{target}150 Opening data connection.\r\n226 Data connection closed.\r\n"),
+    );
+    assert!(not_confirmed(&mut closed, &log));
+}
+
+#[test]
+fn forwarding_confirmation_ignores_an_old_partial_command() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
     write(&log, "old log prefix with an incomplete command: ST");
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
-    append(&log, format!("OR {BATCH}\r\n{DONE}"));
-    assert!(!confirmed(&mut receipt, &log));
+    // 旧日志的半行不能与本批 STOR 拼接；数据连接无法归属到本批。
+    append(
+        &log,
+        format!("OR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
+    assert!(not_confirmed(&mut receipt, &log));
+}
 
-    let mut bytes = ("x".repeat(254) + "\r\n").repeat(8_200).into_bytes();
-    bytes.resize(33 * 64 * 1024 - DONE.len() - 5, b'x');
-    bytes.extend_from_slice(format!("\nSTOR {BATCH}\r\n").as_bytes());
+#[test]
+fn forwarding_confirmation_waits_for_a_complete_final_line() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "old\n");
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    let mut bytes = format!("STOR {BATCH}\r\n150 Opening data connection.\r\n").into_bytes();
     bytes.extend_from_slice(b"<MASK> \x81\x40 226 Transfer com");
     append(&log, bytes);
-    assert!(!confirmed(&mut receipt, &log));
-    append(&log, b"plete."); // The writer may not have finished the final newline.
+    assert!(not_confirmed(&mut receipt, &log));
+    append(&log, b"plete."); // 未换行的半行不确认。
+    assert!(not_confirmed(&mut receipt, &log));
+    append(&log, b"\r\n");
     assert!(confirmed(&mut receipt, &log));
 }
 
 #[test]
-fn confirmation_accepts_wholly_new_command_after_an_unterminated_line() {
+fn confirmation_ignores_a_new_command_joined_to_an_unterminated_old_line() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
     write(&log, "old log prefix without a newline: ");
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
-    append(&log, format!("STOR {BATCH}\r\n{DONE}"));
+    // 旧日志未换行的半行会吞掉紧随其后的 STOR，其数据连接无法归属本次上传。
+    append(
+        &log,
+        format!("STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
+    let error = receipt
+        .read_receipt(&log, Instant::now() + Duration::from_secs(1))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+    // 先结束旧半行后，全新的本批事务才能确认。
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(
+        &log,
+        format!("\r\nSTOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
     assert!(confirmed(&mut receipt, &log));
 }
 
@@ -316,26 +378,115 @@ fn confirmation_tracks_an_observed_empty_replacement_without_reusing_previous_st
     receipt.observe_empty_log(&log);
     drop(exclusive_writer);
     append(&log, DONE);
-    assert!(!confirmed(&mut receipt, &log));
+    // 上一代的 STOR 不能关联到新日志的 226。
+    assert!(not_confirmed(&mut receipt, &log));
+    // 新日志中的新批次仍需自己的完整事务。
+    let mut fresh = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(
+        &log,
+        format!("STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
+    assert!(confirmed(&mut fresh, &log));
+}
+
+#[test]
+fn forwarding_receipt_does_not_confirm_a_foreign_226_after_the_target_stor() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "previous session\n");
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(&log, format!("STOR {BATCH}\r\n"));
+    assert!(not_confirmed(&mut receipt, &log));
+    // 本批 STOR 之后、数据连接之前出现的 226 属于其他上传者，不能确认本批。
+    append(&log, DONE);
+    let error = receipt
+        .read_receipt(&log, Instant::now() + Duration::from_secs(1))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn forwarding_receipt_rejects_a_foreign_226_for_an_open_transaction() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    // 快照之前已有其他上传者的数据连接在途，其 226 不能归属到本批。
+    write(&log, "150 Opening data connection for other.zip.\r\n");
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
     append(&log, format!("STOR {BATCH}\r\n{DONE}"));
+    let error = receipt
+        .read_receipt(&log, Instant::now() + Duration::from_secs(1))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn forwarding_upload_preserves_the_batch_when_only_a_foreign_226_follows_its_stor() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(BATCH);
+    write(&zip, b"archive");
+    // 快照前的外来事务已结束，其 226 属于旧日志。
+    write(
+        &transfer.log,
+        b"STOR other.zip\r\n150 Opening data connection.\r\n226 Transfer complete.\r\n",
+    );
+    let (child, stopped) = FakeChild::exiting(0);
+    let result = transfer.forwarding_upload(
+        &zip,
+        (Duration::from_secs(1), Duration::from_millis(80)),
+        |_| {
+            append(&transfer.log, format!("STOR {BATCH}\r\n{DONE}"));
+            Ok(child)
+        },
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        "无法核实本次 GreeneTrans 新日志，待发包已保留"
+    );
+    assert!(!stopped.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&zip).unwrap(), b"archive");
+}
+
+#[test]
+fn forwarding_upload_refuses_a_boundary_with_an_open_foreign_transaction() {
+    let temp = tempdir().unwrap();
+    let transfer = fake_transfer(temp.path());
+    let zip = temp.path().join(BATCH);
+    write(&zip, b"archive");
+    // 快照前他人已发出 STOR 但尚未结束：其迟到的 150/226 可能落在本批 STOR 之后。
+    write(&transfer.log, b"STOR other.zip\r\n");
+    let result = transfer.forwarding_upload(
+        &zip,
+        (Duration::from_secs(1), Duration::from_secs(1)),
+        no_launch,
+    );
+    assert_eq!(
+        result.unwrap_err(),
+        "无法确定 GreeneTrans 日志起点是否无其他在途上传，待发包已保留"
+    );
+    assert_eq!(fs::read(&zip).unwrap(), b"archive");
+}
+
+#[test]
+fn confirmation_accepts_a_log_created_after_an_absent_snapshot() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    // 快照时日志不存在；其后新建的日志只按回执内容归属，不看创建时间。
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(
+        &log,
+        format!("STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
     assert!(confirmed(&mut receipt, &log));
 }
 
 #[test]
 fn confirmation_rejects_replaced_and_rewritten_logs() {
-    use std::{fs::FileTimes, os::windows::fs::FileTimesExt, time::SystemTime};
-
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
     let stale = temp.path().join("older.log");
     write(&log, "before\n");
     write(&stale, format!("before\nSTOR {BATCH}\r\n{DONE}"));
-    File::options()
-        .write(true)
-        .open(&stale)
-        .unwrap()
-        .set_times(FileTimes::new().set_created(SystemTime::now() - Duration::from_secs(60)))
-        .unwrap();
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
     fs::rename(&log, temp.path().join("rotated.log")).unwrap();
     fs::rename(stale, &log).unwrap();
@@ -353,25 +504,25 @@ fn confirmation_rejects_replaced_and_rewritten_logs() {
 }
 
 #[test]
-fn confirmation_accepts_receipt_after_a_proven_boundary_in_a_new_log() {
-    use std::{fs::FileTimes, os::windows::fs::FileTimesExt};
-
+fn confirmation_rejects_a_replaced_log_even_with_a_complete_transaction() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
     let old = format!("previous session\nSTOR {BATCH}\r\n");
     write(&log, &old);
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
     fs::rename(&log, temp.path().join("rotated.log")).unwrap();
-    write(&log, format!("{old}{DONE}"));
-    File::options()
-        .write(true)
-        .open(&log)
-        .unwrap()
-        .set_times(FileTimes::new().set_created(receipt.started + Duration::from_secs(1)))
-        .unwrap();
-    assert!(!confirmed(&mut receipt, &log));
-    append(&log, format!("STOR {BATCH}\r\n{DONE}"));
-    assert!(confirmed(&mut receipt, &log));
+    write(
+        &log,
+        format!("{old}STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
+    // 日志文件已被替换，其中任何事务都不能归属到本次上传。
+    assert_eq!(
+        receipt
+            .read_receipt(&log, Instant::now() + Duration::from_secs(2))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
 }
 
 fn junction(link: &Path, target: &Path) {
@@ -600,7 +751,10 @@ fn invoke_with_fake_child_confirms_and_classifies_forwarding_outcomes() {
     let writing = {
         let log = log.clone();
         move |_: &mut Command| -> io::Result<FakeChild> {
-            append(&log, format!("STOR {BATCH}\r\n{DONE}"));
+            append(
+                &log,
+                format!("STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+            );
             Ok(child)
         }
     };
@@ -753,46 +907,6 @@ fn invoke_with_fake_child_classifies_strict_clipboard_receipts() {
 }
 
 #[test]
-fn scan_line_tracks_only_the_target_stor_until_a_failure_or_receipt() {
-    let name = BATCH.as_bytes();
-    assert_eq!(
-        scan_line(
-            b"STOR omp_welink_1797327076176_101_103.zip\r\n",
-            false,
-            name
-        ),
-        (true, false)
-    );
-    assert_eq!(scan_line(DONE.as_bytes(), true, name), (true, true));
-    assert_eq!(scan_line(DONE.as_bytes(), false, name), (false, false));
-    assert_eq!(scan_line(b"STOR other.zip\r\n", true, name), (false, false));
-    assert_eq!(
-        scan_line(b"451 Local error.\r\n", true, name),
-        (false, false)
-    );
-    assert_eq!(
-        scan_line(b"226 Data connection closed.\r\n", true, name),
-        (true, false)
-    );
-    assert_eq!(
-        scan_line(
-            b"prefix STOR omp_welink_1797327076176_101_103.zip\r\n",
-            false,
-            name
-        ),
-        (true, false)
-    );
-    assert_eq!(
-        scan_line(format!("LIST {BATCH}\r\n").as_bytes(), true, name),
-        (false, false)
-    );
-    assert_eq!(
-        scan_line(b"unrelated line\r\n", false, name),
-        (false, false)
-    );
-}
-
-#[test]
 fn clipboard_protocol_records_start_at_the_first_protocol_field() {
     assert_eq!(
         clipboard_protocol_record(b"  <MASK> STOR x.zip\r\n"),
@@ -852,13 +966,13 @@ fn clipboard_receipt_scan_requires_one_complete_data_transaction() {
 }
 
 #[test]
-fn clipboard_boundary_rejects_visible_open_transactions_only() {
+fn log_boundary_rejects_visible_open_transactions_only() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
     let check = |content: &[u8]| -> bool {
         write(&log, content);
         let mut file = File::open(&log).unwrap();
-        check_clipboard_boundary(&mut file, content.len() as u64).is_ok()
+        check_log_boundary(&mut file, content.len() as u64).is_ok()
     };
     assert!(check(b""));
     assert!(check(b"226 Transfer complete.\r\n"));
@@ -1030,7 +1144,10 @@ fn forwarding_upload_reports_confirmation_without_logging_payload() {
                 &zip,
                 (Duration::from_secs(1), Duration::from_secs(1)),
                 |_| {
-                    append(&transfer.log, format!("STOR {BATCH}\r\n{DONE}"));
+                    append(
+                        &transfer.log,
+                        format!("STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+                    );
                     Ok(child)
                 },
             )
@@ -1105,7 +1222,7 @@ fn log_errors_after_launch_preserve_the_archive_with_a_distinct_reason() {
     });
     assert_eq!(
         changed.unwrap_err(),
-        "无法核实轮转后的 GreeneTrans 新日志，待发包已保留"
+        "无法核实本次 GreeneTrans 新日志，待发包已保留"
     );
 
     let (child, _) = FakeChild::exiting(0);
@@ -1198,7 +1315,10 @@ fn receipt_timeout_does_not_consume_an_unread_boundary() {
     let log = temp.path().join("log.txt");
     write(&log, b"old\n");
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
-    append(&log, format!("STOR {BATCH}\r\n{DONE}"));
+    append(
+        &log,
+        format!("STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
+    );
     assert!(!receipt.read(&log, Instant::now()).unwrap());
     assert!(confirmed(&mut receipt, &log));
 }

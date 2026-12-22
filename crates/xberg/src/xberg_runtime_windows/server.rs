@@ -2,8 +2,8 @@ use super::background::{background_allowed, identity, maintenance_peer, pipe_nam
 use super::client::{log_response, submission_acknowledgement};
 use super::deadline::IoDeadline;
 use super::engine::{
-    activate_runtime, fail_pending, kill_engine, log_engine_exit, poll_engine_stop, stop_owned_engine,
-    wait_engine, Engine, EngineProcess,
+    abandon_pending, activate_runtime, fail_pending, kill_engine, log_engine_exit,
+    poll_engine_stop, stop_owned_engine, wait_engine, Engine, EngineProcess,
 };
 use super::message::{read_json, write_json};
 use super::{diagnostic_id, Pending, BROKER_PROTOCOL, QUERY_TIMEOUT};
@@ -747,6 +747,8 @@ fn dispatch<P: EngineProcess>(
     let timeout =
         Duration::from_millis(request["timeout_ms"].as_u64().unwrap_or(15_000)) + QUERY_TIMEOUT;
     let pid = current.child.id();
+    let pending = Arc::clone(&current.pending);
+    let request_id = request["id"].as_str().unwrap_or_default().to_owned();
     drop(slot); // 等待响应时不持有引擎锁；截图、取消和查询可立即提交。
     let ack = if envelope["acknowledge_submission"] == true {
         acknowledge(pipe, request, pid)
@@ -770,6 +772,8 @@ fn dispatch<P: EngineProcess>(
     }
     ack?;
     wait_for_terminal(
+        &pending,
+        &request_id,
         receive,
         request["command"] == "ocr_snapshot",
         timeout,
@@ -850,6 +854,8 @@ fn wait_cli_terminal(
 }
 
 fn wait_for_terminal(
+    pending: &Pending,
+    id: &str,
     receive: mpsc::Receiver<Value>,
     snapshot: bool,
     timeout: Duration,
@@ -866,20 +872,34 @@ fn wait_for_terminal(
         receive.recv_timeout(timeout)
     };
     let result = terminal.map_err(|error| {
+        let timed_out = matches!(error, mpsc::RecvTimeoutError::Timeout);
+        // T-29/XB-08：拿不到引擎终态时，document/transcribe 场景不能永久占用，
+        // 否则同批后续文件只会被“上一个请求尚未确认结束”逐个拒绝。改为释放场景
+        // 占用并把迟到终态按 id 丢弃，既不串给新请求，也不重复使用未确认请求。
+        // 截图 lane 不同：模型 Ready、取消 ACK 都不是终态，必须继续等待。
+        if timed_out && !snapshot {
+            abandon_pending(pending, id, pid);
+        }
         tracing::warn!(
             event = "xberg_broker_terminal_wait_failed",
             engine_pid = pid,
             stage = "engine_terminal_wait",
-            timed_out = matches!(error, mpsc::RecvTimeoutError::Timeout),
+            timed_out,
+            scene_released = timed_out && !snapshot,
             elapsed_ms = logging::elapsed_ms(started),
-            "共享代理未收到请求终态，保留场景占用"
+            "共享代理未收到请求终态"
         );
         StagedError {
             stage,
-            error: "共享 Xberg 未返回请求终态；未终止其他任务".to_string(),
+            error: if timed_out && !snapshot {
+                "共享 Xberg 未返回请求终态；已释放该场景占用，迟到结果不会交给新请求".to_string()
+            } else {
+                "共享 Xberg 未返回请求终态；未终止其他任务".to_string()
+            },
         }
     });
-    // 超时/客户端离开不删除在途项；仅真实终态或原进程已退出才能解除占用。
+    // 超时/客户端离开不把迟到结果交给新请求；document 场景已转为墓碑，
+    // 截图场景仍保留占用，直到真实终态或原进程退出。
     result.map(|mut response| {
         response["jchtools_xberg_pid"] = json!(pid);
         response["jchtools_broker_pid"] = json!(std::process::id());

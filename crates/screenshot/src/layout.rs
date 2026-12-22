@@ -369,7 +369,8 @@ fn render_line(line: &TextLine, left_origin: f64, grid_width: f64) -> String {
 /// 构建唯一的布局忠实纯文本表示（`build_layout`）。
 ///
 /// 剔除空文本与退化框（右≤左或下≤上）；行聚类、网格与行距估算、渲染均
-/// 与冻结 Python 源逐行为对应，数值语义逐位一致。
+/// 与冻结 Python 源逐行为对应，数值语义逐位一致；行号按 O-28/附录 B
+/// 以相邻基线差逐间隙推进。
 pub fn build_layout(spans: &[RecognizedSpan]) -> LayoutResult {
     let mut items: Vec<LayoutItem> = Vec::new();
     for span in spans {
@@ -419,23 +420,20 @@ pub fn build_layout(spans: &[RecognizedSpan]) -> LayoutResult {
     let line_count = lines.len();
 
     let mut output_rows: Vec<String> = Vec::new();
-    let mut previous_row: Option<usize> = None;
-    let first_baseline = lines[0].baseline();
+    let mut previous_baseline: Option<f64> = None;
     for line in &lines {
-        let estimated_row =
-            round_nonnegative_half_up((line.baseline() - first_baseline).max(0.0) / row_step);
-        let row = match previous_row {
-            Some(prev) => estimated_row.max(prev + 1),
-            None => estimated_row,
-        };
-        let blanks = match previous_row {
-            Some(prev) => row - prev - 1,
-            // Python 初值为 -1：row - (-1) - 1 == row。
-            None => row,
+        let baseline = line.baseline();
+        // 附录 B「纵向间距」：行号 = 上一行号 + max(1, floor(Δ/中位行距+0.5))，
+        // 按相邻基线差逐间隙推进，不相对首行累计取整；空行数即推进量减一。
+        let blanks = match previous_baseline {
+            Some(previous) => {
+                round_nonnegative_half_up((baseline - previous).max(0.0) / row_step).max(1) - 1
+            }
+            None => 0,
         };
         output_rows.extend(std::iter::repeat_n(String::new(), blanks));
         output_rows.push(render_line(line, left_origin, grid_width));
-        previous_row = Some(row);
+        previous_baseline = Some(baseline);
     }
 
     LayoutResult {
@@ -592,6 +590,41 @@ mod tests {
         assert_eq!(lines[0], "top");
         assert_eq!(lines[lines.len() - 1], "bottom");
         assert!(lines.iter().filter(|line| line.is_empty()).count() >= 2);
+    }
+
+    // 覆盖 O-28/附录 B「纵向间距」：行号按相邻基线差逐间隙推进
+    // （max(1, floor(Δ/中位行距+0.5))），不相对首行累计取整。
+    // 不等间隙 10/10/10/15/15，中位行距 10，逐间隙共 8 行。
+    #[test]
+    fn row_numbers_advance_per_gap_with_uneven_spacing() {
+        let baselines = [10.0, 20.0, 30.0, 40.0, 55.0, 70.0];
+        let spans: Vec<RecognizedSpan> = baselines
+            .iter()
+            .enumerate()
+            .map(|(index, &baseline)| {
+                span(&format!("r{index}"), 0.0, baseline - 10.0, 20.0, baseline)
+            })
+            .collect();
+        let result = build_layout(&spans);
+        assert_eq!(result.stats.line_count, 6);
+        let lines: Vec<&str> = result.text.split('\n').collect();
+        assert_eq!(lines, ["r0", "r1", "r2", "r3", "", "r4", "", "r5"]);
+    }
+
+    // 覆盖 O-28/附录 B「纵向间距」：等距行每间隙只推进一行，不插入空行。
+    #[test]
+    fn row_numbers_advance_one_row_per_equal_gap() {
+        let baselines = [10.0, 20.0, 30.0, 40.0, 50.0];
+        let spans: Vec<RecognizedSpan> = baselines
+            .iter()
+            .enumerate()
+            .map(|(index, &baseline)| {
+                span(&format!("r{index}"), 0.0, baseline - 10.0, 20.0, baseline)
+            })
+            .collect();
+        let result = build_layout(&spans);
+        assert_eq!(result.text, "r0\nr1\nr2\nr3\nr4");
+        assert_eq!(result.stats.line_count, 5);
     }
 
     // 覆盖 O-28

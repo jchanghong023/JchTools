@@ -1053,27 +1053,42 @@ fn book_variants() -> api::Reply<()> {
     Ok(())
 }
 
+/// 用于判定命中的完整 span：房间、起止时间与时长均与任务一致。
+fn complete_span(t: &Task, extra: Value) -> Value {
+    let mut span = serde_json::Map::new();
+    span.insert("roomId".into(), json!(t.room_id.clone()));
+    span.insert("startTime".into(), json!(t.start / 1000));
+    span.insert("endTime".into(), json!(t.start / 1000 + t.duration * 60));
+    span.insert("length".into(), json!(t.duration));
+    if let Value::Object(extra) = extra {
+        span.extend(extra);
+    }
+    Value::Object(span)
+}
+
 #[test]
 fn booked_pagination_and_pending() -> api::Reply<()> {
     // 分页第二页命中。
     let page1: Vec<Value> = (0..15).map(|_| json!({"roomId":18})).collect();
     let calls = Calls::default();
+    let mut t = Task::default();
+    t.room_id = "17".into();
+    let page2 = complete_span(&t, json!({}));
     let mut client = session(
         vec![
             response(200, json!({"totalSize":16,"spans":page1})),
-            response(200, json!({"totalSize":16,"spans":[{"roomId":17}]})),
+            response(200, json!({"totalSize":16,"spans":[page2]})),
         ],
         &calls,
     );
-    let mut t = Task::default();
-    t.room_id = "17".into();
     assert_eq!(client.booked(&t, &|| false), Ok(true));
     // 全部为待审批时保留待核实错误。
     let calls = Calls::default();
     let mut client = session(
         vec![response(
             200,
-            json!({"spans":[{"approveState":"pending"}],"totalSize":1}),
+            json!({"spans":[complete_span(&Task::default(), json!({"approveState":"pending"}))],
+                "totalSize":1}),
         )],
         &calls,
     );
@@ -1081,7 +1096,7 @@ fn booked_pagination_and_pending() -> api::Reply<()> {
         client.booked(&Task::default(), &|| false),
         Err(Error::PendingApproval)
     );
-    // 401 后恢复会话并重试查询。
+    // 401 后恢复会话并重试查询；缺字段记录按查询异常处理，不当作命中。
     let calls = Calls::default();
     let mut client = session(
         vec![
@@ -1091,7 +1106,10 @@ fn booked_pagination_and_pending() -> api::Reply<()> {
         ],
         &calls,
     );
-    assert_eq!(client.booked(&Task::default(), &|| false), Ok(true));
+    assert_eq!(
+        client.booked(&Task::default(), &|| false),
+        Err(Error::Protocol)
+    );
     assert_eq!(calls.borrow().len(), 8);
     // 取消时不发送查询。
     let calls = Calls::default();
@@ -1117,12 +1135,25 @@ fn booked_span_matching_rules() {
             json!({"roomId":17,"startTime":1000,"endTime":4600,"length":60}),
             true,
         ),
-        (json!({"roomId":"17","startTime":"1000"}), true),
+        (
+            json!({"roomId":"17","startTime":"1000","endTime":"4600","length":"60"}),
+            true,
+        ),
         (json!({"bookerOrConvenerId":"other","roomId":17}), false),
-        (json!({"bookerOrConvenerId":"SAMPLE","roomId":17}), true),
+        (
+            complete_span(&t, json!({"bookerOrConvenerId":"SAMPLE"})),
+            true,
+        ),
         (json!({"roomId":18}), false),
-        (json!({"roomId":17,"length":61}), false),
-        (json!({"roomId":17,"cancelled":true}), false),
+        (
+            json!({"roomId":17,"startTime":1000,"endTime":4600,"length":61}),
+            false,
+        ),
+        (
+            json!({"roomId":17,"startTime":1000,"endTime":4600,"length":60,
+                "cancelled":true}),
+            false,
+        ),
     ];
     for (span, expected) in cases {
         let calls = Calls::default();
@@ -1173,7 +1204,14 @@ fn booked_span_matching_rules() {
 
 #[test]
 fn span_status_excludes_only_known_invalid_meetings() {
-    for (span, found) in [
+    let t = Task {
+        account: "sample".into(),
+        room_id: "17".into(),
+        start: 1_000_000,
+        duration: 60,
+        ..Task::default()
+    };
+    for (extra, found) in [
         (json!({"approveState":"rejected"}), false),
         (
             json!({"approveState":"approved","state":"completed"}),
@@ -1189,16 +1227,28 @@ fn span_status_excludes_only_known_invalid_meetings() {
         (json!({}), true),
         (json!({"approveState":"pending"}), false),
     ] {
+        let span = complete_span(&t, extra);
         let calls = Calls::default();
         let page = response(200, json!({"spans":[span.clone()],"totalSize":1}));
         let mut client = session(vec![page], &calls);
-        let result = client.booked(&Task::default(), &|| false);
+        let result = client.booked(&t, &|| false);
         if span["approveState"] == "pending" && span.get("state").is_none() {
             assert_eq!(result, Err(Error::PendingApproval), "{span}");
         } else {
             assert_eq!(result, Ok(found), "{span}");
         }
     }
+    // 缺房间、起止和时长的非空 span 无法核实，按查询异常处理，不得判为命中。
+    let calls = Calls::default();
+    let mut client = session(
+        vec![response(200, json!({"spans":[{}],"totalSize":1}))],
+        &calls,
+    );
+    assert_eq!(
+        client.booked(&Task::default(), &|| false),
+        Err(Error::Protocol)
+    );
+
     for body in [
         json!({}),
         json!({"spans":[],"totalSize":0,"code":11008}),

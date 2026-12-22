@@ -1178,31 +1178,154 @@ fn read_deadline_and_broken_response_cannot_leave_an_exit_barrier() {
     }
 }
 
+fn empty_pending() -> Pending {
+    Arc::new(Mutex::new(std::collections::HashMap::new()))
+}
+
+// F04/T-29/XB-08：单文件等待终态超时后，document 场景不能被永久占用，否则同批
+// 后续文件会被“上一个请求尚未确认结束”逐个拒绝；迟到终态只按 id 丢弃，既不交给
+// 新请求，也不被当成协议异常而判通信断裂。
 #[test]
-fn terminal_timeout_does_not_release_scene_and_snapshot_reads_real_terminal() {
-    let (engine, _worker) = fake_engine(Path::new(ROOT), 57);
-    let receiver = engine
-        .submit(json!({"id":"doc","command":"extract"}))
+fn terminal_timeout_releases_document_scene_and_discards_late_terminal() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 57);
+    let first = engine
+        .submit(json!({"id":"doc-1","command":"extract"}))
         .unwrap();
-    let error = wait_for_terminal(receiver, false, Duration::ZERO, 57, Instant::now()).unwrap_err();
+    assert_eq!(worker.recv_request()["id"], "doc-1");
+    let error = wait_for_terminal(
+        &engine.pending,
+        "doc-1",
+        first,
+        false,
+        Duration::ZERO,
+        57,
+        Instant::now(),
+    )
+    .unwrap_err();
     assert_eq!(error.stage, "engine_terminal_wait");
-    assert!(error.error.contains("未终止其他任务"));
-    assert!(engine
-        .submit(json!({"id":"next","command":"extract"}))
-        .unwrap_err()
-        .contains("该场景"));
+    assert!(
+        error.error.contains("已释放该场景占用"),
+        "{}",
+        error.error
+    );
+    // 批次可以继续：同场景下一个文件正常登记并排队。
+    let second = engine
+        .submit(json!({"id":"doc-2","command":"extract"}))
+        .unwrap();
+    assert_eq!(worker.recv_request()["id"], "doc-2");
+    // 迟到终态与新终态按 id 各归其位：旧结果绝不交给新请求。
+    worker.respond(json!({"id":"doc-1","ok":true,"document":{"content":"旧结果"}}));
+    worker.respond(json!({"id":"doc-2","ok":true,"document":{"content":"新结果"}}));
+    let response = second
+        .recv_timeout(Duration::from_secs(2))
+        .expect("新请求应收到自己的终态");
+    assert_eq!(response["id"], "doc-2");
+    assert_eq!(response["document"]["content"], "新结果");
+    assert!(
+        engine.pending.lock().unwrap().is_empty(),
+        "迟到终态与新终态都必须从登记表移除"
+    );
+    assert!(
+        !engine.broken.load(Ordering::Acquire),
+        "迟到终态不能被判为协议异常而导致通信断裂"
+    );
+    // 场景仍可继续使用，说明释放占用没有拖垮引擎会话。
+    let third = engine
+        .submit(json!({"id":"doc-3","command":"extract"}))
+        .unwrap();
+    assert_eq!(worker.recv_request()["id"], "doc-3");
+    worker.respond(json!({"id":"doc-3","ok":true,"document":{"content":"第三个"}}));
+    assert_eq!(terminal(third)["document"]["content"], "第三个");
+}
+
+// F04：超时墓碑只保留 id，不占提交队列容量；否则连续超时后连 ocr_snapshot、
+// formats 等无关命令都会被“请求队列已满”拒绝。
+#[test]
+fn abandoned_tombstones_do_not_exhaust_the_submission_queue() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 61);
+    for index in 0..70 {
+        let id = format!("doc-{index}");
+        let receive = engine
+            .submit(json!({"id": id, "command":"extract"}))
+            .expect("墓碑不占容量，超时后仍可继续登记");
+        assert_eq!(worker.recv_request()["id"], id.as_str());
+        let error = wait_for_terminal(
+            &engine.pending,
+            &id,
+            receive,
+            false,
+            Duration::ZERO,
+            61,
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert_eq!(error.stage, "engine_terminal_wait");
+    }
+    assert_eq!(
+        engine.pending.lock().unwrap().len(),
+        70,
+        "墓碑保留 id 唯一性"
+    );
+    // 墓碑不占容量：文档、截图和查询都能继续提交。
+    let document = engine
+        .submit(json!({"id":"doc-next","command":"extract"}))
+        .expect("墓碑不得让文档场景报队列已满");
+    let snapshot = engine
+        .submit(json!({"id":"snap","command":"ocr_snapshot"}))
+        .expect("墓碑不得让截图场景报队列已满");
+    let formats = engine
+        .submit(json!({"id":"fmt","command":"formats"}))
+        .expect("墓碑不得让查询命令报队列已满");
+    assert_eq!(worker.recv_request()["id"], "doc-next");
+    assert_eq!(worker.recv_request()["id"], "snap");
+    assert_eq!(worker.recv_request()["id"], "fmt");
+    // ID 唯一性不因墓碑失效：未确认结束的请求不能被重复使用。
+    let duplicate = engine
+        .submit(json!({"id":"doc-0","command":"extract"}))
+        .expect_err("墓碑仍占用原请求 ID");
+    assert!(duplicate.contains("ID 重复"), "{duplicate}");
+    // 迟到终态仍按 id 丢弃，不串给新请求，也不判通信断裂。
+    worker.respond(json!({"id":"doc-0","ok":true,"document":{"content":"旧结果"}}));
+    worker.respond(json!({"id":"fmt","ok":true,"formats":[]}));
+    assert_eq!(terminal(formats)["formats"], json!([]));
+    assert_eq!(document.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(snapshot.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(!engine.broken.load(Ordering::Acquire));
+}
+
+// 截图 lane 不同：模型 Ready 与取消 ACK 都不是终态，超时不能释放真实终态的等待。
+#[test]
+fn snapshot_terminal_wait_reads_real_terminal_and_never_releases_on_timeout() {
+    let pending = empty_pending();
     let (sender, receiver) = mpsc::channel();
     sender
         .send(json!({"id":"snap","ok":true,"text":"截图文字"}))
         .unwrap();
-    let response = wait_for_terminal(receiver, true, Duration::ZERO, 57, Instant::now()).unwrap();
+    let response = wait_for_terminal(
+        &pending,
+        "snap",
+        receiver,
+        true,
+        Duration::ZERO,
+        57,
+        Instant::now(),
+    )
+    .unwrap();
     assert_eq!(response["text"], "截图文字");
     let (sender, receiver) = mpsc::channel();
     drop(sender);
     assert_eq!(
-        wait_for_terminal(receiver, true, Duration::ZERO, 57, Instant::now())
-            .unwrap_err()
-            .stage,
+        wait_for_terminal(
+            &pending,
+            "snap",
+            receiver,
+            true,
+            Duration::ZERO,
+            57,
+            Instant::now()
+        )
+        .unwrap_err()
+        .stage,
         "engine_terminal_wait"
     );
 }
@@ -1606,14 +1729,31 @@ fn request_diagnostics_preserve_safe_correlation_and_distinguish_failed_dispatch
 #[test]
 fn diagnostics_distinguish_timeout_from_disconnect_and_standalone_exit_from_hosted_stop() {
     let events = capture(|| {
+        let pending = empty_pending();
         let (_sender, waiting) = mpsc::channel();
-        let error =
-            wait_for_terminal(waiting, false, Duration::ZERO, 72, Instant::now()).unwrap_err();
+        let error = wait_for_terminal(
+            &pending,
+            "doc-timeout",
+            waiting,
+            false,
+            Duration::ZERO,
+            72,
+            Instant::now(),
+        )
+        .unwrap_err();
         assert_eq!(error.stage, "engine_terminal_wait");
         let (sender, waiting) = mpsc::channel();
         drop(sender);
-        let error =
-            wait_for_terminal(waiting, true, Duration::ZERO, 73, Instant::now()).unwrap_err();
+        let error = wait_for_terminal(
+            &pending,
+            "snap-closed",
+            waiting,
+            true,
+            Duration::ZERO,
+            73,
+            Instant::now(),
+        )
+        .unwrap_err();
         assert_eq!(error.stage, "engine_terminal_wait");
 
         let engine = Mutex::new(None::<TestEngine>);

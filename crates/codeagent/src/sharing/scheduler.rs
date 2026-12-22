@@ -114,6 +114,12 @@ struct Cooldown {
     fault: Fault,
 }
 
+struct CooldownStart {
+    fault: Fault,
+    strikes: u32,
+    seconds: u64,
+}
+
 impl Member {
     fn online(&self, now: Instant) -> bool {
         self.connection.is_some() && now.saturating_duration_since(self.last_seen) < RENT
@@ -152,7 +158,7 @@ impl Member {
         self.last_seen = now;
     }
 
-    fn fail(&mut self, fault: Fault, now: Instant) {
+    fn fail(&mut self, fault: Fault, now: Instant) -> Option<CooldownStart> {
         self.reason = Some(fault);
         if fault == Fault::Limited {
             self.advert.limited = true;
@@ -170,11 +176,11 @@ impl Member {
                     | Fault::NoCredential
             ))
         {
-            return;
+            return None;
         }
         let strikes = if let Some(prior) = &self.cooldown {
             if prior.until > now && matches!(prior.fault, Fault::Quota(_)) && !quota {
-                return;
+                return None;
             }
             if matches!(prior.fault, Fault::Quota(_)) == quota {
                 prior.strikes.saturating_add(1)
@@ -202,6 +208,11 @@ impl Member {
             strikes,
             fault,
         });
+        Some(CooldownStart {
+            fault,
+            strikes,
+            seconds,
+        })
     }
 }
 
@@ -314,21 +325,37 @@ impl Slot<'_> {
     fn record(&self, result: Result<(), Fault>) {
         let now = self.pool.clock.now();
         let mut state = self.pool.lock();
-        let Some(node) = self.member(&mut state) else {
-            return;
-        };
-        match result {
-            Ok(()) => {
-                if self.probe && node.cooldown.as_ref().is_some_and(|c| c.until <= now) {
-                    node.cooldown = None;
+        let started = {
+            let Some(node) = self.member(&mut state) else {
+                return;
+            };
+            match result {
+                Ok(()) => {
+                    if self.probe && node.cooldown.as_ref().is_some_and(|c| c.until <= now) {
+                        node.cooldown = None;
+                    }
+                    if node.cooldown.is_none() && !node.advert.limited {
+                        node.reason = None;
+                    }
+                    None
                 }
-                if node.cooldown.is_none() && !node.advert.limited {
-                    node.reason = None;
-                }
+                Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel
+                    | Fault::TooLarge(_)) => None,
+                Err(fault) => node.fail(fault, now),
             }
-            Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel
-                | Fault::TooLarge(_)) => (),
-            Err(fault) => node.fail(fault, now),
+        };
+        drop(state);
+        if let Some(started) = started {
+            tracing::warn!(
+                component = "codeagent",
+                event = "codeagent_cooldown_started",
+                node = %self.id,
+                model = %self.model,
+                fault = ?started.fault,
+                strikes = started.strikes,
+                seconds = started.seconds,
+                "节点进入冷却"
+            );
         }
     }
 }

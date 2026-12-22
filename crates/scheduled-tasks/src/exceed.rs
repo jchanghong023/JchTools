@@ -113,20 +113,39 @@ pub fn report() -> Result<Report> {
 struct Timer {
     next: Option<(i64, Instant)>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Due {
+    /// 尚未到期，继续等待。
+    Wait,
+    /// 到期且未迟到过多，可以投递。
+    Fire,
+    /// 迟到超过容差，本次跳过；附带迟到秒数。
+    Late(u64),
+}
+
 impl Timer {
-    fn due(&mut self, now: Instant, id: i64, locked: bool) -> bool {
+    fn due(&mut self, now: Instant, id: i64, locked: bool) -> Due {
         const INTERVAL: Duration = Duration::from_secs(60);
         if !locked {
             self.next = None;
-            return false;
+            return Due::Wait;
         }
         match self.next {
-            Some((key, at)) if key == id && now < at => false,
+            Some((key, at)) if key == id && now < at => Due::Wait,
             previous => {
                 self.next = Some((id, now + INTERVAL));
-                previous.is_some_and(|(key, at)| {
-                    key == id && now.duration_since(at) < Duration::from_secs(5)
-                })
+                match previous {
+                    Some((key, at)) if key == id => {
+                        let late = now.duration_since(at);
+                        if late < Duration::from_secs(5) {
+                            Due::Fire
+                        } else {
+                            Due::Late(late.as_secs())
+                        }
+                    }
+                    _ => Due::Wait,
+                }
             }
         }
     }
@@ -204,15 +223,22 @@ impl Monitor {
             _ => {}
         }
         self.unknown = locked.is_none();
-        if self.timer.due(now, id, locked == Some(true)) {
-            // Serialize dispatch with disable/reselection in the GUI.
-            let tx = db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|_| DB_ERROR)?;
-            if selected(&tx)? == Some((id, target.clone())) {
-                record(&tx, send(&target))?;
+        match self.timer.due(now, id, locked == Some(true)) {
+            Due::Fire => {
+                // Serialize dispatch with disable/reselection in the GUI.
+                let tx = db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|_| DB_ERROR)?;
+                if selected(&tx)? == Some((id, target.clone())) {
+                    record(&tx, send(&target))?;
+                }
+                tx.commit().map_err(|_| DB_ERROR)?;
             }
-            tx.commit().map_err(|_| DB_ERROR)?;
+            Due::Late(seconds) => record(
+                db,
+                &format!("跳过：错过本次到期（迟到 {seconds} 秒），下次在 60 秒后尝试"),
+            )?,
+            Due::Wait => {}
         }
         Ok(())
     }
@@ -237,7 +263,8 @@ mod tests {
     fn st07_hourly_reset_and_no_catch_up() {
         let start = Instant::now();
         let mut t = Timer::default();
-        let mut tick = |s, id, locked| t.due(start + Duration::from_secs(s), id, locked);
+        let mut tick =
+            |s, id, locked| t.due(start + Duration::from_secs(s), id, locked) == Due::Fire;
         for s in 0..=7500 {
             assert_eq!(tick(s, 1, true), s > 0 && s % 60 == 0, "第 {s} 秒");
         }
@@ -323,6 +350,76 @@ mod tests {
                 started,
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn f30_late_due_records_skip_reason() -> Result<()> {
+        let mut db = Connection::open_in_memory().map_err(|_| DB_ERROR)?;
+        db.execute_batch(include_str!("schema.sql"))
+            .map_err(|_| DB_ERROR)?;
+        let mut monitor = Monitor::default();
+        let start = Instant::now();
+        let target = Target {
+            root: 1,
+            window: 2,
+            pid: 3,
+            created: 4,
+            title: "test".into(),
+            width: 80,
+            height: 60,
+            x: 1,
+            y: 2,
+        };
+        change(&mut db, Some(&target))?;
+        let mut sent = Vec::new();
+        monitor.tick(&mut db, start, || Some(true), |_| "模拟投递")?;
+        // 到期后迟到 6 秒才处理：不点击，但必须记录跳过原因。
+        monitor.tick(
+            &mut db,
+            start + Duration::from_secs(66),
+            || Some(true),
+            |_| {
+                sent.push(66);
+                "不应投递"
+            },
+        )?;
+        assert!(sent.is_empty(), "迟到超过 5 秒时不得点击");
+        let mut stmt = db
+            .prepare("SELECT result FROM exceed_events ORDER BY id")
+            .map_err(|_| DB_ERROR)?;
+        let events = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|_| DB_ERROR)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| DB_ERROR)?;
+        drop(stmt);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.contains("跳过") && event.contains("迟到 6 秒")),
+            "迟到跳过须记录原因，实际 {events:?}"
+        );
+        // 跳过时已重置计时：从迟到时刻重新计满 60 秒才投递，不补发。
+        monitor.tick(
+            &mut db,
+            start + Duration::from_secs(125),
+            || Some(true),
+            |_| {
+                sent.push(125);
+                "不应投递"
+            },
+        )?;
+        monitor.tick(
+            &mut db,
+            start + Duration::from_secs(126),
+            || Some(true),
+            |_| {
+                sent.push(126);
+                "模拟投递"
+            },
+        )?;
+        assert_eq!(sent, [126]);
         Ok(())
     }
 

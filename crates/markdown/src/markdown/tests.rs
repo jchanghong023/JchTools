@@ -73,6 +73,30 @@ fn cancellation_classification_preserves_actual_errors() {
     }
 }
 
+// 覆盖 F04/T-29/XB-08：只有“同场景上一个请求尚未确认结束”才停批次；
+// 已确认的超时、取消与协议错误仍按单文件失败继续。
+#[test]
+fn scene_unconfirmed_covers_only_unconfirmed_scene_errors() {
+    for message in [
+        "该场景的上一个请求尚未确认结束，请等待其终态；其他场景可继续使用",
+        "共享 Xberg 未返回请求终态；未终止其他任务",
+        "共享 Xberg 未返回请求终态；已释放该场景占用，迟到结果不会交给新请求",
+        "Xberg 请求超时且取消已确认，原请求未在 1 秒内结束；代理仍保留未结束任务，阻止同场景重入",
+        "Xberg 请求超时且取消接口未在 1 秒内确认；代理仍保留未结束任务，阻止同场景重入",
+    ] {
+        assert!(super::scene_unconfirmed(message), "{message}");
+    }
+    for message in [
+        "请求已取消",
+        "请求已取消但取消接口未在 1 秒内确认；代理仍保留未结束任务，阻止同场景重入",
+        "Xberg 请求已超时",
+        "Xberg 输出协议异常：document.content 必须是字符串",
+        "Xberg 转录响应的 markdown 为空，未生成有效媒体结果",
+    ] {
+        assert!(!super::scene_unconfirmed(message), "{message}");
+    }
+}
+
 // 覆盖 T-07、T-08：仅 MP4/M4A 进入媒体链路，Xberg 清单中的其他媒体格式不得误入文档转换。
 #[test]
 fn other_xberg_media_formats_are_not_selected() {

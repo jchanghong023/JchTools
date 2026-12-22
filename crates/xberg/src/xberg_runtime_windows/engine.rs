@@ -386,11 +386,16 @@ fn register_submission_with_lane(
         );
         return Err("共享 Xberg 通信已中断；不会为仍存活的引擎启动副本".into());
     }
-    if pending.len() >= 64 || pending.contains_key(&id) {
+    // 容量只统计仍在等待终态的活动请求：超时墓碑（sender 为空）不占队列，
+    // 否则连续超时会累积墓碑，让截图/查询等其他场景也报“队列已满”。
+    // ID 唯一性仍看整张登记表（含墓碑与取消结算项）。
+    let active = pending.values().filter(|entry| entry.sender.is_some()).count();
+    if active >= 64 || pending.contains_key(&id) {
         tracing::warn!(
             event = "xberg_engine_submit_failed",
             stage = "queue_limit_or_duplicate",
-            pending = pending.len(),
+            pending = active,
+            inactive = pending.len().saturating_sub(active),
             "共享请求被拒绝：请求队列已满或 ID 重复"
         );
         return Err("共享 Xberg 请求队列已满或 ID 重复".into());
@@ -441,7 +446,11 @@ fn register_submission_with_lane(
     tracing::debug!(
         event = "xberg_engine_submit_completed",
         engine_pid,
-        pending = pending.len(),
+        pending = pending.values().filter(|entry| entry.sender.is_some()).count(),
+        inactive = pending
+            .values()
+            .filter(|entry| entry.sender.is_none())
+            .count(),
         lane,
         elapsed_ms = logging::elapsed_ms(started),
         "共享引擎请求已登记并排队"
@@ -585,9 +594,9 @@ fn spawn_engine_reader_with<R: Read + Send + 'static>(
                 .and_then(|mut entries| entries.remove(id));
             let Some(sender) = sender else {
                 // 未知 id（含重复响应）是引擎侧协议异常：静默丢弃会让等待者
-                // 只能靠超时报错，而在途项不随超时删除，场景 lane 被永久占用
-                // 直到引擎死亡。与超限响应无法定位请求的路径同口径：warn 后
+                // 只能靠超时报错。与超限响应无法定位请求的路径同口径：warn 后
                 // 按通信断裂交付全部在途失败并释放 lane（XB-05/XB-07）。
+                // 等待终态超时的请求留在登记表里成为墓碑，不走这条路径。
                 tracing::warn!(
                     event = "xberg_engine_response_failed",
                     engine_pid,
@@ -598,6 +607,22 @@ fn spawn_engine_reader_with<R: Read + Send + 'static>(
                 break;
             };
             let _request_entered = sender.span.enter();
+            if sender.sender.is_none() {
+                // 取消请求的应答只需按 id 结算，没有等待端可交付。
+                if sender.command != "cancel" {
+                    // T-29/XB-08：等待终态超时后已放弃的请求，迟到终态只按 id
+                    // 丢弃，绝不交给新请求，也不把正常响应误判为协议异常。
+                    tracing::warn!(
+                        event = "xberg_engine_terminal_discarded",
+                        engine_pid,
+                        request_id = super::diagnostic_id(Some(id)),
+                        command = sender.command,
+                        elapsed_ms = logging::elapsed_ms(sender.started),
+                        "已放弃请求的迟到终态按 id 丢弃"
+                    );
+                }
+                continue;
+            }
             log_response(
                 "engine",
                 sender.command,
@@ -761,6 +786,38 @@ fn reject_session_engine(
         ));
     }
     Ok(())
+}
+
+/// T-29/XB-08：等待终态超时后不能永久占用场景。
+/// 把在途项转为墓碑：释放场景 lane，迟到终态按 id 丢弃；id 仍留在登记表，
+/// 未确认结束的请求不能被重复提交，也不会把结果串给下一个请求。
+pub(super) fn abandon_pending(pending: &Pending, id: &str, engine_pid: u32) {
+    let Ok(mut entries) = pending.lock() else {
+        tracing::warn!(
+            event = "xberg_engine_abandon_failed",
+            stage = "pending_lock",
+            engine_pid,
+            "请求等待终态超时，但登记表锁异常，场景仍保持占用"
+        );
+        return;
+    };
+    let Some(entry) = entries.get_mut(id) else {
+        return;
+    };
+    if entry.sender.is_none() {
+        return;
+    }
+    entry.sender = None;
+    entry.lane = None;
+    let _entered = entry.span.enter();
+    tracing::warn!(
+        event = "xberg_engine_request_abandoned",
+        engine_pid,
+        request_id = super::diagnostic_id(Some(id)),
+        command = entry.command,
+        elapsed_ms = logging::elapsed_ms(entry.started),
+        "请求等待终态超时，已释放场景占用；迟到终态将丢弃"
+    );
 }
 
 pub(super) fn fail_pending(pending: &Pending, broken: &AtomicBool) {

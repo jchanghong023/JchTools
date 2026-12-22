@@ -311,7 +311,8 @@ struct ItemProgress {
 /// 批次内单个文件的转换：span 建立、媒体/文档转换分派、写盘与三种结果分类
 /// （partial/success、cancelled、failed）。Event 发送顺序为
 /// FileStarted → 转换 → FileFinished/FileCancelled。返回 `false` 表示批次
-/// 应停止（处理前已停止或当前文件已取消），`true` 表示继续处理后续文件。
+/// 应停止（处理前已停止、当前文件已取消或同场景未确认结束），`true` 表示
+/// 继续处理后续文件。
 fn convert_one_item(
     env: &ConvertEnv<'_>,
     item: &Item,
@@ -438,7 +439,10 @@ fn convert_one_item(
         Err(message) => {
             summary.failed += 1;
             // 转换错误可能来自引擎正文；只保留本地定义的分类和阶段。
-            let category = if file_stage == "output_write" {
+            let unconfirmed = scene_unconfirmed(&message);
+            let category = if unconfirmed {
+                "scene_unconfirmed"
+            } else if file_stage == "output_write" {
                 "write_rejected"
             } else if message.starts_with("Xberg 输出协议异常") {
                 "invalid_document_response"
@@ -471,9 +475,34 @@ fn convert_one_item(
                 partial: false,
                 message,
             });
+            if unconfirmed {
+                // T-29/XB-08：原请求未确认结束时，同场景继续提交只会被占用拒绝。
+                // 批次停下并说明原因，不把剩余每个文件都记成失败。
+                tracing::error!(
+                    event = "markdown_batch_scene_unconfirmed",
+                    stage = file_stage,
+                    failed = summary.failed,
+                    elapsed_ms = jchtools_foundation::logging::elapsed_ms(file_started),
+                    "共享 Xberg 场景未确认结束，停止本批次"
+                );
+                events(Event::Log(
+                    "共享 Xberg 场景未确认结束：已停止本批次，未继续提交后续文件；请稍后重试或从托盘重启后台"
+                        .to_string(),
+                ));
+                return false;
+            }
         }
     }
     true
+}
+
+/// T-29/XB-08：判断错误是否表示“同场景上一个请求尚未确认结束”。
+/// 单文件超时本身不算：只有拿不到原请求终态（超时后取消未在 1 秒内结束/确认，
+/// 或代理未收到终态）以及同场景占用拒绝，才必须停下批次而不是逐个文件失败。
+pub(super) fn scene_unconfirmed(message: &str) -> bool {
+    message.contains("该场景的上一个请求尚未确认结束")
+        || message.contains("未返回请求终态")
+        || (message.starts_with("Xberg 请求超时") && message.contains("未在 1 秒内"))
 }
 
 /// T-23/T-24：停止原子量不证明引擎已结束；只把明确确认的取消作为普通取消，

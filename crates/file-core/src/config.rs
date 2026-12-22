@@ -136,6 +136,34 @@ impl Config {
         Ok(())
     }
 
+    /// R-03 / R-04：整理计划一致性只比较目录整理实际使用的规则。
+    /// 解压专属防护参数（`max_depth` / `max_entries` / `max_ratio` / `reserve_bytes`）
+    /// 与纯外观的 `theme` 不改变整理计划，既不进就绪快照，也不参与就绪比较。
+    pub const ORGANIZER_PLAN_IGNORED_KEYS: &[&str] = &[
+        "theme",
+        "max_depth",
+        "max_entries",
+        "max_ratio",
+        "reserve_bytes",
+    ];
+
+    /// 从配置 JSON 中移除与整理计划无关的键：快照落地与就绪比较共用同一口径，
+    /// 避免两侧口径分叉（旧格式快照同样可被归一化后比较）。
+    pub fn strip_organizer_plan_ignored(value: &mut serde_json::Value) {
+        if let Some(object) = value.as_object_mut() {
+            for key in Self::ORGANIZER_PLAN_IGNORED_KEYS {
+                object.remove(*key);
+            }
+        }
+    }
+
+    /// 目录整理计划一致性快照：只保留整理实际使用的配置（R-03 / R-04）。
+    pub fn organizer_plan_json(&self) -> Option<serde_json::Value> {
+        let mut value = serde_json::to_value(self).ok()?;
+        Self::strip_organizer_plan_ignored(&mut value);
+        Some(value)
+    }
+
     /// R-02 / 附录 D：只校验递归解压使用的规则及共享扫描输入。
     pub fn validate_extract(&self) -> Result<()> {
         self.validate_shared()?;
@@ -393,6 +421,55 @@ mod tests {
         assert_eq!(
             DeleteChoice::Permanent.resolve(DeleteMode::Keep),
             DeleteMode::Permanent
+        );
+    }
+
+    // 覆盖 R-03 / R-04：解压专属防护参数与主题不进入整理计划快照，
+    // 整理规则与两工具共享的扫描范围仍保留。
+    #[test]
+    fn organizer_plan_json_keeps_only_organizer_relevant_rules() {
+        let extract_only = Config {
+            max_depth: 3,
+            max_entries: 7,
+            max_ratio: 0,
+            reserve_bytes: 1,
+            theme: "dark".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            extract_only.organizer_plan_json(),
+            Config::default().organizer_plan_json(),
+            "解压专属参数与主题不改变整理计划快照"
+        );
+
+        let organizer_changed = Config {
+            dedup_copy_names: false,
+            keep_duplicate: super::KeepPolicy::ShortestName,
+            large_files: true,
+            clean_temp: true,
+            normalize_names: false,
+            hash_workers: 1,
+            recursive: false,
+            ..Config::default()
+        };
+        let value = organizer_changed.organizer_plan_json().unwrap();
+        let object = value.as_object().unwrap();
+        for key in [
+            "dedup_copy_names",
+            "keep_duplicate",
+            "large_files",
+            "clean_temp",
+            "normalize_names",
+            "hash_workers",
+            "recursive",
+            "include_hidden",
+            "exclusions",
+        ] {
+            assert!(object.contains_key(key), "整理规则 {key} 必须参与计划比较");
+        }
+        assert_ne!(
+            organizer_changed.organizer_plan_json(),
+            Config::default().organizer_plan_json()
         );
     }
 

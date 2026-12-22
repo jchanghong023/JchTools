@@ -154,7 +154,9 @@ fn status_record_round_trip_and_publish() {
     set(&connection, "codeagent_status", "{broken");
     assert!(read_record(&connection).is_err());
     let broken = Connection::open_in_memory().unwrap();
-    assert!(publish_to(&broken, &published).is_err());
+    let error = publish_to(&broken, &published).unwrap_err();
+    assert!(error.starts_with("保存 CodeAgent 状态失败："), "{error}");
+    assert!(!error.contains("app_settings"), "{error}");
     assert_eq!(read_record(&broken).unwrap_err(), "读取 CodeAgent 状态失败");
 }
 

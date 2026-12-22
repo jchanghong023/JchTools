@@ -358,6 +358,66 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
     );
 }
 
+// F04/T-29/XB-08：单文件超时后拿不到原请求终态时，同场景继续提交只会被占用拒绝；
+// 批次必须停下并明确提示，不能把后续每个文件都记成失败。
+#[test]
+fn unconfirmed_scene_stops_the_batch_instead_of_failing_every_remaining_file() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Pdf]);
+    for name in ["00-first.pdf", "01-second.pdf", "02-third.pdf"] {
+        batch.input(name);
+    }
+    let mut started = Vec::new();
+    let mut finished = Vec::new();
+    let mut logs = Vec::new();
+    let summary = with_broker(
+        |request, _| match request["command"].as_str() {
+            Some("formats") => Ok(format_response()),
+            Some("extract") => {
+                let path = request["path"].as_str().unwrap();
+                if path.ends_with("00-first.pdf") {
+                    Err("Xberg 请求超时且取消已确认，原请求未在 1 秒内结束；代理仍保留未结束任务，阻止同场景重入".into())
+                } else {
+                    panic!("批次必须停下，不能继续提交 {path}");
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        },
+        || {
+            markdown::run(&batch.options, &AtomicBool::new(false), |event| match event {
+                Event::Started { total } => assert_eq!(total, 3),
+                Event::FileStarted { relative, .. } => started.push(relative),
+                Event::FileFinished {
+                    relative, success, ..
+                } => {
+                    assert!(!success);
+                    finished.push(relative);
+                }
+                Event::FileCancelled { relative } => {
+                    panic!("unexpected cancellation: {relative:?}")
+                }
+                Event::Log(message) => logs.push(message),
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(summary.failed, 1);
+    assert_eq!(
+        started,
+        [PathBuf::from("00-first.pdf")],
+        "未确认结束后不得再提交后续文件"
+    );
+    assert_eq!(finished, [PathBuf::from("00-first.pdf")]);
+    assert!(
+        logs.iter().any(|log| log.contains("场景未确认结束")),
+        "{logs:?}"
+    );
+    assert!(!batch.output("01-second_pdf.md").exists());
+    assert!(!batch.output("02-third_pdf.md").exists());
+}
+
 #[test]
 fn cancelled_format_query_never_starts_a_file_but_unconfirmed_stop_stays_an_error() {
     if markdown::platform_preflight().is_err() {

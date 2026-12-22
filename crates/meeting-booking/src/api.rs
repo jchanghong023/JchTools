@@ -862,15 +862,15 @@ fn spans_page(
                 continue;
             }
         }
-        if let Some(room) = span.get("roomId") {
-            let key = room
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| room.as_u64().map(|v| v.to_string()))
-                .ok_or(Error::Protocol)?;
-            if key != task.room_id {
-                continue;
-            }
+        // 房间、起止时间和时长是判定命中的必需字段，缺任何一项都无法核实，按查询异常处理。
+        let room = span.get("roomId").ok_or(Error::Protocol)?;
+        let key = room
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| room.as_u64().map(|v| v.to_string()))
+            .ok_or(Error::Protocol)?;
+        if key != task.room_id {
+            continue;
         }
         let start = task.start / 1000;
         let mut matches = true;
@@ -879,9 +879,8 @@ fn spans_page(
             ("endTime", start + task.duration * 60),
             ("length", task.duration),
         ] {
-            if let Some(actual) = span.get(field) {
-                matches &= number(actual).ok_or(Error::Protocol)? == value.unsigned_abs();
-            }
+            let actual = span.get(field).ok_or(Error::Protocol)?;
+            matches &= number(actual).ok_or(Error::Protocol)? == value.unsigned_abs();
         }
         if matches
             && span["cancelled"] != true
@@ -1146,5 +1145,64 @@ mod tests {
         assert_eq!(number(&json!(1.5)), None);
         assert_eq!(number(&json!(true)), None);
         assert_eq!(number(&json!(null)), None);
+    }
+
+    fn span_task() -> crate::Task {
+        crate::Task {
+            account: "user".into(),
+            room_id: "17".into(),
+            start: 1_893_481_200_000,
+            duration: 90,
+            ..crate::Task::default()
+        }
+    }
+
+    #[test]
+    fn span_without_room_or_time_is_query_error() {
+        let task = span_task();
+        let mut pending = false;
+        for span in [
+            json!({}),
+            json!({"bookerOrConvenerId":"user"}),
+            json!({"bookerOrConvenerId":"user","roomId":"17","startTime":1_893_481_200_u64,"length":90}),
+            json!({"bookerOrConvenerId":"user","roomId":"17","startTime":1_893_481_200_u64,"endTime":1_893_486_600_u64}),
+        ] {
+            let r = resp(200, "", json!({"totalSize":1,"spans":[span.clone()]}));
+            assert!(
+                matches!(
+                    spans_page(&r, 0, None, &task, &mut pending),
+                    Err(Error::Protocol)
+                ),
+                "缺房间或起止时间的 span 应按查询异常处理：{span}"
+            );
+        }
+        assert!(!pending);
+    }
+
+    #[test]
+    fn span_with_room_and_matching_times_is_hit() {
+        let task = span_task();
+        let mut pending = false;
+        let hit = resp(
+            200,
+            "",
+            json!({"totalSize":1,"spans":[{"bookerOrConvenerId":"user","roomId":"17",
+                "startTime":1_893_481_200_u64,"endTime":1_893_486_600_u64,"length":90}]}),
+        );
+        assert!(matches!(
+            spans_page(&hit, 0, None, &task, &mut pending),
+            Ok((1, true))
+        ));
+        assert!(!pending);
+        let other_time = resp(
+            200,
+            "",
+            json!({"totalSize":1,"spans":[{"bookerOrConvenerId":"user","roomId":"17",
+                "startTime":1_893_481_201_u64,"endTime":1_893_486_600_u64,"length":90}]}),
+        );
+        assert!(matches!(
+            spans_page(&other_time, 0, None, &task, &mut pending),
+            Ok((1, false))
+        ));
     }
 }

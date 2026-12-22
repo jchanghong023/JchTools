@@ -198,6 +198,35 @@ fn cs12_cs13_settlement_failure_keeps_both_views_and_deduplication_unchanged() {
 }
 
 #[test]
+fn cs12_cs13_transient_settlement_failure_recovers_snapshot_completeness() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    ledger.register(A, "192.0.2.10", "").unwrap();
+    let attempt = Uuid::from_u128(1);
+    ledger.begin(attempt, A, EMPLOYEE, JAN).unwrap();
+    ledger.finish(attempt, A, Sample::default()).unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_settlement AFTER UPDATE OF total ON attempts
+         BEGIN SELECT RAISE(ABORT, '测试账本结算失败'); END;",
+    )
+    .unwrap();
+    let tokens = amount(13, 7, 20);
+    assert!(ledger.settle(attempt, A, tokens).is_err());
+    let failed = ledger.snapshot(JAN).unwrap();
+    assert!(failed.incomplete);
+    assert_eq!(failed.ranges[2].missing, 1);
+    db.execute_batch("DROP TRIGGER fail_settlement").unwrap();
+    ledger.settle(attempt, A, tokens).unwrap();
+    let recovered = ledger.snapshot(JAN).unwrap();
+    reconcile(&recovered);
+    assert_eq!(recovered.ranges.each_ref().map(|r| r.missing), [0, 0, 0]);
+    assert!(!recovered.incomplete);
+    assert_eq!(sum(&recovered.ranges[2].employees), tokens);
+    assert_eq!(sum(&recovered.ranges[2].nodes), tokens);
+}
+
+#[test]
 fn cs11_cs12_cs19_usage_keeps_account_history_after_allowlist_spelling_changes() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(root.path()).unwrap();
@@ -423,7 +452,54 @@ fn local_write_failure_rolls_back_amount_and_marks_subsequent_reads_incomplete()
     assert_eq!(ledger.today(JAN).unwrap(), (0, true));
     db.execute_batch("DROP TRIGGER reject_local").unwrap();
     ledger.local(run, JAN, Some(usage)).unwrap();
-    assert_eq!(ledger.today(JAN).unwrap(), (5, true));
+    // F24：同一尝试成功重试后，当日用量恢复完整，不再永久标不完整。
+    assert_eq!(ledger.today(JAN).unwrap(), (5, false));
+    assert!(!ledger.snapshot(JAN).unwrap().incomplete);
+}
+
+#[test]
+fn cs17_transient_local_failure_recovers_today_completeness() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let attempt = Uuid::from_u128(1);
+    ledger.local(attempt, JAN, None).unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_pending_local BEFORE UPDATE OF total ON local_attempts
+         BEGIN SELECT RAISE(ABORT, '测试本机结算失败'); END;",
+    )
+    .unwrap();
+    let usage = amount(2, 5, 7);
+    assert_eq!(
+        ledger.local(attempt, JAN, Some(usage)).unwrap_err(),
+        "结算本机共享用量失败，共享用量可能不完整"
+    );
+    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
+    db.execute_batch("DROP TRIGGER fail_pending_local").unwrap();
+    ledger.local(attempt, JAN, Some(usage)).unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (7, false));
+}
+
+#[test]
+fn cs17_unrecorded_local_failure_keeps_only_its_day_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(root.path()).unwrap();
+    let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_local BEFORE INSERT ON local_day
+         BEGIN SELECT RAISE(ABORT, '拒绝本机用量'); END;",
+    )
+    .unwrap();
+    let lost = Uuid::from_u128(1);
+    assert!(ledger.local(lost, JAN, Some(amount(2, 3, 5))).is_err());
+    db.execute_batch("DROP TRIGGER reject_local").unwrap();
+    // 后续成功结算不能掩盖先前未补录的真实丢样。
+    ledger
+        .local(Uuid::from_u128(2), JAN, Some(amount(1, 1, 2)))
+        .unwrap();
+    assert_eq!(ledger.today(JAN).unwrap(), (2, true));
+    assert_eq!(ledger.today(FEB).unwrap(), (0, false));
     assert!(!ledger.snapshot(JAN).unwrap().incomplete);
 }
 

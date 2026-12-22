@@ -12,6 +12,7 @@ use super::snap_ocr::{
 };
 use super::theme;
 use super::*;
+use jchtools_file_core::config::{DeleteMode, KeepPolicy};
 use jchtools_scheduled_tasks::{RunLog, RunRecord};
 use std::collections::VecDeque;
 
@@ -133,6 +134,72 @@ fn plan_readiness_fails_closed_on_stale_snapshot() {
     assert!(PlanReadyState::Unavailable
         .status_text()
         .contains("无法读取任务库"));
+}
+
+// 覆盖 R-03/R-04：解压专属防护参数不改变整理计划，改整理规则仍须失效。
+#[test]
+fn extract_only_config_change_keeps_organizer_plan_ready() {
+    let directory = "D:/data";
+    // 快照按旧格式保存整个配置（只去 theme），验证比较口径本身忽略解压专属字段。
+    let mut config_json = serde_json::to_value(Config::default()).unwrap();
+    config_json.as_object_mut().unwrap().remove("theme");
+    let snapshot = PlanSnapshot {
+        status: Some("ready".into()),
+        config_json: Some(config_json),
+        root_matches: true,
+        requested_directory: directory.to_string(),
+        summary: None,
+    };
+
+    let extract_changed = Config {
+        max_depth: 3,
+        max_entries: 500,
+        max_ratio: 0,
+        reserve_bytes: 0,
+        ..Config::default()
+    };
+    assert!(
+        matches!(
+            classify_plan_snapshot(Some(&snapshot), directory, &extract_changed),
+            PlanReadyState::Ready
+        ),
+        "解压专属参数不应使整理计划失效"
+    );
+
+    for organizer_changed in [
+        Config {
+            dedup_same_name: false,
+            ..Config::default()
+        },
+        Config {
+            keep_duplicate: KeepPolicy::Oldest,
+            ..Config::default()
+        },
+        Config {
+            global_delete: DeleteMode::Keep,
+            ..Config::default()
+        },
+        Config {
+            hash_workers: 1,
+            ..Config::default()
+        },
+        Config {
+            recursive: false,
+            ..Config::default()
+        },
+        Config {
+            exclusions: "*.tmp".into(),
+            ..Config::default()
+        },
+    ] {
+        assert!(
+            matches!(
+                classify_plan_snapshot(Some(&snapshot), directory, &organizer_changed),
+                PlanReadyState::Changed
+            ),
+            "整理规则变化必须使整理计划失效：{organizer_changed:?}"
+        );
+    }
 }
 
 // 覆盖 U-03, C-11（进度分母只含仍勾选且待执行的项）

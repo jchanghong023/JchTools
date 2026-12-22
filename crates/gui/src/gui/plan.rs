@@ -150,12 +150,9 @@ fn load_plan_events(
 /// 任务库快照：一次开库读出就绪判定与（可选）摘要所需的全部字段。
 /// `canonicalize` 与配置序列化都在 worker 线程完成，界面线程只拿纯数据比较（H-02）。
 fn plan_snapshot(db: &Database, directory: &str, with_summary: bool) -> Result<PlanSnapshot> {
-    // theme 是纯外观设置，不改变计划内容，比较时剔除（界面侧同样剔除后再比较）。
-    let config_json = db.config().ok().and_then(|config| {
-        let mut value = serde_json::to_value(config).ok()?;
-        value.as_object_mut()?.remove("theme");
-        Some(value)
-    });
+    // 只保留目录整理实际使用的配置（R-03/R-04）：解压专属参数与主题不改变整理计划，
+    // 界面侧按同一口径归一化后比较。
+    let config_json = db.config().ok().and_then(|config| config.organizer_plan_json());
     Ok(PlanSnapshot {
         status: db.get::<String>("status").ok(),
         config_json,
@@ -229,10 +226,12 @@ pub(super) fn classify_plan_snapshot(
     let Ok(mut current) = serde_json::to_value(config) else {
         return PlanReadyState::Changed;
     };
-    if let Some(object) = current.as_object_mut() {
-        object.remove("theme");
-    }
-    if *db_config == current && snapshot.root_matches {
+    // 同一口径归一化两侧：解压专属参数与主题不参与整理计划比较（R-03/R-04），
+    // 旧格式快照也能与当前配置对齐比较。
+    Config::strip_organizer_plan_ignored(&mut current);
+    let mut db_config = db_config.clone();
+    Config::strip_organizer_plan_ignored(&mut db_config);
+    if db_config == current && snapshot.root_matches {
         PlanReadyState::Ready
     } else {
         PlanReadyState::Changed

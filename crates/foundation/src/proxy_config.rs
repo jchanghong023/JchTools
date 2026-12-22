@@ -9,11 +9,14 @@ use crate::system_proxy::SystemProxy;
 use std::ptr::null_mut;
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, WIN32_ERROR},
+    Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_SUCCESS, HWND,
+        WIN32_ERROR,
+    },
     System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
-        REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
+        REG_EXPAND_SZ, REG_NONE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
     },
     UI::WindowsAndMessaging::{
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
@@ -27,6 +30,9 @@ pub const PROXY_ENV_NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy"
 const USER_ENV_KEY: &str = "Environment";
 #[cfg(windows)]
 const MACHINE_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+/// 注册表视图：`RegOpenKeyExW` 未指定 KEY_WOW64_* 时按进程默认视图访问。
+#[cfg(windows)]
+const DEFAULT_VIEW: &str = "default";
 
 /// 持久环境变量快照：四个代理变量在系统级与用户级的原始值（`None` 为未设置，
 /// `Some("")` 为已设置为空值，两者必须区分）。
@@ -64,9 +70,10 @@ impl PersistedEnv {
     #[cfg(windows)]
     fn read_with(registry: &RegistryApi) -> Self {
         let started = std::time::Instant::now();
+        let operation_id = crate::logging::new_operation_id();
         let snapshot = Self {
-            machine: read_scope(registry, true),
-            user: read_scope(registry, false),
+            machine: read_scope(registry, true, &operation_id),
+            user: read_scope(registry, false, &operation_id),
         };
         let value =
             |name: &str| snapshot.effective(name).map(|item| sanitized_value(name, item.value));
@@ -77,6 +84,7 @@ impl PersistedEnv {
         };
         tracing::info!(
             event = "persisted_env_loaded",
+            operation_id = %operation_id,
             machine_present = present_names(&snapshot.machine),
             user_present = present_names(&snapshot.user),
             http_proxy = value("http_proxy"),
@@ -219,16 +227,129 @@ fn open_scope(
 }
 
 #[cfg(windows)]
+fn env_key_location(machine: bool) -> (&'static str, &'static str) {
+    if machine {
+        ("HKLM", MACHINE_ENV_KEY)
+    } else {
+        ("HKCU", USER_ENV_KEY)
+    }
+}
+
+/// 逐值诊断的关联范围：一次读/写操作内的所有事件共享 `operation_id`。
+#[cfg(windows)]
+fn env_registry_scope(
+    machine: bool,
+    name: &str,
+    value_type: &'static str,
+    operation_id: &str,
+) -> tracing::span::EnteredSpan {
+    let (root, subkey) = env_key_location(machine);
+    tracing::info_span!(
+        "proxy_env_registry",
+        operation_id = %operation_id,
+        root,
+        subkey,
+        view = DEFAULT_VIEW,
+        value_name = name,
+        value_type
+    )
+    .entered()
+}
+
+/// 注册表系统返回码对应的可读状态；用于区分不存在、无权限与其他读取失败。
+#[cfg(windows)]
+fn registry_error_state(status: u32) -> &'static str {
+    match status {
+        ERROR_FILE_NOT_FOUND => "missing",
+        ERROR_ACCESS_DENIED => "access_denied",
+        _ => "read_failed",
+    }
+}
+
+#[cfg(windows)]
+fn registry_type_name(kind: REG_VALUE_TYPE) -> &'static str {
+    match kind {
+        REG_NONE => "REG_NONE",
+        REG_SZ => "REG_SZ",
+        REG_EXPAND_SZ => "REG_EXPAND_SZ",
+        REG_BINARY => "REG_BINARY",
+        REG_DWORD => "REG_DWORD",
+        _ => "other",
+    }
+}
+
+#[cfg(windows)]
+fn read_value_completed(
+    machine: bool,
+    name: &str,
+    value_type: &'static str,
+    status: u32,
+    state: &'static str,
+    started: std::time::Instant,
+) {
+    let (root, subkey) = env_key_location(machine);
+    tracing::debug!(
+        event = "persisted_env_read_completed",
+        root,
+        subkey,
+        view = DEFAULT_VIEW,
+        value_name = name,
+        value_type,
+        status,
+        state,
+        elapsed_ms = crate::logging::elapsed_ms(started),
+        "读取持久环境变量值完成"
+    );
+}
+
+#[cfg(windows)]
+fn read_value_failed(
+    machine: bool,
+    name: &str,
+    value_type: &'static str,
+    stage: &'static str,
+    status: u32,
+    state: &'static str,
+    started: std::time::Instant,
+) {
+    let (root, subkey) = env_key_location(machine);
+    tracing::warn!(
+        event = "persisted_env_read_failed",
+        root,
+        subkey,
+        view = DEFAULT_VIEW,
+        value_name = name,
+        value_type,
+        stage,
+        status,
+        state,
+        decision = "use_other_scope_or_unset",
+        elapsed_ms = crate::logging::elapsed_ms(started),
+        "无法读取持久环境变量值"
+    );
+}
+
+#[cfg(windows)]
 fn write_user_with(registry: &RegistryApi, name: &str, value: Option<&str>) -> Result<(), String> {
     let name = canonical_name(name)?;
     let started = std::time::Instant::now();
+    let operation_id = crate::logging::new_operation_id();
+    let (root, subkey) = env_key_location(false);
+    let action = if value.is_some() { "set" } else { "remove" };
+    let safe_value = value.map(|value| sanitized_value(name, value));
+    let _scope = env_registry_scope(false, name, "REG_SZ", &operation_id);
     let value_name = wide_null(name);
     let key = open_scope(registry, false, KEY_SET_VALUE).map_err(|status| {
-        tracing::warn!(
+        tracing::error!(
             event = "persisted_env_write_failed",
-            stage = "open_user_key",
-            error_code = status,
+            root,
+            subkey,
+            view = DEFAULT_VIEW,
             value_name = name,
+            value_type = "REG_SZ",
+            action,
+            stage = "open_user_key",
+            status,
             elapsed_ms = crate::logging::elapsed_ms(started),
             "写入用户环境变量失败"
         );
@@ -258,18 +379,37 @@ fn write_user_with(registry: &RegistryApi, name: &str, value: Option<&str>) -> R
     };
     let missing_ok = value.is_none() && status == ERROR_FILE_NOT_FOUND;
     drop(key);
+    if status != ERROR_SUCCESS && !missing_ok {
+        tracing::error!(
+            event = "persisted_env_write_failed",
+            root,
+            subkey,
+            view = DEFAULT_VIEW,
+            value_name = name,
+            value_type = "REG_SZ",
+            action,
+            stage = "value",
+            status,
+            safe_value,
+            elapsed_ms = crate::logging::elapsed_ms(started),
+            "写入用户环境变量失败"
+        );
+        return Err(format!("写入用户环境变量 {name} 失败（错误码 {status}）"));
+    }
     tracing::info!(
         event = "persisted_env_write_completed",
+        root,
+        subkey,
+        view = DEFAULT_VIEW,
         value_name = name,
-        action = if value.is_some() { "set" } else { "remove" },
-        safe_value = value.map(|value| sanitized_value(name, value)),
+        value_type = "REG_SZ",
+        action,
+        safe_value,
         status,
+        state = if missing_ok { "already_missing" } else { "written" },
         elapsed_ms = crate::logging::elapsed_ms(started),
         "用户环境变量写入完成"
     );
-    if status != ERROR_SUCCESS && !missing_ok {
-        return Err(format!("写入用户环境变量 {name} 失败（错误码 {status}）"));
-    }
     broadcast_environment_change(registry);
     Ok(())
 }
@@ -338,24 +478,39 @@ fn broadcast_environment_change(registry: &RegistryApi) {
 }
 
 #[cfg(windows)]
-fn read_scope(registry: &RegistryApi, machine: bool) -> [Option<String>; 4] {
+fn read_scope(registry: &RegistryApi, machine: bool, operation_id: &str) -> [Option<String>; 4] {
+    let (root, subkey) = env_key_location(machine);
     let key = match open_scope(registry, machine, KEY_READ) {
         Ok(key) => key,
         Err(status) => {
             tracing::warn!(
                 event = "persisted_env_read_failed",
                 scope = if machine { "machine" } else { "user" },
-                error_code = status,
+                operation_id = %operation_id,
+                root,
+                subkey,
+                view = DEFAULT_VIEW,
+                stage = "open_key",
+                status,
+                state = registry_error_state(status),
                 "打开持久环境变量注册表键失败"
             );
             return [None, None, None, None];
         }
     };
-    PROXY_ENV_NAMES.map(|name| read_value(&key, name))
+    PROXY_ENV_NAMES.map(|name| read_value(&key, machine, name, operation_id))
 }
 
 #[cfg(windows)]
-fn read_value(key: &RegistryKey<'_>, name: &str) -> Option<String> {
+fn read_value(
+    key: &RegistryKey<'_>,
+    machine: bool,
+    name: &str,
+    operation_id: &str,
+) -> Option<String> {
+    // 解析前先进入逐值范围，失败事件也能带齐根键、子键、视图、值名与类型。
+    let _scope = env_registry_scope(machine, name, "REG_SZ", operation_id);
+    let started = std::time::Instant::now();
     let value_name = wide_null(name);
     let mut kind = 0;
     let mut size = 0;
@@ -370,11 +525,43 @@ fn read_value(key: &RegistryKey<'_>, name: &str) -> Option<String> {
             &mut size,
         )
     };
-    if status != ERROR_SUCCESS || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+    if status == ERROR_FILE_NOT_FOUND {
+        read_value_completed(machine, name, "REG_SZ", status, "missing", started);
         return None;
     }
-    let mut buffer = vec![0_u16; (size as usize).div_ceil(2).max(1)];
-    // SAFETY: 句柄及输出地址有效，缓冲区容量至少为 size 字节。
+    if status != ERROR_SUCCESS {
+        let state = registry_error_state(status);
+        read_value_failed(machine, name, "REG_SZ", "size", status, state, started);
+        return None;
+    }
+    let value_type = registry_type_name(kind);
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        read_value_failed(
+            machine,
+            name,
+            value_type,
+            "size",
+            status,
+            "type_mismatch",
+            started,
+        );
+        return None;
+    }
+    if size % 2 != 0 {
+        read_value_failed(
+            machine,
+            name,
+            value_type,
+            "size",
+            ERROR_INVALID_DATA,
+            "invalid_data",
+            started,
+        );
+        return None;
+    }
+    let capacity = (size as usize / 2).max(1);
+    let mut buffer = vec![0_u16; capacity];
+    // SAFETY: 句柄及输出地址有效，缓冲区容量至少为首轮查询报告的字节数。
     let status = unsafe {
         (key.api.query)(
             key.handle,
@@ -385,10 +572,58 @@ fn read_value(key: &RegistryKey<'_>, name: &str) -> Option<String> {
             &mut size,
         )
     };
-    if size % 2 != 0 {
+    if status == ERROR_FILE_NOT_FOUND {
+        read_value_completed(machine, name, value_type, status, "missing", started);
         return None;
     }
-    decode_registry_value(status, kind, buffer.get(..size as usize / 2)?)
+    if status != ERROR_SUCCESS {
+        let state = registry_error_state(status);
+        read_value_failed(machine, name, value_type, "value", status, state, started);
+        return None;
+    }
+    let value_type = registry_type_name(kind);
+    if kind != REG_SZ && kind != REG_EXPAND_SZ {
+        read_value_failed(
+            machine,
+            name,
+            value_type,
+            "value",
+            status,
+            "type_mismatch",
+            started,
+        );
+        return None;
+    }
+    let Some(units) = (size % 2 == 0)
+        .then_some(size as usize / 2)
+        .and_then(|len| buffer.get(..len))
+    else {
+        read_value_failed(
+            machine,
+            name,
+            value_type,
+            "value",
+            ERROR_INVALID_DATA,
+            "invalid_data",
+            started,
+        );
+        return None;
+    };
+    let Some(value) = decode_registry_value(status, kind, units) else {
+        read_value_failed(
+            machine,
+            name,
+            value_type,
+            "value",
+            ERROR_INVALID_DATA,
+            "invalid_data",
+            started,
+        );
+        return None;
+    };
+    let state = if value.is_empty() { "empty" } else { "present" };
+    read_value_completed(machine, name, value_type, status, state, started);
+    Some(value)
 }
 
 /// 注册表字符串值解码：只接受 REG_SZ/REG_EXPAND_SZ，截至首个 NUL。

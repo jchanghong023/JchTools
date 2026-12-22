@@ -175,7 +175,7 @@ fn serve<S: ConnStream>(
     tracing::debug!(event = "sharing_http_connection_received", %ip, "收到共享服务连接");
     let result = serve_request(stream, rt, stop, ip);
     if let Err(e) = &result {
-        tracing::warn!(event = "sharing_http_connection_failed", error_type = ?e.kind(), error_code = ?e.raw_os_error(), "共享服务连接未完成");
+        tracing::warn!(event = "sharing_http_connection_failed", %ip, error_type = ?e.kind(), error_code = ?e.raw_os_error(), "共享服务连接未完成");
     }
     result
 }

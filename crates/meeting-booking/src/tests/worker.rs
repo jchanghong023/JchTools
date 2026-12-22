@@ -255,7 +255,11 @@ fn delay_then_hit_never_resubmits() -> crate::Result<()> {
             two_rooms(),
             response(500, Value::Null),
             empty_page(),
-            response(200, json!({"spans":[{"id":"example"}],"totalSize":1})),
+            response(
+                200,
+                json!({"spans":[{"roomId":"17","startTime":t.start/1000,
+                    "endTime":t.start/1000+90*60,"length":90}],"totalSize":1}),
+            ),
         ],
         &calls,
     );
@@ -269,6 +273,30 @@ fn delay_then_hit_never_resubmits() -> crate::Result<()> {
     assert_eq!(saved.phase, Phase::Success);
     Ok(())
 }
+
+#[test]
+fn malformed_span_keeps_pending_for_recheck() -> crate::Result<()> {
+    let t = running_task()?;
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            two_rooms(),
+            response(500, Value::Null),
+            response(200, json!({"totalSize":1,"spans":[{}]})),
+        ],
+        &calls,
+    );
+    assert!(matches!(
+        worker::round(&mut client, &t)?,
+        worker::Outcome::Failed(Error::Protocol)
+    ));
+    let saved = store::read(&store::connect()?)?;
+    assert!(saved.pending.is_some());
+    assert_eq!(saved.phase, Phase::Running);
+    assert!(!saved.logs.iter().any(|line| line.contains("查询确认预约成功")));
+    Ok(())
+}
+
 
 #[test]
 fn incomplete_page_keeps_pending_and_recovers_before_search() -> crate::Result<()> {
@@ -288,7 +316,8 @@ fn incomplete_page_keeps_pending_and_recovers_before_search() -> crate::Result<(
             ),
             response(
                 200,
-                json!({"totalSize":16,"spans":[{"roomId":"17","startTime":t.start/1000}]}),
+                json!({"totalSize":16,"spans":[{"roomId":"17","startTime":t.start/1000,
+                    "endTime":t.start/1000+90*60,"length":90}]}),
             ),
         ],
         &calls,
@@ -385,7 +414,8 @@ fn stop_deadline_and_account_change_prevent_lookup() -> crate::Result<()> {
 fn pending_approval_rechecks_without_resubmitting() -> crate::Result<()> {
     let t = running_task()?;
     let calls = Calls::default();
-    let pending = json!({"approveState":"pending"});
+    let pending = json!({"approveState":"pending","roomId":"17","startTime":t.start/1000,
+        "endTime":t.start/1000+90*60,"length":90});
     let mut client = session(
         vec![
             two_rooms(),
@@ -393,7 +423,8 @@ fn pending_approval_rechecks_without_resubmitting() -> crate::Result<()> {
             response(200, json!({"spans":[pending.clone()],"totalSize":1})),
             response(
                 200,
-                json!({"spans":[pending,{"approveState":"approved"}],"totalSize":2}),
+                json!({"spans":[pending,{"approveState":"approved","roomId":"17",
+                    "startTime":t.start/1000,"endTime":t.start/1000+90*60,"length":90}],"totalSize":2}),
             ),
         ],
         &calls,

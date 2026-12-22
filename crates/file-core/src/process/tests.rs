@@ -244,6 +244,35 @@ fn read_all_capped_truncates_and_reports_errors() {
 /// 只按文件名首段分类已知程序；自定义/私有程序名必须落到 "other"，不得把
 /// 用户路径或程序名原样写进诊断。大小写不敏感是表格契约本身。
 #[test]
+fn subprocess_summary_keeps_only_safe_git_subcommands() {
+    let mut fetch = Command::new("git.exe");
+    fetch.args([
+        "-c",
+        "credential.interactive=false",
+        "fetch",
+        "https://user:secret@example.test/repo",
+    ]);
+    assert_eq!(super::capture::subcommand(&fetch), Some("fetch"));
+
+    let mut remote = Command::new("git");
+    remote.args([
+        "-c",
+        "remote.cache.url=https://user:secret@example.test/repo",
+        "remote",
+        "--verbose",
+    ]);
+    assert_eq!(super::capture::subcommand(&remote), Some("remote"));
+
+    let mut bare = Command::new("git");
+    bare.arg("https://user:secret@example.test/repo");
+    assert_eq!(super::capture::subcommand(&bare), None);
+
+    let mut other = Command::new("7z.exe");
+    other.args(["x", "archive.7z"]);
+    assert_eq!(super::capture::subcommand(&other), None);
+}
+
+#[test]
 fn executable_kind_classifies_known_programs_and_hides_others() {
     for (program, kind) in [
         ("git", "git"),
@@ -1793,6 +1822,7 @@ impl Write for LogBuffer {
 
 fn with_process_log(run: impl FnOnce()) -> String {
     // 其他并发测试也会首次触发相同日志。注册进程级订阅者，只采集当前操作及其管道线程。
+    // 订阅者晚于部分 callsite 首次使用时才安装，必须重建 interest，否则这些事件会被永久判定为禁用。
     static CAPTURE: std::sync::LazyLock<Mutex<LogBuffer>> = std::sync::LazyLock::new(|| {
         use tracing_subscriber::{filter::dynamic_filter_fn, layer::SubscriberExt, Layer};
         let buffer = LogBuffer::default();
@@ -1808,6 +1838,7 @@ fn with_process_log(run: impl FnOnce()) -> String {
             }));
         tracing::subscriber::set_global_default(tracing_subscriber::registry().with(logs))
             .expect("注册内存日志");
+        tracing::callsite::rebuild_interest_cache();
         Mutex::new(buffer)
     });
     let capture = CAPTURE.lock().unwrap();

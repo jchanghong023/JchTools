@@ -39,6 +39,6 @@ use {
         path_begins_with, path_equal, OccupiedIndex,
     },
     output::write_new_markdown_cancelable,
-    run::confirmed_cancellation,
+    run::{confirmed_cancellation, scene_unconfirmed},
     scan::scan_cancelable,
 };

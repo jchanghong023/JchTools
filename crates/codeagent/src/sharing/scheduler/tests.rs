@@ -1368,6 +1368,23 @@ fn pre_send_failure_is_not_capacity_exhaustion() {
     assert_eq!(rows[0].cooldown, 30);
 }
 
+// CS-07：同一节点连续超时按失败次数延长冷却。
+#[test]
+fn repeated_timeout_extends_cooldown() {
+    let f = Fixture::new();
+    let generation = f.register(advert(A, 2), |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+        finish(emit, Some(Fault::Timeout));
+        Ok(())
+    });
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Timeout));
+    assert_eq!(f.pool.cooldown(A), 30);
+    f.clock.seconds.store(29, Relaxed);
+    assert!(f.pool.heartbeat(generation, advert(A, 2)));
+    f.clock.seconds.store(30, Relaxed);
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Timeout));
+    assert_eq!(f.pool.cooldown(A), 60);
+}
+
 #[test]
 fn uncommitted_auth_without_refresh_never_retries_same_node() {
     for transport_only in [false, true] {

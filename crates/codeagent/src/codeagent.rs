@@ -435,7 +435,10 @@ fn publish_to(connection: &rusqlite::Connection, state: &Status) -> Result<()> {
     let value = serde_json::to_string(state).map_err(|_| "编码 CodeAgent 状态失败")?;
     connection.execute(
         "INSERT INTO app_settings(key,value) VALUES('codeagent_status',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [value],
-    ).map_err(|_| "保存 CodeAgent 状态失败")?;
+    ).map_err(|error| match error.sqlite_error_code() {
+        Some(code) => format!("保存 CodeAgent 状态失败：{code:?}"),
+        None => "保存 CodeAgent 状态失败".into(),
+    })?;
     Ok(())
 }
 
@@ -1212,14 +1215,18 @@ impl ServicePoll {
             interval_seconds,
             ..connection.and_then(|db| read_record(db).ok()).unwrap_or_default()
         };
-        let publish_pending = publish(&state).is_err();
-        if publish_pending {
-            tracing::warn!(
-                component = "codeagent",
-                event = "codeagent_status_publish_failed",
-                "发布初始 CodeAgent 状态失败，后台继续检查"
-            );
-        }
+        let publish_pending = match publish(&state) {
+            Ok(()) => false,
+            Err(error) => {
+                tracing::warn!(
+                    component = "codeagent",
+                    event = "codeagent_status_publish_failed",
+                    %error,
+                    "发布初始 CodeAgent 状态失败，后台继续检查"
+                );
+                true
+            }
+        };
         Self {
             state,
             auto_sync,
@@ -1290,14 +1297,15 @@ impl ServicePoll {
 
         // 状态写入失败不取消凭据维护；正常轮询恢复后发布最新安全状态。
         if self.publish_pending {
-            if publish(&self.state).is_ok() {
-                self.publish_pending = false;
-            } else {
+            if let Err(error) = publish(&self.state) {
                 tracing::warn!(
                     component = "codeagent",
                     event = "codeagent_status_publish_failed",
+                    %error,
                     "发布 CodeAgent 状态失败，后台继续检查"
                 );
+            } else {
+                self.publish_pending = false;
             }
         }
         if acknowledge && !self.publish_pending {

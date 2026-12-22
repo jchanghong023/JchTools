@@ -366,6 +366,31 @@ pub(super) fn run_with_timeout_ext(
     Ok(core.into())
 }
 
+/// 只保留可公开记录的首个安全位置参数（git 子命令），避免把 URL、路径或凭据写进日志。
+pub(super) fn subcommand(command: &Command) -> Option<&str> {
+    if executable_kind(command) != "git" {
+        return None;
+    }
+    let mut args = command.get_args();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str()?;
+        if text == "-c" || text == "-C" {
+            args.next();
+            continue;
+        }
+        if text.starts_with('-') {
+            continue;
+        }
+        return (!text.is_empty()
+            && text.len() <= 32
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+        .then_some(text);
+    }
+    None
+}
+
 pub(super) fn run_capture_logged<C: ChildProcess, G>(
     command: &mut Command,
     spawn: impl FnOnce(&mut Command) -> std::io::Result<C>,
@@ -378,10 +403,14 @@ pub(super) fn run_capture_logged<C: ChildProcess, G>(
     let span = tracing::info_span!(
         "subprocess",
         executable = executable_kind(command),
+        subcommand = tracing::field::Empty,
         request_id = %jchtools_foundation::logging::new_operation_id(),
         attempt = 1,
         peer_pid = tracing::field::Empty
     );
+    if let Some(subcommand) = subcommand(command) {
+        span.record("subcommand", subcommand);
+    }
     let _entered = span.enter();
     let started = Instant::now();
     tracing::debug!(
@@ -584,10 +613,12 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
     let stdout_exceeded = exceeded.clone();
     let stdout_span = tracing::Span::current();
     let stdout_dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    // 两个读线程会并发首次使用同名 span；先在本线程创建，确保各自 callsite 已注册且不丢失流标识。
+    let stdout_stream = tracing::info_span!("pipe_capture", stream = "stdout");
     let stdout_thread = thread::spawn(move || {
         let _dispatcher = tracing::dispatcher::set_default(&stdout_dispatcher);
         let _entered = stdout_span.enter();
-        let _stream = tracing::info_span!("pipe_capture", stream = "stdout").entered();
+        let _stream = stdout_stream.entered();
         match stdout_exceeded.as_deref() {
             Some(exceeded) => read_all_capped_ext(stdout_pipe, capture_limit, Some(exceeded)),
             None => read_all_capped(stdout_pipe, capture_limit),
@@ -596,10 +627,11 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
     let stderr_exceeded = exceeded.clone();
     let stderr_span = tracing::Span::current();
     let stderr_dispatcher = tracing::dispatcher::get_default(Clone::clone);
+    let stderr_stream = tracing::info_span!("pipe_capture", stream = "stderr");
     let stderr_thread = thread::spawn(move || {
         let _dispatcher = tracing::dispatcher::set_default(&stderr_dispatcher);
         let _entered = stderr_span.enter();
-        let _stream = tracing::info_span!("pipe_capture", stream = "stderr").entered();
+        let _stream = stderr_stream.entered();
         match stderr_exceeded.as_deref() {
             Some(exceeded) => read_all_capped_ext(stderr_pipe, capture_limit, Some(exceeded)),
             None => read_all_capped(stderr_pipe, capture_limit),

@@ -1,10 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     time::Duration,
 };
 
@@ -41,8 +38,10 @@ type Stored<T> = Result<T, StorageError>;
 pub(super) struct Ledger {
     db: Mutex<Connection>,
     since: String,
-    center_failed: AtomicBool,
-    local_failed: AtomicBool,
+    /// 尚未被成功写入覆盖的共享写入目标（尝试或节点），仅用于提示统计可能不完整。
+    center_failed: Mutex<HashSet<Uuid>>,
+    /// 本机共享写入失败的目标及所属日期，同一尝试成功记录后清除。
+    local_failed: Mutex<HashMap<Uuid, i32>>,
 }
 
 struct NodeLabel {
@@ -104,8 +103,8 @@ impl Ledger {
         Ok(Self {
             db: Mutex::new(db),
             since,
-            center_failed: AtomicBool::new(false),
-            local_failed: AtomicBool::new(false),
+            center_failed: Mutex::new(HashSet::new()),
+            local_failed: Mutex::new(HashMap::new()),
         })
     }
 
@@ -120,7 +119,7 @@ impl Ledger {
     }
 
     pub(super) fn register(&self, id: Uuid, ip: &str, login: &str) -> Result<(), String> {
-        self.access(&self.center_failed, "记录节点", |db| {
+        self.center_write(id, "记录节点", |db| {
             let tx = db.transaction()?;
             tx.execute(
                 "INSERT INTO nodes VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET ip = excluded.ip",
@@ -137,8 +136,9 @@ impl Ledger {
                 )?;
             }
             tx.commit()?;
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        Ok(())
     }
 
     pub(super) fn begin(
@@ -148,18 +148,19 @@ impl Ledger {
         employee: &str,
         day: i32,
     ) -> Result<(), String> {
-        self.access(&self.center_failed, "记录尝试", |db| {
+        self.center_write(attempt, "记录尝试", |db| {
             db.execute(
                 "INSERT INTO attempts(id, node, employee, day) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO NOTHING",
                 params![bytes(&attempt), bytes(&id), employee, day],
             )?;
-            Ok(())
-        })
+            Ok(true)
+        })?;
+        Ok(())
     }
 
     pub(super) fn settle(&self, attempt: Uuid, id: Uuid, tokens: Totals) -> Result<(), String> {
-        let known = self.access(&self.center_failed, "结算用量", |db| {
+        let recorded = self.center_write(attempt, "结算用量", |db| {
             let changed = db.execute(
                 "UPDATE attempts SET input = ?3, output = ?4, total = ?5
                  WHERE id = ?1 AND node = ?2 AND output IS NULL",
@@ -180,7 +181,7 @@ impl Ledger {
                 |row| row.get(0),
             )?)
         })?;
-        if known {
+        if recorded {
             Ok(())
         } else {
             Err("用量报告不属于该节点的已知尝试".to_owned())
@@ -188,22 +189,24 @@ impl Ledger {
     }
 
     pub(super) fn finish(&self, attempt: Uuid, id: Uuid, sample: Sample) -> Result<(), String> {
-        self.access(&self.center_failed, "记录尝试结果", |db| {
+        self.center_write(attempt, "记录尝试结果", |db| {
             let succeeded = (!sample.cancelled).then_some(sample.success);
             let first_ms = sample.first_ms.filter(|_| !sample.cancelled);
             let speed_ms = (succeeded == Some(true) && sample.generation_ms > 0)
                 .then_some(sample.generation_ms);
-            db.execute(
+            let changed = db.execute(
                 "UPDATE attempts SET completed = 1, succeeded = ?3, first_ms = ?4, speed_ms = ?5
                  WHERE id = ?1 AND node = ?2 AND completed = 0",
                 params![bytes(&attempt), bytes(&id), succeeded, first_ms, speed_ms],
             )?;
-            Ok(())
-        })
+            // 未命中说明该尝试从未写入成功，先前记录的失败标记不得被清除。
+            Ok(changed != 0)
+        })?;
+        Ok(())
     }
 
     pub(super) fn snapshot(&self, today: i32) -> Result<Snapshot, String> {
-        self.access(&self.center_failed, "读取统计", |db| {
+        self.run("读取统计", |db| {
             let tx = db.transaction()?;
             let at = timestamp();
             let labels = node_labels(&tx)?;
@@ -217,14 +220,14 @@ impl Ledger {
             Ok(Snapshot {
                 since: self.since.clone(),
                 at,
-                incomplete: self.center_failed.load(Ordering::Relaxed) || ranges[2].missing != 0,
+                incomplete: !shared(&self.center_failed).is_empty() || ranges[2].missing != 0,
                 ranges,
             })
         })
     }
 
     pub(super) fn metrics(&self, today: i32) -> Result<HashMap<Uuid, [Metric; 3]>, String> {
-        self.access(&self.center_failed, "读取性能", |db| {
+        self.run("读取性能", |db| {
             let tx = db.transaction()?;
             let mut result = HashMap::new();
             {
@@ -269,7 +272,7 @@ impl Ledger {
         day: i32,
         tokens: Option<Totals>,
     ) -> Result<(), String> {
-        self.access(&self.local_failed, "结算本机共享用量", |db| {
+        self.local_write(attempt, day, "结算本机共享用量", |db| {
             let tx = db.transaction()?;
             if let Some(tokens) = tokens {
                 let pending_day = tx
@@ -305,7 +308,10 @@ impl Ledger {
     }
 
     pub(super) fn today(&self, day: i32) -> Result<(u64, bool), String> {
-        self.access(&self.local_failed, "读取本机共享用量", |db| {
+        let failed = shared(&self.local_failed)
+            .values()
+            .any(|failed| *failed == day);
+        self.run("读取本机共享用量", |db| {
             let (total, missing) = db
                 .query_row(
                     "SELECT total, missing FROM local_day WHERE day = ?1",
@@ -314,28 +320,66 @@ impl Ledger {
                 )
                 .optional()?
                 .unwrap_or_default();
-            Ok((
-                total,
-                missing != 0 || self.local_failed.load(Ordering::Relaxed),
-            ))
+            Ok((total, missing != 0 || failed))
         })
     }
 
-    fn access<T>(
+    fn run<T>(
         &self,
-        failed: &AtomicBool,
         action: &str,
         f: impl FnOnce(&mut Connection) -> Stored<T>,
     ) -> Result<T, String> {
-        let mut db = self.db.lock().map_err(|_| {
-            failed.store(true, Ordering::Relaxed);
-            report(action, StorageError::Lock)
-        })?;
-        f(&mut db).map_err(|error| {
-            failed.store(true, Ordering::Relaxed);
-            report(action, error)
-        })
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| report(action, StorageError::Lock))?;
+        f(&mut db).map_err(|error| report(action, error))
     }
+
+    /// 共享写入：成功记录同一目标后清除失败标记，瞬时失败不会长期误报。
+    /// 返回 Ok(false) 表示该报告不属于已知尝试，既不新增也不清除失败标记。
+    fn center_write(
+        &self,
+        key: Uuid,
+        action: &str,
+        f: impl FnOnce(&mut Connection) -> Stored<bool>,
+    ) -> Result<bool, String> {
+        let result = self.run(action, f);
+        match &result {
+            Ok(true) => {
+                shared(&self.center_failed).remove(&key);
+            }
+            Ok(false) => {}
+            Err(_) => {
+                shared(&self.center_failed).insert(key);
+            }
+        }
+        result
+    }
+
+    /// 本机写入：失败标记按日保留，直到同一尝试成功记录；未补录的真实丢样仍按日提示。
+    fn local_write(
+        &self,
+        key: Uuid,
+        day: i32,
+        action: &str,
+        f: impl FnOnce(&mut Connection) -> Stored<()>,
+    ) -> Result<(), String> {
+        let result = self.run(action, f);
+        match &result {
+            Ok(()) => {
+                shared(&self.local_failed).remove(&key);
+            }
+            Err(_) => {
+                shared(&self.local_failed).insert(key, day);
+            }
+        }
+        result
+    }
+}
+
+fn shared<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn read_range(db: &Connection, (from, to): (i32, i32), labels: &[NodeLabel]) -> Stored<RangeData> {

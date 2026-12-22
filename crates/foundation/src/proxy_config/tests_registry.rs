@@ -22,6 +22,7 @@ struct Fixture {
     fail_open: Option<bool>,
     fail_write: WIN32_ERROR,
     fail_data_read: Option<(bool, &'static str)>,
+    deny_read: Option<(bool, &'static str)>,
     handles: BTreeMap<usize, (bool, REG_SAM_FLAGS)>,
     open_attempts: usize,
     invalid_close: bool,
@@ -62,6 +63,31 @@ fn with_fixture(fixture: Fixture, run: impl FnOnce()) -> Fixture {
         "closed a registry key that was not open"
     );
     fixture
+}
+
+/// 以默认级别捕获同一进程的 tracing 输出，核对本地诊断实际写到什么。
+fn capture_logs(run: impl FnOnce()) -> String {
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || LogWriter(Arc::clone(&sink)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, run);
+    let bytes = output.lock().unwrap();
+    String::from_utf8(bytes.clone()).unwrap()
 }
 
 /// # Safety
@@ -142,6 +168,9 @@ unsafe extern "system" fn query(
         };
         // SAFETY: read_value passes a NUL-terminated value name.
         let name = unsafe { wide_text(name) };
+        if fixture.deny_read == Some((machine, name.as_str())) {
+            return ERROR_ACCESS_DENIED;
+        }
         let fail_read = fixture.fail_data_read == Some((machine, name.as_str()));
         let Some((value_kind, bytes)) = fixture.values.get(&(machine, name)) else {
             return ERROR_FILE_NOT_FOUND;
@@ -384,24 +413,7 @@ fn write_user_proxy_var_rejects_unknown_names_without_touching_registry() {
 
 #[test]
 fn persistence_diagnostics_do_not_print_proxy_credentials() {
-    let output = Arc::new(Mutex::new(Vec::new()));
-    struct LogWriter(Arc<Mutex<Vec<u8>>>);
-    impl io::Write for LogWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let sink = Arc::clone(&output);
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || LogWriter(Arc::clone(&sink)))
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    let logs = capture_logs(|| {
         with_fixture(Fixture::default(), || {
             write_user_with(
                 &FAKE,
@@ -418,8 +430,7 @@ fn persistence_diagnostics_do_not_print_proxy_credentials() {
             PersistedEnv::read_with(&FAKE);
         });
     });
-    let output = output.lock().unwrap();
-    let logs = std::str::from_utf8(&output).unwrap();
+    let logs = logs.as_str();
     for event in [
         "persisted_env_write_completed",
         "persisted_env_loaded",
@@ -437,4 +448,100 @@ fn persistence_diagnostics_do_not_print_proxy_credentials() {
     ] {
         assert!(!logs.contains(secret), "proxy credential was logged");
     }
+}
+
+#[test]
+fn read_diagnostics_distinguish_missing_empty_denied_and_bad_type() {
+    let mut fixture = Fixture {
+        deny_read: Some((false, "http_proxy")),
+        fail_data_read: Some((false, "no_proxy")),
+        ..Fixture::default()
+    };
+    fixture.insert(false, "https_proxy", REG_BINARY, "not text");
+    fixture.insert(false, "all_proxy", REG_SZ, "");
+    fixture.insert(false, "no_proxy", REG_SZ, "intranet.invalid");
+    let logs = capture_logs(|| {
+        with_fixture(fixture, || {
+            let snapshot = PersistedEnv::read_with(&FAKE);
+            assert_eq!(snapshot.user_value("http_proxy"), None);
+            assert_eq!(snapshot.user_value("https_proxy"), None);
+            assert_eq!(snapshot.user_value("all_proxy"), Some(""));
+        });
+    });
+    assert!(logs.contains("WARN"), "read failures must not stay silent:\n{logs}");
+    for needle in [
+        "event=\"persisted_env_read_failed\"",
+        "root=\"HKCU\"",
+        "subkey=\"Environment\"",
+        "view=\"default\"",
+        "value_name=\"http_proxy\"",
+        "status=5",
+        "state=\"access_denied\"",
+        "value_name=\"https_proxy\"",
+        "value_type=\"REG_BINARY\"",
+        "state=\"type_mismatch\"",
+        "state=\"empty\"",
+        "root=\"HKLM\"",
+        "state=\"missing\"",
+    ] {
+        assert!(logs.contains(needle), "missing {needle} in:\n{logs}");
+    }
+    let more_data = format!("status={ERROR_MORE_DATA}");
+    assert!(logs.contains(&more_data), "missing {more_data} in:\n{logs}");
+    assert!(logs.contains("state=\"read_failed\""), "missing read_failed in:\n{logs}");
+}
+
+#[test]
+fn write_diagnostics_use_error_for_failure_and_info_with_key_context() {
+    let success = capture_logs(|| {
+        with_fixture(Fixture::default(), || {
+            write_user_with(&FAKE, "http_proxy", Some("http://proxy.invalid:8080")).unwrap();
+        });
+    });
+    for needle in [
+        "INFO",
+        "event=\"persisted_env_write_completed\"",
+        "root=\"HKCU\"",
+        "subkey=\"Environment\"",
+        "view=\"default\"",
+        "value_name=\"http_proxy\"",
+        "value_type=\"REG_SZ\"",
+        "action=\"set\"",
+        "status=0",
+    ] {
+        assert!(success.contains(needle), "missing {needle} in:\n{success}");
+    }
+
+    let failure = capture_logs(|| {
+        with_fixture(
+            Fixture {
+                fail_write: ERROR_ACCESS_DENIED,
+                ..Fixture::default()
+            },
+            || {
+                let error =
+                    write_user_with(&FAKE, "http_proxy", Some("http://proxy.invalid:8080"))
+                        .unwrap_err();
+                assert!(error.contains('5'), "{error}");
+            },
+        );
+    });
+    for needle in [
+        "ERROR",
+        "event=\"persisted_env_write_failed\"",
+        "root=\"HKCU\"",
+        "subkey=\"Environment\"",
+        "view=\"default\"",
+        "value_name=\"http_proxy\"",
+        "value_type=\"REG_SZ\"",
+        "action=\"set\"",
+        "status=5",
+        "stage=\"value\"",
+    ] {
+        assert!(failure.contains(needle), "missing {needle} in:\n{failure}");
+    }
+    assert!(
+        !failure.contains("persisted_env_write_completed"),
+        "failed write must not be logged as completed:\n{failure}"
+    );
 }

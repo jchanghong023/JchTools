@@ -230,10 +230,11 @@ impl Transfer {
         (process_timeout, confirm_timeout): (Duration, Duration),
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<(), ClipboardFailure> {
-        let strict_receipt = !matches!(kind, UploadKind::Forwarding);
+        // 两条上传通道共用严格回执确认，这里只区分日志、提示和边界检查的差异。
+        let forwarding_mode = matches!(kind, UploadKind::Forwarding);
         let started = Instant::now();
         let operation_id = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
-        if !strict_receipt {
+        if forwarding_mode {
             let process_timeout_ms = u64::try_from(process_timeout.as_millis()).unwrap_or(u64::MAX);
             tracing::info!(
                 operation_id,
@@ -250,7 +251,7 @@ impl Transfer {
         }
         macro_rules! failed {
             ($class:ident, $stage:literal, $kind:literal, $error:expr, $ ($fields:tt)*) => {{
-                if !strict_receipt {
+                if forwarding_mode {
                     tracing::warn!(operation_id, component = "welink_forwarding", peer = "GreeneTrans", stage = $stage, outcome = $kind, elapsed_ms = logging::elapsed_ms(started), $ ($fields)* "welink_transfer_result");
                 }
                 return Err(ClipboardFailure::$class($error.to_string()));
@@ -277,10 +278,18 @@ impl Transfer {
         if matches!(kind, UploadKind::Clipboard) && filename != CLIPBOARD_ZIP {
             return Err(ClipboardFailure::NotStarted(clipboard::NAME_ERROR.into()));
         }
-        let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, strict_receipt)
-        {
+        // 两条通道都要求日志起点没有其他在途事务，否则迟到的 150/226 会被误归属。
+        let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, true) {
             Ok(receipt) => receipt,
-            Err(error) if strict_receipt && error.kind() == io::ErrorKind::InvalidData => {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                if forwarding_mode {
+                    failed!(
+                        NotStarted,
+                        "snapshot_log",
+                        "boundary_unverified",
+                        "无法确定 GreeneTrans 日志起点是否无其他在途上传，待发包已保留",
+                    );
+                }
                 return Err(ClipboardFailure::NotStarted(
                     "无法确定 GreeneTrans 日志起点是否无其他在途上传".into(),
                 ));
@@ -326,7 +335,7 @@ impl Transfer {
         }
         let mut child = match launch(&mut command) {
             Ok(child) => child,
-            Err(error) if strict_receipt && error.kind() == io::ErrorKind::Interrupted => {
+            Err(error) if !forwarding_mode && error.kind() == io::ErrorKind::Interrupted => {
                 return Err(ClipboardFailure::NotStarted("上传在启动前已停止".into()));
             }
             Err(error) => failed!(
@@ -338,7 +347,7 @@ impl Transfer {
             ),
         };
         let pid = child.pid();
-        if !strict_receipt {
+        if forwarding_mode {
             tracing::info!(
                 operation_id,
                 component = "welink_forwarding",
@@ -368,9 +377,9 @@ impl Transfer {
                         Unconfirmed,
                         "exit",
                         "process_timeout",
-                        if strict_receipt && cleanup_os_code.is_some() {
+                        if !forwarding_mode && cleanup_os_code.is_some() {
                             CHILD_CLEANUP_UNCONFIRMED
-                        } else if strict_receipt {
+                        } else if !forwarding_mode {
                             "GreeneTrans 上传工具超时，上传结果未知"
                         } else {
                             "GreeneTrans 上传工具超时，待发包已保留"
@@ -381,7 +390,7 @@ impl Transfer {
                 }
                 Ok(ChildWait::Running) => {
                     // 仅查元数据，不用读权限句柄争抢正在写入的日志。
-                    if !strict_receipt {
+                    if forwarding_mode {
                         receipt.observe_empty_log(&self.log);
                     }
                 }
@@ -391,7 +400,7 @@ impl Transfer {
                         Unconfirmed,
                         "exit",
                         "wait_error",
-                        if strict_receipt && cleanup_os_code.is_some() {
+                        if !forwarding_mode && cleanup_os_code.is_some() {
                             CHILD_CLEANUP_UNCONFIRMED
                         } else {
                             "无法确认 GreeneTrans 上传工具的退出结果"
@@ -404,7 +413,7 @@ impl Transfer {
             }
         };
         if !status.success() {
-            if strict_receipt {
+            if !forwarding_mode {
                 if let Ok(Some(Receipt::Rejected(code))) =
                     receipt.read_receipt(&self.log, Instant::now() + confirm_timeout)
                 {
@@ -420,7 +429,7 @@ impl Transfer {
                 exit_code = status.code(),
             );
         }
-        if !strict_receipt {
+        if forwarding_mode {
             tracing::info!(
                 operation_id,
                 component = "welink_forwarding",
@@ -436,7 +445,7 @@ impl Transfer {
         while Instant::now() < deadline {
             match receipt.read_receipt(&self.log, deadline) {
                 Ok(Some(Receipt::Confirmed)) => {
-                    if !strict_receipt {
+                    if forwarding_mode {
                         tracing::info!(
                             operation_id,
                             component = "welink_forwarding",
@@ -464,10 +473,10 @@ impl Transfer {
                     Unconfirmed,
                     "confirmation",
                     "log_generation_unverified",
-                    if strict_receipt {
+                    if !forwarding_mode {
                         "无法将 GreeneTrans 新日志归属到本次上传"
                     } else {
-                        "无法核实轮转后的 GreeneTrans 新日志，待发包已保留"
+                        "无法核实本次 GreeneTrans 新日志，待发包已保留"
                     },
                     pid,
                 ),
@@ -485,7 +494,7 @@ impl Transfer {
             Unconfirmed,
             "confirmation",
             "confirmation_timeout",
-            if strict_receipt {
+            if !forwarding_mode {
                 "GreeneTrans 上传确认超时，上传结果未知"
             } else {
                 "GreeneTrans 上传确认超时，待发包已保留"
@@ -665,7 +674,7 @@ fn ftp_data_reply() -> &'static BytesRegex {
     &REPLY
 }
 
-fn check_clipboard_boundary(log: &mut File, end: u64) -> io::Result<()> {
+fn check_log_boundary(log: &mut File, end: u64) -> io::Result<()> {
     if end == 0 {
         return Ok(());
     }
@@ -700,12 +709,10 @@ fn check_clipboard_boundary(log: &mut File, end: u64) -> io::Result<()> {
 }
 
 struct UploadConfirmation<'a> {
-    started: std::time::SystemTime,
     identity: Option<LogIdentity>,
     boundary: [u8; LOG_BOUNDARY_BYTES],
     offset: u64,
-    target: bool,
-    clipboard: Option<ClipboardReceipt>,
+    receipt: ClipboardReceipt,
     partial: Vec<u8>,
     buffer: Vec<u8>,
     filename: &'a [u8],
@@ -717,13 +724,12 @@ impl<'a> UploadConfirmation<'a> {
         Self::at_boundary(path, filename, false)
     }
 
-    fn at_boundary(path: &Path, filename: &'a str, clipboard: bool) -> io::Result<Self> {
-        let started = std::time::SystemTime::now();
+    fn at_boundary(path: &Path, filename: &'a str, check_boundary: bool) -> io::Result<Self> {
         let (identity, boundary, offset) = match open_log(path, false)? {
             Some((mut log, metadata)) => {
                 let offset = metadata.len();
-                if clipboard {
-                    check_clipboard_boundary(&mut log, offset)?;
+                if check_boundary {
+                    check_log_boundary(&mut log, offset)?;
                 }
                 (
                     Some(log_identity(&log)?),
@@ -734,15 +740,15 @@ impl<'a> UploadConfirmation<'a> {
             None => (None, [0; LOG_BOUNDARY_BYTES], 0),
         };
         Ok(Self {
-            started,
             identity,
             boundary,
             offset,
-            target: false,
-            clipboard: clipboard.then(|| ClipboardReceipt {
+            // 转发与红区粘贴板共用同一严格回执状态机：只有本批 STOR 之后的
+            // 数据连接才会让紧随的 226 得到确认。
+            receipt: ClipboardReceipt {
                 discard_prefix: offset != 0 && boundary.last() != Some(&b'\n'),
                 ..ClipboardReceipt::default()
-            }),
+            },
             partial: Vec::new(),
             buffer: Vec::new(),
             filename: filename.as_bytes(),
@@ -754,7 +760,7 @@ impl<'a> UploadConfirmation<'a> {
         self.offset = 0;
         self.boundary = [0; LOG_BOUNDARY_BYTES];
         self.partial.clear();
-        self.target = false;
+        self.receipt = ClipboardReceipt::default();
     }
 
     fn observe_empty_log(&mut self, path: &Path) {
@@ -778,7 +784,7 @@ impl<'a> UploadConfirmation<'a> {
         // Don't keep a read handle across the child invocation or between polls:
         // the managed client owns log writing and may need exclusive access.
         let Some((mut log, metadata)) = open_log(path, false)? else {
-            return if self.clipboard.is_some() && self.identity.is_some() {
+            return if self.identity.is_some() {
                 Err(unattributable_log())
             } else {
                 Ok(None)
@@ -787,31 +793,19 @@ impl<'a> UploadConfirmation<'a> {
         let identity = log_identity(&log)?;
         let end = metadata.len();
         let replaced = self.identity.is_some_and(|previous| identity != previous);
-        if self.clipboard.is_some()
-            && (replaced
-                || end < self.offset
-                || (self.identity.is_none() && metadata.created()? <= self.started))
-        {
+        // 快照前不存在日志时，之后出现的文件必然是新建的；是否属于本批由回执
+        // 内容决定，不再比较创建时间与当前时钟（Windows 创建时间有抖动）。
+        if replaced || end < self.offset {
             return Err(unattributable_log());
         }
-        if (replaced || self.offset != 0) && end == 0 {
+        if self.offset != 0 && end == 0 {
             // 实际看到空日志才能从零重读，上一代的 STOR 不能关联到下一代的 226。
             self.reset_empty(identity);
-        } else {
-            let anchored =
-                self.offset <= end && log_boundary(&mut log, self.offset)? == self.boundary;
-            if !anchored || (replaced && (self.offset == 0 || metadata.created()? <= self.started))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "日志被替换或缩短，无法证明新增范围",
-                ));
-            }
-            if replaced {
-                // 仅从已观测的字节边界向后读。复制而来的 STOR 和半行不延续。
-                self.partial.clear();
-                self.target = false;
-            }
+        } else if self.offset > end || log_boundary(&mut log, self.offset)? != self.boundary {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "日志被替换或缩短，无法证明新增范围",
+            ));
         }
         self.identity = Some(identity);
         if self.offset < end {
@@ -831,7 +825,7 @@ impl<'a> UploadConfirmation<'a> {
             }
             self.offset += count as u64;
             for part in self.buffer[..count].split_inclusive(|byte| *byte == b'\n') {
-                if self.clipboard.is_some() && self.partial.len() + part.len() > IO_BUFFER_BYTES {
+                if self.partial.len() + part.len() > IO_BUFFER_BYTES {
                     return Err(unattributable_log());
                 }
                 if part.last() == Some(&b'\n') {
@@ -841,15 +835,7 @@ impl<'a> UploadConfirmation<'a> {
                         self.partial.extend_from_slice(part);
                         &self.partial
                     };
-                    if let Some(clipboard) = &mut self.clipboard {
-                        clipboard.scan(line, self.filename)?;
-                    } else {
-                        let (target, receipt) = scan_line(line, self.target, self.filename);
-                        self.target = target;
-                        if receipt {
-                            return Ok(Some(Receipt::Confirmed));
-                        }
-                    }
+                    self.receipt.scan(line, self.filename)?;
                     self.partial.clear();
                 } else {
                     self.partial.extend_from_slice(part);
@@ -860,12 +846,7 @@ impl<'a> UploadConfirmation<'a> {
         if self.offset != end {
             return Ok(None);
         }
-        if let Some(clipboard) = &self.clipboard {
-            return Ok(clipboard.terminal.filter(|_| self.partial.is_empty()));
-        }
-        Ok(scan_line(&self.partial, self.target, self.filename)
-            .1
-            .then_some(Receipt::Confirmed))
+        Ok(self.receipt.terminal.filter(|_| self.partial.is_empty()))
     }
 }
 
@@ -876,23 +857,6 @@ fn data_command() -> &'static BytesRegex {
         ))
     });
     &COMMAND
-}
-
-fn scan_line(line: &[u8], mut target: bool, filename: &[u8]) -> (bool, bool) {
-    static FAILED: LazyLock<BytesRegex> =
-        LazyLock::new(|| regex_literal(BytesRegex::new(r"(?-u)\b[45]\d\d[ -]")));
-    const RECEIPT: &[u8] = b"226 Transfer complete.";
-    if let Some(command) = data_command().captures(line) {
-        target = &command[1] == b"STOR"
-            && command
-                .get(2)
-                .is_some_and(|entry| entry.as_bytes() == filename);
-    }
-    target &= !FAILED.is_match(line);
-    (
-        target,
-        target && line.windows(RECEIPT.len()).any(|part| part == RECEIPT),
-    )
 }
 
 #[cfg(test)]
