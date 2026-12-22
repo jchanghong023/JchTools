@@ -292,7 +292,13 @@ def sql_syntax() -> str:
     # XB-18：直接读取产品使用的应用配置 schema，避免检查器另造一份表定义。
     _ = conn.executescript(read_text(ROOT / "crates/foundation/src/app_settings.sql"))
     # ST-01：定时任务 DML 使用产品实际 schema，不另造表定义。
-    _ = conn.executescript(read_text(ROOT / "crates/scheduled-tasks/src/schema.sql"))
+    scheduled = ROOT / "crates/scheduled-tasks/src"
+    task_schema = read_text(scheduled / "schema.sql")
+    _ = conn.executescript(task_schema)
+    # ST-06：仅升级查询与历史夹具使用旧预置表，普通语句仍按当前表结构校验。
+    legacy_tasks = sqlite3.connect(":memory:")
+    _ = legacy_tasks.executescript(task_schema)
+    _ = legacy_tasks.executescript(read_text(scheduled / "storage/legacy_refresh.sql"))
     # MB-07：使用实际预约状态表验证后台及界面访问的 SQL。
     _ = conn.executescript(read_text(ROOT / "crates/meeting-booking/src/schema.sql"))
     # CS-01、CS-12：共享服务使用两个独立的 SQLite 文件，不能与文件引擎的 metadata 表混用。
@@ -352,6 +358,8 @@ def sql_syntax() -> str:
         for offset, raw in _statements(source, file_columns):
             params = _statement_params(raw)
             target = database
+            if re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+codeagent_refresh\b", raw):
+                target = legacy_tasks
             # 同一文件里的测试可能使用另一份数据库夹具。
             if path == service and re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+allowed_accounts\b", raw):
                 target = ledger
