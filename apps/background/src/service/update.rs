@@ -387,7 +387,7 @@ enum Stored {
 impl Schedule {
     fn plan(&mut self, wake: &mut Wake, now: DateTime<Utc>, monotonic: Instant) -> Plan {
         let refresh = wake.refresh.take();
-        let due = self.last.map(|last| last + TimeDelta::minutes(60));
+        let due = self.last.map(|last| last + TimeDelta::minutes(10));
         if let Some(due) = due.filter(|due| now < *due) {
             // 未到期沿用剩余间隔；回拨后的等待同样受 due 约束，不立即补查。
             wake.pending = None;
@@ -551,9 +551,9 @@ mod tests {
     }
 
     #[test]
-    fn sixty_minute_boundary_allows_check_only_when_full_interval_elapsed() -> io::Result<()> {
+    fn ten_minute_boundary_allows_check_only_when_full_interval_elapsed() -> io::Result<()> {
         let last = time(22, 10, 0)?;
-        let due = last + TimeDelta::minutes(60);
+        let due = last + TimeDelta::minutes(10);
         let mut schedule = Schedule { last: Some(last) };
         let mut wake = Wake::default();
         let start = Instant::now();
@@ -573,7 +573,7 @@ mod tests {
     fn claim_persists_last_initiation_and_concurrent_claimants_launch_once() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let last = time(22, 10, 0)?;
-        let due = last + TimeDelta::minutes(60);
+        let due = last + TimeDelta::minutes(10);
         save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
         let barrier = std::sync::Barrier::new(3);
         let plans: Vec<Plan> = std::thread::scope(|scope| -> io::Result<Vec<Plan>> {
@@ -613,7 +613,7 @@ mod tests {
                 due + TimeDelta::seconds(1),
                 Instant::now()
             ))?,
-            Plan::Wait(Duration::from_secs(3599))
+            Plan::Wait(Duration::from_secs(599))
         );
         Ok(())
     }
@@ -649,9 +649,9 @@ mod tests {
     fn restart_across_midnight_keeps_remaining_and_missed_rounds_merge_once() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("schedule");
-        let last = time(22, 23, 30)?;
+        let last = time(22, 23, 56)?;
         save(&path, &Schedule { last: Some(last) })?;
-        let now = time(23, 0, 10)?;
+        let now = time(23, 0, 2)?;
         let start = Instant::now();
         let mut wake = Wake {
             refresh: Some(start),
@@ -659,13 +659,13 @@ mod tests {
         };
         assert_eq!(
             claim(dir.path(), &mut wake, || (now, start))?,
-            Plan::Wait(Duration::from_mins(20))
+            Plan::Wait(Duration::from_mins(4))
         );
-        let due = now + TimeDelta::minutes(20);
+        let due = now + TimeDelta::minutes(4);
         assert_eq!(
             claim(dir.path(), &mut wake, || (
                 due,
-                start + Duration::from_mins(20)
+                start + Duration::from_mins(4)
             ))?,
             Plan::Check
         );
@@ -692,7 +692,7 @@ mod tests {
                 later + TimeDelta::seconds(1),
                 restart + CATCH_UP
             ))?,
-            Plan::Wait(Duration::from_secs(3599))
+            Plan::Wait(Duration::from_secs(599))
         );
         Ok(())
     }
@@ -711,7 +711,7 @@ mod tests {
         };
         let (result, logs) =
             crate::service::record_test_logs(|| claim(dir.path(), &mut wake, || (rolled, start)));
-        assert_eq!(result?, Plan::Wait(Duration::from_hours(3)));
+        assert_eq!(result?, Plan::Wait(Duration::from_mins(130)));
         assert!(logs.iter().any(|log| {
             log.get("event").map(String::as_str) == Some("update_schedule_clock_rollback")
         }));
@@ -730,11 +730,11 @@ mod tests {
         wake.handle(ClockEvent::Changed(rollback_at));
         assert_eq!(
             schedule.plan(&mut wake, rolled, rollback_at),
-            Plan::Wait(Duration::from_hours(3))
+            Plan::Wait(Duration::from_mins(130))
         );
         assert_eq!(
             schedule.plan(&mut wake, rolled, start + CATCH_UP),
-            Plan::Wait(Duration::from_hours(3))
+            Plan::Wait(Duration::from_mins(130))
         );
         Ok(())
     }
@@ -813,7 +813,7 @@ mod tests {
         save(&path, &Schedule { last: Some(last) })?;
         // 先建立可恢复的旧记录，再阻塞本轮领取时的临时文件写入。
         fs::create_dir(&staging)?;
-        let due = last + TimeDelta::minutes(60);
+        let due = last + TimeDelta::minutes(10);
         let start = Instant::now();
         let mut wake = Wake {
             refresh: Some(start),
@@ -1098,7 +1098,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let last = time(22, 10, 0)?;
         save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
-        let due = last + TimeDelta::minutes(60);
+        let due = last + TimeDelta::minutes(10);
         let started = Instant::now();
         let (send, receive) = mpsc::channel();
         let mut launched = 0;
@@ -1132,11 +1132,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_launch_still_consumes_the_cycle_and_waits_an_hour() -> io::Result<()> {
+    fn failed_launch_still_consumes_the_cycle_and_waits_ten_minutes() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let last = time(22, 10, 0)?;
         save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
-        let due = last + TimeDelta::minutes(60);
+        let due = last + TimeDelta::minutes(10);
         let started = Instant::now();
         let (send, receive) = mpsc::channel();
         let mut launches = 0;
@@ -1173,7 +1173,7 @@ mod tests {
         )
         .map_err(io::Error::other)?;
         assert_eq!(launches, 2);
-        assert_eq!(plans, [Plan::Check, Plan::Wait(Duration::from_hours(1))]);
+        assert_eq!(plans, [Plan::Check, Plan::Wait(Duration::from_mins(10))]);
         assert_eq!(load(&dir.path().join("schedule"))?.last, Some(due));
         Ok(())
     }
@@ -1184,7 +1184,7 @@ mod tests {
         let (send, receive) = mpsc::channel::<ClockEvent>();
         drop(send);
         let last = time(22, 9, 0)?;
-        let now = last + TimeDelta::minutes(60);
+        let now = last + TimeDelta::minutes(10);
         let started = Instant::now();
         save(&dir.path().join("schedule"), &Schedule { last: Some(last) })?;
         let mut launches = 0;
@@ -1320,7 +1320,7 @@ mod tests {
                 match claimed {
                     1 => Ok(Plan::Wait(Duration::ZERO)),
                     2 => Ok(Plan::Check),
-                    3 => Ok(Plan::Wait(Duration::from_hours(1))),
+                    3 => Ok(Plan::Wait(Duration::from_mins(10))),
                     _ => panic!("关闭接收通道后不可再访问状态"),
                 }
             },
