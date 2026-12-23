@@ -24,7 +24,7 @@ trap {
     throw $packageFailure
 }
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$previousToolchain = $env:RUSTUP_TOOLCHAIN
+$previousAutoInstall = $env:RUSTUP_AUTO_INSTALL
 $formal = $Official -or $CnbOfficial
 $absoluteDestination = $DestinationRoot -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/])'
 if ($DestinationRoot) {
@@ -158,16 +158,15 @@ try {
         }
         if (Test-Path -LiteralPath $DestinationRoot) {throw "本次正式运行的输出已存在：$DestinationRoot"}
     }
-    $pin = Get-WindowsBuildPin $root
     $workspace = Split-Path -Parent $script:packageTiming.path
     $inno = New-PinnedInnoCompiler -RepositoryRoot $root -Workspace $workspace -Offline:$Offline
-    if ($Offline) {$env:RUSTUP_TOOLCHAIN = "$($pin.channel)-$($pin.target)"}
-    $toolchain = Get-WindowsBuildTools -Pin $pin -Offline:$Offline -InnoCompiler $inno
-    $payload = New-WindowsPayload -Root $root -Workspace $workspace -Target $pin.target -Toolchain $toolchain `
+    if ($Offline) {$env:RUSTUP_AUTO_INSTALL = '0'}
+    $toolchain = Get-WindowsBuildTools -InnoCompiler $inno
+    $payload = New-WindowsPayload -Root $root -Workspace $workspace -Target $WindowsBuildTarget -Toolchain $toolchain `
         -Offline:$Offline -DebugBuild:$debugBuild -Official:$formal -VerifyCnbGroup $VerifyCnbGroup -ExpectedVersion $ExpectedVersion `
         -Step {param($name) Start-PackageStep $name}
 } finally {
-    $env:RUSTUP_TOOLCHAIN = $previousToolchain
+    $env:RUSTUP_AUTO_INSTALL = $previousAutoInstall
     Pop-Location
 }
 $version = $payload.version
@@ -208,7 +207,7 @@ try {
         }
         $record = [ordered]@{
             schema_version=1; commit=$sourceCommit; version=$version; suffix=$suffix
-            configuration=$payload.configuration; perf_tracing=$debugBuild; target=$pin.target; toolchain=$toolchain; xberg=$payload.xberg
+            configuration=$payload.configuration; perf_tracing=$debugBuild; target=$WindowsBuildTarget; toolchain=$toolchain; xberg=$payload.xberg
             installer=[ordered]@{
                 name=$setupName; size_bytes=(Get-Item -LiteralPath $pendingSetup).Length
                 sha256=(Get-FileHash -LiteralPath $pendingSetup -Algorithm SHA256).Hash.ToLowerInvariant()

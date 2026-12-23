@@ -2,12 +2,15 @@
 . (Join-Path $PSScriptRoot 'windows-download.ps1')
 function Get-Windows7ZipVersion {'26.06'}
 
-function Get-WindowsBuildPin([string]$RepositoryRoot) {
-    $pin = Get-Content -LiteralPath (Join-Path $RepositoryRoot 'rust-toolchain.toml') -Raw
-    $channel = [regex]::Match($pin, '(?m)^channel = "(\d+\.\d+\.\d+)"\s*$').Groups[1].Value
-    $target = [regex]::Match($pin, '(?m)^targets = \["(x86_64-pc-windows-msvc)"\]\s*$').Groups[1].Value
-    if (-not $channel -or -not $target) {throw 'rust-toolchain.toml 缺少固定 Rust 版本或 Windows MSVC x64 目标。'}
-    @{channel=$channel;target=$target}
+$WindowsBuildTarget = 'x86_64-pc-windows-msvc'
+
+function Get-WindowsRustVersion {
+    $rustDetails = (& rustc -vV | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) {throw '当前 Rust 工具链不可用。'}
+    if ($rustDetails -notmatch ('(?m)^host: ' + $WindowsBuildTarget + '\r?$')) {
+        throw "当前 Rust 工具链必须使用 $WindowsBuildTarget。"
+    }
+    ($rustDetails -split '\r?\n')[0]
 }
 
 function Get-PinnedInnoManifest([string]$RepositoryRoot) {
@@ -171,22 +174,9 @@ function Invoke-InstallerHostBuild(
     } finally {Pop-Location}
 }
 
-function Get-WindowsBuildTools([hashtable]$Pin, [switch]$Offline, $InnoCompiler) {
+function Get-WindowsBuildTools($InnoCompiler) {
     if ($env:OS -ne 'Windows_NT') {throw '完整组装需要 Windows x64、Visual Studio C++ Build Tools 和 Windows SDK。'}
-    if ($Offline) {
-        # rustup run 不安装缺失工具链。先定位已安装版本，再允许使用 Cargo。
-        $pinnedToolchain = "$($Pin.channel)-$($Pin.target)"
-        $sysroot = (& rustup run $pinnedToolchain rustc --print sysroot | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $sysroot -or
-            -not (Test-Path -LiteralPath (Join-Path $sysroot "lib\rustlib\$($Pin.target)\lib") -PathType Container)) {
-            throw '离线组装缺少 rust-toolchain.toml 固定的 Rust MSVC 工具链或目标。'
-        }
-    }
-    $rustDetails = (& rustc -vV | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $rustDetails -notmatch ('(?m)^host: ' + [regex]::Escape($Pin.target) + '\r?$') -or
-        $rustDetails -notmatch ('(?m)^release: ' + [regex]::Escape($Pin.channel) + '\r?$')) {
-        throw '实际 Rust 版本或主机目标与 rust-toolchain.toml 不一致。'
-    }
+    $rustVersion = Get-WindowsRustVersion
     $cargoVersion = (& cargo --version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or -not $cargoVersion) {throw '无法读取 Cargo 版本。'}
     $pythonVersion = (& python --version | Out-String).Trim()
@@ -194,7 +184,7 @@ function Get-WindowsBuildTools([hashtable]$Pin, [switch]$Offline, $InnoCompiler)
 
     Enter-WindowsMsvcEnvironment
     [ordered]@{
-        rustc=($rustDetails -split '\r?\n')[0]; cargo=$cargoVersion; slint=$null
+        rustc=$rustVersion; cargo=$cargoVersion; slint=$null
         vs=$env:VSCMD_VER; msvc=$env:VCToolsVersion; windows_sdk=$env:WindowsSDKVersion.TrimEnd('\','/')
         powershell=$PSVersionTable.PSVersion.ToString(); python=$pythonVersion
         iscc=if ($InnoCompiler) {$InnoCompiler.record.version} else {$null}

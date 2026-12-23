@@ -31,7 +31,6 @@ def scope_and_delivery() -> str:
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
         "openspec/config.yaml",
-        "rust-toolchain.toml",
         "scripts/package-windows.ps1",
         "scripts/prepare-dev.ps1",
         "scripts/windows-payload.ps1",

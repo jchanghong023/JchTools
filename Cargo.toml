@@ -3,7 +3,7 @@ name = "jchtools"
 version.workspace = true
 edition = "2021"
 default-run = "JchTools"
-# 最低支持工具链（MSRV）；实际开发与正式构建版本由 rust-toolchain.toml 指定。
+# 最低支持工具链（MSRV），不锁定实际使用的 Rust 版本。
 rust-version = "1.98.1"
 license = "MIT"
 description = "秒启工具箱 · Windows 文件管理与桌面工具"

@@ -101,7 +101,7 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 
 ## 从源码构建
 
-使用 [`rust-toolchain.toml`](rust-toolchain.toml) 固定的 Rust（Windows x64 MSVC），安装 Visual Studio C++ Build Tools 和 Windows SDK。可用 `./scripts/fetch-7zip.ps1` 获取构建所需的完整 7-Zip。
+使用当前选中的 Windows x64 MSVC Rust 工具链（最低 Rust 1.98.1），安装 Visual Studio C++ Build Tools 和 Windows SDK。项目不锁定 Rust 版本，可使用兼容的 stable 或 nightly。可用 `./scripts/fetch-7zip.ps1` 获取构建所需的完整 7-Zip。
 
 | 目的 | 在仓库根目录执行 |
 |---|---|
