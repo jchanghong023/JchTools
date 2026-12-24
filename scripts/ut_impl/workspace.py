@@ -28,7 +28,7 @@ class Metadata(TypedDict):
     target_directory: str
 
 
-# 18 个常规库，含独立的 Slint 生成包；截图核心沿用其独立包名。
+# 19 个常规库，含独立的 Slint 生成包；视觉传输由 Windows UT 共享覆盖；截图核心沿用其独立包名。
 CRATES = (
     "foundation",
     "file-core",
@@ -46,6 +46,7 @@ CRATES = (
     "cross-clipboard",
     "welink-forwarding",
     "red-zone-clipboard",
+    "visual-transfer",
     "ui",
     "gui",
 )

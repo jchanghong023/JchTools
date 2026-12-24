@@ -58,22 +58,27 @@ def link_libraries(libs: list[str], paths: set[str], work: Path) -> str:
     # 该映像仅用来导出产品行号，不执行，也不进入交付包。
     image = work / "libraries.exe"
     args = [
-        executable("rustc"),
         "-",
         "--edition=2021",
         "-Cinstrument-coverage",
         "-Ctarget-feature=+crt-static",
-        "-L",
-        f"dependency={Path(libs[0]).parent}/deps",
         "-o",
         str(image),
         *(f"-L{path}" for path in sorted(paths)),
     ]
     source = ["fn main() {}"]
     for index, lib in enumerate(libs):
-        args.extend(["--extern", f"product{index}={lib}", f"-Clink-arg=/WHOLEARCHIVE:{lib}"])
-        source.append(f"extern crate product{index};")
-    _ = subprocess.run(args, input=" ".join(source), text=True, check=True)
+        name = f"product{index}"
+        args.extend(["--extern", f"{name}={lib}", f"-Clink-arg=/WHOLEARCHIVE:{lib}"])
+        # rlib 中可能仅有元数据占位；同名 sidecar 提供完整元数据，链接仍使用整个 rlib。
+        metadata = Path(lib).with_suffix(".rmeta")
+        if metadata.is_file():
+            args.extend(["--extern", f"{name}={metadata}"])
+        source.append(f"extern crate {name};")
+    # build-dir 可将每个依赖放到不同目录；响应文件避免超过 Windows 命令行长度上限。
+    response = work / "libraries.rsp"
+    _ = response.write_text("\n".join(args), encoding="utf-8")
+    _ = subprocess.run([executable("rustc"), f"@{response}"], input=" ".join(source), text=True, check=True)
     return str(image)
 
 
@@ -111,7 +116,12 @@ def build(cargo: str, packages: list[Package], work: Path) -> tuple[list[str], l
         if item["reason"] == "build-script-executed":
             paths.update(item["linked_paths"])
             continue
-        if item["reason"] != "compiler-artifact" or item["package_id"] not in package_names:
+        if item["reason"] != "compiler-artifact":
+            continue
+        paths.update(
+            f"dependency={Path(file).parent}" for file in item["filenames"] if file.endswith((".rlib", ".rmeta", ".dll"))
+        )
+        if item["package_id"] not in package_names:
             continue
         target = item["target"]
         kind = product_kind(target)
