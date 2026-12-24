@@ -165,6 +165,13 @@ def network_policy() -> str:
             token in source for token in ("RootCerts::PlatformVerifier", ".proxy(proxy)", ".max_redirects(0)")
         ):
             violations.append(f"{name} 缺少系统信任链、显式代理或逐跳选路")
+        # FS-03 只接受入站连接，不能借监听权限发起外连。
+        if name.startswith("crates/file-server/src/") and re.search(
+            r"\b(?:connect|connect_timeout|WSAConnect|ConnectEx|WSAConnectByName[AW]|WinHttpConnect)\b", source
+        ):
+            violations.append(f"{name} 文件服务器不得主动连接")
+        if name == "crates/file-server/src/server.rs":
+            source = re.sub(r"\b(?:TcpListener|TcpStream)\b", "", source)
         if name not in internal | downloads | {
             shared,
             "crates/assets/src/app_update/transfer.rs",

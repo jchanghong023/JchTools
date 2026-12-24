@@ -28,10 +28,11 @@ class Metadata(TypedDict):
     target_directory: str
 
 
-# 19 个常规库，含独立的 Slint 生成包；视觉传输由 Windows UT 共享覆盖；截图核心沿用其独立包名。
+# 20 个常规库，含独立的 Slint 生成包；视觉传输由 Windows UT 共享覆盖；截图核心沿用其独立包名。
 CRATES = (
     "foundation",
     "file-core",
+    "file-server",
     "recursive-extract",
     "directory-organizer",
     "md-tools",
