@@ -71,6 +71,10 @@ export component AllowlistPanel inherits Surface {
                 clicked => { root.replace = false; S.account-action("import"); } }
         }
         Divider { }
+        if S.is-center && S.account-mode == "": Muted {
+            text: "导入表格须有「账号」列，可选「姓名」列；姓名仅供中心本机查看软件活跃。";
+            wrap: char-wrap; min-width: 0px;
+        }
         if S.account-mode == "": HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
             Field { placeholder-text: "搜索账号"; icon: 8; text <=> S.account-filter;
                 height: 32px; horizontal-stretch: 1; enabled: root.confirm-kind == 0 && root.idle;

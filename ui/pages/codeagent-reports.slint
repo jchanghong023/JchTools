@@ -1,6 +1,6 @@
 import { Design } from "../theme.slint";
 import { Divider, Tone, PanelStyle, Panel, TextRole, AppButton, CardContent, Label, Muted, Pill, HintTip, Ico, Surface } from "../widgets.slint";
-import { CodeAgentSharing, SharingNodeRow, SharingUsageRow, StateLabel } from "./codeagent-sharing.slint";
+import { CodeAgentSharing, SharingNodeRow, SharingUsageRow, SoftwareActivityRow, StateLabel } from "./codeagent-sharing.slint";
 
 component ReportMetric inherits VerticalLayout {
     in property <string> caption;
@@ -245,6 +245,38 @@ component UsageLine inherits Panel {
                 emphasized: true; }
         }
         if !root.heading: Divider { }
+    }
+}
+
+component SoftwareActivityLine inherits Panel {
+    in property <SoftwareActivityRow> entry;
+    in property <bool> heading;
+    min-height: root.heading ? 32px : 36px;
+    appearance: root.heading ? PanelStyle.inset : PanelStyle.plain;
+    border-radius: root.heading ? Design.control-radius : 0px;
+    VerticalLayout {
+        HorizontalLayout { padding: 8px; spacing: 8px; cross-axis-alignment: center;
+            ReportCell { text: root.entry.person; header: root.heading; horizontal-stretch: 2; }
+            ReportCell { text: root.entry.product; header: root.heading; horizontal-stretch: 1; }
+            ReportCell { text: root.entry.days; header: root.heading; numeric: true; horizontal-stretch: 1; }
+        }
+        if !root.heading: Divider { }
+    }
+}
+
+export component SoftwareActivityPanel inherits Surface {
+    in property <bool> compact;
+    vertical-stretch: 0;
+    CardContent { padding-left: root.compact ? Design.space-md : Design.space-lg; padding-right: self.padding-left;
+        Label { text: "软件活跃"; typography: TextRole.section; }
+        Muted { text: "按中心收到上报的日期累计，不代表个人操作次数或考勤。"; wrap: char-wrap; min-width: 0px; }
+        Divider { }
+        SoftwareActivityLine { heading: true; entry: { person: "人员", product: "软件名称", days: "使用天数" }; }
+        for row in CodeAgentSharing.software-activity: SoftwareActivityLine { entry: row; }
+        if CodeAgentSharing.software-activity-notice != "": ReportNotice {
+            message: CodeAgentSharing.software-activity-notice;
+            failed: CodeAgentSharing.software-activity-failed;
+        }
     }
 }
 

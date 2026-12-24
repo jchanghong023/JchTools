@@ -123,6 +123,7 @@ impl Updates {
                     );
                 })
             },
+            jchtools_codeagent::sharing::report_software_usage,
         );
     }
 
@@ -133,13 +134,19 @@ impl Updates {
         directory: impl FnOnce() -> Result<std::path::PathBuf, String> + Send + 'static,
         clock: impl FnMut() -> (DateTime<Z>, Instant) + Send + 'static,
         mut launch: impl FnMut(&Arc<Check>) -> Result<bool, String> + Send + 'static,
+        mut report_usage: impl FnMut() + Send + 'static,
     ) {
         self.start_with(events, Instant::now(), |events, check, started| {
             std::thread::Builder::new()
                 .name("jchtools-update-schedule".into())
                 .spawn(move || {
                     run_schedule(events, started, executable(), directory, clock, || {
-                        launch(&check)
+                        // 仅在常驻周期到期后借用调度线程，更新已独立派发，不等待下载或上报。
+                        let dispatched = launch(&check);
+                        if !matches!(dispatched, Ok(false)) {
+                            report_usage();
+                        }
+                        dispatched
                     });
                 })
                 .map(|_| ())
@@ -1336,6 +1343,7 @@ mod tests {
         let (entered, entry) = mpsc::channel();
         let (release, released) = mpsc::channel();
         let (observed, result) = mpsc::channel();
+        let (reported, report) = mpsc::channel();
         let mut work = Some((entered, released, observed));
 
         updates.start_schedule(
@@ -1353,12 +1361,14 @@ mod tests {
                     }
                 })
             },
+            move || reported.send(()).unwrap(),
         );
 
         assert_eq!(
             entry.recv_timeout(Duration::from_secs(3)).unwrap(),
             Schedule { last: Some(due) }
         );
+        report.recv_timeout(Duration::from_secs(3)).expect("使用上报不应等待更新下载完成");
         assert!(updates.pause(), "运行中的后台检查必须出现在暂停状态里");
         updates.cancel_active();
         release.send(()).unwrap();

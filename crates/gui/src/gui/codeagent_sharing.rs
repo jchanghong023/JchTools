@@ -5,14 +5,16 @@ use super::{
 };
 use jchtools_codeagent::sharing::{self, Config, Monitor, Snapshot};
 use jchtools_ui::PageKey;
-use jchtools_ui::{CodeAgentSharing, SharingNodeRow, SharingUsageRow};
+use jchtools_ui::{CodeAgentSharing, SharingNodeRow, SharingUsageRow, SoftwareActivityRow};
 use slint::{Model, ModelRc};
 
 type GuiResult<T> = Result<T, String>;
 const PAGE_SIZE: usize = 5;
 const NODES_POLL: Duration = Duration::from_secs(2);
 const MONITOR_POLL: Duration = Duration::from_secs(1);
+const SOFTWARE_ACTIVITY_TAB: i32 = 7;
 type NodeReport = (String, Vec<sharing::NodeRow>);
+type AccountNames = std::collections::BTreeMap<String, String>;
 
 macro_rules! bind {
     ($ui:ident, $state:ident, $method:ident, |$view:ident, $sharing:ident| $body:block) => {{
@@ -73,6 +75,9 @@ macro_rules! sharing_properties {
 
 sharing_properties! {
     tab: i32 => set_tab, get_tab;
+    software_activity: ModelRc<SoftwareActivityRow> => set_software_activity;
+    software_activity_notice: SharedString => set_software_activity_notice;
+    software_activity_failed: bool => set_software_activity_failed;
     toast: SharedString => set_toast;
     busy: bool => set_busy, get_busy;
     ready: bool => set_ready, get_ready;
@@ -176,6 +181,8 @@ enum Command {
     Accounts(u64, accounts::Job),
     Load,
     Monitor(u64),
+    SoftwareActivity(u64),
+    Names(u64),
     Save(Config, SaveKind),
     Share(Config),
     Query(Query, u64, Config),
@@ -188,6 +195,8 @@ enum Reply {
     Monitor(u64, GuiResult<Monitor>, Option<Config>, bool),
     Nodes(u64, GuiResult<NodeReport>),
     Usage(u64, GuiResult<Snapshot>),
+    SoftwareActivity(u64, GuiResult<Vec<sharing::SoftwareUsageRow>>),
+    Names(u64, AccountNames),
     Center(u64, GuiResult<String>, Option<Config>),
     Local(u64, GuiResult<String>),
 }
@@ -201,6 +210,8 @@ struct SharingOps {
     save_preferences: fn(&Config) -> GuiResult<()>,
     nodes: fn(&Config) -> GuiResult<NodeReport>,
     usage: fn(&Config) -> GuiResult<Snapshot>,
+    software_activity: fn() -> GuiResult<Vec<sharing::SoftwareUsageRow>>,
+    names: fn() -> GuiResult<AccountNames>,
     test_center: fn(&Config) -> (GuiResult<String>, bool),
     test_local: fn(&Config) -> GuiResult<String>,
 }
@@ -214,6 +225,8 @@ const SHARING_OPS: SharingOps = SharingOps {
     save_preferences: sharing::save_preferences,
     nodes: sharing::node_report,
     usage: sharing::usage,
+    software_activity: sharing::software_usage_report,
+    names: sharing::allowlist::local_names,
     test_center: sharing::test_center_with_sync,
     test_local: sharing::test_local,
 };
@@ -222,6 +235,10 @@ fn execute(command: Command, ops: &SharingOps) -> Reply {
     match command {
         Command::Accounts(version, job) => Reply::Accounts(version, (ops.accounts)(job)),
         Command::Load => Reply::Config((ops.load)(), None),
+        Command::Names(version) => Reply::Names(version, (ops.names)().unwrap_or_default()),
+        Command::SoftwareActivity(version) => {
+            Reply::SoftwareActivity(version, (ops.software_activity)())
+        }
         Command::Monitor(version) => Reply::Monitor(
             version,
             (ops.monitor)(),
@@ -290,6 +307,7 @@ pub(super) struct SharingUi {
     monitor: Option<Monitor>,
     trial: Option<trial::Active>,
     accounts: accounts::Page,
+    names: AccountNames,
     account_center: fn() -> bool,
     account_authorize: fn() -> GuiResult<()>,
     usage: Option<Snapshot>,
@@ -321,6 +339,7 @@ impl Default for SharingUi {
             monitor: None,
             trial: None,
             accounts: accounts::Page::default(),
+            names: AccountNames::new(),
             account_center: sharing::allowlist::is_center,
             account_authorize: sharing::allowlist::require_center,
             usage: None,
@@ -597,7 +616,7 @@ impl SharingUi {
     }
 
     fn show_nodes(&self, view: &impl SharingView, rows: &[sharing::NodeRow], summary: &str) {
-        present_nodes(view, rows, summary);
+        present_nodes(view, rows, summary, &self.names);
         view.set_nodes_failed(false);
         view.set_nodes_status("".into());
         view.set_nodes_at((self.nodes_time)().format("%H:%M:%S").to_string().into());
@@ -625,6 +644,7 @@ impl SharingUi {
                 if version != self.monitor_revision {
                     return;
                 }
+                let changed = center != view.get_is_center();
                 editor::present_role(view, center);
                 if let Some(config) = config {
                     let ws_revision = result.as_ref().map_or(0, |m| m.catalog_ws_revision);
@@ -665,6 +685,13 @@ impl SharingUi {
                         self.present_home(view, &err);
                     }
                 }
+                if changed {
+                    self.load_names(view);
+                }
+            }
+            Reply::Names(version, names) if version == self.report_revision && view.get_is_center() => {
+                self.names = names;
+                self.refresh_labels(view);
             }
             Reply::Nodes(version, result) if version == self.report_revision => {
                 self.nodes_inflight = false;
@@ -715,6 +742,32 @@ impl SharingUi {
                             }
                             .into(),
                         );
+                    }
+                }
+            }
+            Reply::SoftwareActivity(version, result)
+                if version == self.report_revision
+                    && self.tab == SOFTWARE_ACTIVITY_TAB
+                    && view.get_is_center() =>
+            {
+                match result {
+                    Ok(rows) => {
+                        view.set_software_activity_notice(
+                            if rows.is_empty() { "暂无数据。" } else { "" }.into(),
+                        );
+                        view.set_software_activity(model_of(
+                            rows.into_iter()
+                                .map(|row| SoftwareActivityRow {
+                                    person: row.person.into(),
+                                    product: row.product.into(),
+                                    days: row.days.to_string().into(),
+                                })
+                                .collect(),
+                        ));
+                    }
+                    Err(error) => {
+                        view.set_software_activity_failed(true);
+                        view.set_software_activity_notice(error.into());
                     }
                 }
             }
@@ -786,13 +839,39 @@ impl SharingUi {
             .min()
     }
 
+    fn refresh_labels(&mut self, view: &impl SharingView) {
+        match self.tab {
+            1 => self.select_node_range(view, view.get_node_range()),
+            2 => self.present_usage(view),
+            _ => {}
+        }
+    }
+
+    fn load_names(&mut self, view: &impl SharingView) {
+        // 只在进入报表或中心角色改变时读取，不随监控心跳查询名单。
+        if !self.names.is_empty() {
+            self.names.clear();
+            self.refresh_labels(view);
+        }
+        if matches!(self.tab, 1 | 2) && view.get_is_center() {
+            self.send(Command::Names(self.report_revision));
+        }
+    }
+
     fn sync_tab(&mut self, view: &impl SharingView) {
-        let tab = view.get_tab();
+        let mut tab = view.get_tab();
+        if tab == SOFTWARE_ACTIVITY_TAB && !view.get_is_center() {
+            tab = 0;
+            view.set_tab(tab);
+        }
         if self.tab == tab || self.config.is_none() {
             return;
         }
         if self.tab == 3 {
             self.accounts.reset(view);
+        } else if self.tab == SOFTWARE_ACTIVITY_TAB {
+            view.set_software_activity(model_of(Vec::new()));
+            view.set_software_activity_notice("".into());
         }
         self.tab = tab;
         self.report_revision += 1;
@@ -801,16 +880,21 @@ impl SharingUi {
         self.nodes_inflight = false;
         view.set_nodes_busy(false);
         view.set_usage_busy(false);
+        self.load_names(view);
         if tab == 1 {
             view.set_nodes_status("".into());
             view.set_nodes_failed(false);
             view.set_nodes_at("".into());
-            present_nodes(view, &[], "");
+            present_nodes(view, &[], "", &self.names);
             self.request(view, Query::Nodes);
         } else if tab == 2 {
             self.request(view, Query::Usage);
         } else if tab == 3 {
             accounts::start(view, self, accounts::Job::Load);
+        } else if tab == SOFTWARE_ACTIVITY_TAB {
+            view.set_software_activity_failed(false);
+            view.set_software_activity_notice("正在读取软件活跃统计…".into());
+            self.send(Command::SoftwareActivity(self.report_revision));
         }
     }
 
@@ -856,7 +940,7 @@ impl SharingUi {
 }
 
 fn nodes_error(view: &impl SharingView, message: &str) {
-    present_nodes(view, &[], "");
+    present_nodes(view, &[], "", &AccountNames::new());
     view.set_nodes_busy(false);
     view.set_nodes_failed(true);
     view.set_nodes_status(message.into());
@@ -935,10 +1019,10 @@ impl SharingUi {
     fn select_node_range(&self, view: &impl SharingView, range: i32) {
         view.set_node_range(range.clamp(0, 2));
         if let Some((summary, rows)) = &self.remote {
-            present_nodes(view, rows, summary);
+            present_nodes(view, rows, summary, &self.names);
         } else if let Some(m) = &self.monitor {
             if m.center {
-                present_nodes(view, &m.nodes, &m.summary);
+                present_nodes(view, &m.nodes, &m.summary, &self.names);
             }
         }
     }
@@ -1070,9 +1154,89 @@ mod tests {
         save_preferences: |_| panic!("测试没有提供设置保存结果"),
         nodes: |_| panic!("测试没有提供节点列表"),
         usage: |_| panic!("测试没有提供用量数据"),
+        software_activity: || panic!("测试没有提供软件活跃数据"),
+        names: || Ok(AccountNames::new()),
         test_center: |_| panic!("测试没有提供中心连通性"),
         test_local: |_| panic!("测试没有提供本机连通性"),
     };
+
+    #[test]
+    fn local_names_label_account_and_node_views_without_changing_usage_keys() {
+        let (mut state, view) = isolated();
+        state.config = Some(config());
+        state.monitor = Some(Monitor {
+            center: true,
+            nodes: vec![sharing::NodeRow { login: "Demo001".into(), ..Default::default() }],
+            ..Default::default()
+        });
+        view.set_is_center(true);
+        view.set_tab(1);
+        state.sync_tab(&view);
+        let names = AccountNames::from([("demo001".into(), "样例甲".into())]);
+        state.apply(&view, Reply::Names(state.report_revision, names.clone()));
+        assert_eq!(view.nodes.borrow().row_data(0).unwrap().login.as_str(), "样例甲（Demo001）");
+
+        view.set_tab(2);
+        state.sync_tab(&view);
+        let mut usage = Snapshot::default();
+        usage.ranges[0].employees.push(sharing::UsageRow { id: "DEMO001".into(), ..Default::default() });
+        usage.ranges[0].nodes.push(sharing::UsageRow {
+            id: "node-id".into(), login: "demo001".into(), ..Default::default()
+        });
+        state.apply(&view, Reply::Names(state.report_revision, names));
+        state.apply(&view, Reply::Usage(state.report_revision, Ok(usage)));
+        assert_eq!(view.usage_rows.borrow().row_data(0).unwrap().name.as_str(), "样例甲（DEMO001）");
+        state.view_usage(&view, true);
+        let row = view.usage_rows.borrow().row_data(0).unwrap();
+        assert_eq!(row.login.as_str(), "样例甲（demo001）");
+        assert_eq!(row.id.as_str(), "node-id");
+        state.apply(&view, Reply::Names(state.report_revision, AccountNames::new()));
+        assert_eq!(view.usage_rows.borrow().row_data(0).unwrap().login.as_str(), "demo001");
+    }
+
+    #[test]
+    fn software_activity_refreshes_on_reentry_and_separates_empty_and_failed_reads() {
+        let (mut state, view) = isolated();
+        state.config = Some(config());
+        view.set_tab(SOFTWARE_ACTIVITY_TAB);
+        state.sync_tab(&view);
+        assert_eq!(view.get_tab(), 0);
+        assert!(take_work(&state).is_empty());
+
+        view.set_is_center(true);
+        view.set_tab(SOFTWARE_ACTIVITY_TAB);
+        state.sync_tab(&view);
+        let initial = state.report_revision;
+        state.apply(&view, Reply::SoftwareActivity(initial, Ok(Vec::new())));
+        assert_eq!(view.software_activity_notice.borrow().as_str(), "暂无数据。");
+
+        view.set_tab(0);
+        state.sync_tab(&view);
+        view.set_tab(SOFTWARE_ACTIVITY_TAB);
+        state.sync_tab(&view);
+        let current = state.report_revision;
+        state.apply(&view, Reply::SoftwareActivity(current, Err("统计无法读取".into())));
+        state.apply(&view, Reply::SoftwareActivity(initial, Ok(Vec::new())));
+        assert!(*view.software_activity_failed.borrow());
+        assert_eq!(view.software_activity_notice.borrow().as_str(), "统计无法读取");
+
+        view.set_tab(0);
+        state.sync_tab(&view);
+        view.set_tab(SOFTWARE_ACTIVITY_TAB);
+        state.sync_tab(&view);
+        state.apply(&view, Reply::SoftwareActivity(
+            state.report_revision,
+            Ok(vec![sharing::SoftwareUsageRow {
+                person: "样例甲（0001）".into(),
+                product: "OMP".into(),
+                days: 12,
+            }]),
+        ));
+        let row = view.software_activity.borrow().row_data(0).unwrap();
+        assert_eq!((row.person.as_str(), row.product.as_str(), row.days.as_str()), ("样例甲（0001）", "OMP", "12"));
+        assert!(!*view.software_activity_failed.borrow());
+        assert!(view.software_activity_notice.borrow().is_empty());
+    }
 
     #[test]
     fn start_retries_after_settings_failure_and_refreshes_from_the_worker_reply() {

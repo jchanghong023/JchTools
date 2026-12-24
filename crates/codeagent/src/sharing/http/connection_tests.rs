@@ -235,6 +235,96 @@ fn unavailable_storage_is_not_reported_as_an_empty_allowlist_or_usage_snapshot()
 }
 
 #[test]
+fn software_usage_accepts_only_protocol_fields_and_never_exposes_the_report() {
+    let (rt, root) = tests::runtime();
+    let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    db.execute("INSERT INTO allowed_account_names(account, name) VALUES ('allowed', '样例甲')", []).unwrap();
+    let post = |path, body: &str| {
+        exchange(
+            &rt,
+            &format!("POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+            false,
+            true,
+        )
+    };
+    let good = r#"{"account":"Demo_001","product":"\u79d2\u542f\u5de5\u5177\u7bb1","version":"1.2.3"}"#;
+    let result = post(software_usage::PATH, good);
+    let (head, body) = result.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 204 "));
+    assert!(body.is_empty());
+    for invalid in [
+        r#"{"account":"other","product":"OMP"}"#,
+        r#"{"account":"other","product":"OMP","version":123}"#,
+        r#"{"account":"other","product":"OMP","version":" "}"#,
+        r#"{"account":"other","product":"OMP","version":"1","name":"样例甲"}"#,
+        r#"{"account":"other","account":"another","product":"OMP","version":"1"}"#,
+        r#"{"account":"other","product":"omp","version":"1"}"#,
+        r#"{"account":"other-1","product":"OMP","version":"1"}"#,
+        r#"["other","OMP","1"]"#,
+    ] {
+        response(&post(software_usage::PATH, invalid), "400");
+    }
+    response(&post("/software-usage?date=2026-01-01", good), "404");
+    let get = |path| exchange(&rt, &format!("GET {path} HTTP/1.1\r\n\r\n"), false, true);
+    for path in ["/software-usage", "/internal/software-usage"] {
+        response(&get(path), "404");
+    }
+    assert_eq!(response(&get("/internal/allowlist"), "200"), json!(["allowed"]));
+    let saved: (String, String, String) = db.query_row(
+        "SELECT account, product, version FROM software_usage_days",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(saved, ("demo_001".into(), "秒启工具箱".into(), "1.2.3".into()));
+    let count: u32 = db.query_row("SELECT COUNT(*) FROM software_usage_days", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+    let model_attempts: u32 = db.query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0)).unwrap();
+    assert_eq!(model_attempts, 0);
+
+    db.execute("DROP TABLE software_usage_days", []).unwrap();
+    assert_eq!(
+        response(&post(software_usage::PATH, good), "503")["error"]["code"],
+        "software_usage_unavailable"
+    );
+}
+
+#[test]
+fn usage_client_posts_only_the_three_fields_and_does_not_follow_redirects() {
+    let (client, mut center) = MemStream::pair();
+    center.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    center.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://example.invalid/\r\n\r\n").unwrap();
+    let submission = software_usage::Submission {
+        account: "Demo_001".into(),
+        product: "秒启工具箱".into(),
+        version: "1.2.3".into(),
+    };
+    assert_eq!(
+        post_usage_stream(client, &submission, Instant::now() + Duration::from_secs(1)).unwrap(),
+        307
+    );
+    let mut request = String::new();
+    center.read_to_string(&mut request).unwrap();
+    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.split("\r\n");
+    assert_eq!(lines.next(), Some("POST /software-usage HTTP/1.1"));
+    assert_eq!(lines.next(), Some("Host: 10.242.201.214:8317"));
+    assert_eq!(lines.next(), Some("Content-Type: application/json"));
+    assert_eq!(lines.next(), Some(format!("Content-Length: {}", body.len()).as_str()));
+    assert_eq!(lines.next(), Some("Connection: close"));
+    assert_eq!(lines.next(), None);
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        json!({"account": "Demo_001", "product": "秒启工具箱", "version": "1.2.3"})
+    );
+
+    let (client, _center) = MemStream::pair();
+    assert_eq!(
+        post_usage_stream(client, &submission, Instant::now()).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+}
+
+#[test]
 fn body_framing_rejects_ambiguous_lengths_and_extra_bytes() {
     let (rt, _root) = tests::runtime();
     for fields in [

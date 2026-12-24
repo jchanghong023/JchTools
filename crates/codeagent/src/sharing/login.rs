@@ -19,6 +19,17 @@ pub(super) fn current() -> String {
     resolve_name(session_name, process_name)
 }
 
+pub(super) fn session_account() -> Option<String> {
+    #[cfg(not(test))]
+    {
+        session_name()
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+}
+
 fn resolve_name(
     session: impl FnOnce() -> Option<String>,
     process: impl FnOnce() -> Option<String>,

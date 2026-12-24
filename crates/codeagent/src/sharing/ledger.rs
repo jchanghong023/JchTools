@@ -82,6 +82,7 @@ impl Ledger {
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("allowlist.sql"))?;
+        tx.execute_batch(super::software_usage::SCHEMA)?;
         let legacy: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'employees')",
             [],
@@ -116,6 +117,16 @@ impl Ledger {
     pub(super) fn accounts(&self) -> Result<Vec<String>, String> {
         let db = self.db.lock().map_err(|_| "白名单存储不可用")?;
         super::allowlist::list(&db)
+    }
+
+    pub(super) fn record_software_usage(
+        &self,
+        submission: &super::software_usage::Submission<'_>,
+        received: &chrono::DateTime<chrono::Local>,
+    ) -> Result<(), String> {
+        let db = self.db.lock().map_err(|_| report("记录软件使用", StorageError::Lock))?;
+        super::software_usage::record(&db, submission, received)
+            .map_err(|error| report("记录软件使用", error.into()))
     }
 
     pub(super) fn register(&self, id: Uuid, ip: &str, login: &str) -> Result<(), String> {

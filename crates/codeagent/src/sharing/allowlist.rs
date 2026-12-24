@@ -38,7 +38,8 @@ pub(super) fn valid(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn storage(_: rusqlite::Error) -> String {
+fn storage(error: rusqlite::Error) -> String {
+    tracing::warn!(event = "codeagent_allowlist_storage_failed", %error, "白名单存储操作失败");
     UNAVAILABLE.into()
 }
 
@@ -48,8 +49,12 @@ fn local() -> Result<Connection> {
 
 fn local_with(center: bool, root: impl FnOnce() -> Result<PathBuf>) -> Result<Connection> {
     check_center(center)?;
+    open_ledger(&root()?)
+}
+
+pub(super) fn open_ledger(root: &Path) -> Result<Connection> {
     // 不调用 Ledger::open，避免 GUI 把服务正在执行的请求标记为已结束。
-    let db = Connection::open(root()?.join("sharing-usage.sqlite3")).map_err(storage)?;
+    let db = Connection::open(root.join("sharing-usage.sqlite3")).map_err(storage)?;
     db.busy_timeout(Duration::from_secs(2)).map_err(storage)?;
     db.execute_batch(include_str!("allowlist.sql"))
         .map_err(storage)?;
@@ -72,6 +77,22 @@ pub(super) fn list(db: &Connection) -> Result<Vec<String>> {
         .map_err(storage)?;
     let rows = s.query_map([], |r| r.get(0)).map_err(storage)?;
     rows.collect::<rusqlite::Result<_>>().map_err(storage)
+}
+
+/// 仅供中心本机的报表展示，远程白名单和节点消息仍只包含原账号。
+pub fn local_names() -> Result<BTreeMap<String, String>> {
+    let db = local()?;
+    let mut statement = db.prepare(
+        "SELECT lower(a.account), n.name FROM allowed_accounts a
+         JOIN allowed_account_names n ON n.account = a.account",
+    ).map_err(storage)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(storage)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(storage)
+}
+
+pub fn person_label(account: &str, name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    (!name.is_empty()).then(|| format!("{name}（{account}）"))
 }
 
 pub fn load() -> Result<Vec<String>> {
@@ -127,9 +148,34 @@ fn remove_from(db: &Connection, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    account: String,
+    name: Option<String>,
+}
+
+fn entries(db: &Connection) -> Result<Vec<Entry>> {
+    let mut query = db
+        .prepare(
+            "SELECT a.account, n.name FROM allowed_accounts a
+             LEFT JOIN allowed_account_names n ON n.account = a.account
+             ORDER BY a.account",
+        )
+        .map_err(storage)?;
+    let rows = query
+        .query_map([], |r| {
+            Ok(Entry {
+                account: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })
+        .map_err(storage)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(storage)
+}
+
 pub struct Preview {
-    current: Vec<String>,
-    incoming: BTreeMap<String, String>,
+    current: Vec<Entry>,
+    incoming: BTreeMap<String, Entry>,
     pub duplicates: usize,
     pub added: usize,
     pub removed: usize,
@@ -143,15 +189,25 @@ impl Preview {
         self.incoming.len()
     }
 
-    fn build(current: Vec<String>, names: Vec<String>) -> Result<Self> {
-        let mut incoming = BTreeMap::new();
+    fn build(current: Vec<Entry>, incoming_rows: Vec<Entry>) -> Result<Self> {
+        use std::collections::btree_map::Entry::{Occupied, Vacant};
+        let mut incoming = BTreeMap::<String, Entry>::new();
         let mut duplicates = 0;
-        for name in names {
-            if !valid(&name) {
+        for mut row in incoming_rows {
+            if !valid(&row.account) {
                 return Err(INVALID.into());
             }
-            if incoming.insert(name.to_ascii_lowercase(), name).is_some() {
-                duplicates += 1;
+            match incoming.entry(row.account.to_ascii_lowercase()) {
+                Vacant(slot) => {
+                    slot.insert(row);
+                }
+                Occupied(mut slot) => {
+                    duplicates += 1;
+                    if row.name.is_none() {
+                        row.name = slot.get_mut().name.take();
+                    }
+                    slot.insert(row);
+                }
             }
         }
         if incoming.is_empty() {
@@ -159,7 +215,7 @@ impl Preview {
         }
         let common = current
             .iter()
-            .filter(|s| incoming.contains_key(&s.to_ascii_lowercase()))
+            .filter(|row| incoming.contains_key(&row.account.to_ascii_lowercase()))
             .count();
         let added = incoming.len() - common;
         let removed = current.len() - common;
@@ -180,7 +236,7 @@ impl Preview {
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        if list(&tx)? != self.current {
+        if entries(&tx)? != self.current {
             return Err("白名单已变更，请重新导入并核对预览。".into());
         }
         if replace {
@@ -191,8 +247,17 @@ impl Preview {
             let mut insert = tx
                 .prepare("INSERT INTO allowed_accounts(account) VALUES (?1) ON CONFLICT DO NOTHING")
                 .map_err(storage)?;
-            for name in self.incoming.values() {
-                insert.execute([name]).map_err(storage)?;
+            let mut save_name = tx
+                .prepare(
+                    "INSERT INTO allowed_account_names(account, name) VALUES (?1, ?2)
+                     ON CONFLICT(account) DO UPDATE SET name = excluded.name",
+                )
+                .map_err(storage)?;
+            for row in self.incoming.values() {
+                insert.execute([&row.account]).map_err(storage)?;
+                if let Some(name) = &row.name {
+                    save_name.execute([&row.account, name]).map_err(storage)?;
+                }
             }
         }
         tx.commit().map_err(storage)
@@ -209,6 +274,6 @@ fn preview_from(
     local: impl FnOnce() -> Result<Connection>,
 ) -> Result<Preview> {
     require_center()?;
-    let names = xlsx::read(path)?;
-    Preview::build(list(&local()?)?, names)
+    let rows = xlsx::read(path)?;
+    Preview::build(entries(&local()?)?, rows)
 }

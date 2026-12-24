@@ -14,8 +14,9 @@ export component StateLabel inherits Rectangle {
     }
 }
 
-// CodeAgent 七个页签共享已保存的配置及后台快照，不在页面切换时重建请求。
+// CodeAgent 页签共用已保存的配置和后台快照。
 export struct SharingUsageRow { name: string, id: string, login: string, input: string, output: string, total: string }
+export struct SoftwareActivityRow { person: string, product: string, days: string }
 export struct SharingNodeRow {
     id: string, ip: string, login: string, state: string, load: string, heartbeat: string, detail: string,
     success: string, first: string, speed: string, ratio: float, ready: bool,
@@ -140,6 +141,10 @@ export global CodeAgentSharing {
     callback view-usage(bool);
     callback select-range(int);
     callback page-usage(int);
+
+    in-out property <[SoftwareActivityRow]> software-activity;
+    in-out property <string> software-activity-notice;
+    in-out property <bool> software-activity-failed;
 
     in-out property <bool> credential-checked;
     in-out property <string> maintenance-start-error;

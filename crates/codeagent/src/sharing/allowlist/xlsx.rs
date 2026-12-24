@@ -1,5 +1,5 @@
 //! 只在本机内存读取工作簿的 XML 部件，不展开到磁盘、不执行公式或外部链接。
-use super::Result;
+use super::{Entry, Result};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::{borrow::Cow, fs::File, io::Read, path::Path};
 use zip::ZipArchive;
@@ -92,14 +92,15 @@ fn column(cell: Node<'_, '_>, previous: usize) -> Result<usize> {
     Ok(index)
 }
 
-fn sheet(xml: &str, strings: &[String]) -> Result<Option<Vec<String>>> {
+fn sheet(xml: &str, strings: &[String]) -> Result<Option<Vec<Entry>>> {
     let doc = parse(xml)?;
     let data = doc
         .descendants()
         .find(|n| n.has_tag_name("sheetData"))
         .ok_or(BAD)?;
     let mut key = None;
-    let mut names = Vec::new();
+    let mut name_column = None;
+    let mut entries = Vec::new();
     for (i, row) in data
         .children()
         .filter(|n| n.has_tag_name("row"))
@@ -107,43 +108,63 @@ fn sheet(xml: &str, strings: &[String]) -> Result<Option<Vec<String>>> {
     {
         let account_column = key;
         let mut previous = 0;
-        let mut found = false;
+        let mut account = None;
+        let mut name = None;
+        let mut name_header = None;
+        let mut duplicate_name_column = false;
         for c in row.children().filter(|n| n.has_tag_name("c")) {
             previous = column(c, previous)?;
-            if account_column.is_some_and(|index| previous != index) {
-                continue;
-            }
-            let value = text(c, strings)?;
-            let name = value.as_deref().map(str::trim);
             if account_column.is_none() {
-                if name == Some("账号") && key.replace(previous).is_some() {
-                    return Err(AMBIGUOUS.into());
+                match text(c, strings)?.as_deref().map(str::trim) {
+                    Some("账号") if key.replace(previous).is_some() => {
+                        return Err(AMBIGUOUS.into());
+                    }
+                    Some("姓名") => duplicate_name_column |= name_header.replace(previous).is_some(),
+                    _ => {}
                 }
                 continue;
             }
-            let Some(name) = name.filter(|name| !found && (name.is_empty() || super::valid(name)))
-            else {
-                return Err(format!(
-                    "第 {} 行账号无效，请使用纯文本账号。",
-                    row.attribute("r")
-                        .and_then(|r| r.parse().ok())
-                        .unwrap_or(i + 1)
-                ));
-            };
-            found = true;
-            if !name.is_empty() {
-                names.push(name.to_owned());
+            if account_column == Some(previous) {
+                let value = text(c, strings)?;
+                let value = value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| account.is_none() && (s.is_empty() || super::valid(s)))
+                    .ok_or_else(|| {
+                        format!(
+                            "第 {} 行账号无效，请使用纯文本账号。",
+                            row.attribute("r")
+                                .and_then(|r| r.parse().ok())
+                                .unwrap_or(i + 1)
+                        )
+                    })?;
+                account = Some(value.to_owned());
+            } else if name_column == Some(previous) {
+                name = text(c, strings)?
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
             }
         }
+        if account_column.is_none() && key.is_some() {
+            if duplicate_name_column {
+                return Err("找到多个「姓名」列，请仅保留一个姓名列。".into());
+            }
+            name_column = name_header;
+        }
+        if let Some(account) = account.filter(|s| !s.is_empty()) {
+            entries.push(Entry { account, name });
+        }
     }
-    Ok(key.map(|_| names))
+    Ok(key.map(|_| entries))
 }
 
-pub(super) fn read(path: &Path) -> Result<Vec<String>> {
+pub(super) fn read(path: &Path) -> Result<Vec<Entry>> {
     read_with_limits(path, 32 * 1024 * 1024, 64 * 1024 * 1024)
 }
 
-fn read_with_limits(path: &Path, file_limit: u64, xml_limit: u64) -> Result<Vec<String>> {
+fn read_with_limits(path: &Path, file_limit: u64, xml_limit: u64) -> Result<Vec<Entry>> {
     if !path
         .extension()
         .is_some_and(|s| s.eq_ignore_ascii_case("xlsx"))

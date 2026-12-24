@@ -1,4 +1,4 @@
-use super::{model_of, sharing, ModelRc, SharedString, SharingUi, SharingView, PAGE_SIZE};
+use super::{model_of, sharing, AccountNames, ModelRc, SharedString, SharingUi, SharingView, PAGE_SIZE};
 use jchtools_ui::{SharingNodeRow, SharingUsageRow};
 
 pub(super) fn number(mut n: u64) -> String {
@@ -76,6 +76,16 @@ fn usage_detail(range: &sharing::RangeData, contribution: bool, page: usize) -> 
     }
 }
 
+fn label_account(value: &mut SharedString, names: &AccountNames) {
+    if names.is_empty() {
+        return;
+    }
+    let name = names.get(&value.to_ascii_lowercase());
+    if let Some(label) = sharing::allowlist::person_label(value.as_str(), name.map(String::as_str)) {
+        *value = label.into();
+    }
+}
+
 impl SharingUi {
     pub(super) fn present_usage(&mut self, view: &impl SharingView) {
         let Some(snapshot) = &self.usage else {
@@ -93,7 +103,11 @@ impl SharingUi {
             return;
         };
         let range = &snapshot.ranges[range_slot(view.get_range())];
-        let usage = usage_detail(range, view.get_contribution(), self.page);
+        let contribution = view.get_contribution();
+        let mut usage = usage_detail(range, contribution, self.page);
+        for row in &mut usage.rows {
+            label_account(if contribution { &mut row.login } else { &mut row.name }, &self.names);
+        }
         self.page = usage.page;
         view.set_usage_rows(model_of(usage.rows));
         view.set_usage_prev(usage.page > 0);
@@ -204,7 +218,7 @@ fn node_row(row: &sharing::NodeRow, index: usize) -> SharingNodeRow {
     }
 }
 
-pub(super) fn present_nodes(view: &impl SharingView, rows: &[sharing::NodeRow], summary: &str) {
+pub(super) fn present_nodes(view: &impl SharingView, rows: &[sharing::NodeRow], summary: &str, names: &AccountNames) {
     view.set_summary(summary.into());
     if rows.is_empty() && summary.is_empty() {
         view.set_online("".into());
@@ -221,7 +235,11 @@ pub(super) fn present_nodes(view: &impl SharingView, rows: &[sharing::NodeRow], 
     view.set_slots(number(totals.slots).into());
     let index = range_slot(view.get_node_range());
     view.set_nodes(model_of(
-        rows.iter().map(|row| node_row(row, index)).collect(),
+        rows.iter().map(|row| {
+            let mut item = node_row(row, index);
+            label_account(&mut item.login, names);
+            item
+        }).collect(),
     ));
 }
 
@@ -319,7 +337,7 @@ mod tests {
         })
         .collect();
         view.set_node_range(2);
-        present_nodes(&view, &nodes, "中心快照");
+        present_nodes(&view, &nodes, "中心快照", &AccountNames::new());
         let rows: Vec<_> = view.nodes.borrow().iter().collect();
         assert_eq!(
             rows.iter().map(|r| r.state.to_string()).collect::<Vec<_>>(),
@@ -331,9 +349,9 @@ mod tests {
         assert!((rows[2].ratio - 1.0).abs() < f32::EPSILON);
         assert!(rows[3].ratio.abs() < f32::EPSILON);
         assert_eq!(rows[3].detail.as_str(), "最近失败：— · 冷却剩余 3 秒");
-        present_nodes(&view, &[], "中心快照");
+        present_nodes(&view, &[], "中心快照", &AccountNames::new());
         assert_eq!(view.online.borrow().as_str(), "0");
-        present_nodes(&view, &[], "");
+        present_nodes(&view, &[], "", &AccountNames::new());
         assert!(view.online.borrow().is_empty());
         assert!(view.available.borrow().is_empty());
         assert_eq!(view.nodes.borrow().row_count(), 0);

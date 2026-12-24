@@ -1,6 +1,7 @@
 //! CS-03/07/11：每条 HTTP 连接只受理一个请求；节点升级独占连接。
 use super::{
-    day, gateway, node, settings, transport, wire, Catalog, Config, Fault, Runtime, Snapshot, Uuid,
+    day, gateway, node, settings, software_usage, transport, wire, Catalog, Config, Fault,
+    Runtime, Snapshot, Uuid,
 };
 use crate::service_exit::Task;
 use serde_json::{json, Value};
@@ -226,8 +227,8 @@ fn serve_request<S: ConnStream>(
     }
     tracing::info!(event = "sharing_http_request_received", %ip,
         method = match req.method { Some("GET") => "GET", Some("POST") => "POST", _ => "other" },
-        path = match req.path { Some("/internal/nodes") => "/internal/nodes", Some("/internal/allowlist") => "/internal/allowlist", Some("/internal/monitor") => "/internal/monitor", Some("/internal/usage") => "/internal/usage", Some("/internal/health") => "/internal/health", Some("/v1/models") => "/v1/models", Some("/v1/chat/completions") => "/v1/chat/completions", _ => "other" }, "收到共享服务请求");
-    let cfg = rt.catalog();
+        path = match req.path { Some("/internal/nodes") => "/internal/nodes", Some("/internal/allowlist") => "/internal/allowlist", Some("/internal/monitor") => "/internal/monitor", Some("/internal/usage") => "/internal/usage", Some("/internal/health") => "/internal/health", Some("/v1/models") => "/v1/models", Some("/v1/chat/completions") => "/v1/chat/completions", Some(software_usage::PATH) => software_usage::PATH, _ => "other" }, "收到共享服务请求");
+    let is_software_usage = req.path == Some(software_usage::PATH);
     if stop.load(Ordering::Acquire) {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
     }
@@ -259,6 +260,7 @@ fn serve_request<S: ConnStream>(
             }
         }
         (Some("GET"), Some("/internal/health")) => {
+            let cfg = rt.catalog();
             let models: serde_json::Map<_, _> = cfg
                 .models
                 .iter()
@@ -271,45 +273,50 @@ fn serve_request<S: ConnStream>(
                 &json!({"status":"ok","models":models,"catalog":cfg.as_ref()}),
             );
         }
-        (Some("GET"), Some("/v1/models")) | (Some("POST"), Some("/v1/chat/completions")) => {}
+        (Some("GET"), Some("/v1/models"))
+        | (Some("POST"), Some("/v1/chat/completions" | software_usage::PATH)) => {}
         _ => {
             return finish_rejection(&mut stream, |s| {
                 error(s, 404, "接口不存在", "not_found", None)
             })
         }
     }
-    let Some(employee) = employee(req.headers) else {
-        return finish_rejection(&mut stream, |s| {
-            error(
-                s,
-                401,
-                "API Key 请填写本人公司账号（字母、数字、下划线）",
-                "invalid_api_key",
-                None,
-            )
-        });
-    };
-    let employee = match rt.ledger.allowed_account(employee) {
-        Ok(Some(account)) => account,
-        Ok(None) => {
+    let employee = if is_software_usage {
+        None
+    } else {
+        let Some(employee) = employee(req.headers) else {
             return finish_rejection(&mut stream, |s| {
                 error(
                     s,
-                    403,
-                    "账号不在白名单中，请联系中心节点管理员",
-                    "account_not_allowed",
+                    401,
+                    "API Key 请填写本人公司账号（字母、数字、下划线）",
+                    "invalid_api_key",
                     None,
                 )
-            })
-        }
-        Err(_) => {
-            return finish_rejection(&mut stream, |s| {
-                error(s, 503, "白名单不可用", "allowlist_unavailable", None)
-            })
+            });
+        };
+        match rt.ledger.allowed_account(employee) {
+            Ok(Some(account)) => Some(account),
+            Ok(None) => {
+                return finish_rejection(&mut stream, |s| {
+                    error(
+                        s,
+                        403,
+                        "账号不在白名单中，请联系中心节点管理员",
+                        "account_not_allowed",
+                        None,
+                    )
+                })
+            }
+            Err(_) => {
+                return finish_rejection(&mut stream, |s| {
+                    error(s, 503, "白名单不可用", "allowlist_unavailable", None)
+                })
+            }
         }
     };
     if req.method == Some("GET") {
-        let data: Vec<_> = cfg
+        let data: Vec<_> = rt.catalog()
             .models
             .iter()
             .map(|id| json!({"id":id,"object":"model","owned_by":"codeagent","created":0}))
@@ -333,8 +340,13 @@ fn serve_request<S: ConnStream>(
     if bytes.len() - end > size {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
     }
-    let Some(_work) = rt.node.intake.start(Task::Center) else {
-        return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
+    let _work = if is_software_usage {
+        None
+    } else {
+        let Some(work) = rt.node.intake.start(Task::Center) else {
+            return finish_rejection(&mut stream, |s| failure(s, Fault::Offline));
+        };
+        Some(work)
     };
     if header(req.headers, "expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -344,6 +356,9 @@ fn serve_request<S: ConnStream>(
     let prefix = bytes.len() - end;
     body[..prefix].copy_from_slice(&bytes[end..]);
     read_body(&mut stream, &mut body[prefix..], deadline, &stop)?;
+    let Some(employee) = employee else {
+        return receive_software_usage(&mut stream, &rt, &body);
+    };
     let Ok(mut body) = serde_json::from_slice::<Value>(&body) else {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
     };
@@ -351,6 +366,28 @@ fn serve_request<S: ConnStream>(
         return finish_rejection(&mut stream, |s| failure(s, fault));
     }
     chat(&mut stream, &rt, &stop, &employee, &body, deadline)
+}
+
+fn receive_software_usage<S: ConnStream>(
+    stream: &mut S,
+    rt: &Runtime,
+    body: &[u8],
+) -> io::Result<()> {
+    let received = chrono::Local::now();
+    let Some(report) = software_usage::Submission::parse(body) else {
+        tracing::warn!(event = "software_usage_invalid", stage = "payload", "软件使用上报字段无效，未写入");
+        return finish_rejection(stream, |s| failure(s, Fault::Invalid));
+    };
+    tracing::info!(event = "software_usage_received", account = %report.account, product = %report.product, version = %report.version, "收到软件使用上报");
+    if let Err(reason) = rt.ledger.record_software_usage(&report, &received) {
+        tracing::warn!(event = "software_usage_store_failed", %reason, "软件使用上报未写入");
+        return finish_rejection(stream, |s| {
+            error(s, 503, "软件使用统计存储不可用", "software_usage_unavailable", None)
+        });
+    }
+    stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+    tracing::info!(event = "sharing_http_response", status = 204, bytes = 0, "软件使用日已保存，确认响应已写入");
+    Ok(())
 }
 
 fn finish_rejection<S: ConnStream>(
@@ -544,6 +581,58 @@ fn respond<S: ConnStream>(
         }
     }
     result
+}
+
+pub(super) fn post_software_usage(report: &software_usage::Submission<'_>) -> io::Result<u16> {
+    let (_, port) = settings::target();
+    let timeout = Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
+    let stream = TcpStream::connect_timeout(&SocketAddr::from((settings::CENTER_IP, port)), timeout)
+        .inspect_err(|error| usage_transport_failed("connect", error))?;
+    post_usage_stream(stream, report, deadline)
+}
+
+fn post_usage_stream<S: ConnStream>(
+    mut stream: S,
+    report: &software_usage::Submission<'_>,
+    deadline: Instant,
+) -> io::Result<u16> {
+    let (host, port) = settings::target();
+    let body = serde_json::to_vec(report)?;
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        software_usage::PATH, body.len()
+    );
+    let sent = (|| -> io::Result<()> {
+        for mut remaining in [head.as_bytes(), &body] {
+            while !remaining.is_empty() {
+                let left = deadline.checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or(io::ErrorKind::TimedOut)?;
+                stream.set_write_timeout(Some(left))?;
+                let written = stream.write(remaining)?;
+                if written == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                remaining = &remaining[written..];
+            }
+        }
+        Ok(())
+    })();
+    sent.inspect_err(|error| usage_transport_failed("write_request", error))?;
+    let (bytes, end) = read_head(&mut stream, deadline)
+        .inspect_err(|error| usage_transport_failed("read_response", error))?;
+    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut response = httparse::Response::new(&mut headers);
+    let complete = matches!(response.parse(&bytes[..end]), Ok(httparse::Status::Complete(_)));
+    response.code
+        .filter(|_| complete)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        .inspect_err(|error| usage_transport_failed("parse_response", error))
+}
+
+fn usage_transport_failed(stage: &str, error: &io::Error) {
+    tracing::warn!(event = "software_usage_transport_failed", stage, error_type = ?error.kind(), error_code = ?error.raw_os_error(), "软件使用上报传输失败");
 }
 
 pub(super) fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {

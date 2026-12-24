@@ -4,7 +4,7 @@ import { Divider, Tone, PanelStyle, Panel, BodyInput, TextRole, Label, Muted, Pa
 import { CodeAgentSharing as Sharing, StateLabel } from "./codeagent-sharing.slint";
 import { ModelTestPanel } from "./codeagent-model-test.slint";
 import { AllowlistPanel } from "./codeagent-allowlist.slint";
-import { NodesPanel, UsagePanel } from "./codeagent-reports.slint";
+import { NodesPanel, UsagePanel, SoftwareActivityPanel } from "./codeagent-reports.slint";
 import { SettingsPanel } from "./codeagent-settings.slint";
 
 component AccessRow inherits HorizontalLayout {
@@ -202,7 +202,8 @@ export component CodeAgentPage inherits Rectangle {
     in property <bool> compact;
     property <length> gutter: root.compact ? Design.space-lg : Design.space-lg + Design.space-sm;
     property <length> content-padding: root.compact ? Design.space-md : Design.space-lg;
-    property <[string]> tab-titles: ["模型共享", "节点监控", "用量统计", "白名单", "凭据维护", "高级设置", "模型测试"];
+    property <[string]> tab-titles: ["模型共享", "节点监控", "用量统计", "白名单", "凭据维护", "高级设置", "模型测试", "软件活跃"];
+    property <[int]> tab-order: Sharing.is-center ? [0, 6, 1, 2, 7, 3, 4, 5] : [0, 6, 1, 2, 3, 4, 5];
     VerticalLayout {
         Panel {
             height: root.compact ? 104px : 114px; appearance: PanelStyle.workspace;
@@ -217,7 +218,7 @@ export component CodeAgentPage inherits Rectangle {
                 }
                 HorizontalLayout { padding-left: root.gutter - Design.space-md; padding-right: root.gutter;
                     // 保持现有页签编号，显示顺序与查询路由分离。
-                    for index in [0, 6, 1, 2, 3, 4, 5]: Tab {
+                    for index in root.tab-order: Tab {
                         text: root.tab-titles[index]; width: 84px; height: 36px; active: Sharing.tab == index; accent: true;
                         enabled: root.confirm-kind == 0;
                         clicked => { body.content-y = 0px; Sharing.tab = index; }
@@ -239,6 +240,7 @@ export component CodeAgentPage inherits Rectangle {
                 }
                 if Sharing.tab == 1: NodesPanel { confirm-kind: root.confirm-kind; compact: root.compact; }
                 if Sharing.tab == 2: UsagePanel { confirm-kind: root.confirm-kind; compact: root.compact; }
+                if Sharing.is-center && Sharing.tab == 7: SoftwareActivityPanel { compact: root.compact; }
                 if Sharing.tab == 3: AllowlistPanel {
                     confirm-kind: root.confirm-kind; compact: root.compact;
                     min-height: max(360px, body.visible-height - 2 * root.content-padding);

@@ -1,6 +1,13 @@
 use super::*;
 use std::io::Write;
 
+fn entry(account: &str, name: Option<&str>) -> Entry {
+    Entry {
+        account: account.into(),
+        name: name.map(str::to_owned),
+    }
+}
+
 #[test]
 fn sharing_settings_and_ledger_select_one_complete_generation() {
     use jchtools_foundation::app_paths::{group_dir, read_group_dir, Group};
@@ -32,17 +39,17 @@ fn account_import_is_atomic_case_insensitive_and_persistent() {
     db.execute_batch(include_str!("../allowlist.sql")).unwrap();
     assert_eq!(lookup(&db, "demo_a").unwrap(), None);
     assert!(Preview::build(vec![], vec![]).is_err());
-    assert!(Preview::build(vec![], vec!["bad name".into()]).is_err());
+    assert!(Preview::build(vec![], vec![entry("bad name", None)]).is_err());
     let initial = Preview::build(
         vec![],
-        vec!["Demo_A".into(), "demo_a".into(), "0001".into()],
+        vec![entry("Demo_A", None), entry("demo_a", None), entry("0001", None)],
     )
     .unwrap();
     assert_eq!((initial.duplicates, initial.added), (1, 2));
     initial.write(&mut db, false).unwrap();
     assert_eq!(lookup(&db, "DEMO_A").unwrap().as_deref(), Some("demo_a"));
     let preview = |db: &Connection| {
-        Preview::build(list(db).unwrap(), vec!["DEMO_A".into(), "sample_b".into()]).unwrap()
+        Preview::build(entries(db).unwrap(), vec![entry("DEMO_A", None), entry("sample_b", None)]).unwrap()
     };
     let stale = preview(&db);
     assert_eq!((stale.added, stale.removed), (1, 1));
@@ -62,9 +69,49 @@ fn account_import_is_atomic_case_insensitive_and_persistent() {
     );
 }
 
+#[test]
+fn names_are_atomic_and_follow_current_allowlist_membership() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE allowed_accounts(account TEXT PRIMARY KEY COLLATE NOCASE) STRICT;").unwrap();
+    add_to(&db, "Demo_001").unwrap();
+    db.execute_batch(include_str!("../allowlist.sql")).unwrap();
+    assert_eq!(entries(&db).unwrap(), [entry("Demo_001", None)]);
+
+    let preview = |db: &Connection, name| {
+        Preview::build(entries(db).unwrap(), vec![entry("demo_001", name)]).unwrap()
+    };
+    let stale = preview(&db, None);
+    Preview::build(
+        entries(&db).unwrap(),
+        vec![entry("DEMO_001", Some("样例甲")), entry("demo_001", None)],
+    ).unwrap().write(&mut db, false).unwrap();
+    assert_eq!(lookup(&db, "demo_001").unwrap().as_deref(), Some("Demo_001"));
+    assert_eq!(list(&db).unwrap(), ["Demo_001"]);
+    assert_eq!(entries(&db).unwrap(), [entry("Demo_001", Some("样例甲"))]);
+    assert!(stale.write(&mut db, true).is_err());
+
+    drop(preview(&db, Some("取消用的姓名")));
+    preview(&db, None).write(&mut db, false).unwrap();
+    assert_eq!(entries(&db).unwrap(), [entry("Demo_001", Some("样例甲"))]);
+
+    db.execute_batch(
+        "CREATE TRIGGER abort_names BEFORE INSERT ON allowed_account_names
+         BEGIN SELECT RAISE(ABORT,'test'); END;",
+    ).unwrap();
+    assert!(preview(&db, Some("未保存")).write(&mut db, true).is_err());
+    assert_eq!(entries(&db).unwrap(), [entry("Demo_001", Some("样例甲"))]);
+    db.execute_batch("DROP TRIGGER abort_names;").unwrap();
+    preview(&db, None).write(&mut db, true).unwrap();
+    assert_eq!(entries(&db).unwrap(), [entry("demo_001", None)]);
+    preview(&db, Some("样例乙")).write(&mut db, false).unwrap();
+    remove_from(&db, "DEMO_001").unwrap();
+    add_to(&db, "DEMO_001").unwrap();
+    assert_eq!(entries(&db).unwrap(), [entry("DEMO_001", None)]);
+}
+
 // CS-19：虚构工作簿，账号列不固定，混合富文本、共享字符串、空行及普通字符串。
 #[test]
-fn imports_only_account_column_from_workbook() {
+fn imports_account_and_optional_name_from_workbook() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("sample.xlsx");
     let write = |header: &str, rows: &str| {
@@ -84,8 +131,8 @@ fn imports_only_account_column_from_workbook() {
         zip.finish().unwrap();
     };
     let rows = r#"
-        <row><c r="A1" t="inlineStr"><is><t>工号</t></is></c><c r="AA1" t="s"><v>0</v></c></row>
-        <row><c r="A2"><v>111111</v></c><c r="AA2" t="s"><v>1</v></c></row>
+        <row><c r="A1" t="inlineStr"><is><t>工号</t></is></c><c r="B1" t="str"><v>姓名</v></c><c r="AA1" t="s"><v>0</v></c></row>
+        <row><c r="A2"><v>111111</v></c><c r="B2" t="str"><v> 样例甲 </v></c><c r="AA2" t="s"><v>1</v></c></row>
         <row/><row><c r="AA4" t="inlineStr"><is><t> Demo2 </t></is></c></row>
         <row><c r="AA5" t="str"><v xml:space="preserve">   </v></c></row>
         <row><c r="AA6" s="1"/></row>
@@ -98,6 +145,11 @@ fn imports_only_account_column_from_workbook() {
     assert_eq!((preview.current_count(), preview.unique_count(), preview.added, preview.removed), (1, 3, 3, 1));
     preview.write(&mut db, true).unwrap();
     assert_eq!(list(&db).unwrap(), ["000123", "Demo2", "demo_007"]);
+    assert_eq!(entries(&db).unwrap(), [
+        entry("000123", None),
+        entry("Demo2", None),
+        entry("demo_007", Some("样例甲")),
+    ]);
     write("其他", rows);
     assert!(xlsx::read(&path).is_err());
     for cell in [
@@ -120,12 +172,12 @@ fn imports_only_account_column_from_workbook() {
         <row><c r="AB3"/><c t="n"><v>333333</v></c></row>
         <row><c t="str"><v>非账号</v></c><c r="AA4" t="inlineStr"><is><t>000123</t></is></c></row>"#,
     );
-    assert_eq!(xlsx::read(&path).unwrap(), ["demo_007", "000123"]);
+    assert_eq!(xlsx::read(&path).unwrap(), [entry("demo_007", None), entry("000123", None)]);
     write(
         "账号",
         r#"<row><c t="s"><v>0</v></c></row><row><c t="s"><v>1</v></c></row>"#,
     );
-    assert_eq!(xlsx::read(&path).unwrap(), ["demo_007"]);
+    assert_eq!(xlsx::read(&path).unwrap(), [entry("demo_007", None)]);
     for (cell, error) in [
         (r#"<c r="XFE2" t="str"><v>demo</v></c>"#, "无法解析工作簿"),
         (r#"<c r="2" t="str"><v>demo</v></c>"#, "无法解析工作簿"),
@@ -139,6 +191,11 @@ fn imports_only_account_column_from_workbook() {
         r#"<row><c t="s"><v>0</v></c><c t="str"><v>账号</v></c></row>"#,
     );
     assert!(xlsx::read(&path).unwrap_err().contains("多个「账号」列"));
+    write(
+        "账号",
+        r#"<row><c t="s"><v>0</v></c><c t="str"><v>姓名</v></c><c t="str"><v>姓名</v></c></row>"#,
+    );
+    assert!(xlsx::read(&path).unwrap_err().contains("多个「姓名」列"));
     std::fs::write(&path, "invalid").unwrap();
     assert!(xlsx::read(&path).unwrap_err().contains("无法解析工作簿"));
 }

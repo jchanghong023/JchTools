@@ -9,6 +9,8 @@ mod node;
 mod scheduler;
 mod service;
 mod settings;
+mod software_usage;
+pub use software_usage::{report_software_usage, software_usage_report, SoftwareUsageRow};
 #[cfg(test)]
 mod test_stream;
 #[cfg(test)]
