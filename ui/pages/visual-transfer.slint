@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Design } from "../theme.slint";
-import { AppButton, Label, Muted, ProgressBar, Surface, TextRole } from "../widgets.slint";
+import { AppButton, Label, Muted, Panel, PanelStyle, ProgressBar, Surface, TextRole, Tone, WarningIcon } from "../widgets.slint";
 
 export component VisualTransferPage inherits Rectangle {
     in property <int> confirm-kind;
@@ -26,6 +26,29 @@ export component VisualTransferPage inherits Rectangle {
             width: content-scroll.visible-width;
             alignment: start;
             spacing: Design.space-md;
+
+            Panel {
+                appearance: PanelStyle.warning;
+                border-radius: Design.control-radius;
+
+                HorizontalLayout {
+                    padding: Design.space-sm;
+                    padding-left: Design.space-lg;
+                    padding-right: Design.space-lg;
+                    spacing: Design.space-sm;
+                    cross-axis-alignment: center;
+
+                    WarningIcon { }
+                    Label {
+                        text: "严禁将文件外发至互联网。仅在明确获准的场景下使用视觉传输。";
+                        emphasized: true;
+                        tone: Tone.warning;
+                        min-width: 0px;
+                        wrap: char-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
 
             HorizontalLayout {
                 spacing: Design.space-sm;

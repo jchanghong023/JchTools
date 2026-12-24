@@ -159,17 +159,18 @@ Git 工具及跨机剪贴板优先保留 Git 和环境的显式配置，缺省�
 
 真实发布或隔离联调须单独授权。由一名发布者串行操作同一渠道；当前结果未决时不并行推进下一版。CNB 正式发布由 Windows 发布机独立完成，不等待 GitHub、`gh`、GitHub 同版安装包或两端一致。应用更新以 CNB 正式索引为准，从不切换到 GitHub。
 
-在已登录 CNB 的 Windows 发布机上执行 `python scripts/publish-cnb.py --release`。需先通过 `cnb login` 或 `CNB_TOKEN` 授权，凭证不写入脚本、命令行或日志。脚本先取得本机发布锁，核对匿名索引前序和目标版本坐标，再用 WSL 编译 CentOS 7.9 x86_64 的 `jchsend`，并在线确认当时最新的正式 Xberg、构建一次 Windows Release 安装包。发布机默认 WSL 发行版须能运行 `tools/jchsend/build.sh`，具备 C 编译器、链接器、`readelf` 和 X11 构建所需的库。Xberg、7-Zip 等构建依赖仍按原批准的 GitHub 来源获取和校验，不需要 `gh`，也不表示要发布 GitHub 产品。拒绝预发布号、已占用版本和版本回退；任何构建失败都不会上传旧包。
+在已登录 CNB 的 Windows 发布机上执行 `python scripts/publish-cnb.py --release`，默认只构建并发布 Windows 安装包，不启动 WSL。需先通过 `cnb login` 或 `CNB_TOKEN` 授权，凭证不写入脚本、命令行或日志。脚本先取得本机发布锁，核对匿名索引前序和所选产物的目标版本坐标，再在线确认当时最新的正式 Xberg、构建一次 Windows Release 安装包。只有这次新正式发布明确加 `--include-linux` 时，才用 WSL 编译并发布同版的 CentOS 7.9 x86_64 `jchsend`；此时默认 WSL 发行版须能运行 `tools/jchsend/build.sh`，具备 C 编译器、链接器、`readelf` 和 X11 构建所需的库。Xberg、7-Zip 等构建依赖仍按原批准的 GitHub 来源获取和校验，不需要 `gh`，也不表示要发布 GitHub 产品。拒绝预发布号、已占用版本和版本回退；任何构建失败都不会上传旧包。
 
-本次中文名 EXE、`jchsend` 和 `release-record.json` 保存在独占的 `.tmp/cnb-delivery-<uuid>/original/`，同级有 `delivery.jsonl`，脚本打印准确路径。记录绑定源码提交、完整版本和两份原件的长度及 SHA-256。需要恢复时保留整组原件与记录，先匿名回读远端，再显式续办或修复；不要重编同版，遇到内容冲突或新版本已推进时停止。含空格路径请加引号。
+本次中文名 EXE 和 `release-record.json` 保存在独占的 `.tmp/cnb-delivery-<uuid>/original/`，加 `--include-linux` 时同目录另有 `jchsend`。同级有 `delivery.jsonl`，脚本打印准确路径。记录绑定源码提交、完整版本和本次原件的长度及 SHA-256。需要恢复时保留整组原件与记录，先匿名回读远端，再显式续办或修复；不要重编同版，遇到内容冲突或新版本已推进时停止。含空格路径请加引号。
 
 | CNB 操作 | 命令 |
 |---|---|
-| 新正式发布（需另获授权） | `python scripts/publish-cnb.py --release` |
+| 新正式发布，仅 Windows（需另获授权） | `python scripts/publish-cnb.py --release` |
+| 新正式发布，同时编译并发布 Linux 发送端（需另获授权） | `python scripts/publish-cnb.py --release --include-linux` |
 | 用本次原件续办缺失阶段 | `python scripts/publish-cnb.py --release --record <记录> --installer <原件> --resume` |
 | POM 和记录中的原件已齐，仅修复正式索引 | `python scripts/publish-cnb.py --release --record <记录> --repair-index <原件>` |
 
-续办和修复不构建。正式存储根为 `https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools`，安装包相对路径为 `installer/<完整版本>/installer-<完整版本>.exe`，发送端为 `jchsend-centos7-x86_64/<完整版本>/jchsend-centos7-x86_64-<完整版本>.bin`。发布不回下载 EXE，但会匿名回读发送端校验长度和 SHA-256；两份确认后才更新 `stable-index`。发送端下载后可改名为 `jchsend` 并用 `chmod +x jchsend` 授权执行；需要可用的 X11 会话与系统 X11 客户端库，不需要 GTK 或 OpenGL。仅修复索引不重传原件。Windows 客户端实际下载后仍会校验完整内容。
+续办和修复按原记录确认是否包含 Linux 发送端，不重编，也不接受 `--include-linux`。正式存储根为 `https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools`，安装包相对路径为 `installer/<完整版本>/installer-<完整版本>.exe`，发送端为 `jchsend-centos7-x86_64/<完整版本>/jchsend-centos7-x86_64-<完整版本>.bin`。发布不回下载 EXE；如果本轮包含发送端，则必须匿名回读并校验长度和 SHA-256。确认本轮应交付的全部原件后才更新 `stable-index`。发送端下载后可改名为 `jchsend` 并用 `chmod +x jchsend` 授权执行；需要可用的 X11 会话与系统 X11 客户端库，不需要 GTK 或 OpenGL。仅修复索引不重传原件。Windows 客户端实际下载后仍会校验完整内容。
 
 不带参数的 `python scripts/publish-cnb.py` 仍在已登录的 Windows 构建机独立构建 Debug 快照，覆盖 CNB 的 `latest` 固定地址并登记元数据，不改正式索引，也不通知客户端；这不是正式发布。
 

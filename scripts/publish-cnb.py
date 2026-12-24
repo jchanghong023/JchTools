@@ -207,21 +207,25 @@ def build_sender(work: Path, commit: str, journal: Journal) -> Digest:
 def retained_sender(record_path: Path) -> Digest | None:
     data = mapping(parse_json(record_path.read_text(encoding="utf-8-sig")))
     if "jchsend" not in data:
-        return None  # 配套交付前留存的原件仍可按原规则续办。
+        return None
     sender = mapping(data["jchsend"])
     expected = Digest.parse(sender.get("size_bytes"), sender.get("sha256"))
     require(digest(record_path.with_name(SENDER_NAME)) == expected, "jchsend 原件的长度或 SHA-256 与发布记录不符。")
     return expected
 
 
-def build_official(original: Path, version: str, before: str, journal: Journal) -> tuple[Record, Path, Digest]:
+def build_official(
+    original: Path, version: str, before: str, journal: Journal, *, include_linux: bool,
+) -> tuple[Record, Path, Digest | None]:
     work = original.parent / "scratch"
     staging = work / original.name
     commit = subprocess.check_output(
         [executable("git"), "rev-parse", "--verify", "HEAD^{commit}"],
         cwd=ROOT, env=child_environment(), encoding="ascii", timeout=30,
     ).strip()
-    sender = build_sender(work, commit, journal)
+    sender = build_sender(work, commit, journal) if include_linux else None
+    if sender is None:
+        journal.event("CentOS 7 构建", "NOT RUN", reason="未指定 --include-linux")
     invoke_package(staging, ["-CnbOfficial", "-ExpectedVersion", version, "-CnbPreviousIndex", before])
     path = staging / RECORD_NAME
     data = mapping(parse_json(path.read_text(encoding="utf-8-sig")))
@@ -231,11 +235,12 @@ def build_official(original: Path, version: str, before: str, journal: Journal) 
     installer = staging / f"{INSTALLER_PREFIX}{suffix}.exe"
     require({file.name for file in staging.iterdir()} == {RECORD_NAME, installer.name},
             "本轮 Windows 输出不是唯一 EXE 和记录。")
-    _ = (work / SENDER_NAME).rename(staging / SENDER_NAME)
-    data["jchsend"] = {"size_bytes": sender.size, "sha256": sender.sha256}
-    _ = path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if sender is not None:
+        _ = (work / SENDER_NAME).rename(staging / SENDER_NAME)
+        data["jchsend"] = {"size_bytes": sender.size, "sha256": sender.sha256}
+        _ = path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     record = load_record(path, installer, local_cnb=True)
-    # 同一次移动保留两个原件和组合记录；中断不会留下缺件的正式原件目录。
+    # 原件和记录一次移入留存目录，避免中断留下缺件的目录。
     _ = staging.rename(original)
     return record, original / installer.name, sender
 
@@ -355,11 +360,11 @@ class CnbRelease:
         if not self.matches_metadata(coordinate, source):
             self.send(coordinate, source, immutable=True)
 
-    def preflight(self, version: str) -> str:
+    def preflight(self, version: str, *, include_linux: bool) -> str:
         key = version_key(version)
         before = read_index(self.repo, self.work)
         require(before is None or key > version_key(before.version), "CNB 正式版本已登记或回退，取消构建。")
-        artifacts = (release_file(version), sender_file(version))
+        artifacts = (release_file(version), sender_file(version)) if include_linux else (release_file(version),)
         locations = tuple(path for coordinate in artifacts for path in (coordinate.rsplit(".", 1)[0] + ".pom", coordinate))
         with ThreadPoolExecutor(max_workers=len(locations)) as pool:
             for location, present in zip(locations, pool.map(self.repo.exists, locations), strict=True):
@@ -464,6 +469,7 @@ def publish_lock(group: str) -> Generator[None]:
 
 class Arguments(argparse.Namespace):
     release: bool = False
+    include_linux: bool = False
     prepare_verification: bool = False
     verify_group: str | None = None
     installer: Path | None = None
@@ -473,10 +479,11 @@ class Arguments(argparse.Namespace):
 
 
 def parse_arguments() -> Arguments:
-    parser = argparse.ArgumentParser(description="发布 CNB Windows 安装包；新的正式版同时交付 CentOS 7 发送端。", allow_abbrev=False)
+    parser = argparse.ArgumentParser(description="发布 CNB Windows 安装包；默认不编译 Linux 发送端。", allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     _ = mode.add_argument("--release", action="store_true", help="本机正式构建并发布；原件参数用于续办或仅修复索引")
     _ = mode.add_argument("--prepare-verification", action="store_true", help="仅生成隔离组使用的原件和记录")
+    _ = parser.add_argument("--include-linux", action="store_true", help="仅用于新正式发布，同时编译并发布 CentOS 7 发送端")
     _ = parser.add_argument("--verify-group", help="隔离验证组 verify<8 到 32 位小写十六进制>；不写生产组")
     installer = parser.add_mutually_exclusive_group()
     _ = installer.add_argument("--installer", type=Path, help="指定续办或隔离联调的原安装包")
@@ -490,13 +497,15 @@ def parse_arguments() -> Arguments:
         parser.error("--prepare-verification 必须指定 --verify-group")
     source = args.installer or args.repair_index
     supplied = args.record is not None or source is not None or args.resume
+    if args.include_linux and (not args.release or supplied or args.verify_group is not None):
+        parser.error("--include-linux 仅用于新的 CNB 正式发布：--release --include-linux")
     if not args.release and supplied:
         parser.error("--record、--installer、--resume 和 --repair-index 仅用于 --release")
     if args.release and (supplied or args.verify_group is not None):
         if args.record is None or source is None:
             parser.error("续办、索引修复或发布隔离原件须指定 --record，以及 --installer 或 --repair-index")
         if args.verify_group is None and args.installer is not None and not args.resume:
-            parser.error("正式续办须用 --resume；新建正式发布只用 --release")
+            parser.error("正式续办须用 --resume；新建正式发布不指定原件")
     return args
 
 
@@ -518,10 +527,12 @@ def run_release(args: Arguments, work: Path, journal: Journal) -> None:
         release = CnbRelease(repo, work / "scratch", journal)
         if record is None:
             version = app_version()
-            before = release.preflight(version)
+            before = release.preflight(version, include_linux=args.include_linux)
             reject_retained_original(work.parent, version)
-            journal.event("正式构建", "开始", version=version, record=str(record_path))
-            record, installer, sender = build_official(record_path.parent, version, before, journal)
+            journal.event("正式构建", "开始", version=version, record=str(record_path), include_linux=args.include_linux)
+            record, installer, sender = build_official(
+                record_path.parent, version, before, journal, include_linux=args.include_linux,
+            )
         if installer is None:
             message = "没有提供原安装包。"
             raise RuntimeError(message)
