@@ -819,6 +819,8 @@ pub(super) fn run_gui(
         pick_native_tool_directory,
     );
     let meeting = super::meeting::wire(&ui);
+    #[cfg(windows)]
+    let visual_transfer = super::visual_transfer::wire(&ui, Rc::clone(&state));
     wire_task_lifecycle(&ui, &state, &out);
     #[cfg(feature = "perf-tracing")]
     drop(callback_wiring);
@@ -959,6 +961,8 @@ pub(super) fn run_gui(
         || slint::run_event_loop().map_err(anyhow::Error::from),
         || {
             // CS-20：先收回测试客户端，再等待独立后台交接，避免关窗后继续消耗额度。
+            #[cfg(windows)]
+            drop(visual_transfer);
             exit_state.borrow_mut().codeagent_sharing.shutdown_trial();
             drop(meeting);
             drop(services);

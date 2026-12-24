@@ -618,10 +618,15 @@ fn handle_confirmed(
         return;
     }
     match kind {
-        3 if cancel_before_close(state, || gui_activity_in_flight(ui)) => {
-            ui.set_status("取消任务中，完成当前安全操作后关闭".into());
+        3 => {
+            if cancel_before_close(state, || gui_activity_in_flight(ui)) {
+                ui.set_status("取消任务中，完成当前安全操作后关闭".into());
+                #[cfg(windows)]
+                ui.invoke_visual_transfer_stop();
+            } else {
+                host.exit_loop();
+            }
         }
-        3 => host.exit_loop(),
         4 => host.submit_md_override(ui, state),
         2 => start_task(ui, state, host.paused(), true, |job| {
             host.submit_file_task(job)
@@ -1338,6 +1343,8 @@ mod tests {
             (PageKey::Git, Tool::Git),
             (PageKey::CrossClipboard, Tool::CrossClipboard),
             #[cfg(windows)]
+            (PageKey::VisualTransfer, Tool::VisualTransfer),
+            #[cfg(windows)]
             (PageKey::RedZoneClipboard, Tool::RedZoneClipboard),
             (PageKey::CodeAgent, Tool::CodeAgent),
             (PageKey::ScheduledTasks, Tool::ScheduledTasks),
@@ -1651,6 +1658,31 @@ mod tests {
         ui.invoke_rule_bool("不存在的规则".into(), true);
         assert!(ui.get_error_text().as_str().contains("未知设置"));
         assert!(ui.get_ready(), "失败的编辑不得把有效计划标成已过期");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_close_confirms_before_cancelling_visual_transfer() {
+        let state = Rc::new(RefCell::new(initial_state()));
+        let host = MemoryLifecycle::default();
+        let (ui, _pending) = lifecycle_model(&state, &host);
+        let cancellation = Arc::new(jchtools_visual_transfer::Cancellation::new());
+        let stop = Arc::clone(&cancellation);
+        ui.on_visual_transfer_stop(move || {
+            stop.cancel();
+        });
+        ui.set_visual_transfer_active(true);
+        assert!(matches!(
+            handle_window_close(Some(&ui), &state, false, || host.exit_loop()),
+            slint::CloseRequestResponse::KeepWindowShown
+        ));
+        assert_eq!(ui.get_confirm_kind(), 3);
+        assert!(!cancellation.is_cancelled());
+        assert!(!state.borrow().close_after);
+        ui.invoke_confirmed(3);
+        assert!(cancellation.is_cancelled());
+        assert!(state.borrow().close_after);
+        assert_eq!(host.0.exits.get(), 0);
     }
 
     #[test]

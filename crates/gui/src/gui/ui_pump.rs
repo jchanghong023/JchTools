@@ -1,6 +1,6 @@
 //! 界面事件泵：排空回包、上屏日志并按需刷新运行指标。
 use super::{
-    apply_idle_directory_messages, control, gui_activity_in_flight, log_panel_text,
+    apply_idle_directory_messages, control, log_panel_text,
     log_panel_visible, organizer_summary, push_event_log, wake_event_loop, AppWindow, Cell,
     ComponentHandle, ConvertCounts, Duration, EventSender, FailChannelMsg, FailRow, Instant,
     PageKey, PathBuf, Rc, RefCell, RuntimeMode, SnapMessage, State, Summary, VecModel,
@@ -181,7 +181,7 @@ impl UiPump {
         // 所有工具终态及初始化/保存收尾共用空闲补查边界；仍忙时保留意图。
         // 刻意收窄：只等旧工具任务与转 Markdown 三阶段结束才补查就绪，
         // 不含 snap_initializing（截图初始化不阻塞转 Markdown 就绪）；
-        // 与 gui_activity_in_flight 的五 getter 合取不同是故意的。
+        // 这里不是关窗守卫，不需要等待所有前台任务。
         if !ui.get_busy()
             && !ui.get_convert_initializing()
             && !ui.get_convert_preparing()
@@ -601,8 +601,7 @@ impl UiPump {
                 if let Some(options) = options {
                     let closing = self.state.borrow().close_after || ui.stopping();
                     // 刻意收窄：预检已接受，convert_preparing 已清 false；这里不查
-                    // convert_preparing/snap_initializing，与 gui_activity_in_flight
-                    // 的五 getter 合取不同是故意的。
+                    // convert_preparing/snap_initializing；这里也不需要等待所有前台任务。
                     if closing
                         || ui.get_busy()
                         || ui.get_convert_initializing()
@@ -864,8 +863,7 @@ impl UiPump {
 
     /// 仅在所有 GUI 管理的操作均空闲后消费已确认的关闭请求。
     pub(super) fn close_after_if_idle(&self, ui: &impl PumpView) -> bool {
-        let idle = !gui_activity_in_flight(ui);
-        idle && std::mem::take(&mut self.state.borrow_mut().close_after)
+        super::ui_state::take_close_after_if_idle(ui, &self.state)
     }
 }
 

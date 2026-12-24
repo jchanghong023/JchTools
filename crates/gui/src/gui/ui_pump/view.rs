@@ -228,6 +228,7 @@ pump_properties! {
     tool_search: (SharedString) _ set_tool_search;
     tools: (ModelRc<ToolRow>) _ set_tools;
     update_install_pending: (bool) get_update_install_pending _;
+    visual_transfer_active: (bool) get_visual_transfer_active _;
 }
 
 #[cfg(test)]

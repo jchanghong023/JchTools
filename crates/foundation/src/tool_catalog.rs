@@ -116,6 +116,9 @@ catalog! { Tool, ToolDescriptor, TOOLS;
     CrossClipboard { id: "cross-clipboard", name: "跨机剪贴板", category: Developer, owner: Mixed, close: ForegroundOnly, sections: &[],
         summary: "原件发送 · 接收端识图和转换文件 · 自动写入剪贴板" },
     #[cfg(windows)]
+    VisualTransfer { id: "visual-transfer", name: "视觉传输", category: Developer, owner: TaskOwner::Foreground, close: ForegroundOnly, sections: &[],
+        summary: "框选 Linux 发送窗口 · 仅通过授权画面接收单个文件" },
+    #[cfg(windows)]
     RedZoneClipboard { id: "red-zone-clipboard", name: "红区粘贴板", category: Developer, owner: Background, close: KeepRunning, sections: &[],
         summary: "手动启停 · 上传最新复制的文字或图片 · 查看最近记录" },
     CodeAgent { id: "codeagent", name: "CodeAgent", category: Developer, owner: Mixed, close: ForegroundOnly, sections: &[],
@@ -200,7 +203,8 @@ mod tests {
         assert_eq!(ids(Files), ["recursive-extract", "directory-organizer"]);
         assert_eq!(ids(Documents), ["md-organizer", "markdown-converter", "snap-ocr"]);
         assert_eq!(ids(Developer), [
-            "git-tools", "cross-clipboard", #[cfg(windows)] "red-zone-clipboard", "codeagent",
+            "git-tools", "cross-clipboard", #[cfg(windows)] "visual-transfer",
+            #[cfg(windows)] "red-zone-clipboard", "codeagent",
             "scheduled-tasks", "system-pressure", "welink-forwarding", "meeting-booking",
             #[cfg(windows)] "proxy-management",
         ]);

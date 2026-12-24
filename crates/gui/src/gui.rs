@@ -87,6 +87,8 @@ mod ui_pump_events_runtime;
 mod ui_pump_events_settings;
 mod ui_state;
 mod update;
+#[cfg(windows)]
+mod visual_transfer;
 mod welink_forwarding;
 mod wiring;
 use center_win::{center_window, pointer_position, system_dark};

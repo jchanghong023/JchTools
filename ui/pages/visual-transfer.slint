@@ -1,0 +1,103 @@
+import { ScrollView } from "std-widgets.slint";
+import { Design } from "../theme.slint";
+import { AppButton, Label, Muted, ProgressBar, Surface, TextRole } from "../widgets.slint";
+
+export component VisualTransferPage inherits Rectangle {
+    in property <int> confirm-kind;
+    in property <bool> active;
+    in property <bool> can-open-directory;
+    in property <string> file-name;
+    in property <string> status;
+    in property <float> progress;
+    in property <string> amount;
+    in property <string> percent;
+    in property <string> rate;
+    in property <string> eta;
+    in property <string> save-path;
+    callback start-receiving();
+    callback stop-receiving();
+    callback open-directory();
+
+    content-scroll := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+
+        VerticalLayout {
+            width: content-scroll.visible-width;
+            alignment: start;
+            spacing: Design.space-md;
+
+            HorizontalLayout {
+                spacing: Design.space-sm;
+                AppButton {
+                    text: "框选接收";
+                    primary: true;
+                    enabled: !root.active && root.confirm-kind == 0;
+                    clicked => { root.start-receiving(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                AppButton {
+                    text: "停止";
+                    enabled: root.active && root.confirm-kind == 0;
+                    clicked => { root.stop-receiving(); }
+                }
+            }
+
+            Surface {
+                VerticalLayout {
+                    padding: Design.space-lg;
+                    spacing: Design.space-sm;
+
+                    HorizontalLayout {
+                        spacing: Design.space-lg;
+                        cross-axis-alignment: start;
+                        Label {
+                            text: root.file-name;
+                            typography: TextRole.section;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            wrap: char-wrap;
+                        }
+                        Label {
+                            text: root.status;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            horizontal-alignment: right;
+                            wrap: char-wrap;
+                        }
+                    }
+                    ProgressBar { progress: root.progress; }
+                    HorizontalLayout {
+                        spacing: Design.space-md;
+                        Muted { text: root.amount; horizontal-stretch: 1; }
+                        Label { text: root.percent; horizontal-alignment: right; }
+                    }
+                    HorizontalLayout {
+                        spacing: Design.space-lg;
+                        Muted { text: "接收速率：" + root.rate; horizontal-stretch: 1; }
+                        Muted { text: "预计剩余时间：" + root.eta; horizontal-stretch: 1; }
+                    }
+                }
+            }
+
+            Surface {
+                HorizontalLayout {
+                    padding: Design.space-lg;
+                    spacing: Design.space-lg;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        spacing: Design.space-xs;
+                        horizontal-stretch: 1;
+                        Label { text: "保存位置"; typography: TextRole.section; }
+                        Label { text: root.save-path; min-width: 0px; wrap: char-wrap; }
+                    }
+                    AppButton {
+                        text: "打开所在目录";
+                        enabled: root.can-open-directory && root.confirm-kind == 0;
+                        clicked => { root.open-directory(); }
+                    }
+                }
+            }
+        }
+    }
+}

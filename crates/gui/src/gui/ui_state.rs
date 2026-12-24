@@ -251,9 +251,7 @@ pub(super) fn apply_theme(ui: &impl PumpView, state: &State) {
     });
 }
 
-/// 「GUI 有活动」的统一判定：任务运行、转 Markdown 初始化/预检/保存收尾或
-/// 截图 OCR 初始化任一进行中即为有活动（五个界面 getter 的合取）。新增运行
-/// 阶段标志时只需在此扩展一处，关窗守卫与各空闲判定自动同步，不会漏掉阶段。
+/// 「GUI 有活动」的统一判定；关窗守卫和各任务的终态共用同一份活动范围。
 pub(super) fn gui_activity_in_flight(ui: &impl PumpView) -> bool {
     ui.get_busy()
         || ui.get_convert_initializing()
@@ -261,6 +259,12 @@ pub(super) fn gui_activity_in_flight(ui: &impl PumpView) -> bool {
         || ui.get_convert_runtime_saving()
         || ui.get_snap_initializing()
         || ui.get_update_install_pending()
+        || ui.get_visual_transfer_active()
+}
+
+/// 确认关窗后，只由最后一个收尾的前台操作消费关闭请求。
+pub(super) fn take_close_after_if_idle(ui: &impl PumpView, state: &RefCell<State>) -> bool {
+    !gui_activity_in_flight(ui) && std::mem::take(&mut state.borrow_mut().close_after)
 }
 
 /// Event::Failed 收尾：任务库仍在时重载摘要与计划页，避免界面停留在失败前的旧数据。

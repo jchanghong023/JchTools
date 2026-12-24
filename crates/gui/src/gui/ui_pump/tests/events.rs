@@ -91,6 +91,40 @@ fn organizer_terminal_disables_stale_plan_before_new_page_arrives() {
     assert!(!pump.state.borrow().close_after);
 }
 
+#[cfg(windows)]
+#[test]
+fn confirmed_close_waits_for_visual_transfer_and_other_tasks_in_both_orders() {
+    use super::super::super::visual_transfer;
+
+    for visual_finishes_first in [true, false] {
+        let (pump, ui) = fixture();
+        pump.state.borrow_mut().close_after = true;
+        *ui.visual_transfer_active.borrow_mut() = true;
+        ui.set_busy(true);
+        let finish_visual_transfer = || {
+            *ui.visual_transfer_active.borrow_mut() = false;
+            visual_transfer::close_after_transfer(&ui, &pump.state);
+        };
+        let finish_other = || dispatch(&pump, &ui, Event::Done("执行任务".into(), Summary::default()));
+
+        if visual_finishes_first {
+            finish_visual_transfer();
+        } else {
+            finish_other();
+        }
+        assert!(pump.state.borrow().close_after);
+        assert!(!effects(&ui).contains(&Effect::Quit));
+
+        if visual_finishes_first {
+            finish_other();
+        } else {
+            finish_visual_transfer();
+        }
+        assert!(!pump.state.borrow().close_after);
+        assert_eq!(effects(&ui).iter().filter(|effect| **effect == Effect::Quit).count(), 1);
+    }
+}
+
 #[test]
 fn failed_cancelled_and_read_only_outcomes_never_claim_files_were_restored() {
     let (pump, ui) = fixture();

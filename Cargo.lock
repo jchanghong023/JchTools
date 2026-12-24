@@ -2841,6 +2841,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chrono",
+ "directories-next",
  "futures-channel",
  "image",
  "jchtools-assets",
@@ -2858,6 +2859,7 @@ dependencies = [
  "jchtools-scheduled-tasks",
  "jchtools-system-pressure",
  "jchtools-ui",
+ "jchtools-visual-transfer",
  "jchtools-welink-forwarding",
  "jchtools-xberg",
  "open",
@@ -2990,6 +2992,14 @@ dependencies = [
  "spin_on",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "jchtools-visual-transfer"
+version = "0.3.27"
+dependencies = [
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

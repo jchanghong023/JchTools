@@ -25,6 +25,7 @@ import { WeLinkForwardingPage, WeLinkForwardingView, WeLinkKeyView } from "./pag
 export { WeLinkForwardingView, WeLinkKeyView } from "./pages/welink-forwarding.slint";
 import { RedZoneClipboardPage, RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { ProxyManagementPage } from "./pages/proxy-management.slint";
+import { VisualTransferPage } from "./pages/visual-transfer.slint";
 export { RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 export { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
@@ -220,6 +221,19 @@ export component AppWindow inherits StyledWindow {
     in-out property <string> system-pressure-path;
     callback system-pressure-start();
     callback system-pressure-stop();
+    in property <bool> visual-transfer-active: false;
+    in property <bool> visual-transfer-can-open-directory: false;
+    in property <string> visual-transfer-file-name: "—";
+    in property <string> visual-transfer-status: "等待框选";
+    in property <float> visual-transfer-progress: 0;
+    in property <string> visual-transfer-amount: "— / —";
+    in property <string> visual-transfer-percent: "—";
+    in property <string> visual-transfer-rate: "—";
+    in property <string> visual-transfer-eta: "—";
+    in property <string> visual-transfer-save-path: "—";
+    callback visual-transfer-start();
+    callback visual-transfer-stop();
+    callback visual-transfer-open-directory();
     in-out property <WeLinkForwardingView> welink-view;
     in-out property <WeLinkKeyView> welink-key;
     in-out property <string> welink-operation;
@@ -568,6 +582,7 @@ export component AppWindow inherits StyledWindow {
                             : root.active-page == PageKey.we-link-forwarding ? "配置 DB Key 后手动启动，经获准的 GreeneTrans 通道单向上传。"
                             : root.active-page == PageKey.red-zone-clipboard ? "经 GreeneTrans 单向上传，不显示红区接收状态。"
                             : root.active-page == PageKey.proxy-management ? "查看系统、环境变量和 Git 代理是否一致，也可以测试连通性。"
+                            : root.active-page == PageKey.visual-transfer ? "框选完整动态码，自动接收、校验并保存文件。"
                             : root.active-page == PageKey.settings ? "管理后台、可选组件与各工具共用的设置。"
                             : "版本 " + root.app-version;
                             wrap: no-wrap; overflow: elide; vertical-alignment: center; }
@@ -969,6 +984,22 @@ if root.active-page == PageKey.git: GitPage {
                     proxy-repo-check => root.proxy-repo-check();
                     proxy-test-start => root.proxy-test-start();
                     proxy-test-cancel => root.proxy-test-cancel();
+                }
+                if root.active-page == PageKey.visual-transfer: VisualTransferPage {
+                    confirm-kind: root.confirm-kind;
+                    active: root.visual-transfer-active;
+                    can-open-directory: root.visual-transfer-can-open-directory;
+                    file-name: root.visual-transfer-file-name;
+                    status: root.visual-transfer-status;
+                    progress: root.visual-transfer-progress;
+                    amount: root.visual-transfer-amount;
+                    percent: root.visual-transfer-percent;
+                    rate: root.visual-transfer-rate;
+                    eta: root.visual-transfer-eta;
+                    save-path: root.visual-transfer-save-path;
+                    start-receiving => root.visual-transfer-start();
+                    stop-receiving => root.visual-transfer-stop();
+                    open-directory => root.visual-transfer-open-directory();
                 }
                 if root.active-page == PageKey.about: AboutPage {
                     confirm-kind: root.confirm-kind;

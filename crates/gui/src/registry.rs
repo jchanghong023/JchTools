@@ -15,6 +15,8 @@ pub(crate) const fn page_key(tool: Tool) -> PageKey {
         Tool::SystemPressure => PageKey::SystemPressure,
         Tool::Meeting => PageKey::Meeting,
         Tool::CrossClipboard => PageKey::CrossClipboard,
+        #[cfg(windows)]
+        Tool::VisualTransfer => PageKey::VisualTransfer,
         Tool::WeLinkForwarding => PageKey::WeLinkForwarding,
         #[cfg(windows)]
         Tool::RedZoneClipboard => PageKey::RedZoneClipboard,

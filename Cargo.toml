@@ -80,6 +80,7 @@ members = [
     "crates/ui",
     "crates/gui",
     "crates/screenshot",
+    "crates/visual-transfer",
 ]
 # 本地修复 crate 作为普通 path 依赖追踪源码变化，不加入 workspace 的测试/构建目标矩阵。
 exclude = [
@@ -120,6 +121,7 @@ default-members = [
     "crates/red-zone-clipboard",
     "crates/ui",
     "crates/gui",
+    "crates/visual-transfer",
 ]
 resolver = "2"
 
@@ -154,6 +156,7 @@ jchtools-gui = { path = "crates/gui", default-features = false }
 jchtools-cross-clipboard = { path = "crates/cross-clipboard" }
 jchtools-welink-forwarding = { path = "crates/welink-forwarding" }
 jchtools-red-zone-clipboard = { path = "crates/red-zone-clipboard" }
+jchtools-visual-transfer = { path = "crates/visual-transfer" }
 anyhow = "1.0"
 arboard = "=3.7.0"
 futures-channel = "0.3"
