@@ -3,13 +3,13 @@
 //! 调度线程只投递已释放更新锁的版本；窗口投递、去重、显示确认和安装动作均在
 //! 现有 Slint 事件循环上完成。安装直接调用应用更新入口，不转发前台窗口。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::Instant;
 
 use jchtools_assets::app_update;
 use jchtools_foundation::logging;
-use slint::ComponentHandle;
+use slint::{winit_030::winit::window::WindowAttributes, ComponentHandle};
 
 use crate::result_window::{
     apply_update_prompt_theme, hide_update_prompt, show_update_prompt, update_prompt_visible,
@@ -21,13 +21,28 @@ pub(super) fn show(version: String) {
     show_with(Arc::new(NativeRuntime), version);
 }
 
+type PromptReady = Box<dyn FnOnce(Result<bool, String>) + Send>;
+
+thread_local! {
+    static CREATING_PROMPT: Cell<bool> = const { Cell::new(false) };
+}
+
+// 在首次创建原生窗口时就禁止激活；之后仅提升窗口层级，不夺走键盘焦点。
+pub(super) fn window_attributes(attrs: WindowAttributes) -> WindowAttributes {
+    if CREATING_PROMPT.get() {
+        attrs.with_active(false)
+    } else {
+        attrs
+    }
+}
+
 trait PromptRuntime: Send + Sync {
     fn prompt_shown(&self, version: &str) -> Result<bool, String>;
     fn mark_prompt_shown(&self, version: &str) -> Result<(), String>;
     fn install_detached(&self, version: &str) -> Result<(), String>;
     fn create(&self) -> Result<UpdatePromptWindow, String>;
     fn theme(&self, window: &UpdatePromptWindow);
-    fn present(&self, window: &UpdatePromptWindow) -> Result<(), String>;
+    fn present(&self, window: &UpdatePromptWindow, ready: PromptReady) -> Result<(), String>;
     fn hide(&self, window: &UpdatePromptWindow);
     fn visible(&self, window: &UpdatePromptWindow) -> bool;
     fn dispatch(&self, job: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String>;
@@ -50,15 +65,18 @@ impl PromptRuntime for NativeRuntime {
     }
 
     fn create(&self) -> Result<UpdatePromptWindow, String> {
-        UpdatePromptWindow::new().map_err(|error| error.to_string())
+        CREATING_PROMPT.set(true);
+        let result = UpdatePromptWindow::new().map_err(|error| error.to_string());
+        CREATING_PROMPT.set(false);
+        result
     }
 
     fn theme(&self, window: &UpdatePromptWindow) {
         apply_update_prompt_theme(window);
     }
 
-    fn present(&self, window: &UpdatePromptWindow) -> Result<(), String> {
-        show_update_prompt(window)
+    fn present(&self, window: &UpdatePromptWindow, ready: PromptReady) -> Result<(), String> {
+        show_update_prompt(window, ready)
     }
 
     fn hide(&self, window: &UpdatePromptWindow) {
@@ -249,56 +267,98 @@ fn present_on_ui_thread(runtime: Arc<dyn PromptRuntime>, version: String, operat
         close_clicked(native_close_runtime.as_ref(), generation, &native_close_version);
         slint::CloseRequestResponse::KeepWindowShown
     });
-    if let Err(error) = runtime.present(&window) {
-        tracing::warn!(
-            component = "update_prompt",
-            event = "update_prompt_failed",
-            stage = "present_window",
-            version = version.as_str(),
-            operation_id = operation_id.as_str(),
-            reason = %logging::safe_error(&error),
-            elapsed_ms = logging::elapsed_ms(started),
-            "更新提示窗口显示失败，下一周期重试"
-        );
-        runtime.hide(&window);
-        return;
-    }
-    if !runtime.visible(&window) {
-        tracing::warn!(
-            component = "update_prompt",
-            event = "update_prompt_failed",
-            stage = "confirm_visible",
-            version = version.as_str(),
-            operation_id = operation_id.as_str(),
-            elapsed_ms = logging::elapsed_ms(started),
-            "更新提示窗口未确认可见，不记录为已提醒"
-        );
-        runtime.hide(&window);
-        return;
-    }
     UI.with(|ui| {
         ui.borrow_mut().slot = Some(PromptSlot {
             generation,
             version: version.clone(),
-            window,
+            window: window.clone_strong(),
             installing: false,
         });
     });
-    match runtime.mark_prompt_shown(&version) {
+    let confirm_runtime = Arc::clone(&runtime);
+    let confirm_version = version.clone();
+    let confirm_operation = operation_id.clone();
+    let ready = Box::new(move |result| {
+        confirm_presentation(
+            confirm_runtime.as_ref(),
+            generation,
+            &confirm_version,
+            &confirm_operation,
+            started,
+            result,
+        );
+    });
+    tracing::info!(
+        component = "update_prompt",
+        event = "update_prompt_present_requested",
+        version = version.as_str(),
+        operation_id = operation_id.as_str(),
+        "请求显示更新提示并在原生窗口创建后非激活置顶"
+    );
+    if let Err(error) = runtime.present(&window, ready) {
+        confirm_presentation(
+            runtime.as_ref(),
+            generation,
+            &version,
+            &operation_id,
+            started,
+            Err(error),
+        );
+    }
+}
+
+fn confirm_presentation(
+    runtime: &dyn PromptRuntime,
+    generation: u64,
+    version: &str,
+    operation_id: &str,
+    started: Instant,
+    result: Result<bool, String>,
+) {
+    let current = UI.with(|ui| {
+        ui.borrow()
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.generation == generation)
+    });
+    if !current {
+        return;
+    }
+    if !matches!(result, Ok(true)) {
+        let (stage, reason) = match result {
+            Err(error) => ("present_window", logging::safe_error(&error)),
+            _ => ("confirm_visible", "原生窗口未显示".into()),
+        };
+        tracing::warn!(
+            component = "update_prompt",
+            event = "update_prompt_failed",
+            stage,
+            version,
+            operation_id,
+            reason = %reason,
+            elapsed_ms = logging::elapsed_ms(started),
+            "更新提示窗口显示失败，未记为已提醒，下一周期重试"
+        );
+        if let Some(slot) = UI.with(|ui| ui.borrow_mut().slot.take()) {
+            runtime.hide(&slot.window);
+        }
+        return;
+    }
+    match runtime.mark_prompt_shown(version) {
         Ok(()) => tracing::info!(
             component = "update_prompt",
             event = "update_prompt_shown",
-            version = version.as_str(),
-            operation_id = operation_id.as_str(),
+            version,
+            operation_id,
             elapsed_ms = logging::elapsed_ms(started),
-            "更新提示窗口已显示并记录"
+            "原生更新提示窗口已非激活置顶并记录"
         ),
         Err(error) => tracing::warn!(
             component = "update_prompt",
             event = "update_prompt_failed",
             stage = "mark_shown",
-            version = version.as_str(),
-            operation_id = operation_id.as_str(),
+            version,
+            operation_id,
             reason = %logging::safe_error(&error),
             elapsed_ms = logging::elapsed_ms(started),
             "更新提示窗口已显示但无法保存提醒记录，下一周期重试"
@@ -522,6 +582,8 @@ mod tests {
         mark_error: Mutex<Option<String>>,
         marks: Mutex<Vec<String>>,
         present_results: Mutex<VecDeque<Result<(), String>>>,
+        deferred_ready: Mutex<Option<PromptReady>>,
+        defer_ready: AtomicBool,
         visible_after_present: AtomicBool,
         visible: AtomicBool,
         show_calls: AtomicUsize,
@@ -616,22 +678,21 @@ mod tests {
             self.state.theme_calls.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn present(&self, _: &UpdatePromptWindow) -> Result<(), String> {
+        fn present(&self, _: &UpdatePromptWindow, ready: PromptReady) -> Result<(), String> {
             self.state.show_calls.fetch_add(1, Ordering::Relaxed);
-            let result = self
-                .state
+            self.state
                 .present_results
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(Ok(()));
-            if result.is_ok() {
-                let visible = self.state.visible_after_present.load(Ordering::Acquire);
-                self.state.visible.store(visible, Ordering::Release);
+                .unwrap_or(Ok(()))?;
+            self.state.visible.store(true, Ordering::Release);
+            if self.state.defer_ready.load(Ordering::Acquire) {
+                *self.state.deferred_ready.lock().unwrap() = Some(ready);
             } else {
-                self.state.visible.store(false, Ordering::Release);
+                ready(Ok(self.state.visible_after_present.load(Ordering::Acquire)));
             }
-            result
+            Ok(())
         }
 
         fn hide(&self, _: &UpdatePromptWindow) {
@@ -720,6 +781,51 @@ mod tests {
             event.field("event") == Some("update_prompt_skipped")
                 && event.field("stage") == Some("already_shown")
         }));
+    }
+
+    #[test]
+    fn deferred_native_window_is_not_marked_shown_until_it_is_raised() {
+        let _ui = UiGuard::new();
+        let runtime = FakeRuntime::new();
+        runtime.state.defer_ready.store(true, Ordering::Release);
+
+        show_with(runtime.clone(), "2.0.0".into());
+        assert!(runtime.state.marks.lock().unwrap().is_empty());
+        show_with(runtime.clone(), "2.0.0".into());
+        assert_eq!(runtime.state.show_calls.load(Ordering::Relaxed), 1);
+
+        let ready = runtime.state.deferred_ready.lock().unwrap().take().unwrap();
+        let (_, events) = test_events::capture(|| ready(Err("SetWindowPos：os error 5".into())));
+        assert!(runtime.state.marks.lock().unwrap().is_empty());
+        assert!(current_window().is_none());
+        assert!(events.iter().any(|event| {
+            event.field("event") == Some("update_prompt_failed")
+                && event.field("stage") == Some("present_window")
+                && event.contains("os error 5")
+        }));
+
+        show_with(runtime.clone(), "2.0.0".into());
+        let ready = runtime.state.deferred_ready.lock().unwrap().take().unwrap();
+        ready(Ok(true));
+        assert_eq!(runtime.state.marks.lock().unwrap().as_slice(), ["2.0.0"]);
+        assert_eq!(current_window().unwrap().get_version().as_str(), "2.0.0");
+    }
+
+    #[test]
+    fn late_display_result_cannot_close_a_newer_prompt() {
+        let _ui = UiGuard::new();
+        let runtime = FakeRuntime::new();
+        runtime.state.defer_ready.store(true, Ordering::Release);
+
+        show_with(runtime.clone(), "2.0.0".into());
+        let old_ready = runtime.state.deferred_ready.lock().unwrap().take().unwrap();
+        show_with(runtime.clone(), "2.1.0".into());
+        old_ready(Ok(false));
+
+        let ready = runtime.state.deferred_ready.lock().unwrap().take().unwrap();
+        ready(Ok(true));
+        assert_eq!(current_window().unwrap().get_version().as_str(), "2.1.0");
+        assert_eq!(runtime.state.marks.lock().unwrap().as_slice(), ["2.1.0"]);
     }
 
     #[test]

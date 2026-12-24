@@ -272,18 +272,47 @@ pub(crate) fn apply_update_prompt_theme(window: &UpdatePromptWindow) {
     SnapTheme::get(window).invoke_apply_dark(system_theme_is_dark());
 }
 
-/// P-17：非激活显示更新提示窗，不打开主窗口或接管用户焦点。
-pub(crate) fn show_update_prompt(window: &UpdatePromptWindow) -> Result<(), String> {
+/// P-17：窗口真正创建后才提升层级，不把 Slint 的显示请求当作已展示。
+pub(crate) fn show_update_prompt(
+    window: &UpdatePromptWindow,
+    ready: impl FnOnce(Result<bool, String>) + 'static,
+) -> Result<(), String> {
+    use slint::winit_030::WinitWindowAccessor;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos;
+
     window.show().map_err(|error| error.to_string())?;
-    let handle = window.window().window_handle();
-    if let Ok(handle) = handle.window_handle() {
-        if let RawWindowHandle::Win32(win) = handle.as_raw() {
-            ensure_prompt_visible_without_activation(
-                win.hwnd.get() as windows_sys::Win32::Foundation::HWND,
-            );
+    let weak = window.as_weak();
+    slint::spawn_local(async move {
+        let Some(window) = weak.upgrade() else { return };
+        let result = async {
+            let native = window
+                .window()
+                .winit_window()
+                .await
+                .map_err(|error| error.to_string())?;
+            if native.is_visible() != Some(true) {
+                return Ok(false);
+            }
+            let handle = native
+                .window_handle()
+                .map_err(|error| format!("无法取得更新提示窗口句柄：{error}"))?;
+            let RawWindowHandle::Win32(win) = handle.as_raw() else {
+                return Err("更新提示窗口未取得 Win32 句柄".into());
+            };
+            let hwnd = win.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+            present_prompt_native(
+                // SAFETY: 句柄由仍存活的更新提示窗提供，仅同步调整该窗口的层级。
+                |order, flags| unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) },
+                std::io::Error::last_os_error,
+            )
+            .map_err(|error| format!("SetWindowPos 置顶更新提示失败：{error}"))?;
+            Ok(true)
         }
-    }
-    Ok(())
+        .await;
+        ready(result);
+    })
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 /// 隐藏更新提示窗并释放 Slint 对窗口的内部引用。
@@ -291,65 +320,24 @@ pub(crate) fn hide_update_prompt(window: &UpdatePromptWindow) {
     let _ = window.hide();
 }
 
-/// 更新提示窗当前是否可见，用于确认显示后才写入已提醒记录。
+/// Slint 已请求显示（原生窗口可能仍在创建），用于同版去重。
 pub(crate) fn update_prompt_visible(window: &UpdatePromptWindow) -> bool {
     window.window().is_visible()
 }
 
-fn ensure_prompt_visible_without_activation(hwnd: windows_sys::Win32::Foundation::HWND) {
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow};
-    present_prompt_native(
-        hwnd,
-        // SAFETY: HWND 属于当前存活的更新提示窗。
-        |window, command| unsafe { ShowWindow(window, command) },
-        // SAFETY: 同步调整当前更新提示窗的层级。
-        |window, order, x, y, width, height, flags| unsafe {
-            SetWindowPos(window, order, x, y, width, height, flags)
-        },
-        // SAFETY: 读取当前线程最后一个 Win32 错误码，不访问指针。
-        || unsafe { GetLastError() },
-    );
-}
-
 fn present_prompt_native(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    show: impl FnOnce(windows_sys::Win32::Foundation::HWND, i32) -> i32,
-    mut set_order: impl FnMut(
-        windows_sys::Win32::Foundation::HWND,
-        windows_sys::Win32::Foundation::HWND,
-        i32,
-        i32,
-        i32,
-        i32,
-        u32,
-    ) -> i32,
-    last_error: impl FnOnce() -> u32,
-) {
+    set_order: impl FnOnce(windows_sys::Win32::Foundation::HWND, u32) -> i32,
+    last_error: impl FnOnce() -> std::io::Error,
+) -> std::io::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
-    // 只显示与提升层级，不调用 SetForegroundWindow；提升后立即解除置顶。
-    let _ = show(hwnd, SW_SHOWNOACTIVATE);
+    // 保持提示可见直至处理，不重新获取焦点，也不影响其他秒启工具箱窗口。
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-    for (order, stage) in [(HWND_TOPMOST, "raise"), (HWND_NOTOPMOST, "unpin")] {
-        if set_order(hwnd, order, 0, 0, 0, 0, flags) == 0 {
-            let error = last_error();
-            tracing::warn!(
-                component = "update_prompt",
-                event = "update_prompt_raise_failed",
-                stage,
-                error,
-                "更新提示窗口调整显示层级失败"
-            );
-            return;
-        }
+    if set_order(HWND_TOPMOST, flags) == 0 {
+        return Err(last_error());
     }
-    tracing::debug!(
-        component = "update_prompt",
-        event = "update_prompt_presented_without_activation",
-        "更新提示窗口已非激活显示"
-    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

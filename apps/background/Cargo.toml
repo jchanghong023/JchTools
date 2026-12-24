@@ -29,7 +29,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # 截图复制按需使用原色索引 PNG；复用 image 已锁定的 PNG 实现。
 png = "0.18"
 # 结果窗（O-21）与主窗口使用同版本 Slint，均只编译软件渲染器。
-slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-fontique-012", "raw-window-handle-06"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "unstable-fontique-012", "raw-window-handle-06", "unstable-winit-030"] }
 serde = { workspace = true }
 serde_json = "1"
 # 命名管道身份哈希（service/protocol）、内置字体/许可清单校验（service/inference）与测试隔离路径哈希（service/autostart）使用 SHA-256。

@@ -608,6 +608,11 @@ impl ResidentHost for NativeResident {
         service: std::rc::Rc<std::cell::RefCell<Service>>,
         events: mpsc::Receiver<Command>,
     ) -> Result<(), String> {
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_window_attributes_hook(update_prompt::window_attributes)
+            .select()
+            .map_err(|error| format!("无法初始化后台窗口平台：{error}"))?;
         let timer = slint::Timer::default();
         let span = tracing::Span::current();
         timer.start(
