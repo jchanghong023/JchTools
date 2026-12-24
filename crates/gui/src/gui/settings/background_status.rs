@@ -248,15 +248,19 @@ fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>
             .find(|status| status.capability == item.key)
     });
     let phase = status.map_or(Status::Unknown, |status| status.status);
-    let label = match phase {
-        Status::Disabled => "未启用",
-        Status::Pending => "待触发",
-        Status::Starting => "启动中",
-        Status::Ready => "就绪 / 等待",
-        Status::Working => "执行中",
-        Status::Stopping => "收尾中",
-        Status::Failed => "异常",
-        Status::Unknown => "无法确认",
+    let label = match (item.key, phase) {
+        #[cfg(windows)]
+        (CapabilityKey::FileServer, Status::Disabled) => "未配置",
+        #[cfg(windows)]
+        (CapabilityKey::FileServer, Status::Ready) => "监听中",
+        (_, Status::Disabled) => "未启用",
+        (_, Status::Pending) => "待触发",
+        (_, Status::Starting) => "启动中",
+        (_, Status::Ready) => "就绪 / 等待",
+        (_, Status::Working) => "执行中",
+        (_, Status::Stopping) => "收尾中",
+        (_, Status::Failed) => "异常",
+        (_, Status::Unknown) => "无法确认",
     };
     let reason = status.and_then(|status| status.reason.as_deref());
     let detail = match (item.key, phase, reason) {
@@ -521,6 +525,34 @@ mod tests {
                 row(&view, CapabilityKey::CrossClipboardReceive).tone],
             [4, 1, 2, 0, 0, 2, 2, 3]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_server_settings_show_actual_port_and_do_not_keep_ready_after_connection_loss() {
+        let port = "实际监听端口 47863";
+        let conflict = "端口 50000 被占用；仍在监听 47863，请修改端口。";
+        for (status, reason, label, failed) in [
+            (Status::Disabled, None, "未配置", false),
+            (Status::Ready, Some(port), "监听中", false),
+            (Status::Failed, Some(conflict), "异常", true),
+        ] {
+            let mut current = snapshot("resident", 1);
+            current.capabilities.push(CapabilityStatus {
+                capability: CapabilityKey::FileServer,
+                status,
+                reason: reason.map(str::to_owned),
+            });
+            let row = row(&Display::Snapshot(current).view(), CapabilityKey::FileServer);
+            assert_eq!(row.status, label);
+            assert_eq!(row.failed, failed);
+            if let Some(reason) = reason {
+                assert_eq!(row.detail, reason);
+            }
+        }
+        let unavailable = row(&Display::Unavailable.view(), CapabilityKey::FileServer);
+        assert_eq!(unavailable.status, "无法确认");
+        assert!(!unavailable.detail.contains("47863"));
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! 通用后台：接收原启动入口发来的模块激活请求。模块保留各自的业务互斥和停止规则。
 use jchtools_cross_clipboard::{ReceiveStatus, Receiver, Settings};
+use jchtools_file_server::Controller as FileServer;
 use jchtools_foundation::app_exit::{self, ControlEndpoint};
 use jchtools_foundation::app_exit::maintenance::{self, RecoveryModule, RecoveryPlan};
 use jchtools_foundation::background_runtime::{self, HostMode, Status, StatusBoard};
-use std::path::{Path, PathBuf};
 use jchtools_foundation::tool_catalog::{self, Activation, CapabilityKey as Key};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU8, Ordering},
     mpsc, Arc, Mutex,
@@ -23,18 +25,24 @@ pub(super) fn listen(mode: Arc<AtomicU8>, maintenance: Maintenance) -> Result<()
         .claim()?
         .ok_or("统一后台控制已由其他进程占用")?;
     app_exit::host_modules();
-    let mut modules = Modules::new(Workers {
-        context: (),
-        scheduled: |_| jchtools_scheduled_tasks::serve(),
-        pressure: |_| jchtools_system_pressure::serve(),
-        codeagent: |_| jchtools_codeagent::codeagent::serve(),
-        meeting: |_, task| jchtools_meeting_booking::service(Some(task)),
-        center: |_| jchtools_codeagent::sharing::start_center_if_local(),
-    });
     let board = background_runtime::host().ok_or("后台状态未建立")?;
-    listener.start(move |request| {
-        ModuleControl { mode: &mode, maintenance: &maintenance, board, host: &NativeModules }
-            .dispatch(&request, || Ok(app_exit::paused() || app_exit::exiting()?), &mut modules)
+    listener.start_with(move || {
+        let mut modules = Modules::new(Workers {
+            context: (),
+            scheduled: |_| jchtools_scheduled_tasks::serve(),
+            pressure: |_| jchtools_system_pressure::serve(),
+            codeagent: |_| jchtools_codeagent::codeagent::serve(),
+            meeting: |_, task| jchtools_meeting_booking::service(Some(task)),
+            center: |_| jchtools_codeagent::sharing::start_center_if_local(),
+        });
+        let host = NativeModules(RefCell::new(FileServer::new()));
+        if board.mode().resident() {
+            host.start_file_server();
+        }
+        move |request: String| {
+            ModuleControl { mode: &mode, maintenance: &maintenance, board, host: &host }
+                .dispatch(&request, || Ok(app_exit::paused() || app_exit::exiting()?), &mut modules)
+        }
     })
 }
 
@@ -88,6 +96,9 @@ impl<C> Modules<C> {
 }
 
 trait ModuleHost {
+    fn start_file_server(&self);
+    fn file_server_status(&self) -> String;
+    fn apply_file_server(&self, id: &str) -> Result<(), String>;
     fn verify_stop(&self, path: &Path) -> Result<(), String>;
     fn take_recovery(&self, path: &Path) -> Result<RecoveryPlan, String>;
     fn state_root(&self) -> Result<PathBuf, String>;
@@ -95,9 +106,15 @@ trait ModuleHost {
     fn wait(&self, duration: Duration);
 }
 
-struct NativeModules;
+struct NativeModules(RefCell<FileServer>);
 
 impl ModuleHost for NativeModules {
+    fn start_file_server(&self) { self.0.borrow_mut().resident(); }
+
+    fn file_server_status(&self) -> String { self.0.borrow().status() }
+
+    fn apply_file_server(&self, id: &str) -> Result<(), String> { self.0.borrow_mut().apply(id) }
+
     fn verify_stop(&self, path: &Path) -> Result<(), String> {
         maintenance::verify_stop(path)
     }
@@ -131,6 +148,10 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
     ) -> Result<String, String> {
         match route(self.mode, request, shutting_down)? {
             Route::Status(previous) => self.board.reply(previous),
+            Route::FileServerStatus => Ok(file_server_reply(self.host.file_server_status())),
+            Route::FileServerApply(id) => self.host.apply_file_server(id)
+                .map(|()| String::new())
+                .map_err(file_server_reply),
             Route::MaintenanceHandoff(path) => {
                 let path = PathBuf::from(path);
                 self.host.verify_stop(&path)?;
@@ -138,10 +159,12 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
             }
             Route::Promoted => {
                 self.publish_resident_mode();
+                self.host.start_file_server();
                 Ok(String::new())
             }
             Route::Activate => {
                 self.publish_resident_mode();
+                self.host.start_file_server();
                 self.activate_modules(modules);
                 Ok(String::new())
             }
@@ -407,6 +430,8 @@ impl Role {
 #[derive(Debug, PartialEq, Eq)]
 enum Route<'a> {
     Status(&'a str),
+    FileServerStatus,
+    FileServerApply(&'a str),
     MaintenanceHandoff(&'a str),
     Promoted,
     Activate,
@@ -429,6 +454,9 @@ fn route<'a>(
         .and_then(|suffix| suffix.strip_prefix(':'))
     {
         return Ok(Route::Status(previous));
+    }
+    if request == background_runtime::FILE_SERVER_STATUS_REQUEST {
+        return Ok(Route::FileServerStatus);
     }
     if let Some(path) = request.strip_prefix("maintenance-stop:") {
         return Ok(Route::MaintenanceHandoff(path));
@@ -454,6 +482,9 @@ fn route<'a>(
     if let Some(path) = request.strip_prefix("recover:") {
         return Ok(Route::Recover(path));
     }
+    if let Some(id) = request.strip_prefix(background_runtime::FILE_SERVER_APPLY_PREFIX) {
+        return Ok(Route::FileServerApply(id));
+    }
     let (module, argument) = request.split_once(':').unwrap_or((request, ""));
     let capability = match module {
         "clipboard" => Some(Key::CrossClipboardReceive),
@@ -471,6 +502,20 @@ fn route<'a>(
         (Some(Key::MeetingBooking), false) if argument.len() == 36 => Route::Service(Role::Meeting, argument),
         _ => return Err("不支持此后台模块请求".into()),
     })
+}
+
+fn file_server_reply(mut text: String) -> String {
+    // The local control reply is a single line; keep the actionable opening even for long paths.
+    const MAX_DETAIL_BYTES: usize = 4000;
+    if text.len() > MAX_DETAIL_BYTES {
+        let end = text.floor_char_boundary(MAX_DETAIL_BYTES - '…'.len_utf8());
+        text.truncate(end);
+        text.push('…');
+    }
+    if text.contains(['\r', '\n']) {
+        text = text.replace(['\r', '\n'], " ");
+    }
+    text
 }
 
 fn request_maintenance(
@@ -594,7 +639,60 @@ mod tests {
     use super::*;
     use jchtools_cross_clipboard::ReceiveLog;
     use serde_json::Value;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
+
+    #[test]
+    fn file_server_observation_only_reports_and_apply_respects_residency_and_shutdown() {
+        use background_runtime::{FILE_SERVER_APPLY_PREFIX, FILE_SERVER_STATUS_REQUEST};
+
+        for (promote, expected_mode) in [
+            (background_runtime::LOGIN_REQUEST, HostMode::Login),
+            (background_runtime::RESIDENT_REQUEST, HostMode::Manual),
+        ] {
+            let mode = AtomicU8::new(TEMPORARY);
+            let board = StatusBoard::new("file-server".into(), HostMode::Temporary);
+            let maintenance = Maintenance::default();
+            let host = IsolatedHost::new(Err("不应读取状态目录".into()));
+            let control = ModuleControl { mode: &mode, maintenance: &maintenance, board: &board, host: &host };
+            let (mut modules, started, _) = isolated_modules();
+            let observe = |modules: &mut Modules<Arc<ModuleWork>>| {
+                control.dispatch(FILE_SERVER_STATUS_REQUEST, || panic!("观察不能调用退出检查"), modules)
+            };
+            let apply = format!("{FILE_SERVER_APPLY_PREFIX}stage_202");
+            assert_eq!(observe(&mut modules), Ok("等待后台常驻".into()));
+            assert_eq!(board.mode(), HostMode::Temporary);
+            assert!(control.dispatch(&apply, || Ok(false), &mut modules).unwrap_err().contains("独立命令行"));
+            assert!(host.applied_file_server_ids.borrow().is_empty());
+
+            control.dispatch(promote, || Ok(false), &mut modules).unwrap();
+            assert_eq!(board.mode(), expected_mode);
+            assert_eq!(observe(&mut modules), Ok("监听中：端口 47863".into()));
+            assert!(control.dispatch(&apply, || Ok(true), &mut modules).unwrap_err().contains("正在退出"));
+            assert_eq!(observe(&mut modules), Ok("监听中：端口 47863".into()));
+            assert!(host.applied_file_server_ids.borrow().is_empty());
+
+            // Releasing the exit gate after cancellation must not replay the refused save.
+            assert_eq!(observe(&mut modules), Ok("监听中：端口 47863".into()));
+            assert!(host.applied_file_server_ids.borrow().is_empty());
+            assert_eq!(control.dispatch(&apply, || Ok(false), &mut modules), Ok(String::new()));
+            host.file_server_apply_error.set(Some("配置修订已过期，\r\n请刷新。"));
+            assert_eq!(control.dispatch("file-server:apply:stage_201", || Ok(false), &mut modules),
+                Err("配置修订已过期，  请刷新。".into()));
+            assert_eq!(observe(&mut modules), Ok("监听中：端口 47863".into()));
+            assert_eq!(&*host.applied_file_server_ids.borrow(), &["stage_202", "stage_201"]);
+            assert_eq!(host.root_reads.get(), 0);
+            assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
+
+    #[test]
+    fn file_server_replies_fit_control_frames_without_splitting_utf8() {
+        let output = file_server_reply(format!("端口 47863 不可用，请修改端口。\n{}", "文件".repeat(900)));
+        assert!(output.starts_with("端口 47863 不可用，请修改端口。 文件"));
+        assert!(output.ends_with('…'));
+        assert!(output.len() < 4095);
+        assert!(!output.contains('\n'));
+    }
 
     #[test]
     fn recovery_requires_actual_attachment_and_respects_changed_clipboard_configuration() {
@@ -752,6 +850,9 @@ mod tests {
     }
 
     struct IsolatedHost {
+        file_server_started: Cell<bool>,
+        applied_file_server_ids: RefCell<Vec<String>>,
+        file_server_apply_error: Cell<Option<&'static str>>,
         root: Result<PathBuf, String>,
         root_reads: Cell<usize>,
         recovery: RefCell<Option<RecoveryPlan>>,
@@ -760,11 +861,26 @@ mod tests {
 
     impl IsolatedHost {
         fn new(root: Result<PathBuf, String>) -> Self {
-            Self { root, root_reads: Cell::new(0), recovery: RefCell::new(None), now: Cell::new(Instant::now()) }
+            Self {
+                file_server_started: Cell::new(false), applied_file_server_ids: RefCell::new(Vec::new()),
+                file_server_apply_error: Cell::new(None),
+                root, root_reads: Cell::new(0), recovery: RefCell::new(None), now: Cell::new(Instant::now()),
+            }
         }
     }
 
     impl ModuleHost for IsolatedHost {
+        fn start_file_server(&self) { self.file_server_started.set(true); }
+
+        fn file_server_status(&self) -> String {
+            if self.file_server_started.get() { "监听中：端口 47863".into() } else { "等待后台常驻".into() }
+        }
+
+        fn apply_file_server(&self, id: &str) -> Result<(), String> {
+            self.applied_file_server_ids.borrow_mut().push(id.into());
+            self.file_server_apply_error.get().map_or(Ok(()), |error| Err(error.into()))
+        }
+
         fn verify_stop(&self, path: &Path) -> Result<(), String> {
             if path == Path::new("owned") { Ok(()) } else { Err("维护方不匹配".into()) }
         }

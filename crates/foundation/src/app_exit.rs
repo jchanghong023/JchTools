@@ -386,33 +386,24 @@ const PIPE_SYSTEM: PipeSystem<File> = PipeSystem {
     last_error: |_| (PIPE_API.last_error)(),
 };
 
-fn start_pipe_listener(
+fn start_pipe_listener<H: FnMut(&mut File, u32)>(
     pipe: File,
     name: &str,
-    handle: impl FnMut(&mut File, u32) + Send + 'static,
-) -> Result<(), String> {
-    start_pipe_listener_with(pipe, name, PIPE_SYSTEM, handle)
-}
-
-fn start_pipe_listener_with<P: Send + 'static>(
-    pipe: P,
-    name: &str,
-    system: PipeSystem<P>,
-    handle: impl FnMut(&mut P, u32) + Send + 'static,
+    initialize: impl FnOnce() -> H + Send + 'static,
 ) -> Result<(), String> {
     std::thread::Builder::new()
         .name(name.into())
-        .spawn(move || run_pipe_listener(pipe, system, handle))
+        .spawn(move || run_pipe_listener(pipe, PIPE_SYSTEM, initialize))
         .map_err(message)?;
     Ok(())
 }
 
-fn run_pipe_listener<P>(
+fn run_pipe_listener<P, H: FnMut(&mut P, u32)>(
     mut pipe: P,
     system: PipeSystem<P>,
-    handle: impl FnMut(&mut P, u32),
+    initialize: impl FnOnce() -> H,
 ) {
-    if let Err(error) = system.serve(&mut pipe, handle) {
+    if let Err(error) = system.serve(&mut pipe, initialize()) {
         tracing::warn!(%error, "无法复位本地管道，停止监听");
     }
 }
@@ -476,7 +467,7 @@ fn start_listener(
     let Some(pipe) = SERVER.lock().map_err(|_| "退出通道异常")?.take() else {
         return Ok(());
     };
-    start_pipe_listener(pipe, "app-exit", move |pipe, pid| {
+    start_pipe_listener(pipe, "app-exit", move || move |pipe: &mut File, pid| {
         serve_exit_peer_with(
             pipe,
             pid,
@@ -998,17 +989,17 @@ mod direct_tests {
         let system = PipeSystem::<ListenerState> {
             connect: |_| false,
             client_pid: |state, pid| {
-                assert_eq!(state.step.get(), 0);
+                assert_eq!(state.step.get(), 1);
                 *pid = 43;
                 true
             },
             disconnect: |state| {
-                state.step.set(1);
+                state.step.set(2);
                 false
             },
             last_error: |state| {
                 let code = match state.step.get() {
-                    0 => windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED,
+                    1 => windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED,
                     _ => windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED,
                 };
                 io::Error::from_raw_os_error(code.cast_signed())
@@ -1016,19 +1007,23 @@ mod direct_tests {
         };
         let handled = Rc::new(Cell::new(None));
         let seen = Rc::clone(&handled);
+        let initializing = Rc::clone(&step);
         run_pipe_listener(
             ListenerState {
                 step: Rc::clone(&step),
             },
             system,
-            move |state, pid| {
-                assert_eq!(state.step.get(), 0);
-                assert_eq!(pid, 43);
-                seen.set(Some(pid));
+            move || {
+                initializing.set(1);
+                move |state: &mut ListenerState, pid| {
+                    assert_eq!(state.step.get(), 1);
+                    assert_eq!(pid, 43);
+                    seen.set(Some(pid));
+                }
             },
         );
         assert_eq!(handled.get(), Some(43));
-        assert_eq!(step.get(), 1);
+        assert_eq!(step.get(), 2);
     }
 
     #[test]

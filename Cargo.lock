@@ -2624,7 +2624,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jchocr"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "base64 0.23.1",
  "jchtools-assets",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "jchtools-codeagent",
  "jchtools-foundation",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-background"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2688,6 +2688,7 @@ dependencies = [
  "jchtools-assets",
  "jchtools-codeagent",
  "jchtools-cross-clipboard",
+ "jchtools-file-server",
  "jchtools-foundation",
  "jchtools-meeting-booking",
  "jchtools-red-zone-clipboard",
@@ -2733,7 +2734,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-cross-clipboard"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2801,8 +2802,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "jchtools-file-server"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "httparse",
+ "jchtools-foundation",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "jchtools-foundation"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "directories-next",
  "hex",
@@ -2849,6 +2866,7 @@ dependencies = [
  "jchtools-cross-clipboard",
  "jchtools-directory-organizer",
  "jchtools-file-core",
+ "jchtools-file-server",
  "jchtools-foundation",
  "jchtools-git-tools",
  "jchtools-markdown",
@@ -2904,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-meeting-booking"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "chrono",
  "cookie_store",
@@ -2955,7 +2973,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-scheduled-tasks"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "fs2",
  "jchtools-file-core",
@@ -2970,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-system-pressure"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "chrono",
  "fs2",
@@ -2996,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "jchtools-visual-transfer"
-version = "0.3.31"
+version = "0.3.32"
 dependencies = [
  "sha2",
  "tempfile",

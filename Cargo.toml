@@ -63,6 +63,7 @@ members = [
     "apps/jchocr",
     "crates/foundation",
     "crates/file-core",
+    "crates/file-server",
     "crates/recursive-extract",
     "crates/directory-organizer",
     "crates/md-tools",
@@ -105,6 +106,7 @@ default-members = [
     "apps/jchocr",
     "crates/foundation",
     "crates/file-core",
+    "crates/file-server",
     "crates/recursive-extract",
     "crates/directory-organizer",
     "crates/md-tools",
@@ -126,7 +128,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.31"
+version = "0.3.32"
 edition = "2021"
 rust-version = "1.98.1"
 license = "MIT"
@@ -138,6 +140,7 @@ categories = ["command-line-utilities", "gui", "filesystem"]
 [workspace.dependencies]
 jchtools-foundation = { path = "crates/foundation" }
 jchtools-file-core = { path = "crates/file-core" }
+jchtools-file-server = { path = "crates/file-server" }
 jchtools-recursive-extract = { path = "crates/recursive-extract" }
 jchtools-directory-organizer = { path = "crates/directory-organizer" }
 jchtools-md-tools = { path = "crates/md-tools" }

@@ -41,8 +41,8 @@ fn accept_only_allows_ok_and_rejects_redirects_and_error_statuses() {
 #[test]
 fn get_cancelled_before_connect() {
     let error = receive(
-        "https://example.invalid/stable-index.json",
-        &SystemProxy::default(),
+        crate::app_update::transfer::INDEX,
+        Some(&SystemProxy::default()),
         Duration::from_secs(30),
         &AtomicBool::new(true),
         &mut send_http,

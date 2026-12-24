@@ -300,20 +300,21 @@ fn repository_redirect_never_replaces_verified_installer() {
         dir,
         &AtomicBool::new(false),
         |_, _| panic!("重定向正文不能作为安装包消费"),
-        &|| system_proxy::SystemProxy::default(),
+        || system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None),
+        || None,
         &mut |download, settings, _, ensure_running| {
             ensure_running()?;
             let config = download.config(settings()).map_err(|error| error.to_string())?;
-            assert!(config.https_only() && config.max_redirects() == 0);
+            assert_eq!(config.max_redirects(), 0);
+            assert_eq!(config.https_only(), !got_index);
             if !got_index {
                 assert_eq!(download.url(), format!("{REPOSITORY}/{INDEX}"));
+                assert_eq!(download.route(), "proxy");
                 got_index = true;
                 Ok(Response::new(Body::builder().data(index(newer, b"package").to_string())))
             } else {
-                assert_eq!(
-                    download.url(),
-                    format!("{REPOSITORY}/installer/{newer}/installer-{newer}.exe")
-                );
+                assert_eq!(download.url(), "http://10.242.201.214:47863/JchTools-Setup.exe");
+                assert_eq!(download.route(), "direct");
                 Ok(Response::builder()
                     .status(302)
                     .header("Location", "https://other.invalid/installer.exe")
@@ -322,7 +323,7 @@ fn repository_redirect_never_replaces_verified_installer() {
             }
         },
     )
-    .expect_err("安装包只能来自清单的正式仓库坐标");
+    .expect_err("内网安装包不能重定向至其他来源");
     assert!(error.contains("发生跳转"), "{error}");
     assert_eq!(fs::read(old).unwrap(), PAYLOAD);
     assert_eq!(ready(dir).unwrap().as_deref(), Some(NEXT));
@@ -330,6 +331,40 @@ fn repository_redirect_never_replaces_verified_installer() {
 }
 
 
+
+#[test]
+fn cnb_override_downloads_verified_package_only_on_cache_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Cell::new(0);
+    let mut downloads = 0;
+    for _ in 0..2 {
+        let result = check_repository(
+            dir.path(),
+            &AtomicBool::new(false),
+            |_, _| {},
+            || system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None),
+            || {
+                reads.set(reads.get() + 1);
+                Some("CNB".into())
+            },
+            &mut |download, settings, _, _| {
+                assert_eq!(download.route(), "proxy");
+                assert!(download.config(settings()).unwrap().https_only());
+                let body = if download.url() == format!("{REPOSITORY}/{INDEX}") {
+                    index(NEXT, PAYLOAD).to_string().into_bytes()
+                } else {
+                    assert_eq!(download.url(), format!("{REPOSITORY}/installer/{NEXT}/installer-{NEXT}.exe"));
+                    downloads += 1;
+                    PAYLOAD.to_vec()
+                };
+                Ok(ureq::http::Response::new(ureq::Body::builder().data(body)))
+            },
+        );
+        assert_eq!(result.unwrap().as_deref(), Some(NEXT));
+    }
+    assert_eq!((reads.get(), downloads), (1, 1));
+    assert_eq!(ready(dir.path()).unwrap().as_deref(), Some(NEXT));
+}
 
 #[test]
 fn install_wait_marker_yields_and_body_budget_scales_with_size() {
@@ -385,10 +420,14 @@ fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
             let via_proxy = download.endpoint().is_some();
             routes.push(via_proxy);
             let body = if download.url().ends_with(".json") {
-                Body::builder().data(index(newer, payload).to_string())
-            } else if via_proxy || !direct_ok {
-                Body::builder().reader(Broken)
+                if via_proxy || !direct_ok {
+                    Body::builder().reader(Broken)
+                } else {
+                    Body::builder().data(index(newer, payload).to_string())
+                }
             } else {
+                assert_eq!(download.url(), "http://10.242.201.214:47863/JchTools-Setup.exe");
+                assert!(!via_proxy);
                 Body::builder().data(payload.to_vec())
             };
             Ok(ureq::http::Response::builder().status(200).body(body).unwrap())
@@ -398,6 +437,7 @@ fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
             &AtomicBool::new(false),
             |_, _| {},
             proxy,
+            || Some("unknown".into()),
             &mut send,
         );
         (result, routes)
@@ -407,13 +447,13 @@ fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {
     let newer = "201.0.0";
     let (result, routes) = run(dir, PAYLOAD, newer, true);
     assert_eq!(result.unwrap().as_deref(), Some(newer));
-    assert_eq!(routes, [true, true, false, false], "代理正文失败后应直连重跑一次");
+    assert_eq!(routes, [true, false, false], "清单直连重试后从局域网下载");
     assert_eq!(ready(dir).unwrap().as_deref(), Some(newer));
 
     let clean = tempfile::tempdir().unwrap();
     let (result, routes) = run(clean.path(), PAYLOAD, newer, false);
     let error = result.unwrap_err();
-    assert!(error.contains("读取安装包失败"), "{error}");
+    assert!(error.contains("读取正式版清单失败"), "{error}");
     assert!(error.contains("直连重试失败"), "{error}");
-    assert_eq!(routes, [true, true, false, false]);
+    assert_eq!(routes, [true, false]);
 }

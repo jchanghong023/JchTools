@@ -62,6 +62,8 @@ mod codeagent_sharing;
 mod convert;
 mod cross_clipboard;
 mod fail_list;
+#[cfg(windows)]
+mod file_server;
 mod md_git;
 mod meeting;
 mod plan;

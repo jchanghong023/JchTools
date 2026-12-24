@@ -26,6 +26,8 @@ export { WeLinkForwardingView, WeLinkKeyView } from "./pages/welink-forwarding.s
 import { RedZoneClipboardPage, RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { ProxyManagementPage } from "./pages/proxy-management.slint";
 import { VisualTransferPage } from "./pages/visual-transfer.slint";
+import { FileServerPage, FileServerView, FilePreset, FileServerDraftRow, FileServerField, FileServerAction } from "./pages/file-server.slint";
+export { FileServerView, FilePreset, FileServerDraftRow, FileServerField, FileServerAction } from "./pages/file-server.slint";
 export { RedClipboardView, RedClipboardRecord } from "./pages/red-zone-clipboard.slint";
 import { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
 export { FailRow, PlanRow, RuleRow, PageKey, ToolCategory, ToolRow, ScheduledTaskRow, ScheduledRunRow } from "./model.slint";
@@ -234,6 +236,13 @@ export component AppWindow inherits StyledWindow {
     callback visual-transfer-start();
     callback visual-transfer-stop();
     callback visual-transfer-open-directory();
+    in property <FileServerView> file-server-view: { status: "正在读取后台与已保存配置…" };
+    in property <[FileServerDraftRow]> file-server-draft;
+    in property <[string]> file-server-ips;
+    callback file-server-visibility-changed();
+    callback file-server-edit(int, FileServerField, string);
+    callback file-server-action(FileServerAction, int);
+    callback file-server-copy(int, bool);
     in-out property <WeLinkForwardingView> welink-view;
     in-out property <WeLinkKeyView> welink-key;
     in-out property <string> welink-operation;
@@ -454,6 +463,7 @@ export component AppWindow inherits StyledWindow {
         root.pressure-visible-changed(root.active-page == PageKey.system-pressure);
         root.welink-visibility-changed();
         root.red-clipboard-visibility-changed();
+        root.file-server-visibility-changed();
         root.proxy-visibility-changed();
         root.update-visible-changed(root.active-page == PageKey.about);
         root.pump-state-changed();
@@ -583,6 +593,7 @@ export component AppWindow inherits StyledWindow {
                             : root.active-page == PageKey.red-zone-clipboard ? "经 GreeneTrans 单向上传，不显示红区接收状态。"
                             : root.active-page == PageKey.proxy-management ? "查看系统、环境变量和 Git 代理是否一致，也可以测试连通性。"
                             : root.active-page == PageKey.visual-transfer ? "框选完整动态码，自动接收、校验并保存文件。"
+                            : root.active-page == PageKey.file-server ? "通过固定 HTTP 地址读取本地文件与更新时间。"
                             : root.active-page == PageKey.settings ? "管理后台、可选组件与各工具共用的设置。"
                             : "版本 " + root.app-version;
                             wrap: no-wrap; overflow: elide; vertical-alignment: center; }
@@ -1000,6 +1011,15 @@ if root.active-page == PageKey.git: GitPage {
                     start-receiving => root.visual-transfer-start();
                     stop-receiving => root.visual-transfer-stop();
                     open-directory => root.visual-transfer-open-directory();
+                }
+                if root.active-page == PageKey.file-server: FileServerPage {
+                    confirm-kind: root.confirm-kind;
+                    view: root.file-server-view;
+                    draft: root.file-server-draft;
+                    ips: root.file-server-ips;
+                    edit(index, field, value) => root.file-server-edit(index, field, value);
+                    action(kind, index) => root.file-server-action(kind, index);
+                    copy(index, updated) => root.file-server-copy(index, updated);
                 }
                 if root.active-page == PageKey.about: AboutPage {
                     confirm-kind: root.confirm-kind;

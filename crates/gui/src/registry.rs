@@ -5,6 +5,8 @@ use jchtools_ui::{PageKey, ToolCategory, ToolRow};
 pub(crate) const fn page_key(tool: Tool) -> PageKey {
     match tool {
         Tool::Organizer => PageKey::Organizer,
+        #[cfg(windows)]
+        Tool::FileServer => PageKey::FileServer,
         Tool::Extract => PageKey::Extract,
         Tool::Md => PageKey::Md,
         Tool::Git => PageKey::Git,

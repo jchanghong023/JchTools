@@ -8,6 +8,8 @@ pub const STATUS_REQUEST: &str = "status-v2";
 pub const ACTIVATE_REQUEST: &str = "activate-v2";
 pub const LOGIN_REQUEST: &str = "login-v2";
 pub const RESIDENT_REQUEST: &str = "resident-v2";
+pub const FILE_SERVER_STATUS_REQUEST: &str = "file-server:status";
+pub const FILE_SERVER_APPLY_PREFIX: &str = "file-server:apply:";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusVersion {
@@ -125,7 +127,7 @@ impl StatusBoard {
         }
     }
 
-    pub fn update(&self, capability: CapabilityKey, status: Status, reason: Option<&'static str>) {
+    pub fn update(&self, capability: CapabilityKey, status: Status, reason: Option<&str>) {
         let mut state = self.state();
         if let Some(item) = state.snapshot.capabilities.iter_mut().find(|item| item.capability == capability) {
             if item.status != status || item.reason.as_deref() != reason {
@@ -210,7 +212,7 @@ pub fn host() -> Option<&'static StatusBoard> {
 }
 
 /// 业务包在自己的运行边界发布摘要。未作为统一后台运行时不建立观察状态。
-pub fn publish(capability: CapabilityKey, status: Status, reason: Option<&'static str>) {
+pub fn publish(capability: CapabilityKey, status: Status, reason: Option<&str>) {
     if let Some(board) = host() {
         board.update(capability, status, reason);
     }
@@ -278,6 +280,8 @@ mod tests {
         board.update(CapabilityKey::CrossClipboardReceive, Status::Disabled, None);
         board.update(CapabilityKey::Updates, Status::Unknown, None);
         board.update(CapabilityKey::MeetingBooking, Status::Working, None);
+        let failure = format!("端口 {} 被占用，请修改端口", 47863);
+        board.update(CapabilityKey::FileServer, Status::Failed, Some(&failure));
         board.update_login(LoginStatus::WindowsDisabled);
         board.update_mode(HostMode::Manual);
         let after = decode(&board.reply(&version).unwrap()).unwrap().unwrap();
@@ -287,9 +291,13 @@ mod tests {
         assert_eq!(state(CapabilityKey::CrossClipboardReceive), Status::Disabled);
         assert_eq!(state(CapabilityKey::Updates), Status::Unknown);
         assert_eq!(state(CapabilityKey::MeetingBooking), Status::Working);
+        let file_server = after.capabilities.iter().find(|item| item.capability == CapabilityKey::FileServer).unwrap();
+        assert_eq!(file_server.status, Status::Failed);
+        assert_eq!(file_server.reason.as_deref(), Some(failure.as_str()));
         assert_eq!(after.login, LoginStatus::WindowsDisabled);
         assert_eq!(after.mode, HostMode::Manual);
         board.update_login(LoginStatus::WindowsDisabled);
+        board.update(CapabilityKey::FileServer, Status::Failed, Some(&failure));
         assert_eq!(board.snapshot(), after);
         assert!(board.reply("test-old:not-a-number").is_err());
     }

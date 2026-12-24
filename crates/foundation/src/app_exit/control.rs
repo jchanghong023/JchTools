@@ -332,17 +332,28 @@ pub struct ControlListener(File);
 impl ControlListener {
     pub fn start(
         self,
-        mut handle: impl FnMut(String) -> Result<String, String> + Send + 'static,
+        handle: impl FnMut(String) -> Result<String, String> + Send + 'static,
     ) -> Result<(), String> {
-        start_pipe_listener(self.0, "local-control", move |pipe, pid| {
-            serve_peer(pipe, pid, |pid, client| {
-                verify_control_process(
-                    pid,
-                    client,
-                    verified_process,
-                    |pid| super::maintenance::helper_process(pid),
-                )
-            }, &mut handle);
+        self.start_with(move || handle)
+    }
+
+    /// Initializes handler state on the control thread, before accepting the first request.
+    pub fn start_with<H: FnMut(String) -> Result<String, String>>(
+        self,
+        initialize: impl FnOnce() -> H + Send + 'static,
+    ) -> Result<(), String> {
+        start_pipe_listener(self.0, "local-control", move || {
+            let mut handle = initialize();
+            move |pipe: &mut File, pid| {
+                serve_peer(pipe, pid, |pid, client| {
+                    verify_control_process(
+                        pid,
+                        client,
+                        verified_process,
+                        |pid| super::maintenance::helper_process(pid),
+                    )
+                }, &mut handle);
+            }
         })
     }
 }

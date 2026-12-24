@@ -123,6 +123,7 @@ pub(super) fn check(
         cancel,
         progress,
         system_proxy::read,
+        || std::env::var("JCHTOOLS_UPDATE_SOURCE").ok(),
         &mut network::send_http,
     )
 }
@@ -132,25 +133,28 @@ fn check_repository(
     cancel: &AtomicBool,
     progress: impl Fn(u64, u64),
     mut proxy: impl FnMut() -> system_proxy::SystemProxy,
+    source: impl Fn() -> Option<String>,
     send: &mut network::Sender<'_>,
 ) -> Result<Option<String>, String> {
     let used_proxy = std::cell::Cell::new(false);
     let mut run = |proxy: &mut dyn FnMut() -> system_proxy::SystemProxy| {
         check_with(dir, cancel, &progress, APP_VERSION, |coordinate, budget| {
-            let url = format!("{REPOSITORY}/{coordinate}");
-            let current = proxy();
-            used_proxy.set(current.endpoint_for_url(&url).is_some());
-            network::receive(&url, &current, budget, cancel, send).map(ureq::Body::into_reader)
+            let index = coordinate == INDEX;
+            let cnb = index || source().as_deref() == Some("CNB");
+            let route = cnb.then(&mut *proxy);
+            used_proxy.set(route.as_ref().is_some_and(|current| {
+                current.endpoint_for_url(&format!("{REPOSITORY}/{coordinate}")).is_some()
+            }));
+            network::receive(coordinate, route.as_ref(), budget, cancel, send)
+                .map(ureq::Body::into_reader)
         })
     };
     let result = run(&mut proxy);
     // 代理已建立隧道后响应体传输中断时，允许直连重试同一轮检查一次。
     if let Err(error) = &result {
-        if used_proxy.get()
-            && (error.contains("读取安装包失败") || error.contains("读取正式版清单失败"))
-        {
+        if used_proxy.get() && (error.contains("读取正式版清单失败") || error.contains("读取安装包失败")) {
             tracing::warn!(event = "update_proxy_body_retry", decision = "direct", %error,
-                "代理传输安装包中断，直连重试一次");
+                "代理传输正式版数据中断，直连重试一次");
             let mut direct = || system_proxy::SystemProxy::default();
             return match run(&mut direct) {
                 Ok(value) => Ok(value),

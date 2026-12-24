@@ -892,6 +892,8 @@ pub(super) fn run_gui(
                     super::ensure_snap_supervisor(&state);
                 },
                 |_services| {
+                    #[cfg(windows)]
+                    super::file_server::wire(&ui);
                     (
                         wire_scheduled_tasks(&ui),
                         wire_system_pressure(&ui),

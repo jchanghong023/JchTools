@@ -14,6 +14,13 @@ pub mod process_job;
 pub mod proxy_config;
 pub mod system_proxy;
 pub mod tool_catalog;
+
+/// 中心电脑的固定发布地址；正式版身份和校验信息仍取自 CNB。
+pub mod update_source {
+    pub const CENTER_IP: &str = "10.242.201.214";
+    pub const PORT: u16 = 47863;
+    pub const PATH: &str = "/JchTools-Setup.exe";
+}
 pub mod xberg_settings;
 
 /// RegGetValueW 的原生边界；系统代理和安装目录查询使用各自的根键和视图。

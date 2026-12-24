@@ -105,6 +105,9 @@ catalog! { Tool, ToolDescriptor, TOOLS;
         summary: "递归解开压缩包 · 成功后删除原包 · 冲突自动改名" },
     Organizer { id: "directory-organizer", name: "目录整理", category: Files, owner: TaskOwner::Foreground, close: ForegroundOnly, sections: &["去重", "归类", "清理", "安全与性能"],
         summary: "内容去重 · 归类 · 清理（不解压）" },
+    #[cfg(windows)]
+    FileServer { id: "file-server", name: "文件服务器", category: Files, owner: Background, close: KeepRunning, sections: &[],
+        summary: "可信网络内只读发布指定文件 · 固定下载和更新时间地址" },
     Md { id: "md-organizer", name: "MD 整理", category: Documents, owner: TaskOwner::Foreground, close: ForegroundOnly, sections: &[],
         summary: "合并 MD（标题下移一级）· 拆分 MD（UTF-8 安全 · 无损）" },
     MarkdownConverter { id: "markdown-converter", name: "转 Markdown", category: Documents, owner: Mixed, close: ForegroundOnly, sections: &[],
@@ -153,6 +156,8 @@ catalog! { CapabilityKey, CapabilityDescriptor, CAPABILITIES;
         trigger: "后台常驻后按更新计划检查", location: "关于", owner: Background, close: KeepRunning },
     Tray { id: "tray", tool: None, name: "通知区托盘", activation: Resident,
         trigger: "登录或手动启动后台后登记托盘", location: "设置 · 登录启动", owner: Background, close: KeepRunning },
+    FileServer { id: "file-server", tool: FILE_SERVER_TOOL, name: "文件服务器", activation: Resident,
+        trigger: "登录或手动启动后台后，配置有发布项即监听", location: "文件 · 文件服务器", owner: Background, close: KeepRunning },
     ScheduledTasks { id: Tool::ScheduledTasks.as_str(), tool: Some(Tool::ScheduledTasks), name: "定时任务", activation: Foreground,
         trigger: "主窗口首屏后接入，按任务配置触发", location: "定时任务", owner: Background, close: KeepRunning },
     CrossClipboardReceive { id: "cross-clipboard-receive", tool: Some(Tool::CrossClipboard), name: "跨机接收", activation: Foreground,
@@ -172,6 +177,12 @@ catalog! { CapabilityKey, CapabilityDescriptor, CAPABILITIES;
     RedZoneClipboard { id: "red-zone-clipboard", tool: RED_ZONE_TOOL, name: "红区监听", activation: Manual,
         trigger: "手动启动监听，仅发送启动后更新的剪贴板内容", location: "红区粘贴板", owner: Background, close: KeepRunning },
 }
+
+#[cfg(windows)]
+const FILE_SERVER_TOOL: Option<Tool> = Some(Tool::FileServer);
+
+#[cfg(not(windows))]
+const FILE_SERVER_TOOL: Option<Tool> = None;
 
 #[cfg(windows)]
 const RED_ZONE_TOOL: Option<Tool> = Some(Tool::RedZoneClipboard);
@@ -200,7 +211,7 @@ mod tests {
                 .map(|tool| tool.id)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(Files), ["recursive-extract", "directory-organizer"]);
+        assert_eq!(ids(Files), ["recursive-extract", "directory-organizer", #[cfg(windows)] "file-server"]);
         assert_eq!(ids(Documents), ["md-organizer", "markdown-converter", "snap-ocr"]);
         assert_eq!(ids(Developer), [
             "git-tools", "cross-clipboard", #[cfg(windows)] "visual-transfer",
@@ -220,6 +231,9 @@ mod tests {
             assert_eq!(cap.key.as_str(), cap.id);
         }
         assert_eq!(CapabilityKey::from_id("git-tools"), None);
+        let server = CapabilityKey::FileServer.descriptor();
+        assert_eq!((server.tool, server.activation, server.owner, server.close),
+            (Tool::from_id("file-server"), Resident, Background, KeepRunning));
         let copy = CapabilityKey::ScreenshotCopy.descriptor();
         assert_eq!((copy.tool, copy.activation), (Some(Tool::SnapOcr), Resident));
         let scheduled = CapabilityKey::ScheduledTasks.descriptor();

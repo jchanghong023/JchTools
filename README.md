@@ -10,7 +10,7 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 
 | 入口 | 会做什么 |
 |---|---|
-| **登录 Windows** | 新安装默认只启动后台，不打开主窗口：提供托盘、截图热键、图片复制、模型预热和更新调度，不运行首次开窗后才触发的任务。 |
+| **登录 Windows** | 新安装默认只启动后台，不打开主窗口：提供托盘、截图热键、图片复制、模型预热和更新调度，有发布项时启动文件服务器，不运行首次开窗后才触发的任务。 |
 | **从开始菜单或托盘打开** | 主窗口先显示，不等模型、网络或后台就绪。首次显示后按各自条件启动定时任务、每台电脑的 CodeAgent 凭据维护、已配置的跨机剪贴板接收、固定电脑上的 CodeAgent 共享中心等。关窗再开不会因为这次开窗重复执行已有调度的首次命令。 |
 | **在工具页手动操作** | WeLink 黄区转发、红区粘贴板仍须各自手动启动；预约、系统压力记录、CodeAgent 本机共享沿用原有触发条件。后台运行不等于每个功能都已启用。 |
 | **只运行 `jchocr`** | 不打开窗口。没有常驻后台时只临时运行推理，不建托盘、不注册热键、不启动更新或定时任务，也不改变登录设置。最后一个请求安全结束、且未转入常驻时，临时后台和引擎会退出。 |
@@ -27,7 +27,9 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 - **跨机剪贴板的「最小化到托盘」**保留窗口和草稿，点击同一个工具箱托盘即可恢复。
 - **右键托盘 →「退出」**才会关闭所有所属窗口，停止后台及共享 Xberg 引擎。有任务时先汇总并确认一次；取消不影响任务。确认后等待安全收尾，未能确认结束时按提示处理并重试，不视为退出成功。退出不改变下次登录设置。模型还在加载时仍可打开主窗口或截图复制。
 
-常驻后台每 10 分钟从 CNB 检查一次正式版。首次启动或错过检查时，后台启动或唤醒 5 分钟后查一次，不逐次补查。新版自动下载并校验完成后，即使主窗口已关闭或 Windows 通知已禁用，后台也会独立弹窗。点击「立即安装」才会打开安装向导；短时占用或进行中的更新检查会自动让位并等待，网络或代理传输中断会按当前系统代理重试，未能启动时可在原窗口再次点击。关闭提示或选择「稍后再说」后，同一版本不再提醒。可随时在「关于」查看进度、检查更新或安装已下载的版本。
+常驻后台每 10 分钟从 CNB 检查一次正式版。首次启动或错过检查时，后台启动或唤醒 5 分钟后查一次，不逐次补查。新版自动下载并校验完成后，即使主窗口已关闭或 Windows 通知已禁用，后台也会独立弹窗。点击「立即安装」才会打开安装向导；短时占用或进行中的更新检查会自动让位并等待，安装包默认从局域网中心直连下载，中心未就绪时等下次检查或手动重试，未能启动时可在原窗口再次点击。关闭提示或选择「稍后再说」后，同一版本不再提醒。可随时在「关于」查看进度、检查更新或安装已下载的版本。
+
+不在公司网络时，可设置 Windows 用户环境变量 `JCHTOOLS_UPDATE_SOURCE=CNB`，从托盘完全退出后重新启动，安装包就会从 CNB 正式仓库下载，沿用 Windows 系统代理策略。删除变量后重启恢复默认。下载失败不会自动切换来源。
 
 **无需先卸载、关窗口或从托盘退出。** 请先保存工作。在向导中确认安装后，安装器会让旧主窗口收尾并退出，短时间内未退出时只强制结束能确认属于本安装的旧主窗口。旧后台和推理引擎也会结束，未完成的工作可能中断。安装器会覆盖安装包里的全部程序文件。遇到仍被占用的文件，自动切换到同一安装下的完整新版，不会让你逐个跳过文件。卸载仍要求先结束任务。
 
@@ -47,6 +49,7 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 |---|---|
 | 解压嵌套压缩包 | 用「递归解压」一次处理多层压缩包。 |
 | 清理重复文件 | 用「目录整理」先分析，确认移动和删除清单后再执行。 |
+| 用固定链接分发文件 | 在[文件服务器](#文件服务器)配置本地文件，复制下载或更新时间查询地址。 |
 | 截图识字 | 按 `Ctrl+Alt+O` 框选文字。命令行用 `jchocr --help`。 |
 | 复制截图 | 按 `Ctrl+Alt+C` 框选，再按 `Ctrl+V` 粘贴。PNG 默认上限 1000 KB（1 KB = 1000 字节）；复制热键和大小上限都可在「截图 OCR」修改并保存。 |
 | 整理文档 | 「转 Markdown」支持文档、图片和音视频；「MD 整理」可合并或拆分文件。 |
@@ -71,6 +74,29 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md)：打开「开发 → 红区粘贴板」并点击「启动」后，用 Windows 原生 `Ctrl+C` 复制纯文字或一张图片。每 5 秒最多上传一次，期间只取最后一份，统一覆盖 `jchtools_red_clipboard_v1.zip`。页面显示最近 10 条上传记录（时间、类型、大小、结果与失败原因），不显示剪贴板内容。不支持文字与图片混合或复制文件；不用时请点击「停止」，关闭窗口不会停止。启动前已有的内容不上传，工具箱只确认本地上传，不处理红区接收。
 
 「红区粘贴板」和 WeLink 黄区转发使用同一个 GreeneTrans 客户端，不需要为普通启动和上传额外设置工具箱注册表授权。请在允许覆盖上述固定文件的原通道使用；工具箱不提供改通道的设置。若最近记录显示「未确认」，工具箱会暂停后续同名上传，避免迟到的旧请求覆盖新内容。
+
+### 文件服务器
+
+在「文件 → 文件服务器」选择本机 IPv4，填写 URL 路径和本地文件绝对路径，保存后分别复制下载和更新时间查询地址。可以添加多个文件，共用一个端口，默认 `47863`。端口被占用时不会自动换号，请释放端口或修改后重新保存。
+
+**仅用于可信局域网。** HTTP 明文、无需登录。IP 只决定复制出来的地址，从其他网卡也能下载。只发布指定文件，不能浏览目录或上传。
+
+例如把 `D:\publish\report.pdf` 发布到 `/files/report.pdf`：
+
+- 下载：`http://192.168.1.20:47863/files/report.pdf`
+- 查更新时间：`http://192.168.1.20:47863/files/report.pdf/updated-at`，返回纯文本 Unix 毫秒时间戳。若替换文件时保留原修改时间，单靠此接口无法识别变化。
+
+没有下载时手动替换原文件即可，地址不变，不保留历史。文件不存在时返回 `404`，放回后自动恢复。支持 `HEAD` 和分段下载；续传时同时发送 `Range` 和携带原 `ETag` 的 `If-Range`，收到 `206` 才追加，`200` 则从头覆盖。
+
+关窗后仍可下载，退出托盘后台才停止，下次常驻启动自动恢复。删除发布项不删除本地文件，清空后释放端口。回退版本前如不希望以后恢复发布，请先清空发布项。
+
+### 给同事分发秒启工具箱更新
+
+在中心电脑 `10.242.201.214` 打开「文件 → 文件服务器」，在顶部「秒启工具箱更新包」选择从 CNB 下载的正式安装包，使用端口 `47863` 并保存。这里会显示文件名和完整路径，也能打开所在文件夹。以后直接覆盖这个文件，或重新选择新版并保存。本地文件无须改名，对外地址固定为 `http://10.242.201.214:47863/JchTools-Setup.exe`。
+
+同事的工具箱通过 HTTPS 向 CNB 查版本、长度和 SHA-256，通过 HTTP 直连中心下载安装包，无需设置系统代理例外。中心不可达、安装包还没换新或校验不符时，不安装，也不回退到 CNB 下载。更新时间接口照常可用，但不参与更新判断。旧版客户端需先升级到支持此方式的版本。
+
+中心页另有独立的「OMP」项。选择本地 EXE 并保存后，下载地址为 `http://10.242.201.214:47863/omp.exe`，更新时间地址为 `http://10.242.201.214:47863/omp.exe/updated-at`，无需 CNB。
 
 ## 使用前请注意
 
@@ -130,19 +156,19 @@ Git 工具及跨机剪贴板优先保留 Git 和环境的显式配置，缺省�
 
 ### CNB 安装包发布
 
-真实发布或隔离联调须单独授权。由一名发布者串行操作同一渠道；当前结果未决时不并行推进下一版。CNB 正式发布由 Windows 发布机独立完成，不等待 GitHub、`gh`、GitHub 同版安装包或两端一致。应用更新只读取 CNB 的正式索引及安装包，从不切换到 GitHub。
+真实发布或隔离联调须单独授权。由一名发布者串行操作同一渠道；当前结果未决时不并行推进下一版。CNB 正式发布由 Windows 发布机独立完成，不等待 GitHub、`gh`、GitHub 同版安装包或两端一致。应用更新以 CNB 正式索引为准，从不切换到 GitHub。
 
-在已登录 CNB 的 Windows 发布机上执行 `python scripts/publish-cnb.py --release`。需先通过 `cnb login` 或 `CNB_TOKEN` 授权，凭证不写入脚本、命令行或日志。脚本先取得本机发布锁，核对已认证的 CNB 正式仓库、匿名索引前序及目标版本坐标未占用，再沿用共用在线 Release 组装构建一次安装包；构建前会在线确认当时最新的正式 Xberg。Xberg、7-Zip 等构建依赖仍按原批准的 GitHub 来源获取和校验，不需要 `gh`，也不表示要发布 GitHub 产品。拒绝预发布号、已占用版本和版本回退，不覆盖既有正式版或 Debug 快照。缺少 ISCC、构建失败或未生成本轮包时不会上传旧包，未执行阶段标为 `NOT RUN`。
+在已登录 CNB 的 Windows 发布机上执行 `python scripts/publish-cnb.py --release`。需先通过 `cnb login` 或 `CNB_TOKEN` 授权，凭证不写入脚本、命令行或日志。脚本先取得本机发布锁，核对匿名索引前序和目标版本坐标，再用 WSL 编译 CentOS 7.9 x86_64 的 `jchsend`，并在线确认当时最新的正式 Xberg、构建一次 Windows Release 安装包。发布机默认 WSL 发行版须能运行 `tools/jchsend/build.sh`，具备 C 编译器、链接器、`readelf` 和 X11 构建所需的库。Xberg、7-Zip 等构建依赖仍按原批准的 GitHub 来源获取和校验，不需要 `gh`，也不表示要发布 GitHub 产品。拒绝预发布号、已占用版本和版本回退；任何构建失败都不会上传旧包。
 
-本次唯一中文名 EXE 和 `release-record.json` 保存在独占的 `.tmp/cnb-delivery-<uuid>/original/`，同级有 `delivery.jsonl`，脚本打印准确路径。记录绑定源码提交、本机发布身份、完整版本、配置、工具链、Xberg 锁和安装包长度及 SHA-256；构建成功本身不代表安装或升级已验证。请保留这组原件与日记。出现部分完成、上传结果未知或需要恢复时，先匿名回读远端，再用这组文件显式续办或修复；不要重编同版，遇到内容冲突或新版本已推进时停止。含空格路径请加引号。
+本次中文名 EXE、`jchsend` 和 `release-record.json` 保存在独占的 `.tmp/cnb-delivery-<uuid>/original/`，同级有 `delivery.jsonl`，脚本打印准确路径。记录绑定源码提交、完整版本和两份原件的长度及 SHA-256。需要恢复时保留整组原件与记录，先匿名回读远端，再显式续办或修复；不要重编同版，遇到内容冲突或新版本已推进时停止。含空格路径请加引号。
 
 | CNB 操作 | 命令 |
 |---|---|
 | 新正式发布（需另获授权） | `python scripts/publish-cnb.py --release` |
 | 用本次原件续办缺失阶段 | `python scripts/publish-cnb.py --release --record <记录> --installer <原件> --resume` |
-| POM、安装包已齐，仅修复正式索引 | `python scripts/publish-cnb.py --release --record <记录> --repair-index <原件>` |
+| POM 和记录中的原件已齐，仅修复正式索引 | `python scripts/publish-cnb.py --release --record <记录> --repair-index <原件>` |
 
-续办和修复不构建。正式存储根为 `https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools`，安装包相对路径为 `installer/<完整版本>/installer-<完整版本>.exe`。发布保留 Cargo 与依赖缓存，按本机原件计算长度和 SHA-256，不回下载 EXE。收到上传成功回执并复核前序后才更新 `stable-index`；匿名读回索引一致后报告成功。续办只查询安装包是否存在及小型 POM 的发布记录摘要；只修复索引不重传原件。客户端实际下载后仍会校验完整内容。
+续办和修复不构建。正式存储根为 `https://maven.cnb.cool/jchanghong/maven/-/packages/com/jchtools`，安装包相对路径为 `installer/<完整版本>/installer-<完整版本>.exe`，发送端为 `jchsend-centos7-x86_64/<完整版本>/jchsend-centos7-x86_64-<完整版本>.bin`。发布不回下载 EXE，但会匿名回读发送端校验长度和 SHA-256；两份确认后才更新 `stable-index`。发送端下载后可改名为 `jchsend` 并用 `chmod +x jchsend` 授权执行；需要可用的 X11 会话与系统 X11 客户端库，不需要 GTK 或 OpenGL。仅修复索引不重传原件。Windows 客户端实际下载后仍会校验完整内容。
 
 不带参数的 `python scripts/publish-cnb.py` 仍在已登录的 Windows 构建机独立构建 Debug 快照，覆盖 CNB 的 `latest` 固定地址并登记元数据，不改正式索引，也不通知客户端；这不是正式发布。
 
@@ -166,13 +192,13 @@ GitHub 渠道的完成以本次工作流的原件、公开附件和摘要核对�
 python scripts/ut.py
 ```
 
-每次运行全部 22 个包（含根 bin、统一后台、截图核心、`jchocr` 及其余工作区包）。独立测试程序按可用 CPU 数并行，最多同时运行 8 个；同一程序内的用例串行执行，避免环境变量和日志状态互相干扰。各包产品可执行行覆盖率须 ≥ 90%，仅生成代码且无产品可执行行的包标为 `N/A`；失败、漏包或覆盖未达标即不通过。
+每次运行全部 24 个包（含根 bin、统一后台、截图核心、`jchocr` 及其余工作区包）。独立测试程序按可用 CPU 数并行，最多同时运行 8 个；同一程序内的用例串行执行，避免环境变量和日志状态互相干扰。各包产品可执行行覆盖率须 ≥ 90%，仅生成代码且无产品可执行行的包标为 `N/A`；失败、漏包或覆盖未达标即不通过。
 
 测试不访问网络、不启动外部程序或桌面窗口、不读真实注册表与账号，外部依赖一律以替身替代，日常可直接运行，无需另行授权。静态检查独立运行 `python scripts/static_check.py`，不与 UT 混跑。产品构建、打包与发布见上方各节。
 
 ## 需求与工程入口
 
-已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [视觉传输（待批准变更）](openspec/changes/add-visual-file-transfer/specs/visual-file-transfer/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md) · [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md) · [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md) · [代理管理](openspec/specs/proxy-management/spec.md)
+已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [视觉传输（待批准变更）](openspec/changes/add-visual-file-transfer/specs/visual-file-transfer/spec.md) · [文件服务器](openspec/specs/file-server/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md) · [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md) · [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md) · [代理管理](openspec/specs/proxy-management/spec.md)
 
 [CodeAgent 模型共享](docs/codeagent-sharing-background.md#中心模型目录与节点验证)由中心统一管理模型 ID 和默认项。普通电脑点击「测试连通性」即可同步目录；开启共享后自动用本机凭据逐项验证，只为通过的模型接单。自动验证消耗计入本机每日共享限额。
 

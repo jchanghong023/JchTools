@@ -1,0 +1,217 @@
+import { ComboBox, ScrollView } from "std-widgets.slint";
+import { Design } from "../theme.slint";
+import { AppButton, CardContent, Field, Label, Muted, PanelStyle, Surface, TextRole, Tone } from "../widgets.slint";
+
+export enum FileServerField { port, ip, path, file }
+export enum FileServerAction { save, discard, add, remove, browse, update-browse, update-revoke, update-open-folder }
+export struct FilePreset { index: int, text: string, file-status: string, endpoint: string }
+export struct FileServerView {
+    status: string, network: string, configuration: string, issue: string, notice: string,
+    port: string, can-copy: bool, editable: bool, can-save: bool, can-discard: bool, pending: bool,
+    center: bool, toolbox: FilePreset, omp: FilePreset, update-warning: string,
+}
+export struct FileServerDraftRow {
+    index: int, ip-index: int, ip-warning: string, path: string, file: string, file-status: string,
+}
+
+export component FileServerPage inherits Rectangle {
+    in property <int> confirm-kind;
+    in property <FileServerView> view;
+    in property <[FileServerDraftRow]> draft;
+    in property <[string]> ips;
+    callback edit(int, FileServerField, string);
+    callback action(FileServerAction, int);
+    callback copy(int, bool);
+
+    scroll := ScrollView {
+        x: 0px;
+        width: min(parent.width, Design.content-max-width);
+        height: parent.height;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            width: scroll.visible-width;
+            padding-right: Design.space-md;
+            padding-bottom: Design.space-sm;
+            spacing: Design.space-md;
+            alignment: start;
+
+            if root.view.center: VerticalLayout {
+                spacing: Design.space-sm;
+                for preset[n] in [root.view.toolbox, root.view.omp]: Surface {
+                CardContent {
+                    HorizontalLayout {
+                        spacing: Design.space-sm;
+                        cross-axis-alignment: center;
+                        Label { text: n == 0 ? "秒启工具箱更新包" : "OMP"; typography: TextRole.section; horizontal-stretch: 1; }
+                        AppButton {
+                            text: preset.index >= 0 ? "更换…" : "选择文件…";
+                            enabled: root.confirm-kind == 0 && root.view.editable;
+                            clicked => { root.action(FileServerAction.update-browse, n); }
+                        }
+                        if preset.index >= 0: AppButton {
+                            text: "打开所在文件夹";
+                            enabled: root.confirm-kind == 0;
+                            clicked => { root.action(FileServerAction.update-open-folder, n); }
+                        }
+                        if preset.index >= 0: AppButton {
+                            text: "撤销发布";
+                            enabled: root.confirm-kind == 0 && root.view.editable;
+                            clicked => { root.action(FileServerAction.update-revoke, n); }
+                        }
+                    }
+                    Label {
+                        text: preset.text;
+                        wrap: char-wrap;
+                    }
+                    if preset.file-status != "": Label {
+                        text: preset.file-status;
+                        tone: Tone.warning;
+                        wrap: char-wrap;
+                    }
+                    Muted { text: preset.endpoint; wrap: char-wrap; }
+                    if preset.index >= 0: HorizontalLayout {
+                        spacing: Design.space-sm;
+                        AppButton {
+                            text: "复制下载地址";
+                            enabled: root.confirm-kind == 0 && root.view.can-copy;
+                            clicked => { root.copy(preset.index, false); }
+                        }
+                        AppButton {
+                            text: "复制更新时间查询地址";
+                            enabled: root.confirm-kind == 0 && root.view.can-copy;
+                            clicked => { root.copy(preset.index, true); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+                }
+                if root.view.update-warning != "": Label { text: root.view.update-warning; tone: Tone.warning; wrap: char-wrap; }
+            }
+            Surface {
+                appearance: PanelStyle.warning;
+                CardContent {
+                    Label { text: "可信网络使用 · 无鉴权 · 明文 HTTP"; tone: Tone.warning; emphasized: true; }
+                    Label {
+                        text: "监听所有网卡。任何能连接该端口的客户端都能读取已发布文件；所选 IPv4 仅用于生成复制地址，不限制访问。";
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: Design.space-xs;
+                Label { text: root.view.status; wrap: char-wrap; typography: TextRole.section; }
+                Muted { text: "由常驻后台提供服务，关闭窗口不停止发布。删除全部发布项并保存可撤销发布。"; }
+            }
+            HorizontalLayout {
+                spacing: Design.space-sm;
+                cross-axis-alignment: center;
+                Label { text: "文件发布"; typography: TextRole.section; horizontal-stretch: 1; }
+                AppButton {
+                    text: "还原";
+                    enabled: root.confirm-kind == 0 && root.view.can-discard;
+                    clicked => { root.action(FileServerAction.discard, 0); }
+                }
+                AppButton {
+                    text: root.view.pending ? "正在保存…" : "保存";
+                    primary: true;
+                    enabled: root.confirm-kind == 0 && root.view.can-save;
+                    clicked => { root.action(FileServerAction.save, 0); }
+                }
+            }
+            if root.view.configuration != "": Muted { text: root.view.configuration; }
+            if root.view.issue != "": Label { text: root.view.issue; tone: Tone.error; wrap: char-wrap; }
+            if root.view.notice != "": Label { text: root.view.notice; tone: Tone.success; wrap: char-wrap; }
+            HorizontalLayout {
+                spacing: Design.space-sm;
+                cross-axis-alignment: center;
+                Label { text: "统一端口"; emphasized: true; }
+                Field {
+                    text: root.view.port;
+                    width: 110px;
+                    enabled: root.confirm-kind == 0 && root.view.editable;
+                    placeholder-text: "1–65535";
+                    edited(value) => { root.edit(0, FileServerField.port, value); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                AppButton {
+                    text: "添加发布项";
+                    icon: 19;
+                    enabled: root.confirm-kind == 0 && root.view.editable;
+                    clicked => { root.action(FileServerAction.add, 0); }
+                }
+            }
+            if root.view.network != "": Label { text: root.view.network; tone: Tone.warning; wrap: char-wrap; }
+            for row in root.draft: Surface {
+                CardContent {
+                    HorizontalLayout {
+                        spacing: Design.space-sm;
+                        cross-axis-alignment: center;
+                        Label { text: "本机 IPv4"; width: 84px; }
+                        ComboBox {
+                            model: root.ips;
+                            current-index: row.ip-index;
+                            width: 180px;
+                            height: Design.control-height;
+                            enabled: root.confirm-kind == 0 && root.view.editable && root.ips.length > 1;
+                            selected(value) => { root.edit(row.index, FileServerField.ip, self.current-index == 0 ? "" : value); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        AppButton {
+                            text: "删除";
+                            enabled: root.confirm-kind == 0 && root.view.editable;
+                            clicked => { root.action(FileServerAction.remove, row.index); }
+                        }
+                    }
+                    if row.ip-warning != "": Label { text: row.ip-warning; tone: Tone.warning; wrap: char-wrap; }
+                    HorizontalLayout {
+                        spacing: Design.space-sm;
+                        cross-axis-alignment: center;
+                        Label { text: "URL 路径"; width: 84px; }
+                        Field {
+                            text: row.path;
+                            placeholder-text: "/files/report.pdf";
+                            enabled: root.confirm-kind == 0 && root.view.editable;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            edited(value) => { root.edit(row.index, FileServerField.path, value); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: Design.space-sm;
+                        cross-axis-alignment: center;
+                        Label { text: "本地文件"; width: 84px; }
+                        Field {
+                            text: row.file;
+                            placeholder-text: "例如 D:\\Reports\\report.pdf";
+                            enabled: root.confirm-kind == 0 && root.view.editable;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            edited(value) => { root.edit(row.index, FileServerField.file, value); }
+                        }
+                        AppButton {
+                            text: "浏览…";
+                            enabled: root.confirm-kind == 0 && root.view.editable;
+                            clicked => { root.action(FileServerAction.browse, row.index); }
+                        }
+                    }
+                    if row.file-status != "": Label { text: row.file-status; tone: Tone.warning; wrap: char-wrap; }
+                    HorizontalLayout {
+                        spacing: Design.space-sm;
+                        AppButton {
+                            text: "复制下载地址";
+                            enabled: root.confirm-kind == 0 && root.view.can-copy && row.ip-warning == "";
+                            clicked => { root.copy(row.index, false); }
+                        }
+                        AppButton {
+                            text: "复制更新时间查询地址";
+                            enabled: root.confirm-kind == 0 && root.view.can-copy && row.ip-warning == "";
+                            clicked => { root.copy(row.index, true); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+    }
+}

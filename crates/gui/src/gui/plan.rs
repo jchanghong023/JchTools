@@ -291,7 +291,7 @@ pub(super) fn invalid_number_error(state: &State, tool: Tool) -> Option<String> 
         #[cfg(windows)]
         Tool::RedZoneClipboard => return None,
         #[cfg(windows)]
-        Tool::ProxyManagement | Tool::VisualTransfer => return None,
+        Tool::ProxyManagement | Tool::VisualTransfer | Tool::FileServer => return None,
     };
     if state.invalid_rule_inputs.is_empty() {
         return None;

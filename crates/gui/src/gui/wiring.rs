@@ -1337,6 +1337,8 @@ mod tests {
         let expected = [
             (PageKey::Extract, Tool::Extract),
             (PageKey::Organizer, Tool::Organizer),
+            #[cfg(windows)]
+            (PageKey::FileServer, Tool::FileServer),
             (PageKey::Md, Tool::Md),
             (PageKey::MarkdownConverter, Tool::MarkdownConverter),
             (PageKey::SnapOcr, Tool::SnapOcr),
