@@ -46,6 +46,7 @@ struct Fixture {
     host_reply: RefCell<Option<String>>,
     host_requests: RefCell<Vec<(u32, String)>>,
     foreground_busy: Cell<bool>,
+    foreground_requests: RefCell<Vec<u32>>,
     active: RefCell<Option<PathBuf>>,
 }
 
@@ -66,6 +67,7 @@ impl Fixture {
             clock: Cell::new(Instant::now()), on_wait: RefCell::new(None), installer_exit: RefCell::new(None),
             host_reply: RefCell::new(None), allow_termination: Cell::new(false), terminated: RefCell::default(),
             host_requests: RefCell::new(Vec::new()), foreground_busy: Cell::new(false),
+            foreground_requests: RefCell::new(Vec::new()),
             active: RefCell::new(None),
         };
         fixture.process(DESKTOP, fixture.running.join(DESKTOP_EXE), true);
@@ -192,6 +194,15 @@ impl MaintenanceSystem for Fixture {
         active()?;
         stop()?;
         active()
+    }
+    fn close_foreground(&self, _: &Path, pid: u32, original: &Process, _: Instant,
+        active: &impl Fn() -> Result<(), String>) -> Result<(), String> {
+        active()?;
+        self.foreground_requests.borrow_mut().push(pid);
+        if !self.foreground_busy.get() {
+            original.exited.set(true);
+        }
+        Ok(())
     }
     fn stop_host(&self, _: &Path, pid: u32, request: &str) -> Result<(), String> {
         self.host_requests.borrow_mut().push((pid, request.to_owned()));
@@ -441,7 +452,7 @@ fn inaccessible_process_and_failed_wait_are_not_evidence_of_exit() {
 }
 
 #[test]
-fn confirmed_install_reaps_busy_and_unresponsive_hosts_and_their_engines_without_receipts() {
+fn confirmed_install_reaps_unresponsive_old_window_backgrounds_and_engines() {
     const LEGACY: u32 = 31;
     const ENGINE: u32 = 32;
     const LEGACY_ENGINE: u32 = 33;
@@ -466,14 +477,98 @@ fn confirmed_install_reaps_busy_and_unresponsive_hosts_and_their_engines_without
     assert!(warnings.contains("maintenance_install_terminate") && warnings.contains(BACKGROUND_EXE));
     assert!(info.contains("maintenance_installer_released") && info.contains("21-004"));
 
-    assert_eq!(fixture.now(), started);
-    assert_eq!(&*fixture.terminated.borrow(), &[HOST, LEGACY, ENGINE, LEGACY_ENGINE]);
+    assert_eq!(fixture.now() - started, Duration::from_secs(3));
+    assert_eq!(&*fixture.foreground_requests.borrow(), &[DESKTOP]);
+    assert_eq!(&*fixture.terminated.borrow(), &[DESKTOP, HOST, LEGACY, ENGINE, LEGACY_ENGINE]);
     assert!(fixture.host_requests.borrow().is_empty(), "不要求旧后台实现新版维护协议");
     assert!(!fixture.open(CLI).unwrap().unwrap().exited.get());
-    assert!(!fixture.open(DESKTOP).unwrap().unwrap().exited.get());
+    assert!(fixture.open(DESKTOP).unwrap().unwrap().exited.get(), "确认安装后旧主窗口必须退出");
     assert!(!path.join("host-committed").exists());
     assert_eq!(fixture.gate.get(), 0);
     assert_eq!(fs::read(path.join("released")).unwrap(), b"21");
+}
+
+#[test]
+fn install_lets_the_old_window_close_without_force_and_leaves_other_windows_alone() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("maintenance-21-016");
+    fixture.process(11, fixture.running.join("other").join(DESKTOP_EXE), true);
+    fixture.process(12, fixture.running.join(DESKTOP_EXE), false);
+    fixture.release_when_ready(&path, true);
+    fixture.install(&path, None).unwrap();
+
+    assert_eq!(&*fixture.foreground_requests.borrow(), &[DESKTOP]);
+    assert!(fixture.open(DESKTOP).unwrap().unwrap().exited.get());
+    for pid in [11, 12] {
+        assert!(!fixture.open(pid).unwrap().unwrap().exited.get());
+    }
+    assert!(fixture.terminated.borrow().is_empty());
+}
+
+#[test]
+fn unresponsive_old_window_that_cannot_be_ended_does_not_block_isolated_install() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("maintenance-21-017");
+    fixture.foreground_busy.set(true);
+    fixture.release_when_ready(&path, true);
+    let started = fixture.now();
+    fixture.install(&path, None).unwrap();
+
+    assert_eq!(fixture.now() - started, Duration::from_secs(5));
+    assert_eq!(&*fixture.foreground_requests.borrow(), &[DESKTOP]);
+    assert_eq!(&*fixture.terminated.borrow(), &[DESKTOP]);
+    assert!(!fixture.open(DESKTOP).unwrap().unwrap().exited.get());
+    assert!(path.join("isolated").exists());
+    assert!(!path.join("rejected").exists());
+}
+
+#[test]
+fn old_window_releases_during_grace_without_ending_a_reused_pid() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("maintenance-21-018");
+    fixture.foreground_busy.set(true);
+    fixture.allow_termination.set(true);
+    fixture.release_when_ready(&path, true);
+    let original = fixture.open(DESKTOP).unwrap().unwrap();
+    let processes = Rc::clone(&fixture.processes);
+    *fixture.on_wait.borrow_mut() = Some(Box::new(move || {
+        original.exited.set(true);
+        let mut replacement = original;
+        replacement.started += 10;
+        replacement.exited = Rc::default();
+        processes.borrow_mut().retain(|process| process.id != DESKTOP);
+        processes.borrow_mut().push(replacement);
+    }));
+    fixture.install(&path, None).unwrap();
+
+    assert!(fixture.terminated.borrow().is_empty());
+    assert!(!fixture.open(DESKTOP).unwrap().unwrap().exited.get());
+    assert!(path.join("isolated").exists());
+}
+
+#[test]
+fn only_the_live_install_lease_can_authorize_the_new_controller_to_close_the_window() {
+    let fixture = Fixture::new();
+    let path = fixture.attempt_dir("maintenance-21-019");
+    let controller = path.join("JchTools-maintenance.exe");
+    fixture.process(KEEPER, controller, true);
+    let window = fixture.running.clone();
+    let attempt = Attempt::begin(&fixture, path.clone(), Intent {
+        id: "21-019".into(), target: None, owner: KEEPER, session: fixture.session().unwrap().into(),
+        root: window.clone(), running: window, installer: None, accepts_background: false,
+    }).unwrap();
+    *fixture.installer_exit.borrow_mut() = Some(Box::new(|_| Ok(false)));
+    assert!(installer_foreground_helper_with(&fixture, KEEPER).is_err());
+
+    let installer = fixture.open(INSTALLER).unwrap().unwrap();
+    save(&path, INSTALL_FOREGROUND, &ForegroundClose {
+        installer: INSTALLER, started: installer.started,
+    }).unwrap();
+    assert_eq!(installer_foreground_helper_with(&fixture, KEEPER).unwrap().id, KEEPER);
+    fixture.process(INSTALLER, installer.image, true);
+    assert!(installer_foreground_helper_with(&fixture, KEEPER).is_err());
+    drop(attempt);
+    assert!(installer_foreground_helper_with(&fixture, KEEPER).is_err());
 }
 
 #[test]
@@ -501,7 +596,7 @@ fn exit_between_snapshot_and_termination_never_kills_a_reused_pid() {
             original.exited.set(true);
             if reused { fixture.process(HOST, fixture.running.join(BACKGROUND_EXE), true); }
             Ok(())
-        });
+        }, || Ok(()));
         assert_eq!(stopped.is_err(), reused);
         assert!(fixture.terminated.borrow().is_empty());
         assert_eq!(fixture.open(HOST).unwrap().unwrap().exited.get(), !reused);

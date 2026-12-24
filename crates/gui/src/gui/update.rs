@@ -27,7 +27,7 @@ fn update_view(status: Status) -> UpdateView {
             format!("正在下载正式版 · {percent}%").into()
         }
         Status::Ready(version) => {
-            let message = format!("版本 {version} 已下载并验证。确认安装后，工具箱后台将自动停止，正在运行的任务可能中断。");
+            let message = format!("版本 {version} 已下载并验证。确认安装后，旧主窗口和后台会关闭，正在进行的工作可能中断。");
             view.version = version.into();
             message.into()
         }

@@ -186,9 +186,13 @@ impl<S: ExitSystem> Peer<'_, S> {
     }
 
     fn receive(&mut self) -> Result<String, String> {
+        self.receive_until(self.system.now() + Duration::from_secs(10))
+    }
+
+    fn receive_until(&mut self, deadline: Instant) -> Result<String, String> {
         receive_with(
             self.system,
-            self.system.now() + Duration::from_secs(10),
+            deadline,
             |buffer| {
                 if self.pipe.available()? == 0 {
                     return Ok(None);
@@ -205,11 +209,15 @@ impl<S: ExitSystem> Peer<'_, S> {
     }
 
     fn decide(&mut self, decision: u8) -> Result<(), String> {
+        self.decide_until(decision, self.system.now() + Duration::from_secs(10))
+    }
+
+    fn decide_until(&mut self, decision: u8, deadline: Instant) -> Result<(), String> {
         let reply = self
             .pipe
             .write_all(&[decision])
             .map_err(message)
-            .and_then(|()| self.receive());
+            .and_then(|()| self.receive_until(deadline));
         check_decision(decision, reply, self.exited())
     }
 }
@@ -504,6 +512,51 @@ fn wait_modules(clock: &impl Clock, modules: &LocalPreparation) -> Result<(), St
         clock.sleep(Duration::from_millis(30));
     }
     Ok(())
+}
+
+/// 安装已确认，不经空闲确认再次询问；只通知仍是原实例的旧窗口。
+pub(super) fn request_install_close(
+    directory: &Path,
+    pid: u32,
+    original: &OwnedHandle,
+    deadline: Instant,
+    active: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    request_install_close_with(&Windows, &super::key_at(directory)?, directory, pid, original, deadline, active)
+}
+
+fn request_install_close_with<S: ExitSystem>(
+    system: &S,
+    key: &str,
+    directory: &Path,
+    pid: u32,
+    original: &S::Process,
+    deadline: Instant,
+    active: &impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(mut peer) = connect(system, pid, key, directory)? else {
+        return Ok(());
+    };
+    if system.exited(original, 0) {
+        return Ok(());
+    }
+    let reply = peer.receive_until(deadline);
+    if system.exited(original, 0) {
+        return Ok(());
+    }
+    let reply = reply?;
+    if !reply.starts_with('P') {
+        return Err(reply.trim_start_matches('E').to_owned());
+    }
+    active()?;
+    // 原进程可能在连接或等待应答时退出。验证通过的连接不会改投复用此 PID 的进程。
+    if system.exited(original, 0) {
+        return Ok(());
+    }
+    if system.now() >= deadline {
+        return Err("旧主窗口关闭请求已超时".into());
+    }
+    peer.decide_until(b'S', deadline)
 }
 
 /// Freeze the other foreground windows during the same idle decision.

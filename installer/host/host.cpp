@@ -186,7 +186,7 @@ void renderPage(HWND window, const Wizard& wizard) {
     SendDlgItemMessageW(window, ID_PROGRESS, PBM_SETMARQUEE, running, 40);
     SetDlgItemTextW(window, ID_HEADING, selection ? L"安装选项" : confirm ? L"准备安装" : running ? L"正在安装" : L"安装完成");
     SetDlgItemTextW(window, ID_COPY, selection ? L"选择秒启工具箱的安装位置和快捷方式。" : confirm ?
-        L"安装将自动结束本工具箱的后台进程，在途任务可能中断。请保存工作后点击「安装」。" : running ?
+        L"安装会自动关闭旧主窗口并结束后台。正在进行的工作可能中断，请保存后点击「安装」。" : running ?
         L"正在部署并校验程序文件，请稍候。" : L"秒启工具箱已安装，可以从开始菜单打开。" );
     SetDlgItemTextW(window, IDOK, selection ? L"下一步(&N)" : confirm ? L"安装(&I)" : finished ? L"完成(&F)" : L"安装中");
     if (!running) {

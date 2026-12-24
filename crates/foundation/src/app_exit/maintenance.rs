@@ -17,6 +17,7 @@ const PLAN: &str = "stopped-host.json";
 const ACCEPTED: &str = "accepted";
 const RECOVER: &str = "recover";
 const TIMEOUT: Duration = Duration::from_secs(30);
+const INSTALL_FOREGROUND: &str = "install-foreground.json";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RecoveryModule { ScheduledTasks, CodeAgent, Clipboard }
@@ -26,6 +27,12 @@ pub struct RecoveryPlan {
     pub resident: bool,
     pub autostart: bool,
     pub modules: Vec<RecoveryModule>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ForegroundClose {
+    installer: u32,
+    started: u64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -67,6 +74,8 @@ trait MaintenanceSystem {
         &self, directory: &Path, active: impl Fn() -> Result<(), String>,
         stop: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String>;
+    fn close_foreground(&self, running: &Path, pid: u32, original: &Self::Process,
+        deadline: std::time::Instant, active: &impl Fn() -> Result<(), String>) -> Result<(), String>;
     fn stop_host(&self, running: &Path, pid: u32, request: &str) -> Result<(), String>;
     fn stop_modules(
         &self, gate: Self::Gate, snapshot: impl FnOnce() -> Result<(), String>,
@@ -104,7 +113,7 @@ impl MaintenanceSystem for Windows {
         // SAFETY: 成功打开的句柄只交给一个所有者。
         let target = unsafe { OwnedHandle::from_raw_handle(raw) };
         if exited(original, Duration::ZERO)? { return Ok(()); }
-        // SAFETY: 仅对安装已核实归属的后台/引擎使用此句柄。
+        // SAFETY: 仅对安装已核实归属的前台、后台或引擎使用此句柄。
         if unsafe { TerminateProcess(target.as_raw_handle(), 1) } == 0 {
             return Err(error(io::Error::last_os_error()));
         }
@@ -130,6 +139,10 @@ impl MaintenanceSystem for Windows {
         stop: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         coordinator::idle_windows(directory, active, stop)
+    }
+    fn close_foreground(&self, running: &Path, pid: u32, original: &OwnedHandle,
+        deadline: std::time::Instant, active: &impl Fn() -> Result<(), String>) -> Result<(), String> {
+        coordinator::request_install_close(running, pid, original, deadline, active)
     }
     fn stop_host(&self, running: &Path, pid: u32, request: &str) -> Result<(), String> {
         ControlEndpoint::Background.maintenance_at(running, pid, request, TIMEOUT).map(drop)
@@ -496,10 +509,7 @@ fn installer_helper(
         if !install { verify_cli_idle()?; }
         (intent.id, guard)
     } else {
-        let id = path.file_name().and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("maintenance-"))
-            .filter(|id| id.starts_with(&format!("{pid}-")) && id.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
-            .ok_or("安装器维护尝试标识无效")?;
+        let id = installer_attempt_id(path, pid)?;
         let intent = Intent {
             id: id.to_owned(), target: None, owner: system.pid(),
             session: system.session()?.to_owned(), root: root.clone(), running: running.clone(),
@@ -520,7 +530,14 @@ fn installer_helper(
     };
     active()?;
     if install {
-        if let Err(reason) = install::stop(system, &root, &running, &active) {
+        let authorize_foreground = || {
+            // 新旧版本的控制器字节不同；在现有租约内另行授权前台退出通道，不授权其他 IPC。
+            if parent.is_none() {
+                save(path, INSTALL_FOREGROUND, &ForegroundClose { installer: pid, started: system.birth(&process)? })?;
+            }
+            Ok(())
+        };
+        if let Err(reason) = install::stop(system, &root, &running, &active, authorize_foreground) {
             active()?;
             tracing::warn!(event = "maintenance_install_switch_required", reason = %crate::logging::safe_error(&reason));
             mark(path, "isolated", reason.as_bytes())?;
@@ -533,6 +550,13 @@ fn installer_helper(
     }
     drop(guard);
     release_installer(path, &operation_id, pid)
+}
+
+fn installer_attempt_id(path: &Path, pid: u32) -> Result<&str, String> {
+    path.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("maintenance-"))
+        .filter(|id| id.starts_with(&format!("{pid}-")) && id.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+        .ok_or_else(|| "安装器维护尝试标识无效".into())
 }
 
 fn acknowledge_installer(path: &Path, operation_id: &str, pid: u32, keeper: u32) -> Result<(), String> {
@@ -643,6 +667,40 @@ fn helper_process_with<S: MaintenanceSystem>(system: &S, pid: u32) -> Result<S::
         return Ok(process);
     }
     Err("进程不是本安装的维护工具".into())
+}
+
+/// 只用于前台退出监听；控制、卸载和后台仍沿用原有的维护工具校验。
+pub(super) fn installer_foreground_helper(pid: u32) -> Result<OwnedHandle, String> {
+    installer_foreground_helper_with(&Windows, pid)
+}
+
+fn installer_foreground_helper_with<S: MaintenanceSystem>(system: &S, pid: u32) -> Result<S::Process, String> {
+    let unverified = || "无法核实已确认安装的前台关闭请求".to_owned();
+    let process = system.open(pid)?.ok_or_else(unverified)?;
+    let image = same_session_image(system, &process)?;
+    let dir = image.parent().ok_or_else(unverified)?;
+    if image.file_name() != Some(std::ffi::OsStr::new("JchTools-maintenance.exe")) || !system.exiting()? {
+        return Err(unverified());
+    }
+    let intent = current_intent(system, dir)?;
+    let authorization: ForegroundClose = read(dir, INSTALL_FOREGROUND)?;
+    if intent.target.is_some()
+        || intent.owner != pid
+        || intent.id != installer_attempt_id(dir, authorization.installer)?
+        || system.parent(pid)? != authorization.installer
+    {
+        return Err(unverified());
+    }
+    let installer = system.open(authorization.installer)?.ok_or_else(unverified)?;
+    let _ = same_session_image(system, &installer)?;
+    if system.birth(&installer)? != authorization.started
+        || authorization.started >= system.birth(&process)?
+        || system.exited(&installer, Duration::ZERO)?
+    {
+        return Err(unverified());
+    }
+    verify_active(dir)?;
+    Ok(process)
 }
 
 fn helper_matches(image: &Path, path: &Path, desktop: &Path) -> Result<bool, String> {

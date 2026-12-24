@@ -1,5 +1,5 @@
-//! 确认安装后的停止策略：唯一短期限，以原进程句柄而不是空闲回执为准。
-use super::{canonical_dir, error, optional_file, MaintenanceSystem, OwnedHandle, BACKGROUND_EXE};
+//! 确认安装后的停止策略：先给旧主窗口短时收尾，再用原进程句柄核实退出。
+use super::{canonical_dir, error, optional_file, MaintenanceSystem, OwnedHandle, BACKGROUND_EXE, DESKTOP_EXE};
 use std::ffi::OsStr;
 use std::{fs, io};
 use std::os::windows::io::AsRawHandle;
@@ -13,6 +13,7 @@ use windows_sys::Win32::{
 pub(super) const PREVIOUS: &str = ".jchtools-previous-runtime";
 const LEGACY: &str = "snap-ocr-worker.exe";
 const ENGINE: &str = "xberg.exe";
+const FOREGROUND_GRACE: Duration = Duration::from_secs(3);
 const REAP: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(20);
 
@@ -131,6 +132,7 @@ fn log_unverified(pid: u32, reason: &str) {
 }
 
 struct Scan<P> {
+    foreground: Vec<Target<P>>,
     hosts: Vec<Target<P>>,
     engines: Vec<Target<P>>,
     unresolved: bool,
@@ -140,12 +142,12 @@ fn scan<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path, known_hos
     -> Result<Scan<S::Process>, String> {
     let mut entries = Vec::new();
     system.processes(|pid, name| {
-        if named(name, BACKGROUND_EXE) || named(name, LEGACY) || named(name, ENGINE) {
+        if named(name, DESKTOP_EXE) || named(name, BACKGROUND_EXE) || named(name, LEGACY) || named(name, ENGINE) {
             entries.push((pid, name.to_owned()));
         }
         Ok(())
     })?;
-    let mut scan = Scan { hosts: Vec::new(), engines: Vec::new(), unresolved: false };
+    let mut scan = Scan { foreground: Vec::new(), hosts: Vec::new(), engines: Vec::new(), unresolved: false };
     let mut engines = Vec::new();
     for (pid, name) in entries {
         let inspected = (|| -> Result<Option<(bool, Target<S::Process>)>, String> {
@@ -163,12 +165,13 @@ fn scan<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path, known_hos
                 return Ok(None);
             }
             if system.process_session(&target.handle)? != system.session()? {
-                return Err("该安装的后台映像仍被其他用户或会话使用".into());
+                return Err("该安装的程序映像仍被其他用户或会话使用".into());
             }
             Ok(Some((false, target)))
         })();
         match inspected {
             Ok(Some((true, engine))) => engines.push(engine),
+            Ok(Some((false, target))) if named(&name, DESKTOP_EXE) => scan.foreground.push(target),
             Ok(Some((false, host))) => scan.hosts.push(host),
             Ok(None) => (),
             Err(reason) => { log_unverified(pid, &reason); scan.unresolved = true; }
@@ -224,12 +227,35 @@ where S::Process: 'a {
 }
 
 pub(super) fn stop<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path,
-    active: impl Fn() -> Result<(), String>) -> Result<(), String> {
-    // 安装确认即授权结束本安装后台。一次快照绑定原进程句柄，不等待任何版本的控制协议。
+    active: impl Fn() -> Result<(), String>, authorize_foreground: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    // 安装确认即授权关闭本安装进程。保留原句柄；不把关闭请求的应答当作进程退出。
     let first = scan(system, root, running, None)?;
-    let targets = first.hosts.iter().chain(&first.engines);
-    let force_deadline = system.now() + REAP;
     verify_registration(system, root, running)?;
+    if !first.foreground.is_empty() {
+        active()?;
+        if let Err(reason) = authorize_foreground() {
+            tracing::warn!(event = "maintenance_foreground_close_receipt_failed",
+                reason = %crate::logging::safe_error(&reason));
+        }
+    }
+    let graceful_deadline = system.now() + FOREGROUND_GRACE;
+    for target in &first.foreground {
+        if system.now() >= graceful_deadline { break; }
+        active()?;
+        let remaining = graceful_deadline.saturating_duration_since(system.now());
+        tracing::info!(event = "maintenance_foreground_close_requested", peer_pid = target.pid,
+            program = %target.image.display(), timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX));
+        let directory = target.image.parent().ok_or("无法确认旧主窗口程序目录")?;
+        let result = system.close_foreground(directory, target.pid, &target.handle, graceful_deadline, &active);
+        match result {
+            Ok(()) => tracing::info!(event = "maintenance_foreground_close_sent", peer_pid = target.pid),
+            Err(reason) => tracing::warn!(event = "maintenance_foreground_close_unconfirmed",
+                peer_pid = target.pid, reason = %crate::logging::safe_error(&reason)),
+        }
+    }
+    let _ = all_exited(system, first.foreground.iter(), graceful_deadline);
+    let targets = first.foreground.iter().chain(&first.hosts).chain(&first.engines);
+    let force_deadline = system.now() + REAP;
     for target in targets.clone() {
         active()?;
         let terminal = (|| {
@@ -246,8 +272,11 @@ pub(super) fn stop<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path
     }
     let exited = all_exited(system, targets, force_deadline);
     let remaining = scan(system, root, running, Some(&first.hosts))?;
-    if !exited || remaining.unresolved || !remaining.hosts.is_empty() || !remaining.engines.is_empty() {
-        return Err("无法确认本安装原后台和引擎全部退出，需隔离部署".into());
+    if !exited || remaining.unresolved || !remaining.foreground.is_empty()
+        || !remaining.hosts.is_empty() || !remaining.engines.is_empty() {
+        return Err("无法确认本安装原主界面、后台和引擎全部退出，需隔离部署".into());
     }
+    tracing::info!(event = "maintenance_install_exit_confirmed", foreground = first.foreground.len(),
+        background = first.hosts.len(), engines = first.engines.len(), "本安装旧进程已退出");
     Ok(())
 }

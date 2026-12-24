@@ -320,6 +320,32 @@ impl ExitSystem for Fixture<'_> {
     }
 }
 
+#[test]
+fn install_close_commits_busy_window_only_while_the_installer_is_active() {
+    for active in [true, false] {
+        let fixture = Fixture::new([Script::new(15, "P文件转 Markdown\n".as_bytes())], &|| {});
+        let original = fixture.verified(15).unwrap();
+        let result = request_install_close_with(&fixture, "test-install", Path::new("fixture"), 15,
+            &original, fixture.now() + Duration::from_secs(3), &|| {
+                if active { Ok(()) } else { Err("安装已取消".into()) }
+            });
+        assert_eq!(original.sent.get(), active.then_some(b'S'));
+        assert_eq!(result, if active { Ok(()) } else { Err("安装已取消".into()) });
+    }
+}
+
+#[test]
+fn install_close_bounds_the_wait_for_a_window_that_does_not_reply() {
+    let fixture = Fixture::new([Script::new(15, b"")], &|| {});
+    let original = fixture.verified(15).unwrap();
+    let deadline = fixture.now() + Duration::from_secs(3);
+    let error = request_install_close_with(&fixture, "test-install", Path::new("fixture"), 15,
+        &original, deadline, &|| panic!("未应答不提交正常退出")).unwrap_err();
+    assert!(error.contains("超时"));
+    assert_eq!(original.sent.get(), None);
+    assert_eq!(fixture.now(), deadline);
+}
+
 fn no_local_tasks() -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }

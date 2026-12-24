@@ -484,7 +484,9 @@ fn start_listener(
             &PAUSED,
             &handler,
             verified_process,
-            maintenance::helper_process,
+            |pid| maintenance::helper_process(pid).or_else(|error| {
+                if broker { Err(error) } else { maintenance::installer_foreground_helper(pid) }
+            }),
         );
     })
 }
