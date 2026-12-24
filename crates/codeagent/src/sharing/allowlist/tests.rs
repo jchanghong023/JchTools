@@ -150,6 +150,13 @@ fn imports_account_and_optional_name_from_workbook() {
         entry("Demo2", None),
         entry("demo_007", Some("样例甲")),
     ]);
+    // 已有账号再次增量导入时，也应从公司表格的「中文名」列更新姓名。
+    write("账号", &rows.replace("姓名", "中文名").replace("样例甲", "样例乙"));
+    preview_from(&path, || check_center(true), local)
+        .unwrap()
+        .write(&mut db, false)
+        .unwrap();
+    assert_eq!(entries(&db).unwrap()[2], entry("demo_007", Some("样例乙")));
     write("其他", rows);
     assert!(xlsx::read(&path).is_err());
     for cell in [

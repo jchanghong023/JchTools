@@ -72,7 +72,7 @@ export component AllowlistPanel inherits Surface {
         }
         Divider { }
         if S.is-center && S.account-mode == "": Muted {
-            text: "导入表格须有「账号」列，可选「姓名」列；姓名仅供中心本机查看软件活跃。";
+            text: "须有「账号」列，可选「中文名」或「姓名」列。姓名仅在中心本机显示。";
             wrap: char-wrap; min-width: 0px;
         }
         if S.account-mode == "": HorizontalLayout { spacing: 8px; cross-axis-alignment: center;

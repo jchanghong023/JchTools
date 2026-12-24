@@ -119,7 +119,9 @@ fn sheet(xml: &str, strings: &[String]) -> Result<Option<Vec<Entry>>> {
                     Some("账号") if key.replace(previous).is_some() => {
                         return Err(AMBIGUOUS.into());
                     }
-                    Some("姓名") => duplicate_name_column |= name_header.replace(previous).is_some(),
+                    Some("中文名" | "姓名") => {
+                        duplicate_name_column |= name_header.replace(previous).is_some();
+                    }
                     _ => {}
                 }
                 continue;
@@ -149,7 +151,7 @@ fn sheet(xml: &str, strings: &[String]) -> Result<Option<Vec<Entry>>> {
         }
         if account_column.is_none() && key.is_some() {
             if duplicate_name_column {
-                return Err("找到多个「姓名」列，请仅保留一个姓名列。".into());
+                return Err("找到多个「姓名」列（含「中文名」），请只保留其中一列。".into());
             }
             name_column = name_header;
         }
