@@ -301,7 +301,7 @@ def sql_syntax() -> str:
     _ = legacy_tasks.executescript(read_text(scheduled / "storage/legacy_refresh.sql"))
     # MB-07：使用实际预约状态表验证后台及界面访问的 SQL。
     _ = conn.executescript(read_text(ROOT / "crates/meeting-booking/src/schema.sql"))
-    # CS-01、CS-12：共享服务使用两个独立的 SQLite 文件，不能与文件引擎的 metadata 表混用。
+    # 共享设置、中心账本与本机上报状态分库校验，不与文件引擎的 metadata 表混用。
     sharing = ROOT / "crates/codeagent/src/sharing"
     service = sharing / "service.rs"
     settings = sqlite3.connect(":memory:")
@@ -310,6 +310,10 @@ def sql_syntax() -> str:
     schema = read_text(sharing / "ledger.sql")
     _ = ledger.executescript(read_text(sharing / "allowlist.sql"))
     _ = ledger.executescript(schema)
+    usage = sharing / "software_usage"
+    _ = ledger.executescript(read_text(usage / "center.sql"))
+    attempts = sqlite3.connect(":memory:")
+    _ = attempts.executescript(read_text(usage / "attempts.sql"))
     # 旧记录、迁移中的工号映射和新账本各自使用对应阶段的表结构。
     legacy = sqlite3.connect(":memory:")
     migration = sqlite3.connect(":memory:")
@@ -347,11 +351,8 @@ def sql_syntax() -> str:
         elif path == ledger_dir / "migration.rs":
             database = migration
         elif path.is_relative_to(sharing):
-            database = (
-                ledger
-                if path.relative_to(sharing).parts[0] in {"ledger.rs", "ledger", "allowlist.rs", "allowlist", "http.rs"}
-                else settings
-            )
+            module = path.relative_to(sharing).parts[0].removesuffix(".rs")
+            database = ledger if module in {"ledger", "allowlist", "http", "software_usage"} else settings
         elif path in (history_path, fixture):
             database = history_db
         source = read_text(path)
@@ -363,6 +364,10 @@ def sql_syntax() -> str:
             # 同一文件里的测试可能使用另一份数据库夹具。
             if path == service and re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+allowed_accounts\b", raw):
                 target = ledger
+            if path == sharing / "http/connection_tests.rs" and re.search(r"\bFROM\s+settings\b", raw):
+                target = settings
+            if re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+software_usage_attempts\b", raw):
+                target = attempts
             try:
                 _ = target.execute("EXPLAIN " + raw, [None] * params)
             except sqlite3.Error as exc:
