@@ -137,6 +137,7 @@ fn requests_validate_git_availability_and_cache_creation() {
 #[test]
 fn successful_send_replaces_only_the_dedicated_branch_and_does_not_keep_body_in_cache() {
     let advertised = "a".repeat(64);
+    let fetched = "f".repeat(64);
     let known_blob = "b".repeat(64);
     let new_blob = "c".repeat(64);
     let new_tree = "d".repeat(64);
@@ -161,8 +162,8 @@ fn successful_send_replaces_only_the_dedicated_branch_and_does_not_keep_body_in_
                 reply("")
             }
             "fetch" => reply(""),
-            "rev-parse" => reply(&format!("{advertised}\n")),
-            "cat-file" => reply(&format!("tree {advertised}\n\n{V1_MARKER}\n")),
+            "rev-parse" => reply(&format!("{fetched}\n")),
+            "cat-file" => reply(&format!("tree {new_tree}\n\n{V1_MARKER}\n")),
             "ls-tree" => reply(&format!("100644 blob {known_blob}\t{V1_BODY}\0")),
             "hash-object" => {
                 assert_eq!(
@@ -183,6 +184,7 @@ fn successful_send_replaces_only_the_dedicated_branch_and_does_not_keep_body_in_
             }
             "push" => {
                 assert_eq!(&args[args.len() - 1], &format!("{new_commit}:{BRANCH}"));
+                assert!(args.contains(&format!("--force-with-lease={BRANCH}:{fetched}")));
                 assert!(!root.join(V2_BODY).exists());
                 played.send(std::mem::take(&mut operations)).unwrap();
                 reply("")
@@ -215,14 +217,33 @@ fn successful_send_replaces_only_the_dedicated_branch_and_does_not_keep_body_in_
 
 #[test]
 fn sender_never_pushes_over_an_ordinary_branch() {
-    let oid = "a".repeat(40);
+    let advertised = "a".repeat(40);
+    let fetched = "b".repeat(40);
+    let blob = "c".repeat(40);
+    let tree = "d".repeat(40);
+    let new_commit = "e".repeat(40);
+    let (pushed, pushes) = std::sync::mpsc::channel();
     let git = fixture(move |command, _, _, _| {
-        Ok(match git_args(command)[0].as_str() {
-            "ls-remote" => reply(&format!("{oid}\t{BRANCH}\n")),
+        let args = git_args(command);
+        Ok(match args[0].as_str() {
+            "ls-remote" => reply(&format!("{advertised}\t{BRANCH}\n")),
             "init" | "fetch" => reply(""),
-            "rev-parse" => reply(&format!("{oid}\n")),
-            "cat-file" => reply(&format!("tree {oid}\nparent {oid}\n\n{V2_MARKER}\n")),
-            other => panic!("must stop before {other}"),
+            "rev-parse" => reply(&format!("{fetched}\n")),
+            // 广告里的版本曾是有效快照，但实际下载的是普通分支的新提交。
+            "cat-file" if args[2] == advertised => reply(&format!("tree {tree}\n\n{V2_MARKER}\n")),
+            "cat-file" if args[2] == fetched => {
+                reply(&format!("tree {tree}\nparent {advertised}\n\n{V2_MARKER}\n"))
+            }
+            "ls-tree" => reply(&format!("100644 blob {blob}\t{V2_BODY}\0")),
+            "hash-object" => reply(&format!("{blob}\n")),
+            "update-index" => reply(""),
+            "write-tree" => reply(&format!("{tree}\n")),
+            "-c" => reply(&format!("{new_commit}\n")),
+            "push" => {
+                pushed.send(()).unwrap();
+                reply("")
+            }
+            other => panic!("unexpected Git operation: {other}"),
         })
     });
     let result = with_git(git, || {
@@ -232,7 +253,109 @@ fn sender_never_pushes_over_an_ordinary_branch() {
             &false.into(),
         )
     });
+    assert_eq!(pushes.try_iter().count(), 0, "普通分支不得被覆盖");
     assert_eq!(result.unwrap_err(), BAD_BRANCH);
+}
+
+#[test]
+fn send_protects_a_branch_created_after_probe() {
+    assert_push_conflict(None);
+}
+
+#[test]
+fn send_protects_a_branch_replaced_after_validation() {
+    assert_push_conflict(Some("a".repeat(40)));
+}
+
+fn assert_push_conflict(previous: Option<String>) {
+    let ordinary = "b".repeat(40);
+    let original = ordinary.clone();
+    let blob = "c".repeat(40);
+    let tree = "d".repeat(40);
+    let commit = "e".repeat(40);
+    let (pushed, pushes) = std::sync::mpsc::channel();
+    let git = fixture(move |command, _, _, _| {
+        let args = git_args(command);
+        Ok(match args[0].as_str() {
+            "ls-remote" => match &previous {
+                Some(id) => reply(&format!("{id}\t{BRANCH}\n")),
+                None => output(2, b"", b"", false),
+            },
+            "init" | "fetch" | "update-index" => reply(""),
+            "rev-parse" => reply(previous.as_ref().unwrap()),
+            "cat-file" => reply(&format!("tree {tree}\n\n{V2_MARKER}\n")),
+            "ls-tree" => reply(&format!("100644 blob {blob}\t{V2_BODY}\0")),
+            "hash-object" => reply(&blob),
+            "write-tree" => reply(&tree),
+            "-c" => reply(&commit),
+            "push" => {
+                // 推送时远端已变成普通分支。模拟 Git 对显式租约的检查。
+                let lease = format!("--force-with-lease={BRANCH}:");
+                let expected = args.iter().find_map(|arg| arg.strip_prefix(&lease));
+                if !args.iter().any(|arg| arg == "--force")
+                    && expected.is_some_and(|id| id != ordinary)
+                {
+                    assert_eq!(expected, Some(previous.as_deref().unwrap_or_default()));
+                    pushed.send(ordinary.clone()).unwrap();
+                    output(1, b"", b"! [rejected] HEAD -> jch-clipboard (stale info)", false)
+                } else {
+                    pushed.send(commit.clone()).unwrap();
+                    reply("")
+                }
+            }
+            other => panic!("unexpected Git operation: {other}"),
+        })
+    });
+    let result = with_git(git, || {
+        send(
+            "https://example.invalid/repo.git",
+            &[Arc::new(Item::Text("待发送正文".into()))],
+            &false.into(),
+        )
+    });
+    assert_eq!(pushes.try_recv().unwrap(), original, "不得覆盖普通分支");
+    assert!(pushes.try_recv().is_err(), "冲突后不得自动重推");
+    assert!(result.unwrap_err().contains("远端分支已变化"));
+}
+
+#[test]
+fn send_reports_remote_size_rejection_without_replaying_or_leaving_its_cache() {
+    let blob = "a".repeat(40);
+    let tree = "b".repeat(40);
+    let commit = "c".repeat(40);
+    let (pushed, pushes) = std::sync::mpsc::channel();
+    let git = fixture(move |command, _, _, _| {
+        Ok(match git_args(command)[0].as_str() {
+            "ls-remote" => output(2, b"", b"", false),
+            "init" | "update-index" => reply(""),
+            "hash-object" => reply(&format!("{blob}\n")),
+            "write-tree" => reply(&format!("{tree}\n")),
+            "-c" => reply(&format!("{commit}\n")),
+            "push" => {
+                pushed
+                    .send(command.get_current_dir().unwrap().to_path_buf())
+                    .unwrap();
+                output(1, b"", b"error: 413 request entity too large", false)
+            }
+            other => panic!("unexpected Git operation: {other}"),
+        })
+    });
+
+    let result = with_git(git, || {
+        send(
+            "https://example.invalid/repo.git",
+            &[Arc::new(Item::Text("待发送正文".into()))],
+            &AtomicBool::new(false),
+        )
+    });
+
+    assert_eq!(
+        result.unwrap_err(),
+        "发送内容失败：远端拒绝过大的请求，请缩减内容后再发送。"
+    );
+    let cache = pushes.try_recv().expect("应尝试一次推送");
+    assert!(pushes.try_recv().is_err(), "发送失败不得重复推送");
+    assert!(!cache.exists(), "失败后不得留下保存原件的临时对象库");
 }
 
 #[test]

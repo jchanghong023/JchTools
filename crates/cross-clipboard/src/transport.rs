@@ -42,23 +42,34 @@ pub(crate) fn latest(url: &str, cancel: &AtomicBool) -> Result<Option<String>, S
 pub fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Result<(), String> {
     wire::validate(items)?;
     let git = Session::new(url, cancel, false)?;
-    let (new, previous) = prepare_send(&git, items)?;
-    let mut command = git.push_command(&new, previous.as_deref())?;
-    git.push_once(&mut command)
-}
-
-fn prepare_send(
-    git: &Session<'_>,
-    items: &[Arc<Item>],
-) -> Result<(String, Option<String>), String> {
     let advertised = git.probe()?;
     git.init(advertised.as_deref())?;
-    if advertised.is_some() {
+    let previous = if advertised.is_some() {
         let fetched = git.fetch()?;
         git.clipboard_blob(&fetched)?;
-    }
+        Some(fetched)
+    } else {
+        None
+    };
     write_body(git.root.path(), items)?;
-    Ok((git.make_commit(V2_BODY, V2_MARKER)?, advertised))
+    let new = git.make_commit(V2_BODY, V2_MARKER)?;
+    let mut command = git.push_command(&new, previous.as_deref())?;
+    let span = tracing::info_span!(
+        "cross_clipboard_push",
+        request_id = %jchtools_foundation::logging::new_operation_id(),
+        attempt = 1,
+        branch = BRANCH,
+        expected_commit = previous.as_deref().unwrap_or("absent"),
+        new_commit = %new,
+    );
+    let _entered = span.enter();
+    tracing::info!(event = "cross_clipboard_push_started", "仅当远端仍为已核实的版本时发送");
+    let result = git.push_once(&mut command);
+    match &result {
+        Ok(()) => tracing::info!(event = "cross_clipboard_push_completed", "跨机剪贴板已发送"),
+        Err(error) => tracing::warn!(event = "cross_clipboard_push_failed", %error, "发送失败，不自动重推"),
+    }
+    result
 }
 
 pub(crate) fn receive(
@@ -376,8 +387,9 @@ impl<'a> Session<'a> {
         object_id(self.run("读取远端提交编号", &["rev-parse", "--verify", "FETCH_HEAD"])?)
     }
 
-    fn push_command(&self, new: &str, _previous: Option<&str>) -> Result<Command, String> {
-        let force = "--force";
+    fn push_command(&self, new: &str, previous: Option<&str>) -> Result<Command, String> {
+        // 空期望值要求远端分支仍不存在；已有分支只允许替换实际抓取并验证过的提交。
+        let lease = format!("--force-with-lease={BRANCH}:{}", previous.unwrap_or_default());
         let refspec = format!("{new}:{BRANCH}");
         self.execution_command(&[
             "push",
@@ -385,7 +397,7 @@ impl<'a> Session<'a> {
             "--recurse-submodules=no",
             "--no-signed",
             "--no-verify",
-            force,
+            &lease,
             "--",
             self.url,
             &refspec,
@@ -581,7 +593,9 @@ fn object_id(output: Vec<u8>) -> Result<String, String> {
 fn git_error(stage: &str, stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     let has = |patterns: &[&str]| patterns.iter().any(|pattern| text.contains(pattern));
-    let reason = if has(&[
+    let reason = if has(&["(stale info)"]) {
+        "远端分支已变化，本次未覆盖，请检查后重新发送。"
+    } else if has(&[
         "error: 413",
         "http 413",
         "payload too large",
