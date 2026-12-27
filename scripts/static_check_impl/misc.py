@@ -75,6 +75,7 @@ _REQUIREMENT_DOCS = [
     "openspec/specs/red-zone-clipboard/spec.md",
     "openspec/specs/proxy-management/spec.md",
     "openspec/specs/file-server/spec.md",
+    "openspec/specs/visual-file-transfer/spec.md",
 ]
 
 

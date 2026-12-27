@@ -362,6 +362,8 @@ def sql_syntax() -> str:
             if re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+codeagent_refresh\b", raw):
                 target = legacy_tasks
             # 同一文件里的测试可能使用另一份数据库夹具。
+            if path.is_relative_to(sharing / "scheduler") and re.search(r"\bFROM\s+probe_usage\b", raw):
+                target = ledger
             if path == service and re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+allowed_accounts\b", raw):
                 target = ledger
             if path == sharing / "http/connection_tests.rs" and re.search(r"\bFROM\s+settings\b", raw):

@@ -65,7 +65,11 @@ Windows x64 桌面工具箱，用来解压文件、整理目录、识别截图�
 
 还可以设置定时任务、预约内网会议室、记录最近 20 分钟的系统压力，或使用 [CodeAgent 凭据维护和模型共享](docs/codeagent-sharing-background.md)。
 
-**视觉传输**：仅在明确获准用远程画面传送文件时使用。发送端 `jchsend` 支持 Windows、Ubuntu 26 和 CentOS 7.9（无 GPU、软件绘制）：在 Windows 运行 `jchsend C:\文件\file.zip`，或把 Linux 单文件复制到可执行目录后运行 `./jchsend /文件绝对路径`，循环播放一个文件的动态码（最多 100 MB）。Windows 打开「开发 → 视觉传输」，点击「框选接收」并框住完整动态码。文件校验通过后保存到系统「下载 → 视觉传输」，遇同名文件自动加序号。需要中止时点击「停止」；若工具箱自动最小化，可从任务栏恢复。源码和构建脚本见 `tools/jchsend/`（`build.ps1` 生成 Windows 版本，`build.sh` 生成 Linux 版本）。
+**视觉传输**：仅在明确获准用远程画面传送文件时使用。独立发送端 `jchsend` 用软件绘制，无需 GPU，每次循环播放一个文件的动态码（最多 100 MB）。
+- Windows：发送端不随工具箱安装。在装有 Visual Studio C++ Build Tools 和 Windows SDK 的构建机上，从仓库根目录运行 `./tools/jchsend/build.ps1`。将 `tools/jchsend/bin/jchsend.exe` 单独复制到发送机，在该目录运行 `.\jchsend.exe C:\文件\file.zip`。
+- Ubuntu 26 或 CentOS 7.9：将 `tools/jchsend/build.sh` 生成的单文件或本次发布可选附带的 Linux 发送端复制到可执行目录，运行 `./jchsend /文件绝对路径`。
+- Windows 接收：打开「开发 → 视觉传输」，点击「框选接收」并框住完整动态码。文件校验通过后保存到系统「下载 → 视觉传输」，遇同名文件自动加序号。需要中止时点击「停止」；若工具箱自动最小化，可从任务栏恢复。
+- 文件名转为 UTF-8 后超过 255 字节（例如 84 个汉字再加 `.txt`）时，两端都需使用新版。新版接收端仍能读取旧发送端的动态码。
 
 [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md)：先在「设置」保存 WeLink 的 DB Key，再打开「开发 → WeLink 黄区转发」并点击「启动转发」。该功能仅使用已安装且获准的 GreeneTrans；不配置密钥不转发，保存也不会自动启动。关窗口不停止，点击「停止转发」才停止采集并保留未确认消息；下次手动启动会恢复这些待发项，不补发停机期间的新消息。「上传成功」表示 GreeneTrans 确认此包，不表示内网已收到。
 
@@ -200,7 +204,7 @@ python scripts/ut.py
 
 ## 需求与工程入口
 
-已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [视觉传输（待批准变更）](openspec/changes/add-visual-file-transfer/specs/visual-file-transfer/spec.md) · [文件服务器](openspec/specs/file-server/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md) · [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md) · [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md) · [代理管理](openspec/specs/proxy-management/spec.md)
+已批准需求以 [OpenSpec](openspec/specs/) 为准：[全局约束](openspec/specs/application-contract/spec.md) · [视觉传输](openspec/specs/visual-file-transfer/spec.md) · [文件服务器](openspec/specs/file-server/spec.md) · [文件整理](openspec/specs/directory-organization/spec.md) · [递归解压](openspec/specs/recursive-extraction/spec.md) · [MD 整理](openspec/specs/markdown-organization/spec.md) · [转 Markdown](openspec/specs/markdown-conversion/spec.md) · [截图 OCR](openspec/specs/screenshot-ocr/spec.md) · [共享引擎](openspec/specs/shared-inference/spec.md) · [Git](openspec/specs/git-file-publishing/spec.md) · [凭据维护](openspec/specs/codeagent-token-maintenance/spec.md) · [模型共享](openspec/specs/codeagent-model-sharing/spec.md) · [定时任务](openspec/specs/scheduled-tasks/spec.md) · [会议预约](openspec/specs/meeting-booking/spec.md) · [系统压力](openspec/specs/system-pressure-logging/spec.md) · [WeLink 黄区转发](openspec/specs/welink-forwarding/spec.md) · [红区粘贴板](openspec/specs/red-zone-clipboard/spec.md) · [代理管理](openspec/specs/proxy-management/spec.md)
 
 [CodeAgent 模型共享](docs/codeagent-sharing-background.md#中心模型目录与节点验证)由中心统一管理模型 ID 和默认项。普通电脑点击「测试连通性」即可同步目录；开启共享后自动用本机凭据逐项验证，只为通过的模型接单。自动验证消耗计入本机每日共享限额。
 
