@@ -91,10 +91,12 @@ impl Write for FailingWriter {
     }
 }
 
-struct FlushFailWriter;
+#[derive(Default)]
+struct FlushFailWriter(Vec<u8>);
 
 impl Write for FlushFailWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -208,8 +210,9 @@ fn interrupted_stdout_is_retried_when_the_command_was_not_cancelled() {
     impl Write for InterruptedOnce {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if let Some(stdout) = &mut self.0 {
-                stdout.extend_from_slice(bytes);
-                Ok(bytes.len())
+                let accepted = bytes.len().min(2);
+                stdout.extend_from_slice(&bytes[..accepted]);
+                Ok(accepted)
             } else {
                 self.0 = Some(Vec::new());
                 Err(io::ErrorKind::Interrupted.into())
@@ -225,7 +228,7 @@ fn interrupted_stdout_is_retried_when_the_command_was_not_cancelled() {
     let mut stderr = Vec::new();
     let code = run_inner(
         &args(&["--stdin", "--json"]),
-        &ok_recognize("result"),
+        &ok_recognize(" 中文\n第二行 "),
         || Ok(no_signal()),
         &|| jchtools_foundation::logging::FlushOnDrop,
         &mut stdout,
@@ -236,7 +239,7 @@ fn interrupted_stdout_is_retried_when_the_command_was_not_cancelled() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&stdout.0.expect("retried stdout"))
             .expect("complete JSON"),
-        serde_json::json!({"ok": true, "text": "result"})
+        serde_json::json!({"ok": true, "text": " 中文\n第二行 "})
     );
 }
 
@@ -505,7 +508,7 @@ fn stdout_flush_failure_on_help_initializes_diagnostics() {
     };
     let recognize = ok_recognize("");
     let argv = args(&["--help"]);
-    let mut stdout = FlushFailWriter;
+    let mut stdout = FlushFailWriter::default();
     let mut stderr: Vec<u8> = Vec::new();
     let code = run_inner(
         &argv,
@@ -519,6 +522,31 @@ fn stdout_flush_failure_on_help_initializes_diagnostics() {
     assert_eq!(calls.get(), 1);
     let text = String::from_utf8(stderr).expect("stderr");
     assert!(text.contains("无法写入标准输出"), "{text}");
+}
+
+#[test]
+fn recognition_flush_failure_returns_json_runtime_error_even_if_all_bytes_were_accepted() {
+    let mut stdout = FlushFailWriter::default();
+    let mut stderr = Vec::new();
+    let code = run_inner(
+        &args(&["--stdin", "--json"]),
+        &ok_recognize("recognized"),
+        || Ok(no_signal()),
+        &|| jchtools_foundation::logging::FlushOnDrop,
+        &mut stdout,
+        &mut stderr,
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&stdout.0).expect("written JSON"),
+        serde_json::json!({"ok": true, "text": "recognized"})
+    );
+    assert_eq!(code, 1);
+    let error: serde_json::Value = serde_json::from_slice(&stderr).expect("JSON error");
+    assert_eq!(error["ok"], false);
+    assert_eq!(error["error_kind"], "runtime");
+    assert!(error["error"]
+        .as_str()
+        .is_some_and(|message| message.contains("无法写入标准输出")));
 }
 
 #[test]

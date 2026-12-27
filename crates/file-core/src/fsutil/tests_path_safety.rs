@@ -547,13 +547,23 @@ fn cross_volume_move_preserves_times_and_never_overwrites() {
 #[test]
 fn cross_volume_move_retains_both_copies_when_source_cannot_be_deleted() {
     use super::moveops::move_file_with_rename;
-    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::{
+        os::windows::fs::OpenOptionsExt as _,
+        time::{Duration, UNIX_EPOCH},
+    };
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     let target = temp.path().join("target");
     fs::write(&source, b"payload").unwrap();
+    let modified = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
     let handle = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -564,6 +574,11 @@ fn cross_volume_move_retains_both_copies_when_source_cannot_be_deleted() {
     drop(handle);
     assert_eq!(fs::read(&source).unwrap(), b"payload");
     assert_eq!(fs::read(&target).unwrap(), b"payload");
+    assert_eq!(
+        fs::metadata(&target).unwrap().modified().unwrap(),
+        modified,
+        "删除源文件失败时，已保留的目标副本仍应具有原修改时间"
+    );
 }
 
 #[test]

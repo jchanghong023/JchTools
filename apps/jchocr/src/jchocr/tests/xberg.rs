@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::super::cli::{Failure, Input};
+use super::super::cli::{read_input_stream, Failure, Input};
 use super::super::xberg::{
     map_engine_response, recognize_with, selected_xberg, selected_xberg_with, RecognizeDeps,
 };
@@ -351,7 +351,6 @@ fn recognize_empty_local_image_is_rejected_before_engine_selection() {
     };
     let fetch =
         |_url: String| -> Result<Vec<u8>, Failure> { panic!("local input must not be downloaded") };
-    let local = |_input: Input| -> Result<Vec<u8>, Failure> { Ok(Vec::new()) };
     let ensure = no_ensure();
     let request = |_root: &Path,
                    _value: serde_json::Value,
@@ -360,25 +359,29 @@ fn recognize_empty_local_image_is_rejected_before_engine_selection() {
      -> Result<serde_json::Value, String> {
         panic!("empty image must not reach the engine")
     };
-    let deps = RecognizeDeps {
-        selected: &selected,
-        fetch: &fetch,
-        local: &local,
-        ensure: &ensure,
-        request: &request,
-    };
-    let error = recognize_with(
-        Input::Base64("".into()),
-        &deps,
-        &AtomicBool::new(false),
-    )
-        .err()
-        .expect("empty image");
-    assert_eq!(
-        failure_parts(&error),
-        (2, "input", "input_validation", Some("empty_image"))
-    );
-    assert!(error.message.contains("图片内容为空"), "{}", error.message);
+    for (input, stream) in [
+        (Input::Stdin, &b""[..]),
+        (Input::Base64("-".into()), &b" \t\r\n"[..]),
+        (Input::Base64("".into()), &b""[..]),
+    ] {
+        let cancelled = AtomicBool::new(false);
+        let local = |input| {
+            read_input_stream(input, &mut std::io::Cursor::new(stream), &cancelled)
+        };
+        let deps = RecognizeDeps {
+            selected: &selected,
+            fetch: &fetch,
+            local: &local,
+            ensure: &ensure,
+            request: &request,
+        };
+        let error = recognize_with(input, &deps, &cancelled).expect_err("empty image");
+        assert_eq!(
+            failure_parts(&error),
+            (2, "input", "input_validation", Some("empty_image"))
+        );
+        assert!(error.message.contains("图片内容为空"), "{}", error.message);
+    }
 }
 
 #[test]

@@ -52,25 +52,47 @@ fn release_selection_compares_all_numeric_segments_and_rejects_other_channels() 
         assert_eq!(selected.as_deref(), update);
     }
 
-    for (field, invalid) in [
-        ("schema", json!(2)),
-        ("channel", json!("debug")),
-        ("platform", json!("windows-arm64")),
-        ("version", json!("1.10.0-SNAPSHOT")),
-        ("version", json!("1.10.0-rc.1")),
-        ("version", json!("1.10")),
-        ("version", json!("01.10.0")),
+    let unsupported = "不是受支持的 Windows x64 正式版清单";
+    let invalid_version = "正式版版本号无效";
+    let invalid_artifact = "正式版安装包坐标无效";
+    let invalid_integrity = "安装包大小或 SHA-256 无效";
+    for (field, invalid, reason) in [
+        ("schema", json!(2), unsupported),
+        ("channel", json!("debug"), unsupported),
+        ("platform", json!("windows-arm64"), unsupported),
+        ("version", json!("1.10.0-SNAPSHOT"), invalid_version),
+        ("version", json!("1.10.0-rc.1"), invalid_version),
+        ("version", json!("1.10"), invalid_version),
+        ("version", json!("01.10.0"), invalid_version),
         (
             "artifact",
             json!("../installer/1.10.0/installer-1.10.0.exe"),
+            invalid_artifact,
         ),
-        ("artifact", json!("installer%2f1.10.0/installer-1.10.0.exe")),
-        ("artifact", json!("https://github.com/installer.exe")),
-        ("artifact", json!("installer/1.9.9/installer-1.9.9.exe")),
-        ("size", json!(0)),
-        ("sha256", json!("A".repeat(64))),
+        (
+            "artifact",
+            json!("installer%2f1.10.0/installer-1.10.0.exe"),
+            invalid_artifact,
+        ),
+        (
+            "artifact",
+            json!("https://github.com/installer.exe"),
+            invalid_artifact,
+        ),
+        (
+            "artifact",
+            json!("installer/1.9.9/installer-1.9.9.exe"),
+            invalid_artifact,
+        ),
+        ("size", json!(0), invalid_integrity),
+        ("sha256", json!("A".repeat(64)), invalid_integrity),
     ] {
-        let mut candidate = index("1.10.0", PAYLOAD);
+        let mut candidate = if field == "version" {
+            // 安装包坐标与版本字段一致，确保只因版本格式被拒绝。
+            index(invalid.as_str().unwrap(), PAYLOAD)
+        } else {
+            index("1.10.0", PAYLOAD)
+        };
         candidate[field] = invalid;
         let result = check_with(
             dir.path(),
@@ -82,8 +104,60 @@ fn release_selection_compares_all_numeric_segments_and_rejects_other_channels() 
                 Ok(Cursor::new(candidate.to_string().into_bytes()))
             },
         );
-        assert!(result.is_err(), "{candidate}");
+        let error = result.expect_err("无效清单必须拒绝，而不是判定已是最新版");
+        assert!(error.contains(reason), "{candidate}: {error}");
     }
+}
+
+#[test]
+fn failed_ready_index_publish_keeps_previous_update_and_retry_reuses_verified_download() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let previous_package = cache_fixture(dir, NEXT, PAYLOAD);
+    let previous_index = fs::read(dir.join(READY_INDEX)).unwrap();
+    let blocked = dir.join("stable-index.part");
+    fs::create_dir(&blocked).unwrap();
+    let unrelated = blocked.join("unrelated.txt");
+    fs::write(&unrelated, b"keep this").unwrap();
+
+    const RELEASE: &str = "201.0.0";
+    let new_payload = b"next verified installer";
+    let new_index = index(RELEASE, new_payload).to_string();
+    let downloaded = Cell::new(false);
+    let check = || {
+        check_with(
+            dir,
+            &AtomicBool::new(false),
+            |_, _| {},
+            APP_VERSION,
+            |coordinate, _| {
+                if coordinate == INDEX {
+                    return Ok(Cursor::new(new_index.as_bytes()));
+                }
+                assert_eq!(coordinate, "installer/201.0.0/installer-201.0.0.exe");
+                assert!(!downloaded.replace(true), "重试应复用已通过验证的安装包");
+                Ok(Cursor::new(new_payload.as_slice()))
+            },
+        )
+    };
+
+    let failure = check().unwrap_err();
+    assert!(
+        failure.contains("无法安全打开更新缓存") || failure.contains("更新缓存不是普通文件"),
+        "{failure}"
+    );
+    assert!(downloaded.get(), "须先下载新包，再因缓存索引无法发布而失败");
+    assert_eq!(fs::read(dir.join(READY_INDEX)).unwrap(), previous_index);
+    assert_eq!(fs::read(previous_package).unwrap(), PAYLOAD);
+    assert_eq!(ready(dir).unwrap().as_deref(), Some(NEXT));
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep this");
+
+    fs::remove_file(unrelated).unwrap();
+    fs::remove_dir(blocked).unwrap();
+    assert_eq!(check().unwrap().as_deref(), Some(RELEASE));
+    assert_eq!(ready(dir).unwrap().as_deref(), Some(RELEASE));
+    let (path, _) = verified(dir, RELEASE).unwrap();
+    assert_eq!(fs::read(path).unwrap(), new_payload);
 }
 
 #[test]

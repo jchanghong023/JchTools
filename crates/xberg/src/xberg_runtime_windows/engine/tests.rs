@@ -1289,6 +1289,60 @@ fn migration_reports_target_reap_and_old_root_restart_failures() {
 }
 
 #[test]
+fn migration_save_failure_restores_media_on_the_old_root() {
+    let old = tempfile::tempdir().expect("隔离旧运行目录");
+    let target = tempfile::tempdir().expect("隔离新运行目录");
+    install_fixture(old.path(), true);
+    install_fixture(target.path(), true);
+    let (old_engine, old_worker) = fake_engine(old.path(), 55);
+    let (target_process, target_worker) = worker_process(56, Some(valid_capabilities()));
+    let (restored_process, restored_worker) = worker_process(57, None);
+    let mut target_process = Some(target_process);
+    let mut restored_process = Some(restored_process);
+    let mut slot = Some(old_engine);
+
+    let error = activate_runtime_with(
+        &mut slot,
+        target.path(),
+        true,
+        RECEIVE_TIMEOUT,
+        |root| {
+            if root == target.path() {
+                assert_eq!(old_worker.operations(), ["probe", "kill", "wait"]);
+                return Ok(launch(root, target_process.take().expect("目标仅启动一次")));
+            }
+            assert_eq!(root, old.path());
+            assert_eq!(target_worker.operations(), ["probe", "kill", "wait"]);
+            Ok(launch(
+                root,
+                restored_process.take().expect("旧目录仅恢复一次"),
+            ))
+        },
+        |root| {
+            assert_eq!(root, target.path());
+            assert_eq!(target_worker.recv_request()["command"], "capabilities");
+            Err("写入来源失败".into())
+        },
+    )
+    .expect_err("保存失败不得报告迁移成功");
+    assert!(
+        error.contains("原配置保留") && error.contains("写入来源失败"),
+        "{error}"
+    );
+
+    let restored = slot.expect("迁移保存失败后必须恢复服务");
+    assert_eq!(restored.root, old.path());
+    let response = restored
+        .submit(json!({"id":"media-after-rollback","command":"transcribe"}))
+        .expect("旧目录仍可受理转录");
+    assert_eq!(restored_worker.recv_request()["command"], "transcribe");
+    restored_worker.respond(json!({
+        "id":"media-after-rollback","ok":true,"markdown":"旧目录转录结果"
+    }));
+    assert_eq!(receive(&response)["markdown"], "旧目录转录结果");
+}
+
+#[test]
 fn activation_refuses_candidate_that_lost_communication_before_the_handshake() {
     let root = tempfile::tempdir().expect("隔离运行目录");
     install_fixture(root.path(), false);

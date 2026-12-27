@@ -1,8 +1,11 @@
 use super::{
-    empty_page, prepared, response, running_task, sample, session, set_clock, two_rooms, Calls, B,
-    REQUEST_TIMES,
+    empty_page, prepared, response, running_task, sample, session, session_with, set_clock,
+    two_rooms, Calls, Mock, B, REQUEST_TIMES,
 };
-use crate::{api::Error, store, worker, Phase, Task};
+use crate::{
+    api::{Error, Reply, Response, Transport},
+    store, worker, Phase, Task,
+};
 use serde_json::{json, Value};
 
 #[test]
@@ -406,6 +409,74 @@ fn stop_deadline_and_account_change_prevent_lookup() -> crate::Result<()> {
             assert_eq!(saved.phase, Phase::Running);
             assert_eq!(saved.account, "sample");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_during_submission_settles_only_the_inflight_booking() -> crate::Result<()> {
+    struct StopBeforeReply {
+        transport: Mock,
+        task_id: String,
+    }
+
+    impl Transport for StopBeforeReply {
+        fn request(
+            &mut self,
+            url: &url::Url,
+            headers: &str,
+            body: Option<&[u8]>,
+        ) -> Reply<Response> {
+            if url.path().ends_with("/bookings") {
+                let db = store::connect().map_err(|_| Error::Protocol)?;
+                let sent = store::read(&db).map_err(|_| Error::Protocol)?;
+                assert_eq!(sent.phase, Phase::Running);
+                assert_eq!(sent.room_id, "17");
+                assert!(sent.pending.is_some(), "发送前必须持久保存提交");
+                assert_eq!(crate::stop(&self.task_id), Ok(()));
+                let stopping = store::read(&db).map_err(|_| Error::Protocol)?;
+                assert_eq!(stopping.phase, Phase::Stopping);
+                assert_eq!(stopping.next, 0);
+                assert_eq!(stopping.pending, sent.pending);
+            }
+            self.transport.request(url, headers, body)
+        }
+    }
+
+    for (reply, expected) in [
+        (response(200, json!({"code":0})), Phase::Success),
+        (response(503, Value::Null), Phase::Stopped),
+    ] {
+        let task = running_task()?;
+        let calls = Calls::default();
+        let mut client = session_with(vec![two_rooms(), reply], &calls, |transport| {
+            Box::new(StopBeforeReply {
+                transport,
+                task_id: task.id.clone(),
+            })
+        });
+        let outcome = worker::round(&mut client, &task)?;
+        assert!(matches!(
+            (expected, outcome),
+            (Phase::Success, worker::Outcome::Success) | (Phase::Stopped, worker::Outcome::Stop)
+        ));
+        let saved = store::read(&store::connect()?)?;
+        assert_eq!(saved.phase, expected);
+        assert_eq!(saved.room_id, "17");
+        assert_eq!(saved.rounds, 1);
+        assert_eq!(saved.next, 0);
+        assert!(saved.pending.is_none());
+        let calls = calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(path, _, _)| path.ends_with("/bookings"))
+                .count(),
+            1
+        );
+        assert!(!calls
+            .iter()
+            .any(|(path, _, _)| path.ends_with("spans:search")));
     }
     Ok(())
 }

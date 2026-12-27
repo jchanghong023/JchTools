@@ -81,27 +81,36 @@ fn f02_keeps_link_temps_below_nonrecursive_scope() {
     assert!(residue.exists(), "非递归范围之外的深层残留不得删除（S-01）");
 }
 
-// 覆盖 S-01（回归：用户已请求停止时不清理残留——本次执行的删除授权尚未生效）
+// 覆盖 C-07/C-10/S-02：确认后若已请求停止，不执行计划也不做最终空目录清理。
 #[test]
 fn f02_keeps_link_temps_when_stop_requested_before_apply() {
     let f = Fixture::new();
     let keeper = f.root.join("keeper.txt");
     fs::write(&keeper, "唯一内容").unwrap();
     let residue = make_stale_link_temp(&f.root, &keeper, "cancel");
+    let junk = f.write_now("Thumbs.db", b"planned deletion");
+    let empty = f.root.join("empty");
+    fs::create_dir(&empty).unwrap();
 
     let task = prepare_at(&f.root, Config::default(), Context::default(), &f.state).unwrap();
+    assert_eq!(task.summary.planned_delete, 1);
     let control = Control::default();
     control.cancel();
     let cancelled = Context {
         control: Arc::new(control),
         events: None,
     };
-    let result = apply(&task.directory, cancelled);
-    assert!(result.is_err(), "已请求停止的任务必须失败收尾，不得报成功");
-    assert!(
-        residue.exists(),
-        "已请求停止时不得清理残留（用户尚未授权本次执行的任何删除）"
-    );
+    let error = apply(&task.directory, cancelled).unwrap_err();
+    assert!(error.to_string().contains("任务已取消"), "{error:#}");
+    let db = Database::open_existing(&task.directory).unwrap();
+    assert_eq!(db.get::<String>("status").unwrap(), "cancelled");
+    let summary = db.summary().unwrap();
+    assert_eq!(summary.errors, task.summary.errors);
+    assert_eq!(summary.deleted, 0);
+    assert_eq!(fs::read(&junk).unwrap(), b"planned deletion");
+    assert_eq!(fs::read(&keeper).unwrap(), "唯一内容".as_bytes());
+    assert_eq!(fs::read(&residue).unwrap(), "唯一内容".as_bytes());
+    assert!(empty.is_dir(), "取消后也不得清理实际为空的目录");
 }
 
 // 覆盖 C-01 / C-04 / C-05 / S-01；保留历史用例名，但夹具没有注册工具残留。

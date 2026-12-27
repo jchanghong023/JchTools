@@ -139,6 +139,21 @@ fn preflight_stale_results_do_not_consume_options_and_closing_prevents_launch() 
 }
 
 #[test]
+fn preflight_success_during_tray_shutdown_cannot_start_a_conversion() {
+    let (pump, ui) = fixture();
+    ui.set_active_page(PageKey::MarkdownConverter);
+    preflight(&pump, &ui, true);
+
+    send(&pump, Event::Status("CONVERTER_PREFLIGHT|1|1|".into()));
+    ui.stopping.set(true);
+    pump.drain(&ui);
+
+    assert!(effects(&ui).is_empty(), "托盘退出期间不得开始转换或由前台单独退出");
+    assert!(!ui.get_convert_preparing());
+    assert!(ui.convert_status.borrow().contains("随后关闭"));
+}
+
+#[test]
 fn preflight_distinguishes_cancel_from_failure_on_and_off_converter_page() {
     let (pump, ui) = fixture();
     preflight(&pump, &ui, true);

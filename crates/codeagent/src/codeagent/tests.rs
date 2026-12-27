@@ -285,7 +285,7 @@ fn credential_sync_writes_only_when_registry_value_needs_replacement() {
     use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_MORE_DATA};
     const TOKEN: &str = "新😀";
     const PREVIOUS_TOKEN: &str = "旧😀";
-    let token = wide(TOKEN);
+    const TOKEN_UTF16: [u16; 4] = [0x65b0, 0xd83d, 0xde00, 0];
     let other = wide(PREVIOUS_TOKEN);
     let short = wide("旧");
     let root = tempfile::tempdir().unwrap();
@@ -296,7 +296,7 @@ fn credential_sync_writes_only_when_registry_value_needs_replacement() {
     let base = RegistryProbe {
         query_code: ERROR_SUCCESS,
         kind: REG_SZ,
-        current: &token,
+        current: &TOKEN_UTF16,
         read_code: ERROR_SUCCESS,
         read_kind: REG_SZ,
         write_code: ERROR_SUCCESS,
@@ -304,16 +304,53 @@ fn credential_sync_writes_only_when_registry_value_needs_replacement() {
     };
     use CheckResult::{RegistryFailed, Unchanged, Updated};
     let cases = [
-        (Ok(RegistryProbe { ..base }), Unchanged),
-        (Ok(RegistryProbe { current: &other, ..base }), Updated),
-        (Ok(RegistryProbe { current: &short, ..base }), Updated),
-        (Ok(RegistryProbe { query_code: ERROR_FILE_NOT_FOUND, ..base }), Updated),
-        (Ok(RegistryProbe { kind: 0, ..base }), Updated),
-        (Ok(RegistryProbe { read_kind: 0, ..base }), Updated),
-        (Ok(RegistryProbe { query_code: ERROR_ACCESS_DENIED, ..base }), RegistryFailed),
-        (Ok(RegistryProbe { read_code: ERROR_MORE_DATA, ..base }), RegistryFailed),
-        (Ok(RegistryProbe { current: &other, write_code: ERROR_ACCESS_DENIED, ..base }), RegistryFailed),
-        (Err(ERROR_ACCESS_DENIED), RegistryFailed),
+        (Ok(RegistryProbe { ..base }), Ok(Unchanged)),
+        (
+            Ok(RegistryProbe {
+                current: &other,
+                ..base
+            }),
+            Ok(Updated),
+        ),
+        (
+            Ok(RegistryProbe {
+                current: &short,
+                ..base
+            }),
+            Ok(Updated),
+        ),
+        (
+            Ok(RegistryProbe {
+                query_code: ERROR_FILE_NOT_FOUND,
+                ..base
+            }),
+            Ok(Updated),
+        ),
+        (Ok(RegistryProbe { kind: 0, ..base }), Ok(Updated)),
+        (Ok(RegistryProbe { read_kind: 0, ..base }), Ok(Updated)),
+        (
+            Ok(RegistryProbe {
+                query_code: ERROR_ACCESS_DENIED,
+                ..base
+            }),
+            Err(("查询长度", ERROR_ACCESS_DENIED)),
+        ),
+        (
+            Ok(RegistryProbe {
+                read_code: ERROR_MORE_DATA,
+                ..base
+            }),
+            Err(("读取", ERROR_MORE_DATA)),
+        ),
+        (
+            Ok(RegistryProbe {
+                current: &other,
+                write_code: ERROR_ACCESS_DENIED,
+                ..base
+            }),
+            Err(("写入", ERROR_ACCESS_DENIED)),
+        ),
+        (Err(ERROR_ACCESS_DENIED), Err(("打开", ERROR_ACCESS_DENIED))),
     ];
     for (entry, expected) in cases {
         let outcome = synchronize(
@@ -325,15 +362,29 @@ fn credential_sync_writes_only_when_registry_value_needs_replacement() {
                 entry
             }),
         );
-        if expected == RegistryFailed {
-            let error = outcome.unwrap_err();
-            assert_eq!(error.result, expected);
-            assert!(error.detail.contains("Windows 错误码"));
-            assert!(!error.detail.contains(TOKEN) && !error.detail.contains(PREVIOUS_TOKEN));
-        } else {
-            assert_eq!(outcome.unwrap(), expected);
+        match expected {
+            Err((stage, code)) => {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.result, RegistryFailed);
+                assert!(
+                    error.detail.contains(&format!("{stage} HKCU\\Environment")),
+                    "{}",
+                    error.detail
+                );
+                assert!(
+                    error.detail.contains(&format!("Windows 错误码 {code}）")),
+                    "{}",
+                    error.detail
+                );
+                assert!(!error.detail.contains(TOKEN) && !error.detail.contains(PREVIOUS_TOKEN));
+            }
+            Ok(expected) => assert_eq!(outcome.unwrap(), expected),
         }
-        let expected_write = if expected == Updated { token.as_slice() } else { &[] };
+        let expected_write = if expected == Ok(Updated) {
+            TOKEN_UTF16.as_slice()
+        } else {
+            &[]
+        };
         assert_eq!(written.take(), expected_write);
     }
 }

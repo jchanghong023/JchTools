@@ -269,17 +269,19 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
     };
     settings.save(&path).unwrap();
     let closed = Mutex::new(false);
+    let receive = |repo: &str, text: &str| {
+        deliver(
+            &path,
+            repo,
+            "oid-7",
+            vec![Item::Text(text.into())],
+            &AtomicBool::new(false),
+            &closed,
+        )
+    };
 
     crate::script_clipboard(vec![crate::ClipboardScript::Written]);
-    let Receipt::Written(received) = deliver(
-        &path,
-        "repo-x",
-        "oid-7",
-        vec![Item::Text("你好".into())],
-        &AtomicBool::new(false),
-        &closed,
-    )
-    .unwrap() else {
+    let Receipt::Written(received) = receive("repo-x", "你好").unwrap() else {
         panic!("最新消息未写入剪贴板");
     };
     assert_eq!(received.text, "你好");
@@ -290,6 +292,26 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
         Some("oid-7")
     );
     assert_eq!(crate::clipboard_last_text(), "你好");
+
+    // 后续接收只依靠落盘记录。同仓库重复检查不写入，换仓库后同编号可正常交付。
+    crate::script_clipboard(vec![crate::ClipboardScript::Written]);
+    assert!(matches!(
+        receive("repo-x", "你好"),
+        Ok(Receipt::AlreadyReceived)
+    ));
+    assert_eq!(crate::clipboard_calls(), 0);
+
+    let another = Settings {
+        repository: "repo-y".into(),
+        ..Settings::default()
+    };
+    another.save_configuration(&path).unwrap();
+    assert!(matches!(receive("repo-y", "你好"), Ok(Receipt::Written(_))));
+    assert_eq!(crate::clipboard_calls(), 1);
+    let saved = Settings::load(&path).unwrap();
+    for key in [settings.key(), another.key()] {
+        assert_eq!(saved.received.get(&key).map(String::as_str), Some("oid-7"));
+    }
 }
 
 fn deny_progress_replacement(path: &Path) -> File {
@@ -453,6 +475,39 @@ fn deliver_cancellation_before_write_leaves_same_message_eligible_after_resuming
     crate::script_clipboard(vec![crate::ClipboardScript::Written]);
     assert!(matches!(receive(&AtomicBool::new(false)), Ok(Receipt::Written(_))));
     assert_eq!(crate::clipboard_last_text(), "取消后仍可接收");
+}
+
+#[test]
+fn cancelling_a_new_delivery_keeps_the_previous_unconfirmed_message_from_replaying() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cross.json");
+    let mut settings = Settings {
+        repository: "repo-x".into(),
+        ..Settings::default()
+    };
+    let key = settings.key();
+    settings.pending.insert(key, "unknown".into());
+    settings.save(&path).unwrap();
+
+    let closed = Mutex::new(false);
+    let receive = |id: &str| {
+        deliver(
+            &path,
+            "repo-x",
+            id,
+            vec![Item::Text(id.into())],
+            &AtomicBool::new(false),
+            &closed,
+        )
+    };
+    crate::script_clipboard(vec![crate::ClipboardScript::BeforeWriteCancelled]);
+    assert_eq!(receive("new").err().as_deref(), Some("已取消接收"));
+
+    crate::script_clipboard(vec![crate::ClipboardScript::Written]);
+    assert!(matches!(receive("unknown"), Ok(Receipt::Interrupted)));
+    assert_eq!(crate::clipboard_calls(), 0, "旧消息不得再次写入剪贴板");
+    assert!(matches!(receive("new"), Ok(Receipt::Written(_))));
+    assert_eq!(crate::clipboard_last_text(), "new");
 }
 
 #[test]

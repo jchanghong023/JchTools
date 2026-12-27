@@ -98,6 +98,14 @@ impl Transport for Mock {
 }
 
 pub(super) fn session(extra: Vec<Response>, calls: &Calls) -> Client {
+    session_with(extra, calls, |mock| Box::new(mock))
+}
+
+fn session_with(
+    extra: Vec<Response>,
+    calls: &Calls,
+    transport: impl FnOnce(Mock) -> Box<dyn Transport>,
+) -> Client {
     let mut replies = VecDeque::from([
         response(200, json!({"statusCode":"0"})),
         Response {
@@ -115,7 +123,7 @@ pub(super) fn session(extra: Vec<Response>, calls: &Calls) -> Client {
     ]);
     replies.extend(extra);
     Client::new(
-        Box::new(Mock {
+        transport(Mock {
             replies,
             calls: Rc::clone(calls),
         }),

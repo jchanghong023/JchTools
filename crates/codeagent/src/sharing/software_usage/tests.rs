@@ -100,17 +100,26 @@ fn daily_attempt_is_consumed_before_transport_even_on_timeout() {
             run_day,
             |account, day| claim(&path, account, day).map_err(|error| error.to_string()),
             |submission| {
-                assert!(submission.account.eq_ignore_ascii_case("demo_001"));
+                assert_eq!(Some(submission.account.as_ref()), account);
                 assert_eq!(submission.product, PRODUCT);
                 assert_eq!(submission.version, "1.0.0");
-                assert!(!claim(&path, "DEMO_001", run_day).unwrap(), "必须先写本日状态");
+                let account_key = submission.account.to_ascii_uppercase();
+                assert!(
+                    !claim(&path, &account_key, run_day).unwrap(),
+                    "必须先写本日状态"
+                );
                 sent.set(sent.get() + 1);
-                if sent.get() == 1 { Err(io::ErrorKind::TimedOut.into()) } else { Ok(204) }
+                if sent.get() == 1 {
+                    Err(io::ErrorKind::TimedOut.into())
+                } else {
+                    Ok(204)
+                }
             },
         );
     };
     cycle(None, day, "1.0.0");
     cycle(Some("SYSTEM"), day, "1.0.0");
+    cycle(Some("Demo-001"), day, "1.0.0");
     cycle(Some("Demo_001"), day, "");
     assert!(!path.exists());
     cycle(Some("Demo_001"), day, "1.0.0");
@@ -119,6 +128,10 @@ fn daily_attempt_is_consumed_before_transport_even_on_timeout() {
     cycle(Some("DEMO_001"), day.succ_opt().unwrap(), "1.0.0");
     cycle(Some("Demo_001"), day, "1.0.0");
     assert_eq!(sent.get(), 2);
+    cycle(Some("Demo_002"), day, "1.0.0");
+    assert_eq!(sent.get(), 3, "另一位用户的当天上报不应受影响");
+    cycle(Some("DEMO_002"), day, "1.0.0");
+    assert_eq!(sent.get(), 3);
     report_with(
         || Some("demo_001".into()),
         "1.0.0",

@@ -248,6 +248,54 @@ fn swapping_routes_keeps_port_but_late_requests_see_only_new_paths() {
 }
 
 #[test]
+fn removing_one_publication_revokes_both_urls_and_keeps_the_other_file() {
+    let root = tempfile::tempdir().unwrap();
+    let withdrawn = root.path().join("withdrawn.bin");
+    let retained = root.path().join("retained.bin");
+    std::fs::write(&withdrawn, b"withdrawn contents").unwrap();
+    std::fs::write(&retained, b"retained contents").unwrap();
+    let withdrawn_path = withdrawn.to_str().unwrap().to_owned();
+    let retained_path = retained.to_str().unwrap().to_owned();
+    let mut initial = draft(1, 47863, "/withdrawn");
+    initial.items[0].file = withdrawn_path.clone();
+    initial.items.push(Item {
+        ip: "192.0.2.2".into(),
+        path: "/retained".into(),
+        file: retained_path.clone(),
+    });
+    let host = Harness::new(Ok(initial));
+    host.launch();
+    assert_eq!(host.status().0, Status::Ready);
+    for (target, metadata) in [("/withdrawn", false), ("/withdrawn/updated-at", true)] {
+        let active = host.accept(0).unwrap();
+        assert_eq!(host.lookup(active, target), Some((withdrawn_path.clone(), metadata)));
+        host.finish(active);
+    }
+    let pending_download = host.accept(1).unwrap();
+    let pending_query = host.accept(2).unwrap();
+
+    let mut updated = host.current();
+    updated.items.remove(0);
+    host.apply(updated).unwrap();
+
+    assert_eq!(host.lookup(pending_download, "/withdrawn"), None);
+    assert_eq!(host.lookup(pending_query, "/withdrawn/updated-at"), None);
+    for (socket, target) in [(3, "/withdrawn"), (4, "/withdrawn/updated-at")] {
+        assert_eq!(host.lookup(host.accept(socket).unwrap(), target), None);
+    }
+    assert_eq!(
+        host.lookup(host.accept(5).unwrap(), "/retained"),
+        Some((retained_path.clone(), false))
+    );
+    assert_eq!(
+        host.lookup(host.accept(6).unwrap(), "/retained/updated-at"),
+        Some((retained_path, true))
+    );
+    assert_eq!(std::fs::read(withdrawn).unwrap(), b"withdrawn contents");
+    assert_eq!(std::fs::read(retained).unwrap(), b"retained contents");
+}
+
+#[test]
 fn exit_can_resume_or_cancel_transfers_without_making_idle_listeners_busy() {
     let host = Harness::new(Ok(draft(1, 47863, "/file")));
     host.launch();

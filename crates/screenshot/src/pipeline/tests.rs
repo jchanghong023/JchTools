@@ -686,6 +686,8 @@ fn dense_retry_replacement_rules() {
         (format!("{initial_text}XX"), 0.96, false),
         (String::new(), 0.99, false),
         (format!("{initial_text}XX"), 0.99, true),
+        // UTF-8 字节更多但字符更少的重试结果不能替换初次识别。
+        ("短".repeat(30), 0.995, false),
     ];
     for (retry_text, retry_score, replaces) in cases {
         let mut records = vec![crop_record(quad(0.0, 0.0, 500.0, 20.0), 0.9, 500, 20)];
@@ -712,6 +714,8 @@ fn dense_retry_replacement_rules() {
             vec![expected],
             "retry={retry_text:?} score={retry_score} replaces={replaces}"
         );
+        let expected_score = if replaces { retry_score } else { 0.99 };
+        assert_eq!(spans[0].recognition_score(), expected_score);
     }
 }
 
@@ -737,6 +741,28 @@ fn cancel_set_during_only_batch_stops_before_any_retry_stage() {
     let outcome = recognize_records(&backend, &mut records, Some(cancel.as_ref()));
     assert_eq!(outcome, Err(PipelineError::Cancelled));
     assert_eq!(backend.recognize_batches().len(), 1);
+}
+
+#[test]
+fn cancellation_during_final_rotation_batch_prevents_success() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let during_rotation = Arc::clone(&cancel);
+    let mut records = [crop_record(quad(0.0, 0.0, 20.0, 40.0), 0.9, 20, 40)];
+    let backend = FakeBackend::new().with_recognize(move |batch| {
+        Ok(batch
+            .iter()
+            .map(|image| {
+                if matches!(image, FakeImage::Rotated { .. }) {
+                    during_rotation.store(true, AtomicOrdering::SeqCst);
+                    ("竖排正文".to_string(), 0.95)
+                } else {
+                    ("首试文字".to_string(), 0.8)
+                }
+            })
+            .collect())
+    });
+    let outcome = recognize_records(&backend, &mut records, Some(cancel.as_ref()));
+    assert_eq!(outcome, Err(PipelineError::Cancelled));
 }
 
 #[test]

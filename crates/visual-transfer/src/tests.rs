@@ -1,6 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use super::{packet, Cancellation, Error, Image, Receiver, Sender, Update, MATRIX_SIZE, MAX_FILE_BYTES, PAYLOAD_BYTES};
+use super::{
+    matrix, packet, Cancellation, Error, Image, Receiver, Sender, Update, MATRIX_SIZE,
+    MAX_FILE_BYTES, PAYLOAD_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs;
@@ -120,7 +123,10 @@ fn validates_packet_identity_and_entire_file_before_publishing() {
     let now = Instant::now();
     let mut bytes = packet::encode(b"valid", b"wrong digest", [0; 32], 0);
     let mut rx = Receiver::new();
-    assert_eq!(rx.ingest_packet(&bytes, now).unwrap(), Update::Complete);
+    assert_eq!(
+        rx.ingest(gray(&matrix::encode(&bytes)), now).unwrap(),
+        Update::Complete
+    );
     let Err(error @ Error::Integrity) = rx.verify(&Cancellation::new()) else {
         panic!("摘要不匹配必须报告完整性错误");
     };
@@ -129,14 +135,26 @@ fn validates_packet_identity_and_entire_file_before_publishing() {
     bytes[4..8].copy_from_slice(&100_000_001_u32.to_le_bytes());
     packet::seal(&mut bytes);
     let mut rx = Receiver::new();
-    assert!(matches!(rx.ingest_packet(&bytes, now), Err(Error::InvalidLength)));
+    assert!(matches!(
+        rx.ingest(gray(&matrix::encode(&bytes)), now),
+        Err(Error::InvalidLength)
+    ));
     assert!(rx.progress(now).is_none());
+    // 只重编码矩阵的纠错数据，不更新包校验值；长度改成恰好允许的 100 MB。
     bytes[4] ^= 1;
-    assert_eq!(rx.ingest_packet(&bytes, now).unwrap(), Update::Unreadable);
+    assert_eq!(
+        rx.ingest(gray(&matrix::encode(&bytes)), now).unwrap(),
+        Update::Unreadable
+    );
+    assert!(rx.progress(now).is_none());
     bytes[4..8].copy_from_slice(&0_u32.to_le_bytes());
     bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
     packet::seal(&mut bytes);
-    assert_eq!(rx.ingest_packet(&bytes, now).unwrap(), Update::Unreadable);
+    assert_eq!(
+        rx.ingest(gray(&matrix::encode(&bytes)), now).unwrap(),
+        Update::Unreadable
+    );
+    assert!(rx.progress(now).is_none());
     let Err(error @ Error::Incomplete) = rx.verify(&Cancellation::new()) else {
         panic!("越界帧不得占用文件分片");
     };
@@ -152,6 +170,34 @@ fn rejects_unsafe_basename_without_locking_receiver() {
         assert!(matches!(rx.ingest_packet(&bytes, now), Err(Error::UnsafeName)), "{name}");
         assert!(rx.progress(now).is_none());
     }
+}
+
+#[test]
+fn invalid_utf8_filename_does_not_prevent_receiving_and_saving_the_next_valid_file() {
+    let now = Instant::now();
+    let mut rx = Receiver::new();
+    let invalid = Sender::new(b"broken-\xff.bin", b"bad".to_vec()).unwrap();
+    assert!(matches!(
+        rx.ingest(gray(&invalid.frame(0).unwrap()), now),
+        Err(Error::UnsafeName)
+    ));
+    assert!(rx.progress(now).is_none());
+
+    let sender = Sender::new("完好.bin".as_bytes(), b"valid".to_vec()).unwrap();
+    assert_eq!(
+        rx.ingest(gray(&sender.frame(0).unwrap()), now).unwrap(),
+        Update::Complete
+    );
+    let stop = Cancellation::new();
+    let directory = tempfile::tempdir().unwrap();
+    let saved = rx
+        .verify(&stop)
+        .unwrap()
+        .save(directory.path(), &stop)
+        .unwrap();
+    assert_eq!(saved, directory.path().join("完好.bin"));
+    assert_eq!(fs::read(saved).unwrap(), b"valid");
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
 #[test]

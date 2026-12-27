@@ -692,6 +692,43 @@ fn run_task_processes_files_and_stops_honestly() {
 }
 
 #[test]
+fn run_task_does_not_publish_commit_with_an_extra_staged_path() {
+    let dir = temp_repo();
+    let root = dir.path();
+    let shared = Arc::new(GitShared::new());
+    let mut entries = inspect_ok(root);
+    entries.extend(preflight_ok());
+    entries.extend(clean_middle());
+    entries.extend([
+        any_ok("A  a.txt\0M  staged.txt\0"),
+        any_ok("A  a.txt\0"),
+        ok(&["add", "--", "a.txt"], ""),
+        ok(
+            &["commit", "--only", "-m", "update: a.txt", "--", "a.txt"],
+            "[main abc123] update: a.txt\n",
+        ),
+        any_ok("A\0a.txt\0M\0staged.txt\0"),
+        // 若错误地进入 push，允许它返回并模拟用户停止，以观察越界发布。
+        any_ok(""),
+    ]);
+    let git = FakeGit::new(entries);
+    let control = git.stop_on_argument("push");
+
+    let text = run_with(&git, root, &control, &|_| {}, &shared);
+
+    assert!(
+        git.calls().iter().all(|args| args[0] != "push"),
+        "提交混入其他暂存文件，禁止推送：{text}"
+    );
+    assert!(
+        text.contains("提交验证失败") && text.contains("staged.txt"),
+        "{text}"
+    );
+    assert!(text.contains("已完成 0 / 2"), "{text}");
+    assert_eq!(shared.state(), "失败");
+}
+
+#[test]
 fn run_task_reports_running_state_while_processing_files() {
     let dir = temp_repo();
     let root = dir.path();
@@ -1008,6 +1045,38 @@ fn stopping_at_write_or_failure_message_does_not_write_again() {
         );
         git.assert_exhausted();
     }
+}
+
+#[test]
+fn stopping_during_rejected_push_does_not_count_the_file_or_stage_the_next() {
+    let dir = temp_repo();
+    let root = dir.path();
+    let shared = Arc::new(GitShared::new());
+    let mut entries = inspect_ok(root);
+    entries.extend(preflight_ok());
+    entries.extend(clean_middle());
+    entries.extend([
+        any_ok("?? a.txt\0?? b.txt\0"),
+        any_ok("?? a.txt\0"),
+        ok(&["add", "--", "a.txt"], ""),
+        ok(
+            &["commit", "--only", "-m", "update: a.txt", "--", "a.txt"],
+            "[main abc123] update: a.txt\n",
+        ),
+        any_ok("A\0a.txt\0"),
+        any_ok("!\trefs/heads/main:refs/heads/main\t[remote rejected] (hook declined)\n"),
+    ]);
+    let git = FakeGit::new(entries);
+    let control = git.stop_on_argument("push");
+    let logs = collect_logs();
+
+    let text = run_with(&git, root, &control, &logs_fn(&logs), &shared);
+
+    assert!(text.contains("已完成 0 / 2"), "{text}");
+    assert_eq!(shared.done.load(Ordering::Relaxed), 0);
+    assert_eq!(shared.state(), "已停止");
+    assert!(joined(&logs).contains("git push 输出"));
+    git.assert_exhausted();
 }
 
 #[test]

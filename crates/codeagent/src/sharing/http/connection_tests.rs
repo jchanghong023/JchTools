@@ -382,6 +382,11 @@ impl Endpoint for Upstream {
             if mode != "unfinished" {
                 send(emit(Event::Chunk(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}))))?;
                 send(emit(Event::Chunk(json!({"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}))))?;
+                send(emit(Event::Usage(crate::sharing::Totals {
+                    input: 2,
+                    output: 1,
+                    total: 3,
+                })))?;
             }
         }
         send(emit(Event::Finished(
@@ -391,9 +396,7 @@ impl Endpoint for Upstream {
     }
 }
 
-#[test]
-fn chat_keeps_aggregate_json_and_stream_commit_semantics() {
-    let (rt, _root) = tests::runtime();
+fn register_upstream(rt: &Runtime) {
     let cfg = rt.catalog();
     rt.pool.set_catalog(&cfg);
     let id = Uuid::new_v4();
@@ -408,12 +411,76 @@ fn chat_keeps_aggregate_json_and_stream_commit_semantics() {
         refreshing: false,
     };
     assert!(rt.pool.register(generation, advert.clone(), "192.0.2.3", "", Arc::new(Upstream)));
-    assert!(rt.pool.report(generation, Report {
-        advert,
-        versions: cfg.versions.clone(),
-        proofs: [(cfg.model.clone(), 1)].into(),
-        revision: 1,
-    }));
+    assert!(rt.pool.report(
+        generation,
+        Report {
+            advert,
+            versions: cfg.versions.clone(),
+            proofs: [(cfg.model.clone(), 1)].into(),
+            revision: 1,
+        }
+    ));
+}
+
+#[test]
+fn chat_allowlist_changes_take_effect_without_altering_existing_usage() {
+    let (rt, root) = tests::runtime();
+    register_upstream(&rt);
+    let db = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    let request = |account| {
+        let body = json!({
+            "model": rt.catalog().model,
+            "messages": [{"role": "user", "content": "normal"}]
+        })
+        .to_string();
+        exchange(
+            &rt,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer {account}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            false,
+            true,
+        )
+    };
+
+    assert_eq!(
+        response(&request("ALLOWED"), "200")["choices"][0]["message"]["content"],
+        "hello"
+    );
+    db.execute("DELETE FROM allowed_accounts WHERE account = 'allowed'", [])
+        .unwrap();
+    assert_eq!(
+        response(&request("ALLOWED"), "403")["error"]["code"],
+        "account_not_allowed"
+    );
+    db.execute("DROP TABLE allowed_accounts", []).unwrap();
+    assert_eq!(
+        response(&request("ALLOWED"), "503")["error"]["code"],
+        "allowlist_unavailable"
+    );
+
+    super::super::allowlist::open_ledger(root.path()).unwrap();
+    let snapshot = rt.ledger.snapshot(day()).unwrap();
+    let all = &snapshot.ranges[2];
+    let expected = crate::sharing::Totals {
+        input: 2,
+        output: 1,
+        total: 3,
+    };
+    assert!(!snapshot.incomplete);
+    assert_eq!(all.employees.len(), 1);
+    assert_eq!(all.employees[0].id, "allowed");
+    assert_eq!(all.employees[0].tokens, expected);
+    assert_eq!(all.nodes.len(), 1);
+    assert_eq!(all.nodes[0].tokens, expected);
+}
+
+#[test]
+fn chat_keeps_aggregate_json_and_stream_commit_semantics() {
+    let (rt, _root) = tests::runtime();
+    let cfg = rt.catalog();
+    register_upstream(&rt);
 
     let request = |mode, stream| {
         let mut body = json!({"model":cfg.model,"messages":[{"role":"user","content":mode}],"stream":stream});

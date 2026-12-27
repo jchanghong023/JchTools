@@ -207,11 +207,19 @@ fn audio_download_uses_only_receipt_pin_and_reuses_complete_install() {
     let root = guard.root.path().join("bundle");
     let mut fixture = AudioFixture::new();
     fixture.prepare(&root);
+    let engine = root.join("xberg.exe");
+    fs::write(&engine, b"user-supplied engine").unwrap();
+    let codec = root.join("ffmpeg/avcodec-63.dll");
+    fs::create_dir(codec.parent().unwrap()).unwrap();
+    fs::write(&codec, b"codec").unwrap();
+    let alias = guard.root.path().join("existing-codec-alias.dll");
+    fs::hard_link(&codec, &alias).unwrap();
+
     guard.set_runtime_dir(&root);
     let original = super::runtime_dir().unwrap();
     assert_eq!(fixture.install().unwrap(), original);
     assert_eq!(fixture.requests, [fixture.receipt.audio_assets.url.clone()]);
-    assert_eq!(fs::read(root.join("xberg.exe")).unwrap(), b"base engine");
+    assert_eq!(fs::read(engine).unwrap(), b"user-supplied engine");
     fixture.install().unwrap();
     assert_eq!(fixture.requests.len(), 1, "完整音频资产不得重复联网");
     let mut local_progress = Vec::new();
@@ -228,6 +236,9 @@ fn audio_download_uses_only_receipt_pin_and_reuses_complete_install() {
         &AtomicBool::new(false),
     )
     .unwrap();
+    // 同样的字节覆盖也不算复用：已有效成员应仍是原文件。
+    fs::write(alias, b"original file still linked").unwrap();
+    assert_eq!(fs::read(codec).unwrap(), b"original file still linked");
 }
 
 #[test]

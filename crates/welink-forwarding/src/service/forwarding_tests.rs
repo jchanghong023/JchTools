@@ -27,8 +27,27 @@ impl history::ReadRows for HistoryFixture<'_> {
 
 #[derive(Clone)]
 struct ReceiptFixture {
-    attempts: Arc<Mutex<Vec<(String, String)>>>,
+    attempts: Arc<Mutex<Vec<UploadAttempt>>>,
     fail_first: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UploadAttempt {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl UploadAttempt {
+    fn text(&self) -> String {
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(&self.bytes)).unwrap();
+        let mut text = String::new();
+        archive
+            .by_index(0)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
 }
 
 struct Fixture<'a> {
@@ -42,6 +61,7 @@ struct Fixture<'a> {
     waits: Cell<usize>,
     disconnected: Cell<bool>,
     recover: bool,
+    on_wait: Option<fn(&Fixture<'_>, &Status)>,
 }
 
 impl<'a> Fixture<'a> {
@@ -65,6 +85,7 @@ impl<'a> Fixture<'a> {
             waits: Cell::new(0),
             disconnected: Cell::new(false),
             recover: true,
+            on_wait: None,
         }
     }
 
@@ -108,18 +129,12 @@ impl<'a> Forwarding for Fixture<'a> {
     }
 
     fn upload(transmitter: Self::Transmitter, path: &Path) -> Result<(), String> {
-        let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
-        let mut json_or_text = String::new();
-        archive
-            .by_index(0)
-            .unwrap()
-            .read_to_string(&mut json_or_text)
-            .unwrap();
+        let attempt = UploadAttempt {
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            bytes: fs::read(path).unwrap(),
+        };
         let mut attempts = transmitter.attempts.lock().unwrap();
-        attempts.push((
-            path.file_name().unwrap().to_string_lossy().into_owned(),
-            json_or_text,
-        ));
+        attempts.push(attempt);
         if transmitter.fail_first && attempts.len() == 1 {
             Err("fixture did not confirm the batch".into())
         } else {
@@ -142,6 +157,10 @@ impl<'a> Forwarding for Fixture<'a> {
         );
         let status = run.snapshot();
         if status.phase == Phase::Stopping {
+            return;
+        }
+        if let Some(on_wait) = self.on_wait {
+            on_wait(self, &status);
             return;
         }
         let wait = self.waits.get();
@@ -225,9 +244,10 @@ fn retries_the_same_archive_after_failure_then_clears_pending_only_on_confirmati
     let attempts = fixture.receipt.attempts.lock().unwrap();
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[0], attempts[1]);
-    assert!(attempts[0].0.ends_with("_42_42.zip"));
-    assert!(attempts[0].1.ends_with(" new message\n"));
-    assert!(!attempts[0].1.contains("old history"));
+    assert!(attempts[0].name.ends_with("_42_42.zip"));
+    let text = attempts[0].text();
+    assert!(text.ends_with(" new message\n"));
+    assert!(!text.contains("old history"));
     assert_eq!(Queue::stored_count(&run.root).unwrap(), 0);
     let summary = Summary::load(&run.root);
     assert!(summary.last_message.is_some());
@@ -235,7 +255,7 @@ fn retries_the_same_archive_after_failure_then_clears_pending_only_on_confirmati
 }
 
 #[test]
-fn stopping_drains_the_existing_batch_without_confirming_failed_upload() {
+fn manual_restart_retries_the_stopped_batch_before_new_messages_without_backfill() {
     let temp = tempfile::tempdir().unwrap();
     let run = starting(temp.path().join("queue"));
     let mut fixture = Fixture::new(&run);
@@ -243,13 +263,56 @@ fn stopping_drains_the_existing_batch_without_confirming_failed_upload() {
     forward(&run, &fixture).unwrap();
     let attempts = fixture.receipt.attempts.lock().unwrap();
     assert_eq!(attempts.len(), 1);
-    assert!(run.root.join(&attempts[0].0).is_file());
+    let original = &attempts[0];
+    assert_eq!(
+        fs::read(run.root.join(&original.name)).unwrap(),
+        original.bytes
+    );
     assert_eq!(Queue::stored_count(&run.root).unwrap(), 1);
     assert_eq!(run.snapshot().phase, Phase::Stopping);
     assert_eq!(
         run.snapshot().error.as_deref(),
         Some("fixture did not confirm the batch")
     );
+
+    // 停机期间新增 43，且源库里已持久封包的那条消息发生变化。
+    fixture
+        .db
+        .execute_batch(
+            "UPDATE RecordTab SET SHOWTEXT='edited old message' WHERE RECORD_ID=42;
+             INSERT INTO RecordTab VALUES(43, 1740000002000, 'offline copy', '', '', '7', 'redomp');",
+        )
+        .unwrap();
+    let restarted = starting(run.root.clone());
+    let mut resume = Fixture::new(&restarted);
+    resume.db = Rc::clone(&fixture.db);
+    resume.receipt.fail_first = false;
+    resume.on_wait = Some(|fixture, status| match status.phase {
+        Phase::Uploading => {
+            if fixture.waits.replace(1) == 0 {
+                fixture
+                    .db
+                    .execute_batch(
+                        "INSERT INTO RecordTab VALUES(44, 1740000003000, 'online copy', '', '', '7', 'redomp');",
+                    )
+                    .unwrap();
+            }
+            thread::yield_now();
+        }
+        Phase::Batching => fixture.elapsed.set(Duration::from_secs(6)),
+        Phase::Running => fixture.run.request_stop(),
+        other => panic!("unexpected restart state: {other:?}"),
+    });
+    forward(&restarted, &resume).unwrap();
+
+    let resumed = resume.receipt.attempts.lock().unwrap();
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(&resumed[0], original);
+    assert!(resumed[1].name.ends_with("_44_44.zip"));
+    let text = resumed[1].text();
+    assert!(text.ends_with(" online copy\n"));
+    assert!(!text.contains("offline copy"));
+    assert_eq!(Queue::stored_count(&restarted.root).unwrap(), 0);
 }
 
 #[test]

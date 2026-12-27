@@ -8,12 +8,7 @@ use std::io;
 fn proxied_download() -> Download<'static> {
     let proxy =
         crate::system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None);
-    // Download 只借用 url 字符串；字面量 &'static 可自由借用，proxy 仅在构造时读取端点。
-    Download {
-        url: "https://example.invalid/a",
-        endpoint: proxy.endpoint_for_url("https://example.invalid/a"),
-        fallback: false,
-    }
+    Download::new("https://example.invalid/a", &proxy)
 }
 
 fn other(connection: ConnectionFailure) -> Error {
@@ -56,14 +51,8 @@ fn config_keeps_proxy_and_caller_timeouts() {
         Some("http://127.0.0.1:7890/".to_string())
     );
     let timeouts = config.timeouts();
-    assert!(
-        format!("{:?}", timeouts.connect).contains("3s"),
-        "{timeouts:?}"
-    );
-    assert!(
-        format!("{:?}", timeouts.resolve).contains("2s"),
-        "{timeouts:?}"
-    );
+    assert_eq!(timeouts.connect, Some(Duration::from_secs(3)));
+    assert_eq!(timeouts.resolve, Some(Duration::from_secs(2)));
 
     let mut invalid = proxied_download();
     invalid.endpoint = Some("http://bad url".to_string());
@@ -72,6 +61,28 @@ fn config_keeps_proxy_and_caller_timeouts() {
 
     // request() 只构建请求对象，不断网。
     assert!(download.request(Agent::config_builder()).is_ok());
+}
+
+#[test]
+fn bypass_and_direct_fallback_clear_a_preconfigured_proxy() {
+    let system = crate::system_proxy::SystemProxy::from_registry_values(
+        1,
+        Some("proxy.invalid:8080"),
+        Some("*.corp.invalid"),
+    );
+    let settings = || {
+        Agent::config_builder().proxy(Some(ureq::Proxy::new("http://other.invalid:8888").unwrap()))
+    };
+    let bypass = Download::new("https://files.corp.invalid/a", &system);
+    assert!(bypass.config(settings()).unwrap().proxy().is_none());
+
+    let mut external = Download::new("https://files.invalid/a", &system);
+    assert_eq!(
+        external.config(settings()).unwrap().proxy().unwrap().uri().host(),
+        Some("proxy.invalid")
+    );
+    assert!(external.fallback_once());
+    assert!(external.config(settings()).unwrap().proxy().is_none());
 }
 
 #[test]

@@ -2583,30 +2583,6 @@ mod tests {
     }
 
     #[test]
-    fn exit_wait_with_updates_cancels_running_check_and_rejection_resumes_intake() -> io::Result<()>
-    {
-        let dir = tempfile::tempdir()?;
-        let (mut service, work, _) = service_fixture(dir.path());
-        service.model = ModelState::Ready;
-        let (updates, clock) = Updates::new().unwrap();
-        service.updates = Some(updates);
-        service.exit_preparing = true;
-        let (ready, acknowledged) = mpsc::sync_channel(1);
-        service.handle(Command::ExitWaiting(ready, false));
-        acknowledged.try_recv().unwrap();
-        assert!(service.exit_pending.is_some());
-        assert!(service.intake_paused());
-        assert!(matches!(clock.try_recv(), Err(mpsc::TryRecvError::Empty)));
-
-        service.handle(Command::ExitCoordinated(Ok(None)));
-        assert!(service.exit_pending.is_none());
-        assert!(!service.intake_paused());
-        assert!(matches!(work.try_recv(), Ok(Work::ResumeKeepalive)));
-        assert!(matches!(clock.try_recv(), Ok(ClockEvent::IntakeResumed)));
-        Ok(())
-    }
-
-    #[test]
     fn force_stop_reports_success_and_failure_outcomes_for_retry_ui() {
         let (commands, events) = mpsc::channel();
         let ((), logs) = crate::service::record_test_logs(|| {

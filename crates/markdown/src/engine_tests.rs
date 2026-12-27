@@ -241,6 +241,8 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
         "05-bad.pdf",
         "06-new.pdf",
         "07-gone.pdf",
+        "08-timeout.pdf",
+        "09-recovery.pdf",
     ] {
         batch.input(name);
     }
@@ -250,43 +252,65 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
     let mut started = Vec::new();
     let mut finished = Vec::new();
     let (summary, log) = capture_diagnostics(|| {
-        with_broker(|request, _| match request["command"].as_str() {
-        Some("formats") => Ok(format_response()),
-        Some("transcribe") => Ok(media_response(&request)),
-        Some("extract") => {
-            if request["path"].as_str().unwrap().ends_with("05-bad.pdf") {
-                return Ok(json!({"ok": true, "document": {"content": null}}));
-            }
-            Ok(json!({"ok": true,
-                "document": {"content": "# 报告\n![图](image_1.png)", "images": [{"image_index": 1, "format": "png", "data": [1, 2, 3]}]},
-                "warnings": [{"source": "ocr", "message": "第二页不可读"}]
-            }))
-        }
-        _ => panic!("unexpected command"),
-    }, || markdown::run(&batch.options, &AtomicBool::new(false), |event| match event {
-        Event::Started { total } => assert_eq!(total, 8),
-        Event::FileStarted { relative, index, total } => {
-            assert_eq!(total, 8);
-            if relative == Path::new("06-new.pdf") {
-                fs::write(&concurrent, b"outside writer").unwrap();
-            } else if relative == Path::new("07-gone.pdf") {
-                fs::remove_file(batch.options.input_dir.join(&relative)).unwrap();
-            }
-            started.push((relative, index));
-        }
-        Event::FileFinished { relative, success, partial, message } => {
-            finished.push((relative, success, partial, message));
-        }
-        Event::FileCancelled { relative } => panic!("unexpected cancellation: {relative:?}"),
-        Event::Log(_) => {}
-    })).unwrap()
+        with_broker(
+            |request, _| match request["command"].as_str() {
+                Some("formats") => Ok(format_response()),
+                Some("transcribe") => Ok(media_response(&request)),
+                Some("extract") => {
+                    let path = Path::new(request["path"].as_str().unwrap());
+                    Ok(match path.file_name().and_then(|name| name.to_str()) {
+                        Some("05-bad.pdf") => json!({"ok": true, "document": {"content": null}}),
+                        Some("08-timeout.pdf") => json!({
+                            "ok": false, "error_kind": "timeout", "error": "单文件处理超时"
+                        }),
+                        Some("09-recovery.pdf") => json!({
+                            "ok": true, "document": {"content": "# 超时后继续\n\n完整正文\n"}
+                        }),
+                        _ => json!({
+                            "ok": true,
+                            "document": {
+                                "content": "# 报告\n![图](image_1.png)",
+                                "images": [{"image_index": 1, "format": "png", "data": [1, 2, 3]}]
+                            },
+                            "warnings": [{"source": "ocr", "message": "第二页不可读"}]
+                        }),
+                    })
+                }
+                _ => panic!("unexpected command"),
+            },
+            || {
+                markdown::run(&batch.options, &AtomicBool::new(false), |event| match event {
+                    Event::Started { total } => assert_eq!(total, 10),
+                    Event::FileStarted { relative, index, total } => {
+                        assert_eq!(total, 10);
+                        if relative == Path::new("06-new.pdf") {
+                            fs::write(&concurrent, b"outside writer").unwrap();
+                        } else if relative == Path::new("07-gone.pdf") {
+                            fs::remove_file(batch.options.input_dir.join(&relative)).unwrap();
+                        }
+                        started.push((relative, index));
+                    }
+                    Event::FileFinished {
+                        relative,
+                        success,
+                        partial,
+                        message,
+                    } => finished.push((relative, success, partial, message)),
+                    Event::FileCancelled { relative } => {
+                        panic!("unexpected cancellation: {relative:?}")
+                    }
+                    Event::Log(_) => {}
+                })
+            },
+        )
+        .unwrap()
     });
     assert_eq!(
         summary,
         Summary {
-            success: 1,
+            success: 2,
             partial: 1,
-            failed: 5,
+            failed: 6,
             skipped_existing: 1,
             ..Summary::default()
         }
@@ -308,8 +332,16 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
         started.first().unwrap(),
         &(PathBuf::from("01-figures.pdf"), 2)
     );
-    assert_eq!(started.last().unwrap(), &(PathBuf::from("07-gone.pdf"), 8));
-    assert_eq!(finished.len(), 7);
+    assert_eq!(
+        &started[started.len() - 3..],
+        &[
+            (PathBuf::from("07-gone.pdf"), 8),
+            (PathBuf::from("08-timeout.pdf"), 9),
+            (PathBuf::from("09-recovery.pdf"), 10),
+        ],
+        "已确认超时只结束当前文件"
+    );
+    assert_eq!(finished.len(), 9);
     for (relative, success, partial, message) in finished {
         let name = relative.to_str().unwrap();
         let expected = match name {
@@ -320,6 +352,8 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
             "05-bad.pdf" => (false, false, "document.content 必须是字符串"),
             "06-new.pdf" => (false, false, "已有结果不会覆盖"),
             "07-gone.pdf" => (false, false, "输入文件不存在或不可读"),
+            "08-timeout.pdf" => (false, false, "单文件处理超时"),
+            "09-recovery.pdf" => (true, false, "转换成功"),
             _ => panic!("unexpected result: {name}"),
         };
         assert_eq!((success, partial), (expected.0, expected.1), "{name}");
@@ -336,7 +370,8 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
             "01-figures_pdf.md",
             "01-figures_pdf_media",
             "02-audio_m4a.md",
-            "06-new_pdf.md"
+            "06-new_pdf.md",
+            "09-recovery_pdf.md",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -356,6 +391,16 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
         fs::read_to_string(batch.output("02-audio_m4a.md")).unwrap(),
         "# 转录\n\n你好\n"
     );
+    assert_eq!(
+        fs::read_to_string(batch.output("09-recovery_pdf.md")).unwrap(),
+        "# 超时后继续\n\n完整正文\n"
+    );
+    for name in ["08-timeout.pdf", "09-recovery.pdf"] {
+        assert_eq!(
+            fs::read(batch.options.input_dir.join(name)).unwrap(),
+            b"source"
+        );
+    }
 }
 
 // F04/T-29/XB-08：单文件超时后拿不到原请求终态时，同场景继续提交只会被占用拒绝；

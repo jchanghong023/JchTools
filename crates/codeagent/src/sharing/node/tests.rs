@@ -1376,6 +1376,35 @@ fn cs17_midnight_crossing_uses_the_same_attempt_day_for_quota_and_settlement() {
         Err(Fault::Limited)
     );
     assert_eq!(ledger.today(TODAY).unwrap(), (10, false));
+
+    node.update(Config {
+        daily_limit: Some(30),
+        ..config.clone()
+    });
+    fake.now += TimeDelta::seconds(179);
+    assert_eq!(
+        run(
+            &node,
+            generation,
+            &job(&config, TODAY, false),
+            &fake,
+            &|| false
+        ),
+        Ok(None)
+    );
+    fake.now += TimeDelta::seconds(1);
+    assert_eq!(
+        run(
+            &node,
+            generation,
+            &job(&config, TODAY, false),
+            &fake,
+            &|| false
+        ),
+        Err(Fault::Offline)
+    );
+    assert_eq!(ledger.today(TODAY).unwrap(), (20, false));
+    assert_eq!(ledger.today(TOMORROW).unwrap(), (0, false));
 }
 
 #[test]

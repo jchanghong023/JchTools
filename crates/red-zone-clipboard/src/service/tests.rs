@@ -324,6 +324,53 @@ fn rcb_unconfirmed_fixed_name_stops_followup_upload_and_preserves_diagnostics() 
 }
 
 #[test]
+fn stopping_with_an_unconfirmed_upload_blocks_restart_until_settlement() {
+    let tmp = tempdir().unwrap();
+    let controller = Controller {
+        run: Arc::new(waiting_with_three_copies()),
+    };
+    let run = &controller.run;
+    let status = |command| -> Status {
+        serde_json::from_str(&controller.command(command).unwrap()).unwrap()
+    };
+    let end = run.drive::<()>(
+        tmp.path(),
+        |sequence| {
+            assert_eq!(sequence, 13, "停止后不能读取新复制的内容");
+            Read::Payload(Payload::Text("已提交正文".into()))
+        },
+        || 13,
+        |path, launch| {
+            assert_eq!(text_member(path), "已提交正文");
+            launch(&mut || Ok(())).unwrap();
+            run.on_change(14);
+            let stopping = status("stop");
+            assert_eq!(stopping.phase, Phase::Stopping);
+            assert_eq!(stopping.records.len(), 1);
+            assert_eq!(stopping.records[0].outcome, Outcome::Uploading);
+            controller
+                .start_with::<()>(
+                    |_| panic!("在途上传收尾期间不能重新注册"),
+                    |_| panic!("在途上传收尾期间不能重新监听"),
+                )
+                .unwrap();
+            Err(ClipboardFailure::Unconfirmed("未收到本次上传确认".into()))
+        },
+    );
+    run.finish(Ok(end));
+    let stopped = status("status");
+    assert_eq!(stopped.phase, Phase::Stopped);
+    assert_eq!(stopped.records.len(), 1);
+    assert_eq!(stopped.records[0].outcome, Outcome::Unconfirmed);
+    assert_eq!(
+        stopped.records[0].reason.as_deref(),
+        Some("未收到本次上传确认")
+    );
+    assert_eq!(status("stop"), stopped);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn rcb_start_cleans_only_feature_owned_abandoned_packets() {
     let root = tempdir().unwrap();
     let stage = staging_directory(root.path()).unwrap();

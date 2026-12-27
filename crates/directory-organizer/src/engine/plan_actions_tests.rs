@@ -53,6 +53,52 @@ fn doomed_duplicate_name_does_not_force_source_prefix() {
     assert_eq!(fs::read(f.root.join("文档/合同.pdf")).unwrap(), b"same");
 }
 
+// C-01/C-17：撤销占位副本的删除，也撤销依赖它腾名的移动。
+#[test]
+fn unselecting_duplicate_deletion_keeps_destination_occupied() {
+    let f = Fixture::new();
+    let existing = f.write("文档/report.pdf", b"same", 10);
+    let incoming = f.write("下载/report.pdf", b"same", 20);
+    f.write_now("independent.txt", b"independent");
+    let task = f.plan(base());
+    let db = Database::open_existing(&task.directory).unwrap();
+    let actions = db.actions_page(0, 100).unwrap();
+    let deletion = actions
+        .iter()
+        .find(|action| action.kind == ActionKind::Delete && action.source == "文档/report.pdf")
+        .expect("较旧副本已计划删除");
+    let planned_move = actions
+        .iter()
+        .find(|action| action.kind == ActionKind::Move && action.source == "下载/report.pdf")
+        .expect("较新副本已计划归类");
+    assert!(planned_move.selected);
+    assert_eq!(planned_move.target.as_deref(), Some("文档/report.pdf"));
+    db.set_selected(deletion.id, false).unwrap();
+
+    recompute_plan(&task.directory).unwrap();
+    let updated_move = db
+        .actions_page(0, 100)
+        .unwrap()
+        .into_iter()
+        .find(|action| action.id == planned_move.id)
+        .expect("更新后的计划仍应显示未勾选的迁入项");
+    assert!(
+        !updated_move.selected,
+        "保留旧副本后不能继续授权迁入同一目标"
+    );
+    drop(db);
+
+    let result = Fixture::apply(&task);
+    assert_eq!(result.summary.errors, 0);
+    assert_eq!(result.summary.moved, 1);
+    assert_eq!(fs::read(existing).unwrap(), b"same");
+    assert_eq!(fs::read(incoming).unwrap(), b"same");
+    assert_eq!(
+        fs::read(f.root.join("文档/independent.txt")).unwrap(),
+        b"independent"
+    );
+}
+
 // 覆盖 C-17/C-18（归类时移出目标目录的现有文件应先腾出其名称；
 // 目标目录的幸存者不得因该项即将移走而多加来源前缀）。
 #[test]

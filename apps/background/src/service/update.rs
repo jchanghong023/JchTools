@@ -554,7 +554,54 @@ fn claim<Z: TimeZone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{service_fixture, Command, ModelState, Work};
     use chrono::FixedOffset;
+
+    #[test]
+    fn declining_tray_exit_keeps_updates_running_until_confirmed_exit_cancels_them() -> io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (mut service, work, _) = service_fixture(dir.path());
+        service.model = ModelState::Ready;
+        let (updates, clock) = Updates::new().unwrap();
+        let mut pending = None;
+        assert!(updates
+            .check
+            .launch_with(|check| {
+                pending = Some(check);
+                Ok(())
+            })
+            .unwrap());
+        let check = pending.unwrap();
+        assert!(updates.pause(), "退出预检发现仍有在途更新");
+        service.updates = Some(updates);
+        service.exit_preparing = true;
+        service.handle(Command::ExitCoordinated(Ok(None)));
+        assert!(service.exit_pending.is_none());
+        assert!(!service.intake_paused());
+        assert!(matches!(work.try_recv(), Ok(Work::ResumeKeepalive)));
+        assert!(matches!(clock.try_recv(), Ok(ClockEvent::IntakeResumed)));
+        assert!(
+            !check.cancel.load(Ordering::Acquire),
+            "拒绝退出必须保留在途更新"
+        );
+
+        assert!(service.updates.as_ref().unwrap().pause());
+        service.exit_preparing = true;
+        let (ready, acknowledged) = mpsc::sync_channel(1);
+        service.handle(Command::ExitWaiting(ready, false));
+        acknowledged.try_recv().unwrap();
+        check.run(|cancel| {
+            assert!(
+                cancel.load(Ordering::Acquire),
+                "确认退出后的收尾必须向正在进行的更新发出取消请求"
+            );
+        });
+        assert!(service.exit_pending.is_some());
+        assert!(service.intake_paused());
+        assert!(matches!(clock.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        Ok(())
+    }
 
     fn time(day: u32, hour: u32, minute: u32) -> io::Result<DateTime<Utc>> {
         Utc.with_ymd_and_hms(2026, 12, day, hour, minute, 0)

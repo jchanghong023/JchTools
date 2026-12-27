@@ -225,10 +225,11 @@ fn split_detects_conflicts_and_refuses_without_confirmation() {
     fs::write(root.join("doc.md"), "0123456789").unwrap();
     let out_dir = root.join("parts");
     fs::create_dir_all(&out_dir).unwrap();
-    fs::write(out_dir.join("doc_001.md"), "旧内容").unwrap();
+    let existing = out_dir.join("doc_002.md");
+    fs::write(&existing, "旧内容").unwrap();
     let names = split_names("doc.md", 2);
     let hits = conflicting_outputs(&out_dir, &names);
-    assert_eq!(hits.len(), 1, "写入前检测到同名分片");
+    assert_eq!(hits, [existing.clone()], "写入前检测到第二片冲突");
     let plan = plan_splits(&root.join("doc.md"), 5, &Control::default()).unwrap();
     let error = run_split(
         &root.join("doc.md"),
@@ -241,14 +242,15 @@ fn split_detects_conflicts_and_refuses_without_confirmation() {
     .expect_err("未确认覆盖必须拒绝");
     assert!(error.to_string().contains("未确认覆盖"), "{error:#}");
     assert_eq!(
-        fs::read_to_string(out_dir.join("doc_001.md")).unwrap(),
+        fs::read_to_string(&existing).unwrap(),
         "旧内容",
         "不得破坏已有文件"
     );
     assert!(
-        !out_dir.join("doc_002.md").exists(),
-        "检测到冲突时不得写出任何分片"
+        !out_dir.join("doc_001.md").exists(),
+        "后续分片有冲突时，连无冲突的第一片也不得写出"
     );
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1);
     run_split(
         &root.join("doc.md"),
         &plan,
@@ -259,8 +261,8 @@ fn split_detects_conflicts_and_refuses_without_confirmation() {
     )
     .unwrap();
     assert_eq!(
-        fs::read_to_string(out_dir.join("doc_001.md")).unwrap(),
-        "01234",
+        fs::read_to_string(&existing).unwrap(),
+        "56789",
         "确认后正常覆盖"
     );
     verify_split_output(&root.join("doc.md"), &out_dir, 2, 5);

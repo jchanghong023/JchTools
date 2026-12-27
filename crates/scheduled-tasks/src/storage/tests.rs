@@ -107,12 +107,12 @@ fn save_update_enable_delete_lifecycle() {
         .unwrap();
     assert!((before + 300_000..=after + 300_000).contains(&next));
 
-    // 已启用任务再次保存保留原 next_run。
-    assert_eq!(save(&task).unwrap(), id);
-    let kept = Observer::open().unwrap().list().unwrap().tasks[0]
-        .next_run
-        .unwrap();
-    assert_eq!(kept, next);
+    // 新周期和旧周期不同，防止重算时间恰好仍在同一毫秒而误过。
+    task.interval = 7;
+    assert_eq!(crate::save(&task).unwrap(), id);
+    let snapshot = crate::list().unwrap();
+    assert_eq!(snapshot.tasks[0].task.interval, 7);
+    assert_eq!(snapshot.tasks[0].next_run, Some(next));
 
     crate::set_enabled(id, false).unwrap();
     assert_eq!(
@@ -120,11 +120,14 @@ fn save_update_enable_delete_lifecycle() {
         None
     );
     set_enabled(id, false).unwrap();
+    let before = now();
     set_enabled(id, true).unwrap();
+    let after = now();
     let reenabled = Observer::open().unwrap().list().unwrap().tasks[0]
         .next_run
         .unwrap();
     assert!(reenabled >= next, "停用后重新启用重新计算下次运行");
+    assert!((before + 420_000..=after + 420_000).contains(&reenabled));
     set_enabled(id, true).unwrap();
     assert_eq!(
         Observer::open().unwrap().list().unwrap().tasks[0]
@@ -162,38 +165,52 @@ fn invalid_save_writes_nothing_and_corrupt_config_errors() {
 }
 
 #[test]
-fn manual_and_stop_flags_and_running_delete_guard() {
+fn running_task_cannot_be_deleted_or_restarted_until_execution_finishes() {
     let root = TestStateRoot::new();
     let mut task = task_at(root.path(), "手动任务");
     task.enabled = false;
-    let id = save(&task).unwrap();
-    assert!(request_stop(id).is_err(), "无运行任务不能停止");
-    request_run(id).unwrap();
-    assert!(request_run(id).is_err(), "重复立即执行必须拒绝");
-    assert!(request_run(999_999).is_err());
-    {
-        let db = open().unwrap();
-        assert_eq!(
-            raw_one(&db, "SELECT manual FROM tasks WHERE id=?1", id),
-            Some(1)
-        );
-        db.execute("UPDATE tasks SET running_run=42 WHERE id=?1", [id])
-            .unwrap();
-    }
-    request_stop(id).unwrap();
-    {
-        let db = open().unwrap();
-        assert_eq!(
-            raw_one(&db, "SELECT stop FROM tasks WHERE id=?1", id),
-            Some(1)
-        );
-    }
-    assert!(delete(id).is_err(), "运行中任务不能删除");
-    let db = open().unwrap();
-    db.execute("UPDATE tasks SET running_run=NULL WHERE id=?1", [id])
-        .unwrap();
-    drop(db);
-    delete(id).unwrap();
+    let id = crate::save(&task).unwrap();
+    assert_eq!(
+        crate::stop_run(id).unwrap_err(),
+        "任务不存在或当前没有正在执行的任务"
+    );
+    crate::run_now(id).unwrap();
+    assert_eq!(crate::run_now(id).unwrap_err(), "任务正在运行或等待执行");
+    assert_eq!(crate::run_now(999_999).unwrap_err(), "定时任务不存在");
+
+    let mut starts = poll().unwrap();
+    assert_eq!(starts.len(), 1);
+    let start = starts.pop().unwrap();
+    assert_eq!(start.task.id, id);
+    assert_eq!(crate::run_now(id).unwrap_err(), "任务正在运行或等待执行");
+    assert_eq!(
+        crate::delete(id).unwrap_err(),
+        "任务正在运行，请先停止本次执行"
+    );
+    assert_eq!(crate::history(id).unwrap()[0].status, "运行中");
+    assert!(
+        !stop_requested(id, start.run_id).unwrap(),
+        "拒绝删除不能暗中请求取消"
+    );
+
+    crate::stop_run(id).unwrap();
+    assert!(stop_requested(id, start.run_id).unwrap());
+    assert_eq!(
+        crate::delete(id).unwrap_err(),
+        "任务正在运行，请先停止本次执行",
+        "发出停止请求不等于执行已停止"
+    );
+    finish(
+        id,
+        start.run_id,
+        start.started,
+        start.started,
+        "已停止",
+        None,
+    )
+    .unwrap();
+    crate::delete(id).unwrap();
+    assert!(crate::list().unwrap().tasks.is_empty());
 }
 
 #[test]
@@ -316,6 +333,11 @@ fn recover_interrupts_and_advances_without_creating_a_preset() {
     )
     .unwrap();
     drop(db);
+    let mut writer = LogWriter::new(run_id).unwrap();
+    writer
+        .write(b"saved stdout", b"saved stderr", false)
+        .unwrap();
+    drop(writer);
 
     let trace = crate::trace_fixture::events(|| recover().unwrap());
     let warning = trace
@@ -324,9 +346,14 @@ fn recover_interrupts_and_advances_without_creating_a_preset() {
         .unwrap();
     assert_eq!(warning.get("run_id"), Some(run_id.to_string().as_str()));
     assert!(warning.get("elapsed_ms").is_some());
-    let history = Observer::open().unwrap().history(id).unwrap();
-    assert_eq!(history[0].status, "中断");
-    let snapshot = Observer::open().unwrap().list().unwrap();
+    let log = crate::read_log(run_id).unwrap();
+    assert_eq!(log.record.status, "中断");
+    assert_eq!(log.record.ended_at, None, "重启时间不能冒充结束时间");
+    assert_eq!(log.record.duration_ms, None);
+    assert_eq!(log.record.exit_code, None);
+    assert_eq!(log.stdout, "saved stdout");
+    assert_eq!(log.stderr, "saved stderr");
+    let snapshot = crate::list().unwrap();
     let recovered = snapshot
         .tasks
         .iter()
@@ -336,8 +363,16 @@ fn recover_interrupts_and_advances_without_creating_a_preset() {
     assert!(recovered.next_run.unwrap() > before, "漏跑周期被推进到未来");
 
     assert_eq!(snapshot.tasks.len(), 1);
+    assert!(
+        poll().unwrap().is_empty(),
+        "恢复后不重放旧执行或补跑漏过的周期"
+    );
     recover().unwrap();
     assert_eq!(crate::list().unwrap().tasks.len(), 1);
+    let history = crate::history(id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, run_id);
+    assert_eq!(history[0].status, "中断");
 }
 
 #[test]

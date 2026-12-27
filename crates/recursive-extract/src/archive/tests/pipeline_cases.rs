@@ -102,19 +102,54 @@ fn fake_engine_success_deletes_source_in_one_decode_pass() {
         ),
     );
     let mut job = review_job(&root, &temp.path().join("state"), 0);
+    job.config.global_delete = jchtools_file_core::config::DeleteMode::Keep;
     enqueue_archive(&job, &root.join("pack.zip"), 0).unwrap();
     extract_queued(&mut job, fake_resolver(&fake)).unwrap();
     assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"hello");
     assert!(root.join("b.txt").is_file());
     assert!(
         !root.join("pack.zip").exists(),
-        "完整成功后原包按 X-05 删除"
+        "完整成功后原包按 X-05 删除，不受目录整理全局保留方式影响"
     );
     assert_eq!(job.summary.archives_ok, 1);
     assert_eq!(job.summary.deleted, 1);
     // 固体包一次解码：整包只启动一次解码与一次清单读取。
     assert_eq!(fake.call_count("decode", "pack.zip"), 1);
     assert_eq!(fake.call_count("list", "pack.zip"), 1);
+}
+
+// X-05：无成员不等于校验成功；只清理通过校验的空包。
+#[test]
+fn empty_archive_is_deleted_only_after_successful_decode() {
+    let (temp, root) = temp_root();
+    fs::write(root.join("corrupt.tar"), b"damaged empty archive").unwrap();
+    fs::write(root.join("empty.tar"), b"valid empty archive").unwrap();
+    let (fake, _engine) = fake_harness();
+    fake.register(
+        "corrupt.tar",
+        FakeArchive {
+            fail_decode: true,
+            ..fake_spec(&[], &[])
+        },
+    );
+    fake.register("empty.tar", fake_spec(&[], &[]));
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    for name in ["corrupt.tar", "empty.tar"] {
+        enqueue_archive(&job, &root.join(name), 0).unwrap();
+    }
+
+    extract_queued(&mut job, fake_resolver(&fake)).unwrap();
+
+    assert_eq!(
+        fs::read(root.join(QUARANTINE_DIR_NAME).join("corrupt.tar")).unwrap(),
+        b"damaged empty archive"
+    );
+    assert!(!root.join("corrupt.tar").exists());
+    assert!(!root.join("empty.tar").exists(), "已校验的空包也须删源");
+    assert_eq!(job.summary.extracted, 0);
+    assert_eq!(job.summary.archives_ok, 1);
+    assert_eq!(job.summary.archives_failed, 1);
+    assert_eq!(job.summary.deleted, 1);
 }
 
 #[test]
@@ -698,7 +733,7 @@ fn decode_failure_quarantines_source_and_keeps_other_packages() {
     fake.register(
         "bad.zip",
         FakeArchive {
-            lines: vec![(true, "ERROR: Can not open the file as archive".to_string())],
+            lines: vec![(true, "ERROR: CRC Failed : payload.txt".to_string())],
             fail_decode: true,
             ..fake_spec(&[("payload.txt", 5)], &[("payload.txt", b"hello")])
         },
@@ -715,7 +750,14 @@ fn decode_failure_quarantines_source_and_keeps_other_packages() {
         fs::read(root.join(QUARANTINE_DIR_NAME).join("bad.zip")).unwrap(),
         b"broken"
     );
+    assert!(
+        !root.join("payload.txt").exists(),
+        "校验失败前即使写全暂存文件，也不得发布"
+    );
+    assert!(!root.join(".jchtools-work").exists());
+    assert!(!root.join("bad.zip").exists(), "失败包应移入隔离区");
     assert_eq!(fs::read(root.join("later.txt")).unwrap(), b"later");
+    assert!(!root.join("good.zip").exists(), "后续成功包应实际删源");
     assert_eq!(job.summary.archives_failed, 1);
     assert_eq!(job.summary.archives_ok, 1);
     assert_eq!(job.summary.deleted, 1, "只删除完整成功的后包");

@@ -407,7 +407,6 @@ mod tests {
             ("--scheduled-tasks-service", "--stop", "", 0),
             ("--scheduled-tasks-service", "--stop-if-idle", "42", 0),
             ("--scheduled-tasks-service", "--stop-if-idle", "43", 1),
-            ("--scheduled-tasks-service", "--stop-if-idle", "0", 1),
             ("--system-pressure-service", "--stop", "", 1),
         ] {
             let code = run(
@@ -571,10 +570,40 @@ mod tests {
     }
 
     #[test]
-    fn idle_stop_requires_a_nonzero_windows_pid() {
-        for value in [None, Some("0"), Some("-1"), Some("4294967296"), Some("12x")] {
-            assert!(maintenance_pid(value).is_err());
+    fn idle_stop_rejects_invalid_pids_before_contacting_the_service() {
+        thread_local! {
+            static REQUESTED_PID: Cell<Option<u32>> = const { Cell::new(None) };
         }
-        assert_eq!(maintenance_pid(Some("4294967295")), Ok(u32::MAX));
+
+        let services = Services {
+            stop_idle: |pid| {
+                REQUESTED_PID.set(Some(pid));
+                Ok(())
+            },
+            ..OFFLINE
+        };
+        let invoke = |pid: Option<&str>| {
+            run(
+                ["--scheduled-tasks-service", "--stop-if-idle"]
+                    .into_iter()
+                    .chain(pid)
+                    .map(OsString::from),
+                false,
+                &services,
+                || -> ServiceResult { panic!("维护请求不应打开窗口") },
+                |_| panic!("维护请求不应弹窗"),
+            )
+        };
+
+        for value in [None, Some("0"), Some("-1"), Some("4294967296"), Some("12x")] {
+            let code = invoke(value);
+            assert_eq!(REQUESTED_PID.take(), None, "{value:?}");
+            assert_eq!(code, ExitCode::FAILURE, "{value:?}");
+            assert_eq!(DIAGNOSTICS.replace("未启动"), "已刷盘");
+        }
+
+        assert_eq!(invoke(Some("4294967295")), ExitCode::SUCCESS);
+        assert_eq!(REQUESTED_PID.take(), Some(u32::MAX));
+        assert_eq!(DIAGNOSTICS.replace("未启动"), "已刷盘");
     }
 }

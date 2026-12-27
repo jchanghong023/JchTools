@@ -1,3 +1,4 @@
+use super::super::super::SnapMessage;
 use super::*;
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -68,6 +69,59 @@ fn startup_snapshot_can_refresh_assets_but_cannot_release_an_inflight_operation(
     assert!(pump.state.borrow().convert_init_cancel.is_none());
     assert!(*ui.convert_ready.borrow() && *ui.snap_ready.borrow());
     assert_eq!(effects(&ui), [Effect::RestoreSettings, Effect::Quit]);
+}
+
+#[test]
+fn replacing_runtime_directory_rejects_readiness_from_previous_directory() {
+    let (pump, ui) = fixture();
+    notice(
+        &pump,
+        &ui,
+        r#"SETTINGS_LOADED|0|{"runtime_root":"旧运行目录","active":"旧运行目录"}"#,
+    );
+    let (old_converter, old_snap) = {
+        let mut state = pump.state.borrow_mut();
+        let generation = state.convert_readiness_generation;
+        state.asset_checks.convert_pending[0] = Some(generation);
+        state.asset_checks.convert_active = Some(generation);
+        state.asset_checks.snap_pending = true;
+        (generation, state.snap_generation)
+    };
+    notice(
+        &pump,
+        &ui,
+        r#"SETTINGS_READY|0|{"runtime_root":"新运行目录","active":"新运行目录"}"#,
+    );
+    assert_eq!(ui.convert_runtime_dir.borrow().as_str(), "新运行目录");
+
+    let snapshot_readiness = |generation| {
+        pump.state
+            .borrow()
+            .snap_sender
+            .send(SnapMessage::Readiness(generation, Ok(())))
+            .unwrap();
+        pump.apply_snap_messages(&ui);
+    };
+    dispatch(
+        &pump,
+        &ui,
+        Event::Status(format!("CONVERTER_READINESS|{old_converter}|1|")),
+    );
+    assert!(!*ui.convert_ready.borrow(), "旧目录的文档组件就绪不能沿用");
+    snapshot_readiness(old_snap);
+    assert!(!*ui.snap_ready.borrow(), "旧目录的截图组件就绪不能沿用");
+
+    let (current_converter, current_snap) = {
+        let state = pump.state.borrow();
+        (state.convert_readiness_generation, state.snap_generation)
+    };
+    dispatch(
+        &pump,
+        &ui,
+        Event::Status(format!("CONVERTER_READINESS|{current_converter}|1|")),
+    );
+    snapshot_readiness(current_snap);
+    assert!(*ui.convert_ready.borrow() && *ui.snap_ready.borrow());
 }
 
 #[test]

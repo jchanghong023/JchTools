@@ -342,17 +342,21 @@ fn if_range_honors_only_exact_strong_tag_even_if_modified_time_and_size_match() 
 struct LargeFile {
     offset: u64,
     max_read: usize,
+    remaining: usize,
 }
 
 impl Read for LargeFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         self.max_read = self.max_read.max(bytes.len());
-        for byte in bytes.iter_mut() {
+        // 若错误地返回整份文件，仍只读取少量夹具数据。
+        let count = bytes.len().min(self.remaining);
+        self.remaining -= count;
+        for byte in &mut bytes[..count] {
             // 内容编码高位位置，截断到 u32 后输出不同。
             *byte = (self.offset >> 32) as u8 ^ self.offset as u8;
             self.offset += 1;
         }
-        Ok(bytes.len())
+        Ok(count)
     }
 }
 
@@ -364,38 +368,45 @@ impl Seek for LargeFile {
     }
 }
 
+impl PublishedFile for &mut LargeFile {
+    fn length(&self) -> io::Result<u64> {
+        Ok(4_295_229_440)
+    }
+
+    fn modified(&self) -> io::Result<SystemTime> {
+        Ok(UNIX_EPOCH)
+    }
+
+    fn version_tag(&self, _: u64) -> Option<String> {
+        Some("\"snapshot\"".into())
+    }
+}
+
 #[test]
 fn large_range_seeks_past_four_gib_and_limits_reads_and_payload() {
-    let mut file = LargeFile { offset: 0, max_read: 0 };
-    let mut connection = Connection::new("");
-    let cancel = AtomicBool::new(false);
-    let mut response = Response {
-        stream: &mut connection,
-        cancel: &cancel,
-        version: 1,
-        stage: "file_hash",
-        status: None,
-        head_sent: false,
-        bytes_sent: 0,
+    let mut file = LargeFile {
+        offset: 0,
+        max_read: 0,
+        remaining: 131_073,
     };
-    let mut buffer = None;
-    respond_download(
-        &mut response,
-        Snapshot { file: &mut file, length: 4_295_229_440, etag: "\"snapshot\"" },
-        PATH,
-        false,
-        RequestHeaders { range: Some(b"bytes=4294967296-4295098368"), ..RequestHeaders::default() },
-        &mut buffer,
-    ).unwrap();
-    assert_eq!(file.max_read, CHUNK);
-    assert_eq!(file.offset, 4_295_098_369);
+    let mut connection = Connection::new(concat!(
+        "GET /report HTTP/1.1\r\n",
+        "Range: bytes=4294967296-4295098368\r\n",
+        "If-Range: \"snapshot\"\r\n\r\n",
+    ));
+    let published = &mut file;
+    serve_on(&mut connection, lookup, &AtomicBool::new(false), move |_, _| {
+        Ok(published)
+    });
     status(&connection, 206);
     assert_header(&connection, "Content-Length: 131073");
     assert_header(&connection, "Content-Range: bytes 4294967296-4295098368/4295229440");
     let body = connection.response().1;
-    assert_eq!(&body[..4], &[1, 0, 3, 2]);
     assert_eq!(body.len(), 131_073);
+    assert_eq!(&body[..4], &[1, 0, 3, 2]);
     assert_eq!(body[131_072], 1);
+    assert_eq!(file.max_read, CHUNK);
+    assert_eq!(file.offset, 4_295_098_369);
 }
 
 #[test]
@@ -425,14 +436,20 @@ fn copied_links_follow_manual_replacement_without_resuming_old_bytes() -> io::Re
     status(&get(&updated, ""), 404);
     std::fs::write(&path, b"before")?;
     let first = get(&download, "");
-    let resume = format!("Range: bytes=3-\r\nIf-Range: {}\r\n", header(&first, "ETag: "));
-    assert_eq!(get(&download, &resume).response().1, b"ore");
+    let etag = header(&first, "ETag: ");
+    let resume = format!("Range: bytes=3-\r\nIf-Range: {etag}\r\n");
+    let partial = get(&download, &resume);
+    status(&partial, 206);
+    assert_header(&partial, "Content-Range: bytes 3-5/6");
+    assert_eq!(partial.response().1, b"ore");
     let modified = path.metadata()?.modified()?;
-    std::fs::remove_file(&path)?;
+    // 保留旧文件身份，避免文件系统回收 ID 后测试依赖时间精度区分两份内容。
+    std::fs::rename(&path, dir.path().join("retired.txt"))?;
     std::fs::write(&path, b"latest")?;
     File::options().write(true).open(&path)?.set_modified(modified)?;
     let replacement = get(&download, &resume);
     status(&replacement, 200);
+    assert_ne!(header(&replacement, "ETag: "), etag);
     assert_eq!(replacement.response().1, b"latest");
     assert_eq!(get(&updated, "").response().1, modified.duration_since(UNIX_EPOCH).unwrap().as_millis().to_string().as_bytes());
     Ok(())

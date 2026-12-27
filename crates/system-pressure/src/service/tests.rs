@@ -690,6 +690,50 @@ fn serve_releases_lock_and_preserves_csv_after_manual_stop() {
 }
 
 #[test]
+fn output_failure_after_readiness_stops_recording_and_preserves_previous_csv() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("pressure.csv");
+    let preserved = root.join("previous.csv");
+    let last_csv = RefCell::new(None);
+    let ticker = ManualClock::new(|elapsed| {
+        if elapsed == POLL {
+            let live = snapshot(root).unwrap();
+            assert!(live.running);
+            assert_eq!(live.error, None);
+            assert_eq!(live.output_path.as_deref(), output.to_str());
+
+            let csv = std::fs::read_to_string(&output).unwrap();
+            assert!(csv.contains("1.000,2.000,0,3.000,4.000,5.000"));
+            *last_csv.borrow_mut() = Some(csv);
+            std::fs::rename(&output, &preserved).unwrap();
+            std::fs::create_dir(&output).unwrap();
+        }
+        if elapsed == INTERVAL * 2 {
+            std::fs::write(root.join(STOP), b"stop").unwrap();
+        }
+    });
+    let error = serve_at(
+        root,
+        &output,
+        |_| Ok(()),
+        |root, path, stopping| record_with(root, path, stopping, &ticker, fake_sample),
+    )
+    .unwrap_err();
+
+    assert!(error.starts_with(&format!("无法写入系统压力文件 {}：", output.display())));
+    let stopped = snapshot(root).unwrap();
+    assert!(!stopped.running);
+    assert_eq!(stopped.error.as_deref(), Some(error.as_str()));
+    assert_eq!(stopped.output_path.as_deref(), output.to_str());
+    assert!(!root.join(READY).exists());
+    assert_eq!(
+        std::fs::read_to_string(&preserved).unwrap(),
+        last_csv.into_inner().unwrap()
+    );
+}
+
+#[test]
 fn serve_publishes_fatal_write_failure_and_does_not_leave_readiness() {
     for can_publish in [true, false] {
         let temp = tempfile::tempdir().unwrap();

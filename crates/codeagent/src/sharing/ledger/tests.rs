@@ -471,31 +471,37 @@ fn cs17_transient_local_failure_recovers_today_completeness() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(root.path()).unwrap();
     let attempt = Uuid::from_u128(1);
+    ledger
+        .local(Uuid::from_u128(2), JAN, Some(amount(2, 3, 5)))
+        .unwrap();
     ledger.local(attempt, JAN, None).unwrap();
-    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
+    assert_eq!(ledger.today(JAN).unwrap(), (5, true));
     let db = Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER fail_pending_local BEFORE UPDATE OF total ON local_attempts
-         BEGIN SELECT RAISE(ABORT, '测试本机结算失败'); END;",
-    )
-    .unwrap();
     let usage = amount(2, 5, 7);
-    assert_eq!(
-        ledger.local(attempt, JAN, Some(usage)).unwrap_err(),
-        "结算本机共享用量失败，共享用量可能不完整"
-    );
-    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
-    db.execute_batch("DROP TRIGGER fail_pending_local").unwrap();
+    for table in ["local_attempts", "local_day"] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_pending_local BEFORE UPDATE OF total ON {table}
+             BEGIN SELECT RAISE(ABORT, '测试本机用量更新失败'); END;",
+        ))
+        .unwrap();
+        assert_eq!(
+            ledger.local(attempt, JAN, Some(usage)).unwrap_err(),
+            "结算本机共享用量失败，共享用量可能不完整"
+        );
+        assert_eq!(ledger.today(JAN).unwrap(), (5, true));
+        db.execute_batch("DROP TRIGGER fail_pending_local").unwrap();
+    }
     drop(ledger);
     let ledger = Ledger::open(root.path()).unwrap();
-    // 首次已持久化的缺失尝试不能因结算失败或重启被当作完整。
-    assert_eq!(ledger.today(JAN).unwrap(), (0, true));
+    assert_eq!(ledger.today(JAN).unwrap(), (5, true));
     assert_eq!(ledger.today(FEB).unwrap(), (0, false));
+    // 如果只提交了尝试明细、没有提交日用量，重试会误以为该尝试已经结算。
     ledger.local(attempt, JAN, Some(usage)).unwrap();
-    assert_eq!(ledger.today(JAN).unwrap(), (7, false));
+    assert_eq!(ledger.today(JAN).unwrap(), (12, false));
+    ledger.local(attempt, JAN, Some(usage)).unwrap();
     drop(ledger);
     let ledger = Ledger::open(root.path()).unwrap();
-    assert_eq!(ledger.today(JAN).unwrap(), (7, false));
+    assert_eq!(ledger.today(JAN).unwrap(), (12, false));
 }
 
 #[test]
