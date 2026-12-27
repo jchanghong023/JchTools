@@ -1182,11 +1182,58 @@ fn empty_pending() -> Pending {
     Arc::new(Mutex::new(std::collections::HashMap::new()))
 }
 
-// F04/T-29/XB-08：单文件等待终态超时后，document 场景不能被永久占用，否则同批
-// 后续文件会被“上一个请求尚未确认结束”逐个拒绝；迟到终态只按 id 丢弃，既不交给
-// 新请求，也不被当成协议异常而判通信断裂。
 #[test]
-fn terminal_timeout_releases_document_scene_and_discards_late_terminal() {
+fn timed_out_transcription_blocks_idle_shutdown_until_its_terminal_not_cancel_ack() {
+    let (engine, worker) = fake_engine(Path::new(ROOT), 57);
+    let media = engine
+        .submit(json!({"id":"media","command":"transcribe"}))
+        .unwrap();
+    assert_eq!(worker.recv_request()["id"], "media");
+    let error = wait_for_terminal(
+        &engine.pending,
+        "media",
+        media,
+        false,
+        Duration::ZERO,
+        57,
+        Instant::now(),
+    )
+    .unwrap_err();
+    assert_eq!(error.stage, "engine_terminal_wait");
+    let cancel = engine
+        .submit(json!({"id":"cancel","command":"cancel","target_id":"media"}))
+        .unwrap();
+    assert_eq!(worker.recv_request()["target_id"], "media");
+    worker.respond(json!({"id":"cancel","ok":true}));
+    assert_eq!(terminal(cancel)["ok"], true);
+
+    let stopping = AtomicBool::new(false);
+    let slot = Mutex::new(Some(engine));
+    let state = control(&slot, &stopping, 1, "broker-state", "media");
+    assert_eq!(state["original_pending"], true);
+    assert_eq!(state["active"], 1, "未收到原请求终态，不能报告空闲");
+    for command in ["broker-update-state", "broker-update-stop", "broker-force-stop"] {
+        assert_eq!(control(&slot, &stopping, 1, command, "media")["ok"], false);
+    }
+    assert!(!stopping.load(Ordering::Acquire));
+    let snapshot = slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .submit(json!({"id":"snap","command":"ocr_snapshot"}))
+        .unwrap();
+    assert_eq!(worker.recv_request()["id"], "snap");
+    worker.respond(json!({"id":"media","ok":false,"error_kind":"cancelled"}));
+    worker.respond(json!({"id":"snap","ok":true,"text":"截图结果"}));
+    assert_eq!(terminal(snapshot)["text"], "截图结果");
+    let state = control(&slot, &stopping, 1, "broker-update-stop", "media");
+    assert_eq!(state["original_pending"], false);
+    assert_eq!(state["stopping"], true);
+}
+
+#[test]
+fn terminal_timeout_keeps_document_scene_until_late_terminal_and_discards_its_result() {
     let (engine, worker) = fake_engine(Path::new(ROOT), 57);
     let first = engine
         .submit(json!({"id":"doc-1","command":"extract"}))
@@ -1203,18 +1250,22 @@ fn terminal_timeout_releases_document_scene_and_discards_late_terminal() {
     )
     .unwrap_err();
     assert_eq!(error.stage, "engine_terminal_wait");
-    assert!(
-        error.error.contains("已释放该场景占用"),
-        "{}",
-        error.error
-    );
-    // 批次可以继续：同场景下一个文件正常登记并排队。
+    assert!(error.error.contains("尚未确认结束"), "{}", error.error);
+    let busy = engine
+        .submit(json!({"id":"doc-2","command":"extract"}))
+        .expect_err("未确认结束时不能并发处理下一份文档");
+    assert!(busy.contains("上一个请求尚未确认结束"), "{busy}");
+
+    // 同一输出流中，查询应答证明先到的文档终态已经处理，无需轮询或休眠。
+    let formats = engine.submit(json!({"id":"fmt","command":"formats"})).unwrap();
+    assert_eq!(worker.recv_request()["id"], "fmt");
+    worker.respond(json!({"id":"doc-1","ok":true,"document":{"content":"旧结果"}}));
+    worker.respond(json!({"id":"fmt","ok":true,"formats":[]}));
+    assert_eq!(terminal(formats)["formats"], json!([]));
     let second = engine
         .submit(json!({"id":"doc-2","command":"extract"}))
         .unwrap();
     assert_eq!(worker.recv_request()["id"], "doc-2");
-    // 迟到终态与新终态按 id 各归其位：旧结果绝不交给新请求。
-    worker.respond(json!({"id":"doc-1","ok":true,"document":{"content":"旧结果"}}));
     worker.respond(json!({"id":"doc-2","ok":true,"document":{"content":"新结果"}}));
     let response = second
         .recv_timeout(Duration::from_secs(2))
@@ -1238,15 +1289,14 @@ fn terminal_timeout_releases_document_scene_and_discards_late_terminal() {
     assert_eq!(terminal(third)["document"]["content"], "第三个");
 }
 
-// F04：超时墓碑只保留 id，不占提交队列容量；否则连续超时后连 ocr_snapshot、
-// formats 等无关命令都会被“请求队列已满”拒绝。
+// 无场景的查询可连续超时，未收尾的查询不能挤占其他请求的队列容量。
 #[test]
 fn abandoned_tombstones_do_not_exhaust_the_submission_queue() {
     let (engine, worker) = fake_engine(Path::new(ROOT), 61);
     for index in 0..70 {
-        let id = format!("doc-{index}");
+        let id = format!("query-{index}");
         let receive = engine
-            .submit(json!({"id": id, "command":"extract"}))
+            .submit(json!({"id": id, "command":"formats"}))
             .expect("墓碑不占容量，超时后仍可继续登记");
         assert_eq!(worker.recv_request()["id"], id.as_str());
         let error = wait_for_terminal(
@@ -1281,11 +1331,11 @@ fn abandoned_tombstones_do_not_exhaust_the_submission_queue() {
     assert_eq!(worker.recv_request()["id"], "fmt");
     // ID 唯一性不因墓碑失效：未确认结束的请求不能被重复使用。
     let duplicate = engine
-        .submit(json!({"id":"doc-0","command":"extract"}))
+        .submit(json!({"id":"query-0","command":"formats"}))
         .expect_err("墓碑仍占用原请求 ID");
     assert!(duplicate.contains("ID 重复"), "{duplicate}");
     // 迟到终态仍按 id 丢弃，不串给新请求，也不判通信断裂。
-    worker.respond(json!({"id":"doc-0","ok":true,"document":{"content":"旧结果"}}));
+    worker.respond(json!({"id":"query-0","ok":true,"formats":["old"]}));
     worker.respond(json!({"id":"fmt","ok":true,"formats":[]}));
     assert_eq!(terminal(formats)["formats"], json!([]));
     assert_eq!(document.try_recv(), Err(mpsc::TryRecvError::Empty));

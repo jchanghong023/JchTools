@@ -386,9 +386,8 @@ fn register_submission_with_lane(
         );
         return Err("共享 Xberg 通信已中断；不会为仍存活的引擎启动副本".into());
     }
-    // 容量只统计仍在等待终态的活动请求：超时墓碑（sender 为空）不占队列，
-    // 否则连续超时会累积墓碑，让截图/查询等其他场景也报“队列已满”。
-    // ID 唯一性仍看整张登记表（含墓碑与取消结算项）。
+    // 队列容量只统计仍有等待端的请求。超时后原 ID 和场景仍保留到终态，
+    // 但不挤占其他场景的提交名额。
     let active = pending.values().filter(|entry| entry.sender.is_some()).count();
     if active >= 64 || pending.contains_key(&id) {
         tracing::warn!(
@@ -788,10 +787,8 @@ fn reject_session_engine(
     Ok(())
 }
 
-/// T-29/XB-08：等待终态超时后不能永久占用场景。
-/// 把在途项转为墓碑：释放场景 lane，迟到终态按 id 丢弃；id 仍留在登记表，
-/// 未确认结束的请求不能被重复提交，也不会把结果串给下一个请求。
-pub(super) fn abandon_pending(pending: &Pending, id: &str, engine_pid: u32) {
+/// XB-17：等待超时只撤下交付端。场景仍由原请求占用，直至收到终态或确认引擎退出。
+pub(super) fn detach_waiter(pending: &Pending, id: &str, engine_pid: u32) {
     let Ok(mut entries) = pending.lock() else {
         tracing::warn!(
             event = "xberg_engine_abandon_failed",
@@ -808,15 +805,15 @@ pub(super) fn abandon_pending(pending: &Pending, id: &str, engine_pid: u32) {
         return;
     }
     entry.sender = None;
-    entry.lane = None;
     let _entered = entry.span.enter();
     tracing::warn!(
         event = "xberg_engine_request_abandoned",
         engine_pid,
         request_id = super::diagnostic_id(Some(id)),
         command = entry.command,
+        lane = entry.lane,
         elapsed_ms = logging::elapsed_ms(entry.started),
-        "请求等待终态超时，已释放场景占用；迟到终态将丢弃"
+        "请求等待超时，保留原请求登记和场景占用；迟到终态仅用于收尾"
     );
 }
 
