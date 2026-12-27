@@ -10,7 +10,7 @@ use crate::control::Control;
 use anyhow::Result;
 use std::borrow::Cow;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -27,7 +27,73 @@ fn detect_extension_with(
     control.check_cancelled()?;
     let file = File::open(path)?;
     let length = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    probe_signature(file, length, control, |format, expected| {
+        oracle(path, control, format, expected)
+    })
+}
+
+fn probe_signature(
+    input: impl Read + Seek,
+    length: u64,
+    control: &Control,
+    oracle: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<Option<&'static str>> {
+    let mut io_error = None;
+    let outcome = classify_signature(
+        BufReader::new(ObservedRead {
+            input,
+            error: &mut io_error,
+        }),
+        length,
+        control,
+        oracle,
+    );
+    control.check_cancelled()?;
+    if let Some(error) = io_error {
+        return Err(error.into());
+    }
+    outcome
+}
+
+// 部分解析库把 I/O 错误和内容不合规混为一谈；在读取处区分，不猜测解析器的失败字符串。
+struct ObservedRead<'a, R> {
+    input: R,
+    error: &'a mut Option<io::Error>,
+}
+
+impl<R> ObservedRead<'_, R> {
+    fn observe<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        result.map_err(|error| {
+            let kind = error.kind();
+            if kind == io::ErrorKind::Interrupted || self.error.is_some() {
+                return error;
+            }
+            *self.error = Some(error);
+            io::Error::from(kind)
+        })
+    }
+}
+
+impl<R: Read> Read for ObservedRead<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let result = self.input.read(buffer);
+        self.observe(result)
+    }
+}
+
+impl<R: Seek> Seek for ObservedRead<'_, R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let result = self.input.seek(position);
+        self.observe(result)
+    }
+}
+
+fn classify_signature(
+    mut reader: impl BufRead + Seek,
+    length: u64,
+    control: &Control,
+    oracle: impl FnOnce(&str, &str) -> Result<bool>,
+) -> Result<Option<&'static str>> {
     let mut prefix = [0u8; 32];
     let count = usize::try_from(length.min(32))?;
     reader.read_exact(&mut prefix[..count])?;
@@ -55,13 +121,12 @@ fn detect_extension_with(
     } else if prefix.starts_with(b"%PDF-") {
         pdf_extension(reader, length)
     } else if prefix.starts_with(b"7z\xbc\xaf\x27\x1c") {
-        oracle(path, control, "-t7z", "7z")?.then_some("7z")
+        oracle("-t7z", "7z")?.then_some("7z")
     } else if prefix.starts_with(b"Rar!\x1a\x07\0") {
-        oracle(path, control, "-trar", "Rar")?.then_some("rar")
+        oracle("-trar", "Rar")?.then_some("rar")
     } else if prefix.starts_with(b"Rar!\x1a\x07\x01\0") {
-        (rar5_extra_fields_valid(&mut reader, length).unwrap_or(false)
-            && oracle(path, control, "-trar5", "Rar5")?)
-        .then_some("rar")
+        (rar5_extra_fields_valid(&mut reader, length).unwrap_or(false) && oracle("-trar5", "Rar5")?)
+            .then_some("rar")
     } else if prefix.starts_with(b"RIFF") && &prefix[8..12] == b"WAVE" {
         valid_wav(&mut reader, length)
             .unwrap_or(false)
@@ -170,6 +235,12 @@ fn zip_extension<R: Read + Seek>(
     }
     if archive.index_for_name("[Content_Types].xml").is_some() {
         return opc_extension(&mut archive);
+    }
+    // JAR 的包级入口不是普通 ZIP 的充分证据，不猜测专用程序包的后缀。
+    for name in archive.file_names() {
+        if name.ok()?.eq_ignore_ascii_case("META-INF/MANIFEST.MF") {
+            return None;
+        }
     }
     Some("zip")
 }

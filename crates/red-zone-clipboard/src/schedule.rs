@@ -7,7 +7,7 @@ const BUSY_POLL: Duration = Duration::from_millis(100);
 struct Pending {
     sequence: u32,
     due: Instant,
-    busy_until: Option<Instant>,
+    busy_retry: Option<(Instant, Instant)>,
 }
 
 /// 记录剪贴板序号，不缓存剪贴板正文。等待、上传与重试期间始终只有一个待发位置。
@@ -24,14 +24,13 @@ impl Schedule {
             return false;
         }
         self.seen = Some(sequence);
-        if let Some(pending) = &mut self.pending {
+        if let Some(pending) = self.pending.as_mut().filter(|item| now < item.due) {
             pending.sequence = sequence;
-            pending.busy_until = None;
         } else {
             self.pending = Some(Pending {
                 sequence,
                 due: now + WINDOW,
-                busy_until: None,
+                busy_retry: None,
             });
         }
         true
@@ -39,9 +38,8 @@ impl Schedule {
 
     pub(super) fn next(&self) -> Option<(u32, Instant)> {
         self.pending.as_ref().map(|pending| {
-            let due = self
-                .last_attempt
-                .map_or(pending.due, |last| pending.due.max(last + WINDOW));
+            let due = pending.busy_retry.map_or(pending.due, |(next, _)| next);
+            let due = self.last_attempt.map_or(due, |last| due.max(last + WINDOW));
             (pending.sequence, due)
         })
     }
@@ -60,12 +58,12 @@ impl Schedule {
         else {
             return false;
         };
-        let until = *pending.busy_until.get_or_insert(now + BUSY_LIMIT);
+        let until = pending.busy_retry.map_or(now + BUSY_LIMIT, |(_, until)| until);
         if now >= until {
             self.pending = None;
             return false;
         }
-        pending.due = (now + BUSY_POLL).min(until);
+        pending.busy_retry = Some(((now + BUSY_POLL).min(until), until));
         true
     }
 
@@ -93,6 +91,20 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_after_expired_window_gets_its_own_window_during_upload() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        let mut schedule = Schedule::default();
+        assert!(schedule.observe(1, at(0)));
+        assert!(schedule.begin_attempt(1, at(5)));
+        assert!(schedule.observe(2, at(6)));
+        assert!(schedule.observe(3, at(14)));
+        assert!(!schedule.begin_attempt(3, at(15)));
+        assert_eq!(schedule.next(), Some((3, at(19))));
+        assert!(schedule.begin_attempt(3, at(19)));
+    }
 
     #[test]
     fn rcb_03_fixed_five_second_window_sends_the_last_copy() {
@@ -178,14 +190,13 @@ mod tests {
         assert!(queue.observe(42, at(6)));
         assert!(queue.retry_busy(42, at(11)));
         assert!(queue.observe(43, at(11)));
-        // 新复制到达后旧的占用窗口被丢弃，但原到期时刻不变。
-        assert_eq!(
-            queue.next(),
-            Some((43, at(11) + Duration::from_millis(100)))
-        );
+        // 旧内容的五秒窗口已结束；新复制不沿用旧的占用重试，而是开启新窗口。
+        assert_eq!(queue.next(), Some((43, at(16))));
         assert!(!queue.retry_busy(42, at(11)));
         assert!(queue.is_current(43));
         assert!(!queue.is_current(42));
+        assert!(!queue.begin_attempt(43, at(11) + BUSY_POLL));
+        assert!(queue.begin_attempt(43, at(16)));
     }
 
     #[test]

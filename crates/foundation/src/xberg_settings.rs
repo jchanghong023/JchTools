@@ -1,4 +1,5 @@
 //! XB-18：独立于任务库的应用设置。主程序和截图服务使用同一基础库。
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -399,6 +400,18 @@ pub fn effective_directory() -> Result<Option<PathBuf>, String> {
 
 /// 目录和迁移警告来自同一次配置读取。
 pub fn effective_directory_with_warning() -> Result<(Option<PathBuf>, Option<String>), String> {
+    let selection = runtime_selection()?;
+    Ok((selection.active, selection.warning))
+}
+
+/// 原保存路径只可用作离线迁移来源；所有推理只能使用 `active`。
+pub struct RuntimeSelection {
+    pub active: Option<PathBuf>,
+    pub configured: Option<PathBuf>,
+    pub warning: Option<String>,
+}
+
+pub fn runtime_selection() -> Result<RuntimeSelection, String> {
     let root = state_dir()?;
     let config = if let Some(db) = store::open_read_only(&root)? {
         settings_from_db(&db, || read_legacy(&root), false)?
@@ -413,17 +426,73 @@ pub fn effective_directory_with_warning() -> Result<(Option<PathBuf>, Option<Str
             bundled: None,
         }
     };
-    let directory = match config.directory() {
-        Some(path) if valid_runtime_directory(path)? => return Ok((Some(path.to_path_buf()), config.migration_warning)),
-        _ => bundled_directory()?.map(|path| path.canonicalize()
-            .map_err(|error| format!("无法核实随包 Xberg 目录：{error}"))).transpose()?,
+    resolve_runtime_selection(config, bundled_directory)
+}
+
+fn resolve_runtime_selection(
+    config: Settings,
+    discover: impl FnOnce() -> Result<Option<PathBuf>, String>,
+) -> Result<RuntimeSelection, String> {
+    let configured = match config.source {
+        Source::Bundled => config.bundled,
+        Source::Downloaded => config.downloaded,
+        Source::Custom => config.custom,
     };
-    let warning = if config.directory().is_some() {
+    if let Some(path) = &configured {
+        if valid_runtime_directory(path)? {
+            return Ok(RuntimeSelection {
+                active: Some(path.clone()),
+                configured,
+                warning: config.migration_warning,
+            });
+        }
+    }
+    let active = discover()?
+        .map(|path| path.canonicalize().map_err(|error| format!("无法核实随包 Xberg 目录：{error}")))
+        .transpose()?;
+    let warning = if configured.is_some() {
         Some("已保存的 Xberg 目录不可用；未改写原配置，请在设置页检查".into())
     } else {
         config.migration_warning
     };
-    Ok((directory, warning))
+    Ok(RuntimeSelection { active, configured, warning })
+}
+
+/// 在首次选择运行目录前取得，直到整项已开始的工作结束才释放。
+pub fn runtime_work_lease() -> Result<File, String> {
+    runtime_lease(&state_dir()?, false)
+}
+
+/// 在目录切换前非阻塞取得，直到运行实例与设置的切换均已收尾。
+pub fn runtime_switch_lease() -> Result<File, String> {
+    runtime_lease(&state_dir()?, true)
+}
+
+fn runtime_lease(root: &Path, switching: bool) -> Result<File, String> {
+    fs::create_dir_all(root).map_err(|error| format!("创建共享目录使用锁位置失败：{error}"))?;
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("xberg-runtime-use.lock"))
+        .map_err(|error| format!("打开共享目录使用锁失败：{error}"))?;
+    let lock = if switching { file.try_lock() } else { file.try_lock_shared() };
+    match lock {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) if switching => {
+            Err("仍有已开始的工作使用共享目录，暂不迁移；原配置不变".into())
+        }
+        Err(TryLockError::WouldBlock) => Err("正在切换共享目录，请稍后重试本次工作".into()),
+        Err(TryLockError::Error(error)) => Err(format!("锁定共享目录失败：{error}")),
+    }
 }
 
 /// 仅普通前台首帧之后：迁移共享配置并为未配置用户记录随包默认值。
@@ -465,6 +534,38 @@ mod tests {
     use super::test_directory_override;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn directory_switch_waits_for_all_existing_work_but_does_not_serialize_work() {
+        let state = tempfile::tempdir().unwrap();
+        let cli = super::runtime_lease(state.path(), false).unwrap();
+        let batch = super::runtime_lease(state.path(), false).unwrap();
+        assert!(super::runtime_lease(state.path(), true).unwrap_err().contains("原配置"));
+        drop(cli);
+        assert!(super::runtime_lease(state.path(), true).is_err());
+        drop(batch);
+
+        let switch = super::runtime_lease(state.path(), true).unwrap();
+        assert!(super::runtime_lease(state.path(), false).unwrap_err().contains("切换"));
+        drop(switch);
+        assert!(super::runtime_lease(state.path(), false).is_ok());
+    }
+
+    #[test]
+    fn invalid_saved_runtime_is_available_only_as_migration_source() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let _isolation = IsolatedState::new(&state);
+        let old = runtime_dir(root.path(), "old").canonicalize().unwrap();
+        let new = runtime_dir(root.path(), "new").canonicalize().unwrap();
+        super::save(&old).unwrap();
+        std::fs::remove_file(old.join("xberg.exe")).unwrap();
+        let config = super::settings().unwrap();
+        let selection = super::resolve_runtime_selection(config, || Ok(Some(new.clone()))).unwrap();
+        assert_eq!(selection.active, Some(new));
+        assert_eq!(selection.configured, Some(old));
+        assert!(selection.warning.unwrap().contains("不可用"));
+    }
 
     // 覆盖 CA-05：后台可选择不等待争用，旧调用方仍保留五秒等待策略。
     #[test]

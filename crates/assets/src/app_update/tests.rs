@@ -90,6 +90,45 @@ fn automatic_check_only_offers_a_ready_version_after_unlock_and_before_cancellat
 }
 
 #[test]
+fn failed_check_remains_visible_without_discarding_a_verified_package() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    transfer::cache_fixture(dir, "99.0.0", b"installer");
+    let cache = DisplayCache::new(None);
+    for failure in ["无法连接正式索引", "更新中心仍在提供旧包"] {
+        let result = run_with(dir, &AtomicBool::new(false), |_| false, |_| Err(failure.into()))?;
+        assert_eq!(result, Status::Failed(failure.into()));
+        let view = observe_with(dir, &cache, |_| false)?;
+        assert_eq!(view.status, Status::Failed(failure.into()));
+        assert_eq!(view.installable.as_deref(), Some("99.0.0"));
+    }
+    Ok(())
+}
+
+#[test]
+fn verified_cross_root_upgrade_keeps_schedule_and_attempt_namespace() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let state = tmp.path();
+    let old = state.join("old");
+    let new = state.join("new");
+    fs::create_dir(&new).map_err(io_error)?;
+    let resolve = |exe: &Path| cache_path(|| Ok(exe.to_owned()), || Ok(state.to_owned()));
+    let existing = directory_at(&resolve(&old.join("app.exe"))?)?;
+    fs::write(existing.join("schedule"), b"last initiation").map_err(io_error)?;
+    fs::write(existing.join("installer.attempt"), b"unsettled").map_err(io_error)?;
+    let marker = new.join(".jchtools-update-cache-root");
+    assert_ne!(resolve(&new.join("app.exe"))?, existing);
+    fs::write(&marker, "../old").map_err(io_error)?;
+    assert_ne!(resolve(&new.join("app.exe"))?, existing);
+    fs::write(&marker, old.to_str().ok_or("测试目录不是 UTF-8")?).map_err(io_error)?;
+    let resumed = resolve(&new.join("app.exe"))?;
+    assert_eq!(resumed, existing);
+    assert_eq!(fs::read(resumed.join("schedule")).map_err(io_error)?, b"last initiation");
+    assert_eq!(fs::read(resumed.join("installer.attempt")).map_err(io_error)?, b"unsettled");
+    Ok(())
+}
+
+#[test]
 fn observation_keeps_a_live_install_and_recovers_the_package_after_exit() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(io_error)?;
     let dir = tmp.path();
@@ -99,18 +138,33 @@ fn observation_keeps_a_live_install_and_recovers_the_package_after_exit() -> Res
     let cache = DisplayCache::new(None);
     let guard = lock(dir)?.ok_or("未取得更新锁")?;
     assert_eq!(
-        observe_with(dir, &cache, |_| panic!("不能在其他入口持锁时结算"))?,
+        observe_with(dir, &cache, |_| panic!("不能在其他入口持锁时结算"))?.status,
         Status::Installing
     );
     drop(guard);
     assert_eq!(
-        observe_with(dir, &cache, |dir| settle(dir, |_| Ok(true)))?,
+        observe_with(dir, &cache, |dir| settle(dir, |_| Ok(true)))?.status,
         Status::Installing
     );
-    assert_eq!(
-        observe_with(dir, &cache, |dir| settle(dir, |_| Ok(false)))?,
-        Status::Ready(version.into())
-    );
+    let view = observe_with(dir, &cache, |dir| settle(dir, |_| Ok(false)))?;
+    assert!(!matches!(view.status, Status::Installing));
+    assert_eq!(view.installable.as_deref(), Some(version));
+    Ok(())
+}
+
+#[test]
+fn accepted_check_publishes_fresh_progress_before_starting_the_worker() -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(io_error)?;
+    let dir = tmp.path();
+    record(dir, &Status::Current)?;
+    let lock = prepare_at(dir)?.ok_or("未受理检查")?;
+    assert_eq!(observe(dir)?.status, Status::Checking);
+    assert!(prepare_at(dir)?.is_none(), "另一进程不能重复开始检查");
+    let result = run_prepared(dir, lock, &AtomicBool::new(false), |_| false, |_| {
+        Err("本次索引不可用".into())
+    })?;
+    assert_eq!(observe(dir)?.status, result);
+    assert!(matches!(result, Status::Failed(_)));
     Ok(())
 }
 
@@ -123,9 +177,9 @@ fn concurrent_request_observes_the_existing_transfer() -> Result<(), String> {
     let downloading = Status::Downloading(1024, 4096);
     record(dir, &downloading)?;
     assert_eq!(run(dir, &AtomicBool::new(false))?, downloading);
-    assert_eq!(observe(dir)?, downloading);
+    assert_eq!(observe(dir)?.status, downloading);
     drop(guard);
-    assert_eq!(observe(dir)?, Status::Idle);
+    assert_eq!(observe(dir)?.status, Status::Idle);
     Ok(())
 }
 
@@ -257,9 +311,16 @@ fn diagnostic_install_receipt_is_scoped_to_current_attempt() -> Result<(), Strin
     assert!(old_receipt.exists());
     assert!(current_receipt.exists());
 
-    // 历史终态照常归档，但不能作为本次安装成功。
-    store(dir, "installer.attempt", current.as_bytes())?;
+    // 无法查询进程时不得让另一次点击接管，即使旧向导已写回终态。
+    store(dir, "installer.attempt", &serde_json::to_vec(&serde_json::json!({
+        "id": current,
+        "package": "installer.exe",
+    })).map_err(io_error)?)?;
     fs::write(&current_receipt, b"postinstall_incomplete").map_err(io_error)?;
+    assert!(settle(dir, |_| Err(io::ErrorKind::PermissionDenied.into())));
+    assert!(dir.join("installer.attempt").exists() && current_receipt.exists());
+    assert!(settle(dir, |_| Ok(true)));
+    // 历史终态照常归档，但不能作为本次安装成功。
     assert!(!settle(dir, |_| Ok(false)));
     assert!(!current_receipt.exists());
     assert!(old_receipt.exists());
@@ -385,12 +446,12 @@ fn in_progress_preserves_active_transfer_and_reports_checking_otherwise() -> Res
 fn observe_returns_current_status_without_touching_package() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(io_error)?;
     record(tmp.path(), &Status::Current)?;
-    assert_eq!(observe(tmp.path())?, Status::Current);
+    assert_eq!(observe(tmp.path())?.status, Status::Current);
     // 无进度文件、无缓存包：回到 Idle。
     let empty = tempfile::tempdir().map_err(io_error)?;
-    assert_eq!(observe(empty.path())?, Status::Idle);
+    assert_eq!(observe(empty.path())?.status, Status::Idle);
     record(empty.path(), &Status::Failed("bad".to_string()))?;
-    assert_eq!(observe(empty.path())?, Status::Failed("bad".to_string()));
+    assert_eq!(observe(empty.path())?.status, Status::Failed("bad".to_string()));
     Ok(())
 }
 
@@ -415,7 +476,7 @@ fn installer_receipts_reopen_the_ready_package_without_claiming_success() -> Res
         let archived = dir.join(format!("installer-{}.outcome", id.simple()));
         assert_eq!(fs::read_to_string(archived).map_err(io_error)?, result);
         assert!(events.iter().all(|event| !event.contains("result=completed")));
-        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert_eq!(observe(dir)?.installable.as_deref(), Some(version));
         assert_eq!(fs::read(&package).map_err(io_error)?, b"verified installer");
     }
     Ok(())
@@ -441,9 +502,9 @@ fn progress_replacement_invalidates_display_cache_but_launch_always_revalidates(
     stamp(1000)?;
     let cache = DisplayCache::new(None);
     let observe = || observe_with(&dir, &cache, |_| false);
-    assert_eq!(observe()?, Status::Ready(version.into()));
+    assert_eq!(observe()?.installable.as_deref(), Some(version));
     fs::write(package, b"tampered!").map_err(io_error)?;
-    assert_eq!(observe()?, Status::Ready(version.into()));
+    assert_eq!(observe()?.installable.as_deref(), Some(version));
     assert!(launch(
         &dir,
         version,
@@ -481,7 +542,7 @@ fn ready_result_releases_install_lock_without_spending_prompt_or_legacy_ticket()
     )?;
     assert_eq!(actual, Status::Ready(version.into()));
     assert_eq!(shared_status(dir), actual);
-    assert_eq!(observe(dir)?, actual);
+    assert_eq!(observe(dir)?.status, actual);
     assert!(!dir.join("notification").exists());
     assert!(!notification::shown_at(dir, version)?);
     launch(dir, version, Uuid::new_v4(), |_| Ok(false), |_, _| Ok(42))?;
@@ -504,7 +565,7 @@ fn progress_write_failure_does_not_discard_the_final_check_result() -> Result<()
         })
     });
     assert_eq!(result?, Status::Current);
-    assert_eq!(observe(dir)?, Status::Current);
+    assert_eq!(observe(dir)?, Status::Current.into());
     assert!(events.iter().any(|event| event.contains("event=update_progress_failed")));
     Ok(())
 }
@@ -530,7 +591,7 @@ fn cancelled_failed_and_current_updates_persist_distinct_outcomes() -> Result<()
             },
         )?;
         assert_eq!(actual, expected);
-        assert_eq!(observe(dir)?, expected);
+        assert_eq!(observe(dir)?, expected.into());
     }
     Ok(())
 }
@@ -556,7 +617,7 @@ fn interrupted_or_zero_exit_without_a_receipt_does_not_claim_success_or_replay()
         && event.contains("reason=no_terminal_receipt")));
     assert!(events.iter().all(|event| !event.contains("result=completed")));
     assert!(stale.is_file());
-    assert_eq!(observe(dir)?, Status::Ready(version.into()));
+    assert_eq!(observe(dir)?, Status::Ready(version.into()).into());
     assert!(package.is_file());
     assert!(!dir.join("installer.attempt").exists());
     Ok(())
@@ -578,7 +639,7 @@ fn recovery_does_not_overwrite_cache_locked_for_installation() -> Result<(), Str
         .map_err(io_error)?;
     assert!(observe(&dir).expect_err("当前占用，应报告无法验证").contains("无法安全打开"));
     drop(holding);
-    assert_eq!(observe(&dir)?, Status::Ready(version.into()));
+    assert_eq!(observe(&dir)?, Status::Ready(version.into()).into());
     Ok(())
 }
 
@@ -623,7 +684,7 @@ fn a_live_installer_blocks_duplicate_clicks_and_downloads_even_with_a_receipt() 
     }).is_err());
     assert!(receipt.is_file(), "退出前不结算终态");
     assert!(!settle(dir, |_| Ok(false)));
-    assert_eq!(observe(dir)?, Status::Ready(version.into()));
+    assert_eq!(observe(dir)?, Status::Ready(version.into()).into());
     Ok(())
 }
 
@@ -669,7 +730,7 @@ fn legacy_attempt_uses_its_original_package_and_does_not_require_a_release_recei
     }));
     store(dir, &format!("installer-{id}.result"), b"maintenance_failed")?;
     assert!(!settle(dir, |_| Ok(false)));
-    assert_eq!(observe(dir)?, Status::Ready(version.into()));
+    assert_eq!(observe(dir)?, Status::Ready(version.into()).into());
     assert!(dir.join(format!("installer-{id}.outcome")).is_file());
     Ok(())
 }
@@ -722,7 +783,7 @@ fn completed_download_remains_available_after_temporary_progress_write_failure(
         },
     )?;
     assert_eq!(result, Status::Ready("99.0.0".into()));
-    assert_eq!(observe(dir)?, result);
+    assert_eq!(observe(dir)?, result.into());
     assert_eq!(fs::read_dir(dir).map_err(io_error)?.count(), 4, "无旧进度临时文件");
     Ok(())
 }
@@ -783,7 +844,7 @@ fn spawn_failure_leaves_the_verified_package_available() -> Result<(), String> {
     });
     assert!(outcome.is_err());
     assert!(!dir.join(format!("installer-{}.outcome", id.simple())).exists());
-    assert_eq!(observe(dir)?, Status::Ready(version.into()));
+    assert_eq!(observe(dir)?, Status::Ready(version.into()).into());
     assert!(
         events.iter().any(|event| event.contains("event=update_installer_not_started")
             && event.contains("disposition=retain_package")

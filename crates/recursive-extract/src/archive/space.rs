@@ -10,6 +10,7 @@ use jchtools_file_core::{
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 /// 分卷组实际体积合计（X-08 的展开比例分母）：主体与每个随组分卷各按实际文件大小
 /// 相加。单卷大小会随分卷数缩小分母，把健康的分卷组误判为「展开比例超限」。
@@ -29,6 +30,7 @@ pub(super) fn check_expansion_space(
     packed: u64,
     prior_decoded: u64,
 ) -> Result<()> {
+    check_reserve(job, declared)?;
     if let Some(total) = declared {
         let decoded = prior_decoded
             .checked_add(total)
@@ -40,24 +42,30 @@ pub(super) fn check_expansion_space(
             );
         }
     }
+    Ok(())
+}
+
+pub(super) fn check_reserve(job: &Job, additional: Option<u64>) -> Result<()> {
     let reserve = job.config.reserve_bytes;
-    let free = fs2::available_space(&job.root)
-        .map_err(|error| StopExtraction(format!("无法查询磁盘可用空间：{error}")))?;
-    if free < reserve {
+    let free = fs2::available_space(&job.root).map_err(|error| {
+        tracing::error!(
+            event = "archive_reserve_stop", reserve_bytes = reserve, additional_bytes = additional,
+            error_code = error.raw_os_error(), decision = "preserve_source_stop_batch",
+            "无法查询目标卷可用空间"
+        );
+        StopExtraction(format!("无法查询磁盘可用空间：{error}；保留原包并停止本次解压"))
+    })?;
+    if free.checked_sub(reserve).is_none_or(|usable| additional.is_some_and(|need| need > usable)) {
+        tracing::error!(
+            event = "archive_reserve_stop", free_bytes = free, reserve_bytes = reserve,
+            additional_bytes = additional, decision = "preserve_source_stop_batch",
+            "目标卷空间不足，保留源包并停止整次解压"
+        );
+        let need = additional.map_or_else(String::new, |n| format!("本包需 {}，", bytes(n)));
         return Err(StopExtraction(format!(
-            "可用空间不足：预留 {}，当前 {}；已保留原包并停止本次解压，未合入任何解压文件",
-            bytes(reserve),
-            bytes(free)
-        ))
-        .into());
-    }
-    if let Some(total) = declared {
-        if total.checked_add(reserve).context("容量计算溢出")? > free {
-            return Err(StopExtraction(format!(
-                "可用空间不足：本包需 {}，预留 {}，当前 {}；已保留原包并停止本次解压，未合入任何解压文件",
-                bytes(total), bytes(reserve), bytes(free)
-            )).into());
-        }
+            "可用空间不足：{need}预留 {}，当前 {}；已保留原包并停止本次解压，未合入当前包的解压文件",
+            bytes(reserve), bytes(free)
+        )).into());
     }
     Ok(())
 }
@@ -251,16 +259,28 @@ pub(super) fn volume_scope_allowed(
         }
     }
     if let Some(blocked) = blocked {
-        job.summary.skipped += 1;
-        job.log(
-            "解压",
-            archive_rel,
-            &blocked,
-            "跳过",
-            "范围限制：实际卷组含排除项；整组原位保留，未访问引擎、隔离或删源",
-            0,
+        record_archive_skip(
+            job, archive_rel, &blocked,
+            "范围限制：实际卷组含排除项；整组原位保留",
         )?;
         return Ok(false);
     }
     Ok(true)
+}
+
+pub(super) fn record_archive_skip(
+    job: &mut Job,
+    source: &str,
+    boundary: &str,
+    reason: &str,
+) -> Result<()> {
+    job.summary.skipped += 1;
+    job.summary.archives_skipped += 1;
+    job.context.control.archives_skipped.fetch_add(1, Ordering::Relaxed);
+    let details = if boundary.is_empty() || boundary == source {
+        reason.to_owned()
+    } else {
+        format!("{reason}；范围边界或受影响卷：{boundary}")
+    };
+    job.log("解压", source, "", "范围跳过", &details, 0)
 }

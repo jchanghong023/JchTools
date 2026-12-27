@@ -17,6 +17,7 @@ pub(super) struct Model {
     stamp: u64,
     failures: u32,
     blocked: bool,
+    auth_recheck: bool,
     phase: Phase,
 }
 
@@ -24,7 +25,7 @@ pub(super) struct Model {
 enum Phase {
     #[default]
     Pending,
-    Checking,
+    Checking(Option<Arc<Proof>>),
     Passed(Arc<Proof>),
     Retry(Fault, Instant),
     Refused(Fault),
@@ -44,6 +45,8 @@ impl Proof {
 
 pub(super) struct Ticket {
     pub(super) model: String,
+    pub(super) auth_recheck: bool,
+    version: Uuid,
     stamp: u64,
 }
 
@@ -92,24 +95,45 @@ impl Validation {
         let model = self.models.get_mut(&id)?;
         self.revision += 1;
         model.stamp = self.revision;
-        model.phase = Phase::Checking;
+        let proof = match std::mem::take(&mut model.phase) {
+            Phase::Passed(proof) | Phase::Checking(Some(proof)) => Some(proof),
+            _ => None,
+        };
+        model.phase = Phase::Checking(proof);
         Some(Ticket {
+            version: self.catalog.versions[&id],
             model: id,
+            auth_recheck: model.auth_recheck,
             stamp: model.stamp,
         })
     }
 
     pub(super) fn checking(&self, ticket: &Ticket) -> bool {
         self.models.get(&ticket.model).is_some_and(|model| {
-            model.stamp == ticket.stamp && matches!(model.phase, Phase::Checking)
+            model.stamp == ticket.stamp && matches!(model.phase, Phase::Checking(_))
         })
     }
 
-    pub(super) fn retry_auth(&mut self, ticket: &Ticket, fault: Fault, at: Instant) {
+    pub(super) fn retry_auth(
+        &mut self,
+        ticket: &Ticket,
+        fault: Fault,
+        at: Instant,
+        auth_recheck: bool,
+    ) {
         if let Some(model) = self.models.get_mut(&ticket.model).filter(|m| m.stamp == ticket.stamp) {
             self.revision += 1;
             model.stamp = self.revision;
+            model.auth_recheck = auth_recheck;
             model.phase = Phase::Retry(fault, at);
+        }
+    }
+
+    pub(super) fn mark_auth_recheck(&mut self, ticket: &Ticket) {
+        if self.catalog.versions.get(&ticket.model) == Some(&ticket.version) {
+            if let Some(model) = self.models.get_mut(&ticket.model) {
+                model.auth_recheck = true;
+            }
         }
     }
 
@@ -117,7 +141,7 @@ impl Validation {
         let Some(model) = self
             .models
             .get_mut(&ticket.model)
-            .filter(|model| model.stamp == ticket.stamp && matches!(model.phase, Phase::Checking))
+            .filter(|model| model.stamp == ticket.stamp && matches!(model.phase, Phase::Checking(_)))
         else {
             return;
         };
@@ -127,6 +151,7 @@ impl Validation {
             Ok(()) => {
                 model.failures = 0;
                 model.blocked = false;
+                model.auth_recheck = false;
                 Phase::Passed(Arc::new(Proof {
                     revision: model.stamp,
                     version: self.catalog.versions[&ticket.model],
@@ -145,6 +170,7 @@ impl Validation {
             }
             Err(fault) => {
                 model.blocked = true;
+                model.auth_recheck = false;
                 Phase::Refused(fault)
             }
         };
@@ -160,22 +186,27 @@ impl Validation {
             && self.models.get(id).is_none_or(|model| !model.blocked)
     }
 
-    pub(super) fn revoke(&mut self, id: &str, proof: &Proof, fault: Fault) {
-        // 即使目录或账号已更新，也撤销仍由在途请求持有的旧 proof。
+    pub(super) fn revoke(&mut self, id: &str, identity: u64, proof: &Proof, fault: Fault) {
+        // 旧尝试仍失去其重试凭据，但不得更改新账号或新目录代次的资格。
         proof.revoked.store(true, Relaxed);
+        if self.identity != identity || self.catalog.versions.get(id) != Some(&proof.version) {
+            return;
+        }
         let Some(model) = self.models.get_mut(id) else {
             return;
         };
         let invalidate = match &model.phase {
-            Phase::Passed(current) => current.revision == proof.revision,
-            // 正在进行的复验也不能覆盖刚收到的上游拒绝；其迟到成功必须作废。
-            Phase::Checking | Phase::Retry(..) => true,
+            Phase::Passed(current) | Phase::Checking(Some(current)) => {
+                current.revision == proof.revision
+            }
+            Phase::Checking(None) | Phase::Retry(..) => true,
             Phase::Pending | Phase::Refused(_) => false,
         };
         if invalidate {
             self.revision += 1;
             model.stamp = self.revision;
             model.blocked = true;
+            model.auth_recheck = false;
             model.phase = Phase::Refused(fault);
         }
     }
@@ -184,7 +215,7 @@ impl Validation {
 impl Model {
     pub(super) fn proof(&self) -> Option<&Arc<Proof>> {
         match &self.phase {
-            Phase::Passed(proof) => Some(proof),
+            Phase::Passed(proof) | Phase::Checking(Some(proof)) => Some(proof),
             _ => None,
         }
     }
@@ -192,7 +223,7 @@ impl Model {
     pub(super) fn label(&self) -> String {
         match self.phase {
             Phase::Pending => "待验证".to_owned(),
-            Phase::Checking => "验证中".to_owned(),
+            Phase::Checking(_) => "验证中".to_owned(),
             Phase::Passed(_) => "可用".to_owned(),
             Phase::Retry(fault, _) => format!("暂未通过：{}", fault.message()),
             Phase::Refused(fault) => format!("未通过：{}", fault.message()),
@@ -238,14 +269,19 @@ mod tests {
         validation.end(&first, Ok(()), Instant::now());
         let proof = validation.models["A"].proof().unwrap().clone();
         let checking = validation.begin("A".into()).unwrap();
-        validation.revoke("A", &proof, Fault::Forbidden);
+        assert_eq!(
+            validation.models["A"].proof().unwrap().revision,
+            proof.revision
+        );
+        assert_eq!(validation.models["A"].label(), "验证中");
+        validation.revoke("A", validation.identity, &proof, Fault::Forbidden);
         assert!(!validation.checking(&checking));
         assert!(validation.models["A"].proof().is_none());
         assert!(validation.models["A"].blocked);
         assert!(!validation.allows_retry("A", &proof));
         validation.end(&checking, Ok(()), Instant::now());
         assert!(validation.models["A"].proof().is_none());
-        validation.revoke("A", &proof, Fault::Forbidden);
+        validation.revoke("A", validation.identity, &proof, Fault::Forbidden);
     }
 
     #[test]
@@ -256,7 +292,7 @@ mod tests {
         validation.end(&first, Ok(()), Instant::now());
         let proof = validation.models["A"].proof().unwrap().clone();
         validation.observe(Some("another refreshed credential"));
-        validation.revoke("A", &proof, Fault::Forbidden);
+        validation.revoke("A", validation.identity, &proof, Fault::Forbidden);
         assert!(matches!(validation.models["A"].phase, Phase::Pending));
     }
 }

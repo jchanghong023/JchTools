@@ -24,7 +24,6 @@ use jchtools_foundation::app_exit::ExitGuard;
 mod modules;
 use serde_json::Value;
 
-use autostart::AutostartValue;
 pub use autostart::maintenance_autostart;
 use inference::worker;
 use settings::{root, save_launcher, Settings};
@@ -48,6 +47,8 @@ pub(crate) enum OcrError {
     ProcessExited(String),
     /// 单次推理失败（模型仍可复用）。
     Backend(String),
+    /// 当前请求未被推理槽受理；保持模型可复用。
+    Busy(String),
     /// 共享代理通信失败，当前客户端不可安全复用。
     Communication(String),
     /// 模型或其资产在运行中失效，保留重新加载入口。
@@ -62,6 +63,7 @@ impl std::fmt::Display for OcrError {
             Self::TimedOut(message)
             | Self::ProcessExited(message)
             | Self::Backend(message)
+            | Self::Busy(message)
             | Self::Communication(message)
             | Self::ModelFailure(message) => {
                 write!(formatter, "{message}")
@@ -77,6 +79,7 @@ impl OcrError {
             Self::TimedOut(_) => "timeout",
             Self::ProcessExited(_) => "process_exited",
             Self::Backend(_) => "backend",
+            Self::Busy(_) => "scene_busy",
             Self::Communication(_) => "communication",
             Self::ModelFailure(_) => "asset_invalid",
         }
@@ -115,6 +118,7 @@ pub(crate) enum Command {
     WorkerStopped(tracing::Span),
     WorkerStopFailed(tracing::Span, String),
     TrayStopped,
+    ExitProgress(String),
     HotkeyUnavailable(String),
     OpenMain,
     OpenSettings,
@@ -130,37 +134,20 @@ pub(crate) enum Command {
     ExitCoordinated(Result<Option<ExitGuard>, String>),
     /// 托盘热键替换的迟到回执（S8-01）：保存流程进入待确认后由等待线程派发。
     HotkeyReplaced(Result<(), String>),
-    /// 等待托盘回执超过提示时限；恢复操作仍须保留通道等待明确终态。
+    /// 等待托盘回执超过提示时限，仍须保留通道等待明确终态。
     HotkeyReceiptTimedOut,
     CopyHotkeyReplaced(Result<(), String>),
     CopyHotkeyReceiptTimedOut,
 }
 
-/// 等待托盘迟到回执的热键上下文（S8-01）。
-enum PendingHotkey {
-    /// 主保存流程在等「注册新热键」的回执：Ok 继续完成保存（开机启动 +
-    /// 设置文件，与同步路径同一收尾语义）；Err 上报失败（托盘 Replace 的
-    /// 失败路径不改托盘状态，旧键仍生效，无需回滚）。
-    Saving {
-        hotkey: String,
-        old_hotkey: String,
-        old_autostart: AutostartValue,
-        autostart: bool,
-    },
-    /// 回滚路径在等「恢复旧热键」的回执：Ok 即完成；Err 把内存值纠正回
-    /// 实际仍生效的新键。
-    Restoring { new_hotkey: String },
+/// 等待托盘确认候选组合已经注册并持久化，才更新生效值。
+struct PendingHotkey {
+    hotkey: String,
 }
 
-enum PendingCopyHotkey {
-    Saving {
-        hotkey: String,
-        old_hotkey: String,
-        max_image_bytes: usize,
-    },
-    Restoring {
-        new_hotkey: String,
-    },
+struct PendingCopyHotkey {
+    hotkey: String,
+    max_image_bytes: usize,
 }
 
 /// 剪贴板发布与取消共用同一把锁，发布成功后只能等待完成回执。
@@ -277,6 +264,7 @@ struct Service {
     exit_preparing: bool,
     exit_guard: Option<ExitGuard>,
     exit_error: Option<String>,
+    exit_progress: Option<String>,
     force_exit_in_progress: bool,
     exit_for_update: bool,
     exit_stop_sent: bool,
@@ -295,13 +283,22 @@ fn selection_cancel_is_current(
 }
 
 /// 主窗口关闭不会调用此函数的退出；托盘退出才释放后台常驻模型。
-pub fn run_service(autostart: bool) -> Result<Option<ExitGuard>, String> {
+#[derive(Default)]
+pub struct ProcessInstance(Option<protocol::InstanceGuard>);
+
+pub fn run_service(
+    autostart: bool,
+    ownership: &mut ProcessInstance,
+) -> Result<Option<ExitGuard>, String> {
     run_service_logged(autostart, || {
         route_start(
             autostart,
             protocol::claim_instance(),
             |request| jchtools_foundation::app_exit::ControlEndpoint::Background.request(request),
-            |instance| run_resident(autostart, instance, None),
+            |instance| {
+                ownership.0 = Some(instance);
+                run_resident(autostart, None)
+            },
         )
     })
 }
@@ -392,9 +389,12 @@ fn route_start<I>(
 }
 
 /// 独立 CLI 不初始化托盘、热键和调度；常驻入口可以接管现有引擎。
-pub fn run_temporary() -> Result<Option<ExitGuard>, String> {
+pub fn run_temporary(ownership: &mut ProcessInstance) -> Result<Option<ExitGuard>, String> {
+    let instance = protocol::claim_instance().map(|claimed| claimed.map(|claimed| {
+        ownership.0 = Some(claimed);
+    }));
     run_temporary_with(
-        protocol::claim_instance(),
+        instance,
         |mode, maintenance| {
             runtime::init(runtime::HostMode::Temporary);
             modules::listen(mode, maintenance)
@@ -419,7 +419,7 @@ pub fn run_temporary() -> Result<Option<ExitGuard>, String> {
                 |reserve| crate::xberg_runtime::retire_idle_host_if(reserve),
             )
         },
-        run_resident,
+        |autostart, (), maintenance| run_resident(autostart, maintenance),
     )
 }
 
@@ -487,7 +487,6 @@ fn temporary_promotion(
 
 fn run_resident(
     autostart: bool,
-    _instance: protocol::InstanceGuard,
     maintenance: Option<modules::Maintenance>,
 ) -> Result<Option<ExitGuard>, String> {
     run_resident_with(autostart, maintenance, std::env::args(), &NativeResident)
@@ -805,6 +804,7 @@ impl Service {
             exit_preparing: false,
             exit_guard: None,
             exit_error: None,
+            exit_progress: None,
             force_exit_in_progress: false,
             exit_for_update: false,
             exit_stop_sent: false,

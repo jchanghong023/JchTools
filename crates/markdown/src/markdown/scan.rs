@@ -33,19 +33,20 @@ pub(super) struct Plan {
     pub(super) scan_failures: Vec<(PathBuf, String)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanProgress {
+    Enumerating { discovered: usize },
+    Planning { discovered: usize },
+}
+
 pub(super) fn scan_cancelable(
     options: &Options,
     supported: &BTreeSet<String>,
     cancel: &AtomicBool,
+    mut progress: impl FnMut(ScanProgress),
 ) -> Result<Plan, String> {
-    if cancel.load(AtomicOrdering::Acquire) {
-        return Err("扫描已取消".to_string());
-    }
-    let input = checked_directory(&options.input_dir)?;
-    let output = checked_directory(&options.output_dir)?;
-    if path_equal(&input, &output) {
-        return Err("输入与输出目录不能相同".to_string());
-    }
+    check_cancel(cancel)?;
+    let (input, output) = checked_directories(options)?;
     let mut paths = Vec::new();
     // T-09 只授权「输出位于输入目录子树内」时排除整棵输出子树；输出是输入的
     // 祖先或两者在不同分支时不排除任何目录——否则输入子树会因前缀判定被整体
@@ -53,14 +54,9 @@ pub(super) fn scan_cancelable(
     let output_in_input = path_begins_with(&output, &input);
     let mut pending = vec![input.clone()];
     while let Some(dir) = pending.pop() {
-        if cancel.load(AtomicOrdering::Acquire) {
-            return Err("扫描已取消".to_string());
-        }
-        for entry in fs::read_dir(&dir).map_err(|e| format!("无法扫描 {}：{e}", dir.display()))?
-        {
-            if cancel.load(AtomicOrdering::Acquire) {
-                return Err("扫描已取消".to_string());
-            }
+        check_cancel(cancel)?;
+        for entry in fs::read_dir(&dir).map_err(|e| format!("无法扫描 {}：{e}", dir.display()))? {
+            check_cancel(cancel)?;
             let entry = entry.map_err(|e| format!("无法读取 {} 的目录项：{e}", dir.display()))?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)
@@ -79,15 +75,42 @@ pub(super) fn scan_cancelable(
                     .is_some_and(|ext| supported.contains(&ext.to_ascii_lowercase()))
             {
                 paths.push(path);
+                let discovered = paths.len();
+                if discovered == 1 || discovered.is_multiple_of(128) {
+                    progress(ScanProgress::Enumerating { discovered });
+                }
             }
         }
     }
+    progress(ScanProgress::Planning {
+        discovered: paths.len(),
+    });
+    check_cancel(cancel)?;
     paths.sort_by(|a, b| {
         compare_paths(
             a.strip_prefix(&input).unwrap_or(a),
             b.strip_prefix(&input).unwrap_or(b),
         )
     });
+    check_cancel(cancel)?;
+    let mut reserved_dirs = OccupiedIndex::default();
+    if !options.flat {
+        for source in &paths {
+            check_cancel(cancel)?;
+            let relative = source
+                .strip_prefix(&input)
+                .map_err(|e| format!("输入路径超出根目录：{e}"))?;
+            let mut parent = output.join(relative.parent().unwrap_or_else(|| Path::new("")));
+            while parent != output {
+                check_cancel(cancel)?;
+                if reserved_dirs.contains(parent.as_os_str()) {
+                    break;
+                }
+                reserved_dirs.insert(parent.as_os_str().to_owned());
+                parent.pop();
+            }
+        }
+    }
     let mut occupied = OccupiedIndex::default();
     let mut media_occupied: BTreeMap<PathBuf, OccupiedIndex> = BTreeMap::new();
     let mut checked_output_parents = BTreeSet::from([output.clone()]);
@@ -96,6 +119,7 @@ pub(super) fn scan_cancelable(
         ..Plan::default()
     };
     for source in paths {
+        check_cancel(cancel)?;
         let relative = source
             .strip_prefix(&input)
             .map_err(|e| format!("输入路径超出根目录：{e}"))?
@@ -133,8 +157,19 @@ pub(super) fn scan_cancelable(
             checked_output_parents.insert(parent.to_path_buf());
         }
         match fs::symlink_metadata(&target) {
-            Ok(_) => {
+            Ok(metadata) if !fsutil::is_link(&metadata) && metadata.is_file() => {
                 plan.summary.skipped_existing += 1;
+                continue;
+            }
+            Ok(_) => {
+                plan.summary.failed += 1;
+                plan.scan_failures.push((
+                    relative,
+                    format!(
+                        "Markdown 目标被非普通文件占用：{}；请选择其他输出位置",
+                        target.display()
+                    ),
+                ));
                 continue;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -158,7 +193,9 @@ pub(super) fn scan_cancelable(
             // S4-03/T-24：媒体目录分配失败是单文件问题（该文件的输出位置被
             // 链接占用或无法检查）——计入失败统计并继续其余文件；目录级全局
             // 错误（遍历期的 read_dir 等）不经过这里，仍保持整批中止。
-            match media_dir_name_reserved(parent, &target, occupied_media) {
+            match media_dir_name_reserved(parent, &target, occupied_media, |candidate| {
+                reserved_dirs.contains(candidate.as_os_str())
+            }) {
                 Ok(name) => name,
                 Err(message) => {
                     plan.summary.failed += 1;
@@ -177,6 +214,29 @@ pub(super) fn scan_cancelable(
         });
     }
     Ok(plan)
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(AtomicOrdering::Acquire) {
+        return Err("扫描已取消".to_string());
+    }
+    Ok(())
+}
+
+fn checked_directories(options: &Options) -> Result<(PathBuf, PathBuf), String> {
+    let input =
+        checked_directory(&options.input_dir).map_err(|error| format!("输入路径无效：{error}"))?;
+    let output =
+        checked_directory(&options.output_dir).map_err(|error| format!("输出路径无效：{error}"))?;
+    if path_equal(&input, &output) {
+        return Err("输入与输出目录不能相同".to_string());
+    }
+    Ok((input, output))
+}
+
+/// 验证转换目录，不跟随符号链接或目录联接。
+pub fn check_directories(options: &Options) -> Result<(), String> {
+    checked_directories(options).map(|_| ())
 }
 
 fn checked_directory(path: &Path) -> Result<PathBuf, String> {

@@ -28,6 +28,8 @@ const SYNC_QUEUED: u8 = 0;
 const SYNC_ACCEPTED: u8 = 1;
 // 2 是旧版不包含结果的回执，不能当作同步成功。
 const SYNC_RESULTS_START: u8 = 3;
+const SYNC_ID_BYTES: usize = 80;
+const SYNC_DETAIL_OFFSET: u64 = 1 + SYNC_ID_BYTES as u64;
 const SYNC_RESULTS: [CheckResult; 8] = [
     CheckResult::Updated,
     CheckResult::Unchanged,
@@ -752,8 +754,6 @@ fn refresh_credentials(
     test: impl FnOnce() -> Result<()>,
     sync: impl FnOnce() -> Outcome,
 ) -> Outcome {
-    let span = jchtools_foundation::logging::operation_span("codeagent", "refresh");
-    let _entered = span.enter();
     tracing::info!(event = "codeagent_refresh_started", "开始 CodeAgent 业务测试");
     let outcome = test().map_err(|reason| Failure {
         result: CheckResult::TestFailed,
@@ -788,26 +788,34 @@ fn sync_local_now_with(
     if paused {
         return Err("应用正在退出，暂不受理 CodeAgent 凭据同步".into());
     }
-    let span = jchtools_foundation::logging::operation_span("codeagent", "manual_sync");
+    use jchtools_foundation::logging::{new_operation_id, operation_span_with_id};
+    let request_id = new_operation_id();
+    let span = operation_span_with_id("codeagent", "manual_sync", &request_id);
     let _entered = span.enter();
     let root = root()?;
-    ensure_started_at(&root, activate, &mut pause)?;
-    let (pid, path, request) = {
-        // 启动在同一把锁下登记实际进程；SQLite 状态可能属于上一个后台。
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let _control = acquire_control_lock(
+    if !running_at(&root)? {
+        activate()?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (pid, path, request) = loop {
+        // 启动在同一把锁下登记实际进程；不读取可能中断或陈旧的 SQLite 状态。
+        let control = acquire_control_lock(
             open_lock_file(&root, CONTROL_LOCK)?,
             || Instant::now() >= deadline,
             &mut pause,
         )?;
-        if !running_at(&root)? {
-            return Err("CodeAgent 后台已停止，未完成凭据同步".into());
+        if running_at(&root)? {
+            let pid = read_service_pid(&root)?;
+            let path = sync_request_path(&root, pid);
+            let request = submit_sync_request(&path, &request_id)?;
+            tracing::info!(event = "codeagent_manual_sync_requested", %request_id, peer_pid = pid, path = %path.display(), "已提交本地凭据检查请求");
+            break (pid, path, request);
         }
-        let pid = read_service_pid(&root)?;
-        let path = sync_request_path(&root, pid);
-        let request = create_sync_request(&path)?;
-        tracing::info!(event = "codeagent_manual_sync_requested", peer_pid = pid, path = %path.display(), "已提交本地凭据检查请求");
-        (pid, path, request)
+        drop(control);
+        if Instant::now() >= deadline {
+            return Err("CodeAgent 后台尚未就绪，请稍后重试".into());
+        }
+        pause();
     };
     let deadline = Instant::now() + Duration::from_secs(75);
     let result = wait_for_sync(
@@ -817,8 +825,8 @@ fn sync_local_now_with(
         pause,
     );
     match &result {
-        Ok(()) => tracing::info!(event = "codeagent_manual_sync_published", peer_pid = pid, path = %path.display(), "收到本次凭据检查的成功回执"),
-        Err(error) => tracing::warn!(event = "codeagent_manual_sync_wait_failed", peer_pid = pid, path = %path.display(), %error, "本次凭据检查未确认成功，不自动重试"),
+        Ok(()) => tracing::info!(event = "codeagent_manual_sync_published", %request_id, peer_pid = pid, path = %path.display(), "收到本次凭据检查的成功回执"),
+        Err(error) => tracing::warn!(event = "codeagent_manual_sync_wait_failed", %request_id, peer_pid = pid, path = %path.display(), %error, "本次凭据检查未确认成功，不自动重试"),
     }
     result
 }
@@ -828,18 +836,26 @@ fn sync_request_path(root: &Path, pid: u32) -> PathBuf {
     root.join(format!("codeagent-service-{pid}.sync-request"))
 }
 
-fn create_sync_request(request: &Path) -> Result<File> {
+fn submit_sync_request(request: &Path, request_id: &str) -> Result<File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
     // 请求由调用方的句柄拥有。成功、超时或进程退出均释放请求，后台只在本轮持有同一文件。
+    let mut metadata = [0; SYNC_ID_BYTES];
+    metadata[..request_id.len()].copy_from_slice(request_id.as_bytes());
     OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(request)
+        .and_then(|file| {
+            if file.seek_write(&metadata, 1)? != metadata.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            Ok(file)
+        })
         .map_err(|error| {
-            tracing::warn!(event = "codeagent_manual_sync_request_failed", path = %request.display(), error_code = error.raw_os_error(), "发送本地凭据检查请求失败");
+            tracing::warn!(event = "codeagent_manual_sync_request_failed", %request_id, path = %request.display(), error_code = error.raw_os_error(), "发送本地凭据检查请求失败");
             if error.kind() == io::ErrorKind::AlreadyExists {
                 "CodeAgent 凭据同步正在进行".into()
             } else {
@@ -864,14 +880,27 @@ fn mark_sync_progress(request: &File, progress: u8) -> bool {
     }
 }
 
-fn pending_sync(path: &Path) -> Option<(File, u8)> {
+fn pending_sync(path: &Path) -> Option<(File, u8, String)> {
     let request = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
-        .and_then(|file| sync_progress(&file).map(|progress| (file, progress)));
+        .and_then(|file| {
+            let mut metadata = [0; SYNC_ID_BYTES];
+            if file.seek_read(&mut metadata, 1)? != metadata.len() {
+                // 文件刚创建，提交者尚未写入标识。
+                return Ok(None);
+            }
+            let end = metadata.iter().position(|&byte| byte == 0).unwrap_or(metadata.len());
+            let id = &metadata[..end];
+            if id.is_empty() || !id.iter().all(|byte| byte.is_ascii_digit() || *byte == b'-') {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let id = str::from_utf8(id).map_err(|_| io::ErrorKind::InvalidData)?.to_owned();
+            sync_progress(&file).map(|progress| Some((file, progress, id)))
+        });
     match request {
-        Ok(request) => Some(request),
+        Ok(request) => request,
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             tracing::warn!(event = "codeagent_manual_sync_read_failed", path = %path.display(), error_code = error.raw_os_error(), "读取本地凭据检查请求失败");
@@ -899,7 +928,7 @@ fn wait_for_sync(
                 let mut detail = String::new();
                 let mut payload = &request;
                 use std::io::{Seek, SeekFrom};
-                payload.seek(SeekFrom::Start(1)).and_then(|_| payload.read_to_string(&mut detail))
+                payload.seek(SeekFrom::Start(SYNC_DETAIL_OFFSET)).and_then(|_| payload.read_to_string(&mut detail))
                     .map_err(|_| "无法读取本次凭证刷新错误详情")?;
                 return Err(if detail.is_empty() { result.text().into() } else { detail });
             }
@@ -1028,7 +1057,7 @@ pub fn serve() -> Result<()> {
         &root,
         std::process::id(),
         || (!app_exit::hosting_modules()).then_some(&PROCESS_LOCK),
-        |intake| app_exit::listen_module(move |phase| Ok(intake.phase(phase))),
+        |intake| app_exit::listen_named_module("CodeAgent 凭据维护与模型共享", move |phase| Ok(intake.phase(phase))),
         |_, intake| match sharing {
             Ok(directory) => Some(crate::sharing::start(directory, intake)),
             Err(error) => {
@@ -1128,9 +1157,8 @@ fn publish_runtime(status: jchtools_foundation::background_runtime::Status, reas
 
 struct ServicePoll {
     state: Status,
-publish_pending: bool,
+    publish_pending: bool,
     next_due: Option<Instant>,
-    manual_result: Option<(CheckResult, Option<String>)>,
 }
 
 impl ServicePoll {
@@ -1160,9 +1188,8 @@ impl ServicePoll {
         };
         Self {
             state,
-publish_pending,
+            publish_pending,
             next_due: None,
-            manual_result: None,
         }
     }
 
@@ -1174,55 +1201,76 @@ publish_pending,
         check: impl FnOnce(&dyn Fn() -> bool) -> (Outcome, String),
         publish: impl FnOnce(&Status) -> Result<()>,
     ) {
+        self.tick_with_clock(intake, sync_request, now, Instant::now, check, publish);
+    }
+
+    fn tick_with_clock(
+        &mut self,
+        intake: &Intake,
+        sync_request: &Path,
+        now: Instant,
+        clock: impl Fn() -> Instant,
+        check: impl FnOnce(&dyn Fn() -> bool) -> (Outcome, String),
+        publish: impl FnOnce(&Status) -> Result<()>,
+    ) {
         use jchtools_foundation::background_runtime::Status as RuntimeStatus;
-        let due = self.next_due.is_none_or(|next| now >= next);
-        let manual = pending_sync(sync_request).is_some_and(|(_, progress)| progress == SYNC_QUEUED);
+        let scheduled = self.next_due.unwrap_or(now);
+        let due = now >= scheduled;
+        let manual = pending_sync(sync_request).is_some_and(|(_, progress, _)| progress == SYNC_QUEUED);
         if let Some(_work) = (manual || due || intake.refresh_requested())
             .then(|| intake.start(Task::Credential))
             .flatten()
         {
-            // 受理时重新打开，避免超时的旧请求占用请求槽。
-            let accept = || matches!(
-                pending_sync(sync_request),
-                Some((file, SYNC_QUEUED)) if mark_sync_progress(&file, SYNC_ACCEPTED)
-            );
-            let accepted = manual && accept();
             let round = intake.refresh();
+            let round_id = round.id();
+            let span = jchtools_foundation::logging::operation_span_with_id("codeagent", "refresh", round_id);
+            let _entered = span.enter();
+            let accept = || {
+                let (file, SYNC_QUEUED, request_id) = pending_sync(sync_request)? else {
+                    return None;
+                };
+                if !mark_sync_progress(&file, SYNC_ACCEPTED) {
+                    return None;
+                }
+                tracing::info!(event = "codeagent_manual_sync_accepted", %request_id, %round_id, "本次手动请求由此轮凭据检查完成");
+                Some(request_id)
+            };
+            let accepted = if manual { accept() } else { None };
             let cancel_seen = std::cell::Cell::new(false);
             let cancelled = || {
                 let stop = intake.stopping()
-                    || (!due && !accepted && std::sync::Arc::strong_count(&round) == 1);
-                if stop {
-                    cancel_seen.set(true);
-                }
+                    || (clock().max(now) < scheduled && accepted.is_none()
+                        && std::sync::Arc::strong_count(&round) == 1);
+                cancel_seen.set(cancel_seen.get() || stop);
                 stop
             };
-            if !cancelled() {
-                if due {
-                    // 按计划开始时间计时，不把命令耗时或手动刷新累加到周期。
-                    let next = self.next_due.unwrap_or(now) + PERIOD;
-                    self.next_due = Some(if next > now { next } else { now + PERIOD });
-                }
+            if cancelled() {
+                intake.cancel_refresh(&round);
+            } else {
                 publish_runtime(RuntimeStatus::Working, None);
                 let (outcome, timestamp) = check(&cancelled);
-                // 用户关闭共享、启动停止或退出导致的取消不是业务测试失败：
-                // 不推进最近检查时间、不覆盖上次有效状态，也不向手动请求回传失败。
+                let finished = clock().max(now);
                 let cancelled_during_check = cancel_seen.get()
                     || intake.stopping()
                     || matches!(&outcome, Err(failure)
                         if failure.result == CheckResult::TestFailed
                             && failure.detail.contains("CodeAgent 刷新已取消"));
+                if due || (!cancelled_during_check && finished >= scheduled) {
+                    // 保持原计划；执行中的按需检查跨过计划点时，也满足该周期。
+                    let next = scheduled + PERIOD;
+                    self.next_due = Some(if next > now { next } else { now + PERIOD });
+                }
                 if cancelled_during_check {
-                    let _ = round.set(false);
+                    intake.cancel_refresh(&round);
                 } else {
-                    let _ = round.set(outcome.is_ok());
+                    intake.finish_refresh(&round, outcome.is_ok(), finished);
                     let (result, detail) = match outcome {
                         Ok(result) => (result, None),
                         Err(failure) => (failure.result, Some(failure.detail)),
                     };
-                    // 周期或按需执行期间到达的手动请求也复用本轮结果。
-                    if accepted || accept() {
-                        self.manual_result = Some((result, detail.clone()));
+                    if let Some(request_id) = accepted.or_else(accept) {
+                        let acknowledged = Self::acknowledge_manual(sync_request, &request_id, result, detail.as_deref());
+                        tracing::info!(event = "codeagent_manual_sync_receipt", %request_id, %round_id, ?result, acknowledged, "已处理本轮手动检查回执");
                     }
                     self.state.result = result;
                     self.state.detail = detail;
@@ -1251,22 +1299,18 @@ publish_pending,
                 self.publish_pending = false;
             }
         }
-        if !self.publish_pending {
-            if let Some((result, detail)) = &self.manual_result {
-                if Self::acknowledge_manual(sync_request, *result, detail.as_deref()) {
-                    self.manual_result = None;
-                }
-            }
-        }
     }
 
-fn acknowledge_manual(path: &Path, result: CheckResult, detail: Option<&str>) -> bool {
-        let Some((file, SYNC_ACCEPTED)) = pending_sync(path) else {
+    fn acknowledge_manual(path: &Path, request_id: &str, result: CheckResult, detail: Option<&str>) -> bool {
+        let Some((file, SYNC_ACCEPTED, id)) = pending_sync(path) else {
             return false;
         };
+        if id != request_id {
+            return false;
+        }
         // 详情先写完再提交结果字节，调用方不会读到其他轮次或半条错误。
         if let Some(message) = detail {
-            if !matches!(file.seek_write(message.as_bytes(), 1), Ok(n) if n == message.len()) {
+            if !matches!(file.seek_write(message.as_bytes(), SYNC_DETAIL_OFFSET), Ok(n) if n == message.len()) {
                 tracing::warn!(event = "codeagent_manual_detail_failed", "无法写入凭证刷新错误详情");
                 return false;
             }

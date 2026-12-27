@@ -1,6 +1,8 @@
 //! 接收队列和最近结果归统一后台。关闭窗口不影响检测或交付。
 use super::{
-    lock_configuration, render, transport, write_clipboard, Delivery, Item, Settings, INTERVAL,
+    convert::{SCENE_BUSY, TEMPORARY_CONVERSION},
+    lock_configuration, render, settings_path, transport::{self, Items}, write_clipboard,
+    write_clipboard_with_commit, Delivery, Item, Settings, INTERVAL,
 };
 
 #[cfg(test)]
@@ -17,23 +19,24 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, Mutex, MutexGuard,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ReceiveStatus {
     pub status: String,
     pub error: String,
-    pub entries: Vec<u64>,
+    pub entries: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ReceiveLog {
-    pub id: u64,
+    pub id: String,
     pub at: i64,
     pub time: String,
     pub result: String,
     pub summary: String,
+    pub details: Vec<String>,
     pub size: String,
     pub elapsed: String,
     pub can_copy: bool,
@@ -44,13 +47,26 @@ struct Record {
     body: Option<Arc<String>>,
 }
 
-#[derive(Default)]
 struct View {
+    instance: String,
     status: String,
     error: String,
     records: VecDeque<Record>,
     sequence: u64,
     jobs: usize,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            instance: logging::new_operation_id(),
+            status: String::new(),
+            error: String::new(),
+            records: VecDeque::new(),
+            sequence: 0,
+            jobs: 0,
+        }
+    }
 }
 
 const INTERRUPTED_NOTICE: &str =
@@ -63,16 +79,25 @@ impl View {
             oid,
             "接收结果不确定，保护当前剪贴板，不自动重放"
         );
-        self.status = "上次接收不确定，可请对方重发".into();
         self.record(started, Err(INTERRUPTED_NOTICE.into()));
+        self.status = "上次接收不确定，可请对方重发".into();
     }
 
     fn record(&mut self, started: Instant, result: Result<Received, String>) {
+        self.record_details(started, result, Vec::new());
+    }
+
+    fn record_details(
+        &mut self,
+        started: Instant,
+        result: Result<Received, String>,
+        mut details: Vec<String>,
+    ) {
         let now = chrono::Local::now();
-        let action = if result.is_ok() {
-            "接收成功"
-        } else {
-            "接收失败"
+        let action = match &result {
+            Ok(received) if !received.warnings.is_empty() => "接收部分成功",
+            Ok(_) => "接收成功",
+            Err(_) => "接收失败",
         };
         let (body, summary, size) = match result {
             Ok(received) => {
@@ -82,6 +107,7 @@ impl View {
                     received.text.len()
                 );
                 self.error = received.warnings.join("；");
+                details = received.warnings;
                 let summary = received
                     .text
                     .chars()
@@ -92,9 +118,10 @@ impl View {
                 (Some(Arc::new(received.text)), summary, size)
             }
             Err(error) => {
+                self.status = "本轮接收结束，未写入剪贴板".into();
                 self.error = format!("{action}：{error}");
                 if self.records.front().is_some_and(|record| {
-                    record.row.result == action && record.row.summary == error
+                    record.row.result == action && record.row.summary == error && record.row.details == details
                 }) {
                     self.records.pop_front();
                 }
@@ -103,14 +130,15 @@ impl View {
         };
         self.sequence = self.sequence.wrapping_add(1);
         let elapsed = started.elapsed().as_millis();
-        tracing::info!(event = "cross_clipboard_finished", action = "接收", ok = body.is_some(), elapsed_ms = %elapsed, "跨机剪贴板接收结束");
+        tracing::info!(event = "cross_clipboard_finished", outcome = action, detail_count = details.len(), elapsed_ms = %elapsed, "跨机剪贴板接收结束");
         self.records.push_front(Record {
             row: ReceiveLog {
-                id: self.sequence,
+                id: format!("{}-{}", self.instance, self.sequence),
                 at: now.timestamp_millis(),
                 time: now.format("%H:%M:%S").to_string(),
                 result: action.into(),
                 summary,
+                details,
                 size,
                 elapsed: format!("{elapsed} ms"),
                 can_copy: body.is_some(),
@@ -130,14 +158,15 @@ enum Receipt {
     Written(Received),
     Interrupted,
     AlreadyReceived,
+    Rejected(Vec<String>),
+    Deferred,
 }
 
 // 仅记录本进程明确未写入、但无法撤销磁盘待接收记录的消息。
 type FailedWrites = Mutex<BTreeMap<String, String>>;
 
-type Items = Option<(String, Vec<Item>)>;
 enum Event {
-    Reload,
+    Reload(mpsc::SyncSender<Result<(), String>>),
     Stop,
     Checked(u64, Instant, Result<Items, String>),
     Delivered(u64, Instant, String, Result<Receipt, String>),
@@ -172,25 +201,26 @@ impl ExitHandler {
 }
 
 impl Receiver {
-    pub fn start(path: PathBuf) -> Result<Self, String> {
-        Self::start_with(path, |exit| {
-            app_exit::listen_module(move |phase| exit.handle(phase))
+    pub fn start(root: PathBuf) -> Result<Self, String> {
+        Self::start_with(move || settings_path(&root), |exit| {
+            app_exit::listen_named_module("跨机剪贴板接收", move |phase| exit.handle(phase))
         })
     }
 
     fn start_with<L: Send + 'static>(
-        path: PathBuf,
+        path: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
         register: impl FnOnce(ExitHandler) -> Result<L, String>,
     ) -> Result<Self, String> {
         let (events, queue) = mpsc::channel();
         let view = Arc::new(Mutex::new(View::default()));
         let closed = Arc::new(Mutex::new(false));
-        let worker = Loop {
+        let mut worker = Loop {
             events: events.clone(),
             view: Arc::clone(&view),
             closed: Arc::clone(&closed),
-            path,
+            path: PathBuf::new(),
             settings: Settings::default(),
+            rejected: None,
             failed_writes: Arc::default(),
             reading: false,
             generation: 0,
@@ -207,7 +237,24 @@ impl Receiver {
             .name("clipboard-receiver".into())
             .spawn(move || {
                 let _lifetime = lifetime;
-                worker.run(&queue);
+                // 迁移可能等待跨进程锁，不在后台命令线程中执行。
+                match path() {
+                    Ok(path) => {
+                        worker.path = path;
+                        worker.run(&queue);
+                    }
+                    Err(error) => {
+                        lock(&worker.view).error.clone_from(&error);
+                        jchtools_foundation::background_runtime::publish(
+                            jchtools_foundation::tool_catalog::CapabilityKey::CrossClipboardReceive,
+                            jchtools_foundation::background_runtime::Status::Failed,
+                            Some("无法恢复接收配置"),
+                        );
+                        while let Ok(Event::Reload(reply)) = queue.recv() {
+                            let _ = reply.send(Err(error.clone()));
+                        }
+                    }
+                }
             })
             .map_err(|error| format!("无法启动剪贴板接收：{error}"))?;
         Ok(Self {
@@ -218,9 +265,11 @@ impl Receiver {
     }
 
     pub fn reload(&self) -> Result<(), String> {
-        self.events
-            .send(Event::Reload)
-            .map_err(|_| "剪贴板接收已停止".into())
+        let (reply, waiting) = mpsc::sync_channel(1);
+        self.events.send(Event::Reload(reply)).map_err(|_| "剪贴板接收已停止")?;
+        waiting
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "未收到剪贴板配置应用回执")?
     }
 
     pub fn status(&self) -> ReceiveStatus {
@@ -228,11 +277,11 @@ impl Receiver {
         ReceiveStatus {
             status: view.status.clone(),
             error: view.error.clone(),
-            entries: view.records.iter().map(|record| record.row.id).collect(),
+            entries: view.records.iter().map(|record| record.row.id.clone()).collect(),
         }
     }
 
-    pub fn log(&self, id: u64) -> Option<ReceiveLog> {
+    pub fn log(&self, id: &str) -> Option<ReceiveLog> {
         lock(&self.view)
             .records
             .iter()
@@ -240,7 +289,7 @@ impl Receiver {
             .map(|record| record.row.clone())
     }
 
-    pub fn copy(&self, id: u64) -> Result<(), String> {
+    pub fn copy(&self, id: &str) -> Result<(), String> {
         let body = lock(&self.view)
             .records
             .iter()
@@ -257,6 +306,7 @@ struct Loop {
     closed: Arc<Mutex<bool>>,
     path: PathBuf,
     settings: Settings,
+    rejected: Option<String>,
     failed_writes: Arc<FailedWrites>,
     reading: bool,
     generation: u64,
@@ -287,10 +337,8 @@ impl Loop {
     }
 
     fn run(mut self, queue: &mpsc::Receiver<Event>) {
-        let _attached = jchtools_foundation::background_runtime::attach(
-            jchtools_foundation::tool_catalog::CapabilityKey::CrossClipboardReceive,
-        );
-        self.refresh();
+        use jchtools_foundation::{background_runtime::attach, tool_catalog::CapabilityKey};
+        let mut attached = self.refresh().ok().and_then(|()| attach(CapabilityKey::CrossClipboardReceive));
         loop {
             self.publish_status();
             if *lock(&self.closed) && lock(&self.view).jobs == 0 {
@@ -303,19 +351,32 @@ impl Loop {
                     .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
             match received {
-                Ok(Event::Reload) => self.refresh(),
+                Ok(Event::Reload(reply)) => {
+                    let applied = self.refresh();
+                    if applied.is_ok() && attached.is_none() {
+                        attached = attach(CapabilityKey::CrossClipboardReceive);
+                    }
+                    let _ = reply.send(applied);
+                }
                 Ok(Event::Stop) => {
                     self.next = None;
                     self.cancel.store(true, Ordering::Release);
                     self.cancel_delivery();
                 }
                 Ok(Event::Checked(generation, started, result)) => {
-                    lock(&self.view).jobs -= 1;
                     if generation == self.generation && !*lock(&self.closed) {
                         self.reading = false;
                         match result {
-                            Ok(Some((oid, items))) => self.deliver(started, oid, items),
-                            Err(error) => lock(&self.view).record(started, Err(error)),
+                            Ok(Some((oid, Ok(items)))) => self.deliver(started, oid, items),
+                            Ok(Some((oid, Err(error)))) => {
+                                tracing::warn!(%oid, outcome = "invalid_message", "已拒绝无效剪贴板提交");
+                                self.rejected = Some(oid);
+                                lock(&self.view).record(started, Err(error));
+                            }
+                            Err(error) => {
+                                tracing::warn!(outcome = "check_failed", "检查接收失败，稍后重试");
+                                lock(&self.view).record(started, Err(error));
+                            }
                             Ok(None) => {
                                 let mut view = lock(&self.view);
                                 if view
@@ -328,6 +389,8 @@ impl Loop {
                             }
                         }
                     }
+                    // 转换接手后再释放检查的活动租约，退出预检不应看见虚假的空闲。
+                    lock(&self.view).jobs -= 1;
                 }
                 Ok(Event::Delivered(generation, started, oid, result)) => {
                     lock(&self.view).jobs -= 1;
@@ -353,13 +416,45 @@ impl Loop {
                                 self.settings.received.insert(key, oid);
                                 view.status = "等待新内容".into();
                             }
-                            Err(error) => view.record(started, Err(error)),
+                            Ok(Receipt::Rejected(details)) => {
+                                tracing::warn!(%oid, outcome = "no_convertible_content", detail_count = details.len(), "消息未产生可交付文字");
+                                self.rejected = Some(oid);
+                                let summary = if let [detail] = details.as_slice() {
+                                    detail.clone()
+                                } else {
+                                    "本批次没有可写入剪贴板的内容，请查看收发日志".into()
+                                };
+                                view.record_details(started, Err(summary), details);
+                            }
+                            Ok(Receipt::Deferred) => {
+                                tracing::info!(%oid, outcome = "conversion_deferred", "本批次等待本地转换条件恢复");
+                                view.status = "本地转换暂不可用，稍后重试接收".into();
+                            }
+                            Err(error) => {
+                                tracing::warn!(%oid, outcome = "delivery_failed", "未完成剪贴板交付，稍后重试");
+                                view.record(started, Err(error));
+                            }
+                        }
+                    } else {
+                        tracing::info!(%oid, outcome = "superseded", "已废弃旧接收任务的结果");
+                        if generation == self.generation
+                            && self.delivery.as_ref().is_some_and(|entry| entry.oid == oid)
+                        {
+                            self.delivery = None;
+                            let mut view = lock(&self.view);
+                            if view.status.starts_with("正在后台处理") {
+                                view.status = "等待最新内容".into();
+                            }
                         }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.next = Some(Instant::now() + INTERVAL);
-                    if !app_exit::paused() && !self.reading && !*lock(&self.closed) {
+                    if !app_exit::paused()
+                        && self.refresh().is_ok() && !self.reading && !self.settings.paused
+                        && !self.settings.repository.is_empty()
+                    {
+                        self.next = Some(Instant::now() + INTERVAL);
                         self.check();
                     }
                 }
@@ -369,31 +464,39 @@ impl Loop {
     }
 
     fn cancel_delivery(&mut self) {
+        let _commit = lock(&self.closed);
         self.delivery = None;
     }
 
-    fn refresh(&mut self) {
+    fn refresh(&mut self) -> Result<(), String> {
         if *lock(&self.closed) {
-            return;
+            return Err("剪贴板接收已停止".into());
         }
         match Settings::load(&self.path) {
             Ok(setting)
                 if setting.repository != self.settings.repository
-                    || setting.paused != self.settings.paused =>
+                    || setting.paused != self.settings.paused
+                    || setting.revision != self.settings.revision =>
             {
                 self.settings = setting;
+                self.rejected = None;
                 std::mem::take(&mut self.cancel).store(true, Ordering::Release);
                 self.cancel_delivery();
                 self.generation = self.generation.wrapping_add(1);
                 self.reading = false;
-                self.next = (!self.settings.repository.is_empty() && !self.settings.paused)
-                    .then(Instant::now);
+                self.next = if self.settings.repository.is_empty() {
+                    None
+                } else if self.settings.paused {
+                    Some(Instant::now() + INTERVAL)
+                } else {
+                    Some(Instant::now())
+                };
                 let mut view = lock(&self.view);
                 view.error.clear();
                 if !self.settings.paused && !self.settings.repository.is_empty() {
                     if let Some(oid) = self.interrupted(&self.settings.key()) {
                         view.interrupted(Instant::now(), oid);
-                        return;
+                        return Ok(());
                     }
                 }
                 view.status = if self.settings.repository.is_empty() {
@@ -405,9 +508,18 @@ impl Loop {
                 }
                 .into();
             }
-            Err(error) => lock(&self.view).error = error,
-            Ok(_) => {}
+            Err(error) => {
+                lock(&self.view).error.clone_from(&error);
+                return Err(error);
+            }
+            Ok(_) => {
+                let mut view = lock(&self.view);
+                if view.status.is_empty() {
+                    view.status = "未配置仓库".into();
+                }
+            }
         }
+        Ok(())
     }
 
     fn interrupted(&self, key: &str) -> Option<&String> {
@@ -422,7 +534,9 @@ impl Loop {
         let key = self.settings.key();
         let last = self.settings.received.get(&key).cloned();
         let interrupted = self.interrupted(&key).cloned();
+        let rejected = self.rejected.clone();
         let cancel = Arc::clone(&self.cancel);
+        let closed = Arc::clone(&self.closed);
         let active = self
             .delivery
             .as_ref()
@@ -431,11 +545,13 @@ impl Loop {
         self.dispatch(move || {
             let result = check_items(
                 active,
+                &closed,
                 || transport::latest(&repository, &cancel),
                 || {
                     transport::receive(
                         &repository,
-                        |id| last.as_deref() == Some(id) || interrupted.as_deref() == Some(id),
+                        |id| last.as_deref() == Some(id) || interrupted.as_deref() == Some(id)
+                            || rejected.as_deref() == Some(id),
                         &cancel,
                     )
                 },
@@ -454,13 +570,15 @@ impl Loop {
         lock(&self.view).status = format!("正在后台处理 {} 项…", items.len());
         let path = self.path.clone();
         let repository = self.settings.repository.clone();
+        let revision = self.settings.revision;
         let closed = Arc::clone(&self.closed);
         let failed_writes = Arc::clone(&self.failed_writes);
         let generation = self.generation;
         self.dispatch(move || {
+            tracing::info!(%oid, count = items.len(), "开始转换已验证的剪贴板提交");
             let result = deliver(
                 &path,
-                &repository,
+                (&repository, revision),
                 &oid,
                 items,
                 &cancel,
@@ -484,6 +602,7 @@ impl Loop {
 
 fn check_items(
     active: Option<(String, Arc<AtomicBool>)>,
+    closed: &Mutex<bool>,
     latest: impl FnOnce() -> Result<Option<String>, String>,
     receive: impl FnOnce() -> Result<Items, String>,
 ) -> Result<Items, String> {
@@ -491,27 +610,33 @@ fn check_items(
         if latest()?.as_deref() == Some(&id) {
             return Ok(None);
         }
+        let _commit = lock(closed);
         cancel_old.store(true, Ordering::Release);
+        tracing::info!(oid = %id, outcome = "superseded", "远端已变更，废弃旧转换");
     }
     receive()
 }
 
 fn deliver(
     path: &Path,
-    repository: &str,
+    (repository, revision): (&str, u64),
     id: &str,
     items: Vec<Item>,
     cancel: &AtomicBool,
     closed: &Mutex<bool>,
     failed_writes: &FailedWrites,
 ) -> Result<Receipt, String> {
-    let (text, mut warnings) = render(items, cancel)?;
-    if text.is_empty() && !warnings.is_empty() {
-        return Err(warnings.join("；"));
-    }
+    let (text, mut warnings) = match render(items, cancel) {
+        Ok(output) => output,
+        Err(error) if error == SCENE_BUSY || error == TEMPORARY_CONVERSION => {
+            return Ok(Receipt::Deferred);
+        }
+        Err(error) => return Err(error),
+    };
     let _guard = lock_configuration(path)?;
     let mut current = Settings::load(path)?;
     if current.repository != repository
+        || current.revision != revision
         || current.paused
         || cancel.load(Ordering::Acquire)
         || *lock(closed)
@@ -529,22 +654,30 @@ fn deliver(
         return Ok(Receipt::Interrupted);
     }
 
+    if text.is_empty() || text.contains('\0') {
+        if warnings.is_empty() {
+            warnings.push("没有可写入的文字或包含空字符，原剪贴板未改动".into());
+        }
+        return Ok(Receipt::Rejected(warnings));
+    }
+
     let previous = current.pending.insert(key.clone(), id.into());
     save_progress(&current, path, id, "prepare")
         .map_err(|error| format!("暂时无法记录待接收消息，保持剪贴板不变，稍后重试：{error}"))?;
 
-    let result = write_clipboard(&text, cancel, closed);
-    current.pending.remove(&key);
-    lock(failed_writes).remove(&key);
-    match result {
-        Ok(()) => {
-            current.received.insert(key, id.into());
-            if let Err(error) = save_progress(&current, path, id, "confirm") {
-                warnings.push(format!("已复制，无法保存接收结果；重启后不会自动重试：{error}"));
-            }
-            Ok(Receipt::Written(Received { text, warnings }))
+    let result = write_clipboard_with_commit(&text, cancel, closed, || {
+        current.pending.remove(&key);
+        lock(failed_writes).remove(&key);
+        current.received.insert(key.clone(), id.into());
+        if let Err(error) = save_progress(&current, path, id, "confirm") {
+            warnings.push(format!("已复制，无法保存接收结果；重启后不会自动重试：{error}"));
         }
+    });
+    match result {
+        Ok(()) => Ok(Receipt::Written(Received { text, warnings })),
         Err(error) => {
+            current.pending.remove(&key);
+            lock(failed_writes).remove(&key);
             if let Some(previous) = previous.filter(|pending| pending != id) {
                 current.pending.insert(key.clone(), previous);
             }

@@ -545,7 +545,14 @@ export component FileTaskBar inherits Surface {
             }
             @children
         }
-        if root.busy: ProgressBar { progress: root.progress; }
+    }
+    // 进度复用任务栏的底部留白，不改变规则列表的可用高度。
+    if root.busy: HorizontalLayout {
+        y: parent.height - 5px;
+        height: 4px;
+        padding-left: Design.space-sm;
+        padding-right: Design.space-sm;
+        ProgressBar { progress: root.progress; }
     }
 }
 

@@ -1,7 +1,7 @@
 //! GUI 运行入口的装配主体：initial_state 与 run_gui（自 gui.rs 拆分）。
 use jchtools_foundation::tool_catalog::tools;
 use super::{
-    apply_theme, center_window, control, mpsc, reset_tool_list,
+    center_window, control, mpsc, reset_tool_list,
     settings, sync_ready_after_directory, system_dark, wire_codeagent, wire_markdown_converter,
     wire_md_git, wire_scheduled_tasks, wire_settings, wire_snap_ocr, wire_sync,
     wire_system_pressure, wire_task_lifecycle, AppWindow, Arc, Cell, ComponentHandle, Config,
@@ -85,7 +85,7 @@ struct Activation {
 fn parse_activation(
     message: &str,
     exiting: impl FnOnce() -> Result<bool, String>,
-    verify_update: impl FnOnce(&str) -> Option<String>,
+    verify_update: impl FnOnce(&str) -> Result<Option<String>, String>,
 ) -> Result<Activation, String> {
     if exiting()? {
         return Err("秒启工具箱正在退出".into());
@@ -101,7 +101,7 @@ fn parse_activation(
                 .ok_or("无法识别要打开的工具箱页面")?;
             (
                 Entry::About,
-                Some(verify_update(uri).ok_or("更新通知已失效")?),
+                Some(verify_update(uri)?.ok_or("更新通知已失效")?),
             )
         }
     };
@@ -113,11 +113,22 @@ fn wire_activation(
     ui: &AppWindow,
     listener: jchtools_foundation::app_exit::ControlListener,
     background: &ForegroundBackground,
-) -> Result<(), String> {
+    closed: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<jchtools_foundation::app_exit::ScopedControlListener, String> {
     use slint::winit_030::WinitWindowAccessor;
     let weak = ui.as_weak();
     let background = background.clone();
-    listener.start(move |message| {
+    listener.start_scoped(move |message| {
+        use jchtools_foundation::background_runtime::{FOREGROUND_CLOSED, FOREGROUND_STATUS_REQUEST};
+        use std::sync::atomic::Ordering;
+        if message == FOREGROUND_STATUS_REQUEST {
+            return Ok(if closed.load(Ordering::Acquire) { FOREGROUND_CLOSED } else { "" }.into());
+        }
+        if closed.load(Ordering::Acquire) && !message.starts_with("update:")
+            && !super::exit_paused() && !jchtools_foundation::app_exit::exiting()?
+        {
+            return Ok(FOREGROUND_CLOSED.into());
+        }
         receive_activation(
             &message,
             super::exit_paused,
@@ -125,9 +136,10 @@ fn wire_activation(
             jchtools_assets::app_update::verify_activation,
             |activation| {
                 let background = background.clone();
-                weak.upgrade_in_event_loop(move |ui| {
+                let (reply, response) = mpsc::sync_channel(1);
+                if weak.upgrade_in_event_loop(move |ui| {
                     let destination_activates_background = activation.entry != Entry::About;
-                    apply_activation(
+                    let applied = apply_activation(
                         activation,
                         super::exit_stopping(),
                         |page| ui.invoke_navigation(page),
@@ -142,11 +154,15 @@ fn wire_activation(
                         },
                         |version| super::update::install_notification(&ui, &version),
                     );
-                    if destination_activates_background && !super::exit_stopping() {
+                    if destination_activates_background && applied.is_ok() {
                         background.normal_open();
                     }
-                })
-                .is_ok()
+                    let _ = reply.send(applied);
+                }).is_err() {
+                    return Err("工具箱主窗口已经关闭".into());
+                }
+                response.recv_timeout(Duration::from_millis(750))
+                    .map_err(|_| "主窗口暂时没有响应".to_owned())?
             },
         )
     })
@@ -157,18 +173,15 @@ fn receive_activation(
     message: &str,
     paused: impl FnOnce() -> bool,
     exiting: impl FnOnce() -> Result<bool, String>,
-    verify_update: impl FnOnce(&str) -> Option<String>,
-    dispatch: impl FnOnce(Activation) -> bool,
+    verify_update: impl FnOnce(&str) -> Result<Option<String>, String>,
+    dispatch: impl FnOnce(Activation) -> Result<(), String>,
 ) -> Result<String, String> {
     let activation = parse_activation(
         message,
         || if paused() { Ok(true) } else { exiting() },
         verify_update,
     )?;
-    if !dispatch(activation) {
-        return Err("工具箱主窗口已经关闭".into());
-    }
-    Ok(String::new())
+    dispatch(activation).map(|()| String::new())
 }
 
 #[cfg(windows)]
@@ -180,26 +193,27 @@ fn apply_activation<E: std::fmt::Display>(
     show: impl FnOnce() -> Result<(), E>,
     focus: impl FnOnce(),
     install: impl FnOnce(String),
-) {
+) -> Result<(), String> {
     if stopping {
-        return;
+        return Err("秒启工具箱正在退出".into());
     }
     if let Some(version) = activation.update.filter(|version| !version.is_empty()) {
         // 通知明确授权的是打开安装向导，不切换主窗口页面，也不要求主窗口可见。
         install(version);
-        return;
+        return Ok(());
     }
     if activation.entry != Entry::Extract {
         navigate(activation.entry.page());
     }
     if !visible() {
         if let Err(error) = show() {
-            tracing::warn!(%error, "无法显示已运行的主窗口");
-            return;
+            tracing::warn!(reason = %jchtools_foundation::logging::safe_error(&error.to_string()), "无法显示已运行的主窗口");
+            return Err(error.to_string());
         }
     }
     focus();
     tracing::info!(event = "gui_activation_applied", "已在界面线程处理窗口显示与聚焦请求");
+    Ok(())
 }
 
 fn startup_entry(
@@ -243,11 +257,10 @@ impl Entry {
         }
     }
 
-    fn open(self, ui: &AppWindow, state: &RefCell<State>) {
+    fn open(self, ui: &AppWindow) {
         let page = self.page();
         if matches!(page, PageKey::Settings | PageKey::About) {
             reset_tool_list(ui);
-            apply_theme(ui, &state.borrow());
         }
         ui.invoke_navigation(page);
     }
@@ -255,13 +268,12 @@ impl Entry {
 
 fn show_startup_page(
     ui: &AppWindow,
-    state: &RefCell<State>,
     update_activation: Option<&str>,
     args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Entry {
     ui.set_tool_count(i32::try_from(tools().len()).unwrap_or(i32::MAX));
     let entry = startup_entry(update_activation, args);
-    entry.open(ui, state);
+    entry.open(ui);
     entry
 }
 
@@ -417,7 +429,13 @@ fn observe_first_frame(
     let weak = ui.as_weak();
     let mut redraw = !supported;
     ui.window().on_winit_window_event(move |_, event| {
-        if let slint::winit_030::winit::event::WindowEvent::Focused(active) = event {
+        use slint::winit_030::winit::event::WindowEvent;
+        if matches!(event, WindowEvent::Occluded(_) | WindowEvent::Resized(_)
+            | WindowEvent::Focused(_) | WindowEvent::RedrawRequested)
+        {
+            when_clipboard_ready(&clipboard, |controller| controller.observation_changed());
+        }
+        if let WindowEvent::Focused(active) = event {
             if let Some(ui) = weak.upgrade() {
                 ui.set_window_active(*active);
             }
@@ -468,6 +486,11 @@ pub(super) fn initial_state() -> State {
         plan_filter: None,
         show_advanced: false,
         tool: Tool::Organizer,
+        tool_history: HashMap::new(),
+        file_tool_drafts: [None, None],
+        organizer_draft_revision: 0,
+        organizer_analysis_revision: 0,
+        organizer_task_revision: 0,
         runtime: RuntimeMode::Organizer,
         md_pending: None,
         git_shared: None,
@@ -489,11 +512,13 @@ pub(super) fn initial_state() -> State {
         idle_directory_receiver: RefCell::new(idle_directory_receiver),
         extract_task: None,
         fail_page: 0,
+        fail_requested_page: 0,
         fail_page_starts: vec![0],
         fail_gen: 0,
         fail_sender,
         fail_receiver: RefCell::new(fail_receiver),
         extract_generation: 0,
+        extract_count_cancel: None,
         snap_init_cancel: None,
         snap_generation: 0,
         snap_commands: None,
@@ -767,7 +792,7 @@ fn prepare_startup_pages(
     out: &EventSender,
     theme_root: Result<PathBuf, String>,
     pick_directory: impl Fn(Tool, &std::path::Path) -> Option<PathBuf> + 'static,
-) {
+) -> Rc<super::theme::ThemeSession> {
     {
         let weak = ui.as_weak();
         let state = state.clone();
@@ -778,6 +803,7 @@ fn prepare_startup_pages(
                 let tool = state.borrow().tool;
                 if let Some(path) = pick_directory(tool, &entered) {
                     ui.set_directory(path.display().to_string().into());
+                    super::wiring::revoke_organizer_on_directory_edit(&ui, &mut state.borrow_mut());
                     // 立即撤销旧执行权，再由后台快照恢复仍匹配的计划。
                     sync_ready_after_directory(&ui, &state.borrow(), &out);
                 }
@@ -785,12 +811,13 @@ fn prepare_startup_pages(
         });
     }
     wire_sync(ui, state, out);
-    super::theme::wire(ui, state, theme_root);
+    let theme = super::theme::wire(ui, state, theme_root);
     wire_md_git(ui, state, out);
     wire_markdown_converter(ui, state, out);
     wire_snap_ocr(ui, state);
     wire_settings(ui, state, out);
     wire_codeagent(ui, state);
+    theme
 }
 
 pub(super) fn run_gui(
@@ -811,7 +838,7 @@ pub(super) fn run_gui(
     startup.stage.set("gui_callback_wiring");
     #[cfg(feature = "perf-tracing")]
     let callback_wiring = tracing::info_span!(target: "perf", "gui_callback_wiring").entered();
-    prepare_startup_pages(
+    let theme = prepare_startup_pages(
         &ui,
         &state,
         &out,
@@ -830,7 +857,6 @@ pub(super) fn run_gui(
         jchtools_foundation::perf_span!("gui_page_data");
         show_startup_page(
             &ui,
-            &state,
             jchtools_assets::app_update::activation(),
             std::env::args_os().skip(1),
         )
@@ -853,9 +879,14 @@ pub(super) fn run_gui(
     #[cfg(windows)]
     let exit_meeting = Rc::clone(&meeting);
     #[cfg(windows)]
-    let background = ForegroundBackground::new(&state);
+    let (snap_commands, snap_output) = super::allocate_snap_receiver(&state)
+        .ok_or_else(|| anyhow::anyhow!("截图连接已经准备"))?;
+    #[cfg(windows)]
+    let background = ForegroundBackground::new(state.borrow().snap_commands.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("截图命令通道未准备"))?.clone());
     #[cfg(windows)]
     let first_frame_background = background.clone();
+    let first_frame_theme = Rc::downgrade(&theme);
     observe_first_frame(
         &ui,
         Rc::downgrade(&services.clipboard),
@@ -877,6 +908,11 @@ pub(super) fn run_gui(
             ) else {
                 return;
             };
+            if let Some(theme) = first_frame_theme.upgrade() {
+                theme.first_frame();
+            }
+            #[cfg(windows)]
+            super::start_snap_supervisor(snap_commands, snap_output);
             #[cfg(windows)]
             let resume = first_frame_background.first_frame(resume);
             services.start(
@@ -918,24 +954,33 @@ pub(super) fn run_gui(
                     let output = out.clone();
                     #[cfg(windows)]
                     let background = first_frame_background.clone();
+                    #[cfg(windows)]
+                    let wait_for_background = request.resume;
                     spawn_startup_settings_load(
                         request,
                         #[cfg(windows)]
                         (super::app_exit::start_listener, || {
                             let _ = slint::quit_event_loop();
                         }),
-                        jchtools_xberg::xberg_runtime::resume_background,
-                        move |cancel, progress| {
-                            let migrated = super::xberg_settings::initialize().and_then(|()| {
-                                jchtools_assets::runtime_assets::migrate_bundled_runtime(cancel, progress).map(drop)
-                            });
+                        || {
+                            #[cfg(not(windows))]
+                            return jchtools_xberg::xberg_runtime::resume_background();
                             #[cfg(windows)]
-                            if background.finish_migration()
-                                && !cancel.load(std::sync::atomic::Ordering::Acquire)
+                            Ok(())
+                        },
+                        move |cancel, progress| {
+                            #[cfg(windows)]
                             {
-                                report_background_activation(&background.snap);
+                                if wait_for_background {
+                                    background.wait_for_migration(cancel, progress)
+                                } else {
+                                    Ok(())
+                                }
                             }
-                            migrated
+                            #[cfg(not(windows))]
+                            super::xberg_settings::initialize().and_then(|()| {
+                                jchtools_assets::runtime_assets::migrate_bundled_runtime(cancel, progress).map(drop)
+                            })
                         },
                         settings::startup_payload,
                         move |event| output.send(event).is_ok(),
@@ -944,12 +989,17 @@ pub(super) fn run_gui(
             );
         },
     );
+    #[cfg(windows)]
+    let window_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(windows)]
+    let mut listener = None;
     reveal_window(
         || ui.show().map_err(anyhow::Error::from),
         || {
             #[cfg(windows)]
-            if let Some(listener) = activation {
-                wire_activation(&ui, listener, &background).map_err(anyhow::Error::msg)?;
+            if let Some(claimed) = activation {
+                listener = Some(wire_activation(&ui, claimed, &background, window_closed.clone())
+                    .map_err(anyhow::Error::msg)?);
             }
             Ok(())
         },
@@ -962,12 +1012,21 @@ pub(super) fn run_gui(
         || hook(&ui),
         || slint::run_event_loop().map_err(anyhow::Error::from),
         || {
+            #[cfg(windows)]
+            {
+                window_closed.store(true, std::sync::atomic::Ordering::Release);
+                drop(listener);
+            }
+            services.migration_cancel.store(true, std::sync::atomic::Ordering::Release);
             // CS-20：先收回测试客户端，再等待独立后台交接，避免关窗后继续消耗额度。
             #[cfg(windows)]
             drop(visual_transfer);
             exit_state.borrow_mut().codeagent_sharing.shutdown_trial();
             drop(meeting);
             drop(services);
+            #[cfg(windows)]
+            background.finish();
+            theme.finish();
         },
         #[cfg(feature = "perf-tracing")]
         startup,
@@ -1032,68 +1091,135 @@ fn drive_event_loop(
 }
 
 #[cfg(windows)]
+#[derive(PartialEq, Eq)]
+enum FrameActivation {
+    Pending,
+    Requested,
+    Shown,
+}
+
+#[cfg(windows)]
+impl FrameActivation {
+    fn request(&mut self) -> bool {
+        if *self == Self::Shown {
+            return true;
+        }
+        *self = Self::Requested;
+        false
+    }
+
+    fn show(&mut self, normal: bool) -> bool {
+        std::mem::replace(self, Self::Shown) == Self::Requested || normal
+    }
+}
+
+#[cfg(windows)]
+type HandoffResult = Arc<std::sync::Mutex<Option<Result<(), String>>>>;
+
+#[cfg(windows)]
 #[derive(Clone)]
 struct ForegroundBackground {
-    frame: Arc<std::sync::atomic::AtomicU8>,
+    frame: Arc<std::sync::Mutex<FrameActivation>>,
+    worker: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
+    handoff: HandoffResult,
     snap: mpsc::Sender<super::SnapCommand>,
 }
 
 #[cfg(windows)]
 impl ForegroundBackground {
-    const FIRST_FRAME_PENDING: u8 = 0;
-    const NORMAL_OPEN_PENDING: u8 = 1;
-    const MIGRATION_DONE: u8 = 2;
-
-    fn new(state: &Rc<RefCell<State>>) -> Self {
-        use super::SnapCommand;
-        super::prepare_snap_supervisor(state);
-        let Some(snap): Option<mpsc::Sender<SnapCommand>> = state.borrow().snap_commands.clone() else {
-            unreachable!("截图观察通道已创建");
-        };
-        Self { frame: Arc::new(std::sync::atomic::AtomicU8::new(Self::FIRST_FRAME_PENDING)), snap }
+    fn new(snap: mpsc::Sender<super::SnapCommand>) -> Self {
+        Self {
+            frame: Arc::new(std::sync::Mutex::new(FrameActivation::Pending)),
+            worker: Arc::default(),
+            handoff: Arc::default(),
+            snap,
+        }
     }
 
     fn first_frame(&self, normal: bool) -> bool {
-        if normal {
-            let _ = self.ready_for_normal_open();
+        let activate = self.frame.lock().is_ok_and(|mut frame| frame.show(normal));
+        if activate {
+            self.start(resume_and_activate);
         }
-        self.frame.load(std::sync::atomic::Ordering::Acquire) == Self::NORMAL_OPEN_PENDING
-    }
-
-    fn finish_migration(&self) -> bool {
-        self.frame.swap(Self::MIGRATION_DONE, std::sync::atomic::Ordering::AcqRel)
-            == Self::NORMAL_OPEN_PENDING
-    }
-
-    fn ready_for_normal_open(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        self.frame.compare_exchange(
-            Self::FIRST_FRAME_PENDING,
-            Self::NORMAL_OPEN_PENDING,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) == Err(Self::MIGRATION_DONE)
+        activate
     }
 
     fn normal_open(&self) {
-        if !self.ready_for_normal_open() {
+        if self.frame.lock().is_ok_and(|mut frame| frame.request()) {
+            self.start(resume_and_activate);
+        }
+    }
+
+    fn start(&self, activate: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        let Ok(mut worker) = self.worker.lock() else { return };
+        if worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
             return;
         }
+        let handoff = self.handoff.clone();
         let snap = self.snap.clone();
-        if let Err(error) = std::thread::Builder::new().name("background-activation".into())
-            .spawn(move || report_background_activation(&snap))
-        {
-            tracing::warn!(%error, "无法向统一后台提交前台激活");
+        let spawned = std::thread::Builder::new().name("background-activation".into())
+            .spawn(move || {
+                let result = activate().inspect_err(|error| {
+                    tracing::warn!(reason = %jchtools_foundation::logging::safe_error(error), "正常前台激活未完成");
+                });
+                if let Ok(mut handoff) = handoff.lock() {
+                    *handoff = Some(result.clone());
+                }
+                let _ = snap.send(super::SnapCommand::Observe(result));
+            });
+        match spawned {
+            Ok(thread) => *worker = Some(thread),
+            Err(error) => {
+                tracing::warn!(%error, "无法向统一后台提交前台激活");
+                if let Ok(mut handoff) = self.handoff.lock() {
+                    *handoff = Some(Err(error.to_string()));
+                }
+            }
         }
+    }
+
+    fn finish(&self) {
+        let worker = self.worker.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+
+    fn wait_for_migration(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(String),
+    ) -> Result<(), String> {
+        use jchtools_foundation::{app_exit::ControlEndpoint, background_runtime};
+        use std::sync::atomic::Ordering;
+        let mut last_progress = None;
+        while !cancel.load(Ordering::Acquire) {
+            let activated = self.handoff.lock().map_err(|_| "后台交接状态不可读")?.clone();
+            if let Some(result) = activated {
+                result?;
+                let reply = ControlEndpoint::Background.request_with_timeout(
+                    background_runtime::RUNTIME_MIGRATION_REQUEST, Duration::from_secs(3),
+                )?;
+                let status: background_runtime::RuntimeMigration =
+                    serde_json::from_str(&reply).map_err(|_| "后台迁移状态不可读")?;
+                if let Some(message) = status.progress.filter(|message| last_progress.as_ref() != Some(message)) {
+                    progress(message.clone());
+                    last_progress = Some(message);
+                }
+                if status.finished {
+                    return status.error.map_or(Ok(()), Err);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err("窗口已停止读取迁移状态".into())
     }
 }
 
 #[cfg(windows)]
-fn report_background_activation(snap: &mpsc::Sender<super::SnapCommand>) {
-    let result = super::activate_background().inspect_err(|error| {
-        tracing::warn!(reason = %jchtools_foundation::logging::safe_error(error), "正常前台激活未完成");
-    });
-    let _ = snap.send(super::SnapCommand::Observe(result));
+fn resume_and_activate() -> Result<(), String> {
+    jchtools_xberg::xberg_runtime::resume_background()?;
+    super::activate_background()
 }
 
 #[cfg(test)]
@@ -1103,24 +1229,30 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn forwarded_normal_open_waits_for_the_first_frame_even_on_an_about_start() {
-        let (snap, _receiver) = mpsc::channel();
-        let background = ForegroundBackground {
-            frame: Arc::new(std::sync::atomic::AtomicU8::new(ForegroundBackground::FIRST_FRAME_PENDING)),
-            snap,
-        };
-        assert!(!background.ready_for_normal_open());
-        assert!(!background.ready_for_normal_open());
-        assert!(background.first_frame(false));
-        assert!(!background.ready_for_normal_open());
-        assert!(background.finish_migration());
-        assert!(background.ready_for_normal_open());
+        let mut ordinary = FrameActivation::Pending;
+        assert!(!ordinary.request());
+        assert!(!ordinary.request());
+        assert!(ordinary.show(false));
+        assert!(ordinary.request());
 
-        let about = ForegroundBackground {
-            frame: Arc::new(std::sync::atomic::AtomicU8::new(ForegroundBackground::FIRST_FRAME_PENDING)),
-            snap: background.snap,
-        };
-        assert!(!about.first_frame(false));
-        assert!(!about.finish_migration());
+        let mut notification = FrameActivation::Pending;
+        assert!(!notification.show(false));
+        assert!(notification.request());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_handoff_finishes_before_process_can_exit_after_closing_the_window() {
+        let (snap, observed) = mpsc::channel();
+        let background = ForegroundBackground::new(snap);
+        let (handoff, attempted) = mpsc::channel();
+        background.start(move || {
+            handoff.send(()).unwrap();
+            Ok(())
+        });
+        background.finish();
+        attempted.try_recv().unwrap();
+        assert!(matches!(observed.try_recv(), Ok(super::super::SnapCommand::Observe(Ok(())))));
     }
 
     #[test]
@@ -1187,7 +1319,7 @@ mod tests {
             |_, _| panic!("打开页面不应弹出系统目录选择器"),
         );
         let args = || [std::ffi::OsString::from("--snap-ocr-settings")].into_iter();
-        show_startup_page(&ui, &state, None, std::iter::empty());
+        show_startup_page(&ui, None, std::iter::empty());
         assert_eq!(ui.get_active_page(), PageKey::Extract);
         assert!(ui.get_status().contains("需要解压的目录"));
         ui.invoke_search_tools("不存在的工具关键字".into());
@@ -1197,7 +1329,7 @@ mod tests {
         ui.set_error_text("旧工具的错误".into());
 
         assert_eq!(
-            show_startup_page(&ui, &state, Some("3.4"), args()),
+            show_startup_page(&ui, Some("3.4"), args()),
             Entry::About
         );
         assert_eq!(ui.get_active_page(), PageKey::About, "已验证的更新通知优先于工具参数");
@@ -1209,13 +1341,13 @@ mod tests {
             .any(|row| row.page == PageKey::SnapOcr));
         assert_eq!(ui.get_theme(), 2);
 
-        assert_eq!(show_startup_page(&ui, &state, None, args()), Entry::Snap);
+        assert_eq!(show_startup_page(&ui, None, args()), Entry::Snap);
         assert_eq!(ui.get_active_page(), PageKey::SnapOcr);
         assert!(ui.get_status().contains("配置热键"));
         assert!(!ui.get_snap_initializing() && state.borrow().snap_commands.is_none());
         assert!(state.borrow().asset_checks.restoring());
 
-        show_startup_page(&ui, &state, None, ["--settings".into()].into_iter());
+        show_startup_page(&ui, None, ["--settings".into()].into_iter());
         assert_eq!(ui.get_active_page(), PageKey::Settings);
         assert!(
             !ui.get_settings_loaded(),
@@ -1633,7 +1765,7 @@ mod tests {
             || -> Result<(), &str> { panic!("无需显示主窗口") },
             || panic!("无需聚焦主窗口"),
             |version| *installed.borrow_mut() = Some(version),
-        );
+        ).unwrap();
         assert_eq!(installed.into_inner().as_deref(), Some("3.4"));
         assert_eq!(ui.get_active_page(), PageKey::Extract);
         apply_activation(
@@ -1644,7 +1776,7 @@ mod tests {
             || -> Result<(), &str> { panic!("退出中不能恢复窗口") },
             || panic!("退出中不能聚焦窗口"),
             |_| panic!("退出中不能安装"),
-        );
+        ).unwrap_err();
         ui.set_active_page(PageKey::About);
         apply_activation(
             Activation {
@@ -1659,6 +1791,19 @@ mod tests {
                 assert_eq!(ui.get_active_page(), PageKey::About);
             },
             |_| panic!("普通唤起不能安装"),
+        ).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn closed_or_failed_window_cannot_acknowledge_an_open() {
+        let open = || Activation { entry: Entry::Extract, update: None };
+        assert!(apply_activation(open(), true, |_| panic!("已关窗"), || panic!("已关窗"),
+            || Ok::<_, &str>(()), || panic!("已关窗"), |_| panic!("非更新")).is_err());
+        assert_eq!(
+            apply_activation(open(), false, |_| panic!("保持页面"), || false,
+                || Err("桌面拒绝显示"), || panic!("未显示不能聚焦"), |_| panic!("非更新")),
+            Err("桌面拒绝显示".into())
         );
     }
 
@@ -1683,8 +1828,7 @@ mod tests {
                     },
                     || actions.borrow_mut().push("focus"),
                     |_| panic!("打开主界面不得安装"),
-                );
-                true
+                )
             },
         );
         assert_eq!(response, Ok(String::new()));
@@ -1714,8 +1858,8 @@ mod tests {
             "update:notice",
             || false,
             || Ok(false),
-            |_| Some("3.4".into()),
-            |_| false,
+            |_| Ok(Some("3.4".into())),
+            |_| Err("工具箱主窗口已经关闭".into()),
         );
         assert_eq!(result.unwrap_err(), "工具箱主窗口已经关闭");
 
@@ -1747,8 +1891,7 @@ mod tests {
                     || -> Result<(), &str> { panic!("窗口已经可见") },
                     || {},
                     |_| panic!("打开截图页不能安装更新"),
-                );
-                true
+                )
             },
         );
         assert_eq!(result, Ok(String::new()));
@@ -1919,7 +2062,7 @@ mod tests {
         let update = parse_activation(
             "update:welcome",
             || Ok(false),
-            |uri| (uri == "welcome").then(|| "2.0".into()),
+            |uri| Ok((uri == "welcome").then(|| "2.0".into())),
         )
         .unwrap();
         assert_eq!(update.entry, Entry::About);
@@ -1935,7 +2078,7 @@ mod tests {
                     || Ok(exiting),
                     |_| {
                         assert!(!exiting);
-                        None
+                        Ok(None)
                     }
                 )
                 .err()

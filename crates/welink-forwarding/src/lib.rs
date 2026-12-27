@@ -126,7 +126,7 @@ pub fn save_key(key: &str) -> Result<(), String> {
     with_key_lease(
         service::Lease::try_acquire,
         "请先停止 WeLink 黄区转发，再保存密钥",
-        || credentials::save(key),
+        |lease| credentials::save(key, lease),
     )
 }
 
@@ -143,10 +143,10 @@ pub fn clear_key() -> Result<(), String> {
 fn with_key_lease(
     acquire: impl FnOnce() -> Result<Option<service::Lease>, String>,
     occupied: &str,
-    update: impl FnOnce() -> Result<(), String>,
+    update: impl FnOnce(&service::Lease) -> Result<(), String>,
 ) -> Result<(), String> {
-    let _lease = acquire()?.ok_or(occupied)?;
-    update()
+    let lease = acquire()?.ok_or(occupied)?;
+    update(&lease)
 }
 
 #[cfg(all(test, windows))]

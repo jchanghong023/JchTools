@@ -105,6 +105,40 @@ fn replace_same_and_modified_payload_in_registered_numbered_directory_only() {
 }
 
 #[test]
+fn old_audio_and_its_runtime_survive_a_receipt_change() {
+    let fixture = Fixture::new();
+    let receipt = "xberg/jchtools-xberg-release.json";
+    let engine = "xberg/xberg.exe";
+    let audio = "xberg/ffmpeg/avutil-61.dll";
+    fs::create_dir_all(fixture.root.join("xberg/ffmpeg")).unwrap();
+    fs::create_dir(fixture.stage.join("xberg")).unwrap();
+    for (path, old, new) in [(receipt, b"release 1", b"release 2"), (engine, b"runtime 1", b"runtime 2")] {
+        fs::write(fixture.root.join(path), old).unwrap();
+        fs::write(fixture.stage.join(path), new).unwrap();
+    }
+    fs::write(fixture.root.join(audio), b"old compatible audio").unwrap();
+    fs::write(fixture.home.path().join("active.files"), format!("{MANIFEST}{receipt}\n{engine}\n")).unwrap();
+    assert_eq!(fixture.deploy(&fixture.root, "replace"), 0);
+    fixture.assert_activated(&fixture.stage);
+    assert_eq!(fs::read(fixture.root.join(receipt)).unwrap(), b"release 1");
+    assert_eq!(fs::read(fixture.root.join(engine)).unwrap(), b"runtime 1");
+    assert_eq!(fs::read(fixture.root.join(audio)).unwrap(), b"old compatible audio");
+    assert_eq!(fs::read(fixture.stage.join(receipt)).unwrap(), b"release 2");
+    assert_eq!(fs::read(fixture.stage.join(engine)).unwrap(), b"runtime 2");
+}
+
+#[test]
+fn private_worker_inside_authorized_install_root_can_receive_the_result() {
+    let mut fixture = Fixture::new();
+    let private = fixture.root.join("JchTools-private-worker");
+    fs::create_dir(&private).unwrap();
+    fs::write(private.join("active.files"), MANIFEST).unwrap();
+    fixture.output = private.join("active");
+    assert_eq!(fixture.deploy(&fixture.root, "fresh"), 0);
+    fixture.assert_activated(&fixture.root);
+}
+
+#[test]
 fn locked_later_file_restores_changes_and_activates_the_intact_stage() {
     let fixture = Fixture::new();
     let first = fixture.root.join("JchTools.Background.exe");
@@ -130,7 +164,7 @@ fn blocked_rollback_retains_backup_and_subsequent_install_avoids_mixed_tree() {
     fs::write(&old, b"old background").unwrap();
     let pending = fixture.root.join("JchTools-deployment-18000");
     let plan = prepare(&fixture.stage, &fs::canonicalize(&fixture.root).unwrap(), &fixture.output).unwrap();
-    let mut swap = Swap::begin(pending.clone()).unwrap();
+    let mut swap = Swap::begin(pending.clone(), ".").unwrap();
     swap.apply(&plan, &fixture.root, Mode::Replace).unwrap();
     let lock = OpenOptions::new().read(true).share_mode(1).open(&old).unwrap();
     swap.finish(false);
@@ -253,7 +287,7 @@ fn committed_cleanup_retains_unindexed_content_for_a_later_attempt() {
 fn commit_keeps_cleanup_marker_when_backup_cannot_be_removed() {
     let fixture = Fixture::new();
     let journal = fixture.root.join("JchTools-deployment-18002");
-    let mut swap = Swap::begin(journal.clone()).unwrap();
+    let mut swap = Swap::begin(journal.clone(), ".").unwrap();
     let saved = journal.join("0");
     fs::write(&saved, b"old").unwrap();
     let hold = OpenOptions::new()
@@ -280,7 +314,7 @@ fn commit_keeps_cleanup_marker_when_backup_cannot_be_removed() {
 fn rollback_failure_keeps_pending_journal() {
     let fixture = Fixture::new();
     let journal = fixture.root.join("JchTools-deployment-18003");
-    let mut swap = Swap::begin(journal.clone()).unwrap();
+    let mut swap = Swap::begin(journal.clone(), ".").unwrap();
     let saved = journal.join("0");
     fs::write(&saved, b"old").unwrap();
     let hold = OpenOptions::new()

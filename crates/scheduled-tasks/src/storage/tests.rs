@@ -171,8 +171,8 @@ fn running_task_cannot_be_deleted_or_restarted_until_execution_finishes() {
     task.enabled = false;
     let id = crate::save(&task).unwrap();
     assert_eq!(
-        crate::stop_run(id).unwrap_err(),
-        "任务不存在或当前没有正在执行的任务"
+        crate::stop_run(id, 1).unwrap_err(),
+        "原执行已结束，请刷新后查看当前状态"
     );
     crate::run_now(id).unwrap();
     assert_eq!(crate::run_now(id).unwrap_err(), "任务正在运行或等待执行");
@@ -193,7 +193,7 @@ fn running_task_cannot_be_deleted_or_restarted_until_execution_finishes() {
         "拒绝删除不能暗中请求取消"
     );
 
-    crate::stop_run(id).unwrap();
+    crate::stop_run(id, start.run_id).unwrap();
     assert!(stop_requested(id, start.run_id).unwrap());
     assert_eq!(
         crate::delete(id).unwrap_err(),
@@ -209,8 +209,63 @@ fn running_task_cannot_be_deleted_or_restarted_until_execution_finishes() {
         None,
     )
     .unwrap();
+    crate::run_now(id).unwrap();
+    let next = poll().unwrap().pop().unwrap();
+    assert!(crate::stop_run(id, start.run_id).is_err());
+    assert!(!stop_requested(id, next.run_id).unwrap());
+    crate::stop_run(id, next.run_id).unwrap();
+    assert!(stop_requested(id, next.run_id).unwrap());
+    finish(id, next.run_id, next.started, next.started, "已停止", None).unwrap();
     crate::delete(id).unwrap();
     assert!(crate::list().unwrap().tasks.is_empty());
+}
+
+#[test]
+fn stale_editor_preserves_live_enable_state_but_explicit_toggle_applies() {
+    let root = TestStateRoot::new();
+    let mut task = task_at(root.path(), "配置编辑");
+    task.id = save(&task).unwrap();
+    set_enabled(task.id, false).unwrap();
+    task.command = "echo new".into();
+    save_edit(&task, false).unwrap();
+    let saved = crate::list().unwrap().tasks.pop().unwrap();
+    assert!(!saved.task.enabled);
+    assert_eq!(saved.task.command, "echo new");
+    assert!(saved.next_run.is_none());
+    save_edit(&task, true).unwrap();
+    let saved = crate::list().unwrap().tasks.pop().unwrap();
+    assert!(saved.task.enabled);
+    assert!(saved.next_run.is_some());
+}
+
+#[test]
+fn finishing_after_busy_tick_skips_it_without_a_poll_during_execution() {
+    let root = TestStateRoot::new();
+    let id = save(&task_at(root.path(), "忙时跳过")).unwrap();
+    request_run(id).unwrap();
+    let start = poll().unwrap().pop().unwrap();
+    let due = start.started - 1;
+    let db = open().unwrap();
+    db.execute("UPDATE tasks SET next_run=?1 WHERE id=?2", params![due, id])
+        .unwrap();
+    finish(id, start.run_id, start.started, start.started + 1, "成功", Some(0)).unwrap();
+    assert!(poll().unwrap().is_empty());
+    let task = crate::list().unwrap().tasks.pop().unwrap();
+    assert_eq!(task.next_run, Some(due + 300_000));
+    assert_eq!(crate::history(id).unwrap().len(), 1);
+}
+
+#[test]
+fn claiming_an_empty_directory_records_the_effective_snapshot() {
+    let root = TestStateRoot::new();
+    let mut task = task_at(root.path(), "实际目录");
+    task.working_directory.clear();
+    task.id = save(&task).unwrap();
+    request_run(task.id).unwrap();
+    let run = poll_in(|| Ok(root.path().to_path_buf())).unwrap().pop().unwrap();
+    assert_eq!(run.inherited_directory.as_deref(), Some(root.path()));
+    assert_eq!(crate::read_log(run.run_id).unwrap().record.working_directory, root.path().to_string_lossy());
+    assert!(crate::list().unwrap().tasks[0].task.working_directory.is_empty());
 }
 
 #[test]
@@ -238,10 +293,20 @@ fn history_finish_and_read_log_roundtrip() {
     assert_eq!(log.stdout, "hello out");
     assert_eq!(log.stderr, "hello err");
     assert!(!log.record.truncated);
+    let failure = writer.replace(|file| {
+        file.write_all(&LOG_FORMAT.to_le_bytes())?;
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+    });
+    assert!(failure.is_err());
+    let previous = crate::read_log(start.run_id).unwrap();
+    assert_eq!(previous.stdout, "hello out");
+    assert_eq!(previous.stderr, "hello err");
+    assert!(!previous.record.truncated);
     writer.write(b"x", b"y", true).unwrap();
     writer.write(b"x", b"y", true).unwrap();
     let log = Observer::open().unwrap().read_log(start.run_id).unwrap();
-    assert!(log.record.truncated, "截断标记必须落库");
+    assert_eq!((log.stdout.as_str(), log.stderr.as_str()), ("x", "y"));
+    assert!(log.record.truncated, "截断标记与正文同时发布");
     drop(writer);
 
     finish(
@@ -308,6 +373,8 @@ fn decode_log_utf8_lossy() {
     assert_eq!(decode_log(b"hello".to_vec(), false), "hello");
     assert_eq!(decode_log(Vec::new(), false), "");
     assert_eq!(decode_log(vec![0xFF, b'A'], false), "\u{FFFD}A");
+    let text = "前完整中文";
+    assert_eq!(decode_log_tail(text.as_bytes()[1..].to_vec(), true, true), "完整中文");
     #[cfg(windows)]
     assert_eq!(decode_log(b"ascii".to_vec(), true), "ascii");
 }
@@ -337,7 +404,9 @@ fn recover_interrupts_and_advances_without_creating_a_preset() {
     writer
         .write(b"saved stdout", b"saved stderr", false)
         .unwrap();
-    drop(writer);
+    let pending_task = save(&Task { enabled: false, ..task_at(root.path(), "旧手动请求") }).unwrap();
+    request_run(pending_task).unwrap();
+    assert_eq!(crate::list().unwrap().tasks.iter().find(|task| task.task.id == id).unwrap().current_status, "等待恢复");
 
     let trace = crate::trace_fixture::events(|| recover().unwrap());
     let warning = trace
@@ -362,13 +431,16 @@ fn recover_interrupts_and_advances_without_creating_a_preset() {
     assert!(!recovered.running);
     assert!(recovered.next_run.unwrap() > before, "漏跑周期被推进到未来");
 
-    assert_eq!(snapshot.tasks.len(), 1);
+    assert_eq!(snapshot.tasks.len(), 2);
     assert!(
         poll().unwrap().is_empty(),
-        "恢复后不重放旧执行或补跑漏过的周期"
+        "恢复后不重放旧手动请求、旧执行或补跑漏过的周期"
     );
+    assert!(crate::history(pending_task).unwrap().is_empty());
+    request_run(pending_task).unwrap();
+    assert_eq!(poll().unwrap().pop().unwrap().task.id, pending_task, "恢复后接受新的手动请求");
     recover().unwrap();
-    assert_eq!(crate::list().unwrap().tasks.len(), 1);
+    assert_eq!(crate::list().unwrap().tasks.len(), 2);
     let history = crate::history(id).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].id, run_id);
@@ -481,6 +553,14 @@ fn poll_retention_keeps_latest_hundred_runs() {
         warning.get("run_id"),
         Some(first_runs[0].to_string().as_str())
     );
+    // 模拟阻塞解除后另一份同编号日志仍待清理，重启不依赖再次淘汰记录。
+    std::fs::remove_dir(&blocked).unwrap();
+    std::fs::write(&blocked, b"stale").unwrap();
+    let unrelated = blocked.with_file_name("personal.log");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    recover().unwrap();
+    assert!(!blocked.exists());
+    assert!(unrelated.is_file());
 }
 
 #[test]
@@ -514,12 +594,14 @@ fn finish_only_clears_matching_run() {
     let run_id = starts[0].run_id;
     finish(id, run_id + 999, starts[0].started, now(), "成功", Some(0)).unwrap();
     assert!(
-        Observer::open().unwrap().list().unwrap().tasks[0].running,
-        "错误 run_id 不清理运行登记"
+        !stop_requested(id, run_id).unwrap(),
+        "错误 run_id 不清理原运行登记，也不会让原运行停止"
     );
+    let observer = Observer::open().unwrap();
+    assert_eq!(observer.list().unwrap().tasks[0].current_status, "等待恢复");
     finish(id, run_id, starts[0].started, now(), "失败", None).unwrap();
-    let snapshot = Observer::open().unwrap().list().unwrap();
-    assert!(!snapshot.tasks[0].running);
+    let snapshot = observer.list().unwrap();
+    assert_eq!(snapshot.tasks[0].current_status, "空闲");
     assert_eq!(snapshot.tasks[0].last_result, "失败");
 }
 

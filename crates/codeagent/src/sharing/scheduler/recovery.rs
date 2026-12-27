@@ -1,20 +1,16 @@
 //! 中心用现有节点分派通道复验，不占用客户的分配次数。
 use super::*;
+use crate::service_exit::{Intake, Task};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-
-impl Cooldown {
-    pub(super) fn temporary(&self) -> bool {
-        !matches!(self.fault, Fault::Quota(_))
-    }
-}
 
 impl Pool {
     pub(in crate::sharing) fn recover_due(
         self: &Arc<Self>,
         stop: &Arc<AtomicBool>,
+        intake: &Intake,
     ) -> Vec<JoinHandle<()>> {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || intake.paused() {
             return Vec::new();
         }
         let now = self.clock.now();
@@ -30,16 +26,16 @@ impl Pool {
         let mut due = Vec::new();
         let mut accelerated = false;
         for (&id, node) in &mut state.nodes {
-            if node.cooldown.is_none() || node.eligible.is_empty() || !node.ready(now) {
+            if node.eligible.is_empty() || !node.ready(now) || node.health.protected(now) {
                 continue;
             }
-            let Some(c) = node.cooldown.as_mut().filter(|c| c.temporary()) else {
+            let Some(c) = node.health.recovery.as_mut() else {
                 continue;
             };
             if accelerate && !matches!(c.fault, Fault::Rate(_)) {
                 accelerated = true;
                 c.until = c.until.min(now + Duration::from_secs(1));
-                tracing::info!(event = "codeagent_recovery_accelerated", node = %id, round = node.round,
+                tracing::info!(event = "codeagent_recovery_accelerated", node = %id, round = node.health.round,
                     wait_ms = %c.until.saturating_duration_since(now).as_millis(), "全池不可用，加速恢复");
             }
             if c.until <= now {
@@ -48,19 +44,27 @@ impl Pool {
                     .get_key_value(&c.model)
                     .or_else(|| node.eligible.iter().next());
                 if let (Some((model, &grant)), Some(conn)) = (model, node.connection.as_ref()) {
-                    due.push((id, conn.generation, node.round, model.clone(), grant));
+                    due.push((id, conn.generation, node.health.round, model.clone(), grant));
                 }
             }
         }
         state.accelerated |= accelerated;
         drop(state);
-        due.into_iter().filter_map(|(id, generation, round, model, grant)| {
-            let pool = Arc::clone(self);
-            let stop = Arc::clone(stop);
-            thread::Builder::new().name("sharing-recovery".into()).spawn(move || {
-                pool.recover(id, generation, round, &model, grant, &stop);
-            }).map_err(|error| tracing::error!(event = "codeagent_recovery_spawn_failed", node = %id, %error, "恢复线程启动失败")).ok()
-        }).collect()
+        due.into_iter()
+            .filter_map(|(id, generation, round, model, grant)| {
+                let work = intake.start(Task::Center)?;
+                let pool = Arc::clone(self);
+                let stop = Arc::clone(stop);
+                thread::Builder::new()
+                    .name("sharing-recovery".into())
+                    .spawn(move || {
+                        let _work = work;
+                        pool.recover(id, generation, round, &model, grant, &stop);
+                    })
+                    .map_err(|error| tracing::error!(event = "codeagent_recovery_spawn_failed", node = %id, %error, "恢复线程启动失败"))
+                    .ok()
+            })
+            .collect()
     }
 
     fn recover(
@@ -79,12 +83,10 @@ impl Pool {
         };
         if stop.load(Ordering::Acquire)
             || !node.ready(now)
-            || node.round != round
+            || node.health.round != round
             || node.grant(model) != Some(grant)
-            || !node
-                .cooldown
-                .as_ref()
-                .is_some_and(|c| c.temporary() && c.until <= now)
+            || node.health.protected(now)
+            || node.health.recovery.as_ref().is_none_or(|c| c.until > now)
         {
             return;
         }
@@ -136,20 +138,19 @@ impl Pool {
             true
         };
         let mut output = Output::new(&body, &mut collect);
-        let mut result = self.attempt(&slot, &input, false, &mut output);
-        if result == Err(Fault::Auth) && !output.committed {
-            result = self.attempt(&slot, &input, true, &mut output);
-        }
-        if result.is_ok() && !text {
-            result = Err(Fault::Broken);
-        }
+        let result = match self.attempt_with_refresh(&slot, &input, &mut output) {
+            Ok(()) if text => Ok(()),
+            Ok(()) => Err(Fault::Broken),
+            Err(AttemptFault::Node(fault)) => Err(fault),
+            Err(AttemptFault::Accounting) => return,
+        };
         let end = self.clock.now();
         let mut state = self.lock();
         let Some(node) = slot.member(&mut state) else {
             tracing::info!(event = "codeagent_recovery_disconnected", node = %id, model, round, %request, "试探连接已断开或替换");
             return;
         };
-        if node.round != round
+        if node.health.round != round
             || !node.online(end)
             || node.grant(model) != Some(grant)
             || stop.load(Ordering::Acquire)
@@ -160,11 +161,14 @@ impl Pool {
         tracing::info!(event = "codeagent_recovery_completed", node = %id, model, round, %request, ?result,
             elapsed_ms = %end.saturating_duration_since(now).as_millis(), "恢复试探结束");
         match result {
-            Ok(()) => {
-                node.cooldown = None;
-                node.reason = None;
-                state.accelerated = false;
+            Ok(()) if !node.health.protected(end) => {
+                node.health.recovery = None;
+                node.health.clear_expired_protection(end);
+                node.health.reason = None;
             }
+            Ok(()) => (),
+            Err(Fault::Limited) => node.limit(),
+            Err(Fault::Quota(wait)) => node.quota(wait, end, model),
             Err(Fault::Deadline) => node.fail(Fault::Timeout, end, model),
             Err(fault) => node.cool(fault, end, model),
         }

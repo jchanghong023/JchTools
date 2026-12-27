@@ -1,18 +1,21 @@
-use super::dedup::{action, try_detect_extension};
+use super::dedup::action;
 use super::resolve::{
     parent_of, path_is_at_or_below, resolve_all, same_folded, sorted_prefix_hit, source_levels,
-    Item, NameParts,
+    protect_derived_stem, Item, NameParts,
 };
+use super::task_git_roots;
 use anyhow::Result;
 use jchtools_file_core::{
     config::DeleteMode,
-    db::FILE_COLUMNS,
+    control::{Control, TaskCancelled},
+    db::{Database, FILE_COLUMNS},
     fsutil::{self, fold_rel as fold},
-    model::{Action, ActionKind},
+    model::{Action, ActionKind, FileRecord},
     rules,
     task::{is_fixed_container_name, Job, GIT_COLLECTION_DIR},
 };
-use std::path::Path;
+use rusqlite::params;
+use std::{collections::HashMap, path::Path};
 
 /// C-14：Git 项目整体移入所选根下的「Git项目集合」。
 /// 返回已计划移动的项目根列表（供文件归类阶段忽略其内部占用）。
@@ -71,22 +74,14 @@ pub(super) fn git_collection(job: &mut Job) -> Result<Vec<String>> {
         // 没有待移入项目：不创建集合目录，全部项目保持 staying。
         return Ok(Vec::new());
     }
-    resolve_all(&mut items, job, &[], None);
+    resolve_all(&mut items, job, &[], None)?;
     let mut moved: Vec<String> = Vec::new();
     for item in &items {
+        let target = format!("{GIT_COLLECTION_DIR}/{}", item.candidate);
         if let Some(reason) = &item.failed {
-            job.log(
-                "Git归类",
-                &item.rel,
-                "",
-                "失败",
-                &format!("{reason}；原项目保留在原位置"),
-                0,
-            )?;
-            job.summary.errors += 1;
+            record_blocked_move(job, "Git归类", &item.rel, &target, reason, None)?;
             continue;
         }
-        let target = format!("{GIT_COLLECTION_DIR}/{}", item.candidate);
         if let Err(error) = fsutil::safe_relative(&target) {
             job.log(
                 "Git归类",
@@ -169,28 +164,15 @@ pub(super) fn classify_files(job: &mut Job, moved_roots: &[String]) -> Result<()
                 continue;
             };
             let (mut stem, mut extension) = rules::derive_stem_ext(current_name, &job.config);
-            // C-08 内容签名修正（默认关）：只在分析阶段判定最终扩展名（C-01）。
             if job.config.fix_extension {
-                if let Ok(source) = fsutil::safe_join(&job.root, &file.rel) {
-                    if let Some(detected) = try_detect_extension(&source, &job.context.control)? {
-                        let old = extension.trim_start_matches('.').to_lowercase();
-                        if rules::extension_needs_fix(&old, detected) {
-                            extension = format!(".{detected}");
-                            job.log(
-                                "类型检测",
-                                &file.rel,
-                                "",
-                                "发现",
-                                &format!("扩展名 {old}，内容识别为 {detected}，将按识别结果修正"),
-                                file.snapshot.size,
-                            )?;
-                        }
-                    }
+                if let Some(detected) = corrected_extension(job, &file, current_name, &extension)? {
+                    extension = format!(".{detected}");
                 }
             }
             // 仅真正改变的完整名授权合法化；单纯归类不剥除既有主体的合法尾点。
             if format!("{stem}{extension}") != current_name {
                 stem = rules::stabilize_derived_stem(&stem, &job.config);
+                protect_derived_stem(&mut stem, &extension, &job.config);
             }
             let derived_name = format!("{stem}{extension}");
             if let Err(error) = fsutil::validate_component(&derived_name) {
@@ -230,27 +212,20 @@ pub(super) fn classify_files(job: &mut Job, moved_roots: &[String]) -> Result<()
             ));
         }
     }
-    resolve_all(&mut items, job, moved_roots, Some(&job.config));
+    resolve_all(&mut items, job, moved_roots, Some(&job.config))?;
     for item in &items {
+        let target = format!("{}/{}", item.target_dir, item.candidate);
         if let Some(reason) = &item.failed {
-            job.log(
-                "归类",
-                &item.rel,
-                "",
-                "失败",
-                &format!("{reason}；已保留源项"),
-                0,
-            )?;
-            job.summary.errors += 1;
+            let file = job.db.file(item.id)?;
+            record_blocked_move(job, "归类", &item.rel, &target, reason, Some(&file))?;
             continue;
         }
-        // C-17/C-21：已就位或候选回落到原目录时，仍须物化与当前名不同的派生名。
-        if (item.settled || same_folded(&item.target_dir, item.source_parent()))
-            && same_folded(&item.candidate, &item.current_name)
+        // 占用用折叠名，是否需要改名则按实际落盘拼写判断。
+        if same_folded(&item.target_dir, item.source_parent())
+            && item.candidate == item.current_name
         {
             continue;
         }
-        let target = format!("{}/{}", item.target_dir, item.candidate);
         if let Err(error) = fsutil::safe_relative(&target) {
             job.log(
                 "归类",
@@ -277,18 +252,90 @@ pub(super) fn classify_files(job: &mut Job, moved_roots: &[String]) -> Result<()
     Ok(())
 }
 
+fn record_blocked_move(
+    job: &mut Job,
+    phase: &str,
+    source: &str,
+    target: &str,
+    reason: &str,
+    file: Option<&FileRecord>,
+) -> Result<()> {
+    let reason = format!("{reason}；保留源项");
+    let row = Action {
+        kind: ActionKind::Move,
+        source: source.into(),
+        target: Some(target.into()),
+        reason,
+        expected: file.map(|file| file.snapshot.clone()),
+        mode: DeleteMode::Keep,
+        selected: false,
+        ..Action::default()
+    };
+    let id = job.db.add_action(&row)?;
+    job.db.mark_action(id, "failed")?;
+    job.log(phase, source, target, "失败", &row.reason, 0)?;
+    job.summary.errors += 1;
+    Ok(())
+}
+
+fn corrected_extension(
+    job: &Job,
+    file: &FileRecord,
+    name: &str,
+    extension: &str,
+) -> Result<Option<&'static str>> {
+    let detected = fsutil::safe_join(&job.root, &file.rel)
+        .and_then(|source| rules::detect_extension(&source, &job.context.control));
+    match detected {
+        Ok(Some(detected)) if rules::extension_needs_fix(name, detected) => {
+            job.log(
+                "类型检测", &file.rel, "", "发现",
+                &format!("扩展名 {extension}，内容识别为 {detected}，将按识别结果修正"),
+                file.snapshot.size,
+            )?;
+            Ok(Some(detected))
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.is::<TaskCancelled>() => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                event = "organizer_signature_unavailable",
+                source = %jchtools_foundation::logging::safe_error(&file.rel),
+                error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error),
+                "读取内容签名失败，保留原扩展名"
+            );
+            job.log(
+                "类型检测", &file.rel, "", "跳过",
+                &format!("无法读取内容签名，保留原扩展名：{error:#}"),
+                file.snapshot.size,
+            )?;
+            Ok(None)
+        }
+    }
+}
+
 #[cfg_attr(
     feature = "perf-tracing",
     tracing::instrument(target = "perf", name = "plan_empty_dirs", skip_all)
 )]
-pub(super) fn empty_directories(job: &mut Job, moved_roots: &[String]) -> Result<()> {
+pub(crate) fn empty_directories(db: &Database, control: &Control, recursive: bool) -> Result<(u64, usize)> {
     // C-07/H-05：空目录清理是强制步骤——没有开关，也不受文件删除方式（全局或按类别覆盖）
     // 影响；删除对象只可能是执行期复查后实际为空的目录，不涉及任何文件内容。
     // 递归关闭时子目录内容未知（扫描未下钻），不得据库内条目判定为空目录。
-    if !job.config.recursive {
-        return Ok(());
+    if !recursive {
+        return Ok((0, 0));
     }
-    let mode = DeleteMode::Permanent;
+    const EXPECTED_EMPTY: &str = "当前选择执行后预计为空；收尾只删除实际为空的目录";
+    let empty_kind = serde_json::to_string(&ActionKind::EmptyDirectory)?;
+    let mut previous: HashMap<String, (i64, bool)> = {
+        let mut statement = db.conn.prepare(
+            "SELECT source,id,selected FROM actions WHERE kind=?1",
+        )?;
+        let rows = statement.query_map([&empty_kind], |row| {
+            Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
     // 自底向上推算：只把“计划执行后仍会为空”的目录写进计划。
     // 目录为空 = 其下没有会留在原地的文件，且其子目录也都为空。
     // 「会留在原地」= 磁盘上仍会存在：没有选中的删除/移动。分卷源、失败包等 protected 文件
@@ -299,12 +346,13 @@ pub(super) fn empty_directories(job: &mut Job, moved_roots: &[String]) -> Result
     // 查询退化为等值查找；配合自底向上的处理顺序，深层留驻文件会通过“子目录不在
     // empty_will”逐层向上传播，结果与按全部后代判断完全一致。
     let mut cursor = 0i64;
-    prepare_empty_tables(job)?;
-    let move_targets = prefetch_move_targets(job)?;
-    let staying_git_roots = prefetch_staying_git_roots(job, moved_roots)?;
+    prepare_empty_tables(db)?;
+    let move_targets = prefetch_move_targets(db)?;
+    let staying_git_roots = prefetch_staying_git_roots(db)?;
+    let mut count = 0;
     loop {
         let batch = {
-            let mut statement = job.db.conn.prepare_cached(
+            let mut statement = db.conn.prepare_cached(
                 "SELECT seq,rel FROM empty_order WHERE seq>?1 ORDER BY seq LIMIT 256",
             )?;
             let rows = statement.query_map([cursor], |r| {
@@ -317,12 +365,12 @@ pub(super) fn empty_directories(job: &mut Job, moved_roots: &[String]) -> Result
         }
         for (seq, rel) in batch {
             cursor = seq;
-            job.context.control.checkpoint()?;
+            control.checkpoint()?;
             // H-06：本目录或其子树内仍有保持原位的 Git 项目时不按空目录处理。
             let rel_folded = fold(&rel);
             let holds_git = staying_git_roots
                 .iter()
-                .any(|root| path_is_at_or_below(root, &rel_folded));
+                .any(|root| path_is_at_or_below(root, &rel_folded) || path_is_at_or_below(&rel_folded, root));
             if holds_git {
                 continue;
             }
@@ -330,20 +378,16 @@ pub(super) fn empty_directories(job: &mut Job, moved_roots: &[String]) -> Result
             // 自身或任一子目录里存在「盘上可见但未入盘点」的内容（扫描期被过滤/读取
             // 失败，记录于 scan_taint）时，本目录不得按空目录处理，且继续向祖先传播。
             let tainted: bool = {
-                let mut self_stmt = job
-                    .db
-                    .conn
+                let mut self_stmt = db.conn
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM scan_taint WHERE rel=?1)")?;
                 let direct: bool = self_stmt.query_row([&rel], |r| r.get(0))?;
-                let mut child_stmt = job.db.conn.prepare_cached(
+                let mut child_stmt = db.conn.prepare_cached(
                     "SELECT EXISTS(SELECT 1 FROM dir_children AS c JOIN tainted_will AS t ON t.rel=c.rel WHERE c.parent=?1)")?;
                 let via_child: bool = child_stmt.query_row([&rel], |r| r.get(0))?;
                 direct || via_child
             };
             if tainted {
-                let mut insert = job
-                    .db
-                    .conn
+                let mut insert = db.conn
                     .prepare_cached("INSERT OR IGNORE INTO tainted_will(rel) VALUES(?1)")?;
                 insert.execute([&rel])?;
                 continue;
@@ -355,9 +399,7 @@ pub(super) fn empty_directories(job: &mut Job, moved_roots: &[String]) -> Result
             // 执行后会留在该目录（含其子树）里的文件：深层留驻文件会让对应子目录进不了
             // empty_will，在这里只需检查直接子文件即可得到相同结论。
             let has_file: bool = {
-                let mut statement = job
-                    .db
-                    .conn
+                let mut statement = db.conn
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM stay_parents WHERE parent=?1)")?;
                 statement.query_row([&rel], |r| r.get(0))?
             };
@@ -365,49 +407,61 @@ pub(super) fn empty_directories(job: &mut Job, moved_roots: &[String]) -> Result
                 continue;
             }
             // 子目录是否都已判定会为空
-            let child_total: i64 = job.db.conn.query_row(
+            let child_total: i64 = db.conn.query_row(
                 "SELECT COUNT(1) FROM dir_children WHERE parent=?1",
                 [&rel],
                 |r| r.get(0),
             )?;
-            let child_empty: i64 = job.db.conn.query_row(
+            let child_empty: i64 = db.conn.query_row(
                 "SELECT COUNT(1) FROM dir_children WHERE parent=?1 AND rel IN (SELECT rel FROM empty_will)",[&rel],|r|r.get(0))?;
             if child_total > child_empty {
                 continue;
             }
             {
-                let mut statement = job
-                    .db
-                    .conn
+                let mut statement = db.conn
                     .prepare_cached("INSERT OR IGNORE INTO empty_will(rel) VALUES(?1)")?;
                 statement.execute([&rel])?;
             }
-            job.db.add_action(&Action {
-                id: 0,
-                kind: ActionKind::EmptyDirectory,
-                source: rel,
-                target: None,
-                reason: "计划执行后该目录将为空；执行时再次确认，只有实际为空才删除".into(),
-                expected: None,
-                keeper: None,
-                hash: None,
-                mode,
-                selected: true,
-                state: "pending".into(),
-            })?;
-            job.summary.planned_empty += 1;
+            if let Some((id, selected)) = previous.remove(&rel) {
+                if !selected {
+                    db.conn.execute(
+                        "UPDATE actions SET state='pending', selected=1, body=json_set(body,'$.reason',?1) WHERE id=?2",
+                        params![EXPECTED_EMPTY, id],
+                    )?;
+                }
+            } else {
+                db.add_action(&Action {
+                    kind: ActionKind::EmptyDirectory,
+                    source: rel,
+                    reason: EXPECTED_EMPTY.into(),
+                    mode: DeleteMode::Permanent,
+                    selected: true,
+                    ..Action::default()
+                })?;
+            }
+            count += 1;
         }
     }
-    Ok(())
+    let mut withdrawn = 0;
+    for (id, selected) in previous.into_values() {
+        if selected {
+            db.conn.execute(
+                "UPDATE actions SET state='skipped', selected=0, body=json_set(body,'$.reason',?1) WHERE id=?2",
+                params!["当前选择执行后预计不会为空；收尾只删除实际为空的目录", id],
+            )?;
+            withdrawn += 1;
+        }
+    }
+    Ok((count, withdrawn))
 }
 
 /// 建立空目录判定的临时表（doomed_sources / stay_parents / dir_children /
 /// empty_will / tainted_will / empty_order）。
-fn prepare_empty_tables(job: &Job) -> Result<()> {
+fn prepare_empty_tables(db: &Database) -> Result<()> {
     // kind 在库里是 serde_json 序列化的枚举字符串，只可能是这两个值之一，直接内联安全。
     let move_kind = serde_json::to_string(&ActionKind::Move)?;
     let delete_kind = serde_json::to_string(&ActionKind::Delete)?;
-    job.db.conn.execute_batch(&format!(
+    db.conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS empty_order; DROP TABLE IF EXISTS empty_will;
          DROP TABLE IF EXISTS stay_parents; DROP TABLE IF EXISTS dir_children;
          DROP TABLE IF EXISTS doomed_sources; DROP TABLE IF EXISTS tainted_will;
@@ -423,7 +477,7 @@ fn prepare_empty_tables(job: &Job) -> Result<()> {
          CREATE INDEX dir_children_parent ON dir_children(parent);
          CREATE TEMP TABLE empty_will (rel TEXT PRIMARY KEY);
          CREATE TEMP TABLE tainted_will (rel TEXT PRIMARY KEY);"))?;
-    job.db.conn.execute_batch(
+    db.conn.execute_batch(
         // seq 是本表唯一的游标列，CREATE TABLE AS SELECT 不会继承任何约束或索引；
         // 缺索引时分页会退化成「每次重扫全表 + 临时 B 树排序」（实测 20 万目录 4.9s vs 0.07s）。
         "CREATE TEMP TABLE empty_order AS SELECT ROW_NUMBER() OVER(ORDER BY depth DESC,rel) seq,rel FROM directories;
@@ -440,9 +494,9 @@ fn prepare_empty_tables(job: &Job) -> Result<()> {
 /// 在此预折叠一次；折叠必须在排序之前——排序结果要用于二分定位前缀区间
 ///（sorted_prefix_hit），折叠会改变字符的字典序。折叠后相同的目标去重，
 /// 每个前缀只需检查一次。
-fn prefetch_move_targets(job: &Job) -> Result<Vec<String>> {
+fn prefetch_move_targets(db: &Database) -> Result<Vec<String>> {
     let move_kind = serde_json::to_string(&ActionKind::Move)?;
-    let mut stmt = job.db.conn.prepare(
+    let mut stmt = db.conn.prepare(
         "SELECT target FROM actions WHERE kind=?1 AND selected=1 AND state='pending' AND target IS NOT NULL")?;
     let rows = stmt.query_map([&move_kind], |r| Ok(fold(&r.get::<_, String>(0)?)))?;
     let mut move_targets = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -454,17 +508,24 @@ fn prefetch_move_targets(job: &Job) -> Result<Vec<String>> {
 /// 预取保持原位的 Git 项目根，按原路径排除已移动项后再折叠。
 /// C-14：保持原位的 Git 项目整树仍受 H-06 保护——其祖先目录不得被当成空目录
 ///（顺着删祖先等于间接改动该树）；已计划移入集合的项目不再保护，移走后变空的
-/// 祖先按 C-07 消失。staying = git_roots − moved（Rust 侧计算）。
+/// 祖先按 C-07 消失。分析与重算均以当前有效的移动为准。
 /// 前缀比较按 Unicode 折叠（与 fold 同口径）。
-fn prefetch_staying_git_roots(job: &Job, moved_roots: &[String]) -> Result<Vec<String>> {
-    let mut stmt = job.db.conn.prepare("SELECT rel FROM git_roots")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut roots = Vec::new();
-    for row in rows {
-        let rel = row?;
-        if !moved_roots.contains(&rel) {
-            roots.push(fold(&rel));
+fn prefetch_staying_git_roots(db: &Database) -> Result<Vec<String>> {
+    let roots = task_git_roots(db)?;
+    if roots.is_empty() {
+        return Ok(roots);
+    }
+    let move_kind = serde_json::to_string(&ActionKind::Move)?;
+    let mut stmt = db.conn.prepare(
+        "SELECT EXISTS(SELECT 1 FROM actions
+         WHERE kind=?1 AND source=?2 AND selected=1 AND state='pending')",
+    )?;
+    let mut staying = Vec::new();
+    for root in roots {
+        let moving: bool = stmt.query_row(params![move_kind, root], |row| row.get(0))?;
+        if !moving {
+            staying.push(fold(&root));
         }
     }
-    Ok(roots)
+    Ok(staying)
 }

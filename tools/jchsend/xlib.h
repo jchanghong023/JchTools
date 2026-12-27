@@ -1,8 +1,9 @@
 #ifndef JCHSEND_XLIB_H
 #define JCHSEND_XLIB_H
 
-#if __has_include(<X11/Xlib.h>)
+#if __has_include(<X11/Xlib.h>) && __has_include(<X11/Xutil.h>)
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #else
 /* 无开发头文件时，只声明本程序调用的 libX11.so.6 公共 ABI。 */
 typedef struct _XDisplay Display;
@@ -16,6 +17,17 @@ typedef int Bool, Status;
 #define ClientMessage 33
 #define ExposureMask (1L << 15)
 #define StructureNotifyMask (1L << 17)
+#define PMinSize (1L << 4)
+
+typedef struct {
+    long flags;
+    int x, y, width, height;
+    int min_width, min_height;
+    int max_width, max_height;
+    int width_inc, height_inc;
+    struct { int x, y; } min_aspect, max_aspect;
+    int base_width, base_height, win_gravity;
+} XSizeHints;
 
 typedef struct {
     short x, y;
@@ -71,6 +83,7 @@ int XStoreName(Display *display, Window window, const char *name);
 int XSelectInput(Display *display, Window window, long mask);
 Atom XInternAtom(Display *display, const char *name, Bool only_if_exists);
 Status XSetWMProtocols(Display *display, Window window, Atom *protocols, int count);
+void XSetWMNormalHints(Display *display, Window window, XSizeHints *hints);
 GC XCreateGC(Display *display, Drawable drawable, unsigned long mask, void *values);
 int XSetForeground(Display *display, GC gc, unsigned long pixel);
 Pixmap XCreatePixmap(Display *display, Drawable drawable, unsigned width,

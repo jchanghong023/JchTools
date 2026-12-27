@@ -21,6 +21,7 @@ mod manifest;
 mod readiness;
 
 pub use download::download_asset;
+pub(crate) use download::download_github_release_asset;
 pub use install::initialize;
 pub use readiness::{
     asset_root, pipe_name, readiness, readiness_at, worker_install_path, xberg_inference_ready,

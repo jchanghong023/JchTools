@@ -181,15 +181,32 @@ pub fn request(
     request_with(root, request, timeout, cancel, &transport, &Instant::now)
 }
 
+#[derive(Debug)]
+pub enum CliRequestError {
+    TimedOut(String),
+    Runtime(String),
+}
+
+impl std::fmt::Display for CliRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut(error) | Self::Runtime(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for CliRequestError {}
+
 /// 独立 OCR：原连接结束即撤销该次工作的所有权，代理负责等待引擎终态。
 pub fn request_cli(
     root: &Path,
     request: Value,
     timeout: Duration,
     cancel: &AtomicBool,
-) -> Result<Value, String> {
+) -> Result<Value, CliRequestError> {
     #[cfg(windows)]
     {
+        let started = Instant::now();
         request_with(
             root,
             request,
@@ -198,11 +215,38 @@ pub fn request_cli(
             &platform::request_cli,
             &Instant::now,
         )
+        .map_err(|error| classify_cli_failure(error, started.elapsed() >= timeout, cancel))
     }
     #[cfg(not(windows))]
     {
-        self::request(root, request, timeout, cancel)
+        self::request(root, request, timeout, cancel).map_err(CliRequestError::Runtime)
     }
+}
+
+#[cfg(windows)]
+fn classify_cli_failure(error: String, deadline_reached: bool, cancel: &AtomicBool) -> CliRequestError {
+    if deadline_reached && !cancel.load(Ordering::Acquire) {
+        CliRequestError::TimedOut(error)
+    } else {
+        CliRequestError::Runtime(error)
+    }
+}
+
+/// 显式检查指定能力；使用同一代理、握手和能力判断，不提交推理。
+pub fn check_capabilities(
+    root: &Path,
+    command: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let capabilities = request(root, json!({"command":"capabilities"}), timeout, cancel)
+        .and_then(checked)
+        .map_err(capability_handshake_failure)?;
+    validate_capabilities(&capabilities, command)
+}
+
+fn capability_handshake_failure(error: String) -> String {
+    format!("Xberg 共享接口不可用：能力握手失败（不会启动备用引擎）：{error}")
 }
 
 type RequestTransport<'a> =
@@ -269,9 +313,7 @@ fn request_with(
                 now,
             )
             .and_then(checked)
-            .map_err(|error| {
-                format!("Xberg 共享接口不可用：能力握手失败（不会启动备用引擎）：{error}")
-            })?;
+            .map_err(capability_handshake_failure)?;
             stage = "capabilities_validate";
             validate_capabilities(
                 &capabilities,
@@ -392,6 +434,8 @@ pub(super) fn diagnostic_error_kind(response: &Value) -> &'static str {
         Some("process_exited") => "process_exited",
         Some("response_too_large") => "response_too_large",
         Some("shared_runtime") => "shared_runtime",
+        Some("scene_busy") => "scene_busy",
+        Some("terminal_unknown") => "terminal_unknown",
         Some("unsupported") => "unsupported",
         Some("invalid_request") => "invalid_request",
         _ => "remote_error",

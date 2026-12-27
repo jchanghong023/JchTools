@@ -8,7 +8,9 @@ use std::{
 };
 use windows_sys::Win32::{
     Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-    System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ},
+    System::Registry::{
+        RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    },
 };
 
 const PENDING: &str = ".jchtools-cli-pending";
@@ -16,8 +18,18 @@ const COMMAND: &str = "jchocr.exe";
 
 pub fn repair_cli() {
     let Ok(dir) = super::application_directory() else { return };
-    if !dir.join(PENDING).is_file() { return; }
-    let Some(windows_apps) = super::windows_apps_directory() else { return };
+    match plain_file(&dir.join(PENDING)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(event = "installer_cli_marker_unusable", directory = %dir.display(), %error);
+            return;
+        }
+        Ok(_) => {}
+    }
+    let Some(windows_apps) = super::windows_apps_directory() else {
+        tracing::warn!(event = "installer_cli_windows_apps_unavailable", directory = %dir.display());
+        return;
+    };
     repair_at(&dir, &windows_apps, super::installed_directory, RegSetKeyValueW);
 }
 
@@ -33,7 +45,7 @@ fn repair_at(
     tracing::info!(event = "installer_cli_requested", "核实待更新命令及安装身份");
     let current = || registered().ok().flatten()
         .and_then(|p| p.canonicalize().ok()).is_some_and(|path| path == dir);
-    match apply(dir, windows_apps, current, |digest| register(digest, set)) {
+    match apply(dir, windows_apps, current, read_registered_digest, |digest| register(digest, set)) {
         Ok(()) => tracing::info!(event = "installer_cli_published", "命令和登记已更新"),
         Err(error) => tracing::warn!(event = "installer_cli_pending", %error, "保留待处理记录"),
     }
@@ -52,6 +64,27 @@ fn register(digest: &str, set: SetValue) -> io::Result<()> {
         view = "64", digest, status, "命令登记写入结果");
     if status != 0 { return Err(io::Error::from_raw_os_error(status.cast_signed())); }
     Ok(())
+}
+
+fn read_registered_digest() -> io::Result<Option<String>> {
+    let mut value = [0u16; 65];
+    let mut size = 130;
+    // SAFETY: 键和值名以 NUL 终结，两个输出在调用期间有效，容量保存于 size。
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, windows_sys::w!("Software\\JchTools"), windows_sys::w!("CliSha256"),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, std::ptr::null_mut(), value.as_mut_ptr().cast(), &raw mut size)
+    };
+    tracing::info!(event = "installer_cli_registry_read", key = "HKCU\\Software\\JchTools", value = "CliSha256", status);
+    match status {
+        2 | 3 => Ok(None),
+        0 if size == 130 && value[64] == 0 => {
+            let value = String::from_utf16(&value[..64]).map_err(io::Error::other)?;
+            if !valid_digest(&value) { return Err(invalid()); }
+            Ok(Some(value.to_ascii_lowercase()))
+        }
+        0 => Err(invalid()),
+        status => Err(io::Error::from_raw_os_error(status.cast_signed())),
+    }
 }
 
 fn invalid() -> io::Error { io::Error::other("命令、安装或待处理记录归属已变更") }
@@ -81,15 +114,62 @@ fn actual(path: &Path) -> io::Result<String> {
     }
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+struct Request<'a> {
+    prior: &'a str,
+    expected: &'a str,
+    verify_registration: bool,
+}
+
+impl<'a> Request<'a> {
+    fn new(text: &'a str) -> io::Result<Self> {
+        let (prior, expected) = text.split_once(':').ok_or_else(invalid)?;
+        let registered = prior.strip_prefix("registered-");
+        let prior = registered.unwrap_or(prior);
+        if !valid_digest(expected) || !(valid_digest(prior) || registered.is_none() && prior == "missing") {
+            return Err(invalid());
+        }
+        Ok(Self { prior, expected, verify_registration: registered.is_some() })
+    }
+
+    fn admits(&self, observed: &str, registered: &str) -> bool {
+        (observed == self.prior || observed == self.expected)
+            && (!self.verify_registration || registered == self.prior
+                || observed == self.expected && registered == self.expected)
+    }
+}
+
+fn pending_text(dir: &Path) -> io::Result<String> {
+    let marker = dir.join(PENDING);
+    if plain_file(&marker)?.len() > 140 { return Err(invalid()); }
+    let mut text = String::new();
+    File::open(marker)?.take(141).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// 核实安装器已取得的外部文件摘要是否属于这个目录中的同一条补齐记录。
+pub fn pending_cli_owns(dir: &Path, observed: &str, registered: &str) -> bool {
+    if !valid_digest(observed) { return false; }
+    pending_text(dir).and_then(|text| {
+        let request = Request::new(&text)?;
+        Ok(request.admits(observed, registered) && digest(&dir.join(COMMAND))? == request.expected)
+    }).is_ok_and(|owned| owned)
+}
+
 fn apply(
     dir: &Path, windows_apps: &Path, current: impl Fn() -> bool,
+    read_registered: impl FnOnce() -> io::Result<Option<String>>,
     register: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<()> {
     let marker = dir.join(PENDING);
-    if !current() || plain_file(&marker)?.len() > 129 { return Err(invalid()); }
-    let request = fs::read_to_string(&marker)?;
-    let (previous, expected) = request.split_once(':').ok_or_else(invalid)?;
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
+    if !current() { return Err(invalid()); }
+    let text = pending_text(dir)?;
+    let request = Request::new(&text)?;
+    let Request { prior: previous, expected, .. } = request;
+    let source = dir.join(COMMAND);
     let target = windows_apps.join(COMMAND);
     for ancestor in windows_apps.ancestors() {
         match fs::symlink_metadata(ancestor) {
@@ -99,9 +179,9 @@ fn apply(
         }
     }
     let observed = actual(&target)?;
+    let registered = if request.verify_registration { read_registered()? } else { None };
+    if !request.admits(&observed, registered.as_deref().unwrap_or_default()) { return Err(invalid()); }
     if observed != expected {
-        if observed != previous { return Err(invalid()); }
-        let source = dir.join(COMMAND);
         plain_file(&source)?;
         fs::create_dir_all(windows_apps)?;
         let mut candidate = tempfile::NamedTempFile::new_in(windows_apps)?;
@@ -115,8 +195,10 @@ fn apply(
         } else {
             candidate.persist(&target).map_err(|err| err.error)?;
         }
+    } else if digest(&source)? != expected {
+        return Err(invalid());
     }
-    if !current() || actual(&target)? != expected || fs::read_to_string(&marker)? != request { return Err(invalid()); }
+    if !current() || actual(&target)? != expected || pending_text(dir)? != text { return Err(invalid()); }
     register(expected)?;
     fs::remove_file(marker)
 }
@@ -137,23 +219,23 @@ mod tests {
         fs::write(&source, b"old")?;
         let old = digest(&source)?;
         fs::write(&marker, format!("missing:{old}"))?;
-        let retry = || apply(bin, &apps, || true, |_| Err(io::Error::other("登记占用")));
+        let retry = || apply(bin, &apps, || true, || Ok(None), |_| Err(io::Error::other("登记占用")));
         assert!(retry().is_err());
         assert_eq!(fs::read(&target)?, b"old");
         assert!(marker.exists());
-        apply(bin, &apps, || true, |sha| { assert_eq!(sha, old); Ok(()) })?;
+        apply(bin, &apps, || true, || Ok(None), |sha| { assert_eq!(sha, old); Ok(()) })?;
         assert!(!marker.exists());
         fs::write(&source, b"new")?;
         let new = digest(&source)?;
         fs::write(&marker, format!("{old}:{new}"))?;
         fs::write(&target, b"foreign")?;
-        assert!(apply(bin, &apps, || true, |_| panic!("不得登记其他程序")).is_err());
+        assert!(apply(bin, &apps, || true, || Ok(None), |_| panic!("不得登记其他程序")).is_err());
         assert_eq!(fs::read(&target)?, b"foreign");
         fs::write(&target, b"old")?;
         let current = Cell::new(true);
-        assert!(apply(bin, &apps, || current.replace(false), |_| panic!("安装已切换")).is_err());
+        assert!(apply(bin, &apps, || current.replace(false), || Ok(None), |_| panic!("安装已切换")).is_err());
         assert_eq!(fs::read(&target)?, b"old");
-        apply(bin, &apps, || true, |sha| { assert_eq!(sha, new); Ok(()) })?;
+        apply(bin, &apps, || true, || Ok(None), |sha| { assert_eq!(sha, new); Ok(()) })?;
         assert_eq!(fs::read(&target)?, b"new");
         assert!(!marker.exists());
         Ok(())
@@ -194,6 +276,54 @@ mod tests {
     }
 
     #[test]
+    fn recovery_recognizes_both_sides_of_a_pending_replacement() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let source = dir.join(COMMAND);
+        let apps = dir.join("apps");
+        let target = apps.join(COMMAND);
+        fs::create_dir(&apps)?;
+        fs::write(&source, b"new")?;
+        let new = digest(&source)?;
+        fs::write(&target, b"old verified by installer")?;
+        let old = digest(&target)?;
+        fs::write(dir.join(PENDING), format!("{old}:{new}"))?;
+        assert!(pending_cli_owns(dir, &old, ""));
+        assert!(apply(dir, &apps, || true, || Ok(None), |_| Err(io::Error::other("登记暂不可写"))).is_err());
+        assert!(pending_cli_owns(dir, &digest(&target)?, ""));
+        assert!(!pending_cli_owns(dir, &hex::encode(Sha256::digest(b"another copy")), &old));
+        fs::write(&source, b"unexpected payload")?;
+        assert!(!pending_cli_owns(dir, &new, &old));
+        Ok(())
+    }
+
+    #[test]
+    fn a_command_that_could_not_be_read_must_match_the_still_registered_digest() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let source = dir.join(COMMAND);
+        let apps = dir.join("apps");
+        let target = apps.join(COMMAND);
+        fs::create_dir(&apps)?;
+        fs::write(&source, b"new")?;
+        let new = digest(&source)?;
+        fs::write(&target, b"old")?;
+        let old = digest(&target)?;
+        fs::write(dir.join(PENDING), format!("registered-{old}:{new}"))?;
+        assert!(!pending_cli_owns(dir, &old, ""));
+        assert!(pending_cli_owns(dir, &old, &old));
+        assert!(apply(dir, &apps, || true, || Ok(None), |_| panic!("不得改写命令")).is_err());
+        assert_eq!(fs::read(&target)?, b"old");
+        apply(dir, &apps, || true, || Ok(Some(old.clone())), |value| {
+            assert_eq!(value, new);
+            Ok(())
+        })?;
+        assert_eq!(fs::read(&target)?, b"new");
+        assert!(!dir.join(PENDING).exists());
+        Ok(())
+    }
+
+    #[test]
     fn damaged_payload_cannot_replace_a_registered_command() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let apps = dir.path().join("apps");
@@ -203,7 +333,7 @@ mod tests {
         let marker = dir.path().join(PENDING);
         fs::write(&marker, format!("{}:{}", digest(&target)?, "a".repeat(64)))?;
         fs::write(dir.path().join(COMMAND), b"partial")?;
-        assert!(apply(dir.path(), &apps, || true, |_| panic!("不得登记残缺文件")).is_err());
+        assert!(apply(dir.path(), &apps, || true, || Ok(None), |_| panic!("不得登记残缺文件")).is_err());
         assert_eq!(fs::read(&target)?, b"owned");
         assert!(marker.exists());
         Ok(())

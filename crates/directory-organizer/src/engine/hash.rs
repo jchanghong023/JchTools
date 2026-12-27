@@ -1,8 +1,9 @@
 use super::in_transaction;
 use anyhow::Result;
 use jchtools_file_core::{
+    control::Control,
     fsutil,
-    hash_cache::HashCache,
+    hash_cache::{identity_is_degenerate, HashCache},
     hashing,
     model::FileRecord,
     task::{observe, Job},
@@ -54,7 +55,12 @@ pub(super) fn hash_candidates(job: &mut Job) -> Result<()> {
                 job.db.conn.execute(COPY_NAME, [])?;
             }
         }
+        let total = job.db.conn.query_row("SELECT COUNT(*) FROM hash_candidates", [], |row| {
+            row.get::<_, u64>(0)
+        })?;
+        job.context.control.begin_organizer_hash(total);
         let mut cache = open_hash_cache(job)?;
+        let mut physical_hashes = HashMap::new();
         let mut reused_total: u64 = 0;
         let mut cursor = 0;
         // 分页 SQL 整个哈希阶段逐字不变：循环外构造一次，配合 db::files 的 prepare_cached
@@ -81,30 +87,14 @@ pub(super) fn hash_candidates(job: &mut Job) -> Result<()> {
                 break;
             };
             cursor = last.id;
-            let root = &job.root;
-            let control = &job.context.control;
             // C-13：先查跨运行缓存，命中的候选不再读取文件内容。
-            let (reused, compute) = partition_cache_hits(&mut cache, job, &batch)?;
-            reused_total = reused_total.saturating_add(u64::try_from(reused.len()).unwrap_or(0));
-            let hash_span = tracing::Span::current();
-            let results: Vec<_> = pool.install(|| {
-                compute
-                    .par_iter()
-                    .map(|file| {
-                        let _entered = hash_span.enter();
-                        let item_span = tracing::info_span!("hash_item", file_id = file.id);
-                        let _item_entered = item_span.enter();
-                        let result = (|| {
-                            let path = fsutil::safe_join(root, &file.rel)?;
-                            hashing::full_hash(&path, control)
-                        })();
-                        (file.id, file.rel.clone(), result)
-                    })
-                    .collect()
-            });
+            let (reused, compute) = partition_cache_hits(&mut cache, job, &batch, &mut physical_hashes)?;
+            let hits = u64::try_from(reused.len()).unwrap_or(0);
+            reused_total = reused_total.saturating_add(hits);
+            job.context.control.advance_organizer_phase(hits);
+            let results = compute_hashes(job, &pool, compute, &mut physical_hashes);
             store_batch_hashes(job, &reused, &results)?;
-            // C-13：把本次新算出的哈希写入跨运行缓存。
-            cache_new_hashes(&mut cache, job, &batch, &results)?;
+            cache_new_hashes(&mut cache, job, &results)?;
         }
         if reused_total > 0 {
             job.log(
@@ -120,6 +110,74 @@ pub(super) fn hash_candidates(job: &mut Job) -> Result<()> {
         }
         Ok(())
     })
+}
+
+type HashResult<'a> = (&'a FileRecord, Result<String>);
+
+fn physical_identity(file: &FileRecord) -> Option<&str> {
+    let snapshot = &file.snapshot;
+    (snapshot.links >= 2 && !identity_is_degenerate(&snapshot.identity))
+        .then_some(snapshot.identity.as_str())
+}
+
+/// 只对有可靠物理标识的硬链接共享成功摘要；某个路径失败时让其余路径继续尝试。
+fn compute_hashes<'a>(
+    job: &Job,
+    pool: &rayon::ThreadPool,
+    compute: Vec<&'a FileRecord>,
+    physical_hashes: &mut HashMap<String, String>,
+) -> Vec<HashResult<'a>> {
+    let mut linked: HashMap<&str, Vec<_>> = HashMap::new();
+    let mut independent = Vec::new();
+    for file in compute {
+        if let Some(identity) = physical_identity(file) {
+            linked.entry(identity).or_default().push(file);
+        } else {
+            independent.push(file);
+        }
+    }
+    let span = tracing::Span::current();
+    let root = &job.root;
+    let control = job.context.control.as_ref();
+    let compute_file = |file: &FileRecord| {
+        let _entered = span.enter();
+        let item_span = tracing::info_span!("hash_item", file_id = file.id);
+        let _item_entered = item_span.enter();
+        fsutil::safe_join(root, &file.rel).and_then(|path| hashing::full_hash(&path, control))
+    };
+    let prior_hashes = &*physical_hashes;
+    let results: Vec<_> = pool.install(|| {
+        independent.into_par_iter().map(|file| {
+            let result = compute_file(file);
+            advance_hash_candidate(control, &result);
+            (file, result)
+        }).chain(linked.into_par_iter().flat_map_iter(|(identity, files)| {
+            let mut hash = prior_hashes.get(identity).cloned();
+            files.into_iter().map(move |file| {
+                let result = if let Some(hash) = &hash {
+                    control.check_cancelled().map(|()| hash.clone())
+                } else {
+                    compute_file(file).inspect(|computed| hash = Some(computed.clone()))
+                };
+                advance_hash_candidate(control, &result);
+                (file, result)
+            })
+        })).collect()
+    });
+    for (file, result) in &results {
+        if let (Some(identity), Ok(hash)) = (physical_identity(file), result) {
+            if !physical_hashes.contains_key(identity) {
+                physical_hashes.insert(identity.into(), hash.clone());
+            }
+        }
+    }
+    results
+}
+
+fn advance_hash_candidate(control: &Control, result: &Result<String>) {
+    if !result.as_ref().is_err_and(|error| error.is::<jchtools_file_core::control::TaskCancelled>()) {
+        control.advance_organizer_phase(1);
+    }
 }
 
 /// C-13：跨运行哈希缓存放在状态目录根（每次 prepare 都新建任务库，缓存必须
@@ -170,6 +228,7 @@ fn partition_cache_hits<'a>(
     cache: &mut Option<HashCache>,
     job: &Job,
     batch: &'a [FileRecord],
+    physical_hashes: &mut HashMap<String, String>,
 ) -> Result<CacheSplit<'a>> {
     let mut reused: Vec<(i64, String)> = Vec::new();
     let mut compute: Vec<&_> = Vec::new();
@@ -183,12 +242,23 @@ fn partition_cache_hits<'a>(
             compute.push(file);
             continue;
         };
-        if jchtools_file_core::hash_cache::identity_is_degenerate(&file.snapshot.identity) {
+        let Some(mtime) = file.snapshot.modified_ns else {
+            compute.push(file);
+            continue;
+        };
+        if identity_is_degenerate(&file.snapshot.identity) {
             compute.push(file);
             continue;
         }
-        match cache_conn.lookup(&file.snapshot.identity, size, file.snapshot.modified_ns) {
-            Ok(Some(hash)) => reused.push((file.id, hash)),
+        match cache_conn.lookup(&file.snapshot.identity, size, mtime) {
+            Ok(Some(hash)) => {
+                if let Some(identity) = physical_identity(file) {
+                    if !physical_hashes.contains_key(identity) {
+                        physical_hashes.insert(identity.into(), hash.clone());
+                    }
+                }
+                reused.push((file.id, hash));
+            }
             Ok(None) => compute.push(file),
             Err(error) => {
                 *cache = None;
@@ -221,7 +291,7 @@ fn partition_cache_hits<'a>(
 fn store_batch_hashes(
     job: &mut Job,
     reused: &[(i64, String)],
-    results: &[(i64, String, Result<String>)],
+    results: &[HashResult<'_>],
 ) -> Result<()> {
     in_transaction(
         job,
@@ -235,10 +305,12 @@ fn store_batch_hashes(
             for (id, hash) in reused {
                 job.db.set_file_hash(*id, hash)?;
             }
-            for (id, rel, result) in results {
+            for (file, result) in results {
+                let id = file.id;
+                let rel = &file.rel;
                 match result {
                     Ok(hash) => {
-                        job.db.set_file_hash(*id, hash)?;
+                        job.db.set_file_hash(id, hash)?;
                     }
                     Err(error) => {
                         tracing::warn!(event = "hash_item_failed", file_id = id,
@@ -246,7 +318,7 @@ fn store_batch_hashes(
                 error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error),
                 "文件哈希计算失败，取消该候选");
                         job.summary.errors += 1;
-                        job.db.deactivate_file_id(*id)?;
+                        job.db.deactivate_file_id(id)?;
                         job.log("Hash", rel, "", "跳过", &format!("{error:#}"), 0)?;
                     }
                 }
@@ -261,23 +333,18 @@ fn store_batch_hashes(
 fn cache_new_hashes(
     cache: &mut Option<HashCache>,
     job: &Job,
-    batch: &[FileRecord],
-    results: &[(i64, String, Result<String>)],
+    results: &[HashResult<'_>],
 ) -> Result<()> {
     if let Some(cache_conn) = cache.as_ref() {
-        let by_id: HashMap<i64, &_> = batch.iter().map(|file| (file.id, file)).collect();
-        let entries: Vec<(String, i64, i64, String)> = results
+        let entries: Vec<_> = results
             .iter()
-            .filter_map(|(id, _, result)| {
+            .filter_map(|(file, result)| {
                 let hash = result.as_ref().ok()?;
-                let file = by_id.get(id)?;
-                let size = i64::try_from(file.snapshot.size).ok()?;
-                Some((
-                    file.snapshot.identity.clone(),
-                    size,
-                    file.snapshot.modified_ns,
-                    hash.clone(),
-                ))
+                let snapshot = &file.snapshot;
+                let mtime = snapshot.modified_ns?;
+                let size = i64::try_from(snapshot.size).ok()?;
+                (!identity_is_degenerate(&snapshot.identity))
+                    .then(|| (snapshot.identity.clone(), size, mtime, hash.clone()))
             })
             .collect();
         if let Err(error) = cache_conn.store(&entries) {

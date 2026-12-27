@@ -17,7 +17,7 @@ use jchtools_cross_clipboard::{ReceiveLog, ReceiveStatus};
 use jchtools_ui::{AppWindow, ClipBridge, ClipLogRow};
 use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     path::{Path, PathBuf},
     rc::Rc,
@@ -32,7 +32,7 @@ use std::{
 struct Record {
     at: i64,
     #[cfg(windows)]
-    remote: Option<u64>,
+    remote: Option<String>,
     row: ClipLogRow,
     body: Option<Arc<String>>,
 }
@@ -64,7 +64,11 @@ fn push_record(
             )
         }
         Err(error) => {
-            let title = format!("{action}失败");
+            let title = if error.starts_with(transport::SEND_UNCONFIRMED) {
+                "发送结果未确认".to_owned()
+            } else {
+                format!("{action}失败")
+            };
             let feedback = Err(format!("{title}：{error}"));
             (title, error, None, 0, feedback)
         }
@@ -85,6 +89,7 @@ fn push_record(
             time: time.into(),
             result: title.into(),
             summary: summary.into(),
+            details: SharedString::default(),
             size: if success {
                 format!("{bytes} B").into()
             } else {
@@ -108,14 +113,9 @@ fn latest_records<'a>(entries: impl Iterator<Item = &'a Record>) -> Vec<Record> 
 
 #[cfg(windows)]
 fn receive_logs(
-    reload: bool,
-    existing: &[u64],
-    activate: impl FnOnce() -> Result<String, String>,
+    existing: &[String],
     request: impl Fn(&str) -> Result<String, String>,
 ) -> Result<(ReceiveStatus, Vec<ReceiveLog>), String> {
-    if reload {
-        activate()?;
-    }
     let status: ReceiveStatus =
         serde_json::from_str(&request("clipboard:status")?).map_err(|error| error.to_string())?;
     let rows = status
@@ -148,10 +148,12 @@ fn reconcile_remote<'a>(
     displayed_error: &str,
 ) -> RemoteUpdate<'a> {
     let count = known.len();
-    known.retain(|entry| entry.remote.is_some_and(|id| status.entries.contains(&id)));
+    known.retain(|entry| entry.remote.as_ref().is_some_and(|id| status.entries.contains(id)));
     let mut history_changed = known.len() != count;
     for row in rows {
-        if known.iter().any(|entry| entry.remote == Some(row.id)) {
+        if !status.entries.contains(&row.id)
+            || known.iter().any(|entry| entry.remote.as_ref() == Some(&row.id))
+        {
             continue;
         }
         history_changed = true;
@@ -163,6 +165,7 @@ fn reconcile_remote<'a>(
                 time: row.time.into(),
                 result: row.result.into(),
                 summary: row.summary.into(),
+                details: row.details.join("\n").into(),
                 size: row.size.into(),
                 elapsed: row.elapsed.into(),
                 can_copy: row.can_copy,
@@ -176,7 +179,7 @@ fn reconcile_remote<'a>(
         status.entries.clear();
         status
             .entries
-            .extend(known.iter().filter_map(|entry| entry.remote));
+            .extend(known.iter().filter_map(|entry| entry.remote.clone()));
     } else {
         std::mem::swap(&mut status.entries, &mut previous.entries);
     }
@@ -258,7 +261,6 @@ impl Receipt {
 }
 
 pub(super) enum Input {
-    Paste,
     Files(Vec<PathBuf>),
     Image(arboard::ImageData<'static>),
     Text(String),
@@ -293,10 +295,16 @@ impl Input {
     }
 }
 
+enum PendingInput {
+    Drop,
+    Ready(Result<Input, String>),
+}
+
 #[derive(Default)]
 struct Incoming {
     dropped: Vec<PathBuf>,
-    pending: VecDeque<Input>,
+    pending: VecDeque<PendingInput>,
+    working: bool,
     generation: u64,
 }
 
@@ -305,25 +313,41 @@ impl Incoming {
         self.generation = self.generation.wrapping_add(1);
         self.dropped.clear();
         self.pending.clear();
+        self.working = false;
     }
 
-    fn take_drop(&mut self) -> Input {
-        Input::Files(std::mem::take(&mut self.dropped))
+    fn drop_file(&mut self, path: &Path) -> bool {
+        let first = self.dropped.is_empty();
+        if first {
+            self.pending.push_back(PendingInput::Drop);
+        }
+        self.dropped.push(path.to_path_buf());
+        first
     }
 
-    fn next(&mut self) -> Option<(u64, Input)> {
-        self.pending
-            .pop_front()
-            .map(|input| (self.generation, input))
+    fn finish_drop(&mut self) {
+        if let Some(slot) = self.pending.iter_mut().find(|slot| matches!(slot, PendingInput::Drop)) {
+            *slot = PendingInput::Ready(Ok(Input::Files(std::mem::take(&mut self.dropped))));
+        }
+    }
+
+    fn next(&mut self) -> Option<(u64, Result<Input, String>)> {
+        if self.working || !matches!(self.pending.front(), Some(PendingInput::Ready(_))) {
+            return None;
+        }
+        let Some(PendingInput::Ready(input)) = self.pending.pop_front() else {
+            unreachable!("仅就绪的输入可以出队");
+        };
+        self.working = true;
+        Some((self.generation, input))
     }
 
     fn accepts(&self, generation: u64) -> bool {
         self.generation == generation
     }
 
-    #[cfg(windows)]
     fn busy(&self) -> bool {
-        !self.dropped.is_empty() || !self.pending.is_empty()
+        self.working || !self.pending.is_empty()
     }
 }
 
@@ -331,7 +355,7 @@ pub(super) type Controller = ClipboardController<SlintRuntime>;
 
 pub(super) struct ClipboardController<R> {
     runtime: R,
-    path: Result<PathBuf, String>,
+    path: OnceCell<Result<PathBuf, String>>,
     settings: RefCell<Settings>,
     records: RefCell<VecDeque<Record>>,
     #[cfg(windows)]
@@ -344,7 +368,9 @@ pub(super) struct ClipboardController<R> {
     #[cfg(windows)]
     receiving: Cell<bool>,
     #[cfg(windows)]
-    receiver_reload: Cell<bool>,
+    observing: Cell<bool>,
+    #[cfg(windows)]
+    hiding: Cell<bool>,
     #[cfg(windows)]
     receiver_generation: Cell<u64>,
     revision: Cell<u64>,
@@ -481,16 +507,11 @@ fn configuration(
 }
 
 impl<R: Runtime> ClipboardController<R> {
-    fn new(ui: &R::Ui, root: Result<PathBuf, String>, runtime: R) -> Rc<Self> {
-        let (path, settings) = configuration(root);
-        let settings = settings.unwrap_or_else(|e| {
-            ui.clip().set_error(e.into());
-            Settings::default()
-        });
+    fn new(runtime: R) -> Rc<Self> {
         Rc::new(Self {
             runtime,
-            path,
-            settings: RefCell::new(settings),
+            path: OnceCell::new(),
+            settings: RefCell::new(Settings::default()),
             records: RefCell::default(),
             #[cfg(windows)]
             received: RefCell::default(),
@@ -502,7 +523,9 @@ impl<R: Runtime> ClipboardController<R> {
             #[cfg(windows)]
             receiving: Cell::default(),
             #[cfg(windows)]
-            receiver_reload: Cell::default(),
+            observing: Cell::default(),
+            #[cfg(windows)]
+            hiding: Cell::default(),
             #[cfg(windows)]
             receiver_generation: Cell::default(),
             revision: Cell::default(),
@@ -510,6 +533,32 @@ impl<R: Runtime> ClipboardController<R> {
             closed: Arc::default(),
             workers: Cell::default(),
         })
+    }
+
+    fn restore_configuration(self: &Rc<Self>, root: Result<PathBuf, String>) {
+        let weak = Rc::downgrade(self);
+        self.runtime.background(
+            move || Ok(configuration(root)),
+            move |result| {
+                let Some(this) = weak.upgrade() else { return };
+                let Some(ui) = this.runtime.ui() else { return };
+                let (path, settings) = result.unwrap_or_else(|error| (Err(error.clone()), Err(error)));
+                let _ = this.path.set(path);
+                match settings {
+                    Ok(settings) => {
+                        let v = ui.clip();
+                        if v.get_address().is_empty() {
+                            v.set_address(settings.repository.as_str().into());
+                        }
+                        this.settings.replace(settings);
+                    }
+                    Err(error) => ui.clip().set_error(error.into()),
+                }
+                this.refresh_view(&ui);
+                #[cfg(windows)]
+                this.observation_changed();
+            },
+        );
     }
 
     // 任务只持有弱引用，关窗后不延长服务寿命；空闲时无需消息泵轮询。
@@ -548,7 +597,14 @@ impl<R: Runtime> ClipboardController<R> {
                 v.set_error(SharedString::default());
             }
             Err(error) => {
-                v.set_status("发送失败".into());
+                v.set_status(
+                    if error.starts_with("发送结果未确认") {
+                        "发送结果未确认"
+                    } else {
+                        "发送失败"
+                    }
+                    .into(),
+                );
                 v.set_error(error.into());
             }
         }
@@ -559,7 +615,7 @@ impl<R: Runtime> ClipboardController<R> {
         let (bytes, can_send) = self.draft.borrow().availability(
             v,
             !v.get_repository().is_empty(),
-            v.get_preparing(),
+            self.incoming.borrow().busy(),
             self.sending.get(),
         );
         v.set_byte_count(count(bytes));
@@ -583,18 +639,21 @@ impl<R: Runtime> ClipboardController<R> {
             return;
         }
         let v = ui.clip();
-        if let Err(e) = save_configuration(&self.path, &self.settings, next) {
+        let Some(path) = self.path.get() else {
+            v.set_error("正在恢复仓库配置，请稍后重试。".into());
+            return;
+        };
+        if let Err(e) = save_configuration(path, &self.settings, next) {
             v.set_error(e.into());
             return;
         }
         v.set_error(SharedString::default());
-        self.restart(ui, true);
+        self.refresh_view(ui);
+        #[cfg(windows)]
+        self.apply_configuration();
     }
 
-    fn restart(self: &Rc<Self>, ui: &R::Ui, reload: bool) {
-        #[cfg(not(windows))]
-        let _ = reload;
-        self.runtime.stop(Slot::Receive);
+    fn refresh_view(&self, ui: &R::Ui) {
         let v = ui.clip();
         let old = v.get_repository();
         let repository_changed = old.as_str() != self.settings.borrow().repository;
@@ -602,15 +661,13 @@ impl<R: Runtime> ClipboardController<R> {
         if repository_changed {
             self.sending.set(false);
             v.set_can_test(true);
+            v.set_test_feedback(SharedString::default());
         }
         let settings = self.settings.borrow();
         v.set_repository(settings.repository.as_str().into());
         v.set_paused(settings.paused);
         self.ready(&v);
         v.set_status(receiver_label(&settings).into());
-        drop(settings);
-        #[cfg(windows)]
-        self.observe_receiver(reload);
     }
 
     fn entries(&self) -> Vec<Record> {
@@ -629,10 +686,48 @@ impl<R: Runtime> ClipboardController<R> {
     }
 
     #[cfg(windows)]
-    fn observe_receiver(self: &Rc<Self>, reload: bool) {
-        self.receiver_reload.set(reload);
-        self.receiver_generation
-            .set(self.receiver_generation.get().wrapping_add(1));
+    fn apply_configuration(self: &Rc<Self>) {
+        let generation = self.bump_observation();
+        let io = self.runtime.io();
+        // 落盘后的应用不等前台状态查询，工作线程不持有窗口引用。
+        let weak = Rc::downgrade(self);
+        self.runtime.background(
+            move || io.activate_receiver(),
+            move |result| {
+                let Some(this) = weak.upgrade() else { return };
+                if let Err(error) = result {
+                    if generation == this.receiver_generation.get() {
+                        if let Some(ui) = this.runtime.ui() {
+                            ui.clip().set_error(format!("配置已保存，未确认后台已应用：{error}").into());
+                        }
+                    }
+                } else {
+                    this.poll_receiver();
+                }
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    fn bump_observation(&self) -> u64 {
+        let next = self.receiver_generation.get().wrapping_add(1);
+        self.receiver_generation.set(next);
+        next
+    }
+
+    #[cfg(windows)]
+    pub(super) fn observation_changed(self: &Rc<Self>) {
+        let visible = self.path.get().is_some() && self.runtime.ui().is_some_and(|ui| {
+            ui.screen() == PageKey::CrossClipboard && self.runtime.visible(&ui)
+        });
+        if self.observing.replace(visible) == visible {
+            return;
+        }
+        self.bump_observation();
+        if !visible {
+            self.runtime.stop(Slot::Receive);
+            return;
+        }
         let weak = Rc::downgrade(self);
         self.runtime.start(
             Slot::Receive,
@@ -640,62 +735,37 @@ impl<R: Runtime> ClipboardController<R> {
             Duration::from_secs(1),
             move || {
                 if let Some(this) = weak.upgrade() {
-                    let reload = this.receiver_reload.get();
-                    if reload
-                        || this
-                            .runtime
-                            .ui()
-                            .is_some_and(|ui| ui.screen() == PageKey::CrossClipboard)
-                    {
-                        this.poll_receiver(reload);
-                    }
+                    this.observation_changed();
+                    this.poll_receiver();
                 }
             },
         );
-        self.poll_receiver(reload);
+        self.poll_receiver();
     }
 
     #[cfg(windows)]
-    fn poll_receiver(self: &Rc<Self>, reload: bool) {
-        if self.runtime.exit_paused() || self.receiving.get() {
+    fn poll_receiver(self: &Rc<Self>) {
+        if !self.observing.get() || self.runtime.exit_paused() || self.receiving.get() {
             return;
         }
         self.receiving.set(true);
-        if reload {
-            self.receiver_reload.set(false);
-        }
         let generation = self.receiver_generation.get();
         let existing = self.last_remote.borrow().entries.clone();
         let io = self.runtime.io();
         self.background(
-            move || {
-                receive_logs(
-                    reload,
-                    &existing,
-                    || io.activate_receiver(),
-                    |command| io.request_receiver(command),
-                )
-            },
+            move || receive_logs(&existing, |command| io.request_receiver(command)),
             move |this, ui, result| {
                 this.receiving.set(false);
                 if generation != this.receiver_generation.get() {
-                    this.poll_receiver(this.receiver_reload.get());
+                    this.poll_receiver();
+                    return;
+                }
+                this.observation_changed();
+                if !this.observing.get() {
                     return;
                 }
                 let v = ui.clip();
-                let (status, rows) = match result {
-                    Ok(result) => result,
-                    Err(error) => {
-                        // 初次观察只读；只有用户保存触发的重载失败才等待下次重试。
-                        if reload {
-                            this.receiver_reload.set(true);
-                            if !this.settings.borrow().repository.is_empty() {
-                                v.set_error(error.into());
-                            }
-                        }
-                        return;
-                    }
-                };
+                let Ok((status, rows)) = result else { return };
                 let mut previous = this.last_remote.borrow_mut();
                 let RemoteUpdate {
                     status,
@@ -777,19 +847,22 @@ impl<R: Runtime> ClipboardController<R> {
         self.request.borrow().store(true, Ordering::Release);
         self.runtime.stop(Slot::Drop);
         self.runtime.stop(Slot::Receive);
+        self.observing.set(false);
+        self.bump_observation();
         self.incoming.borrow_mut().cancel();
     }
 
     pub(super) fn drop_file(self: &Rc<Self>, path: &Path) {
-        if self.runtime.exit_paused()
-            || self
-                .runtime
-                .ui()
-                .is_none_or(|ui| ui.screen() != PageKey::CrossClipboard || ui.confirm_open())
-        {
+        let Some(ui) = self.runtime.ui() else { return };
+        if self.runtime.exit_paused() || ui.screen() != PageKey::CrossClipboard || ui.confirm_open() {
             return;
         }
-        self.incoming.borrow_mut().dropped.push(path.to_path_buf());
+        let first = self.incoming.borrow_mut().drop_file(path);
+        if first {
+            self.revision.set(self.revision.get().wrapping_add(1));
+            ui.clip().focus_draft();
+            self.next(&ui);
+        }
         let weak = Rc::downgrade(self);
         // Winit 按文件派发，同一次拖放合并成一组标题。
         self.runtime.start(
@@ -799,34 +872,34 @@ impl<R: Runtime> ClipboardController<R> {
             move || {
                 if let Some(this) = weak.upgrade() {
                     if let Some(ui) = this.runtime.ui() {
-                        let input = this.incoming.borrow_mut().take_drop();
-                        this.enqueue(&ui, input);
+                        this.incoming.borrow_mut().finish_drop();
+                        this.next(&ui);
                     }
                 }
             },
         );
     }
 
-    fn enqueue(self: &Rc<Self>, ui: &R::Ui, input: Input) {
-        self.incoming.borrow_mut().pending.push_back(input);
-        let v = ui.clip();
+    fn enqueue(self: &Rc<Self>, ui: &R::Ui, input: Result<Input, String>) {
+        self.incoming.borrow_mut().pending.push_back(PendingInput::Ready(input));
         self.revision.set(self.revision.get().wrapping_add(1));
-        if !v.get_preparing() {
-            self.next(ui);
-        }
+        self.next(ui);
     }
 
     fn next(self: &Rc<Self>, ui: &R::Ui) {
         let v = ui.clip();
-        let input = self.incoming.borrow_mut().next();
-        v.set_preparing(input.is_some());
+        let input = {
+            let mut incoming = self.incoming.borrow_mut();
+            let input = incoming.next();
+            v.set_preparing(incoming.busy());
+            input
+        };
         self.ready(&v);
         let Some((id, input)) = input else {
             return;
         };
-        let io = self.runtime.io();
         self.background(
-            move || input.prepare(|| io.paste()),
+            move || input.and_then(Input::prepare),
             move |this, ui, result| {
                 if !this.incoming.borrow().accepts(id) {
                     return;
@@ -847,6 +920,7 @@ impl<R: Runtime> ClipboardController<R> {
                     }
                     Err(e) => v.set_error(e.into()),
                 }
+                this.incoming.borrow_mut().working = false;
                 this.next(ui);
             },
         );
@@ -868,7 +942,7 @@ impl<R: Runtime> ClipboardController<R> {
 
     fn paste(self: &Rc<Self>, ui: &R::Ui) {
         if !self.runtime.exit_paused() {
-            self.enqueue(ui, Input::Paste);
+            self.enqueue(ui, self.runtime.io().paste());
         }
     }
 
@@ -896,7 +970,13 @@ impl<R: Runtime> ClipboardController<R> {
     fn save_repository(self: &Rc<Self>, ui: &R::Ui, raw: &str) {
         let next = repository_settings(&self.settings.borrow(), raw);
         match next {
-            Ok(settings) => self.configure(ui, settings),
+            Ok(settings) => {
+                self.configure(ui, settings);
+                let v = ui.clip();
+                if self.settings.borrow().repository == raw.trim() {
+                    v.set_address(raw.trim().into());
+                }
+            }
             Err(e) => ui.clip().set_error(e.into()),
         }
     }
@@ -956,10 +1036,10 @@ impl<R: Runtime> ClipboardController<R> {
     }
 
     fn test_connection(self: &Rc<Self>, ui: &R::Ui, raw: &str) {
-        if self.runtime.exit_paused() {
+        let view = ui.clip();
+        if self.runtime.exit_paused() || !view.get_can_test() {
             return;
         }
-        let view = ui.clip();
         let repo = match test_repository(raw) {
             Ok(url) => url.to_owned(),
             Err(e) => {
@@ -968,10 +1048,12 @@ impl<R: Runtime> ClipboardController<R> {
             }
         };
         view.set_can_test(false);
-        view.set_status("正在测试连接…".into());
+        view.set_error(SharedString::default());
+        view.set_test_feedback(format!("正在测试 {repo}…").into());
         let token = self.request.borrow().clone();
         let active = token.clone();
         let io = self.runtime.io();
+        let label = repo.clone();
         self.background(
             move || io.check(&repo, &token),
             move |_, ui, result| {
@@ -980,26 +1062,35 @@ impl<R: Runtime> ClipboardController<R> {
                 }
                 let view = ui.clip();
                 view.set_can_test(true);
-                match result {
-                    Ok(()) => {
-                        view.set_status("连接成功".into());
-                        view.set_error(SharedString::default());
-                    }
-                    Err(e) => {
-                        view.set_status("连接失败".into());
-                        view.set_error(e.into());
-                    }
-                }
+                let feedback = match result {
+                    Ok(()) => format!("{label}：连接成功"),
+                    Err(error) => format!("{label}：连接失败：{error}"),
+                };
+                view.set_test_feedback(feedback.into());
             },
         );
     }
 
     #[cfg(windows)]
-    fn to_tray(&self, ui: &R::Ui) {
-        if !self.runtime.exit_paused() && !self.runtime.hide(ui) {
-            ui.clip()
-                .set_error("无法隐藏主窗口，请使用普通最小化。".into());
+    fn to_tray(self: &Rc<Self>) {
+        if self.runtime.exit_paused() || self.hiding.replace(true) {
+            return;
         }
+        let io = self.runtime.io();
+        self.background(
+            move || io.tray_ready(),
+            move |this, ui, result| {
+                this.hiding.set(false);
+                if this.runtime.exit_paused() || ui.screen() != PageKey::CrossClipboard || ui.confirm_open() {
+                    return;
+                }
+                if matches!(result, Ok(true)) && this.runtime.hide(ui) {
+                    this.observation_changed();
+                } else {
+                    ui.clip().set_error("托盘暂不可用，请使用普通最小化。".into());
+                }
+            },
+        );
     }
 }
 
@@ -1012,7 +1103,7 @@ fn wire_with_runtime<R: Runtime<Ui = AppWindow>>(
     root: Result<PathBuf, String>,
     runtime: R,
 ) -> Rc<ClipboardController<R>> {
-    let controller = ClipboardController::new(ui, root, runtime);
+    let controller = ClipboardController::new(runtime);
     let view = ui.clip();
     // 回调不持有窗口或控制器，事件循环结束时即可取消后台请求。
     macro_rules! on {
@@ -1040,8 +1131,17 @@ fn wire_with_runtime<R: Runtime<Ui = AppWindow>>(
     on!(on_pause_changed(paused) => |this, ui| this.pause_changed(&ui, paused));
     on!(on_test_connection(raw) => |this, ui| this.test_connection(&ui, &raw));
     #[cfg(windows)]
-    on!(on_to_tray() => |this, ui| this.to_tray(&ui));
-    controller.restart(ui, false);
+    on!(on_to_tray() => |this, _ui| this.to_tray());
+    #[cfg(windows)]
+    {
+        let weak = Rc::downgrade(&controller);
+        ui.on_clip_page_changed(move || {
+            if let Some(this) = weak.upgrade() {
+                this.observation_changed();
+            }
+        });
+    }
+    controller.restore_configuration(root);
     controller
 }
 

@@ -1,19 +1,48 @@
 use anyhow::{bail, Result};
 use std::collections::VecDeque;
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering},
     mpsc, Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const ANALYSIS_PUBLISHED: u8 = 2;
+const ORGANIZER_IDLE: u8 = 0;
+const ORGANIZER_HASH: u8 = 1;
+const ORGANIZER_EMPTY_CLEANUP: u8 = 2;
+
+#[derive(Debug)]
+pub struct TaskCancelled;
+
+impl std::fmt::Display for TaskCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("任务已取消；不会执行后续文件操作")
+    }
+}
+
+impl std::error::Error for TaskCancelled {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrganizerProgress {
+    Hash { done: u64, total: u64 },
+    EmptyCleanup { deleted: u64 },
+}
+
 pub struct Control {
-    cancelled: AtomicBool,
+    lifecycle: AtomicU8,
     paused: AtomicBool,
     wake: Condvar,
     mutex: Mutex<()>,
     pub read_bytes: AtomicU64,
     pub scanned: AtomicU64,
     pub completed: AtomicU64,
+    pub archives_discovered: AtomicU64,
+    pub archives_skipped: AtomicU64,
+    organizer_phase: AtomicU8,
+    organizer_done: AtomicU64,
+    organizer_total: AtomicU64,
     /// 执行阶段的进度分母（仍勾选且待执行的计划项数，U-03）。界面侧的 worker 在启动执行前
     /// 数出后写入：界面线程不为此打开任务库（H-02）。-1 表示尚未数出，界面沿用摘要里的全量分母。
     planned: AtomicI64,
@@ -21,13 +50,18 @@ pub struct Control {
 impl Default for Control {
     fn default() -> Self {
         Self {
-            cancelled: AtomicBool::new(false),
+            lifecycle: AtomicU8::new(RUNNING),
             paused: AtomicBool::new(false),
             wake: Condvar::new(),
             mutex: Mutex::new(()),
             read_bytes: AtomicU64::new(0),
             scanned: AtomicU64::new(0),
             completed: AtomicU64::new(0),
+            archives_discovered: AtomicU64::new(0),
+            archives_skipped: AtomicU64::new(0),
+            organizer_phase: AtomicU8::new(ORGANIZER_IDLE),
+            organizer_done: AtomicU64::new(0),
+            organizer_total: AtomicU64::new(0),
             planned: AtomicI64::new(-1),
         }
     }
@@ -45,22 +79,77 @@ impl Control {
         (value >= 0).then(|| value.unsigned_abs())
     }
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.wake.notify_all();
+        self.request_cancel();
+    }
+
+    /// Ready 的发布决定已经作出时，不再受理该分析的取消。重复请求仍属于已取消任务。
+    pub fn request_cancel(&self) -> bool {
+        match self.lifecycle.compare_exchange(
+            RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                self.wake.notify_all();
+                true
+            }
+            Err(state) => state == CANCELLED,
+        }
+    }
+
+    /// 整理分析发布就绪前的唯一线性化点；已受理的取消优先于发布。
+    pub fn finish_analysis(&self) -> Result<()> {
+        self.checkpoint()?;
+        if self.lifecycle.compare_exchange(
+            RUNNING, ANALYSIS_PUBLISHED, Ordering::AcqRel, Ordering::Acquire,
+        ) == Err(CANCELLED) {
+            return Err(TaskCancelled.into());
+        }
+        Ok(())
+    }
+
+    pub fn begin_organizer_hash(&self, total: u64) {
+        self.organizer_total.store(total, Ordering::Relaxed);
+        self.organizer_done.store(0, Ordering::Relaxed);
+        self.organizer_phase.store(ORGANIZER_HASH, Ordering::Release);
+    }
+
+    pub fn end_organizer_hash(&self) {
+        self.organizer_phase.store(ORGANIZER_IDLE, Ordering::Release);
+    }
+
+    pub fn begin_organizer_empty_cleanup(&self) {
+        self.organizer_done.store(0, Ordering::Relaxed);
+        self.organizer_phase.store(ORGANIZER_EMPTY_CLEANUP, Ordering::Release);
+    }
+
+    pub fn advance_organizer_phase(&self, count: u64) {
+        self.organizer_done.fetch_add(count, Ordering::Relaxed);
+    }
+
+    pub fn organizer_progress(&self) -> Option<OrganizerProgress> {
+        match self.organizer_phase.load(Ordering::Acquire) {
+            ORGANIZER_HASH => Some(OrganizerProgress::Hash {
+                done: self.organizer_done.load(Ordering::Relaxed),
+                total: self.organizer_total.load(Ordering::Relaxed),
+            }),
+            ORGANIZER_EMPTY_CLEANUP => Some(OrganizerProgress::EmptyCleanup {
+                deleted: self.organizer_done.load(Ordering::Relaxed),
+            }),
+            _ => None,
+        }
     }
     pub fn pause(&self, pause: bool) {
         self.paused.store(pause, Ordering::Release);
         self.wake.notify_all();
     }
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.lifecycle.load(Ordering::Acquire) == CANCELLED
     }
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
     }
     pub fn check_cancelled(&self) -> Result<()> {
         if self.is_cancelled() {
-            bail!("任务已取消；不会执行后续文件操作");
+            bail!(TaskCancelled);
         }
         Ok(())
     }
@@ -105,6 +194,10 @@ pub struct ArchiveCount {
     pub quarantine_directories: u64,
     pub excluded_directories: u64,
     pub excluded_files: u64,
+    pub link_entries: u64,
+    pub protected_system_directories: u64,
+    pub restricted_archives: u64,
+    pub unreadable_archives: u64,
 }
 
 #[derive(Debug)]
@@ -114,6 +207,7 @@ pub enum Event {
     Ready(std::path::PathBuf, crate::model::Summary),
     Done(std::path::PathBuf, crate::model::Summary),
     Failed(String),
+    Cancelled(String),
     /// 计划页加载结果：path/actions/page + 页面请求代际 gen 与筛选 filter + 就绪快照
     /// 及其请求代际 state_gen（见 `PlanState`）。事件循环只应用「gen 仍是页面代际、
     /// filter 与当前视图一致」的页面；快照另按 state_gen 判定过期。
@@ -144,8 +238,15 @@ pub enum Event {
     /// 代际：用户返回检查后改目录再次发起清点时，迟到的低代际事件不得刷新文案或
     /// 解除 confirm-pending 门禁（与 PlanPage/PlanLoadFailed 的 gen 同一口径）。
     ExtractCount(u64, Result<ArchiveCount, String>),
+    ExtractCountProgress { generation: u64, scanned: u64 },
     /// 「递归解压」一段式运行结束（X-02）：不生成计划、无 ready 态，界面只收尾摘要。
     ExtractDone(std::path::PathBuf, crate::model::Summary),
+    ExtractStopped {
+        path: Option<std::path::PathBuf>,
+        summary: Option<crate::model::Summary>,
+        reason: String,
+        cancelled: bool,
+    },
     /// MD 整理：输出/分片冲突需要用户确认覆盖（M-07/M-11）。文本为确认框文案；
     /// 待执行的操作保存在界面 State 的挂起槽，确认后由界面重新发起执行。
     MdNeedsConfirm(String),
@@ -154,6 +255,12 @@ pub enum Event {
     /// Git 工具：任务收尾（完成/停止/冲突/失败的最终文案，G-13 总体状态）。
     GitDone(String),
 }
+impl Event {
+    fn is_replaceable(&self) -> bool {
+        matches!(self, Self::Status(_) | Self::ExtractCountProgress { .. })
+    }
+}
+
 const LOG_EVENT_BUDGET: usize = 300;
 const OTHER_EVENT_BUDGET: usize = 256;
 
@@ -266,6 +373,14 @@ impl EventSender {
                 queue.logs += 1;
                 break;
             }
+            if let Event::ExtractCountProgress { generation, .. } = &event {
+                if let Some(index) = queue.events.iter().position(|item| {
+                    matches!(item, Event::ExtractCountProgress { generation: queued, .. } if queued == generation)
+                }) {
+                    queue.events.remove(index);
+                    break;
+                }
+            }
             if queue.others < OTHER_EVENT_BUDGET {
                 queue.others += 1;
                 break;
@@ -274,12 +389,12 @@ impl EventSender {
             if let Some(index) = queue
                 .events
                 .iter()
-                .position(|item| matches!(item, Event::Status(_)))
+                .position(Event::is_replaceable)
             {
                 queue.events.remove(index);
                 break;
             }
-            if matches!(&event, Event::Status(_)) {
+            if event.is_replaceable() {
                 return Ok(());
             }
             if !blocking {
@@ -409,6 +524,35 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepted_cancel_and_analysis_publication_are_mutually_exclusive() {
+        let cancelled = Control::default();
+        assert!(cancelled.request_cancel());
+        assert!(cancelled.finish_analysis().unwrap_err().is::<TaskCancelled>());
+
+        let published = Control::default();
+        published.finish_analysis().unwrap();
+        assert!(!published.request_cancel());
+        assert!(!published.is_cancelled());
+    }
+
+    #[test]
+    fn newest_archive_progress_yields_to_reliable_outcome_without_blocking() {
+        let (sender, receiver) = event_channel();
+        for scanned in 0..1024 {
+            sender
+                .try_send(Event::ExtractCountProgress { generation: 3, scanned })
+                .unwrap();
+        }
+        sender.try_send(Event::Cancelled("已取消".into())).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            Event::ExtractCountProgress { generation: 3, scanned: 1023 }
+        ));
+        assert!(matches!(receiver.try_recv().unwrap(), Event::Cancelled(_)));
+        assert!(receiver.try_recv().is_err());
+    }
 
     // S-07 / U-10：GUI 尚未排空有界事件队列时，日志必须保留最新结果，且不能阻塞 worker。
     #[test]

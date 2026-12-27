@@ -288,15 +288,18 @@ impl<P: EngineProcess> Engine<P> {
         self.broken.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire)
     }
 
-    /// 只取消本代已登记的 CLI 工作。取消响应不移除原请求。
-    pub(super) fn cancel_abandoned_cli(&self, target: &str) -> bool {
+    /// 只取消本代原连接拥有的工作。取消响应不移除原请求。
+    pub(super) fn cancel_abandoned(&self, target: &str, lane: &str) -> bool {
         let Ok(mut pending) = self.pending.lock() else {
             return false;
         };
         if self.broken.load(Ordering::Acquire) {
             return true; // 通信断裂只能等待本代引擎退出。
         }
-        if pending.get(target).is_none_or(|entry| entry.lane != Some("cli")) {
+        if pending
+            .get(target)
+            .is_none_or(|entry| entry.lane != Some(lane) || entry.cancel_requested)
+        {
             return true;
         }
         let id = logging::new_operation_id();
@@ -307,12 +310,15 @@ impl<P: EngineProcess> Engine<P> {
             return false;
         }
         tracing::info!(
-            event = "xberg_cli_disconnect_cancel",
+            event = "xberg_abandoned_request_cancel",
             request_id = %id,
             target_request_id = target,
             engine_pid = self.child.id(),
-            "独立 OCR 客户端已离开，仅取消原请求"
+            "原连接已离开或请求已到期，仅取消原请求"
         );
+        if let Some(entry) = pending.get_mut(target) {
+            entry.cancel_requested = true;
+        }
         pending.insert(
             id,
             PendingRequest {
@@ -327,6 +333,9 @@ impl<P: EngineProcess> Engine<P> {
         true
     }
 }
+
+pub(super) const SCENE_BUSY: &str =
+    "该场景的上一个请求尚未确认结束，请等待其终态；其他场景可继续使用";
 
 pub(super) fn register_submission(
     pending: &Pending,
@@ -408,7 +417,7 @@ fn register_submission_with_lane(
             lane = lane.unwrap_or("?"),
             "共享请求被拒绝：同场景上一请求未结束"
         );
-        return Err("该场景的上一个请求尚未确认结束，请等待其终态；其他场景可继续使用".into());
+        return Err(SCENE_BUSY.into());
     }
     pending.insert(
         id.clone(),
@@ -1103,23 +1112,37 @@ pub(super) fn activate_runtime(
     root: &Path,
     preserve_media: bool,
 ) -> Result<Value, String> {
-    activate_runtime_with(
+    activate_runtime_with_lease(
         slot,
         root,
         preserve_media,
         QUERY_TIMEOUT,
         Engine::spawn,
         xberg_settings::save_bundled_directory,
+        xberg_settings::runtime_switch_lease,
     )
 }
 
+#[cfg(test)]
 pub(super) fn activate_runtime_with<P: EngineProcess>(
+    slot: &mut Option<Engine<P>>,
+    root: &Path,
+    preserve_media: bool,
+    query_timeout: Duration,
+    spawn: impl FnMut(&Path) -> Result<Engine<P>, String>,
+    save: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<Value, String> {
+    activate_runtime_with_lease(slot, root, preserve_media, query_timeout, spawn, save, || Ok(()))
+}
+
+fn activate_runtime_with_lease<P: EngineProcess, L>(
     slot: &mut Option<Engine<P>>,
     root: &Path,
     preserve_media: bool,
     query_timeout: Duration,
     mut spawn: impl FnMut(&Path) -> Result<Engine<P>, String>,
     save: impl FnOnce(&Path) -> Result<(), String>,
+    acquire: impl FnOnce() -> Result<L, String>,
 ) -> Result<Value, String> {
     if let Some(current) = slot.as_ref() {
         if current
@@ -1137,6 +1160,7 @@ pub(super) fn activate_runtime_with<P: EngineProcess>(
     for scenario in ["engine", "document", "snapshot"] {
         super::validate_assets(root, scenario)?;
     }
+    let _lease = acquire()?;
     let previous = slot.as_ref().map(|engine| engine.root.clone());
     let preserve_media = preserve_media
         || previous

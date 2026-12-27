@@ -20,6 +20,7 @@ component UpdateDetail inherits Muted {
 export component AboutPage inherits ScrollView {
     in property <int> confirm-kind;
     in property <int> theme;
+    in property <string> website;
     in property <UpdateView> update-view: {
         message: "正在读取更新状态…", version: "", progress: -1, working: false, failed: false
     };
@@ -30,16 +31,11 @@ export component AboutPage inherits ScrollView {
     callback select-theme(int);
     callback update-check();
     callback update-install(string);
+    callback about-open-website();
 
-    private property <bool> can-install: root.update-view.version != "" && !root.update-check-pending;
+    private property <bool> can-install: root.update-view.version != "";
     private property <bool> update-working: root.update-install-pending || root.update-check-pending || root.update-view.working;
-    private property <string> action-label:
-        root.update-check-pending ? "正在检查…"
-        : root.update-install-pending ? "正在打开…"
-        : root.update-view.working && root.update-view.progress >= 0 ? "正在下载…"
-        : root.update-view.working && root.update-view.message == "正在检查正式版更新…" ? "正在检查…"
-        : root.update-view.working ? "正在安装…"
-        : root.can-install ? "立即安装"
+    private property <string> check-label: root.update-check-pending ? "正在检查…"
         : root.update-view.failed || root.update-error != "" ? "重试检查"
         : "检查更新";
 
@@ -55,6 +51,11 @@ export component AboutPage inherits ScrollView {
             text: "本项目的目标是以最少的资源占用，实现最快的启动速度。";
             wrap: word-wrap;
             vertical-stretch: 0;
+        }
+        AppButton {
+            text: "项目官网 · " + root.website;
+            enabled: root.confirm-kind == 0;
+            clicked => { root.about-open-website(); }
         }
         Surface {
             vertical-stretch: 0;
@@ -76,18 +77,25 @@ export component AboutPage inherits ScrollView {
                         }
                     }
                     AppButton {
-                        text: root.action-label;
+                        text: root.check-label;
                         width: 112px;
-                        primary: root.can-install;
                         enabled: root.confirm-kind == 0 && root.update-enabled && !root.update-install-pending
                             && !root.update-view.working && !root.update-check-pending;
-                        clicked => {
-                            if root.can-install {
-                                root.update-install(root.update-view.version);
-                            } else {
-                                root.update-check();
-                            }
-                        }
+                        clicked => { root.update-check(); }
+                    }
+                }
+                if root.can-install: HorizontalLayout {
+                    spacing: Design.space-lg;
+                    UpdateDetail {
+                        text: "可安装版本 " + root.update-view.version
+                            + "（已校验）。确认安装后，旧主窗口和后台会关闭，正在进行的工作可能中断。";
+                    }
+                    AppButton {
+                        text: root.update-install-pending ? "正在打开…" : "立即安装";
+                        width: 112px;
+                        primary: true;
+                        enabled: root.confirm-kind == 0 && root.update-enabled && !root.update-install-pending;
+                        clicked => { root.update-install(root.update-view.version); }
                     }
                 }
                 // 已有确定进度时只显示该进度条；检查、下载起步与安装等待用不确定态反馈活动。

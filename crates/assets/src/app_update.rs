@@ -19,6 +19,7 @@ use uuid::Uuid;
 /// 用户点击安装后由安装入口放置；运行中的检查在下一安全点让位并释放更新锁。
 pub(super) const INSTALL_WAIT: &str = "install.wait";
 pub(super) const INSTALL_YIELD: &str = "更新检查已让位给用户安装";
+pub(super) const NOTIFICATION_WAIT: &str = "notification.wait";
 
 pub use notification::{accept_activation, activation, mark_prompt_shown, prompt_shown, verify_activation};
 
@@ -71,11 +72,40 @@ fn is_link(meta: &fs::Metadata) -> bool {
 
 
 
-fn cache_key(parent: &Path, channel: &str) -> String {
+fn hash_cache_root(root: &Path, channel: &str) -> String {
     let mut key = Sha256::new();
-    key.update(install_root(parent).as_os_str().as_encoded_bytes());
+    key.update(root.as_os_str().as_encoded_bytes());
     key.update(channel);
     hex::encode(key.finalize())
+}
+
+fn inherited_cache_root(parent: &Path) -> Option<PathBuf> {
+    use std::io::Read as _;
+    use std::path::Component;
+
+    let file = transfer::open_cache(&parent.join(".jchtools-update-cache-root")).ok()??;
+    let mut root = String::new();
+    file.take(131_073).read_to_string(&mut root).ok()?;
+    if root.len() > 131_072 || root.chars().any(char::is_control)
+        || root.split(['/', '\\']).any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let root = PathBuf::from(root);
+    #[cfg(windows)]
+    if !matches!(
+        root.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+    ) {
+        return None;
+    }
+    (root.is_absolute() && !root.components().any(|part| part == Component::ParentDir))
+        .then_some(root)
+}
+
+fn cache_key(parent: &Path, channel: &str) -> String {
+    hash_cache_root(inherited_cache_root(parent).as_deref().unwrap_or_else(|| install_root(parent)), channel)
 }
 
 fn cache_path(
@@ -197,9 +227,32 @@ fn in_progress(dir: &Path) -> Status {
     }
 }
 
-type DisplayCache = std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, Status)>>;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observation {
+    pub status: Status,
+    pub installable: Option<String>,
+}
 
-fn observe(dir: &Path) -> Result<Status, String> {
+impl From<Status> for Observation {
+    fn from(status: Status) -> Self {
+        let installable = match &status {
+            Status::Ready(version) => Some(version.clone()),
+            _ => None,
+        };
+        Self { status, installable }
+    }
+}
+
+struct VerifiedDisplay {
+    directory: PathBuf,
+    index_stamp: std::time::SystemTime,
+    progress_stamp: Option<std::time::SystemTime>,
+    version: Option<String>,
+}
+
+type DisplayCache = std::sync::Mutex<Option<VerifiedDisplay>>;
+
+fn observe(dir: &Path) -> Result<Observation, String> {
     static LAST: DisplayCache = DisplayCache::new(None);
     observe_with(dir, &LAST, installing)
 }
@@ -208,51 +261,72 @@ fn observe_with(
     dir: &Path,
     cache: &DisplayCache,
     installing: impl FnOnce(&Path) -> bool,
-) -> Result<Status, String> {
-    // 只缓存页面显示，安装时始终重新校验。每次写入进度都会原子替换状态文件。
-    let state = shared_status(dir);
-    match state {
+) -> Result<Observation, String> {
+    let mut status = shared_status(dir);
+    match status {
         Status::Installing => {
             // 结算和下一次启动使用同一把锁，不能误清理另一进程刚记录的新尝试。
-            let Some(_guard) = lock(dir)? else { return Ok(state) };
-            if installing(dir) {
-                return Ok(state);
+            let unresolved = match lock(dir)? {
+                Some(_guard) => installing(dir),
+                None => true,
+            };
+            if unresolved {
+                return Ok(Observation { status, installable: None });
+            }
+            status = Status::Idle;
+        }
+        Status::Checking | Status::Downloading(..) => {
+            if let Some(_guard) = lock(dir)? {
+                status = match shared_status(dir) {
+                    Status::Checking | Status::Downloading(..) => Status::Idle,
+                    finished => finished,
+                };
             }
         }
-        Status::Checking | Status::Downloading(..) if lock(dir)?.is_none() => return Ok(state),
-        // 就绪状态写入后，等待更新锁释放再展示安装按钮。
-        Status::Ready(_) if lock(dir)?.is_none() => return Ok(Status::Checking),
-        Status::Current => return Ok(state),
+        Status::Ready(_) if lock(dir)?.is_none() => status = Status::Checking,
         _ => (),
     }
-    let stamp = fs::metadata(dir.join("progress.json"))
-        .and_then(|m| m.modified())
-        .ok();
-    if let Some((path, saved, result)) = cache.lock().map_err(|_| "更新状态不可用")?.as_ref()
-    {
-        if path == dir && Some(*saved) == stamp {
-            return Ok(result.clone());
+    let working = matches!(status, Status::Checking | Status::Downloading(..));
+    let installable = match display_package(dir, cache, working) {
+        Ok(package) => package,
+        Err(_) if working || matches!(status, Status::Failed(_)) => None,
+        Err(error) => return Err(error),
+    };
+    if matches!(status, Status::Idle | Status::Ready(_)) {
+        status = installable.as_ref().map_or(Status::Idle, |version| Status::Ready(version.clone()));
+    }
+    Ok(Observation { status, installable })
+}
+
+fn display_package(dir: &Path, cache: &DisplayCache, working: bool) -> Result<Option<String>, String> {
+    // 页面只缓存显示；启动安装一律重验。轮询进行中的下载时不重复散列旧包。
+    let stamp = |name| fs::metadata(dir.join(name)).and_then(|m| m.modified()).ok();
+    let index = stamp(transfer::READY_INDEX);
+    let progress = stamp("progress.json");
+    let mut saved = cache.lock().map_err(|_| "更新状态不可用")?;
+    if let Some(saved) = saved.as_ref() {
+        if saved.directory == dir && Some(saved.index_stamp) == index
+            && (working || saved.progress_stamp == progress)
+        {
+            return Ok(saved.version.clone());
         }
     }
-    let result = transfer::ready(dir)?.map_or_else(
-        || match state {
-            Status::Failed(_) => state,
-            _ => Status::Idle,
-        },
-        Status::Ready,
-    );
-    if let Some(time) = stamp {
-        *cache.lock().map_err(|_| "更新状态不可用")? = Some((dir.to_owned(), time, result.clone()));
-
-    }
-    Ok(result)
+    let version = transfer::ready(dir)?;
+    *saved = index.map(|index_stamp| VerifiedDisplay {
+        directory: dir.to_owned(),
+        index_stamp,
+        progress_stamp: progress,
+        version: version.clone(),
+    });
+    Ok(version)
 }
 
 /// 仅在后台线程调用。跨进程恢复就绪包时需要读取文件并重新验摘要。
-pub fn status() -> Status {
-    directory()
-        .and_then(|dir| observe(&dir))
-        .unwrap_or_else(Status::Failed)
+pub fn status() -> Observation {
+    directory().and_then(|dir| observe(&dir)).unwrap_or_else(|error| Observation {
+        status: Status::Failed(error),
+        installable: None,
+    })
 }
 
 fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
@@ -264,20 +338,42 @@ fn run(dir: &Path, cancel: &AtomicBool) -> Result<Status, String> {
     )
 }
 
+fn prepare_at(dir: &Path) -> Result<Option<File>, String> {
+    let guard = lock(dir)?;
+    if guard.is_some() && !matches!(shared_status(dir), Status::Installing) {
+        record(dir, &Status::Checking)?;
+    }
+    Ok(guard)
+}
+
 fn run_with(
     dir: &Path,
     cancel: &AtomicBool,
     installing: impl FnOnce(&Path) -> bool,
     check: impl FnOnce(&dyn Fn(u64, u64)) -> Result<Option<String>, String>,
 ) -> Result<Status, String> {
-    let Some(_guard) = lock(dir)? else {
-        return Ok(in_progress(dir));
-    };
+    match prepare_at(dir)? {
+        Some(guard) => run_prepared(dir, guard, cancel, installing, check),
+        None => Ok(in_progress(dir)),
+    }
+}
+
+fn run_prepared(
+    dir: &Path,
+    _guard: File,
+    cancel: &AtomicBool,
+    installing: impl FnOnce(&Path) -> bool,
+    check: impl FnOnce(&dyn Fn(u64, u64)) -> Result<Option<String>, String>,
+) -> Result<Status, String> {
     if installing(dir) {
+        record(dir, &Status::Installing)?;
         return Ok(Status::Installing);
     }
+    if !matches!(shared_status(dir), Status::Checking) {
+        record(dir, &Status::Checking)?;
+    }
     transfer::reclaim(dir);
-    record(dir, &Status::Checking)?;
+    let started = std::time::Instant::now();
     tracing::info!(event = "app_update_check_started", "检查 CNB 正式版");
     let last = std::cell::Cell::new(None::<std::time::Instant>);
     let result = check(&|bytes, total| {
@@ -296,12 +392,24 @@ fn run_with(
         Err(error) => Status::Failed(error),
     };
     record(dir, &state)?;
-    tracing::info!(event="app_update_check_finished", result=?state);
+    let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
+    match &state {
+        Status::Failed(error) => tracing::error!(event = "app_update_check_finished", result = "failed",
+            elapsed_ms, reason = %jchtools_foundation::logging::safe_error(error)),
+        _ => tracing::info!(event = "app_update_check_finished", result = ?state, elapsed_ms),
+    }
     Ok(state)
 }
 
-pub fn check() -> Status {
-    manual_check(directory(), run)
+pub fn check() -> Observation {
+    let operation = jchtools_foundation::logging::operation_span("app_update", "check_updates");
+    let _entered = operation.enter();
+    let check = manual_check(directory(), run);
+    let mut observation = status();
+    if matches!(check, Status::Failed(_)) {
+        observation.status = check;
+    }
+    observation
 }
 
 fn manual_check(
@@ -322,14 +430,31 @@ fn log_update_failure(operation: &'static str, stage: &'static str, error: &str)
     tracing::error!(event = "app_update_failed", operation, stage, reason = %jchtools_foundation::logging::safe_error(error), "应用更新操作未完成");
 }
 
-/// 仅返回已释放更新锁的就绪版本。是否展示窗口由常驻后台决定。
-pub fn automatic(cancel: &AtomicBool) -> Option<String> {
-    use jchtools_foundation::{background_runtime::publish, tool_catalog::CapabilityKey};
-    automatic_with(
-        cancel,
-        || directory().and_then(|dir| run(&dir, cancel)),
-        |state, reason| publish(CapabilityKey::Updates, state, reason),
-    )
+/// 后台接单时先公布本轮状态，再应答 GUI；文件锁移交给异步检查线程。
+pub struct PreparedCheck {
+    dir: PathBuf,
+    guard: File,
+}
+
+pub fn prepare_check() -> Result<PreparedCheck, String> {
+    let dir = directory()?;
+    let guard = prepare_at(&dir)?.ok_or("更新缓存正忙，请稍后重试")?;
+    Ok(PreparedCheck { dir, guard })
+}
+
+impl PreparedCheck {
+    /// 仅返回已释放更新锁的就绪版本。是否展示窗口由常驻后台决定。
+    pub fn complete(self, cancel: &AtomicBool) -> Option<String> {
+        use jchtools_foundation::{background_runtime::publish, tool_catalog::CapabilityKey};
+        let Self { dir, guard } = self;
+        automatic_with(
+            cancel,
+            || run_prepared(&dir, guard, cancel, installing, |progress| {
+                transfer::check(&dir, cancel, progress)
+            }),
+            |state, reason| publish(CapabilityKey::Updates, state, reason),
+        )
+    }
 }
 
 fn automatic_with(

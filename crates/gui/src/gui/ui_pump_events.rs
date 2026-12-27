@@ -2,8 +2,8 @@
 //! 计划页/设置协议/解压/MD·转换/Git 终态与实时指标处理器分置 ui_pump_events_* 子模块（自 gui.rs 拆分）。
 use super::ui_pump::PumpView;
 use super::{
-    apply_summary, push_event_log, reload_after_failed, Event, PathBuf, PlanQuery, PlanRow, Rc,
-    RuntimeMode, Summary, Tool, UiPump, VecModel,
+    apply_summary, push_event_log, reload_after_failed, Event, PageKey, PathBuf, PlanQuery, PlanRow,
+    Rc, RuntimeMode, Summary, UiPump, VecModel,
 };
 
 impl UiPump {
@@ -19,6 +19,14 @@ impl UiPump {
         let mut pending_status: Option<String> = None;
         for event in self.receiver.try_iter().take(BATCH) {
             processed += 1;
+            let completed_runtime = match &event {
+                Event::Ready(..) | Event::Done(..) => Some(RuntimeMode::Organizer),
+                Event::ExtractDone(..) | Event::ExtractStopped { .. } => Some(RuntimeMode::Extract),
+                Event::MdDone(_) => Some(RuntimeMode::Md),
+                Event::GitDone(_) => Some(RuntimeMode::Git),
+                Event::Failed(_) | Event::Cancelled(_) => Some(self.state.borrow().runtime),
+                _ => None,
+            };
             match event {
                 Event::Status(text) => {
                     if let Some(rest) = text.strip_prefix("SETTINGS_PROGRESS|") {
@@ -55,7 +63,12 @@ impl UiPump {
                 Event::Failed(error) => {
                     pending_status = None;
                     terminal = true;
-                    self.handle_failed(ui, &error);
+                    self.handle_failed(ui, &error, false);
+                }
+                Event::Cancelled(reason) => {
+                    pending_status = None;
+                    terminal = true;
+                    self.handle_failed(ui, &reason, true);
                 }
                 Event::SelectionSaved(path, _saved, error) => {
                     self.handle_selection_saved(ui, path, error);
@@ -100,6 +113,19 @@ impl UiPump {
                 Event::ExtractCount(generation, count) => {
                     self.handle_extract_count(ui, generation, count);
                 }
+                Event::ExtractCountProgress { generation, scanned } => {
+                    self.handle_extract_count_progress(ui, generation, scanned);
+                }
+                Event::ExtractStopped {
+                    path,
+                    summary,
+                    reason,
+                    cancelled,
+                } => {
+                    pending_status = None;
+                    terminal = true;
+                    self.finish_stopped_extract(ui, path, summary.as_ref(), &reason, cancelled);
+                }
                 Event::ExtractDone(path, summary) => {
                     pending_status = None;
                     terminal = true;
@@ -112,6 +138,11 @@ impl UiPump {
                 }
                 Event::MdDone(text) => {
                     if self.apply_converter_terminal(ui, &text) {
+                        if ui.get_active_page() != PageKey::MarkdownConverter {
+                            ui.set_task_feedback(
+                                format!("转 Markdown：{}", ui.get_convert_status()).into(),
+                            );
+                        }
                         continue;
                     }
                     pending_status = None;
@@ -123,6 +154,10 @@ impl UiPump {
                     terminal = true;
                     self.finish_git_task(ui, text);
                 }
+            }
+            if let Some(runtime) = completed_runtime {
+                super::wiring::record_file_terminal(ui, &mut self.state.borrow_mut(), runtime, &self.out);
+                self.log_dirty.set(false);
             }
         }
         if let Some(text) = pending_status {
@@ -137,18 +172,22 @@ impl UiPump {
     /// Event::Failed 终态收尾（自 drain 抽出，与 finish_* 家族对齐）：取消识别、
     /// 五字段清态、失败/取消双文案、计划与失败列表刷新及 close_after 补查。
     /// 语句顺序与借用范围（reload_after_failed 前的借用释放）原样保留。
-    fn handle_failed(&self, ui: &impl PumpView, error: &str) {
-        // 用户点了“取消任务”时不要用红色错误条报同一个消息：取消是预期操作，不是故障。
-        let (cancelled, read_only_analysis) = {
-            let s = self.state.borrow();
-            let control = s.control.as_ref();
-            (
-                control.is_some_and(|control| control.is_cancelled()),
-                // 只有目录整理分析阶段可确定为只读（C-01：不改动待整理资料）；
-                // 进度计数不代表文件是否已变更，执行/解压/MD/Git 失败一律用中性文案。
-                s.runtime == RuntimeMode::Organizer && !s.applying && !s.extracting,
-            )
-        };
+    fn handle_failed(&self, ui: &impl PumpView, error: &str, cancelled: bool) {
+        let runtime = self.state.borrow().runtime;
+        match runtime {
+            RuntimeMode::Md if !cancelled => {
+                self.fail_md_task(ui, error);
+                return;
+            }
+            RuntimeMode::Extract => {
+                let task = self.state.borrow().extract_task.clone();
+                self.finish_stopped_extract(ui, task, None, error, cancelled);
+                return;
+            }
+            _ => {}
+        }
+        // 只有目录整理分析阶段可确定为只读；迟到的取消请求不能改写真实故障。
+        let read_only_analysis = runtime == RuntimeMode::Organizer && !self.state.borrow().applying;
         {
             let mut s = self.state.borrow_mut();
             // Git 启动预检失败转 Failed 时，同样把共享终态定格到界面，避免残留“扫描”。
@@ -202,12 +241,8 @@ impl UiPump {
         // 失败/取消后计划与摘要可能已部分变化：从任务库重载摘要与当前计划页
         // （同一次后台开库），避免界面停留在失败前的旧数据。
         // task 提取的借用安全见 reload_after_failed 注释。
-        reload_after_failed(ui, &self.state, &self.out);
-        // U-10：解压失败/取消后同样刷新失败列表，保留本次已产生的失败明细
-        // 供查看（仅解压任务存在时；其他工具的失败与该列表无关）。
-        if self.state.borrow().extract_task.is_some() {
-            let page = self.state.borrow().fail_page;
-            ui.request_fail_page(&self.state, page);
+        if runtime == RuntimeMode::Organizer {
+            reload_after_failed(ui, &self.state, &self.out);
         }
         if self.close_after_if_idle(ui) {
             ui.quit();
@@ -240,6 +275,9 @@ impl UiPump {
         let (filter, organizer_visible) = {
             let mut s = self.state.borrow_mut();
             s.task = Some(path.clone());
+            if analysis {
+                s.organizer_task_revision = s.organizer_analysis_revision;
+            }
             s.plan_page_pending = true;
             s.page = 0;
             s.page_starts = vec![0];
@@ -248,14 +286,14 @@ impl UiPump {
             s.extracting = false;
             s.plan_filter = None;
             apply_summary(ui, &mut s, summary);
-            (None, s.tool == Tool::Organizer)
+            (None, ui.get_active_page() == PageKey::Organizer)
         };
         ui.set_busy(false);
         ui.set_paused(false);
         ui.set_ready(false);
         ui.set_plan_editable(false);
         ui.set_has_task(true);
-        if organizer_visible {
+        if organizer_visible && !ui.get_log_expanded() {
             ui.set_panel(1);
         }
         ui.set_plan_filter(0);
@@ -263,19 +301,18 @@ impl UiPump {
         ui.set_progress_note("".into());
         ui.set_plan_prev_enabled(false);
         ui.set_plan_next_enabled(false);
-        if organizer_visible {
-            ui.set_status(
-                if analysis {
-                    "分析完成（只读）。请检查计划，然后确认执行整理。".into()
-                } else {
-                    format!(
-                        "整理结束：已永久删除 {} 项（不可恢复）· 错误 {} 项；完整记录见「进度与日志」。",
-                        summary.deleted, summary.errors
-                    )
-                }
-                .into(),
-            );
-        }
+        let draft_matches = super::ui_state::organizer_plan_matches_draft(&self.state.borrow());
+        ui.set_status(if !analysis {
+            format!(
+                "整理结束：已永久删除 {} 项（不可恢复）· 错误 {} 项；完整记录见「进度与日志」。",
+                summary.deleted, summary.errors
+            )
+            .into()
+        } else if draft_matches {
+            "分析完成（只读）。请检查计划，然后确认执行整理。".into()
+        } else {
+            "分析完成（只读），但整理范围或规则已改变；须重新分析才能执行。".into()
+        });
         // 新任务加载落地前清空上一任务的旧行：action id 是各任务库各自的 rowid，
         // 旧行在此窗口内仍可交互，会把勾选写进新任务库的同 id 动作。
         ui.set_plans(Rc::new(VecModel::from(Vec::<PlanRow>::new())).into());
@@ -284,7 +321,12 @@ impl UiPump {
             &self.out,
             &self.state.borrow().plan_load,
             path,
-            ui.get_directory().to_string(),
+            if organizer_visible {
+                ui.get_directory()
+            } else {
+                ui.get_organizer_directory_draft()
+            }
+            .to_string(),
             PlanQuery::page(0, 0, filter, false),
         );
         if self.close_after_if_idle(ui) {

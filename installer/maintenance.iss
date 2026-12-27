@@ -19,8 +19,13 @@ function PayloadAttributes(Name: String): Cardinal;
 function OpenForReplacement(Name: String; Access, Share: Cardinal; Security: Integer;
   Disposition, Attributes: Cardinal; Template: Integer): Integer;
   external 'CreateFileW@kernel32.dll stdcall';
+function WriteProbeByte(Handle: Integer; var ByteValue: Byte; Count: Cardinal;
+  var Written: Cardinal; Overlapped: Integer): Boolean;
+  external 'WriteFile@kernel32.dll stdcall';
 function ReleaseFileHandle(Handle: Integer): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function ReplaceFileMarker(const Source, Destination: String; Flags: Cardinal): Boolean;
+  external 'MoveFileExW@kernel32.dll stdcall';
 function OpenKeeper(Access: Cardinal; Inherit, Id: LongInt): LongInt;
   external 'OpenProcess@kernel32.dll stdcall';
 function CheckKeeper(Handle: LongInt; TimeoutMs: Cardinal): Cardinal;
@@ -254,10 +259,18 @@ begin
   else SourceDir := SourceRoot;
   if not SameInstallPath(SourceDir, SourceRoot) and
     ((RecordedRoot = '') or not NumberedDirUnder(SourceDir, SourceRoot)) then
-    RaiseException('实际程序目录不属于已登记的旧根：' + SourceDir);
+  begin
+    // Inno 可能已经写入本轮卸载根，但实际目录仍是上一次成功发布的版本。
+    // 只沿用独立的活动目录登记，并核实旧程序映像对；不从目标目录寻找另一副本。
+    if (RecordedDir = '') or not LegacyProgramPair(SourceDir) then
+      RaiseException('实际程序目录不属于已登记的旧根：' + SourceDir);
+    SourceRoot := ExtractFileDir(SourceDir);
+    if not NumberedDirUnder(SourceDir, SourceRoot) or not FileExists(SourceDir + '\update-installed') then
+      SourceRoot := SourceDir;
+  end;
   CheckPathAncestors(SourceDir);
-  // 完整且相符的根与实际目录登记允许修复缺文件的安装；登记不完整时用程序映像对佐证。
-  if ((RecordedRoot = '') or (RecordedDir = '')) and not LegacyProgramPair(SourceDir) then Exit;
+  // 有效的原卸载根也证明旧目录；缺少实际目录登记时不能因旧主程序缺失而跳过后台核对。
+  if ((RecordedRoot = '') or RegistryKeyMissing('{#UninstallKey}')) and not LegacyProgramPair(SourceDir) then Exit;
 
   PreviousRoot := SourceRoot;
   PreviousDir := SourceDir;
@@ -317,7 +330,7 @@ begin
     if ((ErrorCode <> 32) and (ErrorCode <> 33)) or (Retry = 20) then
     begin
       Log(Format('无法替换 %s（Windows %d：%s）', [Path, ErrorCode, SysErrorMessage(ErrorCode)]));
-      RaiseException('文件仍被占用或无法写入，原程序已保留。请稍后重试。');
+      RaiseException('文件仍被占用或无法写入：' + Path + '。' + SysErrorMessage(ErrorCode));
     end;
     Sleep(100);
   end;
@@ -334,20 +347,33 @@ begin
     Result := Trim(Utf8Decode(Raw));
 end;
 
-function WriteMarker(const Path, Value: String): Boolean;
+function StoreMarker(const Path, Value, Expected: String): Boolean;
 var
   Temp: String;
+  Flags: Cardinal;
 begin
   Result := False;
+  Flags := 8; // MOVEFILE_WRITE_THROUGH；默认不覆盖。
   if FileOrDirExists(Path) then
   begin
-    Result := FileExists(Path) and (ReadMarker(Path) = Value);
-    Exit;
+    if (PayloadAttributes(Path) and $410) <> 0 then Exit;
+    if ReadMarker(Path) = Value then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if (Expected = '') or (ReadMarker(Path) <> Expected) then Exit;
+    Flags := Flags or 1; // MOVEFILE_REPLACE_EXISTING，只允许替换已核实的旧记录。
   end;
   Temp := GenerateUniqueName(ExtractFileDir(Path), '.tmp');
-  if not SaveStringToFile(Temp, Utf8Encode(Value), False) then Exit;
-  Result := RenameFile(Temp, Path);
+  if SaveStringToFile(Temp, Utf8Encode(Value), False) then
+    Result := ReplaceFileMarker(Temp, Path, Flags);
   if not Result then DeleteFile(Temp);
+end;
+
+function WriteMarker(const Path, Value: String): Boolean;
+begin
+  Result := StoreMarker(Path, Value, '');
 end;
 
 function BundledController: String;

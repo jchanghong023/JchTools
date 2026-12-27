@@ -1,6 +1,6 @@
 use super::{
     available_bytes, expected_exe, key, message, pipe_name, verified_process, ExitGuard,
-    ModuleHandler, Phase, MODULES, PAUSED,
+    Module, Phase, MODULES, PAUSED,
 };
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -11,7 +11,7 @@ use std::os::windows::{
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::Ordering, Mutex, MutexGuard, Weak};
+use std::sync::{atomic::Ordering, mpsc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -49,6 +49,7 @@ trait ExitSystem: Clock {
     }
     fn open_pipe(&self, name: &str) -> io::Result<Self::Pipe>;
     fn exited(&self, process: &Self::Process, timeout_ms: u32) -> bool;
+    fn dispatch_stop(&self, stop: impl FnOnce() + Send + 'static) -> io::Result<()>;
 }
 
 struct Windows;
@@ -123,6 +124,13 @@ fn advance_process(
 impl ExitSystem for Windows {
     type Process = OwnedHandle;
     type Pipe = File;
+
+    fn dispatch_stop(&self, stop: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name("jchtools-module-stop".into())
+            .spawn(stop)
+            .map(drop)
+    }
 
     fn snapshot(&self) -> io::Result<impl ProcessSnapshot> {
         // SAFETY: 只读进程快照，不获取终止权限。
@@ -212,12 +220,12 @@ impl<S: ExitSystem> Peer<'_, S> {
         self.decide_until(decision, self.system.now() + Duration::from_secs(10))
     }
 
+    fn send_decision(&mut self, decision: u8) -> Result<(), String> {
+        self.pipe.write_all(&[decision]).map_err(message)
+    }
+
     fn decide_until(&mut self, decision: u8, deadline: Instant) -> Result<(), String> {
-        let reply = self
-            .pipe
-            .write_all(&[decision])
-            .map_err(message)
-            .and_then(|()| self.receive_until(deadline));
+        let reply = self.send_decision(decision).and_then(|()| self.receive_until(deadline));
         check_decision(decision, reply, self.exited())
     }
 }
@@ -394,7 +402,7 @@ fn descends_from_with<S: ExitSystem>(system: &S, mut pid: u32, expected: u32) ->
 }
 
 struct LocalPreparation {
-    modules: Vec<Weak<ModuleHandler>>,
+    modules: Vec<Weak<Module>>,
     restore: bool,
     _exclusive: MutexGuard<'static, ()>,
 }
@@ -447,10 +455,18 @@ impl LocalPreparation {
     }
 
     fn phase(&self, phase: Phase) -> Result<Vec<String>, String> {
+        self.collect(|module| module.phase(phase))
+    }
+
+    fn seal(&self) -> Result<Vec<String>, String> {
+        self.collect(Module::seal)
+    }
+
+    fn collect(&self, action: impl Fn(&Module) -> super::Reply) -> Result<Vec<String>, String> {
         let mut labels = Vec::new();
         let mut errors = Vec::new();
-        for handler in self.modules.iter().filter_map(Weak::upgrade) {
-            match handler(phase) {
+        for module in self.modules.iter().filter_map(Weak::upgrade) {
+            match action(&module) {
                 Ok(result) => labels.extend(result),
                 Err(error) => errors.push(error),
             }
@@ -613,7 +629,8 @@ fn idle_windows_with(
 }
 
 fn require_idle(modules: &LocalPreparation) -> Result<(), String> {
-    let busy = modules.phase(Phase::Prepare)?;
+    // 维护检查后直接交接，不再弹出确认；取快照时就要暂停新一轮调度。
+    let busy = modules.seal()?;
     if busy.is_empty() {
         Ok(())
     } else {
@@ -641,6 +658,23 @@ pub fn coordinate_checked(
         local,
         confirm,
         waiting,
+        |_| {},
+    )
+}
+
+pub fn coordinate_progress(
+    local: impl FnOnce() -> Result<Vec<String>, String>,
+    confirm: impl FnOnce(&[String]) -> bool,
+    waiting: impl FnOnce(),
+    progress: impl FnMut(String),
+) -> Result<Option<ExitGuard>, String> {
+    coordinate_with(
+        &Windows,
+        || Ok((std::process::id(), key()?, expected_exe(false)?)),
+        local,
+        confirm,
+        waiting,
+        progress,
     )
 }
 
@@ -650,6 +684,7 @@ fn coordinate_with(
     local: impl FnOnce() -> Result<Vec<String>, String>,
     confirm: impl FnOnce(&[String]) -> bool,
     waiting: impl FnOnce(),
+    progress: impl FnMut(String),
 ) -> Result<Option<ExitGuard>, String> {
     let mut attempt = ExitAttempt::begin()?;
     let mut modules = LocalPreparation::begin()?;
@@ -683,44 +718,131 @@ fn coordinate_with(
         tracing::info!("用户取消退出");
         return Ok(None);
     }
-    if !local.is_empty() {
-        let mut refreshed = modules.phase(Phase::Prepare)?;
-        for peer in &mut peers {
-            if !peer.exited() { refreshed.extend(peer.recheck()?); }
+    let mut refreshed = modules.seal()?;
+    for peer in &mut peers {
+        if !peer.exited() {
+            refreshed.extend(peer.recheck()?);
         }
-        if refreshed.iter().any(|label| local.binary_search(label).is_err()) {
-            tracing::warn!(event = "app_exit_activity_changed", "确认期间出现未授权停止的任务");
-            return Err("确认期间出现新的任务；未停止任务，请从托盘重新发起退出".into());
-        }
+    }
+    refreshed.retain(|label| local.binary_search(label).is_err());
+    if !refreshed.is_empty() {
+        refreshed.sort_unstable();
+        refreshed.dedup();
+        tracing::warn!(event = "app_exit_activity_changed", "确认期间出现未授权停止的任务");
+        return Err(format!(
+            "确认期间出现新的任务：{}；未停止任务，请从托盘重新发起退出",
+            refreshed.join("、")
+        ));
     }
     waiting();
     modules.restore = false;
     attempt.committed = true;
-    let mut errors: Vec<_> = modules.phase(Phase::Stop).err().into_iter().collect();
-    for peer in &mut peers {
-        if let Err(error) = peer.decide(b'S') {
-            errors.push(format!("进程 {}：{error}", peer.pid));
+    drain_committed(system, &modules, &mut peers, progress)?;
+    tracing::info!("窗口和独立后台已结束");
+    attempt.finish().map(Some)
+}
+
+fn drain_committed<S: ExitSystem>(
+    system: &S,
+    modules: &LocalPreparation,
+    peers: &mut [Peer<'_, S>],
+    mut progress: impl FnMut(String),
+) -> Result<(), String> {
+    let now = system.now();
+    let mut acknowledgements = Vec::with_capacity(peers.len());
+    let mut peer_errors = Vec::new();
+    for (index, peer) in peers.iter_mut().enumerate().filter(|(_, peer)| !peer.exited()) {
+        match peer.send_decision(b'S') {
+            Ok(()) => acknowledgements.push(index),
+            Err(error) if !peer.exited() => peer_errors.push(format!("进程 {}：{error}", peer.pid)),
+            Err(_) => {}
         }
     }
-    if !errors.is_empty() {
-        return Err(errors.join("；"));
+    let mut stopping = Vec::new();
+    let mut errors = Vec::new();
+    for weak in &modules.modules {
+        let Some(module) = weak.upgrade() else { continue };
+        let name = module.name;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let span = tracing::Span::current();
+        match system.dispatch_stop(move || {
+            let _entered = span.enter();
+            let result = module.phase(Phase::Stop).map(drop);
+            drop(module);
+            let _ = tx.send(result);
+        }) {
+            Ok(()) => stopping.push((name, rx)),
+            Err(error) => errors.push(format!("{name}：无法发送停止请求：{error}")),
+        }
     }
-    let deadline = system.now() + Duration::from_secs(30);
+    // All decisions have been dispatched before any potentially slow acknowledgement.
+    let pending = pending_summary(modules, peers, &stopping, true);
+    if !pending.is_empty() {
+        progress(format!("已请求停止，正在收尾：{pending}"));
+    }
+    for index in acknowledgements {
+        let peer = &mut peers[index];
+        let reply = peer.receive_until(now + Duration::from_secs(10));
+        if let Err(error) = check_decision(b'S', reply, peer.exited()) {
+            peer_errors.push(format!("进程 {}：{error}", peer.pid));
+        }
+    }
+    let deadline = now + Duration::from_secs(30);
+    let mut last = String::new();
     loop {
-        let peer = peers.iter().find(|peer| !peer.exited());
-        if peer.is_none() && !modules.pending() {
-            break;
+        stopping.retain(|(name, reply)| match reply.try_recv() {
+            Ok(Ok(())) => false,
+            Ok(Err(error)) => {
+                errors.push(error);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                errors.push(format!("{name}：停止线程未确认结果"));
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+        });
+        if !errors.is_empty() || !peer_errors.is_empty() {
+            errors.extend(peer_errors);
+            return Err(errors.join("；"));
+        }
+        let pending = pending_summary(modules, peers, &stopping, false);
+        if pending.is_empty() {
+            return Ok(());
         }
         if system.now() >= deadline {
-            return Err(peer.map_or_else(
-                || "后台模块仍在收尾，请稍后重试".into(),
-                |peer| format!("进程 {} 仍在收尾，请稍后重试", peer.pid),
-            ));
+            return Err(format!("仍在安全收尾：{pending}；请稍后从托盘重试"));
+        }
+        if pending != last {
+            progress(format!("正在安全收尾：{pending}"));
+            last = pending;
         }
         system.sleep(Duration::from_millis(30));
     }
-    tracing::info!("窗口和独立后台已结束");
-    attempt.finish().map(Some)
+}
+
+fn pending_summary<S: ExitSystem>(
+    modules: &LocalPreparation,
+    peers: &[Peer<'_, S>],
+    stopping: &[(&str, mpsc::Receiver<Result<(), String>>)],
+    awaiting_ack: bool,
+) -> String {
+    let mut pending = Vec::new();
+    for peer in peers.iter().filter(|peer| !peer.exited()) {
+        let stage = if awaiting_ack { "等待停止回执" } else { "等待进程结束" };
+        pending.push(format!("主窗口进程 {}（{stage}）", peer.pid));
+    }
+    for (name, _) in stopping {
+        pending.push(format!("{name}（执行停止）"));
+    }
+    for module in modules.modules.iter().filter_map(Weak::upgrade) {
+        if !stopping.iter().any(|(name, _)| *name == module.name) {
+            pending.push(format!("{}（等待资源释放）", module.name));
+        }
+    }
+    pending.sort_unstable();
+    pending.dedup();
+    pending.join("、")
 }
 
 #[cfg(test)]

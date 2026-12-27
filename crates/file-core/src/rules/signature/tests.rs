@@ -269,7 +269,7 @@ fn webp_maximum_lossless_dimensions_are_detected() {
             .expect("公开签名识别成功");
         assert_eq!(detected, Some("webp"), "{width}x{height}");
         let extension = detected.expect("必须确认 WebP 类型");
-        assert!(crate::rules::extension_needs_fix("bin", extension));
+        assert!(crate::rules::extension_needs_fix("photo.bin", extension));
         assert_eq!(
             crate::rules::category_for(&format!("photo.{extension}")),
             "图片"

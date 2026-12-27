@@ -1,6 +1,7 @@
 //! git 子进程执行、输出整理与配置读取（G-04/G-05/G-14）。
 use anyhow::{bail, Context as _, Result};
 use std::{
+    cell::OnceCell,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -98,13 +99,19 @@ impl GitOutput {
 pub(super) trait GitRunner {
     fn run(&self, cwd: &Path, args: &[&str]) -> Result<GitOutput>;
 
-    fn run_with_proxy(
+    fn recovery_file(&self, cwd: &Path) -> Result<PathBuf>;
+
+    fn run_reported(
         &self,
         cwd: &Path,
         args: &[&str],
         _proxy: Option<(&str, &str)>,
+        label: &str,
+        log: &dyn Fn(&str),
     ) -> Result<GitOutput> {
-        self.run(cwd, args)
+        let out = self.run(cwd, args)?;
+        log_command_output(log, label, &out);
+        Ok(out)
     }
 
     fn proxy_env(
@@ -142,6 +149,7 @@ pub(super) trait GitRunner {
         remote: &str,
         args: &[&str],
         control: &Control,
+        log: &dyn Fn(&str),
     ) -> Result<GitOutput> {
         let operation = jchtools_foundation::logging::operation_span("git", "network");
         let _entered = operation.enter();
@@ -153,7 +161,7 @@ pub(super) trait GitRunner {
                 stage = "before_command",
                 "Git 网络操作启动前已停止"
             );
-        })?;
+        }).context(NetworkNotStarted)?;
         tracing::info!(
             event = "git_network_started",
             stage,
@@ -161,14 +169,17 @@ pub(super) trait GitRunner {
             "开始 Git 网络操作"
         );
         let result = (|| {
-            let proxy = self.proxy_env(cwd, remote, args.first() == Some(&"push"))?;
-            control.check_cancelled()?;
-            self.run_with_proxy(
+            let push = args.first() == Some(&"push");
+            let proxy = self.proxy_env(cwd, remote, push).context(NetworkNotStarted)?;
+            control.check_cancelled().context(NetworkNotStarted)?;
+            self.run_reported(
                 cwd,
                 args,
                 proxy
                     .as_ref()
                     .map(|(name, endpoint)| (*name, endpoint.as_str())),
+                if push { "git push" } else { "git fetch" },
+                log,
             )
         })();
         match &result {
@@ -204,29 +215,58 @@ pub(super) trait GitRunner {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct NetworkNotStarted;
+
+impl std::fmt::Display for NetworkNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("未启动 Git 网络命令")
+    }
+}
+
 /// 生产 runner：真实 Git 子进程（无 shell，继承用户配置与环境）。
 pub(super) struct ProcessGit<'a> {
     exe: &'a Path,
+    recovery_file: OnceCell<PathBuf>,
 }
 
 impl<'a> ProcessGit<'a> {
     pub(super) fn new(exe: &'a Path) -> Self {
-        Self { exe }
+        Self { exe, recovery_file: OnceCell::new() }
     }
 }
 
 impl GitRunner for ProcessGit<'_> {
     fn run(&self, cwd: &Path, args: &[&str]) -> Result<GitOutput> {
-        run_git_with_proxy(self.exe, cwd, args, None)
+        run_git(self.exe, cwd, args, None, None)
     }
 
-    fn run_with_proxy(
+    fn recovery_file(&self, cwd: &Path) -> Result<PathBuf> {
+        if let Some(file) = self.recovery_file.get() {
+            return Ok(file.clone());
+        }
+        let file = super::status::git_dir(self, cwd)?.join(super::recovery::STATE_FILE);
+        let _ = self.recovery_file.set(file.clone());
+        Ok(file)
+    }
+
+    fn run_reported(
         &self,
         cwd: &Path,
         args: &[&str],
         proxy: Option<(&str, &str)>,
+        label: &str,
+        log: &dyn Fn(&str),
     ) -> Result<GitOutput> {
-        run_git_with_proxy(self.exe, cwd, args, proxy)
+        let mut reporter = OutputReporter::new(label, log);
+        let result = run_git(self.exe, cwd, args, proxy, Some(&mut reporter));
+        reporter.finish();
+        if let Ok(out) = &result {
+            if let Some(note) = out.truncation_note() {
+                log(&format!("{label}：{note}"));
+            }
+        }
+        result
     }
 
     fn proxy_env(
@@ -286,11 +326,12 @@ fn git_failure_hint(stderr: &[u8]) -> &'static str {
     }
 }
 
-fn run_git_with_proxy(
+fn run_git(
     git: &Path,
     cwd: &Path,
     args: &[&str],
     proxy: Option<(&str, &str)>,
+    reporter: Option<&mut OutputReporter<'_>>,
 ) -> Result<GitOutput> {
     let operation = jchtools_foundation::logging::operation_span("git", "command");
     let _entered = operation.enter();
@@ -317,7 +358,14 @@ fn run_git_with_proxy(
     }
     jchtools_foundation::logging::child_environment(&command, &request_id);
     // G-15：停止只在命令边界生效，不能因宿主 deadline 强杀 Git/hook/filter。
-    let result = process::run_to_completion(&mut command).map(GitOutput::from_captured);
+    let result = match reporter {
+        Some(reporter) => process::run_to_completion_reporting(
+            &mut command,
+            &mut |stderr, bytes| reporter.receive(stderr, bytes),
+        ),
+        None => process::run_to_completion(&mut command),
+    }
+    .map(GitOutput::from_captured);
     match &result {
         Ok(out) if out.success => tracing::debug!(
             event = "git_command_completed",
@@ -381,9 +429,8 @@ pub(super) fn summarize(stderr: &str, stdout: &str) -> String {
 /// 有界截断（F14/G-14）：单条日志保留的最多字符数，防止异常巨大的 git 输出
 /// 刷爆界面日志容量。
 pub(super) fn bounded_text(text: &str) -> String {
-    const LIMIT: usize = 2000;
-    if text.chars().count() > LIMIT {
-        let mut cut: String = text.chars().take(LIMIT).collect();
+    if text.chars().count() > UI_OUTPUT_LIMIT {
+        let mut cut: String = text.chars().take(UI_OUTPUT_LIMIT).collect();
         cut.push_str("\n…（输出过长，已截断）");
         cut
     } else {
@@ -405,6 +452,75 @@ pub(super) fn output_log_entry(stdout: &str, stderr: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+const UI_OUTPUT_LIMIT: usize = 2000;
+
+struct OutputReporter<'a> {
+    label: &'a str,
+    log: &'a dyn Fn(&str),
+    streams: [StreamOutput; 2],
+}
+
+#[derive(Default)]
+struct StreamOutput {
+    incomplete: Vec<u8>,
+    shown: usize,
+    truncated: bool,
+}
+
+impl<'a> OutputReporter<'a> {
+    fn new(label: &'a str, log: &'a dyn Fn(&str)) -> Self {
+        Self { label, log, streams: [StreamOutput::default(), StreamOutput::default()] }
+    }
+
+    fn receive(&mut self, stderr: bool, bytes: &[u8]) {
+        self.receive_inner(stderr, bytes, false);
+    }
+
+    fn finish(&mut self) {
+        self.receive_inner(false, &[], true);
+        self.receive_inner(true, &[], true);
+    }
+
+    fn receive_inner(&mut self, stderr: bool, bytes: &[u8], finished: bool) {
+        let stream = &mut self.streams[usize::from(u8::from(stderr))];
+        if stream.truncated {
+            return;
+        }
+        let mut pending = std::mem::take(&mut stream.incomplete);
+        let bytes = if pending.is_empty() {
+            bytes
+        } else {
+            pending.extend_from_slice(bytes);
+            &pending
+        };
+        let end = if finished {
+            bytes.len()
+        } else {
+            // 一个读取块可能在 UTF-8 字符中间结束，保留未完整的最后几个字节。
+            bytes.utf8_chunks().last().map_or(bytes.len(), |chunk| {
+                let invalid = chunk.invalid();
+                if std::str::from_utf8(invalid).is_err_and(|error| error.error_len().is_none()) {
+                    bytes.len() - invalid.len()
+                } else {
+                    bytes.len()
+                }
+            })
+        };
+        stream.incomplete.extend_from_slice(&bytes[end..]);
+        let text = String::from_utf8_lossy(&bytes[..end]);
+        let remaining = UI_OUTPUT_LIMIT - stream.shown;
+        let cutoff = text.char_indices().nth(remaining).map(|(index, _)| index);
+        let shown = &text[..cutoff.unwrap_or(text.len())];
+        stream.shown += shown.chars().count();
+        stream.truncated = cutoff.is_some();
+        if !shown.is_empty() || stream.truncated {
+            let name = if stderr { "stderr" } else { "stdout" };
+            let note = if stream.truncated { "\n…（输出过长，已截断）" } else { "" };
+            (self.log)(&format!("{} 输出：\n{name}：\n{shown}{note}", self.label));
+        }
+    }
+}
+
 /// 把一次 git 命令的真实输出按「{label} 输出：」条目写入界面日志（F14/G-14）。
 /// 内部复用 [`output_log_entry`]：两流都为空时不记条目（如 add 成功通常无输出）。
 pub(super) fn log_command_output(log: &dyn Fn(&str), label: &str, out: &GitOutput) {
@@ -424,6 +540,16 @@ pub(super) fn config_get_opt(git: &dyn GitRunner, root: &Path, key: &str) -> Opt
     }
     let value = output_text(&out.stdout).trim().to_owned();
     (!value.is_empty()).then_some(value)
+}
+
+/// 安全门的布尔配置读取：只把 Git 明确报告的未设置当作关闭。
+pub(super) fn git_bool_setting(git: &dyn GitRunner, root: &Path, key: &str) -> Result<bool> {
+    let out = git.run(root, &["config", "--bool", "--get", key])?;
+    match (out.success, out.code, out.truncation_note(), output_text(&out.stdout).trim()) {
+        (true, _, None, "true") => Ok(true),
+        (true, _, None, "false") | (false, Some(1), None, "") if out.stderr.is_empty() => Ok(false),
+        _ => bail!("无法核对 Git 配置 {key}：{}", summarize(&output_text(&out.stderr), &output_text(&out.stdout))),
+    }
 }
 
 /// 读取 Git 布尔配置，由 Git 规范化 yes/on/1 等真值同义词。

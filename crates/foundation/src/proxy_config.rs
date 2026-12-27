@@ -1,5 +1,5 @@
 //! PM 分区：持久环境变量（系统级打底、用户级覆盖）与代理配置判定纯函数。
-//! 只针对四个代理变量做定向读取，不枚举无关环境变量；写入仅限用户级（PM-04）。
+//! 只保留和记录四个代理变量；写入仅限用户级（PM-04）。
 
 use std::{collections::BTreeSet, net::IpAddr};
 
@@ -10,13 +10,18 @@ use std::ptr::null_mut;
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_SUCCESS, HWND,
-        WIN32_ERROR,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA,
+        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HWND, WIN32_ERROR,
     },
-    System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
-        REG_EXPAND_SZ, REG_NONE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+    Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
+    System::{
+        Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
+        Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+            HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
+            REG_EXPAND_SZ, REG_NONE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+        },
+        Threading::{GetCurrentProcess, OpenProcessToken},
     },
     UI::WindowsAndMessaging::{
         SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
@@ -34,12 +39,57 @@ const MACHINE_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager
 #[cfg(windows)]
 const DEFAULT_VIEW: &str = "default";
 
-/// 持久环境变量快照：四个代理变量在系统级与用户级的原始值（`None` 为未设置，
-/// `Some("")` 为已设置为空值，两者必须区分）。
+/// 单个持久代理变量的原文及展开结果。读取或展开失败不等于没有设置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnvEntry<T> {
+    pub raw: Option<T>,
+    pub expanded: Option<T>,
+    pub unavailable: bool,
+}
+
+impl<T> EnvEntry<T> {
+    pub const fn plain(raw: Option<T>) -> Self {
+        Self {
+            raw,
+            expanded: None,
+            unavailable: false,
+        }
+    }
+}
+
+impl EnvEntry<String> {
+    pub fn borrowed(&self) -> EnvEntry<&str> {
+        EnvEntry {
+            raw: self.raw.as_deref(),
+            expanded: self.expanded.as_deref(),
+            unavailable: self.unavailable,
+        }
+    }
+}
+
+impl<'a> EnvEntry<&'a str> {
+    pub fn owned(self) -> EnvEntry<String> {
+        EnvEntry {
+            raw: self.raw.map(str::to_owned),
+            expanded: self.expanded.map(str::to_owned),
+            unavailable: self.unavailable,
+        }
+    }
+
+    pub fn current(self) -> Option<&'a str> {
+        if self.unavailable {
+            None
+        } else {
+            self.expanded.or(self.raw)
+        }
+    }
+}
+
+/// 四个代理变量在系统级与用户级的持久快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PersistedEnv {
-    machine: [Option<String>; 4],
-    user: [Option<String>; 4],
+    machine: [EnvEntry<String>; 4],
+    user: [EnvEntry<String>; 4],
 }
 
 /// 合并后的生效值（PM-03）：同名项用户级覆盖系统级。
@@ -101,23 +151,32 @@ impl PersistedEnv {
         snapshot
     }
 
+    pub fn machine(&self, name: &str) -> EnvEntry<&str> {
+        name_index(name).map_or_else(EnvEntry::default, |index| self.machine[index].borrowed())
+    }
+
+    pub fn user(&self, name: &str) -> EnvEntry<&str> {
+        name_index(name).map_or_else(EnvEntry::default, |index| self.user[index].borrowed())
+    }
+
     pub fn machine_value(&self, name: &str) -> Option<&str> {
-        name_index(name).and_then(|index| self.machine[index].as_deref())
+        self.machine(name).raw
     }
 
     pub fn user_value(&self, name: &str) -> Option<&str> {
-        name_index(name).and_then(|index| self.user[index].as_deref())
+        self.user(name).raw
     }
 
     pub fn effective(&self, name: &str) -> Option<EffectiveVar<'_>> {
         let index = name_index(name)?;
-        if let Some(value) = self.user[index].as_deref() {
-            Some(EffectiveVar {
+        let user = self.user[index].borrowed();
+        if user.unavailable || user.raw.is_some() {
+            user.current().map(|value| EffectiveVar {
                 value,
                 from_user: true,
             })
         } else {
-            self.machine[index].as_deref().map(|value| EffectiveVar {
+            self.machine[index].borrowed().current().map(|value| EffectiveVar {
                 value,
                 from_user: false,
             })
@@ -126,11 +185,11 @@ impl PersistedEnv {
 }
 
 #[cfg(windows)]
-fn present_names(values: &[Option<String>; 4]) -> String {
+fn present_names(values: &[EnvEntry<String>; 4]) -> String {
     PROXY_ENV_NAMES
         .iter()
         .zip(values.iter())
-        .filter_map(|(name, value)| value.as_ref().map(|_| *name))
+        .filter_map(|(name, value)| value.raw.as_ref().map(|_| *name))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -178,6 +237,7 @@ struct RegistryApi {
     ) -> WIN32_ERROR,
     remove: unsafe extern "system" fn(HKEY, *const u16) -> WIN32_ERROR,
     broadcast: unsafe extern "system" fn(HWND, u32, usize, isize, u32, u32, *mut usize) -> isize,
+    fresh_environment: fn(bool) -> [Option<String>; 4],
 }
 
 #[cfg(windows)]
@@ -188,6 +248,7 @@ const WINDOWS_REGISTRY: RegistryApi = RegistryApi {
     set: RegSetValueExW,
     remove: RegDeleteValueW,
     broadcast: SendMessageTimeoutW,
+    fresh_environment,
 };
 
 #[cfg(windows)]
@@ -323,7 +384,7 @@ fn read_value_failed(
         stage,
         status,
         state,
-        decision = "use_other_scope_or_unset",
+        decision = "report_unavailable",
         elapsed_ms = crate::logging::elapsed_ms(started),
         "无法读取持久环境变量值"
     );
@@ -477,8 +538,84 @@ fn broadcast_environment_change(registry: &RegistryApi) {
     }
 }
 
+/// Windows 在创建用户环境块时按系统级到用户级的顺序展开，不借用当前进程旧值。
 #[cfg(windows)]
-fn read_scope(registry: &RegistryApi, machine: bool, operation_id: &str) -> [Option<String>; 4] {
+fn fresh_environment(machine: bool) -> [Option<String>; 4] {
+    let started = std::time::Instant::now();
+    let mut token = null_mut();
+    let mut block = null_mut();
+    if !machine {
+        // SAFETY: 当前进程伪句柄只传给 OpenProcessToken，不释放。
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: token 是有效的输出地址；成功取得的句柄由本函数释放。
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &raw mut token) } == 0
+        {
+            fresh_environment_error(machine, "open_token", started);
+            return Default::default();
+        }
+    }
+    // SAFETY: block 是有效的输出地址；空 token 只生成系统级值。FALSE 不继承旧环境。
+    let created = unsafe { CreateEnvironmentBlock(&raw mut block, token, 0) } != 0;
+    if !created {
+        fresh_environment_error(machine, "create_block", started);
+    }
+    if !token.is_null() {
+        // SAFETY: token 是本函数独占的成功打开的句柄。
+        unsafe { CloseHandle(token) };
+    }
+    if !created {
+        return Default::default();
+    }
+
+    let mut values = std::array::from_fn(|_| None);
+    let mut entry = block.cast::<u16>();
+    // 系统返回以双 NUL 结束的 UTF-16 字符串表。遍历名称，只保留代理值。
+    // SAFETY: 在整表终止符前，每个 entry 都指向一条有效的 NUL 结尾字符串。
+    while unsafe { *entry } != 0 {
+        let mut len = 0;
+        // SAFETY: 当前条目有效且以 NUL 结束，遇到终止符即停止。
+        while unsafe { *entry.wrapping_add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: 前一循环刚确认长度，且 `block` 尚未释放。
+        let units = unsafe { std::slice::from_raw_parts(entry, len) };
+        if let Some(separator) = units.iter().position(|unit| *unit == u16::from(b'=')) {
+            if let Some(index) = PROXY_ENV_NAMES.iter().position(|name| {
+                name.len() == separator
+                    && name.bytes().zip(&units[..separator]).all(|(lower, &unit)| {
+                        unit == u16::from(lower) || unit == u16::from(lower.to_ascii_uppercase())
+                    })
+            }) {
+                values[index] = String::from_utf16(&units[separator + 1..]).ok();
+            }
+        }
+        entry = entry.wrapping_add(len + 1);
+    }
+    // SAFETY: 成功取得的环境块由本函数独占，已复制要保留的值，不再借用内存。
+    unsafe { DestroyEnvironmentBlock(block) };
+    tracing::info!(
+        event = "persisted_env_block_loaded",
+        scope = if machine { "machine" } else { "user" },
+        elapsed_ms = crate::logging::elapsed_ms(started),
+        "已读取新终端的环境块"
+    );
+    values
+}
+
+#[cfg(windows)]
+fn fresh_environment_error(machine: bool, stage: &'static str, started: std::time::Instant) {
+    tracing::warn!(
+        event = "persisted_env_block_failed",
+        scope = if machine { "machine" } else { "user" },
+        stage,
+        status = std::io::Error::last_os_error().raw_os_error(),
+        elapsed_ms = crate::logging::elapsed_ms(started),
+        "无法读取新终端的环境块"
+    );
+}
+
+#[cfg(windows)]
+fn read_scope(registry: &RegistryApi, machine: bool, operation_id: &str) -> [EnvEntry<String>; 4] {
     let (root, subkey) = env_key_location(machine);
     let key = match open_scope(registry, machine, KEY_READ) {
         Ok(key) => key,
@@ -495,10 +632,47 @@ fn read_scope(registry: &RegistryApi, machine: bool, operation_id: &str) -> [Opt
                 state = registry_error_state(status),
                 "打开持久环境变量注册表键失败"
             );
-            return [None, None, None, None];
+            return std::array::from_fn(|_| EnvEntry {
+                unavailable: !matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND),
+                ..EnvEntry::default()
+            });
         }
     };
-    PROXY_ENV_NAMES.map(|name| read_value(&key, machine, name, operation_id))
+    let mut values = PROXY_ENV_NAMES.map(|name| read_value(&key, machine, name, operation_id));
+    drop(key);
+    let needs_expansion = values.iter().any(|result| {
+        matches!(result, Ok(Some((_, REG_EXPAND_SZ))))
+    });
+    let mut expanded = if needs_expansion {
+        (registry.fresh_environment)(machine)
+    } else {
+        Default::default()
+    };
+    std::array::from_fn(|index| match std::mem::replace(&mut values[index], Ok(None)) {
+        Ok(Some((raw, REG_EXPAND_SZ))) => {
+            let expanded = expanded[index].take().or_else(|| raw.is_empty().then(String::new));
+            let name = PROXY_ENV_NAMES[index];
+            tracing::info!(
+                event = "persisted_env_expanded",
+                operation_id,
+                scope = if machine { "machine" } else { "user" },
+                value_name = name,
+                success = expanded.is_some(),
+                endpoint = expanded.as_deref().map(|value| sanitized_value(name, value)),
+                "读取新进程环境中的可展开代理值"
+            );
+            EnvEntry {
+                raw: Some(raw),
+                unavailable: expanded.is_none(),
+                expanded,
+            }
+        }
+        Ok(value) => EnvEntry::plain(value.map(|(raw, _)| raw)),
+        Err(()) => EnvEntry {
+            unavailable: true,
+            ..EnvEntry::default()
+        },
+    })
 }
 
 #[cfg(windows)]
@@ -507,7 +681,7 @@ fn read_value(
     machine: bool,
     name: &str,
     operation_id: &str,
-) -> Option<String> {
+) -> Result<Option<(String, REG_VALUE_TYPE)>, ()> {
     // 解析前先进入逐值范围，失败事件也能带齐根键、子键、视图、值名与类型。
     let _scope = env_registry_scope(machine, name, "REG_SZ", operation_id);
     let started = std::time::Instant::now();
@@ -527,12 +701,12 @@ fn read_value(
     };
     if status == ERROR_FILE_NOT_FOUND {
         read_value_completed(machine, name, "REG_SZ", status, "missing", started);
-        return None;
+        return Ok(None);
     }
     if status != ERROR_SUCCESS {
         let state = registry_error_state(status);
         read_value_failed(machine, name, "REG_SZ", "size", status, state, started);
-        return None;
+        return Err(());
     }
     let value_type = registry_type_name(kind);
     if kind != REG_SZ && kind != REG_EXPAND_SZ {
@@ -545,7 +719,7 @@ fn read_value(
             "type_mismatch",
             started,
         );
-        return None;
+        return Ok(None);
     }
     if size % 2 != 0 {
         read_value_failed(
@@ -557,7 +731,7 @@ fn read_value(
             "invalid_data",
             started,
         );
-        return None;
+        return Err(());
     }
     let capacity = (size as usize / 2).max(1);
     let mut buffer = vec![0_u16; capacity];
@@ -574,12 +748,12 @@ fn read_value(
     };
     if status == ERROR_FILE_NOT_FOUND {
         read_value_completed(machine, name, value_type, status, "missing", started);
-        return None;
+        return Ok(None);
     }
     if status != ERROR_SUCCESS {
         let state = registry_error_state(status);
         read_value_failed(machine, name, value_type, "value", status, state, started);
-        return None;
+        return Err(());
     }
     let value_type = registry_type_name(kind);
     if kind != REG_SZ && kind != REG_EXPAND_SZ {
@@ -592,7 +766,7 @@ fn read_value(
             "type_mismatch",
             started,
         );
-        return None;
+        return Ok(None);
     }
     let Some(units) = (size % 2 == 0)
         .then_some(size as usize / 2)
@@ -607,7 +781,7 @@ fn read_value(
             "invalid_data",
             started,
         );
-        return None;
+        return Err(());
     };
     let Some(value) = decode_registry_value(status, kind, units) else {
         read_value_failed(
@@ -619,11 +793,11 @@ fn read_value(
             "invalid_data",
             started,
         );
-        return None;
+        return Err(());
     };
     let state = if value.is_empty() { "empty" } else { "present" };
     read_value_completed(machine, name, value_type, status, state, started);
-    Some(value)
+    Ok(Some((value, kind)))
 }
 
 /// 注册表字符串值解码：只接受 REG_SZ/REG_EXPAND_SZ，截至首个 NUL。
@@ -636,7 +810,7 @@ fn decode_registry_value(status: u32, kind: u32, buffer: &[u16]) -> Option<Strin
         .iter()
         .position(|unit| *unit == 0)
         .unwrap_or(buffer.len());
-    Some(String::from_utf16_lossy(&buffer[..end]))
+    String::from_utf16(&buffer[..end]).ok()
 }
 
 #[cfg(windows)]
@@ -677,7 +851,7 @@ impl ProxyCheck {
 #[must_use]
 pub fn normalize_proxy(value: &str) -> Option<String> {
     let raw = value.trim();
-    let (scheme, rest) = raw.split_once("://")?;
+    let (scheme, rest) = raw.split_once("://").unwrap_or(("http", raw));
     let scheme = scheme.to_ascii_lowercase();
     if !matches!(
         scheme.as_str(),
@@ -753,27 +927,6 @@ pub fn check_endpoint(desired: Option<&str>, actual: Option<&str>) -> ProxyCheck
     }
 }
 
-/// 系统代理按目标协议选端点：https 优先 https、其次 socks、其次 http；http 反之。
-/// 与 `SystemProxy::endpoint_for_url` 的回退顺序一致，但不判定例外表。
-#[must_use]
-pub fn endpoint_for_scheme(proxy: &SystemProxy, scheme: &str) -> Option<String> {
-    if !proxy.is_enabled() {
-        return None;
-    }
-    if scheme.eq_ignore_ascii_case("https") {
-        proxy
-            .https_endpoint()
-            .or(proxy.socks_endpoint())
-            .or(proxy.http_endpoint())
-    } else {
-        proxy
-            .http_endpoint()
-            .or(proxy.socks_endpoint())
-            .or(proxy.https_endpoint())
-    }
-    .map(ToOwned::to_owned)
-}
-
 #[derive(Default)]
 struct NoProxyRules {
     all: bool,
@@ -796,18 +949,26 @@ impl NoProxyRules {
     }
 
     fn covers_network(&self, (ip, bits): (IpAddr, u8)) -> bool {
-        self.all
-            || self.networks.iter().any(|&(base, prefix)| {
-                if prefix == 0 || bits == 0 {
-                    return (base, prefix) == (ip, bits);
-                }
-                let common = match (base, ip) {
-                    (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
-                    (IpAddr::V6(a), IpAddr::V6(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
-                    _ => return false,
-                };
-                prefix <= bits && u32::from(prefix) <= common
-            })
+        if bits == 0 {
+            return self.networks.contains(&(ip, bits));
+        }
+        let (mut uncovered, end) = network_bounds(ip, bits);
+        for &(base, prefix) in self.networks.range(..=(network_address(ip, end), u8::MAX)) {
+            if prefix == 0 || base.is_ipv4() != ip.is_ipv4() {
+                continue;
+            }
+            let (start, last) = network_bounds(base, prefix);
+            if start > uncovered {
+                return false;
+            }
+            if last >= end {
+                return true;
+            }
+            if last >= uncovered {
+                uncovered = last + 1;
+            }
+        }
+        false
     }
 
     fn covers(&self, other: &Self) -> bool {
@@ -862,6 +1023,24 @@ fn address_bits(address: IpAddr) -> u8 {
     }
 }
 
+fn network_bounds(address: IpAddr, prefix: u8) -> (u128, u128) {
+    let bits = match address {
+        IpAddr::V4(address) => u128::from(address.to_bits()),
+        IpAddr::V6(address) => address.to_bits(),
+    };
+    let mask = (1_u128 << (address_bits(address) - prefix)) - 1;
+    (bits & !mask, bits | mask)
+}
+
+fn network_address(family: IpAddr, bits: u128) -> IpAddr {
+    if family.is_ipv4() {
+        let bytes = bits.to_be_bytes();
+        IpAddr::from([bytes[12], bytes[13], bytes[14], bytes[15]])
+    } else {
+        IpAddr::from(bits.to_be_bytes())
+    }
+}
+
 fn insert_curl_token(rules: &mut NoProxyRules, token: &str) -> Option<()> {
     if let Some((address, bits)) = token.split_once('/') {
         if bits.is_empty() || !bits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -872,8 +1051,13 @@ fn insert_curl_token(rules: &mut NoProxyRules, token: &str) -> Option<()> {
         if bits > address_bits(address) {
             return None;
         }
-        // 保留原掩码，不把 /0 当成全局通配。
-        rules.networks.insert((address, bits));
+        // /0 仍保留原掩码；其余网络规范到首地址，才能按地址顺序合并相邻范围。
+        let base = if bits == 0 {
+            address
+        } else {
+            network_address(address, network_bounds(address, bits).0)
+        };
+        rules.networks.insert((base, bits));
     } else if let Ok(address) = token.parse::<IpAddr>() {
         rules.networks.insert((address, address_bits(address)));
     } else {
@@ -1298,13 +1482,13 @@ mod tests {
                 None,
                 Some("socks5://old:1080".into()),
                 None,
-            ],
+            ].map(EnvEntry::plain),
             user: [
                 Some("http://new:8080".into()),
                 None,
                 None,
                 Some(".corp.example".into()),
-            ],
+            ].map(EnvEntry::plain),
         };
         let http = env.effective("HTTP_PROXY").expect("应有 http 生效值");
         assert_eq!(http.value, "http://new:8080");
@@ -1324,7 +1508,7 @@ mod tests {
         assert_eq!(check_endpoint(desired, Some("")), ProxyCheck::Empty);
         assert_eq!(
             check_endpoint(desired, Some("127.0.0.1:7890")),
-            ProxyCheck::Malformed
+            ProxyCheck::Ok
         );
         assert_eq!(
             check_endpoint(desired, Some("http://127.0.0.1:7890/path")),
@@ -1498,8 +1682,8 @@ mod tests {
             normalize_proxy("http://2001:db8::1"),
             Some("http://2001:db8::1:".to_string())
         );
+        assert_eq!(normalize_proxy("h:8080").as_deref(), Some("http://h:8080"));
         for invalid in [
-            "h:8080",
             "ftp://h:21",
             "http://h:8080/path",
             "http://h:8080?query",
@@ -1537,40 +1721,40 @@ mod tests {
     #[test]
     fn endpoint_for_scheme_fallback_orders() {
         let disabled = SystemProxy::default();
-        assert_eq!(endpoint_for_scheme(&disabled, "https"), None);
+        assert_eq!(disabled.proxy_for_scheme("https"), None);
         let all = system("http=h1:80;https=h2:443;socks=h3:1080", None);
         assert_eq!(
-            endpoint_for_scheme(&all, "HTTPS").as_deref(),
+            all.proxy_for_scheme("HTTPS"),
             Some("http://h2:443")
         );
         assert_eq!(
-            endpoint_for_scheme(&all, "http").as_deref(),
+            all.proxy_for_scheme("http"),
             Some("http://h1:80")
         );
         let socks_https = system("https=h2:443;socks=h3:1080", None);
         assert_eq!(
-            endpoint_for_scheme(&socks_https, "http").as_deref(),
+            socks_https.proxy_for_scheme("http"),
             Some("socks5://h3:1080"),
             "http 目标其次选 socks，最后才选 https"
         );
         let socks_http = system("http=h1:80;socks=h3:1080", None);
         assert_eq!(
-            endpoint_for_scheme(&socks_http, "https").as_deref(),
+            socks_http.proxy_for_scheme("https"),
             Some("socks5://h3:1080")
         );
         let https_only = system("https=h2:443", None);
         assert_eq!(
-            endpoint_for_scheme(&https_only, "gopher").as_deref(),
-            Some("http://h2:443"),
-            "未知 scheme 走 http 回退顺序"
+            https_only.proxy_for_scheme("gopher"),
+            None,
+            "非 HTTP(S) 不适用此代理"
         );
     }
 
     #[test]
     fn persisted_accessors_handle_unknown_and_user_scopes() {
         let env = PersistedEnv {
-            machine: [Some("m-http".into()), None, None, None],
-            user: [None, Some("u-https".into()), None, None],
+            machine: [Some("m-http".into()), None, None, None].map(EnvEntry::plain),
+            user: [None, Some("u-https".into()), None, None].map(EnvEntry::plain),
         };
         assert_eq!(env.user_value("https_proxy"), Some("u-https"));
         assert_eq!(env.user_value("HTTPS_PROXY"), Some("u-https"));
@@ -1592,6 +1776,23 @@ mod tests {
         assert!(write_user_proxy_var("PATH", Some("x")).is_err());
         assert!(write_user_proxy_var("http_proxy ", None).is_err());
         assert!(write_user_proxy_var("", Some("x")).is_err());
+    }
+
+    #[test]
+    fn curl_cidr_comparison_covers_adjacent_prefixes_without_accepting_gaps() {
+        let proxy = system("proxy:8080", Some("192.168.*"));
+        assert_eq!(
+            check_no_proxy(&proxy, Some("192.168.128.0/17,192.168.0.0/17")),
+            ProxyCheck::Ok
+        );
+        assert_eq!(
+            check_no_proxy(&proxy, Some("192.168.0.0/17,192.168.192.0/18")),
+            ProxyCheck::Mismatch
+        );
+        assert_eq!(
+            check_no_proxy(&proxy, Some("192.168.0.0/17,192.168.128.0/17,192.169.0.0/16")),
+            ProxyCheck::Mismatch
+        );
     }
 
     #[test]

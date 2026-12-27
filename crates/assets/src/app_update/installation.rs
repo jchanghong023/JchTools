@@ -16,11 +16,11 @@ const WIZARD_ATTEMPTS: u32 = 300;
 #[cfg(any(windows, test))]
 const WIZARD_INTERVAL: Duration = Duration::from_millis(100);
 
-struct InstallWait(PathBuf);
+pub(super) struct InstallWait(PathBuf);
 
 impl InstallWait {
-    fn begin(dir: &Path) -> io::Result<Self> {
-        let path = dir.join(super::INSTALL_WAIT);
+    pub(super) fn begin(dir: &Path, marker: &str) -> io::Result<Self> {
+        let path = dir.join(marker);
         OpenOptions::new().write(true).create(true).truncate(false).open(&path)?;
         Ok(Self(path))
     }
@@ -134,10 +134,12 @@ pub(super) fn settle(dir: &Path, running: impl FnOnce(&Path) -> io::Result<bool>
         match running(&dir.join(&attempt.package)) {
             Ok(true) => return true,
             Ok(false) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => {
-                // 检查失败不是进程仍存活的证据。已有向导还会以本会话的互斥量拒绝重复执行。
+                // 不能确认原进程是否存在时，保留此次尝试与回执。
                 tracing::warn!(event = "update_installer_probe_failed", %operation_id, %error,
-                    disposition = "defer_to_installer_mutex");
+                    disposition = "retain_pending_attempt");
+                return true;
             }
         }
     }
@@ -226,7 +228,7 @@ fn launch_with(
     let _pins = dir.ancestors().take(3).map(pin).collect::<Result<Vec<_>, _>>()
         .inspect_err(|reason| log_update_failure("install", "pin_cache", reason))?;
     // 在途自动检查在安全点看到该标记后会尽快结束并释放更新锁。
-    let _install_wait = InstallWait::begin(dir).ok();
+    let _install_wait = InstallWait::begin(dir, super::INSTALL_WAIT).ok();
     let _guard = retry_transient(
         "acquire_install_lock",
         || match lock(dir) {
@@ -427,13 +429,22 @@ fn command(package: &Path, args: [&str; 2], detached: bool) -> io::Result<u32> {
 }
 
 #[cfg(windows)]
-fn install_with(version: &str, detached: bool) -> Result<(), String> {
+fn install_with(version: &str, detached: bool, on_launch: impl FnOnce()) -> Result<(), String> {
     let dir = directory().inspect_err(|reason| log_update_failure("install", "cache_directory", reason))?;
+    let mut on_launch = Some(on_launch);
     launch_and_confirm(
         &dir,
         version,
         process::running,
-        |package, args| command(package, args, detached),
+        |package, args| {
+            let result = command(package, args, detached);
+            if result.is_ok() {
+                if let Some(on_launch) = on_launch.take() {
+                    on_launch();
+                }
+            }
+            result
+        },
         process::visible_window,
         process::alive,
         std::thread::sleep,
@@ -465,13 +476,13 @@ fn launch_and_confirm(
 
 #[cfg(windows)]
 pub fn install(version: &str) -> Result<(), String> {
-    install_with(version, false)
+    install_with(version, false, || ())
 }
 
 /// 常驻后台位于关闭即终止的作业中，必须用脱离作业的方式启动安装器。
 #[cfg(windows)]
-pub fn install_detached(version: &str) -> Result<(), String> {
-    install_with(version, true)
+pub fn install_detached(version: &str, on_launch: impl FnOnce()) -> Result<(), String> {
+    install_with(version, true, on_launch)
 }
 
 #[cfg(not(windows))]
@@ -480,7 +491,7 @@ pub fn install(_: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn install_detached(_: &str) -> Result<(), String> {
+pub fn install_detached(_: &str, _: impl FnOnce()) -> Result<(), String> {
     Err("当前平台不支持自动安装".into())
 }
 
@@ -555,7 +566,8 @@ mod process {
                 Ok(path) if path.as_path() == package || path.canonicalize().ok()
                     .is_some_and(|actual| package.canonicalize().is_ok_and(|expected| actual == expected)) => return Ok(true),
                 Ok(_) => (), // 同名但不是本安装缓存中的可执行文件。
-                Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) => (),
                 Err(error) => unknown = Some(error),
             }
         }
@@ -750,7 +762,7 @@ mod tests {
         assert_eq!(waits, RETRY_ATTEMPTS - 1);
         assert!(!dir.join(ATTEMPT).exists());
         assert!(package.is_file(), "等待失败不得删除已验证安装包");
-        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert_eq!(observe(dir)?.installable.as_deref(), Some(version));
         assert!(
             events.iter().any(|event| event.contains("event=update_installer_retry_exhausted")
                 && event.contains("stage=acquire_install_lock")
@@ -850,7 +862,7 @@ mod tests {
         assert_eq!(waits, RETRY_ATTEMPTS - 1);
         assert!(!dir.join(ATTEMPT).exists());
         assert!(package.is_file(), "占用失败不得删除已验证安装包");
-        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert_eq!(observe(dir)?.installable.as_deref(), Some(version));
         assert!(
             events.iter().any(|event| event.contains("event=update_installer_retry_exhausted")
                 && event.contains("stage=verify_installer")),
@@ -1083,7 +1095,7 @@ mod tests {
         ).unwrap_err();
         assert!(error.contains("os error 50"), "{error}");
         assert!(!error.contains("更新缓存"), "{error}");
-        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert_eq!(observe(dir)?.installable.as_deref(), Some(version));
         Ok(())
     }
 
@@ -1103,7 +1115,7 @@ mod tests {
             |_| panic!("永久错误不等待"),
         ).unwrap_err();
         assert!(error.contains("拒绝启动"));
-        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert_eq!(observe(dir)?.installable.as_deref(), Some(version));
         Ok(())
     }
 
@@ -1121,7 +1133,7 @@ mod tests {
         assert!(!settle(dir, |_| Ok(false)));
         assert_eq!(fs::read_to_string(receipt).map_err(io_error)?, data);
         assert!(!dir.join(format!("installer-{}.outcome", id.simple())).exists());
-        assert_eq!(observe(dir)?, Status::Ready(version.into()));
+        assert_eq!(observe(dir)?.installable.as_deref(), Some(version));
         Ok(())
     }
 

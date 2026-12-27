@@ -1,10 +1,10 @@
 //! 事件泵的界面与后台入口。只依赖读写属性，不创建测试窗口。
 use super::super::{
-    apply_codeagent_messages, apply_plan_readiness, ensure_snap_supervisor, exit_stopping,
+    apply_codeagent_messages, apply_plan_readiness, ensure_snap_supervisor,
     launch_markdown_conversion, load_plan_state, markdown, request_fail_page, settings,
-    start_markdown_readiness, wake_event_loop, AppWindow, Arc, EventSender, FailRow, Instant,
-    ModelRc, PageKey, PathBuf, PlanLoadSync, PlanQuery, PlanRow, PlanSnapshot, Rc, RefCell, RuleRow,
-    SharedString, State, ToolRow,
+    start_markdown_readiness, wake_event_loop, AppWindow, Arc, ComponentHandle, EventSender, FailRow,
+    Instant, ModelRc, PageKey, PathBuf, PlanLoadSync, PlanQuery, PlanRow, PlanSnapshot, Rc, RefCell,
+    RuleRow, SharedString, State, ToolRow,
 };
 use super::super::{
     codeagent::set_codeagent_observing, ui_pump_events_plan::recompute_plan_async,
@@ -19,6 +19,8 @@ macro_rules! pump_properties {
             fn wake(&self);
             fn quit(&self);
             fn stopping(&self) -> bool;
+            fn managed_close(&self) -> bool;
+            fn credential_page_visible(&self) -> bool;
             fn pump_codeagent(&self, state: &Rc<RefCell<State>>);
             fn observe_codeagent(&self, state: &Rc<RefCell<State>>, observing: bool);
             fn sharing_due(&self, state: &State) -> Option<Instant>;
@@ -38,7 +40,23 @@ macro_rules! pump_properties {
             $(pump_properties!(@window get $get $ty); pump_properties!(@window set $set $ty);)*
             fn wake(&self) { wake_event_loop(); }
             fn quit(&self) { let _ = slint::quit_event_loop(); }
-            fn stopping(&self) -> bool { exit_stopping() }
+            fn stopping(&self) -> bool {
+                #[cfg(windows)]
+                { super::super::app_exit::stopping() }
+                #[cfg(not(windows))]
+                { super::super::exit_stopping() }
+            }
+            fn managed_close(&self) -> bool {
+                #[cfg(windows)]
+                { super::super::app_exit::has_window_coordinator() }
+                #[cfg(not(windows))]
+                { false }
+            }
+            fn credential_page_visible(&self) -> bool {
+                self.get_active_page() == PageKey::CodeAgent
+                    && self.global::<jchtools_ui::CodeAgentSharing<'_>>().get_tab() == 4
+                    && !self.window().is_minimized()
+            }
             fn pump_codeagent(&self, state: &Rc<RefCell<State>>) {
                 apply_codeagent_messages(self, state);
                 state.borrow_mut().codeagent_sharing.pump(self);
@@ -77,6 +95,7 @@ macro_rules! pump_properties {
             $(pub(in crate::gui) $field: RefCell<$ty>,)*
             pub(super) effects: RefCell<Vec<Effect>>,
             pub(super) stopping: std::cell::Cell<bool>,
+            pub(super) credential_visible: std::cell::Cell<bool>,
             pub(super) sharing_deadline: std::cell::Cell<Option<Instant>>,
         }
 
@@ -86,6 +105,10 @@ macro_rules! pump_properties {
             fn wake(&self) { self.record(Effect::Wake); }
             fn quit(&self) { self.record(Effect::Quit); }
             fn stopping(&self) -> bool { self.stopping.get() }
+            fn managed_close(&self) -> bool { false }
+            fn credential_page_visible(&self) -> bool {
+                self.get_active_page() == PageKey::CodeAgent && self.credential_visible.get()
+            }
             fn pump_codeagent(&self, _: &Rc<RefCell<State>>) {}
             fn observe_codeagent(&self, _: &Rc<RefCell<State>>, observing: bool) {
                 self.record(Effect::ObserveCodeAgent(observing));
@@ -125,12 +148,12 @@ pump_properties! {
     active_page: (PageKey) get_active_page set_active_page;
     active_page_title: (SharedString) _ set_active_page_title;
     busy: (bool) get_busy set_busy;
-    codeagent_status: (SharedString) _ set_codeagent_status;
     confirm_kind: (i32) get_confirm_kind set_confirm_kind;
     confirm_pending: (bool) _ set_confirm_pending;
     confirm_text: (SharedString) _ set_confirm_text;
     convert_detail_open: (bool) _ set_convert_detail_open;
     convert_detail_text: (SharedString) _ set_convert_detail_text;
+    convert_start_error: (SharedString) _ set_convert_start_error;
     convert_initializing: (bool) get_convert_initializing set_convert_initializing;
     convert_log_text: (SharedString) _ set_convert_log_text;
     convert_metrics: (SharedString) _ set_convert_metrics;
@@ -141,12 +164,12 @@ pump_properties! {
     convert_runtime_confirmed: (bool) _ set_convert_runtime_confirmed;
     convert_runtime_dir: (SharedString) _ set_convert_runtime_dir;
     convert_runtime_saving: (bool) get_convert_runtime_saving set_convert_runtime_saving;
-    convert_status: (SharedString) _ set_convert_status;
+    convert_status: (SharedString) get_convert_status set_convert_status;
     directory: (SharedString) get_directory set_directory;
     error_text: (SharedString) get_error_text set_error_text;
     extract_directory_draft: (SharedString) get_extract_directory_draft set_extract_directory_draft;
     fail_next_enabled: (bool) _ set_fail_next_enabled;
-    fail_page_label: (SharedString) _ set_fail_page_label;
+    fail_page_label: (SharedString) get_fail_page_label set_fail_page_label;
     fail_prev_enabled: (bool) _ set_fail_prev_enabled;
     fail_ready: (bool) get_fail_ready set_fail_ready;
     fail_rows: (ModelRc<FailRow>) _ set_fail_rows;
@@ -161,9 +184,10 @@ pump_properties! {
     git_total: (i32) _ set_git_total;
     git_upstream: (SharedString) _ set_git_upstream;
     has_task: (bool) get_has_task set_has_task;
+    log_expanded: (bool) get_log_expanded _;
     log_text: (SharedString) _ set_log_text;
     md_subpage: (i32) _ set_md_subpage;
-    metrics: (SharedString) _ set_metrics;
+    metrics: (SharedString) get_metrics set_metrics;
     notice_text: (SharedString) get_notice_text set_notice_text;
     organizer_directory_draft: (SharedString) get_organizer_directory_draft set_organizer_directory_draft;
     panel: (i32) get_panel set_panel;
@@ -178,11 +202,12 @@ pump_properties! {
     plan_page_label: (SharedString) _ set_plan_page_label;
     plan_prev_enabled: (bool) _ set_plan_prev_enabled;
     plans: (ModelRc<PlanRow>) get_plans set_plans;
-    progress: (f32) _ set_progress;
-    progress_note: (SharedString) _ set_progress_note;
+    progress: (f32) get_progress set_progress;
+    progress_note: (SharedString) get_progress_note set_progress_note;
     quarantined_count: (i32) _ set_quarantined_count;
     ready: (bool) get_ready set_ready;
     rules: (ModelRc<RuleRow>) get_rules set_rules;
+    runtime_tool: (PageKey) _ set_runtime_tool;
     section: (i32) _ set_section;
     settings_audio_failed: (bool) _ set_settings_audio_failed;
     settings_audio_model_status: (SharedString) _ set_settings_audio_model_status;
@@ -222,6 +247,7 @@ pump_properties! {
     snap_service_status: (SharedString) _ set_snap_service_status;
     snap_task: (SharedString) _ set_snap_task;
     status: (SharedString) get_status set_status;
+    task_feedback: (SharedString) _ set_task_feedback;
     summary: (SharedString) get_summary set_summary;
     system_dark: (bool) _ set_system_dark;
     theme: (i32) _ set_theme;

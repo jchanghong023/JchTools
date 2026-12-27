@@ -1,13 +1,15 @@
+use super::dedup::deletion_rules;
+use anyhow::Result;
 use jchtools_file_core::{
     config::Config,
     fsutil::{self, fold_rel as fold},
     model::ActionKind,
     rules,
+    scan::ScopeFilter,
     task::{is_category_label, Job, GIT_COLLECTION_DIR},
 };
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 // ---------------------------------------------------------------------------
 // C-05 / C-14 / C-16～C-21：固定归类与统一冲突消解
@@ -58,17 +60,10 @@ pub(super) fn source_levels(parent: &str, drop_collection: bool, normalize: bool
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    if drop_collection {
-        if let Some(last) = segments.last() {
-            if same_folded(last, GIT_COLLECTION_DIR) {
-                segments.pop();
-            }
-        }
-    }
-    if let Some(last) = segments.last() {
-        if is_category_label(last) {
-            segments.pop();
-        }
+    if segments.last().is_some_and(|last| {
+        is_category_label(last) || (drop_collection && same_folded(last, GIT_COLLECTION_DIR))
+    }) {
+        segments.pop();
     }
     // 最近一级在前（k=1 只加最近的父目录；level_prefix 拼接时再转回外→内顺序）。
     segments
@@ -103,7 +98,7 @@ pub(super) struct Item {
     pub(super) sources: Vec<String>,
     /// 已位于目标目录内（C-21 按位置判定）。
     pub(super) in_place: bool,
-    /// 派生名与当前名一致且组内唯一：保持名称与位置，不参与消解、名作固定占用。
+    /// 保留派生名称，不参与候选消解；即使仍需移动也为其保留目标名。
     pub(super) settled: bool,
     /// 消解失败原因（该项保留源项）。
     pub(super) failed: Option<String>,
@@ -185,16 +180,28 @@ impl Item {
     /// 当前阶段的候选名（C-18 来源前缀 / C-19 摘要 / C-20 长度受限形式）。
     fn current_candidate(&mut self, config: Option<&Config>) -> Option<String> {
         let candidate = self.raw_candidate(config)?;
-        // 使用原拆分边界：刚暴露的 .tar 等仍是主体；点文件加前缀后由完整名归类。
-        let stem = candidate.strip_suffix(self.extension.as_str())?;
-        let stem = match config {
-            Some(config) => rules::stabilize_derived_stem(stem, config),
-            None => rules::legalize_derived(stem),
+        // 来源阶段已用原拆分边界收敛；摘要阶段要再规范化截短后的主体。
+        let candidate = if self.digest_step == 0 {
+            candidate
+        } else {
+            let stem = candidate.strip_suffix(self.extension.as_str())?;
+            self.finalize_stem(stem, config)
         };
-        let candidate = format!("{stem}{}", self.extension);
         fsutil::validate_component(&candidate).ok()?;
         Some(candidate)
     }
+
+    fn finalize_stem(&self, stem: &str, config: Option<&Config>) -> String {
+        let stem = if let Some(config) = config {
+            let mut stem = rules::stabilize_derived_stem(stem, config);
+            protect_derived_stem(&mut stem, &self.extension, config);
+            stem
+        } else {
+            rules::legalize_derived(stem)
+        };
+        format!("{stem}{}", self.extension)
+    }
+
     /// 当前阶段的原始候选名（长度检查前先收敛主体）。
     fn raw_candidate(&mut self, config: Option<&Config>) -> Option<String> {
         if self.digest_step == 0 {
@@ -204,11 +211,7 @@ impl Item {
             }
             let prefix = level_prefix(&self.sources, take);
             let stem = format!("{prefix}_{}", self.stem);
-            let stem = match config {
-                Some(config) => rules::stabilize_derived_stem(&stem, config),
-                None => rules::legalize_derived(&stem),
-            };
-            let candidate = format!("{stem}{}", self.extension);
+            let candidate = self.finalize_stem(&stem, config);
             // C-20：逐层候选一旦超过 40 单元立即停止加来源，转无来源段的摘要形式。
             if candidate.encode_utf16().count() > rules::CONFLICT_YIELD_UNITS {
                 self.digest_step = 1;
@@ -241,6 +244,14 @@ impl Item {
         self.digest_candidate(hex_units, self.digest_no_source)
     }
 }
+/// 普通文件的派生名不能制造 Git 边界，也不能仅因改名变成下一轮永久清理的文件。
+pub(super) fn protect_derived_stem(stem: &mut String, extension: &str, config: &Config) {
+    let name = format!("{stem}{extension}");
+    if name.eq_ignore_ascii_case(".git") || deletion_rules(&name, 1, config, None).next().is_some() {
+        stem.insert(0, '_');
+    }
+}
+
 /// 单个目标目录的占用与可用性。
 struct DirPlan {
     /// 不参与本次操作的占用（fold 后）：范围外磁盘条目、保持原名的已就位项。
@@ -260,7 +271,12 @@ impl DirPlan {
 /// 收集目标目录的磁盘占用：范围外条目与已就位保留项为固定占用；活动项的当前名
 /// 执行后会腾空，不算占用。`moved_roots` 内的目录整树将在执行期先行移走，其内部
 /// 条目不构成占用（C-14 先移动项目，分类目录后创建）。
-fn gather_dir_plans(job: &Job, items: &[Item], moved_roots: &[String]) -> HashMap<String, DirPlan> {
+fn gather_dir_plans(
+    job: &Job,
+    items: &[Item],
+    moved_roots: &[String],
+    scope: &ScopeFilter<'_>,
+) -> HashMap<String, DirPlan> {
     let mut dirs: HashMap<String, DirPlan> = HashMap::new();
     let mut by_dir: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
@@ -277,34 +293,7 @@ fn gather_dir_plans(job: &Job, items: &[Item], moved_roots: &[String]) -> HashMa
     let blocked_targets: HashMap<&str, String> = by_dir
         .keys()
         .filter_map(|&dir| {
-            let folded = fold(dir);
-            if under_any_moved_root(&folded, moved_roots) {
-                return None;
-            }
-            let reason = match fsutil::safe_join(&job.root, dir) {
-                Err(error) => Some(format!("目标路径不可用：{error:#}")),
-                Ok(path) => match std::fs::read_dir(&path) {
-                    // 目录可复用还必须不是受保护树：固定容器名（大类、「Git项目集合」）
-                    // 被留在原地的 Git 项目占用时不得向树内移入任何文件（H-06/S-01），
-                    // 依赖它的项全部失败并保留源项；边界无法检查时同样不放行。
-                    Ok(_) => match fsutil::is_git_root(&path) {
-                        Ok(true) => Some(format!(
-                            "目标目录「{dir}」是受保护的 Git 项目：不进入树内，相关项保留源项（H-06）"
-                        )),
-                        Ok(false) => None,
-                        Err(error) => Some(format!(
-                            "无法检查目标目录「{dir}」的 Git 边界：{error:#}；相关项保留源项"
-                        )),
-                    },
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        blocked_by_file_ancestor(&job.root, dir)
-                    }
-                    Err(error) => Some(format!(
-                        "目标目录存在但无法读取（可能被同名文件占用）：{error}"
-                    )),
-                },
-            };
-            reason.map(|reason| (dir, reason))
+            blocked_target(job, scope, dir, moved_roots).map(|reason| (dir, reason))
         })
         .collect();
     // C-17/C-18「最少级数」：已确定删除或移出本目录的文件（selected=1 且未执行的
@@ -393,24 +382,32 @@ fn gather_dir_plans(job: &Job, items: &[Item], moved_roots: &[String]) -> HashMa
     dirs
 }
 
-/// 目标目录的祖先链上是否存在普通文件占位（目录无法创建，S-01）。
-/// 只报告“已存在且不是目录”的组件；尚不存在的组件视为执行期可创建。
-fn blocked_by_file_ancestor(root: &Path, dir: &str) -> Option<String> {
-    let mut current = root.to_path_buf();
-    for segment in dir.split('/') {
-        current.push(segment);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if !meta.is_dir() => {
-                return Some(format!(
-                    "固定容器被普通文件占用（{}）：不删除、不挪走占用项",
-                    current.display()
-                ))
-            }
-            Ok(_) => {}
-            Err(_) => return None,
-        }
+/// 两种固定输出容器均直接位于根下（C-05/C-14）。排除时不能枚举容器，
+/// 即使递归关闭也不同于普通范围外目标占用检查（R-03）。
+fn blocked_target(job: &Job, scope: &ScopeFilter<'_>, dir: &str, moved_roots: &[String]) -> Option<String> {
+    if scope.excluded.is_match(dir) {
+        return Some(format!("固定容器「{dir}」已被排除规则排除"));
     }
-    None
+    let path = match fsutil::safe_join(&job.root, dir) {
+        Ok(path) => path,
+        Err(error) => return Some(format!("固定容器「{dir}」不可用或被链接占用：{error:#}")),
+    };
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(format!("固定容器「{dir}」无法读取属性：{error}")),
+        Ok(metadata) if scope.prunes(dir, dir, &metadata) => {
+            Some(format!("固定容器「{dir}」受扫描范围排除（隐藏、系统属性或受保护路径）"))
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            Some(format!("固定容器「{dir}」被普通文件占用：不删除、不挪走占用项"))
+        }
+        Ok(_) if under_any_moved_root(&fold(dir), moved_roots) => None,
+        Ok(_) => match fsutil::is_git_root(&path) {
+            Ok(true) => Some(format!("固定容器「{dir}」被受保护的 Git 项目占用（H-06）")),
+            Ok(false) => None,
+            Err(error) => Some(format!("无法检查固定容器「{dir}」的 Git 边界：{error:#}")),
+        },
+    }
 }
 
 /// C-17 统一冲突消解：全部活动候选项互不冲突、且不撞任何固定占用为止；
@@ -420,11 +417,22 @@ pub(super) fn resolve_all(
     job: &Job,
     moved_roots: &[String],
     config: Option<&Config>,
-) {
+) -> Result<()> {
+    let excluded = rules::build_exclusions(&job.config.exclusions)?;
+    let scope = ScopeFilter {
+        excluded: &excluded,
+        include_hidden: job.config.include_hidden,
+        include_system: job.config.include_system,
+        quarantine: None,
+        state_prefix: None,
+        exe_prefix: None,
+        protected_prefix: None,
+        root_under_special: false,
+    };
     for item in items.iter_mut() {
         item.candidate = item.derived();
     }
-    let mut dirs = gather_dir_plans(job, items, moved_roots);
+    let mut dirs = gather_dir_plans(job, items, moved_roots, &scope);
     assign_blocked_failures(items, &dirs);
     // 按目标目录 + 派生名分组决定「已就位保持原名」（C-17 / C-21 / 附录 E）：
     // settled 标记在本步内才产生，之后才能把 settled 名称插为固定占用。
@@ -445,7 +453,7 @@ pub(super) fn resolve_all(
         }
         if refresh_dirs {
             // 只有类别或失败集合变化才重查磁盘占用；普通前缀/摘要阶梯不重复扫描。
-            dirs = gather_dir_plans(job, items, moved_roots);
+            dirs = gather_dir_plans(job, items, moved_roots, &scope);
             assign_blocked_failures(items, &dirs);
             insert_settled_fixed(items, &mut dirs);
             refresh_dirs = false;
@@ -536,6 +544,7 @@ pub(super) fn resolve_all(
             }
         }
     }
+    Ok(())
 }
 
 /// 附录 B 稳定升序：目录分隔符统一 `/` 后先做忽略大小写的序数比较（折叠序），
@@ -576,7 +585,16 @@ fn assign_settled(items: &mut [Item], dirs: &HashMap<String, DirPlan>) {
             .or_default()
             .push(index);
     }
-    for members in groups.values() {
+    for ((dir, name), members) in &groups {
+        if let [only] = members.as_slice() {
+            let item = &mut items[*only];
+            if !dirs.get(dir).is_some_and(|plan| plan.fixed.contains(name))
+                || (item.in_place && item.candidate == item.current_name)
+            {
+                item.settled = true;
+                continue;
+            }
+        }
         let in_place_count = members.iter().filter(|&&i| items[i].in_place).count();
         let capable: Vec<usize> = members
             .iter()
@@ -606,7 +624,7 @@ fn assign_settled(items: &mut [Item], dirs: &HashMap<String, DirPlan>) {
     }
 }
 
-/// 已就位保留项的名称是固定占用（保护既有项优先于任何候选）；必须在
+/// 保留名称的项提供固定占用（其他冲突组的候选不得抢占）；必须在
 /// assign_settled 产生 settled 标记之后调用，否则占用插入落空。
 fn insert_settled_fixed(items: &[Item], dirs: &mut HashMap<String, DirPlan>) {
     for item in items.iter().filter(|i| i.settled && i.failed.is_none()) {

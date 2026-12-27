@@ -85,7 +85,7 @@ fn c19_full_digest_conflict_assigns_minimal_suffixes_per_path_order() {
             false,
         ),
     ];
-    resolve_all(&mut items, &job, &[], None);
+    resolve_all(&mut items, &job, &[], None).unwrap();
     for (i, item) in items.iter().enumerate() {
         assert!(
             item.failed.is_none(),
@@ -134,7 +134,7 @@ fn c19_single_item_full_digest_conflict_takes_minimal_suffix() {
         vec![],
         false,
     )];
-    resolve_all(&mut items, &job, &[], None);
+    resolve_all(&mut items, &job, &[], None).unwrap();
     assert!(items[0].failed.is_none(), "不应失败：{:?}", items[0].failed);
     assert_eq!(
         items[0].candidate,

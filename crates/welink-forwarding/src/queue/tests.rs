@@ -68,15 +68,26 @@ fn restart_keeps_original_archive_then_sends_later_records() {
     assert_eq!(retry, original);
     assert_eq!(fs::read_to_string(&retry).unwrap(), "[101]");
     assert!(resumed.confirm(&root.join("other.zip")).is_err());
+    resumed.append(&[105], || Duration::from_secs(1)).unwrap();
     resumed.confirm(&retry).unwrap();
     assert!(!original.exists());
-    assert_eq!(Queue::stored_count(root).unwrap(), 2);
+    assert_eq!(Queue::stored_count(root).unwrap(), 3);
     let later = resumed
-        .pack_at(Duration::ZERO, STAMP + 1, record)
+        .pack_at(Duration::from_secs(1), STAMP + 1, record)
         .unwrap()
         .unwrap();
     assert_eq!(fs::read_to_string(&later).unwrap(), "[102,103]");
     resumed.confirm(&later).unwrap();
+    assert!(resumed
+        .pack_at(Duration::from_secs(5), STAMP + 2, record)
+        .unwrap()
+        .is_none());
+    let new = resumed
+        .pack_at(Duration::from_secs(6), STAMP + 2, record)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read_to_string(&new).unwrap(), "[105]");
+    resumed.confirm(&new).unwrap();
     assert_eq!(Queue::stored_count(root).unwrap(), 0);
 }
 

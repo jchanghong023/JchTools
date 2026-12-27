@@ -268,10 +268,17 @@ fn cleanup_tray_state(platform: &impl TrayPlatform, hwnd: HWND, failure: Option<
     })
 }
 
+pub(super) type HotkeyPersistence = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 enum Control {
     Trigger(super::QueuedTaskSpan),
-    Replace(String, mpsc::SyncSender<Result<(), String>>),
-    ReplaceCopy(String, mpsc::SyncSender<Result<(), String>>),
+    Replace {
+        name: String,
+        copy: bool,
+        persist: HotkeyPersistence,
+        response: mpsc::SyncSender<Result<(), String>>,
+        span: tracing::Span,
+    },
     Notice(String),
     #[cfg(feature = "perf-tracing")]
     CopySuccessNotice(CopySuccessNotice),
@@ -313,6 +320,7 @@ impl Drop for CopySuccessNotice {
 #[derive(Default)]
 struct ControlQueue {
     pending: VecDeque<Control>,
+    busy_hint: Option<&'static str>,
     registered_copy_hotkey: Option<(u32, u32)>,
     registered_ocr_hotkey: Option<(u32, u32)>,
 }
@@ -391,14 +399,14 @@ fn capture_selected(
     }
 }
 
-/// 执行一次热键替换事务（Control::Replace）：幂等确认、ACTIVE/STANDBY 双 ID
-/// 交换与失败回滚，注册/注销事务逻辑原样保留；结果经 response 回执给等待方。
+/// 只有候选注册和持久化都成功才切换 ACTIVE/STANDBY；失败时旧键从未释放。
 fn replace_hotkey(
     platform: &impl TrayPlatform,
     hwnd: HWND,
     name: &str,
     response: &mpsc::SyncSender<Result<(), String>>,
     copy: bool,
+    persist: impl FnOnce() -> Result<(), String>,
 ) {
     let started = std::time::Instant::now();
     tracing::info!(
@@ -436,7 +444,8 @@ fn replace_hotkey(
             if active != 0
                 && (name == current.as_str() || parse_hotkey(current).ok() == Some((mods, key)))
             {
-                // 只调整显示名；规范化后相同的热键不能用备用 ID 再注册一次。
+                // 规范化后相同的键不重新注册，但可能仍需保存图片上限或显示名。
+                persist()?;
                 if name != current.as_str() {
                     name.clone_into(current);
                     if !copy {
@@ -464,22 +473,22 @@ fn replace_hotkey(
                     "快捷键冲突；原快捷键保持有效".into()
                 });
             }
-            let unregister = if active == 0 {
-                Ok(())
-            } else {
-                platform.unregister(hwnd, active)
-            };
-            if let Err(error) = unregister {
-                let error_code = error.raw_os_error();
-                tracing::warn!(
-                    event = "ocr_hotkey_unregister_failed",
-                    hotkey = name,
-                    copy,
-                    error_code,
-                    "原热键注销失败，回滚新热键"
-                );
-                let _ = platform.unregister(hwnd, next);
-                return Err("原快捷键无法注销；设置未更改".into());
+            if let Err(reason) = persist() {
+                if let Err(error) = platform.unregister(hwnd, next) {
+                    tracing::warn!(
+                        event = "ocr_hotkey_unregister_failed", id = next, copy,
+                        error_code = error.raw_os_error(), "候选热键注销失败，不允许触发截图"
+                    );
+                }
+                return Err(reason);
+            }
+            if active != 0 {
+                if let Err(error) = platform.unregister(hwnd, active) {
+                    tracing::warn!(
+                        event = "ocr_hotkey_unregister_failed", id = active, copy,
+                        error_code = error.raw_os_error(), "旧热键注销失败，不再允许触发截图"
+                    );
+                }
             }
             name.clone_into(current);
             if copy {
@@ -643,22 +652,20 @@ fn dispatch(
             0
         }
         WM_HOTKEY => {
-            let command = STATE.with(|slot| {
-                slot.borrow().as_ref().and_then(|state| {
-                    if state.active != 0 && usize::try_from(state.active) == Ok(w) {
-                        Some((state.commands.clone(), Command::CaptureRequested))
-                    } else if state.copy_active != 0 && usize::try_from(state.copy_active) == Ok(w)
-                    {
-                        Some((state.commands.clone(), Command::CopyCaptureRequested))
+            STATE.with(|slot| {
+                if let Some(state) = slot.borrow().as_ref() {
+                    let command = if state.active != 0 && usize::try_from(state.active) == Ok(w) {
+                        Some(Command::CaptureRequested)
+                    } else if state.copy_active != 0 && usize::try_from(state.copy_active) == Ok(w) {
+                        Some(Command::CopyCaptureRequested)
                     } else {
                         None
+                    };
+                    if let Some(command) = command {
+                        let _ = forward_tray_action(platform, hwnd, state, command);
                     }
-                })
+                }
             });
-            if let Some((commands, command)) = command {
-                tracing::debug!(event = "ocr_hotkey_received", "收到截图热键");
-                let _ = commands.send(command);
-            }
             0
         }
         WM_APP_TRAY if l == WM_LBUTTONUP as LPARAM || l == WM_RBUTTONUP as LPARAM => {
@@ -673,7 +680,7 @@ fn dispatch(
                 _ => return Some(0),
             };
             let delivered = STATE.with(|slot| slot.borrow().as_ref()
-                .is_some_and(|state| state.commands.send(command).is_ok()));
+                .is_some_and(|state| forward_tray_action(platform, hwnd, state, command)));
             tracing::info!(event = "tray_action_selected", selected, delivered,
                 source = if l == WM_LBUTTONUP as LPARAM { "click" } else { "menu" });
             0
@@ -705,11 +712,9 @@ fn dispatch(
                                 capture_selected(platform, &sender, &task_span);
                             }
                         }
-                        Control::Replace(name, response) => {
-                            replace_hotkey(platform, hwnd, &name, &response, false);
-                        }
-                        Control::ReplaceCopy(name, response) => {
-                            replace_hotkey(platform, hwnd, &name, &response, true);
+                        Control::Replace { name, copy, persist, response, span } => {
+                            let _entered = span.enter();
+                            replace_hotkey(platform, hwnd, &name, &response, copy, persist);
                         }
                         Control::Notice(message) => {
                             let name = STATE.with(|slot| {
@@ -860,7 +865,36 @@ pub(crate) enum HotkeyReceipt {
     Late(mpsc::Receiver<Result<(), String>>),
 }
 
+fn forward_tray_action(
+    platform: &impl TrayPlatform,
+    hwnd: HWND,
+    state: &TrayState,
+    command: Command,
+) -> bool {
+    if matches!(command, Command::CaptureRequested | Command::CopyCaptureRequested) {
+        let busy = state.queue.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|queue| queue.busy_hint);
+        if let Some(hint) = busy {
+            tracing::info!(event = "ocr_capture_skipped", reason = "already_running", stage = hint);
+            notify(platform, hwnd, Some(hint), &state.hotkey, NIM_MODIFY);
+            return false;
+        }
+    }
+    state.commands.send(command).is_ok()
+}
+
 impl TrayHandle {
+    pub(super) fn publish_busy_hint(&self, hint: Option<&'static str>) {
+        if let Some(queue) = self.queue.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            queue.busy_hint = hint;
+        }
+    }
+
     fn send(&self, command: Control) -> Result<(), ()> {
         let mut slot = self
             .queue
@@ -895,34 +929,33 @@ impl TrayHandle {
         }));
     }
     /// 请求替换热键：等待 2 秒；超时不报失败，改为交出迟到回执通道（S8-01）。
-    pub(crate) fn replace(&self, name: String) -> HotkeyReceipt {
-        self.replace_with(name, false, std::time::Duration::from_secs(2))
-    }
-    pub(super) fn replace_copy(&self, name: String) -> HotkeyReceipt {
-        self.replace_with(name, true, std::time::Duration::from_secs(2))
-    }
-    fn replace_with(
+    pub(super) fn save_hotkey(
         &self,
         name: String,
         copy: bool,
-        timeout: std::time::Duration,
+        persist: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> HotkeyReceipt {
-        self.exchange_hotkey(name, copy, |rx| rx.recv_timeout(timeout))
+        self.exchange_hotkey(name, copy, persist, |rx| {
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+        })
     }
 
     fn exchange_hotkey(
         &self,
         name: String,
         copy: bool,
+        persist: impl FnOnce() -> Result<(), String> + Send + 'static,
         receive: impl FnOnce(
             &mpsc::Receiver<Result<(), String>>,
         ) -> Result<Result<(), String>, mpsc::RecvTimeoutError>,
     ) -> HotkeyReceipt {
         let (tx, rx) = mpsc::sync_channel(1);
-        let control = if copy {
-            Control::ReplaceCopy(name, tx)
-        } else {
-            Control::Replace(name, tx)
+        let control = Control::Replace {
+            name,
+            copy,
+            persist: Box::new(persist),
+            response: tx,
+            span: tracing::Span::current(),
         };
         if self.send(control).is_err() {
             let message = if copy {
@@ -981,12 +1014,6 @@ impl TrayHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some()
-    }
-    /// 只排队替换、不等待回执（S8-01 回执超时后的自愈路径：FIFO 重排当前
-    /// 期望的热键；托盘侧对「已是当前热键」的替换直接回成功，幂等）。
-    pub(crate) fn replace_detached(&self, name: String) {
-        let (tx, _rx) = mpsc::sync_channel(1);
-        let _ = self.send(Control::Replace(name, tx));
     }
     pub(super) fn stop(&self) -> Result<(), String> {
         let _ = Self::cancel_selection();
@@ -1348,12 +1375,11 @@ fn initialize_tray(
             stage = "notify_icon",
             error_type = "win32",
             elapsed_ms = crate::logging::elapsed_ms(started),
-            "托盘图标创建失败，有限注册重试已结束"
+            "托盘图标创建失败，保留消息循环以便接收系统电源事件并在资源管理器重启后恢复"
         );
-        return Err("通知区图标创建失败；截图服务未启动".into());
     }
-    super::runtime::publish_tray(true, false);
-    if !autostart && hotkey_registered {
+    super::runtime::publish_tray(icon_registered, false);
+    if icon_registered && !autostart && hotkey_registered {
         let _ = notify(
             platform,
             hwnd,
@@ -1366,8 +1392,9 @@ fn initialize_tray(
         event = "ocr_tray_ready",
         hotkey,
         hotkey_registered,
+        icon_registered,
         elapsed_ms = crate::logging::elapsed_ms(started),
-        "截图托盘就绪"
+        "截图托盘消息循环就绪"
     );
     Ok(queue)
 }
@@ -1805,13 +1832,13 @@ mod lifecycle_tests {
         let (send, receipt) = mpsc::sync_channel(1);
         // Windows 不允许将相同组合再次注册到备用 ID。
         host.key_in_use.set(Some(u32::from(b'O')));
-        replace_hotkey(&host, null_mut(), " Control + ALT + o ", &send, false);
+        replace_hotkey(&host, null_mut(), " Control + ALT + o ", &send, false, || Ok(()));
         assert_eq!(receipt.try_recv(), Ok(Ok(())));
         let _ = dispatch(&host, 0, null_mut(), WM_HOTKEY, ID_ACTIVE as usize, 0);
         assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
 
         host.key_in_use.set(Some(u32::from(b'C')));
-        replace_hotkey(&host, null_mut(), "control+ALT+c", &send, true);
+        replace_hotkey(&host, null_mut(), "control+ALT+c", &send, true, || Ok(()));
         assert_eq!(receipt.try_recv(), Ok(Ok(())));
         let _ = dispatch(&host, 0, null_mut(), WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
         assert!(matches!(
@@ -1821,29 +1848,55 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn startup_icon_failure_releases_registered_hotkeys_and_reports_the_failed_stage() {
-        let (send, result) = mpsc::sync_channel(1);
+    fn startup_icon_failure_keeps_hotkeys_and_clock_working_until_explorer_recovers() {
         let (sender, commands) = mpsc::channel();
+        let (send_clock, clock) = mpsc::channel();
+        let mut config = config(sender);
+        config.update_clock = Some(send_clock);
         let host = Lifecycle {
             can_register_icon: Cell::new(Some(false)),
             ..Lifecycle::default()
         };
-        let (_, trace) = observed_trace::observe(|| {
-            run_tray(&host, &WINDOW, config(sender), send, |_| true, |_| {});
+        let hwnd = std::ptr::dangling_mut();
+        let (result, trace) = observed_trace::observe(|| {
+            initialize_tray(
+                &host,
+                hwnd,
+                config,
+                std::time::Instant::now(),
+                || Duration::ZERO,
+                |_| {},
+            )
         });
-        assert_eq!(
-            result.try_recv().unwrap().err().as_deref(),
-            Some("通知区图标创建失败；截图服务未启动")
-        );
-        assert!(host.destroyed.load(Ordering::Relaxed));
-        assert!(host.keys.borrow().is_empty());
-        assert!(matches!(commands.try_recv(), Ok(Command::TrayStopped)));
+        let tray = TrayHandle {
+            hwnd: hwnd as usize,
+            queue: result.unwrap(),
+            post_control: |_| true,
+        };
+        assert!(!host.icon_visible.get());
         assert!(trace
             .iter()
             .any(|entry| entry.field("event") == Some("ocr_tray_failed")
                 && entry.field("stage") == Some("notify_icon")
                 && entry.field("error_type") == Some("win32")));
-        assert!(!PUMP_ATTEMPTED.with(Cell::get));
+
+        let taskbar_created = WM_APP + 40;
+        let _ = dispatch(&host, taskbar_created, hwnd, WM_HOTKEY, ID_ACTIVE as usize, 0);
+        assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+        let _ = dispatch(&host, taskbar_created, hwnd, WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
+        assert!(matches!(commands.try_recv(), Ok(Command::CopyCaptureRequested)));
+        let _ = dispatch(&host, taskbar_created, hwnd, WM_TIMECHANGE, 0, 0);
+        assert!(matches!(clock.try_recv(), Ok(ClockEvent::Changed(_))));
+
+        host.can_register_icon.set(Some(true));
+        let _ = dispatch(&host, taskbar_created, hwnd, taskbar_created, 0, 0);
+        assert!(host.icon_visible.get());
+        assert!(finish_message_loop(&host, hwnd, 0));
+        assert!(host.destroyed.load(Ordering::Relaxed));
+        assert!(host.keys.borrow().is_empty());
+        assert!(!host.icon_visible.get());
+        assert!(!tray.is_available());
+        assert!(matches!(commands.try_recv(), Ok(Command::TrayStopped)));
     }
 
     #[test]
@@ -1916,7 +1969,7 @@ mod lifecycle_tests {
         let (send, receipt) = mpsc::sync_channel(1);
         host.key_in_use.set(Some(u32::from(b'P')));
         let (_, failure) = observed_trace::observe(|| {
-            replace_hotkey(&host, null_mut(), "Ctrl+Alt+P", &send, false);
+            replace_hotkey(&host, null_mut(), "Ctrl+Alt+P", &send, false, || Ok(()));
         });
         assert!(receipt
             .try_recv()
@@ -1933,7 +1986,7 @@ mod lifecycle_tests {
 
         host.key_in_use.set(None);
         let (_, success) = observed_trace::observe(|| {
-            replace_hotkey(&host, null_mut(), "Ctrl+Alt+P", &send, false);
+            replace_hotkey(&host, null_mut(), "Ctrl+Alt+P", &send, false, || Ok(()));
         });
         assert_eq!(receipt.try_recv(), Ok(Ok(())));
         assert!(success.iter().any(|entry| entry.field("event")

@@ -384,7 +384,7 @@ fn cancelled_copy_receipt_cannot_finish_new_task() -> Result<(), Box<dyn std::er
         state: Arc::clone(&next_state),
     });
     service.handle(Command::CopyFinished(1, Ok(100_000)));
-    assert_eq!(status_of(&service)["task"], "selecting");
+    assert_eq!(status_of(&service)["task"], "selecting_copy");
     assert_eq!(
         service.copy_task.as_ref().map(|task| task.generation),
         Some(2)

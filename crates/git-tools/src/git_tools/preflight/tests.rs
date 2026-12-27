@@ -167,6 +167,29 @@ fn preflight_rejects_redirected_push_targets() {
 }
 
 #[test]
+fn preflight_refuses_implicit_tag_publication() {
+    let repo = info("main", "main", "origin");
+    for value in [Some(true), Some(false), None] {
+        let mut entries = happy_prefix();
+        let query = ["config", "--bool", "--get", "push.followTags"];
+        let reply = match value {
+            Some(true) => ok(&query, "true\n"),
+            Some(false) => ok(&query, "false\n"),
+            None => crate::git_tools::testing::fail(&query, 1, ""),
+        };
+        entries.extend([opt(None), reply]);
+        let (result, git) = run_preflight(entries, &repo);
+        if value == Some(true) {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("push.followTags") && error.contains("标签"), "{error}");
+        } else {
+            result.unwrap();
+        }
+        git.assert_exhausted();
+    }
+}
+
+#[test]
 fn preflight_rejects_unsafe_push_default_values() {
     let cases: &[(&str, &str, &str)] = &[
         // (push.default, 本地分支, upstream 分支)
@@ -267,6 +290,22 @@ fn verify_single_path_commit_uses_runner() {
         "A\0a.txt\0",
     )]);
     assert!(verify_single_path_commit(&git, Path::new("C:\\repo"), &["a.txt".into()]).unwrap());
+}
+
+#[test]
+fn conflict_resolution_cannot_stage_local_only_edits_or_rewrite_an_auto_merge() {
+    const UNMERGED: &str = ":100644 000000 old 000000 U\0conflict.txt\0";
+    const REMOTE: &str = ":100644 100644 old new M\0auto-merged.txt\0";
+    let attempted = format!("{REMOTE}:100644 100644 old edit M\0local-only.txt\0");
+    let original = format!("{REMOTE}{UNMERGED}");
+    let conflict = ["conflict.txt".into()];
+    assert!(!super::super::recovery::staging_matches(&original, &attempted, &conflict).unwrap());
+    assert!(!super::super::recovery::staging_matches(
+        &original, ":100644 100644 old rewritten M\0auto-merged.txt\0", &conflict,
+    ).unwrap());
+    assert!(super::super::recovery::staging_matches(
+        &original, &format!("{REMOTE}:100644 100644 old resolved M\0conflict.txt\0"), &conflict,
+    ).unwrap());
 }
 
 #[test]

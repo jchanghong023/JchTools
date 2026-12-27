@@ -152,8 +152,14 @@ fn cs14_catalog_lifetime_selection_and_stale_health_response() {
     assert_eq!(added.versions["B"], original.versions["B"]);
     settings::cache(&c, &added, false).unwrap();
     assert_eq!(settings::stored_for(&c, false).unwrap().selected_model, "B");
-    // 较早的 WS 帧晚于健康查询到达，不能回滚新增项。
-    assert!(settings::cache(&c, &original, true).is_err());
+    // 较早的 WS 帧晚于健康查询到达，不能回滚新增项，也不是坏帧。
+    assert_eq!(
+        settings::cache(&c, &original, true).unwrap(),
+        settings::Cache::Stale
+    );
+    let mut conflicting = added.clone();
+    conflicting.model = "B".into();
+    assert!(settings::cache(&c, &conflicting, true).is_err());
     assert_eq!(settings::ws_revision(&c), 1);
     assert_eq!(
         settings::stored_for(&c, false).unwrap().models,
@@ -166,6 +172,13 @@ fn cs14_catalog_lifetime_selection_and_stale_health_response() {
     let local = settings::stored_for(&c, false).unwrap();
     assert_eq!(local.selected_model, "A");
     assert!(settings::changed(&c));
+    let mut obsolete = local.clone();
+    obsolete.selected_model = "B".into();
+    assert_eq!(
+        settings::apply(&c, &obsolete, Section::Selection, false).unwrap_err(),
+        "所选模型已从中心目录移除，请重新选择"
+    );
+    assert_eq!(settings::stored_for(&c, false).unwrap(), local);
     cfg.models.push("B".into());
     let restored = removed.updated(&cfg);
     assert_ne!(restored.versions["B"], original.versions["B"]);

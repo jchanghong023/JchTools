@@ -12,9 +12,12 @@ use std::fmt;
 use std::io::{self, Write};
 
 fn main() {
-    run_process(std::env::args(), &mut ProcessHost, |code| {
+    let mut host = ProcessHost::default();
+    run_process(std::env::args(), &mut host, |code| {
         std::process::exit(code);
     });
+    // 控制监听线程由进程拥有；成功结束后也不能先释放单实例句柄再退出。
+    std::process::exit(0);
 }
 
 fn run_process(
@@ -79,7 +82,10 @@ trait Host {
     fn stderr(&mut self) -> impl Write;
 }
 
-struct ProcessHost;
+#[derive(Default)]
+struct ProcessHost {
+    instance: jchtools_background::service::ProcessInstance,
+}
 
 impl Host for ProcessHost {
     type ExitGuard = app_exit::ExitGuard;
@@ -126,11 +132,11 @@ impl Host for ProcessHost {
     fn serve_resident(&mut self, autostart: bool) -> Result<Option<Self::ExitGuard>, String> {
         #[cfg(windows)]
         jchtools_foundation::app_paths::repair_cli();
-        jchtools_background::service::run_service(autostart)
+        jchtools_background::service::run_service(autostart, &mut self.instance)
     }
 
     fn serve_temporary(&mut self) -> Result<Option<Self::ExitGuard>, String> {
-        jchtools_background::service::run_temporary()
+        jchtools_background::service::run_temporary(&mut self.instance)
     }
 
     fn stdout(&mut self) -> impl Write {
@@ -507,7 +513,7 @@ mod tests {
 
     #[test]
     fn process_host_rejects_incomplete_maintenance_request_without_side_effects() {
-        let mut host = ProcessHost;
+        let mut host = ProcessHost::default();
         assert_eq!(host.maintenance_autostart(std::iter::empty()), 2);
     }
 

@@ -1,5 +1,5 @@
 import { ScrollView, TextEdit, ComboBox, DatePickerPopup, TimePickerPopup } from "std-widgets.slint";
-import { Divider, Tone, PanelStyle, Panel, TextRole, Label, Muted, Surface, CardContent, AppButton, Check, Field, SettingHeader } from "../widgets.slint";
+import { Divider, Tone, PanelStyle, Panel, TextRole, Label, Muted, Surface, CardContent, AppButton, Check, Field, SettingHeader, HintTip } from "../widgets.slint";
 import { Design } from "../theme.slint";
 
 export struct MeetingRoom { key: string, name: string, capacity: string, advance: string, duration: string, chosen: bool }
@@ -8,6 +8,7 @@ export struct MeetingFormErrors { location: string, people: string, date: string
 export global Meeting {
     in-out property <string> account;
     in-out property <string> password;
+    in-out property <bool> password-edited;
     in-out property <string> saved;
     in-out property <string> epoch;
     in-out property <string> task-id;
@@ -15,6 +16,7 @@ export global Meeting {
     in-out property <string> feedback;
     in-out property <bool> saving;
     in-out property <bool> testing;
+    in-out property <bool> account-loaded;
     in-out property <bool> loaded;
     in-out property <string> location;
     in-out property <string> people: "10";
@@ -27,6 +29,9 @@ export global Meeting {
     in-out property <string> topic;
     in-out property <bool> specific;
     in-out property <[MeetingRoom]> rooms;
+    in-out property <string> locked-rooms;
+    in-out property <bool> search-failed;
+    in-out property <bool> scope-limited;
     in-out property <int> selected;
     in-out property <bool> all-chosen;
     in-out property <bool> querying;
@@ -50,7 +55,7 @@ export global Meeting {
 export component W3Settings inherits Surface {
     in property <int> confirm-kind;
     private property <bool> reveal;
-    private property <bool> ready: Meeting.loaded && !Meeting.saving && !Meeting.pending;
+    private property <bool> ready: Meeting.account-loaded && !Meeting.saving && !Meeting.pending;
     vertical-stretch: 0;
     CardContent {
         SettingHeader {
@@ -64,9 +69,9 @@ export component W3Settings inherits Surface {
             Field { accessible-label: "W3 账号"; placeholder-text: "输入账号"; enabled: root.confirm-kind == 0 && root.ready; horizontal-stretch: 1; text <=> Meeting.account; edited(_) => { Meeting.action("credentials"); } }
             Label { text: "密码"; }
             Field { accessible-label: "W3 密码"; enabled: root.confirm-kind == 0 && root.ready; horizontal-stretch: 1; text <=> Meeting.password;
-                placeholder-text: Meeting.saved != "" ? "已保存，修改时输入" : "输入密码";
+                placeholder-text: Meeting.saved != "" && Meeting.account == Meeting.saved && !Meeting.password-edited ? "已保存，修改时输入" : "输入密码";
                 password: !root.reveal;
-                edited(_) => { Meeting.action("credentials"); }
+                edited(_) => { Meeting.action("password"); }
             }
             AppButton { text: root.reveal ? "隐藏" : "显示"; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = !root.reveal; } }
             AppButton { text: "保存"; primary: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.reveal = false; Meeting.action("save"); } }
@@ -115,6 +120,7 @@ export component MeetingPage inherits ScrollView {
     callback settings();
     private property <bool> ready: Meeting.loaded && !Meeting.pending;
     private property <bool> editable: root.ready && !Meeting.active;
+    private property <bool> searchable: root.editable && !Meeting.saving;
     private property <bool> needs-account: Meeting.loaded && Meeting.saved == "";
     content-width: root.visible-width;
     VerticalLayout { width: min(root.visible-width, Design.content-max-width); padding-right: Design.space-md; padding-bottom: Design.space-sm; spacing: Design.space-md;
@@ -166,21 +172,33 @@ export component MeetingPage inherits ScrollView {
                 HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
                     Label { text: "会议主题"; width: 72px; }
                     Field { text <=> Meeting.topic; accessible-label: "会议主题"; enabled: root.confirm-kind == 0 && root.editable; placeholder-text: "选填，留空按日期和时段生成"; horizontal-stretch: 1; }
-                    Check { text: "指定会议室"; checked <=> Meeting.specific; enabled: root.confirm-kind == 0 && root.editable; toggled => { Meeting.action("filter"); } }
+                    Check { text: "指定会议室"; checked <=> Meeting.specific; enabled: root.confirm-kind == 0 && root.searchable; toggled => { Meeting.action("specific"); } }
+                }
+                if Meeting.specific && Meeting.active: VerticalLayout { vertical-stretch: 0; spacing: Design.space-xs;
+                    Divider { }
+                    Label { text: "已锁定的会议室（只读）"; }
+                    TextEdit {
+                        height: 3 * Design.compact-control-height;
+                        text: Meeting.locked-rooms; read-only: true; wrap: char-wrap;
+                    }
                 }
                 if Meeting.specific && !Meeting.active: VerticalLayout { vertical-stretch: 0; spacing: Design.space-xs;
                     Divider { }
                     HorizontalLayout { vertical-stretch: 0; spacing: Design.space-sm; cross-axis-alignment: center;
-                        Check { text: "全选"; checked <=> Meeting.all-chosen; enabled: root.confirm-kind == 0 && root.editable && Meeting.rooms.length > 0 && !Meeting.querying;
+                        if !Meeting.search-failed: Check { text: "全选"; checked <=> Meeting.all-chosen; enabled: root.confirm-kind == 0 && root.searchable && Meeting.rooms.length > 0 && !Meeting.querying;
                             toggled => { Meeting.choose(-1,self.checked); } }
-                        Muted { text: "已选 " + Meeting.selected + " / " + Meeting.rooms.length + " 间"; horizontal-stretch: 1; }
-                        AppButton { text: Meeting.querying ? "查询中…" : "查询会议室"; small: true; enabled: root.confirm-kind == 0 && root.editable && !root.needs-account && !Meeting.querying; clicked => { Meeting.action("query"); } }
+                        Muted { text: Meeting.search-failed ? "暂无可用查询结果" : "已选 " + Meeting.selected + " / " + Meeting.rooms.length + " 间"; horizontal-stretch: 1; }
+                        AppButton { text: Meeting.querying ? "查询中…" : "查询会议室"; small: true; enabled: root.confirm-kind == 0 && root.searchable && !root.needs-account && !Meeting.querying; clicked => { Meeting.action("query"); } }
                     }
-                    if Meeting.rooms.length == 0 && !Meeting.querying: Muted {
+                    if Meeting.scope-limited: Muted {
+                        text: "已达查询上限，可能还有其他会议室；请缩小地点条件。";
+                        tone: Tone.warning; min-width: 0px; wrap: char-wrap;
+                    }
+                    if Meeting.rooms.length == 0 && !Meeting.querying && !Meeting.search-failed: Muted {
                         text: root.needs-account ? "请先在「账号设置」保存 W3 账号。" : "暂无可选会议室；填写会议地点与最少人数后点击「查询会议室」。";
                         min-width: 0px;
                     }
-                    if Meeting.rooms.length > 0: VerticalLayout { vertical-stretch: 0;
+                    if Meeting.rooms.length > 0 && !Meeting.search-failed: VerticalLayout { vertical-stretch: 0;
                         Panel {
                             height: Design.compact-control-height;
                             min-width: 0px;
@@ -205,8 +223,13 @@ export component MeetingPage inherits ScrollView {
                                     appearance: room.chosen ? PanelStyle.selected : PanelStyle.plain;
                                     Panel { y: 0px; height: 1px; appearance: PanelStyle.subtle-divider; }
                                     HorizontalLayout { padding-left: Design.space-sm; padding-right: Design.space-sm; spacing: Design.space-sm; cross-axis-alignment: center;
-                                        Check { width: 20px; accessible-label: room.name; checked: room.chosen; enabled: root.confirm-kind == 0 && root.editable && !Meeting.querying; toggled => { Meeting.choose(i,self.checked); } }
-                                        Label { text: room.name; overflow: elide; min-width: 0px; horizontal-stretch: 1; }
+                                        Check { width: 20px; accessible-label: room.name; checked: room.chosen; enabled: root.confirm-kind == 0 && root.searchable && !Meeting.querying; toggled => { Meeting.choose(i,self.checked); } }
+                                        Rectangle { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
+                                            VerticalLayout { alignment: center;
+                                                Label { text: room.name; overflow: elide; min-width: 0px; }
+                                            }
+                                            if root.confirm-kind == 0: Tooltip { HintTip { body: room.name; } }
+                                        }
                                         Muted { text: room.capacity; width: 76px; horizontal-alignment: center; wrap: no-wrap; overflow: elide; }
                                         Muted { text: room.advance; width: 92px; horizontal-alignment: center; wrap: no-wrap; overflow: elide; }
                                         Muted { text: room.duration; width: 92px; horizontal-alignment: center; wrap: no-wrap; overflow: elide; }
@@ -225,7 +248,7 @@ export component MeetingPage inherits ScrollView {
                     }
                     Check { text: "启动时立即尝试一次"; checked <=> Meeting.immediate; enabled: root.confirm-kind == 0 && root.editable; }
                     Rectangle { horizontal-stretch: 1; }
-                    AppButton { text: "启动"; width: 80px; primary: true; enabled: root.confirm-kind == 0 && root.editable && !Meeting.success && Meeting.saved != "" && (!Meeting.specific || (!Meeting.querying && Meeting.selected > 0));
+                    AppButton { text: "启动"; width: 80px; primary: true; enabled: root.confirm-kind == 0 && root.searchable && !Meeting.success && Meeting.saved != "" && (!Meeting.specific || (!Meeting.querying && !Meeting.search-failed && Meeting.selected > 0));
                         clicked => { Meeting.action("start"); } }
                     AppButton { text: "停止"; width: 80px; enabled: root.confirm-kind == 0 && root.ready && Meeting.active && !Meeting.stopping; clicked => { Meeting.action("stop"); } }
                 }

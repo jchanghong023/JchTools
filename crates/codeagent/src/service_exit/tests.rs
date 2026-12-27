@@ -4,6 +4,44 @@ use super::*;
 use jchtools_foundation::app_exit::Phase;
 
 #[test]
+fn completed_refresh_is_reused_only_for_attempts_overlapping_its_execution() {
+    use std::time::Duration;
+
+    let intake = Intake::default();
+    let start = Instant::now();
+    let round = intake.refresh();
+    assert!(intake.refresh_requested());
+    assert!(Arc::ptr_eq(&intake.refresh_after(start), &round));
+
+    let finish = start + Duration::from_secs(1);
+    intake.finish_refresh(&round, true, finish);
+    assert_eq!(intake.refresh_after(start).get(), Some(&true));
+    assert!(Arc::ptr_eq(&intake.refresh_after(finish), &round));
+    assert!(!intake.refresh_requested());
+
+    let later = finish + Duration::from_millis(1);
+    let next = intake.refresh_after(later);
+    assert_ne!(next.id(), round.id());
+    assert!(next.get().is_none());
+    intake.finish_refresh(&next, false, later);
+    assert_eq!(intake.refresh_after(later).get(), Some(&false));
+}
+
+#[test]
+fn cancelling_a_pure_on_demand_refresh_does_not_claim_to_cover_later_rejections() {
+    let intake = Intake::default();
+    let started = Instant::now();
+    let attempt = intake.refresh_after(started);
+    intake.cancel_refresh(&attempt);
+    assert_eq!(attempt.get(), Some(&false));
+    assert!(!intake.refresh_requested());
+    assert!(intake.overlapping_refresh(started).is_none());
+    let next = intake.refresh_after(started);
+    assert_ne!(next.id(), attempt.id());
+    assert!(next.get().is_none());
+}
+
+#[test]
 fn work_admission_and_drop_track_active_tasks() {
     let intake = Intake::default();
     assert!(intake.idle());

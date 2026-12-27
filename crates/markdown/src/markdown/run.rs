@@ -5,7 +5,7 @@ use std::time::Duration;
 use super::formats::{supported_formats, FormatGroup};
 use super::media::convert_media;
 use super::output::write_new_markdown_cancelable;
-use super::scan::{scan_cancelable, Item};
+use super::scan::{check_directories, scan_cancelable, Item, ScanProgress};
 use crate::markdown_document;
 use jchtools_assets::runtime_assets;
 
@@ -25,6 +25,7 @@ pub struct Options {
 
 #[derive(Clone, Debug)]
 pub enum Event {
+    Scan(ScanProgress),
     Started {
         total: usize,
     },
@@ -33,11 +34,17 @@ pub enum Event {
         /// 全批次位置（从 1 起）：包括扫描阶段已跳过或失败的文件及当前文件。
         index: usize,
         total: usize,
+        timeout_secs: u64,
     },
     FileFinished {
         relative: PathBuf,
         success: bool,
         partial: bool,
+        fast: bool,
+        message: String,
+    },
+    FileUnconfirmed {
+        relative: PathBuf,
         message: String,
     },
     FileCancelled {
@@ -50,10 +57,13 @@ pub enum Event {
 pub struct Summary {
     pub success: usize,
     pub partial: usize,
+    pub fast: usize,
     pub failed: usize,
     pub skipped_existing: usize,
     pub skipped_duplicate: usize,
     pub stopped: bool,
+    pub request_unconfirmed: bool,
+    pub not_started: usize,
 }
 
 pub fn readiness() -> Result<(), String> {
@@ -66,50 +76,49 @@ fn document_ready(root: &Path) -> Result<(), String> {
 }
 
 /// 默认格式筛选包含 Media；缺少可选音频不能阻断文档/图片批次。
-/// 媒体资产在逐文件转录边界检查并明确报错，不触发联网。
 pub fn readiness_for_groups(groups: &[FormatGroup]) -> Result<(), String> {
+    readiness_for_groups_cancelable(groups, &AtomicBool::new(false))
+}
+
+pub fn readiness_for_groups_cancelable(
+    groups: &[FormatGroup],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     platform_preflight()?;
-    check_readiness_for_groups(groups, None)
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let runtime = runtime_dir()?;
+    check_readiness_for_groups(groups, &runtime, cancel)?;
+    supported_formats(&runtime, groups, cancel).map(|_| ())
 }
 
 /// 使用 GUI 已恢复的生效目录，不再读取或迁移来源配置。
 pub fn readiness_for_groups_at(groups: &[FormatGroup], runtime: &Path) -> Result<(), String> {
     platform_preflight()?;
-    check_readiness_for_groups(groups, Some(runtime))
+    let cancel = AtomicBool::new(false);
+    check_readiness_for_groups(groups, runtime, &cancel)?;
+    supported_formats(runtime, groups, &cancel).map(|_| ())
 }
 
 fn check_readiness_for_groups(
     groups: &[FormatGroup],
-    runtime: Option<&Path>,
+    runtime: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let needs_document = groups
-        .iter()
-        .any(|group| !matches!(group, FormatGroup::Media));
-    let media_only = !needs_document && groups.contains(&FormatGroup::Media);
-    let mut problems = Vec::new();
-    if needs_document {
-        let result = match runtime {
-            Some(root) => document_ready(root),
-            None => runtime_dir().and_then(|root| document_ready(&root)),
-        };
-        if let Err(error) = result {
-            problems.push(format!("文档转换组件未就绪：{error}"));
-        }
-    }
-    if media_only {
-        let check = |root: &Path| jchtools_xberg::xberg_runtime::validate_assets(root, "engine");
-        let result = match runtime {
-            Some(root) => check(root),
-            None => runtime_dir().and_then(|root| check(&root)),
-        };
-        if let Err(error) = result {
-            problems.push(format!("共享 Xberg 引擎未就绪：{error}"));
-        }
-    }
-    if problems.is_empty() {
-        Ok(())
+    let check_protocol = |command| {
+        crate::engine::check_capabilities(runtime, command, Duration::from_secs(15), cancel)
+    };
+    if groups.iter().any(|group| *group != FormatGroup::Media) {
+        document_ready(runtime)
+            .and_then(|()| check_protocol("extract"))
+            .map_err(|error| format!("文档转换组件未就绪：{error}"))
+    } else if groups.contains(&FormatGroup::Media) {
+        runtime_assets::validate_media_at(runtime)
+            .and_then(|()| check_protocol("transcribe"))
+            .map_err(|error| format!("媒体转写组件未就绪：{error}"))
     } else {
-        Err(problems.join("；"))
+        Ok(())
     }
 }
 
@@ -119,10 +128,11 @@ fn check_readiness_for_groups(
 pub fn page_readiness() -> Result<(), String> {
     platform_preflight()?;
     let root = runtime_dir().map_err(|error| format!("文档与媒体组件均未就绪：{error}"))?;
-    let Err(document_error) = document_ready(&root) else {
+    let cancel = AtomicBool::new(false);
+    let Err(document_error) = readiness_for_groups_at(&[FormatGroup::Other], &root) else {
         return Ok(());
     };
-    runtime_assets::validate_media_at(&root).map_err(|media_error| {
+    check_readiness_for_groups(&[FormatGroup::Media], &root, &cancel).map_err(|media_error| {
         format!("文档与媒体组件均未就绪：{document_error}；{media_error}")
     })
 }
@@ -149,10 +159,6 @@ pub fn run(
         if options.groups.is_empty() {
             return Err("至少选择一组文件类型".to_string());
         }
-        stage = "runtime_assets";
-        platform_preflight()?;
-        let runtime_dir = runtime_dir()?;
-        check_readiness_for_groups(&options.groups, Some(&runtime_dir))?;
         if cancel.load(AtomicOrdering::Acquire) {
             events(Event::Started { total: 0 });
             return Ok(Summary {
@@ -160,8 +166,15 @@ pub fn run(
                 ..Summary::default()
             });
         }
+        stage = "directory_preflight";
+        check_directories(options)?;
+        stage = "runtime_assets";
+        platform_preflight()?;
+        let runtime_dir = runtime_dir()?;
         stage = "formats_request_boundary";
-        let supported = match supported_formats(&runtime_dir, &options.groups, cancel) {
+        let supported = match check_readiness_for_groups(&options.groups, &runtime_dir, cancel)
+            .and_then(|()| supported_formats(&runtime_dir, &options.groups, cancel))
+        {
             Ok(supported) => supported,
             Err(message)
                 if cancel.load(AtomicOrdering::Acquire) && confirmed_cancellation(&message) =>
@@ -176,9 +189,11 @@ pub fn run(
             Err(error) => return Err(error),
         };
         stage = "input_scan";
-        let plan = match scan_cancelable(options, &supported, cancel) {
+        let plan = match scan_cancelable(options, &supported, cancel, |progress| {
+            events(Event::Scan(progress));
+        }) {
             Ok(plan) => plan,
-            Err(_) if cancel.load(AtomicOrdering::Acquire) => {
+            Err(error) if error == "扫描已取消" => {
                 events(Event::Started { total: 0 });
                 events(Event::Log("已停止：扫描期间未开始转换".to_string()));
                 return Ok(Summary {
@@ -218,6 +233,7 @@ pub fn run(
                 relative: relative.clone(),
                 success: false,
                 partial: false,
+                fast: false,
                 message: message.clone(),
             });
         }
@@ -226,6 +242,12 @@ pub fn run(
         // 文档和媒体逐文件提交到会话共享引擎；批次不拥有引擎生命周期。
         stage = "convert_files";
         for (index, item) in plan.items.iter().enumerate() {
+            if cancel.load(AtomicOrdering::Acquire) {
+                summary.stopped = true;
+                summary.not_started = plan.items.len() - index;
+                events(Event::Log("已停止：当前文件之外不再开始转换".to_string()));
+                break;
+            }
             if !convert_one_item(
                 &ConvertEnv {
                     options,
@@ -242,19 +264,21 @@ pub fn run(
                 &mut summary,
                 &mut events,
             ) {
+                summary.not_started = plan.items.len() - index - 1;
                 break;
             }
         }
-        // T-22/T-23：批结束或用户停止后不再发送请求，保留共享引擎及已加载模型。
-        summary.stopped = cancel.load(AtomicOrdering::Relaxed);
         tracing::info!(
             event = "markdown_batch_summary",
             success = summary.success,
             partial = summary.partial,
+            fast = summary.fast,
             failed = summary.failed,
             skipped_existing = summary.skipped_existing,
             skipped_duplicate = summary.skipped_duplicate,
             stopped = summary.stopped,
+            request_unconfirmed = summary.request_unconfirmed,
+            not_started = summary.not_started,
             "转 Markdown 批次结束"
         );
         Ok(summary)
@@ -262,10 +286,16 @@ pub fn run(
     if let Ok(summary) = &result {
         tracing::info!(
             event = "markdown_batch_completed",
-            outcome = if summary.stopped {
+            outcome = if summary.request_unconfirmed {
+                "request_unconfirmed"
+            } else if summary.stopped {
                 "cancelled"
             } else if summary.failed > 0 {
                 "with_failures"
+            } else if summary.partial > 0 {
+                "partial_extraction"
+            } else if summary.fast > 0 {
+                "fast_extraction"
             } else {
                 "success"
             },
@@ -277,7 +307,9 @@ pub fn run(
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             success = summary.success,
             partial = summary.partial,
+            fast = summary.fast,
             failed = summary.failed,
+            not_started = summary.not_started,
             "转Markdown任务结束"
         );
     } else {
@@ -331,10 +363,6 @@ fn convert_one_item(
         initially_finished,
         total,
     } = progress;
-    if cancel.load(AtomicOrdering::Relaxed) {
-        events(Event::Log("已停止：当前文件之外不再开始转换".to_string()));
-        return false;
-    }
     let file_span = tracing::info_span!("markdown_file", file_index = index + 1,
     file = %jchtools_foundation::logging::safe_error(&item.relative.to_string_lossy()));
     let _file_entered = file_span.enter();
@@ -354,6 +382,7 @@ fn convert_one_item(
         relative: item.relative.clone(),
         index: initially_finished + index + 1,
         total,
+        timeout_secs: options.timeout_secs,
     });
     // F21/T-29：单文件预算从进入该文件起算。
     let deadline = markdown_document::Deadline::new(Duration::from_secs(options.timeout_secs));
@@ -363,13 +392,13 @@ fn convert_one_item(
             markdown_document::DocumentOutput {
                 markdown,
                 warnings: Vec::new(),
+                fast_warnings: 0,
                 media: Vec::new(),
             }
         })
     } else {
         // 零配置（2026-10-04 跨仓接口改造）：不探测页数、不传 mode；页数
-        // 自动分流内化引擎，auto_mode 降级等引擎警告经 warnings 转达，
-        // 由下方 partial 语义如实呈现（T-18 界面披露义务随之满足）。
+        // 自动分流内化引擎，auto_mode 与真正的内容提取失败分别呈现。
         markdown_document::convert_cancelable(
             &item.source,
             runtime_dir,
@@ -388,11 +417,13 @@ fn convert_one_item(
             &deadline,
             cancel,
         )?;
-        Ok(document.warnings)
+        Ok(document)
     });
     match outcome {
-        Ok(warnings) => {
-            let partial = !warnings.is_empty();
+        Ok(document) => {
+            let warnings = document.warnings;
+            let fast = document.fast_warnings > 0;
+            let partial = warnings.len() > document.fast_warnings;
             if partial {
                 tracing::warn!(
                     event = "markdown_file_partial",
@@ -401,21 +432,35 @@ fn convert_one_item(
                     "转换部分内容未提取"
                 );
                 summary.partial += 1;
+            } else if fast {
+                summary.fast += 1;
             } else {
                 summary.success += 1;
             }
             tracing::debug!(
                 event = "markdown_file_completed",
                 partial,
+                fast,
                 elapsed_ms = jchtools_foundation::logging::elapsed_ms(file_started),
                 warning_count = warnings.len(),
                 "转换单文件完成"
             );
             events(Event::FileFinished {
                 relative: item.relative.clone(),
-                success: !partial,
+                success: !partial && !fast,
                 partial,
-                message: if partial {
+                fast,
+                message: if fast {
+                    let result = if partial {
+                        "快速提取完成，但部分内容提取失败"
+                    } else {
+                        "快速提取完成"
+                    };
+                    format!(
+                        "{result}：未进行布局识别、图片提取及图片 OCR。{}",
+                        warnings.join("；")
+                    )
+                } else if partial {
                     format!("部分内容未提取：{}", warnings.join("；"))
                 } else {
                     "转换成功".to_string()
@@ -434,15 +479,30 @@ fn convert_one_item(
             events(Event::FileCancelled {
                 relative: item.relative.clone(),
             });
+            summary.stopped = true;
+            return false;
+        }
+        Err(message) if scene_unconfirmed(&message) => {
+            summary.request_unconfirmed = true;
+            tracing::error!(
+                event = "markdown_batch_scene_unconfirmed",
+                stage = file_stage,
+                elapsed_ms = jchtools_foundation::logging::elapsed_ms(file_started),
+                "共享 Xberg 场景未确认结束，停止本批次"
+            );
+            events(Event::FileUnconfirmed {
+                relative: item.relative.clone(),
+                message,
+            });
+            events(Event::Log(
+                "共享 Xberg 场景未确认结束：未提交后续文件，请稍后重试".to_string(),
+            ));
             return false;
         }
         Err(message) => {
             summary.failed += 1;
             // 转换错误可能来自引擎正文；只保留本地定义的分类和阶段。
-            let unconfirmed = scene_unconfirmed(&message);
-            let category = if unconfirmed {
-                "scene_unconfirmed"
-            } else if file_stage == "output_write" {
+            let category = if file_stage == "output_write" {
                 "write_rejected"
             } else if message.starts_with("Xberg 输出协议异常") {
                 "invalid_document_response"
@@ -473,41 +533,30 @@ fn convert_one_item(
                 relative: item.relative.clone(),
                 success: false,
                 partial: false,
+                fast: false,
                 message,
             });
-            if unconfirmed {
-                // T-29/XB-08：原请求未确认结束时，同场景继续提交只会被占用拒绝。
-                // 批次停下并说明原因，不把剩余每个文件都记成失败。
-                tracing::error!(
-                    event = "markdown_batch_scene_unconfirmed",
-                    stage = file_stage,
-                    failed = summary.failed,
-                    elapsed_ms = jchtools_foundation::logging::elapsed_ms(file_started),
-                    "共享 Xberg 场景未确认结束，停止本批次"
-                );
-                events(Event::Log(
-                    "共享 Xberg 场景未确认结束：已停止本批次，未继续提交后续文件；请稍后重试或从托盘重启后台"
-                        .to_string(),
-                ));
-                return false;
-            }
         }
     }
     true
 }
 
 /// T-29/XB-08：判断错误是否表示“同场景上一个请求尚未确认结束”。
-/// 单文件超时本身不算：只有拿不到原请求终态（超时后取消未在 1 秒内结束/确认，
-/// 或代理未收到终态）以及同场景占用拒绝，才必须停下批次而不是逐个文件失败。
+/// 单文件超时本身不算：只有拿不到原请求终态或同场景仍被占用，才停批次。
 pub(super) fn scene_unconfirmed(message: &str) -> bool {
-    message.contains("该场景的上一个请求尚未确认结束")
+    message.starts_with("Xberg terminal_unknown：")
+        || message.contains("该场景的上一个请求尚未确认结束")
         || message.contains("未返回请求终态")
         || (message.starts_with("Xberg 请求超时") && message.contains("未在 1 秒内"))
 }
 
 /// T-23/T-24：停止原子量不证明引擎已结束；只把明确确认的取消作为普通取消，
 /// 取消接口失败、原请求未结束和其他实际错误仍需保留原诊断。
-pub(super) fn confirmed_cancellation(message: &str) -> bool {
+pub fn confirmed_cancellation(message: &str) -> bool {
+    let message = message
+        .strip_prefix("文档转换组件未就绪：")
+        .or_else(|| message.strip_prefix("媒体转写组件未就绪："))
+        .unwrap_or(message);
     let message = message
         .strip_prefix("Xberg 共享接口不可用：能力握手失败（不会启动备用引擎）：")
         .unwrap_or(message);

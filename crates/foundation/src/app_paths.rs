@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod cli;
 #[cfg(windows)]
-pub use cli::repair_cli;
+pub use cli::{pending_cli_owns, repair_cli};
 mod migration;
 pub use migration::{group_dir, group_dir_with, read_group_dir, Group};
 

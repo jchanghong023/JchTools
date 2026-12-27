@@ -41,6 +41,7 @@ export global CodeAgentSharing {
     callback start-trial();
     callback stop-trial();
     in-out property <bool> accounts-busy;
+    in-out property <bool> accounts-saving;
     in-out property <bool> accounts-failed;
     in-out property <string> accounts-note;
     in-out property <string> accounts-role;
@@ -63,7 +64,9 @@ export global CodeAgentSharing {
     in-out property <string> status;
     in-out property <bool> limits-feedback;
     in-out property <bool> sharing;
-    in-out property <string> base-url: "正在读取…";
+    in-out property <string> base-url;
+    callback copy-access(bool);
+    callback tab-selected(int);
     in-out property <string> model;
     in-out property <[string]> models;
     in-out property <[string]> model-states;

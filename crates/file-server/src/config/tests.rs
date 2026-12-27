@@ -77,6 +77,25 @@ fn collisions_compare_decoded_download_and_query_keys_in_both_orders() {
 }
 
 #[test]
+fn encoded_download_and_update_links_must_fit_the_minimum_http_request() {
+    use crate::http::HEADER_LIMIT;
+    let mut config = Config { items: vec![item("/")], ..Config::default() };
+    let overhead = "GET  HTTP/1.1\r\nHost: 192.168.1.20:47863\r\n\r\n".len();
+    let max_path = HEADER_LIMIT - overhead;
+    let unicode = "文".repeat(900);
+    let remainder = max_path - "/".len() - unicode.len() * 3 - "/updated-at".len();
+    config.items[0].path = format!("/{unicode}{}", "x".repeat(remainder));
+    let (_, query) = config.urls(0).unwrap();
+    let (_, target) = query.split_once("192.168.1.20:47863").unwrap();
+    assert_eq!(target.len(), max_path);
+    config.items[0].path.push('x');
+    assert!(config.urls(0).unwrap_err().contains("更新时间"));
+    assert!(config.validate().unwrap_err().contains("第 1 项"));
+    config.items[0].path.push_str("xxxxxxxxxxx");
+    assert!(config.urls(0).unwrap_err().contains("下载"));
+}
+
+#[test]
 fn invalid_paths_cannot_be_copied_or_resolved() {
     for path in [
         "", "a", "http://host/a", "/a#f", "/.", "/%2e.", "/x/../a",

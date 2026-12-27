@@ -1,5 +1,6 @@
 //! 界面事件泵的实时指标与进度刷新：refresh_runtime 按 RuntimeMode 分口径上屏（U-03/U-12/T-22/G-13）（自 ui_pump_events.rs 拆分）。
 use super::{bytes, ui_pump::PumpView, Ordering, RuntimeMode, UiPump};
+use jchtools_file_core::control::OrganizerProgress;
 
 impl UiPump {
     /// 实时指标与进度：只在真正运行时刷新，空闲时不碰 metrics（否则耗时一直涨）。
@@ -14,19 +15,32 @@ impl UiPump {
             if s.runtime == RuntimeMode::MarkdownConverter {
                 ui.set_progress(-1.0);
                 ui.set_progress_note("转换任务进行中，实时进度见转 Markdown 页".into());
-                // T-22：运行期间实时显示当前文件与耗时（busy 门禁保证空闲不刷）；
-                // 尚未进入单文件处理（扫描/文件间隙）时只报运行时长。
                 let elapsed = s.started.elapsed().as_secs_f64().max(0.001);
+                let counts = &s.convert_counts;
+                if let Some((planning, discovered)) = counts.scanning {
+                    let phase = if planning { "正在规划输出" } else { "正在扫描输入" };
+                    ui.set_convert_metrics(
+                        format!("{phase} · 已发现 {discovered} 个匹配文件 · 耗时 {elapsed:.1}s").into(),
+                    );
+                    return;
+                }
                 let activity = if s.convert_current.is_empty() {
                     format!("已运行 {elapsed:.1}s")
+                } else if counts
+                    .file_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    format!(
+                        "已到单文件时限，等待 {} 收尾 · 耗时 {elapsed:.1}s",
+                        s.convert_current
+                    )
                 } else {
                     format!("正在处理 {} · 耗时 {elapsed:.1}s", s.convert_current)
                 };
-                let counts = &s.convert_counts;
                 ui.set_convert_metrics(
                     format!(
-                        "{activity} · 成功 {} · 部分提取 {} · 失败 {} · 跳过 {}",
-                        counts.success, counts.partial, counts.failed, counts.skipped
+                        "{activity} · 成功 {} · 快速提取 {} · 部分提取 {} · 失败 {} · 跳过 {}",
+                        counts.success, counts.fast, counts.partial, counts.failed, counts.skipped
                     )
                     .into(),
                 );
@@ -87,15 +101,22 @@ impl UiPump {
             let done = control.completed.load(Ordering::Relaxed);
             let planned = control.planned().unwrap_or(0);
             let elapsed = s.started.elapsed().as_secs_f64().max(0.001);
-            ui.set_metrics(format!("已处理 {done} / {planned} · 耗时 {elapsed:.1}s").into());
             if planned > 0 {
                 // 进度分数为显示用途（Slint progress 即 f32），整数→浮点无受检 API。
                 // [quality-baseline approved 2026-10-03] 同类显示转换，经用户裁定保留
                 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
                 let progress = (done as f64 / planned as f64).clamp(0.0, 1.0) as f32;
                 ui.set_progress(progress);
+                ui.set_metrics(format!("已处理 {done} / {planned} · {:.0}% · 耗时 {elapsed:.1}s", progress * 100.0).into());
                 ui.set_progress_note(format!("{done} / {planned}").into());
             } else {
+                let scanned = control.scanned.load(Ordering::Relaxed);
+                let split = s.md_pending.as_ref().is_some_and(super::md_git::MdConfirmation::is_split);
+                ui.set_metrics(if split {
+                    format!("正在规划：已规划 {scanned} 片 · 耗时 {elapsed:.1}s").into()
+                } else {
+                    format!("正在扫描：已找到 {scanned} 个 Markdown 文件 · 耗时 {elapsed:.1}s").into()
+                });
                 ui.set_progress(-1.0);
                 ui.set_progress_note("".into());
             }
@@ -105,6 +126,25 @@ impl UiPump {
         let elapsed = s.started.elapsed().as_secs_f64().max(0.001);
         let done = control.completed.load(Ordering::Relaxed);
         let scanned = control.scanned.load(Ordering::Relaxed);
+        match control.organizer_progress() {
+            Some(OrganizerProgress::Hash { done, total }) => {
+                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+                let progress = if total == 0 { 1.0 } else {
+                    (done as f64 / total as f64).min(1.0) as f32
+                };
+                ui.set_progress(progress);
+                ui.set_progress_note(format!("哈希候选 {done} / {total} · {:.0}%", progress * 100.0).into());
+                ui.set_metrics(format!("计算完整哈希 · 已读取 {} · 耗时 {elapsed:.1}s", bytes(read)).into());
+                return;
+            }
+            Some(OrganizerProgress::EmptyCleanup { deleted }) => {
+                ui.set_progress(-1.0);
+                ui.set_progress_note(format!("正在清理实际空目录 · 已清理 {deleted} 个").into());
+                ui.set_metrics(format!("文件操作已处理 {done} 项 · 耗时 {elapsed:.1}s").into());
+                return;
+            }
+            None => {}
+        }
         // 执行分母：worker 数出的「仍勾选且待执行」项数优先（U-03）；尚未数出时沿用摘要里的
         // 全量分母（旧口径是启动前同步数出，这里把这段等待挪到后台，界面先见到反馈）。
         let planned = control.planned().unwrap_or(s.planned);
@@ -117,7 +157,13 @@ impl UiPump {
             // 解压不写整理流程的计数器（read_bytes/completed 只由哈希与计划执行累加），
             // 沿用整理口径会显示恒为 0 的「读取 / 平均读取 / 计划项」。这里只报解压
             // 自身真实可得的包进度与耗时（U-03：总量未知时不得编造数字）。
-            ui.set_metrics(format!("解压中：已处理 {done} 包 · 耗时 {elapsed:.1}s").into());
+            let discovered = control.archives_discovered.load(Ordering::Relaxed);
+            let skipped = control.archives_skipped.load(Ordering::Relaxed);
+            ui.set_metrics(if control.planned().is_some() {
+                format!("解压中：已处理 {done} 包 · 已发现 {discovered} 包 · 跳过 {skipped} 包 · 耗时 {elapsed:.1}s").into()
+            } else {
+                format!("正在扫描：已扫描 {scanned} 个文件 · 已发现 {discovered} 包 · 跳过 {skipped} 包 · 耗时 {elapsed:.1}s").into()
+            });
         } else {
             // 吞吐速率为显示用途，u64→f64 的精度损失无意义。
             // [quality-baseline approved 2026-09-19] 显示用途转换，经用户裁定保留
@@ -125,14 +171,14 @@ impl UiPump {
             let rate_mib_s = read as f64 / elapsed / 1_048_576.0;
             ui.set_metrics(format!("扫描 {} 个文件 · 读取 {} · 已处理 {} 个计划项 · 耗时 {:.1}s · 平均读取 {:.1} MiB/s",scanned,bytes(read),done,elapsed,rate_mib_s).into());
         }
-        // 执行阶段按计划项计数；分析阶段总量未知（扫描/哈希/解压包大小不能提前预知）
+        // 文件执行阶段按计划项计数；扫描与解压阶段总量未知。
         if s.applying && planned > 0 {
             // 进度分数为显示用途，整数→浮点的精度损失无意义。
             // [quality-baseline approved 2026-09-19] Slint progress 属性即 f32，整数→浮点无受检 API
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             let progress = (done as f64 / planned as f64).clamp(0.0, 1.0) as f32;
             ui.set_progress(progress);
-            ui.set_progress_note(format!("{done} / {planned} 项").into());
+            ui.set_progress_note(format!("文件操作 {done} / {planned} 项").into());
         } else if s.applying {
             // 执行阶段没有可执行的计划项（全部取消勾选或空计划）时，不要显示“已扫描 0 个文件”
             // 让人误以为没扫到东西。

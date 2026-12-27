@@ -117,8 +117,15 @@ fn retry_selection_cancel(
 }
 
 fn activate_main(request: &str) -> Result<Option<String>, String> {
-    jchtools_foundation::app_exit::ControlEndpoint::Foreground
-        .request_if_present(request, Duration::from_secs(1))
+    use jchtools_foundation::app_exit::ControlEndpoint::Foreground;
+    match Foreground.request_if_present(request, Duration::from_secs(1)) {
+        Err(reason) => match Foreground.request_if_present("foreground-status", Duration::from_secs(1)) {
+            Ok(None) => Ok(None),
+            Ok(Some(status)) if status == jchtools_foundation::background_runtime::FOREGROUND_CLOSED => Ok(Some(status)),
+            _ => Err(reason),
+        },
+        result => result,
+    }
 }
 
 fn open_main_with(
@@ -145,11 +152,11 @@ fn open_main_with(
         let request = if settings { "settings" } else { "open" };
         tracing::info!(event = "tray_activation_requested", request, executable = %exe.display(), timeout_ms = 1000);
         match activate(request) {
-            Ok(Some(_)) => {
+            Ok(Some(status)) if status != jchtools_foundation::background_runtime::FOREGROUND_CLOSED => {
                 tracing::info!(event = "tray_activation_accepted", request, elapsed_ms = crate::logging::elapsed_ms(started));
                 return;
             }
-            Ok(None) => tracing::info!(event = "tray_foreground_absent", request),
+            Ok(status) => tracing::info!(event = "tray_foreground_absent", request, previous_closed = status.is_some()),
             Err(reason) => {
                 tracing::warn!(event = "tray_activation_failed", request,
                     reason = %crate::logging::safe_error(&reason), elapsed_ms = crate::logging::elapsed_ms(started));
@@ -456,10 +463,25 @@ impl Service {
             cancel_copy_publication(&task.state);
         }
         self.finish_task(result, stage);
-        self.phase = ActivityPhase::Idle;
         self.hide_progress();
         self.restore_old();
+        self.set_screenshot_phase(ActivityPhase::Idle);
     }
+
+    pub(super) fn set_screenshot_phase(&mut self, phase: ActivityPhase) {
+        self.phase = phase;
+        self.tray.publish_busy_hint(match phase {
+            ActivityPhase::Idle => None,
+            ActivityPhase::Selecting => Some("正在框选"),
+            ActivityPhase::Processing if self.pending_image.is_some() => Some("等待模型就绪"),
+            ActivityPhase::Processing => Some("正在识别"),
+            ActivityPhase::Copying => Some("正在处理图片"),
+        });
+        if phase == ActivityPhase::Selecting {
+            self.hide_progress();
+        }
+    }
+
     pub(super) fn status(&self) -> Value {
         self.status_with_autostart(&autostart_value())
     }
@@ -487,7 +509,14 @@ impl Service {
         let error = (!error.is_empty()).then_some(error);
         let accepting = !self.intake_paused();
         json!({"ok":true,"exiting":self.exit_pending.is_some(),"shared_xberg_protocol":SHARED_XBERG_PROTOCOL,"background_service_protocol":BACKGROUND_SERVICE_PROTOCOL,"model":self.model.as_str(),
-            "task":match self.phase {ActivityPhase::Idle => "idle", ActivityPhase::Selecting => "selecting", ActivityPhase::Copying => "copying", ActivityPhase::Processing => "recognizing"},
+            "task":match self.phase {
+                ActivityPhase::Idle => "idle",
+                ActivityPhase::Selecting if self.copy_task.is_some() => "selecting_copy",
+                ActivityPhase::Selecting => "selecting",
+                ActivityPhase::Copying => "copying",
+                ActivityPhase::Processing if self.pending_image.is_some() => "waiting_model",
+                ActivityPhase::Processing => "recognizing",
+            },
             "hotkey":self.settings.hotkey,"copy_hotkey":self.settings.copy_hotkey,"max_image_bytes":self.settings.max_image_bytes,
             "hotkey_available":accepting && self.tray.ocr_available(&self.settings.hotkey),
             "copy_available":accepting && self.tray.copy_available(&self.settings.copy_hotkey),
@@ -537,6 +566,20 @@ impl Service {
         )
     }
 
+    pub(super) fn show_ocr_feedback(&mut self, message: &str) {
+        if self.show_progress_on(
+            message,
+            Self::request_selection_cancel,
+            crate::result_window::apply_progress_theme,
+            |window| {
+                window.set_feedback(true);
+                window.show().is_ok()
+            },
+        ).is_err() {
+            self.tray.notice(message);
+        }
+    }
+
     fn show_progress_on(
         &mut self,
         stage: &str,
@@ -552,9 +595,12 @@ impl Service {
             let weak = self.self_weak.clone();
             let cancel = move || {
                 if let Some(service) = weak.upgrade() {
-                    service
-                        .borrow_mut()
-                        .cancel_recognition_with(cancel_selection);
+                    let mut service = service.borrow_mut();
+                    if service.phase == ActivityPhase::Idle {
+                        service.hide_progress();
+                    } else {
+                        service.cancel_recognition_with(cancel_selection);
+                    }
                 }
             };
             window.on_cancel_requested(cancel.clone());
@@ -566,6 +612,7 @@ impl Service {
         };
         apply_theme(window);
         window.set_stage(stage.into());
+        window.set_feedback(false);
         window.set_cancelling(false);
         present(window)
             .then_some(())
@@ -715,22 +762,33 @@ impl Service {
     fn create_settings(
         &self,
         presentation: &impl SettingsPresentation,
-        notice: impl Fn(&Self, &str) + 'static,
+        notice: impl Fn(&Self, &str) + Clone + 'static,
     ) -> Result<SettingsWindow, slint::PlatformError> {
         let window = SettingsWindow::new()?;
         presentation.theme(&window);
         let weak = self.self_weak.clone();
-        window.on_save_settings(move |hotkey, enabled| {
+        let show_error = notice.clone();
+        window.on_save_settings(move |hotkey| {
             let Some(service) = weak.upgrade() else {
                 return false;
             };
             let mut service = service.borrow_mut();
-            match service.save_settings(&hotkey, enabled) {
+            match service.save_settings(&hotkey) {
                 Ok(()) => true,
                 Err(reason) => {
-                    notice(&service, &reason);
+                    show_error(&service, &reason);
                     false
                 }
+            }
+        });
+        let weak = self.self_weak.clone();
+        window.on_save_autostart(move |enabled| {
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            let mut service = service.borrow_mut();
+            if let Err(reason) = service.save_autostart(enabled) {
+                notice(&service, &reason);
             }
         });
         // 热键录制主键归一化（O-14）：Shift+符号反向映射在 Rust 侧实现并单测，
@@ -835,13 +893,19 @@ impl Service {
             Ok(state) => state.warning(),
             Err(reason) => Some(reason.as_str()),
         };
-        let (message, is_error) = settings_status(
-            self.phase,
-            self.exit_error.as_deref(),
-            self.settings.warning.as_deref(),
-            self.model_error.as_deref(),
-            autostart_warning,
-        );
+        let (message, is_error) = if let Some(progress) =
+            self.exit_progress.as_deref().filter(|_| self.exit_error.is_none())
+        {
+            (progress.into(), false)
+        } else {
+            settings_status(
+                self.phase,
+                self.exit_error.as_deref(),
+                self.settings.warning.as_deref(),
+                self.model_error.as_deref(),
+                autostart_warning,
+            )
+        };
         SettingsStatus {
             enabled,
             draft: synced_autostart_draft(draft, previous, enabled),
@@ -1152,6 +1216,24 @@ mod tests {
         service.model = ModelState::Ready;
         let corrupt = service.status_with_autostart(&Ok(AutostartValue::Corrupt));
         assert_eq!(corrupt["task"], "selecting");
+        let copy = CopyTask {
+            generation: 1,
+            max_image_bytes: 1000,
+            sequence: 0,
+            state: Arc::new(Mutex::new(CopyState::Active)),
+        };
+        service.copy_task = Some(copy);
+        assert_eq!(service.status_with_autostart(&Ok(AutostartValue::Absent))["task"], "selecting_copy");
+        service.copy_task = None;
+        service.phase = ActivityPhase::Processing;
+        service.model = ModelState::Loading;
+        service.pending_image = Some((
+            BgrImage::from_vec(1, 1, vec![1, 2, 3]).unwrap(),
+            (0, 0, 12, 20),
+        ));
+        assert_eq!(service.status_with_autostart(&Ok(AutostartValue::Absent))["task"], "waiting_model");
+        service.pending_image = None;
+        assert_eq!(service.status_with_autostart(&Ok(AutostartValue::Absent))["task"], "recognizing");
         assert_eq!(corrupt["model"], "ready");
         assert_eq!(corrupt["autostart"], false);
         assert_eq!(corrupt["autostart_corrupt"], true);
@@ -1465,9 +1547,9 @@ mod tests {
         let key = window.invoke_normalize_shift_key(true, "&".into());
         assert_eq!(key.as_str(), "7");
         window.set_draft_key(format!("Ctrl+Shift+{key}").into());
-        assert!(!window.invoke_save_settings(window.get_draft_key(), true));
+        assert!(!window.invoke_save_settings(window.get_draft_key()));
         service.borrow_mut().phase = ActivityPhase::Idle;
-        assert!(!window.invoke_save_settings(window.get_draft_key(), true));
+        assert!(!window.invoke_save_settings(window.get_draft_key()));
         assert_eq!(window.get_draft_key().as_str(), "Ctrl+Shift+7");
         assert_eq!(service.borrow().settings.hotkey, "Ctrl+Shift+8");
         assert_eq!(
@@ -1478,7 +1560,7 @@ mod tests {
             ]
         );
         drop(service);
-        assert!(!window.invoke_save_settings(window.get_draft_key(), true));
+        assert!(!window.invoke_save_settings(window.get_draft_key()));
         assert_eq!(warnings.borrow().len(), 2);
     }
 

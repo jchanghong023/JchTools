@@ -183,9 +183,7 @@ use super::*;
         fs::write(workspace.join("content/keep.txt"), b"foreign payload").unwrap();
         fs::create_dir_all(stage.path().join(&relative)).unwrap();
         fs::write(stage.path().join(&relative).join("fresh.txt"), b"incoming").unwrap();
-        let renames = plan_directory_renames(
-            &Control::default(), stage.path(), root.path(), &mut HashSet::new()
-        ).unwrap();
+        let renames = plan_test_directories(stage.path(), root.path()).unwrap();
         assert_eq!(
             mapped_entry_rel(&renames, &format!("{relative}/fresh.txt")),
             Some(format!(".jchtools-work/{owner} (1)/fresh.txt"))
@@ -209,9 +207,7 @@ use super::*;
         fs::create_dir(git.join("content")).unwrap();
         assert!(GitBoundaries::default().blocked(root.path(), &git).unwrap());
         fs::create_dir_all(stage.path().join(&relative)).unwrap();
-        let renames = plan_directory_renames(
-            &Control::default(), stage.path(), root.path(), &mut HashSet::new()
-        ).unwrap();
+        let renames = plan_test_directories(stage.path(), root.path()).unwrap();
         assert_eq!(
             mapped_entry_rel(&renames, &relative),
             Some(format!(".jchtools-work/{owner} (1)"))

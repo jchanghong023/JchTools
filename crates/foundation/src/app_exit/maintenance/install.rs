@@ -55,15 +55,17 @@ pub(super) fn require_previous_exited<S: MaintenanceSystem>(system: &S, running:
         }
         let prior = canonical_dir(prior)?;
         if prior == running || directories.contains(&prior) { break; }
-        let next = optional_file(&prior, PREVIOUS)?;
+        let next = previous_marker(&prior)?;
         directories.push(prior);
-        let Some(next) = next else { break };
+        let Some((_, next)) = next else { break };
         previous = next;
     }
 
     if !directories.is_empty() {
         system.processes(|pid, name| {
-            if !named(name, BACKGROUND_EXE) && !named(name, LEGACY) && !named(name, ENGINE) { return Ok(()); }
+            if ![DESKTOP_EXE, BACKGROUND_EXE, LEGACY, ENGINE].iter().any(|expected| named(name, expected)) {
+                return Ok(());
+            }
             let Some(process) = system.open(pid)? else { return Ok(()) };
             if system.exited(&process, Duration::ZERO)? { return Ok(()); }
             let image = system.image(&process)?;
@@ -77,7 +79,11 @@ pub(super) fn require_previous_exited<S: MaintenanceSystem>(system: &S, running:
             if prior && image.file_name().is_some_and(|actual| actual.eq_ignore_ascii_case(name))
                 && system.process_session(&process)? == system.session()? {
                 tracing::info!(event = "maintenance_previous_runtime_still_running", peer_pid = pid, program = %image.display());
-                return Err("前一版本后台尚未退出，未启动第二个后台".into());
+                return Err(if named(name, DESKTOP_EXE) {
+                    "前一版本主窗口尚未退出，未启动第二个实例"
+                } else {
+                    "前一版本后台或引擎尚未退出，未启动第二个后台"
+                }.into());
             }
             Ok(())
         })?;
@@ -276,6 +282,8 @@ pub(super) fn stop<S: MaintenanceSystem>(system: &S, root: &Path, running: &Path
         || !remaining.hosts.is_empty() || !remaining.engines.is_empty() {
         return Err("无法确认本安装原主界面、后台和引擎全部退出，需隔离部署".into());
     }
+    // 跨根前序记录只证明应观察的目录，不授予终止旧进程的权限。
+    require_previous_exited(system, running)?;
     tracing::info!(event = "maintenance_install_exit_confirmed", foreground = first.foreground.len(),
         background = first.hosts.len(), engines = first.engines.len(), "本安装旧进程已退出");
     Ok(())

@@ -26,6 +26,7 @@ fn fabricated_start(dir: &Path, name: &str, run_id: i64) -> Start {
         task: dummy_task(dir, name),
         run_id,
         started: storage::now(),
+        inherited_directory: None,
     }
 }
 
@@ -192,7 +193,7 @@ fn maintenance_refuses_changed_service_identity_and_clears_only_its_own_request(
 #[test]
 fn exit_listener_prepare_cancel_stop_phases() {
     let shutdown = Arc::new(AtomicBool::new(false));
-    let (prepare, handle) = exit_listener(&shutdown);
+    let (prepare, handle, _) = exit_listener(&shutdown, Arc::new(AtomicBool::new(false)));
     assert!(handle(Phase::Cancel).unwrap().is_empty());
     assert!(!shutdown.load(Ordering::Relaxed));
 
@@ -214,7 +215,7 @@ fn exit_listener_prepare_cancel_stop_phases() {
     );
 
     let shutdown2 = Arc::new(AtomicBool::new(false));
-    let (prepare2, handle2) = exit_listener(&shutdown2);
+    let (prepare2, handle2, _) = exit_listener(&shutdown2, Arc::new(AtomicBool::new(false)));
     drop(prepare2);
     assert!(handle2(Phase::Prepare).is_err(), "无调度线程时报告失败");
 }
@@ -326,14 +327,12 @@ impl ServiceHost for OfflineHost {
     fn subscribe(
         &self,
         handler: impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
+        _seal: impl Fn() -> Result<Vec<String>> + Send + Sync + 'static,
     ) -> Result<()> {
         handler(Phase::Stop).map(|_| ())
     }
     fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>> {
         self.lifetime.as_ref()
-    }
-    fn paused(&self) -> bool {
-        true
     }
 }
 
@@ -443,38 +442,46 @@ fn stop_uses_published_identity_and_preserves_request_until_confirmed() {
 
 #[cfg(windows)]
 #[test]
-fn active_worker_refuses_idle_update_and_pause_keeps_new_requests_unclaimed() {
+fn confirmation_keeps_dispatching_until_sealed_and_cancel_resumes_dispatch() {
     let state = TestStateRoot::new();
     let prepare_shutdown = Arc::new(AtomicBool::new(false));
-    let (prepare, handle) = exit_listener(&prepare_shutdown);
+    let sealed = Arc::new(AtomicBool::new(false));
+    let (prepare, handle, seal) = exit_listener(&prepare_shutdown, Arc::clone(&sealed));
     let mut task = dummy_task(state.path(), "处理中");
     task.id = 0;
     let running_id = crate::save(&task).unwrap();
     task.name = "等待中".into();
     let queued_id = crate::save(&task).unwrap();
+    task.name = "仅取消后认领".into();
+    let after_cancel_id = crate::save(&task).unwrap();
     crate::run_now(running_id).unwrap();
     let update = update_request(state.path(), 5);
     let _held = hold_service_lock();
     std::fs::write(state.path().join("scheduled-tasks-service.pid"), "5").unwrap();
-    let paused = AtomicBool::new(false);
     let (started, running) = mpsc::channel();
     let release = Arc::clone(&prepare_shutdown);
     thread::scope(|scope| {
-        let paused = &paused;
         let shutdown = &prepare_shutdown;
         let root = state.path();
         let controller = scope.spawn(move || {
-            running.recv_timeout(Duration::from_secs(3)).unwrap();
-            paused.store(true, Ordering::Relaxed);
-            crate::run_now(queued_id).unwrap();
+            assert_eq!(running.recv_timeout(Duration::from_secs(3)).unwrap(), running_id);
             let labels = handle(Phase::Prepare).unwrap();
-            assert_eq!(labels, ["定时任务：处理中"]);
+            assert_eq!(labels.len(), 1);
+            crate::run_now(queued_id).unwrap();
+            assert_eq!(running.recv_timeout(Duration::from_secs(3)).unwrap(), queued_id);
+            let final_labels = seal().unwrap();
+            assert_eq!(final_labels.len(), 2);
+            assert!(final_labels.contains(&labels[0]));
+            assert!(final_labels.iter().any(|label| label.contains("等待中")));
+            crate::run_now(after_cancel_id).unwrap();
             assert_eq!(crate::history(running_id).unwrap()[0].status, "运行中");
             assert_eq!(
                 crate::stop_if_idle(5).unwrap_err(),
                 "定时任务正在运行，请稍后安装",
             );
-            assert!(crate::history(queued_id).unwrap().is_empty());
+            assert!(crate::history(after_cancel_id).unwrap().is_empty());
+            handle(Phase::Cancel).unwrap();
+            assert_eq!(running.recv_timeout(Duration::from_secs(3)).unwrap(), after_cancel_id);
         });
         struct StopOnDrop(Arc<AtomicBool>);
         impl Drop for StopOnDrop {
@@ -492,9 +499,10 @@ fn active_worker_refuses_idle_update_and_pause_keeps_new_requests_unclaimed() {
             &update,
             shutdown,
             prepare,
-            || paused.load(Ordering::Relaxed),
+            || sealed.load(Ordering::Acquire),
             |start, shutdown| {
-                assert_eq!(start.task.id, running_id);
+                let task_id = start.task.id;
+                let run_id = start.run_id;
                 let shutdown = Arc::clone(shutdown);
                 let name = start.task.name;
                 let worker = Worker {
@@ -503,24 +511,27 @@ fn active_worker_refuses_idle_update_and_pause_keeps_new_requests_unclaimed() {
                             thread::park_timeout(Duration::from_millis(10));
                         }
                         storage::finish(
-                            running_id,
-                            start.run_id,
+                            task_id,
+                            run_id,
                             start.started,
                             start.started,
                             "已停止",
                             None,
                         )
                         .unwrap();
+                        None
                     }),
                     name,
+                    run_id,
                 };
-                started.send(()).unwrap();
+                started.send(task_id).unwrap();
                 worker
             },
         );
     });
     assert_eq!(crate::history(running_id).unwrap()[0].status, "已停止");
-    assert!(crate::history(queued_id).unwrap().is_empty());
+    assert_eq!(crate::history(queued_id).unwrap()[0].status, "已停止");
+    assert_eq!(crate::history(after_cancel_id).unwrap()[0].status, "已停止");
 }
 
 #[cfg(windows)]

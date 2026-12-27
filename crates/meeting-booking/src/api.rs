@@ -1,5 +1,5 @@
 //! 内网会议室协议。传输层不自动跟随跳转；只读请求可以在重新认证后重试一次。
-use crate::{now, Room};
+use crate::{now, Room, RoomSearch};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use url::Url;
@@ -17,11 +17,12 @@ const BOOK: &str = "https://inner.welink.huawei.com/meetingroom/schedule/v1/book
 pub(crate) enum Error {
     Network,
     Auth,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     Certificate,
     Redirect,
     Protocol,
     PendingApproval,
+    VerificationRestart,
     Cancelled,
     Rate(i64),
     Expired,
@@ -33,11 +34,12 @@ impl Error {
         match self {
             Self::Network => "暂时无法连接内网服务，请检查网络或代理",
             Self::Auth => "登录未通过，请检查 W3 账号、密码或额外验证要求",
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             Self::Certificate => "证书或安全连接验证失败",
             Self::Redirect => "登录跳转异常，请检查是否需要交互验证",
             Self::Protocol => "会议服务响应格式异常",
             Self::PendingApproval => "预约已提交，仍在审批中",
+            Self::VerificationRestart => "预约查询会话已恢复，需要从首页重新核实",
             Self::Cancelled => "操作已取消",
             Self::Rate(_) => "服务限流，稍后重试",
             Self::Expired => "会话已失效，请检查账号",
@@ -87,14 +89,30 @@ pub(crate) trait Transport {
     fn reset(&mut self) -> Reply<()> {
         Ok(())
     }
-    fn request(&mut self, url: &Url, headers: &str, body: Option<&[u8]>) -> Reply<Response>;
+    fn request(
+        &mut self,
+        url: &Url,
+        headers: &str,
+        body: Option<&[u8]>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Reply<Response>;
 }
 #[cfg(not(windows))]
 struct Unsupported;
 #[cfg(not(windows))]
 impl Transport for Unsupported {
-    fn request(&mut self, _: &Url, _: &str, _: Option<&[u8]>) -> Reply<Response> {
-        Err(Error::Unavailable)
+    fn request(
+        &mut self,
+        _: &Url,
+        _: &str,
+        _: Option<&[u8]>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Reply<Response> {
+        Err(if cancel() {
+            Error::Cancelled
+        } else {
+            Error::Unavailable
+        })
     }
 }
 
@@ -119,6 +137,7 @@ pub(crate) struct Client {
     user: String,
     password: String,
     token: String,
+    verification_restarted: bool,
     pub(crate) last_status: String,
     cookies: crate::cookies::SessionCookies,
 }
@@ -254,7 +273,7 @@ pub(crate) fn classify(r: &Response) -> Booking {
             || "尚未开放预约".into(),
             |days| format!("尚未开放，最多提前 {days} 天"),
         )),
-        // 只接受脚本显式零码且无错误信号的终态。缺码时自动查预约记录。
+        // 只接受现有零码终态；未证实的 data 结构交给预约记录核实。
         Some(0)
             if matches!(r.status, 200 | 201)
                 && (b["code"].as_u64() == Some(0) || b["code"] == "0")
@@ -264,7 +283,8 @@ pub(crate) fn classify(r: &Response) -> Booking {
                     .iter()
                     .all(|k| b.get(*k).is_none_or(|v| v.as_bool() == Some(true)))
                 && b["status"].is_null()
-                && b["errorCode"].is_null() =>
+                && b["errorCode"].is_null()
+                && b["data"].is_null() =>
         {
             Booking::Success
         }
@@ -279,6 +299,7 @@ impl Client {
             user,
             password,
             token: String::new(),
+            verification_restarted: false,
             last_status: String::new(),
             cookies: crate::cookies::SessionCookies::default(),
         }
@@ -383,10 +404,6 @@ impl Client {
             headers.push_str("\r\n");
         }
         let bytes = body.map(|v| v.to_string());
-        if cancel() {
-            tracing::info!(event="meeting_request_cancelled", target=%u.origin().ascii_serialization(), decision="stop", "请求已取消");
-            return Err(Error::Cancelled);
-        }
         self.cookies.append(u, auth, &mut headers);
         let started = std::time::Instant::now();
         tracing::info!(
@@ -400,9 +417,18 @@ impl Client {
         );
         let r = match self
             .io
-            .request(u, &headers, bytes.as_deref().map(str::as_bytes))
+            .request(u, &headers, bytes.as_deref().map(str::as_bytes), cancel)
         {
             Ok(r) => r,
+            Err(Error::Cancelled) => {
+                tracing::info!(
+                    event = "meeting_request_cancelled",
+                    sent = false,
+                    decision = "stop",
+                    "请求已取消"
+                );
+                return Err(Error::Cancelled);
+            }
             Err(error) => {
                 tracing::warn!(event="meeting_request_failed", error_type=?error, elapsed_ms=jchtools_foundation::logging::elapsed_ms(started), "会议服务请求失败");
                 return Err(error);
@@ -560,7 +586,7 @@ impl Client {
         let mut url = parse(REDIRECT)?;
         url.query_pairs_mut().append_pair("redirect_uri", PAGE);
         let (landed, response) = self.follow(url, cancel, trace)?;
-        if response.status >= 300 && !has_code(&landed) {
+        if !(200..300).contains(&response.status) {
             trace.reason = Some("sso_http_error");
             return response.check().and(Err(Error::Auth));
         }
@@ -669,15 +695,26 @@ impl Client {
         capacity: u32,
         cancel: &dyn Fn() -> bool,
     ) -> Reply<Vec<Room>> {
+        self.search_with_scope(key, capacity, cancel)
+            .map(|result| result.rooms)
+    }
+
+    pub(crate) fn search_with_scope(
+        &mut self,
+        key: &str,
+        capacity: u32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Reply<RoomSearch> {
         let operation_id = jchtools_foundation::logging::new_operation_id();
         let span = tracing::info_span!("meeting_search", %operation_id);
         let _entered = span.enter();
         tracing::info!(event = "meeting_search_started", capacity, "开始搜索会议室");
         let result = self.search_inner(key, capacity, cancel);
         match &result {
-            Ok(rooms) => tracing::info!(
+            Ok(result) => tracing::info!(
                 event = "meeting_search_completed",
-                count = rooms.len(),
+                count = result.rooms.len(),
+                truncated = result.truncated,
                 "会议室搜索完成"
             ),
             Err(error) => {
@@ -724,6 +761,10 @@ impl Client {
     }
 
     pub(crate) fn login_blocked(&self, error: Error) -> bool {
+        #[cfg(any(windows, test))]
+        if error == Error::Certificate {
+            return true;
+        }
         matches!(error, Error::Auth | Error::Expired)
             || (self.token.is_empty() && matches!(error, Error::Redirect | Error::Protocol))
     }
@@ -747,14 +788,31 @@ impl Client {
                 now()
             ))?;
             tracing::debug!(event="meeting_spans_started",account=%self.user,task=%task.id,offset,start,"查询预约结果");
-            let response = self.read_page(&url, payload.clone(), cancel)?;
+            let response = self.send(&url, Some(payload.clone()), Purpose::Business, cancel)?;
+            if matches!(response.status, 401 | 403) {
+                if self.verification_restarted {
+                    return Err(Error::Expired);
+                }
+                tracing::info!(
+                    event = "meeting_spans_restart",
+                    status = response.status,
+                    offset,
+                    decision = "recover_then_restart_verification",
+                    "预约核实会话失效，旧查询结果作废"
+                );
+                self.recover(cancel)?;
+                self.verification_restarted = true;
+                return Err(Error::VerificationRestart);
+            }
             let page = spans_page(&response, offset, total, task, &mut pending_approval);
             tracing::info!(event="meeting_spans_result",status=response.status,business_code=?number(&response.body["code"]),offset,result=?page,"预约查询结果");
             let (size, found) = page?;
             if found {
+                self.verification_restarted = false;
                 return Ok(true);
             }
             if size.saturating_sub(offset) <= 15 {
+                self.verification_restarted = false;
                 // 后续页可能有有效预约；全部查完仍待审批时，保留原提交继续回查。
                 return if pending_approval {
                     Err(Error::PendingApproval)
@@ -771,11 +829,12 @@ impl Client {
         key: &str,
         capacity: u32,
         cancel: &dyn Fn() -> bool,
-    ) -> Reply<Vec<Room>> {
+    ) -> Reply<RoomSearch> {
         if self.token.is_empty() {
             self.login(cancel)?;
         }
         let mut rooms = BTreeMap::new();
+        let mut truncated = true;
         for offset in (0_u64..150).step_by(30) {
             let url = parse(&format!(
                 "{BASE}/meetingroom/schedule/v1/rooms:search?offset={offset}&limit=30"
@@ -785,6 +844,9 @@ impl Client {
             let r = self.read_page(&url, payload, cancel)?;
             tracing::debug!(event="meeting_search_response", status=r.status, business_code=?number(&r.body["code"]), "会议室搜索响应已分类");
             r.check()?;
+            if !read_success(&r.body) {
+                return Err(Error::Protocol);
+            }
             let list = r.body["rooms"].as_array().ok_or(Error::Protocol)?;
             for v in list {
                 if let Some(room) = room(v, key, capacity) {
@@ -792,12 +854,13 @@ impl Client {
                 }
             }
             if list.len() < 30 || number(&r.body["totalSize"]).is_some_and(|n| offset + 30 >= n) {
+                truncated = false;
                 break;
             }
         }
-        let mut found: Vec<_> = rooms.into_values().collect();
-        found.sort_by(|a, b| (a.capacity, &a.name).cmp(&(b.capacity, &b.name)));
-        Ok(found)
+        let mut rooms: Vec<_> = rooms.into_values().collect();
+        rooms.sort_by(|a, b| (a.capacity, &a.name).cmp(&(b.capacity, &b.name)));
+        Ok(RoomSearch { rooms, truncated })
     }
     pub(crate) fn book(
         &mut self,
@@ -825,6 +888,16 @@ impl Client {
     }
 }
 
+fn read_success(body: &Value) -> bool {
+    body.get("code").is_none_or(|c| number(c) == Some(0))
+        && ["error", "errors", "errorCode"]
+            .iter()
+            .all(|key| body[*key].is_null())
+        && ["success", "ok"]
+            .iter()
+            .all(|key| body.get(*key).is_none_or(|v| v.as_bool() == Some(true)))
+}
+
 fn spans_page(
     r: &Response,
     offset: u64,
@@ -834,15 +907,7 @@ fn spans_page(
 ) -> Reply<(u64, bool)> {
     r.check()?;
     let b = &r.body;
-    if r.status != 200
-        || b.get("code").is_some_and(|c| number(c) != Some(0))
-        || !b["error"].is_null()
-        || !b["errors"].is_null()
-        || !b["errorCode"].is_null()
-        || ["success", "ok"]
-            .iter()
-            .any(|k| b.get(*k).is_some_and(|v| v.as_bool() != Some(true)))
-    {
+    if r.status != 200 || !read_success(b) {
         return Err(Error::Protocol);
     }
     let size = number(&b["totalSize"]).ok_or(Error::Protocol)?;
@@ -889,10 +954,14 @@ fn spans_page(
                 Some("cancelled" | "canceled" | "completed")
             )
         {
-            match span["approveState"].as_str() {
-                Some("rejected") => continue,
-                Some("pending") => *pending_approval = true,
-                _ => return Ok((size, true)),
+            match span.get("approveState") {
+                None => return Ok((size, true)),
+                Some(state) => match state.as_str() {
+                    Some("rejected") => continue,
+                    Some("pending") => *pending_approval = true,
+                    Some("approved" | "needless") => return Ok((size, true)),
+                    _ => return Err(Error::Protocol),
+                },
             }
         }
     }

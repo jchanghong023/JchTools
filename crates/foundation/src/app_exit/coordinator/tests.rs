@@ -202,6 +202,7 @@ impl<'a> Fixture<'a> {
             local,
             confirm,
             waiting,
+            |_| {},
         )
     }
 }
@@ -250,6 +251,16 @@ impl ProcessSnapshot for MemorySnapshot<'_> {
 impl ExitSystem for Fixture<'_> {
     type Process = Rc<Script>;
     type Pipe = MemoryPipe;
+
+    fn dispatch_stop(&self, stop: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        for peer in &self.peers {
+            if peer.sent.get() == Some(b'R') {
+                panic!("窗口停止指令应先于模块的阻塞收尾");
+            }
+        }
+        stop();
+        Ok(())
+    }
 
     fn snapshot(&self) -> io::Result<impl ProcessSnapshot> {
         if let Some(error) = self.snapshot_error {
@@ -539,7 +550,7 @@ fn stop_errors_are_aggregated_and_gate_survives_peer_timeout_until_retry() {
     let error = fixture
         .run(no_local_tasks, no_confirmation, || {})
         .unwrap_err();
-    assert_eq!(error, "进程 7 仍在收尾，请稍后重试");
+    assert_eq!(error, "仍在安全收尾：主窗口进程 7（等待进程结束）；请稍后从托盘重试");
     assert!(crate::app_exit::exiting().unwrap());
 
     let fixture = Fixture::new(
@@ -771,8 +782,8 @@ fn a_retry_does_not_run_a_committed_module_stop_twice() {
     let release = || drop(lifetimes.borrow_mut().take());
     let fixture = Fixture::new([], &release);
     let guard = fixture.run(no_local_tasks, no_confirmation, || {}).unwrap().unwrap();
-    assert_eq!(*stopped.lock().unwrap(), [Phase::Prepare, Phase::Stop, Phase::Prepare]);
-    assert_eq!(*failed.lock().unwrap(), [Phase::Prepare, Phase::Stop, Phase::Prepare, Phase::Stop]);
+    assert_eq!(*stopped.lock().unwrap(), [Phase::Prepare, Phase::Stop, Phase::Prepare, Phase::Prepare]);
+    assert_eq!(*failed.lock().unwrap(), [Phase::Prepare, Phase::Stop, Phase::Prepare, Phase::Prepare, Phase::Stop]);
     drop(guard);
 }
 
@@ -863,6 +874,39 @@ fn tray_declines_to_stop_a_new_task_not_in_the_confirmed_snapshot() {
     assert!(!crate::app_exit::paused());
 }
 #[test]
+fn tray_does_not_stop_work_discovered_after_an_empty_preflight() {
+    let _state = TestState::begin();
+    crate::app_exit::host_modules();
+    let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let during_seal = Arc::clone(&sealed);
+    let during_cancel = Arc::clone(&sealed);
+    let _module = crate::app_exit::listen_sealed_module(
+        "定时任务",
+        move |phase| {
+            assert_ne!(phase, Phase::Stop, "未确认的新任务不得停止");
+            if phase == Phase::Cancel {
+                during_cancel.store(false, Ordering::Release);
+            }
+            Ok(Vec::new())
+        },
+        move || {
+            during_seal.store(true, Ordering::Release);
+            Ok(vec!["新定时任务".into()])
+        },
+    )
+    .unwrap();
+    let fixture = Fixture::new([Script {
+        refreshed: Some(b"Pnew work\n"),
+        ..Script::new(7, b"P\n")
+    }], &|| {});
+    let error = fixture.run(no_local_tasks, no_confirmation, no_commit).unwrap_err();
+    assert!(error.contains("新定时任务") && error.contains("new work"));
+    assert_ne!(fixture.peers[0].sent.get(), Some(b'S'));
+    assert!(!sealed.load(Ordering::Acquire));
+    assert!(!crate::app_exit::paused());
+}
+
+#[test]
 fn coordinate_reports_local_module_timeout_and_can_retry_without_tasks() {
     let _state = TestState::begin();
     crate::app_exit::host_modules();
@@ -871,7 +915,7 @@ fn coordinate_reports_local_module_timeout_and_can_retry_without_tasks() {
     let error = fixture
         .run(no_local_tasks, no_confirmation, || {})
         .unwrap_err();
-    assert_eq!(error, "后台模块仍在收尾，请稍后重试");
+    assert_eq!(error, "仍在安全收尾：后台模块（等待资源释放）；请稍后从托盘重试");
     assert!(crate::app_exit::exiting().unwrap());
     drop(lifetime);
     let guard = fixture

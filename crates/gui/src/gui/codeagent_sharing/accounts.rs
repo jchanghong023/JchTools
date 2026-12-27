@@ -125,6 +125,7 @@ impl Job {
 pub(super) struct Page {
     names: Vec<(SharedString, String)>,
     preview: Option<ImportPlan>,
+    saving: Option<u64>,
 }
 
 fn note(view: &impl SharingView, text: &str, failed: bool) {
@@ -143,7 +144,14 @@ fn update_role(view: &impl SharingView, center: bool) {
     );
 }
 
-pub(super) fn start(view: &impl SharingView, state: &SharingUi, job: Job) {
+pub(super) fn start(view: &impl SharingView, state: &mut SharingUi, job: Job) {
+    if state.accounts.saving.is_some() {
+        return;
+    }
+    if matches!(job, Job::Add(_) | Job::Delete(_) | Job::Commit(..)) {
+        state.accounts.saving = Some(state.report_revision);
+        view.set_accounts_saving(true);
+    }
     update_role(view, (state.account_center)());
     view.set_accounts_busy(true);
     note(
@@ -169,7 +177,10 @@ impl Page {
     pub(super) fn reset(&mut self, view: &impl SharingView) {
         self.close(view);
         self.names = Vec::new();
-        view.set_accounts_busy(false);
+        view.set_accounts_busy(self.saving.is_some());
+        if self.saving.is_some() {
+            note(view, "正在保存白名单…", false);
+        }
         view.set_account_filter("".into());
         view.set_accounts_total("".into());
         view.set_accounts(model_of(vec![]));
@@ -186,7 +197,27 @@ impl Page {
         ));
     }
 
-    pub(super) fn receive(&mut self, view: &impl SharingView, result: GuiResult<Response>) {
+    pub(super) fn accept_reply(
+        &mut self,
+        view: &impl SharingView,
+        version: u64,
+        current: u64,
+        visible: bool,
+        result: GuiResult<Response>,
+    ) {
+        let saved = self.saving == Some(version);
+        if saved {
+            self.saving = None;
+            view.set_accounts_saving(false);
+        }
+        if visible && (saved || version == current) {
+            self.receive(view, result);
+        } else if saved {
+            view.set_accounts_busy(false);
+        }
+    }
+
+    fn receive(&mut self, view: &impl SharingView, result: GuiResult<Response>) {
         view.set_accounts_busy(false);
         self.close(view);
         match result {
@@ -241,7 +272,7 @@ fn present_preview(
 }
 
 fn ready(view: &impl SharingView, state: &SharingUi) -> bool {
-    view.get_tab() == 3 && state.tab == 3 && view.get_ready() && !view.get_accounts_busy()
+    view.get_tab() == 3 && state.tab == 3 && !view.get_accounts_busy()
 }
 
 fn may_edit(
@@ -620,6 +651,41 @@ mod tests {
         action(&view, &mut state, "confirm", || Ok(()));
         assert!(take_commands(&state).is_empty());
         assert!(view.get_account_mode().is_empty());
+    }
+
+    #[test]
+    fn accepted_save_survives_a_round_trip_to_another_tab() {
+        let (mut state, view) = page();
+        action(&view, &mut state, "add", || Ok(()));
+        view.set_account_draft("new01".into());
+        action(&view, &mut state, "confirm", || Ok(()));
+        let Some(Command::Accounts(revision, Job::Add(_))) = take_commands(&state).pop() else {
+            panic!("需要待完成的白名单提交");
+        };
+        view.set_tab(0);
+        state.sync_tab(&view);
+        view.set_tab(3);
+        state.sync_tab(&view);
+        assert!(view.get_accounts_busy());
+        assert!(take_commands(&state).is_empty(), "写入未完成时不得用旧名单抢先填充");
+        state.apply(&view, Reply::Accounts(revision, Ok(Response::Rows(vec!["new01".into()], "已添加账号"))));
+        assert_eq!(view.accounts.borrow().row_data(0).unwrap().as_str(), "new01");
+        assert!(!view.get_accounts_busy());
+    }
+
+    #[test]
+    fn account_lookup_does_not_need_model_settings() {
+        let (mut state, view) = isolated();
+        state.saved(&view, Err("本机模型设置损坏".into()), None, false);
+        view.set_tab(3);
+        state.sync_tab(&view);
+        let Some(Command::Accounts(revision, Job::Load)) = take_commands(&state).pop() else {
+            panic!("本机设置不可用仍应读取白名单");
+        };
+        state.apply(&view, Reply::Accounts(revision, Ok(Response::Rows(vec!["alpha01".into()], ""))));
+        assert_eq!(view.accounts.borrow().row_data(0).unwrap().as_str(), "alpha01");
+        action(&view, &mut state, "load", || panic!("刷新不需要编辑权限"));
+        assert!(matches!(take_commands(&state).as_slice(), [Command::Accounts(_, Job::Load)]));
     }
 
     #[test]

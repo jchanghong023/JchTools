@@ -27,6 +27,7 @@ struct Fixture {
     open_attempts: usize,
     invalid_close: bool,
     notifications: Vec<(bool, bool)>,
+    fresh_environment: [BTreeMap<&'static str, String>; 2],
 }
 
 impl Fixture {
@@ -51,6 +52,10 @@ const FAKE: RegistryApi = RegistryApi {
     set,
     remove,
     broadcast,
+    fresh_environment: |machine| FIXTURE.with_borrow(|fixture| {
+        let env = &fixture.fresh_environment[usize::from(machine)];
+        PROXY_ENV_NAMES.map(|name| env.get(name).cloned())
+    }),
 };
 
 fn with_fixture(fixture: Fixture, run: impl FnOnce()) -> Fixture {
@@ -269,6 +274,8 @@ fn user_empty_overrides_machine_and_invalid_entries_do_not_shadow_machine() {
     fixture.insert(true, "https_proxy", REG_SZ, "http://machine.invalid:8080");
     fixture.insert(false, "http_proxy", REG_SZ, "");
     fixture.insert(false, "https_proxy", REG_BINARY, "not text");
+    fixture.insert(false, "no_proxy", REG_EXPAND_SZ, "%CORP_BYPASS%");
+    fixture.fresh_environment[0].insert("no_proxy", ".expanded.example".into());
     with_fixture(fixture, || {
         let snapshot = PersistedEnv::read_with(&FAKE);
         assert_eq!(snapshot.machine_value("http_proxy"), Some("%CORP_PROXY%"));
@@ -286,7 +293,14 @@ fn user_empty_overrides_machine_and_invalid_entries_do_not_shadow_machine() {
                 from_user: false
             })
         );
-        assert_eq!(snapshot.effective("no_proxy"), None);
+        assert_eq!(snapshot.user_value("no_proxy"), Some("%CORP_BYPASS%"));
+        assert_eq!(
+            snapshot.effective("no_proxy"),
+            Some(EffectiveVar {
+                value: ".expanded.example",
+                from_user: true
+            })
+        );
     });
 }
 
@@ -301,26 +315,26 @@ fn unavailable_scope_does_not_discard_the_other_scope() {
         fixture.insert(false, "http_proxy", REG_SZ, "user");
         with_fixture(fixture, || {
             let snapshot = PersistedEnv::read_with(&FAKE);
-            assert_eq!(
-                snapshot.effective("http_proxy"),
-                Some(if denied {
-                    EffectiveVar {
+            if denied {
+                assert!(snapshot.machine("http_proxy").unavailable);
+                assert_eq!(
+                    snapshot.effective("http_proxy"),
+                    Some(EffectiveVar {
                         value: "user",
                         from_user: true,
-                    }
-                } else {
-                    EffectiveVar {
-                        value: "machine",
-                        from_user: false,
-                    }
-                })
-            );
+                    })
+                );
+            } else {
+                assert!(snapshot.user("http_proxy").unavailable);
+                assert_eq!(snapshot.machine_value("http_proxy"), Some("machine"));
+                assert_eq!(snapshot.effective("http_proxy"), None);
+            }
         });
     }
 }
 
 #[test]
-fn failed_second_read_and_incomplete_utf16_do_not_shadow_machine() {
+fn failed_second_read_and_incomplete_utf16_do_not_confirm_machine_value() {
     let mut fixture = Fixture {
         fail_data_read: Some((false, "https_proxy")),
         ..Fixture::default()
@@ -336,13 +350,9 @@ fn failed_second_read_and_incomplete_utf16_do_not_shadow_machine() {
         let snapshot = PersistedEnv::read_with(&FAKE);
         for name in ["http_proxy", "https_proxy"] {
             assert_eq!(snapshot.user_value(name), None);
-            assert_eq!(
-                snapshot.effective(name),
-                Some(EffectiveVar {
-                    value: "http://machine.invalid:8080",
-                    from_user: false
-                })
-            );
+            assert_eq!(snapshot.machine_value(name), Some("http://machine.invalid:8080"));
+            assert!(snapshot.user(name).unavailable);
+            assert_eq!(snapshot.effective(name), None);
         }
     });
 }

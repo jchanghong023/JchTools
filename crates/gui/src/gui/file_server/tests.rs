@@ -34,6 +34,15 @@ fn visit(saved: Config) -> PageState {
     state
 }
 
+fn submit(
+    config: Config,
+    stage: impl FnOnce(&Config) -> Reply<String>,
+    apply: impl FnOnce(&str) -> Result<(), ControlRequestError>,
+    load: impl FnOnce() -> Reply<Config>,
+) -> Reply<SaveReply> {
+    super::submit(config, stage, apply, |_| panic!("不应丢弃可能已送达的暂存"), load)
+}
+
 fn commit(mut draft: Config) -> Config {
     draft.revision += 1;
     draft
@@ -102,6 +111,26 @@ fn noncenter_keeps_the_same_path_available_as_an_ordinary_publication() {
 }
 
 #[test]
+fn a_new_center_ip_does_not_reclassify_an_ordinary_conflicting_publication() {
+    const OMP: &str = "/omp.exe";
+    const PACKAGE: &str = r"D:\packages\omp.exe";
+    for path in [OMP, "/%6fmp.exe", "/omp.exe/updated-at"] {
+        let mut saved = configured();
+        saved.port = UPDATE_PORT + 1;
+        saved.items[0].path = path.into();
+        let mut state = PageState::default();
+        state.visibility(true);
+        observe(&mut state, || Ok(saved.clone()), Ok(vec![CENTER_IP.into(), IP.into()]), |_| Ok(true), Ok("监听中".into()));
+        assert_eq!(state.ordinary_rows().count(), 1);
+        assert!(state.view().omp.index < 0);
+        assert!(state.view().omp.text.contains("冲突"));
+        state.set_update(OMP, Some(PACKAGE.into()));
+        assert!(state.view().issue.contains("普通发布"));
+        assert_eq!(state.begin_save().unwrap(), saved);
+    }
+}
+
+#[test]
 fn two_copy_operations_use_saved_values_and_the_local_ip_selection() {
     let saved = configured();
     let mut state = visit(saved.clone());
@@ -129,6 +158,16 @@ fn two_copy_operations_use_saved_values_and_the_local_ip_selection() {
         Err("剪贴板被占用".into())
     }).expect_err("clipboard error must reach the page");
     assert!(state.view().configuration.is_empty());
+
+    state.copy_action(0, true, |_| Err("剪贴板被占用".into()));
+    assert!(state.view().issue.contains("剪贴板被占用"));
+    assert!(state.view().notice.is_empty());
+    state.copy_action(0, true, |text| {
+        assert_eq!(text, "http://192.168.1.21:50500/replacement/updated-at");
+        Ok(())
+    });
+    assert!(state.view().issue.is_empty());
+    assert!(state.view().notice.contains("已复制更新时间查询地址"));
 }
 
 #[test]
@@ -164,9 +203,9 @@ fn rejected_switch_keeps_saved_port_and_shows_actual_port_and_guidance() {
     let old = state.query();
     assert!(old.is_none(), "do not issue status requests while applying");
     let error = "端口 50000 被占用，仍在监听 47863，请修改端口。";
-    state.finish_save(submit(draft, |_| Ok("id".into()), |_| Err(error.into()), || Ok(saved.clone())));
-    assert!(!state.view().can_save, "wait for a status reply before resolving an unconfirmed save");
-    observe(&mut state, || Ok(saved), Ok(vec![IP.into()]), |_| Ok(true), Ok(error.into()));
+    state.finish_save(submit(draft, |_| Ok("id".into()), |_| Err(ControlRequestError::Rejected(error.into())), || Ok(saved.clone())));
+    assert!(state.view().can_save, "a negative reply is a definitive result");
+    observe(&mut state, || unreachable!(), Ok(vec![IP.into()]), |_| Ok(true), Ok(error.into()));
     let view = state.view();
     assert_eq!(view.port, "50000");
     assert!(view.issue.contains(error));
@@ -219,7 +258,7 @@ fn lost_receipt_is_resolved_after_status_and_never_reapplies() {
     let reply = submit(candidate, |_| Ok("revision-id".into()), |id| {
         assert_eq!(id, "revision-id");
         applies.set(applies.get() + 1);
-        Err("未收到响应".into())
+        Err(ControlRequestError::Indeterminate("未收到响应".into()))
     }, || Ok(saved.clone()));
     state.finish_save(reply);
     assert!(state.view().configuration.contains("正在确认已保存修订"));
@@ -250,7 +289,7 @@ fn revision_changes_and_read_failure_do_not_mark_edited_drafts_as_saved() {
     let mut state = visit(saved.clone());
     state.edit(0, FileServerField::Path, "/my-new-route".into());
     let candidate = state.begin_save().unwrap();
-    state.finish_save(submit(candidate, |_| Ok("id".into()), |_| Err("配置修订已过期".into()), || Err("配置暂不可读".into())));
+    state.finish_save(submit(candidate, |_| Ok("id".into()), |_| Err(ControlRequestError::Rejected("配置修订已过期".into())), || Err("配置暂不可读".into())));
     assert!(state.view().configuration.contains("配置暂不可读"));
     assert!(!state.view().editable);
     assert!(!state.copyable(&saved.items[0]));
@@ -314,12 +353,44 @@ fn hidden_or_pre_save_queries_cannot_restore_ready_status() {
 }
 
 #[test]
+fn unsent_revocation_discards_staging_and_can_be_retried_or_discarded() {
+    let saved = configured();
+    let mut state = visit(saved.clone());
+    state.change_rows(Some(0));
+    let draft = state.begin_save().unwrap();
+    assert!(state.view().pending);
+    assert!(draft.items.is_empty());
+    let discarded = Cell::new(false);
+    state.finish_save(super::submit(
+        draft,
+        |_| Ok("unsent-id".into()),
+        |_| Err(ControlRequestError::NotSent("无法连接后台".into())),
+        |id| {
+            assert_eq!(id, "unsent-id");
+            discarded.set(true);
+            Ok(())
+        },
+        || panic!("确定未送达，不读取修订来猜测结果"),
+    ));
+    assert!(discarded.get());
+    let view = state.view();
+    assert!(!view.pending);
+    assert!(view.issue.contains("未提交") && view.issue.contains("无法连接后台"));
+    assert!(view.can_save && view.can_discard && view.editable);
+    assert!(state.draft.as_ref().unwrap().items.is_empty());
+    assert_eq!(state.saved, Some(saved.clone()));
+    state.discard();
+    assert_eq!(state.draft.as_ref().unwrap().items, saved.items);
+}
+
+#[test]
 fn malformed_saved_file_disables_edits_until_a_valid_read() {
     let mut state = PageState::default();
     state.visibility(true);
-    observe(&mut state, || Err("配置文件损坏".into()), Ok(Vec::new()), |_| unreachable!(), Ok("未监听".into()));
+    observe(&mut state, || Err("配置文件损坏，请从托盘退出并改名备份。".into()), Ok(Vec::new()), |_| unreachable!(), Ok("未监听".into()));
     assert!(!state.view().editable);
     assert!(state.view().configuration.contains("配置文件损坏"));
+    assert!(state.view().configuration.contains("改名备份"));
     state.change_rows(None);
     state.edit(0, FileServerField::Port, "123".into());
     assert!(state.begin_save().is_none());

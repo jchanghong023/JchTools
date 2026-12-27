@@ -362,7 +362,7 @@ fn attempt_error_combines_proxy_cause_only_once() {
         message.contains("代理原因") && message.contains("直连原因"),
         "{message}"
     );
-    assert_eq!(retry, super::Retry::NextAttempt);
+    assert_eq!(retry, super::Retry::Stop);
     assert!(proxy_failure.is_none(), "代理原因消费后不得残留");
     let (message, retry) = super::download_attempt_error(
         "https://example.com/a.zip",
@@ -385,7 +385,7 @@ fn attempt_error_combines_proxy_cause_only_once() {
         !message.contains("secret"),
         "错误文案不得带出查询凭据：{message}"
     );
-    assert_eq!(retry, super::Retry::NextAttempt);
+    assert_eq!(retry, super::Retry::Stop);
 }
 
 
@@ -404,6 +404,7 @@ fn download_attempt_cancelled_before_request_makes_no_request() {
         &mut |_| {},
         &proxy,
         &mut |_, _| panic!("取消后不得发送请求"),
+        &mut super::download::RequestPolicy::default(),
     )
     .expect_err("预置取消必须在请求前停止");
     assert!(message.contains("取消"), "{message}");
@@ -477,13 +478,97 @@ fn broken_body() -> Response<Body> {
 }
 
 #[test]
+fn pinned_release_only_follows_github_release_distribution() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("asset.zip");
+    let url = "https://github.com/jchanghong023/xberg/releases/download/v2099.1/xberg-audio-assets-x86_64-pc-windows-msvc.zip";
+    let cdn = "https://release-assets.githubusercontent.com/github-production-release-asset/123/id?sig=fixture";
+    for rejected in [
+        "https://release-assets.githubusercontent.com.evil.test/github-production-release-asset/123/id",
+        "https://release-assets.githubusercontent.com:444/github-production-release-asset/123/id",
+        "https://release-assets.githubusercontent.com/other/123/id",
+        "https://github.com/other/release.zip",
+    ] {
+        let mut seen = Vec::new();
+        let result = super::download_asset_scoped(
+            url, &target, 3, &super::tests_support::sha256_bytes(b"new"),
+            &AtomicBool::new(false), &mut |_| {},
+            jchtools_foundation::system_proxy::SystemProxy::default,
+            &mut |request, _| {
+                seen.push(request.url().to_owned());
+                Ok(if request.url() == url {
+                    response(302, Some(cdn), b"")
+                } else {
+                    response(302, Some(rejected), b"")
+                })
+            },
+            super::download::RequestPolicy::github_release(None),
+        );
+        assert!(result.unwrap_err().contains("未获授权"));
+        assert_eq!(seen, [url, cdn]);
+        assert!(!target.exists());
+    }
+    super::download_asset_scoped(
+        url, &target, 3, &super::tests_support::sha256_bytes(b"new"),
+        &AtomicBool::new(false), &mut |_| {},
+        jchtools_foundation::system_proxy::SystemProxy::default,
+        &mut |request, _| Ok(if request.url() == url {
+            response(302, Some(cdn), b"")
+        } else {
+            assert_eq!(request.url(), cdn);
+            response(200, None, b"new")
+        }),
+        super::download::RequestPolicy::github_release(None),
+    ).unwrap();
+    assert_eq!(fs::read(target).unwrap(), b"new");
+}
+
+#[test]
+fn routed_download_never_falls_back_on_https_target_407() {
+    let root = tempfile::tempdir().unwrap();
+    let mut routes = Vec::new();
+    let error = super::download_asset_scoped(
+        SOURCE, &root.path().join("asset.zip"), 3, "unused",
+        &AtomicBool::new(false), &mut |_| {}, proxy_with_mirror_bypass,
+        &mut |request, _| {
+            routes.push(request.route());
+            Ok(response(407, None, b""))
+        },
+        super::download::RequestPolicy::default(),
+    ).unwrap_err();
+    assert!(error.contains("407"));
+    assert_eq!(routes, ["proxy"; 3]);
+}
+
+#[test]
+fn routed_download_uses_only_one_fallback_even_if_first_copy_fails_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let mut routes = Vec::new();
+    let mut reply = [
+        Err(ureq::Error::ConnectProxyFailed("503".into())),
+        Ok(response(200, None, b"bad")),
+        Err(ureq::Error::ConnectProxyFailed("503".into())),
+    ].into_iter();
+    let error = super::download_asset_scoped(
+        SOURCE, &root.path().join("asset.zip"), 3, &super::tests_support::sha256_bytes(b"new"),
+        &AtomicBool::new(false), &mut |_| {}, proxy_with_mirror_bypass,
+        &mut |request, _| {
+            routes.push(request.route());
+            reply.next().expect("不能二次回退")
+        },
+        super::download::RequestPolicy::default(),
+    ).unwrap_err();
+    assert!(error.contains("代理"));
+    assert_eq!(routes, ["proxy", "direct_fallback", "proxy"]);
+}
+#[test]
 fn routed_download_falls_back_then_rechecks_proxy_after_redirect() {
     let root = tempfile::tempdir().expect("隔离缓存");
     let destination = root.path().join("assets/asset.zip");
     let mut requests = [
-        (SOURCE, "proxy", response(407, None, b"")),
-        (SOURCE, "direct_fallback", response(302, Some(CDN), b"")),
-        (CDN, "direct", response(200, None, b"asset bytes")),
+        (SOURCE, "proxy", Err(ureq::Error::ConnectProxyFailed("407".into()))),
+        (SOURCE, "direct_fallback", Ok(response(302, Some(CDN), b""))),
+        (CDN, "direct", Ok(response(200, None, b"asset bytes"))),
     ]
     .into_iter();
     let mut messages = Vec::new();
@@ -498,10 +583,11 @@ fn routed_download_falls_back_then_rechecks_proxy_after_redirect() {
         &mut |request, _| {
             let (url, route, reply) = requests.next().expect("没有更多响应");
             assert_eq!((request.url(), request.route()), (url, route));
-            Ok(reply)
+            reply
         },
+        super::download::RequestPolicy::default(),
     )
-    .expect("代理 407 后直连并跟随镜像");
+    .expect("代理隧道 407 后直连并跟随镜像");
     assert!(requests.next().is_none());
     assert_eq!(fs::read(&destination).expect("已落位"), b"asset bytes");
     assert!(!destination.with_file_name("asset.zip.part").exists());
@@ -532,6 +618,7 @@ fn routed_download_retries_verified_corruption_but_not_a_tls_failure() {
             assert_eq!(request.route(), "proxy", "信任失败不得回退到直连");
             requests.next().expect("最多三次尝试")
         },
+        super::download::RequestPolicy::default(),
     )
     .expect_err("无校验通过的内容");
     assert!(error.starts_with("下载请求失败"), "{error}");
@@ -553,6 +640,7 @@ fn routed_download_retries_verified_corruption_but_not_a_tls_failure() {
             sends += 1;
             Err(ureq::Error::TlsRequired)
         },
+        super::download::RequestPolicy::default(),
     )
     .expect_err("首次 TLS 失败也终止");
     assert!(error.starts_with("下载请求失败"), "{error}");
@@ -567,6 +655,7 @@ fn routed_download_retries_verified_corruption_but_not_a_tls_failure() {
         &mut |_| {},
         proxy_with_mirror_bypass,
         &mut |_, _| Ok(response(200, None, b"bad")),
+        super::download::RequestPolicy::default(),
     )
     .expect_err("校验失败重试耗尽");
     assert!(error.contains("下载资产校验失败") && error.contains("SHA256"), "{error}");
@@ -582,13 +671,13 @@ fn routed_download_reports_both_causes_and_does_not_retry_same_proxy_hop() {
         (
             Ok(broken_body()),
             Ok(response(503, None, b"")),
-            super::Retry::NextAttempt,
+            super::Retry::Stop,
             "503",
         ),
         (
             Ok(broken_body()),
             Ok(broken_body()),
-            super::Retry::NextAttempt,
+            super::Retry::Stop,
             "读取下载数据失败",
         ),
         (
@@ -598,9 +687,9 @@ fn routed_download_reports_both_causes_and_does_not_retry_same_proxy_hop() {
             "直连：下载请求失败",
         ),
         (
-            Ok(response(407, None, b"")),
+            Err(ureq::Error::ConnectProxyFailed("407".into())),
             Ok(response(304, None, b"")),
-            super::Retry::NextAttempt,
+            super::Retry::Stop,
             "304",
         ),
     ] {
@@ -617,6 +706,7 @@ fn routed_download_reports_both_causes_and_does_not_retry_same_proxy_hop() {
                 assert_eq!(request.route(), route);
                 reply
             },
+            &mut super::download::RequestPolicy::default(),
         )
         .expect_err("代理和直连都未返回可用正文");
         assert_eq!(kind, retry);
@@ -649,6 +739,7 @@ fn download_attempt_recovers_from_proxy_body_interruption() {
             }
             Ok(reply)
         },
+        &mut super::download::RequestPolicy::default(),
     )
     .expect("直连正文可恢复下载");
     assert_eq!(fs::read(partial).expect("已下载"), b"new");
@@ -669,6 +760,7 @@ fn preparation_failure_never_requests_the_asset() {
         &mut |_| {},
         proxy_with_mirror_bypass,
         &mut |_, _| panic!("无下载目录时不得发送请求"),
+        super::download::RequestPolicy::default(),
     )
     .expect_err("父目录被普通文件占用");
     assert!(error.contains("创建下载目录失败"), "{error}");
@@ -699,6 +791,7 @@ fn cancelling_after_progress_keeps_existing_asset_and_does_not_fall_back() {
             sends += 1;
             Ok(response(200, None, b"payload"))
         },
+        super::download::RequestPolicy::default(),
     )
     .expect_err("进度回调要求取消，不能提交新包或回退代理");
     assert!(error.contains("取消"), "{error}");

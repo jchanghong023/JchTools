@@ -185,9 +185,11 @@ fn ensure_hosted_with(activate: impl FnOnce() -> Result<()>, wait: Duration) -> 
 }
 
 struct Worker {
-    handle: thread::JoinHandle<()>,
+    handle: thread::JoinHandle<Option<runner::Completion>>,
     #[cfg(windows)]
     name: String,
+    #[cfg(windows)]
+    run_id: i64,
 }
 
 impl Worker {
@@ -195,16 +197,24 @@ impl Worker {
         let shutdown = Arc::clone(shutdown);
         #[cfg(windows)]
         let name = start.task.name.clone();
+        #[cfg(windows)]
+        let run_id = start.run_id;
         Self {
             handle: thread::spawn(move || runner::execute(start, &shutdown)),
             #[cfg(windows)]
             name,
+            #[cfg(windows)]
+            run_id,
         }
     }
 
-    fn join(self) {
-        let _ = self.handle.join();
+    fn join(self) -> Option<runner::Completion> {
+        self.handle.join().ok().flatten()
     }
+}
+
+pub(crate) fn retry_completions(pending: &mut Vec<runner::Completion>) {
+    pending.retain(|item| item.persist().is_err());
 }
 
 #[cfg(windows)]
@@ -213,16 +223,16 @@ type PrepareRequests = mpsc::Receiver<mpsc::Sender<Vec<String>>>;
 #[cfg(windows)]
 fn exit_listener(
     shutdown: &Arc<AtomicBool>,
+    sealed: Arc<AtomicBool>,
 ) -> (
     PrepareRequests,
     impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
+    impl Fn() -> Result<Vec<String>> + Send + Sync + 'static,
 ) {
     let (request, prepare) = mpsc::channel::<mpsc::Sender<Vec<String>>>();
-    let shutdown = Arc::clone(shutdown);
-    let handle = move |phase| match phase {
-        Phase::Prepare => {
-            // Snapshot on the dispatch thread: a batch already being claimed is
-            // included, and no new batch can start after this reply while paused.
+    let snapshot = {
+        let shutdown = Arc::clone(shutdown);
+        move || {
             if shutdown.load(Ordering::Relaxed) {
                 return Ok(Vec::new());
             }
@@ -233,18 +243,31 @@ fn exit_listener(
                 .and_then(|()| labels.recv_timeout(Duration::from_secs(5)).ok())
             {
                 Some(labels) => Ok(labels),
-                // A retry still needs to be able to wait for this process as it drains.
                 None if shutdown.load(Ordering::Relaxed) => Ok(Vec::new()),
                 None => Err("定时任务后台无法报告执行状态".into()),
             }
         }
-        Phase::Cancel => Ok(Vec::new()),
-        Phase::Stop => {
-            shutdown.store(true, Ordering::Relaxed);
-            Ok(Vec::new())
+    };
+    let handle = {
+        let (shutdown, sealed, snapshot) = (Arc::clone(shutdown), Arc::clone(&sealed), snapshot.clone());
+        move |phase| match phase {
+            Phase::Prepare => snapshot(),
+            Phase::Cancel => {
+                sealed.store(false, Ordering::Release);
+                Ok(Vec::new())
+            }
+            Phase::Stop => {
+                shutdown.store(true, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
         }
     };
-    (prepare, handle)
+    let seal = move || {
+        // The dispatch thread includes a batch already being claimed, then stops claiming.
+        sealed.store(true, Ordering::Release);
+        snapshot()
+    };
+    (prepare, handle, seal)
 }
 
 #[cfg(windows)]
@@ -254,9 +277,9 @@ trait ServiceHost {
     fn subscribe(
         &self,
         handler: impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
+        seal: impl Fn() -> Result<Vec<String>> + Send + Sync + 'static,
     ) -> Result<Self::Subscription>;
     fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>>;
-    fn paused(&self) -> bool;
 }
 
 #[cfg(windows)]
@@ -273,8 +296,9 @@ impl ServiceHost for NativeHost {
     fn subscribe(
         &self,
         handler: impl Fn(Phase) -> Result<Vec<String>> + Send + Sync + 'static,
+        seal: impl Fn() -> Result<Vec<String>> + Send + Sync + 'static,
     ) -> Result<Self::Subscription> {
-        app_exit::listen_module(handler)
+        app_exit::listen_sealed_module("定时任务", handler, seal)
     }
 
     fn lifetime_lock(&self) -> Option<&std::sync::OnceLock<File>> {
@@ -282,9 +306,6 @@ impl ServiceHost for NativeHost {
         (!app_exit::hosting_modules()).then_some(&PROCESS_LOCK)
     }
 
-    fn paused(&self) -> bool {
-        app_exit::paused()
-    }
 }
 
 #[cfg(windows)]
@@ -304,7 +325,15 @@ pub(crate) fn serve() -> Result<()> {
 fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
     storage::data_dir()?;
     let lock = lock_file("scheduled-tasks-service.lock")?;
-    match FileExt::try_lock_exclusive(&lock) {
+    let acquired = FileExt::try_lock_exclusive(&lock).or_else(|error| {
+        if !contended(&error) {
+            return Err(error);
+        }
+        // A status probe may have held the lease only while checking it.
+        thread::sleep(Duration::from_millis(50));
+        FileExt::try_lock_exclusive(&lock)
+    });
+    match acquired {
         Ok(()) => {}
         Err(error) if contended(&error) => {
             #[cfg(windows)]
@@ -335,9 +364,11 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
     remove_if_present(&update)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
+    let sealed = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
     let (prepare, _lifetime) = {
-        let (prepare, handle) = exit_listener(&shutdown);
-        (prepare, host.subscribe(handle)?)
+        let (prepare, handle, seal) = exit_listener(&shutdown, Arc::clone(&sealed));
+        (prepare, host.subscribe(handle, seal)?)
     };
     std::fs::write(
         root.join("scheduled-tasks-service.pid"),
@@ -372,7 +403,7 @@ fn serve_with(#[cfg(windows)] host: &impl ServiceHost) -> Result<()> {
         #[cfg(windows)]
         prepare,
         #[cfg(windows)]
-        || host.paused(),
+        || sealed.load(Ordering::Acquire),
         Worker::dispatch,
     );
     tracing::info!(
@@ -394,6 +425,8 @@ fn run(
     start_worker: impl Fn(storage::Start, &Arc<AtomicBool>) -> Worker,
 ) {
     let mut workers: Vec<Worker> = Vec::new();
+    let mut pending = Vec::new();
+    let mut next_retry = Instant::now();
     #[cfg(windows)]
     let mut exceed = crate::exceed::Monitor::default();
     let mut last_poll_error: Option<Instant> = None;
@@ -405,9 +438,14 @@ fn run(
             let labels = workers
                 .iter()
                 .filter(|worker| !worker.handle.is_finished())
-                .map(|worker| format!("定时任务：{}", worker.name))
+                .map(|worker| format!("定时任务：{}（执行 #{}）", worker.name, worker.run_id))
                 .collect();
             let _ = reply.send(labels);
+        }
+
+        if !pending.is_empty() && Instant::now() >= next_retry {
+            retry_completions(&mut pending);
+            next_retry = Instant::now() + Duration::from_secs(1);
         }
 
         // 在认领下一轮工作之前判断，不能由安装器先查询空闲再发送无条件停止。
@@ -458,7 +496,7 @@ fn run(
         while index < workers.len() {
             if workers[index].handle.is_finished() {
                 let worker = workers.swap_remove(index);
-                worker.join();
+                pending.extend(worker.join());
             } else {
                 index += 1;
             }
@@ -468,6 +506,8 @@ fn run(
             use jchtools_foundation::background_runtime::Status;
             let (status, reason) = if !workers.is_empty() {
                 (Status::Working, None)
+            } else if !pending.is_empty() {
+                (Status::Failed, Some("定时任务执行已结束，正在重试保存结果"))
             } else if last_poll_error.is_some() {
                 (Status::Failed, Some("无法读取定时任务调度"))
             } else {
@@ -483,7 +523,11 @@ fn run(
     #[cfg(windows)]
     drop(prepare);
     for worker in workers {
-        worker.join();
+        pending.extend(worker.join());
+    }
+    retry_completions(&mut pending);
+    if storage::discard_manual().is_err() {
+        tracing::warn!(event = "scheduled_discard_manual_failed", "未能清除待执行请求；下次恢复时作废");
     }
 }
 

@@ -3,7 +3,7 @@ use jchtools_foundation::{
     system_proxy::{self, SystemProxy},
 };
 use jchtools_xberg::xberg_runtime::MAX_MESSAGE_BYTES;
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -53,17 +53,12 @@ fn read_limited_image(
     reader: impl Read,
     limit: u64,
     cancelled: &AtomicBool,
-) -> Result<Vec<u8>, Failure> {
+) -> (Vec<u8>, io::Result<usize>) {
     let mut bytes = Vec::new();
     let read = cancel::reader(reader, cancelled)
         .take(limit + 1)
         .read_to_end(&mut bytes);
-    cancel::check(cancelled, "input_download")?;
-    read.map_err(|_| Failure::new(1, "network", "读取图片响应失败，请检查网络后重试"))?;
-    if bytes.len() as u64 > limit {
-        return Err(image_download_over_budget("body", limit));
-    }
-    Ok(bytes)
+    (bytes, read)
 }
 
 pub(super) fn fetch_image(url: String, cancelled: &AtomicBool) -> Result<Vec<u8>, Failure> {
@@ -102,7 +97,7 @@ pub(super) fn download_image(
 /// 工作线程在阶段边界停止，命令进程退出时关闭其尚未返回的连接。
 fn wait_for_download(
     cancelled: &AtomicBool,
-    download: impl FnOnce(&AtomicBool) -> Result<Vec<u8>, Failure> + Send + 'static,
+    download: impl FnOnce(&Arc<AtomicBool>) -> Result<Vec<u8>, Failure> + Send + 'static,
 ) -> Result<Vec<u8>, Failure> {
     const STAGE: &str = "input_download";
     cancel::check(cancelled, STAGE)?;
@@ -152,12 +147,148 @@ pub(super) fn receive_download(
     }
 }
 
+enum HopResponse {
+    Redirect {
+        status: http::StatusCode,
+        location: Option<http::HeaderValue>,
+    },
+    Image(Vec<u8>),
+}
+
+fn fetch_hop(
+    request: &mut Download<'_>,
+    request_id: &str,
+    hop: u8,
+    limit: u64,
+    cancelled: &AtomicBool,
+    stage: &mut &'static str,
+    mut get: impl FnMut(&mut Download<'_>, &str) -> Result<http::Response<Body>, String>,
+) -> Result<HopResponse, Failure> {
+    loop {
+        cancel::check(cancelled, "input_download")?;
+        *stage = "http_request";
+        let response = get(request, request_id);
+        cancel::check(cancelled, "input_download")?;
+        let response = response
+            .map_err(|reason| Failure::new(1, "network", format!("图片下载失败：{reason}")))?;
+        let attempt = 1 + u8::from(request.is_fallback());
+        let route = request.route();
+        let status = response.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let (mut headers, _) = response.into_parts();
+            return Ok(HopResponse::Redirect {
+                status,
+                location: headers.headers.remove(http::header::LOCATION),
+            });
+        }
+
+        *stage = "response_status";
+        // 没有发送 Range，只接受完整响应；不能把分段 Content-Length 当成原图大小。
+        if !status.is_success() || status == http::StatusCode::PARTIAL_CONTENT {
+            let detail = if status == http::StatusCode::PARTIAL_CONTENT {
+                "服务器只返回了部分图片，请提供完整图片的直接地址"
+            } else {
+                "服务器未返回图片"
+            };
+            tracing::error!(
+                component = "jchocr",
+                event = "image_download_failed",
+                target = "image_download",
+                stage = *stage,
+                %request_id,
+                http_status = status.as_u16(),
+                redirect_hop = hop,
+                route,
+                attempt,
+                "图片下载未收到完整响应"
+            );
+            return Err(Failure::new(
+                1,
+                "network",
+                format!("图片下载失败：HTTP {}，{detail}", status.as_u16()),
+            ));
+        }
+        *stage = "content_length";
+        if response_header(response.headers(), "content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > limit)
+        {
+            return Err(image_download_over_budget("content_length", limit));
+        }
+
+        *stage = "body_read";
+        let started = std::time::Instant::now();
+        let (bytes, result) =
+            read_limited_image(response.into_body().into_reader(), limit, cancelled);
+        let stop = cancel::check(cancelled, "input_download");
+        if result.is_err() || stop.is_err() {
+            let error = result.err();
+            let retry = stop.is_ok()
+                && error
+                    .as_ref()
+                    .is_some_and(download_http::body_transport_failed)
+                && request.fallback_once();
+            let decision = if stop.is_err() {
+                "cancel"
+            } else if retry {
+                "direct"
+            } else {
+                "stop"
+            };
+            let reason = error
+                .as_ref()
+                .map_or_else(|| "已取消".into(), download_http::body_failure_reason);
+            tracing::warn!(
+                component = "jchocr",
+                event = "image_download_body_failed",
+                stage = *stage,
+                %request_id,
+                attempt,
+                redirect_hop = hop,
+                route,
+                http_status = status.as_u16(),
+                bytes_read = bytes.len(),
+                error_type = ?error.as_ref().map(io::Error::kind),
+                error_code = error.as_ref().and_then(io::Error::raw_os_error),
+                %reason,
+                decision,
+                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+                "读取图片响应未完成"
+            );
+            stop?;
+            if retry {
+                continue;
+            }
+            return Err(Failure::new(
+                1,
+                "network",
+                format!("读取图片响应失败：{reason}，请检查网络后重试"),
+            ));
+        }
+        if bytes.len() as u64 > limit {
+            return Err(image_download_over_budget("body", limit));
+        }
+        tracing::info!(
+            component = "jchocr",
+            event = "image_download_completed",
+            %request_id,
+            attempt,
+            redirect_hop = hop,
+            bytes = bytes.len(),
+            route,
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "图片下载完成"
+        );
+        return Ok(HopResponse::Image(bytes));
+    }
+}
+
 pub(super) fn fetch_image_with(
     mut url: String,
     select_proxy: impl FnOnce() -> SystemProxy,
     mut get: impl FnMut(&mut Download<'_>, &str) -> Result<http::Response<Body>, String>,
     limit: u64,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<Vec<u8>, Failure> {
     let operation_id = jchtools_foundation::logging::new_operation_id();
     let started = std::time::Instant::now();
@@ -175,88 +306,62 @@ pub(super) fn fetch_image_with(
         for hop in 0..3 {
             cancel::check(cancelled, "input_download")?;
             let request_id = jchtools_foundation::logging::new_operation_id();
-            let _hop = tracing::info_span!("image_download_hop", %request_id, redirect_hop = hop, timeout_seconds = 30).entered();
-            let mut request = Download::new(&url, &proxy);
-            stage = "http_request";
-            let response = get(&mut request, &request_id);
-            cancel::check(cancelled, "input_download")?;
-            let response = response
-                .map_err(|reason| Failure::new(1, "network", format!("图片下载失败：{reason}")))?;
+            let _hop = tracing::info_span!(
+                "image_download_hop",
+                %request_id,
+                redirect_hop = hop,
+                timeout_seconds = 30
+            )
+            .entered();
+            let mut request = Download::new(&url, &proxy).with_cancel_flag(Arc::clone(cancelled));
+            let (status, location) = match fetch_hop(
+                &mut request,
+                &request_id,
+                hop,
+                limit,
+                cancelled,
+                &mut stage,
+                &mut get,
+            )? {
+                HopResponse::Image(bytes) => return Ok(bytes),
+                HopResponse::Redirect { status, location } => (status, location),
+            };
             let attempt = 1 + u8::from(request.is_fallback());
-            let route = request.route();
-            let status = response.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                stage = "redirect_limit";
-                if hop == 2 {
-                    return Err(Failure::new(
-                        1,
-                        "network",
-                        "图片重定向次数过多，请提供图片的直接地址",
-                    ));
-                }
-                stage = "redirect_location";
-                let location =
-                    response_header(response.headers(), "location").ok_or_else(|| {
-                        Failure::new(
-                            1,
-                            "network",
-                            "服务器未返回有效的重定向地址，请提供图片的直接地址",
-                        )
-                    })?;
-                stage = "redirect_source";
-                let source = url::Url::parse(&url)
-                    .map_err(|_| Failure::new(1, "network", "图片重定向源地址无效"))?;
-                stage = "redirect_target";
-                let target = source
-                    .join(location)
-                    .map_err(|_| Failure::new(1, "network", "图片重定向目标地址无效"))?;
-                if !download_http::valid_redirect(&source, &target) {
-                    return Err(Failure::new(
-                        1,
-                        "network",
-                        "已拒绝图片重定向，请提供不含凭据的 HTTPS 图片直链",
-                    ));
-                }
-                tracing::info!(component = "jchocr", event = "image_download_redirect", %request_id, attempt, redirect_hop = hop, source = %url_origin(&url), target = %url_origin(target.as_str()), http_status = status, "图片下载跟随重定向");
-                url = target.to_string();
-                continue;
-            }
-            stage = "response_status";
-            if !(200..300).contains(&status) {
-                tracing::error!(
-                    component = "jchocr",
-                    event = "image_download_failed",
-                    target = "image_download",
-                    stage = "response_status",
-                    %request_id,
-                    http_status = status,
-                    redirect_hop = hop,
-                    route,
-                    attempt,
-                    "图片下载返回失败状态"
-                );
+            stage = "redirect_limit";
+            if hop == 2 {
                 return Err(Failure::new(
                     1,
                     "network",
-                    format!("图片下载失败：HTTP {status}"),
+                    "图片重定向次数过多，请提供图片的直接地址",
                 ));
             }
-            stage = "content_length";
-            if response_header(response.headers(), "content-length")
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .is_some_and(|length| length > limit)
-            {
-                return Err(image_download_over_budget("content_length", limit));
+            stage = "redirect_location";
+            let location = location
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    Failure::new(
+                        1,
+                        "network",
+                        "服务器未返回有效的重定向地址，请提供图片的直接地址",
+                    )
+                })?;
+            stage = "redirect_source";
+            let source = url::Url::parse(&url)
+                .map_err(|_| Failure::new(1, "network", "图片重定向源地址无效"))?;
+            stage = "redirect_target";
+            let target = source
+                .join(location)
+                .map_err(|_| Failure::new(1, "network", "图片重定向目标地址无效"))?;
+            if !download_http::valid_redirect(&source, &target) {
+                return Err(Failure::new(
+                    1,
+                    "network",
+                    "已拒绝图片重定向，请提供不含凭据的 HTTPS 图片直链",
+                ));
             }
-            stage = "body_read";
-            let bytes = read_limited_image(response.into_body().into_reader(), limit, cancelled)?;
-            tracing::info!(
-                component = "jchocr",
-                event = "image_download_completed",
-                %request_id, attempt, redirect_hop = hop, bytes = bytes.len(),
-                "图片下载完成"
-            );
-            return Ok(bytes);
+            tracing::info!(component = "jchocr", event = "image_download_redirect", %request_id, attempt, redirect_hop = hop, source = %url_origin(&url), target = %url_origin(target.as_str()), http_status = status.as_u16(), "图片下载跟随重定向");
+            url = target.to_string();
         }
         unreachable!("最后一跳必然结束重定向循环")
     })();

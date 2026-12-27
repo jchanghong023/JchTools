@@ -26,6 +26,7 @@ fn fabricated_start(task: Task, run_id: i64) -> Start {
         task,
         run_id,
         started: storage::now(),
+        inherited_directory: None,
     }
 }
 
@@ -330,7 +331,7 @@ fn execute_with_shutdown_pending_saves_stopped_without_launching() {
     let starts = storage::poll().unwrap();
     let start = starts.into_iter().next().unwrap();
     let shutdown = AtomicBool::new(true);
-    execute(start, &shutdown);
+    assert!(execute(start, &shutdown).is_none());
     let history = storage::Observer::open().unwrap().history(id).unwrap();
     assert_eq!(history[0].status, "已停止");
 }
@@ -350,12 +351,12 @@ fn completion_retries_rejected_storage_write_without_regressing_run_state() {
     let mut attempts = 0;
     let completion = Completion::unstarted(&start, "失败");
     let traces = crate::trace_fixture::events(|| {
-        completion.save_with_delay(|_| {
+        assert!(!completion.save_with_delay(|_| {
             attempts += 1;
             if attempts == 20 {
                 assert_eq!(crate::history(id).unwrap()[0].status, "运行中");
             }
-        })
+        }));
     });
     let failure = traces
         .iter()
@@ -370,30 +371,27 @@ fn completion_retries_rejected_storage_write_without_regressing_run_state() {
         "持久化失败能按执行编号和耗时诊断"
     );
     assert_eq!(attempts, 20, "持久失败要有重试上限");
-    let mut retries = 0;
-    completion.save_with_delay(|_| {
-        retries += 1;
-        db.execute_batch("DROP TRIGGER refuse_result").unwrap();
-    });
-    assert_eq!(retries, 1);
+    let mut pending = vec![completion];
+    crate::service::retry_completions(&mut pending);
+    assert_eq!(pending.len(), 1);
+    db.execute_batch("DROP TRIGGER refuse_result").unwrap();
+    crate::service::retry_completions(&mut pending);
+    assert!(pending.is_empty());
     assert_eq!(crate::history(id).unwrap()[0].status, "失败");
     assert!(!crate::list().unwrap().tasks[0].running);
 }
 
 #[test]
-fn refused_truncation_bit_marks_capture_failed_instead_of_silently_reporting_success() {
+fn failed_snapshot_replacement_preserves_old_output_and_reports_failure() {
     let root = TestStateRoot::new();
     let id = crate::save(&dummy_task(root.path(), "cmd.exe", "echo ok")).unwrap();
     crate::run_now(id).unwrap();
     let start = storage::poll().unwrap().pop().unwrap();
-    let db = storage::open().unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER refuse_truncate BEFORE UPDATE OF truncated ON runs \
-         BEGIN SELECT RAISE(ABORT, 'fixture: cannot save truncation'); END;",
-    )
-    .unwrap();
+    let pending = storage::data_dir().unwrap().join("scheduled-tasks-logs").join(format!("{}.pending", start.run_id));
     let mut history = History::new(start);
     let (output, tail) = output_with(b"first", b"");
+    history.flush(&output);
+    std::fs::create_dir(&pending).unwrap();
     let bytes = vec![b'x'; LOG_LIMIT];
     tail.lock().unwrap().append(false, &bytes);
     history.flush(&output);
@@ -404,7 +402,8 @@ fn refused_truncation_bit_marks_capture_failed_instead_of_silently_reporting_suc
             .record
             .truncated
     );
-    db.execute_batch("DROP TRIGGER refuse_truncate").unwrap();
+    assert_eq!(crate::read_log(history.start.run_id).unwrap().stdout, "first");
+    std::fs::remove_dir(&pending).unwrap();
     history.flush(&output);
     let recovered = crate::read_log(history.start.run_id).unwrap();
     assert!(recovered.record.truncated);
@@ -580,7 +579,7 @@ mod simulated {
             execution.history.last_flush -= Duration::from_secs(1);
             assert_eq!(execution.poll(false), None);
             match action {
-                "manual" => crate::stop_run(id).unwrap(),
+                "manual" => crate::stop_run(id, execution.history.start.run_id).unwrap(),
                 "deadline" => execution.began -= Duration::from_secs(61),
                 "wait" => state.wait_fails.set(true),
                 "job" => state.query_fails.set(true),
@@ -616,10 +615,17 @@ mod simulated {
                 })),
                 _ => None,
             };
-            execute_with::<FakeChild>(start, &shutdown);
+            assert!(execute_with::<FakeChild>(start, &shutdown).is_none());
             let result = &crate::history(id).unwrap()[0];
             assert_eq!(result.status, "失败");
             assert_eq!(result.exit_code, (mode == 3).then_some(9));
+            let log = crate::read_log(result.id).unwrap();
+            match mode {
+                0 => assert!(log.record.launch_failure.unwrap().contains("创建进程")),
+                1 => assert!(log.record.launch_failure.unwrap().contains("进程组")),
+                2 => assert!(log.record.launch_failure.unwrap().contains("输出管道")),
+                _ => assert!(log.record.launch_failure.is_none()),
+            }
             if matches!(mode, 1 | 2) {
                 assert!(state.unwrap().killed.get(), "启动未完成必须回收进程");
             }
@@ -649,6 +655,20 @@ mod simulated {
         assert!(root.path().join("JchTools/codeagent-refresh").is_dir());
         spawn_next(ChildState { exit: Cell::new(Some(0)), ..ChildState::default() });
         run(false).unwrap();
+    }
+
+    #[test]
+    fn refresh_rejects_zero_exit_first_observed_after_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let child = spawn_next(ChildState { exit: Cell::new(Some(0)), ..ChildState::default() });
+        let limit = Duration::from_secs(60);
+        let checks = Cell::new(0);
+        let result = refresh_with_clock::<FakeChild>(root.path(), limit, &|| false, |_| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 1 { Duration::ZERO } else { limit }
+        });
+        assert!(result.unwrap_err().contains("超时"));
+        assert!(child.killed.get());
     }
 
     #[test]
@@ -757,7 +777,7 @@ mod simulated {
             ..ChildState::default()
         });
         let events = crate::trace_fixture::events(|| {
-            execute_with::<FakeChild>(start, &AtomicBool::new(false));
+            assert!(execute_with::<FakeChild>(start, &AtomicBool::new(false)).is_none());
         });
         let failure = events.iter().find(|event|
             event.get("event") == Some("scheduled_run_wait_failed")).unwrap();
@@ -788,7 +808,7 @@ mod simulated {
                 }
                 assert!(!child.killed.get());
             }
-            crate::stop_run(id).unwrap();
+            crate::stop_run(id, run_id).unwrap();
             let outcome = execution.poll(false).unwrap();
             execution.finish(outcome).save();
         });
@@ -817,7 +837,7 @@ mod simulated {
             capture_panics: true,
             ..ChildState::default()
         });
-        execute_with::<FakeChild>(start, &shutdown);
+        assert!(execute_with::<FakeChild>(start, &shutdown).is_none());
         let log = crate::read_log(crate::history(first_id).unwrap()[0].id).unwrap();
         assert_eq!(log.record.status, "失败");
         assert_eq!(log.record.exit_code, Some(0));
@@ -832,7 +852,7 @@ mod simulated {
             exit: Cell::new(Some(0)),
             ..ChildState::default()
         });
-        execute_with::<FakeChild>(start, &shutdown);
+        assert!(execute_with::<FakeChild>(start, &shutdown).is_none());
         assert_eq!(crate::history(id).unwrap()[0].status, "失败");
     }
 

@@ -5,7 +5,7 @@ use crate::control::Control;
 use anyhow::{bail, Result};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::thread;
+use std::{sync::mpsc, thread};
 use std::time::{Duration, Instant};
 
 /// 单流捕获上限：nettest/proxy 等调用方的正常输出很小；
@@ -137,6 +137,21 @@ impl From<CapturedCore<std::process::ExitStatus>> for CapturedOutput {
     }
 }
 
+type CaptureReport<'a> = &'a mut dyn FnMut(bool, &[u8]);
+type CaptureChunk = (bool, Vec<u8>);
+
+/// The process could not be started, rather than reporting an unsuccessful exit.
+#[derive(Debug)]
+pub struct SpawnFailure(String);
+
+impl std::fmt::Display for SpawnFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SpawnFailure {}
+
 /// 捕获核心的一次调用规格：生产路径填 [`PIPE_DRAIN_GRACE`]，UT 填短宽限。
 pub(super) struct CaptureSpec<'a> {
     pub(super) stdin_data: Option<&'a [u8]>,
@@ -145,6 +160,7 @@ pub(super) struct CaptureSpec<'a> {
     pub(super) capture_limit: usize,
     pub(super) reject_truncation: bool,
     pub(super) drain_grace: Duration,
+    pub(super) report: Option<CaptureReport<'a>>,
 }
 
 /// 子进程退出后等待管道读线程收尾的宽限：正常情况下进程退出管道随即 EOF，读线程几乎立刻结束；
@@ -243,6 +259,26 @@ pub fn run_to_completion(command: &mut Command) -> Result<CapturedOutput> {
     run_with_timeout_ext(command, None, None, None, MAX_CAPTURE_BYTES, false)
 }
 
+/// Same natural-exit policy as [`run_to_completion`]; report bounded raw chunks on the
+/// caller thread while the child is running. `true` denotes stderr.
+pub fn run_to_completion_reporting(
+    command: &mut Command,
+    report: &mut dyn FnMut(bool, &[u8]),
+) -> Result<CapturedOutput> {
+    capture_command(
+        command,
+        CaptureSpec {
+            stdin_data: None,
+            timeout: None,
+            cancel: None,
+            capture_limit: MAX_CAPTURE_BYTES,
+            reject_truncation: false,
+            drain_grace: PIPE_DRAIN_GRACE,
+            report: Some(report),
+        },
+    )
+}
+
 /// 同 [`run_with_timeout`]，另支持外部取消标志；预取消不启动命令，
 /// 启动期间或等待期间取消则回收进程树并返回取消错误（转 Markdown 格式探测等使用）。
 pub fn run_with_timeout_cancel(
@@ -324,10 +360,10 @@ pub(super) fn spawn_suspended_with<C: ChildProcess>(
     // 只取最外层文本；一旦只写"无法启动子进程"，用户就无从判断是哪个程序、为何失败。
     let child = spawn(command).map_err(|error| {
         tracing::error!(event = "spawn_failed", stage = "spawn", error_type = ?error.kind(), error_code = error.raw_os_error(), "子进程启动失败");
-        anyhow::anyhow!(
+        SpawnFailure(format!(
             "无法启动 {}：{error}",
             command.get_program().to_string_lossy()
-        )
+        ))
     })?;
     tracing::Span::current().record("peer_pid", child.id());
     tracing::debug!(
@@ -346,14 +382,8 @@ pub(super) fn run_with_timeout_ext(
     capture_limit: usize,
     reject_truncation: bool,
 ) -> Result<CapturedOutput> {
-    #[cfg(windows)]
-    let attach = |child: &mut Child| attach_job_or_reap(child, true);
-    #[cfg(not(windows))]
-    let attach = |_: &mut Child| -> Result<NoopTreeGuard> { Ok(NoopTreeGuard) };
-    let core = run_capture_logged(
+    capture_command(
         command,
-        |command| command.spawn(),
-        attach,
         CaptureSpec {
             stdin_data,
             timeout,
@@ -361,9 +391,17 @@ pub(super) fn run_with_timeout_ext(
             capture_limit,
             reject_truncation,
             drain_grace: PIPE_DRAIN_GRACE,
+            report: None,
         },
-    )?;
-    Ok(core.into())
+    )
+}
+
+fn capture_command(command: &mut Command, spec: CaptureSpec<'_>) -> Result<CapturedOutput> {
+    #[cfg(windows)]
+    let attach = |child: &mut Child| attach_job_or_reap(child, true);
+    #[cfg(not(windows))]
+    let attach = |_: &mut Child| -> Result<NoopTreeGuard> { Ok(NoopTreeGuard) };
+    run_capture_logged(command, |command| command.spawn(), attach, spec).map(Into::into)
 }
 
 /// 只保留可公开记录的首个安全位置参数（git 子命令），避免把 URL、路径或凭据写进日志。
@@ -484,6 +522,7 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
         capture_limit,
         reject_truncation,
         drain_grace,
+        mut report,
     } = spec;
     if cancel.is_some_and(CancelSource::is_cancelled) {
         tracing::warn!(
@@ -610,6 +649,12 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
     // 旧入口仍只保留 MAX_CAPTURE_BYTES；判型入口超限时通知等待循环回收进程树。
     let exceeded =
         reject_truncation.then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (stdout_report, stderr_report, receiver) = if report.is_some() {
+        let (sender, receiver) = mpsc::sync_channel(16);
+        (Some(sender.clone()), Some(sender), Some(receiver))
+    } else {
+        (None, None, None)
+    };
     let stdout_exceeded = exceeded.clone();
     let stdout_span = tracing::Span::current();
     let stdout_dispatcher = tracing::dispatcher::get_default(Clone::clone);
@@ -619,10 +664,11 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
         let _dispatcher = tracing::dispatcher::set_default(&stdout_dispatcher);
         let _entered = stdout_span.enter();
         let _stream = stdout_stream.entered();
-        match stdout_exceeded.as_deref() {
-            Some(exceeded) => read_all_capped_ext(stdout_pipe, capture_limit, Some(exceeded)),
-            None => read_all_capped(stdout_pipe, capture_limit),
-        }
+        read_capped_reporting(stdout_pipe, capture_limit, stdout_exceeded.as_deref(), |chunk| {
+            if let Some(sender) = &stdout_report {
+                let _ = sender.send((false, chunk.to_vec()));
+            }
+        })
     });
     let stderr_exceeded = exceeded.clone();
     let stderr_span = tracing::Span::current();
@@ -632,14 +678,19 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
         let _dispatcher = tracing::dispatcher::set_default(&stderr_dispatcher);
         let _entered = stderr_span.enter();
         let _stream = stderr_stream.entered();
-        match stderr_exceeded.as_deref() {
-            Some(exceeded) => read_all_capped_ext(stderr_pipe, capture_limit, Some(exceeded)),
-            None => read_all_capped(stderr_pipe, capture_limit),
-        }
+        read_capped_reporting(stderr_pipe, capture_limit, stderr_exceeded.as_deref(), |chunk| {
+            if let Some(sender) = &stderr_report {
+                let _ = sender.send((true, chunk.to_vec()));
+            }
+        })
     });
     let status = match timeout {
         Some(timeout) => wait_child_with_deadline(&mut child, timeout, cancel, exceeded.as_deref()),
-        None => child.wait().map_err(|error| {
+        None => match (&receiver, report.as_deref_mut()) {
+            (Some(receiver), Some(report)) => wait_reporting(&mut child, receiver, report),
+            _ => child.wait(),
+        }
+        .map_err(|error| {
             tracing::error!(event = "subprocess_wait_failed", peer_pid = child.id(), stage = "wait", error_type = ?error.kind(), error_code = error.raw_os_error(), "等待子进程自然结束失败");
             anyhow::anyhow!("等待子进程自然结束失败：{error}")
         }),
@@ -663,6 +714,16 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
                 );
             }
             drop(guard);
+            if let (Some(receiver), Some(report)) = (&receiver, report) {
+                let deadline = Instant::now() + drain_grace;
+                while let Ok((stderr, bytes)) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    report(stderr, &bytes);
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
+            drop(receiver);
             // 读线程被放弃时输出不完整：如实标记截断，不得把半截输出当成完整结果。
             let drain_abandoned = |handle: thread::JoinHandle<ReadCapture>,
                                    stream: &'static str| {
@@ -740,6 +801,7 @@ pub(super) fn run_capture_core<C: ChildProcess, G>(
             }
             drop(guard);
             reap(&mut child);
+            drop(receiver);
             let _ = join_with_deadline(stdout_thread, drain_grace);
             let _ = join_with_deadline(stderr_thread, drain_grace);
             if let Some(handle) = stdin_thread {
@@ -759,14 +821,25 @@ pub(crate) struct ReadCapture {
 }
 
 /// 读满到 `limit` 后截断并继续 drain 到 EOF；读错误记入 `error`，不再静默丢弃。
+#[cfg(test)]
 pub(crate) fn read_all_capped<R: Read>(reader: R, limit: usize) -> ReadCapture {
     read_all_capped_ext(reader, limit, None)
 }
 
+#[cfg(test)]
 pub(super) fn read_all_capped_ext<R: Read>(
+    reader: R,
+    limit: usize,
+    exceeded: Option<&std::sync::atomic::AtomicBool>,
+) -> ReadCapture {
+    read_capped_reporting(reader, limit, exceeded, |_| {})
+}
+
+fn read_capped_reporting<R: Read>(
     mut reader: R,
     limit: usize,
     exceeded: Option<&std::sync::atomic::AtomicBool>,
+    mut report: impl FnMut(&[u8]),
 ) -> ReadCapture {
     let mut capture = ReadCapture {
         data: Vec::new(),
@@ -778,6 +851,7 @@ pub(super) fn read_all_capped_ext<R: Read>(
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                report(&chunk[..n]);
                 if capture.truncated {
                     // 已截断：继续丢弃读完，保证管道排空、子进程不会写满阻塞。
                     continue;
@@ -806,6 +880,23 @@ pub(super) fn read_all_capped_ext<R: Read>(
         }
     }
     capture
+}
+
+fn wait_reporting<C: ChildProcess>(
+    child: &mut C,
+    receiver: &mpsc::Receiver<CaptureChunk>,
+    report: CaptureReport<'_>,
+) -> std::io::Result<C::Status> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok((stderr, bytes)) => report(stderr, &bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait(),
+        }
+    }
 }
 
 pub(super) fn wait_child_with_deadline<C: ChildProcess>(

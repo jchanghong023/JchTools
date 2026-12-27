@@ -89,7 +89,7 @@ fn conflict_preview_includes_unresolvable_output_entry() {
     assert!(!output_entry_exists(&out_dir.join(&names[2])));
 
     assert_eq!(
-        conflicting_outputs(&out_dir, &names),
+        conflicting_outputs(&out_dir, &names, &Control::default()).unwrap(),
         vec![ordinary.clone(), unresolvable.clone()],
         "M-11：确认框预览不得遗漏已存在但无法跟随的 reparse 输出目录项"
     );

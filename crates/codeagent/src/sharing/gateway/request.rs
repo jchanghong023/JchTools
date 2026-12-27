@@ -222,7 +222,9 @@ fn message(value: &Value) -> bool {
                     })
                     && (text
                         || (value.get("content").is_none_or(Value::is_null)
-                            && (calls.is_some() || value["refusal"].is_string())))
+                            && (calls.is_some()
+                                || value["refusal"].is_string()
+                                || value["reasoning_content"].is_string())))
             }
             "tool" => {
                 fields(value, &["role", "content", "tool_call_id", "name"])

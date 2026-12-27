@@ -30,7 +30,7 @@ pub(super) enum ClockEvent {
 }
 
 #[derive(Default)]
-struct Check {
+pub(super) struct Check {
     cancel: AtomicBool,
     state: Mutex<CheckState>,
 }
@@ -39,6 +39,17 @@ struct Check {
 struct CheckState {
     accepting: bool,
     active: bool,
+    operation_id: String,
+    remind: bool,
+    installing: bool,
+}
+
+pub(super) struct InstallPermit(Arc<Check>);
+
+impl Drop for InstallPermit {
+    fn drop(&mut self) {
+        self.0.state().installing = false;
+    }
 }
 
 impl Check {
@@ -48,7 +59,48 @@ impl Check {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 返回 false 表示暂停期间未接单，调度线程恢复后再补做。
+    pub(super) fn begin_install(self: &Arc<Self>) -> Result<InstallPermit, String> {
+        let mut state = self.state();
+        if !state.accepting || state.installing {
+            return Err("后台暂停接单或已有安装正在启动".into());
+        }
+        state.installing = true;
+        Ok(InstallPermit(Arc::clone(self)))
+    }
+
+    fn begin(self: &Arc<Self>, automatic: bool) -> Result<Option<String>, String> {
+        let accepted = self.submit(automatic, |check, id| {
+            let _scope = jchtools_foundation::logging::operation_span_with_id("app_update", "check_updates", id).entered();
+            let prepared = jchtools_assets::app_update::prepare_check()?;
+            let span = tracing::Span::current();
+            let check = Arc::clone(check);
+            std::thread::Builder::new().name("jchtools-update-check".into()).spawn(move || {
+                let _entered = span.enter();
+                let version = prepared.complete(&check.cancel);
+                check.finish(version, |version| super::update_prompt::show(&check, version));
+            }).map_err(|error| format!("无法启动后台更新检查：{error}"))?;
+            Ok(())
+        })?;
+        if let Some(check_id) = &accepted {
+            tracing::info!(event = "update_check_admitted", check_id = check_id.as_str(),
+                trigger = if automatic { "scheduled" } else { "manual" });
+        }
+        Ok(accepted)
+    }
+
+    fn finish(&self, version: Option<String>, show: impl FnOnce(String)) {
+        let remind = {
+            let mut state = self.state();
+            state.active = false;
+            state.remind && !self.cancel.load(Ordering::Acquire)
+        };
+        if let Some(version) = version.filter(|_| remind) {
+            tracing::info!(event = "update_auto_ready", version = %version, "自动更新已就绪，交由后台提醒");
+            show(version);
+        }
+    }
+
+    #[cfg(test)]
     fn launch(
         self: &Arc<Self>,
         work: impl FnOnce(&AtomicBool) + Send + 'static,
@@ -61,29 +113,42 @@ impl Check {
         })
     }
 
+    #[cfg(test)]
     fn run(&self, check: impl FnOnce(&AtomicBool)) {
         check(&self.cancel);
-        self.state().active = false;
+        self.finish(None, |_| unreachable!());
     }
 
+    #[cfg(test)]
     fn launch_with(
         self: &Arc<Self>,
         launch: impl FnOnce(Arc<Self>) -> io::Result<()>,
     ) -> Result<bool, String> {
+        self.submit(false, |this, _| {
+            launch(Arc::clone(this)).map_err(|error| format!("无法启动后台更新检查：{error}"))
+        }).map(|id| id.is_some())
+    }
+
+    fn submit(
+        self: &Arc<Self>,
+        automatic: bool,
+        launch: impl FnOnce(&Arc<Self>, &str) -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
         let mut state = self.state();
         if !state.accepting {
-            return Ok(false);
+            return Ok(None);
         }
         if state.active {
-            return Ok(true);
+            state.remind |= automatic;
+            return Ok(Some(state.operation_id.clone()));
         }
-        state.active = true;
+        let operation_id = jchtools_foundation::logging::new_operation_id();
         self.cancel.store(false, Ordering::Release);
-        if let Err(error) = launch(Arc::clone(self)) {
-            state.active = false;
-            return Err(format!("无法启动后台更新检查：{error}"));
-        }
-        Ok(true)
+        launch(self, &operation_id)?;
+        state.active = true;
+        state.remind = automatic;
+        state.operation_id.clone_from(&operation_id);
+        Ok(Some(operation_id))
     }
 }
 
@@ -114,15 +179,7 @@ impl Updates {
             std::env::current_exe,
             jchtools_assets::app_update::directory,
             || (Local::now(), Instant::now()),
-            |check| {
-                check.launch(|cancel| {
-                    run_automatic(
-                        cancel,
-                        jchtools_assets::app_update::automatic,
-                        super::update_prompt::show,
-                    );
-                })
-            },
+            |check| check.begin(true).map(|id| id.is_some()),
             jchtools_codeagent::sharing::report_software_usage,
         );
     }
@@ -165,12 +222,11 @@ impl Updates {
         }
     }
 
-    pub(super) fn check_now(&self) -> Result<(), String> {
-        self.check_now_with(|check| {
-            check.launch(|cancel| run_manual(cancel, jchtools_assets::app_update::automatic))
-        })
+    pub(super) fn check_now(&self) -> Result<String, String> {
+        self.check.begin(false)?.ok_or_else(|| "后台正在退出，未开始检查更新".into())
     }
 
+    #[cfg(test)]
     fn check_now_with(
         &self,
         launch: impl FnOnce(&Arc<Check>) -> Result<bool, String>,
@@ -185,7 +241,7 @@ impl Updates {
     pub(super) fn pause(&self) -> bool {
         let mut state = self.check.state();
         state.accepting = false;
-        state.active
+        state.active || state.installing
     }
 
     pub(super) fn resume(&self) {
@@ -198,7 +254,8 @@ impl Updates {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.check.state().active
+        let state = self.check.state();
+        state.active || state.installing
     }
 
     pub(super) fn stop(&self) {
@@ -213,23 +270,6 @@ impl Drop for Updates {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-/// 自动检查就绪后交给后台提醒窗口；未就绪不弹窗。
-fn run_automatic(
-    cancel: &AtomicBool,
-    check: impl FnOnce(&AtomicBool) -> Option<String>,
-    show: impl FnOnce(String),
-) {
-    if let Some(version) = check(cancel) {
-        tracing::info!(event = "update_auto_ready", version = %version, "自动更新已就绪，交由后台提醒");
-        show(version);
-    }
-}
-
-/// 手动检查只在「关于」反馈，不占用后台提醒机会。
-fn run_manual(cancel: &AtomicBool, check: impl FnOnce(&AtomicBool) -> Option<String>) {
-    let _ = check(cancel);
 }
 
 fn run_schedule<Z: TimeZone>(
@@ -993,6 +1033,7 @@ mod tests {
         };
         assert!(!updates.active());
         assert!(!updates.pause(), "未接单检查时 pause 返回 false");
+        assert!(updates.check.begin_install().is_err(), "暂停接单时提示窗不能另起安装器");
         assert_eq!(
             updates.check_now_with(no_new_check),
             Err("后台正在退出，未开始检查更新".to_string())
@@ -1002,6 +1043,11 @@ mod tests {
             events.recv_timeout(Duration::from_secs(5)).unwrap(),
             ClockEvent::IntakeResumed
         ));
+        let launch = updates.check.begin_install().unwrap();
+        assert!(updates.pause(), "退出确认应计入尚未完成的安装启动");
+        assert!(updates.active());
+        drop(launch);
+        assert!(!updates.active());
         updates.cancel_active();
         assert!(updates.check.cancel.load(Ordering::Acquire));
         updates.stop();
@@ -1013,31 +1059,38 @@ mod tests {
 
     #[test]
     fn automatic_ready_hands_version_to_background_prompt_and_manual_never_prompts() {
-        let cancel = AtomicBool::new(false);
+        let (updates, _) = Updates::accepting();
         let mut shown = None;
+        assert!(updates.check.submit(true, |_, _| Ok(())).unwrap().is_some());
         let ((), logs) = crate::service::record_test_logs(|| {
-            run_automatic(
-                &cancel,
-                |flag| {
-                    assert!(!flag.load(Ordering::Acquire));
-                    Some("1.2.3".into())
-                },
-                |version| shown = Some(version),
-            );
+            updates.check.finish(Some("1.2.3".into()), |version| shown = Some(version));
         });
         assert_eq!(shown.as_deref(), Some("1.2.3"));
         assert!(logs.iter().any(|log| {
             log.get("event").map(String::as_str) == Some("update_auto_ready")
                 && log.get("version").map(String::as_str) == Some("1.2.3")
         }));
-        run_automatic(&cancel, |_| None, |_| panic!("未就绪不能弹窗"));
-        let mut called = false;
-        run_manual(&cancel, |flag| {
-            called = true;
-            assert!(!flag.load(Ordering::Acquire));
-            Some("9.9.9".into())
-        });
-        assert!(called, "手动入口保留检查但不触发后台提醒");
+        assert!(updates.check.submit(true, |_, _| Ok(())).unwrap().is_some());
+        updates.check.finish(None, |_| panic!("未就绪不能弹窗"));
+        assert!(updates.check.submit(false, |_, _| Ok(())).unwrap().is_some());
+        updates.check.finish(Some("9.9.9".into()), |_| panic!("手动检查不触发后台提醒"));
+    }
+
+    #[test]
+    fn due_automatic_check_reuses_manual_result_for_its_reminder() {
+        let (updates, _) = Updates::accepting();
+        let mut operation = None;
+        let manual = updates.check.submit(false, |_, id| {
+            operation = Some(id.to_owned());
+            Ok(())
+        }).unwrap();
+        let automatic = updates.check.submit(true, |_, _| panic!("应复用手动检查")).unwrap();
+        assert_eq!(manual, automatic);
+        assert_eq!(manual, operation);
+        let mut displayed = None;
+        updates.check.finish(Some("2.0.0".into()), |version| displayed = Some(version));
+        assert_eq!(displayed.as_deref(), Some("2.0.0"));
+        assert!(!updates.active());
     }
 
     #[test]
@@ -1111,10 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn declining_exit_resumes_check_intake_but_tray_stop_cancels_the_active_check() -> io::Result<()>
-    {
-        use crate::service::{service_fixture, Command, Work};
-
+    fn declining_exit_resumes_update_intake_and_tray_loss_does_not_stop_updates() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let (mut service, work, _) = service_fixture(dir.path());
         let (updates, clock) = Updates::accepting();
@@ -1143,6 +1193,16 @@ mod tests {
         assert!(!running.cancel.load(Ordering::Acquire));
 
         service.handle(Command::TrayStopped);
+        assert!(matches!(clock.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(!running.cancel.load(Ordering::Acquire));
+        assert!(service
+            .updates
+            .as_ref()
+            .unwrap()
+            .check_now_with(no_new_check)
+            .is_ok());
+
+        service.stop_updates();
         assert!(matches!(clock.try_recv(), Ok(ClockEvent::Stop)));
         let updates = service.updates.as_ref().unwrap();
         assert_eq!(

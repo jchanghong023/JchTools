@@ -8,8 +8,19 @@ pub const STATUS_REQUEST: &str = "status-v2";
 pub const ACTIVATE_REQUEST: &str = "activate-v2";
 pub const LOGIN_REQUEST: &str = "login-v2";
 pub const RESIDENT_REQUEST: &str = "resident-v2";
+pub const RETIRING_REPLY: &str = "retiring-v2";
+pub const FOREGROUND_STATUS_REQUEST: &str = "foreground-status";
+pub const FOREGROUND_CLOSED: &str = "foreground-closed";
+pub const RUNTIME_MIGRATION_REQUEST: &str = "runtime-migration-v2";
 pub const FILE_SERVER_STATUS_REQUEST: &str = "file-server:status";
 pub const FILE_SERVER_APPLY_PREFIX: &str = "file-server:apply:";
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct RuntimeMigration {
+    pub finished: bool,
+    pub progress: Option<String>,
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusVersion {

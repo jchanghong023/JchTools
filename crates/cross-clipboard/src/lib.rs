@@ -10,7 +10,7 @@ mod transport;
 pub use convert::{clipboard_png, render};
 #[cfg(windows)]
 pub use receiver::{ReceiveLog, ReceiveStatus, Receiver};
-pub use transport::{check, send};
+pub use transport::{check, send, SEND_UNCONFIRMED};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,9 @@ const INTERVAL: Duration = Duration::from_secs(5);
 pub struct Settings {
     pub repository: String,
     pub paused: bool,
+    // 暂停后立即恢复也必须废弃暂停前的任务。
+    #[serde(default)]
+    pub revision: u64,
     // 不保存曾使用过的仓库地址，只按其摘要区分接收进度。
     pub received: BTreeMap<String, String>,
     // 剪贴板写入前登记；若写入中断，重启后不自动重放。
@@ -229,10 +232,15 @@ fn clipboard_last_text() -> String {
     CLIPBOARD_LAST_TEXT.with(|last| last.borrow().clone())
 }
 
-pub fn write_clipboard(
+pub fn write_clipboard(text: &str, cancel: &AtomicBool, closed: &Mutex<bool>) -> Result<(), String> {
+    write_clipboard_with_commit(text, cancel, closed, || {})
+}
+
+fn write_clipboard_with_commit(
     text: &str,
     cancel: &AtomicBool,
     closed: &Mutex<bool>,
+    confirm: impl FnOnce(),
 ) -> Result<(), String> {
     if text.is_empty() || text.contains('\0') {
         return Err("没有可写入的文字或包含空字符，原剪贴板未改动".into());
@@ -267,6 +275,7 @@ pub fn write_clipboard(
                 continue;
             }
             ClipboardAttempt::Written => {
+                confirm();
                 tracing::info!(
                     event = "cross_clipboard_publish_completed",
                     "已写入系统剪贴板"
@@ -315,8 +324,11 @@ impl Settings {
         let _lock = lock_configuration(path)?;
         // 用户明确保存时仍能修复无法解析的旧配置；合法的接收进度以最新磁盘值为准。
         let mut merged = Self::load(path).unwrap_or_else(|_| self.clone());
-        merged.repository.clone_from(&self.repository);
-        merged.paused = self.paused;
+        if merged.repository != self.repository || merged.paused != self.paused {
+            merged.revision = merged.revision.wrapping_add(1);
+            merged.repository.clone_from(&self.repository);
+            merged.paused = self.paused;
+        }
         merged
             .save(path)
             .map_err(|error| format!("保存剪贴板配置失败：{error}"))

@@ -51,7 +51,7 @@ export component AllowlistPanel inherits Surface {
     in property <int> confirm-kind;
     in property <bool> compact;
     property <length> inset: root.compact ? Design.space-md : Design.space-lg;
-    property <bool> usable: S.ready && !S.accounts-busy;
+    property <bool> usable: !S.accounts-busy;
     property <bool> idle: root.usable && S.account-mode == "";
     property <bool> replace;
     property <bool> deleting: S.account-mode == "delete";

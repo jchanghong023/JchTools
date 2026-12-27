@@ -714,31 +714,103 @@ fn acknowledged_inference_releases_engine_lock_but_holds_exit_gate_through_deliv
 }
 
 #[test]
-fn acknowledgement_io_errors_leave_original_scene_registered_for_cancellation() {
+fn acknowledgement_io_errors_cancel_document_and_wait_for_its_original_terminal() {
     for deadline in [true, false] {
-        let (engine, _worker) = fake_engine(Path::new(ROOT), 54);
+        let (engine, worker) = fake_engine(Path::new(ROOT), 54);
         let engine = Mutex::new(Some(engine));
+        let stopping = AtomicBool::new(false);
         let mut pipe = MemoryPipe {
             fail_deadline_at: deadline.then_some(1),
             fail_write: !deadline,
             ..Default::default()
         };
-        let error = dispatch(
-            &engine,
-            &AtomicBool::new(false),
-            &mut &mut pipe,
-            &json!({"acknowledge_submission":true}),
-            &json!({"id":"doc","command":"extract"}),
-            Path::new(ROOT),
-            Instant::now(),
-            &MemoryRuntime::default(),
-        )
-        .unwrap_err();
-        assert_eq!(error.stage, "submission_acknowledgement");
+        let error = std::thread::scope(|scope| {
+            let (engine_ref, stopping_ref) = (&engine, &stopping);
+            scope.spawn(move || {
+                let original = worker.recv_request();
+                assert_eq!(original["id"], "doc");
+                let cancel = worker.recv_request();
+                assert_eq!(cancel["target_id"], "doc");
+                let state = control(engine_ref, stopping_ref, 1, "broker-state", "doc");
+                assert_eq!(state["original_pending"], true);
+                assert_eq!(state["active"], 1);
+                worker.respond(json!({"id":cancel["id"],"ok":true,"accepted":true}));
+                worker.respond(json!({"id":original["id"],"ok":false,"error_kind":"cancelled"}));
+            });
+            dispatch(
+                &engine,
+                &stopping,
+                &mut &mut pipe,
+                &json!({"acknowledge_submission":true}),
+                &json!({"id":"doc","command":"extract"}),
+                Path::new(ROOT),
+                Instant::now(),
+                &MemoryRuntime::default(),
+            ).unwrap_err()
+        });
+        assert_eq!(error.stage, "client_gone");
         assert!(pipe.lines().is_empty());
-        let state = control(&engine, &AtomicBool::new(false), 1, "broker-state", "doc");
-        assert_eq!(state["original_pending"], true);
-        assert_eq!(state["active"], 1);
+        assert_eq!(control(&engine, &stopping, 1, "broker-state", "doc")["original_pending"], false);
+    }
+}
+
+#[test]
+fn closed_conversion_connection_cancels_its_file_and_keeps_the_scene_reserved() {
+    for command in ["extract", "transcribe"] {
+        let (engine, worker) = fake_engine(Path::new(ROOT), 75);
+        let screenshot = engine.submit(json!({"id":"snap","command":"ocr_snapshot"})).unwrap();
+        assert_eq!(worker.recv_request()["id"], "snap");
+        let engine = Mutex::new(Some(engine));
+        let stopping = AtomicBool::new(false);
+        let handlers = Arc::new(AtomicUsize::new(0));
+        let disconnected = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            struct EndWorker<'a>(&'a FakeWorker);
+            impl Drop for EndWorker<'_> {
+                fn drop(&mut self) {
+                    self.0.exit(0);
+                }
+            }
+            let _end_worker = EndWorker(&worker);
+            let old = scope.spawn(|| {
+                let mut pipe = MemoryPipe {
+                    disconnected: Some(&disconnected),
+                    ..Default::default()
+                };
+                exchange(
+                    &mut pipe,
+                    json!({"runtime_dir":ROOT,"acknowledge_submission":true,
+                        "request":{"id":"original","command":command}}),
+                    &engine,
+                    &stopping,
+                    &handlers,
+                    &MemoryRuntime::default(),
+                )
+            });
+            assert_eq!(worker.recv_request()["id"], "original");
+            disconnected.store(true, Ordering::Release);
+            let cancel = worker.recv_request();
+            assert_eq!(cancel["command"], "cancel");
+            assert_eq!(cancel["target_id"], "original");
+            worker.respond(json!({"id":cancel["id"],"ok":true,"accepted":true}));
+            assert_eq!(control(&engine, &stopping, 1, "broker-state", "original")["original_pending"], true);
+            let mut contender = MemoryPipe::default();
+            exchange(
+                &mut contender,
+                json!({"runtime_dir":ROOT,"acknowledge_submission":true,
+                    "request":{"id":"next","command":"extract"}}),
+                &engine,
+                &stopping,
+                &handlers,
+                &MemoryRuntime::default(),
+            ).unwrap();
+            assert_eq!(contender.lines()[0]["error_kind"], "scene_busy");
+            worker.respond(json!({"id":"snap","ok":true,"text":"独立截图"}));
+            assert_eq!(terminal(screenshot)["text"], "独立截图");
+            worker.respond(json!({"id":"original","ok":false,"error_kind":"cancelled"}));
+            assert!(old.join().unwrap().unwrap_err().contains("客户端已离开"));
+            assert_eq!(control(&engine, &stopping, 1, "broker-state", "original")["original_pending"], false);
+        });
     }
 }
 
@@ -886,9 +958,9 @@ fn regular_file_cannot_pass_broker_pipe_or_peer_validation() {
 fn queued_cli_terminal_is_discarded_if_caller_is_already_gone() {
     let (end, terminal) = mpsc::channel();
     end.send(json!({"id":"original","ok":true,"text":"late body"})).unwrap();
-    let error = wait_cli_terminal(
+    let error = wait_owned_terminal(
         &terminal, || true, || panic!("真实终态已到，不得补发取消"),
-        false, Duration::from_secs(1),
+        false, Duration::from_secs(1), true,
     ).unwrap_err();
     assert_eq!(error.stage, "client_gone");
     assert!(!error.error.contains("late body"));
@@ -898,7 +970,7 @@ fn queued_cli_terminal_is_discarded_if_caller_is_already_gone() {
 fn cli_timeout_retries_targeted_cancellation_and_discards_the_late_terminal() {
     let (end, terminal) = mpsc::channel();
     let mut attempts = 0;
-    let error = wait_cli_terminal(
+    let error = wait_owned_terminal(
         &terminal,
         || false,
         || {
@@ -911,6 +983,7 @@ fn cli_timeout_retries_targeted_cancellation_and_discards_the_late_terminal() {
         },
         false,
         Duration::ZERO,
+        true,
     ).unwrap_err();
     assert_eq!(attempts, 2, "一次排队不成功不能遗失请求取消");
     assert_eq!(error.stage, "client_gone");
@@ -922,12 +995,13 @@ fn missing_cli_terminal_distinguishes_abandonment_from_engine_failure() {
     let (end, terminal) = mpsc::channel();
     drop(end);
     for (abandoned, stage) in [(false, "engine_terminal_wait"), (true, "client_gone")] {
-        let error = wait_cli_terminal(
+        let error = wait_owned_terminal(
             &terminal,
             || panic!("无引擎终态通道时无需查客户端"),
             || panic!("无引擎终态通道时不得取消未来任务"),
             abandoned,
             Duration::from_secs(1),
+            true,
         ).unwrap_err();
         assert_eq!(error.stage, stage);
     }
@@ -964,7 +1038,7 @@ fn expired_ownership_never_cancels_reused_ids_in_replacement_generation() {
     assert_eq!(terminal(original)["ok"], true);
 
     let slot = Mutex::new(Some(previous));
-    assert!(cancel_original_cli(&slot, &generation, "reused"));
+    assert!(cancel_original(&slot, &generation, "reused", "cli"));
     let check = slot.lock().unwrap().as_ref().unwrap().submit(json!({"id":"marker","command":"capabilities"})).unwrap();
     assert_eq!(old_worker.recv_request()["id"], "marker");
     old_worker.respond(json!({"id":"marker","ok":true}));
@@ -974,7 +1048,7 @@ fn expired_ownership_never_cancels_reused_ids_in_replacement_generation() {
     let (replacement, worker) = fake_engine(root, 76); // PID alone is not a generation.
     let new = replacement.submit_cli(json!({"id":"reused","command":"ocr_snapshot"})).unwrap();
     *slot.lock().unwrap() = Some(replacement);
-    assert!(cancel_original_cli(&slot, &generation, "reused"));
+    assert!(cancel_original(&slot, &generation, "reused", "cli"));
     let check = slot.lock().unwrap().as_ref().unwrap().submit(json!({"id":"marker","command":"capabilities"})).unwrap();
     assert_eq!(worker.recv_request()["id"], "reused");
     assert_eq!(worker.recv_request()["id"], "marker");

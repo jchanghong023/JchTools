@@ -1,8 +1,9 @@
-//! 安装交接期间迁移本安装的 Run 命令，不改写 Windows 的 StartupApproved。
+//! 升级保留 Windows 启动选择；卸载已核实的本安装 Run 命令时一并清理其审批值。
 
 use super::{
-    login_command, protocol, quoted_target, read_autostart_value, read_system_approval, Registry,
-    StoredAutostartValue, APPROVAL_KEY, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, KEY_SET_VALUE,
+    clear_approval_at, login_command, protocol, quoted_target, read_autostart_value,
+    read_system_approval, Registry, StoredAutostartValue, APPROVAL_KEY, ERROR_FILE_NOT_FOUND,
+    ERROR_SUCCESS, KEY_SET_VALUE,
     LOGIN_ARGS, RUN_KEY, RUN_MAX_BYTES, SYSTEM_REGISTRY, VALUE,
 };
 use jchtools_foundation::app_identity::BACKGROUND_EXE;
@@ -15,6 +16,7 @@ const REVIEW_PREFIX: &str = r"Software\JchTools-Review-";
 pub(super) enum Mode {
     Fresh,
     Upgrade,
+    CheckUninstall,
     Uninstall,
 }
 
@@ -39,6 +41,7 @@ pub(super) enum Outcome {
         windows_disabled: bool,
     },
     Removed,
+    Owned,
     Conflict,
 }
 
@@ -67,6 +70,7 @@ pub(super) fn run(
     let mode = match mode.as_str() {
         "fresh" => Mode::Fresh,
         "upgrade" => Mode::Upgrade,
+        "check-uninstall" => Mode::CheckUninstall,
         "uninstall" => Mode::Uninstall,
         _ => {
             log_invalid_request();
@@ -132,7 +136,7 @@ pub(super) fn run(
         run_key, approval_key);
     match apply(registry, &request, &current) {
         Ok(Outcome::Conflict) => {
-            tracing::warn!(event = "install_autostart_completed", stage = "ownership", outcome = "conflict_preserved", elapsed_ms = crate::logging::elapsed_ms(started), "保留其他副本或无法确认归属的启动项");
+            tracing::warn!(event = "install_autostart_completed", stage = "ownership", outcome = "conflict_preserved", elapsed_ms = crate::logging::elapsed_ms(started), "保留非本安装的启动项");
             3
         }
         Ok(outcome) => {
@@ -233,16 +237,24 @@ pub(super) fn apply(
     let read = || read_autostart_value(registry, request.run_key);
     let approval = || read_system_approval(registry, request.approval_key);
     let before = read().map_err(|error| ("read", error))?;
+    let uninstall = matches!(request.mode, Mode::CheckUninstall | Mode::Uninstall);
+    let unknown = || {
+        if uninstall {
+            Err(("ownership", "无法核实当前登录启动项的归属".into()))
+        } else {
+            Ok(Outcome::Conflict)
+        }
+    };
     let original = match &before {
         StoredAutostartValue::Absent if matches!(request.mode, Mode::Fresh) => None,
         StoredAutostartValue::Absent => return Ok(Outcome::Absent),
-        StoredAutostartValue::Corrupt => return Ok(Outcome::Conflict),
+        StoredAutostartValue::Corrupt => return unknown(),
         StoredAutostartValue::Command(raw) => {
             let Some((path, args)) = quoted_target(raw) else {
-                return Ok(Outcome::Conflict);
+                return unknown();
             };
-            if args != LOGIN_ARGS {
-                return Ok(Outcome::Conflict);
+            if !absolute_without_parent(path) {
+                return unknown();
             }
             let already_current = same_path(path, current);
             let owned_previous = request.previous.as_ref().is_some_and(|source| {
@@ -258,7 +270,13 @@ pub(super) fn apply(
             if !already_current && !owned_previous {
                 return Ok(Outcome::Conflict);
             }
-            if already_current && !matches!(request.mode, Mode::Uninstall) {
+            if args != LOGIN_ARGS {
+                return unknown();
+            }
+            if matches!(request.mode, Mode::CheckUninstall) {
+                return Ok(Outcome::Owned);
+            }
+            if already_current && !uninstall {
                 let windows_disabled = approval().map_err(|error| ("approval", error))?;
                 return Ok(Outcome::Registered {
                     changed: false,
@@ -280,6 +298,7 @@ pub(super) fn apply(
             return Err(("readback", "无法核实写入后的登录启动项".into()));
         }
         if desired.is_none() {
+            clear_approval_at(registry, request.approval_key).map_err(|error| ("approval_delete", error))?;
             return Ok(Outcome::Removed);
         }
         let windows_disabled = approval().map_err(|error| ("approval_readback", error))?;

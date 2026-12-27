@@ -138,7 +138,9 @@ impl Timer {
                 match previous {
                     Some((key, at)) if key == id => {
                         let late = now.duration_since(at);
-                        if late < Duration::from_secs(5) {
+                        let remainder = Duration::new(late.as_secs() % INTERVAL.as_secs(), late.subsec_nanos());
+                        self.next = Some((id, now + (INTERVAL - remainder)));
+                        if remainder < Duration::from_secs(5) {
                             Due::Fire
                         } else {
                             Due::Late(late.as_secs())
@@ -236,7 +238,7 @@ impl Monitor {
             }
             Due::Late(seconds) => record(
                 db,
-                &format!("跳过：错过本次到期（迟到 {seconds} 秒），下次在 60 秒后尝试"),
+                &format!("跳过：错过本次到期（迟到 {seconds} 秒），等待下一整分钟"),
             )?,
             Due::Wait => {}
         }
@@ -274,9 +276,11 @@ mod tests {
         assert!(!tick(7619, 1, true));
         assert!(tick(7620, 1, true));
         assert!(!tick(7680, 2, true));
-        assert!(!tick(7900, 2, true));
-        assert!(!tick(7959, 2, true));
-        assert!(tick(7960, 2, true));
+        assert!(!tick(7746, 2, true), "迟到不补发");
+        assert!(!tick(7799, 2, true));
+        assert!(tick(7800, 2, true), "跳过后仍按本段锁屏的整分钟触发");
+        assert!(tick(7862, 2, true), "容差内允许投递");
+        assert!(tick(7920, 2, true), "容差内迟到也不推迟节拍");
     }
 
     #[test]
@@ -400,26 +404,26 @@ mod tests {
                 .any(|event| event.contains("跳过") && event.contains("迟到 6 秒")),
             "迟到跳过须记录原因，实际 {events:?}"
         );
-        // 跳过时已重置计时：从迟到时刻重新计满 60 秒才投递，不补发。
+        // 跳过不补发，也不推迟本段锁屏的下一次整分钟投递。
         monitor.tick(
             &mut db,
-            start + Duration::from_secs(125),
+            start + Duration::from_secs(119),
             || Some(true),
             |_| {
-                sent.push(125);
+                sent.push(119);
                 "不应投递"
             },
         )?;
         monitor.tick(
             &mut db,
-            start + Duration::from_secs(126),
+            start + Duration::from_secs(120),
             || Some(true),
             |_| {
-                sent.push(126);
+                sent.push(120);
                 "模拟投递"
             },
         )?;
-        assert_eq!(sent, [126]);
+        assert_eq!(sent, [120]);
         Ok(())
     }
 

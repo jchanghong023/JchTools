@@ -4,7 +4,7 @@ use std::path::Path;
 
 use jchtools_file_core::control::Control;
 
-use super::command::{config_get_bool, config_get_opt, output_text, summarize, GitRunner};
+use super::command::{config_get_bool, config_get_opt, git_bool_setting, output_text, summarize, GitRunner};
 use super::status::{FileChange, RepoInfo};
 
 #[cfg(test)]
@@ -127,6 +127,12 @@ pub(super) fn push_target_preflight(
             );
         }
     }
+    if git_bool_setting(git, root, "push.followTags")? {
+        bail!(
+            "拒绝启动：push.followTags 已启用，裸 git push 可能顺带推送标签（G-08）；\
+             请关闭该配置后重新开始，工具不会改写 Git 配置"
+        );
+    }
     Ok(())
 }
 
@@ -197,6 +203,22 @@ pub(super) fn verify_commit_paths(
         seen,
         expected
     )
+}
+
+/// 提交信息必须精确匹配，包括正文；%B 保留 Git 中实际存储的最终换行。
+pub(super) fn verify_commit_message(git: &dyn GitRunner, root: &Path, message: &str) -> Result<String> {
+    let output = git.run_ok(root, &["log", "-1", "--format=format:%H%x00%B", "HEAD", "--"])?;
+    let (head, actual) = output.split_once('\0').context("无法读取实际提交信息")?;
+    if actual.strip_suffix('\n') != Some(message) {
+        tracing::error!(
+            event = "git_commit_verification_failed",
+            stage = "commit_verify",
+            error_type = "commit_message_mismatch",
+            "Git 实际提交信息不符合固定格式"
+        );
+        bail!("提交信息验证失败（G-07）：Git 实际提交信息不等于「{message}」；可能被仓库钩子或配置改写，未执行推送");
+    }
+    Ok(head.to_owned())
 }
 
 /// Git 自己解析环境、配置及默认身份；不翻译诊断、不覆盖 hooks/filters 的环境。

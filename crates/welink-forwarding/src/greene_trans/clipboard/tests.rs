@@ -151,7 +151,14 @@ fn fixed_name_confirms_only_current_attempt_and_pending_survives_restart() {
         Err(ClipboardFailure::NotStarted("上传在启动前已停止".into()))
     );
 
+    let other_tool = Transfer::invocation_lease(&log).unwrap().unwrap();
     fs::write(&log, b"STOR other.zip\r\n150 Opening data connection.\r\n").unwrap();
+    assert!(matches!(
+        transfer.upload_with(&first, || None, timeouts(), no_spawn),
+        Err(ClipboardFailure::Deferred(_))
+    ));
+    assert!(fs::read(state.join(PENDING_FILE)).unwrap().is_empty());
+    drop(other_tool);
     let concurrent = transfer.upload_with(&first, || None, timeouts(), no_spawn);
     assert_eq!(
         concurrent,
@@ -166,21 +173,23 @@ fn fixed_name_confirms_only_current_attempt_and_pending_survives_restart() {
     );
     assert!(fs::read(state.join(PENDING_FILE)).unwrap().is_empty());
 
-    let rejected = attempt(
-        &transfer,
-        &second,
-        None,
-        &log,
-        format!("{stor}550 Overwrite denied.\r\n"),
-        17,
-    );
-    assert_eq!(
-        rejected,
-        Err(ClipboardFailure::Rejected(
-            "GreeneTrans 服务端拒绝本次固定包名上传（FTP 550）".into()
-        ))
-    );
-    assert!(fs::read(state.join(PENDING_FILE)).unwrap().is_empty());
+    for code in [452, 550, 552] {
+        let rejected = attempt(
+            &transfer,
+            &second,
+            None,
+            &log,
+            format!("{stor}{code} Overwrite denied.\r\n"),
+            17,
+        );
+        assert_eq!(
+            rejected,
+            Err(ClipboardFailure::Rejected(format!(
+                "GreeneTrans 服务端拒绝本次固定包名上传（FTP {code}）"
+            )))
+        );
+        assert!(fs::read(state.join(PENDING_FILE)).unwrap().is_empty());
+    }
     assert_eq!(
         attempt(&transfer, &second, None, &log, confirmed.clone(), 0),
         Ok(())

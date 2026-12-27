@@ -1,4 +1,4 @@
-use crate::config::{lock_path, next_revision, persist, request_key, routes, staged, validated_routes};
+use crate::config::{checked_routes, item_error, lock_path, next_revision, persist, request_key, routes, staged};
 use crate::{http, Config};
 use jchtools_foundation::app_exit::{self, ModuleLifetime, Phase};
 use jchtools_foundation::background_runtime::{self, Status};
@@ -103,6 +103,10 @@ impl<L, S> State<L, S> {
         );
     }
 
+    fn accepting(&self) -> bool {
+        self.gate == Gate::Open
+    }
+
     fn available_slot(&self) -> Option<usize> {
         self.connections.iter().position(|connection| connection.socket.is_none())
     }
@@ -118,7 +122,7 @@ impl<L, S> State<L, S> {
 
     fn lookup(&mut self, generation: u64, slot: usize, key: Option<&str>) -> Option<(String, bool)> {
         let revision = self.table.config.revision;
-        if self.gate != Gate::Open || generation != self.generation {
+        if self.gate == Gate::Stopped || generation != self.generation {
             tracing::debug!(event = "file_server_route_revoked", revision, "连接的发布入口已撤销");
             return None;
         }
@@ -215,9 +219,9 @@ impl<L: ListenerSet, S> Runtime<L, S> {
         }
         let mut state = self.state();
         state.initialized = true;
-        state.lease = Some(lease);
         match loaded {
             Ok(table) => {
+                state.lease = Some(lease);
                 state.table = table;
                 if let Some(listener) = &mut listeners {
                     listener.activate();
@@ -228,12 +232,13 @@ impl<L: ListenerSet, S> Runtime<L, S> {
             }
             Err(error) => {
                 tracing::warn!(event = "file_server_restore_failed", %error, "无法恢复文件服务器配置");
-                state.failure = Some(format!("文件服务器未监听：配置读取失败（{error}）；请重新保存配置"));
+                state.failure = Some(format!("文件服务器未监听：{error}"));
             }
         }
         state.publish();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_with(
         &self,
         acquire: impl FnOnce() -> Result<File, String>,
@@ -242,6 +247,7 @@ impl<L: ListenerSet, S> Runtime<L, S> {
         bind: impl Fn(u16) -> io::Result<L>,
         write: impl FnOnce(&Config) -> Result<(), String>,
         close: impl Fn(&S),
+        available: impl Fn(&str) -> Result<bool, String>,
     ) -> Result<(), String> {
         let _operation = self.operation();
         let mut config = read_draft()?;
@@ -258,7 +264,22 @@ impl<L: ListenerSet, S> Runtime<L, S> {
         };
         tracing::debug!(event = "file_server_config_checked", current_revision = base, submitted_revision = config.revision, requested_port = config.port, actual_port = ?previous_port, "校验文件服务器配置修订");
         config.revision = next_revision(base, config.revision)?;
-        let keys = validated_routes(&config)?;
+        let keys = checked_routes(&config)?;
+        for (key, &(index, metadata)) in &keys {
+            if metadata {
+                continue;
+            }
+            let item = &config.items[index];
+            let unchanged = {
+                let state = self.state();
+                state.table.keys.get(key).is_some_and(|&(previous, metadata)| {
+                    !metadata && state.table.config.items[previous].file == item.file
+                })
+            };
+            if !unchanged {
+                available(&item.file).map_err(|error| item_error(index, error))?;
+            }
+        }
         let keep_listener = !keys.is_empty() && previous_port == Some(config.port);
         let mut failure = None;
         let mut listeners = if keys.is_empty() || keep_listener {
@@ -303,11 +324,10 @@ impl<L: ListenerSet, S> Runtime<L, S> {
             Phase::Prepare => {
                 if state.gate == Gate::Open {
                     state.gate = Gate::Paused;
-                    state.invalidate_pending(&close);
                     state.publish();
                     tracing::info!(event = "file_server_intake_paused", port = ?state.port(), "暂停接收文件服务器请求");
                 }
-                if state.connections.iter().any(|connection| connection.started) {
+                if state.connections.iter().any(|connection| connection.socket.is_some()) {
                     return vec!["文件服务器正在处理请求".into()];
                 }
             }
@@ -407,7 +427,7 @@ impl Controller {
         state.gate = Gate::Open;
         let runtime = Arc::downgrade(&self.runtime);
         let lifetime = if app_exit::hosting_modules() {
-            app_exit::listen_module(move |phase| {
+            app_exit::listen_named_module("文件服务器", move |phase| {
                 Ok(runtime.upgrade().map_or_else(Vec::new, |runtime| runtime.exit(phase, shutdown)))
             })
         } else {
@@ -431,7 +451,7 @@ impl Controller {
 
     pub fn apply(&mut self, id: &str) -> Result<(), String> {
         let _span = logging::operation_span("file_server", "apply").entered();
-        let result = self.runtime.apply_with(acquire, Config::load, || staged(id), |port| bind(&self.runtime, port), persist, shutdown);
+        let result = self.runtime.apply_with(acquire, Config::load, || staged(id), |port| bind(&self.runtime, port), persist, shutdown, crate::availability);
         if let Err(error) = &result {
             tracing::warn!(event = "file_server_config_rejected", %error, "拒绝文件服务器配置");
         }
@@ -515,7 +535,7 @@ fn dispatch(runtime: &Arc<NativeRuntime>, signal: &Arc<windows::Signal>, port: u
             if !state.listeners.as_ref().is_some_and(|listeners| Arc::ptr_eq(&listeners.signal, signal)) {
                 return Ok(());
             }
-            if state.gate != Gate::Open {
+            if !state.accepting() {
                 break;
             }
             let Some((mut stream, peer)) = accept(&mut state, port) else {
@@ -572,6 +592,19 @@ fn accept(state: &mut State<Listeners, TcpStream>, port: u16) -> Option<(TcpStre
 
 fn reject_busy(stream: &mut impl Write) -> bool {
     stream.write(BUSY).is_ok_and(|n| n == BUSY.len())
+}
+
+impl http::RequestStream for TcpStream {
+    fn check_peer(&self) -> io::Result<()> {
+        if windows::peer_readable(windows::raw(self))? {
+            if let Some(error) = self.take_error()? {
+                return Err(error);
+            }
+            // 不消费请求数据；对方正常半关闭写端仍可接收文件。
+            self.peek(&mut [0])?;
+        }
+        Ok(())
+    }
 }
 
 fn transfer(mut stream: TcpStream, work: Work) {

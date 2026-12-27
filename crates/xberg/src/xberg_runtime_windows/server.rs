@@ -3,7 +3,7 @@ use super::client::{log_response, submission_acknowledgement};
 use super::deadline::IoDeadline;
 use super::engine::{
     activate_runtime, detach_waiter, fail_pending, kill_engine, log_engine_exit,
-    poll_engine_stop, stop_owned_engine, wait_engine, Engine, EngineProcess,
+    poll_engine_stop, stop_owned_engine, wait_engine, Engine, EngineProcess, SCENE_BUSY,
 };
 use super::message::{read_json, write_json};
 use super::{diagnostic_id, Pending, BROKER_PROTOCOL, QUERY_TIMEOUT};
@@ -501,10 +501,12 @@ pub(super) fn handle_control_request<P: EngineProcess>(
             }
         }
         let original_pending = request["target_id"].as_str().map(|target_id| {
-            slot.as_ref().is_some_and(|current| {
-                current.pending.lock().map_or(true, |pending| {
-                    current.needs_reap() || pending.contains_key(target_id)
-                })
+            slot.as_mut().is_some_and(|current| {
+                if current.needs_reap() {
+                    // 通信断裂会清空等待端，但只在确认原进程退出后答复已结束。
+                    return current.child.try_wait().map_or(true, |status| status.is_none());
+                }
+                current.pending.lock().map_or(true, |pending| pending.contains_key(target_id))
             })
         });
         let response = json!({"id":request["id"],"ok":true,"running":true,"active":active,"original_pending":original_pending,"stopping":stopping.load(Ordering::Acquire),"jchtools_broker_protocol":BROKER_PROTOCOL});
@@ -665,7 +667,8 @@ fn dispatch<P: EngineProcess>(
     runtime: &impl Runtime<P>,
 ) -> Result<Value, StagedError> {
     let cli = envelope["cancel_on_disconnect"] == true && request["command"] == "ocr_snapshot";
-    let process = if cli {
+    let document = matches!(request["command"].as_str(), Some("extract" | "transcribe"));
+    let caller = if cli || document {
         let caller = pipe.client_process();
         if pipe.client_gone(&caller) {
             return Err(client_gone());
@@ -721,10 +724,10 @@ fn dispatch<P: EngineProcess>(
         return Ok(json!({"id":request["id"],"ok":true,"jchtools_xberg_pid":current.child.id()}));
     }
     stage = "engine_submit";
-    let (receive, owned) = if let Some(caller) = process {
-        if pipe.client_gone(&caller) {
-            return Err(client_gone());
-        }
+    if caller.as_ref().is_some_and(|caller| pipe.client_gone(caller)) {
+        return Err(client_gone());
+    }
+    let (receive, wire_id) = if cli {
         let mut wire = request.clone();
         // 即使同一引擎的两条连接复用了外部 ID，也不会继承前一连接的引擎请求。
         let wire_id = logging::new_operation_id();
@@ -736,44 +739,51 @@ fn dispatch<P: EngineProcess>(
             "独立 OCR 请求绑定原连接和引擎"
         );
         wire["id"] = json!(wire_id);
-        (
-            current.submit_cli(wire),
-            Some((Arc::clone(&current.pending), wire_id, caller)),
-        )
+        (current.submit_cli(wire), wire_id)
     } else {
-        (current.submit(request.clone()), None)
+        (
+            current.submit(request.clone()),
+            request["id"].as_str().unwrap_or_default().to_owned(),
+        )
     };
-    let receive = receive.map_err(|error| StagedError { stage, error })?;
+    let receive = receive.map_err(|error| StagedError {
+        stage: if error == SCENE_BUSY { "scene_busy" } else { stage },
+        error,
+    })?;
     let timeout =
         Duration::from_millis(request["timeout_ms"].as_u64().unwrap_or(15_000)) + QUERY_TIMEOUT;
     let pid = current.child.id();
     let pending = Arc::clone(&current.pending);
-    let request_id = request["id"].as_str().unwrap_or_default().to_owned();
     drop(slot); // 等待响应时不持有引擎锁；截图、取消和查询可立即提交。
     let ack = if envelope["acknowledge_submission"] == true {
         acknowledge(pipe, request, pid)
     } else {
         Ok(())
     };
-    if let Some((generation, wire_id, caller)) = owned {
+    if let Some(caller) = caller {
         if ack.is_err() {
-            tracing::warn!(engine_pid = pid, stage = "submission_acknowledgement", "独立 OCR 受理回执未交付，继续追踪原请求");
+            tracing::warn!(engine_pid = pid, stage = "submission_acknowledgement", "受理回执未交付，继续追踪原请求");
         }
-        let mut response = wait_cli_terminal(
+        let lane = if cli { "cli" } else { "document" };
+        let mut response = wait_owned_terminal(
             &receive,
             || pipe.client_gone(&caller),
-            || cancel_original_cli(engine, &generation, &wire_id),
+            || cancel_original(engine, &pending, &wire_id, lane),
             ack.is_err(),
             timeout,
+            cli,
         )?;
-        response["id"] = request["id"].clone();
+        if cli {
+            response["id"] = request["id"].clone();
+        }
         response["jchtools_xberg_pid"] = json!(pid);
+        response["jchtools_broker_pid"] = json!(std::process::id());
         return Ok(response);
     }
     ack?;
     wait_for_terminal(
         &pending,
-        &request_id,
+        &wire_id,
         receive,
         request["command"] == "ocr_snapshot",
         timeout,
@@ -800,14 +810,15 @@ const CLIENT_POLL: Duration = Duration::from_millis(20);
 fn client_gone() -> StagedError {
     StagedError {
         stage: "client_gone",
-        error: "独立 OCR 客户端已离开；未转交原请求结果".into(),
+        error: "推理客户端已离开；未转交原请求结果".into(),
     }
 }
 
-fn cancel_original_cli<P: EngineProcess>(
+fn cancel_original<P: EngineProcess>(
     engine: &Mutex<Option<Engine<P>>>,
     generation: &Pending,
     wire_id: &str,
+    lane: &str,
 ) -> bool {
     let Ok(slot) = engine.lock() else { return false };
     let Some(current) = slot
@@ -816,17 +827,19 @@ fn cancel_original_cli<P: EngineProcess>(
     else {
         return true; // 更换代次前必须确认原进程已经退出。
     };
-    current.cancel_abandoned_cli(wire_id)
+    current.cancel_abandoned(wire_id, lane)
 }
 
-fn wait_cli_terminal(
+fn wait_owned_terminal(
     receive: &mpsc::Receiver<Value>,
     mut gone: impl FnMut() -> bool,
     mut cancel_original: impl FnMut() -> bool,
     mut abandon: bool,
     timeout: Duration,
+    discard_on_timeout: bool,
 ) -> Result<Value, StagedError> {
     let started = Instant::now();
+    let mut cancelling = false;
     loop {
         match receive.recv_timeout(CLIENT_POLL) {
             Ok(response) if !abandon && !gone() => return Ok(response),
@@ -843,10 +856,13 @@ fn wait_cli_terminal(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        abandon |= gone() || started.elapsed() >= timeout;
-        if abandon && cancel_original() {
-            // 取消 ACK 不代表模型已停。保留原请求等待和交付屏障直到终态；
-            // 通信失败单独由引擎槽阻止维护，直到确认原进程退出。
+        let timed_out = started.elapsed() >= timeout;
+        abandon |= gone() || (discard_on_timeout && timed_out);
+        if (abandon || timed_out) && !cancelling {
+            cancelling = cancel_original();
+        }
+        if abandon && cancelling {
+            // 取消 ACK 不代表模型已停；留在原登记直到终态或引擎通信断裂。
             let _ = receive.recv();
             return Err(client_gone());
         }
@@ -1044,7 +1060,8 @@ fn handle_connection<P: EngineProcess, T: BrokerPipe>(
                 elapsed_ms = logging::elapsed_ms(started),
                 "共享代理请求调度失败"
             );
-            json!({"id":request["id"],"ok":false,"error_kind":"shared_runtime","error":staged.error})
+            let kind = if stage == "scene_busy" { "scene_busy" } else { "shared_runtime" };
+            json!({"id":request["id"],"ok":false,"error_kind":kind,"error":staged.error})
         });
         response["jchtools_broker_protocol"] = json!(BROKER_PROTOCOL);
         response["jchtools_broker_pid"] = json!(std::process::id());

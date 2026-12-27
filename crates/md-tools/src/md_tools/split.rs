@@ -1,14 +1,16 @@
 //! 拆分任务：UTF-8 安全边界规划（M-09/M-10）与分片临时文件落盘（M-11）。
 use anyhow::{bail, Context as _, Result};
 use std::{
+    borrow::Borrow,
     fs::File,
-    io::{BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
-use jchtools_file_core::control::Control;
+use jchtools_file_core::control::{Control, TaskCancelled};
 
-use super::output::{conflicting_outputs, create_md_temp_output, split_names};
+use super::output::{conflicting_outputs, create_md_temp_output, discard_md_temp, split_names};
 use super::progress::{log_md_item_result, MdProgress};
 
 /// 拆分计划（M-09/M-10）：`bounds[i]` 是第 i 片的结束字节偏移（严格递增）。
@@ -59,6 +61,7 @@ pub fn plan_splits(input: &Path, limit: u64, control: &Control) -> Result<SplitP
             let target = start.saturating_add(limit).min(len);
             if target == len {
                 bounds.push(len);
+                control.scanned.fetch_add(1, Ordering::Relaxed);
                 break;
             }
             let cut = prev_boundary(&mut file, target, start)
@@ -77,6 +80,7 @@ pub fn plan_splits(input: &Path, limit: u64, control: &Control) -> Result<SplitP
         );
             }
             bounds.push(cut);
+            control.scanned.fetch_add(1, Ordering::Relaxed);
             start = cut;
         }
         control.checkpoint()?;
@@ -89,7 +93,7 @@ pub fn plan_splits(input: &Path, limit: u64, control: &Control) -> Result<SplitP
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "MD拆分规划完成"
         ),
-        Err(_) if control.is_cancelled() => tracing::info!(
+        Err(error) if error.is::<TaskCancelled>() => tracing::info!(
             event = "md_split_plan_cancelled",
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "MD拆分规划已取消"
@@ -133,6 +137,75 @@ fn prev_boundary(file: &mut File, target: u64, start: u64) -> Result<u64> {
     Ok(start + 1)
 }
 
+/// 一次拆分的分片边界、目标名称及预检冲突，确认后直接消费，不重复查目录。
+pub struct PreparedSplit<P> {
+    input: PathBuf,
+    out_dir: PathBuf,
+    plan: P,
+    names: Vec<String>,
+    conflicts: Vec<PathBuf>,
+}
+
+impl<P: Borrow<SplitPlan>> PreparedSplit<P> {
+    /// 确认发布不会改变所选输入的解析结果，并查出所有同名分片。
+    pub fn inspect(input: &Path, plan: P, out_dir: &Path, control: &Control) -> Result<Self> {
+        control.checkpoint()?;
+        let file_name = input.file_name().unwrap_or_default().to_string_lossy();
+        let names = split_names(&file_name, plan.borrow().bounds.len());
+        let conflicts = conflicting_outputs(out_dir, &names, control)?;
+        if !conflicts.is_empty() {
+            let meta = std::fs::symlink_metadata(input)
+                .with_context(|| format!("读取所选输入文件属性失败：{}", input.display()))?;
+            if jchtools_file_core::fsutil::is_link(&meta) {
+                protect_split_input(input, &conflicts, control, Path::canonicalize)?;
+            }
+        }
+        Ok(Self {
+            input: input.to_path_buf(),
+            out_dir: out_dir.to_path_buf(),
+            plan,
+            names,
+            conflicts,
+        })
+    }
+
+    pub fn conflicts(&self) -> &[PathBuf] {
+        &self.conflicts
+    }
+
+    /// 独立调用也必须明确确认，才可写入已预检的同名分片。
+    pub fn run(
+        &self,
+        overwrite: bool,
+        control: &Control,
+        on_event: &dyn Fn(MdProgress) -> Result<()>,
+    ) -> Result<u64> {
+        execute_split(self, overwrite, control, on_event)
+    }
+}
+
+pub(super) fn protect_split_input(
+    input: &Path,
+    conflicts: &[PathBuf],
+    control: &Control,
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> Result<()> {
+    let source = resolve(input)
+        .with_context(|| format!("无法解析所选输入链接：{}", input.display()))?;
+    for conflict in conflicts {
+        control.checkpoint()?;
+        // 比较已有目录项解析出的路径，不比较 inode：替换独立的硬链接名仍是安全的。
+        if resolve(conflict).is_ok_and(|target| target == source) {
+            bail!(
+                "分片 {} 会替换所选文件 {} 的链接目标；请更换输出目录",
+                conflict.display(),
+                input.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// 按计划写出全部分片，返回写入的总字节数（带 Started/Completed 事件的入口）。
 /// `overwrite=false` 且任一目标已存在时报错（调用方必须先完成冲突确认，M-11）。
 /// 逐片分块复制，不在内存中持有整个文件（M-11 大文件实现）。
@@ -144,20 +217,29 @@ pub fn run_split_with_events(
     control: &Control,
     on_event: &dyn Fn(MdProgress) -> Result<()>,
 ) -> Result<u64> {
+    PreparedSplit::inspect(input, plan, out_dir, control)?.run(overwrite, control, on_event)
+}
+
+fn execute_split<P: Borrow<SplitPlan>>(
+    prepared: &PreparedSplit<P>,
+    overwrite: bool,
+    control: &Control,
+    on_event: &dyn Fn(MdProgress) -> Result<()>,
+) -> Result<u64> {
     let span = jchtools_foundation::logging::operation_span("md_tools", "split");
     let _entered = span.enter();
     // P-10：MD 拆分是关键功能任务，开始/结束统计必须落盘；取消按用户意图
     // 记 INFO，不与失败混级。
     tracing::info!(
         event = "md_split_started",
-        parts = plan.bounds.len(),
+        parts = prepared.plan.borrow().bounds.len(),
+        input = %prepared.input.display(),
+        output = %prepared.out_dir.display(),
         "MD 拆分任务开始"
     );
     let started = std::time::Instant::now();
     let mut stage = "output_validation";
-    let result = split_task(
-        input, plan, out_dir, overwrite, control, on_event, &mut stage,
-    );
+    let result = split_task(prepared, overwrite, control, on_event, &mut stage);
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     match &result {
         Ok(bytes) => tracing::info!(
@@ -166,7 +248,7 @@ pub fn run_split_with_events(
             bytes_written = bytes,
             "MD 拆分任务完成"
         ),
-        Err(_) if control.is_cancelled() => {
+        Err(error) if error.is::<TaskCancelled>() => {
             tracing::info!(
                 event = "md_split_cancelled",
                 elapsed_ms,
@@ -189,41 +271,26 @@ pub fn run_split_with_events(
     result
 }
 
-fn split_task(
-    input: &Path,
-    plan: &SplitPlan,
-    out_dir: &Path,
+fn split_task<P: Borrow<SplitPlan>>(
+    prepared: &PreparedSplit<P>,
     overwrite: bool,
     control: &Control,
     on_event: &dyn Fn(MdProgress) -> Result<()>,
     stage: &mut &'static str,
 ) -> Result<u64> {
-    let file_name = input
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let names = split_names(&file_name, plan.bounds.len());
+    control.checkpoint()?;
     if !overwrite {
-        let hits = conflicting_outputs(out_dir, &names);
-        if !hits.is_empty() {
-            tracing::error!(
-                event = "md_output_rejected",
-                component = "md_tools",
-                operation = "split",
-                stage = "output_conflict",
-                error_type = "output_conflict",
-                error_code = "overwrite_not_confirmed",
-                conflicts = hits.len(),
-                "MD拆分目标已存在，未确认覆盖，拒绝写入"
-            );
+        if let Some(first) = prepared.conflicts.first() {
             bail!(
                 "目标目录已存在同名分片（{} 个，如 {}）；未确认覆盖，拒绝写入",
-                hits.len(),
-                hits.first()
-                    .map_or(String::new(), |p| p.display().to_string())
+                prepared.conflicts.len(),
+                first.display()
             );
         }
     }
+    let input = &prepared.input;
+    let out_dir = &prepared.out_dir;
+    let plan = prepared.plan.borrow();
     *stage = "output_directory";
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("创建输出目录失败：{}", out_dir.display()))?;
@@ -234,8 +301,9 @@ fn split_task(
     let mut written = 0u64;
     let mut start = 0u64;
     *stage = "split_parts";
-    for (index, end) in plan.bounds.iter().enumerate() {
-        let item_span = tracing::info_span!("md_split_item", item_index = index + 1, input = %input.display(), target = %out_dir.join(&names[index]).display());
+    for (index, (&end, name)) in plan.bounds.iter().zip(&prepared.names).enumerate() {
+        let path = out_dir.join(name);
+        let item_span = tracing::info_span!("md_split_item", item_index = index + 1, input = %input.display(), target = %path.display());
         let _item_entered = item_span.enter();
         let item_started = std::time::Instant::now();
         let mut item_stage = "callback";
@@ -247,7 +315,6 @@ fn split_task(
         let item_result: Result<()> = (|| {
             control.checkpoint()?;
             on_event(MdProgress::FileStarted(index + 1, plan.bounds.len()))?;
-            let path = out_dir.join(&names[index]);
             // M-08/M-11：分片先写本任务独有的临时文件，成功后 rename 到目标。
             // rename 只替换目录项：确认覆盖的分片若与输入是同一实体的硬链接，
             // 输入名仍指向原字节（File::create 直接截断会破坏共享 inode 的另一
@@ -284,6 +351,7 @@ fn split_task(
                 out.flush()
                     .with_context(|| format!("写分片失败（磁盘可能已满）：{}", path.display()))?;
                 drop(out);
+                control.checkpoint()?;
                 item_stage = "output_commit";
                 tracing::debug!(event = "md_output_commit_started", source = %temp_path.display(), target = %path.display(), "开始发布分片");
                 let committed = std::fs::rename(&temp_path, &path);
@@ -297,30 +365,21 @@ fn split_task(
                 }
                 committed.with_context(|| {
                     format!(
-                        "分片落盘失败（{} → {}）：目标可能被占用或权限不足，已清理临时文件",
-                        temp_path.display(),
+                        "分片落盘失败：{}",
                         path.display()
                     )
                 })
             })();
             if let Err(error) = write_result {
-                if let Err(cleanup) = std::fs::remove_file(&temp_path) {
-                    tracing::warn!(
-                        event = "md_cleanup_failed",
-                        stage = "split_rollback", path = %temp_path.display(),
-                        error_type = "io",
-                        error_code = cleanup.raw_os_error(),
-                        "MD拆分未完成临时文件清理失败"
-                    );
-                }
-                return Err(error);
+                return Err(discard_md_temp(&temp_path, error));
             }
-            start = *end;
+            start = end;
+            control.completed.store(u64::try_from(index + 1).unwrap_or(u64::MAX), Ordering::Relaxed);
             item_stage = "callback";
             on_event(MdProgress::FileCompleted(index + 1, plan.bounds.len()))?;
             Ok(())
         })();
-        log_md_item_result("split", item_stage, item_started, &item_result, control);
+        log_md_item_result("split", item_stage, item_started, &item_result);
         item_result?;
     }
     Ok(written)

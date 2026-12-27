@@ -46,9 +46,27 @@ impl Default for Item {
     }
 }
 
+impl Item {
+    pub fn shares_route_with(&self, path: &str) -> bool {
+        let (Ok(first), Ok(second)) = (path_key(&self.path), path_key(path)) else {
+            return false;
+        };
+        if first == second {
+            return true;
+        }
+        let first_query = query_key(&first);
+        let second_query = query_key(&second);
+        first == second_query || second == first_query || first_query == second_query
+    }
+}
+
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
-        validated_routes(self).map(drop)
+        checked_routes(self)?;
+        for (index, item) in self.items.iter().enumerate() {
+            files::availability(&item.file).map_err(|error| item_error(index, error))?;
+        }
+        Ok(())
     }
 
     pub fn urls(&self, index: usize) -> Result<(String, String), String> {
@@ -56,6 +74,7 @@ impl Config {
         let item = self.items.get(index).ok_or("未找到对应的发布项")?;
         let ip = address(&item.ip)?;
         let path = path_key(&item.path)?;
+        check_link_lengths(&path, ip, self.port)?;
         let mut download = format!("http://{ip}:{}", self.port);
         encode_path(&path, &mut download);
         let query = query_key(&download);
@@ -68,6 +87,10 @@ impl Config {
 
     pub fn stage(&self) -> Result<String, String> {
         storage::stage(self)
+    }
+
+    pub fn discard_stage(id: &str) -> Result<(), String> {
+        storage::discard_stage(id)
     }
 
     /// 保存回执未知时，只识别整份草稿确实出现在下一修订中的情况。
@@ -88,11 +111,22 @@ pub(crate) fn next_revision(base: u64, draft: u64) -> Result<u64, String> {
 type Routes = HashMap<String, (usize, bool)>;
 
 pub(crate) fn routes(config: &Config) -> Result<Routes, String> {
+    build_routes(config, false)
+}
+
+pub(crate) fn checked_routes(config: &Config) -> Result<Routes, String> {
+    build_routes(config, true)
+}
+
+fn build_routes(config: &Config, check_lengths: bool) -> Result<Routes, String> {
     check_port(config.port)?;
     let mut table = HashMap::with_capacity(config.items.len() * 2);
     for (index, item) in config.items.iter().enumerate() {
-        address(&item.ip).map_err(|error| item_error(index, error))?;
+        let ip = address(&item.ip).map_err(|error| item_error(index, error))?;
         let download = path_key(&item.path).map_err(|error| item_error(index, error))?;
+        if check_lengths {
+            check_link_lengths(&download, ip, config.port).map_err(|error| item_error(index, error))?;
+        }
         let query = query_key(&download);
         for (key, metadata) in [(download.into_owned(), false), (query, true)] {
             if let Some((other, _)) = table.insert(key, (index, metadata)) {
@@ -103,15 +137,7 @@ pub(crate) fn routes(config: &Config) -> Result<Routes, String> {
     Ok(table)
 }
 
-pub(crate) fn validated_routes(config: &Config) -> Result<Routes, String> {
-    let table = routes(config)?;
-    for (index, item) in config.items.iter().enumerate() {
-        files::availability(&item.file).map_err(|error| item_error(index, error))?;
-    }
-    Ok(table)
-}
-
-fn item_error(index: usize, error: impl std::fmt::Display) -> String {
+pub(crate) fn item_error(index: usize, error: impl std::fmt::Display) -> String {
     format!("第 {} 项：{error}", index + 1)
 }
 
@@ -177,11 +203,39 @@ fn hex_digit(byte: u8) -> Option<u8> {
     (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
+fn verbatim_in_url(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte)
+}
+
+fn check_link_lengths(path: &str, ip: Ipv4Addr, port: u16) -> Result<(), &'static str> {
+    // 为常规 HTTP/1.1 客户端至少留出请求行、对应的 Host 和终止空行。
+    let overhead = "GET  HTTP/1.1\r\nHost: :\r\n\r\n".len()
+        + ip.octets().iter().map(|&octet| decimal_digits(u32::from(octet))).sum::<usize>()
+        + 3
+        + decimal_digits(u32::from(port));
+    let available = crate::http::HEADER_LIMIT - overhead;
+    let mut encoded = 0;
+    for byte in path.bytes() {
+        encoded += if verbatim_in_url(byte) { 1 } else { 3 };
+        if encoded > available {
+            return Err("下载地址编码后过长，请缩短 URL 路径");
+        }
+    }
+    if encoded + query_suffix(path).len() > available {
+        return Err("更新时间查询地址编码后过长，请缩短 URL 路径");
+    }
+    Ok(())
+}
+
+fn decimal_digits(number: u32) -> usize {
+    (number.checked_ilog10().unwrap_or(0) + 1) as usize
+}
+
 fn encode_path(path: &str, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     out.reserve(path.len());
     for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+        if verbatim_in_url(byte) {
             out.push(byte as char);
         } else {
             out.push('%');
@@ -191,7 +245,10 @@ fn encode_path(path: &str, out: &mut String) {
     }
 }
 
+fn query_suffix(download: &str) -> &'static str {
+    if download.ends_with('/') { "updated-at" } else { "/updated-at" }
+}
+
 fn query_key(download: &str) -> String {
-    let separator = if download.ends_with('/') { "" } else { "/" };
-    format!("{download}{separator}updated-at")
+    format!("{download}{}", query_suffix(download))
 }

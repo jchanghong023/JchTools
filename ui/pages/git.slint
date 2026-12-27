@@ -24,6 +24,7 @@ component GitValue inherits Rectangle {
 
 export component GitPage inherits VerticalLayout {
     in property <bool> busy;
+    in property <bool> git-running;
     in property <int> confirm-kind;
     in property <string> git-branch;
     in property <string> git-current;
@@ -104,13 +105,14 @@ export component GitPage inherits VerticalLayout {
     VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
         Panel { height: 1px; appearance: PanelStyle.divider; }
         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-            Dot { tone: root.danger ? Tone.failure : root.busy ? Tone.accent : Tone.quiet; }
-            GitValue { value: root.status; content-tone: root.danger ? Tone.error : Tone.normal;
+            Dot { tone: root.danger ? Tone.failure : root.git-running ? Tone.accent : Tone.quiet; }
+            GitValue { value: root.busy && !root.git-running ? root.git-state : root.status;
+                content-tone: root.danger ? Tone.error : Tone.normal;
                 emphasized: true; show-hint: root.confirm-kind == 0; }
-            if root.busy: AppButton { text: "停止任务"; enabled: root.confirm-kind == 0; clicked => { root.git-stop(); } }
-            if !root.busy: AppButton { text: "开始"; primary: true; icon: 10;
-                enabled: root.git-repo != "" && root.confirm-kind == 0; clicked => { root.git-start(); } }
+            if root.git-running: AppButton { text: "停止任务"; enabled: root.confirm-kind == 0; clicked => { root.git-stop(); } }
+            if !root.git-running: AppButton { text: "开始"; primary: true; icon: 10;
+                enabled: !root.busy && root.git-repo != "" && root.confirm-kind == 0; clicked => { root.git-start(); } }
         }
-        if root.busy: ProgressBar { progress: root.progress; }
+        if root.git-running: ProgressBar { progress: root.progress; }
     }
 }

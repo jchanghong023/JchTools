@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use jchtools_xberg::xberg_runtime::{self, CliRequestError};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -50,12 +51,8 @@ pub(super) fn selected_xberg_with(
     Ok(root)
 }
 
-pub(super) fn selected_xberg(
-    effective: Result<Option<PathBuf>, String>,
-) -> Result<PathBuf, Failure> {
-    selected_xberg_with(effective, |root| {
-        jchtools_xberg::xberg_runtime::validate_assets(root, "snapshot")
-    })
+pub(super) fn selected_xberg(effective: Result<Option<PathBuf>, String>) -> Result<PathBuf, Failure> {
+    selected_xberg_with(effective, |root| xberg_runtime::validate_assets(root, "snapshot"))
 }
 
 #[cfg(windows)]
@@ -182,10 +179,8 @@ fn background_lease(cancelled: &AtomicBool) -> Result<Option<std::fs::File>, Fai
     ensure_background_with(
         BackgroundHooks {
             exiting: &mut jchtools_foundation::app_exit::exiting,
-            resume: &mut jchtools_xberg::xberg_runtime::resume_background,
-            lease: &mut |timeout| {
-                jchtools_xberg::xberg_runtime::startup_lease_cancellable(timeout, cancelled)
-            },
+            resume: &mut xberg_runtime::resume_background,
+            lease: &mut |timeout| xberg_runtime::startup_lease_cancellable(timeout, cancelled),
             worker: &mut jchtools_assets::snap_ocr_assets::worker_install_path,
             spawn: &mut spawn,
         },
@@ -199,9 +194,11 @@ fn background_lease(_cancelled: &AtomicBool) -> Result<Option<std::fs::File>, Fa
     Ok(None)
 }
 
-type EngineRequest<'a> = dyn Fn(&Path, Value, Duration, &AtomicBool) -> Result<Value, String> + 'a;
+type EngineRequest<'a> =
+    dyn Fn(&Path, Value, Duration, &AtomicBool) -> Result<Value, CliRequestError> + 'a;
 
 pub(super) struct RecognizeDeps<'a> {
+    pub(super) runtime_lease: &'a dyn Fn() -> Result<Option<std::fs::File>, Failure>,
     pub(super) selected: &'a dyn Fn() -> Result<PathBuf, Failure>,
     pub(super) fetch: &'a dyn Fn(String) -> Result<Vec<u8>, Failure>,
     pub(super) local: &'a dyn Fn(Input) -> Result<Vec<u8>, Failure>,
@@ -225,6 +222,7 @@ pub(super) fn map_engine_response(mut response: serde_json::Value) -> Result<Str
             Some("input_invalid" | "invalid_request") => (2, "input", "input_rejected"),
             Some("timeout" | "timed_out") => (1, "inference", "timeout"),
             Some("process_exited") => (1, "inference", "process_exited"),
+            Some("shared_runtime") => (1, "runtime", "shared_runtime"),
             _ => (1, "inference", "inference_rejected"),
         };
         return Err(Failure::new(
@@ -249,20 +247,23 @@ pub(super) fn recognize_with(
     deps: &RecognizeDeps<'_>,
     cancelled: &AtomicBool,
 ) -> Result<String, Failure> {
-    let select = || {
+    let select = || -> Result<_, Failure> {
         cancel::check(cancelled, "engine_selection")?;
+        let lease = (deps.runtime_lease)();
+        cancel::check(cancelled, "engine_selection")?;
+        let lease = lease?;
         let root = (deps.selected)();
         cancel::check(cancelled, "engine_selection")?;
-        root
+        Ok((root?, lease))
     };
     cancel::check(cancelled, "input_read")?;
-    let (root, bytes) = match input {
+    let ((root, _runtime_lease), bytes) = match input {
         Input::Url(url) => {
-            let root = select()?;
+            let runtime = select()?;
             let bytes = (deps.fetch)(url);
             cancel::check(cancelled, "input_download")?;
             (
-                root,
+                runtime,
                 bytes.map_err(|error| {
                     if error.kind == "network" {
                         error.at("input_download", "image_download_failed")
@@ -313,18 +314,31 @@ pub(super) fn recognize_with(
     cancel::check(cancelled, "engine_request")?;
     let response = (deps.request)(&root, payload, Duration::from_secs(600), cancelled);
     cancel::check(cancelled, "engine_request")?;
-    map_engine_response(response.map_err(|error| {
-        Failure::new(1, "runtime", error).at("engine_request", "request_failed")
+    map_engine_response(response.map_err(|error| match error {
+        CliRequestError::TimedOut(message) => {
+            Failure::new(1, "inference", message).at("engine_request", "timeout")
+        }
+        CliRequestError::Runtime(message) => {
+            Failure::new(1, "runtime", message).at("engine_request", "request_failed")
+        }
     })?)
 }
 
 pub(super) fn recognize(input: Input, cancelled: &AtomicBool) -> Result<String, Failure> {
     let deps = RecognizeDeps {
+        runtime_lease: &|| {
+            jchtools_foundation::xberg_settings::runtime_work_lease()
+                .map(Some)
+                .map_err(|error| {
+                    Failure::new(1, "runtime", error)
+                        .at("engine_selection", "runtime_work_lease_failed")
+                })
+        },
         selected: &|| selected_xberg(jchtools_foundation::xberg_settings::effective_directory()),
         fetch: &|url| fetch_image(url, cancelled),
         local: &|input| local_bytes(input, cancelled),
         ensure: &|| background_lease(cancelled),
-        request: &jchtools_xberg::xberg_runtime::request_cli,
+        request: &xberg_runtime::request_cli,
     };
     recognize_with(input, &deps, cancelled)
 }

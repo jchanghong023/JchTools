@@ -20,42 +20,60 @@ pub(super) fn is_extraction_workspace_container(name: &str) -> bool {
         && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// X-08：仅识别现有格式的真实解压工作区，不把同名用户目录当作工具所有物。
-/// 识别不授予删除权限；清理仍须持有本次生成的所有权标记。
-pub fn is_extraction_workspace(path: &Path) -> Result<bool> {
-    use std::io::Read;
-
+fn workspace_owner(path: &Path) -> Result<Option<&str>> {
     if !path
         .parent()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .is_some_and(is_extraction_workspace_container)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(owner) = path.file_name().and_then(|name| name.to_str()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut canonical = [0u8; 36];
     if owner.len() != 36
         || !uuid::Uuid::parse_str(owner)
             .is_ok_and(|value| value.hyphenated().encode_lower(&mut canonical) == owner)
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let directory = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("无法检查解压工作区目录"),
+    let Some(directory) = entry_metadata(path).context("无法检查解压工作区目录")? else {
+        return Ok(None);
     };
-    if is_link(&directory) || !directory.is_dir() {
+    Ok((!is_link(&directory) && directory.is_dir()).then_some(owner))
+}
+
+fn entry_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// C-09：在隔离树内仅检查规范工作区形态和 OWNER 目录项，绝不读取标记正文。
+pub fn has_extraction_workspace_marker(path: &Path) -> Result<bool> {
+    if workspace_owner(path)?.is_none() {
         return Ok(false);
     }
+    Ok(entry_metadata(&path.join("OWNER"))
+        .context("无法检查解压工作区所有权标记")?
+        .is_some())
+}
+
+/// X-08：仅识别现有格式的真实解压工作区，不把同名用户目录当作工具所有物。
+/// 识别不授予删除权限；清理仍须持有本次生成的所有权标记。
+pub fn is_extraction_workspace(path: &Path) -> Result<bool> {
+    use std::io::Read;
+
+    let Some(owner) = workspace_owner(path)? else {
+        return Ok(false);
+    };
     let marker = path.join("OWNER");
-    let metadata = match fs::symlink_metadata(&marker) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("无法检查解压工作区所有权标记"),
+    let Some(metadata) = entry_metadata(&marker).context("无法检查解压工作区所有权标记")? else {
+        return Ok(false);
     };
     anyhow::ensure!(
         !is_link(&metadata) && metadata.is_file(),

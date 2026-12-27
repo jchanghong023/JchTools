@@ -7,22 +7,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jchtools_foundation::logging;
 use sha2::{Digest, Sha256};
 
-const HEADER_LIMIT: usize = 8 * 1024;
+pub(crate) const HEADER_LIMIT: usize = 8 * 1024;
 const HEADER_COUNT: usize = 32;
 const HEADER_TIME: Duration = Duration::from_secs(10);
 const CHUNK: usize = 64 * 1024;
 const COMPONENT: &str = "file_server";
 
+pub(crate) trait RequestStream: Read + Write {
+    fn check_peer(&self) -> io::Result<()>;
+}
+
 pub(crate) fn serve(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl RequestStream,
     lookup: impl FnOnce(&str) -> Option<(String, bool)>,
     cancel: &AtomicBool,
 ) {
-    serve_on(stream, lookup, cancel, crate::files::open);
+    serve_on(stream, lookup, cancel, |path, _| crate::files::open(path));
 }
 
 fn serve_on<F: PublishedFile>(
-    stream: &mut (impl Read + Write),
+    stream: &mut impl RequestStream,
     lookup: impl FnOnce(&str) -> Option<(String, bool)>,
     cancel: &AtomicBool,
     open: impl FnOnce(&str, bool) -> io::Result<F>,
@@ -50,7 +54,7 @@ fn serve_on<F: PublishedFile>(
 }
 
 fn handle_request<F: PublishedFile>(
-    response: &mut Response<'_, impl Read + Write>,
+    response: &mut Response<'_, impl RequestStream>,
     lookup: impl FnOnce(&str) -> Option<(String, bool)>,
     open: impl FnOnce(&str, bool) -> io::Result<F>,
     deadline: Instant,
@@ -206,7 +210,7 @@ impl PublishedFile for File {
 }
 
 fn download(
-    response: &mut Response<'_, impl Write>,
+    response: &mut Response<'_, impl RequestStream>,
     file: &mut impl PublishedFile,
     path: &str,
     head: bool,
@@ -223,11 +227,10 @@ fn download(
         (etag, "file_change_id")
     } else {
         response.stage = "file_hash";
-        match strong_etag(file, length, buffer.get_or_insert_with(|| [0; CHUNK]), response.cancel) {
-            Ok(etag) => (etag, "sha256"),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
-            Err(error) => return response.file_error("file_hash", &error),
-        }
+        let Some(etag) = strong_etag(response, file, length, buffer.get_or_insert_with(|| [0; CHUNK]))? else {
+            return Ok(());
+        };
+        (etag, "sha256")
     };
     tracing::debug!(component = COMPONENT, event = "file_server_version_identified", source, file_length = length, "已取得强文件版本标识");
     respond_download(response, Snapshot { file, length, etag: &etag }, path, head, headers, &mut buffer)
@@ -302,18 +305,27 @@ fn encode_filename(output: &mut String, name: &str) {
 }
 
 fn strong_etag(
+    response: &mut Response<'_, impl RequestStream>,
     file: &mut impl Read,
     mut length: u64,
     buffer: &mut [u8],
-    cancel: &AtomicBool,
-) -> io::Result<String> {
+) -> io::Result<Option<String>> {
     let mut digest = Sha256::new();
     while length != 0 {
-        let bytes = file_chunk(file, buffer, length, cancel)?;
+        check_cancel(response.cancel)?;
+        response.stream.check_peer()?;
+        let bytes = match file_chunk(file, buffer, length, response.cancel) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => {
+                response.file_error("file_hash", &error)?;
+                return Ok(None);
+            }
+        };
         digest.update(bytes);
         length -= bytes.len() as u64;
     }
-    Ok(format!("\"{}\"", hex::encode(digest.finalize())))
+    Ok(Some(format!("\"{}\"", hex::encode(digest.finalize()))))
 }
 
 fn send_file(

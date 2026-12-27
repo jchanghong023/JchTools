@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Cursor;
+use std::{cell::Cell, io::Cursor, rc::Rc};
 use std::sync::{Arc, Mutex};
 
 const PATH: &str = "C:\\private-dir\\记录 final%.bin";
@@ -13,6 +13,7 @@ struct Connection<'a> {
     fail_read: Option<io::ErrorKind>,
     fail_after: Option<usize>,
     on_write: Option<Box<dyn FnOnce() + 'a>>,
+    probe: Option<Box<dyn Fn() -> io::Result<()> + 'a>>,
 }
 
 impl Connection<'_> {
@@ -25,6 +26,7 @@ impl Connection<'_> {
             fail_read: None,
             fail_after: None,
             on_write: None,
+            probe: None,
         }
     }
 
@@ -64,6 +66,12 @@ impl Write for Connection<'_> {
     }
 }
 
+impl RequestStream for Connection<'_> {
+    fn check_peer(&self) -> io::Result<()> {
+        self.probe.as_ref().map_or(Ok(()), |check| check())
+    }
+}
+
 struct Fixture {
     content: Cursor<Vec<u8>>,
     length: Option<u64>,
@@ -72,6 +80,7 @@ struct Fixture {
 
     truncate_on_seek: Option<usize>,
     seek_fails: bool,
+    bytes_read: Option<Rc<Cell<usize>>>,
 }
 
 impl Fixture {
@@ -84,6 +93,7 @@ impl Fixture {
 
             truncate_on_seek: None,
             seek_fails: false,
+            bytes_read: None,
         }
     }
 }
@@ -92,7 +102,11 @@ impl Read for Fixture {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         assert!(!self.metadata_only, "更新时间查询不应读取正文");
 
-        self.content.read(buffer)
+        let count = self.content.read(buffer)?;
+        if let Some(total) = &self.bytes_read {
+            total.set(total.get() + count);
+        }
+        Ok(count)
     }
 }
 
@@ -435,6 +449,11 @@ fn copied_links_follow_manual_replacement_without_resuming_old_bytes() -> io::Re
     };
     status(&get(&updated, ""), 404);
     std::fs::write(&path, b"before")?;
+    {
+        let _writer = File::options().write(true).open(&path)?;
+        status(&get(&download, ""), 503);
+        status(&get(&updated, ""), 503);
+    }
     let first = get(&download, "");
     let etag = header(&first, "ETag: ");
     let resume = format!("Range: bytes=3-\r\nIf-Range: {etag}\r\n");
@@ -521,6 +540,29 @@ fn diagnoses_outcomes_and_exact_partial_bytes_without_protocol_secrets() {
     for secret in ["UNIQUE_QUERY", "UNIQUE_AUTH", "UNIQUE_CONTENT", "UNIQUE_INCOMING_PAYLOAD", "UNIQUE_ERROR_TEXT"] {
         assert!(!text.contains(secret));
     }
+}
+
+#[test]
+fn disconnected_client_does_not_hash_the_rest_or_send_a_response() {
+    let bytes = vec![9; CHUNK * 3];
+    let bytes_read = Rc::new(Cell::new(0));
+    let mut interrupted = Connection::new(GET);
+    interrupted.probe = Some(Box::new(|| {
+        if bytes_read.get() >= CHUNK {
+            Err(io::ErrorKind::ConnectionReset.into())
+        } else {
+            Ok(())
+        }
+    }));
+    serve_on(&mut interrupted, lookup, &AtomicBool::new(false), |_, _| {
+        Ok(Fixture { bytes_read: Some(Rc::clone(&bytes_read)), ..Fixture::new(&bytes) })
+    });
+    assert_eq!(bytes_read.get(), CHUNK);
+    assert!(interrupted.output.is_empty());
+
+    let independent_client = call(GET, |_, _| Ok(Fixture::new(b"still available")));
+    status(&independent_client, 200);
+    assert_eq!(independent_client.response().1, b"still available");
 }
 
 #[test]

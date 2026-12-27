@@ -47,6 +47,38 @@ fn csv_is_visible_immediately_and_evicts_only_samples_older_than_twenty_minutes(
 }
 
 #[test]
+fn restart_keeps_recent_rows_and_drops_expired_rows_on_the_first_sample() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pressure.csv");
+    let mut window = Window::new();
+    window.record(Duration::ZERO, &sample(0), &path).unwrap();
+    window.record(Duration::from_secs(2), &sample(2), &path).unwrap();
+    let mut restarted = Window::new();
+    restarted.record(Duration::ZERO, &sample(1202), &path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert!(!text.contains(&sample(0).at.to_rfc3339_opts(SecondsFormat::Millis, true)));
+    assert!(text.contains(&sample(2).at.to_rfc3339_opts(SecondsFormat::Millis, true)));
+    assert!(text.contains(&sample(1202).at.to_rfc3339_opts(SecondsFormat::Millis, true)));
+}
+
+#[test]
+fn failing_staged_write_does_not_publish_partial_csv() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pressure.csv");
+    let mut window = Window::new();
+    window.record(Duration::ZERO, &sample(0), &path).unwrap();
+    let initial = std::fs::read(&path).unwrap();
+    let result = write_csv(&path, |writer| {
+        writer.write_all(b"partial")?;
+        Err(io::Error::from(io::ErrorKind::StorageFull))
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn csv_empty_disks_and_non_finite_metrics_use_na() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("pressure.csv");

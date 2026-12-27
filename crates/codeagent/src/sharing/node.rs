@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{gateway, ledger::Ledger, token};
 use super::{Advert, Catalog, Config, Endpoint, Event, Fault, Job, Report, Sample, Totals};
-use crate::service_exit::{Intake, Task, Work};
+use crate::service_exit::{Intake, RefreshRound, Task, Work};
 
 mod validation;
 use validation::{Proof, Ticket, Validation};
@@ -237,13 +237,15 @@ impl Node {
         let id = state.validation.next(now)?.to_owned();
         let work = self.intake.start(Task::Node)?;
         let ticket = state.validation.begin(id)?;
+        let recovery = (!ticket.auth_recheck
+            && state.probe_refresh_after.is_none_or(|due| now >= due))
+        .then(|| Arc::clone(&state.recovery));
         state.automatic = true;
         Some((
             Automatic {
                 node: Arc::clone(self),
                 ticket,
-                recovery: state.probe_refresh_after.is_none_or(|due| now >= due)
-                    .then(|| Arc::clone(&state.recovery)),
+                recovery,
                 _work: work,
             },
             token,
@@ -469,7 +471,8 @@ impl Node {
             .get("model")
             .and_then(Value::as_str)
             .ok_or(Fault::Invalid)?;
-        let (mut permit, token) = self.acquire(generation, job.day, job, model, services)?;
+        let attempt_started = Instant::now();
+        let (mut permit, token) = self.acquire(generation, today, job, model, services)?;
         let epoch = permit.epoch;
         let stop = || cancel() || !self.enabled(epoch);
         if let Some(fault) = interrupted(&stop, deadline) {
@@ -482,14 +485,14 @@ impl Node {
             deadline,
             &mut |event| match event {
                 Event::Started => {
-                    if !emit(Event::Started) {
+                    if !emit(Event::StartedOn(today)) {
                         return false;
                     }
-                    self.settle(job.attempt, job.day, None);
+                    self.settle(job.attempt, today, None);
                     true
                 }
                 Event::Usage(usage) => {
-                    self.settle(job.attempt, job.day, Some(usage));
+                    self.settle(job.attempt, today, Some(usage));
                     emit(Event::Usage(usage))
                 }
                 event => emit(event),
@@ -500,7 +503,7 @@ impl Node {
         if let Some(reason @ (Fault::Forbidden | Fault::UnknownModel)) = fault {
             lock(&self.state)
                 .validation
-                .revoke(model, &permit.proof, reason);
+                .revoke(model, permit.identity, &permit.proof, reason);
         }
 
         if fault == Some(Fault::Auth) && !job.retry {
@@ -510,7 +513,9 @@ impl Node {
             if let Some(reason) = interrupted(&stop, deadline) {
                 fault = Some(reason);
             } else {
-                let waiter = permit.recovery.join(self, epoch, permit.identity, services);
+                let waiter = permit
+                    .recovery
+                    .join(self, epoch, permit.identity, attempt_started, services);
                 let result = match waiter.and_then(|waiter| waiter.wait(&stop, deadline)) {
                     Ok(identity) => interrupted(&stop, deadline)
                         .unwrap_or_else(|| permit.handoff(job.request, model, deadline, identity)),
@@ -567,6 +572,7 @@ impl Automatic {
     fn run(&self, token: &str, today: i32, services: &impl Services) {
         let attempt = Uuid::new_v4();
         let _span = tracing::info_span!("codeagent_automatic_probe", %attempt).entered();
+        let attempt_started = Instant::now();
         let result = services.probe(
             &self.ticket.model,
             token,
@@ -582,13 +588,13 @@ impl Automatic {
             &|| !lock(&self.node.state).validation.checking(&self.ticket),
         );
         if result == Err(Fault::Auth) {
-            self.recover_auth(services);
+            self.recover_auth(attempt_started, services);
         } else {
             Node::apply_probe(&mut lock(&self.node.state), &self.ticket, result, services);
         }
     }
 
-    fn recover_auth(&self, services: &impl Services) {
+    fn recover_auth(&self, attempt_started: Instant, services: &impl Services) {
         let (recovery, epoch, identity) = {
             let mut state = lock(&self.node.state);
             if !state.validation.checking(&self.ticket) {
@@ -596,7 +602,7 @@ impl Automatic {
             }
             let Some(recovery) = &self.recovery else {
                 let due = Instant::now() + PROBE_AUTH_COOLDOWN;
-                state.validation.retry_auth(&self.ticket, Fault::Auth, due);
+                state.validation.retry_auth(&self.ticket, Fault::Auth, due, false);
                 tracing::warn!(event = "codeagent_validation_auth_cooldown", model = %self.ticket.model,
                     "自动验证认证仍被拒绝，冷却后复验");
                 return;
@@ -609,7 +615,7 @@ impl Automatic {
                 || (state.validation.identity == identity && !state.validation.checking(&self.ticket))
         };
         let restored = recovery
-            .join(&self.node, epoch, identity, services)
+            .join(&self.node, epoch, identity, attempt_started, services)
             .and_then(|waiter| waiter.wait(&cancel, Instant::now() + REFRESH_LIMIT));
         let mut state = lock(&self.node.state);
         if state.epoch != epoch {
@@ -618,18 +624,21 @@ impl Automatic {
         let now = Instant::now();
         let due = now + PROBE_AUTH_COOLDOWN;
         state.probe_refresh_after = Some(due);
-        // 新凭据会重置全部模型；仅原票仍有效时才需显式安排复验。
+        let recovered = restored.is_ok();
+        let credential_changed = state.validation.identity != identity;
         if state.validation.checking(&self.ticket) {
-            let (fault, at) = if restored.is_ok() {
+            let (fault, at) = if recovered {
                 (Fault::Auth, now)
             } else {
                 (Fault::RefreshFailed, due)
             };
-            state.validation.retry_auth(&self.ticket, fault, at);
+            state.validation.retry_auth(&self.ticket, fault, at, recovered);
+        } else if credential_changed && restored == Ok(state.validation.identity) {
+            // 新凭据重排目录；只给引发刷新、仍属同代目录的模型保留复验标记。
+            state.validation.mark_auth_recheck(&self.ticket);
         }
         tracing::info!(event = "codeagent_validation_auth_recovery", model = %self.ticket.model,
-            result = ?restored, credential_changed = state.validation.identity != identity,
-            "自动验证凭据恢复结束");
+            result = ?restored, credential_changed, "自动验证凭据恢复结束");
     }
 }
 
@@ -747,48 +756,51 @@ impl Recovery {
         node: &Arc<Node>,
         epoch: u64,
         identity: u64,
+        attempt_started: Instant,
         services: &impl Services,
     ) -> Result<Waiter, Fault> {
-        let leader = {
+        let overlapping = {
             // 与新尝试读取凭据、绑定恢复代次共用一次短暂的状态锁。
             let mut state = lock(&node.state);
             let mut phase = lock(&self.phase);
             match &mut *phase {
                 Phase::Idle => {
-                    // 迟到的旧账号 401 不得启动新账号的刷新。
-                    if state.epoch != epoch
-                        || state.credential(services).is_err()
-                        || state.validation.identity != identity
+                    if state.epoch != epoch {
+                        return Err(Fault::RefreshFailed);
+                    }
+                    let overlapping = node.intake.overlapping_refresh(attempt_started);
+                    // 旧凭据只允许复用已发起的刷新，不能为新账号启动命令。
+                    if (state.credential(services).is_err()
+                        || state.validation.identity != identity)
+                        && overlapping.is_none()
                     {
                         return Err(Fault::RefreshFailed);
                     }
                     *phase = Phase::Running { waiters: 1 };
-                    true
+                    overlapping
                 }
                 Phase::Running { waiters } => {
                     *waiters += 1;
-                    false
+                    return Ok(Waiter(Arc::clone(self)));
                 }
-                Phase::Complete(_) => false,
+                Phase::Complete(_) => return Ok(Waiter(Arc::clone(self))),
             }
         };
 
-        if leader {
-            let completion = Completion {
-                node: Arc::clone(node),
-                recovery: Arc::clone(self),
-                identity: None,
-                _work: node.intake.continuation(Task::Node),
-            };
-            let services = services.clone();
-            let deadline = Instant::now() + REFRESH_LIMIT;
-            if thread::Builder::new()
-                .name("codeagent-refresh".to_owned())
-                .spawn(move || completion.run(epoch, deadline, &services))
-                .is_err()
-            {
-                tracing::warn!("CodeAgent 无法启动共享凭据恢复等待线程");
-            }
+        let completion = Completion {
+            node: Arc::clone(node),
+            recovery: Arc::clone(self),
+            identity: None,
+            _work: node.intake.continuation(Task::Node),
+        };
+        let services = services.clone();
+        let deadline = Instant::now() + REFRESH_LIMIT;
+        if thread::Builder::new()
+            .name("codeagent-refresh".to_owned())
+            .spawn(move || completion.run(epoch, deadline, attempt_started, overlapping, &services))
+            .is_err()
+        {
+            tracing::warn!("CodeAgent 无法启动共享凭据恢复等待线程");
         }
         Ok(Waiter(Arc::clone(self)))
     }
@@ -802,13 +814,25 @@ struct Completion {
 }
 
 impl Completion {
-    fn run(mut self, epoch: u64, deadline: Instant, services: &impl Services) {
+    fn run(
+        mut self,
+        epoch: u64,
+        deadline: Instant,
+        attempt_started: Instant,
+        overlapping: Option<Arc<RefreshRound>>,
+        services: &impl Services,
+    ) {
         let stop = || {
             Instant::now() >= deadline
                 || !self.node.enabled(epoch)
                 || matches!(*lock(&self.recovery.phase), Phase::Running { waiters: 0 })
         };
-        if !stop() && services.refresh(&self.node.intake, &stop) && !stop() {
+        let refreshed = !stop()
+            && match overlapping {
+                Some(round) => wait_refresh(&self.node.intake, &round, &stop),
+                None => services.refresh(&self.node.intake, attempt_started, &stop),
+            };
+        if refreshed && !stop() {
             let mut state = lock(&self.node.state);
             if state.epoch == epoch && state.credential(services).is_ok() {
                 self.identity = Some(state.validation.identity);
@@ -893,7 +917,7 @@ fn date_code(date: NaiveDate) -> i32 {
 trait Services: Clone + Send + 'static {
     fn now(&self) -> NaiveDateTime;
     fn token(&self) -> Result<String, String>;
-    fn refresh(&self, intake: &Intake, cancel: &dyn Fn() -> bool) -> bool;
+    fn refresh(&self, intake: &Intake, attempt_started: Instant, cancel: &dyn Fn() -> bool) -> bool;
     fn probe(
         &self,
         model: &str,
@@ -924,15 +948,8 @@ impl Services for System {
         token()
     }
 
-    fn refresh(&self, intake: &Intake, cancel: &dyn Fn() -> bool) -> bool {
-        let request = intake.refresh();
-        while !cancel() && !intake.stopping() {
-            if let Some(success) = request.get() {
-                return *success;
-            }
-            thread::sleep(CANCEL_POLL);
-        }
-        false
+    fn refresh(&self, intake: &Intake, attempt_started: Instant, cancel: &dyn Fn() -> bool) -> bool {
+        wait_refresh(intake, &intake.refresh_after(attempt_started), cancel)
     }
 
     fn probe(
@@ -956,6 +973,16 @@ impl Services for System {
     ) -> (Sample, Option<Fault>) {
         gateway::call(body, token, deadline, emit, cancel)
     }
+}
+
+fn wait_refresh(intake: &Intake, round: &RefreshRound, cancel: &dyn Fn() -> bool) -> bool {
+    while !cancel() && !intake.stopping() {
+        if let Some(success) = round.get() {
+            return *success;
+        }
+        thread::sleep(CANCEL_POLL);
+    }
+    false
 }
 
 #[cfg(test)]

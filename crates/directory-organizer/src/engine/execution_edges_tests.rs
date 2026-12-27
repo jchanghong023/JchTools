@@ -1,11 +1,11 @@
-use super::{execute_plan, execute_planned_moves, execute_sequential, recompute_plan, test_support::Fixture};
+use super::{execute_plan, execute_planned_moves, recompute_plan, test_support::Fixture};
 use jchtools_file_core::{
     config::{Config, DeleteMode},
     fsutil,
     model::{Action, ActionKind},
     task::Job,
 };
-use std::{collections::HashSet, fs, sync::atomic::Ordering};
+use std::{fs, sync::atomic::Ordering};
 
 fn add(job: &Job, kind: ActionKind, source: &str, target: Option<&str>, mode: DeleteMode) -> Action {
     let mut action = Action {
@@ -29,7 +29,7 @@ fn serial_action_settlement_distinguishes_keep_skip_delete_move_and_failure() {
     fixture.write_now("move.txt", b"move");
     fs::create_dir(fixture.root.join("empty")).unwrap();
     let mut job = fixture.job(Config::default());
-    let mut identities = HashSet::new();
+    let mut actions = Vec::new();
     for (kind, source, target, mode, state) in [
         (ActionKind::Delete, "retained.txt", None, DeleteMode::Keep, "skipped"),
         (ActionKind::Delete, "delete.txt", None, DeleteMode::Permanent, "done"),
@@ -39,13 +39,16 @@ fn serial_action_settlement_distinguishes_keep_skip_delete_move_and_failure() {
         (ActionKind::Move, "retained.txt", None, DeleteMode::Keep, "failed"),
     ] {
         let action = add(&job, kind, source, target, mode);
-        execute_sequential(&mut job, &action, &mut identities).unwrap();
-        assert_eq!(job.db.action(action.id).unwrap().state, state, "{source}");
+        actions.push((action, state));
+    }
+    execute_plan(&mut job, None, &mut "start").unwrap();
+    for (action, state) in actions {
+        assert_eq!(job.db.action(action.id).unwrap().state, state, "{}", action.source);
     }
     assert_eq!(job.summary.skipped, 2);
     assert_eq!(job.summary.errors, 1);
     assert_eq!(job.summary.permanent_bytes, 6);
-    assert_eq!(job.context.control.completed.load(Ordering::Relaxed), 6);
+    assert_eq!(job.context.control.completed.load(Ordering::Relaxed), 4);
     assert_eq!(fs::read(fixture.root.join("retained.txt")).unwrap(), b"keep");
     assert_eq!(fs::read(fixture.root.join("文档/move.txt")).unwrap(), b"move");
     assert_eq!(fs::read(fixture.root.join("occupied/new.txt")).unwrap(), b"new since planning");
@@ -101,6 +104,7 @@ fn legacy_task_recompute_keeps_git_tree_when_cancelled_move_blocks_collection() 
     let fixture = Fixture::new();
     let job = fixture.job(Config::default());
     job.db.set("status", &"ready").unwrap();
+    job.db.set("config", &Config::default()).unwrap();
     job.db.set("summary", &jchtools_file_core::model::Summary {
         planned_move: 4,
         planned_git: 1,
@@ -122,12 +126,16 @@ fn legacy_task_recompute_keeps_git_tree_when_cancelled_move_blocks_collection() 
         assert!(!db.action(action.id).unwrap().selected, "{}", action.source);
     }
     assert!(db.action(unrelated.id).unwrap().selected);
-    let summary = db.summary().unwrap().description();
-    assert!(summary.contains("原计划：删除 0 项 · 移动 4 项"), "{summary}");
-    assert!(summary.contains("当前勾选：删除 0 项 · 移动 1 项"), "{summary}");
+    let summary = db.summary().unwrap();
+    assert_eq!(summary.planned_delete, 0);
+    assert_eq!(summary.planned_move, 4);
+    let selected = summary.selected_file_actions.unwrap();
+    assert_eq!(selected.delete, 0);
+    assert_eq!(selected.move_count, 1);
 
     db.set_selected(unrelated.id, false).unwrap();
     assert_eq!(recompute_plan(&task_dir).unwrap(), 0);
-    let summary = db.summary().unwrap().description();
-    assert!(summary.contains("当前勾选：删除 0 项 · 移动 0 项"), "{summary}");
+    let selected = db.summary().unwrap().selected_file_actions.unwrap();
+    assert_eq!(selected.delete, 0);
+    assert_eq!(selected.move_count, 0);
 }

@@ -344,9 +344,14 @@ export component SettingsPage inherits ScrollView {
                             min-width: 0px; preferred-width: 0px; horizontal-stretch: 1;
                         }
                     }
-                    Muted { text: "当前共享目录：" + (root.convert-runtime-dir == "" ? "未找到，请使用安装包修复或重装" : root.convert-runtime-dir); wrap: char-wrap; }
-                    if root.settings-load-failed || (root.settings-loaded && (root.convert-runtime-dir == "" || root.settings-document-status != "已安装" || root.settings-snapshot-status != "已安装")): Muted {
-                        text: "组件缺失或不兼容时，请使用安装包修复或重装。";
+                    Muted {
+                        text: "当前共享目录：" + (root.convert-runtime-dir != "" ? root.convert-runtime-dir
+                            : root.settings-load-failed ? "无法读取设置，请重试检查"
+                            : root.settings-loaded ? "未找到，请使用安装包修复或重装" : "正在读取…");
+                        wrap: char-wrap;
+                    }
+                    if root.settings-document-status == "组件缺失" || root.settings-snapshot-status == "组件缺失": Muted {
+                        text: "组件缺失，请使用安装包修复或重装。";
                         tone: Tone.warning;
                     }
                 }

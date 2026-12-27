@@ -820,6 +820,7 @@ fn test_spec<'a>(
         capture_limit: 1024,
         reject_truncation: false,
         drain_grace: TEST_DRAIN_GRACE,
+        report: None,
     }
 }
 

@@ -1,14 +1,14 @@
-use super::observe::{observe_archive, stops_extraction, StopExtraction};
+use super::observe::{observe_archive, stops_extraction, SourceCleanupFailure};
 use super::placement::quarantine;
 use super::seven_zip::SevenZip;
-use super::space::volume_scope_allowed;
+use super::space::{check_reserve, record_archive_skip, volume_scope_allowed};
 use super::volumes::{volume_set, x10_volume_precheck};
 use anyhow::{ensure, Result};
 use jchtools_file_core::{config::DeleteMode, fsutil, task::Job};
 use rusqlite::OptionalExtension;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::atomic::Ordering,
 };
 
@@ -30,7 +30,9 @@ pub(super) fn delete_successful_source(
     );
     for (index, volume) in volumes.iter().enumerate() {
         // 取消在文件操作的安全边界生效：取消后不再启动任何删除。
-        job.context.control.checkpoint()?;
+        if let Err(error) = job.context.control.checkpoint() {
+            return Err(record_cancelled_cleanup(job, archive_rel, volumes, index, None, error));
+        }
         let expected = fsutil::snapshot(volume).ok();
         let reason = if index == 0 {
             "已完全解压落盘：按 X-05 永久删除原包"
@@ -45,26 +47,20 @@ pub(super) fn delete_successful_source(
             reason,
             true,
         ) {
-            let unattempted = volumes.len() - index - 1;
-            tracing::error!(event = "archive_source_delete_failed", path = %volume.display(), unattempted, state = "unknown", error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "源卷删除或记录失败，停止处理后续卷");
-            let volume_rel = fsutil::relative_string(&job.root, volume)
-                .unwrap_or_else(|_| volume.display().to_string());
-            let stop = StopExtraction(format!(
-                "解压已完全落盘，但源包清理失败：永久删除原包/分卷时出错（{archive_rel} → {volume_rel}）；\
-                 当前卷可能已删除，后续 {unattempted} 个卷尚未尝试删除；已删除的卷不回滚；不隔离本包，也不继续处理后续包：{error:#}"
+            // 删除后的记录也可能失败；复核当前卷自身的状态，不读取卷数据。
+            let state = match fs::symlink_metadata(volume) {
+                Ok(_) => "原位保留",
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => "已删除",
+                Err(_) => "无法确认是否仍在",
+            };
+            if job.context.control.is_cancelled() {
+                return Err(record_cancelled_cleanup(job, archive_rel, volumes, index, Some(state), error));
+            }
+            let locations = cleanup_locations(volumes, index, Some(state));
+            let stop = SourceCleanupFailure(format!(
+                "解压已完全落盘，但源包清理失败：{error:#}；不隔离、不回滚、不继续处理后续包。\n{locations}"
             ));
-            // 文件删除后的结果日志或数据库更新同样可能失败；不能据 Err 声称当前卷仍在。
-            // 尽力补写日志，但始终保留清理失败的任务级中止，不再隔离已部分删除的包组。
-            let _ = job.log(
-                "删除",
-                &volume_rel,
-                "",
-                "失败",
-                &format!(
-                    "源包清理未完成：解压结果已完全落盘，当前卷可能已删除；后续 {unattempted} 个卷未尝试删除（不隔离、不回滚）"
-                ),
-                expected.as_ref().map_or(0, |snapshot| snapshot.size),
-            );
+            tracing::error!(event = "archive_source_delete_failed", path = %volume.display(), state, error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "源卷删除或记录失败，停止处理后续卷");
             return Err(stop.into());
         }
         tracing::debug!(event = "archive_source_delete_completed", path = %volume.display(), "已删除并记录源卷");
@@ -72,60 +68,30 @@ pub(super) fn delete_successful_source(
     Ok(())
 }
 
-/// 新解压成员归本工具管理：7-Zip 会还原压缩包内的隐藏/系统属性，若不剥离，
-/// 成员会变成扫描不可见的"影子文件"（去重/归类/清理都看不到它）。按用户当前的
-/// 隐藏/系统过滤设置剥离相应属性，内容与名称不变。
-/// 返回 false 表示剥离未生效，调用方必须按影子内容口径保留原包——剥离失败并不
-/// 「不影响解压结果」：complete 若仍为真，原包会被删除，用户视角即内容丢失。
-/// 路径必须显式补 \\?\ verbatim 前缀：裸 Win32 调用不走 std 的自动转换，
-/// Windows 10 / 旧版 Windows 11（LongPathsEnabled 默认 0，清单需注册表配合）上
-/// >260 字符路径会直接失败；UNC 目标须用 \\?\UNC\ 形式。
-#[cfg(windows)]
-pub(super) fn normalize_new_member_attributes(
-    path: &Path,
-    config: &jchtools_file_core::config::Config,
-) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    let original = meta.file_attributes();
-    let mut attrs = original;
-    if !config.include_hidden {
-        attrs &= !2;
-    }
-    if !config.include_system {
-        attrs &= !4;
-    }
-    if attrs == original {
-        return true;
-    }
-    let text: Vec<u16> = path.as_os_str().encode_wide().collect();
-    // \\?\ 与 \\?\UNC\ 前缀内的路径不做规范化，按原始组件逐字拼接。
-    let (prefix, skip): (&[u16], usize) =
-        if text.len() >= 4 && text[..4] == [0x5C, 0x5C, 0x3F, 0x5C] {
-            (&[], 0) // 已是 verbatim：std 内部构造的 PathBuf 可能带 \\?\ 前缀，按原样使用
-        } else if text.len() >= 2 && text[..2] == [0x5C, 0x5C] {
-            (&[0x5C, 0x5C, 0x3F, 0x5C, 0x55, 0x4E, 0x43, 0x5C], 2) // \\server\... → \\?\UNC\server\...
+fn cleanup_locations(volumes: &[PathBuf], index: usize, current: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let mut locations = String::new();
+    for (i, volume) in volumes.iter().enumerate() {
+        let state = if i < index {
+            "已删除"
+        } else if i == index {
+            current.unwrap_or("未尝试删除（保留原位）")
         } else {
-            (&[0x5C, 0x5C, 0x3F, 0x5C], 0)
+            "未尝试删除（保留原位）"
         };
-    let mut wide: Vec<u16> = Vec::with_capacity(prefix.len() + text.len() + 1);
-    wide.extend_from_slice(prefix);
-    wide.extend_from_slice(&text[skip..]);
-    wide.push(0);
-    // SAFETY: wide 是以 NUL 结尾的 UTF-16 路径（含 verbatim 前缀）；调用只读取该缓冲区。
-    let result = unsafe { SetFileAttributesW(wide.as_ptr(), attrs) };
-    result != 0
+        let _ = writeln!(locations, "{state}：{}", volume.display());
+    }
+    locations
 }
-#[cfg(not(windows))]
-pub(super) fn normalize_new_member_attributes(
-    _path: &Path,
-    _config: &jchtools_file_core::config::Config,
-) -> bool {
-    true
+
+fn record_cancelled_cleanup(
+    job: &mut Job, archive: &str, volumes: &[PathBuf], index: usize,
+    current: Option<&str>, error: anyhow::Error,
+) -> anyhow::Error {
+    let locations = cleanup_locations(volumes, index, current);
+    let detail = format!("用户取消源包清理；解压结果已经落盘，不隔离、不回滚。\n{locations}");
+    let _ = job.log("删除", archive, "", "清理已取消", &detail, 0);
+    error.context(detail)
 }
 
 /// 归档行状态落库（pending→running→done/failed）：五处 UPDATE 收进同一 helper，
@@ -177,22 +143,7 @@ fn settle_archive_result(
             )?;
             // X-06：隔离自身失败（容器被占用、无法分配目标名或某卷移动失败）时，
             // 该失败包原地保留并记录隔离失败原因与未移动源项位置，其余包可继续。
-            if let Err(error) = quarantine(
-                job,
-                relative,
-                "未能完全解开：有成员被跳过、被排除规则命中或位于 Git 目录树内",
-            ) {
-                job.summary.errors += 1;
-                job.log(
-                    "解压",
-                    relative,
-                    "",
-                    "隔离失败",
-                    &format!("隔离未完成；源项实际位置见卷集明细：{error:#}"),
-                    0,
-                )?;
-                job.context.control.check_cancelled()?;
-            }
+            settle_isolation(job, relative, "未能完全解开：有成员被跳过或无法在处理范围内完整落盘")?;
         }
         Err(error) => {
             // 归档行先标 failed，避免永久停在 running。
@@ -200,7 +151,7 @@ fn settle_archive_result(
             // 用户主动取消：上抛取消错误，不隔离、不累加失败计数、不写失败日志
             // （与 apply_with 的取消口径一致）。单出口，避免双写 failed/误计失败。
             if job.context.control.is_cancelled() {
-                job.context.control.check_cancelled()?;
+                return Err(error);
             }
             // X-06/X-08：空间不足、发布中断与删源失败不是包损坏；源项原位保留，
             // 不隔离本包、不继续处理后续包。
@@ -212,6 +163,12 @@ fn settle_archive_result(
                     quarantined = false,
                     "保留源包并停止整次解压"
                 );
+                let (phase, result) = if error.is::<SourceCleanupFailure>() {
+                    ("删除", "失败")
+                } else {
+                    ("解压", "中止")
+                };
+                let _ = job.log(phase, relative, "", result, &format!("{error:#}"), 0);
                 return Err(error);
             }
             job.summary.archives_failed += 1;
@@ -219,33 +176,31 @@ fn settle_archive_result(
             job.log("解压", relative, "", "失败", &format!("{error:#}"), 0)?;
             // X-06：解压出错（损坏/加密/不支持/触上限）的原包移入「解压失败」。
             // 隔离自身失败时记录隔离失败原因与原包位置，不中止其余包的处理。
-            if let Err(quarantine_error) =
-                quarantine(job, relative, &format!("解压失败：{error:#}"))
-            {
-                let io = quarantine_error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<std::io::Error>());
-                tracing::error!(event = "archive_item_disposition", decision = "continue_batch", quarantined = false, error_kind = ?io.map(std::io::Error::kind), error_code = io.and_then(std::io::Error::raw_os_error), "未完成源包隔离");
-                job.log(
-                    "解压",
-                    relative,
-                    "",
-                    "隔离失败",
-                    &format!("隔离未完成；源项实际位置见卷集明细：{quarantine_error:#}"),
-                    0,
-                )?;
-            } else {
-                tracing::info!(
-                    event = "archive_item_disposition",
-                    decision = "continue_batch",
-                    quarantined = true,
-                    "失败源包已隔离"
-                );
-            }
-            job.context.control.check_cancelled()?;
+            settle_isolation(job, relative, &format!("解压失败：{error:#}"))?;
         }
     }
     Ok(())
+}
+
+fn settle_isolation(job: &mut Job, relative: &str, reason: &str) -> Result<()> {
+    if let Err(error) = quarantine(job, relative, reason) {
+        job.summary.errors += 1;
+        let disk_stopped = stops_extraction(&error);
+        tracing::error!(
+            event = "archive_item_disposition",
+            decision = if disk_stopped { "disk_full_stop_batch" } else { "continue_batch" },
+            quarantined = false,
+            "未完成源包隔离"
+        );
+        let detail = format!("隔离未完成；已经移动和原位保留的源项见卷集明细：{error:#}");
+        job.log("解压", relative, "", "隔离失败", &detail, 0)?;
+        if disk_stopped {
+            return Err(error.context("隔离时磁盘已满；保留未移动源项并停止整次解压"));
+        }
+    } else {
+        tracing::info!(event = "archive_item_disposition", decision = "continue_batch", quarantined = true, "失败源包已隔离");
+    }
+    job.context.control.check_cancelled()
 }
 
 #[cfg_attr(
@@ -284,14 +239,25 @@ pub fn extract_queued(job: &mut Job, resolve_engine: impl Fn() -> Result<SevenZi
             // P-08：不复核扫描后的外部变化；仍保留操作固有的路径/链接安全边界。
             let path = fsutil::safe_join(&job.root, &relative)?;
             set_archive_state(job, id, "running")?;
+            *boundary_stage = "target_reserve";
+            if let Err(error) = check_reserve(job, None) {
+                return settle_archive_result(job, id, &relative, Err(error));
+            }
             *boundary_stage = "volume_precheck";
             let named = volume_set(&path)?;
             if !volume_scope_allowed(job, &relative, &named.paths)? {
                 set_archive_state(job, id, "done")?;
-                job.context
-                    .control
-                    .completed
-                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if let Some((volume, error)) = named.paths.iter().find_map(|volume| {
+                fs::File::open(volume).err().map(|error| (volume, error))
+            }) {
+                let volume = fsutil::relative_string(&job.root, volume)?;
+                record_archive_skip(
+                    job, &relative, &volume,
+                    &format!("无法读取压缩包或分卷：{error}；整组原位保留"),
+                )?;
+                set_archive_state(job, id, "done")?;
                 continue;
             }
             let result = if depth >= job.config.max_depth {
@@ -314,7 +280,7 @@ pub fn extract_queued(job: &mut Job, resolve_engine: impl Fn() -> Result<SevenZi
                     anyhow::bail!("共享 7-Zip 引擎未就绪（E-05：无引擎时解压必须明确报错并停止）");
                 };
                 *boundary_stage = "extract_one";
-                active.extract_one(job, &relative, depth)
+                active.extract_prechecked(job, &relative, depth, &path, named)
             };
             match &result {
                 Ok(complete) => tracing::debug!(

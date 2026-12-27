@@ -94,10 +94,7 @@ mod visual_transfer;
 mod welink_forwarding;
 mod wiring;
 use center_win::{center_window, pointer_position, system_dark};
-use codeagent::{
-    apply_codeagent_messages, request_codeagent, wire_codeagent, CodeAgentCommand,
-    CodeAgentObserver,
-};
+use codeagent::{apply_codeagent_messages, wire_codeagent, CodeAgentObserver};
 use convert::{launch_markdown_conversion, start_markdown_readiness, wire_markdown_converter};
 use fail_list::{request_fail_page, reset_fail_list, FailChannelMsg, FAIL_REFRESH_MIN};
 use md_git::{confirm_md_override, wire_md_git};
@@ -125,7 +122,7 @@ use ui_state::{
 use wiring::{wire_sync, wire_task_lifecycle};
 
 #[cfg(windows)]
-use self::app_exit::stopping as exit_stopping;
+use self::app_exit::foreground_stopping as exit_stopping;
 #[cfg(windows)]
 use jchtools_foundation::app_exit::paused as exit_paused;
 
@@ -152,13 +149,21 @@ enum SnapCommand {
     #[cfg(windows)]
     Observe(Result<(), String>),
     Request(serde_json::Value),
+    ReadBackCopySettings,
 }
 
 enum SnapMessage {
     Readiness(u64, Result<(), String>),
     Progress(u64, String),
     Initialized(u64, Result<(), String>),
-    Service(Result<serde_json::Value, String>, bool),
+    Service(Result<serde_json::Value, String>, SnapRequestKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapRequestKind {
+    Background,
+    Requested,
+    CopySave,
 }
 
 /// 当前运行中的任务种类：实时指标与进度口径随工具区分（U-03/U-12）。
@@ -170,21 +175,6 @@ enum RuntimeMode {
     Md,
     Git,
     MarkdownConverter,
-}
-
-/// 等待覆盖确认后执行的 MD 操作（M-07/M-11）：确认（confirm-kind=4）后由界面重新发起。
-#[derive(Clone)]
-enum MdPending {
-    Merge {
-        root: PathBuf,
-        recursive: bool,
-        output: PathBuf,
-    },
-    Split {
-        input: PathBuf,
-        limit: u64,
-        out_dir: PathBuf,
-    },
 }
 
 /// 规则的界面层级：basic 常显，advanced 只在「显示高级选项」打开时出现。
@@ -203,6 +193,9 @@ fn default_tools() -> Vec<String> {
 
 #[derive(Default)]
 struct ConvertCounts {
+    scanning: Option<(bool, usize)>,
+    fast: usize,
+    file_deadline: Option<Instant>,
     total: Option<usize>,
     completed: usize,
     success: usize,
@@ -283,10 +276,15 @@ struct State {
     show_advanced: bool,
     /// 当前工具：切工具时同步重置规则分区（P-02 两工具各自只显示相关分区，R-01）。
     tool: Tool,
+    tool_history: HashMap<&'static str, wiring::ToolHistory>,
+    file_tool_drafts: [Option<wiring::FileToolDraft>; 2],
+    organizer_draft_revision: u64,
+    organizer_analysis_revision: u64,
+    organizer_task_revision: u64,
     /// 当前任务的运行口径（U-03/U-12）：MD/Git 不写整理流程的计数器与文案。
     runtime: RuntimeMode,
     /// MD 整理：等待覆盖确认的挂起操作（M-07/M-11）。
-    md_pending: Option<MdPending>,
+    md_pending: Option<md_git::MdConfirmation>,
     /// Git 工具：运行中任务的共享进度（G-13），由事件泵轮询上屏。
     git_shared: Option<Arc<GitShared>>,
     /// 转 Markdown：独立取消信号；不复用目录整理/解压的控制器。
@@ -322,6 +320,7 @@ struct State {
     codeagent_sharing: codeagent_sharing::SharingUi,
     /// 解压确认清点的请求代际：迟到的低代际清点事件不得刷新文案或解除门禁（X-02）。
     extract_generation: u64,
+    extract_count_cancel: Option<Arc<AtomicBool>>,
     /// 计划页加载代际（跨线程）：丢弃晚到的旧 filter/page 结果。
     plan_load: Arc<PlanLoadSync>,
     /// 目录/工具变化的反馈意图保留到最新有效快照落地，不随被顶替的请求丢失。
@@ -334,6 +333,7 @@ struct State {
     extract_task: Option<PathBuf>,
     /// 失败列表分页游标（每页首项的事件 id）与请求代际（丢弃迟到的旧结果）。
     fail_page: usize,
+    fail_requested_page: usize,
     fail_page_starts: Vec<i64>,
     fail_gen: u64,
     /// 失败列表专用通道：Sender 由解压/分页 worker 使用，Receiver 由事件泵排空
@@ -481,12 +481,22 @@ fn run_with_startup(
             #[cfg(windows)]
             {
                 if !cfg!(test) {
-                    use jchtools_foundation::app_exit::{exiting, ControlEndpoint};
+                    use jchtools_foundation::app_exit::{exiting, maintenance, ControlEndpoint};
                     return claim_or_forward(
-                        exiting,
+                        || {
+                            if exiting()? {
+                                return Ok(true);
+                            }
+                            if let Err(error) = maintenance::require_install_ready() {
+                                tracing::warn!(event = "gui_launch_skipped", stage = "install_readiness",
+                                    reason = %jchtools_foundation::logging::safe_error(&error));
+                                return Ok(true);
+                            }
+                            Ok(false)
+                        },
                         || ControlEndpoint::Foreground.claim(),
                         || run::activation_message(std::env::args_os().skip(1)),
-                        |message| ControlEndpoint::Foreground.request(message).map(drop),
+                        forward_foreground,
                     )
                     .map(|listener| listener.map(Some))
                     .map_err(anyhow::Error::msg);
@@ -606,27 +616,61 @@ pub fn run() -> Result<()> {
 
 #[cfg(windows)]
 fn claim_or_forward<T>(
-    exiting: impl FnOnce() -> Result<bool, String>,
-    claim: impl FnOnce() -> Result<Option<T>, String>,
+    mut denied: impl FnMut() -> Result<bool, String>,
+    mut claim: impl FnMut() -> Result<Option<T>, String>,
     activation: impl FnOnce() -> Option<String>,
-    forward: impl FnOnce(&str) -> Result<(), String>,
+    forward: impl FnOnce(&str) -> Result<bool, String>,
 ) -> Result<Option<T>, String> {
-    if exiting()? {
+    if denied()? {
         return Ok(None);
     }
-    let listener = claim()?;
-    if listener.is_none() {
-        if let Some(message) = activation() {
-            if let Err(error) = forward(&message) {
-                if !message.starts_with("update:") {
-                    return Err(error);
+    if let Some(listener) = claim()? {
+        return Ok(Some(listener));
+    }
+    let Some(message) = activation() else { return Ok(None) };
+    match forward(&message) {
+        Ok(true) => Ok(None),
+        Ok(false) if !message.starts_with("update:") => {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !denied()? {
+                if let Some(listener) = claim()? {
+                    return Ok(Some(listener));
                 }
-                tracing::warn!(event = "update_notification_not_forwarded",
-                    reason = %jchtools_foundation::logging::safe_error(&error));
+                if Instant::now() >= deadline {
+                    return Err("主窗口暂时没有响应，请稍后重试".into());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(None)
+        }
+        Ok(false) => Ok(None),
+        Err(error) if message.starts_with("update:") => {
+            tracing::warn!(event = "update_notification_not_forwarded",
+                reason = %jchtools_foundation::logging::safe_error(&error));
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn forward_foreground(message: &str) -> Result<bool, String> {
+    use jchtools_foundation::{
+        app_exit::ControlEndpoint::Foreground,
+        background_runtime::{FOREGROUND_CLOSED, FOREGROUND_STATUS_REQUEST},
+    };
+    let timeout = Duration::from_secs(1);
+    match Foreground.request_if_present(message, timeout) {
+        Ok(Some(reply)) => Ok(reply != FOREGROUND_CLOSED),
+        Ok(None) => Ok(false),
+        Err(error) => {
+            match Foreground.request_if_present(FOREGROUND_STATUS_REQUEST, timeout) {
+                Ok(None) => Ok(false),
+                Ok(Some(reply)) if reply == FOREGROUND_CLOSED => Ok(false),
+                _ => Err(error),
             }
         }
     }
-    Ok(listener)
 }
 
 fn startup_activation_allowed<I: Iterator<Item = std::ffi::OsString>>(
@@ -701,7 +745,7 @@ fn activate_background_for(request: &str) -> Result<(), String> {
     update::start_snap_background(|| {
         jchtools_xberg::xberg_runtime::background_allowed()?;
         activate_background_with(
-            || ControlEndpoint::Background.request_if_present(
+            || ControlEndpoint::Background.request_if_present_waiting_for_retirement(
                 request, Duration::from_secs(3),
             ),
             || snap_ocr::snap_service_probe(&serde_json::json!({"command":"ping"})).map(|peer| peer.is_some()),
@@ -719,7 +763,7 @@ fn activate_background_for(request: &str) -> Result<(), String> {
 
 #[cfg(any(windows, test))]
 fn activate_background_with(
-    existing: impl FnOnce() -> Result<Option<String>, String>,
+    mut existing: impl FnMut() -> Result<Option<String>, String>,
     existing_screenshot: impl FnOnce() -> Result<bool, String>,
     launch: impl FnOnce() -> Result<(), String>,
     activate: impl FnOnce() -> Result<(), String>,
@@ -728,6 +772,9 @@ fn activate_background_with(
         return Ok(());
     }
     if existing_screenshot()? {
+        if existing()?.is_some() {
+            return Ok(());
+        }
         return Err("现有后台尚未确认支持统一控制，请退出旧版或完成安装维护".into());
     }
     launch()?;
@@ -893,9 +940,10 @@ fn run_snap_command(
     ensure: impl FnOnce() -> Result<serde_json::Value, String>,
     mut request: impl FnMut(&serde_json::Value) -> Result<serde_json::Value, String>,
     allowed: impl FnOnce() -> Result<(), String>,
-) -> (Result<serde_json::Value, String>, bool) {
-    let (mut result, requested) = match command {
-        SnapCommand::Ensure => (ensure(), true),
+) -> (Result<serde_json::Value, String>, SnapRequestKind) {
+    use SnapRequestKind::{Background, CopySave, Requested};
+    let (mut result, kind) = match command {
+        SnapCommand::Ensure => (ensure(), Requested),
         #[cfg(windows)]
         SnapCommand::Observe(activation) => {
             let result = activation.and_then(|()| {
@@ -907,16 +955,27 @@ fn run_snap_command(
                     || Ok(None),
                 )
             });
-            (result, false)
+            (result, Background)
         }
-        SnapCommand::Request(command) => (request(&command), command["command"] != "get-state"),
+        SnapCommand::ReadBackCopySettings => {
+            let result = allowed().and_then(|()| request(&serde_json::json!({"command":"get-state"})));
+            return (result, Background);
+        }
+        SnapCommand::Request(command) => {
+            let kind = match command["command"].as_str() {
+                Some("get-state") => Background,
+                Some("save-copy-settings") => CopySave,
+                _ => Requested,
+            };
+            (request(&command), kind)
+        }
     };
     if result.is_err() {
         if let Err(stopped) = allowed() {
             result = Err(stopped);
         }
     }
-    (result, requested)
+    (result, kind)
 }
 
 fn ensure_snap_supervisor(state: &Rc<RefCell<State>>) {
@@ -925,31 +984,33 @@ fn ensure_snap_supervisor(state: &Rc<RefCell<State>>) {
 }
 
 fn prepare_snap_supervisor(state: &Rc<RefCell<State>>) {
-    prepare_snap_receiver(state, |receiver, output| {
-        #[cfg(feature = "perf-tracing")]
-        let parent = Some(tracing::Span::current());
-        std::thread::spawn(move || {
-            supervise_snap(
-                |timeout| receiver.recv_timeout(timeout),
-                |command| {
-                    run_snap_command(
-                        command,
-                        snap_supervisor_ensure,
-                        snap_pipe_request,
-                        jchtools_xberg::xberg_runtime::background_allowed,
-                    )
-                },
-                |message| {
-                    if output.send(message).is_err() {
-                        return false;
-                    }
-                    wake_event_loop();
-                    true
-                },
-                #[cfg(feature = "perf-tracing")]
-                parent,
-            );
-        });
+    prepare_snap_receiver(state, start_snap_supervisor);
+}
+
+fn start_snap_supervisor(receiver: mpsc::Receiver<SnapCommand>, output: mpsc::Sender<SnapMessage>) {
+    #[cfg(feature = "perf-tracing")]
+    let parent = Some(tracing::Span::current());
+    std::thread::spawn(move || {
+        supervise_snap(
+            |timeout| receiver.recv_timeout(timeout),
+            |command| {
+                run_snap_command(
+                    command,
+                    snap_supervisor_ensure,
+                    snap_pipe_request,
+                    jchtools_xberg::xberg_runtime::background_allowed,
+                )
+            },
+            |message| {
+                if output.send(message).is_err() {
+                    return false;
+                }
+                wake_event_loop();
+                true
+            },
+            #[cfg(feature = "perf-tracing")]
+            parent,
+        );
     });
 }
 
@@ -957,17 +1018,26 @@ fn prepare_snap_receiver(
     state: &Rc<RefCell<State>>,
     start: impl FnOnce(mpsc::Receiver<SnapCommand>, mpsc::Sender<SnapMessage>),
 ) {
-    if state.borrow().snap_commands.is_none() {
-        let (sender, receiver) = mpsc::channel();
-        let output = state.borrow().snap_sender.clone();
+    if let Some((receiver, output)) = allocate_snap_receiver(state) {
         start(receiver, output);
-        state.borrow_mut().snap_commands = Some(sender);
     }
+}
+
+type SnapObserver = (mpsc::Receiver<SnapCommand>, mpsc::Sender<SnapMessage>);
+
+fn allocate_snap_receiver(state: &Rc<RefCell<State>>) -> Option<SnapObserver> {
+    let mut state = state.borrow_mut();
+    if state.snap_commands.is_some() {
+        return None;
+    }
+    let (sender, receiver) = mpsc::channel();
+    state.snap_commands = Some(sender);
+    Some((receiver, state.snap_sender.clone()))
 }
 
 fn supervise_snap(
     mut recv: impl FnMut(Duration) -> Result<SnapCommand, mpsc::RecvTimeoutError>,
-    mut check: impl FnMut(SnapCommand) -> (Result<serde_json::Value, String>, bool),
+    mut check: impl FnMut(SnapCommand) -> (Result<serde_json::Value, String>, SnapRequestKind),
     mut publish: impl FnMut(SnapMessage) -> bool,
     #[cfg(feature = "perf-tracing")] mut parent: Option<tracing::Span>,
 ) {
@@ -995,7 +1065,8 @@ fn supervise_snap(
         let check_guard = first_check.then(|| {
             tracing::info_span!(target: "perf", "gui_startup_snap_service_check").entered()
         });
-        let (result, requested) = check(command);
+        let (result, kind) = check(command);
+        let copy_save_uncertain = kind == SnapRequestKind::CopySave && result.is_err();
         connected = result.is_ok();
         if connected && first_connection {
             first_connection = false;
@@ -1020,8 +1091,15 @@ fn supervise_snap(
         drop(parent_guard);
         #[cfg(feature = "perf-tracing")]
         drop(first_parent);
-        if !publish(SnapMessage::Service(result, requested)) {
+        if !publish(SnapMessage::Service(result, kind)) {
             break;
+        }
+        if copy_save_uncertain {
+            let (result, kind) = check(SnapCommand::ReadBackCopySettings);
+            connected = result.is_ok();
+            if !publish(SnapMessage::Service(result, kind)) {
+                break;
+            }
         }
     }
 }
@@ -1245,12 +1323,46 @@ mod tests {
         assert_eq!(
             outcomes,
             [
-                (Ok(json!({"ok":true, "connection":1})), true),
-                (Err("管道断开".into()), false),
-                (Ok(json!({"ok":true, "connection":2})), true),
+                (Ok(json!({"ok":true, "connection":1})), SnapRequestKind::Requested),
+                (Err("管道断开".into()), SnapRequestKind::Background),
+                (Ok(json!({"ok":true, "connection":2})), SnapRequestKind::Requested),
             ]
         );
         assert_eq!(connections.get(), 2);
+    }
+
+    #[test]
+    fn uncertain_copy_save_only_reads_back_the_committed_settings() {
+        use SnapRequestKind::{Background, CopySave};
+        let mut commands = [
+            Ok(SnapCommand::Request(json!({"command":"save-copy-settings"}))),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+        ].into_iter();
+        let mut requests = Vec::new();
+        let mut outcomes = Vec::new();
+        supervise_snap(
+            |_| commands.next().unwrap(),
+            |command| run_snap_command(command, || panic!("不得启动后台"), |request| {
+                requests.push(request["command"].as_str().unwrap().to_owned());
+                if request["command"] == "get-state" {
+                    Ok(json!({"copy_hotkey":"Ctrl+Alt+C"}))
+                } else {
+                    Err("管道断开".into())
+                }
+            }, || Ok(())),
+            |message| {
+                let SnapMessage::Service(result, kind) = message else { panic!("不是后台回执") };
+                outcomes.push((kind, result));
+                true
+            },
+            #[cfg(feature = "perf-tracing")]
+            None,
+        );
+        assert_eq!(requests, ["save-copy-settings", "get-state"]);
+        assert_eq!(outcomes, [
+            (CopySave, Err("管道断开".into())),
+            (Background, Ok(json!({"copy_hotkey":"Ctrl+Alt+C"}))),
+        ]);
     }
 
     #[test]
@@ -1258,10 +1370,10 @@ mod tests {
         let mut commands = [Ok(SnapCommand::Ensure)].into_iter();
         supervise_snap(
             |_| commands.next().expect("窗口不再收结果后不能重连"),
-            |_| (Err("服务启动失败".into()), true),
+            |_| (Err("服务启动失败".into()), SnapRequestKind::Requested),
             |message| {
                 assert!(
-                    matches!(&message, SnapMessage::Service(Err(error), true) if error == "服务启动失败")
+                    matches!(&message, SnapMessage::Service(Err(error), SnapRequestKind::Requested) if error == "服务启动失败")
                 );
                 false
             },
@@ -1278,6 +1390,15 @@ mod tests {
         assert_eq!(activate_background_with(|| Err("旧后台或连接忙".into()), no_probe, no_launch, no_launch), Err("旧后台或连接忙".into()));
         assert!(activate_background_with(|| Ok(None), || Ok(true), no_launch, no_launch)
             .unwrap_err().contains("现有后台"));
+        let probes = Cell::new(0);
+        assert!(activate_background_with(
+            || {
+                let prior = probes.replace(probes.get() + 1);
+                Ok((prior == 1).then(String::new))
+            },
+            || Ok(true), no_launch, no_launch,
+        ).is_ok());
+        assert_eq!(probes.get(), 2);
         let steps = RefCell::new(Vec::new());
         assert!(activate_background_with(
             || Ok(None), || Ok(false),
@@ -1495,11 +1616,21 @@ mod tests {
                 if message == "settings" {
                     Err("原窗口无法显示".into())
                 } else {
-                    Ok(())
+                    Ok(true)
                 }
             },
         );
         assert_eq!(result, Err("原窗口无法显示".into()));
+        let first = Cell::new(true);
+        assert_eq!(
+            claim_or_forward(
+                || Ok(false),
+                || Ok(if first.replace(false) { None } else { Some(()) }),
+                || Some("open".into()),
+                |_| Ok(false),
+            ),
+            Ok(Some(())),
+        );
         assert_eq!(
             claim_or_forward(
                 || Ok(false),
@@ -1830,7 +1961,7 @@ mod tests {
             },
             || Err("托盘请求退出".into()),
         );
-        assert!(!requested);
+        assert_eq!(requested, SnapRequestKind::Background);
         assert_eq!(response.unwrap_err(), "托盘请求退出");
         assert!(snap_idle_command(false).is_none());
 
@@ -1841,7 +1972,7 @@ mod tests {
             |_| panic!("必须先恢复连接"),
             || panic!("连接成功时无需再次检查"),
         );
-        assert!(requested);
+        assert_eq!(requested, SnapRequestKind::Requested);
         assert_eq!(response.unwrap(), json!({"ok":true}));
     }
 }

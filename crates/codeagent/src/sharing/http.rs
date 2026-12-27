@@ -48,7 +48,7 @@ fn listen_with<S: ConnStream + Send + 'static>(
     while !stop.load(Ordering::Acquire) {
         if Instant::now() >= next_recovery {
             probes.retain(|h: &thread::JoinHandle<()>| !h.is_finished());
-            probes.extend(rt.pool.recover_due(stop));
+            probes.extend(rt.pool.recover_due(stop, &rt.node.intake));
             next_recovery = Instant::now() + Duration::from_millis(200);
         }
         workers.retain(|(thread, _): &(thread::JoinHandle<()>, S)| !thread.is_finished());
@@ -110,15 +110,23 @@ fn listen_with<S: ConnStream + Send + 'static>(
 }
 
 fn read_head<S: ConnStream>(reader: &mut S, deadline: Instant) -> io::Result<(Vec<u8>, usize)> {
-    let mut bytes = Vec::with_capacity(4096);
-    let mut buf = [0; 4096];
-    loop {
+    read_head_with(|buf| {
         let left = deadline
             .checked_duration_since(Instant::now())
             .ok_or(io::ErrorKind::TimedOut)?;
         reader.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        reader.read(buf)
+    })
+}
+
+fn read_head_with(
+    mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+) -> io::Result<(Vec<u8>, usize)> {
+    let mut bytes = Vec::with_capacity(4096);
+    let mut buf = [0; 4096];
+    loop {
         let start = bytes.len().saturating_sub(3);
-        let n = reader.read(&mut buf)?;
+        let n = read(&mut buf)?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -136,24 +144,43 @@ fn read_head<S: ConnStream>(reader: &mut S, deadline: Instant) -> io::Result<(Ve
         }
     }
 }
+#[derive(Debug)]
+enum UploadFailure {
+    Deadline,
+    Stopped,
+    Io(io::Error),
+}
+
+impl UploadFailure {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Deadline => io::ErrorKind::TimedOut.into(),
+            Self::Stopped => io::ErrorKind::Interrupted.into(),
+            Self::Io(error) => error,
+        }
+    }
+}
+
 fn read_body<S: ConnStream>(
     stream: &mut S,
     body: &mut [u8],
     deadline: Instant,
     stop: &AtomicBool,
-) -> io::Result<()> {
+) -> Result<(), UploadFailure> {
     let mut filled = 0;
     while filled < body.len() {
         if stop.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Interrupted.into());
+            return Err(UploadFailure::Stopped);
         }
         let left = deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
-            .ok_or(io::ErrorKind::TimedOut)?;
-        stream.set_read_timeout(Some(left.min(BODY_POLL).max(Duration::from_millis(1))))?;
+            .ok_or(UploadFailure::Deadline)?;
+        stream
+            .set_read_timeout(Some(left.min(BODY_POLL).max(Duration::from_millis(1))))
+            .map_err(UploadFailure::Io)?;
         match stream.read(&mut body[filled..]) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(0) => return Err(UploadFailure::Io(io::ErrorKind::UnexpectedEof.into())),
             Ok(count) => filled += count,
             Err(error)
                 if matches!(
@@ -162,7 +189,7 @@ fn read_body<S: ConnStream>(
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::WouldBlock
                 ) => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(UploadFailure::Io(error)),
         }
     }
     Ok(())
@@ -194,7 +221,7 @@ fn serve<S: ConnStream>(
     );
     let _entered = span.enter();
     tracing::debug!(event = "sharing_http_connection_received", %ip, "收到共享服务连接");
-    let result = serve_request(stream, rt, stop, ip);
+    let result = serve_request(stream, rt, stop, ip, Instant::now() + super::REQUEST_LIMIT);
     if let Err(e) = &result {
         tracing::warn!(event = "sharing_http_connection_failed", %ip, error_type = ?e.kind(), error_code = ?e.raw_os_error(), "共享服务连接未完成");
     }
@@ -206,8 +233,8 @@ fn serve_request<S: ConnStream>(
     rt: Arc<Runtime>,
     stop: Arc<AtomicBool>,
     ip: &str,
+    deadline: Instant,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + super::REQUEST_LIMIT;
     stream.set_write_timeout(Some(PROBE))?;
     let (bytes, end) = read_head(&mut stream, Instant::now() + PROBE)?;
     let mut slots = [httparse::EMPTY_HEADER; 96];
@@ -261,16 +288,17 @@ fn serve_request<S: ConnStream>(
         }
         (Some("GET"), Some("/internal/health")) => {
             let cfg = rt.catalog();
+            let accepting = !rt.node.intake.paused();
             let models: serde_json::Map<_, _> = cfg
                 .models
                 .iter()
-                .map(|m| (m.clone(), json!(rt.pool.available(m))))
+                .map(|m| (m.clone(), json!(if accepting { rt.pool.available(m) } else { 0 })))
                 .collect();
             return respond(
                 &mut stream,
                 200,
                 None,
-                &json!({"status":"ok","models":models,"catalog":cfg.as_ref()}),
+                &json!({"status":"ok","accepting":accepting,"models":models,"catalog":cfg.as_ref()}),
             );
         }
         (Some("GET"), Some("/v1/models"))
@@ -355,10 +383,22 @@ fn serve_request<S: ConnStream>(
     let mut body = vec![0; size];
     let prefix = bytes.len() - end;
     body[..prefix].copy_from_slice(&bytes[end..]);
-    read_body(&mut stream, &mut body[prefix..], deadline, &stop)?;
+    let upload = read_body(&mut stream, &mut body[prefix..], deadline, &stop);
     let Some(employee) = employee else {
+        upload.map_err(UploadFailure::into_io)?;
         return receive_software_usage(&mut stream, &rt, &body);
     };
+    match upload {
+        Err(UploadFailure::Deadline) => {
+            tracing::warn!(event = "sharing_http_upload_deadline", stage = "request_body", "请求正文上传达到总时限");
+            return finish_rejection(&mut stream, |s| failure(s, Fault::Deadline));
+        }
+        Err(error) => return Err(error.into_io()),
+        Ok(()) if Instant::now() >= deadline => {
+            return finish_rejection(&mut stream, |s| failure(s, Fault::Deadline));
+        }
+        Ok(()) => (),
+    }
     let Ok(mut body) = serde_json::from_slice::<Value>(&body) else {
         return finish_rejection(&mut stream, |s| failure(s, Fault::Invalid));
     };
@@ -447,20 +487,36 @@ fn chat<S: ConnStream>(
         }
         last.set(Instant::now());
         // 不支持流水线，请求读完后对端断开即取消。
-        !matches!(&peer.peek(&mut [0]),Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut))
+        !matches!(&peer.peek(&mut [0]), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
     };
-    let result=rt.pool.dispatch(employee,request,body,deadline,&mut |chunk|{
-        if !streaming {
-            invalid=aggregate.push(&chunk).is_err();
-            return !invalid;
-        }
-        let Some(value)=gateway::stream_chunk(chunk,request,model,include) else{return true};
-        if !committed {
-            committed=true;
-            if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").is_err(){return false;}
-        }
-        write!(stream,"data: {value}\n\n").and_then(|()|stream.flush()).is_ok()
-    },&cancelled);
+    let result = rt.pool.dispatch(
+        employee,
+        request,
+        body,
+        deadline,
+        &mut |chunk| {
+            if !streaming {
+                invalid = aggregate.push(&chunk).is_err();
+                return !invalid;
+            }
+            let Some(value) = gateway::stream_chunk(chunk, request, model, include) else {
+                return true;
+            };
+            if !committed {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                committed = true;
+                if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").is_err() {
+                    return false;
+                }
+            }
+            write!(stream, "data: {value}\n\n")
+                .and_then(|()| stream.flush())
+                .is_ok()
+        },
+        &cancelled,
+    );
     if let Err(fault) = result {
         if fault != Fault::Cancelled {
             tracing::error!(
@@ -475,13 +531,24 @@ fn chat<S: ConnStream>(
         }
     }
     if committed {
-        if result.is_ok() {
-            stream.write_all(b"data: [DONE]\n\n")?;
-            tracing::info!(event = "sharing_http_stream_completed", request_id = %request, "共享流结束标记已写入");
-        } else {
-            tracing::warn!(event = "sharing_http_stream_interrupted", request_id = %request, "共享流中断，未发送结束标记");
+        match result {
+            Ok(()) => {
+                stream.write_all(b"data: [DONE]\n\n")?;
+                tracing::info!(event = "sharing_http_stream_completed", request_id = %request, "共享流结束标记已写入");
+            }
+            Err(fault) => {
+                if matches!(fault, Fault::UnknownModel | Fault::UpstreamNotFound) {
+                    let error = error_object(fault.status(), fault.message(), fault_code(fault));
+                    write!(stream, "data: {error}\n\n")?;
+                    stream.flush()?;
+                }
+                tracing::warn!(event = "sharing_http_stream_interrupted", request_id = %request, "共享流中断，未发送结束标记");
+            }
         }
         return Ok(());
+    }
+    if Instant::now() >= deadline {
+        return failure(stream, Fault::Deadline);
     }
     if invalid {
         return failure(stream, Fault::Broken);
@@ -490,9 +557,18 @@ fn chat<S: ConnStream>(
         Err(e) => failure(stream, e),
         Ok(()) if streaming => failure(stream, Fault::Broken),
         Ok(()) => match aggregate.finish(request, model) {
-            Ok(response) => respond(stream, 200, None, &response),
+            Ok(response) => respond_chat(stream, &response, deadline),
             Err(e) => failure(stream, e),
         },
+    }
+}
+
+fn respond_chat<S: ConnStream>(stream: &mut S, response: &Value, deadline: Instant) -> io::Result<()> {
+    let body = serde_json::to_vec(response)?;
+    if Instant::now() >= deadline {
+        failure(stream, Fault::Deadline)
+    } else {
+        respond_serialized(stream, 200, None, &body)
     }
 }
 fn failure<S: ConnStream>(stream: &mut S, fault: Fault) -> io::Result<()> {
@@ -509,24 +585,29 @@ fn failure<S: ConnStream>(stream: &mut S, fault: Fault) -> io::Result<()> {
             }}));
         }
     }
-    let code = match fault.status() {
+    error(
+        stream,
+        fault.status(),
+        fault.message(),
+        fault_code(fault),
+        fault.retry_after(),
+    )
+}
+
+fn fault_code(fault: Fault) -> &'static str {
+    match fault.status() {
         400 => "invalid_request",
         403 => "permission_denied",
         413 => "request_too_large",
         404 if fault == Fault::UpstreamNotFound => "upstream_not_found",
         404 => "model_not_found",
+        429 if matches!(fault, Fault::Rate(_)) => "global_rate_limit",
         429 => "rate_limit",
         504 => "deadline_exceeded",
         _ => "service_unavailable",
-    };
-    error(
-        stream,
-        fault.status(),
-        fault.message(),
-        code,
-        fault.retry_after(),
-    )
+    }
 }
+
 fn error<S: ConnStream>(
     stream: &mut S,
     status: u16,
@@ -534,6 +615,10 @@ fn error<S: ConnStream>(
     code: &str,
     retry: Option<u64>,
 ) -> io::Result<()> {
+    respond(stream, status, retry, &error_object(status, message, code))
+}
+
+fn error_object(status: u16, message: &str, code: &str) -> Value {
     let kind = if status == 429 {
         "rate_limit_error"
     } else if status >= 500 {
@@ -541,12 +626,7 @@ fn error<S: ConnStream>(
     } else {
         "invalid_request_error"
     };
-    respond(
-        stream,
-        status,
-        retry,
-        &json!({"error":{"type":kind,"message":message,"code":code}}),
-    )
+    json!({"error":{"type":kind,"message":message,"code":code}})
 }
 fn respond<S: ConnStream>(
     stream: &mut S,
@@ -555,6 +635,15 @@ fn respond<S: ConnStream>(
     value: &impl serde::Serialize,
 ) -> io::Result<()> {
     let body = serde_json::to_vec(value)?;
+    respond_serialized(stream, status, retry, &body)
+}
+
+fn respond_serialized<S: ConnStream>(
+    stream: &mut S,
+    status: u16,
+    retry: Option<u64>,
+    body: &[u8],
+) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -571,7 +660,7 @@ fn respond<S: ConnStream>(
         write!(stream, "Retry-After: {wait}\r\n")?;
     }
     stream.write_all(b"\r\n")?;
-    let result = stream.write_all(&body);
+    let result = stream.write_all(body);
     match &result {
         Ok(()) => {
             tracing::info!(event = "sharing_http_response", status, bytes = body.len(), retry_seconds = ?retry, "共享服务响应已写入")
@@ -636,39 +725,105 @@ fn usage_transport_failed(stage: &str, error: &io::Error) {
 }
 
 pub(super) fn query<T: serde::de::DeserializeOwned>(cfg: &Config, path: &str) -> Result<T, Fault> {
+    query_cancellable(cfg, path, &|| false)
+}
+
+fn query_cancellable<T: serde::de::DeserializeOwned>(
+    cfg: &Config,
+    path: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<T, Fault> {
+    let span = jchtools_foundation::logging::operation_span("codeagent", "sharing_query");
+    let _entered = span.enter();
     let (host, port) = cfg.target();
-    let stream = transport::tcp(host, port, PROBE, &|| false)?;
-    query_stream(cfg, path, stream)
+    tracing::info!(event = "sharing_query_requested", %host, port, %path, method = "GET", "请求共享中心数据");
+    if cancel() {
+        return Err(Fault::Cancelled);
+    }
+    let stream = transport::tcp(host, port, PROBE, cancel).inspect_err(|fault| {
+        tracing::warn!(event = "sharing_query_connect_failed", %host, port, %path, ?fault, "未连接共享中心");
+    })?;
+    query_stream(cfg, path, stream, cancel)
+}
+
+fn query_io<T>(
+    deadline: Instant,
+    cancel: &dyn Fn() -> bool,
+    mut operation: impl FnMut(Duration) -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        if cancel() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let timeout = (deadline - now).min(BODY_POLL).max(Duration::from_millis(1));
+        match operation(timeout) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => (),
+            result => return result,
+        }
+    }
+}
+
+fn query_read<S: ConnStream>(
+    stream: &mut S,
+    bytes: &mut [u8],
+    deadline: Instant,
+    cancel: &dyn Fn() -> bool,
+) -> io::Result<usize> {
+    query_io(deadline, cancel, |timeout| {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.read(bytes)
+    })
 }
 
 fn query_stream<T: serde::de::DeserializeOwned, S: ConnStream>(
     cfg: &Config,
     path: &str,
     mut stream: S,
+    cancel: &dyn Fn() -> bool,
 ) -> Result<T, Fault> {
-    let operation_id = jchtools_foundation::logging::new_operation_id();
-    let (host, port) = cfg.target();
-    tracing::debug!(event = "sharing_query_requested", %operation_id, %host, port, %path, method = "GET", "请求共享中心数据");
+    let deadline = Instant::now() + PROBE;
+    let io_fault = |error: &io::Error| {
+        if error.kind() == io::ErrorKind::Interrupted {
+            Fault::Cancelled
+        } else {
+            transport::network_error(error)
+        }
+    };
     let result = (|| {
-        let deadline = Instant::now() + PROBE;
-        let read_error = |e: io::Error| transport::network_error(&e);
-        write!(
-            stream,
+        let request = format!(
             "GET /internal/{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             cfg.authority()
-        )
-        .map_err(read_error)?;
-        let (mut bytes, end) = read_head(&mut stream, deadline).map_err(read_error)?;
+        );
+        let mut remaining = request.as_bytes();
+        while !remaining.is_empty() {
+            let count = query_io(deadline, cancel, |timeout| {
+                stream.set_write_timeout(Some(timeout))?;
+                stream.write(remaining)
+            })
+            .map_err(|error| io_fault(&error))?;
+            if count == 0 {
+                return Err(Fault::Offline);
+            }
+            remaining = &remaining[count..];
+        }
+        let (mut bytes, end) = read_head_with(|buf| query_read(&mut stream, buf, deadline, cancel))
+            .map_err(|error| io_fault(&error))?;
         let mut headers = [httparse::EMPTY_HEADER; 32];
         let mut response = httparse::Response::new(&mut headers);
-        if !response
-            .parse(&bytes[..end])
-            .map_err(|_| Fault::Broken)?
-            .is_complete()
-        {
+        if !response.parse(&bytes[..end]).map_err(|_| Fault::Broken)?.is_complete() {
             return Err(Fault::Broken);
         }
-        tracing::debug!(event = "sharing_query_headers_received", %operation_id, status = ?response.code, "收到共享中心响应头");
+        tracing::debug!(event = "sharing_query_headers_received", status = ?response.code, "收到共享中心响应头");
         if response.code != Some(200) {
             return Err(Fault::Offline);
         }
@@ -677,33 +832,30 @@ fn query_stream<T: serde::de::DeserializeOwned, S: ConnStream>(
             .filter(|n| *n <= 32 * 1024 * 1024)
             .ok_or(Fault::Broken)?;
         while bytes.len() < end + size {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(Fault::Timeout);
-            }
-            stream.set_read_timeout(Some(left)).map_err(read_error)?;
             let mut buf = [0; 8192];
-            let n = stream.read(&mut buf).map_err(read_error)?;
+            let needed = (end + size - bytes.len()).min(buf.len());
+            let n = query_read(&mut stream, &mut buf[..needed], deadline, cancel)
+                .map_err(|error| io_fault(&error))?;
             if n == 0 {
                 return Err(Fault::Broken);
             }
             bytes.extend_from_slice(&buf[..n]);
         }
-        tracing::debug!(event = "sharing_query_response", %operation_id, status = 200, bytes = size, "收到共享中心响应");
+        tracing::debug!(event = "sharing_query_response", status = 200, bytes = size, "收到共享中心响应");
         serde_json::from_slice(&bytes[end..end + size]).map_err(|_| Fault::Broken)
     })();
     match &result {
-        Ok(_) => {
-            tracing::debug!(event = "sharing_query_completed", %operation_id, "共享中心查询完成")
-        }
-        Err(fault) => {
-            tracing::warn!(event = "sharing_query_failed", %operation_id, ?fault, "共享中心查询失败")
-        }
+        Ok(_) => tracing::debug!(event = "sharing_query_completed", "共享中心查询完成"),
+        Err(fault) => tracing::warn!(event = "sharing_query_failed", ?fault, "共享中心查询失败"),
     }
     result
 }
-pub fn node_report(cfg: &Config) -> Result<(String, Vec<super::NodeRow>), String> {
-    query(cfg, "monitor").map_err(|e| format!("中心节点状态不可用：{}", e.message()))
+
+pub fn node_report(
+    cfg: &Config,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(String, Vec<super::NodeRow>), String> {
+    query_cancellable(cfg, "monitor", cancel).map_err(|e| format!("中心节点状态不可用：{}", e.message()))
 }
 
 pub(super) fn accounts() -> Result<Vec<String>, String> {
@@ -734,7 +886,7 @@ pub fn test_center(cfg: &Config) -> Result<String, String> {
     test_center_with_sync(cfg).0
 }
 
-pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, bool) {
+pub fn test_center_with_sync(cfg: &Config) -> (Result<String, String>, Option<String>) {
     test_center_with(cfg, settings::db, query::<Value>, settings::is_center)
 }
 
@@ -743,11 +895,11 @@ fn test_center_with(
     open: impl FnOnce() -> Result<rusqlite::Connection, String>,
     query: impl FnOnce(&Config, &str) -> Result<Value, Fault>,
     is_center: impl FnOnce() -> bool,
-) -> (Result<String, String>, bool) {
+) -> (Result<String, String>, Option<String>) {
     let span = jchtools_foundation::logging::operation_span("codeagent", "center_probe");
     let _entered = span.enter();
     let start = Instant::now();
-    let mut synced = false;
+    let mut synced = None;
     let mut stage = "open_local_catalog_database";
     tracing::info!(event = "codeagent_center_probe_started", "开始测试共享中心");
     let result = (|| {
@@ -759,20 +911,22 @@ fn test_center_with(
             .map_err(|_| "中心未提供有效目录，请检查中心版本")?;
         stage = "validate_catalog";
         catalog.validate()?;
+        stage = "validate_status";
+        if health["status"] != "ok" {
+            return Err("中心响应无效：健康状态无效".into());
+        }
+        let accepting = match health.get("accepting") {
+            None => true, // 旧中心没有独立接单状态。
+            Some(value) => value.as_bool().ok_or("中心响应无效：接单状态无效")?,
+        };
         stage = "validate_node_counts";
-        if health["status"] != "ok"
-            || !catalog
-                .models
-                .iter()
-                .all(|id| health["models"][id].is_u64())
-        {
+        if !catalog.models.iter().all(|id| health["models"][id].is_u64()) {
             return Err("中心响应无效".into());
         }
         if !is_center() {
             stage = "save_local_catalog";
             settings::cache(&db, &catalog, false)?;
         }
-        synced = true;
         stage = "select_model";
         let requested = selected(cfg);
         let model = if requested.is_empty() || !catalog.models.iter().any(|m| m == requested) {
@@ -781,6 +935,7 @@ fn test_center_with(
             requested
         };
         let count = health["models"][model].as_u64().ok_or("中心响应无效")?;
+        synced = Some(model.to_owned());
         let change = if !requested.is_empty() && model != requested {
             "未配置当前模型，原选择已移除，改用默认模型 · "
         } else {
@@ -792,9 +947,13 @@ fn test_center_with(
             effective_model = model,
             used_default = model != requested,
             available_nodes = count,
+            accepting,
             "已选择实际测试的模型"
         );
-        if count == 0 {
+        if !accepting {
+            stage = "intake_paused";
+            Err(format!("{change}中心可达，模型已配置，当前暂停接单"))
+        } else if count == 0 {
             stage = "no_available_nodes";
             Err(format!("{change}中心可达，模型已配置，暂无可用节点"))
         } else {
@@ -803,9 +962,9 @@ fn test_center_with(
     })();
     let ms = start.elapsed().as_millis();
     if result.is_ok() {
-        tracing::info!(event = "codeagent_center_probe_completed", catalog_synced = synced, elapsed_ms = %ms, "共享中心测试成功");
+        tracing::info!(event = "codeagent_center_probe_completed", catalog_synced = synced.is_some(), elapsed_ms = %ms, "共享中心测试成功");
     } else {
-        tracing::error!(event = "codeagent_center_probe_failed", stage, catalog_synced = synced, elapsed_ms = %ms, "共享中心测试未通过");
+        tracing::error!(event = "codeagent_center_probe_failed", stage, catalog_synced = synced.is_some(), elapsed_ms = %ms, "共享中心测试未通过");
     }
     (
         result
@@ -1074,9 +1233,9 @@ mod tests {
             server.write_all(response.as_bytes()).unwrap();
             if close {
                 drop(server);
-                query_stream(&Config::default(), "health", client)
+                query_stream(&Config::default(), "health", client, &|| false)
             } else {
-                let result = query_stream(&Config::default(), "health", client);
+                let result = query_stream(&Config::default(), "health", client, &|| false);
                 drop(server);
                 result
             }

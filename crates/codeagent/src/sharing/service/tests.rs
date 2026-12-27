@@ -30,12 +30,12 @@ impl Network for MemoryNetwork {
         }
     }
 
-    fn join(&self, _: Arc<Runtime>, status: Arc<Mutex<String>>) -> Result<Role, String> {
+    fn join(&self, _: Arc<Runtime>, status: Arc<Mutex<NodeStatus>>) -> Result<Role, String> {
         let done = self.remote.as_ref()
             .and_then(|remote| remote.lock().unwrap().take())
             .ok_or("remote unavailable")?;
         Role::launch(move |stop| {
-            *status.lock().unwrap() = "共享连接已建立".into();
+            *status.lock().unwrap() = NodeStatus::Connected { cooldown: 0, catalog_online: false };
             while !stop.load(Ordering::Acquire) {
                 if done.recv_timeout(Duration::from_millis(5)) != Err(mpsc::RecvTimeoutError::Timeout) {
                     break;
@@ -150,6 +150,23 @@ fn center_requires_a_working_listener_and_advertises_local_node_after_recovery()
 }
 
 #[test]
+fn background_overview_preserves_connected_cooldown_and_reconnect_reasons() {
+    let cooling = NodeStatus::Connected { cooldown: 7, catalog_online: true };
+    let cooling_text = cooling.text();
+    assert_eq!(cooling.runtime(&cooling_text), (Status::Ready, Some("冷却剩余 7 秒")));
+    assert!(cooling.catalog_online());
+    let reconnect = NodeStatus::Retrying("连接中心断开：中心节点协议无效或不兼容；正在等待重连".into());
+    let reconnect_text = reconnect.text();
+    assert_eq!(
+        reconnect.runtime(&reconnect_text),
+        (Status::Starting, Some(reconnect_text.as_ref()))
+    );
+    assert!(!reconnect.catalog_online());
+    assert_eq!(NodeStatus::Connected { cooldown: 0, catalog_online: false }.runtime("已连接中心"),
+        (Status::Ready, None));
+}
+
+#[test]
 fn remote_failure_is_reported_and_enabling_sharing_again_reconnects() {
     let root = tempfile::tempdir().unwrap();
     let c = settings::open(root.path()).unwrap();
@@ -158,7 +175,7 @@ fn remote_failure_is_reported_and_enabling_sharing_again_reconnects() {
     let mut roles = make_roles(root.path(), Config::default(), network);
     let mut config = Config { sharing: true, ..Config::default() };
     roles.change(&c, &config, settings::Section::Preferences, None).unwrap();
-    until(|| (roles.report().node_status == "共享连接已建立").then_some(()));
+    until(|| (roles.report().node_status == "已连接中心").then_some(()));
     finish.send(()).unwrap();
     until(|| {
         roles.tick();
@@ -171,7 +188,7 @@ fn remote_failure_is_reported_and_enabling_sharing_again_reconnects() {
     roles.network.remote = Some(Mutex::new(Some(ended)));
     config.sharing = true;
     roles.change(&c, &config, settings::Section::Preferences, None).unwrap();
-    until(|| (roles.report().node_status == "共享连接已建立").then_some(()));
+    until(|| (roles.report().node_status == "已连接中心").then_some(()));
 }
 
 #[test]
@@ -193,8 +210,16 @@ fn run_reports_settings_and_rejects_stale_probe_requests_before_using_credential
         store.query_row("SELECT result FROM controls WHERE id=?1", [id], |r| r.get(0)).unwrap()
     };
     let monitor = || until(|| {
-        let json: String = store.query_row("SELECT v FROM settings WHERE k='monitor'", [], |r| r.get(0)).ok()?;
-        serde_json::from_str::<(i64, Monitor)>(&json).ok().map(|(_, snapshot)| snapshot)
+        let (overview, nodes): (String, Option<String>) = store.query_row(
+            "SELECT v, (SELECT v FROM settings WHERE k='monitor_nodes') FROM settings WHERE k='monitor'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).ok()?;
+        let (_, mut snapshot) = serde_json::from_str::<(i64, Monitor)>(&overview).ok()?;
+        if snapshot.center {
+            snapshot.nodes = serde_json::from_str(&nodes?).ok()?;
+        }
+        Some(snapshot)
     });
     let changed = Config { sharing: true, capacity: 7, ..Config::default() };
     let saved = send(settings::Control::Save(changed.clone()));
@@ -204,7 +229,7 @@ fn run_reports_settings_and_rejects_stale_probe_requests_before_using_credential
     assert_eq!(until(|| receipt(saved)), "");
     let view = monitor();
     assert!(view.center);
-    assert_eq!(view.nodes[0].capacity, 7);
+    assert!(matches!(view.nodes.as_slice(), [node] if node.online && node.ip == TARGET.0 && node.capacity == 7));
 
     let stale = send(settings::Control::Probe("unknown".into(), Uuid::new_v4()));
     assert_eq!(until(|| receipt(stale)), "共享状态或模型目录已变化，请重新测试");

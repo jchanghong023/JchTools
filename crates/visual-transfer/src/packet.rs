@@ -1,4 +1,4 @@
-//! VFT1 数据包及逐列交织的系统型 RS(255,239)。GF(256) 本原多项式 0x11d，
+//! VFT 数据包及逐列交织的系统型 RS(255,239)。GF(256) 本原多项式 0x11d，
 //! 生成多项式的根为 α⁰…α¹⁵（α = 2）。每个码字可修正最多 8 个错误字节。
 
 use sha2::{Digest, Sha256};
@@ -9,14 +9,45 @@ const DATA: usize = 239;
 const PARITY: usize = WORD_BYTES - DATA;
 const CORRECTABLE: usize = PARITY / 2;
 const PACKET_BYTES: usize = LANES * DATA;
-const MAGIC: &[u8; 4] = b"VFT1";
 const NAME_START: usize = 46;
-pub(super) const NAME_BYTES: usize = 255;
-const DATA_START: usize = NAME_START + NAME_BYTES;
+const SHORT_NAME_BYTES: usize = 255;
+// 一个合法 Windows 文件名最多 255 个 UTF-16 单元，转 UTF-8 后最多占 765 字节。
+pub(super) const NAME_BYTES: usize = 3 * SHORT_NAME_BYTES;
 const HASH_START: usize = PACKET_BYTES - 32;
 
-/// 一个满载 VFT1 帧中使用者文件的净字节数（已扣除定位、纠错、元数据和校验）。
-pub const PAYLOAD_BYTES: usize = HASH_START - DATA_START;
+/// 使用短名称布局 (VFT1) 时，一个满载帧的净文件字节数。
+pub const PAYLOAD_BYTES: usize = Layout::Short.capacity();
+
+#[derive(Clone, Copy)]
+pub(super) enum Layout {
+    Short,
+    Long,
+}
+
+impl Layout {
+    pub(super) fn for_name(name: &[u8]) -> Self {
+        if name.len() <= SHORT_NAME_BYTES {
+            Self::Short
+        } else {
+            Self::Long
+        }
+    }
+
+    const fn data_start(self) -> usize {
+        NAME_START + match self {
+            Self::Short => SHORT_NAME_BYTES,
+            Self::Long => NAME_BYTES,
+        }
+    }
+
+    pub(super) const fn capacity(self) -> usize {
+        HASH_START - self.data_start()
+    }
+
+    pub(super) fn frame_count(self, total: usize) -> usize {
+        total.div_ceil(self.capacity()).max(1)
+    }
+}
 
 pub(super) type Bytes = [u8; PACKET_BYTES];
 pub(super) type Word = [u8; WORD_BYTES];
@@ -27,40 +58,55 @@ pub(super) struct Frame<'a> {
     pub(super) name: &'a [u8],
     pub(super) digest: [u8; 32],
     pub(super) payload: &'a [u8],
-}
-
-pub(super) fn frame_count(total: usize) -> usize {
-    total.div_ceil(PAYLOAD_BYTES).max(1)
+    pub(super) layout: Layout,
 }
 
 pub(super) fn encode(name: &[u8], payload: &[u8], digest: [u8; 32], index: usize) -> Bytes {
     let mut bytes = [0; PACKET_BYTES];
-    bytes[..4].copy_from_slice(MAGIC);
-    // 调用方已检查文件大小、帧索引和名称；VFT1 固定以小端写入。
+    let layout = Layout::for_name(name);
+    bytes[..4].copy_from_slice(match layout {
+        Layout::Short => b"VFT1",
+        Layout::Long => b"VFT2",
+    });
+    // 调用方已检查文件大小、帧索引和名称；固定以小端写入。
     bytes[4..8].copy_from_slice(&payload.len().to_le_bytes()[..4]);
     bytes[8..12].copy_from_slice(&index.to_le_bytes()[..4]);
     bytes[12..44].copy_from_slice(&digest);
     bytes[44..46].copy_from_slice(&name.len().to_le_bytes()[..2]);
     bytes[NAME_START..NAME_START + name.len()].copy_from_slice(name);
-    let start = index * PAYLOAD_BYTES;
-    let chunk = &payload[start..(start + PAYLOAD_BYTES).min(payload.len())];
-    bytes[DATA_START..DATA_START + chunk.len()].copy_from_slice(chunk);
+    let capacity = layout.capacity();
+    let start = index * capacity;
+    let chunk = &payload[start..(start + capacity).min(payload.len())];
+    let data_start = layout.data_start();
+    bytes[data_start..data_start + chunk.len()].copy_from_slice(chunk);
     seal(&mut bytes);
     bytes
 }
 
 pub(super) fn decode(bytes: &Bytes) -> Option<Frame<'_>> {
-    if &bytes[..4] != MAGIC || Sha256::digest(&bytes[..HASH_START]).as_slice() != &bytes[HASH_START..] {
+    let layout = match &bytes[..4] {
+        b"VFT1" => Layout::Short,
+        b"VFT2" => Layout::Long,
+        _ => return None,
+    };
+    if Sha256::digest(&bytes[..HASH_START]).as_slice() != &bytes[HASH_START..] {
         return None;
     }
     let name_length = usize::from(u16::from_le_bytes(bytes[44..46].try_into().ok()?));
-    let name = bytes[NAME_START..DATA_START].get(..name_length).unwrap_or_default();
+    let data_start = layout.data_start();
+    // 同一文件名只能使用一种分片大小，防止不同布局的分片混入同一次接收。
+    let name = if matches!(layout, Layout::Long) && name_length <= SHORT_NAME_BYTES {
+        &[]
+    } else {
+        bytes[NAME_START..data_start].get(..name_length).unwrap_or_default()
+    };
     Some(Frame {
         total: usize::try_from(u32::from_le_bytes(bytes[4..8].try_into().ok()?)).ok()?,
         index: usize::try_from(u32::from_le_bytes(bytes[8..12].try_into().ok()?)).ok()?,
         digest: bytes[12..44].try_into().ok()?,
         name,
-        payload: &bytes[DATA_START..HASH_START],
+        payload: &bytes[data_start..HASH_START],
+        layout,
     })
 }
 

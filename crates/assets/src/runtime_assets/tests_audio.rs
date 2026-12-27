@@ -224,7 +224,7 @@ fn audio_download_uses_only_receipt_pin_and_reuses_complete_install() {
     assert_eq!(fixture.requests.len(), 1, "完整音频资产不得重复联网");
     let mut local_progress = Vec::new();
     assert_eq!(
-        super::download_audio_runtime(&AtomicBool::new(false), |message| local_progress.push(message))
+        super::download_audio_runtime(&std::sync::Arc::new(AtomicBool::new(false)), |message| local_progress.push(message))
             .unwrap(),
         original
     );
@@ -413,6 +413,69 @@ fn migration_warning_without_previous_dir_errors() {
     assert!(error.contains("没有可继续使用"), "{error}");
 }
 
+#[test]
+fn reinstalled_bundle_reuses_retained_audio_without_old_engine() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("uninstalled");
+    let bundle = guard.root.path().join("replacement");
+    fixture.write_audio(&old);
+    fixture.prepare_migration_base(&bundle);
+    fs::write(old.join("private.txt"), b"not an asset").unwrap();
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    let mut activated = false;
+    let current = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |_| {},
+        |root, preserve_media| {
+            assert!(!preserve_media, "旧引擎不存在，不可当作在用引擎");
+            assert_eq!(fs::read(root.join("ffmpeg/avcodec-63.dll")).unwrap(), b"codec");
+            activated = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(activated);
+    assert_eq!(current, bundle.canonicalize().unwrap());
+    assert!(!current.join("private.txt").exists());
+    assert_eq!(fs::read(old.join("private.txt")).unwrap(), b"not an asset");
+}
+
+#[test]
+fn unreadable_partial_source_keeps_old_directory_and_allows_later_retry() {
+    let guard = redirect_component_env();
+    let fixture = AudioFixture::new();
+    let old = guard.root.path().join("partial");
+    let bundle = guard.root.path().join("replacement");
+    fixture.prepare_migration_base(&old);
+    fixture.prepare_migration_base(&bundle);
+    let member = old.join("ffmpeg/avcodec-63.dll");
+    fs::create_dir_all(&member).unwrap();
+    guard.set_runtime_dir(&old);
+    guard.set_bundled_dir(&bundle);
+    let mut messages = Vec::new();
+    let active = super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |message| messages.push(message),
+        |_, _| panic!("无法核对原资产时不能提交"),
+    )
+    .unwrap();
+    assert_eq!(active, old);
+    assert!(messages.iter().any(|message| message.contains("无法核对") && message.contains("avcodec-63.dll")));
+    assert!(!bundle.join("ffmpeg/avcodec-63.dll").exists());
+
+    fs::remove_dir(&member).unwrap();
+    fs::write(&member, b"codec").unwrap();
+    super::migrate_bundled_runtime_with_activation(
+        &AtomicBool::new(false),
+        |_| {},
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(fs::read(bundle.join("ffmpeg/avcodec-63.dll")).unwrap(), b"codec");
+    assert!(!bundle.join("models/vad/silero_vad.onnx").exists());
+}
 #[test]
 fn bundled_migration_copies_only_compatible_members_and_preserves_source() {
     let guard = redirect_component_env();

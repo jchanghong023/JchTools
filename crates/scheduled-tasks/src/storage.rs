@@ -1,9 +1,8 @@
 use crate::{IntervalUnit, RunLog, RunRecord, Snapshot, Task, TaskStatus};
-use fs2::FileExt;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, String>;
@@ -214,6 +213,10 @@ fn validate(task: &Task) -> Result<()> {
 }
 
 pub(crate) fn save(task: &Task) -> Result<i64> {
+    save_edit(task, true)
+}
+
+pub(crate) fn save_edit(task: &Task, update_enabled: bool) -> Result<i64> {
     validate(task)?;
     let mut db = open()?;
     let tx = db
@@ -242,7 +245,8 @@ pub(crate) fn save(task: &Task) -> Result<i64> {
             .optional()
             .map_err(|_| "无法读取定时任务")?;
         let (enabled, old_next) = old.ok_or("定时任务不存在")?;
-        let next = if task.enabled {
+        let new_enabled = if update_enabled { task.enabled } else { enabled };
+        let next = if new_enabled {
             if enabled {
                 old_next.or(Some(now().saturating_add(period(task)?)))
             } else {
@@ -253,7 +257,7 @@ pub(crate) fn save(task: &Task) -> Result<i64> {
         };
         tx.execute(
             "UPDATE tasks SET config=?1,enabled=?2,next_run=?3 WHERE id=?4",
-            params![config, task.enabled, next, task.id],
+            params![config, new_enabled, next, task.id],
         )
         .map_err(|_| "无法保存定时任务")?;
         task.id
@@ -364,16 +368,16 @@ pub(crate) fn request_run(id: i64) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn request_stop(id: i64) -> Result<()> {
+pub(crate) fn request_stop(id: i64, run_id: i64) -> Result<()> {
     let db = open()?;
     let changed = db
         .execute(
-            "UPDATE tasks SET stop=1 WHERE id=?1 AND running_run IS NOT NULL",
-            [id],
+            "UPDATE tasks SET stop=1 WHERE id=?1 AND running_run=?2",
+            params![id, run_id],
         )
         .map_err(|_| "无法请求停止任务")?;
     if changed == 0 {
-        return Err("任务不存在或当前没有正在执行的任务".into());
+        return Err("原执行已结束，请刷新后查看当前状态".into());
     }
     Ok(())
 }
@@ -400,6 +404,8 @@ impl Observer {
 }
 
 fn list(db: &Connection) -> Result<Snapshot> {
+    let (active, pid) = crate::service::status()?;
+    let running = active && pid.is_some();
     let mut statement = db.prepare_cached("SELECT t.id,t.config,t.enabled,t.next_run,t.running_run,(SELECT status FROM runs r WHERE r.task_id=t.id AND r.status<>'运行中' ORDER BY r.id DESC LIMIT 1) FROM tasks t ORDER BY t.id").map_err(|_| "无法读取任务列表")?;
     let rows = statement
         .query_map([], |r| {
@@ -416,16 +422,21 @@ fn list(db: &Connection) -> Result<Snapshot> {
     let mut tasks = Vec::new();
     for row in rows {
         let (id, config, enabled, next_run, run, last) = row.map_err(|_| "无法读取任务列表")?;
-        let running = run.is_some();
+        let running_run = run.filter(|_| running);
+        let current_status = match (running, run) {
+            (true, Some(_)) => "运行中",
+            (false, Some(_)) => "等待恢复",
+            _ => "空闲",
+        };
         tasks.push(TaskStatus {
             task: decode(&config, id, enabled)?,
-            running,
-            current_status: if running { "运行中" } else { "空闲" }.into(),
+            running: running_run.is_some(),
+            running_run,
+            current_status: current_status.into(),
             last_result: last.unwrap_or_default(),
             next_run,
         });
     }
-    let (running, pid) = crate::service::status()?;
     Ok(Snapshot {
         running,
         pid,
@@ -447,10 +458,11 @@ fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         command: row.get(8)?,
         working_directory: row.get(9)?,
         truncated: row.get(10)?,
+        launch_failure: row.get(11)?,
     })
 }
-const RECORD_COLUMNS: &str =
-    "id,task_id,started,ended,duration,trigger,status,exit_code,command,directory,truncated";
+const RECORD_COLUMNS: &str = "id,task_id,started,ended,duration,trigger,status,exit_code,command,directory,truncated,\
+    (SELECT detail FROM run_launch_failures WHERE run_id=runs.id)";
 
 fn history(db: &Connection, id: i64) -> Result<Vec<RunRecord>> {
     let mut stmt = db
@@ -510,21 +522,37 @@ fn decode_log(bytes: Vec<u8>, is_cmd: bool) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn read_log(db: &Connection, id: i64) -> Result<RunLog> {
-    // 日志文件与截断标记在同一把锁内发布和读取，避免读到新尾部却拿到旧标记。
-    let file = match File::open(log_path(id)?) {
-        Ok(file) => {
-            FileExt::lock_shared(&file).map_err(|_| "无法锁定执行日志")?;
-            Some(file)
+fn decode_log_tail(bytes: Vec<u8>, is_cmd: bool, truncated: bool) -> String {
+    if truncated {
+        let offset = bytes.iter().take(3).take_while(|&&byte| byte & 0xc0 == 0x80).count();
+        if offset != 0 {
+            if let Ok(valid) = std::str::from_utf8(&bytes[offset..]) {
+                // A split character must not turn an otherwise UTF-8 tail into OEM text.
+                // Without any complete multibyte characters, keep the normal OEM fallback.
+                if !is_cmd || !valid.is_ascii() {
+                    return valid.to_owned();
+                }
+            }
         }
+    }
+    decode_log(bytes, is_cmd)
+}
+
+// Valid old lengths never exceed the output limit. Tagged snapshots carry their own flag.
+const LOG_FORMAT: u64 = 1 << 63;
+const LOG_TRUNCATED: u64 = 1 << 62;
+
+fn read_log(db: &Connection, id: i64) -> Result<RunLog> {
+    let file = match File::open(log_path(id)?) {
+        Ok(file) => Some(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(_) => return Err("无法读取执行日志".into()),
     };
-    let (record, config): (RunRecord, String) = db
+    let (mut record, config): (RunRecord, String) = db
         .query_row(
             &format!("SELECT {RECORD_COLUMNS},config FROM runs WHERE id=?1"),
             [id],
-            |row| Ok((record(row)?, row.get(11)?)),
+            |row| Ok((record(row)?, row.get(12)?)),
         )
         .optional()
         .map_err(|_| "无法读取执行日志")?
@@ -536,30 +564,30 @@ fn read_log(db: &Connection, id: i64) -> Result<RunLog> {
             stderr: String::new(),
         });
     };
-    let result = (|| -> Result<(Vec<u8>, Vec<u8>)> {
-        if file.metadata().map_err(|_| "无法读取执行日志")?.len() == 0 {
-            return Ok((Vec::new(), Vec::new()));
-        }
+    let size = file.metadata().map_err(|_| "无法读取执行日志")?.len();
+    let (stdout, stderr) = if size == 0 {
+        (Vec::new(), Vec::new())
+    } else {
         let mut header = [0_u8; 8];
         file.read_exact(&mut header)
             .map_err(|_| "无法读取执行日志")?;
-        let stdout_len = usize::try_from(u64::from_le_bytes(header)).map_err(|_| "执行日志损坏")?;
-        let size = file.metadata().map_err(|_| "无法读取执行日志")?.len();
+        let mut length = u64::from_le_bytes(header);
+        if length & LOG_FORMAT != 0 {
+            record.truncated = length & LOG_TRUNCATED != 0;
+            length &= !(LOG_FORMAT | LOG_TRUNCATED);
+        }
+        let stdout_len = usize::try_from(length).map_err(|_| "执行日志损坏")?;
         let body_len = usize::try_from(size.checked_sub(8).ok_or("执行日志损坏")?)
             .map_err(|_| "执行日志损坏")?;
         if body_len > 1_000_000 || stdout_len > body_len {
             return Err("执行日志损坏".into());
         }
-        let mut stdout = vec![0; stdout_len];
-        let mut stderr = vec![0; body_len - stdout_len];
+        let (mut stdout, mut stderr) = (vec![0; stdout_len], vec![0; body_len - stdout_len]);
         file.read_exact(&mut stdout)
+            .and_then(|()| file.read_exact(&mut stderr))
             .map_err(|_| "无法读取执行日志")?;
-        file.read_exact(&mut stderr)
-            .map_err(|_| "无法读取执行日志")?;
-        Ok((stdout, stderr))
-    })();
-    let _ = FileExt::unlock(&file);
-    let (stdout, stderr) = result?;
+        (stdout, stderr)
+    };
     #[cfg(windows)]
     let is_cmd = serde_json::from_str::<Task>(&config)
         .map_err(|_| "定时任务配置损坏")?
@@ -570,9 +598,9 @@ fn read_log(db: &Connection, id: i64) -> Result<RunLog> {
     #[cfg(not(windows))]
     let is_cmd = false;
     Ok(RunLog {
+        stdout: decode_log_tail(stdout, is_cmd, record.truncated),
+        stderr: decode_log_tail(stderr, is_cmd, record.truncated),
         record,
-        stdout: decode_log(stdout, is_cmd),
-        stderr: decode_log(stderr, is_cmd),
     })
 }
 
@@ -596,6 +624,7 @@ pub(crate) fn recover() -> Result<()> {
             .map_err(|_| "无法读取中断记录")?;
         for row in rows {
             let (run_id, task_id, started) = row.map_err(|_| "无法读取中断记录")?;
+            remove_pending(&log_path(run_id)?.with_extension("pending"));
             tracing::warn!(
                 event = "scheduled_run_interrupted",
                 task_id,
@@ -611,7 +640,7 @@ pub(crate) fn recover() -> Result<()> {
         [],
     )
     .map_err(|_| "无法恢复中断记录")?;
-    tx.execute("UPDATE tasks SET running_run=NULL,stop=0", [])
+    tx.execute("UPDATE tasks SET running_run=NULL,stop=0,manual=0", [])
         .map_err(|_| "无法恢复任务状态")?;
     {
         let mut stmt = tx.prepare("SELECT id,config,next_run FROM tasks WHERE enabled=1 AND next_run IS NOT NULL AND next_run<=?1").map_err(|_| "无法恢复执行计划")?;
@@ -635,7 +664,16 @@ pub(crate) fn recover() -> Result<()> {
             .map_err(|_| "无法恢复执行计划")?;
         }
     }
-    tx.commit().map_err(|_| "无法提交任务恢复".into())
+    tx.commit().map_err(|_| "无法提交任务恢复")?;
+    cleanup_expired(&db);
+    Ok(())
+}
+
+pub(crate) fn discard_manual() -> Result<()> {
+    open()?
+        .execute("UPDATE tasks SET manual=0 WHERE manual=1", [])
+        .map(|_| ())
+        .map_err(|_| "无法作废未开始的立即执行请求".into())
 }
 
 fn advance(next: i64, period: i64, current: i64) -> i64 {
@@ -647,16 +685,21 @@ pub(crate) struct Start {
     pub task: Task,
     pub run_id: i64,
     pub started: i64,
+    pub inherited_directory: Option<PathBuf>,
 }
 
 pub(crate) fn poll() -> Result<Vec<Start>> {
+    poll_in(std::env::current_dir)
+}
+
+fn poll_in(current_dir: impl Fn() -> std::io::Result<PathBuf>) -> Result<Vec<Start>> {
     let mut db = open_poll()?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "无法调度定时任务")?;
     let current = now();
     let mut starts = Vec::new();
-    let mut expired = Vec::new();
+    let mut expired = false;
     {
         let mut stmt = tx.prepare("SELECT id,config,enabled,next_run,running_run,manual FROM tasks WHERE manual=1 OR (enabled=1 AND next_run<=?1)").map_err(|_| "无法读取执行计划")?;
         let rows = stmt
@@ -692,38 +735,62 @@ pub(crate) fn poll() -> Result<Vec<Start>> {
                 continue;
             }
             let trigger = if manual { "手动" } else { "周期" };
+            let inherited_directory = if task.working_directory.is_empty() {
+                current_dir().ok()
+            } else {
+                None
+            };
+            let directory = inherited_directory.as_deref().map_or_else(
+                || std::borrow::Cow::Borrowed(task.working_directory.as_str()),
+                Path::to_string_lossy,
+            );
             let snapshot = serde_json::to_string(&task).map_err(|_| "无法保存执行配置快照")?;
-            tx.execute("INSERT INTO runs(task_id,started,trigger,status,command,directory,config) VALUES(?1,?2,?3,'运行中',?4,?5,?6)", params![id,current,trigger,task.command,task.working_directory,snapshot]).map_err(|_| "无法创建执行记录")?;
+            tx.execute("INSERT INTO runs(task_id,started,trigger,status,command,directory,config) VALUES(?1,?2,?3,'运行中',?4,?5,?6)", params![id,current,trigger,task.command,directory.as_ref(),snapshot]).map_err(|_| "无法创建执行记录")?;
             let run_id = tx.last_insert_rowid();
             tx.execute(
                 "UPDATE tasks SET running_run=?1,stop=0 WHERE id=?2",
                 params![run_id, id],
             )
             .map_err(|_| "无法登记执行状态")?;
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT id FROM runs WHERE task_id=?1 ORDER BY id DESC LIMIT -1 OFFSET 100",
-                    )
-                    .map_err(|_| "无法读取过期执行记录")?;
-                let rows = stmt
-                    .query_map([id], |row| row.get::<_, i64>(0))
-                    .map_err(|_| "无法读取过期执行记录")?;
-                for row in rows {
-                    expired.push((id, row.map_err(|_| "无法读取过期执行记录")?));
-                }
+            let queued = tx.execute(
+                "INSERT INTO expired_run_logs(run_id,task_id)
+                 SELECT id,task_id FROM runs WHERE task_id=?1 ORDER BY id DESC LIMIT -1 OFFSET 100",
+                [id],
+            ).map_err(|_| "无法登记过期执行日志")?;
+            if queued != 0 {
+                tx.execute("DELETE FROM runs WHERE task_id=?1 AND id IN (SELECT run_id FROM expired_run_logs)", [id])
+                    .map_err(|_| "无法清理过期执行记录")?;
+                expired = true;
             }
-            tx.execute("DELETE FROM runs WHERE task_id=?1 AND id NOT IN (SELECT id FROM runs WHERE task_id=?1 ORDER BY id DESC LIMIT 100)",[id]).map_err(|_| "无法清理过期执行记录")?;
             starts.push(Start {
                 task,
                 run_id,
                 started: current,
+                inherited_directory,
             });
         }
     }
     tx.commit().map_err(|_| "无法提交执行计划")?;
-    for (task_id, run_id) in expired {
-        if remove_log(run_id).is_err() {
+    if expired {
+        cleanup_expired(&db);
+    }
+    Ok(starts)
+}
+
+fn cleanup_expired(db: &Connection) {
+    let pending = (|| {
+        let mut statement = db.prepare("SELECT task_id,run_id FROM expired_run_logs ORDER BY run_id")?;
+        let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    })();
+    let Ok(pending) = pending else {
+        tracing::warn!(event = "scheduled_log_cleanup_read_failed", "无法读取待清理的执行日志");
+        return;
+    };
+    for (task_id, run_id) in pending {
+        if remove_log(run_id).is_err()
+            || db.execute("DELETE FROM expired_run_logs WHERE run_id=?1", [run_id]).is_err()
+        {
             tracing::warn!(
                 event = "scheduled_log_cleanup_failed",
                 task_id,
@@ -733,7 +800,6 @@ pub(crate) fn poll() -> Result<Vec<Start>> {
             );
         }
     }
-    Ok(starts)
 }
 
 pub(crate) fn stop_requested(task_id: i64, run_id: i64) -> Result<bool> {
@@ -749,10 +815,16 @@ pub(crate) fn stop_requested(task_id: i64, run_id: i64) -> Result<bool> {
 }
 
 pub(crate) struct LogWriter {
-    file: File,
-    db: Connection,
-    run_id: i64,
-    truncated: bool,
+    path: PathBuf,
+    pending: PathBuf,
+}
+
+fn remove_pending(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(event = "scheduled_log_staging_cleanup_failed", "无法清理未发布的任务日志");
+        }
+    }
 }
 
 impl LogWriter {
@@ -760,48 +832,35 @@ impl LogWriter {
         let path = log_path(run_id)?;
         std::fs::create_dir_all(path.parent().ok_or("无法创建日志目录")?)
             .map_err(|_| "无法创建日志目录")?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|_| "无法创建执行日志")?;
         Ok(Self {
-            file,
-            db: open()?,
-            run_id,
-            truncated: false,
+            pending: path.with_extension("pending"),
+            path,
         })
     }
 
     pub(crate) fn write(&mut self, stdout: &[u8], stderr: &[u8], truncated: bool) -> Result<()> {
-        FileExt::lock_exclusive(&self.file).map_err(|_| "无法锁定执行日志")?;
-        let result = (|| -> std::io::Result<()> {
-            self.file.seek(SeekFrom::Start(0))?;
-            self.file.write_all(&(stdout.len() as u64).to_le_bytes())?;
-            self.file.write_all(stdout)?;
-            self.file.write_all(stderr)?;
-            self.file
-                .set_len(8 + stdout.len() as u64 + stderr.len() as u64)?;
-            Ok(())
-        })();
-        let result = result
-            .map_err(|_| "无法保存执行日志".to_owned())
-            .and_then(|()| {
-                if truncated && !self.truncated {
-                    self.db
-                        .execute("UPDATE runs SET truncated=1 WHERE id=?1", [self.run_id])
-                        .map_err(|_| "无法保存执行日志截断状态")?;
-                    self.truncated = true;
-                }
-                Ok(())
-            });
-        let _ = FileExt::unlock(&self.file);
-        result
+        let header = LOG_FORMAT | (stdout.len() as u64) | if truncated { LOG_TRUNCATED } else { 0 };
+        self.replace(|file| {
+            file.write_all(&header.to_le_bytes())?;
+            file.write_all(stdout)?;
+            file.write_all(stderr)
+        })
+    }
+
+    fn replace(&self, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&self.pending)
+            .map_err(|_| "无法暂存执行日志")?;
+        let result = write(&mut file);
+        drop(file);
+        let result = result.and_then(|()| std::fs::rename(&self.pending, &self.path));
+        if result.is_err() {
+            remove_pending(&self.pending);
+        }
+        result.map_err(|_| "无法保存执行日志".into())
     }
 }
 
+#[cfg(test)]
 pub(crate) fn finish(
     task_id: i64,
     run_id: i64,
@@ -810,7 +869,19 @@ pub(crate) fn finish(
     status: &str,
     exit_code: Option<i32>,
 ) -> Result<()> {
-    let mut db = open()?;
+    finish_with(&mut open()?, task_id, run_id, started..ended, status, exit_code, None)
+}
+
+pub(crate) fn finish_with(
+    db: &mut Connection,
+    task_id: i64,
+    run_id: i64,
+    time: std::ops::Range<i64>,
+    status: &str,
+    exit_code: Option<i32>,
+    launch_failure: Option<&str>,
+) -> Result<()> {
+    let ended = time.end;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| "无法更新执行结果")?;
@@ -818,13 +889,30 @@ pub(crate) fn finish(
         "UPDATE runs SET ended=?1,duration=?2,status=?3,exit_code=?4 WHERE id=?5",
         params![
             ended,
-            ended.saturating_sub(started),
+            ended.saturating_sub(time.start),
             status,
             exit_code,
             run_id
         ],
     )
     .map_err(|_| "无法保存执行结果")?;
+    if let Some(detail) = launch_failure {
+        tx.execute(
+            "INSERT INTO run_launch_failures(run_id,detail) VALUES(?1,?2)",
+            params![run_id, detail],
+        ).map_err(|_| "无法保存启动失败原因")?;
+    }
+    // A trigger crossed while busy must be skipped even if dispatch could not poll then.
+    let due: Option<(String, i64)> = tx.query_row(
+        "SELECT config,next_run FROM tasks WHERE id=?1 AND running_run=?2 AND enabled=1 AND next_run<=?3",
+        params![task_id, run_id, ended],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(|_| "无法读取到期执行计划")?;
+    if let Some((config, next)) = due {
+        let next = advance(next, period(&decode(&config, task_id, true)?)?, ended);
+        tx.execute("UPDATE tasks SET next_run=?1 WHERE id=?2", params![next, task_id])
+            .map_err(|_| "无法推进执行计划")?;
+    }
     tx.execute(
         "UPDATE tasks SET running_run=NULL,stop=0 WHERE id=?1 AND running_run=?2",
         params![task_id, run_id],

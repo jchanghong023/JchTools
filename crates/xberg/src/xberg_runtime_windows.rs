@@ -51,7 +51,7 @@ struct PendingRequest {
     cancel_requested: bool,
 }
 type Pending = Arc<Mutex<HashMap<String, PendingRequest>>>;
-const BROKER_PROTOCOL: u64 = 4;
+const BROKER_PROTOCOL: u64 = 5;
 
 #[rustfmt::skip]
 #[warn(

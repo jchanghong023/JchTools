@@ -1,8 +1,8 @@
-use super::boundaries::{excluded_destination, member_excluded, DestinationParents, GitBoundaries};
+use super::boundaries::{excluded_destination, DestinationParents, GitBoundaries};
 use super::names::DecodedFileName;
 use super::observe::observe_archive;
 use super::space::volume_scope_allowed;
-use super::volumes::{numbered_entry, rar_part_stem, volume_set};
+use super::volumes::{volume_family_key, volume_set};
 use anyhow::{bail, ensure, Context, Result};
 use jchtools_file_core::{
     fsutil, rules,
@@ -21,7 +21,10 @@ pub(super) fn plan_directory_renames(
     control: &jchtools_file_core::control::Control,
     stage_content: &Path,
     base: &Path,
-    final_directories: &mut HashSet<String>,
+    root: &Path,
+    parents: &mut DestinationParents,
+    git: &mut GitBoundaries,
+    new_git_roots: &HashSet<String>,
 ) -> Result<HashMap<String, String>> {
     let mut dir_renames: HashMap<String, String> = HashMap::new();
     let mut reserved = HashSet::new();
@@ -51,15 +54,17 @@ pub(super) fn plan_directory_renames(
             Ok(base.join(fsutil::safe_relative(&rel)?))
         };
         let destination = join(name)?;
+        if git.system_blocked(root, &destination)? || parents.excluded(&fsutil::relative_string(root, &destination)?) {
+            continue;
+        }
         let occupancy = classify_occupancy(&destination)?;
         let protected_directory = matches!(occupancy, Occupancy::PlainDir)
-            && (destination
-                .file_name()
-                .is_some_and(|name| name == QUARANTINE_DIR_NAME)
+            && (new_git_roots.contains(&fsutil::fold_rel(&rel))
+                || name.eq_ignore_ascii_case(QUARANTINE_DIR_NAME)
                 || fsutil::is_git_root(&destination)?
                 || fsutil::is_extraction_workspace(&destination)?);
         if !protected_directory && !matches!(occupancy, Occupancy::Blocked) {
-            final_directories.insert(fsutil::fold_rel(&fsutil::path_string(&destination)?));
+            parents.reserved_directories.insert(fsutil::fold_rel(&fsutil::path_string(&destination)?));
             // 目标空闲或普通目录可合入；Git、隔离容器与有所有权标记的工作区另选新目录名。
             continue;
         }
@@ -72,12 +77,15 @@ pub(super) fn plan_directory_renames(
                 format!("{parent_dest}/{candidate}")
             };
             // 正式位置尚未合入：同包原名与已规划的新名也占位，不能把不同目录混为一棵树。
+            let candidate_target = join(&candidate)?;
             if !reserved.contains(&fsutil::fold_rel(&candidate_rel))
+                && !parents.excluded(&fsutil::relative_string(root, &candidate_target)?)
+                && !git.system_blocked(root, &candidate_target)?
                 && matches!(
                     classify_occupancy(&entry.path().with_file_name(&candidate))?,
                     Occupancy::Free
                 )
-                && matches!(classify_occupancy(&join(&candidate)?)?, Occupancy::Free)
+                && matches!(classify_occupancy(&candidate_target)?, Occupancy::Free)
             {
                 new_rel = Some(candidate_rel);
                 break;
@@ -89,28 +97,12 @@ pub(super) fn plan_directory_renames(
             );
         };
         reserved.insert(fsutil::fold_rel(&new_rel));
-        final_directories.insert(fsutil::fold_rel(&fsutil::path_string(
+        parents.reserved_directories.insert(fsutil::fold_rel(&fsutil::path_string(
             &base.join(fsutil::safe_relative(&new_rel)?),
         )?));
         dir_renames.insert(fsutil::fold_rel(&rel), new_rel);
     }
     Ok(dir_renames)
-}
-
-fn volume_family_key(name: &str) -> Option<String> {
-    if let Some(key) = rules::archive_entry_key(name) {
-        return Some(key);
-    }
-    let lower = name.to_ascii_lowercase();
-    if let Some(stem) = rar_part_stem(&lower) {
-        return rules::archive_entry_key(&format!("{stem}.part1.rar"));
-    }
-    if numbered_entry(&lower) {
-        let (stem, _) = name.rsplit_once('.')?;
-        return rules::archive_entry_key(&format!("{stem}.001"));
-    }
-    let tail = rules::old_style_tail(&lower)?;
-    rules::archive_entry_key(&format!("{}.{}", tail.stem, tail.main_ext))
 }
 
 /// X-04/X-10：新解出的同族卷统一占位、统一改主体，不能与旧目录里的卷拼接。
@@ -120,7 +112,7 @@ pub(super) fn plan_volume_renames(
     base: &Path,
     directories: &HashMap<String, String>,
     decoded_names: &HashMap<String, DecodedFileName>,
-    exclusions: &rules::Exclusions,
+    parents: &DestinationParents,
     git: &mut GitBoundaries,
 ) -> Result<HashMap<String, PathBuf>> {
     let mut families: BTreeMap<(PathBuf, String, usize), Vec<(String, PathBuf)>> = BTreeMap::new();
@@ -151,7 +143,8 @@ pub(super) fn plan_volume_renames(
         };
         let parent = destination.parent().context("分卷成员缺少父目录")?;
         let root_rel = fsutil::relative_string(&job.root, parent)?;
-        if member_excluded(exclusions, &root_rel)
+        if parents.excluded(&root_rel)
+            || git.system_blocked(&job.root, &destination)?
             || excluded_destination(&job.root, parent, &job.config, git)?
         {
             continue;
@@ -164,6 +157,10 @@ pub(super) fn plan_volume_renames(
             ))
             .or_default()
             .push((relative, destination));
+    }
+    let mut planned: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    for (parent, key, _) in families.keys() {
+        planned.entry(parent.clone()).or_default().insert(key.clone());
     }
     let mut existing: HashMap<PathBuf, HashSet<String>> = HashMap::new();
     let mut renames = HashMap::new();
@@ -182,33 +179,12 @@ pub(super) fn plan_volume_renames(
                 continue;
             }
         }
-        if !existing.contains_key(&parent) {
-            let mut keys = HashSet::new();
-            match fs::read_dir(&parent) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let entry = entry?;
-                        if let Some(name) = entry.file_name().to_str() {
-                            if let Some(key) = volume_family_key(name) {
-                                keys.insert(key);
-                            }
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            existing.insert(parent.clone(), keys);
-        }
-        if !existing
-            .get(&parent)
-            .is_some_and(|keys| keys.contains(&key))
-        {
-            // 同一归档中的重复卷族也不能拼接：先占住本组的原始主体。
-            existing
-                .get_mut(&parent)
-                .context("缺少卷族占位")?
-                .insert(key);
+        let keys = match existing.entry(parent.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(occupied_volume_families(&parent)?),
+        };
+        // 同一归档中的重复卷族也不能拼接：先占住本组的原始主体。
+        if keys.insert(key) {
             continue;
         }
         // 成员目标名统一拆成 (stem, suffix) 对，交给整族统一改名骨架规划；
@@ -224,18 +200,21 @@ pub(super) fn plan_volume_renames(
                 Ok((stem.to_string(), suffix.to_string()))
             })
             .collect::<Result<Vec<_>>>()?;
-        let targets = allocate_uniform_group(&parent, &pairs, false, &reserved)?
-            .context("无法为完整新分卷族分配统一合法主体")?;
+        let targets = allocate_uniform_group(&parent, &pairs, false, |target, name| {
+            Ok(!reserved.contains(&fsutil::fold_rel(&fsutil::path_string(target)?))
+                && !parents.excluded(&fsutil::relative_string(&job.root, target)?)
+                && !volume_family_key(name).is_some_and(|family| {
+                    keys.contains(&family)
+                        || planned.get(&parent).is_some_and(|names| names.contains(&family))
+                }))
+        })?.context("无法为完整新分卷族分配符合范围且不冲突的主体")?;
         let target_family = targets
             .first()
             .and_then(|target| target.file_name())
             .and_then(|name| name.to_str())
             .and_then(volume_family_key)
             .context("分卷新主体无效")?;
-        existing
-            .get_mut(&parent)
-            .context("缺少卷族占位")?
-            .insert(target_family);
+        keys.insert(target_family);
         for ((relative, _), target) in members.into_iter().zip(targets) {
             reserved.insert(fsutil::fold_rel(&fsutil::path_string(&target)?));
             renames.insert(relative, target);
@@ -306,20 +285,29 @@ fn family_candidate_stem(stem: &str, max_suffix_units: usize, index: u64) -> Res
     Ok(candidate)
 }
 
-/// 整族统一改名的共用规划骨架（X-04/X-06/X-10）：先试原名（可选）或按序号生成
-/// 统一主体，逐成员拼 stem+suffix 并校验，组内候选去重，classify_occupancy
-/// 全组空闲才采用，任一成员被占用即整组换下一序号。
-/// `try_original_first` 同时区分两条调用路径的原有差异，行为不得混用：
-/// - true（隔离路径）：先试原名；claimed 用原样候选名去重；ends_with 文案为隔离口径。
-/// - false（合入路径）：直接从序号 1 开始；claimed 与 reserved 同用 fold_rel 后的
-///   全路径键去重；ends_with 文案为分卷口径。
-///
-/// 返回 None 表示找不到整组可用的序号；错误上下文由调用方补充。
+fn occupied_volume_families(dir: &Path) -> Result<HashSet<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut keys = HashSet::new();
+    for entry in entries {
+        if let Some(name) = entry?.file_name().to_str() {
+            if let Some(key) = volume_family_key(name) {
+                keys.insert(key);
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// 逐候选整组检查命名族、路径保护与占用，所有卷共用最小可用序号。
 fn allocate_uniform_group(
     dir: &Path,
     members: &[(String, String)],
     try_original_first: bool,
-    reserved: &HashSet<String>,
+    allowed: impl Fn(&Path, &str) -> Result<bool>,
 ) -> Result<Option<Vec<PathBuf>>> {
     if members.is_empty() {
         return Ok(Some(Vec::new()));
@@ -336,33 +324,14 @@ fn allocate_uniform_group(
         let mut targets = Vec::with_capacity(members.len());
         let mut claimed = HashSet::new();
         for (stem, ext) in members {
-            let candidate = match &common_stem {
-                None => format!("{stem}{ext}"),
-                Some(stem) => format!("{stem}{ext}"),
-            };
-            if try_original_first {
-                ensure!(
-                    candidate.ends_with(ext),
-                    "隔离目标无法完整保留分卷后缀：{ext}"
-                );
-            } else {
-                ensure!(candidate.ends_with(ext), "分卷冲突目标无法保留完整后缀");
-            }
+            let stem = common_stem.as_ref().unwrap_or(stem);
+            let candidate = format!("{stem}{ext}");
             fsutil::validate_component(&candidate)?;
             let target = dir.join(&candidate);
-            let free = if try_original_first {
-                if !claimed.insert(candidate.clone()) {
-                    return Ok(Vec::new());
-                }
-                matches!(classify_occupancy(&target)?, Occupancy::Free)
-            } else {
-                let target_key = fsutil::fold_rel(&fsutil::path_string(&target)?);
-                if reserved.contains(&target_key) || !claimed.insert(target_key) {
-                    return Ok(Vec::new());
-                }
-                matches!(classify_occupancy(&target)?, Occupancy::Free)
-            };
-            if !free {
+            if !claimed.insert(fsutil::fold_rel(&candidate))
+                || !allowed(&target, &candidate)?
+                || !matches!(classify_occupancy(&target)?, Occupancy::Free)
+            {
                 return Ok(Vec::new());
             }
             targets.push(target);
@@ -392,7 +361,10 @@ pub(super) fn quarantine_targets(
     dir: &Path,
     names: &[(String, String)],
 ) -> Result<Option<Vec<PathBuf>>> {
-    allocate_uniform_group(dir, names, true, &HashSet::new())
+    let occupied = occupied_volume_families(dir)?;
+    allocate_uniform_group(dir, names, true, |_, name| {
+        Ok(!volume_family_key(name).is_some_and(|key| occupied.contains(&key)))
+    })
 }
 
 /// 失败处置（X-06）：把未能完全解开的原包（连同兄弟卷）移入所选目录根下的
@@ -582,7 +554,7 @@ pub(super) fn merge_with_rename(
         }
     }
     // 目标已存在（普通文件、链接、坏链或目录）：绝不覆盖、不淘汰，直接改名落盘。
-    let renamed = member_unique_target(root, target, &parents.reserved_directories)?;
+    let renamed = member_unique_target(root, target, parents)?;
     let publish = rename(source, &renamed);
     if let Err(error) = &publish {
         tracing::error!(event = "archive_member_publish_failed", source = %source.display(), target = %renamed.display(), error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error), "解压成员发布失败");
@@ -602,11 +574,8 @@ pub(super) fn merge_with_rename(
 pub(super) fn member_unique_target(
     root: &Path,
     target: &Path,
-    reserved: &HashSet<String>,
+    parents: &DestinationParents,
 ) -> Result<PathBuf> {
-    if reserved.is_empty() {
-        return fsutil::unique_target(root, target);
-    }
     let parent = target.parent().context("目标没有父目录")?;
     let name = target
         .file_name()
@@ -620,12 +589,14 @@ pub(super) fn member_unique_target(
             "原扩展名过长，无法保留扩展名并追加冲突序号"
         );
         let candidate = parent.join(fsutil::suffixed_candidate(stem, suffix, index));
-        fsutil::safe_relative(&fsutil::relative_string(root, &candidate)?)?;
-        if !reserved.contains(&fsutil::fold_rel(&fsutil::path_string(&candidate)?))
+        let relative = fsutil::relative_string(root, &candidate)?;
+        fsutil::safe_relative(&relative)?;
+        if !parents.excluded(&relative)
+            && !parents.reserved_directories.contains(&fsutil::fold_rel(&fsutil::path_string(&candidate)?))
             && matches!(classify_occupancy(&candidate)?, Occupancy::Free)
         {
             return Ok(candidate);
         }
     }
-    bail!("无法为 {} 分配避开包内目录的不冲突名称", target.display())
+    bail!("无法为 {} 分配符合排除规则且不冲突的名称", target.display())
 }

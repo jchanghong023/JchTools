@@ -210,10 +210,10 @@ export component SnapPage inherits ScrollView {
                             wrap: word-wrap;
                         }
                         Label {
-                            text: "OCR 模型：" + (root.snap-model == "ready" ? "就绪" : root.snap-model == "loading" ? "加载中" : root.snap-model == "error" ? "错误" : "未就绪");
+                            text: "OCR 模型：" + (!root.snap-connected || root.snap-model == "unknown" ? "无法确认" : root.snap-model == "ready" ? "就绪" : root.snap-model == "loading" ? "加载中" : root.snap-model == "error" ? "错误" : "未就绪");
                             wrap: word-wrap;
                         }
-                        Muted { text: "任务：" + (root.snap-task == "selecting" ? "正在框选" : root.snap-task == "copying" ? "正在处理图片" : root.snap-task == "recognizing" ? "正在识别" : "空闲"); }
+                        Muted { text: "任务：" + (!root.snap-connected || root.snap-task == "unknown" ? "无法确认" : root.snap-task == "selecting_copy" ? "正在框选复制区域" : root.snap-task == "selecting" ? "正在框选识别区域" : root.snap-task == "copying" ? "正在处理图片" : root.snap-task == "waiting_model" ? "等待模型就绪" : root.snap-task == "recognizing" ? "正在识别" : "空闲"); }
                     }
                     if root.snap-asset-detail == "" || root.snap-error != "": Muted { text: root.snap-asset-status; wrap: char-wrap; }
                     if root.snap-error != "" || root.snap-asset-detail != "": HorizontalLayout {

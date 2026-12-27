@@ -2,8 +2,9 @@ use super::{AppWindow, ComponentHandle};
 use futures_channel::oneshot;
 use jchtools_file_server::{availability, local_ips, Config, Item};
 use jchtools_foundation::{
-    app_exit::ControlEndpoint,
+    app_exit::{ControlEndpoint, ControlRequestError},
     background_runtime::{FILE_SERVER_APPLY_PREFIX, FILE_SERVER_STATUS_REQUEST},
+    logging,
     update_source::{CENTER_IP, PATH as UPDATE_PATH, PORT as UPDATE_PORT},
 };
 use jchtools_ui::{
@@ -22,6 +23,15 @@ use std::{
 type Reply<T> = Result<T, String>;
 
 const PRESETS: [&str; 2] = [UPDATE_PATH, "/omp.exe"];
+
+fn is_exe(file: &str) -> bool {
+    Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn is_center_preset(item: &Item) -> bool {
+    // 旧版专用选择始终写入中心 IPv4、精确固定路径和 EXE，旧普通项原样保留。
+    item.ip == CENTER_IP && PRESETS.contains(&item.path.as_str()) && is_exe(&item.file)
+}
 
 fn update_port_hint() -> String {
     format!("更新包固定使用端口 {UPDATE_PORT}。请手动修改统一端口后保存，其他发布项也会使用该端口。")
@@ -106,9 +116,15 @@ impl Query {
     }
 }
 
+enum Receipt {
+    Accepted,
+    Rejected(String),
+    Indeterminate(String),
+}
+
 struct Submission {
     config: Config,
-    receipt: Reply<()>,
+    receipt: Receipt,
 }
 
 struct SaveReply {
@@ -119,11 +135,34 @@ struct SaveReply {
 fn submit(
     config: Config,
     stage: impl FnOnce(&Config) -> Reply<String>,
-    apply: impl FnOnce(&str) -> Reply<()>,
+    apply: impl FnOnce(&str) -> Result<(), ControlRequestError>,
+    discard_stage: impl FnOnce(&str) -> Reply<()>,
     load: impl FnOnce() -> Reply<Config>,
 ) -> Reply<SaveReply> {
+    let _operation = logging::operation_span("file_server", "submit_config").entered();
     let id = stage(&config)?;
-    let receipt = apply(&id);
+    tracing::info!(event = "file_server_config_delivery_requested", stage_id = id, revision = config.revision, "向常驻后台提交暂存的发布配置");
+    let receipt = match apply(&id) {
+        Ok(()) => {
+            tracing::info!(event = "file_server_config_delivery_finished", stage_id = id, result = "accepted", "后台已确认保存");
+            Receipt::Accepted
+        }
+        Err(ControlRequestError::NotSent(error)) => {
+            tracing::error!(event = "file_server_config_delivery_finished", stage_id = id, result = "not_sent", reason = %logging::safe_error(&error), "未提交发布配置，保留编辑草稿");
+            return Err(match discard_stage(&id) {
+                Ok(()) => format!("未提交给后台：{error}"),
+                Err(cleanup) => format!("未提交给后台：{error}；{cleanup}"),
+            });
+        }
+        Err(ControlRequestError::Rejected(error)) => {
+            tracing::error!(event = "file_server_config_delivery_finished", stage_id = id, result = "rejected", reason = %logging::safe_error(&error), "后台拒绝发布配置");
+            Receipt::Rejected(error)
+        }
+        Err(ControlRequestError::Indeterminate(error)) => {
+            tracing::warn!(event = "file_server_config_delivery_finished", stage_id = id, result = "indeterminate", reason = %logging::safe_error(&error), "提交结果待确认，不自动重新发送");
+            Receipt::Indeterminate(error)
+        }
+    };
     Ok(SaveReply {
         submission: Submission { config, receipt },
         stored: load(),
@@ -209,22 +248,23 @@ impl PageState {
         };
         self.load_error = None;
         if let Some(submission) = &self.submission {
-            let committed = submission.config.is_committed(&config);
-            if !committed && submission.receipt.is_err() && !checked_after_status {
+            let committed = !matches!(submission.receipt, Receipt::Rejected(_))
+                && submission.config.is_committed(&config);
+            if !committed && matches!(submission.receipt, Receipt::Indeterminate(_)) && !checked_after_status {
                 return;
             }
             let Some(submission) = self.submission.take() else { return };
             if committed {
                 self.draft = Some(Draft::from(&config));
-                self.notice = if submission.receipt.is_ok() {
+                self.notice = if matches!(submission.receipt, Receipt::Accepted) {
                     "发布配置已保存。"
                 } else {
                     "未收到保存成功回执，已重新读取并确认配置保存。"
                 }.into();
             } else {
                 self.issue = match submission.receipt {
-                    Ok(()) => "无法确认此次保存；请重新加载配置。".into(),
-                    Err(error) => format!("未保存本次编辑：{error}"),
+                    Receipt::Accepted => "无法确认此次保存；请重新加载配置。".into(),
+                    Receipt::Rejected(error) | Receipt::Indeterminate(error) => format!("未保存本次编辑：{error}"),
                 };
             }
         } else if self.draft.is_none() {
@@ -295,6 +335,17 @@ impl PageState {
             return;
         }
         let Some(draft) = self.draft.as_mut() else { return };
+        if let Some(item) = draft.items.get(index) {
+            let ip = if field == FileServerField::Ip { &value } else { &item.ip };
+            let path = if field == FileServerField::Path { &value } else { &item.path };
+            let file = if field == FileServerField::File { &value } else { &item.file };
+            if field != FileServerField::Port && !is_center_preset(item) && ip == CENTER_IP
+                && PRESETS.contains(&path.as_str()) && is_exe(file)
+            {
+                self.issue = "该地址是中心专用项。请先更改或删除对应的普通发布，再从顶部选择文件。".into();
+                return;
+            }
+        }
         let target = match field {
             FileServerField::Port => Some(&mut draft.port),
             FileServerField::Ip => draft.items.get_mut(index).map(|item| &mut item.ip),
@@ -328,12 +379,12 @@ impl PageState {
         if !self.center {
             return None;
         }
-        self.draft.as_ref()?.items.iter().position(|item| item.path == path)
+        self.draft.as_ref()?.items.iter().position(|item| item.path == path && is_center_preset(item))
     }
 
     fn ordinary_rows(&self) -> impl Iterator<Item = (usize, &Item)> {
         self.draft.iter().flat_map(|draft| &draft.items).enumerate()
-            .filter(|(_, item)| !self.center || !PRESETS.contains(&item.path.as_str()))
+            .filter(|(_, item)| !self.center || !is_center_preset(item))
     }
 
     fn update_file(&self, path: &str) -> Option<&str> {
@@ -341,15 +392,23 @@ impl PageState {
         Some(self.draft.as_ref()?.items.get(index)?.file.as_str())
     }
 
+    fn preset_conflict(&self, path: &str) -> bool {
+        self.ordinary_rows().any(|(_, item)| item.shares_route_with(path))
+    }
+
     fn set_update(&mut self, path: &str, file: Option<String>) {
         if !self.editable() || !self.center {
+            return;
+        }
+        if file.is_some() && self.preset_conflict(path) {
+            self.issue = "该地址与普通发布冲突，请先更改普通发布的 URL 路径或删除该项。".into();
             return;
         }
         let existing = self.update_index(path);
         let Some(draft) = self.draft.as_mut() else { return };
         if let Some(file) = file {
-            if !Path::new(&file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-                self.issue = "请选择本地 .exe 安装包。".into();
+            if !is_exe(&file) {
+                self.issue = "请选择本地 EXE 文件。".into();
                 return;
             }
             let item = Item { ip: CENTER_IP.into(), path: path.into(), file };
@@ -392,11 +451,27 @@ impl PageState {
             return Err("请先保存发布配置。".into());
         }
         let item = saved.items.get(index).ok_or("未找到已保存发布项")?;
+        if self.center && is_center_preset(item) && saved.port != UPDATE_PORT {
+            return Err(update_port_hint());
+        }
         if !self.copyable(item) {
             return Err("无法确认已保存发布项的当前 IPv4，请检查网卡或重新选择 IPv4 后保存。".into());
         }
         let (download, updated_at) = saved.urls(index)?;
         clipboard(if updated { updated_at } else { download })
+    }
+
+    fn copy_action(&mut self, index: usize, updated: bool, clipboard: impl FnOnce(String) -> Reply<()>) {
+        match self.copy(index, updated, clipboard) {
+            Ok(()) => {
+                self.issue.clear();
+                self.notice = if updated { "已复制更新时间查询地址。" } else { "已复制下载地址。" }.into();
+            }
+            Err(error) => {
+                self.notice.clear();
+                self.issue = error;
+            }
+        }
     }
 
     fn file_status(&self, path: &str) -> String {
@@ -437,9 +512,11 @@ impl PageState {
         let preset = |path: &str| {
             if !self.center { return FilePreset::default(); }
             let file = self.update_file(path);
+            let conflict = self.preset_conflict(path);
             let text = match file {
                 Some(value) => value,
-                None if self.saved.as_ref().is_some_and(|saved| saved.items.iter().any(|item| item.path == path)) => "保存后停止发布。",
+                None if conflict => "地址与普通发布冲突；请先更改对应普通发布的路径或删除该项。",
+                None if self.saved.as_ref().is_some_and(|saved| saved.items.iter().any(|item| item.path == path && is_center_preset(item))) => "保存后停止发布。",
                 None => "请选择本地 EXE 文件，保存后发布。",
             };
             FilePreset {
@@ -447,6 +524,8 @@ impl PageState {
                 text: text.into(),
                 file_status: self.file_status(file.unwrap_or_default()).into(),
                 endpoint: format!("http://{CENTER_IP}:{UPDATE_PORT}{path}").into(),
+                can_browse: !conflict,
+                can_copy: self.saved.as_ref().is_some_and(|saved| saved.port == UPDATE_PORT),
             }
         };
         FileServerView {
@@ -674,15 +753,16 @@ impl Page {
             move || submit(
                 config,
                 Config::stage,
-                |id| ControlEndpoint::Background.request(&format!("{FILE_SERVER_APPLY_PREFIX}{id}")).map(drop),
+                |id| ControlEndpoint::Background.request_tracked(&format!("{FILE_SERVER_APPLY_PREFIX}{id}")).map(drop),
+                Config::discard_stage,
                 Config::load,
             ),
             move |result| {
                 let Some(page) = page.upgrade() else { return };
                 let Some(ui) = page.ui.upgrade() else { return };
                 page.state.borrow_mut().finish_save(result);
+                page.render(&ui);
                 if observing(&ui) {
-                    page.render(&ui);
                     page.refresh();
                 }
             },
@@ -693,19 +773,10 @@ impl Page {
         let Some(ui) = self.interactive() else { return };
         let Ok(index) = usize::try_from(index) else { return };
         let mut state = self.state.borrow_mut();
-        let result = state.copy(index, updated, |text| {
+        state.copy_action(index, updated, |text| {
             arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text))
                 .map_err(|error| format!("无法写入剪贴板：{error}"))
         });
-        match result {
-            Ok(()) => {
-                state.notice = if updated { "已复制更新时间查询地址。" } else { "已复制下载地址。" }.into();
-            }
-            Err(error) => {
-                state.notice.clear();
-                state.issue = error;
-            }
-        }
         Self::render_view(&ui, &state);
     }
 }

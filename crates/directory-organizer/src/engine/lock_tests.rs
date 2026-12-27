@@ -34,7 +34,8 @@ use std::{
         fs::write(root.join("completed.txt"), b"done").unwrap();
         let db = Database::create(&temp.path().join("state")).unwrap();
         let mut actions = Vec::new();
-        for source in ["cancelled.txt", "completed.txt"] {
+        fs::write(root.join("failed.txt"), b"denied").unwrap();
+        for source in ["cancelled.txt", "completed.txt", "failed.txt"] {
             let mut action = Action {
                 source: source.into(),
                 expected: Some(fsutil::snapshot(&root.join(source)).unwrap()),
@@ -53,12 +54,14 @@ use std::{
             db,
             summary: Summary::default(),
         };
+        let cancelled = job.context.control.check_cancelled().map(|()| DeleteResult::Kept);
         let result = settle_parallel_results(
             &mut job,
             &actions,
             vec![
-                Err(anyhow::anyhow!("任务已取消")),
-                Ok(Some(DeleteResult::Permanent)),
+                cancelled,
+                Ok(DeleteResult::Permanent),
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
             ],
             &mut HashSet::new(),
         );
@@ -67,8 +70,10 @@ use std::{
         assert_eq!(job.db.action(actions[0].id).unwrap().state, "pending");
         assert_eq!(job.summary.deleted, 1);
         assert_eq!(job.summary.permanent_bytes, 4);
-        assert_eq!(job.summary.errors, 0);
-        assert_eq!(job.context.control.completed.load(Ordering::Relaxed), 1);
+        assert_eq!(job.summary.errors, 1);
+        assert_eq!(job.db.action(actions[2].id).unwrap().state, "failed");
+        assert_eq!(job.context.control.completed.load(Ordering::Relaxed), 2);
+        assert!(root.join("failed.txt").exists());
         assert!(root.join("cancelled.txt").exists());
         assert!(!root.join("completed.txt").exists());
     }
@@ -227,7 +232,7 @@ use std::{
         settle_parallel_results(
             &mut job,
             &actions[1..],
-            vec![Ok(Some(DeleteResult::Permanent))],
+            vec![Ok(DeleteResult::Permanent)],
             &mut identities,
         ).unwrap();
         assert_eq!(job.summary.deleted, 1);

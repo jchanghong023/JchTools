@@ -143,7 +143,6 @@ fn nt_open(parent: RawHandle, name: &[u16], access: Access) -> io::Result<File> 
     };
     let (rights, share, kind) = match access {
         Access::Directory => (FILE_TRAVERSE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE),
-        Access::Metadata => (0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE),
         // 允许其他读者与原子替换；拒绝已有或之后打开的正文写入者及其可写映射。
         Access::Read => (FILE_READ_DATA, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_NON_DIRECTORY_FILE),
     };

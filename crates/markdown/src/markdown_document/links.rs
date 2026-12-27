@@ -4,6 +4,7 @@ pub(super) fn scan_image_links(text: &str, visit: &mut impl FnMut(std::ops::Rang
     let mut fence: Option<(char, usize)> = None;
     let mut containers = Vec::new();
     let mut inline_code: Option<usize> = None;
+    let mut paragraph = false;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let remaining = &text[offset..];
@@ -18,6 +19,7 @@ pub(super) fn scan_image_links(text: &str, visit: &mut impl FnMut(std::ops::Rang
             containers.truncate(matched);
             fence = None;
             inline_code = None;
+            paragraph = false;
         }
         if let Some((open_char, open_len)) = fence {
             if closes_fence(&body[content_start..], open_char, open_len) {
@@ -28,13 +30,41 @@ pub(super) fn scan_image_links(text: &str, visit: &mut impl FnMut(std::ops::Rang
         while let Some((container, consumed)) = opening_container(&body[content_start..]) {
             containers.push(container);
             content_start += consumed;
+            paragraph = false;
         }
-        if let Some((ch, run, _indent)) = opening_fence(&body[content_start..]) {
+        let content = &body[content_start..];
+        if let Some((ch, run, _indent)) = opening_fence(content) {
             inline_code = None;
+            paragraph = false;
             fence = Some((ch, run));
             continue;
         }
+        if content.trim().is_empty() {
+            paragraph = false;
+            inline_code = None;
+            continue;
+        }
+        let indentation = leading_spaces(content);
+        // Four columns start indented code only outside a paragraph. Apply the
+        // boundary after stripping quote/list prefixes, not to the whole line.
+        if !paragraph && (indentation >= 4 || content.as_bytes().get(indentation) == Some(&b'\t')) {
+            continue;
+        }
         scan_image_links_in_line(body, remaining, line_start, &mut inline_code, visit);
+        let trimmed = content.trim_matches([' ', '\t']);
+        let hashes = trimmed.bytes().take_while(|&byte| byte == b'#').count();
+        let heading = (1..=6).contains(&hashes)
+            && matches!(trimmed.as_bytes().get(hashes), None | Some(b' ' | b'\t'));
+        let block_marker = [b'-', b'*', b'_', b'='].into_iter().any(|marker| {
+            let mut marks = trimmed.bytes().filter(|byte| !byte.is_ascii_whitespace());
+            let minimum = if marker == b'=' || (marker == b'-' && paragraph) {
+                1
+            } else {
+                3
+            };
+            marks.clone().count() >= minimum && marks.all(|byte| byte == marker)
+        });
+        paragraph = !heading && !block_marker;
     }
 }
 

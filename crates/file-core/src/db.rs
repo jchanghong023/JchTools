@@ -13,8 +13,9 @@ pub const SCHEMA: &str = include_str!("schema.sql");
 /// 当前任务库 schema 版本；不兼容的既有库一律拒绝，按 R-04 重新分析，不做迁移。
 /// 5 起归类改为「大类」一级结构；6 起文件名称与目标占用键采用 Windows 序数
 /// 忽略大小写语义，不能复用旧 Unicode 小写键生成的计划；7 移除不参与冲突决策的
-/// 目标预留与保留者表，旧任务按统一版本边界重新分析。
-pub const SCHEMA_VERSION: i64 = 7;
+/// 目标预留与保留者表；8 保留可重算计划的扫描污点，并允许未知修改时间。
+/// 旧任务按统一版本边界重新分析，不修改旧任务库。
+pub const SCHEMA_VERSION: i64 = 8;
 pub struct Database {
     pub conn: Connection,
     pub directory: PathBuf,
@@ -343,7 +344,12 @@ impl Database {
     pub fn set_selected(&self, id: i64, selected: bool) -> Result<()> {
         let status: String = self.get("status")?;
         anyhow::ensure!(status == "ready", "只能修改待确认的整理计划");
-        let changed = self.conn.execute("UPDATE actions SET selected=?1 WHERE id=?2 AND state='pending' AND EXISTS(SELECT 1 FROM metadata WHERE key='status' AND value=?3)", params![selected, id, serde_json::to_string("ready")?])?;
+        let changed = self.conn.execute(
+            "UPDATE actions SET selected=?1 WHERE id=?2 AND state='pending' \
+             AND kind <> '\"empty_directory\"' \
+             AND EXISTS(SELECT 1 FROM metadata WHERE key='status' AND value=?3)",
+            params![selected, id, serde_json::to_string("ready")?],
+        )?;
         anyhow::ensure!(changed == 1, "计划已开始执行或该项不存在，选择未改变");
         Ok(())
     }
@@ -501,7 +507,7 @@ mod tests {
 
         let first = add(ActionKind::Move, "old/one", "Git项目集合/one", None)?;
         add(ActionKind::Move, "old/report.txt", "Git项目集合/report.txt", Some(Snapshot {
-            size: 1, modified_ns: 1, created_ns: None, identity: "report".into(), links: 1,
+            size: 1, modified_ns: Some(1), created_ns: None, identity: "report".into(), links: 1,
         }))?;
         add(ActionKind::Move, "other/file.txt", "文档/file.txt", None)?;
         add(ActionKind::Move, "other/folder", "Git项目集合/nested/folder", None)?;
@@ -510,6 +516,34 @@ mod tests {
         let page = db.actions_page_filtered(first, 1, Some("git_project"))?;
         assert_eq!(page.iter().map(|action| action.id).collect::<Vec<_>>(), [second]);
         assert!(db.actions_page_filtered(second, 1, Some("git_project"))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reopened_plan_keeps_scan_boundaries_and_required_cleanup() -> anyhow::Result<()> {
+        use crate::model::{Action, ActionKind};
+        let directory = tempfile::tempdir()?;
+        let db = Database::create(directory.path())?;
+        db.set("status", &"ready")?;
+        db.remember_taint("excluded_dir")?;
+        let cleanup = db.add_action(&Action {
+            kind: ActionKind::EmptyDirectory,
+            source: "empty".into(),
+            ..Action::default()
+        })?;
+        let delete = db.add_action(&Action {
+            source: "file.txt".into(),
+            ..Action::default()
+        })?;
+        drop(db);
+
+        let db = Database::open_existing(directory.path())?;
+        let boundary: String = db.conn.query_row("SELECT rel FROM scan_taint", [], |row| row.get(0))?;
+        assert_eq!(boundary, "excluded_dir");
+        assert!(db.set_selected(cleanup, false).is_err());
+        assert!(db.action(cleanup)?.selected);
+        db.set_selected(delete, false)?;
+        assert!(!db.action(delete)?.selected);
         Ok(())
     }
 
@@ -579,13 +613,16 @@ mod tests {
         let db = Database::create(directory.path()).unwrap();
         let snapshot = crate::model::Snapshot {
             size: 12u64 << 40,
-            modified_ns: 1,
+            modified_ns: Some(1),
             created_ns: None,
             identity: "identity".into(),
             links: 1,
         };
         db.insert_file("big.bin", "big.bin", "big.bin", &snapshot).unwrap();
         assert_eq!(db.file(1).unwrap().snapshot, snapshot);
+        let no_mtime = crate::model::Snapshot { modified_ns: None, ..snapshot };
+        db.insert_file("unknown.bin", "unknown.bin", "unknown.bin", &no_mtime).unwrap();
+        assert_eq!(db.file(2).unwrap().snapshot, no_mtime);
         db.conn.execute("UPDATE files SET links=-1", []).unwrap();
         let err = db.file(1).unwrap_err();
         assert!(err.to_string().contains("负的文件大小/链接数"), "{err:#}");
@@ -598,7 +635,7 @@ mod tests {
         let db = Database::create(temp.path())?;
         let snapshot = crate::model::Snapshot {
             size: 1,
-            modified_ns: 0,
+            modified_ns: Some(0),
             created_ns: None,
             identity: String::new(),
             links: 1,

@@ -225,6 +225,40 @@ fn nested_depth_limit_quarantines_inner_package() {
 }
 
 #[test]
+fn final_conflict_name_avoids_exclusions_and_preserves_existing_git_directory() {
+    let (temp, root) = temp_root();
+    fs::write(root.join("pack.zip"), b"archive").unwrap();
+    fs::write(root.join("report.txt"), b"existing").unwrap();
+    fs::create_dir_all(root.join("repo/.git")).unwrap();
+    let (fake, engine) = fake_harness();
+    fake.register(
+        "pack.zip",
+        fake_spec(&[("report.txt", 3), ("repo", 3)], &[("report.txt", b"new"), ("repo", b"new")]),
+    );
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    job.config.exclusions = "report (1).txt".into();
+    assert!(engine.extract_one(&mut job, "pack.zip", 0).unwrap());
+    assert_eq!(fs::read(root.join("report.txt")).unwrap(), b"existing");
+    assert!(!root.join("report (1).txt").exists());
+    assert_eq!(fs::read(root.join("report (2).txt")).unwrap(), b"new");
+    assert!(root.join("repo/.git").is_dir());
+    assert_eq!(fs::read(root.join("repo (1)")).unwrap(), b"new");
+    assert!(!root.join("pack.zip").exists());
+}
+
+#[test]
+fn gzip_isize_is_not_used_as_exact_decoded_size() {
+    let (temp, root) = temp_root();
+    fs::write(root.join("pack.gz"), b"archive").unwrap();
+    let (fake, engine) = fake_harness();
+    fake.register("pack.gz", fake_spec(&[("out.txt", 1)], &[("out.txt", b"expanded")]));
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    assert!(engine.extract_one(&mut job, "pack.gz", 0).unwrap());
+    assert_eq!(fs::read(root.join("out.txt")).unwrap(), b"expanded");
+    assert!(!root.join("pack.gz").exists());
+}
+
+#[test]
 fn duplicate_members_both_land_with_renamed_copy() {
     let (temp, root) = temp_root();
     fs::write(root.join("pack.zip"), b"archive").unwrap();
@@ -253,7 +287,7 @@ fn duplicate_members_both_land_with_renamed_copy() {
 }
 
 #[test]
-fn git_subtree_members_are_skipped_as_a_whole() {
+fn newly_published_git_project_is_complete_but_its_archive_is_not_decoded() {
     let (temp, root) = temp_root();
     fs::write(root.join("pack.zip"), b"archive").unwrap();
     let (fake, engine) = fake_harness();
@@ -264,20 +298,24 @@ fn git_subtree_members_are_skipped_as_a_whole() {
                 ("project/.git/config", 1),
                 ("project/src/a.txt", 2),
                 ("project/keep.txt", 3),
+                ("project/inner.zip", 5),
             ],
             &[
                 ("project/.git/config", b"x"),
                 ("project/src/a.txt", b"yy"),
                 ("project/keep.txt", b"zzz"),
+                ("project/inner.zip", b"inner"),
             ],
         ),
     );
     let mut job = review_job(&root, &temp.path().join("state"), 0);
-    assert!(!engine.extract_one(&mut job, "pack.zip", 0).unwrap());
-    // 文件成员 3 个 + 空目录阶段的 project、project/.git、project/src 共 3 个。
-    assert_eq!(job.summary.skipped, 6);
-    assert!(!root.join("project").exists(), "含 .git 的整棵树不得落盘");
-    assert!(root.join("pack.zip").is_file(), "未完全解开保留原包");
+    assert!(engine.extract_one(&mut job, "pack.zip", 0).unwrap());
+    assert_eq!(fs::read(root.join("project/.git/config")).unwrap(), b"x");
+    assert_eq!(fs::read(root.join("project/src/a.txt")).unwrap(), b"yy");
+    assert_eq!(fs::read(root.join("project/inner.zip")).unwrap(), b"inner");
+    assert_eq!(job.summary.archives_discovered, 1);
+    assert_eq!(job.summary.archives_skipped, 1);
+    assert!(!root.join("pack.zip").exists());
 }
 
 #[test]
@@ -920,7 +958,10 @@ fn space_checks_cover_ratio_overflow_and_reserve_paths() {
     let mut job = review_job(&root, &temp.path().join("state2"), 0);
     job.config.reserve_bytes = 1;
     let error = check_expansion_space(&job, Some(u64::MAX), 5, 0).unwrap_err();
-    assert!(error.to_string().contains("溢出"), "{error:#}");
+    assert!(
+        stops_extraction(&error) && error.to_string().starts_with("可用空间不足"),
+        "{error:#}"
+    );
 
     check_expansion_space(&job, Some(5), 5, 0).unwrap();
 }
@@ -1013,14 +1054,15 @@ fn occupancy_and_unique_target_respect_reserved_directories() {
         Occupancy::Blocked
     ));
 
-    let reserved = HashSet::from([fsutil::fold_rel(
+    let mut parents = DestinationParents::default();
+    parents.reserved_directories.insert(fsutil::fold_rel(
         &fsutil::path_string(&root.join("a (1).txt")).unwrap(),
-    )]);
-    let target = member_unique_target(&root, &root.join("a.txt"), &reserved).unwrap();
+    ));
+    let target = member_unique_target(&root, &root.join("a.txt"), &parents).unwrap();
     assert_eq!(target, root.join("a (2).txt"));
 
     let long_name = format!("a.{}", "x".repeat(250));
-    let error = member_unique_target(&root, &root.join(long_name), &reserved).unwrap_err();
+    let error = member_unique_target(&root, &root.join(long_name), &parents).unwrap_err();
     assert!(format!("{error:#}").contains("扩展名过长"), "{error:#}");
 
     let targets = quarantine_targets(&root, &[]).unwrap().unwrap();

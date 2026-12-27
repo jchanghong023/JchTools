@@ -46,6 +46,7 @@ pub struct Task {
 pub struct TaskStatus {
     pub task: Task,
     pub running: bool,
+    pub running_run: Option<i64>,
     pub current_status: String,
     pub last_result: String,
     pub next_run: Option<i64>,
@@ -71,6 +72,7 @@ pub struct RunRecord {
     pub command: String,
     pub working_directory: String,
     pub truncated: bool,
+    pub launch_failure: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +88,9 @@ pub fn list() -> Result<Snapshot, String> {
 pub fn save(task: &Task) -> Result<i64, String> {
     storage::save(task)
 }
+pub fn save_edit(task: &Task, update_enabled: bool) -> Result<i64, String> {
+    storage::save_edit(task, update_enabled)
+}
 pub fn delete(task_id: i64) -> Result<(), String> {
     storage::delete(task_id)
 }
@@ -95,8 +100,8 @@ pub fn set_enabled(task_id: i64, enabled: bool) -> Result<(), String> {
 pub fn run_now(task_id: i64) -> Result<(), String> {
     storage::request_run(task_id)
 }
-pub fn stop_run(task_id: i64) -> Result<(), String> {
-    storage::request_stop(task_id)
+pub fn stop_run(task_id: i64, run_id: i64) -> Result<(), String> {
+    storage::request_stop(task_id, run_id)
 }
 pub fn history(task_id: i64) -> Result<Vec<RunRecord>, String> {
     Observer::open()?.history(task_id)

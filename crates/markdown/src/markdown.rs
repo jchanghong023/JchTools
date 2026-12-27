@@ -23,9 +23,10 @@ mod tests;
 
 pub use formats::{is_common_document_format, supported_document_formats, FormatGroup};
 pub use run::{
-    page_readiness, readiness, readiness_for_groups, readiness_for_groups_at, run, Event, Options,
-    Summary,
+    confirmed_cancellation, page_readiness, readiness, readiness_for_groups, readiness_for_groups_at,
+    readiness_for_groups_cancelable, run, Event, Options, Summary,
 };
+pub use scan::{check_directories, ScanProgress};
 
 #[cfg(test)]
 pub(crate) use run::platform_preflight;
@@ -39,6 +40,6 @@ use {
         path_begins_with, path_equal, OccupiedIndex,
     },
     output::write_new_markdown_cancelable,
-    run::{confirmed_cancellation, scene_unconfirmed},
+    run::scene_unconfirmed,
     scan::scan_cancelable,
 };

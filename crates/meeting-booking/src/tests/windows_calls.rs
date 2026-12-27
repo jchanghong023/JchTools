@@ -27,6 +27,8 @@ struct Script {
     packets: VecDeque<Result<Packet, u32>>,
     response: Option<Packet>,
     error: u32,
+    request_prepared: bool,
+    sent_requests: usize,
     shell_window: bool,
     shell_registered: bool,
     shell_available: bool,
@@ -186,10 +188,10 @@ pub(super) unsafe fn WinHttpSetOption(
     }
     // SAFETY: 该选项的调用方传入可读取的 DWORD。
     let flags = unsafe { data.cast::<u32>().read() };
-    i32::from(
-        flags
-            == WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES,
-    )
+    let prepared =
+        flags == WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
+    IO.with_borrow_mut(|io| io.request_prepared = prepared);
+    i32::from(prepared)
 }
 pub(super) unsafe fn WinHttpSendRequest(
     _: *mut c_void,
@@ -200,6 +202,7 @@ pub(super) unsafe fn WinHttpSendRequest(
     _: u32,
     _: usize,
 ) -> i32 {
+    IO.with_borrow_mut(|io| io.sent_requests += 1);
     1
 }
 pub(super) unsafe fn WinHttpReceiveResponse(_: *mut c_void, _: *mut c_void) -> i32 {
@@ -348,7 +351,7 @@ fn request(packets: impl IntoIterator<Item = Result<Packet, u32>>) -> Reply<Resp
     reply_with(packets);
     let mut transport = Http::new()?;
     let url = url::Url::parse("https://example.invalid/path?q=1").map_err(|_| Error::Protocol)?;
-    transport.request(&url, "Accept: application/json\r\n", Some(b"{}"))
+    transport.request(&url, "Accept: application/json\r\n", Some(b"{}"), &|| false)
 }
 
 #[test]
@@ -386,11 +389,38 @@ fn transport_validates_status_and_does_not_hide_io_errors() {
     let mut interrupted = Packet::new("200 OK", "", b"{");
     interrupted.read_error = true;
     assert!(matches!(request([Ok(interrupted)]), Err(Error::Network)));
+    let mut limited = Packet::new("429 Too Many Requests", "Retry-After: 120\r\n", b"{");
+    limited.read_error = true;
+    let result = request([Ok(limited)]);
+    crate::tests::set_clock(crate::tests::B);
+    assert!(matches!(
+        result.as_ref().map(crate::api::classify),
+        Ok(crate::api::Booking::Limited(until)) if until == crate::tests::B + 120_000
+    ));
     let large = Packet {
         chunks: (0..513).map(|_| vec![b' '; 8192]).collect(),
         ..Packet::new("200 OK", "", b"")
     };
     assert!(matches!(request([Ok(large)]), Err(Error::Protocol)));
+}
+
+#[test]
+fn cancellation_after_request_preparation_prevents_sending() -> Reply<()> {
+    reply_with([Ok(Packet::new("200 OK", "", b"{}"))]);
+    let mut transport = Http::new()?;
+    let url = url::Url::parse("https://example.invalid/path").map_err(|_| Error::Protocol)?;
+    let cancel = || IO.with_borrow(|io| io.request_prepared);
+    assert!(matches!(
+        transport.request(&url, "", Some(b"{}"), &cancel),
+        Err(Error::Cancelled)
+    ));
+    IO.with_borrow(|io| assert_eq!(io.sent_requests, 0));
+    assert_eq!(
+        transport.request(&url, "", Some(b"{}"), &|| false)?.status,
+        200
+    );
+    IO.with_borrow(|io| assert_eq!(io.sent_requests, 1));
+    Ok(())
 }
 
 #[test]
@@ -440,8 +470,11 @@ fn public_login_and_query_use_the_saved_account_without_external_io() -> crate::
         "",
         br#"{"rooms":[{"id":7,"displayName":"U8-A","capacity":10}]}"#,
     ))]));
-    let rooms = crate::query(" U8 ", 10, &epoch, &|| false)?;
-    assert_eq!(rooms.iter().map(|r| r.key()).collect::<Vec<_>>(), ["7"]);
+    let result = crate::query(" U8 ", 10, &epoch, &|| false)?;
+    assert_eq!(
+        result.rooms.iter().map(crate::Room::key).collect::<Vec<_>>(),
+        ["7"]
+    );
     assert_eq!(
         crate::query("U8", 10, &epoch, &|| true),
         Err(Error::Cancelled.text().into())

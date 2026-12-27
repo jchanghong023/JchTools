@@ -14,6 +14,8 @@ export component ConvertPage inherits VerticalLayout {
     in property <float> convert-progress;
     in property <string> convert-progress-note;
     in property <bool> convert-ready;
+    in property <bool> convert-running;
+    in property <string> convert-start-error;
     in property <bool> convert-runtime-saving;
     in property <string> convert-status;
     in property <string> convert-timeout-error;
@@ -39,6 +41,7 @@ export component ConvertPage inherits VerticalLayout {
     private property <bool> editable: !root.busy && !root.convert-initializing
         && !root.convert-preparing && !root.convert-runtime-saving;
     private property <bool> failed: root.convert-status == "转换部分失败"
+        || root.convert-status == "请求结果未知，转换已中止"
         || root.convert-status == "已停止，转换失败" || root.convert-status == "转换失败，请查看日志"
         || root.convert-status == "开始前检查失败，请修正后重试";
     private property <bool> checking: root.convert-status == "正在检查已安装组件…";
@@ -47,8 +50,9 @@ export component ConvertPage inherits VerticalLayout {
     // 顶部与底部共用同一状态色调，避免运行中/失败/准备中互相矛盾。
     private property <Tone> status-tone: root.failed ? Tone.failure
         : root.convert-initializing ? Tone.caution
-        : root.busy || root.convert-preparing || root.checking ? Tone.accent
-        : root.convert-ready && (root.convert-status == "已安装组件就绪，可离线使用" || root.convert-status == "转换完成")
+        : root.convert-running || root.convert-preparing || root.checking ? Tone.accent
+        : root.convert-ready && (root.convert-status == "已安装组件就绪，可离线使用" || root.convert-status == "转换完成"
+            || root.convert-status == "快速提取完成")
             ? Tone.success : Tone.quiet;
     // 准备与组件检查阶段底栏显示当前阶段，不沿用任务尚未开始的旧指标。
     private property <string> bottom-status: root.convert-preparing || root.checking
@@ -146,6 +150,11 @@ export component ConvertPage inherits VerticalLayout {
                         text: root.convert-detail-text; wrap: char-wrap; tone: Tone.error;
                     }
                 }
+                if root.convert-start-error != "": Label {
+                    text: "上次开始前检查失败：" + root.convert-start-error;
+                    tone: Tone.error;
+                    wrap: char-wrap;
+                }
                 Muted { text: "截图与文档组件随包提供；音频资产在设置中按需下载，故障原因见详情。"; }
                 if root.convert-initializing: ProgressBar { progress: root.convert-progress; }
             }
@@ -163,9 +172,9 @@ export component ConvertPage inherits VerticalLayout {
             Dot { tone: root.status-tone; }
             VerticalLayout { horizontal-stretch: 1; min-width: 0px;
                 Label { text: root.bottom-status; overflow: elide; emphasized: true; }
-                if root.busy: Muted { text: root.convert-progress-note; wrap: no-wrap; overflow: elide; }
+                if root.convert-running: Muted { text: root.convert-progress-note; wrap: no-wrap; overflow: elide; }
             }
-            if root.busy || root.convert-preparing: AppButton { text: root.convert-preparing ? "取消检查" : "停止任务";
+            if root.convert-running || root.convert-preparing: AppButton { text: root.convert-preparing ? "取消检查" : "停止任务";
                 enabled: root.confirm-kind == 0; clicked => { root.convert-stop(); } }
             if root.start-disabled-reason != "": Muted {
                 text: root.start-disabled-reason;
@@ -178,6 +187,6 @@ export component ConvertPage inherits VerticalLayout {
                     && root.convert-timeout-error == "" && root.convert-input-dir != "" && root.convert-output-dir != "";
                 clicked => { root.convert-start(); } }
         }
-        if root.busy: ProgressBar { progress: root.convert-progress; }
+        if root.convert-running: ProgressBar { progress: root.convert-progress; }
     }
 }

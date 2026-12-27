@@ -127,8 +127,11 @@ fn resolve_output(root: &Path, result: &Path, locks: &mut Vec<File>) -> io::Resu
     let result_parent = lock_absolute(result.parent().ok_or_else(unsafe_path)?, locks)?;
     let name = result.file_name().and_then(OsStr::to_str).ok_or_else(unsafe_path)?;
     manifest_path(name)?;
-    if result_parent.starts_with(&root) {
-        return Err(unsafe_path());
+    if let Ok(relative) = result_parent.strip_prefix(&root) {
+        let first = relative.iter().next().ok_or_else(unsafe_path)?;
+        if [STAGE_PREFIX, LEGACY_PREFIX, BACKUP_PREFIX].iter().any(|prefix| numbered(first, prefix).is_some()) {
+            return Err(unsafe_path());
+        }
     }
     Ok((root, result_parent.join(name)))
 }
@@ -313,6 +316,7 @@ impl Plan {
             self.clean_stage();
             return Ok(());
         }
+        self.record_isolation()?;
         tracing::info!(path = %stage_output, "激活完整暂存目录");
         // 原位发布结果可能只写入了一部分。
         if let Err(error) = result_file.rewind().and_then(|()| result_file.set_len(0)) {
@@ -342,8 +346,16 @@ impl Plan {
             {
                 return Err(unsafe_path());
             }
+            if mode == Mode::Replace && self.retain_audio_runtime(&active)? {
+                return Err(io::Error::other("原随包引擎仍有可复用音频，保留原目录与发布收据"));
+            }
             let output = resolved_path(&active)?;
-            let mut swap = Swap::begin(self.root.join(format!("{BACKUP_PREFIX}{}", self.suffix)))?;
+            let target = if active == self.root {
+                "."
+            } else {
+                active.file_name().and_then(OsStr::to_str).ok_or_else(unsafe_path)?
+            };
+            let mut swap = Swap::begin(self.root.join(format!("{BACKUP_PREFIX}{}", self.suffix)), target)?;
             let update = swap.apply(self, &active, mode)
                 .and_then(|()| result.write_all(output.as_bytes()))
                 .and_then(|()| result.sync_all());
@@ -382,6 +394,62 @@ impl Plan {
         }
     }
 
+    fn retain_audio_runtime(&self, active: &Path) -> io::Result<bool> {
+        const RECEIPT: &str = "xberg/jchtools-xberg-release.json";
+        if !self.files.contains(Path::new(RECEIPT)) {
+            return Ok(false);
+        }
+        // 可选音频不在安装包清单内。切换到不同发布时不能只更新它依赖的基础引擎。
+        let xberg = active.join("xberg");
+        let Some(meta) = existing(&xberg)? else { return Ok(false) };
+        if !meta.is_dir() || !plain(&meta) {
+            return Err(unsafe_path());
+        }
+        let models = xberg.join("models");
+        if existing(&xberg.join("ffmpeg"))?.is_none() && existing(&models.join("vad"))?.is_none() {
+            let Some(meta) = existing(&models)? else { return Ok(false) };
+            if !meta.is_dir() || !plain(&meta) {
+                return Err(unsafe_path());
+            }
+            let mut has_audio = false;
+            for item in fs::read_dir(models)? {
+                if item?.file_name().to_str().is_some_and(|name| name.starts_with("sense_voice_")) {
+                    has_audio = true;
+                    break;
+                }
+            }
+            if !has_audio {
+                return Ok(false);
+            }
+        }
+        let old = active.join(RECEIPT);
+        let new = self.stage.join(RECEIPT);
+        let expected = fs::metadata(&new)?.len();
+        let identical = existing(&old)?.is_some_and(|meta| {
+            plain(&meta) && meta.is_file() && meta.len() == expected
+        }) && fs::read(old)? == fs::read(new)?;
+        Ok(!identical)
+    }
+
+    fn record_isolation(&self) -> io::Result<()> {
+        let mut unknown = String::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if numbered(&name, BACKUP_PREFIX).is_none() { continue; }
+            let _directory = lock_directory(&entry.path())?;
+            if existing(&entry.path().join(PENDING))?.is_some_and(|meta| plain(&meta) && meta.is_file() && meta.len() == 0) {
+                unknown.push_str(name.to_str().ok_or_else(unsafe_path)?);
+                unknown.push('\n');
+            }
+        }
+        if !unknown.is_empty() {
+            let path = self.stage.join(".jchtools-deployment-isolated");
+            write_result(new_result(&path)?, &path, unknown.as_bytes())?;
+        }
+        Ok(())
+    }
+
     fn interrupted(&self) -> io::Result<bool> {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -410,10 +478,11 @@ struct Change {
 }
 
 impl Swap {
-    fn begin(journal: PathBuf) -> io::Result<Self> {
+    fn begin(journal: PathBuf, target: &str) -> io::Result<Self> {
         fs::create_dir(&journal)?;
         let journal_lock = lock_directory(&journal)?;
-        new_result(&journal.join(PENDING))?.sync_all()?;
+        let pending = journal.join(PENDING);
+        write_result(new_result(&pending)?, &pending, target.as_bytes())?;
         Ok(Self { journal, journal_lock, files: Vec::new(), directories: Vec::new() })
     }
 

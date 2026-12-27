@@ -1,5 +1,6 @@
 use jchtools_foundation::app_exit::Phase;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Instant;
 
 #[cfg(test)]
 mod tests;
@@ -24,7 +25,49 @@ struct State {
     paused: bool,
     stopping: bool,
     active: [usize; LABELS.len()],
-    refresh: Weak<OnceLock<bool>>,
+    refresh: Weak<RefreshRound>,
+    completed_refresh: Option<(Instant, Arc<RefreshRound>)>,
+}
+
+pub(crate) struct RefreshRound {
+    id: String,
+    result: OnceLock<bool>,
+}
+
+impl RefreshRound {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn get(&self) -> Option<&bool> {
+        self.result.get()
+    }
+}
+
+impl State {
+    fn pending_refresh(&self) -> Option<Arc<RefreshRound>> {
+        self.refresh.upgrade().filter(|round| round.get().is_none())
+    }
+
+    fn overlapping_refresh(&self, started: Instant) -> Option<Arc<RefreshRound>> {
+        self.completed_refresh
+            .as_ref()
+            .filter(|(finished, _)| *finished >= started)
+            .map(|(_, round)| Arc::clone(round))
+            .or_else(|| self.pending_refresh())
+    }
+
+    fn refresh(&mut self) -> Arc<RefreshRound> {
+        if let Some(round) = self.pending_refresh() {
+            return round;
+        }
+        let round = Arc::new(RefreshRound {
+            id: jchtools_foundation::logging::new_operation_id(),
+            result: OnceLock::new(),
+        });
+        self.refresh = Arc::downgrade(&round);
+        round
+    }
 }
 
 #[derive(Clone, Default)]
@@ -36,18 +79,34 @@ impl Intake {
     }
 
     // 只有维护循环执行命令；恢复请求持有本轮结果，最后一位等待者退出即撤销纯按需请求。
-    pub(crate) fn refresh(&self) -> Arc<OnceLock<bool>> {
+    pub(crate) fn refresh(&self) -> Arc<RefreshRound> {
+        self.lock().refresh()
+    }
+
+    pub(crate) fn refresh_after(&self, started: Instant) -> Arc<RefreshRound> {
         let mut state = self.lock();
-        if let Some(active) = state.refresh.upgrade().filter(|r| r.get().is_none()) {
-            return active;
+        state
+            .overlapping_refresh(started)
+            .unwrap_or_else(|| state.refresh())
+    }
+
+    pub(crate) fn overlapping_refresh(&self, started: Instant) -> Option<Arc<RefreshRound>> {
+        self.lock().overlapping_refresh(started)
+    }
+
+    pub(crate) fn finish_refresh(&self, round: &Arc<RefreshRound>, ok: bool, finished: Instant) {
+        let mut state = self.lock();
+        if round.result.set(ok).is_ok() {
+            state.completed_refresh = Some((finished, Arc::clone(round)));
         }
-        let next = Arc::new(OnceLock::new());
-        state.refresh = Arc::downgrade(&next);
-        next
+    }
+
+    pub(crate) fn cancel_refresh(&self, round: &RefreshRound) {
+        let _ = round.result.set(false);
     }
 
     pub(crate) fn refresh_requested(&self) -> bool {
-        self.lock().refresh.upgrade().is_some_and(|r| r.get().is_none())
+        self.lock().pending_refresh().is_some()
     }
 
     pub(crate) fn start(&self, task: Task) -> Option<Work> {

@@ -13,13 +13,17 @@ use std::time::Instant;
 pub(in crate::gui) trait ClipboardView: DraftView {
     fn get_repository(&self) -> SharedString;
     fn set_repository(&self, value: SharedString);
-    fn get_preparing(&self) -> bool;
+    fn get_address(&self) -> SharedString;
+    fn set_address(&self, value: SharedString);
+    fn set_test_feedback(&self, value: SharedString);
+    fn focus_draft(&self);
     fn set_preparing(&self, value: bool);
     fn get_can_send(&self) -> bool;
     fn set_can_send(&self, value: bool);
     fn get_error(&self) -> SharedString;
     fn set_error(&self, value: SharedString);
     fn set_status(&self, value: SharedString);
+    fn get_can_test(&self) -> bool;
     fn set_can_test(&self, value: bool);
     fn set_paused(&self, value: bool);
     fn set_byte_count(&self, value: i32);
@@ -38,9 +42,13 @@ macro_rules! forward_properties {
 
 impl ClipboardView for ClipBridge<'_> {
     forward_properties! {
-        get get_repository: SharedString, get_preparing: bool, get_can_send: bool, get_error: SharedString;
-        set set_repository: SharedString, set_preparing: bool, set_can_send: bool, set_error: SharedString,
+        get get_repository: SharedString, get_address: SharedString, get_can_send: bool, get_can_test: bool, get_error: SharedString;
+        set set_repository: SharedString, set_address: SharedString, set_test_feedback: SharedString,
+            set_preparing: bool, set_can_send: bool, set_error: SharedString,
             set_status: SharedString, set_can_test: bool, set_paused: bool, set_byte_count: i32, set_too_large: bool;
+    }
+    fn focus_draft(&self) {
+        self.set_focus_request(self.get_focus_request().wrapping_add(1));
     }
     fn set_logs(&self, rows: Vec<ClipLogRow>) {
         self.set_logs(ModelRc::new(VecModel::from(rows)));
@@ -89,6 +97,8 @@ pub(in crate::gui) trait Backend: Send + 'static {
     #[cfg(windows)]
     fn activate_receiver(&self) -> Result<String, String>;
     #[cfg(windows)]
+    fn tray_ready(&self) -> Result<bool, String>;
+    #[cfg(windows)]
     fn request_receiver(&self, command: &str) -> Result<String, String>;
 }
 
@@ -112,6 +122,18 @@ impl Backend for System {
         jchtools_foundation::app_exit::ControlEndpoint::Background.activate("clipboard")
     }
     #[cfg(windows)]
+    fn tray_ready(&self) -> Result<bool, String> {
+        use jchtools_foundation::{
+            background_runtime::{query_status, Status},
+            tool_catalog::CapabilityKey,
+        };
+        let snapshot = query_status()?;
+        Ok(snapshot.mode.resident()
+            && snapshot.capabilities.iter().any(|item| {
+                item.capability == CapabilityKey::Tray && item.status == Status::Ready
+            }))
+    }
+    #[cfg(windows)]
     fn request_receiver(&self, command: &str) -> Result<String, String> {
         jchtools_foundation::app_exit::ControlEndpoint::Background.request(command)
     }
@@ -125,6 +147,8 @@ pub(in crate::gui) trait Runtime: 'static {
     fn exit_paused(&self) -> bool;
     #[cfg(windows)]
     fn hide(&self, ui: &Self::Ui) -> bool;
+    #[cfg(windows)]
+    fn visible(&self, ui: &Self::Ui) -> bool;
     fn receipt_time(&self, start: Instant) -> (DateTime<FixedOffset>, Duration);
     fn stop(&self, timer: Slot);
     fn start(&self, timer: Slot, mode: TimerMode, after: Duration, tick: impl Fn() + 'static);
@@ -172,6 +196,10 @@ impl Runtime for SlintRuntime {
     #[cfg(windows)]
     fn hide(&self, ui: &AppWindow) -> bool {
         super::tray::hide(ui.window())
+    }
+    #[cfg(windows)]
+    fn visible(&self, ui: &AppWindow) -> bool {
+        !ui.window().is_minimized() && super::tray::visible(ui.window())
     }
     fn receipt_time(&self, start: Instant) -> (DateTime<FixedOffset>, Duration) {
         (chrono::Local::now().fixed_offset(), start.elapsed())

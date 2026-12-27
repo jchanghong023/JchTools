@@ -1,8 +1,9 @@
-use super::dedup::{count_logical_bytes, try_detect_extension};
+use super::dedup::count_logical_bytes;
 use jchtools_file_core::{
     config::Config,
     control::{Context, Control},
     model::Snapshot,
+    rules::detect_extension,
     scan::scan,
     task::create_task_db,
 };
@@ -25,7 +26,7 @@ fn signature_detection_cancellation_is_not_swallowed() {
     let control = Control::default();
     control.cancel();
     assert!(
-        try_detect_extension(&source, &control).is_err(),
+        detect_extension(&source, &control).is_err(),
         "真实 detector 返回的用户取消必须传播，不能按未知类型继续并标记 ready"
     );
 }
@@ -36,7 +37,7 @@ fn signature_detection_valid_png_reports_extension_without_touching_file() {
     let source = temp.path().join("valid.txt");
     std::fs::write(&source, PNG_1X1).unwrap();
     let control = Control::default();
-    assert_eq!(try_detect_extension(&source, &control).unwrap(), Some("png"));
+    assert_eq!(detect_extension(&source, &control).unwrap(), Some("png"));
     assert_eq!(std::fs::read(&source).unwrap(), PNG_1X1);
     assert!(!control.is_cancelled());
 }
@@ -93,16 +94,49 @@ fn signature_detection_unreliable_content_keeps_existing_extension() {
     let bytes = b"\x89PNG\r\n\x1a\n\0\0\0\0";
     std::fs::write(&source, bytes).unwrap();
     let control = Control::default();
-    assert_eq!(try_detect_extension(&source, &control).unwrap(), None);
+    assert_eq!(detect_extension(&source, &control).unwrap(), None);
     assert_eq!(std::fs::read(&source).unwrap(), bytes);
     assert_eq!(source.extension().unwrap(), "txt");
     assert!(!control.is_cancelled());
 }
 
+#[test]
+fn unavailable_signature_keeps_original_classification_and_records_reason() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let state = temp.path().join("state");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("file.txt"), PNG_1X1).unwrap();
+    let (_guard, mut job) = create_task_db(
+        &state,
+        &root,
+        Config {
+            fix_extension: true,
+            dedup_same_name: false,
+            dedup_copy_names: false,
+            ..Config::default()
+        },
+        Context::default(),
+        "analyzing",
+    ).unwrap();
+    scan(&mut job, false, &state, None).unwrap();
+    std::fs::remove_file(root.join("file.txt")).unwrap();
+    super::build(&mut job).unwrap();
+
+    let plan = job.db.actions_page_filtered(0, 10, Some("move")).unwrap();
+    assert_eq!(plan[0].target.as_deref(), Some("文档/file.txt"));
+    let reason: String = job.db.conn.query_row(
+        "SELECT reason FROM events WHERE phase='类型检测' AND source='file.txt' AND result='跳过'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(reason.contains("保留原扩展名"));
+}
+
 fn snapshot(identity: &str) -> Snapshot {
     Snapshot {
         size: 19,
-        modified_ns: 0,
+        modified_ns: Some(0),
         created_ns: None,
         identity: identity.into(),
         links: 2,

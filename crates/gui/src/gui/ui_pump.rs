@@ -3,7 +3,7 @@ use super::{
     apply_idle_directory_messages, control, log_panel_text,
     log_panel_visible, organizer_summary, push_event_log, wake_event_loop, AppWindow, Cell,
     ComponentHandle, ConvertCounts, Duration, EventSender, FailChannelMsg, FailRow, Instant,
-    PageKey, PathBuf, Rc, RefCell, RuntimeMode, SnapMessage, State, Summary, VecModel,
+    PageKey, PathBuf, Rc, RefCell, RuntimeMode, SnapMessage, SnapRequestKind, State, Summary, VecModel,
     FAIL_REFRESH_MIN,
 };
 use slint::{Timer, TimerMode};
@@ -138,7 +138,7 @@ impl UiPump {
         ui: &impl PumpView,
         sharing_due: Option<Instant>,
     ) -> Option<Instant> {
-        let log_due = (self.log_dirty.get() && log_panel_visible(ui))
+        let log_due = (self.log_dirty.get() && self.active_log_visible(ui))
             .then(|| self.log_refreshed.get() + LOG_REFRESH_MIN);
         log_due.into_iter().chain(sharing_due).min()
     }
@@ -152,7 +152,7 @@ impl UiPump {
         progress_running: impl FnOnce() -> bool,
         mut update_timer: impl FnMut(TimerChange),
     ) {
-        let observing = ui.get_active_page() == PageKey::CodeAgent;
+        let observing = ui.credential_page_visible();
         if schedule.codeagent_observing.replace(observing) != observing {
             ui.observe_codeagent(&self.state, observing);
         }
@@ -197,7 +197,7 @@ impl UiPump {
         // 的下一次刷新按环形缓冲上屏，保证打开时看到的是最新 300 条。
         // 整段重排按时间预算限流：结果事件唤醒只让结果尽快上屏/更新指标，不放大日志重排成本；
         // 收尾事件例外——失败原因与最终统计的日志必须立刻可见。
-        if self.log_dirty.get() && log_panel_visible(ui) {
+        if self.log_dirty.get() && self.active_log_visible(ui) {
             let now = now();
             if terminal
                 || now.saturating_duration_since(self.log_refreshed.get()) >= LOG_REFRESH_MIN
@@ -220,6 +220,12 @@ impl UiPump {
         self.refresh_fail_list(ui, now);
         self.refresh_runtime(ui);
     }
+    fn active_log_visible(&self, ui: &impl PumpView) -> bool {
+        let runtime = self.state.borrow().runtime;
+        ui.get_active_page() == super::registry::page_key(super::wiring::runtime_tool(runtime))
+            && log_panel_visible(ui)
+    }
+
     pub(super) fn apply_snap_messages(&self, ui: &impl PumpView) {
         let messages: Vec<SnapMessage> = self
             .state
@@ -290,21 +296,29 @@ impl UiPump {
                         ui.quit();
                     }
                 }
-                SnapMessage::Service(result, requested) => {
-                    if requested && !ui.get_snap_copy_saving() {
+                SnapMessage::Service(result, kind) => {
+                    let requested = kind != SnapRequestKind::Background;
+                    let saving = ui.get_snap_copy_saving();
+                    let copy_reply = saving && kind == SnapRequestKind::CopySave;
+                    let copy_confirmation = saving
+                        && kind == SnapRequestKind::Background
+                        && ui.get_snap_copy_confirming();
+                    if requested && !saving {
                         ui.set_snap_request_pending(false);
                     }
                     match result {
                         Err(error) => {
                             ui.set_snap_connected(false);
+                            ui.set_snap_model("unknown".into());
+                            ui.set_snap_task("unknown".into());
                             ui.set_snap_hotkey_status("热键（待后台确认）".into());
                             ui.set_snap_copy_available(false);
-                            if ui.get_snap_copy_saving() {
+                            if copy_reply || copy_confirmation {
                                 ui.set_snap_copy_confirming(false);
                                 ui.set_snap_request_pending(false);
                                 ui.set_snap_copy_saving(false);
                                 ui.set_snap_copy_settings_error(
-                                    format!("图片复制设置未保存：{error}").into(),
+                                    "图片复制设置保存结果未确认，请核对当前生效值".into(),
                                 );
                             }
                             if error.starts_with("后台已从托盘退出") {
@@ -317,7 +331,7 @@ impl UiPump {
                         }
                         Ok(value) if value["ok"] != true => {
                             ui.set_snap_connected(true);
-                            if ui.get_snap_copy_saving() {
+                            if copy_reply {
                                 ui.set_snap_copy_confirming(false);
                                 ui.set_snap_request_pending(false);
                                 ui.set_snap_copy_saving(false);
@@ -336,8 +350,7 @@ impl UiPump {
                             // 请求失败不等于断线；保留之前读出的设置和当前生效热键。
                         }
                         Ok(value) => {
-                            let saving = ui.get_snap_copy_saving();
-                            let save_reply = saving && (requested || ui.get_snap_copy_confirming());
+                            let save_reply = copy_reply || copy_confirmation;
                             let pending = value["settings_pending"] == true;
                             let copy_error = value["copy_settings_error"]
                                 .as_str()
@@ -383,6 +396,7 @@ impl UiPump {
             }
             state.extract_task = Some(path);
             state.fail_page = 0;
+            state.fail_requested_page = 0;
             state.fail_page_starts = vec![0];
             state.fail_gen += 1;
         }
@@ -391,8 +405,12 @@ impl UiPump {
         ui.set_fail_total(0);
         ui.set_fail_prev_enabled(false);
         ui.set_fail_next_enabled(false);
-        ui.set_fail_page_label("加载中…".into());
-        ui.request_fail_page(&self.state, 0);
+        if ui.get_active_page() == PageKey::Extract && ui.get_panel() == 2 {
+            ui.set_fail_page_label("加载中…".into());
+            ui.request_fail_page(&self.state, 0);
+        } else {
+            ui.set_fail_page_label("进入失败列表后加载…".into());
+        }
         true
     }
 
@@ -424,7 +442,8 @@ impl UiPump {
                         continue;
                     }
                     if let Some(error) = fail.error {
-                        ui.set_error_text(error.into());
+                        // 分页故障仅属于失败明细，不覆盖当前任务的错误或终态。
+                        ui.set_fail_page_label(format!("失败明细读取失败：{error}").into());
                         // 取数失败按当前页恢复翻页按钮，避免永久中间态（与计划页同口径）。
                         let (page, page_count) = {
                             let s = self.state.borrow();
@@ -466,14 +485,22 @@ impl UiPump {
     /// 运行中自动刷新失败列表当前页（U-10「运行中可查看已经发生的失败」）：
     /// 只在解压任务运行且失败列表面板可见时按低频节流发起；空闲与其他页面不取数。
     fn refresh_fail_list(&self, ui: &impl PumpView, now: impl FnOnce() -> Instant) {
-        if ui.get_active_page() != PageKey::Extract || ui.get_panel() != 2 || !ui.get_busy() {
+        if ui.get_active_page() != PageKey::Extract || ui.get_panel() != 2 {
             return;
         }
-        let (extracting, has_task) = {
+        let (extracting, has_task, page) = {
             let s = self.state.borrow();
-            (s.runtime == RuntimeMode::Extract, s.extract_task.is_some())
+            (ui.get_busy() && s.runtime == RuntimeMode::Extract, s.extract_task.is_some(), s.fail_requested_page)
         };
-        if !extracting || !has_task {
+        if !has_task {
+            return;
+        }
+        if ui.get_fail_page_label() == "进入失败列表后加载…" {
+            ui.set_fail_page_label("加载中…".into());
+            ui.request_fail_page(&self.state, page);
+            return;
+        }
+        if !extracting {
             return;
         }
         let now = now();
@@ -481,7 +508,6 @@ impl UiPump {
             return;
         }
         self.fail_refreshed.set(now);
-        let page = self.state.borrow().fail_page;
         ui.request_fail_page(&self.state, page);
     }
     /// 独立借用下的日志上屏：写环形缓冲并标脏。仅限 borrow_mut 只服务日志的
@@ -591,18 +617,25 @@ impl UiPump {
             s.convert_preparing && s.convert_preflight_generation == generation
         });
         if accepted {
-            let options = {
+            let (options, cancelled) = {
                 let mut s = self.state.borrow_mut();
                 s.convert_preparing = false;
-                s.convert_pending_options.take()
+                let cancelled = s.convert_cancel.as_ref().is_some_and(|flag| {
+                    flag.load(std::sync::atomic::Ordering::Acquire)
+                });
+                (s.convert_pending_options.take(), cancelled)
             };
             ui.set_convert_preparing(false);
-            if ok {
+            if cancelled {
+                self.state.borrow_mut().convert_cancel = None;
+                ui.set_convert_status("检查已取消，可稍后重试".into());
+            } else if ok {
                 if let Some(options) = options {
                     let closing = self.state.borrow().close_after || ui.stopping();
                     // 刻意收窄：预检已接受，convert_preparing 已清 false；这里不查
                     // convert_preparing/snap_initializing；这里也不需要等待所有前台任务。
                     if closing
+                        || ui.get_confirm_kind() == 4
                         || ui.get_busy()
                         || ui.get_convert_initializing()
                         || ui.get_convert_runtime_saving()
@@ -628,6 +661,7 @@ impl UiPump {
                     ui.set_convert_status("检查已取消，可稍后重试".into());
                 } else {
                     ui.set_convert_status("开始前检查失败，请修正后重试".into());
+                    ui.set_convert_start_error(message.as_str().into());
                     if ui.get_active_page() == PageKey::MarkdownConverter {
                         ui.set_error_text(message.into());
                     } else {
@@ -648,12 +682,15 @@ impl UiPump {
         let mut fields = rest.splitn(5, '|');
         let partial = fields.next() == Some("1");
         let success = fields.next() == Some("1");
+        let fast = fields.next() == Some("1");
         let relative = fields.next().unwrap_or_default();
         let message = fields.next().unwrap_or_default();
         let detail = format!(
             "{}：{}{}",
             if partial {
                 "部分提取"
+            } else if fast {
+                "快速提取"
             } else if success {
                 "已完成"
             } else {
@@ -671,9 +708,12 @@ impl UiPump {
             let mut s = self.state.borrow_mut();
             s.convert_current.clear();
             let counts = &mut s.convert_counts;
+            counts.file_deadline = None;
             counts.completed += 1;
             if partial {
                 counts.partial += 1;
+            } else if fast {
+                counts.fast += 1;
             } else if success {
                 counts.success += 1;
             } else {
@@ -683,7 +723,7 @@ impl UiPump {
             ui.set_convert_progress_note(counts.note().into());
         }
         ui.set_convert_metrics(detail.clone().into());
-        if !success || partial {
+        if !success || partial || fast {
             let mut state = self.state.borrow_mut();
             push_event_log(&mut state.convert_logs, detail);
             ui.set_convert_log_text(log_panel_text(&state.convert_logs).into());
@@ -745,6 +785,15 @@ impl UiPump {
                     .into(),
                 );
             }
+        } else if let Some(rest) = text.strip_prefix("CONVERTER_SCAN|") {
+            if let Some((phase, count)) = rest.split_once('|') {
+                if let Ok(discovered) = count.parse::<usize>() {
+                    self.state.borrow_mut().convert_counts.scanning =
+                        Some((phase == "1", discovered));
+                    ui.set_convert_progress(-1.0);
+                    ui.set_convert_progress_note("".into());
+                }
+            }
         } else if let Some(rest) = text.strip_prefix("CONVERTER_STARTED|") {
             if let Ok(total) = rest.parse::<usize>() {
                 let mut s = self.state.borrow_mut();
@@ -760,26 +809,40 @@ impl UiPump {
             let mut fields = rest.splitn(4, '|');
             let index = fields.next().and_then(|v| v.parse::<usize>().ok());
             let total = fields.next().and_then(|v| v.parse::<usize>().ok());
+            let timeout = fields.next().and_then(|v| v.parse::<u64>().ok());
             let relative = fields.next().unwrap_or_default();
             if let (Some(index), Some(total)) = (index, total) {
                 let mut s = self.state.borrow_mut();
                 let counts = &mut s.convert_counts;
                 counts.total = Some(total);
+                counts.file_deadline = timeout.and_then(|secs| {
+                    std::time::Instant::now().checked_add(std::time::Duration::from_secs(secs))
+                });
                 counts.completed = index.saturating_sub(1);
                 // index 已包含扫描期终态（已有结果、重名跳过和扫描失败）。
                 counts.skipped = counts
                     .completed
-                    .saturating_sub(counts.success + counts.partial + counts.failed);
+                    .saturating_sub(counts.success + counts.partial + counts.fast + counts.failed);
                 ui.set_convert_progress(counts.progress());
                 ui.set_convert_progress_note(counts.note().into());
                 relative.clone_into(&mut s.convert_current);
                 ui.set_convert_metrics(format!("正在处理 {relative}").into());
+            }
+        } else if let Some(rest) = text.strip_prefix("CONVERTER_FILE_UNCONFIRMED|") {
+            if let Some((relative, reason)) = rest.split_once('|') {
+                let detail = format!("结果未确认：{relative} · {reason}；未提交输出");
+                let mut state = self.state.borrow_mut();
+                state.convert_current.clear();
+                state.convert_counts.file_deadline = None;
+                push_event_log(&mut state.convert_logs, detail);
+                self.convert_log_dirty.set(true);
             }
         } else if let Some(relative) = text.strip_prefix("CONVERTER_FILE_CANCELLED|") {
             let detail = format!("已取消：{relative}；未完成结果不提交");
             ui.set_convert_metrics(detail.clone().into());
             let mut state = self.state.borrow_mut();
             state.convert_current.clear();
+            state.convert_counts.file_deadline = None;
             push_event_log(&mut state.convert_logs, detail);
             ui.set_convert_log_text(log_panel_text(&state.convert_logs).into());
         } else if let Some(rest) = text.strip_prefix("CONVERTER_FILE_FINISHED|") {
@@ -810,7 +873,6 @@ impl UiPump {
             let mut state = self.state.borrow_mut();
             if state.asset_checks.root.as_deref() != runtime {
                 state.asset_checks.root = runtime.map(std::sync::Arc::from);
-                state.asset_checks.features_requested = false;
                 state.convert_readiness_generation =
                     state.convert_readiness_generation.wrapping_add(1);
                 state.asset_checks.convert_pending = [None; 2];

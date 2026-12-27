@@ -160,6 +160,7 @@ pub struct Config {
     #[cfg(feature = "_tls")]
     tls_config: TlsConfig,
     proxy: Option<Proxy>,
+    http_forward_proxy: bool,
     no_delay: bool,
     max_redirects: u32,
     max_redirects_will_error: bool,
@@ -199,6 +200,7 @@ impl Config {
             user_agent,
             // Already separated by the pool key.
             proxy: _,
+            http_forward_proxy,
             // Applied to each request or response, independently of the transport.
             http_status_as_error: _,
             https_only: _,
@@ -226,6 +228,7 @@ impl Config {
         }
 
         *ip_family == agent.ip_family
+            && *http_forward_proxy == agent.http_forward_proxy
             && *no_delay == agent.no_delay
             && *input_buffer_size == agent.input_buffer_size
             && *output_buffer_size == agent.output_buffer_size
@@ -256,6 +259,18 @@ impl Config {
         }
 
         Some(proxy.uri())
+    }
+
+    pub(crate) fn forward_proxy_authority<'a>(&self, uri: &'a Uri) -> Option<&'a str> {
+        let proxy = self.proxy.as_ref()?;
+        if !self.http_forward_proxy
+            || uri.scheme() != Some(&http::uri::Scheme::HTTP)
+            || proxy.protocol() != crate::ProxyProtocol::Http
+            || proxy.is_no_proxy(uri)
+        {
+            return None;
+        }
+        uri.authority()?.as_str().rsplit('@').next()
     }
 
     pub(crate) fn max_redirects_do_error(&self) -> bool {
@@ -556,6 +571,13 @@ impl<Scope: private::ConfigScope> ConfigBuilder<Scope> {
     /// [`Agent::new_with_defaults()`][crate::Agent::new_with_defaults].
     pub fn proxy(mut self, v: Option<Proxy>) -> Self {
         self.config().proxy = v;
+        self
+    }
+
+    /// Send plain HTTP requests through the configured HTTP proxy in absolute form.
+    /// This opt-in is for unauthenticated HTTP proxy endpoints. HTTPS still uses CONNECT.
+    pub fn http_forward_proxy(mut self, enabled: bool) -> Self {
+        self.config().http_forward_proxy = enabled;
         self
     }
 
@@ -1071,6 +1093,7 @@ impl Default for Config {
             #[cfg(feature = "_tls")]
             tls_config: TlsConfig::default(),
             proxy: Proxy::try_from_env(),
+            http_forward_proxy: false,
             no_delay: true,
             max_redirects: 10,
             max_redirects_will_error: true,

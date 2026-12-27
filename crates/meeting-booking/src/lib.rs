@@ -11,9 +11,11 @@ mod worker;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 pub use store::{account, clear_logs, configure, snapshot, start, stop};
-pub use worker::service;
+pub use worker::{recover, service};
+#[cfg(windows)]
+pub use worker::activate;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub fn now() -> i64 {
@@ -45,6 +47,8 @@ pub struct Form {
     pub minutes: bool,
     pub immediate: bool,
     pub selection: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selection_names: BTreeMap<String, String>,
 }
 
 fn clock(s: &str) -> Option<NaiveTime> {
@@ -231,6 +235,8 @@ pub struct Task {
     #[serde(default)]
     limited_until: i64,
     pending: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unconfirmed: Option<String>,
     launched: i64,
     epoch: String,
     #[serde(default)]
@@ -260,6 +266,19 @@ impl Task {
         self.message = msg.into();
         self.log(msg);
     }
+    fn finish_stopping(&mut self, phase: Phase, reason: &str) {
+        self.unconfirmed = self.pending.take();
+        if self.unconfirmed.is_some() {
+            self.finish(phase, &format!("{reason} · {} · 预约结果未确认", self.room));
+        } else {
+            self.finish(phase, reason);
+        }
+    }
+
+    fn boundary_at(&self, at: i64) -> i64 {
+        at - (at - self.anchor).rem_euclid(self.form.period())
+    }
+
     fn immediate(&self) -> bool {
         self.form.immediate && self.rounds == 0
     }
@@ -284,9 +303,13 @@ impl Task {
             .to_string()
     }
 
+    fn remember_limit(&mut self, until: i64) {
+        self.limited_until = self.limited_until.max(until);
+    }
+
     fn schedule(&mut self, at: i64, until: i64) {
-        self.limited_until = until;
-        let earliest = at.max(self.last).max(until.saturating_sub(1));
+        self.remember_limit(until);
+        let earliest = at.max(self.last).max(self.limited_until.saturating_sub(1));
         let step = self.form.period();
         self.next = self
             .anchor
@@ -349,12 +372,18 @@ pub fn test_login(user: &str, password: &str, cancel: &dyn Fn() -> bool) -> Resu
     })?;
     client.login(cancel).map_err(|e| e.text().into())
 }
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RoomSearch {
+    pub rooms: Vec<Room>,
+    pub truncated: bool,
+}
+
 pub fn query(
     keyword: &str,
     capacity: u32,
     epoch: &str,
     cancel: &dyn Fn() -> bool,
-) -> Result<Vec<Room>> {
+) -> Result<RoomSearch> {
     if keyword.trim().is_empty() {
         return Err("请填写会议地点".into());
     }
@@ -365,6 +394,6 @@ pub fn query(
     let mut client = api::open(name, secret)?;
     let invalid = || cancel() || !account().is_ok_and(|(_, version)| version == epoch);
     client
-        .search(keyword.trim(), capacity, &invalid)
+        .search_with_scope(keyword.trim(), capacity, &invalid)
         .map_err(|e| e.text().into())
 }

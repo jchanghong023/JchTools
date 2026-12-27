@@ -164,7 +164,7 @@ fn response_maps_statuses_and_error_bodies() {
     let now = Instant::now();
     let parse = |text: &str| {
         let t = time(now + Duration::from_secs(10), &|| false);
-        response(Cursor::new(text.as_bytes().to_vec()), &t).map(|mut r| {
+        response(Cursor::new(text.as_bytes()), &t, &mut None).map(|mut r| {
             let mut out = Vec::new();
             r.read_to_end(&mut out).unwrap();
             out
@@ -218,6 +218,50 @@ fn response_maps_statuses_and_error_bodies() {
         Err(Fault::Broken)
     );
     assert_eq!(parse("HTTP/1.1 200 OK\r\n\r\n"), Err(Fault::Broken));
+}
+
+#[test]
+fn first_output_timeout_during_error_details_keeps_confirmed_rejection() {
+    struct SlowBody(Cursor<Vec<u8>>, Instant);
+
+    impl Read for SlowBody {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() == 0 {
+                self.0.read(bytes)
+            } else {
+                std::thread::sleep(self.1.saturating_duration_since(Instant::now()));
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+    }
+
+    for (status, expected) in [
+        (413, Fault::TooLarge(InputLimit::Unknown)),
+        (429, Fault::Rate(Some(30))),
+    ] {
+        for total_expires in [false, true] {
+            let now = Instant::now();
+            let cutoff = now + Duration::from_millis(50);
+            let deadline = if total_expires { cutoff } else { now + Duration::from_secs(5) };
+            let time = Time::new(deadline, &|| false, now);
+            time.set_event_deadline(if total_expires {
+                now + Duration::from_secs(5)
+            } else {
+                cutoff
+            });
+            let head = format!("HTTP/1.1 {status} Error\r\nRetry-After: 30\r\nContent-Length: 500\r\n\r\n{{");
+            let input = SlowBody(Cursor::new(head.into_bytes()), cutoff);
+            let result = response(
+                std::io::BufReader::new(Bounded(input, &time)),
+                &time,
+                &mut None,
+            );
+            assert_eq!(
+                result.err(),
+                Some(if total_expires { Fault::Deadline } else { expected })
+            );
+        }
+    }
 }
 
 #[test]
@@ -275,13 +319,13 @@ fn structured_node_reset_is_used_only_without_an_explicit_retry_after() {
             body.len()
         );
         let t = time(Instant::now() + Duration::from_secs(2), &|| false);
-        assert_eq!(response(Cursor::new(text.as_bytes()), &t).err(), Some(expected));
+        assert_eq!(response(Cursor::new(text.as_bytes()), &t, &mut None).err(), Some(expected));
     }
 
     let t = time(Instant::now() + Duration::from_secs(2), &|| false);
     let truncated = b"HTTP/1.1 429 Busy\r\nContent-Length: 999\r\n\r\n{}";
     assert_eq!(
-        response(Cursor::new(truncated.as_slice()), &t).err(),
+        response(Cursor::new(truncated.as_slice()), &t, &mut None).err(),
         Some(Fault::Rate(None))
     );
     let mut slots = [httparse::EMPTY_HEADER; 2];

@@ -82,11 +82,21 @@ fn center_query_routes_keep_operational_data_and_models_distinct() {
     let cfg = rt.catalog();
     let request = |path| exchange(&rt, &format!("GET {path} HTTP/1.1\r\n\r\n"), false, true);
     assert_eq!(response(&request("/internal/allowlist"), "200"), json!(["allowed"]));
+    register_upstream(&rt);
     let health = response(&request("/internal/health"), "200");
     assert_eq!(health["catalog"], serde_json::to_value(cfg.as_ref()).unwrap());
-    assert_eq!(health["models"][&cfg.model], 0);
+    assert_eq!(health["models"][&cfg.model], 1);
+    assert_eq!(health["accepting"], true);
+    let _ = rt.node.intake.phase(jchtools_foundation::app_exit::Phase::Prepare);
+    let paused = response(&request("/internal/health"), "200");
+    assert_eq!(paused["status"], "ok");
+    assert_eq!(paused["catalog"], health["catalog"]);
+    assert_eq!(paused["models"][&cfg.model], 0);
+    assert_eq!(paused["accepting"], false);
+    let _ = rt.node.intake.phase(jchtools_foundation::app_exit::Phase::Cancel);
+    assert_eq!(response(&request("/internal/health"), "200"), health);
     let monitor = response(&request("/internal/monitor"), "200");
-    assert_eq!(monitor[1], json!([]));
+    assert_eq!(monitor[1].as_array().unwrap().len(), 1);
     let usage = response(&request("/internal/usage"), "200");
     serde_json::from_value::<Snapshot>(usage).unwrap();
     let request = "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer allowed\r\n\r\n";
@@ -115,7 +125,7 @@ fn body_upload_obeys_total_deadline_stop_and_io_errors() {
         &AtomicBool::new(false),
     )
     .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(matches!(error, UploadFailure::Deadline));
     let stopped = AtomicBool::new(true);
     let error = read_body(
         &mut peer,
@@ -124,7 +134,7 @@ fn body_upload_obeys_total_deadline_stop_and_io_errors() {
         &stopped,
     )
     .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(matches!(error, UploadFailure::Stopped));
     drop(peer);
     let error = read_body(
         &mut client,
@@ -133,7 +143,7 @@ fn body_upload_obeys_total_deadline_stop_and_io_errors() {
         &AtomicBool::new(false),
     )
     .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(matches!(error, UploadFailure::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof));
 
     #[derive(Clone, Copy)]
     struct Broken;
@@ -178,7 +188,35 @@ fn body_upload_obeys_total_deadline_stop_and_io_errors() {
         &AtomicBool::new(false),
     )
     .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(matches!(error, UploadFailure::Io(error) if error.kind() == io::ErrorKind::PermissionDenied));
+}
+
+#[test]
+fn accepted_upload_at_deadline_receives_json_timeout_without_dispatch() {
+    let (rt, root) = tests::runtime();
+    register_upstream(&rt);
+    let (mut client, server) = MemStream::pair();
+    client
+        .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\nContent-Length: 200\r\n\r\n{")
+        .unwrap();
+    client.shutdown_write().unwrap();
+    serve_request(server, rt, Arc::default(), "192.0.2.1", Instant::now()).unwrap();
+    let mut raw = String::new();
+    client.read_to_string(&mut raw).unwrap();
+    assert_eq!(response(&raw, "504")["error"]["code"], "deadline_exceeded");
+    let database = rusqlite::Connection::open(root.path().join("sharing-usage.sqlite3")).unwrap();
+    let count: u32 = database.query_row("SELECT COUNT(*) FROM attempts", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn finished_non_stream_response_uses_deadline_at_final_headers() {
+    let (mut client, mut server) = MemStream::pair();
+    respond_chat(&mut server, &json!({"choices":[]}), Instant::now()).unwrap();
+    drop(server);
+    let mut raw = String::new();
+    client.read_to_string(&mut raw).unwrap();
+    assert_eq!(response(&raw, "504")["error"]["code"], "deadline_exceeded");
 }
 
 #[test]
@@ -325,6 +363,16 @@ fn usage_client_posts_only_the_three_fields_and_does_not_follow_redirects() {
 }
 
 #[test]
+fn cancelled_center_query_does_not_send_request() {
+    let (client, mut peer) = MemStream::pair();
+    let result = query_stream::<Value, _>(&Config::default(), "monitor", client, &|| true);
+    assert_eq!(result, Err(Fault::Cancelled));
+    let mut request = String::new();
+    peer.read_to_string(&mut request).unwrap();
+    assert!(request.is_empty());
+}
+
+#[test]
 fn body_framing_rejects_ambiguous_lengths_and_extra_bytes() {
     let (rt, _root) = tests::runtime();
     for fields in [
@@ -355,7 +403,7 @@ fn http_header_budget_and_body_overread_are_distinct() {
     let (client, mut peer) = MemStream::pair();
     let body = json!({"payload":"x".repeat(8192)}).to_string();
     write!(peer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}not part of JSON", body.len()).unwrap();
-    let parsed = query_stream::<Value, _>(&Config::default(), "health", client).unwrap();
+    let parsed = query_stream::<Value, _>(&Config::default(), "health", client, &|| false).unwrap();
     assert_eq!(parsed["payload"], "x".repeat(8192));
 }
 
@@ -391,7 +439,12 @@ impl Endpoint for Upstream {
         }
         send(emit(Event::Finished(
             Sample::default(),
-            (mode == "interrupt").then_some(Fault::Deadline),
+            match mode {
+                "interrupt" => Some(Fault::Deadline),
+                "model disappears" => Some(Fault::UnknownModel),
+                "route disappears" => Some(Fault::UpstreamNotFound),
+                _ => None,
+            },
         )))
     }
 }
@@ -516,7 +569,9 @@ fn chat_keeps_aggregate_json_and_stream_commit_semantics() {
     assert_eq!(response(&timeout, "504")["error"]["code"], "deadline_exceeded");
     let limited = request("rate", false);
     assert!(limited.contains("Retry-After: 7\r\n"));
-    assert_eq!(response(&limited, "429")["error"]["type"], "rate_limit_error");
+    let error = response(&limited, "429");
+    assert_eq!(error["error"]["type"], "rate_limit_error");
+    assert_eq!(error["error"]["code"], "global_rate_limit");
     for stream in [true, false] {
         let result = response(&request("too long", stream), "413");
         assert_eq!(result["error"]["code"], "context_length_exceeded");
@@ -529,6 +584,38 @@ fn chat_keeps_aggregate_json_and_stream_commit_semantics() {
     let body = body.to_string();
     let unknown = format!("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     assert_eq!(response(&exchange(&rt, &unknown, false, true), "404")["error"]["code"], "model_not_found");
+}
+
+#[test]
+fn committed_stream_keeps_model_and_route_errors_distinct_without_done() {
+    let (rt, _root) = tests::runtime();
+    register_upstream(&rt);
+    for (mode, code) in [
+        ("route disappears", "upstream_not_found"),
+        ("model disappears", "model_not_found"),
+    ] {
+        let body = json!({
+            "model": rt.catalog().model,
+            "messages": [{"role":"user","content":mode}],
+            "stream": true
+        })
+        .to_string();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer allowed\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let raw = exchange(&rt, &request, false, false);
+        assert!(raw.starts_with("HTTP/1.1 200 OK"));
+        assert!(!raw.contains("[DONE]"));
+        let (stream, error_frame) = raw
+            .strip_suffix("\n\n")
+            .unwrap()
+            .rsplit_once("\n\ndata: ")
+            .unwrap();
+        assert!(stream.contains(r#""content":"hello""#));
+        let error: Value = serde_json::from_str(error_frame).unwrap();
+        assert_eq!(error["error"]["code"], code);
+    }
 }
 
 #[test]
@@ -549,20 +636,31 @@ fn probe_caches_valid_catalog_even_without_nodes_and_rejects_invalid_health() {
                 let (client, mut peer) = MemStream::pair();
                 let body = json!({"status":status,"catalog":catalog,"models":{(cfg.model.clone()):count}});
                 respond(&mut peer, 200, None, &body).unwrap();
-                query_stream(cfg, path, client)
+                query_stream(cfg, path, client, &|| false)
             },
             || false,
         )
     };
     let (result, synced) = probe("ok", json!("two"));
-    assert!(!synced && result.unwrap_err().contains("中心响应无效"));
+    assert!(synced.is_none() && result.unwrap_err().contains("中心响应无效"));
     assert!(stored().is_none());
     let (result, synced) = probe("ok", json!(0));
-    assert!(synced && result.unwrap_err().contains("暂无可用节点"));
+    assert_eq!(synced.as_deref(), Some(cfg.model.as_str()));
+    assert!(result.unwrap_err().contains("暂无可用节点"));
+    assert_eq!(stored().as_ref(), Some(&catalog));
+    let (result, synced) = test_center_with(
+        &cfg,
+        || settings::open(root.path()),
+        |_, _| Ok(json!({"status":"ok","accepting":false,"catalog":catalog,"models":{(&cfg.model):0}})),
+        || false,
+    );
+    assert_eq!(synced.as_deref(), Some(cfg.model.as_str()));
+    assert!(result.unwrap_err().contains("暂停接单"));
     assert_eq!(stored().as_ref(), Some(&catalog));
     let (result, synced) = probe("ok", json!(2));
     let message = result.unwrap();
-    assert!(synced && message.contains("原选择已移除") && message.contains("2 个可用节点"));
+    assert_eq!(synced.as_deref(), Some(cfg.model.as_str()));
+    assert!(message.contains("原选择已移除") && message.contains("2 个可用节点"));
 }
 
 #[test]
@@ -584,7 +682,7 @@ fn center_probe_does_not_overwrite_a_newer_catalog_or_ignore_selected_model() {
         &cfg, || settings::open(root.path()), |_, _| reply, || center,
     );
     let (result, synced) = probe(Ok(health()), false);
-    assert!(!synced);
+    assert!(synced.is_none());
     assert!(result.unwrap_err().contains("已忽略较早的结果"));
     let cached: String = database.query_row(
         "SELECT v FROM settings WHERE k='remote_catalog'", [], |row| row.get(0),
@@ -593,14 +691,14 @@ fn center_probe_does_not_overwrite_a_newer_catalog_or_ignore_selected_model() {
 
     let (result, synced) = probe(Ok(health()), true);
     let message = result.unwrap();
-    assert!(synced);
+    assert_eq!(synced.as_deref(), Some(cfg.selected_model.as_str()));
     assert!(message.starts_with("3 个可用节点"));
     assert!(!message.contains("原选择已移除"));
 
     let (result, synced) = probe(Err(Fault::Timeout), true);
-    assert!(!synced && result.unwrap_err().contains(Fault::Timeout.message()));
+    assert!(synced.is_none() && result.unwrap_err().contains(Fault::Timeout.message()));
     let (result, synced) = probe(Ok(json!({"status":"ok","catalog":null})), true);
-    assert!(!synced && result.unwrap_err().contains("未提供有效目录"));
+    assert!(synced.is_none() && result.unwrap_err().contains("未提供有效目录"));
 }
 
 #[test]

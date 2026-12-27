@@ -2,7 +2,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -70,12 +70,14 @@ struct Entry {
 
 pub(crate) struct Window {
     entries: VecDeque<Entry>,
+    prior: Option<Vec<(DateTime<Utc>, String)>>,
 }
 
 impl Window {
     pub(crate) fn new() -> Self {
         Self {
             entries: VecDeque::with_capacity(601),
+            prior: None,
         }
     }
 
@@ -96,14 +98,60 @@ impl Window {
         {
             self.entries.pop_front();
         }
-        // 同一文件原位更新，不产生历史分卷、临时输出或后备目录。
-        let mut writer = BufWriter::new(File::create(path)?);
-        writer.write_all(HEADER.as_bytes())?;
-        for entry in &self.entries {
-            writer.write_all(entry.csv.as_bytes())?;
+        if self.prior.is_none() {
+            self.prior = Some(read_csv(path)?);
         }
-        writer.flush()
+        if let Some(prior) = &mut self.prior {
+            let earliest = sample.at - chrono::TimeDelta::minutes(20);
+            prior.retain(|(timestamp, _)| *timestamp >= earliest);
+        }
+        write_csv(path, |writer| {
+            writer.write_all(HEADER.as_bytes())?;
+            for (_, row) in self.prior.iter().flatten() {
+                writer.write_all(row.as_bytes())?;
+                writer.write_all(b"\n")?;
+            }
+            for entry in &self.entries {
+                writer.write_all(entry.csv.as_bytes())?;
+            }
+            Ok(())
+        })
     }
+}
+
+fn read_csv(path: &Path) -> io::Result<Vec<(DateTime<Utc>, String)>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut lines = BufReader::new(file).lines();
+    let Some(header) = lines.next().transpose()? else {
+        return Ok(Vec::new());
+    };
+    if header != HEADER.trim_end() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "现有文件不是系统压力 CSV"));
+    }
+    lines.map(|line| {
+        let line = line?;
+        let timestamp = line
+            .split_once(',')
+            .and_then(|(value, _)| DateTime::parse_from_rfc3339(value).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "现有 CSV 的采样时间无效"))?;
+        Ok((timestamp.to_utc(), line))
+    }).collect()
+}
+
+fn write_csv(path: &Path, write_csv: impl FnOnce(&mut BufWriter<&mut File>) -> io::Result<()>) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(temporary.as_file_mut());
+        write_csv(&mut writer)?;
+        writer.flush()?;
+    }
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]

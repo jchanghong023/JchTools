@@ -52,7 +52,14 @@ fn pack_budget_skips_large_member_but_still_admits_small_member() -> TestResult 
     fs::create_dir(&cache)?;
     let large = cache.join("large.bin");
     let small = cache.join("small.bin");
-    fs::write(&large, [b'x'; 600])?;
+    let mut state = 0x1234_5678_u32;
+    let bytes: [u8; 600] = std::array::from_fn(|_| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state.to_le_bytes()[0]
+    });
+    fs::write(&large, bytes)?;
     fs::write(&small, b"small")?;
     let messages = [
         file_message(101, "large.bin", Some(&large)),
@@ -80,7 +87,7 @@ fn pack_budget_skips_large_member_but_still_admits_small_member() -> TestResult 
 }
 
 #[test]
-fn pack_budget_reserves_long_missing_names_after_local_members() -> TestResult {
+fn pack_budget_accounts_for_compression_and_preserves_missing_names() -> TestResult {
     let temp = tempdir()?;
     let cache = temp.path().join("ReceiveFiles");
     fs::create_dir(&cache)?;
@@ -98,14 +105,16 @@ fn pack_budget_reserves_long_missing_names_after_local_members() -> TestResult {
     let file = File::open(output)?;
     assert!(file.metadata()?.len() <= limit);
     let mut archive = ZipArchive::new(file)?;
-    assert_eq!(archive.len(), 1);
-    let (name, _, markdown) = entry(&mut archive, 0)?;
+    assert_eq!(archive.len(), 2);
+    let (member, method, body) = entry(&mut archive, 0)?;
+    assert_eq!(member, "files/101_local.bin");
+    assert_eq!(method, CompressionMethod::Deflated);
+    assert_eq!(body, [b'x'; 1400]);
+    let (name, _, markdown) = entry(&mut archive, 1)?;
     assert!(name.ends_with("_101-102.md"));
     let markdown = String::from_utf8(markdown)?;
     let mut lines = markdown.lines();
-    assert!(lines
-        .next()
-        .is_some_and(|line| line.ends_with("附件超出内网收件大小限制，已跳过（local.bin）")));
+    assert!(lines.next().is_some_and(|line| line.ends_with(&member)));
     assert!(lines
         .next()
         .is_some_and(|line| line.ends_with(&format!("未取到本地文件（{missing}）"))));
@@ -126,7 +135,7 @@ fn pack_budget_deflates_compressible_members_without_changing_content() -> TestR
         message(102, text.clone(), String::new()),
     ];
     let output = temp.path().join("batch.zip");
-    pack_with_limit(temp.path(), &messages, &output, 64 * 1024)?;
+    pack_with_limit(temp.path(), &messages, &output, 2048)?;
 
     let file = File::open(output)?;
     assert!(file.metadata()?.len() < 2048);
@@ -269,7 +278,7 @@ fn transcript_that_exceeds_budget_is_rejected_before_replacing_output() -> TestR
     fs::write(&output, b"previous payload")?;
     let batch = [message(101, "转发正文".repeat(100), String::new())];
     assert_eq!(
-        pack_with_limit(temp.path(), &batch, &output, 256).unwrap_err(),
+        pack_with_limit(temp.path(), &batch, &output, 125).unwrap_err(),
         "WeLink 消息包超出内网收件大小限制，未发送"
     );
     assert_eq!(fs::read(output)?, b"previous payload");
@@ -307,14 +316,14 @@ fn unnamed_attachments_use_verified_cache_basename_and_digest_candidates() -> Te
     pack_with_limit(root, &records, &output, 4096)?;
     let mut zip = ZipArchive::new(File::open(output)?)?;
     let (name, _, body) = entry(&mut zip, 0)?;
-    assert_eq!(name, "files/101_photo.png");
-    assert_eq!(body, b"preview");
+    assert_eq!(name, format!("files/101_{digest_name}"));
+    assert_eq!(body, b"hello");
     let (name, _, body) = entry(&mut zip, 1)?;
     assert_eq!(name, format!("files/102_{digest_name}"));
     assert_eq!(body, b"hello");
     let (_, _, markdown) = entry(&mut zip, 2)?;
     let markdown = String::from_utf8(markdown)?;
-    assert!(markdown.contains("[图片] files/101_photo.png"));
+    assert!(markdown.contains(&format!("[图片] files/101_{digest_name}")));
     assert!(markdown.contains(&format!("[图片] files/102_{digest_name}")));
     Ok(())
 }

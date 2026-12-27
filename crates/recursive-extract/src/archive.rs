@@ -10,6 +10,7 @@ mod volumes;
 
 pub use queue::extract_queued;
 pub use seven_zip::SevenZip;
+pub(crate) use volumes::volume_family_key;
 
 #[rustfmt::skip]
 #[warn(

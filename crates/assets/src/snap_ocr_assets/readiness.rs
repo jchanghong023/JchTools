@@ -1,11 +1,13 @@
 use super::manifest::{load_manifest, SnapAsset, SnapWorker, DATA_DIRECTORY};
 use crate::asset_util::{
     require_component_members, resolve_xberg_component, state_dir_asset_root, verify_file,
+    verify_file_with_cancel,
 };
 use jchtools_foundation::{app_identity::BACKGROUND_EXE, app_paths};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 /// 仅单元测试从隔离夹具读取截图资产，不回退到安装目录。
 #[cfg(test)]
@@ -71,6 +73,14 @@ pub(super) fn worker_install_path_in(
     worker: &SnapWorker,
     application: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<PathBuf, String> {
+    worker_install_path_with_cancel(worker, application, None)
+}
+
+pub(super) fn worker_install_path_with_cancel(
+    worker: &SnapWorker,
+    application: impl FnOnce() -> Result<PathBuf, String>,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, String> {
     if worker.is_pending() {
         tracing::debug!(
             event = "asset_worker_unavailable",
@@ -106,52 +116,83 @@ pub(super) fn worker_install_path_in(
                 tracing::warn!(event = "asset_worker_link_rejected", "拒绝以链接替代随包后台");
                 return Err("随包后台程序不能是符号链接".to_string());
             }
-            verify_file(&path, worker.size_bytes, &worker.sha256)?;
+            verify_at(&path, worker.size_bytes, &worker.sha256, cancel)?;
             Ok(path)
         })
         .map_err(|error| format!("后台程序校验失败：{error}；{}", worker_repair_message(worker)))
 }
 
+#[cfg(test)]
 pub(super) fn worker_readiness(worker: &SnapWorker) -> Result<(), String> {
-    worker_install_path_in(worker, background_directory).map(|_| ())
+    worker_readiness_with_cancel(worker, None)
+}
+
+pub(super) fn worker_readiness_with_cancel(
+    worker: &SnapWorker,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    worker_install_path_with_cancel(worker, background_directory, cancel).map(|_| ())
 }
 
 /// 离线检查资产，不创建目录、不修改文件。
 pub fn readiness() -> Result<(), String> {
-    check_readiness(None)
+    check_readiness(None, None)
 }
 
 /// 校验 GUI 已恢复的生效目录，不重新读取设置。
 pub fn readiness_at(runtime: &Path) -> Result<(), String> {
-    check_readiness(Some(runtime))
+    check_readiness(Some(runtime), None)
 }
 
-fn check_readiness(runtime: Option<&Path>) -> Result<(), String> {
+pub(super) fn readiness_with_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    check_readiness(None, Some(cancel))
+}
+
+fn check_readiness(runtime: Option<&Path>, cancel: Option<&AtomicBool>) -> Result<(), String> {
     let manifest = load_manifest()?;
     let root = asset_root();
-    check_readiness_for(&manifest, &root, || {
+    check_readiness_for_with_cancel(&manifest, &root, cancel, || {
         snapshot_readiness_with(runtime, resolve_xberg_component)
     })
 }
 
+#[cfg(test)]
 pub(super) fn check_readiness_for(
     manifest: &super::manifest::SnapAssetManifest,
     root: &Path,
     check_inference: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    local_asset_readiness(&manifest.assets, root)?;
-    worker_readiness(&manifest.workers[0])?;
+    check_readiness_for_with_cancel(manifest, root, None, check_inference)
+}
+
+fn check_readiness_for_with_cancel(
+    manifest: &super::manifest::SnapAssetManifest,
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+    check_inference: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    local_asset_readiness_with_cancel(&manifest.assets, root, cancel)?;
+    worker_readiness_with_cancel(&manifest.workers[0], cancel)?;
     check_inference()
 }
 
+#[cfg(test)]
 pub(super) fn local_asset_readiness(assets: &[SnapAsset], root: &Path) -> Result<(), String> {
+    local_asset_readiness_with_cancel(assets, root, None)
+}
+
+fn local_asset_readiness_with_cancel(
+    assets: &[SnapAsset],
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     for asset in assets {
         if asset.is_embedded() {
             continue;
         }
         // S7-05：透传具体失败原因（缺失/大小/摘要），GUI 侧直接展示该文案；
         // 压缩成统一「未安装或校验失败」会丢失失败种类（O-09/O-30）。
-        if let Err(error) = asset_ready(asset, root) {
+        if let Err(error) = asset_ready_with_cancel(asset, root, cancel) {
             tracing::error!(
                 component = "snap_ocr_assets",
                 event = "asset_readiness_failed",
@@ -238,29 +279,56 @@ fn worker_repair_message(worker: &SnapWorker) -> String {
 }
 
 /// 单个资产（含全部成员）是否已在最终位置校验通过。
+#[cfg(test)]
 pub(super) fn asset_ready(asset: &SnapAsset, root: &Path) -> Result<(), String> {
+    asset_ready_with_cancel(asset, root, None)
+}
+
+pub(super) fn asset_ready_with_cancel(
+    asset: &SnapAsset,
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     match asset.archive_type.as_str() {
         "file" => {
             let install_path = asset
                 .install_path
                 .as_ref()
                 .ok_or_else(|| format!("文件资产 {} 缺少安装路径", asset.id))?;
-            verify_file(&root.join(install_path), asset.size_bytes, &asset.sha256)
+            verify_at(
+                &root.join(install_path),
+                asset.size_bytes,
+                &asset.sha256,
+                cancel,
+            )
         }
         "zip" => {
             if asset.members.is_empty() {
                 return Err(format!("归档资产 {} 没有成员清单", asset.id));
             }
             for member in &asset.members {
-                verify_file(
+                verify_at(
                     &root.join(&member.install_path),
                     member.size_bytes,
                     &member.sha256,
+                    cancel,
                 )?;
             }
             Ok(())
         }
         other => Err(format!("不支持的资产归档格式：{other}")),
+    }
+}
+
+fn verify_at(
+    path: &Path,
+    size: u64,
+    digest: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    match cancel {
+        Some(cancel) => verify_file_with_cancel(path, size, digest, cancel),
+        None => verify_file(path, size, digest),
     }
 }
 

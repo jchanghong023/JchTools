@@ -3,7 +3,6 @@ use super::{ui_pump::PumpView, UiPump};
 
 impl UiPump {
     pub(super) fn apply_settings_features(&self, ui: &impl PumpView, value: &serde_json::Value) {
-        self.state.borrow_mut().asset_checks.features_requested = true;
         ui.set_settings_document_status(
             value["document_status"].as_str().unwrap_or("未下载").into(),
         );
@@ -66,6 +65,14 @@ impl UiPump {
             self.apply_settings_snapshot(ui, payload, true);
             return true;
         }
+        if let Some(generation) = text.strip_prefix("SETTINGS_CANCELLED|") {
+            if generation.parse::<u64>().ok() == Some(self.state.borrow().settings_generation) {
+                ui.set_settings_status("已取消音频资产下载".into());
+                ui.set_settings_audio_failed(false);
+                self.finish_settings_operation(ui);
+            }
+            return true;
+        }
         if let Some(rest) = text.strip_prefix("SETTINGS_FEATURES|") {
             let Some((generation, payload)) = rest.split_once('|') else {
                 return true;
@@ -108,17 +115,6 @@ impl UiPump {
             return true;
         }
 
-        if let Some(rest) = text.strip_prefix("SETTINGS_FEATURES_ERR|") {
-            if let Some((generation, error)) = rest.split_once('|') {
-                let mut state = self.state.borrow_mut();
-                if generation.parse::<u64>().ok() == Some(state.settings_generation) {
-                    state.asset_checks.features_requested = false;
-                    ui.set_settings_status(error.into());
-                }
-            }
-            return true;
-        }
-
         if let Some(rest) = text.strip_prefix("SETTINGS_ERROR|") {
             let Some((generation, error)) = rest.split_once('|') else {
                 return true;
@@ -133,17 +129,19 @@ impl UiPump {
             if !ui.get_settings_loaded() {
                 ui.set_settings_load_failed(true);
             }
-            ui.set_convert_initializing(false);
-            ui.set_convert_runtime_saving(false);
-            self.state.borrow_mut().convert_init_cancel = None;
-            ui.restore_settings(&self.state, &self.out);
-            // U-09/S1-01：任务运行中不得消费 close_after 提前退出，关闭由
-            // 任务终态统一完成（镜像 on_close_requested 的守卫口径）。
-            if self.close_after_if_idle(ui) {
-                ui.quit();
-            }
+            self.finish_settings_operation(ui);
             return true;
         }
         false
+    }
+
+    fn finish_settings_operation(&self, ui: &impl PumpView) {
+        ui.set_convert_initializing(false);
+        ui.set_convert_runtime_saving(false);
+        self.state.borrow_mut().convert_init_cancel = None;
+        ui.restore_settings(&self.state, &self.out);
+        if self.close_after_if_idle(ui) {
+            ui.quit();
+        }
     }
 }

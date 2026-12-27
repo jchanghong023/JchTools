@@ -6,6 +6,7 @@ use crate::{
 #[cfg(windows)]
 use jchtools_foundation::app_exit::{self, Phase as ExitPhase};
 use std::{
+    cell::Cell,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -32,8 +33,7 @@ fn exit_request(
 ) -> Result<Vec<String>> {
     match phase {
         ExitPhase::Prepare => {
-            let task = store::read(&connect()?)?;
-            if task.id == id && task.phase.active() {
+            if store::startup_visible(&mut connect()?, id)? {
                 return Ok(vec!["会议预约".into()]);
             }
         }
@@ -62,11 +62,11 @@ fn stopped(t: &mut Task) -> bool {
         return true;
     }
     if t.phase == Phase::Stopping {
-        t.finish(Phase::Stopped, "已停止");
+        t.finish_stopping(Phase::Stopped, "已停止");
         return true;
     }
     if now() >= t.start {
-        t.finish(Phase::Expired, "已到会议开始时间");
+        t.finish_stopping(Phase::Expired, "已到会议开始时间");
         return true;
     }
     false
@@ -147,7 +147,10 @@ fn settle(t: &mut Task, key: &str, result: &api::Reply<Booking>) -> Result<()> {
         Ok(Booking::Success) => t.finish(Phase::Success, "预约成功"),
         Ok(Booking::Rejected(reason)) => t.log(&format!("{} · {reason}", t.room)),
         Ok(Booking::Refresh) => t.log("登录状态已失效"),
-        Ok(Booking::Limited(_)) => t.log("预约请求被限流"),
+        Ok(Booking::Limited(until)) => {
+            t.remember_limit(*until);
+            t.log("预约请求被限流");
+        }
         Err(_) => {}
     }
     t.pending = None;
@@ -155,20 +158,59 @@ fn settle(t: &mut Task, key: &str, result: &api::Reply<Booking>) -> Result<()> {
 }
 
 // 写入失败只重试本地事务，绝不重放网络提交。
-fn persist(id: &str, mut update: impl FnMut(&mut Task) -> Result<()>) -> Result<()> {
+fn persist<T>(id: &str, update: impl FnMut(&mut Task) -> Result<T>) -> Result<T> {
+    persist_with(id, update, || sleep(Duration::from_secs(1)))
+}
+
+fn persist_with<T>(
+    id: &str,
+    mut update: impl FnMut(&mut Task) -> Result<T>,
+    mut retry: impl FnMut(),
+) -> Result<T> {
+    use jchtools_foundation::background_runtime::Status;
+    let mut retrying = false;
     loop {
         match change(id, &mut update) {
             Err(e) if e == store::DB => {
+                if !retrying {
+                    publish_status(Status::Working, Some(store::SAVING_RESULT));
+                    retrying = true;
+                }
                 tracing::error!(
                     event = "meeting_settle_failed",
                     decision = "retry_save",
                     "存储异常，正在重试保存预约结果"
                 );
-                sleep(Duration::from_secs(1));
+                retry();
             }
-            result => return result,
+            result => {
+                if retrying {
+                    publish_status(Status::Working, None);
+                    tracing::info!(
+                        event = "meeting_settle_retry_finished",
+                        saved = result.is_ok(),
+                        "预约结果补存结束"
+                    );
+                }
+                return result;
+            }
         }
     }
+}
+
+fn record_failure(id: &str, message: &str, e: Error) -> Result<Outcome> {
+    persist(id, |t| {
+        remember_failure(t, message, e);
+        Ok(())
+    })?;
+    Ok(failure(e))
+}
+
+fn remember_failure(t: &mut Task, message: &str, e: Error) {
+    if let Error::Rate(until) = e {
+        t.remember_limit(until);
+    }
+    t.log(message);
 }
 
 fn verify(client: &mut Client, task: &Task, key: &str) -> Result<Outcome> {
@@ -187,27 +229,20 @@ fn verify(client: &mut Client, task: &Task, key: &str) -> Result<Outcome> {
         if cancel() {
             return Ok(Outcome::Stop);
         }
-        let result = client.booked(&current, &cancel);
-        if cancel() {
-            return Ok(Outcome::Stop);
-        }
-        let found = match result {
+        let found = match client.booked(&current, &cancel) {
             Ok(found) => found,
+            Err(Error::Cancelled) => return Ok(Outcome::Stop),
             Err(e) => {
-                log(
+                return record_failure(
                     id,
-                    &format!(
-                        "查询预约结果失败 · {} {} · 下轮重新查询",
-                        client.last_status,
-                        e.text()
-                    ),
-                )?;
-                return Ok(failure(e));
+                    &format!("查询预约结果失败 · {} {}", client.last_status, e.text()),
+                    e,
+                );
             }
         };
         if !found && !retry {
-            change(id, |t| {
-                if t.phase == Phase::Running && t.epoch == task.epoch {
+            persist(id, |t| {
+                if t.phase == Phase::Running && t.epoch == task.epoch && now() < t.start {
                     t.message = "未查到预约，5 秒后复查".into();
                     t.log(&t.message.clone());
                 }
@@ -218,55 +253,107 @@ fn verify(client: &mut Client, task: &Task, key: &str) -> Result<Outcome> {
             }
             continue;
         }
-        let mut outcome = Outcome::Stop;
-        persist(id, |t| {
-            outcome = Outcome::Stop;
-            if stopped(t) || t.epoch != task.epoch || t.pending.as_deref() != Some(key) {
-                return Ok(());
-            }
-            t.pending = None;
-            if found {
-                t.finish(Phase::Success, "查询确认预约成功");
-                outcome = Outcome::Success;
-            } else {
-                t.log(&format!("{} · 两次查询均未订到，继续尝试", t.room));
-                t.message = "正在预约".into();
-                outcome = Outcome::Next;
-            }
-            Ok(())
-        })?;
-        return Ok(outcome);
+        return persist(id, |t| {
+            Ok(complete_verification(t, &current, key, found))
+        });
     }
     Ok(Outcome::Later(0))
 }
 
-// 登记前和交给传输层前均检查，避免回拨、休眠或本地写入延迟造成误发。
-fn submission_ready(t: &Task) -> Result<bool> {
-    loop {
-        if !may_request(t)? {
-            return Ok(false);
+fn complete_verification(t: &mut Task, original: &Task, key: &str, found: bool) -> Outcome {
+    // 已取得的确认属于原账号及原提交，不受随后停止、到点或改密影响。
+    if !t.phase.active() || t.account != original.account || t.pending.as_deref() != Some(key) {
+        return Outcome::Stop;
+    }
+    if found {
+        t.finish(Phase::Success, "查询确认预约成功");
+        return Outcome::Success;
+    }
+    t.pending = None;
+    t.log(&format!("{} · 两次查询均未订到", t.room));
+    if stopped(t) || t.epoch != original.epoch {
+        return Outcome::Stop;
+    }
+    t.message = "正在预约".into();
+    Outcome::Next
+}
+
+struct SubmissionWindow<'a> {
+    task: &'a Task,
+    immediate_floor: Cell<i64>,
+}
+
+impl<'a> SubmissionWindow<'a> {
+    fn new(task: &'a Task) -> Self {
+        Self {
+            task,
+            immediate_floor: Cell::new(if task.next == 0 {
+                task.boundary_at(task.last) + 100
+            } else {
+                0
+            }),
         }
-        let at = now();
-        let period = t.form.period();
-        let target = if t.next != 0 {
-            if at >= t.next.saturating_add(period) {
+    }
+
+    fn target(&self, at: i64) -> Option<i64> {
+        let t = self.task;
+        if t.next != 0 {
+            return (at < t.next.saturating_add(t.form.period())).then(|| t.target());
+        }
+        let target = self.immediate_floor.get().max(t.boundary_at(at) + 100);
+        self.immediate_floor.set(target);
+        Some(target)
+    }
+
+    fn wait_ready(&self) -> Result<bool> {
+        // 登记前和真正发送前均检查，避免回拨、休眠或本地写入延迟造成误发。
+        loop {
+            if !may_request(self.task)? {
                 return Ok(false);
             }
-            t.target()
-        } else {
-            // 主动首轮或中断恢复：仅保护当前对齐边界。
-            at - (at - t.anchor).rem_euclid(period) + 100
+            let at = now();
+            let Some(target) = self.target(at) else {
+                return Ok(false);
+            };
+            if at >= target {
+                return Ok(true);
+            }
+            if !wait(self.task, target)? {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn authorize(&self, key: &str) -> bool {
+        if !self.wait_ready().unwrap_or(false) {
+            return false;
+        }
+        let Ok(Some(at)) = store::authorize_submission(self.task, key, |at| {
+            !exit_paused() && self.target(at).is_some_and(|target| at >= target)
+        }) else {
+            return false;
         };
-        if at >= target {
-            return Ok(true);
+        let target = self.target(at);
+        let handoff = now();
+        if handoff >= self.task.start
+            || exit_paused()
+            || self.target(handoff).is_none_or(|target| handoff < target)
+        {
+            return false;
         }
-        if !wait(t, target)? {
-            return Ok(false);
-        }
+        tracing::info!(
+            event = "meeting_submit_time",
+            target_ms = target,
+            sent_ms = handoff,
+            delay_ms = target.map(|ms| handoff - ms),
+            "发起预约提交"
+        );
+        true
     }
 }
 
-fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
+fn try_room(client: &mut Client, window: &SubmissionWindow<'_>, room: &Room) -> Result<Outcome> {
+    let t = window.task;
     let chain = jchtools_foundation::logging::new_operation_id();
     let _scope =
         tracing::info_span!("booking_chain", operation_id = %chain, task_id = %t.id).entered();
@@ -276,7 +363,7 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
     let id = &t.id;
     let cancel = || !may_request(t).unwrap_or(false);
     loop {
-        if !submission_ready(t)? {
+        if !window.wait_ready()? {
             return Ok(Outcome::Stop);
         }
         let Some(key) = change(id, |current| {
@@ -292,35 +379,38 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
         let _attempt =
             tracing::info_span!("submission", submission_id = %key, submission_attempt = attempt)
                 .entered();
+        let sent = Cell::new(false);
         let response = client.book(room, t, &|| {
-            if !submission_ready(t).unwrap_or(false) {
-                return true;
-            }
-            let sent_at = now();
-            let target = (t.next != 0).then(|| t.target());
-            tracing::info!(
-                event = "meeting_submit_time",
-                target_ms = target,
-                sent_ms = sent_at,
-                delay_ms = target.map(|ms| sent_at - ms),
-                "发起预约提交"
-            );
-            false
+            let authorized = window.authorize(&key);
+            sent.set(authorized);
+            !authorized
         });
-        persist(id, |current| {
+        let uncertain = matches!(
+            response,
+            Ok(Booking::Unknown) | Err(Error::Network | Error::Protocol | Error::Redirect)
+        );
+        let query_result = persist(id, |current| {
             if !client.last_status.is_empty() {
                 current.log(&format!("预约响应 · {}", client.last_status));
             }
             if let Err(e) = response {
                 current.log(&format!("预约请求 · {}", e.text()));
             }
-            settle(current, &key, &response)
+            let result = if uncertain && !sent.get() {
+                &Err(Error::Cancelled)
+            } else {
+                &response
+            };
+            settle(current, &key, result)?;
+            Ok(current.phase == Phase::Running
+                && current.pending.as_deref() == Some(key.as_str())
+                && current.epoch == t.epoch)
         })?;
         let decision = match &response {
             Ok(Booking::Success) => "success",
-            Ok(Booking::Unknown) | Err(Error::Network | Error::Protocol | Error::Redirect) => {
-                "query_result"
-            }
+            _ if uncertain && !sent.get() => "not_sent",
+            _ if uncertain && query_result => "query_result",
+            _ if uncertain => "retain_unconfirmed",
             Ok(Booking::Rejected(_)) => "next_room",
             Ok(Booking::Limited(_)) if retried => "next_round",
             Ok(Booking::Limited(_)) => "wait_then_retry",
@@ -340,9 +430,9 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
         );
         match response {
             Ok(Booking::Success) => return Ok(Outcome::Success),
-            Ok(Booking::Unknown) | Err(Error::Network | Error::Protocol | Error::Redirect) => {
-                return verify(client, t, &key)
-            }
+            _ if uncertain && query_result => return verify(client, t, &key),
+            _ if uncertain && sent.get() => return Ok(Outcome::Stop),
+            Ok(Booking::Unknown) => return Ok(Outcome::Later(0)),
             Ok(Booking::Rejected(_)) => return Ok(Outcome::Next),
             Ok(Booking::Limited(until)) => {
                 if retried {
@@ -359,7 +449,7 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
                 }
                 refreshed = true;
                 if let Err(e) = client.recover(&cancel) {
-                    return Ok(failure(e));
+                    return record_failure(id, e.text(), e);
                 }
             }
             Err(e) => return Ok(failure(e)),
@@ -370,26 +460,24 @@ fn try_room(client: &mut Client, t: &Task, room: &Room) -> Result<Outcome> {
 pub(crate) fn round(client: &mut Client, t: &Task) -> Result<Outcome> {
     let id = &t.id;
     if let Some(key) = &t.pending {
-        match verify(client, t, key)? {
-            Outcome::Next => {}
-            other => return Ok(other),
-        }
+        return match verify(client, t, key)? {
+            // 跨轮或进程恢复没有上一轮的候选游标及重试预算；结束旧轮。
+            Outcome::Next => Ok(Outcome::Later(0)),
+            other => Ok(other),
+        };
     }
     let mut rooms = match client.search(&t.form.keyword, t.form.capacity, &|| {
         !may_request(t).unwrap_or(false)
     }) {
         Ok(list) => list,
         Err(e) => {
-            log(
+            return record_failure(
                 id,
                 &format!("查询会议室失败 · {} {}", client.last_status, e.text()),
-            )?;
-            return Ok(failure(e));
+                e,
+            );
         }
     };
-    if t.pending.is_some() {
-        rooms.retain(|r| r.key() != t.room_id);
-    }
     if let Some(keys) = &t.form.selection {
         rooms.retain(|r| keys.contains(&r.key()));
     }
@@ -413,6 +501,7 @@ pub(crate) fn round(client: &mut Client, t: &Task) -> Result<Outcome> {
         }
         Ok(())
     })?;
+    let window = SubmissionWindow::new(t);
     for room in rooms {
         if room.limit.is_some_and(|m| t.duration.unsigned_abs() > m) {
             if !may_request(t)? {
@@ -421,7 +510,7 @@ pub(crate) fn round(client: &mut Client, t: &Task) -> Result<Outcome> {
             log(id, &format!("{} · 超过最长预约时长", room.name))?;
             continue;
         }
-        match try_room(client, t, &room)? {
+        match try_room(client, &window, &room)? {
             Outcome::Next => {}
             other => return Ok(other),
         }
@@ -447,7 +536,7 @@ pub(crate) fn begin(t: &mut Task, at: i64) -> bool {
     if at < t.wake_at() || at >= t.start {
         return false;
     }
-    if t.pending.is_none() && !t.immediate() && at - t.next >= t.form.period().min(2000) {
+    if t.pending.is_none() && !t.immediate() && at >= t.target() {
         t.schedule(at, 0);
         return false;
     }
@@ -474,9 +563,14 @@ pub(crate) fn begin(t: &mut Task, at: i64) -> bool {
     true
 }
 
-fn publish_status(status: jchtools_foundation::background_runtime::Status, reason: Option<&'static str>) {
+fn publish_status(
+    status: jchtools_foundation::background_runtime::Status,
+    reason: Option<&'static str>,
+) {
     jchtools_foundation::background_runtime::publish(
-        jchtools_foundation::tool_catalog::CapabilityKey::MeetingBooking, status, reason,
+        jchtools_foundation::tool_catalog::CapabilityKey::MeetingBooking,
+        status,
+        reason,
     );
 }
 
@@ -503,7 +597,7 @@ fn run(id: &str, open: impl Fn(String, String) -> Result<Client>) -> Result<bool
             let (user, epoch) = store::identity(&reader)?;
             if task.epoch != epoch || task.account != user || task.auth_blocked {
                 session = None;
-                publish_status(Status::Ready, Some("等待原预约账号或凭据恢复"));
+                publish_status(Status::Ready, Some(store::credential_wait_reason(&task)));
                 sleep(POLL);
                 continue;
             }
@@ -632,23 +726,61 @@ fn maintenance_at(task: &Task, folder: &std::path::Path) -> Result<()> {
     Err("等待会议预约安全退出超时".into())
 }
 
+#[cfg(windows)]
+fn listen_exit(id: &str) -> Result<app_exit::ModuleLifetime> {
+    let task_id = id.to_owned();
+    app_exit::listen_named_module("会议预约", move |phase| {
+        exit_request(phase, &task_id, store::connect)
+    })
+}
+
+#[cfg(not(windows))]
+fn listen_exit(_: &str) -> Result<()> {
+    Ok(())
+}
+
+/// 后台接受显式启动之前先登记退出，启动方收到回执后才提交新任务。
+#[cfg(windows)]
+pub fn activate(id: &str) -> Result<()> {
+    let id = task_argument(Some(id))?.to_owned();
+    let lifetime = listen_exit(&id)?;
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    std::thread::Builder::new()
+        .name("meeting-booking".into())
+        .spawn(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                let _lifetime = lifetime;
+                if let Err(reason) = start_registered(&id) {
+                    use jchtools_foundation::background_runtime::Status;
+                    publish_status(Status::Failed, Some("会议预约后台未能启动"));
+                    tracing::error!(task = %id, reason, "预约后台未能启动");
+                }
+            });
+        })
+        .map_err(|error| format!("无法启动会议预约后台：{error}"))?;
+    Ok(())
+}
+
 pub fn service(argument: Option<&str>) -> Result<()> {
-    #[cfg(windows)]
-    return serve(argument, |id| {
-        let task_id = id.to_owned();
-        app_exit::listen_module(move |phase| exit_request(phase, &task_id, store::connect))
-    });
-    #[cfg(not(windows))]
-    return serve(argument, |_| Ok(()));
+    serve(argument, listen_exit)
+}
+
+fn task_argument(argument: Option<&str>) -> Result<&str> {
+    argument
+        .filter(|s| Uuid::parse_str(s).is_ok())
+        .ok_or_else(|| "无效预约任务".into())
 }
 
 fn serve<T>(argument: Option<&str>, listen: impl FnOnce(&str) -> Result<T>) -> Result<()> {
     if argument == Some("--stop") {
         return maintenance();
     }
-    let id = argument
-        .filter(|s| Uuid::parse_str(s).is_ok())
-        .ok_or("无效预约任务")?;
+    let id = task_argument(argument)?;
+    let _lifetime = listen(id)?;
+    start_registered(id)
+}
+
+fn start_registered(id: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let guard = loop {
         if let Some(guard) = store::lease()? {
@@ -660,7 +792,6 @@ fn serve<T>(argument: Option<&str>, listen: impl FnOnce(&str) -> Result<T>) -> R
         sleep(Duration::from_millis(50));
     };
     use jchtools_foundation::background_runtime::Status;
-    let _lifetime = listen(id)?;
     publish_status(Status::Starting, None);
     change(id, |t| {
         if t.launched == 0 || !t.phase.active() {
@@ -669,10 +800,70 @@ fn serve<T>(argument: Option<&str>, listen: impl FnOnce(&str) -> Result<T>) -> R
         t.launched = 0;
         Ok(())
     })?;
+    run_registered(id, guard)
+}
+
+/// 只在统一后台进入常驻时调用，接回本安装已获授权的活动任务。
+pub fn recover() -> Result<()> {
+    use jchtools_foundation::background_runtime::Status;
+    loop {
+        match recover_once() {
+            Err(reason) if reason == store::DB && !exit_paused() => {
+                publish_status(Status::Failed, Some("无法访问预约状态，稍后恢复"));
+                tracing::error!(
+                    event = "meeting_recovery_storage_retry",
+                    reason,
+                    "稍后重试恢复预约"
+                );
+                sleep(Duration::from_secs(1));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn recover_once() -> Result<()> {
+    let Some(reader) = store::observe()? else {
+        return Ok(());
+    };
+    let saved = store::read(&reader)?;
+    if !saved.phase.active() {
+        return Ok(());
+    }
+    let Some(guard) = store::lease()? else {
+        return Ok(());
+    };
+    // 取得租约后重新读取，避免前一次观察与显式启动竞争。
+    let current = store::read(&store::connect()?)?;
+    if current.id != saved.id || !current.phase.active() {
+        return Ok(());
+    }
+    use jchtools_foundation::app_paths::{application_directory, install_root};
+    let running = application_directory()?;
+    let owner = current
+        .exe
+        .parent()
+        .and_then(|path| path.canonicalize().ok())
+        .ok_or("无法确认预约所属安装目录")?;
+    if install_root(&running) != install_root(&owner) {
+        return Err("预约属于其他安装，未恢复".into());
+    }
+    let _lifetime = listen_exit(&current.id)?;
+    let recovered = store::modify(store::prepare_recovery)?;
+    if recovered.phase.active() {
+        run_registered(&current.id, guard)?;
+    }
+    Ok(())
+}
+
+fn run_registered(id: &str, guard: std::fs::File) -> Result<()> {
+    use jchtools_foundation::background_runtime::Status;
+    let _scope = tracing::info_span!("meeting_worker", task_id = id).entered();
     let success = loop {
         match run(id, api::open) {
             Ok(success) => break success,
             Err(reason) if reason == store::DB => {
+                publish_status(Status::Failed, Some("无法访问预约状态，稍后恢复"));
                 tracing::error!(
                     event = "meeting_storage_retry",
                     task = id,
@@ -967,6 +1158,78 @@ mod tests {
     }
 
     #[test]
+    fn matching_result_is_saved_after_migration_storage_failure_crosses_deadline() -> Result<()> {
+        let mut task = crate::tests::running_task()?;
+        task.pending = Some("original".into());
+        task.room = "U8-A (17)".into();
+        change(&task.id, |saved| {
+            *saved = task.clone();
+            Ok(())
+        })?;
+        let marker = store::root()?.join("data/meeting-booking/.migration");
+        let original = std::fs::read(&marker).map_err(|e| e.to_string())?;
+        std::fs::write(&marker, "unavailable").map_err(|e| e.to_string())?;
+        let mut restored = false;
+        let outcome = persist_with(
+            &task.id,
+            |t| Ok(complete_verification(t, &task, "original", true)),
+            || {
+                assert!(!std::mem::replace(&mut restored, true));
+                crate::tests::set_clock(task.start);
+                assert_eq!(std::fs::write(&marker, &original).ok(), Some(()));
+            },
+        )?;
+        assert!(restored);
+        assert!(matches!(outcome, Outcome::Success));
+        let saved = store::snapshot()?;
+        assert_eq!(saved.phase, Phase::Success);
+        assert!(saved.summary().contains("查询确认预约成功"));
+        assert!(saved.pending.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn verification_rate_limit_survives_a_failed_status_write() -> Result<()> {
+        let mut task = crate::tests::running_task()?;
+        task.pending = Some("original".into());
+        task.message = "正在查询预约结果".into();
+        change(&task.id, |saved| {
+            *saved = task.clone();
+            Ok(())
+        })?;
+        let db = store::connect()?;
+        db.execute_batch(
+            "CREATE TRIGGER disk_full BEFORE UPDATE OF task ON meeting_state
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .map_err(|e| e.to_string())?;
+        let until = crate::now() + 360_000;
+        let mut restored = false;
+        persist_with(
+            &task.id,
+            |t| {
+                remember_failure(t, "核实限流", Error::Rate(until));
+                Ok(())
+            },
+            || {
+                assert!(!std::mem::replace(&mut restored, true));
+                assert!(store::snapshot_with(|| true)
+                    .is_ok_and(|view| view.summary().contains("正在补存预约结果")));
+                assert!(store::snapshot()
+                    .is_ok_and(|view| view.summary().contains("正在查询预约结果")));
+                assert_eq!(db.execute_batch("DROP TRIGGER disk_full").ok(), Some(()));
+            },
+        )?;
+        assert!(restored);
+        let mut resumed = store::read(&db)?;
+        assert_eq!(resumed.pending.as_deref(), Some("original"));
+        assert_eq!(resumed.limited_until, until);
+        store::interrupted(&mut resumed);
+        assert!(resumed.wake_at() >= until);
+        Ok(())
+    }
+
+    #[test]
     fn change_log_persist_and_wait_helpers() -> Result<()> {
         store::reset_for_test()?;
         crate::tests::CLOCK.set(Some(1_893_481_200_000));
@@ -1057,15 +1320,15 @@ mod tests {
         let mut stale = t.clone();
         stale.next = base;
         crate::tests::CLOCK.set(Some(base + 300_000));
-        assert!(!submission_ready(&stale)?);
+        assert!(!SubmissionWindow::new(&stale).wait_ready()?);
         crate::tests::CLOCK.set(Some(base + 100));
-        assert!(submission_ready(&stale)?);
+        assert!(SubmissionWindow::new(&stale).wait_ready()?);
 
         let mut fresh = t.clone();
         fresh.next = 0;
         fresh.anchor = 0;
         crate::tests::CLOCK.set(Some(base));
-        assert!(submission_ready(&fresh)?);
+        assert!(SubmissionWindow::new(&fresh).wait_ready()?);
         assert_eq!(crate::tests::CLOCK.get(), Some(base + 100));
 
         store::modify(|_, current| {
@@ -1120,6 +1383,46 @@ mod tests {
             Outcome::Stop
         ));
         assert!(calls.borrow().is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_exit_cannot_report_idle_before_registered_start_commits() -> Result<()> {
+        crate::tests::fresh();
+        let mut db = store::connect()?;
+        let pending = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        pending
+            .execute(
+                "UPDATE meeting_state SET task=?1 WHERE id=1",
+                [serde_json::to_string(&Task {
+                    id: "booking".into(),
+                    phase: Phase::Waiting,
+                    ..Task::default()
+                })
+                .map_err(|e| e.to_string())?],
+            )
+            .map_err(|e| e.to_string())?;
+        let connect = || {
+            let reader = store::connect()?;
+            reader
+                .busy_timeout(Duration::ZERO)
+                .map_err(|e| e.to_string())?;
+            Ok(reader)
+        };
+        assert_eq!(
+            exit_request(ExitPhase::Prepare, "booking", connect),
+            Err(store::DB.into())
+        );
+        pending.commit().map_err(|e| e.to_string())?;
+        assert_eq!(
+            exit_request(ExitPhase::Prepare, "booking", connect)?,
+            ["会议预约"]
+        );
+        exit_request(ExitPhase::Stop, "booking", connect)?;
+        assert_eq!(store::snapshot()?.phase, Phase::Stopping);
         Ok(())
     }
 

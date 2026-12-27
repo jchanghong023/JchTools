@@ -1,17 +1,17 @@
 use crate::asset_util::{
-    ensure_not_cancelled, valid_component_tag, validate_relative_path, verify_file_with_cancel,
-    AssetDownloader,
+    ensure_not_cancelled, publish_new_file, valid_component_tag, validate_relative_path,
+    verify_file_inner, verify_file_with_cancel, AssetDownloader, VerificationError,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::{atomic::AtomicBool, Arc};
 
 use uuid::Uuid;
 
 use super::manifest::AssetFile;
-use super::runtime::{load_saved_runtime_dir, runtime_dir};
+use super::runtime::{configured_runtime_dir, runtime_dir};
 
 pub(super) const XBERG_RELEASE_RECEIPT: &str = "jchtools-xberg-release.json";
 pub(super) const XBERG_LATEST_RELEASE_URL: &str =
@@ -231,6 +231,29 @@ fn verify_member(root: &Path, member: &AssetFile, cancel: &AtomicBool) -> Result
     )
 }
 
+fn migration_member_matches(
+    root: &Path,
+    member: &AssetFile,
+    cancel: &AtomicBool,
+    source: bool,
+) -> Result<bool, String> {
+    let check = || {
+        let path = safe_member_path(root, &member.path)?;
+        match verify_file_inner(&path, member.size_bytes, &member.sha256, Some(cancel)) {
+            Ok(()) => Ok(true),
+            Err(VerificationError::Metadata(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(false)
+            }
+            Err(VerificationError::Mismatch(_)) => Ok(false),
+            Err(VerificationError::NonFile) if !source => Err("音频目标被非普通文件占用".into()),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    check().map_err(|error: String| format!("无法核对音频成员 {}：{error}", member.path))
+}
+
 pub(super) fn verify_component(
     root: &Path,
     component: &FeatureComponent,
@@ -269,10 +292,20 @@ fn collect_files(root: &Path, paths: &mut BTreeSet<String>, relative: &Path) -> 
 
 /// 只在用户主动操作时下载当前生效引擎锁定的音频附加包，不查询最新发布。
 pub fn download_audio_runtime(
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     progress: impl FnMut(String),
 ) -> Result<PathBuf, String> {
-    download_audio_with_transport(cancel, progress, &mut crate::snap_ocr_assets::download_asset)
+    #[cfg(not(test))]
+    let _work = jchtools_foundation::xberg_settings::runtime_work_lease()?;
+    download_audio_with_transport(
+        cancel,
+        progress,
+        &mut |url, target, size, digest, _, progress| {
+            crate::snap_ocr_assets::download_github_release_asset(
+                url, target, size, digest, cancel, progress,
+            )
+        },
+    )
 }
 
 pub(super) fn download_audio_with_transport<'a>(
@@ -440,8 +473,8 @@ pub(super) fn install_audio_members(
                     .map_err(|error| format!("备份已有音频成员失败：{error}"))?;
                 backups.push((target.clone(), backup));
             }
-            // 同一文件系统内以 create-new 语义发布，绝不覆盖并发出现的文件。
-            fs::hard_link(&prepared, &target)
+            // 同卷以 create-new 语义发布，绝不覆盖并发出现的文件。
+            publish_new_file(&prepared, &target)
                 .map_err(|error| format!("安装音频成员失败：{error}"))?;
             installed.push(target);
         }
@@ -456,7 +489,7 @@ pub(super) fn install_audio_members(
             }
         }
         for (target, backup) in backups.iter().rev() {
-            if let Err(error) = fs::hard_link(backup, target) {
+            if let Err(error) = publish_new_file(backup, target) {
                 recovery.push(format!("恢复原音频成员失败：{error}"));
             }
         }
@@ -493,10 +526,15 @@ pub(super) fn migrate_bundled_runtime_with_activation(
     mut activate: impl FnMut(&Path, bool) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let _guard = OPTIONAL_INSTALL.lock().map_err(|_| "音频迁移锁不可用")?;
-    let (previous, warning) = super::runtime::selection_for_migration()?;
-    if let Some(warning) = warning {
+    let selection = super::runtime::selection_for_migration()?;
+    let previous = selection.active;
+    let source = selection.configured.as_deref().filter(|path| path.is_absolute());
+    let use_retained = source.is_some() && source != previous.as_deref();
+    if let Some(warning) = selection.warning {
         progress(warning);
-        return previous.ok_or_else(|| "旧配置未保存，且没有可继续使用的运行目录".into());
+        if !use_retained {
+            return previous.ok_or_else(|| "旧配置未保存，且没有可继续使用的运行目录".into());
+        }
     }
     let old_media_ready = previous
         .as_ref()
@@ -510,7 +548,7 @@ pub(super) fn migrate_bundled_runtime_with_activation(
         let receipt = load_receipt(&bundled)?;
         jchtools_xberg::xberg_runtime::validate_assets(&bundled, "document")?;
         jchtools_xberg::xberg_runtime::validate_assets(&bundled, "snapshot")?;
-        if previous.as_ref() == Some(&bundled) {
+        if previous.as_ref() == Some(&bundled) && !use_retained {
             ensure_not_cancelled(cancel)?;
             activate(&bundled, old_media_ready)?;
             return Ok(MigrationOutcome::Committed(bundled));
@@ -518,8 +556,8 @@ pub(super) fn migrate_bundled_runtime_with_activation(
         with_audio_staging(&bundled, &mut progress, |staging, progress| {
             Ok(migrate_audio_into_bundled(
                 &bundled,
-                previous.as_deref(),
-                old_media_ready,
+                source,
+                old_media_ready && !use_retained,
                 &receipt,
                 staging,
                 cancel,
@@ -545,7 +583,7 @@ pub(super) fn migrate_bundled_runtime_with_activation(
                 cancelled = cancel.load(std::sync::atomic::Ordering::Acquire),
                 "随包运行目录迁移未获确认，保留既有文件与来源记录"
             );
-            if let Some(previous) = previous {
+            if let Some(previous) = previous.filter(|_| !use_retained) {
                 progress(format!("随包迁移未提交，继续使用原运行目录：{error}"));
                 Ok(previous)
             } else {
@@ -586,12 +624,12 @@ fn migrate_audio_into_bundled(
         let mut compatible = Vec::new();
         for member in &receipt.audio_assets.component.members {
             ensure_not_cancelled(cancel)?;
-            if verify_member(bundled, member, cancel).is_ok() {
+            if migration_member_matches(bundled, member, cancel, false)? {
                 continue;
             }
             ensure_not_cancelled(cancel)?;
             if let Some(old) = previous {
-                if verify_member(old, member, cancel).is_ok() {
+                if migration_member_matches(old, member, cancel, true)? {
                     compatible.push(member.clone());
                     continue;
                 }
@@ -617,7 +655,7 @@ fn migrate_audio_into_bundled(
             match activate(bundled, old_media_ready) {
                 Ok(()) => Ok(()),
                 Err(error) => {
-                    match load_saved_runtime_dir() {
+                    match configured_runtime_dir() {
                         Ok(Some(active)) if active == bundled => {
                             tracing::warn!(
                                 event = "bundled_runtime_commit_reply_lost",

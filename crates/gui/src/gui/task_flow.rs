@@ -7,7 +7,7 @@ use super::{
     reset_fail_list, AppWindow, Arc, Config, Context, Control, Event, EventSender, FailChannelMsg,
     Instant, Path, PathBuf, Rc, RefCell, Result, RuntimeMode, State, Tool,
 };
-use jchtools_file_core::task::TaskResult;
+use jchtools_file_core::{control::TaskCancelled, task::TaskResult};
 
 struct TaskEvents<D> {
     live: control::EventSender,
@@ -55,10 +55,17 @@ fn run_event_worker(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
     let event = match result {
         Ok(Ok(event)) => event,
+        Ok(Err(error)) if error.is::<TaskCancelled>() => Event::Cancelled(format!("{error:#}")),
         Ok(Err(error)) => Event::Failed(format!("{error:#}")),
         Err(_) => Event::Failed(panic_text.to_string()),
     };
-    if matches!(&event, Event::Failed(_)) {
+    if matches!(&event, Event::Cancelled(_) | Event::ExtractStopped { cancelled: true, .. }) {
+        tracing::info!(
+            event = "gui_worker_cancelled",
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            "后台任务已取消"
+        );
+    } else if matches!(&event, Event::Failed(_) | Event::ExtractStopped { .. }) {
         tracing::error!(
             event = "gui_worker_failed",
             stage = "task",
@@ -83,7 +90,7 @@ fn run_event_worker(
     }
 }
 
-/// 任务启动样板（五个 start_* 站点共用）：新建 Control、复位共享日志与关闭标记、
+/// 任务启动样板：新建 Control、复位当前工具的共享日志，
 /// 记录起算时间与运行口径，并把忙碌态上屏（busy/paused/错误/日志四项清态）。
 /// progress/note 复位与 notice 清理等并非五处共有，仍由各站点自留。
 pub(super) fn begin_task_run(
@@ -92,6 +99,7 @@ pub(super) fn begin_task_run(
     runtime: RuntimeMode,
 ) -> Arc<Control> {
     let control = reset_task_run(&mut state.borrow_mut(), runtime);
+    ui.set_runtime_tool(super::registry::page_key(super::wiring::runtime_tool(runtime)));
     ui.set_busy(true);
     ui.set_paused(false);
     ui.set_error_text("".into());
@@ -103,8 +111,7 @@ pub(super) fn reset_task_run(state: &mut State, runtime: RuntimeMode) -> Arc<Con
     let control = Arc::new(Control::default());
     state.control = Some(Arc::clone(&control));
     state.logs.clear();
-    // U-09：关闭标记只作用于当次任务；U-03：耗时从本次任务起算。
-    state.close_after = false;
+    super::wiring::forget_file_terminal(state, runtime);
     state.started = Instant::now();
     state.runtime = runtime;
     control
@@ -123,6 +130,9 @@ fn organizer_preflight(
 ) -> Result<OrganizerJob> {
     if state.pending_selection != 0 || state.plan_recompute_inflight != 0 {
         anyhow::bail!("计划勾选或依赖重算仍在进行，请稍后再试");
+    }
+    if apply && !super::ui_state::organizer_plan_matches_draft(state) {
+        anyhow::bail!("整理范围或规则已改变，请重新分析后再执行");
     }
     if apply && state.plan_recompute_failed {
         anyhow::bail!("计划依赖重算失败，请重新分析后再执行");
@@ -169,9 +179,7 @@ fn run_organizer_job(
     apply: impl FnOnce(&Path, Context) -> Result<TaskResult>,
 ) -> Result<Event> {
     // 工作线程取得请求前可能已经取消，不必再查任务库或启动任何引擎。
-    if context.control.is_cancelled() {
-        anyhow::bail!("用户取消任务");
-    }
+    context.control.check_cancelled()?;
     match job {
         OrganizerJob::Apply(task_path) => {
             // 按已勾选的待执行项修正进度分母；计数失败时保留全量分母。
@@ -273,7 +281,7 @@ fn prepare_organizer_start(
     paused_for_exit: bool,
     apply: bool,
 ) -> Option<(OrganizerJob, Arc<Control>)> {
-    if paused_for_exit || ui.get_busy() {
+    if paused_for_exit || state.borrow().close_after || ui.get_busy() {
         return None;
     }
     let preflight = organizer_preflight(
@@ -290,14 +298,20 @@ fn prepare_organizer_start(
         }
     };
     let control = begin_task_run(ui, state, RuntimeMode::Organizer);
-    reset_organizer_progress(&mut state.borrow_mut(), apply);
+    {
+        let mut state = state.borrow_mut();
+        if !apply {
+            state.organizer_analysis_revision = state.organizer_draft_revision;
+        }
+        reset_organizer_progress(&mut state, apply);
+    }
     // 先把运行态上屏，再让 worker 做磁盘工作：busy/状态文案必须早于任何等待 I/O 的操作
     // 画出来（H-02：点确认后界面立即有反馈，项目计数不再拖住首帧）。
     ui.set_ready(false);
     // 分析（新任务）清掉上一任务的提示；执行是同一任务的收尾阶段，必须保留分析期产生的
     // 提示（H-06 Git 目录处置结果等），否则用户在整个执行阶段都看不到该说明。
     if !apply {
-        ui.set_notice_text("".into());
+        ui.set_notice_text(super::ui_state::scope_notice_for(&state.borrow().config, Tool::Organizer).unwrap_or_default().into());
     }
     ui.set_panel(2);
     ui.set_status(
@@ -337,11 +351,28 @@ fn spawn_extract_job(
         "解压线程意外退出；未执行的步骤不会继续",
         move |context| {
             // 启动请求排队期间可能已经取消；不要再打开状态目录或建立任务库。
-            context.control.check_cancelled()?;
-            run(&directory, configuration, context, &|path| {
-                notify_extract_task(path, generation, &fail_sender);
+            let current_task = RefCell::new(None);
+            let result = context.control.check_cancelled().and_then(|()| {
+                run(&directory, configuration, context, &|path| {
+                    *current_task.borrow_mut() = Some(path.to_path_buf());
+                    notify_extract_task(path, generation, &fail_sender);
+                })
+            });
+            Ok(match result {
+                Ok(result) => Event::ExtractDone(result.directory, result.summary),
+                Err(error) => {
+                    let path = current_task.into_inner();
+                    let summary = path.as_deref().and_then(|path| {
+                        super::Database::open_existing(path).and_then(|db| db.summary()).ok()
+                    });
+                    Event::ExtractStopped {
+                        path,
+                        summary,
+                        reason: format!("{error:#}"),
+                        cancelled: error.is::<TaskCancelled>(),
+                    }
+                }
             })
-            .map(|result| Event::ExtractDone(result.directory, result.summary))
         },
     )
 }
@@ -351,7 +382,7 @@ fn prepare_extract_start(
     state: &Rc<RefCell<State>>,
     paused_for_exit: bool,
 ) -> Option<ExtractJob> {
-    if paused_for_exit || ui.get_busy() {
+    if paused_for_exit || state.borrow().close_after || ui.get_busy() {
         return None;
     }
     let preflight = extract_preflight(&state.borrow());
@@ -366,7 +397,7 @@ fn prepare_extract_start(
     let control = begin_task_run(ui, state, RuntimeMode::Extract);
     reset_extract_progress(&mut state.borrow_mut());
     ui.set_ready(false);
-    ui.set_notice_text("".into());
+    ui.set_notice_text(super::ui_state::scope_notice_for(&configuration, Tool::Extract).unwrap_or_default().into());
     ui.set_panel(1);
     ui.set_quarantined_count(0);
     // U-10：清空上一任务的失败列表，并使在途分页结果过期。
@@ -632,7 +663,7 @@ mod tests {
         state.readiness_status_pending.set(true);
         let current = reset_task_run(&mut state, RuntimeMode::Organizer);
         reset_organizer_progress(&mut state, true);
-        assert!(!current.is_cancelled() && !state.close_after && state.logs.is_empty());
+        assert!(!current.is_cancelled() && state.close_after && state.logs.is_empty());
         assert!(state.plan_page_pending && !state.readiness_status_pending.get());
         assert!(!state.plan_recompute_failed);
         assert_eq!((state.page, state.page_starts.as_slice()), (0, &[0][..]));
@@ -783,7 +814,7 @@ mod tests {
                 .unwrap();
             if cancelled {
                 assert!(
-                    matches!(terminal.try_recv(), Ok(Event::Failed(error)) if error.contains("用户取消任务"))
+                    matches!(terminal.try_recv(), Ok(Event::Cancelled(error)) if error.contains("任务已取消"))
                 );
             } else {
                 assert!(
@@ -832,7 +863,7 @@ mod tests {
                 .unwrap();
             if cancelled {
                 assert!(
-                    matches!(terminal.try_recv(), Ok(Event::Failed(error)) if error.contains("用户取消任务"))
+                    matches!(terminal.try_recv(), Ok(Event::Cancelled(error)) if error.contains("任务已取消"))
                 );
                 assert!(live_in.try_recv().is_err());
             } else {
@@ -892,7 +923,11 @@ mod tests {
         assert!(terminal.try_recv().is_err(), "运行中就应可查看失败明细");
         finish.send(()).unwrap();
         worker.join().unwrap();
-        assert!(matches!(terminal.try_recv(), Ok(Event::Failed(error)) if error == "解压任务已停止"));
+        assert!(matches!(
+            terminal.try_recv(),
+            Ok(Event::ExtractStopped { path: Some(stopped), reason, cancelled: false, .. })
+                if stopped == path && reason == "解压任务已停止"
+        ));
     }
 
     #[test]
@@ -918,7 +953,7 @@ mod tests {
             .join()
             .unwrap();
         assert!(
-            matches!(result.try_recv(), Ok(Event::Failed(error)) if error.contains("任务已取消"))
+            matches!(result.try_recv(), Ok(Event::ExtractStopped { path: None, summary: None, reason, cancelled: true }) if reason.contains("任务已取消"))
         );
         assert!(result.try_recv().is_err());
     }

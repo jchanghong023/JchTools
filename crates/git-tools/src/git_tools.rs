@@ -11,6 +11,7 @@ mod merge;
 mod preflight;
 mod proxy;
 mod push;
+mod recovery;
 mod shared;
 mod status;
 mod task;

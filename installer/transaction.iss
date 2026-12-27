@@ -10,11 +10,72 @@ type
 var
   Files: array of TTrackedFile;
   SelectedDesktop, SelectedQuickLaunch: Boolean;
-  CliRemovalDigest, CliMatchedDigest, CliMatchedOwner, CliMatchedPending: String;
+  CliRemovalDigest, CliMatchedDigest, CliMatchedPending: String;
   UninstallLink, MainLink, DesktopLink, QuickLink: String;
   OldUninstallLink, OldMainLink, OldDesktopLink, OldQuickLink: String;
   ExpectedBytes: Int64;
-  PriorCli: String;
+  PriorCli, PriorCliRecord: String;
+  EntryRoot, EntryDir, EntryUninstaller, VerifiedMainLink: String;
+
+function ReadEntryOrigin(const Directory: String; var Root, PriorDir, Uninstaller: String): Boolean;
+var
+  Data: String;
+  Split: Integer;
+begin
+  Result := False;
+  Root := '';
+  PriorDir := '';
+  Uninstaller := '';
+  if Directory = '' then Exit;
+  CheckPathAncestors(Directory);
+  Data := ReadMarker(Directory + '\.jchtools-entry-source');
+  if Data = '' then Exit;
+  Split := Pos('|', Data);
+  if Split = 0 then RaiseException('原入口归属记录不可读：' + Directory);
+  Root := RequirePath(Copy(Data, 1, Split - 1));
+  Delete(Data, 1, Split);
+  Split := Pos('|', Data);
+  if Split = 0 then RaiseException('原入口归属记录不可读：' + Directory);
+  PriorDir := RequirePath(Copy(Data, 1, Split - 1));
+  if SameInstallPath(Root, ExtractFileDrive(Root) + '\') or SameInstallPath(PriorDir, Directory) or
+    (not SameInstallPath(Root, PriorDir) and not NumberedDirUnder(PriorDir, Root)) then
+    RaiseException('原入口归属记录与原安装根不匹配：' + Directory);
+  CheckPathAncestors(PriorDir);
+  Data := Copy(Data, Split + 1, MaxInt);
+  if Data <> '' then
+  begin
+    Uninstaller := RequirePath(Data);
+    if not SameInstallPath(ExtractFileDir(Uninstaller), Root) or
+      (Pos('unins', Lowercase(ExtractFileName(Uninstaller))) <> 1) or
+      not SameText(ExtractFileExt(Uninstaller), '.exe') then
+      RaiseException('原卸载入口归属记录无效：' + Directory);
+  end;
+  Result := True;
+end;
+
+procedure PersistEntryOrigin;
+var
+  CacheRoot, CacheMarker: String;
+begin
+  if (PreviousDir = '') or SameInstallPath(PreviousDir, ActiveDir) then Exit;
+  if not WriteMarker(ActiveDir + '\.jchtools-entry-source',
+    PreviousRoot + '|' + PreviousDir + '|' + OldUninstaller) then
+    RaiseException('无法记录原安装入口归属，未切换活动目录：' + ActiveDir);
+  CacheMarker := PreviousDir + '\.jchtools-update-cache-root';
+  CacheRoot := ReadMarker(CacheMarker);
+  if CacheRoot = '' then
+  begin
+    if FileOrDirExists(CacheMarker) then RaiseException('无法读取原更新缓存归属：' + CacheMarker);
+    if not SameInstallPath(PreviousRoot, InstallRoot) then CacheRoot := PreviousRoot;
+  end;
+  if CacheRoot <> '' then
+  begin
+    CacheRoot := RequirePath(CacheRoot);
+    if SameInstallPath(CacheRoot, ExtractFileDrive(CacheRoot) + '\') or
+      not WriteMarker(ActiveDir + '\.jchtools-update-cache-root', CacheRoot) then
+      RaiseException('无法记录原更新缓存归属，未切换活动目录：' + ActiveDir);
+  end;
+end;
 
 function DigestOf(const Path: String): String;
 begin
@@ -109,7 +170,7 @@ end;
 
 function OwnsShortcut(const Path, Target: String): Boolean;
 var
-  EntryRoot: String;
+  FormerRoot: String;
 begin
   Result := ShortcutHasTarget(Path, Target);
   if Result or (PreviousDir = '') then Exit;
@@ -117,26 +178,40 @@ begin
   begin
     if (PreviousRoot <> '') and (OldUninstaller <> '') then
       Result := ShortcutHasTarget(Path, OldUninstaller);
+    if not Result and (EntryUninstaller <> '') then Result := ShortcutHasTarget(Path, EntryUninstaller);
     Exit;
   end;
   Result := ShortcutHasTarget(Path, PreviousDir + '\' + DesktopExe);
-  EntryRoot := PreviousRoot;
-  // 卸载路径继续使用其已核实的安装根。
-  if EntryRoot = '' then EntryRoot := InstallRoot;
-  if not Result and not SameInstallPath(EntryRoot, PreviousDir) then
-    Result := ShortcutHasTarget(Path, EntryRoot + '\' + DesktopExe);
+  FormerRoot := PreviousRoot;
+  if FormerRoot = '' then FormerRoot := InstallRoot;
+  if not Result and not SameInstallPath(FormerRoot, PreviousDir) then
+    Result := ShortcutHasTarget(Path, FormerRoot + '\' + DesktopExe);
+  if not Result and (EntryDir <> '') then Result := ShortcutHasTarget(Path, EntryDir + '\' + DesktopExe);
+  if not Result and (EntryRoot <> '') then Result := ShortcutHasTarget(Path, EntryRoot + '\' + DesktopExe);
 end;
 
 procedure UpdateShortcut(const Path, Target, Icon: String);
 var
-  Created, Parameters: String;
+  Created, Parameters, Pending: String;
 begin
-  if FileExists(Path) and not OwnsShortcut(Path, Target) then
+  if FileOrDirExists(Path) and not OwnsShortcut(Path, Target) then
     RaiseException('快捷方式已被其他程序占用：' + Path);
   if not ForceDirectories(ExtractFileDir(Path)) then RaiseException('无法创建快捷方式目录：' + Path);
   Parameters := '';
   if Path = UninstallLink then Parameters := '/LOG';
-  Created := CreateShellLink(Path, '', Target, Parameters, ExtractFileDir(Target), Icon, 0, SW_SHOWNORMAL);
+  CheckPathAncestors(ExtractFileDir(Path));
+  if FileExists(Path) then
+    Created := CreateShellLink(Path, '', Target, Parameters, ExtractFileDir(Target), Icon, 0, SW_SHOWNORMAL)
+  else
+  begin
+    Pending := GenerateUniqueName(ExtractFileDir(Path), '.lnk');
+    Created := CreateShellLink(Pending, '', Target, Parameters, ExtractFileDir(Target), Icon, 0, SW_SHOWNORMAL);
+    if (Created = '') or not RenameFile(Pending, Path) then
+    begin
+      DeleteFile(Pending);
+      RaiseException('无法就位快捷方式：' + Path);
+    end;
+  end;
   if (Created = '') or not ShortcutHasTarget(Path, Target) then RaiseException('快捷方式未写入正确目标：' + Path);
   Log('已核实快捷方式：' + Path + ' → ' + Target);
 end;
@@ -157,15 +232,43 @@ begin
   end;
 end;
 
+function StartLinkCandidate(Index: Integer): String;
+begin
+  Result := MainLink;
+  if Index = 0 then Exit;
+  if Index <= 32 then
+    Result := ChangeFileExt(MainLink, '') + ' (' + IntToStr(Index + 1) + ').lnk'
+  else
+    Result := ExpandConstant('{userprograms}\秒启工具箱') + ' (' + IntToStr(Index - 32) + ').lnk';
+end;
+
 procedure UpdateShortcuts;
 var
-  Target, Icon, Uninstaller: String;
+  Target, Icon, Uninstaller, Candidate: String;
+  I: Integer;
 begin
 #ifndef ReviewRemediationRoot
   Target := ActiveDir + '\' + DesktopExe;
   Icon := ActiveDir + '\app-{#PackageSuffix}.ico';
   Uninstaller := ExpandConstant('{uninstallexe}');
-  PublishShortcut(MainLink, Target, Icon, True);
+  VerifiedMainLink := '';
+  for I := 0 to 64 do
+  begin
+    Candidate := StartLinkCandidate(I);
+    try
+      UpdateShortcut(Candidate, Target, Icon);
+      VerifiedMainLink := Candidate;
+      Break;
+    except
+      Log('开始菜单入口不可用：' + Candidate + '：' + GetExceptionMessage);
+    end;
+  end;
+  if VerifiedMainLink = '' then RaiseException('没有可核实的新版开始菜单入口。');
+  for I := 0 to 64 do
+  begin
+    Candidate := StartLinkCandidate(I);
+    if Candidate <> VerifiedMainLink then PublishShortcut(Candidate, Target, '', False);
+  end;
   PublishShortcut(UninstallLink, Uninstaller, '', True);
   PublishShortcut(DesktopLink, Target, Icon, SelectedDesktop);
   PublishShortcut(QuickLink, Target, Icon, SelectedQuickLaunch);
@@ -192,6 +295,8 @@ begin
     if SameText(Target, ActivationCommand(ActiveDir)) then Exit;
     if (PreviousDir <> '') and (SameText(Target, ActivationCommand(PreviousDir)) or
       SameText(Target, ActivationCommand(PreviousRoot))) then Exit;
+    if (EntryDir <> '') and (SameText(Target, ActivationCommand(EntryDir)) or
+      SameText(Target, ActivationCommand(EntryRoot))) then Exit;
     RaiseException('更新通知协议已有其他归属，未接管现有入口。');
   end;
   if RegistryKeyMissing('{#UpdateAppIdKey}') then Exit;
@@ -199,6 +304,8 @@ begin
   if SameText(Target, ActiveDir + '\' + DesktopExe) then Exit;
   if (PreviousDir <> '') and (SameText(Target, PreviousDir + '\' + DesktopExe) or
     SameText(Target, PreviousRoot + '\' + DesktopExe)) then Exit;
+  if (EntryDir <> '') and (SameText(Target, EntryDir + '\' + DesktopExe) or
+    SameText(Target, EntryRoot + '\' + DesktopExe)) then Exit;
   RaiseException('更新通知标识已有其他归属，未接管现有入口。');
 end;
 
@@ -208,69 +315,63 @@ var
   Code: Integer;
 begin
   Result := False;
-  if (OldUninstaller = '') or not FileExists(OldUninstaller) or
-    (ExistingValue('{#InstallLocationKey}', 'InstallDir') = '') then Exit;
-  LogFile := ChangeFileExt(OldUninstaller, '.dat');
+  if PreviousDir = '' then Exit;
+  LogFile := '-';
+  if OldUninstaller <> '' then LogFile := ChangeFileExt(OldUninstaller, '.dat');
   ControllerParams := '--installer-legacy-cli ' + AddQuotes(LogFile) + ' ' +
-    AddQuotes('{#AppIdentifier}') + ' ' + AddQuotes(Cli) + ' ' + AddQuotes(ActiveDir);
+    AddQuotes('{#AppIdentifier}') + ' ' + AddQuotes(Cli) + ' ' + AddQuotes(PreviousDir);
   if not Exec(BundledController, ControllerParams, ExpandConstant('{tmp}'), SW_HIDE,
     ewWaitUntilTerminated, Code) then RaiseException('无法核实旧版 OCR 命令归属：' + SysErrorMessage(Code));
   Log(Format('旧卸载清单核实：尝试=%s 文件=%s 命令=%s 结果=%d', [Attempt, LogFile, Cli, Code]));
   Result := Code = 0;
 end;
 
-function CheckCliOwnership(Installing: Boolean): Boolean;
+function ValidCliDigest(const Value: String): Boolean;
+var I: Integer;
+begin
+  Result := False;
+  if Length(Value) <> 64 then Exit;
+  for I := 1 to Length(Value) do
+    if Pos(Value[I], '0123456789abcdef') = 0 then Exit;
+  Result := True;
+end;
+
+function PendingCliOwnership(const Directory, Sha, Registered, Controller: String): Boolean;
 var
-  Sha, Registered, RegisteredDigest, NewDigest, Source, Marker, Pending: String;
-  Size: Int64;
+  Code: Integer;
+  Params: String;
+begin
+  Result := False;
+  if (Directory = '') or not FileOrDirExists(Directory + '\.jchtools-cli-pending') then Exit;
+  CheckPathAncestors(Directory);
+  Params := '--installer-cli-owner ' + AddQuotes(Directory) + ' ' + AddQuotes(Sha) + ' ' + AddQuotes(Registered);
+  if not Exec(Controller, Params, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+    RaiseException('无法复核 OCR 命令待处理记录：' + SysErrorMessage(Code));
+  Log(Format('OCR 命令待处理记录核实：目录=%s 结果=%d', [Directory, Code]));
+  Result := Code = 0;
+end;
+
+function CheckCliOwnership: Boolean;
+var
+  RegisteredDigest, Sha, Controller: String;
 begin
   Result := False;
   CliMatchedDigest := '';
-  CliMatchedOwner := '';
   CliMatchedPending := '';
-  if not FileExists(Cli) then
-  begin
-    if Installing and (FileOrDirExists(Cli) or (PayloadAttributes(Cli) <> $FFFFFFFF)) then
-      RaiseException('WindowsApps 中存在无法确认归属的 OCR 命令。');
-    Exit;
-  end;
-  if (PayloadAttributes(Cli) and $410) = 0 then
-  begin
-    Registered := ExistingValue('{#InstallLocationKey}', CliOwnerValue);
-    RegisteredDigest := Lowercase(Registered);
-    if Installing then
-    begin
-      Sha := DigestOf(Cli);
-      Result := ExistingInstall and (Sha <> '') and (Sha = RegisteredDigest);
-      // 没有摘要的旧版只认可其 AppId 的旧卸载清单确认由原安装创建的固定入口。
-      // 不运行未知命令，不覆盖别名、未经登记的副本或已与摘要失配的命令。
-      if ExistingInstall and (RegisteredDigest = '') then Result := LegacyCliOwnership;
-    end
-    else
-    begin
-      if not ExistingInstall or (Length(RegisteredDigest) <> 64) or
-        not SameInstallPath(ExistingValue('{#InstallLocationKey}', 'InstallDir'), ActiveDir) then Exit;
-      CheckPathAncestors(ExtractFileDir(Cli));
-      NewDigest := Lowercase('{#CliDigest}');
-      Pending := '';
-      if RegisteredDigest <> NewDigest then
-      begin
-        // 升级尚未替换命令：旧摘要必须有登记，新摘要必须与本卸载器的包及实际载荷一致。
-        CheckPathAncestors(ActiveDir);
-        Source := ActiveDir + '\jchocr.exe';
-        Marker := ActiveDir + '\.jchtools-cli-pending';
-        Pending := RegisteredDigest + ':' + NewDigest;
-        if not FileSize64(Marker, Size) or (Size <> Length(Pending)) or (ReadMarker(Marker) <> Pending) or
-          ((PayloadAttributes(Source) and $410) <> 0) or (DigestOf(Source) <> NewDigest) then Exit;
-      end;
-      if ((PayloadAttributes(Cli) and $410) <> 0) or (DigestOf(Cli) <> RegisteredDigest) then Exit;
-      CliMatchedDigest := RegisteredDigest;
-      CliMatchedOwner := Registered;
-      CliMatchedPending := Pending;
-      Result := True;
-    end;
-  end;
-  if Installing and not Result then RaiseException('WindowsApps 的 jchocr.exe 不是本安装的已知命令，未覆盖。');
+  if not ExistingInstall or not SameInstallPath(ExistingValue('{#InstallLocationKey}', 'InstallDir'), ActiveDir) then Exit;
+  RegisteredDigest := Lowercase(ExistingValue('{#InstallLocationKey}', CliOwnerValue));
+  if ((PayloadAttributes(Cli) and $410) <> 0) or not FileExists(Cli) then Exit;
+  CheckPathAncestors(ExtractFileDir(Cli));
+  Sha := DigestOf(Cli);
+  Controller := ActiveDir + '\' + DesktopExe;
+  // 辅助程序必须是本卸载器随包的前台，绝不执行修改过的目标。
+  if FileOrDirExists(ActiveDir + '\.jchtools-cli-pending') and
+    ((PayloadAttributes(Controller) and $410) = 0) and
+    SameText(DigestOf(Controller), '{#GetSHA256OfFile(SourceDir + "\JchTools.exe")}') and
+    PendingCliOwnership(ActiveDir, Sha, RegisteredDigest, Controller) then
+    CliMatchedPending := ReadMarker(ActiveDir + '\.jchtools-cli-pending');
+  Result := ValidCliDigest(Sha) and ((Sha = RegisteredDigest) or (CliMatchedPending <> ''));
+  if Result then CliMatchedDigest := Sha;
 end;
 
 procedure ApplyAutostart(const Mode: String);
@@ -291,16 +392,28 @@ begin
   if not Exec(ActiveDir + '\' + BackgroundHost, Params, ActiveDir, SW_HIDE, ewWaitUntilTerminated, Code) then
     RaiseException('无法核实后台登录启动项：' + SysErrorMessage(Code));
   Log(Format('后台登录启动核对：尝试=%s 模式=%s 结果=%d', [Attempt, Mode, Code]));
+  if (Code = 3) and (Mode = 'upgrade') and (EntryDir <> '') and not SameInstallPath(EntryDir, PreviousDir) then
+  begin
+    Params := '--maintenance-autostart upgrade ' + AddQuotes(InstallRoot) + ' ' +
+      AddQuotes(EntryDir) + ' ' + Attempt + ' ' + AddQuotes(EntryRoot);
+#ifdef ReviewRemediationRoot
+    Params := Params + ' ' + AddQuotes('{#SnapRunKey}') + ' ' + AddQuotes('{#SnapApprovalKey}');
+#endif
+    if not Exec(ActiveDir + '\' + BackgroundHost, Params, ActiveDir, SW_HIDE, ewWaitUntilTerminated, Code) then
+      RaiseException('无法复核先前登录入口：' + SysErrorMessage(Code));
+    Log(Format('先前登录入口复核：目录=%s 结果=%d', [EntryDir, Code]));
+  end;
   if Code = 3 then
   begin
-    if Mode = 'uninstall' then
+    if (Mode = 'uninstall') or (Mode = 'check-uninstall') then
     begin
       Log('保留不属于本安装的后台登录启动项。');
       Exit;
     end;
     RaiseException('后台登录启动项已有其他归属，未覆盖；请先处理冲突再重试。');
   end;
-  if Code <> 0 then RaiseException(Format('后台登录启动项未获确认（退出码 %d）。', [Code]));
+  if Code <> 0 then RaiseException(Format('后台登录启动项未获确认：{#SnapRunKey} / ' + ApRunValue +
+    '（退出码 %d）。', [Code]));
 end;
 
 procedure VerifyPackage;
@@ -335,30 +448,73 @@ begin
 end;
 
 procedure RememberCli;
+var
+  Sha, Registered: String;
 begin
   PriorCli := '';
+  PriorCliRecord := '';
   try
     CheckPathAncestors(ExtractFileDir(Cli));
-    if CheckCliOwnership(True) then PriorCli := DigestOf(Cli)
-    else PriorCli := 'missing';
+    if PayloadAttributes(Cli) = $FFFFFFFF then
+    begin
+      if not FileOrDirExists(Cli) then PriorCli := 'missing';
+      Exit;
+    end;
+    if (PayloadAttributes(Cli) and $410) <> 0 then RaiseException('WindowsApps 命令不是普通文件：' + Cli);
+    if not ExistingInstall or (PreviousDir = '') then RaiseException('无法核实现有 OCR 命令所属的原安装。');
+    Registered := Lowercase(ExistingValue('{#InstallLocationKey}', CliOwnerValue));
+    try
+      Sha := DigestOf(Cli);
+    except
+      if not ValidCliDigest(Registered) then RaiseException(GetExceptionMessage);
+      PriorCli := 'registered-' + Registered;
+      Log('OCR 命令暂不可读，下次补齐前要重新核实登记和文件：' + Cli + '：' + GetExceptionMessage);
+      Sha := Registered;
+    end;
+    if FileOrDirExists(PreviousDir + '\.jchtools-cli-pending') and
+      PendingCliOwnership(PreviousDir, Sha, Registered, BundledController) then
+      PriorCliRecord := ReadMarker(PreviousDir + '\.jchtools-cli-pending');
+    if PriorCli <> '' then Exit;
+    if ValidCliDigest(Sha) and ((Sha = Registered) or (PriorCliRecord <> '') or
+      ((Registered = '') and LegacyCliOwnership)) then PriorCli := Sha
+    else RaiseException('WindowsApps 的 jchocr.exe 不是本安装的已知命令。');
   except
-    Log('保留现有命令：' + GetExceptionMessage);
+    Log('保留现有命令，未安排补齐：' + GetExceptionMessage);
+  end;
+end;
+
+procedure KeepCliOwnershipBeforeDeploy;
+begin
+  if not ValidCliDigest(PriorCli) then Exit;
+  if SameText(ExistingValue('{#InstallLocationKey}', CliOwnerValue), PriorCli) then Exit;
+  if RegWriteStringValue(HKCU, '{#InstallLocationKey}', CliOwnerValue, PriorCli) and
+    ValueMatches('{#InstallLocationKey}', CliOwnerValue, PriorCli) then
+    Log('已持久记录核实过的旧 OCR 命令摘要。')
+  else
+  begin
+    IsolatedInstall := True;
+    Log('旧命令摘要无法登记，保留其原有包内归属证据。');
   end;
 end;
 
 procedure PublishCli;
 var
-  Marker, Params: String;
+  Marker, Params, Expected, Actual: String;
   Code: Integer;
 begin
   if PriorCli = '' then Exit;
   Marker := ActiveDir + '\.jchtools-cli-pending';
-  if FileOrDirExists(Marker) then
+  Expected := '';
+  if SameInstallPath(ActiveDir, PreviousDir) then Expected := PriorCliRecord;
+  Actual := PriorCli + ':' + Lowercase('{#CliDigest}');
+  if not StoreMarker(Marker, Actual, Expected) then
   begin
-    if ((PayloadAttributes(Marker) and $410) <> 0) or
-       (Pos(PriorCli + ':', ReadMarker(Marker)) <> 1) or not DeleteFile(Marker) then Exit;
+    if FileOrDirExists(Marker) and ((Expected = '') or (ReadMarker(Marker) <> Expected)) then
+      Log('OCR 补齐记录冲突，保留原内容：' + Marker)
+    else Log('OCR 补齐记录写入或原子替换失败：' + Marker + '：' + SysErrorMessage(DLLGetLastError));
+    Log('本轮未确认新版命令补齐安排；不会依据未写成的新记录重试。');
+    Exit;
   end;
-  if not WriteMarker(Marker, PriorCli + ':' + Lowercase('{#CliDigest}')) then Exit;
 #ifdef ReviewRemediationRoot
   if not ForceDirectories(ExtractFileDir(Cli)) then Exit;
   if (PriorCli = 'missing') and FileOrDirExists(Cli) then Exit;
@@ -368,7 +524,8 @@ begin
 #else
   Params := '--installer-cli';
   if not Exec(ActiveDir + '\' + DesktopExe, Params, ActiveDir, SW_HIDE, ewWaitUntilTerminated, Code) then
-    Log('下次启动补齐命令，辅助程序未运行：' + SysErrorMessage(Code));
+    Log('下次启动补齐命令，辅助程序未运行：' + SysErrorMessage(Code))
+  else Log(Format('本轮命令补齐辅助程序退出：结果=%d', [Code]));
 #endif
   if FileExists(Marker) then Log('命令尚未切换，下次启动重新核实归属。');
 end;
@@ -387,9 +544,12 @@ begin
   Target := ActiveDir + '\' + DesktopExe;
   if not FileOrDirExists(Path) and not SaveStringToFile(Path, '', False) then
     Log('未能写入安装标记：' + Path);
-  RegisterValue('{#InstallLocationKey}', 'InstallDir', ActiveDir);
-  RegisterValue('{#UninstallKey}', 'DisplayIcon', Target);
+  PersistEntryOrigin;
   UpdateShortcuts;
+  RegisterValue('{#InstallLocationKey}', 'InstallDir', ActiveDir);
+  if not ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir) then
+    RaiseException('新版实际目录未获登记确认：' + ActiveDir);
+  RegisterValue('{#UninstallKey}', 'DisplayIcon', Target);
   try
     GuardActivationIdentity(False);
     RegisterValue('{#UpdateAppIdKey}', 'DisplayName', '秒启工具箱');

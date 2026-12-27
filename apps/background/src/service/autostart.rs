@@ -264,10 +264,34 @@ fn read_system_approval(registry: &impl Registry, approval_path: &str) -> Result
 }
 
 fn clear_system_approval(registry: &impl Registry, run_path: &str) -> Result<(), String> {
-    match registry.open(&approval_registry_path(run_path), KEY_SET_VALUE) {
-        Err(ERROR_FILE_NOT_FOUND) => Ok(()),
-        Ok(key) if matches!(registry.delete(&key), ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) => Ok(()),
-        _ => Err("无法重新启用 Windows 登录启动".into()),
+    clear_approval_at(registry, &approval_registry_path(run_path))
+}
+
+fn clear_approval_at(registry: &impl Registry, approval_path: &str) -> Result<(), String> {
+    let request_id = crate::logging::new_operation_id();
+    let started = std::time::Instant::now();
+    let span = tracing::info_span!(
+        "startup_approval_delete", %request_id, attempt = 1, root = "HKCU",
+        subkey = approval_path, value_name = VALUE, view = "default", value_type = REG_BINARY
+    );
+    let _entered = span.enter();
+    tracing::info!(event = "startup_approval_delete_started", stage = "open", access = KEY_SET_VALUE);
+    let (stage, status) = match registry.open(approval_path, KEY_SET_VALUE) {
+        Err(status) => ("open", status),
+        Ok(key) => {
+            tracing::info!(event = "startup_approval_open_result", stage = "open", status = ERROR_SUCCESS);
+            tracing::info!(event = "startup_approval_value_delete_started", stage = "delete");
+            ("delete", registry.delete(&key))
+        }
+    };
+    let elapsed_ms = crate::logging::elapsed_ms(started);
+    if matches!(status, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
+        tracing::info!(event = "startup_approval_delete_completed", stage, status, elapsed_ms,
+            result = if status == ERROR_SUCCESS { "deleted" } else { "absent" });
+        Ok(())
+    } else {
+        tracing::error!(event = "startup_approval_delete_failed", stage, status, elapsed_ms);
+        Err(format!("无法清理 Windows 登录启动审批（{stage}，Windows 代码 {status}）"))
     }
 }
 
@@ -939,7 +963,26 @@ mod tests {
             Ok(Outcome::Removed)
         );
         assert_eq!(read_autostart_value(&registry, RUN_KEY), Ok(StoredAutostartValue::Absent));
-        assert_eq!(registry.values.borrow()[APPROVAL_KEY], Some((REG_BINARY, approval)));
+        assert_eq!(registry.values.borrow()[APPROVAL_KEY], None);
+        assert_eq!(
+            maintenance(&registry, Mode::Fresh, INSTALL, BACKGROUND),
+            Ok(Outcome::Registered { changed: true, windows_disabled: false })
+        );
+        assert_eq!(registry.value(), Ok(AutostartValue::Current));
+    }
+
+    #[test]
+    fn uninstall_cannot_clear_approval_without_proving_run_ownership() {
+        use install::{Mode, Outcome};
+        let registry = MemoryRegistry::default();
+        registry.approve(3);
+        assert_eq!(maintenance(&registry, Mode::Uninstall, INSTALL, BACKGROUND), Ok(Outcome::Absent));
+        registry.put(RUN_KEY, REG_BINARY, vec![1]);
+        assert!(maintenance(&registry, Mode::CheckUninstall, INSTALL, BACKGROUND).is_err());
+        assert!(maintenance(&registry, Mode::Uninstall, INSTALL, BACKGROUND).is_err());
+        registry.run_command(r#""D:\Other\JchTools.Background.exe" --service--autostart"#);
+        assert_eq!(maintenance(&registry, Mode::Uninstall, INSTALL, BACKGROUND), Ok(Outcome::Conflict));
+        assert!(read_system_approval(&registry, APPROVAL_KEY).unwrap());
     }
 
     #[test]
@@ -1106,8 +1149,13 @@ mod tests {
             "无法确定归属的命令",
         ] {
             registry.run_command(original);
-            for mode in [Mode::Fresh, Mode::Upgrade, Mode::Uninstall] {
-                assert_eq!(maintenance(&registry, mode, INSTALL, BACKGROUND), Ok(Outcome::Conflict));
+            for mode in [Mode::Fresh, Mode::Upgrade, Mode::CheckUninstall, Mode::Uninstall] {
+                let result = maintenance(&registry, mode, INSTALL, BACKGROUND);
+                if matches!(mode, Mode::CheckUninstall | Mode::Uninstall) && !original.contains("D:\\Other") {
+                    assert!(matches!(result, Err(("ownership", _))));
+                } else {
+                    assert_eq!(result, Ok(Outcome::Conflict));
+                }
                 assert_eq!(
                     read_autostart_value(&registry, RUN_KEY),
                     Ok(StoredAutostartValue::Command(original.into()))
@@ -1347,7 +1395,7 @@ mod tests {
         registry.delete_failure = Some(FAILED);
         assert_eq!(
             registry.update(true),
-            Err("无法重新启用 Windows 登录启动".into())
+            Err(format!("无法清理 Windows 登录启动审批（delete，Windows 代码 {FAILED}）"))
         );
         assert_eq!(registry.value(), Ok(AutostartValue::SystemDisabled));
 
@@ -1528,7 +1576,7 @@ mod tests {
         registry.approve(3);
         assert_eq!(
             registry.update(true).unwrap_err(),
-            "无法重新启用 Windows 登录启动"
+            format!("无法清理 Windows 登录启动审批（delete，Windows 代码 {FAILED}）")
         );
         assert_eq!(registry.value(), Ok(AutostartValue::SystemDisabled));
     }

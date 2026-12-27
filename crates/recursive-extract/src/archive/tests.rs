@@ -31,6 +31,13 @@ mod protocol_cases;
 mod staging_cases;
 mod volume_cases;
 
+fn plan_test_directories(stage: &Path, root: &Path) -> anyhow::Result<HashMap<String, String>> {
+    plan_directory_renames(
+        &Control::default(), stage, root, root, &mut DestinationParents::default(),
+        &mut GitBoundaries::default(), &HashSet::new(),
+    )
+}
+
 /// F03 夹具：所选根下已有「解压失败」容器且容器是 Git 项目（.git 由 kind 决定
 /// 目录或文件形态），再放一个坏包，调用隔离并断言按「隔离失败」原地保留。
 #[rustfmt::skip]

@@ -11,13 +11,17 @@
 
 use super::super::boundaries::git_boundary_prefix;
 use super::super::names::{DecodedFileName, DecoderNames, Listing};
-use super::super::observe::{member_rejected, observe_archive, StopExtraction};
+use super::super::observe::{member_rejected, observe_archive, stops_extraction, StopExtraction};
 #[cfg(windows)]
 use super::super::space::{engine_space_error_line, engine_space_messages};
 use super::super::volumes::{stream_member_name, ArchiveVolumes};
 use super::SevenZip;
 use anyhow::{bail, ensure, Context, Result};
-use jchtools_file_core::{control::Control, fsutil, model::bytes, process, task::Job};
+use jchtools_file_core::{
+    control::{Control, TaskCancelled},
+    fsutil, process,
+    task::Job,
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -345,17 +349,7 @@ impl DecodeObserver {
 
 /// 解码期间的周期性空间检查（进程回调与假引擎共用同一口径）。
 pub(in crate::archive) fn check_decode_reserve(job: &Job) -> Result<()> {
-    if fs2::available_space(&job.root)
-        .map_err(|error| StopExtraction(format!("无法查询磁盘可用空间：{error}")))?
-        < job.config.reserve_bytes
-    {
-        return Err(StopExtraction(format!(
-            "磁盘剩余空间低于预留阈值 {}，已停止解压并保留原包",
-            bytes(job.config.reserve_bytes)
-        ))
-        .into());
-    }
-    Ok(())
+    super::check_reserve(job, None)
 }
 
 impl SevenZip {
@@ -367,10 +361,20 @@ impl SevenZip {
         tick: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         #[cfg(test)]
-        if let Some(fake) = &self.fake {
-            return fake.run(command, control, line, tick);
-        }
-        process::run(command, control, line, tick)
+        let result = if let Some(fake) = &self.fake {
+            fake.run(command, control, line, tick)
+        } else {
+            process::run(command, control, line, tick)
+        };
+        #[cfg(not(test))]
+        let result = process::run(command, control, line, tick);
+        result.map_err(|error| {
+            if error.is::<process::SpawnFailure>() {
+                error.context(StopExtraction("无法启动随包 7-Zip；已保留原包并停止整次解压".to_owned()))
+            } else {
+                error
+            }
+        })
     }
 
     /// 列出压缩包条目：声明总大小、大小元数据是否完整、以及 H-06 的 Git 边界子树。
@@ -481,12 +485,17 @@ impl SevenZip {
                 |err, line| observer.feed(err, line, job, label),
                 || check_decode_reserve(job),
             )
-            .inspect_err(|_| {
+            .map_err(|error| {
+                if error.is::<TaskCancelled>() || stops_extraction(&error) {
+                    return error;
+                }
                 if let Some(reason) = observer.engine_failure() {
                     tracing::error!(event = "seven_zip_decode_failed", stage = "extract", reason, archive = %archive.display(), "7-Zip 报告归档解码失败");
                 }
-            })
-            .with_context(|| "解压失败（可能已损坏、加密或格式不受支持）")?;
+                error.context("解压失败（可能已损坏、加密或格式不受支持）")
+            })?;
+            // 最后一次写入可能落在周期性检查之间；仍在暂存、未合入也未删源。
+            check_decode_reserve(job)?;
             super::verify_renamed_members(output, &observer.names.renamed, &job.context.control)?;
             Ok(observer.into_renamed())
         })

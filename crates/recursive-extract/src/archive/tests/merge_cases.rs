@@ -136,13 +136,14 @@ fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
             names.record(name).unwrap();
         }
         let job = review_job(&root, &temp.path().join("task.sqlite3"), 0);
+        fs::write(root.join("bundle (1).zip.004"), b"other group").unwrap();
         let targets = plan_volume_renames(
             &job,
             &content,
             &root,
             &HashMap::new(),
             &names.renamed,
-            &rules::build_exclusions("").unwrap(),
+            &DestinationParents::default(),
             &mut GitBoundaries::default(),
         )
         .unwrap();
@@ -154,11 +155,12 @@ fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
         }
         assert_eq!(fs::read(root.join("bundle.zip.001")).unwrap(), b"old");
         assert!(!root.join("bundle.zip.002").exists());
+        assert_eq!(fs::read(root.join("bundle (1).zip.004")).unwrap(), b"other group");
         for (name, payload) in [
-            ("bundle (1).zip.001", b"oneA"),
-            ("bundle (1).zip.002", b"twoA"),
-            ("bundle (2).zip.001", b"oneB"),
-            ("bundle (2).zip.002", b"twoB"),
+            ("bundle (2).zip.001", b"oneA"),
+            ("bundle (2).zip.002", b"twoA"),
+            ("bundle (3).zip.001", b"oneB"),
+            ("bundle (3).zip.002", b"twoB"),
         ] {
             assert_eq!(fs::read(root.join(name)).unwrap(), payload);
         }
@@ -271,16 +273,11 @@ fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
         assert_eq!(rows, 1, "同一路径只应保留最新 fingerprint 的待处理行");
     }
 
-// 平台门禁原因：验证对象是 Windows 路径长度语义（LongPathsEnabled=0 时 >260 普通路径的
-// 裸 Win32 调用直接失败）与 \\?\ verbatim 前缀拼接，只能在 Windows 上构造。
-// 覆盖 X-08, S-04（隐藏属性剥离，避免成员成为扫描不可见的影子文件）
+// 长路径的嵌套隐藏包按 S-04 保留属性，不入解压队列。
 #[cfg(windows)]
     #[test]
     #[rustfmt::skip]
-    fn normalize_strips_hidden_on_plain_long_path() {
-        // 直测锚点：集成测试经 prepare_at 的 root 已 canonicalize（verbatim），裸调用恰好总是
-        // 成功，锁不住「普通路径 + 超长」这一原始缺陷形态；这里显式传非 verbatim 的 >260 路径，
-        // LongPathsEnabled=0 的机器上修复前（裸调用 + 吞错记成功）必失败。
+    fn nested_long_hidden_archive_is_preserved_without_queueing() {
         use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
@@ -291,7 +288,7 @@ fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
             dir.push(format!("{seg}{i}"));
         } // 相对段 ≈300 字符，基路径短但总长 >260
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("deep-hidden.txt");
+        let file = dir.join("deep-hidden.zip");
         fs::write(&file, b"payload").unwrap();
         // 植入隐藏属性：这条路径本身 >260，植入同样要走 \\?\（裸调用会以同样方式失败）。
         let mut wide: Vec<u16> = r"\\".encode_utf16().chain(r"?\".encode_utf16()).collect();
@@ -303,29 +300,27 @@ fn disk_full_at_unoccupied_destination_does_not_retry_publication() {
             0,
             "测试前置：植入隐藏属性失败"
         );
-        let config = Config {
-            include_hidden: false,
-            ..Config::default()
-        };
-        assert!(
-            normalize_new_member_attributes(&file, &config),
-            "普通超长路径的属性剥离必须成功"
-        );
+        let mut job = review_job(temp.path(), &temp.path().join("state"), 0);
+        job.config.include_hidden = false;
+        enqueue_nested_groups(&mut job, BTreeMap::from([(dir, BTreeMap::from([
+            ("deep-hidden.zip".to_string(), file.clone()),
+        ]))]), 1, &HashSet::new()).unwrap();
+        let pending: u64 = job.db.conn.query_row("SELECT COUNT(*) FROM archives", [], |row| row.get(0)).unwrap();
+        assert_eq!(pending, 0);
+        assert_eq!(job.summary.archives_skipped, 1);
         let attrs = fs::symlink_metadata(&file).unwrap().file_attributes();
-        assert_eq!(attrs & FILE_ATTRIBUTE_HIDDEN, 0, "隐藏属性必须被剥离");
+        assert_ne!(attrs & FILE_ATTRIBUTE_HIDDEN, 0, "原属性必须保留");
     }
 
 // 覆盖 X-06, X-08（回归：空间不足是任务级中止，不得再走隔离；取消与包级失败口径不变）
 #[test]
     #[rustfmt::skip]
     fn failure_classification_separates_stop_from_quarantine() {
-        // 空间不足必须被识别为「停止整个解压任务」：即使被 with_context 包装（解压
-        // 回调的实际形态）也要命中——判定走错误链，而不是顶层 downcast；否则空间不足
-        // 又会退回「逐包隔离并继续处理后续包」。
+        // 预检的空间中止和 7-Zip 回调中带说明的原生空间错误都不得走逐包隔离。
         let space: anyhow::Error = StopExtraction("可用空间不足：本包需 1 GiB".into()).into();
         assert!(stops_extraction(&space), "空间不足必须停止整个任务（X-08）");
-        let wrapped = Err::<(), _>(StopExtraction("磁盘剩余空间低于预留阈值".into()))
-            .context("解压失败（可能已损坏、加密或格式不受支持）")
+        let wrapped = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            .context("7-Zip 报告目标写入空间不足；保留源包并停止本次任务")
             .unwrap_err();
         assert!(
             stops_extraction(&wrapped),

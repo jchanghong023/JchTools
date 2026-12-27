@@ -859,6 +859,7 @@ fn scheduled_log_text_renders_record_and_streams() {
             command: "echo hi".into(),
             working_directory: "C:/work".into(),
             truncated: false,
+            launch_failure: None,
         },
         stdout: "out".into(),
         stderr: "err".into(),

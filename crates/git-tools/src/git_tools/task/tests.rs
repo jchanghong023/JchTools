@@ -5,7 +5,8 @@
 use super::*;
 use crate::git_tools::status::FileChange;
 use crate::git_tools::testing::{
-    any_err, any_fail, any_ok, collect_logs, fail, joined, logs_fn, ok, repo_info, Entry, FakeGit,
+    any_err, any_fail, any_ok, checked_message, collect_logs, fail, joined, logs_fn, ok,
+    rejected_push, repo_info, Entry, FakeGit,
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -22,6 +23,7 @@ fn describe(outcome: &StepOutcome) -> String {
     match outcome {
         StepOutcome::Done => "Done".to_owned(),
         StepOutcome::Cancelled => "Cancelled".to_owned(),
+        StepOutcome::PushUnconfirmed => "PushUnconfirmed".to_owned(),
         StepOutcome::Conflict(files) => format!("Conflict({files:?})"),
         StepOutcome::Fatal(message) => message.clone(),
     }
@@ -64,6 +66,7 @@ fn happy_path_single_added_file() {
         ok(&["add", "--", "a.txt"], ""),
         any_ok("[main abc] update: a.txt\n"),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     let outcome = process_change_inner(
@@ -154,6 +157,7 @@ fn add_failures_retry_and_prestaged_deletion_skips_add() {
         any_ok(""),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     let outcome = process_change_inner(
@@ -174,6 +178,7 @@ fn add_failures_retry_and_prestaged_deletion_skips_add() {
         any_ok(""),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     let outcome = process_change_inner(
@@ -194,6 +199,7 @@ fn add_failures_retry_and_prestaged_deletion_skips_add() {
         any_ok("D  gone.txt\0"),
         any_ok(""),
         any_ok("D\0gone.txt\0"),
+        checked_message("gone.txt"),
         any_ok(""),
     ]);
     let outcome = process_change_inner(
@@ -246,6 +252,7 @@ fn commit_nonzero_exit_is_verified_against_real_state() {
         any_ok(" A a.txt\0"),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     assert!(matches!(
@@ -262,6 +269,7 @@ fn commit_nonzero_exit_is_verified_against_real_state() {
         any_ok("A <a@x>\n"),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     assert!(matches!(
@@ -298,12 +306,37 @@ fn commit_nonzero_exit_is_verified_against_real_state() {
         any_err("spawn gone"),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     assert!(matches!(
         process_change_inner(&git, root, &change, "origin", "main", &ctx),
         StepOutcome::Done
     ));
+}
+
+#[test]
+fn successful_hook_cannot_change_the_published_commit_message() {
+    let root = Path::new("C:\\repo");
+    let control = Control::default();
+    let shared = GitShared::new();
+    let log = |_: &str| {};
+    let ctx = make_ctx(&control, &shared, &log);
+    let git = FakeGit::new(vec![
+        any_ok(""),
+        any_ok(""),
+        any_ok(""),
+        any_ok("A\0a.txt\0"),
+        ok(
+            &["log", "-1", "--format=format:%H%x00%B", "HEAD", "--"],
+            "1234\0ABC-1 update: a.txt\n",
+        ),
+    ]);
+    let outcome = process_change_inner(
+        &git, root, &FileChange::Added("a.txt".into()), "origin", "main", &ctx,
+    );
+    assert!(fatal_text(&outcome).contains("提交信息"), "{}", describe(&outcome));
+    git.assert_exhausted();
 }
 
 #[test]
@@ -350,7 +383,8 @@ fn commit_boundary_stop_and_verify_failure() {
         any_ok(""),
         any_ok(""),
         any_ok("A\0a.txt\0"),
-        any_fail(1, "", "fetch first"),
+        checked_message("a.txt"),
+        rejected_push(),
         any_ok(""),
         any_ok(""),
         any_fail(1, "", "conflict"),
@@ -376,6 +410,7 @@ fn modified_submodule_structure_gate_then_happy_path() {
         any_ok(""),
         any_ok(""),
         any_ok("M\0sub\0"),
+        checked_message("sub"),
         any_ok(""),
     ]);
     let outcome = process_change_inner(
@@ -415,67 +450,92 @@ fn ahead_behind_parses_counts_and_errors() {
 
 #[test]
 fn finish_without_changes_reports_sync_state_honestly() {
-    let dir = tempfile::tempdir().unwrap();
-    let info = repo_info(dir.path());
+    let dir = temp_repo();
+    let root = dir.path();
     let control = Control::default();
-    let shared = GitShared::new();
-    let logs = collect_logs();
-    let log = logs_fn(&logs);
-    let ctx = make_ctx(&control, &shared, &log);
+    for (result, detail, state) in [
+        (any_ok("0\t0\n"), "HEAD 与本地已知 upstream 记录一致", "完成"),
+        (any_ok("3\t0\n"), "远端领先 3 个提交", "完成"),
+        (any_fail(1, "", "rev-list boom"), "无法核实与远端的同步状态", "失败"),
+    ] {
+        let git = FakeGit::new(startup_script(root, "", result));
+        let shared = Arc::new(GitShared::new());
+        let text = run_with(&git, root, &control, &|_| {}, &shared);
+        assert!(text.contains(detail), "{text}");
+        assert_eq!(shared.state(), state);
+        git.assert_exhausted();
+    }
+}
 
-    let git = FakeGit::new(vec![any_ok("0\t0\n")]);
-    let text = finish_without_changes(&git, &info, &ctx);
-    assert!(text.contains("HEAD 与本地已知 upstream 记录一致"), "{text}");
-    assert_eq!(shared.state(), "完成");
-
-    let git = FakeGit::new(vec![any_ok("3\t0\n")]);
-    assert!(finish_without_changes(&git, &info, &ctx).contains("远端领先 3 个提交"));
-
-    let git = FakeGit::new(vec![any_ok("0\t2\n"), any_ok("")]);
-    let text = finish_without_changes(&git, &info, &ctx);
-    assert!(text.contains("已补推本地领先的 2 个提交"), "{text}");
-
-    // 补推被取消：如实报告未推送数。
-    let cancelled = Control::default();
-    cancelled.cancel();
-    let ctx = make_ctx(&cancelled, &shared, &log);
-    let git = FakeGit::new(vec![any_ok("0\t2\n")]);
-    let text = finish_without_changes(&git, &info, &ctx);
-    assert!(text.contains("本地有 2 个提交未推送"), "{text}");
-    assert_eq!(shared.state(), "已停止");
-
-    let ctx = make_ctx(&control, &shared, &log);
-    // 补推冲突。
-    let git = FakeGit::new(vec![
-        any_ok("0\t1\n"),
-        any_fail(1, "", "fetch first"),
-        any_ok(""),
-        any_ok(""),
-        any_fail(1, "", "c"),
-        any_ok("z.txt\0"),
+#[test]
+fn verified_pending_file_is_retried_before_the_next_file() {
+    let dir = temp_repo();
+    let root = dir.path();
+    let mut entries = startup_script(root, "?? b.txt\0", any_ok("0\t1\n"));
+    entries.extend([
+        ok(&["rev-parse", "HEAD"], "a1\n"),
+        ok(crate::git_tools::push::PUSH_ARGS, ""),
+        any_ok("?? b.txt\0"),
+        ok(&["add", "--", "b.txt"], ""),
+        ok(&["commit", "--only", "-m", "update: b.txt", "--", "b.txt"], ""),
+        any_ok("A\0b.txt\0"),
+        checked_message("b.txt"),
+        ok(crate::git_tools::push::PUSH_ARGS, ""),
     ]);
-    let text = finish_without_changes(&git, &info, &ctx);
-    assert!(text.contains("补推时自动合并出现冲突"), "{text}");
-    assert_eq!(shared.state(), "冲突");
+    let git = FakeGit::new(entries);
+    pending("a1").save(&git, root).unwrap();
+    let shared = Arc::new(GitShared::new());
+    let text = run_with(&git, root, &Control::default(), &|_| {}, &shared);
+    assert!(text.contains("全部完成：2 / 2"), "{text}");
+    git.assert_exhausted();
+}
 
-    // 补推 Fatal。
-    let git = FakeGit::new(vec![
-        any_ok("0\t1\n"),
-        any_fail(1, "", "fetch first"),
-        any_ok(""),
-        any_fail(1, "", "diff boom"),
-    ]);
-    let text = finish_without_changes(&git, &info, &ctx);
-    assert!(
-        text.contains("本地有 1 个提交未推送：检查远端合并路径失败"),
-        "{text}"
-    );
-    assert_eq!(shared.state(), "失败");
+#[test]
+fn pending_push_terminations_preserve_the_verified_commit() {
+    let dir = temp_repo();
+    let root = dir.path();
+    for (answers, detail, state, stopped) in [
+        (
+            vec![any_fail(1, "", "connection closed during receipt")],
+            "未收到补推结果", "已停止", true,
+        ),
+        (
+            vec![rejected_push(), any_ok(""), any_ok(""), any_fail(1, "", "conflict"), any_ok("z.txt\0")],
+            "补推时自动合并出现冲突", "冲突", false,
+        ),
+        (
+            vec![rejected_push(), any_ok(""), any_fail(1, "", "diff boom")],
+            "补推停止：检查远端合并路径失败", "失败", false,
+        ),
+    ] {
+        let mut entries = startup_script(root, "", any_ok("0\t1\n"));
+        entries.push(ok(&["rev-parse", "HEAD"], "a1\n"));
+        entries.extend(answers);
+        let git = FakeGit::new(entries);
+        pending("a1").save(&git, root).unwrap();
+        let control = if stopped { git.stop_on_argument("push") } else { std::rc::Rc::new(Control::default()) };
+        let shared = Arc::new(GitShared::new());
+        let text = run_with(&git, root, &control, &|_| {}, &shared);
+        assert!(text.contains(detail), "{text}");
+        assert_eq!(shared.state(), state);
+        assert_eq!(Pending::load(&git, root).unwrap().unwrap().head, "a1");
+        git.assert_exhausted();
+    }
+}
 
-    // 同步状态本身不可核实。
-    let git = FakeGit::new(vec![any_fail(1, "", "rev-list boom")]);
-    let text = finish_without_changes(&git, &info, &ctx);
-    assert!(text.contains("无法核实与远端的同步状态"), "{text}");
+fn pending(head: &str) -> Pending {
+    Pending {
+        head: head.into(), remote: "origin".into(), branch: "main".into(),
+        path: "a.txt".into(), conflict: None,
+    }
+}
+
+fn startup_script(root: &Path, scan: &str, sync: Entry) -> Vec<Entry> {
+    let mut entries = inspect_ok(root);
+    entries.extend(preflight_ok());
+    entries.extend(clean_middle());
+    entries.extend([any_ok(scan), sync]);
+    entries
 }
 
 fn inspect_ok(root: &Path) -> Vec<Entry> {
@@ -597,6 +657,57 @@ fn run_task_early_exits() {
 }
 
 #[test]
+fn task_leaves_an_externally_started_no_commit_merge_intact() {
+    let dir = temp_repo();
+    let root = dir.path();
+    std::fs::write(root.join(".git").join("MERGE_HEAD"), "another-tip\n").unwrap();
+    let mut entries = inspect_ok(root);
+    entries.extend(preflight_ok());
+    entries.extend(clean_middle());
+    let git = FakeGit::new(entries);
+    let shared = Arc::new(GitShared::new());
+    let text = run_with(&git, root, &Control::default(), &|_| {}, &shared);
+    assert!(text.contains("无法确认") && text.contains("合并"), "{text}");
+    assert_eq!(shared.state(), "失败");
+    git.assert_exhausted();
+}
+
+#[test]
+fn stopped_work_does_not_publish_an_unverified_tip_with_or_without_more_files() {
+    for scan in ["", "?? b.txt\0"] {
+        let dir = temp_repo();
+        let root = dir.path();
+        let mut entries = inspect_ok(root);
+        entries.extend(preflight_ok());
+        entries.extend(clean_middle());
+        entries.extend([any_ok(scan), any_ok("0\t1\n"), any_ok("a1\n")]);
+        let git = FakeGit::new(entries);
+        let shared = Arc::new(GitShared::new());
+        let text = run_with(&git, root, &Control::default(), &|_| {}, &shared);
+        assert!(text.contains("未能确认") && text.contains("不会自动推送"), "{text}");
+        assert_eq!(shared.state(), "失败");
+        git.assert_exhausted();
+    }
+}
+
+#[test]
+fn stop_during_clean_scan_does_not_query_divergence_or_report_success() {
+    let dir = temp_repo();
+    let root = dir.path();
+    let mut entries = inspect_ok(root);
+    entries.extend(preflight_ok());
+    entries.extend(clean_middle());
+    entries.push(any_ok(""));
+    let git = FakeGit::new(entries);
+    let control = git.stop_on_argument("status");
+    let shared = Arc::new(GitShared::new());
+    let text = run_with(&git, root, &control, &|_| {}, &shared);
+    assert!(text.contains("任务已停止"), "{text}");
+    assert_eq!(shared.state(), "已停止");
+    git.assert_exhausted();
+}
+
+#[test]
 fn run_task_resumes_resolved_merge_then_reports_clean() {
     let dir = temp_repo();
     let root = dir.path();
@@ -609,19 +720,25 @@ fn run_task_resumes_resolved_merge_then_reports_clean() {
     let mut entries = inspect_ok(root);
     entries.extend(preflight_ok());
     entries.extend(clean_middle());
-    // resume: complete_merge_commit + push。
     entries.extend([
-        any_ok("p1\np2\n"),
-        any_ok(""),
-        any_ok(""),
-        any_ok(""),
-        any_ok(""),
+        any_ok("p1\np2\n"), any_ok(""),
+        any_ok("p1\np2\n"), any_ok(""), any_ok(""), any_ok(""),
+        ok(&["rev-parse", "HEAD"], "merged\n"), ok(crate::git_tools::push::PUSH_ARGS, ""),
+        any_ok(""), any_ok("0\t0\n"),
     ]);
-    // 扫描无变更 → 同步核实。
-    entries.extend([any_ok(""), any_ok("0\t0\n")]);
     let git = FakeGit::new(entries);
+    std::fs::write(git.recovery_file(root).unwrap().with_file_name("MERGE_HEAD"), "p2\n").unwrap();
+    let mut record = pending("p1");
+    record.conflict = Some(crate::git_tools::recovery::Conflict {
+        incoming: "p2".into(),
+        generation: merge_generation(&git, root).unwrap(),
+        paths: vec!["conflict.txt".into()],
+        staged: String::new(),
+    });
+    record.save(&git, root).unwrap();
     let text = run_with(&git, root, &control, &log, &shared);
-    assert!(text.contains("HEAD 与本地已知 upstream 记录一致"), "{text}");
+    assert!(text.contains("全部完成：1 / 1"), "{text}");
+    assert!(joined(&logs).contains("合并提交已 push 成功"), "{text}");
     git.assert_exhausted();
 }
 
@@ -637,12 +754,13 @@ fn run_task_processes_files_and_stops_honestly() {
     let mut entries = inspect_ok(root);
     entries.extend(preflight_ok());
     entries.extend(clean_middle());
-    entries.push(any_ok("?? a.txt\0"));
+    entries.extend([any_ok("?? a.txt\0"), any_ok("0\t0\n")]);
     entries.extend([
         any_ok(""),
         any_ok(""),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     let git = FakeGit::new(entries);
@@ -655,7 +773,7 @@ fn run_task_processes_files_and_stops_honestly() {
     let mut entries = inspect_ok(root);
     entries.extend(preflight_ok());
     entries.extend(clean_middle());
-    entries.push(any_ok("?? a.txt\0"));
+    entries.extend([any_ok("?? a.txt\0"), any_ok("0\t0\n")]);
     entries.push(any_ok("MM a.txt\0"));
     let git = FakeGit::new(entries);
     let text = run_with(&git, root, &control, &log, &shared);
@@ -670,13 +788,14 @@ fn run_task_processes_files_and_stops_honestly() {
     let mut entries = inspect_ok(root);
     entries.extend(preflight_ok());
     entries.extend(clean_middle());
-    entries.push(any_ok("?? a.txt\0"));
+    entries.extend([any_ok("?? a.txt\0"), any_ok("0\t0\n")]);
     entries.extend([
         any_ok(""),
         any_ok(""),
         any_ok(""),
         any_ok("A\0a.txt\0"),
-        any_fail(1, "", "fetch first"),
+        checked_message("a.txt"),
+        rejected_push(),
         any_ok(""),
         any_ok(""),
         any_fail(1, "", "c"),
@@ -701,6 +820,7 @@ fn run_task_does_not_publish_commit_with_an_extra_staged_path() {
     entries.extend(clean_middle());
     entries.extend([
         any_ok("A  a.txt\0M  staged.txt\0"),
+        any_ok("0\t0\n"),
         any_ok("A  a.txt\0"),
         ok(&["add", "--", "a.txt"], ""),
         ok(
@@ -744,12 +864,13 @@ fn run_task_reports_running_state_while_processing_files() {
     let mut entries = inspect_ok(root);
     entries.extend(preflight_ok());
     entries.extend(clean_middle());
-    entries.push(any_ok("?? a.txt\0"));
+    entries.extend([any_ok("?? a.txt\0"), any_ok("0\t0\n")]);
     entries.extend([
         any_ok(""),
         any_ok(""),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     let git = FakeGit::new(entries);
@@ -775,7 +896,7 @@ fn run_task_cancelled_during_first_file_reports_partial_progress() {
     let mut entries = inspect_ok(root);
     entries.extend(preflight_ok());
     entries.extend(clean_middle());
-    entries.push(any_ok("?? a.txt\0"));
+    entries.extend([any_ok("?? a.txt\0"), any_ok("0\t0\n")]);
     entries.push(any_ok(""));
     let git = FakeGit::new(entries);
     let text = run_with(&git, root, &control, &log, &shared);
@@ -861,7 +982,7 @@ fn resume_resolved_merge_all_outcomes() {
         any_ok(""),
         any_ok(""),
         any_ok(""),
-        any_fail(1, "", "fetch first"),
+        rejected_push(),
         any_ok(""),
         any_ok(""),
         any_fail(1, "", "c"),
@@ -876,7 +997,7 @@ fn resume_resolved_merge_all_outcomes() {
         any_ok(""),
         any_ok(""),
         any_ok(""),
-        any_fail(1, "", "fetch first"),
+        rejected_push(),
         any_ok(""),
         any_fail(1, "", "diff boom"),
     ]);
@@ -910,7 +1031,7 @@ fn resume_push_cancelled_after_local_merge_commit() {
         any_ok("merged\n"),
     ]);
     let text = resume_resolved_merge(&git, root, &info, &ctx).unwrap();
-    assert!(text.contains("合并提交已在本地完成，尚未推送"), "{text}");
+    assert!(text.contains("合并提交已在本地完成，尚未启动推送"), "{text}");
     assert_eq!(shared.state(), "已停止");
 }
 
@@ -1057,6 +1178,7 @@ fn stopping_during_rejected_push_does_not_count_the_file_or_stage_the_next() {
     entries.extend(clean_middle());
     entries.extend([
         any_ok("?? a.txt\0?? b.txt\0"),
+        any_ok("0\t0\n"),
         any_ok("?? a.txt\0"),
         ok(&["add", "--", "a.txt"], ""),
         ok(
@@ -1064,6 +1186,7 @@ fn stopping_during_rejected_push_does_not_count_the_file_or_stage_the_next() {
             "[main abc123] update: a.txt\n",
         ),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok("!\trefs/heads/main:refs/heads/main\t[remote rejected] (hook declined)\n"),
     ]);
     let git = FakeGit::new(entries);
@@ -1096,12 +1219,13 @@ fn run_task_stops_between_files_after_first_success() {
     let mut entries = inspect_ok(root);
     entries.extend(preflight_ok());
     entries.extend(clean_middle());
-    entries.push(any_ok("?? a.txt\0?? b.txt\0"));
+    entries.extend([any_ok("?? a.txt\0?? b.txt\0"), any_ok("0\t0\n")]);
     entries.extend([
         any_ok(""),
         any_ok(""),
         any_ok(""),
         any_ok("A\0a.txt\0"),
+        checked_message("a.txt"),
         any_ok(""),
     ]);
     let git = FakeGit::new(entries);

@@ -24,7 +24,7 @@ mod planning;
 
 pub use planning::recompute_plan;
 
-use actions::{execute_planned_moves, execute_run, execute_sequential, parallel_run_kind};
+use actions::{execute_planned_moves, execute_run, is_selected_delete, record_unselected};
 use cleanup::final_empty_cleanup;
 use hash::hash_candidates;
 use planning::lock_dir_for;
@@ -96,6 +96,7 @@ fn prepare_at_with(
             )?;
             *stage = "hash";
             hash_candidates(&mut job)?;
+            job.context.control.end_organizer_hash();
             job.context
                 .status("生成去重、冲突、归类和清理计划（尚未执行这些操作）");
             *stage = "plan";
@@ -105,9 +106,9 @@ fn prepare_at_with(
                 "计划失败后的事务回滚失败",
                 |job| planner::build_after_cleanup(job, &mut candidate_identities),
             )?;
-            job.context.control.checkpoint()?;
             *stage = "finalize_database";
             job.db.set("summary", &job.summary)?;
+            job.context.control.finish_analysis()?;
             job.db.set("status", &"ready")?;
             job.log(
                 "计划",
@@ -316,9 +317,7 @@ fn execute_plan(job: &mut Job, protected: Option<&Path>, stage: &mut &'static st
         //   「执行中」恢复（C-10 无断点恢复），不存在重复删除的可能。
         job.db.conn.execute_batch("BEGIN IMMEDIATE")?;
         let batch = (|| -> Result<()> {
-            // 分段执行：文件删除彼此独立、空目录删除按深度分层（计划按深度降序生成，
-            // 同层目录不互为父子，更深层已在此前的段/页删除）——这两类连续动作在
-            // IO 池上并行；移动/硬链接/未勾选保持逐项串行，语义与旧实现一致。
+            // 文件删除在 IO 池并行；空目录交给唯一的实空收尾链路处理和结算。
             let mut index = 0;
             while index < actions.len() {
                 // 移动动作不能只按计划行号执行：当一个目标正是另一个移动的
@@ -333,24 +332,25 @@ fn execute_plan(job: &mut Job, protected: Option<&Path>, stage: &mut &'static st
                     index += 1;
                     continue;
                 }
-                if actions[index].state != "pending" {
+                if actions[index].kind == ActionKind::EmptyDirectory
+                    || actions[index].state != "pending"
+                {
                     index += 1;
                     continue;
                 }
-                let Some(kind) = parallel_run_kind(&actions[index]) else {
-                    execute_sequential(job, &actions[index], &mut deleted_identities)?;
+                if !is_selected_delete(&actions[index]) {
+                    record_unselected(job, &actions[index])?;
                     index += 1;
                     continue;
-                };
+                }
                 let mut end = index + 1;
-                while end < actions.len() && parallel_run_kind(&actions[end]) == Some(kind) {
+                while end < actions.len() && is_selected_delete(&actions[end]) {
                     end += 1;
                 }
                 execute_run(
                     job,
                     &pool,
                     &actions[index..end],
-                    kind,
                     &mut deleted_identities,
                 )?;
                 index = end;

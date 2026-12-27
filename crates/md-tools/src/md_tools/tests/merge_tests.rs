@@ -263,6 +263,65 @@ fn merge_closes_fence_with_trailing_tabs() {
     }
 }
 
+#[test]
+fn merge_protects_container_fences_and_tab_indented_code_without_hiding_headings() {
+    let original = b"- ```text\n  # code\n  ```\n\n1. item\n\n   ~~~~lang\n   # ordered code\n\n# after list\n\n> ~~~\n> # quoted code\n\n# after quote\n\n\tindented code\n---\n\n```literal```\n# actual heading\n";
+    let expected = b"- ```text\n  # code\n  ```\n\n1. item\n\n   ~~~~lang\n   # ordered code\n\n## after list\n\n> ~~~\n> # quoted code\n\n## after quote\n\n\tindented code\n---\n\n```literal```\n## actual heading\n";
+    assert_eq!(shift_all(original), expected.as_slice());
+}
+
+#[test]
+fn merge_ends_an_open_fence_before_the_next_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let code = b"````text\r\n# not a heading";
+    fs::write(root.join("a.md"), code).unwrap();
+    fs::write(root.join("b.md"), "# Heading\n").unwrap();
+    set_created(&root.join("a.md"), 100);
+    set_created(&root.join("b.md"), 200);
+    let output = root.join("merged.md");
+    merge_to(root, false, &output);
+    assert_eq!(
+        fs::read_to_string(output).unwrap(),
+        "# a.md\n\n````text\r\n# not a heading\n````\n\n# b.md\n\n## Heading\n"
+    );
+    assert_eq!(fs::read(root.join("a.md")).unwrap(), code);
+}
+
+#[test]
+fn merge_keeps_filename_and_setext_trailing_hashes_as_literal_title_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "[草稿](备忘).md";
+    fs::write(root.join(name), "章节 ###\n===\n\n普通#\n---\n").unwrap();
+    let output = root.join("merged.md");
+    merge_to(root, false, &output);
+    assert_eq!(
+        fs::read_to_string(output).unwrap(),
+        "# \\[草稿\\](备忘).md\n\n## 章节 ##\\#\n\n### 普通#\n"
+    );
+}
+
+#[test]
+fn merge_rejects_utf16_and_non_utf8_without_replacing_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = root.join("bad.md");
+    let output = root.join("merged.md");
+    for contents in [&b"\xff\xfe#\0 \0a\0\n\0"[..], &b"# fine\nbad: \xff"[..]] {
+        fs::write(&input, contents).unwrap();
+        fs::write(&output, "旧结果").unwrap();
+        let entries = scan_markdown(root, false, Some(&output), &Control::default()).unwrap();
+        let error = merge_markdown_with_events(&entries, &output, true, &Control::default(), &|_| Ok(()))
+            .expect_err("非 UTF-8 文本不能生成混合编码结果");
+        let message = format!("{error:#}");
+        assert!(message.contains("UTF-8") && message.contains("bad.md"), "{message}");
+        assert_eq!(fs::read(&input).unwrap(), contents);
+        assert_eq!(fs::read_to_string(&output).unwrap(), "旧结果");
+        assert!(no_temp_files(root).is_empty());
+    }
+}
+
 // 覆盖 M-02/M-04/M-08/M-10（原文件不修改；无换行结尾的文件之间不粘连）
 #[test]
 fn merge_keeps_sources_untouched_and_separates_files() {

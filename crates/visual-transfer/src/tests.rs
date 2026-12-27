@@ -162,6 +162,41 @@ fn validates_packet_identity_and_entire_file_before_publishing() {
 }
 
 #[test]
+fn preserves_a_long_utf8_name_and_reassembles_its_multiple_frames() {
+    // 255 个 UTF-16 单元，每个单元均占 3 个 UTF-8 字节。
+    let name = "界".repeat(255);
+    let length = PAYLOAD_BYTES + 17;
+    let sender = Sender::new(name.as_bytes(), fixture(length)).unwrap();
+    let mut rx = Receiver::new();
+    let now = Instant::now();
+    assert_eq!(sender.frame_count(), 2);
+    assert_eq!(
+        rx.ingest(gray(&sender.frame(1).unwrap()), now).unwrap(),
+        Update::Received
+    );
+    assert_eq!(rx.progress(now).unwrap().name, name);
+    assert_eq!(
+        rx.ingest(gray(&sender.frame(0).unwrap()), now).unwrap(),
+        Update::Complete
+    );
+    assert_eq!(rx.progress(now).unwrap().received, length);
+    let stop = Cancellation::new();
+    let verified = rx.verify(&stop).unwrap();
+    if cfg!(windows) {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = verified.save(directory.path(), &stop).unwrap();
+        assert_eq!(saved.file_name(), Some(OsStr::new(&name)));
+        assert_eq!(fs::read(saved).unwrap(), fixture(length));
+    }
+
+    let too_long = name + "界";
+    assert!(matches!(
+        Sender::new(too_long.as_bytes(), Vec::new()),
+        Err(Error::UnsafeName)
+    ));
+}
+
+#[test]
 fn rejects_unsafe_basename_without_locking_receiver() {
     let now = Instant::now();
     for name in ["../path.bin", "folder\\path.bin", "C:stream", "CoM¹.txt", "NUL .zip", "x. ", ".", "bad\0name"] {
@@ -253,10 +288,58 @@ fn collision_suffix_preserves_unicode_boundaries_and_extension() {
     let stop = Cancellation::new();
     let published = rx.verify(&stop).unwrap().save(directory.path(), &stop).unwrap();
 
-    let expected = format!("{} (1).txt", "界".repeat(82));
+    let expected = if cfg!(windows) {
+        format!("{}xx (1).txt", "界".repeat(83))
+    } else {
+        format!("{} (1).txt", "界".repeat(82))
+    };
     assert_eq!(published.file_name(), Some(OsStr::new(&expected)));
     assert_eq!(fs::read(published).unwrap(), data);
     assert_eq!(fs::read(original).unwrap(), b"old data");
+}
+
+#[test]
+fn collision_at_the_component_limit_never_splits_a_unicode_scalar() {
+    let prefix = "x".repeat(246);
+    let original_name = format!("{prefix}𠮷.txt");
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join(&original_name);
+    fs::write(&original, b"existing").unwrap();
+    let sender = Sender::new(original_name.as_bytes(), b"replacement".to_vec()).unwrap();
+    let mut receiver = Receiver::new();
+    assert_eq!(
+        receiver.ingest(gray(&sender.frame(0).unwrap()), Instant::now()).unwrap(),
+        Update::Complete
+    );
+    let stop = Cancellation::new();
+    let path = receiver.verify(&stop).unwrap().save(directory.path(), &stop).unwrap();
+    let expected = format!("{prefix} (1).txt");
+    assert_eq!(path.file_name(), Some(OsStr::new(&expected)));
+    assert_eq!(fs::read(path).unwrap(), b"replacement");
+    assert_eq!(fs::read(original).unwrap(), b"existing");
+}
+
+#[test]
+fn cleanup_reports_a_residue_instead_of_claiming_a_clean_stop() {
+    use super::save::finish_save;
+    use std::io;
+
+    let directory = tempfile::tempdir().unwrap();
+    let residue = directory.path().join("12345678.TMP");
+    fs::write(&residue, b"partial").unwrap();
+    let result: Result<(), Error> = finish_save(Err(Error::Cancelled), &residue, || {
+        Err(io::ErrorKind::PermissionDenied.into())
+    });
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("已停止"));
+    assert!(error.to_string().contains("可能残留"));
+    let Error::Cleanup { path, error, cause } = error else {
+        panic!("清理失败不能当作普通取消");
+    };
+    assert_eq!(path, residue);
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(matches!(cause.as_deref(), Some(Error::Cancelled)));
+    assert_eq!(fs::read(residue).unwrap(), b"partial");
 }
 
 #[test]

@@ -849,15 +849,15 @@ fn abandoned_cli_retries_after_backpressure_without_preempting_snapshot_or_origi
     let (outgoing, queue) = mpsc::sync_channel(1);
     engine.outgoing = outgoing;
     let cli = engine.submit_cli(json!({"id":"cli","command":"ocr_snapshot"})).unwrap();
-    assert!(!engine.cancel_abandoned_cli("cli"), "原任务占满队列时须保留取消意图");
+    assert!(!engine.cancel_abandoned("cli", "cli"), "原任务占满队列时须保留取消意图");
     assert_eq!(queue.try_recv().unwrap().0["id"], "cli");
-    assert!(engine.cancel_abandoned_cli("cli"));
+    assert!(engine.cancel_abandoned("cli", "cli"));
     let cancellation = queue.try_recv().unwrap().0;
     assert_eq!(cancellation["target_id"], "cli");
     worker.respond(json!({"id":cancellation["id"],"ok":true,"accepted":true}));
 
     let screenshot = engine.submit(json!({"id":"snap","command":"ocr_snapshot"})).unwrap();
-    assert!(engine.cancel_abandoned_cli("snap"), "关闭 CLI 连接不能取消截图");
+    assert!(engine.cancel_abandoned("snap", "cli"), "关闭 CLI 连接不能取消截图");
     assert_eq!(queue.try_recv().unwrap().0["id"], "snap");
     assert!(queue.try_recv().is_err(), "没有针对截图的额外取消");
     worker.respond(json!({"id":"snap","ok":true,"text":"截图结果"}));
@@ -866,7 +866,7 @@ fn abandoned_cli_retries_after_backpressure_without_preempting_snapshot_or_origi
 
     fail_pending(&engine.pending, &engine.broken);
     assert_eq!(receive(&cli)["error_kind"], "process_exited");
-    assert!(engine.cancel_abandoned_cli("cli"));
+    assert!(engine.cancel_abandoned("cli", "cli"));
     assert!(queue.try_recv().is_err(), "通信断裂后不再向原引擎发取消");
 }
 

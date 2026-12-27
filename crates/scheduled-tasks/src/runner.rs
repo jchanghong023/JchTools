@@ -181,13 +181,14 @@ impl History {
     }
 }
 
-struct Completion {
+pub(crate) struct Completion {
     task_id: i64,
     run_id: i64,
     started: i64,
     ended: i64,
     outcome: &'static str,
     code: Option<i32>,
+    launch_failure: Option<String>,
 }
 
 impl Completion {
@@ -199,14 +200,42 @@ impl Completion {
             ended: storage::now(),
             outcome,
             code: None,
+            launch_failure: None,
         }
     }
 
-    fn save(&self) {
-        self.save_with_delay(thread::sleep);
+    fn launch_failed(start: &Start, step: &str, error: Option<&std::io::Error>) -> Self {
+        let mut result = Self::unstarted(start, "失败");
+        let mut detail = format!("无法{step}");
+        if let Some(error) = error {
+            use std::fmt::Write as _;
+            if let Some(code) = error.raw_os_error() {
+                let _ = write!(detail, "（系统错误码 {code}）");
+            } else {
+                let _ = write!(detail, "（{}）", error.kind());
+            }
+        }
+        result.launch_failure = Some(detail);
+        result
     }
 
-    fn save_with_delay(&self, mut delay: impl FnMut(Duration)) {
+    fn save(&self) -> bool {
+        self.save_with_delay(thread::sleep)
+    }
+
+    pub(crate) fn persist(&self) -> Result<(), String> {
+        storage::finish_with(
+            &mut storage::open_poll()?,
+            self.task_id,
+            self.run_id,
+            self.started..self.ended,
+            self.outcome,
+            self.code,
+            self.launch_failure.as_deref(),
+        )
+    }
+
+    fn save_with_delay(&self, mut delay: impl FnMut(Duration)) -> bool {
         let category = match self.outcome {
             "成功" => "success",
             "超时" => "timeout",
@@ -223,17 +252,8 @@ impl Completion {
         );
         // 执行已回收，单独完成持久化，避免等待数据库时阻塞其他执行。
         for _ in 0..20 {
-            if storage::finish(
-                self.task_id,
-                self.run_id,
-                self.started,
-                self.ended,
-                self.outcome,
-                self.code,
-            )
-            .is_ok()
-            {
-                return;
+            if self.persist().is_ok() {
+                return true;
             }
             delay(Duration::from_millis(100));
         }
@@ -243,30 +263,31 @@ impl Completion {
             run_id = self.run_id,
             category = "database",
             elapsed_ms = self.ended.saturating_sub(self.started),
-            "定时任务执行结果保存失败"
+            "定时任务执行结果暂未保存，将在后台继续重试"
         );
+        false
     }
 }
 
-pub(crate) fn execute(start: Start, shutdown: &AtomicBool) {
-    execute_with::<NativeProcess>(start, shutdown);
+pub(crate) fn execute(start: Start, shutdown: &AtomicBool) -> Option<Completion> {
+    execute_with::<NativeProcess>(start, shutdown)
 }
 
-fn execute_with<P: Process>(start: Start, shutdown: &AtomicBool) {
-    if shutdown.load(Ordering::Relaxed) {
-        return Completion::unstarted(&start, "已停止").save();
-    }
-    let mut execution = match Execution::<P>::scheduled(start) {
-        Ok(execution) => execution,
-        Err(completed) => return completed.save(),
-    };
-    loop {
-        if let Some(outcome) = execution.poll(shutdown.load(Ordering::Relaxed)) {
-            execution.finish(outcome).save();
-            return;
+fn execute_with<P: Process>(start: Start, shutdown: &AtomicBool) -> Option<Completion> {
+    let completion = if shutdown.load(Ordering::Relaxed) {
+        Completion::unstarted(&start, "已停止")
+    } else {
+        match Execution::<P>::scheduled(start) {
+            Ok(mut execution) => loop {
+                if let Some(outcome) = execution.poll(shutdown.load(Ordering::Relaxed)) {
+                    break execution.finish(outcome);
+                }
+                thread::sleep(Duration::from_millis(50));
+            },
+            Err(completed) => completed,
         }
-        thread::sleep(Duration::from_millis(50));
-    }
+    };
+    (!completion.save()).then_some(completion)
 }
 
 trait Process: Sized {
@@ -451,7 +472,6 @@ impl<P: Process> Execution<P> {
     fn scheduled(start: Start) -> Result<Self, Completion> {
         let task = &start.task;
         let run_id = start.run_id;
-        let unstarted = || Completion::unstarted(&start, "失败");
         let began = Instant::now();
         let request_id = jchtools_foundation::logging::new_operation_id();
         tracing::info!(event = "scheduled_run_attempt_started", task_id = task.id, run_id, %request_id, attempt = 1, shell = %task.shell, working_directory = %task.working_directory, environment_override_count = task.environment.len(), timeout_seconds = ?task.timeout_seconds, "定时任务执行开始");
@@ -467,13 +487,19 @@ impl<P: Process> Execution<P> {
             );
         };
         let mut command = command(task);
+        if let Some(directory) = &start.inherited_directory {
+            command.current_dir(directory);
+        } else if task.working_directory.is_empty() {
+            fail("working_directory");
+            return Err(Completion::launch_failed(&start, "确定后台工作目录", None));
+        }
         jchtools_foundation::logging::child_environment(&command, &request_id);
         tracing::debug!(event = "scheduled_run_process_started", task_id = task.id, %request_id, run_id, attempt = 1, executable = %command.get_program().to_string_lossy(), working_directory = %task.working_directory, "开始创建定时任务进程");
         let mut child = P::spawn(&mut command).map_err(|error| {
             let cause = error.as_ref();
             tracing::error!(event = "scheduled_run_process_spawn_failed", task_id = task.id, %request_id, run_id, attempt = 1, error_kind = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "创建定时任务进程失败");
             fail("spawn");
-            unstarted()
+            Completion::launch_failed(&start, "创建进程，请检查工作目录和命令解释器", cause)
         })?;
         tracing::debug!(
             event = "scheduled_run_process_spawned",
@@ -491,12 +517,12 @@ impl<P: Process> Execution<P> {
                 let cause = error.as_ref();
                 tracing::error!(event = "scheduled_run_job_attach_failed", task_id = task.id, %request_id, run_id, attempt = 1, peer_pid, error_type = ?cause.map(std::io::Error::kind), error_code = cause.and_then(std::io::Error::raw_os_error), "无法限制定时任务进程组");
                 fail("job");
-                unstarted()
+                Completion::launch_failed(&start, "初始化任务进程组", cause)
             })?;
         let (Some(stdout), Some(stderr)) = child.take_output() else {
             fail("output_pipe");
             let _ = stop_process(&mut child, &mut None);
-            return Err(unstarted());
+            return Err(Completion::launch_failed(&start, "获取任务输出管道", None));
         };
         let tail = Arc::new(Mutex::new(Tail::default()));
         let failed = Arc::new(AtomicBool::new(false));
@@ -613,6 +639,7 @@ impl<P: Process> Execution<P> {
                 result
             },
             code: self.exit.and_then(|value| value.code()),
+            launch_failure: None,
         }
     }
 }
@@ -668,6 +695,16 @@ fn refresh_with<P: Process>(
     limit: Duration,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
+    refresh_with_clock::<P>(directory, limit, cancel, |began| began.elapsed())
+}
+
+#[cfg(windows)]
+fn refresh_with_clock<P: Process>(
+    directory: &std::path::Path,
+    limit: Duration,
+    cancel: &dyn Fn() -> bool,
+    elapsed: impl Fn(Instant) -> Duration,
+) -> Result<(), String> {
     let path = jchtools_foundation::logging::environment_var("PATH").unwrap_or_default();
     let mut command = refresh_command(directory, &path)?;
     if cancel() {
@@ -682,12 +719,19 @@ fn refresh_with<P: Process>(
         .attach()
         .map_err(|error| refresh_error("挂接进程组或恢复刷新进程", error.as_ref()))?;
     let mut exit = None;
+    let timeout = || format!("CodeAgent 刷新超时：命令在 {} 秒内未结束", limit.as_secs());
     let failure = loop {
         if cancel() {
             break "CodeAgent 刷新已取消".into();
         }
+        if elapsed(began) >= limit {
+            break timeout();
+        }
         match process_active(&mut child, &mut exit) {
             Ok(false) => {
+                if elapsed(began) >= limit {
+                    break timeout();
+                }
                 return match exit.and_then(|status| status.code()) {
                     Some(0) => Ok(()),
                     Some(9009) => Err("命令解释器找不到命令（退出码 9009），请检查 CodeAgent 安装和 PATH".into()),
@@ -699,9 +743,6 @@ fn refresh_with<P: Process>(
             }
             Err(failure) => break failure.refresh_message(),
             Ok(true) => {}
-        }
-        if began.elapsed() >= limit {
-            break format!("CodeAgent 刷新超时：命令在 {} 秒内未结束", limit.as_secs());
         }
         thread::sleep(Duration::from_millis(50));
     };

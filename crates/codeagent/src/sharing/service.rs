@@ -1,7 +1,7 @@
 //! 固定中心只在本机持有目标地址时启动。网络故障不能中止凭据维护。
 use super::{
-    day, http, node, scheduler, settings, wire, Catalog, Config, Endpoint, Event, Fault, Job,
-    Ledger, Monitor, Runtime, Uuid,
+    day, http, node, scheduler, settings, wire, wire::NodeStatus, Catalog, Config, Endpoint, Event,
+    Fault, Job, Ledger, Monitor, Runtime, Uuid,
 };
 use crate::service_exit::{Intake, Task};
 use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey as Key};
@@ -100,7 +100,7 @@ impl Runtime {
         }
     }
 
-    pub(super) fn receive_catalog(&self, catalog: Arc<Catalog>) -> Result<(), String> {
+    pub(super) fn receive_catalog(&self, catalog: Arc<Catalog>) -> Result<settings::Cache, String> {
         let config = self
             .config
             .read()
@@ -108,9 +108,11 @@ impl Runtime {
         if !config.sharing || self.stopped.load(Ordering::Acquire) {
             return Err("共享已关闭".into());
         }
-        settings::cache(&settings::open(&self.root)?, &catalog, true)?;
-        self.node.catalog(catalog);
-        Ok(())
+        let outcome = settings::cache(&settings::open(&self.root)?, &catalog, true)?;
+        if outcome == settings::Cache::Current {
+            self.node.catalog(catalog);
+        }
+        Ok(outcome)
     }
 }
 struct Role {
@@ -191,7 +193,7 @@ trait Network {
     fn nonblocking(&self, listener: &Self::Listener) -> io::Result<()>;
     fn listen(listener: Self::Listener, runtime: &Arc<Runtime>, stop: &Arc<AtomicBool>);
 
-    fn join(&self, runtime: Arc<Runtime>, status: Arc<Mutex<String>>) -> Result<Role, String>;
+    fn join(&self, runtime: Arc<Runtime>, status: Arc<Mutex<NodeStatus>>) -> Result<Role, String>;
 }
 
 struct SystemNetwork;
@@ -211,7 +213,7 @@ impl Network for SystemNetwork {
         http::listen(listener, runtime, stop);
     }
 
-    fn join(&self, runtime: Arc<Runtime>, status: Arc<Mutex<String>>) -> Result<Role, String> {
+    fn join(&self, runtime: Arc<Runtime>, status: Arc<Mutex<NodeStatus>>) -> Result<Role, String> {
         Role::launch(move |stop| wire::join(runtime, stop, status, settings::target()))
     }
 }
@@ -223,7 +225,7 @@ struct Roles<N: Network> {
     remote: Option<Role>,
     local: Option<(Uuid, Uuid)>,
     local_retry: Option<Instant>,
-    node_status: Arc<Mutex<String>>,
+    node_status: Arc<Mutex<NodeStatus>>,
     center_status: String,
     draining: Vec<JoinHandle<()>>,
 }
@@ -285,7 +287,7 @@ impl<N: Network> Roles<N> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sharing;
         let status = if !sharing {
-            "未共享"
+            NodeStatus::Disabled
         } else if let Some(center) = &self.center {
             let generation = Uuid::new_v4();
             let advert = self.rt.node.report(generation).advert;
@@ -305,24 +307,24 @@ impl<N: Network> Roles<N> {
                 self.local = Some((id, generation));
                 self.rt.node.catalog(self.rt.catalog());
                 self.rt.publish_local(generation);
-                "已接入本机中心"
+                NodeStatus::Local { cooldown: 0 }
             } else {
                 self.local_retry = Some(Instant::now() + wire::occupied_delay());
-                wire::IP_OCCUPIED
+                NodeStatus::Occupied
             }
         } else {
             let rt = self.rt.clone();
-            let status = Arc::new(Mutex::new("正在连接中心".into()));
+            let status = Arc::new(Mutex::new(NodeStatus::Connecting));
             self.node_status = status.clone();
             match self.network.join(rt, status) {
                 Ok(role) => {
                     self.remote = Some(role);
                     return;
                 }
-                Err(_) => "共享连接线程启动失败",
+                Err(_) => NodeStatus::Failed("共享连接线程启动失败"),
             }
         };
-        self.node_status = Arc::new(Mutex::new(status.into()));
+        self.node_status = Arc::new(Mutex::new(status));
     }
     fn recheck(
         &mut self,
@@ -416,7 +418,9 @@ impl<N: Network> Roles<N> {
         }
         if self.remote.as_ref().is_some_and(Role::ended) {
             self.detach();
-            self.node_status = Arc::new(Mutex::new("共享连接已停止，请重新开启共享".into()));
+            self.node_status = Arc::new(Mutex::new(NodeStatus::Failed(
+                "共享连接已停止，请重新开启共享",
+            )));
         }
         if self.local_retry.is_some_and(|due| Instant::now() >= due) {
             self.local_retry = None;
@@ -438,18 +442,25 @@ impl<N: Network> Roles<N> {
         };
         publish(Key::CodeAgentCenter, center, center_reason);
 
-        let (node, node_reason) = if snapshot.active > 0 || snapshot.refreshing {
-            (Status::Working, None)
-        } else if !self.rt.config().sharing {
-            (Status::Disabled, Some("未开启共享节点"))
-        } else if self.local.is_some() || snapshot.node_status == "已连接中心" {
-            (Status::Ready, None)
-        } else if self.remote.is_some() || self.local_retry.is_some() {
-            (Status::Starting, Some("等待共享中心连接"))
-        } else {
-            (Status::Failed, Some("共享节点未能接入中心"))
-        };
+        let status = self.node_status();
+        let text = status.text();
+        let (mut node, node_reason) = status.runtime(&text);
+        if node == Status::Ready && (snapshot.active > 0 || snapshot.refreshing) {
+            node = Status::Working;
+        }
         publish(Key::CodeAgentSharing, node, node_reason);
+    }
+
+    fn node_status(&self) -> NodeStatus {
+        if let Some((id, _)) = self.local {
+            return NodeStatus::Local {
+                cooldown: self.rt.pool.cooldown(id),
+            };
+        }
+        self.node_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn report(&self) -> Monitor {
@@ -459,22 +470,15 @@ impl<N: Network> Roles<N> {
             (String::new(), Vec::new())
         };
         let (today, incomplete) = self.rt.ledger.today(day()).unwrap_or((0, true));
-        let cooldown = self.local.map_or(0, |(id, _)| self.rt.pool.cooldown(id));
-        let node_status = if cooldown > 0 {
-            format!("冷却剩余 {cooldown} 秒")
-        } else {
-            self.node_status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        };
+        let status = self.node_status();
         Monitor {
             center: self.center.is_some(),
             center_status: self.center_status.clone(),
-            node_status,
+            node_status: status.text().into_owned(),
             model_states: self.rt.node.states(),
             catalog_changed: false,
             catalog_ws_revision: 0,
+            catalog_ws_online: status.catalog_online(),
             active: self.rt.node.active(),
             refreshing: self.rt.node.refreshing(),
             today,
@@ -655,7 +659,7 @@ fn run(
             roles.publish_runtime(&snapshot);
             snapshot.catalog_changed = settings::changed(&c);
             snapshot.catalog_ws_revision = settings::ws_revision(&c);
-            if settings::publish(&c, &snapshot).is_err() {
+            if settings::publish(&c, snapshot).is_err() {
                 tracing::warn!(event = "sharing_status_failed", "无法发布共享状态");
             }
             report = Instant::now() + Duration::from_secs(1);

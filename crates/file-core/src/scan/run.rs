@@ -63,7 +63,7 @@ pub fn scan(job: &mut Job, enqueue: bool, state: &Path, protected: Option<&Path>
                 )?;
             }
         }
-        log_scope_hints(job, &config, protected_prefix.as_deref())?;
+        log_scope_hints(job, &config, enqueue)?;
         // 状态目录/程序目录的剪枝口径与 count_archives、收尾实空清理共用；选定根位于
         // 它们内部（含重合）时，整棵树按旧口径全部剪枝。
         let (state_prefix, exe_prefix, root_under_special) =
@@ -122,22 +122,20 @@ pub fn scan(job: &mut Job, enqueue: bool, state: &Path, protected: Option<&Path>
 
 /// S-04：任何缩小处理范围的选择都必须在日志里明确提示，避免静默漏处理；
 /// 各项提示合并为一条范围提示日志，含排除规则条目计数（规则文本在界面上可查）。
-fn log_scope_hints(job: &mut Job, config: &Config, protected_prefix: Option<&str>) -> Result<()> {
+fn log_scope_hints(job: &mut Job, config: &Config, enqueue: bool) -> Result<()> {
     let mut reduced: Vec<String> = Vec::new();
     if !config.recursive {
-        reduced.push("递归已关闭（只处理所选目录的第一层）".into());
+        reduced.push(if enqueue {
+            "递归已关闭（只清点所选目录直属的压缩包）".into()
+        } else {
+            "递归已关闭（普通文件仅处理所选目录第一层，直属 Git 项目仍可整体移动）".into()
+        });
     }
     if !config.include_hidden {
         reduced.push("未包含隐藏属性资料".into());
     }
     if !config.include_system {
         reduced.push("未包含系统属性资料".into());
-    }
-    if protected_prefix.is_some() {
-        // S-05 第二句：选择包含系统目录的更高层根时整树排除该系统目录并提示。
-        reduced.push(
-            "已排除 Windows 系统目录（系统目录及其全部内容不参与本次处理，也不会被改动）".into(),
-        );
     }
     // 规则的完整文本可能很长（默认列表就跨多行），这里只报条数，规则本身在界面上可查。
     let exclusion_rules = config
@@ -164,17 +162,31 @@ fn log_scope_hints(job: &mut Job, config: &Config, protected_prefix: Option<&str
     Ok(())
 }
 
-/// 扫描收尾的三类跳过提示：隔离目录（逐个列路径）、解压工作区与 Git 整树（H-06）。
+/// 扫描收尾报告实际命中的保护边界，不为统计被剪枝内容而进入子树。
 /// Git 提示按流程区分「跳过/识别」双文案（解压入队 vs 只读分析），日志与界面
 /// Notice 同时给出。返回去重后的 Git 根清单，供入库与 planner 使用。
 fn log_skip_outcomes(job: &mut Job, sink: &mut ScanSink, enqueue: bool) -> Result<Vec<String>> {
     let mut git_roots = std::mem::take(&mut sink.git_skips);
     ensure_git_boundary_checked(sink.git_boundary_error.as_deref())?;
+    if sink.link_skips != 0 || sink.protected_skips != 0 {
+        job.log(
+            "扫描",
+            "",
+            "",
+            "提示",
+            &format!(
+                "已跳过链接或重解析点 {} 项、Windows 系统目录 {} 项；未进入被排除的目录",
+                sink.link_skips, sink.protected_skips
+            ),
+            0,
+        )?;
+    }
     sink.quarantine_skips.sort();
     sink.quarantine_skips.dedup();
     for rel in &sink.quarantine_skips {
         let shown = if rel.is_empty() {
-            job.root.display().to_string()
+            let container = crate::task::quarantine_ancestor(&job.root).unwrap_or(&job.root);
+            crate::platform::display_path_text(&container.to_string_lossy())
         } else {
             rel.clone()
         };
@@ -235,7 +247,7 @@ fn log_skip_outcomes(job: &mut Job, sink: &mut ScanSink, enqueue: bool) -> Resul
     Ok(git_roots)
 }
 
-/// 汇总结果入库：污点表与 Git 根先写连接内临时表，再按父目录分组深度先序回放插入；
+/// 汇总结果入库：先写污点与 Git 根，再按父目录分组深度先序回放插入；
 /// 全程单事务（BEGIN IMMEDIATE），失败回滚并在回滚失败时告警，不吞原始错误。
 fn persist_scan_results(
     job: &mut Job,
@@ -247,8 +259,8 @@ fn persist_scan_results(
     job.db.conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| {
         job.db.conn.execute_batch(
-            "DROP TABLE IF EXISTS scan_taint; CREATE TEMP TABLE scan_taint(rel TEXT PRIMARY KEY);
-         DROP TABLE IF EXISTS git_roots; CREATE TEMP TABLE git_roots(rel TEXT PRIMARY KEY)",
+            "DELETE FROM scan_taint;
+             DROP TABLE IF EXISTS git_roots; CREATE TEMP TABLE git_roots(rel TEXT PRIMARY KEY)",
         )?;
         for rel in taint {
             job.db.remember_taint(rel)?;

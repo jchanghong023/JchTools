@@ -317,6 +317,20 @@ fn submit(ui: &MaintenanceWindow<'_>, request: impl FnOnce(CodeAgentCommand) -> 
 
 pub(super) fn wire_codeagent(ui: &AppWindow, state: &Rc<RefCell<State>>) {
     super::codeagent_sharing::wire_sharing(ui, state);
+    let tabs = Rc::clone(state);
+    let weak_tab = ui.as_weak();
+    ui.global::<CodeAgentSharing<'_>>().on_tab_selected(move |tab| {
+        let Some(ui) = weak_tab.upgrade() else {
+            return;
+        };
+        tabs.borrow_mut().codeagent_sharing.tab_selected(&ui);
+        if tab == 4 && ui.get_confirm_kind() == 0
+            && !tabs.borrow().close_after && !super::app_exit::foreground_stopping()
+        {
+            let _ = request_codeagent(&tabs, CodeAgentCommand::Ensure);
+        }
+        wake_event_loop();
+    });
     let weak = ui.as_weak();
     let state = Rc::clone(state);
     ui.global::<CodeAgentSharing<'_>>().on_sync_now(move || {

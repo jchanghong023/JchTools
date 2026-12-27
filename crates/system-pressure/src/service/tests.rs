@@ -313,7 +313,7 @@ fn record_occupied_csv_warns_before_ready_and_recovers_all_samples() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let path = root.join("pressure.csv");
-    std::fs::write(&path, b"old").unwrap();
+    File::create(&path).unwrap();
     let blocker = RefCell::new(Some(
         OpenOptions::new().write(true).share_mode(0).open(&path).unwrap(),
     ));
@@ -611,13 +611,16 @@ fn stop_distinguishes_request_failure_lock_failure_and_timeout() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let held = RefCell::new(Some(hold_service_lock(root)));
-    publish(root, READY, "无效进程号").unwrap();
-    std::fs::create_dir(root.join(STOP)).unwrap();
+    publish(root, READY, "42").unwrap();
     let ticking = clock();
-    let request_failure = stop_without_independent_process(root, &ticking, |_| false);
+    let unowned = stop_at(root, &ticking, |_| false, |_| None, |_, _| unreachable!(), || unreachable!());
+    assert!(unowned.unwrap_err().contains("不属于"));
+    assert!(!root.join(STOP).exists(), "未经确认的会话不能收到停止标记");
+    std::fs::create_dir(root.join(STOP)).unwrap();
+    let request_failure = stop_without_independent_process(root, &ticking, |pid| pid == 42);
     assert!(request_failure.unwrap_err().starts_with("无法发送系统压力停止请求："));
     std::fs::remove_dir(root.join(STOP)).unwrap();
-    let timeout = stop_without_independent_process(root, &ticking, |_| false);
+    let timeout = stop_without_independent_process(root, &ticking, |pid| pid == 42);
     assert_eq!(timeout.unwrap_err(), "等待系统压力后台停止超时");
     assert!(root.join(STOP).exists());
 
@@ -626,7 +629,7 @@ fn stop_distinguishes_request_failure_lock_failure_and_timeout() {
         std::fs::remove_file(root.join(SERVICE_LOCK)).unwrap();
         std::fs::create_dir(root.join(SERVICE_LOCK)).unwrap();
     });
-    let error = stop_without_independent_process(root, &lost_lock_path, |_| false).unwrap_err();
+    let error = stop_without_independent_process(root, &lost_lock_path, |pid| pid == 42).unwrap_err();
     assert!(error.contains("无法打开系统压力锁"), "{error}");
     assert!(root.join(STOP).exists());
 }

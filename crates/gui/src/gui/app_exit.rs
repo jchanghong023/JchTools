@@ -28,6 +28,7 @@ pub(super) struct WindowExit<P = SlintExit> {
     state: Rc<RefCell<State>>,
     migration_cancel: Arc<AtomicBool>,
     stopping: Cell<bool>,
+    closing: Cell<bool>,
 }
 
 pub(super) struct SlintExit {
@@ -56,6 +57,7 @@ impl<P: ExitPlatform> ExitSlot<P> {
             state,
             migration_cancel,
             stopping: Cell::default(),
+            closing: Cell::default(),
         });
         *self.0.borrow_mut() = Rc::downgrade(&window);
         window
@@ -145,6 +147,38 @@ pub(super) fn stopping() -> bool {
     WINDOW.with(ExitSlot::stopping)
 }
 
+pub(super) fn foreground_stopping() -> bool {
+    WINDOW.with(|slot| {
+        let window = slot.0.borrow().upgrade();
+        window.is_some_and(|window| window.stopping.get() || window.closing.get())
+    })
+}
+
+pub(super) fn window_labels(ui: &AppWindow) -> Option<Vec<&'static str>> {
+    WINDOW.with(|slot| {
+        slot.0
+            .borrow()
+            .upgrade()
+            .map(|window| window.window_labels(ui))
+    })
+}
+
+pub(super) fn has_window_coordinator() -> bool {
+    WINDOW.with(|slot| slot.0.borrow().upgrade().is_some())
+}
+
+pub(super) fn start_window_close(ui: &AppWindow) -> bool {
+    WINDOW.with(|slot| {
+        let window = slot.0.borrow().upgrade();
+        if let Some(window) = window {
+            window.start_window_close(ui);
+            true
+        } else {
+            false
+        }
+    })
+}
+
 /// The X button cancels only work owned by this window; the controller does not stop the
 /// host-side appointment or clipboard receivers.
 pub(super) fn cancel_foreground_callbacks() {
@@ -205,6 +239,10 @@ struct Activities {
     migration: bool,
     welink_pending: bool,
     red_clipboard_pending: bool,
+    accounts_saving: bool,
+    proxy_testing: bool,
+    proxy_writing: bool,
+    visual_transfer_active: bool,
 }
 
 impl Activities {
@@ -240,7 +278,18 @@ impl Activities {
             migration: background.migration,
             welink_pending: !ui.get_welink_operation().is_empty(),
             red_clipboard_pending: !ui.get_red_clipboard_operation().is_empty(),
+            accounts_saving: sharing.get_accounts_saving(),
+            proxy_testing: ui.get_proxy_testing(),
+            proxy_writing: ui.get_proxy_writing(),
+            visual_transfer_active: ui.get_visual_transfer_active(),
         }
+    }
+
+    fn for_window(mut self) -> Self {
+        // 未确认的只读页面查询及启动迁移不是用户要求等待的前台操作。
+        self.accounts_busy = false;
+        self.migration = false;
+        self
     }
 
     fn labels(self) -> impl Iterator<Item = &'static str> {
@@ -265,6 +314,7 @@ impl Activities {
             self.trial_active.then_some("模型试用"),
             (self.sharing_busy
                 || self.accounts_busy
+                || self.accounts_saving
                 || self.center_test_busy
                 || self.local_test_busy)
                 .then_some("模型共享配置或连接测试"),
@@ -275,6 +325,9 @@ impl Activities {
             self.migration.then_some("运行目录启动迁移"),
             self.welink_pending.then_some("WeLink 黄区转发操作"),
             self.red_clipboard_pending.then_some("红区粘贴板操作"),
+            self.proxy_testing.then_some("代理延迟测试"),
+            self.proxy_writing.then_some("保存代理设置"),
+            self.visual_transfer_active.then_some("视觉传输"),
         ]
         .into_iter()
         .flatten()
@@ -330,47 +383,77 @@ impl<P: ExitPlatform> WindowExit<P> {
             &self.stopping,
             || self.activities(&ui),
             || self.begin_stop(&ui),
-            || {
-                if !self.platform.polling() {
-                    let target = Rc::downgrade(self);
-                    self.platform.start_polling(move || {
-                        if let Some(window) = target.upgrade() {
-                            window.finish_if_idle();
-                        }
-                    });
-                }
-            },
+            || self.ensure_drain(),
         )
+    }
+
+    fn ensure_drain(self: &Rc<Self>) {
+        if !self.platform.polling() {
+            let target = Rc::downgrade(self);
+            self.platform.start_polling(move || {
+                if let Some(window) = target.upgrade() {
+                    window.finish_if_idle();
+                }
+            });
+        }
+    }
+
+    fn window_labels(&self, ui: &AppWindow) -> Vec<&'static str> {
+        self.activities(ui).for_window().labels().collect()
+    }
+
+    fn start_window_close(self: &Rc<Self>, ui: &AppWindow) {
+        self.closing.set(true);
+        self.state.borrow_mut().close_after = true;
+        ui.set_close_draining(true);
+        self.stop_window_operations(ui);
+        self.ensure_drain();
     }
 
     fn finish_if_idle(&self) {
         let Some(ui) = self.platform.view() else { return };
+        // 转换结果未确认时，普通关窗撤回，让用户能查看最后的文件和提示。
+        if self.closing.get() && !self.stopping.get() && !self.state.borrow().close_after {
+            self.closing.set(false);
+            ui.set_close_draining(false);
+            self.platform.stop_polling();
+            return;
+        }
+        let activities = self.activities(&ui);
         finish_when_idle(
-            self.activities(&ui),
+            if self.stopping.get() {
+                activities
+            } else {
+                activities.for_window()
+            },
             || self.platform.stop_polling(),
             || self.platform.quit(),
         );
     }
 
     fn begin_stop(&self, ui: &AppWindow) {
-        let trial = {
-            // 普通关窗的终态可能在剪贴板等独立任务收尾前退出循环。
-            let mut state = self.state.borrow_mut();
-            state.close_after = false;
-            state.cancel_all_running();
-            state.codeagent_sharing.stop_trial()
-        };
-        if trial {
-            // 模型测试不在页面时没有定时泵，停止后必须解除界面活动状态，
-            // 实际线程由退出收尾统一停止并回收。
-            let sharing = ui.global::<CodeAgentSharing<'_>>();
-            sharing.set_trial_active(false);
-            sharing.set_trial_stopping(false);
-        }
+        self.state.borrow_mut().close_after = false;
         self.migration_cancel.store(true, Ordering::Release);
-        self.stop_foreground_callbacks();
-        ui.set_confirm_kind(0);
+        self.stop_window_operations(ui);
+        ui.set_close_confirming(false);
+        ui.set_close_draining(true);
         ui.set_status("正在停止任务，完成当前安全操作后退出".into());
+    }
+
+    fn stop_window_operations(&self, ui: &AppWindow) {
+        {
+            let mut state = self.state.borrow_mut();
+            super::wiring::cancel_extract_count(&mut state);
+            state.cancel_all_running();
+            state.codeagent_sharing.stop_trial();
+        }
+        super::md_git::decline_md_override(ui, &self.state);
+        self.stop_foreground_callbacks();
+        super::proxy_management::stop_for_exit(ui);
+        if ui.get_visual_transfer_active() {
+            ui.invoke_visual_transfer_stop();
+        }
+        ui.set_confirm_kind(0);
     }
 
     fn stop_foreground_callbacks(&self) {
@@ -590,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_stop_clears_model_trial_activity_before_waiting_for_idle() {
+    fn tray_stop_waits_for_model_trial_to_report_its_terminal() {
         let ui = model();
         let effects = ExitHarness::new(&ui);
         let slot = ExitSlot::new();
@@ -607,9 +690,12 @@ mod tests {
         assert_eq!(send_phase(&slot, Phase::Prepare).unwrap(), ["模型试用"]);
         assert!(send_phase(&slot, Phase::Cancel).unwrap().is_empty());
         assert!(send_phase(&slot, Phase::Stop).unwrap().is_empty());
-        assert!(!sharing.get_trial_active());
-        assert!(!sharing.get_trial_stopping());
+        assert!(sharing.get_trial_active());
         let poll = effects.poll.borrow().as_ref().unwrap().clone();
+        poll();
+        assert_eq!(effects.quits.get(), 0);
+        sharing.set_trial_active(false);
+        sharing.set_trial_stopping(false);
         poll();
         assert_eq!(effects.quits.get(), 1);
         drop(coordinator);
@@ -657,6 +743,56 @@ mod tests {
         assert!(migration_cancel.load(Ordering::Acquire));
         drop(coordinator);
         assert!(!stopping());
+    }
+
+    #[test]
+    fn normal_close_waits_for_proxy_and_installer_and_blocks_fresh_work() {
+        let ui = model();
+        let effects = ExitHarness::new(&ui);
+        let slot = ExitSlot::new();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let coordinator = slot.install(effects.clone(), state.clone(), Arc::default());
+
+        ui.set_proxy_testing(true);
+        ui.set_update_install_pending(true);
+        assert_eq!(
+            coordinator.window_labels(&ui),
+            ["应用更新操作", "代理延迟测试"]
+        );
+        coordinator.start_window_close(&ui);
+        assert!(state.borrow().close_after);
+        assert!(ui.get_close_draining());
+        let poll = effects.poll.borrow().as_ref().unwrap().clone();
+
+        ui.set_proxy_testing(false);
+        poll();
+        assert_eq!(effects.quits.get(), 0);
+        ui.set_update_install_pending(false);
+        poll();
+        assert_eq!(effects.quits.get(), 1);
+    }
+
+    #[test]
+    fn tray_lists_visual_reception_and_waits_for_its_terminal() {
+        let ui = model();
+        let effects = ExitHarness::new(&ui);
+        let slot = ExitSlot::new();
+        let coordinator = slot.install(
+            effects.clone(),
+            Rc::new(RefCell::new(super::super::run::initial_state())),
+            Arc::default(),
+        );
+        ui.set_visual_transfer_active(true);
+        assert_eq!(send_phase(&slot, Phase::Prepare).unwrap(), ["视觉传输"]);
+        send_phase(&slot, Phase::Stop).unwrap();
+        let poll = effects.poll.borrow().as_ref().unwrap().clone();
+        assert_eq!(effects.quits.get(), 0);
+        poll();
+        assert_eq!(effects.quits.get(), 0);
+        ui.set_visual_transfer_active(false);
+        poll();
+        assert_eq!(effects.quits.get(), 1);
+        drop(coordinator);
     }
 
     #[test]

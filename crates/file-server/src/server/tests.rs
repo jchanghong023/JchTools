@@ -19,6 +19,7 @@ struct Harness {
     closed: RefCell<Vec<usize>>,
     busy_port: Cell<Option<u16>>,
     write_fails: Cell<bool>,
+    unavailable: RefCell<Option<String>>,
 }
 
 impl Harness {
@@ -32,6 +33,7 @@ impl Harness {
             closed: RefCell::new(Vec::new()),
             busy_port: Cell::new(None),
             write_fails: Cell::new(false),
+            unavailable: RefCell::new(None),
         }
     }
 
@@ -72,7 +74,13 @@ impl Harness {
             }
             *self.stored.borrow_mut() = Ok(config.clone());
             Ok(())
-        }, |socket| self.closed.borrow_mut().push(*socket))
+        }, |socket| self.closed.borrow_mut().push(*socket), |file| {
+            if self.unavailable.borrow().as_deref() == Some(file) {
+                Err("本地卷暂时不可访问".into())
+            } else {
+                crate::availability(file)
+            }
+        })
     }
 
     fn exit(&self, phase: Phase) -> Vec<String> {
@@ -85,6 +93,9 @@ impl Harness {
 
     fn accept(&self, socket: usize) -> Option<(u64, usize)> {
         let mut state = self.runtime.state();
+        if !state.accepting() {
+            return None;
+        }
         let slot = state.available_slot()?;
         state.reserve(slot, socket);
         Some((state.generation, slot))
@@ -215,15 +226,20 @@ fn validation_storage_and_stale_errors_do_not_partially_publish() {
 }
 
 #[test]
-fn corrupt_config_is_not_partially_loaded_and_can_be_repaired() {
+fn corrupt_config_is_not_overwritten_until_recovered_and_restarted() {
     let host = Harness::new(Err("配置损坏".into()));
     host.launch();
     assert_eq!(host.status().0, Status::Failed);
     assert!(host.status().1.contains("配置损坏"));
     assert!(host.attempts.borrow().is_empty());
-    host.apply(draft(0, 47863, "/replacement")).unwrap();
-    assert_eq!(host.status().0, Status::Ready);
-    assert!(host.lookup(host.accept(0).unwrap(), "/replacement/updated-at").unwrap().1);
+    assert!(host.apply(draft(0, 47863, "/replacement")).is_err());
+    assert_eq!(*host.stored.borrow(), Err("配置损坏".into()));
+
+    let restarted = Harness::new(Ok(Config::default()));
+    restarted.launch();
+    restarted.apply(draft(0, 47863, "/replacement")).unwrap();
+    assert_eq!(restarted.status().0, Status::Ready);
+    assert!(restarted.lookup(restarted.accept(0).unwrap(), "/replacement/updated-at").unwrap().1);
 }
 
 #[test]
@@ -265,6 +281,7 @@ fn removing_one_publication_revokes_both_urls_and_keeps_the_other_file() {
     });
     let host = Harness::new(Ok(initial));
     host.launch();
+    *host.unavailable.borrow_mut() = Some(retained_path.clone());
     assert_eq!(host.status().0, Status::Ready);
     for (target, metadata) in [("/withdrawn", false), ("/withdrawn/updated-at", true)] {
         let active = host.accept(0).unwrap();
@@ -273,6 +290,11 @@ fn removing_one_publication_revokes_both_urls_and_keeps_the_other_file() {
     }
     let pending_download = host.accept(1).unwrap();
     let pending_query = host.accept(2).unwrap();
+
+    let mut changed = host.current();
+    changed.items[0].file.clone_from(&retained_path);
+    assert!(host.apply(changed).unwrap_err().contains("第 1 项"));
+    assert_eq!(host.current().items.len(), 2);
 
     let mut updated = host.current();
     updated.items.remove(0);
@@ -303,28 +325,31 @@ fn exit_can_resume_or_cancel_transfers_without_making_idle_listeners_busy() {
     assert_eq!(host.status().0, Status::Stopping);
     host.exit(Phase::Cancel);
     assert_eq!(host.status().0, Status::Ready);
-    let one = host.accept(1).unwrap();
+    let waiting = host.accept(3).unwrap();
+    let busy = host.exit(Phase::Prepare);
+    assert_eq!(busy, ["文件服务器正在处理请求"]);
+    assert!(host.accept(1).is_none());
+    assert!(host.closed.borrow().is_empty());
+    assert!(host.lookup(waiting, "/file").is_some());
+    assert!(host.apply(draft(1, 47863, "/other")).is_err());
+    host.finish(waiting);
+    assert!(host.exit(Phase::Prepare).is_empty());
+    host.exit(Phase::Cancel);
     let two = host.accept(2).unwrap();
     let waiting = host.accept(3).unwrap();
-    assert!(host.lookup(one, "/file").is_some());
     assert!(host.lookup(two, "/file").is_some());
-    let busy = host.exit(Phase::Prepare);
-    assert!(!busy.is_empty());
-    assert!(host.lookup(waiting, "/file").is_none());
-    assert_eq!(*host.closed.borrow(), [3]);
-    assert!(host.apply(draft(1, 47863, "/other")).is_err());
-    host.finish(one);
-    assert_eq!(host.exit(Phase::Prepare), busy); // the task label is stable as work drains
+    assert_eq!(host.exit(Phase::Prepare), busy);
     host.exit(Phase::Cancel);
     assert!(!host.runtime.cancelled.load(Ordering::Acquire));
-    assert!(host.lookup(waiting, "/file").is_none());
+    assert!(host.closed.borrow().is_empty());
+    assert!(host.lookup(waiting, "/file").is_some());
     let resumed = host.accept(4).unwrap();
     assert!(host.lookup(resumed, "/file").is_some());
     host.exit(Phase::Stop);
     host.exit(Phase::Cancel);
     assert_eq!(host.status().0, Status::Disabled);
     assert!(host.runtime.cancelled.load(Ordering::Acquire));
-    assert_eq!(*host.closed.borrow(), [3, 4, 2, 3]);
+    assert_eq!(*host.closed.borrow(), [2, 3, 4]);
     assert_eq!(*host.attempts.borrow(), [47863]);
     assert!(host.acquire().is_err());
     for work in [two, waiting, resumed] { host.finish(work); }

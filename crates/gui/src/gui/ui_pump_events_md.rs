@@ -2,39 +2,39 @@
 use super::{log_panel_text, push_event_log, ui_pump::PumpView, PageKey, RuntimeMode, UiPump};
 
 impl UiPump {
-    /// Event::MdNeedsConfirm 的处理：输出/分片冲突转确认框（kind=4）；挂起操作保存在
-    /// state.md_pending，确认后重跑，返回检查则由下一次启动自然顶替。close_after 与
-    /// 关闭确认框打开期间不得被覆盖确认顶替（U-09）。
+    /// 只接受尚未取消的 MD 操作的冲突通知，已停止或关窗不等候用户确认。
     pub(super) fn finish_md_confirm(&self, ui: &impl PumpView, text: String) {
-        let close_after = self.state.borrow().close_after;
-        // M-07/M-11：输出/分片冲突转确认框；挂起的操作保存在 state.md_pending，
-        // 确认（kind=4）后重跑，返回检查则由下一次启动自然顶替。
+        let (cancelled, closing) = {
+            let state = self.state.borrow();
+            let Some(control) = state.control.as_ref().filter(|_| state.runtime == RuntimeMode::Md) else {
+                return;
+            };
+            (control.is_cancelled(), state.close_after || ui.stopping())
+        };
+        if cancelled || closing {
+            if let Some(pending) = self.state.borrow().md_pending.as_ref() {
+                let decision = if closing { "window_closing" } else { "cancelled_before_confirmation" };
+                pending.log_decision(decision);
+            }
+            self.finish_md_task(ui, "MD 整理已取消；未写入输出".into());
+            return;
+        }
+
+        self.refresh_runtime(ui);
         {
-            let mut s = self.state.borrow_mut();
-            s.control = None;
-            push_event_log(&mut s.logs, format!("等待确认：{text}"));
+            let mut state = self.state.borrow_mut();
+            state.control = None;
+            push_event_log(&mut state.logs, format!("等待确认：{text}"));
             self.log_dirty.set(true);
         }
         ui.set_busy(false);
         ui.set_paused(false);
         ui.set_progress(-1.0);
         ui.set_progress_note("".into());
-        if close_after && self.close_after_if_idle(ui) {
-            // U-09：用户已确认「停止并关闭」。冲突结果可能先于取消检查点
-            // 生成、稍后才送达；此时直接退出，不得再弹覆盖确认把用户留在
-            // 界面里，也不得残留 close_after。
-            ui.quit();
-        } else if close_after || ui.get_confirm_kind() == 3 {
-            // U-09：「停止任务并关闭」确认框打开期间任务自然走到冲突点：
-            // busy/control 均已清空，保持关闭确认框不被破坏性覆盖确认顶替，
-            // 用户确认后经 on_confirmed(3) 的无任务分支直接退出；冲突详情
-            // 已写入运行日志（上面的 push_event_log）。
-            ui.set_status("任务已结束；检测到输出冲突（详情见运行日志），请先完成关闭确认".into());
-        } else {
-            ui.set_confirm_text(text.into());
-            ui.set_acknowledge(false);
-            ui.set_confirm_kind(4);
-        }
+        ui.set_status("检测到同名输出；等待确认，尚未写入".into());
+        ui.set_confirm_text(text.into());
+        ui.set_acknowledge(false);
+        ui.set_confirm_kind(4);
     }
 
     /// Event::MdDone 中 CONVERTER_DONE|（含统计收尾）与 CONVERTER_FAIL|（失败收尾）
@@ -49,12 +49,19 @@ impl UiPump {
             let skipped_existing = fields.next().unwrap_or("0");
             let skipped_duplicate = fields.next().unwrap_or("0");
             let stopped = fields.next() == Some("1");
-            let final_status = if stopped && failed != "0" {
+            let fast = fields.next().unwrap_or("0");
+            let request_unconfirmed = fields.next() == Some("1");
+            let not_started = fields.next().unwrap_or("0");
+            let final_status = if request_unconfirmed {
+                "请求结果未知，转换已中止"
+            } else if stopped && failed != "0" {
                 "已停止，转换失败"
             } else if stopped {
                 "已停止"
             } else if partial != "0" || failed != "0" {
                 "转换部分失败"
+            } else if fast != "0" {
+                "快速提取完成"
             } else {
                 "转换完成"
             };
@@ -65,29 +72,41 @@ impl UiPump {
                 s.convert_cancel = None;
                 s.runtime = RuntimeMode::Organizer;
                 s.convert_current.clear();
+                if request_unconfirmed {
+                    // 不沿用「安全停止后关窗」授权：代理尚未确认原请求是否结束。
+                    s.close_after = false;
+                }
                 push_event_log(&mut s.convert_logs, format!(
-                    "转 Markdown {final_status}：成功 {success}，部分提取 {partial}，失败 {failed}，已有结果跳过 {skipped_existing}，重复结果跳过 {skipped_duplicate}"
+                    "转 Markdown {final_status}：成功 {success}，部分提取 {partial}，快速提取 {fast}，失败 {failed}，已有结果跳过 {skipped_existing}，重复结果跳过 {skipped_duplicate}，未开始 {not_started}"
                 ));
                 self.log_dirty.set(true);
                 elapsed
             };
             ui.set_busy(false);
             ui.set_paused(false);
-            ui.set_convert_progress(if stopped { -1.0 } else { 1.0 });
+            if stopped {
+                ui.set_convert_progress(-1.0);
+            } else if !request_unconfirmed {
+                ui.set_convert_progress(1.0);
+            }
             ui.set_convert_progress_note(final_status.into());
-            ui.set_convert_metrics(format!("成功 {success} · 部分提取 {partial} · 失败 {failed} · 已有结果跳过 {skipped_existing} · 重复结果跳过 {skipped_duplicate} · 总耗时 {total_elapsed:.1}s").into());
+            ui.set_convert_metrics(format!("成功 {success} · 部分提取 {partial} · 快速提取 {fast} · 失败 {failed} · 已有结果跳过 {skipped_existing} · 重复结果跳过 {skipped_duplicate} · 未开始 {not_started} · 总耗时 {total_elapsed:.1}s").into());
             ui.set_convert_status(final_status.into());
             ui.set_convert_log_text(log_panel_text(&self.state.borrow().convert_logs).into());
             // 收尾日志直接上屏（S1-03 的例外路径），并清掉脏标记。
             self.convert_log_dirty.set(false);
             if ui.get_active_page() == PageKey::MarkdownConverter {
                 ui.set_status(
-                    if stopped && failed != "0" {
+                    if request_unconfirmed {
+                        "转 Markdown 请求结果未知；后续文件未开始，详情见转换日志"
+                    } else if stopped && failed != "0" {
                         "转 Markdown 已停止，但存在转换失败，详情见进度与日志"
                     } else if stopped {
                         "转 Markdown 已停止；已完成的输出保留"
                     } else if partial != "0" || failed != "0" {
                         "转 Markdown 部分失败，详情见进度与日志"
+                    } else if fast != "0" {
+                        "转 Markdown 快速提取完成，详情见转换日志"
                     } else {
                         "转 Markdown 已完成，详情见进度与日志"
                     }
@@ -135,6 +154,12 @@ impl UiPump {
         false
     }
 
+    /// 合并/拆分结果以 worker 实际遇到的停止原因分类，不以稍后到达的取消点击推断。
+    pub(super) fn fail_md_task(&self, ui: &impl PumpView, error: &str) {
+        ui.set_error_text(error.into());
+        self.finish_md_task(ui, format!("MD 整理失败：{error}"));
+    }
+
     /// Event::MdDone 主分支的处理（非 CONVERTER 子协议）：MD 合并/拆分任务终态。
     pub(super) fn finish_md_task(&self, ui: &impl PumpView, text: String) {
         // U-03：短 MD 任务可能先于下一次轮询完成；释放 Control 前定格最终计数。
@@ -142,6 +167,7 @@ impl UiPump {
         {
             let mut s = self.state.borrow_mut();
             s.control = None;
+            s.md_pending = None;
             s.runtime = RuntimeMode::Organizer;
             push_event_log(&mut s.logs, text.clone());
             self.log_dirty.set(true);

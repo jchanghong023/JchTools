@@ -97,17 +97,7 @@ bool readOptions(Options& options) {
     LocalFree(argv);
     if (options.diagnostic.size() != 32 || options.diagnostic.find_first_not_of(L"0123456789abcdef") != std::wstring::npos)
         options.diagnostic.clear();
-    if (!options.local.empty()) {
-        const auto data = options.local + L"\\JchTools";
-        const auto logs = data + L"\\logs";
-        CreateDirectoryW(data.c_str(), nullptr);
-        CreateDirectoryW(logs.c_str(), nullptr);
-        FILETIME started{};
-        GetSystemTimeAsFileTime(&started);
-        const auto ticks = (static_cast<ULONGLONG>(started.dwHighDateTime) << 32) | started.dwLowDateTime;
-        options.logPath = logs + L"\\installer-" + (options.diagnostic.empty() ? std::to_wstring(ticks) + L"-" +
-            std::to_wstring(GetCurrentProcessId()) : options.diagnostic) + L".log";
-    }
+    prepareLogging(options);
     return !options.source.empty();
 }
 

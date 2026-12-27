@@ -5,7 +5,9 @@ use super::{mpsc, AppWindow, Cell, ComponentHandle, Duration, Rc, VecModel};
 use jchtools_scheduled_tasks::{
     self as scheduled, IntervalUnit, RunLog, RunRecord, Snapshot, Task,
 };
-use jchtools_ui::{PageKey, ScheduledRunRow, ScheduledTaskRow};
+#[cfg(test)]
+use jchtools_ui::PageKey;
+use jchtools_ui::{ScheduledRunRow, ScheduledTaskRow};
 use slint::{Model, SharedString};
 use std::{
     collections::BTreeMap,
@@ -46,8 +48,8 @@ enum VisibilityChange {
     Enter(ObservationWorker),
 }
 
-fn change_visibility(active: &ActiveObservation, screen: PageKey, visible: bool) -> VisibilityChange {
-    if visible != (screen == PageKey::ScheduledTasks) {
+fn change_visibility(active: &ActiveObservation, expected: bool, visible: bool) -> VisibilityChange {
+    if visible != expected {
         return VisibilityChange::Ignore;
     }
     if visible {
@@ -107,11 +109,11 @@ impl Drop for ScheduledObserver {
 }
 
 enum Command {
-    Save(Task),
+    Save(Task, bool),
     Delete(i64),
     Toggle(i64, bool),
     Run(i64),
-    Stop(i64),
+    Stop(i64, i64),
     Export(PathBuf, String),
 }
 
@@ -132,8 +134,12 @@ fn selection(ui: &AppWindow) -> Selection {
     }
 }
 
+fn observing(ui: &AppWindow) -> bool {
+    ui.get_observing_scheduled()
+}
+
 fn refresh(ui: &AppWindow, active: &ActiveObservation, revision: &AtomicU64) {
-    if ui.get_active_page() != PageKey::ScheduledTasks || ui.get_scheduled_pending() {
+    if !observing(ui) || ui.get_scheduled_pending() {
         return;
     }
     if let Some(session) = lock(active).as_ref() {
@@ -272,8 +278,9 @@ pub(super) fn timestamp(milliseconds: i64) -> String {
 pub(super) fn log_text(log: &RunLog) -> String {
     let record = &log.record;
     let missing_time = if record.status == "运行中" { "尚未结束" } else { "未知" };
+    let failure = record.launch_failure.as_ref().map_or_else(String::new, |reason| format!("启动失败：{reason}\n"));
     format!(
-        "命令：{}\n工作目录：{}\n开始时间：{}\n结束时间：{}\n耗时：{}\n触发方式：{}\n状态：{}\n退出码：{}\n{}\n--- 标准输出 stdout ---\n{}\n--- 错误输出 stderr ---\n{}",
+        "命令：{}\n工作目录：{}\n开始时间：{}\n结束时间：{}\n耗时：{}\n触发方式：{}\n状态：{}\n退出码：{}\n{}{}\n--- 标准输出 stdout ---\n{}\n--- 错误输出 stderr ---\n{}",
         record.command,
         record.working_directory,
         timestamp(record.started_at),
@@ -282,6 +289,7 @@ pub(super) fn log_text(log: &RunLog) -> String {
         record.trigger,
         record.status,
         record.exit_code.map_or_else(|| "不可用".into(), |value| value.to_string()),
+        failure,
         if record.truncated { "输出已截断，仅保留最新尾部。" } else { "" },
         log.stdout,
         log.stderr,
@@ -405,9 +413,9 @@ fn set_draft(ui: &AppWindow, task: &Task) {
     ui.set_scheduled_editor_open(true);
 }
 
-fn new_draft(ui: &AppWindow, data: &Mutex<PageData>, editor_id: &Cell<i64>) {
+fn new_draft(ui: &AppWindow, data: &Mutex<PageData>, editor: &Cell<(i64, bool)>) {
     lock(data).snapshot_error = false;
-    editor_id.set(0);
+    editor.set((0, false));
     set_draft(
         ui,
         &Task {
@@ -425,22 +433,26 @@ fn new_draft(ui: &AppWindow, data: &Mutex<PageData>, editor_id: &Cell<i64>) {
     );
 }
 
-fn edit_draft(ui: &AppWindow, data: &Mutex<PageData>, editor_id: &Cell<i64>, id: &str) {
+fn edit_draft(ui: &AppWindow, data: &Mutex<PageData>, editor: &Cell<(i64, bool)>, id: &str) {
     let Ok(id) = id.parse::<i64>() else { return };
     let mut data = lock(data);
     data.snapshot_error = false;
     match data.task(id) {
         Ok(task) => {
-            editor_id.set(id);
+            editor.set((id, task.task.enabled));
             set_draft(ui, &task.task);
         }
         Err(error) => ui.set_scheduled_error(error.into()),
     }
 }
 
-fn prepare_save(ui: &AppWindow, data: &Mutex<PageData>, editor_id: &Cell<i64>) -> Option<Command> {
-    match draft(ui, editor_id.get()) {
-        Ok(task) => Some(Command::Save(task)),
+fn prepare_save(ui: &AppWindow, data: &Mutex<PageData>, editor: &Cell<(i64, bool)>) -> Option<Command> {
+    let (id, original_enabled) = editor.get();
+    match draft(ui, id) {
+        Ok(task) => {
+            let update_enabled = task.enabled != original_enabled;
+            Some(Command::Save(task, update_enabled))
+        }
         Err(error) => {
             action_error(ui, data, error);
             None
@@ -453,6 +465,9 @@ fn show_logs(ui: &AppWindow, data: &Mutex<PageData>, id: SharedString) {
         let mut data = lock(data);
         data.loaded_log = None;
         data.snapshot_error = false;
+        let title = id.parse().ok().and_then(|task_id| data.task(task_id).ok())
+            .map_or_else(SharedString::default, |task| task.task.name.as_str().into());
+        ui.set_scheduled_log_title(title);
     }
     ui.set_scheduled_selected(id);
     ui.set_scheduled_selected_run("".into());
@@ -551,20 +566,20 @@ fn finish_action(ui: &AppWindow, data: &Mutex<PageData>, result: Result<(), Stri
 }
 
 trait CommandIo {
-    fn save(&self, task: &Task) -> Result<(), String>;
+    fn save(&self, task: &Task, update_enabled: bool) -> Result<(), String>;
     fn delete(&self, id: i64) -> Result<(), String>;
     fn toggle(&self, id: i64, enabled: bool) -> Result<(), String>;
     fn ensure_started(&self) -> Result<(), String>;
     fn run(&self, id: i64) -> Result<(), String>;
-    fn stop(&self, id: i64) -> Result<(), String>;
+    fn stop(&self, id: i64, run_id: i64) -> Result<(), String>;
     fn write_log(&self, path: &std::path::Path, text: &str) -> std::io::Result<()>;
 }
 
 struct Scheduler;
 
 impl CommandIo for Scheduler {
-    fn save(&self, task: &Task) -> Result<(), String> {
-        scheduled::save(task).map(|_| ())
+    fn save(&self, task: &Task, update_enabled: bool) -> Result<(), String> {
+        scheduled::save_edit(task, update_enabled).map(|_| ())
     }
     fn delete(&self, id: i64) -> Result<(), String> {
         scheduled::delete(id)
@@ -573,13 +588,15 @@ impl CommandIo for Scheduler {
         scheduled::set_enabled(id, enabled)
     }
     fn ensure_started(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        super::activate_background()?;
         scheduled::ensure_started()
     }
     fn run(&self, id: i64) -> Result<(), String> {
         scheduled::run_now(id)
     }
-    fn stop(&self, id: i64) -> Result<(), String> {
-        scheduled::stop_run(id)
+    fn stop(&self, id: i64, run_id: i64) -> Result<(), String> {
+        scheduled::stop_run(id, run_id)
     }
 
     fn write_log(&self, path: &std::path::Path, text: &str) -> std::io::Result<()> {
@@ -589,13 +606,13 @@ impl CommandIo for Scheduler {
 
 impl Command {
     fn execute(self, actions: &impl CommandIo) -> (Result<(), String>, bool) {
-        let save = matches!(&self, Self::Save(_));
+        let save = matches!(&self, Self::Save(..));
         let result = match self {
-            Self::Save(task) => actions.save(&task),
+            Self::Save(task, update_enabled) => actions.save(&task, update_enabled),
             Self::Delete(id) => actions.delete(id),
             Self::Toggle(id, enabled) => actions.toggle(id, enabled),
             Self::Run(id) => actions.ensure_started().and_then(|()| actions.run(id)),
-            Self::Stop(id) => actions.stop(id),
+            Self::Stop(id, run) => actions.stop(id, run),
             Self::Export(path, text) => {
                 export_log(&path, &text, |path, text| actions.write_log(path, text))
             }
@@ -724,7 +741,7 @@ enum Input {
     Delete(SharedString),
     Toggle(SharedString),
     Run(SharedString),
-    Stop(SharedString),
+    Stop(SharedString, SharedString),
     ShowLogs(SharedString),
     SelectRun(SharedString),
     Export,
@@ -756,7 +773,7 @@ impl Dialogs for Desktop {
 #[derive(Default)]
 struct Page {
     data: Arc<Mutex<PageData>>,
-    editor_id: Cell<i64>,
+    editor: Cell<(i64, bool)>,
 }
 
 impl Page {
@@ -770,9 +787,9 @@ impl Page {
     ) -> Option<Command> {
         let data = self.data.as_ref();
         match input {
-            Input::New => new_draft(ui, data, &self.editor_id),
-            Input::Edit(id) => edit_draft(ui, data, &self.editor_id, id.as_str()),
-            Input::Save => return prepare_save(ui, data, &self.editor_id),
+            Input::New => new_draft(ui, data, &self.editor),
+            Input::Edit(id) => edit_draft(ui, data, &self.editor, id.as_str()),
+            Input::Save => return prepare_save(ui, data, &self.editor),
             Input::Browse => {
                 let entered = ui.get_scheduled_directory();
                 if let Some(path) = dialogs.directory(ui, entered.as_str()) {
@@ -786,7 +803,7 @@ impl Page {
                 return task_command(ui, data, id.as_str(), |id| lock(data).toggle(id))
             }
             Input::Run(id) => return id.parse().ok().map(Command::Run),
-            Input::Stop(id) => return id.parse().ok().map(Command::Stop),
+            Input::Stop(id, run) => return Some(Command::Stop(id.parse().ok()?, run.parse().ok()?)),
             Input::ShowLogs(id) => {
                 show_logs(ui, data, id);
                 revision.fetch_add(1, Ordering::Relaxed);
@@ -978,7 +995,7 @@ fn wire_with(ui: &AppWindow, runtime: impl Runtime) -> Rc<ScheduledObserver> {
     });
     ui.on_scheduled_stop({
         let input = Rc::clone(&input);
-        move |id| input(Input::Stop(id))
+        move |id, run| input(Input::Stop(id, run))
     });
     ui.on_scheduled_show_logs({
         let input = Rc::clone(&input);
@@ -997,7 +1014,7 @@ fn wire_with(ui: &AppWindow, runtime: impl Runtime) -> Rc<ScheduledObserver> {
             let (Some(ui), Some(observer)) = (weak.upgrade(), observer.upgrade()) else {
                 return;
             };
-            let worker = match change_visibility(&observer.active, ui.get_active_page(), visible) {
+            let worker = match change_visibility(&observer.active, observing(&ui), visible) {
                 VisibilityChange::Ignore => return,
                 VisibilityChange::Leave => {
                     observer.timer.stop();
@@ -1025,7 +1042,7 @@ fn wire_with(ui: &AppWindow, runtime: impl Runtime) -> Rc<ScheduledObserver> {
                 });
         }
     };
-    visibility(ui.get_active_page() == PageKey::ScheduledTasks);
+    visibility(observing(ui));
     ui.on_scheduled_visible_changed(visibility);
     observer
 }
@@ -1038,7 +1055,7 @@ fn apply_observation(
     observed_revision: u64,
     message: Message,
 ) {
-    if ui.get_active_page() != PageKey::ScheduledTasks
+    if !observing(ui)
         || visible.strong_count() == 0
         || revision.load(Ordering::Relaxed) != observed_revision
     {
@@ -1077,6 +1094,7 @@ fn apply_observation(
                     .into(),
                     enabled: entry.task.enabled,
                     running: entry.running,
+                    run_id: entry.running_run.map_or_else(SharedString::default, |id| id.to_string().into()),
                     state: entry.current_status.clone().into(),
                     result: entry.last_result.clone().into(),
                     next_run: entry.next_run.map_or_else(|| "—".into(), timestamp).into(),
@@ -1084,6 +1102,11 @@ fn apply_observation(
                 .collect::<Vec<_>>();
             if !ui.get_scheduled_rows().iter().eq(rows.iter().cloned()) {
                 ui.set_scheduled_rows(Rc::new(VecModel::from(rows)).into());
+            }
+            if let Some(entry) = selection(ui).0.and_then(|id| {
+                snapshot.tasks.iter().find(|task| task.task.id == id)
+            }) {
+                ui.set_scheduled_log_title(entry.task.name.as_str().into());
             }
             lock(data).tasks = snapshot.tasks;
             status_error(ui, data, None);
@@ -1150,6 +1173,7 @@ mod tests {
         scheduled::TaskStatus {
             task: draft_input().task(id).unwrap(),
             running,
+            running_run: running.then_some(99),
             current_status: "执行中".into(),
             last_result: "上次成功".into(),
             next_run: Some(1000),
@@ -1170,6 +1194,7 @@ mod tests {
                 command: "echo report".into(),
                 working_directory: "work".into(),
                 truncated: true,
+                launch_failure: None,
             },
             stdout: "截止这里".into(),
             stderr: "退出".into(),
@@ -1187,6 +1212,15 @@ mod tests {
         assert!(text.contains("结束时间：未知\n耗时：未知"));
         assert!(text.contains("状态：中断\n退出码：不可用"));
         assert!(!text.contains("尚未结束"));
+    }
+
+    #[test]
+    fn launch_failure_diagnosis_is_visible_and_exportable_without_an_exit_code() {
+        let mut log = run_log(1);
+        log.record.exit_code = None;
+        log.record.launch_failure = Some("无法创建进程，请检查工作目录（系统错误码 267）".into());
+        let text = log_text(&log);
+        assert!(text.contains("退出码：不可用\n启动失败：无法创建进程，请检查工作目录（系统错误码 267）"));
     }
 
     #[test]
@@ -1411,9 +1445,10 @@ mod tests {
         view.invoke_scheduled_save();
         assert!(view.get_scheduled_pending());
         let jobs = runtime.jobs.borrow();
-        let Command::Save(saved) = &jobs.front().unwrap().command else {
+        let Command::Save(saved, update_enabled) = &jobs.front().unwrap().command else {
             panic!("应保存编辑后的原任务")
         };
+        assert!(!update_enabled, "仅编辑内容不覆盖启用开关");
         assert_eq!((saved.id, saved.interval), (31, 3));
         assert_eq!(saved.environment["Z"], " first=a");
         assert_eq!(
@@ -1438,7 +1473,7 @@ mod tests {
         assert!(!view.get_scheduled_enabled());
         view.invoke_scheduled_save();
         let jobs = runtime.jobs.borrow();
-        let Command::Save(saved) = &jobs.front().unwrap().command else {
+        let Command::Save(saved, _) = &jobs.front().unwrap().command else {
             panic!("应创建新任务")
         };
         assert_eq!(
@@ -1551,9 +1586,9 @@ mod tests {
             "恢复后不能保留旧故障"
         );
 
-        new_draft(&view, &data, &Cell::new(0));
+        new_draft(&view, &data, &Cell::new((0, false)));
         view.set_scheduled_interval("不合法".into());
-        assert!(prepare_save(&view, &data, &Cell::new(0)).is_none());
+        assert!(prepare_save(&view, &data, &Cell::new((0, false))).is_none());
         apply(Message::Snapshot(Err("数据库忙".into())));
         assert_eq!(view.get_scheduled_status().as_str(), "后台状态未知");
         apply(recovered());
@@ -1694,7 +1729,7 @@ mod tests {
     }
 
     impl CommandIo for Replies {
-        fn save(&self, task: &Task) -> Result<(), String> {
+        fn save(&self, task: &Task, _update_enabled: bool) -> Result<(), String> {
             self.reply(format!("save:{}:{}", task.id, task.interval))
         }
         fn delete(&self, id: i64) -> Result<(), String> {
@@ -1711,8 +1746,8 @@ mod tests {
         fn run(&self, id: i64) -> Result<(), String> {
             self.reply(format!("run:{id}"))
         }
-        fn stop(&self, id: i64) -> Result<(), String> {
-            self.reply(format!("stop:{id}"))
+        fn stop(&self, id: i64, run_id: i64) -> Result<(), String> {
+            self.reply(format!("stop:{id}:{run_id}"))
         }
 
         fn write_log(&self, path: &std::path::Path, text: &str) -> std::io::Result<()> {
@@ -1745,18 +1780,19 @@ mod tests {
         runtime.snapshot(&view, vec![disabled.clone()]);
         let row = view.get_scheduled_rows().row_data(0).unwrap();
         assert!(!row.enabled && row.running);
-        view.invoke_scheduled_stop("7".into());
+        view.invoke_scheduled_stop(row.id, row.run_id);
         runtime.complete(&view);
         view.invoke_scheduled_delete("7".into());
         assert!(!view.get_scheduled_pending(), "已请求停止仍需等待后台确认");
         disabled.running = false;
+        disabled.running_run = None;
         runtime.snapshot(&view, vec![disabled]);
         view.invoke_scheduled_delete("7".into());
         runtime.complete(&view);
         assert!(view.get_scheduled_error().is_empty());
         assert_eq!(
             *runtime.actions.requests.borrow(),
-            ["toggle:7:false", "stop:7", "delete:7"]
+            ["toggle:7:false", "stop:7:99", "delete:7"]
         );
     }
 
@@ -1783,7 +1819,9 @@ mod tests {
             );
             replies
         };
+        runtime.snapshot(&view, vec![task(7, false)]);
         view.invoke_scheduled_show_logs("7".into());
+        assert_eq!(view.get_scheduled_log_title().as_str(), "归档");
         view.invoke_scheduled_select_run("10".into());
         view.invoke_scheduled_visible_changed(false);
         for reply in collect(0) {
@@ -1800,6 +1838,7 @@ mod tests {
         view.invoke_scheduled_visible_changed(false);
         view.set_active_page(PageKey::ScheduledTasks);
         view.invoke_scheduled_visible_changed(true);
+        assert_eq!(view.get_scheduled_log_title().as_str(), "归档", "回页未等轮询也显示原任务名");
         for reply in queued {
             reply.apply(&view);
         }

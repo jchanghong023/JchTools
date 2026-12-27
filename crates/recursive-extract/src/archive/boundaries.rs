@@ -17,6 +17,7 @@ pub(super) fn git_boundary_prefix(rel: &str) -> Option<String> {
 /// 成员（或空目录）是否落在某个「直接含 .git 的目录」子树内：H-06 要求该目录及
 /// 全部后代整树排除，含 .git 的兄弟条目——按路径组件比较，`projectx` 不会命中
 /// `project` 的边界。
+#[cfg(any(not(windows), test))]
 pub(super) fn inside_git_subtree(subtrees: &HashSet<String>, rel: &str) -> bool {
     if subtrees.is_empty() {
         return false;
@@ -31,21 +32,18 @@ pub(super) fn inside_git_subtree(subtrees: &HashSet<String>, rel: &str) -> bool 
 
 /// Git 边界判定缓存（H-06）：同一目录在一次解压里被反复询问（同一包的兄弟成员、
 /// 嵌套归档的父链），缓存把目录项检查从「成员数 × 深度」收敛到「不同目录数」。
-/// 本工具从不创建 `.git` 条目，一次解压期间目录的 Git 状态不变，缓存安全。
+/// 规划阶段用于既有目录；新发布的 Git 树按包内清单判断，不从此缓存推断。
 #[derive(Default)]
 pub(super) struct GitBoundaries {
     known: HashMap<PathBuf, bool>,
     #[cfg(windows)]
     system_checked: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     system_prefix: Option<String>,
 }
 
 impl GitBoundaries {
-    /// 目录是否位于 Git 树内：自该目录起、直到（不含）用户选定的根目录，任一级
-    /// 直接含 `.git` 即为真。用户选定的根本身不参与判定——根即 Git 根属整次任务的
-    /// 前置拒绝，不在解压层处理。
-    pub(super) fn blocked(&mut self, root: &Path, directory: &Path) -> Result<bool> {
+    pub(super) fn system_blocked(&mut self, _root: &Path, _path: &Path) -> Result<bool> {
         // S-05：只解析一次实际系统目录；仅所选根包含它时逐目标检查序数路径前缀。
         #[cfg(windows)]
         {
@@ -53,19 +51,34 @@ impl GitBoundaries {
                 let protected = fsutil::protected_root()?;
                 let protected_key =
                     fsutil::fold_rel(&fsutil::path_string(&protected)?.replace('\\', "/"));
-                let root_key = fsutil::fold_rel(&fsutil::path_string(root)?.replace('\\', "/"));
+                let root_key = fsutil::fold_rel(&fsutil::path_string(_root)?.replace('\\', "/"));
                 let root_key = root_key.trim_end_matches('/');
                 if protected_key == root_key || protected_key.starts_with(&format!("{root_key}/")) {
                     self.system_prefix = Some(format!("{protected_key}/"));
                 }
                 self.system_checked = true;
             }
-            if let Some(prefix) = &self.system_prefix {
-                let key = fsutil::fold_rel(&fsutil::path_string(directory)?.replace('\\', "/"));
-                if key == prefix.trim_end_matches('/') || key.starts_with(prefix) {
-                    return Ok(true);
-                }
-            }
+        }
+        #[cfg(any(windows, test))]
+        if let Some(prefix) = &self.system_prefix {
+            let key = fsutil::fold_rel(&fsutil::path_string(_path)?.replace('\\', "/"));
+            return Ok(key == prefix.trim_end_matches('/') || key.starts_with(prefix));
+        }
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn protect_synthetic_system(&mut self, path: &Path) -> Result<()> {
+        self.system_prefix = Some(format!("{}/", fsutil::fold_rel(&fsutil::path_string(path)?.replace('\\', "/"))));
+        #[cfg(windows)]
+        { self.system_checked = true; }
+        Ok(())
+    }
+
+    /// 先检查系统边界；之后只检查所选根以下的既有目录祖先。
+    pub(super) fn blocked(&mut self, root: &Path, directory: &Path) -> Result<bool> {
+        if self.system_blocked(root, directory)? {
+            return Ok(true);
         }
         if let Some(&cached) = self.known.get(directory) {
             return Ok(cached);
@@ -105,9 +118,17 @@ pub(super) struct DestinationParents {
     known: HashMap<PathBuf, bool>,
     /// 包内全部目录的最终落点先占位，文件冲突分配不得抢占尚未创建的空目录。
     pub(super) reserved_directories: HashSet<String>,
+    exclusions: Option<rules::Exclusions>,
 }
 
 impl DestinationParents {
+    pub(super) fn with_exclusions(exclusions: rules::Exclusions) -> Self {
+        Self { exclusions: Some(exclusions), ..Self::default() }
+    }
+
+    pub(super) fn excluded(&self, relative: &str) -> bool {
+        self.exclusions.as_ref().is_some_and(|rules| member_excluded(rules, relative))
+    }
     pub(super) fn validate(&mut self, root: &Path, directory: &Path) -> Result<()> {
         if directory == root || self.known.contains_key(directory) {
             return Ok(());

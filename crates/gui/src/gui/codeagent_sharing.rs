@@ -7,6 +7,10 @@ use jchtools_codeagent::sharing::{self, Config, Monitor, Snapshot};
 use jchtools_ui::PageKey;
 use jchtools_ui::{CodeAgentSharing, SharingNodeRow, SharingUsageRow, SoftwareActivityRow};
 use slint::{Model, ModelRc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 type GuiResult<T> = Result<T, String>;
 const PAGE_SIZE: usize = 5;
@@ -84,7 +88,7 @@ sharing_properties! {
     failed: bool => set_failed;
     status: SharedString => set_status;
     sharing: bool => set_sharing;
-    base_url: SharedString => set_base_url;
+    base_url: SharedString => , get_base_url;
     model: SharedString => set_model, get_model;
     models: ModelRc<SharedString> => set_models, get_models;
     model_states: ModelRc<SharedString> => set_model_states, get_model_states;
@@ -116,7 +120,7 @@ sharing_properties! {
     center_test_failed: bool => set_center_test_failed;
     local_test_failed: bool => set_local_test_failed;
     node_range: i32 => set_node_range, get_node_range;
-    nodes_busy: bool => set_nodes_busy, get_nodes_busy;
+    nodes_busy: bool => set_nodes_busy;
     nodes_failed: bool => set_nodes_failed, get_nodes_failed;
     nodes_status: SharedString => set_nodes_status;
     nodes_at: SharedString => set_nodes_at;
@@ -142,6 +146,7 @@ sharing_properties! {
     usage_next: bool => set_usage_next;
     usage_page: SharedString => set_usage_page;
     accounts_busy: bool => set_accounts_busy, get_accounts_busy;
+    accounts_saving: bool => set_accounts_saving;
     accounts_failed: bool => set_accounts_failed;
     accounts_note: SharedString => set_accounts_note;
     accounts_role: SharedString => set_accounts_role;
@@ -180,39 +185,46 @@ enum Query {
 enum Command {
     Accounts(u64, accounts::Job),
     Load,
-    Monitor(u64),
+    Monitor(u64, bool),
+    Role(u64),
+    Nodes(u64, Config, Arc<AtomicBool>),
     SoftwareActivity(u64),
     Names(u64),
     Save(Config, SaveKind),
     Share(Config),
-    Query(Query, u64, Config),
+    Usage(u64, Config),
+    Center(Config),
+    Local(u64, Config),
 }
 
 enum Reply {
     Accounts(u64, GuiResult<accounts::Response>),
     Config(GuiResult<Config>, Option<SaveKind>),
+    SelectionFailed(String, Option<Config>),
+    Role(u64, bool),
     Shared(GuiResult<Config>),
     Monitor(u64, GuiResult<Monitor>, Option<Config>, bool),
     Nodes(u64, GuiResult<NodeReport>),
     Usage(u64, GuiResult<Snapshot>),
     SoftwareActivity(u64, GuiResult<Vec<sharing::SoftwareUsageRow>>),
     Names(u64, AccountNames),
-    Center(u64, GuiResult<String>, Option<Config>),
+    Center(GuiResult<String>, Option<Config>, Option<String>),
     Local(u64, GuiResult<String>),
 }
 
 struct SharingOps {
     accounts: fn(accounts::Job) -> GuiResult<accounts::Response>,
     load: fn() -> GuiResult<Config>,
-    monitor: fn() -> GuiResult<Monitor>,
+    monitor: fn(bool) -> GuiResult<Monitor>,
     is_center: fn() -> bool,
     save_catalog: fn(&Config) -> GuiResult<()>,
     save_preferences: fn(&Config) -> GuiResult<()>,
-    nodes: fn(&Config) -> GuiResult<NodeReport>,
+    save_selection: fn(&Config) -> GuiResult<()>,
+    nodes: fn(&Config, &dyn Fn() -> bool) -> GuiResult<NodeReport>,
     usage: fn(&Config) -> GuiResult<Snapshot>,
     software_activity: fn() -> GuiResult<Vec<sharing::SoftwareUsageRow>>,
     names: fn() -> GuiResult<AccountNames>,
-    test_center: fn(&Config) -> (GuiResult<String>, bool),
+    test_center: fn(&Config) -> (GuiResult<String>, Option<String>),
     test_local: fn(&Config) -> GuiResult<String>,
 }
 
@@ -223,6 +235,7 @@ const SHARING_OPS: SharingOps = SharingOps {
     is_center: sharing::is_center,
     save_catalog: sharing::save_catalog,
     save_preferences: sharing::save_preferences,
+    save_selection: sharing::save_selected_model,
     nodes: sharing::node_report,
     usage: sharing::usage,
     software_activity: sharing::software_usage_report,
@@ -239,34 +252,41 @@ fn execute(command: Command, ops: &SharingOps) -> Reply {
         Command::SoftwareActivity(version) => {
             Reply::SoftwareActivity(version, (ops.software_activity)())
         }
-        Command::Monitor(version) => Reply::Monitor(
+        Command::Monitor(version, nodes) => Reply::Monitor(
             version,
-            (ops.monitor)(),
+            (ops.monitor)(nodes),
             (ops.load)().ok(),
             (ops.is_center)(),
         ),
+        Command::Role(version) => Reply::Role(version, (ops.is_center)()),
+        Command::Nodes(version, config, cancelled) => {
+            Reply::Nodes(version, (ops.nodes)(&config, &|| cancelled.load(Ordering::Acquire)))
+        }
         Command::Save(config, kind) => {
             let saved = match kind {
                 SaveKind::Models => (ops.save_catalog)(&config),
-                SaveKind::Limits | SaveKind::Selection => (ops.save_preferences)(&config),
+                SaveKind::Limits => (ops.save_preferences)(&config),
+                SaveKind::Selection => (ops.save_selection)(&config),
             };
-            Reply::Config(saved.and_then(|()| (ops.load)()), Some(kind))
+            match saved {
+                Err(error) if matches!(kind, SaveKind::Selection) => {
+                    Reply::SelectionFailed(error, (ops.load)().ok())
+                }
+                result => Reply::Config(result.and_then(|()| (ops.load)()), Some(kind)),
+            }
         }
         Command::Share(config) => {
             Reply::Shared((ops.save_preferences)(&config).and_then(|()| (ops.load)()))
         }
-        Command::Query(Query::Nodes, version, config) => {
-            Reply::Nodes(version, (ops.nodes)(&config))
-        }
-        Command::Query(Query::Usage, version, config) => {
+        Command::Usage(version, config) => {
             Reply::Usage(version, (ops.usage)(&config))
         }
-        Command::Query(Query::Center, version, config) => {
-            let (result, synced) = (ops.test_center)(&config);
-            let synced_config = if synced { (ops.load)().ok() } else { None };
-            Reply::Center(version, result, synced_config)
+        Command::Center(config) => {
+            let (result, model) = (ops.test_center)(&config);
+            let synced_config = model.as_ref().and_then(|_| (ops.load)().ok());
+            Reply::Center(result, synced_config, model)
         }
-        Command::Query(Query::Local, version, config) => {
+        Command::Local(version, config) => {
             Reply::Local(version, (ops.test_local)(&config))
         }
     }
@@ -294,13 +314,15 @@ pub(super) struct SharingUi {
     config: Option<Config>,
     tab: i32,
     nodes_polled: Option<Instant>,
-    nodes_inflight: bool,
+    nodes_inflight: Option<Arc<AtomicBool>>,
     nodes_time: fn() -> chrono::NaiveTime,
     remote: Option<NodeReport>,
     report_revision: u64,
     probe_revision: u64,
     catalog_ws_revision: u64,
+    catalog_ws_online: bool,
     probe_ws_revision: u64,
+    center_probe_model_revision: u64,
     monitor_revision: u64,
     pending_monitor: bool,
     polled: Option<Instant>,
@@ -326,13 +348,15 @@ impl Default for SharingUi {
             config: None,
             tab: 0,
             nodes_polled: None,
-            nodes_inflight: false,
+            nodes_inflight: None,
             nodes_time: || chrono::Local::now().time(),
             report_revision: 0,
             remote: None,
             probe_revision: 0,
             catalog_ws_revision: 0,
+            catalog_ws_online: false,
             probe_ws_revision: 0,
+            center_probe_model_revision: 0,
             monitor_revision: 0,
             pending_monitor: false,
             polled: None,
@@ -384,8 +408,8 @@ impl SharingUi {
         let Some(config) = self.config.as_ref() else {
             return;
         };
-        let version = match query {
-            Query::Nodes if self.tab == 1 && !self.nodes_inflight => {
+        let command = match query {
+            Query::Nodes if self.tab == 1 && self.nodes_inflight.is_none() => {
                 if let Some(m) = &self.monitor {
                     if m.center || !m.center_status.is_empty() {
                         self.nodes_polled = None;
@@ -394,13 +418,14 @@ impl SharingUi {
                     }
                 }
                 self.nodes_polled = Some(Instant::now());
-                self.nodes_inflight = true;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                self.nodes_inflight = Some(Arc::clone(&cancelled));
                 // 后台重试期间保留上次错误和手动重试入口。
                 if !view.get_nodes_failed() {
                     view.set_nodes_busy(true);
                     view.set_nodes_status("".into());
                 }
-                self.report_revision
+                Command::Nodes(self.report_revision, config.clone(), cancelled)
             }
             Query::Usage if self.tab == 2 && !view.get_usage_busy() => {
                 view.set_usage_busy(true);
@@ -413,14 +438,15 @@ impl SharingUi {
                     }
                     .into(),
                 );
-                self.report_revision
+                Command::Usage(self.report_revision, config.clone())
             }
             Query::Center if !view.get_center_test_busy() && !view.get_busy() => {
                 self.probe_ws_revision = self.catalog_ws_revision;
+                self.center_probe_model_revision = self.probe_revision;
                 view.set_center_test_busy(true);
                 view.set_center_test_failed(false);
                 view.set_center_test("".into());
-                self.probe_revision
+                Command::Center(config.clone())
             }
             Query::Local
                 if !view.get_local_test_busy()
@@ -430,17 +456,16 @@ impl SharingUi {
                 view.set_local_test_busy(true);
                 view.set_local_test_failed(false);
                 view.set_local_test("正在测试本机 CodeAgent…".into());
-                self.probe_revision
+                Command::Local(self.probe_revision, config.clone())
             }
             _ => return,
         };
-        self.send(Command::Query(query, version, config.clone()));
+        self.send(command);
     }
 
     fn model_changed(&mut self, view: &impl SharingView, old: &str) {
         if old != view.get_model().as_str() {
             self.probe_revision += 1;
-            view.set_center_test_busy(false);
             view.set_local_test_busy(false);
             view.set_center_test("".into());
             view.set_local_test("".into());
@@ -492,7 +517,6 @@ impl SharingUi {
         if matches!(kind, Some(SaveKind::Selection)) {
             view.set_catalog_changed(false);
         }
-        view.set_base_url(config.base_url().into());
         view.set_slots_local(config.capacity.to_string().into());
         view.set_daily_limit(
             config
@@ -632,12 +656,23 @@ impl SharingUi {
 
     fn apply(&mut self, view: &impl SharingView, reply: Reply) {
         match reply {
-            Reply::Accounts(version, result)
-                if version == self.report_revision && self.tab == 3 =>
-            {
-                self.accounts.receive(view, result);
+            Reply::Accounts(version, result) => {
+                self.accounts.accept_reply(view, version, self.report_revision, self.tab == 3 && view.get_tab() == 3, result);
             }
             Reply::Config(result, kind) => self.saved(view, result, kind, false),
+            Reply::SelectionFailed(error, config) => {
+                if let Some(config) = config {
+                    self.sync_catalog(view, config);
+                }
+                self.saved(view, Err(error), Some(SaveKind::Selection), false);
+            }
+            Reply::Role(version, center) => {
+                self.pending_monitor = false;
+                if version == self.monitor_revision && center != view.get_is_center() {
+                    editor::present_role(view, center);
+                    self.load_names(view);
+                }
+            }
             Reply::Shared(result) => self.saved(view, result, None, true),
             Reply::Monitor(version, result, config, center) => {
                 self.pending_monitor = false;
@@ -648,10 +683,12 @@ impl SharingUi {
                 editor::present_role(view, center);
                 if let Some(config) = config {
                     let ws_revision = result.as_ref().map_or(0, |m| m.catalog_ws_revision);
-                    if !center && ws_revision > self.catalog_ws_revision {
+                    let ws_online = result.as_ref().is_ok_and(|m| m.catalog_ws_online);
+                    if !center && config.sharing && (ws_revision > self.catalog_ws_revision || ws_online != self.catalog_ws_online) {
                         self.catalog_ws_revision = ws_revision;
+                        self.catalog_ws_online = ws_online;
                         self.sync_catalog(view, config);
-                        view.set_catalog_stale(false);
+                        view.set_catalog_stale(!ws_online);
                     } else if !view.get_center_test_busy() {
                         // 主动测试写入的快照由它的结果回包上屏，避免提前使同一次测试失效。
                         self.sync_catalog(view, config);
@@ -661,23 +698,29 @@ impl SharingUi {
                     Ok(m) => {
                         view.set_catalog_changed(m.catalog_changed);
                         if self.tab == 1 && (m.center || !m.center_status.is_empty()) {
-                            if view.get_nodes_busy() || self.nodes_inflight {
+                            if self.cancel_nodes() {
                                 self.report_revision += 1;
-                                self.nodes_inflight = false;
                                 view.set_nodes_busy(false);
                             }
                             self.remote = None;
                             self.nodes_polled = None;
                             self.show_local_nodes(view, &m);
                         }
+                        let lost_local_source = self.tab == 1 && !m.center && m.center_status.is_empty()
+                            && self.monitor.as_ref().is_some_and(|old| old.center || !old.center_status.is_empty());
                         self.monitor = Some(m);
+                        if lost_local_source {
+                            view.set_nodes_at("".into());
+                            view.set_nodes_failed(false);
+                            present_nodes(view, &[], "", &self.names);
+                            self.request(view, Query::Nodes);
+                        }
                         self.present_home(view, "");
                     }
                     Err(err) => {
                         if self.tab == 1 && self.monitor.as_ref().is_some_and(|m| m.center) {
-                            if view.get_nodes_busy() || self.nodes_inflight {
+                            if self.cancel_nodes() {
                                 self.report_revision += 1;
-                                self.nodes_inflight = false;
                             }
                             nodes_error(view, &err);
                         }
@@ -694,7 +737,7 @@ impl SharingUi {
                 self.refresh_labels(view);
             }
             Reply::Nodes(version, result) if version == self.report_revision => {
-                self.nodes_inflight = false;
+                self.nodes_inflight = None;
                 view.set_nodes_busy(false);
                 if self
                     .monitor
@@ -771,21 +814,29 @@ impl SharingUi {
                     }
                 }
             }
-            Reply::Center(version, result, config) if version == self.probe_revision => {
+            Reply::Center(result, config, tested_model) => {
                 // 使测试完成前启动的本机快照读取失效，避免回退至旧目录。
                 self.monitor_revision += 1;
                 self.polled = None;
                 // 后到的健康查询仍可报告连通性，但不能覆盖更新的 WS 快照或将它标为过期。
                 if self.catalog_ws_revision == self.probe_ws_revision {
                     view.set_catalog_stale(config.is_none());
-                    if let Some(config) = config {
+                    if let Some(mut config) = config {
+                        let current = view.get_model();
+                        if self.center_probe_model_revision != self.probe_revision
+                            && config.models.iter().any(|model| model == current.as_str())
+                        {
+                            config.selected_model = current.to_string();
+                        }
                         self.sync_catalog(view, config);
                         self.present_home(view, "");
                     }
                 }
                 view.set_center_test_busy(false);
-                view.set_center_test_failed(result.is_err());
-                view.set_center_test(result.unwrap_or_else(|e| e).into());
+                if tested_model.as_deref().is_none_or(|model| model == view.get_model().as_str()) {
+                    view.set_center_test_failed(result.is_err());
+                    view.set_center_test(result.unwrap_or_else(|e| e).into());
+                }
             }
             Reply::Local(version, result) if version == self.probe_revision => {
                 self.polled = None;
@@ -808,9 +859,10 @@ impl SharingUi {
         }
         [
             self.nodes_polled
-                .filter(|_| self.tab == 1 && !self.nodes_inflight)
+                .filter(|_| self.tab == 1 && self.nodes_inflight.is_none())
                 .map(|last| last + NODES_POLL),
-            (!view.get_busy() && !self.pending_monitor)
+            (matches!(self.tab, 0 | 1 | 2 | 5 | SOFTWARE_ACTIVITY_TAB)
+                && !view.get_busy() && !self.pending_monitor)
                 .then(|| self.polled.map_or(now, |last| last + MONITOR_POLL)),
         ]
     }
@@ -824,9 +876,6 @@ impl SharingUi {
         view: &impl SharingView,
         clock: impl FnOnce() -> Instant,
     ) -> Option<Instant> {
-        if !self.active {
-            return None;
-        }
         let now = clock();
         self.poll_deadlines(view, now)
             .into_iter()
@@ -834,7 +883,7 @@ impl SharingUi {
             .chain(
                 self.trial
                     .as_ref()
-                    .and_then(|run| run.next_refresh(view.get_tab(), now)),
+                    .map(|run| run.next_refresh(view.get_tab(), now)),
             )
             .min()
     }
@@ -864,7 +913,7 @@ impl SharingUi {
             tab = 0;
             view.set_tab(tab);
         }
-        if self.tab == tab || self.config.is_none() {
+        if self.tab == tab {
             return;
         }
         if self.tab == 3 {
@@ -873,29 +922,56 @@ impl SharingUi {
             view.set_software_activity(model_of(Vec::new()));
             view.set_software_activity_notice("".into());
         }
+        if self.tab == 1 {
+            if let Some(monitor) = self.monitor.as_mut() {
+                monitor.nodes.clear();
+                monitor.summary.clear();
+            }
+        }
+        self.monitor_revision += 1;
+        self.polled = None;
         self.tab = tab;
         self.report_revision += 1;
         self.remote = None;
         self.nodes_polled = None;
-        self.nodes_inflight = false;
+        self.cancel_nodes();
         view.set_nodes_busy(false);
         view.set_usage_busy(false);
         self.load_names(view);
-        if tab == 1 {
+        if tab == 3 {
+            accounts::start(view, self, accounts::Job::Load);
+        }
+        self.enter_configured_tab(view);
+    }
+
+    fn cancel_nodes(&mut self) -> bool {
+        self.nodes_inflight.take().is_some_and(|cancelled| {
+            cancelled.store(true, Ordering::Release);
+            true
+        })
+    }
+
+    fn enter_configured_tab(&mut self, view: &impl SharingView) {
+        if self.config.is_none() {
+            return;
+        }
+        if self.tab == 1 {
             view.set_nodes_status("".into());
             view.set_nodes_failed(false);
             view.set_nodes_at("".into());
             present_nodes(view, &[], "", &self.names);
             self.request(view, Query::Nodes);
-        } else if tab == 2 {
+        } else if self.tab == 2 {
             self.request(view, Query::Usage);
-        } else if tab == 3 {
-            accounts::start(view, self, accounts::Job::Load);
-        } else if tab == SOFTWARE_ACTIVITY_TAB {
+        } else if self.tab == SOFTWARE_ACTIVITY_TAB {
             view.set_software_activity_failed(false);
             view.set_software_activity_notice("正在读取软件活跃统计…".into());
             self.send(Command::SoftwareActivity(self.report_revision));
         }
+    }
+
+    pub(super) fn tab_selected(&mut self, ui: &AppWindow) {
+        self.sync_tab(&ui.global::<CodeAgentSharing<'_>>());
     }
 
     pub(super) fn pump(&mut self, ui: &AppWindow) {
@@ -923,8 +999,8 @@ impl SharingUi {
         while let Ok(reply) = self.receiver.try_recv() {
             self.apply(view, reply);
         }
-        if !configured {
-            self.sync_tab(view);
+        if !configured && self.active {
+            self.enter_configured_tab(view);
         }
         let now = clock();
         let [nodes_due, monitor_due] = self.poll_deadlines(view, now);
@@ -934,7 +1010,11 @@ impl SharingUi {
         if monitor_due.is_some_and(|due| due <= now) {
             self.polled = Some(now);
             self.pending_monitor = true;
-            self.send(Command::Monitor(self.monitor_revision));
+            self.send(if matches!(self.tab, 2 | SOFTWARE_ACTIVITY_TAB) {
+                Command::Role(self.monitor_revision)
+            } else {
+                Command::Monitor(self.monitor_revision, self.tab == 1)
+            });
         }
     }
 }
@@ -965,7 +1045,7 @@ fn with_sharing_action(
         return;
     }
     let mut state = state.borrow_mut();
-    if !state.close_after {
+    if !state.close_after && !super::app_exit::foreground_stopping() {
         action(&mut state.codeagent_sharing);
     }
 }
@@ -1007,8 +1087,7 @@ impl SharingUi {
         {
             self.polled = None;
         } else {
-            if self.nodes_inflight && view.get_nodes_failed() {
-                self.nodes_inflight = false;
+            if view.get_nodes_failed() && self.cancel_nodes() {
                 self.report_revision += 1;
             }
             view.set_nodes_failed(false);
@@ -1051,7 +1130,27 @@ impl SharingUi {
     }
 }
 
+fn copy_access(view: &impl SharingView, model: bool, clipboard: impl FnOnce(&str) -> GuiResult<()>) {
+    let text = if model { view.get_model() } else { view.get_base_url() };
+    if text.is_empty() || (model && view.get_busy()) {
+        return;
+    }
+    let result = clipboard(&text);
+    view.set_toast(match result {
+        Ok(()) => "已复制到剪贴板".into(),
+        Err(error) => format!("无法写入剪贴板：{error}").into(),
+    });
+}
+
 pub(super) fn wire_sharing(ui: &AppWindow, state: &Rc<RefCell<super::State>>) {
+    ui.global::<CodeAgentSharing<'_>>().set_base_url(Config::default().base_url().into());
+    bind!(ui, state, on_copy_access, |view, _, model| {
+        copy_access(&view, model, |value| {
+            arboard::Clipboard::new()
+                .and_then(|mut clipboard| clipboard.set_text(value))
+                .map_err(|error| error.to_string())
+        });
+    });
     editor::wire(ui, state);
     accounts::wire(ui, state);
     trial::wire(ui, state);
@@ -1148,11 +1247,12 @@ mod tests {
     const ISOLATED_OPS: SharingOps = SharingOps {
         accounts: |_| panic!("测试没有提供白名单结果"),
         load: || panic!("测试没有提供设置"),
-        monitor: || panic!("测试没有提供后台状态"),
+        monitor: |_| panic!("测试没有提供后台状态"),
         is_center: || panic!("测试没有提供节点角色"),
         save_catalog: |_| panic!("测试没有提供目录保存结果"),
         save_preferences: |_| panic!("测试没有提供设置保存结果"),
-        nodes: |_| panic!("测试没有提供节点列表"),
+        save_selection: |_| panic!("测试没有提供选择保存结果"),
+        nodes: |_, _| panic!("测试没有提供节点列表"),
         usage: |_| panic!("测试没有提供用量数据"),
         software_activity: || panic!("测试没有提供软件活跃数据"),
         names: || Ok(AccountNames::new()),
@@ -1275,7 +1375,7 @@ mod tests {
         };
         let ops = SharingOps {
             load: || Ok(config()),
-            monitor: || {
+            monitor: |_| {
                 Ok(Monitor {
                     node_status: "已连接中心".into(),
                     today: 1_001,
@@ -1356,9 +1456,6 @@ mod tests {
         state.toggle(&view);
         view.set_tab(3);
         state.sync_tab(&view);
-        assert!(take_commands(&state).is_empty());
-        state.saved(&view, Ok(config()), None, false);
-        state.sync_tab(&view);
         let Some(first) = take_commands(&state).pop() else {
             panic!("账号页应读取数据");
         };
@@ -1419,7 +1516,6 @@ mod tests {
         for (kind, expected) in [
             (SaveKind::Models, "目录不允许写入"),
             (SaveKind::Limits, "设置不可写"),
-            (SaveKind::Selection, "设置不可写"),
         ] {
             let ops = SharingOps {
                 load: || panic!("保存失败时不应读取设置"),
@@ -1429,6 +1525,18 @@ mod tests {
             assert_eq!(view.status.borrow().as_str(), expected);
             assert_eq!(view.get_capacity().as_str(), "2");
         }
+        state.apply(&view, execute(Command::Save(config(), SaveKind::Selection), &SharingOps {
+            save_selection: |_| Err("该模型已移除".into()),
+            load: || Ok(Config {
+                models: vec!["second".into()],
+                model: "second".into(),
+                selected_model: "second".into(),
+                ..config()
+            }),
+            ..ops
+        }));
+        assert_eq!(view.status.borrow().as_str(), "该模型已移除");
+        assert_eq!(view.get_model().as_str(), "second");
         state.toggle(&view);
         let Some(job @ Command::Share(_)) = take_commands(&state).pop() else {
             panic!("共享开关应请求后台保存");
@@ -1463,7 +1571,7 @@ mod tests {
             panic!("缺少中心测试请求");
         };
         let ops = SharingOps {
-            test_center: |_| (Ok("中心可用".into()), false),
+            test_center: |_| (Ok("中心可用".into()), None),
             load: || panic!("目录未同步时不可覆盖"),
             ..ISOLATED_OPS
         };
@@ -1476,7 +1584,7 @@ mod tests {
             panic!("缺少中心测试请求");
         };
         let ops = SharingOps {
-            test_center: |_| (Ok("目录已同步".into()), true),
+            test_center: |_| (Ok("目录已同步".into()), Some("first".into())),
             load: || {
                 Ok(Config {
                     selected_model: "second".into(),
@@ -1539,8 +1647,8 @@ mod tests {
             row
         }
         let ops = SharingOps {
-            nodes: |_| Ok(("远程统计".into(), vec![node()])),
-            monitor: || {
+            nodes: |_, _| Ok(("远程统计".into(), vec![node()])),
+            monitor: |_| {
                 Ok(Monitor {
                     center: true,
                     nodes: vec![node()],
@@ -1569,7 +1677,7 @@ mod tests {
         view.invoke_select_node_range(5);
         assert_eq!(success().as_deref(), Some("99%"));
         let monitor_revision = state.borrow().codeagent_sharing.monitor_revision;
-        apply(Command::Monitor(monitor_revision));
+        apply(Command::Monitor(monitor_revision, true));
         let report_revision = state.borrow().codeagent_sharing.report_revision;
         assert!(matches!(work(), Some(Command::Names(v)) if v == report_revision));
         view.invoke_select_node_range(-5);
@@ -1626,7 +1734,7 @@ mod tests {
         let rev = state.report_revision;
         assert!(matches!(
             take_commands(&state).as_slice(),
-            [Command::Query(Query::Usage, _, _), Command::Monitor(0)]
+            [Command::Usage(_, _), Command::Role(1)]
         ));
         assert_eq!(view.usage_status.borrow().as_str(), "正在读取中心用量…");
         assert_eq!(state.next_deadline(&view, || now), None);
@@ -1694,7 +1802,8 @@ mod tests {
         view.set_tab(1);
         state.sync_tab(&view);
         let revision = state.report_revision;
-        assert!(view.get_nodes_busy());
+        let monitor_version = state.monitor_revision;
+        assert!(*view.nodes_busy.borrow());
         attempt(
             &mut state,
             &view,
@@ -1713,7 +1822,7 @@ mod tests {
             &mut state,
             &view,
             Reply::Monitor(
-                0,
+                monitor_version,
                 Ok(Monitor {
                     center: true,
                     summary: "本机".into(),
@@ -1729,14 +1838,14 @@ mod tests {
             Reply::Nodes(revision, Ok(("过时".into(), vec![]))),
         );
         assert_eq!(view.summary.borrow().as_str(), "本机");
-        assert!(!view.get_nodes_busy());
+        assert!(!*view.nodes_busy.borrow());
         assert!(state.remote.is_none());
         state.request(&view, Query::Nodes);
         assert_eq!(view.summary.borrow().as_str(), "本机");
         attempt(
             &mut state,
             &view,
-            Reply::Monitor(0, Err("中心停止".into()), None, true),
+            Reply::Monitor(monitor_version, Err("中心停止".into()), None, true),
         );
         assert_eq!(view.nodes_status.borrow().as_str(), "中心停止");
         assert_eq!(view.node_status.borrow().as_str(), "状态未知");
@@ -1745,7 +1854,7 @@ mod tests {
             &mut state,
             &view,
             Reply::Monitor(
-                0,
+                monitor_version,
                 Ok(Monitor {
                     center_status: "启动失败".into(),
                     ..Monitor::default()
@@ -1776,17 +1885,17 @@ mod tests {
         view.set_tab(1);
         state.sync_tab(&view);
         let revision = state.report_revision;
-        assert!(view.get_nodes_busy());
+        assert!(*view.nodes_busy.borrow());
         assert!(matches!(
             take_commands(&state).as_slice(),
-            [Command::Query(Query::Nodes, version, _)] if *version == revision
+            [Command::Nodes(version, _, _)] if *version == revision
         ));
         attempt(
             &mut state,
             &view,
             Reply::Nodes(revision, Err(message.into())),
         );
-        assert!(!view.get_nodes_busy(), "错误态不能继续显示刷新中");
+        assert!(!*view.nodes_busy.borrow(), "错误态不能继续显示刷新中");
         assert!(*view.nodes_failed.borrow());
         assert_eq!(view.nodes_status.borrow().as_str(), message);
         assert!(state.nodes_polled.is_some(), "失败后仍保留后台刷新期限");
@@ -1799,16 +1908,16 @@ mod tests {
         assert!(
             matches!(
                 commands.as_slice(),
-                [Command::Query(Query::Nodes, version, _)] if *version == revision
+                [Command::Nodes(version, _, _)] if *version == revision
             ),
             "后台刷新仍按期限发起"
         );
-        assert!(!view.get_nodes_busy(), "后台刷新不能显示刷新中");
+        assert!(!*view.nodes_busy.borrow(), "后台刷新不能显示刷新中");
         assert!(*view.nodes_failed.borrow(), "后台刷新不能提前清除错误");
         assert_eq!(view.nodes_status.borrow().as_str(), message);
 
         state.refresh_nodes(&view);
-        assert!(view.get_nodes_busy());
+        assert!(*view.nodes_busy.borrow());
         assert!(!*view.nodes_failed.borrow(), "重新检测时进入加载态");
         assert_eq!(view.nodes_status.borrow().as_str(), "");
         let retry = state.report_revision;
@@ -1817,7 +1926,7 @@ mod tests {
         assert!(
             matches!(
                 commands.as_slice(),
-                [Command::Query(Query::Nodes, version, _)] if *version == retry
+                [Command::Nodes(version, _, _)] if *version == retry
             ),
             "后台在途不能阻碍手动重试"
         );
@@ -1826,7 +1935,7 @@ mod tests {
             &view,
             Reply::Nodes(revision, Err("旧错误".into())),
         );
-        assert!(view.get_nodes_busy(), "旧回包不能结束新的加载态");
+        assert!(*view.nodes_busy.borrow(), "旧回包不能结束新的加载态");
         assert!(!*view.nodes_failed.borrow());
         assert_eq!(view.nodes_status.borrow().as_str(), "");
 
@@ -1835,7 +1944,7 @@ mod tests {
             &view,
             Reply::Nodes(retry, Err("仍不可用".into())),
         );
-        assert!(!view.get_nodes_busy());
+        assert!(!*view.nodes_busy.borrow());
         assert!(*view.nodes_failed.borrow());
         assert_eq!(view.nodes_status.borrow().as_str(), "仍不可用");
         assert!(state.nodes_polled.is_some(), "再次失败仍继续后台刷新");
@@ -1859,14 +1968,14 @@ mod tests {
         state.pending_monitor = true;
         state.pump_view(&view, true, || now + NODES_POLL);
 
-        assert!(!view.get_nodes_busy());
+        assert!(!*view.nodes_busy.borrow());
         assert!(*view.nodes_failed.borrow());
         attempt(
             &mut state,
             &view,
             Reply::Nodes(revision, Ok(("恢复".into(), vec![]))),
         );
-        assert!(!view.get_nodes_busy());
+        assert!(!*view.nodes_busy.borrow());
         assert!(!*view.nodes_failed.borrow());
         assert_eq!(view.nodes_status.borrow().as_str(), "");
         assert_eq!(view.summary.borrow().as_str(), "恢复");
@@ -1887,6 +1996,7 @@ mod tests {
                 0,
                 Ok(Monitor {
                     catalog_ws_revision: 7,
+                    catalog_ws_online: true,
                     ..Monitor::default()
                 }),
                 Some(newest.clone()),
@@ -1896,7 +2006,7 @@ mod tests {
         attempt(
             &mut state,
             &view,
-            Reply::Center(probe, Ok("可连接".into()), Some(config())),
+            Reply::Center(Ok("可连接".into()), Some(config()), Some("first".into())),
         );
         assert_eq!(view.models.borrow().row_count(), 3);
         assert_eq!(view.center_test.borrow().as_str(), "可连接");
@@ -1905,7 +2015,7 @@ mod tests {
         attempt(
             &mut state,
             &view,
-            Reply::Center(probe, Err("失败".into()), None),
+            Reply::Center(Err("失败".into()), None, None),
         );
         assert!(*view.catalog_stale.borrow());
         assert!(*view.center_test_failed.borrow());
@@ -1941,6 +2051,57 @@ mod tests {
         );
         assert!(*view.local_test_failed.borrow());
         assert_eq!(view.local_test.borrow().as_str(), "当前模型不可用");
+    }
+
+    #[test]
+    fn selected_model_changing_during_probe_does_not_steal_the_result_or_staleness() {
+        let (mut state, view) = isolated();
+        state.saved(&view, Ok(config()), None, false);
+        state.request(&view, Query::Center);
+        let mut selected = config();
+        selected.selected_model = "second".into();
+        state.saved(&view, Ok(selected.clone()), Some(SaveKind::Selection), false);
+        state.apply(&view, Reply::Center(Ok("7 个可用节点".into()), Some(selected), Some("first".into())));
+        assert_eq!(view.get_model().as_str(), "second");
+        assert!(view.center_test.borrow().is_empty(), "不得把 first 的节点数贴给 second");
+        state.request(&view, Query::Center);
+        let mut first = config();
+        first.selected_model = "first".into();
+        state.saved(&view, Ok(first), Some(SaveKind::Selection), false);
+        state.apply(&view, Reply::Center(Err("连接失败".into()), None, None));
+        assert!(*view.catalog_stale.borrow());
+        assert_eq!(view.center_test.borrow().as_str(), "连接失败");
+    }
+
+    #[test]
+    fn losing_local_center_clears_old_rows_and_reads_the_fixed_remote_address() {
+        let (mut state, view) = isolated();
+        state.active = true;
+        state.config = Some(config());
+        view.set_tab(1);
+        state.sync_tab(&view);
+        state.apply(&view, Reply::Monitor(state.monitor_revision,
+            Ok(Monitor { center: true, summary: "本机在线".into(), ..Monitor::default() }), None, true));
+        assert_eq!(view.summary.borrow().as_str(), "本机在线");
+        let _ = take_commands(&state);
+        state.apply(&view, Reply::Monitor(state.monitor_revision, Ok(Monitor::default()), None, false));
+        assert!(view.summary.borrow().is_empty());
+        assert!(matches!(take_commands(&state).as_slice(), [Command::Nodes(_, _, _)]));
+    }
+
+    #[test]
+    fn switching_tabs_cancels_the_previous_nodes_query() {
+        let (mut state, view) = isolated();
+        state.active = true;
+        state.config = Some(config());
+        view.set_tab(1);
+        state.sync_tab(&view);
+        let Some(Command::Nodes(_, _, cancelled)) = take_commands(&state).pop() else {
+            panic!("进入节点监控时应查询远端");
+        };
+        view.set_tab(0);
+        state.sync_tab(&view);
+        assert!(cancelled.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2047,13 +2208,13 @@ mod tests {
         state.pump_view(&view, true, || now + MONITOR_POLL);
         assert!(matches!(
             take_commands(&state).as_slice(),
-            [Command::Monitor(0)]
+            [Command::Monitor(0, true)]
         ));
         state.monitor_revision = 1;
         state.pump_view(&view, true, || now + NODES_POLL);
         assert!(matches!(
             take_commands(&state).as_slice(),
-            [Command::Query(Query::Nodes, 0, _)]
+            [Command::Nodes(0, _, _)]
         ));
         attempt(
             &mut state,
@@ -2065,7 +2226,7 @@ mod tests {
         state.pump_view(&view, true, || now + MONITOR_POLL + MONITOR_POLL);
         assert!(matches!(
             take_commands(&state).as_slice(),
-            [Command::Monitor(1)]
+            [Command::Monitor(1, true)]
         ));
     }
 }

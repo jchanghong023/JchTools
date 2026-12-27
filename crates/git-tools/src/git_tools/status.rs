@@ -156,7 +156,10 @@ pub(super) fn inspect_with(git: &dyn GitRunner, repo: &Path) -> Result<RepoInfo>
     let operation = || format!("检查 Git 仓库目录「{}」（git rev-parse --show-toplevel）", repo.display());
     let out = git
         .run(repo, &["rev-parse", "--show-toplevel"])
-        .with_context(operation)?;
+        .with_context(|| format!(
+            "{}失败：无法运行 Git，请安装或修复 Git for Windows，并确认系统 PATH 中的 git.exe 可用",
+            operation()
+        ))?;
     if !out.success {
         let stderr = output_text(&out.stderr);
         let stdout = output_text(&out.stdout);
@@ -175,7 +178,17 @@ pub(super) fn inspect_with(git: &dyn GitRunner, repo: &Path) -> Result<RepoInfo>
     if let Some(note) = out.truncation_note() {
         bail!("{}输出不完整：{note}；拒绝解析", operation());
     }
-    let root = PathBuf::from(output_text(&out.stdout).trim());
+    let root = PathBuf::from(output_text(&out.stdout).trim_end_matches(['\r', '\n']));
+    let selected = repo.canonicalize().context("无法确认所选目录的实际位置")?;
+    let worktree = root.canonicalize().context("无法确认 Git 工作树的实际位置")?;
+    if !selected.starts_with(&worktree) {
+        bail!(
+            "Git 解析出的工作树「{}」不属于所选目录所在的项目「{}」；\
+             请检查继承的 GIT_DIR / GIT_WORK_TREE 后重试，未写入仓库或联网",
+            root.display(),
+            repo.display()
+        );
+    }
     let branch = git
         .run_ok(repo, &["symbolic-ref", "--short", "HEAD"])
         .map_err(|_| {

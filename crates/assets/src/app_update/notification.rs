@@ -23,38 +23,69 @@ pub fn accept_activation(mut args: impl Iterator<Item = OsString>) -> bool {
     if args.next().is_some() {
         return false;
     }
-    verify_activation(uri).is_some_and(|version| ACTIVATION.set(version).is_ok())
+    verify_activation(uri)
+        .inspect_err(|reason| tracing::warn!(event = "update_notification_unavailable", %reason))
+        .ok()
+        .flatten()
+        .is_some_and(|version| ACTIVATION.set(version).is_ok())
 }
 
 /// 在实际处理窗口凭票，转发端不得提前消耗安装票据。
-pub fn verify_activation(uri: &str) -> Option<String> {
+pub fn verify_activation(uri: &str) -> Result<Option<String>, String> {
     verify_activation_with(uri, directory)
 }
 
 fn verify_activation_with(
     uri: &str,
     directory: impl FnOnce() -> Result<std::path::PathBuf, String>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     if uri == ABOUT {
-        Some(String::new())
+        Ok(Some(String::new()))
     } else {
-        consume(&directory().ok()?, uri)
+        consume(&directory()?, uri)
     }
 }
 
-fn consume(dir: &Path, uri: &str) -> Option<String> {
-    let ticket = uri.strip_prefix(INSTALL)?;
-    let (version, nonce) = ticket.split_once('/')?;
-    if !valid_version(version) || Uuid::parse_str(nonce).is_err() {
-        return None;
+fn consume(dir: &Path, uri: &str) -> Result<Option<String>, String> {
+    consume_with(dir, uri, std::thread::sleep)
+}
+
+fn consume_with(
+    dir: &Path,
+    uri: &str,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<Option<String>, String> {
+    let Some((ticket, (version, nonce))) = uri.strip_prefix(INSTALL)
+        .and_then(|ticket| ticket.split_once('/').map(|parts| (ticket, parts))) else {
+        return Ok(None);
+    };
+    // 只为已匹配的旧票据让位；持锁后二次核对，仍只允许一个入口消费。
+    let matches_ticket = || fs::read_to_string(dir.join(TICKET)).is_ok_and(|saved| saved == ticket);
+    if !valid_version(version) || Uuid::parse_str(nonce).is_err() || !matches_ticket() {
+        return Ok(None);
     }
-    let _guard = lock(dir).ok()??;
-    if fs::read_to_string(dir.join(TICKET)).ok()? != ticket {
-        return None;
+    let _guard = match lock(dir)? {
+        Some(guard) => guard,
+        None => {
+            let _waiting = super::installation::InstallWait::begin(dir, super::NOTIFICATION_WAIT).ok();
+            let mut acquired = None;
+            // 转发入口的 IPC 响应预算为 3 秒；把等待留在同一条请求中。
+            for _ in 0..20 {
+                wait(std::time::Duration::from_millis(100));
+                acquired = lock(dir)?;
+                if acquired.is_some() {
+                    break;
+                }
+            }
+            acquired.ok_or("更新缓存正忙，请稍后重试")?
+        }
+    };
+    if !matches_ticket() {
+        return Ok(None);
     }
     // 只撤销动作，不清除通知历史；安装入口仍会重验就绪版本和实际文件。
-    store(dir, TICKET, version.as_bytes()).ok()?;
-    Some(version.to_owned())
+    store(dir, TICKET, version.as_bytes())?;
+    Ok(Some(version.to_owned()))
 }
 
 fn valid_version(version: &str) -> bool {
@@ -111,10 +142,10 @@ mod tests {
             format!("{current}/other"),
             ABOUT.to_owned(),
         ] {
-            assert_eq!(consume(dir, &invalid), None);
+            assert_eq!(consume(dir, &invalid)?, None);
         }
-        assert_eq!(consume(dir, &current).as_deref(), Some("1.0.2"));
-        assert_eq!(consume(dir, &current), None);
+        assert_eq!(consume(dir, &current)?.as_deref(), Some("1.0.2"));
+        assert_eq!(consume(dir, &current)?, None);
         assert_eq!(fs::read_to_string(dir.join(TICKET)).unwrap(), "1.0.2");
         Ok(())
     }
@@ -159,10 +190,10 @@ mod tests {
             "jchtools-update:install/1.0.0/not-a-uuid",
             "other:install/1.0.0/123e4567-e89b-12d3-a456-426614174000",
         ] {
-            assert_eq!(consume(dir, bad), None, "{bad}");
+            assert_eq!(consume(dir, bad)?, None, "{bad}");
         }
         // ABOUT 协议不触碰缓存目录即可识别；安装票据在无缓存目录时不可达。
-        assert_eq!(verify_activation(ABOUT), Some(String::new()));
+        assert_eq!(verify_activation(ABOUT)?, Some(String::new()));
         Ok(())
     }
 
@@ -171,15 +202,18 @@ mod tests {
         let tmp = tempfile::tempdir().map_err(super::super::io_error)?;
         let dir = tmp.path();
         let uri = legacy_ticket(dir, "3.2.1")?;
-        assert_eq!(verify_activation_with(&uri, || Err("缓存不可用".into())), None);
+        assert!(verify_activation_with(&uri, || Err("缓存不可用".into())).is_err());
         let guard = lock(dir)?.ok_or("未取得更新锁")?;
-        assert_eq!(verify_activation_with(&uri, || Ok(dir.to_owned())), None);
-        drop(guard);
+        let mut guard = Some(guard);
+        assert_eq!(consume_with(dir, &uri, |_| {}).unwrap_err(), "更新缓存正忙，请稍后重试");
         assert_eq!(
-            verify_activation_with(&uri, || Ok(dir.to_owned())).as_deref(),
+            consume_with(dir, &uri, |_| {
+                assert!(fs::read_to_string(dir.join(TICKET)).unwrap().contains('/'));
+                drop(guard.take());
+            })?.as_deref(),
             Some("3.2.1")
         );
-        assert_eq!(verify_activation_with(&uri, || Ok(dir.to_owned())), None);
+        assert_eq!(verify_activation_with(&uri, || Ok(dir.to_owned()))?, None);
         Ok(())
     }
 
@@ -189,7 +223,7 @@ mod tests {
         let dir = tmp.path();
         let uri = legacy_ticket(dir, "3.2.1")?;
         assert!(!shown_at(dir, "3.2.1")?);
-        assert_eq!(consume(dir, &uri).as_deref(), Some("3.2.1"));
+        assert_eq!(consume(dir, &uri)?.as_deref(), Some("3.2.1"));
         assert!(!shown_at(dir, "3.2.1")?, "旧通知失败也可能留下版本号");
         fs::create_dir(dir.join(SHOWN)).map_err(super::super::io_error)?;
         assert!(mark_at(dir, "3.2.1").is_err());
@@ -200,7 +234,7 @@ mod tests {
         assert!(!shown_at(dir, "3.2.2")?);
         mark_at(dir, "3.2.2")?;
         assert!(shown_at(dir, "3.2.2")?);
-        assert_eq!(consume(dir, &uri), None);
+        assert_eq!(consume(dir, &uri)?, None);
         Ok(())
     }
 }

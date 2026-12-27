@@ -4,6 +4,7 @@ use super::{
     ui_pump::PumpView, ActionKind, Event, EventSender, Ordering, Path, PathBuf, PlanQuery, PlanRow,
     PlanSnapshot, Rc, UiPump, VecModel,
 };
+use super::ui_state::organizer_plan_matches_draft;
 use jchtools_file_core::model::Action;
 
 pub(super) fn recompute_plan_async(out: EventSender, path: PathBuf) {
@@ -67,6 +68,9 @@ impl UiPump {
             return;
         }
         s.pending_selection = s.pending_selection.saturating_sub(1);
+        if !organizer_plan_matches_draft(&s) {
+            return;
+        }
         if let Some(error) = error {
             ui.set_error_text(error.into());
         }
@@ -95,6 +99,9 @@ impl UiPump {
             return;
         }
         s.plan_recompute_inflight = s.plan_recompute_inflight.saturating_sub(1);
+        if !organizer_plan_matches_draft(&s) {
+            return;
+        }
         s.plan_page_pending = true;
         let cancelled = match result {
             Ok(cancelled) => cancelled,
@@ -110,7 +117,7 @@ impl UiPump {
         }
         if cancelled > 0 && !ui.get_busy() {
             ui.set_status(
-                format!("已按取消的勾选重算：{cancelled} 个依赖项失效，转为未勾选").into(),
+                format!("已更新受选择影响的 {cancelled} 项，请查看计划行及其原因").into(),
             );
         }
         // cancelled=0 也重载：连续勾选及失败行均以 DB 真值呈现。
@@ -217,6 +224,7 @@ impl UiPump {
             && s.pending_selection == 0
             && s.plan_recompute_inflight == 0
             && !s.plan_recompute_failed
+            && organizer_plan_matches_draft(&s)
             && s.task.as_ref() == Some(&path)
         {
             ui.apply_plan_readiness(&s, snapshot);
@@ -255,6 +263,7 @@ impl UiPump {
             || s.plan_recompute_inflight != 0
             || s.plan_recompute_failed
             || s.plan_page_pending
+            || !organizer_plan_matches_draft(&s)
         {
             return;
         }

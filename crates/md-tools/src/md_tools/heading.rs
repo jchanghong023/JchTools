@@ -7,6 +7,8 @@ use std::io::Write;
 pub(super) struct HeadingShift {
     /// 打开的 fenced code block：（fence 字符，开始长度）
     fence: Option<(u8, usize)>,
+    /// 列表项和引用中的围栏随容器结束；保留连续行所需的前缀。
+    containers: Vec<Container>,
     /// 暂缓输出的普通文本行（可能是 Setext 标题文本）：（行体， 行尾字节）
     pending: Option<(Vec<u8>, Vec<u8>)>,
     /// 是否写出过任何字节（空文件判定）
@@ -31,6 +33,71 @@ fn split_ending(raw: &[u8]) -> (&[u8], &[u8]) {
 fn leading_spaces(body: &[u8]) -> usize {
     body.iter().take_while(|&&b| b == b' ').count()
 }
+
+#[derive(Clone, Copy)]
+enum Container {
+    Quote,
+    List(usize),
+}
+
+fn quote_prefix(body: &[u8]) -> Option<&[u8]> {
+    let indent = leading_spaces(body);
+    let quoted = (indent <= 3).then_some(&body[indent..])?.strip_prefix(b">")?;
+    Some(quoted.strip_prefix(b" ").or_else(|| quoted.strip_prefix(b"\t")).unwrap_or(quoted))
+}
+
+fn list_prefix(body: &[u8]) -> Option<usize> {
+    let indent = leading_spaces(body);
+    if indent > 3 {
+        return None;
+    }
+    let rest = &body[indent..];
+    let marker_len = match rest.first()? {
+        b'-' | b'+' | b'*' => 1,
+        b'0'..=b'9' => {
+            let end = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            if end > 9 || !matches!(rest.get(end), Some(b'.' | b')')) {
+                return None;
+            }
+            end + 1
+        }
+        _ => return None,
+    };
+    let tail = &rest[marker_len..];
+    if tail.is_empty() {
+        return Some(indent + marker_len);
+    }
+    let spaces = leading_spaces(tail);
+    if spaces == 0 {
+        return None;
+    }
+    let padding = if spaces <= 4 { spaces } else { 1 };
+    Some(indent + marker_len + padding)
+}
+
+fn in_container(body: &[u8], container: Container) -> Option<&[u8]> {
+    match container {
+        Container::Quote => quote_prefix(body),
+        Container::List(indent) => {
+            if is_blank(body) {
+                return Some(&[]);
+            }
+            let mut columns = 0;
+            for (index, byte) in body.iter().enumerate() {
+                columns += match byte {
+                    b' ' => 1,
+                    b'\t' => 4 - columns % 4,
+                    _ => break,
+                };
+                if columns >= indent {
+                    return Some(&body[index + 1..]);
+                }
+            }
+            None
+        }
+    }
+}
+
 
 /// ATX 标题（M-05）：缩进至多三格、1~6 个 `#` 且后接空格/制表符/行尾。
 /// 返回（缩进长度， `#` 数量， `#` 之后的内容）。
@@ -63,7 +130,8 @@ fn parse_fence(body: &[u8]) -> Option<(u8, usize)> {
         return None;
     }
     let count = rest.iter().take_while(|&&b| b == first).count();
-    (count >= 3).then_some((first, count))
+    // 反引号围栏的信息串不能再含反引号；同一行闭合的 code span 不是块。
+    (count >= 3 && (first != b'`' || !rest[count..].contains(&b'`'))).then_some((first, count))
 }
 
 /// 当前行是否为闭合 fence：与开始 fence 同字符、长度不小于开始长度、之后仅空格或制表符。
@@ -119,8 +187,8 @@ fn is_blank(body: &[u8]) -> bool {
 /// 其后的下划线行按原样内容（thematic break 等）输出。
 fn is_block_start(body: &[u8]) -> bool {
     let indent = leading_spaces(body);
-    if indent >= 4 {
-        return true; // 缩进代码块
+    if indent >= 4 || body.get(indent) == Some(&b'\t') {
+        return true; // 制表符也会把缩进推进到代码块宽度
     }
     let rest = trim_trailing_spaces(&body[indent..]);
     let Some(&first) = rest.first() else {
@@ -169,16 +237,28 @@ fn is_block_start(body: &[u8]) -> bool {
 impl HeadingShift {
     pub(super) fn feed(&mut self, raw: &[u8], out: &mut impl Write) -> Result<()> {
         let (body, ending) = split_ending(raw);
-        if let Some(fence) = self.fence {
-            out.write_all(raw)
-                .with_context(|| "写合并输出失败（代码块行）".to_string())?;
-            self.wrote_any = true;
-            self.ended_newline = !ending.is_empty();
-            if is_fence_close(body, fence) {
-                self.fence = None;
-            }
-            return Ok(());
+        let mut nested = body;
+        let mut continued = 0;
+        for &container in &self.containers {
+            let Some(rest) = in_container(nested, container) else {
+                break;
+            };
+            nested = rest;
+            continued += 1;
         }
+
+        if let Some(fence) = self.fence.take() {
+            if continued == self.containers.len() {
+                out.write_all(raw).context("写合并输出失败（代码块行）")?;
+                self.wrote_any = true;
+                self.ended_newline = !ending.is_empty();
+                if !is_fence_close(nested, fence) {
+                    self.fence = Some(fence);
+                }
+                return Ok(());
+            }
+        }
+        self.containers.truncate(continued);
         // 暂缓文本行的处置：下一行是 Setext 下划线则合并为标题，否则原样补写（M-05）
         if let Some((text, pending_ending)) = self.pending.take() {
             if let Some(level) = setext_level(body) {
@@ -191,7 +271,18 @@ impl HeadingShift {
             self.wrote_any = true;
             self.ended_newline = !pending_ending.is_empty();
         }
-        if let Some(fence) = parse_fence(body) {
+        while !nested.is_empty() {
+            if let Some(rest) = quote_prefix(nested) {
+                self.containers.push(Container::Quote);
+                nested = rest;
+            } else if let Some(prefix) = list_prefix(nested) {
+                self.containers.push(Container::List(prefix + usize::from(prefix == nested.len())));
+                nested = &nested[prefix..];
+            } else {
+                break;
+            }
+        }
+        if let Some(fence) = parse_fence(nested) {
             out.write_all(raw)
                 .with_context(|| "写合并输出失败（fence 行）".to_string())?;
             self.wrote_any = true;
@@ -248,6 +339,16 @@ impl HeadingShift {
             .and_then(|()| {
                 if !content.is_empty() {
                     out.write_all(b" ")?;
+                    let end = content.iter().rposition(|byte| !matches!(byte, b' ' | b'\t'));
+                    if let Some(end) = end.filter(|&end| content[end] == b'#') {
+                        let start = content[..=end].iter().rposition(|&byte| byte != b'#');
+                        if start.is_none_or(|start| matches!(content[start], b' ' | b'\t')) {
+                            out.write_all(&content[..end])?;
+                            out.write_all(b"\\")?;
+                            out.write_all(&content[end..])?;
+                            return Ok(());
+                        }
+                    }
                     out.write_all(content)?;
                 }
                 Ok(())
@@ -260,6 +361,24 @@ impl HeadingShift {
         }
         self.ended_newline = true;
         self.wrote_any = true;
+        Ok(())
+    }
+
+    /// 顶层未闭合围栏在原文可由 EOF 结束；拼接下一文件前补显式闭合。
+    /// 引用/列表的围栏会由下一文件的顶层标题隐式结束，不改动其原始内容。
+    pub(super) fn separate_next_file(&self, out: &mut impl Write) -> Result<()> {
+        if self.containers.is_empty() {
+            if let Some((marker, len)) = self.fence {
+                let block = [marker; 64];
+                let mut remaining = len;
+                while remaining > 0 {
+                    let count = remaining.min(block.len());
+                    out.write_all(&block[..count]).context("写合并输出失败（文件末尾代码围栏）")?;
+                    remaining -= count;
+                }
+                out.write_all(b"\n").context("写合并输出失败（文件末尾代码围栏）")?;
+            }
+        }
         Ok(())
     }
 

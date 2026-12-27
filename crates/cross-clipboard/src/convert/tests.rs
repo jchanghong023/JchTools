@@ -304,7 +304,7 @@ fn clipboard_png_rejects_zero_overflow_and_short_pixel_buffers() {
 #[test]
 fn ocr_rejects_empty_image_before_touching_runtime() {
     assert_eq!(
-        ocr_bytes(&[], &AtomicBool::new(false)).unwrap_err(),
+        ocr_bytes(&[], &AtomicBool::new(false), &mut None).unwrap_err(),
         "图片为空"
     );
 }
@@ -320,6 +320,12 @@ pub(super) mod engine {
     };
     use serde_json::Value;
     use std::{cell::RefCell, collections::VecDeque};
+
+    pub(in crate::convert) struct RuntimeLease;
+
+    pub(in crate::convert) fn runtime_work_lease() -> Result<RuntimeLease, String> {
+        Ok(RuntimeLease)
+    }
 
     pub(in crate::convert) struct Fixture {
         pub root: Result<PathBuf, String>,

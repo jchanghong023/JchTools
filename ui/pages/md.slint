@@ -5,6 +5,7 @@ import { ComboBox } from "std-widgets.slint";
 
 export component MdPage inherits VerticalLayout {
     in property <bool> busy;
+    in property <bool> md-running;
     in property <int> confirm-kind;
     in property <string> md-split-error;
     in property <int> md-subpage;
@@ -111,17 +112,17 @@ export component MdPage inherits VerticalLayout {
     VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
         Panel { height: 1px; appearance: PanelStyle.divider; }
         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-            Dot { tone: root.busy ? Tone.accent : Tone.quiet; }
+            Dot { tone: root.md-running ? Tone.accent : Tone.quiet; }
             VerticalLayout { horizontal-stretch: 1; min-width: 0px;
                 Label { text: root.status; overflow: elide; emphasized: true; }
                 Muted { text: root.metrics; wrap: no-wrap; overflow: elide; }
             }
-            if root.busy: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
+            if root.md-running: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
             if !root.busy && root.md-subpage == 0: AppButton { text: "开始合并"; primary: true; icon: 10;
                 enabled: root.md-input-dir != "" && root.confirm-kind == 0; clicked => { root.md-merge-start(); } }
             if !root.busy && root.md-subpage == 1: AppButton { text: "开始拆分"; primary: true; icon: 10;
                 enabled: root.md-split-file != "" && root.md-split-error == "" && root.confirm-kind == 0; clicked => { root.md-split-start(); } }
         }
-        if root.busy: ProgressBar { progress: root.progress; }
+        if root.md-running: ProgressBar { progress: root.progress; }
     }
 }

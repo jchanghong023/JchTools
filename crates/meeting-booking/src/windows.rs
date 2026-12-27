@@ -272,7 +272,13 @@ impl Transport for Http {
         *self = Self::new()?;
         Ok(())
     }
-    fn request(&mut self, url: &url::Url, headers: &str, body: Option<&[u8]>) -> Reply<Response> {
+    fn request(
+        &mut self,
+        url: &url::Url,
+        headers: &str,
+        body: Option<&[u8]>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Reply<Response> {
         tracing::debug!(event="meeting_transport_started", target=%url.origin().ascii_serialization(), method=if body.is_some() { "POST" } else { "GET" }, proxy_mode="direct", access_type=WINHTTP_ACCESS_TYPE_NO_PROXY, "开始 WinHTTP 请求");
         let host = wide(url.host_str().ok_or(Error::Redirect)?);
         let port = url.port_or_known_default().ok_or(Error::Redirect)?;
@@ -315,6 +321,10 @@ impl Transport for Http {
         let len = u32::try_from(body.map_or(0, <[u8]>::len)).map_err(|_| Error::Protocol)?;
         let data = body.map_or(null(), |s| s.as_ptr().cast());
         let headers = wide(headers);
+        // 请求已准备完成，发送前才交由调用者裁决是否允许发送。
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
         // SAFETY: 请求头以零结尾，data 指向 len 字节，直到接收完成均有效。
         check(
             unsafe { WinHttpSendRequest(h.0, headers.as_ptr(), u32::MAX, data, len, len, 0) },
@@ -360,6 +370,20 @@ impl Transport for Http {
             status,
             "已收到 HTTP 响应"
         );
+        // 限流已由状态码确认，重试时间取自响应头；正文中断不能改变这次结果。
+        if status == 429 {
+            tracing::info!(
+                event = "meeting_transport_rate_limited",
+                status,
+                body_read = false,
+                "已收到限流响应头，不读取正文"
+            );
+            return Ok(Response {
+                status,
+                headers,
+                body: serde_json::Value::Null,
+            });
+        }
         let mut result = Vec::new();
         let mut chunk = [0u8; 8192];
         let started = std::time::Instant::now();

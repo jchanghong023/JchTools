@@ -462,6 +462,107 @@ fn install_wait_marker_yields_and_body_budget_scales_with_size() {
     assert!(body_budget(1024 * 1024 * 1024) > Duration::from_mins(30));
 }
 
+#[test]
+fn installer_wait_interrupts_an_in_flight_check_before_releasing_update_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let cancel = AtomicBool::new(false);
+    let guard = crate::app_update::lock(dir).unwrap().unwrap();
+    let (interrupted, wake) = std::sync::mpsc::channel();
+    let ensure = || ensure_checking(dir, &cancel);
+    let result = with_check_cancellation(&ensure, || interrupted.send(()).unwrap(), || {
+        // The fake HTTP transport cannot return until the cancellation callback closes it.
+        fs::write(dir.join(super::super::INSTALL_WAIT), b"install").unwrap();
+        wake.recv_timeout(Duration::from_secs(2)).unwrap();
+        ensure()
+    });
+    assert_eq!(result.unwrap_err(), super::super::INSTALL_YIELD);
+    drop(guard);
+    assert!(crate::app_update::lock(dir).unwrap().is_some());
+}
+
+#[test]
+fn package_retry_reuses_index_coordinate_and_request_id_without_second_direct_attempt() {
+    use ureq::{http::Response, Body};
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    for already_direct in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut requests = Vec::new();
+        let result = check_repository(
+            temp.path(),
+            &AtomicBool::new(false),
+            |_, _| {},
+            || system_proxy::SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), None),
+            || Some("CNB".into()),
+            &mut |download, _, id, _| {
+                let path = download.url().to_owned();
+                let is_index = path.ends_with(".json");
+                if !is_index && already_direct {
+                    assert!(download.fallback_once(), "模拟公共客户端已用掉直连机会");
+                }
+                requests.push((path, id.to_owned(), download.route()));
+                Ok(Response::new(if is_index {
+                    Body::builder().data(index(NEXT, PAYLOAD).to_string())
+                } else if already_direct || download.endpoint().is_some() {
+                    Body::builder().reader(Broken)
+                } else {
+                    Body::builder().data(PAYLOAD.to_vec())
+                }))
+            },
+        );
+        assert_eq!(requests[0].2, "proxy");
+        assert!(requests[0].0.ends_with(".json"));
+        assert!(requests[1].0.ends_with(".exe"));
+        if already_direct {
+            assert!(result.unwrap_err().contains("读取安装包失败"));
+            assert_eq!(requests.len(), 2, "已经回退后的流中断不得产生第三个请求");
+        } else {
+            assert_eq!(result.unwrap().as_deref(), Some(NEXT));
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1].2, "proxy");
+            assert_eq!(requests[2].2, "direct_fallback");
+            assert_eq!((&requests[1].0, &requests[1].1), (&requests[2].0, &requests[2].1));
+            assert_ne!(requests[0].1, requests[1].1);
+        }
+    }
+}
+
+#[test]
+fn wrong_center_content_length_is_rejected_before_body_is_read() {
+    use ureq::{http::Response, Body};
+    struct MustNotRead;
+    impl Read for MustNotRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("已知长度不匹配时不能读取正文");
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let error = check_repository(
+        temp.path(),
+        &AtomicBool::new(false),
+        |_, _| panic!("不能开始写入不匹配的安装包"),
+        system_proxy::SystemProxy::default,
+        || None,
+        &mut |download, _, _, _| {
+            if download.url().ends_with(".json") {
+                Ok(Response::new(Body::builder().data(index(NEXT, PAYLOAD).to_string())))
+            } else {
+                Ok(Response::builder()
+                    .header("Content-Length", (PAYLOAD.len() + 1).to_string())
+                    .body(Body::builder().reader(MustNotRead)).unwrap())
+            }
+        },
+    ).unwrap_err();
+    assert!(error.contains("长度与正式版清单不符"), "{error}");
+    assert!(!temp.path().join("installer.part").exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn proxy_body_failure_retries_direct_once_and_reports_both_failures() {

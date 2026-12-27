@@ -20,12 +20,23 @@ enum BypassRule {
     Exact(String),
 }
 
+/// 注册表配置的已知状态；不可读取不能当作已确认缺失。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadStatus {
+    Present,
+    Missing,
+    #[default]
+    Unavailable,
+}
+
 /// Windows 当前用户手动系统代理的快照（P-09）。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SystemProxy {
     enabled: bool,
-    /// 各协议实际可用的代理端点，统一为 `http://host:port`（HTTP 代理，含
-    /// CONNECT）或 `socks5://host:port`（SOCKS 条目）；只用于本模块选路。
+    enable_status: ReadStatus,
+    server_status: ReadStatus,
+    override_status: ReadStatus,
+    /// 各协议实际可用的代理端点，统一为 `http://host:port` 或 `socks5://host:port`。
     http: Option<String>,
     https: Option<String>,
     socks: Option<String>,
@@ -56,6 +67,17 @@ impl SystemProxy {
             .any(|rule| matches!(rule, BypassRule::NoLoopback));
         let mut proxy = SystemProxy {
             enabled: enable != 0,
+            enable_status: ReadStatus::Present,
+            server_status: if server.is_some() {
+                ReadStatus::Present
+            } else {
+                ReadStatus::Missing
+            },
+            override_status: if override_list.is_some() {
+                ReadStatus::Present
+            } else {
+                ReadStatus::Missing
+            },
             bypass,
             local,
             no_loopback,
@@ -134,6 +156,43 @@ impl SystemProxy {
         self.enabled && (self.http.is_some() || self.https.is_some() || self.socks.is_some())
     }
 
+    pub fn enable_read_status(&self) -> ReadStatus {
+        self.enable_status
+    }
+
+    pub fn server_read_status(&self) -> ReadStatus {
+        self.server_status
+    }
+
+    pub fn override_read_status(&self) -> ReadStatus {
+        self.override_status
+    }
+
+    /// 返回未考虑目标例外时实际选择的代理；停用时不返回端点。
+    pub fn proxy_for_scheme(&self, scheme: &str) -> Option<&str> {
+        if !self.enabled {
+            return None;
+        }
+        if scheme.eq_ignore_ascii_case("https") {
+            self.https
+                .as_deref()
+                .or(self.socks.as_deref())
+                .or(self.http.as_deref())
+        } else if scheme.eq_ignore_ascii_case("http") {
+            self.http
+                .as_deref()
+                .or(self.socks.as_deref())
+                .or(self.https.as_deref())
+        } else {
+            None
+        }
+    }
+
+    /// 返回可用 SOCKS 条目，不受手动代理开关影响。
+    pub fn configured_socks_endpoint(&self) -> Option<&str> {
+        self.socks.as_deref()
+    }
+
     // 覆盖 PM-01：仅供代理管理页只读展示与期望值生成；停用或无效的注册表条目
     // 也返回保存的文本，选路始终使用内部已解析的有效端点。
     pub fn http_endpoint(&self) -> Option<&str> {
@@ -171,14 +230,14 @@ impl SystemProxy {
             "选择手动代理"
         );
         let target = split_scheme_host(url);
-        let matched = target.as_ref().and_then(|(_, host)| {
+        let matched = target.as_ref().and_then(|(scheme, host, port)| {
             self.bypass
                 .iter()
-                .find(|rule| rule_matches(rule, host))
+                .find(|rule| rule_matches(rule, scheme, host, *port))
                 .map(rule_log_value)
                 .or_else(|| {
                     (self.local && !self.no_loopback && is_loopback_host(host))
-                        .then(|| host.clone())
+                        .then(|| (*host).to_owned())
                 })
         });
         let (reason, endpoint) = match target {
@@ -186,19 +245,13 @@ impl SystemProxy {
             _ if !self.is_enabled() => ("no_usable_endpoint", None),
             None => ("invalid_target", None),
             Some(_) if matched.is_some() => ("bypass", None),
-            Some((scheme, _)) if scheme == "https" => (
-                "https_socks_http",
-                self.https
-                    .as_ref()
-                    .or(self.socks.as_ref())
-                    .or(self.http.as_ref()),
-            ),
-            Some(_) => (
-                "http_socks_https",
-                self.http
-                    .as_ref()
-                    .or(self.socks.as_ref())
-                    .or(self.https.as_ref()),
+            Some((scheme, _, _)) => (
+                if scheme.eq_ignore_ascii_case("https") {
+                    "https_socks_http"
+                } else {
+                    "http_socks_https"
+                },
+                self.proxy_for_scheme(scheme),
             ),
         };
         let rule = matched;
@@ -211,11 +264,11 @@ impl SystemProxy {
             } else {
                 "direct"
             },
-            endpoint = endpoint.map(|value| crate::logging::proxy_authority(value)),
+            endpoint = endpoint.map(crate::logging::proxy_authority),
             elapsed_ms = crate::logging::elapsed_ms(started),
             "系统代理候选选择完成"
         );
-        endpoint.cloned()
+        endpoint.map(str::to_owned)
     }
 }
 
@@ -233,11 +286,23 @@ use crate::RegistryQuery;
 fn read_values(query: RegistryQuery) -> SystemProxy {
     let _scope = crate::logging::operation_span("system_proxy", "read").entered();
     let path = wide_null(INTERNET_KEY);
-    let enable = read_registry_dword(query, &path, "ProxyEnable").unwrap_or(0);
+    let enable = read_registry_dword(query, &path, "ProxyEnable");
     let server = read_registry_string(query, &path, "ProxyServer");
     let override_list = read_registry_string(query, &path, "ProxyOverride");
-    let result =
-        SystemProxy::from_registry_values(enable, server.as_deref(), override_list.as_deref());
+    let enable_status = read_status(&enable);
+    let server_status = read_status(&server);
+    let override_status = read_status(&override_list);
+    let enable = enable.unwrap_or(0);
+    let result = SystemProxy {
+        enable_status,
+        server_status,
+        override_status,
+        ..SystemProxy::from_registry_values(
+            enable,
+            server.as_deref().ok(),
+            override_list.as_deref().ok(),
+        )
+    };
     tracing::info!(
         event = "proxy_settings_loaded",
         enable,
@@ -265,25 +330,23 @@ pub fn read() -> SystemProxy {
     SystemProxy::default()
 }
 
-/// 从 URL 拆出 (scheme, host)：host 小写并去掉结尾 FQDN 点；带端口、IPv6
-/// 字面量与 userinfo 的常见形态都可解析，解析不出 host 返回 `None`。
-fn split_scheme_host(url: &str) -> Option<(String, String)> {
+/// 从 HTTP(S) URL 提取协议、主机和实际端口（省略端口时使用协议默认值）。
+fn split_scheme_host(url: &str) -> Option<(&str, &str, u16)> {
     let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    let host = if let Some(literal) = host_port.strip_prefix('[') {
-        literal.split(']').next().unwrap_or(literal)
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
-    let host = host.trim_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        None
-    } else {
-        Some((scheme.to_ascii_lowercase(), host))
-    }
+    let (host, port) = split_host_port(host_port)?;
+    let host = host.trim_end_matches('.');
+    (!host.is_empty()).then_some((scheme, host, port.unwrap_or(default_port)))
 }
 
 /// 兼容带协议前缀的手动代理。禁止把凭据、路径或不同传输协议拼入代理 URL。
@@ -331,55 +394,74 @@ fn parse_override(override_list: Option<&str>) -> Vec<BypassRule> {
         .collect()
 }
 
-/// 例外条目到 URL 侧主机比对口径的规范化：`[::1]` / `[::1]:8080` 去方括号得
-/// 裸 IPv6 主机 `::1`（方括号内按 IPv6 字面量处理，不再剥端口段）；无方括号
-/// 时仅当形如 `主机:数字端口` 才剥端口，含多个冒号的裸 IPv6 与其他形态原样
-/// 返回（保守不命中）。括号不成对的畸形条目原样返回。
-fn override_host(entry: &str) -> &str {
-    if let Some(rest) = entry.strip_prefix('[') {
-        if let Some((host, _tail)) = rest.split_once(']') {
-            return host;
+/// 方括号内是 IPv6 字面量；裸 IPv6 例外不带端口。畸形限定不退化为无端口例外。
+fn split_host_port(value: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if tail.is_empty() {
+            return Some((host, None));
         }
-        return entry;
-    }
-    match entry.split_once(':') {
-        Some((host, port))
-            if !host.is_empty()
-                && !host.contains(':')
-                && !port.is_empty()
-                && port.chars().all(|char| char.is_ascii_digit()) =>
-        {
-            host
+        (host, tail.strip_prefix(':')?)
+    } else if let Some((host, port)) = value.split_once(':') {
+        if port.contains(':') {
+            return Some((value, None));
         }
-        _ => entry,
+        (host, port)
+    } else {
+        return Some((value, None));
+    };
+    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
+    Some((host, Some(port.parse().ok()?)))
 }
 
-/// 单条例外规则对目标主机是否命中（host 已小写、不含端口）。`*.suffix` 是
-/// 最常见形态，按 WinInet 语义要求点边界（`xcorp.example` 不命中
-/// `*.corp.example`）；`*` 在其他位置的条目退化为通用通配匹配。
-fn rule_matches(rule: &BypassRule, host: &str) -> bool {
-    match rule {
-        BypassRule::Local => !host.contains(['.', ':']),
-        BypassRule::NoLoopback => false,
-        BypassRule::Pattern(pattern) => {
-            if let Some(suffix) = pattern
-                .strip_prefix("*.")
-                .filter(|suffix| !suffix.contains('*'))
-            {
-                let suffix = suffix.trim_end_matches('.');
-                host == suffix || host.ends_with(&format!(".{suffix}"))
-            } else {
-                wildcard_match(pattern, host)
-            }
+/// `*.suffix` 保留点边界；其他星号按通配处理。不放宽端口或协议限定。
+fn rule_matches(rule: &BypassRule, scheme: &str, host: &str, port: u16) -> bool {
+    let entry = match rule {
+        BypassRule::Local => return !host.contains(['.', ':']),
+        BypassRule::NoLoopback => return false,
+        BypassRule::Pattern(entry) | BypassRule::Exact(entry) => entry,
+    };
+    let entry = if let Some((required_scheme, entry)) = entry.split_once("://") {
+        if !scheme.eq_ignore_ascii_case(required_scheme) {
+            return false;
         }
-        BypassRule::Exact(entry) => override_host(entry) == host,
+        entry
+    } else {
+        entry
+    };
+    let Some((pattern, required_port)) = split_host_port(entry) else {
+        return false;
+    };
+    if required_port.is_some_and(|required| required != port) {
+        return false;
     }
+    let pattern = pattern.trim_end_matches('.');
+    if matches!(rule, BypassRule::Exact(_)) {
+        return host.eq_ignore_ascii_case(pattern);
+    }
+    if let Some(suffix) = pattern
+        .strip_prefix("*.")
+        .filter(|suffix| !suffix.contains('*'))
+    {
+        return host.eq_ignore_ascii_case(suffix)
+            || host
+                .len()
+                .checked_sub(suffix.len())
+                .and_then(|index| host.split_at_checked(index))
+                .is_some_and(|(prefix, tail)| {
+                    prefix.ends_with('.') && tail.eq_ignore_ascii_case(suffix)
+                });
+    }
+    wildcard_match(pattern, host)
 }
 
 /// `<local>` 模式下按页面转换口径近似覆盖本机回环地址；`<-loopback>` 明确关闭。
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "loopback" | "127.0.0.1" | "::1")
+    ["localhost", "loopback", "127.0.0.1", "::1"]
+        .iter()
+        .any(|name| host.eq_ignore_ascii_case(name))
 }
 
 fn rule_log_value(rule: &BypassRule) -> String {
@@ -394,13 +476,15 @@ fn rule_log_value(rule: &BypassRule) -> String {
 
 /// 通配匹配（`*` 匹配任意序列，含空序列；其余字符精确相等；大小写不敏感）。
 fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let text: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
     let (mut p, mut t) = (0_usize, 0_usize);
     let (mut star, mut mark) = (usize::MAX, 0_usize);
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '*' || pattern[p] == text[t]) {
-            if pattern[p] == '*' {
+        if p < pattern.len()
+            && (pattern[p] == b'*' || pattern[p].eq_ignore_ascii_case(&text[t]))
+        {
+            if pattern[p] == b'*' {
                 star = p;
                 mark = t;
                 p += 1;
@@ -416,7 +500,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
+    while p < pattern.len() && pattern[p] == b'*' {
         p += 1;
     }
     p == pattern.len()
@@ -434,7 +518,17 @@ fn registry_scope(name: &str, kind: &str) -> tracing::span::EnteredSpan {
 }
 
 #[cfg(windows)]
-fn read_registry_dword(query: RegistryQuery, path: &[u16], name: &str) -> Option<u32> {
+fn read_status<T>(value: &Result<T, u32>) -> ReadStatus {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    match value {
+        Ok(_) => ReadStatus::Present,
+        Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => ReadStatus::Missing,
+        Err(_) => ReadStatus::Unavailable,
+    }
+}
+
+#[cfg(windows)]
+fn read_registry_dword(query: RegistryQuery, path: &[u16], name: &str) -> Result<u32, u32> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let _scope = registry_scope(name, "REG_DWORD");
     let started = std::time::Instant::now();
@@ -461,7 +555,7 @@ fn read_registry_dword(query: RegistryQuery, path: &[u16], name: &str) -> Option
         started,
         result.map(|v| v.to_string()).as_deref(),
     );
-    result
+    result.ok_or(status)
 }
 
 #[cfg(windows)]
@@ -474,7 +568,7 @@ fn checked_read_size(status: u32, valid: bool) -> u32 {
 }
 
 #[cfg(windows)]
-fn read_registry_string(query: RegistryQuery, path: &[u16], name: &str) -> Option<String> {
+fn read_registry_string(query: RegistryQuery, path: &[u16], name: &str) -> Result<String, u32> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     let key = wide_null(name);
     read_string_with(name, |buffer, size| {
@@ -497,7 +591,7 @@ fn read_registry_string(query: RegistryQuery, path: &[u16], name: &str) -> Optio
 fn read_string_with(
     name: &str,
     mut query: impl FnMut(Option<&mut [u16]>, &mut u32) -> u32,
-) -> Option<String> {
+) -> Result<String, u32> {
     let is_server = name == "ProxyServer";
     let _scope = registry_scope(name, "REG_SZ");
     let started = std::time::Instant::now();
@@ -506,7 +600,7 @@ fn read_string_with(
     let status = checked_read_size(status, size % 2 == 0);
     if status != 0 {
         registry_result("size", status, started, None);
-        return None;
+        return Err(status);
     }
     tracing::debug!(
         event = "registry_size_received",
@@ -520,7 +614,7 @@ fn read_string_with(
     let status = checked_read_size(status, size <= capacity && size % 2 == 0);
     if status != 0 {
         registry_result("value", status, started, None);
-        return None;
+        return Err(status);
     }
     let buffer = &buffer[..size as usize / 2];
     let len = buffer
@@ -535,7 +629,7 @@ fn read_string_with(
         started,
         Some(if value.is_empty() { "" } else { &summary }),
     );
-    Some(value)
+    Ok(value)
 }
 
 /// 注册表字符串的脱敏摘要：ProxyServer 按协议条目保留 scheme 与端点主机。
@@ -815,17 +909,50 @@ mod tests {
 
     }
 
-    // 覆盖 P-09（回归：例外表带方括号的 IPv6 条目与 URL 侧解析出的裸 IPv6
-    // 主机统一口径——修复前 `[::1]` / `[::1]:8080` 条目经 `split(':')` 被切成
-    // `[`，永不命中，`::1` 目标仍被推入代理）。
+    #[test]
+    fn port_restricted_bypass_preserves_default_and_explicit_ports() {
+        let proxy = SystemProxy::from_registry_values(
+            1,
+            Some("127.0.0.1:7890"),
+            Some("img.example:443;github.com:8443;*.corp.example:8443;intranet:80;[::1]:8080;https://secure.example:8443"),
+        );
+        for url in [
+            "https://img.example/start",
+            "https://IMG.EXAMPLE.:443/next",
+            "https://github.com:8443/",
+            "https://files.corp.example:8443/",
+            "https://corp.example:8443/",
+            "http://intranet/",
+            "http://[::1]:8080/",
+            "https://secure.example:8443/",
+        ] {
+            assert_eq!(proxy.endpoint_for_url(url), None, "{url}");
+        }
+        for url in [
+            "https://img.example:8443/redirected",
+            "https://github.com/",
+            "https://files.corp.example/",
+            "https://xcorp.example:8443/",
+            "https://intranet/",
+            "http://[::1]:8081/",
+            "https://[::1]/",
+            "http://secure.example:8443/",
+        ] {
+            assert_eq!(
+                proxy.endpoint_for_url(url).as_deref(),
+                Some("http://127.0.0.1:7890"),
+                "{url}"
+            );
+        }
+    }
+
+    // 无端口限定的方括号 IPv6 条目仍覆盖同一主机的所有端口。
     #[test]
     fn ipv6_bracket_bypass_entries_match_bare_url_host() {
         // 例外表只写方括号形态（WinInet 的 IPv6 常见写法）；裸写 `::1` 本就
         // 按整串比较命中，不在此重复覆盖。
         let proxy =
-            SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), Some("[::1];[::1]:8080"));
-        // URL 侧 `split_scheme_host` 把 `[::1]:8080` 剥成裸主机 `::1`：例外条目
-        // 无论带端口、带方括号还是裸写都必须按主机命中。
+            SystemProxy::from_registry_values(1, Some("127.0.0.1:7890"), Some("[::1]"));
         assert_eq!(proxy.endpoint_for_url("http://[::1]:9999/x"), None);
         assert_eq!(proxy.endpoint_for_url("https://[::1]/a"), None);
         assert_eq!(proxy.endpoint_for_url("https://[::1]:8080/git"), None);

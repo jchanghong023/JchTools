@@ -34,6 +34,7 @@ impl Deadline {
 pub struct DocumentOutput {
     pub markdown: String,
     pub warnings: Vec<String>,
+    pub(crate) fast_warnings: usize,
     /// T-14：随产物写入 `<产物名>_media/` 的图片本体（相对产物目录的路径 + 字节）。
     pub media: Vec<MediaFile>,
 }
@@ -172,12 +173,8 @@ fn convert_output(
     result
 }
 
-/// 解析 `extract` 成功响应（WORKER.md 2026-10-04 口径）：`document` 与
-/// `xberg extract --format json` 的 `result` 字段同构（`ExtractedDocument`
-/// 原样序列化），`content` 即引擎最终 Markdown——嵌入文档已由引擎并入
-/// （`children` 仅供结构化消费者，适配器忽略）、已规范化；顶层 `warnings`
-/// 恒在，是 `document.processing_warnings` 的副本。唯一调用方效果步骤是
-/// [`collect_media`] 的媒体目录前缀。
+/// 读取引擎归并好的 `document.content`、供落盘的 `document.images` 及
+/// 顶层 `warnings`；不需要结构化子文档或 OCR 元素。仅为真实图片引用添加媒体目录前缀。
 pub(super) fn parse_document_response(
     response: &Value,
     media_dir: &str,
@@ -218,10 +215,11 @@ pub(super) fn parse_document_response(
     };
     let mut warnings = Vec::new();
     let (markdown, media) = collect_media(document, content, media_dir, &mut warnings);
-    relay_warnings(response, &mut warnings);
+    let fast_warnings = relay_warnings(response, &mut warnings);
     Ok(DocumentOutput {
         markdown,
         warnings,
+        fast_warnings,
         media,
     })
 }
@@ -232,19 +230,21 @@ pub(super) fn parse_text_response(mut response: Value) -> Result<DocumentOutput,
         _ => return Err("Xberg 输出协议异常：document.content 必须是字符串".to_string()),
     };
     let mut warnings = Vec::new();
-    relay_warnings(&response, &mut warnings);
+    let fast_warnings = relay_warnings(&response, &mut warnings);
     Ok(DocumentOutput {
         markdown,
         warnings,
+        fast_warnings,
         media: Vec::new(),
     })
 }
 
 /// 顶层 `warnings`（恒在）如实转达引擎警告（XB-07/T-16/T-24 分类语义由引擎
 /// 承担）；exif 噪声按既有口径过滤，不改变其余文案。
-fn relay_warnings(response: &Value, warnings: &mut Vec<String>) {
+fn relay_warnings(response: &Value, warnings: &mut Vec<String>) -> usize {
+    let mut fast_warnings = 0;
     let Some(items) = response.get("warnings").and_then(Value::as_array) else {
-        return;
+        return fast_warnings;
     };
     for item in items {
         let source = item
@@ -260,8 +260,10 @@ fn relay_warnings(response: &Value, warnings: &mut Vec<String>) {
         {
             continue;
         }
+        fast_warnings += usize::from(source == "auto_mode");
         warnings.push(format!("{source}：{message}"));
     }
+    fast_warnings
 }
 
 fn value_type_name(value: &Value) -> &'static str {

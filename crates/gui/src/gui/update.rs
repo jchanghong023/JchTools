@@ -1,14 +1,16 @@
 use super::{AppWindow, ComponentHandle, PageKey, RefCell};
-use jchtools_assets::app_update::{self, Status};
+use jchtools_assets::app_update::{self, Observation, Status};
 use jchtools_ui::UpdateView;
 use std::{
-    sync::{mpsc, Arc},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc},
     time::Duration,
 };
 
-fn update_view(status: Status) -> UpdateView {
+fn update_view(observation: impl Into<Observation>) -> UpdateView {
+    let Observation { status, installable } = observation.into();
     let mut view = UpdateView {
         progress: -1.0,
+        version: installable.unwrap_or_default().into(),
         ..UpdateView::default()
     };
     view.message = match status {
@@ -26,11 +28,7 @@ fn update_view(status: Status) -> UpdateView {
             view.progress = f32::from(percent) / 100.0;
             format!("正在下载正式版 · {percent}%").into()
         }
-        Status::Ready(version) => {
-            let message = format!("版本 {version} 已下载并验证。确认安装后，旧主窗口和后台会关闭，正在进行的工作可能中断。");
-            view.version = version.into();
-            message.into()
-        }
+        Status::Ready(version) => format!("版本 {version} 已下载并验证。").into(),
         Status::Failed(error) => {
             view.failed = true;
             format!("更新未完成：{error}").into()
@@ -48,7 +46,7 @@ fn about_visible(ui: &AppWindow) -> bool {
     ui.get_active_page() == PageKey::About
 }
 
-fn present(ui: &AppWindow, status: Status) {
+fn present(ui: &AppWindow, status: impl Into<Observation>) {
     let view = update_view(status);
     // 手动检查和轮询都会更新页面。两次轮询之间可能已显示过「检查中」，
     // 因此只能对照页面当前内容去重，不能跳过和上次轮询相同的结果。
@@ -58,12 +56,12 @@ fn present(ui: &AppWindow, status: Status) {
 }
 
 fn poll_updates(
-    mut read: impl FnMut() -> Option<Status>,
-    mut publish: impl FnMut(Status) -> bool,
+    mut read: impl FnMut() -> Option<Observation>,
+    mut publish: impl FnMut(Observation) -> bool,
     mut wait: impl FnMut(Duration) -> bool,
 ) {
     while let Some(status) = read() {
-        let interval = if matches!(status, Status::Checking | Status::Downloading(..)) {
+        let interval = if matches!(status.status, Status::Checking | Status::Downloading(..)) {
             Duration::from_millis(400)
         } else {
             Duration::from_secs(2)
@@ -76,8 +74,8 @@ fn poll_updates(
 
 fn poll_while_visible(
     stopped: &mpsc::Receiver<()>,
-    mut read: impl FnMut() -> Status,
-    publish: impl FnMut(Status) -> bool,
+    mut read: impl FnMut() -> Observation,
+    publish: impl FnMut(Observation) -> bool,
     wait: impl FnMut(Duration) -> bool,
 ) {
     poll_updates(
@@ -94,8 +92,13 @@ fn wait_for_watch(stopped: &mpsc::Receiver<()>, interval: Duration) -> bool {
     stopped.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout)
 }
 
-fn present_watch_result(ui: &AppWindow, life: &std::sync::Weak<()>, status: Status) {
-    if life.strong_count() != 0 && about_visible(ui) {
+fn present_watch_result(
+    ui: &AppWindow,
+    life: &std::sync::Weak<()>,
+    status: Observation,
+    fresh: bool,
+) {
+    if fresh && life.strong_count() != 0 && about_visible(ui) && !ui.get_update_check_pending() {
         present(ui, status);
     }
 }
@@ -135,7 +138,7 @@ fn request_check(ui: &AppWindow, paused: bool, launch: impl FnOnce() -> std::io:
     }
 }
 
-fn check_finished(ui: &AppWindow, result: Result<Status, String>) {
+fn check_finished(ui: &AppWindow, result: Result<Observation, String>) {
     ui.set_update_check_pending(false);
     match result {
         Ok(status) => present(ui, status),
@@ -143,9 +146,12 @@ fn check_finished(ui: &AppWindow, result: Result<Status, String>) {
     }
 }
 
-fn manual_check() -> Result<Status, String> {
+fn manual_check() -> Result<Observation, String> {
     #[cfg(windows)]
-    if super::snap_ocr::snap_update_request("check-updates")?.is_some() {
+    if let Some(operation_id) = super::snap_ocr::snap_check_updates()? {
+        tracing::info!(event = "manual_update_check_accepted", operation_id,
+            "后台已公布本轮或复用中的检查状态");
+        // 后台应答前已持锁公布本轮进度；此处观察的只能是该轮或更新的状态。
         return Ok(app_update::status());
     }
     Ok(app_update::check())
@@ -184,8 +190,8 @@ trait UpdateRuntime: Clone + Send + 'static {
         apply: impl FnOnce(AppWindow) + Send + 'static,
     ) -> bool;
     fn wait(&self, stopped: &mpsc::Receiver<()>, interval: Duration) -> bool;
-    fn status(&self) -> Status;
-    fn check(&self) -> Result<Status, String>;
+    fn status(&self) -> Observation;
+    fn check(&self) -> Result<Observation, String>;
     fn install(&self, version: &str) -> Result<(), String>;
     fn paused(&self) -> bool;
 }
@@ -210,11 +216,11 @@ impl UpdateRuntime for NativeRuntime {
         wait_for_watch(stopped, interval)
     }
 
-    fn status(&self) -> Status {
+    fn status(&self) -> Observation {
         app_update::status()
     }
 
-    fn check(&self) -> Result<Status, String> {
+    fn check(&self) -> Result<Observation, String> {
         manual_check()
     }
 
@@ -230,6 +236,13 @@ impl UpdateRuntime for NativeRuntime {
 #[derive(Clone)]
 struct WindowUpdate<R> {
     runtime: R,
+    check_epoch: Arc<AtomicU64>,
+}
+
+impl<R> WindowUpdate<R> {
+    fn new(runtime: R) -> Self {
+        Self { runtime, check_epoch: Arc::new(AtomicU64::new(0)) }
+    }
 }
 
 impl<R: UpdateRuntime> WindowUpdate<R> {
@@ -238,13 +251,22 @@ impl<R: UpdateRuntime> WindowUpdate<R> {
         let life = Arc::downgrade(life);
         let (stop, stopped) = mpsc::channel();
         let runtime = self.runtime.clone();
+        let epoch = Arc::clone(&self.check_epoch);
         self.runtime.spawn("app-update-status", move || {
+            let read_epoch = std::cell::Cell::new(0);
             poll_while_visible(
                 &stopped,
-                || runtime.status(),
+                || {
+                    read_epoch.set(epoch.load(Ordering::Acquire));
+                    runtime.status()
+                },
                 |status| {
                     let life = life.clone();
-                    runtime.post(&ui, move |ui| present_watch_result(&ui, &life, status))
+                    let captured = read_epoch.get();
+                    let epoch = Arc::clone(&epoch);
+                    runtime.post(&ui, move |ui| {
+                        present_watch_result(&ui, &life, status, epoch.load(Ordering::Acquire) == captured);
+                    })
                 },
                 |interval| runtime.wait(&stopped, interval),
             );
@@ -255,9 +277,15 @@ impl<R: UpdateRuntime> WindowUpdate<R> {
     fn check(&self, ui: &AppWindow) -> std::io::Result<()> {
         let ui = ui.as_weak();
         let runtime = self.runtime.clone();
+        self.check_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = Arc::clone(&self.check_epoch);
         self.runtime.spawn("app-update-check", move || {
             let result = runtime.check();
-            runtime.post(&ui, move |ui| check_finished(&ui, result));
+            runtime.post(&ui, move |ui| {
+                // 排除接单后、但是用户这次反馈送达前已读取的轮询快照。
+                epoch.fetch_add(1, Ordering::AcqRel);
+                check_finished(&ui, result);
+            });
         })
     }
 
@@ -297,7 +325,9 @@ fn bind_update(ui: &AppWindow, environment: WindowUpdate<impl UpdateRuntime>, ac
         let weak = ui.as_weak();
         ui.on_update_install(move |version| {
             let Some(ui) = weak.upgrade() else { return };
-            request_install(&ui, version.as_str(), |version| environment.install(&ui, version));
+            if !environment.runtime.paused() {
+                request_install(&ui, version.as_str(), |version| environment.install(&ui, version));
+            }
         });
     }
     ui.set_update_enabled(true);
@@ -308,13 +338,25 @@ fn bind_update(ui: &AppWindow, environment: WindowUpdate<impl UpdateRuntime>, ac
 }
 
 pub(super) fn wire(ui: &AppWindow) {
-    bind_update(ui, WindowUpdate { runtime: NativeRuntime }, app_update::activation());
+    let website = env!("CARGO_PKG_REPOSITORY");
+    ui.set_about_website(website.into());
+    ui.on_about_open_website(move || {
+        tracing::info!(event = "project_website_open_requested", website);
+        if let Err(error) = open::that(website) {
+            tracing::warn!(event = "project_website_open_failed", %error);
+        } else {
+            tracing::info!(event = "project_website_open_dispatched", website);
+        }
+    });
+    bind_update(ui, WindowUpdate::new(NativeRuntime), app_update::activation());
 }
 
 #[cfg(windows)]
 pub(super) fn install_notification(ui: &AppWindow, version: &str) {
-    let update = WindowUpdate { runtime: NativeRuntime };
-    request_install(ui, version, |version| update.install(ui, version));
+    if !NativeRuntime.paused() {
+        let update = WindowUpdate::new(NativeRuntime);
+        request_install(ui, version, |version| update.install(ui, version));
+    }
 }
 
 #[cfg(test)]
@@ -379,12 +421,12 @@ mod tests {
                 && !self.inputs.lock().unwrap().statuses.is_empty()
         }
 
-        fn status(&self) -> Status {
-            self.inputs.lock().unwrap().statuses.pop_front().unwrap_or_default()
+        fn status(&self) -> Observation {
+            self.inputs.lock().unwrap().statuses.pop_front().unwrap_or_default().into()
         }
 
-        fn check(&self) -> Result<Status, String> {
-            self.inputs.lock().unwrap().check.take().expect("不应额外发起检查")
+        fn check(&self) -> Result<Observation, String> {
+            self.inputs.lock().unwrap().check.take().expect("不应额外发起检查").map(Into::into)
         }
 
         fn install(&self, version: &str) -> Result<(), String> {
@@ -406,12 +448,10 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let queue = Arc::new(Mutex::new(Queue::default()));
-            let update = WindowUpdate {
-                runtime: LocalRuntime {
-                    queue: Arc::downgrade(&queue),
-                    inputs: Arc::new(Mutex::new(Inputs::default())),
-                },
-            };
+            let update = WindowUpdate::new(LocalRuntime {
+                queue: Arc::downgrade(&queue),
+                inputs: Arc::new(Mutex::new(Inputs::default())),
+            });
             Self { queue, update }
         }
 
@@ -494,6 +534,24 @@ mod tests {
     }
 
     #[test]
+    fn queued_old_poll_does_not_replace_acknowledged_check_progress() {
+        let page = about();
+        let fixture = Fixture::new();
+        fixture.inputs().statuses.push_back(Status::Current);
+        fixture.bind(&page, None);
+        fixture.run_workers(); // the old result has been read but not delivered
+        fixture.inputs().check = Some(Ok(Status::Checking));
+        page.invoke_update_check();
+        fixture.run_workers();
+        assert!(fixture.deliver_next());
+        assert!(page.get_update_check_pending());
+        assert!(!page.get_update_view().message.as_str().contains("当前已是最新"));
+        assert!(fixture.deliver_next());
+        assert!(!page.get_update_check_pending());
+        assert!(page.get_update_view().working);
+    }
+
+    #[test]
     fn reopening_about_ignores_old_observer_results_and_replaces_manual_check_state() {
         let page = about();
         let fixture = Fixture::new();
@@ -517,7 +575,7 @@ mod tests {
         fixture.run_workers();
         fixture.deliver_next();
         assert!(page.get_update_view().message.as_str().contains("最新正式版"));
-        check_finished(&page, Ok(Status::Checking));
+        check_finished(&page, Ok(Status::Checking.into()));
         fixture.deliver_next();
         assert!(!page.get_update_view().working, "与上一轮相同的状态仍应覆盖检查中");
 
@@ -553,7 +611,7 @@ mod tests {
         let mut shown = None;
         poll_while_visible(
             &stopped,
-            || Status::Ready(versions.next().expect("离开页面后不再读取").into()),
+            || Status::Ready(versions.next().expect("离开页面后不再读取").into()).into(),
             |status| {
                 shown = Some(status);
                 drop(stop.take());
@@ -561,7 +619,7 @@ mod tests {
             },
             |interval| wait_for_watch(&stopped, interval),
         );
-        assert_eq!(shown, Some(Status::Ready("2.1".into())));
+        assert_eq!(shown, Some(Status::Ready("2.1".into()).into()));
     }
 
     #[test]
@@ -584,6 +642,18 @@ mod tests {
         assert!(!page.get_update_install_pending());
         assert!(!page.get_update_view().failed);
         assert!(page.get_update_error().is_empty());
+    }
+
+    #[test]
+    fn failed_update_check_preserves_install_entry_for_a_previous_package() {
+        let page = about();
+        present(&page, Observation {
+            status: Status::Failed("本次网络连接失败".into()),
+            installable: Some("2.1.0".into()),
+        });
+        let view = page.get_update_view();
+        assert!(view.failed && view.message.as_str().contains("本次网络连接失败"));
+        assert_eq!(view.version.as_str(), "2.1.0");
     }
 
     #[test]
@@ -671,8 +741,8 @@ mod tests {
         .into_iter();
         let mut waits = Vec::new();
         poll_updates(
-            || Some(statuses.next().expect("不再发布后不能继续轮询")),
-            |state| !matches!(state, Status::Idle),
+            || Some(statuses.next().expect("不再发布后不能继续轮询").into()),
+            |state| !matches!(state.status, Status::Idle),
             |interval| {
                 waits.push(interval);
                 true
@@ -689,8 +759,8 @@ mod tests {
 
         let mut statuses = [Status::Current].into_iter();
         poll_updates(
-            || Some(statuses.next().expect("停止后不能再次读取状态")),
-            |state| matches!(state, Status::Current),
+            || Some(statuses.next().expect("停止后不能再次读取状态").into()),
+            |state| matches!(state.status, Status::Current),
             |_| false,
         );
     }

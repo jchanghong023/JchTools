@@ -29,6 +29,10 @@ pub(super) fn stage(config: &Config) -> Result<String, String> {
     stage_at(&app_paths::state_dir()?, config)
 }
 
+pub(super) fn discard_stage(id: &str) -> Result<(), String> {
+    discard_stage_at(&app_paths::state_dir()?, id)
+}
+
 pub(crate) fn staged(id: &str) -> Result<Config, String> {
     staged_at(&app_paths::state_dir()?, id)
 }
@@ -58,17 +62,26 @@ fn load_at(directory: &Path) -> Result<Config, String> {
                 tracing::info!(event = "file_server_config_defaulted", "未找到保存文件，使用初始配置");
                 return Ok(Config::default());
             }
-            Err(error) => return Err(format!("无法读取文件服务器配置：{error}")),
+            Err(error) => return Err(recovery_message(&path, &error)),
         };
-        let config = parse(file)?;
-        // 动态文件状态不属于持久配置；各请求独立验证实际目标。
-        routes(&config)?;
-        for (index, item) in config.items.iter().enumerate() {
-            crate::files::validate_path(&item.file).map_err(|error| item_error(index, error))?;
-        }
+        let config = parse(file).and_then(|config| {
+            // 动态文件状态不属于持久配置；各请求独立验证实际目标。
+            routes(&config)?;
+            for (index, item) in config.items.iter().enumerate() {
+                crate::files::validate_path(&item.file).map_err(|error| item_error(index, error))?;
+            }
+            Ok(config)
+        }).map_err(|error| recovery_message(&path, &error))?;
         log_config(&config);
         Ok(config)
     })
+}
+
+fn recovery_message(path: &Path, error: &impl std::fmt::Display) -> String {
+    format!(
+        "无法读取配置（{error}）。请从托盘退出工具箱，将「{}」改名备份，再重新打开并填写发布项；如已有有效备份，可在重开前恢复。不会自动覆盖原文件。",
+        path.display()
+    )
 }
 
 fn persist_at(directory: &Path, config: &Config) -> Result<(), String> {
@@ -113,12 +126,23 @@ fn stage_at(directory: &Path, config: &Config) -> Result<String, String> {
     })
 }
 
-fn staged_at(directory: &Path, id: &str) -> Result<Config, String> {
+fn stage_path(directory: &Path, id: &str) -> Result<PathBuf, String> {
     if id.len() != STAGE_ID_LEN || !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         tracing::warn!(event = "file_server_stage_id_rejected", "拒绝无效的文件服务器暂存标识");
         return Err("文件服务器暂存标识无效".into());
     }
-    let path = directory.join(format!("{STAGE_PREFIX}{id}{STAGE_SUFFIX}"));
+    Ok(directory.join(format!("{STAGE_PREFIX}{id}{STAGE_SUFFIX}")))
+}
+
+fn discard_stage_at(directory: &Path, id: &str) -> Result<(), String> {
+    let path = stage_path(directory, id)?;
+    interaction("discard", &path, Some(id), None, || {
+        fs::remove_file(&path).map_err(|error| format!("无法移除未提交的暂存配置：{error}"))
+    })
+}
+
+fn staged_at(directory: &Path, id: &str) -> Result<Config, String> {
+    let path = stage_path(directory, id)?;
     interaction("consume", &path, Some(id), None, || {
         let file = open_record(&path).map_err(|error| format!("无法读取暂存配置：{error}"))?;
         let result = parse(file);

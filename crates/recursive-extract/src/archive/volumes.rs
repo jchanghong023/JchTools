@@ -1,3 +1,4 @@
+use super::space::{record_archive_skip, volume_scope_allowed};
 use anyhow::{ensure, Context, Result};
 use jchtools_file_core::{
     fsutil, rules,
@@ -40,78 +41,55 @@ pub(super) fn compressed_stream_kind(kind: &str) -> bool {
         .any(|supported| kind.eq_ignore_ascii_case(supported))
 }
 
+pub(crate) fn volume_family_key(name: &str) -> Option<String> {
+    if let Some(key) = rules::archive_entry_key(name) {
+        return Some(key);
+    }
+    let lower = name.to_ascii_lowercase();
+    if let Some(stem) = rar_part_stem(&lower) {
+        return rules::archive_entry_key(&format!("{stem}.part1.rar"));
+    }
+    if numbered_entry(&lower) {
+        let (stem, _) = name.rsplit_once('.')?;
+        // 构造入口交给同一白名单规则，不能把 part2.rar 当作入口包拒绝。
+        return rules::archive_entry_key(&format!("{stem}.001"));
+    }
+    let tail = rules::old_style_tail(&lower)?;
+    rules::archive_entry_key(&format!("{}.{}", tail.stem, tail.main_ext))
+}
+
 pub(super) fn potential_archive_member(name: &str) -> bool {
-    if rules::archive_name(name) {
-        return true;
-    }
-    let Some((base, suffix)) = name.rsplit_once('.') else {
-        return false;
-    };
-    if suffix.eq_ignore_ascii_case("rar") {
-        return rar_part_stem(&name.to_ascii_lowercase()).is_some();
-    }
-    if fsutil::is_numbered_volume_digits(suffix) {
-        return rules::archive_name(base);
-    }
-    if suffix.len() == 3
-        && matches!(suffix.as_bytes()[0], b'r' | b'R' | b'z' | b'Z')
-        && suffix.as_bytes()[1..].iter().all(u8::is_ascii_digit)
-    {
-        return rules::old_style_tail(&name.to_ascii_lowercase()).is_some();
-    }
-    false
+    volume_family_key(name).is_some()
 }
 
 pub(super) fn enqueue_nested_groups(
-    job: &Job,
+    job: &mut Job,
     directories: BTreeMap<PathBuf, BTreeMap<String, PathBuf>>,
     depth: u32,
+    quarantine_origins: &HashSet<PathBuf>,
 ) -> Result<()> {
-    for members in directories.into_values() {
-        let mut seen = HashSet::new();
-        for (name, path) in &members {
-            if let Some(key) = rules::archive_entry_key(name) {
-                if seen.insert(key) {
-                    enqueue_archive(job, path, depth)?;
-                }
+    use std::sync::atomic::Ordering;
+    for (parent, members) in directories {
+        let mut groups: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
+        for (name, path) in members {
+            if let Some(key) = volume_family_key(&name) {
+                groups.entry(key).or_default().push((name, path));
             }
         }
-        let names: Vec<String> = members.keys().cloned().collect();
-        for name in rules::part_rar_missing_first_groups(&names) {
-            let path = members.get(&name).context("缺首卷候选不存在")?;
-            if missing_part_rar_first(path).is_none() {
-                continue;
-            }
-            let stem = rar_part_stem(&name).context("缺首卷候选形态无效")?;
-            let key = rules::archive_entry_key(&format!("{stem}.part1.rar"))
-                .context("缺首卷族无法归组")?;
-            if seen.insert(key) {
-                enqueue_archive(job, path, depth)?;
-            }
-        }
-        for name in rules::numbered_volume_missing_entry_groups(&names) {
-            let path = members.get(&name).context("缺入口候选不存在")?;
-            if missing_numbered_entry(path).is_none() {
-                continue;
-            }
-            let (stem, _) = name.rsplit_once('.').context("缺入口候选形态无效")?;
-            let key =
-                rules::archive_entry_key(&format!("{stem}.001")).context("缺入口族无法归组")?;
-            if seen.insert(key) {
-                enqueue_archive(job, path, depth)?;
-            }
-        }
-        for (name, path) in &members {
-            let Some(tail) = rules::old_style_tail(name) else {
-                continue;
-            };
-            if !missing_old_style_main(path) {
-                continue;
-            }
-            let key = rules::archive_entry_key(&format!("{}.{}", tail.stem, tail.main_ext))
-                .context("缺主包族无法归组")?;
-            if seen.insert(key) {
-                enqueue_archive(job, path, depth)?;
+        for members in groups.into_values() {
+            job.context.control.checkpoint()?;
+            let entry_name = members.iter().position(|(name, _)| rules::archive_name(name));
+            let index = entry_name.unwrap_or(0);
+            let mut paths: Vec<_> = members.into_iter().map(|(_, path)| path).collect();
+            paths.swap(0, index);
+            let entry = &paths[0];
+            let relative = fsutil::relative_string(&job.root, entry)?;
+            job.summary.archives_discovered += 1;
+            job.context.control.archives_discovered.fetch_add(1, Ordering::Relaxed);
+            if quarantine_origins.contains(&parent) {
+                record_archive_skip(job, &relative, "", "新成员已落盘；隔离容器同名目录不继续递归解压")?;
+            } else if volume_scope_allowed(job, &relative, &paths)? {
+                enqueue_archive(job, entry, depth)?;
             }
         }
     }
@@ -281,7 +259,7 @@ impl VolumeScheme {
             let metadata = fs::symlink_metadata(&path)
                 .with_context(|| format!("实际分卷不可访问：{}", path.display()))?;
             ensure!(
-                metadata.file_type().is_file(),
+                metadata.file_type().is_file() && !fsutil::is_link(&metadata),
                 "实际分卷不是普通文件，保留源包：{}",
                 path.display()
             );
@@ -491,9 +469,10 @@ fn missing_numbered_entry(archive: &Path) -> Option<String> {
     if matches!(digits, "000" | "001") {
         return None;
     }
-    if archive.with_file_name(format!("{stem}.001")).exists()
-        || archive.with_file_name(format!("{stem}.000")).exists()
-    {
+    if ["001", "000"].iter().any(|digits| {
+        fs::symlink_metadata(archive.with_file_name(format!("{stem}.{digits}")))
+            .is_ok_and(|metadata| metadata.is_file() && !fsutil::is_link(&metadata))
+    }) {
         return None;
     }
     Some(stem.to_string())
@@ -589,6 +568,9 @@ pub(super) fn volume_set(archive: &Path) -> Result<VolumeSet> {
                 .is_some_and(|tail| {
                     (tail.main_ext == "rar") == (scheme == VolumeScheme::OldRar)
                         && fsutil::fold_rel(tail.stem) == stem_key
+                }) || candidate.rsplit_once('.').is_some_and(|(stem, extension)| {
+                    extension == (if scheme == VolumeScheme::OldRar { "rar" } else { "zip" })
+                        && fsutil::fold_rel(stem) == stem_key
                 }),
             VolumeScheme::Single => false,
         }
@@ -616,8 +598,12 @@ pub(super) fn volume_set(archive: &Path) -> Result<VolumeSet> {
         };
         let candidate = name.to_ascii_lowercase();
         // 主体自身已在集合里（如 part1.rar 对主干同判）；大小写不敏感路径上可能重复命名，去重交给文件系统唯一性。
-        if matches_candidate(&candidate) && entry.path() != archive && entry.file_type()?.is_file()
-        {
+        if matches_candidate(&candidate) && entry.path() != archive {
+            let metadata = entry.metadata()?;
+            // 链接卷必须参与组范围判定，否则解码器会自行打开它。只读链接自身元数据。
+            if !metadata.is_file() && !fsutil::is_link(&metadata) {
+                continue;
+            }
             if matches!(scheme, VolumeScheme::RarParts) {
                 if let Some(digits) = part_digits(&candidate) {
                     note_part_candidate(

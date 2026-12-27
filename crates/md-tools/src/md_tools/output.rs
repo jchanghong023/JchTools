@@ -42,6 +42,25 @@ pub(super) fn create_md_temp_output(dir: &Path) -> Result<(PathBuf, File)> {
     }
 }
 
+/// 只删除本任务创建的临时文件；清理失败时把实际保留位置附在原失败上。
+pub(super) fn discard_md_temp(path: &Path, cause: anyhow::Error) -> anyhow::Error {
+    match std::fs::remove_file(path) {
+        Ok(()) => cause,
+        Err(error) if error.kind() == ErrorKind::NotFound => cause,
+        Err(error) => {
+            tracing::warn!(
+                event = "md_cleanup_failed",
+                stage = "temporary_output_cleanup",
+                path = %path.display(),
+                error_type = ?error.kind(),
+                error_code = error.raw_os_error(),
+                "MD 临时文件清理失败"
+            );
+            cause.context(format!("临时文件未清理，请检查 {}（{error}）", path.display()))
+        }
+    }
+}
+
 /// 拆分输出文件名（M-11）：`document.md` → `document_001.md`、`document_002.md`…
 /// 至少三位编号；分片总数超过 999 时统一扩大编号宽度（按总数确定），
 /// 保证文件名排序与编号数值顺序一致、互不重名。
@@ -60,10 +79,19 @@ pub fn output_entry_exists(path: &Path) -> bool {
 }
 
 /// 目标目录中已存在的同名分片（M-11：写入前检测，不静默覆盖）。
-pub fn conflicting_outputs(out_dir: &Path, names: &[String]) -> Vec<PathBuf> {
-    names
-        .iter()
-        .map(|name| out_dir.join(name))
-        .filter(|path| output_entry_exists(path))
-        .collect()
+pub(super) fn conflicting_outputs(
+    out_dir: &Path,
+    names: &[String],
+    control: &jchtools_file_core::control::Control,
+) -> Result<Vec<PathBuf>> {
+    let mut conflicts = Vec::new();
+    for name in names {
+        control.checkpoint()?;
+        let path = out_dir.join(name);
+        if output_entry_exists(&path) {
+            conflicts.push(path);
+        }
+    }
+    control.checkpoint()?;
+    Ok(conflicts)
 }

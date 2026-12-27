@@ -143,6 +143,25 @@ fn run<G, E: std::fmt::Display>(
             _ => ExitCode::FAILURE,
         };
     }
+    #[cfg(windows)]
+    if mode.as_deref().is_some_and(|mode| mode == "--installer-cli-owner") {
+        let actual = args.next();
+        let registered = args.next();
+        return match (isolated, argument, actual, registered, args.next()) {
+            (false, Some(dir), Some(actual), Some(registered), None) => {
+                if actual.to_str().zip(registered.to_str()).is_some_and(|(actual, registered)| {
+                    jchtools_foundation::app_paths::pending_cli_owns(
+                        std::path::Path::new(&dir), actual, registered,
+                    )
+                }) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            _ => ExitCode::FAILURE,
+        };
+    }
     let service = startup(
         mode.as_deref().and_then(std::ffi::OsStr::to_str),
         action,

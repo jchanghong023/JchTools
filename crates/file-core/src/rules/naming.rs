@@ -80,14 +80,13 @@ fn marker_digits_to_text(digits: &[u8]) -> String {
         trimmed.to_string()
     }
 }
-/// C-08 副本后缀清理的输出名转换：每个 `(N)` 转为 `_N`，`- Copy` / `副本` 移除；
-/// 基础主体为空时用 `_`。幂等：`_N` 不是标记，转换后的名称再次整理不再变化。
-/// 扩展名（含复合扩展名与编号分卷后缀）整体保留，标记只作用于主体。
+/// C-08：仅转换首次拆分所得主体末尾的副本标记。
 pub fn clean_copy_output(name: &str) -> String {
     let (stem, extension) = fsutil::split_compound_name(name);
     format!("{}{extension}", clean_copy_stem(stem))
 }
 
+/// `(N)` 转 `_N`，`- Copy` / `副本` 移除，空基础主体用 `_`。
 fn clean_copy_stem(stem: &str) -> String {
     let (base, markers) = split_copy_markers(stem);
     let mut out = if base.is_empty() && !markers.is_empty() {
@@ -162,22 +161,25 @@ pub fn stabilize_derived_stem(stem: &str, cfg: &Config) -> String {
     }
 }
 
-/// C-16 名称规范化流水线，保留首次拆分的主体/扩展名边界。
-/// 没有实际规则变化的合法完整名保持原样；合法化暴露的开启规则仍须一次完成。
+/// C-16 / C-21：已有合法名称仅由开启的规则触发改名。若派生结果露出复合后缀，
+/// 用新的完整名边界继续规范化，保留实际后缀字面内容。
 pub fn derive_stem_ext(name: &str, cfg: &Config) -> (String, String) {
-    let (original, extension) = fsutil::split_compound_name(name);
-    let normalized = normalize_output_stem(original, cfg);
-    let exposes_rule = (cfg.normalize_names || cfg.clean_copy_name) && {
-        let legalized = legalize_derived(&normalized);
-        normalize_output_stem(&legalized, cfg) != legalized
-    };
-    let stem =
-        if normalized != original || exposes_rule || fsutil::validate_component(name).is_err() {
-            stabilize_derived_stem(&normalized, cfg)
-        } else {
-            normalized
-        };
-    (stem, extension.to_string())
+    let (previous, extension) = fsutil::split_compound_name(name);
+    let mut stem = normalize_output_stem(previous, cfg);
+    if stem == previous && fsutil::validate_component(name).is_ok() {
+        return (stem, extension.to_owned());
+    }
+    let mut suffix = extension.to_owned();
+    loop {
+        stem = stabilize_derived_stem(&stem, cfg);
+        let derived = format!("{stem}{suffix}");
+        let (new_stem, new_suffix) = fsutil::split_compound_name(&derived);
+        if new_suffix == suffix {
+            return (stem, suffix);
+        }
+        stem = new_stem.to_owned();
+        suffix = new_suffix.to_owned();
+    }
 }
 /// 附录 B 合法性处理：只作用于实际派生的新名称——控制字符与 Windows 禁用字符替换为
 /// `_`，末尾 ASCII 点/空格去掉，空主体 / `.` / `..` 用 `_`；设备保留名前加 `_`。

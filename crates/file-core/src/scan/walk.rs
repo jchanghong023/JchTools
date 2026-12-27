@@ -2,8 +2,8 @@
 //! 内含 Git 边界（H-06）、隔离容器与解压工作区整树判定，跳过与污点记入 ScanSink。
 
 use super::records::{lock_sink, ScanChild, ScanKind, ScanNote, ScanSink};
-use super::scope::ScopeFilter;
-use crate::{control::Control, fsutil, rules, task::root_is_quarantine};
+use super::scope::{ScopeFilter, ScopePrune};
+use crate::{control::Control, fsutil, rules, task::quarantine_ancestor};
 use anyhow::{Context as _, Result};
 use std::{
     fs,
@@ -97,8 +97,8 @@ pub(super) fn walk_dir<'a>(
         // 取消：主线程在汇合后统一以取消错误收尾，这里不再记账。
         return;
     }
-    // C-09：所选根本身是隔离容器时，同样不能扫描其文件内容。
-    if rel.is_empty() && ctx.scope.quarantine.is_some() && root_is_quarantine(dir) {
+    // C-09：单独选中隔离树内的目录也不能扫描其文件内容。
+    if rel.is_empty() && ctx.scope.quarantine.is_some() && quarantine_ancestor(dir).is_some() {
         lock_sink(ctx.sink).quarantine_skips.push(rel);
         return;
     }
@@ -191,14 +191,12 @@ pub(super) fn walk_dir<'a>(
         } else {
             format!("{rel}/{name}")
         };
-        if ctx.scope.prunes(&child_rel, &name, &metadata) {
-            if metadata.is_dir()
-                && ctx
-                    .scope
-                    .quarantine
-                    .is_some_and(|quarantine| name.eq_ignore_ascii_case(quarantine))
-            {
-                lock_sink(ctx.sink).quarantine_skips.push(child_rel);
+        if let Some(reason) = ctx.scope.prune_reason(&child_rel, &name, &metadata) {
+            match reason {
+                ScopePrune::Quarantine => lock_sink(ctx.sink).quarantine_skips.push(child_rel),
+                ScopePrune::Link => lock_sink(ctx.sink).link_skips += 1,
+                ScopePrune::ProtectedSystem => lock_sink(ctx.sink).protected_skips += 1,
+                ScopePrune::UserExclusion | ScopePrune::Other => {}
             }
             // 被剪枝的条目盘上仍存在：其父目录不得按空目录处理。
             parent_tainted = true;

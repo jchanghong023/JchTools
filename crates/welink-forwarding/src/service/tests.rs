@@ -57,13 +57,18 @@ fn advances_only_persisted_records_and_skips_the_offline_interval() {
         |id| Ok((id + 1..=106).collect())
     )
     .unwrap());
-    let packed = queue
-        .pack(Duration::from_secs(5), |ids, path| {
-            fs::write(path, serde_json::to_vec(ids).unwrap()).map_err(|error| error.to_string())
-        })
+    let record = |ids: &[u64], path: &Path| {
+        fs::write(path, serde_json::to_vec(ids).unwrap()).map_err(|error| error.to_string())
+    };
+    let recovered = queue.pack(Duration::ZERO, record).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(&recovered).unwrap(), "[101,102]");
+    queue.confirm(&recovered).unwrap();
+
+    let new_batch = queue
+        .pack(Duration::from_secs(5), record)
         .unwrap()
         .unwrap();
-    assert_eq!(fs::read_to_string(packed).unwrap(), "[101,102,106]");
+    assert_eq!(fs::read_to_string(new_batch).unwrap(), "[106]");
     assert_eq!(cursor, 106);
 }
 
@@ -186,6 +191,7 @@ fn regression_idle_status_tracks_the_machine_lease_without_leaking_identity() {
     assert!(status.pid.is_none());
     assert!(status.group_name.is_none());
     drop(owner);
+    assert_eq!(controller.refresh_overview_with(probe).unwrap(), Some(false));
     assert_eq!(
         controller.snapshot_with(state_dir, probe).unwrap().phase,
         Phase::Stopped
@@ -210,7 +216,6 @@ fn regression_failed_client_enumeration_revokes_history_until_reconfirmed() {
     let first = Instant::now();
     let mut source = Source {
         key: "",
-        pid: Some(1),
         history: Some(("account", "original")),
         account: PathBuf::from("account"),
         group: "original".into(),
@@ -426,7 +431,7 @@ fn start_and_stop_on_an_active_run_reuse_the_same_run() {
         },
         None,
     ));
-    let mut controller = Controller { run: Some(run) };
+    let mut controller = Controller { run: Some(run), ..Controller::default() };
     let status = serde_json::from_str::<Status>(&controller.command("start").unwrap()).unwrap();
     assert_eq!(status.phase, Phase::Running);
     let status = serde_json::from_str::<Status>(&controller.command("status").unwrap()).unwrap();
@@ -455,7 +460,7 @@ fn snapshot_after_completion_recounts_the_stored_queue_and_drops_identity() {
         None,
     ));
     run.finish(Ok(()), None);
-    let mut controller = Controller { run: Some(run) };
+    let mut controller = Controller { run: Some(run), ..Controller::default() };
     let status = controller
         .snapshot_with(|| Ok(root.path().into()), || Ok(false))
         .unwrap();
@@ -591,7 +596,6 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
     let first = Instant::now();
     let mut source = Source {
         key: "synthetic",
-        pid: Some(1),
         history: Some(("account", "original")),
         account: PathBuf::from("account"),
         group: "original".into(),
@@ -608,10 +612,20 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
             .unwrap(),
         ("account", "original")
     );
-    // Client vanished: history is revoked until the client is reconfirmed.
+    // 同一个 PID 下切换到另一个账号，不能继续使用缓存的历史库。
     assert!(source
         .current_at(
             first + CLIENT_POLL,
+            || Ok(Some(1)),
+            |_| Ok(("different", "original")),
+            binding,
+        )
+        .is_err());
+    assert!(source.history.is_none());
+    // Client vanished: history is revoked until the client is reconfirmed.
+    assert!(source
+        .current_at(
+            first + CLIENT_POLL * 2,
             || Ok(None),
             |_| panic!("no client"),
             binding
@@ -621,7 +635,7 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
     // Reopening failure propagates and leaves no history behind.
     assert!(source
         .current_at(
-            first + CLIENT_POLL * 2,
+            first + CLIENT_POLL * 3,
             || Ok(Some(2)),
             |_| Err("open failed".into()),
             binding
@@ -631,7 +645,7 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
     assert_eq!(
         *source
             .current_at(
-                first + CLIENT_POLL * 3,
+                first + CLIENT_POLL * 4,
                 || Ok(Some(2)),
                 |_| Ok(("account", "original")),
                 binding,
@@ -642,21 +656,35 @@ fn source_rechecks_identity_on_schedule_and_recovers() {
 }
 
 #[test]
+fn accepting_stop_after_upload_preflight_prevents_first_submission() {
+    let root = tempfile::tempdir().unwrap();
+    let run = Run::new(
+        root.path().into(),
+        Status { phase: Phase::Uploading, ..Status::default() },
+        None,
+    );
+    let gate = Arc::clone(&run.state);
+    run.request_stop();
+    let result = submit_if_running::<()>(&gate, || panic!("must not launch after stop"));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
 fn flight_settle_joins_worker_results() {
     let mut finished = Flight {
         zip: PathBuf::from("batch.zip"),
-        worker: Some(thread::spawn(|| Err::<(), String>("boom".into()))),
+        worker: Some(thread::spawn(|| Err(ClipboardFailure::Unconfirmed("boom".into())))),
         result: None,
     };
     finished.settle(true);
-    assert_eq!(finished.result, Some(Err("boom".to_string())));
+    assert_eq!(finished.result, Some(Err(ClipboardFailure::Unconfirmed("boom".into()))));
     assert!(finished.worker.is_none());
 
     let mut pending = Flight {
         zip: PathBuf::from("batch.zip"),
         worker: Some(thread::spawn(|| {
             thread::sleep(Duration::from_millis(50));
-            Ok::<(), String>(())
+            Ok(())
         })),
         result: None,
     };
@@ -698,7 +726,7 @@ fn finish_upload_failure_preserves_the_queue_and_reports() {
     let mut flight = Some(Flight {
         zip: zip.clone(),
         worker: None,
-        result: Some(Err("synthetic upload failure".into())),
+        result: Some(Err(ClipboardFailure::Unconfirmed("synthetic upload failure".into()))),
     });
     let error = finish_upload(&mut flight, &mut queue, &run, false).unwrap();
     assert_eq!(error.as_deref(), Some("synthetic upload failure"));
@@ -708,7 +736,14 @@ fn finish_upload_failure_preserves_the_queue_and_reports() {
     let status = run.snapshot();
     assert_eq!(status.pending, 1);
     assert_eq!(status.error.as_deref(), Some("synthetic upload failure"));
-    assert!(status.last_upload.unwrap().ends_with(" 上传失败"));
+    assert!(status.last_upload.unwrap().ends_with(" 上传未确认"));
+
+    let mut retry = Some(Flight { zip, worker: None, result: Some(Ok(())) });
+    assert!(finish_upload(&mut retry, &mut queue, &run, false).unwrap().is_none());
+    run.finish(Ok(()), None);
+    let status = Controller::stored_status(root.path()).unwrap();
+    assert!(status.last_upload.unwrap().ends_with(" 上传成功"));
+    assert_eq!(status.error, None);
 }
 
 #[test]
@@ -849,7 +884,7 @@ fn polling_does_not_confirm_a_worker_that_is_still_waiting_for_a_receipt() {
     let worker = Flight::start(zip.clone(), move |_| {
         receipt
             .recv_timeout(Duration::from_secs(1))
-            .map_err(|error| error.to_string())
+            .map_err(|error| ClipboardFailure::Unconfirmed(error.to_string()))
     })
     .unwrap();
     let mut flight = Some(worker);

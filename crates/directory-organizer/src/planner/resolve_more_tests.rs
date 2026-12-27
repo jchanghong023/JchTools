@@ -1,5 +1,5 @@
 use super::resolve::{parent_of, path_is_at_or_below, same_folded, source_levels};
-use super::sorted_prefix_hit;
+use super::resolve::sorted_prefix_hit;
 
 #[test]
 fn sorted_prefix_hit_finds_only_interval_start() {

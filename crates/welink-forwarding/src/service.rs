@@ -1,7 +1,7 @@
 //! 统一后台中按需运行：一条采集线程持久化状态，至多一个上传在途。
 
 use crate::{
-    credentials, history,
+    credentials, greene_trans::ClipboardFailure, history,
     queue::{replace_json, Queue},
     transfer, Phase, Status,
 };
@@ -152,6 +152,7 @@ fn queue_directory(
 #[derive(Default)]
 pub struct Controller {
     run: Option<Arc<Run>>,
+    foreign_busy: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -204,7 +205,7 @@ fn publish_status(phase: Phase, has_error: bool) {
         (Phase::Starting, _) => (Status::Starting, None),
         (Phase::Running, _) => (Status::Ready, None),
         (Phase::Batching | Phase::Uploading, _) => (Status::Working, None),
-        (Phase::Retrying, _) => (Status::Ready, Some("有待发送内容，等待重试")),
+        (Phase::Retrying, _) => (Status::Ready, Some("等待重试，请在 WeLink 黄区转发页查看原因")),
         (Phase::Stopping, _) => (Status::Stopping, None),
         (Phase::Busy, _) => (Status::Unknown, Some("WeLink 已由本机其他会话持有")),
     };
@@ -220,6 +221,35 @@ fn busy_status() -> Status {
 }
 
 impl Controller {
+    /// 总览只复核先前观察到的整机占用，不读取转发配置、队列或密钥。
+    pub fn refresh_overview(&mut self) {
+        match self.refresh_overview_with(|| Lease::occupied(LEASE_NAME)) {
+            Ok(Some(false)) => {
+                let has_error = self.run.as_ref().is_some_and(|run| run.snapshot().error.is_some());
+                publish_status(Phase::Stopped, has_error);
+            }
+            Err(_) => jchtools_foundation::background_runtime::publish(
+                jchtools_foundation::tool_catalog::CapabilityKey::WeLinkForwarding,
+                jchtools_foundation::background_runtime::Status::Unknown,
+                Some("无法确认本机 WeLink 转发占用，请稍后重试"),
+            ),
+            Ok(Some(true)) => publish_status(Phase::Busy, false),
+            Ok(None) => (),
+        }
+    }
+
+    fn refresh_overview_with(
+        &mut self,
+        occupied: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<Option<bool>, String> {
+        if !self.foreign_busy {
+            return Ok(None);
+        }
+        let busy = occupied()?;
+        self.foreign_busy = busy;
+        Ok(Some(busy))
+    }
+
     pub fn command(&mut self, verb: &str) -> Result<String, String> {
         let started = Instant::now();
         let request_id = logging::new_operation_id();
@@ -273,7 +303,15 @@ impl Controller {
         };
         if occupied()? {
             self.run = None;
+            self.foreign_busy = true;
+            publish_status(Phase::Busy, false);
             return Ok(busy_status());
+        }
+        if std::mem::take(&mut self.foreign_busy) {
+            publish_status(
+                Phase::Stopped,
+                completed.as_ref().is_some_and(|status| status.error.is_some()),
+            );
         }
         let root = root()?;
         let status = match completed {
@@ -332,9 +370,13 @@ impl Controller {
             return Err("未配置 DB Key，请先在设置中保存 WeLink 数据库密钥".into());
         }
         let Some(lease) = acquire()? else {
+            self.foreign_busy = true;
             publish_status(Phase::Busy, false);
             return Ok(busy_status());
         };
+        if std::mem::take(&mut self.foreign_busy) {
+            publish_status(Phase::Stopped, false);
+        }
         let root = root()?;
         let mut status = Self::stored_status(&root)?;
         let last_error = status.error.take();
@@ -342,7 +384,7 @@ impl Controller {
         status.pid = Some(std::process::id());
         let run = Arc::new(Run::new(root, status.clone(), last_error));
         let owner = Arc::downgrade(&run);
-        let lifetime = app_exit::listen_module(move |phase| {
+        let lifetime = app_exit::listen_named_module("WeLink 黄区转发", move |phase| {
             let Some(run) = owner.upgrade() else {
                 return Ok(Vec::new());
             };
@@ -369,7 +411,7 @@ impl Controller {
 
 struct Run {
     root: PathBuf,
-    state: Mutex<RunState>,
+    state: Arc<Mutex<RunState>>,
     wake: Condvar,
 }
 
@@ -411,12 +453,12 @@ impl Run {
             (status.phase == Phase::Starting).then(|| Instant::now() + START_TIMEOUT);
         Self {
             root,
-            state: Mutex::new(RunState {
+            state: Arc::new(Mutex::new(RunState {
                 status,
                 start_deadline,
                 stop: None,
                 last_error,
-            }),
+            })),
             wake: Condvar::new(),
         }
     }
@@ -497,13 +539,31 @@ impl Run {
 
     // 更新时间的调用者标记摘要已变；常规轮询仅在发现新错误时写盘。
     fn update(&self, update: impl FnOnce(&mut Status) -> bool) {
+        self.update_status(false, update);
+    }
+
+    fn update_status(&self, upload_confirmed: bool, update: impl FnOnce(&mut Status) -> bool) {
         let summary = {
             let mut state = self.lock();
             let time_changed = update(&mut state.status);
+            if upload_confirmed {
+                state.last_error = None;
+            }
             if state.stop.is_some() {
                 state.status.phase = Phase::Stopping;
             }
-            publish_status(state.status.phase, state.status.error.is_some());
+            if state.status.phase == Phase::Retrying {
+                use jchtools_foundation::{background_runtime::{publish, Status}, tool_catalog::CapabilityKey};
+                let pending = state.status.pending;
+                let reason = state.status.error.as_deref();
+                if pending == 0 {
+                    publish(CapabilityKey::WeLinkForwarding, Status::Failed, reason);
+                } else {
+                    publish(CapabilityKey::WeLinkForwarding, Status::Ready, reason);
+                }
+            } else {
+                publish_status(state.status.phase, state.status.error.is_some());
+            }
             state.changed_summary(time_changed)
         };
         if let Some(summary) = summary {
@@ -582,7 +642,6 @@ impl Run {
 
 struct Source<'a, H = history::History> {
     key: &'a str,
-    pid: Option<u32>,
     history: Option<H>,
     account: PathBuf,
     group: String,
@@ -590,11 +649,10 @@ struct Source<'a, H = history::History> {
 }
 
 impl<'a, D: history::ReadRows> Source<'a, history::History<D>> {
-    fn open(key: &'a str, pid: u32, io: &impl Forwarding<Db = D>) -> Result<Self, String> {
+    fn open(key: &'a str, io: &impl Forwarding<Db = D>) -> Result<Self, String> {
         let history = io.open_history(key)?;
         Ok(Source {
             key,
-            pid: Some(pid),
             account: history.account.clone(),
             group: history.group.clone(),
             history: Some(history),
@@ -622,14 +680,9 @@ impl<H> Source<'_, H> {
     ) -> Result<&H, String> {
         if now >= self.next_check {
             self.next_check = now + CLIENT_POLL;
-            let pid = client_pid().inspect_err(|_| {
-                self.history = None;
-            })?;
-            if pid != self.pid {
-                self.history = None;
-                self.pid = pid;
-            }
-            if pid.is_some() && self.history.is_none() {
+            self.history = None;
+            // 同一进程可以换号或改群名，PID 不代表账号或群身份没变。
+            if client_pid()?.is_some() {
                 let source = open(self.key)?;
                 let (account, group) = binding(&source);
                 if !self
@@ -651,14 +704,14 @@ impl<H> Source<'_, H> {
 
 struct Flight {
     zip: PathBuf,
-    worker: Option<JoinHandle<Result<(), String>>>,
-    result: Option<Result<(), String>>,
+    worker: Option<JoinHandle<Result<(), ClipboardFailure>>>,
+    result: Option<Result<(), ClipboardFailure>>,
 }
 
 impl Flight {
     fn start(
         zip: PathBuf,
-        upload: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+        upload: impl FnOnce(&Path) -> Result<(), ClipboardFailure> + Send + 'static,
     ) -> Result<Self, String> {
         let target = zip.clone();
         let operation_id = jchtools_foundation::logging::new_operation_id();
@@ -700,7 +753,7 @@ impl Flight {
                 self.result = Some(
                     worker
                         .join()
-                        .unwrap_or_else(|_| Err("WeLink 上传工作异常结束".into())),
+                        .unwrap_or_else(|_| Err(ClipboardFailure::Unconfirmed("WeLink 上传工作异常结束".into()))),
                 );
             }
         }
@@ -726,25 +779,26 @@ fn finish_upload(
     let Some(result) = active.result.as_ref() else {
         return Ok(None);
     };
-    let error = match result {
+    let (report, error) = match result {
         Ok(()) => {
             if let Err(error) = queue.confirm(&active.zip) {
                 tracing::error!(event = "welink_batch_confirmation_failed", batch = ?active.zip.file_name(), stage = "persist_confirmation", transfer_confirmed = true, queue_confirmed = false, reason = %error, "传输已确认，但未能更新待发状态");
                 return Err(error);
             }
-            None
+            ("上传成功", None)
         }
         Err(error) => {
             tracing::warn!(event = "welink_batch_not_confirmed", batch = ?active.zip.file_name(), stage = "transfer", queue_confirmed = false, decision = "preserve_queue", "未取得本批次传输确认，保留待发状态");
-            Some(error.clone())
+            match error {
+                ClipboardFailure::Deferred(reason) => ("等待发送", Some((*reason).into())),
+                ClipboardFailure::ClipboardBusy => ("未发出", Some("剪贴板正在被占用".into())),
+                ClipboardFailure::NotStarted(reason) => ("未发出", Some(reason.clone())),
+                ClipboardFailure::Rejected(reason) => ("上传被拒绝", Some(reason.clone())),
+                ClipboardFailure::Unconfirmed(reason) => ("上传未确认", Some(reason.clone())),
+            }
         }
     };
-    let report = if error.is_some() {
-        "上传失败"
-    } else {
-        "上传成功"
-    };
-    run.update(|status| {
+    run.update_status(error.is_none(), |status| {
         status.last_upload = Some(format!("{} {report}", now_label()));
         status.pending = queue.count();
         status.error.clone_from(&error);
@@ -752,6 +806,18 @@ fn finish_upload(
     });
     *flight = None;
     Ok(error)
+}
+
+fn submit_if_running<C>(
+    state: &Mutex<RunState>,
+    launch: impl FnOnce() -> io::Result<C>,
+) -> io::Result<C> {
+    let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.stop.is_some() || app_exit::paused() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        launch()
+    }
 }
 
 fn now_label() -> String {
@@ -768,7 +834,11 @@ trait Forwarding {
     fn transmitter(&self) -> Result<Self::Transmitter, String>;
     fn client_pid(&self) -> Result<Option<u32>, String>;
     fn open_history(&self, key: &str) -> Result<history::History<Self::Db>, String>;
-    fn upload(transmitter: Self::Transmitter, path: &Path) -> Result<(), String>;
+    fn upload(
+        transmitter: Self::Transmitter,
+        path: &Path,
+        state: &Mutex<RunState>,
+    ) -> Result<(), ClipboardFailure>;
     fn paused(&self) -> bool;
 
     fn now(&self) -> Instant {
@@ -802,8 +872,12 @@ impl Forwarding for WindowsForwarding {
         history::History::open(key)
     }
 
-    fn upload(transmitter: Self::Transmitter, path: &Path) -> Result<(), String> {
-        transmitter.upload(path)
+    fn upload(
+        transmitter: Self::Transmitter,
+        path: &Path,
+        state: &Mutex<RunState>,
+    ) -> Result<(), ClipboardFailure> {
+        transmitter.upload(path, |command| submit_if_running(state, || command.spawn()))
     }
 
     fn paused(&self) -> bool {
@@ -827,11 +901,11 @@ fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), String> {
     if run.stopping() {
         return Ok(());
     }
-    let pid = io.client_pid()?.ok_or("请先启动并登录 WeLink")?;
+    io.client_pid()?.ok_or("请先启动并登录 WeLink")?;
     if run.stopping() {
         return Ok(());
     }
-    let mut source = Source::open(secret.as_str().trim(), pid, io)?;
+    let mut source = Source::open(secret.as_str().trim(), io)?;
     if run.stopping() {
         return Ok(());
     }
@@ -887,8 +961,9 @@ fn forward<F: Forwarding>(run: &Run, io: &F) -> Result<(), String> {
                     let mut state = run.lock();
                     if state.stop.is_none() && !io.paused() {
                         let transmitter = transfer.clone();
+                        let gate = Arc::clone(&run.state);
                         in_flight = Some(Flight::start(zip, move |path| {
-                            F::upload(transmitter, path)
+                            F::upload(transmitter, path, &gate)
                         })?);
                         state.status.phase = Phase::Uploading;
                     }

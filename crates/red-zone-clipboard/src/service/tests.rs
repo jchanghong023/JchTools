@@ -688,14 +688,17 @@ fn send_maps_confirmed_rejected_and_unconfirmed_outcomes() {
 }
 
 #[test]
-fn send_notstarted_without_launch_suspends_but_after_attempt_fails() {
+fn send_notstarted_without_launch_keeps_listening_but_after_attempt_fails() {
     let (run, _tmp, packet) = waiting_packet();
     let result = run.send::<()>(13, &packet, &mut || 13, &mut |_, _| {
         Err(ClipboardFailure::NotStarted("客户端未启动".into()))
     });
-    assert!(matches!(result, AfterUpload::Suspend));
-    assert!(run.status().records.is_empty());
-    assert_eq!(run.status().error.as_deref(), Some("客户端未启动"));
+    assert!(matches!(result, AfterUpload::Listen));
+    let status = run.status();
+    assert!(status.records.is_empty());
+    assert_eq!(status.phase, Phase::Listening);
+    assert_eq!(status.error.as_deref(), Some("客户端未启动"));
+    assert!(run.lock().schedule.next().is_none());
 
     let (run, _tmp, packet) = waiting_packet();
     let result = run.send::<()>(13, &packet, &mut || 13, &mut |_, launch| {
@@ -860,11 +863,21 @@ fn run_exit_prepare_cancel_and_stop_timeout() {
     }
     assert_eq!(run.exit(app_exit::Phase::Stop).unwrap_err(), STOP_TIMEOUT);
 
+    let run = Run::default();
+    for phase in [Phase::Listening, Phase::Suspended] {
+        run.lock().status.phase = phase;
+        assert!(run.exit(app_exit::Phase::Prepare).unwrap().is_empty());
+    }
     run.lock().status.phase = Phase::Listening;
+    run.on_change(1);
     assert_eq!(
         run.exit(app_exit::Phase::Prepare).unwrap(),
         vec!["红区粘贴板".to_string()]
     );
+    for phase in [Phase::Uploading, Phase::Stopping] {
+        run.lock().status.phase = phase;
+        assert_eq!(run.exit(app_exit::Phase::Prepare).unwrap(), ["红区粘贴板"]);
+    }
 }
 
 #[test]

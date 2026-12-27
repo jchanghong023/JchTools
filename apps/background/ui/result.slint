@@ -143,6 +143,7 @@ export component ProgressWindow inherits SnapWindow {
     callback cancel-requested();
     in property <string> stage: "正在识别…";
     in-out property <bool> cancelling: false;
+    in property <bool> feedback: false;
 
     title: "截图 OCR · 秒启工具箱";
     width: 340px;
@@ -169,14 +170,14 @@ export component ProgressWindow inherits SnapWindow {
                     Label {
                         text: root.cancelling ? "正在取消…" : root.stage;
                         tone: Tone.secondary;
-                        overflow: elide;
+                        wrap: word-wrap;
                     }
-                    ProgressIndicator { indeterminate: true; height: 3px; }
+                    if !root.feedback: ProgressIndicator { indeterminate: true; height: 3px; }
                     Rectangle { vertical-stretch: 1; }
                     HorizontalLayout {
                         alignment: end;
                         SnapButton {
-                            text: "取消";
+                            text: root.feedback ? "关闭" : "取消";
                             enabled: !root.cancelling;
                             clicked => {
                                 root.cancelling = true;
@@ -191,7 +192,8 @@ export component ProgressWindow inherits SnapWindow {
 }
 
 export component SettingsWindow inherits SnapWindow {
-    callback save-settings(string, bool) -> bool;
+    callback save-settings(string) -> bool;
+    callback save-autostart(bool);
     callback retry-model();
     callback initialize-assets();
     callback cancel-recognition();
@@ -425,16 +427,19 @@ export component SettingsWindow inherits SnapWindow {
             }
             Rectangle { horizontal-stretch: 1; }
             SnapButton {
-                text: "保存设置";
+                text: "保存快捷键";
                 primary: true;
-                enabled: root.draft-key != "" || root.autostart-draft != root.autostart-enabled;
+                enabled: root.draft-key != "" && !root.recording;
                 clicked => {
-                    if (root.save-settings(root.draft-key != "" ? root.draft-label : root.hotkey-label,
-                                           root.autostart-draft)) {
+                    if (root.save-settings(root.draft-label)) {
                         root.draft-key = "";
-                        root.autostart-draft = root.autostart-enabled;
                     }
                 }
+            }
+            SnapButton {
+                text: "保存启动设置";
+                enabled: root.autostart-draft != root.autostart-enabled;
+                clicked => { root.save-autostart(root.autostart-draft); }
             }
             SnapButton { text: "关闭设置"; clicked => { root.close-requested(); } }
         }

@@ -40,6 +40,7 @@ export component ScheduledTasksPage inherits ScrollView {
     in-out property <string> scheduled-environment;
     in-out property <string> scheduled-timeout;
     in-out property <bool> scheduled-enabled;
+    in property <string> scheduled-log-title;
     in property <string> scheduled-log-text;
     in property <string> exceed-status;
     in property <string> exceed-log;
@@ -51,7 +52,7 @@ export component ScheduledTasksPage inherits ScrollView {
     callback scheduled-delete(string);
     callback scheduled-toggle(string);
     callback scheduled-run(string);
-    callback scheduled-stop(string);
+    callback scheduled-stop(string, string);
     callback scheduled-show-logs(string);
     callback scheduled-select-run(string);
     callback scheduled-save();
@@ -73,7 +74,6 @@ export component ScheduledTasksPage inherits ScrollView {
     private property <length> flexible-columns: max(0px, root.visible-width - Design.space-md - 2 * root.table-padding - 5 * root.column-gap
         - root.period-width - root.enabled-width - root.state-width - root.next-width);
     private property <bool> compact: root.visible-width < 820px;
-    private property <string> log-task-name;
     content-width: root.visible-width;
     changed scheduled-log-open => { if root.scheduled-log-open { root.content-y = 0px; } }
     // 字段错误只属于当前草稿，取消编辑后不带回任务列表；服务错误始终可见。
@@ -131,11 +131,11 @@ export component ScheduledTasksPage inherits ScrollView {
             CardContent {
                 HorizontalLayout { vertical-stretch: 0; spacing: 8px; cross-axis-alignment: center;
                     Label {
-                        text: root.log-task-name == "" ? "执行历史与日志" : "执行历史与日志 · " + root.log-task-name;
+                        text: root.scheduled-log-title == "" ? "执行历史与日志" : "执行历史与日志 · " + root.scheduled-log-title;
                         typography: TextRole.section; horizontal-stretch: 1;
                         min-width: 0px; wrap: no-wrap; overflow: elide;
                     }
-                    scheduled-close-logs-button := AppButton { text: "关闭日志"; small: true; enabled: root.confirm-kind == 0; clicked => { root.scheduled-log-open = false; root.log-task-name = ""; } }
+                    scheduled-close-logs-button := AppButton { text: "关闭日志"; small: true; enabled: root.confirm-kind == 0; clicked => { root.scheduled-log-open = false; } }
                 }
                 if root.scheduled-runs.length == 0: Muted { text: "暂无执行记录。"; vertical-stretch: 0; }
                 if root.scheduled-runs.length > 0: run-scroll := ScrollView {
@@ -297,10 +297,9 @@ export component ScheduledTasksPage inherits ScrollView {
                             scheduled-delete-button := AppButton { text: "删除"; small: true; destructive: true; enabled: root.confirm-kind == 0 && root.ready && !task.running; clicked => { root.scheduled-delete(task.id); } }
                             scheduled-toggle-button := AppButton { text: task.enabled ? "禁用" : "启用"; small: true; enabled: root.confirm-kind == 0 && root.ready; clicked => { root.scheduled-toggle(task.id); } }
                             scheduled-run-button := AppButton { text: "立即执行"; small: true; enabled: root.confirm-kind == 0 && root.ready && !task.running; clicked => { root.scheduled-run(task.id); } }
-                            scheduled-stop-button := AppButton { text: "停止本次"; small: true; enabled: root.confirm-kind == 0 && root.ready && task.running; clicked => { root.scheduled-stop(task.id); } }
+                            scheduled-stop-button := AppButton { text: "停止本次"; small: true; enabled: root.confirm-kind == 0 && root.ready && task.running; clicked => { root.scheduled-stop(task.id, task.run-id); } }
                             scheduled-logs-button := AppButton { text: "查看日志"; small: true; enabled: root.confirm-kind == 0 && root.ready;
                                 clicked => {
-                                    root.log-task-name = task.name;
                                     root.content-y = 0px;
                                     root.scheduled-show-logs(task.id);
                                 }

@@ -6,11 +6,10 @@
 
 enum {
     VFT_LIMIT = 100000000,
-    VFT_BASENAME = 255,
+    VFT_BASENAME = 3 * 255,
     VFT_ACTIVE = 193,
     VFT_QUIET = 4,
     VFT_SIDE = VFT_ACTIVE + 2 * VFT_QUIET,
-    VFT_PAYLOAD = 8032,
     VFT_DIGEST = 32,
 };
 

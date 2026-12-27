@@ -2,6 +2,30 @@ use super::*;
 use crate::tests::{fresh, sample, set_clock, B};
 
 #[test]
+fn legacy_mask_cannot_authorize_a_different_or_reentered_account() -> Result<()> {
+    fresh();
+    configure(Some(("new-sample", "fixture-password")))?;
+    let mut old = create(sample(), B, "old-epoch", "sample")?;
+    old.account.clear();
+    old.phase = Phase::Review;
+    old.pending = Some("old-submission".into());
+    modify(|_, task| {
+        *task = old;
+        Ok(())
+    })?;
+    let recovered = modify(prepare_recovery)?;
+    assert_eq!(recovered.phase, Phase::Waiting);
+    assert_eq!(recovered.pending.as_deref(), Some("old-submission"));
+    assert!(recovered.account.is_empty());
+    assert!(recovered.message.contains("无法核对原预约账号"));
+    configure(Some(("sample", "replacement-password")))?;
+    let retained = read(&connect()?)?;
+    assert!(retained.message.contains("无法核对原预约账号"));
+    assert!(retained.pending.is_some());
+    Ok(())
+}
+
+#[test]
 fn launch_failure_rolls_back_new_task_and_allows_retry() -> Result<()> {
     fresh();
     configure(Some(("sample", "fixture-password")))?;
@@ -23,7 +47,7 @@ fn launch_failure_rolls_back_new_task_and_allows_retry() -> Result<()> {
 }
 
 #[test]
-fn snapshot_recovery_preserves_submission_and_records_activation_failure() -> Result<()> {
+fn recovery_proves_original_account_and_keeps_snapshot_read_only() -> Result<()> {
     fresh();
     configure(Some(("sample", "fixture-password")))?;
     let (_, epoch) = account()?;
@@ -39,23 +63,26 @@ fn snapshot_recovery_preserves_submission_and_records_activation_failure() -> Re
     })?;
 
     set_clock(B + 15_001);
-    let recovered = snapshot_with(|_| Err("后台暂不可用".into()))?;
+    let observed = snapshot()?;
+    assert_eq!(observed.phase, Phase::Running);
+    assert!(observed.account.is_empty());
+    assert_eq!(read(&connect()?)?.phase, Phase::Running);
+    let recovered = modify(prepare_recovery)?;
     assert_eq!(recovered.id, id);
     assert_eq!(recovered.room_id, "17");
     assert_eq!(recovered.account, "sample");
     assert_eq!(recovered.phase, Phase::Waiting);
     assert_eq!(recovered.pending.as_deref(), Some("original-submission"));
-    assert_eq!(recovered.message, "后台暂不可用，稍后重试");
-    let saved = snapshot_with(|_| panic!("重试冷却时间内不得重新激活"))?;
-    assert_eq!(saved.launched, B + 15_001);
-    assert!(saved
-        .logs
-        .iter()
-        .any(|line| line.contains("后台暂不可用，稍后重试")));
+    assert!(recovered.message.contains("恢复预约结果查询"));
 
-    set_clock(saved.start);
-    let expired = snapshot_with(|_| panic!("到达会议时间后不得重新激活"))?;
+    set_clock(recovered.start);
+    let expiring = snapshot()?;
+    assert_eq!(expiring.phase, Phase::Stopping);
+    assert_eq!(expiring.next, 0);
+    assert_eq!(read(&connect()?)?.phase, Phase::Waiting);
+    let expired = modify(prepare_recovery)?;
     assert_eq!(expired.phase, Phase::Expired);
     assert!(expired.pending.is_none());
+    assert!(expired.summary().contains("预约结果未确认"));
     Ok(())
 }

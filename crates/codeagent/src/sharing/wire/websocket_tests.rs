@@ -30,6 +30,43 @@ fn upgrade_checks_key_version_and_connection_tokens() {
 }
 
 #[test]
+fn cancelled_upgrade_does_not_send_a_login_or_wait_for_the_peer() {
+    use std::cell::Cell;
+
+    let (socket, mut peer) = MemStream::pair();
+    assert_eq!(
+        client(socket, "center.invalid", "synthetic-user", true, &|| true).err(),
+        Some(Fault::Cancelled)
+    );
+    let mut request = Vec::new();
+    peer.read_to_end(&mut request).unwrap();
+    assert!(request.is_empty());
+
+    let (socket, mut peer) = MemStream::pair();
+    let mut request = Vec::new();
+    peer.set_nonblocking(true).unwrap();
+    let received = Cell::new(false);
+    let cancel = || {
+        if received.get() {
+            return true;
+        }
+        let mut bytes = [0; 1024];
+        if let Ok(size) = peer.peek(&mut bytes) {
+            if size > 0 {
+                received.set(true);
+            }
+        }
+        false
+    };
+    assert_eq!(
+        client(socket, "center.invalid", "synthetic-user", true, &cancel).err(),
+        Some(Fault::Cancelled)
+    );
+    peer.read_to_end(&mut request).unwrap();
+    assert!(String::from_utf8(request).unwrap().contains(LOGIN_HEADER));
+}
+
+#[test]
 fn client_rejects_non_upgrades_and_bad_accept_values() {
     for reply in [
         "HTTP/1.1 200 OK\r\n\r\n",
@@ -39,7 +76,7 @@ fn client_rejects_non_upgrades_and_bad_accept_values() {
     ] {
         let (mut peer, socket) = MemStream::pair();
         peer.write_all(reply.as_bytes()).unwrap();
-        assert_eq!(client(socket, "node.invalid", "", true).err(), Some(Fault::Broken));
+        assert_eq!(client(socket, "node.invalid", "", true, &|| false).err(), Some(Fault::Broken));
     }
     assert_eq!(
         read_headers(&mut Cursor::new(vec![b'x'; MAX_HEADERS]), Instant::now() + HANDSHAKE),
@@ -194,7 +231,7 @@ fn client_rejects_unsolicited_extensions_and_subprotocols() {
             let key = header(request.headers, "Sec-WebSocket-Key").unwrap();
             write!(peer, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Accept: {}\r\n{field}\r\n\r\n", accept(key)).unwrap();
         });
-        assert_eq!(client(socket, "center.invalid", "", true).err(), Some(Fault::Broken));
+        assert_eq!(client(socket, "center.invalid", "", true, &|| false).err(), Some(Fault::Broken));
         server.join().unwrap();
     }
 }

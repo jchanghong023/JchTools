@@ -257,7 +257,13 @@ fn readiness_update(
     snapshot: Option<&PlanSnapshot>,
     directory: &str,
 ) -> (bool, bool, Option<String>) {
-    let outcome = classify_plan_snapshot(snapshot, directory, &state.config);
+    let draft_matches = super::ui_state::organizer_plan_matches_draft(state);
+    let snapshot_outcome = classify_plan_snapshot(snapshot, directory, &state.config);
+    let outcome = if !draft_matches && snapshot_outcome.editable() {
+        PlanReadyState::Changed
+    } else {
+        snapshot_outcome
+    };
     let rule_error = rule_validation_error(state, Tool::Organizer);
     let ready = matches!(outcome, PlanReadyState::Ready)
         && rule_error.is_none()
@@ -270,7 +276,7 @@ fn readiness_update(
             Some(error) => rule_error_status(error),
             None => outcome.status_text().to_string(),
         });
-    (outcome.editable(), ready, status)
+    (draft_matches && outcome.editable(), ready, status)
 }
 
 /// 附录 D：仅当前工具实际启用的数字字段参与门禁。
@@ -384,12 +390,11 @@ pub(super) fn plan_page_event_accepted(
     event_gen == latest && event_filter == ui_filter
 }
 
-/// 执行阶段的进度分母：只统计仍勾选且待执行（selected=1 且 state='pending'）的计划项，
-/// 用户取消勾选的项不计入。计数失败时返回 Err，调用方保留全量分母继续执行。
+/// 文件操作阶段只统计仍勾选且待执行的项目。实空复查在独立收尾阶段计数。
 pub(super) fn count_selected_pending(task: &Path) -> Result<u64> {
     let db = Database::open_existing(task)?;
     let n: i64 = db.conn.query_row(
-        "SELECT COUNT(*) FROM actions WHERE selected=1 AND state='pending'",
+        "SELECT COUNT(*) FROM actions WHERE selected=1 AND state='pending' AND kind <> '\"empty_directory\"'",
         [],
         |r| r.get(0),
     )?;

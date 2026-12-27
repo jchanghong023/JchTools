@@ -39,7 +39,7 @@ fn classification_target_never_enters_git_tree() {
     assert!(
         moves
             .iter()
-            .filter(|action| action.source != "projects/camera")
+            .filter(|action| action.selected && action.source != "projects/camera")
             .all(|action| action.target.as_deref().is_none_or(|target| {
                 !target.starts_with("图片/") && !target.starts_with("Git项目集合/")
             })),

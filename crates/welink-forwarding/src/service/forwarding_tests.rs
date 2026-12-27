@@ -128,7 +128,11 @@ impl<'a> Forwarding for Fixture<'a> {
         )
     }
 
-    fn upload(transmitter: Self::Transmitter, path: &Path) -> Result<(), String> {
+    fn upload(
+        transmitter: Self::Transmitter,
+        path: &Path,
+        _state: &Mutex<RunState>,
+    ) -> Result<(), ClipboardFailure> {
         let attempt = UploadAttempt {
             name: path.file_name().unwrap().to_string_lossy().into_owned(),
             bytes: fs::read(path).unwrap(),
@@ -136,7 +140,7 @@ impl<'a> Forwarding for Fixture<'a> {
         let mut attempts = transmitter.attempts.lock().unwrap();
         attempts.push(attempt);
         if transmitter.fail_first && attempts.len() == 1 {
-            Err("fixture did not confirm the batch".into())
+            Err(ClipboardFailure::Unconfirmed("fixture did not confirm the batch".into()))
         } else {
             Ok(())
         }

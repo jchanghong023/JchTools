@@ -99,22 +99,53 @@ fn report_temporary_engine(board: &StatusBoard, active: Option<bool>) {
     board.update(Key::SharedInference, status, reason);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScreenshotActivity {
+    Idle,
+    Copy,
+    Ocr,
+    WaitingForModel,
+}
+
+fn screenshot_activity(phase: ActivityPhase, selecting_copy: bool, waiting_model: bool) -> ScreenshotActivity {
+    match phase {
+        ActivityPhase::Selecting if selecting_copy => ScreenshotActivity::Copy,
+        ActivityPhase::Copying => ScreenshotActivity::Copy,
+        ActivityPhase::Selecting | ActivityPhase::Processing if waiting_model => ScreenshotActivity::WaitingForModel,
+        ActivityPhase::Selecting | ActivityPhase::Processing => ScreenshotActivity::Ocr,
+        ActivityPhase::Idle => ScreenshotActivity::Idle,
+    }
+}
+
 fn screenshot_status(
-    phase: ActivityPhase,
+    activity: ScreenshotActivity,
     model: ModelState,
     ocr_hotkey: bool,
     copy_hotkey: bool,
     stopping: bool,
     inference_active: Option<bool>,
 ) -> [(Key, Status, Option<&'static str>); 3] {
-    let hotkey = |working, available| match (working, stopping, available) {
-        (true, _, _) => (Status::Working, None),
-        (_, true, _) => (Status::Stopping, None),
-        (_, _, true) => (Status::Ready, None),
-        (_, _, false) => (Status::Failed, Some("快捷键未注册，请在截图页检查组合")),
+    let idle = |available| match (stopping, available) {
+        (true, _) => (Status::Stopping, None),
+        (false, true) => (Status::Ready, None),
+        (false, false) => (Status::Failed, Some("快捷键未注册，请在截图页检查组合")),
     };
-    let (ocr, ocr_reason) = hotkey(matches!(phase, ActivityPhase::Selecting | ActivityPhase::Processing), ocr_hotkey);
-    let (copy, copy_reason) = hotkey(phase == ActivityPhase::Copying, copy_hotkey);
+    let (ocr, ocr_reason) = match activity {
+        ScreenshotActivity::Ocr => (Status::Working, None),
+        ScreenshotActivity::WaitingForModel => (Status::Starting, Some("截图正在等待模型")),
+        _ if !ocr_hotkey || stopping => idle(ocr_hotkey),
+        _ => match model {
+            ModelState::Ready => idle(true),
+            ModelState::Loading => (Status::Starting, None),
+            ModelState::Uninitialized => (Status::Disabled, Some("未配置可用的截图模型")),
+            ModelState::Error => (Status::Failed, Some("截图模型加载或连接失败")),
+        },
+    };
+    let (copy, copy_reason) = if activity == ScreenshotActivity::Copy {
+        (Status::Working, None)
+    } else {
+        idle(copy_hotkey)
+    };
     let (inference, reason) = match (stopping, inference_active, model) {
         (true, _, _) => (Status::Stopping, None),
         (_, Some(true), ModelState::Error) => (Status::Working, Some("截图模型未就绪，其他推理正在运行")),
@@ -142,7 +173,7 @@ impl Service {
     fn report_screenshot_status(&self, board: &StatusBoard, inference_active: Option<bool>) {
         let (ocr_hotkey, copy_hotkey) = self.tray.registered_hotkeys();
         for (key, state, reason) in screenshot_status(
-            self.phase,
+            screenshot_activity(self.phase, self.copy_task.is_some(), self.pending_image.is_some()),
             self.model,
             ocr_hotkey,
             copy_hotkey,
@@ -251,19 +282,24 @@ mod tests {
 
     #[test]
     fn copying_and_hotkeys_are_independent_of_a_failed_model() {
-        let [ocr, copy, inference] = screenshot_status(ActivityPhase::Copying, ModelState::Error, true, true, false, Some(false));
-        assert_eq!(ocr, (Key::Screenshot, Status::Ready, None));
+        let selecting = screenshot_activity(ActivityPhase::Selecting, true, false);
+        let [ocr, copy, inference] = screenshot_status(selecting, ModelState::Error, true, true, false, Some(false));
+        assert_eq!(ocr.1, Status::Failed);
         assert_eq!(copy, (Key::ScreenshotCopy, Status::Working, None));
         assert_eq!(inference.1, Status::Failed);
-        let [ocr, copy, inference] = screenshot_status(ActivityPhase::Idle, ModelState::Loading, false, true, false, None);
+        let waiting = screenshot_activity(ActivityPhase::Processing, false, true);
+        let [ocr, copy, _] = screenshot_status(waiting, ModelState::Loading, true, true, false, Some(false));
+        assert_eq!(ocr.1, Status::Starting);
+        assert_eq!(copy.1, Status::Ready);
+        let [ocr, copy, inference] = screenshot_status(ScreenshotActivity::Idle, ModelState::Loading, false, true, false, None);
         assert_eq!(ocr.1, Status::Failed);
         assert_eq!(copy.1, Status::Ready);
         assert_eq!(inference.1, Status::Starting);
-        let [_, _, inference] = screenshot_status(ActivityPhase::Idle, ModelState::Ready, true, false, false, Some(true));
+        let [_, _, inference] = screenshot_status(ScreenshotActivity::Idle, ModelState::Ready, true, false, false, Some(true));
         assert_eq!(inference.1, Status::Working);
-        let [_, _, inference] = screenshot_status(ActivityPhase::Idle, ModelState::Ready, true, true, true, Some(true));
+        let [_, _, inference] = screenshot_status(ScreenshotActivity::Idle, ModelState::Ready, true, true, true, Some(true));
         assert_eq!(inference.1, Status::Stopping);
-        let [_, _, inference] = screenshot_status(ActivityPhase::Idle, ModelState::Uninitialized, false, true, false, Some(false));
+        let [_, _, inference] = screenshot_status(ScreenshotActivity::Idle, ModelState::Uninitialized, false, true, false, Some(false));
         assert_eq!(inference.1, Status::Disabled);
     }
 }

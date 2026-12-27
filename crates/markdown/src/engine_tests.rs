@@ -17,6 +17,7 @@ type Broker = dyn FnMut(Value, &AtomicBool) -> Result<Value, String>;
 struct TestAssets {
     notice_root: PathBuf,
     runtime: Option<PathBuf>,
+    capability_error: Option<&'static str>,
 }
 
 thread_local! {
@@ -35,6 +36,7 @@ pub(crate) fn isolate_assets() -> ComponentGuard {
         *slot = Some(TestAssets {
             notice_root: root.path().join("assets"),
             runtime: None,
+            capability_error: None,
         });
     });
     ComponentGuard { root }
@@ -43,6 +45,10 @@ pub(crate) fn isolate_assets() -> ComponentGuard {
 impl ComponentGuard {
     pub(crate) fn set_runtime_dir(&self, root: &Path) {
         ASSETS.with_borrow_mut(|slot| slot.as_mut().unwrap().runtime = Some(root.to_path_buf()));
+    }
+
+    fn reject_capabilities(&self, error: &'static str) {
+        ASSETS.with_borrow_mut(|slot| slot.as_mut().unwrap().capability_error = Some(error));
     }
 }
 
@@ -66,6 +72,23 @@ pub(crate) fn ensure_document_notice() -> Result<(), String> {
     ASSETS.with_borrow(|slot| {
         let fixture = slot.as_ref().expect("notice requires an isolated fixture");
         jchtools_assets::runtime_assets::ensure_document_notice_in(&fixture.notice_root)
+    })
+}
+
+pub(crate) fn check_capabilities(
+    _: &Path,
+    _: &str,
+    _: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("请求已取消".to_owned());
+    }
+    ASSETS.with_borrow(|slot| {
+        slot.as_ref()
+            .expect("capabilities require an isolated fixture")
+            .capability_error
+            .map_or(Ok(()), |error| Err(error.to_owned()))
     })
 }
 
@@ -133,6 +156,29 @@ fn format_response() -> Value {
     ]})
 }
 
+pub(crate) fn with_formats<T>(test: impl FnOnce() -> T) -> T {
+    with_broker(
+        |request, _| {
+            assert_eq!(request["command"], "formats");
+            Ok(format_response())
+        },
+        test,
+    )
+}
+
+#[test]
+fn readiness_rejects_incompatible_document_engine_even_with_its_formats() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Pdf]);
+    let ready = || markdown::readiness_for_groups(&batch.options.groups);
+    with_formats(ready).unwrap();
+    batch.component.reject_capabilities("Xberg 文档能力不匹配：需要已编译的 paddle-ocr 后端");
+    let error = with_formats(ready).unwrap_err();
+    assert!(error.contains("paddle-ocr"), "{error}");
+}
+
 #[test]
 fn document_format_capabilities_require_the_base_extensions_and_exclude_audio() {
     let root = Path::new("unused-by-fixture");
@@ -166,7 +212,7 @@ fn document_format_capabilities_require_the_base_extensions_and_exclude_audio() 
 }
 
 struct Batch {
-    _component: ComponentGuard,
+    component: ComponentGuard,
     _workspace: tempfile::TempDir,
     options: Options,
 }
@@ -196,7 +242,7 @@ impl Batch {
             timeout_secs: 60,
         };
         Self {
-            _component: component,
+            component,
             _workspace: workspace,
             options,
         }
@@ -281,7 +327,7 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
             || {
                 markdown::run(&batch.options, &AtomicBool::new(false), |event| match event {
                     Event::Started { total } => assert_eq!(total, 10),
-                    Event::FileStarted { relative, index, total } => {
+                    Event::FileStarted { relative, index, total, .. } => {
                         assert_eq!(total, 10);
                         if relative == Path::new("06-new.pdf") {
                             fs::write(&concurrent, b"outside writer").unwrap();
@@ -295,11 +341,12 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
                         success,
                         partial,
                         message,
+                        ..
                     } => finished.push((relative, success, partial, message)),
-                    Event::FileCancelled { relative } => {
-                        panic!("unexpected cancellation: {relative:?}")
+                    Event::FileCancelled { relative } | Event::FileUnconfirmed { relative, .. } => {
+                        panic!("unexpected unsettled file: {relative:?}")
                     }
-                    Event::Log(_) => {}
+                    Event::Log(_) | Event::Scan(_) => {}
                 })
             },
         )
@@ -415,7 +462,7 @@ fn unconfirmed_scene_stops_the_batch_instead_of_failing_every_remaining_file() {
         batch.input(name);
     }
     let mut started = Vec::new();
-    let mut finished = Vec::new();
+    let mut unconfirmed = Vec::new();
     let mut logs = Vec::new();
     let summary = with_broker(
         |request, _| match request["command"].as_str() {
@@ -423,7 +470,7 @@ fn unconfirmed_scene_stops_the_batch_instead_of_failing_every_remaining_file() {
             Some("extract") => {
                 let path = request["path"].as_str().unwrap();
                 if path.ends_with("00-first.pdf") {
-                    Err("Xberg 请求超时且取消已确认，原请求未在 1 秒内结束；代理仍保留未结束任务，阻止同场景重入".into())
+                    Err("Xberg terminal_unknown：连接中断，原请求结果未知".into())
                 } else {
                     panic!("批次必须停下，不能继续提交 {path}");
                 }
@@ -434,33 +481,72 @@ fn unconfirmed_scene_stops_the_batch_instead_of_failing_every_remaining_file() {
             markdown::run(&batch.options, &AtomicBool::new(false), |event| match event {
                 Event::Started { total } => assert_eq!(total, 3),
                 Event::FileStarted { relative, .. } => started.push(relative),
-                Event::FileFinished {
-                    relative, success, ..
-                } => {
-                    assert!(!success);
-                    finished.push(relative);
+                Event::FileUnconfirmed { relative, .. } => unconfirmed.push(relative),
+                Event::FileFinished { relative, .. } | Event::FileCancelled { relative } => {
+                    panic!("unexpected settled file: {relative:?}")
                 }
-                Event::FileCancelled { relative } => {
-                    panic!("unexpected cancellation: {relative:?}")
-                }
+                Event::Scan(_) => {}
                 Event::Log(message) => logs.push(message),
             })
             .unwrap()
         },
     );
-    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.failed, 0);
+    assert!(summary.request_unconfirmed);
+    assert_eq!(summary.not_started, 2);
+    assert!(!summary.stopped);
     assert_eq!(
         started,
         [PathBuf::from("00-first.pdf")],
         "未确认结束后不得再提交后续文件"
     );
-    assert_eq!(finished, [PathBuf::from("00-first.pdf")]);
+    assert_eq!(unconfirmed, [PathBuf::from("00-first.pdf")]);
     assert!(
         logs.iter().any(|log| log.contains("场景未确认结束")),
         "{logs:?}"
     );
     assert!(!batch.output("01-second_pdf.md").exists());
     assert!(!batch.output("02-third_pdf.md").exists());
+}
+
+#[test]
+fn fast_only_batch_commits_and_is_not_a_partial_failure() {
+    if markdown::platform_preflight().is_err() {
+        return;
+    }
+    let batch = Batch::new(vec![FormatGroup::Pdf]);
+    batch.input("large.pdf");
+    let mut message = None;
+    let (summary, log) = capture_diagnostics(|| {
+        with_broker(
+            |request, _| match request["command"].as_str() {
+                Some("formats") => Ok(format_response()),
+                Some("extract") => Ok(json!({
+                    "ok": true, "document": {"content": "# Text only"},
+                    "warnings": [{"source": "auto_mode", "message": "engine fast details"}]
+                })),
+                other => panic!("unexpected command: {other:?}"),
+            },
+            || markdown::run(&batch.options, &AtomicBool::new(false), |event| {
+                if let Event::FileFinished { message: detail, fast, .. } = event {
+                    assert!(fast);
+                    message = Some(detail);
+                }
+            }),
+        )
+    });
+    let summary = summary.unwrap();
+    assert_eq!(summary.success, 0);
+    assert_eq!(summary.fast, 1);
+    assert_eq!(summary.partial, 0);
+    assert_eq!(summary.failed, 0);
+    let message = message.unwrap();
+    assert!(message.contains("快速提取"), "{message}");
+    assert!(message.contains("图片 OCR"), "{message}");
+    assert!(message.contains("engine fast details"), "{message}");
+    assert_eq!(fs::read(batch.output("large_pdf.md")).unwrap(), b"# Text only");
+    assert!(log.contains("fast_extraction"), "{log}");
+    assert!(!log.contains("engine fast details"), "{log}");
 }
 
 #[test]
@@ -560,11 +646,12 @@ fn no_file_starts_if_stop_requested_after_planning() {
         summary,
         Summary {
             stopped: true,
+            not_started: 1,
             ..Summary::default()
         }
     );
     assert!(
-        matches!(events.as_slice(), [Event::Started { total: 1 }, Event::Log(message)] if message.contains("不再开始转换"))
+        matches!(events.as_slice(), [Event::Scan(_), Event::Scan(_), Event::Started { total: 1 }, Event::Log(message)] if message.contains("不再开始转换"))
     );
     assert!(!batch.output("a_m4a.md").exists());
 }
@@ -608,12 +695,13 @@ fn late_media_response_cannot_commit_or_start_the_next_file() {
         summary,
         Summary {
             stopped: true,
+            not_started: 1,
             ..Summary::default()
         }
     );
     assert!(matches!(
         events.as_slice(),
-        [Event::Started { total: 2 }, Event::FileStarted { index: 1, total: 2, .. }, Event::FileCancelled { relative }]
+        [Event::Scan(_), Event::Scan(_), Event::Started { total: 2 }, Event::FileStarted { index: 1, total: 2, .. }, Event::FileCancelled { relative }]
             if relative == Path::new("a.m4a")
     ));
     assert!(log.contains("markdown_file_cancelled"), "{log}");

@@ -255,6 +255,8 @@ fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl 
         subscribed: false,
         operation_id,
     };
+    // 先记启动基线。订阅后已排队的首次更新不能被新的基线吸收。
+    let mut last = sequence();
     // SAFETY: 非空窗口句柄由当前线程所有，存续至监听退出。
     if unsafe { AddClipboardFormatListener(window) } == 0 {
         log_os_error(
@@ -266,7 +268,6 @@ fn listen(operation_id: u64, stop: &OwnedHandle, ready: &Ready, on_change: impl 
         return;
     }
     listener.subscribed = true;
-    let mut last = sequence();
     tracing::info!(
         operation_id,
         component = COMPONENT,
@@ -498,6 +499,21 @@ impl Drop for OpenedClipboard {
             log_os_error(self.0, "CloseClipboard", &io::Error::last_os_error());
         }
     }
+}
+
+/// 在最终序号检查和进程创建期间持有 Windows 剪贴板的排他打开权。
+pub(super) fn hold_for_submission<T>(submit: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(request_id, component = COMPONENT, peer = PEER, stage = "reserve_for_submit", "clipboard_request");
+    // SAFETY: 空窗口句柄按 Win32 约定使用当前任务；不写剪贴板。
+    if unsafe { OpenClipboard(null_mut()) } == 0 {
+        log_os_error(request_id, "OpenClipboard", &io::Error::last_os_error());
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let _opened = OpenedClipboard(request_id);
+    let result = submit();
+    tracing::info!(request_id, component = COMPONENT, peer = PEER, stage = "reserve_for_submit", submitted = result.is_ok(), "clipboard_result");
+    result
 }
 
 fn available(id: u32) -> bool {

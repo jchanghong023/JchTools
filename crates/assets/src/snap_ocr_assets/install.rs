@@ -1,14 +1,16 @@
 use super::download::NetworkDownloader;
 use super::manifest::{load_manifest, write_notice, SnapAsset, SnapAssetManifest};
 use super::readiness::{
-    asset_ready, asset_root, readiness, readiness_inference_pack, worker_readiness,
+    asset_ready_with_cancel, asset_root, readiness_inference_pack, readiness_with_cancel,
+    worker_readiness_with_cancel,
 };
 #[cfg(test)]
 use super::readiness::{check_readiness_for, snapshot_readiness};
 
 use crate::asset_util::{
     atomic_replace_dir, atomic_replace_file, cleanup_stale_staging_dirs, ensure_not_cancelled,
-    extract_zip_safely, finalize_staging, verify_file_with_cancel, AssetDownloader,
+    extract_zip_safely, finalize_staging, take_initialization_lease, verify_file_with_cancel,
+    AssetDownloader,
 };
 use std::fs;
 use std::path::Path;
@@ -27,7 +29,7 @@ pub fn initialize(cancel: &AtomicBool, mut progress: impl FnMut(String)) -> Resu
         &mut progress,
         asset_root,
         load_manifest,
-        readiness,
+        || readiness_with_cancel(cancel),
         readiness_inference_pack,
         &mut NetworkDownloader,
     )
@@ -96,10 +98,19 @@ fn initialize_task(
     let mut stage = "prepare";
     let result = (|| {
         let root = root();
+        fs::create_dir_all(&root).map_err(|error| format!("创建资产目录失败：{error}"))?;
+        if jchtools_file_core::fsutil::is_link(
+            &fs::symlink_metadata(&root).map_err(|error| format!("检查资产目录失败：{error}"))?,
+        ) {
+            return Err("不能在指向其他位置的资产目录中初始化".into());
+        }
+        let _lease = take_initialization_lease(&root)?;
         // B-2：先兜底清理历史残留的 staging（readiness 提前返回、取消后清理
         // 失败或进程崩溃都会残留 .staging-<uuid>，download.zip 残留可达约 291MB）。
         cleanup_stale_staging(&root);
+        ensure_not_cancelled(cancel)?;
         if check_ready().is_ok() {
+            ensure_not_cancelled(cancel)?;
             tracing::debug!(
                 event = "asset_initialize_reused",
                 result = "already_ready",
@@ -111,8 +122,6 @@ fn initialize_task(
         ensure_not_cancelled(cancel)?;
         stage = "manifest";
         let manifest = manifest()?;
-        stage = "create_root";
-        fs::create_dir_all(&root).map_err(|error| format!("创建资产目录失败：{error}"))?;
         let staging = root.join(format!(".staging-{}", Uuid::new_v4().simple()));
         stage = "create_staging";
         fs::create_dir_all(&staging).map_err(|error| format!("创建临时目录失败：{error}"))?;
@@ -253,7 +262,7 @@ pub(super) fn initialize_staged_with(
                 continue;
             }
             // O-06 跨重试复用：最终位置已校验的资产不重下（保留已验证下载）。
-            if asset_ready(asset, root).is_ok() {
+            if asset_ready_with_cancel(asset, root, Some(cancel)).is_ok() {
                 tracing::debug!(
                     event = "asset_reused",
                     asset_index = index,
@@ -263,6 +272,7 @@ pub(super) fn initialize_staged_with(
                 progress(format!("复用已校验资产：{}", asset.id));
                 continue;
             }
+            ensure_not_cancelled(cancel)?;
             progress(format!("下载资产 {}/{}：{}", index + 1, total, asset.id));
             install_asset(asset, staging, root, cancel, downloader, progress)?;
         }
@@ -271,7 +281,7 @@ pub(super) fn initialize_staged_with(
         check_inference(root)?;
         ensure_not_cancelled(cancel)?;
         stage = "worker_readiness";
-        worker_readiness(&manifest.workers[0])?;
+        worker_readiness_with_cancel(&manifest.workers[0], Some(cancel))?;
         progress("复用已校验的工作进程".to_string());
         let notice_stage = staging.join("licenses");
         stage = "notice_create";
@@ -279,12 +289,12 @@ pub(super) fn initialize_staged_with(
             .map_err(|error| format!("创建许可证目录失败：{error}"))?;
         stage = "notice_write";
         write_notice(&notice_stage.join("THIRD_PARTY_NOTICES.md"), manifest)?;
-        // O-06：许可证写入期间仍可取消；只在原子提交前检查，提交后不假报取消。
+        // O-06：校验及许可证写入期间均可取消；提交后不假报取消。
+        stage = "final_readiness";
+        final_check()?;
         ensure_not_cancelled(cancel)?;
         stage = "notice_install";
         atomic_replace_dir(&notice_stage, &root.join("licenses"))?;
-        stage = "final_readiness";
-        final_check()?;
         progress("截图 OCR 组件初始化完成".to_string());
         Ok(())
     })();

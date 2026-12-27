@@ -1,22 +1,20 @@
 #[cfg(not(windows))]
-use super::boundaries::has_hidden_component;
-use super::boundaries::{
-    excluded_destination, inside_git_subtree, member_excluded, DestinationParents, GitBoundaries,
-};
+use super::boundaries::{has_hidden_component, inside_git_subtree};
+use super::boundaries::{excluded_destination, DestinationParents, GitBoundaries};
 use super::names::{staged_files, DecodedFileName, Listing};
 use super::observe::{observe_archive, StopExtraction};
 use super::placement::{
-    mapped_entry_rel, member_unique_target, merge_extracted, plan_directory_renames,
-    plan_volume_renames, MergeOutcome,
+    mapped_entry_rel, merge_extracted, plan_directory_renames, plan_volume_renames, MergeOutcome,
 };
-use super::queue::{delete_successful_source, normalize_new_member_attributes};
+use super::queue::delete_successful_source;
 use super::space::{
-    check_expansion_space, skip_git_root, validate_staging, volume_bytes, volume_scope_allowed,
+    check_expansion_space, check_reserve, skip_git_root, validate_staging, volume_bytes,
+    volume_scope_allowed,
 };
 use super::staging::Staging;
 use super::volumes::{
     composite_stream, compressed_stream_kind, enqueue_nested_groups, potential_archive_member,
-    volume_set, x10_volume_precheck, VolumeScheme,
+    VolumeScheme, VolumeSet,
 };
 use anyhow::{bail, ensure, Context, Result};
 use jchtools_file_core::{
@@ -82,14 +80,27 @@ impl SevenZip {
         command
     }
 
+    #[cfg(test)]
     pub(super) fn extract_one(&self, job: &mut Job, archive_rel: &str, depth: u32) -> Result<bool> {
+        use super::volumes::{volume_set, x10_volume_precheck};
+        let archive = fsutil::safe_join(&job.root, archive_rel)?;
+        let named = volume_set(&archive)?;
+        if !volume_scope_allowed(job, archive_rel, &named.paths)? {
+            return Ok(false);
+        }
+        x10_volume_precheck(archive_rel, &archive, &named)?;
+        self.extract_prechecked(job, archive_rel, depth, &archive, named)
+    }
+
+    pub(super) fn extract_prechecked(
+        &self, job: &mut Job, archive_rel: &str, depth: u32, archive: &Path, named: VolumeSet,
+    ) -> Result<bool> {
         let control = job.context.control.clone();
         observe_archive("extract_one", &control, |boundary_stage| {
             *boundary_stage = "input_volumes";
-            let archive = fsutil::safe_join(&job.root, archive_rel)?;
             job.context.status(format!("检查压缩包：{archive_rel}"));
             let Some(decoded) =
-                self.decode_archive_stage(job, &archive, archive_rel, boundary_stage)?
+                self.decode_archive_stage(job, archive, archive_rel, boundary_stage, named)?
             else {
                 return Ok(false);
             };
@@ -107,13 +118,16 @@ impl SevenZip {
                 *boundary_stage = "destination_plan";
                 let exclusions = rules::build_exclusions(&job.config.exclusions)?;
                 let mut git = GitBoundaries::default();
-                let mut parents = DestinationParents::default();
+                let mut parents = DestinationParents::with_exclusions(exclusions);
                 let base = archive.parent().context("压缩包缺少父目录")?;
                 let dir_renames = plan_directory_renames(
                     &job.context.control,
                     &stage.content,
                     base,
-                    &mut parents.reserved_directories,
+                    &job.root,
+                    &mut parents,
+                    &mut git,
+                    &git_subtrees,
                 )?;
                 let volume_renames = plan_volume_renames(
                     job,
@@ -121,7 +135,7 @@ impl SevenZip {
                     base,
                     &dir_renames,
                     &decoded_names,
-                    &exclusions,
+                    &parents,
                     &mut git,
                 )?;
                 *boundary_stage = "member_output";
@@ -130,19 +144,20 @@ impl SevenZip {
                     decoded_names,
                     dir_renames,
                     volume_renames,
-                    exclusions,
                     git,
                     parents,
+                    #[cfg(not(windows))]
                     git_subtrees,
                     nested_members: BTreeMap::new(),
+                    quarantine_origins: HashSet::new(),
                     complete: true,
                     stage,
                 };
-                merge_file_members(job, &mut merge, archive_rel, &archive)?;
+                merge_file_members(job, &mut merge, archive_rel)?;
                 create_empty_directories(job, &mut merge, archive_rel)?;
                 job.context.control.check_cancelled()?;
                 *boundary_stage = "nested_queue";
-                enqueue_nested_groups(job, merge.nested_members, depth + 1)
+                enqueue_nested_groups(job, merge.nested_members, depth + 1, &merge.quarantine_origins)
                     .context("已落盘的嵌套包登记失败")?;
                 Ok(merge.complete)
             })();
@@ -150,13 +165,10 @@ impl SevenZip {
                 Ok(complete) => complete,
                 Err(error) if job.context.control.is_cancelled() => return Err(error),
                 Err(error) => {
-                    let stop = error.context(StopExtraction(format!(
-                        "解压结果处理未完成（{archive_rel}）；已落盘的结果与源包原位保留，停止整次解压"
-                    )));
                     job.summary.archives_failed += 1;
-                    // 失败项与任务终态分开记录；日志写入错误不能掩盖导致中止的原因。
-                    let _ = job.log("解压", archive_rel, "", "失败", &format!("{stop:#}"), 0);
-                    return Err(stop);
+                    return Err(error.context(StopExtraction(format!(
+                        "解压结果处理未完成（{archive_rel}）；已落盘的结果与源包原位保留，停止整次解压"
+                    ))));
                 }
             };
             // X-05：只有整包解码与校验成功、全部成员（含空目录）完整落盘后，才永久删除
@@ -187,14 +199,9 @@ impl SevenZip {
         archive: &Path,
         archive_rel: &str,
         boundary_stage: &mut &'static str,
+        named: VolumeSet,
     ) -> Result<Option<DecodedArchiveStage>> {
-        // 文件名仅用于发现候选；删除与展开比例只能使用引擎实际打开的连续分卷。
-        // 隔离仍使用独立的可逆宽匹配，不能把该集合复用为永久删除授权。
-        let named = volume_set(archive)?;
-        if !volume_scope_allowed(job, archive_rel, &named.paths)? {
-            return Ok(None);
-        }
-        x10_volume_precheck(archive_rel, archive, &named)?;
+        // 删除与展开比例只能使用引擎证实的实际连续分卷。
         let volumes = if named.paths.len() > 1
             || matches!(named.scheme, VolumeScheme::RarParts | VolumeScheme::OldRar)
         {
@@ -220,7 +227,8 @@ impl SevenZip {
             return Ok(None);
         }
         *boundary_stage = "expansion_space";
-        check_expansion_space(job, sizes_complete.then_some(total), packed, 0)?;
+        let declared = (sizes_complete && !gzip_size_is_inexact(archive)).then_some(total);
+        check_expansion_space(job, declared, packed, 0)?;
         *boundary_stage = "staging_create";
         let stage = Staging::new(&job.root, &job.context)?;
         *boundary_stage = "decode";
@@ -231,7 +239,7 @@ impl SevenZip {
         let decoded = validate_staging(
             job,
             &stage.content,
-            (!composite && sizes_complete).then_some(total),
+            declared.filter(|_| !composite),
             packed,
             0,
         )?;
@@ -296,7 +304,7 @@ impl SevenZip {
             }
             check_expansion_space(
                 job,
-                listing.sizes_complete.then_some(listing.total),
+                (listing.sizes_complete && !format.eq_ignore_ascii_case("gzip")).then_some(listing.total),
                 result.packed,
                 result.decoded,
             )?;
@@ -327,6 +335,19 @@ impl SevenZip {
         ensure!(opened_tar, "复合压缩流缺少完整 tar 解码结果");
         Ok(true)
     }
+}
+
+// gzip 清单的 ISIZE 只有 32 位，引擎校验后的实际大小才可用于精确比例检查。
+fn gzip_size_is_inexact(archive: &Path) -> bool {
+    let Some(name) = archive.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = match name.rsplit_once('.') {
+        Some((base, digits)) if fsutil::is_numbered_volume_digits(digits) => base,
+        _ => name,
+    };
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gz") || ext.eq_ignore_ascii_case("tgz"))
 }
 
 /// 解码后复核引擎自动改名成员的暂存落点确为普通文件，避免把引擎输出
@@ -366,11 +387,12 @@ struct MergeContext<'a> {
     decoded_names: HashMap<String, DecodedFileName>,
     dir_renames: HashMap<String, String>,
     volume_renames: HashMap<String, PathBuf>,
-    exclusions: rules::Exclusions,
     git: GitBoundaries,
     parents: DestinationParents,
+    #[cfg(not(windows))]
     git_subtrees: HashSet<String>,
     nested_members: BTreeMap<PathBuf, BTreeMap<String, PathBuf>>,
+    quarantine_origins: HashSet<PathBuf>,
     complete: bool,
     stage: Staging,
 }
@@ -380,18 +402,18 @@ fn merge_file_members(
     job: &mut Job,
     merge: &mut MergeContext<'_>,
     archive_rel: &str,
-    archive: &Path,
 ) -> Result<()> {
     let MergeContext {
         base,
         decoded_names,
         dir_renames,
         volume_renames,
-        exclusions,
         git,
         parents,
+        #[cfg(not(windows))]
         git_subtrees,
         nested_members,
+        quarantine_origins,
         complete,
         stage,
     } = merge;
@@ -418,40 +440,13 @@ fn merge_file_members(
         if let Some(target) = volume_renames.get(&relative) {
             destination.clone_from(target);
         }
-        // 与源包同名的成员（含 gzip 头记录的原名）也只按 H-07 改主体，保留完整后缀：
-        // 绝不覆盖仍在使用的源包，也不通过剥掉压缩扩展名改变后续嵌套处理。
-        // 无成员名的流已在清单/解码阶段使用去掉一层压缩后缀的默认名。
-        // 路径相等判断仅在 Windows 上忽略大小写（NTFS 不区分）；其他平台区分大小写。
-        // 与 Windows 文件系统相同的序数键比较，Unicode lowercase 会错误展开主体。
-        let collides_with_source = if cfg!(windows) {
-            fsutil::fold_rel(&fsutil::path_string(&destination)?)
-                == fsutil::fold_rel(&fsutil::path_string(archive)?)
-        } else {
-            destination == *archive
-        };
-        if collides_with_source {
-            destination =
-                member_unique_target(&job.root, &destination, &parents.reserved_directories)?;
-        }
         let destination_rel = fsutil::relative_string(&job.root, &destination)?;
-        // 最终名的冲突由 merge_extracted 改名；父链先校验但不创建，
-        // 同包后续成员复用已经检查过的祖先。
-        parents.validate(&job.root, destination.parent().context("目标缺少父目录")?)?;
-        if inside_git_subtree(git_subtrees, original) {
-            // H-06：该成员所属目录直接含 .git——整树排除（含 .git 的兄弟条目与
-            // 全部后代），不解出；原包按未完全解开处理（X-06），内容仍在原包里。
-            record_member_skip(
-                job,
-                complete,
-                archive_rel,
-                &destination_rel,
-                "成员位于含 .git 的目录树内：H-06 整树排除，不解压；原包保留",
-                meta.len(),
-            )?;
-            continue;
-        }
-        if member_excluded(exclusions, &destination_rel)
-            || excluded_destination(&job.root, &destination, &job.config, git)?
+        let parent = destination.parent().context("目标缺少父目录")?;
+        // 占名项可以是隐藏文件、Git 目录或链接；只检查实际父链，
+        // 最终占名项本身交给不覆盖改名。系统边界必须先于任何目标探测。
+        if git.system_blocked(&job.root, &destination)?
+            || parents.excluded(&destination_rel)
+            || excluded_destination(&job.root, parent, &job.config, git)?
         {
             record_member_skip(
                 job,
@@ -466,7 +461,7 @@ fn merge_file_members(
         // 非 Windows 上点开头路径组件等价隐藏目录/文件：未开启 include_hidden 时不落盘，
         // 否则会成为扫描不可见的影子内容（engine 扫描按组件剪枝，去重/归类/清理都看不到）。
         #[cfg(not(windows))]
-        if !job.config.include_hidden && has_hidden_component(&destination_rel) {
+        if !job.config.include_hidden && has_hidden_component(&destination_rel) && !inside_git_subtree(git_subtrees, original) {
             record_member_skip(
                 job,
                 complete,
@@ -484,60 +479,18 @@ fn merge_file_members(
             };
         job.summary.extracted += 1;
         let final_rel = fsutil::relative_string(&job.root, &final_path)?;
-        // X-08：继续处理本次解出的嵌套压缩包（层数上限沿用 max_depth）；
-        // H-06：落点若位于 Git 目录树内则不处理该包（该树整树排除，不解压）。
-        if potential_archive_member(
-            final_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("成员文件名无效")?,
-        ) && !git.blocked(&job.root, final_path.parent().context("成员缺少父目录")?)?
-        {
-            let excluded_tree = original
-                .split('/')
-                .chain(final_rel.split('/'))
-                .any(|component| component.eq_ignore_ascii_case(QUARANTINE_DIR_NAME));
-            let below_root = final_path.parent().is_some_and(|parent| parent != job.root);
-            if excluded_tree || (!job.config.recursive && below_root) {
-                job.summary.skipped += 1;
-                job.log(
-                    "解压",
-                    archive_rel,
-                    &final_rel,
-                    "跳过",
-                    if excluded_tree {
-                        "新成员已落盘；隔离容器同名目录不继续递归解压"
-                    } else {
-                        "新成员已落盘；未开启递归，不继续处理子目录嵌套包"
-                    },
-                    meta.len(),
-                )?;
-            } else {
+        // 全部成员（含目录）发布后再按实际卷集检查范围：用原始隐藏/系统属性，不修改属性。
+        if let Some(name) = final_path.file_name().and_then(|name| name.to_str()) {
+            if potential_archive_member(name) {
                 let parent = final_path.parent().context("成员缺少父目录")?.to_path_buf();
-                let name = final_path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .context("成员文件名无效")?
-                    .to_ascii_lowercase();
-                nested_members
-                    .entry(parent)
-                    .or_default()
-                    .insert(name, final_path.clone());
+                if original.split('/').any(|component| component.eq_ignore_ascii_case(QUARANTINE_DIR_NAME)) {
+                    quarantine_origins.insert(parent.clone());
+                }
+                let name = name.to_ascii_lowercase();
+                nested_members.entry(parent).or_default().insert(name, final_path);
             }
         }
-        if !normalize_new_member_attributes(&final_path, &job.config) {
-            // 剥离失败 = 成员带隐藏/系统属性落盘 = 扫描不可见的影子内容。
-            // 与其它影子内容同口径：原包强制保留并留日志（不把用户内容留成盲区）。
-            *complete = false;
-            job.log(
-                "解压",
-                archive_rel,
-                &final_rel,
-                "保留",
-                "成员已解压，但隐藏/系统属性剥离失败（将成扫描不可见的影子文件）；原包强制保留",
-                meta.len(),
-            )?;
-        } else if renamed {
+        if renamed {
             job.log(
                 "解压",
                 archive_rel,
@@ -570,9 +523,9 @@ fn create_empty_directories(
     let MergeContext {
         base,
         dir_renames,
-        exclusions,
         git,
         parents,
+        #[cfg(not(windows))]
         git_subtrees,
         complete,
         stage,
@@ -588,28 +541,14 @@ fn create_empty_directories(
         let entry = entry?;
         if entry.file_type().is_dir() {
             let rel = fsutil::relative_string(&stage.content, entry.path())?;
-            if inside_git_subtree(git_subtrees, &rel) {
-                // H-06：该目录所属子树直接含 .git——整树排除，空目录也不创建。
-                record_member_skip(
-                    job,
-                    complete,
-                    archive_rel,
-                    "",
-                    &format!(
-                        "空目录位于含 .git 的目录树内（{rel}）：H-06 整树排除，不创建；原包保留"
-                    ),
-                    0,
-                )?;
-                continue;
-            }
             // X-04：目录自身或祖先被改名时，空目录条目落在新名字下（规划阶段已选好）。
             let dest_rel = mapped_entry_rel(dir_renames, &rel).unwrap_or_else(|| rel.clone());
             let dest = base.join(fsutil::safe_relative(&dest_rel)?);
             let root_rel = fsutil::relative_string(&job.root, &dest)?;
-            parents.validate(&job.root, dest.parent().context("目标缺少父目录")?)?;
-            // 只匹配真实无尾分隔符路径及其真实祖先，与扫描剪枝口径一致。
-            if member_excluded(exclusions, &root_rel)
-                || excluded_destination(&job.root, &dest, &job.config, git)?
+            let parent = dest.parent().context("目标缺少父目录")?;
+            if git.system_blocked(&job.root, &dest)?
+                || parents.excluded(&root_rel)
+                || excluded_destination(&job.root, parent, &job.config, git)?
             {
                 record_member_skip(
                     job,
@@ -625,7 +564,7 @@ fn create_empty_directories(
             // 成员都会成为扫描不可见的影子内容（excluded_destination 对尚不存在的
             // 目标判不出"隐藏"，必须按名称判定）。
             #[cfg(not(windows))]
-            if !job.config.include_hidden && has_hidden_component(&root_rel) {
+            if !job.config.include_hidden && has_hidden_component(&root_rel) && !inside_git_subtree(git_subtrees, &rel) {
                 record_member_skip(
                     job,
                     complete,
@@ -636,6 +575,7 @@ fn create_empty_directories(
                 )?;
                 continue;
             }
+            parents.validate(&job.root, parent)?;
             if !dest.try_exists()? {
                 if let Err(error) = parents.ensure(&job.root, &dest) {
                     // 最终名被悬空链接等占用（try_exists 跟随链接判为不存在，但名字已被占）：

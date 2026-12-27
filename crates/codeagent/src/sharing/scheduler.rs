@@ -45,6 +45,7 @@ impl Clock for SystemClock {
 struct State {
     catalog: HashMap<String, Uuid>,
     nodes: BTreeMap<Uuid, Member>,
+    displaced: HashMap<Uuid, Health>,
     routes: BTreeMap<String, ModelRoute>,
     stats: Counts,
     accelerated: bool,
@@ -75,7 +76,14 @@ struct Member {
     login: String,
     last_seen: Instant,
     connection: Option<Connection>,
-    cooldown: Option<Cooldown>,
+    health: Health,
+}
+
+#[derive(Default)]
+struct Health {
+    recovery: Option<Cooldown>,
+    quota: Option<Quota>,
+    retry_until: Option<Instant>,
     round: u64,
     reason: Option<Fault>,
 }
@@ -119,6 +127,64 @@ struct Cooldown {
     fault: Fault,
 }
 
+struct Quota {
+    until: Instant,
+    strikes: u32,
+}
+
+impl Health {
+    fn protected(&self, now: Instant) -> bool {
+        self.quota.as_ref().is_some_and(|quota| quota.until > now)
+            || self.retry_until.is_some_and(|until| until > now)
+    }
+
+    fn quota_wait(&self, now: Instant) -> Option<u64> {
+        self.quota
+            .as_ref()
+            .filter(|quota| quota.until > now)
+            .map(|quota| seconds_left(quota.until, now))
+    }
+
+    fn left(&self, now: Instant) -> u64 {
+        self.recovery
+            .iter()
+            .map(|recovery| recovery.until)
+            .chain(self.quota.iter().map(|quota| quota.until))
+            .chain(self.retry_until)
+            .max()
+            .map_or(0, |until| seconds_left(until, now))
+    }
+
+    fn keep_on_move(&self, now: Instant) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|c| c.fault != Fault::Offline)
+            || self.protected(now)
+    }
+
+    fn reconnect(&mut self) {
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|c| c.fault == Fault::Offline)
+        {
+            self.recovery = None;
+            if self.reason == Some(Fault::Offline) {
+                self.reason = None;
+            }
+        }
+    }
+
+    fn clear_expired_protection(&mut self, now: Instant) {
+        if self.quota.as_ref().is_some_and(|quota| quota.until <= now) {
+            self.quota = None;
+        }
+        if self.retry_until.is_some_and(|until| until <= now) {
+            self.retry_until = None;
+        }
+    }
+}
+
 impl Member {
     fn online(&self, now: Instant) -> bool {
         self.connection.is_some() && now.saturating_duration_since(self.last_seen) < RENT
@@ -144,8 +210,7 @@ impl Member {
     }
 
     fn selectable(&self, now: Instant) -> bool {
-        self.ready(now)
-            && self.cooldown.as_ref().is_none_or(|c| !c.temporary() && c.until <= now)
+        self.ready(now) && self.health.recovery.is_none() && !self.health.protected(now)
     }
 
     fn grant(&self, model: &str) -> Option<Grant> {
@@ -153,8 +218,8 @@ impl Member {
     }
 
     fn update_advert(&mut self, mut advert: Advert, now: Instant) {
-        if self.advert.limited && !advert.limited && self.reason == Some(Fault::Limited) {
-            self.reason = None;
+        if self.advert.limited && !advert.limited && self.health.reason == Some(Fault::Limited) {
+            self.health.reason = self.health.recovery.as_ref().map(|c| c.fault);
         }
         advert.models = Vec::new();
         self.advert = advert;
@@ -162,66 +227,58 @@ impl Member {
     }
 
     fn fail(&mut self, fault: Fault, now: Instant, model: &str) {
-        self.reason = Some(fault);
-        if fault == Fault::Limited {
-            self.advert.limited = true;
+        match fault {
+            Fault::Limited => self.limit(),
+            Fault::Quota(wait) => self.quota(wait, now, model),
+            Fault::Auth
+            | Fault::RefreshFailed
+            | Fault::Timeout
+            | Fault::Broken
+            | Fault::Gateway(_)
+            | Fault::Offline
+            | Fault::NoCredential => self.cool(fault, now, model),
+            _ => self.health.reason = Some(fault),
         }
-        let quota = matches!(fault, Fault::Quota(_));
-        if !(quota
-            || matches!(
-                fault,
-                Fault::Auth
-                    | Fault::RefreshFailed
-                    | Fault::Timeout
-                    | Fault::Broken
-                    | Fault::Gateway(_)
-                    | Fault::Offline
-                    | Fault::NoCredential
-            ))
-        {
-            return;
-        }
-        self.cool(fault, now, model);
+    }
+
+    fn limit(&mut self) {
+        self.advert.limited = true;
+        self.health.reason = Some(Fault::Limited);
+    }
+
+    fn quota(&mut self, wait: Option<u64>, now: Instant, model: &str) {
+        let prior = self.health.quota.as_ref();
+        // 同轮在途回复可以延长保护，但不能缩短等待或额外提高下一轮退避。
+        let strikes = prior.map_or(0, |quota| {
+            quota.strikes.saturating_add(u32::from(quota.until <= now))
+        });
+        let default = 300 * (1_u64 << strikes.min(4));
+        let proposed = wait_until(now, wait.unwrap_or(default).max(1), default);
+        let until = prior.map_or(proposed, |quota| quota.until.max(proposed));
+        let seconds = seconds_left(until, now);
+        self.health.quota = Some(Quota { until, strikes });
+        self.health.reason = Some(Fault::Quota(Some(seconds)));
+        tracing::warn!(event = "codeagent_quota_cooldown", node = %self.advert.id,
+            model, round = self.health.round, strikes, seconds, "节点额度冷却");
     }
 
     fn cool(&mut self, fault: Fault, now: Instant, model: &str) {
-        if fault == Fault::Limited {
-            self.advert.limited = true;
-            self.cooldown = None;
-            self.reason = Some(fault);
-            return;
-        }
-        let quota = matches!(fault, Fault::Quota(_));
-        let strikes = if let Some(prior) = &self.cooldown {
-            if prior.until > now && matches!(prior.fault, Fault::Quota(_)) && !quota {
-                return;
-            }
-            if matches!(prior.fault, Fault::Quota(_)) == quota {
-                prior.strikes.saturating_add(1)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let default = if quota {
-            300 * (1_u64 << strikes.min(4))
-        } else {
-            [5, 10, 20, 30, 60][strikes.min(4) as usize]
-        };
+        let strikes = self
+            .health
+            .recovery
+            .as_ref()
+            .map_or(0, |c| c.strikes.saturating_add(1));
+        let default = [5, 10, 20, 30, 60][strikes.min(4) as usize];
         let seconds = match fault {
-            Fault::Quota(Some(seconds)) => seconds.max(1),
             Fault::Rate(Some(seconds)) => seconds.max(default),
             _ => default,
         };
-        self.reason = Some(fault);
-        let until = now
-            .checked_add(Duration::from_secs(seconds))
-            .unwrap_or(now + Duration::from_secs(default));
-        self.round += 1;
+        self.health.reason = Some(fault);
+        let until = wait_until(now, seconds, default);
+        self.health.round += 1;
         tracing::warn!(event = "codeagent_cooldown_started", node = %self.advert.id,
-            model, ?fault, round = self.round, strikes, seconds, "节点进入冷却");
-        self.cooldown = Some(Cooldown {
+            model, ?fault, round = self.health.round, strikes, seconds, "节点进入冷却");
+        self.health.recovery = Some(Cooldown {
             model: model.to_owned(),
             until,
             strikes,
@@ -326,7 +383,7 @@ impl Slot<'_> {
             .is_none_or(|grant| grant.proof <= self.grant.proof)
         {
             node.eligible.remove(self.model);
-            node.reason = Some(fault);
+            node.health.reason = Some(fault);
         }
     }
 
@@ -340,22 +397,42 @@ impl Slot<'_> {
         }
     }
 
+    fn protect_retry_after(&self, seconds: u64, now: Instant) {
+        let mut state = self.pool.lock();
+        let Some(node) = self.member(&mut state) else {
+            return;
+        };
+        let until = wait_until(now, seconds, 60);
+        node.health.retry_until = Some(
+            node.health
+                .retry_until
+                .map_or(until, |prior| prior.max(until)),
+        );
+        tracing::info!(event = "codeagent_recovery_retry_after", node = %self.id, model = self.model,
+            round = node.health.round, wait_seconds = node.health.left(now), "保留上游指定等待");
+    }
+
     fn record(&self, result: Result<(), Fault>) {
         let now = self.pool.clock.now();
         let mut state = self.pool.lock();
         let Some(node) = self.member(&mut state) else {
             return;
         };
-        if node.round != self.round && !matches!(result, Err(Fault::Quota(_) | Fault::Limited)) {
+        if node.health.round != self.round
+            && !matches!(result, Err(Fault::Quota(_) | Fault::Limited))
+        {
             return;
         }
         match result {
             Ok(()) => {
-                if self.probe && node.cooldown.as_ref().is_some_and(|c| c.until <= now) {
-                    node.cooldown = None;
+                if self.probe {
+                    node.health.clear_expired_protection(now);
                 }
-                if node.cooldown.is_none() && !node.advert.limited {
-                    node.reason = None;
+                if node.health.recovery.is_none()
+                    && !node.health.protected(now)
+                    && !node.advert.limited
+                {
+                    node.health.reason = None;
                 }
             }
             Err(Fault::Cancelled | Fault::Deadline | Fault::Forbidden | Fault::UnknownModel
@@ -368,14 +445,17 @@ impl Slot<'_> {
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
         let mut state = self.pool.lock();
-        if let Some(connection) = self
-            .member(&mut state)
-            .and_then(|node| node.connection.as_mut())
-        {
-            connection.active -= 1;
-            connection.refreshing -= u32::from(self.refreshing.get());
-            if self.probe {
-                connection.probe = false;
+        let accelerated = state.accelerated;
+        if let Some(node) = self.member(&mut state) {
+            if let Some(connection) = node.connection.as_mut() {
+                connection.active -= 1;
+                connection.refreshing -= u32::from(self.refreshing.get());
+                if self.probe {
+                    connection.probe = false;
+                }
+            }
+            if accelerated && !node.eligible.is_empty() && node.selectable(self.pool.clock.now()) {
+                state.accelerated = false;
             }
         }
         if let Some(route) = state.routes.get_mut(self.model) {
@@ -468,20 +548,18 @@ impl Pool {
                 return false;
             }
             if id != advert.id {
-                state.nodes.remove(&id);
+                state.displaced.retain(|_, health| health.keep_on_move(now));
+                if let Some(old) = state.nodes.remove(&id) {
+                    if old.health.keep_on_move(now) {
+                        state.displaced.insert(id, old.health);
+                    }
+                }
             }
         }
-        // 注册声明只用于上线，不能授予调度资格。
+        // 注册声明只用于上线，不能授予调度资格；冷却跟随 UUID 而不是 IP。
         advert.models = Vec::new();
         if let Some(node) = state.nodes.get_mut(&advert.id) {
-            if node
-                .cooldown
-                .as_ref()
-                .is_some_and(|c| c.fault == Fault::Offline)
-            {
-                node.cooldown = None;
-                node.reason = None;
-            }
+            node.health.reconnect();
             node.last_seen = now;
             ip.clone_into(&mut node.ip);
             login.clone_into(&mut node.login);
@@ -491,6 +569,8 @@ impl Pool {
             Self::persist(&self.ledger.register(node.advert.id, ip, login));
         } else {
             Self::persist(&self.ledger.register(advert.id, ip, login));
+            let mut health = state.displaced.remove(&advert.id).unwrap_or_default();
+            health.reconnect();
             state.nodes.insert(
                 advert.id,
                 Member {
@@ -500,9 +580,7 @@ impl Pool {
                     login: login.to_owned(),
                     last_seen: now,
                     connection: Some(Connection::new(generation, endpoint)),
-                    cooldown: None,
-                    round: 0,
-                    reason: None,
+                    health,
                 },
             );
         }
@@ -633,8 +711,7 @@ impl Pool {
         self.lock()
             .nodes
             .get(&id)
-            .and_then(|node| node.cooldown.as_ref())
-            .map_or(0, |c| seconds_left(c.until, self.clock.now()))
+            .map_or(0, |node| node.health.left(self.clock.now()))
     }
 
     pub(super) fn rows(&self) -> (String, Vec<NodeRow>) {
@@ -673,10 +750,7 @@ impl Pool {
                 let active = if connected { node.load() } else { 0 };
                 online += usize::from(connected);
                 available += usize::from(selectable);
-                let cooldown = node
-                    .cooldown
-                    .as_ref()
-                    .map_or(0, |c| seconds_left(c.until, now));
+                let cooldown = node.health.left(now);
                 let last = now.saturating_duration_since(node.last_seen).as_secs();
                 let status = if !connected {
                     "离线"
@@ -694,7 +768,7 @@ impl Pool {
                     "未就绪"
                 } else if !qualified {
                     "暂无可贡献模型"
-                } else if node.cooldown.as_ref().is_some_and(Cooldown::temporary) {
+                } else if node.health.recovery.is_some() {
                     "等待恢复试探"
                 } else if active >= node.advert.capacity {
                     "已满载"
@@ -709,9 +783,9 @@ impl Pool {
                     "旧版共享节点，升级并验证模型后才能接单"
                 } else if node.advert.limited {
                     Fault::Limited.message()
-                } else if cooldown > 0 {
-                    node.cooldown.as_ref().map_or("", |c| c.fault.message())
-                } else if let Some(fault) = node.reason {
+                } else if node.health.quota_wait(now).is_some() {
+                    Fault::Quota(None).message()
+                } else if let Some(fault) = node.health.reason {
                     fault.message()
                 } else if !node.advert.ready {
                     "节点未报告就绪"
@@ -814,7 +888,7 @@ impl Pool {
             return Err(no_candidate(&state, model, now));
         };
         let id = node.advert.id;
-        let probe = node.cooldown.is_some();
+        let probe = node.health.quota.is_some();
         let connection = node.connection.as_mut().ok_or(Fault::Offline)?;
         connection.active += 1;
         connection.probe = probe;
@@ -827,7 +901,7 @@ impl Pool {
             endpoint: Arc::clone(&connection.endpoint),
             probe,
             recovery: false,
-            round: node.round,
+            round: node.health.round,
             refreshing: Cell::new(false),
         };
         route.active += 1;
@@ -835,6 +909,7 @@ impl Pool {
         route.cursor = Some(id);
         state.stats.dispatched += 1;
         state.stats.switches += u64::from(switched);
+        state.accelerated = false;
         Ok(slot)
     }
 
@@ -904,11 +979,11 @@ impl Pool {
                 })?;
             candidates.remove(&slot.id);
             let mut output = Output::new(body, emit);
-            let mut result = self.attempt(&slot, &input, false, &mut output);
-            if result == Err(Fault::Auth) && !output.committed {
-                output.reset();
-                result = self.attempt(&slot, &input, true, &mut output);
-            }
+            let result = match self.attempt_with_refresh(&slot, &input, &mut output) {
+                Ok(()) => Ok(()),
+                Err(AttemptFault::Node(fault)) => Err(fault),
+                Err(AttemptFault::Accounting) => return Err(Fault::Offline),
+            };
             slot.record(result);
             drop(slot);
             match result {
@@ -924,13 +999,28 @@ impl Pool {
         }
     }
 
+    fn attempt_with_refresh(
+        &self,
+        slot: &Slot<'_>,
+        input: &Input<'_>,
+        output: &mut Output<'_>,
+    ) -> Result<(), AttemptFault> {
+        let result = self.attempt(slot, input, false, output);
+        if result == Err(AttemptFault::Node(Fault::Auth)) && !output.committed {
+            output.reset();
+            self.attempt(slot, input, true, output)
+        } else {
+            result
+        }
+    }
+
     fn attempt(
         &self,
         slot: &Slot<'_>,
         input: &Input<'_>,
         retry: bool,
         output: &mut Output<'_>,
-    ) -> Result<(), Fault> {
+    ) -> Result<(), AttemptFault> {
         let now = self.clock.now();
         input.check(now)?;
         slot.start_attempt(retry, now)?;
@@ -955,6 +1045,7 @@ impl Pool {
         let phase = Cell::new(now + PHASE);
         let stopped = Cell::new(None);
         let rejected = Cell::new(None);
+        let mut accounting_failed = false;
         let mut started = false;
         let mut refreshing = false;
         let mut finished = None;
@@ -982,27 +1073,56 @@ impl Pool {
             job,
             &mut |event| {
                 match event {
-                    Event::Started if !started && finished.is_none() => {
+                    event @ (Event::Started | Event::StartedOn(_))
+                        if !started && finished.is_none() =>
+                    {
                         if let Err(fault) = active() {
                             stopped.set(Some(fault));
+                            return false;
+                        }
+                        let started_day = match event {
+                            Event::StartedOn(reported)
+                                if reported == day || reported == self.clock.day() =>
+                            {
+                                reported
+                            }
+                            Event::StartedOn(reported) => {
+                                tracing::warn!(event = "codeagent_attempt_day_rejected", attempt = %id,
+                                    node = %slot.id, dispatch_day = day, started_day = reported,
+                                    "节点上游尝试日期与中心不一致");
+                                stopped.set(Some(Fault::Offline));
+                                return false;
+                            }
+                            // 旧版节点未提供开始日期。
+                            _ => day,
+                        };
+                        // 本机同步回调或远端流控确认都必须先成功登记，节点才会发出 POST。
+                        let admission = if slot.recovery {
+                            self.ledger.probe(id, slot.id, started_day, None)
+                        } else {
+                            self.ledger.begin(id, slot.id, input.employee, started_day)
+                        };
+                        if let Err(error) = admission {
+                            accounting_failed = true;
+                            stopped.set(Some(Fault::Offline));
+                            tracing::warn!(event = "codeagent_attempt_not_admitted", attempt = %id,
+                                request_id = %input.request, node = %slot.id, %error,
+                                recovery = slot.recovery, "中心未能建账，不允许节点发起上游请求");
+                            return false;
                         }
                         started = true;
-                        if slot.recovery {
-                            Self::persist(&self.ledger.probe(id, slot.id, day, None));
-                        } else {
-                            Self::persist(&self.ledger.begin(id, slot.id, input.employee, day));
+                        if !slot.recovery {
                             self.lock().stats.started += 1;
                         }
                         phase.set(self.clock.now() + super::FIRST_OUTPUT_LIMIT);
                     }
                     Event::Usage(tokens) if started => {
-                        if slot.recovery {
-                            Self::persist(&self.ledger.probe(id, slot.id, day, Some(tokens)));
-                        } else {
-                            Self::persist(&self.ledger.settle(id, slot.id, tokens));
-                        }
+                        Self::persist(&self.ledger.settle(id, slot.id, tokens));
                     }
                     Event::Finished(sample, fault) if finished.is_none() => {
+                        if let (Some(Fault::Broken), Some(seconds)) = (fault, sample.retry_after) {
+                            slot.protect_retry_after(seconds, self.clock.now());
+                        }
                         if let Some(denial @ (Fault::Forbidden | Fault::UnknownModel)) = fault {
                             slot.reject(denial);
                         }
@@ -1047,19 +1167,23 @@ impl Pool {
             },
             &cancelled,
         );
-        // 结束后返回前不再用阶段计时裁决，以事件抵达的时刻为准。
-        let fault = input
-            .check(self.clock.now())
-            .err()
-            .or(rejected.get())
-            .or(stopped.get())
-            .or_else(|| {
-                if finished.is_none() {
-                    active().err()
-                } else {
-                    None
-                }
-            });
+        if accounting_failed {
+            return Err(AttemptFault::Accounting);
+        }
+        // 总截止和客户端取消优先。已知拒绝不会因错误详情跨过阶段时限而变成可重试超时。
+        let terminal_rejection = finished.is_some_and(|(_, fault)| {
+            matches!(
+                fault,
+                Some(Fault::TooLarge(_) | Fault::Rate(_) | Fault::Quota(_))
+            )
+        });
+        let fault = input.check(self.clock.now()).err().or_else(|| {
+            rejected
+                .get()
+                .or(stopped.get())
+                .or_else(|| if finished.is_some() { None } else { active().err() })
+                .filter(|reason| *reason != Fault::Timeout || !terminal_rejection)
+        });
         let result = fault.map_or_else(
             || match (finished, transport) {
                 (Some((_, Some(Fault::Auth))), _) if !retry && !refreshing => {
@@ -1086,18 +1210,10 @@ impl Pool {
             Err,
         );
         if started && !slot.recovery {
-            let mut sample = finished.map_or(
-                Sample {
-                    success: false,
-                    cancelled: true,
-                    first_ms: None,
-                    generation_ms: 0,
-                },
-                |(sample, _)| sample,
-            );
-            if fault == Some(Fault::Cancelled) || result == Err(Fault::Cancelled) {
-                sample.cancelled = true;
-            }
+            let mut sample = finished.map_or_else(Sample::default, |(sample, _)| sample);
+            sample.success &= result.is_ok();
+            // 节点断线、阶段超时和节点自身停止不是客户端取消。
+            sample.cancelled = fault == Some(Fault::Cancelled);
             Self::persist(&self.ledger.finish(id, slot.id, sample));
         }
         if let Err(fault) = result {
@@ -1115,7 +1231,19 @@ impl Pool {
                 "共享尝试失败"
             );
         }
-        result
+        result.map_err(AttemptFault::Node)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum AttemptFault {
+    Node(Fault),
+    Accounting,
+}
+
+impl From<Fault> for AttemptFault {
+    fn from(fault: Fault) -> Self {
+        Self::Node(fault)
     }
 }
 
@@ -1223,6 +1351,11 @@ impl std::io::Write for Budget {
     }
 }
 
+fn wait_until(now: Instant, seconds: u64, fallback: u64) -> Instant {
+    now.checked_add(Duration::from_secs(seconds))
+        .unwrap_or(now + Duration::from_secs(fallback))
+}
+
 fn seconds_left(until: Instant, now: Instant) -> u64 {
     let left = until.saturating_duration_since(now);
     left.as_secs() + u64::from(left.subsec_nanos() != 0)
@@ -1245,11 +1378,13 @@ fn no_candidate(state: &State, model: &str, now: Instant) -> Fault {
         && !first.advert.limited
         && !first.refreshing()
         && first.load() < first.advert.capacity
+        && first.health.quota_wait(now).is_none()
     {
         if let Some(c) = first
-            .cooldown
+            .health
+            .recovery
             .as_ref()
-            .filter(|c| c.until > now && !matches!(c.fault, Fault::Quota(_)))
+            .filter(|c| c.until > now || first.health.protected(now))
         {
             return c.fault;
         }
@@ -1263,14 +1398,9 @@ fn no_candidate(state: &State, model: &str, now: Instant) -> Fault {
         if node.advert.limited {
             continue;
         }
-        let Some(quota) = node
-            .cooldown
-            .as_ref()
-            .filter(|c| matches!(c.fault, Fault::Quota(_)) && c.until > now)
-        else {
+        let Some(seconds) = node.health.quota_wait(now) else {
             return Fault::Busy;
         };
-        let seconds = seconds_left(quota.until, now);
         wait = Some(wait.map_or(seconds, |old: u64| old.min(seconds)));
     }
     Fault::Quota(wait)

@@ -457,6 +457,19 @@ enum Outcome {
     Stopped,
 }
 
+impl Outcome {
+    fn received(result: Result<PathBuf, Error>, stop: &Cancellation) -> Self {
+        match result {
+            Ok(path) => Self::Saved(path),
+            Err(Error::Cancelled) => Self::Stopped,
+            Err(error) => {
+                stop.finish_failed();
+                Self::Failed(error.to_string())
+            }
+        }
+    }
+}
+
 fn receive(
     directory: &Path,
     stop: &Cancellation,
@@ -523,14 +536,16 @@ impl Worker {
         let (send, results) = mpsc::channel();
         let thread = thread::Builder::new().name("visual-transfer".into()).spawn(move || {
             let terminal = match ScreenCapture::new(area) {
-                Ok(mut capture) => match receive(&directory, &worker_stop, move |receiver, now| {
-                    capture.read().map_or(Ok(Update::Unreadable), |image| receiver.ingest(image, now))
-                }, |message| { let _ = send.send(message); }) {
-                    Ok(path) => Outcome::Saved(path),
-                    Err(Error::Cancelled) => Outcome::Stopped,
-                    Err(error) => Outcome::Failed(error.to_string()),
-                },
-                Err(error) => Outcome::Failed(format!("无法启动桌面采集：{error}")),
+                Ok(mut capture) => {
+                    let result = receive(&directory, &worker_stop, move |receiver, now| {
+                        capture.read().map_or(Ok(Update::Unreadable), |image| receiver.ingest(image, now))
+                    }, |message| { let _ = send.send(message); });
+                    Outcome::received(result, &worker_stop)
+                }
+                Err(error) => {
+                    worker_stop.finish_failed();
+                    Outcome::Failed(format!("无法启动桌面采集：{error}"))
+                }
             };
             match &terminal {
                 Outcome::Saved(path) => tracing::info!(path = %path.display(), "视觉传输保存成功"),
@@ -705,12 +720,7 @@ impl Controller {
                         break;
                     }
                     Ok(Message::Finished(Outcome::Failed(error))) => {
-                        if worker.stop.is_cancelled() {
-                            tracing::info!(%error, "视觉传输已停止，未发布成品");
-                            ui.set_visual_transfer_status("已停止".into());
-                        } else {
-                            ui.set_visual_transfer_status(format!("失败：{error}").into());
-                        }
+                        ui.set_visual_transfer_status(format!("失败：{error}").into());
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -823,6 +833,30 @@ mod tests {
         assert!(!stop.cancel());
         assert_eq!(std::fs::read(path).unwrap(), body);
         assert_eq!(std::fs::read(directory.path().join("message.txt")).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn completed_save_failure_wins_over_stop_before_ui_poll() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocked = directory.path().join("视觉传输");
+        std::fs::write(&blocked, b"existing").unwrap();
+        let frame = Sender::new(b"new.txt", b"new".to_vec()).unwrap().frame(0).unwrap();
+        let stop = Cancellation::new();
+        let result = receive(
+            &blocked,
+            &stop,
+            |receiver, now| {
+                receiver.ingest(Image::gray(MATRIX_SIZE, MATRIX_SIZE, MATRIX_SIZE, &frame).unwrap(), now)
+            },
+            |_| (),
+        );
+        let outcome = Outcome::received(result, &stop);
+        assert!(!stop.cancel());
+        let Outcome::Failed(detail) = outcome else {
+            panic!("终态失败不能被晚到的停止改写");
+        };
+        assert!(detail.contains("无法保存接收文件"));
+        assert_eq!(std::fs::read(blocked).unwrap(), b"existing");
     }
 
     #[test]

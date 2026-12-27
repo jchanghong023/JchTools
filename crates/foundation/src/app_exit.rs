@@ -17,7 +17,7 @@ use std::sync::{
 use windows_sys::Win32::{
     Foundation::{
         GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PIPE_CONNECTED,
-        ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SYNCHRONIZE},
@@ -35,10 +35,10 @@ use windows_sys::Win32::{
 };
 
 mod coordinator;
-pub use coordinator::{coordinate, coordinate_checked};
+pub use coordinator::{coordinate, coordinate_checked, coordinate_progress};
 pub mod maintenance;
 mod control;
-pub use control::{ControlEndpoint, ControlListener};
+pub use control::{ControlEndpoint, ControlListener, ControlRequestError, ScopedControlListener};
 #[cfg(test)]
 mod tests;
 
@@ -53,7 +53,36 @@ static PAUSED: AtomicBool = AtomicBool::new(false);
 static SERVER: Mutex<Option<File>> = Mutex::new(None);
 static HOSTING_MODULES: AtomicBool = AtomicBool::new(false);
 type ModuleHandler = dyn Fn(Phase) -> Reply + Send + Sync;
-static MODULES: Mutex<Vec<Weak<ModuleHandler>>> = Mutex::new(Vec::new());
+type ModuleSeal = dyn Fn() -> Reply + Send + Sync;
+
+struct Module {
+    name: &'static str,
+    handler: Box<ModuleHandler>,
+    seal: Option<Box<ModuleSeal>>,
+    stop_in_progress: Mutex<()>,
+}
+
+impl Module {
+    fn phase(&self, phase: Phase) -> Reply {
+        if phase == Phase::Stop {
+            // A timed-out coordinator may be retried while the original stop is still running.
+            let _stop = match self.stop_in_progress.try_lock() {
+                Ok(stop) => stop,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(Vec::new()),
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            };
+            (self.handler)(phase)
+        } else {
+            (self.handler)(phase)
+        }
+    }
+
+    fn seal(&self) -> Reply {
+        self.seal.as_ref().map_or_else(|| self.phase(Phase::Prepare), |seal| seal())
+    }
+}
+
+static MODULES: Mutex<Vec<Weak<Module>>> = Mutex::new(Vec::new());
 
 pub fn paused() -> bool {
     PAUSED.load(Ordering::Acquire)
@@ -69,21 +98,49 @@ pub fn hosting_modules() -> bool {
 
 /// 统一后台模块持有至工作、输出和资源回收全部结束。
 pub struct ModuleLifetime {
-    _handler: Option<Arc<ModuleHandler>>,
+    _handler: Option<Arc<Module>>,
 }
 
 pub fn listen_module(
+    handler: impl Fn(Phase) -> Reply + Send + Sync + 'static,
+) -> Result<ModuleLifetime, String> {
+    listen_named_module("后台模块", handler)
+}
+
+pub fn listen_named_module(
+    name: &'static str,
     handler: impl Fn(Phase) -> Reply + Send + Sync + 'static,
 ) -> Result<ModuleLifetime, String> {
     if !hosting_modules() {
         listen(handler)?;
         return Ok(ModuleLifetime { _handler: None });
     }
+    register_module(name, handler, None)
+}
+
+pub fn listen_sealed_module(
+    name: &'static str,
+    handler: impl Fn(Phase) -> Reply + Send + Sync + 'static,
+    seal: impl Fn() -> Reply + Send + Sync + 'static,
+) -> Result<ModuleLifetime, String> {
+    register_module(name, handler, Some(Box::new(seal)))
+}
+
+fn register_module(
+    name: &'static str,
+    handler: impl Fn(Phase) -> Reply + Send + Sync + 'static,
+    seal: Option<Box<ModuleSeal>>,
+) -> Result<ModuleLifetime, String> {
     let mut modules = MODULES.lock().map_err(|_| "后台退出登记异常")?;
     if paused() || exiting()? {
         return Err("秒启工具箱正在退出".into());
     }
-    let handler: Arc<ModuleHandler> = Arc::new(once_committed(handler));
+    let handler = Arc::new(Module {
+        name,
+        handler: Box::new(once_committed(handler)),
+        seal,
+        stop_in_progress: Mutex::new(()),
+    });
     modules.retain(|registered| registered.strong_count() != 0);
     modules.push(Arc::downgrade(&handler));
     Ok(ModuleLifetime {
@@ -352,13 +409,32 @@ struct PipeSystem<P> {
 }
 
 impl<P> PipeSystem<P> {
-    fn serve(&self, pipe: &mut P, mut handle: impl FnMut(&mut P, u32)) -> io::Result<()> {
-        loop {
+    fn serve(&self, pipe: &mut P, handle: impl FnMut(&mut P, u32)) -> io::Result<()> {
+        self.serve_until(pipe, handle, || false, || {})
+    }
+
+    fn serve_until(
+        &self,
+        pipe: &mut P,
+        mut handle: impl FnMut(&mut P, u32),
+        stopped: impl Fn() -> bool,
+        wait: impl Fn(),
+    ) -> io::Result<()> {
+        while !stopped() {
             // 客户端可能在管道发布后、监听器开始接收前就已连接。
-            if (self.connect)(pipe)
-                || (self.last_error)(pipe).raw_os_error()
-                    == Some(ERROR_PIPE_CONNECTED.cast_signed())
-            {
+            let connected = if (self.connect)(pipe) {
+                true
+            } else {
+                match (self.last_error)(pipe).raw_os_error() {
+                    Some(code) if code == ERROR_PIPE_LISTENING.cast_signed() => {
+                        wait();
+                        continue;
+                    }
+                    Some(code) if code == ERROR_PIPE_CONNECTED.cast_signed() => true,
+                    _ => false,
+                }
+            };
+            if connected && !stopped() {
                 let mut pid = 0;
                 if (self.client_pid)(pipe, &mut pid) {
                     handle(pipe, pid);
@@ -376,6 +452,7 @@ impl<P> PipeSystem<P> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -396,6 +473,21 @@ fn start_pipe_listener<H: FnMut(&mut File, u32)>(
         .spawn(move || run_pipe_listener(pipe, PIPE_SYSTEM, initialize))
         .map_err(message)?;
     Ok(())
+}
+
+fn run_scoped_pipe_listener(
+    mut pipe: File,
+    stopped: &AtomicBool,
+    handle: impl FnMut(&mut File, u32),
+) {
+    if let Err(error) = PIPE_SYSTEM.serve_until(
+        &mut pipe,
+        handle,
+        || stopped.load(Ordering::Acquire),
+        || std::thread::park_timeout(std::time::Duration::from_millis(10)),
+    ) {
+        tracing::warn!(%error, "无法复位前台控制管道，停止监听");
+    }
 }
 
 fn run_pipe_listener<P, H: FnMut(&mut P, u32)>(

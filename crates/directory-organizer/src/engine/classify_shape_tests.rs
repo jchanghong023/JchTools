@@ -702,10 +702,22 @@ fn conflict_with_extreme_extension_preserves_both_sources_and_other_moves() {
     let task = fixture.plan_default();
 
     assert_eq!(task.summary.errors, 2);
+    assert_eq!(task.summary.planned_move, 1);
     let db = jchtools_file_core::db::Database::open_existing(&task.directory).unwrap();
     let moves = db.actions_page_filtered(0, 10, Some("move")).unwrap();
-    assert_eq!(moves.len(), 1);
-    assert_eq!(moves[0].source, "independent.txt");
+    assert_eq!(moves.len(), 3);
+    let independent = moves
+        .iter()
+        .find(|row| row.source == "independent.txt")
+        .unwrap();
+    assert!(independent.selected);
+    assert_eq!(independent.state, "pending");
+    for source in [format!("left/{name}"), format!("right/{name}")] {
+        let row = moves.iter().find(|row| row.source == source).unwrap();
+        assert!(!row.selected);
+        assert_eq!(row.state, "failed");
+        assert!(row.reason.contains("扩展名过长"));
+    }
     let failed: i64 = db.conn.query_row(
         "SELECT count(*) FROM events WHERE phase='归类' AND result='失败' AND reason LIKE '%扩展名过长%'",
         [],

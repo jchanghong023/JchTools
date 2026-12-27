@@ -66,7 +66,7 @@ impl Controller {
 
     fn start(&self) -> Result<(), String> {
         self.start_with(
-            |run| app_exit::listen_module(Run::exit_handler(run)),
+            |run| app_exit::listen_named_module("红区粘贴板", Run::exit_handler(run)),
             Run::forward,
         )
     }
@@ -130,10 +130,13 @@ impl State {
             Phase::Stopped if self.status.error.is_some() => (Status::Failed, Some("红区监听已异常停止")),
             Phase::Stopped => (Status::Pending, None),
             Phase::Starting => (Status::Starting, None),
-            Phase::Listening | Phase::Waiting => (Status::Ready, None),
+            Phase::Listening | Phase::Waiting => (Status::Ready, self.status.error.as_deref()),
             Phase::Uploading => (Status::Working, None),
             Phase::Stopping => (Status::Stopping, None),
-            Phase::Suspended => (Status::Failed, Some("上次上传结果无法确认，监听已暂停")),
+            Phase::Suspended => (
+                Status::Failed,
+                self.status.error.as_deref().or(Some("红区监听已暂停，请在专页查看原因")),
+            ),
         };
         publish(CapabilityKey::RedZoneClipboard, status, reason);
     }
@@ -181,6 +184,7 @@ enum End {
 
 enum AfterUpload {
     Listen,
+    Defer,
     Suspend,
 }
 
@@ -264,7 +268,10 @@ impl Run {
     fn exit(&self, phase: app_exit::Phase) -> Result<Vec<String>, String> {
         match phase {
             app_exit::Phase::Prepare => {
-                if self.lock().status.phase.active() {
+                let state = self.lock();
+                if state.schedule.next().is_some()
+                    || matches!(state.status.phase, Phase::Starting | Phase::Uploading | Phase::Stopping)
+                {
                     return Ok(vec!["红区粘贴板".into()]);
                 }
             }
@@ -337,7 +344,9 @@ impl Run {
             |run| Watch::start(Self::change_handler(run)),
             |run, staging, transfer| {
                 run.drive(staging, source::read_at, source::sequence, |zip, launch| {
-                    transfer.upload(zip, |command| launch(&mut || command.spawn()))
+                    transfer.upload(zip, |command| {
+                        source::hold_for_submission(|| launch(&mut || command.spawn()))
+                    })
                 })
             },
         )
@@ -432,13 +441,22 @@ impl Run {
                         continue;
                     }
                     match Packet::pack(payload, staging) {
-                        Ok(packet) => {
-                            if let AfterUpload::Suspend =
-                                self.send(sequence, &packet, &mut current, &mut upload)
-                            {
-                                return End::Suspended;
+                        Ok(packet) => loop {
+                            match self.send(sequence, &packet, &mut current, &mut upload) {
+                                AfterUpload::Listen => break,
+                                AfterUpload::Suspend => return End::Suspended,
+                                AfterUpload::Defer => {
+                                    let state = self.lock();
+                                    if !state.schedule.is_current(sequence) {
+                                        break;
+                                    }
+                                    drop(self.wait(state, Duration::from_millis(250)));
+                                    if app_exit::paused() {
+                                        break;
+                                    }
+                                }
                             }
-                        }
+                        },
                         Err(reason) => self.discard(sequence, &reason),
                     }
                 }
@@ -505,8 +523,25 @@ impl Run {
         }
         let (outcome, reason, pause) = match result {
             Ok(()) => (Outcome::Success, None, false),
+            Err(ClipboardFailure::Deferred(reason)) => {
+                state.status.error = Some(reason.into());
+                state.reflect_pending();
+                return AfterUpload::Defer;
+            }
+            Err(ClipboardFailure::ClipboardBusy) => {
+                if state.schedule.is_current(sequence)
+                    && !state.schedule.retry_busy(sequence, Instant::now())
+                {
+                    state.status.error = Some("剪贴板正在被占用，未上传本次内容".into());
+                }
+                state.reflect_pending();
+                return AfterUpload::Listen;
+            }
             Err(ClipboardFailure::Rejected(error)) => (Outcome::Failed, Some(error), false),
-            Err(ClipboardFailure::NotStarted(error)) => (Outcome::Failed, Some(error), !attempted),
+            Err(ClipboardFailure::NotStarted(error)) => {
+                state.schedule.consume(sequence);
+                (Outcome::Failed, Some(error), false)
+            }
             Err(ClipboardFailure::Unconfirmed(error)) => (Outcome::Unconfirmed, Some(error), true),
         };
         tracing::info!(event = "red_clipboard_upload_finished", kind = ?packet.kind, bytes = packet.bytes, ?outcome, reason = reason.as_deref(), "本地剪贴板上传结果");

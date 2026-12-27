@@ -164,6 +164,10 @@ struct Attempt<G> {
 impl<G> Attempt<G> {
     fn begin(system: &impl MaintenanceSystem<Gate = G>, path: PathBuf, intent: Intent) -> Result<Self, String> {
         let gate = system.gate(&intent.root, false)?;
+        Self::with_gate(path, intent, gate)
+    }
+
+    fn with_gate(path: PathBuf, intent: Intent, gate: G) -> Result<Self, String> {
         save(&path, INTENT, &intent)?;
         tracing::info!(event = "maintenance_gate_acquired", operation_id = %intent.id, target = ?intent.target,
             installation = %intent.root.display(), program_directory = %intent.running.display());
@@ -348,19 +352,44 @@ pub fn require_install_ready() -> Result<(), String> {
 fn require_install_ready_with(system: &impl MaintenanceSystem) -> Result<(), String> {
     let running = system.directory()?;
     let root = gate_root_with(&running, || system.registered_directory())?;
-    // 已核实并登记的编号目录独立于原安装根；原安装根的旧回退记录不影响新版后台启动。
-    if root == running {
-        require_ready_at(root)?;
-    }
+    require_ready_at(root, &running)?;
     install::require_previous_exited(system, &running)
 }
 
-fn require_ready_at(root: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(root.join(".jchtools-install-rollback").join("unfinished")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(error(e)),
-        Ok(_) => Err("上次安装尚未完成；请重新运行同一个安装包恢复后，再启动秒启工具箱".into()),
+fn require_ready_at(root: &Path, running: &Path) -> Result<(), String> {
+    let incomplete = || "上次安装尚未完成；请重新运行同一个安装包恢复后，再启动秒启工具箱".to_owned();
+    // 只有完成整套切换的编号目录独立于根目录的旧回退记录；仍检查本次部署记录。
+    if (root == running || crate::app_paths::install_root(running) == running)
+        && optional_file(&root.join(".jchtools-install-rollback"), "unfinished")?.is_some()
+    {
+        return Err(incomplete());
     }
+    let isolated = if root == running { None } else { optional_file(running, ".jchtools-deployment-isolated")? };
+    for entry in fs::read_dir(root).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.strip_prefix("JchTools-deployment-")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            continue;
+        }
+        let journal = entry.path();
+        let meta = fs::symlink_metadata(&journal).map_err(error)?;
+        if !meta.is_dir() || reparse(&meta) { return Err(incomplete()); }
+        let Some(pending) = optional_file(&journal, "unfinished")? else { continue };
+        if pending.is_empty() {
+            if !isolated.as_ref().is_some_and(|list| list.split(|&byte| byte == b'\n').any(|line| line == name.as_bytes())) {
+                return Err(incomplete());
+            }
+        } else if (pending == b"." && running == root)
+            || running.file_name().and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.as_bytes().eq_ignore_ascii_case(&pending))
+        {
+            return Err(incomplete());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn gate_root(running: &Path) -> Result<&Path, String> {
@@ -515,11 +544,19 @@ fn installer_helper(
             session: system.session()?.to_owned(), root: root.clone(), running: running.clone(),
             installer: None, accepts_background: false,
         };
-        let attempt = Attempt::begin(system, path.to_owned(), intent)?;
-        if !install {
+        let attempt = if install {
+            // 安装已获确认。保留当前门的另一个句柄，托盘取消时也不会放行。
+            // 若原持有者恰好释放，重新创建门。
+            let guard = system.gate(&root, false)
+                .or_else(|_| system.gate(&root, true))
+                .or_else(|_| system.gate(&root, false))?;
+            Attempt::with_gate(path.to_owned(), intent, guard)?
+        } else {
+            let attempt = Attempt::begin(system, path.to_owned(), intent)?;
             verify_cli_idle()?;
             attempt.stop_idle_with(system, inspect_engine)?;
-        }
+            attempt
+        };
         (attempt.intent.id, attempt._gate)
     };
     let active = || {
@@ -900,11 +937,14 @@ mod tests {
         fs::create_dir(&rollback).unwrap();
         fs::write(rollback.join("unfinished"), "").unwrap();
         let running = running.canonicalize().unwrap();
-        assert!(require_ready_at(gate_root_with(&running, || Ok(None)).unwrap()).is_ok());
-        assert!(require_ready_at(gate_root_with(&running, || Ok(Some(running.clone()))).unwrap()).is_err());
+        let unregistered = gate_root_with(&running, || Ok(None)).unwrap();
+        assert!(require_ready_at(unregistered, &running).is_ok());
+        let registered = gate_root_with(&running, || Ok(Some(running.clone()))).unwrap();
+        assert!(require_ready_at(registered, &running).unwrap_err().contains("未完成"));
         fs::write(running.join("update-installed"), "").unwrap();
-        assert!(require_ready_at(gate_root(&running).unwrap()).is_err());
-        fs::remove_file(rollback.join("unfinished")).unwrap();
-        assert!(require_ready_at(gate_root(&running).unwrap()).is_ok());
+        let root = gate_root(&running).unwrap();
+        assert!(require_ready_at(root, &running).is_ok());
+        assert!(require_ready_at(root, root).unwrap_err().contains("未完成"));
+        assert!(rollback.join("unfinished").is_file());
     }
 }

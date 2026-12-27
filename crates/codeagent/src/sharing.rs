@@ -37,8 +37,8 @@ pub use gateway::model_test;
 pub use http::{node_report, test_center, test_center_with_sync, test_local, usage};
 pub(crate) use service::start;
 pub use settings::{
-    is_center, load, monitor, save, save_catalog, save_preferences, start_center_if_local, Config,
-    CENTER_IP,
+    is_center, load, monitor, save, save_catalog, save_preferences, save_selected_model,
+    start_center_if_local, Config, CENTER_IP,
 };
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -52,6 +52,8 @@ pub struct Monitor {
     pub catalog_changed: bool,
     #[serde(default)]
     pub catalog_ws_revision: u64,
+    #[serde(default)]
+    pub catalog_ws_online: bool,
     pub active: u32,
     pub refreshing: bool,
     pub today: u64,
@@ -116,6 +118,8 @@ struct Sample {
     cancelled: bool,
     first_ms: Option<u64>,
     generation_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_after: Option<u64>,
 }
 
 fn day() -> i32 {
@@ -217,6 +221,7 @@ struct Job {
 #[derive(Clone, Serialize, Deserialize)]
 enum Event {
     Started,
+    StartedOn(i32),
     Chunk(Value),
     Usage(Totals),
     Refreshing,

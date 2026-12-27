@@ -10,30 +10,29 @@ mod window;
 /// D盘存在时固定输出到其根目录，否则使用系统临时目录；写入失败不切换目录。
 #[cfg(windows)]
 fn output_path() -> std::path::PathBuf {
-    output_path_for(std::path::Path::new(r"D:\"))
+    // SAFETY: GetLogicalDrives takes no arguments and does not access drive contents.
+    let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    output_path_for(drives)
 }
 
 #[cfg(any(windows, test))]
-fn output_path_for(root: &std::path::Path) -> std::path::PathBuf {
-    if root.is_dir() {
-        root.join("秒启工具箱-performance.csv")
+fn output_path_for(drives: u32) -> std::path::PathBuf {
+    // A failed enumeration is not evidence that D: is absent. Use the preferred
+    // location and let the actual read/write report any access error there.
+    if drives == 0 || drives & (1 << 3) != 0 {
+        std::path::Path::new(r"D:\").join("秒启工具箱-performance.csv")
     } else {
         std::env::temp_dir().join("秒启工具箱-performance.csv")
     }
 }
 
-/// SPL-04、H-10：查询路径只判断根目录是否存在，不能创建采集文件。
 #[test]
-fn pressure_path_uses_existing_drive_or_temp_without_starting_capture() -> std::io::Result<()> {
-    let drive = tempfile::tempdir()?;
+fn pressure_uses_temp_only_for_a_confirmed_missing_drive() {
     let name = "秒启工具箱-performance.csv";
-    assert_eq!(output_path_for(drive.path()), drive.path().join(name));
-    assert!(!drive.path().join(name).exists());
-    assert_eq!(
-        output_path_for(&drive.path().join("missing-drive")),
-        std::env::temp_dir().join(name)
-    );
-    Ok(())
+    let preferred = std::path::Path::new(r"D:\").join(name);
+    assert_eq!(output_path_for(0b1100), preferred);
+    assert_eq!(output_path_for(0), preferred);
+    assert_eq!(output_path_for(0b0100), std::env::temp_dir().join(name));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Snapshot {
     pub size: u64,
-    pub modified_ns: i64,
+    /// 无法取得可靠修改时间时仍保留普通文件记录，但不能复用历史摘要。
+    pub modified_ns: Option<i64>,
     /// 创建时间（S-01：移动与跨卷复制忠实保留；归类不读取时间）。
     pub created_ns: Option<i64>,
     pub identity: String,
@@ -112,6 +113,8 @@ pub struct SelectedFileActions {
 pub struct Summary {
     pub scanned: u64,
     pub scanned_bytes: u64,
+    pub archives_discovered: u64,
+    pub archives_skipped: u64,
     pub archives_ok: u64,
     pub archives_failed: u64,
     /// 实际移入「解压失败」的原包或分卷文件数（X-06）；不是失败包组数。
@@ -133,26 +136,17 @@ pub struct Summary {
     pub permanent_bytes: u64,
 }
 impl Summary {
-    /// 目录整理（两段式）的任务摘要：只描述扫描与计划/执行口径，不含解压字段。
-    /// S-06：只按逻辑大小报告已永久删除的项，`MUST NOT` 声称等于文件系统实际释放量。
-    pub fn description(&self) -> String {
-        let selected = self.selected_file_actions.unwrap_or(SelectedFileActions {
-            delete: self.planned_delete,
-            move_count: self.planned_move,
-        });
-        format!("扫描 {} 个文件 / {}\n原计划：删除 {} 项 · 移动 {} 项（含 Git 项目 {} 项）· 空目录复查 {} 项\n当前勾选：删除 {} 项 · 移动 {} 项\n候选逻辑大小 {}\n实际：已永久删除 {} 项 / {}（不经回收站，不可由本软件恢复）\n已移动 {} 项 · 跳过 {} 项 · 错误 {} 项",
-            self.scanned, bytes(self.scanned_bytes),
-            self.planned_delete, self.planned_move, self.planned_git,
-            self.planned_empty, selected.delete, selected.move_count,
-            bytes(self.candidate_bytes), self.deleted,
-            bytes(self.permanent_bytes),
-            self.moved, self.skipped, self.errors)
-    }
     /// 「递归解压」一段式运行的收尾摘要（X-02 确认框与结束状态的口径）。
     pub fn extract_description(&self) -> String {
         format!(
-            "成功原包及分卷已永久删除 {} 个（不经回收站，不可恢复）· 已有文件与解压结果保留\n扫描 {} 个文件 · 落盘 {} 个文件 · 移入「解压失败」{} 个原包或分卷 · 错误 {} 项",
-            self.deleted, self.scanned, self.extracted, self.archives_quarantined, self.errors
+            "成功原包及分卷已永久删除 {} 个（不经回收站，不可恢复）· 已有文件与解压结果保留\n运行中新发现 {} 包 · 跳过 {} 包\n扫描 {} 个文件 · 落盘 {} 个文件 · 移入「解压失败」{} 个原包或分卷 · 错误 {} 项",
+            self.deleted,
+            self.archives_discovered,
+            self.archives_skipped,
+            self.scanned,
+            self.extracted,
+            self.archives_quarantined,
+            self.errors
         )
     }
 }
@@ -225,26 +219,19 @@ mod tests {
     }
 
     #[test]
-    fn summary_descriptions_report_counts_and_permanent_bytes() {
-        let mut summary = Summary::default();
-        summary.scanned = 3;
-        summary.scanned_bytes = 2048;
-        summary.planned_delete = 1;
-        summary.planned_move = 2;
-        summary.planned_git = 1;
-        summary.planned_empty = 4;
-        summary.candidate_bytes = 1024;
-        summary.deleted = 1;
-        summary.permanent_bytes = 1024;
-        summary.moved = 2;
-        summary.skipped = 5;
-        summary.errors = 6;
-        let text = summary.description();
-        assert!(text.contains("扫描 3 个文件"), "{text}");
-        assert!(text.contains("已永久删除 1 项"), "{text}");
-        assert!(text.contains("错误 6 项"), "{text}");
+    fn extract_summary_distinguishes_discovered_skipped_and_deleted() {
+        let summary = Summary {
+            scanned: 3,
+            deleted: 1,
+            errors: 6,
+            archives_discovered: 4,
+            archives_skipped: 2,
+            ..Summary::default()
+        };
         let extracted = summary.extract_description();
         assert!(extracted.contains("成功原包及分卷已永久删除 1 个"), "{extracted}");
+        assert!(extracted.contains("运行中新发现 4 包 · 跳过 2 包"), "{extracted}");
+        assert!(extracted.contains("扫描 3 个文件"), "{extracted}");
         assert!(extracted.contains("错误 6 项"), "{extracted}");
     }
 }

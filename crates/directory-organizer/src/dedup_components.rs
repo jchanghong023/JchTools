@@ -183,7 +183,7 @@ mod tests {
             normalized: normal.into(),
             snapshot: Snapshot {
                 size: 1,
-                modified_ns: id,
+                modified_ns: Some(id),
                 created_ns: None,
                 identity: id.to_string(),
                 links: 1,

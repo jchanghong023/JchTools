@@ -15,12 +15,10 @@ jchtools-foundation.workspace = true
 chrono.workspace = true
 fs2.workspace = true
 tracing.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Performance"] }
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

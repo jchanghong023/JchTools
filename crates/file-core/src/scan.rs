@@ -130,8 +130,11 @@ mod s05_scope_tests {
         assert!(filter.prunes("state/tasks/a.db", "a.db", &meta));
         assert!(!filter.prunes("state/tasks2/a.db", "a.db", &meta));
         assert!(filter.prunes("bin/app.exe", "app.exe", &meta));
-        assert!(filter.prunes("sub/解压失败/bad.zip", "bad.zip", &meta));
-        assert!(filter.prunes("解压失败", QUARANTINE_DIR_NAME, &meta));
+        fs::create_dir(temp.path().join(QUARANTINE_DIR_NAME)).unwrap();
+        let directory = fs::symlink_metadata(temp.path().join(QUARANTINE_DIR_NAME)).unwrap();
+        assert!(filter.prunes("sub/解压失败", QUARANTINE_DIR_NAME, &directory));
+        assert!(filter.prunes("解压失败", QUARANTINE_DIR_NAME, &directory));
+        assert!(!filter.prunes("sub/解压失败", QUARANTINE_DIR_NAME, &meta));
         assert!(!filter.prunes("解压失败x/bad.zip", "bad.zip", &meta));
         assert!(filter.prunes("a.log", "a.log", &meta));
         assert!(filter.prunes("sub/b.log", "b.log", &meta));
@@ -363,6 +366,7 @@ mod boundary_tests {
         fs::write(root.join("a.txt"), b"a").unwrap();
         fs::write(root.join("sub/b.txt"), b"bb").unwrap();
         fs::write(root.join("sub/pkg.zip"), b"zip-bytes").unwrap();
+        fs::write(root.join("sub").join(QUARANTINE_DIR_NAME), b"").unwrap();
         fs::create_dir_all(root.join("proj/.git")).unwrap();
         fs::create_dir_all(root.join("proj/src")).unwrap();
         fs::write(root.join("proj/src/main.rs"), b"code").unwrap();
@@ -371,11 +375,11 @@ mod boundary_tests {
         fs::create_dir(root.join("empty")).unwrap();
         let mut job = scan_job(&root, &state, crate::config::Config::default());
         scan(&mut job, true, &state, None).unwrap();
-        assert_eq!(job.summary.scanned, 3);
+        assert_eq!(job.summary.scanned, 4);
         assert_eq!(job.summary.errors, 0);
         assert_eq!(
             query_strings(&job, "SELECT rel FROM files"),
-            ["a.txt", "sub/b.txt", "sub/pkg.zip"]
+            ["a.txt", "sub/b.txt", "sub/pkg.zip", "sub/解压失败"]
                 .into_iter()
                 .map(str::to_string)
                 .collect()
@@ -395,6 +399,21 @@ mod boundary_tests {
             fs::read(root.join(QUARANTINE_DIR_NAME).join("bad.zip")).unwrap(),
             b"bad"
         );
+    }
+
+    #[test]
+    fn organizer_does_not_catalogue_files_when_root_is_below_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(QUARANTINE_DIR_NAME).join("retry");
+        let state = temp.path().join("state");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Thumbs.db"), b"keep").unwrap();
+        let mut job = scan_job(&root, &state, crate::config::Config::default());
+        scan(&mut job, false, &state, None).unwrap();
+        assert!(query_strings(&job, "SELECT rel FROM files").is_empty());
+        assert!(query_strings(&job, "SELECT reason FROM events")
+            .iter()
+            .any(|reason| reason.contains(QUARANTINE_DIR_NAME)));
     }
 
     // 覆盖 C-01（迁移自根 core/scan_classify.rs no_recursion_leaves_subdirectories_untouched 的扫描断言）
@@ -474,7 +493,7 @@ mod boundary_tests {
             .collect::<Vec<_>>()
             .join("\n");
         for message in [
-            "已排除 Windows 系统目录",
+            "Windows 系统目录 1 项",
             "未包含系统属性资料",
             "排除规则生效（1 条）",
             "已跳过带所有权标记",
@@ -626,6 +645,9 @@ mod boundary_tests {
             query_strings(&job, "SELECT rel FROM files"),
             ["real.txt"].into_iter().map(str::to_string).collect()
         );
+        assert!(query_strings(&job, "SELECT reason FROM events")
+            .iter()
+            .any(|reason| reason.contains("链接") && reason.contains('1')));
         assert_eq!(fs::read(outside.join("secret.txt")).unwrap(), b"secret");
     }
 }

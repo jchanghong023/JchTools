@@ -78,7 +78,7 @@ fn nested_registration_failure_preserves_both_published_member_and_outer_source(
         .db
         .conn
         .query_row(
-            "SELECT reason FROM events WHERE source='outer.zip' AND result='失败'",
+            "SELECT reason FROM events WHERE source='outer.zip' AND result='中止'",
             [],
             |row| row.get(0),
         )
@@ -104,9 +104,30 @@ fn known_extraction_size_larger_than_disk_stops_without_publishing() {
         stops_extraction(&error) && error.to_string().contains("本包需"),
         "{error:#}"
     );
+    let detail: String = job.db.conn.query_row(
+        "SELECT reason FROM events WHERE source='large.zip' AND result='中止'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert!(detail.contains("本包需") && detail.contains("保留原包"), "{detail}");
     assert_eq!(fs::read(root.join("large.zip")).unwrap(), b"archive");
     assert!(!root.join(QUARANTINE_DIR_NAME).exists());
     assert!(!root.join("out.txt").exists());
+}
+
+#[test]
+fn reserve_shortfall_stops_before_missing_volume_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("missing.7z.002"), b"tail").unwrap();
+    let mut job = review_job(&root, &temp.path().join("state"), 0);
+    job.config.reserve_bytes = u64::MAX;
+    enqueue_archive(&job, &root.join("missing.7z.002"), 0).unwrap();
+    let (fake, _) = fake_harness();
+    let error = run_queue(&mut job, &fake).unwrap_err();
+    assert!(error.to_string().contains("可用空间不足"), "{error:#}");
+    assert_eq!(fs::read(root.join("missing.7z.002")).unwrap(), b"tail");
+    assert!(!root.join(QUARANTINE_DIR_NAME).exists());
 }
 
 #[test]
@@ -126,7 +147,7 @@ fn cancel_during_decode_preserves_current_and_pending_sources() {
         },
     );
     let error = run_queue(&mut job, &fake).unwrap_err();
-    assert!(error.to_string().contains("取消"), "{error:#}");
+    assert!(error.to_string().starts_with("任务已取消"), "{error:#}");
     assert_eq!(archive_state(&job, "current.zip"), "failed");
     assert_eq!(archive_state(&job, "later.zip"), "pending");
     for name in ["current.zip", "later.zip"] {
@@ -236,7 +257,7 @@ fn locked_volume_stops_source_disposal_after_first_delete() {
     let error = run_queue(&mut job, &fake).unwrap_err();
     let reason = error.to_string();
     assert!(
-        reason.contains("pack.r00") && reason.contains("后续 1 个卷"),
+        reason.contains("pack.r00") && reason.contains("pack.r01") && reason.contains("已删除"),
         "{reason}"
     );
     assert_eq!(fs::read(root.join("landed.txt")).unwrap(), b"yes");
@@ -266,6 +287,9 @@ fn published_tail_only_families_are_quarantined_and_not_decoded() {
         ("nested/parts.part03.rar", b"first family b"),
         ("nested/old.r00", b"second family a"),
         ("nested/old.r01", b"second family b"),
+        ("nested/numbered.part2.rar.002", b"numbered family"),
+        ("nested/same.7z.001/", b""),
+        ("nested/same.7z.002", b"no first volume"),
     ];
     let listing: Vec<_> = files
         .iter()
@@ -274,9 +298,10 @@ fn published_tail_only_families_are_quarantined_and_not_decoded() {
     fake.register("outer.zip", fake_spec(&listing, files));
     run_queue(&mut job, &fake).unwrap();
     assert_eq!(job.summary.archives_ok, 1);
-    assert_eq!(job.summary.archives_failed, 2);
-    assert_eq!(job.summary.archives_quarantined, 4);
-    for (name, bytes) in files {
+    assert_eq!(job.summary.archives_failed, 4);
+    assert_eq!(job.summary.archives_quarantined, 6);
+    assert!(root.join("nested/same.7z.001").is_dir());
+    for (name, bytes) in files.iter().filter(|(name, _)| !name.ends_with('/')) {
         let name = name.strip_prefix("nested/").unwrap();
         assert_eq!(
             fs::read(root.join(QUARANTINE_DIR_NAME).join(name)).unwrap(),

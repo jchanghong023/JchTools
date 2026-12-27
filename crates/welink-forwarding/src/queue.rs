@@ -30,6 +30,7 @@ struct Batch {
 pub(super) struct Queue {
     state: PathBuf,
     pending: Pending,
+    recovered: usize,
     quiet_until: Duration,
 }
 
@@ -124,6 +125,7 @@ impl Queue {
         }
         Ok(Self {
             state,
+            recovered: pending.next.len(),
             pending,
             quiet_until: Duration::ZERO,
         })
@@ -190,24 +192,28 @@ impl Queue {
     ) -> Result<Option<PathBuf>, String> {
         if self.pending.current.is_none()
             && !self.pending.next.is_empty()
-            && now >= self.quiet_until
+            && (self.recovered != 0 || now >= self.quiet_until)
         {
             if !(1_000_000_000_000..=9_999_999_999_999).contains(&timestamp) {
                 return Err("系统时间无法生成有效的 WeLink 批次名".into());
             }
+            let mut ids = std::mem::take(&mut self.pending.next);
+            if self.recovered != 0 && self.recovered < ids.len() {
+                self.pending.next = ids.split_off(self.recovered);
+            }
             self.pending.current = Some(Batch {
-                file: file_name(timestamp, &self.pending.next),
-                ids: std::mem::take(&mut self.pending.next),
+                file: file_name(timestamp, &ids),
+                ids,
                 ready: false,
             });
             if let Err(error) = self.save() {
-                self.pending.next = self
-                    .pending
-                    .current
-                    .take()
-                    .map_or_else(Vec::new, |batch| batch.ids);
+                if let Some(mut batch) = self.pending.current.take() {
+                    batch.ids.append(&mut self.pending.next);
+                    self.pending.next = batch.ids;
+                }
                 return Err(error);
             }
+            self.recovered = 0;
         }
         let Some(batch) = self.pending.current.as_ref() else {
             return Ok(None);

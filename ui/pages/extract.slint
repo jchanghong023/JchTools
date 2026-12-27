@@ -6,6 +6,7 @@ import { ListView } from "std-widgets.slint";
 
 export component ExtractPage inherits VerticalLayout {
     in property <bool> busy;
+    in property <bool> extract-running;
     in property <int> confirm-kind;
     in property <bool> fail-next-enabled;
     in property <string> fail-page-label;
@@ -135,13 +136,13 @@ export component ExtractPage inherits VerticalLayout {
         VerticalLayout { padding: Design.space-md; spacing: Design.space-sm;
             VerticalLayout { spacing: Design.space-xs; vertical-stretch: 0;
                 Label {
-                    text: "本次解压失败项（共 " + root.fail-total + " 项）";
+                    text: "本次解压失败与未处理事项（共 " + root.fail-total + " 项）";
                     typography: TextRole.section;
                 }
                 Muted {
                     text: !root.fail-ready ? "尚无本次解压结果；开始任务后会自动显示失败明细。"
-                        : root.fail-total == 0 ? "本次任务没有失败项。"
-                        : "每个失败包或分卷集对应一项；启动下一次解压任务或退出前保留，切换工具不清空。";
+                        : root.fail-total == 0 ? "本次任务没有失败或未处理事项。"
+                        : "每项对应一个包或分卷集；包括未处理或中止的事项，切换工具不清空。";
                 }
             }
             if root.fail-total == 0: Rectangle { vertical-stretch: 1; }
@@ -171,7 +172,8 @@ export component ExtractPage inherits VerticalLayout {
                             Label { text: item.source; wrap: char-wrap; }
                             Muted { text: "原因：" + item.reason; wrap: char-wrap; }
                             Muted {
-                                text: item.target == "" ? "未记录隔离位置（详情见「进度与日志」）" : "隔离后位置：" + item.target;
+                                text: item.target == "" ? "" : "隔离后位置：" + item.target;
+                                visible: item.target != "";
                                 wrap: char-wrap;
                             }
                         }
@@ -190,11 +192,11 @@ export component ExtractPage inherits VerticalLayout {
     }
 
     FileTaskBar {
-        status: root.status; busy: root.busy; progress: root.progress;
-        detail: root.busy && root.progress-note != "" ? root.progress-note + " · " + root.metrics : root.metrics;
-        if root.busy: AppButton { text: root.paused ? "继续" : "暂停"; enabled: root.confirm-kind == 0; clicked => { root.pause-task(); } }
-        if root.busy: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
-        if !root.busy: AppButton { text: "开始解压"; primary: true; icon: 10;
-            enabled: root.directory != "" && root.confirm-kind == 0; clicked => { root.request-extract-start(); } }
+        status: root.status; busy: root.extract-running; progress: root.extract-running ? root.progress : -1;
+        detail: root.extract-running && root.progress-note != "" ? root.progress-note + " · " + root.metrics : root.metrics;
+        if root.extract-running: AppButton { text: root.paused ? "继续" : "暂停"; enabled: root.confirm-kind == 0; clicked => { root.pause-task(); } }
+        if root.extract-running: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
+        if !root.extract-running: AppButton { text: "开始解压"; primary: true; icon: 10;
+            enabled: !root.busy && root.directory != "" && root.confirm-kind == 0; clicked => { root.request-extract-start(); } }
     }
 }

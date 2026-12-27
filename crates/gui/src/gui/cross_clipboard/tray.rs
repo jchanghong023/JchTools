@@ -5,7 +5,7 @@ use slint::winit_030::{
 };
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW},
+    UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW},
 };
 
 fn with_native_handle(
@@ -38,6 +38,19 @@ fn show_native(window: &slint::Window, command: i32) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+pub(super) fn visible(window: &slint::Window) -> bool {
+    window.with_winit_window(|window| {
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                let hwnd = handle.hwnd.get() as HWND;
+                // SAFETY: winit 持有此窗口，查询期间句柄有效。
+                return unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+            }
+        }
+        false
+    }).unwrap_or(false)
 }
 
 pub(super) fn hide(window: &slint::Window) -> bool {

@@ -136,6 +136,7 @@ pub(super) fn server<S: ConnStream>(
     WebSocket::new(socket, false, catalogs)
 }
 
+#[cfg(test)]
 pub(super) fn read_headers<S: Read>(socket: &mut S, deadline: Instant) -> WireResult<Vec<u8>> {
     let mut bytes = Vec::new();
     while bytes.len() < MAX_HEADERS && Instant::now() < deadline {
@@ -167,7 +168,13 @@ pub(super) fn client<S: ConnStream>(
     authority: &str,
     login: &str,
     catalogs: bool,
+    cancel: &dyn Fn() -> bool,
 ) -> WireResult<WebSocket<S>> {
+    if cancel() {
+        return Err(Fault::Cancelled);
+    }
+    socket.prepare()?;
+    let deadline = Instant::now() + HANDSHAKE;
     let extra = if super::super::login::valid(login) {
         format!("{LOGIN_HEADER}: {}\r\n", STANDARD.encode(login))
     } else {
@@ -177,8 +184,24 @@ pub(super) fn client<S: ConnStream>(
     random(&mut nonce)?;
     let challenge = STANDARD.encode(nonce);
     let extension = catalog_header(catalogs);
-    write!(socket, "GET /internal/nodes HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {challenge}\r\n{extra}{extension}\r\n").map_err(|_| Fault::Offline)?;
-    let bytes = read_headers(&mut socket, Instant::now() + HANDSHAKE)?;
+    let request = format!("GET /internal/nodes HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {challenge}\r\n{extra}{extension}\r\n");
+    let mut remaining = request.as_bytes();
+    while !remaining.is_empty() {
+        let count = upgrade_io(deadline, cancel, || socket.write(remaining))?;
+        remaining = &remaining[count..];
+    }
+    let mut bytes = Vec::new();
+    loop {
+        if bytes.len() == MAX_HEADERS {
+            return Err(Fault::Broken);
+        }
+        let mut byte = [0];
+        upgrade_io(deadline, cancel, || socket.read(&mut byte))?;
+        bytes.push(byte[0]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut response = httparse::Response::new(&mut headers);
     if !response
@@ -200,6 +223,31 @@ pub(super) fn client<S: ConnStream>(
         return Err(Fault::Broken);
     }
     WebSocket::new(socket, true, catalogs && catalog_protocol(response.headers))
+}
+
+fn upgrade_io(
+    deadline: Instant,
+    cancel: &dyn Fn() -> bool,
+    mut io: impl FnMut() -> io::Result<usize>,
+) -> WireResult<usize> {
+    loop {
+        if cancel() {
+            return Err(Fault::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Fault::Timeout);
+        }
+        match io() {
+            Ok(0) => return Err(Fault::Offline),
+            Ok(count) => return Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(remaining.min(super::POLL));
+            }
+            Err(_) => return Err(Fault::Offline),
+        }
+    }
 }
 
 struct Incoming {

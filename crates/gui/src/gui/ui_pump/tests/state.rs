@@ -273,6 +273,8 @@ fn fail(pump: &UiPump, ui: &MemoryView, message: FailChannelMsg) {
 #[test]
 fn failure_page_keeps_current_cursor_and_ignores_stale_task_results() {
     let (pump, ui) = fixture();
+    ui.set_active_page(PageKey::Extract);
+    ui.set_panel(2);
     pump.state.borrow_mut().extract_generation = 3;
     fail(&pump, &ui, FailChannelMsg::TaskFound("旧解压".into(), 2));
     assert!(!ui.get_fail_ready());
@@ -311,7 +313,8 @@ fn failure_page_keeps_current_cursor_and_ignores_stale_task_results() {
         &ui,
         fail_page(generation, "解压", 2, false, Some("分页读取失败")),
     );
-    assert_eq!(ui.error_text.borrow().as_str(), "分页读取失败");
+    assert!(ui.get_error_text().is_empty());
+    assert!(ui.get_fail_page_label().contains("分页读取失败"));
     assert!(*ui.fail_prev_enabled.borrow() && !*ui.fail_next_enabled.borrow());
     assert_eq!(pump.state.borrow().fail_page, 1);
 }
@@ -333,6 +336,7 @@ fn refresh_only_fetches_visible_current_page_during_extract() {
         let mut state = pump.state.borrow_mut();
         state.runtime = RuntimeMode::Extract;
         state.fail_page = 2;
+        state.fail_requested_page = 2;
     }
     pump.refresh_fail_list(&ui, || now);
     assert_eq!(effects(&ui), [Effect::FailPage(2)]);

@@ -16,7 +16,7 @@ pub(crate) fn verify_file(
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<(), String> {
-    verify_file_inner(path, expected_size, expected_sha256, None)
+    verify_file_inner(path, expected_size, expected_sha256, None).map_err(|error| error.to_string())
 }
 
 /// 与 [`verify_file`] 相同，但在大文件哈希期间按块响应取消。
@@ -27,14 +27,32 @@ pub fn verify_file_with_cancel(
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     verify_file_inner(path, expected_size, expected_sha256, Some(cancel))
+        .map_err(|error| error.to_string())
 }
 
-fn verify_file_inner(
+pub(crate) enum VerificationError {
+    Metadata(io::Error),
+    NonFile,
+    Mismatch(String),
+    Read(io::Error),
+}
+
+impl std::fmt::Display for VerificationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Metadata(error) | Self::Read(error) => std::fmt::Display::fmt(error, formatter),
+            Self::NonFile => formatter.write_str("不是普通文件"),
+            Self::Mismatch(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+pub(crate) fn verify_file_inner(
     path: &Path,
     expected_size: u64,
     expected_sha256: &str,
     cancel: Option<&AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), VerificationError> {
     let span = jchtools_foundation::logging::operation_span("asset_validation", "verify_file");
     let _entered = span.enter();
     let started = std::time::Instant::now();
@@ -45,7 +63,7 @@ fn verify_file_inner(
     );
     let metadata = fs::metadata(path).map_err(|error| {
         tracing::info!(event = "asset_verify_failed", stage = "metadata", error_type = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "资产文件元数据不可用");
-        error.to_string()
+        VerificationError::Metadata(error)
     })?;
     if !metadata.is_file() {
         tracing::warn!(
@@ -55,7 +73,7 @@ fn verify_file_inner(
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "资产不是普通文件"
         );
-        return Err("不是普通文件".to_string());
+        return Err(VerificationError::NonFile);
     }
     if metadata.len() != expected_size {
         tracing::warn!(
@@ -67,16 +85,18 @@ fn verify_file_inner(
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "资产长度不符合清单"
         );
-        return Err(format!("大小 {}，预期 {expected_size}", metadata.len()));
+        return Err(VerificationError::Mismatch(format!(
+            "大小 {}，预期 {expected_size}",
+            metadata.len()
+        )));
     }
     let actual = sha256_file_inner(path, cancel).map_err(|error| {
         if error.kind() == io::ErrorKind::Interrupted {
             tracing::info!(event = "asset_verify_cancelled", stage = "hash", elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "资产摘要校验已取消");
-            "用户已取消初始化".to_string()
         } else {
             tracing::warn!(event = "asset_verify_failed", stage = "hash", error_type = ?error.kind(), error_code = ?error.raw_os_error(), elapsed_ms = jchtools_foundation::logging::elapsed_ms(started), "资产摘要读取失败");
-            error.to_string()
         }
+        VerificationError::Read(error)
     })?;
     if !actual.eq_ignore_ascii_case(expected_sha256) {
         tracing::warn!(
@@ -86,7 +106,9 @@ fn verify_file_inner(
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "资产摘要不符合清单"
         );
-        return Err(format!("SHA256 {actual}，预期 {expected_sha256}"));
+        return Err(VerificationError::Mismatch(format!(
+            "SHA256 {actual}，预期 {expected_sha256}"
+        )));
     }
     tracing::debug!(
         event = "asset_verify_completed",

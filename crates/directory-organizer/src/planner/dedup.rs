@@ -3,20 +3,26 @@ use anyhow::Result;
 use jchtools_file_core::{
     config::DeleteMode,
     db::FILE_COLUMNS,
+    hash_cache::identity_is_degenerate,
     model::{Action, ActionKind, FileRecord, Snapshot},
     rules,
     task::Job,
 };
 use std::collections::HashSet;
-use std::path::Path;
 
-pub(super) fn try_detect_extension(
-    source: &Path,
-    control: &jchtools_file_core::control::Control,
-) -> Result<Option<&'static str>> {
-    let detected = rules::detect_extension(source, control);
-    control.check_cancelled()?;
-    Ok(detected.ok().flatten())
+pub(super) fn deletion_rules<'a>(
+    rel: &str,
+    size: u64,
+    config: &'a jchtools_file_core::config::Config,
+    root_name: Option<&str>,
+) -> impl Iterator<Item = &'static str> + use<'a> {
+    rules::cleanup_hits(rel, size, config, root_name)
+        .into_iter()
+        .filter_map(move |(kind, reason)| {
+            (rules::cleanup_delete(config, kind).resolve(config.global_delete)
+                == DeleteMode::Permanent)
+                .then_some(reason)
+        })
 }
 
 pub(super) fn action(
@@ -49,22 +55,7 @@ pub(crate) fn count_logical_bytes(
         return 0;
     };
     let identity = &snapshot.identity;
-    let reliable = if cfg!(windows) {
-        let mut parts = identity.split(':');
-        match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(volume), Some(high), Some(low), None) => {
-                matches!(
-                    (volume.parse::<u32>(), high.parse::<u32>(), low.parse::<u32>()),
-                    (Ok(_), Ok(high), Ok(low)) if high != 0 || low != 0
-                )
-            }
-            _ => false,
-        }
-    } else {
-        identity.split_once(':').is_some_and(|(device, inode)| {
-            device.parse::<u64>().is_ok() && inode.parse::<u64>().is_ok_and(|value| value != 0)
-        })
-    };
+    let reliable = !identity_is_degenerate(identity);
     if reliable && identities.contains(identity) {
         return 0;
     }
@@ -122,17 +113,9 @@ pub(crate) fn cleanup_candidates(job: &mut Job, identities: &mut HashSet<String>
             // C-01/C-08：多条清理规则同时命中时逐类裁决（各类独立覆盖删除方式，
             // 未覆盖时跟随全局）；任一已启用规则请求永久删除即形成一次清理删除，
             // 某类选择保留只取消该类的删除请求，不否决其他类别。
-            let hits = rules::cleanup_hits(&file.rel, file.snapshot.size, &job.config);
-            let requesting: Vec<&'static str> = hits
-                .iter()
-                .filter_map(|(kind, reason)| {
-                    matches!(
-                        rules::cleanup_delete(&job.config, *kind).resolve(job.config.global_delete),
-                        DeleteMode::Permanent
-                    )
-                    .then_some(*reason)
-                })
-                .collect();
+            let root_name = job.root.file_name().and_then(|name| name.to_str());
+            let requesting: Vec<_> =
+                deletion_rules(&file.rel, file.snapshot.size, &job.config, root_name).collect();
             if !requesting.is_empty() {
                 // 计划列出实际导致删除的全部规则，不能只显示选择了保留的那项。
                 let reason = requesting.join("；");
@@ -190,7 +173,7 @@ pub(super) fn deduplicate(job: &mut Job, identities: &mut HashSet<String>) -> Re
         let mut identities = HashSet::new();
         for identity in rows {
             let identity = identity?;
-            if cfg!(windows) && jchtools_file_core::hash_cache::identity_is_degenerate(&identity) {
+            if identity_is_degenerate(&identity) {
                 continue;
             }
             identities.insert(identity);

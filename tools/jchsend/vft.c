@@ -4,12 +4,11 @@
 
 /* 系统码 RS(255,239)：35 组码字交织，使空间上相邻的错误分散到不同组。 */
 enum { LANES = 35, DATA = 239, CODEWORD = 255, PARITY = CODEWORD - DATA,
-       PACKET = LANES * DATA, NAME_OFFSET = 46, PAYLOAD_OFFSET = 301,
-       HASH_OFFSET = PAYLOAD_OFFSET + VFT_PAYLOAD, FINDER = 17,
+       PACKET = LANES * DATA, NAME_OFFSET = 46, SHORT_NAME_BYTES = 255,
+       HASH_OFFSET = PACKET - VFT_DIGEST, FINDER = 17,
        CORNER = VFT_ACTIVE - FINDER, SWATCH_START = 20, SWATCH_END = 32 };
 
-_Static_assert(NAME_OFFSET + VFT_BASENAME == PAYLOAD_OFFSET, "文件名区域尺寸错误");
-_Static_assert(HASH_OFFSET + VFT_DIGEST == PACKET, "数据包尺寸错误");
+_Static_assert(NAME_OFFSET + VFT_BASENAME < HASH_OFFSET, "数据包尺寸错误");
 _Static_assert(VFT_ACTIVE * VFT_ACTIVE - 4 * FINDER * FINDER - 3 * 12 >=
                LANES * CODEWORD * 4, "编码矩阵容量不足");
 
@@ -46,9 +45,15 @@ void vft_prepare(struct vft_sender *sender, const uint8_t *file, unsigned size,
             sender->generator[j] ^= multiply(sender, sender->generator[j - 1], sender->powers[i]);
 }
 
+static unsigned payload_offset(const struct vft_sender *sender)
+{
+    return NAME_OFFSET + (sender->basename_size <= SHORT_NAME_BYTES ? SHORT_NAME_BYTES : VFT_BASENAME);
+}
+
 unsigned vft_frames(const struct vft_sender *sender)
 {
-    return sender->size == 0 ? 1 : (sender->size + VFT_PAYLOAD - 1) / VFT_PAYLOAD;
+    unsigned payload = HASH_OFFSET - payload_offset(sender);
+    return sender->size == 0 ? 1 : (sender->size + payload - 1) / payload;
 }
 
 static void put32(uint8_t *bytes, uint32_t value)
@@ -60,16 +65,19 @@ static void put32(uint8_t *bytes, uint32_t value)
 static void encode(const struct vft_sender *sender, unsigned index, uint8_t *stream)
 {
     uint8_t packet[PACKET] = { 'V', 'F', 'T', '1' };
+    const unsigned start = payload_offset(sender);
+    const unsigned payload = HASH_OFFSET - start;
+    if (sender->basename_size > SHORT_NAME_BYTES)
+        packet[3] = '2';
     put32(packet + 4, sender->size);
     put32(packet + 8, index);
     memcpy(packet + 12, sender->digest, VFT_DIGEST);
     packet[44] = (uint8_t)sender->basename_size;
     packet[45] = (uint8_t)(sender->basename_size >> 8);
     memcpy(packet + NAME_OFFSET, sender->basename, sender->basename_size);
-    const unsigned offset = index * VFT_PAYLOAD;
+    const unsigned offset = index * payload;
     const unsigned remaining = sender->size - offset;
-    memcpy(packet + PAYLOAD_OFFSET, sender->file + offset,
-           remaining < VFT_PAYLOAD ? remaining : VFT_PAYLOAD);
+    memcpy(packet + start, sender->file + offset, remaining < payload ? remaining : payload);
     vft_sha256(packet, HASH_OFFSET, packet + HASH_OFFSET);
 
     for (int lane = 0; lane < LANES; ++lane) {

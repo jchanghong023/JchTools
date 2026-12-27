@@ -175,9 +175,7 @@ fn pipe_dispatch_covers_ping_unknown_and_missing_fields() -> Result<(), Box<dyn 
         .is_some_and(|error| error.contains("未知")));
     let no_command = service.pipe(&serde_json::json!({}));
     assert_eq!(no_command["ok"], false);
-    let bad_save = service.pipe(&serde_json::json!({
-        "command": "save-settings", "hotkey": "Ctrl+Alt+O"
-    }));
+    let bad_save = service.pipe(&serde_json::json!({"command": "save-settings"}));
     assert_eq!(bad_save["ok"], false);
     assert!(bad_save["error"]
         .as_str()

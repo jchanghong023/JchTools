@@ -84,6 +84,36 @@ fn protected_key_lifecycle_round_trips_and_rejects_damage() {
 }
 
 #[test]
+fn key_update_migrates_legacy_key_and_queue_under_its_existing_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let legacy_key = root.path().join(KEY_FILE);
+    save_at(&legacy_key, KEY, &FakeProtection).unwrap();
+    let queue = root.path().join("welink-forwarding");
+    fs::create_dir(&queue).unwrap();
+    let batch_name = "omp_welink_1797753600000_101_102.zip";
+    fs::write(queue.join(batch_name), b"synthetic pending bytes").unwrap();
+
+    let name = format!(
+        r"Local\JchTools-key-migration-{}",
+        jchtools_foundation::logging::new_operation_id()
+    );
+    let acquire = || super::super::service::Lease::named(&name);
+    super::super::with_key_lease(acquire, "转发忙", |lease| {
+        let selected = writable_key_path_at(root.path(), lease).unwrap();
+        assert_ne!(selected, legacy_key);
+        assert_eq!(load(&selected).unwrap().as_str(), KEY);
+        save_at(&selected, "replacement fixture", &FakeProtection).unwrap();
+        assert_eq!(load(&selected).unwrap().as_str(), "replacement fixture");
+        assert_eq!(
+            fs::read(selected.with_file_name("welink-forwarding").join(batch_name)).unwrap(),
+            b"synthetic pending bytes"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn failed_atomic_replace_preserves_the_key() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(KEY_FILE);

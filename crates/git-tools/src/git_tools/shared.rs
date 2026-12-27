@@ -60,7 +60,12 @@ impl GitShared {
         self.set_stage("失败");
     }
     pub(super) fn set_current(&self, current: &str) {
+        self.retry.store(0, Ordering::Relaxed);
         Self::set_text(&self.current, current);
+    }
+    pub(super) fn start_attempt(&self, stage: &str, failures: u64) {
+        self.retry.store(failures, Ordering::Relaxed);
+        self.set_stage(stage);
     }
     /// 当前任务终态（供收尾日志读取；锁中毒时返回空串，不影响业务）。
     pub(super) fn state(&self) -> String {
@@ -134,6 +139,7 @@ fn cancellable_wait(control: &Control, wait: Duration, shared: &GitShared) -> bo
 pub(super) enum StepOutcome {
     Done,
     Cancelled,
+    PushUnconfirmed,
     Conflict(Vec<String>),
     Fatal(String),
 }
@@ -152,7 +158,7 @@ impl Ctx<'_> {
         if self.control.is_cancelled() {
             return false;
         }
-        *attempt += 1;
+        *attempt = attempt.saturating_add(1);
         self.shared.retry.store(*attempt, Ordering::Relaxed);
         self.shared.set_stage("等待重试");
         let wait = backoff_duration(*attempt, self.unit);

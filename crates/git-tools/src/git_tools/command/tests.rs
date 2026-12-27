@@ -240,28 +240,47 @@ fn runner_run_network_contract() {
     control.cancel();
     let git = FakeGit::new(vec![]);
     assert!(git
-        .run_network(Path::new("."), "origin", &["push"], &control)
+        .run_network(Path::new("."), "origin", &["push"], &control, &|_| {})
         .is_err());
     assert!(git.calls().is_empty());
 
     let control = Control::default();
     let git = FakeGit::new(vec![any_ok("pushed")]);
     let out = git
-        .run_network(Path::new("."), "origin", &["push"], &control)
+        .run_network(Path::new("."), "origin", &["push"], &control, &|_| {})
         .unwrap();
     assert!(out.success);
     assert_eq!(git.calls(), vec![vec!["push".to_owned()]]);
 
     let git = FakeGit::new(vec![any_fail(1, "", "nope")]);
     let out = git
-        .run_network(Path::new("."), "origin", &["fetch"], &control)
+        .run_network(Path::new("."), "origin", &["fetch"], &control, &|_| {})
         .unwrap();
     assert!(!out.success);
 
     let git = FakeGit::new(vec![any_err("down")]);
     assert!(git
-        .run_network(Path::new("."), "origin", &["fetch"], &control)
+        .run_network(Path::new("."), "origin", &["fetch"], &control, &|_| {})
         .is_err());
+}
+
+#[test]
+fn output_reporting_is_immediate_and_preserves_split_utf8() {
+    let logs = collect_logs();
+    let log = logs_fn(&logs);
+    let mut reporter = OutputReporter::new("git commit", &log);
+    reporter.receive(true, b"hook started\n");
+    assert!(joined(&logs).contains("stderr：\nhook started"));
+    let bytes = "暂".as_bytes();
+    reporter.receive(false, &bytes[..2]);
+    reporter.receive(false, &bytes[2..]);
+    assert!(joined(&logs).contains("stdout：\n暂"));
+    assert!(!joined(&logs).contains('\u{fffd}'));
+    reporter.receive(false, &vec![b'x'; 10_000]);
+    reporter.receive(false, b"ignored tail");
+    let text = joined(&logs);
+    assert!(text.contains("已截断") && !text.contains("ignored tail"));
+    assert!(text.len() < 2400);
 }
 
 #[test]

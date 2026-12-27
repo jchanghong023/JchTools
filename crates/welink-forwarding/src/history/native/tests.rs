@@ -130,7 +130,7 @@ fn failed_open_key_and_timeout_close_partially_initialized_connections() {
 }
 
 #[test]
-fn account_directory_matches_username_before_recency() {
+fn account_directory_does_not_guess_between_existing_accounts() {
     let temp = tempfile::tempdir().unwrap();
     let older = temp.path().join("FixtureUser");
     let newer = temp.path().join("other");
@@ -143,33 +143,41 @@ fn account_directory_matches_username_before_recency() {
             )
             .unwrap();
     }
-    for (name, expected) in [("fixtureuser", &older), ("missing-account", &newer)] {
-        let result = open_with(
-            "synthetic",
-            || Some(temp.path().to_owned()),
-            || Ok(name.into()),
-            || Some(temp.path().join("wxsqlite.dll")),
-            |file, _, _| {
-                assert_eq!(file, expected.join("history.db"));
-                let db = rusqlite::Connection::open_in_memory().unwrap();
-                db.execute_batch(
-                    "CREATE TABLE RecordTab(RECORD_ID, GROUPID, GROUPNAME);
-                    INSERT INTO RecordTab VALUES(104, '7', 'ReD-OMP');",
-                )
-                .unwrap();
-                Ok(db)
-            },
-        )
-        .unwrap();
-        assert_eq!(&result.account, expected);
-        assert_eq!(result.group, "7");
-        assert_eq!(result.tail().unwrap(), 104);
-    }
     assert_eq!(
         open_with::<Database<()>>(
             "synthetic",
             || Some(temp.path().to_owned()),
-            || Ok("fixtureuser".into()),
+            || panic!("ambiguous account must be rejected before loading the driver"),
+            |_, _, _| panic!("must not open either account"),
+        )
+        .err()
+        .as_deref(),
+        Some(AMBIGUOUS_ACCOUNT)
+    );
+    fs::remove_file(newer.join("history.db")).unwrap();
+    let result = open_with(
+        "synthetic",
+        || Some(temp.path().to_owned()),
+        || Some(temp.path().join("wxsqlite.dll")),
+        |file, _, _| {
+            assert_eq!(file, older.join("history.db"));
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                "CREATE TABLE RecordTab(RECORD_ID, GROUPID, GROUPNAME);
+                 INSERT INTO RecordTab VALUES(104, '7', 'ReD-OMP');",
+            )
+            .unwrap();
+            Ok(db)
+        },
+    )
+    .unwrap();
+    assert_eq!(result.account, older);
+    assert_eq!(result.group, "7");
+    assert_eq!(result.tail().unwrap(), 104);
+    assert_eq!(
+        open_with::<Database<()>>(
+            "synthetic",
+            || Some(temp.path().to_owned()),
             || None,
             |_, _, _| panic!("missing driver must stop before opening"),
         )
@@ -293,7 +301,6 @@ fn missing_history_does_not_probe_or_load_the_driver() {
     let absence = open_with::<Database<()>>(
         "synthetic",
         || Some(temp.path().to_owned()),
-        || Ok("fixture-user".into()),
         || panic!("no reason to load a driver without a history database"),
         |_, _, _| panic!("no usable database"),
     );

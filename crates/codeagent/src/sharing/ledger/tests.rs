@@ -383,6 +383,7 @@ fn cs16_metrics_weight_samples_across_days_and_exclude_unusable_samples() {
             cancelled,
             first_ms,
             generation_ms,
+            ..Sample::default()
         };
         if index == 0 {
             ledger.settle(attempt, A, amount(0, 30, 30)).unwrap();
@@ -583,7 +584,7 @@ fn poisoned_store_reports_unavailable_instead_of_returning_empty_data() {
 }
 
 #[test]
-fn center_probe_usage_counts_only_node_tokens_without_employee_missing_or_metrics() {
+fn center_probe_usage_is_retained_outside_both_customer_views() {
     let root = tempfile::tempdir().unwrap();
     let ledger = Ledger::open(root.path()).unwrap();
     ledger.register(A, "192.0.2.10", "").unwrap();
@@ -600,6 +601,7 @@ fn center_probe_usage_counts_only_node_tokens_without_employee_missing_or_metric
                 cancelled: false,
                 first_ms: Some(100),
                 generation_ms: 20,
+                ..Sample::default()
             },
         )
         .unwrap();
@@ -642,10 +644,10 @@ fn center_probe_usage_counts_only_node_tokens_without_employee_missing_or_metric
         assert_eq!(range.employees[0].id, EMPLOYEE);
         assert_eq!(range.nodes.len(), 2);
         assert_eq!(range.nodes[0].ip, "192.0.2.10");
-        assert_eq!(range.nodes[0].tokens, amount(13, 9, 22));
+        assert_eq!(range.nodes[0].tokens, amount(6, 4, 10));
         assert_eq!(range.nodes[1].ip, "192.0.2.11");
-        assert_eq!(range.nodes[1].tokens, amount(3, 2, 5));
-        assert_eq!(sum(&range.nodes), amount(16, 11, 27));
+        assert_eq!(range.nodes[1].tokens, Totals::default());
+        assert_eq!(sum(&range.nodes), sum(&range.employees));
     }
     let metrics = ledger.metrics(JAN).unwrap();
     let a = &metrics[&A][0];
@@ -658,7 +660,7 @@ fn center_probe_usage_counts_only_node_tokens_without_employee_missing_or_metric
         (&*b.success, &*b.first, &*b.speed),
         ("—", "—", "—")
     );
-    // 探测不参与本机每日限额；节点执行路径仍通过 local 记录实际用量。
+    // 中心探测账本独立；节点执行路径另通过 local 记录本机限额。
     assert_eq!(ledger.today(JAN).unwrap(), (0, false));
 
     drop(ledger);
@@ -666,8 +668,22 @@ fn center_probe_usage_counts_only_node_tokens_without_employee_missing_or_metric
     let recovered = ledger.snapshot(JAN).unwrap();
     assert!(!recovered.incomplete);
     assert_eq!(sum(&recovered.ranges[2].employees), amount(6, 4, 10));
-    assert_eq!(recovered.ranges[2].nodes[0].tokens, amount(13, 9, 22));
-    assert_eq!(recovered.ranges[2].nodes[1].tokens, amount(3, 2, 5));
+    assert_eq!(recovered.ranges[2].nodes[0].tokens, amount(6, 4, 10));
+    assert_eq!(recovered.ranges[2].nodes[1].tokens, Totals::default());
+    reconcile(&recovered);
+    let probes = ledger
+        .run("读取探测用量", |db| {
+            let mut statement =
+                db.prepare("SELECT input, output, total FROM probe_usage ORDER BY id")?;
+            let mut rows = statement.query([])?;
+            let mut recorded = Vec::new();
+            while let Some(row) = rows.next()? {
+                recorded.push(totals(row, 0)?);
+            }
+            Ok(recorded)
+        })
+        .unwrap();
+    assert_eq!(probes, [amount(6, 4, 10), amount(3, 2, 5), amount(1, 1, 2)]);
     let a = &ledger.metrics(JAN).unwrap()[&A][0];
     assert_eq!(
         (&*a.success, &*a.first, &*a.speed),
@@ -697,5 +713,15 @@ fn existing_usage_database_gains_probe_usage_on_reopen() {
     let snapshot = ledger.snapshot(JAN).unwrap();
     let range = &snapshot.ranges[0];
     assert_eq!(sum(&range.employees), amount(2, 3, 5));
-    assert_eq!(range.nodes[0].tokens, amount(6, 4, 10));
+    assert_eq!(range.nodes[0].tokens, amount(2, 3, 5));
+    let recorded = ledger
+        .run("读取探测用量", |db| {
+            Ok(db.query_row(
+                "SELECT total FROM probe_usage WHERE id = ?1",
+                [bytes(&probe)],
+                |row| row.get::<_, u64>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(recorded, 5);
 }

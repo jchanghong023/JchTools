@@ -1,12 +1,22 @@
 /// C-08 / 附录 B：按内容签名修正错误扩展名的保守判定。true = 旧扩展名确实错误、可以改名。
 /// 只有有效结构与必要类型标识确认的承诺类型才作为目标；旧后缀未知或为空
 /// 不会否决可靠判型。只识别到 ZIP 外层时仍保护专用容器后缀，复合/分卷后缀
-/// 和合法同义写法也始终保留。
-pub fn extension_needs_fix(old: &str, detected: &str) -> bool {
-    !equivalent_extension(old, detected)
-        && !unsplittable_suffix(old)
-        && !coarser_detection(old, detected)
-        && correctable_type(detected)
+/// 和合法同义写法也始终保留。`name` 是未派生的完整原文件名。
+pub fn extension_needs_fix(name: &str, detected: &str) -> bool {
+    if !correctable_type(detected) {
+        return false;
+    }
+    let (_, suffix) = crate::fsutil::split_compound_name(name);
+    let ext = suffix
+        .strip_prefix('.')
+        .unwrap_or(suffix)
+        .to_ascii_lowercase();
+    // split_compound_name 已验证数字尾卷、part rar 与复合压缩流；老式尾卷需看完整名。
+    !ext.contains('.')
+        && (!matches!(ext.as_bytes(), [b'r' | b'z', _, _])
+            || super::archive::old_style_tail(&name.to_ascii_lowercase()).is_none())
+        && !equivalent_extension(&ext, detected)
+        && !coarser_detection(&ext, detected)
 }
 /// 同义扩展名（同一格式的常见写法），不算错误扩展名。
 fn equivalent_extension(old: &str, detected: &str) -> bool {
@@ -45,24 +55,6 @@ fn correctable_type(ext: &str) -> bool {
             | "odp"
             | "epub"
     )
-}
-/// 附录 B 531-532：复合扩展名（`.tar.gz` 等）与 X-10 卷尾/编号后缀（`.NNN`、`.rNN`、
-/// `.zNN`、`.partN`）在改名时整体保留、不拆不改；改名目标都是单段扩展名，
-/// 因此凡是不止一段的后缀都不作为「错误扩展名」处理。
-fn unsplittable_suffix(ext: &str) -> bool {
-    if ext.contains('.') {
-        return true;
-    }
-    if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if let Some(rest) = ext.strip_prefix(['r', 'z']) {
-        return rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit());
-    }
-    if let Some(rest) = ext.strip_prefix("part") {
-        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
-    }
-    false
 }
 /// 只确认 ZIP 外层、无法确认专用容器内型时，不能把文档或程序包改粗。
 fn coarser_detection(old: &str, detected: &str) -> bool {

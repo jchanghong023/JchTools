@@ -14,7 +14,12 @@ pub enum CleanupKind {
 }
 /// C-08：清理命中判定。返回全部命中的已启用类别（Junk / Temp / Zero 顺序），
 /// 多类同时命中时由 planner 按 C-01 逐类裁决删除方式；返回空表示不清理。
-pub fn cleanup_hits(rel: &str, size: u64, cfg: &Config) -> Vec<(CleanupKind, &'static str)> {
+pub fn cleanup_hits(
+    rel: &str,
+    size: u64,
+    cfg: &Config,
+    root_name: Option<&str>,
+) -> Vec<(CleanupKind, &'static str)> {
     let Some(name) = Path::new(rel).file_name().and_then(|name| name.to_str()) else {
         return Vec::new();
     };
@@ -23,7 +28,7 @@ pub fn cleanup_hits(rel: &str, size: u64, cfg: &Config) -> Vec<(CleanupKind, &'s
     if cfg.clean_junk
         && (["thumbs.db", ".ds_store", "desktop.ini"].contains(&file.as_str())
             || file.starts_with("._")
-            || is_inside_macosx_dir(rel))
+            || is_inside_macosx_dir(rel, root_name))
     {
         hits.push((CleanupKind::Junk, "用户开启的垃圾文件规则"));
     }
@@ -42,16 +47,15 @@ pub fn cleanup_hits(rel: &str, size: u64, cfg: &Config) -> Vec<(CleanupKind, &'s
 }
 /// C-08：`__MACOSX` 的清理授权对象是目录名——只比对路径的目录组件；
 /// 名为 `__MACOSX` 的普通文件自身不因此命中。
-fn is_inside_macosx_dir(rel: &str) -> bool {
+fn is_inside_macosx_dir(rel: &str, root_name: Option<&str>) -> bool {
+    let matches = |name: &str| name.eq_ignore_ascii_case("__MACOSX");
     let mut components = rel.split('/');
     components.next_back();
-    components.any(|s| s.to_lowercase() == "__macosx")
+    root_name.is_some_and(matches) || components.any(matches)
 }
-/// C-08：清理命中判定与类别（首个命中类别）。裁决多类命中的删除方式须用
-/// [`cleanup_hits`]（C-01：任一已启用规则请求永久删除即形成一次清理删除）。
-/// planner 按类别解析删除方式（[`cleanup_delete`]），不得比较原因文案。
+/// 仅取首个命中；计划裁决多类清理请求时使用 [`cleanup_hits`]。
 pub fn cleanup_reason(rel: &str, size: u64, cfg: &Config) -> Option<(CleanupKind, &'static str)> {
-    cleanup_hits(rel, size, cfg).into_iter().next()
+    cleanup_hits(rel, size, cfg, None).into_iter().next()
 }
 /// C-08：清理项的删除方式覆盖（默认跟随全局文件删除方式）。
 pub fn cleanup_delete(cfg: &Config, kind: CleanupKind) -> DeleteChoice {

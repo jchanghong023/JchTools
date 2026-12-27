@@ -14,6 +14,7 @@ pub(super) fn media_dir_name_reserved(
     parent: &Path,
     target: &Path,
     occupied: &mut OccupiedIndex,
+    reserved_dir: impl Fn(&Path) -> bool,
 ) -> Result<String, String> {
     let stem = target
         .file_stem()
@@ -33,6 +34,11 @@ pub(super) fn media_dir_name_reserved(
             continue;
         }
         let path = parent.join(&candidate);
+        if reserved_dir(&path) {
+            sequence = sequence.saturating_add(1);
+            candidate = format!("{base}_{sequence}_media");
+            continue;
+        }
         match fs::symlink_metadata(&path) {
             Ok(metadata) if fsutil::is_link(&metadata) => {
                 return Err(format!("媒体目录含符号链接或 junction：{}", path.display()));

@@ -11,7 +11,7 @@ component AccessRow inherits HorizontalLayout {
     in property <int> confirm-kind;
     in property <bool> model-row;
     in property <string> value;
-    property <bool> enabled: Sharing.ready && root.value != "" && (!root.model-row || !Sharing.busy);
+    property <bool> enabled: root.value != "" && (!root.model-row || (Sharing.ready && !Sharing.busy));
     spacing: 8px; cross-axis-alignment: center;
     Label { text: root.model-row ? "模型名称" : "Base URL"; width: 88px; }
     Panel { horizontal-stretch: 1; min-width: 0px; height: 32px;
@@ -44,7 +44,7 @@ component AccessRow inherits HorizontalLayout {
     AppButton { icon: 16; text: "复制"; small: true; width: 76px; inset: 8px; height: 32px;
         accessible-label: root.model-row ? "复制模型" : "复制 URL";
         enabled: root.confirm-kind == 0 && root.enabled;
-        clicked => { copy-source.select-all(); copy-source.copy(); copy-source.clear-selection(); Sharing.toast = "已复制到剪贴板"; }
+        clicked => { Sharing.copy-access(root.model-row); }
     }
 }
 
@@ -95,7 +95,6 @@ component Metric inherits VerticalLayout {
 component SharingHome inherits VerticalLayout {
     in property <int> confirm-kind;
     in property <bool> compact;
-    property <bool> healthy: !Sharing.center-test-busy && Sharing.center-test != "" && !Sharing.center-test-failed;
     spacing: Design.space-md; vertical-stretch: 0;
     property <length> inset: root.compact ? Design.space-md : Design.space-lg;
     Surface { vertical-stretch: 0;
@@ -118,11 +117,10 @@ component SharingHome inherits VerticalLayout {
             if Sharing.center-issue != "": Muted { text: Sharing.center-issue; tone: Tone.error; wrap: char-wrap; min-width: 0px; }
             Divider { }
             HorizontalLayout { spacing: 8px; cross-axis-alignment: center;
-                Dot { tone: root.healthy ? Tone.success : Sharing.center-test-failed ? Tone.error : Tone.secondary; }
-                if root.healthy: Label { text: "服务正常"; tone: Tone.success; emphasized: true; }
+                Dot { tone: Sharing.center-running ? Tone.success : Sharing.center-issue != "" ? Tone.error : Tone.secondary; }
                 Label { horizontal-stretch: 1; min-width: 0px; wrap: char-wrap;
                     text: Sharing.center-test-busy ? "正在检测共享服务…" : Sharing.center-test == "" ? "尚未检测"
-                        : root.healthy ? "· " + Sharing.center-test : Sharing.center-test;
+                        : "上次检测：" + Sharing.center-test;
                     tone: Sharing.center-test-failed ? Tone.error : Tone.secondary;
                 }
                 AppButton { text: Sharing.center-test-busy ? "检测中…" : "测试连通性"; small: true; height: 32px; inset: 12px;
@@ -221,7 +219,13 @@ export component CodeAgentPage inherits Rectangle {
                     for index in root.tab-order: Tab {
                         text: root.tab-titles[index]; width: 84px; height: 36px; active: Sharing.tab == index; accent: true;
                         enabled: root.confirm-kind == 0;
-                        clicked => { body.content-y = 0px; Sharing.tab = index; }
+                        clicked => {
+                            body.content-y = 0px;
+                            if (Sharing.tab != index) {
+                                Sharing.tab = index;
+                                Sharing.tab-selected(index);
+                            }
+                        }
                     }
                     Rectangle { horizontal-stretch: 1; }
                 }
@@ -272,11 +276,16 @@ export component CodeAgentPage inherits Rectangle {
                         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
                             Rectangle { horizontal-stretch: 1; }
                             LocalTest { confirm-kind: root.confirm-kind; action-name: "测试所选模型"; }
-                            AppButton {
+                            sync-button := AppButton {
                                 text: root.codeagent-pending ? "测试并同步中…" : "立即同步凭据";
-                                accessible-description: "先测试本机 CodeAgent，成功后才同步凭据。";
+                                accessible-description: "测试可能联网并消耗本机额度；成功后才同步凭据。";
                                 primary: true; small: true; height: 32px; inset: 12px;
                                 enabled: root.confirm-kind == 0 && !root.codeagent-pending;
+                                if root.confirm-kind == 0: Tooltip { HintTip { body: "测试可能联网并消耗本机额度；成功后才同步凭据。"; } }
+                                if sync-button.enabled && sync-button.keyboard-focused: HintTip {
+                                    x: -275px; y: -46px;
+                                    body: "测试可能联网并消耗本机额度；成功后才同步凭据。";
+                                }
                                 clicked => { Sharing.sync-now(); }
                             }
                         }
@@ -296,7 +305,7 @@ export component CodeAgentPage inherits Rectangle {
                     }
                 }
                 if Sharing.tab == 5: SettingsPanel { confirm-kind: root.confirm-kind; compact: root.compact; }
-                if !Sharing.ready || (Sharing.tab == 0 && Sharing.failed): HorizontalLayout {
+                if (!Sharing.ready && Sharing.tab != 3 && Sharing.tab != 4) || (Sharing.tab == 0 && Sharing.failed): HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; spacing: 8px; cross-axis-alignment: center;
                     Muted { text: Sharing.status; min-width: 0px; wrap: char-wrap; tone: Sharing.failed ? Tone.error : Tone.secondary; horizontal-stretch: 1; }
                     if !Sharing.ready && !Sharing.busy: AppButton { text: "重新读取配置"; small: true;

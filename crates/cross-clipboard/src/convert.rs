@@ -17,6 +17,8 @@ mod tests;
 use tests::engine;
 #[cfg(not(test))]
 mod engine {
+    pub(super) type RuntimeLease = std::fs::File;
+    pub(super) use jchtools_foundation::xberg_settings::runtime_work_lease;
     pub(super) use jchtools_assets::runtime_assets::{
         ensure_document_notice, runtime_dir, validate_runtime_dir,
     };
@@ -27,6 +29,33 @@ mod engine {
 }
 
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const SCENE_BUSY: &str = "共享推理正在处理其他任务，稍后重试本次接收";
+pub(super) const TEMPORARY_CONVERSION: &str = "本地转换资源暂不可用，稍后重试本次接收";
+
+#[cfg(test)]
+#[test]
+fn busy_inference_defers_the_entire_batch_without_partial_text() {
+    for item in [
+        Item::Image(b"\x89PNG\r\n\x1a\n".to_vec()),
+        Item::File("scan.pdf".into(), b"%PDF".to_vec()),
+    ] {
+        let fixture = engine::Fixture {
+            formats: ["pdf".into()].into(),
+            replies: [Ok(serde_json::json!({"ok": false, "error_kind": "scene_busy"}))].into(),
+            documents: [Err("Xberg scene_busy：正在处理".into())].into(),
+            ..engine::Fixture::default()
+        };
+        engine::using(fixture, || {
+            assert_eq!(
+                render(
+                    vec![Item::Text("同一批文字".into()), item],
+                    &AtomicBool::new(false)
+                ),
+                Err(SCENE_BUSY.into())
+            );
+        });
+    }
+}
 
 type DocumentRuntime = (PathBuf, BTreeSet<String>);
 
@@ -40,19 +69,21 @@ pub fn render(items: Vec<Item>, cancel: &AtomicBool) -> Result<(String, Vec<Stri
     let mut text = String::new();
     let mut errors = Vec::new();
     let mut document_runtime = None;
+    let mut runtime_lease = None;
     for item in items {
         ensure_running(cancel)?;
         match item {
             Item::Text(body) => append_body(&mut text, body, None),
             Item::Image(bytes) => {
                 let result = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    ocr_bytes(&bytes, cancel)
+                    ocr_bytes(&bytes, cancel, &mut runtime_lease)
                 } else {
                     Err("不是有效的 PNG 图片".into())
                 };
                 ensure_running(cancel)?;
                 match result {
                     Ok(body) => append_body(&mut text, body, None),
+                    Err(error) if error == SCENE_BUSY || error == TEMPORARY_CONVERSION => return Err(error),
                     Err(error) => errors.push(format!("剪贴板图片：{error}")),
                 }
             }
@@ -61,7 +92,7 @@ pub fn render(items: Vec<Item>, cancel: &AtomicBool) -> Result<(String, Vec<Stri
                     errors.push(format!("{}：文件名无效", name.escape_debug()));
                     continue;
                 }
-                let result = convert_file(&name, bytes, &mut document_runtime, cancel);
+                let result = convert_file(&name, bytes, &mut document_runtime, &mut runtime_lease, cancel);
                 ensure_running(cancel)?;
                 match result {
                     Ok((body, warnings)) => {
@@ -72,6 +103,7 @@ pub fn render(items: Vec<Item>, cancel: &AtomicBool) -> Result<(String, Vec<Stri
                                 .map(|warning| format!("{name}：{warning}")),
                         );
                     }
+                    Err(error) if error == SCENE_BUSY || error == TEMPORARY_CONVERSION => return Err(error),
                     Err(error) => errors.push(format!("{name}：{error}")),
                 }
             }
@@ -125,6 +157,7 @@ fn convert_file(
     name: &str,
     bytes: Vec<u8>,
     document_runtime: &mut Option<Result<DocumentRuntime, String>>,
+    runtime_lease: &mut Option<engine::RuntimeLease>,
     cancel: &AtomicBool,
 ) -> Result<(String, Vec<String>), String> {
     let extension = Path::new(name)
@@ -136,7 +169,7 @@ fn convert_file(
         extension.as_str(),
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" | "webp"
     ) {
-        return Ok((ocr_bytes(&bytes, cancel)?, Vec::new()));
+        return Ok((ocr_bytes(&bytes, cancel, runtime_lease)?, Vec::new()));
     }
 
     let common_document = markdown::is_common_document_format(&extension);
@@ -156,6 +189,7 @@ fn convert_file(
         return Err("不支持此文件格式".into());
     }
     ensure_running(cancel)?;
+    acquire_runtime(runtime_lease)?;
     let (root, formats) = document_runtime
         .get_or_insert_with(|| document_runtime_for_batch(cancel))
         .as_ref()
@@ -171,7 +205,7 @@ fn convert_file(
     }
 
     ensure_running(cancel)?;
-    let (temp, path) = stage_document(&extension, &bytes)?;
+    let (temp, path) = stage_document(&extension, &bytes).map_err(|_| TEMPORARY_CONVERSION)?;
     drop(bytes);
     let result = engine::convert_text(
         &path,
@@ -179,7 +213,13 @@ fn convert_file(
         &markdown_document::Deadline::new(CONVERSION_TIMEOUT),
         cancel,
     )
-    .map_err(|error| format!("文档转换失败：{error}"));
+    .map_err(|error| {
+        if error.starts_with("Xberg scene_busy：") {
+            SCENE_BUSY.into()
+        } else {
+            format!("文档转换失败：{error}")
+        }
+    });
     if let Err(error) = temp.close() {
         tracing::warn!(
             event = "cross_clipboard_document_cleanup_failed",
@@ -289,18 +329,34 @@ pub fn clipboard_png(pixels: &arboard::ImageData<'_>) -> Result<Vec<u8>, String>
     Ok(png)
 }
 
-fn ocr_bytes(bytes: &[u8], cancel: &AtomicBool) -> Result<String, String> {
+fn acquire_runtime(lease: &mut Option<engine::RuntimeLease>) -> Result<(), String> {
+    if lease.is_none() {
+        *lease = Some(engine::runtime_work_lease().map_err(|_| TEMPORARY_CONVERSION)?);
+    }
+    Ok(())
+}
+
+fn ocr_bytes(
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    lease: &mut Option<engine::RuntimeLease>,
+) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("图片为空".into());
     }
+    acquire_runtime(lease)?;
     let root = engine::runtime_dir()?;
     engine::validate_assets(&root, "snapshot")
         .map_err(|error| format!("图片 OCR 不可用，请在设置中检查 Xberg 截图资产：{error}"))?;
     ensure_running(cancel)?;
     let request =
         serde_json::json!({"command": "ocr_snapshot", "image_base64": STANDARD.encode(bytes)});
-    let mut response = engine::request(&root, request, CONVERSION_TIMEOUT, cancel)
-        .and_then(xberg_runtime::checked)
+    let response = engine::request(&root, request, CONVERSION_TIMEOUT, cancel)
+        .map_err(|error| format!("图片 OCR 失败：{error}"))?;
+    if response["error_kind"] == "scene_busy" {
+        return Err(SCENE_BUSY.into());
+    }
+    let mut response = xberg_runtime::checked(response)
         .map_err(|error| format!("图片 OCR 失败：{error}"))?;
     if response["error_kind"] == "no_text" {
         return Ok(String::new());

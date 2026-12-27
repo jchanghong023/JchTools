@@ -1,7 +1,7 @@
-use super::planning::{dir_recheck_empty, task_git_roots};
-use crate::planner::{self, path_is_at_or_below};
+use crate::planner::{self, path_is_at_or_below, task_git_roots};
 use anyhow::{Context, Result};
 use jchtools_file_core::{
+    control::TaskCancelled,
     fsutil,
     model::{Action, ActionKind},
     platform::{self, DeleteResult},
@@ -15,33 +15,11 @@ use std::{
     sync::atomic::Ordering,
 };
 
-/// 可并行执行的动作段类别：文件删除彼此独立；空目录删除按深度分层
-/// （计划按深度降序生成，同层目录不互为父子，深层已在更早的段/页删除）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParallelKind {
-    Delete,
-    EmptyDir(usize),
+pub(super) fn is_selected_delete(action: &Action) -> bool {
+    action.kind == ActionKind::Delete && action.selected && action.state == "pending"
 }
-pub(super) fn parallel_run_kind(action: &Action) -> Option<ParallelKind> {
-    if !action.selected {
-        return None;
-    }
-    match action.kind {
-        ActionKind::Delete => Some(ParallelKind::Delete),
-        ActionKind::EmptyDirectory => Some(ParallelKind::EmptyDir(
-            action.source.bytes().filter(|byte| *byte == b'/').count(),
-        )),
-        ActionKind::Move => None,
-    }
-}
-/// 单个动作的串行执行（移动/硬链接/未勾选）：语义与旧逐项循环一致。
-/// 动作失败结算：用户主动取消不算失败（不计 errors、不标 failed，与 prepare
-/// 阶段取消口径一致）；其余错误计 errors、落 failed、写统一格式的失败日志。
-/// 串行路径与并行段结算共用同一口径，防止两处取消/失败判定漂移。
+
 fn record_action_failure(job: &mut Job, action: &Action, error: &anyhow::Error) -> Result<()> {
-    if job.context.control.is_cancelled() {
-        job.context.control.check_cancelled()?;
-    }
     tracing::error!(event = "action_failed", action_id = action.id, action_kind = ?action.kind,
         stage = "execute", error_type = "action_boundary",
         error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error),
@@ -57,47 +35,15 @@ fn record_action_failure(job: &mut Job, action: &Action, error: &anyhow::Error) 
         &format!("{error:#}"),
         0,
     )?;
-    job.context.control.check_cancelled()?;
     Ok(())
 }
-pub(super) fn execute_sequential(
-    job: &mut Job,
-    action: &Action,
-    identities: &mut HashSet<String>,
-) -> Result<()> {
-    let span =
-        tracing::info_span!("task_action", action_id = action.id, action_kind = ?action.kind);
-    let _entered = span.enter();
-    let control = job.context.control.clone();
-    observe("execute_action", Some(&control), |stage| {
-        *stage = "action_execution_and_record";
-        job.context.control.checkpoint()?;
-        if !action.selected {
-            job.summary.skipped += 1;
-            job.db.mark_action(action.id, "unselected")?;
-            // 未勾选不计入 completed：GUI 分母 count_selected_pending 只含 selected+pending，
-            // 分子若含 unselected 会出现 done>planned、提前 100% 的口径分裂。
-            return Ok(());
-        }
-        job.context
-            .status(format!("执行 {:?}：{}", action.kind, action.source));
-        match execute_action(job, action, identities) {
-            Ok(true) => {
-                job.db.mark_action(action.id, "done")?;
-            }
-            Ok(false) => {
-                job.summary.skipped += 1;
-                job.db.mark_action(action.id, "skipped")?;
-            }
-            Err(error) => record_action_failure(job, action, &error)?,
-        }
-        job.context
-            .control
-            .completed
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    })
+
+pub(super) fn record_unselected(job: &mut Job, action: &Action) -> Result<()> {
+    job.context.control.checkpoint()?;
+    job.summary.skipped += 1;
+    job.db.mark_action(action.id, "unselected")
 }
+
 /// 并行执行一段相互独立的删除类动作：先整段记审计（意图先于任何变更落账），
 /// 再在 IO 池上并行做文件系统变更，最后按段内顺序串行结算（日志、计数、任务库状态）。
 /// 路径只用字符串级校验（safe_relative）：P-08 假定处理期间文件不被其他程序改动，
@@ -106,7 +52,6 @@ pub(super) fn execute_run(
     job: &mut Job,
     pool: &rayon::ThreadPool,
     run: &[Action],
-    kind: ParallelKind,
     identities: &mut HashSet<String>,
 ) -> Result<()> {
     job.context.control.checkpoint()?;
@@ -149,17 +94,8 @@ pub(super) fn execute_run(
                 let action_span = tracing::info_span!("task_action", action_id = action_id);
                 let _action_entered = action_span.enter();
                 observe("parallel_action", Some(&control), |stage| {
-                    *stage = "delete_or_empty_recheck";
-                    match kind {
-                        ParallelKind::Delete => platform::remove(path, *mode, &control).map(Some),
-                        ParallelKind::EmptyDir(_) => {
-                            // 执行期实空复查（同旧 EmptyDirectory 分支）；同段目录互不嵌套，可并行。
-                            if !dir_recheck_empty(path)? {
-                                return Ok(None);
-                            }
-                            platform::remove(path, *mode, &control).map(Some)
-                        }
-                    }
+                    *stage = "delete_file";
+                    platform::remove(path, *mode, &control)
                 })
             })
             .collect()
@@ -170,7 +106,7 @@ pub(super) fn execute_run(
 pub(super) fn settle_parallel_results(
     job: &mut Job,
     run: &[Action],
-    results: Vec<Result<Option<DeleteResult>>>,
+    results: Vec<Result<DeleteResult>>,
     identities: &mut HashSet<String>,
 ) -> Result<()> {
     let size = |action: &Action| action.expected.as_ref().map_or(0, |snapshot| snapshot.size);
@@ -180,27 +116,14 @@ pub(super) fn settle_parallel_results(
             tracing::info_span!("task_action", action_id = action.id, action_kind = ?action.kind);
         let _action_entered = action_span.enter();
         match result {
-            Err(error) if job.context.control.is_cancelled() => {
+            Err(error) if error.is::<TaskCancelled>() => {
                 // 并行文件操作已全部返回；先登记同批成功项，再按取消收尾。
                 // 未启动/未完成的取消项保持 pending，不计失败或完成数。
                 cancellation.get_or_insert(error);
                 continue;
             }
-            Err(error) => {
-                if let Err(error) = record_action_failure(job, action, &error) {
-                    if !job.context.control.is_cancelled() {
-                        return Err(error);
-                    }
-                    cancellation.get_or_insert(error);
-                    continue;
-                }
-            }
-            // 空目录实空复查未过（已不存在/非目录/非空）：按旧口径计跳过、不写结果日志。
-            Ok(None) => {
-                job.summary.skipped += 1;
-                job.db.mark_action(action.id, "skipped")?;
-            }
-            Ok(Some(DeleteResult::Kept)) => {
+            Err(error) => record_action_failure(job, action, &error)?,
+            Ok(DeleteResult::Kept) => {
                 job.summary.skipped += 1;
                 job.log(
                     "删除",
@@ -212,7 +135,7 @@ pub(super) fn settle_parallel_results(
                 )?;
                 job.db.mark_action(action.id, "skipped")?;
             }
-            Ok(Some(DeleteResult::Permanent)) => {
+            Ok(DeleteResult::Permanent) => {
                 record_permanent_delete(job, action, identities)?;
                 job.log(
                     "删除",
@@ -233,7 +156,7 @@ pub(super) fn settle_parallel_results(
     if let Some(error) = cancellation {
         return Err(error);
     }
-    Ok(())
+    job.context.control.check_cancelled()
 }
 
 fn record_permanent_delete(
@@ -269,7 +192,10 @@ pub(super) fn execute_planned_moves(job: &mut Job) -> Result<()> {
     if actions.is_empty() {
         return Ok(());
     }
-    let mut protected_git_roots: HashSet<String> = task_git_roots(&job.db)?.into_iter().collect();
+    let mut protected_git_roots: HashSet<_> = task_git_roots(&job.db)?
+        .into_iter()
+        .map(|root| fsutil::fold_rel(&root))
+        .collect();
     // 包含尚未移动、未勾选或无法完成归类的根；只有成功移动后才从保护集中移除。
     let mut pending_git_moves: HashSet<String> = actions
         .iter()
@@ -283,7 +209,7 @@ pub(super) fn execute_planned_moves(job: &mut Job) -> Result<()> {
     while !actions.is_empty() {
         if let Some(index) = actions.iter().position(|action| !action.selected) {
             let action = actions.remove(index);
-            execute_sequential(job, &action, &mut HashSet::new())?;
+            record_unselected(job, &action)?;
             continue;
         }
         let available = actions.iter().enumerate().find(|(index, action)| {
@@ -599,50 +525,6 @@ fn execute_move_at(job: &mut Job, action: &Action, source: &Path) -> Result<bool
         0,
     )?;
     Ok(true)
-}
-
-fn execute_action(
-    job: &mut Job,
-    action: &Action,
-    identities: &mut HashSet<String>,
-) -> Result<bool> {
-    // P-08：处理期间假定文件不被其他程序改动，执行阶段不再做快照比对；
-    // S-03/C-12：删除前 `MUST NOT` 重读文件内容做逐字节复核，去重判定完全依据
-    // 分析期算出的整文件哈希，因此执行阶段不读取任何文件内容。
-    let source = fsutil::safe_join(&job.root, &action.source)?;
-    match action.kind {
-        ActionKind::Delete => {
-            let size = action.expected.as_ref().map_or(0, |snapshot| snapshot.size);
-            job.log("删除", &action.source, "", "准备", &action.reason, size)?;
-            let result = platform::remove(&source, action.mode, &job.context.control)?;
-            if result == DeleteResult::Permanent {
-                record_permanent_delete(job, action, identities)?;
-            }
-            job.log(
-                "删除",
-                &action.source,
-                "",
-                if result == DeleteResult::Permanent {
-                    "已永久删除"
-                } else {
-                    "保留"
-                },
-                &action.reason,
-                size,
-            )?;
-            Ok(result != DeleteResult::Kept)
-        }
-        ActionKind::Move => execute_move_at(job, action, &source),
-        ActionKind::EmptyDirectory => {
-            if !dir_recheck_empty(&source)? {
-                return Ok(false);
-            }
-            Ok(
-                job.delete_path(&source, None, action.mode, &action.reason, true)?
-                    != DeleteResult::Kept,
-            )
-        }
-    }
 }
 
 #[cfg(test)]

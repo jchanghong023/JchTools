@@ -53,6 +53,61 @@ fn doomed_duplicate_name_does_not_force_source_prefix() {
     assert_eq!(fs::read(f.root.join("文档/合同.pdf")).unwrap(), b"same");
 }
 
+#[test]
+fn cancelling_keeper_move_keeps_duplicate_and_reports_dependency() {
+    let fixture = Fixture::new();
+    fixture.write("文档/合同.pdf", b"same", 10);
+    fixture.write("下载/合同.pdf", b"same", 20);
+    let task = fixture.plan_default();
+    let db = Database::open_existing(&task.directory).unwrap();
+    let actions = db.actions_page(0, 100).unwrap();
+    let keeper_move = actions.iter().find(|action| action.kind == ActionKind::Move).unwrap();
+    let duplicate = actions.iter().find(|action| action.kind == ActionKind::Delete).unwrap();
+    db.set_selected(keeper_move.id, false).unwrap();
+
+    recompute_plan(&task.directory).unwrap();
+    let deletion = db.action(duplicate.id).unwrap();
+    assert!(!deletion.selected);
+    assert!(deletion.reason.contains("下载/合同.pdf"));
+    assert!(deletion.reason.contains("重新勾选"));
+    drop(db);
+
+    let result = Fixture::apply(&task);
+    assert_eq!(result.summary.deleted, 0);
+    assert_eq!(fs::read(fixture.root.join("文档/合同.pdf")).unwrap(), b"same");
+    assert_eq!(fs::read(fixture.root.join("下载/合同.pdf")).unwrap(), b"same");
+}
+
+#[test]
+fn mandatory_empty_directory_preview_tracks_selection_and_execution() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root.join("文档")).unwrap();
+    fixture.write_now("来源/子目录/a.pdf", b"report");
+    let task = fixture.plan_default();
+    let db = Database::open_existing(&task.directory).unwrap();
+    let actions = db.actions_page(0, 100).unwrap();
+    let movement = actions.iter().find(|action| action.kind == ActionKind::Move).unwrap();
+    assert_eq!(task.summary.planned_empty, 2);
+
+    db.set_selected(movement.id, false).unwrap();
+    recompute_plan(&task.directory).unwrap();
+    assert_eq!(db.summary().unwrap().planned_empty, 1);
+    assert!(db.actions_page(0, 100).unwrap().iter().any(|action| {
+        action.kind == ActionKind::EmptyDirectory && action.source == "文档" && action.selected
+    }));
+
+    db.set_selected(movement.id, true).unwrap();
+    recompute_plan(&task.directory).unwrap();
+    assert_eq!(db.summary().unwrap().planned_empty, 2);
+    Fixture::apply(&task);
+    let rows = db.actions_page(0, 100).unwrap();
+    for source in ["来源", "来源/子目录"] {
+        assert_eq!(rows.iter().find(|action| action.source == source).unwrap().state, "done");
+        assert!(!fixture.root.join(source).exists());
+    }
+    assert_eq!(fs::read(fixture.root.join("文档/a.pdf")).unwrap(), b"report");
+}
+
 // C-01/C-17：撤销占位副本的删除，也撤销依赖它腾名的移动。
 #[test]
 fn unselecting_duplicate_deletion_keeps_destination_occupied() {
@@ -194,6 +249,14 @@ fn cancelling_outgoing_move_cancels_blocked_incoming_move() {
         .find(|action| action.source == "来源/big.txt")
         .expect("存在迁入项");
     assert!(!incoming.selected, "原目标名称仍被保留，迁入项必须取消");
+    assert!(incoming.reason.contains("文档/big.txt"));
+    assert!(incoming.reason.contains("重新勾选"));
+    db.set_selected(outgoing, true).unwrap();
+    db.set_selected(incoming.id, true).unwrap();
+    recompute_plan(&task.directory).unwrap();
+    let restored = db.action(incoming.id).unwrap();
+    assert!(restored.selected);
+    assert!(!restored.reason.contains("重新勾选"));
 }
 
 // 覆盖 C-17（移动目标互为源时使用临时暂存完成交换，且不覆盖任一源文件）。

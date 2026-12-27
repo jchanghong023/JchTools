@@ -136,8 +136,11 @@ fn parse_status_rejects_conflicts_and_unknown_states() {
 
 #[test]
 fn inspect_parses_slashed_upstream_branch_structurally() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("sub");
+    std::fs::create_dir(&child).unwrap();
     let git = FakeGit::new(vec![
-        ok(&["rev-parse", "--show-toplevel"], "C:\\repo\n"),
+        ok(&["rev-parse", "--show-toplevel"], &format!("{}\n", dir.path().display())),
         ok(&["symbolic-ref", "--short", "HEAD"], "feature/demo\n"),
         ok(
             &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -152,8 +155,8 @@ fn inspect_parses_slashed_upstream_branch_structurally() {
             "refs/heads/feature/demo\n",
         ),
     ]);
-    let info = inspect_with(&git, Path::new("C:\\repo\\sub")).unwrap();
-    assert_eq!(info.root, PathBuf::from("C:\\repo"));
+    let info = inspect_with(&git, &child).unwrap();
+    assert_eq!(info.root, dir.path());
     assert_eq!(info.branch, "feature/demo");
     assert_eq!(info.upstream, "origin/feature/demo");
     assert_eq!(info.upstream_remote, "origin");
@@ -163,14 +166,15 @@ fn inspect_parses_slashed_upstream_branch_structurally() {
 
 #[test]
 fn inspect_without_refs_heads_prefix_keeps_merge_value() {
+    let dir = tempfile::tempdir().unwrap();
     let git = FakeGit::new(vec![
-        any_ok("C:\\repo\n"),
+        any_ok(&format!("{}\n", dir.path().display())),
         any_ok("main\n"),
         any_ok("main\n"),
         any_ok(".\n"),
         any_ok("main\n"),
     ]);
-    let info = inspect_with(&git, Path::new("C:\\repo")).unwrap();
+    let info = inspect_with(&git, dir.path()).unwrap();
     assert_eq!(info.upstream_remote, ".");
     assert_eq!(info.upstream_branch, "main");
     git.assert_exhausted();
@@ -178,7 +182,9 @@ fn inspect_without_refs_heads_prefix_keeps_merge_value() {
 
 #[test]
 fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
-    let root = Path::new("C:\\repo");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let top_level = format!("{}\n", root.display());
     let git = FakeGit::new(vec![fail(
         &["rev-parse", "--show-toplevel"],
         128,
@@ -191,14 +197,14 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
     );
 
     let git = FakeGit::new(vec![
-        any_ok("C:\\repo\n"),
+        any_ok(&top_level),
         fail(&["symbolic-ref", "--short", "HEAD"], 1, ""),
     ]);
     let error = inspect_with(&git, root).unwrap_err();
     assert!(format!("{error:#}").contains("detached HEAD"), "{error:#}");
 
     let git = FakeGit::new(vec![
-        any_ok("C:\\repo\n"),
+        any_ok(&top_level),
         any_ok("main\n"),
         any_fail(128, "", "no upstream"),
     ]);
@@ -209,7 +215,7 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
     );
 
     let git = FakeGit::new(vec![
-        any_ok("C:\\repo\n"),
+        any_ok(&top_level),
         any_ok("main\n"),
         any_ok("origin/main\n"),
         any_fail(1, "", ""),
@@ -221,7 +227,7 @@ fn inspect_rejects_invalid_detached_and_upstreamless_repos() {
     );
 
     let git = FakeGit::new(vec![
-        any_ok("C:\\repo\n"),
+        any_ok(&top_level),
         any_ok("main\n"),
         any_ok("origin/main\n"),
         any_ok("origin\n"),
@@ -257,6 +263,17 @@ fn inspect_reports_actual_repository_probe_failure() {
     let error = format!("{:#}", inspect_with(&git, root).unwrap_err());
     assert!(error.contains("启动被系统拒绝"), "{error}");
     assert!(error.contains("检查 Git 仓库目录"), "{error}");
+    assert!(error.contains("修复 Git for Windows") && error.contains("PATH"), "{error}");
+    git.assert_exhausted();
+}
+
+#[test]
+fn inspect_refuses_worktree_redirected_to_another_project() {
+    let selected = tempfile::tempdir().unwrap();
+    let redirected = tempfile::tempdir().unwrap();
+    let git = FakeGit::new(vec![any_ok(&format!("{}\n", redirected.path().display()))]);
+    let error = format!("{:#}", inspect_with(&git, selected.path()).unwrap_err());
+    assert!(error.contains("不属于所选目录") && error.contains("GIT_WORK_TREE"), "{error}");
     git.assert_exhausted();
 }
 

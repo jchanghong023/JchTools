@@ -46,6 +46,45 @@ fn listener_only_forwards_changes_to_valid_new_sequences_and_stops_before_tail()
 }
 
 #[test]
+fn copy_during_subscription_is_not_absorbed_into_the_initial_baseline() {
+    let (events, observed) = mpsc::channel();
+    let watch = Watch::start_with(
+        move |sequence| events.send(sequence).unwrap(),
+        |operation, stop, ready, on_change| {
+            native::using(
+                Desktop {
+                    copy_on_subscribe: Some(2),
+                    ticks: [Tick::Update(2), Tick::Stop].into(),
+                    ..Desktop::default()
+                },
+                || listen(operation, stop, ready, on_change),
+            );
+        },
+    )
+    .unwrap();
+    drop(watch);
+    assert_eq!(observed.try_iter().collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn submission_holds_clipboard_exclusively_until_the_callback_returns() {
+    let (result, desktop) = native::using(Desktop::default(), || {
+        hold_for_submission(|| {
+            assert!(native::clipboard_is_open());
+            Ok(17)
+        })
+    });
+    assert_eq!(result.unwrap(), 17);
+    assert_eq!((desktop.opens, desktop.closes), (1, 1));
+    let (result, desktop) = native::using(
+        Desktop { open_ok: false, ..Desktop::default() },
+        || hold_for_submission::<()>(|| panic!("must not submit without the clipboard lock")),
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(desktop.closes, 0);
+}
+
+#[test]
 fn watch_reports_window_subscription_and_listener_startup_failures() {
     for (desktop, error, teardown) in [
         (

@@ -2,7 +2,7 @@
 import { Design } from "../theme.slint";
 import { PlanRow, RuleRow } from "../model.slint";
 import { Divider, Tone, PanelStyle, Panel, TextRole, Label, Muted, Surface, CardContent, Pill, RuleBar, Tab, AppButton, Check, HintTip, LogCard, RuleRowItem, DirectoryPicker, FileTaskBar } from "../widgets.slint";
-import { ListView } from "std-widgets.slint";
+import { ListView, TextEdit } from "std-widgets.slint";
 
 component PlanDetailLine inherits Muted {
     in property <bool> hints-enabled;
@@ -18,9 +18,11 @@ component PlanDetailLine inherits Muted {
 export component OrganizerPage inherits VerticalLayout {
     private property <length> plan-check-width: 24px;
     private property <length> plan-state-width: 104px;
+    private property <string> plan-detail;
     // 与 Rust 的 rule_error_status 前缀一致：规则非法时主按钮必须不可开始。
     private property <bool> rules-invalid: root.status.starts-with("规则需修正");
     in property <bool> busy;
+    in property <bool> organizer-running;
     in property <int> confirm-kind;
     in property <bool> has-task;
     in property <string> metrics;
@@ -140,19 +142,19 @@ export component OrganizerPage inherits VerticalLayout {
                 padding-left: Design.space-lg; padding-right: Design.space-lg;
                 spacing: Design.space-xs; cross-axis-alignment: center;
                 Pill { text: "全部"; active: root.plan-filter == 0; width: 64px; enabled: root.confirm-kind == 0 && !root.busy;
-                    clicked => { root.plan-filter = 0; root.filter-plan(""); } }
+                    clicked => { root.plan-detail = ""; root.plan-filter = 0; root.filter-plan(""); } }
                 Pill { text: "删除 " + root.plan-delete-count; active: root.plan-filter == 1; width: 88px;
                     enabled: root.confirm-kind == 0 && !root.busy && root.plan-delete-count > 0;
-                    clicked => { root.plan-filter = 1; root.filter-plan("delete"); } }
+                    clicked => { root.plan-detail = ""; root.plan-filter = 1; root.filter-plan("delete"); } }
                 Pill { text: "移动 " + root.plan-move-count; active: root.plan-filter == 2; width: 88px;
                     enabled: root.confirm-kind == 0 && !root.busy && root.plan-move-count > 0;
-                    clicked => { root.plan-filter = 2; root.filter-plan("move"); } }
+                    clicked => { root.plan-detail = ""; root.plan-filter = 2; root.filter-plan("move"); } }
                 Pill { text: "Git 项目 " + root.plan-git-count; active: root.plan-filter == 3; width: 104px;
                     enabled: root.confirm-kind == 0 && !root.busy && root.plan-git-count > 0;
-                    clicked => { root.plan-filter = 3; root.filter-plan("git_project"); } }
+                    clicked => { root.plan-detail = ""; root.plan-filter = 3; root.filter-plan("git_project"); } }
                 Pill { text: "空目录 " + root.plan-empty-count; active: root.plan-filter == 4; width: 104px;
                     enabled: root.confirm-kind == 0 && !root.busy && root.plan-empty-count > 0;
-                    clicked => { root.plan-filter = 4; root.filter-plan("empty_directory"); } }
+                    clicked => { root.plan-detail = ""; root.plan-filter = 4; root.filter-plan("empty_directory"); } }
                 Rectangle { horizontal-stretch: 1; }
             }
             Divider { }
@@ -167,12 +169,12 @@ export component OrganizerPage inherits VerticalLayout {
                     text: "原路径、目标与原因"; horizontal-stretch: 1; min-width: 0px;
                     wrap: no-wrap; overflow: elide;
                 }
-                AppButton { text: "上一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-prev-enabled; clicked => { root.plan-page(-1); } }
+                AppButton { text: "上一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-prev-enabled; clicked => { root.plan-detail = ""; root.plan-page(-1); } }
                 Muted {
                     text: root.plan-page-label; wrap: no-wrap; overflow: elide;
                     vertical-alignment: center;
                 }
-                AppButton { text: "下一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-next-enabled; clicked => { root.plan-page(1); } }
+                AppButton { text: "下一页"; small: true; enabled: root.confirm-kind == 0 && !root.busy && root.plan-next-enabled; clicked => { root.plan-detail = ""; root.plan-page(1); } }
             }
             Divider { }
             if root.plans.length == 0: CardContent { vertical-stretch: 1; alignment: start;
@@ -211,19 +213,50 @@ export component OrganizerPage inherits VerticalLayout {
                             }
                             PlanDetailLine { text: "原因：" + item.reason; hints-enabled: root.confirm-kind == 0; }
                         }
+                        AppButton {
+                            text: "详情"; small: true; width: 56px; enabled: root.confirm-kind == 0;
+                            clicked => {
+                                root.plan-detail = "原路径：" + item.source
+                                    + (item.target == "" ? "" : "\n目标：" + item.target)
+                                    + "\n原因：" + item.reason;
+                            }
+                        }
                     }
                 }
             }
         }
     }
+    if root.panel == 1 && root.has-task && root.plan-detail != "": Surface {
+        CardContent {
+            spacing: Design.space-xs;
+            HorizontalLayout {
+                Label { text: "计划项详情"; emphasized: true; horizontal-stretch: 1; }
+                AppButton {
+                    text: "收起详情"; small: true; enabled: root.confirm-kind == 0;
+                    clicked => { root.plan-detail = ""; }
+                }
+            }
+            TextEdit {
+                text: root.plan-detail; read-only: true; wrap: char-wrap;
+                font-family: Design.mono-font;
+                height: 112px; vertical-stretch: 0;
+                enabled: root.confirm-kind == 0;
+            }
+        }
+    }
+
+    changed has-task => {
+        if !root.has-task { root.plan-detail = ""; }
+    }
+
     if root.panel == 2: LogCard { vertical-stretch: 1; body <=> root.log-text;
         expansion-enabled: root.confirm-kind == 0; toggle-expanded => { root.log-expanded = true; } }
 
     FileTaskBar {
-        status: root.status; busy: root.busy; progress: root.progress;
-        detail: root.busy && root.progress-note != "" ? root.progress-note + " · " + root.metrics : root.metrics;
-        if root.busy: AppButton { text: root.paused ? "继续" : "暂停"; enabled: root.confirm-kind == 0; clicked => { root.pause-task(); } }
-        if root.busy: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
+        status: root.status; busy: root.organizer-running; progress: root.progress;
+        detail: root.organizer-running && root.progress-note != "" ? root.progress-note + " · " + root.metrics : root.metrics;
+        if root.organizer-running: AppButton { text: root.paused ? "继续" : "暂停"; enabled: root.confirm-kind == 0; clicked => { root.pause-task(); } }
+        if root.organizer-running: AppButton { text: "取消任务"; enabled: root.confirm-kind == 0; clicked => { root.cancel-task(); } }
         if !root.busy && root.ready: AppButton { text: "确认并执行整理"; primary: true; icon: 10;
             enabled: root.confirm-kind == 0 && !root.rules-invalid; clicked => { root.request-apply(); } }
         if !root.busy && !root.ready: AppButton { text: "开始分析"; primary: true; icon: 10;

@@ -381,8 +381,9 @@ fn numbered_registration_and_previous_host_must_belong_to_the_selected_installat
     fs::write(active.join(install::PREVIOUS), "relative").unwrap();
     assert!(install::require_previous_exited(&fixture, &active).is_err());
     fs::write(active.join(install::PREVIOUS), fixture.running.to_str().unwrap()).unwrap();
+    fixture.process(DESKTOP, active.join(DESKTOP_EXE), true);
     fixture.process(86, fixture.running.join("xberg/xberg.exe"), true);
-    assert!(install::require_previous_exited(&fixture, &active).is_err());
+    assert!(install::require_previous_exited(&fixture, &active).unwrap_err().contains("第二个后台"));
     assert!(active.join(install::PREVIOUS).exists());
     fixture.open(86).unwrap().unwrap().exited.set(true);
     install::require_previous_exited(&fixture, &active).unwrap();
@@ -684,6 +685,10 @@ fn opening_after_reinstall_consumes_only_a_released_previous_runtime() {
     assert!(require_install_ready_with(&fixture).unwrap_err().contains("未完成"));
     assert!(marker.exists());
     fs::remove_file(rollback.join("unfinished")).unwrap();
+    let deployment = fixture.attempt_dir("JchTools-deployment-123");
+    fs::write(deployment.join("unfinished"), b"").unwrap();
+    assert!(require_install_ready_with(&fixture).unwrap_err().contains("未完成"));
+    fs::remove_file(deployment.join("unfinished")).unwrap();
     fixture.process(HOST, prior.join(BACKGROUND_EXE), true);
     assert!(require_install_ready_with(&fixture).unwrap_err().contains("第二个后台"));
     fixture.open(HOST).unwrap().unwrap().exited.set(true);
@@ -715,7 +720,7 @@ fn numbered_install_ignores_root_legacy_journal_and_reads_root_runtime_marker() 
     let numbered = fixture.running.join("秒启工具箱-update-77");
     fs::create_dir(&numbered).unwrap();
     fs::write(numbered.join("update-installed"), b"").unwrap();
-    *fixture.active.borrow_mut() = Some(numbered);
+    *fixture.active.borrow_mut() = Some(numbered.clone());
     let rollback = fixture.running.join(".jchtools-install-rollback");
     fs::create_dir_all(&rollback).unwrap();
     fs::write(rollback.join("unfinished"), b"previous").unwrap();
@@ -724,10 +729,48 @@ fn numbered_install_ignores_root_legacy_journal_and_reads_root_runtime_marker() 
     fs::write(&marker, prior.to_str().unwrap()).unwrap();
     fixture.process(HOST, prior.join(BACKGROUND_EXE), true);
     assert!(require_install_ready_with(&fixture).unwrap_err().contains("第二个后台"));
+    // 再次换位时，上一编号版的前序记录仍可能只在根目录。
+    let next = fixture.attempt_dir("秒启工具箱-update-78");
+    fs::write(next.join(install::PREVIOUS), numbered.to_str().unwrap()).unwrap();
+    assert!(install::require_previous_exited(&fixture, &next).unwrap_err().contains("第二个后台"));
     fixture.open(HOST).unwrap().unwrap().exited.set(true);
+    install::require_previous_exited(&fixture, &next).unwrap();
     require_install_ready_with(&fixture).unwrap();
     assert!(!marker.exists());
     assert!(rollback.join("unfinished").exists());
+}
+
+#[test]
+fn interrupted_numbered_deployment_blocks_only_its_target() {
+    let fixture = Fixture::new();
+    let pending = fixture.attempt_dir("JchTools-deployment-201").join("unfinished");
+    let incomplete = fixture.attempt_dir("JchTools-update-200");
+    let complete = fixture.attempt_dir("JchTools-update-202");
+    for dir in [&incomplete, &complete] {
+        fs::write(dir.join("update-installed"), b"").unwrap();
+    }
+    *fixture.active.borrow_mut() = Some(incomplete.clone());
+    fs::write(&pending, incomplete.file_name().unwrap().to_str().unwrap()).unwrap();
+    assert!(require_install_ready_with(&fixture).unwrap_err().contains("未完成"));
+    *fixture.active.borrow_mut() = Some(complete.clone());
+    assert!(require_install_ready_with(&fixture).is_ok());
+    fs::write(&pending, b"").unwrap();
+    assert!(require_install_ready_with(&fixture).unwrap_err().contains("未完成"));
+    fs::write(complete.join(".jchtools-deployment-isolated"), b"JchTools-deployment-201\n").unwrap();
+    assert!(require_install_ready_with(&fixture).is_ok());
+}
+
+#[test]
+fn confirmed_install_holds_the_launch_gate_after_cancelled_tray_exit() {
+    let fixture = Fixture::new();
+    let tray = fixture.gate(&fixture.running, false).unwrap();
+    let path = fixture.attempt_dir("maintenance-21-033");
+    *fixture.on_wait.borrow_mut() = Some(Box::new(move || drop(tray)));
+    fixture.foreground_busy.set(true);
+    fixture.release_when_ready(&path, true);
+    fixture.install(&path, None).unwrap();
+    assert_eq!(accepted(&path), Ok(Some(INSTALLER)));
+    assert_eq!(fixture.gate.get(), 0);
 }
 
 #[test]
@@ -759,7 +802,7 @@ fn switched_background_cannot_start_until_the_inherited_previous_runtime_release
     let marker = install::PREVIOUS;
     fs::write(intermediate.join(marker), previous.to_str().unwrap()).unwrap();
     fs::write(next.join(marker), format!("{}\r\n", intermediate.display())).unwrap();
-    fixture.process(HOST, previous.join("snap-ocr-worker.exe"), true);
+    fixture.process(HOST, previous.join(DESKTOP_EXE), true);
     fixture.process(HOST + 1, previous.join(BACKGROUND_EXE), false);
     assert!(install::require_previous_exited(&fixture, &next).unwrap_err().contains("未启动第二个"));
     assert!(next.join(marker).exists());
@@ -773,6 +816,23 @@ fn switched_background_cannot_start_until_the_inherited_previous_runtime_release
     fs::write(next.join(marker), removed.to_str().unwrap()).unwrap();
     install::require_previous_exited(&fixture, &next).unwrap();
     assert!(!next.join(marker).exists());
+}
+
+#[test]
+fn reinstall_suppresses_launch_while_a_preceding_foreground_still_exists() {
+    let fixture = Fixture::new();
+    let previous = fixture.attempt_dir("previous-install-root");
+    fs::write(fixture.running.join(install::PREVIOUS), previous.to_str().unwrap()).unwrap();
+    fixture.process(HOST, previous.join(DESKTOP_EXE), true);
+    fixture.allow_termination.set(true);
+    let path = fixture.attempt_dir("maintenance-21-034");
+    fixture.release_when_ready(&path, true);
+    fixture.install(&path, None).unwrap();
+    assert!(!fixture.terminated.borrow().contains(&HOST));
+    fixture.open(HOST).unwrap().unwrap().exited.set(true);
+    let path = fixture.attempt_dir("maintenance-21-035");
+    fixture.release_when_ready(&path, false);
+    fixture.install(&path, None).unwrap();
 }
 
 #[test]

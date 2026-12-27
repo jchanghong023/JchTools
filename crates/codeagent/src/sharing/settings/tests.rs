@@ -15,7 +15,7 @@ fn initialization_drops_old_controls_and_monitor_but_preserves_preferences_and_n
     let id = node_id(&c).unwrap();
     put(&c, "config", r#"{"models":["old"],"model":"old","capacity":9,"daily_limit":8,"sharing":true,"certificate":"obsolete","private_key":"obsolete"}"#).unwrap();
     put(&c, "registration", "obsolete").unwrap();
-    publish(&c, &Monitor { node_status: "old".into(), ..Monitor::default() }).unwrap();
+    publish(&c, Monitor { node_status: "old".into(), ..Monitor::default() }).unwrap();
     c.execute("INSERT INTO controls(instance,action,expires) VALUES(?1,?2,unixepoch()+10)", params![old, r#""RecheckAddress""#]).unwrap();
     c.execute_batch("CREATE TABLE node_keys (obsolete TEXT)").unwrap();
 
@@ -32,7 +32,7 @@ fn initialization_drops_old_controls_and_monitor_but_preserves_preferences_and_n
     assert!(!raw.contains("obsolete"));
     assert!(get::<String>(&c, "registration").unwrap().is_none());
     assert!(!c.table_exists(None, "node_keys").unwrap());
-    assert_eq!(monitor_with(status, || open(&root.path().join("fresh")), || 0).err().as_deref(), Some("正在读取共享状态"));
+    assert_eq!(monitor_with(false, status, || open(&root.path().join("fresh")), || 0).err().as_deref(), Some("正在读取共享状态"));
 }
 
 #[test]
@@ -43,12 +43,12 @@ fn monitor_rejects_stale_or_wrong_instance_snapshots() {
     put(&c, "instance", "42:first").unwrap();
     let snapshot = Monitor { node_status: "正在连接中心".into(), today: 23, ..Monitor::default() };
     put(&c, "monitor", serde_json::to_string(&(100, &snapshot)).unwrap()).unwrap();
-    let read = |pid, now| monitor_with(|| running(pid), open, || now);
+    let read = |pid, now| monitor_with(false, || running(pid), open, || now);
     let snapshot = read(Some(42), 105).unwrap();
     assert_eq!((snapshot.node_status.as_str(), snapshot.today), ("正在连接中心", 23));
     assert_eq!(read(Some(42), 106).err().as_deref(), Some("共享后台状态已过期"));
     assert_eq!(read(Some(43), 104).err().as_deref(), Some("共享后台尚未就绪"));
-    assert_eq!(monitor_with(|| Ok(Status::default()), open, || 0).err().as_deref(), Some("共享后台未运行"));
+    assert_eq!(monitor_with(false, || Ok(Status::default()), open, || 0).err().as_deref(), Some("共享后台未运行"));
 }
 
 #[test]

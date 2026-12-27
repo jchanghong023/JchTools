@@ -8,16 +8,17 @@ use std::{
 
 use jchtools_file_core::control::Control;
 
-use super::command::{log_command_output, output_text, summarize, GitRunner, ProcessGit};
+use super::command::{output_text, summarize, GitRunner, ProcessGit};
 
 #[cfg(test)]
 mod tests;
-use super::merge::complete_merge_commit;
+use super::merge::{complete_merge_commit, refresh_pending_head};
 use super::preflight::{
-    check_change_structure, check_commit_identity, deletion_fully_staged, partial_stage_divergence,
-    push_target_preflight, verify_single_path_commit,
+    check_change_structure, check_commit_identity, deletion_fully_staged,
+    partial_stage_divergence, push_target_preflight, verify_commit_message, verify_single_path_commit,
 };
 use super::push::push_with_retry;
+use super::recovery::{head_id, merge_generation, staged_diff, staging_matches, Pending};
 use super::shared::{Ctx, GitShared, StepOutcome};
 use super::status::{
     inspect_with, middle_state_with, status_changes_with, FileChange, MiddleState, RepoInfo,
@@ -43,7 +44,7 @@ fn process_change(
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "Git 文件变更已提交并推送"
         ),
-        StepOutcome::Cancelled => tracing::info!(
+        StepOutcome::Cancelled | StepOutcome::PushUnconfirmed => tracing::info!(
             event = "git_file_cancelled",
             state = "cancelled",
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
@@ -108,22 +109,21 @@ fn process_change_inner(
         }
     }
     let mut added = false;
-    let mut attempt = 0u64;
+    let mut add_attempt = 0u64;
+    let mut commit_attempt = 0u64;
     loop {
-        let _attempt =
-            tracing::info_span!("git_file_attempt", attempt = attempt.saturating_add(1)).entered();
         if ctx.control.is_cancelled() {
             return StepOutcome::Cancelled;
         }
         if !added {
-            match add_stage(git, root, change, ctx, &mut attempt) {
+            match add_stage(git, root, change, ctx, &mut add_attempt) {
                 StageStep::Added | StageStep::Committed => added = true,
                 StageStep::Retry => continue,
                 StageStep::Cancelled => return StepOutcome::Cancelled,
                 StageStep::Fatal(text) => return StepOutcome::Fatal(text),
             }
         }
-        match commit_stage(git, root, &message, &commit_paths, ctx, &mut attempt) {
+        match commit_stage(git, root, &message, &commit_paths, ctx, &mut commit_attempt) {
             StageStep::Committed | StageStep::Added => {}
             StageStep::Retry => continue,
             StageStep::Cancelled => return StepOutcome::Cancelled,
@@ -148,7 +148,24 @@ fn process_change_inner(
                 ));
             }
         }
-        let outcome = push_with_retry(git, root, remote, upstream_branch, ctx, &mut attempt);
+        if ctx.control.is_cancelled() {
+            return StepOutcome::Cancelled;
+        }
+        let head = match verify_commit_message(git, root, &message) {
+            Ok(head) => head,
+            Err(error) => return StepOutcome::Fatal(format!("{error:#}（当前文件：{display}，阶段：commit 验证）")),
+        };
+        if ctx.control.is_cancelled() {
+            return StepOutcome::Cancelled;
+        }
+        let pending = Pending {
+            head, remote: remote.to_owned(), branch: upstream_branch.to_owned(),
+            path: display.clone(), conflict: None,
+        };
+        if let Err(error) = pending.save(git, root) {
+            return StepOutcome::Fatal(format!("{error:#}；提交已在本地完成，未推送"));
+        }
+        let outcome = push_with_retry(git, root, remote, upstream_branch, ctx, &mut 0);
         if matches!(outcome, StepOutcome::Done) {
             (ctx.log)(&format!("push 成功：{display}"));
         }
@@ -204,20 +221,15 @@ fn add_stage(
         let text = format!("{error:#}（当前文件：{display}，阶段：add 前预检）");
         return StageStep::Fatal(text);
     }
-    ctx.shared.set_stage("add");
+    ctx.shared.start_attempt("add", *attempt);
     let args = add_args(&stage_paths);
     (ctx.log)(&format!("git add -- {}", stage_paths.join(" ")));
     if ctx.control.is_cancelled() {
         return StageStep::Cancelled;
     }
-    match git.run(root, &args) {
-        Ok(out) if out.success => {
-            // F14/G-14：成功也采集真实输出（add 通常无输出，空输出不记条目）
-            log_command_output(ctx.log, "git add", &out);
-            StageStep::Added
-        }
+    match git.run_reported(root, &args, None, "git add", ctx.log) {
+        Ok(out) if out.success => StageStep::Added,
         Ok(out) => {
-            log_command_output(ctx.log, "git add", &out);
             if ctx.control.is_cancelled() {
                 return StageStep::Cancelled;
             }
@@ -267,7 +279,7 @@ fn commit_stage(
     if ctx.control.is_cancelled() {
         return StageStep::Cancelled;
     }
-    ctx.shared.set_stage("commit");
+    ctx.shared.start_attempt("commit", *attempt);
     let args = commit_args(message, commit_paths);
     (ctx.log)(&format!(
         "git commit --only -m \"{message}\" -- {}",
@@ -276,13 +288,9 @@ fn commit_stage(
     if ctx.control.is_cancelled() {
         return StageStep::Cancelled;
     }
-    match git.run(root, &args) {
-        Ok(out) if out.success => {
-            // F14/G-14：成功也采集真实输出（分支、提交号与文件统计）
-            log_command_output(ctx.log, "git commit", &out);
-        }
+    match git.run_reported(root, &args, None, "git commit", ctx.log) {
+        Ok(out) if out.success => {}
         Ok(out) => {
-            log_command_output(ctx.log, "git commit", &out);
             if ctx.control.is_cancelled() {
                 return StageStep::Cancelled;
             }
@@ -345,6 +353,9 @@ fn ahead_behind(git: &dyn GitRunner, root: &Path) -> Result<(u64, u64)> {
             &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
         )
         .with_context(|| "执行 git rev-list 失败".to_string())?;
+    if let Some(note) = out.truncation_note() {
+        bail!("无法核对本地领先提交：{note}");
+    }
     if !out.success {
         bail!(
             "git rev-list 失败：{}",
@@ -362,88 +373,32 @@ fn ahead_behind(git: &dyn GitRunner, root: &Path) -> Result<(u64, u64)> {
     let ahead: u64 = ahead
         .parse()
         .with_context(|| format!("无法解析本地领先数 {ahead:?}"))?;
+    if parts.next().is_some() {
+        bail!("无法解析 git rev-list --count 输出：{text:?}");
+    }
     Ok((behind, ahead))
 }
 
-/// F12/G-12/G-16：工作区没有未提交变更时的收尾。只比较本地记录的 upstream 与 HEAD，
-/// 不额外 fetch；零差集不证明实际远端一致。本地领先则进入只推送流程（G-09 阶段
-/// 记忆——只重试 push、不重复 commit）；推送失败或分叉冲突时如实报告未推送状态。
-fn finish_without_changes(git: &dyn GitRunner, info: &RepoInfo, ctx: &Ctx<'_>) -> String {
-    let shared = ctx.shared;
-    let started = std::time::Instant::now();
-    let (behind, ahead) = match ahead_behind(git, &info.root) {
-        Ok(pair) => pair,
-        Err(error) => {
-            tracing::error!(
-                component = "git",
-                event = "git_sync_status_failed",
-                stage = "ahead_behind",
-                error_type = "query_or_parse_failed",
-                elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-                "Git 本地与 upstream 同步状态核实失败"
-            );
-            let text = format!("没有需要提交的变更，但无法核实与远端的同步状态：{error:#}");
-            shared.set_failed();
-            return text;
-        }
+/// 先续办本工具已核验、但尚未确认推送的一项；不能确认归属时不得越过它提交下一项。
+fn recover_pending(git: &dyn GitRunner, info: &RepoInfo, ctx: &Ctx<'_>, ahead: u64) -> Result<Pending> {
+    let head = head_id(git, &info.root, ctx.control)?;
+    let pending = Pending::load(git, &info.root)?;
+    let Some(pending) = pending.filter(|pending| {
+        pending.head == head
+            && pending.matches_target(&info.upstream_remote, &info.upstream_branch)
+            && pending.conflict.is_none()
+    }) else {
+        tracing::error!(event = "git_recovery_unverified", ahead, "不能核实本地领先提交属于已核验的逐文件任务");
+        bail!("本地领先 upstream {ahead} 个提交，未能确认它们已通过本工具的提交核验；不会自动推送或开始下一项，请先在 Git 中核对并处理这些提交");
     };
-    tracing::debug!(
-        component = "git",
-        event = "git_sync_status_completed",
-        stage = "ahead_behind",
-        behind,
-        ahead,
-        elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-        "Git 本地与 upstream 提交差异已统计"
-    );
-    if ahead == 0 {
-        shared.set_state("完成");
-        shared.set_stage("完成");
-        if behind == 0 {
-            return "没有需要提交的变更：HEAD 与本地已知 upstream 记录一致，未核实实际远端状态"
-                .into();
-        }
-        return format!(
-            "没有需要提交的变更：本地没有领先远端的提交（远端领先 {behind} 个提交，本工具不自动拉取）"
-        );
-    }
-    (ctx.log)(&format!(
-        "工作区没有未提交变更，但本地领先 upstream {ahead} 个提交（可能在 push 前停止）；按 G-09 阶段记忆只重试 push，不重复 commit"
-    ));
-    let mut attempt = 0u64;
-    match push_with_retry(
-        git,
-        &info.root,
-        &info.upstream_remote,
-        &info.upstream_branch,
-        ctx,
-        &mut attempt,
-    ) {
-        StepOutcome::Done => {
-            shared.set_state("完成");
-            shared.set_stage("完成");
-            let text = format!("没有需要提交的变更：已补推本地领先的 {ahead} 个提交");
-            text
-        }
-        StepOutcome::Cancelled => {
-            shared.set_state("已停止");
-            format!("任务已停止：本地有 {ahead} 个提交未推送（可再次启动任务补推）")
-        }
-        StepOutcome::Conflict(files) => {
-            shared.set_state("冲突");
-            shared.set_stage("冲突");
-            let text = format!(
-                "补推时自动合并出现冲突（{} 个文件：{}）；本地有 {ahead} 个提交未推送。已停止并保留冲突现场，请在仓库中解决后重新开始任务（G-11）",
-                files.len(),
-                files.join("、")
-            );
-            text
-        }
-        StepOutcome::Fatal(reason) => {
-            shared.set_failed();
-            let text = format!("本地有 {ahead} 个提交未推送：{reason}");
-            text
-        }
+    Ok(pending)
+}
+
+fn finish_without_changes(behind: u64) -> String {
+    if behind == 0 {
+        "没有需要提交的变更：HEAD 与本地已知 upstream 记录一致，未核实实际远端状态".into()
+    } else {
+        format!("没有需要提交的变更：本地没有领先远端的提交（远端领先 {behind} 个提交，本工具不自动拉取）")
     }
 }
 
@@ -528,6 +483,9 @@ fn run_task(
     status: &dyn Fn(&str),
     unit: Duration,
 ) -> String {
+    shared.total.store(0, Ordering::Relaxed);
+    shared.done.store(0, Ordering::Relaxed);
+    shared.set_current("");
     shared.set_state("检查仓库");
     shared.set_stage("扫描");
     status("正在验证仓库（分支、upstream 与仓库状态）");
@@ -600,9 +558,24 @@ fn run_task(
         Ok(MiddleState::Clean) => {}
         Ok(MiddleState::Merge { unresolved }) => {
             if unresolved.is_empty() {
+                let pending = match confirm_merge_ownership(git, &info, control) {
+                    Ok(pending) => pending,
+                    Err(_) if control.is_cancelled() => {
+                        shared.set_state("已停止");
+                        return "任务已停止：保留未完成的合并".into();
+                    }
+                    Err(error) => {
+                        shared.set_failed();
+                        tracing::error!(event = "git_merge_resume_refused", "无法安全续办合并，已保留现场");
+                        return format!("{error:#}");
+                    }
+                };
+                shared.set_current(&pending.path);
+                shared.total.store(1, Ordering::Relaxed);
                 if let Some(text) = resume_resolved_merge(git, repo, &info, &ctx) {
                     return text;
                 }
+                shared.done.store(1, Ordering::Relaxed);
             } else {
                 shared.set_state("冲突");
                 shared.set_stage("冲突");
@@ -653,7 +626,12 @@ fn run_task(
     // 扫描（G-12）
     shared.set_stage("扫描");
     status("正在扫描未提交变更（以 git 状态为准）");
-    let changes = match status_changes_with(git, &info.root) {
+    let scan = status_changes_with(git, &info.root);
+    if control.is_cancelled() {
+        shared.set_state("已停止");
+        return "任务已停止：尚未开始处理文件".into();
+    }
+    let changes = match scan {
         Ok(changes) => changes,
         Err(error) => {
             tracing::error!(
@@ -667,19 +645,74 @@ fn run_task(
             return format!("扫描失败：{text}");
         }
     };
-    let total = changes.len() as u64;
+    let sync = ahead_behind(git, repo);
+    if control.is_cancelled() {
+        shared.set_state("已停止");
+        return "任务已停止：未开始处理新的文件".into();
+    }
+    let (behind, ahead) = match sync {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::error!(event = "git_sync_status_failed", stage = "ahead_behind", "无法核实本地与上游的提交差异");
+            shared.set_failed();
+            return format!("无法核实与远端的同步状态：{error:#}");
+        }
+    };
+    let mut done = shared.done.load(Ordering::Relaxed);
+    let mut total = changes.len() as u64 + done;
+    if ahead != 0 {
+        let pending = match recover_pending(git, &info, &ctx, ahead) {
+            Ok(pending) => pending,
+            Err(_) if control.is_cancelled() => {
+                shared.set_state("已停止");
+                return "任务已停止：未开始处理新的文件".into();
+            }
+            Err(error) => {
+                shared.set_failed();
+                return format!("{error:#}");
+            }
+        };
+        total += 1;
+        shared.total.store(total, Ordering::Relaxed);
+        shared.set_current(&pending.path);
+        status(&format!("正在补推已核验的文件：{}", pending.path));
+        match push_with_retry(git, repo, &info.upstream_remote, &info.upstream_branch, &ctx, &mut 0) {
+            StepOutcome::Done => {
+                done += 1;
+                shared.done.store(done, Ordering::Relaxed);
+                log(&format!("已补推已核验的文件：{}", pending.path));
+            }
+            StepOutcome::Cancelled => {
+                shared.set_state("已停止");
+                return "任务已停止：补推尚未成功，本地提交保留".into();
+            }
+            StepOutcome::PushUnconfirmed => {
+                shared.set_state("已停止");
+                return "任务已停止：未收到补推结果，请核对远端，本地提交保留".into();
+            }
+            StepOutcome::Conflict(files) => {
+                shared.set_state("冲突");
+                shared.set_stage("冲突");
+                return format!("补推时自动合并出现冲突（{}）；已保留现场，请解决后重新开始（G-11）", files.join("、"));
+            }
+            StepOutcome::Fatal(reason) => {
+                shared.set_failed();
+                return format!("补推停止：{reason}");
+            }
+        }
+    }
     tracing::debug!(
         event = "git_scan_completed",
-        change_count = total,
+        change_count = changes.len(),
         "Git 未提交变更扫描完成"
     );
     shared.total.store(total, Ordering::Relaxed);
-    shared.done.store(0, Ordering::Relaxed);
     log(&format!("待处理变更：{total} 个逻辑文件变更"));
-    if changes.is_empty() {
-        return finish_without_changes(git, &info, &ctx);
+    if total == 0 {
+        shared.set_state("完成");
+        shared.set_stage("完成");
+        return finish_without_changes(behind);
     }
-    let mut done = 0u64;
     for change in &changes {
         if control.is_cancelled() {
             break;
@@ -707,6 +740,10 @@ fn run_task(
                 ));
             }
             StepOutcome::Cancelled => break,
+            StepOutcome::PushUnconfirmed => {
+                shared.set_state("已停止");
+                return format!("任务已停止：已完成 {done} / {total}；当前推送结果未确认，请核对远端，本地提交保留");
+            }
             StepOutcome::Conflict(files) => {
                 shared.set_state("冲突");
                 shared.set_stage("冲突");
@@ -738,6 +775,29 @@ fn run_task(
     format!("全部完成：{done} / {total} 个文件已逐个 commit 并 push 成功")
 }
 
+fn confirm_merge_ownership(git: &dyn GitRunner, info: &RepoInfo, control: &Control) -> Result<Pending> {
+    control.check_cancelled()?;
+    let root = &info.root;
+    const UNOWNED: &str = "无法确认此合并由本工具启动；已保留现场，未提交或推送，请在 Git 中手动处理";
+    let pending = Pending::load(git, root)?.context(UNOWNED)?;
+    let conflict = pending.conflict.as_ref().context(UNOWNED)?;
+    if !pending.matches_target(&info.upstream_remote, &info.upstream_branch)
+        || conflict.generation != merge_generation(git, root).context(UNOWNED)?
+    {
+        bail!("{UNOWNED}");
+    }
+    let parents = git.run_ok(root, &["rev-parse", "HEAD", "MERGE_HEAD"])?;
+    control.check_cancelled()?;
+    if !parents.split_whitespace().eq([pending.head.as_str(), conflict.incoming.as_str()]) {
+        bail!("{UNOWNED}");
+    }
+    let current = staged_diff(git, root, control)?;
+    if !staging_matches(&conflict.staged, &current, &conflict.paths)? {
+        bail!("合并暂存区含有额外改动或已变更非冲突文件（G-06）；已保留现场，未提交或推送，请先核对暂存内容");
+    }
+    Ok(pending)
+}
+
 /// 已解决合并的续接（G-11 续段）：完成合并提交并补推；合并提交必须推送成功
 /// 才算完成当前任务。返回 `None` 表示继续扫描剩余变更，`Some(终止文案)` 由
 /// [`run_task`] 原样返回；取消/失败时的 set_state/set_stage 写入留在本函数内。
@@ -758,7 +818,7 @@ fn resume_resolved_merge(
     let mut attempt = 0u64;
     match complete_merge_commit(git, repo, ctx, &mut attempt) {
         StepOutcome::Done => {}
-        StepOutcome::Cancelled => {
+        StepOutcome::Cancelled | StepOutcome::PushUnconfirmed => {
             ctx.shared.set_state("已停止");
             return Some("任务已停止：已保留合并现场与本地提交，下次按 Git 实际状态继续".into());
         }
@@ -777,20 +837,36 @@ fn resume_resolved_merge(
             return Some(reason);
         }
     }
+    if ctx.control.is_cancelled() {
+        ctx.shared.set_state("已停止");
+        return Some("任务已停止：合并提交已在本地完成，尚未启动推送".into());
+    }
+    if let Err(error) = refresh_pending_head(git, repo, ctx.control) {
+        if ctx.control.is_cancelled() {
+            ctx.shared.set_state("已停止");
+            return Some("任务已停止：合并提交已在本地完成，尚未启动推送".into());
+        }
+        ctx.shared.set_failed();
+        return Some(format!("无法保存已合并的待推送状态：{error:#}"));
+    }
     match push_with_retry(
         git,
         repo,
         &info.upstream_remote,
         &info.upstream_branch,
         ctx,
-        &mut attempt,
+        &mut 0,
     ) {
         StepOutcome::Done => {
             (ctx.log)("合并提交已 push 成功；继续扫描剩余变更");
         }
         StepOutcome::Cancelled => {
             ctx.shared.set_state("已停止");
-            return Some("任务已停止：合并提交已在本地完成，尚未推送".into());
+            return Some("任务已停止：合并提交已在本地完成，推送尚未成功".into());
+        }
+        StepOutcome::PushUnconfirmed => {
+            ctx.shared.set_state("已停止");
+            return Some("任务已停止：合并提交已在本地完成，未收到推送结果，请核对远端".into());
         }
         StepOutcome::Conflict(files) => {
             ctx.shared.set_state("冲突");

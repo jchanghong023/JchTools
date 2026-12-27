@@ -100,15 +100,18 @@ fn dead_tray_handle_queue_none_is_terminal() {
     assert!(!handle.is_available());
     assert!(handle.trigger(tracing::Span::none()).is_err());
     assert!(matches!(
-        handle.replace("Ctrl+Alt+O".into()),
+        handle.save_hotkey("Ctrl+Alt+O".into(), false, || Ok(())),
         super::HotkeyReceipt::Done(Err(message)) if message.contains("托盘服务已退出")
     ));
     assert!(matches!(
-        handle.replace_copy("Ctrl+Alt+C".into()),
+        handle.save_hotkey("Ctrl+Alt+C".into(), true, || Ok(())),
         super::HotkeyReceipt::Done(Err(message)) if message.contains("图片复制热键更新")
     ));
     handle.notice("提示");
-    handle.replace_detached("Ctrl+Alt+O".into());
+    assert!(matches!(
+        handle.exchange_hotkey("Ctrl+Alt+O".into(), false, || Ok(()), |_| unreachable!()),
+        HotkeyReceipt::Done(Err(_))
+    ));
     assert!(handle.stop_with(Duration::ZERO).is_ok());
     assert!(!handle.copy_available("Ctrl+Alt+C"));
 }
@@ -327,7 +330,9 @@ fn win32_reports_hotkey_conflict_and_recovers_after_explorer_restart() {
     let (answer, receipt) = mpsc::sync_channel(1);
     NATIVE_TRAY.with(|platform| {
         platform.reject_register.set(Some(ID_STANDBY));
-        replace_hotkey(&WIN32_TRAY, hwnd, "Ctrl+Alt+N", &answer, false);
+        replace_hotkey(&WIN32_TRAY, hwnd, "Ctrl+Alt+N", &answer, false, || {
+            panic!("注册失败不得写设置")
+        });
         assert!(receipt
             .try_recv()
             .unwrap()
@@ -656,7 +661,8 @@ fn queued_hotkey_replacement_is_fifo_receives_late_result_and_rolls_back() {
     let platform = InMemoryTray::default();
     let (handle, commands) = platform.setup();
     let replace = |name: &str, copy| {
-        let HotkeyReceipt::Late(receipt) = handle.replace_with(name.into(), copy, Duration::ZERO)
+        let HotkeyReceipt::Late(receipt) =
+            handle.exchange_hotkey(name.into(), copy, || Ok(()), |reply| reply.recv_timeout(Duration::ZERO))
         else {
             panic!("未分发的热键请求不能有终态");
         };
@@ -678,16 +684,25 @@ fn queued_hotkey_replacement_is_fifo_receives_late_result_and_rolls_back() {
     assert!(handle.copy_available(COPY));
     platform.reject_register.set(None);
 
-    platform.reject_unregister.set(Some(ID_COPY_ACTIVE));
-    assert!(replace("Ctrl+Alt+N", true)
-        .unwrap_err()
-        .contains("无法注销"));
+    // 模拟其他程序一旦看到旧键释放就占用其组合。
+    platform.reject_register.set(Some(ID_COPY_ACTIVE));
+    let HotkeyReceipt::Late(receipt) = handle.exchange_hotkey(
+        "Ctrl+Alt+N".into(),
+        true,
+        || Err("设置文件不可写".into()),
+        |reply| reply.recv_timeout(Duration::ZERO),
+    ) else {
+        panic!("未分发的保存请求不能有终态");
+    };
+    platform.dispatch(WM_APP_CONTROL, 0, 0);
+    assert_eq!(receipt.try_recv().unwrap(), Err("设置文件不可写".into()));
     assert!(handle.copy_available(COPY));
+    assert_eq!(platform.keys.borrow().get(&ID_COPY_ACTIVE), parse_hotkey(COPY).ok().as_ref());
     assert!(
         !platform.keys.borrow().contains_key(&ID_COPY_STANDBY),
-        "失败后释放新热键"
+        "失败后只释放候选热键"
     );
-    platform.reject_unregister.set(None);
+    platform.reject_register.set(None);
 
     assert_eq!(replace("Ctrl+Alt+N", true), Ok(()));
     assert!(handle.copy_available("Ctrl+Alt+N"));
@@ -700,15 +715,39 @@ fn queued_hotkey_replacement_is_fifo_receives_late_result_and_rolls_back() {
         Ok(Command::CopyCaptureRequested)
     ));
 
-    handle.replace_detached("Ctrl+Alt+P".into());
-    handle.replace_detached("Ctrl+Alt+Q".into());
+    let pending = ["Ctrl+Alt+P", "Ctrl+Alt+Q"].map(|hotkey| {
+        let HotkeyReceipt::Late(receipt) =
+            handle.exchange_hotkey(hotkey.into(), false, || Ok(()), |reply| reply.recv_timeout(Duration::ZERO))
+        else {
+            panic!("未分发的热键请求不能有终态");
+        };
+        receipt
+    });
     platform.dispatch(WM_APP_CONTROL, 0, 0);
+    for receipt in pending {
+        assert_eq!(receipt.try_recv().unwrap(), Ok(()));
+    }
     assert_eq!(
         platform.keys.borrow()[&ID_ACTIVE],
         parse_hotkey("Ctrl+Alt+Q").unwrap()
     );
     platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
     assert!(matches!(commands.try_recv(), Ok(Command::CaptureRequested)));
+}
+
+#[test]
+fn hotkey_received_during_model_wait_is_discarded_even_if_the_task_ends_before_dispatch() {
+    let platform = InMemoryTray::default();
+    let (tray, commands) = platform.setup();
+    tray.publish_busy_hint(Some("等待模型就绪"));
+    platform.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
+    platform.dispatch(WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
+    tray.publish_busy_hint(None);
+    assert!(commands.try_recv().is_err());
+    assert!(platform.notices.borrow().iter().any(|notice| notice.1 == "等待模型就绪"));
+    platform.dispatch(WM_HOTKEY, ID_COPY_ACTIVE as usize, 0);
+    assert!(matches!(commands.try_recv(), Ok(Command::CopyCaptureRequested)));
+    platform.destroy(null_mut());
 }
 
 #[test]
@@ -723,7 +762,7 @@ fn confirmed_hotkey_recovery_and_stop_finish_synchronously() {
         Ok(Command::HotkeyUnavailable(_))
     ));
     platform.reject_register.set(None);
-    let replacement = handle.exchange_hotkey("Ctrl+Alt+F12".into(), false, |reply| {
+    let replacement = handle.exchange_hotkey("Ctrl+Alt+F12".into(), false, || Ok(()), |reply| {
         platform.dispatch(WM_APP_CONTROL, 0, 0);
         reply.recv_timeout(Duration::ZERO)
     });
@@ -753,7 +792,7 @@ fn failed_post_rolls_back_only_the_new_control_and_preserves_pending_work() {
     failing.post_control = |_| false;
     assert!(failing.trigger(tracing::Span::none()).is_err());
     assert!(matches!(
-        failing.replace("Ctrl+Alt+P".into()),
+        failing.save_hotkey("Ctrl+Alt+P".into(), false, || panic!("投递失败不能写设置")),
         HotkeyReceipt::Done(Err(_))
     ));
     platform.dispatch(WM_APP_CONTROL, 0, 0);
@@ -829,15 +868,18 @@ fn initialization_keeps_primary_hotkey_independent_and_respects_icon_deadline() 
         missing_icon: Cell::new(true),
         ..InMemoryTray::default()
     };
-    let (config, _) = config(OCR, COPY, true);
-    let error = missing
+    let (config, requests) = config(OCR, COPY, true);
+    let handle = missing
         .initialize(
             config,
             || Duration::from_millis(4800),
             |_| panic!("初始化预算不足，不应继续等待"),
         )
-        .err();
-    assert_eq!(error.as_deref(), Some("通知区图标创建失败；截图服务未启动"));
+        .unwrap();
+    assert!(handle.copy_available(COPY));
+    assert!(!missing.visible.get());
+    missing.dispatch(WM_HOTKEY, ID_ACTIVE as usize, 0);
+    assert!(matches!(requests.try_recv(), Ok(Command::CaptureRequested)));
     missing.destroy(null_mut());
 }
 
@@ -856,7 +898,7 @@ fn failed_primary_registration_still_allows_copy_to_start() {
     let (mut service, _, _) = crate::service::service_fixture(root.path());
     service.tray = handle;
     let status = |service: &crate::service::Service| {
-        service.status_with_autostart(&Ok(crate::service::AutostartValue::Absent))
+        service.status_with_autostart(&Ok(crate::service::autostart::AutostartValue::Absent))
     };
     assert!(
         matches!(commands.try_recv(), Ok(Command::HotkeyUnavailable(reason)) if reason.contains("后台服务仍在运行"))
@@ -875,7 +917,9 @@ fn failed_primary_registration_still_allows_copy_to_start() {
     platform.reject_register.set(None);
     let replacement = "Ctrl+Alt+Q";
     let HotkeyReceipt::Late(receipt) =
-        service.tray.replace_with(replacement.into(), false, Duration::ZERO)
+        service.tray.exchange_hotkey(replacement.into(), false, || Ok(()), |reply| {
+            reply.recv_timeout(Duration::ZERO)
+        })
     else {
         panic!("未分发的热键请求不能有终态");
     };

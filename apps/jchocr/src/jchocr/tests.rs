@@ -79,6 +79,13 @@ pub(super) fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+impl super::ErrorOutput for Vec<u8> {
+    fn write_line(&mut self, line: String) -> io::Result<()> {
+        self.extend_from_slice(line.as_bytes());
+        Ok(())
+    }
+}
+
 struct FailingWriter;
 
 impl Write for FailingWriter {
@@ -178,6 +185,88 @@ fn cancellation_during_partial_output_stops_before_remaining_json() {
     let error: serde_json::Value = serde_json::from_slice(&stderr).expect("JSON error");
     assert_eq!(error["ok"], false);
     assert_eq!(error["error_kind"], "runtime");
+}
+
+#[test]
+fn cancelled_command_preserves_exit_code_when_error_channel_stops_reading() {
+    struct BlockedStderr {
+        unblock: Option<std::sync::mpsc::Receiver<()>>,
+        finished: std::sync::mpsc::Sender<()>,
+    }
+    impl super::ErrorOutput for BlockedStderr {
+        fn write_line(&mut self, line: String) -> io::Result<()> {
+            let unblock = self.unblock.take().expect("only one error response");
+            let finished = self.finished.clone();
+            super::write_stderr_with(line, std::time::Duration::ZERO, move |line| {
+                let value: serde_json::Value = serde_json::from_str(&line).expect("JSON error");
+                assert_eq!(value["error_kind"], "runtime");
+                let _ = unblock.recv();
+                let _ = finished.send(());
+                Ok(())
+            })
+        }
+    }
+
+    let (release, unblock) = std::sync::mpsc::channel();
+    let (finished, observed) = std::sync::mpsc::channel();
+    let mut stderr = BlockedStderr {
+        unblock: Some(unblock),
+        finished,
+    };
+    let mut stdout = Vec::new();
+    let (code, logs) = capture_logs(|| {
+        run_inner(
+            &args(&["--stdin", "--json"]),
+            &|_, cancelled| {
+                cancelled.store(true, Ordering::Release);
+                Ok("late result".into())
+            },
+            || Ok(no_signal()),
+            &|| jchtools_foundation::logging::FlushOnDrop,
+            &mut stdout,
+            &mut stderr,
+        )
+    });
+    drop(release);
+    observed
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("simulated writer released");
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    let failure = logs
+        .lines()
+        .find(|line| line.contains("ocr_cli_stderr_failed"))
+        .expect("unavailable error channel diagnostic");
+    assert!(failure.contains("TimedOut") && failure.contains("exit_code=1"));
+}
+
+#[cfg(windows)]
+#[test]
+fn absent_stdout_is_runtime_failure_even_for_empty_text() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+    for handle in [std::ptr::null_mut(), INVALID_HANDLE_VALUE] {
+        for text in ["recognized", ""] {
+            let mut stdout = super::CheckedStdout {
+                output: Vec::new(),
+                check: || super::check_output_handle(handle),
+            };
+            let mut stderr = Vec::new();
+            let code = run_inner(
+                &args(&["--stdin"]),
+                &ok_recognize(text),
+                || Ok(no_signal()),
+                &|| jchtools_foundation::logging::FlushOnDrop,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_eq!(code, 1);
+            assert!(stdout.output.is_empty());
+            assert!(String::from_utf8(stderr)
+                .expect("error")
+                .contains("无法写入标准输出"));
+        }
+    }
 }
 
 #[test]

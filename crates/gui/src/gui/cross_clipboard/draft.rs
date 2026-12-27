@@ -28,17 +28,8 @@ fn row(item: &Item) -> ClipPart {
 }
 
 impl Input {
-    pub(super) fn prepare(
-        self,
-        paste: impl FnOnce() -> Result<Self, String>,
-    ) -> Result<Vec<Item>, String> {
-        let input = if matches!(self, Self::Paste) {
-            paste()?
-        } else {
-            self
-        };
-        match input {
-            Self::Paste => unreachable!(),
+    pub(super) fn prepare(self) -> Result<Vec<Item>, String> {
+        match self {
             Self::Text(s) => Ok(vec![Item::Text(s)]),
             Self::Image(image) => Ok(vec![Item::Image(clipboard_png(&image)?)]),
             Self::Files(paths) => {
@@ -96,18 +87,14 @@ impl Draft {
         preparing: bool,
         sending: bool,
     ) -> (usize, bool) {
-        let editing = self
-            .parts
-            .get(v.get_editing() as usize)
-            .map_or(0, |s| s.len());
+        let editing = self.parts.get(v.get_editing() as usize);
         let draft = v.get_draft();
-        let saved = self.bytes - editing;
-        let bytes = saved + draft.len();
+        let bytes = self.bytes - editing.map_or(0, |item| item.len()) + draft.len();
         let can_send = configured
             && !preparing
             && !sending
             && bytes <= LIMIT
-            && (saved != 0 || !draft.trim().is_empty());
+            && (self.parts.len() > usize::from(editing.is_some()) || !draft.is_empty());
         (bytes, can_send)
     }
 

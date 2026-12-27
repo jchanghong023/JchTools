@@ -321,7 +321,7 @@ pub fn serve() -> Result<()> {
     serve_at(
         &root,
         &output_path(),
-        |stopping| app_exit::listen_module(move |phase| Ok(exit_request(phase, &stopping))),
+        |stopping| app_exit::listen_named_module("系统压力记录", move |phase| Ok(exit_request(phase, &stopping))),
         |root, path, stopping| {
             let mut collector = collector::Collector::new(&collector::WINDOWS);
             record_with(root, path, stopping, &WallClock, || collector.sample())
@@ -461,7 +461,7 @@ pub fn stop() -> Result<Snapshot> {
         &root,
         &WallClock,
         |pid| app_exit::ControlEndpoint::Background.owns_pid(pid),
-        open_service_process,
+        |pid| app_exit::ControlEndpoint::Foreground.owns_pid(pid).then(|| open_service_process(pid)).flatten(),
         |process, remaining| {
             // SAFETY: OwnedHandle 保持有效直到等待完成；采样锁已经释放。
             unsafe { WaitForSingleObject(process.as_raw_handle().cast(), remaining) }
@@ -492,11 +492,15 @@ fn stop_at(
     if !active(root)? {
         return snapshot(root);
     }
-    let process = read_if_present(&root.join(READY))?
+    let pid = read_if_present(&root.join(READY))?
         .and_then(|text| text.parse::<u32>().ok())
         .filter(|pid| *pid != 0)
-        .filter(|pid| !hosted_pid(*pid))
-        .and_then(open);
+        .ok_or("无法确认系统压力后台身份，未发送停止请求")?;
+    let process = if hosted_pid(pid) {
+        None
+    } else {
+        Some(open(pid).ok_or("系统压力后台不属于当前安装或登录会话，未发送停止请求")?)
+    };
     tracing::info!(event="system_pressure_stop_started", path=%root.join(STOP).display(), "发送后台停止请求");
     std::fs::write(root.join(STOP), b"stop").map_err(|error| {
         tracing::error!(event = "system_pressure_stop_failed", stage = "write_stop_request", request_sent = false, error_type = ?error.kind(), error_code = error.raw_os_error(), "无法发送系统压力停止请求");

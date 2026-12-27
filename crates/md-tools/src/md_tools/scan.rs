@@ -1,13 +1,14 @@
 //! 合并输入扫描与 M-03 排序：链接边界检查、输出排除与自然排序全序决胜。
 use anyhow::{bail, Context as _, Result};
 use std::{
-    io::ErrorKind,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::SystemTime,
 };
 use walkdir::WalkDir;
 
-use jchtools_file_core::control::Control;
+use jchtools_file_core::control::{Control, TaskCancelled};
 
 /// 合并扫描出的一个输入文件（M-02/M-03）。
 #[derive(Debug, Clone)]
@@ -20,10 +21,7 @@ pub struct MergeEntry {
     pub file_name: String,
 }
 
-/// Windows 口径的同一文件判定：大小写与分隔符（`/` 与 `\`）不敏感、`..`/`.` 词法消解、
-/// 相对路径补当前目录后的路径文本比较。仅用于输出文件排除这一用途；排序仍用原始路径，
-/// 不受本归一化影响（M-07：`sub\..\merged.md` 与 `merged.md` 指向同一文件，必须同口径排除）。
-/// 大小写折叠复用 Windows 序数比较键，不使用会展开字符的 Unicode 小写转换，以免漏掉不同输入。
+/// Windows 路径候选比较；不把文本折叠结果视为目录项相等。
 pub(super) fn same_file_path(a: &Path, b: &Path) -> bool {
     fn normalized_absolute_text(path: &Path) -> String {
         use std::path::Component;
@@ -138,17 +136,55 @@ fn ensure_root_is_real_directory(root: &Path, control: &Control) -> Result<()> {
     Ok(())
 }
 
-/// M-07/M-08 数据安全：输出文件已存在且与任一输入是同一实体（硬链接、`..` 别名、
-/// 大小写/分隔符变体等文本比较漏掉的同文件）时，写入会截断另一名字下的原始输入——
-/// 必须在进入覆盖确认与任何写入之前拒绝整个任务，要求更换输出名或输出目录。
-/// 输出不存在或无法取文件标识（如目标被目录占用）时无从比较，按常规流程继续。
+/// 只排除已存在的普通输出目录项。链接目标不是输出目录项，不能从输入中删掉。
+fn resolved_output_entry(path: &Path) -> Result<Option<PathBuf>> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() || jchtools_file_core::fsutil::is_link(&meta) {
+        return Ok(None);
+    }
+    path.canonicalize()
+        .map(Some)
+        .with_context(|| format!("无法确定输出文件路径：{}", path.display()))
+}
+
+pub(super) fn is_output_entry(
+    path: &Path,
+    output: &Path,
+    resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> Result<bool> {
+    // 真实目录项规范化后保留其拼写；仅比较折叠文本会误删大小写敏感目录中的独立文件。
+    if path.file_name() != output.file_name()
+        && !path.file_name().zip(output.file_name()).is_some_and(|(name, out)| {
+            name.eq_ignore_ascii_case(out) && same_file_path(path, output)
+        })
+    {
+        return Ok(false);
+    }
+    Ok(resolve(path).with_context(|| format!("无法确定输入文件路径：{}", path.display()))? == output)
+}
+
+/// M-07：硬链接或指向输入的输出链接必须在覆盖确认和写入前拒绝。
+/// 可覆盖的悬空链接及同名目录没有可对比的文件标识，沿用正常冲突流程。
 pub(super) fn reject_output_aliasing_input(
     output: &Path,
     entries: &[MergeEntry],
     control: &Control,
 ) -> Result<()> {
     control.checkpoint()?;
-    let Ok(output_snapshot) = jchtools_file_core::fsutil::snapshot(output) else {
+    let Ok(meta) = std::fs::symlink_metadata(output) else {
+        return Ok(());
+    };
+    let identity = if jchtools_file_core::fsutil::is_link(&meta) {
+        output
+            .canonicalize()
+            .ok()
+            .and_then(|target| jchtools_file_core::fsutil::snapshot(&target).ok())
+    } else {
+        jchtools_file_core::fsutil::snapshot_with(output, &meta).ok()
+    };
+    let Some(output_snapshot) = identity else {
         return Ok(());
     };
     for entry in entries {
@@ -161,7 +197,7 @@ pub(super) fn reject_output_aliasing_input(
                 error_code = "output_input_alias", file = %jchtools_foundation::logging::safe_error(&entry.rel), "MD输出与原始输入是同一实体，拒绝写入");
             bail!(
                 "输出文件与输入是同一个文件（{} ↔ {}，硬链接或同一实体的不同写法）：\
-                 合并会破坏原始输入；请更换输出文件名或输出目录",
+                         为保护原始输入，请更换输出文件名或输出目录",
                 output.display(),
                 entry.path.display()
             );
@@ -215,6 +251,7 @@ pub fn scan_markdown(
         control.checkpoint()?;
         // M-02/S-04：根自身与全部祖先都不经过链接边界，否则拒绝整个任务
         ensure_root_is_real_directory(root, control)?;
+        let output = exclude.map(resolved_output_entry).transpose()?.flatten();
         let mut rows: Vec<(SystemTime, MergeEntry)> = Vec::new();
         let max_depth = if recursive { usize::MAX } else { 1 };
         let mut walker = WalkDir::new(root)
@@ -245,11 +282,10 @@ pub fn scan_markdown(
             if !is_markdown(path) {
                 continue;
             }
-            // Windows 路径不区分大小写、两种分隔符等价：输入框与输出框对同一目录的
-            // 大小写拼写不同时，按字节比较会漏排除，把本次输出误当输入合并（M-07，
-            // 回归见 tests/md_tools.rs merge_excludes_output_regardless_of_path_casing）。
-            if exclude.is_some_and(|out| same_file_path(path, out)) {
-                continue;
+            if let Some(output) = &output {
+                if is_output_entry(path, output, Path::canonicalize)? {
+                    continue;
+                }
             }
             let rel = path
                 .strip_prefix(root)
@@ -267,6 +303,7 @@ pub fn scan_markdown(
                     file_name,
                 },
             ));
+            control.scanned.fetch_add(1, Ordering::Relaxed);
         }
         control.checkpoint()?;
         sort_rows(&mut rows);
@@ -286,7 +323,7 @@ pub fn scan_markdown(
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "MD扫描完成"
         ),
-        Err(_) if control.is_cancelled() => tracing::info!(
+        Err(error) if error.is::<TaskCancelled>() => tracing::info!(
             event = "md_scan_cancelled",
             elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
             "MD扫描已取消"

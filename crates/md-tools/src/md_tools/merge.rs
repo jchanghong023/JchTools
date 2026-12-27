@@ -6,10 +6,10 @@ use std::{
     path::Path,
 };
 
-use jchtools_file_core::control::Control;
+use jchtools_file_core::control::{Control, TaskCancelled};
 
 use super::heading::HeadingShift;
-use super::output::{create_md_temp_output, output_entry_exists};
+use super::output::{create_md_temp_output, discard_md_temp, output_entry_exists};
 use super::progress::{log_md_item_result, MdProgress};
 use super::scan::{reject_output_aliasing_input, MergeEntry};
 
@@ -55,7 +55,7 @@ pub fn merge_markdown_with_events(
             files = stats.files,
             "MD 合并任务完成"
         ),
-        Err(_) if control.is_cancelled() => {
+        Err(error) if error.is::<TaskCancelled>() => {
             tracing::info!(
                 event = "md_merge_cancelled",
                 elapsed_ms,
@@ -127,38 +127,13 @@ fn merge_task(
                 }
                 Err(error) => {
                     tracing::error!(event = "md_output_commit_failed", source = %temp_path.display(), target = %output.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), "合并结果发布失败");
-                    if let Err(cleanup) = std::fs::remove_file(&temp_path) {
-                        tracing::warn!(
-                            event = "md_cleanup_failed",
-                            stage = "merge_commit_rollback", path = %temp_path.display(),
-                            error_type = "io",
-                            error_code = cleanup.raw_os_error(),
-                            "MD合并失败临时文件清理失败"
-                        );
-                    }
-                    Err(error).with_context(|| {
-                        format!(
-                            "输出文件落盘失败（{} → {}）：目标可能被占用或权限不足，已清理临时文件",
-                            temp_path.display(),
-                            output.display()
-                        )
-                    })
+                    let error = anyhow::Error::new(error)
+                        .context(format!("输出文件落盘失败：{}", output.display()));
+                    Err(discard_md_temp(&temp_path, error))
                 }
             }
         }
-        Err(error) => {
-            // 取消/失败：删除本次任务拥有的临时文件，不触碰任何已有输出
-            if let Err(cleanup) = std::fs::remove_file(&temp_path) {
-                tracing::warn!(
-                    event = "md_cleanup_failed",
-                    stage = "merge_rollback", path = %temp_path.display(),
-                    error_type = "io",
-                    error_code = cleanup.raw_os_error(),
-                    "MD合并未完成临时文件清理失败"
-                );
-            }
-            Err(error)
-        }
+        Err(error) => Err(discard_md_temp(&temp_path, error)),
     }
 }
 
@@ -177,6 +152,21 @@ fn read_merge_line(
         }
         control.checkpoint()?;
     }
+}
+
+/// 文件名在渲染后的标题中必须仍为字面文本，不能变成 Markdown 行内结构。
+fn write_file_title(name: &str, out: &mut impl Write) -> std::io::Result<()> {
+    out.write_all(b"# ")?;
+    let mut start = 0;
+    for (index, byte) in name.bytes().enumerate() {
+        if matches!(byte, b'\\' | b'[' | b']' | b'*' | b'_' | b'`' | b'~' | b'&' | b'<' | b'>') {
+            out.write_all(&name.as_bytes()[start..index])?;
+            out.write_all(b"\\")?;
+            start = index;
+        }
+    }
+    out.write_all(&name.as_bytes()[start..])?;
+    out.write_all(b"\n\n")
 }
 
 /// 逐文件逐行把 `entries` 写入已打开的 `target`（M-04~M-06 转换规则与文件边界逻辑）。
@@ -203,9 +193,7 @@ fn write_merge_entries(
                 out.write_all(b"\n")
                     .with_context(|| "写合并输出失败（文件分隔）".to_string())?;
             }
-            let header = format!("# {}\n\n", entry.file_name);
-            out.write_all(header.as_bytes())
-                .with_context(|| "写合并输出失败（文件标题）".to_string())?;
+            write_file_title(&entry.file_name, &mut out).context("写合并输出失败（文件标题）")?;
             item_stage = "input_open";
             let source = File::open(&entry.path)
                 .with_context(|| format!("打开输入文件失败：{}", entry.path.display()))?;
@@ -241,6 +229,10 @@ fn write_merge_entries(
                         }
                     }
                 }
+                item_stage = "input_encoding";
+                std::str::from_utf8(&line).with_context(|| {
+                    format!("输入文件不是有效的 UTF-8 Markdown，请另存为 UTF-8：{}", entry.path.display())
+                })?;
                 item_stage = "output_write";
                 shifter.feed(&line, &mut out)?;
             }
@@ -251,12 +243,15 @@ fn write_merge_entries(
                 out.write_all(b"\n")
                     .with_context(|| "写合并输出失败（末行换行）".to_string())?;
             }
+            if index + 1 < entries.len() {
+                shifter.separate_next_file(&mut out)?;
+            }
             prev_empty = !shifter.wrote_any;
             item_stage = "callback";
             on_event(MdProgress::FileCompleted(index + 1, entries.len()))?;
             Ok(())
         })();
-        log_md_item_result("merge", item_stage, item_started, &item_result, control);
+        log_md_item_result("merge", item_stage, item_started, &item_result);
         item_result?;
     }
     out.flush().context("写输出文件失败（磁盘可能已满）")?;

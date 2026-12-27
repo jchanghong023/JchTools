@@ -11,14 +11,16 @@ use jchtools_assets::app_update;
 use jchtools_foundation::logging;
 use slint::{winit_030::winit::window::WindowAttributes, ComponentHandle};
 
+use super::update::{Check, InstallPermit};
+
 use crate::result_window::{
     apply_update_prompt_theme, hide_update_prompt, show_update_prompt, update_prompt_visible,
     UpdatePromptWindow,
 };
 
 /// 在现有事件循环与系统主题下显示更新提示；同版本成功显示一次后不再重复。
-pub(super) fn show(version: String) {
-    show_with(Arc::new(NativeRuntime), version);
+pub(super) fn show(check: &Arc<Check>, version: String) {
+    show_with(Arc::new(NativeRuntime(Arc::clone(check))), version);
 }
 
 type PromptReady = Box<dyn FnOnce(Result<bool, String>) + Send>;
@@ -39,7 +41,8 @@ pub(super) fn window_attributes(attrs: WindowAttributes) -> WindowAttributes {
 trait PromptRuntime: Send + Sync {
     fn prompt_shown(&self, version: &str) -> Result<bool, String>;
     fn mark_prompt_shown(&self, version: &str) -> Result<(), String>;
-    fn install_detached(&self, version: &str) -> Result<(), String>;
+    fn begin_install(&self) -> Result<Option<InstallPermit>, String>;
+    fn install_detached(&self, version: &str, permit: Option<InstallPermit>) -> Result<(), String>;
     fn create(&self) -> Result<UpdatePromptWindow, String>;
     fn theme(&self, window: &UpdatePromptWindow);
     fn present(&self, window: &UpdatePromptWindow, ready: PromptReady) -> Result<(), String>;
@@ -49,7 +52,7 @@ trait PromptRuntime: Send + Sync {
     fn spawn(&self, name: &str, job: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String>;
 }
 
-struct NativeRuntime;
+struct NativeRuntime(Arc<Check>);
 
 impl PromptRuntime for NativeRuntime {
     fn prompt_shown(&self, version: &str) -> Result<bool, String> {
@@ -60,8 +63,12 @@ impl PromptRuntime for NativeRuntime {
         app_update::mark_prompt_shown(version)
     }
 
-    fn install_detached(&self, version: &str) -> Result<(), String> {
-        app_update::install_detached(version)
+    fn begin_install(&self) -> Result<Option<InstallPermit>, String> {
+        self.0.begin_install().map(Some)
+    }
+
+    fn install_detached(&self, version: &str, permit: Option<InstallPermit>) -> Result<(), String> {
+        app_update::install_detached(version, || drop(permit))
     }
 
     fn create(&self) -> Result<UpdatePromptWindow, String> {
@@ -123,7 +130,7 @@ thread_local! {
 
 #[derive(Clone, Copy)]
 enum InstallClick {
-    Start,
+    Current,
     Duplicate,
     Stale,
 }
@@ -373,7 +380,7 @@ fn close_clicked(runtime: &dyn PromptRuntime, generation: u64, version: &str) {
             .slot
             .as_ref()
             .is_some_and(|slot| {
-                slot.generation == generation && slot.version.as_str() == version
+                slot.generation == generation && slot.version.as_str() == version && !slot.installing
             })
         {
             ui.slot.take()
@@ -415,10 +422,7 @@ fn install_clicked(runtime: &Arc<dyn PromptRuntime>, generation: u64, version: &
         if slot.installing {
             return InstallClick::Duplicate;
         }
-        slot.installing = true;
-        slot.window.set_installing(true);
-        slot.window.set_error_message("".into());
-        InstallClick::Start
+        InstallClick::Current
     });
     match outcome {
         InstallClick::Stale => {
@@ -441,8 +445,23 @@ fn install_clicked(runtime: &Arc<dyn PromptRuntime>, generation: u64, version: &
             );
             return;
         }
-        InstallClick::Start => {}
+        InstallClick::Current => {}
     }
+    let permit = match runtime.begin_install() {
+        Ok(permit) => permit,
+        Err(reason) => {
+            tracing::info!(event = "update_prompt_action_rejected", action = "install",
+                stage = "intake", version, %reason);
+            return;
+        }
+    };
+    UI.with(|ui| {
+        if let Some(slot) = ui.borrow_mut().slot.as_mut() {
+            slot.installing = true;
+            slot.window.set_installing(true);
+            slot.window.set_error_message("".into());
+        }
+    });
     let operation_id = logging::new_operation_id();
     tracing::info!(
         component = "update_prompt",
@@ -457,7 +476,7 @@ fn install_clicked(runtime: &Arc<dyn PromptRuntime>, generation: u64, version: &
     let spawn = runtime.spawn(
         "jchtools-update-prompt-install",
         Box::new(move || {
-            let result = job_runtime.install_detached(&job_version);
+            let result = job_runtime.install_detached(&job_version, permit);
             let post_runtime = Arc::clone(&job_runtime);
             let finish_runtime = Arc::clone(&job_runtime);
             let finish_version = job_version.clone();
@@ -657,7 +676,11 @@ mod tests {
             Ok(())
         }
 
-        fn install_detached(&self, version: &str) -> Result<(), String> {
+        fn begin_install(&self) -> Result<Option<InstallPermit>, String> {
+            Ok(None)
+        }
+
+        fn install_detached(&self, version: &str, _: Option<InstallPermit>) -> Result<(), String> {
             self.state.installs.lock().unwrap().push(version.to_owned());
             self.state
                 .install_results
@@ -980,8 +1003,10 @@ mod tests {
         let (_, events) = test_events::capture(|| {
             window.invoke_install_requested();
             window.invoke_install_requested();
+            window.invoke_close_requested();
         });
         assert!(window.get_installing());
+        assert!(current_window().is_some(), "等待启动时关闭不应被当作稍后再说");
         assert!(runtime.state.installs.lock().unwrap().is_empty());
         assert_eq!(runtime.state.spawned.lock().unwrap().len(), 1);
         assert!(events.iter().any(|event| {

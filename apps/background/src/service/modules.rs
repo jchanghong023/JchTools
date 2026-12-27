@@ -1,14 +1,14 @@
 //! 通用后台：接收原启动入口发来的模块激活请求。模块保留各自的业务互斥和停止规则。
-use jchtools_cross_clipboard::{ReceiveStatus, Receiver, Settings};
+use jchtools_cross_clipboard::{ReceiveStatus, Receiver};
 use jchtools_file_server::Controller as FileServer;
 use jchtools_foundation::app_exit::{self, ControlEndpoint};
 use jchtools_foundation::app_exit::maintenance::{self, RecoveryModule, RecoveryPlan};
-use jchtools_foundation::background_runtime::{self, HostMode, Status, StatusBoard};
+use jchtools_foundation::background_runtime::{self, HostMode, RuntimeMigration, Status, StatusBoard};
 use jchtools_foundation::tool_catalog::{self, Activation, CapabilityKey as Key};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -32,12 +32,14 @@ pub(super) fn listen(mode: Arc<AtomicU8>, maintenance: Maintenance) -> Result<()
             scheduled: |_| jchtools_scheduled_tasks::serve(),
             pressure: |_| jchtools_system_pressure::serve(),
             codeagent: |_| jchtools_codeagent::codeagent::serve(),
-            meeting: |_, task| jchtools_meeting_booking::service(Some(task)),
+            meeting: |_, task| jchtools_meeting_booking::activate(task),
+            recover_meeting: |_| jchtools_meeting_booking::recover(),
             center: |_| jchtools_codeagent::sharing::start_center_if_local(),
         });
         let host = NativeModules(RefCell::new(FileServer::new()));
         if board.mode().resident() {
             host.start_file_server();
+            modules.recover_meeting();
         }
         move |request: String| {
             ModuleControl { mode: &mode, maintenance: &maintenance, board, host: &host }
@@ -53,16 +55,17 @@ struct Workers<C> {
     pressure: fn(&C) -> Result<(), String>,
     codeagent: fn(&C) -> Result<(), String>,
     meeting: fn(&C, &str) -> Result<(), String>,
+    recover_meeting: fn(&C) -> Result<(), String>,
     center: fn(&C),
 }
 
 impl<C> Workers<C> {
-    fn run(&self, role: Role, argument: &str) -> Result<(), String> {
+    fn run(&self, role: Role) -> Result<(), String> {
         match role {
             Role::Scheduled => (self.scheduled)(&self.context),
             Role::Pressure => (self.pressure)(&self.context),
             Role::Codeagent => (self.codeagent)(&self.context),
-            Role::Meeting => (self.meeting)(&self.context, argument),
+            Role::Meeting => (self.recover_meeting)(&self.context),
             Role::Center => {
                 (self.center)(&self.context);
                 Ok(())
@@ -77,6 +80,9 @@ struct Modules<C> {
     welink: Option<jchtools_welink_forwarding::Controller>,
     red_clipboard: Option<jchtools_red_zone_clipboard::Controller>,
     foreground_activated: bool,
+    meeting_recovered: bool,
+    migration: Option<Arc<Mutex<RuntimeMigration>>>,
+    center: Option<std::thread::JoinHandle<()>>,
     scheduled: Option<std::thread::JoinHandle<()>>,
     codeagent: Option<std::thread::JoinHandle<()>>,
 }
@@ -89,8 +95,24 @@ impl<C> Modules<C> {
             welink: None,
             red_clipboard: None,
             foreground_activated: false,
+            meeting_recovered: false,
+            migration: None,
+            center: None,
             scheduled: None,
             codeagent: None,
+        }
+    }
+}
+
+impl<C: Clone + Send + 'static> Modules<C> {
+    fn recover_meeting(&mut self) {
+        if self.meeting_recovered {
+            return;
+        }
+        let workers = self.workers.clone();
+        match launch_module(Role::Meeting, move || workers.run(Role::Meeting)) {
+            Ok(_) => self.meeting_recovered = true,
+            Err(error) => tracing::warn!(event = "meeting_recovery_not_started", reason = %jchtools_foundation::logging::safe_error(&error)),
         }
     }
 }
@@ -101,7 +123,8 @@ trait ModuleHost {
     fn apply_file_server(&self, id: &str) -> Result<(), String>;
     fn verify_stop(&self, path: &Path) -> Result<(), String>;
     fn take_recovery(&self, path: &Path) -> Result<RecoveryPlan, String>;
-    fn state_root(&self) -> Result<PathBuf, String>;
+    fn start_clipboard(&self) -> Result<Option<Receiver>, String>;
+    fn migrate_runtime(&self, state: &Arc<Mutex<RuntimeMigration>>) -> Result<(), String>;
     fn now(&self) -> Instant;
     fn wait(&self, duration: Duration);
 }
@@ -123,8 +146,42 @@ impl ModuleHost for NativeModules {
         maintenance::take_recovery(path)
     }
 
-    fn state_root(&self) -> Result<PathBuf, String> {
-        jchtools_foundation::app_paths::state_dir()
+    fn start_clipboard(&self) -> Result<Option<Receiver>, String> {
+        Receiver::start(jchtools_foundation::app_paths::state_dir()?).map(Some)
+    }
+
+    fn migrate_runtime(&self, state: &Arc<Mutex<RuntimeMigration>>) -> Result<(), String> {
+        let state = state.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let lifetime = app_exit::listen_named_module("共享运行目录迁移", {
+            let cancel = cancel.clone();
+            move |phase| match phase {
+                app_exit::Phase::Prepare => Ok(vec!["正在迁移共享运行目录".into()]),
+                app_exit::Phase::Cancel => Ok(Vec::new()),
+                app_exit::Phase::Stop => {
+                    cancel.store(true, Ordering::Release);
+                    // 线程持有 lifetime 直到迁移结束，退出协调器据此等待收尾。
+                    Ok(Vec::new())
+                }
+            }
+        })?;
+        std::thread::Builder::new().name("runtime-migration".into()).spawn(move || {
+            let result = jchtools_foundation::xberg_settings::initialize().and_then(|()| {
+                jchtools_assets::runtime_assets::migrate_bundled_runtime(&cancel, |message| {
+                    if let Ok(mut status) = state.lock() {
+                        status.progress = Some(message);
+                    }
+                }).map(drop)
+            });
+            if let Err(error) = &result {
+                tracing::warn!(event = "runtime_migration_failed", reason = %jchtools_foundation::logging::safe_error(error));
+            }
+            if let Ok(mut status) = state.lock() {
+                status.finished = true;
+                status.error = result.err();
+            }
+            drop(lifetime);
+        }).map(drop).map_err(|error| error.to_string())
     }
 
     fn now(&self) -> Instant { Instant::now() }
@@ -147,7 +204,20 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
         modules: &mut Modules<impl Clone + Send + 'static>,
     ) -> Result<String, String> {
         match route(self.mode, request, shutting_down)? {
-            Route::Status(previous) => self.board.reply(previous),
+            Route::Status(previous) => {
+                if let Some(controller) = modules.welink.as_mut() {
+                    controller.refresh_overview();
+                }
+                self.board.reply(previous)
+            }
+            Route::MigrationStatus => {
+                if let Some(status) = &modules.migration {
+                    serde_json::to_string(&*status.lock().map_err(|_| "共享运行目录迁移状态不可读")?)
+                } else {
+                    serde_json::to_string(&RuntimeMigration::default())
+                }.map_err(|error| error.to_string())
+            }
+            Route::Retiring => Ok(background_runtime::RETIRING_REPLY.into()),
             Route::FileServerStatus => Ok(file_server_reply(self.host.file_server_status())),
             Route::FileServerApply(id) => self.host.apply_file_server(id)
                 .map(|()| String::new())
@@ -160,11 +230,14 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
             Route::Promoted => {
                 self.publish_resident_mode();
                 self.host.start_file_server();
+                modules.recover_meeting();
                 Ok(String::new())
             }
             Route::Activate => {
                 self.publish_resident_mode();
                 self.host.start_file_server();
+                modules.recover_meeting();
+                self.attach_runtime(modules);
                 self.activate_modules(modules);
                 Ok(String::new())
             }
@@ -200,7 +273,11 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
     }
 
     fn clipboard(&self, clipboard: &mut Option<Receiver>, action: &str) -> Result<String, String> {
-        clipboard_command(clipboard, action, self.board, || self.host.state_root())
+        if action.is_empty() {
+            // 先保存接收器再等待配置回执。超时不代表线程已停止，重试仍须复用它。
+            self.attach_clipboard(clipboard)?;
+        }
+        clipboard_command(clipboard, action, self.board, || Ok(None))
     }
 
     fn publish_resident_mode(&self) {
@@ -217,16 +294,21 @@ fn start_role<C: Clone + Send + 'static>(
     role: Role,
     argument: &str,
 ) -> Result<(), String> {
+    if role == Role::Meeting {
+        return (modules.workers.meeting)(&modules.workers.context, argument)
+            .inspect_err(|error| tracing::warn!(event = "meeting_activation_refused", reason = %jchtools_foundation::logging::safe_error(error)));
+    }
     let running = match role {
         Role::Scheduled => Some(&mut modules.scheduled),
         Role::Codeagent => Some(&mut modules.codeagent),
+        Role::Center => Some(&mut modules.center),
         _ => None,
     };
     if running.as_ref().is_some_and(|slot| slot.as_ref().is_some_and(|worker| !worker.is_finished())) {
         return Ok(());
     }
     let workers = modules.workers.clone();
-    let worker = launch_module(role, argument, move |arg| workers.run(role, arg))
+    let worker = launch_module(role, move || workers.run(role))
         .inspect_err(|_| {
             background_runtime::publish(role.key(), Status::Failed, Some("无法启动后台能力"));
         })?;
@@ -240,12 +322,11 @@ fn initial_actions(
     activated: &mut bool,
     mut launch: impl FnMut(Key) -> Result<(), String>,
 ) -> Result<(), String> {
-    if std::mem::replace(activated, true) {
-        return Ok(());
-    }
+    let first = !std::mem::replace(activated, true);
     collect_actions(
         tool_catalog::capabilities().iter()
             .filter(|item| item.activation == Activation::Foreground)
+            .filter(|item| first || matches!(item.key, Key::ScheduledTasks | Key::CodeAgentCenter))
             .map(|item| item.key),
         &mut launch,
     )
@@ -270,12 +351,29 @@ fn collect_actions(
 }
 
 impl<H: ModuleHost> ModuleControl<'_, H> {
+    fn attach_runtime(&self, modules: &mut Modules<impl Clone + Send + 'static>) {
+        if modules.migration.as_ref().is_some_and(|state| {
+            state.lock().is_ok_and(|status| !status.finished || status.error.is_none())
+        }) {
+            return;
+        }
+        let state = Arc::new(Mutex::new(RuntimeMigration::default()));
+        if let Err(error) = self.host.migrate_runtime(&state) {
+            tracing::warn!(event = "runtime_migration_not_started", reason = %jchtools_foundation::logging::safe_error(&error));
+            if let Ok(mut status) = state.lock() {
+                status.finished = true;
+                status.error = Some(error);
+            }
+        }
+        modules.migration = Some(state);
+    }
+
     fn activate_modules(&self, modules: &mut Modules<impl Clone + Send + 'static>) {
         let first = !modules.foreground_activated;
         let mut activated = modules.foreground_activated;
         let result = initial_actions(&mut activated, |key| match key {
             Key::ScheduledTasks => start_role(modules, Role::Scheduled, ""),
-            Key::CrossClipboardReceive => self.attach_clipboard(modules),
+            Key::CrossClipboardReceive => self.attach_clipboard(&mut modules.clipboard),
             Key::CodeAgentToken => start_role(modules, Role::Codeagent, ""),
             Key::CodeAgentCenter => start_role(modules, Role::Center, ""),
             _ => unreachable!("非首屏能力"),
@@ -286,9 +384,9 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
         }
     }
 
-    fn attach_clipboard(&self, modules: &mut Modules<impl Clone + Send + 'static>) -> Result<(), String> {
-        if modules.clipboard.is_none() {
-            self.clipboard(&mut modules.clipboard, "").map(drop)?;
+    fn attach_clipboard(&self, clipboard: &mut Option<Receiver>) -> Result<(), String> {
+        if clipboard.is_none() {
+            clipboard_command(clipboard, "", self.board, || self.host.start_clipboard())?;
         }
         Ok(())
     }
@@ -308,7 +406,7 @@ impl<H: ModuleHost> ModuleControl<'_, H> {
             match key {
                 Key::ScheduledTasks => start_role(modules, Role::Scheduled, ""),
                 Key::CodeAgentToken => start_role(modules, Role::Codeagent, ""),
-                Key::CrossClipboardReceive => self.attach_clipboard(modules),
+                Key::CrossClipboardReceive => self.attach_clipboard(&mut modules.clipboard),
                 _ => unreachable!("不可恢复的能力"),
             }?;
             waiting.push(key);
@@ -383,11 +481,8 @@ fn plan_for(
 
 fn launch_module(
     role: Role,
-    argument: &str,
-    worker: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+    worker: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<std::thread::JoinHandle<()>, String> {
-    // 各模块的业务租约决定是否启动；上一个任务刚放锁仍在发通知时，不能吞掉新任务。
-    let argument = argument.to_owned();
     let key = role.key();
     let role = key.as_str();
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -397,7 +492,7 @@ fn launch_module(
         .spawn(move || {
             tracing::dispatcher::with_default(&dispatch, || {
                 let _entered = span.enter();
-                if let Err(error) = worker(&argument) {
+                if let Err(error) = worker() {
                     background_runtime::publish(key, Status::Failed, Some("后台模块未能正常完成"));
                     tracing::error!(module = role, reason = %jchtools_foundation::logging::safe_error(&error), "统一后台模块停止异常");
                 }
@@ -430,6 +525,8 @@ impl Role {
 #[derive(Debug, PartialEq, Eq)]
 enum Route<'a> {
     Status(&'a str),
+    MigrationStatus,
+    Retiring,
     FileServerStatus,
     FileServerApply(&'a str),
     MaintenanceHandoff(&'a str),
@@ -447,6 +544,9 @@ fn route<'a>(
     request: &'a str,
     shutting_down: impl FnOnce() -> Result<bool, String>,
 ) -> Result<Route<'a>, String> {
+    if request == background_runtime::RUNTIME_MIGRATION_REQUEST {
+        return Ok(Route::MigrationStatus);
+    }
     if request == background_runtime::STATUS_REQUEST {
         return Ok(Route::Status(""));
     }
@@ -471,6 +571,7 @@ fn route<'a>(
     };
     if let Some(next) = next {
         return match mode.compare_exchange(TEMPORARY, next, Ordering::AcqRel, Ordering::Acquire) {
+            Err(RETIRING) if request == background_runtime::ACTIVATE_REQUEST => Ok(Route::Retiring),
             Err(RETIRING) => Err("临时推理后台正在退出，请稍后重试".into()),
             _ if request == background_runtime::ACTIVATE_REQUEST => Ok(Route::Activate),
             _ => Ok(Route::Promoted),
@@ -545,9 +646,9 @@ pub(super) fn clipboard_command(
     clipboard: &mut Option<Receiver>,
     action: &str,
     board: &StatusBoard,
-    root: impl FnOnce() -> Result<PathBuf, String>,
+    start: impl FnOnce() -> Result<Option<Receiver>, String>,
 ) -> Result<String, String> {
-    let result = clipboard_command_with(clipboard, action, || activate_clipboard(&root()?, Receiver::start));
+    let result = clipboard_command_with(clipboard, action, start);
     if action.is_empty() {
         match &result {
             Ok(_) if clipboard.is_none() => board.update(Key::CrossClipboardReceive, Status::Disabled, Some("未配置接收仓库")),
@@ -558,23 +659,11 @@ pub(super) fn clipboard_command(
     result
 }
 
-fn activate_clipboard<R>(
-    root: &std::path::Path,
-    start: impl FnOnce(std::path::PathBuf) -> Result<R, String>,
-) -> Result<Option<R>, String> {
-    let path = jchtools_cross_clipboard::settings_path(root)?;
-    if Settings::load(&path)?.repository.is_empty() {
-        Ok(None)
-    } else {
-        start(path).map(Some)
-    }
-}
-
 trait ClipboardReceiver {
     fn reload(&mut self) -> Result<(), String>;
     fn status(&self) -> ReceiveStatus;
-    fn log(&self, id: u64) -> Option<jchtools_cross_clipboard::ReceiveLog>;
-    fn copy(&self, id: u64) -> Result<(), String>;
+    fn log(&self, id: &str) -> Option<jchtools_cross_clipboard::ReceiveLog>;
+    fn copy(&self, id: &str) -> Result<(), String>;
 }
 
 impl ClipboardReceiver for Receiver {
@@ -586,11 +675,11 @@ impl ClipboardReceiver for Receiver {
         Receiver::status(self)
     }
 
-    fn log(&self, id: u64) -> Option<jchtools_cross_clipboard::ReceiveLog> {
+    fn log(&self, id: &str) -> Option<jchtools_cross_clipboard::ReceiveLog> {
         Receiver::log(self, id)
     }
 
-    fn copy(&self, id: u64) -> Result<(), String> {
+    fn copy(&self, id: &str) -> Result<(), String> {
         Receiver::copy(self, id)
     }
 }
@@ -620,7 +709,6 @@ fn clipboard_command_with<R: ClipboardReceiver>(
     }
     let receiver = clipboard.as_ref().ok_or("剪贴板接收未开启")?;
     let (verb, id) = action.split_once(':').ok_or("剪贴板请求无效")?;
-    let id = id.parse().map_err(|_| "剪贴板日志编号无效")?;
     match verb {
         "log" => {
             let mut row = receiver.log(id).ok_or("剪贴板日志已失效")?;
@@ -719,9 +807,13 @@ mod tests {
             if key == Key::CrossClipboardReceive { Err("接收不可用".into()) } else { Ok(()) }
         });
         assert!(result.unwrap_err().contains(Key::CrossClipboardReceive.descriptor().name));
-        initial_actions(&mut activated, |_| panic!("重开不得重启任何首帧模块")).unwrap();
+        initial_actions(&mut activated, |key| {
+            ran.push(key);
+            Ok(())
+        }).unwrap();
         assert_eq!(ran, [
             Key::ScheduledTasks, Key::CrossClipboardReceive, Key::CodeAgentToken, Key::CodeAgentCenter,
+            Key::ScheduledTasks, Key::CodeAgentCenter,
         ]);
         assert_eq!(mode.load(Ordering::Acquire), AUTOSTART);
     }
@@ -741,6 +833,11 @@ mod tests {
         };
         let initial = view(&mut modules, background_runtime::STATUS_REQUEST);
         assert_eq!(initial.mode, HostMode::Temporary);
+        let migration = |modules: &mut Modules<Arc<ModuleWork>>| {
+            let json = control.dispatch(background_runtime::RUNTIME_MIGRATION_REQUEST, || panic!("迁移查询只读"), modules).unwrap();
+            serde_json::from_str::<background_runtime::RuntimeMigration>(&json).unwrap()
+        };
+        assert!(!migration(&mut modules).finished);
         assert_eq!(host.root_reads.get(), 0);
         assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
@@ -753,16 +850,21 @@ mod tests {
         assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
         control.dispatch(background_runtime::ACTIVATE_REQUEST, || Ok(false), &mut modules).unwrap();
+        assert!(migration(&mut modules).finished);
+        assert_eq!(host.migrations.get(), 1);
         let mut keys = [started.recv_timeout(Duration::from_secs(2)).unwrap(),
             started.recv_timeout(Duration::from_secs(2)).unwrap(),
             started.recv_timeout(Duration::from_secs(2)).unwrap()];
         keys.sort_unstable_by_key(|key| key.as_str());
         assert_eq!(keys, [Key::CodeAgentCenter, Key::CodeAgentToken, Key::ScheduledTasks]);
         modules.codeagent.take().unwrap().join().unwrap();
+        modules.center.take().unwrap().join().unwrap();
 
         control.dispatch(background_runtime::ACTIVATE_REQUEST, || Ok(false), &mut modules).unwrap();
+        assert_eq!(started.recv_timeout(Duration::from_secs(2)).unwrap(), Key::CodeAgentCenter);
         control.dispatch(Key::ScheduledTasks.as_str(), || Ok(false), &mut modules).unwrap();
         assert!(modules.codeagent.is_none(), "重开不会重新提交已激活的凭据维护");
+        assert_eq!(host.migrations.get(), 1, "已完成的随包迁移不会重复提交");
         assert_eq!(host.root_reads.get(), 1);
         assert!(matches!(started.try_recv(), Err(mpsc::TryRecvError::Empty)));
         let live = view(&mut modules, background_runtime::STATUS_REQUEST);
@@ -855,6 +957,7 @@ mod tests {
         file_server_apply_error: Cell<Option<&'static str>>,
         root: Result<PathBuf, String>,
         root_reads: Cell<usize>,
+        migrations: Cell<usize>,
         recovery: RefCell<Option<RecoveryPlan>>,
         now: Cell<Instant>,
     }
@@ -864,7 +967,7 @@ mod tests {
             Self {
                 file_server_started: Cell::new(false), applied_file_server_ids: RefCell::new(Vec::new()),
                 file_server_apply_error: Cell::new(None),
-                root, root_reads: Cell::new(0), recovery: RefCell::new(None), now: Cell::new(Instant::now()),
+                root, root_reads: Cell::new(0), migrations: Cell::new(0), recovery: RefCell::new(None), now: Cell::new(Instant::now()),
             }
         }
     }
@@ -890,9 +993,15 @@ mod tests {
             self.recovery.borrow_mut().take().ok_or("凭据已消费".into())
         }
 
-        fn state_root(&self) -> Result<PathBuf, String> {
+        fn start_clipboard(&self) -> Result<Option<Receiver>, String> {
             self.root_reads.set(self.root_reads.get() + 1);
-            self.root.clone()
+            self.root.clone().map(|_| None)
+        }
+
+        fn migrate_runtime(&self, state: &Arc<Mutex<RuntimeMigration>>) -> Result<(), String> {
+            self.migrations.set(self.migrations.get() + 1);
+            state.lock().unwrap().finished = true;
+            Ok(())
         }
 
         fn now(&self) -> Instant { self.now.get() }
@@ -919,6 +1028,7 @@ mod tests {
             pressure: |work| work.started.send(Key::SystemPressure).map_err(|error| error.to_string()),
             codeagent: |work| work.started.send(Key::CodeAgentToken).map_err(|error| error.to_string()),
             meeting: |_, _| panic!("观察和恢复不得运行预约"),
+            recover_meeting: |_| Ok(()),
             center: |work| work.started.send(Key::CodeAgentCenter).unwrap(),
         });
         (modules, events, release)
@@ -928,28 +1038,22 @@ mod tests {
     fn fresh_meeting_can_start_while_previous_task_releases_resources() {
         struct Meetings {
             delivered: mpsc::Sender<String>,
-            first_release: Mutex<Option<mpsc::Receiver<()>>>,
+            registered: Mutex<usize>,
+            recovered: mpsc::Sender<()>,
         }
         let (delivered, tasks) = mpsc::channel();
-        let (release, waiting) = mpsc::channel();
+        let (recovered, recovery) = mpsc::channel();
         let mut modules = Modules::new(Workers {
             context: Arc::new(Meetings {
                 delivered,
-                first_release: Mutex::new(Some(waiting)),
+                registered: Mutex::new(0),
+                recovered,
             }),
             meeting: |meetings, task| {
-                let release = meetings.first_release.lock().unwrap().take();
-                meetings
-                    .delivered
-                    .send(task.to_owned())
-                    .map_err(|error| error.to_string())?;
-                if let Some(release) = release {
-                    release
-                        .recv_timeout(Duration::from_secs(2))
-                        .map_err(|error| error.to_string())?;
-                }
-                Ok(())
+                *meetings.registered.lock().unwrap() += 1;
+                meetings.delivered.send(task.to_owned()).map_err(|error| error.to_string())
             },
+            recover_meeting: |meetings| meetings.recovered.send(()).map_err(|error| error.to_string()),
             scheduled: |_| panic!("会议不能启动计划任务"),
             pressure: |_| panic!("会议不能启动系统压力服务"),
             codeagent: |_| panic!("会议不能启动代理服务"),
@@ -970,7 +1074,10 @@ mod tests {
         assert!(request(&mut modules, &first_request, false)
             .unwrap_err()
             .contains("独立命令行"));
+        assert!(matches!(recovery.try_recv(), Err(mpsc::TryRecvError::Empty)));
         request(&mut modules, background_runtime::RESIDENT_REQUEST, false).unwrap();
+        recovery.recv_timeout(Duration::from_secs(2)).unwrap();
+        request(&mut modules, background_runtime::LOGIN_REQUEST, false).unwrap();
         let status = request(&mut modules, "clipboard:status", false).unwrap();
         let status: Value = serde_json::from_str(&status).unwrap();
         assert_eq!(status["entries"], serde_json::json!([]));
@@ -986,16 +1093,17 @@ mod tests {
             .unwrap_err()
             .contains("正在退出"));
         assert!(matches!(tasks.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(*modules.workers.context.registered.lock().unwrap(), 1);
         request(&mut modules, &second_request, false).unwrap();
+        assert_eq!(*modules.workers.context.registered.lock().unwrap(), 2);
         assert_eq!(tasks.recv_timeout(Duration::from_secs(2)).unwrap(), second);
-        release.send(()).unwrap();
+        assert!(matches!(recovery.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     #[test]
-    fn exited_module_reports_failure_in_request_diagnostics_without_logging_task_id() {
-        let task = "11111111-1111-1111-1111-111111111111";
+    fn exited_module_reports_failure_in_request_diagnostics() {
         let ((), diagnostics) = crate::service::record_test_logs(|| {
-            launch_module(Role::Meeting, task, |_| Err("任务清理失败".into()))
+            launch_module(Role::Meeting, || Err("任务清理失败".into()))
                 .unwrap()
                 .join()
                 .unwrap();
@@ -1008,10 +1116,6 @@ mod tests {
                     .get("reason")
                     .is_some_and(|error| error.contains("任务清理失败"))
         }));
-        assert!(!diagnostics
-            .iter()
-            .flat_map(std::collections::BTreeMap::values)
-            .any(|field| field.contains(task)));
     }
 
     #[test]
@@ -1047,6 +1151,8 @@ mod tests {
         assert!(route(&mode, "meeting", || Ok(false))
             .unwrap_err()
             .contains("独立命令行"));
+        assert_eq!(route(&mode, background_runtime::ACTIVATE_REQUEST, || Ok(false)), Ok(Route::Retiring));
+        assert!(route(&mode, background_runtime::ACTIVATE_REQUEST, || Ok(true)).unwrap_err().contains("正在退出"));
         assert_eq!(mode.load(Ordering::Acquire), RETIRING);
     }
 
@@ -1143,37 +1249,21 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_receiver_starts_only_with_valid_nonempty_repository_configuration(
-    ) -> std::io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = jchtools_cross_clipboard::settings_path(dir.path()).map_err(std::io::Error::other)?;
-        assert_eq!(
-            activate_clipboard::<()>(dir.path(), |_| panic!("未配置仓库不能启动接收")),
-            Ok(None)
-        );
-        std::fs::write(&path, b"{")?;
-        assert!(
-            activate_clipboard::<()>(dir.path(), |_| panic!("损坏配置不能启动接收"))
-                .unwrap_err()
-                .contains("配置无效")
-        );
-        let configured = Settings {
-            repository: "test-repository".into(),
-            ..Settings::default()
-        };
-        configured.save(&path)?;
-        let result = activate_clipboard::<()>(dir.path(), |source| {
-            assert_eq!(source, path);
-            Err("接收服务无法锁定仓库".into())
+    fn clipboard_handoff_failure_is_reported_without_an_attached_receiver() {
+        let board = StatusBoard::new("clipboard-failure".into(), HostMode::Manual);
+        let mut clipboard = None;
+        let result = clipboard_command(&mut clipboard, "", &board, || {
+            Err("无法启动接收线程".into())
         });
-        assert_eq!(result, Err("接收服务无法锁定仓库".into()));
-        Ok(())
+        assert_eq!(result, Err("无法启动接收线程".into()));
+        assert_eq!(board.capability(Key::CrossClipboardReceive), Some((false, Status::Failed)));
+        assert!(clipboard.is_none());
     }
 
     #[test]
     fn clipboard_controls_preserve_log_identity_and_bound_user_visible_text() {
         struct Inbox {
-            copied: Cell<Option<u64>>,
+            copied: RefCell<Option<String>>,
             refreshed: bool,
         }
         impl ClipboardReceiver for Inbox {
@@ -1185,26 +1275,27 @@ mod tests {
                 ReceiveStatus {
                     status: if self.refreshed { "暂停" } else { "接收" }.into(),
                     error: "错".repeat(401),
-                    entries: vec![42],
+                    entries: vec!["current:42".into()],
                 }
             }
-            fn log(&self, id: u64) -> Option<ReceiveLog> {
-                (id == 42).then(|| ReceiveLog {
-                    id,
+            fn log(&self, id: &str) -> Option<ReceiveLog> {
+                (id == "current:42").then(|| ReceiveLog {
+                    id: id.into(),
                     at: 0,
                     time: String::new(),
                     result: "成功".into(),
                     summary: "文".repeat(401),
+                    details: vec!["原件未生成文本".into()],
                     size: "200 B".into(),
                     elapsed: String::new(),
                     can_copy: true,
                 })
             }
-            fn copy(&self, id: u64) -> Result<(), String> {
-                if id != 42 {
+            fn copy(&self, id: &str) -> Result<(), String> {
+                if id != "current:42" {
                     return Err("未找到内容".into());
                 }
-                self.copied.set(Some(id));
+                self.copied.replace(Some(id.into()));
                 Ok(())
             }
         }
@@ -1222,7 +1313,7 @@ mod tests {
         );
         clipboard_command_with(&mut inbox, "", || {
             Ok(Some(Inbox {
-                copied: Cell::new(None),
+                copied: RefCell::new(None),
                 refreshed: false,
             }))
         })
@@ -1234,10 +1325,11 @@ mod tests {
         dispatch(&mut inbox, "").unwrap();
         let status: Value = serde_json::from_str(&dispatch(&mut inbox, "status").unwrap()).unwrap();
         assert_eq!(status["status"], "暂停");
-        assert_eq!(status["entries"], serde_json::json!([42]));
+        assert_eq!(status["entries"], serde_json::json!(["current:42"]));
         assert_eq!(status["error"], "错".repeat(400));
-        let log: Value = serde_json::from_str(&dispatch(&mut inbox, "log:42").unwrap()).unwrap();
-        assert_eq!(log["id"], 42);
+        let log: Value = serde_json::from_str(&dispatch(&mut inbox, "log:current:42").unwrap()).unwrap();
+        assert_eq!(log["id"], "current:42");
+        assert_eq!(log["details"], serde_json::json!(["原件未生成文本"]));
         assert_eq!(log["summary"], "文".repeat(400));
         assert!(dispatch(&mut inbox, "log:43")
             .unwrap_err()
@@ -1245,16 +1337,16 @@ mod tests {
         assert!(dispatch(&mut inbox, "copy:43")
             .unwrap_err()
             .contains("未找到内容"));
-        assert!(dispatch(&mut inbox, "copy:-1")
+        assert!(dispatch(&mut inbox, "copy:prior:42")
             .unwrap_err()
-            .contains("编号无效"));
+            .contains("未找到内容"));
         assert!(dispatch(&mut inbox, "copy")
             .unwrap_err()
             .contains("请求无效"));
         assert!(dispatch(&mut inbox, "erase:42")
             .unwrap_err()
             .contains("不受支持"));
-        dispatch(&mut inbox, "copy:42").unwrap();
-        assert_eq!(inbox.unwrap().copied.get(), Some(42));
+        dispatch(&mut inbox, "copy:current:42").unwrap();
+        assert_eq!(inbox.unwrap().copied.into_inner().as_deref(), Some("current:42"));
     }
 }

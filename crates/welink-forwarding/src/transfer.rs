@@ -1,5 +1,4 @@
 use std::{
-    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     os::windows::fs::OpenOptionsExt,
@@ -199,26 +198,7 @@ impl<'a> Cache<'a> {
         let Some(expected) = decode_md5(md5) else {
             return preview;
         };
-        let name = if name.is_empty() {
-            preview
-                .as_ref()
-                .and_then(|preview| preview.path.file_name())
-                .and_then(OsStr::to_str)
-                .unwrap_or("")
-        } else {
-            name
-        };
-        let suffix = name
-            .rsplit_once('.')
-            .filter(|(base, _)| !base.is_empty())
-            .map(|(_, ext)| ext);
         let name = name.to_lowercase();
-        let digest_names: Vec<_> = match suffix {
-            Some(ext) => vec![format!("{md5}.{ext}").to_lowercase()],
-            None => ["jpg", "png", "gif", "webp"]
-                .map(|ext| format!("{md5}.{ext}").to_ascii_lowercase())
-                .into(),
-        };
         for entry in WalkDir::new(&self.root)
             .follow_links(false)
             .into_iter()
@@ -237,13 +217,16 @@ impl<'a> Cache<'a> {
                 continue;
             };
             let basename = basename.to_lowercase();
-            if basename != name && !digest_names.contains(&basename) {
+            let digest_named = basename
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| stem.eq_ignore_ascii_case(md5));
+            if basename != name && !digest_named {
                 continue;
             }
             let Some(mut found) = self.local(entry.path()) else {
                 continue;
             };
-            if (preview.is_some() && !found.original) || found.size > ATTACHMENT_LIMIT {
+            if preview.is_some() && !found.original {
                 continue;
             }
             if checksum(&mut found.file) == Some(expected) && found.file.rewind().is_ok() {
@@ -343,40 +326,56 @@ fn copy_pack_data(source: &mut File, zip: &mut dyn Write, size: u64) -> Result<(
     Ok(())
 }
 
-fn write_pack_member(
-    zip: &mut ZipWriter<File>,
-    scratch: &mut File,
+fn prepare_member<'a>(
+    scratch: &'a mut File,
     name: &str,
-    size: u64,
-    mut write_data: impl FnMut(&mut dyn Write) -> Result<(), String>,
-) -> Result<(), String> {
-    let options = SimpleFileOptions::default();
-    if size != 0 {
-        // 单个候选放在可复用的临时文件中，避免把大附件读进内存，也不重复压缩。
-        scratch.set_len(0).map_err(|_| PACK_ERROR)?;
-        scratch.rewind().map_err(|_| PACK_ERROR)?;
-        let mut deflated = ZipWriter::new(&mut *scratch);
-        deflated
-            .start_file(
-                name,
-                options.compression_method(CompressionMethod::Deflated),
-            )
-            .map_err(|_| PACK_ERROR)?;
-        write_data(&mut deflated)?;
-        let mut deflated = deflated.finish_into_readable().map_err(|_| PACK_ERROR)?;
-        let compressed_size = deflated
-            .by_index_raw(0)
-            .map_err(|_| PACK_ERROR)?
-            .compressed_size();
-        if compressed_size < size {
-            zip.merge_archive(deflated).map_err(|_| PACK_ERROR)?;
-            return Ok(());
-        }
+    raw_size: u64,
+    write_data: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+) -> Result<(u64, Option<zip::ZipArchive<&'a mut File>>), String> {
+    if raw_size == 0 {
+        return Ok((0, None));
     }
+    // 在可复用的临时文件中单次压缩候选；已有压缩字节可直接合入最终包。
+    scratch.set_len(0).map_err(|_| PACK_ERROR)?;
+    scratch.rewind().map_err(|_| PACK_ERROR)?;
+    let mut deflated = ZipWriter::new(scratch);
+    deflated
+        .start_file(name, SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))
+        .map_err(|_| PACK_ERROR)?;
+    write_data(&mut deflated)?;
+    let mut deflated = deflated.finish_into_readable().map_err(|_| PACK_ERROR)?;
+    let size = deflated.by_index_raw(0).map_err(|_| PACK_ERROR)?.compressed_size();
+    Ok(if size < raw_size { (size, Some(deflated)) } else { (raw_size, None) })
+}
 
-    zip.start_file(name, options.compression_method(CompressionMethod::Stored))
+fn commit_member(
+    zip: &mut ZipWriter<File>,
+    name: &str,
+    deflated: Option<zip::ZipArchive<&mut File>>,
+    write_data: impl FnOnce(&mut dyn Write) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(deflated) = deflated {
+        zip.merge_archive(deflated).map_err(|_| PACK_ERROR)?;
+        return Ok(());
+    }
+    zip.start_file(name, SimpleFileOptions::default().compression_method(CompressionMethod::Stored))
         .map_err(|_| PACK_ERROR)?;
     write_data(zip)
+}
+
+fn write_transcript(
+    zip: &mut dyn Write,
+    transcript: &str,
+    references: &[(std::ops::Range<usize>, String)],
+) -> Result<(), String> {
+    let mut cursor = 0;
+    for (skipped, member) in references {
+        zip.write_all(&transcript.as_bytes()[cursor..skipped.start])
+            .map_err(|_| PACK_ERROR)?;
+        zip.write_all(member.as_bytes()).map_err(|_| PACK_ERROR)?;
+        cursor = skipped.end;
+    }
+    zip.write_all(&transcript.as_bytes()[cursor..]).map_err(|_| PACK_ERROR.into())
 }
 
 fn pack_with_limit(
@@ -493,17 +492,21 @@ fn pack_with_limit(
         }
     }
 
-    // 先预留正文、缺失和跳过标注，再按消息顺序以引用替换可收纳的附件标注。
-    // 每个成员只在压缩后更小时用 Deflate，所以 Stored 总长是可靠的容量上界。
     let transcript_overhead = ZIP_END_BYTES + zip_entry_overhead(&transcript_path);
     let mut transcript_size = transcript.len() as u64;
+    let parent = output.parent().ok_or(PACK_ERROR)?;
+    let mut transcript_scratch = tempfile::tempfile_in(parent).map_err(|_| PACK_ERROR)?;
+    let mut references = Vec::new();
     if transcript_overhead + transcript_size > archive_limit {
-        return Err(ARCHIVE_LIMIT_ERROR.to_string());
+        let (size, _) = prepare_member(&mut transcript_scratch, &transcript_path, transcript_size, |zip| {
+            write_transcript(zip, &transcript, &references)
+        })?;
+        if transcript_overhead + size > archive_limit {
+            return Err(ARCHIVE_LIMIT_ERROR.into());
+        }
     }
     let mut zip = ZipWriter::new(File::create(output).map_err(|_| PACK_ERROR)?);
-    let mut scratch =
-        tempfile::tempfile_in(output.parent().ok_or(PACK_ERROR)?).map_err(|_| PACK_ERROR)?;
-    let mut references = Vec::new();
+    let mut scratch = tempfile::tempfile_in(parent).map_err(|_| PACK_ERROR)?;
     let mut attachments_size = 0;
     for PlannedAttachment {
         skipped,
@@ -513,38 +516,42 @@ fn pack_with_limit(
     } in candidates
     {
         let next_transcript_size = transcript_size - skipped.len() as u64 + member.len() as u64;
-        let next_attachments_size = attachments_size + zip_entry_overhead(&member) + payload;
-        if transcript_overhead + next_transcript_size + next_attachments_size > archive_limit {
+        let entries_overhead = transcript_overhead + attachments_size + zip_entry_overhead(&member);
+        if entries_overhead > archive_limit {
             continue;
         }
-        write_pack_member(&mut zip, &mut scratch, &member, payload, |zip| {
+        let (size, prepared) = prepare_member(&mut scratch, &member, payload, |zip| {
             copy_pack_data(&mut file, zip, payload)
         })?;
-        transcript_size = next_transcript_size;
-        attachments_size = next_attachments_size;
+        let occupied = entries_overhead + size;
+        if occupied > archive_limit {
+            continue;
+        }
         references.push((skipped, member));
+        if occupied + next_transcript_size > archive_limit {
+            let (compressed, _) = prepare_member(
+                &mut transcript_scratch,
+                &transcript_path,
+                next_transcript_size,
+                |zip| write_transcript(zip, &transcript, &references),
+            )?;
+            if occupied + compressed > archive_limit {
+                references.pop();
+                continue;
+            }
+        }
+        if let Some((_, member)) = references.last() {
+            commit_member(&mut zip, member, prepared, |zip| copy_pack_data(&mut file, zip, payload))?;
+        }
+        transcript_size = next_transcript_size;
+        attachments_size = occupied - transcript_overhead;
         if references.len() == ATTACHMENT_COUNT_LIMIT {
             break;
         }
     }
-    write_pack_member(
-        &mut zip,
-        &mut scratch,
-        &transcript_path,
-        transcript_size,
-        |zip| {
-            let mut cursor = 0;
-            for (skipped, member) in &references {
-                zip.write_all(&transcript.as_bytes()[cursor..skipped.start])
-                    .map_err(|_| PACK_ERROR)?;
-                zip.write_all(member.as_bytes()).map_err(|_| PACK_ERROR)?;
-                cursor = skipped.end;
-            }
-            zip.write_all(&transcript.as_bytes()[cursor..])
-                .map_err(|_| PACK_ERROR)?;
-            Ok(())
-        },
-    )?;
+    let write = |zip: &mut dyn Write| write_transcript(zip, &transcript, &references);
+    let (_, prepared) = prepare_member(&mut transcript_scratch, &transcript_path, transcript_size, write)?;
+    commit_member(&mut zip, &transcript_path, prepared, write)?;
     let file = zip.finish().map_err(|_| PACK_ERROR)?;
     if file.metadata().map_err(|_| PACK_ERROR)?.len() > archive_limit {
         return Err(ARCHIVE_LIMIT_ERROR.to_string());

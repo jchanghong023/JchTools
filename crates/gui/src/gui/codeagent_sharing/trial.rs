@@ -13,8 +13,17 @@ pub(super) struct Active {
 }
 
 impl Active {
-    pub(super) fn next_refresh(&self, tab: i32, now: Instant) -> Option<Instant> {
-        (tab == TAB).then(|| self.painted.map_or(now, |t| t + Duration::from_millis(250)))
+    pub(super) fn next_refresh(&self, tab: i32, now: Instant) -> Instant {
+        if tab == TAB {
+            self.painted.map_or(now, |t| t + Duration::from_millis(250))
+        } else if self.run.finished() {
+            now
+        } else if self.run.stopping() {
+            now + Duration::from_millis(250)
+        } else {
+            // 隐藏时只检查终态，不绘制预览。
+            now + Duration::from_secs(1)
+        }
     }
 }
 
@@ -113,11 +122,7 @@ fn refresh(view: &impl SharingView, trial: &mut Option<Active>, clock: impl FnOn
     };
     let done = active.run.finished();
     let now = clock();
-    if !done
-        && active
-            .next_refresh(view.get_tab(), now)
-            .is_none_or(|due| due > now)
-    {
+    if !done && (view.get_tab() != TAB || active.next_refresh(view.get_tab(), now) > now) {
         return;
     }
     active.painted = Some(now);

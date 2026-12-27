@@ -36,6 +36,8 @@ pub(super) const NAME_ERROR: &str = "红区粘贴板上传只允许使用预留�
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClipboardFailure {
+    Deferred(&'static str),
+    ClipboardBusy,
     NotStarted(String),
     Rejected(String),
     Unconfirmed(String),
@@ -44,6 +46,8 @@ pub enum ClipboardFailure {
 impl ClipboardFailure {
     pub(super) fn into_reason(self) -> String {
         match self {
+            Self::Deferred(reason) => reason.into(),
+            Self::ClipboardBusy => "剪贴板正在被占用，未上传本次内容".into(),
             Self::NotStarted(reason) | Self::Rejected(reason) | Self::Unconfirmed(reason) => reason,
         }
     }
@@ -120,9 +124,11 @@ impl ClipboardTransfer {
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<(), ClipboardFailure> {
         let operation_id = NEXT_OPERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let result = self.attempt(path, generation, timeouts, launch);
+        let result = self.attempt(path, generation, timeouts, launch, operation_id);
         let (outcome, reason) = match &result {
             Ok(()) => ("confirmed", None),
+            Err(ClipboardFailure::Deferred(reason)) => ("deferred", Some(*reason)),
+            Err(ClipboardFailure::ClipboardBusy) => ("clipboard_busy", None),
             Err(ClipboardFailure::NotStarted(reason)) => ("not_started", Some(reason.as_str())),
             Err(ClipboardFailure::Rejected(reason)) => ("rejected", Some(reason.as_str())),
             Err(ClipboardFailure::Unconfirmed(reason)) => ("unconfirmed", Some(reason.as_str())),
@@ -142,6 +148,7 @@ impl ClipboardTransfer {
         generation: impl FnOnce() -> Option<u32>,
         timeouts: (Duration, Duration),
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
+        operation_id: u64,
     ) -> Result<(), ClipboardFailure> {
         use ClipboardFailure::{NotStarted, Unconfirmed};
         if path.file_name().is_none_or(|name| name != CLIPBOARD_ZIP) {
@@ -163,7 +170,7 @@ impl ClipboardTransfer {
             .map_err(|_| Unconfirmed(STATE_ERROR.into()))?;
         let result = self
             .client
-            .invoke_with(path, UploadKind::Clipboard, timeouts, launch);
+            .invoke_attempt(path, UploadKind::Clipboard, timeouts, launch, operation_id);
         if !matches!(result, Err(Unconfirmed(_))) {
             file.set_len(0)
                 .and_then(|()| file.sync_all())

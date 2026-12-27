@@ -61,7 +61,7 @@ fn file_snapshot_survives_source_changes() {
     let second = root.path().join("第二个.txt");
     std::fs::write(&first, vec![b'a'; LIMIT - 1]).unwrap();
     std::fs::write(&second, b"b").unwrap();
-    let files = || Input::Files(vec![first.clone(), second.clone()]).prepare(|| unreachable!());
+    let files = || Input::Files(vec![first.clone(), second.clone()]).prepare();
     let items = files().unwrap();
     std::fs::write(&second, b"xx").unwrap();
     assert!(files().unwrap_err().contains("1 MB"));
@@ -132,6 +132,7 @@ fn configuration_loads_legacy_repository_and_receipts_after_relocation() {
         paused: true,
         received: [("repo".into(), "confirmed".into())].into(),
         pending: [("repo".into(), "unconfirmed".into())].into(),
+        ..Settings::default()
     };
     fixture.save(&legacy).unwrap();
     let (path, loaded) = configuration(Ok(dir.path().to_owned()));
@@ -294,11 +295,24 @@ fn long_paste_replaces_selection_and_materializes_as_read_only_text() {
 }
 
 #[test]
+fn whitespace_and_empty_files_are_sendable_content() {
+    let mut draft = Draft::default();
+    let view = editor();
+    view.set_draft(" \n ".into());
+    assert_eq!(draft.availability(&view, true, false, false), (3, true));
+    assert_eq!(texts(&draft, &view), [" \n "]);
+    view.set_draft("".into());
+    draft.append(&view, vec![Item::File("empty.txt".into(), Vec::new())]);
+    assert_eq!(draft.availability(&view, true, false, false), (0, true));
+    assert_eq!(&*draft.snapshot(&view)[0], &Item::File("empty.txt".into(), Vec::new()));
+}
+
+#[test]
 fn binary_parts_count_toward_the_strict_limit_and_are_not_editable() {
     let mut draft = Draft::default();
     let view = editor();
     view.set_draft(" \n ".into());
-    assert_eq!(draft.availability(&view, true, false, false), (3, false));
+    assert_eq!(draft.availability(&view, true, false, false), (3, true));
     draft.clear(&view);
     draft.complete_paste(
         &view,
@@ -335,12 +349,12 @@ fn binary_parts_count_toward_the_strict_limit_and_are_not_editable() {
 #[test]
 fn paste_prefers_files_then_text_then_valid_png() {
     assert_eq!(
-        Input::Paste.prepare(|| Input::resolve_paste(
+        Input::resolve_paste(
             Err::<(), _>("系统拒绝打开剪贴板"),
             |_| unreachable!(),
             |_| unreachable!(),
             |_| unreachable!(),
-        )),
+        ).and_then(Input::prepare),
         Err("剪贴板忙，请稍后重试".into()),
     );
     let files = vec![PathBuf::from("selected.txt")];
@@ -348,31 +362,23 @@ fn paste_prefers_files_then_text_then_valid_png() {
         Input::resolve_paste(Ok::<_, ()>(()), |_| Some(files.clone()), |_| unreachable!(), |_| unreachable!()),
         Ok(Input::Files(paths)) if paths == files
     ));
-    let text = Input::Paste.prepare(|| {
-        Input::resolve_paste(
-            Ok::<_, ()>(()),
-            |_| Some(Vec::new()),
-            |_| Some("保留文本".into()),
-            |_| unreachable!(),
-        )
-    });
+    let text = Input::resolve_paste(
+        Ok::<_, ()>(()),
+        |_| Some(Vec::new()),
+        |_| Some("保留文本".into()),
+        |_| unreachable!(),
+    ).and_then(Input::prepare);
     assert_eq!(text, Ok(vec![Item::Text("保留文本".into())]));
-    let png = Input::Paste
-        .prepare(|| {
-            Input::resolve_paste(
-                Ok::<_, ()>(()),
-                |_| None,
-                |_| None,
-                |_| {
-                    Some(arboard::ImageData {
-                        width: 1,
-                        height: 1,
-                        bytes: std::borrow::Cow::Borrowed(&[25, 50, 75, 255]),
-                    })
-                },
-            )
-        })
-        .unwrap();
+    let png = Input::resolve_paste(
+        Ok::<_, ()>(()),
+        |_| None,
+        |_| None,
+        |_| Some(arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: std::borrow::Cow::Borrowed(&[25, 50, 75, 255]),
+        }),
+    ).and_then(Input::prepare).unwrap();
     let Item::Image(bytes) = &png[0] else {
         panic!("粘贴图片必须保留图像");
     };
@@ -385,12 +391,12 @@ fn paste_prefers_files_then_text_then_valid_png() {
         [25, 50, 75, 255]
     );
     assert_eq!(
-        Input::Paste.prepare(|| Input::resolve_paste(
+        Input::resolve_paste(
             Ok::<_, ()>(()),
             |_| None,
             |_| None,
             |_| None
-        )),
+        ).and_then(Input::prepare),
         Err("请先复制文字、图片或文件".into())
     );
 }
@@ -478,32 +484,31 @@ fn history_keeps_original_copy_text_and_collapses_consecutive_failures() {
 #[cfg(windows)]
 #[test]
 fn receiver_retries_unread_logs_prunes_expired_rows_and_protects_local_errors() {
-    let row = |id| ReceiveLog {
-        id,
-        at: id as i64,
+    let row = |id: &str, at| ReceiveLog {
+        id: id.into(),
+        at,
         time: "12:34:56".into(),
         result: "接收成功".into(),
         summary: format!("第{id}条"),
+        details: Vec::new(),
         size: "7 B".into(),
         elapsed: "1 ms".into(),
         can_copy: true,
     };
     let request = |query: &str| match query {
         "clipboard:status" => {
-            Ok(r#"{"status":"正在接收","error":"暂不可用","entries":[1,2,3]}"#.into())
+            Ok(r#"{"status":"正在接收","error":"暂不可用","entries":["old-1","old-2","old-3"]}"#.into())
         }
-        "clipboard:log:2" => Ok("无效条目".into()),
-        "clipboard:log:3" => serde_json::to_string(&row(3)).map_err(|err| err.to_string()),
+        "clipboard:log:old-2" => Ok("无效条目".into()),
+        "clipboard:log:old-3" => serde_json::to_string(&row("old-3", 3)).map_err(|err| err.to_string()),
         _ => panic!("不应重复查询已知日志 {query}"),
     };
     assert_eq!(
-        receive_logs(true, &[], || Err("无法启动".into()), |_| unreachable!())
-            .err()
-            .as_deref(),
+        receive_logs(&[], |_| Err("无法启动".into())).err().as_deref(),
         Some("无法启动")
     );
-    assert!(receive_logs(false, &[], || unreachable!(), |_| Ok("invalid".into())).is_err());
-    let (status, rows) = receive_logs(false, &[1], || unreachable!(), request).unwrap();
+    assert!(receive_logs(&[], |_| Ok("invalid".into())).is_err());
+    let (status, rows) = receive_logs(&["old-1".into()], request).unwrap();
     let mut previous = ReceiveStatus::default();
     let mut known = Vec::new();
     assert_eq!(
@@ -514,10 +519,10 @@ fn receiver_retries_unread_logs_prunes_expired_rows_and_protects_local_errors() 
             history_changed: true,
         }
     );
-    assert_eq!(previous.entries, [3]);
-    assert_eq!(known[0].row.summary.as_str(), "第3条");
+    assert_eq!(previous.entries, ["old-3"]);
+    assert_eq!(known[0].row.summary.as_str(), "第old-3条");
     let status = ReceiveStatus {
-        entries: vec![3, 4],
+        entries: vec!["old-3".into(), "new-3".into()],
         ..ReceiveStatus::default()
     };
     assert_eq!(
@@ -525,7 +530,7 @@ fn receiver_retries_unread_logs_prunes_expired_rows_and_protects_local_errors() 
             &mut known,
             &mut previous,
             status,
-            vec![row(3), row(4)],
+            vec![row("old-3", 3), row("new-3", 4)],
             "本地发送失败"
         ),
         RemoteUpdate {
@@ -534,12 +539,12 @@ fn receiver_retries_unread_logs_prunes_expired_rows_and_protects_local_errors() 
             history_changed: true,
         }
     );
-    assert_eq!(previous.entries, [3, 4]);
+    assert_eq!(previous.entries, ["old-3", "new-3"]);
     assert_eq!(
         copy_record(
             known[1].clone(),
             |command| {
-                assert_eq!(command, "clipboard:copy:4");
+                assert_eq!(command, "clipboard:copy:new-3");
                 Err("日志已过期".into())
             },
             |_| unreachable!()
@@ -547,15 +552,15 @@ fn receiver_retries_unread_logs_prunes_expired_rows_and_protects_local_errors() 
         Err("日志已过期".into())
     );
     let status = ReceiveStatus {
-        entries: vec![4],
+        entries: vec!["new-3".into()],
         ..ReceiveStatus::default()
     };
     reconcile_remote(&mut known, &mut previous, status, Vec::new(), "");
     assert_eq!(
         known
             .iter()
-            .filter_map(|entry| entry.remote)
+            .filter_map(|entry| entry.remote.as_deref())
             .collect::<Vec<_>>(),
-        [4]
+        ["new-3"]
     );
 }

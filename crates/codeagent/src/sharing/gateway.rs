@@ -218,7 +218,7 @@ impl Call<'_> {
             .and_then(|()| io.flush())
             .map_err(|err| time.io_fault(&err))
             .inspect_err(|fault| self.log_failure("http_send", *fault))?;
-        let input = http::response(BufReader::new(io), time)
+        let input = http::response(BufReader::new(io), time, &mut self.sample.retry_after)
             .inspect_err(|fault| self.log_failure("http_response", *fault))?;
         let mut usage = None;
         let status = self
@@ -254,7 +254,7 @@ impl Call<'_> {
         let mut sse = http::Sse::default();
         let mut tools = response::ToolIdentities::default();
         let mut finished = false;
-        let mut first = None;
+        let mut generation_start = None;
         loop {
             let bytes = sse.next(&mut input, time)?;
             let text = str::from_utf8(bytes).map_err(|_| Fault::Broken)?.trim();
@@ -300,9 +300,11 @@ impl Call<'_> {
                 time.set_event_deadline(now + super::OUTPUT_IDLE_LIMIT);
             }
             if tools.observe(&chunk)? {
-                let first = *first.get_or_insert(now);
-                self.sample.first_ms = Some(milliseconds(first.duration_since(self.started)));
+                let first = *generation_start.get_or_insert(now);
                 self.sample.generation_ms = milliseconds(now.duration_since(first));
+            }
+            if self.sample.first_ms.is_none() && probe_text(&chunk) {
+                self.sample.first_ms = Some(milliseconds(now.duration_since(self.started)));
             }
             self.send(Event::Chunk(chunk))?;
         }

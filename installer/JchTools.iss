@@ -85,7 +85,8 @@ ChangesAssociations=yes
 ; 仅由产品控制器结束本安装后台；禁用 Restart Manager 的全局关闭和重启。
 CloseApplications=no
 RestartApplications=no
-SetupLogging=yes
+; 外层探查可写位置后才传入 /LOG，诊断不可用时仍继续安装。
+SetupLogging=no
 UninstallLogging=yes
 OutputDir={#OutputDir}
 OutputBaseFilename=秒启工具箱-安装版-x64-{#PackageSuffix}

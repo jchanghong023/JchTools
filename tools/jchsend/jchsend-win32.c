@@ -252,7 +252,7 @@ int wmain(int argc, wchar_t **argv)
                                     utf8, sizeof(utf8), NULL, NULL);
     if (!length) {
         if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
-            error(L"文件名不得超过 255 字节");
+            error(L"文件名编码后不得超过 765 字节");
         else
             error(L"文件名无法编码为 UTF-8");
         free(file);

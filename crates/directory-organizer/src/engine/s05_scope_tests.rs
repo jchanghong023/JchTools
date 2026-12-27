@@ -37,14 +37,14 @@ use std::{fs, path::PathBuf};
         let text = db
             .conn
             .query_row(
-                "SELECT group_concat(reason, ' | ') FROM events",
+                "SELECT reason FROM events WHERE phase='扫描' AND result='提示' AND reason LIKE '%Windows 系统目录%'",
                 [],
                 |row| row.get::<_, String>(0),
             )
             .unwrap();
         assert!(
-            text.contains("已排除 Windows 系统目录"),
-            "范围提示必须写明已排除系统目录：{text}"
+            text.contains("Windows 系统目录 1 项") && text.contains("未进入被排除的目录"),
+            "范围提示必须写明排除数量且未进入系统树：{text}"
         );
     }
 // 覆盖 S-05, H-05（收尾空目录清理不进入受保护子树；范围外普通空目录仍正常清理）

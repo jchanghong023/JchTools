@@ -243,6 +243,10 @@ pub(super) fn sync_ready_after_directory(ui: &impl PumpView, state: &State, out:
     invalidate(ui, state);
 }
 
+pub(super) fn organizer_plan_matches_draft(state: &State) -> bool {
+    state.organizer_draft_revision == state.organizer_task_revision
+}
+
 pub(super) fn apply_theme(ui: &impl PumpView, state: &State) {
     ui.set_theme(match state.config.theme.as_str() {
         "light" => 1,
@@ -264,7 +268,13 @@ pub(super) fn gui_activity_in_flight(ui: &impl PumpView) -> bool {
 
 /// 确认关窗后，只由最后一个收尾的前台操作消费关闭请求。
 pub(super) fn take_close_after_if_idle(ui: &impl PumpView, state: &RefCell<State>) -> bool {
-    !gui_activity_in_flight(ui) && std::mem::take(&mut state.borrow_mut().close_after)
+    if ui.managed_close() || gui_activity_in_flight(ui) {
+        return false;
+    }
+    let mut state = state.borrow_mut();
+    state.pending_selection == 0
+        && state.plan_recompute_inflight == 0
+        && std::mem::take(&mut state.close_after)
 }
 
 /// Event::Failed 收尾：任务库仍在时重载摘要与计划页，避免界面停留在失败前的旧数据。
@@ -308,10 +318,14 @@ const SCOPE_NOTICE_PREFIX: &str = "已缩小处理范围";
 
 /// R-03/S-04：用户主动缩小处理范围（关闭递归、排除隐藏/系统资料、填写排除规则）时，
 /// 界面必须明确提示范围缩小；Git 排除不受这些开关影响，始终生效。
-pub(super) fn scope_notice(config: &Config) -> Option<String> {
+pub(super) fn scope_notice_for(config: &Config, tool: Tool) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     if !config.recursive {
-        parts.push("不含所选目录的子目录");
+        parts.push(if tool == Tool::Organizer {
+            "不递归扫描子目录；所选目录下直接识别的 Git 项目仍可整体移动"
+        } else {
+            "不含所选目录的子目录"
+        });
     }
     if !config.include_hidden {
         parts.push("不含隐藏属性资料");
@@ -331,8 +345,13 @@ pub(super) fn scope_notice(config: &Config) -> Option<String> {
 }
 
 /// 按当前配置刷新范围缩小提示：缩小就提示，恢复默认（且当前提示正是它）就清除。
+pub(super) fn scope_notice(config: &Config) -> Option<String> {
+    scope_notice_for(config, Tool::Extract)
+}
+
 pub(super) fn refresh_scope_notice(ui: &impl PumpView, config: &Config) {
-    match scope_notice(config) {
+    let tool = registry::page_tool(ui.get_active_page()).unwrap_or(Tool::Organizer);
+    match scope_notice_for(config, tool) {
         Some(text) => ui.set_notice_text(text.into()),
         None => {
             if ui.get_notice_text().starts_with(SCOPE_NOTICE_PREFIX) {
@@ -355,6 +374,9 @@ pub(super) fn push_event_log(logs: &mut VecDeque<String>, text: String) {
 /// （ui/app.slint 两处 `if root.panel == …` 的条件元素）。不可见时条件子树根本没实例化，
 /// 重建 300 行文本纯属浪费——事件循环据此只在可见时上屏（见轮询尾部的 log_dirty）。
 pub(super) fn log_panel_visible(ui: &impl PumpView) -> bool {
+    if ui.get_log_expanded() {
+        return true;
+    }
     match ui.get_active_page() {
         PageKey::Organizer => ui.get_panel() == 2,
         PageKey::Extract => ui.get_panel() == 1,

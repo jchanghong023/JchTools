@@ -1,15 +1,81 @@
 //! MD 整理与 Git 工具的运行流程与回调接线（自 gui.rs 拆分）。
 use super::convert::pick_tool_directory;
 use super::task_flow::reset_task_run;
+use jchtools_file_core::control::TaskCancelled;
 use super::{
     git_tools, md_tools, normalize_output_name, parse_size_bytes, AppWindow, Arc, ComponentHandle,
-    Control, Event, EventSender, GitShared, Instant, MdPending, Ordering, Path, PathBuf, Rc,
+    Control, Event, EventSender, GitShared, Instant, Ordering, PageKey, Path, PathBuf, Rc,
     RefCell, Result, RuntimeMode, SharedString, State, BACKOFF_UNIT,
 };
-use std::thread::{self, JoinHandle};
+use std::{
+    sync::Mutex,
+    thread::{self, JoinHandle},
+};
 
-/// MD 合并任务的公共运行段：扫描（排除输出自身）→（按 overwrite）合并（M-02~M-07）。
-/// 供首次启动（overwrite=false）与覆盖确认后的重跑共用；文件集合在执行时重新扫描。
+#[cfg_attr(test, derive(Clone))]
+enum MdPending {
+    Merge {
+        root: PathBuf,
+        recursive: bool,
+        output: PathBuf,
+    },
+    Split {
+        input: PathBuf,
+        limit: u64,
+        out_dir: PathBuf,
+    },
+}
+
+enum MdPrepared {
+    Merge {
+        entries: Vec<md_tools::MergeEntry>,
+        output: PathBuf,
+    },
+    Split {
+        parts: md_tools::PreparedSplit<md_tools::SplitPlan>,
+        total: usize,
+        limit: u64,
+        out_dir: PathBuf,
+    },
+}
+
+/// 一次 MD 操作的关联上下文；预检与确认后的发布共享同一份有序计划。
+#[derive(Clone)]
+pub(super) struct MdConfirmation {
+    prepared: Arc<Mutex<Option<MdPrepared>>>,
+    span: tracing::Span,
+    started: Instant,
+    split: bool,
+}
+
+impl MdConfirmation {
+    fn new(split: bool) -> Self {
+        Self {
+            prepared: Arc::new(Mutex::new(None)),
+            span: jchtools_foundation::logging::operation_span("gui_worker", "md_task"),
+            started: Instant::now(),
+            split,
+        }
+    }
+
+    pub(super) fn is_split(&self) -> bool {
+        self.split
+    }
+
+    fn take_prepared(&self) -> Option<MdPrepared> {
+        self.prepared.lock().ok()?.take()
+    }
+
+    pub(super) fn log_decision(&self, decision: &'static str) {
+        let _entered = self.span.enter();
+        tracing::info!(
+            event = "gui_md_overwrite_decision",
+            decision,
+            elapsed_ms = jchtools_foundation::logging::elapsed_ms(self.started),
+            "MD 覆盖决定"
+        );
+    }
+}
 /// MD 合并/拆分共用的进度回调工厂：FileStarted 更新分母并上屏状态文案，
 /// FileCompleted 更新分母与完成计数（U-03/U-12：完成计数只由 FileCompleted 驱动，
 /// 单文件任务开局不得显示 1/1）。两处的计数口径只有这一份实现。
@@ -35,126 +101,124 @@ fn md_progress_sink<'a>(
     }
 }
 
-fn md_merge_run(
-    root: &Path,
-    recursive: bool,
-    output: &Path,
-    overwrite: bool,
-    control: &Control,
-    emit: &dyn Fn(Event),
-) -> Result<String, String> {
-    let entries = md_tools::scan_markdown(root, recursive, Some(output), control)
-        .map_err(|error| format!("{error:#}"))?;
-    emit(Event::Log(format!(
-        "扫描完成：找到 {} 个 .md 文件（{}），输出：{}",
-        entries.len(),
-        if recursive { "递归" } else { "不递归" },
-        output.display()
-    )));
-    if entries.is_empty() {
-        return Ok(format!(
-            "所选范围内没有 .md 文件，未生成输出：{}",
-            root.display()
-        ));
-    }
-    // M-07：输出已存在 → 交由界面确认（MD_CONFLICT 前缀触发确认框），确认后重跑覆盖
-    if !overwrite && md_tools::output_entry_exists(output) {
-        return Err(format!(
-            "MD_CONFLICT 输出文件已存在：{}；确认后将覆盖原内容（不可恢复），返回检查则不做任何写入",
-            output.display()
-        ));
-    }
-    let stats = md_tools::merge_markdown_with_events(
-        &entries,
-        output,
-        overwrite,
-        control,
-        &md_progress_sink(control, emit, |index, total| {
-            format!("合并中：{index} / {total} 个文件")
-        }),
-    )
-    .map_err(|error| format!("{error:#}"))?;
-    Ok(format!(
-        "合并完成：{} 个文件按创建时间顺序写入 {}",
-        stats.files,
-        output.display()
-    ))
+enum MdPreflight {
+    Empty(String),
+    Ready(MdPrepared, Option<String>),
 }
 
-/// MD 拆分任务的公共运行段：规划（UTF-8 安全边界）→ 冲突检测 →（按 overwrite）写出
-/// （M-08~M-11）。供首次启动与覆盖确认后的重跑共用。
-fn md_split_run(
-    input: &Path,
-    limit: u64,
-    out_dir: &Path,
-    overwrite: bool,
-    control: &Control,
-    emit: &dyn Fn(Event),
-) -> Result<String, String> {
-    let plan =
-        md_tools::plan_splits(input, limit, control).map_err(|error| format!("{error:#}"))?;
-    if plan.bounds.is_empty() {
-        return Ok(format!(
-            "输入文件为空（0 字节），没有可拆分的内容：{}",
-            input.display()
-        ));
-    }
-    let names = md_tools::split_names(
-        &input
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        plan.bounds.len(),
-    );
-    // M-11：仅在未确认覆盖时前置检测冲突；确认覆盖（overwrite=true）后直接写出，
-    // 否则旧分片仍存在会让确认框无限复弹、覆盖永远无法完成（回归见
-    // md_split_existing_output_requires_confirmation_then_overwrites）。
-    if !overwrite {
-        let conflicts = md_tools::conflicting_outputs(out_dir, &names);
-        if !conflicts.is_empty() {
-            let sample: Vec<String> = conflicts
-                .iter()
-                .take(3)
-                .map(|path| {
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                })
-                .collect();
-            return Err(format!(
-                "MD_CONFLICT {} 个同名分片已存在于输出目录（如 {}）",
-                conflicts.len(),
-                sample.join("、")
-            ));
+impl MdPending {
+    fn prepare(
+        self,
+        control: &Control,
+        emit: &dyn Fn(Event),
+    ) -> anyhow::Result<MdPreflight> {
+        match self {
+            Self::Merge { root, recursive, output } => {
+                tracing::info!(event = "gui_md_merge_requested", input = %root.display(), target = %output.display(), recursive, "开始合并预检");
+                let entries = md_tools::scan_markdown(&root, recursive, Some(&output), control)?;
+                control.set_planned(u64::try_from(entries.len()).unwrap_or(u64::MAX));
+                emit(Event::Log(format!(
+                    "扫描完成：找到 {} 个 .md 文件（{}），输出：{}",
+                    entries.len(),
+                    if recursive { "递归" } else { "不递归" },
+                    output.display()
+                )));
+                if entries.is_empty() {
+                    return Ok(MdPreflight::Empty(format!(
+                        "所选范围内没有 .md 文件，未生成输出：{}",
+                        root.display()
+                    )));
+                }
+                let conflict = md_tools::output_entry_exists(&output).then(|| format!(
+                    "输出文件已存在：{}；确认后将覆盖原内容（不可恢复），返回检查则不做任何写入",
+                    output.display()
+                ));
+                Ok(MdPreflight::Ready(MdPrepared::Merge { entries, output }, conflict))
+            }
+            Self::Split { input, limit, out_dir } => {
+                tracing::info!(event = "gui_md_split_requested", input = %input.display(), target = %out_dir.display(), limit, "开始拆分预检");
+                let plan = md_tools::plan_splits(&input, limit, control)?;
+                let total = plan.bounds.len();
+                control.set_planned(u64::try_from(total).unwrap_or(u64::MAX));
+                if total == 0 {
+                    return Ok(MdPreflight::Empty(format!(
+                        "输入文件为空（0 字节），没有可拆分的内容：{}",
+                        input.display()
+                    )));
+                }
+                let parts = md_tools::PreparedSplit::inspect(&input, plan, &out_dir, control)?;
+                let conflicts = parts.conflicts();
+                let conflict = (!conflicts.is_empty()).then(|| {
+                    let examples = conflicts
+                        .iter()
+                        .take(3)
+                        .filter_map(|path| path.file_name())
+                        .map(std::ffi::OsStr::to_string_lossy)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    format!(
+                        "{} 个同名分片已存在于输出目录 {}（如 {}）",
+                        conflicts.len(),
+                        out_dir.display(),
+                        examples
+                    )
+                });
+                Ok(MdPreflight::Ready(MdPrepared::Split { parts, total, limit, out_dir }, conflict))
+            }
         }
     }
-    md_tools::run_split_with_events(
-        input,
-        &plan,
-        out_dir,
-        overwrite,
-        control,
-        &md_progress_sink(control, emit, |index, total| {
-            format!("拆分中：{index} / {total} 片")
-        }),
-    )
-    .map_err(|error| format!("{error:#}"))?;
-    Ok(format!(
-        "拆分完成：{} 片写入 {}（每片不超过 {} 字节）",
-        plan.bounds.len(),
-        out_dir.display(),
-        limit
-    ))
 }
 
-/// 后台线程统一收尾：Err 前缀 MD_CONFLICT 表示需要覆盖确认（M-07/M-11），
-/// 由事件泵转为确认框；其余 Err 按失败收尾。
+impl MdPrepared {
+    fn total(&self) -> usize {
+        match self {
+            Self::Merge { entries, .. } => entries.len(),
+            Self::Split { total, .. } => *total,
+        }
+    }
+
+    fn write(
+        &self,
+        overwrite: bool,
+        control: &Control,
+        emit: &dyn Fn(Event),
+    ) -> anyhow::Result<String> {
+        match self {
+            Self::Merge { entries, output } => {
+                let stats = md_tools::merge_markdown_with_events(
+                    entries,
+                    output,
+                    overwrite,
+                    control,
+                    &md_progress_sink(control, emit, |index, total| {
+                        format!("合并中：{index} / {total} 个文件")
+                    }),
+                )?;
+                Ok(format!(
+                    "合并完成：{} 个文件按创建时间顺序写入 {}",
+                    stats.files,
+                    output.display()
+                ))
+            }
+            Self::Split { parts, total, limit, out_dir } => {
+                parts.run(
+                    overwrite,
+                    control,
+                    &md_progress_sink(control, emit, |index, total| {
+                        format!("拆分中：{index} / {total} 片")
+                    }),
+                )?;
+                Ok(format!(
+                    "拆分完成：{total} 片写入 {}（每片不超过 {limit} 字节）",
+                    out_dir.display()
+                ))
+            }
+        }
+    }
+}
+
 fn spawn_md_worker(job: MdJob, publish: impl Fn(Event) -> bool + Send + 'static) -> JoinHandle<()> {
-    let parent = tracing::Span::current();
-    thread::spawn(move || {
-        let _parent = parent.enter();
-        job.run(publish);
-    })
+    thread::spawn(move || job.run(publish))
 }
 
 fn submit_md(out: &EventSender, job: MdJob) {
@@ -162,109 +226,117 @@ fn submit_md(out: &EventSender, job: MdJob) {
     let _ = spawn_md_worker(job, move |event| out.send(event).is_ok());
 }
 
+enum MdWork {
+    Prepare(MdPending),
+    Overwrite(MdPrepared),
+}
+
 struct MdJob {
-    pending: MdPending,
-    overwrite: bool,
+    work: MdWork,
+    confirmation: MdConfirmation,
     control: Arc<Control>,
 }
 
 impl MdJob {
+    fn preparing(pending: MdPending, confirmation: MdConfirmation, control: Arc<Control>) -> Self {
+        Self { work: MdWork::Prepare(pending), confirmation, control }
+    }
+
     fn run(self, publish: impl Fn(Event) -> bool) {
+        let Self { work, confirmation, control } = self;
         execute_md_worker(
+            &confirmation,
+            &control,
             || {
-                run_md_pending(&self.pending, self.overwrite, &self.control, &|event| {
-                    publish(event);
-                })
+                let emit = |event| { publish(event); };
+                let text = match work {
+                    MdWork::Prepare(pending) => match pending.prepare(&control, &emit)? {
+                        MdPreflight::Empty(empty) => empty,
+                        MdPreflight::Ready(prepared, None) => prepared.write(false, &control, &emit)?,
+                        MdPreflight::Ready(prepared, Some(conflict)) => {
+                            *confirmation.prepared.lock().map_err(|_| anyhow::anyhow!("MD 预检状态不可用"))? = Some(prepared);
+                            return Ok(Event::MdNeedsConfirm(conflict));
+                        }
+                    },
+                    MdWork::Overwrite(prepared) => prepared.write(true, &control, &emit)?,
+                };
+                Ok(Event::MdDone(text))
             },
             &publish,
         );
     }
 }
 
-fn run_md_pending(
-    pending: &MdPending,
-    overwrite: bool,
-    control: &Control,
-    emit: &dyn Fn(Event),
-) -> Result<String, String> {
-    match pending {
-        MdPending::Merge {
-            root,
-            recursive,
-            output,
-        } => {
-            if !overwrite && control.is_cancelled() {
-                return Ok("MD 合并已取消；未写入输出".into());
-            }
-            md_merge_run(root, *recursive, output, overwrite, control, emit)
-        }
-        MdPending::Split {
-            input,
-            limit,
-            out_dir,
-        } => {
-            if !overwrite && control.is_cancelled() {
-                return Ok("MD 拆分已取消；未写入输出".into());
-            }
-            md_split_run(input, *limit, out_dir, overwrite, control, emit)
-        }
-    }
-}
-
 fn execute_md_worker(
-    body: impl FnOnce() -> Result<String, String>,
+    confirmation: &MdConfirmation,
+    control: &Control,
+    body: impl FnOnce() -> anyhow::Result<Event>,
     send: impl FnOnce(Event) -> bool,
 ) {
-    let span = jchtools_foundation::logging::operation_span("gui_worker", "md_task");
-    let _entered = span.enter();
-    let started = Instant::now();
-    tracing::debug!(
-        component = "gui_worker",
-        event = "gui_md_worker_started",
-        "MD 后台任务开始"
-    );
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
-        .unwrap_or_else(|_| Err("MD 整理后台操作意外退出；未完成的输出请手动检查".to_string()));
+    let _entered = confirmation.span.enter();
+    let elapsed = || jchtools_foundation::logging::elapsed_ms(confirmation.started);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|_| {
+        Err(anyhow::anyhow!("MD 整理后台操作意外退出；未完成的输出请手动检查"))
+    });
+    let completed = control.completed.load(Ordering::Relaxed);
     let event = match result {
-        Ok(text) => Event::MdDone(text),
-        Err(text) if text.starts_with("MD_CONFLICT ") => {
-            Event::MdNeedsConfirm(text.trim_start_matches("MD_CONFLICT ").to_string())
+        Ok(Event::MdNeedsConfirm(text)) => {
+            tracing::info!(
+                event = "gui_md_worker_completed",
+                outcome = "confirmation_required",
+                detail = %jchtools_foundation::logging::safe_error(&text),
+                elapsed_ms = elapsed(),
+                "MD 后台任务等待覆盖确认"
+            );
+            Event::MdNeedsConfirm(text)
         }
-        Err(text) => Event::Failed(text),
+        Ok(event) => {
+            tracing::info!(
+                event = "gui_md_worker_completed",
+                outcome = "completed",
+                completed,
+                elapsed_ms = elapsed(),
+                "MD 后台任务完成"
+            );
+            event
+        }
+        Err(error) => {
+            let detail = format!("{error:#}");
+            let output = if confirmation.is_split() && completed > 0 {
+                format!("本次已写入 {completed} 片，已写入的不会回滚")
+            } else {
+                "未写入正式输出".to_string()
+            };
+            if error.is::<TaskCancelled>() {
+                tracing::info!(
+                    event = "gui_md_worker_completed",
+                    outcome = "cancelled",
+                    completed,
+                    detail = %jchtools_foundation::logging::safe_error(&detail),
+                    elapsed_ms = elapsed(),
+                    "MD 后台任务已取消"
+                );
+                Event::MdDone(format!("MD 整理已取消；{output}。{detail}"))
+            } else {
+                tracing::error!(
+                    event = "gui_worker_failed",
+                    stage = "task",
+                    error_type = "worker_result",
+                    completed,
+                    detail = %jchtools_foundation::logging::safe_error(&detail),
+                    elapsed_ms = elapsed(),
+                    "MD 后台任务失败"
+                );
+                Event::Failed(format!("{detail}；{output}"))
+            }
+        }
     };
-    match &event {
-        Event::Failed(_) => tracing::error!(
-            component = "gui_worker",
-            event = "gui_worker_failed",
-            operation = "md_task",
-            stage = "task",
-            error_type = "worker_result",
-            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-            "MD 后台任务失败"
-        ),
-        Event::MdNeedsConfirm(_) => tracing::debug!(
-            component = "gui_worker",
-            event = "gui_md_worker_completed",
-            outcome = "confirmation_required",
-            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-            "MD 后台任务等待覆盖确认"
-        ),
-        _ => tracing::debug!(
-            component = "gui_worker",
-            event = "gui_md_worker_completed",
-            outcome = "completed",
-            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
-            "MD 后台任务结果已生成"
-        ),
-    }
     if !send(event) {
         tracing::warn!(
-            component = "gui_worker",
             event = "gui_worker_delivery_failed",
-            operation = "md_task",
             stage = "event_send",
             error_type = "gui_closed",
-            elapsed_ms = jchtools_foundation::logging::elapsed_ms(started),
+            elapsed_ms = elapsed(),
             "MD 后台结果无法投递到已关闭界面"
         );
     }
@@ -305,7 +377,7 @@ fn start_md(
     exit_paused: bool,
     split: bool,
 ) -> Option<MdJob> {
-    if exit_paused || ui.get_busy() {
+    if exit_paused || ui.get_busy() || ui.get_confirm_kind() != 0 || state.borrow().close_after {
         return None;
     }
     let pending = if split {
@@ -336,7 +408,9 @@ fn start_md(
         }
     };
     let control = reset_task_view(ui, state, RuntimeMode::Md);
-    state.borrow_mut().md_pending = Some(pending.clone());
+    ui.set_runtime_tool(PageKey::Md);
+    let confirmation = MdConfirmation::new(split);
+    state.borrow_mut().md_pending = Some(confirmation.clone());
     ui.set_progress(-1.0);
     ui.set_progress_note("".into());
     ui.set_status(match &pending {
@@ -345,11 +419,7 @@ fn start_md(
             format!("正在规划拆分边界（单文件上限 {limit} 字节）").into()
         }
     });
-    Some(MdJob {
-        pending,
-        overwrite: false,
-        control,
-    })
+    Some(MdJob::preparing(pending, confirmation, control))
 }
 
 fn split_input(
@@ -375,8 +445,7 @@ fn split_input(
     Ok((input, limit, PathBuf::from(out_dir)))
 }
 
-/// 确认框 kind=4 的处理：消费挂起的 MD 操作并以覆盖模式重跑（M-07/M-11）。
-/// 生产由 on_confirmed(4) 调用。
+/// 确认框 kind=4 的处理：消费预检通过的计划并发布（M-07/M-11）。
 pub(super) fn confirm_md_override(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
     confirm_md_with(ui, state, |job| submit_md(out, job));
 }
@@ -387,28 +456,43 @@ fn confirm_md_with(ui: &AppWindow, state: &RefCell<State>, submit: impl FnOnce(M
     }
 }
 
-/// 覆盖确认后的 MD 重跑（M-07/M-11）：重新扫描/规划并写入（overwrite=true）。
 fn resume_md_after_confirm(ui: &AppWindow, state: &RefCell<State>) -> Option<MdJob> {
-    let pending = state.borrow_mut().md_pending.take()?;
+    if ui.get_busy() || ui.get_confirm_kind() != 4 || !ui.get_acknowledge() {
+        return None;
+    }
+    let mut state = state.borrow_mut();
+    if state.close_after {
+        return None;
+    }
+    let confirmation = state.md_pending.as_ref()?.clone();
+    let prepared = confirmation.take_prepared()?;
+    confirmation.log_decision("overwrite_confirmed");
+    let control = Arc::new(Control::default());
+    control.set_planned(u64::try_from(prepared.total()).unwrap_or(u64::MAX));
+    state.control = Some(Arc::clone(&control));
+    state.runtime = RuntimeMode::Md;
+    drop(state);
+    ui.set_runtime_tool(PageKey::Md);
     ui.set_busy(true);
     ui.set_paused(false);
     ui.set_acknowledge(false);
-    ui.set_status("已确认覆盖：正在重新扫描并写入输出".into());
-    let control = Arc::new(Control::default());
-    {
-        let mut s = state.borrow_mut();
-        s.control = Some(Arc::clone(&control));
-        // 覆盖确认重跑是一次新的执行段：耗时从重跑起算（U-03）；close_after 理论上
-        // 必为 false（为 true 时 MdNeedsConfirm 已直接退出），此处一并重置保持不变量。
-        s.close_after = false;
-        s.started = Instant::now();
-        s.runtime = RuntimeMode::Md;
+    ui.set_status("已确认覆盖：正在写入输出".into());
+    Some(MdJob { work: MdWork::Overwrite(prepared), confirmation, control })
+}
+
+/// 返回检查或关闭窗口时丢弃未获授权的写入计划，并记录决定。
+pub(super) fn decline_md_override(ui: &AppWindow, state: &RefCell<State>) {
+    let mut state = state.borrow_mut();
+    if state.control.is_some() || ui.get_confirm_kind() != 4 {
+        return;
     }
-    Some(MdJob {
-        pending,
-        overwrite: true,
-        control,
-    })
+    if let Some(confirmation) = state.md_pending.take() {
+        confirmation.log_decision("overwrite_declined");
+        let status = "MD 整理已取消；未写入输出";
+        super::push_event_log(&mut state.logs, status.to_owned());
+        ui.set_status(status.into());
+        ui.set_log_text(super::log_panel_text(&state.logs).into());
+    }
 }
 
 /// 把 Git 共享进度的 state/stage 两个字段统一置「失败」（G-13 界面可见终态）。
@@ -560,11 +644,11 @@ fn start_git(ui: &AppWindow, state: &RefCell<State>, exit_paused: bool) -> Optio
     {
         let mut s = state.borrow_mut();
         s.git_shared = Some(Arc::clone(&shared));
-        s.md_pending = None;
     }
     ui.set_notice_text("".into());
     ui.set_progress(-1.0);
     ui.set_progress_note("".into());
+    ui.set_runtime_tool(PageKey::Git);
     ui.set_git_state("检查仓库".into());
     // 新任务预检期间不显示上一仓库的分支、文件与重试进度。
     ui.set_git_branch("".into());
@@ -590,28 +674,6 @@ fn split_dialog_directory(entered: &Path, fallback: &Path) -> Option<PathBuf> {
         Some(entered.to_path_buf())
     } else {
         fallback.is_dir().then(|| fallback.to_path_buf())
-    }
-}
-
-fn stop_git_page(
-    control: Option<&Control>,
-    converter: Option<&std::sync::atomic::AtomicBool>,
-    converter_init: Option<&std::sync::atomic::AtomicBool>,
-    runtime: RuntimeMode,
-) -> &'static str {
-    // G-15/H-02：共享任务优先停止；没有共享任务时，再取消转换或初始化。
-    if let Some(control) = control {
-        control.cancel();
-        if runtime == RuntimeMode::Git {
-            "正在停止：等待当前 git 命令结束后不再继续；已成功推送的文件保持成功"
-        } else {
-            "正在取消；当前操作完成后停止，不会继续后续操作"
-        }
-    } else {
-        if let Some(cancel) = converter.or(converter_init) {
-            cancel.store(true, Ordering::Release);
-        }
-        "正在停止转 Markdown；正在取消当前文件"
     }
 }
 
@@ -673,17 +735,14 @@ fn choose_tool_directory(
 }
 
 fn stop_git(ui: Option<&AppWindow>, state: &RefCell<State>) {
-    let status = {
-        let state = state.borrow();
-        stop_git_page(
-            state.control.as_deref(),
-            state.convert_cancel.as_deref(),
-            state.convert_init_cancel.as_deref(),
-            state.runtime,
-        )
-    };
-    if let Some(ui) = ui {
-        ui.set_status(status.into());
+    let state = state.borrow();
+    if state.runtime == RuntimeMode::Git {
+        if let Some(control) = &state.control {
+            control.cancel();
+            if let Some(ui) = ui {
+                ui.set_status("正在停止：等待当前 git 命令结束后不再继续；已成功推送的文件保持成功".into());
+            }
+        }
     }
 }
 
@@ -932,37 +991,42 @@ mod tests {
         let output = root.path().join("merged.md");
         std::fs::write(root.path().join("source.md"), "新内容").unwrap();
         std::fs::write(&output, "旧内容").unwrap();
-        let job = |root: &Path, overwrite| MdJob {
-            pending: MdPending::Merge {
-                root: root.into(),
-                recursive: false,
-                output: output.clone(),
-            },
-            overwrite,
-            control: Arc::new(Control::default()),
+        let pending = |root: &Path| MdPending::Merge {
+            root: root.into(),
+            recursive: false,
+            output: output.clone(),
         };
         let (publish, messages) = mpsc::channel();
-        let (_, records) =
-            record_gui_logs(|| job(root.path(), false).run(|event| publish.send(event).is_ok()));
+        let (confirmation, records) = record_gui_logs(|| {
+            let confirmation = MdConfirmation::new(false);
+            MdJob::preparing(pending(root.path()), confirmation.clone(), Arc::new(Control::default()))
+                .run(|event| publish.send(event).is_ok());
+            confirmation
+        });
         assert!(matches!(
             messages.try_iter().last(),
             Some(Event::MdNeedsConfirm(_))
         ));
         assert!(records
             .iter()
-            .any(|record| record.level == tracing::Level::DEBUG
-                && record
-                    .fields
-                    .get("outcome")
-                    .is_some_and(|value| value == "confirmation_required")));
+            .any(|record| record.level == tracing::Level::INFO
+                && record.fields.get("outcome").is_some_and(|value| value == "confirmation_required")
+                && record.fields.get("detail").is_some_and(|value| value.contains("merged.md"))));
         assert!(records
             .iter()
             .all(|record| record.level != tracing::Level::ERROR));
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "旧内容");
 
         drop(messages);
-        let (_, records) =
-            record_gui_logs(|| job(root.path(), true).run(|event| publish.send(event).is_ok()));
+        let (_, records) = record_gui_logs(|| {
+            confirmation.log_decision("overwrite_confirmed");
+            let job = MdJob {
+                work: MdWork::Overwrite(confirmation.take_prepared().unwrap()),
+                confirmation,
+                control: Arc::new(Control::default()),
+            };
+            job.run(|event| publish.send(event).is_ok());
+        });
         assert!(std::fs::read_to_string(&output).unwrap().contains("新内容"));
         assert!(records
             .iter()
@@ -973,7 +1037,7 @@ mod tests {
                     .is_some_and(|value| value == "gui_closed")));
         assert!(records
             .iter()
-            .any(|record| record.level == tracing::Level::DEBUG
+            .any(|record| record.level == tracing::Level::INFO
                 && record
                     .fields
                     .get("outcome")
@@ -981,7 +1045,11 @@ mod tests {
 
         let (publish, messages) = mpsc::channel();
         let (_, records) = record_gui_logs(|| {
-            job(&root.path().join("missing"), false).run(|event| publish.send(event).is_ok());
+            MdJob::preparing(
+                pending(&root.path().join("missing")),
+                MdConfirmation::new(false),
+                Arc::new(Control::default()),
+            ).run(|event| publish.send(event).is_ok());
         });
         assert!(matches!(messages.try_iter().last(), Some(Event::Failed(_))));
         assert!(records
@@ -1058,16 +1126,24 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "旧输出");
 
-        ui.set_busy(false);
+        ui.set_confirm_kind(4);
         ui.set_paused(true);
         ui.set_acknowledge(true);
-        state.borrow().control.as_ref().unwrap().cancel();
+        // 忙态被转换等其他任务占用时，迟到的确认回调不能启动第二个 worker。
+        confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
+        assert!(pending.md.borrow().is_empty());
+
+        ui.set_busy(false);
         state.borrow_mut().close_after = true;
+        confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
+        assert!(pending.md.borrow().is_empty());
+        assert!(state.borrow().close_after);
+        state.borrow_mut().close_after = false;
+        state.borrow_mut().control = None;
         confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
         let overwrite = pending.md.borrow_mut().pop().unwrap();
         assert!(ui.get_busy() && !ui.get_paused() && !ui.get_acknowledge());
-        assert!(!state.borrow().close_after);
-        assert!(ui.get_status().contains("重新扫描"));
+        assert!(ui.get_status().contains("正在写入输出"));
         confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
         assert!(pending.md.borrow().is_empty());
 
@@ -1079,6 +1155,33 @@ mod tests {
         );
         assert!(std::fs::read_to_string(output).unwrap().contains("原文"));
         assert_eq!(std::fs::read_to_string(source).unwrap(), "原文");
+    }
+
+    #[test]
+    fn returning_for_review_consumes_conflict_and_keeps_existing_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("merged.md");
+        std::fs::write(temp.path().join("a.md"), "原文").unwrap();
+        std::fs::write(&output, "旧产物").unwrap();
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        ui.set_md_input_dir(temp.path().display().to_string().into());
+        ui.set_md_output_dir(temp.path().display().to_string().into());
+        ui.set_md_output_name("merged".into());
+        let job = start_md(&ui, &state, false, false).unwrap();
+        job.run(|event| {
+            if let Event::MdNeedsConfirm(_) = event {
+                state.borrow_mut().control = None;
+                ui.set_busy(false);
+                ui.set_confirm_kind(4);
+            }
+            true
+        });
+        decline_md_override(&ui, &state);
+        assert!(ui.get_status().contains("已取消") && ui.get_status().contains("未写入"));
+        ui.set_acknowledge(true);
+        assert!(resume_md_after_confirm(&ui, &state).is_none());
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "旧产物");
     }
 
     #[test]
@@ -1132,7 +1235,9 @@ mod tests {
         assert!(ui
             .invoke_md_split_size_error(ui.get_md_split_size(), ui.get_md_split_unit())
             .is_empty());
-        assert!(matches!(job.pending, MdPending::Split { input, limit: 512, .. } if input == new));
+        assert!(
+            matches!(job.work, MdWork::Prepare(MdPending::Split { input, limit: 512, .. }) if input == new)
+        );
     }
 
     #[test]
@@ -1160,11 +1265,16 @@ mod tests {
         ui.set_git_retry_wait(10);
         ui.set_git_total(3);
         ui.set_git_done(2);
-        state.borrow_mut().md_pending = Some(MdPending::Merge {
-            root: root.path().into(),
-            recursive: false,
-            output: root.path().join("discarded.md"),
-        });
+        let output = root.path().join("merged.md");
+        std::fs::write(root.path().join("a.md"), "原文").unwrap();
+        std::fs::write(&output, "旧输出").unwrap();
+        let confirmation = MdConfirmation::new(false);
+        MdJob::preparing(
+            MdPending::Merge { root: root.path().into(), recursive: false, output },
+            confirmation.clone(),
+            Arc::new(Control::default()),
+        ).run(|_| true);
+        state.borrow_mut().md_pending = Some(confirmation);
         ui.invoke_git_start();
         let job = pending.git.borrow_mut().pop().unwrap();
         assert!(ui.get_busy());
@@ -1174,6 +1284,8 @@ mod tests {
         assert_eq!(ui.get_git_stage().as_str(), "扫描");
         assert_eq!((ui.get_git_retry(), ui.get_git_retry_wait()), (0, 0));
         assert_eq!((ui.get_git_total(), ui.get_git_done()), (0, 0));
+        ui.set_confirm_kind(4);
+        ui.set_acknowledge(true);
         confirm_md_with(&ui, &state, |job| pending.md.borrow_mut().push(job));
         assert!(pending.md.borrow().is_empty());
 
@@ -1197,24 +1309,30 @@ mod tests {
         );
     }
 
-    fn execute(pending: &MdPending, overwrite: bool, control: &Control) -> Vec<Event> {
+    fn execute(pending: &MdPending, overwrite: bool, control: &Arc<Control>) -> Vec<Event> {
         let events = RefCell::new(Vec::new());
-        execute_md_worker(
-            || {
-                run_md_pending(pending, overwrite, control, &|event| {
-                    events.borrow_mut().push(event)
-                })
-            },
-            |event| {
-                events.borrow_mut().push(event);
-                true
-            },
-        );
+        let confirmation = MdConfirmation::new(matches!(pending, MdPending::Split { .. }));
+        let publish = |event| {
+            events.borrow_mut().push(event);
+            true
+        };
+        if overwrite {
+            let MdPreflight::Ready(work, _) = pending.clone().prepare(control, &|_| {}).unwrap() else {
+                panic!("预检没有可写的输出");
+            };
+            MdJob {
+                work: MdWork::Overwrite(work),
+                confirmation,
+                control: Arc::clone(control),
+            }.run(publish);
+        } else {
+            MdJob::preparing(pending.clone(), confirmation, Arc::clone(control)).run(publish);
+        }
         events.into_inner()
     }
 
     #[test]
-    fn merge_conflict_does_not_write_and_confirmation_rescans_sources() {
+    fn merge_conflict_does_not_write_and_confirmation_uses_the_sorted_sources() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("a.md");
         let output = dir.path().join("out.md");
@@ -1225,30 +1343,39 @@ mod tests {
             recursive: true,
             output: output.clone(),
         };
-        let control = Control::default();
-        let events = execute(&pending, false, &control);
-        assert!(
-            matches!(events.last(), Some(Event::MdNeedsConfirm(text)) if text.contains("不可恢复"))
-        );
+        let control = Arc::new(Control::default());
+        let confirmation = MdConfirmation::new(false);
+        let events = RefCell::new(Vec::new());
+        MdJob::preparing(pending, confirmation.clone(), Arc::clone(&control)).run(|event| {
+            events.borrow_mut().push(event);
+            true
+        });
+        assert!(matches!(events.borrow().last(), Some(Event::MdNeedsConfirm(text))
+            if text.contains("不可恢复")));
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "旧输出");
         assert_eq!(control.completed.load(Ordering::Relaxed), 0);
 
-        std::fs::write(&source, "确认时正文").unwrap();
-        let progress_at_start = std::cell::Cell::new(None);
-        let done = run_md_pending(&pending, true, &control, &|event| {
-            if matches!(event, Event::Status(text) if text == "合并中：1 / 1 个文件") {
+        let progress_at_start = Cell::new(None);
+        let events = RefCell::new(Vec::new());
+        let work = MdWork::Overwrite(confirmation.take_prepared().unwrap());
+        MdJob { work, confirmation, control: Arc::clone(&control) }.run(|event| {
+            if matches!(&event, Event::Status(text) if text == "合并中：1 / 1 个文件") {
                 progress_at_start.set(Some(control.completed.load(Ordering::Relaxed)));
             }
-        })
-        .unwrap();
-        assert!(done.contains("1 个文件"));
+            events.borrow_mut().push(event);
+            true
+        });
+        assert!(
+            matches!(events.borrow().as_slice(), [Event::Status(_), Event::MdDone(done)]
+                if done.contains("1 个文件"))
+        );
         assert_eq!(progress_at_start.get(), Some(0));
         assert_eq!(control.planned(), Some(1));
         assert_eq!(control.completed.load(Ordering::Relaxed), 1);
         let text = std::fs::read_to_string(&output).unwrap();
-        assert!(text.contains("确认时正文"));
+        assert!(text.contains("初始正文"));
         assert!(!text.contains("旧输出"));
-        assert_eq!(std::fs::read_to_string(source).unwrap(), "确认时正文");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "初始正文");
     }
 
     #[test]
@@ -1267,9 +1394,14 @@ mod tests {
             limit: 20,
             out_dir: out_dir.clone(),
         };
-        let control = Control::default();
-        let events = execute(&pending, false, &control);
-        assert!(matches!(events.last(), Some(Event::MdNeedsConfirm(text))
+        let control = Arc::new(Control::default());
+        let confirmation = MdConfirmation::new(true);
+        let events = RefCell::new(Vec::new());
+        MdJob::preparing(pending, confirmation.clone(), Arc::clone(&control)).run(|event| {
+            events.borrow_mut().push(event);
+            true
+        });
+        assert!(matches!(events.borrow().last(), Some(Event::MdNeedsConfirm(text))
             if text.contains("4 个同名分片") && text.contains("doc_001.md") && !text.contains("doc_004.md")));
         assert_eq!(
             std::fs::read_to_string(out_dir.join("doc_001.md")).unwrap(),
@@ -1277,9 +1409,14 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 4);
 
-        let events = execute(&pending, true, &control);
+        let events = RefCell::new(Vec::new());
+        let work = MdWork::Overwrite(confirmation.take_prepared().unwrap());
+        MdJob { work, confirmation, control: Arc::clone(&control) }.run(|event| {
+            events.borrow_mut().push(event);
+            true
+        });
         assert!(
-            matches!(events.last(), Some(Event::MdDone(text)) if text.contains("不超过 20 字节"))
+            matches!(events.borrow().last(), Some(Event::MdDone(text)) if text.contains("不超过 20 字节"))
         );
         let count = std::fs::read_dir(&out_dir).unwrap().count();
         let joined = (1..=count)
@@ -1296,6 +1433,27 @@ mod tests {
     }
 
     #[test]
+    fn split_failed_publish_reports_exactly_the_already_published_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("doc.md");
+        let limit = 4;
+        std::fs::write(&input, "abcdefghijkl").unwrap();
+        std::fs::create_dir(dir.path().join("doc_002.md")).unwrap();
+        let pending = MdPending::Split {
+            input: input.clone(),
+            limit,
+            out_dir: dir.path().into(),
+        };
+        let control = Arc::new(Control::default());
+        let events = execute(&pending, true, &control);
+        assert!(matches!(events.last(), Some(Event::Failed(text))
+            if text.contains("本次已写入 1 片") && text.contains("doc_002.md")));
+        assert_eq!(std::fs::read_to_string(dir.path().join("doc_001.md")).unwrap(), "abcd");
+        assert!(!dir.path().join("doc_003.md").exists());
+        assert_eq!(std::fs::read_to_string(input).unwrap(), "abcdefghijkl");
+    }
+
+    #[test]
     fn confirmed_merge_does_not_replace_a_directory_with_markdown() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out.md");
@@ -1308,7 +1466,7 @@ mod tests {
             recursive: false,
             output: output.clone(),
         };
-        let control = Control::default();
+        let control = Arc::new(Control::default());
         assert!(matches!(
             execute(&pending, true, &control).last(),
             Some(Event::Failed(_))
@@ -1336,7 +1494,7 @@ mod tests {
             limit: 20,
             out_dir: root.into(),
         };
-        let control = Control::default();
+        let control = Arc::new(Control::default());
         let events = execute(&merge, false, &control);
         assert!(matches!(&events[0], Event::Log(text) if text.contains("不递归")));
         assert!(
@@ -1362,6 +1520,8 @@ mod tests {
         }
 
         execute_md_worker(
+            &MdConfirmation::new(false),
+            &control,
             || panic!("内部故障详情"),
             |event| {
                 assert!(
@@ -1445,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn git_stop_cancels_the_active_tool_with_its_own_semantics() {
+    fn git_stop_only_cancels_git_and_leaves_conversion_and_md_alone() {
         use std::sync::atomic::AtomicBool;
         let ui = model();
         let state = Rc::new(RefCell::new(super::super::run::initial_state()));
@@ -1460,9 +1620,10 @@ mod tests {
             state.convert_cancel = Some(Arc::clone(&convert));
             state.convert_init_cancel = Some(Arc::clone(&init));
         }
+        ui.set_status("MD 正在工作".into());
         ui.invoke_git_stop();
-        assert!(ui.get_status().contains("当前操作完成后停止"));
-        assert!(shared.is_cancelled());
+        assert_eq!(ui.get_status().as_str(), "MD 正在工作");
+        assert!(!shared.is_cancelled());
         assert!(!convert.load(Ordering::Acquire));
         assert!(!init.load(Ordering::Acquire));
 
@@ -1475,13 +1636,14 @@ mod tests {
 
         state.borrow_mut().control = None;
         state.borrow_mut().runtime = RuntimeMode::MarkdownConverter;
+        ui.set_status("转换进行中".into());
         ui.invoke_git_stop();
-        assert!(ui.get_status().contains("正在取消当前文件"));
-        assert!(convert.load(Ordering::Acquire));
+        assert_eq!(ui.get_status().as_str(), "转换进行中");
+        assert!(!convert.load(Ordering::Acquire));
         assert!(!init.load(Ordering::Acquire));
         state.borrow_mut().convert_cancel = None;
         ui.invoke_git_stop();
-        assert!(init.load(Ordering::Acquire));
+        assert!(!init.load(Ordering::Acquire));
     }
 
     #[test]

@@ -333,6 +333,33 @@ fn no_download() -> FixtureDownloader {
     }
 }
 
+#[test]
+fn concurrent_initialize_does_not_remove_another_repair_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join(".staging-6d19431df72a493382f6ba09db769c98");
+    fs::create_dir(&staging).unwrap();
+    let archive = staging.join("download.bin");
+    fs::write(&archive, b"in progress").unwrap();
+    let lease = crate::asset_util::take_initialization_lease(root.path()).unwrap();
+
+    let error = super::initialize_with(
+        &AtomicBool::new(false),
+        &mut |_| {},
+        || root.path().to_path_buf(),
+        || panic!("另一个修复仍在进行，不能写入共享资产"),
+        || Err("尚未安装".into()),
+        |_| panic!("未取得共享初始化锁"),
+        &mut no_download(),
+    )
+    .unwrap_err();
+    assert!(error.contains("尚未空闲"), "{error}");
+    assert_eq!(fs::read(archive).unwrap(), b"in progress");
+
+    drop(lease);
+    assert_cancelled_initialize_at(root.path());
+    assert!(!staging.exists(), "持有者退出后能清理历史暂存");
+}
+
 fn assert_cancelled_initialize_at(root: &Path) {
     let result = super::initialize_with(
         &AtomicBool::new(true),
@@ -666,7 +693,9 @@ fn initialization_removes_staging_but_keeps_notice_when_optional_asset_fails() {
     assert!(error.contains("下载内容校验失败"), "{error}");
     assert_eq!(fs::read(&notice).expect("许可证未被替换"), b"current notices");
     assert!(!root.join("data.bin").exists());
-    assert_eq!(fs::read_dir(root).expect("仅保留许可证目录").count(), 1);
+    assert!(fs::read_dir(root).unwrap().all(|entry| {
+        !entry.unwrap().file_name().to_string_lossy().starts_with(".staging-")
+    }));
 }
 
 #[test]
@@ -740,6 +769,8 @@ fn missing_or_corrupt_archive_member_is_not_installed() {
         .expect_err("不能把归档内未通过校验的成员落位");
         assert!(error.contains("model-archive 成员 model.onnx 校验失败"), "{error}");
         assert_eq!(fs::read(dir.join("model.onnx")).expect("旧模型保留"), b"old-model");
-        assert_eq!(fs::read_dir(dir).expect("仅剩原模型").count(), 1);
+        assert!(fs::read_dir(dir).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".staging-")
+        }));
     }
 }

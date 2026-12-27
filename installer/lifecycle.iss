@@ -3,9 +3,10 @@ const
   ParentPrefix = '/JchUpdateParent=';
   LeasePrefix = '/JchUpdateLease=';
   SourcePrefix = '/JchUpdateSource=';
+  InstallSourcePrefix = '/JchInstallSource=';
 var
-  PublicSource, WorkerDir, ShortVolume: String;
-  Installed, RootReady, DeployDiskFull: Boolean;
+  PublicSource, WorkerDir, ShortLocation, OriginalRoot: String;
+  Installed, RootReady, DeployDiskFull, StrictRoot: Boolean;
 
 procedure StartAttempt;
 begin
@@ -39,6 +40,8 @@ begin
     else if Pos(ParentPrefix, Arg) = 1 then Parent := Copy(Arg, Length(ParentPrefix) + 1, Length(Arg))
     else if Pos(LeasePrefix, Arg) = 1 then HandoffDir := Copy(Arg, Length(LeasePrefix) + 1, Length(Arg))
     else if Pos(SourcePrefix, Arg) = 1 then PublicSource := Copy(Arg, Length(SourcePrefix) + 1, Length(Arg))
+    else if Pos(InstallSourcePrefix, Arg) = 1 then OriginalRoot := Copy(Arg, Length(InstallSourcePrefix) + 1, Length(Arg))
+    else if SameText(Arg, '/JchInstallStrictRoot') then StrictRoot := True
     else if SameText(Arg, '/FORCECLOSEAPPLICATIONS') or SameText(Arg, '/CLOSEAPPLICATIONS') or
       SameText(Arg, '/RESTARTAPPLICATIONS') or (Pos('/LOADINF=', Uppercase(Arg)) = 1) then Exit;
   end;
@@ -60,15 +63,17 @@ begin
   Result := GetSpaceOnDisk64(Path, FreeBytes, TotalBytes) and (FreeBytes < Required);
   if Result then
   begin
-    ShortVolume := ExtractFileDrive(Path) + '\';
+    ShortLocation := Path;
     Log(Format('空间不足：位置=%s 可用=%d 需要=%d', [Path, FreeBytes, Required]));
   end;
 end;
 
 function SelectRoot(const Target: String): Boolean;
 var
-  Probe: String;
-  Reason: Integer;
+  Probe, TestFile: String;
+  Reason, Handle: Integer;
+  Written: Cardinal;
+  Value: Byte;
 begin
   Result := False;
   try
@@ -79,7 +84,7 @@ begin
     begin
       Reason := DLLGetLastError;
       Log(Format('安装位置不可用：位置=%s Windows=%d：%s', [InstallRoot, Reason, SysErrorMessage(Reason)]));
-      if (Reason = 112) or (Reason = 39) then ShortVolume := ExtractFileDrive(InstallRoot) + '\';
+      if (Reason = 112) or (Reason = 39) then ShortLocation := InstallRoot;
       Exit;
     end;
     if SpaceShort(InstallRoot, ExpectedBytes) then Exit;
@@ -88,11 +93,29 @@ begin
     begin
       Reason := DLLGetLastError;
       Log(Format('无法创建暂存目录：位置=%s Windows=%d：%s', [Probe, Reason, SysErrorMessage(Reason)]));
-      if (Reason = 112) or (Reason = 39) then ShortVolume := ExtractFileDrive(InstallRoot) + '\';
+      if (Reason = 112) or (Reason = 39) then ShortLocation := InstallRoot;
+      Exit;
+    end;
+    TestFile := Probe + '\.write-test';
+    Handle := OpenForReplacement(TestFile, $40000000, 0, 0, 1, $04000100, 0);
+    Reason := 0;
+    if Handle = -1 then Reason := DLLGetLastError
+    else
+    begin
+      Value := 0;
+      if not WriteProbeByte(Handle, Value, 1, Written, 0) then Reason := DLLGetLastError
+      else if Written <> 1 then Reason := 29;
+      ReleaseFileHandle(Handle);
+    end;
+    if Reason <> 0 then
+    begin
+      Log(Format('安装位置无法写入文件：%s（Windows %d）', [Probe, Reason]));
+      if (Reason = 112) or (Reason = 39) then ShortLocation := InstallRoot;
+      RemoveDir(Probe);
       Exit;
     end;
     StageDir := Probe;
-    ShortVolume := '';
+    ShortLocation := '';
     Result := True;
   except
     Log('更换安装位置：' + GetExceptionMessage);
@@ -113,16 +136,21 @@ begin
 #else
   Fallback := ExpandConstant('{localappdata}\Programs\秒启工具箱');
 #endif
-  if not RootReady and not SameInstallPath(Target, Fallback) then RootReady := SelectRoot(Fallback);
-  if not RootReady then RootReady := SelectRoot(Fallback + '-' + IntToStr(InstallerPid));
+  if not StrictRoot then
+  begin
+    if not RootReady and not SameInstallPath(Target, Fallback) then RootReady := SelectRoot(Fallback);
+    if not RootReady then RootReady := SelectRoot(Fallback + '-' + IntToStr(InstallerPid));
 #ifndef ReviewRemediationRoot
-  if not RootReady then RootReady := SelectRoot(ExpandConstant('{localappdata}\秒启工具箱-') + IntToStr(InstallerPid));
-  if not RootReady then RootReady := SelectRoot(ExpandConstant('{userappdata}\秒启工具箱-') + IntToStr(InstallerPid));
-  if not RootReady then RootReady := SelectRoot(ExpandConstant('{userpf}\秒启工具箱-') + IntToStr(InstallerPid));
+    if not RootReady then RootReady := SelectRoot(ExpandConstant('{localappdata}\秒启工具箱-') + IntToStr(InstallerPid));
+    if not RootReady then RootReady := SelectRoot(ExpandConstant('{userappdata}\秒启工具箱-') + IntToStr(InstallerPid));
+    if not RootReady then RootReady := SelectRoot(ExpandConstant('{userpf}\秒启工具箱-') + IntToStr(InstallerPid));
 #endif
+  end;
   if not RootReady then Exit;
   WizardForm.DirEdit.Text := InstallRoot;
-  ResolveUpgradeSource(Target);
+  if OriginalRoot = '' then OriginalRoot := Target;
+  ResolveUpgradeSource(OriginalRoot);
+  ReadEntryOrigin(PreviousDir, EntryRoot, EntryDir, EntryUninstaller);
 #ifdef ReviewRemediationRoot
   Cli := ExpandConstant('{#ReviewRemediationRoot}\WindowsApps\jchocr.exe');
 #else
@@ -151,8 +179,10 @@ begin
     end;
     WizardForm.DirEdit.Text := InstallRoot;
     ResolveUpgradeSource(Requested);
+    ReadEntryOrigin(PreviousDir, EntryRoot, EntryDir, EntryUninstaller);
     RememberCli;
   end;
+  WriteMarker(WorkerDir + 'deployment-root', InstallRoot);
   SelectedDesktop := WizardIsTaskSelected('desktopicon');
   SelectedQuickLaunch := WizardIsTaskSelected('quicklaunchicon');
   if not ExistingInstall then
@@ -175,6 +205,7 @@ begin
     Log('无法核实旧文件已释放，整套切换：' + Failure);
     IsolatedInstall := True;
   end;
+  KeepCliOwnershipBeforeDeploy;
 end;
 
 procedure PreservePriorJournal;
@@ -253,13 +284,9 @@ begin
   except
     Log('保留已核验的整套编号目录：' + GetExceptionMessage);
   end;
-  if Candidate = 'invalid_manifest' then
-  begin
-    Log('整包发布清单未通过，拒绝发布暂存目录：' + StageDir);
-    Candidate := '';
-    ActiveDir := '';
-    Exit;
-  end;
+  if not SameInstallPath(Candidate, StageDir) and
+    ((Mode = 'isolate') or not SameInstallPath(Candidate, Destination)) then
+    RaiseException('整包发布尚未确认实际落位：' + Candidate);
   // 辅助程序未能回写时绝不能把已被移动或不完整的目录当成成功。
   BuildFilePlan;
   VerifyPackage;
@@ -267,14 +294,18 @@ begin
   begin
     if not WriteMarker(ActiveDir + '\.jchtools-previous-runtime', PreviousDir) then
       if not SameRoot or not WriteMarker(InstallRoot + '\.jchtools-previous-runtime', PreviousDir) then
-        Log('未写入旧后台归属记录，安装继续：' + ActiveDir);
+        RaiseException('无法保存前序程序目录，未切换新版入口：' + ActiveDir);
   end;
   if SameRoot then PreservePriorJournal;
   if FileOrDirExists(InstallRoot + '\' + TxDirName + '\unfinished') then
     Log('旧版维护记录仍保留在原处，继续使用已核实的新版目录。');
   PublishEntries;
   Installed := FileExists(ActiveDir + '\' + DesktopExe) and
-    (ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir) or ShortcutHasTarget(MainLink, ActiveDir + '\' + DesktopExe));
+    ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir);
+#ifndef ReviewRemediationRoot
+  Installed := Installed and ShortcutHasTarget(VerifiedMainLink, ActiveDir + '\' + DesktopExe) and
+    WriteMarker(WorkerDir + 'verified-start-link', VerifiedMainLink);
+#endif
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -288,8 +319,8 @@ begin
   ReleaseLease;
   if Installed then
   begin
-    if IsolatedInstall or not CanLaunch then WriteMarker(WorkerDir + 'no-launch', Attempt);
-    WriteMarker(WorkerDir + 'installed.result', ActiveDir + '\' + DesktopExe);
+    if (not IsolatedInstall and CanLaunch) or WriteMarker(WorkerDir + 'no-launch', Attempt) then
+      WriteMarker(WorkerDir + 'installed.result', ActiveDir + '\' + DesktopExe);
   end;
 end;
 
@@ -297,12 +328,19 @@ procedure DeinitializeSetup;
 begin
   ReleaseLease;
   // 只有明确的磁盘空间不足证据才写入空间错误；其他失败不据此推断。
-  if (not Installed) and (ShortVolume = '') and DeployDiskFull then
-    ShortVolume := ExtractFileDrive(InstallRoot) + '\';
-  if not Installed and (ShortVolume <> '') then
+  if not Installed then
   begin
-    WriteMarker(WorkerDir + 'disk-volume', ShortVolume);
-    WriteMarker(WorkerDir + 'installed.result', 'disk_full');
+    if DeployDiskFull then
+    begin
+      WriteMarker(WorkerDir + 'disk-volume', ExpandConstant('{tmp}'));
+      WriteMarker(WorkerDir + 'installed.result', 'temporary_disk_full');
+    end
+    else if ShortLocation <> '' then
+    begin
+      WriteMarker(WorkerDir + 'disk-volume', ShortLocation);
+      WriteMarker(WorkerDir + 'installed.result', 'disk_full');
+    end
+    else if not RootReady then WriteMarker(WorkerDir + 'installed.result', 'destination_unwritable');
   end;
   if (StageDir <> '') and not SameInstallPath(StageDir, ActiveDir) then RemoveDir(StageDir);
   Log(Format('安装终态：尝试=%s 版本={#Version} 实际目录=%s', [Attempt, ActiveDir]));
@@ -326,24 +364,42 @@ begin
   Log('已移除本安装登记：' + Key + ' / ' + Name);
 end;
 
-procedure RemoveActivation;
-var Protocol: String;
+function CheckedEntryValue(const Key, Name: String): String;
+var Present: Boolean;
 begin
+  if not ReadStringValue(Key, Name, Present, Result) or (Present and (Result = '')) then
+    RaiseException('无法核实入口登记：' + Key + ' / ' + Name);
+end;
+
+procedure InspectActivation(var ProtocolTarget, IconTarget: String);
+begin
+  ProtocolTarget := CheckedEntryValue('{#UpdateProtocolKey}\shell\open\command', '');
+  IconTarget := CheckedEntryValue('{#UpdateAppIdKey}', 'IconUri');
+end;
+
+procedure RemoveActivation;
+var Protocol, ProtocolTarget, IconTarget: String;
+begin
+  InspectActivation(ProtocolTarget, IconTarget);
   Protocol := '{#UpdateProtocolKey}\shell\open\command';
-  if ValueMatches(Protocol, '', ActivationCommand(ActiveDir)) then
+  if (ProtocolTarget <> '') and (SameText(ProtocolTarget, ActivationCommand(ActiveDir)) or
+    ((EntryDir <> '') and (SameText(ProtocolTarget, ActivationCommand(EntryDir)) or
+    SameText(ProtocolTarget, ActivationCommand(EntryRoot))))) then
   begin
     RemoveOwnedValue('{#UpdateProtocolKey}', '', 'URL:秒启工具箱更新');
     RemoveOwnedValue('{#UpdateProtocolKey}', 'URL Protocol', '');
-    RemoveOwnedValue(Protocol, '', ActivationCommand(ActiveDir));
+    RemoveOwnedValue(Protocol, '', ProtocolTarget);
     RegDeleteKeyIfEmpty(HKCU, Protocol);
     RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}\shell\open');
     RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}\shell');
     RegDeleteKeyIfEmpty(HKCU, '{#UpdateProtocolKey}');
   end;
-  if ValueMatches('{#UpdateAppIdKey}', 'IconUri', ActiveDir + '\' + DesktopExe) then
+  if (IconTarget <> '') and (SameText(IconTarget, ActiveDir + '\' + DesktopExe) or
+    ((EntryDir <> '') and (SameText(IconTarget, EntryDir + '\' + DesktopExe) or
+    SameText(IconTarget, EntryRoot + '\' + DesktopExe)))) then
   begin
     RemoveOwnedValue('{#UpdateAppIdKey}', 'DisplayName', '秒启工具箱');
-    RemoveOwnedValue('{#UpdateAppIdKey}', 'IconUri', ActiveDir + '\' + DesktopExe);
+    RemoveOwnedValue('{#UpdateAppIdKey}', 'IconUri', IconTarget);
     RegDeleteKeyIfEmpty(HKCU, '{#UpdateAppIdKey}');
   end;
 end;
@@ -351,7 +407,7 @@ end;
 function OwnsInstalledFile(I: Integer): Boolean;
 begin
   if Files[I].Kind = ExternalCli then
-    Result := (Files[I].Digest <> '') and CheckCliOwnership(False) and (CliMatchedDigest = Files[I].Digest)
+    Result := (Files[I].Digest <> '') and CheckCliOwnership and (CliMatchedDigest = Files[I].Digest)
   else
     Result := FileExists(Files[I].Path) and ((PayloadAttributes(Files[I].Path) and $410) = 0) and
       (DigestOf(Files[I].Path) = Files[I].Digest);
@@ -361,11 +417,15 @@ procedure RemoveInstalledFiles;
 var
   I: Integer;
   Size: Int64;
-  Path, Parent, Target, Uninstaller, Marker, PreflightPending: String;
+  Path, Parent, Target, Uninstaller, Marker, PreflightPending, RegisteredCli: String;
+  ProtocolTarget, IconTarget: String;
   CliWritable: Boolean;
 begin
   CliWritable := False;
   Marker := ActiveDir + '\.jchtools-cli-pending';
+  RegisteredCli := ExistingValue('{#InstallLocationKey}', CliOwnerValue);
+  InspectActivation(ProtocolTarget, IconTarget);
+  ApplyAutostart('check-uninstall');
   // 先核实全部文件占用，再改变任何入口或删除文件。
   for I := 0 to GetArrayLength(Files) - 1 do
     if OwnsInstalledFile(I) then
@@ -383,7 +443,7 @@ begin
 #ifndef ReviewRemediationRoot
   Target := ActiveDir + '\' + DesktopExe;
   Uninstaller := ExpandConstant('{uninstallexe}');
-  RetireShortcut(MainLink, Target);
+  for I := 0 to 64 do RetireShortcut(StartLinkCandidate(I), Target);
   RetireShortcut(DesktopLink, Target);
   RetireShortcut(QuickLink, Target);
   RetireShortcut(OldMainLink, Target);
@@ -410,8 +470,6 @@ begin
           if not DeleteFile(Marker) then RaiseException('无法移除本安装命令待处理记录：' + Marker);
           Log('已移除本安装命令待处理记录：' + Marker);
         end;
-        if PayloadAttributes(Cli) = $FFFFFFFF then
-          RemoveOwnedValue('{#InstallLocationKey}', CliOwnerValue, CliMatchedOwner);
       end;
     end
     else if ((Files[I].Kind = PayloadFile) or (Files[I].Kind = ExternalCli) or (Files[I].Kind = InstallMarker)) and FileExists(Path) then
@@ -423,6 +481,9 @@ begin
       Parent := ExtractFileDir(Files[I].Path);
       while not SameInstallPath(Parent, ActiveDir) and RemoveDir(Parent) do Parent := ExtractFileDir(Parent);
     end;
+  // 文件归属与登记归属独立：外部文件已变更也要收回属于本安装的登记。
+  if (RegisteredCli <> '') and ValueMatches('{#InstallLocationKey}', 'InstallDir', ActiveDir) then
+    RemoveOwnedValue('{#InstallLocationKey}', CliOwnerValue, RegisteredCli);
   RemoveOwnedValue('{#InstallLocationKey}', 'InstallDir', ActiveDir);
   RegDeleteKeyIfEmpty(HKCU, '{#InstallLocationKey}');
   RemoveDir(ActiveDir);
@@ -446,7 +507,8 @@ begin
     if FileExists(InstallRoot + '\' + TxDirName + '\unfinished') then
       RaiseException('安装还未恢复完整，请先用同一安装包修复，再重新卸载。');
     PreviousDir := ActiveDir;
-    CliOwned := CheckCliOwnership(False);
+    ReadEntryOrigin(ActiveDir, EntryRoot, EntryDir, EntryUninstaller);
+    CliOwned := CheckCliOwnership;
     CliRemovalDigest := CliMatchedDigest;
     Failure := BeginLease(True, CliOwned);
     if Failure <> '' then RaiseException(Failure);

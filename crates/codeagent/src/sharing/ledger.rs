@@ -159,15 +159,14 @@ impl Ledger {
         employee: &str,
         day: i32,
     ) -> Result<(), String> {
-        self.center_write(attempt, "记录尝试", |db| {
+        // 记录成功才允许节点提交上游请求；写入失败不代表真实用量缺失。
+        self.run("记录尝试", |db| {
             db.execute(
-                "INSERT INTO attempts(id, node, employee, day) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO attempts(id, node, employee, day) VALUES (?1, ?2, ?3, ?4)",
                 params![bytes(&attempt), bytes(&id), employee, day],
             )?;
-            Ok(true)
-        })?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn settle(&self, attempt: Uuid, id: Uuid, tokens: Totals) -> Result<(), String> {
@@ -221,7 +220,7 @@ impl Ledger {
         }
     }
 
-    /// 中心恢复探测的用量只保留节点实际消耗，不计工号、客户调用、缺失或性能样本。
+    /// 独立保留恢复探测的实际用量，不计对外贡献、客户调用、缺失或性能样本。
     pub(super) fn probe(
         &self,
         attempt: Uuid,
@@ -229,7 +228,7 @@ impl Ledger {
         day: i32,
         tokens: Option<Totals>,
     ) -> Result<(), String> {
-        let accepted = self.center_write(attempt, "记录恢复探测用量", |db| {
+        let write = |db: &mut Connection| {
             let changed = db.execute(
                 "INSERT INTO probe_usage(id, node, day, input, output, total)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -249,7 +248,12 @@ impl Ledger {
                 params![bytes(&attempt), bytes(&id)],
                 |row| row.get(0),
             )?)
-        })?;
+        };
+        let accepted = if tokens.is_none() {
+            self.run("登记恢复探测", write)?
+        } else {
+            self.center_write(attempt, "记录恢复探测用量", write)?
+        };
         if accepted {
             Ok(())
         } else {
@@ -479,11 +483,8 @@ fn read_range(db: &Connection, (from, to): (i32, i32), labels: &[NodeLabel]) -> 
     }
     sort_usage(&mut employees);
     let mut stmt = db.prepare(
-        "SELECT node, SUM(input), SUM(output), SUM(total) FROM (
-             SELECT node, day, input, output, total FROM node_stats
-             UNION ALL
-             SELECT node, day, input, output, total FROM probe_usage
-         ) WHERE day BETWEEN ?1 AND ?2 AND total IS NOT NULL GROUP BY node ORDER BY node",
+        "SELECT node, SUM(input), SUM(output), SUM(total) FROM node_stats
+         WHERE day BETWEEN ?1 AND ?2 AND total IS NOT NULL GROUP BY node ORDER BY node",
     )?;
     let mut rows = stmt.query(params![from, to])?;
     let mut summed = rows.next()?.map(node_totals).transpose()?;

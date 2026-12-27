@@ -1,6 +1,5 @@
 use super::cleanup::final_empty_cleanup;
 use super::hash::hash_candidates;
-use super::planning::dir_recheck_empty;
 use super::test_support::Fixture;
 use super::*;
 use jchtools_file_core::{hash_cache::HashCache, model::Snapshot};
@@ -86,10 +85,21 @@ fn dir_recheck_empty_matches_disk_reality() {
     fs::write(nonempty.join("f.txt"), b"x").unwrap();
     let file = root.join("plain.txt");
     fs::write(&file, b"x").unwrap();
-    assert!(!dir_recheck_empty(&root.join("missing")).unwrap());
-    assert!(!dir_recheck_empty(&file).unwrap());
-    assert!(dir_recheck_empty(&empty).unwrap());
-    assert!(!dir_recheck_empty(&nonempty).unwrap());
+    let task = prepare_at(&root, Config::default(), TaskContext::default(), &temp.path().join("state")).unwrap();
+    assert_eq!(task.summary.planned_empty, 2);
+    let db = Database::open_existing(&task.directory).unwrap();
+    let actions = db.actions_page(0, 100).unwrap();
+    for action in actions {
+        if action.kind == ActionKind::Move {
+            db.set_selected(action.id, false).unwrap();
+        }
+    }
+    recompute_plan(&task.directory).unwrap();
+    apply(&task.directory, TaskContext::default()).unwrap();
+    assert!(!root.join("missing").exists());
+    assert_eq!(fs::read(file).unwrap(), b"x");
+    assert!(!empty.exists());
+    assert!(nonempty.join("f.txt").is_file());
 }
 
 #[test]
@@ -104,6 +114,10 @@ fn final_cleanup_removes_empty_chains_but_keeps_git_tree_and_files() {
     fs::write(root.join("proj/.git/HEAD"), b"ref").unwrap();
     fs::create_dir_all(root.join("proj/empty-sub")).unwrap();
     final_empty_cleanup(&mut job, None).unwrap();
+    assert_eq!(
+        job.context.control.organizer_progress(),
+        Some(jchtools_file_core::control::OrganizerProgress::EmptyCleanup { deleted: 3 })
+    );
     assert!(!root.join("a").exists(), "实空目录链应自底向上删除");
     assert!(root.join("keep/file.txt").is_file());
     assert!(
@@ -127,7 +141,7 @@ fn hash_candidates_deactivates_missing_files_without_failing() {
     for (index, rel) in ["x/a.txt", "y/a.txt"].into_iter().enumerate() {
         let snapshot = Snapshot {
             size: 4,
-            modified_ns: 1,
+            modified_ns: Some(1),
             created_ns: None,
             identity: identity(u64::try_from(index).unwrap() + 1),
             links: 1,
@@ -136,6 +150,10 @@ fn hash_candidates_deactivates_missing_files_without_failing() {
         job.db.insert_file(rel, name, name, &snapshot).unwrap();
     }
     hash_candidates(&mut job).unwrap();
+    assert_eq!(
+        job.context.control.organizer_progress(),
+        Some(jchtools_file_core::control::OrganizerProgress::Hash { done: 2, total: 2 })
+    );
     assert_eq!(job.summary.errors, 2, "两项缺失文件各计一次哈希失败");
     assert!(job.db.file(1).unwrap().hash.is_none());
     let inactive: i64 = job
@@ -173,6 +191,49 @@ fn second_prepare_reuses_cross_run_hash_cache() {
         "跨运行缓存命中后不得重读文件内容"
     );
     assert!(state.join("hash-cache.sqlite3").is_file());
+}
+
+#[test]
+fn cold_hashes_two_hard_links_once_without_deleting_either_link() {
+    let fixture = Fixture::new();
+    let payload = b"same physical file";
+    let first = fixture.write("a/report.txt", payload, 10);
+    let alias = fixture.root.join("b/report.txt");
+    fs::create_dir(alias.parent().unwrap()).unwrap();
+    fs::hard_link(first, alias).unwrap();
+    let config = Config { hash_workers: 1, ..Config::default() };
+    for expected_read in [u64::try_from(payload.len()).unwrap(), 0] {
+        let context = TaskContext::default();
+        let task = prepare_at(&fixture.root, config.clone(), context.clone(), &fixture.state).unwrap();
+        assert_eq!(context.control.read_bytes.load(Ordering::Relaxed), expected_read);
+        assert_eq!(task.summary.planned_delete, 0);
+        assert_eq!(task.summary.errors, 0);
+        let db = Database::open_existing(&task.directory).unwrap();
+        assert_eq!(db.file(1).unwrap().hash, db.file(2).unwrap().hash);
+        assert!(db.file(1).unwrap().hash.is_some());
+    }
+}
+
+#[test]
+fn unknown_mtime_misses_persistent_cache_but_uses_full_hash_for_duplicate_group() {
+    let fixture = Fixture::new();
+    let mut job = fixture.job(Config::default());
+    job.db.set("state_dir", &fsutil::path_string(&fixture.state).unwrap()).unwrap();
+    fixture.write("old/report.txt", b"same", 10);
+    fixture.write("new/report.txt", b"same", 20);
+    scan(&mut job, false, &fixture.state, None).unwrap();
+    let database = &job.db.conn;
+    database.execute("UPDATE files SET mtime=NULL WHERE rel='old/report.txt'", []).unwrap();
+    let unknown: String = database.query_row("SELECT identity FROM files WHERE mtime IS NULL", [], |row| row.get(0)).unwrap();
+    let cache = HashCache::open(&fixture.state).unwrap();
+    cache.store(&[(unknown.clone(), 4, 0, "stale".into())]).unwrap();
+    hash_candidates(&mut job).unwrap();
+    planner::build(&mut job).unwrap();
+    let deletions = job.db.actions_page_filtered(0, 10, Some("delete")).unwrap();
+    assert_eq!(deletions.len(), 1);
+    assert_eq!(deletions[0].source, "old/report.txt");
+    assert_eq!(job.context.control.read_bytes.load(Ordering::Relaxed), 8);
+    assert_eq!(cache.lookup(&unknown, 4, 0).unwrap().as_deref(), Some("stale"));
 }
 
 #[test]
@@ -231,7 +292,7 @@ fn cache_open_lookup_or_store_failure_keeps_dedup_plan_correct() {
         for (id, rel) in [(1, "a/report.txt"), (2, "b/report.txt"), (3, "c/report.txt")] {
             job.db.conn.execute(
                 "UPDATE files SET identity=?1 WHERE rel=?2",
-                (format!("1:0:{id}"), rel),
+                (if cfg!(windows) { format!("1:0:{id}") } else { format!("1:{id}") }, rel),
             ).unwrap();
         }
         hash_candidates(&mut job).unwrap();

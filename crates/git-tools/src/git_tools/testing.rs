@@ -7,7 +7,9 @@ use super::command::{GitOutput, GitRunner};
 use super::status::RepoInfo;
 use anyhow::Result;
 use jchtools_file_core::control::Control;
-use std::{cell::RefCell, collections::VecDeque, path::Path, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell}, collections::VecDeque, path::{Path, PathBuf}, rc::Rc,
+};
 
 pub(super) enum Resp {
     Out(GitOutput),
@@ -20,6 +22,7 @@ pub(super) struct FakeGit {
     queue: RefCell<VecDeque<Entry>>,
     calls: RefCell<Vec<Vec<String>>>,
     hook: RefCell<Option<Rc<dyn Fn(&[String])>>>,
+    state: OnceCell<tempfile::TempDir>,
 }
 
 impl FakeGit {
@@ -28,6 +31,7 @@ impl FakeGit {
             queue: RefCell::new(entries.into()),
             calls: RefCell::new(Vec::new()),
             hook: RefCell::new(None),
+            state: OnceCell::new(),
         }
     }
 
@@ -62,11 +66,35 @@ impl FakeGit {
 }
 
 impl GitRunner for FakeGit {
+    fn recovery_file(&self, _cwd: &Path) -> Result<PathBuf> {
+        Ok(self.state.get_or_init(|| tempfile::tempdir().unwrap()).path().join(super::recovery::STATE_FILE))
+    }
+
     fn run(&self, cwd: &Path, args: &[&str]) -> Result<GitOutput> {
         let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         self.calls.borrow_mut().push(owned.clone());
         if let Some(hook) = self.hook.borrow().as_ref() {
             hook(&owned);
+        }
+        // 异常/覆盖用例显式提供探测结果；常规场景默认配置未设置、索引干净。
+        if self.queue.borrow().front().and_then(|(expected, _)| expected.as_ref()) != Some(&owned) {
+            let standard = match args {
+                ["config", "--bool", "--get", "push.followTags"] => Some(output(false, Some(1), "", "")),
+                ["diff", "--cached", "--quiet", "--exit-code"]
+                | ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"] => Some(output(true, Some(0), "", "")),
+                ["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"] => {
+                    let after_merge = self.calls.borrow().iter().rev().find_map(|call| match call.first().map(String::as_str) {
+                        Some("merge") => Some(true),
+                        Some("fetch") => Some(false),
+                        _ => None,
+                    }).unwrap_or(false);
+                    Some(output(after_merge, Some(i32::from(u8::from(!after_merge))), "", ""))
+                }
+                _ => None,
+            };
+            if let Some(out) = standard {
+                return Ok(out);
+            }
         }
         let (expected, resp) = self
             .queue
@@ -114,6 +142,14 @@ pub(super) fn fail(args: &[&str], code: i32, stderr: &str) -> Entry {
         expect(args),
         Resp::Out(output(false, Some(code), "", stderr)),
     )
+}
+
+pub(super) fn rejected_push() -> Entry {
+    any_fail(1, "!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\n", "")
+}
+
+pub(super) fn checked_message(path: &str) -> Entry {
+    ok(&["log", "-1", "--format=format:%H%x00%B", "HEAD", "--"], &format!("a1\0update: {path}\n"))
 }
 
 pub(super) fn any_fail(code: i32, stdout: &str, stderr: &str) -> Entry {

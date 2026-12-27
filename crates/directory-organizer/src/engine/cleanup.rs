@@ -1,14 +1,16 @@
 use anyhow::Result;
 use jchtools_file_core::{
     config::DeleteMode,
+    control::{Control, TaskCancelled},
     fsutil,
     platform::{self, DeleteResult},
     rules,
     scan::{special_prefixes, ScopeFilter},
-    task::{observe, Job},
+    model::ActionKind,
+    task::{observe, Job, QUARANTINE_DIR_NAME},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -24,6 +26,8 @@ pub(super) fn final_empty_cleanup(job: &mut Job, protected: Option<&Path>) -> Re
     let control = job.context.control.clone();
     observe("final_empty_cleanup", Some(&control), |stage| {
         *stage = "empty_directory_sweep";
+        control.begin_organizer_empty_cleanup();
+        job.context.status("复查并清理实际空目录");
         let deleted_before = job.summary.deleted;
         let result: Result<()> = (|| {
             job.context.control.checkpoint()?;
@@ -69,10 +73,18 @@ pub(super) fn final_empty_cleanup(job: &mut Job, protected: Option<&Path>) -> Re
                 let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
+            let kind = serde_json::to_string(&ActionKind::EmptyDirectory)?;
+            let mut planned: HashMap<String, (i64, bool)> = {
+                let mut statement = job.db.conn.prepare(
+                    "SELECT source,id,state='pending' FROM actions WHERE kind=?1 AND state IN ('pending','skipped')",
+                )?;
+                let rows = statement.query_map([kind], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
             let mut stack: Vec<SweepFrame> = Vec::new();
             // 选定根目录本身绝不删除（H-05）：它的条目决定深度 1 的候选。
             let (children, keep, notes) =
-                sweep_entries(&scope_filter, recursive, &created_dirs, &job.root, "");
+                sweep_entries(&scope_filter, recursive, &created_dirs, &job.root, "", &control)?;
             for note in notes {
                 job.summary.errors += 1;
                 job.log("清理", "", "", "跳过", &note, 0)?;
@@ -91,7 +103,12 @@ pub(super) fn final_empty_cleanup(job: &mut Job, protected: Option<&Path>) -> Re
                     let (path, rel) = stack[index].children[stack[index].next].clone();
                     stack[index].next += 1;
                     let (children, keep, notes) =
-                        sweep_entries(&scope_filter, recursive, &created_dirs, &path, &rel);
+                        sweep_entries(&scope_filter, recursive, &created_dirs, &path, &rel, &control)?;
+                    if !notes.is_empty() {
+                        if let Some((id, _)) = planned.remove(&rel) {
+                            job.db.mark_action(id, "failed")?;
+                        }
+                    }
                     for note in notes {
                         job.summary.errors += 1;
                         job.log("清理", &rel, "", "跳过", &note, 0)?;
@@ -113,11 +130,29 @@ pub(super) fn final_empty_cleanup(job: &mut Job, protected: Option<&Path>) -> Re
                     continue;
                 }
                 job.context.control.checkpoint()?;
-                if !sweep_remove(job, &frame)? {
+                let errors = job.summary.errors;
+                let removed = sweep_remove(job, &frame)?;
+                if let Some((id, pending)) = planned.remove(&frame.rel) {
+                    if removed {
+                        job.db.mark_action(id, "done")?;
+                    } else if job.summary.errors != errors {
+                        job.db.mark_action(id, "failed")?;
+                    } else if pending {
+                        job.db.mark_action(id, "skipped")?;
+                        job.summary.skipped += 1;
+                    }
+                }
+                if !removed {
                     // 目录没能删除（非空/失败/超出范围）：父目录因此不算实际为空。
                     if let Some(parent) = stack.last_mut() {
                         parent.keep = true;
                     }
+                }
+            }
+            for (id, pending) in planned.into_values() {
+                if pending {
+                    job.db.mark_action(id, "skipped")?;
+                    job.summary.skipped += 1;
                 }
             }
             anyhow::ensure!(
@@ -145,6 +180,7 @@ fn sweep_remove(job: &mut Job, frame: &SweepFrame) -> Result<bool> {
     match platform::remove(&frame.path, DeleteMode::Permanent, &job.context.control) {
         Ok(DeleteResult::Permanent) => {
             job.summary.deleted += 1;
+            job.context.control.advance_organizer_phase(1);
             job.log(
                 "清理",
                 &frame.rel,
@@ -160,11 +196,8 @@ fn sweep_remove(job: &mut Job, frame: &SweepFrame) -> Result<bool> {
             job.log("清理", &frame.rel, "", "保留", "删除方式为保留", 0)?;
             Ok(false)
         }
+        Err(error) if error.is::<TaskCancelled>() => Err(error),
         Err(error) => {
-            // 用户主动取消不是失败（C-10）：直接以取消错误收尾，不记为错误。
-            if job.context.control.is_cancelled() {
-                job.context.control.check_cancelled()?;
-            }
             tracing::warn!(event = "empty_cleanup_item_failed", stage = "directory_remove",
                 source = %jchtools_foundation::logging::safe_error(&frame.rel), error_type = "filesystem_boundary",
                 error_code = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).and_then(std::io::Error::raw_os_error),
@@ -210,13 +243,22 @@ fn log_sweep_failure(
 /// 读取收尾清理候选目录的条目：返回（需下钻的子目录、是否确定不会为空、记录的跳过原因）。
 /// `collect` 为假时只接纳本轮实际新建的目标目录；原有后代不下钻、不清理，
 /// 其条目仍会使父目录不算空（H-05/R-03）。
+type SweepEntries = (Vec<(PathBuf, String)>, bool, Vec<String>);
+
 fn sweep_entries(
     scope_filter: &ScopeFilter<'_>,
     collect: bool,
     created_dirs: &HashSet<String>,
     dir: &Path,
     rel: &str,
-) -> (Vec<(PathBuf, String)>, bool, Vec<String>) {
+    control: &Control,
+) -> Result<SweepEntries> {
+    control.checkpoint()?;
+    let in_quarantine = dir.ancestors().any(|ancestor| {
+        ancestor.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case(std::ffi::OsStr::new(QUARANTINE_DIR_NAME))
+        })
+    });
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(error) => {
@@ -227,13 +269,14 @@ fn sweep_entries(
                 error.raw_os_error(),
                 "整理收尾目录读取失败，按保留处理",
             );
-            return (Vec::new(), true, vec![format!("{error:#}")]);
+            return Ok((Vec::new(), true, vec![format!("{error:#}")]));
         }
     };
     let mut children = Vec::new();
     let mut keep = false;
     let mut notes = Vec::new();
     for entry in read {
+        control.checkpoint()?;
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -294,7 +337,11 @@ fn sweep_entries(
         match fsutil::is_git_root(&entry.path()) {
             // H-06：目录直接含 .git 时整树排除，不遍历内部，也不清理它。
             Ok(true) => keep = true,
-            Ok(false) => match fsutil::is_extraction_workspace(&entry.path()) {
+            Ok(false) => match if in_quarantine || name.eq_ignore_ascii_case(QUARANTINE_DIR_NAME) {
+                fsutil::has_extraction_workspace_marker(&entry.path())
+            } else {
+                fsutil::is_extraction_workspace(&entry.path())
+            } {
                 // 仅标记完整的本工具工作区受保护；普通同名用户目录照常清理实空目录。
                 Ok(true) => keep = true,
                 Ok(false) => children.push((entry.path(), child_rel)),
@@ -329,7 +376,7 @@ fn sweep_entries(
             }
         }
     }
-    (children, keep, notes)
+    Ok((children, keep, notes))
 }
 
 #[cfg(test)]

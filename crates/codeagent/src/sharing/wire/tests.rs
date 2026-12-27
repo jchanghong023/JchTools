@@ -268,14 +268,14 @@ fn node_rejects_work_before_qualification_and_at_expired_dispatch_deadlines() {
     let node = thread::spawn({
         let catalog = catalog.clone();
         move || {
-            let ws = websocket::client(client, "center.invalid:8317", "", true).unwrap();
+            let ws = websocket::client(client, "center.invalid:8317", "", true, &|| false).unwrap();
             node_session(
                 (ws, &Link::new("registration")),
                 &|_| test_model() as Arc<dyn Endpoint>,
                 &|_| report(id, &catalog, 1),
-                &|_| Ok(()),
+                &|_| Ok(Cache::Current),
                 &|| true,
-                &|_| (),
+                &|_, _| (),
                 (&Arc::default(), &Intake::default()),
             )
         }
@@ -310,6 +310,103 @@ fn node_rejects_work_before_qualification_and_at_expired_dispatch_deadlines() {
 }
 
 #[test]
+fn stale_ws_catalog_after_health_sync_does_not_abort_inflight_reply() {
+    use super::super::settings;
+
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let rt = configured_runtime(
+        root.path(),
+        id,
+        Config { sharing: true, ..Config::default() },
+    );
+    let original = test_catalog(MODEL);
+    let mut newest = original.clone();
+    newest.serial += 1;
+    newest.model = "alternate".into();
+    newest.models.push(newest.model.clone());
+    newest.versions.insert(newest.model.clone(), Uuid::new_v4());
+    let (client, peer) = mem_pair();
+    let (node, catalog) = (Arc::clone(&rt), original.clone());
+    let worker = thread::spawn(move || {
+        let ws = websocket::client(client, "center.invalid:8317", "", true, &|| false).unwrap();
+        node_session(
+            (ws, &Link::new("registration")),
+            &|_| test_model() as Arc<dyn Endpoint>,
+            &|_| report(id, &catalog, 1),
+            &|next| node.receive_catalog(next),
+            &|| true,
+            &|_, _| (),
+            (&node.receipts, &node.node.intake),
+        )
+    });
+    let mut session = raw_center(peer, true);
+    assert!(matches!(session.expect(&|| false).unwrap(), ToCenter::Register(_)));
+    session.send(ToNode::Registered).unwrap();
+    session.flush().unwrap();
+    session.send(ToNode::Catalog(Cow::Borrowed(&original))).unwrap();
+    assert!(matches!(session.expect(&|| false).unwrap(), ToCenter::Report(_)));
+    let attempt = Uuid::new_v4();
+    session.send(ToNode::Dispatch(test_job(attempt, 1_000))).unwrap();
+    assert!(matches!(
+        session.expect(&|| false).unwrap(),
+        ToCenter::Reply { attempt: id, event: Event::Started, .. } if id == attempt
+    ));
+    let c = settings::open(root.path()).unwrap();
+    settings::cache(&c, &newest, false).unwrap();
+    session.send(ToNode::Catalog(Cow::Borrowed(&original))).unwrap();
+    session.flush().unwrap();
+    session.send(ToNode::Credit { attempt, count: 1 }).unwrap();
+    // 补报可以与回复交错；核对同一次调用仍能返回正文及最终用量。
+    let mut chunk = false;
+    let mut usage = false;
+    let mut finished = false;
+    for _ in 0..4 {
+        match session.expect(&|| false).unwrap() {
+            ToCenter::Reply { attempt: id, event, .. } if id == attempt => match event {
+                Event::Chunk(_) => chunk = true,
+                Event::Usage(_) => usage = true,
+                Event::Finished(sample, None) => {
+                    finished = sample.success;
+                    break;
+                }
+                _ => panic!("旧目录不应改变当前请求"),
+            },
+            ToCenter::LateUsage { attempt: id, .. } => assert_eq!(id, attempt),
+            _ => panic!("旧目录不应改变当前请求"),
+        }
+    }
+    assert!(chunk && usage && finished);
+    assert_eq!(settings::stored_for(&c, false).unwrap().models, newest.models);
+    drop(session);
+    assert_eq!(worker.join().unwrap(), Err(Fault::Offline));
+}
+
+#[test]
+fn tcp_finishing_after_node_stop_does_not_lookup_or_send_login() {
+    let root = tempfile::tempdir().unwrap();
+    let rt = runtime(root.path());
+    let (client, mut peer) = mem_pair();
+    let stop = AtomicBool::new(false);
+    join_with(
+        &rt,
+        &stop,
+        &Mutex::default(),
+        ("center.invalid", 8317),
+        |_, _, _, _| {
+            stop.store(true, Relaxed);
+            Ok(client.clone())
+        },
+        || panic!("已停用共享，不应再读取登录名"),
+        |_| panic!("已停用共享，不应重连"),
+    );
+    drop(client);
+    let mut request = Vec::new();
+    std::io::Read::read_to_end(&mut peer, &mut request).unwrap();
+    assert!(request.is_empty());
+}
+
+#[test]
 fn node_status_clears_cooldown_and_leaves_cleanly_after_maintenance() {
     use jchtools_foundation::app_exit::Phase;
 
@@ -317,7 +414,7 @@ fn node_status_clears_cooldown_and_leaves_cleanly_after_maintenance() {
     let rt = runtime(root.path());
     let (client, peer) = mem_pair();
     let stop = AtomicBool::new(false);
-    let status = Mutex::new(String::from("维护中"));
+    let status = Mutex::new(NodeStatus::Failed("维护中"));
     let _ = rt.node.intake.phase(Phase::Prepare);
     thread::scope(|scope| {
         let center = scope.spawn(|| {
@@ -329,10 +426,10 @@ fn node_status_clears_cooldown_and_leaves_cleanly_after_maintenance() {
             assert!(matches!(session.expect(&|| false).unwrap(), ToCenter::Heartbeat(advert) if advert.id == registered.id));
             session.send(ToNode::Cooling(7)).unwrap();
             session.flush().unwrap();
-            wait_for(|| lock(&status).as_str() == "冷却剩余 7 秒");
+            wait_for(|| lock(&status).text() == "冷却剩余 7 秒");
             session.send(ToNode::Heartbeat).unwrap();
             session.flush().unwrap();
-            wait_for(|| lock(&status).as_str() == "已连接中心");
+            wait_for(|| lock(&status).text() == "已连接中心");
             stop.store(true, Relaxed);
             assert!(matches!(session.expect(&|| false).unwrap(), ToCenter::Leave));
         });
@@ -344,13 +441,13 @@ fn node_status_clears_cooldown_and_leaves_cleanly_after_maintenance() {
             |_, _, _, _| Ok(client.clone()),
             String::new,
             |_| {
-                assert_eq!(lock(&status).as_str(), "维护中");
+                assert_eq!(lock(&status).text(), "维护中");
                 let _ = rt.node.intake.phase(Phase::Cancel);
             },
         );
         center.join().unwrap();
     });
-    assert_eq!(lock(&status).as_str(), "未共享");
+    assert_eq!(lock(&status).text(), "未共享");
 }
 
 #[test]
@@ -385,7 +482,7 @@ fn reconnect_status_distinguishes_occupied_ip_from_a_bad_upgrade() {
         },
         String::new,
         |delay| {
-            assert_eq!(lock(&status).as_str(), IP_OCCUPIED);
+            assert_eq!(lock(&status).text(), IP_OCCUPIED);
             assert!(!stop.load(Relaxed), "关闭共享后不应继续等待");
             assert!(delay > Duration::ZERO && delay <= Duration::from_secs(30));
             waited.set(true);
@@ -396,7 +493,7 @@ fn reconnect_status_distinguishes_occupied_ip_from_a_bad_upgrade() {
     assert!(waited.get());
     drop(client);
     worker.join().unwrap();
-    assert_eq!(lock(&status).as_str(), "未共享");
+    assert_eq!(lock(&status).text(), "未共享");
     assert!(center.pool.rows().1[0].online);
 
     let (client, mut peer) = mem_pair();
@@ -410,11 +507,11 @@ fn reconnect_status_distinguishes_occupied_ip_from_a_bad_upgrade() {
         |_, _, _, _| Ok(client.clone()),
         String::new,
         |_| {
-            assert!(lock(&status).contains("中心节点协议无效或不兼容"));
+            assert!(lock(&status).text().contains("中心节点协议无效或不兼容"));
             stop.store(true, Relaxed);
         },
     );
-    assert_eq!(lock(&status).as_str(), "未共享");
+    assert_eq!(lock(&status).text(), "未共享");
     drop(owner);
     owner_worker.join().unwrap();
 }
@@ -512,7 +609,7 @@ fn socket_pair(
         move || serve_socket(rt, stop, server, ip)
     });
     (
-        websocket::client(client, "127.0.0.1:8317", login, catalogs).unwrap(),
+        websocket::client(client, "127.0.0.1:8317", login, catalogs, &|| false).unwrap(),
         server_thread,
     )
 }
@@ -795,11 +892,13 @@ fn start_node(
             &|_| report(id, &catalog.borrow(), 1),
             &|next| {
                 catalog.replace(next);
-                Ok(())
+                Ok(Cache::Current)
             },
             &|| active.load(Relaxed),
-            &|_| {
-                let _ = registered.try_send(());
+            &|_, catalog_online| {
+                if catalog_online {
+                    let _ = registered.try_send(());
+                }
             },
             (&receipts, &Intake::default()),
         )
@@ -934,14 +1033,14 @@ fn upgraded_node_does_not_advertise_cached_models_to_legacy_center() {
     let catalog = test_catalog(MODEL);
     let id = Uuid::new_v4();
     let node = thread::spawn(move || {
-        let ws = websocket::client(client, "127.0.0.1:8317", "", true).unwrap();
+        let ws = websocket::client(client, "127.0.0.1:8317", "", true, &|| false).unwrap();
         node_session(
             (ws, &Link::new("registration")),
             &|_| Arc::new(RemoteEndpoint::default()),
             &|_| report(id, &catalog, 1),
             &|_| panic!("旧中心不能下发目录"),
             &|| true,
-            &|_| (),
+            &|_, _| (),
             (&Arc::default(), &Intake::default()),
         )
     });
@@ -995,7 +1094,7 @@ fn node_publishes_revocation_before_rejected_completion() {
     let catalog = test_catalog(MODEL);
     let endpoint = Arc::new(Rejecting(AtomicBool::new(false)));
     let node = thread::spawn(move || {
-        let ws = websocket::client(client, "127.0.0.1:8317", "", true).unwrap();
+        let ws = websocket::client(client, "127.0.0.1:8317", "", true, &|| false).unwrap();
         let confirmed = std::cell::RefCell::new(Arc::new(Catalog::default()));
         node_session(
             (ws, &Link::new("registration")),
@@ -1009,10 +1108,10 @@ fn node_publishes_revocation_before_rejected_completion() {
             },
             &|catalog| {
                 confirmed.replace(catalog);
-                Ok(())
+                Ok(Cache::Current)
             },
             &|| true,
-            &|_| (),
+            &|_, _| (),
             (&Arc::default(), &Intake::default()),
         )
     });
@@ -1092,6 +1191,7 @@ fn occupied_ip_preserves_stream_and_allows_handover() {
         Arc::clone(&active),
         Arc::default(),
     );
+    wait_for(|| rt.pool.available(MODEL) == 1);
     let rejected = |id| {
         let (ws, worker) = socket_pair(&rt, &stop, ip, "denied", true);
         let mut protocol = Protocol::new(ws);
@@ -1158,9 +1258,9 @@ fn occupied_node_session_returns_ip_occupied_without_waiting() {
             (denied_ws, &Link::new("registration")),
             &|_| test_model() as Arc<dyn Endpoint>,
             &|_| report(denied_id, &catalog, 1),
-            &|_| Ok(()),
+            &|_| Ok(Cache::Current),
             &|| true,
-            &|_| (),
+            &|_, _| (),
             (&Arc::default(), &Intake::default()),
         )
     });
@@ -1211,7 +1311,7 @@ fn ws_backpressure_cancel_and_rejoin() {
         Arc::clone(&active),
         Arc::clone(&receipts),
     );
-    assert_eq!(rt.pool.available(MODEL), 1);
+    wait_for(|| rt.pool.available(MODEL) == 1);
 
     assert_eq!(rt.pool.rows().1[0].login, "演示007");
     assert_eq!(
@@ -1280,6 +1380,7 @@ fn ws_backpressure_cancel_and_rejoin() {
             attempt: cancelled_attempt,
             gateway: None,
             input_limit: None,
+            start_day: None,
             event: Event::Finished(Sample::default(), None),
         })
         .unwrap();
@@ -1350,6 +1451,40 @@ fn ws_backpressure_cancel_and_rejoin() {
     let offline = &rt.pool.rows().1[0];
     assert!(!offline.online);
     assert_eq!(offline.login, "demo002");
+}
+
+#[test]
+fn dated_reply_keeps_legacy_started_frame_and_optional_wait_hint() {
+    #[derive(Deserialize)]
+    struct LegacyReply {
+        event: Event,
+    }
+
+    let mut value = serde_json::to_value(ToCenter::reply(
+        Uuid::nil(),
+        Event::StartedOn(20_261_216),
+    ))
+    .unwrap();
+    let data = value["data"].take();
+    assert_eq!(data["start_day"], 20_261_216);
+    let legacy: LegacyReply = serde_json::from_value(data).unwrap();
+    assert!(matches!(legacy.event, Event::Started));
+
+    let legacy = serde_json::json!({
+        "kind": "reply",
+        "data": {
+            "attempt": Uuid::nil(),
+            "event": {"Finished":[{"success":false,"cancelled":false,"first_ms":null,"generation_ms":0},"Offline"]}
+        }
+    });
+    assert!(matches!(
+        serde_json::from_value::<ToCenter<'static>>(legacy).unwrap(),
+        ToCenter::Reply {
+            start_day: None,
+            event: Event::Finished(Sample { retry_after: None, .. }, Some(Fault::Offline)),
+            ..
+        }
+    ));
 }
 
 #[test]

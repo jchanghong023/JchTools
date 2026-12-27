@@ -1,14 +1,13 @@
 //! 合并与拆分共用的任务进度事件与逐项结果日志（U-03/U-12/P-10）。
 use anyhow::Result;
 
-use jchtools_file_core::control::Control;
+use jchtools_file_core::control::TaskCancelled;
 
 pub(super) fn log_md_item_result(
     operation: &'static str,
     stage: &'static str,
     started: std::time::Instant,
     result: &Result<()>,
-    control: &Control,
 ) {
     let elapsed_ms = jchtools_foundation::logging::elapsed_ms(started);
     match result {
@@ -18,7 +17,7 @@ pub(super) fn log_md_item_result(
             elapsed_ms,
             "MD处理项完成"
         ),
-        Err(_) if control.is_cancelled() => tracing::info!(
+        Err(error) if error.is::<TaskCancelled>() => tracing::info!(
             event = "md_item_cancelled",
             operation,
             elapsed_ms,

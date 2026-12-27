@@ -83,7 +83,11 @@ impl Transport for Mock {
         url: &url::Url,
         headers: &str,
         body: Option<&[u8]>,
+        cancel: &dyn Fn() -> bool,
     ) -> super::api::Reply<Response> {
+        if cancel() {
+            return Err(Error::Cancelled);
+        }
         if let Some(at) = CLOCK.get() {
             REQUEST_TIMES.with_borrow_mut(|times| times.push(at));
         }

@@ -5,6 +5,7 @@ use super::super::xberg::{
     map_engine_response, recognize_with, selected_xberg, selected_xberg_with, RecognizeDeps,
 };
 use base64::Engine as _;
+use jchtools_xberg::xberg_runtime::CliRequestError;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -152,6 +153,7 @@ fn first_ocr_command_can_submit_with_only_base_assets() {
         recognize_with(
             input,
             &RecognizeDeps {
+                runtime_lease: &no_ensure(),
                 selected: &|| selected_xberg(Ok(Some(root.clone()))),
                 fetch: &|_| panic!("OCR must not fetch assets for local input"),
                 local: &|input| super::super::cli::local_bytes(input, cancelled),
@@ -239,6 +241,7 @@ fn map_engine_response_error_kind_table() {
         ("timeout", 1, "inference", "timeout"),
         ("timed_out", 1, "inference", "timeout"),
         ("process_exited", 1, "inference", "process_exited"),
+        ("shared_runtime", 1, "runtime", "shared_runtime"),
         ("something_else", 1, "inference", "inference_rejected"),
     ];
     for (kind, code, expected_kind, reason) in cases {
@@ -304,7 +307,7 @@ fn recognize_local_bytes_hands_base64_image_to_engine_and_returns_text() {
                    value: serde_json::Value,
                    timeout: Duration,
                    cancel: &AtomicBool|
-     -> Result<serde_json::Value, String> {
+     -> Result<serde_json::Value, CliRequestError> {
         assert_eq!(timeout, Duration::from_secs(600));
         assert!(!cancel.load(Ordering::Relaxed));
         *captured_root.borrow_mut() = Some(root.to_owned());
@@ -312,6 +315,7 @@ fn recognize_local_bytes_hands_base64_image_to_engine_and_returns_text() {
         Ok(json!({"ok": true, "text": "recognized"}))
     };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -356,7 +360,7 @@ fn recognize_empty_local_image_is_rejected_before_engine_selection() {
                    _value: serde_json::Value,
                    _: Duration,
                    _: &AtomicBool|
-     -> Result<serde_json::Value, String> {
+     -> Result<serde_json::Value, CliRequestError> {
         panic!("empty image must not reach the engine")
     };
     for (input, stream) in [
@@ -369,6 +373,7 @@ fn recognize_empty_local_image_is_rejected_before_engine_selection() {
             read_input_stream(input, &mut std::io::Cursor::new(stream), &cancelled)
         };
         let deps = RecognizeDeps {
+            runtime_lease: &no_ensure(),
             selected: &selected,
             fetch: &fetch,
             local: &local,
@@ -397,10 +402,11 @@ fn recognize_local_read_error_propagates_with_its_stage() {
                    _value: serde_json::Value,
                    _: Duration,
                    _: &AtomicBool|
-     -> Result<serde_json::Value, String> {
+     -> Result<serde_json::Value, CliRequestError> {
         panic!("failed local read must not reach the engine")
     };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -432,6 +438,7 @@ fn recognize_url_downloads_then_recognizes_without_local_read() {
         Ok(json!({"ok": true, "error_kind": "no_text"}))
     };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -463,10 +470,11 @@ fn recognize_url_selection_failure_prevents_download() {
                    _value: serde_json::Value,
                    _: Duration,
                    _: &AtomicBool|
-     -> Result<serde_json::Value, String> {
+     -> Result<serde_json::Value, CliRequestError> {
         panic!("missing engine must not reach request")
     };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -500,10 +508,11 @@ fn recognize_url_download_failure_is_restaged_as_input_download() {
                    _value: serde_json::Value,
                    _: Duration,
                    _: &AtomicBool|
-     -> Result<serde_json::Value, String> {
+     -> Result<serde_json::Value, CliRequestError> {
         panic!("failed download must not reach the engine")
     };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -532,6 +541,7 @@ fn recognize_url_download_failure_is_restaged_as_input_download() {
 #[test]
 fn failed_download_setup_keeps_runtime_diagnostics_and_does_not_start_inference() {
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &ok_selected(),
         fetch: &|_| {
             Err(Failure::new(1, "runtime", "无法启动图片下载")
@@ -565,10 +575,11 @@ fn recognize_empty_download_is_rejected() {
                    _value: serde_json::Value,
                    _: Duration,
                    _: &AtomicBool|
-     -> Result<serde_json::Value, String> {
+     -> Result<serde_json::Value, CliRequestError> {
         panic!("empty download must not reach the engine")
     };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -602,10 +613,11 @@ fn recognize_background_failure_prevents_request() {
                    _value: serde_json::Value,
                    _: Duration,
                    _: &AtomicBool|
-     -> Result<serde_json::Value, String> {
+     -> Result<serde_json::Value, CliRequestError> {
         panic!("background failure must not reach request")
     };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -630,8 +642,11 @@ fn recognize_engine_request_failure_is_runtime_error() {
                    _value: serde_json::Value,
                    _: Duration,
                    _: &AtomicBool|
-     -> Result<serde_json::Value, String> { Err("pipe down".to_string()) };
+     -> Result<serde_json::Value, CliRequestError> {
+        Err(CliRequestError::Runtime("pipe down".into()))
+    };
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &selected,
         fetch: &fetch,
         local: &local,
@@ -649,9 +664,86 @@ fn recognize_engine_request_failure_is_runtime_error() {
 }
 
 #[test]
+fn prediction_wait_deadline_remains_inference_in_command_json() {
+    let (code, stdout, stderr) = super::run_with(&["--stdin", "--json"], &|input, cancelled| {
+        recognize_with(
+            input,
+            &RecognizeDeps {
+                runtime_lease: &no_ensure(),
+                selected: &ok_selected(),
+                fetch: &|_| panic!("local input must not download"),
+                local: &|_| Ok(b"image".to_vec()),
+                ensure: &no_ensure(),
+                request: &|_, _, _, _| Err(CliRequestError::TimedOut("等待推理结果超时".into())),
+            },
+            cancelled,
+        )
+    });
+    assert_eq!(code, 1);
+    assert!(stdout.is_empty());
+    let value: serde_json::Value = serde_json::from_slice(&stderr).expect("JSON failure");
+    assert_eq!(
+        value,
+        json!({"ok": false, "error_kind": "inference", "error": "等待推理结果超时"})
+    );
+}
+
+#[test]
+fn url_work_keeps_runtime_read_lease_from_selection_through_inference() {
+    use std::fs::{self, OpenOptions, TryLockError};
+
+    let dir = super::temp_dir("runtime-work-lease");
+    let lock = dir.join("runtime.lock");
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .expect("test lock file")
+    };
+    let assert_migration_blocked = || {
+        assert!(matches!(open().try_lock(), Err(TryLockError::WouldBlock)));
+    };
+    let url = "https://images.example.invalid/a.png";
+    let result = recognize_with(
+        Input::Url(url.into()),
+        &RecognizeDeps {
+            runtime_lease: &|| {
+                let lock = open();
+                lock.try_lock_shared().expect("acquire work lock");
+                Ok(Some(lock))
+            },
+            selected: &|| {
+                assert_migration_blocked();
+                Ok(PathBuf::from(ROOT))
+            },
+            fetch: &|target| {
+                assert_eq!(target, url);
+                assert_migration_blocked();
+                Ok(b"image".to_vec())
+            },
+            local: &|_| panic!("URL input must not read stdin"),
+            ensure: &no_ensure(),
+            request: &|root, _, _, _| {
+                assert_eq!(root, Path::new(ROOT));
+                assert_migration_blocked();
+                Ok(json!({"ok": true, "text": "recognized"}))
+            },
+        },
+        &AtomicBool::new(false),
+    );
+    assert_eq!(result.expect("inference result"), "recognized");
+    open().try_lock().expect("lease released after request");
+    fs::remove_dir_all(dir).expect("remove test lock");
+}
+
+#[test]
 fn cancellation_during_startup_does_not_submit_an_image() {
     let cancelled = AtomicBool::new(false);
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &ok_selected(),
         fetch: &|_| panic!("unexpected download"),
         local: &|_| Ok(b"image".to_vec()),
@@ -673,6 +765,7 @@ fn submitted_request_discards_late_response_without_replay() {
     let cancelled = AtomicBool::new(false);
     let calls = Cell::new(0);
     let deps = RecognizeDeps {
+        runtime_lease: &no_ensure(),
         selected: &ok_selected(),
         fetch: &|_| panic!("unexpected download"),
         local: &|_| Ok(b"image".to_vec()),
@@ -703,11 +796,18 @@ fn command_preserves_stdout_stderr_and_codes_for_workflow_failures() {
             "inference",
             Some(json!({"ok": false, "error_kind": "timeout", "error": "engine timeout"})),
         ),
+        (
+            &["--stdin", "--json"][..],
+            1,
+            "runtime",
+            Some(json!({"ok": false, "error_kind": "shared_runtime", "error": "backend exiting"})),
+        ),
     ] {
         let recognize = |input, cancelled: &AtomicBool| {
             recognize_with(
                 input,
                 &RecognizeDeps {
+                    runtime_lease: &no_ensure(),
                     selected: &|| {
                         if expected_kind == "xberg" {
                             selected_xberg(Ok(None))

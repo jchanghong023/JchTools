@@ -10,6 +10,8 @@ mod tests;
 
 const HEADER_LIMIT: usize = 32 * 1024;
 const ERROR_LIMIT: usize = 16 * 1024;
+const ERROR_READ_LIMIT: Duration = Duration::from_secs(1);
+const REJECTION_DELIVERY_RESERVE: Duration = Duration::from_secs(1);
 pub(super) const EVENT_LIMIT: usize = 8 * 1024 * 1024;
 pub(super) const EVENT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -244,19 +246,41 @@ pub(super) fn model_missing(error: &serde_json::Value) -> bool {
     error["code"].as_str() == Some("model_not_found")
 }
 
-fn error_body(reader: &mut impl Read, time: &Time<'_>) -> Option<Vec<u8>> {
-    let until = time.event.replace(
-        time.event
-            .get()
-            .min(Instant::now() + Duration::from_secs(1)),
-    );
-    let mut body = Vec::new();
-    let read = reader.take(ERROR_LIMIT as u64 + 1).read_to_end(&mut body);
-    time.event.set(until);
-    if read.is_err() || body.len() > ERROR_LIMIT {
+fn error_body<R: BufRead>(
+    reader: R,
+    headers: &[httparse::Header<'_>],
+    time: &Time<'_>,
+) -> Option<Vec<u8>> {
+    let body = Body {
+        inner: reader,
+        framing: framing(headers).ok()?,
+        chunk_header: Vec::new(),
+    };
+    let now = Instant::now();
+    let event = time.event.get();
+    // 错误正文只补充详情，留出让已知拒绝到达中心的时间。
+    let limit = event
+        .checked_sub(REJECTION_DELIVERY_RESERVE)?
+        .min(now + ERROR_READ_LIMIT);
+    if limit <= now {
         return None;
     }
-    Some(body)
+    time.event.set(limit);
+    let mut bytes = Vec::new();
+    let read = body.take(ERROR_LIMIT as u64 + 1).read_to_end(&mut bytes);
+    time.event.set(event);
+    if read.is_err() || bytes.len() > ERROR_LIMIT {
+        return None;
+    }
+    Some(bytes)
+}
+
+pub(super) fn error_json<R: BufRead>(
+    reader: R,
+    headers: &[httparse::Header<'_>],
+    time: &Time<'_>,
+) -> Option<serde_json::Value> {
+    serde_json::from_slice(&error_body(reader, headers, time)?).ok()
 }
 
 // 只提取带明确标签的计数，不把上游消息、请求片段或标识带给客户端。
@@ -351,10 +375,20 @@ pub(super) fn event_body<R: BufRead>(
     })
 }
 
-pub(super) fn response<R: BufRead>(mut reader: R, time: &Time<'_>) -> Result<impl Read, Fault> {
+pub(super) fn response<R: BufRead>(
+    mut reader: R,
+    time: &Time<'_>,
+    service_retry_after: &mut Option<u64>,
+) -> Result<impl Read + use<R>, Fault> {
     let storage = response_head(&mut reader, time)?;
     let mut slots = [httparse::EMPTY_HEADER; 64];
     let head = parse_head(&storage, &mut slots, time)?;
+    let retry = || {
+        header(head.headers, "Retry-After")
+            .ok()
+            .flatten()
+            .and_then(retry_after)
+    };
     if head.code != Some(200) {
         tracing::warn!(
             component = "codeagent",
@@ -365,21 +399,19 @@ pub(super) fn response<R: BufRead>(mut reader: R, time: &Time<'_>) -> Result<imp
     }
     match head.code {
         Some(200) => event_body(reader, head.headers),
+        Some(503) => {
+            *service_retry_after = retry();
+            Err(Fault::Broken)
+        }
         Some(401) => Err(Fault::Auth),
         Some(403) => Err(Fault::Forbidden),
         Some(408) => Err(Fault::Timeout),
         Some(code @ 400..=499) => {
-            let body = framing(head.headers).ok().and_then(|framing| {
-                error_body(
-                    &mut Body {
-                        inner: reader,
-                        framing,
-                        chunk_header: Vec::new(),
-                    },
-                    time,
-                )
-            });
-            time.check()?;
+            let body = error_body(reader, head.headers, time);
+            // 状态已确认；首输出时限或详情截断不能把拒绝改成可换机的超时。
+            if Instant::now() >= time.deadline {
+                return Err(Fault::Deadline);
+            }
             let bytes = body.as_deref().unwrap_or_default();
             let parsed = serde_json::from_slice::<serde_json::Value>(bytes);
             if code == 413 {
@@ -391,16 +423,12 @@ pub(super) fn response<R: BufRead>(mut reader: R, time: &Time<'_>) -> Result<imp
                 return Err(Fault::TooLarge(detail));
             }
             let error = &parsed.unwrap_or_default()["error"];
-            Err(if model_missing(error) {
+            Err(if code == 429 {
+                rate(error, retry())
+            } else if model_missing(error) {
                 Fault::UnknownModel
             } else if code == 404 {
                 Fault::UpstreamNotFound
-            } else if code == 429 {
-                let retry = header(head.headers, "Retry-After")
-                    .ok()
-                    .flatten()
-                    .and_then(retry_after);
-                rate(error, retry)
             } else {
                 Fault::Invalid
             })

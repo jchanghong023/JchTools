@@ -249,23 +249,38 @@ fn write_config(c: &Connection, config: &Config) -> Result<(), String> {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Cache {
+    Current,
+    Stale,
+}
+
 // 健康查询和 WS 共用中心持久化序号。较早发出的任一通道响应不能回滚个人选择。
-pub(super) fn cache(c: &Connection, catalog: &Catalog, websocket: bool) -> Result<(), String> {
+pub(super) fn cache(c: &Connection, catalog: &Catalog, websocket: bool) -> Result<Cache, String> {
     catalog.validate()?;
     let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| STORE_ERROR)?;
     let old = cached(&tx)?.and_then(|text| serde_json::from_str::<Catalog>(&text).ok());
-    if old
-        .as_ref()
-        .is_some_and(|item| item.serial >= catalog.serial && item != catalog)
-    {
-        return Err("目录已变化，已忽略较早的结果".into());
+    if let Some(item) = &old {
+        if item.serial > catalog.serial {
+            return if websocket {
+                Ok(Cache::Stale)
+            } else {
+                Err("目录已变化，已忽略较早的结果".into())
+            };
+        }
+        if item.serial == catalog.serial && item != catalog {
+            return Err("同一版本的模型目录内容不一致".into());
+        }
     }
     if websocket {
         put(&tx, "ws_revision", ws_revision(&tx).saturating_add(1))?;
     }
     if old.as_ref() == Some(catalog) {
-        return tx.commit().map_err(|_| STORE_ERROR.into());
+        return tx
+            .commit()
+            .map(|()| Cache::Current)
+            .map_err(|_| STORE_ERROR.into());
     }
     let text = serde_json::to_string(catalog).map_err(|_| STORE_ERROR)?;
     let mut config = raw(&tx)?;
@@ -277,7 +292,9 @@ pub(super) fn cache(c: &Connection, catalog: &Catalog, websocket: bool) -> Resul
         write_config(&tx, &config)?;
     }
     put(&tx, "remote_catalog", text)?;
-    tx.commit().map_err(|_| STORE_ERROR.into())
+    tx.commit()
+        .map(|()| Cache::Current)
+        .map_err(|_| STORE_ERROR.into())
 }
 
 pub(super) fn ws_revision(c: &Connection) -> u64 {
@@ -296,6 +313,7 @@ pub(super) enum Section {
     All,
     Catalog,
     Preferences,
+    Selection,
 }
 
 // 同一个 ID 跨中心重启保留代次；删除、重加（即使期间没有节点在线）也必须换代。
@@ -328,7 +346,7 @@ pub(super) fn apply(
         .map_err(|_| STORE_ERROR)?;
     let mut next = stored_for(&tx, center)?;
     let previous = next.selected_model.clone();
-    if !matches!(section, Section::Preferences) {
+    if matches!(section, Section::All | Section::Catalog) {
         if !center
             && (matches!(section, Section::Catalog)
                 || config.models != next.models
@@ -339,15 +357,16 @@ pub(super) fn apply(
         next.models.clone_from(&config.models);
         next.model.clone_from(&config.model);
     }
-    if !matches!(section, Section::Catalog) {
+    if matches!(section, Section::All | Section::Preferences) {
         next.sharing = config.sharing;
         next.capacity = config.capacity;
         next.daily_limit = config.daily_limit;
-        if !config.selected_model.is_empty()
-            && (matches!(section, Section::All) || next.models.contains(&config.selected_model))
-        {
-            next.selected_model.clone_from(&config.selected_model);
-        }
+    }
+    if matches!(section, Section::Selection) && !next.models.contains(&config.selected_model) {
+        return Err("所选模型已从中心目录移除，请重新选择".into());
+    }
+    if matches!(section, Section::All | Section::Selection) && !config.selected_model.is_empty() {
+        next.selected_model.clone_from(&config.selected_model);
     }
     if center || !next.models.is_empty() {
         next.validate()?;
@@ -397,6 +416,9 @@ pub fn save_catalog(config: &Config) -> Result<(), String> {
 }
 pub fn save_preferences(config: &Config) -> Result<(), String> {
     update(config, Section::Preferences)
+}
+pub fn save_selected_model(config: &Config) -> Result<(), String> {
+    update(config, Section::Selection)
 }
 fn update(config: &Config, section: Section) -> Result<(), String> {
     update_with(
@@ -544,7 +566,7 @@ pub(super) fn initialize(c: &Connection) -> Result<String, String> {
     let tx = c.unchecked_transaction().map_err(|_| STORE_ERROR)?;
     tx.execute_batch(
         "DELETE FROM controls;
-         DELETE FROM settings WHERE k IN ('monitor','registration');
+         DELETE FROM settings WHERE k IN ('monitor','monitor_nodes','registration');
          DROP TABLE IF EXISTS node_keys;
          UPDATE settings SET v=json_remove(v,'$.certificate','$.private_key')
          WHERE k='config' AND json_type(v,'$.certificate') IS NOT NULL;",
@@ -576,18 +598,30 @@ pub(super) fn respond(c: &Connection, id: i64, message: &str) -> Result<(), Stri
     .map(|_| ())
     .map_err(|_| STORE_ERROR.into())
 }
-pub(super) fn publish(c: &Connection, value: &Monitor) -> Result<(), String> {
+pub(super) fn publish(c: &Connection, mut value: Monitor) -> Result<(), String> {
+    let at = chrono::Utc::now().timestamp();
+    let nodes = std::mem::take(&mut value.nodes);
+    let text = serde_json::to_string(&(at, &value)).map_err(|_| STORE_ERROR)?;
+    if !value.center {
+        return put(c, "monitor", text);
+    }
+    let tx = c.unchecked_transaction().map_err(|_| STORE_ERROR)?;
+    put(&tx, "monitor", text)?;
     put(
-        c,
-        "monitor",
-        serde_json::to_string(&(chrono::Utc::now().timestamp(), value)).map_err(|_| STORE_ERROR)?,
-    )
+        &tx,
+        "monitor_nodes",
+        serde_json::to_string(&nodes).map_err(|_| STORE_ERROR)?,
+    )?;
+    tx.commit().map_err(|_| STORE_ERROR.into())
 }
-pub fn monitor() -> Result<Monitor, String> {
-    monitor_with(codeagent::status, db, || chrono::Utc::now().timestamp())
+pub fn monitor(include_nodes: bool) -> Result<Monitor, String> {
+    monitor_with(include_nodes, codeagent::status, db, || {
+        chrono::Utc::now().timestamp()
+    })
 }
 
 fn monitor_with(
+    include_nodes: bool,
     status: impl FnOnce() -> Result<Status, String>,
     open: impl FnOnce() -> Result<Connection, String>,
     now: impl FnOnce() -> i64,
@@ -597,11 +631,17 @@ fn monitor_with(
         return Err("共享后台未运行".into());
     }
     let c = open()?;
-    live_instance(&c, service.pid)?;
-    let text = get::<String>(&c, "monitor")?.ok_or("正在读取共享状态")?;
-    let (at, value): (i64, Monitor) = serde_json::from_str(&text).map_err(|_| STORE_ERROR)?;
+    let tx = c.unchecked_transaction().map_err(|_| STORE_ERROR)?;
+    live_instance(&tx, service.pid)?;
+    let text = get::<String>(&tx, "monitor")?.ok_or("正在读取共享状态")?;
+    let (at, mut value): (i64, Monitor) = serde_json::from_str(&text).map_err(|_| STORE_ERROR)?;
     if now().saturating_sub(at) > 5 {
         return Err("共享后台状态已过期".into());
+    }
+    if include_nodes && value.center {
+        if let Some(text) = get::<String>(&tx, "monitor_nodes")? {
+            value.nodes = serde_json::from_str(&text).map_err(|_| STORE_ERROR)?;
+        }
     }
     Ok(value)
 }

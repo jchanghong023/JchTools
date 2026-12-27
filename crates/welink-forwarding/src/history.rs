@@ -30,14 +30,15 @@ pub(super) fn client_pid() -> Result<Option<u32>, String> {
 
 impl<D: ReadRows> History<D> {
     pub(super) fn select(db: D, account: PathBuf) -> Result<Self, String> {
-        // 与原转发一致：按最新的匹配名称记录选群，不以最新一次改名筛掉旧匹配。
-        let groups = db.rows::<2>(
+        // SQLite 将裸列取自唯一的 max() 所在行；空名称不代表改名。
+        let groups = db.rows::<3>(
             "select_group",
-            "SELECT GROUPID,GROUPNAME FROM RecordTab GROUP BY GROUPID,GROUPNAME ORDER BY max(RECORD_ID) DESC",
+            "SELECT GROUPID,GROUPNAME,max(RECORD_ID) FROM RecordTab \
+             WHERE GROUPNAME <> '' GROUP BY GROUPID ORDER BY max(RECORD_ID) DESC",
         )?;
-        let [group, group_name] = groups
+        let [group, group_name, _] = groups
             .into_iter()
-            .find(|[id, name]| {
+            .find(|[id, name, _]| {
                 !id.is_empty()
                     && id.bytes().all(|byte| byte.is_ascii_digit())
                     && is_forwarding_group_name(name)
@@ -198,7 +199,6 @@ mod native {
                     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
                     LOAD_LIBRARY_SEARCH_SYSTEM32,
                 },
-                WindowsProgramming::GetUserNameW,
             },
             UI::Shell::{
                 FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
@@ -217,6 +217,8 @@ mod native {
         "无法加载 WeLink x64 数据库组件，请检查 WeLink 安装及其依赖";
     pub(super) const NO_HISTORY: &str =
         "找不到 WeLink 历史库，请先登录当前 Windows 用户的 WeLink 客户端";
+    const AMBIGUOUS_ACCOUNT: &str =
+        "发现多个 WeLink 历史账号，无法确认当前账号；待发消息已保留";
     const SQLITE_OPEN_READONLY: c_int = 1;
     const BUSY_TIMEOUT_MS: c_int = 1000;
     static HISTORY_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -271,13 +273,12 @@ mod native {
     }
 
     pub(super) fn open(key: &str) -> Result<History, String> {
-        open_with(key, history_root, user_name, driver_path, Database::open)
+        open_with(key, history_root, driver_path, Database::open)
     }
 
     fn open_with<D: ReadRows>(
         key: &str,
         history_root: impl FnOnce() -> Option<PathBuf>,
-        user_name: impl FnOnce() -> Result<String, String>,
         driver_path: impl FnOnce() -> Option<PathBuf>,
         connect: impl FnOnce(&Path, &Path, &str) -> Result<D, String>,
     ) -> Result<History<D>, String> {
@@ -287,14 +288,11 @@ mod native {
             }
             let root = history_root().ok_or(NO_HISTORY)?;
             let files = child_files(&root, "history.db");
-            let username = user_name()?;
-            let file = newest(files.iter().filter(|(file, _)| {
-                file.parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name.to_string_lossy().to_lowercase() == username)
-            }))
-            .or_else(|| newest(files.iter()))
-            .ok_or(NO_HISTORY)?;
+            let file = match files.as_slice() {
+                [] => return Err(NO_HISTORY.into()),
+                [(file, _)] => file,
+                _ => return Err(AMBIGUOUS_ACCOUNT.into()),
+            };
             let account = file.parent().ok_or(NO_HISTORY)?.to_path_buf();
             let dll =
                 driver_path().ok_or("未找到已安装的 WeLink 数据库组件，请检查 WeLink 安装")?;
@@ -379,19 +377,6 @@ mod native {
         let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
         // SAFETY: root 包含完整且 NUL 结尾的本地卷根；不访问重定向的网络卷。
         (unsafe { GetDriveTypeW(root.as_ptr()) }) == DRIVE_FIXED
-    }
-
-    pub(super) fn user_name() -> Result<String, String> {
-        const USER_QUERY_FAILED: &str = "无法确认当前 Windows 用户，请检查登录后重试";
-        let mut name = [0u16; 257]; // UNLEN + NUL
-        let mut size = u32::try_from(name.len()).map_err(|_| USER_QUERY_FAILED)?;
-        // SAFETY: name 为 size 个 UTF-16 单元的可写缓冲区。
-        if unsafe { GetUserNameW(name.as_mut_ptr(), &raw mut size) } == 0 {
-            // SAFETY: 读取紧接失败的 Win32 调用的线程错误码。
-            native_failure("GetUserNameW", unsafe { GetLastError() });
-            return Err(USER_QUERY_FAILED.into());
-        }
-        Ok(String::from_utf16_lossy(&name[..size as usize - 1]).to_lowercase())
     }
 
     pub(super) fn plain_directory(path: &Path) -> bool {

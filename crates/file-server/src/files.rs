@@ -5,7 +5,6 @@ mod windows;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Access {
     Directory,
-    Metadata,
     Read,
 }
 
@@ -76,22 +75,22 @@ pub(crate) fn validate_path(path: &str) -> Result<(), String> {
 }
 
 pub fn availability(path: &str) -> Result<bool, String> {
-    match open(path, true) {
+    match open(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.to_string()),
     }
 }
 
-pub(crate) fn open(path: &str, metadata_only: bool) -> io::Result<File> {
-    open_with(&windows::Windows, path, metadata_only)
+pub(crate) fn open(path: &str) -> io::Result<File> {
+    open_with(&windows::Windows, path)
 }
 
-fn open_with<F: FileSystem>(fs: &F, path: &str, metadata_only: bool) -> io::Result<F::Handle> {
+fn open_with<F: FileSystem>(fs: &F, path: &str) -> io::Result<F::Handle> {
     let span = jchtools_foundation::logging::operation_span("file_server", "open_local_file");
     let _entered = span.enter();
-    tracing::debug!(component = "file_server", event = "file_access_started", path, metadata_only, "正在打开发布文件");
-    let result = walk(fs, path, metadata_only);
+    tracing::debug!(component = "file_server", event = "file_access_started", path, "正在打开发布文件");
+    let result = walk(fs, path);
     match &result {
         Ok(_) => tracing::debug!(component = "file_server", event = "file_access_completed", path, "已验证发布文件句柄"),
         Err(error) => tracing::debug!(component = "file_server", event = "file_access_completed", path, error_type = ?error.kind(), error_code = error.raw_os_error(), "未打开发布文件"),
@@ -99,7 +98,7 @@ fn open_with<F: FileSystem>(fs: &F, path: &str, metadata_only: bool) -> io::Resu
     result
 }
 
-fn walk<F: FileSystem>(fs: &F, path: &str, metadata_only: bool) -> io::Result<F::Handle> {
+fn walk<F: FileSystem>(fs: &F, path: &str) -> io::Result<F::Handle> {
     let path = checked("parse_path", LocalPath::parse(path))?;
     let root = checked("open_volume_root", fs.root(path.drive))?;
     let root_info = checked("verify_volume_root", verify(fs, &root, Access::Directory, None))?;
@@ -115,9 +114,8 @@ fn walk<F: FileSystem>(fs: &F, path: &str, metadata_only: bool) -> io::Result<F:
         ancestors.push(child);
     }
     let parent = ancestors.last().unwrap_or(&root);
-    let access = if metadata_only { Access::Metadata } else { Access::Read };
-    let file = checked("open_file", fs.child(parent, file_name, access))?;
-    checked("verify_file", verify(fs, &file, access, volume))?;
+    let file = checked("open_file", fs.child(parent, file_name, Access::Read))?;
+    checked("verify_file", verify(fs, &file, Access::Read, volume))?;
     Ok(file)
 }
 

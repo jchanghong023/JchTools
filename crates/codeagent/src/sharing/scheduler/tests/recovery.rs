@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
+use crate::service_exit::Intake;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
@@ -49,7 +50,7 @@ fn stop_flag() -> Arc<AtomicBool> {
 }
 
 fn recover(pool: &Arc<Pool>, stop: &Arc<AtomicBool>) -> usize {
-    let handles = pool.recover_due(stop);
+    let handles = pool.recover_due(stop, &Intake::default());
     let count = handles.len();
     for handle in handles {
         handle.join().unwrap();
@@ -150,7 +151,12 @@ fn active_probe_recovers_temporary_fault_without_business_traffic() {
     let all = &snapshot.ranges[2];
     assert_eq!(all.missing, 0);
     assert!(all.employees.is_empty());
-    assert_eq!(all.nodes[0].tokens, tokens(20));
+    assert_eq!(all.nodes[0].tokens, Totals::default());
+    let db = rusqlite::Connection::open(f._root.path().join("sharing-usage.sqlite3")).unwrap();
+    let recorded = db
+        .query_row("SELECT total FROM probe_usage", [], |row| row.get::<_, u64>(0))
+        .unwrap();
+    assert_eq!(recorded, 20);
 
     let slots = (0..3)
         .map(|_| {
@@ -350,13 +356,13 @@ fn probe_timeout_is_ten_seconds_and_stop_cancels_inflight() {
     assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
     advance_with(&f, generation, &advert(A, 1), 5);
     let stop = stop_flag();
-    let handles = f.pool.recover_due(&stop);
+    let handles = f.pool.recover_due(&stop, &Intake::default());
     assert_eq!(handles.len(), 1);
     recv(&entered_rx);
     assert_eq!(f.pool.rows().1[0].state, "恢复试探中");
-    assert!(f.pool.recover_due(&stop).is_empty());
+    assert!(f.pool.recover_due(&stop, &Intake::default()).is_empty());
     stop.store(true, Ordering::Relaxed);
-    assert!(f.pool.recover_due(&stop).is_empty());
+    assert!(f.pool.recover_due(&stop, &Intake::default()).is_empty());
     release_tx.send(()).unwrap();
     for handle in handles {
         handle.join().unwrap();
@@ -534,13 +540,13 @@ fn recovery_probes_run_parallel_one_per_node() {
         assert!(f.pool.heartbeat(*generation, advert(*id, 2)));
     }
     let stop = stop_flag();
-    let handles = f.pool.recover_due(&stop);
+    let handles = f.pool.recover_due(&stop, &Intake::default());
     assert_eq!(handles.len(), 2);
     let mut entered = vec![recv(&entered_rx), recv(&entered_rx)];
     entered.sort_unstable();
     assert_eq!(entered, [A, B]);
     assert_eq!(probes.load(Ordering::Relaxed), 2);
-    assert!(f.pool.recover_due(&stop).is_empty());
+    assert!(f.pool.recover_due(&stop, &Intake::default()).is_empty());
     let (_, rows) = f.pool.rows();
     assert!(rows.iter().all(|row| row.state == "恢复试探中"));
     assert_eq!(f.pool.available(MODEL), 0);
@@ -643,7 +649,7 @@ fn late_probe_result_is_discarded_after_regrant_and_reconnect() {
     assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
     advance_with(&f, generation, &advert(A, 1), 5);
     let stop = stop_flag();
-    let handles = f.pool.recover_due(&stop);
+    let handles = f.pool.recover_due(&stop, &Intake::default());
     assert_eq!(handles.len(), 1);
     recv(&entered_rx);
     assert!(f.pool.report(generation, qualified(advert(A, 1), 2, &[])));
@@ -689,7 +695,7 @@ fn late_probe_result_is_discarded_after_regrant_and_reconnect() {
     assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
     advance_with(&f, first, &advert(A, 1), 5);
     let stop = stop_flag();
-    let handles = f.pool.recover_due(&stop);
+    let handles = f.pool.recover_due(&stop, &Intake::default());
     assert_eq!(handles.len(), 1);
     recv(&entered_rx);
     f.pool.disconnect(A, first);
@@ -856,6 +862,194 @@ fn quota_rate_and_permission_protections_survive_recovery() {
     let stop = stop_flag();
     assert_eq!(recover(&f.pool, &stop), 0);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn recovery_survives_daily_limit_and_upstream_quota_rejections() {
+    for protection in [Fault::Limited, Fault::Quota(Some(30))] {
+        let f = Fixture::new();
+        let calls = AtomicU64::new(0);
+        let generation = f.register(
+            advert(A, 1),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => finish(emit, Some(Fault::Broken)),
+                    1 => {
+                        assert_probe(&job, MODEL);
+                        if protection == Fault::Limited {
+                            return Err(protection);
+                        }
+                        start(emit);
+                        finish(emit, Some(protection));
+                    }
+                    _ if is_probe(&job) => probe_ok(&job, MODEL, emit, 4),
+                    _ => {
+                        start(emit);
+                        finish(emit, None);
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
+        let stop = stop_flag();
+        advance_with(&f, generation, &advert(A, 1), 5);
+        assert_eq!(recover(&f.pool, &stop), 1);
+        assert_eq!(f.pool.available(MODEL), 0);
+        if protection == Fault::Limited {
+            assert_eq!(f.pool.rows().1[0].state, "今日已达限");
+            assert_eq!(recover(&f.pool, &stop), 0);
+            assert!(f.pool.heartbeat(generation, advert(A, 1)));
+        } else {
+            assert_eq!(f.pool.cooldown(A), 30);
+            assert_eq!(recover(&f.pool, &stop), 0);
+            advance_with(&f, generation, &advert(A, 1), 30);
+        }
+        assert_eq!(f.pool.rows().1[0].state, "等待恢复试探");
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Busy));
+        assert_eq!(recover(&f.pool, &stop), 1);
+        assert_eq!(f.pool.available(MODEL), 1);
+        assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    }
+}
+
+#[test]
+fn retry_after_floor_prevents_early_503_recovery() {
+    let f = Fixture::new();
+    let generation = f.register(
+        advert(A, 1),
+        |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            if is_probe(&job) {
+                probe_ok(&job, MODEL, emit, 4);
+            } else {
+                start(emit);
+                assert!(emit(Event::Finished(
+                    Sample {
+                        retry_after: Some(30),
+                        ..Sample::default()
+                    },
+                    Some(Fault::Broken),
+                )));
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
+    let stop = stop_flag();
+    assert_eq!(f.pool.cooldown(A), 30);
+    assert_eq!(recover(&f.pool, &stop), 0);
+    advance_with(&f, generation, &advert(A, 1), 29);
+    assert_eq!(recover(&f.pool, &stop), 0);
+    assert_eq!(f.pool.cooldown(A), 1);
+    advance_with(&f, generation, &advert(A, 1), 1);
+    assert_eq!(recover(&f.pool, &stop), 1);
+    assert_eq!(f.pool.available(MODEL), 1);
+}
+
+#[test]
+fn successful_probe_at_daily_limit_does_not_restart_outage_acceleration() {
+    let f = Fixture::new();
+    let pool = Arc::downgrade(&f.pool);
+    let b_generation = Uuid::new_v4();
+    let b_calls = AtomicU64::new(0);
+    register_verified(
+        &f.pool,
+        b_generation,
+        advert(B, 1),
+        "192.0.2.2",
+        "",
+        move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            match b_calls.fetch_add(1, Ordering::Relaxed) {
+                0 => finish(emit, Some(Fault::Broken)),
+                1 => probe_fail(&job, MODEL, emit),
+                _ => {
+                    assert_probe(&job, MODEL);
+                    start(emit);
+                    assert!(emit(chunk("OK")));
+                    assert!(emit(Event::Usage(tokens(5))));
+                    let mut advert = advert(B, 1);
+                    advert.limited = true;
+                    assert!(pool.upgrade().unwrap().heartbeat(b_generation, advert));
+                    finish(emit, None);
+                }
+            }
+            Ok(())
+        },
+    );
+    let a = f.register(
+        advert(A, 1),
+        |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            if is_probe(&job) {
+                probe_fail(&job, MODEL, emit);
+            } else {
+                finish(emit, Some(Fault::Broken));
+            }
+            Ok(())
+        },
+    );
+    assert!(f.dispatch(false, 300, &mut |_| true).is_err());
+    let stop = stop_flag();
+    advance_both(&f, a, b_generation, 5);
+    assert_eq!(recover(&f.pool, &stop), 2);
+    advance_both(&f, a, b_generation, 10);
+    assert_eq!(recover(&f.pool, &stop), 2);
+    assert_eq!(f.pool.available(MODEL), 0);
+    assert_eq!(f.pool.rows().1[1].state, "今日已达限");
+    assert_eq!(f.pool.cooldown(A), 20);
+    assert_eq!(recover(&f.pool, &stop), 0);
+    assert_eq!(f.pool.cooldown(A), 20);
+}
+
+#[test]
+fn active_probes_are_listed_and_paused_during_exit_intake() {
+    use jchtools_foundation::app_exit::Phase;
+
+    let f = Fixture::new();
+    let calls = AtomicU64::new(0);
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let release_rx = Mutex::new(release_rx);
+    let generation = f.register(
+        advert(A, 2),
+        move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                finish(emit, Some(Fault::Broken));
+            } else {
+                entered_tx.send(()).unwrap();
+                recv(&release_rx.lock().unwrap());
+                probe_ok(&job, MODEL, emit, 4);
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
+    advance_with(&f, generation, &advert(A, 2), 5);
+    let stop = stop_flag();
+    let intake = Intake::default();
+    let worker = f.pool.recover_due(&stop, &intake);
+    recv(&entered_rx);
+    let tasks = intake.phase(Phase::Prepare);
+    release_tx.send(()).unwrap();
+    for handle in worker {
+        handle.join().unwrap();
+    }
+    assert_eq!(tasks, ["模型共享中心请求"]);
+    assert!(intake.idle());
+
+    let (f, generation, calls) = failing_node();
+    advance_with(&f, generation, &advert(A, 2), 5);
+    let blocked = f.pool.recover_due(&stop, &intake);
+    assert!(blocked.is_empty());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(f.pool.available(MODEL), 0);
+    intake.phase(Phase::Cancel);
+    let resumed = f.pool.recover_due(&stop, &intake);
+    assert_eq!(resumed.len(), 1);
+    for handle in resumed {
+        handle.join().unwrap();
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(f.pool.available(MODEL), 1);
 }
 
 // CS-07：全池失去服务时仅首次把合格临时故障剩余等待缩到 1 秒，

@@ -52,14 +52,17 @@ unsafe extern "system" fn query<const STATUS: u32, const BYTES: u32>(
 
 #[test]
 fn registry_snapshot_routes_by_scheme_and_treats_missing_enable_as_disabled() {
-    for (read, enabled) in [
-        (query::<0, 4> as RegistryQuery, true),
-        (query::<2, 4>, false),
-        (query::<5, 4>, false),
-        (query::<0, 1>, false),
+    for (read, enabled, status) in [
+        (query::<0, 4> as RegistryQuery, true, ReadStatus::Present),
+        (query::<2, 4>, false, ReadStatus::Missing),
+        (query::<5, 4>, false, ReadStatus::Unavailable),
+        (query::<0, 1>, false, ReadStatus::Unavailable),
     ] {
         let (proxy, logs) = super::tests::capture_logs(|| read_values(read));
         assert_eq!(proxy.is_enabled(), enabled);
+        assert_eq!(proxy.enable_read_status(), status);
+        assert_eq!(proxy.server_read_status(), ReadStatus::Present);
+        assert_eq!(proxy.override_read_status(), ReadStatus::Present);
         assert!(
             logs.contains("proxy_settings_loaded")
                 && logs.contains(&format!("effective={enabled}")),
@@ -81,7 +84,7 @@ fn registry_snapshot_routes_by_scheme_and_treats_missing_enable_as_disabled() {
 
 #[test]
 fn registry_string_honors_the_actual_read_length_when_the_setting_changes() {
-    for (reported, expected) in [(2, Some("A")), (3, None), (8, None)] {
+    for (reported, expected) in [(2, Ok("A")), (3, Err(13)), (8, Err(13))] {
         let value = read_string_with("ProxyServer", |buffer, size| {
             if let Some(buffer) = buffer {
                 buffer.copy_from_slice(&[65, 66, 0]);
@@ -91,7 +94,7 @@ fn registry_string_honors_the_actual_read_length_when_the_setting_changes() {
             }
             0
         });
-        assert_eq!(value.as_deref(), expected);
+        assert_eq!(value.as_deref().map_err(|status| *status), expected);
     }
     assert_eq!(
         read_string_with("ProxyOverride", |buffer, size| {
@@ -99,18 +102,18 @@ fn registry_string_honors_the_actual_read_length_when_the_setting_changes() {
             *size = 3;
             0
         }),
-        None
+        Err(13)
     );
 }
 
 #[test]
-fn size_query_errors_and_disappearing_values_return_none_but_empty_is_present() {
+fn size_query_errors_and_disappearing_values_preserve_status_but_empty_is_present() {
     assert_eq!(
         read_string_with("ProxyServer", |buffer, _| {
             assert!(buffer.is_none());
             2
         }),
-        None
+        Err(2)
     );
     assert_eq!(
         read_string_with("ProxyServer", |buffer, size| {
@@ -121,7 +124,7 @@ fn size_query_errors_and_disappearing_values_return_none_but_empty_is_present() 
                 2
             }
         }),
-        None
+        Err(2)
     );
     assert_eq!(
         read_string_with("ProxyOverride", |buffer, size| {
@@ -132,6 +135,6 @@ fn size_query_errors_and_disappearing_values_return_none_but_empty_is_present() 
             }
             0
         }),
-        Some(String::new())
+        Ok(String::new())
     );
 }

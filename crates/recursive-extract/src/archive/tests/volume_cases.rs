@@ -210,7 +210,7 @@ fn stream_names_restore_only_one_container_suffix() {
             &root,
             &HashMap::new(),
             &HashMap::new(),
-            &rules::build_exclusions("").unwrap(),
+            &DestinationParents::default(),
             &mut GitBoundaries::default(),
         )
         .unwrap();
@@ -258,8 +258,8 @@ fn stream_names_restore_only_one_container_suffix() {
             fs::write(&path, b"volume").unwrap();
             members.insert(name.to_string(), path);
         }
-        let job = review_job(&root, &temp.path().join("state"), 0);
-        enqueue_nested_groups(&job, BTreeMap::from([(nested, members)]), 3).unwrap();
+        let mut job = review_job(&root, &temp.path().join("state"), 0);
+        enqueue_nested_groups(&mut job, BTreeMap::from([(nested, members)]), 3, &HashSet::new()).unwrap();
         let queued: (i64, String, u32) = job
             .db
             .conn

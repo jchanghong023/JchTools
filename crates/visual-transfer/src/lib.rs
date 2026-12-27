@@ -1,4 +1,4 @@
-//! VFT1 视觉文件传输核心。发送端只提供灰度单元；接收端只读取调用方提供的选区像素。
+//! 视觉文件传输核心。发送端只提供灰度单元；接收端只读取调用方提供的选区像素。
 //!
 //! Windows 适配器为每次框选创建 `Receiver` 和共享的 `Cancellation`，把每张图像交给
 //! `Receiver::ingest`。`Unreadable`、`OtherFile` 和 `Duplicate` 均不会清空已有进度。
@@ -38,6 +38,11 @@ pub enum Error {
     Cancelled,
     Read(io::Error),
     Save(io::Error),
+    Cleanup {
+        path: std::path::PathBuf,
+        error: io::Error,
+        cause: Option<Box<Self>>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -53,6 +58,12 @@ impl fmt::Display for Error {
             Self::Cancelled => f.write_str("已停止"),
             Self::Read(error) => write!(f, "无法读取原文件：{error}"),
             Self::Save(error) => write!(f, "无法保存接收文件：{error}"),
+            Self::Cleanup { path, error, cause } => {
+                if let Some(cause) = cause {
+                    write!(f, "{cause}；")?;
+                }
+                write!(f, "清理失败：{error}；临时文件可能残留在 {}", path.display())
+            }
         }
     }
 }
@@ -60,13 +71,13 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Read(error) | Self::Save(error) => Some(error),
+            Self::Read(error) | Self::Save(error) | Self::Cleanup { error, .. } => Some(error),
             _ => None,
         }
     }
 }
 
-/// 文件快照及其循环播放的 VFT1 帧。输入文件只读，不随播放过程变化。
+/// 文件快照及其循环播放的 VFT 帧。输入文件只读，不随播放过程变化。
 pub struct Sender {
     name: Vec<u8>,
     bytes: Vec<u8>,
@@ -122,7 +133,7 @@ impl Sender {
     }
 
     pub fn frame_count(&self) -> usize {
-        packet::frame_count(self.bytes.len())
+        packet::Layout::for_name(&self.name).frame_count(self.bytes.len())
     }
 
     /// 返回含留白的 `MATRIX_SIZE × MATRIX_SIZE` 逐行灰度单元；越界返回 `None`。
@@ -195,11 +206,12 @@ impl Receiver {
         if frame.total > MAX_FILE_BYTES {
             return Err(Error::InvalidLength);
         }
-        let count = packet::frame_count(frame.total);
+        let count = frame.layout.frame_count(frame.total);
         if frame.index >= count {
             return Ok(Update::Unreadable);
         }
-        let length = (frame.total - frame.index * PAYLOAD_BYTES).min(PAYLOAD_BYTES);
+        let capacity = frame.layout.capacity();
+        let length = (frame.total - frame.index * capacity).min(capacity);
         let file = if let Some(file) = &mut self.file {
             file
         } else {

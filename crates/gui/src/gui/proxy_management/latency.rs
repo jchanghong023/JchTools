@@ -151,7 +151,9 @@ impl<P: SystemRequest, C: CurlProcess> ProbeBatch<P, C> {
         } else {
             let (system, persisted, directory) = inputs();
             let values = persisted.values();
-            let env = std::array::from_fn(|index| values.effective(index));
+            let definitions = std::array::from_fn::<_, 4, _>(|index| values.effective(index));
+            let cli_known = definitions[1..].iter().all(|entry| !entry.unavailable);
+            let env = definitions.map(proxy_config::EnvEntry::current);
             thread::scope(|scope| {
                 for (site, url) in TARGETS.into_iter().enumerate() {
                     let report = &report;
@@ -169,7 +171,11 @@ impl<P: SystemRequest, C: CurlProcess> ProbeBatch<P, C> {
                     scope.spawn(move || {
                         let _scope = request_span(parent, site * 2 + 1, "cli", url).entered();
                         let started = Instant::now();
-                        let result = self.curl_probe(site, url, directory, env, spawn);
+                        let result = if cli_known {
+                            self.curl_probe(site, url, directory, env, spawn)
+                        } else {
+                            Outcome::Unavailable("无法确认新终端的代理环境变量")
+                        };
                         report(site * 2 + 1, result.display(started));
                     });
                 }
@@ -769,8 +775,18 @@ mod tests {
                         Some("github.com"),
                     ),
                     super::super::EnvValues {
-                        user: [None, Some("http://user:8080"), None, Some("www.baidu.com")],
-                        machine: [None, Some("http://machine:8181"), None, None],
+                        user: [
+                            proxy_config::EnvEntry::default(),
+                            proxy_config::EnvEntry {
+                                raw: Some("%USER_PROXY%"),
+                                expanded: Some("http://user:8080"),
+                                unavailable: false,
+                            },
+                            proxy_config::EnvEntry::default(),
+                            proxy_config::EnvEntry::plain(Some("www.baidu.com")),
+                        ],
+                        machine: [None, Some("http://machine:8181"), None, None]
+                            .map(proxy_config::EnvEntry::plain),
                     },
                     inputs().2,
                 )

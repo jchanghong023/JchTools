@@ -72,12 +72,12 @@ fn key_updates_cannot_run_without_an_exclusive_lease() {
     let name = format!(r"Local\JchTools-key-test-{}", new_operation_id());
     let acquire = || service::Lease::named(&name);
     let held = acquire().unwrap().unwrap();
-    let result = with_key_lease(acquire, "转发忙", || {
+    let result = with_key_lease(acquire, "转发忙", |_| {
         panic!("must not touch key storage")
     });
     assert_eq!(result.unwrap_err(), "转发忙");
     drop(held);
-    let result = with_key_lease(acquire, "转发忙", || {
+    let result = with_key_lease(acquire, "转发忙", |_| {
         assert!(
             acquire().unwrap().is_none(),
             "must hold the lease across the update"

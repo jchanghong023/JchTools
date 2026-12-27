@@ -218,6 +218,38 @@ fn split_many_parts_on_disk_sorted_correctly() {
 
 // 覆盖 M-11（已存在同名分片：写入前检测；未确认覆盖时拒绝写入）
 #[test]
+fn split_conflict_scan_honors_stop_before_offering_overwrite() {
+    use crate::md_tools::conflicting_outputs;
+    let dir = tempfile::tempdir().unwrap();
+    let name = "doc_001.md";
+    fs::write(dir.path().join(name), "已有分片").unwrap();
+    let control = Control::default();
+    control.cancel();
+    let error = conflicting_outputs(dir.path(), &[name.into()], &control).unwrap_err();
+    assert!(format!("{error:#}").contains("取消"));
+    assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), "已有分片");
+}
+
+#[test]
+fn split_checks_resolved_input_entry_not_just_its_selected_name() {
+    use crate::md_tools::split::protect_split_input;
+    let dir = tempfile::tempdir().unwrap();
+    let linked = dir.path().join("doc.md");
+    let target = dir.path().join("doc_001.md");
+    let unrelated = dir.path().join("doc_002.md");
+    fs::write(&target, "原件不可被分片替换").unwrap();
+    fs::write(&unrelated, "普通冲突").unwrap();
+    let resolve = |path: &std::path::Path| {
+        if path == linked { Ok(target.clone()) } else { path.canonicalize().map(|_| path.to_path_buf()) }
+    };
+    let error = protect_split_input(&linked, std::slice::from_ref(&target), &Control::default(), resolve)
+        .expect_err("覆盖将替换所选链接指向的目录项");
+    assert!(format!("{error:#}").contains("doc_001.md"));
+    protect_split_input(&linked, &[unrelated], &Control::default(), resolve).unwrap();
+    assert_eq!(fs::read_to_string(target).unwrap(), "原件不可被分片替换");
+}
+
+#[test]
 fn split_detects_conflicts_and_refuses_without_confirmation() {
     use crate::md_tools::conflicting_outputs;
     let dir = tempfile::tempdir().unwrap();
@@ -228,7 +260,7 @@ fn split_detects_conflicts_and_refuses_without_confirmation() {
     let existing = out_dir.join("doc_002.md");
     fs::write(&existing, "旧内容").unwrap();
     let names = split_names("doc.md", 2);
-    let hits = conflicting_outputs(&out_dir, &names);
+    let hits = conflicting_outputs(&out_dir, &names, &Control::default()).unwrap();
     assert_eq!(hits, [existing.clone()], "写入前检测到第二片冲突");
     let plan = plan_splits(&root.join("doc.md"), 5, &Control::default()).unwrap();
     let error = run_split(

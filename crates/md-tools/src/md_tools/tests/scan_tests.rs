@@ -237,6 +237,16 @@ fn scan_keeps_distinct_unicode_name_when_excluding_output() {
     assert_eq!(fs::read_to_string(&input).unwrap(), "# 原文\n");
 }
 
+#[test]
+fn output_entry_exclusion_distinguishes_case_sensitive_entries() {
+    use crate::md_tools::scan::is_output_entry;
+    let upper = Path::new("C:\\docs\\Report.md");
+    let lower = Path::new("C:\\docs\\report.md");
+    // 模拟区分大小写目录返回的规范拼写；不修改 Windows 目录属性。
+    assert!(is_output_entry(upper, upper, |path| Ok(path.to_path_buf())).unwrap());
+    assert!(!is_output_entry(lower, upper, |path| Ok(path.to_path_buf())).unwrap());
+}
+
 // 覆盖 H-02/U-12：已取消任务在只读扫描阶段即停止，不等到合并写入阶段。
 #[test]
 fn scan_honors_cancelled_control_before_reading_inputs() {

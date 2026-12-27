@@ -14,6 +14,7 @@ type Capture =
 struct GitFixture {
     executable: Option<PathBuf>,
     proxy: SystemProxy,
+    custom_resolution: bool,
     capture: Box<Capture>,
 }
 
@@ -53,7 +54,21 @@ pub(super) fn capture_git(
     limit: Option<usize>,
 ) -> Result<CapturedOutput, String> {
     GIT.with_borrow_mut(|git| {
-        (git.as_mut().expect("install a Git fixture").capture)(command, timeout, cancel, limit)
+        let git = git.as_mut().expect("install a Git fixture");
+        if !git.custom_resolution && !git.proxy.is_enabled() && timeout == Duration::from_secs(8) {
+            let args = git_args(command);
+            if args.iter().any(|arg| arg == "--get-url") {
+                if let Some(url) = args.last() {
+                    return Ok(reply(url));
+                }
+            }
+            if args.last().is_some_and(|arg| arg == "--verbose") {
+                let assignment = args[1].strip_prefix("remote.").unwrap();
+                let (remote, url) = assignment.split_once(".url=").unwrap();
+                return Ok(reply(&format!("{remote}\t{url} (fetch)\n{remote}\t{url} (push)\n")));
+            }
+        }
+        (git.capture)(command, timeout, cancel, limit)
     })
 }
 
@@ -64,6 +79,7 @@ fn fixture(
     GitFixture {
         executable: Some(PathBuf::from("git.exe")),
         proxy: SystemProxy::default(),
+        custom_resolution: false,
         capture: Box::new(capture),
     }
 }
@@ -87,6 +103,9 @@ fn git_args(command: &Command) -> Vec<String> {
         .is_some_and(|arg| arg == "credential.interactive=false")
     {
         args.drain(..2);
+    }
+    if args.get(3).is_some_and(|arg| arg.contains(".pushurl=")) {
+        args.drain(..4);
     }
     args
 }
@@ -213,6 +232,36 @@ fn successful_send_replaces_only_the_dedicated_branch_and_does_not_keep_body_in_
             "push"
         ]
     );
+}
+
+#[test]
+fn different_write_repository_is_rejected_without_upload() {
+    let mut git = fixture(move |command, _, _, _| {
+        let args = git_args(command);
+        let result = match args[0].as_str() {
+            "ls-remote" if args.iter().any(|arg| arg == "--get-url") => {
+                reply("https://allowed.invalid/repo\n")
+            }
+            "-c" if args.iter().any(|arg| arg == "remote") => {
+                let assignment = args[1].strip_prefix("remote.").unwrap();
+                let (remote, _) = assignment.split_once(".url=").unwrap();
+                reply(&format!("{remote}\thttps://allowed.invalid/repo (fetch)\n{remote}\thttps://other.invalid/repo (push)\n"))
+            }
+            "ls-remote" => output(2, b"", b"", false),
+            "init" => reply(""),
+            _ => panic!("未核实实际目标前不得准备或上传草稿"),
+        };
+        Ok(result)
+    });
+    git.custom_resolution = true;
+    let result = with_git(git, || {
+        send(
+            "https://allowed.invalid/repo",
+            &[Arc::new(Item::Text("本地草稿".into()))],
+            &false.into(),
+        )
+    });
+    assert!(result.unwrap_err().to_string().contains("读取与写入仓库地址不同"));
 }
 
 #[test]
@@ -359,6 +408,18 @@ fn send_reports_remote_size_rejection_without_replaying_or_leaving_its_cache() {
 }
 
 #[test]
+fn push_without_confirmation_is_not_retried_or_reported_as_rejected() {
+    let git = fixture(|_, _, _, _| Err("已按超时处理".into()));
+    let result = with_git(git, || {
+        let cancel = AtomicBool::new(false);
+        session(&cancel, false).push_once(&mut Command::new("git"))
+    });
+    let error = result.unwrap_err();
+    assert!(error.starts_with(SEND_UNCONFIRMED));
+    assert!(error.contains("保留草稿"));
+}
+
+#[test]
 fn receiver_ignores_missing_and_already_received_snapshots() {
     let oid = "a".repeat(40);
     let url = "https://example.invalid/repo.git";
@@ -427,7 +488,7 @@ fn receive_uses_fetched_revision_and_bounds_the_blob_read() {
     with_git(git, || {
         assert_eq!(
             receive(url, |_| false, &false.into()).unwrap(),
-            Some((expected, vec![Item::Text(text.into())]))
+            Some((expected, Ok(vec![Item::Text(text.into())])))
         );
     });
 }
@@ -528,6 +589,8 @@ fn proxy_rewrite_failures_do_not_use_unverified_repository_routes() {
         cancel.store(true, Ordering::Release);
         Err("unreported external failure".into())
     });
+    let mut git = git;
+    git.custom_resolution = true;
     with_git(git, || {
         let cancel = AtomicBool::new(false);
         let session = Session::new("https://example.invalid/repo.git", &cancel, false).unwrap();
@@ -592,6 +655,8 @@ fn session<'a>(cancel: &'a AtomicBool, interactive: bool) -> Session<'a> {
         url: "https://example.invalid/repo.git",
         cancel,
         interactive,
+        read_url: OnceCell::new(),
+        batch_ssh: OnceCell::new(),
     }
 }
 
@@ -727,7 +792,8 @@ fn noninteractive_command_isolates_environment_and_disables_prompts() {
     expect("GCM_INTERACTIVE", "never");
     expect("GIT_ASKPASS", "");
     expect("SSH_ASKPASS_REQUIRE", "never");
-    expect("GIT_SSH_VARIANT", "ssh");
+    assert_eq!(env_value(&envs, "GIT_SSH_VARIANT"), None);
+    assert_eq!(env_value(&envs, "GIT_SSH_COMMAND"), None);
     expect("GIT_TRACE2", "0");
     // 调用者环境中可改变仓库或凭据的变量必须被显式移除。
     for key in [
@@ -739,6 +805,29 @@ fn noninteractive_command_isolates_environment_and_disables_prompts() {
     ] {
         assert_eq!(env_value(&envs, key), Some(&None), "{key} must be removed");
     }
+}
+
+#[test]
+fn batch_ssh_uses_the_existing_ssh_executable_and_identity() {
+    let git = fixture(|command, _, _, _| {
+        let args = git_args(command);
+        match args[0].as_str() {
+            "config" => Ok(reply("\"C:/Program Files/Git/ssh.exe\" -i \"C:/keys/team key\"\n")),
+            "ls-remote" => {
+                assert_eq!(
+                    env_value(&envs(command), "GIT_SSH_COMMAND").and_then(Option::as_deref),
+                    Some("\"C:/Program Files/Git/ssh.exe\" -oBatchMode=yes -i \"C:/keys/team key\"")
+                );
+                Ok(output(2, b"", b"", false))
+            }
+            _ => panic!("unexpected command"),
+        }
+    });
+    assert_eq!(with_git(git, || latest("git@host:repo", &false.into())), Ok(None));
+    assert_eq!(
+        batch_ssh("ssh -i team-key").as_deref(),
+        Ok("ssh -oBatchMode=yes -i team-key")
+    );
 }
 
 #[test]

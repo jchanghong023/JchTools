@@ -143,12 +143,22 @@ fn probe_failure_kind_classifies_constructed_errors() {
         ProbeFailureKind::Timeout
     );
     assert_eq!(
-        probe_failure_kind(&Error::HostNotFound, true),
-        ProbeFailureKind::ProxyConnection
+        probe_failure_kind(
+            &other(ConnectionFailure {
+                stage: SetupStage::Tunnel,
+                cause: Error::HostNotFound,
+            }),
+            true,
+        ),
+        ProbeFailureKind::ProxyDns
     );
     assert_eq!(
         probe_failure_kind(&Error::HostNotFound, false),
-        ProbeFailureKind::Connection
+        ProbeFailureKind::Dns
+    );
+    assert_eq!(
+        probe_failure_kind(&Error::HostNotFound, true),
+        ProbeFailureKind::Dns
     );
     assert_eq!(
         probe_failure_kind(

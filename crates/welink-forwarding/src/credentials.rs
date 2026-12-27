@@ -30,12 +30,12 @@ pub(super) fn configured() -> Result<bool, String> {
     configured_at(&key_path()?)
 }
 
-pub(super) fn save(key: &str) -> Result<(), String> {
-    save_at(&writable_key_path()?, key, &DPAPI)
+pub(super) fn save(key: &str, lease: &super::service::Lease) -> Result<(), String> {
+    save_at(&writable_key_path_at(&app_paths::state_dir()?, lease)?, key, &DPAPI)
 }
 
-pub(super) fn clear() -> Result<(), String> {
-    clear_at(&writable_key_path()?)
+pub(super) fn clear(lease: &super::service::Lease) -> Result<(), String> {
+    clear_at(&writable_key_path_at(&app_paths::state_dir()?, lease)?)
 }
 
 pub(super) fn load() -> Result<Secret, String> {
@@ -47,10 +47,9 @@ fn key_path() -> Result<PathBuf, String> {
     Ok(root.join(KEY_FILE))
 }
 
-fn writable_key_path() -> Result<PathBuf, String> {
-    let root = app_paths::group_dir_with(&app_paths::state_dir()?, Group::WeLink, || {
-        super::service::Lease::try_acquire()?.ok_or_else(|| "WeLink 转发正在运行，请停止后重试迁移".into())
-    })?;
+fn writable_key_path_at(state: &Path, _lease: &super::service::Lease) -> Result<PathBuf, String> {
+    // 设置页在选目录前已持有与旧版转发相同的整机租约。
+    let root = app_paths::group_dir(state, Group::WeLink)?;
     Ok(root.join(KEY_FILE))
 }
 

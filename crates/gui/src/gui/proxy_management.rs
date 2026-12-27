@@ -3,8 +3,8 @@
 use super::{AppWindow, ComponentHandle, PageKey};
 use jchtools_foundation::{
     logging,
-    proxy_config::{self, PersistedEnv, ProxyCheck, PROXY_ENV_NAMES},
-    system_proxy::{self, SystemProxy},
+    proxy_config::{self, EnvEntry, PersistedEnv, ProxyCheck, PROXY_ENV_NAMES},
+    system_proxy::{self, ReadStatus, SystemProxy},
 };
 use std::{
     ffi::OsString,
@@ -32,6 +32,7 @@ enum EnvStatus {
     #[default]
     DisplayOnly,
     InvalidSystemEndpoint,
+    Unavailable,
     Checked(ProxyCheck),
 }
 
@@ -40,6 +41,7 @@ impl EnvStatus {
         match self {
             Self::DisplayOnly => "只显示",
             Self::InvalidSystemEndpoint => "系统端点无效",
+            Self::Unavailable => "无法确认",
             Self::Checked(check) => check.label(),
         }
     }
@@ -57,6 +59,7 @@ struct SyncChange {
     name: &'static str,
     old_user: Option<String>,
     machine_value: Option<String>,
+    expanded: Option<String>,
     new_value: Option<String>,
 }
 
@@ -65,6 +68,22 @@ struct EnvPlan {
     sync_available: bool,
     changes: Vec<SyncChange>,
     notes: Vec<String>,
+    basis: Option<SyncBasis>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SyncBasis {
+    proxy: SystemProxy,
+    user: [EnvEntry<String>; 4],
+    machine: [EnvEntry<String>; 4],
+}
+
+impl SyncBasis {
+    fn matches(&self, proxy: &SystemProxy, persisted: EnvValues<'_>) -> bool {
+        &self.proxy == proxy
+            && self.user.each_ref().map(EnvEntry::borrowed) == persisted.user
+            && self.machine.each_ref().map(EnvEntry::borrowed) == persisted.machine
+    }
 }
 
 struct Snapshot {
@@ -80,6 +99,7 @@ struct Snapshot {
     process_note: String,
     env_plan: EnvPlan,
     git_found: bool,
+    git_editable: bool,
     git_effective: String,
     git_input: String,
     git_system_available: bool,
@@ -90,11 +110,13 @@ struct Snapshot {
 struct RunningTest {
     batch: Arc<latency::ProbeBatch>,
     completed: u8,
+    cancelled: bool,
 }
 
 #[derive(Default)]
 struct Shared {
     last_plan: Mutex<EnvPlan>,
+    last_git_input: Mutex<SharedString>,
     testing: Mutex<Option<RunningTest>>,
 }
 
@@ -116,22 +138,27 @@ fn display_value(value: Option<&str>) -> String {
 
 #[derive(Clone, Copy)]
 struct EnvValues<'a> {
-    user: [Option<&'a str>; 4],
-    machine: [Option<&'a str>; 4],
+    user: [EnvEntry<&'a str>; 4],
+    machine: [EnvEntry<&'a str>; 4],
 }
 
 impl<'a> From<&'a PersistedEnv> for EnvValues<'a> {
     fn from(persisted: &'a PersistedEnv) -> Self {
         Self {
-            user: PROXY_ENV_NAMES.map(|name| persisted.user_value(name)),
-            machine: PROXY_ENV_NAMES.map(|name| persisted.machine_value(name)),
+            user: PROXY_ENV_NAMES.map(|name| persisted.user(name)),
+            machine: PROXY_ENV_NAMES.map(|name| persisted.machine(name)),
         }
     }
 }
 
 impl<'a> EnvValues<'a> {
-    fn effective(self, index: usize) -> Option<&'a str> {
-        self.user[index].or(self.machine[index])
+    fn effective(self, index: usize) -> EnvEntry<&'a str> {
+        let user = self.user[index];
+        if user.unavailable || user.raw.is_some() {
+            user
+        } else {
+            self.machine[index]
+        }
     }
 }
 
@@ -185,43 +212,83 @@ impl ProxySource for WindowsProxySource {
 
 // 系统选路保留的地址不一定能转换成命令行代理，例如端口不是数字。
 fn has_sync_endpoint(proxy: &SystemProxy) -> bool {
-    proxy.is_enabled()
-        && [proxy.http_endpoint(), proxy.https_endpoint(), proxy.socks_endpoint()]
+    system_readable(proxy)
+        && [proxy.proxy_for_scheme("http"), proxy.proxy_for_scheme("https")]
             .into_iter()
             .flatten()
             .any(|value| proxy_config::normalize_proxy(value).is_some())
+}
+
+fn system_readable(proxy: &SystemProxy) -> bool {
+    proxy.enable_read_status() != ReadStatus::Unavailable
+        && (!proxy.manual_proxy_enabled() || proxy.server_read_status() != ReadStatus::Unavailable)
+}
+
+fn display_env(entry: EnvEntry<&str>) -> String {
+    let raw = display_value(entry.raw);
+    if entry.unavailable {
+        entry.raw.map_or_else(
+            || "（无法读取）".to_owned(),
+            |_| format!("{raw}（展开失败）"),
+        )
+    } else if let Some(expanded) = entry.expanded {
+        format!("{raw}（展开为 {}）", display_value(Some(expanded)))
+    } else {
+        raw
+    }
 }
 
 /// PM-02 / PM-04：诊断针对生效值；预览只使用用户级可写且不会改变不相关配置的变更。
 fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvPlan) {
     let enabled = has_sync_endpoint(proxy);
     let mut expected = [
-        proxy_config::endpoint_for_scheme(proxy, "http"),
-        proxy_config::endpoint_for_scheme(proxy, "https"),
-        proxy.socks_endpoint().map(ToOwned::to_owned),
+        proxy.proxy_for_scheme("http"),
+        proxy.proxy_for_scheme("https"),
+        proxy.configured_socks_endpoint(),
         None,
-    ];
+    ]
+    .map(|value| value.map(str::to_owned));
     let mut rows: [EnvRow; 4] = Default::default();
     let mut plan = EnvPlan {
         sync_available: enabled,
+        basis: enabled.then(|| SyncBasis {
+            proxy: proxy.clone(),
+            user: persisted.user.map(EnvEntry::owned),
+            machine: persisted.machine.map(EnvEntry::owned),
+        }),
         ..Default::default()
     };
     for (i, name) in PROXY_ENV_NAMES.into_iter().enumerate() {
-        let old_user = persisted.user[i];
+        let user = persisted.user[i];
         let machine = persisted.machine[i];
-        let actual = persisted.effective(i);
+        let definition = persisted.effective(i);
+        let actual = definition.current();
         let row = &mut rows[i];
-        row.value = display_value(actual);
-        row.source = match actual {
-            None => "未设置",
-            Some(_) if old_user.is_some() => "用户级",
-            Some(_) => "系统级",
+        row.value = display_env(definition);
+        row.source = if user.unavailable || user.raw.is_some() {
+            "用户级"
+        } else if machine.unavailable || machine.raw.is_some() {
+            "系统级"
+        } else {
+            "未设置"
         }
         .to_owned();
+        if definition.unavailable {
+            row.status = EnvStatus::Unavailable;
+            if user.unavailable && machine.raw.is_some() {
+                row.value = format!("{}；系统级：{}（未确认生效）", row.value, display_env(machine));
+            }
+            continue;
+        }
         if !enabled {
             continue;
         }
         let check = if name == "no_proxy" {
+            if proxy.override_read_status() == ReadStatus::Unavailable {
+                row.status = EnvStatus::Unavailable;
+                plan.notes.push("无法读取 Windows 代理例外，保留 NO_PROXY 原值。".into());
+                continue;
+            }
             let bypass = proxy_config::plan_no_proxy(
                 proxy,
                 actual,
@@ -244,8 +311,17 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
         if !row.status.bad() {
             continue;
         }
+        let old_user = user.raw;
         if name == "no_proxy" {
             if expected[i].as_deref() == Some("") {
+                if old_user.is_some()
+                    && machine.current().is_some_and(|value| !value.trim().is_empty())
+                {
+                    plan.notes.push(
+                        "不能清除用户级 NO_PROXY：这样会启用无法清除的系统级例外，保留原值。".into(),
+                    );
+                    continue;
+                }
                 expected[i] = None;
             } else if actual.is_some() {
                 plan.notes.insert(
@@ -255,7 +331,11 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
             }
         }
         let desired = expected[i].as_deref();
-        if desired.is_none() && machine.is_some() {
+        if desired.is_none() && machine.unavailable {
+            plan.notes.push(format!("{name} 的系统级配置无法确认，保留用户级原值。"));
+            continue;
+        }
+        if desired.is_none() && machine.raw.is_some() {
             plan.notes.push(format!(
                 "{name} 有系统级配置，本页不能清除；{}",
                 if old_user.is_some() {
@@ -265,11 +345,12 @@ fn plan_env(proxy: &SystemProxy, persisted: EnvValues<'_>) -> ([EnvRow; 4], EnvP
                 }
             ));
         }
-        if old_user != desired {
+        if user.current() != desired {
             plan.changes.push(SyncChange {
                 name,
-                old_user: old_user.map(ToOwned::to_owned),
-                machine_value: machine.map(ToOwned::to_owned),
+                old_user: old_user.map(str::to_owned),
+                machine_value: machine.raw.map(str::to_owned),
+                expanded: definition.expanded.map(str::to_owned),
                 new_value: expected[i].take(),
             });
         }
@@ -287,7 +368,7 @@ fn process_note(
         .filter_map(|(index, name)| {
             let effective = persisted.effective(index);
             let process = process(name);
-            (process.as_deref() != effective)
+            (!effective.unavailable && process.as_deref() != effective.current())
                 .then(|| format!("{name}（进程值：{}）", display_value(process.as_deref())))
         })
         .collect();
@@ -324,34 +405,36 @@ fn snapshot_from<G>(
     persisted: EnvValues<'_>,
     repo_path: Option<String>,
     git: Result<G, String>,
-    global: impl FnOnce(&G) -> Result<Option<git::Value>, String>,
+    global: impl FnOnce(&G) -> Result<git::Global, String>,
     repo_result: impl FnOnce(&G, &Path) -> Result<String, String>,
     process: impl FnMut(&str) -> Option<String>,
 ) -> Snapshot {
     let (env_rows, env_plan) = plan_env(proxy, persisted);
     let sync_available = env_plan.sync_available;
-    let no_system_endpoint = proxy.manual_proxy_enabled() && !sync_available;
+    let unknown_system = !system_readable(proxy);
+    let no_system_endpoint = !unknown_system && proxy.manual_proxy_enabled() && !sync_available;
     let desired_git = git::system_endpoint(proxy);
     let mut git_effective = "—".to_owned();
     let mut git_input = String::new();
     let mut git_note =
         "Git 命令行不自动借用系统代理；工具箱里的 Git 工具在没有显式配置时才借用系统代理。"
             .to_owned();
-    let (git_problem, git_writable, git_unavailable) = match &git {
+    let (git_problem, git_found, git_editable, git_unavailable) = match &git {
         Ok(git) => match global(git) {
-            Ok(value) => {
-                git_effective = git::shown(value.as_ref());
-                let actual = value.as_ref().map(|item| item.text.as_str());
+            Ok(config) => {
+                git_effective = git::shown(config.effective.as_ref());
+                let actual = config.effective.as_ref().map(|item| item.text.as_str());
                 git_input = actual.unwrap_or_default().to_owned();
                 let problem = match &desired_git {
                     Ok(desired) => {
                         let check = match actual {
                             None => ProxyCheck::Missing,
                             Some("") => ProxyCheck::Empty,
-                            Some(actual) => match git::normalized(actual) {
+                            Some(actual) => match proxy_config::normalize_proxy(actual) {
                                 None => ProxyCheck::Malformed,
                                 Some(actual)
-                                    if git::normalized(desired).as_ref() == Some(&actual) =>
+                                    if proxy_config::normalize_proxy(desired).as_ref()
+                                        == Some(&actual) =>
                                 {
                                     ProxyCheck::Ok
                                 }
@@ -367,16 +450,20 @@ fn snapshot_from<G>(
                         git_note = format!("{reason} {git_note}");
                     }
                 }
-                (problem, true, None)
+                if !config.editable {
+                    git_note =
+                        format!("不能确认配置文件属于当前用户的全局代理设置，只读。 {git_note}");
+                }
+                (problem, true, config.editable, None)
             }
             Err(error) => {
                 git_effective = format!("读取失败：{error}");
-                (Some("Git 全局代理无法读取".to_owned()), false, None)
+                (Some("Git 全局代理无法读取".to_owned()), false, false, None)
             }
         },
         Err(error) => {
             git_note = format!("{error}；{git_note}");
-            (None, false, Some("Git 不可用"))
+            (None, false, false, Some("Git 不可用"))
         }
     };
     let git_has_issue = git_problem.is_some();
@@ -413,6 +500,8 @@ fn snapshot_from<G>(
         } else {
             "环境变量与 Git 通用代理均与系统配置一致；实际连通性可用下方测试确认。".to_owned()
         }
+    } else if unknown_system {
+        "无法读取 Windows 系统代理设置，不判断是否一致或进行同步。".to_owned()
     } else if no_system_endpoint {
         format!("{SYSTEM_PROXY_NO_ENDPOINT}，无法比较或同步；请先检查 Windows 代理设置。")
     } else {
@@ -434,7 +523,9 @@ fn snapshot_from<G>(
     };
     Snapshot {
         conclusion,
-        system_state: if sync_available {
+        system_state: if unknown_system {
+            "无法确认"
+        } else if sync_available {
             "已开启"
         } else if no_system_endpoint {
             "已开启，无有效地址"
@@ -442,12 +533,14 @@ fn snapshot_from<G>(
             "未开启（直连）"
         },
         sync_available,
-        has_issues: no_system_endpoint
+        has_issues: unknown_system || no_system_endpoint
             || (sync_available && (env_rows.iter().any(|row| row.status.bad()) || git_has_issue)),
         system_http: display_value(proxy.http_endpoint()),
         system_https: display_value(proxy.https_endpoint()),
         system_socks: display_value(proxy.socks_endpoint()),
-        system_bypass: if system_bypass.is_empty() {
+        system_bypass: if proxy.override_read_status() == ReadStatus::Unavailable {
+            "（无法读取）".into()
+        } else if system_bypass.is_empty() {
             "（无）".into()
         } else {
             system_bypass
@@ -455,10 +548,11 @@ fn snapshot_from<G>(
         env_rows,
         process_note,
         env_plan,
-        git_found: git_writable,
+        git_found,
+        git_editable,
         git_effective,
         git_input,
-        git_system_available: git_writable && desired_git.is_ok(),
+        git_system_available: git_editable && desired_git.is_ok(),
         git_note,
         repo_result,
     }
@@ -479,11 +573,12 @@ fn sync_confirm_text(plan: &EnvPlan) -> String {
             } else {
                 "用户级未设置，当前值"
             };
-            lines.push(format!(
-                "{}：{scope} {} → {after}",
-                change.name,
-                display_value(old)
-            ));
+            let old = display_env(EnvEntry {
+                raw: old,
+                expanded: change.expanded.as_deref(),
+                unavailable: false,
+            });
+            lines.push(format!("{}：{scope} {old} → {after}", change.name));
         }
     }
     if lines.is_empty() {
@@ -499,7 +594,7 @@ fn sync_confirm_text(plan: &EnvPlan) -> String {
 use slint::SharedString;
 
 fn proxy_commands_allowed(ui: &AppWindow) -> bool {
-    ui.get_confirm_kind() == 0
+    ui.get_confirm_kind() == 0 && !ui.get_close_draining()
 }
 
 fn open_confirm(ui: &AppWindow, shared: &Shared) {
@@ -562,56 +657,47 @@ fn apply_snapshot(ui: &AppWindow, snapshot: &Snapshot) {
     ui.set_proxy_sync_available(snapshot.sync_available);
     ui.set_proxy_has_issues(snapshot.has_issues);
     ui.set_proxy_git_found(snapshot.git_found);
+    ui.set_proxy_git_editable(snapshot.git_editable);
     ui.set_proxy_git_system_available(snapshot.git_system_available);
     ui.set_proxy_git_http_effective(snapshot.git_effective.as_str().into());
-    ui.set_proxy_git_http_input(snapshot.git_input.as_str().into());
     ui.set_proxy_git_note(snapshot.git_note.as_str().into());
     ui.set_proxy_repo_result(snapshot.repo_result.as_str().into());
 }
 
 fn spawn_snapshot_work(ui: &AppWindow, shared: &Arc<Shared>, request: SnapshotRequest) {
     let weak = ui.as_weak();
-    let shared = Arc::clone(shared);
+    let shared = Arc::downgrade(shared);
     // 入口均由 proxy-pending 串行化，完成回调是唯一解除 pending 的位置。
     std::thread::spawn(move || {
         let result = request.run(&WindowsProxySource);
-        let _ = weak.upgrade_in_event_loop(move |ui| result.apply(&ui, &shared));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if let Some(shared) = shared.upgrade() {
+                result.apply(&ui, &shared);
+            }
+        });
     });
 }
 
 struct SnapshotRequest {
     repo_path: Option<String>,
+    action: SnapshotAction,
     work: SnapshotWork,
-    keep_git_input: Option<String>,
 }
 
 struct SnapshotResult {
+    action: SnapshotAction,
     action_error: Option<String>,
-    preserved_git_input: Option<String>,
     snapshot: Snapshot,
 }
 
 impl SnapshotRequest {
     fn run(self, source: &impl ProxySource) -> SnapshotResult {
         let _operation = logging::operation_span("proxy_management", "配置操作").entered();
-        let git_draft = match &self.work {
-            SnapshotWork::SaveGit(value) => Some(value.clone()),
-            _ => None,
-        };
-        let resets_git_input =
-            matches!(&self.work, SnapshotWork::SaveGit(_) | SnapshotWork::UseSystemGit);
         let action_error = self.work.run(source).err();
-        let preserved_git_input = if action_error.is_some() {
-            git_draft.or(self.keep_git_input)
-        } else if resets_git_input {
-            None
-        } else {
-            self.keep_git_input
-        };
         let snapshot = build_snapshot(source, self.repo_path);
         SnapshotResult {
+            action: self.action,
             action_error,
-            preserved_git_input,
             snapshot,
         }
     }
@@ -620,12 +706,24 @@ impl SnapshotRequest {
 impl SnapshotResult {
     fn apply(self, ui: &AppWindow, shared: &Shared) {
         clear_confirm(ui);
-        ui.set_proxy_error(self.action_error.unwrap_or_default().into());
-        apply_snapshot(ui, &self.snapshot);
-        if let Some(draft) = self.preserved_git_input {
-            ui.set_proxy_git_http_input(draft.into());
+        let saved = self.action_error.is_none()
+            && matches!(self.action, SnapshotAction::SaveGit | SnapshotAction::UseSystemGit);
+        if !matches!(self.action, SnapshotAction::Visible) {
+            ui.set_proxy_action_target(self.action.target());
+            ui.set_proxy_error(self.action_error.unwrap_or_default().into());
         }
+        apply_snapshot(ui, &self.snapshot);
+        let mut previous = shared.last_git_input.lock().unwrap();
+        let refreshed = SharedString::from(self.snapshot.git_input.as_str());
+        if saved
+            || matches!(self.action, SnapshotAction::Refresh)
+            || (!self.action.writes() && ui.get_proxy_git_http_input() == *previous)
+        {
+            ui.set_proxy_git_http_input(refreshed.clone());
+        }
+        *previous = refreshed;
         *shared.last_plan.lock().unwrap() = self.snapshot.env_plan;
+        ui.set_proxy_writing(false);
     }
 }
 
@@ -643,18 +741,21 @@ fn apply_env_plan_with(
     persisted: EnvValues<'_>,
     mut write_user: impl FnMut(&str, Option<&str>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let (_, current) = plan_env(proxy, persisted);
-    if !current.sync_available || &current != expected {
+    if !expected
+        .basis
+        .as_ref()
+        .is_some_and(|basis| basis.matches(proxy, persisted))
+    {
         tracing::warn!(
             event = "proxy_sync_stale",
             manual_enabled = proxy.manual_proxy_enabled(),
-            usable_proxy = current.sync_available,
+            usable_proxy = has_sync_endpoint(proxy),
             "配置已变化，未写入代理环境变量"
         );
         return Err("系统代理或环境变量已变化，未写入。请查看刷新结果并重新确认。".to_owned());
     }
     let mut applied = 0;
-    for change in &current.changes {
+    for change in &expected.changes {
         tracing::info!(
             event = "proxy_sync_write_requested",
             name = change.name,
@@ -697,6 +798,19 @@ enum SnapshotAction {
 }
 
 impl SnapshotAction {
+    fn writes(self) -> bool {
+        matches!(self, Self::Sync | Self::SaveGit | Self::UseSystemGit)
+    }
+
+    fn target(self) -> i32 {
+        match self {
+            Self::Sync => 1,
+            Self::SaveGit | Self::UseSystemGit => 2,
+            Self::RepoCheck => 3,
+            Self::Visible | Self::Refresh => 0,
+        }
+    }
+
     fn allowed(self, screen: PageKey, pending: bool, confirmed: bool) -> bool {
         !pending
             && match self {
@@ -739,12 +853,6 @@ fn begin_snapshot(
     {
         return None;
     }
-    let keep_git_input = match action {
-        SnapshotAction::RepoCheck | SnapshotAction::Sync => {
-            Some(ui.get_proxy_git_http_input().to_string())
-        }
-        _ => None,
-    };
     let work = match action {
         SnapshotAction::Visible | SnapshotAction::Refresh | SnapshotAction::RepoCheck => {
             SnapshotWork::Read
@@ -758,12 +866,12 @@ fn begin_snapshot(
         SnapshotAction::UseSystemGit => SnapshotWork::UseSystemGit,
     };
     ui.set_proxy_pending(true);
-    ui.set_proxy_error("".into());
+    ui.set_proxy_writing(action.writes());
     let repo_path = current_repo_path(ui.get_proxy_repo_path().to_string());
     Some(SnapshotRequest {
         repo_path,
         work,
-        keep_git_input,
+        action,
     })
 }
 
@@ -790,6 +898,10 @@ impl SnapshotWork {
 
 pub(super) fn wire_proxy_management(ui: &AppWindow) {
     wire_proxy_management_with(ui, spawn_snapshot_work, spawn_test);
+}
+
+pub(super) fn stop_for_exit(ui: &AppWindow) {
+    ui.invoke_proxy_stop_for_exit();
 }
 
 fn wire_proxy_management_with(
@@ -836,12 +948,19 @@ fn wire_proxy_management_with(
     }
     {
         let weak = ui.as_weak();
+        let shared = shared.clone();
         ui.on_proxy_test_cancel(move || {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(proxy_commands_allowed) {
                 cancel_test(&ui, &shared);
             }
         });
     }
+    let weak = ui.as_weak();
+    ui.on_proxy_stop_for_exit(move || {
+        if let Some(ui) = weak.upgrade() {
+            cancel_test(&ui, &shared);
+        }
+    });
 }
 
 fn begin_test(ui: &AppWindow, shared: &Shared) -> Option<Arc<latency::ProbeBatch>> {
@@ -856,6 +975,7 @@ fn begin_test(ui: &AppWindow, shared: &Shared) -> Option<Arc<latency::ProbeBatch
     *state = Some(RunningTest {
         batch: Arc::clone(&batch),
         completed: 0,
+        cancelled: false,
     });
     drop(state);
     ui.set_proxy_testing(true);
@@ -930,37 +1050,39 @@ fn finish_path(
     value: &str,
 ) {
     let mut state = shared.testing.lock().unwrap();
-    if let Some(run) = state.as_mut().filter(|run| Arc::ptr_eq(&run.batch, batch)) {
+    if let Some(run) = state
+        .as_mut()
+        .filter(|run| !run.cancelled && Arc::ptr_eq(&run.batch, batch))
+    {
         run.completed |= 1 << index;
         set_test_result(ui, index, value);
     }
 }
 
 fn finish_test(ui: &AppWindow, shared: &Shared, batch: &Arc<latency::ProbeBatch>) {
-    let completed = {
-        let mut state = shared.testing.lock().unwrap();
-        if !state
-            .as_ref()
-            .is_some_and(|run| Arc::ptr_eq(&run.batch, batch))
-        {
-            return;
-        }
-        state.take().unwrap().completed
-    };
-    finish_pending_paths(ui, completed, "失败：未收到结果");
-}
-
-fn cancel_run(shared: &Shared) -> Option<u8> {
-    let run = shared.testing.lock().unwrap().take()?;
-    run.batch.cancel();
-    Some(run.completed)
+    let mut state = shared.testing.lock().unwrap();
+    if !state
+        .as_ref()
+        .is_some_and(|run| Arc::ptr_eq(&run.batch, batch))
+    {
+        return;
+    }
+    let run = state.take().unwrap();
+    drop(state);
+    if !run.cancelled {
+        finish_pending_paths(ui, run.completed, "失败：未收到结果");
+    }
+    ui.set_proxy_testing(false);
 }
 
 fn cancel_test(ui: &AppWindow, shared: &Shared) {
-    if !proxy_commands_allowed(ui) {
-        return;
-    }
-    if let Some(completed) = cancel_run(shared) {
+    let mut state = shared.testing.lock().unwrap();
+    if let Some(run) = state.as_mut().filter(|run| !run.cancelled) {
+        run.cancelled = true;
+        let completed = run.completed;
+        let batch = Arc::clone(&run.batch);
+        drop(state);
+        batch.cancel();
         finish_pending_paths(ui, completed, "已取消");
     }
 }
@@ -969,7 +1091,6 @@ fn finish_pending_paths(ui: &AppWindow, completed: u8, label: &str) {
     for index in pending_paths(completed) {
         set_test_result(ui, index, label);
     }
-    ui.set_proxy_testing(false);
 }
 
 fn pending_paths(completed: u8) -> impl Iterator<Item = usize> {
@@ -1069,7 +1190,10 @@ mod tests {
     use super::*;
 
     fn env<'a>(user: [Option<&'a str>; 4], machine: [Option<&'a str>; 4]) -> EnvValues<'a> {
-        EnvValues { user, machine }
+        EnvValues {
+            user: user.map(EnvEntry::plain),
+            machine: machine.map(EnvEntry::plain),
+        }
     }
 
     use std::{cell::RefCell, os::windows::process::ExitStatusExt};
@@ -1100,13 +1224,17 @@ mod tests {
 
     impl MemorySource {
         fn new(proxy: SystemProxy) -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            for name in ["synthetic.cfg", "included.cfg"] {
+                std::fs::write(directory.path().join(name), "").unwrap();
+            }
             Self {
                 proxy: RefCell::new(proxy),
                 environment: RefCell::new(MemoryEnv::default()),
                 process: Default::default(),
                 git_value: RefCell::new(None),
                 git_included: RefCell::new(None),
-                directory: tempfile::tempdir().unwrap(),
+                directory,
             }
         }
 
@@ -1139,9 +1267,18 @@ mod tests {
             };
             let (status, stdout) = match args.as_slice() {
                 ["rev-parse", "--git-dir"] => (0, ".git\n".into()),
-                ["remote", "get-url", "origin"] => (0, "https://repo.invalid/project\n".into()),
-                ["config", "--global", scope @ ("--includes" | "--no-includes"), "--show-origin", "--show-scope", "--get", "http.proxy"] => {
-                    current(*scope == "--includes")
+                ["symbolic-ref", "--quiet", "HEAD"] => (1, String::new()),
+                ["remote"] => (0, "origin\n".into()),
+                ["remote", "get-url", "--", "origin"] => (0, "https://repo.invalid/project\n".into()),
+                ["config", "--global", "--includes", "--null", "--show-origin", "--show-scope", "--get-all", "http.proxy"] => {
+                    let mut text = String::new();
+                    if let Some(value) = self.git_value.borrow().as_deref() {
+                        text.push_str(&format!("global\0file:synthetic.cfg\0{value}\0"));
+                    }
+                    if let Some(value) = self.git_included.borrow().as_deref() {
+                        text.push_str(&format!("global\0file:included.cfg\0{value}\0"));
+                    }
+                    (u32::from(text.is_empty()), text)
                 }
                 ["config", "--show-origin", "--show-scope", "--get", "remote.origin.proxy"] => {
                     (1, String::new())
@@ -1156,8 +1293,14 @@ mod tests {
                     self.git_value.replace(Some((*value).to_owned()));
                     (0, String::new())
                 }
-                ["config", "--global", "--unset-all", "http.proxy"] => {
-                    self.git_value.take();
+                ["config", "--file", file, "--replace-all", "http.proxy", value] => {
+                    let target = if file.ends_with("included.cfg") { &self.git_included } else { &self.git_value };
+                    target.replace(Some((*value).to_owned()));
+                    (0, String::new())
+                }
+                ["config", "--file", file, "--unset-all", "http.proxy"] => {
+                    let target = if file.ends_with("included.cfg") { &self.git_included } else { &self.git_value };
+                    target.take();
                     (0, String::new())
                 }
                 _ => panic!("内存 Git 不支持此请求"),
@@ -1422,6 +1565,33 @@ mod tests {
     }
 
     #[test]
+    fn sync_never_reveals_wider_system_bypass_and_rechecks_unwritten_inputs() {
+        let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("*.chip.*"));
+        let input = env(
+            [None, None, None, Some("only.example")],
+            [None, None, None, Some("*")],
+        );
+        let (_, plan) = plan_env(&proxy, input);
+        let mut written = Vec::new();
+        apply_env_plan_with(&plan, &proxy, input, |name, _| {
+            written.push(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written, ["http_proxy", "https_proxy"]);
+        assert!(sync_confirm_text(&plan).contains("保留原值"));
+
+        let original = env([None; 4], [None, None, None, Some("first.example")]);
+        let (_, plan) = plan_env(&proxy, original);
+        let changed = env([None; 4], [None, None, None, Some("second.example")]);
+        assert!(apply_env_plan_with(&plan, &proxy, changed, |_, _| {
+            panic!("仅系统级保留值变化时仍须重新确认")
+        })
+        .unwrap_err()
+        .contains("重新确认"));
+    }
+
+    #[test]
     fn proxy_sync_rechecks_preview_before_writing_and_reports_partial_failures() {
         let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), None);
         let persisted = env([None; 4], [None; 4]);
@@ -1450,6 +1620,13 @@ mod tests {
         assert_eq!(error, "已处理 1 项；用户级写入被拒绝");
     }
 
+    fn fixture_global(output: &str) -> Result<git::Global, String> {
+        Ok(git::Global {
+            effective: git::parse_scoped_value(output)?,
+            editable: true,
+        })
+    }
+
     #[test]
     fn snapshot_shows_why_git_cannot_match_without_claiming_write_access() {
         let enabled = SystemProxy::from_registry_values(1, Some("shared:8080"), None);
@@ -1473,7 +1650,7 @@ mod tests {
                 equal,
                 Some(" repo ".into()),
                 Ok(()),
-                |_| git::parse_scoped_value(&format!("global\tfile:global.cfg\t{value}\n")),
+                |_| fixture_global(&format!("global\tfile:global.cfg\t{value}\n")),
                 |_, path| Err(format!("不是仓库：{}", path.display())),
                 |name| (name == "http_proxy").then(|| "stale:8080".into()),
             );
@@ -1502,7 +1679,7 @@ mod tests {
         assert!(snapshot.git_effective.contains("权限不足"));
 
         let snapshot = snapshot_from(
-            &SystemProxy::default(),
+            &SystemProxy::from_registry_values(0, None, None),
             env([None; 4], [None; 4]),
             None,
             Err::<(), _>("未安装 Git".into()),
@@ -1531,7 +1708,7 @@ mod tests {
             env([None; 4], [None; 4]),
             Some("repo".into()),
             Ok(()),
-            |_| git::parse_scoped_value("global\tfile:global.cfg\tfirst:8080\n"),
+            |_| fixture_global("global\tfile:global.cfg\tfirst:8080\n"),
             |_, _| Ok("仓库使用自身配置".into()),
             |_| None,
         );
@@ -1548,7 +1725,7 @@ mod tests {
             env([None; 4], [None; 4]),
             None,
             Ok(()),
-            |_| Ok(None),
+            |_| fixture_global(""),
             |_, _| panic!("无路径时不得查询仓库"),
             |_| None,
         );
@@ -1611,10 +1788,11 @@ mod tests {
         ui.invoke_proxy_test_start();
         assert_eq!(ui.get_proxy_test_github_system().as_str(), "8 ms");
         ui.invoke_proxy_test_cancel();
-        assert!(!ui.get_proxy_testing());
+        assert!(ui.get_proxy_testing());
         assert_eq!(ui.get_proxy_test_github_system().as_str(), "8 ms");
         assert_eq!(ui.get_proxy_test_baidu_cli().as_str(), "已取消");
-        assert!(cancel_run(&shared).is_none());
+        finish_test(&ui, &shared, &old);
+        assert!(!ui.get_proxy_testing());
 
         ui.invoke_proxy_test_start();
         let (_, new) = pending.running_test();
@@ -1743,11 +1921,15 @@ mod tests {
         assert_eq!(ui.get_proxy_env_http_value().as_str(), "http://shared:8080");
         ui.invoke_proxy_test_start();
         let (_, batch) = pending.running_test();
+        ui.invoke_proxy_refresh();
+        assert!(ui.get_proxy_pending() && !ui.get_proxy_writing());
         ui.set_confirm_kind(3);
-        // 退出/销毁不从用户命令入口取消，仍应释放在途批次。
-        assert_eq!(cancel_run(&shared), Some(0));
+        stop_for_exit(&ui);
+        assert!(ui.get_proxy_testing());
         finish_path(&ui, &shared, &batch, 0, "已取消批次的晚到结果");
-        assert_eq!(ui.get_proxy_test_google_system().as_str(), TEST_RUNNING);
+        assert_eq!(ui.get_proxy_test_google_system().as_str(), "已取消");
+        finish_test(&ui, &shared, &batch);
+        assert!(!ui.get_proxy_testing() && ui.get_proxy_pending());
     }
 
     fn offline_snapshot(
@@ -1760,7 +1942,7 @@ mod tests {
             persisted,
             path,
             Ok(()),
-            |_| Ok(None),
+            |_| fixture_global(""),
             |_, path| Ok(format!("仓库：{}", path.display())),
             |_| None,
         )
@@ -1796,12 +1978,19 @@ mod tests {
         assert!(ui.get_proxy_sync_confirm_text().contains("old:8888"));
         assert!(ui.get_proxy_sync_confirm_available());
         ui.invoke_proxy_sync_confirm();
-        assert!(ui.get_proxy_sync_confirm_text().is_empty());
+        assert!(ui.get_proxy_sync_confirm_text().is_empty() && ui.get_proxy_writing());
+        ui.set_active_page(PageKey::Organizer);
         source.environment.borrow_mut().user[0] = Some("http://changed:7777".into());
         pending.complete_config(&ui, &source);
 
         assert!(!ui.get_proxy_pending() && !ui.get_proxy_sync_confirm_available());
+        assert!(!ui.get_proxy_writing());
+        ui.set_active_page(PageKey::ProxyManagement);
+        ui.invoke_proxy_visibility_changed();
+        pending.complete_config(&ui, &source);
         assert!(ui.get_proxy_error().contains("重新确认"));
+        assert_eq!(ui.get_proxy_action_target(), 1);
+        assert_eq!(ui.get_proxy_git_http_input().as_str(), "pending-draft:8080");
         assert_eq!(
             ui.get_proxy_env_http_value().as_str(),
             "http://changed:7777"
@@ -1856,7 +2045,7 @@ mod tests {
         assert!(ui.get_proxy_error().is_empty());
         assert!(ui.get_proxy_git_system_available());
 
-        source.proxy.replace(SystemProxy::default());
+        source.proxy.replace(SystemProxy::from_registry_values(0, None, None));
         ui.set_proxy_repo_path(source.directory.path().display().to_string().into());
         ui.invoke_proxy_repo_check();
         pending.complete_config(&ui, &source);
@@ -1867,20 +2056,20 @@ mod tests {
         assert!(ui.get_proxy_repo_result().contains("http://shared:8080"));
 
         source.git_included.replace(Some("override:9090".into()));
-        ui.set_proxy_git_http_input(" ".into());
-        ui.invoke_proxy_git_save();
+        ui.invoke_proxy_refresh();
         pending.complete_config(&ui, &source);
-        assert!(ui.get_proxy_error().contains("包含文件覆盖"));
+        assert!(ui.get_proxy_git_editable());
         assert!(ui.get_proxy_git_http_effective().contains("included.cfg"));
-        assert_eq!(ui.get_proxy_git_http_input().as_str(), " ");
         assert!(ui.get_proxy_repo_result().contains("override:9090"));
 
-        source.git_included.take();
-        ui.invoke_proxy_refresh();
+        ui.set_proxy_git_http_input(" ".into());
+        ui.invoke_proxy_git_save();
         pending.complete_config(&ui, &source);
         assert!(ui.get_proxy_error().is_empty());
         assert!(ui.get_proxy_git_http_input().is_empty());
         assert!(ui.get_proxy_repo_result().contains("无 Git 专用代理"));
+        assert!(source.git_included.borrow().is_none());
+        assert!(source.git_value.borrow().is_none());
     }
 
     #[test]
@@ -1953,6 +2142,39 @@ mod tests {
     }
 
     #[test]
+    fn blank_proxy_slots_use_actual_fallback_and_keep_equivalent_expanded_bypass() {
+        let proxy = SystemProxy::from_registry_values(
+            1,
+            Some("http=shared:8080;https=;socks="),
+            Some("*.corp.example"),
+        );
+        let mut persisted = env([None, None, Some("socks5://old:1080"), None], [None; 4]);
+        persisted.user[3] = EnvEntry {
+            raw: Some("%CORP_BYPASS%"),
+            expanded: Some(".corp.example"),
+            unavailable: false,
+        };
+        let (rows, plan) = plan_env(&proxy, persisted);
+        assert!(!rows[3].status.bad());
+        assert!(rows[3].value.contains("%CORP_BYPASS%") && rows[3].value.contains(".corp.example"));
+        assert_eq!(git::system_endpoint(&proxy).as_deref(), Ok("http://shared:8080"));
+        let mut writes = Vec::new();
+        apply_env_plan_with(&plan, &proxy, persisted, |name, value| {
+            writes.push((name.to_owned(), value.map(str::to_owned)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            writes,
+            [
+                ("http_proxy".to_owned(), Some("http://shared:8080".to_owned())),
+                ("https_proxy".to_owned(), Some("http://shared:8080".to_owned())),
+                ("all_proxy".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
     fn malformed_windows_endpoint_never_overwrites_a_valid_user_proxy() {
         let sys =
             SystemProxy::from_registry_values(1, Some("http=proxy:invalid;https=valid:8080"), None);
@@ -1988,9 +2210,11 @@ mod tests {
                 name: "http_proxy",
                 old_user: None,
                 machine_value: Some("127.0.0.1:1".into()),
+                expanded: None,
                 new_value: Some("127.0.0.1:7890".into()),
             }],
             notes: vec!["no_proxy 无法等价转换".into()],
+            ..Default::default()
         };
         let text = sync_confirm_text(&plan);
         assert!(text.contains("http_proxy"), "{text}");
@@ -1999,7 +2223,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_clears_user_overrides_before_reporting_system_level_residuals() {
+    fn sync_clears_stale_socks_but_preserves_user_bypass_when_system_would_take_over() {
         let proxy = SystemProxy::from_registry_values(1, Some("shared:8080"), Some("*.chip.*"));
         let persisted = env(
             [
@@ -2018,11 +2242,11 @@ mod tests {
         let (rows, plan) = plan_env(&proxy, persisted);
         assert!(rows[2].status.bad() && rows[3].status.bad());
         let names: Vec<_> = plan.changes.iter().map(|change| change.name).collect();
-        assert_eq!(names, ["all_proxy", "no_proxy"]);
-        assert!(plan.changes.iter().all(|change| change.new_value.is_none()));
+        assert_eq!(names, ["all_proxy"]);
+        assert_eq!(plan.changes[0].new_value, None);
         assert!(plan.changes.iter().all(|change| change.old_user.is_some()));
         let text = sync_confirm_text(&plan);
-        assert!(text.contains("all_proxy") && text.contains("no_proxy"));
+        assert!(text.contains("all_proxy") && text.contains("不能清除用户级 NO_PROXY"));
         assert!(text.contains("清除"));
         assert!(text.contains("系统级"));
         let mut writes = Vec::new();
@@ -2031,13 +2255,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            writes,
-            [
-                ("all_proxy".to_owned(), None),
-                ("no_proxy".to_owned(), None)
-            ]
-        );
+        assert_eq!(writes, [("all_proxy".to_owned(), None)]);
 
         let machine_only = env(
             [None; 4],

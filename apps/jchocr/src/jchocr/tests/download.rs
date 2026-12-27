@@ -43,7 +43,7 @@ fn serve(
             Ok(responses.next().expect("unexpected repeat HTTP request"))
         },
         limit,
-        &AtomicBool::new(false),
+        &Arc::new(AtomicBool::new(false)),
     );
     assert_eq!(requests, replies);
     result
@@ -105,6 +105,28 @@ fn declared_length_is_rejected_before_consuming_body() {
 }
 
 #[test]
+fn partial_response_is_rejected_before_reading_even_if_segment_fits() {
+    struct Segment;
+    impl Read for Segment {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("a requested whole image must not read a partial response")
+        }
+    }
+
+    let response = Response::builder()
+        .status(206)
+        .header("content-range", "bytes 0-2/10")
+        .header("content-length", "3")
+        .body(Body::builder().reader(Segment))
+        .expect("partial response");
+    let (result, logs) = capture_logs(|| serve(URL, &[URL], vec![response], 3));
+    let error = result.expect_err("partial image must not be submitted");
+    assert_eq!((error.code, error.kind), (1, "network"));
+    assert!(error.message.contains("206") && error.message.contains("部分"));
+    assert!(!logs.contains("image_download_completed"), "{logs}");
+}
+
+#[test]
 fn malformed_or_exact_content_length_still_checks_body() {
     for header in ["not-a-number", "3"] {
         let response = Response::builder()
@@ -127,7 +149,7 @@ fn transport_error_is_explained_without_trying_another_route() {
             Err("连接失败".into())
         },
         3,
-        &AtomicBool::new(false),
+        &Arc::new(AtomicBool::new(false)),
     )
     .expect_err("network error");
     assert_eq!(calls, 1);
@@ -176,7 +198,7 @@ fn cancelling_while_download_is_blocked_does_not_wait_for_transport() {
 
 #[test]
 fn cancelling_while_a_redirect_arrives_prevents_the_next_request() {
-    let cancelled = AtomicBool::new(false);
+    let cancelled = Arc::new(AtomicBool::new(false));
     let error = fetch_image_with(
         URL.into(),
         SystemProxy::default,
@@ -207,17 +229,25 @@ fn cancelled_body_does_not_read_another_chunk() {
     }
 
     let cancelled = Arc::new(AtomicBool::new(false));
-    let error = fetch_image_with(
-        URL.into(),
-        SystemProxy::default,
-        |_, _| {
-            let body = Body::builder().reader(CancellingBody(Arc::clone(&cancelled)));
-            Ok(Response::new(body))
-        },
-        3,
-        &cancelled,
-    )
-    .expect_err("cancelled body");
+    let (result, logs) = capture_logs(|| {
+        fetch_image_with(
+            URL.into(),
+            || SystemProxy::from_registry_values(1, Some("proxy.example.invalid:8080"), None),
+            |request, _| {
+                assert_eq!(request.route(), "proxy", "no fallback after cancellation");
+                let body = Body::builder().reader(CancellingBody(Arc::clone(&cancelled)));
+                Ok(Response::new(body))
+            },
+            3,
+            &cancelled,
+        )
+    });
+    let error = result.expect_err("cancelled body");
+    let failure = logs
+        .lines()
+        .find(|line| line.contains("image_download_body_failed"))
+        .expect("cancelled body failure");
+    assert!(failure.contains("bytes_read=1") && failure.contains("decision=\"cancel\""));
     assert_eq!(
         (error.code, error.kind, error.stage),
         (1, "runtime", "input_download")
@@ -282,6 +312,103 @@ fn body_read_failure_is_network_error() {
         "{}",
         error.message
     );
+}
+
+struct PartialBody {
+    sent: bool,
+    error: Option<io::Error>,
+}
+
+impl Read for PartialBody {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.sent {
+            return Err(self.error.take().expect("exactly one failure"));
+        }
+        let chunk = b"private-image-data";
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        self.sent = true;
+        Ok(chunk.len())
+    }
+}
+
+fn partial_body(error: io::Error) -> Response<Body> {
+    Response::builder()
+        .header("content-length", "20")
+        .body(Body::builder().reader(PartialBody {
+            sent: false,
+            error: Some(error),
+        }))
+        .expect("partially delivered 200")
+}
+
+#[test]
+fn body_timeout_and_interruption_explain_safe_cause_and_last_byte_count() {
+    let secret_url = "https://images.example.invalid/private-path?token=private-token";
+    for (cause, timeout) in [
+        (ureq::Error::Timeout(ureq::Timeout::RecvBody).into_io(), true),
+        (io::Error::from_raw_os_error(10054), false),
+    ] {
+        let (result, logs) = capture_logs(|| {
+            serve(secret_url, &[secret_url], vec![partial_body(cause)], 20)
+        });
+        let error = result.expect_err("incomplete body");
+        assert_eq!((error.code, error.kind), (1, "network"));
+        assert_eq!(error.message.contains("超时"), timeout, "{}", error.message);
+        let failure = logs
+            .lines()
+            .find(|line| line.contains("image_download_body_failed"))
+            .expect("body failure in its request scope");
+        for field in [
+            "body_read",
+            "bytes_read=18",
+            "http_status=200",
+            "request_id=",
+            "attempt=1",
+            "decision=\"stop\"",
+        ] {
+            assert!(failure.contains(field), "{failure}");
+        }
+        if !timeout {
+            assert!(failure.contains("error_code=10054"), "{failure}");
+        }
+        for secret in ["private-path", "private-token", "private-image-data"] {
+            assert!(!logs.contains(secret) && !error.message.contains(secret));
+        }
+    }
+}
+
+#[test]
+fn proxy_body_interruption_replaces_incomplete_bytes_on_one_direct_fallback() {
+    let mut calls = Vec::new();
+    let (result, logs) = capture_logs(|| {
+        fetch_image_with(
+            URL.into(),
+            || SystemProxy::from_registry_values(1, Some("proxy.example.invalid:8080"), None),
+            |request, id| {
+                calls.push((request.route(), id.to_owned()));
+                match request.route() {
+                    "proxy" => Ok(partial_body(io::ErrorKind::UnexpectedEof.into())),
+                    "direct_fallback" => Ok(body(200, b"fallback image")),
+                    route => panic!("unexpected route: {route}"),
+                }
+            },
+            20,
+            &Arc::new(AtomicBool::new(false)),
+        )
+    });
+    assert_eq!(result.expect("fallback image"), b"fallback image");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].1, calls[1].1);
+    let failure = logs
+        .lines()
+        .find(|line| line.contains("image_download_body_failed"))
+        .expect("proxy body failure");
+    assert!(failure.contains("bytes_read=18") && failure.contains("decision=\"direct\""));
+    let completion = logs
+        .lines()
+        .find(|line| line.contains("image_download_completed"))
+        .expect("body retry completion");
+    assert!(completion.contains("attempt=2") && completion.contains(&calls[0].1));
 }
 
 #[test]

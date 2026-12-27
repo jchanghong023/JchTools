@@ -4,7 +4,7 @@ pub(super) mod client;
 mod tests;
 
 use super::Fault;
-use client::{Failure, Outcome, Request};
+use client::{ErrorCode, Failure, Outcome, Request};
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -64,6 +64,7 @@ pub struct Snapshot {
     pub lines: VecDeque<String>,
     pub preview: Preview,
     pub error: &'static str,
+    retry_after: Option<(Instant, Duration)>,
 }
 
 impl Snapshot {
@@ -85,7 +86,19 @@ impl Snapshot {
         let ms = self.success_time.as_millis() / u128::from(self.success);
         format!("{}.{:03} 秒", ms / 1000, ms % 1000)
     }
+    fn retry_left(&self, now: Instant) -> Duration {
+        self.retry_after.map_or(Duration::ZERO, |(since, wait)| {
+            wait.saturating_sub(now.saturating_duration_since(since))
+        })
+    }
+
+    #[cfg(test)]
     fn record(&mut self, id: u64, duration: Duration, result: &Outcome) -> Option<Duration> {
+        self.record_at(id, Instant::now(), duration, result)
+    }
+
+    fn record_at(&mut self, id: u64, now: Instant, duration: Duration, result: &Outcome) -> Option<Duration> {
+        const MISSING_MODEL: &str = "所选模型不存在，请检查模型共享设置";
         if self.preview.id == id {
             self.preview.ended = true;
         }
@@ -116,28 +129,36 @@ impl Snapshot {
                 self.cancelled += 1;
                 ("取消".to_owned(), None)
             }
-            Err(Failure::Http(code, after)) => {
+            Err(Failure::Http(code, after, category)) => {
                 self.failed += 1;
-                let reason = match code {
-                    401 => "请检查公司账号格式",
-                    403 => "请检查白名单或模型权限",
-                    404 => "所选模型不存在，请检查模型共享设置",
-                    429 => "请求受限",
-                    503 => "服务暂不可用",
-                    504 => "请求超时",
+                let reason = match (code, category) {
+                    (401, _) => "请检查公司账号格式",
+                    (403, _) => "请检查白名单或模型权限",
+                    (404, ErrorCode::ModelNotFound) => MISSING_MODEL,
+                    (404, ErrorCode::UpstreamNotFound) => "上游服务资源未找到",
+                    (429, _) => "请求受限",
+                    (503, _) => "服务暂不可用",
+                    (504, _) => "请求超时",
                     _ => "请求失败",
                 };
-                if matches!(code, 401 | 403 | 404) {
+                if matches!(code, 401 | 403) || (*code == 404 && *category == ErrorCode::ModelNotFound) {
                     self.error = reason;
                 }
-                (
-                    format!("失败    HTTP {code}  {reason}"),
-                    Some(Duration::from_secs(after.unwrap_or(0))),
-                )
+                let minimum = Duration::from_secs(after.unwrap_or(0));
+                if *code == 429 && *category == ErrorCode::GlobalRateLimit && minimum > self.retry_left(now) {
+                    self.retry_after = Some((now, minimum));
+                }
+                (format!("失败    HTTP {code}  {reason}"), Some(minimum))
             }
             Err(Failure::Stream(fault)) => {
                 self.failed += 1;
-                (format!("失败    {}", fault.message()), Some(Duration::ZERO))
+                let reason = if *fault == Fault::UnknownModel {
+                    self.error = MISSING_MODEL;
+                    MISSING_MODEL
+                } else {
+                    fault.message()
+                };
+                (format!("失败    {reason}"), Some(Duration::ZERO))
             }
         };
         let question = if id % 2 == 1 { 'A' } else { 'B' };
@@ -181,11 +202,17 @@ impl Round {
         loop {
             let id = {
                 let mut stats = self.stats();
-                if self.stopped() {
-                    return;
+                loop {
+                    if self.stopped() {
+                        return;
+                    }
+                    let remaining = stats.retry_left(Instant::now());
+                    if remaining.is_zero() {
+                        stats.total += 1;
+                        break stats.total;
+                    }
+                    stats = self.wait(stats, remaining);
                 }
-                stats.total += 1;
-                stats.total
             };
             let started = Instant::now();
             let result = self.request.run(
@@ -194,9 +221,9 @@ impl Round {
                 &|| self.stopped(),
                 |thinking, answer| self.stats().preview.update(id, thinking, answer),
             );
-            let elapsed = started.elapsed();
+            let ended = Instant::now();
             let mut stats = self.stats();
-            let wait = stats.record(id, elapsed, &result);
+            let wait = stats.record_at(id, ended, ended.saturating_duration_since(started), &result);
             if !stats.error.is_empty() {
                 self.stop(&mut stats);
             }
@@ -204,22 +231,27 @@ impl Round {
                 return;
             }
             if let Some(minimum) = wait {
-                let mut left = delay.max(minimum);
+                let backoff = delay.max(minimum);
                 delay = (delay * 2).min(Duration::from_secs(30));
-                // 长 Retry-After 分段等待，避免超大时间值溢出，停止时立即唤醒。
-                while !left.is_zero() && !self.stopped() {
-                    let step = left.min(Duration::from_secs(3600));
-                    let (guard, _) = self
-                        .wake
-                        .wait_timeout_while(stats, step, |_| !self.stopped())
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    stats = guard;
-                    left -= step;
+                while !self.stopped() {
+                    let left = backoff.saturating_sub(ended.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    stats = self.wait(stats, left);
                 }
             } else {
                 delay = Duration::from_secs(1);
             }
         }
+    }
+
+    fn wait<'a>(&self, stats: MutexGuard<'a, Snapshot>, remaining: Duration) -> MutexGuard<'a, Snapshot> {
+        // 长 Retry-After 分段等待，避免超大时间值溢出，停止时立即唤醒。
+        self.wake
+            .wait_timeout_while(stats, remaining.min(Duration::from_secs(3600)), |_| !self.stopped())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
     }
 }
 

@@ -388,6 +388,47 @@ fn only_explicit_node_quota_is_switchable_and_redirect_is_not_followed() {
     }
 }
 
+#[test]
+fn upstream_service_wait_is_reported_without_reclassifying_the_fault() {
+    for (header, expected) in [
+        ("Retry-After: 30\r\n", Some(30)),
+        ("Retry-After: unknown\r\n", None),
+        ("", None),
+    ] {
+        let ((sample, fault, _), _) = run_script(&input(), json_response(503, header, ""));
+        assert_eq!(sample.retry_after, expected);
+        assert_eq!(fault, Some(Fault::Broken));
+    }
+}
+
+#[test]
+fn reasoning_only_length_response_can_be_used_as_assistant_history() {
+    let stream = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let ((sample, fault, events), _) = run_script(&input(), sse(stream));
+    assert_eq!(fault, None);
+    assert_eq!(sample.first_ms, None);
+    let mut aggregate = Aggregator::default();
+    for event in events {
+        if let Event::Chunk(chunk) = event {
+            aggregate.push(&chunk).unwrap();
+        }
+    }
+    let response = aggregate.finish(Uuid::nil(), "flash").unwrap();
+    let history = &response["choices"][0]["message"];
+    assert_eq!(history, &json!({"role":"assistant","content":null,"reasoning_content":"thinking"}));
+    let mut follow_up = json!({"model":"flash","messages":[input()["messages"][0],history,
+        {"role":"user","content":"continue"}]});
+    assert_eq!(validate(&mut follow_up, &["flash".into()]), Ok(()));
+    let ((sample, fault, _), wire) = run_script(&follow_up, sse(COMPLETE));
+    assert_eq!(fault, None);
+    assert!(sample.first_ms.is_some());
+    assert_eq!(&request_json(&wire).1["messages"][1], history);
+}
+
 // CS-07、CS-14：网关路由错误没有提供模型不存在的证据。
 #[test]
 fn route_not_found_is_not_evidence_of_model_denial() {

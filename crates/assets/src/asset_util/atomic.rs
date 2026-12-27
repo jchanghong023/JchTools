@@ -9,6 +9,32 @@ use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
+/// 同卷发布普通文件，不覆盖已经存在的目标。Windows 不依赖 NTFS 硬链接。
+#[cfg(windows)]
+pub(crate) fn publish_new_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let source = wide(source);
+    let target = wide(target);
+    // 两个以 NUL 结尾的路径在调用期间有效。flags=0 不跨卷复制、不覆盖目标。
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn publish_new_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    fs::hard_link(source, target)
+}
+
 pub(crate) fn atomic_replace_file(staged: &Path, destination: &Path) -> Result<(), String> {
     let parent = destination
         .parent()

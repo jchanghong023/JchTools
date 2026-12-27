@@ -18,7 +18,6 @@ pub(super) struct AssetChecks {
     restoring: bool,
     migration_pending: bool,
     pub(super) root: Option<Arc<Path>>,
-    pub(super) features_requested: bool,
     pub(super) snap_action_pending: bool,
     pub(super) snap_pending: bool,
     pub(super) convert_pending: [Option<u64>; 2],
@@ -57,22 +56,7 @@ impl AssetChecks {
         !self.migration_pending && !connected
     }
 
-    fn request_features(
-        &mut self,
-        loaded: bool,
-        saving: bool,
-        initializing: bool,
-        generation: u64,
-    ) -> Option<(u64, Option<Arc<Path>>)> {
-        if !loaded || saving || initializing || self.features_requested {
-            return None;
-        }
-        self.features_requested = true;
-        Some((generation, self.root.clone()))
-    }
-
     fn forget_pending(&mut self) {
-        self.features_requested = false;
         self.snap_pending = false;
         self.convert_pending = [None; 2];
         self.convert_active = None;
@@ -89,7 +73,6 @@ enum Readiness {
     None,
     Markdown,
     Snap,
-    Settings,
 }
 
 fn readiness(screen: PageKey, restoring: bool) -> Readiness {
@@ -99,7 +82,6 @@ fn readiness(screen: PageKey, restoring: bool) -> Readiness {
     match screen {
         PageKey::MarkdownConverter => Readiness::Markdown,
         PageKey::SnapOcr => Readiness::Snap,
-        PageKey::Settings => Readiness::Settings,
         _ => Readiness::None,
     }
 }
@@ -110,7 +92,6 @@ enum ReadinessRequest {
     ConnectSnap,
     Markdown,
     Snap,
-    Features(u64, Option<Arc<Path>>),
 }
 
 fn dispatch_readiness(
@@ -124,19 +105,7 @@ fn dispatch_readiness(
         ReadinessRequest::ConnectSnap => ensure_snap_supervisor(state),
         ReadinessRequest::Markdown => start_markdown_readiness(ui, state, out),
         ReadinessRequest::Snap => start_snap_readiness(ui, state),
-        ReadinessRequest::Features(generation, root) => {
-            let out = out.clone();
-            std::thread::spawn(move || {
-                load_features(generation, root.as_deref(), |event| {
-                    let _ = out.send(event);
-                });
-            });
-        }
     }
-}
-
-fn load_features(generation: u64, root: Option<&Path>, publish: impl FnOnce(Event)) {
-    publish(features_event(generation, feature_payload(root)));
 }
 
 pub(super) fn restore_finished(ui: &AppWindow, state: &Rc<RefCell<State>>, out: &EventSender) {
@@ -153,7 +122,8 @@ fn restore_finished_with(
     let retry_snap_action = {
         let mut state = state.borrow_mut();
         let closing = state.close_after;
-        let convert_busy = ui.get_active_page() == PageKey::MarkdownConverter && (ui.get_busy() || ui.get_convert_preparing());
+        let convert_busy = ui.get_active_page() == PageKey::MarkdownConverter
+            && (ui.get_busy() || ui.get_convert_preparing());
         let Some(restored) = state.asset_checks.finish_restore(closing, convert_busy) else {
             return;
         };
@@ -206,34 +176,12 @@ fn page_changed_with(
     match readiness(screen, restoring) {
         Readiness::Markdown => request(ReadinessRequest::Markdown),
         Readiness::Snap => request(ReadinessRequest::Snap),
-        Readiness::Settings => {
-            let features = {
-                let mut state = state.borrow_mut();
-                let generation = state.settings_generation;
-                state.asset_checks.request_features(
-                    ui.get_settings_loaded(),
-                    ui.get_convert_runtime_saving(),
-                    ui.get_convert_initializing(),
-                    generation,
-                )
-            };
-            if let Some((generation, root)) = features {
-                request(ReadinessRequest::Features(generation, root));
-            }
-            request(ReadinessRequest::Snap);
-        }
         Readiness::None => {}
     }
 }
 
-fn features_event(generation: u64, result: Result<Fields, String>) -> Event {
-    match result {
-        Ok(fields) => Event::Notice(format!(
-            "SETTINGS_FEATURES|{generation}|{}",
-            serde_json::Value::Object(fields)
-        )),
-        Err(error) => Event::Error(format!("SETTINGS_FEATURES_ERR|{generation}|{error}")),
-    }
+fn features_event(generation: u64, fields: Fields) -> Event {
+    Event::Notice(format!("SETTINGS_FEATURES|{generation}|{}", serde_json::Value::Object(fields)))
 }
 
 pub(super) fn startup_payload() -> Result<String, String> {
@@ -273,8 +221,42 @@ fn insert_snapshot(
 /// 所有状态来自唯一生效目录；只检查成员存在，不加载模型或联网。
 fn settings_payload(
     read_directory: impl FnOnce() -> Result<(Option<PathBuf>, Option<String>), String>,
+    check_protocol: bool,
 ) -> Result<String, String> {
-    encode_snapshot(read_directory(), true)
+    let (active, warning) = read_directory()?;
+    let mut fields = feature_payload(active.as_deref())?;
+    if let Some(root) = active.as_deref().filter(|_| check_protocol) {
+        confirm_capabilities(&mut fields, |command| {
+            jchtools_xberg::xberg_runtime::check_capabilities(
+                root, command, std::time::Duration::from_secs(5), &AtomicBool::new(false),
+            )
+        });
+    }
+    insert_snapshot(&mut fields, active.as_deref(), warning);
+    Ok(serde_json::Value::Object(fields).to_string())
+}
+
+const PROTOCOL_UNCHECKED: &str = "文件齐全，协议未确认";
+
+fn confirm_capabilities(
+    fields: &mut Fields,
+    mut check: impl FnMut(&str) -> Result<(), String>,
+) {
+    for (field, command) in [
+        ("document_status", "extract"),
+        ("snapshot_status", "ocr_snapshot"),
+        ("media_status", "transcribe"),
+    ] {
+        if fields.get(field).and_then(serde_json::Value::as_str) != Some(PROTOCOL_UNCHECKED) {
+            continue;
+        }
+        let status = match check(command) {
+            Ok(()) => if command == "transcribe" { "已就绪" } else { "已安装" },
+            Err(error) if error.starts_with("Xberg 共享接口不可用") => "无法确认协议：请检查后台连接",
+            Err(_) => "协议不兼容：请使用安装包修复或重装",
+        };
+        fields.insert(field.into(), status.into());
+    }
 }
 
 fn feature_payload(active: Option<&Path>) -> Result<Fields, String> {
@@ -285,7 +267,7 @@ fn feature_payload_from(active: Option<&Path>, manifest: &str) -> Result<Fields,
     let feature_status = |scenario: &str| {
         active.map_or("未找到运行目录", |path| {
             if jchtools_xberg::xberg_runtime::validate_assets(path, scenario).is_ok() {
-                "已安装"
+                PROTOCOL_UNCHECKED
             } else {
                 "组件缺失"
             }
@@ -341,7 +323,7 @@ fn feature_payload_from(active: Option<&Path>, manifest: &str) -> Result<Fields,
     let media_status = if active
         .is_some_and(|path| jchtools_xberg::xberg_runtime::validate_assets(path, "media").is_ok())
     {
-        "已就绪"
+        PROTOCOL_UNCHECKED
     } else {
         "未就绪，请主动下载音频资产"
     };
@@ -370,9 +352,13 @@ fn publish_settings_result(
             // 刷新缺损组件状态，但不替换活动来源或失败文案。
             if let Ok(mut features) = refresh_features() {
                 features.remove("release");
-                emit(features_event(generation, Ok(features)));
+                emit(features_event(generation, features));
             }
-            Event::Error(format!("SETTINGS_ERROR|{generation}|{error}"))
+            if error == "用户已取消初始化" {
+                Event::Notice(format!("SETTINGS_CANCELLED|{generation}"))
+            } else {
+                Event::Error(format!("SETTINGS_ERROR|{generation}|{error}"))
+            }
         }
     };
     emit(event);
@@ -439,7 +425,7 @@ impl SettingsJob {
         self,
         required_root: impl FnOnce() -> Result<PathBuf, String>,
         ensure_document_notice: impl FnOnce() -> Result<(), String>,
-        download_audio: impl FnOnce(&AtomicBool) -> Result<PathBuf, String>,
+        download_audio: impl FnOnce(&Arc<AtomicBool>) -> Result<PathBuf, String>,
         settings: impl FnOnce() -> Result<String, String>,
     ) -> Result<String, String> {
         match self {
@@ -560,11 +546,12 @@ fn execute_settings(
     (generation, job): (u64, SettingsJob),
     required_root: impl FnOnce() -> Result<PathBuf, String>,
     ensure_document_notice: impl FnOnce() -> Result<(), String>,
-    download: impl FnOnce(&AtomicBool, &mut dyn FnMut(String)) -> Result<PathBuf, String>,
+    download: impl FnOnce(&Arc<AtomicBool>, &mut dyn FnMut(String)) -> Result<PathBuf, String>,
     read_directory: impl FnOnce() -> Result<(Option<PathBuf>, Option<String>), String>,
     refresh_directory: impl FnOnce() -> Result<Option<PathBuf>, String>,
     mut publish: impl FnMut(Event),
 ) {
+    let check_protocol = !matches!(&job, SettingsJob::Reload);
     let result = job.run(
         required_root,
         ensure_document_notice,
@@ -575,7 +562,7 @@ fn execute_settings(
                 )));
             })
         },
-        || settings_payload(read_directory),
+        || settings_payload(read_directory, check_protocol),
     );
     publish_settings_result(
         generation,
@@ -613,46 +600,16 @@ mod tests {
     }
 
     #[test]
-    fn restoring_settings_defers_feature_query_then_reads_only_the_active_root() {
+    fn viewing_background_status_never_requests_asset_checks() {
         let ui = crate::gui::model_fixture::model();
         ui.set_active_page(PageKey::Settings);
         ui.set_settings_loaded(true);
-        let root = tempfile::tempdir().unwrap();
-        file(root.path(), VAD, "合成占位资产");
         let state = RefCell::new(super::super::run::initial_state());
-        {
-            let mut state = state.borrow_mut();
-            state.asset_checks = AssetChecks::startup_pending();
-            state.asset_checks.root = Some(Arc::from(root.path()));
-            state.asset_checks.snap_action_pending = true;
-            state.settings_generation = 23;
-        }
+        state.borrow_mut().asset_checks = AssetChecks::startup_pending();
 
-        page_changed_with(&ui, &state, |_| panic!("恢复期间不能提前请求资产状态"));
-        let mut requests = Vec::new();
-        restore_finished_with(&ui, &state, |request| requests.push(request));
-        assert_eq!(
-            requests,
-            [
-                ReadinessRequest::RetrySnap,
-                ReadinessRequest::Features(23, Some(Arc::from(root.path()))),
-                ReadinessRequest::Snap,
-            ]
-        );
-        if let ReadinessRequest::Features(generation, path) = &requests[1] {
-            load_features(*generation, path.as_deref(), |event| {
-                let Event::Notice(message) = event else {
-                    panic!("临时资产目录应产生状态回包")
-                };
-                let payload = message.strip_prefix("SETTINGS_FEATURES|23|").unwrap();
-                let fields: Value = serde_json::from_str(payload).unwrap();
-                assert_eq!(fields["audio_model_status"], "资产不完整，请补齐");
-                assert_eq!(fields["ffmpeg_status"], "未下载");
-            });
-        }
-        requests.clear();
-        page_changed_with(&ui, &state, |request| requests.push(request));
-        assert_eq!(requests, [ReadinessRequest::Snap]);
+        page_changed_with(&ui, &state, |_| panic!("查看状态不启动检查"));
+        restore_finished_with(&ui, &state, |_| panic!("恢复设置后也只观察状态"));
+        page_changed_with(&ui, &state, |_| panic!("再次进入仍不探测组件"));
     }
 
     #[test]
@@ -758,19 +715,19 @@ mod tests {
                 ui.invoke_settings_action("cancel".into());
                 assert!(ui.get_settings_status().contains("已验证资产保持不变"));
                 assert!(signal.load(Ordering::Acquire));
-                Err("下载已取消".into())
+                Err("用户已取消初始化".into())
             },
             || panic!("取消不读取完整成功快照"),
             || Ok(Some(root.path().to_owned())),
             |event| events.push(event),
         );
-        let [Event::Status(progress), Event::Notice(features), Event::Error(error)] =
+        let [Event::Status(progress), Event::Notice(features), Event::Notice(cancelled)] =
             events.as_slice()
         else {
-            panic!("取消应保留进度，并刷新真实组件状态后报告失败")
+            panic!("取消应保留进度，并刷新真实组件状态后单独报告取消")
         };
         assert_eq!(progress, "SETTINGS_PROGRESS|1|正在检查清单");
-        assert_eq!(error, "SETTINGS_ERROR|1|下载已取消");
+        assert_eq!(cancelled, "SETTINGS_CANCELLED|1");
         let updated: Value =
             serde_json::from_str(features.strip_prefix("SETTINGS_FEATURES|1|").unwrap()).unwrap();
         assert_eq!(updated["ffmpeg_status"], "已就绪");
@@ -778,11 +735,11 @@ mod tests {
         assert!(updated.get("release").is_none());
         let pump = settings_pump(&state);
         pump.apply_notice_settings_protocol(&ui, features);
-        pump.apply_error_settings_protocol(&ui, error);
+        pump.apply_notice_settings_protocol(&ui, cancelled);
         assert_eq!(ui.get_settings_ffmpeg_status().as_str(), "已就绪");
         assert_eq!(ui.get_settings_release().as_str(), "已展示随包来源");
-        assert_eq!(ui.get_settings_status().as_str(), "下载已取消");
-        assert!(ui.get_settings_audio_failed());
+        assert_eq!(ui.get_settings_status().as_str(), "已取消音频资产下载");
+        assert!(!ui.get_settings_audio_failed());
         assert!(!ui.get_convert_initializing() && !ui.get_convert_runtime_saving());
     }
 
@@ -892,16 +849,26 @@ mod tests {
             ready["release"],
             "随包版本：v-isolated；来源：jchanghong023/xberg 正式发布"
         );
-        assert_eq!(ready["document_status"], "已安装");
-        assert_eq!(ready["snapshot_status"], "已安装");
+        assert_eq!(ready["document_status"], PROTOCOL_UNCHECKED);
+        assert_eq!(ready["snapshot_status"], PROTOCOL_UNCHECKED);
         assert_eq!(ready["audio_model_status"], "已就绪");
         assert_eq!(ready["ffmpeg_status"], "已就绪");
-        assert_eq!(ready["media_status"], "已就绪");
+        assert_eq!(ready["media_status"], PROTOCOL_UNCHECKED);
+        let mut checked = ready;
+        confirm_capabilities(&mut checked, |command| match command {
+            "extract" => Ok(()),
+            "ocr_snapshot" => Err("Xberg 共享接口不可用：无法连接".into()),
+            "transcribe" => Err("Xberg 媒体能力不匹配：不支持流式路径".into()),
+            _ => unreachable!(),
+        });
+        assert_eq!(checked["document_status"], "已安装");
+        assert_eq!(checked["snapshot_status"], "无法确认协议：请检查后台连接");
+        assert_eq!(checked["media_status"], "协议不兼容：请使用安装包修复或重装");
 
         std::fs::remove_file(root.join(SNAPSHOT_MODEL)).unwrap();
         std::fs::remove_file(root.join(DECODER)).unwrap();
         let damaged = feature_payload(Some(root)).unwrap();
-        assert_eq!(damaged["document_status"], "已安装");
+        assert_eq!(damaged["document_status"], PROTOCOL_UNCHECKED);
         assert_eq!(damaged["snapshot_status"], "组件缺失");
         assert_eq!(damaged["ffmpeg_status"], "资产不完整，请补齐");
         assert_eq!(damaged["audio_model_status"], "已就绪");
@@ -948,37 +915,11 @@ mod tests {
         );
         assert_eq!(readiness(PageKey::MarkdownConverter, checks.restoring()), Readiness::Markdown);
         assert_eq!(readiness(PageKey::SnapOcr, checks.restoring()), Readiness::Snap);
-        assert_eq!(readiness(PageKey::Settings, checks.restoring()), Readiness::Settings);
+        assert_eq!(readiness(PageKey::Settings, checks.restoring()), Readiness::None);
         assert_eq!(readiness(PageKey::Organizer, checks.restoring()), Readiness::None);
         checks.migration_pending = false;
         assert!(checks.should_connect_snap(false));
         assert!(!checks.should_connect_snap(true));
-    }
-
-    #[test]
-    fn settings_features_only_query_stable_loaded_generation_and_reset_for_new_operation() {
-        let mut checks = AssetChecks {
-            root: Some(Arc::from(Path::new("first-runtime"))),
-            ..AssetChecks::default()
-        };
-        for (loaded, saving, initializing) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            assert!(checks
-                .request_features(loaded, saving, initializing, 7)
-                .is_none());
-        }
-        let (generation, path) = checks.request_features(true, false, false, 7).unwrap();
-        assert_eq!(generation, 7);
-        assert_eq!(path.as_deref(), Some(Path::new("first-runtime")));
-        assert!(checks.request_features(true, false, false, 7).is_none());
-        checks.forget_pending();
-        checks.root = Some(Arc::from(Path::new("new-runtime")));
-        let (generation, path) = checks.request_features(true, false, false, 8).unwrap();
-        assert_eq!(generation, 8);
-        assert_eq!(path.as_deref(), Some(Path::new("new-runtime")));
     }
 
     #[test]
@@ -1076,7 +1017,6 @@ mod tests {
         state.settings_generation = 41;
         state.convert_readiness_generation = 17;
         state.snap_generation = u64::MAX;
-        state.asset_checks.features_requested = true;
         state.asset_checks.snap_pending = true;
         state.asset_checks.convert_pending = [Some(17), Some(17)];
         state.asset_checks.convert_active = Some(17);
@@ -1091,10 +1031,6 @@ mod tests {
         assert_eq!(state.asset_checks.convert_pending, [None, None]);
         assert_eq!(state.asset_checks.convert_active, None);
         assert!(!state.asset_checks.snap_pending);
-        assert!(state
-            .asset_checks
-            .request_features(true, false, false, generation)
-            .is_some());
         assert!(cancel_download(state.convert_init_cancel.as_deref()).is_none());
         assert!(!old_signal.load(Ordering::Acquire));
         assert!(matches!(
@@ -1161,10 +1097,6 @@ mod tests {
         );
         assert!(
             matches!(events.as_slice(), [Event::Notice(message)] if message == "SETTINGS_READY|13|{}")
-        );
-        assert!(
-            matches!(features_event(14, Err("清单不可读".into())), Event::Error(message)
-            if message == "SETTINGS_FEATURES_ERR|14|清单不可读")
         );
     }
 }

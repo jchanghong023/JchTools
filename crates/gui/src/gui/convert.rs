@@ -2,7 +2,8 @@
 use super::settings::AssetChecks;
 use super::{
     markdown, pick_directory, AppWindow, Arc, ComponentHandle, ConvertCounts, Duration, Event,
-    EventSender, FormatGroup, Instant, Ordering, PathBuf, Rc, RefCell, Result, RuntimeMode, State,
+    EventSender, FormatGroup, Instant, Ordering, PageKey, PathBuf, Rc, RefCell, Result, RuntimeMode,
+    State,
 };
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -21,9 +22,13 @@ pub(super) fn wire_markdown_converter(
         super::exit_paused,
         move |job| {
             let out = out.clone();
-            let _ = spawn_preflight(job, markdown::readiness_for_groups, move |event| {
-                let _ = out.send(event);
-            });
+            let _ = spawn_preflight(
+                job,
+                markdown::readiness_for_groups_cancelable,
+                move |event| {
+                    let _ = out.send(event);
+                },
+            );
         },
     );
 }
@@ -81,8 +86,6 @@ fn wire_converter_with(
         let weak = ui.as_weak();
         let state = state.clone();
         ui.on_convert_stop(move || {
-            // 与 on_confirmed(3)/on_cancel_task/on_git_stop 同构：其他任务运行中
-            // 跨页点击时必须真正取消共享任务，control 命中即取消之（H-02）。
             stop_conversion(weak.upgrade().as_ref(), &state);
         });
     }
@@ -119,12 +122,19 @@ fn choose_conversion_directory(
 }
 
 fn stop_conversion(ui: Option<&AppWindow>, state: &RefCell<State>) {
-    let stopping_shared_task = {
+    let preparing = {
         let state = state.borrow();
-        stop_from_converter(state.control.as_deref(), state.convert_cancel.as_deref())
+        if !state.convert_preparing && state.runtime != RuntimeMode::MarkdownConverter {
+            return;
+        }
+        let Some(cancel) = &state.convert_cancel else {
+            return;
+        };
+        cancel.store(true, Ordering::Release);
+        state.convert_preparing
     };
     if let Some(ui) = ui {
-        show_stop(ui, stopping_shared_task);
+        show_stop(ui, preparing);
     }
 }
 
@@ -137,33 +147,18 @@ fn report_timeout(ui: &AppWindow) {
     );
 }
 
-fn show_stop(ui: &AppWindow, stopping_shared_task: bool) {
-    if stopping_shared_task {
-        // 取消的是其他工具的共享任务：文案如实按通用取消口径。
-        ui.set_status("正在取消；当前操作完成后停止，不会继续后续操作".into());
-        return;
-    }
-    let (tool_status, status) = if ui.get_convert_preparing() {
+fn show_stop(ui: &AppWindow, preparing: bool) {
+    let (tool_status, status) = if preparing {
         ("正在取消启动前检查…", "正在取消转 Markdown 启动前检查")
     } else {
         (
-            "正在停止；正在取消当前文件",
-            "正在停止转 Markdown；正在取消当前文件",
+            "正在停止；等待当前操作安全结束",
+            "正在停止转 Markdown；不会开始下一文件",
         )
     };
     ui.set_convert_status(tool_status.into());
-    ui.set_status(status.into());
-}
-
-fn stop_from_converter(control: Option<&super::Control>, cancel: Option<&AtomicBool>) -> bool {
-    if let Some(control) = control {
-        control.cancel();
-        true
-    } else {
-        if let Some(cancel) = cancel {
-            cancel.store(true, Ordering::Release);
-        }
-        false
+    if ui.get_active_page() == PageKey::MarkdownConverter {
+        ui.set_status(status.into());
     }
 }
 
@@ -369,12 +364,15 @@ pub(super) fn parse_validate_timeout_secs(value: &str) -> Result<u64, String> {
 
 fn spawn_preflight(
     (generation, options, cancel): PreflightJob,
-    check: impl FnOnce(&[FormatGroup]) -> Result<(), String> + Send + 'static,
+    check: impl FnOnce(&[FormatGroup], &AtomicBool) -> Result<(), String> + Send + 'static,
     publish: impl FnOnce(Event) + Send + 'static,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         publish(Event::Status(preflight(
-            generation, &options, &cancel, check,
+            generation,
+            &options,
+            &cancel,
+            |groups| check(groups, &cancel),
         )));
     })
 }
@@ -433,6 +431,7 @@ fn prepare_conversion(
     ui.set_error_text("".into());
     ui.set_notice_text("".into());
     ui.set_convert_preparing(true);
+    ui.set_convert_start_error("".into());
     ui.set_convert_status("正在检查所选组件和输入输出目录…".into());
     Some((generation, options, cancel))
 }
@@ -445,33 +444,21 @@ fn preflight(
 ) -> String {
     let span = jchtools_foundation::logging::operation_span("markdown", "conversion_preflight");
     let _entered = span.enter();
-    let log_directory_error = |stage, path: &Path, error: &std::io::Error| {
-        tracing::error!(event = "markdown_preflight_io_failed", generation, stage, path = %path.display(), error_type = ?error.kind(), error_code = error.raw_os_error(), task_started = false, "无法访问转换目录");
-    };
     let check = || {
         if cancel.load(Ordering::Acquire) {
             return Err("用户取消检查".to_string());
         }
-        let input = std::fs::canonicalize(&options.input_dir)
-            .inspect_err(|error| log_directory_error("resolve_input", &options.input_dir, error))
-            .map_err(|error| format!("无法访问输入目录：{error}"))?;
-        if !input.is_dir() {
-            return Err("输入路径不是目录".to_string());
-        }
-        let output = std::fs::canonicalize(&options.output_dir)
-            .inspect_err(|error| log_directory_error("resolve_output", &options.output_dir, error))
-            .map_err(|error| format!("无法访问输出目录：{error}"))?;
-        if !output.is_dir() {
-            return Err("输出路径不是目录".to_string());
-        }
-        if input == output {
-            return Err("输入与输出目录不能相同".to_string());
-        }
-        readiness(&options.groups)?;
-        if cancel.load(Ordering::Acquire) {
+        markdown::check_directories(options)?;
+        let result = readiness(&options.groups);
+        if cancel.load(Ordering::Acquire)
+            && (result.is_ok()
+                || result
+                    .as_ref()
+                    .is_err_and(|error| markdown::confirmed_cancellation(error)))
+        {
             return Err("用户取消检查".to_string());
         }
-        Ok(())
+        result
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check))
         .unwrap_or_else(|_| Err("转 Markdown 开始前检查意外退出，请重试".to_string()));
@@ -550,6 +537,7 @@ fn enter_conversion(ui: &AppWindow, state: &RefCell<State>) -> Arc<AtomicBool> {
     ui.set_convert_preparing(false);
     ui.set_convert_detail_text("".into());
     ui.set_convert_detail_open(false);
+    ui.set_runtime_tool(PageKey::MarkdownConverter);
     ui.set_busy(true);
     ui.set_paused(false);
     ui.set_ready(false);
@@ -585,14 +573,21 @@ fn run_conversion(
 
 fn conversion_event(event: markdown::Event) -> String {
     match event {
+        markdown::Event::Scan(markdown::ScanProgress::Enumerating { discovered }) => {
+            format!("CONVERTER_SCAN|0|{discovered}")
+        }
+        markdown::Event::Scan(markdown::ScanProgress::Planning { discovered }) => {
+            format!("CONVERTER_SCAN|1|{discovered}")
+        }
         markdown::Event::Started { total } => format!("CONVERTER_STARTED|{total}"),
         markdown::Event::FileStarted {
             relative,
             index,
             total,
+            timeout_secs,
         } => {
             format!(
-                "CONVERTER_FILE_STARTED|{index}|{total}|{}",
+                "CONVERTER_FILE_STARTED|{index}|{total}|{timeout_secs}|{}",
                 relative.display()
             )
         }
@@ -600,14 +595,19 @@ fn conversion_event(event: markdown::Event) -> String {
             relative,
             partial,
             success,
+            fast,
             message,
         } => format!(
-            "CONVERTER_FILE_FINISHED|{}|{}|{}|{}",
+            "CONVERTER_FILE_FINISHED|{}|{}|{}|{}|{}",
             i32::from(partial),
             i32::from(success),
+            i32::from(fast),
             relative.display(),
             message.replace('|', "／")
         ),
+        markdown::Event::FileUnconfirmed { relative, message } => {
+            format!("CONVERTER_FILE_UNCONFIRMED|{}|{message}", relative.display())
+        }
         markdown::Event::Log(text) => format!("CONVERTER_LOG|{text}"),
         markdown::Event::FileCancelled { relative } => {
             format!("CONVERTER_FILE_CANCELLED|{}", relative.display())
@@ -620,13 +620,16 @@ fn conversion_worker(run: impl FnOnce() -> Result<markdown::Summary, String>) ->
         .unwrap_or_else(|_| Err("转 Markdown 后台任务意外退出；已完成的输出保留".to_string()));
     match result {
         Ok(summary) => format!(
-            "CONVERTER_DONE|{}|{}|{}|{}|{}|{}",
+            "CONVERTER_DONE|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             summary.success,
             summary.partial,
             summary.failed,
             summary.skipped_existing,
             summary.skipped_duplicate,
-            i32::from(summary.stopped)
+            i32::from(summary.stopped),
+            summary.fast,
+            i32::from(summary.request_unconfirmed),
+            summary.not_started
         ),
         Err(error) => format!("CONVERTER_FAIL|{error}"),
     }
@@ -762,7 +765,7 @@ mod tests {
         let (publish, messages) = mpsc::channel();
         let job = spawn_preflight(
             pending.take().unwrap(),
-            move |groups| {
+            move |groups, _| {
                 assert_eq!(groups, [FormatGroup::Pdf].as_slice());
                 checking.send(()).unwrap();
                 can_finish.recv().map_err(|_| "检查中断".into())
@@ -772,7 +775,7 @@ mod tests {
         entered.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(ui.get_convert_preparing() && !ui.get_busy());
         ui.invoke_convert_stop();
-        assert!(ui.get_status().contains("取消转 Markdown 启动前检查"));
+        assert!(ui.get_convert_status().contains("取消启动前检查"));
         finish.send(()).unwrap();
         job.join().unwrap();
         let generation = state.borrow().convert_preflight_generation;
@@ -936,7 +939,7 @@ mod tests {
         assert_eq!(state.borrow().convert_preflight_generation, generation);
 
         ui.invoke_convert_stop();
-        assert!(ui.get_status().contains("启动前检查"));
+        assert!(ui.get_convert_status().contains("启动前检查"));
         assert!(cancel.load(Ordering::Acquire));
     }
 
@@ -966,10 +969,8 @@ mod tests {
         assert_eq!(state.borrow().convert_counts.completed, 0);
         assert!(state.borrow().convert_current.is_empty());
         assert!(state.borrow().convert_pending_options.is_none());
-        show_stop(&ui, true);
-        assert!(ui.get_status().contains("当前操作完成后停止"));
         show_stop(&ui, false);
-        assert!(ui.get_status().contains("正在取消当前文件"));
+        assert!(ui.get_convert_status().contains("等待当前操作安全结束"));
     }
 
     #[test]
@@ -1009,19 +1010,17 @@ mod tests {
         let events: Vec<_> = receiver.try_iter().collect();
         assert!(
             matches!(events.as_slice(), [Event::Status(file), Event::MdDone(summary)]
-            if file.ends_with("|unfinished.md") && summary == "CONVERTER_DONE|0|0|0|0|0|1")
+            if file.ends_with("|unfinished.md") && summary == "CONVERTER_DONE|0|0|0|0|0|1|0|0|0")
         );
     }
 
     #[test]
-    fn converter_stop_prefers_a_running_shared_task() {
-        let shared = super::super::Control::default();
-        let converter = AtomicBool::new(false);
-        assert!(stop_from_converter(Some(&shared), Some(&converter)));
-        assert!(shared.is_cancelled());
-        assert!(!converter.load(Ordering::Acquire));
-        assert!(!stop_from_converter(None, Some(&converter)));
-        assert!(converter.load(Ordering::Acquire));
+    fn converter_stop_does_not_cancel_another_tools_work() {
+        let state = RefCell::new(super::super::run::initial_state());
+        let control = Arc::new(super::super::Control::default());
+        state.borrow_mut().control = Some(Arc::clone(&control));
+        stop_conversion(None, &state);
+        assert!(!control.is_cancelled());
     }
 
     #[test]
@@ -1095,10 +1094,10 @@ mod tests {
         let dir = temp.path().to_path_buf();
         let missing = dir.join("missing");
         for (input_dir, output_dir, message) in [
-            (missing.clone(), dir.clone(), "无法访问输入目录"),
-            (file.clone(), dir.clone(), "输入路径不是目录"),
-            (dir.clone(), missing, "无法访问输出目录"),
-            (dir.clone(), file, "输出路径不是目录"),
+            (missing.clone(), dir.clone(), "输入路径无效：无法检查目录"),
+            (file.clone(), dir.clone(), "输入路径无效：不是目录"),
+            (dir.clone(), missing, "输出路径无效：无法检查目录"),
+            (dir.clone(), file, "输出路径无效：不是目录"),
             (dir.clone(), dir.join("."), "输入与输出目录不能相同"),
         ] {
             let options = markdown::Options {
@@ -1171,17 +1170,19 @@ mod tests {
                     relative: relative.clone(),
                     index: 7,
                     total: 8,
+                    timeout_secs: 60,
                 },
-                "CONVERTER_FILE_STARTED|7|8|音频.md",
+                "CONVERTER_FILE_STARTED|7|8|60|音频.md",
             ),
             (
                 markdown::Event::FileFinished {
                     relative: relative.clone(),
                     partial: true,
                     success: false,
+                    fast: false,
                     message: "解码|超时".into(),
                 },
-                "CONVERTER_FILE_FINISHED|1|0|音频.md|解码／超时",
+                "CONVERTER_FILE_FINISHED|1|0|0|音频.md|解码／超时",
             ),
             (
                 markdown::Event::FileCancelled { relative },
@@ -1204,8 +1205,9 @@ mod tests {
                 skipped_existing: 4,
                 skipped_duplicate: 5,
                 stopped: true,
+                ..markdown::Summary::default()
             })),
-            "CONVERTER_DONE|1|2|3|4|5|1"
+            "CONVERTER_DONE|1|2|3|4|5|1|0|0|0"
         );
         assert_eq!(
             conversion_worker(|| Err("磁盘不可访问".into())),

@@ -1,7 +1,11 @@
 use super::fold::is_link;
 use crate::model::Snapshot;
-use anyhow::{bail, Context, Result};
-use std::fs::{self, File};
+#[cfg(windows)]
+use anyhow::Context as _;
+use anyhow::{bail, Result};
+#[cfg(windows)]
+use std::fs::File;
+use std::fs;
 use std::path::Path;
 #[cfg(unix)]
 use std::time::UNIX_EPOCH;
@@ -20,21 +24,14 @@ pub fn snapshot_with(path: &Path, metadata: &fs::Metadata) -> Result<Snapshot> {
     #[cfg(unix)]
     let (size, modified_ns, created_ns, identity, links) = {
         use std::os::unix::fs::MetadataExt;
-        let modified_ns = match metadata.modified()?.duration_since(UNIX_EPOCH) {
-            Ok(d) => i64::try_from(d.as_nanos()).context("文件时间超出范围")?,
-            Err(e) => -i64::try_from(e.duration().as_nanos()).context("文件时间超出范围")?,
-        };
-        // 创建时间随移动忠实保留；系统/文件系统不提供或超出范围时为 None。
-        let created_ns =
-            metadata
-                .created()
+        let to_ns = |time: std::time::SystemTime| match time.duration_since(UNIX_EPOCH) {
+            Ok(delta) => i64::try_from(delta.as_nanos()).ok(),
+            Err(error) => i64::try_from(error.duration().as_nanos())
                 .ok()
-                .and_then(|time| match time.duration_since(UNIX_EPOCH) {
-                    Ok(delta) => i64::try_from(delta.as_nanos()).ok(),
-                    Err(error) => i64::try_from(error.duration().as_nanos())
-                        .ok()
-                        .map(|value| -value),
-                });
+                .map(|value| -value),
+        };
+        let modified_ns = metadata.modified().ok().and_then(to_ns);
+        let created_ns = metadata.created().ok().and_then(to_ns);
         (
             metadata.len(),
             modified_ns,
@@ -56,17 +53,13 @@ pub fn snapshot_with(path: &Path, metadata: &fs::Metadata) -> Result<Snapshot> {
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
             return Err(std::io::Error::last_os_error()).context("读取 Windows 文件标识失败");
         }
-        // FILETIME 为 1601 起算的 100ns 单位；在 i128 中先减纪元再乘，
-        // 保留 1970 前的负时间，mtime 越界报错，ctime 越界仍按原口径为 None。
-        const EPOCH_DELTA_100NS: i128 = 116_444_736_000_000_000;
         let [modified_ns, created_ns] = [info.ftLastWriteTime, info.ftCreationTime].map(|time| {
-            let units = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-            i64::try_from((i128::from(units) - EPOCH_DELTA_100NS) * 100)
+            filetime_ns((u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime))
         });
         (
             (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
-            modified_ns.context("文件时间超出范围")?,
-            created_ns.ok(),
+            modified_ns,
+            created_ns,
             format!(
                 "{}:{}:{}",
                 info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
@@ -81,4 +74,25 @@ pub fn snapshot_with(path: &Path, metadata: &fs::Metadata) -> Result<Snapshot> {
         identity,
         links,
     })
+}
+
+/// FILETIME 以 100 ns 为单位，零为未提供；非零但超出存储范围也不可用。
+#[cfg(windows)]
+fn filetime_ns(units: u64) -> Option<i64> {
+    const EPOCH_DELTA_100NS: i128 = 116_444_736_000_000_000;
+    if units == 0 {
+        return None;
+    }
+    i64::try_from((i128::from(units) - EPOCH_DELTA_100NS) * 100).ok()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn filetime_distinguishes_missing_from_unix_epoch() {
+    const EPOCH: u64 = 116_444_736_000_000_000;
+    assert_eq!(filetime_ns(0), None);
+    assert_eq!(filetime_ns(u64::MAX), None);
+    assert_eq!(filetime_ns(EPOCH - 1), Some(-100));
+    assert_eq!(filetime_ns(EPOCH), Some(0));
+    assert_eq!(filetime_ns(EPOCH + 1), Some(100));
 }

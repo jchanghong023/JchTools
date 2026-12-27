@@ -47,6 +47,7 @@ export component ProxyManagementPage inherits ScrollView {
     in property <bool> proxy-pending;
     in property <bool> proxy-testing;
     in property <bool> proxy-git-found;
+    in property <bool> proxy-git-editable;
     in property <bool> proxy-git-system-available;
     in property <bool> proxy-sync-available;
     in property <bool> proxy-sync-confirm-available;
@@ -99,7 +100,7 @@ export component ProxyManagementPage inherits ScrollView {
 
     private property <length> page-width: root.visible-width - Design.space-md;
     // 0 其他/刷新，1 环境变量同步，2 Git 代理，3 仓库诊断；错误就近归属到最近一次操作。
-    private property <int> action-target: 0;
+    in property <int> action-target;
     private property <bool> error-env: root.proxy-error != "" && root.action-target == 1;
     private property <bool> error-git: root.proxy-error != "" && root.action-target == 2;
     private property <bool> error-repo: root.proxy-error != "" && root.action-target == 3;
@@ -128,7 +129,7 @@ export component ProxyManagementPage inherits ScrollView {
             AppButton {
                 text: "刷新";
                 enabled: root.confirm-kind == 0 && !root.proxy-pending;
-                clicked => { root.action-target = 0; root.proxy-refresh(); }
+                clicked => { root.proxy-refresh(); }
             }
         }
         Surface {
@@ -186,7 +187,7 @@ export component ProxyManagementPage inherits ScrollView {
                     AppButton {
                         text: "同步系统代理到环境变量";
                         enabled: root.confirm-kind == 0 && root.proxy-sync-available && !root.proxy-pending;
-                        clicked => { root.action-target = 1; root.proxy-sync-open(); }
+                        clicked => { root.proxy-sync-open(); }
                     }
                 }
                 if root.error-env: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
@@ -205,7 +206,7 @@ export component ProxyManagementPage inherits ScrollView {
                     Field {
                         text <=> root.proxy-git-http-input;
                         placeholder-text: "HTTP 和 HTTPS 共用；留空清除全局配置";
-                        enabled: root.confirm-kind == 0 && root.proxy-git-found && !root.proxy-pending;
+                        enabled: root.confirm-kind == 0 && root.proxy-git-editable && !root.proxy-pending;
                         min-width: 0px;
                         horizontal-stretch: 1;
                     }
@@ -218,13 +219,13 @@ export component ProxyManagementPage inherits ScrollView {
                 HorizontalLayout { spacing: Design.space-sm; alignment: start; vertical-stretch: 0;
                     AppButton {
                         text: "保存 Git 代理";
-                        enabled: root.confirm-kind == 0 && root.proxy-git-found && !root.proxy-pending;
-                        clicked => { root.action-target = 2; root.proxy-git-save(); }
+                        enabled: root.confirm-kind == 0 && root.proxy-git-editable && !root.proxy-pending;
+                        clicked => { root.proxy-git-save(); }
                     }
                     AppButton {
                         text: "设为系统代理";
                         enabled: root.confirm-kind == 0 && root.proxy-git-system-available && !root.proxy-pending;
-                        clicked => { root.action-target = 2; root.proxy-git-apply-system(); }
+                        clicked => { root.proxy-git-apply-system(); }
                     }
                 }
                 if root.proxy-git-note != "": Muted {
@@ -249,7 +250,7 @@ export component ProxyManagementPage inherits ScrollView {
                     AppButton {
                         text: "查看仓库";
                         enabled: root.confirm-kind == 0 && root.proxy-git-found && !root.proxy-pending;
-                        clicked => { root.action-target = 3; root.proxy-repo-check(); }
+                        clicked => { root.proxy-repo-check(); }
                     }
                 }
                 if root.error-repo: HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: start; vertical-stretch: 0;
@@ -276,12 +277,12 @@ export component ProxyManagementPage inherits ScrollView {
                         text: "开始测试";
                         primary: true;
                         enabled: root.confirm-kind == 0 && !root.proxy-testing;
-                        clicked => { root.action-target = 0; root.proxy-test-start(); }
+                        clicked => { root.proxy-test-start(); }
                     }
                     AppButton {
                         text: "取消测试";
                         enabled: root.confirm-kind == 0 && root.proxy-testing;
-                        clicked => { root.action-target = 0; root.proxy-test-cancel(); }
+                        clicked => { root.proxy-test-cancel(); }
                     }
                 }
                 LatencyRow { site: "站点"; system: "系统代理路径"; cli: "命令行路径"; heading: true; }
@@ -346,7 +347,7 @@ export component ProxyManagementPage inherits ScrollView {
                     text: "确认同步";
                     primary: true;
                     enabled: root.confirm-kind == 0 && !root.proxy-pending;
-                    clicked => { root.action-target = 1; root.proxy-sync-confirm(); }
+                    clicked => { root.proxy-sync-confirm(); }
                 }
                 AppButton {
                     text: root.proxy-sync-confirm-available ? "取消" : "关闭";

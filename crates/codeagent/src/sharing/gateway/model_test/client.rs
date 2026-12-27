@@ -1,7 +1,8 @@
 //! CS-20：作为普通客户端访问固定中心，仅读取有界 SSE 事件，不保存正文。
 use super::super::{http, response, transport, Fault, IO_POLL};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::cell::Cell;
+use std::io::{self, BufReader, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,9 +53,28 @@ pub(in crate::sharing::gateway) struct Sample {
     pub generation: Duration,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ErrorCode {
+    ModelNotFound,
+    UpstreamNotFound,
+    GlobalRateLimit,
+    Other,
+}
+
+impl ErrorCode {
+    fn from_error(value: &Value) -> Self {
+        match value["error"]["code"].as_str() {
+            Some("model_not_found") => Self::ModelNotFound,
+            Some("upstream_not_found") => Self::UpstreamNotFound,
+            Some("global_rate_limit") => Self::GlobalRateLimit,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Debug)]
-pub(in crate::sharing::gateway) enum Failure {
-    Http(u16, Option<u64>),
+pub(super) enum Failure {
+    Http(u16, Option<u64>, ErrorCode),
     Stream(Fault),
 }
 impl From<Fault> for Failure {
@@ -63,7 +83,7 @@ impl From<Fault> for Failure {
     }
 }
 
-pub(in crate::sharing::gateway) type Outcome = Result<Sample, Failure>;
+pub(super) type Outcome = Result<Sample, Failure>;
 
 impl Request {
     #[cfg(test)]
@@ -110,7 +130,6 @@ impl Request {
             &self.bodies[index],
             started,
             &time,
-            || {},
             |delta| {
                 let thinking = delta["reasoning_content"].as_str().unwrap_or_default();
                 let answer = delta["content"].as_str().unwrap_or_default();
@@ -140,32 +159,18 @@ impl Client {
         }
     }
 
-    pub(in crate::sharing::gateway) fn complete(
+    fn complete(
         &self,
         body: &str,
         started: Instant,
         time: &http::Time<'_>,
-        sending: impl FnOnce(),
         observe: impl FnMut(&Value),
     ) -> Outcome {
         let (host, port) = self.target;
         let timeout = time.remaining()?.min(Duration::from_secs(2));
         let socket = (self.connector)(host, port, timeout, &|| time.check().is_err())
             .map_err(|fault| time.check().err().unwrap_or(fault))?;
-        self.complete_connected(socket, body, started, time, sending, observe)
-    }
-
-    pub(in crate::sharing::gateway) fn complete_connected(
-        &self,
-        socket: impl Read + Write,
-        body: &str,
-        started: Instant,
-        time: &http::Time<'_>,
-        sending: impl FnOnce(),
-        observe: impl FnMut(&Value),
-    ) -> Outcome {
         time.check()?;
-        sending();
         let mut io = http::Bounded(socket, time);
         write!(
             io,
@@ -174,16 +179,33 @@ impl Client {
             body.len()
         )
         .map_err(|e| time.io_fault(&e))?;
-        receive(BufReader::new(io), started, time, observe)
+        receive(io, started, time, observe)
+    }
+}
+
+struct Arrival<'a, R> {
+    stream: R,
+    last: &'a Cell<Instant>,
+}
+
+impl<R: Read> Read for Arrival<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let size = self.stream.read(bytes)?;
+        if size != 0 {
+            self.last.set(Instant::now());
+        }
+        Ok(size)
     }
 }
 
 pub(super) fn receive(
-    mut reader: impl BufRead,
+    stream: impl Read,
     started: Instant,
     time: &http::Time<'_>,
     mut observe: impl FnMut(&Value),
 ) -> Outcome {
+    let arrival = Cell::new(started);
+    let mut reader = BufReader::new(Arrival { stream, last: &arrival });
     let storage = http::response_head(&mut reader, time)?;
     let mut slots = [httparse::EMPTY_HEADER; 64];
     let head = http::parse_head(&storage, &mut slots, time)?;
@@ -193,7 +215,14 @@ pub(super) fn receive(
             .ok()
             .flatten()
             .and_then(http::retry_after);
-        return Err(Failure::Http(status, delay));
+        let code = if matches!(status, 404 | 429) {
+            let body = http::error_json(reader, head.headers, time);
+            time.check()?;
+            body.as_ref().map_or(ErrorCode::Other, ErrorCode::from_error)
+        } else {
+            ErrorCode::Other
+        };
+        return Err(Failure::Http(status, delay, code));
     }
     let mut input = BufReader::new(http::event_body(reader, head.headers)?);
     let mut sse = http::Sse::default();
@@ -217,7 +246,11 @@ pub(super) fn receive(
         }
         let mut chunk: Value = serde_json::from_str(text).map_err(|_| Fault::Broken)?;
         if !chunk["error"].is_null() {
-            return Err(Fault::Broken.into());
+            return Err(match ErrorCode::from_error(&chunk) {
+                ErrorCode::ModelNotFound => Fault::UnknownModel,
+                ErrorCode::UpstreamNotFound => Fault::UpstreamNotFound,
+                _ => Fault::Broken,
+            }.into());
         }
         if let Some((usage, _)) = response::usage(&chunk["usage"]) {
             output = Some(usage.output);
@@ -235,15 +268,15 @@ pub(super) fn receive(
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         }) {
-            let now = started.elapsed();
-            generation = now.saturating_sub(*generation_start.get_or_insert(now));
+            let received = arrival.get();
+            generation = received.saturating_duration_since(*generation_start.get_or_insert(received));
         }
         if choice["delta"]["content"]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty())
             && first.is_none()
         {
-            first = Some(started.elapsed());
+            first = Some(arrival.get().saturating_duration_since(started));
         }
         observe(&choice["delta"]);
         if let Some(reason) = choice["finish_reason"].as_str() {

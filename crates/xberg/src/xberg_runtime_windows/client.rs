@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub(super) fn connect(start: bool, deadline: Instant) -> Result<File, String> {
@@ -71,9 +71,35 @@ pub(super) fn connect_pipe(
         || OpenOptions::new().read(true).write(true).open(name),
         verify_peer,
         allow_start,
-        Instant::now,
+        || Ok(Instant::now()),
         std::thread::sleep,
     )
+}
+
+fn connect_for_request(deadline: Instant, cancel: &AtomicBool) -> Result<File, String> {
+    connect_with(true, deadline, pipe_name, |name, start, deadline| {
+        connect_pipe_with(
+            name,
+            start,
+            deadline,
+            || OpenOptions::new().read(true).write(true).open(name),
+            verify_peer,
+            background_allowed,
+            || {
+                check_cancel(cancel)?;
+                Ok(Instant::now())
+            },
+            std::thread::sleep,
+        )
+    })
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("请求已取消".into())
+    } else {
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,14 +110,14 @@ fn connect_pipe_with<T>(
     mut open: impl FnMut() -> std::io::Result<T>,
     verify_peer: impl FnOnce(T) -> Result<T, String>,
     allow_start: impl FnOnce() -> Result<(), String>,
-    now: impl Fn() -> Instant,
+    now: impl Fn() -> Result<Instant, String>,
     wait: impl Fn(Duration),
 ) -> (Result<T, String>, u64, Option<i32>) {
     let mut last_error_code = None;
     let mut attempt = 0u64;
     let result = (|| {
         tracing::debug!(event = "xberg_broker_pipe_selected", pipe = %name, allow_start = start, "选择共享代理管道");
-        if now() >= deadline {
+        if now()? >= deadline {
             return Err("共享 Xberg 代理连接期限已到".into());
         }
         attempt += 1;
@@ -128,15 +154,19 @@ fn connect_pipe_with<T>(
             }
         }
         if start {
+            now()?;
             allow_start()?;
         }
         // 等待已获用户入口授权的统一后台；推理请求无权另起代理或托盘。
         let deadline = if start {
-            deadline.min(now() + Duration::from_secs(10))
+            deadline.min(now()? + Duration::from_secs(10))
         } else {
             deadline
         };
         loop {
+            if now()? >= deadline {
+                return Err("共享 Xberg 代理连接超时".into());
+            }
             attempt = attempt.saturating_add(1);
             tracing::debug!(
                 event = "xberg_broker_connect_attempt_started",
@@ -175,7 +205,7 @@ fn connect_pipe_with<T>(
                 attempt,
                 "共享代理尚未可连接，继续既有轮询"
             );
-            let remaining = deadline.saturating_duration_since(now());
+            let remaining = deadline.saturating_duration_since(now()?);
             if remaining.is_zero() {
                 return Err("共享 Xberg 代理连接超时".into());
             }
@@ -225,21 +255,12 @@ fn connect_cli_with<P>(
             name,
             start,
             deadline,
-            || {
-                if cancel.load(Ordering::Acquire) {
-                    Err(std::io::ErrorKind::Interrupted.into())
-                } else {
-                    open(name)
-                }
-            },
+            || open(name),
             qualify,
             background_allowed,
             || {
-                if cancel.load(Ordering::Acquire) {
-                    deadline
-                } else {
-                    Instant::now()
-                }
+                check_cancel(cancel)?;
+                Ok(Instant::now())
             },
             wait,
         )
@@ -390,7 +411,7 @@ pub(super) fn read_broker_terminal(
 }
 
 pub(super) fn exchange(pipe: File, envelope: &Value, timeout: Duration) -> Result<Value, String> {
-    exchange_with_submission(pipe, envelope, timeout, None)
+    exchange_with_submission(pipe, envelope, timeout, None, || Ok(()))
 }
 
 fn exchange_with_submission(
@@ -398,6 +419,7 @@ fn exchange_with_submission(
     envelope: &Value,
     timeout: Duration,
     submitted: Option<&AtomicBool>,
+    before_write: impl FnOnce() -> Result<(), String>,
 ) -> Result<Value, String> {
     let peer_pid = pipe_server_pid(&pipe);
     exchange_stream(
@@ -407,6 +429,7 @@ fn exchange_with_submission(
         timeout,
         submitted,
         IoDeadline::new,
+        before_write,
     )
 }
 
@@ -417,6 +440,7 @@ fn exchange_stream(
     timeout: Duration,
     submitted: Option<&AtomicBool>,
     deadline: impl FnOnce(Duration) -> Result<IoDeadline, String>,
+    before_write: impl FnOnce() -> Result<(), String>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     let mut stage = "io_deadline";
@@ -429,11 +453,10 @@ fn exchange_stream(
         "共享代理消息交换开始"
     );
     let result = (|| {
-        // 截图原请求在取消后仍可能处于不可中断推理；读终态不能沿用请求期限。
-        // 写入仍有界，终态由引擎响应、通信断裂或用户显式强退交付。
+        // 不可中断调用可能超过请求期限。写入及登记有界，登记后等原终态。
         let mut deadline = Some(deadline(timeout)?);
         stage = "write";
-        write_json(&mut pipe, envelope)?;
+        write_json_checked(&mut pipe, envelope, before_write)?;
         tracing::debug!(
             event = "xberg_request_sent",
             request_id,
@@ -445,7 +468,7 @@ fn exchange_stream(
             &mut BufReader::new(pipe),
             &envelope["request"]["id"],
             submitted,
-            (envelope["request"]["command"] == "ocr_snapshot").then_some(&mut deadline),
+            submitted.is_some().then_some(&mut deadline),
         )?;
         tracing::debug!(
             event = "xberg_response_received",
@@ -682,14 +705,14 @@ fn request_with(
 }
 
 /// 原连接异常时只查询同一代理的原请求登记；不以取消 ACK 或模型 Ready 代替终态。
-fn wait_snapshot_terminal_after_disconnect<I: RequestIo>(
+fn wait_original_terminal_after_disconnect<I: RequestIo>(
     io: &I,
     broker: &I::Process,
     broker_pid: u32,
     target_id: &Value,
 ) {
     let timeout = Duration::from_secs(1);
-    wait_for_disconnected_snapshot(
+    wait_for_disconnected_request(
         || io.exited(broker),
         || {
             io.connect(false, io.now() + timeout).and_then(|pipe| {
@@ -705,7 +728,7 @@ fn wait_snapshot_terminal_after_disconnect<I: RequestIo>(
     );
 }
 
-fn wait_for_disconnected_snapshot(
+fn wait_for_disconnected_request(
     mut broker_exited: impl FnMut() -> bool,
     mut query_original: impl FnMut() -> Result<Value, String>,
     mut wait: impl FnMut(),
@@ -776,8 +799,7 @@ fn preflight_on(
     Ok((deadline, root))
 }
 
-/// 取消后原请求未在 1 秒内结束时的六分支文案：取消待确认（cancel_pending）、
-/// 取消失败（cancel_failed）与取消已确认三态各按是否超时给出对应原因。
+/// 超过取消接口期限时的诊断原因；这里只记录仍在等待，不判定原请求结束。
 pub(super) fn cancellation_deadline_reason(
     timed_out: bool,
     cancel_pending: bool,
@@ -787,7 +809,7 @@ pub(super) fn cancellation_deadline_reason(
         if timed_out {
             "Xberg 请求超时且取消接口未在 1 秒内确认"
         } else {
-            "请求已取消但取消接口未在 1 秒内确认"
+            "已请求取消但接口未在 1 秒内确认"
         }
     } else if cancel_failed {
         if timed_out {
@@ -796,9 +818,9 @@ pub(super) fn cancellation_deadline_reason(
             "取消接口失败，原请求未在 1 秒内结束"
         }
     } else if timed_out {
-        "Xberg 请求超时且取消已确认，原请求未在 1 秒内结束"
+        "Xberg 请求超时且取消接口已返回，原请求未在 1 秒内结束"
     } else {
-        "请求已取消且取消已确认，原请求未在 1 秒内结束"
+        "已请求取消且接口已返回，原请求未在 1 秒内结束"
     }
     .to_string()
 }
@@ -900,11 +922,15 @@ fn send_cancellation(
 }
 
 /// 请求编排隔离管道、进程观测和单调时钟，不替代协议或请求状态机。
-trait RequestIo: Clone + Send + 'static {
+trait RequestIo: Clone + Send + Sync + 'static {
     type Pipe: Send + 'static;
     type Process: Send + Sync + 'static;
 
     fn connect(&self, start: bool, deadline: Instant) -> Result<Self::Pipe, String>;
+    fn connect_request(&self, deadline: Instant, cancel: &AtomicBool) -> Result<Self::Pipe, String> {
+        check_cancel(cancel)?;
+        self.connect(true, deadline)
+    }
     fn server_pid(&self, pipe: &Self::Pipe) -> Option<u32>;
     fn observe_exit(&self, pid: u32) -> Option<Self::Process>;
     fn exited(&self, process: &Self::Process) -> bool;
@@ -915,6 +941,18 @@ trait RequestIo: Clone + Send + 'static {
         timeout: Duration,
         submitted: Option<&AtomicBool>,
     ) -> Result<Value, String>;
+
+    fn exchange_request(
+        &self,
+        pipe: Self::Pipe,
+        envelope: &Value,
+        timeout: Duration,
+        submitted: Option<&AtomicBool>,
+        before_write: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        before_write()?;
+        self.exchange(pipe, envelope, timeout, submitted)
+    }
 
     fn now(&self) -> Instant {
         Instant::now()
@@ -936,6 +974,10 @@ impl RequestIo for WindowsRequestIo {
         connect(start, deadline)
     }
 
+    fn connect_request(&self, deadline: Instant, cancel: &AtomicBool) -> Result<File, String> {
+        connect_for_request(deadline, cancel)
+    }
+
     fn server_pid(&self, pipe: &File) -> Option<u32> {
         pipe_server_pid(pipe)
     }
@@ -955,7 +997,18 @@ impl RequestIo for WindowsRequestIo {
         timeout: Duration,
         submitted: Option<&AtomicBool>,
     ) -> Result<Value, String> {
-        exchange_with_submission(pipe, envelope, timeout, submitted)
+        exchange_with_submission(pipe, envelope, timeout, submitted, || Ok(()))
+    }
+
+    fn exchange_request(
+        &self,
+        pipe: File,
+        envelope: &Value,
+        timeout: Duration,
+        submitted: Option<&AtomicBool>,
+        before_write: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        exchange_with_submission(pipe, envelope, timeout, submitted, before_write)
     }
 }
 
@@ -984,14 +1037,22 @@ fn request_on<I: RequestIo>(
     cancel: &AtomicBool,
     parent_operation_id: &str,
 ) -> Result<Value, String> {
+    check_cancel(cancel)?;
     let (deadline, root) = preflight_deadline_and_root(root, timeout)?;
-    let pipe = io.connect(true, deadline)?;
-    let snapshot_broker = if value["command"] == "ocr_snapshot" {
-        let pid = io.server_pid(&pipe).ok_or("无法确认截图原代理进程")?;
+    let pipe = io.connect_request(deadline, cancel)?;
+    check_cancel(cancel)?;
+    let snapshot = value["command"] == "ocr_snapshot";
+    let document = matches!(value["command"].as_str(), Some("extract" | "transcribe"));
+    let acknowledge_submission = snapshot || document;
+    let original_broker = if acknowledge_submission {
+        let subject = if snapshot { "截图" } else { "转换" };
+        let pid = io
+            .server_pid(&pipe)
+            .ok_or_else(|| format!("无法确认{subject}原代理进程"))?;
         let handle = io
             .observe_exit(pid)
-            .ok_or("无法观察截图原代理退出，未提交截图")?;
-        Some((Arc::new(handle), pid))
+            .ok_or_else(|| format!("无法观察{subject}原代理退出，未提交{subject}"))?;
+        Some((handle, pid))
     } else {
         None
     };
@@ -1008,73 +1069,91 @@ fn request_on<I: RequestIo>(
     let exchange_timeout = remaining
         .checked_add(QUERY_TIMEOUT)
         .ok_or("Xberg 请求期限过大，未提交推理")?;
-    let acknowledge_submission = matches!(
-        value["command"].as_str(),
-        Some("extract" | "transcribe" | "ocr_snapshot")
-    );
     let envelope = json!({"runtime_dir":root, "request":value, "acknowledge_submission":acknowledge_submission, "diagnostic":{"parent_operation_id":parent_operation_id,"caller_pid":std::process::id()}});
     let (send, receive) = mpsc::channel();
-    let span = tracing::Span::current();
-    // 状态只由本次原连接持有，线程结束便释放；不保留请求墓碑。
-    let submitted = Arc::new(AtomicBool::new(!acknowledge_submission));
-    let reader_submitted = Arc::clone(&submitted);
-    let response_broker = snapshot_broker.clone();
-    let reader_io = io.clone();
-    let reader = std::thread::spawn(move || {
-        let _entered = span.enter();
-        let result = reader_io.exchange(
-            pipe,
-            &envelope,
-            exchange_timeout,
-            acknowledge_submission.then_some(reader_submitted.as_ref()),
-        );
-        if result.is_err() && reader_submitted.load(Ordering::Acquire) {
-            if let Some((broker, pid)) = response_broker {
-                tracing::warn!(
-                    event = "xberg_snapshot_terminal_transport_lost",
-                    "截图终态连接异常，继续等待原请求结束或原代理退出"
-                );
-                wait_snapshot_terminal_after_disconnect(
-                    &reader_io,
-                    &broker,
-                    pid,
-                    &envelope["request"]["id"],
-                );
-            }
-        }
-        if send.send(result).is_err() {
+    let submitted = AtomicBool::new(false);
+    let write_started = AtomicBool::new(false);
+    let settle_original = || {
+        if let Some((broker, pid)) = original_broker.as_ref() {
             tracing::warn!(
-                event = "xberg_client_response_delivery_failed",
-                stage = "caller_left",
-                "共享代理交换已结束，但客户端等待端已离开"
+                event = "xberg_terminal_transport_lost",
+                "原请求终态通信异常，继续等待原请求结束或原代理退出"
             );
+            wait_original_terminal_after_disconnect(&io, broker, *pid, &value["id"]);
         }
-    });
-    let mut reader = Some(reader);
-    RequestWait {
-        value,
-        cancel,
-        submitted: &submitted,
-        deadline,
-    }
-    .terminal(
-        || {
-            let result = receive.recv_timeout(Duration::from_millis(10));
-            if !matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
-                if let Some(reader) = reader.take() {
-                    let _ = reader.join();
+    };
+    let result = std::thread::scope(|scope| {
+        let span = tracing::Span::current();
+        let io = &io;
+        let submitted = &submitted;
+        let write_started = &write_started;
+        let settle_original = &settle_original;
+        let mut reader = Some(scope.spawn(move || {
+            let _entered = span.enter();
+            let result = io.exchange_request(
+                pipe,
+                &envelope,
+                exchange_timeout,
+                acknowledge_submission.then_some(submitted),
+                || {
+                    check_cancel(cancel)?;
+                    if io.now() >= deadline {
+                        return Err("Xberg 请求期限已到，未提交推理".into());
+                    }
+                    write_started.store(true, Ordering::Release);
+                    Ok(())
+                },
+            );
+            if submitted.load(Ordering::Acquire)
+                && (result.is_err()
+                    || (document
+                        && result
+                            .as_ref()
+                            .is_ok_and(|response| response["error_kind"] == "process_exited")))
+            {
+                settle_original();
+            }
+            if send.send(result).is_err() {
+                tracing::warn!(
+                    event = "xberg_client_response_delivery_failed",
+                    stage = "caller_left",
+                    "共享代理交换已结束，但客户端等待端已离开"
+                );
+            }
+        }));
+        RequestWait {
+            value,
+            cancel,
+            submitted,
+            deadline,
+        }
+        .terminal(
+            || {
+                let result = receive.recv_timeout(Duration::from_millis(10));
+                if !matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {
+                    if let Some(reader) = reader.take() {
+                        let _ = reader.join();
+                    }
                 }
-            }
-            result
-        },
-        || io.now(),
-        |target_id, cancel_id| spawn_cancellation(io.clone(), &root, value, target_id, cancel_id),
-        || {
-            if let Some((broker, pid)) = snapshot_broker.as_ref() {
-                wait_snapshot_terminal_after_disconnect(&io, broker, *pid, &value["id"]);
-            }
-        },
-    )
+                result
+            },
+            || io.now(),
+            |target_id, cancel_id| {
+                spawn_cancellation((*io).clone(), &root, value, target_id, cancel_id)
+            },
+            settle_original,
+        )
+    });
+    if document
+        && result.is_err()
+        && write_started.load(Ordering::Acquire)
+        && !submitted.load(Ordering::Acquire)
+    {
+        // 没收到登记回执，另开连接查询可能越过原请求的登记，不能据此宣称空闲。
+        return Ok(json!({"id":value["id"],"ok":false,"error_kind":"terminal_unknown",
+            "error":"原转换请求的受理回执未送达，无法确认其安全结束"}));
+    }
+    result
 }
 
 type Cancellation = (Instant, mpsc::Receiver<Result<(), String>>);
@@ -1092,7 +1171,7 @@ impl RequestWait<'_> {
         mut receive: impl FnMut() -> Result<Result<Value, String>, mpsc::RecvTimeoutError>,
         mut now: impl FnMut() -> Instant,
         mut cancel_request: impl FnMut(&str, &str) -> Result<Cancellation, String>,
-        wait_snapshot: impl FnOnce(),
+        settle_original: impl FnOnce(),
     ) -> Result<Value, String> {
         let Self {
             value,
@@ -1103,11 +1182,13 @@ impl RequestWait<'_> {
         let mut cancellation_sent = false;
         let mut cancellation_error = None;
         let mut cancellation_io_deadline = None;
+        let mut cancellation_retry = None;
         let mut cancellation_receive: Option<mpsc::Receiver<Result<(), String>>> = None;
         let mut timed_out = false;
         loop {
             let (harvested, new_error) = poll_cancellation(&mut cancellation_receive);
             if harvested {
+                cancellation_retry = new_error.as_ref().map(|_| now() + Duration::from_secs(1));
                 cancellation_error = new_error;
             }
             match receive() {
@@ -1121,11 +1202,11 @@ impl RequestWait<'_> {
                         );
                     }
                     return match (result, cancellation_error) {
-                    (Err(error), Some(cancel_error)) if value["command"] == "ocr_snapshot" =>
-                        Err(format!("取消接口失败：{cancel_error}；{error}；原请求已结束或原代理已退出")),
-                    (Err(error), Some(cancel_error)) => Err(format!("取消接口失败：{cancel_error}；{error}；代理仍保留未结束任务，阻止同场景重入")),
-                    (result, _) => result.map(|response| restore_timeout_kind(response, timed_out)),
-                };
+                        (Err(error), Some(cancel_error)) => Err(format!(
+                            "取消接口失败：{cancel_error}；{error}；原请求已结束或原代理已退出"
+                        )),
+                        (result, _) => result.map(|response| restore_timeout_kind(response, timed_out)),
+                    };
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     tracing::warn!(
@@ -1133,17 +1214,15 @@ impl RequestWait<'_> {
                         stage = "response_thread",
                         "共享引擎响应线程提前退出"
                     );
-                    if value["command"] == "ocr_snapshot" && submitted.load(Ordering::Acquire) {
-                        wait_snapshot();
+                    if submitted.load(Ordering::Acquire) {
+                        settle_original();
                     }
                     return Err("共享 Xberg 响应线程退出".into());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if value["command"] != "ocr_snapshot"
-                && cancellation_sent
-                && cancellation_io_deadline.is_some_and(|deadline| now() >= deadline)
-            {
+            if cancellation_io_deadline.is_some_and(|deadline| now() >= deadline) {
+                cancellation_io_deadline = None;
                 let reason = cancellation_deadline_reason(
                     timed_out,
                     cancellation_receive.is_some(),
@@ -1155,24 +1234,35 @@ impl RequestWait<'_> {
                     cancel_pending = cancellation_receive.is_some(),
                     cancel_failed = cancellation_error.is_some(),
                     stage = "original_terminal",
-                    "取消后原请求未在期限内结束，场景仍保持占用"
+                    reason = %reason,
+                    "取消后仍等待原请求结束，场景保持占用"
                 );
-                return Err(format!("{reason}；代理仍保留未结束任务，阻止同场景重入"));
             }
             // 耗时任务的取消意图可以先到，但独立取消连接不能越过原连接的登记确认。
             // submit 在持有 pending 锁时排入唯一 FIFO，确认后取消必定排在原请求后。
-            if !cancellation_sent
+            let initial = !cancellation_sent
                 && submitted.load(Ordering::Acquire)
-                && (cancel.load(Ordering::Acquire) || now() >= end)
-            {
-                cancellation_sent = true;
-                timed_out = now() >= end && !cancel.load(Ordering::Acquire);
+                && (cancel.load(Ordering::Acquire) || now() >= end);
+            if initial || cancellation_retry.is_some_and(|retry| now() >= retry) {
+                cancellation_retry = None;
+                if initial {
+                    cancellation_sent = true;
+                    timed_out = now() >= end && !cancel.load(Ordering::Acquire);
+                }
                 let target_id = value["id"].as_str().unwrap_or_default();
                 let cancel_id = format!("cancel-{target_id}");
                 tracing::info!(event = "xberg_cancel_started", target_request_id = target_id, cancel_request_id = %cancel_id, timed_out, "开始发送请求级取消");
-                let (io_deadline, cancel_receive) = cancel_request(target_id, &cancel_id)?;
-                cancellation_io_deadline = Some(io_deadline);
-                cancellation_receive = Some(cancel_receive);
+                match cancel_request(target_id, &cancel_id) {
+                    Ok((io_deadline, cancel_receive)) => {
+                        cancellation_error = None;
+                        cancellation_io_deadline = Some(io_deadline);
+                        cancellation_receive = Some(cancel_receive);
+                    }
+                    Err(error) => {
+                        cancellation_retry = Some(now() + Duration::from_secs(1));
+                        cancellation_error = Some(error);
+                    }
+                }
                 // 接受取消不等于任务结束；继续等待原请求的终态，禁止伪报成功。
             }
         }
@@ -1199,7 +1289,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::io::Cursor;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     type Reply = Box<dyn FnOnce(&Value, Option<&AtomicBool>) -> Result<Value, String> + Send>;
 
@@ -1214,6 +1304,7 @@ mod tests {
         pipes: Arc<Mutex<VecDeque<TestPipe>>>,
         clock: Arc<Mutex<Instant>>,
         expire_on_connect: bool,
+        cancel_on_connect: Option<Arc<AtomicBool>>,
         observe: bool,
     }
 
@@ -1223,6 +1314,7 @@ mod tests {
                 pipes: Arc::new(Mutex::new(pipes.into_iter().collect())),
                 clock: Arc::new(Mutex::new(Instant::now())),
                 expire_on_connect: false,
+                cancel_on_connect: None,
                 observe: true,
             }
         }
@@ -1242,6 +1334,9 @@ mod tests {
             assert_eq!(start, pipe.may_start, "查询和取消不得尝试启动额外后台");
             if self.expire_on_connect {
                 *self.clock.lock().unwrap() = deadline;
+            }
+            if let Some(cancel) = &self.cancel_on_connect {
+                cancel.store(true, Ordering::Release);
             }
             Ok(pipe)
         }
@@ -1316,7 +1411,7 @@ mod tests {
                     || opens.next().expect("不可多开连接"),
                     |_| Err("other installation".into()),
                     || Ok(()),
-                    || timeout - Duration::from_millis(50),
+                    || Ok(timeout - Duration::from_millis(50)),
                     |_| panic!("代理出现后无需等待"),
                 )
             },
@@ -1336,7 +1431,7 @@ mod tests {
                     || opens.next().expect("不可多开连接"),
                     Ok,
                     || panic!("只读调用不能通过启动闸门"),
-                    || timeout - Duration::from_millis(50),
+                    || Ok(timeout - Duration::from_millis(50)),
                     |_| panic!("无需继续等待"),
                 )
             },
@@ -1349,6 +1444,75 @@ mod tests {
             |_, _, _| panic!("不知道登录会话时不能连接"),
         );
         assert!(missing_session.unwrap_err().contains("登录会话"));
+    }
+
+    #[test]
+    fn cancelled_connection_result_cannot_submit_a_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut io = InMemoryBroker::new([pipe(true, Some(31), |_, _| {
+            panic!("等待连接时已停止，不得提交")
+        })]);
+        io.cancel_on_connect = Some(Arc::clone(&cancel));
+        let error = request_on(
+            io,
+            folder.path(),
+            &json!({"id":"stopped","command":"extract"}),
+            Duration::from_secs(5),
+            &cancel,
+            "outer-stopped",
+        )
+        .unwrap_err();
+        assert_eq!(error, "请求已取消");
+    }
+
+    #[test]
+    fn cancellation_during_connection_polling_does_not_open_a_restored_pipe() {
+        let now = Instant::now();
+        let opens = Cell::new(0);
+        let cancel = AtomicBool::new(false);
+        let (result, attempts, _) = connect_pipe_with(
+            "offline-pipe",
+            true,
+            now + Duration::from_secs(1),
+            || {
+                opens.set(opens.get() + 1);
+                if opens.get() <= 2 {
+                    Err(std::io::Error::from_raw_os_error(231))
+                } else {
+                    Ok("restored connection")
+                }
+            },
+            |_| panic!("停止之后不能使用恢复的连接"),
+            || Ok(()),
+            || {
+                check_cancel(&cancel)?;
+                Ok(now)
+            },
+            |_| cancel.store(true, Ordering::Release),
+        );
+        assert_eq!(result.unwrap_err(), "请求已取消");
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn broken_original_connection_without_ack_cannot_confirm_conversion_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        let io = InMemoryBroker::new([pipe(true, Some(31), |_, _| {
+            Err("connection closed after frame write".into())
+        })]);
+        let response = request_on(
+            io,
+            folder.path(),
+            &json!({"id":"original","command":"transcribe"}),
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            "outer-transcribe",
+        )
+        .unwrap();
+        assert_eq!(response["id"], "original");
+        assert_eq!(response["error_kind"], "terminal_unknown");
+        assert_ne!(response["ok"], true);
     }
 
     #[test]
@@ -1455,6 +1619,7 @@ mod tests {
     #[test]
     fn running_client_cancels_only_the_acknowledged_request_on_an_independent_connection() {
         struct DeferredReply {
+            cancel: Arc<AtomicBool>,
             cancellation: Option<mpsc::Receiver<()>>,
             terminal: Cursor<Vec<u8>>,
         }
@@ -1462,6 +1627,8 @@ mod tests {
         impl Read for DeferredReply {
             fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
                 if let Some(cancellation) = self.cancellation.take() {
+                    // 第一帧登记回执已处理；现在取消运行中的请求，而不是阻止提交。
+                    self.cancel.store(true, Ordering::Release);
                     cancellation
                         .recv_timeout(Duration::from_secs(2))
                         .map_err(|error| std::io::Error::other(format!("未收到取消：{error}")))?;
@@ -1471,6 +1638,8 @@ mod tests {
         }
 
         let root = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let running_cancel = Arc::clone(&cancel);
         let (cancel_delivered, await_cancel) = mpsc::channel();
         let io = InMemoryBroker::new([
             pipe(true, Some(31), move |envelope, submitted| {
@@ -1484,6 +1653,7 @@ mod tests {
                     }),
                 );
                 let input = Cursor::new(ack).chain(DeferredReply {
+                    cancel: running_cancel,
                     cancellation: Some(await_cancel),
                     terminal: Cursor::new(terminal),
                 });
@@ -1503,7 +1673,7 @@ mod tests {
             root.path(),
             &json!({"id":"job-9","command":"extract"}),
             Duration::from_secs(5),
-            &AtomicBool::new(true),
+            &cancel,
             "outer-job",
         )
         .unwrap();
@@ -1675,8 +1845,8 @@ mod tests {
                         || Err::<(), _>(std::io::Error::from_raw_os_error(errors.next().unwrap())),
                         |_| panic!("拒绝连接时不能核验替代进程"),
                         || Ok(()),
-                        || clock.get(),
-                        |_| clock.set(start + Duration::from_secs(10)),
+                        || Ok(clock.get()),
+                        |duration| clock.set(clock.get() + duration.max(Duration::from_secs(5))),
                     )
                 },
             )
@@ -2061,9 +2231,31 @@ mod tests {
             Duration::from_secs(1),
             Some(&AtomicBool::new(false)),
             |_| Err("无法设置共享管道通信期限".into()),
+            || panic!("未建立阻塞 I/O 看门狗不能开始写请求"),
         )
         .unwrap_err();
         assert!(error.contains("通信期限"));
+    }
+
+    #[test]
+    fn before_write_cancellation_leaves_the_original_pipe_empty() {
+        let mut bytes = Cursor::new(Vec::new());
+        let cancel = AtomicBool::new(false);
+        let error = exchange_stream(
+            &mut bytes,
+            Some(31),
+            &json!({"request":{"id":"original","command":"extract"}}),
+            Duration::from_secs(1),
+            Some(&AtomicBool::new(false)),
+            |timeout| {
+                cancel.store(true, Ordering::Release);
+                IoDeadline::start(timeout, || Ok(()), |_| {})
+            },
+            || check_cancel(&cancel),
+        )
+        .unwrap_err();
+        assert_eq!(error, "请求已取消");
+        assert!(bytes.into_inner().is_empty());
     }
 
     #[test]
@@ -2114,6 +2306,7 @@ mod tests {
                     Duration::from_secs(5),
                     None,
                     |timeout| IoDeadline::start(timeout, || Ok(()), |_| {}),
+                    || Ok(()),
                 )
             });
             assert_eq!(read_json(&mut sent.as_slice()).unwrap(), envelope);
@@ -2189,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_cancel_releases_document_caller_but_not_snapshot_caller() {
+    fn expired_cancel_does_not_release_document_or_snapshot_before_original_terminal() {
         let expired = Instant::now();
         for command in ["extract", "ocr_snapshot"] {
             let value = json!({"id":"job","command":command});
@@ -2218,13 +2411,8 @@ mod tests {
                 },
                 || panic!("原连接仍可交付"),
             );
-            if command == "extract" {
-                let error = result.unwrap_err();
-                assert!(error.contains("取消接口失败"));
-                assert!(error.contains("阻止同场景重入"));
-            } else {
-                assert_eq!(result.unwrap()["error_kind"], "cancelled");
-            }
+            assert_eq!(result.unwrap()["error_kind"], "cancelled", "{command}");
+            assert_eq!(stage.get(), 3, "{command} 必须等待原请求终态");
         }
     }
 
@@ -2232,7 +2420,7 @@ mod tests {
     fn failed_cancel_and_failed_terminal_report_the_right_recovery_state() {
         let start = Instant::now();
         for (command, expected) in [
-            ("extract", "阻止同场景重入"),
+            ("extract", "原请求已结束或原代理已退出"),
             ("ocr_snapshot", "原请求已结束或原代理已退出"),
         ] {
             let value = json!({"id":"job","command":command});
@@ -2268,11 +2456,11 @@ mod tests {
     }
 
     #[test]
-    fn disconnected_response_waits_only_for_a_registered_snapshot() {
+    fn disconnected_response_waits_only_for_a_registered_request() {
         for (command, submitted, expected_wait) in [
             ("ocr_snapshot", false, false),
             ("ocr_snapshot", true, true),
-            ("extract", true, false),
+            ("extract", true, true),
         ] {
             let start = Instant::now();
             let value = json!({"id":"snapshot","command":command});
@@ -2298,7 +2486,7 @@ mod tests {
     #[test]
     fn lost_snapshot_connection_requires_explicit_terminal_or_original_broker_exit() {
         let turn = Cell::new(0);
-        wait_for_disconnected_snapshot(
+        wait_for_disconnected_request(
             || false,
             || match turn.get() {
                 0 => Err("disconnected".into()),
@@ -2313,7 +2501,7 @@ mod tests {
         assert_eq!(turn.get(), 4);
 
         let turn = Cell::new(0);
-        wait_for_disconnected_snapshot(
+        wait_for_disconnected_request(
             || turn.get() != 0,
             || {
                 assert_eq!(turn.get(), 0);

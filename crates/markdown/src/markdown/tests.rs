@@ -4,7 +4,7 @@ use super::{
     scan_cancelable, selected_xberg_extension, supported_formats, write_new_markdown_cancelable,
     FormatGroup, OccupiedIndex, Options,
 };
-use crate::engine_tests::isolate_assets;
+use crate::engine_tests::{isolate_assets, with_formats};
 use crate::markdown_document::{Deadline, MediaFile};
 use jchtools_file_core::platform::compare_names_ordinal_ignore_case as compare_names;
 use serde_json::json;
@@ -24,7 +24,7 @@ fn supported() -> BTreeSet<String> {
 
 /// 无取消扫描入口（既有扫描用例共用）。
 fn scan(options: &Options, supported: &BTreeSet<String>) -> Result<super::scan::Plan, String> {
-    scan_cancelable(options, supported, &AtomicBool::new(false))
+    scan_cancelable(options, supported, &AtomicBool::new(false), |_| {})
 }
 
 /// 无取消落盘入口（既有落盘用例共用）。
@@ -373,7 +373,7 @@ fn media_dir_name_sanitizes_and_avoids_file_occupancy() {
     let target = temp.path().join("my report_docx.md");
     fn fresh_name(parent: &Path, target: &Path) -> String {
         let mut occupied = OccupiedIndex::default();
-        media_dir_name_reserved(parent, target, &mut occupied).unwrap()
+        media_dir_name_reserved(parent, target, &mut occupied, |_| false).unwrap()
     }
     assert_eq!(
         fresh_name(temp.path(), &target),
@@ -743,8 +743,69 @@ fn occupied_index_case_variant_hits_single_bucket() {
 fn scan_cancelled_before_start() {
     let temp = tempfile::tempdir().unwrap();
     let options = options(temp.path().join("in"), temp.path().join("out"), false);
-    let error = scan_cancelable(&options, &supported(), &AtomicBool::new(true)).unwrap_err();
+    let error = scan_cancelable(&options, &supported(), &AtomicBool::new(true), |_| {}).unwrap_err();
     assert!(error.contains("取消"), "{error}");
+}
+
+#[test]
+fn scan_cancellation_at_output_planning_does_not_finish_the_plan() {
+    use super::scan::ScanProgress;
+
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    let output = temp.path().join("output");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("a.pdf"), b"a").unwrap();
+    fs::write(input.join("b.pdf"), b"b").unwrap();
+    fs::write(input.join("ignore.bin"), b"not selected").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut observed = Vec::new();
+    let error = scan_cancelable(&options(input, output, false), &supported(), &cancel, |phase| {
+        observed.push(phase);
+        if phase == (ScanProgress::Planning { discovered: 2 }) {
+            cancel.store(true, AtomicOrdering::Release);
+        }
+    })
+    .unwrap_err();
+    assert!(error.contains("取消"), "{error}");
+    assert_eq!(
+        observed,
+        [
+            ScanProgress::Enumerating { discovered: 1 },
+            ScanProgress::Planning { discovered: 2 }
+        ]
+    );
+}
+
+#[test]
+fn media_allocation_cannot_claim_a_directory_needed_by_another_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    let output = temp.path().join("output");
+    let nested = Path::new("a_pdf_media/image_1.png");
+    fs::create_dir_all(input.join(nested)).unwrap();
+    fs::create_dir(&output).unwrap();
+    fs::write(input.join("a.pdf"), b"a").unwrap();
+    fs::write(input.join(nested).join("b.pdf"), b"b").unwrap();
+    let plan = scan(&options(input, output.clone(), false), &supported()).unwrap();
+    let first = &plan.items[0];
+    let last = &plan.items[1];
+    let image = MediaFile {
+        relative: format!("{}/image_1.png", first.media_dir),
+        bytes: vec![1],
+    };
+    write_new_markdown(
+        &plan.output_root,
+        &first.target,
+        "first",
+        std::slice::from_ref(&image),
+        &unbounded_deadline(),
+    )
+    .unwrap();
+    write_new_markdown(&plan.output_root, &last.target, "second", &[], &unbounded_deadline()).unwrap();
+    assert_eq!(fs::read(output.join(image.relative)).unwrap(), [1]);
+    assert_eq!(fs::read(output.join(nested).join("b_pdf.md")).unwrap(), b"second");
 }
 
 #[test]
@@ -757,13 +818,20 @@ fn scan_skipped_existing_and_media_item() {
     fs::write(input.join("a.pdf"), b"pdf").unwrap();
     fs::write(input.join("b.mp4"), b"mp4").unwrap();
     fs::write(input.join("c.docx"), b"docx").unwrap();
+    fs::write(input.join("d.pdf"), b"pdf").unwrap();
     fs::write(output.join("a_pdf.md"), b"old").unwrap();
+    fs::create_dir(output.join("d_pdf.md")).unwrap();
     let supported: BTreeSet<String> = ["pdf", "mp4", "docx"]
         .into_iter()
         .map(str::to_string)
         .collect();
     let plan = scan(&options(input, output, false), &supported).unwrap();
     assert_eq!(plan.summary.skipped_existing, 1);
+    assert_eq!(plan.summary.failed, 1);
+    assert_eq!(plan.scan_failures[0].0, Path::new("d.pdf"));
+    assert!(plan.scan_failures[0].1.contains("d_pdf.md"));
+    assert!(plan.scan_failures[0].1.contains("占用"));
+    assert!(plan.output_root.join("d_pdf.md").is_dir());
     assert_eq!(plan.items.len(), 2);
     let media_item = plan
         .items
@@ -885,19 +953,19 @@ fn media_dir_name_edge_stems_and_reservation() {
     fs::create_dir_all(&other).unwrap();
     let mut occupied = OccupiedIndex::default();
     assert_eq!(
-        media_dir_name_reserved(temp.path(), &temp.path().join("report..md"), &mut occupied)
+        media_dir_name_reserved(temp.path(), &temp.path().join("report..md"), &mut occupied, |_| false)
             .unwrap(),
         "report_media",
         "主干尾部点应被去掉"
     );
     assert_eq!(
-        media_dir_name_reserved(&other, &other.join("report..md"), &mut occupied).unwrap(),
+        media_dir_name_reserved(&other, &other.join("report..md"), &mut occupied, |_| false).unwrap(),
         "report_2_media",
         "同一批次已分配名称应让路给序号"
     );
     let mut fresh = OccupiedIndex::default();
     assert_eq!(
-        media_dir_name_reserved(temp.path(), &temp.path().join(" .md"), &mut fresh).unwrap(),
+        media_dir_name_reserved(temp.path(), &temp.path().join(" .md"), &mut fresh, |_| false).unwrap(),
         "media_media",
         "空白主干回退 media"
     );
@@ -1069,7 +1137,7 @@ fn run_media_cancel_at_file_start_reports_cancelled() {
         return;
     }
     let guard = isolate_assets();
-    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
+    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "media");
     guard.set_runtime_dir(&runtime);
     let io_temp = tempfile::tempdir().unwrap();
     let input = io_temp.path().join("input");
@@ -1091,7 +1159,7 @@ fn run_media_cancel_at_file_start_reports_cancelled() {
     assert_eq!(summary.success, 0);
     assert_eq!(summary.failed, 0);
     assert!(matches!(
-        events.first(),
+        events.iter().find(|event| matches!(event, super::Event::Started { .. })),
         Some(super::Event::Started { total: 1 })
     ));
     assert!(events
@@ -1103,7 +1171,7 @@ fn run_media_cancel_at_file_start_reports_cancelled() {
 }
 
 #[test]
-fn run_media_missing_audio_assets_fails_file() {
+fn run_media_missing_audio_assets_fails_before_scanning() {
     if super::platform_preflight().is_err() {
         return;
     }
@@ -1118,21 +1186,14 @@ fn run_media_missing_audio_assets_fails_file() {
     fs::write(input.join("a.mp4"), b"mp4").unwrap();
     let options = media_options(input, output);
     let mut messages = Vec::new();
-    let summary = super::run(&options, &AtomicBool::new(false), |event| {
+    let error = super::run(&options, &AtomicBool::new(false), |event| {
         if let super::Event::FileFinished { message, .. } = event {
             messages.push(message);
         }
     })
-    .expect("单文件资产缺失应计入失败汇总");
-    assert_eq!(summary.failed, 1);
-    assert_eq!(summary.success, 0);
-    assert!(!summary.stopped);
-    assert!(
-        messages
-            .iter()
-            .any(|message| message.contains("缺少可选音频资产")),
-        "{messages:?}"
-    );
+    .unwrap_err();
+    assert!(error.contains("缺少可选音频资产"), "{error}");
+    assert!(messages.is_empty());
 }
 
 #[test]
@@ -1168,7 +1229,7 @@ fn run_media_scan_failure_is_reported_as_file_event() {
         return;
     }
     let guard = isolate_assets();
-    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
+    let runtime = build_runtime_tree(&guard.root.path().join("engine"), "media");
     guard.set_runtime_dir(&runtime);
     let io_temp = tempfile::tempdir().unwrap();
     let input = io_temp.path().join("input");
@@ -1210,13 +1271,13 @@ fn readiness_for_groups_at_checks_requested_scenarios() {
     let guard = isolate_assets();
     let document_tree = build_runtime_tree(&guard.root.path().join("doc"), "document");
     assert!(
-        super::readiness_for_groups_at(&[FormatGroup::Pdf], &document_tree).is_ok(),
+        with_formats(|| super::readiness_for_groups_at(&[FormatGroup::Pdf], &document_tree)).is_ok(),
         "文档树齐备时文档分组应就绪"
     );
     let empty = guard.root.path().join("empty");
     fs::create_dir_all(&empty).unwrap();
     let error = super::readiness_for_groups_at(&[FormatGroup::Media], &empty).unwrap_err();
-    assert!(error.contains("共享 Xberg 引擎未就绪"), "{error}");
+    assert!(error.contains("缺少可选音频资产"), "{error}");
     assert!(super::readiness_for_groups_at(&[], &empty).is_ok());
 }
 
@@ -1251,12 +1312,14 @@ fn page_readiness_requires_either_scenario() {
 
     let document_tree = build_runtime_tree(&guard.root.path().join("doc"), "document");
     guard.set_runtime_dir(&document_tree);
-    super::readiness_for_groups(&[FormatGroup::Pdf, FormatGroup::Images, FormatGroup::Media])
-        .expect("缺少音频组件不能阻止包含文档的默认批次");
-    assert!(
-        super::page_readiness().is_ok(),
-        "文档场景就绪即可进入转换页（缺媒体模型不阻断）"
-    );
+    with_formats(|| {
+        super::readiness_for_groups(&[FormatGroup::Pdf, FormatGroup::Images, FormatGroup::Media])
+            .expect("缺少音频组件不能阻止包含文档的默认批次");
+        assert!(
+            super::page_readiness().is_ok(),
+            "文档场景就绪即可进入转换页（缺媒体模型不阻断）"
+        );
+    });
 }
 
 #[test]

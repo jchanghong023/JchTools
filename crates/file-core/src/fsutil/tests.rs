@@ -16,6 +16,10 @@ fn workspace_detection_requires_matching_owner_and_plain_content_directory() {
     fs::create_dir_all(&workspace).unwrap();
     assert!(!is_extraction_workspace(&wrapper).unwrap());
     assert!(!is_extraction_workspace(&workspace).unwrap());
+    assert!(!has_extraction_workspace_marker(&workspace).unwrap());
+    fs::write(workspace.join("OWNER"), [0xff; 36]).unwrap();
+    assert!(has_extraction_workspace_marker(&workspace).unwrap());
+    assert!(is_extraction_workspace(&workspace).is_err());
     fs::write(workspace.join("OWNER"), owner).unwrap();
     assert!(
         !is_extraction_workspace(&workspace).unwrap(),

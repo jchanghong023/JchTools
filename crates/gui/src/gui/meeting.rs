@@ -4,7 +4,8 @@ use jchtools_meeting_booking::{self as mb, Form, Phase, Task};
 use jchtools_ui::{AppWindow, Meeting, MeetingFormErrors, MeetingRoom, PageKey};
 use slint::{ComponentHandle, Model, Timer, TimerMode, VecModel};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -126,6 +127,12 @@ fn rows(v: &Meeting<'_>, items: Vec<MeetingRoom>) {
     v.set_selected(count);
     v.set_rooms(Rc::new(VecModel::from(items)).into());
 }
+
+fn clear_rooms(v: &Meeting<'_>) {
+    v.set_search_failed(false);
+    v.set_scope_limited(false);
+    rows(v, Vec::new());
+}
 fn choices(items: impl IntoIterator<Item = MeetingRoom>) -> BTreeSet<String> {
     items
         .into_iter()
@@ -213,6 +220,7 @@ impl FormInput<'_> {
                     minutes: self.unit == 1,
                     immediate: self.immediate,
                     selection: selection(),
+                    selection_names: Default::default(),
                 });
             }
             _ => {}
@@ -233,7 +241,8 @@ impl FormInput<'_> {
 }
 
 fn form(v: &Meeting<'_>, at: i64) -> Result<Form, MeetingFormErrors> {
-    FormInput {
+    let mut selected = None;
+    let mut form = FormInput {
         location: v.get_location().as_str(),
         people: v.get_people().as_str(),
         date: v.get_date().as_str(),
@@ -244,8 +253,40 @@ fn form(v: &Meeting<'_>, at: i64) -> Result<Form, MeetingFormErrors> {
         unit: v.get_unit(),
         immediate: v.get_immediate(),
     }
-    .parse(at, || v.get_specific().then(|| choices(v.get_rooms().iter())))
+    .parse(at, || {
+        if !v.get_specific() {
+            return None;
+        }
+        let names = selected.insert(
+            v.get_rooms()
+                .iter()
+                .filter(|room| room.chosen)
+                .map(|room| (room.key.to_string(), room.name.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+        );
+        Some(names.keys().cloned().collect())
+    })?;
+    if let Some(names) = selected {
+        form.selection_names = names;
+    }
+    Ok(form)
 }
+
+fn locked_rooms(form: &Form) -> String {
+    let mut labels = String::new();
+    for (index, id) in form.selection.iter().flatten().enumerate() {
+        if index != 0 {
+            labels.push('\n');
+        }
+        if let Some(name) = form.selection_names.get(id) {
+            labels.push_str(name);
+        } else {
+            let _ = write!(labels, "会议室 ID：{id}（旧任务未保存名称）");
+        }
+    }
+    labels
+}
+
 fn reset(v: &Meeting<'_>, tomorrow: impl FnOnce() -> NaiveDate) {
     v.set_fresh(true);
     v.set_success(false);
@@ -253,7 +294,8 @@ fn reset(v: &Meeting<'_>, tomorrow: impl FnOnce() -> NaiveDate) {
     v.set_specific(false);
     v.set_topic("".into());
     date(v, tomorrow());
-    rows(v, Vec::new());
+    clear_rooms(v);
+    v.set_locked_rooms("".into());
     v.set_status("尚未启动".into());
     v.set_error("".into());
     v.set_form_errors(MeetingFormErrors::default());
@@ -343,7 +385,8 @@ fn present(v: &Meeting<'_>, t: &Task, rev: &Revisions, tomorrow: impl FnOnce() -
             v.set_immediate(f.immediate);
             v.set_unit(i32::from(f.minutes));
             v.set_specific(f.selection.is_some());
-            rows(v, Vec::new());
+            v.set_locked_rooms(locked_rooms(f).into());
+            clear_rooms(v);
         } else {
             reset(v, tomorrow);
         }
@@ -362,13 +405,31 @@ fn present(v: &Meeting<'_>, t: &Task, rev: &Revisions, tomorrow: impl FnOnce() -
     }
 }
 
+type Account = (String, String);
 type Snapshot = (String, String, Task);
+
 fn read_snapshot(
-    account: impl FnOnce() -> mb::Result<(String, String)>,
+    account: impl FnOnce() -> mb::Result<Account>,
     snapshot: impl FnOnce() -> mb::Result<Task>,
 ) -> mb::Result<Snapshot> {
     let (account, epoch) = account()?;
     Ok((account, epoch, snapshot()?))
+}
+
+fn apply_account(v: &Meeting<'_>, rev: &Revisions, (account, epoch): Account) {
+    if !v.get_account_loaded() || v.get_epoch().as_str() != epoch {
+        rev.invalidate_interactive_requests();
+        v.set_testing(false);
+        v.set_querying(false);
+        clear_rooms(v);
+        v.set_epoch(epoch.into());
+        v.set_saved(account.as_str().into());
+        v.set_account(account.into());
+        v.set_password("".into());
+        v.set_password_edited(false);
+        v.set_feedback("".into());
+    }
+    v.set_account_loaded(true);
 }
 
 fn apply(
@@ -379,17 +440,7 @@ fn apply(
 ) {
     match result {
         Ok((account, epoch, task)) => {
-            if !v.get_loaded() || v.get_epoch().as_str() != epoch {
-                rev.invalidate_interactive_requests();
-                v.set_testing(false);
-                v.set_querying(false);
-                rows(v, Vec::new());
-                v.set_epoch(epoch.into());
-                v.set_saved(account.as_str().into());
-                v.set_account(account.into());
-                v.set_password("".into());
-                v.set_feedback("".into());
-            }
+            apply_account(v, rev, (account, epoch));
             present(v, &task, rev, tomorrow);
             v.set_loaded(true);
         }
@@ -401,15 +452,15 @@ fn apply(
 }
 fn search_result(
     selected: &BTreeSet<String>,
-    result: mb::Result<Vec<mb::Room>>,
-) -> mb::Result<(Vec<MeetingRoom>, &'static str)> {
-    let list = result?;
-    let notice = if list.is_empty() {
-        "没有匹配的会议室"
-    } else {
-        ""
+    result: mb::Result<mb::RoomSearch>,
+) -> mb::Result<(Vec<MeetingRoom>, &'static str, bool)> {
+    let mb::RoomSearch { rooms, truncated } = result?;
+    let notice = match (rooms.is_empty(), truncated) {
+        (true, true) => "已查询的会议室中没有匹配项",
+        (true, false) => "没有匹配的会议室",
+        (false, _) => "",
     };
-    let rooms = list
+    let rooms = rooms
         .into_iter()
         .map(|r| {
             let id = r.key();
@@ -427,7 +478,7 @@ fn search_result(
             }
         })
         .collect();
-    Ok((rooms, notice))
+    Ok((rooms, notice, truncated))
 }
 
 struct SearchInput {
@@ -454,19 +505,25 @@ fn finish_search(
     version: u64,
     screen: PageKey,
     selected: &BTreeSet<String>,
-    result: mb::Result<Vec<mb::Room>>,
+    result: mb::Result<mb::RoomSearch>,
 ) {
     if !rev.accepts_search(version, screen) {
         return;
     }
     v.set_querying(false);
     match search_result(selected, result) {
-        Ok((items, notice)) => {
+        Ok((items, notice, truncated)) => {
+            v.set_search_failed(false);
+            v.set_scope_limited(truncated);
             v.set_error(notice.into());
             rows(v, items);
         }
         Err(error) => {
-            rows(v, Vec::new());
+            // 暂不显示旧列表，但保留它的勾选供同条件重试；成功后只带回仍匹配的 ID。
+            v.set_search_failed(true);
+            v.set_scope_limited(false);
+            v.set_selected(0);
+            v.set_all_chosen(false);
             v.set_error(error.into());
         }
     }
@@ -475,9 +532,9 @@ fn finish_search(
 fn configure_account<'a>(
     entered: Option<(&'a str, &'a str)>,
     configure: impl FnOnce(Option<(&'a str, &'a str)>) -> mb::Result<()>,
-    read_snapshot: impl FnOnce() -> mb::Result<Snapshot>,
-) -> (mb::Result<Snapshot>, Option<&'static str>) {
-    let result = configure(entered).and_then(|()| read_snapshot());
+    account: impl FnOnce() -> mb::Result<Account>,
+) -> (mb::Result<Account>, Option<&'static str>) {
+    let result = configure(entered).and_then(|()| account());
     let notice = result.is_ok().then_some(if entered.is_some() {
         "已保存"
     } else {
@@ -495,10 +552,21 @@ fn prepare_credentials(v: &Meeting<'_>, rev: &Revisions, action: &str) -> Option
     let serial = rev.login.fetch_add(1, Ordering::Relaxed) + 1;
     v.set_feedback("".into());
     v.set_testing(false);
-    if action == "credentials" {
+    if action == "password" {
+        v.set_password_edited(true);
+    }
+    if matches!(action, "credentials" | "password") {
         return None;
     }
     let test = action == "test";
+    if test && v.get_password_edited() && v.get_password().is_empty() {
+        v.set_feedback("请输入密码".into());
+        return None;
+    }
+    if !test {
+        rev.search.fetch_add(1, Ordering::Relaxed);
+        v.set_querying(false);
+    }
     v.set_testing(test);
     v.set_saving(!test);
     rev.invalidate_status();
@@ -521,14 +589,18 @@ fn finish_login(v: &Meeting<'_>, rev: &Revisions, serial: u64, result: mb::Resul
 fn finish_credentials(
     v: &Meeting<'_>,
     rev: &Revisions,
-    result: mb::Result<Snapshot>,
+    result: mb::Result<Account>,
     notice: Option<&str>,
-    tomorrow: impl FnOnce() -> NaiveDate,
 ) {
     v.set_saving(false);
-    apply(v, rev, result, tomorrow);
-    if let Some(notice) = notice {
-        v.set_feedback(notice.into());
+    match result {
+        Ok(account) => {
+            apply_account(v, rev, account);
+            if let Some(notice) = notice {
+                v.set_feedback(notice.into());
+            }
+        }
+        Err(error) => v.set_feedback(error.into()),
     }
 }
 
@@ -566,6 +638,12 @@ fn begin_booking(
     action: BookingAction,
     now: impl FnOnce() -> i64,
 ) -> Option<BookingRequest> {
+    if matches!(action, BookingAction::Start)
+        && v.get_specific()
+        && (v.get_querying() || v.get_search_failed())
+    {
+        return None;
+    }
     let request = match prepare_booking(action, v.get_pending(), v.get_saving(), || form(v, now())) {
         Ok(Some(request)) => request,
         Ok(None) => return None,
@@ -620,27 +698,16 @@ fn execute_booking(
     (outcome, refresh())
 }
 
-#[derive(PartialEq, Eq)]
-enum PollMode {
-    None,
-    Once,
-    Repeat,
-}
-
-fn change_page(v: &Meeting<'_>, rev: &Revisions, screen: PageKey) -> PollMode {
+fn change_page(v: &Meeting<'_>, rev: &Revisions, screen: PageKey) {
     rev.invalidate_interactive_requests();
     rev.invalidate_status();
     v.set_testing(false);
     v.set_querying(false);
     if screen != PageKey::Settings {
         v.set_password("".into());
+        v.set_password_edited(false);
         v.set_feedback("".into());
         v.set_account(v.get_saved());
-    }
-    match screen {
-        PageKey::Settings => PollMode::Once,
-        PageKey::Meeting => PollMode::Repeat,
-        _ => PollMode::None,
     }
 }
 
@@ -664,9 +731,12 @@ fn prepare_search(
     filter_changed: bool,
     report_invalid: bool,
 ) -> Option<u64> {
+    if v.get_saving() || v.get_active() || v.get_pending() {
+        return None;
+    }
     let version = rev.search.fetch_add(1, Ordering::Relaxed) + 1;
     if filter_changed {
-        rows(v, Vec::new());
+        clear_rooms(v);
     }
     v.set_error("".into());
     let valid = update_search_errors(v, report_invalid);
@@ -683,6 +753,7 @@ fn new_draft(v: &Meeting<'_>, rev: &Revisions, tomorrow: impl FnOnce() -> NaiveD
 
 enum Job {
     Poll(u64),
+    ReadAccount(u64),
     Search(u64, SearchInput),
     TestLogin(u64, String, String),
     Configure(Option<(String, String)>),
@@ -691,13 +762,19 @@ enum Job {
 
 enum Completion {
     Poll(u64, mb::Result<Snapshot>),
-    Search(u64, BTreeSet<String>, mb::Result<Vec<mb::Room>>),
+    Account(u64, mb::Result<Account>),
+    Search {
+        version: u64,
+        input: SearchInput,
+        result: Option<mb::Result<mb::RoomSearch>>,
+    },
     TestLogin(u64, mb::Result<()>),
-    Configure(mb::Result<Snapshot>, Option<&'static str>),
+    Configure(mb::Result<Account>, Option<&'static str>),
     Booking(Result<(), mb::StartError>, mb::Result<Snapshot>),
 }
 
 trait BookingBackend {
+    fn account(&self) -> mb::Result<Account>;
     fn read(&self) -> mb::Result<Snapshot>;
     fn query(
         &self,
@@ -705,7 +782,7 @@ trait BookingBackend {
         capacity: u32,
         epoch: &str,
         cancel: &dyn Fn() -> bool,
-    ) -> mb::Result<Vec<mb::Room>>;
+    ) -> mb::Result<mb::RoomSearch>;
     fn test_login(&self, user: &str, password: &str, cancel: &dyn Fn() -> bool) -> mb::Result<()>;
     fn configure(&self, pair: Option<(&str, &str)>) -> mb::Result<()>;
     fn start(&self, form: Form, epoch: &str) -> Result<(), mb::StartError>;
@@ -719,8 +796,18 @@ impl Job {
             .map(Self::Poll)
     }
 
+    fn poll_page(v: &Meeting<'_>, rev: &Revisions, screen: PageKey) -> Option<Self> {
+        match screen {
+            PageKey::Meeting => Self::poll(v, rev),
+            PageKey::Settings => rev
+                .begin_poll(v.get_pending(), v.get_saving())
+                .map(Self::ReadAccount),
+            _ => None,
+        }
+    }
+
     fn search(v: &Meeting<'_>, rev: &Revisions, version: u64) -> Option<Self> {
-        rev.search_is_current(version)
+        (rev.search_is_current(version) && !v.get_saving())
             .then(|| Self::Search(version, SearchInput::new(v)))
     }
 
@@ -755,11 +842,26 @@ impl Job {
     fn run(self, rev: &Revisions, backend: &impl BookingBackend) -> Completion {
         match self {
             Self::Poll(version) => Completion::Poll(version, backend.read()),
+            Self::ReadAccount(version) => Completion::Account(version, backend.account()),
             Self::Search(version, input) => {
                 let result = backend.query(&input.key, input.capacity, &input.epoch, &|| {
                     !rev.search_is_current(version)
                 });
-                Completion::Search(version, input.selected, result)
+                // 最后一页发出后另一窗口也能重存凭据；收到结果后再读一次真实代次。
+                let result = if rev.search_is_current(version) {
+                    match backend.account() {
+                        Ok((_, epoch)) if epoch == input.epoch => Some(result),
+                        Ok(_) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                } else {
+                    None
+                };
+                Completion::Search {
+                    version,
+                    input,
+                    result,
+                }
             }
             Self::TestLogin(serial, user, password) => {
                 let result =
@@ -767,14 +869,14 @@ impl Job {
                 Completion::TestLogin(serial, result)
             }
             Self::Configure(entered) => {
-                let (snapshot, notice) = configure_account(
+                let (account, notice) = configure_account(
                     entered
                         .as_ref()
                         .map(|(user, password)| (user.as_str(), password.as_str())),
                     |pair| backend.configure(pair),
-                    || backend.read(),
+                    || backend.account(),
                 );
-                Completion::Configure(snapshot, notice)
+                Completion::Configure(account, notice)
             }
             Self::Booking(request, target) => {
                 let (outcome, snapshot) = execute_booking(
@@ -802,16 +904,30 @@ impl Completion {
         match self {
             Self::Poll(version, snapshot) => match rev.finish_poll(version, screen) {
                 PollResult::Apply => apply(v, rev, snapshot, tomorrow),
-                PollResult::Retry => return Job::poll(v, rev),
+                PollResult::Retry => return Job::poll_page(v, rev, screen),
                 PollResult::Ignore => {}
             },
-            Self::Search(version, selected, result) => {
-                finish_search(v, rev, version, screen, &selected, result);
+            Self::Account(version, account) => match rev.finish_poll(version, screen) {
+                PollResult::Apply => match account {
+                    Ok(account) => apply_account(v, rev, account),
+                    Err(error) => v.set_feedback(error.into()),
+                },
+                PollResult::Retry => return Job::poll_page(v, rev, screen),
+                PollResult::Ignore => {}
+            },
+            Self::Search {
+                version,
+                input,
+                result,
+            } => {
+                if !v.get_saving() && v.get_epoch().as_str() == input.epoch {
+                    if let Some(result) = result {
+                        finish_search(v, rev, version, screen, &input.selected, result);
+                    }
+                }
             }
             Self::TestLogin(serial, result) => finish_login(v, rev, serial, result),
-            Self::Configure(snapshot, notice) => {
-                finish_credentials(v, rev, snapshot, notice, tomorrow);
-            }
+            Self::Configure(account, notice) => finish_credentials(v, rev, account, notice),
             Self::Booking(outcome, snapshot) => finish_booking(v, rev, snapshot, outcome, tomorrow),
         }
         None
@@ -833,12 +949,10 @@ fn route_action(
     tomorrow: impl FnOnce() -> NaiveDate,
 ) -> Option<Effect> {
     if action == "page" {
-        let mode = change_page(v, rev, screen);
+        change_page(v, rev, screen);
         return Some(Effect::Page {
-            first: (mode != PollMode::None)
-                .then(|| Job::poll(v, rev))
-                .flatten(),
-            repeat: mode == PollMode::Repeat,
+            first: Job::poll_page(v, rev, screen),
+            repeat: screen == PageKey::Meeting,
         });
     }
     if blocked() {
@@ -851,12 +965,12 @@ fn route_action(
         return None;
     }
     let booking = match action {
-        "filter" | "query" => {
+        "filter" | "specific" | "query" => {
             return Some(Effect::Search(prepare_search(
                 v,
                 rev,
-                action == "filter",
-                action == "query",
+                action != "query",
+                action == "query" || (action == "filter" && v.get_specific()),
             )));
         }
         "schedule" => {
@@ -878,8 +992,12 @@ fn route_action(
 struct SystemBackend;
 
 impl BookingBackend for SystemBackend {
+    fn account(&self) -> mb::Result<Account> {
+        mb::account()
+    }
+
     fn read(&self) -> mb::Result<Snapshot> {
-        read_snapshot(mb::account, mb::snapshot)
+        read_snapshot(|| self.account(), mb::snapshot)
     }
 
     fn query(
@@ -888,7 +1006,7 @@ impl BookingBackend for SystemBackend {
         capacity: u32,
         epoch: &str,
         cancel: &dyn Fn() -> bool,
-    ) -> mb::Result<Vec<mb::Room>> {
+    ) -> mb::Result<mb::RoomSearch> {
         mb::query(key, capacity, epoch, cancel)
     }
 
@@ -1045,6 +1163,9 @@ fn choose(items: &mut [MeetingRoom], index: i32, on: bool) {
 }
 
 fn change_selection(v: &Meeting<'_>, index: i32, on: bool) {
+    if v.get_search_failed() || v.get_querying() || v.get_active() {
+        return;
+    }
     let mut items: Vec<_> = v.get_rooms().iter().collect();
     choose(&mut items, index, on);
     rows(v, items);
@@ -1099,19 +1220,40 @@ mod tests {
         }
     }
 
-    struct Offline(std::cell::RefCell<Snapshot>);
+    fn room_list(rooms: Vec<mb::Room>) -> mb::RoomSearch {
+        mb::RoomSearch {
+            rooms,
+            truncated: false,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum QueryEffect {
+        Interrupted,
+        CredentialChanged,
+        Truncated,
+    }
+
+    struct Offline(
+        std::cell::RefCell<Snapshot>,
+        std::cell::Cell<Option<QueryEffect>>,
+    );
 
     impl Offline {
         fn with_account(name: &str) -> Self {
-            Self(std::cell::RefCell::new((
-                name.into(),
-                "epoch".into(),
-                Task::default(),
-            )))
+            Self(
+                std::cell::RefCell::new((name.into(), "epoch".into(), Task::default())),
+                std::cell::Cell::new(None),
+            )
         }
     }
 
     impl BookingBackend for Offline {
+        fn account(&self) -> mb::Result<Account> {
+            let state = self.0.borrow();
+            Ok((state.0.clone(), state.1.clone()))
+        }
+
         fn read(&self) -> mb::Result<Snapshot> {
             Ok(self.0.borrow().clone())
         }
@@ -1122,15 +1264,26 @@ mod tests {
             capacity: u32,
             epoch: &str,
             cancel: &dyn Fn() -> bool,
-        ) -> mb::Result<Vec<mb::Room>> {
+        ) -> mb::Result<mb::RoomSearch> {
             if cancel() || epoch != self.0.borrow().1 {
                 return Err("查询已失效".into());
             }
-            Ok(if key == "主楼" && capacity <= 12 {
-                vec![room("A"), room("B")]
+            let mut result = if key == "主楼" && capacity <= 12 {
+                room_list(vec![room("A"), room("B")])
             } else {
-                Vec::new()
-            })
+                mb::RoomSearch::default()
+            };
+            match self.1.take() {
+                Some(QueryEffect::Interrupted) => return Err("网络不可用".into()),
+                Some(QueryEffect::CredentialChanged) => {
+                    let mut state = self.0.borrow_mut();
+                    state.0 = "乙".into();
+                    state.1.push('+');
+                }
+                Some(QueryEffect::Truncated) => result.truncated = true,
+                None => {}
+            }
+            Ok(result)
         }
 
         fn test_login(
@@ -1141,7 +1294,9 @@ mod tests {
         ) -> mb::Result<()> {
             if cancel() {
                 Err("登录已取消".into())
-            } else if user == "甲" && password == "示例密钥" {
+            } else if user == "甲"
+                && (password == "示例密钥" || (password.is_empty() && self.0.borrow().0 == user))
+            {
                 Ok(())
             } else {
                 Err("凭据不正确".into())
@@ -1301,6 +1456,99 @@ mod tests {
     }
 
     #[test]
+    fn same_filter_refresh_can_recover_selection_but_cannot_start_while_failed() {
+        let ui = model();
+        let v = ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        let backend = Offline::with_account("甲");
+        apply(&v, &rev, backend.read(), tomorrow);
+        v.set_specific(true);
+        v.set_location("主楼".into());
+        v.set_people("8".into());
+        let refresh = || {
+            let version = search_version(&v, &rev, "query");
+            let _ = Job::search(&v, &rev, version)
+                .unwrap()
+                .run(&rev, &backend)
+                .apply(&v, &rev, PageKey::Meeting, tomorrow);
+        };
+
+        refresh();
+        change_selection(&v, 0, true);
+        backend.1.set(Some(QueryEffect::Interrupted));
+        refresh();
+        assert!(v.get_error().contains("网络不可用"));
+        assert!(!v.get_querying());
+        assert!(begin_booking(&v, &rev, BookingAction::Start, || 0).is_none());
+
+        backend.1.set(Some(QueryEffect::Truncated));
+        refresh();
+        assert!(v.get_scope_limited());
+        assert_eq!(choices(v.get_rooms().iter()), BTreeSet::from(["A".into()]));
+    }
+
+    #[test]
+    fn room_result_from_before_a_credential_change_is_never_displayed() {
+        let ui = model();
+        let v = ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        let backend = Offline::with_account("甲");
+        apply(&v, &rev, backend.read(), tomorrow);
+        v.set_specific(true);
+        v.set_location("主楼".into());
+        v.set_people("8".into());
+
+        backend.1.set(Some(QueryEffect::CredentialChanged));
+        let version = search_version(&v, &rev, "query");
+        let completion = Job::search(&v, &rev, version).unwrap().run(&rev, &backend);
+        let _ = completion.apply(&v, &rev, PageKey::Meeting, tomorrow);
+        assert_eq!(v.get_rooms().row_count(), 0);
+        assert_eq!(v.get_selected(), 0);
+
+        apply(&v, &rev, backend.read(), tomorrow);
+        assert_eq!(v.get_saved().as_str(), "乙");
+        v.set_saving(true);
+        assert!(prepare_search(&v, &rev, false, true).is_none() && !v.get_querying());
+        v.set_saving(false);
+        let version = search_version(&v, &rev, "query");
+        let completion = Job::search(&v, &rev, version).unwrap().run(&rev, &backend);
+        let _ = completion.apply(&v, &rev, PageKey::Meeting, tomorrow);
+        assert_eq!(v.get_rooms().row_count(), 2);
+    }
+
+    #[test]
+    fn reopening_an_active_appointment_shows_the_locked_room_labels_without_search() {
+        let ui = model();
+        let view = ui.global::<Meeting<'_>>();
+        let rev = Revisions::default();
+        let backend = Offline::with_account("甲");
+        apply(&view, &rev, backend.read(), tomorrow);
+        view.set_specific(true);
+        view.set_location("主楼".into());
+        view.set_people("8".into());
+        rows(
+            &view,
+            vec![MeetingRoom {
+                key: "A".into(),
+                name: "东楼很长的会议室甲".into(),
+                chosen: true,
+                ..Default::default()
+            }],
+        );
+        let form = form(&view, 0).unwrap();
+        assert_eq!(form.selection, Some(BTreeSet::from(["A".into()])));
+        backend.start(form, "epoch").unwrap();
+
+        let reopened = model();
+        let view = reopened.global::<Meeting<'_>>();
+        apply(&view, &Revisions::default(), backend.read(), tomorrow);
+        assert!(view.get_active() && view.get_specific());
+        assert_eq!(view.get_locked_rooms().as_str(), "东楼很长的会议室甲");
+        assert!(!view.get_querying());
+        assert_eq!(view.get_rooms().row_count(), 0);
+    }
+
+    #[test]
     fn editing_credentials_discards_old_login_and_saving_updates_the_visible_account() {
         let ui = model();
         let view = ui.global::<Meeting<'_>>();
@@ -1338,6 +1586,21 @@ mod tests {
         assert_eq!(view.get_saved().as_str(), "甲");
         assert_eq!(view.get_feedback().as_str(), "已保存");
         assert!(view.get_password().is_empty() && !view.get_saving());
+
+        let _ = submitted(&ui, &observer, "test").run(rev, &backend).apply(
+            &view,
+            rev,
+            PageKey::Settings,
+            tomorrow,
+        );
+        assert_eq!(view.get_feedback().as_str(), "验证成功");
+        view.set_password("草稿密码".into());
+        observer.action(&ui, "password", || false, |_| panic!("编辑不发起登录"));
+        view.set_password("".into());
+        observer.action(&ui, "password", || false, |_| panic!("清空不发起登录"));
+        observer.action(&ui, "test", || false, |_| panic!("主动清空不能复用旧密码"));
+        assert_eq!(view.get_feedback().as_str(), "请输入密码");
+        assert!(!view.get_testing());
 
         view.set_password("草稿密码".into());
         let _ = submitted(&ui, &observer, "clear").run(rev, &backend).apply(
@@ -1530,7 +1793,7 @@ mod tests {
             first,
             PageKey::Meeting,
             &BTreeSet::new(),
-            Ok(vec![room("A"), room("B")]),
+            Ok(room_list(vec![room("A"), room("B")])),
         );
         view.invoke_choose(1, true);
         assert_eq!(view.get_selected(), 1);
@@ -1553,7 +1816,7 @@ mod tests {
             first,
             PageKey::Meeting,
             &BTreeSet::new(),
-            Ok(vec![room("A")]),
+            Ok(room_list(vec![room("A")])),
         );
         assert!(view.get_querying());
         finish_search(
@@ -1592,12 +1855,15 @@ mod tests {
 
         observer.action(
             &ui,
-            "filter",
+            "specific",
             || false,
             |_| panic!("无效条件不应提交筛选查询"),
         );
         assert!(!view.get_querying());
-        assert!(view.get_error().is_empty(), "只勾选指定会议室不应立即报错");
+        assert!(
+            view.get_form_errors().location.is_empty(),
+            "只勾选指定会议室不应立即报错"
+        );
         observer.action(
             &ui,
             "query",
@@ -1619,6 +1885,7 @@ mod tests {
         );
         assert!(!view.get_querying());
         assert!(view.get_error().is_empty());
+        assert_eq!(view.get_form_errors().people.as_str(), "最少人数须为正整数");
         observer.action(
             &ui,
             "query",
@@ -1640,7 +1907,7 @@ mod tests {
             version,
             PageKey::Meeting,
             &BTreeSet::new(),
-            Ok(vec![room("A")]),
+            Ok(room_list(vec![room("A")])),
         );
         assert_eq!(view.get_rooms().row_count(), 1);
         change_selection(&view, 0, true);
@@ -1968,9 +2235,9 @@ mod tests {
     #[test]
     fn refresh_preserves_room_selection_by_id_not_by_order_or_name() {
         let previous = BTreeSet::from(["11".into(), "missing".into()]);
-        let (mut rooms, error) = search_result(
+        let (mut rooms, error, truncated) = search_result(
             &previous,
-            Ok(vec![
+            Ok(room_list(vec![
                 mb::Room {
                     id: serde_json::json!("room-2"),
                     name: "同名会议室".into(),
@@ -1985,10 +2252,10 @@ mod tests {
                     advance: Some(3),
                     limit: Some(90),
                 },
-            ]),
+            ])),
         )
         .unwrap();
-        assert!(error.is_empty());
+        assert!(error.is_empty() && !truncated);
         assert_eq!(selection_summary(&rooms), (false, 1));
         assert!(!rooms[0].chosen);
         assert_eq!(rooms[0].duration.as_str(), "—");
@@ -2010,7 +2277,9 @@ mod tests {
             BTreeSet::from(["11".into(), "room-2".into()])
         );
 
-        let (rooms, message) = search_result(&previous, Ok(Vec::new())).unwrap();
+        let (rooms, message, truncated) =
+            search_result(&previous, Ok(mb::RoomSearch::default())).unwrap();
+        assert!(!truncated);
         assert_eq!(selection_summary(&rooms), (false, 0));
         assert_eq!(message, "没有匹配的会议室");
         assert_eq!(
@@ -2178,7 +2447,7 @@ mod tests {
                 assert_eq!(pair, Some(entered));
                 Ok(())
             },
-            || Ok((entered.0.into(), "新版本".into(), Task::default())),
+            || Ok((entered.0.into(), "新版本".into())),
         );
         assert_eq!(notice, Some("已保存"));
         assert_eq!(result.unwrap().1, "新版本");
@@ -2189,7 +2458,7 @@ mod tests {
                 assert!(pair.is_none(), "清除不可重复保存输入凭据");
                 Ok(())
             },
-            || Ok((String::new(), "已移除".into(), Task::default())),
+            || Ok((String::new(), "已移除".into())),
         );
         assert_eq!(notice, Some("已清除"));
         assert!(result.unwrap().0.is_empty());

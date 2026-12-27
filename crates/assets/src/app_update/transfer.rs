@@ -1,10 +1,10 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use jchtools_foundation::{system_proxy, APP_VERSION};
+use jchtools_foundation::{download_http::DownloadCancellation, system_proxy, APP_VERSION};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -36,7 +36,7 @@ pub(super) fn cache_fixture(dir: &Path, version: &str, package: &[u8]) -> PathBu
 const REPOSITORY: &str = env!("JCHTOOLS_CNB_ROOT");
 const INDEX: &str = "stable-index/1.0.0-SNAPSHOT/stable-index-1.0.0-20260101.000000-1.json";
 const MAX_INDEX_BYTES: u64 = 8 * 1024;
-const READY_INDEX: &str = "stable-index.json";
+pub(super) const READY_INDEX: &str = "stable-index.json";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,7 +123,7 @@ pub(super) fn check(
         cancel,
         progress,
         system_proxy::read,
-        || std::env::var("JCHTOOLS_UPDATE_SOURCE").ok(),
+        || std::env::var_os("JCHTOOLS_UPDATE_SOURCE"),
         &mut network::send_http,
     )
 }
@@ -133,39 +133,91 @@ fn check_repository(
     cancel: &AtomicBool,
     progress: impl Fn(u64, u64),
     mut proxy: impl FnMut() -> system_proxy::SystemProxy,
-    source: impl Fn() -> Option<String>,
+    source: impl Fn() -> Option<std::ffi::OsString>,
     send: &mut network::Sender<'_>,
 ) -> Result<Option<String>, String> {
-    let used_proxy = std::cell::Cell::new(false);
-    let mut run = |proxy: &mut dyn FnMut() -> system_proxy::SystemProxy| {
-        check_with(dir, cancel, &progress, APP_VERSION, |coordinate, budget| {
-            let index = coordinate == INDEX;
-            let cnb = index || source().as_deref() == Some("CNB");
-            let route = cnb.then(&mut *proxy);
-            used_proxy.set(route.as_ref().is_some_and(|current| {
-                current.endpoint_for_url(&format!("{REPOSITORY}/{coordinate}")).is_some()
-            }));
-            network::receive(coordinate, route.as_ref(), budget, cancel, send)
-                .map(ureq::Body::into_reader)
+    let ensure = || ensure_checking(dir, cancel);
+    ensure()?;
+    let cancellation = DownloadCancellation::default();
+    with_check_cancellation(&ensure, || cancellation.cancel(), || {
+        let index_proxy = proxy();
+        let index = network::receive(
+            network::Request {
+                coordinate: INDEX,
+                cnb_proxy: Some(&index_proxy),
+                body_budget: Duration::from_secs(30),
+                center_size: None,
+            },
+            &cancellation,
+            &ensure,
+            send,
+            |body| read_index(body, APP_VERSION),
+        )?;
+        use_index(dir, index, &ensure, |manifest, file| {
+            let cnb = source().as_deref() == Some(std::ffi::OsStr::new("CNB"));
+            let package_proxy = cnb.then(&mut proxy);
+            let mut retry = false;
+            network::receive(
+                network::Request {
+                    coordinate: &manifest.artifact,
+                    cnb_proxy: package_proxy.as_ref(),
+                    body_budget: body_budget(manifest.size),
+                    center_size: (!cnb).then_some(manifest.size),
+                },
+                &cancellation,
+                &ensure,
+                send,
+                |body| {
+                    if std::mem::replace(&mut retry, true) {
+                        file.set_len(0).map_err(cache_write_error)?;
+                        file.seek(SeekFrom::Start(0)).map_err(cache_write_error)?;
+                    }
+                    copy_verified(body, &mut *file, manifest, |written| {
+                        progress(written, manifest.size);
+                        ensure()
+                    })
+                },
+            )
         })
-    };
-    let result = run(&mut proxy);
-    // 代理已建立隧道后响应体传输中断时，允许直连重试同一轮检查一次。
-    if let Err(error) = &result {
-        if used_proxy.get() && (error.contains("读取正式版清单失败") || error.contains("读取安装包失败")) {
-            tracing::warn!(event = "update_proxy_body_retry", decision = "direct", %error,
-                "代理传输正式版数据中断，直连重试一次");
-            let mut direct = || system_proxy::SystemProxy::default();
-            return match run(&mut direct) {
-                Ok(value) => Ok(value),
-                Err(retry) => Err(format!("{error}；直连重试失败：{retry}")),
-            };
-        }
-    }
-    result
+    })
+}
+
+fn with_check_cancellation<T>(
+    ensure: &(impl Fn() -> Result<(), String> + Sync),
+    interrupt: impl FnOnce() + Send,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let span = tracing::Span::current();
+        std::thread::Builder::new().name("jchtools-update-interrupt".into()).spawn_scoped(scope, move || {
+            let _entered = span.enter();
+            while finished.recv_timeout(Duration::from_millis(100))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                if let Err(reason) = ensure() {
+                    tracing::info!(event = "update_request_interrupted", %reason);
+                    interrupt();
+                    break;
+                }
+            }
+        }).map_err(|error| format!("无法启动更新取消监视：{error}"))?;
+        let result = run();
+        drop(done);
+        result
+    })
+}
+
+fn read_index(body: impl Read, installed: &str) -> Result<(Manifest, Vec<u8>, bool), String> {
+    let (manifest, bytes) = Manifest::read(body)?;
+    let newer = manifest.is_newer(installed)?;
+    tracing::info!(event = "update_index_compared", installed, available = manifest.version.as_str(),
+        newer, coordinate = manifest.artifact.as_str());
+    Ok((manifest, bytes, newer))
 }
 
 
+#[cfg(test)]
 fn check_with<R: Read>(
     dir: &Path,
     cancel: &AtomicBool,
@@ -173,16 +225,27 @@ fn check_with<R: Read>(
     installed: &str,
     mut fetch: impl FnMut(&str, Duration) -> Result<R, String>,
 ) -> Result<Option<String>, String> {
-    let ensure = |cancel: &AtomicBool| -> Result<(), String> {
-        if install_waiting(dir) {
-            return Err(super::INSTALL_YIELD.into());
-        }
-        ensure_running(cancel)
-    };
-    ensure(cancel)?;
-    let (manifest, bytes) = Manifest::read(fetch(INDEX, Duration::from_secs(30))?)?;
-    ensure(cancel)?;
-    if !manifest.is_newer(installed)? {
+    let ensure = || ensure_checking(dir, cancel);
+    ensure()?;
+    let index = read_index(fetch(INDEX, Duration::from_secs(30))?, installed)?;
+    use_index(dir, index, &ensure, |manifest, file| {
+        let body = fetch(&manifest.artifact, body_budget(manifest.size))?;
+        copy_verified(body, file, manifest, |written| {
+            progress(written, manifest.size);
+            ensure()
+        })
+    })
+}
+
+fn use_index(
+    dir: &Path,
+    index: (Manifest, Vec<u8>, bool),
+    ensure: &dyn Fn() -> Result<(), String>,
+    download: impl FnOnce(&Manifest, &mut File) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let (manifest, bytes, newer) = index;
+    ensure()?;
+    if !newer {
         return Ok(None);
     }
     let index_path = dir.join(READY_INDEX);
@@ -191,25 +254,21 @@ fn check_with<R: Read>(
         .is_some_and(|(_, previous)| previous == bytes);
     let package = manifest.package(dir);
     let matched = match open_cache(&package)? {
-        Some(mut file) => verify_package(&mut file, &manifest, |_| ensure(cancel)).is_ok(),
+        Some(mut file) => verify_package(&mut file, &manifest, |_| ensure()).is_ok(),
         None => false,
     };
-    ensure(cancel)?;
+    ensure()?;
     if !matched {
-        publish(dir.join("installer.part"), &package, |file| {
-            let body = fetch(&manifest.artifact, body_budget(manifest.size))?;
-            copy_verified(body, file, &manifest, |written| {
-                progress(written, manifest.size);
-                ensure(cancel)
-            })
-        })?;
+        publish(dir.join("installer.part"), &package, |file| download(&manifest, file))?;
     }
-    ensure(cancel)?;
+    ensure()?;
     if !index_matched {
         publish(dir.join("stable-index.part"), &index_path, |file| {
             file.write_all(&bytes).map_err(cache_write_error)
         })?;
     }
+    tracing::info!(event = "update_verified_package_ready", version = manifest.version.as_str(),
+        expected_bytes = manifest.size, package_reused = matched);
     Ok(Some(manifest.version))
 }
 
@@ -371,12 +430,17 @@ fn copy_verified(
     Ok(())
 }
 
-fn install_waiting(dir: &Path) -> bool {
-    fs::metadata(dir.join(super::INSTALL_WAIT))
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_mins(5))
+fn ensure_checking(dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    if [super::INSTALL_WAIT, super::NOTIFICATION_WAIT].into_iter().any(|marker| {
+        fs::metadata(dir.join(marker))
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_mins(5))
+    }) {
+        return Err(super::INSTALL_YIELD.into());
+    }
+    ensure_running(cancel)
 }
 
 /// 总时长至少 30 分钟，并按不低于 32 KiB/s 的平均速率放宽，避免慢链路误判失败。
@@ -491,7 +555,7 @@ fn publish(
     Ok(())
 }
 
-fn open_cache(path: &Path) -> Result<Option<File>, CacheError> {
+pub(super) fn open_cache(path: &Path) -> Result<Option<File>, CacheError> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(windows)]

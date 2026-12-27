@@ -84,6 +84,9 @@ impl<In: Transport> Connector<In> for ConnectProxyConnector {
         };
 
         let transport = (details.run_connector)(&proxy_details)?;
+        if details.config.forward_proxy_authority(target).is_some() {
+            return Ok(Some(Either::B(transport)));
+        }
 
         // unwrap is ok because connect_proxy_uri() above checks it.
         let proxy = details.config.proxy().unwrap();

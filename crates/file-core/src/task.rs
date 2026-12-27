@@ -25,15 +25,14 @@ pub struct Job {
 }
 /// H-06：选定根目录直接含 .git（目录或文件）时整次处理不执行的统一提示。
 /// 只允许为识别边界做必要的目录项检查，识别后不读取、不改动任何内容。
-const ROOT_GIT_MESSAGE: &str = "所选根目录直接含 .git（Git 仓库或工作树）；按 H-06 整次处理不执行。请改选不含 .git 的子目录后重试。";
-/// X-07：所选根本身名为「解压失败」时不开始解压的统一提示（确认框清点与解压一致拒绝）。
-const ROOT_QUARANTINE_MESSAGE: &str = "所选目录本身名为「解压失败」（隔离容器）；按 X-07 不开始解压。请先将待重试的包移出隔离容器后重试。";
-/// X-07：所选根本身名为「解压失败」（不区分大小写）时拒绝开始解压。
-/// 容器名本身没有大小写变体，ASCII 折叠与 archive.rs 的组件名判定同口径。
-pub(crate) fn root_is_quarantine(root: &Path) -> bool {
-    root.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case(QUARANTINE_DIR_NAME))
+const ROOT_GIT_MESSAGE: &str = "所选根目录直接含 .git（Git 仓库或工作树）；按 H-06 整次处理不执行。请选择项目外的目录后重试。";
+/// X-07 / C-09：包括所选根本身；调用方已核实这条路径由实际普通目录组成。
+pub(crate) fn quarantine_ancestor(root: &Path) -> Option<&Path> {
+    root.ancestors().find(|dir| {
+        dir.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case(std::ffi::OsStr::new(QUARANTINE_DIR_NAME))
+        })
+    })
 }
 /// 只观察任务边界；错误正文可能来自文件或子进程，因此仅输出类型与系统码。
 pub fn observe<T>(
@@ -215,8 +214,8 @@ pub fn resolve_protection() -> Result<Option<PathBuf>> {
 }
 /// 三条任务入口（prepare / extract_run / count_archives）共用的安全闸门，顺序固定：
 /// 配置校验 → S-04 原始路径链接边界 → 规范化（含 X-08 真实工作区祖先拒绝） →
-/// （仅解压链路）X-07 隔离区名拒绝 → H-06 根及祖先含 .git 拒绝。失败时不创建任务库；
-/// `check_quarantine` 只在解压链路为 true（目录整理不解压，C-01）。
+/// H-06 根及祖先含 .git 拒绝 →（仅解压链路）X-07 隔离树拒绝。失败时不创建任务库；
+/// 目录整理仍允许在隔离树内仅复查实际空目录（C-09）。
 /// 返回规范化后的根目录与 S-05 受保护目录（供扫描剪枝继续使用）。
 pub fn preflight_root(
     root: &Path,
@@ -233,14 +232,18 @@ pub fn preflight_root(
     // 拒绝时不创建任务库、不扫描、不解压。
     fsutil::ensure_plain_entry(root)?;
     let (root, protected) = fsutil::normalize_root_with(root, protected)?;
-    // X-07：所选根本身名为「解压失败」时不开始解压，提示先移出待重试的包。
-    if check_quarantine {
-        anyhow::ensure!(!root_is_quarantine(&root), ROOT_QUARANTINE_MESSAGE);
-    }
-    // H-06：选定根目录直接含 .git 时整次处理不执行，明确提示且不创建任务库。
+    // H-06：所选根或祖先直接含 .git 时不拆散项目子树。
     anyhow::ensure!(!fsutil::is_git_root(&root)?, ROOT_GIT_MESSAGE);
-    // H-06：祖先直接含 .git 同样拒绝整次处理（不拆散项目子树）。
     fsutil::root_inside_git_project(&root)?;
+    if let Some(container) = check_quarantine
+        .then(|| quarantine_ancestor(&root))
+        .flatten()
+    {
+        anyhow::bail!(
+            "所选目录位于隔离容器「{}」内；按 X-07 不开始解压。请先将待重试的包移出隔离容器后重试。",
+            crate::platform::display_path_text(&container.to_string_lossy())
+        );
+    }
     Ok((root, protected))
 }
 /// 只读取同一状态根下已提交的任务库位置；未迁移时仍能查看旧计划。
@@ -349,7 +352,7 @@ pub fn enqueue_archive(job: &Job, archive: &Path, depth: u32) -> Result<()> {
     let snapshot = fsutil::snapshot(archive)?;
     let relative = fsutil::relative_string(&job.root, archive)?;
     let fingerprint = format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{:?}:{}",
         relative, snapshot.size, snapshot.modified_ns, snapshot.identity
     );
     // 同一路径的包可能已被扫描按旧内容入队、随后被其他包的成员覆盖：清掉未处理的旧行再入队。

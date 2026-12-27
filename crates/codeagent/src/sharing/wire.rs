@@ -4,8 +4,11 @@
 mod tests;
 pub(super) mod websocket;
 
-use super::{transport, Advert, Catalog, Endpoint, Event, Fault, Job, Report, Runtime, Totals};
+use super::{
+    settings::Cache, transport, Advert, Catalog, Endpoint, Event, Fault, Job, Report, Runtime, Totals,
+};
 use crate::service_exit::{Intake, Task, Work};
+use jchtools_foundation::background_runtime::Status;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -20,6 +23,61 @@ use websocket::ConnStream;
 use websocket::{Packet, WebSocket, HANDSHAKE};
 
 pub(super) const IP_OCCUPIED: &str = "当前 IP 已有共享节点在线，24～30 秒后自动重连";
+
+#[derive(Clone, Default)]
+pub(super) enum NodeStatus {
+    #[default]
+    Disabled,
+    Connecting,
+    Connected {
+        cooldown: u64,
+        catalog_online: bool,
+    },
+    Local {
+        cooldown: u64,
+    },
+    Occupied,
+    Retrying(String),
+    Failed(&'static str),
+}
+
+impl NodeStatus {
+    pub(super) fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Connected { cooldown, .. } | Self::Local { cooldown } if *cooldown > 0 => {
+                format!("冷却剩余 {cooldown} 秒").into()
+            }
+            Self::Disabled => "未共享".into(),
+            Self::Connecting => "正在连接中心…".into(),
+            Self::Connected { .. } => "已连接中心".into(),
+            Self::Local { .. } => "已接入本机中心".into(),
+            Self::Occupied => IP_OCCUPIED.into(),
+            Self::Retrying(reason) => reason.as_str().into(),
+            Self::Failed(reason) => (*reason).into(),
+        }
+    }
+
+    pub(super) fn runtime<'a>(&self, text: &'a str) -> (Status, Option<&'a str>) {
+        match self {
+            Self::Disabled => (Status::Disabled, Some("未开启共享节点")),
+            Self::Connecting | Self::Occupied | Self::Retrying(_) => (Status::Starting, Some(text)),
+            Self::Connected { cooldown, .. } | Self::Local { cooldown } => {
+                (Status::Ready, (*cooldown > 0).then_some(text))
+            }
+            Self::Failed(_) => (Status::Failed, Some(text)),
+        }
+    }
+
+    pub(super) fn catalog_online(&self) -> bool {
+        matches!(
+            self,
+            Self::Connected {
+                catalog_online: true,
+                ..
+            }
+        )
+    }
+}
 
 #[derive(Debug, PartialEq)]
 struct IpOccupied;
@@ -62,6 +120,8 @@ enum ToCenter<'a> {
         gateway: Option<transport::ConnectFault>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_limit: Option<super::InputLimit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_day: Option<i32>,
     },
     Rejected {
         attempt: Uuid,
@@ -78,6 +138,12 @@ impl ToCenter<'_> {
     fn reply(attempt: Uuid, mut event: Event) -> Self {
         let mut gateway = None;
         let mut input_limit = None;
+        let start_day = if let Event::StartedOn(day) = event {
+            event = Event::Started;
+            Some(day)
+        } else {
+            None
+        };
         if let Event::Finished(_, Some(fault)) = &mut event {
             match *fault {
                 Fault::Gateway(detail) => {
@@ -96,6 +162,7 @@ impl ToCenter<'_> {
             event,
             gateway,
             input_limit,
+            start_day,
         }
     }
 }
@@ -303,10 +370,10 @@ impl RemoteEndpoint {
             return Ok(());
         };
         match &reply {
-            Ok(Event::Started) if !run.started => {
+            Ok(Event::Started | Event::StartedOn(_)) if !run.started => {
                 run.started = true;
             }
-            Ok(Event::Started) => return Ok(()),
+            Ok(Event::Started | Event::StartedOn(_)) => return Ok(()),
             Ok(Event::Chunk(_) | Event::Usage(_) | Event::Refreshing) if !run.started => {
                 return Err(Fault::Broken)
             }
@@ -355,7 +422,13 @@ impl Endpoint for RemoteEndpoint {
         let account_after_cancel = |emit: &mut dyn FnMut(Event) -> bool| {
             self.cancel(attempt);
             for message in rx.try_iter() {
-                if let Ok(event @ (Event::Started | Event::Usage(_))) = message {
+                if let Ok(event @ (
+                    Event::Started
+                    | Event::StartedOn(_)
+                    | Event::Usage(_)
+                    | Event::Finished(_, Some(Fault::TooLarge(_) | Fault::Rate(_) | Fault::Quota(_)))
+                    | Event::Finished(super::Sample { retry_after: Some(_), .. }, _)
+                )) = message {
                     let _ = emit(event);
                 }
             }
@@ -514,7 +587,11 @@ fn center_session<S: ConnStream>(
                     mut event,
                     gateway,
                     input_limit,
+                    start_day,
                 } => {
+                    if let (Event::Started, Some(day)) = (&event, start_day) {
+                        event = Event::StartedOn(day);
+                    }
                     if let (Event::Finished(_, Some(fault @ Fault::Invalid)), Some(limit)) =
                         (&mut event, input_limit)
                     {
@@ -691,8 +768,8 @@ fn launch(
                 job,
                 &mut |event| {
                     match event {
-                        Event::Started | Event::Refreshing => {
-                            started |= matches!(event, Event::Started);
+                        Event::Started | Event::StartedOn(_) | Event::Refreshing => {
+                            started |= matches!(event, Event::Started | Event::StartedOn(_));
                             if !send(Ok(event)) {
                                 return false;
                             }
@@ -829,9 +906,9 @@ fn node_session<S: ConnStream>(
     (ws, link): (WebSocket<S>, &Link),
     endpoint: &dyn Fn(Uuid) -> Arc<dyn Endpoint>,
     node_report: &dyn Fn(Uuid) -> Report,
-    receive_catalog: &dyn Fn(Arc<Catalog>) -> Result<(), String>,
+    receive_catalog: &dyn Fn(Arc<Catalog>) -> Result<Cache, String>,
     active: &dyn Fn() -> bool,
-    report: &dyn Fn(u64),
+    report: &dyn Fn(u64, bool),
     (receipts, intake): (&Arc<Receipts>, &Intake),
 ) -> Result<IpOccupied, Fault> {
     // 代次只在各端本地使用：中心区分注册，节点区分执行许可和补报。
@@ -856,9 +933,7 @@ fn node_session<S: ConnStream>(
         _ => return Err(Fault::Broken),
     }
     link.stage.set("session");
-    if !catalogs {
-        report(0);
-    }
+    report(0, false);
     let endpoint = endpoint(generation);
     let mut calls = LocalCalls::default();
     let mut last_renewal = Instant::now();
@@ -867,6 +942,7 @@ fn node_session<S: ConnStream>(
     let mut next_receipt = last_renewal;
     let mut last_report = None;
     let mut have_catalog = false;
+    let mut cooldown = 0;
     let mut pending = None;
     while active() && last_renewal.elapsed() < LEASE {
         let now = Instant::now();
@@ -885,21 +961,32 @@ fn node_session<S: ConnStream>(
                         }
                         let catalog = Arc::new(catalog.into_owned());
                         let models = catalog.models.len();
-                        if receive_catalog(catalog).is_err() {
-                            tracing::warn!(event = "sharing_model_catalog_rejected", %generation, models, "未能接收中心模型目录");
-                            return Err(Fault::Broken);
+                        let serial = catalog.serial;
+                        match receive_catalog(catalog) {
+                            Ok(Cache::Current) => {
+                                tracing::info!(event = "sharing_model_catalog_received", %generation, models, serial, "收到中心模型目录");
+                                have_catalog = true;
+                                next_check = now;
+                                report(cooldown, true);
+                            }
+                            Ok(Cache::Stale) => {
+                                tracing::info!(event = "sharing_model_catalog_ignored", %generation, models, serial, "忽略较早的中心模型目录，保留连接");
+                            }
+                            Err(reason) => {
+                                tracing::warn!(event = "sharing_model_catalog_rejected", %generation, models, serial, %reason, "未能接收中心模型目录");
+                                return Err(Fault::Broken);
+                            }
                         }
-                        tracing::info!(event = "sharing_model_catalog_received", %generation, models, "收到中心模型目录");
-                        have_catalog = true;
-                        next_check = now;
                     }
                     ToNode::Heartbeat => {
                         last_renewal = now;
-                        report(0);
+                        cooldown = 0;
+                        report(cooldown, have_catalog);
                     }
                     ToNode::Cooling(seconds) => {
                         last_renewal = now;
-                        report(seconds);
+                        cooldown = seconds;
+                        report(cooldown, have_catalog);
                     }
                     ToNode::Dispatch(job) if !have_catalog => {
                         pending = Some(ToCenter::Rejected {
@@ -995,7 +1082,7 @@ fn jittered_delay(base: u64) -> Duration {
 pub(super) fn join(
     rt: Arc<Runtime>,
     stop: Arc<AtomicBool>,
-    status: Arc<Mutex<String>>,
+    status: Arc<Mutex<NodeStatus>>,
     (host, port): (&str, u16),
 ) {
     join_with(
@@ -1012,7 +1099,7 @@ pub(super) fn join(
 fn join_with<S: ConnStream>(
     rt: &Runtime,
     stop: &AtomicBool,
-    status: &Mutex<String>,
+    status: &Mutex<NodeStatus>,
     (host, port): (&str, u16),
     connect: impl Fn(&str, u16, Duration, &dyn Fn() -> bool) -> Result<S, Fault>,
     login: impl Fn() -> String,
@@ -1034,11 +1121,14 @@ fn join_with<S: ConnStream>(
         let generation = link.generation;
         let started = Instant::now();
         let connected = Cell::new(false);
-        *lock(status) = "正在连接中心…".into();
+        *lock(status) = NodeStatus::Connecting;
         tracing::info!(event = "sharing_node_connection_started", host, port, protocol = "ws", path = "/internal/nodes", attempt, %generation, handshake_timeout_secs = HANDSHAKE.as_secs(), "连接共享中心");
         let result = connect(host, port, HANDSHAKE, &|| !active()).and_then(|socket| {
+            if !active() {
+                return Err(Fault::Cancelled);
+            }
             link.stage.set("websocket_upgrade");
-            let ws = websocket::client(socket, &authority, &login(), true)?;
+            let ws = websocket::client(socket, &authority, &login(), true, &|| !active())?;
             link.stage.set("registration");
             node_session(
                 (ws, &link),
@@ -1046,12 +1136,11 @@ fn join_with<S: ConnStream>(
                 &|generation| rt.node.report(generation),
                 &|catalog| rt.receive_catalog(catalog),
                 &active,
-                &|cooldown| {
+                &|cooldown, catalog_online| {
                     connected.set(true);
-                    *lock(status) = if cooldown == 0 {
-                        "已连接中心".into()
-                    } else {
-                        format!("冷却剩余 {cooldown} 秒")
+                    *lock(status) = NodeStatus::Connected {
+                        cooldown,
+                        catalog_online,
                     };
                 },
                 (&rt.receipts, &rt.node.intake),
@@ -1064,7 +1153,7 @@ fn join_with<S: ConnStream>(
         }
         let (delay, reason) = match result {
             Ok(IpOccupied) => {
-                *lock(status) = IP_OCCUPIED.into();
+                *lock(status) = NodeStatus::Occupied;
                 level = 0;
                 (occupied_delay(), "ip_occupied")
             }
@@ -1079,7 +1168,7 @@ fn join_with<S: ConnStream>(
                     Fault::Broken => "中心节点协议无效或不兼容",
                     fault => fault.message(),
                 };
-                *lock(status) = format!("连接中心断开：{reason}；正在等待重连");
+                *lock(status) = NodeStatus::Retrying(format!("连接中心断开：{reason}；正在等待重连"));
                 (delay, connection_reason(fault))
             }
         };
@@ -1092,5 +1181,5 @@ fn join_with<S: ConnStream>(
             tracing::info!(event = "sharing_node_connection_stopped", host, port, attempt, %generation, stage = "retry_wait", reason = "role_stopped", "本机共享已停止");
         }
     }
-    *lock(status) = "未共享".into();
+    *lock(status) = NodeStatus::Disabled;
 }

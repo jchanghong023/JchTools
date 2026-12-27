@@ -6,6 +6,7 @@ export struct ClipLogRow {
     time: string,
     result: string,
     summary: string,
+    details: string,
     size: string,
     elapsed: string,
     can-copy: bool,
@@ -38,11 +39,14 @@ export global ClipBridge {
     callback edit-part(int);
     in property <int> byte-count;
     in property <string> repository;
+    in-out property <string> address;
     in property <bool> paused;
     in property <bool> can-send;
     in property <bool> can-configure: true;
     in property <bool> can-test: true;
     in property <bool> can-toggle-pause: true;
+    in property <string> test-feedback;
+    in property <int> focus-request;
     in property <string> status;
     in property <string> error;
     in property <[ClipLogRow]> logs;
@@ -74,7 +78,6 @@ export global ClipBridge {
 
 component DraftEditor inherits FieldFrame {
     in property <int> confirm-kind;
-    in property <bool> can-send;
     private property <int> insertion: ClipSelection.insertion;
     forward-focus: input;
     enabled: root.confirm-kind == 0;
@@ -139,11 +142,10 @@ component DraftEditor inherits FieldFrame {
                         ClipBridge.paste();
                         return accept;
                     }
-                    if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
-                        if event.text == Key.Return && !event.modifiers.shift {
-                            if (root.can-send) { ClipBridge.send(); }
-                            return accept;
-                        }
+                    if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                        && event.text == Key.Return && !event.modifiers.shift {
+                        if (ClipBridge.can-send && root.confirm-kind == 0) { ClipBridge.send(); }
+                        return accept;
                     }
                     return reject;
                 }
@@ -160,13 +162,14 @@ component DraftEditor inherits FieldFrame {
 export component CrossClipboardPage inherits ScrollView {
     in property <int> confirm-kind;
     private property <string> saved-address: ClipBridge.repository;
-    private property <string> address: root.saved-address;
     private property <bool> configuration-open: root.saved-address == "";
     private property <bool> log-open;
     private property <length> attachment-row-height: Design.compact-control-height + 2 * Design.space-xs;
     private property <bool> send-enabled: ClipBridge.can-send && root.confirm-kind == 0;
     private property <bool> has-draft: ClipBridge.draft != "" || ClipBridge.parts.length > 0 || ClipBridge.preparing;
     private property <bool> clear-armed: false;
+    private property <int> focus-request: ClipBridge.focus-request;
+    changed focus-request => { if (root.confirm-kind == 0) { send-focus.focus(); } }
     changed has-draft => {
         if (!root.has-draft) { root.clear-armed = false; }
     }
@@ -174,7 +177,6 @@ export component CrossClipboardPage inherits ScrollView {
         if (root.confirm-kind != 0) { root.clear-armed = false; }
     }
     changed saved-address => {
-        root.address = root.saved-address;
         root.configuration-open = root.saved-address == "";
     }
     content-width: root.visible-width;
@@ -224,19 +226,19 @@ export component CrossClipboardPage inherits ScrollView {
                         Field {
                             accessible-label: "Git 仓库地址";
                             min-width: 0px; horizontal-stretch: 1;
-                            text <=> root.address;
+                            text <=> ClipBridge.address;
                             placeholder-text: "输入 Git 仓库地址";
                             enabled: root.confirm-kind == 0 && ClipBridge.can-configure;
                         }
                         AppButton {
                             text: "测试连接";
-                            enabled: root.confirm-kind == 0 && ClipBridge.can-test && root.address != "";
-                            clicked => { ClipBridge.test-connection(root.address); }
+                            enabled: root.confirm-kind == 0 && ClipBridge.can-test && ClipBridge.address != "";
+                            clicked => { ClipBridge.test-connection(ClipBridge.address); }
                         }
                         AppButton {
                             text: "保存地址";
-                            enabled: root.confirm-kind == 0 && ClipBridge.can-configure && root.address != root.saved-address;
-                            clicked => { ClipBridge.save-repository(root.address); }
+                            enabled: root.confirm-kind == 0 && ClipBridge.can-configure && ClipBridge.address != root.saved-address;
+                            clicked => { ClipBridge.save-repository(ClipBridge.address); }
                         }
                         if root.saved-address != "": AppButton {
                             text: "清空地址";
@@ -245,13 +247,31 @@ export component CrossClipboardPage inherits ScrollView {
                         }
                     }
                     Muted { text: "使用系统 Git 的代理和凭据。仅测试连接可能提示认证。"; }
+                    if ClipBridge.test-feedback != "": Label {
+                        text: ClipBridge.test-feedback;
+                        typography: TextRole.note; wrap: char-wrap;
+                    }
                 }
             }
         }
 
         Surface {
             vertical-stretch: 1;
-            CardContent {
+            min-height: send-content.min-height;
+            preferred-height: send-content.preferred-height;
+            send-focus := FocusScope {
+                width: 100%;
+                height: 100%;
+                forward-focus: draft-editor;
+                key-pressed(event) => {
+                    if event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                        && event.text == Key.Return && !event.modifiers.shift {
+                        if (root.send-enabled) { ClipBridge.send(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+                send-content := CardContent {
                 HorizontalLayout {
                     vertical-stretch: 0;
                     spacing: Design.space-sm; cross-axis-alignment: center;
@@ -291,10 +311,9 @@ export component CrossClipboardPage inherits ScrollView {
                 Rectangle {
                     min-height: 112px; max-height: 380px;
                     vertical-stretch: 1;
-                    DraftEditor {
+                    draft-editor := DraftEditor {
                         height: parent.height;
                         confirm-kind: root.confirm-kind;
-                        can-send: root.send-enabled;
                     }
                 }
                 HorizontalLayout {
@@ -311,7 +330,10 @@ export component CrossClipboardPage inherits ScrollView {
                             typography: TextRole.note; tone: Tone.error;
                             wrap: word-wrap;
                         }
-                        if !ClipBridge.too-large: Muted { text: "原件不加密，仅发到可信私有仓库。接收端自动转文字。"; }
+                        Muted {
+                            text: "原件和文件名不加密，服务器可能保留旧对象。仅发到可信私有仓库；接收端自动转文字。";
+                            wrap: word-wrap;
+                        }
                     }
                     if root.clear-armed: AppButton {
                         text: "取消"; subtle: true;
@@ -336,6 +358,7 @@ export component CrossClipboardPage inherits ScrollView {
                         enabled: root.confirm-kind == 0 && root.send-enabled;
                         clicked => { root.clear-armed = false; ClipBridge.send(); }
                     }
+                }
                 }
             }
         }
@@ -403,6 +426,7 @@ export component CrossClipboardPage inherits ScrollView {
                                 Label { text: row.result; emphasized: true; min-width: 0px; wrap: char-wrap; }
                                 Muted { text: row.time + "  ·  " + (row.size != "" ? row.size + "  ·  " : "") + row.elapsed; }
                                 if row.summary != "": Muted { text: row.summary; min-width: 0px; wrap: char-wrap; }
+                                if row.details != "": Muted { text: row.details; min-width: 0px; wrap: char-wrap; }
                             }
                             if row.can-copy: AppButton {
                                 text: "复制正文"; icon: 16; small: true;

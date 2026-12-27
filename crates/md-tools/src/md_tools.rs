@@ -15,12 +15,14 @@ mod split;
 #[cfg(test)]
 use jchtools_file_core::control::Control;
 pub use merge::{merge_markdown_with_events, MergeStats};
-pub use output::{conflicting_outputs, output_entry_exists, split_names};
+#[cfg(test)]
+use output::conflicting_outputs;
+pub use output::{output_entry_exists, split_names};
 pub use progress::MdProgress;
 pub use scan::{natural_cmp, scan_markdown, MergeEntry};
 #[cfg(test)]
 use scan::{same_file_path, sort_rows};
-pub use split::{plan_splits, run_split, run_split_with_events, SplitPlan};
+pub use split::{plan_splits, run_split, run_split_with_events, PreparedSplit, SplitPlan};
 #[cfg(test)]
 use std::time::SystemTime;
 

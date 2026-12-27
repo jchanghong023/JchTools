@@ -52,23 +52,114 @@ const HELP: &str = r#"jchocr - 从单张图片提取文字
   不保证收到退出码或错误文字；无输出或输出不完整不代表没有识别到文字。
 "#;
 
-fn report(stderr: &mut dyn Write, error: &Failure, json_output: bool) -> i32 {
-    if json_output {
-        let _ = writeln!(
-            stderr,
-            "{}",
+trait ErrorOutput {
+    fn write_line(&mut self, line: String) -> io::Result<()>;
+}
+
+struct ConsoleStderr;
+
+impl ErrorOutput for ConsoleStderr {
+    fn write_line(&mut self, line: String) -> io::Result<()> {
+        write_stderr_with(line, std::time::Duration::from_secs(1), |line| {
+            #[cfg(windows)]
+            check_standard_output(windows_sys::Win32::System::Console::STD_ERROR_HANDLE)?;
+            let mut stderr = io::stderr().lock();
+            stderr.write_all(line.as_bytes())?;
+            stderr.flush()
+        })
+    }
+}
+
+fn write_stderr_with(
+    line: String,
+    timeout: std::time::Duration,
+    write: impl FnOnce(String) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let (done, result) = std::sync::mpsc::channel();
+    // stdout 和 stderr 可能共享一个填满的管道。错误回写不能阻止失败退出；
+    // 到期后不等待阻塞线程，命令进程退出时关闭它持有的输出。
+    let _writer = std::thread::Builder::new()
+        .name("jchocr-stderr".into())
+        .spawn(move || {
+            let _ = done.send(write(line));
+        })?;
+    result.recv_timeout(timeout).map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => io::Error::other(error),
+    })?
+}
+
+#[cfg(windows)]
+struct CheckedStdout<W, C> {
+    output: W,
+    check: C,
+}
+
+#[cfg(windows)]
+impl<W: Write, C: Fn() -> io::Result<()>> Write for CheckedStdout<W, C> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        (self.check)()?;
+        self.output.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (self.check)()?;
+        self.output.flush()
+    }
+}
+
+#[cfg(windows)]
+fn check_output_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+    // Windows 上无控制台且未重定向时，Rust 的标准输出流会把写入静默视为成功。
+    if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_standard_output(slot: u32) -> io::Result<()> {
+    // SAFETY: 此调用只查询当前进程的标准流槽位，不接管返回句柄。
+    let handle = unsafe { windows_sys::Win32::System::Console::GetStdHandle(slot) };
+    if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    check_output_handle(handle)
+}
+
+fn report(stderr: &mut dyn ErrorOutput, error: &Failure, json_output: bool) -> i32 {
+    let line = if json_output {
+        format!(
+            "{}\n",
             json!({"ok":false,"error_kind":error.kind,"error":error.message})
-        );
+        )
     } else {
-        let _ = writeln!(stderr, "jchocr: {}", error.message);
+        format!("jchocr: {}\n", error.message)
+    };
+    if let Err(write_error) = stderr.write_line(line) {
+        tracing::error!(
+            component = "jchocr",
+            event = "ocr_cli_stderr_failed",
+            stage = "stderr_write",
+            error_type = ?write_error.kind(),
+            error_code = write_error.raw_os_error(),
+            exit_code = error.code,
+            "无法向标准错误输出返回命令错误"
+        );
     }
     error.code
 }
 
 /// 执行公开控制台合同；参数不包含程序名。
 pub fn run(args: &[OsString]) -> i32 {
-    let mut stdout = std::io::stdout().lock();
-    let mut stderr = std::io::stderr().lock();
+    let stdout = io::stdout().lock();
+    #[cfg(windows)]
+    let mut stdout = CheckedStdout {
+        output: stdout,
+        check: || check_standard_output(windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE),
+    };
+    #[cfg(not(windows))]
+    let mut stdout = stdout;
     #[cfg(windows)]
     let ready = || require_recognition_ready(jchtools_foundation::app_exit::exiting);
     #[cfg(not(windows))]
@@ -79,7 +170,7 @@ pub fn run(args: &[OsString]) -> i32 {
         cancel::install,
         &logging::init_for_process,
         &mut stdout,
-        &mut stderr,
+        &mut ConsoleStderr,
     )
 }
 
@@ -111,7 +202,7 @@ fn run_inner<C: AsRef<AtomicBool>>(
     start_cancel: impl FnOnce() -> Result<C, Failure>,
     init_diagnostics: &dyn Fn() -> logging::FlushOnDrop,
     stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stderr: &mut dyn ErrorOutput,
 ) -> i32 {
     // 即使其他参数无效，也按 --json 格式输出错误。
     let json_output = args.iter().any(|arg| arg == "--json");
@@ -204,7 +295,7 @@ fn run_inner<C: AsRef<AtomicBool>>(
 
 fn print_stdout_to(
     stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
+    stderr: &mut dyn ErrorOutput,
     init_diagnostics: &dyn Fn() -> logging::FlushOnDrop,
     bytes: &[u8],
     json_output: bool,
@@ -246,7 +337,7 @@ fn print_stdout_to(
     )
 }
 
-fn report_ocr_failure(stderr: &mut dyn Write, error: &Failure, json_output: bool) -> i32 {
+fn report_ocr_failure(stderr: &mut dyn ErrorOutput, error: &Failure, json_output: bool) -> i32 {
     tracing::error!(
         component = "jchocr",
         event = "ocr_cli_failed",

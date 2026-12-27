@@ -30,7 +30,7 @@ fn record(id: i64, name: &str, normalized: &str) -> FileRecord {
         normalized: normalized.into(),
         snapshot: Snapshot {
             size: 1,
-            modified_ns: 10,
+            modified_ns: Some(10),
             created_ns: None,
             identity: id.to_string(),
             links: 1,
@@ -100,11 +100,11 @@ fn temp_cleanup_preserves_extensionless_dotfiles() {
         ..Config::default()
     };
     for name in [".tmp", ".TEMP", "a/.bak"] {
-        assert!(cleanup_hits(name, 1, &cfg).is_empty(), "{name}");
+        assert!(cleanup_hits(name, 1, &cfg, None).is_empty(), "{name}");
     }
     for name in ["file.tmp", "a/.profile.temp", "backup.bak"] {
         assert_eq!(
-            cleanup_hits(name, 1, &cfg).first().map(|(kind, _)| *kind),
+            cleanup_hits(name, 1, &cfg, None).first().map(|(kind, _)| *kind),
             Some(CleanupKind::Temp),
             "{name}"
         );
@@ -112,6 +112,16 @@ fn temp_cleanup_preserves_extensionless_dotfiles() {
 }
 
 // 覆盖 C-08（__MACOSX 的清理授权对象是目录名：名为 __MACOSX 的普通文件自身不命中）
+#[test]
+fn selected_macosx_directory_is_included_in_junk_match() {
+    let cfg = Config::default();
+    assert_eq!(
+        cleanup_hits("note.txt", 1, &cfg, Some("__MaCOsX"))[0].0,
+        CleanupKind::Junk
+    );
+    assert!(cleanup_hits("note.txt", 1, &cfg, Some("__MACOSX backup")).is_empty());
+}
+
 #[test]
 fn macosx_plain_file_is_not_junk() {
     let cfg = Config {
@@ -162,42 +172,44 @@ fn legalize_derived_windows_reserved_device_names() {
 
 // 覆盖 C-08（三类清理的识别与类别归属：planner 按类别解析删除方式，不比较中文原因串）
 #[test]
-fn cleanup_reason_reports_category() {
+fn cleanup_hits_reports_all_applicable_categories() {
     let cfg = Config {
         clean_temp: true,
         clean_zero: true,
         ..Config::default()
     };
-    assert_eq!(
-        cleanup_reason("a/Thumbs.db", 1, &cfg).map(|(kind, _)| kind),
-        Some(CleanupKind::Junk)
-    );
-    assert_eq!(
-        cleanup_reason("a/__MACOSX/x", 1, &cfg).map(|(kind, _)| kind),
-        Some(CleanupKind::Junk)
-    );
-    assert_eq!(
-        cleanup_reason("a/x.tmp", 1, &cfg).map(|(kind, _)| kind),
-        Some(CleanupKind::Temp)
-    );
-    assert_eq!(
-        cleanup_reason("a/~$x.docx", 1, &cfg).map(|(kind, _)| kind),
-        Some(CleanupKind::Temp)
-    );
-    assert_eq!(
-        cleanup_reason("a/zero.dat", 0, &cfg).map(|(kind, _)| kind),
-        Some(CleanupKind::Zero)
-    );
-    assert_eq!(
-        cleanup_reason("a/keep.txt", 5, &cfg),
-        None,
-        "普通文件不清理"
-    );
+    for (rel, size, expected) in [
+        ("a/Thumbs.db", 1, &[CleanupKind::Junk][..]),
+        ("a/__MACOSX/x", 1, &[CleanupKind::Junk][..]),
+        ("a/x.tmp", 1, &[CleanupKind::Temp][..]),
+        ("a/~$x.docx", 1, &[CleanupKind::Temp][..]),
+        ("a/zero.dat", 0, &[CleanupKind::Zero][..]),
+        ("a/keep.txt", 5, &[][..]),
+        (
+            "a/__MACOSX/x.tmp",
+            0,
+            &[CleanupKind::Junk, CleanupKind::Temp, CleanupKind::Zero][..],
+        ),
+    ] {
+        let kinds: Vec<_> = cleanup_hits(rel, size, &cfg, None)
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .collect();
+        assert_eq!(kinds, expected, "{rel}");
+    }
 }
 
 // 覆盖 C-08（扩展名修正的保守口径：别名与容器识别都不得触发改名）
 #[test]
 fn extension_fix_is_conservative() {
+    let extension_needs_fix = |old: &str, detected: &str| {
+        let name = if old.is_empty() {
+            "example".to_owned()
+        } else {
+            format!("example.{old}")
+        };
+        super::extension_needs_fix(&name, detected)
+    };
     for (old, detected) in [
         ("jpg", "jpg"),
         ("jpeg", "jpg"),
@@ -357,8 +369,7 @@ fn extension_fix_is_conservative() {
         ("tar.gz", "gz"),
         ("r00", "rar"),
         ("z01", "zip"),
-        ("part01", "rar"),
-        ("001", "zip"),
+        ("part01.rar", "png"),
     ] {
         assert!(
             !extension_needs_fix(old, detected),
@@ -401,6 +412,74 @@ fn copy_marker_conversion_matches_appendix_b() {
         ("report.final (1).txt", "report.final_1.txt"),
     ] {
         assert_eq!(clean_copy_output(input), expected, "{input}");
+    }
+}
+
+#[test]
+fn derived_name_stabilizes_when_a_compound_suffix_is_exposed() {
+    let cfg = Config::default();
+    for (original, stable) in [
+        ("report (1).tar - Copy.GZ", ("report_1", ".tar.GZ")),
+        ("report - Copy.tar - Copy.gz", ("report", ".tar.gz")),
+    ] {
+        let (stem, ext) = derive_stem_ext(original, &cfg);
+        assert_eq!((stem.as_str(), ext.as_str()), stable, "{original}");
+        assert_eq!(derive_stem_ext(&format!("{stem}{ext}"), &cfg), (stem, ext));
+    }
+    assert_ne!(
+        normal_key("report (1).tar - Copy.gz"),
+        normal_key("report.tar.gz"),
+        "首次去重仍按原名边界"
+    );
+}
+
+#[test]
+fn disabled_whitespace_normalization_does_not_expose_copy_marker() {
+    let cfg = Config {
+        normalize_names: false,
+        ..Config::default()
+    };
+    assert_eq!(
+        derive_stem_ext("报告 (1) .pdf", &cfg),
+        ("报告 (1) ".into(), ".pdf".into())
+    );
+    assert_eq!(
+        derive_stem_ext("报告 (1).pdf", &cfg),
+        ("报告_1".into(), ".pdf".into())
+    );
+}
+
+#[test]
+fn extension_fix_preserves_only_real_volume_names_and_compound_streams() {
+    for name in ["照片.001", "照片.PART01", "照片.z00", "照片.iso.001"] {
+        assert!(extension_needs_fix(name, "png"), "{name}");
+    }
+    for name in [
+        "压缩包.zip.001",
+        "压缩包.7z.1000",
+        "压缩包.TAR.GZ",
+        "压缩包.r00",
+        "压缩包.Z01",
+        "压缩包.part01.rar",
+    ] {
+        assert!(!extension_needs_fix(name, "png"), "{name}");
+    }
+}
+
+#[test]
+fn missing_mtime_never_wins_over_known_time_and_ties_use_original_paths() {
+    let mut short = record(1, "a.txt", "a.txt");
+    short.rel = "a.txt".into();
+    short.snapshot.modified_ns = None;
+    let mut long = record(2, "a.txt", "a.txt");
+    long.snapshot.modified_ns = Some(-1);
+    for policy in [KeepPolicy::Newest, KeepPolicy::Oldest] {
+        assert_eq!(compare(&short, &long, policy), Ordering::Greater);
+        assert_eq!(compare(&long, &short, policy), Ordering::Less);
+    }
+    long.snapshot.modified_ns = None;
+    for policy in [KeepPolicy::Newest, KeepPolicy::Oldest] {
+        assert_eq!(compare(&short, &long, policy), Ordering::Less);
     }
 }
 

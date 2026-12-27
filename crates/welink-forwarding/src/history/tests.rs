@@ -42,20 +42,21 @@ fn history(db: Connection) -> History<Connection> {
 }
 
 #[test]
-fn chooses_the_newest_matching_redomp_group_and_keeps_its_renamed_rows() {
+fn chooses_the_latest_name_of_each_group_before_matching_redomp() {
     let db = fixture();
     db.execute_batch(
         "INSERT INTO RecordTab (RECORD_ID, GROUPID, GROUPNAME) VALUES
          (108, '99', 'unrelated'), (105, '7', 'renamed'), (101, '4', 'redomp'),
          (107, '20x', 'redomp'), (102, '7', 'ReD -_ Omp'), (106, '8', 'yellowomp'),
-         (104, '7', 'renamed'), (103, '7', ' ReD -_OmP ');",
+         (104, '7', 'renamed'), (103, '7', ' ReD -_OmP '), (109, '4', ' ReD -_OmP '),
+         (110, '4', '');",
     )
     .unwrap();
     let history = History::select(db, PathBuf::from("synthetic-account")).unwrap();
-    assert_eq!(history.group, "7");
+    assert_eq!(history.group, "4");
     assert_eq!(history.group_name, " ReD -_OmP ");
-    assert_eq!(history.tail().unwrap(), 105);
-    assert_eq!(history.after(102).unwrap(), [103, 104, 105]);
+    assert_eq!(history.tail().unwrap(), 110);
+    assert_eq!(history.after(102).unwrap(), [109, 110]);
 }
 
 #[test]
@@ -63,7 +64,8 @@ fn does_not_fall_back_to_another_group() {
     let db = fixture();
     db.execute_batch(
         "INSERT INTO RecordTab (RECORD_ID, GROUPID, GROUPNAME) VALUES
-         (1, '9', 'yellowomp'), (2, '', 'redomp'), (3, 'not-a-group-id', 'redomp');",
+         (1, '9', 'yellowomp'), (2, '', 'redomp'), (3, 'not-a-group-id', 'redomp'),
+         (4, '7', 'redomp'), (5, '7', 'renamed');",
     )
     .unwrap();
     assert_eq!(

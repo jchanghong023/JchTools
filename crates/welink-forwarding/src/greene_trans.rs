@@ -209,10 +209,15 @@ impl Transfer {
         Ok(Self { tool, log })
     }
 
-    pub(super) fn upload(&self, zip: &Path) -> Result<(), String> {
-        self.forwarding_upload(zip, (PROCESS_TIMEOUT, CONFIRM_TIMEOUT), Command::spawn)
+    pub(super) fn upload(
+        &self,
+        zip: &Path,
+        launch: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> Result<(), ClipboardFailure> {
+        self.invoke_with(zip, UploadKind::Forwarding, (PROCESS_TIMEOUT, CONFIRM_TIMEOUT), launch)
     }
 
+    #[cfg(test)]
     fn forwarding_upload<C: LaunchedChild>(
         &self,
         zip: &Path,
@@ -227,33 +232,53 @@ impl Transfer {
         &self,
         zip: &Path,
         kind: UploadKind,
-        (process_timeout, confirm_timeout): (Duration, Duration),
+        timeouts: (Duration, Duration),
         launch: impl FnOnce(&mut Command) -> io::Result<C>,
     ) -> Result<(), ClipboardFailure> {
-        // 两条上传通道共用严格回执确认，这里只区分日志、提示和边界检查的差异。
-        let forwarding_mode = matches!(kind, UploadKind::Forwarding);
-        let started = Instant::now();
-        let operation_id = NEXT_OPERATION.fetch_add(1, Ordering::Relaxed);
-        if forwarding_mode {
-            let process_timeout_ms = u64::try_from(process_timeout.as_millis()).unwrap_or(u64::MAX);
-            tracing::info!(
-                operation_id,
-                component = "welink_forwarding",
-                peer = "GreeneTrans",
-                stage = "upload",
-                program = %self.tool.display(),
-                arguments = "-r <待发 ZIP> -h",
-                environment = "background_process_inherited_without_db_key_and_worker_overrides",
-                process_timeout_ms,
-                confirm_timeout_ms = u64::try_from(confirm_timeout.as_millis()).unwrap_or(u64::MAX),
-                "welink_transfer_request"
-            );
+        self.invoke_attempt(zip, kind, timeouts, launch, NEXT_OPERATION.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn invocation_lease(log: &Path) -> Result<Option<crate::service::Lease>, String> {
+        use crate::service::Lease;
+        #[cfg(not(test))]
+        {
+            let _ = log;
+            Lease::named(r"Global\JchTools-GreeneTransInFlight-v1")
         }
+        #[cfg(test)]
+        {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            let hash = BuildHasherDefault::<DefaultHasher>::new().hash_one(log);
+            Lease::named(&format!(r"Local\JchTools-GreeneTrans-test-{hash:016x}"))
+        }
+    }
+
+    fn invoke_attempt<C: LaunchedChild>(
+        &self,
+        zip: &Path,
+        kind: UploadKind,
+        (process_timeout, confirm_timeout): (Duration, Duration),
+        launch: impl FnOnce(&mut Command) -> io::Result<C>,
+        operation_id: u64,
+    ) -> Result<(), ClipboardFailure> {
+        let forwarding_mode = matches!(kind, UploadKind::Forwarding);
+        let component = if forwarding_mode { "welink_forwarding" } else { "red_zone_clipboard" };
+        let started = Instant::now();
+        tracing::info!(
+            operation_id,
+            attempt = 1,
+            component,
+            peer = "GreeneTrans",
+            stage = "upload",
+            program = "GreeneTransClientTool.exe",
+            arguments = "-r <ZIP> -h",
+            process_timeout_ms = u64::try_from(process_timeout.as_millis()).unwrap_or(u64::MAX),
+            confirm_timeout_ms = u64::try_from(confirm_timeout.as_millis()).unwrap_or(u64::MAX),
+            "greene_trans_upload_request"
+        );
         macro_rules! failed {
             ($class:ident, $stage:literal, $kind:literal, $error:expr, $ ($fields:tt)*) => {{
-                if forwarding_mode {
-                    tracing::warn!(operation_id, component = "welink_forwarding", peer = "GreeneTrans", stage = $stage, outcome = $kind, elapsed_ms = logging::elapsed_ms(started), $ ($fields)* "welink_transfer_result");
-                }
+                tracing::warn!(operation_id, attempt = 1, component, peer = "GreeneTrans", stage = $stage, outcome = $kind, elapsed_ms = logging::elapsed_ms(started), $ ($fields)* "greene_trans_upload_result");
                 return Err(ClipboardFailure::$class($error.to_string()));
             }};
         }
@@ -276,23 +301,31 @@ impl Transfer {
             );
         };
         if matches!(kind, UploadKind::Clipboard) && filename != CLIPBOARD_ZIP {
-            return Err(ClipboardFailure::NotStarted(clipboard::NAME_ERROR.into()));
+            failed!(NotStarted, "prepare", "unexpected_name", clipboard::NAME_ERROR,);
         }
-        // 两条通道都要求日志起点没有其他在途事务，否则迟到的 150/226 会被误归属。
+        // 两项功能的日志快照、实际提交、回执核实使用同一个整机独占。
+        let _lease = match Self::invocation_lease(&self.log) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                tracing::info!(operation_id, component, peer = "GreeneTrans", stage = "reserve", outcome = "busy", "greene_trans_upload_result");
+                return Err(ClipboardFailure::Deferred("GreeneTrans 正在处理其他上传，等待后重试"));
+            }
+            Err(error) => failed!(NotStarted, "reserve", "lease_error", error,),
+        };
+        // 对工具箱以外的既有上传仍要验证日志起点，不能将其迟到回执归给本次。
         let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, true) {
             Ok(receipt) => receipt,
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                if forwarding_mode {
-                    failed!(
-                        NotStarted,
-                        "snapshot_log",
-                        "boundary_unverified",
-                        "无法确定 GreeneTrans 日志起点是否无其他在途上传，待发包已保留",
-                    );
-                }
-                return Err(ClipboardFailure::NotStarted(
-                    "无法确定 GreeneTrans 日志起点是否无其他在途上传".into(),
-                ));
+                failed!(
+                    NotStarted,
+                    "snapshot_log",
+                    "boundary_unverified",
+                    if forwarding_mode {
+                        "无法确定 GreeneTrans 日志起点是否无其他在途上传，待发包已保留"
+                    } else {
+                        "无法确定 GreeneTrans 日志起点是否无其他在途上传"
+                    },
+                );
             }
             Err(error) => failed!(
                 NotStarted,
@@ -335,9 +368,16 @@ impl Transfer {
         }
         let mut child = match launch(&mut command) {
             Ok(child) => child,
-            Err(error) if !forwarding_mode && error.kind() == io::ErrorKind::Interrupted => {
-                return Err(ClipboardFailure::NotStarted("上传在启动前已停止".into()));
+            Err(error) if !forwarding_mode && error.kind() == io::ErrorKind::WouldBlock => {
+                tracing::warn!(operation_id, component, peer = "GreeneTrans", stage = "spawn", outcome = "clipboard_busy", "greene_trans_upload_result");
+                return Err(ClipboardFailure::ClipboardBusy);
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => failed!(
+                NotStarted,
+                "spawn",
+                "cancelled",
+                "上传在启动前已停止",
+            ),
             Err(error) => failed!(
                 NotStarted,
                 "spawn",
@@ -347,17 +387,15 @@ impl Transfer {
             ),
         };
         let pid = child.pid();
-        if forwarding_mode {
-            tracing::info!(
-                operation_id,
-                component = "welink_forwarding",
-                peer = "GreeneTrans",
-                stage = "spawn",
-                outcome = "started",
-                pid,
-                "welink_transfer_progress"
-            );
-        }
+        tracing::info!(
+            operation_id,
+            component,
+            peer = "GreeneTrans",
+            stage = "spawn",
+            outcome = "started",
+            pid,
+            "greene_trans_upload_progress"
+        );
         let process_deadline = Instant::now() + process_timeout;
         let status = loop {
             let remaining = process_deadline.saturating_duration_since(Instant::now());
@@ -412,55 +450,49 @@ impl Transfer {
                 }
             }
         };
-        if !status.success() {
-            if !forwarding_mode {
-                if let Ok(Some(Receipt::Rejected(code))) =
-                    receipt.read_receipt(&self.log, Instant::now() + confirm_timeout)
-                {
-                    return Err(clipboard::rejected(code));
-                }
-            }
-            failed!(
-                Unconfirmed,
-                "exit",
-                "nonzero_exit",
-                "GreeneTrans 上传工具失败，请检查客户端",
-                pid,
-                exit_code = status.code(),
-            );
-        }
-        if forwarding_mode {
-            tracing::info!(
-                operation_id,
-                component = "welink_forwarding",
-                peer = "GreeneTrans",
-                stage = "confirmation",
-                outcome = "waiting",
-                pid,
-                exit_code = 0,
-                "welink_transfer_progress"
-            );
-        }
+        let exit_code = status.code();
+        tracing::info!(
+            operation_id,
+            component,
+            peer = "GreeneTrans",
+            stage = "exit",
+            outcome = "exited",
+            pid,
+            exit_code,
+            "greene_trans_upload_progress"
+        );
         let deadline = Instant::now() + confirm_timeout;
         while Instant::now() < deadline {
             match receipt.read_receipt(&self.log, deadline) {
-                Ok(Some(Receipt::Confirmed)) => {
-                    if forwarding_mode {
-                        tracing::info!(
-                            operation_id,
-                            component = "welink_forwarding",
-                            peer = "GreeneTrans",
-                            stage = "confirmation",
-                            outcome = "confirmed",
-                            ftp_code = 226,
-                            pid,
-                            elapsed_ms = logging::elapsed_ms(started),
-                            "welink_transfer_result"
-                        );
-                    }
+                Ok(Some(Receipt::Confirmed)) if status.success() => {
+                    tracing::info!(
+                        operation_id,
+                        component,
+                        peer = "GreeneTrans",
+                        stage = "confirmation",
+                        outcome = "confirmed",
+                        ftp_code = 226,
+                        pid,
+                        elapsed_ms = logging::elapsed_ms(started),
+                        "greene_trans_upload_result"
+                    );
                     return Ok(());
                 }
-                Ok(Some(Receipt::Rejected(code))) => return Err(clipboard::rejected(code)),
+                Ok(Some(Receipt::Confirmed)) => break,
+                Ok(Some(Receipt::Rejected(code))) => failed!(
+                    Rejected,
+                    "confirmation",
+                    "rejected",
+                    if forwarding_mode {
+                        format!("GreeneTrans 服务端拒绝本批上传（FTP {code}），待发包已保留")
+                    } else {
+                        clipboard::rejected(code).into_reason()
+                    },
+                    ftp_code = code,
+                    exit_code,
+                    pid,
+                    decision = if forwarding_mode { "preserve_queue" } else { "discard_attempt" },
+                ),
                 Ok(None) => thread::sleep(
                     CONFIRM_POLL.min(deadline.saturating_duration_since(Instant::now())),
                 ),
@@ -489,6 +521,16 @@ impl Transfer {
                     os_code = error.raw_os_error(),
                 ),
             }
+        }
+        if !status.success() {
+            failed!(
+                Unconfirmed,
+                "confirmation",
+                "nonzero_exit_without_rejection",
+                "GreeneTrans 上传工具失败，请检查客户端",
+                pid,
+                exit_code,
+            );
         }
         failed!(
             Unconfirmed,
@@ -622,11 +664,14 @@ impl ClipboardReceipt {
                 {
                     self.data_open = true;
                 }
-                // These are direct STOR refusals only before a data connection.
-                [b'5', b'5', n @ (b'0' | b'3'), b' ', ..]
-                    if !self.data_open && self.terminal.is_none() =>
+                [a @ (b'4' | b'5'), b @ b'0'..=b'9', c @ b'0'..=b'9', b' ', ..]
+                    if !self.data_open && self.terminal.is_none()
+                        && matches!(&line[..3], b"425" | b"450" | b"451" | b"452" | b"532" | b"550" | b"552" | b"553") =>
                 {
-                    self.terminal = Some(Receipt::Rejected(550 + u16::from(n - b'0')));
+                    let code = u16::from(a - b'0') * 100
+                        + u16::from(b - b'0') * 10
+                        + u16::from(c - b'0');
+                    self.terminal = Some(Receipt::Rejected(code));
                 }
                 _ if ftp_reply().is_match(line) && self.terminal.is_none() => {
                     return Err(unattributable_log());
@@ -777,7 +822,7 @@ impl<'a> UploadConfirmation<'a> {
     #[cfg(test)]
     fn read(&mut self, path: &Path, deadline: Instant) -> io::Result<bool> {
         self.read_receipt(path, deadline)
-            .map(|receipt| receipt.is_some())
+            .map(|receipt| receipt == Some(Receipt::Confirmed))
     }
 
     fn read_receipt(&mut self, path: &Path, deadline: Instant) -> io::Result<Option<Receipt>> {
@@ -798,10 +843,7 @@ impl<'a> UploadConfirmation<'a> {
         if replaced || end < self.offset {
             return Err(unattributable_log());
         }
-        if self.offset != 0 && end == 0 {
-            // 实际看到空日志才能从零重读，上一代的 STOR 不能关联到下一代的 226。
-            self.reset_empty(identity);
-        } else if self.offset > end || log_boundary(&mut log, self.offset)? != self.boundary {
+        if log_boundary(&mut log, self.offset)? != self.boundary {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "日志被替换或缩短，无法证明新增范围",

@@ -410,6 +410,67 @@ fn wav_extensible_requires_compatible_sample_layout_and_complete_chunks() {
 }
 
 #[test]
+fn signature_probe_reports_body_io_failure_not_an_unknown_type() {
+    use std::io::{self, Read, Seek, SeekFrom};
+
+    struct BrokenBody(Cursor<Vec<u8>>);
+    impl Read for BrokenBody {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = usize::try_from(32u64.saturating_sub(self.0.position())).unwrap();
+            if remaining == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "body unavailable",
+                ));
+            }
+            let len = buf.len().min(remaining);
+            self.0.read(&mut buf[..len])
+        }
+    }
+    impl Seek for BrokenBody {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let length = png.get_ref().len() as u64;
+    png.set_position(0);
+    let error = super::probe_signature(BrokenBody(png), length, &Control::default(), |_, _| {
+        panic!("PNG should not invoke the archive engine")
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn zip_container_markers_do_not_authorize_generic_zip_renaming() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("unknown.bin");
+    for (member, expected) in [
+        ("META-INF/MANIFEST.MF", None),
+        ("notes/readme.txt", Some("zip")),
+    ] {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(member, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"Manifest-Version: 1.0\r\n\r\n").unwrap();
+        fs::write(&file, writer.finish().unwrap().into_inner()).unwrap();
+        assert_eq!(
+            detect_extension(&file, &Control::default()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn public_signature_probe_reads_real_small_images_pdf_zip_and_wav() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("wrong.bin");

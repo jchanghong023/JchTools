@@ -44,6 +44,8 @@ fn classify_missing_code_does_not_imply_success() {
         (200, json!({"code":0,"errorCode":"E1"})),
         (200, json!({"code":0,"status":"done"})),
         (200, json!({"code":0,"ok":false})),
+        (200, json!({"code":0,"data":{"success":false,"error":"未受理"}})),
+        (201, json!({"code":"0","data":{"unknown":true}})),
     ] {
         assert!(
             matches!(
@@ -263,6 +265,23 @@ fn login_w3_rejections() {
     assert_eq!(empty.login(&|| false), Err(Error::Protocol));
     assert_eq!(calls.borrow().len(), 1);
     assert_eq!(calls.borrow()[0].2["password"], "dummy");
+}
+
+#[test]
+fn sso_code_on_unavailable_landing_does_not_authorize_callback() {
+    let calls = Calls::default();
+    let mut client = mock_client(
+        vec![
+            response(200, json!({"statusCode":0})),
+            redirect_to("https://inner.welink.huawei.com/meetingroom/?code=demo"),
+            response(503, Value::Null),
+            response(200, Value::Null),
+            response(200, json!({"token":"not-from-a-successful-landing"})),
+        ],
+        &calls,
+    );
+    assert_eq!(client.login(&|| false), Err(Error::Network));
+    assert_eq!(calls.borrow().len(), 3);
 }
 
 #[test]
@@ -712,7 +731,11 @@ fn follow_dynamic_sso_to_final_code() {
             url: &url::Url,
             headers: &str,
             body: Option<&[u8]>,
+            cancel: &dyn Fn() -> bool,
         ) -> api::Reply<Response> {
+            if cancel() {
+                return Err(Error::Cancelled);
+            }
             self.0 += 1;
             assert_eq!(body.is_some(), self.0 == 1);
             assert!(!headers.contains("Authorization:"));
@@ -758,9 +781,12 @@ fn follow_dynamic_sso_to_final_code() {
                     "https://inner.welink.huawei.com/new/landing?code=final%2Bvalue"
                 }
                 9 => {
+                    assert_eq!(origin, "https://inner.welink.huawei.com");
+                    assert_eq!(url.path(), "/new/landing");
+                    assert_eq!(url.query(), Some("code=final%2Bvalue"));
                     assert!(!headers.contains("idp=isolated"));
                     assert!(!headers.contains("second=exact"));
-                    return Ok(response(404, Value::Null));
+                    return Ok(response(200, Value::Null));
                 }
                 10 => {
                     assert_eq!(origin, "https://login.inner.welink.huawei.com");
@@ -907,9 +933,25 @@ fn search_variants() -> api::Reply<()> {
         vec![response(200, json!({"rooms":page,"totalSize":30}))],
         &calls,
     );
-    let rooms = client.search("u8", 10, &|| false)?;
-    assert_eq!(rooms.len(), 30);
+    let result = client.search_with_scope("u8", 10, &|| false)?;
+    assert_eq!(result.rooms.len(), 30);
+    assert!(!result.truncated);
     assert_eq!(calls.borrow().len(), 6);
+
+    // HTTP 成功不代表分页成功；第二页的错误不能产出第一页候选。
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            response(
+                200,
+                json!({"rooms":vec![json!({"id":7,"displayName":"U8-A","capacity":10});30]}),
+            ),
+            response(200, json!({"error":"查询失败","rooms":[]})),
+        ],
+        &calls,
+    );
+    assert_eq!(client.search("u8", 10, &|| false), Err(Error::Protocol));
+    assert_eq!(calls.borrow().len(), 7);
     // 五页上限耗尽后返回已收集结果。
     let mut pages = Vec::new();
     for page_index in 0..5 {
@@ -922,8 +964,9 @@ fn search_variants() -> api::Reply<()> {
     }
     let calls = Calls::default();
     let mut client = session(pages, &calls);
-    let rooms = client.search("u8", 10, &|| false)?;
-    assert_eq!(rooms.len(), 150);
+    let result = client.search_with_scope("u8", 10, &|| false)?;
+    assert_eq!(result.rooms.len(), 150);
+    assert!(result.truncated);
     assert_eq!(calls.borrow().len(), 10);
     Ok(())
 }
@@ -1096,20 +1139,46 @@ fn booked_pagination_and_pending() -> api::Reply<()> {
         client.booked(&Task::default(), &|| false),
         Err(Error::PendingApproval)
     );
-    // 401 后恢复会话并重试查询；缺字段记录按查询异常处理，不当作命中。
+    // 第二页会话失效后，原会话的页面作废；下次核实从新会话首页开始。
+    let calls = Calls::default();
+    let mut client = session(
+        vec![
+            response(
+                200,
+                json!({"totalSize":16,"spans":vec![json!({"roomId":18});15]}),
+            ),
+            response(401, Value::Null),
+            response(200, json!({"token":"second"})),
+            response(
+                200,
+                json!({"spans":[complete_span(&t, json!({}))],"totalSize":1}),
+            ),
+        ],
+        &calls,
+    );
+    assert_eq!(
+        client.booked(&t, &|| false),
+        Err(Error::VerificationRestart)
+    );
+    assert_eq!(calls.borrow().len(), 8);
+    assert_eq!(client.booked(&t, &|| false), Ok(true));
+    assert!(calls.borrow()[8].0.ends_with("spans:search"));
+    assert!(calls.borrow()[8].1.contains("Authorization: second\r\n"));
+
     let calls = Calls::default();
     let mut client = session(
         vec![
             response(401, Value::Null),
             response(200, json!({"token":"second"})),
-            response(200, json!({"spans":[{}],"totalSize":1})),
+            response(403, Value::Null),
         ],
         &calls,
     );
     assert_eq!(
-        client.booked(&Task::default(), &|| false),
-        Err(Error::Protocol)
+        client.booked(&t, &|| false),
+        Err(Error::VerificationRestart)
     );
+    assert_eq!(client.booked(&t, &|| false), Err(Error::Expired));
     assert_eq!(calls.borrow().len(), 8);
     // 取消时不发送查询。
     let calls = Calls::default();
@@ -1223,7 +1292,7 @@ fn span_status_excludes_only_known_invalid_meetings() {
             true,
         ),
         (json!({"approveState":"needless"}), true),
-        (json!({"approveState":"unknown"}), true),
+        (json!({"approveState":"unknown"}), false),
         (json!({}), true),
         (json!({"approveState":"pending"}), false),
     ] {
@@ -1232,10 +1301,12 @@ fn span_status_excludes_only_known_invalid_meetings() {
         let page = response(200, json!({"spans":[span.clone()],"totalSize":1}));
         let mut client = session(vec![page], &calls);
         let result = client.booked(&t, &|| false);
-        if span["approveState"] == "pending" && span.get("state").is_none() {
-            assert_eq!(result, Err(Error::PendingApproval), "{span}");
-        } else {
-            assert_eq!(result, Ok(found), "{span}");
+        match span["approveState"].as_str() {
+            Some("pending") if span.get("state").is_none() => {
+                assert_eq!(result, Err(Error::PendingApproval), "{span}");
+            }
+            Some("unknown") => assert_eq!(result, Err(Error::Protocol), "{span}"),
+            _ => assert_eq!(result, Ok(found), "{span}"),
         }
     }
     // 缺房间、起止和时长的非空 span 无法核实，按查询异常处理，不得判为命中。
@@ -1289,6 +1360,7 @@ fn login_blocked_and_open() -> api::Reply<()> {
     assert!(!client.login_blocked(Error::Redirect));
     assert!(!client.login_blocked(Error::Protocol));
     assert!(client.login_blocked(Error::Auth));
+    assert!(client.login_blocked(Error::Certificate));
 
     assert!(api::open(String::new(), "pw".into()).is_err());
     assert!(api::open("user".into(), String::new()).is_err());

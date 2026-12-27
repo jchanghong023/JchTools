@@ -73,13 +73,28 @@ impl std::fmt::Display for StopExtraction {
 
 impl std::error::Error for StopExtraction {}
 
+#[derive(Debug)]
+pub(super) struct SourceCleanupFailure(pub(super) String);
+
+impl std::fmt::Display for SourceCleanupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceCleanupFailure {}
+
 /// 任务级中止也可作为 anyhow 上下文，以保留底层 I/O 错误及原生错误码。
+fn disk_full(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+        || matches!(error.raw_os_error(), Some(112 | 39))
+}
+
 pub(super) fn stops_extraction(error: &anyhow::Error) -> bool {
     error.is::<StopExtraction>()
+        || error.is::<SourceCleanupFailure>()
         || error.chain().any(|cause| {
             cause.downcast_ref::<StopExtraction>().is_some()
-                || cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| matches!(error.raw_os_error(), Some(112 | 39)))
+                || cause.downcast_ref::<std::io::Error>().is_some_and(disk_full)
         })
 }

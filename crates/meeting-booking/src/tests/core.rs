@@ -186,6 +186,9 @@ fn task_schedule_boundaries_and_messages() -> Result<()> {
     let boundary = t.next;
     t.schedule(boundary + 2000, boundary + 362_000);
     assert_eq!(crate::time(t.next), "01/01 10:45:00");
+    t.schedule(boundary + 3000, 0);
+    assert_eq!(crate::time(t.next), "01/01 10:45:00");
+    let mut t = store::create(sample(), at, "a", "guest")?;
     t.last = boundary;
     t.schedule(at, 0);
     assert_eq!(crate::time(t.next), "01/01 10:40:00");

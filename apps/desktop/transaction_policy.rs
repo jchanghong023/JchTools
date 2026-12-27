@@ -125,6 +125,15 @@ pub(super) fn legacy_cli(ledger: &Path, app_id: &str, cli: &Path, installed: &Pa
         if same_release(installed, cli) {
             return Some(true);
         }
+        // 卸载清单只证明当年创建过入口；还要核实当前字节与原程序目录内的命令一致。
+        let original = installed.join("jchocr.exe");
+        let source = original.symlink_metadata().ok()?;
+        if !source.is_file() || reparse(&source) || source.len() != metadata.len()
+            || original.canonicalize().ok()? == cli.canonicalize().ok()?
+            || !same_contents(File::open(&original).ok()?, File::open(cli).ok()?).ok()?
+        {
+            return None;
+        }
         let metadata = ledger.symlink_metadata().ok()?;
         if !metadata.is_file() || reparse(&metadata) || metadata.len() > LEDGER_LIMIT {
             return None;
@@ -137,6 +146,21 @@ pub(super) fn legacy_cli(ledger: &Path, app_id: &str, cli: &Path, installed: &Pa
         Some(native_ledger_owns(&mut bytes, app_id, &target)?)
     })() == Some(true);
     u8::from(!owned)
+}
+
+fn same_contents(mut left: File, mut right: File) -> io::Result<bool> {
+    let mut lhs = [0; 8192];
+    let mut rhs = [0; 8192];
+    loop {
+        let count = left.read(&mut lhs)?;
+        right.read_exact(&mut rhs[..count])?;
+        if count == 0 {
+            return Ok(right.read(&mut rhs[..1])? == 0);
+        }
+        if lhs[..count] != rhs[..count] {
+            return Ok(false);
+        }
+    }
 }
 
 fn same_release(installed: &Path, cli: &Path) -> bool {
@@ -162,7 +186,7 @@ fn looks_like_legacy_cli(mut image: File) -> io::Result<bool> {
         return Ok(false);
     }
 
-    // 旧清单没有内容摘要；再核对原 OCR 程序的只读标识，避免覆盖后来移入的普通 EXE。
+    // 只读标识先排除普通 EXE；是否属于原安装由发布清单或原文件字节核实。
     // 不加载、不执行，保留块边界的少量数据即可。
     let mut image = image.take(IMAGE_LIMIT);
     let needle = LEGACY_HELP.as_bytes();
@@ -434,13 +458,16 @@ mod tests {
         let target = cli.to_string_lossy().replace('/', "\\");
         fs::write(&cli, format!("MZ{LEGACY_HELP}"))?;
         fs::write(&ledger, uninstall_fixture("original-app", &target, 0))?;
+        let installed = temp.path().join("installed");
+        fs::create_dir(&installed)?;
+        fs::copy(&cli, installed.join("jchocr.exe"))?;
         let invoke = |app_id: OsString, isolated, extra| {
             let mut args = vec![
                 "--installer-legacy-cli".into(),
                 ledger.clone().into_os_string(),
                 app_id,
                 cli.clone().into_os_string(),
-                temp.path().as_os_str().to_owned(),
+                installed.as_os_str().to_owned(),
             ];
             if extra {
                 args.push("unexpected".into());
@@ -462,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn upgraded_command_requires_matching_installed_build_when_first_creation_is_missing() -> io::Result<()> {
+    fn upgraded_command_requires_matching_installed_build_even_with_a_creation_record() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let cli = root.join("jchocr.exe");
@@ -472,9 +499,9 @@ mod tests {
         fs::create_dir(root.join("resources"))?;
         fs::write(root.join("resources/snap-ocr-assets.json"), manifest)?;
         fs::write(root.join("JchTools.exe"), format!("MZ{manifest}"))?;
-        fs::write(&ledger, uninstall_fixture("app", &path, 0x801))?;
+        fs::write(&ledger, uninstall_fixture("app", &path, 0))?;
         fs::write(&cli, format!("MZ{LEGACY_HELP}另一个安装"))?;
-        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+        assert_eq!(legacy_cli(&ledger, "app", &cli, root), 1, "旧日志不能认领来自另一发布的现文件");
         fs::write(&cli, format!("MZ{LEGACY_HELP}{manifest}"))?;
         assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
         fs::remove_file(&ledger)?;
@@ -490,6 +517,9 @@ mod tests {
         let cli = temp.path().join("jchocr.exe");
         let ledger = temp.path().join("unins000.dat");
         fs::write(&cli, format!("MZ{LEGACY_HELP}"))?;
+        let installed = temp.path().join("installed");
+        fs::create_dir(&installed)?;
+        fs::copy(&cli, installed.join("jchocr.exe"))?;
         let mut data = uninstall_fixture("app", &cli.to_string_lossy().replace('/', "\\"), 0);
         let mut entry = vec![0; 4096];
         entry[0] = 0x20;
@@ -507,7 +537,7 @@ mod tests {
         let check = crc(&data[..444]);
         data[444..448].copy_from_slice(&check.to_le_bytes());
         fs::write(&ledger, data)?;
-        assert_eq!(legacy_cli(&ledger, "app", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
+        assert_eq!(legacy_cli(&ledger, "app", &cli, &installed), 0);
         Ok(())
     }
 
@@ -527,16 +557,20 @@ mod tests {
         image[..2].copy_from_slice(b"MZ");
         image.extend_from_slice(LEGACY_HELP.as_bytes());
         fs::write(&cli, image)?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 0);
-        assert_eq!(legacy_cli(&ledger, "other-app", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+        let installed = sandbox.path().join("installed");
+        fs::create_dir(&installed)?;
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, &installed), 1);
+        fs::copy(&cli, installed.join("jchocr.exe"))?;
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, &installed), 0);
+        assert_eq!(legacy_cli(&ledger, "other-app", &cli, &installed), 1);
         fs::write(&ledger, uninstall_fixture("app-id", &path, 1))?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, &installed), 1);
         fs::write(&ledger, uninstall_fixture("app-id", &format!("{path}.another"), 0))?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, &installed), 1);
         let mut damaged = uninstall_fixture("app-id", &path, 0);
         damaged.pop();
         fs::write(&ledger, damaged)?;
-        assert_eq!(legacy_cli(&ledger, "app-id", &cli, ledger.parent().unwrap_or(Path::new(""))), 1);
+        assert_eq!(legacy_cli(&ledger, "app-id", &cli, &installed), 1);
         Ok(())
     }
 }

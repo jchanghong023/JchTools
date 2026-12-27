@@ -1006,11 +1006,11 @@ fn timeout_cancel_terminal_retains_actual_reason() {
 fn cancellation_deadline_reason_covers_all_six_states() {
     let cases = [
         (true, true, false, "超时且取消接口未在 1 秒内确认"),
-        (false, true, false, "请求已取消但取消接口未在 1 秒内确认"),
+        (false, true, false, "已请求取消但接口未在 1 秒内确认"),
         (true, false, true, "超时且取消接口失败"),
         (false, false, true, "取消接口失败"),
-        (true, false, false, "超时且取消已确认"),
-        (false, false, false, "请求已取消且取消已确认"),
+        (true, false, false, "超时且取消接口已返回"),
+        (false, false, false, "已请求取消且接口已返回"),
     ];
     let mut seen = Vec::new();
     for (timed_out, pending, failed, fragment) in cases {

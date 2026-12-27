@@ -1,6 +1,6 @@
 //! 系统压力记录：仅在页面可见时观察，手动操作独立于观察生命周期。
 use super::welink_forwarding::{PageDelivery, PageRuntime, SlintPage};
-use super::{mpsc, AppWindow, ComponentHandle, Duration, PageKey, Rc, RefCell};
+use super::{mpsc, AppWindow, ComponentHandle, Duration, Rc, RefCell};
 use jchtools_system_pressure::{self as pressure, Snapshot};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -18,7 +18,7 @@ impl PressureObserver {
         view: &impl PressureView,
         visible: bool,
     ) -> Option<(Weak<()>, mpsc::Receiver<()>)> {
-        if visible != (view.screen() == PageKey::SystemPressure) {
+        if visible != view.observing() {
             return None;
         }
         let mut observation = self.observation.borrow_mut();
@@ -149,7 +149,7 @@ fn observe(
 }
 
 trait PressureView {
-    fn screen(&self) -> PageKey;
+    fn observing(&self) -> bool;
     fn set_path(&self, path: &str);
     fn pending(&self) -> bool;
     fn set_pending(&self, pending: bool);
@@ -167,8 +167,8 @@ trait PressureView {
 }
 
 impl PressureView for AppWindow {
-    fn screen(&self) -> PageKey {
-        self.get_active_page()
+    fn observing(&self) -> bool {
+        self.get_observing_pressure()
     }
 
     fn set_path(&self, path: &str) {
@@ -231,7 +231,7 @@ impl ActionState {
     }
 
     fn apply(&self, view: &impl PressureView, visible: &Weak<()>, sample: &Sample) {
-        if view.screen() != PageKey::SystemPressure || visible.strong_count() == 0 {
+        if !view.observing() || visible.strong_count() == 0 {
             return;
         }
         if !view.pending() && self.revision.load(Ordering::Relaxed) == sample.revision {
@@ -338,7 +338,7 @@ where
             });
         }
     };
-    visibility(ui.get_active_page() == PageKey::SystemPressure);
+    visibility(ui.get_observing_pressure());
     ui.on_pressure_visible_changed(visibility);
     observer
 }
@@ -347,6 +347,7 @@ where
 mod tests {
     use super::super::{model_fixture::model, welink_forwarding::page_test::MemoryRuntime};
     use super::*;
+    use jchtools_ui::PageKey;
     use std::cell::Cell;
 
     fn feedback(view: &AppWindow) -> (String, String) {

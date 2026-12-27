@@ -2,6 +2,7 @@ use super::{Item, LIMIT};
 use jchtools_file_core::process::CapturedOutput;
 use jchtools_foundation::system_proxy::SystemProxy;
 use std::{
+    cell::OnceCell,
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -30,6 +31,7 @@ const TEMP_WRITE: &str = "无法写入跨机剪贴板的临时内容。";
 const BAD_BRANCH: &str = "远端 jch-clipboard 是普通分支，跨机剪贴板不会读取或覆盖。";
 const BAD_REPLY: &str = "Git 返回的分支或对象信息无效。";
 const CANCELLED: &str = "操作已取消。";
+pub const SEND_UNCONFIRMED: &str = "未收到远端发送确认";
 
 pub fn check(url: &str, cancel: &AtomicBool) -> Result<(), String> {
     Session::new(url, cancel, true)?.probe().map(|_| ())
@@ -44,6 +46,7 @@ pub fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Result<(), S
     let git = Session::new(url, cancel, false)?;
     let advertised = git.probe()?;
     git.init(advertised.as_deref())?;
+    git.verify_push_target()?;
     let previous = if advertised.is_some() {
         let fetched = git.fetch()?;
         git.clipboard_blob(&fetched)?;
@@ -72,11 +75,13 @@ pub fn send(url: &str, items: &[Arc<Item>], cancel: &AtomicBool) -> Result<(), S
     result
 }
 
+pub(crate) type Items = Option<(String, Result<Vec<Item>, String>)>;
+
 pub(crate) fn receive(
     url: &str,
     skip: impl Fn(&str) -> bool,
     cancel: &AtomicBool,
-) -> Result<Option<(String, Vec<Item>)>, String> {
+) -> Result<Items, String> {
     Session::new(url, cancel, false)?.receive(skip)
 }
 
@@ -128,6 +133,8 @@ struct Session<'a> {
     url: &'a str,
     cancel: &'a AtomicBool,
     interactive: bool,
+    read_url: OnceCell<String>,
+    batch_ssh: OnceCell<String>,
 }
 
 impl<'a> Session<'a> {
@@ -166,6 +173,8 @@ impl<'a> Session<'a> {
             url,
             cancel,
             interactive,
+            read_url: OnceCell::new(),
+            batch_ssh: OnceCell::new(),
         })
     }
 
@@ -221,29 +230,69 @@ impl<'a> Session<'a> {
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env("GCM_INTERACTIVE", "never")
                 .env("GIT_ASKPASS", "")
-                .env("SSH_ASKPASS_REQUIRE", "never")
-                .env("GIT_SSH_VARIANT", "ssh")
-                .env(
-                    "GIT_SSH_COMMAND",
-                    "ssh -oBatchMode=yes -oConnectTimeout=8 -oConnectionAttempts=1 \
-                     -oStrictHostKeyChecking=yes -oUpdateHostKeys=no -oControlPath=none",
-                );
+                .env("SSH_ASKPASS_REQUIRE", "never");
         }
         cmd
     }
 
-    fn apply_network_defaults(&self, command: &mut Command, push: bool) -> Result<(), String> {
-        let proxy = system_proxy();
-        if !proxy.is_enabled() {
-            return Ok(());
+    fn read_target(&self) -> Result<&str, String> {
+        if let Some(url) = self.read_url.get() {
+            return Ok(url);
         }
-        let url = self.network_url(push)?;
-        if let Some((name, endpoint)) =
-            jchtools_git_tools::git_tools::system_proxy_default(&url, &proxy)
-        {
-            command.env(name, endpoint);
+        let url = self.network_url(false)?;
+        Ok(self.read_url.get_or_init(|| url))
+    }
+
+    fn verify_push_target(&self) -> Result<(), String> {
+        if self.read_target()? != self.network_url(true)? {
+            return Err("系统 Git 的读取与写入仓库地址不同，未发送。请检查 Git 的地址重写配置。".into());
         }
         Ok(())
+    }
+
+    fn apply_network_defaults(&self, command: &mut Command) -> Result<(), String> {
+        let url = self.read_target()?;
+        if !self.interactive && ssh_target(url) {
+            if self.batch_ssh.get().is_none() {
+                let ssh = self.configured_ssh()?;
+                let _ = self.batch_ssh.set(batch_ssh(&ssh)?);
+            }
+            if let Some(ssh) = self.batch_ssh.get() {
+                command.env("GIT_SSH_COMMAND", ssh);
+            }
+        }
+        let proxy = system_proxy();
+        if proxy.is_enabled() {
+            if let Some((name, endpoint)) =
+                jchtools_git_tools::git_tools::system_proxy_default(url, &proxy)
+            {
+                command.env(name, endpoint);
+            }
+        }
+        Ok(())
+    }
+
+    fn configured_ssh(&self) -> Result<String, String> {
+        if let Some(command) = environment("GIT_SSH_COMMAND")? {
+            return Ok(command);
+        }
+        let mut git = self.command();
+        git.args(["config", "--get", "core.sshCommand"]);
+        let invalid = "无法读取系统 Git 的 SSH 客户端设置。";
+        let output = capture_git(&mut git, Duration::from_secs(8), self.cancel, None)
+            .map_err(|_| invalid)?;
+        match output.status.code() {
+            Some(0) if !output.stdout_truncated => {
+                let command = str::from_utf8(&output.stdout).map_err(|_| invalid)?;
+                return Ok(command.trim_end_matches(['\r', '\n']).to_owned());
+            }
+            Some(1) if output.stderr.is_empty() => {}
+            _ => return Err(invalid.into()),
+        }
+        Ok(environment("GIT_SSH")?.map_or_else(
+            || "ssh -oStrictHostKeyChecking=yes".into(),
+            |path| format!("'{}'", path.replace('\'', "'\\''")),
+        ))
     }
 
     fn network_url(&self, push: bool) -> Result<String, String> {
@@ -289,6 +338,9 @@ impl<'a> Session<'a> {
         } else {
             text.trim_end()
         };
+        if url.is_empty() || url.chars().any(char::is_control) {
+            return Err(error.into());
+        }
         Ok(url.to_owned())
     }
 
@@ -308,11 +360,10 @@ impl<'a> Session<'a> {
     }
 
     fn execution_command(&self, args: &[&str]) -> Result<Command, String> {
-        let network = matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
-        let push = args.first() == Some(&"push");
+        let network = matches!(args.first(), Some(&"ls-remote" | &"fetch"));
         let mut command = self.command();
         if network {
-            self.apply_network_defaults(&mut command, push)?;
+            self.apply_network_defaults(&mut command)?;
         }
         command.args(args);
         Ok(command)
@@ -391,32 +442,56 @@ impl<'a> Session<'a> {
         // 空期望值要求远端分支仍不存在；已有分支只允许替换实际抓取并验证过的提交。
         let lease = format!("--force-with-lease={BRANCH}:{}", previous.unwrap_or_default());
         let refspec = format!("{new}:{BRANCH}");
-        self.execution_command(&[
+        // 以显式 pushurl 禁用隐含 pushInsteadOf；即使用户设置在核对后改动，
+        // 推送也不会走一个只用于写入的不同重写规则。
+        self.verify_push_target()?;
+        let remote = self.root.path().file_name().and_then(|name| name.to_str())
+            .ok_or("无法确定临时 Git 缓存名称。")?;
+        let assigned = format!("remote.{remote}.url={}", self.url);
+        let push_url = format!("remote.{remote}.pushurl={}", self.url);
+        let mut command = self.command();
+        self.apply_network_defaults(&mut command)?;
+        command.args([
+            "-c",
+            &assigned,
+            "-c",
+            &push_url,
             "push",
+            "--porcelain",
             "--no-follow-tags",
             "--recurse-submodules=no",
             "--no-signed",
             "--no-verify",
             &lease,
             "--",
-            self.url,
+            remote,
             &refspec,
-        ])
+        ]);
+        Ok(command)
     }
 
     fn push_once(&self, command: &mut Command) -> Result<(), String> {
         let stage = "发送内容";
-        checked_stdout(
-            self.execute_command(command, stage, None, Duration::from_secs(20))?,
-            stage,
-        )?;
-        Ok(())
+        let unconfirmed = |reason| format!("{SEND_UNCONFIRMED}：{reason} 保留草稿，请先检查远端是否已收到，不要直接重复发送。");
+        let output = self.execute_command(command, stage, None, Duration::from_secs(20))
+            .map_err(unconfirmed)?;
+        if output.status.success() && !output.stdout_truncated {
+            return Ok(());
+        }
+        let explicitly_rejected = output.stdout.split(|byte| *byte == b'\n')
+            .any(|line| line.starts_with(b"!\t"));
+        let error = git_error(stage, &output.stderr);
+        if explicitly_rejected || error.contains("远端分支已变化") || error.contains("远端拒绝过大的请求") {
+            Err(error)
+        } else {
+            Err(unconfirmed(error))
+        }
     }
 
     fn receive(
         &self,
         skip: impl Fn(&str) -> bool,
-    ) -> Result<Option<(String, Vec<Item>)>, String> {
+    ) -> Result<Items, String> {
         let Some(advertised) = self.probe()? else {
             return Ok(None);
         };
@@ -429,11 +504,18 @@ impl<'a> Session<'a> {
         if skip(&fetched) {
             return Ok(None);
         }
-        let (blob, version) = self.clipboard_blob(&fetched)?;
-        let items = read_items(&blob, version, |stage, args, size| {
-            checked_stdout(self.execute_bounded(stage, args, size)?, stage)
-        })?;
-        Ok(Some((fetched, items)))
+        let items = self.clipboard_blob(&fetched).and_then(|(blob, version)| {
+            read_items(&blob, version, |stage, args, size| {
+                checked_stdout(self.execute_bounded(stage, args, size)?, stage)
+            })
+        });
+        match items.as_ref().err().map(String::as_str) {
+            None | Some(BAD_BRANCH | BAD_REPLY | REMOTE_TOO_LARGE | wire::BAD_WIRE
+                | "远端正文为空，未写入剪贴板。" | "远端正文不是有效的 UTF-8 文字。") => {
+                Ok(Some((fetched, items)))
+            }
+            Some(_) => items.map(|_| None),
+        }
     }
 
     fn clipboard_blob(&self, commit: &str) -> Result<(String, Version), String> {
@@ -451,6 +533,46 @@ impl<'a> Session<'a> {
         make_commit(self.root.path(), body, marker, nonce, |stage, args| {
             self.run(stage, args)
         })
+    }
+}
+
+fn ssh_target(url: &str) -> bool {
+    if let Some((scheme, _)) = url.split_once("://") {
+        return scheme.eq_ignore_ascii_case("ssh");
+    }
+    url.find(':').is_some_and(|colon| colon > 1 && !url[..colon].contains(['/', '\\']))
+}
+
+fn environment(key: &str) -> Result<Option<String>, String> {
+    #[cfg(not(test))]
+    return std::env::var_os(key)
+        .map(|value| value.into_string().map_err(|_| "系统 Git 的 SSH 设置编码无效。".into()))
+        .transpose();
+    #[cfg(test)]
+    {
+        let _ = key;
+        Ok(None)
+    }
+}
+
+fn batch_ssh(command: &str) -> Result<String, String> {
+    let command = command.trim();
+    let delimiter = command.chars().next().filter(|ch| matches!(ch, '\'' | '"'));
+    let end = if let Some(quote) = delimiter {
+        command[1..].find(quote).map_or(command.len(), |index| index + 2)
+    } else {
+        command.find(char::is_whitespace).unwrap_or(command.len())
+    };
+    let (program, args) = command.split_at(end);
+    let client = program.trim_matches(['\'', '"']).rsplit(['/', '\\']).next().unwrap_or_default();
+    if client.eq_ignore_ascii_case("ssh") || client.eq_ignore_ascii_case("ssh.exe") {
+        Ok(format!("{program} -oBatchMode=yes{args}"))
+    } else if ["plink", "plink.exe", "tortoiseplink", "tortoiseplink.exe"]
+        .iter().any(|candidate| client.eq_ignore_ascii_case(candidate))
+    {
+        Ok(format!("{program} -batch{args}"))
+    } else {
+        Err("无法确保自定义 SSH 客户端不弹出认证；请使用 OpenSSH 或 Plink。".into())
     }
 }
 

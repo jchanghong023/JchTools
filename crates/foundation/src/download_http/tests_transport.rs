@@ -25,13 +25,20 @@ impl Resolver for FixtureResolver {
 struct ResponseTransport {
     buffers: LazyBuffers,
     response: Option<&'static [u8]>,
+    output: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl Transport for ResponseTransport {
     fn buffers(&mut self) -> &mut dyn Buffers {
         &mut self.buffers
     }
-    fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), Error> {
+    fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), Error> {
+        if let Some(output) = &self.output {
+            output
+                .lock()
+                .unwrap()
+                .extend_from_slice(&self.buffers.output()[..amount]);
+        }
         Ok(())
     }
     fn await_input(&mut self, _: NextTimeout) -> Result<bool, Error> {
@@ -62,12 +69,18 @@ impl Script {
     fn finished(&self) -> bool {
         self.0.lock().unwrap().is_empty()
     }
-    fn agent(&self, config: Config, retry_proxy_tunnel: bool) -> Agent {
+    fn agent(
+        &self,
+        config: Config,
+        retry_proxy_tunnel: bool,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Agent {
         Agent::with_parts(
             config,
             ConnectionStage {
                 inner: self.clone(),
                 retry_proxy_tunnel,
+                cancelled,
             },
             FixtureResolver,
         )
@@ -92,8 +105,82 @@ impl Connector for Script {
         Ok(Some(ResponseTransport {
             buffers: LazyBuffers::new(1024, 1024),
             response: Some(outcome?),
+            output: None,
         }))
     }
+}
+
+#[derive(Debug)]
+struct ForwardSocket(Arc<Mutex<Vec<u8>>>);
+
+impl Connector for ForwardSocket {
+    type Out = ResponseTransport;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        _: Option<()>,
+    ) -> Result<Option<Self::Out>, Error> {
+        if details.config.proxy().is_some() {
+            return Ok(None);
+        }
+        assert_eq!(details.uri.host(), Some("proxy.invalid"));
+        Ok(Some(ResponseTransport {
+            buffers: LazyBuffers::new(1024, 1024),
+            response: Some(OK),
+            output: Some(Arc::clone(&self.0)),
+        }))
+    }
+}
+
+#[test]
+fn plain_http_forward_proxy_get_uses_absolute_target_without_connect() {
+    let proxy =
+        crate::system_proxy::SystemProxy::from_registry_values(1, Some("proxy.invalid:8080"), None);
+    let mut download = Download::new("http://origin.invalid:8081/image?a=1", &proxy);
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let response = download
+        .get_with(
+            Agent::config_builder,
+            "fixture",
+            || Ok(()),
+            |config, _, _| {
+                Agent::with_parts(
+                    config,
+                    ().chain(ForwardSocket(Arc::clone(&output)))
+                        .chain(ConnectProxyConnector::default()),
+                    FixtureResolver,
+                )
+            },
+        )
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let output = output.lock().unwrap();
+    assert!(output.starts_with(b"GET http://origin.invalid:8081/image?a=1 HTTP/1.1\r\n"));
+    assert!(
+        !output
+            .windows(b"CONNECT ".len())
+            .any(|window| window == b"CONNECT ")
+    );
+    assert!(!download.is_fallback());
+}
+
+#[test]
+fn forward_proxy_407_falls_back_but_target_407_inside_tunnel_does_not() {
+    const AUTH: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n";
+    let proxy =
+        crate::system_proxy::SystemProxy::from_registry_values(1, Some("proxy.invalid:8080"), None);
+    let script = Script::new([(true, Ok(AUTH)), (false, Ok(OK))]);
+    let mut forward = Download::new("http://origin.invalid/image", &proxy);
+    assert_eq!(get(&mut forward, &script).unwrap().status(), 200);
+    assert!(forward.is_fallback());
+    assert!(script.finished());
+
+    let script = Script::new([(true, Ok(AUTH))]);
+    let mut tunnel = download();
+    assert_eq!(get(&mut tunnel, &script).unwrap().status(), 407);
+    assert!(!tunnel.is_fallback());
+    assert!(script.finished());
 }
 
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncontent";
@@ -119,7 +206,7 @@ fn get(
         Agent::config_builder,
         "fixture",
         || Ok(()),
-        |config, retry| script.agent(config, retry),
+        |config, retry, flag| script.agent(config, retry, flag),
     )
 }
 
@@ -131,6 +218,136 @@ fn transient_connect_refusal_retries_proxy_before_any_direct_fallback() {
     assert_eq!(response.body_mut().read_to_string().unwrap(), "content");
     assert!(!request.is_fallback());
     assert!(script.finished());
+}
+
+#[test]
+fn cancellation_during_connect_refusal_does_not_start_another_tunnel() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let script = Script::new([(true, Err(refused(503)))]);
+    let mut request = download().with_cancel_flag(Arc::clone(&cancelled));
+    let result = request.get_with(
+        Agent::config_builder,
+        "fixture",
+        || {
+            if cancelled.load(Ordering::Acquire) {
+                Err("cancelled by caller".into())
+            } else {
+                Ok(())
+            }
+        },
+        |config, retry, flag| {
+            Agent::with_parts(
+                config,
+                ConnectionStage {
+                    inner: CancelAtConnect {
+                        script: script.clone(),
+                        cancelled: Arc::clone(&cancelled),
+                    },
+                    retry_proxy_tunnel: retry,
+                    cancelled: flag,
+                },
+                FixtureResolver,
+            )
+        },
+    );
+    assert_eq!(result.unwrap_err(), "cancelled by caller");
+    assert!(!request.is_fallback());
+    assert!(script.finished());
+}
+
+#[derive(Debug)]
+struct CancelAtConnect {
+    script: Script,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Connector for CancelAtConnect {
+    type Out = ResponseTransport;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, Error> {
+        let result = self.script.connect(details, chained);
+        self.cancelled.store(true, Ordering::Release);
+        result
+    }
+}
+
+#[derive(Debug)]
+struct FailingResolver;
+
+impl Resolver for FailingResolver {
+    fn resolve(&self, _: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, Error> {
+        Err(Error::Io(io::Error::from_raw_os_error(11001)))
+    }
+}
+
+#[test]
+fn probe_classifies_resolver_io_failure_for_the_endpoint_actually_resolved() {
+    let proxied = download();
+    let direct = Download::direct("https://origin.invalid/file");
+    for (download, expected) in [
+        (proxied, ProbeFailureKind::ProxyDns),
+        (direct, ProbeFailureKind::Dns),
+    ] {
+        let probe = download
+            .latency_probe_with(Duration::from_secs(1), "fixture", |config, _| {
+                Agent::with_parts(
+                    config,
+                    ConnectProxyConnector::default(),
+                    DownloadResolver(FailingResolver),
+                )
+            })
+            .unwrap();
+        let failure = probe.head().unwrap_err();
+        assert_eq!(failure.kind, expected);
+        assert!(failure.detail.contains("11001"));
+    }
+}
+
+#[test]
+fn cancellation_while_preparing_agent_prevents_connection() {
+    let cancel = DownloadCancellation::default();
+    let script = Script::new([]);
+    let mut download = download().with_cancellation(&cancel);
+    let result = download.get_with(
+        Agent::config_builder,
+        "fixture",
+        || Ok(()),
+        |config, retry, flag| {
+            cancel.cancel();
+            script.agent(config, retry, flag)
+        },
+    );
+    assert_eq!(result.unwrap_err(), "下载已取消");
+    assert!(!download.is_fallback());
+}
+
+#[test]
+fn truncated_body_and_read_timeout_are_transport_errors_without_raw_content() {
+    let script = Script::new([(
+        true,
+        Ok(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nab".as_slice()),
+    )]);
+    let mut request = download();
+    let error = get(&mut request, &script)
+        .unwrap()
+        .body_mut()
+        .read_to_vec()
+        .unwrap_err()
+        .into_io();
+    assert!(body_transport_failed(&error));
+    assert!(body_failure_reason(&error).contains("UnexpectedEof"));
+
+    let timeout = Error::Timeout(Timeout::RecvBody).into_io();
+    assert!(body_transport_failed(&timeout));
+    assert_eq!(body_failure_reason(&timeout), "读取响应体超时");
+
+    let invalid = io::Error::new(ErrorKind::InvalidData, "private detail");
+    assert!(!body_transport_failed(&invalid));
+    assert!(!body_failure_reason(&invalid).contains("private detail"));
 }
 
 #[test]
@@ -197,7 +414,7 @@ fn probe_refused_connect_ends_without_retry_and_status_responses_keep_their_stat
     let script = Script::new([(true, Err(refused(502))), (true, Ok(GONE))]);
     let probe = request
         .latency_probe_with(Duration::from_secs(1), "fixture", |config, retry| {
-            script.agent(config, retry)
+            script.agent(config, retry, None)
         })
         .unwrap();
     let failure = probe.head().unwrap_err();
@@ -243,7 +460,7 @@ fn malformed_configured_proxy_cannot_silently_bypass_proxy_or_leak_configuration
             Agent::config_builder,
             "fixture",
             || Ok(()),
-            |_, _| panic!("无效代理配置不能发出请求"),
+            |_, _, _| panic!("无效代理配置不能发出请求"),
         )
         .unwrap_err();
     assert_eq!(error, "无法解析 Windows 系统代理");
@@ -267,7 +484,7 @@ fn cancellation_between_proxy_failure_and_direct_attempt_prevents_any_second_con
                 Err("cancelled by caller".into())
             }
         },
-        |config, retry| script.agent(config, retry),
+        |config, retry, flag| script.agent(config, retry, flag),
     );
     assert_eq!(result.unwrap_err(), "cancelled by caller");
     assert!(script.finished());
@@ -307,7 +524,7 @@ fn handshake_timeout_is_not_a_proxy_fallback_and_plain_http_is_not_labelled_tls(
                 Agent::config_builder,
                 "fixture",
                 || Ok(()),
-                |config, _| {
+                |config, _, _| {
                     Agent::with_parts(
                         config,
                         script.clone().chain(HandshakeStage(TimeoutHandshake)),

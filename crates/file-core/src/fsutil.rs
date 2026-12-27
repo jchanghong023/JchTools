@@ -21,7 +21,7 @@ pub use task_lock::RootGuard;
 pub use validate::{
     ensure_plain_entry, path_string, relative_string, safe_join, safe_relative, validate_component,
 };
-pub use workspace::is_extraction_workspace;
+pub use workspace::{has_extraction_workspace_marker, is_extraction_workspace};
 
 #[cfg(windows)]
 pub use rootops::protected_root;

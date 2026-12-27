@@ -1,6 +1,6 @@
 use crate::asset_util::{
     atomic_replace_dir, ensure_not_cancelled, finalize_staging, require_component_members,
-    require_inference_members_for_scenario,
+    require_inference_members_for_scenario, take_initialization_lease,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,12 +77,27 @@ pub(super) fn bundled_runtime_dir() -> Result<Option<PathBuf>, String> {
     jchtools_foundation::xberg_settings::bundled_directory()
 }
 
-/// 同一次只读查询返回有效来源和迁移警告，避免切换前再次写入配置。
-pub(super) fn selection_for_migration() -> Result<(Option<PathBuf>, Option<String>), String> {
-    if let Some(directory) = test_dir_override(TEST_RUNTIME_DIR_ENV)? {
-        return Ok((directory, test_migration_warning().flatten()));
+/// 原配置可能不再能作为运行目录，但仍可只读提供复制前必须核对的资产。
+pub(super) fn selection_for_migration() -> Result<jchtools_foundation::xberg_settings::RuntimeSelection, String> {
+    if let Some(configured) = test_dir_override(TEST_RUNTIME_DIR_ENV)? {
+        let (active, warning) = match configured.as_deref() {
+            Some(path) if !path.join("xberg.exe").is_file() => (
+                bundled_runtime_dir()?.map(fs::canonicalize).transpose().map_err(|error| error.to_string())?,
+                Some("已保存的 Xberg 目录不可用".into()),
+            ),
+            _ => (configured.clone(), test_migration_warning().flatten()),
+        };
+        return Ok(jchtools_foundation::xberg_settings::RuntimeSelection { active, configured, warning });
     }
-    jchtools_foundation::xberg_settings::effective_directory_with_warning()
+    jchtools_foundation::xberg_settings::runtime_selection()
+}
+
+/// 自动发现的回退目录不等于已获确认、写入 SQLite 的来源。
+pub(super) fn configured_runtime_dir() -> Result<Option<PathBuf>, String> {
+    if let Some(override_dir) = test_dir_override(TEST_RUNTIME_DIR_ENV)? {
+        return Ok(override_dir);
+    }
+    jchtools_foundation::xberg_settings::runtime_selection().map(|selection| selection.configured)
 }
 
 /// 读取应用级 SQLite 保存的共享 Xberg 运行目录。
@@ -357,37 +372,6 @@ pub fn initialize(cancel: &AtomicBool, mut progress: impl FnMut(String)) -> Resu
         ),
     }
     result
-}
-
-fn take_initialization_lease(root: &Path) -> Result<fs::File, String> {
-    let mut options = fs::OpenOptions::new();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        options
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-    }
-    let file = options
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(root.join("initialization.lock"))
-        .map_err(|error| format!("打开共享资产初始化锁失败：{error}"))?;
-    if jchtools_file_core::fsutil::is_link(
-        &file.metadata().map_err(|error| format!("检查共享资产初始化锁失败：{error}"))?,
-    ) {
-        return Err("共享资产初始化锁路径不安全".into());
-    }
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(fs::TryLockError::WouldBlock) => Err("共享资产初始化尚未空闲".into()),
-        Err(fs::TryLockError::Error(error)) => Err(format!("获取共享资产初始化锁失败：{error}")),
-    }
 }
 
 /// 仅回收当前资产根中初始化锁保护的暂存；不触碰旧资产源、音频回滚备份及成果。

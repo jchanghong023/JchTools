@@ -7,6 +7,10 @@ use rusqlite::Connection;
 use std::cell::{Cell, RefCell};
 use std::io;
 
+fn create_sync_request(path: &Path) -> Result<File> {
+    submit_sync_request(path, &jchtools_foundation::logging::new_operation_id())
+}
+
 fn memory_db() -> Connection {
     let connection = Connection::open_in_memory().unwrap();
     connection
@@ -507,6 +511,30 @@ fn on_demand_refresh_joins_periodic_work_and_cancels_only_without_waiters() {
 }
 
 #[test]
+fn periodic_due_time_takes_over_in_flight_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = sync_request_path(dir.path(), 42);
+    let intake = Intake::default();
+    let mut poll = ServicePoll::new(None, 42, |_| Ok(()));
+    let start = Instant::now();
+    let due = start + PERIOD;
+    poll.tick(&intake, &path, start, |_| (Ok(CheckResult::Updated), "initial".into()), |_| Ok(()));
+    let now = Cell::new(due - Duration::from_secs(1));
+    let recovery = intake.refresh();
+    poll.tick_with_clock(&intake, &path, now.get(), || now.get(), |cancel| {
+        assert!(!cancel());
+        now.set(due);
+        drop(recovery);
+        assert!(!cancel(), "scheduled round takes over after its due time");
+        (Ok(CheckResult::Unchanged), "reused".into())
+    }, |_| Ok(()));
+    poll.tick(&intake, &path, due, |_| panic!("periodic refresh already completed"), |_| Ok(()));
+    assert_eq!(poll.state.last_check.as_deref(), Some("reused"));
+    poll.tick(&intake, &path, due + PERIOD, |_| (Ok(CheckResult::Updated), "next cycle".into()), |_| Ok(()));
+    assert_eq!(poll.state.last_check.as_deref(), Some("next cycle"));
+}
+
+#[test]
 fn invalid_plaintext_never_opens_the_registry() {
     for token in ["", "before\0after"] {
         assert_eq!(
@@ -897,14 +925,14 @@ fn manual_receipt_reports_its_own_failure_even_after_a_new_periodic_check() {
 }
 
 #[test]
-fn manual_client_waits_until_the_started_service_publishes_its_check() {
+fn manual_client_submits_after_lock_and_pid_publication_without_waiting_for_sqlite() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let request = sync_request_path(root, 42);
     let service_lock = Cell::new(None);
     let db = open_db(root).unwrap();
     let publish_state = |state: &Status| publish(root, state);
-    let mut service = None;
+    let mut service = ServicePoll::new(None, 42, |_| Err("SQLite unavailable".into()));
 
     sync_local_now_with(
         false,
@@ -917,18 +945,14 @@ fn manual_client_waits_until_the_started_service_publishes_its_check() {
         },
         || {
             assert!(running_at(root).unwrap());
-            if let Some(service) = &mut service {
-                let service: &mut ServicePoll = service;
-                assert!(request.exists());
-                service.tick(&Intake::default(), &request, Instant::now(), |_| {
-                    (Ok(CheckResult::Updated), "updated manually".into())
-                }, publish_state);
-            } else {
-                assert!(!request.exists(), "no sync request before the service is ready");
-                service = Some(ServicePoll::new(Some(&db), 42, publish_state));
-            }
+            assert!(request.exists(), "the locked service can accept requests before status publication");
+            service.tick(&Intake::default(), &request, Instant::now(), |_| {
+                (Ok(CheckResult::Updated), "updated manually".into())
+            }, |_| Err("SQLite unavailable".into()));
         },
     ).unwrap();
+    assert_eq!(read_record(&db).unwrap().last_check, None);
+    service.tick(&Intake::default(), &request, Instant::now(), |_| panic!("publication must not run the command again"), publish_state);
     assert_eq!(read_record(&db).unwrap().last_check.as_deref(), Some("updated manually"));
     assert!(!request.exists());
 
@@ -941,7 +965,7 @@ fn manual_client_waits_until_the_started_service_publishes_its_check() {
 }
 
 #[test]
-fn manual_client_can_retry_after_background_stops_before_publishing() {
+fn confirmed_manual_result_survives_background_exit_before_state_publication() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let request = sync_request_path(root, 42);
@@ -964,7 +988,7 @@ fn manual_client_can_retry_after_background_stops_before_publishing() {
             drop(lock.take().unwrap());
         },
     );
-    assert_eq!(result.unwrap_err(), "CodeAgent 后台已停止，未确认凭据同步结果");
+    result.expect("a received result survives background exit and failed status publication");
     assert!(!request.exists());
 
     let request = sync_request_path(root, 43);
@@ -1089,22 +1113,17 @@ fn manual_check_retries_publication_without_rechecking_and_honors_exit_pause() {
         },
         |state| publish_to(&broken_db, state),
     );
-    assert!(request.is_file());
     assert_eq!(read_record(&connection).unwrap().result, CheckResult::Waiting);
-
-    poll.tick(
-        &intake, &request, Instant::now(),
-        |_| panic!("pending publication must not re-check a manual request"),
-        |state| {
-            assert!(request.is_file(), "request remains until status is published");
-            publish(state)
-        },
-    );
     assert_eq!(
-        wait_for_sync(client, || Ok(true), || true, || panic!("result already published")).unwrap_err(),
+        wait_for_sync(client, || Ok(true), || true, || panic!("receipt must not wait for SQLite")).unwrap_err(),
         "业务测试成功，凭证同步失败：测试详情"
     );
     assert!(!request.exists());
+    poll.tick(
+        &intake, &request, Instant::now(),
+        |_| panic!("pending publication must not re-check a manual request"),
+        publish,
+    );
     let recorded = read_record(&connection).unwrap();
     assert_eq!(recorded.result, CheckResult::DecryptFailed);
     assert_eq!(recorded.last_check.as_deref(), Some("check timestamp"));

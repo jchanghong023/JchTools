@@ -140,7 +140,7 @@ fn failed_cancelled_and_read_only_outcomes_never_claim_files_were_restored() {
         state.control = Some(control);
         state.extract_task = Some("解压任务".into());
         state.fail_page = 2;
-        state.extracting = true;
+        state.applying = true;
         state.task = Some("整理任务".into());
         state.page = 1;
         state.page_starts = vec![0, 91];
@@ -151,7 +151,7 @@ fn failed_cancelled_and_read_only_outcomes_never_claim_files_were_restored() {
     assert!(dispatch(
         &pump,
         &ui,
-        Event::Failed("已应用户要求停止".into())
+        Event::Cancelled("已应用户要求停止".into())
     ));
     assert!(ui.get_status().contains("不会自动回滚"));
     assert_eq!(ui.get_notice_text(), "已应用户要求停止");
@@ -165,7 +165,6 @@ fn failed_cancelled_and_read_only_outcomes_never_claim_files_were_restored() {
                 page: Some((91, 1, Some("delete".into()))),
                 summary: true
             },
-            Effect::FailPage(2),
             Effect::Quit
         ]
     );
@@ -184,6 +183,18 @@ fn failed_cancelled_and_read_only_outcomes_never_claim_files_were_restored() {
     assert_eq!(ui.git_state.borrow().as_str(), "失败");
     assert_eq!(ui.git_stage.borrow().as_str(), "预检");
     assert!(pump.state.borrow().git_shared.is_none());
+}
+
+#[test]
+fn late_cancel_request_does_not_turn_an_actual_failure_into_cancellation() {
+    let (pump, ui) = fixture();
+    ui.set_busy(true);
+    let control = Arc::new(Control::default());
+    control.cancel();
+    pump.state.borrow_mut().control = Some(control);
+    dispatch(&pump, &ui, Event::Failed("权限不足".into()));
+    assert_eq!(ui.get_error_text(), "权限不足");
+    assert!(ui.get_notice_text().is_empty());
 }
 
 #[test]
@@ -207,6 +218,9 @@ fn extract_count_replies_cannot_unlock_a_stale_or_empty_confirmation() {
         quarantine_directories: 2,
         excluded_directories: 3,
         excluded_files: 4,
+        link_entries: 5,
+        protected_system_directories: 6,
+        ..ArchiveCount::default()
     };
     for archives in [0, 2] {
         dispatch(
@@ -241,6 +255,8 @@ fn extract_count_replies_cannot_unlock_a_stale_or_empty_confirmation() {
 #[test]
 fn extract_terminal_preserves_plan_flags_and_current_failure_page() {
     let (pump, ui) = fixture();
+    ui.set_active_page(PageKey::Extract);
+    ui.set_panel(2);
     ui.set_has_task(true);
     ui.set_ready(true);
     ui.set_busy(true);
@@ -259,6 +275,7 @@ fn extract_terminal_preserves_plan_flags_and_current_failure_page() {
     assert!(ui.metrics.borrow().contains("永久删除 8 个"));
     assert_eq!(effects(&ui), [Effect::FailPage(0)]);
     pump.state.borrow_mut().fail_page = 3;
+    pump.state.borrow_mut().fail_requested_page = 3;
     pump.state.borrow_mut().close_after = true;
     let summary = Summary {
         archives_ok: 1,
@@ -283,6 +300,8 @@ fn git_progress_and_early_terminal_keep_diagnostics_and_final_fields() {
     shared.retry_wait.store(7, Relaxed);
     let mut state = pump.state.borrow_mut();
     state.runtime = RuntimeMode::Git;
+    state.tool = Tool::Git;
+    ui.set_active_page(PageKey::Git);
     state.control = Some(Arc::new(Control::default()));
     drop(state);
     ui.set_busy(true);
@@ -321,39 +340,50 @@ fn git_progress_and_early_terminal_keep_diagnostics_and_final_fields() {
 }
 
 #[test]
-fn md_terminal_freezes_final_count_and_never_replaces_close_confirmation() {
+fn md_conflict_ignores_late_results_and_terminal_preserves_actual_counts_and_errors() {
     let (pump, ui) = fixture();
-    ui.set_busy(true);
-    ui.set_confirm_kind(3);
-    assert!(dispatch(
-        &pump,
-        &ui,
-        Event::MdNeedsConfirm("覆盖合并结果".into())
-    ));
-    assert_eq!(ui.get_confirm_kind(), 3);
-    assert!(ui.get_status().contains("请先完成关闭确认"));
-    assert!(effects(&ui).is_empty());
-    ui.set_confirm_kind(0);
-    dispatch(&pump, &ui, Event::MdNeedsConfirm("覆盖分片".into()));
+    let begin = |control| {
+        let mut state = pump.state.borrow_mut();
+        state.control = Some(control);
+        state.runtime = RuntimeMode::Md;
+        state.tool = Tool::Md;
+        ui.set_active_page(PageKey::Md);
+        ui.set_busy(true);
+    };
+    begin(Arc::new(Control::default()));
+    assert!(dispatch(&pump, &ui, Event::MdNeedsConfirm("覆盖分片".into())));
     assert_eq!(ui.get_confirm_kind(), 4);
     assert_eq!(ui.confirm_text.borrow().as_str(), "覆盖分片");
 
+    ui.set_confirm_kind(0);
+    let cancelled = Arc::new(Control::default());
+    cancelled.cancel();
+    begin(cancelled);
+    dispatch(&pump, &ui, Event::MdNeedsConfirm("迟到的覆盖冲突".into()));
+    assert_eq!(ui.get_confirm_kind(), 0);
+    assert!(ui.get_status().contains("已取消"));
+    assert!(!ui.get_busy());
+
+    let failed = Arc::new(Control::default());
+    failed.set_planned(3);
+    failed.completed.store(1, Relaxed);
+    failed.cancel(); // 发布失败已经排队，方才点取消不改变失败类别。
+    begin(failed);
+    let error = "分片 doc_002.md 无法发布；本次已写入 1 片";
+    assert!(dispatch(&pump, &ui, Event::Failed(error.into())));
+    assert!(ui.get_status().contains("失败"));
+    assert!(ui.metrics.borrow().contains("已处理 1 / 3"));
+    assert_eq!(ui.error_text.borrow().as_str(), error);
+
+    let succeeded = Arc::new(Control::default());
+    succeeded.set_planned(3);
+    succeeded.completed.store(3, Relaxed);
+    begin(succeeded);
     pump.state.borrow_mut().close_after = true;
-    let ctrl = Arc::new(Control::default());
-    ctrl.set_planned(3);
-    ctrl.completed.store(3, Relaxed);
-    pump.state.borrow_mut().control = Some(ctrl);
-    pump.state.borrow_mut().runtime = RuntimeMode::Md;
-    ui.set_busy(true);
     assert!(dispatch(&pump, &ui, Event::MdDone("合并完成".into())));
     assert!(ui.metrics.borrow().contains("已处理 3 / 3"));
     assert_eq!(ui.get_status(), "合并完成");
     assert_eq!(effects(&ui), [Effect::Quit]);
-
-    pump.state.borrow_mut().close_after = true;
-    dispatch(&pump, &ui, Event::MdNeedsConfirm("迟到的覆盖冲突".into()));
-    assert_eq!(effects(&ui), [Effect::Quit]);
-    assert_eq!(ui.confirm_text.borrow().as_str(), "覆盖分片");
 }
 
 #[test]
@@ -379,11 +409,11 @@ fn runtime_progress_uses_only_real_counts_and_selected_pending_denominator() {
         state.planned = 8;
     }
     pump.refresh_runtime(&ui);
-    assert_eq!(ui.progress_note.borrow().as_str(), "2 / 8 项");
+    assert_eq!(ui.progress_note.borrow().as_str(), "文件操作 2 / 8 项");
     control.set_planned(2);
     pump.refresh_runtime(&ui);
     assert_eq!(*ui.progress.borrow(), 1.0);
-    assert_eq!(ui.progress_note.borrow().as_str(), "2 / 2 项");
+    assert_eq!(ui.progress_note.borrow().as_str(), "文件操作 2 / 2 项");
     control.set_planned(0);
     pump.refresh_runtime(&ui);
     assert_eq!(ui.progress_note.borrow().as_str(), "没有待执行的计划项");
@@ -398,8 +428,12 @@ fn runtime_progress_uses_only_real_counts_and_selected_pending_denominator() {
     assert!(ui.metrics.borrow().contains("解压中：已处理 2 包"));
     assert!(ui.progress_note.borrow().is_empty());
     pump.state.borrow_mut().runtime = RuntimeMode::Md;
+    let control = Arc::new(Control::default());
+    control.scanned.store(4, Relaxed);
+    pump.state.borrow_mut().control = Some(control.clone());
     pump.refresh_runtime(&ui);
     assert!(ui.progress_note.borrow().is_empty());
+    assert!(ui.get_metrics().contains("已找到 4 个 Markdown 文件"));
     ui.set_busy(false);
     control.completed.store(9, Relaxed);
     let metrics = ui.metrics.borrow().clone();
@@ -448,6 +482,7 @@ fn visible_log_displays_latest_three_hundred_records_with_failure_at_top() {
     let ui = crate::gui::model_fixture::model();
     ui.set_active_page(PageKey::Git);
     ui.set_busy(true);
+    pump.state.borrow_mut().runtime = RuntimeMode::Git;
     for i in 0..300 {
         send(&pump, Event::Log(format!("运行记录 {i}")));
     }
@@ -475,6 +510,7 @@ fn driver_polls_while_busy_and_stops_after_processing_terminal_in_same_turn() {
     let now = Instant::now();
     let mut timers = Vec::new();
     ui.set_active_page(PageKey::CodeAgent);
+    ui.credential_visible.set(true);
     ui.set_busy(true);
     ui.sharing_deadline.set(Some(now + Duration::from_secs(2)));
     pump.run_scheduled(
@@ -566,6 +602,7 @@ fn extract_log_waits_for_visible_panel_even_if_its_refresh_budget_has_elapsed() 
     let (pump, ui) = fixture();
     let now = Instant::now();
     pump.log_refreshed.set(now);
+    pump.state.borrow_mut().runtime = RuntimeMode::Extract;
     ui.set_active_page(PageKey::Extract);
     ui.set_panel(2);
     send(&pump, Event::Log("解压已处理第一个包".into()));

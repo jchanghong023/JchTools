@@ -6,16 +6,42 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE},
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::SECURITY_IDENTIFICATION,
-    System::Pipes::GetNamedPipeServerProcessId,
+    System::{
+        Pipes::{GetNamedPipeServerProcessId, SetNamedPipeHandleState, PIPE_NOWAIT},
+        Threading::WaitForSingleObject,
+    },
     UI::WindowsAndMessaging::AllowSetForegroundWindow,
 };
 
 const LIMIT: usize = 4096;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlRequestError {
+    NotSent(String),
+    Indeterminate(String),
+    Rejected(String),
+}
+
+impl ControlRequestError {
+    fn reason(&self) -> &str {
+        match self {
+            Self::NotSent(reason) | Self::Indeterminate(reason) | Self::Rejected(reason) => reason,
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::NotSent(reason) | Self::Indeterminate(reason) | Self::Rejected(reason) => reason,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum ControlEndpoint {
@@ -69,6 +95,15 @@ impl ControlEndpoint {
     }
 
     pub fn request_with_timeout(self, request: &str, timeout: Duration) -> Result<String, String> {
+        self.request_tracked_with_timeout(request, timeout).map_err(ControlRequestError::into_message)
+    }
+
+    /// Distinguishes before-send failures from ambiguous delivery and explicit negative replies.
+    pub fn request_tracked(self, request: &str) -> Result<String, ControlRequestError> {
+        self.request_tracked_with_timeout(request, RESPONSE_TIMEOUT)
+    }
+
+    fn request_tracked_with_timeout(self, request: &str, timeout: Duration) -> Result<String, ControlRequestError> {
         self.request_at_with(
             request,
             timeout,
@@ -94,6 +129,39 @@ impl ControlEndpoint {
         )
     }
 
+    /// Treat a retiring background as absent only once the verified instance really exits.
+    pub fn request_if_present_waiting_for_retirement(
+        self,
+        request: &str,
+        timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut owner = None;
+        let reply = self.request_if_present_with(
+            request,
+            timeout,
+            key,
+            open_control,
+            server_pid,
+            |pid, background| {
+                owner = Some(verified_process(pid, background)?);
+                Ok(())
+            },
+            allow_foreground,
+        )?;
+        retirement_result(reply, || {
+            let process = owner.ok_or("未核实正在退出的后台身份")?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: the handle holds the verified original process with SYNCHRONIZE access.
+            match unsafe { WaitForSingleObject(process.as_raw_handle(), wait) } {
+                WAIT_OBJECT_0 => Ok(()),
+                WAIT_TIMEOUT => Err("原后台仍在安全收尾，请稍后重试".into()),
+                _ => Err(message(io::Error::last_os_error())),
+            }
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn request_if_present_with<P, Q: ControlPipe>(
         self,
@@ -107,8 +175,7 @@ impl ControlEndpoint {
     ) -> Result<Option<String>, String> {
         let name = self.pipe_name(&key()?);
         let deadline = Instant::now() + timeout;
-        let first = open(&name);
-        let mut pipe = match first {
+        let mut pipe = match open(&name) {
             Ok(pipe) => pipe,
             Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) => return Ok(None),
             // 在原监听器处理短请求时等待；已见到同名端点后，连接失败仍不是启动授权。
@@ -119,6 +186,7 @@ impl ControlEndpoint {
         };
         self.send_connected_with(&mut pipe, request, deadline, server_pid, verify, allow_foreground)
             .map(Some)
+            .map_err(ControlRequestError::into_message)
     }
 
     pub(super) fn maintenance_at(
@@ -145,6 +213,7 @@ impl ControlEndpoint {
             verify,
             allow_foreground,
         )
+        .map_err(ControlRequestError::into_message)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -157,20 +226,21 @@ impl ControlEndpoint {
         server_pid: impl FnOnce(&Q) -> io::Result<u32>,
         verify: impl FnOnce(u32, bool) -> Result<P, String>,
         allow_foreground: impl FnOnce(u32),
-    ) -> Result<String, String> {
+    ) -> Result<String, ControlRequestError> {
         let span =
             tracing::info_span!("local_control", request_id = %crate::logging::new_operation_id());
         let _entered = span.enter();
         tracing::debug!("开始连接本地控制");
         let result = (|| {
             let deadline = Instant::now() + timeout;
-            let name = self.pipe_name(&key()?);
-            let mut pipe = self.open_with(deadline, || open(&name))?;
+            let name = self.pipe_name(&key().map_err(ControlRequestError::NotSent)?);
+            let mut pipe = self.open_with(deadline, || open(&name))
+                .map_err(ControlRequestError::NotSent)?;
             self.send_connected_with(&mut pipe, request, deadline, server_pid, verify, allow_foreground)
         })();
         match &result {
             Ok(_) => tracing::debug!("本地控制请求完成"),
-            Err(error) => tracing::warn!(%error, "本地控制请求失败"),
+            Err(error) => tracing::warn!(error = %crate::logging::safe_error(error.reason()), "本地控制请求失败"),
         }
         result
     }
@@ -184,7 +254,7 @@ impl ControlEndpoint {
         server_pid: impl FnOnce(&Q) -> io::Result<u32>,
         verify: impl FnOnce(u32, bool) -> Result<P, String>,
         allow_foreground: impl FnOnce(u32),
-    ) -> Result<String, String> {
+    ) -> Result<String, ControlRequestError> {
         let pid = server_pid(pipe);
         self.request_connected(pipe, request, deadline, pid, verify, allow_foreground)
     }
@@ -197,14 +267,16 @@ impl ControlEndpoint {
         pid: io::Result<u32>,
         verify: impl FnOnce(u32, bool) -> Result<P, String>,
         allow_foreground: impl FnOnce(u32),
-    ) -> Result<String, String> {
-        let pid = pid.map_err(message)?;
-        let _owner = verify(pid, matches!(self, Self::Background))?;
+    ) -> Result<String, ControlRequestError> {
+        let pid = pid.map_err(|error| ControlRequestError::NotSent(message(error)))?;
+        let _owner = verify(pid, matches!(self, Self::Background))
+            .map_err(ControlRequestError::NotSent)?;
         if matches!(self, Self::Foreground) {
             allow_foreground(pid);
         }
-        write_frame(pipe, request)?;
-        let mut response = read_frame(pipe, deadline)?;
+        validate_frame(request).map_err(ControlRequestError::NotSent)?;
+        write_valid_frame(pipe, request).map_err(ControlRequestError::Indeterminate)?;
+        let mut response = read_frame(pipe, deadline).map_err(ControlRequestError::Indeterminate)?;
         // 收到响应后关闭连接，服务端方可复位同一个实例。
         match response.as_bytes().first() {
             Some(b'+') => {
@@ -213,9 +285,9 @@ impl ControlEndpoint {
             }
             Some(b'-') => {
                 response.remove(0);
-                Err(response)
+                Err(ControlRequestError::Rejected(response))
             }
-            _ => Err("本地控制响应格式无效".into()),
+            _ => Err(ControlRequestError::Indeterminate("本地控制响应格式无效".into())),
         }
     }
 
@@ -250,6 +322,17 @@ impl ControlEndpoint {
             }
         }
     }
+}
+
+fn retirement_result(
+    reply: Option<String>,
+    wait: impl FnOnce() -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    if reply.as_deref() == Some(crate::background_runtime::RETIRING_REPLY) {
+        wait()?;
+        return Ok(None);
+    }
+    Ok(reply)
 }
 
 fn open_control(name: &str) -> io::Result<File> {
@@ -329,7 +412,45 @@ fn verify_control_process<P>(
 
 pub struct ControlListener(File);
 
+pub struct ScopedControlListener {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for ScopedControlListener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
 impl ControlListener {
+    /// Publish control only while the owning event loop is alive.
+    pub fn start_scoped(
+        self,
+        mut handle: impl FnMut(String) -> Result<String, String> + Send + 'static,
+    ) -> Result<ScopedControlListener, String> {
+        let mode = PIPE_NOWAIT;
+        // SAFETY: the owned server pipe and the mode pointer are valid.
+        if unsafe { SetNamedPipeHandleState(self.0.as_raw_handle(), &raw const mode, std::ptr::null(), std::ptr::null()) } == 0 {
+            return Err(message(io::Error::last_os_error()));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let closing = Arc::clone(&stop);
+        let worker = thread::Builder::new()
+            .name("foreground-control".into())
+            .spawn(move || {
+                let pipe = self.0;
+                super::run_scoped_pipe_listener(pipe, &closing, |pipe, pid| {
+                    serve_native_peer(&mut ScopedPipe { pipe, stop: &closing }, pid, &mut handle);
+                });
+            })
+            .map_err(message)?;
+        Ok(ScopedControlListener { stop, worker: Some(worker) })
+    }
     pub fn start(
         self,
         handle: impl FnMut(String) -> Result<String, String> + Send + 'static,
@@ -344,18 +465,24 @@ impl ControlListener {
     ) -> Result<(), String> {
         start_pipe_listener(self.0, "local-control", move || {
             let mut handle = initialize();
-            move |pipe: &mut File, pid| {
-                serve_peer(pipe, pid, |pid, client| {
-                    verify_control_process(
-                        pid,
-                        client,
-                        verified_process,
-                        |pid| super::maintenance::helper_process(pid),
-                    )
-                }, &mut handle);
-            }
+            move |pipe: &mut File, pid| serve_native_peer(pipe, pid, &mut handle)
         })
     }
+}
+
+fn serve_native_peer(
+    pipe: &mut impl ControlPipe,
+    pid: u32,
+    handle: impl FnOnce(String) -> Result<String, String>,
+) {
+    serve_peer(pipe, pid, |pid, client| {
+        verify_control_process(
+            pid,
+            client,
+            verified_process,
+            super::maintenance::helper_process,
+        )
+    }, handle);
 }
 
 fn serve_peer<P>(
@@ -379,10 +506,19 @@ fn serve_peer<P>(
     }
 }
 
-fn write_frame(pipe: &mut impl Write, frame: &str) -> Result<(), String> {
+fn validate_frame(frame: &str) -> Result<(), String> {
     if frame.contains('\n') || frame.len() >= LIMIT {
         return Err("本地控制消息格式无效".into());
     }
+    Ok(())
+}
+
+fn write_frame(pipe: &mut impl Write, frame: &str) -> Result<(), String> {
+    validate_frame(frame)?;
+    write_valid_frame(pipe, frame)
+}
+
+fn write_valid_frame(pipe: &mut impl Write, frame: &str) -> Result<(), String> {
     let mut buffer = frame.as_bytes().to_vec();
     buffer.push(b'\n');
     pipe.write_all(&buffer).map_err(message)
@@ -390,6 +526,30 @@ fn write_frame(pipe: &mut impl Write, frame: &str) -> Result<(), String> {
 
 trait ControlPipe: Write {
     fn read_available(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>>;
+}
+
+struct ScopedPipe<'a> {
+    pipe: &'a mut File,
+    stop: &'a AtomicBool,
+}
+
+impl Write for ScopedPipe<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.pipe.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.pipe.flush()
+    }
+}
+
+impl ControlPipe for ScopedPipe<'_> {
+    fn read_available(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "前台控制已关闭"));
+        }
+        self.pipe.read_available(buffer)
+    }
 }
 
 impl ControlPipe for File {
@@ -671,7 +831,9 @@ mod tests {
                 |pid, role| PROCESS_FIXTURE.verified_process(pid, role),
                 |_| panic!("后台请求不能授予前台切换权"),
             );
-            assert_eq!(result, status.map(str::to_owned).map_err(str::to_owned));
+            assert_eq!(result, status.map(str::to_owned).map_err(|reason| {
+                ControlRequestError::Rejected(reason.into())
+            }));
         }
     }
 
@@ -696,7 +858,7 @@ mod tests {
                 |pid, role| PROCESS_FIXTURE.verified_process(pid, role),
                 |_| panic!("未经核验不得授予切换权"),
             );
-            assert_eq!(result, Err(expected));
+            assert_eq!(result, Err(ControlRequestError::NotSent(expected)));
             assert!(pipe.outbound.is_empty());
         }
     }
@@ -747,7 +909,10 @@ mod tests {
                 |pid, role| PROCESS_FIXTURE.verified_process(pid, role),
                 |_| panic!("后台请求不能授予前台切换权"),
             );
-            assert_eq!(result, Err(expected.into()));
+            assert_eq!(result, Err(match request {
+                "activate" => ControlRequestError::Indeterminate(expected.into()),
+                _ => ControlRequestError::NotSent(expected.into()),
+            }));
             assert_eq!(pipe.outbound, sent);
         }
     }
@@ -915,7 +1080,7 @@ mod tests {
             },
             |_| allowed.set(true),
         );
-        assert_eq!(result, Err("不属于当前安装或登录用户".into()));
+        assert_eq!(result, Err(ControlRequestError::NotSent("不属于当前安装或登录用户".into())));
         assert!(outbound.borrow().is_empty());
         assert!(!allowed.get());
 
@@ -934,7 +1099,7 @@ mod tests {
             |_| panic!("未核验不得授予切换权"),
         )
         .unwrap_err();
-        assert_eq!(error, message("unknown peer"));
+        assert_eq!(error, ControlRequestError::NotSent(message("unknown peer")));
         assert!(!verified.get());
         assert!(outbound.borrow().is_empty());
 
@@ -956,7 +1121,7 @@ mod tests {
                 |_| panic!("未连接不得授予切换权"),
             )
             .unwrap_err();
-        assert_eq!(error, "no key");
+        assert_eq!(error, ControlRequestError::NotSent("no key".into()));
         assert!(!called.get());
 
         let outbound = Rc::new(RefCell::new(Vec::new()));
@@ -972,7 +1137,7 @@ mod tests {
             },
             |_| panic!("后台不得授予前台切换权"),
         );
-        assert_eq!(result, Err("等待本地控制响应超时".into()));
+        assert_eq!(result, Err(ControlRequestError::Indeterminate("等待本地控制响应超时".into())));
         assert_eq!(*outbound.borrow(), b"ping\n");
     }
 

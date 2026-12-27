@@ -134,12 +134,14 @@ static void draw_matrix(const struct screen *screen, const uint8_t *cells)
 static unsigned cell_size(unsigned width, unsigned height)
 {
     unsigned scale = (width < height ? width : height) / VFT_SIDE;
-    return scale ? (scale > 8 ? 8 : scale) : 1;
+    return scale > 8 ? 8 : scale;
 }
 
 static void present(const struct screen *s)
 {
     unsigned side = VFT_SIDE * s->scale;
+    if (side > s->width || side > s->height)
+        return;
     XCopyArea(s->display, s->pixmap, s->window, s->gc, 0, 0, side, side,
               ((int)s->width - (int)side) / 2, ((int)s->height - (int)side) / 2);
     XFlush(s->display);
@@ -154,13 +156,15 @@ static void set_size(struct screen *s, const uint8_t *cells)
                       &s->width, &s->height, &border, &depth))
         return;
     unsigned scale = cell_size(s->width, s->height);
-    if (scale != s->scale) {
+    if (scale && scale != s->scale) {
         XFreePixmap(s->display, s->pixmap);
         s->scale = scale;
         s->pixmap = XCreatePixmap(s->display, s->window, VFT_SIDE * scale, VFT_SIDE * scale, s->depth);
         draw_matrix(s, cells);
     }
     XClearArea(s->display, s->window, 0, 0, 0, 0, False);
+    if (!scale)
+        XFlush(s->display);
 }
 
 static int64_t now_ms(void)
@@ -190,13 +194,19 @@ static int playback(Display *display, const struct vft_sender *sender)
 
     unsigned width = (unsigned)XDisplayWidth(display, screen);
     unsigned height = (unsigned)XDisplayHeight(display, screen);
-    s.scale = cell_size(width, height > 80 ? height - 80 : height);
+    if (width < VFT_SIDE || height < VFT_SIDE) {
+        error("当前 X11 屏幕小于动态码最小绘制尺寸");
+        return 1;
+    }
+    s.scale = cell_size(width, height >= VFT_SIDE + 80 ? height - 80 : height);
     if (s.scale > 4)
         s.scale = 4;
     s.width = s.height = VFT_SIDE * s.scale;
     s.window = XCreateSimpleWindow(display, XRootWindow(display, screen), 0, 0,
                                    s.width, s.height, 0, s.palette[0], s.palette[3]);
     XStoreName(display, s.window, "");
+    XSizeHints size_hints = { .flags = PMinSize, .min_width = VFT_SIDE, .min_height = VFT_SIDE };
+    XSetWMNormalHints(display, s.window, &size_hints);
     XSelectInput(display, s.window, ExposureMask | StructureNotifyMask);
     Atom protocols = XInternAtom(display, "WM_PROTOCOLS", False);
     Atom close_window = XInternAtom(display, "WM_DELETE_WINDOW", False);
@@ -235,7 +245,9 @@ static int playback(Display *display, const struct vft_sender *sender)
             set_size(&s, cells);
             redraw = 1;
         }
-        if (frames > 1 && now_ms() >= deadline) {
+        /* 某些窗口管理器不遵循最小尺寸；此时清空画面并暂停，恢复后继续。 */
+        int animate = frames > 1 && s.width >= VFT_SIDE && s.height >= VFT_SIDE;
+        if (animate && now_ms() >= deadline) {
             index = (index + 1) % frames;
             vft_frame(sender, index, cells);
             draw_matrix(&s, cells);
@@ -247,8 +259,8 @@ static int playback(Display *display, const struct vft_sender *sender)
         /* 查询窗口尺寸时，Xlib 可能已从连接读入后续事件。 */
         if (resized && XPending(display))
             continue;
-        int64_t wait = frames > 1 ? deadline - now_ms() : -1;
-        if (frames > 1 && wait < 0)
+        int64_t wait = animate ? deadline - now_ms() : -1;
+        if (animate && wait < 0)
             wait = 0;
         if (poll(&connection, 1, (int)wait) < 0 && errno != EINTR) {
             system_error("等待 X11 事件失败");
@@ -289,7 +301,7 @@ int main(int argc, char **argv)
     const char *basename = strrchr(argv[1], '/') + 1;
     size_t basename_size = strlen(basename);
     if (basename_size > VFT_BASENAME) {
-        error("文件名不得超过 255 字节");
+        error("文件名编码后不得超过 765 字节");
         free(file);
         return 1;
     }

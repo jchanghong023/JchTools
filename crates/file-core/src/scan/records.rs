@@ -33,6 +33,8 @@ pub(super) struct ScanSink {
     pub(super) git_skips: Vec<String>,
     /// 扫描实际发现的隔离目录：只记录路径，不遍历内容。
     pub(super) quarantine_skips: Vec<String>,
+    pub(super) link_skips: u64,
+    pub(super) protected_skips: u64,
     /// 已确认带完整所有权标记的解压工作区：只提示，不扫描内部。
     pub(super) workspace_skips: Vec<String>,
     /// 必要 Git 边界检查失败时拒绝继续扫描/处理，不能把未知目录当作已排除。

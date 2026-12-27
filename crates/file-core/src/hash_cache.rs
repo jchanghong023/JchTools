@@ -16,14 +16,25 @@ pub struct HashCache {
     conn: Connection,
 }
 
-/// 文件标识形如「卷序列号:索引高:索引低」（fsutil::snapshot_with）。
-/// 部分文件系统不提供索引号（恒为 0）：此时不同文件共用同一键，复用会
-/// 误判重复，`MUST NOT` 入缓存（C-13）；非三段结构一律视为退化。
+/// 仅接受平台实际生成的数值文件标识；零文件索引或格式无效时不能比较物理文件。
 pub fn identity_is_degenerate(identity: &str) -> bool {
     let mut parts = identity.split(':');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(_), Some(high), Some(low), None) => high == "0" && low == "0",
-        _ => true,
+    #[cfg(windows)]
+    {
+        !matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(volume), Some(high), Some(low), None)
+                if volume.parse::<u32>().is_ok()
+                    && matches!((high.parse::<u32>(), low.parse::<u32>()), (Ok(h), Ok(l)) if h != 0 || l != 0)
+        )
+    }
+    #[cfg(unix)]
+    {
+        !matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(device), Some(inode), None)
+                if device.parse::<u64>().is_ok() && inode.parse::<u64>().is_ok_and(|n| n != 0)
+        )
     }
 }
 
@@ -108,6 +119,9 @@ impl HashCache {
     }
 
     fn lookup_inner(&self, identity: &str, size: i64, mtime: i64) -> Result<Option<String>> {
+        if identity_is_degenerate(identity) {
+            return Ok(None);
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT hash FROM hash_cache WHERE identity=?1 AND size=?2 AND mtime=?3",
         )?;
@@ -182,17 +196,20 @@ impl HashCache {
 mod tests {
     use super::{identity_is_degenerate, HashCache};
 
+    const ID: &str = if cfg!(windows) { "123:4:567" } else { "123:567" };
+    const NEXT_ID: &str = if cfg!(windows) { "123:4:568" } else { "123:568" };
+    const ZERO_ID: &str = if cfg!(windows) { "123:0:0" } else { "123:0" };
+
     // 覆盖 C-13
     #[test]
     fn degenerate_identities_are_never_cacheable() {
         // 索引号恒为 0 的卷无法区分不同文件：复用会误判重复（C-13 禁用）。
-        assert!(identity_is_degenerate("123:0:0"));
-        // 非三段结构（残缺/多余段）一律视为退化，宁可重算。
+        assert!(identity_is_degenerate(ZERO_ID));
         assert!(identity_is_degenerate("abc"));
         assert!(identity_is_degenerate(""));
         assert!(identity_is_degenerate("1:2:3:4"));
-        // 正常的「卷:索引高:索引低」可入缓存。
-        assert!(!identity_is_degenerate("123:4:567"));
+        assert!(identity_is_degenerate(if cfg!(windows) { "123:x:1" } else { "123:x" }));
+        assert!(!identity_is_degenerate(ID));
     }
 
     #[test]
@@ -200,15 +217,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let cache = HashCache::open(directory.path())?;
         cache.store(&[
-            ("123:0:0".into(), 1, 2, "degenerate".into()),
-            ("123:4:567".into(), 1, 2, "reliable".into()),
+            (ZERO_ID.into(), 1, 2, "degenerate".into()),
+            (ID.into(), 1, 2, "reliable".into()),
         ])?;
 
-        assert_eq!(cache.lookup("123:0:0", 1, 2)?, None);
-        assert_eq!(
-            cache.lookup("123:4:567", 1, 2)?.as_deref(),
-            Some("reliable")
-        );
+        assert_eq!(cache.lookup(ZERO_ID, 1, 2)?, None);
+        assert_eq!(cache.lookup(ID, 1, 2)?.as_deref(), Some("reliable"));
         Ok(())
     }
 
@@ -217,17 +231,17 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let reader = HashCache::open(directory.path())?;
         reader.store(&[
-            ("123:4:567".into(), 1, 2, "expired".into()),
-            ("123:4:568".into(), 1, 2, "recent".into()),
+            (ID.into(), 1, 2, "expired".into()),
+            (NEXT_ID.into(), 1, 2, "recent".into()),
         ])?;
+        reader.conn.execute("UPDATE hash_cache SET updated=0 WHERE identity=?1", [ID])?;
         reader.conn.execute_batch(
-            "UPDATE hash_cache SET updated=0 WHERE identity='123:4:567';
-             CREATE TABLE unknown_data (body TEXT);
+            "CREATE TABLE unknown_data (body TEXT);
              INSERT INTO unknown_data VALUES ('keep');",
         )?;
         let db = HashCache::open(directory.path())?;
-        assert_eq!(reader.lookup("123:4:567", 1, 2)?, None);
-        assert_eq!(db.lookup("123:4:568", 1, 2)?.as_deref(), Some("recent"));
+        assert_eq!(reader.lookup(ID, 1, 2)?, None);
+        assert_eq!(db.lookup(NEXT_ID, 1, 2)?.as_deref(), Some("recent"));
         let untouched: String = reader.conn.query_row(
             "SELECT body FROM unknown_data",
             [],
@@ -250,23 +264,20 @@ mod tests {
              CREATE TRIGGER fail_cache_commit AFTER INSERT ON hash_cache
                  BEGIN INSERT INTO cache_child(parent) VALUES(1); END;",
         )?;
-        assert!(cache.store(&[("123:4:567".into(), 1, 2, "failed".into())]).is_err());
+        assert!(cache.store(&[(ID.into(), 1, 2, "failed".into())]).is_err());
         assert!(
             cache.conn.is_autocommit(),
             "提交失败后必须回滚，不能保留缓存写锁"
         );
-        assert_eq!(cache.lookup("123:4:567", 1, 2)?, None);
+        assert_eq!(cache.lookup(ID, 1, 2)?, None);
 
         // 用另一连接证明失败事务未持续占有跨进程共用库的写锁。
         let writer = HashCache::open(directory.path())?;
         writer.conn.execute_batch("DROP TRIGGER fail_cache_commit")?;
-        writer.store(&[("123:4:567".into(), 1, 2, "recovered".into())])?;
-        assert_eq!(
-            cache.lookup("123:4:567", 1, 2)?.as_deref(),
-            Some("recovered")
-        );
-        cache.store(&[("123:4:568".into(), 1, 2, "next".into())])?;
-        assert_eq!(writer.lookup("123:4:568", 1, 2)?.as_deref(), Some("next"));
+        writer.store(&[(ID.into(), 1, 2, "recovered".into())])?;
+        assert_eq!(cache.lookup(ID, 1, 2)?.as_deref(), Some("recovered"));
+        cache.store(&[(NEXT_ID.into(), 1, 2, "next".into())])?;
+        assert_eq!(writer.lookup(NEXT_ID, 1, 2)?.as_deref(), Some("next"));
         Ok(())
     }
 }

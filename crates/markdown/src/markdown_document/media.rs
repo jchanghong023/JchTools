@@ -172,7 +172,15 @@ fn encode_markdown_dir(name: &str) -> String {
             '#' => Some("%23"),
             '?' => Some("%3F"),
             '&' => Some("%26"),
-            _ if character.is_control() => continue,
+            _ if character.is_control() => {
+                const HEX: &[u8] = b"0123456789ABCDEF";
+                for &byte in character.encode_utf8(&mut [0; 4]).as_bytes() {
+                    encoded.push('%');
+                    encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                    encoded.push(char::from(HEX[usize::from(byte & 0x0F)]));
+                }
+                continue;
+            }
             _ => None,
         };
         if let Some(escaped) = escaped {

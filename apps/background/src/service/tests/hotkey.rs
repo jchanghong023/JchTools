@@ -1,6 +1,5 @@
 //! 热键设置保存与迟到回执（S8-01）回归：回执状态机由直投递
-//! Command 驱动，不创建托盘窗口、不注册全局热键、不访问注册表
-//!（开机启动取值注入 Absent/Current 使更新判定短路）。
+//! Command 驱动，不创建托盘窗口、不注册全局热键、不访问注册表。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -17,32 +16,19 @@ fn same_hotkey_pending_timeout_keeps_saving_context() -> Result<(), Box<dyn std:
     service.phase = ActivityPhase::Idle;
     service.settings.save(temp.path())?;
     let saved = fs::read(temp.path().join("settings.json"))?;
-    service.pending_hotkey = Some(PendingHotkey::Saving {
-        hotkey: "Ctrl+Alt+O".into(),
-        old_hotkey: "Ctrl+Alt+O".into(),
-        old_autostart: AutostartValue::Absent,
-        autostart: false,
-    });
+    service.pending_hotkey = Some(PendingHotkey { hotkey: "Ctrl+Alt+O".into() });
     // 待确认期间拒绝再次保存。
-    assert!(service.save_settings("Ctrl+Alt+O", false).is_err());
+    assert!(service.save_settings("Ctrl+Alt+O").is_err());
     service.handle(Command::HotkeyReceiptTimedOut);
-    assert!(matches!(
-        service.pending_hotkey,
-        Some(PendingHotkey::Saving { .. })
-    ));
+    assert!(service.pending_hotkey.is_some());
     assert!(service.settings.warning.is_some(), "超时未确认不得清除警告");
     assert_eq!(fs::read(temp.path().join("settings.json"))?, saved);
     service.handle(Command::HotkeyReplaced(Err("快捷键仍被占用".into())));
     assert!(service.pending_hotkey.is_none());
     assert_eq!(service.settings.warning.as_deref(), Some("快捷键仍被占用"));
     assert_eq!(fs::read(temp.path().join("settings.json"))?, saved);
-    // 迟到成功（同值确认）才提交：Absence+关闭 不触发自启更新，文件落盘。
-    service.pending_hotkey = Some(PendingHotkey::Saving {
-        hotkey: "Ctrl+Alt+O".into(),
-        old_hotkey: "Ctrl+Alt+O".into(),
-        old_autostart: AutostartValue::Absent,
-        autostart: false,
-    });
+    // 同值保存收到真实回执后结束等待。
+    service.pending_hotkey = Some(PendingHotkey { hotkey: "Ctrl+Alt+O".into() });
     service.handle(Command::HotkeyReplaced(Ok(())));
     assert!(service.pending_hotkey.is_none());
     assert!(service.settings.warning.is_none());
@@ -57,14 +43,12 @@ fn delayed_success_receipt_commits_new_hotkey() -> Result<(), Box<dyn std::error
     let temp = tempfile::tempdir()?;
     let (mut service, _work_rx) = ready_busy_service(temp.path());
     service.phase = ActivityPhase::Idle;
-    service.pending_hotkey = Some(PendingHotkey::Saving {
-        hotkey: "Ctrl+Shift+PageDown".into(),
-        old_hotkey: "Ctrl+Alt+O".into(),
-        old_autostart: AutostartValue::Absent,
-        autostart: false,
-    });
+    service.pending_hotkey = Some(PendingHotkey { hotkey: "Ctrl+Shift+PageDown".into() });
     assert_eq!(service.settings.hotkey, "Ctrl+Alt+O", "回执前内存保持旧键");
     assert!(!temp.path().join("settings.json").exists());
+    let mut candidate = Settings::load(temp.path());
+    candidate.hotkey = "Ctrl+Shift+PageDown".into();
+    candidate.save(temp.path())?;
     service.handle(Command::HotkeyReplaced(Ok(())));
     assert_eq!(service.settings.hotkey, "Ctrl+Shift+PageDown");
     assert!(service.pending_hotkey.is_none());
@@ -83,12 +67,7 @@ fn delayed_hotkey_failure_reports_and_keeps_old() -> Result<(), Box<dyn std::err
     let temp = tempfile::tempdir()?;
     let (mut service, _work_rx) = ready_busy_service(temp.path());
     service.phase = ActivityPhase::Idle;
-    service.pending_hotkey = Some(PendingHotkey::Saving {
-        hotkey: "Ctrl+Shift+PageDown".into(),
-        old_hotkey: "Ctrl+Alt+O".into(),
-        old_autostart: AutostartValue::Absent,
-        autostart: false,
-    });
+    service.pending_hotkey = Some(PendingHotkey { hotkey: "Ctrl+Shift+PageDown".into() });
     service.handle(Command::HotkeyReplaced(Err(
         "快捷键冲突；原快捷键保持有效".into()
     )));
@@ -106,72 +85,6 @@ fn delayed_hotkey_failure_reports_and_keeps_old() -> Result<(), Box<dyn std::err
         !temp.path().join("settings.json").exists(),
         "失败路径不得落盘新热键"
     );
-    Ok(())
-}
-
-// 覆盖 S8-01：等待线程的有界时限也耗尽（托盘长时间未泵消息）时的自愈——
-// 旧键被重新排队（FIFO 排在仍在等待的新键替换之后），内存与文件保持旧键，
-// 上报「确认超时」而非「更新失败」。
-#[test]
-fn hotkey_receipt_final_timeout_self_heals_to_old() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let (mut service, _work_rx) = ready_busy_service(temp.path());
-    service.phase = ActivityPhase::Idle;
-    service.pending_hotkey = Some(PendingHotkey::Saving {
-        hotkey: "Ctrl+Shift+PageDown".into(),
-        old_hotkey: "Ctrl+Alt+O".into(),
-        old_autostart: AutostartValue::Absent,
-        autostart: false,
-    });
-    service.handle(Command::HotkeyReceiptTimedOut);
-    assert_eq!(
-        service.settings.hotkey, "Ctrl+Alt+O",
-        "回执最终超时后内存保持旧键（文件未写，重启一致）"
-    );
-    assert!(
-        service
-            .settings
-            .warning
-            .as_deref()
-            .is_some_and(|warning| warning.contains("快捷键确认超时")),
-        "自愈路径上报确认超时与已排队恢复"
-    );
-    assert!(
-        matches!(
-            service.pending_hotkey,
-            Some(PendingHotkey::Restoring { .. })
-        ),
-        "恢复操作也必须等待回执，不能假定旧键已恢复"
-    );
-    service.handle(Command::HotkeyReplaced(
-        Err("原热键已被其他应用占用".into()),
-    ));
-    assert_eq!(service.settings.hotkey, "Ctrl+Shift+PageDown");
-    assert!(service.pending_hotkey.is_none());
-    Ok(())
-}
-
-// 覆盖 O-14：恢复旧键的等待超时不是注册失败，须继续持有回执上下文。
-#[test]
-fn restore_timeout_keeps_receipt_context_until_terminal_result(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let (mut service, _work_rx) = ready_busy_service(temp.path());
-    service.phase = ActivityPhase::Idle;
-    service.pending_hotkey = Some(PendingHotkey::Restoring {
-        new_hotkey: "Ctrl+Shift+PageDown".into(),
-    });
-    service.handle(Command::HotkeyReceiptTimedOut);
-    assert_eq!(service.settings.hotkey, "Ctrl+Alt+O");
-    assert!(matches!(
-        service.pending_hotkey,
-        Some(PendingHotkey::Restoring { .. })
-    ));
-    assert!(service.save_settings("Ctrl+Alt+O", false).is_err());
-    service.handle(Command::HotkeyReplaced(Ok(())));
-    assert_eq!(service.settings.hotkey, "Ctrl+Alt+O");
-    assert!(service.pending_hotkey.is_none());
-    assert_eq!(service.settings.warning.as_deref(), Some("原快捷键已恢复"));
     Ok(())
 }
 
@@ -201,7 +114,7 @@ fn copy_settings_reject_invalid_input_and_collisions_without_saving(
             .is_some_and(|reason| !reason.is_empty()));
     }
     assert!(service.save_copy_settings("Alt+Ctrl+O", 200_000).is_err());
-    assert!(service.save_settings("Alt+Ctrl+C", false).is_err());
+    assert!(service.save_settings("Alt+Ctrl+C").is_err());
     assert_eq!(service.settings.copy_hotkey, old_key);
     assert_eq!(service.settings.max_image_bytes, old_limit);
     assert_eq!(service.settings.hotkey, "Ctrl+Alt+O");
@@ -216,14 +129,9 @@ fn copy_settings_save_failure_retains_previous_values() -> Result<(), Box<dyn st
     service.phase = ActivityPhase::Idle;
     let old_key = service.settings.copy_hotkey.clone();
     let old_limit = service.settings.max_image_bytes;
-    // 确认同值热键后模拟设置路径不可替换，既不注册真实热键，也不改自启项。
+    // 同值热键未注册，仅保存上限时目录碰撞仍须保留旧设置。
     fs::create_dir(temp.path().join("settings.json"))?;
-    service.pending_copy_hotkey = Some(PendingCopyHotkey::Saving {
-        hotkey: old_key.clone(),
-        old_hotkey: old_key.clone(),
-        max_image_bytes: 200_001,
-    });
-    service.handle(Command::CopyHotkeyReplaced(Ok(())));
+    assert!(service.save_copy_settings(&old_key, 200_001).is_err());
     assert!(service.pending_copy_hotkey.is_none());
     assert_eq!(service.settings.copy_hotkey, old_key);
     assert_eq!(service.settings.max_image_bytes, old_limit);
@@ -246,12 +154,11 @@ fn copy_hotkey_late_failure_keeps_saved_values() -> Result<(), Box<dyn std::erro
     let before = fs::read(temp.path().join("settings.json"))?;
     let old_key = service.settings.copy_hotkey.clone();
     let old_limit = service.settings.max_image_bytes;
-    service.pending_copy_hotkey = Some(PendingCopyHotkey::Saving {
+    service.pending_copy_hotkey = Some(PendingCopyHotkey {
         hotkey: "Ctrl+Shift+F9".into(),
-        old_hotkey: old_key.clone(),
         max_image_bytes: 200_000,
     });
-    assert!(service.save_settings("Ctrl+Alt+O", false).is_err());
+    assert!(service.save_settings("Ctrl+Alt+O").is_err());
     service.handle(Command::CopyHotkeyReplaced(
         Err("图片复制快捷键冲突".into()),
     ));
@@ -299,9 +206,8 @@ fn copy_fix_late_save_failure_exposes_terminal_error() -> Result<(), Box<dyn std
     let (mut service, _) = ready_busy_service(temp.path());
     service.phase = ActivityPhase::Idle;
     service.model_error = Some("OCR 资产未就绪".into());
-    service.pending_copy_hotkey = Some(PendingCopyHotkey::Saving {
+    service.pending_copy_hotkey = Some(PendingCopyHotkey {
         hotkey: "Ctrl+Shift+F9".into(),
-        old_hotkey: service.settings.copy_hotkey.clone(),
         max_image_bytes: 200_001,
     });
     service.handle(Command::CopyHotkeyReplaced(
@@ -320,57 +226,17 @@ fn copy_receipt_timeout_with_same_key_restores_pending() -> Result<(), Box<dyn s
     let temp = tempfile::tempdir()?;
     let (mut service, _) = ready_busy_service(temp.path());
     service.phase = ActivityPhase::Idle;
-    service.pending_copy_hotkey = Some(PendingCopyHotkey::Saving {
+    service.pending_copy_hotkey = Some(PendingCopyHotkey {
         hotkey: service.settings.copy_hotkey.clone(),
-        old_hotkey: service.settings.copy_hotkey.clone(),
         max_image_bytes: 200_001,
     });
     service.handle(Command::CopyHotkeyReceiptTimedOut);
-    assert!(matches!(
-        service.pending_copy_hotkey,
-        Some(PendingCopyHotkey::Saving { .. })
-    ));
+    assert!(service.pending_copy_hotkey.is_some());
     assert!(service
         .settings
         .warning
         .as_deref()
         .is_some_and(|warning| warning.contains("等待托盘确认")));
-    Ok(())
-}
-
-#[test]
-fn copy_restoring_receipt_paths_reconcile_to_terminal_state(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let (mut service, _) = ready_busy_service(temp.path());
-    service.phase = ActivityPhase::Idle;
-    // 超时：保留 Restoring 上下文。
-    service.pending_copy_hotkey = Some(PendingCopyHotkey::Restoring {
-        new_hotkey: "Ctrl+Shift+F9".into(),
-    });
-    service.handle(Command::CopyHotkeyReceiptTimedOut);
-    assert!(matches!(
-        service.pending_copy_hotkey,
-        Some(PendingCopyHotkey::Restoring { .. })
-    ));
-    // 成功：提示已恢复。
-    service.handle(Command::CopyHotkeyReplaced(Ok(())));
-    assert!(service.pending_copy_hotkey.is_none());
-    assert_eq!(
-        service.settings.warning.as_deref(),
-        Some("原图片复制快捷键已恢复")
-    );
-    // 失败：内存纠正为新键并独立上报。
-    service.pending_copy_hotkey = Some(PendingCopyHotkey::Restoring {
-        new_hotkey: "Ctrl+Shift+F9".into(),
-    });
-    service.handle(Command::CopyHotkeyReplaced(Err("占用".into())));
-    assert!(service.pending_copy_hotkey.is_none());
-    assert_eq!(service.settings.copy_hotkey, "Ctrl+Shift+F9");
-    assert!(service
-        .copy_settings_error
-        .as_deref()
-        .is_some_and(|error| error.contains("Ctrl+Shift+F9")));
     Ok(())
 }
 
@@ -408,59 +274,7 @@ fn retry_only_runs_from_uninitialized_or_error() {
 }
 
 #[test]
-fn rollback_without_hotkey_change_restores_memory_value() {
-    let temp = tempfile::tempdir().unwrap();
-    let (mut service, _work_rx) = ready_busy_service(temp.path());
-    service.settings.hotkey = "Ctrl+Shift+F9".into();
-    let detail = service.rollback_settings("Ctrl+Alt+O", "Ctrl+Shift+F9", false, "保存失败".into());
-    assert_eq!(detail, "保存失败");
-    assert_eq!(service.settings.hotkey, "Ctrl+Alt+O");
-    assert_eq!(service.settings.warning.as_deref(), Some("保存失败"));
-}
-
-#[test]
-fn commit_settings_success_when_autostart_state_matches() -> Result<(), Box<dyn std::error::Error>>
-{
-    let temp = tempfile::tempdir()?;
-    let (mut service, _work_rx) = ready_busy_service(temp.path());
-    service.settings.hotkey = "Ctrl+Shift+F9".into();
-    service.commit_settings(
-        "Ctrl+Shift+F9",
-        "Ctrl+Alt+O",
-        true,
-        AutostartValue::Current,
-        true,
-    )?;
-    let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(temp.path().join("settings.json"))?)?;
-    assert_eq!(saved["hotkey"], "Ctrl+Shift+F9");
-    Ok(())
-}
-
-#[test]
-fn commit_settings_file_failure_rolls_back_hotkey() -> Result<(), Box<dyn std::error::Error>> {
-    let temp = tempfile::tempdir()?;
-    let (mut service, _work_rx) = ready_busy_service(temp.path());
-    let file_root = temp.path().join("not-a-dir");
-    fs::write(&file_root, b"x")?;
-    service.root = file_root;
-    service.settings.hotkey = "Ctrl+Shift+F9".into();
-    let error = service
-        .commit_settings(
-            "Ctrl+Shift+F9",
-            "Ctrl+Alt+O",
-            false,
-            AutostartValue::Current,
-            true,
-        )
-        .unwrap_err();
-    assert!(error.contains("无法创建截图设置目录"), "{error}");
-    assert_eq!(service.settings.hotkey, "Ctrl+Alt+O");
-    Ok(())
-}
-
-#[test]
-fn orphan_hotkey_failure_receipt_requeues_without_panic() {
+fn orphan_hotkey_failure_receipt_does_not_change_saved_key() {
     let temp = tempfile::tempdir().unwrap();
     let (mut service, _work_rx) = ready_busy_service(temp.path());
     service.handle(Command::HotkeyReplaced(Err("无上下文回执".into())));

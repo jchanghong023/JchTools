@@ -3,7 +3,7 @@
 use crate::windows::protect;
 use crate::{now, Form, Phase, Result, StartError, Task};
 use fs2::FileExt;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 #[cfg(not(windows))]
 use std::process::Command;
 use std::{
@@ -19,6 +19,22 @@ fn protect(_: &[u8], _: bool) -> Result<Vec<u8>> {
 }
 
 pub(crate) const DB: &str = "无法读写会议预约状态，请检查用户目录";
+pub(crate) const SAVING_RESULT: &str = "存储异常，正在补存预约结果";
+const UNKNOWN_ACCOUNT: &str = "无法核对原预约账号，保留原提交，不会自动重订";
+
+pub(crate) fn credential_wait_reason(t: &Task) -> &'static str {
+    if t.account.is_empty() && t.pending.is_some() {
+        UNKNOWN_ACCOUNT
+    } else {
+        "等待原预约账号或凭据恢复"
+    }
+}
+
+fn storage_error(reason: &str) -> &'static str {
+    tracing::error!(event = "meeting_storage_unavailable", reason, "无法访问会议预约存储");
+    DB
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_DIR: std::cell::RefCell<Option<tempfile::TempDir>> =
@@ -49,13 +65,25 @@ pub(crate) fn reset_for_test() -> Result<()> {
 
 #[cfg(not(test))]
 fn root() -> Result<PathBuf> {
-    let root = jchtools_foundation::app_paths::state_dir()?;
-    std::fs::create_dir_all(&root).map_err(|_| DB)?;
-    Ok(root)
+    jchtools_foundation::app_paths::state_dir().map_err(|e| storage_error(&e).into())
 }
 fn data_dir() -> Result<PathBuf> {
     use jchtools_foundation::app_paths::{group_dir, Group};
-    group_dir(&root()?, Group::Meeting)
+    group_dir(&root()?, Group::Meeting).map_err(|e| storage_error(&e).into())
+}
+
+pub(crate) fn observe() -> Result<Option<Connection>> {
+    use jchtools_foundation::app_paths::{read_group_dir, Group};
+    let path = read_group_dir(&root()?, Group::Meeting)
+        .map_err(|e| storage_error(&e))?
+        .join("meeting.sqlite3");
+    match path.try_exists() {
+        Ok(false) => Ok(None),
+        Ok(true) => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map(Some)
+            .map_err(|_| DB.into()),
+        Err(_) => Err(DB.into()),
+    }
 }
 
 pub(crate) fn connect() -> Result<Connection> {
@@ -127,11 +155,16 @@ pub(crate) fn transaction<T>(
         .map_err(|_| DB)?;
     let mut t = read(&tx)?;
     let result = f(&tx, &mut t)?;
-    let json = serde_json::to_string(&t).map_err(|_| DB)?;
-    tx.execute("UPDATE meeting_state SET task=?1 WHERE id=1", [json])
-        .map_err(|_| DB)?;
+    write(&tx, &t)?;
     tx.commit().map_err(|_| DB)?;
     Ok(result)
+}
+
+fn write(db: &Connection, task: &Task) -> Result<()> {
+    let json = serde_json::to_string(task).map_err(|_| DB)?;
+    db.execute("UPDATE meeting_state SET task=?1 WHERE id=1", [json])
+        .map_err(|_| DB)?;
+    Ok(())
 }
 pub(crate) fn identity(db: &Connection) -> Result<(String, String)> {
     db.query_row(
@@ -142,7 +175,10 @@ pub(crate) fn identity(db: &Connection) -> Result<(String, String)> {
     .map_err(|_| DB.into())
 }
 pub fn account() -> Result<(String, String)> {
-    identity(&connect()?)
+    match observe()? {
+        Some(db) => identity(&db),
+        None => Ok((String::new(), String::new())),
+    }
 }
 
 pub(crate) fn credentials(epoch: &str) -> Result<(String, String)> {
@@ -218,16 +254,19 @@ fn configure_inner(pair: Option<(&str, &str)>) -> Result<()> {
         let epoch = Uuid::new_v4().to_string();
         let (old, version) = identity(db)?;
         if t.phase.active() && t.phase != Phase::Stopping {
-            if t.account.is_empty() && t.epoch == version {
-                t.account = old;
-            }
+            restore_account(t, old, &version);
             if !name.is_empty() && t.account == name {
                 t.epoch.clone_from(&epoch);
                 t.auth_blocked = false;
                 t.message = "原账号凭据已更新".into();
             } else {
                 t.epoch.clear();
-                t.message = "等待恢复原预约账号".into();
+                t.message = if t.account.is_empty() && t.pending.is_some() {
+                    UNKNOWN_ACCOUNT
+                } else {
+                    "等待恢复原预约账号"
+                }
+                .into();
             }
             t.log(&t.message.clone());
         }
@@ -239,17 +278,27 @@ fn configure_inner(pair: Option<(&str, &str)>) -> Result<()> {
         Ok(())
     })
 }
+fn restore_account(t: &mut Task, account: String, epoch: &str) {
+    // 旧版只保留掩码，后缀相同不能证明是同一个账号。
+    if t.account.is_empty() && !epoch.is_empty() && t.epoch == epoch {
+        t.account = account;
+    }
+}
+
 pub(crate) fn interrupted(t: &mut Task) {
     if t.phase == Phase::Stopping {
-        t.finish(Phase::Stopped, "已停止");
+        t.finish_stopping(Phase::Stopped, "已停止");
     } else if now() >= t.start {
-        t.finish(Phase::Expired, "已到会议开始时间");
-    } else if t.phase != Phase::Waiting {
-        if t.room_id.is_empty() {
-            // 旧版只保存了“名称 (ID)”。
+        t.finish_stopping(Phase::Expired, "已到会议开始时间");
+    } else if t.phase.active() {
+        // 旧版也可能已在等待下一次核实，但只保存了“名称 (ID)”。
+        if t.pending.is_some() && t.room_id.is_empty() {
             if let Some((_, suffix)) = t.room.rsplit_once(" (") {
                 t.room_id = suffix.trim_end_matches(')').into();
             }
+        }
+        if t.phase == Phase::Waiting {
+            return;
         }
         if t.pending.is_some() {
             t.phase = Phase::Waiting;
@@ -261,34 +310,54 @@ pub(crate) fn interrupted(t: &mut Task) {
         t.log(&t.message.clone());
     }
 }
-pub fn snapshot() -> Result<Task> {
-    snapshot_with(spawn)
+pub(crate) fn prepare_recovery(db: &Connection, t: &mut Task) -> Result<Task> {
+    interrupted(t);
+    if t.phase.active() {
+        let (name, epoch) = identity(db)?;
+        restore_account(t, name, &epoch);
+        if t.account.is_empty() && t.pending.is_some() && t.message != UNKNOWN_ACCOUNT {
+            t.message = UNKNOWN_ACCOUNT.into();
+            t.log(UNKNOWN_ACCOUNT);
+        }
+    }
+    t.launched = 0;
+    Ok(t.clone())
 }
 
-fn snapshot_with(activate: impl FnOnce(&Task) -> Result<()>) -> Result<Task> {
-    let t = read(&connect()?)?;
-    if t.phase.active() && (t.launched == 0 || now().abs_diff(t.launched) > 15000) {
-        let Some(_guard) = lease()? else { return Ok(t) };
-        return modify(|db, current| {
-            if current.id == t.id && current.phase.active() && current.launched == t.launched {
-                interrupted(current);
-                if current.phase.active() {
-                    let (name, epoch) = identity(db)?;
-                    if current.account.is_empty() && current.epoch == epoch {
-                        current.account = name;
-                    }
-                    current.exe = std::env::current_exe().map_err(|_| DB)?;
-                    current.launched = now();
-                    if let Err(e) = activate(current) {
-                        current.message = format!("{e}，稍后重试");
-                        current.log(&current.message.clone());
-                    }
-                }
-            }
-            Ok(current.clone())
-        });
+pub fn snapshot() -> Result<Task> {
+    #[cfg(all(windows, not(test)))]
+    return snapshot_with(|| {
+        jchtools_foundation::background_runtime::query_status().is_ok_and(|status| {
+            status.capabilities.iter().any(|item| {
+                item.capability == jchtools_foundation::tool_catalog::CapabilityKey::MeetingBooking
+                    && item.reason.as_deref() == Some(SAVING_RESULT)
+            })
+        })
+    });
+    #[cfg(any(not(windows), test))]
+    return snapshot_with(|| false);
+}
+
+pub(crate) fn snapshot_with(saving_result: impl FnOnce() -> bool) -> Result<Task> {
+    let Some(db) = observe()? else {
+        return Ok(Task::default());
+    };
+    let mut task = read(&db)?;
+    if task.phase.active() {
+        // 同步请求仍收尾时，读取界面不等远端响应，也不写业务记录。
+        if now() >= task.start && task.phase != Phase::Stopping {
+            request_stop(&mut task);
+            task.message = "正在停止 · 已到会议开始时间".into();
+        }
+        if saving_result() {
+            task.message = if task.phase == Phase::Stopping {
+                format!("正在停止 · {SAVING_RESULT}")
+            } else {
+                SAVING_RESULT.into()
+            };
+        }
     }
-    Ok(t)
+    Ok(task)
 }
 pub(crate) fn create(
     mut form: Form,
@@ -387,6 +456,19 @@ pub fn stop(id: &str) -> Result<()> {
     stop_in(&mut connect()?, id)
 }
 
+#[cfg(windows)]
+pub(crate) fn startup_visible(db: &mut Connection, id: &str) -> Result<bool> {
+    // 启动端持有立即事务直至收到退出登记回执。预检必须等它提交或回滚，
+    // 否则退出可能在旧快照中漏掉已获受理但尚未提交的新任务。
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| DB)?;
+    let task = read(&tx)?;
+    let active = task.id == id && task.phase.active();
+    tx.commit().map_err(|_| DB)?;
+    Ok(active)
+}
+
 pub(crate) fn stop_in(db: &mut Connection, id: &str) -> Result<()> {
     transaction(db, |_, t| {
         if t.id == id {
@@ -403,6 +485,40 @@ pub fn clear_logs(id: &str) -> Result<()> {
         Ok(())
     })
 }
+// 发送交接与停止、改密采用同一个立即事务串行化；不跨同步网络调用持锁。
+pub(crate) fn authorize_submission(
+    task: &Task,
+    key: &str,
+    ready: impl FnOnce(i64) -> bool,
+) -> Result<Option<i64>> {
+    let mut db = connect()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| DB)?;
+    let mut current = read(&tx)?;
+    if current.id != task.id
+        || current.phase != Phase::Running
+        || current.pending.as_deref() != Some(key)
+        || current.epoch != task.epoch
+        || identity(&tx)?.1 != task.epoch
+    {
+        return Ok(None);
+    }
+    let at = now();
+    if at >= current.start || !ready(at) {
+        return Ok(None);
+    }
+    if task.next == 0 {
+        let boundary = task.boundary_at(at);
+        if boundary > current.last {
+            current.last = boundary;
+            write(&tx, &current)?;
+        }
+    }
+    tx.commit().map_err(|_| DB)?;
+    Ok(Some(at))
+}
+
 pub(crate) fn running(id: &str, epoch: &str) -> Result<bool> {
     let db = connect()?;
     let t = read(&db)?;

@@ -9,6 +9,20 @@ use crate::git_tools::testing::{
 };
 use std::{path::Path, time::Duration};
 
+fn fetch_and_merge(
+    git: &dyn GitRunner,
+    root: &Path,
+    remote: &str,
+    branch: &str,
+    ctx: &Ctx<'_>,
+    fetched: &mut bool,
+) -> MergeOutcome {
+    super::fetch_and_merge(
+        git, root, remote, branch, ctx, fetched,
+        &MergeAttempts::default(),
+    )
+}
+
 fn make_ctx<'a>(control: &'a Control, shared: &'a GitShared, log: &'a dyn Fn(&str)) -> Ctx<'a> {
     Ctx {
         control,
@@ -152,6 +166,46 @@ fn incoming_and_hidden_checks_fail_closed_as_fatal() {
 }
 
 #[test]
+fn automatic_stash_refuses_to_demote_a_staged_file() {
+    let dir = temp_root_with_git();
+    let root = dir.path();
+    let control = Control::default();
+    let shared = GitShared::new();
+    let log = |_: &str| {};
+    let ctx = make_ctx(&control, &shared, &log);
+    let git = FakeGit::new(vec![
+        any_ok("c.txt\0"), any_ok("c.txt\0"), any_ok(""),
+        fail(&["diff", "--cached", "--quiet", "--exit-code"], 1, ""),
+        any_ok("true\n"),
+    ]);
+    let mut fetched = true;
+    assert!(matches!(
+        fetch_and_merge(&git, root, "origin", "main", &ctx, &mut fetched),
+        MergeOutcome::BlockedByDirty(_)
+    ));
+    git.assert_exhausted();
+}
+
+#[test]
+fn merge_ahead_does_not_report_an_uncommitted_merge_as_success() {
+    let dir = temp_root_with_git();
+    let root = dir.path();
+    let control = Control::default();
+    let shared = GitShared::new();
+    let log = |_: &str| {};
+    let ctx = make_ctx(&control, &shared, &log);
+    let git = FakeGit::new(vec![
+        any_ok(""),
+        ok(&["merge", "--no-overwrite-ignore", "FETCH_HEAD"], "Automatic merge went well; stopped before committing\n"),
+        any_ok(""),
+        fail(&["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"], 1, ""),
+    ]);
+    let mut fetched = true;
+    assert!(text_of(fetch_and_merge(&git, root, "origin", "main", &ctx, &mut fetched)).contains("自动合并未完成"));
+    git.assert_exhausted();
+}
+
+#[test]
 fn merge_success_and_conflict_classification() {
     let dir = temp_root_with_git();
     let root = dir.path();
@@ -164,7 +218,7 @@ fn merge_success_and_conflict_classification() {
     // 成功且索引无未合并条目。
     let git = FakeGit::new(vec![
         any_ok(""),
-        ok(&["merge", "FETCH_HEAD"], "merged\n"),
+        ok(&["merge", "--no-overwrite-ignore", "FETCH_HEAD"], "merged\n"),
         any_ok(""),
     ]);
     let mut fetched = true;
@@ -371,7 +425,7 @@ fn stop_at_merge_log_boundary_does_not_start_merge() {
     let log = {
         let control = &control;
         move |line: &str| {
-            if line == "git merge FETCH_HEAD" {
+            if line == "git merge --no-overwrite-ignore FETCH_HEAD" {
                 control.cancel();
             }
         }
@@ -383,7 +437,7 @@ fn stop_at_merge_log_boundary_does_not_start_merge() {
         fetch_and_merge(&git, dir.path(), "origin", "main", &ctx, &mut fetched),
         MergeOutcome::Cancelled
     ));
-    assert_eq!(git.calls().len(), 1, "仅远端路径查询，不得启动 merge");
+    assert!(git.calls().iter().all(|args| args[0] != "merge"), "不得启动 merge");
 }
 
 #[test]
@@ -805,8 +859,8 @@ fn stopping_during_merge_prevents_further_git_operations() {
             ],
         ),
         (
-            "FETCH_HEAD",
-            vec![any_ok(""), ok(&["merge", "FETCH_HEAD"], "Merged\n")],
+            "--no-overwrite-ignore",
+            vec![any_ok(""), ok(&["merge", "--no-overwrite-ignore", "FETCH_HEAD"], "Merged\n")],
         ),
         (
             "--diff-filter=U",

@@ -154,7 +154,7 @@ fn setup_progress_ignores_wrong_generation_and_stale_feature_replies() {
     ] {
         notice(&pump, &ui, message);
     }
-    assert!(!pump.state.borrow().asset_checks.features_requested);
+    assert!(ui.settings_snapshot_status.borrow().is_empty());
     assert!(ui.get_notice_text().is_empty());
     notice(
         &pump,
@@ -165,11 +165,7 @@ fn setup_progress_ignores_wrong_generation_and_stale_feature_replies() {
     assert_eq!(ui.settings_media_status.borrow().as_str(), "可用");
     assert_eq!(ui.settings_ffmpeg_status.borrow().as_str(), "可用");
     assert_eq!(ui.settings_audio_model_status.borrow().as_str(), "可用");
-    error(&pump, &ui, "SETTINGS_FEATURES_ERR|3|过期错误");
-    assert!(pump.state.borrow().asset_checks.features_requested);
-    error(&pump, &ui, "SETTINGS_FEATURES_ERR|4|资产扫描失败");
-    assert!(!pump.state.borrow().asset_checks.features_requested);
-    assert_eq!(ui.settings_status.borrow().as_str(), "资产扫描失败");
+    assert_eq!(ui.settings_status.borrow().as_str(), "安装中");
 
     notice(&pump, &ui, "SETTINGS_MIGRATION_FINISHED");
     assert_eq!(effects(&ui), [Effect::MigrationFinished]);
@@ -184,7 +180,6 @@ fn setup_error_preserves_quit_until_other_operations_are_idle() {
         "SETTINGS_LOAD_ERR|3|旧错误",
         "SETTINGS_ERROR|bad",
         "SETTINGS_ERROR|3|旧错误",
-        "SETTINGS_FEATURES_ERR|bad",
     ] {
         error(&pump, &ui, message);
     }

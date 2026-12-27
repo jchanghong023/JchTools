@@ -406,6 +406,10 @@ pub(super) fn ocr_error(error: ClientError) -> OcrError {
             message,
             kind: Some(kind),
         } if kind == "shared_runtime" => OcrError::Communication(message),
+        ClientError::Backend {
+            message,
+            kind: Some(kind),
+        } if kind == "scene_busy" => OcrError::Busy(message),
         ClientError::Io(message) => OcrError::Communication(message),
         error => OcrError::Backend(error.to_string()),
     }
@@ -685,7 +689,7 @@ fn worker_with<R: Runtime>(
                     ) => {
                         drop(client.take());
                     }
-                    Ok(_) | Err(OcrError::Backend(_)) => {}
+                    Ok(_) | Err(OcrError::Backend(_) | OcrError::Busy(_)) => {}
                 }
                 let _ = events.send(Command::OcrFinished(outcome, work));
             }

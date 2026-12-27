@@ -11,9 +11,11 @@ use jchtools_file_core::{
     },
 };
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -101,6 +103,7 @@ fn extract_run_with(
         let result = (|| {
             *stage = "scan";
             scan(&mut job, true, state, protected.as_deref())?;
+            job.context.control.set_planned(0);
             let count: i64 = job.db.conn.query_row(
                 "SELECT COUNT(*) FROM archives WHERE state='pending'",
                 [],
@@ -171,8 +174,32 @@ fn extract_run_with(
     feature = "perf-tracing",
     tracing::instrument(target = "perf", name = "count_archives", skip_all)
 )]
-pub fn count_archives(root: &Path, config: &Config) -> Result<ArchiveCount> {
-    count_archives_in(root, config, resolve_protection, config::state_dir)
+pub fn count_archives_reporting(
+    root: &Path,
+    config: &Config,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(u64),
+) -> Result<ArchiveCount> {
+    let mut last = Instant::now();
+    let mut reported = 0;
+    let mut scanned = 0;
+    let count = count_archives_in(root, config, resolve_protection, config::state_dir, cancel, |n| {
+        scanned = n;
+        if last.elapsed() >= Duration::from_millis(100) {
+            report(n);
+            reported = n;
+            last = Instant::now();
+        }
+    })?;
+    if scanned != reported {
+        report(scanned);
+    }
+    Ok(count)
+}
+
+fn count_checkpoint(cancel: &AtomicBool) -> Result<()> {
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "压缩包清点已取消");
+    Ok(())
 }
 
 fn count_archives_in(
@@ -180,12 +207,15 @@ fn count_archives_in(
     config: &Config,
     protection: impl FnOnce() -> Result<Option<PathBuf>>,
     state_dir: impl FnOnce() -> Result<PathBuf>,
+    cancel: &AtomicBool,
+    report: impl FnMut(u64),
 ) -> Result<ArchiveCount> {
     observe("count_archives", None, |stage| {
+        count_checkpoint(cancel)?;
         *stage = "protection";
         let protected = protection()?;
         *stage = "scan";
-        let count = scan_archive_count(root, config, protected.as_deref(), state_dir)?;
+        let count = scan_archive_count(root, config, protected.as_deref(), state_dir, cancel, report)?;
         tracing::debug!(
             event = "archive_count_result",
             archives = count.archives,
@@ -210,7 +240,15 @@ pub(crate) fn count_archives_with(
         config,
         || Ok(protected.map(Path::to_owned)),
         || Ok(state.path().to_owned()),
+        &AtomicBool::new(false),
+        |_| {},
     )
+}
+
+#[derive(Default)]
+struct CountGroup {
+    in_scope: Vec<PathBuf>,
+    restricted: bool,
 }
 
 fn scan_archive_count(
@@ -218,7 +256,10 @@ fn scan_archive_count(
     config: &Config,
     protected: Option<&Path>,
     state_dir: impl FnOnce() -> Result<PathBuf>,
+    cancel: &AtomicBool,
+    mut report: impl FnMut(u64),
 ) -> Result<ArchiveCount> {
+    count_checkpoint(cancel)?;
     let (root, protected_prune) = preflight_root(root, config, protected, true)?;
     let excluded = rules::build_exclusions(&config.exclusions)?;
     // 与 scan 同源的特殊目录剪枝口径。状态目录此时可能尚不存在（首次运行先弹
@@ -250,13 +291,18 @@ fn scan_archive_count(
     };
     let mut count = ArchiveCount::default();
     let mut pending = vec![root.clone()];
+    let mut scanned = 0;
     while let Some(directory) = pending.pop() {
-        // X-10：只保留本层兄弟的文件名，残缺卷集同样按组计数。
-        let mut names = Vec::new();
-        let mut entry_groups = HashSet::new();
+        count_checkpoint(cancel)?;
+        // 同目录同命名族成组，先确定范围，再尝试打开该组卷文件。
+        let mut groups: HashMap<String, CountGroup> = HashMap::new();
         let read_error = || format!("清点压缩包时无法读取目录：{}", directory.display());
         for entry in fs::read_dir(&directory).with_context(read_error)? {
+            count_checkpoint(cancel)?;
             let entry = entry.with_context(read_error)?;
+            scanned += 1;
+            report(scanned);
+            count_checkpoint(cancel)?;
             // 与正式扫描同口径：不可无损表示的名称直接跳过，不进入其子树。
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
@@ -268,12 +314,25 @@ fn scan_archive_count(
             })?;
             let relative = fsutil::relative_string(&root, &path)?;
             let kind = metadata.file_type();
+            let prune = scope_filter.prune_reason(&relative, name, &metadata);
+            if kind.is_file() || fsutil::is_link(&metadata) {
+                if let Some(family) = archive::volume_family_key(name) {
+                    let group = groups.entry(family).or_default();
+                    if prune.is_some() {
+                        group.restricted = true;
+                    } else if kind.is_file() {
+                        group.in_scope.push(path.clone());
+                    }
+                }
+            }
             // 先剪枝，再探测 Git 边界。隔离区和用户排除的目录只数入口，不打开目录。
-            if let Some(reason) = scope_filter.prune_reason(&relative, name, &metadata) {
+            if let Some(reason) = prune {
                 match reason {
                     ScopePrune::Quarantine if kind.is_dir() => count.quarantine_directories += 1,
                     ScopePrune::UserExclusion if kind.is_dir() => count.excluded_directories += 1,
                     ScopePrune::UserExclusion if kind.is_file() => count.excluded_files += 1,
+                    ScopePrune::Link => count.link_entries += 1,
+                    ScopePrune::ProtectedSystem if kind.is_dir() => count.protected_system_directories += 1,
                     _ => {}
                 }
                 continue;
@@ -289,19 +348,39 @@ fn scan_archive_count(
                 if config.recursive && !fsutil::is_extraction_workspace(&path)? {
                     pending.push(path);
                 }
-            } else if kind.is_file() {
-                // 入口键使用原名，避免 Unicode 小写转换破坏 Windows ordinal 主干比较。
-                if let Some(key) = rules::archive_entry_key(name) {
-                    entry_groups.insert(key);
-                }
-                names.push(name.to_ascii_lowercase());
             }
         }
-        count.archives += entry_groups.len() as u64;
-        count.archives += rules::count_tail_only_old_style_groups(&names);
-        count.archives += rules::part_rar_missing_first_groups(&names).len() as u64;
-        count.archives += rules::numbered_volume_missing_entry_groups(&names).len() as u64;
+        for group in groups.into_values() {
+            count_checkpoint(cancel)?;
+            if group.in_scope.is_empty() {
+                continue;
+            }
+            if group.restricted {
+                count.restricted_archives += 1;
+                continue;
+            }
+            let mut readable = true;
+            for path in group.in_scope {
+                count_checkpoint(cancel)?;
+                if let Err(error) = fs::File::open(&path) {
+                    tracing::warn!(
+                        event = "archive_count_unreadable",
+                        path = %path.display(),
+                        error_code = error.raw_os_error(),
+                        "清点时无法打开压缩包或分卷"
+                    );
+                    readable = false;
+                    break;
+                }
+            }
+            if readable {
+                count.archives += 1;
+            } else {
+                count.unreadable_archives += 1;
+            }
+        }
     }
+    count_checkpoint(cancel)?;
     Ok(count)
 }
 #[rustfmt::skip]
@@ -502,11 +581,51 @@ mod s05_scope_tests {
         fs::write(root.join("y.zip"), b"zip").unwrap();
         let count = count_archives_with(&root, &Config::default(), Some(&protected)).unwrap();
         assert_eq!(count.archives, 1, "受保护子树内的压缩包不计入清点");
+        assert_eq!(count.protected_system_directories, 1);
         assert_eq!(
             count_archives_with(&root, &Config::default(), None).unwrap().archives,
             2,
             "对照组：未注入受保护目录时两包都计入"
         );
+    }
+
+    #[test]
+    fn count_rejects_scope_split_groups_but_counts_physical_missing_volumes() {
+        let (temp, root, _) = synthetic_fixture();
+        for name in ["pack.7z.001", "pack.7z.002", "missing.zip.002", "other.zip"] {
+            fs::write(root.join(name), b"archive").unwrap();
+        }
+        let config = Config { exclusions: "pack.7z.002".into(), ..Config::default() };
+        let count = count_archives_with(&root, &config, None).unwrap();
+        assert_eq!(count.archives, 2);
+        assert_eq!(count.restricted_archives, 1);
+
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let result = scan_archive_count(&root, &config, None, || Ok(temp.path().join("state")), &cancel, |n| {
+            seen.push(n);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert!(result.unwrap_err().to_string().contains("清点已取消"));
+        assert_eq!(seen, [1], "取消后不应继续清点其他项");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn count_distinguishes_inaccessible_archive_from_empty_directory() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (_temp, root, _) = synthetic_fixture();
+        let path = root.join("locked.zip");
+        fs::write(&path, b"archive").unwrap();
+        {
+            let _exclusive = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let count = count_archives_with(&root, &Config::default(), None).unwrap();
+            assert_eq!(count.archives, 0);
+            assert_eq!(count.unreadable_archives, 1);
+        }
+        let count = count_archives_with(&root, &Config::default(), None).unwrap();
+        assert_eq!(count.archives, 1);
+        assert_eq!(count.unreadable_archives, 0);
     }
 
     // X-02：只报告实际遇到的排除边界，不将剪枝内的目录或文件计入任何清点结果。
@@ -543,6 +662,7 @@ mod s05_scope_tests {
             quarantine_directories: 1,
             excluded_directories: 1,
             excluded_files: 1,
+            ..ArchiveCount::default()
         };
         assert_eq!(count_archives_with(&root, &config, None).unwrap(), expected);
         fs::write(root.join("plain/sub/deep.zip"), b"zip").unwrap();
@@ -587,13 +707,14 @@ mod s05_scope_tests {
         fs::write(root.join("a.zip"), b"zip").unwrap();
         fs::write(root.join("b.7z"), b"7z").unwrap();
         let state = root.join("state");
-        let count = || count_archives_in(&root, &Config::default(), || Ok(None), || Ok(state.clone()));
+        let cancel = AtomicBool::new(false);
+        let count = || count_archives_in(&root, &Config::default(), || Ok(None), || Ok(state.clone()), &cancel, |_| {});
         assert_eq!(count().unwrap().archives, 2);
         assert!(!state.exists());
         fs::create_dir(&state).unwrap();
         fs::write(state.join("private.zip"), b"zip").unwrap();
         assert_eq!(count().unwrap().archives, 2);
-        let error = count_archives_in(&root, &Config::default(), || Ok(None), || anyhow::bail!("状态目录不可用")).unwrap_err();
+        let error = count_archives_in(&root, &Config::default(), || Ok(None), || anyhow::bail!("状态目录不可用"), &cancel, |_| {}).unwrap_err();
         assert!(error.to_string().contains("状态目录不可用"));
     }
 

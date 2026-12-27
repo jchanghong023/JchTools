@@ -5,12 +5,13 @@ use std::path::Path;
 use jchtools_file_core::control::Control;
 
 use super::command::{
-    bounded_text, config_get_bool, log_command_output, output_text, summarize, GitRunner,
+    config_get_bool, config_get_opt, git_bool_setting, output_text, summarize, GitRunner,
 };
 
 #[cfg(test)]
 mod tests;
 use super::preflight::{check_commit_identity, check_merge_staging};
+use super::recovery::{head_id, merge_generation, staged_diff, Conflict, Pending};
 use super::shared::{Ctx, StepOutcome};
 use super::status::{
     git_dir, middle_state_with, status_changes_with, unresolved_paths, FileChange, MiddleState,
@@ -19,6 +20,7 @@ use super::status::{
 /// fetch + merge 的结果分类（G-10）。
 pub(super) enum MergeOutcome {
     Merged,
+    UpToDate,
     /// 自动合并冲突：停止并保留现场（G-11）。
     Conflict(Vec<String>),
     /// 被本地未提交变更阻挡（G-10 尾段：停止并显示原因）。
@@ -30,11 +32,13 @@ pub(super) enum MergeOutcome {
     Cancelled,
 }
 
-/// fetch + merge 当前 upstream（G-10）。远端与分支来自 `branch.<b>.remote` /
-/// `branch.<b>.merge` 结构化配置（F09：不从 upstream 显示串拆分——含斜杠分支与
-/// 本地 upstream（remote=="."）都会拆错）。fetch 与 merge 是两个独立阶段（G-13），
-/// 每条命令启动前检查停止标志（F13/G-15），成功与失败都把真实输出写入日志
-/// （F14/G-14）。
+#[derive(Default)]
+pub(super) struct MergeAttempts {
+    pub(super) fetch: u64,
+    pub(super) merge: u64,
+}
+
+/// fetch + merge 当前 upstream，成功的 fetch 不因后续 merge 重试而重复。
 pub(super) fn fetch_and_merge(
     git: &dyn GitRunner,
     root: &Path,
@@ -42,12 +46,13 @@ pub(super) fn fetch_and_merge(
     upstream_branch: &str,
     ctx: &Ctx<'_>,
     fetched: &mut bool,
+    attempts: &MergeAttempts,
 ) -> MergeOutcome {
     if ctx.control.is_cancelled() {
         return MergeOutcome::Cancelled;
     }
     if !*fetched {
-        ctx.shared.set_stage("pull/fetch");
+        ctx.shared.start_attempt("pull/fetch", attempts.fetch);
         (ctx.log)(&format!(
             "git fetch --no-recurse-submodules {remote} {upstream_branch}"
         ));
@@ -56,12 +61,11 @@ pub(super) fn fetch_and_merge(
             remote,
             &["fetch", "--no-recurse-submodules", remote, upstream_branch],
             ctx.control,
+            ctx.log,
         ) {
             Ok(out) => out,
             Err(error) => return MergeOutcome::Retryable(format!("{error:#}")),
         };
-        // G-14：失败也保留实际的两条输出流，错误摘要不能替代阶段输出。
-        log_command_output(ctx.log, "git fetch", &fetch);
         if !fetch.success {
             let reason = summarize(&output_text(&fetch.stderr), &output_text(&fetch.stdout));
             (ctx.log)(&format!("git fetch 失败：{reason}"));
@@ -74,6 +78,7 @@ pub(super) fn fetch_and_merge(
     if ctx.control.is_cancelled() {
         return MergeOutcome::Cancelled;
     }
+    ctx.shared.start_attempt("merge", attempts.merge);
     // 隐藏索引标记会让 status 漏掉内容，失败后的 Git 回滚也未必保留原始字节。
     // 先只核对远端实际影响的隐藏路径；普通 dirty 仍交给真实 merge 判断是否安全。
     let incoming = match incoming_merge_paths(git, root, ctx.control) {
@@ -81,6 +86,14 @@ pub(super) fn fetch_and_merge(
         Err(_) if ctx.control.is_cancelled() => return MergeOutcome::Cancelled,
         Err(error) => return MergeOutcome::Fatal(format!("检查远端合并路径失败：{error:#}")),
     };
+    if incoming.is_empty() {
+        match fetched_is_ancestor(git, root, ctx.control) {
+            Ok(true) => return MergeOutcome::UpToDate,
+            Ok(false) => {}
+            Err(_) if ctx.control.is_cancelled() => return MergeOutcome::Cancelled,
+            Err(error) => return MergeOutcome::Fatal(format!("检查上游提交失败：{error:#}")),
+        }
+    }
     match merge_has_hidden_dirty_blocker(git, root, &incoming, ctx.control) {
         Ok(true) => {
             return MergeOutcome::BlockedByDirty(
@@ -91,26 +104,30 @@ pub(super) fn fetch_and_merge(
         Err(_) if ctx.control.is_cancelled() => return MergeOutcome::Cancelled,
         Err(error) => return MergeOutcome::Fatal(format!("检查隐藏合并路径失败：{error:#}")),
     }
+    match autostash_would_lose_staging(git, root, ctx.control) {
+        Ok(true) => return MergeOutcome::BlockedByDirty(
+            "自动暂存不能保留其他文件的暂存状态，未启动合并；请先处理暂存区后重试".into(),
+        ),
+        Ok(false) => {}
+        Err(_) if ctx.control.is_cancelled() => return MergeOutcome::Cancelled,
+        Err(error) => return MergeOutcome::Fatal(format!("检查自动暂存安全性失败：{error:#}")),
+    }
+    // Git 默认允许覆盖被忽略的未跟踪文件；要求它在写入前拒绝这种覆盖。
+    (ctx.log)("git merge --no-overwrite-ignore FETCH_HEAD");
     if ctx.control.is_cancelled() {
         return MergeOutcome::Cancelled;
     }
-    ctx.shared.set_stage("merge");
-    // G-10/G-11：合并策略由用户 Git 配置控制，Git 报告冲突时保留现场。
-    (ctx.log)("git merge FETCH_HEAD");
-    if ctx.control.is_cancelled() {
-        return MergeOutcome::Cancelled;
-    }
-    let out = match git.run(root, &["merge", "FETCH_HEAD"]) {
+    let out = match git.run_reported(
+        root, &["merge", "--no-overwrite-ignore", "FETCH_HEAD"], None, "git merge", ctx.log,
+    ) {
         Ok(out) => out,
         Err(error) => return MergeOutcome::Retryable(format!("{error:#}")),
     };
     let stdout = output_text(&out.stdout);
     let stderr = output_text(&out.stderr);
-    log_command_output(ctx.log, "git merge", &out);
     if ctx.control.is_cancelled() {
         return MergeOutcome::Cancelled;
     }
-    let text = format!("{stderr}{stdout}");
     // 先读真实未合并索引，不依赖会本地化的人类诊断。
     let unresolved = match unresolved_paths(git, root) {
         Ok(paths) => paths,
@@ -125,17 +142,28 @@ pub(super) fn fetch_and_merge(
             result = "conflict",
             "Git 自动合并出现冲突，保留现场"
         );
-        (ctx.log)(&format!("git merge 冲突输出：\n{}", bounded_text(&text)));
+        if let Err(error) = record_conflict(git, root, remote, upstream_branch, ctx.control, &unresolved) {
+            tracing::warn!(event = "git_merge_recovery_unavailable", "无法保存冲突续办凭据");
+            (ctx.log)(&format!("已保留冲突现场，但无法登记自动续办：{error:#}；请手动完成合并"));
+        }
         return MergeOutcome::Conflict(unresolved);
     }
     // autostash 的恢复可能留下冲突而 merge 仍退出 0；索引确认无冲突后才允许 push。
     if out.success {
-        tracing::debug!(
-            event = "git_merge_classified",
-            result = "merged",
-            "Git 自动合并成功，索引无未解决条目"
-        );
-        return MergeOutcome::Merged;
+        match fetched_is_ancestor(git, root, ctx.control) {
+            Ok(true) => {
+                return match refresh_pending_head(git, root, ctx.control) {
+                    Ok(()) => MergeOutcome::Merged,
+                    Err(_) if ctx.control.is_cancelled() => MergeOutcome::Cancelled,
+                    Err(error) => MergeOutcome::Fatal(format!("无法保存已合并的待推送状态：{error:#}")),
+                };
+            }
+            Ok(false) => return MergeOutcome::Fatal(
+                "自动合并未完成：本地 HEAD 尚未包含上游提交（例如 mergeOptions 配置了 --no-commit 或 --squash）；已保留现场，请在 Git 中检查并手动处理，未再次推送".into(),
+            ),
+            Err(_) if ctx.control.is_cancelled() => return MergeOutcome::Cancelled,
+            Err(error) => return MergeOutcome::Fatal(format!("核实自动合并结果失败：{error:#}")),
+        }
     }
     match merge_has_dirty_blocker(git, root, &incoming, ctx.control) {
         Ok(true) => return MergeOutcome::BlockedByDirty(summarize(&stderr, &stdout)),
@@ -170,6 +198,80 @@ pub(super) fn fetch_and_merge(
         return MergeOutcome::Fatal(summarize(&stderr, &stdout));
     }
     MergeOutcome::Retryable(summarize(&stderr, &stdout))
+}
+
+fn record_conflict(
+    git: &dyn GitRunner,
+    root: &Path,
+    remote: &str,
+    branch: &str,
+    control: &Control,
+    paths: &[String],
+) -> Result<()> {
+    control.check_cancelled()?;
+    let Some(mut pending) = Pending::load(git, root)? else {
+        bail!("没有本工具已核验的待推送提交");
+    };
+    let generation = merge_generation(git, root)?;
+    let parents = git.run_ok(root, &["rev-parse", "HEAD", "MERGE_HEAD", "FETCH_HEAD"])?;
+    control.check_cancelled()?;
+    let mut ids = parents.split_whitespace();
+    let (Some(head), Some(incoming), Some(fetched), None) = (ids.next(), ids.next(), ids.next(), ids.next()) else {
+        bail!("无法核对自动合并的父提交");
+    };
+    if pending.head != head || incoming != fetched || !pending.matches_target(remote, branch) {
+        bail!("合并现场不属于本次逐文件任务");
+    }
+    pending.conflict = Some(Conflict {
+        incoming: incoming.to_owned(),
+        generation,
+        paths: paths.to_vec(),
+        staged: staged_diff(git, root, control)?,
+    });
+    pending.save(git, root)
+}
+
+pub(super) fn refresh_pending_head(git: &dyn GitRunner, root: &Path, control: &Control) -> Result<()> {
+    control.check_cancelled()?;
+    if let Some(mut pending) = Pending::load(git, root)? {
+        pending.head = head_id(git, root, control)?;
+        pending.conflict = None;
+        pending.save(git, root)?;
+    }
+    Ok(())
+}
+
+fn git_status_flag(git: &dyn GitRunner, root: &Path, args: &[&str], control: &Control) -> Result<bool> {
+    control.check_cancelled()?;
+    let out = git.run(root, args)?;
+    control.check_cancelled()?;
+    match (out.success, out.code) {
+        (true, _) => Ok(true),
+        (false, Some(1)) if out.stderr.is_empty() => Ok(false),
+        _ => bail!("git {} 执行失败：{}", args[0], summarize(&output_text(&out.stderr), &output_text(&out.stdout))),
+    }
+}
+
+fn fetched_is_ancestor(git: &dyn GitRunner, root: &Path, control: &Control) -> Result<bool> {
+    git_status_flag(git, root, &["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"], control)
+}
+
+fn autostash_would_lose_staging(git: &dyn GitRunner, root: &Path, control: &Control) -> Result<bool> {
+    if git_status_flag(git, root, &["diff", "--cached", "--quiet", "--exit-code"], control)? {
+        return Ok(false);
+    }
+    let enabled = git_bool_setting(git, root, "merge.autoStash")?;
+    control.check_cancelled()?;
+    if enabled {
+        return Ok(true);
+    }
+    let branch = git.run_ok(root, &["symbolic-ref", "--short", "HEAD"])?;
+    control.check_cancelled()?;
+    let options = config_get_opt(git, root, &format!("branch.{}.mergeOptions", branch.trim()));
+    control.check_cancelled()?;
+    // Git 自己解析合并选项。拼接引号、反斜杠也能拼出 --autostash；
+    // 有暂存内容时，无法排除这种配置形态便安全停止。
+    Ok(options.is_some_and(|value| value.contains("--autostash") || value.contains(['\"', '\'', '\\'])))
 }
 
 /// 只保留远端相对共同祖先有改动、且两端 blob/mode 尚不一致的路径。
@@ -240,6 +342,13 @@ fn merge_has_dirty_blocker(
                         .is_some_and(|rest| rest.starts_with('/'))
             })
     };
+    if !incoming.is_empty() {
+        let ignored = git.run_ok(root, &["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?;
+        control.check_cancelled()?;
+        if ignored.split('\0').filter(|path| !path.is_empty()).any(overlaps) {
+            return Ok(true);
+        }
+    }
     let autostash = config_get_bool(git, root, "merge.autoStash") == Some(true);
     control.check_cancelled()?;
     if autostash {
@@ -414,14 +523,13 @@ pub(super) fn complete_merge_commit(
                 StepOutcome::Fatal(format!("{error:#}"))
             };
         }
-        ctx.shared.set_stage("merge");
+        ctx.shared.start_attempt("merge", *attempt);
         (ctx.log)("检测到已解决的合并：完成合并提交（git commit --no-edit）");
         if ctx.control.is_cancelled() {
             return StepOutcome::Cancelled;
         }
-        let reason = match git.run(root, &["commit", "--no-edit"]) {
+        let reason = match git.run_reported(root, &["commit", "--no-edit"], None, "git commit --no-edit", ctx.log) {
             Ok(out) => {
-                log_command_output(ctx.log, "git commit --no-edit", &out);
                 if out.success {
                     return StepOutcome::Done;
                 }
@@ -484,7 +592,7 @@ pub(super) fn complete_merge_commit(
             event = "git_retryable_failure",
             stage = "merge_commit",
             error_type = "commit_failed",
-            failed_attempt = *attempt + 1,
+            failed_attempt = attempt.saturating_add(1),
             "已解决合并的提交失败，保留当前阶段退避重试"
         );
         if !ctx.wait_retry(attempt) {

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use jchtools_foundation::app_exit::{coordinate_checked, ExitGuard};
+use jchtools_foundation::app_exit::{coordinate_progress, ExitGuard};
 use serde_json::{json, Value};
 use slint::ComponentHandle;
 
@@ -40,6 +40,7 @@ trait ExitCoordinator {
         tasks: impl FnOnce() -> Result<Vec<String>, String>,
         confirm: impl FnOnce(&[String]) -> bool,
         committed: impl FnOnce(),
+        progress: impl FnMut(String),
     ) -> Result<Option<ExitGuard>, String>;
     fn broker(&self) -> Result<Value, String>;
     fn confirm(&self, tasks: &[String]) -> bool;
@@ -53,8 +54,9 @@ impl ExitCoordinator for NativeExit {
         tasks: impl FnOnce() -> Result<Vec<String>, String>,
         confirm: impl FnOnce(&[String]) -> bool,
         committed: impl FnOnce(),
+        progress: impl FnMut(String),
     ) -> Result<Option<ExitGuard>, String> {
-        coordinate_checked(tasks, confirm, committed)
+        coordinate_progress(tasks, confirm, committed, progress)
     }
 
     fn broker(&self) -> Result<Value, String> {
@@ -108,6 +110,9 @@ impl ExitRequest {
                     let _ = received.recv();
                 }
             },
+            |progress| {
+                let _ = events.send(Command::ExitProgress(progress));
+            },
         );
         match &outcome {
             Ok(Some(_)) => tracing::info!(event = "tray_exit_drain_pending", "任务和窗口已收尾；等待宿主和共享引擎终态"),
@@ -125,7 +130,7 @@ impl Service {
             || jchtools_foundation::app_exit::paused()
     }
 
-    fn require_intake(&self) -> Result<(), String> {
+    pub(super) fn require_intake(&self) -> Result<(), String> {
         if self.intake_paused() {
             Err("秒启工具箱正在处理退出请求，暂不接受新任务".into())
         } else {
@@ -196,7 +201,7 @@ impl Service {
             state: std::sync::Arc::new(std::sync::Mutex::new(CopyState::Active)),
         });
         self.cancel.store(false, Ordering::Release);
-        self.phase = ActivityPhase::Selecting;
+        self.set_screenshot_phase(ActivityPhase::Selecting);
         {
             #[cfg(feature = "perf-tracing")]
             let task_span = self.task_span();
@@ -248,7 +253,14 @@ impl Service {
         show_error: impl FnOnce(&mut Self),
         launch: impl FnOnce(ExitRequest) -> io::Result<()>,
     ) {
-        if self.exit_preparing || (self.exit_for_update && !self.stop_retry_needed) {
+        if self.exit_preparing {
+            if self.exit_pending.is_some() {
+                open_settings(self);
+                self.expand_exit_detail();
+            }
+            return;
+        }
+        if self.exit_for_update && !self.stop_retry_needed {
             return;
         }
         if self.exit_pending.is_some() {
@@ -257,10 +269,12 @@ impl Service {
                 self.stop_worker();
             }
             open_settings(self);
+            self.expand_exit_detail();
             return;
         }
         self.exit_preparing = true;
         self.exit_error = None;
+        self.exit_progress = None;
         let _ = self.work.send(Work::PauseKeepalive);
         let mut local = self.local_exit_tasks();
         if self
@@ -268,7 +282,7 @@ impl Service {
             .as_ref()
             .is_some_and(super::update::Updates::pause)
         {
-            local.push("后台更新检查或下载".into());
+            local.push("后台更新检查、下载或启动安装器".into());
         }
         let request = ExitRequest {
             local,
@@ -292,6 +306,7 @@ impl Service {
         }
         if show_progress {
             show(self);
+            self.expand_exit_detail();
         }
         let _ = ready.send(());
     }
@@ -309,10 +324,13 @@ impl Service {
         match result {
             Ok(Some(guard)) => {
                 self.exit_guard = Some(guard);
+                self.exit_progress =
+                    Some("其他窗口和模块已结束；正在等待截图和共享推理安全停止。".into());
                 self.stop_updates();
             }
             outcome => {
                 self.exit_pending = None;
+                self.exit_progress = None;
                 if !jchtools_foundation::app_exit::paused() {
                     let _ = self.work.send(Work::ResumeKeepalive);
                     if let Some(updates) = &self.updates {
@@ -335,6 +353,10 @@ impl Service {
         self.exit_error = Some(format!("退出未完成：{error}\n请从托盘选择「退出」重试。"));
         show(self);
         self.refresh_settings();
+        self.expand_exit_detail();
+    }
+
+    fn expand_exit_detail(&self) {
         if let Some(window) = self.settings_window.as_ref() {
             window.set_status_detail_open(true);
         }
@@ -595,19 +617,23 @@ impl Service {
             command = command_kind,
             "截图服务开始处理控制命令"
         );
+        let mut update_operation = None;
         let outcome = match action {
             "ping" | "get-state" => Ok(()),
             "open-settings" => {
                 self.open_settings();
                 Ok(())
             }
-            "save-settings" => match (
-                request.get("hotkey").and_then(Value::as_str),
-                request.get("autostart").and_then(Value::as_bool),
-            ) {
-                (Some(hotkey), Some(enabled)) => self.save_settings(hotkey, enabled),
-                _ => Err("缺少有效快捷键或开机启动开关".into()),
-            },
+            "save-settings" => request
+                .get("hotkey")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少有效快捷键".to_owned())
+                .and_then(|hotkey| self.save_settings(hotkey)),
+            "save-autostart" => request
+                .get("autostart")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "缺少有效登录启动开关".to_owned())
+                .and_then(|enabled| self.save_autostart(enabled)),
             "save-copy-settings" => match (
                 request.get("copy_hotkey").and_then(Value::as_str),
                 request
@@ -639,7 +665,8 @@ impl Service {
                 .updates
                 .as_ref()
                 .ok_or_else(|| "当前构建未启用正式版后台更新".to_owned())
-                .and_then(super::update::Updates::check_now),
+                .and_then(super::update::Updates::check_now)
+                .map(|id| update_operation = Some(id)),
             _ => Err("未知的截图服务命令".into()),
         };
         self.refresh_settings();
@@ -653,10 +680,14 @@ impl Service {
                     elapsed_ms = crate::logging::elapsed_ms(started),
                     "截图服务控制命令完成"
                 );
-                match autostart {
+                let mut status = match autostart {
                     Some(autostart) => self.status_with_autostart(autostart),
                     None => self.status(),
+                };
+                if let Some(id) = update_operation {
+                    status["update_operation_id"] = Value::String(id);
                 }
+                status
             }
             Err(reason) => {
                 tracing::warn!(
@@ -744,7 +775,6 @@ impl Service {
                 }
             }
             Command::TrayStopped => {
-                self.stop_updates();
                 if self.exit_pending.is_none() && !self.exit_for_update {
                     super::runtime::publish_tray_failure();
                 }
@@ -788,6 +818,9 @@ impl Service {
             Command::ExitWaiting(ready, show_progress) => {
                 self.acknowledge_exit_wait(&ready, show_progress, Self::show_local_settings);
             }
+            Command::ExitProgress(progress) => {
+                self.exit_progress = Some(progress);
+            }
             Command::ExitCoordinated(result) => self.finish_app_exit_preparation(result),
             Command::WorkerStopped(span) => {
                 let _entered = span.enter();
@@ -819,7 +852,7 @@ impl Service {
         work: (i32, i32, i32, i32),
         show_progress: impl FnOnce(&mut Self, &str) -> Result<(), String>,
     ) {
-        self.phase = ActivityPhase::Processing;
+        self.set_screenshot_phase(ActivityPhase::Processing);
         let span = self.task_span();
         let _entered = span.enter();
         if self.exit_pending.is_some() || self.cancel.load(Ordering::Acquire) {
@@ -833,6 +866,7 @@ impl Service {
                         self.tray.notice(reason);
                     } else {
                         self.pending_image = Some((image, work));
+                        self.tray.publish_busy_hint(Some("等待模型就绪"));
                     }
                 }
                 ModelState::Ready => {
@@ -881,7 +915,7 @@ impl Service {
             self.tray.notice("已取消截图复制");
             return;
         }
-        self.phase = ActivityPhase::Copying;
+        self.set_screenshot_phase(ActivityPhase::Copying);
         if let Err(reason) = show_progress(self, "正在处理图片…") {
             self.end_task("failed", "progress_window");
             self.tray.notice(reason);
@@ -953,6 +987,7 @@ impl Service {
                         if self.cancel.load(Ordering::Acquire) {
                             self.end_task("cancelled", "waiting_model");
                         } else {
+                            self.set_screenshot_phase(ActivityPhase::Processing);
                             if let Some(window) = self.progress.as_ref() {
                                 window.set_stage("正在识别…".into());
                             }
@@ -1022,16 +1057,22 @@ impl Service {
         // 取消 ACK、模型 Ready 和控制管道响应都不能触发此空闲边界。
         let span = self.task_span();
         let _entered = span.enter();
+        let outcome = if outcome.is_ok() && self.cancel.load(Ordering::Acquire) {
+            Err(OcrError::Cancelled)
+        } else {
+            outcome
+        };
         let terminal_result = match &outcome {
             Ok(Some(_)) => "success",
             Ok(None) => "empty",
             Err(OcrError::Cancelled) => "cancelled",
+            Err(OcrError::Busy(_)) => "busy",
             Err(_) => "failed",
         };
-        self.phase = ActivityPhase::Idle;
         self.hide_progress();
         if self.exit_pending.is_some() {
             self.finish_task(terminal_result, "service_stopping");
+            self.set_screenshot_phase(ActivityPhase::Idle);
             self.stop_worker();
             return true;
         }
@@ -1053,7 +1094,7 @@ impl Service {
             Ok(None) => {
                 self.finish_task("empty", "infer");
                 self.restore_old();
-                self.tray.notice("选区内未识别到文字");
+                self.show_ocr_feedback("选区内未识别到文字");
             }
             Err(OcrError::Cancelled) => {
                 self.finish_task("cancelled", "infer");
@@ -1088,11 +1129,16 @@ impl Service {
                 self.model = ModelState::Error;
                 self.model_error = Some(reason);
             }
+            Err(OcrError::Busy(reason)) => {
+                self.finish_task("busy", "scene_busy");
+                self.restore_old();
+                self.tray.notice(format!("截图推理暂时被占用，请稍后重试：{reason}"));
+            }
             Err(OcrError::Backend(reason)) => {
                 // 单次推理失败只结束本任务，已预热的模型保持就绪（O-13）。
                 self.finish_task("failed", "backend");
                 self.restore_old();
-                self.tray.notice(format!("OCR 识别失败：{reason}"));
+                self.show_ocr_feedback(&format!("OCR 识别失败：{reason}"));
             }
             Err(OcrError::ModelFailure(reason)) => {
                 self.finish_task("failed", "asset_invalid");
@@ -1109,6 +1155,7 @@ impl Service {
                 self.model_error = Some(reason);
             }
         }
+        self.set_screenshot_phase(ActivityPhase::Idle);
         false
     }
     /// Command::ForceExitRequested 分支：退出等待超时后的强制停止入口。
@@ -1148,7 +1195,7 @@ impl Service {
         }
     }
 
-    /// Command::ToggleAutostart 分支：切换截图服务开机启动（S8-01 防迟到回执覆盖）。
+    /// Command::ToggleAutostart 分支：独立切换登录启动。
     fn handle_toggle_autostart(&self) {
         self.toggle_autostart_with(autostart_value, set_autostart);
     }
@@ -1167,22 +1214,7 @@ impl Service {
             event = "ocr_autostart_toggle_started",
             "请求切换截图服务开机启动"
         );
-        // S8-01 复审：pending 回执收尾（commit_settings）会按保存时的
-        // 旧意图回写自启开关；pending 期间拒绝切换，避免迟到回执把
-        // 用户刚做的开关覆盖回去。
-        if self.pending_hotkey.is_some() || self.pending_copy_hotkey.is_some() {
-            tracing::info!(
-                component = "snap_ocr_service",
-                event = "ocr_autostart_toggle_skipped",
-                result = "settings_pending",
-                elapsed_ms = crate::logging::elapsed_ms(started),
-                "热键设置待确认，暂不切换开机启动"
-            );
-            self.tray
-                .notice("快捷键设置等待确认期间暂不能切换开机启动，请稍后再试");
-        } else if let Err(reason) =
-            current().and_then(|state| save(state != AutostartValue::Current))
-        {
+        if let Err(reason) = current().and_then(|state| save(state != AutostartValue::Current)) {
             tracing::error!(
                 component = "snap_ocr_service",
                 event = "ocr_autostart_toggle_failed",
@@ -1255,6 +1287,7 @@ mod tests {
             tasks: impl FnOnce() -> Result<Vec<String>, String>,
             confirm: impl FnOnce(&[String]) -> bool,
             _committed: impl FnOnce(),
+            _progress: impl FnMut(String),
         ) -> Result<Option<ExitGuard>, String> {
             let tasks = tasks()?;
             assert!(!tasks.is_empty(), "预检不得漏掉在途任务");
@@ -1562,6 +1595,7 @@ mod tests {
                 tasks: impl FnOnce() -> Result<Vec<String>, String>,
                 confirm: impl FnOnce(&[String]) -> bool,
                 committed: impl FnOnce(),
+                _progress: impl FnMut(String),
             ) -> Result<Option<ExitGuard>, String> {
                 assert!(confirm(&tasks()?));
                 committed();
@@ -1932,6 +1966,27 @@ mod tests {
     }
 
     #[test]
+    fn cancel_before_presentation_suppresses_a_completed_recognition() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut service, _, _) = service_fixture(dir.path());
+        service.model = ModelState::Ready;
+        service.phase = ActivityPhase::Processing;
+        let previous = ResultWindowHandle::in_memory("旧结果", MONITOR).unwrap();
+        let old = previous.as_weak().upgrade().unwrap();
+        service.result = Some(previous);
+        service.hide_old();
+        service.cancel_recognition();
+        assert!(!service.handle_ocr_finished_with(
+            Ok(Some("迟到的新结果".into())),
+            MONITOR,
+            |_, _| panic!("已接受取消，不得展示新结果"),
+        ));
+        assert!(old.window().is_visible());
+        assert_eq!(old.get_ocr_text().as_str(), "旧结果");
+        Ok(())
+    }
+
+    #[test]
     fn result_preserves_layout_and_monitor_but_shutdown_suppresses_presentation(
     ) -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2041,7 +2096,7 @@ mod tests {
         service.copy_jobs.insert(first_generation);
         let autostart = Ok(AutostartValue::Absent);
         for request in [
-            json!({"command":"save-settings","hotkey":"Ctrl+Shift+F9","autostart":true}),
+            json!({"command":"save-settings","hotkey":"Ctrl+Shift+F9"}),
             json!({"command":"save-copy-settings","copy_hotkey":"Ctrl+Shift+F9","max_image_bytes":900}),
         ] {
             let json = service.pipe_with_autostart(&request, Some(&autostart));
@@ -2178,7 +2233,11 @@ mod tests {
         ))));
         let state = service.pipe_with_autostart(&json!({"command":"get-state"}), autostart);
         assert_eq!(state["model"], "uninitialized");
-        assert_eq!(state["error"], "尚未安装模型");
+        assert_eq!(
+            state["error"],
+            format!("{}\n尚未安装模型", rejected["error"].as_str().unwrap())
+        );
+        assert_eq!(state["copy_settings_error"], rejected["error"]);
         let state = service.pipe_with_autostart(&json!({"command":"retry-load"}), autostart);
         assert_eq!(state["model"], "loading");
         assert!(matches!(work.try_recv(), Ok(Work::Load(_))));
@@ -2337,23 +2396,14 @@ mod tests {
     }
 
     #[test]
-    fn pending_shortcut_prevents_autostart_toggle_until_transaction_finishes() -> std::io::Result<()>
+    fn pending_shortcut_does_not_block_independent_autostart_toggle() -> std::io::Result<()>
     {
         let dir = tempfile::tempdir()?;
         let (mut service, _, _) = service_fixture(dir.path());
-        service.pending_copy_hotkey = Some(PendingCopyHotkey::Restoring {
-            new_hotkey: "Ctrl+Shift+F9".into(),
+        service.pending_copy_hotkey = Some(PendingCopyHotkey {
+            hotkey: "Ctrl+Shift+F9".into(),
+            max_image_bytes: 512,
         });
-        let (_, logs) = crate::service::record_test_logs(|| {
-            service.toggle_autostart_with(
-                || panic!("待确认期间不应读取自启"),
-                |_| panic!("待确认期间不能修改自启"),
-            );
-        });
-        assert!(logs
-            .iter()
-            .any(|log| log.get("result").is_some_and(|v| v == "settings_pending")));
-        service.handle(Command::CopyHotkeyReplaced(Ok(())));
         for (prior, next) in [
             (AutostartValue::Current, false),
             (AutostartValue::SystemDisabled, true),
@@ -2369,6 +2419,7 @@ mod tests {
                 );
             });
             assert_eq!(proposal, Some(next));
+            assert!(service.pending_copy_hotkey.is_some());
             assert!(logs
                 .iter()
                 .any(|log| log.get("result").is_some_and(|v| v == "updated")));

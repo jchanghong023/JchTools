@@ -41,7 +41,7 @@ fn choice_recompute_waits_for_current_batch_and_failure_blocks_old_plan() {
     dispatch(&pump, &ui, Event::PlanRecomputed("旧任务".into(), Ok(5)));
     assert_eq!(pump.state.borrow().plan_recompute_inflight, 1);
     dispatch(&pump, &ui, Event::PlanRecomputed(task.clone(), Ok(3)));
-    assert!(ui.get_status().contains("3 个依赖项失效"));
+    assert!(ui.get_status().contains("已更新受选择影响的 3 项"));
     assert_eq!(
         effects(&ui),
         [Effect::LoadPlan {
@@ -94,7 +94,7 @@ fn page_uses_requested_filter_cursor_and_honest_action_labels() {
         "完整原档".into(),
         Snapshot {
             size: 1,
-            modified_ns: 1,
+            modified_ns: Some(1),
             created_ns: None,
             identity: "保留文件".into(),
             links: 1,

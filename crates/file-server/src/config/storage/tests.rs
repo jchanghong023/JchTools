@@ -53,7 +53,11 @@ fn configurations_with_bad_schema_or_conflicting_routes_are_not_loaded() {
         (r#"{"version":2,"config":{"revision":1,"port":47863,"items":[]}}"#, "配置版本 2"),
     ] {
         fs::write(&path, document).unwrap();
-        assert!(load_at(root.path()).unwrap_err().contains(reason));
+        let error = load_at(root.path()).unwrap_err();
+        assert!(error.contains(reason));
+        assert!(error.contains(&*path.to_string_lossy()));
+        assert!(error.contains("托盘退出") && error.contains("改名备份"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), document);
     }
     let mut bad = Config { revision: 1, items: vec![item("/good"), item("/good/updated-at")], ..Config::default() };
     persist_at(root.path(), &bad).unwrap();
@@ -100,6 +104,20 @@ fn stage_ids_are_independent_one_time_state_directory_records() {
     assert!(staged_at(root.path(), &id1).unwrap_err().contains("无法读取暂存"));
     assert_eq!(load_at(root.path()).unwrap(), Config::default());
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn an_unsent_stage_can_be_discarded_without_affecting_other_records() {
+    let root = tempdir().unwrap();
+    let saved = Config { revision: 2, ..Config::default() };
+    persist_at(root.path(), &saved).unwrap();
+    let discarded = stage_at(root.path(), &saved).unwrap();
+    let other = stage_at(root.path(), &saved).unwrap();
+    assert!(discard_stage_at(root.path(), "../file-server.json").is_err());
+    discard_stage_at(root.path(), &discarded).unwrap();
+    assert!(staged_at(root.path(), &discarded).is_err());
+    assert_eq!(staged_at(root.path(), &other).unwrap(), saved);
+    assert_eq!(load_at(root.path()).unwrap(), saved);
 }
 
 #[test]

@@ -20,6 +20,7 @@ pub(super) enum Tick {
 pub(super) struct Desktop {
     pub window_ok: bool,
     pub listen_ok: bool,
+    pub copy_on_subscribe: Option<u32>,
     pub remove_ok: bool,
     pub destroy_ok: bool,
     pub ticks: VecDeque<Tick>,
@@ -48,6 +49,7 @@ impl Default for Desktop {
         Self {
             window_ok: true,
             listen_ok: true,
+            copy_on_subscribe: None,
             remove_ok: true,
             destroy_ok: true,
             ticks: Default::default(),
@@ -87,6 +89,10 @@ pub(super) fn using<T>(desktop: Desktop, work: impl FnOnce() -> T) -> (T, Deskto
     )
 }
 
+pub(super) fn clipboard_is_open() -> bool {
+    access(|desktop| desktop.format_is_open)
+}
+
 fn access<T>(f: impl FnOnce(&mut Desktop) -> T) -> T {
     DESKTOP.with_borrow_mut(|slot| f(slot.as_mut().expect("install a clipboard fixture")))
 }
@@ -115,7 +121,13 @@ pub(in crate::source) unsafe fn CreateWindowExW(
 }
 
 pub(in crate::source) unsafe fn AddClipboardFormatListener(_: HWND) -> i32 {
-    access(|desktop| i32::from(desktop.listen_ok))
+    access(|desktop| {
+        if let Some(current) = desktop.copy_on_subscribe {
+            desktop.last_sequence = current;
+            desktop.ticks.push_front(Tick::Update(current));
+        }
+        i32::from(desktop.listen_ok)
+    })
 }
 
 pub(in crate::source) unsafe fn RemoveClipboardFormatListener(_: HWND) -> i32 {

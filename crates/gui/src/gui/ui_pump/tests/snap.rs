@@ -1,4 +1,7 @@
-use super::super::super::{Control, SnapMessage};
+use super::super::super::{
+    Control, SnapMessage,
+    SnapRequestKind::{Background, CopySave, Requested},
+};
 use super::*;
 use serde_json::json;
 use std::sync::{
@@ -78,9 +81,11 @@ fn snap_copy_saving_ignores_old_poll_then_reconciles_successful_reply() {
         &ui,
         SnapMessage::Service(
             Ok(json!({"ok":true,"copy_hotkey":"轮询旧热键","max_image_bytes":1024000})),
-            false,
+            Background,
         ),
     );
+    message(&pump, &ui, SnapMessage::Service(Err("旧轮询失联".into()), Background));
+    assert!(ui.snap_copy_settings_error.borrow().is_empty());
     assert!(ui.get_snap_copy_saving() && *ui.snap_request_pending.borrow());
     assert_eq!(ui.get_snap_copy_hotkey(), "轮询旧热键");
     assert_eq!(ui.get_snap_copy_hotkey_draft(), "待保存热键");
@@ -88,7 +93,7 @@ fn snap_copy_saving_ignores_old_poll_then_reconciles_successful_reply() {
     message(
         &pump,
         &ui,
-        SnapMessage::Service(Ok(json!({"ok":true,"settings_pending":true})), true),
+        SnapMessage::Service(Ok(json!({"ok":true,"settings_pending":true})), CopySave),
     );
     assert!(ui.get_snap_copy_saving() && ui.get_snap_copy_confirming());
     message(
@@ -98,7 +103,7 @@ fn snap_copy_saving_ignores_old_poll_then_reconciles_successful_reply() {
             Ok(
                 json!({"ok":true,"copy_hotkey":"后台生效","max_image_bytes":2048000,"copy_available":true}),
             ),
-            false,
+            Background,
         ),
     );
     assert!(
@@ -122,7 +127,7 @@ fn settings_errors_preserve_drafts_and_only_connection_errors_disconnect() {
         &ui,
         SnapMessage::Service(
             Ok(json!({"ok":false,"copy_settings_error":"热键被占用","error":"请求拒绝"})),
-            true,
+            CopySave,
         ),
     );
     assert!(*ui.snap_connected.borrow());
@@ -137,7 +142,7 @@ fn settings_errors_preserve_drafts_and_only_connection_errors_disconnect() {
         &ui,
         SnapMessage::Service(
             Ok(json!({"ok":true,"copy_settings_error":"写入失败","copy_hotkey":"仍是旧热键"})),
-            true,
+            CopySave,
         ),
     );
     assert!(!ui.get_snap_copy_saving());
@@ -148,7 +153,7 @@ fn settings_errors_preserve_drafts_and_only_connection_errors_disconnect() {
         &ui,
         SnapMessage::Service(
             Ok(json!({"ok":true,"copy_settings_error":"轮询显示上次失败"})),
-            false,
+            Background,
         ),
     );
     assert_eq!(
@@ -160,19 +165,19 @@ fn settings_errors_preserve_drafts_and_only_connection_errors_disconnect() {
     message(
         &pump,
         &ui,
-        SnapMessage::Service(Err("连接中断".into()), true),
+        SnapMessage::Service(Err("连接中断".into()), CopySave),
     );
     assert!(!*ui.snap_connected.borrow() && !*ui.snap_copy_available.borrow());
     assert!(!ui.get_snap_copy_saving());
     assert!(ui
         .snap_copy_settings_error
         .borrow()
-        .contains("设置未保存：连接中断"));
+        .contains("结果未确认"));
     assert_eq!(ui.get_snap_error(), "连接中断");
     message(
         &pump,
         &ui,
-        SnapMessage::Service(Err("后台已从托盘退出；请重新启动".into()), false),
+        SnapMessage::Service(Err("后台已从托盘退出；请重新启动".into()), Background),
     );
     assert!(ui.get_snap_error().is_empty());
     assert!(ui.snap_service_status.borrow().contains("后台已从托盘退出"));
@@ -181,7 +186,7 @@ fn settings_errors_preserve_drafts_and_only_connection_errors_disconnect() {
 #[test]
 fn ocr_hotkey_label_requires_registration_confirmation_without_affecting_copy() {
     let (pump, ui) = fixture();
-    let status = |value| message(&pump, &ui, SnapMessage::Service(Ok(value), false));
+    let status = |value| message(&pump, &ui, SnapMessage::Service(Ok(value), Background));
     ui.set_snap_hotkey_draft("用户新草稿".into());
 
     status(json!({"ok":true,"hotkey":"Ctrl+Alt+O","hotkey_available":false,
@@ -208,7 +213,9 @@ fn ocr_hotkey_label_requires_registration_confirmation_without_affecting_copy() 
     assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "热键（后台退出中）");
     assert!(!*ui.snap_copy_available.borrow());
 
-    message(&pump, &ui, SnapMessage::Service(Err("连接中断".into()), false));
+    message(&pump, &ui, SnapMessage::Service(Err("连接中断".into()), Background));
+    assert_eq!(ui.snap_model.borrow().as_str(), "unknown");
+    assert_eq!(ui.snap_task.borrow().as_str(), "unknown");
     assert_eq!(ui.snap_hotkey_status.borrow().as_str(), "热键（待后台确认）");
     assert_eq!(ui.get_snap_hotkey(), "Ctrl+Alt+Q");
     assert_eq!(ui.get_snap_hotkey_draft(), "用户新草稿");
@@ -227,7 +234,7 @@ fn service_poll_tracks_effective_values_without_discarding_edits_and_exit_cancel
             Ok(
                 json!({"ok":true,"model":"ready","task":"watching","hotkey":"Ctrl+Q","autostart":false,"copy_hotkey":"Ctrl+C","max_image_bytes":1024000}),
             ),
-            false,
+            Background,
         ),
     );
     assert_eq!(ui.snap_model.borrow().as_str(), "ready");
@@ -249,7 +256,7 @@ fn service_poll_tracks_effective_values_without_discarding_edits_and_exit_cancel
             Ok(
                 json!({"ok":true,"hotkey":"Ctrl+W","autostart":true,"copy_hotkey":"Ctrl+Shift+C","max_image_bytes":0,"error":"正在识别"}),
             ),
-            false,
+            Background,
         ),
     );
     assert_eq!(ui.get_snap_hotkey_draft(), "Ctrl+W");
@@ -268,7 +275,7 @@ fn service_poll_tracks_effective_values_without_discarding_edits_and_exit_cancel
         &ui,
         SnapMessage::Service(
             Ok(json!({"ok":true,"exiting":true,"copy_available":true})),
-            true,
+            Requested,
         ),
     );
     assert!(control.is_cancelled() && cancellation.load(Acquire));
@@ -290,7 +297,7 @@ fn snap_save_rejection_without_diagnostic_preserves_last_good_effective_settings
         &ui,
         SnapMessage::Service(
             Ok(json!({"ok":false,"copy_settings_error":"","copy_hotkey":"无效响应中的值"})),
-            true,
+            CopySave,
         ),
     );
 

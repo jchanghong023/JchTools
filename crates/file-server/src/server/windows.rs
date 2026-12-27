@@ -9,9 +9,10 @@ use windows_sys::Win32::Networking::WinSock::{
     WSAEventSelect, WSAGetLastError, WSAResetEvent, WSASetEvent, WSASocketW, WSAStartup,
     WSAWaitForMultipleEvents, AF_INET, AF_INET6, FD_ACCEPT, INVALID_SOCKET, IPPROTO_IPV6,
     IPPROTO_TCP, IPV6_V6ONLY, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR, SOCK_STREAM,
-    SOL_SOCKET, SO_EXCLUSIVEADDRUSE, WSADATA, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEINVAL,
+    POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, WSADATA,
+    WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEINVAL,
     WSAENOPROTOOPT, WSAEOPNOTSUPP, WSAEPROTONOSUPPORT, WSAEVENT, WSANETWORKEVENTS,
-    WSA_FLAG_NO_HANDLE_INHERIT, WSA_INFINITE, WSA_INVALID_EVENT,
+    WSAPOLLFD, WSAPoll, WSA_FLAG_NO_HANDLE_INHERIT, WSA_INFINITE, WSA_INVALID_EVENT,
 };
 
 // Match the process-wide lifetime of std's own Winsock initialization: an accepted socket may
@@ -139,6 +140,18 @@ pub(super) fn detach(socket: SOCKET) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+pub(super) fn peer_readable(fd: SOCKET) -> io::Result<bool> {
+    let mut socket = WSAPOLLFD { fd, events: POLLRDNORM, revents: 0 };
+    // SAFETY: 调用方在同步轮询期间持有连接，描述符数组只有一个元素。
+    if unsafe { WSAPoll(&raw mut socket, 1, 0) } == SOCKET_ERROR {
+        return Err(last_error());
+    }
+    if socket.revents & POLLNVAL != 0 {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    Ok(socket.revents & (POLLRDNORM | POLLHUP | POLLERR) != 0)
 }
 
 #[allow(clippy::cast_possible_truncation)] // RawSocket and SOCKET use the native Winsock handle width.

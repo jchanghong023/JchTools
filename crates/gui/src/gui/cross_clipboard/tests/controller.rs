@@ -1,15 +1,15 @@
 use super::*;
 use slint::Model;
 
+#[cfg(windows)]
 #[test]
 fn unavailable_tray_leaves_draft_recoverable_and_exit_cancels_deferred_drop() {
-    let ui = crate::gui::model_fixture::model();
+    let (ui, controller) = controller(Err("配置目录不可用".into()));
     ui.set_active_page(PageKey::CrossClipboard);
-    let controller =
-        ClipboardController::new(&ui, Err("配置目录不可用".into()), SlintRuntime::new(&ui));
     let clip = ui.clip();
     controller.replace_selection(&ui, "尚未发送", 0, 0);
-    controller.to_tray(&ui);
+    controller.to_tray();
+    assert!(controller.runtime.run());
     assert!(clip.get_error().contains("请使用普通最小化"));
     assert_eq!(clip.get_draft(), "尚未发送");
     controller.drop_file(Path::new("未开始处理的附件.txt"));
@@ -29,6 +29,8 @@ struct Transport {
     copied: Vec<String>,
     #[cfg(windows)]
     attach: VecDeque<Result<String, String>>,
+    #[cfg(windows)]
+    tray_ready: bool,
     #[cfg(windows)]
     endpoint: VecDeque<(&'static str, Result<String, String>)>,
 }
@@ -82,6 +84,10 @@ impl Backend for Arc<Mutex<Transport>> {
             .expect("测试必须为接收器装配提供响应")
     }
     #[cfg(windows)]
+    fn tray_ready(&self) -> Result<bool, String> {
+        Ok(self.lock().unwrap().tray_ready)
+    }
+    #[cfg(windows)]
     fn request_receiver(&self, command: &str) -> Result<String, String> {
         let (expected, result) = self
             .lock()
@@ -106,6 +112,8 @@ struct MemoryRuntime {
     paused: Cell<bool>,
     #[cfg(windows)]
     hidden: Cell<bool>,
+    #[cfg(windows)]
+    visible: Cell<bool>,
     clock: Cell<i64>,
 }
 
@@ -120,6 +128,8 @@ impl MemoryRuntime {
             paused: Cell::default(),
             #[cfg(windows)]
             hidden: Cell::default(),
+            #[cfg(windows)]
+            visible: Cell::default(),
             clock: Cell::default(),
         }
     }
@@ -164,7 +174,13 @@ impl Runtime for MemoryRuntime {
     }
     #[cfg(windows)]
     fn hide(&self, _: &AppWindow) -> bool {
-        self.hidden.get()
+        self.hidden.set(true);
+        self.visible.set(false);
+        true
+    }
+    #[cfg(windows)]
+    fn visible(&self, _: &AppWindow) -> bool {
+        self.visible.get()
     }
     fn receipt_time(&self, _: Instant) -> (chrono::DateTime<chrono::FixedOffset>, Duration) {
         let at = self.clock.get() + 1;
@@ -197,16 +213,8 @@ fn controller(
 ) -> (AppWindow, Rc<ClipboardController<MemoryRuntime>>) {
     let ui = crate::gui::model_fixture::model();
     let runtime = MemoryRuntime::new(&ui);
-    #[cfg(windows)]
-    {
-        let mut io = runtime.io.lock().unwrap();
-        io.endpoint.push_back((
-            "clipboard:status",
-            Ok(serde_json::to_string(&ReceiveStatus::default()).unwrap()),
-        ));
-    }
     let controller = wire_with_runtime(&ui, root, runtime);
-    #[cfg(windows)]
+    assert!(controller.path.get().is_none());
     assert!(controller.runtime.run());
     (ui, controller)
 }
@@ -218,7 +226,7 @@ fn receiver(c: &ClipboardController<MemoryRuntime>, status: &str, error: &str, e
         Ok(serde_json::to_string(&ReceiveStatus {
             status: status.into(),
             error: error.into(),
-            entries,
+            entries: entries.into_iter().map(|id| id.to_string()).collect(),
         })
         .unwrap()),
     ));
@@ -233,11 +241,13 @@ fn configure(c: &Rc<ClipboardController<MemoryRuntime>>, ui: &AppWindow, repo: &
             .unwrap()
             .attach
             .push_back(Ok("已装配".into()));
-        receiver(c, "", "", Vec::new());
     }
     ui.clip().invoke_save_repository(repo.into());
     #[cfg(windows)]
-    assert!(c.runtime.run());
+    {
+        let apply = c.runtime.jobs.borrow_mut().pop_back().unwrap();
+        apply();
+    }
 }
 
 #[test]
@@ -318,6 +328,7 @@ fn paste_serializes_preparation_and_clear_drops_late_results() {
     let text = "长".repeat(EDIT_LIMIT);
     c.runtime.io.lock().unwrap().paste.extend([
         Ok(Input::Text("过期".into())),
+        Ok(Input::Text("清空前已排队".into())),
         Err("暂不可读".into()),
         Ok(Input::Text("短".into())),
         Ok(Input::Text(text.clone())),
@@ -369,21 +380,31 @@ fn drop_groups_real_file_snapshots_and_does_not_consume_another_pages_drop() {
     c.runtime.fire(Slot::Drop);
     assert!(!c.runtime.run());
     ui.set_confirm_kind(0);
+    c.replace_selection(&ui, "旧", 0, 0);
     c.drop_file(&first);
     c.drop_file(&second);
-    assert!(!ui.clip().get_preparing());
+    assert!(ui.clip().get_preparing());
+    assert!(!ui.clip().get_can_send());
+    ui.clip().invoke_send();
+    assert!(c.runtime.io.lock().unwrap().sent.is_empty());
+    c.runtime.io.lock().unwrap().paste.push_back(Ok(Input::Text("先复制".into())));
+    ui.clip().invoke_paste();
+    c.runtime.io.lock().unwrap().paste.push_back(Ok(Input::Text("后来复制".into())));
+    assert!(!c.runtime.run());
     c.runtime.fire(Slot::Drop);
     assert!(ui.clip().get_preparing());
-    c.runtime.run();
+    assert!(c.runtime.run());
+    assert!(c.runtime.run());
     assert!(!ui.clip().get_preparing());
-    assert_eq!(ui.clip().get_byte_count(), 3);
+    assert_eq!(ui.clip().get_draft().as_str(), "先复制");
+    assert_eq!(ui.clip().get_byte_count(), 15);
     assert_eq!(
         ui.clip()
             .get_parts()
             .iter()
             .map(|row| row.preview.to_string())
             .collect::<Vec<_>>(),
-        ["首个.txt", "第二个.txt"]
+        ["旧", "首个.txt", "第二个.txt"]
     );
     c.drop_file(&first);
     ui.clip().invoke_clear();
@@ -418,12 +439,16 @@ fn changing_configuration_cancels_old_connection_probe_and_pause_is_persisted() 
         .extend([Err("拒绝访问".into()), Ok(())]);
     ui.clip().invoke_test_connection("git@host:new".into());
     c.runtime.run();
-    assert_eq!(ui.clip().get_status().as_str(), "连接失败");
-    assert_eq!(ui.clip().get_error().as_str(), "拒绝访问");
+    assert_eq!(ui.clip().get_test_feedback().as_str(), "git@host:new：连接失败：拒绝访问");
+    ui.clip().set_address("git@host:new".into());
     ui.clip().invoke_test_connection("git@host:new".into());
+    ui.set_active_page(PageKey::CrossClipboard);
+    ui.clip().set_address("git@host:draft".into());
+    ui.set_active_page(PageKey::Organizer);
     c.runtime.run();
-    assert_eq!(ui.clip().get_status().as_str(), "连接成功");
-    assert!(ui.clip().get_error().is_empty());
+    ui.set_active_page(PageKey::CrossClipboard);
+    assert_eq!(ui.clip().get_address().as_str(), "git@host:draft");
+    assert_eq!(ui.clip().get_test_feedback().as_str(), "git@host:new：连接成功");
 
     #[cfg(windows)]
     {
@@ -433,7 +458,6 @@ fn changing_configuration_cancels_old_connection_probe_and_pause_is_persisted() 
             .unwrap()
             .attach
             .push_back(Ok("已装配".into()));
-        receiver(&c, "", "", Vec::new());
     }
     ui.clip().invoke_pause_changed(true);
     #[cfg(windows)]
@@ -480,7 +504,7 @@ fn unavailable_configuration_does_not_publish_unsaved_repository() {
 
 #[cfg(windows)]
 #[test]
-fn receiver_retries_restarts_and_never_applies_an_old_generation() {
+fn receiver_does_not_observe_hidden_pages_and_never_applies_an_old_generation() {
     let dir = tempfile::tempdir().unwrap();
     let (ui, c) = controller(Ok(dir.path().to_path_buf()));
     c.runtime
@@ -491,27 +515,28 @@ fn receiver_retries_restarts_and_never_applies_an_old_generation() {
         .push_back(Err("后台启动失败".into()));
     ui.clip().invoke_save_repository("git@host:repo".into());
     c.runtime.run();
-    assert_eq!(ui.clip().get_error().as_str(), "后台启动失败");
-    c.runtime
-        .io
-        .lock()
-        .unwrap()
-        .attach
-        .extend([Ok("旧".into()), Ok("新".into())]);
+    assert!(ui.clip().get_error().contains("后台启动失败"));
+    c.runtime.fire(Slot::Receive);
+    assert!(!c.runtime.run());
+    ui.set_active_page(PageKey::CrossClipboard);
+    c.runtime.visible.set(true);
     receiver(&c, "旧接收状态", "旧接收错误", Vec::new());
-    c.runtime.fire(Slot::Receive);
-    c.runtime.fire(Slot::Receive);
-    ui.clip().invoke_save_repository("git@host:new".into());
-    c.runtime.run();
+    c.observation_changed();
+    c.runtime.visible.set(false);
+    c.observation_changed();
+    assert!(c.runtime.receive_tick.borrow().is_none());
+    configure(&c, &ui, "git@host:new");
+    assert!(c.runtime.run());
     assert_eq!(ui.clip().get_status().as_str(), "等待新内容");
     assert!(ui.clip().get_error().is_empty());
     receiver(&c, "已收到", "远端警告", vec![9]);
     let row = ReceiveLog {
-        id: 9,
+        id: "9".into(),
         at: 99,
         time: "00:11:22".into(),
         result: "接收成功".into(),
         summary: "远端日志".into(),
+        details: Vec::new(),
         size: "7 B".into(),
         elapsed: "1 ms".into(),
         can_copy: true,
@@ -522,16 +547,15 @@ fn receiver_retries_restarts_and_never_applies_an_old_generation() {
         .unwrap()
         .endpoint
         .push_back(("clipboard:log:9", Ok(serde_json::to_string(&row).unwrap())));
-    c.runtime.run();
+    c.runtime.visible.set(true);
+    c.observation_changed();
+    assert!(c.runtime.run());
     assert_eq!(ui.clip().get_status().as_str(), "已收到");
     assert_eq!(ui.clip().get_error().as_str(), "远端警告");
     assert_eq!(
         ui.clip().get_logs().row_data(0).unwrap().summary.as_str(),
         "远端日志"
     );
-    c.runtime.fire(Slot::Receive);
-    assert!(!c.runtime.run());
-    ui.set_active_page(PageKey::CrossClipboard);
     let history = ui.clip().get_logs();
     receiver(&c, "当前没有新内容", "", vec![9]);
     c.runtime.paused.set(true);
@@ -559,6 +583,8 @@ fn receiver_retries_restarts_and_never_applies_an_old_generation() {
 
     ui.clip().invoke_copy_log(0);
     let delayed = c.runtime.jobs.borrow_mut().pop_front().unwrap();
+    c.runtime.visible.set(false);
+    c.observation_changed();
     configure(&c, &ui, "git@host:after-copy");
     c.runtime
         .io
@@ -567,7 +593,7 @@ fn receiver_retries_restarts_and_never_applies_an_old_generation() {
         .endpoint
         .push_back(("clipboard:copy:9", Ok("不能执行".into())));
     delayed();
-    assert!(ui.clip().get_logs().row_count() == 0);
+    assert_eq!(ui.clip().get_logs().row_count(), 1);
     assert_eq!(ui.clip().get_status().as_str(), "等待新内容");
     assert_eq!(
         c.runtime.io.lock().unwrap().endpoint.front().unwrap().0,
@@ -588,11 +614,12 @@ fn exiting_with_queued_remote_log_copy_does_not_touch_the_clipboard() {
         .push_back(Ok("已装配".into()));
     receiver(&c, "收到远端日志", "", vec![5]);
     let row = ReceiveLog {
-        id: 5,
+        id: "5".into(),
         at: 10,
         time: "00:00:10".into(),
         result: "接收成功".into(),
         summary: "远端日志".into(),
+        details: Vec::new(),
         size: "20 B".into(),
         elapsed: "1 ms".into(),
         can_copy: true,
@@ -604,7 +631,11 @@ fn exiting_with_queued_remote_log_copy_does_not_touch_the_clipboard() {
         .endpoint
         .push_back(("clipboard:log:5", Ok(serde_json::to_string(&row).unwrap())));
     ui.clip().invoke_save_repository("git@host:repo".into());
-    c.runtime.run();
+    assert!(c.runtime.run());
+    c.runtime.visible.set(true);
+    ui.set_active_page(PageKey::CrossClipboard);
+    c.observation_changed();
+    assert!(c.runtime.run());
     assert!(ui.clip().get_logs().row_data(0).unwrap().can_copy);
 
     c.runtime
@@ -653,11 +684,15 @@ fn exiting_discards_drop_batches_cancels_transport_and_preserves_tray_feedback()
     let dir = tempfile::tempdir().unwrap();
     let (ui, c) = controller(Ok(dir.path().to_path_buf()));
     configure(&c, &ui, "git@host:repo");
-    ui.clip().invoke_to_tray();
-    assert!(ui.clip().get_error().contains("普通最小化"));
-    c.runtime.hidden.set(true);
-    ui.clip().invoke_to_tray();
     ui.set_active_page(PageKey::CrossClipboard);
+    ui.clip().invoke_to_tray();
+    assert!(c.runtime.run());
+    assert!(ui.clip().get_error().contains("普通最小化"));
+    assert!(!c.runtime.hidden.get());
+    c.runtime.io.lock().unwrap().tray_ready = true;
+    ui.clip().invoke_to_tray();
+    assert!(c.runtime.run());
+    assert!(c.runtime.hidden.get());
     c.replace_selection(&ui, "尚未发送", 0, 0);
     ui.clip().invoke_send();
     c.drop_file(&dir.path().join("不存在.txt"));

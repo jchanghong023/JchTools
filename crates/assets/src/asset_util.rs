@@ -20,14 +20,14 @@ mod verify;
 mod zip_extract;
 
 pub use atomic::atomic_replace_dir;
-pub(crate) use atomic::atomic_replace_file;
+pub(crate) use atomic::{atomic_replace_file, publish_new_file};
 #[cfg(test)]
 pub(crate) use atomic::restore_backup;
 #[cfg(test)]
 pub use inference::{inference_ready, install_inference_pack, resolve_component_with_tag};
 
 pub use inference::{AssetDownloader, InferenceManifest, InferenceMember};
-pub(crate) use verify::verify_file;
+pub(crate) use verify::{verify_file, verify_file_inner, VerificationError};
 pub use verify::{sha256_file_inner, verify_file_with_cancel};
 pub use zip_extract::extract_zip_safely;
 
@@ -180,14 +180,44 @@ pub fn finalize_staging(
     result
 }
 
+/// 各安装副本共用同一状态目录。整个清理与落位事务持有该目录的进程间锁。
+pub(crate) fn take_initialization_lease(root: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("initialization.lock"))
+        .map_err(|error| format!("打开共享资产初始化锁失败：{error}"))?;
+    if jchtools_file_core::fsutil::is_link(
+        &file.metadata().map_err(|error| format!("检查共享资产初始化锁失败：{error}"))?,
+    ) {
+        return Err("共享资产初始化锁路径不安全".into());
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err("共享资产初始化尚未空闲".into()),
+        Err(fs::TryLockError::Error(error)) => Err(format!("获取共享资产初始化锁失败：{error}")),
+    }
+}
+
 /// 兜底清理资产根下历史残留的 `.staging-*` 目录（B-2），单项失败跳过继续；
 /// 各模块特有的残留（旧选择临时文件、expected-tag 标记）由调用方在本函数
 /// 之后自行清扫。
 ///
-/// 并发前提：主程序单实例，各功能的初始化由 gui.rs 对应守卫串行（单初始化
-/// 线程），入口处发现的 `.staging-*` 必为历史残留，不存在在途 staging 被误删
-/// 的并发窗口。`.staging-*` 前缀的非目录条目不是本流程产物（staging 恒为
-/// 目录），按设计跳过；资产根不存在（首次运行）时无需清理。
+/// 调用方必须从扫描至初始化结束持有资产根的进程间初始化锁。
+/// `.staging-*` 前缀的非目录条目不是本流程产物，按设计跳过。
 pub fn cleanup_stale_staging_dirs(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -222,6 +252,22 @@ mod tests {
     use super::{atomic_replace_dir, atomic_replace_file, restore_backup, verify_file_with_cancel};
     use std::fs;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn audio_publication_does_not_replace_an_existing_name() {
+        let root = tempfile::tempdir().unwrap();
+        let prepared = root.path().join("prepared");
+        let target = root.path().join("target");
+        fs::write(&prepared, b"verified").unwrap();
+        fs::write(&target, b"concurrent writer").unwrap();
+        assert!(super::publish_new_file(&prepared, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"concurrent writer");
+        assert_eq!(fs::read(&prepared).unwrap(), b"verified");
+
+        fs::remove_file(&target).unwrap();
+        super::publish_new_file(&prepared, &target).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"verified");
+    }
 
     #[test]
     fn restore_backup_reports_failure_and_preserves_backup() {

@@ -9,7 +9,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 publish = false
-description = "视觉文件传输的 VFT1 编解码、重组与校验保存"
+description = "视觉文件传输的编解码、重组与校验保存"
 
 [dependencies]
 sha2 = { workspace = true }

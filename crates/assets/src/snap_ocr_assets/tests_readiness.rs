@@ -452,6 +452,13 @@ fn bundled_worker_discovery_rejects_directory_instead_of_binary() {
     fs::remove_dir(&candidate).expect("替换为普通文件");
     fs::write(&candidate, b"worker bytes").expect("预置随包文件");
     assert_eq!(resolve().expect("接受已校验文件"), candidate);
+    let cancelled = super::readiness::worker_install_path_with_cancel(
+        &worker,
+        || Ok(root.path().to_path_buf()),
+        Some(&std::sync::atomic::AtomicBool::new(true)),
+    )
+    .expect_err("取消后不得将健康文件报告为已验证");
+    assert!(cancelled.contains("用户已取消"), "{cancelled}");
 }
 
 #[test]

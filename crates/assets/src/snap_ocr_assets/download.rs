@@ -6,7 +6,7 @@ use jchtools_foundation::{
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 use ureq::{http::Response, typestate::WithoutBody, Body, RequestBuilder};
 
@@ -68,7 +68,67 @@ pub fn download_asset(
         progress,
         jchtools_foundation::system_proxy::read,
         &mut send_http,
+        RequestPolicy::default(),
     )
+}
+
+pub(crate) fn download_github_release_asset(
+    url: &str,
+    destination: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &Arc<AtomicBool>,
+    progress: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    download_asset_scoped(
+        url,
+        destination,
+        expected_size,
+        expected_sha256,
+        cancel,
+        progress,
+        jchtools_foundation::system_proxy::read,
+        &mut send_http,
+        RequestPolicy::github_release(Some(Arc::clone(cancel))),
+    )
+}
+
+#[derive(Default)]
+pub(super) struct RequestPolicy {
+    pinned_github_release: bool,
+    fallback_used: bool,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl RequestPolicy {
+    pub(super) fn github_release(cancel: Option<Arc<AtomicBool>>) -> Self {
+        Self { pinned_github_release: true, cancel, fallback_used: false }
+    }
+
+    fn allows_redirect(&self, original: &str, target: &url::Url) -> bool {
+        !self.pinned_github_release
+            || target.as_str() == original
+            || (target.scheme() == "https" && target.port().is_none()
+                && target.host_str() == Some("release-assets.githubusercontent.com")
+                && target.path().starts_with("/github-production-release-asset/"))
+    }
+
+    fn fallback_once(&mut self, request: &mut Download<'_>) -> bool {
+        if self.fallback_used || !request.fallback_once() {
+            return false;
+        }
+        self.fallback_used = true;
+        true
+    }
+
+    fn new_request<'a>(&self, url: &'a str, proxy: &SystemProxy) -> Download<'a> {
+        let request = Download::new(url, proxy);
+        if let Some(cancel) = &self.cancel {
+            request.with_cancel_flag(Arc::clone(cancel))
+        } else {
+            request
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -81,6 +141,7 @@ pub(super) fn download_asset_scoped(
     progress: &mut dyn FnMut(String),
     read_proxy: impl Fn() -> SystemProxy,
     send: &mut RequestSender<'_>,
+    mut policy: RequestPolicy,
 ) -> Result<(), String> {
     let span = jchtools_foundation::logging::operation_span("snap_ocr_assets", "download_asset");
     let _entered = span.enter();
@@ -101,7 +162,7 @@ pub(super) fn download_asset_scoped(
         cleanup_download_partial(&partial, "prepare_partial");
         stage = "download_verify_install";
         let mut fetch = |partial: &Path, progress: &mut dyn FnMut(String)| {
-            // 按每个实际目标重新匹配代理例外，每跳只允许一次直连回退。
+            // 按实际目标重新匹配例外，直连回退额度贯穿本次操作。
             let proxy = read_proxy();
             download_attempt_scoped(
                 url,
@@ -111,6 +172,7 @@ pub(super) fn download_asset_scoped(
                 progress,
                 &proxy,
                 send,
+                &mut policy,
             )
         };
         download_with_policy(
@@ -347,9 +409,10 @@ pub(super) fn is_read_timeout(error: &std::io::Error) -> bool {
     })
 }
 
-/// 单次下载尝试：逐跳重新选择系统代理；仅代理传输失败时对当前目标直连重试一次。
+/// 单次下载尝试：逐跳重新选择系统代理；整项操作只允许一次代理失败后回退。
 /// 重定向上限与既有 ureq 2.12.1 `.redirects(3)` 口径一致（最多跟随两跳）；
 /// ureq 3 侧以 `max_redirects(0)` 关闭自动跟随，由本函数逐跳手工处理。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn download_attempt_scoped(
     url: &str,
     partial: &Path,
@@ -358,10 +421,11 @@ pub(super) fn download_attempt_scoped(
     progress: &mut dyn FnMut(String),
     proxy: &SystemProxy,
     send: &mut RequestSender<'_>,
+    policy: &mut RequestPolicy,
 ) -> Result<(), (String, Retry)> {
     let mut current_url = url.to_string();
     let mut redirects_followed = 0_u32;
-    let mut request = Download::new(&current_url, proxy);
+    let mut request = policy.new_request(&current_url, proxy);
     let mut proxy_failure = None;
     // ureq 3 的响应体超时是总预算（见 download_body_budget），同一尝试的
     // 代理跳与直连回退跳共用同一预算。
@@ -391,7 +455,7 @@ pub(super) fn download_attempt_scoped(
         }
         let response = match download_request(&request, recv_body, &request_id, send) {
             Ok(response) => response,
-            Err((proxy_message, Retry::Direct)) if request.fallback_once() => {
+            Err((proxy_message, Retry::Direct)) if policy.fallback_once(&mut request) => {
                 tracing::warn!(
                     event = "asset_direct_fallback_retrying",
                     stage = "request",
@@ -402,6 +466,9 @@ pub(super) fn download_attempt_scoped(
                 progress("系统代理连接失败，自动回退直连重试".to_string());
                 proxy_failure = Some(proxy_message);
                 continue;
+            }
+            Err((reason, Retry::Direct)) if request.endpoint().is_some() => {
+                return Err((format!("系统代理连接失败，已使用本次直连回退：{reason}"), Retry::Stop));
             }
             Err((reason, Retry::Stop)) => {
                 let (message, _) = download_attempt_error(&current_url, &mut proxy_failure, reason);
@@ -431,13 +498,13 @@ pub(super) fn download_attempt_scoped(
             retry_direct,
             hop_started,
             &mut proxy_failure,
-            |_| true,
+            |target| policy.allows_redirect(url, target),
         )?;
         if let Some(next_url) = next_url {
             drop(response);
             current_url = next_url.to_string();
             redirects_followed += 1;
-            request = Download::new(&current_url, proxy);
+            request = policy.new_request(&current_url, proxy);
             proxy_failure = None;
             continue;
         }
@@ -467,7 +534,7 @@ pub(super) fn download_attempt_scoped(
                 }
                 return Ok(());
             }
-            Err((proxy_message, true)) if request.fallback_once() => {
+            Err((proxy_message, true)) if policy.fallback_once(&mut request) => {
                 tracing::warn!(
                     event = "asset_direct_fallback_retrying",
                     stage = "body_read",
@@ -626,7 +693,7 @@ pub(super) fn proxy_direct_failure(
     );
     (
         format!("系统代理与直连均失败——系统代理：{proxy_message}；直连：{direct_message}"),
-        Retry::NextAttempt,
+        Retry::Stop,
     )
 }
 
@@ -789,11 +856,8 @@ pub(super) fn download_request(
         );
         return Ok(response);
     }
-    // 其余状态（4xx/5xx）对齐 ureq 2 的 Error::Status 行为：记录失败并转为错误，
-    // 调用方无需重复处理。P-09：HTTP 代理认证失败以状态码而非 CONNECT 传输错误
-    // 返回；只让实际经代理的 407 进入已有直连回退，普通直连的 407 与其他
-    // 4xx/5xx 一样不可重试（见 [`http_status_failure`]）。
-    let (message, retry) = http_status_failure(status, proxy.is_some())
+    // 只把未经过隧道的 HTTP 正向代理 407 归为代理失败；隧道响应属于目标站点。
+    let (message, retry) = http_status_failure(status, download.uses_http_forward_proxy())
         .expect("非 2xx/3xx 状态已在上方分流，此处必然是失败状态");
     let retryable = retry == Retry::Direct;
     tracing::error!(
@@ -823,14 +887,14 @@ pub(super) fn request_retry(error: &ureq::Error) -> Retry {
 }
 
 /// 响应状态的失败分类：2xx/3xx 由调用方继续处理（返回 `None`）；只有实际
-/// 经代理的 407 进入直连回退，其余 4xx/5xx 按普通尝试重试。
-pub(super) fn http_status_failure(status: u16, via_proxy: bool) -> Option<(String, Retry)> {
+/// 经 HTTP 正向代理的 407 进入直连回退，其余 4xx/5xx 按普通尝试重试。
+pub(super) fn http_status_failure(status: u16, via_http_forward_proxy: bool) -> Option<(String, Retry)> {
     if (200..300).contains(&status) || (300..400).contains(&status) {
         return None;
     }
     Some((
         format!("下载请求失败：http status: {status}"),
-        if via_proxy && status == 407 {
+        if via_http_forward_proxy && status == 407 {
             Retry::Direct
         } else {
             Retry::NextAttempt

@@ -34,7 +34,10 @@ pub fn duplicate_allowed(a: &FileRecord, b: &FileRecord, cfg: &Config) -> bool {
 pub fn compare(a: &FileRecord, b: &FileRecord, policy: KeepPolicy) -> Ordering {
     let primary = match policy {
         KeepPolicy::Newest => b.snapshot.modified_ns.cmp(&a.snapshot.modified_ns),
-        KeepPolicy::Oldest => a.snapshot.modified_ns.cmp(&b.snapshot.modified_ns),
+        KeepPolicy::Oldest => match (a.snapshot.modified_ns, b.snapshot.modified_ns) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        },
         // files.name 是序数比较键，不是原始名称；C-03 必须按原始
         // 相对路径末段的完整文件名决胜。
         KeepPolicy::ShortestName => a
@@ -72,10 +75,10 @@ pub fn compare(a: &FileRecord, b: &FileRecord, policy: KeepPolicy) -> Ordering {
 /// 条件：标识相同、两侧链接数 >= 2（两个目录项必然抬高链接数）、且标识未退化。
 /// Windows 的「卷:索引高:索引低」在部分文件系统上索引恒为 0，无法区分不同文件
 /// （与 C-13 的 hash_cache 同口径）；退化时不得据此跳过重复处理。
-/// Unix 的「设备:inode」两段结构本身就唯一标识文件，不套用该三段口径。
+/// Unix 使用有效的「设备:inode」两段结构。
 pub fn identity_proves_same_file(a: &FileRecord, b: &FileRecord) -> bool {
     a.snapshot.identity == b.snapshot.identity
         && a.snapshot.links >= 2
         && b.snapshot.links >= 2
-        && !(cfg!(windows) && crate::hash_cache::identity_is_degenerate(&a.snapshot.identity))
+        && !crate::hash_cache::identity_is_degenerate(&a.snapshot.identity)
 }

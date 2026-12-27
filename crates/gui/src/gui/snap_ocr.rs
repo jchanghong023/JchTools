@@ -567,11 +567,23 @@ fn snap_pipe_exchange_with<P: SnapPipe>(
     (result, connect_error_code)
 }
 
-/// 更新命令不得发给占用会话管道的另一份安装。退出等待持有同一个真实进程句柄。
 #[cfg(windows)]
-pub(super) fn snap_update_request(
+pub(super) fn snap_check_updates() -> Result<Option<String>, String> {
+    snap_update_exchange("check-updates")?
+        .map(|(_, response)| {
+            response["update_operation_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "后台已响应，但没有确认本次更新操作编号".to_string())
+        })
+        .transpose()
+}
+
+#[cfg(windows)]
+fn snap_update_exchange(
     command: &str,
-) -> Result<Option<std::os::windows::io::OwnedHandle>, String> {
+) -> Result<Option<(std::os::windows::io::OwnedHandle, serde_json::Value)>, String> {
     let pipe = snap_ocr_assets::pipe_name()?;
     snap_update_request_with(
         command,
@@ -645,7 +657,7 @@ fn snap_update_request_with<T>(
     exchange: impl FnOnce(&serde_json::Value, &mut dyn FnMut(u32) -> Result<(), String>) -> PipeResult,
     mut identify: impl FnMut(u32) -> Result<(T, std::path::PathBuf), String>,
     mut resolve_main_exe: impl FnMut() -> io::Result<std::path::PathBuf>,
-) -> Result<Option<T>, String> {
+) -> Result<Option<(T, serde_json::Value)>, String> {
     let mut peer = None;
     let mut other_install = false;
     let (result, connect_error) = exchange(
@@ -683,13 +695,13 @@ fn snap_update_response<T>(
     connect_error: Option<i32>,
     other_install: bool,
     peer: Option<T>,
-) -> Result<Option<T>, String> {
+) -> Result<Option<(T, serde_json::Value)>, String> {
     if connect_error == Some(2) || other_install {
         return Ok(None);
     }
     let response = result?;
     if response["ok"] == true {
-        Ok(peer)
+        Ok(peer.map(|peer| (peer, response)))
     } else {
         Err(response["error"]
             .as_str()
@@ -878,17 +890,14 @@ pub(super) fn format_copy_kb(bytes: usize) -> String {
 
 fn snap_settings_request(
     screen: PageKey,
-    hotkey: &str,
     hotkey_draft: &str,
-    autostart: bool,
     autostart_draft: bool,
 ) -> serde_json::Value {
-    // 两个页面分别编辑一个字段；另一个字段保留已生效的值。
-    serde_json::json!({
-        "command": "save-settings",
-        "hotkey": if screen == PageKey::Settings { hotkey } else { hotkey_draft },
-        "autostart": if screen == PageKey::SnapOcr { autostart } else { autostart_draft },
-    })
+    if screen == PageKey::Settings {
+        serde_json::json!({"command": "save-autostart", "autostart": autostart_draft})
+    } else {
+        serde_json::json!({"command": "save-settings", "hotkey": hotkey_draft})
+    }
 }
 
 fn snap_copy_settings_request(
@@ -926,11 +935,11 @@ fn cancel_snap_initialization(ui: Option<&AppWindow>, state: &RefCell<State>) {
 }
 
 fn snap_connect(ui: &AppWindow, migrating: bool) -> bool {
-    ui.set_snap_request_pending(true);
     if migrating {
-        ui.set_snap_service_status("等待运行目录迁移结束后连接截图服务…".into());
+        ui.set_snap_service_status("正在恢复运行目录，完成后可重试连接截图服务".into());
         false
     } else {
+        ui.set_snap_request_pending(true);
         ui.set_snap_service_status("正在连接截图服务…".into());
         true
     }
@@ -962,9 +971,7 @@ fn prepare_snap_settings(ui: &AppWindow) -> serde_json::Value {
     ui.set_snap_request_pending(true);
     snap_settings_request(
         ui.get_active_page(),
-        ui.get_snap_hotkey().as_str(),
         ui.get_snap_hotkey_draft().as_str(),
-        ui.get_snap_autostart(),
         ui.get_snap_autostart_draft(),
     )
 }
@@ -1074,7 +1081,7 @@ fn wire_snap_ocr_with(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{control, model_fixture::model, ui_pump::UiPump, EventSender};
+    use super::super::{control, model_fixture::model, ui_pump::UiPump, EventSender, SnapRequestKind};
     use super::*;
     use serde_json::{json, Value};
     use std::cell::Cell;
@@ -1136,10 +1143,10 @@ mod tests {
         assert!(prepare_snap_initialize(ui, &fixture.state).is_none());
 
         ui.invoke_snap_connect();
-        assert!(ui.get_snap_request_pending());
+        assert!(!ui.get_snap_request_pending());
         assert!(ui
             .get_snap_service_status()
-            .contains("等待运行目录迁移结束"));
+            .contains("完成后可重试"));
         assert!(fixture.requests.try_recv().is_err());
 
         fixture.state.borrow_mut().asset_checks = AssetChecks::default();
@@ -1149,7 +1156,7 @@ mod tests {
             fixture.requests.try_recv(),
             Ok(SnapCommand::Ensure)
         ));
-        fixture.apply(SnapMessage::Service(Err("后台连接失败".into()), true));
+        fixture.apply(SnapMessage::Service(Err("后台连接失败".into()), SnapRequestKind::Requested));
         assert!(!ui.get_snap_request_pending());
         assert!(!ui.get_snap_connected());
         assert_eq!(ui.get_snap_error(), "后台连接失败");
@@ -1306,7 +1313,7 @@ mod tests {
         assert!(ui.get_snap_copy_settings_error().is_empty());
         fixture.apply(SnapMessage::Service(
             Ok(json!({"ok": false, "copy_settings_error": "热键已被占用"})),
-            true,
+            SnapRequestKind::CopySave,
         ));
         assert!(!ui.get_snap_request_pending() && !ui.get_snap_copy_saving());
         assert_eq!(ui.get_snap_copy_settings_error(), "热键已被占用");
@@ -1328,11 +1335,11 @@ mod tests {
         ui.invoke_snap_save_settings();
         assert!(ui.get_snap_request_pending());
         assert_eq!(fixture.request(), json!({
-            "command": "save-settings", "hotkey": "Ctrl+C", "autostart": false,
+            "command": "save-settings", "hotkey": "Ctrl+C",
         }));
         fixture.apply(SnapMessage::Service(
             Ok(json!({"ok": false, "error": "热键已被占用"})),
-            true,
+            SnapRequestKind::Requested,
         ));
         assert!(!ui.get_snap_request_pending());
         assert_eq!(ui.get_snap_hotkey(), "Alt+C");
@@ -1341,7 +1348,7 @@ mod tests {
         ui.set_active_page(PageKey::Settings);
         ui.invoke_snap_save_settings();
         assert_eq!(fixture.request(), json!({
-            "command": "save-settings", "hotkey": "Alt+C", "autostart": true,
+            "command": "save-autostart", "autostart": true,
         }));
     }
 
@@ -1357,7 +1364,7 @@ mod tests {
 
         fixture.apply(SnapMessage::Service(
             Ok(json!({"ok": false, "error": "模型文件损坏"})),
-            true,
+            SnapRequestKind::Requested,
         ));
         assert!(!ui.get_snap_request_pending());
         assert!(ui.get_snap_connected());
@@ -1745,7 +1752,7 @@ mod tests {
             )
         };
 
-        let accepted: &[u8] = b"{\"ok\":true}\n";
+        let accepted: &[u8] = b"{\"ok\":true,\"update_operation_id\":\"update-1\"}\n";
         assert_eq!(send_update(false, None, accepted, Some(2)), Ok(None));
         assert_eq!(
             send_update(false, None, accepted, None),
@@ -1771,7 +1778,8 @@ mod tests {
             Err("正在截图".into())
         );
         assert!(opened.borrow().upgrade().is_none());
-        let peer = send_update(true, Some(&worker), accepted, None).unwrap().unwrap();
+        let (peer, response) = send_update(true, Some(&worker), accepted, None).unwrap().unwrap();
+        assert_eq!(response["update_operation_id"], "update-1");
         assert!(Rc::ptr_eq(&peer, &opened.borrow().upgrade().unwrap()));
         assert_eq!(*peer, 48);
         let request: serde_json::Value = serde_json::from_slice(&writes.borrow()).unwrap();
@@ -1931,7 +1939,7 @@ mod tests {
         );
         assert_eq!(
             snap_update_response(Ok(serde_json::json!({"ok": true})), None, false, Some(48)),
-            Ok(Some(48)),
+            Ok(Some((48, serde_json::json!({"ok": true})))),
         );
         assert_eq!(
             snap_update_response(

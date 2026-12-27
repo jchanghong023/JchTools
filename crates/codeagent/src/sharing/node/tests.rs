@@ -71,7 +71,7 @@ impl Services for Fake {
         Ok(lock(&self.token).clone())
     }
 
-    fn refresh(&self, _: &Intake, cancel: &dyn Fn() -> bool) -> bool {
+    fn refresh(&self, _: &Intake, _: Instant, cancel: &dyn Fn() -> bool) -> bool {
         (self.refresh)(cancel)
     }
 
@@ -537,6 +537,99 @@ fn cs14_business_denial_revokes_only_its_proof_before_completion() {
 }
 
 #[test]
+fn cs14_late_business_denial_does_not_cancel_new_directory_or_account_proof() {
+    for change_account in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(None);
+        let intake = Intake::default();
+        let node = Arc::new(Node::new(
+            Uuid::new_v4(),
+            Arc::new(Ledger::open(root.path()).unwrap()),
+            config.clone(),
+            intake,
+        ));
+        let fake = Fake::new();
+        let generation = Uuid::new_v4();
+        verify(&node, &config, &fake);
+        let original = node.report_with(generation, &fake).proofs[&config.model];
+        let (old_gateway, old_started, old_finish) = blocked_gateway(&fake, Some(Fault::Forbidden));
+        let mut checking = fake.clone();
+        let (started, entered) = mpsc::channel();
+        let (finish, release) = mpsc::channel();
+        let release = Mutex::new(release);
+        checking.probe = Arc::new(move |_, _, _, _| {
+            started.send(()).unwrap();
+            receive(&lock(&release));
+            Ok(())
+        });
+        thread::scope(|scope| {
+            let mut request = job(&config, TODAY, false);
+            request.proof = original;
+            let node_ref = &node;
+            let old = scope.spawn(move || {
+                run(node_ref, generation, &request, &old_gateway, &|| false)
+            });
+            receive(&old_started);
+            if change_account {
+                *lock(&fake.token) = "synthetic-next-account".into();
+            } else {
+                node.catalog(catalog(&["other"]));
+                node.catalog(catalog(&[&config.model]));
+            }
+            let new = scope.spawn(|| node.manual_with(&config.model, &checking));
+            receive(&entered);
+            old_finish.send(()).unwrap();
+            let old_result = old.join().unwrap();
+            finish.send(()).unwrap();
+            assert_eq!(old_result, Ok(Some(Fault::Forbidden)));
+            assert_eq!(new.join().unwrap(), Ok(()));
+        });
+        assert!(node.report_with(generation, &fake).proofs[&config.model] > original);
+        assert_eq!(
+            run(&node, generation, &job(&config, TODAY, false), &fake, &|| false),
+            Ok(None)
+        );
+    }
+}
+
+#[test]
+fn cs14_queued_auth_recheck_still_cools_down_after_refresh_window() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Arc::new(Node::new(
+        Uuid::new_v4(),
+        Arc::new(Ledger::open(root.path()).unwrap()),
+        config(None),
+        Intake::default(),
+    ));
+    node.catalog(catalog(&["A", "B"]));
+    let mut fake = Fake::new();
+    fake.probe = Arc::new(|model, _, _, _| {
+        if model == "A" { Ok(()) } else { Err(Fault::Auth) }
+    });
+    let counter = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&counter);
+    let credential = Arc::clone(&fake.token);
+    fake.refresh = Arc::new(move |_| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        *lock(&credential) = "renewed-once".into();
+        true
+    });
+    for _ in 0..3 {
+        let (task, token, today) = node.prepare_probe(Instant::now(), &fake).unwrap();
+        task.run(&token, today, &fake);
+    }
+    assert_eq!(node.report_with(Uuid::nil(), &fake).advert.models, ["A"]);
+    let (task, token, today) = node
+        .prepare_probe(Instant::now() + Duration::from_secs(61), &fake)
+        .unwrap();
+    task.run(&token, today, &fake);
+    drop(task);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    assert!(node.prepare_probe(Instant::now(), &fake).is_none());
+    assert!(node.prepare_probe(Instant::now() + Duration::from_secs(61), &fake).is_some());
+}
+
+#[test]
 fn automatic_auth_reloads_credentials_but_manual_auth_never_refreshes() {
     let root = tempfile::tempdir().unwrap();
     let node = Arc::new(Node::new(
@@ -951,8 +1044,8 @@ fn cs06_cancelled_waiter_does_not_abandon_another_waiters_refresh() {
         state.credential(&fake).unwrap();
         state.validation.identity
     };
-    let first = recovery.join(&node, 0, identity, &fake).unwrap();
-    let second = recovery.join(&node, 0, identity, &fake).unwrap();
+    let first = recovery.join(&node, 0, identity, Instant::now(), &fake).unwrap();
+    let second = recovery.join(&node, 0, identity, Instant::now(), &fake).unwrap();
     assert_eq!(
         first.wait(&|| true, Instant::now() + TEST_WAIT),
         Err(Fault::Cancelled)
@@ -985,10 +1078,10 @@ fn cs06_late_waiter_can_adopt_a_refresh_before_it_observes_cancellation() {
         state.credential(&fake).unwrap();
         state.validation.identity
     };
-    let first = recovery.join(&node, 0, identity, &fake).unwrap();
+    let first = recovery.join(&node, 0, identity, Instant::now(), &fake).unwrap();
     receive(&ready);
     drop(first);
-    let late = recovery.join(&node, 0, identity, &fake).unwrap();
+    let late = recovery.join(&node, 0, identity, Instant::now(), &fake).unwrap();
     resume.send(()).unwrap();
     assert!(late.wait(&|| false, Instant::now() + TEST_WAIT).is_ok());
 }
@@ -1357,7 +1450,7 @@ fn cs17_midnight_crossing_uses_the_same_attempt_day_for_quota_and_settlement() {
     ledger
         .local(
             Uuid::new_v4(),
-            TODAY,
+            TOMORROW,
             Some(Totals {
                 input: 6,
                 output: 4,
@@ -1375,7 +1468,8 @@ fn cs17_midnight_crossing_uses_the_same_attempt_day_for_quota_and_settlement() {
         ),
         Err(Fault::Limited)
     );
-    assert_eq!(ledger.today(TODAY).unwrap(), (10, false));
+    assert_eq!(ledger.today(TODAY).unwrap(), (0, false));
+    assert_eq!(ledger.today(TOMORROW).unwrap(), (10, false));
 
     node.update(Config {
         daily_limit: Some(30),
@@ -1403,8 +1497,8 @@ fn cs17_midnight_crossing_uses_the_same_attempt_day_for_quota_and_settlement() {
         ),
         Err(Fault::Offline)
     );
-    assert_eq!(ledger.today(TODAY).unwrap(), (20, false));
-    assert_eq!(ledger.today(TOMORROW).unwrap(), (0, false));
+    assert_eq!(ledger.today(TODAY).unwrap(), (0, false));
+    assert_eq!(ledger.today(TOMORROW).unwrap(), (20, false));
 }
 
 #[test]
@@ -1498,8 +1592,19 @@ fn cs17_inflight_usage_after_setting_limit_is_still_settled_on_attempt_day() {
         ),
         Ok(None)
     );
-    assert_eq!(ledger.today(TODAY).unwrap(), (10, false));
-    assert_eq!(ledger.today(TOMORROW).unwrap(), (0, false));
+    // 昨天分发、今天开始：设置限额时已在途的调用仍完整计入实际开始日。
+    assert_eq!(ledger.today(TODAY).unwrap(), (0, false));
+    assert_eq!(ledger.today(TOMORROW).unwrap(), (10, false));
+    assert_eq!(
+        run(
+            &node,
+            generation,
+            &job(&config, TOMORROW, false),
+            &fake,
+            &|| false
+        ),
+        Err(Fault::Limited)
+    );
     assert_eq!(
         run(
             &node,

@@ -7,12 +7,22 @@ use crate::fsutil;
 use std::fs;
 
 #[test]
-fn root_is_quarantine_matches_exact_directory_name() {
-    assert!(root_is_quarantine(Path::new("/tmp/x/解压失败")));
-    assert!(root_is_quarantine(Path::new("解压失败")));
-    assert!(!root_is_quarantine(Path::new("/tmp/x/解压失败2")));
-    assert!(!root_is_quarantine(Path::new("/tmp/x/其他")));
-    assert!(!root_is_quarantine(Path::new("/")));
+fn quarantine_ancestor_matches_exact_directory_name() {
+    assert_eq!(
+        quarantine_ancestor(Path::new("/tmp/x/解压失败")),
+        Some(Path::new("/tmp/x/解压失败"))
+    );
+    assert_eq!(
+        quarantine_ancestor(Path::new("解压失败")),
+        Some(Path::new("解压失败"))
+    );
+    assert_eq!(
+        quarantine_ancestor(Path::new("/tmp/x/解压失败/retry")),
+        Some(Path::new("/tmp/x/解压失败"))
+    );
+    assert!(quarantine_ancestor(Path::new("/tmp/x/解压失败2")).is_none());
+    assert!(quarantine_ancestor(Path::new("/tmp/x/其他")).is_none());
+    assert!(quarantine_ancestor(Path::new("/")).is_none());
 }
 
 #[test]
@@ -39,16 +49,22 @@ fn preflight_rejects_invalid_config_before_touching_path() {
 }
 
 #[test]
-fn preflight_rejects_quarantine_named_root_only_on_extract_path() {
+fn preflight_rejects_quarantine_roots_and_descendants_only_on_extract_path() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join(QUARANTINE_DIR_NAME);
-    fs::create_dir(&root).unwrap();
-    let err = preflight_root(&root, &Config::default(), None, true).unwrap_err();
-    assert!(format!("{err:#}").contains("隔离容器"), "{err:#}");
-    assert!(
-        preflight_root(&root, &Config::default(), None, false).is_ok(),
-        "整理链路不因隔离区名拒绝（C-01）"
-    );
+    let child = root.join("retry/sub");
+    fs::create_dir_all(&child).unwrap();
+    for selected in [&root, &child] {
+        let err = preflight_root(selected, &Config::default(), None, true).unwrap_err();
+        assert!(format!("{err:#}").contains("移出隔离容器"), "{err:#}");
+        assert!(
+            preflight_root(selected, &Config::default(), None, false).is_ok(),
+            "整理仍允许复查实际空目录（C-09）"
+        );
+    }
+    let outside = temp.path().join("解压失败备份");
+    fs::create_dir(&outside).unwrap();
+    assert!(preflight_root(&outside, &Config::default(), None, true).is_ok());
 }
 
 #[test]
@@ -57,7 +73,7 @@ fn preflight_rejects_git_root_and_git_descendant() {
     let repo = temp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     let err = preflight_root(&repo, &Config::default(), None, false).unwrap_err();
-    assert!(format!("{err:#}").contains("H-06"), "{err:#}");
+    assert!(format!("{err:#}").contains("项目外"), "{err:#}");
     let deep = repo.join("src/sub");
     fs::create_dir_all(&deep).unwrap();
     let err = preflight_root(&deep, &Config::default(), None, false).unwrap_err();

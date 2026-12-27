@@ -21,7 +21,7 @@ fn prepare_window_and_consumed_boundary() -> crate::Result<()> {
     assert_eq!(t.next, B + 300_000);
     t.schedule(B, B + 299_500);
     assert_eq!(t.wake_at(), B + 299_500);
-    assert!(!worker::begin(&mut t, B + 302_000));
+    assert!(!worker::begin(&mut t, B + 300_600));
     assert_eq!(t.next, B + 600_000);
     let mut short = sample();
     short.interval = 1;
@@ -335,6 +335,12 @@ fn incomplete_page_keeps_pending_and_recovers_before_search() -> crate::Result<(
         matches!(worker::round(&mut client,&pending)?,worker::Outcome::Later(until) if until>crate::now())
     );
     assert_eq!(store::read(&store::connect()?)?.pending, pending.pending);
+    set_clock(B + 1500);
+    assert!(matches!(
+        worker::round(&mut client, &pending)?,
+        worker::Outcome::Failed(Error::VerificationRestart)
+    ));
+    assert_eq!(store::read(&store::connect()?)?.pending, pending.pending);
     assert!(matches!(
         worker::round(&mut client, &pending)?,
         worker::Outcome::Success
@@ -426,8 +432,10 @@ fn stop_during_submission_settles_only_the_inflight_booking() -> crate::Result<(
             url: &url::Url,
             headers: &str,
             body: Option<&[u8]>,
+            cancel: &dyn Fn() -> bool,
         ) -> Reply<Response> {
-            if url.path().ends_with("/bookings") {
+            let reply = self.transport.request(url, headers, body, cancel);
+            if url.path().ends_with("/bookings") && !matches!(reply, Err(Error::Cancelled)) {
                 let db = store::connect().map_err(|_| Error::Protocol)?;
                 let sent = store::read(&db).map_err(|_| Error::Protocol)?;
                 assert_eq!(sent.phase, Phase::Running);
@@ -439,7 +447,7 @@ fn stop_during_submission_settles_only_the_inflight_booking() -> crate::Result<(
                 assert_eq!(stopping.next, 0);
                 assert_eq!(stopping.pending, sent.pending);
             }
-            self.transport.request(url, headers, body)
+            reply
         }
     }
 
@@ -466,6 +474,10 @@ fn stop_during_submission_settles_only_the_inflight_booking() -> crate::Result<(
         assert_eq!(saved.rounds, 1);
         assert_eq!(saved.next, 0);
         assert!(saved.pending.is_none());
+        if expected == Phase::Stopped {
+            assert!(saved.summary().contains("预约结果未确认"));
+            assert!(saved.summary().contains("U8-A"));
+        }
         let calls = calls.borrow();
         assert_eq!(
             calls
@@ -562,6 +574,214 @@ fn selection_and_limit_filtering() -> crate::Result<()> {
         .logs
         .iter()
         .any(|line| line.contains("超过最长预约时长")));
+    Ok(())
+}
+
+#[test]
+fn final_send_gate_honors_stop_or_deadline_after_transport_preparation() -> crate::Result<()> {
+    struct PreparedTransport {
+        inner: Mock,
+        task: Task,
+        deadline: bool,
+    }
+
+    impl Transport for PreparedTransport {
+        fn request(
+            &mut self,
+            url: &url::Url,
+            headers: &str,
+            body: Option<&[u8]>,
+            cancel: &dyn Fn() -> bool,
+        ) -> Reply<Response> {
+            if url.path().ends_with("/bookings") {
+                if self.deadline {
+                    set_clock(self.task.start);
+                } else {
+                    store::stop(&self.task.id).map_err(|_| Error::Protocol)?;
+                }
+                let snapshot = store::snapshot().map_err(|_| Error::Protocol)?;
+                assert_eq!(snapshot.phase, Phase::Stopping);
+                assert_eq!(snapshot.next, 0);
+                assert!(!snapshot.summary().contains("计划提交"));
+            }
+            self.inner.request(url, headers, body, cancel)
+        }
+    }
+
+    for deadline in [false, true] {
+        let task = prepared(false)?;
+        let calls = Calls::default();
+        let mut client = session_with(vec![two_rooms()], &calls, |inner| {
+            Box::new(PreparedTransport {
+                inner,
+                task: task.clone(),
+                deadline,
+            })
+        });
+        assert!(matches!(
+            worker::round(&mut client, &task)?,
+            worker::Outcome::Stop
+        ));
+        assert!(calls
+            .borrow()
+            .iter()
+            .all(|(path, _, _)| !path.ends_with("/bookings")));
+        let saved = store::read(&store::connect()?)?;
+        assert!(saved.pending.is_none());
+        assert!(saved.unconfirmed.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn same_account_rotation_cannot_bypass_a_submission_rate_limit() -> crate::Result<()> {
+    let task = prepared(false)?;
+    let db = store::connect()?;
+    db.execute_batch(
+        "CREATE TRIGGER rotate_credentials AFTER UPDATE OF task ON meeting_state
+         WHEN json_extract(OLD.task,'$.pending') IS NOT NULL
+           AND json_extract(NEW.task,'$.pending') IS NULL
+           AND json_extract(NEW.task,'$.logs[0]') LIKE '%预约请求被限流'
+         BEGIN
+            UPDATE meeting_state
+            SET task=json_set(NEW.task,'$.epoch','replacement'),epoch='replacement'
+            WHERE id=1;
+         END;",
+    )
+    .map_err(|e| e.to_string())?;
+    let calls = Calls::default();
+    let mut rate = response(429, Value::Null);
+    rate.headers = "Retry-After: 360".into();
+    let mut client = session(vec![two_rooms(), rate], &calls);
+    assert!(matches!(
+        worker::round(&mut client, &task)?,
+        worker::Outcome::Stop
+    ));
+    assert_eq!(calls.borrow().len(), 7);
+    let mut resumed = store::read(&db)?;
+    assert_eq!(resumed.epoch, "replacement");
+    assert_eq!(resumed.limited_until, B + 360_100);
+    store::interrupted(&mut resumed);
+    assert_eq!(resumed.next, B + 600_000);
+    assert!(resumed.wake_at() >= B + 360_100);
+    Ok(())
+}
+
+#[test]
+fn verification_hit_from_inflight_query_survives_stop_or_deadline() -> crate::Result<()> {
+    struct PendingLookup {
+        inner: Mock,
+        task: Task,
+        deadline: bool,
+    }
+
+    impl Transport for PendingLookup {
+        fn request(
+            &mut self,
+            url: &url::Url,
+            headers: &str,
+            body: Option<&[u8]>,
+            cancel: &dyn Fn() -> bool,
+        ) -> Reply<Response> {
+            let reply = self.inner.request(url, headers, body, cancel);
+            if url.path().ends_with("spans:search") {
+                if self.deadline {
+                    set_clock(self.task.start);
+                } else {
+                    store::stop(&self.task.id).map_err(|_| Error::Protocol)?;
+                }
+            }
+            reply
+        }
+    }
+
+    for deadline in [true, false] {
+        let task = running_task()?;
+        let calls = Calls::default();
+        let hit = response(
+            200,
+            json!({"spans":[{"roomId":"17","startTime":task.start/1000,
+                "endTime":task.start/1000+90*60,"length":90}],"totalSize":1}),
+        );
+        let mut client = session_with(
+            vec![two_rooms(), response(202, json!({})), hit],
+            &calls,
+            |inner| {
+                Box::new(PendingLookup {
+                    inner,
+                    task: task.clone(),
+                    deadline,
+                })
+            },
+        );
+        assert!(matches!(
+            worker::round(&mut client, &task)?,
+            worker::Outcome::Success
+        ));
+        let saved = store::snapshot()?;
+        assert_eq!(saved.phase, Phase::Success);
+        assert_eq!(saved.room_id, "17");
+        assert!(saved.pending.is_none());
+        assert_eq!(calls.borrow().len(), 8);
+    }
+    Ok(())
+}
+
+#[test]
+fn immediate_window_survives_clock_rollback_and_consumes_the_sent_boundary() -> crate::Result<()> {
+    let mut task = prepared(true)?;
+    task.last = B + 50;
+    set_clock(B - 1000);
+    let calls = Calls::default();
+    let mut client = session(vec![two_rooms(), response(200, json!({"code":0}))], &calls);
+    assert!(matches!(
+        worker::round(&mut client, &task)?,
+        worker::Outcome::Success
+    ));
+    REQUEST_TIMES.with_borrow(|times| assert_eq!(times.last(), Some(&(B + 100))));
+
+    let task = prepared(true)?;
+    set_clock(B + 150);
+    let calls = Calls::default();
+    let mut client = session(vec![two_rooms()], &calls);
+    let _ = worker::round(&mut client, &task)?;
+    let mut saved = store::read(&store::connect()?)?;
+    set_clock(B - 500);
+    saved.schedule(crate::now(), 0);
+    assert_eq!(saved.next, B + 300_000);
+    assert!(calls.borrow()[6].0.ends_with("/bookings"));
+    Ok(())
+}
+
+#[test]
+fn resumed_verification_ends_old_round_without_searching_or_resubmitting() -> crate::Result<()> {
+    let mut task = running_task()?;
+    task.pending = Some("old-B".into());
+    task.room_id = "18".into();
+    task.anchor = B;
+    store::interrupted(&mut task);
+    set_clock(B + 120_000);
+    assert!(worker::begin(&mut task, crate::now()));
+    store::modify(|_, t| {
+        *t = task.clone();
+        Ok(())
+    })?;
+    let calls = Calls::default();
+    let mut client = session(vec![empty_page(), empty_page(), two_rooms()], &calls);
+    assert!(matches!(
+        worker::round(&mut client, &task)?,
+        worker::Outcome::Later(0)
+    ));
+    let mut saved = store::read(&store::connect()?)?;
+    assert_eq!(saved.rounds, 1);
+    assert!(saved.pending.is_none());
+    assert!(calls
+        .borrow()
+        .iter()
+        .skip(5)
+        .all(|(path, _, _)| path.ends_with("spans:search")));
+    saved.schedule(crate::now(), 0);
+    assert_eq!(saved.next, B + 300_000);
     Ok(())
 }
 

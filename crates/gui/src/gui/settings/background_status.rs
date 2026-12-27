@@ -18,7 +18,7 @@ type Reply = Result<Option<StatusSnapshot>, String>;
 enum Display {
     Loading,
     Snapshot(StatusSnapshot),
-    Unavailable,
+    Unavailable(String),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -107,9 +107,10 @@ impl Observation {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => return None,
             Err(_) if self.connection == Connection::Unavailable => return None,
-            Err(_) => {
+            Err(reason) => {
+                let reason = jchtools_foundation::logging::safe_error(&reason);
                 self.connection = Connection::Unavailable;
-                return Some(Display::Unavailable);
+                return Some(Display::Unavailable(reason));
             }
         };
         let version = &snapshot.version;
@@ -180,12 +181,18 @@ impl Display {
                     ..BackgroundView::default()
                 };
             }
-            Self::Unavailable => (
-                "无法确认后台状态",
-                "请关闭主窗口后重新打开工具箱。如果旧版托盘仍在运行，请先从其菜单退出；仍无法连接时，请使用安装包修复。",
-                true,
-                None,
-            ),
+            Self::Unavailable(reason) => {
+                return BackgroundView {
+                    headline: "无法确认后台状态".into(),
+                    guidance: format!(
+                        "{reason}。请关闭主窗口后重新打开工具箱。如果旧版托盘仍在运行，请先从其菜单退出；仍无法连接时，请使用安装包修复。"
+                    ).into(),
+                    attention: true,
+                    login_label: "无法确认登录启动状态".into(),
+                    groups: groups(None),
+                    ..BackgroundView::default()
+                };
+            }
             Self::Snapshot(snapshot) => {
                 let (mode, guidance, attention) = match snapshot.mode {
                     HostMode::Temporary => (
@@ -214,20 +221,6 @@ impl Display {
             ),
             Some(LoginStatus::Unknown) | None => ("无法确认登录启动状态", "", true),
         };
-        let groups = GROUPS
-            .iter()
-            .map(|&(activation, title)| {
-                let rows = capabilities()
-                    .iter()
-                    .filter(|item| item.activation == activation)
-                    .map(|item| capability_row(item, snapshot))
-                    .collect::<Vec<_>>();
-                BackgroundGroup {
-                    title: title.into(),
-                    rows: ModelRc::new(VecModel::from(rows)),
-                }
-            })
-            .collect::<Vec<_>>();
         BackgroundView {
             headline: headline.into(),
             guidance: guidance.into(),
@@ -235,9 +228,27 @@ impl Display {
             login_label: login_label.into(),
             login_guidance: login_guidance.into(),
             login_attention,
-            groups: ModelRc::new(VecModel::from(groups)),
+            groups: groups(snapshot),
         }
     }
+}
+
+fn groups(snapshot: Option<&StatusSnapshot>) -> ModelRc<BackgroundGroup> {
+    let groups = GROUPS
+        .iter()
+        .map(|&(activation, title)| {
+            let rows = capabilities()
+                .iter()
+                .filter(|item| item.activation == activation)
+                .map(|item| capability_row(item, snapshot))
+                .collect::<Vec<_>>();
+            BackgroundGroup {
+                title: title.into(),
+                rows: ModelRc::new(VecModel::from(rows)),
+            }
+        })
+        .collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(groups))
 }
 
 fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>) -> BackgroundRow {
@@ -265,7 +276,11 @@ fn capability_row(item: &CapabilityDescriptor, snapshot: Option<&StatusSnapshot>
     let reason = status.and_then(|status| status.reason.as_deref());
     let detail = match (item.key, phase, reason) {
         (CapabilityKey::SharedInference, Status::Failed | Status::Disabled, reason) => {
-            let guidance = "请在「截图识别」检查 / 修复组件，或重试模型加载。";
+            let guidance = if phase == Status::Failed {
+                "请在「截图识别」检查 / 修复组件，或重试模型加载；组件缺失或仍无法加载时，请使用安装包修复或重装。"
+            } else {
+                "请在「截图识别」检查 / 修复组件，或重试模型加载。"
+            };
             match reason {
                 Some(reason) => format!("{reason}。{guidance}").into(),
                 None => guidance.into(),
@@ -379,6 +394,10 @@ mod tests {
             displayed.take(),
             Some((None, vec!["无法确认后台状态".to_owned()]))
         );
+        assert!(Display::Unavailable("等待本地控制响应超时".into())
+            .view()
+            .guidance
+            .contains("等待本地控制响应超时"));
         let recovery = tick(true, true).0.unwrap();
         deliver(
             recovery.read(
@@ -550,9 +569,20 @@ mod tests {
                 assert_eq!(row.detail, reason);
             }
         }
-        let unavailable = row(&Display::Unavailable.view(), CapabilityKey::FileServer);
+        let unavailable = row(&Display::Unavailable("未找到后台".into()).view(), CapabilityKey::FileServer);
         assert_eq!(unavailable.status, "无法确认");
         assert!(!unavailable.detail.contains("47863"));
+    }
+
+    fn current_inference_failure_requires_repair_guidance() {
+        let mut current = snapshot("host", 1);
+        current.capabilities.push(CapabilityStatus {
+            capability: CapabilityKey::SharedInference,
+            status: Status::Failed,
+            reason: Some("模型无法加载".into()),
+        });
+        let detail = row(&Display::Snapshot(current).view(), CapabilityKey::SharedInference).detail;
+        assert!(detail.contains("模型无法加载") && detail.contains("安装包修复或重装"));
     }
 
     #[test]
@@ -588,6 +618,7 @@ mod tests {
         let inference = row(&retiring, CapabilityKey::SharedInference);
         assert_eq!(inference.status, "未启用");
         assert!(inference.detail.contains("检查 / 修复组件"));
+        current_inference_failure_requires_repair_guidance();
         assert_eq!(
             row(&retiring, CapabilityKey::ScreenshotCopy).detail,
             "图片复制快捷键未注册"

@@ -30,7 +30,7 @@ fn receiver_shutdown_disables_clipboard_and_stops_the_worker() {
     .unwrap();
     let (released, stopped) = mpsc::channel();
     let mut handler = None;
-    let receiver = Receiver::start_with(path, |exit| {
+    let receiver = Receiver::start_with(move || Ok(path), |exit| {
         handler = Some(exit);
         Ok(Lifetime(released))
     })
@@ -53,9 +53,11 @@ fn receiver_shutdown_disables_clipboard_and_stops_the_worker() {
 fn in_flight_delivery_is_cancelled_only_when_a_different_remote_revision_is_confirmed() {
     let active = Arc::new(AtomicBool::new(false));
     let delivery = || Some(("old".to_owned(), Arc::clone(&active)));
+    let commit = Mutex::new(false);
     assert_eq!(
         check_items(
             delivery(),
+            &commit,
             || Ok(Some("old".into())),
             || panic!("same revision")
         )
@@ -65,6 +67,7 @@ fn in_flight_delivery_is_cancelled_only_when_a_different_remote_revision_is_conf
     assert_eq!(
         check_items(
             delivery(),
+            &commit,
             || Err("无法检查专用分支".into()),
             || panic!("probe failed")
         )
@@ -75,15 +78,40 @@ fn in_flight_delivery_is_cancelled_only_when_a_different_remote_revision_is_conf
     assert_eq!(
         check_items(
             delivery(),
+            &commit,
             || Ok(Some("new".into())),
             || {
                 assert!(active.load(Ordering::Acquire));
-                Ok(Some(("new".into(), vec![Item::Text("新正文".into())])))
+                Ok(Some(("new".into(), Ok(vec![Item::Text("新正文".into())]))))
             }
         )
         .unwrap(),
-        Some(("new".into(), vec![Item::Text("新正文".into())])),
+        Some(("new".into(), Ok(vec![Item::Text("新正文".into())]))),
     );
+}
+
+#[test]
+fn pause_then_resume_invalidates_an_earlier_configuration_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let mut active = Settings {
+        repository: "git@host:repo".into(),
+        ..Settings::default()
+    };
+    active.save_configuration(&path).unwrap();
+    let (mut receiver, _) = loop_with(path.clone(), Arc::default());
+    receiver.refresh().unwrap();
+    let before = receiver.generation;
+    let old = Arc::clone(&receiver.cancel);
+    active.paused = true;
+    active.save_configuration(&path).unwrap();
+    active.paused = false;
+    active.save_configuration(&path).unwrap();
+    receiver.refresh().unwrap();
+    assert_ne!(receiver.generation, before);
+    assert!(old.load(Ordering::Acquire));
+    assert!(!receiver.settings.paused);
+    assert!(!receiver.cancel.load(Ordering::Acquire));
 }
 
 fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -102,7 +130,7 @@ fn deliver(
     cancel: &AtomicBool,
     closed: &Mutex<bool>,
 ) -> Result<Receipt, String> {
-    super::deliver(path, repository, id, items, cancel, closed, &Mutex::default())
+    super::deliver(path, (repository, 0), id, items, cancel, closed, &Mutex::default())
 }
 
 fn loop_with(path: PathBuf, view: Arc<Mutex<View>>) -> (Loop, mpsc::Sender<Event>) {
@@ -115,6 +143,7 @@ fn loop_with(path: PathBuf, view: Arc<Mutex<View>>) -> (Loop, mpsc::Sender<Event
             closed: Arc::new(Mutex::new(false)),
             path,
             settings: Settings::default(),
+            rejected: None,
             failed_writes: Arc::default(),
             reading: false,
             generation: 0,
@@ -164,11 +193,12 @@ fn view_record_success_summarizes_and_failure_deduplicates() {
             warnings: vec!["w1".into(), "w2".into()],
         }),
     );
-    assert!(view.status.contains("接收成功"));
+    assert!(view.status.contains("接收部分成功"));
     assert!(view.status.contains(&format!("{} B", text.len())));
     assert_eq!(view.error, "w1；w2");
     let front = view.records.front().unwrap();
-    assert_eq!(front.row.id, 1);
+    assert_eq!(front.row.id, format!("{}-1", view.instance));
+    assert_eq!(front.row.details, ["w1", "w2"]);
     assert_eq!(front.row.summary, format!("{}  ", "x".repeat(48)));
     assert_eq!(front.row.size, format!("{} B", text.len()));
     assert!(front.row.can_copy);
@@ -181,7 +211,8 @@ fn view_record_success_summarizes_and_failure_deduplicates() {
     view.record(Instant::now(), Err("boom".into()));
     assert_eq!(view.records.len(), 2);
     assert_eq!(view.records.front().unwrap().row.summary, "boom");
-    assert_eq!(view.records.front().unwrap().row.id, 3);
+    assert_eq!(view.records.front().unwrap().row.id, format!("{}-3", view.instance));
+    assert_eq!(view.status, "本轮接收结束，未写入剪贴板");
     assert!(!view.records.front().unwrap().row.can_copy);
     assert_eq!(view.error, "接收失败：boom");
 
@@ -203,8 +234,8 @@ fn view_record_keeps_only_newest_ten() {
         );
     }
     assert_eq!(view.records.len(), 10);
-    assert_eq!(view.records.front().unwrap().row.id, 12);
-    assert_eq!(view.records.back().unwrap().row.id, 3);
+    assert_eq!(view.records.front().unwrap().row.id, format!("{}-12", view.instance));
+    assert_eq!(view.records.back().unwrap().row.id, format!("{}-3", view.instance));
 }
 
 #[test]
@@ -228,21 +259,22 @@ fn receiver_status_log_and_copy_use_recorded_bodies() {
         closed: Arc::new(Mutex::new(false)),
     };
     let status = receiver.status();
-    assert_eq!(status.entries, [2, 1]);
+    let instance = lock(&view).instance.clone();
+    let failed = format!("{instance}-2");
+    let good = format!("{instance}-1");
+    assert_eq!(status.entries, [failed.clone(), good.clone()]);
     assert!(status.error.contains("失败正文不可复制"));
-    assert_eq!(receiver.log(1).unwrap().summary, "可复制正文");
-    assert!(receiver.log(1).unwrap().can_copy);
-    assert!(receiver.log(99).is_none());
+    assert_eq!(receiver.log(&good).unwrap().summary, "可复制正文");
+    assert!(receiver.log(&good).unwrap().can_copy);
+    assert!(receiver.log("old-instance-1").is_none());
 
     crate::script_clipboard(vec![crate::ClipboardScript::Written]);
-    receiver.copy(1).unwrap();
+    receiver.copy(&good).unwrap();
     assert_eq!(crate::clipboard_last_text(), "可复制正文");
     // 失败记录没有保留正文，不能复制。
-    assert_eq!(receiver.copy(2).err().unwrap(), "日志内容已失效");
-    assert_eq!(receiver.copy(99).err().unwrap(), "日志内容已失效");
-
-    receiver.reload().unwrap();
-    assert!(matches!(queue.try_recv(), Ok(Event::Reload)));
+    assert_eq!(receiver.copy(&failed).err().unwrap(), "日志内容已失效");
+    assert_eq!(receiver.copy("old-instance-1").err().unwrap(), "日志内容已失效");
+    assert_eq!(crate::clipboard_calls(), 1);
     drop(queue);
     assert_eq!(receiver.reload().err().unwrap(), "剪贴板接收已停止");
 }
@@ -267,21 +299,23 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
         repository: "repo-x".into(),
         ..Settings::default()
     };
-    settings.save(&path).unwrap();
+    settings.save_configuration(&path).unwrap();
+    let settings = Settings::load(&path).unwrap();
     let closed = Mutex::new(false);
-    let receive = |repo: &str, text: &str| {
-        deliver(
+    let receive = |snapshot: &Settings, text: &str| {
+        super::deliver(
             &path,
-            repo,
+            (&snapshot.repository, snapshot.revision),
             "oid-7",
             vec![Item::Text(text.into())],
             &AtomicBool::new(false),
             &closed,
+            &Mutex::default(),
         )
     };
 
     crate::script_clipboard(vec![crate::ClipboardScript::Written]);
-    let Receipt::Written(received) = receive("repo-x", "你好").unwrap() else {
+    let Receipt::Written(received) = receive(&settings, "你好").unwrap() else {
         panic!("最新消息未写入剪贴板");
     };
     assert_eq!(received.text, "你好");
@@ -293,20 +327,31 @@ fn deliver_writes_and_records_progress_only_for_the_current_repository() {
     );
     assert_eq!(crate::clipboard_last_text(), "你好");
 
-    // 后续接收只依靠落盘记录。同仓库重复检查不写入，换仓库后同编号可正常交付。
+    // 同仓库重复检查不写入；切换仓库后，只有新配置的接收任务可交付同一编号。
     crate::script_clipboard(vec![crate::ClipboardScript::Written]);
     assert!(matches!(
-        receive("repo-x", "你好"),
+        receive(&settings, "你好"),
         Ok(Receipt::AlreadyReceived)
     ));
     assert_eq!(crate::clipboard_calls(), 0);
 
-    let another = Settings {
+    Settings {
         repository: "repo-y".into(),
         ..Settings::default()
+    }
+    .save_configuration(&path)
+    .unwrap();
+    let another = Settings::load(&path).unwrap();
+    assert_eq!(
+        receive(&settings, "旧仓库正文").err().as_deref(),
+        Some("已取消接收")
+    );
+    assert_eq!(crate::clipboard_calls(), 0);
+    let Receipt::Written(received) = receive(&another, "新仓库正文").unwrap() else {
+        panic!("新仓库的消息未写入剪贴板");
     };
-    another.save_configuration(&path).unwrap();
-    assert!(matches!(receive("repo-y", "你好"), Ok(Receipt::Written(_))));
+    assert_eq!(received.text, "新仓库正文");
+    assert_eq!(crate::clipboard_last_text(), "新仓库正文");
     assert_eq!(crate::clipboard_calls(), 1);
     let saved = Settings::load(&path).unwrap();
     for key in [settings.key(), another.key()] {
@@ -419,7 +464,7 @@ fn deliver_retries_known_failure_even_when_rollback_cannot_be_saved() {
     let receive = || {
         super::deliver(
             &path,
-            "repo-x",
+            ("repo-x", 0),
             "retry",
             vec![Item::Text("重试的正文".into())],
             &AtomicBool::new(false),
@@ -535,7 +580,7 @@ fn deliver_rejects_cancelled_warnings_only_paused_and_mismatched_receipts() {
         .unwrap(),
         "已取消剪贴板转换"
     );
-    assert_eq!(
+    assert!(matches!(
         deliver(
             &path,
             "repo-x",
@@ -543,11 +588,9 @@ fn deliver_rejects_cancelled_warnings_only_paused_and_mismatched_receipts() {
             vec![Item::Image(vec![1])],
             &AtomicBool::new(false),
             &closed,
-        )
-        .err()
-        .unwrap(),
-        "剪贴板图片：不是有效的 PNG 图片"
-    );
+        ),
+        Ok(Receipt::Rejected(details)) if details == ["剪贴板图片：不是有效的 PNG 图片"]
+    ));
     assert_eq!(
         deliver(
             &path,
@@ -561,7 +604,7 @@ fn deliver_rejects_cancelled_warnings_only_paused_and_mismatched_receipts() {
         .unwrap(),
         "已取消接收"
     );
-    assert_eq!(
+    assert!(matches!(
         deliver(
             &path,
             "repo-x",
@@ -569,11 +612,9 @@ fn deliver_rejects_cancelled_warnings_only_paused_and_mismatched_receipts() {
             vec![Item::Text(String::new())],
             &AtomicBool::new(false),
             &closed,
-        )
-        .err()
-        .unwrap(),
-        "没有可写入的文字或包含空字符，原剪贴板未改动"
-    );
+        ),
+        Ok(Receipt::Rejected(details)) if details == ["没有可写入的文字或包含空字符，原剪贴板未改动"]
+    ));
 
     let mut paused = Settings::load(&path).unwrap();
     paused.paused = true;
@@ -627,7 +668,7 @@ fn refresh_warns_to_resend_after_interrupted_clipboard_write() {
 
     let view = Arc::new(Mutex::new(View::default()));
     let (mut lp, _sender) = loop_with(path, Arc::clone(&view));
-    lp.refresh();
+    let _ = lp.refresh();
     let view = lock(&view);
     assert!(view.status.contains("重发"));
     assert!(view.error.contains("未自动重试"));
@@ -641,10 +682,10 @@ fn refresh_adopts_repository_changes_and_reports_load_errors() {
     let (mut lp, _sender) = loop_with(path.clone(), Arc::clone(&view));
     let first_cancel = Arc::clone(&lp.cancel);
 
-    lp.refresh();
+    let _ = lp.refresh();
     assert_eq!(lp.generation, 0);
     assert!(lp.next.is_none());
-    assert_eq!(lock(&view).status, "");
+    assert_eq!(lock(&view).status, "未配置仓库");
 
     Settings {
         repository: "repo-x".into(),
@@ -653,7 +694,7 @@ fn refresh_adopts_repository_changes_and_reports_load_errors() {
     .save(&path)
     .unwrap();
     lock(&view).error = "stale".into();
-    lp.refresh();
+    let _ = lp.refresh();
     assert_eq!(lp.generation, 1);
     assert!(lp.next.is_some());
     assert!(first_cancel.load(Ordering::Acquire));
@@ -661,24 +702,24 @@ fn refresh_adopts_repository_changes_and_reports_load_errors() {
     assert_eq!(lock(&view).error, "");
 
     // 相同配置不重复 adopted。
-    lp.refresh();
+    let _ = lp.refresh();
     assert_eq!(lp.generation, 1);
 
     let mut changed = Settings::load(&path).unwrap();
     changed.paused = true;
     changed.save(&path).unwrap();
-    lp.refresh();
+    let _ = lp.refresh();
     assert_eq!(lp.generation, 2);
-    assert!(lp.next.is_none());
+    assert!(lp.next.is_some());
     assert_eq!(lock(&view).status, "已暂停自动接收");
 
     Settings::default().save(&path).unwrap();
-    lp.refresh();
+    let _ = lp.refresh();
     assert_eq!(lock(&view).status, "未配置仓库");
 
     std::fs::write(&path, b"garbage").unwrap();
     let generation = lp.generation;
-    lp.refresh();
+    let _ = lp.refresh();
     assert_eq!(lp.generation, generation);
     assert!(lock(&view).error.contains("剪贴板配置无效"));
 
@@ -689,7 +730,7 @@ fn refresh_adopts_repository_changes_and_reports_load_errors() {
     }
     .save(&path)
     .unwrap();
-    lp.refresh();
+    let _ = lp.refresh();
     assert_eq!(lp.generation, generation);
     assert_eq!(lp.settings.repository, "");
 }
@@ -734,7 +775,10 @@ fn run_loop_records_checked_and_delivered_events_then_stops() {
     events
         .send(Event::Checked(0, Instant::now(), Err("boom".into())))
         .unwrap();
-    wait_until(|| lock(&view).records.len() == 1);
+    wait_until(|| {
+        let view = lock(&view);
+        view.records.len() == 1 && view.jobs == 0
+    });
 
     lock(&view).jobs = 1;
     events
@@ -755,7 +799,10 @@ fn run_loop_records_checked_and_delivered_events_then_stops() {
             })),
         ))
         .unwrap();
-    wait_until(|| lock(&view).records.len() == 2);
+    wait_until(|| {
+        let view = lock(&view);
+        view.records.len() == 2 && view.jobs == 0
+    });
     assert_eq!(lock(&view).records.front().unwrap().row.result, "接收成功");
 
     // 不匹配的 oid 不记录，delivery 已被上一条成功清除后再次发送也被忽略。
@@ -802,17 +849,20 @@ fn run_loop_ignores_delivered_for_a_different_oid() {
 }
 
 #[test]
-fn run_loop_timeout_with_empty_repository_records_validation_error() {
+fn run_loop_timeout_with_empty_repository_skips_network_work() {
     let dir = tempfile::tempdir().unwrap();
     let view = Arc::new(Mutex::new(View::default()));
     let (mut lp, _sender) = loop_with(dir.path().join("cross.json"), Arc::clone(&view));
     lp.next = Some(Instant::now());
     let (events, view, closed, handle) = spawn_loop(lp);
-    wait_until(|| !lock(&view).records.is_empty());
-    assert_eq!(
-        lock(&view).records.front().unwrap().row.summary,
-        "请填写仓库地址。"
-    );
+    let (applied, confirmation) = mpsc::sync_channel(1);
+    events.send(Event::Reload(applied)).unwrap();
+    confirmation.recv().unwrap().unwrap();
+    let view = lock(&view);
+    assert_eq!(view.status, "未配置仓库");
+    assert_eq!(view.jobs, 0);
+    assert!(view.records.is_empty());
+    drop(view);
     stop_loop(events, closed, handle);
 }
 
@@ -827,25 +877,20 @@ fn run_loop_reload_adopts_repository_and_checks_it() {
         repository: "r".into(),
         ..Settings::default()
     }
-    .save(&path)
+    .save_configuration(&path)
     .unwrap();
-    events.send(Event::Reload).unwrap();
-    wait_until(|| {
-        let guard = lock(&view);
-        guard.status == "等待新内容" && !guard.records.is_empty()
-    });
-    assert!(
-        lock(&view)
-            .records
-            .front()
-            .unwrap()
-            .row
-            .summary
-            .contains("请输入 Git 仓库地址"),
-        "{}",
-        lock(&view).records.front().unwrap().row.summary
-    );
+    let (applied, confirmation) = mpsc::sync_channel(1);
+    events.send(Event::Reload(applied)).unwrap();
+    confirmation.recv().unwrap().unwrap();
+    wait_until(|| !lock(&view).records.is_empty());
     stop_loop(events, closed, handle);
+
+    let view = lock(&view);
+    let row = &view.records.front().unwrap().row;
+    assert_eq!(view.status, "本轮接收结束，未写入剪贴板");
+    assert_eq!(row.result, "接收失败");
+    assert!(row.summary.contains("请输入 Git 仓库地址"), "{}", row.summary);
+    assert!(!row.can_copy);
 }
 
 #[test]
@@ -870,7 +915,7 @@ fn run_loop_checked_payload_is_delivered_in_background() {
         .send(Event::Checked(
             0,
             Instant::now(),
-            Ok(Some(("oid-9".into(), vec![Item::Text("后台正文".into())]))),
+            Ok(Some(("oid-9".into(), Ok(vec![Item::Text("后台正文".into())])))),
         ))
         .unwrap();
     wait_until(|| {

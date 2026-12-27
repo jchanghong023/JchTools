@@ -46,8 +46,42 @@ fn stream_requires_content_finish_and_done() {
     }
     assert!(matches!(
         receive("HTTP/1.1 429 Busy\r\nRetry-After: 11\r\n\r\n"),
-        Err(Failure::Http(429, Some(11)))
+        Err(Failure::Http(429, Some(11), client::ErrorCode::Other))
     ));
+}
+
+#[test]
+fn buffered_frames_do_not_create_a_generation_interval() {
+    let data = format!("{HEAD}{TEXT}{TEXT}{FINISH}{DONE}");
+    let started = Instant::now();
+    let time = http::Time::new(started + Duration::from_secs(3), &|| false, started);
+    let sample = client::receive(data.as_bytes(), started, &time, |_| {}).unwrap();
+    assert_eq!(sample.generation, Duration::ZERO);
+}
+
+#[test]
+fn model_error_after_response_head_stops_refill_without_reporting_success() {
+    let role = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    let error = "data: {\"error\":{\"code\":\"model_not_found\",\"message\":\"sentinel\"}}\n\n";
+    let failure = receive(&format!("{HEAD}{role}{error}"));
+    let mut stats = Snapshot::default();
+    let _ = stats.record(1, Duration::ZERO, &failure);
+    assert!(!stats.error.is_empty());
+    assert_eq!((stats.success, stats.failed), (0, 1));
+    assert!(!stats.lines[0].contains("sentinel"));
+}
+
+#[test]
+fn global_retry_after_also_gates_a_successful_slot() {
+    let now = Instant::now();
+    let mut stats = Snapshot::default();
+    let body = r#"{"error":{"code":"global_rate_limit"}}"#;
+    let rate = receive(&format!("HTTP/1.1 429 Busy\r\nRetry-After: 11\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+    let _ = stats.record_at(1, now, Duration::ZERO, &rate);
+    let ok = receive(&format!("{HEAD}{TEXT}{FINISH}{DONE}"));
+    let _ = stats.record_at(2, now, Duration::ZERO, &ok);
+    assert_eq!(stats.retry_left(now + Duration::from_secs(1)), Duration::from_secs(10));
+    assert!(stats.retry_left(now + Duration::from_secs(11)).is_zero());
 }
 
 #[test]
@@ -81,17 +115,20 @@ fn connector_failure_prefers_cancellation_only_when_it_has_occurred() {
 
 #[test]
 fn only_authorization_and_model_http_failures_stop_refill() {
-    for (code, terminal) in [
-        (401, true),
-        (403, true),
-        (404, true),
-        (503, false),
-        (504, false),
-        (500, false),
+    use client::ErrorCode::{ModelNotFound, Other, UpstreamNotFound};
+    for (code, category, terminal) in [
+        (401, Other, true),
+        (403, Other, true),
+        (404, UpstreamNotFound, false),
+        (404, Other, false),
+        (404, ModelNotFound, true),
+        (503, Other, false),
+        (504, Other, false),
+        (500, Other, false),
     ] {
         let mut stats = Snapshot::default();
         assert_eq!(
-            stats.record(1, Duration::ZERO, &Err(Failure::Http(code, None))),
+            stats.record(1, Duration::ZERO, &Err(Failure::Http(code, None, category))),
             Some(Duration::ZERO)
         );
         assert_eq!((stats.failed, stats.error.is_empty()), (1, !terminal));
@@ -125,11 +162,11 @@ fn only_last_fifty_lines_and_full_round_totals() {
     assert_eq!(stats.success, 60);
     assert_eq!(stats.average(), "2.000 秒");
     stats.total += 5;
-    let _ = stats.record(61, Duration::ZERO, &Err(Failure::Http(403, None)));
+    let _ = stats.record(61, Duration::ZERO, &Err(Failure::Http(403, None, client::ErrorCode::Other)));
     // CS-20：停止补发前已得出的结果，迟到入账时仍按各自结果计数。
     assert!(stats.record(62, Duration::from_secs(2), &result).is_none());
     assert_eq!(
-        stats.record(63, Duration::ZERO, &Err(Failure::Http(429, Some(11)))),
+        stats.record(63, Duration::ZERO, &Err(Failure::Http(429, Some(11), client::ErrorCode::Other))),
         Some(Duration::from_secs(11))
     );
     assert_eq!(

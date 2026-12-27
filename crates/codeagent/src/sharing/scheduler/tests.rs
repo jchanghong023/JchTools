@@ -1019,6 +1019,78 @@ fn moving_to_a_new_ip_preserves_the_original_cooldown_deadline() {
     assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
 }
 
+#[test]
+fn quota_survives_old_address_takeover_and_uuid_reconnect() {
+    let f = Fixture::new();
+    let old = f.register(
+        advert(A, 1),
+        |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            finish(emit, Some(Fault::Quota(Some(20))));
+            Ok(())
+        },
+    );
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(20)))
+    );
+    f.pool.disconnect(A, old);
+    let replacement = register_at(&f.pool, B, "192.0.2.1", "new");
+    f.clock.seconds.store(7, Relaxed);
+    register_at(&f.pool, A, "192.0.2.3", "moved");
+    assert_eq!(f.pool.available(MODEL), 1);
+    assert_eq!(f.pool.cooldown(A), 13);
+    assert_eq!(f.pool.cooldown(B), 0);
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    assert!(f.pool.current(B, replacement));
+    f.clock.seconds.store(20, Relaxed);
+    assert_eq!(f.pool.available(MODEL), 2);
+}
+
+#[test]
+fn concurrent_quota_replies_keep_the_longest_unexpired_wait() {
+    let f = Fixture::new();
+    let (started_tx, started_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+    let finish_rx = Mutex::new(finish_rx);
+    let count = AtomicU64::new(0);
+    let generation = f.register(
+        advert(A, 2),
+        move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            start(emit);
+            if count.fetch_add(1, Relaxed) == 0 {
+                started_tx.send(()).unwrap();
+                recv(&finish_rx.lock().unwrap());
+                finish(emit, Some(Fault::Quota(Some(5))));
+            } else {
+                finish(emit, Some(Fault::Quota(Some(120))));
+            }
+            Ok(())
+        },
+    );
+    thread::scope(|scope| {
+        let shorter = scope.spawn(|| f.dispatch(false, 300, &mut |_| true));
+        recv(&started_rx);
+        assert_eq!(
+            f.dispatch(false, 300, &mut |_| true),
+            Err(Fault::Quota(Some(120)))
+        );
+        f.clock.seconds.store(2, Relaxed);
+        finish_tx.send(()).unwrap();
+        assert_eq!(shorter.join().unwrap(), Err(Fault::Quota(Some(118))));
+    });
+    for second in [29, 58, 87, 116, 119] {
+        f.clock.seconds.store(second, Relaxed);
+        assert!(f.pool.heartbeat(generation, advert(A, 2)));
+    }
+    assert_eq!(
+        f.dispatch(false, 300, &mut |_| true),
+        Err(Fault::Quota(Some(1)))
+    );
+    f.clock.seconds.store(120, Relaxed);
+    assert_eq!(f.pool.available(MODEL), 1);
+}
+
 // CS-07/CS-16：过期冷却仅放一个真实请求；成功后恢复整个容量，30 秒无续约剔除。
 #[test]
 fn single_probe_and_lease_expiration() {
@@ -1395,6 +1467,216 @@ fn displayed_metrics_use_attempt_day_and_weighted_speed() {
     assert_eq!(rows[0].metrics[1].speed, "20.0 Token/s");
     assert_eq!(rows[0].metrics[2].first, "40 ms");
     assert_eq!(rows[0].metrics[2].speed, "17.5 Token/s");
+}
+
+#[test]
+fn midnight_queue_and_late_usage_keep_the_actual_start_month() {
+    let f = Fixture::new();
+    let next = 20_270_101;
+    let late = Arc::new(Mutex::new(Uuid::nil()));
+    let clock = Arc::clone(&f.clock);
+    let attempt = Arc::clone(&late);
+    f.register(
+        advert(A, 1),
+        move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+            assert_eq!(job.day, DAY);
+            clock.day.store(next, Relaxed);
+            *attempt.lock().unwrap() = job.attempt;
+            assert!(emit(Event::StartedOn(next)));
+            finish(emit, None);
+            Ok(())
+        },
+    );
+    assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+    let current = f.pool.ledger.snapshot(next).unwrap();
+    assert_eq!(
+        current.ranges.each_ref().map(|range| range.missing),
+        [1, 1, 1]
+    );
+    assert_eq!(f.pool.ledger.snapshot(DAY).unwrap().ranges[1].missing, 0);
+    let attempt = *late.lock().unwrap();
+    let reopened = Ledger::open(f._root.path()).unwrap();
+    reopened.settle(attempt, A, tokens(10)).unwrap();
+    reopened.settle(attempt, A, tokens(20)).unwrap();
+    let current = reopened.snapshot(next).unwrap();
+    assert!(!current.incomplete);
+    for range in &current.ranges {
+        assert_eq!(range.employees[0].tokens, tokens(10));
+        assert_eq!(range.nodes[0].tokens, tokens(10));
+    }
+    assert!(reopened.snapshot(DAY).unwrap().ranges[1].employees.is_empty());
+}
+
+#[test]
+fn failed_attempt_admission_never_releases_node_to_call_upstream() {
+    for recovery in [false, true] {
+        let f = Fixture::new();
+        let sent = Arc::new(AtomicU64::new(0));
+        let observed = Arc::clone(&sent);
+        f.register(
+            advert(A, 1),
+            move |job: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                if recovery && job.body.get("max_tokens").is_none() {
+                    finish(emit, Some(Fault::Broken));
+                    return Ok(());
+                }
+                if !emit(Event::Started) {
+                    return Err(Fault::Cancelled);
+                }
+                observed.fetch_add(1, Relaxed);
+                assert!(emit(chunk("answer")));
+                assert!(emit(Event::Usage(tokens(8))));
+                finish(emit, None);
+                Ok(())
+            },
+        );
+        let db = rusqlite::Connection::open(f._root.path().join("sharing-usage.sqlite3")).unwrap();
+        if recovery {
+            assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Broken));
+            f.clock.seconds.store(5, Relaxed);
+        }
+        let table = if recovery { "probe_usage" } else { "attempts" };
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_start BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'fixture'); END;"
+        ))
+        .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let intake = crate::service_exit::Intake::default();
+        let recover = || {
+            for handle in f.pool.recover_due(&stop, &intake) {
+                handle.join().unwrap();
+            }
+        };
+        if recovery {
+            recover();
+            assert_eq!(f.pool.available(MODEL), 0);
+        } else {
+            assert_eq!(f.dispatch(false, 300, &mut |_| true), Err(Fault::Offline));
+            assert_eq!(f.pool.available(MODEL), 1);
+        }
+        assert_eq!(sent.load(Relaxed), 0);
+        db.execute_batch("DROP TRIGGER reject_start").unwrap();
+        assert!(
+            !Ledger::open(f._root.path())
+                .unwrap()
+                .snapshot(DAY)
+                .unwrap()
+                .incomplete
+        );
+        if recovery {
+            recover();
+            assert_eq!(f.pool.available(MODEL), 1);
+        } else {
+            assert_eq!(f.dispatch(false, 300, &mut |_| true), Ok(()));
+        }
+        assert_eq!(sent.load(Relaxed), 1);
+    }
+}
+
+#[test]
+fn missing_finish_distinguishes_node_failure_or_timeout_from_client_cancel() {
+    for fault in [Fault::Offline, Fault::Timeout, Fault::Cancelled] {
+        let f = Fixture::new();
+        let generation = Uuid::new_v4();
+        let pool = Arc::downgrade(&f.pool);
+        let clock = Arc::clone(&f.clock);
+        let client_cancelled = Cell::new(false);
+        let calls = AtomicU64::new(0);
+        register_verified(
+            &f.pool,
+            generation,
+            advert(A, 1),
+            "192.0.2.1",
+            "",
+            move |_: Job, emit: &mut Emit<'_>, cancel: &Cancel<'_>| {
+                start(emit);
+                if calls.fetch_add(1, Relaxed) == 0 {
+                    finish(emit, None);
+                    return Ok(());
+                }
+                assert_eq!(
+                    emit(chunk("before interruption")),
+                    fault != Fault::Cancelled
+                );
+                match fault {
+                    Fault::Offline => pool.upgrade().unwrap().disconnect(A, generation),
+                    Fault::Timeout => {
+                        // 保持租约有效，只有已发出正文后的空闲阶段超时。
+                        for seconds in [25, 50, 75, 100, 120] {
+                            clock.seconds.store(seconds, Relaxed);
+                            assert!(pool.upgrade().unwrap().heartbeat(generation, advert(A, 1)));
+                        }
+                    }
+                    _ => (),
+                }
+                assert!(cancel());
+                Err(Fault::Cancelled)
+            },
+        );
+        assert_eq!(f.dispatch(true, 300, &mut |_| true), Ok(()));
+        let result = f.pool.dispatch(
+            EMPLOYEE,
+            Uuid::new_v4(),
+            &json!({"model":MODEL,"stream":true}),
+            f.clock.now() + Duration::from_secs(300),
+            &mut |_| {
+                if fault == Fault::Cancelled {
+                    client_cancelled.set(true);
+                    false
+                } else {
+                    true
+                }
+            },
+            &|| client_cancelled.get(),
+        );
+        assert_eq!(result, Err(fault));
+        assert_eq!(
+            f.pool.rows().1[0].metrics[0].success,
+            if fault == Fault::Cancelled {
+                "100.0%"
+            } else {
+                "50.0%"
+            }
+        );
+    }
+}
+
+#[test]
+fn terminal_rejection_survives_phase_timeout_but_not_total_deadline() {
+    let oversized = Fault::TooLarge(super::super::InputLimit::Unknown);
+    let rate = Fault::Rate(Some(15));
+    for (fault, deadline, expected) in [
+        (oversized, 500, oversized),
+        (rate, 500, rate),
+        (rate, super::super::FIRST_OUTPUT_LIMIT.as_secs(), Fault::Deadline),
+    ] {
+        let f = Fixture::new();
+        let pool = Arc::downgrade(&f.pool);
+        let clock = Arc::clone(&f.clock);
+        let generation = Uuid::new_v4();
+        register_verified(
+            &f.pool,
+            generation,
+            advert(A, 1),
+            "192.0.2.1",
+            "",
+            move |_: Job, emit: &mut Emit<'_>, _: &Cancel<'_>| {
+                start(emit);
+                let pool = pool.upgrade().unwrap();
+                for seconds in (0..=super::super::FIRST_OUTPUT_LIMIT.as_secs()).step_by(10) {
+                    clock.seconds.store(seconds, Relaxed);
+                    assert!(pool.heartbeat(generation, advert(A, 1)));
+                }
+                let _ = emit(Event::Finished(Sample::default(), Some(fault)));
+                Ok(())
+            },
+        );
+        f.register(advert(B, 1), |_: Job, _: &mut Emit<'_>, _: &Cancel<'_>| {
+            panic!("已知拒绝不能制造另一份请求");
+        });
+        assert_eq!(f.dispatch(false, deadline, &mut |_| true), Err(expected));
+        assert_eq!(f.pool.cooldown(A), 0);
+    }
 }
 
 // CS-07/CS-16：握手失败发生在 Started 之前。单机冷却时不能把连接故障改报为满载。

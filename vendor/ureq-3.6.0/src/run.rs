@@ -174,7 +174,8 @@ fn call_run(
         debug!("{:?}", r);
     }
 
-    let call = match send_request(call, &mut connection, timings)? {
+    let forward_authority = config.forward_proxy_authority(&uri);
+    let call = match send_request(call, &mut connection, timings, forward_authority)? {
         SendRequestResult::Await100(call) => match await_100(call, &mut connection, timings)? {
             Await100Result::SendBody(call) => send_body(call, body, &mut connection, timings)?,
             Await100Result::RecvResponse(call) => call,
@@ -424,14 +425,41 @@ fn send_request(
     mut call: Call<SendRequest>,
     connection: &mut Connection,
     timings: &mut CallTimings,
+    mut forward_authority: Option<&str>,
 ) -> Result<SendRequestResult, Error> {
     loop {
         if call.can_proceed() {
             break;
         }
 
-        let buffers = connection.buffers();
-        let amount = call.write(buffers.output())?;
+        let output = connection.buffers().output();
+        let amount = if let Some(authority) = forward_authority.take() {
+            // Reserve room in the first write for the scheme and authority. The
+            // protocol state and headers still use the original target URI.
+            let scheme = b"http://";
+            let prefix_len = scheme.len() + authority.len();
+            let capacity = output.len().saturating_sub(prefix_len);
+            let target_start = call.method().as_str().len() + 1;
+            let amount = call.write(&mut output[..capacity])?;
+            if !output
+                .get(target_start..amount)
+                .is_some_and(|target| target.starts_with(b"/"))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid HTTP proxy request target",
+                )
+                .into());
+            }
+            output.copy_within(target_start..amount, target_start + prefix_len);
+            let authority_start = target_start + scheme.len();
+            output[target_start..authority_start].copy_from_slice(scheme);
+            output[authority_start..target_start + prefix_len]
+                .copy_from_slice(authority.as_bytes());
+            amount + prefix_len
+        } else {
+            call.write(output)?
+        };
         let timeout = timings.next_timeout(Timeout::SendRequest);
         connection.transmit_output(amount, timeout)?;
     }

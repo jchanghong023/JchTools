@@ -40,13 +40,27 @@ fn media_prefix_is_encoded_and_multiline_inline_code_is_untouched() {
         "content": "before `literal\n![代码](image_0.png)` after\n![图](image_0.png)",
         "images": [{"image_index": 0, "format": "png", "data_base64": "aGVsbG8="}]
     }));
-    let output = parse_document_response(&envelope, "a_(1)%#").unwrap();
+    let output = parse_document_response(&envelope, "a_(1)%#\u{7f}\u{85}").unwrap();
     assert_eq!(
         output.markdown,
-        "before `literal\n![代码](image_0.png)` after\n![图](a_%281%29%25%23/image_0.png)"
+        "before `literal\n![代码](image_0.png)` after\n![图](a_%281%29%25%23%7F%C2%85/image_0.png)"
     );
     assert_eq!(output.media.len(), 1);
-    assert_eq!(output.media[0].relative, "a_(1)%#/image_0.png");
+    assert_eq!(output.media[0].relative, "a_(1)%#\u{7f}\u{85}/image_0.png");
+}
+
+#[test]
+fn indented_code_is_literal_but_indent_in_an_open_paragraph_is_not_code() {
+    let envelope = response(&json!({
+        "content": "# Heading\n    ![code](image_0.png)\n\t![tab](image_0.png)\n\n>     ![quote code](image_0.png)\n\nreal paragraph\n    ![inline](image_0.png)\n\n![real](image_0.png)",
+        "images": [{"image_index": 0, "format": "png", "data": [7]}]
+    }));
+    let output = parse_document_response(&envelope, "media").unwrap();
+    assert_eq!(
+        output.markdown,
+        "# Heading\n    ![code](image_0.png)\n\t![tab](image_0.png)\n\n>     ![quote code](image_0.png)\n\nreal paragraph\n    ![inline](media/image_0.png)\n\n![real](media/image_0.png)"
+    );
+    assert_eq!(output.media[0].bytes, [7]);
 }
 
 // 覆盖 T-14/T-17：转义图片标记和反引号都是正文字符，不产生图片或代码跨度。
@@ -883,13 +897,13 @@ fn image_bytes_fallback_variants() {
 }
 
 #[test]
-fn media_directory_control_chars_are_skipped() {
+fn media_directory_control_chars_are_encoded_without_changing_media_path() {
     let envelope = response(&json!({
         "content": "![图](image_0.png)",
         "images": [{"image_index": 0, "format": "png", "data_base64": "aGVsbG8="}]
     }));
     let output = parse_document_response(&envelope, "a\u{1}b(c)").unwrap();
-    assert_eq!(output.markdown, "![图](ab%28c%29/image_0.png)");
+    assert_eq!(output.markdown, "![图](a%01b%28c%29/image_0.png)");
     assert_eq!(output.media[0].relative, "a\u{1}b(c)/image_0.png");
 }
 

@@ -60,7 +60,7 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         fs::create_dir_all(stage.path().join("sub (1)/child")).unwrap();
         fs::write(stage.path().join("sub (2)"), b"incoming file").unwrap();
         let renames =
-            plan_directory_renames(&Control::default(), stage.path(), root.path(), &mut HashSet::new()).unwrap();
+            plan_test_directories(stage.path(), root.path()).unwrap();
         assert_eq!(
             mapped_entry_rel(&renames, "sub/child/payload.txt"),
             Some("sub (3)/child/payload.txt".to_string()),
@@ -142,8 +142,19 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         fs::create_dir_all(root.path().join("repo/.git")).unwrap();
         fs::write(root.path().join("repo/keep.txt"), b"original").unwrap();
         fs::create_dir_all(stage.path().join("repo/sub")).unwrap();
+        let system = root.path().join("win");
+        fs::write(&system, b"do not probe past system boundary").unwrap();
+        fs::create_dir_all(stage.path().join("win/blocked")).unwrap();
+        let mut git = GitBoundaries::default();
+        git.protect_synthetic_system(&system).unwrap();
+        let scoped = plan_directory_renames(
+            &Control::default(), stage.path(), root.path(), root.path(),
+            &mut DestinationParents::default(), &mut git, &HashSet::new(),
+        ).unwrap();
+        assert_eq!(mapped_entry_rel(&scoped, "win/blocked"), None);
+        fs::remove_dir_all(stage.path().join("win")).unwrap();
         let renames =
-            plan_directory_renames(&Control::default(), stage.path(), root.path(), &mut HashSet::new()).unwrap();
+            plan_test_directories(stage.path(), root.path()).unwrap();
         assert_eq!(
             mapped_entry_rel(&renames, "repo/sub/member.txt"),
             Some("repo (1)/sub/member.txt".to_string())
@@ -157,7 +168,7 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         fs::write(root.path().join("解压失败/old.zip"), b"old user archive").unwrap();
         fs::create_dir(stage.path().join(QUARANTINE_DIR_NAME)).unwrap();
         let renames =
-            plan_directory_renames(&Control::default(), stage.path(), root.path(), &mut HashSet::new()).unwrap();
+            plan_test_directories(stage.path(), root.path()).unwrap();
         assert_eq!(
             mapped_entry_rel(&renames, "解压失败/new.zip"),
             Some("解压失败 (1)/new.zip".to_string()),
@@ -178,7 +189,7 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
         fs::write(root.path().join("a"), b"occupier").unwrap();
         fs::create_dir_all(stage.path().join("a/b/c")).unwrap();
         let renames =
-            plan_directory_renames(&Control::default(), stage.path(), root.path(), &mut HashSet::new()).unwrap();
+            plan_test_directories(stage.path(), root.path()).unwrap();
         assert_eq!(
             mapped_entry_rel(&renames, "a/b/c/member.txt"),
             Some("a (1)/b/c/member.txt".to_string())
@@ -293,7 +304,7 @@ fn destination_scope_applies_hidden_and_system_settings_below_selected_root() {
             &root,
             &HashMap::new(),
             &HashMap::new(),
-            &rules::build_exclusions("").unwrap(),
+            &DestinationParents::default(),
             &mut GitBoundaries::default(),
         )
         .unwrap();

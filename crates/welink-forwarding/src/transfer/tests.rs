@@ -112,7 +112,7 @@ fn confirmed(receipt: &mut UploadConfirmation<'_>, path: &Path) -> bool {
         .unwrap()
 }
 
-/// 未确认包含两种结果：继续等待，或日志无法归属本次上传。
+/// 未确认包括继续等待、收到拒绝或日志无法归属本次上传。
 fn not_confirmed(receipt: &mut UploadConfirmation<'_>, path: &Path) -> bool {
     !matches!(
         receipt.read(path, Instant::now() + Duration::from_secs(2)),
@@ -290,10 +290,15 @@ fn forwarding_confirmation_rejects_other_files_failures_and_incomplete_transfers
     );
     assert!(not_confirmed(&mut other, &log));
 
-    // 本批 STOR 之后的失败回执不确认。
+    // 本批 STOR 之后的明确失败回执应报告拒绝及其 FTP 状态码。
     let mut failed = UploadConfirmation::start(&log, BATCH).unwrap();
     append(&log, format!("{target}451 Local error.\r\n"));
-    assert!(not_confirmed(&mut failed, &log));
+    assert_eq!(
+        failed
+            .read_receipt(&log, Instant::now() + Duration::from_secs(2))
+            .unwrap(),
+        Some(Receipt::Rejected(451))
+    );
 
     // 数据连接之后的非确认回执不确认。
     let mut closed = UploadConfirmation::start(&log, BATCH).unwrap();
@@ -683,8 +688,8 @@ fn invoke_preflight_failures_never_launch() {
 
     let missing = root.join("missing.zip");
     assert_eq!(
-        transfer.upload(&missing).unwrap_err(),
-        "GreeneTrans 待发包路径不可用"
+        transfer.upload(&missing, Command::spawn).unwrap_err(),
+        ClipboardFailure::NotStarted("GreeneTrans 待发包路径不可用".into())
     );
 
     let wrong_name = root.join("other.zip");
@@ -711,7 +716,7 @@ fn invoke_preflight_failures_never_launch() {
         (
             UploadKind::Forwarding,
             &batch as &Path,
-            "无法启动 GreeneTrans，请检查受管理的客户端安装",
+            "上传在启动前已停止",
         ),
         (
             UploadKind::Clipboard,

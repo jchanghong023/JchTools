@@ -39,10 +39,12 @@ pub struct ScopeFilter<'a> {
     /// 选定根本身位于状态目录或程序目录内：整棵树按旧口径全部剪枝。
     pub root_under_special: bool,
 }
-/// X-02 单列隔离容器与用户规则；其余固定及属性保护仍按原范围剪枝。
+/// X-02：区分可报告的直接剪枝边界，不枚举被排除的后代。
 pub enum ScopePrune {
     Quarantine,
     UserExclusion,
+    Link,
+    ProtectedSystem,
     Other,
 }
 
@@ -51,38 +53,40 @@ impl ScopeFilter<'_> {
         self.prune_reason(child_rel, name, metadata).is_some()
     }
 
-    /// `name` 仅非 Windows 的点开头隐藏判定使用（P-07：产品仅在 Windows 构建）。
-    // [quality-baseline approved 2026-10-03] 平台口径参数，经用户裁定保留
-    #[cfg_attr(windows, allow(unused_variables))]
+    /// `name` 是当前目录项的最后一段，而非整个相对路径。
     pub fn prune_reason(
         &self,
         child_rel: &str,
         name: &str,
         metadata: &fs::Metadata,
     ) -> Option<ScopePrune> {
-        if self.root_under_special || fsutil::is_link(metadata) {
+        if self.root_under_special {
             return Some(ScopePrune::Other);
         }
-        for prefix in [
-            self.state_prefix.as_deref(),
-            self.exe_prefix.as_deref(),
-            self.protected_prefix.as_deref(),
+        if fsutil::is_link(metadata) {
+            return Some(ScopePrune::Link);
+        }
+        for (prefix, reason) in [
+            (self.protected_prefix.as_deref(), ScopePrune::ProtectedSystem),
+            (self.state_prefix.as_deref(), ScopePrune::Other),
+            (self.exe_prefix.as_deref(), ScopePrune::Other),
         ] {
-            if prefix.is_some_and(|p| child_rel == p || child_rel.starts_with(&format!("{p}/"))) {
-                return Some(ScopePrune::Other);
+            if prefix.is_some_and(|p| {
+                child_rel == p
+                    || child_rel
+                        .strip_prefix(p)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            }) {
+                return Some(reason);
             }
         }
-        if let Some(quarantine) = self.quarantine {
-            // C-09/X-07：「解压失败」容器按任意层级的路径组件名整树剪枝（不区分大小写）——
-            // 子目录单独解压会按 X-06 在子目录里留下隔离容器，整理父目录时同样保留，
-            // 其内容不参与去重、归类、清理，也不计入确认框清点。
-            // 容器名本身没有大小写变体，ASCII 折叠与 archive.rs 的组件名判定同口径。
-            if child_rel
-                .split('/')
-                .any(|component| component.eq_ignore_ascii_case(quarantine))
-            {
-                return Some(ScopePrune::Quarantine);
-            }
+        // C-09/X-07：只剪枝目录。父容器已剪枝，不必在每个路径上重复查找祖先。
+        if metadata.is_dir()
+            && self
+                .quarantine
+                .is_some_and(|quarantine| name.eq_ignore_ascii_case(quarantine))
+        {
+            return Some(ScopePrune::Quarantine);
         }
         // 附录 C：匹配对象没有末尾分隔符，不虚构目录形态扩大排除范围。
         if self.excluded.is_match(child_rel) {

@@ -4,7 +4,7 @@ import { AppButton, CardContent, Field, Label, Muted, PanelStyle, Surface, TextR
 
 export enum FileServerField { port, ip, path, file }
 export enum FileServerAction { save, discard, add, remove, browse, update-browse, update-revoke, update-open-folder }
-export struct FilePreset { index: int, text: string, file-status: string, endpoint: string }
+export struct FilePreset { index: int, text: string, file-status: string, endpoint: string, can-browse: bool, can-copy: bool }
 export struct FileServerView {
     status: string, network: string, configuration: string, issue: string, notice: string,
     port: string, can-copy: bool, editable: bool, can-save: bool, can-discard: bool, pending: bool,
@@ -46,7 +46,7 @@ export component FileServerPage inherits Rectangle {
                         Label { text: n == 0 ? "秒启工具箱更新包" : "OMP"; typography: TextRole.section; horizontal-stretch: 1; }
                         AppButton {
                             text: preset.index >= 0 ? "更换…" : "选择文件…";
-                            enabled: root.confirm-kind == 0 && root.view.editable;
+                            enabled: root.confirm-kind == 0 && root.view.editable && preset.can-browse;
                             clicked => { root.action(FileServerAction.update-browse, n); }
                         }
                         if preset.index >= 0: AppButton {
@@ -74,12 +74,12 @@ export component FileServerPage inherits Rectangle {
                         spacing: Design.space-sm;
                         AppButton {
                             text: "复制下载地址";
-                            enabled: root.confirm-kind == 0 && root.view.can-copy;
+                            enabled: root.confirm-kind == 0 && root.view.can-copy && preset.can-copy;
                             clicked => { root.copy(preset.index, false); }
                         }
                         AppButton {
                             text: "复制更新时间查询地址";
-                            enabled: root.confirm-kind == 0 && root.view.can-copy;
+                            enabled: root.confirm-kind == 0 && root.view.can-copy && preset.can-copy;
                             clicked => { root.copy(preset.index, true); }
                         }
                         Rectangle { horizontal-stretch: 1; }
@@ -119,7 +119,7 @@ export component FileServerPage inherits Rectangle {
                     clicked => { root.action(FileServerAction.save, 0); }
                 }
             }
-            if root.view.configuration != "": Muted { text: root.view.configuration; }
+            if root.view.configuration != "": Muted { text: root.view.configuration; wrap: char-wrap; }
             if root.view.issue != "": Label { text: root.view.issue; tone: Tone.error; wrap: char-wrap; }
             if root.view.notice != "": Label { text: root.view.notice; tone: Tone.success; wrap: char-wrap; }
             HorizontalLayout {
