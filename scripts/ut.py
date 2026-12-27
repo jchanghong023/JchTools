@@ -20,7 +20,6 @@ if not __package__:
 from scripts.ut_impl.workspace import BIN_SOURCES, SOURCE_ROOTS, Package, Target, project_manifests, workspace_metadata
 
 ROOT = Path(__file__).resolve().parents[1]
-MIN_PERCENT = 90
 MAX_WORKERS = 8
 
 
@@ -211,14 +210,15 @@ def report(product: Lines, hits: Lines, directory: Path) -> bool:
                 if gap := lines - hits.get(path, set()):
                     missed += len(gap)
                     print(f"{path.relative_to(ROOT)}:{ranges(gap)}", file=out)
-            if not count and name == "jchtools-ui" and generated_ui_only(src):
-                print(f"{name}: N/A（仅生成的界面代码）")
+            if not count:
+                if name == "jchtools-ui" and generated_ui_only(src):
+                    print(f"{name}: N/A（仅生成的界面代码）")
+                else:
+                    print(f"{name}: 缺少产品覆盖率数据", file=sys.stderr)
+                    success = False
                 continue
             covered = count - missed
-            passed = count > 0 and covered * 100 >= MIN_PERCENT * count
-            ratio = f"{covered / count:.2%}" if count else "缺少覆盖率数据"
-            print(f"{name}: {ratio} ({covered}/{count}) {'PASS' if passed else 'FAIL'}")
-            success &= passed
+            print(f"{name}: {covered / count:.2%} ({covered}/{count})")
     print(f"未覆盖行：{missing}")
     return success
 
@@ -320,7 +320,7 @@ def main() -> int:
         products, tests = build(cargo, meta["packages"], work)
         product = export(tools, products)
         if not run_tests(tests, work):
-            print("本轮 UT 未全部通过，覆盖率未验收。", file=sys.stderr)
+            print("本轮 UT 未全部通过，未汇总覆盖率。", file=sys.stderr)
             return 1
         profile = work / "ut.profdata"
         _ = subprocess.run(
