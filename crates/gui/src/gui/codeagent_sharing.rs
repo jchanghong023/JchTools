@@ -1570,6 +1570,8 @@ mod tests {
         assert_eq!(success().as_deref(), Some("99%"));
         let monitor_revision = state.borrow().codeagent_sharing.monitor_revision;
         apply(Command::Monitor(monitor_revision));
+        let report_revision = state.borrow().codeagent_sharing.report_revision;
+        assert!(matches!(work(), Some(Command::Names(v)) if v == report_revision));
         view.invoke_select_node_range(-5);
         assert_eq!(success().as_deref(), Some("—"));
         state.borrow_mut().codeagent_sharing.polled = Some(Instant::now());
