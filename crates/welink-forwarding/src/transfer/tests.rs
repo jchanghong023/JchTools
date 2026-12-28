@@ -345,15 +345,12 @@ fn confirmation_ignores_a_new_command_joined_to_an_unterminated_old_line() {
     let log = temp.path().join("log.txt");
     write(&log, "old log prefix without a newline: ");
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
-    // 旧日志未换行的半行会吞掉紧随其后的 STOR，其数据连接无法归属本次上传。
+    // 旧日志未换行的半行会吞掉紧随其后的 STOR，其数据连接无法确认本次上传。
     append(
         &log,
         format!("STOR {BATCH}\r\n150 Opening data connection.\r\n{DONE}"),
     );
-    let error = receipt
-        .read_receipt(&log, Instant::now() + Duration::from_secs(1))
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(not_confirmed(&mut receipt, &log));
 
     // 先结束旧半行后，全新的本批事务才能确认。
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
@@ -395,33 +392,51 @@ fn confirmation_tracks_an_observed_empty_replacement_without_reusing_previous_st
 }
 
 #[test]
-fn forwarding_receipt_does_not_confirm_a_foreign_226_after_the_target_stor() {
+fn forwarding_receipt_ignores_a_late_226_and_confirms_its_own_data_connection() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
     write(&log, "previous session\n");
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
     append(&log, format!("STOR {BATCH}\r\n"));
     assert!(not_confirmed(&mut receipt, &log));
-    // 本批 STOR 之后、数据连接之前出现的 226 属于其他上传者，不能确认本批。
+    // 客户端按缓冲成批落盘，上一次尝试迟到的 226 会落在本批 STOR 之后；
+    // 没有本批的数据连接就不能确认，也不能因此判为无法归属而中断重试。
     append(&log, DONE);
-    let error = receipt
-        .read_receipt(&log, Instant::now() + Duration::from_secs(1))
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(not_confirmed(&mut receipt, &log));
+    append(&log, format!("150 Opening data connection.\r\n{DONE}"));
+    assert!(confirmed(&mut receipt, &log));
 }
 
 #[test]
-fn forwarding_receipt_rejects_a_foreign_226_for_an_open_transaction() {
+fn forwarding_receipt_ignores_a_226_for_an_unrelated_data_connection() {
     let temp = tempdir().unwrap();
     let log = temp.path().join("log.txt");
-    // 快照之前已有其他上传者的数据连接在途，其 226 不能归属到本批。
+    // 快照之前已有其他上传者的数据连接在途，其回执不能确认本批。
     write(&log, "150 Opening data connection for other.zip.\r\n");
     let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
     append(&log, format!("STOR {BATCH}\r\n{DONE}"));
-    let error = receipt
-        .read_receipt(&log, Instant::now() + Duration::from_secs(1))
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(not_confirmed(&mut receipt, &log));
+}
+
+#[test]
+fn forwarding_receipt_accepts_a_listing_before_the_batch_overwrite() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "previous session\n");
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    // 目标位置已有同名文件时客户端先列目录再覆盖，列举回执不属于本批事务。
+    append(
+        &log,
+        format!(
+            "状态: 读取目录列表...\r\n命令: MLSD\r\n\
+             响应: 150 File status okay; about to open data connection.\r\n\
+             响应: 226 Closing data connection.\r\n命令: PASV\r\n\
+             响应: 227 Entering Passive Mode (10,116,156,104,31,157)\r\n\
+             命令: STOR {BATCH}\r\n\
+             响应: 150 File status okay; about to open data connection.\r\n{DONE}"
+        ),
+    );
+    assert!(confirmed(&mut receipt, &log));
 }
 
 #[test]
@@ -446,7 +461,7 @@ fn forwarding_upload_preserves_the_batch_when_only_a_foreign_226_follows_its_sto
     );
     assert_eq!(
         result.unwrap_err(),
-        "无法核实本次 GreeneTrans 新日志，待发包已保留"
+        "GreeneTrans 上传确认超时，待发包已保留"
     );
     assert!(!stopped.load(Ordering::SeqCst));
     assert_eq!(fs::read(&zip).unwrap(), b"archive");

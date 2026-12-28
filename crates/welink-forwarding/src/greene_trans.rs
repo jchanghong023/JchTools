@@ -335,6 +335,9 @@ impl Transfer {
                 os_code = error.raw_os_error(),
             ),
         };
+        // 转发批次复用同一个不可变 ZIP，日志里会出现本批重试或目录列举的
+        // 旧事务；红区粘贴板每次内容不同，必须保持严格归属。
+        receipt.receipt.reusable_batch = forwarding_mode;
         let Some(batch_directory) = zip.parent() else {
             failed!(
                 NotStarted,
@@ -639,6 +642,7 @@ struct ClipboardReceipt {
     transfer: bool,
     data_open: bool,
     terminal: Option<Receipt>,
+    reusable_batch: bool,
 }
 
 impl ClipboardReceipt {
@@ -648,6 +652,10 @@ impl ClipboardReceipt {
             return Ok(());
         }
         let line = clipboard_protocol_record(line);
+        if self.reusable_batch {
+            self.scan_reusable_batch(line, filename);
+            return Ok(());
+        }
         if data_command().is_match(line) {
             // 允许既有客户端的时间/标签前缀，但一次只接受一条完整的目标 STOR。
             if self.transfer || line.strip_prefix(b"STOR ") != Some(filename) {
@@ -684,6 +692,43 @@ impl ClipboardReceipt {
         }
         Ok(())
     }
+
+    /// 转发批次：客户端覆盖已存在的同名文件前会先列目录，日志又按缓冲成批落盘，
+    /// 因此观察窗口里可能出现旧事务的命令与回执。只有本批 STOR 之后的数据连接
+    /// 与其 226 才能确认本批，其余一律忽略；缺少数据连接的 226 不属于本批。
+    fn scan_reusable_batch(&mut self, line: &[u8], filename: &[u8]) {
+        if write_command().is_match(line) {
+            if line.strip_prefix(b"STOR ") == Some(filename) {
+                self.transfer = true;
+                self.data_open = false;
+                self.terminal = None;
+            }
+            return;
+        }
+        if !self.transfer || self.terminal.is_some() {
+            return;
+        }
+        match line {
+            b"226 Transfer complete." if self.data_open => {
+                self.terminal = Some(Receipt::Confirmed);
+            }
+            [b'1', b'2', b'5', b' ', ..] | [b'1', b'5', b'0', b' ', ..] => {
+                self.data_open = true;
+            }
+            [a @ (b'4' | b'5'), b @ b'0'..=b'9', c @ b'0'..=b'9', b' ', ..]
+                if !self.data_open
+                    && matches!(
+                        &line[..3],
+                        b"425" | b"450" | b"451" | b"452" | b"532" | b"550" | b"552" | b"553"
+                    ) =>
+            {
+                let code =
+                    u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
+                self.terminal = Some(Receipt::Rejected(code));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn clipboard_protocol_record(line: &[u8]) -> &[u8] {
@@ -705,6 +750,15 @@ fn clipboard_protocol_record(line: &[u8]) -> &[u8] {
 
 fn unattributable_log() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "无法核实本次 GreeneTrans 日志")
+}
+
+fn write_command() -> &'static BytesRegex {
+    static COMMAND: LazyLock<BytesRegex> = LazyLock::new(|| {
+        regex_literal(BytesRegex::new(
+            r"(?-u)\b(STOR|STOU|APPE)(?:[ \t]+([^\s]+)|[\s]|$)",
+        ))
+    });
+    &COMMAND
 }
 
 fn ftp_reply() -> &'static BytesRegex {
@@ -766,7 +820,9 @@ struct UploadConfirmation<'a> {
 impl<'a> UploadConfirmation<'a> {
     #[cfg(test)]
     fn start(path: &Path, filename: &'a str) -> io::Result<Self> {
-        Self::at_boundary(path, filename, false)
+        let mut receipt = Self::at_boundary(path, filename, false)?;
+        receipt.receipt.reusable_batch = true;
+        Ok(receipt)
     }
 
     fn at_boundary(path: &Path, filename: &'a str, check_boundary: bool) -> io::Result<Self> {

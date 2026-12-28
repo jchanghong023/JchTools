@@ -142,6 +142,9 @@ fn select<T>(
     if committed(&destination, group)? {
         return Ok(destination);
     }
+    if metadata(&destination)?.is_some_and(|meta| meta.is_dir()) && is_empty_directory(&destination)? {
+        fs::remove_dir(&destination).map_err(failed)?;
+    }
     let lease_path = root.join(format!(".legacy-{name}.lock"));
     if LEGACY.lock().map_err(failed)?.contains_key(&lease_path) {
         return Ok(root.to_path_buf());
@@ -234,6 +237,11 @@ fn committed(destination: &Path, group: Group) -> Result<bool, String> {
     let Some(meta) = metadata(destination)? else { return Ok(false) };
     let marker = destination.join(MARKER);
     if !meta.is_dir() || !metadata(&marker)?.is_some_and(|meta| meta.is_file()) {
+        // 迁移记录被清理后目标目录可能只剩空壳，里面没有业务数据，可以丢弃重建；
+        // 有内容的目录归属不明，仍然拒绝。
+        if meta.is_dir() && is_empty_directory(destination)? {
+            return Ok(false);
+        }
         return Err(failed("目标数据存在但未确认迁移提交"));
     }
     let record = fs::read_to_string(marker).map_err(failed)?;
@@ -246,6 +254,11 @@ fn committed(destination: &Path, group: Group) -> Result<bool, String> {
         }
     }
     Ok(true)
+}
+
+fn is_empty_directory(path: &Path) -> Result<bool, String> {
+    let mut entries = fs::read_dir(path).map_err(failed)?;
+    entries.next().transpose().map_err(failed).map(|entry| entry.is_none())
 }
 
 fn source_has_primary(root: &Path, group: Group) -> Result<bool, String> {

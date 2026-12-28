@@ -131,10 +131,11 @@ fn old_active_writer_and_interrupted_publish_preserve_original_and_retry_after_r
 fn groups_do_not_select_uncommitted_targets_or_missing_sqlite_with_wal() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    // 记录缺失的空目标目录没有业务数据：读取回退到原件，写入丢弃空壳后照常提交。
     fs::create_dir(root.join("config")).unwrap();
-    assert!(read_group_dir(root, Group::Config).is_err());
-    assert!(group_dir(root, Group::Config).is_err());
-    fs::remove_dir(root.join("config")).unwrap();
+    assert_eq!(read_group_dir(root, Group::Config).unwrap(), root);
+    assert_ne!(group_dir(root, Group::Config).unwrap(), root);
+    fs::remove_dir_all(root.join("config")).unwrap();
     fs::write(root.join("config.sqlite3-wal"), b"orphan transaction").unwrap();
     assert!(group_dir(root, Group::Config).is_err());
     assert!(!root.join("config.sqlite3").exists());
@@ -143,6 +144,32 @@ fn groups_do_not_select_uncommitted_targets_or_missing_sqlite_with_wal() {
     let new_group = group_dir(root, Group::CrossClipboard).unwrap();
     assert_ne!(new_group, root);
     assert!(!new_group.join("cross-clipboard.json").exists());
+}
+
+#[test]
+fn empty_uncommitted_destination_is_discarded_and_migrated_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let destination = root.join("data/cross-clipboard");
+    fs::create_dir_all(&destination).unwrap();
+    fs::write(root.join("cross-clipboard.json"), b"last-ack").unwrap();
+    // 只剩空目录本身时丢弃后重新迁移，不能永久判为不可用。
+    assert_eq!(read_group_dir(root, Group::CrossClipboard).unwrap(), root);
+    let selected = group_dir(root, Group::CrossClipboard).unwrap();
+    assert_eq!(selected, destination);
+    assert_eq!(fs::read(selected.join("cross-clipboard.json")).unwrap(), b"last-ack");
+    assert!(selected.join(MARKER).is_file());
+
+    // 有内容但没有迁移记录的目标目录仍属归属不明，不覆盖也不丢弃。
+    let other = tempfile::tempdir().unwrap();
+    let other_root = other.path();
+    let unknown = other_root.join("data/cross-clipboard");
+    fs::create_dir_all(&unknown).unwrap();
+    fs::write(unknown.join("cross-clipboard.json"), b"unknown").unwrap();
+    assert!(group_dir(other_root, Group::CrossClipboard)
+        .unwrap_err()
+        .contains("目标数据存在但未确认迁移提交"));
+    assert_eq!(fs::read(unknown.join("cross-clipboard.json")).unwrap(), b"unknown");
 }
 
 #[test]
