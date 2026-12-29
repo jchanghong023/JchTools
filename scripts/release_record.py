@@ -17,20 +17,20 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "jchanghong023/JchTools"
-WORKFLOW = ".github/workflows/release.yml"
 XBERG_SOURCE = "https://api.github.com/repos/jchanghong023/xberg/releases/latest"
 RECORD_NAME = "release-record.json"
 INSTALLER_PREFIX = "秒启工具箱-安装版-x64-"
 VERIFY_GROUP = re.compile(r"verify[0-9a-f]{8,32}")
-DECIMAL_ID = re.compile(r"[1-9][0-9]{0,19}")
 VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})")
 SUFFIX = re.compile(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)-([0-9]{8}-[0-9]{6})")
 SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 RELEASE_ID = re.compile(r"[0-9a-f]{32}")
 CNB_LOCAL_ORIGIN = "cnb-local"
-GITHUB_IDENTITY_FIELDS = ("repository", "workflow_ref", "run_id", "run_attempt")
-CNB_IDENTITY_FIELDS = ("origin", "release_id", "cnb_previous_index")
+GITHUB_LOCAL_ORIGIN = "github-local"
+GITHUB_IDENTITY_FIELDS = ("repository", "github_release_id", "github_previous", "supersede")
+CNB_IDENTITY_FIELDS = ("release_id", "cnb_previous_index")
+LEGACY_FIELDS = frozenset(("workflow_ref", "run_id", "run_attempt", "workflow_run", "workflow_attempt"))
 TARGET = "x86_64-pc-windows-msvc"
 MAX_VERSION_PART = 0xFFFFFFFF
 parse_json: Callable[[str | bytes], object] = json.loads
@@ -75,12 +75,6 @@ def number(value: object) -> int:
         message = "发布记录或服务器返回数据缺少整数字段。"
         raise TypeError(message)
     return value
-
-
-def identifier(value: object) -> str:
-    result = text(value)
-    require(DECIMAL_ID.fullmatch(result), "发布运行编号和尝试编号必须为正整数。")
-    return result
 
 
 def version_key(version: str) -> tuple[int, int, int]:
@@ -131,9 +125,9 @@ class Record:
     installer: str
     expected: Digest
     commit: str
-    run_id: str
-    run_attempt: str
-    workflow_ref: str
+    github_release_id: str = ""
+    github_previous: str = ""
+    supersede: str = ""
     release_id: str = ""
     cnb_previous_index: str = ""
 
@@ -146,8 +140,7 @@ class Record:
         return f"秒启工具箱 {self.suffix}"
 
     def identity(self) -> dict[str, object]:
-        source = ({"release_id": self.release_id} if self.release_id
-                  else {"run_id": self.run_id, "run_attempt": self.run_attempt})
+        source = {"release_id": self.release_id} if self.release_id else {"github_release_id": self.github_release_id}
         return {"version": self.version, "commit": self.commit, "installer": self.installer,
                 "record_sha256": self.seal, "size": self.expected.size, "sha256": self.expected.sha256, **source}
 
@@ -168,31 +161,39 @@ def load_record(path: Path, installer: Path, group: str | None = None, *, local_
     require(name == f"{INSTALLER_PREFIX}{suffix}.exe", "记录中的原件文件名不符。")
     require(data.get("configuration") == "Release" and data.get("perf_tracing") is False, "不是 Release 原件。")
     require(data.get("target") == TARGET, "原件并非 Windows x64 MSVC 目标。")
-    commit = run_id = attempt = workflow = release_id = previous_index = ""
+    require(LEGACY_FIELDS.isdisjoint(data), "不接受旧工作流运行记录。")
+    commit = github_id = previous = supersede = release_id = previous_index = ""
     if local_cnb:
         require(group is None, "CNB 本机正式记录不能用于隔离发布。")
         commit, release_id, previous_index = validate_cnb_official(data)
     elif group is None:
-        commit, run_id, attempt, workflow = validate_official(data)
+        commit, github_id, previous, supersede = validate_official(data, version)
     else:
         require(data.get("verify_group") == group
-                and not any(key in data for key in (*CNB_IDENTITY_FIELDS, *GITHUB_IDENTITY_FIELDS)),
+                and not any(key in data for key in ("origin", *CNB_IDENTITY_FIELDS, *GITHUB_IDENTITY_FIELDS)),
                 "隔离组不符；禁止混用正式和隔离记录。")
     record = Record(hashlib.sha256(raw).hexdigest(), version, suffix, name,
-                    Digest.parse(package.get("size_bytes"), package.get("sha256")), commit, run_id, attempt, workflow,
-                    release_id, previous_index)
+                    Digest.parse(package.get("size_bytes"), package.get("sha256")), commit,
+                    github_release_id=github_id, github_previous=previous, supersede=supersede,
+                    release_id=release_id, cnb_previous_index=previous_index)
     record.verify_installer(installer)
     return record
 
 
-def validate_official(data: dict[str, object]) -> tuple[str, str, str, str]:
-    require(data.get("repository") == REPOSITORY and "verify_group" not in data
-            and not any(key in data for key in CNB_IDENTITY_FIELDS),
-            "不是本仓 GitHub 正式发布记录。")
-    workflow = text(data.get("workflow_ref"))
-    require(workflow.startswith(f"{REPOSITORY}/{WORKFLOW}@refs/heads/"), "记录不是正式发布分支工作流生成。")
-    commit = validate_formal_build(data)
-    return commit, identifier(data.get("run_id")), identifier(data.get("run_attempt")), workflow
+def validate_official(data: dict[str, object], version: str) -> tuple[str, str, str, str]:
+    require(data.get("origin") == GITHUB_LOCAL_ORIGIN and data.get("repository") == REPOSITORY
+            and "verify_group" not in data and not any(key in data for key in CNB_IDENTITY_FIELDS),
+            "不是本仓 GitHub 本机正式发布记录。")
+    github_id = text(data.get("github_release_id"))
+    require(RELEASE_ID.fullmatch(github_id), "GitHub 本机发布身份无效。")
+    previous = text(data.get("github_previous"))
+    require(SHA256_PATTERN.fullmatch(previous), "GitHub 前序快照摘要无效。")
+    supersede = "" if data.get("supersede") == "" else text(data.get("supersede"))
+    if supersede.startswith("v"):
+        require(version_key(suffix_version(supersede[1:])) < version_key(version), "只能替代较低版本的草稿。")
+    elif supersede:
+        require(RELEASE_ID.fullmatch(supersede) and supersede != github_id, "被替代的 GitHub 本机身份无效。")
+    return validate_formal_build(data), github_id, previous, supersede
 
 
 def validate_cnb_official(data: dict[str, object]) -> tuple[str, str, str]:

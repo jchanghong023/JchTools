@@ -10,19 +10,18 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from scripts.release_record import (
-    CNB_IDENTITY_FIELDS,
     COMMIT,
-    GITHUB_IDENTITY_FIELDS,
     INSTALLER_PREFIX,
+    LEGACY_FIELDS,
     RECORD_NAME,
     RELEASE_ID,
     ROOT,
     SHA256_PATTERN,
     Digest,
     digest,
-    identifier,
     load_record,
     mapping,
+    number,
     parse_json,
     require,
     suffix_version,
@@ -123,10 +122,11 @@ def confirm_delivery(
     """只在相应渠道确认正式交付后调用；原安装包和构建记录保持不变."""
     original = record.identity()
     delivery: dict[str, object] = {"channel": channel, "status": SUCCESS, "result": result, "url": url}
+    validate_original(original, channel)
     journal.event(DELIVERY_STAGE, CONFIRMED, original=original, build=SUCCESS, delivery=delivery, summary=SUMMARY_NAME)
     path = journal.path.with_name(SUMMARY_NAME)
     try:
-        write_summary(path, summary(journal.path, digest(journal.path).sha256, original, delivery, root=ROOT))
+        write_summary(path, link_journal(journal.path, record=record))
         print(f"正式交付证据：{path}", flush=True)
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         message = (
@@ -146,15 +146,9 @@ def validate_original(original: dict[str, object], channel: object) -> None:
     )
     _ = Digest.parse(original.get("size"), original.get("sha256"))
     require(SHA256_PATTERN.fullmatch(text(original.get("record_sha256"))), "日志缺少有效的原记录摘要。")
-    if channel == "github":
-        _ = identifier(original.get("run_id")), identifier(original.get("run_attempt"))
-        require(not any(key in original for key in CNB_IDENTITY_FIELDS), "不能把 CNB 原件关联到 GitHub。")
-    else:
-        require(
-            RELEASE_ID.fullmatch(text(original.get("release_id")))
-            and not any(key in original for key in GITHUB_IDENTITY_FIELDS),
-            "日志缺少有效的 CNB 原件身份。",
-        )
+    local_id = "github_release_id" if channel == "github" else "release_id"
+    require(original.keys() == {"version", "commit", "installer", "record_sha256", "size", "sha256", local_id}
+            and RELEASE_ID.fullmatch(text(original.get(local_id))), "日志中的本机原件身份与渠道不符。")
 
 
 def _note_channels(row: dict[str, object], stage: object, channels: set[str]) -> None:
@@ -165,12 +159,23 @@ def _note_channels(row: dict[str, object], stage: object, channels: set[str]) ->
             channels.add("cnb")
         elif stage == "GitHub" or stage.startswith("GitHub "):
             channels.add("github")
-    if any(key in row for key in ("run_id", "run_attempt", "workflow_run", "workflow_attempt")):
+
+
+def _note_identity(row: dict[str, object], channels: set[str], identities: dict[str, object]) -> None:
+    require(LEGACY_FIELDS.isdisjoint(row), "不接受旧工作流交付日志。")
+    if "github_release_id" in row:
         channels.add("github")
-    # GitHub 事件也记录 release_id，但它是远端发布的数字编号。
-    release_id = row.get("release_id")
-    if isinstance(release_id, str) and RELEASE_ID.fullmatch(release_id):
-        channels.add("cnb")
+    if "release_id" in row:
+        # GitHub 远端编号是整数；CNB 本机编号是 32 位十六进制字符串。
+        release_id = row["release_id"]
+        if isinstance(release_id, str) and RELEASE_ID.fullmatch(release_id):
+            channels.add("cnb")
+        else:
+            require(number(release_id) > 0, "GitHub 远端发布编号无效。")
+            channels.add("github")
+    for key in ("github_release_id", "release_id", "record_sha256"):
+        if key in row:
+            require(identities.setdefault(key, row[key]) == row[key], f"日志中的 {key} 身份冲突。")
 
 
 def link_journal(journal: Path, *, root: Path = ROOT, record: Record | None = None) -> dict[str, object]:
@@ -179,6 +184,7 @@ def link_journal(journal: Path, *, root: Path = ROOT, record: Record | None = No
     original: dict[str, object] | None = None
     delivery: dict[str, object] | None = None
     journal_channels: set[str] = set()
+    identities: dict[str, object] = {}
     for line in raw.decode("utf-8-sig").split("\n"):
         if not line.strip():
             continue
@@ -188,6 +194,7 @@ def link_journal(journal: Path, *, root: Path = ROOT, record: Record | None = No
         state = row.pop("state", None)
         _ = row.pop("utc", None)
         _note_channels(row, stage, journal_channels)
+        _note_identity(row, journal_channels, identities)
         if stage == "原件" and state == CONFIRMED:
             require(original is None, "日志包含多个正式原件身份。")
             original = row
@@ -222,7 +229,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="离线关联正式交付日志与本机 UT、静态检查报告。", allow_abbrev=False)
     _ = parser.add_argument("journal", type=Path, help="可信发布日志 delivery.jsonl，不是预检日志")
     _ = parser.add_argument("--output", type=Path, help="新建独立 JSON 摘要；默认写到标准输出")
-    _ = parser.add_argument("--record", type=Path, help="可选：同时核对下载的原 release-record.json")
+    _ = parser.add_argument("--record", type=Path, help="可选：同时核对本机原件的 release-record.json")
     _ = parser.add_argument("--installer", type=Path, help="与 --record 一并提供原安装包")
     _ = parser.add_argument("--cnb", action="store_true", help="提供的是 CNB 本机正式原件，而非 GitHub 原件")
     args = parser.parse_args(namespace=Arguments())

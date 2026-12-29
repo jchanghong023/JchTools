@@ -6,16 +6,13 @@ import argparse
 import base64
 import hashlib
 import json
-import msvcrt
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tomllib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,12 +29,12 @@ from scripts.release_cnb import (
     STAMP,
     Index,
     Maven,
-    child_environment,
     group_id,
     read_index,
     release_file,
 )
 from scripts.release_evidence import SummaryError, confirm_delivery
+from scripts.release_local import app_version, child_environment, executable, invoke_package, publish_lock
 from scripts.release_record import (
     CNB_LOCAL_ORIGIN,
     INSTALLER_PREFIX,
@@ -61,23 +58,12 @@ from scripts.release_record import (
 from scripts.windows_network import https_environment
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
-
     from scripts.release_record import Record
 
 
 OPERATIONS = (OSError, RuntimeError, subprocess.SubprocessError)
 SENDER_ARTIFACT = "jchsend-centos7-x86_64"
 SENDER_NAME = "jchsend"
-_parse_toml: Callable[[str], object] = tomllib.loads
-
-
-def executable(name: str) -> str:
-    path = shutil.which(name)
-    if not path:
-        message = f"找不到 {name}，请安装后加入 PATH。"
-        raise RuntimeError(message)
-    return path
 
 
 def login_password() -> bytes:
@@ -122,35 +108,10 @@ def assets_cached() -> bool:
         return False
 
 
-def app_version() -> str:
-    manifest = mapping(_parse_toml((ROOT / "Cargo.toml").read_text(encoding="utf-8")))
-    version = text(mapping(mapping(manifest.get("workspace")).get("package")).get("version"))
-    _ = version_key(version)
-    return version
-
-
-def invoke_package(destination: Path, options: list[str], *, debug: bool = False) -> None:
-    # 仅供构建脚本查询上游依赖的发布元数据；匿名配额充足时无需提供。
-    environment = child_environment(keep=frozenset({"GITHUB_TOKEN"}))
-    for key in ("JCHTOOLS_CNB_VERIFY_GROUP", "GITHUB_OUTPUT"):
-        _ = environment.pop(key, None)
-    if debug:
-        # 默认快速包不生成调试符号，保留增量缓存、断言和性能日志。
-        environment["CARGO_PROFILE_DEV_DEBUG"] = "0"
-        if assets_cached():
-            options.append("-Offline")
-    _ = subprocess.run(
-        [shutil.which("pwsh.exe") or executable("powershell.exe"), "-NoProfile", "-NonInteractive",
-         "-ExecutionPolicy", "RemoteSigned", "-File", str(ROOT / "scripts/package-windows.ps1"),
-         *options, "-DestinationRoot", str(destination)],
-        cwd=ROOT,
-        env=environment,
-        check=True,
-    )
-
-
 def build(work: Path, group: str | None, *, debug: bool) -> Path:
     options = ["-Debug"] if debug else ["-ExpectedVersion", app_version()]
+    if debug and assets_cached():
+        options.append("-Offline")
     if group is not None:
         options.extend(("-VerifyCnbGroup", group))
     invoke_package(work, options, debug=debug)
@@ -455,21 +416,6 @@ class CnbRelease:
             self.journal.event("隔离联调", "CNB 上传与索引已确认；未操作正式指向", group=self.repo.verify_group)
 
 
-@contextmanager
-def publish_lock(group: str) -> Generator[None]:
-    # 放在机器级目录：不同工作树也不能同时写同一个发布组。
-    directory = Path(os.environ["PROGRAMDATA"]) / "JchTools" / "publisher"
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / f"cnb-{group}.lock").open("a+b") as stream:
-        _ = stream.seek(0)
-        try:
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as error:
-            message = f"{group} 已有发布任务或独占不可确认，请串行操作。"
-            raise RuntimeError(message) from error
-        yield
-
-
 class Arguments(argparse.Namespace):
     release: bool = False
     include_linux: bool = False
@@ -513,7 +459,7 @@ def parse_arguments() -> Arguments:
 
 
 def run_release(args: Arguments, work: Path, journal: Journal) -> None:
-    with publish_lock(group_id(args.verify_group)):
+    with publish_lock(f"cnb-{group_id(args.verify_group)}"):
         installer = args.installer or args.repair_index
         if args.record is not None:
             if installer is None:
@@ -564,7 +510,7 @@ def main() -> None:
             run_release(args, work, journal)
         else:
             repo = Maven(args.verify_group, credentials(), journal)
-            with publish_lock(repo.group):
+            with publish_lock(f"cnb-{repo.group}"):
                 publish_debug(repo, scratch)
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as error:
         journal.event("发布尝试", "未完成；已写入状态以远端回读为准", error=str(error))

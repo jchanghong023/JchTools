@@ -9,6 +9,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from scripts.release_local import child_environment
 from scripts.release_record import Digest, mapping, parse_json, require, text, version_key
 from scripts.windows_network import https_environment, system_curl
 
@@ -31,15 +32,8 @@ CURL = (
     "-q", "--ssl-revoke-best-effort", "--silent", "--show-error", "--proto", "=https",
     "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "120",
 )
-SECRETS = {"CNB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
-NO_SECRETS: frozenset[str] = frozenset()
 STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e]*"')
 INDEX_FIELDS = {"schema", "channel", "platform", "version", "artifact", "size", "sha256"}
-
-
-def child_environment(*, keep: frozenset[str] = NO_SECRETS) -> dict[str, str]:
-    excluded = SECRETS - keep
-    return {key: os.environ[key] for key in os.environ if key.upper() not in excluded}
 
 
 def group_id(verify_group: str | None) -> str:

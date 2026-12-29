@@ -167,7 +167,7 @@ Git 工具及跨机剪贴板优先保留 Git 和环境的显式配置，缺省�
 
 在同一干净提交上分别运行单元测试和静态检查，保留 `.tmp/` 中的报告和对应回执。正式发布确认后，`delivery.jsonl` 同目录生成 `delivery-evidence.json`，按原件提交关联本机可核对的证据，不改写 `release-record.json`。缺少对应报告、摘要不符或无法关联时标为 `NOT VERIFIED`；版本号相同不代表提交相同。发布修复须提高版本号，不能覆盖旧原件。
 
-GitHub 工作流不运行质量检查。取回本次可信交付日志后，可在保存验证报告的机器上运行 `python -m scripts.release_evidence <交付日志路径> --output <新摘要路径>`。同时提供 `--record <记录> --installer <安装包>` 可核对原件；核对 CNB 原件还需加 `--cnb`。此命令只做本地关联，不查询发布平台或重新发布。
+两个渠道均在本机保存交付证据。汇总失败不必重新发布：可在保存验证报告的机器上运行 `python -m scripts.release_evidence <交付日志路径> --output <新摘要路径>`。同时提供 `--record <记录> --installer <安装包>` 可核对原件；核对 CNB 原件还需加 `--cnb`。此命令只做本地关联，不查询发布平台或重新发布。
 
 ### CNB 安装包发布
 
@@ -192,13 +192,23 @@ GitHub 工作流不运行质量检查。取回本次可信交付日志后，可�
 
 ### GitHub 可选发布
 
-GitHub 正式发布是独立可选手动渠道，不依赖 CNB，也不阻塞 CNB；不要期待两个渠道自动具有同版或相同安装包。发布或隔离操作仍需单独授权。
+在 Windows 发布机上用 `gh auth status` 确认已登录 `github.com`。账号需具有 `jchanghong023/JchTools` 发布权限。先将要发布的提交推送到远端默认分支，并保持工作区干净。获得本次发布授权后执行：
 
-1. 从默认分支手动运行 [`release.yml`](.github/workflows/release.yml)，选择 `mode=new`，不填来源参数。工作流独立在线构建唯一安装包，输出 `formal-release-<run_id>-<run_attempt>`，内含中文名 EXE 和 `release-record.json`；记录构建来源、提交、版本、工具链、Xberg 锁、长度与 SHA-256，不把构建当作安装成功。未关联的 UT、静态检查或交付证据保持未验证。
-2. 工作流用该原件创建草稿、核对完整版本标签、附件和摘要后再公开，日志工件名为 `github-delivery-<run_id>-<run_attempt>`，日志与原件保留 90 天，请及时保存 ZIP 中的 EXE 和记录。投递中断时用 `mode=resume` 并填写原运行的 `source_run_id`、`source_run_attempt`，只续办，不重编。
-3. 仅确认无法从原运行恢复原件及记录、且获另行授权时，才用更高版本运行 `mode=new` 并填写 `supersede_tag`：前序已有 GitHub 发布时填其完整标签；已启动正式构建但无草稿时可填其 `formal-build-<完整版本>-<run>-<attempt>` 留痕名。远端仍可取原件时须正常续办，不碰旧附件或索引；获准替代的新版若续办 GitHub 投递，保留同一个 `supersede_tag`。
+```powershell
+python scripts/publish-github.py --release
+```
 
-GitHub 渠道的完成以本次工作流的原件、公开附件和摘要核对为准，不代表 CNB 已发布；反过来 CNB 成功也不代表 GitHub 已完成。
+脚本只操作 GitHub，不发布 CNB。预检仓库、权限、提交和版本后，本机复用 Cargo 编译缓存与已校验的资源，在线确认最新正式 Xberg，构建一次 Release。不要清空 `target/` 或依赖缓存。普通 [Windows 云端打包](.github/workflows/check.yml) 只生成普通构建工件，不发布，不能用于续办。
+
+安装包和 `SHA256SUMS.txt` 直接上传至草稿。核对 GitHub 报告的 EXE 长度、SHA-256 和校验清单中的实际下载名，不回下载 EXE。缺少摘要或附件有冲突时不公开。只有正式标签指向该提交、公开附件和最新版指向都确认后，才算 GitHub 发布成功。可从打包计时、上传和确认日志及命令输出查看实际耗时。
+
+保管 `.tmp/github-delivery-<唯一编号>/original/` 中的安装包和 `release-record.json`，同时保留本次及各次续办目录中的 `delivery.jsonl` 和确认后的 `delivery-evidence.json`。不要在未决期间清理或移动原件。上传中断或公开结果不确定时，在原发布机使用打印的路径：
+
+```powershell
+python scripts/publish-github.py --release --resume --record "<记录路径>" --installer "<原安装包路径>"
+```
+
+续办只补缺项，不重编、不重传已核实的附件。已公开时仅核对结果。若本机记录或原件确实丢失且无法恢复，另获明确授权后才可用更高版本执行 `python scripts/publish-github.py --release --supersede <未决本机编号或完整草稿标签>`。不覆盖旧标签、附件或记录。替代发布中断时仍按新原件正常续办。
 
 ### 单元测试
 
