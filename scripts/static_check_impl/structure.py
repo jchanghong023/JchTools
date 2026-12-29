@@ -380,7 +380,7 @@ def sql_syntax() -> str:
         elif path.is_relative_to(sharing):
             module = path.relative_to(sharing).parts[0].removesuffix(".rs")
             database = ledger if module in {"ledger", "allowlist", "http", "software_usage"} else settings
-        elif path in (history_path, fixture):
+        elif path in (history_path, fixture, welink_src / "service/forwarding_tests.rs"):
             database = history_db
         source = read_text(path)
         for offset, raw in _statements(source, file_columns):
