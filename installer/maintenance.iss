@@ -136,18 +136,22 @@ end;
 
 function NumberedDirUnder(const Dir, Root: String): Boolean;
 var
-  Name: String;
+  Name, Prefix: String;
   I: Integer;
 begin
   Result := False;
   if not SameInstallPath(ExtractFileDir(Dir), Root) then Exit;
   Name := ExtractFileName(Dir);
-  if Pos('JchTools-update-', Name) = 1 then Delete(Name, 1, Length('JchTools-update-'))
-  else if Pos('秒启工具箱-update-', Name) = 1 then Delete(Name, 1, Length('秒启工具箱-update-'))
-  else Exit;
-  if Name = '' then Exit;
-  for I := 1 to Length(Name) do
-    if Pos(Name[I], '0123456789') = 0 then Exit;
+  Prefix := 'JchTools-update-';
+  if Copy(Name, 1, Length(Prefix)) <> Prefix then
+  begin
+    Prefix := '秒启工具箱-update-';
+    if Copy(Name, 1, Length(Prefix)) <> Prefix then Exit;
+  end;
+  // 按解码后的字符位置检查，不把单个 Char 作为 Pos 的字符串参数。
+  if Length(Name) <= Length(Prefix) then Exit;
+  for I := Length(Prefix) + 1 to Length(Name) do
+    if (Name[I] < '0') or (Name[I] > '9') then Exit;
   Result := True;
 end;
 

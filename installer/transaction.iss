@@ -19,7 +19,7 @@ var
 
 function ReadEntryOrigin(const Directory: String; var Root, PriorDir, Uninstaller: String): Boolean;
 var
-  Data: String;
+  Data, Tail, ParsedRoot, ParsedDir, ParsedUninstaller, Reason: String;
   Split: Integer;
 begin
   Result := False;
@@ -32,24 +32,35 @@ begin
   if Data = '' then Exit;
   Split := Pos('|', Data);
   if Split = 0 then RaiseException('原入口归属记录不可读：' + Directory);
-  Root := RequirePath(Copy(Data, 1, Split - 1));
-  Delete(Data, 1, Split);
-  Split := Pos('|', Data);
+  // 在局部 Unicode 字符串中完成解析与核验，最后一次性写回 var 参数。
+  ParsedRoot := RequirePath(Copy(Data, 1, Split - 1));
+  Tail := Copy(Data, Split + 1, Length(Data) - Split);
+  Split := Pos('|', Tail);
   if Split = 0 then RaiseException('原入口归属记录不可读：' + Directory);
-  PriorDir := RequirePath(Copy(Data, 1, Split - 1));
-  if SameInstallPath(Root, ExtractFileDrive(Root) + '\') or SameInstallPath(PriorDir, Directory) or
-    (not SameInstallPath(Root, PriorDir) and not NumberedDirUnder(PriorDir, Root)) then
-    RaiseException('原入口归属记录与原安装根不匹配：' + Directory);
-  CheckPathAncestors(PriorDir);
-  Data := Copy(Data, Split + 1, MaxInt);
-  if Data <> '' then
+  ParsedDir := RequirePath(Copy(Tail, 1, Split - 1));
+  Reason := '';
+  if SameInstallPath(ParsedRoot, ExtractFileDrive(ParsedRoot) + '\') then Reason := '原根为驱动器根目录'
+  else if SameInstallPath(ParsedDir, Directory) then Reason := '原目录指向当前目录'
+  else if not SameInstallPath(ParsedRoot, ParsedDir) and not NumberedDirUnder(ParsedDir, ParsedRoot) then
+    Reason := '原目录不是原根或其直接编号子目录';
+  if Reason <> '' then
   begin
-    Uninstaller := RequirePath(Data);
-    if not SameInstallPath(ExtractFileDir(Uninstaller), Root) or
-      (Pos('unins', Lowercase(ExtractFileName(Uninstaller))) <> 1) or
-      not SameText(ExtractFileExt(Uninstaller), '.exe') then
+    Log(Format('拒绝原入口归属记录：%s；当前目录=%s，原根=%s，原目录=%s', [Reason, Directory, ParsedRoot, ParsedDir]));
+    RaiseException('原入口归属记录与原安装根不匹配：' + Directory);
+  end;
+  CheckPathAncestors(ParsedDir);
+  ParsedUninstaller := Copy(Tail, Split + 1, Length(Tail) - Split);
+  if ParsedUninstaller <> '' then
+  begin
+    ParsedUninstaller := RequirePath(ParsedUninstaller);
+    if not SameInstallPath(ExtractFileDir(ParsedUninstaller), ParsedRoot) or
+      (Pos('unins', Lowercase(ExtractFileName(ParsedUninstaller))) <> 1) or
+      not SameText(ExtractFileExt(ParsedUninstaller), '.exe') then
       RaiseException('原卸载入口归属记录无效：' + Directory);
   end;
+  Root := ParsedRoot;
+  PriorDir := ParsedDir;
+  Uninstaller := ParsedUninstaller;
   Result := True;
 end;
 
