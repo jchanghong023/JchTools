@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import TYPE_CHECKING
 
-from scripts.static_check_impl.common import ROOT, product_sources, read_text
+from scripts.static_check_impl.common import ROOT, is_str_obj_map, parse_json, product_sources, read_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -102,6 +103,54 @@ def slint_colors() -> str:
     return "十六进制颜色只出现在 Design 全局内。"
 
 
+def _check_brand_assets(ui: str) -> None:
+    # P-23：清单只接受生成脚本和产品实际使用的这四个资产，不依赖 Pillow。
+    source = "scripts/make-icon.py"
+    paths = (
+        source,
+        "resources/app-icon.png",
+        "resources/app.ico",
+        "installer/wizard-small.bmp",
+        "installer/wizard-side.bmp",
+    )
+    manifest_path = "resources/brand-assets.json"
+    regenerate = f"请运行 python {source} 统一重新生成"
+    try:
+        manifest = parse_json(read_text(ROOT / manifest_path))
+    except (OSError, ValueError) as exc:
+        detail = f"无法读取品牌资源清单 {manifest_path}；{regenerate}"
+        raise AssertionError(detail) from exc
+    if not is_str_obj_map(manifest) or manifest.keys() != set(paths):
+        detail = f"{manifest_path} 必须登记生成脚本和全部 PNG、ICO、BMP 资产；{regenerate}"
+        raise AssertionError(detail)
+    for rel in paths:
+        try:
+            data = (ROOT / rel).read_bytes()
+        except OSError as exc:
+            detail = f"无法读取品牌资源或其来源：{rel}；{regenerate}"
+            raise AssertionError(detail) from exc
+        if rel == source:
+            data = data.replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != manifest[rel]:
+            detail = f"品牌资源或其来源与生成清单不一致：{rel}；{regenerate}"
+            raise AssertionError(detail)
+
+    window_icon = r'\bicon:\s*@image-url\("\.\./resources/app-icon\.png"\)'
+    tray = read_text(ROOT / "apps/background/src/service/tray/icon.rs")
+    tray_icon = (
+        r'\bstatic\s+ICON_PNG:\s*IconPng\s*=\s*IconPng\(\*include_bytes!\('
+        r'"\.\./\.\./\.\./\.\./\.\./resources/app-icon\.png"\)\)'
+    )
+    executable_brand = read_text(ROOT / "build_support/windows_brand.rs")
+    if not (
+        re.search(window_icon, ui)
+        and re.search(tray_icon, tray)
+        and 'let icon = repo.join("resources/app.ico");' in executable_brand
+    ):
+        detail = "主窗口、托盘和 Windows 程序图标必须引用统一生成的品牌资源"
+        raise AssertionError(detail)
+
+
 def _check_installer_brand(installer: str) -> None:
     for line in (
         "AppName=秒启工具箱",
@@ -155,6 +204,7 @@ def _check_installer_delivery(worker: str) -> None:
         re.search(r"(?im)^\s*\[Run\]\s*$", worker)
         or 'level="asInvoker"' not in manifest
         or 'ID_APP_ICON ICON "app.ico"' not in resources
+        or r"(Join-Path $RepositoryRoot 'resources\app.ico') -Destination (Join-Path $build 'app.ico')" not in tools
         or 'ID_WORKER RCDATA "worker.exe"' not in resources
         or 'ID_LICENSE RCDATA "LICENSE-Inno-Setup.txt"' not in resources
         or not all(token in native for token in (
@@ -200,6 +250,7 @@ def product_naming() -> str:
         detail = "Slint 界面仍含旧的产品名或副标题"
         raise AssertionError(detail)
     installer = read_text(ROOT / "installer/JchTools.iss")
+    _check_brand_assets(ui)
     _check_installer_brand(installer)
     _check_installer_delivery(installer)
     _check_delivery_names()

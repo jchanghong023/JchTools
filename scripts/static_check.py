@@ -69,6 +69,7 @@ from scripts.static_check_impl.structure import (
     ui_callbacks,
 )
 from scripts.static_check_impl.ui_rules import product_naming, slint_colors, slint_layout_width
+from scripts.ut_impl.evidence import verification
 from scripts.ut_impl.workspace import CLI
 from scripts.ut_impl.workspace import project_manifests as workspace_manifests
 
@@ -266,57 +267,62 @@ for _module in (common, structure, ui_rules, misc):
 setattr(structure, "project_manifests", project_manifests)  # noqa: B010 - 同上
 setattr(ui_rules, "project_manifests", project_manifests)  # noqa: B010 - 同上
 
-# 检查注册表：条目名即函数名（fn.__name__），新增检查只需把函数加进列表，
-# 避免名称字符串与函数名两处同步漂移。
-for fn in [
-    manifests,
-    software_rendering,
-    config_schema,
-    ui_callbacks,
-    tool_page_routes,
-    rust_lexical,
-    sql_syntax,
-    shell_syntax,
-    ps1_utf8_bom,
-    network_policy,
-    requirements_registry,
-    snap_pipe_command_sync,
-    slint_layout_width,
-    slint_colors,
-    product_naming,
-    slint_modal_gating,
-    build_rc_prefers_windows_kits,
-    scope_and_delivery,
-]:
-    check(fn.__name__, fn)
-    # 仅调度失败即停；检查定义、判据与独立报告保持不变（2026-10-11 用户批准）。
-    if checks[-1]["status"] == "FAIL":
-        break
+with verification(ROOT, "static_check") as evidence:
+    # 检查注册表：条目名即函数名（fn.__name__），新增检查只需把函数加进列表，
+    # 避免名称字符串与函数名两处同步漂移。
+    for fn in [
+        manifests,
+        software_rendering,
+        config_schema,
+        ui_callbacks,
+        tool_page_routes,
+        rust_lexical,
+        sql_syntax,
+        shell_syntax,
+        ps1_utf8_bom,
+        network_policy,
+        requirements_registry,
+        snap_pipe_command_sync,
+        slint_layout_width,
+        slint_colors,
+        product_naming,
+        slint_modal_gating,
+        build_rc_prefers_windows_kits,
+        scope_and_delivery,
+    ]:
+        check(fn.__name__, fn)
+        # 仅调度失败即停；检查定义、判据与独立报告保持不变（2026-10-11 用户批准）。
+        if checks[-1]["status"] == "FAIL":
+            break
 
-report = {
-    "kind": "lightweight static source checks only",
-    "platform": sys.platform,
-    "python": sys.version.split()[0],
-    "rustc": shutil.which("rustc"),
-    "cargo": shutil.which("cargo"),
-    "powershell": shutil.which("pwsh"),
-    "cargo_check": "NOT RUN",
-    "cargo_test": "NOT RUN",
-    "windows_runtime": "NOT RUN",
-    "multi_tb_benchmark": "NOT RUN",
-    "checks": checks,
-}
-temp_root = ROOT / ".tmp"
-temp_root.mkdir(parents=True, exist_ok=True)
-report_path = Path(tempfile.mkdtemp(prefix="static-check-", dir=temp_root)) / "static-check.json"
-_ = report_path.write_text(
-    json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-    newline="\n",
-    encoding="utf-8",
-)
-for row in checks:
-    print(row["status"], row["name"], row["details"])
-print(f"静态检查报告：{report_path}")
-if any(entry["status"] == "FAIL" for entry in checks):
-    sys.exit(1)
-sys.exit(2 if any(entry["status"] == "SKIP" for entry in checks) else 0)
+    report = {
+        "kind": "lightweight static source checks only",
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "rustc": shutil.which("rustc"),
+        "cargo": shutil.which("cargo"),
+        "powershell": shutil.which("pwsh"),
+        "cargo_check": "NOT RUN",
+        "cargo_test": "NOT RUN",
+        "windows_runtime": "NOT RUN",
+        "multi_tb_benchmark": "NOT RUN",
+        "checks": checks,
+    }
+    temp_root = ROOT / ".tmp"
+    report_path = Path(tempfile.mkdtemp(prefix="static-check-", dir=temp_root)) / "static-check.json"
+    _ = report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        newline="\n",
+        encoding="utf-8",
+    )
+    for row in checks:
+        print(row["status"], row["name"], row["details"])
+    print(f"静态检查报告：{report_path}")
+    if any(entry["status"] == "FAIL" for entry in checks):
+        exit_code = 1
+    elif any(entry["status"] == "SKIP" for entry in checks):
+        exit_code = 2
+    else:
+        exit_code = 0
+        evidence.report = report_path
+sys.exit(exit_code)

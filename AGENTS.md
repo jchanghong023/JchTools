@@ -67,11 +67,15 @@ Windows 需要 `x86_64-pc-windows-msvc`、VS C++ Build Tools 和 Windows SDK。�
 ## 5. 打包与交付
 
 - 产品名、二进制名、图标或状态目录变化时，同步 Cargo、资源、UI、注册表、脚本、CI、README 和规格。
+- 品牌图形只在 `scripts/make-icon.py` 维护。修改后用 `python scripts/make-icon.py` 同步 PNG、ICO、安装向导 BMP 和 `resources/brand-assets.json`，用 `--check` 只读核对像素；静态检查另核对来源及各派生文件。
+- 完整调试目录 `./scripts/prepare-dev.ps1 -Debug:$false` 和 Release 安装包共用原生界面构建，不要求调试目录编译安装器；默认 Debug 及直接运行继续动态预览。
 - [打包](README.md#从源码构建)使用 `scripts/package-windows.ps1`，默认 Release、关闭 `perf-tracing`。`-Debug` 同时切换主程序、`jchocr` 和统一后台并启用已有埋点与日志，不控制 Xberg 的性能开关。安装包的 `BUILD-INFO.json` 记录模式与性能开关，不证明已生成或安装。调试需要完整载荷时使用 `scripts/prepare-dev.ps1`，从同一装配流程获得运行目录，不安装、不发布。
 - 正式发布按 E-04 分渠道独立进行。Windows 发布机用 `python scripts/publish-cnb.py --release` 持锁核对 CNB 前序和目标版本后在线组装一次，仅使用本轮正式原件；续办或仅修复索引须复用本机同一原件与记录。GitHub 手动正式发布可独立执行，不互相阻塞。正式构建仍按 XB-10 在线确认最新 Xberg；默认 Debug 快照不更新正式索引。
 - CI 只编译、打包或发布，不运行测试或质量门；成功不代表功能验收。
 
 ## 6. 验证与提交记录
+
+P-23 的正式交付证据按源码提交关联。两个独立检查各自记录本轮结果；工作区不干净、提交不匹配、报告缺失或摘要不符时，不得把结果归到正式原件。构建记录不追写交付结果，各渠道仅以自身的确认记录为准。
 
 报告本轮环境、命令、退出码、关键结果及未验证范围。UT 结果以本轮 `python scripts/ut.py` 输出为准（全包清单、逐包覆盖、失败明细），静态检查以 `python scripts/static_check.py` 输出为准，两者不得互相冒充。缺环境或未执行明确标注，局部通过不等于全部验证通过。提交按变更性质附复现命令和修复前失败摘要、合同或可信基变更理由；宣称 GitHub 发布成功须附 release run 和版本链接，宣称 CNB 发布成功须附本机发布记录、版本链接及正式索引匿名回读证据。
 

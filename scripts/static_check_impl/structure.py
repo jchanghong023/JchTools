@@ -79,13 +79,22 @@ def _slint_dependency(path: str, *, workspace: bool) -> dict[str, object]:
 
 def software_rendering() -> str:
     background = (BACKGROUND / "Cargo.toml").as_posix()
-    for path in ("Cargo.toml", background):
-        dep = _slint_dependency(path, workspace=path == "Cargo.toml")
-        features = dep.get("features")
-        if dep.get("default-features") is not False or not is_obj_list(features):
-            detail = f"{path} 的 Slint 必须关闭默认 features"
+    shared = _slint_dependency("Cargo.toml", workspace=True)
+    common = shared.get("features")
+    if shared.get("default-features") is not False or not is_obj_list(common) or "renderer-software" not in common:
+        detail = "工作区 Slint 必须关闭默认 features 并启用软件渲染"
+        raise AssertionError(detail)
+    for path in ("Cargo.toml", background, "crates/gui/Cargo.toml", "crates/ui/Cargo.toml"):
+        dep = _slint_dependency(path, workspace=False)
+        extra = dep.get("features", [])
+        if (
+            dep.get("workspace") is not True
+            or dep.get("default-features", False) is not False
+            or not is_obj_list(extra)
+        ):
+            detail = f"{path} 必须继承工作区 Slint 且不得启用默认 features"
             raise AssertionError(detail)
-        renderers = {feature for feature in features if is_str(feature) and feature.startswith("renderer-")}
+        renderers = {feature for feature in (*common, *extra) if is_str(feature) and feature.startswith("renderer-")}
         if renderers != {"renderer-software"}:
             detail = f"{path} 的 Slint 只能启用软件渲染器：{sorted(renderers)}"
             raise AssertionError(detail)

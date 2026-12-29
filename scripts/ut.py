@@ -17,6 +17,7 @@ from typing import TypedDict, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts.ut_impl.evidence import verification
 from scripts.ut_impl.workspace import BIN_SOURCES, SOURCE_ROOTS, Package, Target, project_manifests, workspace_metadata
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -285,8 +286,7 @@ def run_tests(tests: list[str], work: Path) -> bool:
     return success
 
 
-def main() -> int:
-    os.chdir(ROOT)
+def run() -> Path | None:
     os.environ["CARGO_NET_OFFLINE"] = "true"
     _ = project_manifests(ROOT)
     cargo = executable("cargo")
@@ -302,9 +302,7 @@ def main() -> int:
     source = ROOT / "scripts/ut_rustc.rs"
     wrapper = target / f"ut_rustc-{hashlib.sha256(source.read_bytes()).hexdigest()}.exe"
     os.environ["CARGO_TARGET_DIR"] = str(target)
-    temp = ROOT / ".tmp"
-    temp.mkdir(exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="ut-", dir=temp))
+    directory = Path(tempfile.mkdtemp(prefix="ut-", dir=ROOT / ".tmp"))
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         work = Path(scratch)
         if not wrapper.exists():
@@ -321,12 +319,36 @@ def main() -> int:
         product = export(tools, products)
         if not run_tests(tests, work):
             print("本轮 UT 未全部通过，未汇总覆盖率。", file=sys.stderr)
-            return 1
+            return None
         profile = work / "ut.profdata"
         _ = subprocess.run(
             [tools / "llvm-profdata.exe", "merge", "-sparse", *work.glob("*.profraw"), "-o", profile], check=True
         )
-        return int(not report(product, export(tools, tests, profile), directory))
+        if not report(product, export(tools, tests, profile), directory):
+            return None
+    result = directory / "ut.json"
+    _ = result.write_text(
+        json.dumps(
+            {
+                "kind": "ut",
+                "status": "PASS",
+                "packages": len(meta["packages"]),
+                "test_programs": len(tests),
+                "uncovered": "uncovered.txt",
+            },
+            indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
+    print(f"UT 报告：{result}")
+    return result
+
+
+def main() -> int:
+    os.chdir(ROOT)
+    with verification(ROOT, "ut") as evidence:
+        evidence.report = run()
+    return int(evidence.report is None)
 
 
 if __name__ == "__main__":
