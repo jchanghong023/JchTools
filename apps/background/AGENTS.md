@@ -1,10 +1,10 @@
-# AGENTS.md · snap-ocr-worker（截图 OCR 后台进程）
+# AGENTS.md · jchtools-background（统一后台）
 
-本文件只承载本子树（`optional/snap-ocr-worker/`）专属的职责、入口、约定与陷阱；全局开发纪律、测试门、`.tmp/` 规则与需求权威分工见仓库根 [AGENTS.md](../../AGENTS.md)，不在本文件重复。产品需求以 `openspec/specs/` 的已批准原生规格为准：截图交互、结果窗与隐私见 [openspec/specs/screenshot-ocr/spec.md](../../openspec/specs/screenshot-ocr/spec.md)（O 分区），推理承接、共享进程与生命周期见 [openspec/specs/shared-inference/spec.md](../../openspec/specs/shared-inference/spec.md)（XB 分区），诊断日志见合同 P-10；本文件不复制需求条目。
+本文件说明 `apps/background/` 的入口与截图功能约定。全局开发纪律见仓库根 [AGENTS.md](../../AGENTS.md)。统一后台与诊断日志见[全局约束](../../openspec/specs/application-contract/spec.md)（P-18、P-10），截图交互、结果窗与隐私见[截图 OCR](../../openspec/specs/screenshot-ocr/spec.md)，推理与引擎生命周期见[共享引擎](../../openspec/specs/shared-inference/spec.md)。
 
 ## 职责
 
-截图 OCR 的当前用户会话后台进程（XB-25 随主包交付，O-11 不随主界面关闭而退出）：Win32 托盘与全局热键、GDI 截图与冻结框选、Slint 结果窗/设置窗、命名管道单实例服务。识别不自研，全部经 Xberg 推理承接。
+统一后台随主包交付为 `JchTools.Background.exe`，负责本安装在当前用户会话中的托盘、更新、后台任务和共享 Xberg 引擎管理。关闭主窗口不退出常驻后台。截图 OCR 是其中一项功能，不另起专用服务。下表列出截图相关模块。
 
 | 模块 | 职责 |
 |---|---|
@@ -13,27 +13,25 @@
 | `src/service/tray.rs` | 原生 Win32 消息循环：托盘图标、全局热键、冻结框选窗（独立于 Slint） |
 | `src/capture_win.rs` | 鼠标所在显示器物理像素 GDI 截图；内存 BGR→PNG，不落盘（O-29） |
 | `src/result_window.rs` | Slint 结果窗/设置窗（`ui/result.slint`，O-21/O-22） |
-| `src/shared_xberg.rs` | 共享引擎客户端（经主包 runtime 代理发 `ocr_snapshot` / `snapshot_state`）；错误与模型状态类型（`ClientError`/`SnapshotState`）也定义在此 |
-
-**识别路径注意**：服务的识别走 `SharedXbergClient`（XB-14 唯一共享引擎）。旧直连 `xberg worker` 子进程的完整路径（`src/xberg_worker.rs` 客户端、`examples/xberg_ocr.rs` 无头对照、`tests/xberg_client.rs` 协议测试、`src/bin/mock-xberg-worker.rs` 测试桩）已于 2026-10-04 经用户确认删除，本 crate 内不存在第二条引擎路径。
+| `src/shared_xberg.rs` | `SharedXbergClient` 经共享运行时发起截图识别和模型状态查询，定义 `ClientError` 和 `SnapshotState` |
 
 ## 入口与命令
 
-以下命令从仓库根目录执行，需要根文档所列 Windows Rust 构建条件。本包是 workspace 非默认成员，默认根构建不覆盖；全仓测试统一经根目录 `python scripts/ut.py` 执行（全部 22 包逐包判定，失败或漏包不通过），独立静态检查仍单独运行。本包子集命令如下，不再需要任何测试特性或预先构建的测试 EXE，列出不表示本次已验证：
+本包不是工作区默认成员。从仓库根目录运行全包离线单元测试 `python scripts/ut.py`，独立静态检查用 `python scripts/static_check.py`。单独构建和检查本包：
 
 ```powershell
-cargo test --manifest-path optional/snap-ocr-worker/Cargo.toml --all-targets
-cargo clippy --manifest-path optional/snap-ocr-worker/Cargo.toml --lib --bin snap-ocr-worker -- -D warnings
+cargo build --manifest-path apps/background/Cargo.toml --bin jchtools-background
+cargo clippy --manifest-path apps/background/Cargo.toml --lib --bin jchtools-background -- -D warnings
 ```
 
-- `src/main.rs` 只接受 `--capabilities`（版本握手，打印协议版本 JSON）、`--xberg-broker`（经主程序代理的内部入口）、`--service` / `--service--autostart`（后台服务）；无参启动退出码 2 并提示从主界面启动。bin 目标仅 `snap-ocr-worker`（产品）。
+- 用户从秒启工具箱主界面使用后台功能，不直接运行后台程序。`src/main.rs` 无参启动返回退出码 2。内部入口包括 `--service`（常驻）、`--service--autostart`（登录自启）、`--service--xberg`（无托盘临时推理）、`--xberg-broker`（引擎代理）、`--maintenance-autostart`（自启维护）和 `--capabilities`（版本握手）。
 - 本包测试全部为离线隔离单元测试（`python scripts/ut.py` 口径）：只用内存、临时文件与通道状态机，不启动子进程、不建真实窗口/管道/剪贴板、不读写注册表、不访问网络或真实账户，外部依赖以替身替代（托盘测试句柄、Slint 测试后端、假时钟与注入值）。真实 GDI 捕获、托盘消息循环、全局热键注册、真实剪贴板发布、多 DPI 与模型常驻行为不在 UT 覆盖内，仍如实标注未验证。
 
 ## 与主包的耦合边界（改动须双端同步）
 
 - 真实 crate 级共享：本服务依赖 workspace 的 `jchtools-foundation` 与 `jchtools-xberg`，主程序与 jchocr 使用同一组基础/推理实现。日志与设置在 `crates/foundation/src/{logging,xberg_settings}.rs`，runtime 在 `crates/xberg/src/{xberg_runtime,xberg_runtime_windows}.rs`；worker 的 `src/lib.rs` 不再通过 `#[path]` 重复编译主包源文件。本包已无 `test-hooks` 特性：测试隔离一律 `cfg(test)`，生产与测试共用同一产品代码路径。
-- 运行期产物依赖（主包侧）：`crates/assets/src/snap_ocr_assets/manifest.rs` 定义 `WORKER_EXE_NAME`，同目录 `readiness.rs` 承接主包管道名；`crates/gui/src/gui.rs` 以 `--service` 启动本 EXE，`crates/gui/src/gui/snap_ocr.rs` 承接 GUI 管道命令与热键映射。`crates/assets/build.rs` 嵌入根 `resources/snap-ocr-assets.json` 或 `JCHTOOLS_SNAP_OCR_MANIFEST` 指定的真实清单；worker 条目的 size/sha256 由打包脚本按当前构建字节回填，worker 本体不嵌入主 EXE。
-- 语义耦合点（两端无共享类型，靠纪律与静态检查防漂移）：命名管道名 `\\.\pipe\jchtools-snap-ocr-<hash>`（服务端在 `src/service/protocol.rs`）；`--capabilities` 版本握手 JSON；`crates/gui/src/gui/snap_ocr.rs` 发出的管道命令与服务端分发表——由 `scripts/static_check.py` 的 `snap_pipe_command_sync` 执法双端同步；热键映射表两侧逐对一致。
+- `crates/foundation/src/app_identity.rs` 定义交付文件名 `BACKGROUND_EXE`，`crates/assets/src/snap_ocr_assets/manifest.rs` 据此核对安装路径。`crates/assets/build.rs` 嵌入根 `resources/snap-ocr-assets.json` 或 `JCHTOOLS_SNAP_OCR_MANIFEST` 指定的清单；打包时按实际后台程序回填 worker 条目的 size/sha256，后台程序本体不嵌入主 EXE。
+- `crates/gui/src/gui/background.rs` 以 `--service` 启动常驻后台。两端共用 `crates/assets/src/snap_ocr_assets/readiness.rs` 的 `pipe_name`，服务端见 `src/service/protocol.rs`。修改 `--capabilities` 版本握手、管道命令或热键映射时同步核对前后台；`scripts/static_check.py` 的 `snap_pipe_command_sync` 检查 `crates/gui/src/gui/snap_ocr.rs` 的命令与服务端分发表。
 - 产品改名/交付同步清单见根 AGENTS.md 第 5 节，不在此重复。
 
 ## 本地约定与陷阱

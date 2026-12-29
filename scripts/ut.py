@@ -1,6 +1,7 @@
 """离线运行整个工作区的 Rust 单元测试，按包核算产品行覆盖率."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -345,6 +346,9 @@ def run() -> Path | None:
 
 
 def main() -> int:
+    # 重定向时 Windows 可能使用本地代码页；进度文案与 Rust 测试原始输出统一为 UTF-8。
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     os.chdir(ROOT)
     with verification(ROOT, "ut") as evidence:
         evidence.report = run()

@@ -106,11 +106,42 @@ def requirements_registry() -> str:
     return f"已批准原生规格 {len(expected)} 份在场，无未登记文档：{sorted(expected)}"
 
 
+def _pipe_handlers(source: str) -> set[str]:
+    # 只取管道处理函数中产生 outcome 的 match，排除诊断标签和分支内部的其他 match。
+    source = mask_rust_comments(source)
+    function = re.search(r"\bfn\s+pipe_with_autostart\s*\([^{}]*\)\s*->\s*Value\s*\{", source)
+    if not function:
+        raise AssertionError("找不到后台管道处理函数 pipe_with_autostart")
+    command = r'"[a-z][a-z0-9_-]*"'
+    token = re.compile(
+        rf"(?P<arm>{command}(?:\s*\|\s*{command})*)\s*=>|"
+        r'r(?P<hashes>#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"|'
+        r"(?P<dispatch>\blet\s+outcome\s*=\s*match\s+action\s*\{)|[{}()\[\]]",
+        re.DOTALL,
+    )
+    depth = 1
+    dispatch = False
+    handled: set[str] = set()
+    for part in token.finditer(source, function.end()):
+        if part.lastgroup == "dispatch" and depth == 1:
+            dispatch = True
+        if part.lastgroup == "dispatch" or part.group() in ("{", "(", "["):
+            depth += 1
+        elif part.group() in ("}", ")", "]"):
+            depth -= 1
+            if dispatch and depth == 1:
+                return handled
+            if not depth:
+                break
+        elif dispatch and depth == 2 and part.lastgroup == "arm":
+            handled.update(re.findall(r'"([^"]+)"', part.group("arm")))
+    raise AssertionError("找不到完整的后台管道命令分发表 let outcome = match action")
+
+
 def snap_pipe_command_sync() -> str:
     """前台控制管道的命令字面量须有后台处理分支；推理代理是独立协议."""
     front = [ROOT / DESKTOP_MAIN, *sorted(ROOT.glob("crates/gui/src/**/*.rs"))]
     service = ROOT / BACKGROUND / "src/service"
-    server = [service.with_suffix(".rs"), *sorted(service.rglob("*.rs"))]
     sent = {
         cmd
         for path in front
@@ -119,15 +150,7 @@ def snap_pipe_command_sync() -> str:
     if not sent:
         detail = "前台源码未发现任何控制管道命令字面量（检查本身失效）"
         raise AssertionError(detail)
-    pattern = r'(?:Some\("[a-z][a-z0-9_-]*"\)|"[a-z][a-z0-9_-]*")'
-    arms = re.compile(rf"({pattern}(?:\s*\|\s*{pattern})*)\s*=>")
-    handled = {
-        cmd
-        for path in server
-        if "tests" not in path.relative_to(ROOT).parts and not path.stem.startswith("tests")
-        for arm in arms.findall(mask_rust_comments(read_text(path)))
-        for cmd in re.findall(r'"([^"]+)"', arm)
-    }
+    handled = _pipe_handlers(read_text(service / "host_control.rs"))
     if unhandled := sorted(sent - handled):
         detail = f"前台控制管道命令在后台分发表无处理：{unhandled}"
         raise AssertionError(detail)

@@ -43,6 +43,83 @@ def enclosing(pairs: list[tuple[int, int, str]], pos: int) -> tuple[int, int, st
     return best
 
 
+def modal_source(ui: str) -> str:
+    # 保留源位置；字符串用非空占位符，不能让表达式两侧意外拼接成门禁。
+    return re.sub(
+        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
+        lambda m: re.sub(r"[^\n]", "#" if m.group().startswith('"') else " ", m.group()),
+        ui,
+        flags=re.DOTALL,
+    )
+
+
+def _modal_guard(expr: str, guards: set[str]) -> bool:
+    # 只承认顶层合取中的独立必要条件。括号内的或、三元式不能绕过外层门禁。
+    def guarded_terms(text: str) -> bool:
+        if "||" in text or "?" in text:
+            return False
+        return any(
+            term.strip() in guards or re.fullmatch(r"\s*root\.(?:effective-)?confirm-kind\s*==\s*0\s*", term)
+            for term in text.split("&&")
+        )
+
+    while "(" in expr:
+        expr, count = re.subn(r"\(([^()]*)\)", lambda m: "false" if guarded_terms(m[1]) else "#", expr)
+        if not count:
+            return False
+    return guarded_terms(expr)
+
+
+def modal_page_guards(background: str) -> dict[str, set[str]]:
+    # 只沿只读布尔绑定和实际页面传参传播门禁。多处挂载时每处都必须成立。
+    guards = {"false"}
+    properties = re.findall(r"(?<![\w-])(?:private|out)\s+property\s*<bool>\s*([\w-]+)\s*:\s*([^;]+);", background)
+    for name, expr in properties:
+        if _modal_guard(expr, guards):
+            guards.add(f"root.{name}")
+    pages: dict[str, set[str]] = {}
+    for start, end, component in slint_blocks(background):
+        if not component.endswith("Page"):
+            continue
+        inputs = {
+            f"root.{name}"
+            for name, value in re.findall(r"([\w-]+)\s*:\s*(root\.[\w-]+)\s*;", background[start:end])
+            if value in guards
+        }
+        if component in pages:
+            pages[component] &= inputs
+        else:
+            pages[component] = inputs
+    return pages
+
+
+def modal_violations(ui: str, source: str, offset: int, pages: dict[str, set[str]]) -> list[tuple[int, str]]:
+    # 等长遮盖声明，换行和后续绑定的偏移量都保持不变。
+    masked = re.sub(
+        r"\bproperty\s*<[^>]*>\s*[\w-]+\s*:[^;]*;",
+        lambda m: re.sub(r"[^\n]", " ", m.group()),
+        source,
+    )
+    bad: list[tuple[int, str]] = []
+    # 页面文件可含局部组件，实参仅对被挂载组件自身的只读输入有效。
+    inputs: set[str] = set()
+    guards = {"false"}
+    pattern = r"\bcomponent\s+([\w-]+)|\bin\s+property\s*<bool>\s*([\w-]+)\s*;|(?<![\w-])enabled\s*:([^;]*);"
+    for binding in re.finditer(pattern, masked):
+        if binding[1]:
+            inputs = pages.get(binding[1], set())
+            guards = {"false"}
+        elif binding[2]:
+            name = f"root.{binding[2]}"
+            if name in inputs:
+                guards.add(name)
+        elif not _modal_guard(binding[3], guards):
+            line = ui.count("\n", 0, offset + binding.start()) + 1
+            expr = ui[offset + binding.start(3) : offset + binding.end(3)]
+            bad.append((line, "enabled: " + " ".join(expr.split())))
+    return bad
+
+
 LAYOUTS = {"HorizontalLayout", "VerticalLayout", "GridLayout"}
 
 

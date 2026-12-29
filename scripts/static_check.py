@@ -229,29 +229,21 @@ def slint_modal_gating() -> str:
     # 确认模态（confirm-kind != 0）的 scrim 只挡鼠标，Tab 焦点仍可到达被遮挡控件；
     # AppWindow 内（确认层之前）所有可交互控件的 enabled 绑定都必须门禁 confirm-kind。
     # 页面拆分后，ui/pages/ 下的页面组件同样受此约束：其 enabled 绑定（属性声明除外）
-    # 必须引用转发进来的 confirm-kind 属性；控件库文件不重复接线，规则不扫描。
+    # 必须有确认状态为零的必要条件；控件库文件不重复接线，规则不扫描。
     bad: list[tuple[str, int, str]] = []
     app = read_text(ROOT / "ui" / "app.slint")
-    start = app.index("export component AppWindow inherits StyledWindow")
-    overlay = app.index("if root.confirm-kind != 0:", start)
-    background = app[start:overlay]
-    # enabled 绑定到分号才结束；换行不能截断后续的确认门禁。
-    for enabled_match in re.finditer(r"(?<![\w-])enabled\s*:([^;]*);", background):
-        expr = enabled_match.group(1)
-        # 常量 false 不可能交互；含其他运算的表达式仍须显式确认门禁。
-        if expr.strip() != "false" and "confirm-kind" not in expr:
-            line_number = app.count("\n", 0, start + enabled_match.start()) + 1
-            bad.append(("app.slint", line_number, "enabled: " + " ".join(expr.split())))
-    pages_dir = ROOT / "ui" / "pages"
-    for path in sorted(pages_dir.glob("*.slint")) if pages_dir.is_dir() else []:
+    source = ui_rules.modal_source(app)
+    start = source.index("export component AppWindow inherits StyledWindow")
+    overlay = source.index("if root.confirm-kind != 0:", start)
+    background = source[start:overlay]
+    for line, expr in ui_rules.modal_violations(app, background, start, {}):
+        bad.append(("app.slint", line, expr))
+    pages = ui_rules.modal_page_guards(background)
+    for path in sorted((ROOT / "ui" / "pages").glob("*.slint")):
         ui = read_text(path)
-        # 属性声明（含默认值）不是交互接线，剔除后再找 enabled 绑定。
-        masked = re.sub(r"(?:private\s+|in-out\s+|in\s+|out\s+)?property\s*<[^>]*>\s*[\w-]+\s*:[^;]*;", "", ui)
-        for enabled_match in re.finditer(r"(?<![\w-])enabled\s*:([^;]*);", masked):
-            expr = enabled_match.group(1)
-            if expr.strip() != "false" and "confirm-kind" not in expr:
-                line_number = ui.count("\n", 0, enabled_match.start()) + 1
-                bad.append((path.name, line_number, "enabled: " + " ".join(expr.split())))
+        source = ui_rules.modal_source(ui)
+        for line, expr in ui_rules.modal_violations(ui, source, 0, pages):
+            bad.append((path.name, line, expr))
     if bad:
         detail = f"AppWindow/页面组件内存在未按 confirm-kind 门禁的 enabled 绑定（文件, 行, 表达式）：{bad}"
         raise AssertionError(detail)

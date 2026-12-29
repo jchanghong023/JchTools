@@ -67,16 +67,18 @@ use jchtools_foundation::logging;
 use std::time::Instant;
 
 let started = Instant::now();
+let operation_id = logging::new_operation_id();
 tracing::info!(
     component = "existing_component",
     event = "existing_operation_started",
-    operation_id = %logging::new_operation_id(),
+    operation_id = %operation_id,
     "操作开始"
 );
 // 保留原有业务语句；仅在现有成功或失败分支记录真实结果。
 tracing::info!(
     component = "existing_component",
     event = "existing_operation_completed",
+    operation_id = %operation_id,
     elapsed_ms = logging::elapsed_ms(started),
     count = 2_u64,
     "操作完成"
@@ -86,10 +88,11 @@ tracing::info!(
 已有 `std::io::Error` 的失败分支记录错误分类、原生码和耗时：
 
 ```rust
-// error: &std::io::Error；started: Instant，均来自现有插入点。
+// error: &std::io::Error；复用操作开始时的 started 和 operation_id。
 tracing::error!(
     component = "existing_component",
     event = "existing_operation_failed",
+    operation_id = %operation_id,
     stage = "existing_stage",
     error_type = ?error.kind(),
     error_code = error.raw_os_error(),

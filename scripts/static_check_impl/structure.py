@@ -282,8 +282,11 @@ def _history_schema(fixture: Path) -> sqlite3.Connection:
 
 
 def _statements(source: str, file_columns: str) -> Iterator[tuple[int, str]]:
-    for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', source):
+    for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', source, re.DOTALL):
         raw = match.group(1)
+        # Rust 续行会吞掉换行及后续缩进，不额外插入空格；成对反斜杠不是续行。
+        if "\\\n" in raw or "\\\r\n" in raw:
+            raw = re.sub(r"\\\\|\\\r?\n[ \t\r\n]*", lambda m: m.group() if m.group() == "\\\\" else "", raw)
         # 裸 INSERT / DELETE 等键名不构成 SQL，需有实际语句的后续内容。
         if not re.match(r"^(SELECT|UPDATE|INSERT|DELETE)\s+\S", raw):
             continue
@@ -293,6 +296,20 @@ def _statements(source: str, file_columns: str) -> Iterator[tuple[int, str]]:
         if "{" in raw or "}" in raw or ";" in raw:
             continue
         yield match.start(), raw.replace('\\"', '"')
+
+
+def _cache_statement_db(database: sqlite3.Connection, source: str, offset: int) -> sqlite3.Connection:
+    # 缓存单测在已有库上另建表；只应用本用例在待检语句之前的实际夹具 DDL。
+    start = source.rfind("#[test]", 0, offset)
+    if start < 0:
+        return database
+    target = database
+    for ddl in re.compile(r"\bCREATE TABLE \w+\s*\([^;]+\);").finditer(source, start, offset):
+        if target is database:
+            target = sqlite3.connect(":memory:")
+            database.backup(target)
+        _ = target.execute(ddl.group())
+    return target
 
 
 def sql_syntax() -> str:
@@ -352,6 +369,7 @@ def sql_syntax() -> str:
             hash TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(identity,size,mtime));""")
     file_columns = "id,rel,name,normal,size,mtime,identity,links,hash,cleanable"
     statements: set[str] = set()
+    cache_path = ROOT / "crates/file-core/src/hash_cache.rs"
     # 所有第一方程序与业务库的源码均纳入，仍按数据库所有者选择 schema。
     for path in sorted(product_sources(ROOT)):
         database = conn
@@ -368,6 +386,8 @@ def sql_syntax() -> str:
         for offset, raw in _statements(source, file_columns):
             params = _statement_params(raw)
             target = database
+            if path == cache_path:
+                target = _cache_statement_db(database, source, offset)
             if re.search(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+codeagent_refresh\b", raw):
                 target = legacy_tasks
             # 同一文件里的测试可能使用另一份数据库夹具。
