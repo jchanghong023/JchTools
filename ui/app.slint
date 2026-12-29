@@ -184,7 +184,9 @@ export component AppWindow inherits StyledWindow {
     in-out property <int> git-retry-wait: 0;
     in-out property <string> git-state;
     // 转 Markdown（T 分区）：独立可选工具的输入、输出与运行状态。
-    in-out property <string> convert-input-dir;
+    in-out property <string> convert-input;
+    in-out property <bool> convert-single-file;
+    in-out property <string> convert-input-note;
     in-out property <string> convert-output-dir;
     in-out property <string> convert-runtime-dir;
     in-out property <bool> convert-flat: false;
@@ -433,8 +435,10 @@ export component AppWindow inherits StyledWindow {
     callback git-choose-repo();
     callback git-start();
     callback git-stop();
-    // 转 Markdown 回调（T 分区）：组件状态、目录选择与任务控制。
+    // 转 Markdown 回调（T 分区）：组件状态、路径选择与任务控制。
     callback convert-choose-input();
+    callback convert-choose-file();
+    callback convert-input-edited();
     callback convert-choose-output();
     callback settings-action(string);
     callback background-observe(bool);
@@ -880,7 +884,9 @@ if root.active-page == PageKey.git: GitPage {
                     convert-detail-open <=> root.convert-detail-open;
                     convert-flat <=> root.convert-flat;
                     convert-images <=> root.convert-images;
-                    convert-input-dir <=> root.convert-input-dir;
+                    convert-input <=> root.convert-input;
+                    convert-single-file: root.convert-single-file;
+                    convert-input-note: root.convert-input-note;
                     convert-media <=> root.convert-media;
                     convert-office <=> root.convert-office;
                     convert-other <=> root.convert-other;
@@ -889,6 +895,8 @@ if root.active-page == PageKey.git: GitPage {
                     convert-timeout-secs <=> root.convert-timeout-secs;
                     log-expanded <=> root.log-expanded;
                     convert-choose-input => root.convert-choose-input();
+                    convert-choose-file => root.convert-choose-file();
+                    convert-input-edited => root.convert-input-edited();
                     convert-choose-output => root.convert-choose-output();
                     convert-selection-changed => root.convert-selection-changed();
                     convert-start => root.convert-start();

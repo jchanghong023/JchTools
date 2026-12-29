@@ -23,20 +23,32 @@ pub fn is_common_document_format(extension: &str) -> bool {
         || matches!(extension, "epub" | "rtf")
 }
 
+const DOCUMENT_GROUPS: &[FormatGroup] = &[
+    FormatGroup::Pdf,
+    FormatGroup::Office,
+    FormatGroup::Images,
+    FormatGroup::Other,
+];
+
+pub fn file_groups(path: &Path) -> Result<&'static [FormatGroup], &'static str> {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .ok_or("不支持该文件格式：缺少有效的文件扩展名")?;
+    if MEDIA.iter().any(|name| ext.eq_ignore_ascii_case(name)) {
+        Ok(&[FormatGroup::Media])
+    } else {
+        // 文档的分组还取决于引擎报告的 MIME，不能只凭扩展名预先排除。
+        Ok(DOCUMENT_GROUPS)
+    }
+}
+
 pub fn supported_document_formats(
     runtime_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<BTreeSet<String>, String> {
-    supported_formats(
-        runtime_dir,
-        &[
-            FormatGroup::Pdf,
-            FormatGroup::Office,
-            FormatGroup::Images,
-            FormatGroup::Other,
-        ],
-        cancel,
-    )
+    supported_formats(runtime_dir, DOCUMENT_GROUPS, cancel)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

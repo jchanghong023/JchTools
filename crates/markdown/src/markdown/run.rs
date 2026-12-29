@@ -2,25 +2,77 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
-use super::formats::{supported_formats, FormatGroup};
+use super::formats::{file_groups, supported_formats, FormatGroup};
 use super::media::convert_media;
 use super::output::write_new_markdown_cancelable;
-use super::scan::{check_directories, scan_cancelable, Item, ScanProgress};
+use super::scan::{check_paths, check_single_format, scan_cancelable, Item, ScanProgress};
 use crate::markdown_document;
 use jchtools_assets::runtime_assets;
 
-#[cfg(not(test))]
-use runtime_assets::{ensure_document_notice, runtime_dir};
 #[cfg(test)]
 use crate::engine_tests::{ensure_document_notice, runtime_dir};
+#[cfg(not(test))]
+use runtime_assets::{ensure_document_notice, runtime_dir};
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub input_dir: PathBuf,
-    pub output_dir: PathBuf,
-    pub flat: bool,
-    pub groups: Vec<FormatGroup>,
+    pub input: PathBuf,
+    pub(super) batch: Option<BatchOptions>,
     pub timeout_secs: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BatchOptions {
+    output_dir: PathBuf,
+    flat: bool,
+    groups: Vec<FormatGroup>,
+}
+
+impl Options {
+    pub fn file(input: PathBuf, timeout_secs: u64) -> Self {
+        Self {
+            input,
+            batch: None,
+            timeout_secs,
+        }
+    }
+
+    pub fn directory(
+        input: PathBuf,
+        output_dir: PathBuf,
+        flat: bool,
+        groups: Vec<FormatGroup>,
+        timeout_secs: u64,
+    ) -> Self {
+        Self {
+            input,
+            batch: Some(BatchOptions {
+                output_dir,
+                flat,
+                groups,
+            }),
+            timeout_secs,
+        }
+    }
+
+    pub fn groups(&self) -> Result<&[FormatGroup], &'static str> {
+        match &self.batch {
+            Some(batch) if batch.groups.is_empty() => Err("至少选择一组文件类型"),
+            Some(batch) => Ok(&batch.groups),
+            None => file_groups(&self.input),
+        }
+    }
+
+    pub fn output_dir(&self) -> &Path {
+        match &self.batch {
+            Some(batch) => &batch.output_dir,
+            None => self.input.parent().unwrap_or_else(|| Path::new(".")),
+        }
+    }
+
+    pub fn flat(&self) -> bool {
+        self.batch.as_ref().is_some_and(|batch| batch.flat)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -77,28 +129,33 @@ fn document_ready(root: &Path) -> Result<(), String> {
 
 /// 默认格式筛选包含 Media；缺少可选音频不能阻断文档/图片批次。
 pub fn readiness_for_groups(groups: &[FormatGroup]) -> Result<(), String> {
-    readiness_for_groups_cancelable(groups, &AtomicBool::new(false))
-}
-
-pub fn readiness_for_groups_cancelable(
-    groups: &[FormatGroup],
-    cancel: &AtomicBool,
-) -> Result<(), String> {
     platform_preflight()?;
     if groups.is_empty() {
         return Ok(());
     }
-    let runtime = runtime_dir()?;
-    check_readiness_for_groups(groups, &runtime, cancel)?;
-    supported_formats(&runtime, groups, cancel).map(|_| ())
+    ready_formats(groups, &runtime_dir()?, &AtomicBool::new(false)).map(|_| ())
+}
+
+pub fn readiness_for_input(options: &Options, cancel: &AtomicBool) -> Result<(), String> {
+    let groups = options.groups()?;
+    platform_preflight()?;
+    let supported = ready_formats(groups, &runtime_dir()?, cancel)?;
+    check_single_format(options, &supported)
 }
 
 /// 使用 GUI 已恢复的生效目录，不再读取或迁移来源配置。
 pub fn readiness_for_groups_at(groups: &[FormatGroup], runtime: &Path) -> Result<(), String> {
     platform_preflight()?;
-    let cancel = AtomicBool::new(false);
-    check_readiness_for_groups(groups, runtime, &cancel)?;
-    supported_formats(runtime, groups, &cancel).map(|_| ())
+    ready_formats(groups, runtime, &AtomicBool::new(false)).map(|_| ())
+}
+
+fn ready_formats(
+    groups: &[FormatGroup],
+    runtime: &Path,
+    cancel: &AtomicBool,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    check_readiness_for_groups(groups, runtime, cancel)?;
+    supported_formats(runtime, groups, cancel)
 }
 
 fn check_readiness_for_groups(
@@ -132,9 +189,8 @@ pub fn page_readiness() -> Result<(), String> {
     let Err(document_error) = readiness_for_groups_at(&[FormatGroup::Other], &root) else {
         return Ok(());
     };
-    check_readiness_for_groups(&[FormatGroup::Media], &root, &cancel).map_err(|media_error| {
-        format!("文档与媒体组件均未就绪：{document_error}；{media_error}")
-    })
+    check_readiness_for_groups(&[FormatGroup::Media], &root, &cancel)
+        .map_err(|media_error| format!("文档与媒体组件均未就绪：{document_error}；{media_error}"))
 }
 
 pub fn run(
@@ -146,9 +202,13 @@ pub fn run(
     let _entered = span.enter();
     let started = std::time::Instant::now();
     let mut stage = "options";
+    let groups = options.groups();
     tracing::info!(
         event = "markdown_batch_started",
-        group_count = options.groups.len(),
+        input = %options.input.display(),
+        output_dir = %options.output_dir().display(),
+        single_file = options.batch.is_none(),
+        group_count = groups.map_or(0, <[FormatGroup]>::len),
         timeout_secs = options.timeout_secs,
         "转Markdown任务开始"
     );
@@ -156,9 +216,7 @@ pub fn run(
         if options.timeout_secs == 0 {
             return Err("单文件超时必须为正整秒".to_string());
         }
-        if options.groups.is_empty() {
-            return Err("至少选择一组文件类型".to_string());
-        }
+        let groups = groups?;
         if cancel.load(AtomicOrdering::Acquire) {
             events(Event::Started { total: 0 });
             return Ok(Summary {
@@ -166,15 +224,13 @@ pub fn run(
                 ..Summary::default()
             });
         }
-        stage = "directory_preflight";
-        check_directories(options)?;
+        stage = "path_preflight";
+        check_paths(options)?;
         stage = "runtime_assets";
         platform_preflight()?;
         let runtime_dir = runtime_dir()?;
         stage = "formats_request_boundary";
-        let supported = match check_readiness_for_groups(&options.groups, &runtime_dir, cancel)
-            .and_then(|()| supported_formats(&runtime_dir, &options.groups, cancel))
-        {
+        let supported = match ready_formats(groups, &runtime_dir, cancel) {
             Ok(supported) => supported,
             Err(message)
                 if cancel.load(AtomicOrdering::Acquire) && confirmed_cancellation(&message) =>
@@ -563,8 +619,8 @@ pub fn confirmed_cancellation(message: &str) -> bool {
     matches!(message, "请求已取消" | "用户已取消初始化") || message.starts_with("Xberg cancelled：")
 }
 
-#[cfg(windows)]
-pub(crate) fn platform_preflight() -> Result<(), String> {
+#[cfg(all(windows, not(test)))]
+fn platform_info() -> Result<(u32, u32, u8, bool), String> {
     use windows_sys::Win32::System::SystemInformation::{OSVERSIONINFOEXW, OSVERSIONINFOW};
 
     #[link(name = "ntdll")]
@@ -582,16 +638,36 @@ pub(crate) fn platform_preflight() -> Result<(), String> {
     if status < 0 {
         return Err(format!("无法确认 Windows 版本（NTSTATUS {status:#x}）"));
     }
-    if version.dwMajorVersion != 10 || version.dwBuildNumber < 22_000 || version.wProductType != 1 {
+    Ok((
+        version.dwMajorVersion,
+        version.dwBuildNumber,
+        version.wProductType,
+        std::is_x86_feature_detected!("avx2"),
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn platform_preflight() -> Result<(), String> {
+    #[cfg(not(test))]
+    let (major, build, product, avx2) = platform_info()?;
+    // 离线测试只替换操作系统和 CPU 探测，仍走相同的支持范围判定。
+    #[cfg(test)]
+    let (major, build, product, avx2) = (10, 22_000, 1, true);
+    check_platform(major, build, product, avx2)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn check_platform(major: u32, build: u32, product: u8, avx2: bool) -> Result<(), String> {
+    if major != 10 || build < 22_000 || product != 1 {
         return Err("转 Markdown 仅支持 Windows 11 x64".to_string());
     }
-    if !std::is_x86_feature_detected!("avx2") {
+    if !avx2 {
         return Err("转 Markdown 需要支持 AVX2 的处理器".to_string());
     }
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub(crate) fn platform_preflight() -> Result<(), String> {
+#[cfg(not(any(windows, test)))]
+fn platform_preflight() -> Result<(), String> {
     Err("转 Markdown 仅支持 Windows 11 x64".to_string())
 }

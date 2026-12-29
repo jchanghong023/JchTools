@@ -188,6 +188,41 @@ fn visible_screen(ui: &impl PageContext) -> Option<PageKey> {
     (is_observed_screen(screen) && ui.visible() && !ui.minimized()).then_some(screen)
 }
 
+const REMIND_AFTER: u64 = 60;
+const UNCONFIRMED: &str = "未能确认操作结果，请等待后台状态更新。";
+
+// 后台保留原始诊断；页面只解释用户能采取的操作，不透传路径、协议或系统错误。
+fn advice(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        s if s.contains("账号或群") || s.contains("其他账号") => "请切回原账号和原群，避免发错消息。",
+        s if s.contains("多个 WeLink") => "请确认 WeLink 只使用需要转发的账号。",
+        s if s.contains("redomp") => "请检查当前 WeLink 账号是否已加入 redomp 群。",
+        s if s.contains("历史库") || s.contains("只读连接") => "无法读取消息，请检查 WeLink 登录状态和设置中的 DB Key。",
+        s if s.contains("DB Key") => "请前往「设置」检查并重新保存 WeLink DB Key。",
+        s if s.contains("数据库组件") => "请检查 WeLink 客户端安装后重新启动转发。",
+        s if s.contains("登录 WeLink") || s.contains("WeLink 恢复") || s.contains("会话的 WeLink") => "请启动并登录 WeLink。",
+        s if s.contains("启动超时") => "启动超时，请检查 WeLink 和 GreeneTrans 后重试。",
+        s if s.contains("应用数据目录不可用") || s.contains("读取 GreeneTrans 日志") =>
+            "请确认当前 Windows 用户可以正常使用 GreeneTrans。",
+        s if s.contains("应用数据目录与") => "请从托盘退出整个工具箱，重新打开后启动转发。",
+        s if s.contains("安装") && s.contains("GreeneTrans") => "请检查 GreeneTrans 是否正确安装，再启动转发。",
+        s if s.contains("GreeneTrans") && !s.contains("待发包路径") && !s.contains("待发包目录") =>
+            "上传尚未确认，请检查 GreeneTrans 客户端。",
+        s if s.contains("超出内网收件大小") => "消息包过大，请联系维护人员处理待发消息。",
+        s if s.contains("新消息未保存") =>
+            "有新消息未保存，重启转发不会自动补发。请检查磁盘空间和目录权限，并手动补发遗漏的消息。",
+        s if s.contains("待发 ZIP 已丢失") || s.contains("待发记录") || s.contains("待发状态无效") =>
+            "待发数据不完整，请保留本地数据并联系维护人员。",
+        s if s.contains("待发") || s.contains("消息包") || s.contains("临时包")
+            || s.contains("迁移用户数据") || s.contains("配置目录") =>
+            "无法处理本地待发数据，请检查磁盘空间和目录权限。",
+        s if s.contains("正在启动或运行") => "本机已有转发在运行，请先停止原来的转发。",
+        s if s.contains("Windows 11") => "请在 Windows 11 x64 上使用转发。",
+        s if s.contains("未确认停止") => "尚未确认停止，请稍后再试。",
+        _ => return None,
+    })
+}
+
 fn status_view(status: Result<Status, String>, previous_key_lock: bool) -> WeLinkForwardingView {
     match status {
         Ok(status) => {
@@ -196,9 +231,18 @@ fn status_view(status: Result<Status, String>, previous_key_lock: bool) -> WeLin
                 phase,
                 Phase::Running | Phase::Batching | Phase::Uploading | Phase::Retrying
             );
+            let label = match (phase, status.recovering_secs) {
+                (Phase::Retrying, Some(_)) => "等待自动重试",
+                (Phase::Retrying, None) if status.error.is_some() => "需要处理",
+                _ => phase.label(),
+            };
+            let error = status.error.as_deref()
+                .filter(|_| status.recovering_secs.is_none_or(|secs| secs >= REMIND_AFTER))
+                .map(|reason| advice(reason).unwrap_or("转发异常，请查看工具箱诊断日志。"))
+                .unwrap_or_default();
             WeLinkForwardingView {
-                status: phase.label().into(),
-                error: status.error.unwrap_or_default().into(),
+                status: label.into(),
+                error: error.into(),
                 running,
                 startable: matches!(phase, Phase::Stopped | Phase::Busy),
                 stoppable: running || matches!(phase, Phase::Starting),
@@ -219,16 +263,66 @@ fn status_view(status: Result<Status, String>, previous_key_lock: bool) -> WeLin
         }
         Err(error) => WeLinkForwardingView {
             status: "无法确认实际运行状态".into(),
-            error: error.into(),
+            error: advice(&error).unwrap_or_default().into(),
             key_locked: previous_key_lock,
             ..WeLinkForwardingView::default()
         },
     }
 }
 
-fn apply_status(ui: &impl WeLinkView, status: Result<Status, String>) {
-    let previous_key_lock = status.is_err() && ui.service().key_locked;
-    ui.show_service(status_view(status, previous_key_lock));
+#[derive(Default)]
+struct Observation {
+    unavailable_since: Option<std::time::Instant>,
+    failed_action: Option<Action>,
+}
+
+impl Observation {
+    fn apply(&mut self, ui: &impl WeLinkView, status: Result<Status, String>, now: std::time::Instant) {
+        let view = match status {
+            Ok(status) => {
+                self.unavailable_since = None;
+                if let Some(action) = self.failed_action {
+                    let reached = match action {
+                        Action::Start => status.phase.active() && status.phase != Phase::Stopping,
+                        Action::Stop => matches!(status.phase, Phase::Stopping | Phase::Stopped),
+                        Action::Status => false,
+                    };
+                    if reached {
+                        ui.operation_error("".into());
+                        self.failed_action = None;
+                    } else if ui.model().get_welink_operation_error().as_str() == UNCONFIRMED {
+                        ui.operation_error(if matches!(action, Action::Start) {
+                            "转发尚未启动，请重新启动转发。"
+                        } else {
+                            "转发尚未停止，请稍后重试。"
+                        }.into());
+                    }
+                }
+                status_view(Ok(status), false)
+            }
+            Err(error) => {
+                let mut view = status_view(Err(error), ui.service().key_locked);
+                let since = self.unavailable_since.get_or_insert(now);
+                if view.error.is_empty() && now.duration_since(*since).as_secs() >= REMIND_AFTER {
+                    view.error = "无法获取后台状态，请从托盘退出工具箱后重新打开。".into();
+                }
+                view
+            }
+        };
+        ui.show_service(view);
+    }
+}
+
+#[derive(Default)]
+struct WeLinkPoll {
+    requests: Refresh,
+    observation: std::sync::Mutex<Observation>,
+}
+
+impl WeLinkPoll {
+    fn observation(&self) -> std::sync::MutexGuard<'_, Observation> {
+        self.observation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 fn key_view(configured: Result<bool, String>) -> WeLinkKeyView {
@@ -247,14 +341,14 @@ fn key_view(configured: Result<bool, String>) -> WeLinkKeyView {
 
 fn refresh<V: WeLinkView>(
     ui: &V,
-    state: &Arc<Refresh>,
+    state: &Arc<WeLinkPoll>,
     runtime: &impl PageRuntime<V>,
     backend: impl Backend,
 ) {
     let Some(screen) = visible_screen(ui) else {
         return;
     };
-    let Some(revision) = state.begin(ui.busy()) else {
+    let Some(revision) = state.requests.begin(ui.busy()) else {
         return;
     };
     let key = ui.key();
@@ -262,24 +356,24 @@ fn refresh<V: WeLinkView>(
     let delivery = runtime.delivery(ui);
     let state = Arc::clone(state);
     runtime.worker(move || {
-        if query_key && state.current(revision) {
+        if query_key && state.requests.current(revision) {
             let key = backend.key_configured();
             let state = Arc::clone(&state);
             // 设置页的密钥状态不等待后台 IPC。
             delivery.post(move |ui| {
-                if state.current(revision) && visible_screen(ui) == Some(screen) {
+                if state.requests.current(revision) && visible_screen(ui) == Some(screen) {
                     ui.show_key(key_view(key));
                 }
             });
         }
-        let result = state
+        let result = state.requests
             .current(revision)
             .then(|| backend.request(Action::Status));
         delivery.post(move |ui| {
             if let Some(result) =
-                state.finish(revision, || visible_screen(ui) == Some(screen), result)
+                state.requests.finish(revision, || visible_screen(ui) == Some(screen), result)
             {
-                apply_status(ui, result);
+                state.observation().apply(ui, result, std::time::Instant::now());
             }
         });
     });
@@ -371,7 +465,11 @@ fn command_feedback(
             CommandFeedback {
                 key: service.as_ref().map(|_| WeLinkKeyView::default()),
                 service,
-                error: Some(error),
+                error: Some(if requested_screen == PageKey::WeLinkForwarding {
+                    advice(&error).unwrap_or(UNCONFIRMED).into()
+                } else {
+                    error
+                }),
                 ..CommandFeedback::default()
             }
         }
@@ -380,7 +478,7 @@ fn command_feedback(
 
 fn send_command<V: WeLinkView>(
     ui: &V,
-    state: &Arc<Refresh>,
+    state: &Arc<WeLinkPoll>,
     command: Command,
     runtime: &impl PageRuntime<V>,
     backend: impl Backend,
@@ -396,7 +494,13 @@ fn send_command<V: WeLinkView>(
     {
         return;
     }
-    state.invalidate();
+    state.requests.invalidate();
+    let action = match command {
+        Command::Start => Some(Action::Start),
+        Command::Stop => Some(Action::Stop),
+        _ => None,
+    };
+    state.observation().failed_action = None;
     ui.operation(command.pending_text().into());
     ui.operation_error("".into());
     ui.key_notice("".into());
@@ -423,6 +527,7 @@ fn send_command<V: WeLinkView>(
                 ui.key_notice(notice.into());
             }
             if let Some(error) = feedback.error {
+                state.observation().failed_action = action;
                 ui.operation_error(error.into());
             }
             refresh(ui, &state, &follow_up, backend);
@@ -432,10 +537,11 @@ fn send_command<V: WeLinkView>(
 
 fn enter_page<V: WeLinkView>(
     ui: &V,
-    state: &Arc<Refresh>,
+    state: &Arc<WeLinkPoll>,
     runtime: &impl PageRuntime<V>,
     backend: impl Backend,
 ) {
+    *state.observation() = Observation::default();
     ui.show_service(WeLinkForwardingView::default());
     ui.show_key(WeLinkKeyView::default());
     ui.operation_error("".into());
@@ -446,7 +552,7 @@ fn enter_page<V: WeLinkView>(
 #[derive(Default)]
 struct Page {
     current: Cell<Option<PageKey>>,
-    refresh: Arc<Refresh>,
+    refresh: Arc<WeLinkPoll>,
 }
 
 impl Page {
@@ -460,7 +566,7 @@ impl Page {
     ) {
         let screen = ui.screen();
         page_changed(
-            &self.refresh,
+            &self.refresh.requests,
             &self.current,
             is_observed_screen(screen).then_some(screen),
             stop_polling,
@@ -768,7 +874,8 @@ mod tests {
         assert!(runtime.display_one(&ui));
         assert_eq!(ui.key().error.as_str(), "不可读");
         assert!(runtime.display_one(&ui));
-        assert_eq!(ui.service().error.as_str(), "连接断开");
+        assert!(ui.service().error.is_empty());
+        assert_eq!(ui.service().status.as_str(), "无法确认实际运行状态");
 
         ui.model.set_active_page(PageKey::Organizer);
         transition();
@@ -850,7 +957,7 @@ mod tests {
     fn command_clears_busy_on_error_and_refreshes_without_fabricating_stopped_state() {
         let ui = View::new(PageKey::WeLinkForwarding);
         let runtime = MemoryRuntime::default();
-        let state = Arc::new(Refresh::default());
+        let state = Arc::new(WeLinkPoll::default());
         let source = Arc::new(Mutex::new(Requests {
             keys: [Ok(true)].into(),
             start: [Err("后台未确认".into())].into(),
@@ -892,18 +999,51 @@ mod tests {
         runtime.display_one(&ui);
         assert!(!ui.busy() && !ui.key().known);
         assert!(ui.service().key_locked && !ui.service().startable);
-        assert_eq!(ui.model.get_welink_operation_error().as_str(), "后台未确认");
+        assert_eq!(ui.model.get_welink_operation_error().as_str(), "未能确认操作结果，请等待后台状态更新。");
         runtime.run_one();
         runtime.display_one(&ui);
         runtime.display_one(&ui);
         assert!(ui.service().running && ui.key().configured);
+        assert!(ui.model.get_welink_operation_error().is_empty());
+    }
+
+    #[test]
+    fn upload_errors_do_not_mask_an_unconfirmed_stop() {
+        let ui = View::new(PageKey::WeLinkForwarding);
+        let mut observation = Observation {
+            failed_action: Some(Action::Stop),
+            ..Observation::default()
+        };
+        ui.operation_error(UNCONFIRMED.into());
+        let now = std::time::Instant::now();
+        for seconds in [5, 60] {
+            observation.apply(&ui, Ok(Status {
+                phase: Phase::Retrying,
+                error: Some("GreeneTrans 上传确认超时，待发包已保留".into()),
+                recovering_secs: Some(seconds),
+                ..Status::default()
+            }), now);
+            assert!(ui.service().stoppable);
+            assert!(ui.model.get_welink_operation_error().contains("尚未停止"));
+            assert_eq!(ui.service().error.is_empty(), seconds < 60);
+        }
+        observation.apply(&ui, Ok(Status {
+            phase: Phase::Stopping,
+            ..Status::default()
+        }), now);
+        assert!(ui.model.get_welink_operation_error().is_empty());
+        assert_eq!(ui.service().status.as_str(), "正在停止");
+        assert!(!ui.service().stoppable && !ui.service().startable);
+        observation.apply(&ui, Ok(Status::default()), now);
+        assert!(ui.model.get_welink_operation_error().is_empty());
+        assert!(ui.service().startable);
     }
 
     #[test]
     fn stop_discards_a_running_snapshot_queued_before_the_operation() {
         let ui = View::new(PageKey::WeLinkForwarding);
         let runtime = MemoryRuntime::default();
-        let state = Arc::new(Refresh::default());
+        let state = Arc::new(WeLinkPoll::default());
         let running = |pid| Status {
             phase: Phase::Running,
             pid: Some(pid),
@@ -937,7 +1077,7 @@ mod tests {
     fn minimizing_discards_in_flight_results_and_restoring_allows_fresh_data() {
         let ui = View::new(PageKey::Settings);
         let runtime = MemoryRuntime::default();
-        let state = Arc::new(Refresh::default());
+        let state = Arc::new(WeLinkPoll::default());
         let source = Arc::new(Mutex::new(Requests {
             keys: [Ok(true), Ok(false)].into(),
             status: [
@@ -973,7 +1113,8 @@ mod tests {
         assert!(runtime.display_one(&ui));
         assert!(runtime.display_one(&ui));
         assert!(ui.key().known && !ui.key().configured);
-        assert_eq!(ui.service().error.as_str(), "后台不可达");
+        assert!(ui.service().error.is_empty());
+        assert_eq!(ui.service().status.as_str(), "无法确认实际运行状态");
         assert!(ui.service().key_locked && !ui.service().startable);
 
         refresh(&ui, &state, &runtime, source);
@@ -987,7 +1128,7 @@ mod tests {
     fn settings_write_updates_notice_without_leaking_it_to_another_page() {
         let ui = View::new(PageKey::Settings);
         let runtime = MemoryRuntime::default();
-        let state = Arc::new(Refresh::default());
+        let state = Arc::new(WeLinkPoll::default());
         let source = Arc::new(Mutex::new(Requests {
             status: [Ok(Status::default())].into(),
             ..Requests::default()
@@ -1105,6 +1246,64 @@ mod tests {
     }
 
     #[test]
+    fn transient_upload_has_a_grace_period_but_account_and_storage_do_not() {
+        let view = |secs, error: &str| status_view(Ok(Status {
+            phase: Phase::Retrying,
+            pending: 2,
+            error: Some(error.into()),
+            recovering_secs: secs,
+            ..Status::default()
+        }), false);
+        let reason = "GreeneTrans 服务端拒绝本批上传（FTP 550），待发包已保留";
+        let waiting = view(Some(59), reason);
+        assert!(waiting.error.is_empty() && waiting.stoppable);
+        assert!(waiting.status.contains("自动重试"));
+        let persistent = view(Some(60), reason);
+        assert!(persistent.error.contains("GreeneTrans") && !persistent.error.contains("550"));
+        let mismatch = view(None, "WeLink 账号或群已变更，等待原账号和群恢复");
+        assert!(mismatch.error.contains("原账号"));
+        assert!(!mismatch.status.contains("重试"));
+        for reason in [
+            "无法持久保存 WeLink 待发状态，请检查磁盘空间和权限",
+            "无法创建 WeLink 临时包",
+            "无法保存 WeLink 待发 ZIP",
+        ] {
+            let hint = view(None, reason).error;
+            assert!(hint.contains("磁盘空间") && hint.contains("目录权限"));
+        }
+    }
+
+    #[test]
+    fn stopped_with_unsaved_messages_explains_that_restart_will_not_backfill() {
+        let view = status_view(Ok(Status {
+            error: Some("有新消息未保存，停止后不会自动补发".into()),
+            ..Status::default()
+        }), false);
+        assert!(view.startable);
+        assert!(view.error.contains("未保存") && view.error.contains("不会自动补发"));
+    }
+
+    #[test]
+    fn lost_contact_is_timed_until_reliable_status_and_does_not_replay_a_command() {
+        let ui = View::new(PageKey::WeLinkForwarding);
+        ui.show_service(status_view(Ok(Status {
+            phase: Phase::Running,
+            ..Status::default()
+        }), false));
+        let mut observation = Observation::default();
+        let now = std::time::Instant::now();
+        let lost = || Err("退出通信失败：系统路径".into());
+        observation.apply(&ui, lost(), now);
+        assert!(ui.service().error.is_empty() && !ui.service().startable && ui.service().key_locked);
+        observation.apply(&ui, lost(), now + Duration::from_secs(60));
+        assert!(ui.service().error.contains("后台") && !ui.service().error.contains("系统路径"));
+        observation.apply(&ui, Ok(Status::default()), now + Duration::from_secs(61));
+        assert!(ui.service().error.is_empty() && ui.service().startable);
+        observation.apply(&ui, lost(), now + Duration::from_secs(62));
+        assert!(ui.service().error.is_empty());
+    }
+
+    #[test]
     fn backend_results_preserve_actual_service_state_and_key_lock() {
         let pending = Command::Start.pending_text();
         assert_eq!(pending, "正在请求启动转发…");
@@ -1132,7 +1331,7 @@ mod tests {
         assert_eq!(start.group_name.as_str(), "研发群");
         assert_eq!(start.last_message.as_str(), "刚收到");
         assert_eq!(start.last_upload.as_str(), "先前已上传");
-        assert_eq!(start.error.as_str(), "已重试");
+        assert_eq!(start.error.as_str(), "转发异常，请查看工具箱诊断日志。");
 
         let command = Command::Stop;
         assert_eq!(command.pending_text(), "正在请求停止转发…");
@@ -1148,7 +1347,7 @@ mod tests {
         let service = failed.service.unwrap();
         assert!(service.key_locked && !service.startable);
         assert_eq!(service.status.as_str(), "无法确认实际运行状态");
-        assert_eq!(failed.error.as_deref(), Some("无响应"));
+        assert_eq!(failed.error.as_deref(), Some("未能确认操作结果，请等待后台状态更新。"));
         assert!(!failed.key.unwrap().known);
     }
 

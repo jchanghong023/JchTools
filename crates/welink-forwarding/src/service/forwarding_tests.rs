@@ -28,7 +28,7 @@ impl history::ReadRows for HistoryFixture<'_> {
 #[derive(Clone)]
 struct ReceiptFixture {
     attempts: Arc<Mutex<Vec<UploadAttempt>>>,
-    fail_first: bool,
+    failures: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl<'a> Fixture<'a> {
             db: Rc::new(db),
             receipt: ReceiptFixture {
                 attempts: Arc::new(Mutex::new(Vec::new())),
-                fail_first: true,
+                failures: 1,
             },
             begin: Instant::now(),
             elapsed: Cell::new(Duration::ZERO),
@@ -139,7 +139,7 @@ impl<'a> Forwarding for Fixture<'a> {
         };
         let mut attempts = transmitter.attempts.lock().unwrap();
         attempts.push(attempt);
-        if transmitter.fail_first && attempts.len() == 1 {
+        if attempts.len() <= transmitter.failures {
             Err(ClipboardFailure::Unconfirmed("fixture did not confirm the batch".into()))
         } else {
             Ok(())
@@ -159,7 +159,7 @@ impl<'a> Forwarding for Fixture<'a> {
             self.begin.elapsed() < Duration::from_secs(2),
             "worker did not settle"
         );
-        let status = run.snapshot();
+        let status = run.snapshot_at(self.now());
         if status.phase == Phase::Stopping {
             return;
         }
@@ -200,6 +200,8 @@ impl<'a> Forwarding for Fixture<'a> {
                     Some("fixture did not confirm the batch")
                 );
                 assert_eq!(Queue::stored_count(&run.root).unwrap(), 1);
+                assert_eq!(status.recovering_secs, Some(0));
+                self.elapsed.set(self.elapsed.get() + Duration::from_secs(5));
             }
             (_, 2, Phase::Running) if self.elapsed.get() < CLIENT_POLL => {
                 assert_eq!(status.pending, 0);
@@ -212,11 +214,14 @@ impl<'a> Forwarding for Fixture<'a> {
                     status.group_name, None,
                     "lost client invalidates history binding"
                 );
+                assert_eq!(status.recovering_secs, Some(0));
                 self.disconnected.set(false);
                 self.elapsed.set(CLIENT_POLL * 2);
             }
             (_, 2, Phase::Running) => {
                 assert_eq!(status.group_name.as_deref(), Some("redomp"));
+                assert_eq!(status.error, None);
+                assert_eq!(status.recovering_secs, None);
                 assert_eq!(status.pending, 0);
                 run.request_stop();
             }
@@ -290,7 +295,7 @@ fn manual_restart_retries_the_stopped_batch_before_new_messages_without_backfill
     let restarted = starting(run.root.clone());
     let mut resume = Fixture::new(&restarted);
     resume.db = Rc::clone(&fixture.db);
-    resume.receipt.fail_first = false;
+    resume.receipt.failures = 0;
     resume.on_wait = Some(|fixture, status| match status.phase {
         Phase::Uploading => {
             if fixture.waits.replace(1) == 0 {
@@ -409,7 +414,7 @@ fn offline_client_and_mismatched_queue_owner_cannot_start_collecting() {
 }
 
 #[test]
-fn startup_releases_lease_and_persists_worker_error_without_losing_pending() {
+fn startup_releases_lease_and_keeps_current_failure_without_replaying_it_on_restart() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let name = format!(r"Local\JchTools-forwarding-{}", logging::new_operation_id());
@@ -443,5 +448,140 @@ fn startup_releases_lease_and_persists_worker_error_without_losing_pending() {
     );
     assert!(!Lease::occupied(&name).unwrap());
     assert_eq!(Queue::stored_count(root).unwrap(), 1);
-    assert_eq!(Summary::load(root).error, state.status.error);
+    assert_eq!(state.status.recovering_secs, None);
+    drop(state);
+    for _ in 0..2 {
+        let status = controller.snapshot_with(|| Ok(root.into()), || Ok(false)).unwrap();
+        assert_eq!(status.error.as_deref(), Some("fixture failure during initialization"));
+    }
+    assert_eq!(Controller::stored_status(root).unwrap().error, None);
+}
+
+#[test]
+fn changed_group_requires_immediate_attention_and_clears_without_an_upload() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = starting(temp.path().into());
+    let mut fixture = Fixture::new(&run);
+    fixture.on_wait = Some(|fixture, status| match fixture.elapsed.get() {
+        Duration::ZERO => {
+            fixture.db.execute_batch("UPDATE RecordTab SET GROUPID='8'").unwrap();
+            fixture.elapsed.set(CLIENT_POLL);
+        }
+        elapsed if elapsed == CLIENT_POLL => {
+            assert_eq!(status.phase, Phase::Retrying);
+            assert!(status.error.as_deref().unwrap().contains("账号或群已变更"));
+            assert_eq!(status.recovering_secs, None);
+            fixture.db.execute_batch("UPDATE RecordTab SET GROUPID='7'").unwrap();
+            fixture.elapsed.set(CLIENT_POLL * 2);
+        }
+        _ => {
+            assert_eq!(status.phase, Phase::Running);
+            assert_eq!(status.error, None);
+            fixture.run.request_stop();
+        }
+    });
+    forward(&run, &fixture).unwrap();
+    run.finish(Ok(()), None);
+    assert_eq!(run.snapshot().error, None);
+    assert_eq!(Controller::stored_status(temp.path()).unwrap().error, None);
+}
+
+#[test]
+fn stopping_before_a_failed_append_recovers_warns_about_unsaved_messages() {
+    for recover in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let run = starting(temp.path().into());
+        let mut fixture = Fixture::new(&run);
+        fixture.recover = recover;
+        fixture.on_wait = Some(|fixture, status| {
+            let pending = fixture.run.root.join("pending.json");
+            match fixture.waits.get() {
+                0 => {
+                    // 让本轮队列替换失败，不依赖真实磁盘余量或用户权限。
+                    fs::create_dir(pending).unwrap();
+                    fixture.db.execute_batch(
+                        "INSERT INTO RecordTab VALUES(42, 1740000001000, 'new message', '', '', '7', 'redomp');",
+                    ).unwrap();
+                }
+                1 => {
+                    assert_eq!(status.phase, Phase::Retrying);
+                    assert_eq!(status.pending, 0);
+                    assert!(status.error.as_deref().unwrap().contains("保存"));
+                    fs::remove_dir(pending).unwrap();
+                    if !fixture.recover {
+                        fixture.run.request_stop();
+                    }
+                }
+                2 => {
+                    assert_eq!(status.pending, 1);
+                    assert!(status.error.is_none());
+                    fixture.run.request_stop();
+                }
+                _ => panic!("停止后不应继续采集"),
+            }
+            fixture.waits.set(fixture.waits.get() + 1);
+        });
+        forward(&run, &fixture).unwrap();
+        run.finish(Ok(()), None);
+        let stopped = run.snapshot();
+        assert_eq!(stopped.phase, Phase::Stopped);
+        assert_eq!(stopped.pending, usize::from(recover));
+        if recover {
+            assert!(stopped.error.is_none());
+        } else {
+            assert!(stopped.error.unwrap().contains("新消息未保存"));
+        }
+        assert!(Controller::stored_status(temp.path()).unwrap().error.is_none());
+    }
+}
+
+#[test]
+fn retry_wait_collects_each_second_and_stops_before_next_submission() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = starting(temp.path().into());
+    let mut fixture = Fixture::new(&run);
+    fixture.receipt.failures = usize::MAX;
+    fixture.on_wait = Some(|fixture, status| {
+        let seconds = fixture.elapsed.get().as_secs();
+        let insert = |id: u64| {
+            fixture.db.execute(
+                "INSERT INTO RecordTab VALUES(?1, 1740000001000, 'message', '', '', '7', 'redomp')",
+                [id],
+            ).unwrap();
+        };
+        match status.phase {
+            Phase::Running => insert(42),
+            Phase::Batching => fixture.elapsed.set(Duration::from_secs(5)),
+            Phase::Uploading => {
+                if seconds > 5 {
+                    assert_eq!(status.recovering_secs, Some(seconds - 5));
+                    assert!(status.error.is_some());
+                }
+                thread::yield_now();
+            }
+            Phase::Retrying => {
+                let elapsed = seconds - 5;
+                assert_eq!(status.recovering_secs, Some(elapsed));
+                assert_eq!(Queue::stored_count(&fixture.run.root).unwrap() as u64, elapsed + 1);
+                let expected = [0, 5, 15, 35, 65, 95].partition_point(|&t| t <= elapsed);
+                assert_eq!(fixture.receipt.attempts.lock().unwrap().len(), expected);
+                if elapsed == 124 {
+                    fixture.run.request_stop();
+                } else {
+                    insert(43 + elapsed);
+                    fixture.elapsed.set(fixture.elapsed.get() + POLL);
+                }
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+    });
+    forward(&run, &fixture).unwrap();
+    run.finish(Ok(()), None);
+    let attempts = fixture.receipt.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 6);
+    assert!(attempts.iter().all(|attempt| attempt == &attempts[0]));
+    let stopped = Controller::stored_status(temp.path()).unwrap();
+    assert_eq!(stopped.pending, 125);
+    assert_eq!(stopped.recovering_secs, None);
+    assert_eq!(stopped.error.as_deref(), Some("fixture did not confirm the batch"));
 }

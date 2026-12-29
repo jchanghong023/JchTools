@@ -110,7 +110,8 @@ fn exit_cancel_and_repeated_stop_preserve_pending() {
     let first = run.lock().stop;
     run.request_stop();
     assert_eq!(run.lock().stop, first);
-    run.update(|status| {
+    run.update_state(|state| {
+        let status = &mut state.status;
         status.phase = Phase::Retrying;
         false
     });
@@ -323,13 +324,15 @@ fn regression_new_controller_recovers_summary_and_recounts_queue() {
         },
         None,
     );
-    run.update(|status| {
+    run.update_state(|state| {
+        let status = &mut state.status;
         status.last_message = Some("2026-12-19 12:01:02".into());
         status.last_upload = Some("2026-12-19 12:01:10 上传失败".into());
         status.error = Some("GreeneTrans 上传未确认".into());
         true
     });
-    run.update(|status| {
+    run.update_state(|state| {
+        let status = &mut state.status;
         status.error = None;
         false
     });
@@ -349,7 +352,7 @@ fn regression_new_controller_recovers_summary_and_recounts_queue() {
         status.last_upload.as_deref(),
         Some("2026-12-19 12:01:10 上传失败")
     );
-    assert_eq!(status.error.as_deref(), Some("GreeneTrans 上传未确认"));
+    assert_eq!(status.error, None);
 }
 
 #[test]
@@ -367,11 +370,15 @@ fn regression_worker_cannot_become_ready_after_the_deadline_without_a_status_que
     assert!(!run.ready(3, "redomp"));
     assert_eq!(run.snapshot().phase, Phase::Stopping);
     run.finish(Ok(()), None);
-    let status = Controller::default()
-        .snapshot_with(|| Ok(root.path().into()), || Ok(false))
-        .unwrap();
+    let status = run.snapshot();
     assert_eq!(status.phase, Phase::Stopped);
     assert_eq!(status.error.as_deref(), Some(START_TIMEOUT_MESSAGE));
+    // 本次启动超时要说明原因，但不能让下一次后台继承这次失败。
+    let restarted = Controller::default()
+        .snapshot_with(|| Ok(root.path().into()), || Ok(false))
+        .unwrap();
+    assert_eq!(restarted.phase, Phase::Stopped);
+    assert_eq!(restarted.error, None);
 }
 
 #[test]
@@ -502,7 +509,7 @@ fn summary_round_trips_and_survives_corrupt_files() {
 }
 
 #[test]
-fn summary_is_rewritten_only_when_time_or_error_changes() {
+fn summary_omits_transient_client_errors_and_keeps_actual_times() {
     let root = tempfile::tempdir().unwrap();
     let run = Run::new(
         root.path().into(),
@@ -512,27 +519,30 @@ fn summary_is_rewritten_only_when_time_or_error_changes() {
         },
         None,
     );
-    run.update(|status| {
+    run.update_state(|state| {
+        let status = &mut state.status;
         status.error = Some("first error".into());
         true
     });
     let path = root.path().join("summary.json");
-    assert!(fs::read_to_string(&path).unwrap().contains("first error"));
+    assert_eq!(Summary::load(root.path()).error, None);
 
     fs::write(&path, "manual edit").unwrap();
-    run.update(|status| {
+    run.update_state(|state| {
+        let status = &mut state.status;
         status.error = Some("first error".into());
         false
     });
     assert_eq!(fs::read_to_string(&path).unwrap(), "manual edit");
 
-    run.update(|status| {
+    run.update_state(|state| {
+        let status = &mut state.status;
         status.last_message = Some("2026-12-19 12:02:03".into());
         true
     });
     let rewritten = fs::read_to_string(&path).unwrap();
     assert!(rewritten.contains("2026-12-19 12:02:03"), "{rewritten}");
-    assert!(rewritten.contains("first error"), "{rewritten}");
+    assert!(!rewritten.contains("first error"), "{rewritten}");
 }
 
 #[test]
@@ -712,6 +722,21 @@ fn flight_settle_joins_worker_results() {
 }
 
 #[test]
+fn confirmed_upload_resets_the_next_batch_delay_and_recovery_clock() {
+    let now = Instant::now();
+    let mut retry = UploadRetry::default();
+    retry.settled(now, Some("上传未确认".into()));
+    retry.settled(now + Duration::from_secs(5), Some("通道占用".into()));
+    retry.settled(now + Duration::from_secs(15), None);
+    assert_eq!(retry.since, None);
+    assert_eq!(retry.next, None);
+    let later = now + Duration::from_secs(90);
+    retry.settled(later, Some("上传未确认".into()));
+    assert_eq!(retry.since, Some(later));
+    assert_eq!(retry.next, Some(later + Duration::from_secs(5)));
+}
+
+#[test]
 fn finish_upload_failure_preserves_the_queue_and_reports() {
     let root = tempfile::tempdir().unwrap();
     let mut queue = Queue::open(root.path(), Path::new("account"), "redomp").unwrap();
@@ -752,6 +777,7 @@ fn finish_upload_failure_preserves_the_queue_and_reports() {
     let status = run.snapshot();
     assert_eq!(status.pending, 1);
     assert_eq!(status.error.as_deref(), Some("synthetic upload failure"));
+    assert_eq!(status.recovering_secs, Some(0));
     assert!(status.last_upload.unwrap().ends_with(" 上传未确认"));
 
     let mut retry = Some(Flight { zip, worker: None, result: Some(Ok(())) });
@@ -760,6 +786,33 @@ fn finish_upload_failure_preserves_the_queue_and_reports() {
     let status = Controller::stored_status(root.path()).unwrap();
     assert!(status.last_upload.unwrap().ends_with(" 上传成功"));
     assert_eq!(status.error, None);
+}
+
+#[test]
+fn settling_an_upload_before_client_recheck_keeps_the_collection_problem() {
+    let root = tempfile::tempdir().unwrap();
+    let mut queue = Queue::open(root.path(), Path::new("account"), "redomp").unwrap();
+    queue.append(&[101], || Duration::ZERO).unwrap();
+    let zip = queue.pack(Duration::from_secs(5), |_, path| {
+        fs::write(path, b"zip").map_err(|error| error.to_string())
+    }).unwrap().unwrap();
+    let run = Run::new(root.path().into(), Status {
+        phase: Phase::Uploading,
+        pending: 1,
+        error: Some("等待 WeLink 恢复".into()),
+        recovering_secs: Some(64),
+        ..Status::default()
+    }, Some("上次上传未确认".into()));
+    run.lock().collection_fault = Some(CollectionFault::Client);
+    let mut flight = Some(Flight { zip, worker: None, result: Some(Ok(())) });
+    finish_upload(&mut flight, &mut queue, &run, false).unwrap();
+    let status = run.snapshot();
+    assert_eq!(status.pending, 0);
+    assert!(status.last_upload.unwrap().ends_with("上传成功"));
+    assert_eq!(status.phase, Phase::Retrying);
+    assert_eq!(status.error.as_deref(), Some("等待 WeLink 恢复"));
+    assert_eq!(status.recovering_secs, Some(64));
+    assert!(Summary::load(root.path()).error.is_none());
 }
 
 #[test]

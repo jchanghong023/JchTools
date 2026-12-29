@@ -21,15 +21,12 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-pub use formats::{is_common_document_format, supported_document_formats, FormatGroup};
+pub use formats::{file_groups, is_common_document_format, supported_document_formats, FormatGroup};
 pub use run::{
     confirmed_cancellation, page_readiness, readiness, readiness_for_groups, readiness_for_groups_at,
-    readiness_for_groups_cancelable, run, Event, Options, Summary,
+    readiness_for_input, run, Event, Options, Summary,
 };
-pub use scan::{check_directories, ScanProgress};
-
-#[cfg(test)]
-pub(crate) use run::platform_preflight;
+pub use scan::{check_paths, input_is_file, ScanProgress};
 
 #[cfg(test)]
 use {

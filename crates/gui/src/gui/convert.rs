@@ -2,11 +2,11 @@
 use super::settings::AssetChecks;
 use super::{
     markdown, pick_directory, AppWindow, Arc, ComponentHandle, ConvertCounts, Duration, Event,
-    EventSender, FormatGroup, Instant, Ordering, PageKey, PathBuf, Rc, RefCell, Result, RuntimeMode,
-    State,
+    EventSender, FormatGroup, Instant, Ordering, PageKey, PathBuf, Rc, RefCell, Result,
+    RuntimeMode, State,
 };
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::thread::{self, JoinHandle};
 
 pub(super) fn wire_markdown_converter(
@@ -19,16 +19,22 @@ pub(super) fn wire_markdown_converter(
         ui,
         state,
         pick_tool_directory,
+        |start| {
+            let title = "选择待转换文件";
+            super::logged_file_dialog(title, start, || {
+                let mut dialog = rfd::FileDialog::new().set_title(title);
+                if let Some(start) = start {
+                    dialog = dialog.set_directory(start);
+                }
+                dialog.pick_file()
+            })
+        },
         super::exit_paused,
         move |job| {
             let out = out.clone();
-            let _ = spawn_preflight(
-                job,
-                markdown::readiness_for_groups_cancelable,
-                move |event| {
-                    let _ = out.send(event);
-                },
-            );
+            let _ = spawn_preflight(job, markdown::readiness_for_input, move |event| {
+                let _ = out.send(event);
+            });
         },
     );
 }
@@ -39,6 +45,7 @@ fn wire_converter_with(
     ui: &AppWindow,
     state: &Rc<RefCell<State>>,
     pick: impl Fn(&AppWindow, &str, &str) -> Option<PathBuf> + Clone + 'static,
+    pick_file: impl Fn(Option<&Path>) -> Option<PathBuf> + 'static,
     exit_paused: impl Fn() -> bool + 'static,
     submit: impl Fn(PreflightJob) + 'static,
 ) {
@@ -50,24 +57,85 @@ fn wire_converter_with(
             }
         });
     }
+    let edits = Arc::new(AtomicU64::new(0));
+    {
+        let weak = ui.as_weak();
+        let edits = Arc::clone(&edits);
+        let timer = slint::Timer::default();
+        ui.on_convert_input_edited(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let revision = edits.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            timer.stop();
+            if ui.get_convert_input().is_empty() {
+                apply_input_kind(&ui, Ok(false));
+                return;
+            }
+            ui.set_convert_input_note("正在识别输入路径…".into());
+            let weak = ui.as_weak();
+            let edits = Arc::clone(&edits);
+            timer.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(150),
+                move || {
+                    let Some(ui) = weak.upgrade() else { return };
+                    if edits.load(Ordering::Relaxed) != revision {
+                        return;
+                    }
+                    let entered = ui.get_convert_input().to_string();
+                    let weak = ui.as_weak();
+                    let edits = Arc::clone(&edits);
+                    thread::spawn(move || {
+                        let kind = markdown::input_is_file(input_path(&entered));
+                        if let Err(reason) = &kind {
+                            tracing::warn!(event = "markdown_input_invalid",
+                            reason = %jchtools_foundation::logging::safe_error(reason),
+                            "无法识别转换输入，未启动任务");
+                        }
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            apply_detected_input(&ui, &edits, revision, kind);
+                        });
+                    });
+                },
+            );
+        });
+    }
+    {
+        let weak = ui.as_weak();
+        let edits = Arc::clone(&edits);
+        ui.on_convert_choose_file(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let current = ui.get_convert_input();
+            if let Some(path) = pick_file(input_directory(&ui, current.as_str())) {
+                edits.fetch_add(1, Ordering::Relaxed);
+                ui.set_convert_input(path.display().to_string().into());
+                apply_input_kind(&ui, Ok(true));
+            }
+        });
+    }
     {
         let weak = ui.as_weak();
         let pick = pick.clone();
         ui.on_convert_choose_input(move || {
-            if let Some(ui) = weak.upgrade() {
-                choose_conversion_directory(&ui, ConversionDirectory::Input, |title, entered| {
-                    pick(&ui, title, entered)
-                });
+            let Some(ui) = weak.upgrade() else { return };
+            let current = ui.get_convert_input();
+            let start = input_directory(&ui, current.as_str()).unwrap_or_else(|| Path::new(""));
+            if let Some(path) = pick(&ui, "选择待转换目录", &start.to_string_lossy()) {
+                edits.fetch_add(1, Ordering::Relaxed);
+                ui.set_convert_input(path.display().to_string().into());
+                apply_input_kind(&ui, Ok(false));
             }
         });
     }
     {
         let weak = ui.as_weak();
         ui.on_convert_choose_output(move || {
-            if let Some(ui) = weak.upgrade() {
-                choose_conversion_directory(&ui, ConversionDirectory::Output, |title, entered| {
-                    pick(&ui, title, entered)
-                });
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(path) = pick(
+                &ui,
+                "选择 Markdown 输出目录",
+                ui.get_convert_output_dir().as_str(),
+            ) {
+                ui.set_convert_output_dir(path.display().to_string().into());
             }
         });
     }
@@ -91,9 +159,52 @@ fn wire_converter_with(
     }
 }
 
-enum ConversionDirectory {
-    Input,
-    Output,
+fn input_path(entered: &str) -> &Path {
+    // Windows 资源管理器的「复制文件地址」会在路径两端附加双引号。
+    Path::new(
+        entered
+            .trim()
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(entered),
+    )
+}
+
+fn input_directory<'a>(ui: &AppWindow, entered: &'a str) -> Option<&'a Path> {
+    // 只用已识别的路径，选择文件时不在界面线程访问文件系统。
+    if entered.is_empty() || !ui.get_convert_input_note().is_empty() {
+        return None;
+    }
+    let path = input_path(entered);
+    if ui.get_convert_single_file() {
+        path.parent().filter(|parent| !parent.as_os_str().is_empty())
+    } else {
+        Some(path)
+    }
+}
+
+fn apply_detected_input(ui: &AppWindow, edits: &AtomicU64, revision: u64, kind: Result<bool, String>) {
+    // 即使编辑后恢复为同一段文字，也只能使用最后一次识别结果。
+    if edits.load(Ordering::Relaxed) == revision {
+        apply_input_kind(ui, kind);
+    }
+}
+
+fn apply_input_kind(ui: &AppWindow, kind: Result<bool, String>) {
+    ui.set_convert_start_error("".into());
+    let single = match kind {
+        Ok(single) => single,
+        Err(message) => {
+            ui.set_convert_input_note(message.into());
+            return;
+        }
+    };
+    ui.set_convert_input_note("".into());
+    let was_single = ui.get_convert_single_file();
+    ui.set_convert_single_file(single);
+    if single || was_single {
+        ui.invoke_convert_selection_changed();
+    }
 }
 
 // 复用目录选择器的起点、取消语义与日志，页面只负责把选中结果写回自己的字段。
@@ -101,24 +212,6 @@ pub(super) fn pick_tool_directory(ui: &AppWindow, title: &str, entered: &str) ->
     let mut chosen = None;
     pick_directory(ui, title, entered, |_, path| chosen = Some(path));
     chosen
-}
-
-fn choose_conversion_directory(
-    ui: &AppWindow,
-    field: ConversionDirectory,
-    pick: impl FnOnce(&str, &str) -> Option<PathBuf>,
-) {
-    let (title, current) = match field {
-        ConversionDirectory::Input => ("选择待转换目录", ui.get_convert_input_dir()),
-        ConversionDirectory::Output => ("选择 Markdown 输出目录", ui.get_convert_output_dir()),
-    };
-    if let Some(path) = pick(title, current.as_str()) {
-        let value = path.display().to_string().into();
-        match field {
-            ConversionDirectory::Input => ui.set_convert_input_dir(value),
-            ConversionDirectory::Output => ui.set_convert_output_dir(value),
-        }
-    }
 }
 
 fn stop_conversion(ui: Option<&AppWindow>, state: &RefCell<State>) {
@@ -282,11 +375,18 @@ fn prepare_readiness(ui: &AppWindow, state: &RefCell<State>) -> Option<Readiness
     if runtime_dir.trim().is_empty() {
         ui.set_convert_runtime_confirmed(false);
     }
-    let selection = readiness_group(
-        selected_conversion_groups(ui),
-        runtime_dir.as_str(),
-        ui.get_convert_runtime_confirmed(),
-    );
+    let confirmed = ui.get_convert_runtime_confirmed();
+    let selection = if ui.get_convert_single_file() {
+        markdown::file_groups(input_path(ui.get_convert_input().as_str())).and_then(|groups| {
+            readiness_group(groups.iter().copied(), runtime_dir.as_str(), confirmed)
+        })
+    } else {
+        readiness_group(
+            selected_conversion_groups(ui),
+            runtime_dir.as_str(),
+            confirmed,
+        )
+    };
     ui.set_convert_ready(false);
     let group = match selection {
         Ok(group) => group,
@@ -371,7 +471,7 @@ pub(super) fn parse_validate_timeout_secs(value: &str) -> Result<u64, String> {
 
 fn spawn_preflight(
     (generation, options, cancel): PreflightJob,
-    check: impl FnOnce(&[FormatGroup], &AtomicBool) -> Result<(), String> + Send + 'static,
+    check: impl FnOnce(&markdown::Options, &AtomicBool) -> Result<(), String> + Send + 'static,
     publish: impl FnOnce(Event) + Send + 'static,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -379,7 +479,7 @@ fn spawn_preflight(
             generation,
             &options,
             &cancel,
-            |groups| check(groups, &cancel),
+            |options| check(options, &cancel),
         )));
     })
 }
@@ -397,6 +497,7 @@ fn prepare_conversion(
         || ui.get_convert_initializing()
         || ui.get_convert_runtime_saving()
         || !ui.get_convert_ready()
+        || !ui.get_convert_input_note().is_empty()
     {
         return None;
     }
@@ -411,17 +512,22 @@ fn prepare_conversion(
             return None;
         }
     };
-    let groups: Vec<_> = selected_conversion_groups(ui).collect();
-    if groups.is_empty() {
-        ui.set_error_text("至少选择一种转换类型".into());
-        return None;
-    }
-    let options = markdown::Options {
-        input_dir: ui.get_convert_input_dir().as_str().into(),
-        output_dir: ui.get_convert_output_dir().as_str().into(),
-        flat: ui.get_convert_flat(),
-        groups,
-        timeout_secs,
+    let input = input_path(ui.get_convert_input().as_str()).to_path_buf();
+    let options = if ui.get_convert_single_file() {
+        markdown::Options::file(input, timeout_secs)
+    } else {
+        let groups: Vec<_> = selected_conversion_groups(ui).collect();
+        if groups.is_empty() {
+            ui.set_error_text("至少选择一种转换类型".into());
+            return None;
+        }
+        markdown::Options::directory(
+            input,
+            ui.get_convert_output_dir().as_str().into(),
+            ui.get_convert_flat(),
+            groups,
+            timeout_secs,
+        )
     };
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let generation = {
@@ -439,7 +545,7 @@ fn prepare_conversion(
     ui.set_notice_text("".into());
     ui.set_convert_preparing(true);
     ui.set_convert_start_error("".into());
-    ui.set_convert_status("正在检查所选组件和输入输出目录…".into());
+    ui.set_convert_status("正在检查所选组件和输入输出路径…".into());
     Some((generation, options, cancel))
 }
 
@@ -447,7 +553,7 @@ fn preflight(
     generation: u64,
     options: &markdown::Options,
     cancel: &AtomicBool,
-    readiness: impl FnOnce(&[FormatGroup]) -> Result<(), String>,
+    readiness: impl FnOnce(&markdown::Options) -> Result<(), String>,
 ) -> String {
     let span = jchtools_foundation::logging::operation_span("markdown", "conversion_preflight");
     let _entered = span.enter();
@@ -455,8 +561,8 @@ fn preflight(
         if cancel.load(Ordering::Acquire) {
             return Err("用户取消检查".to_string());
         }
-        markdown::check_directories(options)?;
-        let result = readiness(&options.groups);
+        markdown::check_paths(options)?;
+        let result = readiness(options);
         if cancel.load(Ordering::Acquire)
             && (result.is_ok()
                 || result
@@ -481,7 +587,7 @@ fn preflight(
         );
     } else {
         // 此边界在解析、转换正文前，只产生本地目录和组件可用性诊断。
-        tracing::error!(event = "markdown_preflight_failed", generation, input_dir = %options.input_dir.display(), output_dir = %options.output_dir.display(), reason = %jchtools_foundation::logging::safe_error(&message), task_started = false, "转 Markdown 开始前检查失败");
+        tracing::error!(event = "markdown_preflight_failed", generation, input = %options.input.display(), output_dir = %options.output_dir().display(), reason = %jchtools_foundation::logging::safe_error(&message), task_started = false, "转 Markdown 开始前检查失败");
     }
     format!(
         "CONVERTER_PREFLIGHT|{generation}|{}|{message}",
@@ -613,7 +719,10 @@ fn conversion_event(event: markdown::Event) -> String {
             message.replace('|', "／")
         ),
         markdown::Event::FileUnconfirmed { relative, message } => {
-            format!("CONVERTER_FILE_UNCONFIRMED|{}|{message}", relative.display())
+            format!(
+                "CONVERTER_FILE_UNCONFIRMED|{}|{message}",
+                relative.display()
+            )
         }
         markdown::Event::Log(text) => format!("CONVERTER_LOG|{text}"),
         markdown::Event::FileCancelled { relative } => {
@@ -661,7 +770,7 @@ mod tests {
     fn picker_edits_only_selected_field_and_keeps_drafts_on_cancellation() {
         let ui = model();
         let state = Rc::new(RefCell::new(super::super::run::initial_state()));
-        ui.set_convert_input_dir("原始输入".into());
+        ui.set_convert_input("原始输入".into());
         ui.set_convert_output_dir("原始输出".into());
         let pick_output = Rc::new(Cell::new(false));
         let select = pick_output.clone();
@@ -673,17 +782,167 @@ mod tests {
                 "原始输出" if select.get() => Some("新输出".into()),
                 _ => None,
             },
+            |_| None,
             || false,
             |_| {},
         );
         ui.invoke_convert_choose_input();
         ui.invoke_convert_choose_output();
-        assert_eq!(ui.get_convert_input_dir().as_str(), "新输入");
+        assert_eq!(ui.get_convert_input().as_str(), "新输入");
         assert_eq!(ui.get_convert_output_dir().as_str(), "原始输出");
         pick_output.set(true);
         ui.invoke_convert_choose_output();
-        assert_eq!(ui.get_convert_input_dir().as_str(), "新输入");
+        assert_eq!(ui.get_convert_input().as_str(), "新输入");
         assert_eq!(ui.get_convert_output_dir().as_str(), "新输出");
+    }
+
+    #[test]
+    fn file_picker_ignores_unresolved_input_and_uses_the_last_identified_directory() {
+        let ui = model();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        let starts = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&starts);
+        wire_converter_with(
+            &ui,
+            &state,
+            |_, _, _| None,
+            move |start| {
+                seen.borrow_mut().push(start.map(Path::to_path_buf));
+                None
+            },
+            || false,
+            |_| {},
+        );
+        let temp = tempfile::tempdir().unwrap();
+        ui.set_convert_input(temp.path().display().to_string().into());
+        ui.set_convert_input_note("正在识别输入路径…".into());
+        ui.invoke_convert_choose_file();
+        apply_input_kind(&ui, Err("路径不可用".into()));
+        ui.invoke_convert_choose_file();
+        apply_input_kind(&ui, Ok(false));
+        let known = temp.path().to_path_buf();
+        drop(temp);
+        ui.invoke_convert_choose_file();
+        assert_eq!(*starts.borrow(), [None, None, Some(known)]);
+    }
+
+    #[test]
+    fn selected_directory_keeps_a_trailing_ideographic_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("资料\u{3000}");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(temp.path().join("资料")).unwrap();
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        select_formats(&ui, &[FormatGroup::Pdf]);
+        ui.set_convert_ready(true);
+        ui.set_convert_timeout_secs("60".into());
+        ui.set_convert_output_dir(temp.path().display().to_string().into());
+        for entered in [selected.display().to_string(), format!("\"{}\"", selected.display())] {
+            ui.set_convert_input(entered.into());
+            let (_, options, _) = prepare_conversion(&ui, &state, false).unwrap();
+            assert_eq!(options.input, selected);
+            ui.set_convert_preparing(false);
+        }
+    }
+
+    #[test]
+    fn file_without_extension_reports_format_before_component_availability() {
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        ui.set_convert_input("README".into());
+        apply_input_kind(&ui, Ok(true));
+        assert!(prepare_readiness(&ui, &state).is_none());
+        assert!(!ui.get_convert_ready());
+        assert!(ui.get_convert_status().contains("不支持该文件格式"));
+    }
+
+    #[test]
+    fn picked_file_ignores_empty_batch_selection_and_needs_no_output_field() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("one.PDF");
+        std::fs::write(&file, b"source").unwrap();
+        let ui = model();
+        let state = Rc::new(RefCell::new(super::super::run::initial_state()));
+        select_formats(&ui, &[]);
+        ui.set_convert_flat(true);
+        ui.set_convert_timeout_secs("30".into());
+        let pending = Rc::new(RefCell::new(None));
+        let enqueue = pending.clone();
+        let selected = file.clone();
+        wire_converter_with(
+            &ui,
+            &state,
+            |_, _, _| None,
+            move |_| Some(selected.clone()),
+            || false,
+            move |job| *enqueue.borrow_mut() = Some(job),
+        );
+        ui.invoke_convert_choose_file();
+        assert!(ui.get_convert_single_file());
+        assert!(ui.get_convert_output_dir().is_empty());
+        ui.set_convert_ready(true);
+        ui.invoke_convert_start();
+        let (_, options, _) = pending.take().unwrap();
+        assert_eq!(options.input, file);
+        assert_eq!(options.output_dir(), temp.path());
+        assert!(!options.flat());
+        assert!(options.groups().unwrap().contains(&FormatGroup::Pdf));
+        assert!(!options.groups().unwrap().contains(&FormatGroup::Media));
+        markdown::check_paths(&options).unwrap();
+    }
+
+    #[test]
+    fn pasted_media_uses_its_own_components_then_restores_directory_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("recording 1.MP4");
+        std::fs::write(&file, b"source").unwrap();
+        let entered = format!("\"{}\"", file.display());
+        let ui = model();
+        let state = RefCell::new(super::super::run::initial_state());
+        ui.set_convert_runtime_dir("runtime".into());
+        ui.set_convert_runtime_confirmed(true);
+        ui.set_convert_timeout_secs("60".into());
+        ui.set_convert_flat(true);
+        ui.set_convert_output_dir("previous".into());
+        select_formats(&ui, &[FormatGroup::Office]);
+        ui.set_convert_input(entered.clone().into());
+        ui.set_convert_input_note("正在识别输入路径…".into());
+        ui.set_convert_ready(true);
+        assert!(prepare_conversion(&ui, &state, false).is_none());
+        let edits = AtomicU64::new(3);
+        // 输入 A → B → A，第一轮看到的 A 还是目录。
+        apply_detected_input(&ui, &edits, 1, Ok(false));
+        assert!(!ui.get_convert_input_note().is_empty());
+        apply_detected_input(&ui, &edits, 3, markdown::input_is_file(input_path(&entered)));
+        assert!(ui.get_convert_single_file());
+        assert_eq!(
+            prepare_readiness(&ui, &state).unwrap().group,
+            FormatGroup::Media
+        );
+        ui.set_convert_ready(true);
+        let (_, options, _) = prepare_conversion(&ui, &state, false).unwrap();
+        assert_eq!(options.input, file);
+        assert_eq!(options.output_dir(), temp.path());
+        assert_eq!(options.groups().unwrap(), [FormatGroup::Media]);
+
+        let directory = temp.path().display().to_string();
+        ui.set_convert_preparing(false);
+        ui.set_convert_input(directory.into());
+        ui.set_convert_input_note("正在识别输入路径…".into());
+        edits.store(4, Ordering::Relaxed);
+        apply_detected_input(&ui, &edits, 4, markdown::input_is_file(temp.path()));
+        apply_detected_input(&ui, &edits, 3, Ok(true));
+        assert!(!ui.get_convert_single_file());
+        assert_eq!(
+            prepare_readiness(&ui, &state).unwrap().group,
+            FormatGroup::Office
+        );
+        ui.set_convert_ready(true);
+        let (_, batch, _) = prepare_conversion(&ui, &state, false).unwrap();
+        assert_eq!(batch.output_dir(), Path::new("previous"));
+        assert!(batch.flat());
+        assert_eq!(batch.groups().unwrap(), [FormatGroup::Office]);
     }
 
     #[test]
@@ -750,7 +1009,7 @@ mod tests {
         let output = tempfile::tempdir().unwrap();
         let ui = model();
         let state = Rc::new(RefCell::new(super::super::run::initial_state()));
-        ui.set_convert_input_dir(input.path().display().to_string().into());
+        ui.set_convert_input(input.path().display().to_string().into());
         ui.set_convert_output_dir(output.path().display().to_string().into());
         ui.set_convert_timeout_secs("1".into());
         ui.set_convert_ready(true);
@@ -761,6 +1020,7 @@ mod tests {
             &ui,
             &state,
             |_, _, _| None,
+            |_| None,
             || false,
             move |job| {
                 let _ = enqueue.replace(Some(job));
@@ -772,8 +1032,8 @@ mod tests {
         let (publish, messages) = mpsc::channel();
         let job = spawn_preflight(
             pending.take().unwrap(),
-            move |groups, _| {
-                assert_eq!(groups, [FormatGroup::Pdf].as_slice());
+            move |options, _| {
+                assert_eq!(options.groups().unwrap(), [FormatGroup::Pdf].as_slice());
                 checking.send(()).unwrap();
                 can_finish.recv().map_err(|_| "检查中断".into())
             },
@@ -795,13 +1055,13 @@ mod tests {
         use super::super::tests::record_gui_logs;
         let input = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
-        let options = markdown::Options {
-            input_dir: input.path().into(),
-            output_dir: output.path().into(),
-            flat: false,
-            groups: vec![FormatGroup::Pdf],
-            timeout_secs: 1,
-        };
+        let options = markdown::Options::directory(
+            input.path().into(),
+            output.path().into(),
+            false,
+            vec![FormatGroup::Pdf],
+            1,
+        );
         let cancelled = AtomicBool::new(true);
         let (text, records) = record_gui_logs(|| {
             preflight(11, &options, &cancelled, |_| panic!("取消后不执行资产检查"))
@@ -924,6 +1184,7 @@ mod tests {
             &ui,
             &state,
             |_, _, _| None,
+            |_| None,
             move || exit.get(),
             move |job| enqueue.borrow_mut().push(job),
         );
@@ -946,7 +1207,7 @@ mod tests {
         ui.invoke_convert_start();
         assert_eq!(ui.get_error_text().as_str(), "至少选择一种转换类型");
 
-        ui.set_convert_input_dir("input".into());
+        ui.set_convert_input("input".into());
         ui.set_convert_output_dir("out".into());
         select_formats(&ui, &[FormatGroup::Pdf, FormatGroup::Office]);
         ui.set_convert_flat(true);
@@ -955,14 +1216,14 @@ mod tests {
         state.borrow_mut().convert_readiness_missed = true;
         ui.invoke_convert_start();
         let (generation, options, cancel) = pending.borrow_mut().pop().unwrap();
-        assert_eq!(options.groups, [FormatGroup::Pdf, FormatGroup::Office]);
-        assert_eq!(options.input_dir, Path::new("input"));
-        assert_eq!(options.output_dir, Path::new("out"));
-        assert!(options.flat);
+        assert_eq!(options.groups().unwrap(), [FormatGroup::Pdf, FormatGroup::Office]);
+        assert_eq!(options.input, Path::new("input"));
+        assert_eq!(options.output_dir(), Path::new("out"));
+        assert!(options.flat());
         assert!(!ui.get_ready());
         assert!(ui.get_error_text().is_empty() && ui.get_notice_text().is_empty());
         assert!(ui.get_convert_preparing());
-        assert!(ui.get_convert_status().contains("输入输出目录"));
+        assert!(ui.get_convert_status().contains("输入输出路径"));
         assert_eq!(state.borrow().convert_preflight_generation, generation);
         assert!(!state.borrow().convert_readiness_missed);
         ui.invoke_convert_start();
@@ -1013,13 +1274,13 @@ mod tests {
         dispatch_conversion(
             &ui,
             &state,
-            markdown::Options {
-                input_dir: "input".into(),
-                output_dir: "output".into(),
-                flat: false,
-                groups: vec![FormatGroup::Pdf],
-                timeout_secs: 1,
-            },
+            markdown::Options::directory(
+                "input".into(),
+                "output".into(),
+                false,
+                vec![FormatGroup::Pdf],
+                1,
+            ),
             move |event| {
                 let open = !matches!(event, Event::MdDone(_));
                 publish.send(event).unwrap();
@@ -1125,19 +1386,19 @@ mod tests {
         let dir = temp.path().to_path_buf();
         let missing = dir.join("missing");
         for (input_dir, output_dir, message) in [
-            (missing.clone(), dir.clone(), "输入路径无效：无法检查目录"),
+            (missing.clone(), dir.clone(), "输入路径无效：无法检查路径"),
             (file.clone(), dir.clone(), "输入路径无效：不是目录"),
-            (dir.clone(), missing, "输出路径无效：无法检查目录"),
+            (dir.clone(), missing, "输出路径无效：无法检查路径"),
             (dir.clone(), file, "输出路径无效：不是目录"),
             (dir.clone(), dir.join("."), "输入与输出目录不能相同"),
         ] {
-            let options = markdown::Options {
+            let options = markdown::Options::directory(
                 input_dir,
                 output_dir,
-                flat: false,
-                groups: vec![FormatGroup::Pdf],
-                timeout_secs: 1,
-            };
+                false,
+                vec![FormatGroup::Pdf],
+                1,
+            );
             let touched = std::cell::Cell::new(false);
             let text = preflight(7, &options, &AtomicBool::new(false), |_| {
                 touched.set(true);
@@ -1155,17 +1416,17 @@ mod tests {
     fn preflight_rechecks_cancel_after_readiness_and_never_leaks_panics() {
         let input = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
-        let options = markdown::Options {
-            input_dir: input.path().into(),
-            output_dir: output.path().into(),
-            flat: false,
-            groups: vec![FormatGroup::Media],
-            timeout_secs: 1,
-        };
+        let options = markdown::Options::directory(
+            input.path().into(),
+            output.path().into(),
+            false,
+            vec![FormatGroup::Media],
+            1,
+        );
         let cancel = AtomicBool::new(false);
         assert_eq!(
-            preflight(9, &options, &cancel, |groups| {
-                assert_eq!(groups, [FormatGroup::Media].as_slice());
+            preflight(9, &options, &cancel, |options| {
+                assert_eq!(options.groups().unwrap(), [FormatGroup::Media].as_slice());
                 Ok(())
             }),
             "CONVERTER_PREFLIGHT|9|1|"

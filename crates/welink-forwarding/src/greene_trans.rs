@@ -312,8 +312,8 @@ impl Transfer {
             }
             Err(error) => failed!(NotStarted, "reserve", "lease_error", error,),
         };
-        // 对工具箱以外的既有上传仍要验证日志起点，不能将其迟到回执归给本次。
-        let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, true) {
+        // 黄区只记录新增日志起点，红区仍要求旧事务已结束。
+        let mut receipt = match UploadConfirmation::at_boundary(&self.log, filename, !forwarding_mode) {
             Ok(receipt) => receipt,
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 failed!(
@@ -321,7 +321,7 @@ impl Transfer {
                     "snapshot_log",
                     "boundary_unverified",
                     if forwarding_mode {
-                        "无法确定 GreeneTrans 日志起点是否无其他在途上传，待发包已保留"
+                        "无法核实 GreeneTrans 日志起点，待发包已保留"
                     } else {
                         "无法确定 GreeneTrans 日志起点是否无其他在途上传"
                     },
@@ -335,9 +335,6 @@ impl Transfer {
                 os_code = error.raw_os_error(),
             ),
         };
-        // 转发批次复用同一个不可变 ZIP，日志里会出现本批重试或目录列举的
-        // 旧事务；红区粘贴板每次内容不同，必须保持严格归属。
-        receipt.receipt.reusable_batch = forwarding_mode;
         let Some(batch_directory) = zip.parent() else {
             failed!(
                 NotStarted,
@@ -643,6 +640,7 @@ struct ClipboardReceipt {
     data_open: bool,
     terminal: Option<Receipt>,
     reusable_batch: bool,
+    connection: Option<(u64, u64)>,
 }
 
 impl ClipboardReceipt {
@@ -651,9 +649,10 @@ impl ClipboardReceipt {
             self.discard_prefix = false;
             return Ok(());
         }
-        let line = clipboard_protocol_record(line);
+        let (header, line) = protocol_record(line);
         if self.reusable_batch {
-            self.scan_reusable_batch(line, filename);
+            let connection = header.map(connection_identity).transpose()?;
+            self.scan_reusable_batch(line, filename, connection);
             return Ok(());
         }
         if data_command().is_match(line) {
@@ -696,26 +695,47 @@ impl ClipboardReceipt {
     /// 转发批次：客户端覆盖已存在的同名文件前会先列目录，日志又按缓冲成批落盘，
     /// 因此观察窗口里可能出现旧事务的命令与回执。只有本批 STOR 之后的数据连接
     /// 与其 226 才能确认本批，其余一律忽略；缺少数据连接的 226 不属于本批。
-    fn scan_reusable_batch(&mut self, line: &[u8], filename: &[u8]) {
-        if data_command().is_match(line) {
-            // 新数据命令结束上一条命令的归属，后续回执只能归于新的目标 STOR。
-            self.transfer = line.strip_prefix(b"STOR ") == Some(filename);
+    fn scan_reusable_batch(
+        &mut self,
+        line: &[u8],
+        filename: &[u8],
+        connection: Option<(u64, u64)>,
+    ) {
+        // 同批重试可能已经换了连接；从本次 STOR 重新归属，不等旧连接收尾。
+        if line.strip_prefix(b"STOR ") == Some(filename) {
+            self.transfer = true;
+            self.connection = connection;
             self.data_open = false;
-            if self.transfer {
-                self.terminal = None;
-            }
+            self.terminal = None;
             return;
         }
         if !self.transfer || self.terminal.is_some() {
+            return;
+        }
+        if self.connection != connection {
+            // 明确来自另一连接的记录不干扰本批；混入无身份协议记录时无法继续归属。
+            if (self.connection.is_none() || connection.is_none())
+                && (data_command().is_match(line) || ftp_reply().is_match(line))
+            {
+                self.transfer = false;
+            }
+            return;
+        }
+        if data_command().is_match(line) {
+            self.transfer = false;
             return;
         }
         match line {
             b"226 Transfer complete." if self.data_open => {
                 self.terminal = Some(Receipt::Confirmed);
             }
-            [b'1', b'2', b'5', b' ', ..] | [b'1', b'5', b'0', b' ', ..] => {
+            [b'1', b'2', b'5', b' ', ..] | [b'1', b'5', b'0', b' ', ..]
+                if !self.data_open =>
+            {
                 self.data_open = true;
             }
+            // 旧事务迟到的完成记录不能替代本批的数据连接。
+            b"226 Transfer complete." => {}
             [a @ (b'4' | b'5'), b @ b'0'..=b'9', c @ b'0'..=b'9', b' ', ..]
                 if !self.data_open
                     && matches!(
@@ -727,7 +747,7 @@ impl ClipboardReceipt {
                     u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
                 self.terminal = Some(Receipt::Rejected(code));
             }
-            _ if failed_reply(line) || (self.data_open && completed_reply(line)) => {
+            _ if ftp_reply().is_match(line) => {
                 self.transfer = false;
                 self.data_open = false;
             }
@@ -737,6 +757,25 @@ impl ClipboardReceipt {
 }
 
 fn clipboard_protocol_record(line: &[u8]) -> &[u8] {
+    protocol_record(line).1
+}
+
+fn connection_identity(header: &[u8]) -> io::Result<(u64, u64)> {
+    // 日志头已由正则限定为 ASCII，数字越界时不能降级为无身份记录。
+    let mut fields = std::str::from_utf8(header)
+        .map_err(|_| unattributable_log())?
+        .split_ascii_whitespace()
+        .skip(2);
+    let mut number = || {
+        fields
+            .next()
+            .and_then(|field| field.parse().ok())
+            .ok_or_else(unattributable_log)
+    };
+    Ok((number()?, number()?))
+}
+
+fn protocol_record(line: &[u8]) -> (Option<&[u8]>, &[u8]) {
     // 先去掉日期、时间、进程号和连接号，避免把三位进程号当作回执。
     static HEADER: LazyLock<BytesRegex> = LazyLock::new(|| {
         regex_literal(BytesRegex::new(
@@ -744,10 +783,11 @@ fn clipboard_protocol_record(line: &[u8]) -> &[u8] {
         ))
     });
     let line = line.trim_ascii();
-    let line = HEADER.find(line).map_or(line, |header| &line[header.end()..]);
+    let header = HEADER.find(line);
+    let line = header.map_or(line, |header| &line[header.end()..]);
     // 状态行不是协议记录；例如「传输了 264,125 字节」不能开启数据连接。
     if line.starts_with("状态:".as_bytes()) || line.starts_with(b"Status:") {
-        return b"";
+        return (None, b"");
     }
     let command = data_command()
         .find(line)
@@ -757,11 +797,8 @@ fn clipboard_protocol_record(line: &[u8]) -> &[u8] {
         .map_or(line.len(), |event| event.start());
     // 取第一个协议字段，避免跳过前面的异常回执或其他数据命令。
     let start = command.min(reply);
-    if start == line.len() {
-        line
-    } else {
-        &line[start..]
-    }
+    let record = if start == line.len() { line } else { &line[start..] };
+    (header.map(|header| header.as_bytes()), record)
 }
 
 fn unattributable_log() -> io::Error {
@@ -834,9 +871,7 @@ struct UploadConfirmation<'a> {
 impl<'a> UploadConfirmation<'a> {
     #[cfg(test)]
     fn start(path: &Path, filename: &'a str) -> io::Result<Self> {
-        let mut receipt = Self::at_boundary(path, filename, false)?;
-        receipt.receipt.reusable_batch = true;
-        Ok(receipt)
+        Self::at_boundary(path, filename, false)
     }
 
     fn at_boundary(path: &Path, filename: &'a str, check_boundary: bool) -> io::Result<Self> {
@@ -858,9 +893,8 @@ impl<'a> UploadConfirmation<'a> {
             identity,
             boundary,
             offset,
-            // 转发与红区粘贴板共用同一严格回执状态机：只有本批 STOR 之后的
-            // 数据连接才会让紧随的 226 得到确认。
             receipt: ClipboardReceipt {
+                reusable_batch: !check_boundary,
                 discard_prefix: offset != 0 && boundary.last() != Some(&b'\n'),
                 ..ClipboardReceipt::default()
             },

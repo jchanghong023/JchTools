@@ -318,6 +318,8 @@ fn forwarding_requires_a_fresh_stor_after_interruption() {
         "STOR other.zip\r\n150 Opening.\r\n",
         "150 Opening.\r\nMLSD\r\n150 Listing.\r\n",
         "150 Opening.\r\n426 Transfer aborted.\r\n",
+        "150 Opening.\r\n125 Another connection.\r\n",
+        "150 Opening.\r\n227 Entering Passive Mode.\r\n",
         "150 Opening.\r\n226 Closing data connection.\r\n",
     ] {
         let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
@@ -503,23 +505,83 @@ fn forwarding_upload_preserves_the_batch_when_only_a_foreign_226_follows_its_sto
 }
 
 #[test]
-fn forwarding_upload_refuses_a_boundary_with_an_open_foreign_transaction() {
+fn forwarding_launches_from_an_unfinished_log_but_clipboard_still_checks_it() {
     let temp = tempdir().unwrap();
     let transfer = fake_transfer(temp.path());
     let zip = temp.path().join(BATCH);
     write(&zip, b"archive");
-    // 快照前他人已发出 STOR 但尚未结束：其迟到的 150/226 可能落在本批 STOR 之后。
-    write(&transfer.log, b"STOR other.zip\r\n");
-    let result = transfer.forwarding_upload(
-        &zip,
-        (Duration::from_secs(1), Duration::from_secs(1)),
-        no_launch,
-    );
-    assert_eq!(
-        result.unwrap_err(),
-        "无法确定 GreeneTrans 日志起点是否无其他在途上传，待发包已保留"
-    );
-    assert_eq!(fs::read(&zip).unwrap(), b"archive");
+    let timeouts = (Duration::from_secs(1), Duration::from_secs(1));
+    for old in ["STOR other.zip\r\n", "150 Opening.\r\n", "STOR other"] {
+        write(&transfer.log, old);
+        let (child, _) = FakeChild::exiting(0);
+        transfer
+            .forwarding_upload(&zip, timeouts, |_| {
+                append(&transfer.log, format!("\r\nSTOR {BATCH}\r\n150 Opening.\r\n{DONE}"));
+                Ok(child)
+            })
+            .unwrap();
+    }
+    let clipboard = temp.path().join(CLIPBOARD_ZIP);
+    write(&clipboard, b"clipboard");
+    write(&transfer.log, "STOR other.zip\r\n");
+    assert!(matches!(
+        transfer.invoke_with(&clipboard, UploadKind::Clipboard, timeouts, no_launch),
+        Err(ClipboardFailure::NotStarted(_))
+    ));
+}
+
+#[test]
+fn forwarding_never_joins_an_old_partial_header_to_a_new_command() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    write(&log, "2026-12-29 16:12:13 7904 1 命令: ");
+    let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+    append(&log, format!("STOR {BATCH}\r\n150 Opening.\r\n{DONE}"));
+    assert!(not_confirmed(&mut receipt, &log));
+    append(&log, format!("STOR {BATCH}\r\n125 Opening.\r\n{DONE}"));
+    assert!(confirmed(&mut receipt, &log));
+}
+
+#[test]
+fn forwarding_follows_only_the_target_process_and_connection() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    let own = "2026-12-29 16:12:13 7904 1 ";
+    for other in ["2026-12-29 16:12:13 7904 2 ", "2026-12-29 16:12:13 7905 1 "] {
+        let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+        append(&log, format!("{own}命令: STOR {BATCH}\r\n{other}150 Opening.\r\n{own}{DONE}"));
+        assert!(not_confirmed(&mut receipt, &log));
+        append(&log, format!("{other}550 Denied.\r\n{own}125 Opening.\r\n{other}MLSD\r\n{other}150 Listing.\r\n{other}{DONE}"));
+        assert!(not_confirmed(&mut receipt, &log));
+        append(&log, format!("{own}响应: {DONE}"));
+        assert!(confirmed(&mut receipt, &log));
+    }
+}
+
+#[test]
+fn forwarding_retry_can_finish_on_a_new_connection_without_the_old_receipt() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    let old = "2026-12-29 16:12:13 7904 1 ";
+    for new in ["2026-12-29 16:12:14 7904 2 ", "2026-12-29 16:12:14 7905 1 "] {
+        let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+        append(&log, format!("{old}STOR {BATCH}\r\n{old}150 Opening.\r\n{new}STOR {BATCH}\r\n{new}{DONE}"));
+        assert!(not_confirmed(&mut receipt, &log));
+        append(&log, format!("{new}150 Opening.\r\n{old}550 Denied.\r\n{new}{DONE}"));
+        assert!(confirmed(&mut receipt, &log));
+    }
+}
+
+#[test]
+fn forwarding_does_not_mix_anonymous_and_identified_records() {
+    let temp = tempdir().unwrap();
+    let log = temp.path().join("log.txt");
+    let id = "2026-12-29 16:12:13 7904 1 ";
+    for (command, open, done) in [(id, "", id), ("", id, id), (id, id, ""), ("", "", id)] {
+        let mut receipt = UploadConfirmation::start(&log, BATCH).unwrap();
+        append(&log, format!("{command}STOR {BATCH}\r\n{open}150 Opening.\r\n{done}{DONE}"));
+        assert!(not_confirmed(&mut receipt, &log));
+    }
 }
 
 #[test]
@@ -1063,7 +1125,7 @@ fn status_messages_cannot_supply_or_invalidate_transfer_receipts() {
         };
         let name = b"test.zip";
         for line in [
-            "命令: STOR test.zip",
+            "2026-12-29 16:12:11 550 1 命令: STOR test.zip",
             "状态: 已传输 264,150 字节",
             "状态: 226 Transfer complete.",
         ] {

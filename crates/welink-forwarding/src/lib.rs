@@ -68,6 +68,9 @@ pub struct Status {
     pub last_message: Option<String>,
     pub last_upload: Option<String>,
     pub error: Option<String>,
+    /// 仅自动恢复中的故障计时；需要用户处理的问题不延迟提示。
+    #[serde(default)]
+    pub recovering_secs: Option<u64>,
 }
 
 #[cfg(windows)]

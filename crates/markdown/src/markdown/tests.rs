@@ -108,13 +108,13 @@ fn other_xberg_media_formats_are_not_selected() {
 }
 
 fn options(input_dir: PathBuf, output_dir: PathBuf, flat: bool) -> Options {
-    Options {
+    Options::directory(
         input_dir,
         output_dir,
         flat,
-        groups: vec![FormatGroup::Pdf, FormatGroup::Office],
-        timeout_secs: 21_600,
-    }
+        vec![FormatGroup::Pdf, FormatGroup::Office],
+        21_600,
+    )
 }
 
 // 覆盖 T-09、T-10、T-11：只读纳入 Git 树，输出子树排除，保留层级。
@@ -743,7 +743,8 @@ fn occupied_index_case_variant_hits_single_bucket() {
 fn scan_cancelled_before_start() {
     let temp = tempfile::tempdir().unwrap();
     let options = options(temp.path().join("in"), temp.path().join("out"), false);
-    let error = scan_cancelable(&options, &supported(), &AtomicBool::new(true), |_| {}).unwrap_err();
+    let error =
+        scan_cancelable(&options, &supported(), &AtomicBool::new(true), |_| {}).unwrap_err();
     assert!(error.contains("取消"), "{error}");
 }
 
@@ -761,12 +762,17 @@ fn scan_cancellation_at_output_planning_does_not_finish_the_plan() {
     fs::write(input.join("ignore.bin"), b"not selected").unwrap();
     let cancel = AtomicBool::new(false);
     let mut observed = Vec::new();
-    let error = scan_cancelable(&options(input, output, false), &supported(), &cancel, |phase| {
-        observed.push(phase);
-        if phase == (ScanProgress::Planning { discovered: 2 }) {
-            cancel.store(true, AtomicOrdering::Release);
-        }
-    })
+    let error = scan_cancelable(
+        &options(input, output, false),
+        &supported(),
+        &cancel,
+        |phase| {
+            observed.push(phase);
+            if phase == (ScanProgress::Planning { discovered: 2 }) {
+                cancel.store(true, AtomicOrdering::Release);
+            }
+        },
+    )
     .unwrap_err();
     assert!(error.contains("取消"), "{error}");
     assert_eq!(
@@ -848,9 +854,19 @@ fn media_allocation_cannot_claim_a_directory_needed_by_another_input() {
         &unbounded_deadline(),
     )
     .unwrap();
-    write_new_markdown(&plan.output_root, &last.target, "second", &[], &unbounded_deadline()).unwrap();
+    write_new_markdown(
+        &plan.output_root,
+        &last.target,
+        "second",
+        &[],
+        &unbounded_deadline(),
+    )
+    .unwrap();
     assert_eq!(fs::read(output.join(image.relative)).unwrap(), [1]);
-    assert_eq!(fs::read(output.join(nested).join("b_pdf.md")).unwrap(), b"second");
+    assert_eq!(
+        fs::read(output.join(nested).join("b_pdf.md")).unwrap(),
+        b"second"
+    );
 }
 
 #[test]
@@ -917,7 +933,21 @@ fn scan_rejects_parent_dir_file_and_missing_input() {
         &supported(),
     )
     .unwrap_err();
-    assert!(error.contains("无法检查目录"), "{error}");
+    assert!(error.contains("无法检查路径"), "{error}");
+}
+
+#[test]
+fn invalid_single_input_never_falls_back_to_a_directory_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("other.pdf"), b"source").unwrap();
+    for (path, reason) in [
+        (temp.path().join("gone.pdf"), "无法检查"),
+        (temp.path().to_path_buf(), "不是普通文件"),
+        (temp.path().join("../other.pdf"), "上级跳转"),
+    ] {
+        let error = scan(&Options::file(path, 60), &supported()).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
 }
 
 #[test]
@@ -1117,13 +1147,7 @@ fn build_runtime_tree(base: &Path, scenario: &str) -> PathBuf {
 }
 
 fn media_options(input_dir: PathBuf, output_dir: PathBuf) -> Options {
-    Options {
-        input_dir,
-        output_dir,
-        flat: false,
-        groups: vec![FormatGroup::Media],
-        timeout_secs: 600,
-    }
+    Options::directory(input_dir, output_dir, false, vec![FormatGroup::Media], 600)
 }
 
 #[test]
@@ -1133,10 +1157,25 @@ fn run_rejects_zero_timeout_and_empty_groups() {
     zero.timeout_secs = 0;
     let error = super::run(&zero, &AtomicBool::new(false), |_| {}).unwrap_err();
     assert!(error.contains("超时"), "{error}");
-    let mut empty = media_options(temp.path().join("in"), temp.path().join("out"));
-    empty.groups = Vec::new();
+    let empty = Options::directory(
+        temp.path().join("in"),
+        temp.path().join("out"),
+        false,
+        vec![],
+        600,
+    );
     let error = super::run(&empty, &AtomicBool::new(false), |_| {}).unwrap_err();
     assert!(error.contains("至少选择"), "{error}");
+}
+
+#[test]
+fn platform_rejects_old_windows_server_and_missing_avx2() {
+    for (build, product) in [(19_045, 1), (26_100, 3)] {
+        let error = super::run::check_platform(10, build, product, true).unwrap_err();
+        assert!(error.contains("Windows 11"));
+    }
+    let error = super::run::check_platform(10, 22_000, 1, false).unwrap_err();
+    assert!(error.contains("AVX2"));
 }
 
 #[test]
@@ -1153,9 +1192,6 @@ fn convert_media_cancelled_before_assets() {
 
 #[test]
 fn convert_media_missing_assets_reports_download_hint() {
-    if super::platform_preflight().is_err() {
-        return;
-    }
     let guard = isolate_assets();
     let empty_runtime = guard.root.path().join("empty-runtime");
     fs::create_dir_all(&empty_runtime).unwrap();
@@ -1187,9 +1223,6 @@ fn convert_media_rejects_non_utf8_path() {
 
 #[test]
 fn run_media_cancel_at_file_start_reports_cancelled() {
-    if super::platform_preflight().is_err() {
-        return;
-    }
     let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "media");
     guard.set_runtime_dir(&runtime);
@@ -1213,7 +1246,9 @@ fn run_media_cancel_at_file_start_reports_cancelled() {
     assert_eq!(summary.success, 0);
     assert_eq!(summary.failed, 0);
     assert!(matches!(
-        events.iter().find(|event| matches!(event, super::Event::Started { .. })),
+        events
+            .iter()
+            .find(|event| matches!(event, super::Event::Started { .. })),
         Some(super::Event::Started { total: 1 })
     ));
     assert!(events
@@ -1226,9 +1261,6 @@ fn run_media_cancel_at_file_start_reports_cancelled() {
 
 #[test]
 fn run_media_missing_audio_assets_fails_before_scanning() {
-    if super::platform_preflight().is_err() {
-        return;
-    }
     let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
     guard.set_runtime_dir(&runtime);
@@ -1252,9 +1284,6 @@ fn run_media_missing_audio_assets_fails_before_scanning() {
 
 #[test]
 fn run_media_prescan_cancel_stops_without_files() {
-    if super::platform_preflight().is_err() {
-        return;
-    }
     let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "engine");
     guard.set_runtime_dir(&runtime);
@@ -1279,9 +1308,6 @@ fn run_media_prescan_cancel_stops_without_files() {
 
 #[test]
 fn run_media_scan_failure_is_reported_as_file_event() {
-    if super::platform_preflight().is_err() {
-        return;
-    }
     let guard = isolate_assets();
     let runtime = build_runtime_tree(&guard.root.path().join("engine"), "media");
     guard.set_runtime_dir(&runtime);
@@ -1319,13 +1345,11 @@ fn run_media_scan_failure_is_reported_as_file_event() {
 
 #[test]
 fn readiness_for_groups_at_checks_requested_scenarios() {
-    if super::platform_preflight().is_err() {
-        return;
-    }
     let guard = isolate_assets();
     let document_tree = build_runtime_tree(&guard.root.path().join("doc"), "document");
     assert!(
-        with_formats(|| super::readiness_for_groups_at(&[FormatGroup::Pdf], &document_tree)).is_ok(),
+        with_formats(|| super::readiness_for_groups_at(&[FormatGroup::Pdf], &document_tree))
+            .is_ok(),
         "文档树齐备时文档分组应就绪"
     );
     let empty = guard.root.path().join("empty");
@@ -1337,18 +1361,15 @@ fn readiness_for_groups_at_checks_requested_scenarios() {
 
 #[test]
 fn media_only_enables_the_page_without_enabling_document_conversion() {
-    if super::platform_preflight().is_err() {
-        assert!(super::readiness_for_groups(&[FormatGroup::Media])
-            .unwrap_err()
-            .contains("Windows 11"));
-        return;
-    }
     let guard = isolate_assets();
     let media_tree = build_runtime_tree(&guard.root.path().join("media"), "media");
     guard.set_runtime_dir(&media_tree);
     assert!(super::page_readiness().is_ok());
     assert!(super::readiness_for_groups(&[FormatGroup::Media]).is_ok());
-    for groups in [vec![FormatGroup::Pdf], vec![FormatGroup::Pdf, FormatGroup::Media]] {
+    for groups in [
+        vec![FormatGroup::Pdf],
+        vec![FormatGroup::Pdf, FormatGroup::Media],
+    ] {
         assert!(super::readiness_for_groups(&groups)
             .unwrap_err()
             .contains("文档转换组件未就绪"));
@@ -1357,9 +1378,6 @@ fn media_only_enables_the_page_without_enabling_document_conversion() {
 
 #[test]
 fn page_readiness_requires_either_scenario() {
-    if super::platform_preflight().is_err() {
-        return;
-    }
     let guard = isolate_assets();
     let error = super::page_readiness().unwrap_err();
     assert!(error.contains("均未就绪"), "{error}");

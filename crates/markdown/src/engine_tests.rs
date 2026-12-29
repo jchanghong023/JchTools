@@ -168,13 +168,12 @@ pub(crate) fn with_formats<T>(test: impl FnOnce() -> T) -> T {
 
 #[test]
 fn readiness_rejects_incompatible_document_engine_even_with_its_formats() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Pdf]);
-    let ready = || markdown::readiness_for_groups(&batch.options.groups);
+    let ready = || markdown::readiness_for_groups(batch.options.groups().unwrap());
     with_formats(ready).unwrap();
-    batch.component.reject_capabilities("Xberg 文档能力不匹配：需要已编译的 paddle-ocr 后端");
+    batch
+        .component
+        .reject_capabilities("Xberg 文档能力不匹配：需要已编译的 paddle-ocr 后端");
     let error = with_formats(ready).unwrap_err();
     assert!(error.contains("paddle-ocr"), "{error}");
 }
@@ -234,13 +233,7 @@ impl Batch {
             fs::write(file, b"presence only").unwrap();
         }
         component.set_runtime_dir(&runtime);
-        let options = Options {
-            input_dir,
-            output_dir,
-            flat: false,
-            groups,
-            timeout_secs: 60,
-        };
+        let options = Options::directory(input_dir, output_dir, false, groups, 60);
         Self {
             component,
             _workspace: workspace,
@@ -249,13 +242,13 @@ impl Batch {
     }
 
     fn input(&self, name: &str) -> PathBuf {
-        let path = self.options.input_dir.join(name);
+        let path = self.options.input.join(name);
         fs::write(&path, b"source").unwrap();
         path
     }
 
     fn output(&self, name: &str) -> PathBuf {
-        self.options.output_dir.join(name)
+        self.options.output_dir().join(name)
     }
 }
 
@@ -273,10 +266,103 @@ fn media_response(request: &Value) -> Value {
 }
 
 #[test]
+fn single_document_writes_beside_source_without_converting_neighbors_or_replacing_results() {
+    let batch = Batch::new(vec![FormatGroup::Media]);
+    let source = batch.input("报告.PDF");
+    batch.input("other.pdf");
+    let dir = source.parent().unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/third.pdf"), b"third").unwrap();
+    let options = Options::file(source.clone(), 60);
+    let cancel = AtomicBool::new(false);
+    let result = with_broker(
+        |request, _| match request["command"].as_str() {
+            Some("formats") => Ok(format_response()),
+            Some("extract") => Ok(json!({"ok": true, "document": {
+                "content": "![图](image_1.png)",
+                "images": [{"image_index": 1, "format": "png", "data": [1, 2, 3]}]
+            }})),
+            _ => panic!("单个 PDF 不应请求媒体转写"),
+        },
+        || markdown::run(&options, &cancel, |_| {}),
+    )
+    .unwrap();
+    assert_eq!(
+        result,
+        Summary {
+            success: 1,
+            ..Summary::default()
+        }
+    );
+    let target = dir.join("报告_pdf.md");
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "![图](报告_pdf_media/image_1.png)"
+    );
+    assert_eq!(
+        fs::read(dir.join("报告_pdf_media/image_1.png")).unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(fs::read(&source).unwrap(), b"source");
+    assert!(!dir.join("other_pdf.md").exists());
+    assert!(!dir.join("sub/third_pdf.md").exists());
+
+    fs::write(&target, b"edited").unwrap();
+    let modified = target.metadata().unwrap().modified().unwrap();
+    let again = with_formats(|| markdown::run(&options, &cancel, |_| {})).unwrap();
+    assert_eq!(
+        again,
+        Summary {
+            skipped_existing: 1,
+            ..Summary::default()
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"edited");
+    assert_eq!(target.metadata().unwrap().modified().unwrap(), modified);
+}
+
+#[test]
+fn extensionless_file_is_rejected_even_without_a_runtime() {
+    let assets = isolate_assets();
+    let file = assets.root.path().join("README");
+    fs::write(&file, b"source").unwrap();
+    let options = Options::file(file, 60);
+    let cancel = AtomicBool::new(false);
+    let error = markdown::readiness_for_input(&options, &cancel).unwrap_err();
+    assert!(error.contains("不支持该文件格式"), "{error}");
+    let error = markdown::run(&options, &cancel, |_| panic!("不应开始转换")).unwrap_err();
+    assert!(error.contains("不支持该文件格式"), "{error}");
+}
+
+#[test]
+fn single_input_checks_actual_format_and_routes_media_without_document_requests() {
+    let batch = Batch::new(vec![FormatGroup::Pdf]);
+    let cancel = AtomicBool::new(false);
+    let unsupported = Options::file(batch.input("unknown.mp3"), 60);
+    let error = with_formats(|| markdown::readiness_for_input(&unsupported, &cancel)).unwrap_err();
+    assert!(
+        error.contains("不支持") && error.contains("unknown.mp3"),
+        "{error}"
+    );
+    let source = batch.input("audio.M4A");
+    let options = Options::file(source.clone(), 60);
+    let result = with_broker(
+        |request, _| {
+            assert_eq!(request["command"], "transcribe");
+            Ok(media_response(&request))
+        },
+        || markdown::run(&options, &cancel, |_| {}),
+    )
+    .unwrap();
+    assert_eq!(result.success, 1);
+    assert_eq!(
+        fs::read_to_string(source.with_file_name("audio_m4a.md")).unwrap(),
+        "# 转录\n\n你好\n"
+    );
+}
+
+#[test]
 fn batch_commits_success_and_partial_results_but_not_failed_files() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Pdf, FormatGroup::Media]);
     for name in [
         "00-existing.pdf",
@@ -297,8 +383,9 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
     fs::write(&existing, b"original").unwrap();
     let mut started = Vec::new();
     let mut finished = Vec::new();
-    let (summary, log) = capture_diagnostics(|| {
-        with_broker(
+    let (summary, log) =
+        capture_diagnostics(|| {
+            with_broker(
             |request, _| match request["command"].as_str() {
                 Some("formats") => Ok(format_response()),
                 Some("transcribe") => Ok(media_response(&request)),
@@ -332,7 +419,7 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
                         if relative == Path::new("06-new.pdf") {
                             fs::write(&concurrent, b"outside writer").unwrap();
                         } else if relative == Path::new("07-gone.pdf") {
-                            fs::remove_file(batch.options.input_dir.join(&relative)).unwrap();
+                            fs::remove_file(batch.options.input.join(&relative)).unwrap();
                         }
                         started.push((relative, index));
                     }
@@ -351,7 +438,7 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
             },
         )
         .unwrap()
-    });
+        });
     assert_eq!(
         summary,
         Summary {
@@ -406,7 +493,7 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
         assert_eq!((success, partial), (expected.0, expected.1), "{name}");
         assert!(message.contains(expected.2), "{name}: {message}");
     }
-    let actual_outputs: BTreeSet<String> = fs::read_dir(&batch.options.output_dir)
+    let actual_outputs: BTreeSet<String> = fs::read_dir(batch.options.output_dir())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -443,10 +530,7 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
         "# 超时后继续\n\n完整正文\n"
     );
     for name in ["08-timeout.pdf", "09-recovery.pdf"] {
-        assert_eq!(
-            fs::read(batch.options.input_dir.join(name)).unwrap(),
-            b"source"
-        );
+        assert_eq!(fs::read(batch.options.input.join(name)).unwrap(), b"source");
     }
 }
 
@@ -454,9 +538,6 @@ fn batch_commits_success_and_partial_results_but_not_failed_files() {
 // 批次必须停下并明确提示，不能把后续每个文件都记成失败。
 #[test]
 fn unconfirmed_scene_stops_the_batch_instead_of_failing_every_remaining_file() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Pdf]);
     for name in ["00-first.pdf", "01-second.pdf", "02-third.pdf"] {
         batch.input(name);
@@ -478,16 +559,20 @@ fn unconfirmed_scene_stops_the_batch_instead_of_failing_every_remaining_file() {
             other => panic!("unexpected command: {other:?}"),
         },
         || {
-            markdown::run(&batch.options, &AtomicBool::new(false), |event| match event {
-                Event::Started { total } => assert_eq!(total, 3),
-                Event::FileStarted { relative, .. } => started.push(relative),
-                Event::FileUnconfirmed { relative, .. } => unconfirmed.push(relative),
-                Event::FileFinished { relative, .. } | Event::FileCancelled { relative } => {
-                    panic!("unexpected settled file: {relative:?}")
-                }
-                Event::Scan(_) => {}
-                Event::Log(message) => logs.push(message),
-            })
+            markdown::run(
+                &batch.options,
+                &AtomicBool::new(false),
+                |event| match event {
+                    Event::Started { total } => assert_eq!(total, 3),
+                    Event::FileStarted { relative, .. } => started.push(relative),
+                    Event::FileUnconfirmed { relative, .. } => unconfirmed.push(relative),
+                    Event::FileFinished { relative, .. } | Event::FileCancelled { relative } => {
+                        panic!("unexpected settled file: {relative:?}")
+                    }
+                    Event::Scan(_) => {}
+                    Event::Log(message) => logs.push(message),
+                },
+            )
             .unwrap()
         },
     );
@@ -511,9 +596,6 @@ fn unconfirmed_scene_stops_the_batch_instead_of_failing_every_remaining_file() {
 
 #[test]
 fn fast_only_batch_commits_and_is_not_a_partial_failure() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Pdf]);
     batch.input("large.pdf");
     let mut message = None;
@@ -527,12 +609,19 @@ fn fast_only_batch_commits_and_is_not_a_partial_failure() {
                 })),
                 other => panic!("unexpected command: {other:?}"),
             },
-            || markdown::run(&batch.options, &AtomicBool::new(false), |event| {
-                if let Event::FileFinished { message: detail, fast, .. } = event {
-                    assert!(fast);
-                    message = Some(detail);
-                }
-            }),
+            || {
+                markdown::run(&batch.options, &AtomicBool::new(false), |event| {
+                    if let Event::FileFinished {
+                        message: detail,
+                        fast,
+                        ..
+                    } = event
+                    {
+                        assert!(fast);
+                        message = Some(detail);
+                    }
+                })
+            },
         )
     });
     let summary = summary.unwrap();
@@ -544,16 +633,16 @@ fn fast_only_batch_commits_and_is_not_a_partial_failure() {
     assert!(message.contains("快速提取"), "{message}");
     assert!(message.contains("图片 OCR"), "{message}");
     assert!(message.contains("engine fast details"), "{message}");
-    assert_eq!(fs::read(batch.output("large_pdf.md")).unwrap(), b"# Text only");
+    assert_eq!(
+        fs::read(batch.output("large_pdf.md")).unwrap(),
+        b"# Text only"
+    );
     assert!(log.contains("fast_extraction"), "{log}");
     assert!(!log.contains("engine fast details"), "{log}");
 }
 
 #[test]
 fn cancelled_format_query_never_starts_a_file_but_unconfirmed_stop_stays_an_error() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Pdf]);
     batch.input("a.pdf");
     let cancel = AtomicBool::new(false);
@@ -591,7 +680,7 @@ fn cancelled_format_query_never_starts_a_file_but_unconfirmed_stop_stays_an_erro
     )
     .unwrap_err();
     assert!(error.contains("代理仍保留任务"), "{error}");
-    assert_eq!(fs::read_dir(&batch.options.output_dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(batch.options.output_dir()).unwrap().count(), 0);
 }
 
 #[test]
@@ -628,9 +717,6 @@ fn text_only_preserves_references_and_rejects_success_arriving_after_cancel() {
 
 #[test]
 fn no_file_starts_if_stop_requested_after_planning() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Media]);
     batch.input("a.m4a");
     let cancel = AtomicBool::new(false);
@@ -658,24 +744,18 @@ fn no_file_starts_if_stop_requested_after_planning() {
 
 #[test]
 fn scan_error_is_not_reported_as_an_empty_success() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Media]);
-    fs::remove_dir(&batch.options.input_dir).unwrap();
+    fs::remove_dir(&batch.options.input).unwrap();
     let error = markdown::run(&batch.options, &AtomicBool::new(false), |event| {
         panic!("unexpected event: {event:?}")
     })
     .unwrap_err();
-    assert!(error.contains("无法检查目录"), "{error}");
-    assert_eq!(fs::read_dir(&batch.options.output_dir).unwrap().count(), 0);
+    assert!(error.contains("无法检查路径"), "{error}");
+    assert_eq!(fs::read_dir(batch.options.output_dir()).unwrap().count(), 0);
 }
 
 #[test]
 fn late_media_response_cannot_commit_or_start_the_next_file() {
-    if markdown::platform_preflight().is_err() {
-        return;
-    }
     let batch = Batch::new(vec![FormatGroup::Media]);
     batch.input("a.m4a");
     batch.input("b.m4a");
@@ -706,5 +786,5 @@ fn late_media_response_cannot_commit_or_start_the_next_file() {
     ));
     assert!(log.contains("markdown_file_cancelled"), "{log}");
     assert!(!log.contains("late transcription"));
-    assert_eq!(fs::read_dir(&batch.options.output_dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(batch.options.output_dir()).unwrap().count(), 0);
 }

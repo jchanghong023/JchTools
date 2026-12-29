@@ -1,9 +1,6 @@
 use super::super::super::{markdown, PageKey, RuntimeMode};
 use super::*;
-use std::sync::{
-    atomic::AtomicBool,
-    Arc,
-};
+use std::sync::{atomic::AtomicBool, Arc};
 
 fn status(pump: &UiPump, ui: &MemoryView, message: &str) {
     dispatch(pump, ui, Event::Status(message.into()));
@@ -95,12 +92,14 @@ fn preflight(pump: &UiPump, ui: &MemoryView, with_options: bool) {
     let mut state = pump.state.borrow_mut();
     state.convert_preflight_generation += 1;
     state.convert_preparing = true;
-    state.convert_pending_options = with_options.then(|| markdown::Options {
-        input_dir: "输入".into(),
-        output_dir: "输出".into(),
-        flat: false,
-        groups: vec![markdown::FormatGroup::Other],
-        timeout_secs: 12,
+    state.convert_pending_options = with_options.then(|| {
+        markdown::Options::directory(
+            "输入".into(),
+            "输出".into(),
+            false,
+            vec![markdown::FormatGroup::Other],
+            12,
+        )
     });
     state.convert_cancel = Some(Arc::new(AtomicBool::new(false)));
     ui.set_convert_preparing(true);
@@ -150,7 +149,10 @@ fn queued_preflight_success_cannot_start_after_the_user_cancels() {
         .unwrap()
         .store(true, std::sync::atomic::Ordering::Release);
     pump.drain(&ui);
-    assert_eq!(ui.convert_status.borrow().as_str(), "检查已取消，可稍后重试");
+    assert_eq!(
+        ui.convert_status.borrow().as_str(),
+        "检查已取消，可稍后重试"
+    );
     assert!(!ui.get_convert_preparing());
     assert!(!effects(&ui).contains(&Effect::LaunchMarkdown));
     assert!(pump.state.borrow().convert_cancel.is_none());
@@ -177,7 +179,10 @@ fn preflight_success_during_tray_shutdown_cannot_start_a_conversion() {
     ui.stopping.set(true);
     pump.drain(&ui);
 
-    assert!(effects(&ui).is_empty(), "托盘退出期间不得开始转换或由前台单独退出");
+    assert!(
+        effects(&ui).is_empty(),
+        "托盘退出期间不得开始转换或由前台单独退出"
+    );
     assert!(!ui.get_convert_preparing());
     assert!(ui.convert_status.borrow().contains("随后关闭"));
 }
@@ -222,7 +227,12 @@ fn converter_terminal_classifies_stopping_and_results_independently() {
             "已停止，但存在转换失败",
             -1.0,
         ),
-        ("4|0|0|2|1|1|0|0|0", "已停止", "已停止；已完成的输出保留", -1.0),
+        (
+            "4|0|0|2|1|1|0|0|0",
+            "已停止",
+            "已停止；已完成的输出保留",
+            -1.0,
+        ),
     ] {
         let (pump, ui) = fixture();
         ui.set_active_page(PageKey::MarkdownConverter);
@@ -267,11 +277,18 @@ fn unconfirmed_conversion_keeps_real_progress_and_does_not_close() {
     status(&pump, &ui, "CONVERTER_STARTED|3");
     status(&pump, &ui, "CONVERTER_FILE_STARTED|1|3|60|当前.pdf");
     status(&pump, &ui, "CONVERTER_FILE_UNCONFIRMED|当前.pdf|连接中断");
-    dispatch(&pump, &ui, Event::MdDone("CONVERTER_DONE|0|0|0|0|0|0|0|1|2".into()));
+    dispatch(
+        &pump,
+        &ui,
+        Event::MdDone("CONVERTER_DONE|0|0|0|0|0|0|0|1|2".into()),
+    );
     assert_eq!(*ui.convert_progress.borrow(), 0.0);
     assert!(ui.convert_status.borrow().contains("请求结果未知"));
     assert!(ui.convert_metrics.borrow().contains("未开始 2"));
-    assert!(ui.convert_log_text.borrow().contains("结果未确认：当前.pdf"));
+    assert!(ui
+        .convert_log_text
+        .borrow()
+        .contains("结果未确认：当前.pdf"));
     assert!(effects(&ui).is_empty());
 }
 
@@ -288,7 +305,10 @@ fn converter_runtime_and_logs_only_refresh_when_needed() {
     ui.set_active_page(PageKey::MarkdownConverter);
     send(&pump, Event::Status("CONVERTER_SCAN|1|2".into()));
     pump.run_with_clock(&ui, std::time::Instant::now);
-    assert!(ui.convert_metrics.borrow().contains("正在规划输出 · 已发现 2 个匹配文件"));
+    assert!(ui
+        .convert_metrics
+        .borrow()
+        .contains("正在规划输出 · 已发现 2 个匹配文件"));
     assert!(*ui.convert_progress.borrow() < 0.0);
     status(&pump, &ui, "CONVERTER_STARTED|2");
     send(

@@ -22,7 +22,9 @@ export component ConvertPage inherits VerticalLayout {
     in-out property <bool> convert-detail-open;
     in-out property <bool> convert-flat;
     in-out property <bool> convert-images;
-    in-out property <string> convert-input-dir;
+    in-out property <string> convert-input;
+    in property <bool> convert-single-file;
+    in property <string> convert-input-note;
     in-out property <bool> convert-media;
     in-out property <bool> convert-office;
     in-out property <bool> convert-other;
@@ -31,6 +33,8 @@ export component ConvertPage inherits VerticalLayout {
     in-out property <string> convert-timeout-secs;
     in-out property <bool> log-expanded;
     callback convert-choose-input();
+    callback convert-choose-file();
+    callback convert-input-edited();
     callback convert-choose-output();
     callback convert-selection-changed();
     callback convert-start();
@@ -60,9 +64,10 @@ export component ConvertPage inherits VerticalLayout {
     // 就绪但开始按钮被禁用时，在按钮旁说明可直接修正的原因。
     private property <string> start-disabled-reason:
         !root.editable || root.confirm-kind != 0 || !root.convert-ready ? ""
-        : root.convert-input-dir == "" ? "请先选择输入目录"
-        : root.convert-output-dir == "" ? "请先选择输出目录"
-        : !root.has-types ? "至少选择一种转换类型"
+        : root.convert-input == "" ? "请先选择文件或目录"
+        : root.convert-input-note != "" ? "请检查输入路径"
+        : !root.convert-single-file && root.convert-output-dir == "" ? "请先选择输出目录"
+        : !root.convert-single-file && !root.has-types ? "至少选择一种转换类型"
         : root.convert-timeout-error != "" ? "请修正单文件超时" : "";
     private property <length> form-label-width: 64px;
     private property <length> form-indent: root.form-label-width + Design.space-sm;
@@ -83,16 +88,21 @@ export component ConvertPage inherits VerticalLayout {
                     VerticalLayout {
                         spacing: Design.space-xs;
                         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                            Label { width: root.form-label-width; text: "输入目录"; emphasized: true; }
-                            Field { text <=> root.convert-input-dir; placeholder-text: "选择或输入待转换的目录"; icon: 0;
-                                enabled: root.confirm-kind == 0 && root.editable; min-width: 0px; horizontal-stretch: 1; }
+                            Label { width: root.form-label-width; text: "输入路径"; emphasized: true; }
+                            Field { text <=> root.convert-input; placeholder-text: "选择或粘贴文件、目录路径"; icon: 0;
+                                enabled: root.confirm-kind == 0 && root.editable; min-width: 0px; horizontal-stretch: 1;
+                                edited(value) => { root.convert-input-edited(); } }
+                            AppButton { text: "选择文件…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-file(); } }
                             AppButton { text: "选择目录…"; enabled: root.confirm-kind == 0 && root.editable; clicked => { root.convert-choose-input(); } }
                         }
                         HorizontalLayout { padding-left: root.form-indent;
-                            Muted { text: "只读扫描，包含 Git 项目、隐藏文件和系统文件，不跟随符号链接或目录联接。"; }
+                            Muted { text: root.convert-input-note != "" ? root.convert-input-note
+                                : root.convert-single-file ? "仅转换这个文件。结果保存在原文件旁，已有结果将跳过。"
+                                : "只读扫描，包含 Git 项目、隐藏文件和系统文件，不跟随符号链接或目录联接。";
+                                horizontal-stretch: 1; wrap: char-wrap; }
                         }
                     }
-                    VerticalLayout {
+                    if !root.convert-single-file: VerticalLayout {
                         spacing: Design.space-xs;
                         HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
                             Label { width: root.form-label-width; text: "输出目录"; emphasized: true; }
@@ -112,17 +122,21 @@ export component ConvertPage inherits VerticalLayout {
 
                     Divider { }
                     HorizontalLayout { spacing: Design.space-sm; cross-axis-alignment: center;
-                        Label { width: root.form-label-width; text: "转换类型"; emphasized: true; }
-                        Check { text: "PDF"; checked <=> root.convert-pdf; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
-                        Check { text: "Office"; checked <=> root.convert-office; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
-                        Check { text: "图片"; checked <=> root.convert-images; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
-                        Check { text: "MP4/M4A"; checked <=> root.convert-media; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
-                        Check { text: "其他"; checked <=> root.convert-other; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
-                        Rectangle { horizontal-stretch: 1; }
+                        if !root.convert-single-file: HorizontalLayout {
+                            spacing: Design.space-sm; cross-axis-alignment: center;
+                            Label { width: root.form-label-width; text: "转换类型"; emphasized: true; }
+                            Check { text: "PDF"; checked <=> root.convert-pdf; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
+                            Check { text: "Office"; checked <=> root.convert-office; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
+                            Check { text: "图片"; checked <=> root.convert-images; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
+                            Check { text: "MP4/M4A"; checked <=> root.convert-media; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
+                            Check { text: "其他"; checked <=> root.convert-other; enabled: root.confirm-kind == 0 && root.editable; toggled => { root.convert-selection-changed(); } }
+                        }
+                        if !root.convert-single-file: Rectangle { horizontal-stretch: 1; }
                         Label { text: "单文件超时"; emphasized: true; }
                         Field { text <=> root.convert-timeout-secs; width: 80px; right-align: true;
                             enabled: root.confirm-kind == 0 && root.editable; edited(value) => { root.convert-timeout-edited(); } }
                         Label { text: "秒"; tone: Tone.secondary; }
+                        if root.convert-single-file: Rectangle { horizontal-stretch: 1; }
                     }
                     if root.convert-timeout-error != "": HorizontalLayout {
                         padding-left: root.form-indent;
@@ -182,9 +196,7 @@ export component ConvertPage inherits VerticalLayout {
                 overflow: elide;
             }
             if !root.busy: AppButton { text: "开始转换"; primary: true; icon: 10;
-                enabled: root.confirm-kind == 0 && root.editable && root.convert-ready
-                    && root.has-types
-                    && root.convert-timeout-error == "" && root.convert-input-dir != "" && root.convert-output-dir != "";
+                enabled: root.confirm-kind == 0 && root.editable && root.convert-ready && root.start-disabled-reason == "";
                 clicked => { root.convert-start(); } }
         }
         if root.convert-running: ProgressBar { progress: root.convert-progress; }
