@@ -732,7 +732,18 @@ impl ClipboardReceipt {
 }
 
 fn clipboard_protocol_record(line: &[u8]) -> &[u8] {
+    // 先去掉日期、时间、进程号和连接号，避免把三位进程号当作回执。
+    static HEADER: LazyLock<BytesRegex> = LazyLock::new(|| {
+        regex_literal(BytesRegex::new(
+            r"(?-u)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d +\d+ +\d+ +",
+        ))
+    });
     let line = line.trim_ascii();
+    let line = HEADER.find(line).map_or(line, |header| &line[header.end()..]);
+    // 状态行不是协议记录；例如「传输了 264,125 字节」不能开启数据连接。
+    if line.starts_with("状态:".as_bytes()) || line.starts_with(b"Status:") {
+        return b"";
+    }
     let command = data_command()
         .find(line)
         .map_or(line.len(), |event| event.start());

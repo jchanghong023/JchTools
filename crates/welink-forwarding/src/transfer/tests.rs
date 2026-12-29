@@ -996,6 +996,15 @@ fn log_boundary_rejects_visible_open_transactions_only() {
     };
     assert!(check(b""));
     assert!(check(b"226 Transfer complete.\r\n"));
+    assert!(check(
+        "2026-12-29 16:12:13 7904 1 响应: 226 Transfer complete.\r\n\
+         2026-12-29 16:12:13 7904 1 状态: 文件传输成功，传输了 264,125 字节 (用时1 秒)\r\n\
+         2026-12-29 16:13:13 7904 1 状态: 已从服务器断开\r\n"
+            .as_bytes()
+    ));
+    assert!(!check(
+        "命令: STOR other.zip\r\n状态: 已传输 1,550 字节\r\n".as_bytes()
+    ));
     assert!(check(b"451 Local error.\r\n"));
     assert!(check(b"unrelated log line\r\n"));
     assert!(!check(b"STOR x.zip\r\n"));
@@ -1003,6 +1012,33 @@ fn log_boundary_rejects_visible_open_transactions_only() {
     assert!(!check(
         b"125 Data connection already open; transfer starting.\r\n"
     ));
+}
+
+#[test]
+fn status_messages_cannot_supply_or_invalidate_transfer_receipts() {
+    for reusable_batch in [false, true] {
+        let mut receipt = ClipboardReceipt {
+            reusable_batch,
+            ..Default::default()
+        };
+        let name = b"test.zip";
+        for line in [
+            "命令: STOR test.zip",
+            "状态: 已传输 264,150 字节",
+            "状态: 226 Transfer complete.",
+        ] {
+            receipt.scan(line.as_bytes(), name).unwrap();
+        }
+        assert!(receipt.terminal.is_none());
+        for line in [
+            "2026-12-29 16:12:12 550 1 响应: 125 Data connection already open.",
+            "2026-12-29 16:12:13 550 1 响应: 226 Transfer complete.",
+            "状态: 文件传输成功，传输了 264,125 字节",
+        ] {
+            receipt.scan(line.as_bytes(), name).unwrap();
+        }
+        assert!(matches!(receipt.terminal, Some(Receipt::Confirmed)));
+    }
 }
 
 #[test]
